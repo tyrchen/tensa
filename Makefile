@@ -66,7 +66,7 @@ install: web-build
 	@cargo install --path apps/cli --locked
 
 package-release: build-cli
-	@VERSION=$$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1); \
+	@VERSION=$$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1); \
 	TARGET_DIR=$$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])"); \
 	BIN="$$TARGET_DIR/release/tensa"; \
 	if [ ! -f "$$BIN" ]; then echo "tensa binary not found at $$BIN" >&2; exit 1; fi; \
@@ -75,11 +75,89 @@ package-release: build-cli
 	rm -rf "$$STAGE" "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$TARGET_DIR/release-dist/$$PKG.tar.gz.sha256"; \
 	mkdir -p "$$STAGE"; \
 	cp "$$BIN" "$$STAGE/tensa"; \
-	cp README.md README.zh-CN.md LICENSE.md "$$STAGE/"; \
+	cp README.md README.zh-CN.md LICENSE.md CHANGELOG.md "$$STAGE/"; \
 	chmod +x "$$STAGE/tensa"; \
-	tar -C "$$TARGET_DIR/release-dist" -czf "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$PKG"; \
+	COPYFILE_DISABLE=1 tar --no-xattrs -C "$$TARGET_DIR/release-dist" -czf "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$PKG"; \
 	(cd "$$TARGET_DIR/release-dist" && shasum -a 256 "$$PKG.tar.gz" > "$$PKG.tar.gz.sha256"); \
 	ls -lh "$$BIN" "$$TARGET_DIR/release-dist/$$PKG.tar.gz" "$$TARGET_DIR/release-dist/$$PKG.tar.gz.sha256"
+
+package-release-linux-cuda: web-build
+	@VERSION=$$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1); \
+	RUST_VER=$$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1); \
+	TARGET_DIR=$$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])"); \
+	DIST_DIR="$$TARGET_DIR/release-dist"; \
+	mkdir -p "$$DIST_DIR"; \
+	PKG="tensa-v$$VERSION-x86_64-unknown-linux-gnu-cuda"; \
+	docker run --rm --platform linux/arm64 \
+		-v "$$(pwd):/src:ro" \
+		-v "$$DIST_DIR:/dist" \
+		-v tensa-linux-arm64-cargo:/root/.cargo \
+		-v tensa-linux-arm64-rustup:/root/.rustup \
+		-v tensa-linux-arm64-target:/build/target \
+		-e CARGO_TARGET_DIR=/build/target \
+		-e PKG="$$PKG" \
+		-e RUST_VER="$$RUST_VER" \
+		-e CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+		-e CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
+		-e AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+		-e CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+		ubuntu:22.04 bash -lc 'set -euo pipefail; \
+			apt-get update && apt-get install -y --no-install-recommends ca-certificates curl build-essential cmake pkg-config gcc-x86-64-linux-gnu g++-x86-64-linux-gnu libc6-dev-amd64-cross; \
+			export PATH="/root/.cargo/bin:$$PATH"; \
+			if [ ! -x /root/.cargo/bin/rustup ]; then \
+				curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$$RUST_VER"; \
+			fi; \
+			rustup toolchain install "$$RUST_VER" --profile minimal; \
+			rustup default "$$RUST_VER"; \
+			rustup target add x86_64-unknown-linux-gnu; \
+			cd /src; \
+			cargo build --release --locked --target x86_64-unknown-linux-gnu -p tensa-cli --features cuda --bin tensa; \
+			STAGE="/tmp/$$PKG"; \
+			rm -rf "$$STAGE" "/dist/$$PKG.tar.gz" "/dist/$$PKG.tar.gz.sha256"; \
+			mkdir -p "$$STAGE"; \
+			cp /build/target/x86_64-unknown-linux-gnu/release/tensa "$$STAGE/tensa"; \
+			cp README.md README.zh-CN.md LICENSE.md CHANGELOG.md "$$STAGE/"; \
+			chmod 755 "$$STAGE/tensa"; \
+			tar -C /tmp -czf "/dist/$$PKG.tar.gz" "$$PKG"; \
+			(cd /dist && sha256sum "$$PKG.tar.gz" > "$$PKG.tar.gz.sha256"); \
+			ls -lh "/dist/$$PKG.tar.gz" "/dist/$$PKG.tar.gz.sha256"'
+
+package-release-linux-arm64-cuda: web-build
+	@VERSION=$$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1); \
+	RUST_VER=$$(sed -n 's/^channel = "\([^"]*\)"/\1/p' rust-toolchain.toml | head -n 1); \
+	TARGET_DIR=$$(cargo metadata --no-deps --format-version 1 | python3 -c "import json,sys; print(json.load(sys.stdin)['target_directory'])"); \
+	DIST_DIR="$$TARGET_DIR/release-dist"; \
+	mkdir -p "$$DIST_DIR"; \
+	PKG="tensa-v$$VERSION-aarch64-unknown-linux-gnu-cuda"; \
+	docker run --rm --platform linux/arm64 \
+		-v "$$(pwd):/src:ro" \
+		-v "$$DIST_DIR:/dist" \
+		-v tensa-linux-arm64-cargo:/root/.cargo \
+		-v tensa-linux-arm64-rustup:/root/.rustup \
+		-v tensa-linux-arm64-target:/build/target \
+		-e CARGO_TARGET_DIR=/build/target \
+		-e PKG="$$PKG" \
+		-e RUST_VER="$$RUST_VER" \
+		ubuntu:22.04 bash -lc 'set -euo pipefail; \
+			apt-get update && apt-get install -y --no-install-recommends ca-certificates curl build-essential cmake pkg-config; \
+			export PATH="/root/.cargo/bin:$$PATH"; \
+			if [ ! -x /root/.cargo/bin/rustup ]; then \
+				curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain "$$RUST_VER"; \
+			fi; \
+			rustup toolchain install "$$RUST_VER" --profile minimal; \
+			rustup default "$$RUST_VER"; \
+			cd /src; \
+			cargo build --release --locked -p tensa-cli --features cuda --bin tensa; \
+			/build/target/release/tensa --version; \
+			STAGE="/tmp/$$PKG"; \
+			rm -rf "$$STAGE" "/dist/$$PKG.tar.gz" "/dist/$$PKG.tar.gz.sha256"; \
+			mkdir -p "$$STAGE"; \
+			cp /build/target/release/tensa "$$STAGE/tensa"; \
+			cp README.md README.zh-CN.md LICENSE.md CHANGELOG.md "$$STAGE/"; \
+			chmod 755 "$$STAGE/tensa"; \
+			tar -C /tmp -czf "/dist/$$PKG.tar.gz" "$$PKG"; \
+			(cd /dist && sha256sum "$$PKG.tar.gz" > "$$PKG.tar.gz.sha256"); \
+			ls -lh "/dist/$$PKG.tar.gz" "/dist/$$PKG.tar.gz.sha256"'
 
 serve: web-build
 	@cargo run --release -p tensa-cli -- serve \
@@ -178,4 +256,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync release update-submodule

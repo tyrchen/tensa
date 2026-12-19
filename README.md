@@ -190,7 +190,27 @@ Source: [`2026-12-17-m4-max-qwen4-1m-kv-snapshot.json`](benchmarks/results/2026-
 ---
 ## Quick Start
 
-### Apple Silicon (macOS — Native Metal 4 NAX)
+### One-Line Install (Recommended — Prebuilt macOS Apple Silicon & Linux CUDA)
+
+Downloads the latest GitHub Release binary (with the embedded 9-tab Tensa Studio UI), verifies its SHA-256 checksum, and installs `tensa` to `~/.local/bin` (or `/usr/local/bin` as root):
+
+```bash
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
+
+# Pin a specific version or custom directory
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.6.0 TENSA_INSTALL_DIR=/usr/local/bin sh
+
+# Verify Metal 4 NAX / NVIDIA CUDA SM80+ backend
+tensa hardware
+
+# Start unified server at 0.00 GiB idle GPU memory & open Studio UI
+tensa serve --open
+```
+
+- **macOS**: Apple Silicon (`arm64`) with native Metal 2/3/4 NAX.
+- **Linux (x86_64 / ARM64)**: prebuilt with `--features cuda` (dynamically loads `libcuda.so.1`, `libnvrtc.so`, and `libcublasLt.so` at runtime; requires an NVIDIA driver + `cuda-nvrtc`).
+
+### Build from Source — Apple Silicon (macOS — Native Metal 4 NAX)
 
 Prerequisites: Apple Silicon Mac (Xcode CLI tools for `xcrun metal`), Rust stable toolchain (`rustup`), and `pnpm` (for building the embedded Studio UI).
 
