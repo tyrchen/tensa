@@ -190,7 +190,27 @@
 ---
 ## 快速开始
 
-### Apple Silicon（macOS — 原生 Metal 4 NAX）
+### 一键安装（推荐 — 预编译 macOS Apple Silicon 与 Linux CUDA 二进制）
+
+自动识别系统架构，从 GitHub Releases 下载最新预编译单二进制（已内置 9 标签页 Tensa Studio 前端），自动校验 SHA-256 并安装到 `~/.local/bin`（root 用户为 `/usr/local/bin`）：
+
+```bash
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
+
+# 指定版本或自定义安装目录
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.6.0 TENSA_INSTALL_DIR=/usr/local/bin sh
+
+# 查看本机 Apple Metal / NVIDIA CUDA 硬件状态
+tensa hardware
+
+# 以 0.00 GiB 空闲显存启动统一服务（127.0.0.1:8420）并自动打开 Studio 界面
+tensa serve --open
+```
+
+- **macOS**：Apple Silicon（`arm64`），原生 Metal 2/3/4 NAX。
+- **Linux（x86_64 / ARM64）**：预编译开启 `--features cuda`（运行期动态加载 `libcuda.so.1`、`libnvrtc.so` 与 `libcublasLt.so`，需本机具备 NVIDIA 驱动及 `cuda-nvrtc`）。
+
+### 源码编译 — Apple Silicon（macOS — 原生 Metal 4 NAX）
 
 环境要求：Apple Silicon Mac（已安装 Xcode 命令行工具以提供 `xcrun metal`）、Rust 稳定版工具链（`rustup`）与 `pnpm`（用于构建内嵌 Studio 前端）。
 

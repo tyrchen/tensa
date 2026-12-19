@@ -472,6 +472,44 @@
         line-height: 1.62;
       }
 
+      /* Hero One-Line Install Bar */
+      .install-bar {
+        margin-top: 20px;
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        background: var(--code-bg);
+        color: var(--code-ink);
+        overflow: hidden;
+        max-width: 720px;
+      }
+      .install-bar-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 8px 14px;
+        font-size: 12px;
+        color: #b7b3a8;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      }
+      .install-bar-head a { color: #e58667; font-weight: 500; }
+      .install-bar-body {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        padding: 12px 14px;
+        overflow-x: auto;
+      }
+      .install-bar-body code {
+        background: transparent;
+        border: none;
+        padding: 0;
+        color: var(--code-ink);
+        font-size: 13.5px;
+        white-space: nowrap;
+      }
+
       /* Quickstart Tabs */
       .qs-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 14px; }
       .qs-tab {
@@ -526,6 +564,7 @@
           <a href="#models-hub" data-i18n="nav_hub">Model Hub &amp; Benchmarks</a>
           <a href="#quickstart" data-i18n="nav_qs">Quick Start</a>
           <a href="#architecture" data-i18n="nav_arch">Architecture</a>
+          <a href="https://github.com/tyrchen/tensa/releases" target="_blank" rel="noreferrer">Releases</a>
           <a href="https://github.com/tyrchen/tensa/tree/master/benchmarks" target="_blank" rel="noreferrer" data-i18n="nav_data">Raw JSONs</a>
           <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub</a>
         </nav>
@@ -547,7 +586,19 @@
         <div class="cta-row">
           <a class="btn-primary" href="#models-hub" data-i18n="cta_hub">Explore All Models &amp; Benchmarks</a>
           <a class="btn-secondary" href="#quickstart" data-i18n="cta_start">Quick Start</a>
+          <a class="btn-secondary" href="https://github.com/tyrchen/tensa/releases" target="_blank" rel="noreferrer" data-i18n="cta_releases">Releases ↗</a>
           <a class="btn-secondary" href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub ↗</a>
+        </div>
+
+        <div class="install-bar">
+          <div class="install-bar-head">
+            <span data-i18n="hero_install_label">One-Line Install · macOS Apple Silicon (Metal) &amp; Linux x86_64/ARM64 (CUDA)</span>
+            <a href="install.sh" target="_blank" rel="noreferrer">install.sh ↗</a>
+          </div>
+          <div class="install-bar-body">
+            <code id="heroInstallCmd">curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh</code>
+            <button class="copy-btn" type="button" data-copy="heroInstallCmd" data-i18n="copy">Copy</button>
+          </div>
         </div>
 
         <div class="kpi-grid">
@@ -2431,15 +2482,16 @@ curl -s http://127.0.0.1:8420/v1/decide -H "Content-Type: application/json" -d '
           </div>
 
           <div class="qs-tabs" role="tablist">
-            <button class="qs-tab active" type="button" data-qs="metal" data-i18n="qs_t_metal">Apple Silicon (Metal 4)</button>
-            <button class="qs-tab" type="button" data-qs="cuda" data-i18n="qs_t_cuda">NVIDIA GPU (CUDA)</button>
+            <button class="qs-tab active" type="button" data-qs="install" data-i18n="qs_t_install">One-Line Install</button>
+            <button class="qs-tab" type="button" data-qs="metal" data-i18n="qs_t_metal">Apple Silicon (Build)</button>
+            <button class="qs-tab" type="button" data-qs="cuda" data-i18n="qs_t_cuda">NVIDIA GPU (Build)</button>
             <button class="qs-tab" type="button" data-qs="cli" data-i18n="qs_t_cli">Unified Lifecycle CLI</button>
             <button class="qs-tab" type="button" data-qs="claude" data-i18n="qs_t_claude">Claude Code &amp; Studio</button>
           </div>
 
           <div class="code-card">
             <div class="code-head">
-              <span id="qsLabel">Apple Silicon (macOS — Native Metal 4 NAX)</span>
+              <span id="qsLabel">One-Line Install (macOS Apple Silicon &amp; Linux CUDA)</span>
               <button class="copy-btn" type="button" id="qsCopyBtn" data-i18n="copy">Copy</button>
             </div>
             <pre><code id="qsCode"></code></pre>
@@ -2521,6 +2573,8 @@ curl -s http://127.0.0.1:8420/v1/decide -H "Content-Type: application/json" -d '
         </div>
         <div style="display:flex;gap:18px;">
           <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub</a>
+          <a href="https://github.com/tyrchen/tensa/releases" target="_blank" rel="noreferrer">Releases</a>
+          <a href="install.sh" target="_blank" rel="noreferrer">install.sh</a>
           <a href="https://github.com/tyrchen/tensa/blob/master/README.md" target="_blank" rel="noreferrer">README (EN)</a>
           <a href="https://github.com/tyrchen/tensa/blob/master/README.zh-CN.md" target="_blank" rel="noreferrer">README (中文)</a>
           <a href="https://github.com/tyrchen/tensa/tree/master/benchmarks/results" target="_blank" rel="noreferrer" data-i18n="nav_data">Raw JSONs</a>
@@ -2530,6 +2584,21 @@ curl -s http://127.0.0.1:8420/v1/decide -H "Content-Type: application/json" -d '
 
     <script>
       const QS_SNIPPETS = {
+        install: {
+          en: "One-Line Install (Prebuilt macOS Apple Silicon Metal & Linux CUDA)",
+          zh: "一键安装（预编译 macOS Apple Silicon Metal 与 Linux CUDA）",
+          code: `# Install latest release (auto-detects macOS arm64 / Linux CUDA, verifies SHA-256)
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
+
+# Or pin a specific version / custom install directory
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.6.0 sh
+
+# Verify Apple Metal / NVIDIA CUDA GPU backend
+tensa hardware
+
+# Start unified server at 0.00 GiB idle GPU memory & open embedded 9-tab Studio UI
+tensa serve --open`,
+        },
         metal: {
           en: "Apple Silicon (macOS — Native Metal 4 NAX)",
           zh: "Apple Silicon（macOS 原生 Metal 4 NAX）",
@@ -2615,6 +2684,8 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         hero_lead: "大语言模型、全双工实时语音对话、System-1 文本与多图结构化决策、双轨语音识别、48 kHz 语音合成、情感音色克隆、立体声音乐、音视频联合生成、文生图与图像矢量化——全部收敛到单个 Rust CLI、内嵌 9 标签页 Studio 工作台与冷启动/卸载均归零 0.00 GiB 的按需显存引擎。",
         cta_hub: "按模型切换查看架构与评测",
         cta_start: "快速开始",
+        cta_releases: "发行版 ↗",
+        hero_install_label: "一键安装 · macOS Apple Silicon（Metal）与 Linux x86_64/ARM64（CUDA）",
         kpi1_l: "同机 A100-80GB HTTP/SSE 横评",
         kpi1_s: "Greedy 与 temp=0.7 全 16/16 档位全胜（异构与同题 B=1..32）· 启动快 7.1× · 卸载归零 0 MiB",
         kpi2_l: "A100-80GB RFC-132（HTTP / 引擎）",
@@ -2736,8 +2807,9 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         qs_eyebrow: "快速开始与统一 CLI",
         qs_title: "零 Python，单二进制，安静清爽的 CLI。",
         qs_desc: "下方每一条 <code>tensa</code> 命令都会被 <code>cargo test -p tensa-cli</code> 自动喂给 <code>clap</code> 校验，确保文档永不与实际二进制脱节。",
-        qs_t_metal: "Apple Silicon（Metal 4）",
-        qs_t_cuda: "NVIDIA GPU（CUDA）",
+        qs_t_install: "一键安装（推荐）",
+        qs_t_metal: "Apple Silicon（源码编译）",
+        qs_t_cuda: "NVIDIA GPU（源码编译）",
         qs_t_cli: "统一生命周期 CLI",
         qs_t_claude: "Claude Code 与 Studio",
         arch_eyebrow: "遵循开闭原则（OCP）的工作区架构",
@@ -2764,7 +2836,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
       };
 
       let lang = "en";
-      let activeQs = "metal";
+      let activeQs = "install";
       const enCache = {};
       const svgEnCache = {};
 

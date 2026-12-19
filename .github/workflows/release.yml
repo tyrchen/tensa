@@ -1,0 +1,225 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing git tag to build and publish (e.g. v0.6.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify-tag:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Determine release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          case "$TAG" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *)
+              echo "Tag '$TAG' must follow SemVer vX.Y.Z" >&2
+              exit 1
+              ;;
+          esac
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - name: Verify Cargo.toml workspace version matches tag
+        env:
+          EXPECTED: ${{ steps.meta.outputs.version }}
+        run: |
+          ACTUAL="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "Cargo.toml [workspace.package].version ($ACTUAL) != tag version ($EXPECTED)" >&2
+            exit 1
+          fi
+          echo "Verified workspace version == $ACTUAL"
+
+      - name: Ensure release tag does not already exist (immutable releases)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "GitHub Release $TAG already exists; bump version and push a new tag instead of overwriting." >&2
+            exit 1
+          fi
+
+  build:
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            cargo_features: ""
+            sha_cmd: "shasum -a 256"
+          - name: linux-x86_64-cuda
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu-cuda
+            cargo_features: "--features cuda"
+            sha_cmd: "sha256sum"
+          - name: linux-arm64-cuda
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu-cuda
+            cargo_features: "--features cuda"
+            sha_cmd: "sha256sum"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.verify-tag.outputs.tag }}
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/studio/pnpm-lock.yaml
+
+      - name: Build embedded 9-tab Tensa Studio UI
+        working-directory: apps/studio
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache Cargo build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install Linux build essentials
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+
+      - name: Build release binary (${{ matrix.target }})
+        run: cargo build --release --locked -p tensa-cli ${{ matrix.cargo_features }} --bin tensa
+
+      - name: Smoke-test binary version
+        run: |
+          ./target/release/tensa --version
+          ./target/release/tensa --help >/dev/null
+
+      - name: Package tarball and SHA-256 checksum
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          SHA_CMD: ${{ matrix.sha_cmd }}
+        run: |
+          PKG="tensa-${TAG}-${TARGET}"
+          STAGE="dist/${PKG}"
+          rm -rf dist
+          mkdir -p "$STAGE"
+          cp target/release/tensa "$STAGE/tensa"
+          cp README.md README.zh-CN.md LICENSE.md CHANGELOG.md "$STAGE/"
+          chmod 755 "$STAGE/tensa"
+          COPYFILE_DISABLE=1 tar -C dist -czf "dist/${PKG}.tar.gz" "$PKG"
+          (cd dist && $SHA_CMD "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          ls -lh "dist/${PKG}.tar.gz" "dist/${PKG}.tar.gz.sha256"
+          cat "dist/${PKG}.tar.gz.sha256"
+
+      - name: Upload release artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: tensa-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  publish:
+    needs: [verify-tag, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        run: |
+          cd artifacts
+          cat *.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          cat > release-notes.md <<EOF
+          ## One-Line Install
+
+          \`\`\`sh
+          curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
+          \`\`\`
+
+          Pin this exact release:
+
+          \`\`\`sh
+          curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=${TAG} sh
+          \`\`\`
+
+          ## Prebuilt Binaries (Embedded 9-Tab Studio UI Included)
+
+          | Platform | Artifact | GPU Backend |
+          | :--- | :--- | :--- |
+          | macOS Apple Silicon (M1–M5) | \`tensa-${TAG}-aarch64-apple-darwin.tar.gz\` | Native Metal 2/3/4 NAX |
+          | Linux x86_64 (glibc >= 2.35) | \`tensa-${TAG}-x86_64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM80+ / SM89+ Tensor Cores (dynamic \`libcuda\` / \`libnvrtc\`) |
+          | Linux ARM64 (Grace / DGX Spark) | \`tensa-${TAG}-aarch64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM80+ / SM90+ / SM120 Tensor Cores |
+
+          ### SHA-256 Checksums
+
+          \`\`\`
+          $(cat artifacts/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          gh release create "$TAG" \
+            artifacts/*.tar.gz \
+            artifacts/*.tar.gz.sha256 \
+            artifacts/SHA256SUMS.txt \
+            --title "tensa ${TAG}" \
+            --notes-file release-notes.md \
+            --generate-notes
