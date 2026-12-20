@@ -86,7 +86,7 @@ jobs:
             cargo_features: ""
             sha_cmd: "shasum -a 256"
           - name: linux-x86_64-cuda
-            os: ubuntu-22.04
+            os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu-cuda
             cargo_features: "--features cuda"
             sha_cmd: "sha256sum"
@@ -159,7 +159,7 @@ jobs:
           cat "dist/${PKG}.tar.gz.sha256"
 
       - name: Upload release artifact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: tensa-${{ matrix.target }}
           path: |
@@ -172,7 +172,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform artifacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
@@ -206,7 +206,7 @@ jobs:
           | Platform | Artifact | GPU Backend |
           | :--- | :--- | :--- |
           | macOS Apple Silicon (M1–M5) | \`tensa-${TAG}-aarch64-apple-darwin.tar.gz\` | Native Metal 2/3/4 NAX |
-          | Linux x86_64 (glibc >= 2.35) | \`tensa-${TAG}-x86_64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM80+ / SM89+ Tensor Cores (dynamic \`libcuda\` / \`libnvrtc\`) |
+          | Linux x86_64 (glibc >= 2.39) | \`tensa-${TAG}-x86_64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM80+ / SM89+ Tensor Cores (dynamic \`libcuda\` / \`libnvrtc\`) |
           | Linux ARM64 (Grace / DGX Spark) | \`tensa-${TAG}-aarch64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM80+ / SM90+ / SM120 Tensor Cores |
 
           ### SHA-256 Checksums

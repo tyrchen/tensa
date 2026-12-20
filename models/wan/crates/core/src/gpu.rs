@@ -1425,34 +1425,30 @@ impl LoraMergeScratch {
         down_bytes: usize,
         delta_bytes: usize,
     ) -> Result<()> {
-        if self.up_buf.as_ref().is_none_or(|b| b.byte_len() < up_bytes) {
-            if let Some(old) = self.up_buf.replace(gpu.alloc_buffer(up_bytes.max(16))?) {
-                self.retired.push(old);
-            }
+        if self.up_buf.as_ref().is_none_or(|b| b.byte_len() < up_bytes)
+            && let Some(old) = self.up_buf.replace(gpu.alloc_buffer(up_bytes.max(16))?)
+        {
+            self.retired.push(old);
         }
         if self
             .down_t_buf
             .as_ref()
             .is_none_or(|b| b.byte_len() < down_bytes)
-        {
-            if let Some(old) = self
+            && let Some(old) = self
                 .down_t_buf
                 .replace(gpu.alloc_buffer(down_bytes.max(16))?)
-            {
-                self.retired.push(old);
-            }
+        {
+            self.retired.push(old);
         }
         if self
             .delta_bf16_buf
             .as_ref()
             .is_none_or(|b| b.byte_len() < delta_bytes)
-        {
-            if let Some(old) = self
+            && let Some(old) = self
                 .delta_bf16_buf
                 .replace(gpu.alloc_buffer(delta_bytes.max(16))?)
-            {
-                self.retired.push(old);
-            }
+        {
+            self.retired.push(old);
         }
         if self.scale_scratch.is_none() {
             self.scale_scratch = Some(gpu.alloc_buffer(2048)?);

@@ -96,6 +96,37 @@ jobs:
       - name: Check dependencies (advisories, licenses, bans, sources)
         run: cargo deny check
 
+  build-linux-cuda:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Linux build essentials
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-linux-cuda
+      - name: Lint CUDA-enabled workspace targets on Linux
+        run: >-
+          cargo clippy
+          -p tensa-core
+          -p tensa-cuda
+          -p tensa-ops
+          -p tensa-runtime
+          -p tensa-server
+          -p tensa-cli
+          -p wan-core
+          -p wan-dit
+          -p wan-umt5
+          -p wan-vae
+          -p wan-pipeline
+          --features cuda
+          --all-targets
+          -- -D warnings
+
   studio-native:
     runs-on: macos-15
     defaults:
