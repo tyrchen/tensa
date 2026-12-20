@@ -198,7 +198,7 @@
 curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
 
 # 指定版本或自定义安装目录
-curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.6.0 TENSA_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.6.2 TENSA_INSTALL_DIR=/usr/local/bin sh
 
 # 查看本机 Apple Metal / NVIDIA CUDA 硬件状态
 tensa hardware
