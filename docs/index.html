@@ -71,9 +71,10 @@
       }
 
       * { box-sizing: border-box; }
-      html { scroll-behavior: smooth; }
+      html { scroll-behavior: smooth; overflow-x: clip; }
       body {
         margin: 0;
+        overflow-x: clip;
         background: var(--bg);
         color: var(--ink);
         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, "PingFang SC", "Hiragino Sans GB", sans-serif;
@@ -114,6 +115,18 @@
       .nav { display: flex; align-items: center; justify-content: space-between; height: 62px; gap: 16px; }
       .brand { display: inline-flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 650; font-size: 18px; letter-spacing: -0.015em; }
       .brand:hover { text-decoration: none; }
+      .ver-chip {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: var(--surface);
+        border: 1px solid var(--border);
+        color: var(--muted);
+        transition: border-color 0.15s, color 0.15s;
+      }
+      .ver-chip:hover { border-color: var(--accent); color: var(--accent); text-decoration: none; }
       .nav-links { display: flex; align-items: center; gap: 22px; font-size: 14px; }
       .nav-links a { color: var(--muted); font-weight: 500; }
       .nav-links a:hover { color: var(--ink); text-decoration: none; }
@@ -132,66 +145,144 @@
       .pill-btn:hover { border-color: var(--accent); }
 
       /* Hero */
-      .hero { padding: 54px 0 42px; text-align: center; }
+      .hero-wrap {
+        position: relative;
+        background:
+          radial-gradient(ellipse 68% 54% at 50% -12%, color-mix(in srgb, var(--accent) 12%, transparent), transparent 72%),
+          radial-gradient(ellipse 42% 36% at 82% 8%, color-mix(in srgb, var(--cuda) 7%, transparent), transparent 70%);
+      }
+      .hero { padding: 58px 0 46px; text-align: center; }
       .badge {
         display: inline-flex;
         align-items: center;
         gap: 8px;
+        max-width: 100%;
+        flex-wrap: wrap;
+        justify-content: center;
         padding: 6px 15px;
         border-radius: 999px;
-        background: var(--accent-soft);
+        background: var(--surface-2);
+        border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border));
         color: var(--accent);
         font-size: 12.5px;
         font-weight: 600;
-        margin-bottom: 18px;
+        margin-bottom: 20px;
+        box-shadow: 0 1px 3px rgba(20, 20, 19, 0.04);
+      }
+      .badge-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: var(--accent);
+        box-shadow: 0 0 0 3px var(--accent-soft);
       }
       .hero h1 {
-        margin: 0 auto 14px;
-        max-width: 1040px;
-        font-size: clamp(2.1rem, 4.2vw, 3.45rem);
-        line-height: 1.1;
+        margin: 0 auto 16px;
+        max-width: 920px;
+        font-size: clamp(2.2rem, 4.1vw, 3.55rem);
+        line-height: 1.08;
         font-weight: 500;
-        letter-spacing: -0.025em;
+        letter-spacing: -0.028em;
       }
-      .hero p.lead { margin: 0 auto 26px; max-width: 860px; font-size: 16.5px; color: var(--muted); }
-      .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 12px; margin-bottom: 36px; }
+      .hero p.lead {
+        margin: 0 auto 28px;
+        max-width: 780px;
+        font-size: 16px;
+        line-height: 1.68;
+        color: var(--muted);
+      }
+      .cta-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-bottom: 42px; }
       .btn-primary {
         display: inline-flex; align-items: center; gap: 8px;
         background: var(--accent); color: #fff;
-        padding: 11px 22px; border-radius: 12px; font-weight: 600; font-size: 14px;
-        transition: background 0.15s, transform 0.1s;
+        padding: 11px 22px; border-radius: 11px; font-weight: 600; font-size: 13.8px;
+        box-shadow: 0 4px 14px -4px color-mix(in srgb, var(--accent) 55%, transparent);
+        transition: background 0.15s, transform 0.12s, box-shadow 0.15s;
       }
-      .btn-primary:hover { background: var(--accent-hover); text-decoration: none; transform: translateY(-1px); }
+      .btn-primary:hover {
+        background: var(--accent-hover);
+        text-decoration: none;
+        transform: translateY(-1px);
+        box-shadow: 0 8px 20px -6px color-mix(in srgb, var(--accent) 60%, transparent);
+      }
       .btn-secondary {
         display: inline-flex; align-items: center; gap: 8px;
         background: var(--surface-2); color: var(--ink); border: 1px solid var(--border);
-        padding: 11px 20px; border-radius: 12px; font-weight: 600; font-size: 14px;
-        transition: border-color 0.15s, transform 0.1s;
+        padding: 11px 19px; border-radius: 11px; font-weight: 600; font-size: 13.8px;
+        transition: border-color 0.15s, transform 0.12s, background 0.15s;
       }
       .btn-secondary:hover { border-color: var(--accent); text-decoration: none; transform: translateY(-1px); }
 
       /* KPI Grid */
-      .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; text-align: left; }
+      .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 16px; text-align: left; }
       .kpi-card {
+        position: relative;
+        overflow: hidden;
         background: var(--surface-2);
         border: 1px solid var(--border);
         border-radius: 15px;
-        padding: 18px 20px;
+        padding: 20px 22px 19px;
+        box-shadow: 0 1px 3px rgba(20, 20, 19, 0.03);
+        transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
       }
-      .kpi-val { font-size: clamp(22px, 2vw, 29px); font-weight: 650; letter-spacing: -0.02em; color: var(--ink); line-height: 1.15; }
+      .kpi-card::before {
+        content: "";
+        position: absolute;
+        top: 0;
+        left: 0;
+        right: 0;
+        height: 2.5px;
+        background: var(--kpi-tone, var(--accent));
+        opacity: 0.85;
+      }
+      .kpi-card:hover {
+        border-color: color-mix(in srgb, var(--kpi-tone, var(--accent)) 45%, var(--border));
+        transform: translateY(-1px);
+        box-shadow: 0 8px 22px -12px rgba(20, 20, 19, 0.14);
+      }
+      .kpi-val {
+        font-size: clamp(22px, 2vw, 29px);
+        font-weight: 650;
+        letter-spacing: -0.025em;
+        font-variant-numeric: tabular-nums;
+        color: var(--ink);
+        line-height: 1.15;
+      }
       .kpi-val span.accent { color: var(--accent); }
       .kpi-val span.cuda { color: var(--cuda); }
       .kpi-val span.metal { color: var(--metal); }
-      .kpi-label { margin-top: 7px; font-size: 13.5px; font-weight: 600; color: var(--ink); }
-      .kpi-sub { margin-top: 4px; font-size: 12px; color: var(--muted); line-height: 1.45; }
+      .kpi-label { margin-top: 8px; font-size: 13.5px; font-weight: 650; color: var(--ink); }
+      .kpi-sub { margin-top: 5px; font-size: 12.2px; color: var(--muted); line-height: 1.5; }
 
       /* Sections */
-      section { padding: 52px 0; border-top: 1px solid var(--border); }
+      section { padding: 54px 0; border-top: 1px solid var(--border); }
       .sec-header {
-        display: flex; align-items: flex-end; justify-content: space-between; gap: 20px;
-        flex-wrap: wrap; margin-bottom: 22px;
+        display: flex; align-items: flex-end; justify-content: space-between; gap: 24px;
+        flex-wrap: wrap; margin-bottom: 24px;
       }
-      .sec-header-text { max-width: 900px; }
+      .sec-header-text { flex: 1 1 520px; max-width: 720px; }
+      .sec-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        align-items: center;
+        justify-content: flex-end;
+        max-width: 460px;
+      }
+      .sec-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 11px;
+        border-radius: 999px;
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        font-size: 11.8px;
+        font-weight: 600;
+        color: var(--muted);
+        white-space: nowrap;
+      }
+      .sec-chip b { color: var(--ink); font-weight: 650; }
       .eyebrow {
         font-size: 11.5px; font-weight: 700; text-transform: uppercase;
         letter-spacing: 0.08em; color: var(--accent); margin-bottom: 8px;
@@ -416,7 +507,9 @@
       th, td { padding: 12px 15px; text-align: left; border-bottom: 1px solid var(--border); vertical-align: top; }
       th { font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--subtle); background: var(--surface); font-weight: 650; white-space: nowrap; }
       tr:last-child td { border-bottom: none; }
-      td.num, th.num { text-align: right; white-space: nowrap; }
+      tbody tr { transition: background 0.12s ease; }
+      tbody tr:hover { background: color-mix(in srgb, var(--surface) 58%, transparent); }
+      td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
       .jump-btn {
         border: 1px solid var(--border);
         background: var(--surface);
@@ -474,40 +567,97 @@
 
       /* Hero One-Line Install Bar */
       .install-bar {
-        margin-top: 20px;
-        border: 1px solid var(--border);
-        border-radius: 12px;
+        margin: 0 auto 24px;
+        width: 100%;
+        max-width: 720px;
+        text-align: left;
+        border: 1px solid color-mix(in srgb, var(--ink) 16%, var(--border));
+        border-radius: 14px;
         background: var(--code-bg);
         color: var(--code-ink);
         overflow: hidden;
-        max-width: 720px;
+        box-shadow: 0 14px 34px -16px rgba(20, 20, 19, 0.28), 0 2px 6px rgba(20, 20, 19, 0.08);
+      }
+      html.dark .install-bar {
+        border-color: rgba(255, 255, 255, 0.12);
+        box-shadow: 0 16px 38px -16px rgba(0, 0, 0, 0.65);
       }
       .install-bar-head {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        padding: 8px 14px;
+        padding: 9px 16px;
         font-size: 12px;
         color: #b7b3a8;
+        background: rgba(255, 255, 255, 0.03);
         border-bottom: 1px solid rgba(255, 255, 255, 0.08);
       }
-      .install-bar-head a { color: #e58667; font-weight: 500; }
+      .install-platforms {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .install-tag {
+        font-size: 11px;
+        font-weight: 600;
+        padding: 2px 8px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.07);
+        color: #dedad0;
+      }
+      .install-tag.cuda { background: rgba(82, 188, 137, 0.16); color: #7cd4a8; }
+      .install-tag.metal { background: rgba(114, 169, 232, 0.16); color: #96c2f2; }
+      .install-bar-head a { color: #e58667; font-weight: 500; white-space: nowrap; }
       .install-bar-body {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 12px;
-        padding: 12px 14px;
+        padding: 13px 16px;
+      }
+      .install-cmd-wrap {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        flex: 1 1 auto;
+        min-width: 0;
         overflow-x: auto;
+        scrollbar-width: none;
+      }
+      .install-cmd-wrap::-webkit-scrollbar { display: none; }
+      .install-prompt {
+        color: #e58667;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-weight: 700;
+        font-size: 13.5px;
+        user-select: none;
       }
       .install-bar-body code {
         background: transparent;
         border: none;
         padding: 0;
         color: var(--code-ink);
-        font-size: 13.5px;
+        font-size: 13.8px;
         white-space: nowrap;
+      }
+      .install-copy-btn {
+        border: 1px solid rgba(229, 134, 103, 0.45);
+        background: rgba(229, 134, 103, 0.14);
+        color: #f6c2b0;
+        border-radius: 8px;
+        padding: 5px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        cursor: pointer;
+        flex-shrink: 0;
+        transition: background 0.15s, border-color 0.15s, color 0.15s;
+      }
+      .install-copy-btn:hover {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
       }
 
       /* Quickstart Tabs */
@@ -547,19 +697,26 @@
       @media (max-width: 720px) {
         .nav-links { display: none; }
         .kpi-grid, .spec-grid, .pillar-grid { grid-template-columns: 1fr; }
+        .hero { padding: 36px 0 32px; }
+        .badge { font-size: 11.5px; padding: 5px 12px; }
+        .install-bar-body code { font-size: 12.2px; }
+        .sec-meta { justify-content: flex-start; max-width: none; }
       }
     </style>
   </head>
   <body>
     <header>
       <div class="container nav">
-        <a class="brand" href="#">
-          <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <rect width="32" height="32" rx="8" fill="#D97757" />
-            <path d="M9 11h14M16 11v12M11.5 17.5h9" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round" />
-          </svg>
-          <span>tensa</span>
-        </a>
+        <div style="display:inline-flex;align-items:center;gap:10px;">
+          <a class="brand" href="#">
+            <svg width="28" height="28" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="#D97757" />
+              <path d="M9 11h14M16 11v12M11.5 17.5h9" stroke="#FAF9F5" stroke-width="2.5" stroke-linecap="round" />
+            </svg>
+            <span>tensa</span>
+          </a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.6.1</a>
+        </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="#models-hub" data-i18n="nav_hub">Model Hub &amp; Benchmarks</a>
           <a href="#quickstart" data-i18n="nav_qs">Quick Start</a>
@@ -577,50 +734,63 @@
 
     <main>
       <!-- Hero -->
-      <div class="container hero">
-        <div class="badge" data-i18n="hero_badge">Pure Rust · Zero Python · Zero MLX · Apple Metal 4 NAX + NVIDIA CUDA SM80+</div>
-        <h1 class="serif" data-i18n="hero_title">One native GPU runtime for 10 multimodal model families.</h1>
-        <p class="lead" data-i18n="hero_lead">
-          LLM, full-duplex realtime voice agent, System-1 text &amp; vision decision routing, ASR, 48 kHz TTS, expressive voice cloning, stereo music, joint audio-video diffusion, text-to-image, and semantic SVG — unified in one Rust CLI, one embedded 9-tab Studio UI, and one on-demand GPU engine that boots and unloads to 0.00 GiB.
-        </p>
-        <div class="cta-row">
-          <a class="btn-primary" href="#models-hub" data-i18n="cta_hub">Explore All Models &amp; Benchmarks</a>
-          <a class="btn-secondary" href="#quickstart" data-i18n="cta_start">Quick Start</a>
-          <a class="btn-secondary" href="https://github.com/tyrchen/tensa/releases" target="_blank" rel="noreferrer" data-i18n="cta_releases">Releases ↗</a>
-          <a class="btn-secondary" href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub ↗</a>
-        </div>
+      <div class="hero-wrap">
+        <div class="container hero">
+          <div class="badge">
+            <span class="badge-dot" aria-hidden="true"></span>
+            <span data-i18n="hero_badge">Pure Rust · Zero Python · Zero MLX · Apple Metal 4 NAX + NVIDIA CUDA SM80+</span>
+          </div>
+          <h1 class="serif" data-i18n="hero_title">One native GPU runtime for 11 multimodal model families.</h1>
+          <p class="lead" data-i18n="hero_lead">
+            LLM, full-duplex realtime voice agent, System-1 text &amp; vision routing, ASR, 48 kHz TTS, voice cloning, stereo music, Wan 2.2 FP8 &amp; LTX-2.5 video diffusion, text-to-image, and semantic SVG — unified in one Rust binary with an embedded 9-tab Studio UI and 0.00 GiB idle GPU memory.
+          </p>
 
-        <div class="install-bar">
-          <div class="install-bar-head">
-            <span data-i18n="hero_install_label">One-Line Install · macOS Apple Silicon (Metal) &amp; Linux x86_64/ARM64 (CUDA)</span>
-            <a href="install.sh" target="_blank" rel="noreferrer">install.sh ↗</a>
+          <div class="install-bar">
+            <div class="install-bar-head">
+              <div class="install-platforms">
+                <span data-i18n="hero_install_label">One-Line Install</span>
+                <span class="install-tag metal">macOS Apple Silicon</span>
+                <span class="install-tag cuda">Linux x86_64 / ARM64 CUDA</span>
+              </div>
+              <a href="install.sh" target="_blank" rel="noreferrer">install.sh ↗</a>
+            </div>
+            <div class="install-bar-body">
+              <div class="install-cmd-wrap">
+                <span class="install-prompt" aria-hidden="true">$</span>
+                <code id="heroInstallCmd">curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh</code>
+              </div>
+              <button class="install-copy-btn" type="button" data-copy="heroInstallCmd" data-i18n="copy">Copy</button>
+            </div>
           </div>
-          <div class="install-bar-body">
-            <code id="heroInstallCmd">curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh</code>
-            <button class="copy-btn" type="button" data-copy="heroInstallCmd" data-i18n="copy">Copy</button>
-          </div>
-        </div>
 
-        <div class="kpi-grid">
-          <div class="kpi-card">
-            <div class="kpi-val"><span class="cuda">1.17–2.18×</span> vs vLLM</div>
-            <div class="kpi-label" data-i18n="kpi1_l">Same-Host A100-80GB HTTP/SSE</div>
-            <div class="kpi-sub" data-i18n="kpi1_s">Wins 16/16 Greedy &amp; temp=0.7 points (B=1..32 Distinct &amp; Same) · 7.1× faster start · 0 MiB unload</div>
+          <div class="cta-row">
+            <a class="btn-primary" href="#models-hub" data-i18n="cta_hub">Explore All Models &amp; Benchmarks</a>
+            <a class="btn-secondary" href="#quickstart" data-i18n="cta_start">Quick Start</a>
+            <a class="btn-secondary" href="https://github.com/tyrchen/tensa/releases" target="_blank" rel="noreferrer" data-i18n="cta_releases">Releases ↗</a>
+            <a class="btn-secondary" href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub ↗</a>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-val"><span class="cuda">3,503</span> / <span class="accent">4,392</span> tok/s</div>
-            <div class="kpi-label" data-i18n="kpi2_l">A100-80GB RFC-132 (HTTP / Engine)</div>
-            <div class="kpi-sub" data-i18n="kpi2_s">HTTP B=32: 2,432 Distinct · 3,503 Same (4,030 burst) · Engine B=32 K=2: 3,257 Distinct / 4,392 Peak</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-val"><span class="metal">132.2</span> → <span class="metal">370.6</span> tok/s</div>
-            <div class="kpi-label" data-i18n="kpi3_l">Apple M5 Pro 64 GB (Metal 4 NAX)</div>
-            <div class="kpi-sub" data-i18n="kpi3_s">3.86× faster than mlx-vlm at B=1; B=8 lossless 8b hits 315 tok/s (259 / 254 HTTP temp=0.7)</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-val"><span class="accent">10</span> Models · <span class="cuda">0.00</span> GiB</div>
-            <div class="kpi-label" data-i18n="kpi4_l">Verified Zero-Leak On-Demand Lifecycle</div>
-            <div class="kpi-sub" data-i18n="kpi4_s">Single Rust binary + embedded 9-tab Studio UI (incl. Realtime &amp; Decide); unloads to 0.00 GiB</div>
+
+          <div class="kpi-grid">
+            <div class="kpi-card" style="--kpi-tone: var(--cuda);">
+              <div class="kpi-val"><span class="cuda">1.17–2.18×</span> vs vLLM</div>
+              <div class="kpi-label" data-i18n="kpi1_l">Same-Host A100-80GB HTTP/SSE</div>
+              <div class="kpi-sub" data-i18n="kpi1_s">Wins 16/16 Greedy &amp; temp=0.7 points (B=1..32 Distinct &amp; Same) · 7.1× faster start · 0 MiB unload</div>
+            </div>
+            <div class="kpi-card" style="--kpi-tone: var(--accent);">
+              <div class="kpi-val"><span class="cuda">3,503</span> / <span class="accent">4,392</span> tok/s</div>
+              <div class="kpi-label" data-i18n="kpi2_l">A100-80GB RFC-132 (HTTP / Engine)</div>
+              <div class="kpi-sub" data-i18n="kpi2_s">HTTP B=32: 2,432 Distinct · 3,503 Same (4,030 burst) · Engine B=32 K=2: 3,257 Distinct / 4,392 Peak</div>
+            </div>
+            <div class="kpi-card" style="--kpi-tone: var(--metal);">
+              <div class="kpi-val"><span class="metal">132.2</span> → <span class="metal">370.6</span> tok/s</div>
+              <div class="kpi-label" data-i18n="kpi3_l">Apple M5 Pro 64 GB (Metal 4 NAX)</div>
+              <div class="kpi-sub" data-i18n="kpi3_s">3.86× faster than mlx-vlm at B=1; B=8 lossless 8b hits 315 tok/s (259 / 254 HTTP temp=0.7)</div>
+            </div>
+            <div class="kpi-card" style="--kpi-tone: var(--purple);">
+              <div class="kpi-val"><span class="accent">15.2 s</span> · <span class="cuda">0.00</span> GiB</div>
+              <div class="kpi-label" data-i18n="kpi4_l">Wan 2.2 14B FP8 &amp; Zero-Leak Lifecycle</div>
+              <div class="kpi-sub" data-i18n="kpi4_s">277.9 TFLOP/s (89.1% A100 peak) · 33f 15.2s / 81f 56.0s · all 11 model families unload to 0.00 GiB</div>
+            </div>
           </div>
         </div>
       </div>
@@ -636,6 +806,12 @@
                 Every chart enforces one strict methodology per panel: identical GPU, identical protocol (HTTP/SSE never mixed with pure engine micro-benchmarks), and identical workload distribution (Distinct multi-user prompts never mixed with SamePrompt bursts). All raw JSONs live in <code>benchmarks/results/</code>.
               </p>
             </div>
+            <div class="sec-meta">
+              <span class="sec-chip"><b>A100</b> 80GB / 40GB</span>
+              <span class="sec-chip"><b>G4</b> Blackwell 96GB</span>
+              <span class="sec-chip"><b>M5 Pro</b> Metal 4 NAX</span>
+              <span class="sec-chip"><b>0.00 GiB</b> Unload</span>
+            </div>
           </div>
 
           <!-- Sticky Tab Strip -->
@@ -643,7 +819,7 @@
             <div class="hub-tabs" role="tablist" aria-label="Model Tabs">
               <button class="hub-tab active" role="tab" aria-selected="true" data-tab="overview">
                 <span data-i18n="tab_overview">Overview</span>
-                <span class="tab-sub">9 Tabs</span>
+                <span class="tab-sub">11 Models</span>
               </button>
               <button class="hub-tab" role="tab" aria-selected="false" data-tab="qwen4">
                 <span>Qwen4-35B-A3B</span>
@@ -764,6 +940,14 @@
                     <td class="num"><strong>1.49× RT</strong> (20.1 s / 30 s stereo)<br /><span style="color:var(--muted)">7.25 s (10 s) · 12.07 s (15 s, 4.06×)</span></td>
                     <td class="num">7.10–7.26 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="music" data-i18n="btn_inspect">Inspect →</button></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Wan 2.2 FP8</strong></td>
+                    <td><span data-i18n="cap_wan">14B MoE I2V/T2V Video Diffusion</span><br /><code class="mono">Wan2.2-I2V-A14B-FP8 + LightX2V</code></td>
+                    <td class="num"><strong>Metal 4 NAX</strong> (4/4 GPU tests)<br /><span style="color:var(--muted)">Native F8E4M3 · 3D RoPE · 3D VAE</span></td>
+                    <td class="num"><strong>15.18 s</strong> (33f) · <strong>55.97 s</strong> (81f 4s)<br /><span style="color:var(--muted)">A100-40GB · 277.9 TFLOP/s (89.1%)</span></td>
+                    <td class="num">38.1 GiB → <span class="yes">0.00 GiB</span></td>
+                    <td class="num"><a class="jump-btn" href="#quickstart" data-i18n="btn_try">Quick Start →</a></td>
                   </tr>
                   <tr>
                     <td><strong>LTX-2.5</strong></td>
@@ -2591,7 +2775,7 @@ curl -s http://127.0.0.1:8420/v1/decide -H "Content-Type: application/json" -d '
 curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
 
 # Or pin a specific version / custom install directory
-curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.6.0 sh
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.6.1 sh
 
 # Verify Apple Metal / NVIDIA CUDA GPU backend
 tensa hardware
@@ -2680,20 +2864,20 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         nav_arch: "系统架构",
         nav_data: "原始 JSON",
         hero_badge: "纯 Rust · 零 Python · 零 MLX · Apple Metal 4 NAX + NVIDIA CUDA SM80+",
-        hero_title: "一套原生 GPU 推理平台，统一驾驭 10 大多模态模型家族。",
-        hero_lead: "大语言模型、全双工实时语音对话、System-1 文本与多图结构化决策、双轨语音识别、48 kHz 语音合成、情感音色克隆、立体声音乐、音视频联合生成、文生图与图像矢量化——全部收敛到单个 Rust CLI、内嵌 9 标签页 Studio 工作台与冷启动/卸载均归零 0.00 GiB 的按需显存引擎。",
+        hero_title: "一套原生 GPU 推理平台，统一驾驭 11 大多模态模型家族。",
+        hero_lead: "大语言模型、全双工实时语音对话、System-1 文本与多图路由、双轨语音识别、48 kHz 语音合成、音色克隆、立体声音乐、Wan 2.2 FP8 与 LTX-2.5 视频扩散、文生图与图像矢量化——全部收敛到单个 Rust 二进制、内嵌 9 标签页 Studio 工作台与 0.00 GiB 空闲显存引擎。",
         cta_hub: "按模型切换查看架构与评测",
         cta_start: "快速开始",
         cta_releases: "发行版 ↗",
-        hero_install_label: "一键安装 · macOS Apple Silicon（Metal）与 Linux x86_64/ARM64（CUDA）",
+        hero_install_label: "一键安装",
         kpi1_l: "同机 A100-80GB HTTP/SSE 横评",
         kpi1_s: "Greedy 与 temp=0.7 全 16/16 档位全胜（异构与同题 B=1..32）· 启动快 7.1× · 卸载归零 0 MiB",
         kpi2_l: "A100-80GB RFC-132（HTTP / 引擎）",
         kpi2_s: "HTTP B=32：异构 2,432 / 同题 3,503（突发 4,030）· 引擎 B=32 K=2：异构 3,257 / 峰值 4,392 tok/s",
         kpi3_l: "Apple M5 Pro 64 GB（Metal 4 NAX）",
         kpi3_s: "同权重单路较 mlx-vlm 快 3.86×；B=8 无损 8b 达 315 tok/s（HTTP 259 / temp=0.7 254）",
-        kpi4_l: "全 10 大模型零泄漏按需调度",
-        kpi4_s: "单二进制内嵌 9 标签页 Studio（含 Realtime 与 Decide）；所有模型卸载严格归零",
+        kpi4_l: "Wan 2.2 14B FP8 与零泄漏显存调度",
+        kpi4_s: "A100 达 277.9 TFLOP/s（峰值 89.1%）· 33帧 15.2s / 81帧 56.0s · 全部 11 大模型卸载归零",
         hub_eyebrow: "多标签交互式模型与评测中心",
         hub_title: "切换 Tab 查看每个模型的架构特性、严格同口径实测图表与 CLI / API 用法。",
         hub_desc: "每一张图表都强制遵循单一口径：同一块 GPU、同一协议层（端到端 HTTP/SSE 绝不与纯引擎微基准混排）、同一并发分布（异构 Distinct 多用户请求绝不与同题 SamePrompt 突发混比）。所有原始测试数据归档于 <code>benchmarks/results/</code>。",
@@ -2716,7 +2900,9 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         cap_vox: "48 kHz 零样本 TTS + 音色设计",
         cap_itts: "8 类情感导演 TTS + 零样本克隆",
         cap_music: "48 kHz 全曲立体声音乐与歌词生成",
+        cap_wan: "14B MoE 图生/文生视频扩散（FP8）",
         cap_ltx: "22B 音视频联合扩散生成",
+        btn_try: "快速开始 →",
         cap_svg: "图像 → 语义分层 SVG 矢量化",
         metal_supported: "已支持原生 Metal 4 NAX",
         ov_life_t: "同机启动耗时与 GPU 显存生命周期对比",

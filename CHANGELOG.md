@@ -2,6 +2,14 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.6.1] - 2026-12-19
+
+### Fixed
+- **CI & Automated Release Pipeline**:
+  - Updated `.github/workflows/release.yml` to run Linux x86_64 CUDA builds on `ubuntu-24.04` (replacing retired `ubuntu-22.04`) and upgraded `actions/upload-artifact@v7` / `actions/download-artifact@v8`.
+  - Added a `build-linux-cuda` Clippy verification job to `.github/workflows/build.yml` so CUDA-only `#[cfg(feature = "cuda")]` paths are linted on every PR.
+  - Resolved `clippy::collapsible_if` lints in `wan-core`'s CUDA `LoraMergeScratch::ensure_capacity`.
+
 ## [0.6.0] - 2026-12-19
 
 First unified `tensa` platform release superseding the legacy `qwen4` v0.5.5 CLI.
