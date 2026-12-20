@@ -2,6 +2,13 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.6.2] - 2026-12-20
+
+### Fixed
+- **Automated GitHub Release Publishing**:
+  - Passed explicit `GH_REPO` / `--repo` and `--verify-tag` to `gh release create` and `gh release view` in `.github/workflows/release.yml` so the checkout-free `publish` job creates the GitHub Release reliably without requiring a local `.git` directory.
+  - Generated release notes via `gh api repos/<repo>/releases/generate-notes` appended cleanly to the installer and SHA-256 checksum section.
+
 ## [0.6.1] - 2026-12-19
 
 ### Fixed

@@ -198,7 +198,7 @@ Downloads the latest GitHub Release binary (with the embedded 9-tab Tensa Studio
 curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
 
 # Pin a specific version or custom directory
-curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.6.0 TENSA_INSTALL_DIR=/usr/local/bin sh
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.6.2 TENSA_INSTALL_DIR=/usr/local/bin sh
 
 # Verify Metal 4 NAX / NVIDIA CUDA SM80+ backend
 tensa hardware
