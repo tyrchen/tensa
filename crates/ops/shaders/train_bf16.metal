@@ -1810,6 +1810,90 @@ kernel void adamw_step_f32(
     }
 }
 
+/// Block-wise 8-bit quantized AdamW step (`BLOCK_SIZE = 256`, `clade:RES-233` P3):
+/// - First moment `m` stored as signed `int8` (`[-127, 127]`) + per-block FP32 `m_absmax`.
+/// - Second moment `sqrt(v)` stored as unsigned `uint8` (`[0, 255]`) + per-block FP32 `v_absmax`
+///   (storing `sqrt(v)` preserves linear RMS dynamic range and guarantees `v >= 0`).
+/// - Compresses optimizer momentum/variance state by `3.94x` (`8.0 -> 2.03 B/param`).
+/// Grid (threadgroups): (ceil(count / 256), 1, 1), Threadgroup: (256, 1, 1).
+kernel void adamw_step_q8_f32(
+    device float* param_f32 [[buffer(0)]],
+    device float* grad_f32 [[buffer(1)]],
+    device char* m_q8 [[buffer(2)]],
+    device float* m_absmax [[buffer(3)]],
+    device uchar* v_q8 [[buffer(4)]],
+    device float* v_absmax [[buffer(5)]],
+    device bf16_t* param_bf16 [[buffer(6)]],
+    constant AdamWStepParams& p [[buffer(7)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]
+) {
+    uint idx = tgid * 256u + tid;
+    float m_sc_old = m_absmax[tgid] * (1.0f / 127.0f);
+    float v_sc_old = v_absmax[tgid] * (1.0f / 255.0f);
+
+    float mi = 0.0f;
+    float svi = 0.0f;
+    if (idx < p.count) {
+        float m_prev = float(m_q8[idx]) * m_sc_old;
+        float sv_prev = float(v_q8[idx]) * v_sc_old;
+        float v_prev = sv_prev * sv_prev;
+
+        float g = grad_f32[idx] * p.grad_scale;
+        mi = fma(p.beta1, m_prev, (1.0f - p.beta1) * g);
+        float vi = fma(p.beta2, v_prev, (1.0f - p.beta2) * g * g);
+        svi = sqrt(max(vi, 0.0f));
+
+        float m_hat = mi / p.bc1;
+        float v_hat = vi / p.bc2;
+        float w = param_f32[idx];
+        if (p.weight_decay > 0.0f) {
+            w -= p.lr * p.weight_decay * w;
+        }
+        w -= p.lr * m_hat / (sqrt(v_hat) + p.eps);
+        param_f32[idx] = w;
+
+        if (p.zero_grad != 0u) {
+            grad_f32[idx] = 0.0f;
+        }
+        if (p.sync_bf16 != 0u) {
+            param_bf16[idx] = f32_to_bf16(w);
+        }
+    }
+
+    threadgroup float sg_m[8];
+    threadgroup float sg_v[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float wm = simd_max(abs(mi));
+    float wv = simd_max(svi);
+    if (lane == 0u) {
+        sg_m[sg] = wm;
+        sg_v[sg] = wv;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float bm = simd_max((lane < 8u) ? sg_m[lane] : 0.0f);
+        float bv = simd_max((lane < 8u) ? sg_v[lane] : 0.0f);
+        if (lane == 0u) {
+            sg_m[0] = bm;
+            sg_v[0] = bv;
+            m_absmax[tgid] = bm;
+            v_absmax[tgid] = bv;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (idx < p.count) {
+        float m_max = sg_m[0];
+        float v_max = sg_v[0];
+        int mq = (m_max > 0.0f) ? clamp(int(rint(mi * (127.0f / m_max))), -127, 127) : 0;
+        int vq = (v_max > 0.0f) ? clamp(int(rint(svi * (255.0f / v_max))), 0, 255) : 0;
+        m_q8[idx] = char(mq);
+        v_q8[idx] = uchar(vq);
+    }
+}
+
 /// Partial sum-of-squares reduction for global L2 gradient norm clipping.
 /// Grid (threadgroups): (num_blocks, 1, 1), Threadgroup: (256, 1, 1).
 kernel void grad_norm_sq_f32(

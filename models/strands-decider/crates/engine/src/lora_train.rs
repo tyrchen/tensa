@@ -149,6 +149,10 @@ pub struct LoraConfig {
     /// at zero runtime compute overhead).
     #[serde(default = "default_lora_plus_b_lr_ratio")]
     pub lora_plus_b_lr_ratio: f32,
+    /// Use block-wise 8-bit quantized AdamW (`BLOCK_SIZE = 256`, `3.94x` optimizer state memory
+    /// compression: `i8` first moment + `u8` `sqrt(v)` second moment + per-block FP32 scales).
+    #[serde(default)]
+    pub optimizer_8bit: bool,
 }
 
 impl Default for LoraConfig {
@@ -167,6 +171,7 @@ impl Default for LoraConfig {
             emd_weight: 0.5,
             checkpoint_threshold_seq: 1024,
             lora_plus_b_lr_ratio: 1.0,
+            optimizer_8bit: false,
         }
     }
 }
@@ -326,6 +331,85 @@ pub struct OptimStepStats {
     pub grad_scale: f32,
 }
 
+enum AdamState<B: Backend> {
+    Fp32 {
+        m: B::Buffer,
+        v: B::Buffer,
+    },
+    Q8 {
+        m_q8: B::Buffer,
+        m_absmax: B::Buffer,
+        v_q8: B::Buffer,
+        v_absmax: B::Buffer,
+    },
+}
+
+impl<B: Backend> AdamState<B> {
+    fn allocate(dev: &B, elems: usize, use_8bit: bool) -> Result<Self> {
+        if use_8bit {
+            let blocks = elems.div_ceil(tensa_ops::ADAMW_Q8_BLOCK_SIZE).max(1);
+            Ok(Self::Q8 {
+                m_q8: dev.alloc_zeroed_buffer(elems, Placement::Device)?,
+                m_absmax: dev.alloc_zeroed_buffer(blocks * 4, Placement::Device)?,
+                v_q8: dev.alloc_zeroed_buffer(elems, Placement::Device)?,
+                v_absmax: dev.alloc_zeroed_buffer(blocks * 4, Placement::Device)?,
+            })
+        } else {
+            Ok(Self::Fp32 {
+                m: dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?,
+                v: dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?,
+            })
+        }
+    }
+
+    fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Fp32 { m, v } => m.len_bytes() + v.len_bytes(),
+            Self::Q8 {
+                m_q8,
+                m_absmax,
+                v_q8,
+                v_absmax,
+            } => m_q8.len_bytes() + m_absmax.len_bytes() + v_q8.len_bytes() + v_absmax.len_bytes(),
+        }
+    }
+
+    fn encode_step(
+        &self,
+        train: &tensa_ops::SharedTrainOps<B>,
+        batch: &mut B::Batch,
+        p_f32: B::View<'_>,
+        grad: B::View<'_>,
+        p_bf16: B::View<'_>,
+        params: &AdamWStepParams,
+    ) -> Result<()> {
+        match self {
+            Self::Fp32 { m, v } => {
+                train.adamw_step_f32(batch, p_f32, grad, m.view(), v.view(), p_bf16, params)?;
+            }
+            Self::Q8 {
+                m_q8,
+                m_absmax,
+                v_q8,
+                v_absmax,
+            } => {
+                train.adamw_step_q8_f32(
+                    batch,
+                    p_f32,
+                    grad,
+                    m_q8.view(),
+                    m_absmax.view(),
+                    v_q8.view(),
+                    v_absmax.view(),
+                    p_bf16,
+                    params,
+                )?;
+            }
+        }
+        Ok(())
+    }
+}
+
 struct LoraParam<B: Backend> {
     layer: usize,
     target: LoraTarget,
@@ -334,18 +418,16 @@ struct LoraParam<B: Backend> {
     rank: usize,
     a_f32: B::Buffer,
     a_grad: B::Buffer,
-    a_m: B::Buffer,
-    a_v: B::Buffer,
+    a_opt: AdamState<B>,
     a_bf16: B::Buffer,
     b_f32: B::Buffer,
     b_grad: B::Buffer,
-    b_m: B::Buffer,
-    b_v: B::Buffer,
+    b_opt: AdamState<B>,
     b_bf16: B::Buffer,
 }
 
 impl<B: Backend> LoraParam<B> {
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
     fn allocate(
         dev: &B,
         layer: usize,
@@ -353,6 +435,7 @@ impl<B: Backend> LoraParam<B> {
         in_dim: usize,
         out_dim: usize,
         rank: usize,
+        optimizer_8bit: bool,
         rng: &mut SplitMix64,
     ) -> Result<Self> {
         let a_elems = rank * in_dim;
@@ -374,13 +457,11 @@ impl<B: Backend> LoraParam<B> {
             rank,
             a_f32: dev.device_buffer_from_slice(&a_init)?,
             a_grad: dev.alloc_zeroed_buffer(a_elems * 4, Placement::Device)?,
-            a_m: dev.alloc_zeroed_buffer(a_elems * 4, Placement::Device)?,
-            a_v: dev.alloc_zeroed_buffer(a_elems * 4, Placement::Device)?,
+            a_opt: AdamState::allocate(dev, a_elems, optimizer_8bit)?,
             a_bf16: dev.device_buffer_from_slice(&a_bf16_init)?,
             b_f32: dev.alloc_zeroed_buffer(b_elems * 4, Placement::Device)?,
             b_grad: dev.alloc_zeroed_buffer(b_elems * 4, Placement::Device)?,
-            b_m: dev.alloc_zeroed_buffer(b_elems * 4, Placement::Device)?,
-            b_v: dev.alloc_zeroed_buffer(b_elems * 4, Placement::Device)?,
+            b_opt: AdamState::allocate(dev, b_elems, optimizer_8bit)?,
             b_bf16: dev.alloc_zeroed_buffer(b_elems * 2, Placement::Device)?,
         })
     }
@@ -392,13 +473,11 @@ impl<B: Backend> LoraParam<B> {
     fn memory_bytes(&self) -> usize {
         self.a_f32.len_bytes()
             + self.a_grad.len_bytes()
-            + self.a_m.len_bytes()
-            + self.a_v.len_bytes()
+            + self.a_opt.memory_bytes()
             + self.a_bf16.len_bytes()
             + self.b_f32.len_bytes()
             + self.b_grad.len_bytes()
-            + self.b_m.len_bytes()
-            + self.b_v.len_bytes()
+            + self.b_opt.memory_bytes()
             + self.b_bf16.len_bytes()
     }
 }
@@ -1060,6 +1139,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 AttnProj::SharedQOnly { .. } => (false, false),
             };
 
+            let opt8 = config.optimizer_8bit;
             let q = if target_set.contains(&LoraTarget::QProj) {
                 Some(LoraParam::allocate(
                     dev,
@@ -1068,6 +1148,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                     d,
                     q_dim,
                     rank,
+                    opt8,
                     &mut rng,
                 )?)
             } else {
@@ -1081,6 +1162,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                     d,
                     kv_dim,
                     rank,
+                    opt8,
                     &mut rng,
                 )?)
             } else {
@@ -1094,6 +1176,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                     d,
                     kv_dim,
                     rank,
+                    opt8,
                     &mut rng,
                 )?)
             } else {
@@ -1107,6 +1190,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                     q_dim,
                     d,
                     rank,
+                    opt8,
                     &mut rng,
                 )?)
             } else {
@@ -1120,6 +1204,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                     d,
                     inter,
                     rank,
+                    opt8,
                     &mut rng,
                 )?)
             } else {
@@ -1133,6 +1218,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                     d,
                     inter,
                     rank,
+                    opt8,
                     &mut rng,
                 )?)
             } else {
@@ -1146,6 +1232,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                     inter,
                     d,
                     rank,
+                    opt8,
                     &mut rng,
                 )?)
             } else {
@@ -1731,12 +1818,11 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 sync_bf16: 1,
                 _pad: 0,
             };
-            train.adamw_step_f32(
+            p.a_opt.encode_step(
+                train,
                 &mut batch,
                 p.a_f32.view(),
                 p.a_grad.view(),
-                p.a_m.view(),
-                p.a_v.view(),
                 p.a_bf16.view(),
                 &a_params,
             )?;
@@ -1746,12 +1832,11 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 lr: lr * self.config.lora_plus_b_lr_ratio,
                 ..a_params
             };
-            train.adamw_step_f32(
+            p.b_opt.encode_step(
+                train,
                 &mut batch,
                 p.b_f32.view(),
                 p.b_grad.view(),
-                p.b_m.view(),
-                p.b_v.view(),
                 p.b_bf16.view(),
                 &b_params,
             )?;
@@ -4285,6 +4370,16 @@ fn decode_peft_tensor(
             }
             Ok((f32_out, bf16_out))
         }
+        StDtype::F16 => {
+            let mut f32_out = Vec::with_capacity(view.data().len() / 2);
+            let mut bf16_out = Vec::with_capacity(view.data().len() / 2);
+            for &b in view.data().as_chunks::<2>().0 {
+                let v = half::f16::from_le_bytes(b).to_f32();
+                f32_out.push(v);
+                bf16_out.push(bf16::from_f32(v));
+            }
+            Ok((f32_out, bf16_out))
+        }
         StDtype::F32 => {
             let mut f32_out = Vec::with_capacity(view.data().len() / 4);
             let mut bf16_out = Vec::with_capacity(view.data().len() / 4);
@@ -4299,6 +4394,350 @@ fn decode_peft_tensor(
             name: name.to_owned(),
             reason: format!("unsupported LoRA tensor dtype {other:?}"),
         }),
+    }
+}
+
+/// Candidate HuggingFace PEFT / native tensor key prefixes for a layer projection.
+fn find_peft_pair_names(
+    st: &SafeTensors<'_>,
+    layer: usize,
+    target: LoraTarget,
+) -> Option<(String, String)> {
+    let sub = target.layer_subpath();
+    let prefixes = [
+        format!("base_model.model.model.language_model.layers.{layer}.{sub}"),
+        format!("base_model.model.model.layers.{layer}.{sub}"),
+        format!("model.language_model.layers.{layer}.{sub}"),
+        format!("model.layers.{layer}.{sub}"),
+        format!("layers.{layer}.{sub}"),
+    ];
+    for prefix in prefixes {
+        let a = format!("{prefix}.lora_A.weight");
+        let b = format!("{prefix}.lora_B.weight");
+        if st.tensor(&a).is_ok() && st.tensor(&b).is_ok() {
+            return Some((a, b));
+        }
+    }
+    None
+}
+
+fn expect_bf16_weight<'a, B: Backend>(
+    lw: &'a crate::model::LinearWeight<B>,
+    name: &str,
+) -> Result<&'a B::Buffer> {
+    match lw {
+        crate::model::LinearWeight::Bf16(buf) => Ok(buf),
+        crate::model::LinearWeight::Quant(_) => Err(StrandsDeciderError::Config(format!(
+            "cannot merge LoRA in-place into quantized base weight '{name}'; load model with \
+             BaseQuantMode::Bf16 to merge"
+        ))),
+    }
+}
+
+impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
+    /// Loads a standard HuggingFace PEFT / `tensa.artifact/1` LoRA adapter directory
+    /// (`adapter_config.json` + `adapter_model.safetensors`, plus optional `manifest.json`
+    /// BLAKE3 checksum) and fuses every adapter weight `W += (alpha / r) * B @ A` directly into
+    /// the model's resident BF16 GPU weights in ONE GPU command batch (`clade:RES-233`, P3).
+    ///
+    /// After merging, normal inference (`decide`, `forward_token_ids`) runs at 0% LoRA latency
+    /// and 0% extra VRAM overhead. Returns the number of merged `(A, B)` projection adapters.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StrandsDeciderError`] if the adapter files are missing, corrupted, invalid,
+    /// incompatible with the model's shapes, or if the model was loaded with quantized base
+    /// weights.
+    #[allow(clippy::disallowed_methods, clippy::too_many_lines)]
+    pub fn apply_peft_adapter(&self, adapter_dir: &Path) -> Result<usize> {
+        let cfg_text = std::fs::read_to_string(adapter_dir.join("adapter_config.json"))?;
+        let cfg_val: serde_json::Value = serde_json::from_str(&cfg_text)?;
+        let rank_u64 = cfg_val
+            .get("r")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                StrandsDeciderError::Config(
+                    "adapter_config.json missing positive integer field `r`".to_owned(),
+                )
+            })?;
+        let rank = usize::try_from(rank_u64).map_err(|_| {
+            StrandsDeciderError::Config(format!("adapter_config.json rank overflow: {rank_u64}"))
+        })?;
+        if rank == 0 || rank > 4096 {
+            return Err(StrandsDeciderError::Config(format!(
+                "adapter_config.json rank `r` must be in 1..=4096, got {rank}"
+            )));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let alpha = cfg_val
+            .get("lora_alpha")
+            .and_then(serde_json::Value::as_f64)
+            .map(|v| v as f32)
+            .ok_or_else(|| {
+                StrandsDeciderError::Config(
+                    "adapter_config.json missing numeric field `lora_alpha`".to_owned(),
+                )
+            })?;
+        if !alpha.is_finite() || alpha <= 0.0 {
+            return Err(StrandsDeciderError::Config(format!(
+                "adapter_config.json `lora_alpha` must be finite and > 0, got {alpha}"
+            )));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let scale = alpha / (rank as f32);
+
+        let st_bytes = std::fs::read(adapter_dir.join("adapter_model.safetensors"))?;
+        let manifest_path = adapter_dir.join("manifest.json");
+        if manifest_path.is_file() {
+            let m_text = std::fs::read_to_string(&manifest_path)?;
+            let m_val: serde_json::Value = serde_json::from_str(&m_text)?;
+            if let Some(expected) = m_val.get("adapter_blake3").and_then(|v| v.as_str()) {
+                let actual = blake3::hash(&st_bytes).to_hex().to_string();
+                if actual != expected {
+                    return Err(StrandsDeciderError::Weight {
+                        name: "adapter_model.safetensors".to_owned(),
+                        reason: format!(
+                            "BLAKE3 checksum mismatch: expected {expected}, got {actual}"
+                        ),
+                    });
+                }
+            }
+        }
+
+        let st = SafeTensors::deserialize(&st_bytes).map_err(|e| StrandsDeciderError::Weight {
+            name: "adapter_model.safetensors".to_owned(),
+            reason: e.to_string(),
+        })?;
+
+        let dev = self.dev.as_ref();
+        let train = self.kernels.train_ops();
+        let tc = &self.config.text;
+        let d = tc.hidden_size;
+        let n_heads = tc.num_attention_heads;
+
+        struct MergeOp<'a, B: Backend> {
+            dst_buf: &'a B::Buffer,
+            dst_byte_offset: usize,
+            dst_byte_len: usize,
+            out_dim: usize,
+            in_dim: usize,
+            a_buf: B::Buffer,
+            b_buf: B::Buffer,
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn push_merge_op<'a, B: Backend>(
+            ops: &mut Vec<MergeOp<'a, B>>,
+            dev: &B,
+            st: &SafeTensors<'_>,
+            rank: usize,
+            dst_buf: &'a B::Buffer,
+            dst_byte_offset: usize,
+            layer: usize,
+            target: LoraTarget,
+            out_dim: usize,
+            in_dim: usize,
+        ) -> Result<()> {
+            if let Some((a_name, b_name)) = find_peft_pair_names(st, layer, target) {
+                let (_, a_bf16) = decode_peft_tensor(st, &a_name, &[rank, in_dim])?;
+                let (_, b_bf16) = decode_peft_tensor(st, &b_name, &[out_dim, rank])?;
+                let a_buf = dev.device_buffer_from_slice(&a_bf16)?;
+                let b_buf = dev.device_buffer_from_slice(&b_bf16)?;
+                ops.push(MergeOp {
+                    dst_buf,
+                    dst_byte_offset,
+                    dst_byte_len: out_dim * in_dim * 2,
+                    out_dim,
+                    in_dim,
+                    a_buf,
+                    b_buf,
+                });
+            }
+            Ok(())
+        }
+
+        let mut ops: Vec<MergeOp<'_, B>> = Vec::new();
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            let hd = layer.head_dim;
+            let kv_h = layer.kv_heads;
+            let q_dim = n_heads * hd;
+            let kv_dim = kv_h * hd;
+            let inter = layer.inter_dim;
+
+            match &layer.attn_proj {
+                AttnProj::FusedQkv {
+                    qkv_proj, k_eq_v, ..
+                } => {
+                    let has_any = find_peft_pair_names(&st, l, LoraTarget::QProj).is_some()
+                        || find_peft_pair_names(&st, l, LoraTarget::KProj).is_some()
+                        || (!*k_eq_v && find_peft_pair_names(&st, l, LoraTarget::VProj).is_some());
+                    if has_any {
+                        let w = expect_bf16_weight(qkv_proj, &format!("layers.{l}.qkv_proj"))?;
+                        push_merge_op(
+                            &mut ops,
+                            dev,
+                            &st,
+                            rank,
+                            w,
+                            0,
+                            l,
+                            LoraTarget::QProj,
+                            q_dim,
+                            d,
+                        )?;
+                        push_merge_op(
+                            &mut ops,
+                            dev,
+                            &st,
+                            rank,
+                            w,
+                            q_dim * d * 2,
+                            l,
+                            LoraTarget::KProj,
+                            kv_dim,
+                            d,
+                        )?;
+                        if !*k_eq_v {
+                            push_merge_op(
+                                &mut ops,
+                                dev,
+                                &st,
+                                rank,
+                                w,
+                                (q_dim + kv_dim) * d * 2,
+                                l,
+                                LoraTarget::VProj,
+                                kv_dim,
+                                d,
+                            )?;
+                        }
+                    }
+                }
+                AttnProj::SharedQOnly { q_proj } => {
+                    if find_peft_pair_names(&st, l, LoraTarget::QProj).is_some() {
+                        let w = expect_bf16_weight(q_proj, &format!("layers.{l}.q_proj"))?;
+                        push_merge_op(
+                            &mut ops,
+                            dev,
+                            &st,
+                            rank,
+                            w,
+                            0,
+                            l,
+                            LoraTarget::QProj,
+                            q_dim,
+                            d,
+                        )?;
+                    }
+                }
+            }
+
+            if find_peft_pair_names(&st, l, LoraTarget::OProj).is_some() {
+                let w = expect_bf16_weight(&layer.o_proj, &format!("layers.{l}.o_proj"))?;
+                push_merge_op(
+                    &mut ops,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    0,
+                    l,
+                    LoraTarget::OProj,
+                    d,
+                    q_dim,
+                )?;
+            }
+
+            if find_peft_pair_names(&st, l, LoraTarget::GateProj).is_some()
+                || find_peft_pair_names(&st, l, LoraTarget::UpProj).is_some()
+            {
+                let w =
+                    expect_bf16_weight(&layer.gate_up_proj, &format!("layers.{l}.gate_up_proj"))?;
+                push_merge_op(
+                    &mut ops,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    0,
+                    l,
+                    LoraTarget::GateProj,
+                    inter,
+                    d,
+                )?;
+                push_merge_op(
+                    &mut ops,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    inter * d * 2,
+                    l,
+                    LoraTarget::UpProj,
+                    inter,
+                    d,
+                )?;
+            }
+
+            if find_peft_pair_names(&st, l, LoraTarget::DownProj).is_some() {
+                let w = expect_bf16_weight(&layer.down_proj, &format!("layers.{l}.down_proj"))?;
+                push_merge_op(
+                    &mut ops,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    0,
+                    l,
+                    LoraTarget::DownProj,
+                    d,
+                    inter,
+                )?;
+            }
+        }
+
+        if ops.is_empty() {
+            return Err(StrandsDeciderError::Weight {
+                name: "adapter_model.safetensors".to_owned(),
+                reason: "no matching LoRA adapter tensors found for this model".to_owned(),
+            });
+        }
+
+        let mut batch = dev.begin_batch()?;
+        for op in &ops {
+            let dst = op.dst_buf.slice(op.dst_byte_offset, op.dst_byte_len)?;
+            train.bf16_gemm_nn(
+                &mut batch,
+                op.b_buf.view(),
+                op.a_buf.view(),
+                dst,
+                op.out_dim,
+                rank,
+                op.in_dim,
+                scale,
+                1.0,
+                false,
+            )?;
+        }
+        batch.commit_and_wait()?;
+        Ok(ops.len())
+    }
+
+    /// Loads a BF16 Strands Decider v2 base checkpoint from `model_dir` and immediately fuses a
+    /// PEFT LoRA adapter from `adapter_dir` in-place on GPU (`clade:RES-233`, P3).
+    ///
+    /// # Errors
+    ///
+    /// Propagates model loading or PEFT adapter validation/merge errors.
+    pub fn load_with_peft_adapter(
+        dev: Arc<B>,
+        model_dir: &Path,
+        adapter_dir: &Path,
+    ) -> Result<Self> {
+        let model = Self::load(dev, model_dir)?;
+        let _merged = model.apply_peft_adapter(adapter_dir)?;
+        Ok(model)
     }
 }
 
@@ -5476,6 +5915,91 @@ mod tests {
         eprintln!(
             "[LoRA+ & Merge PASS] nll {loss0:.4}->{:.4} | merged={merged_count} adapters | \
              zero-overhead merged vs LoRA max_prob_diff={max_diff:.6}",
+            adapted.nll
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_should_export_peft_and_apply_offline_with_8bit_adamw() {
+        let dev = open_test_backend();
+        let model_fp32 = build_synthetic_model(Arc::clone(&dev));
+        let model_q8 = build_synthetic_model(Arc::clone(&dev));
+
+        let base_cfg = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            targets: LoraTarget::all(),
+            layer_range: None,
+            seed: 123,
+            weight_decay: 0.01,
+            lora_plus_b_lr_ratio: 4.0,
+            optimizer_8bit: false,
+            ..LoraConfig::default()
+        };
+        let q8_cfg = LoraConfig {
+            optimizer_8bit: true,
+            ..base_cfg.clone()
+        };
+        let tr_fp32 = LoraTrainer::new(Arc::clone(&model_fp32), base_cfg).expect("fp32 trainer");
+        let mut tr_q8 = LoraTrainer::new(Arc::clone(&model_q8), q8_cfg).expect("q8 trainer");
+        assert!(
+            tr_q8.trainer_memory_bytes() < tr_fp32.trainer_memory_bytes(),
+            "8-bit AdamW must reduce trainer memory: q8={} >= fp32={}",
+            tr_q8.trainer_memory_bytes(),
+            tr_fp32.trainer_memory_bytes()
+        );
+
+        let ex = LoraExample {
+            state_ids: vec![7, 13, 19, 23, 29, 31],
+            question_ids: vec![37, 41, 43, 47],
+            num_options: 5,
+            target: 2,
+            loss_mode: ReadoutLossMode::CrossEntropy,
+        };
+        let nll0 = tr_q8.forward_example(&ex).expect("fwd0").nll;
+        for _ in 0..6 {
+            tr_q8.forward_backward(&ex, 1.0).expect("fwd_bwd");
+            tr_q8.optim_step(4e-3).expect("optim_step");
+        }
+        let adapted = tr_q8.forward_example(&ex).expect("adapted");
+        assert!(
+            adapted.nll < nll0 * 0.4,
+            "8-bit AdamW LoRA+ failed to converge: {nll0:.4} -> {:.4}",
+            adapted.nll
+        );
+
+        // Export to standard HF PEFT directory, then load into a fresh base model & merge offline!
+        let dir =
+            std::env::temp_dir().join(format!("tensa_peft_offline_merge_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        tr_q8.export_peft(&dir, "test-sha").expect("export_peft");
+
+        let fresh = build_synthetic_model(Arc::clone(&dev));
+        let merged = fresh.apply_peft_adapter(&dir).expect("apply_peft_adapter");
+        assert_eq!(merged, 24);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let probs_merged = fresh
+            .forward_token_ids(
+                &ex.state_ids,
+                &[ex.question_ids.as_slice()],
+                &[ex.num_options],
+            )
+            .expect("merged fwd");
+        let max_diff = adapted
+            .probs
+            .iter()
+            .zip(&probs_merged[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_diff < 5e-3,
+            "offline PEFT merge diverged: max_prob_diff={max_diff:.6}"
+        );
+        eprintln!(
+            "[8-bit AdamW + Offline PEFT Merge PASS] nll {nll0:.4}->{:.4} | merged={merged} | \
+             max_prob_diff={max_diff:.6}",
             adapted.nll
         );
     }

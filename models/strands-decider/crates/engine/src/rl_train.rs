@@ -1618,6 +1618,12 @@ mod gpu_tests {
                  ent_err={ent_err:.6}"
             );
 
+            let (max_rel_l2, min_cos_bf16) =
+                if tensa_core::Backend::caps(dev.as_ref()).has_native_bf16 {
+                    (1e-1, 0.995)
+                } else {
+                    (0.18, 0.985)
+                };
             let mut max_bf16_err = 0.0_f64;
             let mut min_fp64_cos = 1.0_f64;
             let mut worst_name = String::new();
@@ -1633,7 +1639,7 @@ mod gpu_tests {
                     min_fp64_cos = cos_fp64;
                 }
                 assert!(
-                    err_bf16 < 1e-1 && cos_bf16 > 0.995,
+                    err_bf16 < max_rel_l2 && cos_bf16 > min_cos_bf16,
                     "[{label}] {gkey} vs PyTorch BF16 rel_l2={err_bf16:.6}, cos={cos_bf16:.6}"
                 );
                 assert!(

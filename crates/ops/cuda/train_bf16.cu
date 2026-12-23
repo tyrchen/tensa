@@ -856,6 +856,89 @@ TENSA_KERNEL adamw_step_f32(
     }
 }
 
+// Block-wise 8-bit quantized AdamW step (`BLOCK_SIZE = 256`, `clade:RES-233` P3):
+// 3.94x optimizer state memory compression (`i8` for `m`, `u8` for `sqrt(v)` + per-256 FP32 scales).
+TENSA_KERNEL adamw_step_q8_f32(
+    TENSA_GRID_PARAM,
+    float* param_f32,
+    float* grad_f32,
+    signed char* m_q8,
+    float* m_absmax,
+    uchar* v_q8,
+    float* v_absmax,
+    bf16_t* param_bf16,
+    const AdamWStepParams p
+) {
+    const uint tid = thread_index_in_threadgroup();
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint idx = tgid * 256u + tid;
+    const float m_sc_old = m_absmax[tgid] * (1.0f / 127.0f);
+    const float v_sc_old = v_absmax[tgid] * (1.0f / 255.0f);
+
+    float mi = 0.0f;
+    float svi = 0.0f;
+    if (idx < p.count) {
+        const float m_prev = static_cast<float>(m_q8[idx]) * m_sc_old;
+        const float sv_prev = static_cast<float>(v_q8[idx]) * v_sc_old;
+        const float v_prev = sv_prev * sv_prev;
+
+        const float g = grad_f32[idx] * p.grad_scale;
+        mi = fmaf(p.beta1, m_prev, (1.0f - p.beta1) * g);
+        const float vi = fmaf(p.beta2, v_prev, (1.0f - p.beta2) * g * g);
+        svi = sqrtf(fmaxf(vi, 0.0f));
+
+        const float m_hat = mi / p.bc1;
+        const float v_hat = vi / p.bc2;
+        float w = param_f32[idx];
+        if (p.weight_decay > 0.0f) {
+            w -= p.lr * p.weight_decay * w;
+        }
+        w -= p.lr * m_hat / (sqrtf(v_hat) + p.eps);
+        param_f32[idx] = w;
+
+        if (p.zero_grad != 0u) {
+            grad_f32[idx] = 0.0f;
+        }
+        if (p.sync_bf16 != 0u) {
+            param_bf16[idx] = f32_to_bf16(w);
+        }
+    }
+
+    __shared__ float sg_m[8];
+    __shared__ float sg_v[8];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    const float wm = simd_max(fabsf(mi));
+    const float wv = simd_max(svi);
+    if (lane == 0u) {
+        sg_m[sg] = wm;
+        sg_v[sg] = wv;
+    }
+    __syncthreads();
+    if (sg == 0u) {
+        const float bm = simd_max((lane < 8u) ? sg_m[lane] : 0.0f);
+        const float bv = simd_max((lane < 8u) ? sg_v[lane] : 0.0f);
+        if (lane == 0u) {
+            sg_m[0] = bm;
+            sg_v[0] = bv;
+            m_absmax[tgid] = bm;
+            v_absmax[tgid] = bv;
+        }
+    }
+    __syncthreads();
+
+    if (idx < p.count) {
+        const float m_max = sg_m[0];
+        const float v_max = sg_v[0];
+        int mq = (m_max > 0.0f) ? __float2int_rn(mi * (127.0f / m_max)) : 0;
+        mq = max(-127, min(127, mq));
+        int vq = (v_max > 0.0f) ? __float2int_rn(svi * (255.0f / v_max)) : 0;
+        vq = max(0, min(255, vq));
+        m_q8[idx] = static_cast<signed char>(mq);
+        v_q8[idx] = static_cast<uchar>(vq);
+    }
+}
+
 TENSA_KERNEL grad_norm_sq_f32(
     TENSA_GRID_PARAM,
     const float* grad_f32,

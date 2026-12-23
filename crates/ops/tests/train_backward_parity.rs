@@ -1753,3 +1753,103 @@ fn bench_should_run_apple_cce_151k_vocab_with_1mib_scratch() {
         );
     }
 }
+
+#[test]
+fn test_should_match_fp32_adamw_for_8bit_block_quantized_adamw() {
+    let (dev, ops) = setup();
+    let mut rng = Rng::new(0x8817_A0A0);
+    // Include non-multiple of 256 (1,093 elements -> 5 blocks) to exercise partial tail block.
+    let count = 1093_usize;
+    let blocks = count.div_ceil(tensa_ops::ADAMW_Q8_BLOCK_SIZE);
+    let p0 = rng.f32_vec(count, 0.5);
+
+    let p_fp32 = dev.buffer_from_slice(&p0).unwrap();
+    let m_fp32 = dev
+        .alloc_zeroed_buffer(count * 4, tensa_core::Placement::Device)
+        .unwrap();
+    let v_fp32 = dev
+        .alloc_zeroed_buffer(count * 4, tensa_core::Placement::Device)
+        .unwrap();
+    let bf16_fp32 = dev
+        .alloc_zeroed_buffer(count * 2, tensa_core::Placement::Device)
+        .unwrap();
+
+    let p_q8 = dev.buffer_from_slice(&p0).unwrap();
+    let m_q8 = dev
+        .alloc_zeroed_buffer(count, tensa_core::Placement::Device)
+        .unwrap();
+    let m_abs = dev
+        .alloc_zeroed_buffer(blocks * 4, tensa_core::Placement::Device)
+        .unwrap();
+    let v_q8 = dev
+        .alloc_zeroed_buffer(count, tensa_core::Placement::Device)
+        .unwrap();
+    let v_abs = dev
+        .alloc_zeroed_buffer(blocks * 4, tensa_core::Placement::Device)
+        .unwrap();
+    let bf16_q8 = dev
+        .alloc_zeroed_buffer(count * 2, tensa_core::Placement::Device)
+        .unwrap();
+
+    let (lr, b1, b2, eps, wd) = (2e-3_f32, 0.9_f32, 0.999_f32, 1e-8_f32, 0.01_f32);
+    for step in 1..=12_i32 {
+        let g = rng.f32_vec(count, 0.25);
+        let g_fp32 = dev.device_buffer_from_slice(&g).unwrap();
+        let g_q8 = dev.device_buffer_from_slice(&g).unwrap();
+        let params = AdamWStepParams {
+            count: count as u32,
+            lr,
+            beta1: b1,
+            beta2: b2,
+            eps,
+            weight_decay: wd,
+            grad_scale: 0.75,
+            bc1: 1.0 - b1.powi(step),
+            bc2: 1.0 - b2.powi(step),
+            zero_grad: 1,
+            sync_bf16: 1,
+            _pad: 0,
+        };
+        let mut batch = dev.begin_batch().unwrap();
+        ops.adamw_step_f32(
+            &mut batch,
+            p_fp32.view(),
+            g_fp32.view(),
+            m_fp32.view(),
+            v_fp32.view(),
+            bf16_fp32.view(),
+            &params,
+        )
+        .unwrap();
+        ops.adamw_step_q8_f32(
+            &mut batch,
+            p_q8.view(),
+            g_q8.view(),
+            m_q8.view(),
+            m_abs.view(),
+            v_q8.view(),
+            v_abs.view(),
+            bf16_q8.view(),
+            &params,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+    }
+
+    let got_fp32: Vec<f32> = p_fp32.to_vec().unwrap();
+    let got_q8: Vec<f32> = p_q8.to_vec().unwrap();
+    let fp32_f64: Vec<f64> = got_fp32.iter().map(|&x| f64::from(x)).collect();
+    let err = rel_l2_f32(&got_q8, &fp32_f64);
+    let fp32_state_bytes = count * 8;
+    let q8_state_bytes = count * 2 + blocks * 8;
+    let ratio = fp32_state_bytes as f64 / q8_state_bytes as f64;
+    eprintln!(
+        "[8-bit AdamW P3 PASS] 12 steps (count={count}, blocks={blocks}): rel_l2_vs_fp32={err:.6} \
+         | state_compression={ratio:.2}x ({fp32_state_bytes} -> {q8_state_bytes} B)"
+    );
+    assert!(err < 1e-3, "8-bit AdamW drifted from FP32: rel_l2={err:.6}");
+    assert!(
+        ratio > 3.85,
+        "expected ~3.94x state compression, got {ratio:.2}x"
+    );
+}

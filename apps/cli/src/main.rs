@@ -12,6 +12,7 @@ mod chat;
 mod client;
 mod hub;
 mod plugins;
+mod train;
 mod web;
 
 use std::{
@@ -192,6 +193,14 @@ struct ServeArgs {
     /// Model ID exposed for explicit `--decider-model-dir`.
     #[arg(long, default_value = "strands-decider-e2b")]
     decider_model_id: String,
+    /// Zero-overhead merged PEFT LoRA adapter(s) for Strands Decider (`NAME=PATH` or
+    /// `NAME@BASE_ID=PATH`, repeatable or comma-separated via `TENSA_DECIDER_ADAPTERS`).
+    #[arg(
+        long = "decider-adapter",
+        env = "TENSA_DECIDER_ADAPTERS",
+        value_delimiter = ','
+    )]
+    decider_adapters: Vec<String>,
     /// Optional Studio static frontend directory (falls back to embedded Studio UI).
     #[arg(long)]
     studio_dir: Option<PathBuf>,
@@ -565,6 +574,8 @@ enum Command {
         #[arg(long)]
         raw: bool,
     },
+    /// Native zero-PyTorch GPU training (QLoRA / Residual Head / Zero-Copy GRPO & RLOO RL).
+    Train(train::TrainArgs),
 }
 
 fn default_log_filter(is_serve: bool, verbose: bool) -> &'static str {
@@ -931,6 +942,9 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Train(args) => tokio::task::spawn_blocking(move || train::run_train(args))
+            .await
+            .context("training worker panicked")?,
     }
 }
 
@@ -1086,6 +1100,11 @@ async fn cmd_pull(
 }
 
 async fn cmd_serve(args: ServeArgs) -> Result<()> {
+    #[cfg(feature = "decide")]
+    for raw in &args.decider_adapters {
+        tensa_server::decide::parse_decider_adapter_spec(raw).map_err(anyhow::Error::msg)?;
+    }
+
     let backend =
         Arc::new(tensa::DefaultBackend::open().context("failed to initialize shared GPU backend")?);
     let driver = Arc::new(BackendMemoryDriver::new(Arc::clone(&backend)));
@@ -1144,6 +1163,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             fish_thinker_model_dir: args.fish_thinker_model_dir,
             decider_model_dir: args.decider_model_dir,
             decider_model_id: args.decider_model_id,
+            decider_adapters: args.decider_adapters,
         },
     )
     .await;

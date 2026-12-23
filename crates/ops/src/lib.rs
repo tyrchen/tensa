@@ -31,7 +31,7 @@ pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
 pub use train::{
-    AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, CceTileParams, GatedSplitBwdParams,
-    GemmTrainParams, QuantTrainParams, ReadoutCeBwdParams, ReadoutLossMode, RmsNormBwdParams,
-    RopeBwdParams, SdpaBwdParams, SdpaMaskMode, SharedTrainOps,
+    ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, CceTileParams,
+    GatedSplitBwdParams, GemmTrainParams, QuantTrainParams, ReadoutCeBwdParams, ReadoutLossMode,
+    RmsNormBwdParams, RopeBwdParams, SdpaBwdParams, SdpaMaskMode, SharedTrainOps,
 };

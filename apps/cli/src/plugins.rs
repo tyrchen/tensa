@@ -76,6 +76,7 @@ pub struct ModelServeOptions {
     pub fish_thinker_model_dir: Option<PathBuf>,
     pub decider_model_dir: Option<PathBuf>,
     pub decider_model_id: String,
+    pub decider_adapters: Vec<String>,
 }
 
 /// Builds the default [`PluginRegistry`] containing every model family enabled at compile time.
@@ -187,11 +188,23 @@ pub async fn build_default_registry(
 
     #[cfg(feature = "decide")]
     {
-        registry.push(Box::new(tensa_server::decide::StrandsDeciderPlugin::new(
-            backend,
-            opts.decider_model_dir,
-            opts.decider_model_id,
-        )));
+        let mut parsed_adapters = Vec::with_capacity(opts.decider_adapters.len());
+        for raw in &opts.decider_adapters {
+            match tensa_server::decide::parse_decider_adapter_spec(raw) {
+                Ok(spec) => parsed_adapters.push(spec),
+                Err(err) => {
+                    tracing::error!(spec = %raw, error = %err, "ignoring invalid --decider-adapter");
+                }
+            }
+        }
+        registry.push(Box::new(
+            tensa_server::decide::StrandsDeciderPlugin::new(
+                backend,
+                opts.decider_model_dir,
+                opts.decider_model_id,
+            )
+            .with_adapters(parsed_adapters),
+        ));
     }
 
     registry

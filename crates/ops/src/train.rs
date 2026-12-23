@@ -23,6 +23,10 @@ use tensa_core::{
     Placement, QuantView, Result,
 };
 
+/// Block size (elements per FP32 absmax scale) for 8-bit quantized AdamW
+/// ([`SharedTrainOps::adamw_step_q8_f32`]).
+pub const ADAMW_Q8_BLOCK_SIZE: usize = 256;
+
 /// Sentinel target token ID ignored by [`SharedTrainOps::chunked_ce_bwd_bf16`] (e.g. prompt
 /// masking in SFT / GRPO).
 pub const CCE_IGNORE_INDEX: u32 = u32::MAX;
@@ -386,6 +390,7 @@ pub struct SharedTrainOps<B: Backend> {
     sdpa_bwd_dkv_nax_bf16: Option<B::Kernel>,
     readout_ce_bwd_bf16: B::Kernel,
     adamw_step_f32: B::Kernel,
+    adamw_step_q8_f32: B::Kernel,
     grad_norm_sq_f32: B::Kernel,
     bm64_min_m: usize,
 }
@@ -495,6 +500,7 @@ impl<B: Backend> SharedTrainOps<B> {
                 .flatten(),
             readout_ce_bwd_bf16: library.kernel("readout_ce_bwd_bf16")?,
             adamw_step_f32: library.kernel("adamw_step_f32")?,
+            adamw_step_q8_f32: library.kernel("adamw_step_q8_f32")?,
             grad_norm_sq_f32: library.kernel("grad_norm_sq_f32")?,
             bm64_min_m: crate::autotune::DEFAULT_BM64_MIN_M,
         })
@@ -1095,6 +1101,44 @@ impl<B: Backend> SharedTrainOps<B> {
         enc.set_bytes(5, params)?;
         let count = params.count as usize;
         enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+    }
+
+    /// Encodes a fused block-wise 8-bit quantized AdamW step (`BLOCK_SIZE = 256`, `3.94x`
+    /// optimizer state memory compression, `clade:RES-233` P3).
+    ///
+    /// - `m_q8`: `[count]` signed `i8` first-moment buffer; `m_absmax`: `[ceil(count / 256)]` FP32.
+    /// - `v_q8`: `[count]` unsigned `u8` `sqrt(v)` buffer; `v_absmax`: `[ceil(count / 256)]` FP32.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on encoding failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adamw_step_q8_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        param_f32: B::View<'_>,
+        grad_f32: B::View<'_>,
+        m_q8: B::View<'_>,
+        m_absmax: B::View<'_>,
+        v_q8: B::View<'_>,
+        v_absmax: B::View<'_>,
+        param_bf16: B::View<'_>,
+        params: &AdamWStepParams,
+    ) -> Result<()> {
+        if params.count == 0 {
+            return Ok(());
+        }
+        let blocks = (params.count as usize).div_ceil(ADAMW_Q8_BLOCK_SIZE);
+        enc.set_kernel(&self.adamw_step_q8_f32)?;
+        enc.set_buffer(0, param_f32)?;
+        enc.set_buffer(1, grad_f32)?;
+        enc.set_buffer(2, m_q8)?;
+        enc.set_buffer(3, m_absmax)?;
+        enc.set_buffer(4, v_q8)?;
+        enc.set_buffer(5, v_absmax)?;
+        enc.set_buffer(6, param_bf16)?;
+        enc.set_bytes(7, params)?;
+        enc.dispatch_threadgroups((blocks, 1, 1), (256, 1, 1))
     }
 
     /// Encodes partial sum-of-squares reduction of `grad_f32` into `partial_sq[num_blocks]`.
