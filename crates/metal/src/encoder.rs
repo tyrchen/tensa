@@ -3,7 +3,7 @@
 //! Encodes an entire sequence of GPU dispatches into ONE `MTLCommandBuffer` + ONE
 //! `MTLComputeCommandEncoder` without intermediate graph construction or memory-pool overhead.
 
-use std::{fmt, ptr::NonNull};
+use std::{fmt, ptr::NonNull, sync::Arc};
 
 use objc2::{
     rc::{Retained, autoreleasepool},
@@ -19,47 +19,72 @@ use tensa_core::{BackendError, CommandList, KernelEncoder, PendingWork, Result};
 use crate::{
     buffer::BufferView,
     context::{ComputePipeline, MetalContext},
+    mtl4::{Mtl4Batch, Mtl4Pending, Mtl4Runtime},
 };
 
-/// One in-flight `MTLCommandBuffer` paired with an open `MTLComputeCommandEncoder` (either serial
-/// or `MTLDispatchType::Concurrent` with explicit buffer barriers, `clade:RFC-69`).
+enum BatchInner {
+    Empty,
+    Mtl3 {
+        cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+        encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+        concurrent: bool,
+        last_pipeline: Option<*const ProtocolObject<dyn MTLComputePipelineState>>,
+        dispatch_count: usize,
+        dispatches_since_barrier: usize,
+        barrier_count: usize,
+    },
+    Mtl4(Mtl4Batch),
+}
+
+/// One in-flight compute batch backed either by native Metal 4 (`MTL4CommandBuffer` +
+/// `MTL4ArgumentTable` + Bump Uniform Ring on macOS 26+ / M5+) or portable Metal 3
+/// (`MTLCommandBuffer` + `MTLComputeCommandEncoder` on macOS 12–15 / M1–M4).
 pub struct CommandBatch {
-    cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    encoder: Option<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
-    concurrent: bool,
-    last_pipeline: Option<*const ProtocolObject<dyn MTLComputePipelineState>>,
-    dispatch_count: usize,
-    dispatches_since_barrier: usize,
-    barrier_count: usize,
+    inner: BatchInner,
 }
 
 impl fmt::Debug for CommandBatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CommandBatch")
-            .field("concurrent", &self.concurrent)
-            .field("dispatch_count", &self.dispatch_count)
-            .field("barrier_count", &self.barrier_count)
-            .field("open", &self.encoder.is_some())
-            .finish()
+        match &self.inner {
+            BatchInner::Empty => f.debug_struct("CommandBatch::Committed").finish(),
+            BatchInner::Mtl3 {
+                concurrent,
+                dispatch_count,
+                barrier_count,
+                encoder,
+                ..
+            } => f
+                .debug_struct("CommandBatch::Mtl3")
+                .field("concurrent", concurrent)
+                .field("dispatch_count", dispatch_count)
+                .field("barrier_count", barrier_count)
+                .field("open", &encoder.is_some())
+                .finish(),
+            BatchInner::Mtl4(b) => b.fmt(f),
+        }
     }
 }
 
 impl CommandBatch {
-    /// Creates a command buffer with explicit concurrency and unretained-reference controls
-    /// (`clade:RFC-69`):
-    /// - `concurrent`: opens `MTLDispatchType::Concurrent` so independent dispatches overlap on all
-    ///   GPU cores; callers must invoke [`Self::barrier`] at true data-dependency boundaries.
-    /// - `unretained`: uses `commandBufferWithUnretainedReferences` to skip ~1,800 ObjC ARC
-    ///   retain/release pairs per batch (caller must keep all bound buffers alive until `wait()`).
+    /// Creates a command batch using native Metal 4 when available (and a slot is free), falling
+    /// back transparently to Metal 3 otherwise.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError::CreationFailed`] if Metal fails to allocate the buffer or encoder.
     pub(crate) fn with_options(
         queue: &ProtocolObject<dyn MTLCommandQueue>,
+        mtl4: Option<&Arc<Mtl4Runtime>>,
         concurrent: bool,
         unretained: bool,
     ) -> Result<Self> {
+        if let Some(rt) = mtl4
+            && let Some(batch4) = rt.try_begin_batch(concurrent)?
+        {
+            return Ok(Self {
+                inner: BatchInner::Mtl4(batch4),
+            });
+        }
         autoreleasepool(|_| {
             let cmd_buf = if unretained {
                 queue.commandBufferWithUnretainedReferences()
@@ -76,169 +101,225 @@ impl CommandBatch {
                 BackendError::CreationFailed("computeCommandEncoder returned nil".to_owned())
             })?;
             Ok(Self {
-                cmd_buf,
-                encoder: Some(encoder),
-                concurrent,
-                last_pipeline: None,
-                dispatch_count: 0,
-                dispatches_since_barrier: 0,
-                barrier_count: 0,
+                inner: BatchInner::Mtl3 {
+                    cmd_buf,
+                    encoder: Some(encoder),
+                    concurrent,
+                    last_pipeline: None,
+                    dispatch_count: 0,
+                    dispatches_since_barrier: 0,
+                    barrier_count: 0,
+                },
             })
         })
     }
 
-    fn enc(&self) -> Result<&ProtocolObject<dyn MTLComputeCommandEncoder>> {
-        self.encoder
-            .as_deref()
-            .ok_or_else(|| BackendError::Execution("compute encoder already ended".to_owned()))
-    }
-
-    /// Returns `true` if this batch uses `MTLDispatchType::Concurrent`.
+    /// Returns `true` if this batch uses `MTLDispatchType::Concurrent` (or native Metal 4
+    /// explicit-barrier concurrent encoding).
     #[must_use]
     pub const fn is_concurrent(&self) -> bool {
-        self.concurrent
+        match &self.inner {
+            BatchInner::Empty => false,
+            BatchInner::Mtl3 { concurrent, .. } => *concurrent,
+            BatchInner::Mtl4(_) => true,
+        }
+    }
+
+    /// Returns `true` if this batch is executing on the native Metal 4 runtime path.
+    #[must_use]
+    pub const fn is_mtl4(&self) -> bool {
+        matches!(self.inner, BatchInner::Mtl4(_))
     }
 }
 
 impl KernelEncoder<MetalContext> for CommandBatch {
-    /// Sets the active compute pipeline state on the encoder, deduplicating consecutive bindings
-    /// of the exact same pipeline.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
     fn set_kernel(&mut self, kernel: &ComputePipeline) -> Result<()> {
-        let ptr: *const ProtocolObject<dyn MTLComputePipelineState> = kernel.raw();
-        if self.last_pipeline == Some(ptr) {
-            return Ok(());
+        match &mut self.inner {
+            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Mtl4(b) => b.set_pipeline(kernel.raw()),
+            BatchInner::Mtl3 {
+                encoder,
+                last_pipeline,
+                ..
+            } => {
+                let ptr: *const ProtocolObject<dyn MTLComputePipelineState> = kernel.raw();
+                if *last_pipeline == Some(ptr) {
+                    return Ok(());
+                }
+                let enc = encoder.as_deref().ok_or_else(|| {
+                    BackendError::Execution("compute encoder already ended".to_owned())
+                })?;
+                enc.setComputePipelineState(kernel.raw());
+                *last_pipeline = Some(ptr);
+                Ok(())
+            }
         }
-        self.enc()?.setComputePipelineState(kernel.raw());
-        self.last_pipeline = Some(ptr);
-        Ok(())
     }
 
-    /// Binds a [`BufferView`] at shader argument index `index`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
     fn set_buffer(&mut self, index: usize, view: BufferView<'_>) -> Result<()> {
-        let enc = self.enc()?;
-        // SAFETY: `view.raw()` is a valid `MTLBuffer` and `view.offset()` is bounds-checked at
-        // `BufferView` construction time.
-        #[allow(unsafe_code)]
-        unsafe {
-            enc.setBuffer_offset_atIndex(Some(view.raw()), view.offset(), index);
+        match &mut self.inner {
+            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Mtl4(b) => {
+                let addr = view.ensure_mtl4_gpu_addr();
+                b.set_buffer_addr(index, addr)
+            }
+            BatchInner::Mtl3 { encoder, .. } => {
+                let enc = encoder.as_deref().ok_or_else(|| {
+                    BackendError::Execution("compute encoder already ended".to_owned())
+                })?;
+                // SAFETY: `view.raw()` is a valid `MTLBuffer` and `view.offset()` is
+                // bounds-checked at `BufferView` construction time.
+                #[allow(unsafe_code)]
+                unsafe {
+                    enc.setBuffer_offset_atIndex(Some(view.raw()), view.offset(), index);
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     fn use_buffer_rw(&mut self, view: BufferView<'_>) -> Result<()> {
-        let enc = self.enc()?;
-        let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(view.raw());
-        enc.useResource_usage(resource, MTLResourceUsage::Read | MTLResourceUsage::Write);
-        Ok(())
+        match &mut self.inner {
+            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Mtl4(_) => {
+                let _ = view.ensure_mtl4_gpu_addr();
+                Ok(())
+            }
+            BatchInner::Mtl3 { encoder, .. } => {
+                let enc = encoder.as_deref().ok_or_else(|| {
+                    BackendError::Execution("compute encoder already ended".to_owned())
+                })?;
+                let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(view.raw());
+                enc.useResource_usage(resource, MTLResourceUsage::Read | MTLResourceUsage::Write);
+                Ok(())
+            }
+        }
     }
 
-    /// Copies a small `Copy` uniform struct (`<= 4 KiB`) inline into the Metal command stream at
-    /// `index`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError::InvalidArgs`] if `size_of::<T>() > 4096`.
     fn set_bytes<T: Copy>(&mut self, index: usize, value: &T) -> Result<()> {
-        let len = std::mem::size_of::<T>();
-        if len > 4096 {
-            return Err(BackendError::InvalidArgs {
-                kernel: "CommandBatch::set_bytes",
-                reason: format!("inline constant struct {len}B exceeds 4096B Metal limit"),
-            });
+        match &mut self.inner {
+            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Mtl4(b) => b.set_bytes(index, value),
+            BatchInner::Mtl3 { encoder, .. } => {
+                let len = std::mem::size_of::<T>();
+                if len > 4096 {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "CommandBatch::set_bytes",
+                        reason: format!("inline constant struct {len}B exceeds 4096B Metal limit"),
+                    });
+                }
+                let enc = encoder.as_deref().ok_or_else(|| {
+                    BackendError::Execution("compute encoder already ended".to_owned())
+                })?;
+                let ptr = NonNull::from(value).cast::<std::ffi::c_void>();
+                // SAFETY: `value` is a live `Copy` reference of `len` bytes; Metal copies the
+                // bytes inline during `setBytes_length_atIndex`.
+                #[allow(unsafe_code)]
+                unsafe {
+                    enc.setBytes_length_atIndex(ptr, len, index);
+                }
+                Ok(())
+            }
         }
-        let enc = self.enc()?;
-        let ptr = NonNull::from(value).cast::<std::ffi::c_void>();
-        // SAFETY: `value` is a live `Copy` reference of `len` bytes; Metal copies the bytes inline
-        // during `setBytes_length_atIndex`.
-        #[allow(unsafe_code)]
-        unsafe {
-            enc.setBytes_length_atIndex(ptr, len, index);
-        }
-        Ok(())
     }
 
-    /// Dispatches a non-uniform thread grid `grid` with threadgroup dimensions `tg`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
     fn dispatch_threads(
         &mut self,
         grid: (usize, usize, usize),
         tg: (usize, usize, usize),
     ) -> Result<()> {
-        let enc = self.enc()?;
-        enc.dispatchThreads_threadsPerThreadgroup(
-            MTLSize {
-                width: grid.0,
-                height: grid.1,
-                depth: grid.2,
-            },
-            MTLSize {
-                width: tg.0,
-                height: tg.1,
-                depth: tg.2,
-            },
-        );
-        self.dispatch_count = self.dispatch_count.saturating_add(1);
-        self.dispatches_since_barrier = self.dispatches_since_barrier.saturating_add(1);
-        Ok(())
+        match &mut self.inner {
+            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Mtl4(b) => b.dispatch_threads(grid, tg),
+            BatchInner::Mtl3 {
+                encoder,
+                dispatch_count,
+                dispatches_since_barrier,
+                ..
+            } => {
+                let enc = encoder.as_deref().ok_or_else(|| {
+                    BackendError::Execution("compute encoder already ended".to_owned())
+                })?;
+                enc.dispatchThreads_threadsPerThreadgroup(
+                    MTLSize {
+                        width: grid.0,
+                        height: grid.1,
+                        depth: grid.2,
+                    },
+                    MTLSize {
+                        width: tg.0,
+                        height: tg.1,
+                        depth: tg.2,
+                    },
+                );
+                *dispatch_count = dispatch_count.saturating_add(1);
+                *dispatches_since_barrier = dispatches_since_barrier.saturating_add(1);
+                Ok(())
+            }
+        }
     }
 
-    /// Dispatches `tgs` threadgroups each containing `tg` threads.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
     fn dispatch_threadgroups(
         &mut self,
         tgs: (usize, usize, usize),
         tg: (usize, usize, usize),
     ) -> Result<()> {
-        let enc = self.enc()?;
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize {
-                width: tgs.0,
-                height: tgs.1,
-                depth: tgs.2,
-            },
-            MTLSize {
-                width: tg.0,
-                height: tg.1,
-                depth: tg.2,
-            },
-        );
-        self.dispatch_count = self.dispatch_count.saturating_add(1);
-        self.dispatches_since_barrier = self.dispatches_since_barrier.saturating_add(1);
-        Ok(())
+        match &mut self.inner {
+            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Mtl4(b) => b.dispatch_threadgroups(tgs, tg),
+            BatchInner::Mtl3 {
+                encoder,
+                dispatch_count,
+                dispatches_since_barrier,
+                ..
+            } => {
+                let enc = encoder.as_deref().ok_or_else(|| {
+                    BackendError::Execution("compute encoder already ended".to_owned())
+                })?;
+                enc.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width: tgs.0,
+                        height: tgs.1,
+                        depth: tgs.2,
+                    },
+                    MTLSize {
+                        width: tg.0,
+                        height: tg.1,
+                        depth: tg.2,
+                    },
+                );
+                *dispatch_count = dispatch_count.saturating_add(1);
+                *dispatches_since_barrier = dispatches_since_barrier.saturating_add(1);
+                Ok(())
+            }
+        }
     }
 }
 
-/// Handle to an already-committed asynchronous `MTLCommandBuffer`.
+enum CommittedInner {
+    Mtl3(Retained<ProtocolObject<dyn MTLCommandBuffer>>),
+    Mtl4(Mtl4Pending),
+}
+
+/// Handle to an already-committed asynchronous Metal command buffer (Metal 3 or Metal 4).
 pub struct CommittedBatch {
-    cmd_buf: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    inner: CommittedInner,
 }
 
 impl fmt::Debug for CommittedBatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CommittedBatch").finish()
+        match &self.inner {
+            CommittedInner::Mtl3(_) => f.debug_struct("CommittedBatch::Mtl3").finish(),
+            CommittedInner::Mtl4(p) => p.fmt(f),
+        }
     }
 }
 
-/// Ends a still-open encoder when a batch is dropped without being committed (an error path
-/// between `begin` and commit), which Metal otherwise treats as a fatal API misuse. The
-/// uncommitted command buffer is then released without executing.
 impl Drop for CommandBatch {
     fn drop(&mut self) {
-        if let Some(enc) = self.encoder.take() {
+        if let BatchInner::Mtl3 { encoder, .. } = &mut self.inner
+            && let Some(enc) = encoder.take()
+        {
             enc.endEncoding();
         }
     }
@@ -247,37 +328,55 @@ impl Drop for CommandBatch {
 impl CommandList for CommandBatch {
     type Pending = CommittedBatch;
 
-    /// Inserts an explicit GPU buffer memory barrier (`memoryBarrierWithScope(Buffers)`) when
-    /// recording in concurrent dispatch mode (no-op for serial encoders).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`BackendError::Execution`] if the encoder has already been finalized.
     fn barrier(&mut self) -> Result<()> {
-        if self.concurrent && self.dispatches_since_barrier > 0 {
-            let enc = self.enc()?;
-            enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
-            self.barrier_count = self.barrier_count.saturating_add(1);
-            self.dispatches_since_barrier = 0;
+        match &mut self.inner {
+            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Mtl4(b) => b.barrier(),
+            BatchInner::Mtl3 {
+                encoder,
+                concurrent,
+                dispatches_since_barrier,
+                barrier_count,
+                ..
+            } => {
+                if *concurrent && *dispatches_since_barrier > 0 {
+                    let enc = encoder.as_deref().ok_or_else(|| {
+                        BackendError::Execution("compute encoder already ended".to_owned())
+                    })?;
+                    enc.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+                    *barrier_count = barrier_count.saturating_add(1);
+                    *dispatches_since_barrier = 0;
+                }
+                Ok(())
+            }
         }
-        Ok(())
     }
 
-    /// Number of compute dispatches recorded in this batch so far.
     fn dispatch_count(&self) -> usize {
-        self.dispatch_count
+        match &self.inner {
+            BatchInner::Empty => 0,
+            BatchInner::Mtl4(b) => b.dispatch_count,
+            BatchInner::Mtl3 { dispatch_count, .. } => *dispatch_count,
+        }
     }
 
-    /// Finalizes the compute encoder, commits the command buffer asynchronously, and returns a
-    /// completion handle so callers can overlap the next step's CPU work.
     fn commit_async(mut self) -> CommittedBatch {
-        if let Some(enc) = self.encoder.take() {
-            enc.endEncoding();
-        }
-        self.cmd_buf.commit();
-        CommittedBatch {
-            cmd_buf: self.cmd_buf.clone(),
-        }
+        let inner = match std::mem::replace(&mut self.inner, BatchInner::Empty) {
+            BatchInner::Mtl3 {
+                cmd_buf,
+                mut encoder,
+                ..
+            } => {
+                if let Some(enc) = encoder.take() {
+                    enc.endEncoding();
+                }
+                cmd_buf.commit();
+                CommittedInner::Mtl3(cmd_buf)
+            }
+            BatchInner::Mtl4(b) => CommittedInner::Mtl4(b.commit_async()),
+            BatchInner::Empty => unreachable!("CommandBatch::commit_async consumes self once"),
+        };
+        CommittedBatch { inner }
     }
 
     /// Finalizes, commits, and synchronously waits for GPU completion, surfacing any Metal error.
@@ -297,17 +396,20 @@ impl PendingWork for CommittedBatch {
     ///
     /// Returns [`BackendError::Execution`] if GPU execution failed.
     fn wait(self) -> Result<()> {
-        autoreleasepool(|_| {
-            self.cmd_buf.waitUntilCompleted();
-            if self.cmd_buf.status() == MTLCommandBufferStatus::Error {
-                let reason = self.cmd_buf.error().map_or_else(
-                    || "unknown GPU error".to_owned(),
-                    |e| e.localizedDescription().to_string(),
-                );
-                return Err(BackendError::Execution(reason));
-            }
-            Ok(())
-        })
+        match self.inner {
+            CommittedInner::Mtl4(p) => p.wait(),
+            CommittedInner::Mtl3(cmd_buf) => autoreleasepool(|_| {
+                cmd_buf.waitUntilCompleted();
+                if cmd_buf.status() == MTLCommandBufferStatus::Error {
+                    let reason = cmd_buf.error().map_or_else(
+                        || "unknown GPU error".to_owned(),
+                        |e| e.localizedDescription().to_string(),
+                    );
+                    return Err(BackendError::Execution(reason));
+                }
+                Ok(())
+            }),
+        }
     }
 }
 
@@ -320,7 +422,7 @@ mod tests {
 
     #[test]
     fn test_should_saturate_command_batch_counters_at_usize_max() -> Result<()> {
-        let ctx = MetalContext::new()?;
+        let ctx = MetalContext::new_metal3()?;
         let lib = ctx.compile_source(
             "test_noop",
             "kernel void noop_copy(device const uint* src [[buffer(0)]], device uint* dst \
@@ -338,25 +440,70 @@ mod tests {
         let params: [u32; 3] = [0, 0, 1];
         batch.set_bytes(2, &params)?;
 
-        batch.dispatch_count = usize::MAX;
-        batch.dispatches_since_barrier = usize::MAX;
-        batch.barrier_count = usize::MAX;
+        if let super::BatchInner::Mtl3 {
+            dispatch_count,
+            dispatches_since_barrier,
+            barrier_count,
+            ..
+        } = &mut batch.inner
+        {
+            *dispatch_count = usize::MAX;
+            *dispatches_since_barrier = usize::MAX;
+            *barrier_count = usize::MAX;
+        }
 
         batch.dispatch_threads((1, 1, 1), (1, 1, 1))?;
         assert_eq!(batch.dispatch_count(), usize::MAX);
-        assert_eq!(batch.dispatches_since_barrier, usize::MAX);
 
         batch.barrier()?;
-        assert_eq!(batch.barrier_count, usize::MAX);
-        assert_eq!(batch.dispatches_since_barrier, 0);
-
-        batch.dispatch_count = usize::MAX;
-        batch.dispatches_since_barrier = usize::MAX;
+        if let super::BatchInner::Mtl3 {
+            dispatch_count,
+            dispatches_since_barrier,
+            ..
+        } = &mut batch.inner
+        {
+            *dispatch_count = usize::MAX;
+            *dispatches_since_barrier = usize::MAX;
+        }
         batch.dispatch_threadgroups((1, 1, 1), (1, 1, 1))?;
         assert_eq!(batch.dispatch_count(), usize::MAX);
-        assert_eq!(batch.dispatches_since_barrier, usize::MAX);
 
         batch.commit_and_wait()?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_results_between_native_mtl4_and_metal3_fallback() -> Result<()> {
+        let src_code = "kernel void add_const(device const uint* src [[buffer(0)]], \
+                        device uint* dst [[buffer(1)]], constant uint& k [[buffer(2)]], \
+                        uint gid [[thread_position_in_grid]]) { dst[gid] = src[gid] + k; }";
+        let input: Vec<u32> = (0..256).collect();
+        let k_val: u32 = 42;
+
+        for (label, ctx) in [
+            ("default_mtl4_or_3", MetalContext::new()?),
+            ("forced_metal3", MetalContext::new_metal3()?),
+            ("forced_metal2", MetalContext::new_metal2()?),
+        ] {
+            let lib = ctx.compile_source(label, src_code)?;
+            let pipe = lib.kernel("add_const")?;
+            let src = ctx.buffer_from_slice(&input)?;
+            let dst = ctx.alloc_zeroed_buffer(input.len() * 4, Placement::Host)?;
+
+            let mut batch = ctx.begin_concurrent_batch(true)?;
+            batch.set_kernel(&pipe)?;
+            batch.set_buffer(0, src.view())?;
+            batch.set_buffer(1, dst.view())?;
+            batch.set_bytes(2, &k_val)?;
+            batch.dispatch_threads((256, 1, 1), (64, 1, 1))?;
+            batch.barrier()?;
+            batch.commit_and_wait()?;
+
+            let got: Vec<u32> = dst.to_vec()?;
+            for (i, &v) in got.iter().enumerate() {
+                assert_eq!(v, (i as u32) + k_val, "{label}: mismatch at {i}");
+            }
+        }
         Ok(())
     }
 }

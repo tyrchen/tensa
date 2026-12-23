@@ -1,13 +1,16 @@
 //! Managed Metal GPU buffers implementing [`DeviceBuffer`] and lightweight zero-allocation
 //! [`BufferView`] slices implementing [`DeviceView`] (`clade:DES-398` Phase M0, `clade:DES-439`).
 
-use std::{fmt, marker::PhantomData};
+use std::{fmt, marker::PhantomData, sync::Arc};
 
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResourceOptions};
 use tensa_core::{BackendError, DeviceBuffer, DeviceView, Placement, PodElement, Result};
 
-use crate::context::MetalContext;
+use crate::{
+    context::MetalContext,
+    mtl4::{Mtl4ResidencyTracker, Mtl4TrackedAllocation},
+};
 
 /// Maps a backend-neutral [`Placement`] onto Metal resource options:
 /// - [`Placement::Host`] -> `StorageModeShared` (unified CPU+GPU memory, zero-copy host access).
@@ -31,6 +34,7 @@ pub struct MetalBuffer {
     base_offset: usize,
     len_bytes: usize,
     placement: Placement,
+    mtl4_tracked: Option<Arc<Mtl4TrackedAllocation>>,
 }
 
 impl fmt::Debug for MetalBuffer {
@@ -60,6 +64,7 @@ impl MetalBuffer {
         device: &ProtocolObject<dyn MTLDevice>,
         len_bytes: usize,
         placement: Placement,
+        mtl4_tracker: Option<&Arc<Mtl4ResidencyTracker>>,
     ) -> Result<Self> {
         let alloc_len = len_bytes.max(16);
         let raw = device
@@ -69,11 +74,14 @@ impl MetalBuffer {
                     "failed to allocate {alloc_len} bytes ({placement:?})"
                 ))
             })?;
+        let mtl4_tracked = mtl4_tracker
+            .map(|tracker| Arc::new(Mtl4TrackedAllocation::new(raw.clone(), Arc::clone(tracker))));
         Ok(Self {
             raw,
             base_offset: 0,
             len_bytes,
             placement,
+            mtl4_tracked,
         })
     }
 
@@ -85,9 +93,10 @@ impl MetalBuffer {
     pub(crate) fn from_slice<T: Copy>(
         device: &ProtocolObject<dyn MTLDevice>,
         data: &[T],
+        mtl4_tracker: Option<&Arc<Mtl4ResidencyTracker>>,
     ) -> Result<Self> {
         let len_bytes = std::mem::size_of_val(data);
-        let mut buf = Self::alloc(device, len_bytes, Placement::Host)?;
+        let mut buf = Self::alloc(device, len_bytes, Placement::Host, mtl4_tracker)?;
         if len_bytes > 0 {
             let dst = buf.as_mut_bytes()?;
             // SAFETY: `T: Copy` has valid initialized bytes for `len_bytes`; `dst` is a distinct
@@ -133,6 +142,7 @@ impl DeviceBuffer<MetalContext> for MetalBuffer {
             raw: &self.raw,
             offset: self.base_offset,
             len_bytes: self.len_bytes,
+            mtl4_tracked: self.mtl4_tracked.as_deref(),
             _marker: PhantomData,
         }
     }
@@ -168,6 +178,7 @@ impl DeviceBuffer<MetalContext> for MetalBuffer {
             base_offset,
             len_bytes,
             placement: self.placement,
+            mtl4_tracked: self.mtl4_tracked.clone(),
         })
     }
 
@@ -200,6 +211,7 @@ impl DeviceBuffer<MetalContext> for MetalBuffer {
             raw: &self.raw,
             offset: view_offset,
             len_bytes,
+            mtl4_tracked: self.mtl4_tracked.as_deref(),
             _marker: PhantomData,
         })
     }
@@ -449,6 +461,7 @@ pub struct BufferView<'a> {
     raw: &'a ProtocolObject<dyn MTLBuffer>,
     offset: usize,
     len_bytes: usize,
+    mtl4_tracked: Option<&'a Mtl4TrackedAllocation>,
     _marker: PhantomData<&'a ()>,
 }
 
@@ -472,6 +485,18 @@ impl<'a> BufferView<'a> {
     #[must_use]
     pub const fn offset(&self) -> usize {
         self.offset
+    }
+
+    /// Ensures the backing allocation is resident in the Metal 4 residency set (lock-free atomic
+    /// fast path after first use) and returns the GPU virtual address at `self.offset`.
+    #[inline]
+    pub(crate) fn ensure_mtl4_gpu_addr(&self) -> u64 {
+        let base = if let Some(tracked) = self.mtl4_tracked {
+            tracked.ensure_resident()
+        } else {
+            self.raw.gpuAddress()
+        };
+        base.wrapping_add(self.offset as u64)
     }
 }
 
@@ -520,6 +545,7 @@ impl DeviceView for BufferView<'_> {
             raw: self.raw,
             offset,
             len_bytes,
+            mtl4_tracked: self.mtl4_tracked,
             _marker: PhantomData,
         })
     }
@@ -540,7 +566,7 @@ mod tests {
     #[test]
     fn test_should_reject_base_offset_overflow_in_slice_and_slice_owned() -> Result<()> {
         let ctx = MetalContext::new()?;
-        let mut buf = MetalBuffer::alloc(ctx.device(), 64, Placement::Host)?;
+        let mut buf = MetalBuffer::alloc(ctx.device(), 64, Placement::Host, None)?;
 
         assert!(matches!(
             buf.slice_owned(usize::MAX, 1),

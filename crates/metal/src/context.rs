@@ -1,7 +1,11 @@
 //! Native Apple Metal 2/3/4 device, command queue, multi-library pipeline cache, and
 //! macOS 14-safe residency management (`clade:RFC-109`, `clade:DES-439`).
 
-use std::{collections::HashMap, fmt, sync::RwLock};
+use std::{
+    collections::HashMap,
+    fmt,
+    sync::{Arc, RwLock},
+};
 
 use dispatch2::DispatchData;
 use objc2::{
@@ -11,9 +15,10 @@ use objc2::{
 };
 use objc2_foundation::{NSObjectProtocol, NSString};
 use objc2_metal::{
-    MTLAllocation, MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus,
-    MTLCommandEncoder, MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice,
-    MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor,
+    MTL4CommandQueue, MTLAllocation, MTLBlitCommandEncoder, MTLCommandBuffer,
+    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet,
+    MTLResidencySetDescriptor,
 };
 use tensa_core::{
     Backend, BackendError, BatchOptions, DeviceBuffer, DeviceCaps, DeviceKind, KernelLibrary,
@@ -23,6 +28,7 @@ use tensa_core::{
 use crate::{
     buffer::{BufferView, MetalBuffer},
     encoder::CommandBatch,
+    mtl4::Mtl4Runtime,
 };
 
 /// Runs `f` inside an Objective-C `@autoreleasepool` so temporary Metal/Foundation objects and
@@ -80,6 +86,7 @@ impl ComputePipeline {
 pub struct MetalResidencySet {
     raw: Option<Retained<ProtocolObject<dyn MTLResidencySet>>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    mtl4_queue: Option<Retained<ProtocolObject<dyn MTL4CommandQueue>>>,
     allocated_bytes: u64,
     buffer_count: usize,
 }
@@ -103,6 +110,9 @@ unsafe impl Sync for MetalResidencySet {}
 impl Drop for MetalResidencySet {
     fn drop(&mut self) {
         if let Some(raw) = self.raw.take() {
+            if let Some(q4) = self.mtl4_queue.take() {
+                q4.removeResidencySet(&raw);
+            }
             self.queue.removeResidencySet(&raw);
             raw.endResidency();
         }
@@ -309,6 +319,7 @@ impl KernelLibrary<MetalContext> for MetalLibrary {
 pub struct MetalContext {
     device: Retained<ProtocolObject<dyn MTLDevice>>,
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    mtl4: Option<Arc<Mtl4Runtime>>,
     device_name: String,
     gpu_profile: GpuProfile,
     supports_residency_sets: bool,
@@ -319,6 +330,7 @@ impl fmt::Debug for MetalContext {
         f.debug_struct("MetalContext")
             .field("device_name", &self.device_name)
             .field("tier", &self.gpu_profile.tier)
+            .field("has_mtl4_runtime", &self.mtl4.is_some())
             .field("supports_residency_sets", &self.supports_residency_sets)
             .finish()
     }
@@ -374,11 +386,17 @@ impl MetalContext {
         })?;
         let supports_residency_sets =
             device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:));
+        let mtl4 = if gpu_profile.tier >= MetalTier::Metal4 {
+            Mtl4Runtime::try_create(&device)
+        } else {
+            None
+        };
 
         tracing::info!(
             device = %device_name,
             tier = gpu_profile.tier.as_str(),
             has_nax = gpu_profile.has_nax,
+            has_mtl4_runtime = mtl4.is_some(),
             has_native_bf16 = gpu_profile.has_native_bf16,
             is_wide_gpu = gpu_profile.is_wide_gpu,
             supports_residency_sets,
@@ -387,10 +405,18 @@ impl MetalContext {
         Ok(Self {
             device,
             queue,
+            mtl4,
             device_name,
             gpu_profile,
             supports_residency_sets,
         })
+    }
+
+    /// Whether the native Metal 4 command queue (`MTL4CommandQueue` + `MTL4ArgumentTable` +
+    /// `MTLSharedEvent` polling) is active on this context.
+    #[must_use]
+    pub const fn has_mtl4_runtime(&self) -> bool {
+        self.mtl4.is_some()
     }
 
     /// Detected hardware capability profile for this GPU.
@@ -565,16 +591,19 @@ impl Backend for MetalContext {
     }
 
     fn alloc_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
-        MetalBuffer::alloc(&self.device, len_bytes, placement)
+        let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
+        MetalBuffer::alloc(&self.device, len_bytes, placement, tracker)
     }
 
     fn alloc_zeroed_buffer(&self, len_bytes: usize, placement: Placement) -> Result<MetalBuffer> {
         // Metal zero-initializes every new `MTLBuffer` allocation.
-        MetalBuffer::alloc(&self.device, len_bytes, placement)
+        let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
+        MetalBuffer::alloc(&self.device, len_bytes, placement, tracker)
     }
 
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<MetalBuffer> {
-        MetalBuffer::from_slice(&self.device, data)
+        let tracker = self.mtl4.as_ref().map(|rt| rt.tracker());
+        MetalBuffer::from_slice(&self.device, data, tracker)
     }
 
     fn write_device_bytes_at(
@@ -618,7 +647,7 @@ impl Backend for MetalContext {
                 reason: "MetalBuffer base_offset + byte_offset overflow".to_owned(),
             }
         })?;
-        let mut stage = MetalBuffer::alloc(&self.device, data.len(), Placement::Host)?;
+        let mut stage = MetalBuffer::alloc(&self.device, data.len(), Placement::Host, None)?;
         stage.as_mut_bytes()?.copy_from_slice(data);
         with_autoreleasepool(|| -> Result<()> {
             let cmd_buf = self.queue.commandBuffer().ok_or_else(|| {
@@ -694,7 +723,7 @@ impl Backend for MetalContext {
                 reason: "MetalBuffer base_offset + byte_offset overflow".to_owned(),
             }
         })?;
-        let stage = MetalBuffer::alloc(&self.device, dst.len(), Placement::Host)?;
+        let stage = MetalBuffer::alloc(&self.device, dst.len(), Placement::Host, None)?;
         with_autoreleasepool(|| -> Result<()> {
             let cmd_buf = self.queue.commandBuffer().ok_or_else(|| {
                 BackendError::Execution("MTLCommandQueue::commandBuffer returned nil".to_owned())
@@ -731,7 +760,12 @@ impl Backend for MetalContext {
     }
 
     fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {
-        CommandBatch::with_options(&self.queue, opts.concurrent, opts.caller_keeps_alive)
+        CommandBatch::with_options(
+            &self.queue,
+            self.mtl4.as_ref(),
+            opts.concurrent,
+            opts.caller_keeps_alive,
+        )
     }
 
     fn wire_buffers(&self, buffers: &[&MetalBuffer]) -> Result<MetalResidencySet> {
@@ -746,6 +780,7 @@ impl Backend for MetalContext {
             return Ok(MetalResidencySet {
                 raw: None,
                 queue: self.queue.clone(),
+                mtl4_queue: None,
                 allocated_bytes: total_bytes,
                 buffer_count: buffers.len(),
             });
@@ -775,15 +810,24 @@ impl Backend for MetalContext {
         set.commit();
         set.requestResidency();
         self.queue.addResidencySet(&set);
+        let mtl4_queue = if let Some(rt) = &self.mtl4 {
+            let q4 = rt.queue_retained();
+            q4.addResidencySet(&set);
+            Some(q4)
+        } else {
+            None
+        };
         let allocated_bytes = set.allocatedSize();
         tracing::info!(
             buffers = buffers.len(),
             wired_mib = allocated_bytes / (1024 * 1024),
+            mtl4_attached = mtl4_queue.is_some(),
             "committed native Metal MTLResidencySet to command queue"
         );
         Ok(MetalResidencySet {
             raw: Some(set),
             queue: self.queue.clone(),
+            mtl4_queue,
             allocated_bytes,
             buffer_count: buffers.len(),
         })

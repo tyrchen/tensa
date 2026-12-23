@@ -16,6 +16,7 @@ pub mod buffer;
 pub mod context;
 pub mod encoder;
 pub mod model_runtime;
+mod mtl4;
 
 pub use buffer::{BufferView, MetalBuffer};
 pub use context::{
