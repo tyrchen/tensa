@@ -20,7 +20,7 @@ use std::{
 
 use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
-    CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
+    CommandList, DFlashCaptureParams, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
     GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerParams, KernelEncoder,
     MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
     PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
@@ -32,6 +32,7 @@ use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilt
 use crate::{
     cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
+    dflash2::{DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2Model, dflash2_dir_from_env},
     error::{EngineError, Result},
     expert_cache::{
         ExpertCacheStats, ExpertSlabCache, LayerExpertDiskLayout, expert_cache_mib_from_env,
@@ -720,6 +721,7 @@ pub struct Qwen4Model<B: Backend> {
     lm_head: LinearWeight<B>,
     vocab_map: Option<Arc<VocabProjectionMap<B>>>,
     pub(crate) mtp: Option<MtpHead<B>>,
+    dflash2: Option<Arc<DFlash2Model<B>>>,
     eos_token_id: i32,
     gdn_state_dtype: GdnStateDtype,
     paged_kv_policy: PagedKvPolicy,
@@ -1348,6 +1350,31 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             LinearWeight::Raw(lm_head)
         };
 
+        let (dflash2_dir_eff, dflash2_fmt_eff) = if let Some(dir) = opts.dflash2_dir.clone() {
+            (Some(dir), opts.dflash2_format)
+        } else {
+            (
+                dflash2_dir_from_env(),
+                crate::dflash2::DFlash2WeightFormat::from_env(),
+            )
+        };
+        let dflash2 = if let Some(df_dir) = dflash2_dir_eff
+            && pipes.has_dflash2()
+        {
+            let df_cfg = DFlash2Config::from_dir(&df_dir, tc)?;
+            let mask_emb =
+                extract_quant_embed_row(&*ctx, &pipes, &embed, tc, df_cfg.mask_token_id)?;
+            Some(Arc::new(DFlash2Model::load(
+                &*ctx,
+                &df_dir,
+                tc,
+                mask_emb,
+                dflash2_fmt_eff,
+            )?))
+        } else {
+            None
+        };
+
         let expert_cache = if let (Some(budget_mib), Some(layout)) =
             (expert_cache_budget_mib, paged_slot_layout)
         {
@@ -1566,6 +1593,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             lm_head,
             vocab_map,
             mtp,
+            dflash2,
             eos_token_id,
             gdn_state_dtype,
             paged_kv_policy,
@@ -1582,6 +1610,27 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
 }
 
 impl<B: Backend> Qwen4Model<B> {
+    /// Returns the attached DFlash2 parallel block draft model, if loaded.
+    #[must_use]
+    pub fn dflash2(&self) -> Option<&DFlash2Model<B>> {
+        self.dflash2.as_deref()
+    }
+
+    /// Extracts one dequantized FP32 embedding vector `[hidden_size]` for `token_id`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU backend or out-of-range errors.
+    pub fn embed_row_f32(&self, token_id: u32) -> Result<Vec<f32>> {
+        extract_quant_embed_row(
+            &*self.ctx,
+            &self.pipes,
+            &self.embed,
+            &self.config.text_config,
+            token_id,
+        )
+    }
+
     /// Returns live statistics of the optional bounded SLRU GPU Slab Expert Cache (`None` when
     /// running in full-resident mode).
     #[must_use]
@@ -2034,6 +2083,7 @@ impl<B: Backend> Qwen4Model<B> {
                 None,
                 true,
                 false, // `prefill_only` skips final_hc + lm_head + argmax completely!
+                None,
             )?;
             if let (Some(mtp), Some(mtp_c), Some(ph), Some(ph_prev)) = (
                 self.mtp.as_ref(),
@@ -9977,6 +10027,7 @@ impl<B: Backend> Qwen4Model<B> {
             grammar_mask,
             last_only,
             true,
+            None,
         )
     }
 
@@ -9998,6 +10049,7 @@ impl<B: Backend> Qwen4Model<B> {
         grammar_mask: Option<(B::View<'_>, u32)>,
         last_only: bool,
         compute_logits: bool,
+        dflash_capture: Option<(&[usize], B::View<'_>)>,
     ) -> Result<()> {
         if s == 0 || s > scratch.max_s {
             return Err(EngineError::InvalidInput(format!(
@@ -10216,6 +10268,25 @@ impl<B: Backend> Qwen4Model<B> {
             }
             pending_inj = next_inj;
 
+            // Optional DFlash2 target feature capture: layer `li`'s `attn_hc` mixed output is
+            // the post-layer hidden feature for target layer `li - 1` (`clade:RES-236`).
+            if li > 0
+                && let Some((cap_ids, cap_dst)) = dflash_capture
+                && let Some(cap_idx) = cap_ids.iter().position(|&id| id + 1 == li)
+            {
+                self.pipes.dflash_capture_slice_f32(
+                    batch,
+                    mixed_v,
+                    cap_dst,
+                    DFlashCaptureParams {
+                        s,
+                        d,
+                        num_captures: cap_ids.len() as u32,
+                        cap_idx: cap_idx as u32,
+                    },
+                )?;
+            }
+
             // Sequence Mixer (Gated DeltaNet or QSA) -> block_out[S, D]
             match (&layer.mixer, lcache) {
                 (
@@ -10404,9 +10475,63 @@ impl<B: Backend> Qwen4Model<B> {
         }
         cache.processed_tokens = cache.processed_tokens.saturating_add(s);
 
+        let final_cap_slot = dflash_capture.and_then(|(cap_ids, cap_dst)| {
+            cap_ids
+                .iter()
+                .position(|&id| id + 1 == self.layers.len())
+                .map(|slot| (cap_ids.len() as u32, slot as u32, cap_dst))
+        });
+
         // Fast exit for non-last prefill chunks & `prefill_only` (`clade:RFC-69`):
-        // skip `final_hc + lm_head + argmax` completely!
+        // skip `final_hc + lm_head + argmax` completely (unless DFlash2 captures the final layer)!
         if !compute_logits {
+            if let Some((num_captures, cap_idx, cap_dst)) = final_cap_slot {
+                let pend = if pending_is_f32 {
+                    PendingInject::F32(moe_accum_v, pending_inj)
+                } else {
+                    PendingInject::Bf16(block_out_v, pending_inj)
+                };
+                let final_h = encode_hc_block(
+                    batch,
+                    &self.pipes,
+                    &self.final_hc,
+                    h_view,
+                    h_alt_view,
+                    Some(pend),
+                    normed_v,
+                    hc_down_v,
+                    hc_w_v,
+                    hc_up_v,
+                    mixed_v,
+                    inj_a_v,
+                    HcNormParams {
+                        s,
+                        hc,
+                        d,
+                        eps: tc.rms_norm_eps,
+                    },
+                    lr,
+                )?;
+                if final_h == h_alt_view {
+                    std::mem::swap(&mut h_view, &mut h_alt_view);
+                }
+                self.pipes.dflash_capture_slice_f32(
+                    batch,
+                    mixed_v,
+                    cap_dst,
+                    DFlashCaptureParams {
+                        s,
+                        d,
+                        num_captures,
+                        cap_idx,
+                    },
+                )?;
+                if let Some(h_dst) = save_h_out {
+                    self.pipes
+                        .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
+                }
+                return Ok(());
+            }
             if let Some(h_dst) = save_h_out {
                 let mix_p = HcMixParams {
                     s,
@@ -10454,7 +10579,8 @@ impl<B: Backend> Qwen4Model<B> {
             true
         };
 
-        let (proj_s, h_tail, h_alt_tail, pending_tail) = if last_only && s > 1 {
+        let effective_last_only = last_only && final_cap_slot.is_none();
+        let (proj_s, h_tail, h_alt_tail, pending_tail) = if effective_last_only && s > 1 {
             let tail_err =
                 || EngineError::InvalidInput("final tail subslice byte offset overflow".to_owned());
             let last = s.saturating_sub(1) as usize;
@@ -10525,8 +10651,21 @@ impl<B: Backend> Qwen4Model<B> {
             },
             lr,
         )?;
-        if !(last_only && s > 1) && final_h == h_alt_view {
+        if !(effective_last_only && s > 1) && final_h == h_alt_view {
             std::mem::swap(&mut h_view, &mut h_alt_view);
+        }
+        if let Some((num_captures, cap_idx, cap_dst)) = final_cap_slot {
+            self.pipes.dflash_capture_slice_f32(
+                batch,
+                mixed_v,
+                cap_dst,
+                DFlashCaptureParams {
+                    s: proj_s,
+                    d,
+                    num_captures,
+                    cap_idx,
+                },
+            )?;
         }
 
         // Concurrent: `[copy h_view -> save_h_out || lm_head]`!
@@ -10535,8 +10674,15 @@ impl<B: Backend> Qwen4Model<B> {
                 .copy_bf16_slice(batch, h_view, h_dst, 0, 0, s_hc_d)?;
         }
 
+        let (lm_in, lm_s) = if last_only && !effective_last_only && proj_s > 1 {
+            let last_off = ((proj_s - 1) as usize) * (d as usize) * 2;
+            (mixed_v.subslice(last_off, (d as usize) * 2)?, 1_u32)
+        } else {
+            (mixed_v, proj_s)
+        };
+        let proj_s = lm_s;
         self.lm_head
-            .encode_matmul(&self.pipes, batch, mixed_v, logits_v, proj_s)?;
+            .encode_matmul(&self.pipes, batch, lm_in, logits_v, proj_s)?;
         batch.barrier()?;
 
         // 4. GPU Sampling (Fast BF16 Argmax, or Penalties/Grammar Mask + GPU Top-P)
@@ -10648,6 +10794,7 @@ impl<B: Backend> Qwen4Model<B> {
                 None,
                 true,
                 is_last_chunk,
+                None,
             )?;
             batch.commit_and_wait()?;
         }
@@ -10881,6 +11028,9 @@ impl<B: Backend> Qwen4Model<B> {
         draft_depth: usize,
         sampling: SamplingConfig,
     ) -> Result<MtpReport> {
+        if self.dflash2.is_some() && draft_depth > 0 && sampling.temperature <= 0.0 {
+            return self.generate_dflash2(prompt_ids, max_new_tokens, eos_ids, sampling);
+        }
         let max_ctx = u32::try_from(
             prompt_ids
                 .len()
@@ -10906,6 +11056,276 @@ impl<B: Backend> Qwen4Model<B> {
         .map(|mut rep| {
             rep.token_ids = tokens;
             rep
+        })
+    }
+
+    /// Parallel block speculative generation using an attached external [`DFlash2Model`]
+    /// (`clade:RES-236`), proposing `1..=7` tokens per step with lossless full-vocabulary target
+    /// verification and exact `VerifyTrace` O(1) swap / partial rollback.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if no DFlash2 model is loaded or on GPU execution errors.
+    #[allow(clippy::too_many_lines)]
+    pub fn generate_dflash2(
+        &self,
+        prompt_ids: &[u32],
+        max_new_tokens: usize,
+        eos_ids: &[u32],
+        sampling: SamplingConfig,
+    ) -> Result<MtpReport> {
+        let Some(df) = &self.dflash2 else {
+            return Err(EngineError::InvalidConfig(
+                "generate_dflash2 called without an attached DFlash2 model".to_owned(),
+            ));
+        };
+        if prompt_ids.is_empty() {
+            return Err(EngineError::InvalidInput("empty prompt".to_owned()));
+        }
+        let max_ctx = u32::try_from(
+            prompt_ids
+                .len()
+                .saturating_add(max_new_tokens)
+                .saturating_add(64),
+        )
+        .unwrap_or(8192);
+        let mut cache = self.new_cache(max_ctx)?;
+        let tc = &self.config.text_config;
+        let max_chunk: usize = 256;
+        let max_block = df.config().block_size as usize;
+        let scratch_max_s = prompt_ids.len().min(max_chunk).max(max_block) as u32;
+        let scratch = self.new_scratch_for_ctx(scratch_max_s, max_ctx)?;
+        let mut trace = self.new_verify_trace(max_block as u32)?;
+        let mut df_sess = df.new_session(&*self.ctx, self.active_vocab())?;
+        df_sess.observe_tokens(prompt_ids);
+
+        let concat_dim = df.config().concat_dim() as usize;
+        let cap_ids = df.target_layer_ids();
+        let cap_buf = self
+            .ctx
+            .alloc_zeroed_buffer((scratch_max_s as usize) * concat_dim * 4, Placement::Host)?;
+        let mut ids_buf = self
+            .ctx
+            .alloc_zeroed_buffer((scratch_max_s as usize) * 4, Placement::Host)?;
+        let out_tok_buf = self
+            .ctx
+            .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
+
+        let t_start = Instant::now();
+        let mut out_tokens = Vec::with_capacity(max_new_tokens);
+        let mut first_tok = 0_u32;
+
+        // 1. Chunked prefill capturing target features for all prompt tokens.
+        let mut pos = 0_usize;
+        while pos < prompt_ids.len() {
+            let chunk = (prompt_ids.len() - pos).min(max_chunk);
+            let is_last = pos + chunk == prompt_ids.len();
+            let chunk_i32: Vec<i32> = prompt_ids[pos..pos + chunk]
+                .iter()
+                .map(|&t| i32::try_from(t).unwrap_or(0))
+                .collect();
+            ids_buf.write_slice(&chunk_i32)?;
+            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            self.encode_forward_impl(
+                &mut batch,
+                ids_buf.view(),
+                chunk as u32,
+                &mut cache,
+                &scratch,
+                None,
+                None,
+                out_tok_buf.view(),
+                None,
+                sampling,
+                0,
+                None,
+                None,
+                true,
+                is_last,
+                Some((cap_ids, cap_buf.view())),
+            )?;
+            batch.commit_and_wait()?;
+            let mut cap_host = vec![0.0_f32; chunk * concat_dim];
+            cap_buf.read_into(&mut cap_host)?;
+            df_sess.push_captured_flat(&cap_host)?;
+            if is_last {
+                let mut t0 = [0_u32; 1];
+                out_tok_buf.read_into(&mut t0)?;
+                first_tok = t0[0];
+            }
+            pos += chunk;
+        }
+        let ttft_secs = t_start.elapsed().as_secs_f64();
+        let t_decode = Instant::now();
+
+        if max_new_tokens == 0 {
+            return Ok(MtpReport {
+                token_ids: out_tokens,
+                prompt_tokens: prompt_ids.len(),
+                ttft_secs,
+                decode_secs: 0.0,
+                verify_cycles: 0,
+                total_drafted: 0,
+                total_accepted: 0,
+                prompt_lookup_cycles: 0,
+                mean_encode_us: 0.0,
+            });
+        }
+        out_tokens.push(first_tok);
+        df_sess.observe_tokens(&[first_tok]);
+        if eos_ids.contains(&first_tok) || out_tokens.len() >= max_new_tokens {
+            return Ok(MtpReport {
+                token_ids: out_tokens,
+                prompt_tokens: prompt_ids.len(),
+                ttft_secs,
+                decode_secs: t_decode.elapsed().as_secs_f64(),
+                verify_cycles: 0,
+                total_drafted: 0,
+                total_accepted: 0,
+                prompt_lookup_cycles: 0,
+                mean_encode_us: 0.0,
+            });
+        }
+
+        // 2. DFlash2 Propose -> Multi-Token Target Verify -> Exact Rollback / Commit Loop!
+        let mut last_tok = first_tok;
+        let mut cycles = 0_usize;
+        let mut total_drafted = 0_usize;
+        let mut total_accepted = 0_usize;
+        let mut total_enc_us = 0.0_f64;
+
+        while out_tokens.len() < max_new_tokens {
+            let rem = max_new_tokens - out_tokens.len();
+            let max_d = rem.saturating_sub(1).min(df.max_drafts());
+            let proposed = if max_d > 0 {
+                let anchor_emb = self.embed_row_f32(last_tok)?;
+                df.propose(
+                    &*self.ctx,
+                    &self.pipes,
+                    &mut df_sess,
+                    last_tok,
+                    &anchor_emb,
+                    &self.lm_head,
+                    self.vocab_map.as_deref(),
+                    max_d,
+                )?
+            } else {
+                Vec::new()
+            };
+            let k = proposed.len();
+            let verify_len = 1 + k;
+            let mut verify_ids = Vec::with_capacity(verify_len);
+            verify_ids.push(i32::try_from(last_tok).unwrap_or(0));
+            for &t in &proposed {
+                verify_ids.push(i32::try_from(t).unwrap_or(0));
+            }
+            ids_buf.write_slice(&verify_ids)?;
+
+            // Snapshot pre-verify offsets for exact partial-accept rewind.
+            let prev_processed = cache.processed_tokens;
+            let prev_qsa_offsets: Vec<u32> = cache
+                .layers
+                .iter()
+                .map(|lc| lc.qsa_offset().unwrap_or(0))
+                .collect();
+
+            let t_v = Instant::now();
+            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            self.encode_forward_impl(
+                &mut batch,
+                ids_buf.view(),
+                verify_len as u32,
+                &mut cache,
+                &scratch,
+                (k > 0).then_some(&trace),
+                None,
+                out_tok_buf.view(),
+                None,
+                sampling,
+                u32::try_from(cycles).unwrap_or(0),
+                None,
+                None,
+                false,
+                true,
+                Some((cap_ids, cap_buf.view())),
+            )?;
+            total_enc_us += t_v.elapsed().as_secs_f64() * 1e6;
+            batch.commit_and_wait()?;
+            let verify_ms = (t_v.elapsed().as_secs_f64() * 1e3) as f32;
+
+            let mut target_preds = vec![0_u32; verify_len];
+            out_tok_buf.read_into(&mut target_preds)?;
+            let mut accepted = 0_usize;
+            while accepted < k && target_preds[accepted] == proposed[accepted] {
+                accepted += 1;
+            }
+            let committed_len = accepted + 1;
+
+            if k > 0 {
+                if accepted == k {
+                    // Full accept: O(1) zero-copy DeltaNet handle swap!
+                    Self::swap_commit_verify_state(&mut cache, &mut trace);
+                } else {
+                    // Partial accept: rewind QSA/processed counters and run exact GDN + PLE
+                    // partial rollback for `committed_len` tokens.
+                    Self::apply_partial_qsa_rollback(
+                        &mut cache,
+                        &prev_qsa_offsets,
+                        prev_processed,
+                        committed_len as u32,
+                    );
+                    let mut rb = self.ctx.begin_concurrent_batch(true)?;
+                    self.encode_rollback_partial_verify(
+                        &mut rb,
+                        &mut cache,
+                        &trace,
+                        ids_buf.view(),
+                        committed_len as u32,
+                    )?;
+                    rb.commit_and_wait()?;
+                }
+                df_sess.observe_verify(k, accepted, verify_ms);
+            }
+
+            // Feed ONLY the `committed_len` accepted+bonus positions' target features into DFlash2!
+            let mut cap_host = vec![0.0_f32; committed_len * concat_dim];
+            cap_buf.read_into(&mut cap_host)?;
+            df_sess.push_captured_flat(&cap_host)?;
+
+            cycles += 1;
+            total_drafted += k;
+            total_accepted += accepted;
+
+            let mut hit_eos = false;
+            for &tok in target_preds.iter().take(committed_len) {
+                out_tokens.push(tok);
+                df_sess.observe_tokens(&[tok]);
+                last_tok = tok;
+                if eos_ids.contains(&tok) || out_tokens.len() >= max_new_tokens {
+                    hit_eos = true;
+                    break;
+                }
+            }
+            if hit_eos {
+                break;
+            }
+        }
+
+        let _ = tc;
+        Ok(MtpReport {
+            token_ids: out_tokens,
+            prompt_tokens: prompt_ids.len(),
+            ttft_secs,
+            decode_secs: t_decode.elapsed().as_secs_f64(),
+            verify_cycles: cycles,
+            total_drafted,
+            total_accepted,
+            prompt_lookup_cycles: 0,
+            mean_encode_us: if cycles > 0 {
+                total_enc_us / (cycles as f64)
+            } else {
+                0.0
+            },
         })
     }
 
@@ -11059,6 +11479,7 @@ impl<B: Backend> Qwen4Model<B> {
                 gmask_buf.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
                 true,
                 is_last_chunk, // Skip final_hc + lm_head + argmax on non-last chunks!
+                None,
             )?;
 
             // Prime the 1-layer MTP QSA cache on this prompt chunk!
@@ -15046,4 +15467,51 @@ fn load_ple<B: Qwen4Backend>(
         norm_conv,
         conv_w,
     })
+}
+
+/// Extracts one dequantized FP32 embedding vector `[hidden_size]` from the target model's
+/// quantized (or dense BF16) `embed_tokens` table via `embedding_tile` (`hc = 1`), guaranteeing
+/// bit-exact parity across all bit widths (`0/4/6/8`) and backends.
+fn extract_quant_embed_row<B: Backend>(
+    ctx: &B,
+    pipes: &Qwen4Kernels<B>,
+    embed: &QuantWeight<B>,
+    tc: &TextConfig,
+    token_id: u32,
+) -> Result<Vec<f32>> {
+    if token_id >= embed.out_dim {
+        return Err(EngineError::InvalidInput(format!(
+            "embed token_id {token_id} out of range (vocab {})",
+            embed.out_dim
+        )));
+    }
+    let d = tc.hidden_size;
+    let tok_i32 = i32::try_from(token_id).map_err(|_| {
+        EngineError::InvalidInput(format!("embed token_id {token_id} exceeds i32::MAX"))
+    })?;
+    let tok_buf = ctx.buffer_from_slice(&[tok_i32])?;
+    let out_buf = ctx.alloc_zeroed_buffer((d as usize) * 2, Placement::Host)?;
+    let mut batch = ctx.begin_batch()?;
+    pipes.embedding_tile(
+        &mut batch,
+        tok_buf.view(),
+        embed.w_q.view(),
+        embed.scales.view(),
+        embed.biases.view(),
+        out_buf.view(),
+        EmbedParams {
+            s: 1,
+            d,
+            hc: 1,
+            bits: embed.bits,
+            g: embed.group_size,
+        },
+    )?;
+    batch.commit_and_wait()?;
+    let mut raw = vec![0_u16; d as usize];
+    out_buf.read_into(&mut raw)?;
+    Ok(raw
+        .into_iter()
+        .map(|bits| half::bf16::from_bits(bits).to_f32())
+        .collect())
 }

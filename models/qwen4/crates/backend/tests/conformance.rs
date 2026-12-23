@@ -593,6 +593,557 @@ mod metal {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_should_match_dflash2_kernels_against_cpu_reference()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use half::bf16;
+        use qwen4_rs_backend::{
+            Backend, CommandList, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
+            DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashTopKEntry,
+            DFlashTopKParams, DeviceBuffer, Placement, Qwen4Kernels,
+        };
+
+        let ctx = tensa_metal::MetalContext::open()?;
+        let pipes = Qwen4Kernels::load(&ctx)?;
+        assert!(
+            pipes.has_dflash2(),
+            "Metal library must expose DFlash2 kernels on all Metal tiers"
+        );
+
+        let mut rng_state = 0xD1A5_2026_1234_5678_u64;
+        let mut next_f32 = || -> f32 {
+            rng_state = rng_state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            let u = ((rng_state >> 40) as f32) / ((1_u32 << 24) as f32);
+            (u * 2.0 - 1.0) * 0.5
+        };
+        let to_bf16 =
+            |xs: &[f32]| -> Vec<u16> { xs.iter().map(|&v| bf16::from_f32(v).to_bits()).collect() };
+        let quant_bf16 = |v: f32| bf16::from_f32(v).to_f32();
+
+        // 1. `dflash_capture_slice_f32`
+        {
+            let (s, d, num_cap, cap_idx) = (3_u32, 64_u32, 4_u32, 2_u32);
+            let src_f32: Vec<f32> = (0..(s * d)).map(|_| quant_bf16(next_f32())).collect();
+            let src_buf = ctx.buffer_from_slice(&to_bf16(&src_f32))?;
+            let dst_buf =
+                ctx.alloc_zeroed_buffer((s * num_cap * d * 4) as usize, Placement::Host)?;
+            let mut b = ctx.begin_batch()?;
+            pipes.dflash_capture_slice_f32(
+                &mut b,
+                src_buf.view(),
+                dst_buf.view(),
+                DFlashCaptureParams {
+                    s,
+                    d,
+                    num_captures: num_cap,
+                    cap_idx,
+                },
+            )?;
+            b.commit_and_wait()?;
+            let mut got = vec![0.0_f32; (s * num_cap * d) as usize];
+            dst_buf.read_into(&mut got)?;
+            for si in 0..s as usize {
+                for di in 0..d as usize {
+                    let off = (si * (num_cap as usize) + (cap_idx as usize)) * (d as usize) + di;
+                    assert_eq!(got[off], src_f32[si * (d as usize) + di]);
+                }
+            }
+        }
+
+        // 2. `dflash_rms_norm`
+        {
+            let (m, dim, eps) = (4_u32, 128_u32, 1e-6_f32);
+            let x: Vec<f32> = (0..(m * dim)).map(|_| next_f32()).collect();
+            let w: Vec<f32> = (0..dim).map(|_| quant_bf16(0.8 + next_f32())).collect();
+            let xb = ctx.buffer_from_slice(&x)?;
+            let wb = ctx.buffer_from_slice(&to_bf16(&w))?;
+            let y_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
+            let y_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let mut b = ctx.begin_batch()?;
+            pipes.dflash_rms_norm(
+                &mut b,
+                xb.view(),
+                wb.view(),
+                y_f32.view(),
+                y_bf16.view(),
+                DFlashNormParams {
+                    m,
+                    dim,
+                    out_bf16: 1,
+                    eps,
+                },
+            )?;
+            b.commit_and_wait()?;
+            let mut got = vec![0.0_f32; (m * dim) as usize];
+            y_f32.read_into(&mut got)?;
+            for row in 0..m as usize {
+                let slice = &x[row * (dim as usize)..(row + 1) * (dim as usize)];
+                let ss: f32 = slice.iter().map(|v| v * v).sum();
+                let inv = 1.0 / (ss / (dim as f32) + eps).sqrt();
+                for c in 0..dim as usize {
+                    let exp = slice[c] * inv * w[c];
+                    assert!(
+                        (got[row * (dim as usize) + c] - exp).abs() < 1e-5,
+                        "rms_norm mismatch at ({row},{c})"
+                    );
+                }
+            }
+        }
+
+        // 3. `dflash_conv_prepare` & `dflash_conv_res_norm`
+        {
+            let (hidden, length, ks, gs, eps) = (128_u32, 4_u32, 3_u32, 32_u32, 1e-6_f32);
+            let groups = hidden / gs;
+            let x: Vec<f32> = (0..(length * hidden)).map(|_| next_f32()).collect();
+            let dyn_w: Vec<f32> = (0..(length * 2 * ks * groups))
+                .map(|_| next_f32())
+                .collect();
+            let base_k: Vec<f32> = (0..(2 * ks * hidden))
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let h_init: Vec<f32> = (0..(length * hidden)).map(|_| next_f32()).collect();
+            let norm_w: Vec<f32> = (0..hidden).map(|_| quant_bf16(1.0 + next_f32())).collect();
+
+            let xb = ctx.buffer_from_slice(&x)?;
+            let db = ctx.buffer_from_slice(&dyn_w)?;
+            let kb = ctx.buffer_from_slice(&to_bf16(&base_k))?;
+            let prep_f32 =
+                ctx.alloc_zeroed_buffer((length * hidden * 4) as usize, Placement::Host)?;
+            let prep_bf16 =
+                ctx.alloc_zeroed_buffer((length * hidden * 2) as usize, Placement::Host)?;
+            let h_buf = ctx.buffer_from_slice(&h_init)?;
+            let nwb = ctx.buffer_from_slice(&to_bf16(&norm_w))?;
+            let nf32 = ctx.alloc_zeroed_buffer((length * hidden * 4) as usize, Placement::Host)?;
+            let nbf16 = ctx.alloc_zeroed_buffer((length * hidden * 2) as usize, Placement::Host)?;
+
+            let mut b = ctx.begin_batch()?;
+            pipes.dflash_conv_prepare(
+                &mut b,
+                xb.view(),
+                db.view(),
+                kb.view(),
+                prep_f32.view(),
+                prep_bf16.view(),
+                DFlashConvParams {
+                    hidden,
+                    length,
+                    ks,
+                    group_size: gs,
+                    set: 0,
+                    skip_first: 0,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            b.barrier()?;
+            pipes.dflash_conv_res_norm(
+                &mut b,
+                prep_f32.view(),
+                db.view(),
+                kb.view(),
+                h_buf.view(),
+                nwb.view(),
+                nf32.view(),
+                nbf16.view(),
+                DFlashConvParams {
+                    hidden,
+                    length,
+                    ks,
+                    group_size: gs,
+                    set: 1,
+                    skip_first: 1,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            b.commit_and_wait()?;
+
+            let mut got_prep = vec![0.0_f32; (length * hidden) as usize];
+            prep_f32.read_into(&mut got_prep)?;
+            let mut ref_prep = vec![0.0_f32; (length * hidden) as usize];
+            for t in 0..length as usize {
+                for c in 0..hidden as usize {
+                    let g = c / (gs as usize);
+                    let mut acc = 0.0_f32;
+                    for o in 0..ks as usize {
+                        if t >= o {
+                            let bk = base_k[o * (hidden as usize) + c];
+                            let dw = dyn_w[((t * 2) * (ks as usize) + o) * (groups as usize) + g];
+                            acc += (bk + dw) * x[(t - o) * (hidden as usize) + c];
+                        }
+                    }
+                    ref_prep[t * (hidden as usize) + c] = acc;
+                    assert!((got_prep[t * (hidden as usize) + c] - acc).abs() < 1e-5);
+                }
+            }
+            let mut got_norm = vec![0.0_f32; (length * hidden) as usize];
+            nf32.read_into(&mut got_norm)?;
+            for t in 1..length as usize {
+                let mut h_row = vec![0.0_f32; hidden as usize];
+                let mut ss = 0.0_f32;
+                for c in 0..hidden as usize {
+                    let g = c / (gs as usize);
+                    let mut acc = 0.0_f32;
+                    for o in 0..ks as usize {
+                        if t >= o {
+                            let bk = base_k[((ks as usize) + o) * (hidden as usize) + c];
+                            let dw =
+                                dyn_w[((t * 2 + 1) * (ks as usize) + o) * (groups as usize) + g];
+                            acc += (bk + dw) * ref_prep[(t - o) * (hidden as usize) + c];
+                        }
+                    }
+                    let val = h_init[t * (hidden as usize) + c] + acc;
+                    h_row[c] = val;
+                    ss += val * val;
+                }
+                let inv = 1.0 / (ss / (hidden as f32) + eps).sqrt();
+                for c in 0..hidden as usize {
+                    let exp = h_row[c] * inv * norm_w[c];
+                    assert!(
+                        (got_norm[(t - 1) * (hidden as usize) + c] - exp).abs() < 1e-4,
+                        "conv_res_norm mismatch at ({t},{c})"
+                    );
+                }
+            }
+        }
+
+        // 4. `dflash_ctx_kv_write` + `dflash_attn_gqa`
+        {
+            let (nq, nk, hd, ring_cap, window, total_ctx, block_len) =
+                (4_u32, 2_u32, 64_u32, 16_u32, 8_u32, 10_u32, 4_u32);
+            let (eps, theta) = (1e-6_f32, 10_000.0_f32);
+            let kv_dim = (nk * hd) as usize;
+            let q_dim = (nq * hd) as usize;
+            let ck: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
+                .map(|_| next_f32())
+                .collect();
+            let cv: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
+                .map(|_| next_f32())
+                .collect();
+            let q_in: Vec<f32> = (0..(block_len as usize) * q_dim)
+                .map(|_| next_f32())
+                .collect();
+            let pk_in: Vec<f32> = (0..(block_len as usize) * kv_dim)
+                .map(|_| next_f32())
+                .collect();
+            let pv_in: Vec<f32> = (0..(block_len as usize) * kv_dim)
+                .map(|_| next_f32())
+                .collect();
+            let q_norm: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
+            let k_norm: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
+
+            let kv_ring =
+                ctx.alloc_zeroed_buffer(2 * (ring_cap as usize) * kv_dim * 4, Placement::Host)?;
+            let ck_b = ctx.buffer_from_slice(&ck)?;
+            let cv_b = ctx.buffer_from_slice(&cv)?;
+            let q_b = ctx.buffer_from_slice(&q_in)?;
+            let pk_b = ctx.buffer_from_slice(&pk_in)?;
+            let pv_b = ctx.buffer_from_slice(&pv_in)?;
+            let qn_b = ctx.buffer_from_slice(&to_bf16(&q_norm))?;
+            let kn_b = ctx.buffer_from_slice(&to_bf16(&k_norm))?;
+            let out_f32 =
+                ctx.alloc_zeroed_buffer((block_len as usize) * q_dim * 4, Placement::Host)?;
+            let out_bf16 =
+                ctx.alloc_zeroed_buffer((block_len as usize) * q_dim * 2, Placement::Host)?;
+
+            let mut b = ctx.begin_batch()?;
+            pipes.dflash_ctx_kv_write(
+                &mut b,
+                ck_b.view(),
+                cv_b.view(),
+                kn_b.view(),
+                kv_ring.view(),
+                DFlashRopeParams {
+                    count: total_ctx,
+                    nq,
+                    nk,
+                    hd,
+                    ring_cap,
+                    pos_base: 0,
+                    eps,
+                    theta,
+                },
+            )?;
+            b.barrier()?;
+            pipes.dflash_attn_gqa(
+                &mut b,
+                q_b.view(),
+                kv_ring.view(),
+                pk_b.view(),
+                pv_b.view(),
+                out_f32.view(),
+                out_bf16.view(),
+                qn_b.view(),
+                kn_b.view(),
+                DFlashAttnParams {
+                    block_len,
+                    nq,
+                    nk,
+                    hd,
+                    ring_cap,
+                    window,
+                    total_ctx,
+                    causal: 0,
+                    out_bf16: 1,
+                    eps,
+                    theta,
+                    pad0: 0,
+                },
+            )?;
+            b.commit_and_wait()?;
+
+            let rms_rope = |src: &[f32], w: &[f32], pos: u32, extra: f32| -> Vec<f32> {
+                let d = src.len();
+                let ss: f32 = src.iter().map(|v| v * v).sum();
+                let inv = (1.0 / (ss / (d as f32) + eps).sqrt()) * extra;
+                let half = d / 2;
+                let mut out = vec![0.0_f32; d];
+                for i in 0..half {
+                    let a = src[i] * inv * w[i];
+                    let b_v = src[i + half] * inv * w[i + half];
+                    let ang = (pos as f32) * theta.powf(-(i as f32) / (half as f32));
+                    let (sn, cs) = ang.sin_cos();
+                    out[i] = a * cs - b_v * sn;
+                    out[i + half] = a * sn + b_v * cs;
+                }
+                out
+            };
+
+            let mut got_attn = vec![0.0_f32; (block_len as usize) * q_dim];
+            out_f32.read_into(&mut got_attn)?;
+            let scale = 1.0 / (hd as f32).sqrt();
+            for bi in 0..block_len as usize {
+                for h in 0..nq as usize {
+                    let kv_h = h / ((nq / nk) as usize);
+                    let q_pos = total_ctx + (bi as u32);
+                    let q_vec = rms_rope(
+                        &q_in[bi * q_dim + h * (hd as usize)..bi * q_dim + (h + 1) * (hd as usize)],
+                        &q_norm,
+                        q_pos,
+                        scale,
+                    );
+                    let min_pos = (q_pos + 1).saturating_sub(window);
+                    let ctx_lo = min_pos.min(total_ctx);
+                    let mut scores = Vec::new();
+                    let mut vals = Vec::new();
+                    for cp in ctx_lo..total_ctx {
+                        let cpi = cp as usize;
+                        let k_vec = rms_rope(
+                            &ck[cpi * kv_dim + kv_h * (hd as usize)
+                                ..cpi * kv_dim + (kv_h + 1) * (hd as usize)],
+                            &k_norm,
+                            cp,
+                            1.0,
+                        );
+                        let sc: f32 = q_vec.iter().zip(&k_vec).map(|(a, b)| a * b).sum();
+                        scores.push(sc);
+                        vals.push(
+                            &cv[cpi * kv_dim + kv_h * (hd as usize)
+                                ..cpi * kv_dim + (kv_h + 1) * (hd as usize)],
+                        );
+                    }
+                    for bki in 0..block_len as usize {
+                        let k_vec = rms_rope(
+                            &pk_in[bki * kv_dim + kv_h * (hd as usize)
+                                ..bki * kv_dim + (kv_h + 1) * (hd as usize)],
+                            &k_norm,
+                            total_ctx + (bki as u32),
+                            1.0,
+                        );
+                        let sc: f32 = q_vec.iter().zip(&k_vec).map(|(a, b)| a * b).sum();
+                        scores.push(sc);
+                        vals.push(
+                            &pv_in[bki * kv_dim + kv_h * (hd as usize)
+                                ..bki * kv_dim + (kv_h + 1) * (hd as usize)],
+                        );
+                    }
+                    let max_sc = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let exps: Vec<f32> = scores.iter().map(|&s| (s - max_sc).exp()).collect();
+                    let denom: f32 = exps.iter().sum();
+                    for d_i in 0..hd as usize {
+                        let ref_v: f32 = exps
+                            .iter()
+                            .zip(&vals)
+                            .map(|(&w, v)| w * v[d_i])
+                            .sum::<f32>()
+                            / denom;
+                        let g_v = got_attn[bi * q_dim + h * (hd as usize) + d_i];
+                        assert!(
+                            (g_v - ref_v).abs() < 1e-4,
+                            "attn_gqa mismatch at b={bi} h={h} d={d_i}: got={g_v} ref={ref_v}"
+                        );
+                    }
+                }
+            }
+        }
+
+        // 5. `dflash_bf16_gemm` + `dflash_swiglu_elem`
+        {
+            let (m, n, k) = (5_u32, 37_u32, 64_u32);
+            let x: Vec<f32> = (0..(m * k)).map(|_| next_f32()).collect();
+            let w: Vec<f32> = (0..(n * k)).map(|_| quant_bf16(next_f32())).collect();
+            let xb = ctx.buffer_from_slice(&x)?;
+            let wb = ctx.buffer_from_slice(&to_bf16(&w))?;
+            let yf = ctx.alloc_zeroed_buffer((m * n * 4) as usize, Placement::Host)?;
+            let yb = ctx.alloc_zeroed_buffer((m * n * 2) as usize, Placement::Host)?;
+            let swf = ctx.alloc_zeroed_buffer((m * n * 4) as usize, Placement::Host)?;
+            let swb = ctx.alloc_zeroed_buffer((m * n * 2) as usize, Placement::Host)?;
+            let mut b = ctx.begin_batch()?;
+            pipes.dflash_bf16_gemm(
+                &mut b,
+                xb.view(),
+                wb.view(),
+                yf.view(),
+                yb.view(),
+                DFlashGemmParams {
+                    m,
+                    n,
+                    k,
+                    x_is_bf16: 0,
+                    out_is_bf16: 1,
+                    pad0: 0,
+                },
+            )?;
+            b.barrier()?;
+            pipes.dflash_swiglu_elem(
+                &mut b,
+                yf.view(),
+                yf.view(),
+                swf.view(),
+                swb.view(),
+                m * n,
+            )?;
+            b.commit_and_wait()?;
+            let mut got_y = vec![0.0_f32; (m * n) as usize];
+            let mut got_sw = vec![0.0_f32; (m * n) as usize];
+            yf.read_into(&mut got_y)?;
+            swf.read_into(&mut got_sw)?;
+            for mi in 0..m as usize {
+                for ni in 0..n as usize {
+                    let mut ref_y = 0.0_f32;
+                    for ki in 0..k as usize {
+                        ref_y += x[mi * (k as usize) + ki] * w[ni * (k as usize) + ki];
+                    }
+                    let gy = got_y[mi * (n as usize) + ni];
+                    assert!((gy - ref_y).abs() < 1e-4, "gemm mismatch ({mi},{ni})");
+                    let ref_sw = (ref_y / (1.0 + (-ref_y).exp())) * ref_y;
+                    assert!(
+                        (got_sw[mi * (n as usize) + ni] - ref_sw).abs() < 1e-4,
+                        "swiglu mismatch ({mi},{ni})"
+                    );
+                }
+            }
+        }
+
+        // 6. `dflash_topk_bf16` (full-vocab AND prefix+tail with exact lowest-ID tie breaking!)
+        {
+            let (drafts, vocab, k_top) = (3_u32, 1024_u32, 8_u32);
+            let mut logits = vec![0.0_f32; (drafts * vocab) as usize];
+            for (i, v) in logits.iter_mut().enumerate() {
+                *v = quant_bf16(next_f32() * 4.0);
+                // Inject exact ties to verify lowest-ID tie-breaking!
+                if i % (vocab as usize) == 17 || i % (vocab as usize) == 911 {
+                    *v = 5.0;
+                }
+            }
+            let lb = ctx.buffer_from_slice(&to_bf16(&logits))?;
+            let tiles = 16_u32;
+            let tiles_buf =
+                ctx.alloc_zeroed_buffer((drafts * tiles * k_top * 8) as usize, Placement::Device)?;
+            let out_buf =
+                ctx.alloc_zeroed_buffer((drafts * k_top * 8) as usize, Placement::Host)?;
+            let mut b = ctx.begin_batch()?;
+            pipes.dflash_topk_bf16(
+                &mut b,
+                lb.view(),
+                lb.view(),
+                tiles_buf.view(),
+                out_buf.view(),
+                drafts,
+                DFlashTopKParams {
+                    vocab,
+                    tiles,
+                    k: k_top,
+                    prefix: 0,
+                    tail_start: 0,
+                    pad0: 0,
+                },
+            )?;
+            b.commit_and_wait()?;
+            let mut got = vec![DFlashTopKEntry { val: 0.0, id: 0 }; (drafts * k_top) as usize];
+            out_buf.read_into(&mut got)?;
+            for d_row in 0..drafts as usize {
+                let row = &logits[d_row * (vocab as usize)..(d_row + 1) * (vocab as usize)];
+                let mut pairs: Vec<(f32, u32)> = row
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &v)| (v, i as u32))
+                    .collect();
+                pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for ki in 0..k_top as usize {
+                    let g = got[d_row * (k_top as usize) + ki];
+                    assert_eq!(g.id, pairs[ki].1, "topk id mismatch row={d_row} k={ki}");
+                    assert_eq!(g.val, pairs[ki].0, "topk val mismatch row={d_row} k={ki}");
+                }
+            }
+
+            // Prefix + tail subset mode (prefix = 384, tail_start = 896..1024)
+            let (prefix, tail_start) = (384_u32, 896_u32);
+            let tail_len = (vocab - tail_start) as usize;
+            let mut p_logits = Vec::with_capacity((drafts * prefix) as usize);
+            let mut t_logits = Vec::with_capacity((drafts as usize) * tail_len);
+            for d_row in 0..drafts as usize {
+                let row = &logits[d_row * (vocab as usize)..(d_row + 1) * (vocab as usize)];
+                p_logits.extend_from_slice(&row[..prefix as usize]);
+                t_logits.extend_from_slice(&row[tail_start as usize..]);
+            }
+            let plb = ctx.buffer_from_slice(&to_bf16(&p_logits))?;
+            let tlb = ctx.buffer_from_slice(&to_bf16(&t_logits))?;
+            let mut b2 = ctx.begin_batch()?;
+            pipes.dflash_topk_bf16(
+                &mut b2,
+                plb.view(),
+                tlb.view(),
+                tiles_buf.view(),
+                out_buf.view(),
+                drafts,
+                DFlashTopKParams {
+                    vocab,
+                    tiles: 9,
+                    k: k_top,
+                    prefix,
+                    tail_start,
+                    pad0: 0,
+                },
+            )?;
+            b2.commit_and_wait()?;
+            out_buf.read_into(&mut got)?;
+            for d_row in 0..drafts as usize {
+                let row = &logits[d_row * (vocab as usize)..(d_row + 1) * (vocab as usize)];
+                let mut pairs: Vec<(f32, u32)> = (0..prefix as usize)
+                    .chain(tail_start as usize..vocab as usize)
+                    .map(|i| (row[i], i as u32))
+                    .collect();
+                pairs.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                for ki in 0..k_top as usize {
+                    let g = got[d_row * (k_top as usize) + ki];
+                    assert_eq!(
+                        g.id, pairs[ki].1,
+                        "subset topk id mismatch row={d_row} k={ki}"
+                    );
+                    assert_eq!(
+                        g.val, pairs[ki].0,
+                        "subset topk val mismatch row={d_row} k={ki}"
+                    );
+                }
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[cfg(feature = "cuda")]

@@ -9,10 +9,12 @@
 //! launches inside one method are ordered by the backend, launches across methods are ordered by
 //! the caller's [`crate::CommandList::barrier`] calls.
 
+mod dflash2_ops;
 mod marlin;
 mod mxfp_ops;
 mod quant;
 
+use dflash2_ops::DFlash2Kernels;
 use marlin::MarlinKernels;
 pub use marlin::{MarlinView, MarlinWeight};
 use mxfp_ops::MxfpKernels;
@@ -24,9 +26,10 @@ use tensa_core::{
 
 use crate::{
     params::{
-        BatchedMtpSampleParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams,
-        HcNormParams, IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaParams,
-        QsaRemapParams, RequantParams, SampleParams,
+        BatchedMtpSampleParams, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
+        DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashTopKParams, EmbedParams,
+        ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams,
+        PleGateParams, PleHashParams, QsaParams, QsaRemapParams, RequantParams, SampleParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -82,6 +85,8 @@ pub struct Qwen4Kernels<B: Backend> {
     pub(crate) quant: QuantKernels<B>,
     /// Optional OCP MXFP4 / MXFP8 / Int4Row (W4A8) hardware multi-plane NAX & SIMT kernels.
     mxfp: Option<MxfpKernels<B>>,
+    /// Optional DFlash2 parallel block speculative draft model kernels.
+    dflash2: Option<DFlash2Kernels<B>>,
     /// Quantized embedding lookup + HC 4-stream tiling.
     pub embed_tile: B::Kernel,
     /// Hyper-Connections grouped RMSNorm.
@@ -281,6 +286,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         let tuning = dev.launch_tuning();
         let quant = QuantKernels::load(dev, &lib, tuning)?;
         let mxfp = MxfpKernels::load(&lib);
+        let dflash2 = DFlash2Kernels::load(&lib);
         let (hc_inject_norm_down, hc_inject_norm_f32_down, hc_up_post_mix_presilu) =
             if tuning.fuse_hc_inject_norm_down {
                 (
@@ -503,6 +509,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         Ok(Self {
             quant,
             mxfp,
+            dflash2,
             embed_tile: lib.kernel("embedding_affine_tile")?,
             hc_norm: lib.kernel("hc_grouped_rms_norm_native")?,
             hc_inject_norm: lib.kernel("hc_inject_and_norm_native")?,
@@ -651,6 +658,280 @@ impl<B: Backend> Qwen4Kernels<B> {
     pub const fn tuning(&self) -> LaunchTuning {
         self.quant.tuning()
     }
+    /// Returns `true` when DFlash2 speculative draft kernels are available on this backend.
+    #[must_use]
+    pub const fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Captures a target layer's BF16 hidden slice `[S, D]` into strided FP32 `[S, C * D]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_capture_slice_f32(
+        &self,
+        batch: &mut B::Batch,
+        src_bf16: B::View<'_>,
+        dst_f32: B::View<'_>,
+        params: DFlashCaptureParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_capture_slice_f32",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.capture_slice_f32(batch, src_bf16, dst_f32, params)
+    }
+
+    /// Converts `count` FP32 elements to BF16 for DFlash2 quantized projection inputs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_f32_to_bf16(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        count: u32,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_f32_to_bf16",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.f32_to_bf16(batch, src, dst, count)
+    }
+
+    /// Converts `count` BF16 elements to FP32 for DFlash2 residual/attention staging.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_bf16_to_f32(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        count: u32,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_bf16_to_f32",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.bf16_to_f32(batch, src, dst, count)
+    }
+
+    /// Standard RMSNorm (no `+1` offset) for DFlash2 draft layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_rms_norm(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        y_f32: B::View<'_>,
+        y_bf16: B::View<'_>,
+        params: DFlashNormParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_rms_norm",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.rms_norm(batch, x, w, y_f32, y_bf16, params)
+    }
+
+    /// Exact DFlash2 grouped dynamic convolution prepare stage (`set = 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_conv_prepare(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        dyn_w: B::View<'_>,
+        base_k: B::View<'_>,
+        dst_f32: B::View<'_>,
+        dst_bf16: B::View<'_>,
+        params: DFlashConvParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_conv_prepare",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.conv_prepare(batch, x, dyn_w, base_k, dst_f32, dst_bf16, params)
+    }
+
+    /// Fused DFlash2 `conv.finish (set = 1)` + residual add + RMSNorm.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_conv_res_norm(
+        &self,
+        batch: &mut B::Batch,
+        branch: B::View<'_>,
+        dyn_w: B::View<'_>,
+        base_k: B::View<'_>,
+        h_inout: B::View<'_>,
+        norm_w: B::View<'_>,
+        norm_f32: B::View<'_>,
+        norm_bf16: B::View<'_>,
+        params: DFlashConvParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_conv_res_norm",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.conv_res_norm(
+            batch, branch, dyn_w, base_k, h_inout, norm_w, norm_f32, norm_bf16, params,
+        )
+    }
+
+    /// Writes normalized + NeoX-RoPE context `(K, V)` into a DFlash2 sliding-window ring buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_ctx_kv_write(
+        &self,
+        batch: &mut B::Batch,
+        ck: B::View<'_>,
+        cv: B::View<'_>,
+        k_norm: B::View<'_>,
+        kv_cache: B::View<'_>,
+        params: DFlashRopeParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_ctx_kv_write",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.ctx_kv_write(batch, ck, cv, k_norm, kv_cache, params)
+    }
+
+    /// Fused Q/K RMSNorm + NeoX RoPE + striped GQA over ring context KV + block KV.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_attn_gqa(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        kv_cache: B::View<'_>,
+        pk: B::View<'_>,
+        pv: B::View<'_>,
+        out_f32: B::View<'_>,
+        out_bf16: B::View<'_>,
+        q_norm: B::View<'_>,
+        k_norm: B::View<'_>,
+        params: DFlashAttnParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_attn_gqa",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.attn_gqa(
+            batch, q, kv_cache, pk, pv, out_f32, out_bf16, q_norm, k_norm, params,
+        )
+    }
+
+    /// Portable multi-row BF16 GEMM (`M <= 8`) for DFlash2 BF16 draft projections.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable or shape invalid.
+    pub fn dflash_bf16_gemm(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        y_f32: B::View<'_>,
+        y_bf16: B::View<'_>,
+        params: DFlashGemmParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_bf16_gemm",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.bf16_gemm(batch, x, w, y_f32, y_bf16, params)
+    }
+
+    /// Elementwise SwiGLU (`silu(gate) * up`) for DFlash2 draft MLP.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_swiglu_elem(
+        &self,
+        batch: &mut B::Batch,
+        gate: B::View<'_>,
+        up: B::View<'_>,
+        out_f32: B::View<'_>,
+        out_bf16: B::View<'_>,
+        count: u32,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_swiglu_elem",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.swiglu_elem(batch, gate, up, out_f32, out_bf16, count)
+    }
+
+    /// Exact GPU Top-K (`K <= 16`) over BF16 draft logits (`[drafts, vocab]` or prefix + tail).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable or params invalid.
+    pub fn dflash_topk_bf16(
+        &self,
+        batch: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        tail_logits_bf16: B::View<'_>,
+        tiles_scratch: B::View<'_>,
+        out_entries: B::View<'_>,
+        drafts: u32,
+        params: DFlashTopKParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_topk_bf16",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.topk_bf16(
+            batch,
+            logits_bf16,
+            tail_logits_bf16,
+            tiles_scratch,
+            out_entries,
+            drafts,
+            params,
+        )
+    }
+
     /// Returns `true` when indirect GPU-pointer paged MoE expert slab kernels are available.
     #[must_use]
     pub const fn has_paged_moe(&self) -> bool {

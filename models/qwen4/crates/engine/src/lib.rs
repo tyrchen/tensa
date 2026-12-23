@@ -11,6 +11,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod dflash2;
 pub mod error;
 pub mod expert_cache;
 pub mod model;
@@ -23,6 +24,10 @@ pub mod vocab;
 
 pub use cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace};
 pub use config::{NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig};
+pub use dflash2::{
+    DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2DepthModel, DFlash2Model, DFlash2Session,
+    DFlash2Stats, DFlash2WeightFormat,
+};
 pub use error::{EngineError, Result};
 pub use expert_cache::{EXPERT_SLAB_BYTES, ExpertCacheStats, ExpertSlabCache};
 pub use model::{

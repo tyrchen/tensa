@@ -197,6 +197,155 @@ pub struct ExpertPagedLayout {
     pub slot_bytes: u32,
 }
 
+/// Uniform parameters for DFlash2 target hidden-state capture (`dflash_capture_slice_f32`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashCaptureParams {
+    /// Number of tokens `S`.
+    pub s: u32,
+    /// Model hidden width `D`.
+    pub d: u32,
+    /// Total captured target layers.
+    pub num_captures: u32,
+    /// Capture slot index (`0..num_captures`).
+    pub cap_idx: u32,
+}
+
+/// Uniform parameters for DFlash2 BF16 GEMM (`dflash_bf16_gemm`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashGemmParams {
+    /// Batch rows (`1..=8`).
+    pub m: u32,
+    /// Output features (`N`).
+    pub n: u32,
+    /// Input features (`K`).
+    pub k: u32,
+    /// Non-zero when `x` is BF16 instead of FP32.
+    pub x_is_bf16: u32,
+    /// Non-zero to also emit BF16 output alongside FP32.
+    pub out_is_bf16: u32,
+    /// Explicit padding.
+    pub pad0: u32,
+}
+
+/// Uniform parameters for DFlash2 standard RMSNorm (`dflash_rms_norm`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashNormParams {
+    /// Number of rows `M`.
+    pub m: u32,
+    /// Feature width `D`.
+    pub dim: u32,
+    /// Non-zero to also emit BF16 output.
+    pub out_bf16: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+}
+
+/// Uniform parameters for DFlash2 grouped dynamic convolution (`dflash_conv_prepare` &
+/// `dflash_conv_res_norm`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashConvParams {
+    /// Model hidden width.
+    pub hidden: u32,
+    /// Block sequence length (`2..=8`).
+    pub length: u32,
+    /// Convolution kernel size (`ks`).
+    pub ks: u32,
+    /// Channels per dynamic convolution group.
+    pub group_size: u32,
+    /// Sub-kernel set (`0` = prepare, `1` = finish).
+    pub set: u32,
+    /// Non-zero on final layer to skip position 0 (anchor) when writing norm output.
+    pub skip_first: u32,
+    /// Non-zero to also emit BF16 output.
+    pub write_bf16: u32,
+    /// RMSNorm epsilon (used by `dflash_conv_res_norm`).
+    pub eps: f32,
+}
+
+/// Uniform parameters for DFlash2 context KV ring writer (`dflash_ctx_kv_write`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashRopeParams {
+    /// Number of context rows to ingest (`1..=8`).
+    pub count: u32,
+    /// Query head count.
+    pub nq: u32,
+    /// KV head count.
+    pub nk: u32,
+    /// Head dimension (`<= 128`).
+    pub hd: u32,
+    /// Sliding-window ring buffer capacity.
+    pub ring_cap: u32,
+    /// Starting absolute token position.
+    pub pos_base: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// RoPE base theta.
+    pub theta: f32,
+}
+
+/// Uniform parameters for DFlash2 fused sliding-window GQA (`dflash_attn_gqa`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashAttnParams {
+    /// Draft block length (`2..=8`).
+    pub block_len: u32,
+    /// Query head count.
+    pub nq: u32,
+    /// KV head count.
+    pub nk: u32,
+    /// Head dimension (`<= 128`).
+    pub hd: u32,
+    /// Sliding-window ring buffer capacity.
+    pub ring_cap: u32,
+    /// Sliding window length.
+    pub window: u32,
+    /// Total ingested context tokens before this block.
+    pub total_ctx: u32,
+    /// Non-zero for causal block mask, `0` for bidirectional block attention.
+    pub causal: u32,
+    /// Non-zero to also emit BF16 output.
+    pub out_bf16: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// RoPE base theta.
+    pub theta: f32,
+    /// Explicit padding.
+    pub pad0: u32,
+}
+
+/// Single Top-K `(val, id)` output entry emitted by `dflash_topk_merge`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DFlashTopKEntry {
+    /// Logit value.
+    pub val: f32,
+    /// Vocabulary token ID.
+    pub id: u32,
+}
+
+/// Uniform parameters for DFlash2 exact GPU Top-K (`dflash_topk_tiles_bf16` + `dflash_topk_merge`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashTopKParams {
+    /// Full vocabulary size.
+    pub vocab: u32,
+    /// Number of tiles (`<= 256`).
+    pub tiles: u32,
+    /// Top-K count (`1..=16`).
+    pub k: u32,
+    /// Optional BPE prefix length (`0` = full vocabulary).
+    pub prefix: u32,
+    /// Optional special-token tail start (`0` = full vocabulary).
+    pub tail_start: u32,
+    /// Explicit padding.
+    pub pad0: u32,
+}
+
 /// Uniform parameters for the QSA attention kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

@@ -19,6 +19,7 @@ use serde_json::Value;
 
 use crate::{
     cache::GdnStateDtype,
+    dflash2::DFlash2WeightFormat,
     error::{EngineError, Result},
     paged_kv::QsaKvMode,
 };
@@ -60,6 +61,11 @@ pub struct ModelLoadOptions {
     /// Optional bounded SLRU GPU Slab Expert Cache budget in MiB (`None` = full-resident default;
     /// also honors `TENSA_EXPERT_CACHE_MIB`).
     pub expert_cache_mib: Option<usize>,
+    /// Optional local DFlash2 speculative draft checkpoint directory (also honors
+    /// `TENSA_DFLASH2_DIR`).
+    pub dflash2_dir: Option<PathBuf>,
+    /// Weight format for on-load DFlash2 draft projections (also honors `TENSA_DFLASH2_FORMAT`).
+    pub dflash2_format: DFlash2WeightFormat,
 }
 
 impl Default for ModelLoadOptions {
@@ -80,6 +86,8 @@ impl Default for ModelLoadOptions {
             paged_kv_spill_dir: None,
             kv_snapshot_dir: None,
             expert_cache_mib: None,
+            dflash2_dir: None,
+            dflash2_format: DFlash2WeightFormat::from_env(),
         }
     }
 }

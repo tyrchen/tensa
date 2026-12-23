@@ -668,6 +668,7 @@ impl<B: Backend> StreamSession<B> {
                     gmask_buf.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
                     true,
                     is_last_chunk,
+                    None,
                 )?;
 
                 if let (Some(mtp), Some(mtp_c), Some(ph), Some(prev_h)) = (
