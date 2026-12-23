@@ -1968,7 +1968,8 @@ mod tests {
         let steady_k = m2.choose_k(3);
         assert!(
             steady_k <= 2,
-            "non-NAX high-slope hardware should avoid K=3, got K={steady_k} (c0={:.2}, c1={:.2}, pos_acc={:?})",
+            "non-NAX high-slope hardware should avoid K=3, got K={steady_k} (c0={:.2}, c1={:.2}, \
+             pos_acc={:?})",
             m2.c0_ms,
             m2.c1_ms,
             m2.pos_acc,
@@ -2242,7 +2243,14 @@ pub struct AdaptiveDraftVocab {
 }
 
 impl AdaptiveDraftVocab {
-    const TIERS: [u32; 6] = [32_768, 49_152, 65_536, 81_920, 98_304, DRAFT_SHORTLIST_VOCAB];
+    const TIERS: [u32; 6] = [
+        32_768,
+        49_152,
+        65_536,
+        81_920,
+        98_304,
+        DRAFT_SHORTLIST_VOCAB,
+    ];
 
     /// Creates a tracker honoring `TENSA_MTP_FULL_SHORTLIST=1` opt-out.
     #[must_use]

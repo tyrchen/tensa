@@ -62,6 +62,12 @@ tensa-serve: web-build
 build-cli: web-build
 	@cargo build --release -p tensa-cli --bin tensa
 
+# Optional slim M1-M4 (macOS 14-15 / Metal 3.1 + 4.0) binary omitting the Metal 4.1 AOT slice.
+# Note: the default `build-cli` / `package-release` universal binary already supports M1-M5+
+# with zero hard-linked `MTL4` symbols via dynamic class lookup and tiered `.metallib`.
+build-cli-macos-compat: web-build
+	@TENSA_METAL_NO_41=1 cargo build --release -p tensa-cli --bin tensa
+
 install: web-build
 	@cargo install --path apps/cli --locked
 

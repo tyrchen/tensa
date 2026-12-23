@@ -135,7 +135,9 @@ impl CommandBatch {
 impl KernelEncoder<MetalContext> for CommandBatch {
     fn set_kernel(&mut self, kernel: &ComputePipeline) -> Result<()> {
         match &mut self.inner {
-            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Empty => Err(BackendError::Execution(
+                "batch already committed".to_owned(),
+            )),
             BatchInner::Mtl4(b) => b.set_pipeline(kernel.raw()),
             BatchInner::Mtl3 {
                 encoder,
@@ -158,7 +160,9 @@ impl KernelEncoder<MetalContext> for CommandBatch {
 
     fn set_buffer(&mut self, index: usize, view: BufferView<'_>) -> Result<()> {
         match &mut self.inner {
-            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Empty => Err(BackendError::Execution(
+                "batch already committed".to_owned(),
+            )),
             BatchInner::Mtl4(b) => {
                 let addr = view.ensure_mtl4_gpu_addr();
                 b.set_buffer_addr(index, addr)
@@ -180,7 +184,9 @@ impl KernelEncoder<MetalContext> for CommandBatch {
 
     fn use_buffer_rw(&mut self, view: BufferView<'_>) -> Result<()> {
         match &mut self.inner {
-            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Empty => Err(BackendError::Execution(
+                "batch already committed".to_owned(),
+            )),
             BatchInner::Mtl4(_) => {
                 let _ = view.ensure_mtl4_gpu_addr();
                 Ok(())
@@ -189,7 +195,8 @@ impl KernelEncoder<MetalContext> for CommandBatch {
                 let enc = encoder.as_deref().ok_or_else(|| {
                     BackendError::Execution("compute encoder already ended".to_owned())
                 })?;
-                let resource: &ProtocolObject<dyn MTLResource> = ProtocolObject::from_ref(view.raw());
+                let resource: &ProtocolObject<dyn MTLResource> =
+                    ProtocolObject::from_ref(view.raw());
                 enc.useResource_usage(resource, MTLResourceUsage::Read | MTLResourceUsage::Write);
                 Ok(())
             }
@@ -198,7 +205,9 @@ impl KernelEncoder<MetalContext> for CommandBatch {
 
     fn set_bytes<T: Copy>(&mut self, index: usize, value: &T) -> Result<()> {
         match &mut self.inner {
-            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Empty => Err(BackendError::Execution(
+                "batch already committed".to_owned(),
+            )),
             BatchInner::Mtl4(b) => b.set_bytes(index, value),
             BatchInner::Mtl3 { encoder, .. } => {
                 let len = std::mem::size_of::<T>();
@@ -229,7 +238,9 @@ impl KernelEncoder<MetalContext> for CommandBatch {
         tg: (usize, usize, usize),
     ) -> Result<()> {
         match &mut self.inner {
-            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Empty => Err(BackendError::Execution(
+                "batch already committed".to_owned(),
+            )),
             BatchInner::Mtl4(b) => b.dispatch_threads(grid, tg),
             BatchInner::Mtl3 {
                 encoder,
@@ -265,7 +276,9 @@ impl KernelEncoder<MetalContext> for CommandBatch {
         tg: (usize, usize, usize),
     ) -> Result<()> {
         match &mut self.inner {
-            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Empty => Err(BackendError::Execution(
+                "batch already committed".to_owned(),
+            )),
             BatchInner::Mtl4(b) => b.dispatch_threadgroups(tgs, tg),
             BatchInner::Mtl3 {
                 encoder,
@@ -330,7 +343,9 @@ impl CommandList for CommandBatch {
 
     fn barrier(&mut self) -> Result<()> {
         match &mut self.inner {
-            BatchInner::Empty => Err(BackendError::Execution("batch already committed".to_owned())),
+            BatchInner::Empty => Err(BackendError::Execution(
+                "batch already committed".to_owned(),
+            )),
             BatchInner::Mtl4(b) => b.barrier(),
             BatchInner::Mtl3 {
                 encoder,
@@ -474,9 +489,9 @@ mod tests {
 
     #[test]
     fn test_should_match_results_between_native_mtl4_and_metal3_fallback() -> Result<()> {
-        let src_code = "kernel void add_const(device const uint* src [[buffer(0)]], \
-                        device uint* dst [[buffer(1)]], constant uint& k [[buffer(2)]], \
-                        uint gid [[thread_position_in_grid]]) { dst[gid] = src[gid] + k; }";
+        let src_code = "kernel void add_const(device const uint* src [[buffer(0)]], device uint* \
+                        dst [[buffer(1)]], constant uint& k [[buffer(2)]], uint gid \
+                        [[thread_position_in_grid]]) { dst[gid] = src[gid] + k; }";
         let input: Vec<u32> = (0..256).collect();
         let k_val: u32 = 42;
 

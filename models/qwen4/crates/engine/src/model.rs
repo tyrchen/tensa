@@ -188,9 +188,7 @@ pub(crate) enum MoeRoutedWeights<B: Backend> {
     },
     /// Bounded SLRU GPU Slab Expert Cache (`clade:RES-236` P0-2): routed expert weights live in
     /// the model's shared [`ExpertSlabCache`] and are paged on demand via 64-bit GPU pointers.
-    Paged {
-        layer_idx: usize,
-    },
+    Paged { layer_idx: usize },
 }
 
 impl<B: Backend> MoeRoutedWeights<B> {

@@ -4,8 +4,8 @@
 //! Safety & M1–M4 compatibility guarantees:
 //! - Instantiates `MTL4ArgumentTableDescriptor` strictly via runtime `AnyClass::get(...)` lookup
 //!   (ZERO strong `OBJC_CLASS_$_MTL4*` linker symbols), so the exact same binary launches and runs
-//!   cleanly on macOS 12–15 (M1–M4) where `try_create` returns `None` and `MetalContext` falls
-//!   back transparently to Metal 3.
+//!   cleanly on macOS 12–15 (M1–M4) where `try_create` returns `None` and `MetalContext` falls back
+//!   transparently to Metal 3.
 //! - Lock-free hot-path residency: each [`Mtl4TrackedAllocation`] uses an `AtomicBool` so repeated
 //!   `set_buffer` bindings take zero locks and remove themselves cleanly on `Drop`, preserving
 //!   `tensa`'s `0.00 GiB` unload guarantee.
@@ -144,8 +144,7 @@ impl Mtl4TrackedAllocation {
     /// the Metal 4 residency set on first use.
     #[inline]
     pub(crate) fn ensure_resident(&self) -> u64 {
-        if !self.registered.load(Ordering::Acquire)
-            && !self.registered.swap(true, Ordering::AcqRel)
+        if !self.registered.load(Ordering::Acquire) && !self.registered.swap(true, Ordering::AcqRel)
         {
             self.tracker.add_buffer(&self.raw);
         }
@@ -161,7 +160,8 @@ impl Drop for Mtl4TrackedAllocation {
     }
 }
 
-/// One reusable Metal 4 encoding slot (`allocator + command buffer + argument table + uniform ring`).
+/// One reusable Metal 4 encoding slot (`allocator + command buffer + argument table + uniform
+/// ring`).
 pub(crate) struct Mtl4Slot {
     alloc: Retained<ProtocolObject<dyn MTL4CommandAllocator>>,
     cb: Retained<ProtocolObject<dyn MTL4CommandBuffer>>,
@@ -187,8 +187,7 @@ impl Mtl4Slot {
     ) -> Option<Self> {
         // SAFETY: `atd_cls` is verified non-null `MTL4ArgumentTableDescriptor` runtime class.
         #[allow(unsafe_code)]
-        let atd: Option<Retained<MTL4ArgumentTableDescriptor>> =
-            unsafe { msg_send![atd_cls, new] };
+        let atd: Option<Retained<MTL4ArgumentTableDescriptor>> = unsafe { msg_send![atd_cls, new] };
         let atd = atd?;
         atd.setMaxBufferBindCount(MAX_BUFFER_BIND_COUNT);
         let arg_table = device.newArgumentTableWithDescriptor_error(&atd).ok()?;
@@ -444,9 +443,9 @@ impl fmt::Debug for Mtl4Batch {
 
 impl Mtl4Batch {
     fn enc(&self) -> Result<&ProtocolObject<dyn MTL4ComputeCommandEncoder>> {
-        self.enc
-            .as_deref()
-            .ok_or_else(|| BackendError::Execution("Metal 4 compute encoder already ended".to_owned()))
+        self.enc.as_deref().ok_or_else(|| {
+            BackendError::Execution("Metal 4 compute encoder already ended".to_owned())
+        })
     }
 
     pub(crate) fn set_pipeline(

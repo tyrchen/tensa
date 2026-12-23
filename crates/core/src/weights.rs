@@ -293,7 +293,10 @@ impl SafetensorsRepo {
             .get(shard_idx)
             .ok_or_else(|| BackendError::InvalidArgs {
                 kernel: "SafetensorsRepo::read_slice_at",
-                reason: format!("shard_idx {shard_idx} out of bounds (shards={})", self.shards.len()),
+                reason: format!(
+                    "shard_idx {shard_idx} out of bounds (shards={})",
+                    self.shards.len()
+                ),
             })?;
         file.read_exact_at(dst, file_offset)?;
         Ok(())

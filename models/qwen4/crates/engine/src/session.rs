@@ -1201,8 +1201,7 @@ impl<B: Backend> StreamSession<B> {
                         self.generated_ids.push(tok);
                         st.draft_vocab.observe_tokens(&[tok], mtp.shortlist_vocab);
                         st.pending_sync_toks.clear();
-                        st.pending_sync_toks
-                            .push(i32::try_from(tok).unwrap_or(0));
+                        st.pending_sync_toks.push(i32::try_from(tok).unwrap_or(0));
                         st.last_committed_tok = tok;
                         st.lookup.extend(&[tok]);
                         if !on_token(tok) {

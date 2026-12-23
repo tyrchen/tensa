@@ -90,9 +90,11 @@ pub fn should_requantize_shared_tensor(
 
 /// GPU-resident micro-scaling weight tensor (`MXFP4`, `MXFP8`, or `Int4Row`).
 pub struct MxfpWeight<B: Backend> {
-    /// Packed low-bit weight buffer (`[out_dim, in_dim / 2]` for 4-bit, `[out_dim, in_dim]` for 8-bit).
+    /// Packed low-bit weight buffer (`[out_dim, in_dim / 2]` for 4-bit, `[out_dim, in_dim]` for
+    /// 8-bit).
     pub w_q: B::Buffer,
-    /// Scales buffer (`[out_dim, in_dim / 32]` UE8M0 bytes for MX formats; `[out_dim]` f32 for `Int4Row`).
+    /// Scales buffer (`[out_dim, in_dim / 32]` UE8M0 bytes for MX formats; `[out_dim]` f32 for
+    /// `Int4Row`).
     pub scales: B::Buffer,
     /// Output feature dimension (`N`).
     pub out_dim: u32,
@@ -318,8 +320,8 @@ pub fn compute_full_vocab_kld(ref_logits: &[f32], test_logits: &[f32]) -> (f64, 
 #[cfg(test)]
 mod tests {
     use super::{
-        MxfpFormat, compute_full_vocab_kld, quantize_mxfp4_cpu, should_requantize_shared_tensor,
-        ue8m0_to_f32, FP4_E2M1_LUT,
+        FP4_E2M1_LUT, MxfpFormat, compute_full_vocab_kld, quantize_mxfp4_cpu,
+        should_requantize_shared_tensor, ue8m0_to_f32,
     };
 
     #[test]
@@ -390,7 +392,10 @@ mod tests {
             }
         }
         let sqnr_db = 10.0 * (sig / err.max(1e-12)).log10();
-        assert!(sqnr_db > 14.0, "expected MXFP4 SQNR > 14 dB, got {sqnr_db:.2} dB");
+        assert!(
+            sqnr_db > 14.0,
+            "expected MXFP4 SQNR > 14 dB, got {sqnr_db:.2} dB"
+        );
 
         let (kld, top1) = compute_full_vocab_kld(&[1.0, 4.0, 2.0], &[1.0, 4.0, 2.0]);
         assert!(kld < 1e-12);

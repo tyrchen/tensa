@@ -764,9 +764,7 @@ impl<B: Backend> Qwen4Kernels<B> {
     /// Returns `true` when Metal 4.1 hardware multi-plane MXFP4/MXFP8/W4A8 NAX kernels are loaded.
     #[must_use]
     pub fn has_metal41_mxfp_nax(&self) -> bool {
-        self.mxfp
-            .as_ref()
-            .is_some_and(MxfpKernels::has_metal41_nax)
+        self.mxfp.as_ref().is_some_and(MxfpKernels::has_metal41_nax)
     }
 
     /// Requantizes an affine [`QuantWeight`] on GPU into an [`crate::MxfpWeight`] (`Mxfp4`,

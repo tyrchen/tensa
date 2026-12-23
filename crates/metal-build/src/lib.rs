@@ -231,15 +231,14 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
 
     match config.tiers {
         ShaderTiers::LatestSingle => {
-            let std_flag = if !skip_metal41
-                && probe_metal_flags(config, "-std=metal4.1", None, &cache_flag)
-            {
-                "-std=metal4.1"
-            } else if probe_metal_flags(config, "-std=metal4.0", None, &cache_flag) {
-                "-std=metal4.0"
-            } else {
-                "-std=metal3.2"
-            };
+            let std_flag =
+                if !skip_metal41 && probe_metal_flags(config, "-std=metal4.1", None, &cache_flag) {
+                    "-std=metal4.1"
+                } else if probe_metal_flags(config, "-std=metal4.0", None, &cache_flag) {
+                    "-std=metal4.0"
+                } else {
+                    "-std=metal3.2"
+                };
             let file_name = format!("{}_metal.metallib", config.library_name);
             build_metallib(
                 config,

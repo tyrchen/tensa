@@ -98,8 +98,14 @@ impl<B: Backend> MxfpKernels<B> {
             g: src.group_size,
         };
         let (w_bytes, s_bytes) = match format {
-            MxfpFormat::Mxfp4 => ((n as usize) * ((k as usize) / 2), (n as usize) * ((k as usize) / 32)),
-            MxfpFormat::Mxfp8 => ((n as usize) * (k as usize), (n as usize) * ((k as usize) / 32)),
+            MxfpFormat::Mxfp4 => (
+                (n as usize) * ((k as usize) / 2),
+                (n as usize) * ((k as usize) / 32),
+            ),
+            MxfpFormat::Mxfp8 => (
+                (n as usize) * (k as usize),
+                (n as usize) * ((k as usize) / 32),
+            ),
             MxfpFormat::Int4Row => ((n as usize) * ((k as usize) / 2), (n as usize) * 4),
             MxfpFormat::Native => unreachable!(),
         };

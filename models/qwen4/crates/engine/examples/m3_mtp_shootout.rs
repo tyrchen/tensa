@@ -180,52 +180,58 @@ fn main() -> Result<()> {
         r_st.mean_encode_us,
     );
 
-    // 4a. Sampled matrix: three prompts x three sampler presets x two seeds, K vs K=0.
-    let sampled_prompts = [
-        ("LRU", encode(PROMPT_LRU)?),
-        ("Refactor", encode(PROMPT_REFACTOR)?),
-        ("ZH-Rust", encode(PROMPT_ZH)?),
-    ];
-    let presets = [
-        ("t=0.6 p=0.95", 0.6_f32, 0.95_f32, 0_u32),
-        ("t=0.7 p=0.8 k=20", 0.7, 0.8, 20),
-        ("t=1.0", 1.0, 1.0, 0),
-    ];
-    for (name, ids) in &sampled_prompts {
-        for (label, temperature, top_p, top_k) in presets {
-            let mut base_tps = 0.0_f64;
-            let mut mtp_tps = 0.0_f64;
-            let mut per_cycle = 0.0_f64;
-            let mut accept = 0.0_f64;
-            let mut lookups = 0_usize;
-            let seeds = [2026_u64, 7];
-            for seed in seeds {
-                let cfg = SamplingConfig {
-                    temperature,
-                    top_p,
-                    top_k,
-                    seed,
-                    ..SamplingConfig::default()
-                };
-                let base = model.generate_mtp(ids, 256, &eos_ids, 0, cfg)?;
-                let r = model.generate_mtp(ids, 256, &eos_ids, k, cfg)?;
-                base_tps += base.decode_tok_per_sec();
-                mtp_tps += r.decode_tok_per_sec();
-                per_cycle += r.mean_tokens_per_cycle();
-                accept += r.acceptance_rate();
-                lookups += r.prompt_lookup_cycles;
+    // 4a. Sampled matrix: three prompts x three sampler presets x two seeds, K vs K=0
+    //     (skippable with `QWEN4_FAST_SHOOTOUT=1` for rapid A/B profiling).
+    let fast_mode = std::env::var("QWEN4_FAST_SHOOTOUT")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    if !fast_mode {
+        let sampled_prompts = [
+            ("LRU", encode(PROMPT_LRU)?),
+            ("Refactor", encode(PROMPT_REFACTOR)?),
+            ("ZH-Rust", encode(PROMPT_ZH)?),
+        ];
+        let presets = [
+            ("t=0.6 p=0.95", 0.6_f32, 0.95_f32, 0_u32),
+            ("t=0.7 p=0.8 k=20", 0.7, 0.8, 20),
+            ("t=1.0", 1.0, 1.0, 0),
+        ];
+        for (name, ids) in &sampled_prompts {
+            for (label, temperature, top_p, top_k) in presets {
+                let mut base_tps = 0.0_f64;
+                let mut mtp_tps = 0.0_f64;
+                let mut per_cycle = 0.0_f64;
+                let mut accept = 0.0_f64;
+                let mut lookups = 0_usize;
+                let seeds = [2026_u64, 7];
+                for seed in seeds {
+                    let cfg = SamplingConfig {
+                        temperature,
+                        top_p,
+                        top_k,
+                        seed,
+                        ..SamplingConfig::default()
+                    };
+                    let base = model.generate_mtp(ids, 256, &eos_ids, 0, cfg)?;
+                    let r = model.generate_mtp(ids, 256, &eos_ids, k, cfg)?;
+                    base_tps += base.decode_tok_per_sec();
+                    mtp_tps += r.decode_tok_per_sec();
+                    per_cycle += r.mean_tokens_per_cycle();
+                    accept += r.acceptance_rate();
+                    lookups += r.prompt_lookup_cycles;
+                }
+                #[allow(clippy::cast_precision_loss)]
+                let n = seeds.len() as f64;
+                println!(
+                    " [Sampled {name} 256t {label} K={k}] {:.1} tok/s vs K=0 {:.1} tok/s ({:.2}x) \
+                     | accept={:.2} tok/cyc ({:.1}%) | lookup={lookups}",
+                    mtp_tps / n,
+                    base_tps / n,
+                    mtp_tps / base_tps.max(1e-9),
+                    per_cycle / n,
+                    accept / n * 100.0,
+                );
             }
-            #[allow(clippy::cast_precision_loss)]
-            let n = seeds.len() as f64;
-            println!(
-                " [Sampled {name} 256t {label} K={k}] {:.1} tok/s vs K=0 {:.1} tok/s ({:.2}x) | \
-                 accept={:.2} tok/cyc ({:.1}%) | lookup={lookups}",
-                mtp_tps / n,
-                base_tps / n,
-                mtp_tps / base_tps.max(1e-9),
-                per_cycle / n,
-                accept / n * 100.0,
-            );
         }
     }
 
@@ -277,6 +283,27 @@ fn main() -> Result<()> {
         r_long.mean_tokens_per_cycle(),
         txt_long.trim().replace('\n', " "),
     );
+
+    if let Some(ec) = model.expert_cache_stats() {
+        let tot = ec.hits + ec.misses;
+        let hit_pct = if tot > 0 {
+            (ec.hits as f64) * 100.0 / (tot as f64)
+        } else {
+            0.0
+        };
+        println!(
+            " [ExpertCache SLRU] slabs={} ({} MiB) | resident={}/{} experts | hits={} misses={} \
+             ({hit_pct:.1}% hit) | evictions={} | pread={:.1} MiB",
+            ec.slabs_allocated,
+            ec.total_slab_bytes / (1024 * 1024),
+            ec.resident_experts,
+            ec.capacity_experts,
+            ec.hits,
+            ec.misses,
+            ec.evictions,
+            (ec.bytes_read as f64) / (1024.0 * 1024.0),
+        );
+    }
 
     println!("--------------------------------------------------------------------------------");
     println!(

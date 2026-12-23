@@ -1,4 +1,5 @@
-//! Optional bounded scan-resistant SLRU GPU Slab Expert Cache for MoE layers (`clade:RES-236` P0-2).
+//! Optional bounded scan-resistant SLRU GPU Slab Expert Cache for MoE layers (`clade:RES-236`
+//! P0-2).
 //!
 //! When enabled via [`crate::ModelLoadOptions::expert_cache_mib`] or `TENSA_EXPERT_CACHE_MIB`,
 //! routed 256-expert `switch_mlp` tensors are NOT eagerly loaded into GPU RAM. Instead:
@@ -710,7 +711,12 @@ impl<B: Backend> ExpertSlabCache<B> {
         // 3. Publish newly loaded 64-bit GPU addresses into `expert_addrs[layer_idx]`.
         let addr_entries: Vec<(u16, u64)> = plan
             .iter()
-            .map(|item| (item.expert_id, guard.tracker.slots[item.slot_idx as usize].gpu_addr))
+            .map(|item| {
+                (
+                    item.expert_id,
+                    guard.tracker.slots[item.slot_idx as usize].gpu_addr,
+                )
+            })
             .collect();
         let addr_bytes = guard.expert_addrs[layer_idx].as_mut_bytes()?;
         for (expert_id, gpu_addr) in addr_entries {
@@ -794,14 +800,18 @@ mod tests {
         assert_eq!(tr.prob.len, 0);
 
         // Now run a long prefill scan of 20 cold experts (1..2 at a time): scan-resistant SLRU
-        // MUST keep all 6 protected hot decode experts resident and recycle only probationary slots!
+        // MUST keep all 6 protected hot decode experts resident and recycle only probationary
+        // slots!
         for e in 10_u16..30 {
             let plan = tr.ensure_batch(0, &[e], true).expect("scan");
             assert_eq!(plan.len(), 1);
             // Even a second prefill scan touch must NOT promote into protected!
             assert_eq!(tr.ensure_batch(0, &[e], true).expect("rescan").len(), 0);
         }
-        assert_eq!(tr.prot.len, 6, "protected segment must survive prefill scan");
+        assert_eq!(
+            tr.prot.len, 6,
+            "protected segment must survive prefill scan"
+        );
         for &h in &hot {
             assert!(
                 tr.map.contains_key(&(0, h)),
@@ -811,9 +821,13 @@ mod tests {
 
         // Verify pinning: a single step requesting 8 distinct experts succeeds with 0 pin errors.
         let step8 = [100_u16, 101, 102, 103, 104, 105, 106, 107];
-        assert_eq!(tr.ensure_batch(0, &step8, false).expect("full cap").len(), 8);
+        assert_eq!(
+            tr.ensure_batch(0, &step8, false).expect("full cap").len(),
+            8
+        );
         assert_eq!(tr.map.len(), 8);
-        // Requesting 9 distinct experts in a single step exceeds capacity and returns a clean error.
+        // Requesting 9 distinct experts in a single step exceeds capacity and returns a clean
+        // error.
         let step9 = [200_u16, 201, 202, 203, 204, 205, 206, 207, 208];
         assert!(tr.ensure_batch(0, &step9, false).is_err());
     }

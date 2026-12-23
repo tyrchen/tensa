@@ -386,15 +386,15 @@ impl MetalContext {
         let device = MTLCreateSystemDefaultDevice().ok_or(BackendError::NoDevice)?;
         let device_name = device.name().to_string();
         let mut gpu_profile = GpuProfile::detect(&device, &device_name);
-        let env_cap = std::env::var("TENSA_METAL_TIER")
-            .ok()
-            .and_then(|v| match v.to_ascii_lowercase().as_str() {
+        let env_cap = std::env::var("TENSA_METAL_TIER").ok().and_then(|v| {
+            match v.to_ascii_lowercase().as_str() {
                 "metal2" | "2" => Some(MetalTier::Metal2),
                 "metal3" | "3" => Some(MetalTier::Metal3),
                 "metal4" | "4" | "4.0" => Some(MetalTier::Metal4),
                 "metal41" | "metal4.1" | "4.1" => Some(MetalTier::Metal41),
                 _ => None,
-            });
+            }
+        });
         let effective_cap = match (max_tier, env_cap) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),

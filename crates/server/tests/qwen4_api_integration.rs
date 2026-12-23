@@ -1047,8 +1047,8 @@ async fn test_should_serve_anthropic_count_tokens_redacted_thinking_and_claude_c
         "missing cache_read_input_tokens: {sse_body}"
     );
 
-    // 3. Multimodal image block normalizes deterministically to a placeholder so multi-turn
-    //    agent prefix caching stays intact (`clade:RES-236` P2-7).
+    // 3. Multimodal image block normalizes deterministically to a placeholder so multi-turn agent
+    //    prefix caching stays intact (`clade:RES-236` P2-7).
     let (status, body) = send_json(
         &app,
         Method::POST,
