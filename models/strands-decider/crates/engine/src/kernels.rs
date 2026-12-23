@@ -8,13 +8,14 @@
 use tensa_core::{
     Backend, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, Result as CoreResult,
 };
+use tensa_ops::SharedTrainOps;
 
 use crate::params::{
-    ClampParams, ElemParams, EmbedGatherParams, GatherRowsParams, GegluSplitParams,
+    ClampParams, ColSliceParams, ElemParams, EmbedGatherParams, GatherRowsParams, GegluSplitParams,
     PleCombineParams, PrefixBidirSdpaParams, QkvNormRopeSplitParams, ResidualAddRmsNormParams,
-    RmsNormClampedParams, RmsNormParams, RopeParamsGpu, ScatterRowsParams, SharedPrefixSdpaParams,
-    VisionGegluSplitParams, VisionPoolParams, VisionPosAddParams, VisionQkvSplitParams,
-    VisionRope2dParams, VisionSdpaParams,
+    RmsNormClampedParams, RmsNormParams, RopeParamsGpu, ScatterRowsParams, ScatterSingleRowParams,
+    SharedPrefixSdpaParams, VisionGegluSplitParams, VisionPoolParams, VisionPosAddParams,
+    VisionQkvSplitParams, VisionRope2dParams, VisionSdpaParams,
 };
 
 /// Backend extension loading both the Gemma 4 Decider kernel library and shared `tensa-ops`
@@ -129,6 +130,7 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     gather_rows_bf16: B::Kernel,
     scatter_rows_bf16: B::Kernel,
     prefix_bidir_sdpa_bf16: B::Kernel,
+    prefix_bidir_sdpa_nax_bf16: Option<B::Kernel>,
     prefix_bidir_sdpa_mqa8_d256_tc_bf16: Option<B::Kernel>,
     prefix_bidir_sdpa_mqa8_d512_tc_bf16: Option<B::Kernel>,
     shared_prefix_sdpa_bf16: B::Kernel,
@@ -143,6 +145,14 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     vision_bidir_sdpa_d64_bf16: B::Kernel,
     vision_bidir_sdpa_general_bf16: B::Kernel,
     vision_pool_scale_bf16: B::Kernel,
+    // Shared `tensa-ops` backward & optimizer pipelines + Gemma 4 Decider backward helpers
+    train_ops: SharedTrainOps<B>,
+    add_cols_bf16: B::Kernel,
+    extract_cols_bf16: B::Kernel,
+    qkv_norm_rope_split_bwd_bf16: B::Kernel,
+    ple_gate_bwd_bf16: B::Kernel,
+    zero_u32: B::Kernel,
+    scatter_single_row_zero_bf16: B::Kernel,
     dummy_buf: B::Buffer,
 }
 
@@ -209,6 +219,9 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             gather_rows_bf16: lib.kernel("gather_rows_bf16")?,
             scatter_rows_bf16: lib.kernel("scatter_rows_bf16")?,
             prefix_bidir_sdpa_bf16: lib.kernel("prefix_bidir_sdpa_bf16")?,
+            prefix_bidir_sdpa_nax_bf16: has_matrix_units
+                .then(|| lib.kernel("prefix_bidir_sdpa_nax_bf16").ok())
+                .flatten(),
             prefix_bidir_sdpa_mqa8_d256_tc_bf16: has_matrix_units
                 .then(|| lib.kernel("prefix_bidir_sdpa_mqa8_d256_tc_bf16").ok())
                 .flatten(),
@@ -233,8 +246,27 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             vision_bidir_sdpa_d64_bf16: lib.kernel("vision_bidir_sdpa_d64_bf16")?,
             vision_bidir_sdpa_general_bf16: lib.kernel("vision_bidir_sdpa_general_bf16")?,
             vision_pool_scale_bf16: lib.kernel("vision_pool_scale_bf16")?,
+            train_ops: SharedTrainOps::from_library(&ops, has_matrix_units)?,
+            add_cols_bf16: lib.kernel("add_cols_bf16")?,
+            extract_cols_bf16: lib.kernel("extract_cols_bf16")?,
+            qkv_norm_rope_split_bwd_bf16: lib.kernel("qkv_norm_rope_split_bwd_bf16")?,
+            ple_gate_bwd_bf16: lib.kernel("ple_gate_bwd_bf16")?,
+            zero_u32: lib.kernel("zero_u32")?,
+            scatter_single_row_zero_bf16: lib.kernel("scatter_single_row_zero_bf16")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
+    }
+
+    /// Returns the shared `tensa-ops` BF16/FP32 backward & optimizer kernels.
+    #[must_use]
+    pub const fn train_ops(&self) -> &SharedTrainOps<B> {
+        &self.train_ops
+    }
+
+    /// Returns a small zeroed dummy buffer view for unused kernel buffer bindings.
+    #[must_use]
+    pub fn dummy_view(&self) -> B::View<'_> {
+        self.dummy_buf.view()
     }
 
     /// Encodes BF16 matrix multiply `out[m, n] = x[m, k] @ w[n, k]^T` via shared `tensa-ops`
@@ -818,6 +850,27 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
                 return batch.dispatch_threadgroups((1, params.q_len as usize, 1), (128, 1, 1));
             }
         }
+        if !self.is_cuda
+            && params.q_len >= 16
+            && params.head_dim.is_multiple_of(64)
+            && params.head_dim <= 512
+            && let Some(nax) = &self.prefix_bidir_sdpa_nax_bf16
+        {
+            batch.set_kernel(nax)?;
+            batch.set_buffer(0, q)?;
+            batch.set_buffer(1, k)?;
+            batch.set_buffer(2, v)?;
+            batch.set_buffer(3, out)?;
+            batch.set_bytes(4, &params)?;
+            return batch.dispatch_threadgroups(
+                (
+                    (params.head_dim as usize).div_ceil(256),
+                    (params.q_len as usize).div_ceil(32),
+                    params.n_heads as usize,
+                ),
+                (128, 1, 1),
+            );
+        }
         batch.set_kernel(&self.prefix_bidir_sdpa_bf16)?;
         batch.set_buffer(0, q)?;
         batch.set_buffer(1, k)?;
@@ -1068,5 +1121,183 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         batch.set_buffer(3, out)?;
         batch.set_bytes(4, &params)?;
         batch.dispatch_threads((d, num_soft, 1), (d.min(256), 1, 1))
+    }
+
+    /// Encodes `dst[r, col_offset + c] += alpha * src[r, c]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_cols_bf16(
+        &self,
+        batch: &mut B::Batch,
+        dst: B::View<'_>,
+        src: B::View<'_>,
+        rows: u32,
+        full_cols: u32,
+        sub_cols: u32,
+        col_offset: u32,
+        alpha: f32,
+    ) -> CoreResult<()> {
+        if rows == 0 || sub_cols == 0 {
+            return Ok(());
+        }
+        let params = ColSliceParams {
+            rows,
+            full_cols,
+            sub_cols,
+            col_offset,
+            alpha,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        batch.set_kernel(&self.add_cols_bf16)?;
+        batch.set_buffer(0, dst)?;
+        batch.set_buffer(1, src)?;
+        batch.set_bytes(2, &params)?;
+        let tg_x = (sub_cols as usize).min(256);
+        batch.dispatch_threads((sub_cols as usize, rows as usize, 1), (tg_x, 1, 1))
+    }
+
+    /// Encodes `dst[r, c] = src[r, col_offset + c]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn extract_cols_bf16(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        rows: u32,
+        full_cols: u32,
+        sub_cols: u32,
+        col_offset: u32,
+    ) -> CoreResult<()> {
+        if rows == 0 || sub_cols == 0 {
+            return Ok(());
+        }
+        let params = ColSliceParams {
+            rows,
+            full_cols,
+            sub_cols,
+            col_offset,
+            alpha: 1.0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        batch.set_kernel(&self.extract_cols_bf16)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(2, &params)?;
+        let tg_x = (sub_cols as usize).min(256);
+        batch.dispatch_threads((sub_cols as usize, rows as usize, 1), (tg_x, 1, 1))
+    }
+
+    /// Encodes fused backward of `qkv_norm_rope_split_bf16` (inverse RoPE + `q_norm`/`k_norm`/
+    /// unweighted `v_norm` backward, including `k_eq_v` folding).
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_norm_rope_split_bwd(
+        &self,
+        batch: &mut B::Batch,
+        qkv: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        pos_ids: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        dq_rope: B::View<'_>,
+        dk_rope_f32: B::View<'_>,
+        dv_norm_f32: B::View<'_>,
+        d_qkv: B::View<'_>,
+        params: QkvNormRopeSplitParams,
+    ) -> CoreResult<()> {
+        let total_heads = params.n_heads
+            + if params.k_eq_v != 0 {
+                params.kv_heads
+            } else {
+                2 * params.kv_heads
+            };
+        batch.set_kernel(&self.qkv_norm_rope_split_bwd_bf16)?;
+        batch.set_buffer(0, qkv)?;
+        batch.set_buffer(1, q_norm_w)?;
+        batch.set_buffer(2, k_norm_w)?;
+        batch.set_buffer(3, pos_ids)?;
+        batch.set_buffer(4, cos_tbl)?;
+        batch.set_buffer(5, sin_tbl)?;
+        batch.set_buffer(6, dq_rope)?;
+        batch.set_buffer(7, dk_rope_f32)?;
+        batch.set_buffer(8, dv_norm_f32)?;
+        batch.set_buffer(9, d_qkv)?;
+        batch.set_bytes(10, &params)?;
+        batch.dispatch_threadgroups((total_heads as usize, params.s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes `d_pg_raw[i] = d_pg_act[i] * ple_in[i] * gelu_pytorch_tanh'(pg_raw[i])`.
+    pub fn ple_gate_bwd(
+        &self,
+        batch: &mut B::Batch,
+        pg_raw: B::View<'_>,
+        ple_in: B::View<'_>,
+        d_pg_act: B::View<'_>,
+        d_pg_raw: B::View<'_>,
+        count: u32,
+    ) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let params = ElemParams {
+            count,
+            scalar: 1.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        batch.set_kernel(&self.ple_gate_bwd_bf16)?;
+        batch.set_buffer(0, pg_raw)?;
+        batch.set_buffer(1, ple_in)?;
+        batch.set_buffer(2, d_pg_act)?;
+        batch.set_buffer(3, d_pg_raw)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threads((count as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes GPU-side zeroing of `count` 32-bit words (`count * 4` bytes).
+    pub fn zero_u32(&self, batch: &mut B::Batch, buf: B::View<'_>, count: u32) -> CoreResult<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let params = ElemParams {
+            count,
+            scalar: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        batch.set_kernel(&self.zero_u32)?;
+        batch.set_buffer(0, buf)?;
+        batch.set_bytes(1, &params)?;
+        batch.dispatch_threads((count as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes `dst[row, col] = (row == target_row) ? src_row[col] : 0`.
+    pub fn scatter_single_row_zero(
+        &self,
+        batch: &mut B::Batch,
+        src_row: B::View<'_>,
+        dst: B::View<'_>,
+        s: u32,
+        d: u32,
+        target_row: u32,
+    ) -> CoreResult<()> {
+        if s == 0 || d == 0 {
+            return Ok(());
+        }
+        let params = ScatterSingleRowParams {
+            s,
+            d,
+            target_row,
+            _pad: 0,
+        };
+        batch.set_kernel(&self.scatter_single_row_zero_bf16)?;
+        batch.set_buffer(0, src_row)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(2, &params)?;
+        let tg_x = (d as usize).min(256);
+        batch.dispatch_threads((d as usize, s as usize, 1), (tg_x, 1, 1))
     }
 }

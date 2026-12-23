@@ -27,6 +27,7 @@ use crate::{
     codes::MAX_CODES,
     config::{Gemma4DeciderTextConfig, LayerAttentionType, StrandsDeciderConfig},
     error::{Result, StrandsDeciderError},
+    head_train::{QuestionFeatures, TrainedHead},
     kernels::{Gemma4DeciderKernels, StrandsDeciderBackend},
     params::{PrefixBidirSdpaParams, QkvNormRopeSplitParams, SharedPrefixSdpaParams},
     prompt::{RenderedRequest, render_request},
@@ -41,19 +42,19 @@ const DEFAULT_STATE_KV_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum number of cached state prefix KV entries kept in LRU order.
 const DEFAULT_STATE_KV_CACHE_MAX_ENTRIES: usize = 32;
 
-struct PleWeights<B: Backend> {
-    embed_tokens_per_layer: B::Buffer,
-    per_layer_model_projection: B::Buffer,
-    per_layer_projection_norm: B::Buffer,
+pub(crate) struct PleWeights<B: Backend> {
+    pub(crate) embed_tokens_per_layer: B::Buffer,
+    pub(crate) per_layer_model_projection: B::Buffer,
+    pub(crate) per_layer_projection_norm: B::Buffer,
 }
 
-struct LayerPleWeights<B: Backend> {
-    input_gate: B::Buffer,
-    projection: B::Buffer,
-    post_norm: B::Buffer,
+pub(crate) struct LayerPleWeights<B: Backend> {
+    pub(crate) input_gate: B::Buffer,
+    pub(crate) projection: B::Buffer,
+    pub(crate) post_norm: B::Buffer,
 }
 
-enum AttnProj<B: Backend> {
+pub(crate) enum AttnProj<B: Backend> {
     /// Non-KV-shared layer: fused `[q_proj; k_proj (; v_proj)]` weight + `k_norm`.
     FusedQkv {
         qkv_proj: B::Buffer,
@@ -64,24 +65,24 @@ enum AttnProj<B: Backend> {
     SharedQOnly { q_proj: B::Buffer },
 }
 
-struct DeciderLayer<B: Backend> {
-    attn_type: LayerAttentionType,
-    head_dim: usize,
-    kv_heads: usize,
-    inter_dim: usize,
-    stores_shared_kv: bool,
-    input_layernorm: B::Buffer,
-    attn_proj: AttnProj<B>,
-    q_norm: B::Buffer,
-    o_proj: B::Buffer,
-    post_attention_layernorm: B::Buffer,
-    pre_feedforward_layernorm: B::Buffer,
+pub(crate) struct DeciderLayer<B: Backend> {
+    pub(crate) attn_type: LayerAttentionType,
+    pub(crate) head_dim: usize,
+    pub(crate) kv_heads: usize,
+    pub(crate) inter_dim: usize,
+    pub(crate) stores_shared_kv: bool,
+    pub(crate) input_layernorm: B::Buffer,
+    pub(crate) attn_proj: AttnProj<B>,
+    pub(crate) q_norm: B::Buffer,
+    pub(crate) o_proj: B::Buffer,
+    pub(crate) post_attention_layernorm: B::Buffer,
+    pub(crate) pre_feedforward_layernorm: B::Buffer,
     /// Load-time fused `[gate_proj; up_proj]` (`[2 * inter_dim, hidden_size]`).
-    gate_up_proj: B::Buffer,
-    down_proj: B::Buffer,
-    post_feedforward_layernorm: B::Buffer,
-    ple: Option<LayerPleWeights<B>>,
-    layer_scalar: f32,
+    pub(crate) gate_up_proj: B::Buffer,
+    pub(crate) down_proj: B::Buffer,
+    pub(crate) post_feedforward_layernorm: B::Buffer,
+    pub(crate) ple: Option<LayerPleWeights<B>>,
+    pub(crate) layer_scalar: f32,
 }
 
 impl<B: Backend> DeciderLayer<B> {
@@ -134,16 +135,16 @@ impl<B: Backend> DeciderLayer<B> {
     }
 }
 
-struct RopeCache<B: Backend> {
-    max_pos: usize,
-    sl_cos: B::Buffer,
-    sl_sin: B::Buffer,
-    fl_cos: B::Buffer,
-    fl_sin: B::Buffer,
+pub(crate) struct RopeCache<B: Backend> {
+    pub(crate) max_pos: usize,
+    pub(crate) sl_cos: B::Buffer,
+    pub(crate) sl_sin: B::Buffer,
+    pub(crate) fl_cos: B::Buffer,
+    pub(crate) fl_sin: B::Buffer,
 }
 
 impl<B: Backend> RopeCache<B> {
-    fn build(dev: &B, tc: &Gemma4DeciderTextConfig, max_pos: usize) -> Result<Self> {
+    pub(crate) fn build(dev: &B, tc: &Gemma4DeciderTextConfig, max_pos: usize) -> Result<Self> {
         let (sl_cos, sl_sin) = Gemma4DeciderTextConfig::build_rope_tables(
             max_pos,
             tc.head_dim,
@@ -163,7 +164,7 @@ impl<B: Backend> RopeCache<B> {
         })
     }
 
-    fn ensure_capacity(
+    pub(crate) fn ensure_capacity(
         &mut self,
         dev: &B,
         tc: &Gemma4DeciderTextConfig,
@@ -493,17 +494,17 @@ struct RuntimeScratch<B: Backend> {
 
 /// GPU-resident Gemma 4 Strands Decider v2 model (`E2B` / `E4B` / `12B` / `31B`, text + vision).
 pub struct StrandsDeciderModel<B: Backend> {
-    dev: Arc<B>,
-    config: StrandsDeciderConfig,
-    kernels: Gemma4DeciderKernels<B>,
-    tokenizer: Tokenizer,
-    embed_tokens: B::Buffer,
-    ple: Option<PleWeights<B>>,
-    vision: Option<VisionTower<B>>,
-    layers: Vec<DeciderLayer<B>>,
-    final_norm: B::Buffer,
-    readout_weight: Vec<bf16>,
-    memory_bytes: usize,
+    pub(crate) dev: Arc<B>,
+    pub(crate) config: StrandsDeciderConfig,
+    pub(crate) kernels: Gemma4DeciderKernels<B>,
+    pub(crate) tokenizer: Tokenizer,
+    pub(crate) embed_tokens: B::Buffer,
+    pub(crate) ple: Option<PleWeights<B>>,
+    pub(crate) vision: Option<VisionTower<B>>,
+    pub(crate) layers: Vec<DeciderLayer<B>>,
+    pub(crate) final_norm: B::Buffer,
+    pub(crate) readout_weight: Vec<bf16>,
+    pub(crate) memory_bytes: usize,
     _residency: B::Residency,
     scratch: Mutex<RuntimeScratch<B>>,
 }
@@ -801,10 +802,62 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
         Ok(model)
     }
 
+    /// Returns the underlying GPU backend device.
+    #[must_use]
+    pub const fn device(&self) -> &Arc<B> {
+        &self.dev
+    }
+
     /// Returns the loaded checkpoint configuration.
     #[must_use]
     pub const fn config(&self) -> &StrandsDeciderConfig {
         &self.config
+    }
+
+    /// Constructs a synthetic in-memory model for unit and golden-gradient tests.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_synthetic_parts(
+        dev: Arc<B>,
+        config: StrandsDeciderConfig,
+        tokenizer: Tokenizer,
+        embed_tokens: B::Buffer,
+        ple: Option<PleWeights<B>>,
+        layers: Vec<DeciderLayer<B>>,
+        final_norm: B::Buffer,
+        readout_weight: Vec<bf16>,
+    ) -> Result<Self> {
+        let kernels = Gemma4DeciderKernels::load(dev.as_ref())?;
+        let tc = &config.text;
+        let rope = RopeCache::build(dev.as_ref(), tc, 128)?;
+        let text = TextScratch::allocate(dev.as_ref(), tc, false, 64, 4)?;
+        let mut memory_bytes =
+            embed_tokens.len_bytes() + final_norm.len_bytes() + readout_weight.len() * 2;
+        for layer in &layers {
+            memory_bytes += layer.memory_bytes();
+        }
+        let residency = dev.wire_buffers(&[])?;
+        let scratch = Mutex::new(RuntimeScratch {
+            rope,
+            text,
+            vision: None,
+            state_kv: StateKvCache::new(0, 0),
+        });
+        Ok(Self {
+            dev,
+            config,
+            kernels,
+            tokenizer,
+            embed_tokens,
+            ple,
+            vision: None,
+            layers,
+            final_norm,
+            readout_weight,
+            memory_bytes,
+            _residency: residency,
+            scratch,
+        })
     }
 
     /// Returns the loaded tokenizer.
@@ -869,6 +922,109 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             );
             let answer = format_answer(q, &probs);
             answers.push(q.name.clone(), answer);
+        }
+
+        let state_tokens = rendered.state_ids.len();
+        let question_tokens: usize = rendered
+            .questions
+            .iter()
+            .map(|q| q.question_ids.len())
+            .sum();
+        let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(DecideResponse {
+            model: model_id.to_owned(),
+            answers,
+            usage: DecideUsage {
+                state_tokens,
+                question_tokens,
+                total_tokens: state_tokens + question_tokens,
+                latency_ms,
+                state_cache_hit,
+            },
+        })
+    }
+
+    /// Extracts frozen-backbone answer-token features `(h, capped_logits)` for every question in
+    /// `request` using one shared-prefix forward pass (`clade:DES-466`, Phase 0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StrandsDeciderError`] on invalid request, missing vision tower, context overflow,
+    /// or GPU execution failure.
+    pub fn extract_features(&self, request: &DecideRequest) -> Result<Vec<QuestionFeatures>> {
+        let rendered = render_request(
+            request,
+            &self.tokenizer,
+            self.config.decision.max_length_validated,
+        )?;
+        let (final_hidden, _) = self.forward_rendered(&rendered)?;
+        let d = self.config.text.hidden_size;
+        let softcap = self.config.decision.final_logit_softcapping;
+        let base_t = self.config.decision.temperature;
+
+        let mut features = Vec::with_capacity(rendered.questions.len());
+        for (idx, q) in rendered.questions.iter().enumerate() {
+            let row = &final_hidden[idx * d..(idx + 1) * d];
+            let raw_logits = readout_logits_bf16(&self.readout_weight, row, d);
+            let capped_logits: Vec<f32> = raw_logits[..q.options.len()]
+                .iter()
+                .map(|&z| (z / softcap).tanh() * softcap)
+                .collect();
+            let hidden: Vec<f32> = row.iter().map(|v| v.to_f32()).collect();
+            features.push(QuestionFeatures {
+                name: q.name.clone(),
+                kind: q.kind,
+                options: q.options.clone(),
+                hidden,
+                capped_logits,
+                base_temperature: base_t,
+            });
+        }
+        Ok(features)
+    }
+
+    /// Runs a structured decision request, applying any matching per-question [`TrainedHead`]
+    /// overrides while falling back to zero-shot readout for questions without a head.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StrandsDeciderError`] on invalid request, mismatched head dimensions, or GPU
+    /// execution failure.
+    pub fn decide_with_heads(
+        &self,
+        request: &DecideRequest,
+        model_id: &str,
+        heads: &HashMap<String, TrainedHead>,
+    ) -> Result<DecideResponse> {
+        let t0 = Instant::now();
+        let rendered = render_request(
+            request,
+            &self.tokenizer,
+            self.config.decision.max_length_validated,
+        )?;
+        let (final_hidden, state_cache_hit) = self.forward_rendered(&rendered)?;
+        let d = self.config.text.hidden_size;
+        let softcap = self.config.decision.final_logit_softcapping;
+
+        let mut answers = OrderedMap::new();
+        for (idx, q) in rendered.questions.iter().enumerate() {
+            let row = &final_hidden[idx * d..(idx + 1) * d];
+            let raw_logits = readout_logits_bf16(&self.readout_weight, row, d);
+            let probs = if let Some(head) = heads.get(&q.name) {
+                let capped: Vec<f32> = raw_logits[..q.options.len()]
+                    .iter()
+                    .map(|&z| (z / softcap).tanh() * softcap)
+                    .collect();
+                let hidden: Vec<f32> = row.iter().map(|v| v.to_f32()).collect();
+                head.predict_probs(&hidden, &capped)?
+            } else {
+                code_probabilities(
+                    &raw_logits[..q.options.len()],
+                    softcap,
+                    self.config.decision.temperature,
+                )
+            };
+            answers.push(q.name.clone(), format_answer(q, &probs));
         }
 
         let state_tokens = rendered.state_ids.len();

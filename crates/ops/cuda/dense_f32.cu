@@ -158,6 +158,7 @@ TENSA_KERNEL_BOUNDS(128, 4) f32_gemm(
     }
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ unsigned int tensa_f32_to_tf32(float x) {
     unsigned int r;
     asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
@@ -329,6 +330,7 @@ TENSA_KERNEL_BOUNDS(128, 4) f32_gemm_nax(
         }
     }
 }
+#endif  // __CUDA_ARCH__ >= 800
 
 // High-bandwidth Affine Q8 FP32 Matvec (M == 1): 2 rows/warp = 8 rows/block.
 // Parallel across K groups with uint2 (8B) weight loads + float4x2 x loads (100% active lanes).

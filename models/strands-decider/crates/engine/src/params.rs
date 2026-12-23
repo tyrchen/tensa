@@ -379,3 +379,42 @@ pub struct VisionPoolParams {
     /// Padding.
     pub _pad1: u32,
 }
+
+/// Parameters for column-slice add (`add_cols_bf16`) and extract (`extract_cols_bf16`) on
+/// `[rows, full_cols]` <-> `[rows, sub_cols]` at column offset `col_offset` (LoRA on fused QKV /
+/// Gate+Up projections).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ColSliceParams {
+    /// Number of token rows `M`.
+    pub rows: u32,
+    /// Row width of the full matrix (`qkv_dim` or `2 * inter`).
+    pub full_cols: u32,
+    /// Row width of the slice (`q_dim`, `kv_dim`, or `inter`).
+    pub sub_cols: u32,
+    /// Starting column offset within each full row.
+    pub col_offset: u32,
+    /// Multiplicative scale for `add_cols_bf16` (`alpha / rank`).
+    pub alpha: f32,
+    /// Padding.
+    pub _pad0: u32,
+    /// Padding.
+    pub _pad1: u32,
+    /// Padding.
+    pub _pad2: u32,
+}
+
+/// Parameters for `scatter_single_row_zero_bf16`: places `src_row[d]` into `dst[target_row, d]`
+/// and zeros all other rows of `dst[s, d]`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ScatterSingleRowParams {
+    /// Total rows `S` in destination matrix.
+    pub s: u32,
+    /// Row width `D`.
+    pub d: u32,
+    /// Destination row index receiving `src_row`.
+    pub target_row: u32,
+    /// Padding.
+    pub _pad: u32,
+}

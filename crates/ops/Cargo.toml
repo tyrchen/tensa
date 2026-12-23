@@ -26,3 +26,5 @@ tensa-metal-build.workspace = true
 
 [dev-dependencies]
 half.workspace = true
+serde.workspace = true
+serde_json.workspace = true

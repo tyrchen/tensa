@@ -17,6 +17,7 @@
 pub mod cuda;
 #[cfg(target_os = "macos")]
 pub mod metal;
+pub mod train;
 
 #[cfg(feature = "cuda")]
 pub use cuda::{
@@ -27,3 +28,7 @@ pub use cuda::{
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
+pub use train::{
+    AdamWStepParams, GatedSplitBwdParams, GemmTrainParams, ReadoutCeBwdParams, ReadoutLossMode,
+    RmsNormBwdParams, RopeBwdParams, SdpaBwdParams, SdpaMaskMode, SharedTrainOps,
+};

@@ -1740,3 +1740,282 @@ TENSA_KERNEL_BOUNDS(128, 1) shared_prefix_sdpa_mqa8_d512_tc_bf16(
     );
 }
 #endif
+
+// ---------------------------------------------------------------------------
+// 13. Training Backward Helpers (Static LoRA Engine, `clade:DES-466` Phase 2)
+// ---------------------------------------------------------------------------
+
+struct ColSliceParams {
+    uint rows;
+    uint full_cols;
+    uint sub_cols;
+    uint col_offset;
+    float alpha;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct ScatterSingleRowParams {
+    uint s;
+    uint d;
+    uint target_row;
+    uint _pad;
+};
+
+TENSA_KERNEL add_cols_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ dst,
+    const bf16_t* __restrict__ src,
+    ColSliceParams p
+) {
+    uint3 gid = thread_position_in_grid();
+    uint c = gid.x;
+    uint r = gid.y;
+    if (c >= p.sub_cols || r >= p.rows) {
+        return;
+    }
+    size_t dst_idx = (size_t)r * (size_t)p.full_cols + (size_t)(p.col_offset + c);
+    size_t src_idx = (size_t)r * (size_t)p.sub_cols + (size_t)c;
+    dst[dst_idx] = f32_to_bf16(fmaf(p.alpha, bf16_to_f32(src[src_idx]), bf16_to_f32(dst[dst_idx])));
+}
+
+TENSA_KERNEL extract_cols_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ src,
+    bf16_t* __restrict__ dst,
+    ColSliceParams p
+) {
+    uint3 gid = thread_position_in_grid();
+    uint c = gid.x;
+    uint r = gid.y;
+    if (c >= p.sub_cols || r >= p.rows) {
+        return;
+    }
+    size_t src_idx = (size_t)r * (size_t)p.full_cols + (size_t)(p.col_offset + c);
+    size_t dst_idx = (size_t)r * (size_t)p.sub_cols + (size_t)c;
+    dst[dst_idx] = src[src_idx];
+}
+
+TENSA_KERNEL qkv_norm_rope_split_bwd_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ qkv,
+    const bf16_t* __restrict__ q_norm_w,
+    const bf16_t* __restrict__ k_norm_w,
+    const uint* __restrict__ pos_ids,
+    const float* __restrict__ cos_tbl,
+    const float* __restrict__ sin_tbl,
+    const bf16_t* __restrict__ dq_rope,
+    const float* __restrict__ dk_rope_f32,
+    const float* __restrict__ dv_norm_f32,
+    bf16_t* __restrict__ d_qkv,
+    QkvNormRopeSplitParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint tid = thread_index_in_threadgroup();
+    uint h_slot = tgid.x;
+    uint s = tgid.y;
+    uint total_heads = p.n_heads + ((p.k_eq_v != 0u) ? p.kv_heads : (2u * p.kv_heads));
+    if (h_slot >= total_heads || s >= p.s) {
+        return;
+    }
+
+    uint hd = p.head_dim;
+    uint half_d = hd >> 1;
+    size_t in_base = ((size_t)s * (size_t)total_heads + (size_t)h_slot) * (size_t)hd;
+
+    __shared__ float vec[512];
+    __shared__ float dy_buf[512];
+    __shared__ float sg_a[8];
+    __shared__ float sg_b[8];
+    __shared__ float inv_rms_s;
+    __shared__ float coeff_a_s;
+    __shared__ float coeff_b_s;
+
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+
+    float sq = 0.0f;
+    for (uint i = tid; i < hd; i += 256u) {
+        float v = bf16_to_f32(qkv[in_base + i]);
+        vec[i] = v;
+        sq = fmaf(v, v, sq);
+    }
+    float s_sq = simd_sum(sq);
+    if (lane == 0u) {
+        sg_a[sg] = s_sq;
+    }
+    __syncthreads();
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_a[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_rms_s = rsqrtf(tot / (float)hd + p.eps);
+        }
+    }
+    __syncthreads();
+    float ir = inv_rms_s;
+
+    if (h_slot < p.n_heads) {
+        uint pos = pos_ids[s];
+        size_t q_base = ((size_t)s * (size_t)p.n_heads + (size_t)h_slot) * (size_t)hd;
+        for (uint i = tid; i < half_d; i += 256u) {
+            float d0 = bf16_to_f32(dq_rope[q_base + i]);
+            float d1 = bf16_to_f32(dq_rope[q_base + half_d + i]);
+            float c = cos_tbl[(size_t)pos * (size_t)half_d + (size_t)i];
+            float sn = sin_tbl[(size_t)pos * (size_t)half_d + (size_t)i];
+            dy_buf[i] = fmaf(d0, c, d1 * sn);
+            dy_buf[half_d + i] = fmaf(d1, c, -d0 * sn);
+        }
+        __syncthreads();
+
+        float dot_q = 0.0f;
+        for (uint i = tid; i < hd; i += 256u) {
+            dot_q = fmaf(dy_buf[i] * bf16_to_f32(q_norm_w[i]), vec[i], dot_q);
+        }
+        float s_dot = simd_sum(dot_q);
+        if (lane == 0u) {
+            sg_a[sg] = s_dot;
+        }
+        __syncthreads();
+        if (sg == 0u) {
+            float tot = simd_sum((lane < 8u) ? sg_a[lane] : 0.0f);
+            if (lane == 0u) {
+                coeff_a_s = (tot / (float)hd) * ir * ir;
+            }
+        }
+        __syncthreads();
+        float ca = coeff_a_s;
+        for (uint i = tid; i < hd; i += 256u) {
+            float out = ir * (dy_buf[i] * bf16_to_f32(q_norm_w[i]) - ca * vec[i]);
+            d_qkv[in_base + i] = f32_to_bf16(out);
+        }
+    } else if (h_slot < p.n_heads + p.kv_heads) {
+        uint kvh = h_slot - p.n_heads;
+        uint pos = pos_ids[s];
+        size_t kv_base = ((size_t)s * (size_t)p.kv_heads + (size_t)kvh) * (size_t)hd;
+        for (uint i = tid; i < half_d; i += 256u) {
+            float d0 = dk_rope_f32[kv_base + i];
+            float d1 = dk_rope_f32[kv_base + half_d + i];
+            float c = cos_tbl[(size_t)pos * (size_t)half_d + (size_t)i];
+            float sn = sin_tbl[(size_t)pos * (size_t)half_d + (size_t)i];
+            dy_buf[i] = fmaf(d0, c, d1 * sn);
+            dy_buf[half_d + i] = fmaf(d1, c, -d0 * sn);
+        }
+        __syncthreads();
+
+        float dot_k = 0.0f;
+        float dot_v = 0.0f;
+        for (uint i = tid; i < hd; i += 256u) {
+            dot_k = fmaf(dy_buf[i] * bf16_to_f32(k_norm_w[i]), vec[i], dot_k);
+            if (p.k_eq_v != 0u) {
+                dot_v = fmaf(dv_norm_f32[kv_base + i], vec[i], dot_v);
+            }
+        }
+        float sk = simd_sum(dot_k);
+        float sv = simd_sum(dot_v);
+        if (lane == 0u) {
+            sg_a[sg] = sk;
+            sg_b[sg] = sv;
+        }
+        __syncthreads();
+        if (sg == 0u) {
+            float tk = simd_sum((lane < 8u) ? sg_a[lane] : 0.0f);
+            float tv = simd_sum((lane < 8u) ? sg_b[lane] : 0.0f);
+            if (lane == 0u) {
+                coeff_a_s = (tk / (float)hd) * ir * ir;
+                coeff_b_s = (tv / (float)hd) * ir * ir;
+            }
+        }
+        __syncthreads();
+        float ck = coeff_a_s;
+        float cv = coeff_b_s;
+        for (uint i = tid; i < hd; i += 256u) {
+            float out = ir * (dy_buf[i] * bf16_to_f32(k_norm_w[i]) - ck * vec[i]);
+            if (p.k_eq_v != 0u) {
+                out += ir * (dv_norm_f32[kv_base + i] - cv * vec[i]);
+            }
+            d_qkv[in_base + i] = f32_to_bf16(out);
+        }
+    } else {
+        uint kvh = h_slot - p.n_heads - p.kv_heads;
+        size_t kv_base = ((size_t)s * (size_t)p.kv_heads + (size_t)kvh) * (size_t)hd;
+        float dot_v = 0.0f;
+        for (uint i = tid; i < hd; i += 256u) {
+            dot_v = fmaf(dv_norm_f32[kv_base + i], vec[i], dot_v);
+        }
+        float sv = simd_sum(dot_v);
+        if (lane == 0u) {
+            sg_a[sg] = sv;
+        }
+        __syncthreads();
+        if (sg == 0u) {
+            float tv = simd_sum((lane < 8u) ? sg_a[lane] : 0.0f);
+            if (lane == 0u) {
+                coeff_a_s = (tv / (float)hd) * ir * ir;
+            }
+        }
+        __syncthreads();
+        float cv = coeff_a_s;
+        for (uint i = tid; i < hd; i += 256u) {
+            float out = ir * (dv_norm_f32[kv_base + i] - cv * vec[i]);
+            d_qkv[in_base + i] = f32_to_bf16(out);
+        }
+    }
+}
+
+TENSA_KERNEL ple_gate_bwd_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ pg_raw,
+    const bf16_t* __restrict__ ple_in,
+    const bf16_t* __restrict__ d_pg_act,
+    bf16_t* __restrict__ d_pg_raw,
+    ElemParams p
+) {
+    uint gid = thread_position_in_grid().x;
+    if (gid >= p.count) {
+        return;
+    }
+    float g = bf16_to_f32(pg_raw[gid]);
+    float u = bf16_to_f32(ple_in[gid]);
+    float dy = bf16_to_f32(d_pg_act[gid]);
+
+    const float SQRT_2_OVER_PI = 0.7978845608028654f;
+    const float K = 0.044715f;
+    float g2 = g * g;
+    float inner_raw = fmaf(K, g2 * g, g) * SQRT_2_OVER_PI;
+    float inner = fminf(fmaxf(inner_raw, -15.0f), 15.0f);
+    float t = tanhf(inner);
+    float sech2 = (inner_raw > -15.0f && inner_raw < 15.0f) ? (1.0f - t * t) : 0.0f;
+    float d_inner = SQRT_2_OVER_PI * fmaf(3.0f * K, g2, 1.0f);
+    float gelu_grad = 0.5f * (1.0f + t) + 0.5f * g * sech2 * d_inner;
+
+    d_pg_raw[gid] = f32_to_bf16(dy * u * gelu_grad);
+}
+
+TENSA_KERNEL zero_u32(
+    TENSA_GRID_PARAM,
+    uint* __restrict__ buf,
+    ElemParams p
+) {
+    uint gid = thread_position_in_grid().x;
+    if (gid >= p.count) {
+        return;
+    }
+    buf[gid] = 0u;
+}
+
+TENSA_KERNEL scatter_single_row_zero_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ src_row,
+    bf16_t* __restrict__ dst,
+    ScatterSingleRowParams p
+) {
+    uint3 gid = thread_position_in_grid();
+    uint col = gid.x;
+    uint row = gid.y;
+    if (col >= p.d || row >= p.s) {
+        return;
+    }
+    dst[(size_t)row * (size_t)p.d + (size_t)col] =
+        (row == p.target_row) ? src_row[col] : f32_to_bf16(0.0f);
+}

@@ -34,5 +34,8 @@ tensa-metal.workspace = true
 [build-dependencies]
 tensa-metal-build.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
