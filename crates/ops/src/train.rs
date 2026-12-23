@@ -237,6 +237,42 @@ pub struct QuantTrainParams {
     pub _pad1: u32,
 }
 
+/// `#[repr(C)]` parameters for [`SharedTrainOps::sdpa_fwd_causal_bf16`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SdpaFwdParams {
+    /// Query sequence length (`1` during KV-cached decode, `S` during prefill/training).
+    pub q_len: u32,
+    /// Key/Value sequence length.
+    pub kv_len: u32,
+    /// Number of query heads.
+    pub n_heads: u32,
+    /// Number of KV heads (`n_heads % kv_heads == 0`).
+    pub kv_heads: u32,
+    /// Per-head dimension (`<= 256`).
+    pub head_dim: u32,
+    /// Starting position index of query row 0 (`0` for prefill, `pos` for decode).
+    pub q_pos_offset: u32,
+    /// Attention scale (`1 / sqrt(head_dim)`).
+    pub scale: f32,
+    /// Alignment padding.
+    pub _pad: u32,
+}
+
+/// `#[repr(C)]` parameters for [`SharedTrainOps::copy_rows_bf16`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CopyRowsParams {
+    /// Number of rows to copy.
+    pub rows: u32,
+    /// Row width in BF16 elements.
+    pub cols: u32,
+    /// Source starting row index.
+    pub src_row_off: u32,
+    /// Destination starting row index.
+    pub dst_row_off: u32,
+}
+
 /// `#[repr(C)]` per-tile parameters for Apple Cut Cross-Entropy (CCE) chunked LM-Head loss helpers.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -357,9 +393,22 @@ impl<B: Backend> CceScratch<B> {
 
 /// Pre-compiled shared BF16/FP32 training backward & optimizer pipelines bound to a [`Backend`].
 pub struct SharedTrainOps<B: Backend> {
+    bf16_gemv_nt: B::Kernel,
     bf16_gemm_nt: B::Kernel,
     bf16_gemm_nt_nax: Option<B::Kernel>,
     bf16_gemm_nt_nax_bm64: Option<B::Kernel>,
+    embed_lookup_bf16: B::Kernel,
+    rmsnorm_bf16: B::Kernel,
+    swiglu_split_bf16: B::Kernel,
+    swiglu_bf16: B::Kernel,
+    swiglu_bwd_bf16: B::Kernel,
+    f32_to_bf16: B::Kernel,
+    add_scaled_bf16: B::Kernel,
+    rope_fwd_bf16: B::Kernel,
+    sdpa_fwd_causal_bf16: B::Kernel,
+    bias_add_rows_bf16: B::Kernel,
+    zero_u32: B::Kernel,
+    copy_rows_bf16: B::Kernel,
     bf16_gemm_nn: B::Kernel,
     bf16_gemm_nn_nax: Option<B::Kernel>,
     bf16_gemm_nn_nax_bm64: Option<B::Kernel>,
@@ -450,6 +499,7 @@ impl<B: Backend> SharedTrainOps<B> {
         use_dense_nt_nax: bool,
     ) -> Result<Self> {
         Ok(Self {
+            bf16_gemv_nt: library.kernel("bf16_gemv")?,
             bf16_gemm_nt: library.kernel("bf16_gemm")?,
             // `bf16_gemm_nax` uses SM80+ `cp.async` on CUDA (falls back to SIMT on SM75),
             // whereas `bf16_gemm` has a native Turing SM75 FP16 Tensor Core path. Only bind
@@ -460,6 +510,18 @@ impl<B: Backend> SharedTrainOps<B> {
             bf16_gemm_nt_nax_bm64: use_dense_nt_nax
                 .then(|| library.kernel("bf16_gemm_nax_bm64").ok())
                 .flatten(),
+            embed_lookup_bf16: library.kernel("embed_lookup_bf16")?,
+            rmsnorm_bf16: library.kernel("rmsnorm_bf16")?,
+            swiglu_split_bf16: library.kernel("swiglu_split_bf16")?,
+            swiglu_bf16: library.kernel("swiglu_bf16")?,
+            swiglu_bwd_bf16: library.kernel("swiglu_bwd_bf16")?,
+            f32_to_bf16: library.kernel("f32_to_bf16")?,
+            add_scaled_bf16: library.kernel("add_scaled_bf16")?,
+            rope_fwd_bf16: library.kernel("rope_fwd_bf16")?,
+            sdpa_fwd_causal_bf16: library.kernel("sdpa_fwd_causal_bf16")?,
+            bias_add_rows_bf16: library.kernel("bias_add_rows_bf16")?,
+            zero_u32: library.kernel("zero_u32")?,
+            copy_rows_bf16: library.kernel("copy_rows_bf16")?,
             bf16_gemm_nn: library.kernel("bf16_gemm_nn")?,
             bf16_gemm_nn_nax: use_train_matrix_units
                 .then(|| library.kernel("bf16_gemm_nn_nax").ok())
@@ -1590,6 +1652,603 @@ impl<B: Backend> SharedTrainOps<B> {
             s0 += cs;
         }
         Ok(())
+    }
+
+    /// Forward-only Apple CCE pass: computes exact per-token `logprobs[S]` over an arbitrary
+    /// vocabulary (`151,936+`) using only `scratch.memory_bytes()` (`~1.0 MiB`) without Pass 2
+    /// backward recomputation (`clade:RES-233`, Stage A).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid temperature or buffer bounds.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn chunked_logprobs_fwd_bf16(
+        &self,
+        batch: &mut B::Batch,
+        hidden: &B::Buffer,
+        lm_head_w: &B::Buffer,
+        targets: &B::Buffer,
+        row_weights: &B::Buffer,
+        loss_out: &B::Buffer,
+        logprob_out: &B::Buffer,
+        scratch: &CceScratch<B>,
+        params: &CceParams,
+    ) -> Result<()> {
+        if !params.temperature.is_finite() || params.temperature <= 0.0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_logprobs_fwd_bf16",
+                reason: "requires finite temperature > 0".to_owned(),
+            });
+        }
+        if params.seq_len == 0 || params.vocab == 0 || params.hidden_dim == 0 {
+            return Ok(());
+        }
+        let s_total = params.seq_len;
+        let v_total = params.vocab;
+        let d = params.hidden_dim;
+        let chunk_s = scratch.chunk_s;
+        let chunk_v = scratch.chunk_v;
+
+        let mut s0 = 0_usize;
+        while s0 < s_total {
+            let cs = (s_total - s0).min(chunk_s);
+            let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+            let tgt_chunk = targets.slice(s0 * 4, cs * 4)?;
+            let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
+            let loss_chunk = loss_out.slice(s0 * 4, cs * 4)?;
+            let lp_chunk = logprob_out.slice(s0 * 4, cs * 4)?;
+
+            let mut v0 = 0_usize;
+            while v0 < v_total {
+                let cv = (v_total - v0).min(chunk_v);
+                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
+                self.encode_bf16_gemm_nt(
+                    batch,
+                    B::reborrow(h_chunk),
+                    w_tile,
+                    scratch.dummy_bias.view(),
+                    B::reborrow(z_view),
+                    cs,
+                    cv,
+                    d,
+                    scratch.is_cuda,
+                )?;
+                batch.barrier()?;
+
+                let tp = CceTileParams {
+                    rows: cs as u32,
+                    chunk_v: cv as u32,
+                    v_offset: v0 as u32,
+                    mode: params.mode as u32,
+                    softcap: params.softcap,
+                    temperature: params.temperature,
+                    is_first: u32::from(v0 == 0),
+                    _pad: 0,
+                };
+                batch.set_kernel(&self.cce_lse_update_bf16)?;
+                batch.set_buffer(0, z_view)?;
+                batch.set_buffer(1, B::reborrow(tgt_chunk))?;
+                batch.set_buffer(2, scratch.row_max.view())?;
+                batch.set_buffer(3, scratch.row_sum.view())?;
+                batch.set_buffer(4, scratch.target_logit.view())?;
+                batch.set_bytes(5, &tp)?;
+                batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                batch.barrier()?;
+
+                v0 += cv;
+            }
+
+            let fin_p = CceTileParams {
+                rows: cs as u32,
+                chunk_v: 0,
+                v_offset: 0,
+                mode: params.mode as u32,
+                softcap: params.softcap,
+                temperature: params.temperature,
+                is_first: 0,
+                _pad: 0,
+            };
+            batch.set_kernel(&self.cce_loss_finalize_f32)?;
+            batch.set_buffer(0, scratch.row_max.view())?;
+            batch.set_buffer(1, scratch.row_sum.view())?;
+            batch.set_buffer(2, scratch.target_logit.view())?;
+            batch.set_buffer(3, B::reborrow(tgt_chunk))?;
+            batch.set_buffer(4, B::reborrow(wt_chunk))?;
+            batch.set_buffer(5, scratch.lse.view())?;
+            batch.set_buffer(6, lp_chunk)?;
+            batch.set_buffer(7, loss_chunk)?;
+            batch.set_bytes(8, &fin_p)?;
+            batch.dispatch_threads((cs, 1, 1), (cs.min(256), 1, 1))?;
+            batch.barrier()?;
+
+            s0 += cs;
+        }
+        Ok(())
+    }
+
+    /// Encodes BF16 forward linear projection `Y[M, N] = X[M, K] @ W[N, K]^T (+ optional bias)`.
+    ///
+    /// Automatically dispatches `bf16_gemv` for single-token decode (`M == 1`) and NAX / Tensor
+    /// Core `bf16_gemm` for prefill & training (`M > 1`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn bf16_gemm_nt<'a, E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        bias: Option<B::View<'a>>,
+        dummy_bias: B::View<'a>,
+        out: B::View<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+        is_cuda: bool,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        let has_bias: u32 = u32::from(bias.is_some());
+        let bias_view = bias.unwrap_or(dummy_bias);
+        if m == 1 {
+            let k_u32 = k as u32;
+            let n_u32 = n as u32;
+            enc.set_kernel(&self.bf16_gemv_nt)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &k_u32)?;
+            enc.set_bytes(5, &n_u32)?;
+            enc.set_bytes(6, &has_bias)?;
+            return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        }
+        let m_u32 = m as u32;
+        let k_u32 = k as u32;
+        let n_u32 = n as u32;
+        if is_cuda {
+            if let Some(nax) = &self.bf16_gemm_nt_nax {
+                enc.set_kernel(nax)?;
+                enc.set_buffer(0, x)?;
+                enc.set_buffer(1, w)?;
+                enc.set_buffer(2, bias_view)?;
+                enc.set_buffer(3, out)?;
+                enc.set_bytes(4, &m_u32)?;
+                enc.set_bytes(5, &k_u32)?;
+                enc.set_bytes(6, &n_u32)?;
+                enc.set_bytes(7, &has_bias)?;
+                return enc
+                    .dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1));
+            }
+            enc.set_kernel(&self.bf16_gemm_nt)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &m_u32)?;
+            enc.set_bytes(5, &k_u32)?;
+            enc.set_bytes(6, &n_u32)?;
+            enc.set_bytes(7, &has_bias)?;
+            return enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
+        }
+        if m >= 64
+            && let Some(nax64) = &self.bf16_gemm_nt_nax_bm64
+        {
+            enc.set_kernel(nax64)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &m_u32)?;
+            enc.set_bytes(5, &k_u32)?;
+            enc.set_bytes(6, &n_u32)?;
+            enc.set_bytes(7, &has_bias)?;
+            return enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1));
+        }
+        if let Some(nax) = &self.bf16_gemm_nt_nax {
+            enc.set_kernel(nax)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &m_u32)?;
+            enc.set_bytes(5, &k_u32)?;
+            enc.set_bytes(6, &n_u32)?;
+            enc.set_bytes(7, &has_bias)?;
+            return enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
+        }
+        enc.set_kernel(&self.bf16_gemm_nt)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, w)?;
+        enc.set_buffer(2, bias_view)?;
+        enc.set_buffer(3, out)?;
+        enc.set_bytes(4, &m_u32)?;
+        enc.set_bytes(5, &k_u32)?;
+        enc.set_bytes(6, &n_u32)?;
+        enc.set_bytes(7, &has_bias)?;
+        enc.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))
+    }
+
+    /// Encodes BF16 token embedding lookup `out[r, c] = table[ids[r], c] * scale`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn embed_lookup_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        ids_i32: B::View<'_>,
+        table: B::View<'_>,
+        out: B::View<'_>,
+        seq_len: usize,
+        embed_dim: usize,
+        vocab_size: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if seq_len == 0 || embed_dim == 0 {
+            return Ok(());
+        }
+        let s_u = seq_len as u32;
+        let d_u = embed_dim as u32;
+        let v_u = vocab_size as u32;
+        enc.set_kernel(&self.embed_lookup_bf16)?;
+        enc.set_buffer(0, ids_i32)?;
+        enc.set_buffer(1, table)?;
+        enc.set_buffer(2, out)?;
+        enc.set_bytes(3, &s_u)?;
+        enc.set_bytes(4, &d_u)?;
+        enc.set_bytes(5, &v_u)?;
+        enc.set_bytes(6, &scale)?;
+        enc.dispatch_threads((embed_dim, seq_len, 1), (embed_dim.min(256), 1, 1))
+    }
+
+    /// Encodes per-row weighted RMSNorm forward `y = weight * rmsnorm(x, eps)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn rmsnorm_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        weight: B::View<'_>,
+        y: B::View<'_>,
+        rows: usize,
+        d_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if rows == 0 || d_dim == 0 {
+            return Ok(());
+        }
+        let d_u = d_dim as u32;
+        enc.set_kernel(&self.rmsnorm_bf16)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, weight)?;
+        enc.set_buffer(2, y)?;
+        enc.set_bytes(3, &d_u)?;
+        enc.set_bytes(4, &eps)?;
+        let tg = if d_dim <= 64 {
+            64
+        } else if d_dim <= 128 {
+            128
+        } else {
+            256
+        };
+        enc.dispatch_threadgroups((rows, 1, 1), (tg, 1, 1))
+    }
+
+    /// Encodes fused split SwiGLU forward from concatenated `[rows, 2*inter]` Gate+Up buffer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn swiglu_split_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        gate_up: B::View<'_>,
+        out: B::View<'_>,
+        rows: usize,
+        inter: usize,
+    ) -> Result<()> {
+        if rows == 0 || inter == 0 {
+            return Ok(());
+        }
+        let r_u = rows as u32;
+        let i_u = inter as u32;
+        enc.set_kernel(&self.swiglu_split_bf16)?;
+        enc.set_buffer(0, gate_up)?;
+        enc.set_buffer(1, out)?;
+        enc.set_bytes(2, &r_u)?;
+        enc.set_bytes(3, &i_u)?;
+        enc.dispatch_threads((inter, rows, 1), (inter.min(256), 1, 1))
+    }
+
+    /// Encodes separate-buffer SwiGLU forward `out[i] = silu(gate[i]) * up[i]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn swiglu_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        gate: B::View<'_>,
+        up: B::View<'_>,
+        out: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let c_u = count as u32;
+        enc.set_kernel(&self.swiglu_bf16)?;
+        enc.set_buffer(0, gate)?;
+        enc.set_buffer(1, up)?;
+        enc.set_buffer(2, out)?;
+        enc.set_bytes(3, &c_u)?;
+        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+    }
+
+    /// Encodes separate-buffer SwiGLU backward `(d_gate, d_up)` from `(gate, up, dy)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn swiglu_bwd_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        gate: B::View<'_>,
+        up: B::View<'_>,
+        dy: B::View<'_>,
+        d_gate: B::View<'_>,
+        d_up: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let c_u = count as u32;
+        enc.set_kernel(&self.swiglu_bwd_bf16)?;
+        enc.set_buffer(0, gate)?;
+        enc.set_buffer(1, up)?;
+        enc.set_buffer(2, dy)?;
+        enc.set_buffer(3, d_gate)?;
+        enc.set_buffer(4, d_up)?;
+        enc.set_bytes(5, &c_u)?;
+        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+    }
+
+    /// Encodes elementwise FP32 -> BF16 cast (`dst[i] = bf16(src[i])`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn f32_to_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let c_u = count as u32;
+        enc.set_kernel(&self.f32_to_bf16)?;
+        enc.set_buffer(0, src)?;
+        enc.set_buffer(1, dst)?;
+        enc.set_bytes(2, &c_u)?;
+        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+    }
+
+    /// Encodes `dst[i] = a[i] + scale * b[i]` in BF16 (may alias `a` or `b`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn add_scaled_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        dst: B::View<'_>,
+        scale: f32,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let c_u = count as u32;
+        enc.set_kernel(&self.add_scaled_bf16)?;
+        enc.set_buffer(0, a)?;
+        enc.set_buffer(1, b)?;
+        enc.set_buffer(2, dst)?;
+        enc.set_bytes(3, &scale)?;
+        enc.set_bytes(4, &c_u)?;
+        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+    }
+
+    /// Encodes forward half-split RoPE (`y0 = x0*c - x1*sn`, `y1 = x1*c + x0*sn`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `head_dim` is odd or zero.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn rope_fwd_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        pos_ids: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        y: B::View<'_>,
+        s: usize,
+        heads: usize,
+        head_dim: usize,
+    ) -> Result<()> {
+        if head_dim == 0 || !head_dim.is_multiple_of(2) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "rope_fwd_bf16",
+                reason: format!("head_dim must be positive and even, got {head_dim}"),
+            });
+        }
+        if s == 0 || heads == 0 {
+            return Ok(());
+        }
+        let params = RopeBwdParams {
+            s: s as u32,
+            heads: heads as u32,
+            head_dim: head_dim as u32,
+            _pad: 0,
+        };
+        let half_d = head_dim / 2;
+        enc.set_kernel(&self.rope_fwd_bf16)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, pos_ids)?;
+        enc.set_buffer(2, cos_tbl)?;
+        enc.set_buffer(3, sin_tbl)?;
+        enc.set_buffer(4, y)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threads((half_d, heads, s), (half_d.min(64), heads.min(4), 1))
+    }
+
+    /// Encodes warp-synchronous online-softmax Causal GQA SDPA forward (supports both full
+    /// sequence prefill/training `q_pos_offset=0` and single-token KV-cached decode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `head_dim > 256` or `n_heads % kv_heads != 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_fwd_causal_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        out: B::View<'_>,
+        lse_out: B::View<'_>,
+        params: &SdpaFwdParams,
+    ) -> Result<()> {
+        if params.head_dim == 0 || params.head_dim > 256 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "sdpa_fwd_causal_bf16",
+                reason: format!("requires 1 <= head_dim <= 256, got {}", params.head_dim),
+            });
+        }
+        if params.kv_heads == 0 || !params.n_heads.is_multiple_of(params.kv_heads) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "sdpa_fwd_causal_bf16",
+                reason: format!(
+                    "n_heads ({}) must be divisible by kv_heads ({})",
+                    params.n_heads, params.kv_heads
+                ),
+            });
+        }
+        if params.q_len == 0 || params.kv_len == 0 {
+            return Ok(());
+        }
+        enc.set_kernel(&self.sdpa_fwd_causal_bf16)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k)?;
+        enc.set_buffer(2, v)?;
+        enc.set_buffer(3, out)?;
+        enc.set_buffer(4, lse_out)?;
+        enc.set_bytes(5, params)?;
+        enc.dispatch_threadgroups(
+            (params.n_heads as usize, params.q_len as usize, 1),
+            (32, 1, 1),
+        )
+    }
+
+    /// Encodes in-place row-wise BF16 bias addition `y[r, c] += bias[c]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn bias_add_rows_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        y: B::View<'_>,
+        bias: B::View<'_>,
+        rows: usize,
+        cols: usize,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let r_u = rows as u32;
+        let c_u = cols as u32;
+        enc.set_kernel(&self.bias_add_rows_bf16)?;
+        enc.set_buffer(0, y)?;
+        enc.set_buffer(1, bias)?;
+        enc.set_bytes(2, &r_u)?;
+        enc.set_bytes(3, &c_u)?;
+        enc.dispatch_threads((cols, rows, 1), (cols.min(256), 1, 1))
+    }
+
+    /// Encodes GPU buffer zeroing of `count` `u32` words.
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn zero_u32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dst: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let c_u = count as u32;
+        enc.set_kernel(&self.zero_u32)?;
+        enc.set_buffer(0, dst)?;
+        enc.set_bytes(1, &c_u)?;
+        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+    }
+
+    /// Encodes contiguous BF16 row copy `dst[dst_row_off..] = src[src_row_off..]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn copy_rows_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        rows: usize,
+        cols: usize,
+        src_row_off: usize,
+        dst_row_off: usize,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let params = CopyRowsParams {
+            rows: rows as u32,
+            cols: cols as u32,
+            src_row_off: src_row_off as u32,
+            dst_row_off: dst_row_off as u32,
+        };
+        enc.set_kernel(&self.copy_rows_bf16)?;
+        enc.set_buffer(0, src)?;
+        enc.set_buffer(1, dst)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((cols, rows, 1), (cols.min(256), 1, 1))
     }
 }
 

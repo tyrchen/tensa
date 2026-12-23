@@ -66,6 +66,7 @@ decide = [
 ]
 cuda = [
     "tensa/cuda",
+    "tensa-lm-train/cuda",
     "tensa-server/cuda",
     "cohere-transcribe?/cuda",
     "voxcpm-rs-core?/cuda",
@@ -101,6 +102,7 @@ serde_json.workspace = true
 strands-decider = { workspace = true, optional = true }
 tensa.workspace = true
 tensa-core.workspace = true
+tensa-lm-train.workspace = true
 tensa-runtime.workspace = true
 tensa-server = { workspace = true, default-features = false }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "signal"] }

@@ -104,6 +104,24 @@ struct CceTileParams {
     uint _pad;
 };
 
+struct SdpaFwdParams {
+    uint q_len;
+    uint kv_len;
+    uint n_heads;
+    uint kv_heads;
+    uint head_dim;
+    uint q_pos_offset;
+    float scale;
+    uint _pad;
+};
+
+struct CopyRowsParams {
+    uint rows;
+    uint cols;
+    uint src_row_off;
+    uint dst_row_off;
+};
+
 // ============================================================================
 // 1. General-Transpose BF16 GEMM (`NN` for dX, `TN -> F32` for dA / dB)
 // ============================================================================
@@ -3167,4 +3185,164 @@ TENSA_KERNEL cce_dlogits_tile_bf16(
     const float sign = (p.mode == 1u) ? -1.0f : 1.0f;
     const float d_z = sign * row_weights[r] * (prob - ind) * inv_t * tensa_softcap_deriv(z_raw, p.softcap);
     z_tile[idx] = f32_to_bf16(d_z);
+}
+
+// ============================================================================
+// 11. Backend-Neutral Causal LM Forward & Utility Helpers (Stage A)
+// ============================================================================
+
+TENSA_KERNEL rope_fwd_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uint* pos_ids,
+    const float* cos_tbl,
+    const float* sin_tbl,
+    bf16_t* y,
+    const RopeBwdParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint half_d = p.head_dim >> 1;
+    const uint i = gid.x;
+    const uint h = gid.y;
+    const uint s = gid.z;
+    if (i >= half_d || h >= p.heads || s >= p.s) return;
+
+    const uint pos = pos_ids[s];
+    const float c = cos_tbl[static_cast<ulong>(pos) * half_d + i];
+    const float sn = sin_tbl[static_cast<ulong>(pos) * half_d + i];
+    const ulong base = (static_cast<ulong>(s) * p.heads + h) * p.head_dim;
+    const float x0 = bf16_to_f32(x[base + i]);
+    const float x1 = bf16_to_f32(x[base + half_d + i]);
+    y[base + i] = f32_to_bf16(fmaf(x0, c, -x1 * sn));
+    y[base + half_d + i] = f32_to_bf16(fmaf(x1, c, x0 * sn));
+}
+
+TENSA_KERNEL_BOUNDS(32, 8) sdpa_fwd_causal_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* q,
+    const bf16_t* k,
+    const bf16_t* v,
+    bf16_t* out,
+    float* lse_out,
+    const SdpaFwdParams p
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint h = tgid.x;
+    const uint qi = tgid.y;
+    const uint lane = thread_index_in_simdgroup();
+    if (h >= p.n_heads || qi >= p.q_len) return;
+
+    const uint kv_h = h / (p.n_heads / p.kv_heads);
+    const uint hd = p.head_dim;
+    const uint k_limit = min(p.kv_len, p.q_pos_offset + qi + 1u);
+
+    const ulong q_base = (static_cast<ulong>(qi) * p.n_heads + h) * hd;
+    float q_reg[8];
+    float acc[8];
+#pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        uint d = lane + r * 32u;
+        q_reg[r] = (d < hd) ? bf16_to_f32(__ldg(q + q_base + d)) : 0.0f;
+        acc[r] = 0.0f;
+    }
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    for (uint kj = 0u; kj < k_limit; ++kj) {
+        const ulong kv_base = (static_cast<ulong>(kj) * p.kv_heads + kv_h) * hd;
+        float dot = 0.0f;
+#pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            uint d = lane + r * 32u;
+            if (d < hd) {
+                dot = fmaf(q_reg[r], bf16_to_f32(__ldg(k + kv_base + d)), dot);
+            }
+        }
+        const float score = simd_sum(dot) * p.scale;
+        const float m_new = fmaxf(m_val, score);
+        const float alpha = (l_val > 0.0f) ? expf(m_val - m_new) : 0.0f;
+        const float w = expf(score - m_new);
+        l_val = l_val * alpha + w;
+        m_val = m_new;
+#pragma unroll
+        for (uint r = 0u; r < 8u; ++r) {
+            uint d = lane + r * 32u;
+            if (d < hd) {
+                acc[r] = fmaf(acc[r], alpha, w * bf16_to_f32(__ldg(v + kv_base + d)));
+            }
+        }
+    }
+
+    const float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+#pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        uint d = lane + r * 32u;
+        if (d < hd) {
+            out[q_base + d] = f32_to_bf16(acc[r] * inv_l);
+        }
+    }
+    if (lane == 0u) {
+        lse_out[static_cast<ulong>(qi) * p.n_heads + h] =
+            (l_val > 0.0f) ? (m_val + logf(fmaxf(l_val, 1e-30f))) : 0.0f;
+    }
+}
+
+TENSA_KERNEL bias_add_rows_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* y,
+    const bf16_t* bias,
+    uint rows,
+    uint cols
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= cols || r >= rows) return;
+    const ulong idx = static_cast<ulong>(r) * cols + c;
+    y[idx] = f32_to_bf16(bf16_to_f32(y[idx]) + bf16_to_f32(__ldg(bias + c)));
+}
+
+TENSA_KERNEL zero_u32(
+    TENSA_GRID_PARAM,
+    uint* dst,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    dst[gid] = 0u;
+}
+
+TENSA_KERNEL copy_rows_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    bf16_t* dst,
+    const CopyRowsParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint c = gid.x;
+    const uint r = gid.y;
+    if (c >= p.cols || r >= p.rows) return;
+    dst[static_cast<ulong>(p.dst_row_off + r) * p.cols + c] =
+        __ldg(src + static_cast<ulong>(p.src_row_off + r) * p.cols + c);
+}
+
+TENSA_KERNEL swiglu_bwd_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* gate,
+    const bf16_t* up,
+    const bf16_t* dy,
+    bf16_t* d_gate,
+    bf16_t* d_up,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    const float g = bf16_to_f32(__ldg(gate + gid));
+    const float u = bf16_to_f32(__ldg(up + gid));
+    const float d = bf16_to_f32(__ldg(dy + gid));
+    const float sig = (g >= -80.0f) ? (1.0f / (1.0f + expf(-g))) : 0.0f;
+    const float silu = g * sig;
+    const float dsilu = sig * (1.0f + g * (1.0f - sig));
+    d_gate[gid] = f32_to_bf16(d * u * dsilu);
+    d_up[gid] = f32_to_bf16(d * silu);
 }

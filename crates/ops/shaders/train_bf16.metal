@@ -116,6 +116,24 @@ struct CceTileParams {
     uint _pad;
 };
 
+struct SdpaFwdParams {
+    uint q_len;
+    uint kv_len;
+    uint n_heads;
+    uint kv_heads;
+    uint head_dim;
+    uint q_pos_offset;
+    float scale;
+    uint _pad;
+};
+
+struct CopyRowsParams {
+    uint rows;
+    uint cols;
+    uint src_row_off;
+    uint dst_row_off;
+};
+
 struct AdamWStepParams {
     uint count;
     float lr;
@@ -2722,4 +2740,166 @@ kernel void cce_dlogits_tile_bf16(
     float sign = (p.mode == 1u) ? -1.0f : 1.0f;
     float d_z = sign * row_weights[r] * (prob - ind) * inv_t * softcap_deriv(z_raw, p.softcap);
     z_tile[idx] = f32_to_bf16(d_z);
+}
+
+// ============================================================================
+// 11. Backend-Neutral Causal LM Forward & Utility Helpers (Stage A)
+// ============================================================================
+
+/// Forward Half-Split RoPE (`y0 = x0*c - x1*sn`, `y1 = x1*c + x0*sn`).
+/// Grid (threads): (head_dim / 2, heads, s).
+kernel void rope_fwd_bf16(
+    device const bf16_t* x [[buffer(0)]],
+    device const uint* pos_ids [[buffer(1)]],
+    device const float* cos_tbl [[buffer(2)]],
+    device const float* sin_tbl [[buffer(3)]],
+    device bf16_t* y [[buffer(4)]],
+    constant RopeBwdParams& p [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint half_d = p.head_dim >> 1;
+    uint i = gid.x;
+    uint h = gid.y;
+    uint s = gid.z;
+    if (i >= half_d || h >= p.heads || s >= p.s) return;
+
+    uint pos = pos_ids[s];
+    float c = cos_tbl[size_t(pos) * size_t(half_d) + size_t(i)];
+    float sn = sin_tbl[size_t(pos) * size_t(half_d) + size_t(i)];
+    size_t base = (size_t(s) * size_t(p.heads) + size_t(h)) * size_t(p.head_dim);
+    float x0 = bf16_to_f32(x[base + i]);
+    float x1 = bf16_to_f32(x[base + half_d + i]);
+    y[base + i] = f32_to_bf16(fma(x0, c, -x1 * sn));
+    y[base + half_d + i] = f32_to_bf16(fma(x1, c, x0 * sn));
+}
+
+/// Warp-synchronous online-softmax Causal GQA SDPA Forward (supports both full prefill
+/// `q_pos_offset=0` and KV-cached single-token decode `q_len=1, q_pos_offset=pos`).
+/// Supports `head_dim <= 256`. Grid (threadgroups): (n_heads, q_len, 1), TG: (32, 1, 1).
+kernel void sdpa_fwd_causal_bf16(
+    device const bf16_t* q [[buffer(0)]],
+    device const bf16_t* k [[buffer(1)]],
+    device const bf16_t* v [[buffer(2)]],
+    device bf16_t* out [[buffer(3)]],
+    device float* lse_out [[buffer(4)]],
+    constant SdpaFwdParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint qi = tgid.y;
+    if (h >= p.n_heads || qi >= p.q_len) return;
+
+    uint kv_h = h / (p.n_heads / p.kv_heads);
+    uint hd = p.head_dim;
+    uint k_limit = min(p.kv_len, p.q_pos_offset + qi + 1u);
+
+    size_t q_base = (size_t(qi) * size_t(p.n_heads) + size_t(h)) * size_t(hd);
+    float q_reg[8];
+    float acc[8];
+    for (uint r = 0u; r < 8u; ++r) {
+        uint d = lane + r * 32u;
+        q_reg[r] = (d < hd) ? bf16_to_f32(q[q_base + d]) : 0.0f;
+        acc[r] = 0.0f;
+    }
+
+    float m_val = -1e30f;
+    float l_val = 0.0f;
+    for (uint kj = 0u; kj < k_limit; ++kj) {
+        size_t kv_base = (size_t(kj) * size_t(p.kv_heads) + size_t(kv_h)) * size_t(hd);
+        float dot = 0.0f;
+        for (uint r = 0u; r < 8u; ++r) {
+            uint d = lane + r * 32u;
+            if (d < hd) {
+                dot = fma(q_reg[r], bf16_to_f32(k[kv_base + d]), dot);
+            }
+        }
+        float score = simd_sum(dot) * p.scale;
+        float m_new = max(m_val, score);
+        float alpha = (l_val > 0.0f) ? exp(m_val - m_new) : 0.0f;
+        float w = exp(score - m_new);
+        l_val = l_val * alpha + w;
+        m_val = m_new;
+        for (uint r = 0u; r < 8u; ++r) {
+            uint d = lane + r * 32u;
+            if (d < hd) {
+                acc[r] = fma(acc[r], alpha, w * bf16_to_f32(v[kv_base + d]));
+            }
+        }
+    }
+
+    float inv_l = (l_val > 0.0f) ? (1.0f / l_val) : 0.0f;
+    for (uint r = 0u; r < 8u; ++r) {
+        uint d = lane + r * 32u;
+        if (d < hd) {
+            out[q_base + d] = f32_to_bf16(acc[r] * inv_l);
+        }
+    }
+    if (lane == 0u) {
+        lse_out[size_t(qi) * size_t(p.n_heads) + size_t(h)] =
+            (l_val > 0.0f) ? (m_val + log(max(l_val, 1e-30f))) : 0.0f;
+    }
+}
+
+/// Adds per-column BF16 bias in-place: `y[r, c] += bias[c]`.
+/// Grid (threads): (cols, rows, 1).
+kernel void bias_add_rows_bf16(
+    device bf16_t* y [[buffer(0)]],
+    device const bf16_t* bias [[buffer(1)]],
+    constant uint& rows [[buffer(2)]],
+    constant uint& cols [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    if (c >= cols || r >= rows) return;
+    size_t idx = size_t(r) * size_t(cols) + size_t(c);
+    y[idx] = f32_to_bf16(bf16_to_f32(y[idx]) + bf16_to_f32(bias[c]));
+}
+
+/// Zeros `count` u32 words on GPU. Grid (threads): (count, 1, 1).
+kernel void zero_u32(
+    device uint* dst [[buffer(0)]],
+    constant uint& count [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    dst[gid] = 0u;
+}
+
+/// Copies `rows` contiguous rows of `cols` BF16 elements from `src[src_row_off..]` to
+/// `dst[dst_row_off..]`. Grid (threads): (cols, rows, 1).
+kernel void copy_rows_bf16(
+    device const bf16_t* src [[buffer(0)]],
+    device bf16_t* dst [[buffer(1)]],
+    constant CopyRowsParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    if (c >= p.cols || r >= p.rows) return;
+    dst[size_t(p.dst_row_off + r) * size_t(p.cols) + size_t(c)] =
+        src[size_t(p.src_row_off + r) * size_t(p.cols) + size_t(c)];
+}
+
+/// Separate-buffer SwiGLU backward: `y = silu(gate) * up`.
+/// Grid (threads): (count, 1, 1).
+kernel void swiglu_bwd_bf16(
+    device const bf16_t* gate [[buffer(0)]],
+    device const bf16_t* up [[buffer(1)]],
+    device const bf16_t* dy [[buffer(2)]],
+    device bf16_t* d_gate [[buffer(3)]],
+    device bf16_t* d_up [[buffer(4)]],
+    constant uint& count [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    float g = bf16_to_f32(gate[gid]);
+    float u = bf16_to_f32(up[gid]);
+    float d = bf16_to_f32(dy[gid]);
+    float sig = (g >= -80.0f) ? (1.0f / (1.0f + precise::exp(-g))) : 0.0f;
+    float silu = g * sig;
+    float dsilu = sig * (1.0f + g * (1.0f - sig));
+    d_gate[gid] = f32_to_bf16(d * u * dsilu);
+    d_up[gid] = f32_to_bf16(d * silu);
 }

@@ -32,6 +32,34 @@ pub use metal::TENSA_OPS_METALLIB;
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, CceTileParams,
-    GatedSplitBwdParams, GemmTrainParams, QuantTrainParams, ReadoutCeBwdParams, ReadoutLossMode,
-    RmsNormBwdParams, RopeBwdParams, SdpaBwdParams, SdpaMaskMode, SharedTrainOps,
+    CopyRowsParams, GatedSplitBwdParams, GemmTrainParams, QuantTrainParams, ReadoutCeBwdParams,
+    ReadoutLossMode, RmsNormBwdParams, RopeBwdParams, SdpaBwdParams, SdpaFwdParams, SdpaMaskMode,
+    SharedTrainOps,
 };
+
+/// Backend extension loading the shared `tensa-ops` training & forward library generically across
+/// Apple Metal and NVIDIA CUDA without per-backend `#[cfg]` branching in downstream trainers.
+pub trait TrainBackend: tensa_core::Backend {
+    /// Loads and autotunes [`SharedTrainOps`] bound to this GPU context.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_train_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedTrainOps<Self>>;
+}
+
+#[cfg(target_os = "macos")]
+impl TrainBackend for tensa_metal::MetalContext {
+    fn load_train_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedTrainOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedTrainOps::from_library_autotuned(self.as_ref(), lib.library())
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl TrainBackend for tensa_cuda::CudaContext {
+    fn load_train_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedTrainOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedTrainOps::from_library_autotuned(self.as_ref(), lib.library())
+    }
+}

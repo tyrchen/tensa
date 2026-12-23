@@ -1853,3 +1853,194 @@ fn test_should_match_fp32_adamw_for_8bit_block_quantized_adamw() {
         "expected ~3.94x state compression, got {ratio:.2}x"
     );
 }
+
+#[test]
+fn test_should_match_fp64_reference_for_causal_lm_forward_helpers() {
+    let (dev, ops) = setup();
+    let mut rng = Rng::new(0xCA05_A100);
+
+    // 1. RoPE forward + backward exact round-trip (R(-theta) R(theta) = I)
+    let s = 11_usize;
+    let heads = 6_usize;
+    let kv_heads = 2_usize;
+    let hd = 128_usize;
+    let half_d = hd / 2;
+    let x_vec = rng.bf16_vec(s * heads * hd, 0.8);
+    let pos_ids: Vec<u32> = (0..s as u32).collect();
+    let mut cos_tbl = vec![0.0_f32; s * half_d];
+    let mut sin_tbl = vec![0.0_f32; s * half_d];
+    for p in 0..s {
+        for i in 0..half_d {
+            let freq = 1.0_f64 / 10_000.0_f64.powf((2 * i) as f64 / hd as f64);
+            let ang = (p as f64) * freq;
+            cos_tbl[p * half_d + i] = ang.cos() as f32;
+            sin_tbl[p * half_d + i] = ang.sin() as f32;
+        }
+    }
+    let x_buf = dev.buffer_from_slice(&x_vec).unwrap();
+    let pos_buf = dev.device_buffer_from_slice(&pos_ids).unwrap();
+    let cos_buf = dev.device_buffer_from_slice(&cos_tbl).unwrap();
+    let sin_buf = dev.device_buffer_from_slice(&sin_tbl).unwrap();
+    let y_buf = dev
+        .alloc_zeroed_buffer(x_vec.len() * 2, tensa_core::Placement::Host)
+        .unwrap();
+    let rt_buf = dev
+        .alloc_zeroed_buffer(x_vec.len() * 2, tensa_core::Placement::Host)
+        .unwrap();
+    let mut batch = dev.begin_batch().unwrap();
+    ops.rope_fwd_bf16(
+        &mut batch,
+        x_buf.view(),
+        pos_buf.view(),
+        cos_buf.view(),
+        sin_buf.view(),
+        y_buf.view(),
+        s,
+        heads,
+        hd,
+    )
+    .unwrap();
+    batch.barrier().unwrap();
+    ops.rope_bwd_bf16(
+        &mut batch,
+        y_buf.view(),
+        pos_buf.view(),
+        cos_buf.view(),
+        sin_buf.view(),
+        rt_buf.view(),
+        s,
+        heads,
+        hd,
+    )
+    .unwrap();
+    batch.commit_and_wait().unwrap();
+    let rt: Vec<bf16> = rt_buf.to_vec().unwrap();
+    let x_f64: Vec<f64> = x_vec.iter().map(|v| f64::from(v.to_f32())).collect();
+    let rope_err = rel_l2_bf16(&rt, &x_f64);
+    assert!(rope_err < 1e-2, "RoPE fwd->bwd roundtrip err={rope_err:.6}");
+
+    // 2. Causal GQA SDPA forward: full prefill vs FP64 reference AND single-token decode parity!
+    let q_vec = rng.bf16_vec(s * heads * hd, 0.5);
+    let k_vec = rng.bf16_vec(s * kv_heads * hd, 0.5);
+    let v_vec = rng.bf16_vec(s * kv_heads * hd, 0.5);
+    let scale = (hd as f32).sqrt().recip();
+
+    let mut ref_out = vec![0.0_f64; s * heads * hd];
+    let mut ref_lse = vec![0.0_f64; s * heads];
+    let g_size = heads / kv_heads;
+    for qi in 0..s {
+        for h in 0..heads {
+            let kvh = h / g_size;
+            let mut scores = Vec::with_capacity(qi + 1);
+            let mut m = f64::NEG_INFINITY;
+            for kj in 0..=qi {
+                let mut dot = 0.0_f64;
+                for d in 0..hd {
+                    dot += f64::from(q_vec[(qi * heads + h) * hd + d].to_f32())
+                        * f64::from(k_vec[(kj * kv_heads + kvh) * hd + d].to_f32());
+                }
+                let sc = dot * f64::from(scale);
+                m = m.max(sc);
+                scores.push(sc);
+            }
+            let mut sum = 0.0_f64;
+            let weights: Vec<f64> = scores
+                .iter()
+                .map(|&sc| {
+                    let w = (sc - m).exp();
+                    sum += w;
+                    w
+                })
+                .collect();
+            ref_lse[qi * heads + h] = m + sum.ln();
+            for d in 0..hd {
+                let mut acc = 0.0_f64;
+                for (kj, &w) in weights.iter().enumerate() {
+                    acc += (w / sum) * f64::from(v_vec[(kj * kv_heads + kvh) * hd + d].to_f32());
+                }
+                ref_out[(qi * heads + h) * hd + d] = acc;
+            }
+        }
+    }
+
+    let q_buf = dev.device_buffer_from_slice(&q_vec).unwrap();
+    let k_buf = dev.device_buffer_from_slice(&k_vec).unwrap();
+    let v_buf = dev.device_buffer_from_slice(&v_vec).unwrap();
+    let out_buf = dev
+        .alloc_zeroed_buffer(s * heads * hd * 2, tensa_core::Placement::Host)
+        .unwrap();
+    let lse_buf = dev
+        .alloc_zeroed_buffer(s * heads * 4, tensa_core::Placement::Host)
+        .unwrap();
+    let p_prefill = tensa_ops::SdpaFwdParams {
+        q_len: s as u32,
+        kv_len: s as u32,
+        n_heads: heads as u32,
+        kv_heads: kv_heads as u32,
+        head_dim: hd as u32,
+        q_pos_offset: 0,
+        scale,
+        _pad: 0,
+    };
+    let mut batch = dev.begin_batch().unwrap();
+    ops.sdpa_fwd_causal_bf16(
+        &mut batch,
+        q_buf.view(),
+        k_buf.view(),
+        v_buf.view(),
+        out_buf.view(),
+        lse_buf.view(),
+        &p_prefill,
+    )
+    .unwrap();
+    batch.commit_and_wait().unwrap();
+    let got_out: Vec<bf16> = out_buf.to_vec().unwrap();
+    let got_lse: Vec<f32> = lse_buf.to_vec().unwrap();
+    let out_err = rel_l2_bf16(&got_out, &ref_out);
+    let lse_err = rel_l2_f32(&got_lse, &ref_lse);
+    assert!(
+        out_err < 1e-2 && lse_err < 1e-2,
+        "Causal SDPA prefill mismatch: out={out_err:.6}, lse={lse_err:.6}"
+    );
+
+    // Single-token KV-cached decode at `pos = s - 1` must match last row of prefill!
+    let q_last = dev
+        .device_buffer_from_slice(&q_vec[(s - 1) * heads * hd..])
+        .unwrap();
+    let dec_out = dev
+        .alloc_zeroed_buffer(heads * hd * 2, tensa_core::Placement::Host)
+        .unwrap();
+    let dec_lse = dev
+        .alloc_zeroed_buffer(heads * 4, tensa_core::Placement::Host)
+        .unwrap();
+    let p_decode = tensa_ops::SdpaFwdParams {
+        q_len: 1,
+        kv_len: s as u32,
+        n_heads: heads as u32,
+        kv_heads: kv_heads as u32,
+        head_dim: hd as u32,
+        q_pos_offset: (s - 1) as u32,
+        scale,
+        _pad: 0,
+    };
+    let mut batch = dev.begin_batch().unwrap();
+    ops.sdpa_fwd_causal_bf16(
+        &mut batch,
+        q_last.view(),
+        k_buf.view(),
+        v_buf.view(),
+        dec_out.view(),
+        dec_lse.view(),
+        &p_decode,
+    )
+    .unwrap();
+    batch.commit_and_wait().unwrap();
+    let got_dec: Vec<bf16> = dec_out.to_vec().unwrap();
+    let dec_err = rel_l2_bf16(&got_dec, &ref_out[(s - 1) * heads * hd..]);
+    assert!(dec_err < 1e-2, "Causal SDPA decode mismatch: {dec_err:.6}");
+
+    eprintln!(
+        "[Stage A Forward Helpers PASS] rope_rt={rope_err:.6} | sdpa_prefill={out_err:.6} \
+         (lse={lse_err:.6}) | sdpa_decode={dec_err:.6}"
+    );
+}

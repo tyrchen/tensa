@@ -1,0 +1,743 @@
+//! Generative post-training algorithms on [`CausalLoraTrainer`]:
+//! - **Generative GRPO / RLOO / Dr. GRPO**: single-process zero-copy KV-cached rollouts + exact
+//!   per-token clipped surrogate + Schulman k3 KL + `kl_sample_train` numerical hygiene over
+//!   arbitrary 151k/262k vocabularies using `1.00 MiB` Apple CCE!
+//! - **DPO (Direct Preference Optimization)**: zero-copy reference policy (`apply_lora = false`)
+//!   + exact analytical per-token preference gradients over `1.00 MiB` Apple CCE!
+#![forbid(unsafe_code)]
+
+use serde::{Deserialize, Serialize};
+use tensa_core::Backend;
+use tensa_ops::CCE_IGNORE_INDEX;
+
+use crate::{
+    data::{CausalExample, DpoExample},
+    error::{LmTrainError, Result},
+    lora::{CausalLoraTrainer, OptimStepStats, SplitMix64},
+    sampler::{CausalSampler, GeneratedRollout, SamplingParams},
+};
+
+/// Group advantage normalization mode for generative GRPO / RLOO / Dr. GRPO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AdvantageMode {
+    /// Standard GRPO: `(r_g - mean) / (std + 1e-8)` (zeroes unanimous groups).
+    GrpoNormalized,
+    /// Leave-One-Out (RLOO): `(G / (G - 1)) * (r_g - mean)`.
+    Rloo,
+    /// Dr. GRPO unnormalized group centering: `r_g - mean`.
+    DrGrpoCentered,
+}
+
+/// Computes group advantages for a prompt's `G` rollout rewards.
+#[must_use]
+#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+pub fn compute_advantages(rewards: &[f32], mode: AdvantageMode) -> Vec<f32> {
+    let g = rewards.len();
+    if g == 0 {
+        return Vec::new();
+    }
+    let mean = rewards.iter().map(|&r| f64::from(r)).sum::<f64>() / (g as f64);
+    match mode {
+        AdvantageMode::GrpoNormalized => {
+            let var = rewards
+                .iter()
+                .map(|&r| {
+                    let d = f64::from(r) - mean;
+                    d * d
+                })
+                .sum::<f64>()
+                / (g as f64);
+            let std = var.sqrt();
+            if std < 1e-8 {
+                return vec![0.0; g];
+            }
+            rewards
+                .iter()
+                .map(|&r| ((f64::from(r) - mean) / (std + 1e-8)) as f32)
+                .collect()
+        }
+        AdvantageMode::Rloo => {
+            if g <= 1 {
+                return vec![0.0; g];
+            }
+            let scale = (g as f64) / ((g - 1) as f64);
+            rewards
+                .iter()
+                .map(|&r| ((f64::from(r) - mean) * scale) as f32)
+                .collect()
+        }
+        AdvantageMode::DrGrpoCentered => rewards
+            .iter()
+            .map(|&r| (f64::from(r) - mean) as f32)
+            .collect(),
+    }
+}
+
+/// Analytical per-token GRPO surrogate + Schulman k3 KL result for one rollout sequence.
+#[derive(Debug, Clone)]
+pub struct GrpoSeqGrad {
+    /// Per-position coefficients $\partial \mathcal{L} / \partial \log \pi_\theta(y_t)$ (`[S]`,
+    /// `0.0` at masked prompt positions), ready to pass to
+    /// [`CausalLoraTrainer::forward_backward_linear`].
+    pub token_coeffs: Vec<f32>,
+    /// Total scalar objective contribution for this sequence.
+    pub total_loss: f64,
+    /// Policy-gradient surrogate loss contribution.
+    pub pg_loss: f64,
+    /// Mean Schulman k3 KL `exp(ref - cur) - (ref - cur) - 1` across completion tokens.
+    pub mean_kl: f64,
+    /// Mean sampling-vs-training drift `|cur_lp - sample_lp|` across completion tokens.
+    pub mean_sample_train_diff: f64,
+    /// Max sampling-vs-training drift `|cur_lp - sample_lp|` across completion tokens.
+    pub max_sample_train_diff: f64,
+    /// Fraction of completion tokens where PPO importance-ratio clipping bound.
+    pub clip_fraction: f64,
+    /// Number of supervised completion tokens.
+    pub num_tokens: usize,
+}
+
+/// Computes exact per-token GRPO / PPO clipped surrogate + Schulman k3 KL loss & analytical
+/// log-prob gradient coefficients in FP64.
+///
+/// `cur_lps` and `ref_lps` have length `S` (matching `targets`); `sample_lps` has length `C`
+/// (the supervised completion tokens in order).
+///
+/// # Errors
+///
+/// Returns [`LmTrainError::InvalidInput`] on length mismatch.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+pub fn compute_grpo_token_coeffs(
+    cur_lps: &[f32],
+    sample_lps: &[f32],
+    ref_lps: &[f32],
+    targets: &[u32],
+    advantage: f32,
+    clip_eps_low: f32,
+    clip_eps_high: f32,
+    kl_coef: f32,
+    inv_total_tokens: f32,
+) -> Result<GrpoSeqGrad> {
+    let s = targets.len();
+    if cur_lps.len() != s || ref_lps.len() != s {
+        return Err(LmTrainError::InvalidInput(format!(
+            "cur_lps ({}) and ref_lps ({}) must match targets ({s})",
+            cur_lps.len(),
+            ref_lps.len()
+        )));
+    }
+    let mut token_coeffs = vec![0.0_f32; s];
+    let adv = f64::from(advantage);
+    let lo = 1.0_f64 - f64::from(clip_eps_low);
+    let hi = 1.0_f64 + f64::from(clip_eps_high);
+    let beta = f64::from(kl_coef);
+    let inv_n = f64::from(inv_total_tokens);
+
+    let mut comp_idx = 0_usize;
+    let mut pg_loss_sum = 0.0_f64;
+    let mut kl_sum = 0.0_f64;
+    let mut diff_sum = 0.0_f64;
+    let mut diff_max = 0.0_f64;
+    let mut clipped = 0_usize;
+
+    for t in 0..s {
+        if targets[t] == CCE_IGNORE_INDEX {
+            continue;
+        }
+        let old_lp = sample_lps.get(comp_idx).copied().ok_or_else(|| {
+            LmTrainError::InvalidInput(format!(
+                "sample_lps len ({}) smaller than supervised token count",
+                sample_lps.len()
+            ))
+        })?;
+        comp_idx += 1;
+
+        let cur = f64::from(cur_lps[t]);
+        let old = f64::from(old_lp);
+        let r_lp = f64::from(ref_lps[t]);
+
+        let diff = (cur - old).abs();
+        diff_sum += diff;
+        if diff > diff_max {
+            diff_max = diff;
+        }
+
+        // Clipped PPO/GRPO importance ratio (clamped exponent prevents overflow)
+        let log_ratio = (cur - old).clamp(-20.0, 20.0);
+        let ratio = log_ratio.exp();
+        let clipped_ratio = ratio.clamp(lo, hi);
+        let obj_unclipped = ratio * adv;
+        let obj_clipped = clipped_ratio * adv;
+
+        let (pg_t, d_pg_d_cur) = if obj_clipped < obj_unclipped {
+            clipped += 1;
+            (-obj_clipped, 0.0_f64)
+        } else {
+            (-obj_unclipped, -ratio * adv)
+        };
+
+        // Schulman k3 unbiased KL estimator: kl = exp(delta) - delta - 1 >= 0, delta = ref - cur
+        // d(kl)/d(cur) = 1 - exp(delta)
+        let delta = (r_lp - cur).clamp(-20.0, 20.0);
+        let exp_delta = delta.exp();
+        let kl_t = exp_delta - delta - 1.0;
+        let d_kl_d_cur = 1.0 - exp_delta;
+
+        pg_loss_sum += pg_t;
+        kl_sum += kl_t;
+        token_coeffs[t] = (inv_n * (d_pg_d_cur + beta * d_kl_d_cur)) as f32;
+    }
+
+    let n_f = comp_idx.max(1) as f64;
+    let total_loss = inv_n * (pg_loss_sum + beta * kl_sum);
+    Ok(GrpoSeqGrad {
+        token_coeffs,
+        total_loss,
+        pg_loss: inv_n * pg_loss_sum,
+        mean_kl: kl_sum / n_f,
+        mean_sample_train_diff: diff_sum / n_f,
+        max_sample_train_diff: diff_max,
+        clip_fraction: (clipped as f64) / n_f,
+        num_tokens: comp_idx,
+    })
+}
+
+/// Analytical DPO loss and exact per-token gradients for one `(chosen, rejected)` pair.
+#[derive(Debug, Clone)]
+pub struct DpoPairGrad {
+    /// Scalar DPO loss `-log sigmoid(beta * margin)`.
+    pub loss: f64,
+    /// Implicit chosen reward `beta * (log pi(y_c) - log pi_ref(y_c))`.
+    pub chosen_reward: f64,
+    /// Implicit rejected reward `beta * (log pi(y_r) - log pi_ref(y_r))`.
+    pub rejected_reward: f64,
+    /// `true` when `chosen_reward > rejected_reward`.
+    pub margin_correct: bool,
+    /// Per-token coefficients for `chosen` sequence (`[S_c]`).
+    pub coeffs_chosen: Vec<f32>,
+    /// Per-token coefficients for `rejected` sequence (`[S_r]`).
+    pub coeffs_rejected: Vec<f32>,
+}
+
+/// Computes exact DPO loss `-log sigmoid(beta * ((lp_c - ref_c) - (lp_r - ref_r)))` and exact
+/// per-token log-prob gradient coefficients in FP64.
+///
+/// # Errors
+///
+/// Returns [`LmTrainError::InvalidInput`] on mismatched lengths or non-positive `beta`.
+#[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+pub fn compute_dpo_token_coeffs(
+    cur_c: &[f32],
+    ref_c: &[f32],
+    targets_c: &[u32],
+    cur_r: &[f32],
+    ref_r: &[f32],
+    targets_r: &[u32],
+    beta: f32,
+    loss_weight: f32,
+) -> Result<DpoPairGrad> {
+    if !beta.is_finite() || beta <= 0.0 {
+        return Err(LmTrainError::InvalidInput(format!(
+            "DPO beta must be finite and > 0, got {beta}"
+        )));
+    }
+    if cur_c.len() != targets_c.len()
+        || ref_c.len() != targets_c.len()
+        || cur_r.len() != targets_r.len()
+        || ref_r.len() != targets_r.len()
+    {
+        return Err(LmTrainError::InvalidInput(
+            "DPO logprob arrays must match target lengths".to_owned(),
+        ));
+    }
+    let mut sum_c_diff = 0.0_f64;
+    for t in 0..targets_c.len() {
+        if targets_c[t] != CCE_IGNORE_INDEX {
+            sum_c_diff += f64::from(cur_c[t]) - f64::from(ref_c[t]);
+        }
+    }
+    let mut sum_r_diff = 0.0_f64;
+    for t in 0..targets_r.len() {
+        if targets_r[t] != CCE_IGNORE_INDEX {
+            sum_r_diff += f64::from(cur_r[t]) - f64::from(ref_r[t]);
+        }
+    }
+
+    let b = f64::from(beta);
+    let chosen_reward = b * sum_c_diff;
+    let rejected_reward = b * sum_r_diff;
+    let margin = chosen_reward - rejected_reward;
+
+    // Numerically stable -log(sigmoid(margin)) = log(1 + exp(-margin))
+    let loss = if margin >= 0.0 {
+        (-margin).exp().ln_1p()
+    } else {
+        -margin + margin.exp().ln_1p()
+    };
+    // d(loss)/d(margin) = -(1 - sigmoid(margin)) = -sigmoid(-margin)
+    let neg_sig = if margin >= 0.0 {
+        let e = (-margin).exp();
+        e / (1.0 + e)
+    } else {
+        1.0 / (1.0 + margin.exp())
+    };
+    let scale = f64::from(loss_weight) * b * neg_sig;
+
+    let mut coeffs_chosen = vec![0.0_f32; targets_c.len()];
+    for t in 0..targets_c.len() {
+        if targets_c[t] != CCE_IGNORE_INDEX {
+            coeffs_chosen[t] = (-scale) as f32;
+        }
+    }
+    let mut coeffs_rejected = vec![0.0_f32; targets_r.len()];
+    for t in 0..targets_r.len() {
+        if targets_r[t] != CCE_IGNORE_INDEX {
+            coeffs_rejected[t] = scale as f32;
+        }
+    }
+
+    Ok(DpoPairGrad {
+        loss,
+        chosen_reward,
+        rejected_reward,
+        margin_correct: margin > 0.0,
+        coeffs_chosen,
+        coeffs_rejected,
+    })
+}
+
+/// Aggregate diagnostics for one DPO mini-batch update.
+#[derive(Debug, Clone)]
+pub struct DpoBatchStats {
+    /// Mean DPO loss across pairs.
+    pub mean_loss: f64,
+    /// Mean implicit reward margin `chosen_reward - rejected_reward`.
+    pub mean_margin: f64,
+    /// Fraction of pairs where `chosen_reward > rejected_reward`.
+    pub reward_accuracy: f64,
+    /// Optimizer step diagnostics.
+    pub optim: OptimStepStats,
+}
+
+/// Runs one complete zero-copy DPO mini-batch update on `trainer` (`pi_ref` evaluated with
+/// `apply_lora = false`, zero duplicate model VRAM, `1.00 MiB` Apple CCE).
+///
+/// # Errors
+///
+/// Propagates validation or GPU execution errors.
+#[allow(clippy::cast_precision_loss)]
+pub fn dpo_step_batch<B: Backend>(
+    trainer: &mut CausalLoraTrainer<B>,
+    batch: &[&DpoExample],
+    beta: f32,
+    lr: f32,
+) -> Result<DpoBatchStats> {
+    if batch.is_empty() {
+        return Err(LmTrainError::InvalidInput(
+            "DPO batch must be non-empty".to_owned(),
+        ));
+    }
+    trainer.zero_grad()?;
+    let inv_b = 1.0_f32 / (batch.len() as f32);
+    let mut loss_sum = 0.0_f64;
+    let mut margin_sum = 0.0_f64;
+    let mut correct = 0_usize;
+
+    for &pair in batch {
+        // Zero-copy frozen reference policy logprobs
+        let ref_c = trainer.forward_logprobs(&pair.chosen, false)?;
+        let ref_r = trainer.forward_logprobs(&pair.rejected, false)?;
+        // Current policy logprobs
+        let cur_c = trainer.forward_logprobs(&pair.chosen, true)?;
+        let cur_r = trainer.forward_logprobs(&pair.rejected, true)?;
+
+        let dpo = compute_dpo_token_coeffs(
+            &cur_c.logprobs,
+            &ref_c.logprobs,
+            &pair.chosen.targets,
+            &cur_r.logprobs,
+            &ref_r.logprobs,
+            &pair.rejected.targets,
+            beta,
+            inv_b,
+        )?;
+        loss_sum += dpo.loss;
+        margin_sum += dpo.chosen_reward - dpo.rejected_reward;
+        if dpo.margin_correct {
+            correct += 1;
+        }
+
+        // Exact per-token backward through 1.00 MiB Apple CCE
+        let _ = trainer.forward_backward_linear(&pair.chosen, &dpo.coeffs_chosen)?;
+        let _ = trainer.forward_backward_linear(&pair.rejected, &dpo.coeffs_rejected)?;
+    }
+
+    let optim = trainer.optim_step(lr)?;
+    let n = batch.len() as f64;
+    Ok(DpoBatchStats {
+        mean_loss: loss_sum / n,
+        mean_margin: margin_sum / n,
+        reward_accuracy: (correct as f64) / n,
+        optim,
+    })
+}
+
+/// Configuration for [`GenerativeGrpoTrainer`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GenerativeGrpoConfig {
+    /// Number of sampled completions per prompt (`G >= 2`).
+    pub group_size: usize,
+    /// PPO/GRPO lower clip epsilon (`1 - clip_eps_low`).
+    pub clip_eps_low: f32,
+    /// PPO/GRPO upper clip epsilon (`1 + clip_eps_high`).
+    pub clip_eps_high: f32,
+    /// Schulman k3 KL regularization coefficient `beta_KL`.
+    pub kl_coef: f32,
+    /// Number of PPO/GRPO gradient epochs per collected rollout batch (`>= 1`).
+    pub ppo_epochs: usize,
+    /// Advantage estimation strategy (`GrpoNormalized`, `Rloo`, or `DrGrpoCentered`).
+    pub advantage_mode: AdvantageMode,
+    /// Sampling parameters used for KV-cached rollout generation.
+    pub sampling: SamplingParams,
+    /// Deterministic PRNG seed for rollout sampling.
+    pub seed: u64,
+}
+
+impl Default for GenerativeGrpoConfig {
+    fn default() -> Self {
+        Self {
+            group_size: 4,
+            clip_eps_low: 0.2,
+            clip_eps_high: 0.2,
+            kl_coef: 0.04,
+            ppo_epochs: 1,
+            advantage_mode: AdvantageMode::Rloo,
+            sampling: SamplingParams::default(),
+            seed: 42,
+        }
+    }
+}
+
+/// Aggregate diagnostics for one generative GRPO / RLOO update step.
+#[derive(Debug, Clone)]
+pub struct GenerativeGrpoStats {
+    /// Mean verifier reward across all `B * G` generated completions.
+    pub mean_reward: f64,
+    /// Mean completion length in tokens.
+    pub mean_completion_len: f64,
+    /// Mean total GRPO objective over the final PPO epoch.
+    pub mean_loss: f64,
+    /// Mean Schulman k3 KL `D_KL(pi_theta || pi_ref)`.
+    pub mean_kl: f64,
+    /// Mean policy Shannon entropy recorded during rollout generation.
+    pub mean_entropy: f64,
+    /// Fraction of generated tokens clipped by PPO ratio guard.
+    pub clip_fraction: f64,
+    /// Mean `|train_logprob - sampling_logprob|` numerical drift (first PPO epoch).
+    pub mean_sample_train_diff: f64,
+    /// Maximum `|train_logprob - sampling_logprob|` numerical drift (first PPO epoch).
+    pub max_sample_train_diff: f64,
+    /// Optimizer diagnostics from the final PPO epoch.
+    pub optim: OptimStepStats,
+}
+
+/// Single-process zero-copy generative GRPO / RLOO / Dr. GRPO trainer combining
+/// [`CausalLoraTrainer`] + [`CausalSampler`] on ONE GPU-resident model (zero duplicate weights).
+pub struct GenerativeGrpoTrainer<B: Backend> {
+    trainer: CausalLoraTrainer<B>,
+    sampler: CausalSampler<B>,
+    config: GenerativeGrpoConfig,
+    rng: SplitMix64,
+}
+
+impl<B: Backend> std::fmt::Debug for GenerativeGrpoTrainer<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GenerativeGrpoTrainer")
+            .field("group_size", &self.config.group_size)
+            .field("kl_coef", &self.config.kl_coef)
+            .field("step", &self.trainer.step())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> GenerativeGrpoTrainer<B> {
+    /// Creates a single-process generative GRPO trainer wrapping `trainer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError`] on invalid config or KV-cache allocation failure.
+    pub fn new(trainer: CausalLoraTrainer<B>, config: GenerativeGrpoConfig) -> Result<Self> {
+        if config.group_size < 2 {
+            return Err(LmTrainError::Config(format!(
+                "group_size must be >= 2, got {}",
+                config.group_size
+            )));
+        }
+        if config.ppo_epochs == 0 {
+            return Err(LmTrainError::Config("ppo_epochs must be >= 1".to_owned()));
+        }
+        if config.kl_coef < 0.0 || config.clip_eps_low < 0.0 || config.clip_eps_high < 0.0 {
+            return Err(LmTrainError::Config(
+                "kl_coef and clip epsilons must be >= 0".to_owned(),
+            ));
+        }
+        let sampler = CausalSampler::allocate(
+            trainer.model.dev.as_ref(),
+            &trainer.model.config,
+            256 + config.sampling.max_new_tokens,
+        )?;
+        let rng = SplitMix64::new(config.seed);
+        Ok(Self {
+            trainer,
+            sampler,
+            config,
+            rng,
+        })
+    }
+
+    /// Borrows the underlying [`CausalLoraTrainer`].
+    #[must_use]
+    pub const fn trainer(&self) -> &CausalLoraTrainer<B> {
+        &self.trainer
+    }
+
+    /// Mutably borrows the underlying [`CausalLoraTrainer`].
+    pub const fn trainer_mut(&mut self) -> &mut CausalLoraTrainer<B> {
+        &mut self.trainer
+    }
+
+    /// Runs one full generative RL step over `prompts`:
+    /// 1. Generates `G` KV-cached rollouts per prompt with active LoRA weights (recording exact
+    ///    `sampling_logprobs` & `entropies`).
+    /// 2. Scores each rollout via `reward_fn(prompt_idx, &completion_ids)`.
+    /// 3. Computes zero-copy reference logprobs (`apply_lora = false`).
+    /// 4. Runs `ppo_epochs` of per-token GRPO/RLOO clipped surrogate + Schulman k3 KL backward
+    ///    through `1.00 MiB` Apple CCE and updates LoRA weights.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or GPU execution errors.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+    pub fn step_batch<F>(
+        &mut self,
+        prompts: &[&[u32]],
+        lr: f32,
+        mut reward_fn: F,
+    ) -> Result<GenerativeGrpoStats>
+    where
+        F: FnMut(usize, &[u32]) -> f32,
+    {
+        if prompts.is_empty() {
+            return Err(LmTrainError::InvalidInput(
+                "GRPO prompt batch must be non-empty".to_owned(),
+            ));
+        }
+
+        struct CollectedRollout {
+            example: CausalExample,
+            rollout: GeneratedRollout,
+            ref_logprobs: Vec<f32>,
+            advantage: f32,
+        }
+
+        let g = self.config.group_size;
+        let mut collected = Vec::with_capacity(prompts.len() * g);
+        let mut reward_sum = 0.0_f64;
+        let mut comp_len_sum = 0_usize;
+        let mut entropy_sum = 0.0_f64;
+        let mut total_comp_tokens = 0_usize;
+
+        for (pi, &prompt_ids) in prompts.iter().enumerate() {
+            let mut rollouts = Vec::with_capacity(g);
+            let mut rewards = Vec::with_capacity(g);
+            for _ in 0..g {
+                let r_out = self.sampler.generate_rollout(
+                    &mut self.trainer,
+                    prompt_ids,
+                    &self.config.sampling,
+                    true,
+                    &mut self.rng,
+                )?;
+                let rew = reward_fn(pi, &r_out.completion_ids);
+                reward_sum += f64::from(rew);
+                comp_len_sum += r_out.completion_ids.len();
+                entropy_sum += r_out.mean_entropy();
+                rewards.push(rew);
+                rollouts.push(r_out);
+            }
+            let advs = compute_advantages(&rewards, self.config.advantage_mode);
+            for (rollout, adv) in rollouts.into_iter().zip(advs) {
+                let example = rollout.to_causal_example()?;
+                let ref_fwd = self.trainer.forward_logprobs(&example, false)?;
+                total_comp_tokens += example.supervised_tokens();
+                collected.push(CollectedRollout {
+                    example,
+                    rollout,
+                    ref_logprobs: ref_fwd.logprobs,
+                    advantage: adv,
+                });
+            }
+        }
+
+        let inv_total_tokens = 1.0_f32 / (total_comp_tokens.max(1) as f32);
+        let mut last_loss = 0.0_f64;
+        let mut last_kl = 0.0_f64;
+        let mut last_clip = 0.0_f64;
+        let mut first_ep_diff_sum = 0.0_f64;
+        let mut first_ep_diff_max = 0.0_f64;
+        let mut last_optim = OptimStepStats {
+            step: self.trainer.step(),
+            lr,
+            grad_norm: 0.0,
+            grad_scale: 1.0,
+        };
+
+        for ppo_ep in 0..self.config.ppo_epochs {
+            self.trainer.zero_grad()?;
+            let mut loss_sum = 0.0_f64;
+            let mut kl_sum = 0.0_f64;
+            let mut clip_sum = 0.0_f64;
+
+            for item in &collected {
+                let cur_fwd = self.trainer.forward_logprobs(&item.example, true)?;
+                let seq_grad = compute_grpo_token_coeffs(
+                    &cur_fwd.logprobs,
+                    &item.rollout.sampling_logprobs,
+                    &item.ref_logprobs,
+                    &item.example.targets,
+                    item.advantage,
+                    self.config.clip_eps_low,
+                    self.config.clip_eps_high,
+                    self.config.kl_coef,
+                    inv_total_tokens,
+                )?;
+                loss_sum += seq_grad.total_loss;
+                kl_sum += seq_grad.mean_kl;
+                clip_sum += seq_grad.clip_fraction;
+                if ppo_ep == 0 {
+                    first_ep_diff_sum += seq_grad.mean_sample_train_diff;
+                    if seq_grad.max_sample_train_diff > first_ep_diff_max {
+                        first_ep_diff_max = seq_grad.max_sample_train_diff;
+                    }
+                }
+                let _ = self
+                    .trainer
+                    .forward_backward_linear(&item.example, &seq_grad.token_coeffs)?;
+            }
+            last_optim = self.trainer.optim_step(lr)?;
+            let count_f = collected.len().max(1) as f64;
+            last_loss = loss_sum;
+            last_kl = kl_sum / count_f;
+            last_clip = clip_sum / count_f;
+        }
+
+        let total_rollouts = collected.len().max(1) as f64;
+        Ok(GenerativeGrpoStats {
+            mean_reward: reward_sum / total_rollouts,
+            mean_completion_len: (comp_len_sum as f64) / total_rollouts,
+            mean_loss: last_loss,
+            mean_kl: last_kl,
+            mean_entropy: entropy_sum / total_rollouts,
+            clip_fraction: last_clip,
+            mean_sample_train_diff: first_ep_diff_sum / total_rollouts,
+            max_sample_train_diff: first_ep_diff_max,
+            optim: last_optim,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_match_finite_difference_gradients_for_grpo_and_dpo() {
+        let targets = vec![CCE_IGNORE_INDEX, 5, 7, 9, CCE_IGNORE_INDEX];
+        let cur = vec![0.0_f32, -1.2, -0.8, -2.1, 0.0];
+        let sample = vec![-1.15_f32, -0.85, -2.0];
+        let ref_lp = vec![0.0_f32, -1.5, -0.6, -1.9, 0.0];
+
+        let g = compute_grpo_token_coeffs(
+            &cur,
+            &sample,
+            &ref_lp,
+            &targets,
+            0.75,
+            0.2,
+            0.2,
+            0.05,
+            1.0 / 3.0,
+        )
+        .expect("grpo coeffs");
+        let eps = 1e-4_f32;
+        for t in [1_usize, 2, 3] {
+            let mut plus = cur.clone();
+            let mut minus = cur.clone();
+            plus[t] += eps;
+            minus[t] -= eps;
+            let lp = compute_grpo_token_coeffs(
+                &plus,
+                &sample,
+                &ref_lp,
+                &targets,
+                0.75,
+                0.2,
+                0.2,
+                0.05,
+                1.0 / 3.0,
+            )
+            .expect("plus")
+            .total_loss;
+            let lm = compute_grpo_token_coeffs(
+                &minus,
+                &sample,
+                &ref_lp,
+                &targets,
+                0.75,
+                0.2,
+                0.2,
+                0.05,
+                1.0 / 3.0,
+            )
+            .expect("minus")
+            .total_loss;
+            let fd = (lp - lm) / (2.0 * f64::from(eps));
+            assert!(
+                (f64::from(g.token_coeffs[t]) - fd).abs() < 1e-3,
+                "GRPO grad mismatch at t={t}: got={}, fd={fd}",
+                g.token_coeffs[t]
+            );
+        }
+
+        // DPO finite-difference check
+        let tc = vec![CCE_IGNORE_INDEX, 3, 4, CCE_IGNORE_INDEX];
+        let tr = vec![CCE_IGNORE_INDEX, 8, 9, CCE_IGNORE_INDEX];
+        let cc = vec![0.0_f32, -1.0, -0.9, 0.0];
+        let rc = vec![0.0_f32, -1.4, -1.1, 0.0];
+        let cr = vec![0.0_f32, -0.7, -1.3, 0.0];
+        let rr = vec![0.0_f32, -0.8, -1.0, 0.0];
+        let dpo = compute_dpo_token_coeffs(&cc, &rc, &tc, &cr, &rr, &tr, 0.1, 1.0).expect("dpo");
+        for t in [1_usize, 2] {
+            let mut p = cc.clone();
+            let mut m = cc.clone();
+            p[t] += eps;
+            m[t] -= eps;
+            let lp = compute_dpo_token_coeffs(&p, &rc, &tc, &cr, &rr, &tr, 0.1, 1.0)
+                .expect("p")
+                .loss;
+            let lm = compute_dpo_token_coeffs(&m, &rc, &tc, &cr, &rr, &tr, 0.1, 1.0)
+                .expect("m")
+                .loss;
+            let fd = (lp - lm) / (2.0 * f64::from(eps));
+            assert!(
+                (f64::from(dpo.coeffs_chosen[t]) - fd).abs() < 1e-3,
+                "DPO chosen grad mismatch at t={t}: got={}, fd={fd}",
+                dpo.coeffs_chosen[t]
+            );
+        }
+    }
+}

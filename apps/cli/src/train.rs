@@ -1,19 +1,16 @@
-//! Unified zero-PyTorch native GPU training CLI (`tensa train {lora, head, rl}`) backed by
-//! `strands-decider` on Apple Metal / NVIDIA CUDA (`clade:RES-233`, P3).
+//! Unified zero-PyTorch native GPU training CLI (`tensa train {lora, head, rl, sft, dpo, grpo}`)
+//! backed by `strands-decider` and `tensa-lm-train` on Apple Metal / NVIDIA CUDA (`clade:RES-233`,
+//! P3 + Stage A).
 #![forbid(unsafe_code)]
 
-use std::path::PathBuf;
-#[cfg(feature = "decide")]
 use std::{
     io::{self, Write},
-    path::Path,
+    path::{Path, PathBuf},
     sync::Arc,
     time::Instant,
 };
 
-use anyhow::Result;
-#[cfg(feature = "decide")]
-use anyhow::{Context, bail};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 #[cfg(feature = "decide")]
 use serde::Deserialize;
@@ -24,13 +21,18 @@ use strands_decider::{
     QuestionKind, QuestionSpec, RlConfig, RlTrainer, StrandsDeciderModel, compute_metrics,
     fit_head,
 };
-#[cfg(feature = "decide")]
 use tensa_core::Backend;
+use tensa_lm_train::{
+    AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CausalLmModel,
+    CausalLoraConfig, CausalLoraTrainer, GenerativeGrpoConfig, GenerativeGrpoTrainer,
+    LoraTarget as LmLoraTarget, SamplingParams, SplitMix64, dpo_step_batch, load_dpo_jsonl,
+    load_grpo_jsonl, load_sft_jsonl, run_with_oom_backoff,
+};
 
 /// Top-level `tensa train` subcommand arguments.
 #[derive(Debug, Args)]
 pub struct TrainArgs {
-    /// Training mode (`lora`, `head`, or `rl`).
+    /// Training mode (`lora`, `head`, `rl`, `sft`, `dpo`, or `grpo`).
     #[command(subcommand)]
     pub mode: TrainMode,
 }
@@ -44,9 +46,18 @@ pub enum TrainMode {
     /// Train a calibrated frozen-backbone residual head (`TempOnly` / `LinearResidual` /
     /// `MlpResidual`) and export a BLAKE3-verified `head.safetensors` bundle.
     Head(TrainHeadArgs),
-    /// Run single-process zero-copy GRPO / RLOO / ExactRL post-training with exact analytical KL
-    /// regularization (0 extra reference-model VRAM) and export a standard PEFT adapter.
+    /// Run single-process zero-copy GRPO / RLOO / ExactRL post-training for Strands Decider with
+    /// exact analytical KL regularization (0 extra reference-model VRAM) and export a PEFT adapter.
     Rl(TrainRlArgs),
+    /// Full-sequence Causal LM supervised fine-tuning (`qwen2` / `qwen3` / `llama` / `mistral`)
+    /// with `1.00 MiB` Apple CCE, Q4/Q8 QLoRA, 8-bit AdamW, and atomic `--resume` checkpointing.
+    Sft(TrainSftArgs),
+    /// Zero-copy Causal LM Direct Preference Optimization (DPO) on `(prompt, chosen, rejected)`
+    /// JSONL with `1.00 MiB` Apple CCE and atomic `--resume` checkpointing.
+    Dpo(TrainDpoArgs),
+    /// Single-process zero-copy generative Causal LM GRPO / RLOO / Dr. GRPO with KV-cached
+    /// rollouts, exact `sampling_logprob` / `kl_sample_train`, and `1.00 MiB` Apple CCE.
+    Grpo(TrainGrpoArgs),
 }
 
 /// Arguments for `tensa train lora`.
@@ -242,30 +253,246 @@ pub struct TrainRlArgs {
     pub seed: u64,
 }
 
-/// Entrypoint for `tensa train`.
-#[cfg(not(feature = "decide"))]
-pub fn run_train(_args: TrainArgs) -> Result<()> {
-    anyhow::bail!(
-        "`tensa train` requires the `decide` Cargo feature (rebuild with `--features decide`)"
-    )
+/// Arguments for `tensa train sft` (general dense Causal LM supervised fine-tuning).
+#[derive(Debug, Args)]
+pub struct TrainSftArgs {
+    /// Local HF checkpoint directory or cached preset (`deepseek-r1-1.5b`, `qwen2.5-0.5b`,
+    /// `qwen3-0.6b`, `qwen3-1.7b`).
+    #[arg(long)]
+    pub model: String,
+    /// SFT JSONL (`{"messages": [...]}` or `{"prompt": "...", "completion": "..."}`).
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Optional held-out evaluation JSONL.
+    #[arg(long)]
+    pub eval_data: Option<PathBuf>,
+    /// Output directory for exported HuggingFace PEFT adapter.
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Optional directory for atomic full-state checkpoints (`save_state`).
+    #[arg(long)]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Save a full resumable state checkpoint every `N` optimizer steps (`0` = only at end).
+    #[arg(long, default_value_t = 0)]
+    pub save_every: u64,
+    /// Optional path to an existing `save_state` checkpoint directory to resume from.
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
+    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    #[arg(long, default_value = "q4")]
+    pub quant: String,
+    /// Quantization group size (`32`, `64`, or `128`).
+    #[arg(long, default_value_t = 64)]
+    pub group_size: u32,
+    /// LoRA rank `r` (`1..=1024`).
+    #[arg(long, default_value_t = 16)]
+    pub rank: usize,
+    /// LoRA alpha (defaults to `2 * rank`).
+    #[arg(long)]
+    pub alpha: Option<f32>,
+    /// LoRA+ B-matrix learning rate multiplier.
+    #[arg(long, default_value_t = 1.0)]
+    pub lora_plus: f32,
+    /// Use 8-bit block-quantized AdamW (`3.94x` smaller optimizer state).
+    #[arg(long)]
+    pub optim_8bit: bool,
+    /// Number of training epochs.
+    #[arg(long, default_value_t = 1)]
+    pub epochs: usize,
+    /// Effective mini-batch size (examples per optimizer step).
+    #[arg(long, default_value_t = 4)]
+    pub batch: usize,
+    /// Packed varlen GPU micro-batch size per forward/backward command batch (automatically backs
+    /// off on GPU OOM).
+    #[arg(long, default_value_t = 4)]
+    pub micro_batch: usize,
+    /// Maximum sequence length in tokens.
+    #[arg(long, default_value_t = 512)]
+    pub max_seq_len: usize,
+    /// Peak AdamW learning rate (cosine schedule with 10% warmup).
+    #[arg(long, default_value_t = 2.0e-4)]
+    pub lr: f32,
+    /// Decoupled AdamW weight decay.
+    #[arg(long, default_value_t = 0.01)]
+    pub weight_decay: f32,
+    /// Optional cap on number of training examples.
+    #[arg(long)]
+    pub max_examples: Option<usize>,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+}
+
+/// Arguments for `tensa train dpo` (zero-copy Causal LM Direct Preference Optimization).
+#[derive(Debug, Args)]
+pub struct TrainDpoArgs {
+    /// Local HF checkpoint directory or cached preset.
+    #[arg(long)]
+    pub model: String,
+    /// DPO preference JSONL (`{"prompt": "...", "chosen": "...", "rejected": "..."}`).
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Output directory for exported HuggingFace PEFT adapter.
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Optional directory for atomic full-state checkpoints.
+    #[arg(long)]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Optional path to a `save_state` checkpoint directory to resume from.
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
+    /// DPO inverse temperature `beta`.
+    #[arg(long, default_value_t = 0.1)]
+    pub beta: f32,
+    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    #[arg(long, default_value = "q4")]
+    pub quant: String,
+    /// Quantization group size (`32`, `64`, or `128`).
+    #[arg(long, default_value_t = 64)]
+    pub group_size: u32,
+    /// LoRA rank `r`.
+    #[arg(long, default_value_t = 16)]
+    pub rank: usize,
+    /// LoRA alpha (defaults to `2 * rank`).
+    #[arg(long)]
+    pub alpha: Option<f32>,
+    /// LoRA+ B-matrix learning rate multiplier.
+    #[arg(long, default_value_t = 1.0)]
+    pub lora_plus: f32,
+    /// Use 8-bit block-quantized AdamW.
+    #[arg(long)]
+    pub optim_8bit: bool,
+    /// Number of training epochs.
+    #[arg(long, default_value_t = 1)]
+    pub epochs: usize,
+    /// Preference pairs per optimizer step.
+    #[arg(long, default_value_t = 2)]
+    pub batch: usize,
+    /// Maximum sequence length per response.
+    #[arg(long, default_value_t = 512)]
+    pub max_seq_len: usize,
+    /// Peak AdamW learning rate.
+    #[arg(long, default_value_t = 1.0e-4)]
+    pub lr: f32,
+    /// Decoupled AdamW weight decay.
+    #[arg(long, default_value_t = 0.01)]
+    pub weight_decay: f32,
+    /// Optional cap on number of pairs.
+    #[arg(long)]
+    pub max_examples: Option<usize>,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+}
+
+/// Arguments for `tensa train grpo` (single-process zero-copy generative Causal LM GRPO/RLOO).
+#[derive(Debug, Args)]
+pub struct TrainGrpoArgs {
+    /// Local HF checkpoint directory or cached preset.
+    #[arg(long)]
+    pub model: String,
+    /// GRPO prompt/answer JSONL (`{"prompt": "...", "answer": "..."}`).
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Output directory for exported HuggingFace PEFT adapter.
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Optional directory for atomic full-state checkpoints.
+    #[arg(long)]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Optional path to a `save_state` checkpoint directory to resume from.
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
+    /// Advantage mode (`grpo`, `rloo`, or `dr_grpo`).
+    #[arg(long, default_value = "rloo")]
+    pub algo: String,
+    /// Sampled completions per prompt (`G >= 2`).
+    #[arg(long, default_value_t = 4)]
+    pub group_size: usize,
+    /// Maximum newly generated tokens per rollout.
+    #[arg(long, default_value_t = 64)]
+    pub max_new_tokens: usize,
+    /// Sampling temperature (`1.0` = unwarped policy).
+    #[arg(long, default_value_t = 1.0)]
+    pub temperature: f32,
+    /// Optional top-k truncation (`0` disables top-k).
+    #[arg(long, default_value_t = 0)]
+    pub top_k: usize,
+    /// Nucleus top-p cutoff (`1.0` disables top-p).
+    #[arg(long, default_value_t = 1.0)]
+    pub top_p: f32,
+    /// Schulman k3 KL penalty coefficient `beta_KL`.
+    #[arg(long, default_value_t = 0.04)]
+    pub kl_coef: f32,
+    /// PPO epochs per collected rollout batch.
+    #[arg(long, default_value_t = 1)]
+    pub ppo_epochs: usize,
+    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    #[arg(long, default_value = "q4")]
+    pub quant: String,
+    /// Quantization group size (`32`, `64`, or `128`).
+    #[arg(long, default_value_t = 64)]
+    pub group_size_quant: u32,
+    /// LoRA rank `r`.
+    #[arg(long, default_value_t = 16)]
+    pub rank: usize,
+    /// LoRA alpha (defaults to `2 * rank`).
+    #[arg(long)]
+    pub alpha: Option<f32>,
+    /// LoRA+ B-matrix learning rate multiplier.
+    #[arg(long, default_value_t = 1.0)]
+    pub lora_plus: f32,
+    /// Use 8-bit block-quantized AdamW.
+    #[arg(long)]
+    pub optim_8bit: bool,
+    /// Number of passes over `--data`.
+    #[arg(long, default_value_t = 1)]
+    pub epochs: usize,
+    /// Prompts per GRPO step.
+    #[arg(long, default_value_t = 2)]
+    pub batch: usize,
+    /// Maximum prompt length in tokens.
+    #[arg(long, default_value_t = 256)]
+    pub max_prompt_len: usize,
+    /// Peak AdamW learning rate.
+    #[arg(long, default_value_t = 5.0e-5)]
+    pub lr: f32,
+    /// Decoupled AdamW weight decay.
+    #[arg(long, default_value_t = 0.01)]
+    pub weight_decay: f32,
+    /// Optional cap on number of prompts.
+    #[arg(long)]
+    pub max_examples: Option<usize>,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
 }
 
 /// Entrypoint for `tensa train`.
-#[cfg(feature = "decide")]
 pub fn run_train(args: TrainArgs) -> Result<()> {
     match args.mode {
+        TrainMode::Sft(a) => run_train_sft(a),
+        TrainMode::Dpo(a) => run_train_dpo(a),
+        TrainMode::Grpo(a) => run_train_grpo(a),
+        #[cfg(feature = "decide")]
         TrainMode::Lora(a) => run_train_lora(a),
+        #[cfg(feature = "decide")]
         TrainMode::Head(a) => run_train_head(a),
+        #[cfg(feature = "decide")]
         TrainMode::Rl(a) => run_train_rl(a),
+        #[cfg(not(feature = "decide"))]
+        TrainMode::Lora(_) | TrainMode::Head(_) | TrainMode::Rl(_) => bail!(
+            "Strands Decider training modes require the `decide` Cargo feature (rebuild with \
+             `--features decide`)"
+        ),
     }
 }
 
+const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
+const MIB_F64: f64 = 1024.0 * 1024.0;
+
 #[cfg(feature = "decide")]
 const MAX_DATASET_BYTES: u64 = 128 * 1024 * 1024;
-#[cfg(feature = "decide")]
-const GIB_F64: f64 = 1024.0 * 1024.0 * 1024.0;
-#[cfg(feature = "decide")]
-const MIB_F64: f64 = 1024.0 * 1024.0;
 
 #[cfg(feature = "decide")]
 #[derive(Debug, Deserialize)]
@@ -515,7 +742,6 @@ fn prompt_digest(instruction: &str, labels: &[(String, Option<String>)]) -> Stri
     hasher.finalize().to_hex().to_string()
 }
 
-#[cfg(feature = "decide")]
 fn cosine_lr(step: usize, total_steps: usize, warmup_steps: usize, peak_lr: f32) -> f32 {
     let min_lr = peak_lr * 0.1;
     if step < warmup_steps {
@@ -1199,4 +1425,623 @@ mod tests {
         assert!(lr50 < peak && lr50 > peak * 0.1);
         assert!((lr100 - peak * 0.1).abs() < 1e-7);
     }
+
+    #[test]
+    fn test_should_parse_lm_quant_and_grpo_advantage_modes() {
+        assert_eq!(parse_lm_quant("bf16", 64).expect("bf16"), LmQuantMode::Bf16);
+        assert_eq!(
+            parse_lm_quant("q4", 64).expect("q4"),
+            LmQuantMode::Q4 { group_size: 64 }
+        );
+        assert_eq!(
+            parse_lm_quant("Q8", 128).expect("q8"),
+            LmQuantMode::Q8 { group_size: 128 }
+        );
+        assert!(parse_lm_quant("int2", 64).is_err());
+
+        assert_eq!(
+            parse_lm_advantage("grpo").expect("grpo"),
+            LmAdvantageMode::GrpoNormalized
+        );
+        assert_eq!(
+            parse_lm_advantage("rloo").expect("rloo"),
+            LmAdvantageMode::Rloo
+        );
+        assert_eq!(
+            parse_lm_advantage("dr_grpo").expect("dr_grpo"),
+            LmAdvantageMode::DrGrpoCentered
+        );
+        assert!(parse_lm_advantage("unknown").is_err());
+
+        assert!((score_grpo_completion("The answer is 42.", "42") - 1.0).abs() < 1e-6);
+        assert!((score_grpo_completion("wrong", "42") - 0.0).abs() < 1e-6);
+    }
+}
+
+// ===========================================================================
+// Stage A: General Dense Causal LM Training (`tensa train sft | dpo | grpo`)
+// ===========================================================================
+
+fn parse_lm_quant(raw: &str, group_size: u32) -> Result<LmQuantMode> {
+    if !matches!(group_size, 32 | 64 | 128) {
+        bail!("--group-size must be 32, 64, or 128, got {group_size}");
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bf16" => Ok(LmQuantMode::Bf16),
+        "q8" => Ok(LmQuantMode::Q8 { group_size }),
+        "q4" => Ok(LmQuantMode::Q4 { group_size }),
+        other => bail!("invalid --quant `{other}`: expected `bf16`, `q8`, or `q4`"),
+    }
+}
+
+fn parse_lm_advantage(raw: &str) -> Result<LmAdvantageMode> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "grpo" => Ok(LmAdvantageMode::GrpoNormalized),
+        "rloo" => Ok(LmAdvantageMode::Rloo),
+        "dr_grpo" | "drgrpo" => Ok(LmAdvantageMode::DrGrpoCentered),
+        other => bail!("invalid --algo `{other}`: expected `grpo`, `rloo`, or `dr_grpo`"),
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn resolve_causal_lm_dir(spec: &str) -> Result<PathBuf> {
+    let direct = PathBuf::from(spec);
+    if direct.is_dir() && direct.join("config.json").is_file() {
+        return Ok(direct);
+    }
+    let repo_id = match spec.trim().to_ascii_lowercase().as_str() {
+        "deepseek-r1-1.5b" | "r1-1.5b" => "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+        "qwen2.5-0.5b" => "Qwen/Qwen2.5-0.5B-Instruct",
+        "qwen3-0.6b" => "Qwen/Qwen3-0.6B",
+        "qwen3-1.7b" => "Qwen/Qwen3-1.7B",
+        "llama3-1b" => "meta-llama/Llama-3.2-1B-Instruct",
+        other if other.contains('/') => spec.trim(),
+        _ => bail!(
+            "model `{spec}` is neither a local checkpoint directory nor a known Causal LM preset \
+             (`deepseek-r1-1.5b`, `qwen2.5-0.5b`, `qwen3-0.6b`, `qwen3-1.7b`, or `owner/repo`)"
+        ),
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .context("HOME environment variable is unset")?;
+    let hub = std::env::var_os("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".cache/huggingface/hub"));
+    let snapshots = hub
+        .join(format!("models--{}", repo_id.replace('/', "--")))
+        .join("snapshots");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&snapshots)
+        .with_context(|| {
+            format!(
+                "cached snapshot not found under `{}`; pass `--model <LOCAL_DIR>` or download \
+                 `{repo_id}` into HF cache",
+                snapshots.display()
+            )
+        })?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir() && p.join("config.json").is_file() && p.join("tokenizer.json").is_file()
+        })
+        .collect();
+    dirs.sort();
+    dirs.pop().with_context(|| {
+        format!(
+            "no complete Causal LM snapshot in `{}` (need config.json + tokenizer.json)",
+            snapshots.display()
+        )
+    })
+}
+
+fn score_grpo_completion(decoded: &str, expected_answer: &str) -> f32 {
+    let ans = expected_answer.trim();
+    if ans.is_empty() {
+        return 0.0;
+    }
+    let text = decoded.trim();
+    if text.eq_ignore_ascii_case(ans) || text.contains(ans) {
+        1.0
+    } else if text
+        .to_ascii_lowercase()
+        .contains(&ans.to_ascii_lowercase())
+    {
+        0.75
+    } else {
+        0.0
+    }
+}
+
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+fn run_train_sft(args: TrainSftArgs) -> Result<()> {
+    if args.epochs == 0 || args.batch == 0 || args.micro_batch == 0 {
+        bail!("--epochs, --batch, and --micro-batch must be >= 1");
+    }
+    if !args.lr.is_finite() || args.lr <= 0.0 {
+        bail!("--lr must be finite and > 0");
+    }
+    let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
+    let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for SFT")?,
+    );
+    let mut out = io::stdout().lock();
+
+    let t_load = Instant::now();
+    let model = Arc::new(CausalLmModel::load_with_quant(
+        Arc::clone(&backend),
+        &model_dir,
+        quant_mode,
+    )?);
+    let cfg = model.config();
+    let eos = cfg.eos_token_ids.first().copied();
+
+    writeln!(
+        out,
+        "tensa train sft | device={} | family={:?} ({}L D={} V={}) | quant={quant_mode:?} | \
+         base={:.2} GiB (linear={:.2} GiB) | loaded in {:.2}s",
+        backend.device_name(),
+        cfg.family,
+        cfg.num_hidden_layers,
+        cfg.hidden_size,
+        cfg.vocab_size,
+        model.memory_bytes() as f64 / GIB_F64,
+        model.linear_memory_bytes() as f64 / GIB_F64,
+        t_load.elapsed().as_secs_f64(),
+    )?;
+
+    let mut train_ex = load_sft_jsonl(&args.data, model.tokenizer(), eos, args.max_seq_len)?;
+    if let Some(cap) = args.max_examples
+        && cap > 0
+        && cap < train_ex.len()
+    {
+        train_ex.truncate(cap);
+    }
+    let eval_ex = match &args.eval_data {
+        Some(p) => Some(load_sft_jsonl(p, model.tokenizer(), eos, args.max_seq_len)?),
+        None => None,
+    };
+
+    let alpha = args.alpha.unwrap_or((args.rank * 2) as f32);
+    let lora_cfg = CausalLoraConfig {
+        rank: args.rank,
+        alpha,
+        targets: LmLoraTarget::all(),
+        weight_decay: args.weight_decay,
+        lora_plus_b_lr_ratio: args.lora_plus,
+        optimizer_8bit: args.optim_8bit,
+        seed: args.seed,
+        ..CausalLoraConfig::default()
+    };
+    let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;
+    let mut start_epoch = 0_usize;
+    let mut start_cursor = 0_usize;
+    let mut rng = SplitMix64::new(args.seed);
+
+    if let Some(ref resume_dir) = args.resume {
+        let meta = trainer.load_state(resume_dir)?;
+        start_epoch = meta.epoch;
+        start_cursor = meta.data_cursor;
+        rng = SplitMix64::from_state(meta.rng_state);
+        writeln!(
+            out,
+            "  resumed atomic state from `{}` (step={} epoch={} cursor={})",
+            resume_dir.display(),
+            meta.step,
+            meta.epoch,
+            meta.data_cursor,
+        )?;
+    }
+
+    writeln!(
+        out,
+        "  examples={} | rank={} alpha={} | lora_plus={:.1}x | optim={} | trainable={:.2}M | \
+         trainer_mem={:.1} MiB (CCE=1.00 MiB)",
+        train_ex.len(),
+        args.rank,
+        alpha,
+        args.lora_plus,
+        if args.optim_8bit {
+            "AdamW-8bit"
+        } else {
+            "AdamW-FP32"
+        },
+        trainer.trainable_param_count() as f64 / 1e6,
+        trainer.trainer_memory_bytes() as f64 / MIB_F64,
+    )?;
+
+    if let Some(ref evals) = eval_ex {
+        let mut nll_sum = 0.0_f64;
+        let mut tok_sum = 0_usize;
+        for ex in evals {
+            let f = trainer.forward_logprobs(ex, true)?;
+            nll_sum += f.mean_nll * (f.supervised_tokens as f64);
+            tok_sum += f.supervised_tokens;
+        }
+        let mean_nll = nll_sum / (tok_sum.max(1) as f64);
+        writeln!(
+            out,
+            "  initial eval ({} ex, {tok_sum} tok): nll={mean_nll:.4} ppl={:.2}",
+            evals.len(),
+            mean_nll.exp(),
+        )?;
+    }
+
+    let steps_per_epoch = train_ex.len().div_ceil(args.batch);
+    let total_steps = steps_per_epoch * args.epochs;
+    let warmup_steps = (total_steps / 10).max(1);
+    let mut order: Vec<usize> = (0..train_ex.len()).collect();
+    let t_start = Instant::now();
+    let mut effective_mb = args.micro_batch.min(args.batch);
+
+    for epoch in start_epoch..args.epochs {
+        let mut ep_rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
+        ep_rng.shuffle(&mut order);
+        let t_ep = Instant::now();
+        let mut ep_nll_sum = 0.0_f64;
+        let mut ep_sup_toks = 0_usize;
+        let mut ep_total_toks = 0_usize;
+        let mut cursor = if epoch == start_epoch {
+            start_cursor.min(order.len())
+        } else {
+            0
+        };
+
+        while cursor < order.len() {
+            let end = (cursor + args.batch).min(order.len());
+            let slice = &order[cursor..end];
+            let batch_examples: Vec<&tensa_lm_train::CausalExample> =
+                slice.iter().filter_map(|&idx| train_ex.get(idx)).collect();
+            let total_sup: usize = batch_examples.iter().map(|e| e.supervised_tokens()).sum();
+            let inv_sup = 1.0_f32 / (total_sup.max(1) as f32);
+            let step_idx = usize::try_from(trainer.step()).unwrap_or(usize::MAX);
+            let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
+
+            let ((step_nll, step_sup, step_toks, opt), used_mb) =
+                run_with_oom_backoff(effective_mb.min(batch_examples.len()), |mb| {
+                    trainer.zero_grad()?;
+                    let mut nll_acc = 0.0_f64;
+                    let mut sup_acc = 0_usize;
+                    let mut tok_acc = 0_usize;
+                    for chunk in batch_examples.chunks(mb) {
+                        let stats = trainer.forward_backward_sft_batch(chunk, inv_sup)?;
+                        for (ex, st) in chunk.iter().zip(stats) {
+                            nll_acc += st.mean_nll * (st.supervised_tokens as f64);
+                            sup_acc += st.supervised_tokens;
+                            tok_acc += ex.seq_len();
+                        }
+                    }
+                    let opt = trainer.optim_step(lr)?;
+                    Ok((nll_acc, sup_acc, tok_acc, opt))
+                })?;
+
+            effective_mb = effective_mb.min(used_mb);
+            cursor = end;
+            ep_nll_sum += step_nll;
+            ep_sup_toks += step_sup;
+            ep_total_toks += step_toks;
+            let _ = rng.next_u64();
+
+            let cur_step = trainer.step();
+            if cur_step == 1 || cur_step.is_multiple_of(5) || cursor >= order.len() {
+                let elapsed = t_ep.elapsed().as_secs_f64().max(1e-6);
+                let mean_nll = ep_nll_sum / (ep_sup_toks.max(1) as f64);
+                writeln!(
+                    out,
+                    "  [epoch {}/{} step {cur_step}] lr={:.2e} nll={mean_nll:.4} ppl={:.2} \
+                     gnorm={:.3} | {:.0} tok/s | gpu={:.2} GiB",
+                    epoch + 1,
+                    args.epochs,
+                    opt.lr,
+                    mean_nll.exp(),
+                    opt.grad_norm,
+                    ep_total_toks as f64 / elapsed,
+                    backend.current_allocated_bytes() as f64 / GIB_F64,
+                )?;
+                out.flush()?;
+            }
+            if args.save_every > 0
+                && cur_step.is_multiple_of(args.save_every)
+                && let Some(ref ckpt_dir) = args.checkpoint_dir
+            {
+                let _ = trainer.save_state(ckpt_dir, epoch, cursor, rng.state())?;
+            }
+        }
+    }
+
+    if let Some(ref ckpt_dir) = args.checkpoint_dir {
+        let _ = trainer.save_state(ckpt_dir, args.epochs, 0, rng.state())?;
+        writeln!(out, "  saved atomic full state to `{}`", ckpt_dir.display())?;
+    }
+
+    if let Some(ref evals) = eval_ex {
+        let mut nll_sum = 0.0_f64;
+        let mut tok_sum = 0_usize;
+        for ex in evals {
+            let f = trainer.forward_logprobs(ex, true)?;
+            nll_sum += f.mean_nll * (f.supervised_tokens as f64);
+            tok_sum += f.supervised_tokens;
+        }
+        let mean_nll = nll_sum / (tok_sum.max(1) as f64);
+        writeln!(
+            out,
+            "  final eval ({} ex, {tok_sum} tok): nll={mean_nll:.4} ppl={:.2}",
+            evals.len(),
+            mean_nll.exp(),
+        )?;
+    }
+
+    let digest = blake3::hash(args.data.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    trainer.export_peft(&args.out, &digest)?;
+    writeln!(
+        out,
+        "\nExported Causal LM PEFT adapter to `{}` in {:.2}s total.",
+        args.out.display(),
+        t_start.elapsed().as_secs_f64(),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
+    if args.epochs == 0 || args.batch == 0 {
+        bail!("--epochs and --batch must be >= 1");
+    }
+    let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
+    let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for DPO")?,
+    );
+    let mut out = io::stdout().lock();
+
+    let model = Arc::new(CausalLmModel::load_with_quant(
+        Arc::clone(&backend),
+        &model_dir,
+        quant_mode,
+    )?);
+    let eos = model.config().eos_token_ids.first().copied();
+    let mut pairs = load_dpo_jsonl(&args.data, model.tokenizer(), eos, args.max_seq_len)?;
+    if let Some(cap) = args.max_examples
+        && cap > 0
+        && cap < pairs.len()
+    {
+        pairs.truncate(cap);
+    }
+
+    let alpha = args.alpha.unwrap_or((args.rank * 2) as f32);
+    let mut trainer = CausalLoraTrainer::new(
+        Arc::clone(&model),
+        CausalLoraConfig {
+            rank: args.rank,
+            alpha,
+            targets: LmLoraTarget::all(),
+            weight_decay: args.weight_decay,
+            lora_plus_b_lr_ratio: args.lora_plus,
+            optimizer_8bit: args.optim_8bit,
+            seed: args.seed,
+            ..CausalLoraConfig::default()
+        },
+    )?;
+    let mut start_epoch = 0_usize;
+    if let Some(ref resume_dir) = args.resume {
+        let meta = trainer.load_state(resume_dir)?;
+        start_epoch = meta.epoch;
+        writeln!(
+            out,
+            "  resumed DPO state from step={} epoch={}",
+            meta.step, meta.epoch
+        )?;
+    }
+
+    writeln!(
+        out,
+        "tensa train dpo | device={} | pairs={} | beta={:.3} | quant={quant_mode:?} | optim={}",
+        backend.device_name(),
+        pairs.len(),
+        args.beta,
+        if args.optim_8bit {
+            "AdamW-8bit"
+        } else {
+            "AdamW-FP32"
+        },
+    )?;
+
+    let total_steps = pairs.len().div_ceil(args.batch) * args.epochs;
+    let warmup_steps = (total_steps / 10).max(1);
+    let mut order: Vec<usize> = (0..pairs.len()).collect();
+    let t_start = Instant::now();
+
+    for epoch in start_epoch..args.epochs {
+        let mut rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
+        rng.shuffle(&mut order);
+        for chunk in order.chunks(args.batch) {
+            let batch_refs: Vec<_> = chunk.iter().filter_map(|&i| pairs.get(i)).collect();
+            let step_idx = usize::try_from(trainer.step()).unwrap_or(usize::MAX);
+            let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
+            let st = dpo_step_batch(&mut trainer, &batch_refs, args.beta, lr)?;
+            writeln!(
+                out,
+                "  [epoch {}/{} step {}] lr={:.2e} loss={:.4} margin={:+.3} reward_acc={:.1}% \
+                 gnorm={:.3}",
+                epoch + 1,
+                args.epochs,
+                st.optim.step,
+                st.optim.lr,
+                st.mean_loss,
+                st.mean_margin,
+                st.reward_accuracy * 100.0,
+                st.optim.grad_norm,
+            )?;
+            out.flush()?;
+        }
+    }
+
+    if let Some(ref ckpt_dir) = args.checkpoint_dir {
+        let _ = trainer.save_state(ckpt_dir, args.epochs, 0, args.seed)?;
+    }
+    let digest = blake3::hash(args.data.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    trainer.export_peft(&args.out, &digest)?;
+    writeln!(
+        out,
+        "\nExported DPO PEFT adapter to `{}` in {:.2}s total.",
+        args.out.display(),
+        t_start.elapsed().as_secs_f64(),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
+    if args.epochs == 0 || args.batch == 0 {
+        bail!("--epochs and --batch must be >= 1");
+    }
+    let quant_mode = parse_lm_quant(&args.quant, args.group_size_quant)?;
+    let adv_mode = parse_lm_advantage(&args.algo)?;
+    let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for GRPO")?,
+    );
+    let mut out = io::stdout().lock();
+
+    let model = Arc::new(CausalLmModel::load_with_quant(
+        Arc::clone(&backend),
+        &model_dir,
+        quant_mode,
+    )?);
+    let mut prompts = load_grpo_jsonl(&args.data, model.tokenizer(), args.max_prompt_len)?;
+    if let Some(cap) = args.max_examples
+        && cap > 0
+        && cap < prompts.len()
+    {
+        prompts.truncate(cap);
+    }
+
+    let alpha = args.alpha.unwrap_or((args.rank * 2) as f32);
+    let mut lora_tr = CausalLoraTrainer::new(
+        Arc::clone(&model),
+        CausalLoraConfig {
+            rank: args.rank,
+            alpha,
+            targets: LmLoraTarget::all(),
+            weight_decay: args.weight_decay,
+            lora_plus_b_lr_ratio: args.lora_plus,
+            optimizer_8bit: args.optim_8bit,
+            seed: args.seed,
+            ..CausalLoraConfig::default()
+        },
+    )?;
+    let mut start_epoch = 0_usize;
+    if let Some(ref resume_dir) = args.resume {
+        let meta = lora_tr.load_state(resume_dir)?;
+        start_epoch = meta.epoch;
+        writeln!(
+            out,
+            "  resumed GRPO state from step={} epoch={}",
+            meta.step, meta.epoch
+        )?;
+    }
+
+    let grpo_cfg = GenerativeGrpoConfig {
+        group_size: args.group_size,
+        kl_coef: args.kl_coef,
+        ppo_epochs: args.ppo_epochs,
+        advantage_mode: adv_mode,
+        sampling: SamplingParams {
+            max_new_tokens: args.max_new_tokens,
+            temperature: args.temperature,
+            top_k: args.top_k,
+            top_p: args.top_p,
+            stop_token_ids: model.config().eos_token_ids.clone(),
+        },
+        seed: args.seed,
+        ..GenerativeGrpoConfig::default()
+    };
+    let mut grpo = GenerativeGrpoTrainer::new(lora_tr, grpo_cfg)?;
+
+    writeln!(
+        out,
+        "tensa train grpo | device={} | prompts={} | algo={adv_mode:?} G={} max_new={} kl={:.3} | \
+         quant={quant_mode:?} | optim={}",
+        backend.device_name(),
+        prompts.len(),
+        args.group_size,
+        args.max_new_tokens,
+        args.kl_coef,
+        if args.optim_8bit {
+            "AdamW-8bit"
+        } else {
+            "AdamW-FP32"
+        },
+    )?;
+
+    let total_steps = prompts.len().div_ceil(args.batch) * args.epochs;
+    let warmup_steps = (total_steps / 10).max(1);
+    let mut order: Vec<usize> = (0..prompts.len()).collect();
+    let t_start = Instant::now();
+
+    for epoch in start_epoch..args.epochs {
+        let mut rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
+        rng.shuffle(&mut order);
+        for chunk in order.chunks(args.batch) {
+            let prompt_slices: Vec<&[u32]> = chunk
+                .iter()
+                .filter_map(|&i| prompts.get(i))
+                .map(|p| p.prompt_ids.as_slice())
+                .collect();
+            let answers: Vec<&str> = chunk
+                .iter()
+                .filter_map(|&i| prompts.get(i))
+                .map(|p| p.answer.as_str())
+                .collect();
+            let step_idx = usize::try_from(grpo.trainer().step()).unwrap_or(usize::MAX);
+            let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
+            let tok_ref = Arc::clone(&model);
+            let st = grpo.step_batch(&prompt_slices, lr, |pi, comp_ids| {
+                let decoded = tok_ref
+                    .tokenizer()
+                    .decode(comp_ids, true)
+                    .unwrap_or_default();
+                let ans = answers.get(pi).copied().unwrap_or("");
+                score_grpo_completion(&decoded, ans)
+            })?;
+            writeln!(
+                out,
+                "  [epoch {}/{} step {}] lr={:.2e} reward={:.3} len={:.1} loss={:.4} kl={:.4} \
+                 ent={:.2} clip={:.1}% drift={:.5} gnorm={:.3}",
+                epoch + 1,
+                args.epochs,
+                st.optim.step,
+                st.optim.lr,
+                st.mean_reward,
+                st.mean_completion_len,
+                st.mean_loss,
+                st.mean_kl,
+                st.mean_entropy,
+                st.clip_fraction * 100.0,
+                st.max_sample_train_diff,
+                st.optim.grad_norm,
+            )?;
+            out.flush()?;
+        }
+    }
+
+    if let Some(ref ckpt_dir) = args.checkpoint_dir {
+        let _ = grpo
+            .trainer()
+            .save_state(ckpt_dir, args.epochs, 0, args.seed)?;
+    }
+    let digest = blake3::hash(args.data.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    grpo.trainer().export_peft(&args.out, &digest)?;
+    writeln!(
+        out,
+        "\nExported generative GRPO PEFT adapter to `{}` in {:.2}s total.",
+        args.out.display(),
+        t_start.elapsed().as_secs_f64(),
+    )?;
+    Ok(())
 }

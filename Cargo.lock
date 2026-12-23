@@ -4911,6 +4911,7 @@ dependencies = [
  "strands-decider",
  "tensa",
  "tensa-core",
+ "tensa-lm-train",
  "tensa-runtime",
  "tensa-server",
  "tokio",
@@ -4952,6 +4953,25 @@ dependencies = [
  "cudarc",
  "tensa-conformance",
  "tensa-core",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-lm-train"
+version = "0.6.2"
+dependencies = [
+ "blake3",
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror",
+ "tokenizers 0.23.2",
  "tracing",
 ]
 

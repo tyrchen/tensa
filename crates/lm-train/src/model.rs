@@ -1,0 +1,935 @@
+//! Dense Causal LM model loader (`qwen2`, `qwen3`, `llama`, `mistral`) with BF16 / Q8 / Q4
+//! frozen base weights and zero-overhead offline PEFT adapter fusion (`clade:RES-233`, Stage A).
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use half::bf16;
+use safetensors::{Dtype as StDtype, SafeTensors};
+use serde::{Deserialize, Serialize};
+use tensa_core::{Backend, CommandList, DeviceBuffer, DeviceKind, QuantWeight};
+use tensa_ops::{SharedTrainOps, TrainBackend};
+use tokenizers::Tokenizer;
+
+use crate::{
+    config::CausalLmConfig,
+    error::{LmTrainError, Result},
+};
+
+/// Frozen base linear weight storage precision (`BF16`, `Q8`, or `Q4` QLoRA).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BaseQuantMode {
+    /// Native BF16 dense weights (supports in-place PEFT merge).
+    #[default]
+    Bf16,
+    /// MLX affine 8-bit quantized frozen weights (`~1.9x` linear VRAM compression).
+    Q8 {
+        /// Quantization group size (`32`, `64`, or `128`).
+        group_size: u32,
+    },
+    /// MLX affine 4-bit quantized frozen weights (`~3.6x` linear VRAM compression).
+    Q4 {
+        /// Quantization group size (`32`, `64`, or `128`).
+        group_size: u32,
+    },
+}
+
+/// One frozen linear projection weight stored either in dense BF16 or MLX affine Q4/Q8.
+pub enum LinearWeight<B: Backend> {
+    /// Dense row-major BF16 `[out_dim, in_dim]`.
+    Bf16(B::Buffer),
+    /// Fused zero-materialization MLX affine Q4/Q8 weight `[out_dim, in_dim]`.
+    Quant(QuantWeight<B>),
+}
+
+impl<B: Backend> std::fmt::Debug for LinearWeight<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Bf16(b) => write!(f, "LinearWeight::Bf16({} B)", b.len_bytes()),
+            Self::Quant(q) => write!(
+                f,
+                "LinearWeight::Quant({}b g={} {}x{})",
+                q.bits, q.group_size, q.out_dim, q.in_dim
+            ),
+        }
+    }
+}
+
+impl<B: Backend> LinearWeight<B> {
+    /// GPU bytes occupied by this weight.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        match self {
+            Self::Bf16(b) => b.len_bytes(),
+            Self::Quant(q) => q.memory_bytes(),
+        }
+    }
+
+    /// Returns the underlying BF16 buffer or an error when quantized.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError::Config`] if this weight is quantized.
+    pub fn as_bf16(&self, name: &str) -> Result<&B::Buffer> {
+        match self {
+            Self::Bf16(b) => Ok(b),
+            Self::Quant(_) => Err(LmTrainError::Config(format!(
+                "weight `{name}` is quantized; load with BaseQuantMode::Bf16 for in-place merge"
+            ))),
+        }
+    }
+
+    /// Encodes forward linear projection `out[m, out_dim] = x[m, in_dim] @ W^T (+ optional bias)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoding errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn forward<'a>(
+        &self,
+        ops: &SharedTrainOps<B>,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        bias: Option<B::View<'a>>,
+        dummy_bias: B::View<'a>,
+        out: B::View<'_>,
+        m: usize,
+        out_dim: usize,
+        in_dim: usize,
+        is_cuda: bool,
+    ) -> Result<()> {
+        match self {
+            Self::Bf16(w) => {
+                ops.bf16_gemm_nt(
+                    batch,
+                    x,
+                    w.view(),
+                    bias,
+                    dummy_bias,
+                    out,
+                    m,
+                    out_dim,
+                    in_dim,
+                    is_cuda,
+                )?;
+            }
+            Self::Quant(qw) => {
+                ops.qmm_nt_bf16(batch, x, qw.as_view(), B::reborrow(out), m, 1.0, 0.0)?;
+                if let Some(b) = bias {
+                    batch.barrier()?;
+                    ops.bias_add_rows_bf16(batch, out, b, m, out_dim)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Encodes backward input gradient `dx[m, in_dim] = beta * dx + dy[m, out_dim] @ W`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoding errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn backward_dx(
+        &self,
+        ops: &SharedTrainOps<B>,
+        batch: &mut B::Batch,
+        dy: B::View<'_>,
+        dx: B::View<'_>,
+        m: usize,
+        out_dim: usize,
+        in_dim: usize,
+        beta: f32,
+    ) -> Result<()> {
+        match self {
+            Self::Bf16(w) => {
+                ops.bf16_gemm_nn(
+                    batch,
+                    dy,
+                    w.view(),
+                    dx,
+                    m,
+                    out_dim,
+                    in_dim,
+                    1.0,
+                    beta,
+                    false,
+                )?;
+            }
+            Self::Quant(qw) => {
+                ops.qmm_nn_bf16(batch, dy, qw.as_view(), dx, m, 1.0, beta)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Weights for one dense transformer decoder layer (`qwen2` / `qwen3` / `llama` / `mistral`).
+pub struct CausalDecoderLayer<B: Backend> {
+    /// Pre-attention RMSNorm weight `[D]`.
+    pub input_layernorm: B::Buffer,
+    /// Query projection `[q_dim, D]`.
+    pub q_proj: LinearWeight<B>,
+    /// Optional query bias `[q_dim]` (Qwen2/2.5).
+    pub q_bias: Option<B::Buffer>,
+    /// Optional per-head Q RMSNorm `[head_dim]` (Qwen3).
+    pub q_norm: Option<B::Buffer>,
+    /// Key projection `[kv_dim, D]`.
+    pub k_proj: LinearWeight<B>,
+    /// Optional key bias `[kv_dim]` (Qwen2/2.5).
+    pub k_bias: Option<B::Buffer>,
+    /// Optional per-head K RMSNorm `[head_dim]` (Qwen3).
+    pub k_norm: Option<B::Buffer>,
+    /// Value projection `[kv_dim, D]`.
+    pub v_proj: LinearWeight<B>,
+    /// Optional value bias `[kv_dim]` (Qwen2/2.5).
+    pub v_bias: Option<B::Buffer>,
+    /// Attention output projection `[D, q_dim]`.
+    pub o_proj: LinearWeight<B>,
+    /// Pre-MLP RMSNorm weight `[D]`.
+    pub post_attention_layernorm: B::Buffer,
+    /// MLP gate projection `[inter, D]`.
+    pub gate_proj: LinearWeight<B>,
+    /// MLP up projection `[inter, D]`.
+    pub up_proj: LinearWeight<B>,
+    /// MLP down projection `[D, inter]`.
+    pub down_proj: LinearWeight<B>,
+}
+
+impl<B: Backend> std::fmt::Debug for CausalDecoderLayer<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CausalDecoderLayer")
+            .field("q_proj", &self.q_proj)
+            .field("has_qkv_bias", &self.q_bias.is_some())
+            .field("has_qk_norm", &self.q_norm.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> CausalDecoderLayer<B> {
+    /// Total GPU memory in bytes for this layer.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.input_layernorm.len_bytes()
+            + self.q_proj.memory_bytes()
+            + self.q_bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
+            + self.q_norm.as_ref().map_or(0, DeviceBuffer::len_bytes)
+            + self.k_proj.memory_bytes()
+            + self.k_bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
+            + self.k_norm.as_ref().map_or(0, DeviceBuffer::len_bytes)
+            + self.v_proj.memory_bytes()
+            + self.v_bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
+            + self.o_proj.memory_bytes()
+            + self.post_attention_layernorm.len_bytes()
+            + self.gate_proj.memory_bytes()
+            + self.up_proj.memory_bytes()
+            + self.down_proj.memory_bytes()
+    }
+
+    /// Linear projection weight memory in bytes for this layer.
+    #[must_use]
+    pub fn linear_memory_bytes(&self) -> usize {
+        self.q_proj.memory_bytes()
+            + self.k_proj.memory_bytes()
+            + self.v_proj.memory_bytes()
+            + self.o_proj.memory_bytes()
+            + self.gate_proj.memory_bytes()
+            + self.up_proj.memory_bytes()
+            + self.down_proj.memory_bytes()
+    }
+}
+
+/// GPU-resident frozen base dense Causal LM shared across training, reference scoring, and
+/// autoregressive rollout generation with zero weight duplication.
+pub struct CausalLmModel<B: Backend> {
+    /// Shared GPU backend context.
+    pub dev: Arc<B>,
+    /// Pre-compiled backend-neutral `tensa-ops` forward/backward/optimizer kernels.
+    pub ops: SharedTrainOps<B>,
+    /// Whether `dev` is NVIDIA CUDA (`true`) or Apple Metal (`false`).
+    pub is_cuda: bool,
+    /// Small 4-byte dummy buffer passed as bias when a linear projection has no bias.
+    pub dummy_bias: B::Buffer,
+    /// Validated HuggingFace model architecture configuration.
+    pub config: CausalLmConfig,
+    /// Loaded HuggingFace tokenizer (`tokenizer.json`).
+    pub tokenizer: Tokenizer,
+    /// Token embedding table `[vocab_size, hidden_size]` in BF16.
+    pub embed_tokens: B::Buffer,
+    /// Decoder layers `0..num_hidden_layers`.
+    pub layers: Vec<CausalDecoderLayer<B>>,
+    /// Final RMSNorm weight `[hidden_size]` in BF16.
+    pub final_norm: B::Buffer,
+    /// Untied `lm_head.weight` `[vocab_size, hidden_size]` in BF16 (`None` when tied to
+    /// `embed_tokens`).
+    pub lm_head: Option<B::Buffer>,
+}
+
+impl<B: Backend> std::fmt::Debug for CausalLmModel<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CausalLmModel")
+            .field("family", &self.config.family)
+            .field("layers", &self.layers.len())
+            .field("hidden_size", &self.config.hidden_size)
+            .field("vocab_size", &self.config.vocab_size)
+            .field("memory_bytes", &self.memory_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> CausalLmModel<B> {
+    /// Returns the LM-head BF16 weight buffer (`lm_head` or tied `embed_tokens`).
+    #[must_use]
+    pub fn lm_head_weight(&self) -> &B::Buffer {
+        self.lm_head.as_ref().unwrap_or(&self.embed_tokens)
+    }
+
+    /// Model architecture configuration.
+    #[must_use]
+    pub const fn config(&self) -> &CausalLmConfig {
+        &self.config
+    }
+
+    /// Tokenizer associated with this checkpoint.
+    #[must_use]
+    pub const fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    /// Total GPU weight memory in bytes.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        let layer_bytes: usize = self
+            .layers
+            .iter()
+            .map(CausalDecoderLayer::memory_bytes)
+            .sum();
+        self.embed_tokens.len_bytes()
+            + layer_bytes
+            + self.final_norm.len_bytes()
+            + self.lm_head.as_ref().map_or(0, DeviceBuffer::len_bytes)
+    }
+
+    /// GPU memory occupied by transformer linear projection weights (`q/k/v/o/gate_up/down`).
+    #[must_use]
+    pub fn linear_memory_bytes(&self) -> usize {
+        self.layers
+            .iter()
+            .map(CausalDecoderLayer::linear_memory_bytes)
+            .sum()
+    }
+}
+
+/// Multi-shard safetensors reader supporting both single `model.safetensors` and HuggingFace
+/// `model.safetensors.index.json` checkpoints.
+struct ShardedSafeTensors {
+    shard_bytes: Vec<Vec<u8>>,
+    weight_map: HashMap<String, usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfSafetensorsIndex {
+    weight_map: HashMap<String, String>,
+}
+
+impl ShardedSafeTensors {
+    #[allow(clippy::disallowed_methods)]
+    fn open(model_dir: &Path) -> Result<Self> {
+        let single = model_dir.join("model.safetensors");
+        if single.is_file() {
+            let bytes = std::fs::read(&single)?;
+            let st = SafeTensors::deserialize(&bytes).map_err(|e| LmTrainError::Weight {
+                name: "model.safetensors".to_owned(),
+                reason: e.to_string(),
+            })?;
+            let mut weight_map = HashMap::new();
+            for name in st.names() {
+                weight_map.insert((*name).to_owned(), 0);
+            }
+            return Ok(Self {
+                shard_bytes: vec![bytes],
+                weight_map,
+            });
+        }
+        let idx_path = model_dir.join("model.safetensors.index.json");
+        if !idx_path.is_file() {
+            return Err(LmTrainError::Weight {
+                name: model_dir.display().to_string(),
+                reason: "neither `model.safetensors` nor `model.safetensors.index.json` found"
+                    .to_owned(),
+            });
+        }
+        let idx_text = std::fs::read_to_string(&idx_path)?;
+        let idx: HfSafetensorsIndex = serde_json::from_str(&idx_text)?;
+        let mut shard_id_by_file: BTreeMap<String, usize> = BTreeMap::new();
+        let mut shard_paths: Vec<PathBuf> = Vec::new();
+        let mut weight_map = HashMap::with_capacity(idx.weight_map.len());
+        for (tensor_name, filename) in idx.weight_map {
+            let sid = if let Some(&existing) = shard_id_by_file.get(&filename) {
+                existing
+            } else {
+                let next = shard_paths.len();
+                shard_id_by_file.insert(filename.clone(), next);
+                shard_paths.push(model_dir.join(&filename));
+                next
+            };
+            weight_map.insert(tensor_name, sid);
+        }
+        let mut shard_bytes = Vec::with_capacity(shard_paths.len());
+        for p in &shard_paths {
+            shard_bytes.push(std::fs::read(p)?);
+        }
+        Ok(Self {
+            shard_bytes,
+            weight_map,
+        })
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        self.weight_map.contains_key(name)
+    }
+
+    fn load_bf16_bytes(&self, name: &str, expected_shape: &[usize]) -> Result<Vec<u8>> {
+        let Some(&sid) = self.weight_map.get(name) else {
+            return Err(LmTrainError::Weight {
+                name: name.to_owned(),
+                reason: "tensor missing from checkpoint".to_owned(),
+            });
+        };
+        let bytes = self
+            .shard_bytes
+            .get(sid)
+            .ok_or_else(|| LmTrainError::Weight {
+                name: name.to_owned(),
+                reason: format!("invalid shard index {sid}"),
+            })?;
+        let st = SafeTensors::deserialize(bytes).map_err(|e| LmTrainError::Weight {
+            name: name.to_owned(),
+            reason: e.to_string(),
+        })?;
+        decode_bf16_bytes(&st, name, expected_shape)
+    }
+}
+
+pub(crate) fn decode_bf16_bytes(
+    st: &SafeTensors<'_>,
+    name: &str,
+    expected_shape: &[usize],
+) -> Result<Vec<u8>> {
+    let view = st.tensor(name).map_err(|e| LmTrainError::Weight {
+        name: name.to_owned(),
+        reason: e.to_string(),
+    })?;
+    if view.shape() != expected_shape {
+        return Err(LmTrainError::Weight {
+            name: name.to_owned(),
+            reason: format!("expected shape {expected_shape:?}, got {:?}", view.shape()),
+        });
+    }
+    match view.dtype() {
+        StDtype::BF16 => Ok(view.data().to_vec()),
+        StDtype::F16 => {
+            let mut out = Vec::with_capacity(view.data().len());
+            for &b in view.data().as_chunks::<2>().0 {
+                let v = half::f16::from_le_bytes(b).to_f32();
+                out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        StDtype::F32 => {
+            let mut out = Vec::with_capacity(view.data().len() / 2);
+            for &b in view.data().as_chunks::<4>().0 {
+                let v = f32::from_le_bytes(b);
+                out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+            Ok(out)
+        }
+        other => Err(LmTrainError::Weight {
+            name: name.to_owned(),
+            reason: format!("unsupported tensor dtype {other:?}"),
+        }),
+    }
+}
+
+fn upload_bf16_bytes<B: Backend>(dev: &B, bytes: &[u8]) -> Result<B::Buffer> {
+    let vals: Vec<bf16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| bf16::from_le_bytes(b))
+        .collect();
+    Ok(dev.device_buffer_from_slice(&vals)?)
+}
+
+fn upload_linear<B: Backend>(
+    dev: &B,
+    bf16_bytes: &[u8],
+    out_dim: usize,
+    in_dim: usize,
+    quant_mode: BaseQuantMode,
+) -> Result<LinearWeight<B>> {
+    match quant_mode {
+        BaseQuantMode::Bf16 => Ok(LinearWeight::Bf16(upload_bf16_bytes(dev, bf16_bytes)?)),
+        BaseQuantMode::Q8 { group_size } | BaseQuantMode::Q4 { group_size } => {
+            let bits = if matches!(quant_mode, BaseQuantMode::Q4 { .. }) {
+                4
+            } else {
+                8
+            };
+            if in_dim.is_multiple_of(group_size as usize) {
+                Ok(LinearWeight::Quant(QuantWeight::from_bf16_bytes(
+                    dev, bf16_bytes, out_dim, in_dim, bits, group_size,
+                )?))
+            } else {
+                Ok(LinearWeight::Bf16(upload_bf16_bytes(dev, bf16_bytes)?))
+            }
+        }
+    }
+}
+
+impl<B: TrainBackend> CausalLmModel<B> {
+    /// Loads a HuggingFace dense Causal LM checkpoint (`qwen2` / `qwen3` / `llama` / `mistral`)
+    /// from `model_dir` in BF16 or fused Q4/Q8 QLoRA precision.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError`] on missing/invalid config, tokenizer, or safetensors weights.
+    pub fn load_with_quant(
+        dev: Arc<B>,
+        model_dir: &Path,
+        quant_mode: BaseQuantMode,
+    ) -> Result<Self> {
+        let config = CausalLmConfig::from_file(&model_dir.join("config.json"))?;
+        let tok_path = model_dir.join("tokenizer.json");
+        let tokenizer =
+            Tokenizer::from_file(&tok_path).map_err(|e| LmTrainError::Tokenizer(e.to_string()))?;
+        let ops = dev.load_train_ops()?;
+        let is_cuda = dev.caps().kind == DeviceKind::Cuda;
+        let dummy_bias = dev.device_buffer_from_slice(&[bf16::ZERO; 4])?;
+
+        let st = ShardedSafeTensors::open(model_dir)?;
+        let d = config.hidden_size;
+        let q_dim = config.q_dim();
+        let kv_dim = config.kv_dim();
+        let hd = config.head_dim;
+        let inter = config.intermediate_size;
+        let vocab = config.vocab_size;
+
+        let embed_bytes = st.load_bf16_bytes("model.embed_tokens.weight", &[vocab, d])?;
+        let embed_tokens = upload_bf16_bytes(dev.as_ref(), &embed_bytes)?;
+        let norm_bytes = st.load_bf16_bytes("model.norm.weight", &[d])?;
+        let final_norm = upload_bf16_bytes(dev.as_ref(), &norm_bytes)?;
+
+        let lm_head = if !config.tie_word_embeddings && st.contains("lm_head.weight") {
+            let lh_bytes = st.load_bf16_bytes("lm_head.weight", &[vocab, d])?;
+            Some(upload_bf16_bytes(dev.as_ref(), &lh_bytes)?)
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for l in 0..config.num_hidden_layers {
+            let p = format!("model.layers.{l}");
+            let input_layernorm = upload_bf16_bytes(
+                dev.as_ref(),
+                &st.load_bf16_bytes(&format!("{p}.input_layernorm.weight"), &[d])?,
+            )?;
+            let q_proj = upload_linear(
+                dev.as_ref(),
+                &st.load_bf16_bytes(&format!("{p}.self_attn.q_proj.weight"), &[q_dim, d])?,
+                q_dim,
+                d,
+                quant_mode,
+            )?;
+            let k_proj = upload_linear(
+                dev.as_ref(),
+                &st.load_bf16_bytes(&format!("{p}.self_attn.k_proj.weight"), &[kv_dim, d])?,
+                kv_dim,
+                d,
+                quant_mode,
+            )?;
+            let v_proj = upload_linear(
+                dev.as_ref(),
+                &st.load_bf16_bytes(&format!("{p}.self_attn.v_proj.weight"), &[kv_dim, d])?,
+                kv_dim,
+                d,
+                quant_mode,
+            )?;
+            let o_proj = upload_linear(
+                dev.as_ref(),
+                &st.load_bf16_bytes(&format!("{p}.self_attn.o_proj.weight"), &[d, q_dim])?,
+                d,
+                q_dim,
+                quant_mode,
+            )?;
+
+            let q_bias_name = format!("{p}.self_attn.q_proj.bias");
+            let q_bias = if st.contains(&q_bias_name) {
+                Some(upload_bf16_bytes(
+                    dev.as_ref(),
+                    &st.load_bf16_bytes(&q_bias_name, &[q_dim])?,
+                )?)
+            } else {
+                None
+            };
+            let k_bias_name = format!("{p}.self_attn.k_proj.bias");
+            let k_bias = if st.contains(&k_bias_name) {
+                Some(upload_bf16_bytes(
+                    dev.as_ref(),
+                    &st.load_bf16_bytes(&k_bias_name, &[kv_dim])?,
+                )?)
+            } else {
+                None
+            };
+            let v_bias_name = format!("{p}.self_attn.v_proj.bias");
+            let v_bias = if st.contains(&v_bias_name) {
+                Some(upload_bf16_bytes(
+                    dev.as_ref(),
+                    &st.load_bf16_bytes(&v_bias_name, &[kv_dim])?,
+                )?)
+            } else {
+                None
+            };
+
+            let q_norm_name = format!("{p}.self_attn.q_norm.weight");
+            let q_norm = if st.contains(&q_norm_name) {
+                Some(upload_bf16_bytes(
+                    dev.as_ref(),
+                    &st.load_bf16_bytes(&q_norm_name, &[hd])?,
+                )?)
+            } else {
+                None
+            };
+            let k_norm_name = format!("{p}.self_attn.k_norm.weight");
+            let k_norm = if st.contains(&k_norm_name) {
+                Some(upload_bf16_bytes(
+                    dev.as_ref(),
+                    &st.load_bf16_bytes(&k_norm_name, &[hd])?,
+                )?)
+            } else {
+                None
+            };
+
+            let post_attention_layernorm = upload_bf16_bytes(
+                dev.as_ref(),
+                &st.load_bf16_bytes(&format!("{p}.post_attention_layernorm.weight"), &[d])?,
+            )?;
+            let gate_proj = upload_linear(
+                dev.as_ref(),
+                &st.load_bf16_bytes(&format!("{p}.mlp.gate_proj.weight"), &[inter, d])?,
+                inter,
+                d,
+                quant_mode,
+            )?;
+            let up_proj = upload_linear(
+                dev.as_ref(),
+                &st.load_bf16_bytes(&format!("{p}.mlp.up_proj.weight"), &[inter, d])?,
+                inter,
+                d,
+                quant_mode,
+            )?;
+            let down_proj = upload_linear(
+                dev.as_ref(),
+                &st.load_bf16_bytes(&format!("{p}.mlp.down_proj.weight"), &[d, inter])?,
+                d,
+                inter,
+                quant_mode,
+            )?;
+
+            layers.push(CausalDecoderLayer {
+                input_layernorm,
+                q_proj,
+                q_bias,
+                q_norm,
+                k_proj,
+                k_bias,
+                k_norm,
+                v_proj,
+                v_bias,
+                o_proj,
+                post_attention_layernorm,
+                gate_proj,
+                up_proj,
+                down_proj,
+            });
+        }
+
+        Ok(Self {
+            dev,
+            ops,
+            is_cuda,
+            dummy_bias,
+            config,
+            tokenizer,
+            embed_tokens,
+            layers,
+            final_norm,
+            lm_head,
+        })
+    }
+
+    /// Loads a BF16 dense Causal LM checkpoint from `model_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates model loading errors.
+    pub fn load(dev: Arc<B>, model_dir: &Path) -> Result<Self> {
+        Self::load_with_quant(dev, model_dir, BaseQuantMode::Bf16)
+    }
+
+    /// Fuses a standard HuggingFace PEFT LoRA adapter (`adapter_config.json` +
+    /// `adapter_model.safetensors`, optional BLAKE3 check via `manifest.json`) in-place into this
+    /// BF16 base model in ONE GPU command batch (0% inference overhead).
+    ///
+    /// Returns the number of fused `(lora_A, lora_B)` projection pairs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError`] on invalid adapter files, checksum mismatch, shape mismatch, or
+    /// quantized base weights.
+    #[allow(clippy::disallowed_methods, clippy::too_many_lines)]
+    pub fn apply_peft_adapter(&self, adapter_dir: &Path) -> Result<usize> {
+        let cfg_text = std::fs::read_to_string(adapter_dir.join("adapter_config.json"))?;
+        let cfg_val: serde_json::Value = serde_json::from_str(&cfg_text)?;
+        let rank_u64 = cfg_val
+            .get("r")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| {
+                LmTrainError::Config("adapter_config.json missing positive integer `r`".to_owned())
+            })?;
+        let rank = usize::try_from(rank_u64).map_err(|_| {
+            LmTrainError::Config(format!("adapter_config.json rank overflow: {rank_u64}"))
+        })?;
+        if rank == 0 || rank > 4096 {
+            return Err(LmTrainError::Config(format!(
+                "adapter_config.json rank must be in 1..=4096, got {rank}"
+            )));
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let alpha = cfg_val
+            .get("lora_alpha")
+            .and_then(serde_json::Value::as_f64)
+            .map(|v| v as f32)
+            .ok_or_else(|| {
+                LmTrainError::Config("adapter_config.json missing numeric `lora_alpha`".to_owned())
+            })?;
+        if !alpha.is_finite() || alpha <= 0.0 {
+            return Err(LmTrainError::Config(format!(
+                "adapter_config.json `lora_alpha` must be finite and > 0, got {alpha}"
+            )));
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let scale = alpha / (rank as f32);
+
+        let st_bytes = std::fs::read(adapter_dir.join("adapter_model.safetensors"))?;
+        let manifest_path = adapter_dir.join("manifest.json");
+        if manifest_path.is_file() {
+            let m_text = std::fs::read_to_string(&manifest_path)?;
+            let m_val: serde_json::Value = serde_json::from_str(&m_text)?;
+            if let Some(expected) = m_val.get("adapter_blake3").and_then(|v| v.as_str()) {
+                let actual = blake3::hash(&st_bytes).to_hex().to_string();
+                if actual != expected {
+                    return Err(LmTrainError::Weight {
+                        name: "adapter_model.safetensors".to_owned(),
+                        reason: format!(
+                            "BLAKE3 checksum mismatch: expected {expected}, got {actual}"
+                        ),
+                    });
+                }
+            }
+        }
+        let st = SafeTensors::deserialize(&st_bytes).map_err(|e| LmTrainError::Weight {
+            name: "adapter_model.safetensors".to_owned(),
+            reason: e.to_string(),
+        })?;
+
+        struct MergeItem<'a, B: Backend> {
+            dst: &'a B::Buffer,
+            byte_offset: usize,
+            byte_len: usize,
+            out_dim: usize,
+            in_dim: usize,
+            a_buf: B::Buffer,
+            b_buf: B::Buffer,
+        }
+
+        fn find_pair(st: &SafeTensors<'_>, layer: usize, sub: &str) -> Option<(String, String)> {
+            let prefixes = [
+                format!("base_model.model.model.layers.{layer}.{sub}"),
+                format!("model.layers.{layer}.{sub}"),
+                format!("layers.{layer}.{sub}"),
+            ];
+            for p in prefixes {
+                let a = format!("{p}.lora_A.weight");
+                let b = format!("{p}.lora_B.weight");
+                if st.tensor(&a).is_ok() && st.tensor(&b).is_ok() {
+                    return Some((a, b));
+                }
+            }
+            None
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn enqueue<'a, B: Backend>(
+            items: &mut Vec<MergeItem<'a, B>>,
+            dev: &B,
+            st: &SafeTensors<'_>,
+            rank: usize,
+            dst: &'a B::Buffer,
+            byte_offset: usize,
+            layer: usize,
+            sub: &str,
+            out_dim: usize,
+            in_dim: usize,
+        ) -> Result<()> {
+            if let Some((a_name, b_name)) = find_pair(st, layer, sub) {
+                let a_bytes = decode_bf16_bytes(st, &a_name, &[rank, in_dim])?;
+                let b_bytes = decode_bf16_bytes(st, &b_name, &[out_dim, rank])?;
+                items.push(MergeItem {
+                    dst,
+                    byte_offset,
+                    byte_len: out_dim * in_dim * 2,
+                    out_dim,
+                    in_dim,
+                    a_buf: upload_bf16_bytes(dev, &a_bytes)?,
+                    b_buf: upload_bf16_bytes(dev, &b_bytes)?,
+                });
+            }
+            Ok(())
+        }
+
+        let dev = self.dev.as_ref();
+        let d = self.config.hidden_size;
+        let q_dim = self.config.q_dim();
+        let kv_dim = self.config.kv_dim();
+        let inter = self.config.intermediate_size;
+        let mut items: Vec<MergeItem<'_, B>> = Vec::new();
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            if find_pair(&st, l, "self_attn.q_proj").is_some() {
+                let w = layer.q_proj.as_bf16(&format!("layers.{l}.q_proj"))?;
+                enqueue(
+                    &mut items,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    0,
+                    l,
+                    "self_attn.q_proj",
+                    q_dim,
+                    d,
+                )?;
+            }
+            if find_pair(&st, l, "self_attn.k_proj").is_some() {
+                let w = layer.k_proj.as_bf16(&format!("layers.{l}.k_proj"))?;
+                enqueue(
+                    &mut items,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    0,
+                    l,
+                    "self_attn.k_proj",
+                    kv_dim,
+                    d,
+                )?;
+            }
+            if find_pair(&st, l, "self_attn.v_proj").is_some() {
+                let w = layer.v_proj.as_bf16(&format!("layers.{l}.v_proj"))?;
+                enqueue(
+                    &mut items,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    0,
+                    l,
+                    "self_attn.v_proj",
+                    kv_dim,
+                    d,
+                )?;
+            }
+            if find_pair(&st, l, "self_attn.o_proj").is_some() {
+                let w = layer.o_proj.as_bf16(&format!("layers.{l}.o_proj"))?;
+                enqueue(
+                    &mut items,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    0,
+                    l,
+                    "self_attn.o_proj",
+                    d,
+                    q_dim,
+                )?;
+            }
+            if find_pair(&st, l, "mlp.gate_proj").is_some() {
+                let w = layer.gate_proj.as_bf16(&format!("layers.{l}.gate_proj"))?;
+                enqueue(
+                    &mut items,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    0,
+                    l,
+                    "mlp.gate_proj",
+                    inter,
+                    d,
+                )?;
+            }
+            if find_pair(&st, l, "mlp.up_proj").is_some() {
+                let w = layer.up_proj.as_bf16(&format!("layers.{l}.up_proj"))?;
+                enqueue(&mut items, dev, &st, rank, w, 0, l, "mlp.up_proj", inter, d)?;
+            }
+            if find_pair(&st, l, "mlp.down_proj").is_some() {
+                let w = layer.down_proj.as_bf16(&format!("layers.{l}.down_proj"))?;
+                enqueue(
+                    &mut items,
+                    dev,
+                    &st,
+                    rank,
+                    w,
+                    0,
+                    l,
+                    "mlp.down_proj",
+                    d,
+                    inter,
+                )?;
+            }
+        }
+
+        if items.is_empty() {
+            return Err(LmTrainError::Weight {
+                name: "adapter_model.safetensors".to_owned(),
+                reason: "no matching LoRA tensors found for this Causal LM".to_owned(),
+            });
+        }
+
+        let mut batch = dev.begin_batch()?;
+        for item in &items {
+            let dst_view = item.dst.slice(item.byte_offset, item.byte_len)?;
+            self.ops.bf16_gemm_nn(
+                &mut batch,
+                item.b_buf.view(),
+                item.a_buf.view(),
+                dst_view,
+                item.out_dim,
+                rank,
+                item.in_dim,
+                scale,
+                1.0,
+                false,
+            )?;
+        }
+        batch.commit_and_wait()?;
+        Ok(items.len())
+    }
+}

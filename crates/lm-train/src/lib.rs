@@ -1,0 +1,44 @@
+//! Zero-PyTorch native GPU dense Causal LM training engine (`tensa-lm-train`, `clade:RES-233`,
+//! Stage A).
+//!
+//! Supports HuggingFace dense decoder architectures (`qwen2`, `qwen3`, `llama`, `mistral`) across
+//! Apple Metal (2.4 / 3.1 / 4.0 NAX) and NVIDIA CUDA (`sm_75 / 80 / 89 / 90`):
+//! - Full-sequence Causal SFT with assistant-only loss masking and `1.00 MiB` Apple Cut
+//!   Cross-Entropy (`chunked_ce_bwd_bf16`) for 151k/262k vocabularies
+//! - Zero-materialization `Q4` / `Q8` QLoRA, `LoRA+`, and `8-bit` block-quantized AdamW
+//! - Single-process zero-copy KV-cached autoregressive rollout generation with exact per-token
+//!   `sampling_logprob`, Shannon `entropy`, and `kl_sample_train` numerical hygiene
+//! - Generative `GRPO` / `RLOO` / `Dr. GRPO` and `DPO` post-training
+//! - In-memory adapter snapshots (`snapshot` / `restore_snapshot`), atomic full-state checkpoints
+//!   (`save_state` / `load_state`), and GPU OOM automatic `micro_batch` backoff
+#![forbid(unsafe_code)]
+
+pub mod checkpoint;
+pub mod config;
+pub mod data;
+pub mod error;
+pub mod lora;
+pub mod model;
+pub mod rl;
+pub mod sampler;
+
+pub use checkpoint::{TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir};
+pub use config::{CausalLmConfig, CausalLmFamily};
+pub use data::{
+    CausalExample, ChatMessage, DpoExample, GrpoPromptExample, load_dpo_jsonl, load_grpo_jsonl,
+    load_sft_jsonl, tokenize_chat_messages,
+};
+pub use error::{LmTrainError, Result};
+pub use lora::{
+    CausalForwardOutput, CausalLoraConfig, CausalLoraTrainer, CausalStepStats, LoraAdapterSnapshot,
+    LoraTarget, OptimStepStats, SplitMix64,
+};
+pub use model::{BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight};
+pub use rl::{
+    AdvantageMode, DpoBatchStats, DpoPairGrad, GenerativeGrpoConfig, GenerativeGrpoStats,
+    GenerativeGrpoTrainer, GrpoSeqGrad, compute_advantages, compute_dpo_token_coeffs,
+    compute_grpo_token_coeffs, dpo_step_batch,
+};
+pub use sampler::{
+    CausalSampler, GeneratedRollout, SampledToken, SamplingParams, sample_from_logits_f64,
+};
