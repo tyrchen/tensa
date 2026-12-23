@@ -6,16 +6,20 @@
 //! QKV/PLE/SDPA/Vision kernels live in `gemma4_decider.{metal,cu}`.
 
 use tensa_core::{
-    Backend, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, Result as CoreResult,
+    Backend, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, QuantView, Result as CoreResult,
 };
 use tensa_ops::SharedTrainOps;
 
-use crate::params::{
-    ClampParams, ColSliceParams, ElemParams, EmbedGatherParams, GatherRowsParams, GegluSplitParams,
-    PleCombineParams, PrefixBidirSdpaParams, QkvNormRopeSplitParams, ResidualAddRmsNormParams,
-    RmsNormClampedParams, RmsNormParams, RopeParamsGpu, ScatterRowsParams, ScatterSingleRowParams,
-    SharedPrefixSdpaParams, VisionGegluSplitParams, VisionPoolParams, VisionPosAddParams,
-    VisionQkvSplitParams, VisionRope2dParams, VisionSdpaParams,
+use crate::{
+    model::LinearWeight,
+    params::{
+        ClampParams, ColSliceParams, ElemParams, EmbedGatherParams, GatherRowsParams,
+        GegluSplitParams, PleCombineParams, PrefixBidirSdpaParams, QkvNormRopeSplitParams,
+        ResidualAddRmsNormParams, RmsNormClampedParams, RmsNormParams, RopeParamsGpu,
+        ScatterRowsParams, ScatterSingleRowParams, SharedPrefixSdpaParams, VisionGegluSplitParams,
+        VisionPoolParams, VisionPosAddParams, VisionQkvSplitParams, VisionRope2dParams,
+        VisionSdpaParams,
+    },
 };
 
 /// Backend extension loading both the Gemma 4 Decider kernel library and shared `tensa-ops`
@@ -427,6 +431,57 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         batch.set_bytes(6, &n)?;
         batch.set_bytes(7, &has_bias)?;
         batch.dispatch_threadgroups(grid, (128, 1, 1))
+    }
+
+    /// Encodes forward linear projection `out[m, n] = x[m, k] @ W[n, k]^T` for either a BF16
+    /// buffer or a zero-materialization affine `Q4`/`Q8` quantized weight (`clade:RES-233`, P1).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_weight_fwd(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: &LinearWeight<B>,
+        out: B::View<'_>,
+        m: u32,
+        n: u32,
+        k: u32,
+    ) -> CoreResult<()> {
+        match w {
+            LinearWeight::Bf16(buf) => self.linear_bf16(batch, x, buf.view(), out, m, n, k),
+            LinearWeight::Quant(qw) => {
+                self.train_ops
+                    .qmm_nt_bf16(batch, x, qw.as_view(), out, m as usize, 1.0, 0.0)
+            }
+        }
+    }
+
+    /// Encodes backward input-gradient projection `dx[m, k] = beta * dx + alpha * dy[m, n] @
+    /// W[n, k]` for either a BF16 buffer or a zero-materialization affine `Q4`/`Q8` weight
+    /// (`clade:RES-233`, P1 QLoRA).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_weight_bwd(
+        &self,
+        batch: &mut B::Batch,
+        dy: B::View<'_>,
+        w: &LinearWeight<B>,
+        dx: B::View<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> CoreResult<()> {
+        match w {
+            LinearWeight::Bf16(buf) => {
+                self.train_ops
+                    .bf16_gemm_nn(batch, dy, buf.view(), dx, m, n, k, alpha, beta, false)
+            }
+            LinearWeight::Quant(qw) => {
+                let qv: QuantView<'_, B> = qw.as_view();
+                self.train_ops
+                    .qmm_nn_bf16(batch, dy, qv, dx, m, alpha, beta)
+            }
+        }
     }
 
     /// Encodes Gemma 4 RMSNorm (weighted when `w` is `Some`, parameter-free `v_norm` when `None`).

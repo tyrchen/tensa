@@ -1166,7 +1166,9 @@ mod gpu_tests {
                 load_lora_ab_from_map, open_test_backend, read_all_lora_grads, rel_l2,
             },
         },
-        model::{AttnProj, DeciderLayer, LayerPleWeights, PleWeights, StrandsDeciderModel},
+        model::{
+            AttnProj, DeciderLayer, LayerPleWeights, LinearWeight, PleWeights, StrandsDeciderModel,
+        },
     };
 
     #[test]
@@ -1464,14 +1466,14 @@ mod gpu_tests {
             let li = tc.layer_intermediate_size(l);
             let attn_proj = if tc.is_kv_shared_layer(l) {
                 AttnProj::SharedQOnly {
-                    q_proj: bf16_buf(dev.as_ref(), &gl.q_proj),
+                    q_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.q_proj)),
                 }
             } else {
                 let mut qkv = gl.q_proj.clone();
                 qkv.extend(gl.k_proj.as_ref().expect("k_proj"));
                 qkv.extend(gl.v_proj.as_ref().expect("v_proj"));
                 AttnProj::FusedQkv {
-                    qkv_proj: bf16_buf(dev.as_ref(), &qkv),
+                    qkv_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &qkv)),
                     k_norm: bf16_buf(dev.as_ref(), gl.k_norm.as_ref().expect("k_norm")),
                     k_eq_v,
                 }
@@ -1487,15 +1489,15 @@ mod gpu_tests {
                 input_layernorm: bf16_buf(dev.as_ref(), &gl.input_layernorm),
                 attn_proj,
                 q_norm: bf16_buf(dev.as_ref(), &gl.q_norm),
-                o_proj: bf16_buf(dev.as_ref(), &gl.o_proj),
+                o_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.o_proj)),
                 post_attention_layernorm: bf16_buf(dev.as_ref(), &gl.post_attention_layernorm),
                 pre_feedforward_layernorm: bf16_buf(dev.as_ref(), &gl.pre_feedforward_layernorm),
-                gate_up_proj: bf16_buf(dev.as_ref(), &gu),
-                down_proj: bf16_buf(dev.as_ref(), &gl.down_proj),
+                gate_up_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gu)),
+                down_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.down_proj)),
                 post_feedforward_layernorm: bf16_buf(dev.as_ref(), &gl.post_feedforward_layernorm),
                 ple: Some(LayerPleWeights {
-                    input_gate: bf16_buf(dev.as_ref(), &gl.ple_input_gate),
-                    projection: bf16_buf(dev.as_ref(), &gl.ple_projection),
+                    input_gate: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.ple_input_gate)),
+                    projection: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.ple_projection)),
                     post_norm: bf16_buf(dev.as_ref(), &gl.ple_post_norm),
                 }),
                 layer_scalar: gl.layer_scalar,

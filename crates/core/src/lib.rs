@@ -33,5 +33,5 @@ pub use model_runtime::{
     ScopedInflightBatch, SharedBuffer,
 };
 pub use pod::PodElement;
-pub use quant::{QuantView, QuantWeight};
+pub use quant::{QuantView, QuantWeight, dequantize_mlx_affine_f32, quantize_bf16_mlx_affine};
 pub use weights::{SafetensorsRepo, ShardTensorMeta};

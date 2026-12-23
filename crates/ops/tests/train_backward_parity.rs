@@ -9,10 +9,13 @@
 use std::sync::Arc;
 
 use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer};
+use tensa_core::{
+    Backend, CommandList, DeviceBuffer, QuantWeight, dequantize_mlx_affine_f32,
+    quantize_bf16_mlx_affine,
+};
 use tensa_ops::{
-    AdamWStepParams, ReadoutCeBwdParams, ReadoutLossMode, SdpaBwdParams, SdpaMaskMode,
-    SharedOpsLibrary, SharedTrainOps,
+    AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, ReadoutCeBwdParams, ReadoutLossMode,
+    SdpaBwdParams, SdpaMaskMode, SharedOpsLibrary, SharedTrainOps,
 };
 
 #[cfg(feature = "cuda")]
@@ -1369,5 +1372,384 @@ fn test_should_match_external_pytorch_fp64_autograd_golden() {
         let err = rel_l2_f32(&buf_p.to_vec::<f32>().unwrap(), &to_f64(&a["p_final"]));
         println!("[PyTorch FP64 Golden] 7. AdamW (5 steps vs torch.optim.AdamW) rel_l2={err:.8}");
         assert!(err < 1e-6);
+    }
+}
+
+#[test]
+fn test_should_match_dequantized_reference_for_fused_qlora_q4_and_q8() {
+    let (dev, ops) = setup();
+    let mut rng = Rng::new(0x9104_A8F1);
+
+    // Exercise Q4 & Q8 across group_size in {32, 64, 128}, M=1 (QMV), M=4 (QMV NT / QMM NN),
+    // M=17 (partial tile), M=73 (multi-tile), both beta=0.0 and beta=1.0, non-unit alpha!
+    let cases = [
+        (
+            4_u32, 64_u32, 1_usize, 96_usize, 128_usize, 1.0_f32, 0.0_f32,
+        ),
+        (4, 32, 4, 73, 128, 0.75, 1.0),
+        (4, 64, 17, 130, 256, 1.0, 0.0),
+        (4, 128, 73, 192, 256, 0.8, 1.0),
+        (8, 64, 1, 96, 128, 1.0, 0.0),
+        (8, 32, 4, 73, 128, 1.25, 1.0),
+        (8, 64, 17, 130, 256, 1.0, 0.0),
+        (8, 128, 73, 192, 256, 0.6, 1.0),
+    ];
+
+    for (bits, gs, m, n, k, alpha, beta) in cases {
+        let w_bf16 = rng.bf16_vec(n * k, 0.4);
+        let mut w_bytes = Vec::with_capacity(n * k * 2);
+        for &v in &w_bf16 {
+            w_bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let (packed, scales, biases) =
+            quantize_bf16_mlx_affine(&w_bytes, n, k, bits, gs).expect("quantize");
+        let w_dq =
+            dequantize_mlx_affine_f32(&packed, &scales, &biases, n, k, bits, gs).expect("dequant");
+        let qw = QuantWeight::from_bf16_bytes(dev.as_ref(), &w_bytes, n, k, bits, gs)
+            .expect("upload QuantWeight");
+
+        // 1. Forward NT: Y[M, N] = beta * Y0 + alpha * X[M, K] @ dequant(W[N, K])^T
+        let x = rng.bf16_vec(m * k, 0.8);
+        let y0 = rng.bf16_vec(m * n, 0.5);
+        let buf_x = dev.buffer_from_slice(&x).unwrap();
+        let buf_y = dev.buffer_from_slice(&y0).unwrap();
+        let mut batch = dev.begin_batch().unwrap();
+        ops.qmm_nt_bf16(
+            &mut batch,
+            buf_x.view(),
+            qw.as_view(),
+            buf_y.view(),
+            m,
+            alpha,
+            beta,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+        let got_y = buf_y.to_vec::<bf16>().unwrap();
+
+        let mut exp_y = vec![0.0_f64; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0_f64;
+                for kk in 0..k {
+                    acc += f64::from(x[i * k + kk].to_f32()) * f64::from(w_dq[j * k + kk]);
+                }
+                let mut out = f64::from(alpha) * acc;
+                if beta != 0.0 {
+                    out += f64::from(beta) * f64::from(y0[i * n + j].to_f32());
+                }
+                exp_y[i * n + j] = out;
+            }
+        }
+        let err_nt = rel_l2_bf16(&got_y, &exp_y);
+        assert!(
+            err_nt < 5e-3,
+            "qmm_nt bits={bits} gs={gs} m={m} n={n} k={k} beta={beta}: rel_l2={err_nt:.6}"
+        );
+
+        // 2. Backward NN: dX[M, K] = beta * dX0 + alpha * dY[M, N] @ dequant(W[N, K])
+        let dy = rng.bf16_vec(m * n, 0.8);
+        let dx0 = rng.bf16_vec(m * k, 0.5);
+        let buf_dy = dev.buffer_from_slice(&dy).unwrap();
+        let buf_dx = dev.buffer_from_slice(&dx0).unwrap();
+        let mut batch = dev.begin_batch().unwrap();
+        ops.qmm_nn_bf16(
+            &mut batch,
+            buf_dy.view(),
+            qw.as_view(),
+            buf_dx.view(),
+            m,
+            alpha,
+            beta,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+        let got_dx = buf_dx.to_vec::<bf16>().unwrap();
+
+        let mut exp_dx = vec![0.0_f64; m * k];
+        for i in 0..m {
+            for kk in 0..k {
+                let mut acc = 0.0_f64;
+                for j in 0..n {
+                    acc += f64::from(dy[i * n + j].to_f32()) * f64::from(w_dq[j * k + kk]);
+                }
+                let mut out = f64::from(alpha) * acc;
+                if beta != 0.0 {
+                    out += f64::from(beta) * f64::from(dx0[i * k + kk].to_f32());
+                }
+                exp_dx[i * k + kk] = out;
+            }
+        }
+        let err_nn = rel_l2_bf16(&got_dx, &exp_dx);
+        assert!(
+            err_nn < 5e-3,
+            "qmm_nn bits={bits} gs={gs} m={m} n={n} k={k} beta={beta}: rel_l2={err_nn:.6}"
+        );
+        println!(
+            "[QLoRA P1 PASS] Q{bits} G={gs} M={m:2} N={n:3} K={k:3} beta={beta:.0}: \
+             nt={err_nt:.6}, nn={err_nn:.6}"
+        );
+    }
+}
+
+#[test]
+fn test_should_match_fp64_reference_for_apple_cce_chunked_lm_head_loss() {
+    let (dev, ops) = setup();
+    let mut rng = Rng::new(0xCCE1_2026);
+
+    // Multi-chunk (S=150 > chunk_s=64, V=520 > chunk_v=128) AND single-tile fast path (V <=
+    // chunk_v)
+    let configs = [
+        (
+            "CE multi-chunk + ignore + softcap",
+            150_usize,
+            520_usize,
+            96_usize,
+            64_usize,
+            128_usize,
+            ReadoutLossMode::CrossEntropy,
+            30.0_f32,
+            1.35_f32,
+        ),
+        (
+            "Linear RL multi-chunk",
+            135,
+            410,
+            64,
+            64,
+            128,
+            ReadoutLossMode::Linear,
+            0.0,
+            1.0,
+        ),
+        (
+            "CE single-vocab-tile zero-recompute",
+            48,
+            96,
+            64,
+            64,
+            128,
+            ReadoutLossMode::CrossEntropy,
+            0.0,
+            1.0,
+        ),
+    ];
+
+    for (label, s, v, d, chunk_s, chunk_v, mode, softcap, temp) in configs {
+        let h = rng.bf16_vec(s * d, 0.7);
+        let w = rng.bf16_vec(v * d, 0.35);
+        let mut targets = Vec::with_capacity(s);
+        let mut weights = Vec::with_capacity(s);
+        for i in 0..s {
+            if i % 7 == 0 {
+                targets.push(CCE_IGNORE_INDEX);
+                weights.push(0.0_f32);
+            } else {
+                targets.push((rng.next_u64() as usize % v) as u32);
+                weights.push(if matches!(mode, ReadoutLossMode::Linear) {
+                    rng.f32_range(0.5)
+                } else {
+                    1.0 / (s as f32)
+                });
+            }
+        }
+
+        let buf_h = dev.buffer_from_slice(&h).unwrap();
+        let buf_w = dev.buffer_from_slice(&w).unwrap();
+        let buf_t = dev.buffer_from_slice(&targets).unwrap();
+        let buf_rw = dev.buffer_from_slice(&weights).unwrap();
+        let buf_dh = dev
+            .alloc_zeroed_buffer(s * d * 2, tensa_core::Placement::Host)
+            .unwrap();
+        let buf_dw = dev
+            .alloc_zeroed_buffer(v * d * 4, tensa_core::Placement::Host)
+            .unwrap();
+        let buf_loss = dev
+            .alloc_zeroed_buffer(s * 4, tensa_core::Placement::Host)
+            .unwrap();
+        let buf_lp = dev
+            .alloc_zeroed_buffer(s * 4, tensa_core::Placement::Host)
+            .unwrap();
+        let scratch = CceScratch::allocate(dev.as_ref(), chunk_s, chunk_v).unwrap();
+        let params = CceParams {
+            seq_len: s,
+            vocab: v,
+            hidden_dim: d,
+            mode,
+            softcap,
+            temperature: temp,
+        };
+
+        let mut batch = dev.begin_batch().unwrap();
+        ops.chunked_ce_bwd_bf16(
+            &mut batch,
+            &buf_h,
+            &buf_w,
+            &buf_t,
+            &buf_rw,
+            &buf_dh,
+            Some(&buf_dw),
+            &buf_loss,
+            &buf_lp,
+            &scratch,
+            &params,
+        )
+        .unwrap();
+        batch.commit_and_wait().unwrap();
+
+        let got_dh = buf_dh.to_vec::<bf16>().unwrap();
+        let got_dw = buf_dw.to_vec::<f32>().unwrap();
+        let got_loss = buf_loss.to_vec::<f32>().unwrap();
+        let got_lp = buf_lp.to_vec::<f32>().unwrap();
+
+        // Exact FP64 CPU reference
+        let mut exp_dh = vec![0.0_f64; s * d];
+        let mut exp_dw = vec![0.0_f64; v * d];
+        let mut exp_loss = vec![0.0_f64; s];
+        let mut exp_lp = vec![0.0_f64; s];
+        let inv_t = 1.0 / f64::from(temp);
+        let sign = if matches!(mode, ReadoutLossMode::Linear) {
+            -1.0_f64
+        } else {
+            1.0_f64
+        };
+        for r in 0..s {
+            if targets[r] == CCE_IGNORE_INDEX {
+                continue;
+            }
+            let tgt = targets[r] as usize;
+            let rw = f64::from(weights[r]);
+            let mut z_raw = vec![0.0_f64; v];
+            let mut scaled = vec![0.0_f64; v];
+            let mut max_s = f64::NEG_INFINITY;
+            for j in 0..v {
+                let mut dot = 0.0_f64;
+                for kk in 0..d {
+                    dot += f64::from(h[r * d + kk].to_f32()) * f64::from(w[j * d + kk].to_f32());
+                }
+                z_raw[j] = dot;
+                let cap = if softcap > 0.0 {
+                    (dot / f64::from(softcap)).tanh() * f64::from(softcap)
+                } else {
+                    dot
+                };
+                scaled[j] = cap * inv_t;
+                max_s = max_s.max(scaled[j]);
+            }
+            let sum_e: f64 = scaled.iter().map(|&x| (x - max_s).exp()).sum();
+            let lse = max_s + sum_e.ln();
+            let lp = scaled[tgt] - lse;
+            exp_lp[r] = lp;
+            exp_loss[r] = if matches!(mode, ReadoutLossMode::Linear) {
+                rw * lp
+            } else {
+                rw * (-lp)
+            };
+
+            for j in 0..v {
+                let prob = (scaled[j] - lse).exp();
+                let ind = if j == tgt { 1.0 } else { 0.0 };
+                let sc_deriv = if softcap > 0.0 {
+                    let t = (z_raw[j] / f64::from(softcap)).tanh();
+                    1.0 - t * t
+                } else {
+                    1.0
+                };
+                let dz = sign * rw * (prob - ind) * inv_t * sc_deriv;
+                for kk in 0..d {
+                    exp_dh[r * d + kk] += dz * f64::from(w[j * d + kk].to_f32());
+                    exp_dw[j * d + kk] += dz * f64::from(h[r * d + kk].to_f32());
+                }
+            }
+        }
+
+        let err_loss = rel_l2_f32(&got_loss, &exp_loss);
+        let err_lp = rel_l2_f32(&got_lp, &exp_lp);
+        let err_dh = rel_l2_bf16(&got_dh, &exp_dh);
+        let err_dw = rel_l2_f32(&got_dw, &exp_dw);
+        println!(
+            "[CCE P1 PASS] {label}: loss={err_loss:.6}, lp={err_lp:.6}, dH={err_dh:.6}, \
+             dW={err_dw:.6}"
+        );
+        assert!(err_loss < 2e-3, "{label} loss err={err_loss}");
+        assert!(err_lp < 2e-3, "{label} lp err={err_lp}");
+        assert!(err_dh < 6e-3, "{label} dH err={err_dh}");
+        assert!(err_dw < 6e-3, "{label} dW err={err_dw}");
+    }
+}
+
+#[test]
+#[ignore = "Large-vocab 151,936 Apple CCE real-hardware memory & throughput benchmark"]
+fn bench_should_run_apple_cce_151k_vocab_with_1mib_scratch() {
+    use std::time::Instant;
+    let (dev, ops) = setup();
+    let v = 151_936_usize;
+    let d = 2_048_usize;
+    let buf_w = dev
+        .alloc_zeroed_buffer(v * d * 2, tensa_core::Placement::Device)
+        .unwrap();
+    let scratch = CceScratch::with_defaults(dev.as_ref()).unwrap();
+    println!(
+        "[Apple CCE 151,936-vocab Bench] CceScratch VRAM = {:.2} MiB (vs {:.2} GiB materialized \
+         logits+dlogits at S=4096)",
+        scratch.memory_bytes() as f64 / (1024.0 * 1024.0),
+        (4096.0 * v as f64 * 4.0) / (1024.0 * 1024.0 * 1024.0),
+    );
+    assert!(scratch.memory_bytes() < 2 * 1024 * 1024);
+
+    for s in [512_usize, 2048_usize, 4096_usize] {
+        let buf_h = dev
+            .alloc_zeroed_buffer(s * d * 2, tensa_core::Placement::Device)
+            .unwrap();
+        let buf_dh = dev
+            .alloc_zeroed_buffer(s * d * 2, tensa_core::Placement::Device)
+            .unwrap();
+        let targets: Vec<u32> = (0..s).map(|i| (i * 97 % v) as u32).collect();
+        let weights = vec![1.0_f32 / (s as f32); s];
+        let buf_t = dev.device_buffer_from_slice(&targets).unwrap();
+        let buf_rw = dev.device_buffer_from_slice(&weights).unwrap();
+        let buf_loss = dev
+            .alloc_zeroed_buffer(s * 4, tensa_core::Placement::Host)
+            .unwrap();
+        let buf_lp = dev
+            .alloc_zeroed_buffer(s * 4, tensa_core::Placement::Host)
+            .unwrap();
+        let params = CceParams {
+            seq_len: s,
+            vocab: v,
+            hidden_dim: d,
+            mode: ReadoutLossMode::CrossEntropy,
+            softcap: 0.0,
+            temperature: 1.0,
+        };
+
+        // Warmup
+        {
+            let mut batch = dev.begin_batch().unwrap();
+            ops.chunked_ce_bwd_bf16(
+                &mut batch, &buf_h, &buf_w, &buf_t, &buf_rw, &buf_dh, None, &buf_loss, &buf_lp,
+                &scratch, &params,
+            )
+            .unwrap();
+            batch.commit_and_wait().unwrap();
+        }
+        let iters = 3;
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let mut batch = dev.begin_batch().unwrap();
+            ops.chunked_ce_bwd_bf16(
+                &mut batch, &buf_h, &buf_w, &buf_t, &buf_rw, &buf_dh, None, &buf_loss, &buf_lp,
+                &scratch, &params,
+            )
+            .unwrap();
+            batch.commit_and_wait().unwrap();
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        println!(
+            "  S={s:4} V={v} D={d}: fwd+loss+bwd(dH) = {ms:7.2} ms ({:.0} tok/s) | scratch={:.2} \
+             MiB",
+            (s as f64) * 1000.0 / ms,
+            scratch.memory_bytes() as f64 / (1024.0 * 1024.0),
+        );
     }
 }

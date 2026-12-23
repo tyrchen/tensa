@@ -2301,10 +2301,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         batch.barrier()?;
 
         // 2. qkv_proj + LoRA_{q, k, v}
-        k.linear_bf16(
+        k.linear_weight_fwd(
             batch,
             acts.n1.view(),
-            qkv_proj.view(),
+            qkv_proj,
             acts.qkv.view(),
             s_u32,
             qkv_dim as u32,
@@ -2405,10 +2405,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         batch.barrier()?;
 
         // 4. o_proj + LoRA_o + post_attention_layernorm + residual -> h1
-        k.linear_bf16(
+        k.linear_weight_fwd(
             batch,
             acts.attn_out.view(),
-            layer.o_proj.view(),
+            &layer.o_proj,
             acts.o_raw.view(),
             s_u32,
             d as u32,
@@ -2458,10 +2458,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             eps,
         )?;
         batch.barrier()?;
-        k.linear_bf16(
+        k.linear_weight_fwd(
             batch,
             acts.n2.view(),
-            layer.gate_up_proj.view(),
+            &layer.gate_up_proj,
             acts.gate_up.view(),
             s_u32,
             (inter * 2) as u32,
@@ -2502,10 +2502,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             inter as u32,
         )?;
         batch.barrier()?;
-        k.linear_bf16(
+        k.linear_weight_fwd(
             batch,
             acts.ff_mid.view(),
-            layer.down_proj.view(),
+            &layer.down_proj,
             acts.down_raw.view(),
             s_u32,
             d as u32,
@@ -2553,10 +2553,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             acts.p_proj.as_ref(),
         ) {
             let ple_in = layer_ple.slice(l * total_s * ple_dim * 2, total_s * ple_dim * 2)?;
-            k.linear_bf16(
+            k.linear_weight_fwd(
                 batch,
                 acts.h2.view(),
-                lple.input_gate.view(),
+                &lple.input_gate,
                 pg_raw.view(),
                 s_u32,
                 ple_dim as u32,
@@ -2571,10 +2571,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 (total_s * ple_dim) as u32,
             )?;
             batch.barrier()?;
-            k.linear_bf16(
+            k.linear_weight_fwd(
                 batch,
                 pg_act.view(),
-                lple.projection.view(),
+                &lple.projection,
                 p_proj.view(),
                 s_u32,
                 d as u32,
@@ -2693,10 +2693,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             eps,
         )?;
         batch.barrier()?;
-        k.linear_bf16(
+        k.linear_weight_fwd(
             batch,
             c.n1.view(),
-            q_proj.view(),
+            q_proj,
             c.q_raw.view(),
             b_u32,
             q_dim as u32,
@@ -2764,10 +2764,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         batch.barrier()?;
 
         // 3. o_proj + LoRA_o + post_attention_layernorm + residual -> h1 on [B, D]
-        k.linear_bf16(
+        k.linear_weight_fwd(
             batch,
             c.attn_out.view(),
-            layer.o_proj.view(),
+            &layer.o_proj,
             c.o_raw.view(),
             b_u32,
             d as u32,
@@ -2817,10 +2817,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             eps,
         )?;
         batch.barrier()?;
-        k.linear_bf16(
+        k.linear_weight_fwd(
             batch,
             c.n2.view(),
-            layer.gate_up_proj.view(),
+            &layer.gate_up_proj,
             c.gate_up.view(),
             b_u32,
             (inter * 2) as u32,
@@ -2861,10 +2861,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             inter as u32,
         )?;
         batch.barrier()?;
-        k.linear_bf16(
+        k.linear_weight_fwd(
             batch,
             c.ff_mid.view(),
-            layer.down_proj.view(),
+            &layer.down_proj,
             c.down_raw.view(),
             b_u32,
             d as u32,
@@ -2913,10 +2913,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         ) {
             let ple_in =
                 sliced_ple.slice(l * batch_size * ple_dim * 2, batch_size * ple_dim * 2)?;
-            k.linear_bf16(
+            k.linear_weight_fwd(
                 batch,
                 c.h2.view(),
-                lple.input_gate.view(),
+                &lple.input_gate,
                 pg_raw.view(),
                 b_u32,
                 ple_dim as u32,
@@ -2931,10 +2931,10 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 (batch_size * ple_dim) as u32,
             )?;
             batch.barrier()?;
-            k.linear_bf16(
+            k.linear_weight_fwd(
                 batch,
                 pg_act.view(),
-                lple.projection.view(),
+                &lple.projection,
                 p_proj.view(),
                 b_u32,
                 d as u32,
@@ -3143,17 +3143,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             0.0,
         )?;
         batch.barrier()?;
-        train.bf16_gemm_nn(
+        k.linear_weight_bwd(
             batch,
             ts.d_q_raw.view(),
-            q_proj.view(),
+            q_proj,
             ts.d_n.view(),
             batch_size,
             q_dim,
             d,
             1.0,
             0.0,
-            false,
         )?;
         if let Some(lp) = &lora.q {
             // Base q_proj GEMM and LoRA u = n1 @ A^T are independent; barrier inside
@@ -3411,17 +3410,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         batch.barrier()?;
 
         // 5. Base qkv_proj backward + LoRA_{q, k, v} backward -> d_n[total_s, D]
-        train.bf16_gemm_nn(
+        k.linear_weight_bwd(
             batch,
             ts.d_qkv.view(),
-            qkv_proj.view(),
+            qkv_proj,
             ts.d_n.view(),
             total_s,
             qkv_dim,
             d,
             1.0,
             0.0,
-            false,
         )?;
         if lora.q.is_none() && lora.k.is_none() && lora.v.is_none() {
             batch.barrier()?;
@@ -3588,17 +3586,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 0.0,
             )?;
             batch.barrier()?;
-            train.bf16_gemm_nn(
+            k.linear_weight_bwd(
                 batch,
                 ts.d_tmp_d.view(),
-                lple.projection.view(),
+                &lple.projection,
                 d_pg_act.view(),
                 seq_len,
                 d,
                 ple_dim,
                 1.0,
                 0.0,
-                false,
             )?;
             batch.barrier()?;
             k.ple_gate_bwd(
@@ -3610,17 +3607,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 (seq_len * ple_dim) as u32,
             )?;
             batch.barrier()?;
-            train.bf16_gemm_nn(
+            k.linear_weight_bwd(
                 batch,
                 d_pg_raw.view(),
-                lple.input_gate.view(),
+                &lple.input_gate,
                 B::reborrow(dh),
                 seq_len,
                 ple_dim,
                 d,
                 1.0,
                 1.0,
-                false,
             )?;
             batch.barrier()?;
             // Silence unused warning on pg_act (kept in cache for future PLE-LoRA extension)
@@ -3641,17 +3637,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             0.0,
         )?;
         batch.barrier()?;
-        train.bf16_gemm_nn(
+        k.linear_weight_bwd(
             batch,
             ts.d_tmp_d.view(),
-            layer.down_proj.view(),
+            &layer.down_proj,
             ts.d_ff_mid.view(),
             seq_len,
             d,
             inter,
             1.0,
             0.0,
-            false,
         )?;
         if let Some(lp) = &lora.down {
             // Base down_proj GEMM and LoRA u = ff_mid @ A^T run concurrently!
@@ -3678,17 +3673,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             inter,
         )?;
         batch.barrier()?;
-        train.bf16_gemm_nn(
+        k.linear_weight_bwd(
             batch,
             ts.d_gate_up.view(),
-            layer.gate_up_proj.view(),
+            &layer.gate_up_proj,
             ts.d_n.view(),
             seq_len,
             inter * 2,
             d,
             1.0,
             0.0,
-            false,
         )?;
         if lora.gate.is_none() && lora.up.is_none() {
             batch.barrier()?;
@@ -3763,17 +3757,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             0.0,
         )?;
         batch.barrier()?;
-        train.bf16_gemm_nn(
+        k.linear_weight_bwd(
             batch,
             ts.d_tmp_d.view(),
-            layer.o_proj.view(),
+            &layer.o_proj,
             ts.d_attn_out.view(),
             seq_len,
             d,
             q_dim,
             1.0,
             0.0,
-            false,
         )?;
         if let Some(lp) = &lora.o {
             self.encode_lora_backward(
@@ -4133,7 +4126,10 @@ pub(crate) mod test_helpers {
             RopeParams, StrandsDeciderConfig,
         },
         kernels::StrandsDeciderBackend,
-        model::{AttnProj, DeciderLayer, LayerPleWeights, PleWeights, StrandsDeciderModel},
+        model::{
+            AttnProj, BaseQuantMode, DeciderLayer, LayerPleWeights, LinearWeight, PleWeights,
+            StrandsDeciderModel,
+        },
     };
 
     #[cfg(feature = "cuda")]
@@ -4197,8 +4193,48 @@ pub(crate) mod test_helpers {
             .collect()
     }
 
+    pub(crate) fn linear_w<B: Backend>(
+        dev: &B,
+        vals: &[f64],
+        out_dim: usize,
+        in_dim: usize,
+        quant_mode: BaseQuantMode,
+    ) -> LinearWeight<B> {
+        match quant_mode {
+            BaseQuantMode::Bf16 => LinearWeight::Bf16(bf16_buf(dev, vals)),
+            BaseQuantMode::Q8 { group_size } | BaseQuantMode::Q4 { group_size } => {
+                let bits = if matches!(quant_mode, BaseQuantMode::Q4 { .. }) {
+                    4
+                } else {
+                    8
+                };
+                let mut bytes = Vec::with_capacity(vals.len() * 2);
+                for &v in vals {
+                    bytes.extend_from_slice(&bf16::from_f32(v as f32).to_le_bytes());
+                }
+                if in_dim.is_multiple_of(group_size as usize) {
+                    LinearWeight::Quant(
+                        tensa_core::QuantWeight::from_bf16_bytes(
+                            dev, &bytes, out_dim, in_dim, bits, group_size,
+                        )
+                        .expect("quantize synthetic weight"),
+                    )
+                } else {
+                    LinearWeight::Bf16(bf16_buf(dev, vals))
+                }
+            }
+        }
+    }
+
     pub(crate) fn build_synthetic_model<B: StrandsDeciderBackend>(
         dev: Arc<B>,
+    ) -> Arc<StrandsDeciderModel<B>> {
+        build_synthetic_model_with_quant(dev, BaseQuantMode::Bf16)
+    }
+
+    pub(crate) fn build_synthetic_model_with_quant<B: StrandsDeciderBackend>(
+        dev: Arc<B>,
+        quant_mode: BaseQuantMode,
     ) -> Arc<StrandsDeciderModel<B>> {
         let mut rng = SplitMix64::new(777);
 
@@ -4299,14 +4335,20 @@ pub(crate) mod test_helpers {
             let kv_dim = kvh * hd;
             let attn_proj = if tc.is_kv_shared_layer(l) {
                 AttnProj::SharedQOnly {
-                    q_proj: bf16_buf(dev.as_ref(), &rvec(&mut rng, q_dim * d, 0.08)),
+                    q_proj: linear_w(
+                        dev.as_ref(),
+                        &rvec(&mut rng, q_dim * d, 0.08),
+                        q_dim,
+                        d,
+                        quant_mode,
+                    ),
                 }
             } else {
                 let mut qkv = rvec(&mut rng, q_dim * d, 0.08);
                 qkv.extend(rvec(&mut rng, kv_dim * d, 0.08));
                 qkv.extend(rvec(&mut rng, kv_dim * d, 0.08));
                 AttnProj::FusedQkv {
-                    qkv_proj: bf16_buf(dev.as_ref(), &qkv),
+                    qkv_proj: linear_w(dev.as_ref(), &qkv, q_dim + 2 * kv_dim, d, quant_mode),
                     k_norm: bf16_buf(dev.as_ref(), &rnorm_scaled(&mut rng, hd, 0.35, 0.05)),
                     k_eq_v,
                 }
@@ -4322,7 +4364,13 @@ pub(crate) mod test_helpers {
                 input_layernorm: bf16_buf(dev.as_ref(), &rnorm_scaled(&mut rng, d, 1.0, 0.1)),
                 attn_proj,
                 q_norm: bf16_buf(dev.as_ref(), &rnorm_scaled(&mut rng, hd, 0.35, 0.05)),
-                o_proj: bf16_buf(dev.as_ref(), &rvec(&mut rng, d * q_dim, 0.08)),
+                o_proj: linear_w(
+                    dev.as_ref(),
+                    &rvec(&mut rng, d * q_dim, 0.08),
+                    d,
+                    q_dim,
+                    quant_mode,
+                ),
                 post_attention_layernorm: bf16_buf(
                     dev.as_ref(),
                     &rnorm_scaled(&mut rng, d, 1.0, 0.1),
@@ -4331,15 +4379,33 @@ pub(crate) mod test_helpers {
                     dev.as_ref(),
                     &rnorm_scaled(&mut rng, d, 1.0, 0.1),
                 ),
-                gate_up_proj: bf16_buf(dev.as_ref(), &gu),
-                down_proj: bf16_buf(dev.as_ref(), &rvec(&mut rng, d * li, 0.08)),
+                gate_up_proj: linear_w(dev.as_ref(), &gu, 2 * li, d, quant_mode),
+                down_proj: linear_w(
+                    dev.as_ref(),
+                    &rvec(&mut rng, d * li, 0.08),
+                    d,
+                    li,
+                    quant_mode,
+                ),
                 post_feedforward_layernorm: bf16_buf(
                     dev.as_ref(),
                     &rnorm_scaled(&mut rng, d, 1.0, 0.1),
                 ),
                 ple: Some(LayerPleWeights {
-                    input_gate: bf16_buf(dev.as_ref(), &rvec(&mut rng, ple_dim * d, 0.08)),
-                    projection: bf16_buf(dev.as_ref(), &rvec(&mut rng, d * ple_dim, 0.08)),
+                    input_gate: linear_w(
+                        dev.as_ref(),
+                        &rvec(&mut rng, ple_dim * d, 0.08),
+                        ple_dim,
+                        d,
+                        quant_mode,
+                    ),
+                    projection: linear_w(
+                        dev.as_ref(),
+                        &rvec(&mut rng, d * ple_dim, 0.08),
+                        d,
+                        ple_dim,
+                        quant_mode,
+                    ),
                     post_norm: bf16_buf(dev.as_ref(), &rnorm_scaled(&mut rng, d, 1.0, 0.1)),
                 }),
                 layer_scalar: scalars[l],
@@ -4426,8 +4492,8 @@ mod tests {
 
     use super::{
         test_helpers::{
-            bf16_buf, build_synthetic_model, cosine_sim, dummy_tokenizer, open_test_backend,
-            read_all_lora_grads, rel_l2,
+            bf16_buf, build_synthetic_model, build_synthetic_model_with_quant, cosine_sim,
+            dummy_tokenizer, open_test_backend, read_all_lora_grads, rel_l2,
         },
         *,
     };
@@ -4437,7 +4503,10 @@ mod tests {
             DecisionConfig, Gemma4DeciderTextConfig, Gemma4RopeParameters, LayerAttentionType,
             RopeParams, StrandsDeciderConfig,
         },
-        model::{AttnProj, DeciderLayer, LayerPleWeights, PleWeights, StrandsDeciderModel},
+        model::{
+            AttnProj, BaseQuantMode, DeciderLayer, LayerPleWeights, LinearWeight, PleWeights,
+            StrandsDeciderModel,
+        },
     };
 
     #[test]
@@ -4685,6 +4754,132 @@ mod tests {
         }
     }
 
+    #[test]
+    fn test_should_converge_and_preserve_packed_parity_with_fused_qlora_q4_and_q8() {
+        let dev = open_test_backend();
+        let bf16_model = build_synthetic_model(Arc::clone(&dev));
+        let bf16_lin_bytes = bf16_model.linear_memory_bytes();
+
+        let examples = [
+            LoraExample {
+                state_ids: vec![3, 17, 29],
+                question_ids: vec![12, 55, 19, 8],
+                num_options: 7,
+                target: 2,
+                loss_mode: ReadoutLossMode::CrossEntropy,
+            },
+            LoraExample {
+                state_ids: vec![4, 8, 15, 16, 23],
+                question_ids: vec![42, 7, 11, 13, 31, 5],
+                num_options: 7,
+                target: 5,
+                loss_mode: ReadoutLossMode::CrossEntropy,
+            },
+            LoraExample {
+                state_ids: vec![9, 10, 11, 12],
+                question_ids: vec![20, 21, 22, 23, 24],
+                num_options: 7,
+                target: 0,
+                loss_mode: ReadoutLossMode::CrossEntropy,
+            },
+            LoraExample {
+                state_ids: vec![1, 2, 3, 4, 5, 6],
+                question_ids: vec![30, 31, 32, 33, 34, 35, 36],
+                num_options: 7,
+                target: 6,
+                loss_mode: ReadoutLossMode::CrossEntropy,
+            },
+        ];
+        let ex_refs: Vec<&LoraExample> = examples.iter().collect();
+        let weights = [0.25_f32; 4];
+
+        for (qmode, min_compression) in [
+            (BaseQuantMode::Q8 { group_size: 32 }, 1.7_f64),
+            (BaseQuantMode::Q4 { group_size: 32 }, 2.9_f64),
+        ] {
+            let qmodel = build_synthetic_model_with_quant(Arc::clone(&dev), qmode);
+            let compression = (bf16_lin_bytes as f64) / (qmodel.linear_memory_bytes() as f64);
+            assert!(
+                compression >= min_compression,
+                "{qmode:?} linear compression {compression:.2}x < {min_compression}x"
+            );
+
+            let mut trainer = LoraTrainer::new(
+                Arc::clone(&qmodel),
+                LoraConfig {
+                    rank: 8,
+                    alpha: 16.0,
+                    ..LoraConfig::default()
+                },
+            )
+            .expect("init QLoRA trainer");
+
+            // 1. Step-0 QLoRA matches quantized zero-shot inference identically
+            let zs_probs = qmodel
+                .forward_token_ids(
+                    &examples[0].state_ids,
+                    &[examples[0].question_ids.as_slice()],
+                    &[examples[0].num_options],
+                )
+                .expect("quant zs");
+            let step0 = trainer.forward_example(&examples[0]).expect("step0");
+            for (a, b) in step0.probs.iter().zip(&zs_probs[0]) {
+                assert!(
+                    (a - b).abs() < 1e-3,
+                    "{qmode:?} step-0 drift vs quant zero-shot: {a} vs {b}"
+                );
+            }
+
+            // 2. 6 QLoRA steps must sharply reduce loss
+            let mut losses = Vec::new();
+            for _ in 0..6 {
+                let st = trainer
+                    .forward_backward(&examples[0], 1.0)
+                    .expect("qlora fb");
+                assert!(st.loss.is_finite());
+                losses.push(st.loss);
+                let opt = trainer.optim_step(2e-3).expect("qlora optim");
+                assert!(opt.grad_norm.is_finite() && opt.grad_norm > 0.0);
+            }
+            assert!(
+                losses[5] < losses[0] * 0.5,
+                "{qmode:?} expected sharp loss drop, got {losses:?}"
+            );
+
+            // 3. Packed B=4 varlen gradients must match 4x sequential B=1 on quantized base!
+            trainer.zero_grad().expect("zero seq");
+            for (ex, &w) in examples.iter().zip(&weights) {
+                trainer.forward_backward(ex, w).expect("seq fb");
+            }
+            let seq_grads = read_all_lora_grads(&trainer);
+
+            trainer.zero_grad().expect("zero batch");
+            trainer
+                .forward_backward_batch(&ex_refs, &weights)
+                .expect("batch fb");
+            let batch_grads = read_all_lora_grads(&trainer);
+
+            let mut worst_err = 0.0_f64;
+            let mut min_cos = 1.0_f64;
+            for (k, sg) in &seq_grads {
+                let sg_f64: Vec<f64> = sg.iter().map(|&v| f64::from(v)).collect();
+                let err = rel_l2(&batch_grads[k], &sg_f64);
+                let cos = cosine_sim(&batch_grads[k], &sg_f64);
+                worst_err = worst_err.max(err);
+                min_cos = min_cos.min(cos);
+                assert!(
+                    err < 3e-2 && cos > 0.999,
+                    "{qmode:?} packed B=4 grad mismatch on {k}: rel_l2={err:.6}, cos={cos:.6}"
+                );
+            }
+            eprintln!(
+                "[QLoRA {qmode:?} PASS] linear_compression={compression:.2}x | loss {:.3}->{:.3} \
+                 | B=4 worst_rel_l2={worst_err:.6}, min_cos={min_cos:.6}",
+                losses[0], losses[5]
+            );
+        }
+    }
+
     #[derive(Deserialize)]
     struct GoldenMeta {
         vocab: usize,
@@ -4853,14 +5048,14 @@ mod tests {
             let li = tc.layer_intermediate_size(l);
             let attn_proj = if tc.is_kv_shared_layer(l) {
                 AttnProj::SharedQOnly {
-                    q_proj: bf16_buf(dev.as_ref(), &gl.q_proj),
+                    q_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.q_proj)),
                 }
             } else {
                 let mut qkv = gl.q_proj.clone();
                 qkv.extend(gl.k_proj.as_ref().expect("k_proj"));
                 qkv.extend(gl.v_proj.as_ref().expect("v_proj"));
                 AttnProj::FusedQkv {
-                    qkv_proj: bf16_buf(dev.as_ref(), &qkv),
+                    qkv_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &qkv)),
                     k_norm: bf16_buf(dev.as_ref(), gl.k_norm.as_ref().expect("k_norm")),
                     k_eq_v,
                 }
@@ -4876,15 +5071,15 @@ mod tests {
                 input_layernorm: bf16_buf(dev.as_ref(), &gl.input_layernorm),
                 attn_proj,
                 q_norm: bf16_buf(dev.as_ref(), &gl.q_norm),
-                o_proj: bf16_buf(dev.as_ref(), &gl.o_proj),
+                o_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.o_proj)),
                 post_attention_layernorm: bf16_buf(dev.as_ref(), &gl.post_attention_layernorm),
                 pre_feedforward_layernorm: bf16_buf(dev.as_ref(), &gl.pre_feedforward_layernorm),
-                gate_up_proj: bf16_buf(dev.as_ref(), &gu),
-                down_proj: bf16_buf(dev.as_ref(), &gl.down_proj),
+                gate_up_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gu)),
+                down_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.down_proj)),
                 post_feedforward_layernorm: bf16_buf(dev.as_ref(), &gl.post_feedforward_layernorm),
                 ple: Some(LayerPleWeights {
-                    input_gate: bf16_buf(dev.as_ref(), &gl.ple_input_gate),
-                    projection: bf16_buf(dev.as_ref(), &gl.ple_projection),
+                    input_gate: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.ple_input_gate)),
+                    projection: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &gl.ple_projection)),
                     post_norm: bf16_buf(dev.as_ref(), &gl.ple_post_norm),
                 }),
                 layer_scalar: gl.layer_scalar,

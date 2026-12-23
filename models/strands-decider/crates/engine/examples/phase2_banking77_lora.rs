@@ -22,9 +22,9 @@ use std::{
 
 use serde::Deserialize;
 use strands_decider::{
-    CriteriaValue, DecideRequest, EvalMetrics, HeadArch, HeadExample, HeadTarget, HeadTrainConfig,
-    LoraConfig, LoraExample, LoraTarget, LoraTrainer, OrderedMap, QuestionKind, QuestionSpec,
-    StrandsDeciderModel, compute_metrics, fit_head,
+    BaseQuantMode, CriteriaValue, DecideRequest, EvalMetrics, HeadArch, HeadExample, HeadTarget,
+    HeadTrainConfig, LoraConfig, LoraExample, LoraTarget, LoraTrainer, OrderedMap, QuestionKind,
+    QuestionSpec, StrandsDeciderModel, compute_metrics, fit_head,
 };
 
 #[derive(Debug, Deserialize)]
@@ -56,18 +56,18 @@ fn find_hf_snapshot(repo_slug: &str) -> Option<PathBuf> {
 }
 
 #[cfg(feature = "cuda")]
-fn open_backend() -> (Arc<tensa_cuda::CudaContext>, &'static str) {
-    (
-        Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("CudaContext")),
-        "CUDA SM80+",
-    )
+fn open_backend() -> (Arc<tensa_cuda::CudaContext>, String) {
+    use tensa_core::Backend as _;
+    let ctx = Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("CudaContext"));
+    let label = format!("CUDA ({})", ctx.device_name());
+    (ctx, label)
 }
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
-fn open_backend() -> (Arc<tensa_metal::MetalContext>, &'static str) {
+fn open_backend() -> (Arc<tensa_metal::MetalContext>, String) {
     (
         Arc::new(tensa_metal::MetalContext::new().expect("MetalContext")),
-        "Apple Metal 4 NAX",
+        "Apple Metal 4 NAX".to_string(),
     )
 }
 
@@ -224,6 +224,13 @@ fn main() {
     let weight_decay: f32 = env_parse("LORA_WD", 0.01);
     let max_examples: usize = env_parse("LORA_MAX_EXAMPLES", 0);
     let layer_mode = std::env::var("LORA_LAYERS").unwrap_or_else(|_| "all".to_owned());
+    let quant_str = std::env::var("LORA_QUANT").unwrap_or_else(|_| "bf16".to_owned());
+    let group_size: u32 = env_parse("LORA_GROUP_SIZE", 64);
+    let quant_mode = match quant_str.as_str() {
+        "q4" | "Q4" => BaseQuantMode::Q4 { group_size },
+        "q8" | "Q8" => BaseQuantMode::Q8 { group_size },
+        _ => BaseQuantMode::Bf16,
+    };
 
     let mut label_rows: Vec<LabelRow> = load_jsonl(&data_dir.join("labels.jsonl"));
     label_rows.sort_by_key(|r| r.label);
@@ -235,14 +242,17 @@ fn main() {
 
     let (dev, backend_label) = open_backend();
     let t_load = Instant::now();
-    let model = Arc::new(StrandsDeciderModel::load(dev, &model_dir).expect("load E2B"));
+    let model = Arc::new(
+        StrandsDeciderModel::load_with_quant(dev, &model_dir, quant_mode).expect("load E2B"),
+    );
     let num_layers = model.config().text.num_hidden_layers;
     let first_shared = model.config().text.first_kv_shared_layer();
     println!(
-        "[{backend_label}] Loaded Gemma 4 E2B in {:.2}s | base_mem={:.2} GiB | layers={} \
-         (kv_shared={first_shared}..{num_layers})",
+        "[{backend_label}] Loaded Gemma 4 E2B ({quant_mode:?}) in {:.2}s | base_mem={:.2} GiB \
+         (linear_mem={:.2} GiB) | layers={} (kv_shared={first_shared}..{num_layers})",
         t_load.elapsed().as_secs_f64(),
         model.memory_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+        model.linear_memory_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
         num_layers,
     );
 
@@ -351,7 +361,11 @@ fn main() {
     let steps_per_epoch = train_ex.len().div_ceil(grad_accum);
     let total_steps = steps_per_epoch * epochs;
     let warmup_steps = (total_steps / 10).max(1);
-    let best_dir = data_dir.join(format!("lora_e2b_{layer_mode}_r{rank}_best"));
+    let best_dir = if matches!(quant_mode, BaseQuantMode::Bf16) {
+        data_dir.join(format!("lora_e2b_{layer_mode}_r{rank}_best"))
+    } else {
+        data_dir.join(format!("lora_e2b_{layer_mode}_{quant_str}_r{rank}_best"))
+    };
     let eval_only: usize = env_parse("LORA_EVAL_ONLY", 0);
     let softcap = model.config().decision.final_logit_softcapping;
     let base_temp = model.config().decision.temperature;

@@ -82,6 +82,28 @@ struct AdamWStepParams {
     uint _pad;
 };
 
+struct QuantTrainParams {
+    uint m;
+    uint n;
+    uint k;
+    uint group_size;
+    float alpha;
+    float beta;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct CceTileParams {
+    uint rows;
+    uint chunk_v;
+    uint v_offset;
+    uint mode;
+    float softcap;
+    float temperature;
+    uint is_first;
+    uint _pad;
+};
+
 // ============================================================================
 // 1. General-Transpose BF16 GEMM (`NN` for dX, `TN -> F32` for dA / dB)
 // ============================================================================
@@ -2026,3 +2048,750 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
 }
 
 #endif  // __CUDA_ARCH__ >= 800
+
+// ============================================================================
+// 10. Zero-Materialization Fused QLoRA Affine Q4/Q8 Forward (NT) & Backward (NN)
+//     (`clade:RES-233`, P1: SM80+ Tensor Core MMA + SM75 SIMT fallback)
+// ============================================================================
+
+__device__ __forceinline__ uint qtrain_group_shift(uint g) {
+    return static_cast<uint>(__ffs(static_cast<int>(g)) - 1);
+}
+
+template <int BITS>
+__device__ __forceinline__ void qtrain_load8(const uchar* row_bytes, uint k_idx, float (&w)[8]);
+
+template <>
+__device__ __forceinline__ void qtrain_load8<4>(const uchar* row_bytes, uint k_idx, float (&w)[8]) {
+    uint packed = __ldg(reinterpret_cast<const uint*>(row_bytes + (k_idx >> 1)));
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        w[i] = static_cast<float>((packed >> (4 * i)) & 0xFu);
+    }
+}
+
+template <>
+__device__ __forceinline__ void qtrain_load8<8>(const uchar* row_bytes, uint k_idx, float (&w)[8]) {
+    const uint* p = reinterpret_cast<const uint*>(row_bytes + k_idx);
+    uint a = __ldg(p);
+    uint b = __ldg(p + 1);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        w[i] = static_cast<float>((a >> (8 * i)) & 0xFFu);
+        w[i + 4] = static_cast<float>((b >> (8 * i)) & 0xFFu);
+    }
+}
+
+template <int BITS>
+__device__ __forceinline__ float qtrain_load1(const uchar* row_bytes, uint k_idx) {
+    if (BITS == 4) {
+        uchar b = __ldg(row_bytes + (k_idx >> 1));
+        return static_cast<float>(((k_idx & 1u) == 0u) ? (b & 0xFu) : (b >> 4));
+    }
+    return static_cast<float>(__ldg(row_bytes + k_idx));
+}
+
+template <int BITS>
+__device__ __forceinline__ void qmv_nt_impl(
+    const bf16_t* x,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* y,
+    const QuantTrainParams& p,
+    uint tid,
+    uint tgid_x
+) {
+    uint sg = tid >> 5;
+    uint lane = tid & 31u;
+    uint row = tgid_x * 4u + sg;
+    if (row >= p.n) return;
+
+    uint g_shift = qtrain_group_shift(p.group_size);
+    uint n_groups = p.k >> g_shift;
+    ulong row_bytes = (static_cast<ulong>(p.k) * static_cast<ulong>(BITS)) >> 3;
+    const uchar* w_row = w_q + static_cast<ulong>(row) * row_bytes;
+    const bf16_t* s_row = scales + static_cast<ulong>(row) * n_groups;
+    const bf16_t* b_row = biases + static_cast<ulong>(row) * n_groups;
+
+    float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint k_base = 0u; k_base < p.k; k_base += 256u) {
+        uint k_idx = k_base + lane * 8u;
+        if (k_idx < p.k) {
+            float wv[8];
+            qtrain_load8<BITS>(w_row, k_idx, wv);
+            uint g_idx = k_idx >> g_shift;
+            float sc = bf16_to_f32(__ldg(s_row + g_idx));
+            float bi = bf16_to_f32(__ldg(b_row + g_idx));
+            for (uint mi = 0u; mi < p.m; ++mi) {
+                const bf16_t* xp = x + static_cast<ulong>(mi) * p.k + k_idx;
+                float xv[8];
+                float xsum = 0.0f;
+#pragma unroll
+                for (uint i = 0u; i < 8u; ++i) {
+                    xv[i] = bf16_to_f32(__ldg(xp + i));
+                    xsum += xv[i];
+                }
+                float d0 = fmaf(wv[0], xv[0], fmaf(wv[2], xv[2], fmaf(wv[4], xv[4], wv[6] * xv[6])));
+                float d1 = fmaf(wv[1], xv[1], fmaf(wv[3], xv[3], fmaf(wv[5], xv[5], wv[7] * xv[7])));
+                acc[mi] = fmaf(d0 + d1, sc, fmaf(xsum, bi, acc[mi]));
+            }
+        }
+    }
+
+    for (uint mi = 0u; mi < p.m; ++mi) {
+        float tot = simd_sum(acc[mi]);
+        if (lane == 0u) {
+            ulong idx = static_cast<ulong>(mi) * p.n + row;
+            float out = p.alpha * tot;
+            if (p.beta != 0.0f) {
+                out = fmaf(p.beta, bf16_to_f32(y[idx]), out);
+            }
+            y[idx] = f32_to_bf16(out);
+        }
+    }
+}
+
+TENSA_KERNEL qmv_nt_4b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* y,
+    const QuantTrainParams p
+) {
+    qmv_nt_impl<4>(x, w_q, scales, biases, y, p, thread_index_in_threadgroup(), threadgroup_position_in_grid().x);
+}
+
+TENSA_KERNEL qmv_nt_8b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* y,
+    const QuantTrainParams p
+) {
+    qmv_nt_impl<8>(x, w_q, scales, biases, y, p, thread_index_in_threadgroup(), threadgroup_position_in_grid().x);
+}
+
+template <int BITS>
+__device__ __forceinline__ void qmv_nn_impl(
+    const bf16_t* dy,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* dx,
+    const QuantTrainParams& p,
+    uint tx,
+    uint ty,
+    uint tgid_x
+) {
+    uint k_base = tgid_x * 64u + tx * 8u;
+    uint g_shift = qtrain_group_shift(p.group_size);
+    uint n_groups = p.k >> g_shift;
+    ulong row_bytes = (static_cast<ulong>(p.k) * static_cast<ulong>(BITS)) >> 3;
+
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (k_base < p.k) {
+        uint g_idx = k_base >> g_shift;
+        for (uint n = ty; n < p.n; n += 32u) {
+            float dyv = bf16_to_f32(__ldg(dy + n));
+            float sc = bf16_to_f32(__ldg(scales + static_cast<ulong>(n) * n_groups + g_idx));
+            float bi = bf16_to_f32(__ldg(biases + static_cast<ulong>(n) * n_groups + g_idx));
+            float dy_sc = dyv * sc;
+            float dy_bi = dyv * bi;
+            float wv[8];
+            qtrain_load8<BITS>(w_q + static_cast<ulong>(n) * row_bytes, k_base, wv);
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                acc[i] = fmaf(dy_sc, wv[i], acc[i] + dy_bi);
+            }
+        }
+    }
+
+    __shared__ float sAcc[32][64];
+#pragma unroll
+    for (uint i = 0u; i < 8u; ++i) {
+        sAcc[ty][tx * 8u + i] = acc[i];
+    }
+    __syncthreads();
+
+    if (ty == 0u && k_base < p.k) {
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            float tot = 0.0f;
+            for (uint r = 0u; r < 32u; ++r) {
+                tot += sAcc[r][tx * 8u + i];
+            }
+            float out = p.alpha * tot;
+            if (p.beta != 0.0f) {
+                out = fmaf(p.beta, bf16_to_f32(dx[k_base + i]), out);
+            }
+            dx[k_base + i] = f32_to_bf16(out);
+        }
+    }
+}
+
+TENSA_KERNEL qmv_nn_4b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* dy,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* dx,
+    const QuantTrainParams p
+) {
+    qmv_nn_impl<4>(dy, w_q, scales, biases, dx, p, threadIdx.x, threadIdx.y, threadgroup_position_in_grid().x);
+}
+
+TENSA_KERNEL qmv_nn_8b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* dy,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* dx,
+    const QuantTrainParams p
+) {
+    qmv_nn_impl<8>(dy, w_q, scales, biases, dx, p, threadIdx.x, threadIdx.y, threadgroup_position_in_grid().x);
+}
+
+template <int BITS>
+__device__ __forceinline__ void qmm_nt_impl(
+    const bf16_t* x,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* y,
+    const QuantTrainParams& p,
+    uint tid,
+    uint3 tgid
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 32u;
+    const uint row0 = tgid.y * BM;
+    const uint col0 = tgid.x * BN;
+    if (row0 >= p.m || col0 >= p.n) return;
+
+    const uint g_shift = qtrain_group_shift(p.group_size);
+    const uint n_groups = p.k >> g_shift;
+    const ulong row_bytes = (static_cast<ulong>(p.k) * static_cast<ulong>(BITS)) >> 3;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr uint BK_PAD = 36u;
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint wm_row = (warp_id >> 1) * 16u;
+    const uint wn_row = (warp_id & 1u) * 32u;
+
+    __shared__ bf16_t sX[BM * BK_PAD];
+    __shared__ bf16_t sW[BN * BK_PAD];
+
+    float c[1][4][4];
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            c[0][ni][r] = 0.0f;
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128u) {
+            uint lr = idx >> 5;
+            uint lk = idx & 31u;
+            uint gr = row0 + lr;
+            uint gk = k0 + lk;
+            sX[lr * BK_PAD + lk] = (gr < p.m && gk < p.k)
+                ? __ldg(x + static_cast<ulong>(gr) * p.k + gk)
+                : static_cast<bf16_t>(0u);
+        }
+        uint g_idx = k0 >> g_shift;
+        uint ln = tid >> 1;
+        uint k_half = (tid & 1u) * 16u;
+        uint gn = col0 + ln;
+        if (gn < p.n) {
+            float sc = bf16_to_f32(__ldg(scales + static_cast<ulong>(gn) * n_groups + g_idx));
+            float bi = bf16_to_f32(__ldg(biases + static_cast<ulong>(gn) * n_groups + g_idx));
+            const uchar* wr = w_q + static_cast<ulong>(gn) * row_bytes;
+            float w0[8], w1[8];
+            qtrain_load8<BITS>(wr, k0 + k_half, w0);
+            qtrain_load8<BITS>(wr, k0 + k_half + 8u, w1);
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                sW[ln * BK_PAD + k_half + i] = f32_to_bf16(fmaf(sc, w0[i], bi));
+                sW[ln * BK_PAD + k_half + 8u + i] = f32_to_bf16(fmaf(sc, w1[i], bi));
+            }
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                sW[ln * BK_PAD + k_half + i] = static_cast<bf16_t>(0u);
+            }
+        }
+        __syncthreads();
+
+        train_mma_warp_k32<1, BK_PAD>(sX, sW, wm_row, wn_row, gid, tid4, c);
+        __syncthreads();
+    }
+
+    const uint gr0 = row0 + wm_row + gid;
+    const uint gr1 = gr0 + 8u;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const uint gc0 = col0 + wn_row + static_cast<uint>(ni) * 8u + tid4 * 2u;
+        const uint gc1 = gc0 + 1u;
+        if (gr0 < p.m) {
+            ulong base = static_cast<ulong>(gr0) * p.n;
+            if (gc0 < p.n) {
+                float v = p.alpha * c[0][ni][0];
+                if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(y[base + gc0]), v);
+                y[base + gc0] = f32_to_bf16(v);
+            }
+            if (gc1 < p.n) {
+                float v = p.alpha * c[0][ni][1];
+                if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(y[base + gc1]), v);
+                y[base + gc1] = f32_to_bf16(v);
+            }
+        }
+        if (gr1 < p.m) {
+            ulong base = static_cast<ulong>(gr1) * p.n;
+            if (gc0 < p.n) {
+                float v = p.alpha * c[0][ni][2];
+                if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(y[base + gc0]), v);
+                y[base + gc0] = f32_to_bf16(v);
+            }
+            if (gc1 < p.n) {
+                float v = p.alpha * c[0][ni][3];
+                if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(y[base + gc1]), v);
+                y[base + gc1] = f32_to_bf16(v);
+            }
+        }
+    }
+#else
+    __shared__ float sX[BM][BK + 1u];
+    __shared__ float sW[BN][BK + 1u];
+    uint tr = tid >> 3;
+    uint tc = tid & 7u;
+    float acc[2][8];
+#pragma unroll
+    for (uint r = 0u; r < 2u; ++r)
+#pragma unroll
+        for (uint c = 0u; c < 8u; ++c)
+            acc[r][c] = 0.0f;
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128u) {
+            uint lr = idx >> 5;
+            uint lk = idx & 31u;
+            uint gr = row0 + lr;
+            uint gk = k0 + lk;
+            sX[lr][lk] = (gr < p.m && gk < p.k) ? bf16_to_f32(__ldg(x + static_cast<ulong>(gr) * p.k + gk)) : 0.0f;
+        }
+        uint g_idx = k0 >> g_shift;
+        for (uint idx = tid; idx < BN * BK; idx += 128u) {
+            uint ln = idx >> 5;
+            uint lk = idx & 31u;
+            uint gn = col0 + ln;
+            uint gk = k0 + lk;
+            if (gn < p.n && gk < p.k) {
+                float sc = bf16_to_f32(__ldg(scales + static_cast<ulong>(gn) * n_groups + g_idx));
+                float bi = bf16_to_f32(__ldg(biases + static_cast<ulong>(gn) * n_groups + g_idx));
+                float q = qtrain_load1<BITS>(w_q + static_cast<ulong>(gn) * row_bytes, gk);
+                sW[ln][lk] = fmaf(sc, q, bi);
+            } else {
+                sW[ln][lk] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        for (uint kk = 0u; kk < BK; ++kk) {
+            float x0 = sX[tr * 2u][kk];
+            float x1 = sX[tr * 2u + 1u][kk];
+#pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                float wv = sW[tc * 8u + c][kk];
+                acc[0][c] = fmaf(x0, wv, acc[0][c]);
+                acc[1][c] = fmaf(x1, wv, acc[1][c]);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (uint r = 0u; r < 2u; ++r) {
+        uint gm = row0 + tr * 2u + r;
+        if (gm >= p.m) continue;
+        for (uint c = 0u; c < 8u; ++c) {
+            uint gn = col0 + tc * 8u + c;
+            if (gn >= p.n) continue;
+            ulong idx = static_cast<ulong>(gm) * p.n + gn;
+            float v = p.alpha * acc[r][c];
+            if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(y[idx]), v);
+            y[idx] = f32_to_bf16(v);
+        }
+    }
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmm_nt_4b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* y,
+    const QuantTrainParams p
+) {
+    qmm_nt_impl<4>(x, w_q, scales, biases, y, p, thread_index_in_threadgroup(), threadgroup_position_in_grid());
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmm_nt_8b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* y,
+    const QuantTrainParams p
+) {
+    qmm_nt_impl<8>(x, w_q, scales, biases, y, p, thread_index_in_threadgroup(), threadgroup_position_in_grid());
+}
+
+template <int BITS>
+__device__ __forceinline__ void qmm_nn_impl(
+    const bf16_t* dy,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* dx,
+    const QuantTrainParams& p,
+    uint tid,
+    uint3 tgid
+) {
+    constexpr uint BM = 32u;
+    constexpr uint BK_OUT = 64u;
+    constexpr uint BN_RED = 32u;
+    const uint row0 = tgid.y * BM;
+    const uint col0 = tgid.x * BK_OUT;
+    if (row0 >= p.m || col0 >= p.k) return;
+
+    const uint g_shift = qtrain_group_shift(p.group_size);
+    const uint n_groups = p.k >> g_shift;
+    const ulong row_bytes = (static_cast<ulong>(p.k) * static_cast<ulong>(BITS)) >> 3;
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr uint BN_PAD = 36u;
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint wm_row = (warp_id >> 1) * 16u;
+    const uint wn_row = (warp_id & 1u) * 32u;
+
+    __shared__ bf16_t sDY[BM * BN_PAD];
+    __shared__ bf16_t sW_T[BK_OUT * BN_PAD];
+
+    float c[1][4][4];
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+        for (int r = 0; r < 4; ++r)
+            c[0][ni][r] = 0.0f;
+
+    for (uint n0 = 0u; n0 < p.n; n0 += BN_RED) {
+        for (uint idx = tid; idx < BM * BN_RED; idx += 128u) {
+            uint lr = idx >> 5;
+            uint ln = idx & 31u;
+            uint gr = row0 + lr;
+            uint gn = n0 + ln;
+            sDY[lr * BN_PAD + ln] = (gr < p.m && gn < p.n)
+                ? __ldg(dy + static_cast<ulong>(gr) * p.n + gn)
+                : static_cast<bf16_t>(0u);
+        }
+        // 128 threads dequantize 32 rows x 64 cols transposed into sW_T[64, 36]
+        uint ln = tid >> 2;
+        uint k_off = (tid & 3u) * 16u;
+        uint gn = n0 + ln;
+        uint gk = col0 + k_off;
+        if (gn < p.n && gk < p.k) {
+            uint g_idx = gk >> g_shift;
+            float sc = bf16_to_f32(__ldg(scales + static_cast<ulong>(gn) * n_groups + g_idx));
+            float bi = bf16_to_f32(__ldg(biases + static_cast<ulong>(gn) * n_groups + g_idx));
+            const uchar* wr = w_q + static_cast<ulong>(gn) * row_bytes;
+            float w0[8], w1[8];
+            qtrain_load8<BITS>(wr, gk, w0);
+            qtrain_load8<BITS>(wr, gk + 8u, w1);
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                sW_T[(k_off + i) * BN_PAD + ln] = f32_to_bf16(fmaf(sc, w0[i], bi));
+                sW_T[(k_off + 8u + i) * BN_PAD + ln] = f32_to_bf16(fmaf(sc, w1[i], bi));
+            }
+        } else {
+#pragma unroll
+            for (uint i = 0u; i < 16u; ++i) {
+                sW_T[(k_off + i) * BN_PAD + ln] = static_cast<bf16_t>(0u);
+            }
+        }
+        __syncthreads();
+
+        train_mma_warp_k32<1, BN_PAD>(sDY, sW_T, wm_row, wn_row, gid, tid4, c);
+        __syncthreads();
+    }
+
+    const uint gr0 = row0 + wm_row + gid;
+    const uint gr1 = gr0 + 8u;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const uint gk0 = col0 + wn_row + static_cast<uint>(ni) * 8u + tid4 * 2u;
+        const uint gk1 = gk0 + 1u;
+        if (gr0 < p.m) {
+            ulong base = static_cast<ulong>(gr0) * p.k;
+            if (gk0 < p.k) {
+                float v = p.alpha * c[0][ni][0];
+                if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(dx[base + gk0]), v);
+                dx[base + gk0] = f32_to_bf16(v);
+            }
+            if (gk1 < p.k) {
+                float v = p.alpha * c[0][ni][1];
+                if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(dx[base + gk1]), v);
+                dx[base + gk1] = f32_to_bf16(v);
+            }
+        }
+        if (gr1 < p.m) {
+            ulong base = static_cast<ulong>(gr1) * p.k;
+            if (gk0 < p.k) {
+                float v = p.alpha * c[0][ni][2];
+                if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(dx[base + gk0]), v);
+                dx[base + gk0] = f32_to_bf16(v);
+            }
+            if (gk1 < p.k) {
+                float v = p.alpha * c[0][ni][3];
+                if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(dx[base + gk1]), v);
+                dx[base + gk1] = f32_to_bf16(v);
+            }
+        }
+    }
+#else
+    __shared__ float sDY[BM][BN_RED + 1u];
+    __shared__ float sW[BN_RED][BK_OUT + 1u];
+    uint tr = tid >> 3;
+    uint tc = tid & 7u;
+    float acc[2][8];
+#pragma unroll
+    for (uint r = 0u; r < 2u; ++r)
+#pragma unroll
+        for (uint c = 0u; c < 8u; ++c)
+            acc[r][c] = 0.0f;
+
+    for (uint n0 = 0u; n0 < p.n; n0 += BN_RED) {
+        for (uint idx = tid; idx < BM * BN_RED; idx += 128u) {
+            uint lr = idx >> 5;
+            uint ln = idx & 31u;
+            uint gr = row0 + lr;
+            uint gn = n0 + ln;
+            sDY[lr][ln] = (gr < p.m && gn < p.n) ? bf16_to_f32(__ldg(dy + static_cast<ulong>(gr) * p.n + gn)) : 0.0f;
+        }
+        for (uint idx = tid; idx < BN_RED * BK_OUT; idx += 128u) {
+            uint ln = idx >> 6;
+            uint lk = idx & 63u;
+            uint gn = n0 + ln;
+            uint gk = col0 + lk;
+            if (gn < p.n && gk < p.k) {
+                uint g_idx = gk >> g_shift;
+                float sc = bf16_to_f32(__ldg(scales + static_cast<ulong>(gn) * n_groups + g_idx));
+                float bi = bf16_to_f32(__ldg(biases + static_cast<ulong>(gn) * n_groups + g_idx));
+                float q = qtrain_load1<BITS>(w_q + static_cast<ulong>(gn) * row_bytes, gk);
+                sW[ln][lk] = fmaf(sc, q, bi);
+            } else {
+                sW[ln][lk] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        for (uint nn = 0u; nn < BN_RED; ++nn) {
+            float d0 = sDY[tr * 2u][nn];
+            float d1 = sDY[tr * 2u + 1u][nn];
+#pragma unroll
+            for (uint c = 0u; c < 8u; ++c) {
+                float wv = sW[nn][tc * 8u + c];
+                acc[0][c] = fmaf(d0, wv, acc[0][c]);
+                acc[1][c] = fmaf(d1, wv, acc[1][c]);
+            }
+        }
+        __syncthreads();
+    }
+
+    for (uint r = 0u; r < 2u; ++r) {
+        uint gm = row0 + tr * 2u + r;
+        if (gm >= p.m) continue;
+        for (uint c = 0u; c < 8u; ++c) {
+            uint gk = col0 + tc * 8u + c;
+            if (gk >= p.k) continue;
+            ulong idx = static_cast<ulong>(gm) * p.k + gk;
+            float v = p.alpha * acc[r][c];
+            if (p.beta != 0.0f) v = fmaf(p.beta, bf16_to_f32(dx[idx]), v);
+            dx[idx] = f32_to_bf16(v);
+        }
+    }
+#endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmm_nn_4b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* dy,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* dx,
+    const QuantTrainParams p
+) {
+    qmm_nn_impl<4>(dy, w_q, scales, biases, dx, p, thread_index_in_threadgroup(), threadgroup_position_in_grid());
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmm_nn_8b_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* dy,
+    const uchar* w_q,
+    const bf16_t* scales,
+    const bf16_t* biases,
+    bf16_t* dx,
+    const QuantTrainParams p
+) {
+    qmm_nn_impl<8>(dy, w_q, scales, biases, dx, p, thread_index_in_threadgroup(), threadgroup_position_in_grid());
+}
+
+// ============================================================================
+// 11. Apple Cut Cross-Entropy (CCE) Chunked Large-Vocab LM-Head Loss Helpers
+// ============================================================================
+
+TENSA_KERNEL cce_lse_update_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* z_tile,
+    const uint* targets,
+    float* row_max,
+    float* row_sum,
+    float* target_logit,
+    const CceTileParams p
+) {
+    const uint r = threadgroup_position_in_grid().y;
+    if (r >= p.rows) return;
+    const uint tid = thread_index_in_threadgroup();
+    const uint target = targets[r];
+    if (target == 0xFFFFFFFFu) {
+        if (tid == 0u && p.is_first != 0u) {
+            row_max[r] = 0.0f;
+            row_sum[r] = 1.0f;
+            target_logit[r] = 0.0f;
+        }
+        return;
+    }
+
+    const float inv_t = 1.0f / p.temperature;
+    const ulong base = static_cast<ulong>(r) * p.chunk_v;
+    float lmax = -1e30f;
+    for (uint j = tid; j < p.chunk_v; j += 256u) {
+        float s = tensa_apply_softcap(bf16_to_f32(z_tile[base + j]), p.softcap) * inv_t;
+        lmax = fmaxf(lmax, s);
+    }
+
+    __shared__ float sg_buf[8];
+    __shared__ float tile_max_s;
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    float sm = simd_max(lmax);
+    if (lane == 0u) sg_buf[sg] = sm;
+    __syncthreads();
+    if (sg == 0u) {
+        float m = simd_max((lane < 8u) ? sg_buf[lane] : -1e30f);
+        if (lane == 0u) tile_max_s = m;
+    }
+    __syncthreads();
+    const float tm = tile_max_s;
+
+    float lsum = 0.0f;
+    for (uint j = tid; j < p.chunk_v; j += 256u) {
+        float s = tensa_apply_softcap(bf16_to_f32(z_tile[base + j]), p.softcap) * inv_t;
+        lsum += expf(s - tm);
+    }
+    float ss = simd_sum(lsum);
+    if (lane == 0u) sg_buf[sg] = ss;
+    __syncthreads();
+    if (sg == 0u) {
+        float tot_s = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+        if (lane == 0u) {
+            if (p.is_first != 0u) {
+                row_max[r] = tm;
+                row_sum[r] = tot_s;
+                target_logit[r] = 0.0f;
+            } else {
+                float pm = row_max[r];
+                float ps = row_sum[r];
+                float nm = fmaxf(pm, tm);
+                row_max[r] = nm;
+                row_sum[r] = ps * expf(pm - nm) + tot_s * expf(tm - nm);
+            }
+            if (target >= p.v_offset && target < p.v_offset + p.chunk_v) {
+                float z_t = bf16_to_f32(z_tile[base + static_cast<ulong>(target - p.v_offset)]);
+                target_logit[r] = tensa_apply_softcap(z_t, p.softcap) * inv_t;
+            }
+        }
+    }
+}
+
+TENSA_KERNEL cce_loss_finalize_f32(
+    TENSA_GRID_PARAM,
+    const float* row_max,
+    const float* row_sum,
+    const float* target_logit,
+    const uint* targets,
+    const float* row_weights,
+    float* lse_out,
+    float* logprob_out,
+    float* loss_out,
+    const CceTileParams p
+) {
+    const uint r = thread_position_in_grid().x;
+    if (r >= p.rows) return;
+    if (targets[r] == 0xFFFFFFFFu) {
+        lse_out[r] = 0.0f;
+        logprob_out[r] = 0.0f;
+        loss_out[r] = 0.0f;
+        return;
+    }
+    float lse = row_max[r] + logf(fmaxf(row_sum[r], 1e-30f));
+    float lp = target_logit[r] - lse;
+    float rw = row_weights[r];
+    lse_out[r] = lse;
+    logprob_out[r] = lp;
+    loss_out[r] = (p.mode == 1u) ? (rw * lp) : (rw * (-lp));
+}
+
+TENSA_KERNEL cce_dlogits_tile_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* z_tile,
+    const float* lse,
+    const uint* targets,
+    const float* row_weights,
+    const CceTileParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint j = gid.x;
+    const uint r = gid.y;
+    if (j >= p.chunk_v || r >= p.rows) return;
+    const ulong idx = static_cast<ulong>(r) * p.chunk_v + j;
+    const uint target = targets[r];
+    if (target == 0xFFFFFFFFu) {
+        z_tile[idx] = f32_to_bf16(0.0f);
+        return;
+    }
+    const float inv_t = 1.0f / p.temperature;
+    const float z_raw = bf16_to_f32(z_tile[idx]);
+    const float s = tensa_apply_softcap(z_raw, p.softcap) * inv_t;
+    const float prob = expf(s - lse[r]);
+    const float ind = ((p.v_offset + j) == target) ? 1.0f : 0.0f;
+    const float sign = (p.mode == 1u) ? -1.0f : 1.0f;
+    const float d_z = sign * row_weights[r] * (prob - ind) * inv_t * tensa_softcap_deriv(z_raw, p.softcap);
+    z_tile[idx] = f32_to_bf16(d_z);
+}

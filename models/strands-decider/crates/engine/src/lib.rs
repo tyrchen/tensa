@@ -29,7 +29,7 @@ pub use kernels::{Gemma4DeciderKernels, StrandsDeciderBackend};
 pub use lora_train::{
     LoraConfig, LoraEvalOutput, LoraExample, LoraStepStats, LoraTarget, LoraTrainer, OptimStepStats,
 };
-pub use model::StrandsDeciderModel;
+pub use model::{BaseQuantMode, StrandsDeciderModel};
 pub use prompt::{RenderedQuestion, RenderedRequest, render_content, render_request};
 pub use readout::{code_probabilities, derive_confidence, derive_score_confidence, format_answer};
 pub use request::{

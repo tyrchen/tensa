@@ -18,7 +18,14 @@
 
 use std::fmt;
 
-use tensa_core::{Backend, BackendError, KernelEncoder, KernelLibrary, Result};
+use tensa_core::{
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceKind, KernelEncoder, KernelLibrary,
+    Placement, QuantView, Result,
+};
+
+/// Sentinel target token ID ignored by [`SharedTrainOps::chunked_ce_bwd_bf16`] (e.g. prompt
+/// masking in SFT / GRPO).
+pub const CCE_IGNORE_INDEX: u32 = u32::MAX;
 
 /// Attention mask mode for [`SharedTrainOps::sdpa_bwd_bf16`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -203,8 +210,152 @@ pub struct AdamWStepParams {
     pub _pad: u32,
 }
 
+/// `#[repr(C)]` parameters for fused zero-materialization QLoRA forward (`NT`) and backward (`NN`)
+/// quantized linear kernels (`clade:RES-233`, P1).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QuantTrainParams {
+    /// Batch / sequence rows `M`.
+    pub m: u32,
+    /// Weight output rows `N` (`W` is `[N, K]`).
+    pub n: u32,
+    /// Weight input columns `K` (multiple of `group_size`).
+    pub k: u32,
+    /// MLX affine quantization group size (`32`, `64`, or `128`).
+    pub group_size: u32,
+    /// Output scale factor.
+    pub alpha: f32,
+    /// Destination accumulate factor (`0.0` = overwrite, `1.0` = `+=`).
+    pub beta: f32,
+    /// Alignment padding.
+    pub _pad0: u32,
+    /// Alignment padding.
+    pub _pad1: u32,
+}
+
+/// `#[repr(C)]` per-tile parameters for Apple Cut Cross-Entropy (CCE) chunked LM-Head loss helpers.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct CceTileParams {
+    /// Active sequence rows in this chunk (`<= chunk_s`).
+    pub rows: u32,
+    /// Active vocabulary columns in this tile (`<= chunk_v`).
+    pub chunk_v: u32,
+    /// Vocabulary row offset `v0` of this tile.
+    pub v_offset: u32,
+    /// Loss mode (`0` = `CrossEntropy`, `1` = `Linear` RL policy gradient).
+    pub mode: u32,
+    /// Logit softcap (`<= 0.0` disables softcapping).
+    pub softcap: f32,
+    /// Temperature divisor (`> 0.0`, default `1.0`).
+    pub temperature: f32,
+    /// `1` on the first vocabulary tile for a sequence chunk, `0` thereafter.
+    pub is_first: u32,
+    /// Alignment padding.
+    pub _pad: u32,
+}
+
+/// High-level configuration for [`SharedTrainOps::chunked_ce_bwd_bf16`] (Apple Cut Cross-Entropy).
+#[derive(Debug, Clone, Copy)]
+pub struct CceParams {
+    /// Total sequence rows `S`.
+    pub seq_len: usize,
+    /// Full vocabulary size `V` (e.g., `151_936` for Qwen 4 or `262_144` for Gemma 4).
+    pub vocab: usize,
+    /// Hidden width `D`.
+    pub hidden_dim: usize,
+    /// Loss mode (`ReadoutLossMode::CrossEntropy` or `ReadoutLossMode::Linear`).
+    pub mode: ReadoutLossMode,
+    /// Optional logit softcap (`<= 0.0` disables softcapping).
+    pub softcap: f32,
+    /// Temperature divisor (`> 0.0`).
+    pub temperature: f32,
+}
+
+/// Reusable fixed-size GPU scratchpad for Apple Cut Cross-Entropy (`clade:RES-233`, P1).
+///
+/// Default dimensions (`chunk_s = 128`, `chunk_v = 4096`) allocate **only 1.0 MiB** of logits
+/// workspace regardless of total sequence length or vocabulary size (vs `2.5 GiB` materialized
+/// logits + grads for `S = 4,096, V = 151,936`).
+pub struct CceScratch<B: Backend> {
+    chunk_s: usize,
+    chunk_v: usize,
+    is_cuda: bool,
+    z_tile: B::Buffer,
+    row_max: B::Buffer,
+    row_sum: B::Buffer,
+    target_logit: B::Buffer,
+    lse: B::Buffer,
+    dummy_bias: B::Buffer,
+}
+
+impl<B: Backend> fmt::Debug for CceScratch<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CceScratch")
+            .field("chunk_s", &self.chunk_s)
+            .field("chunk_v", &self.chunk_v)
+            .field("memory_bytes", &self.memory_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> CceScratch<B> {
+    /// Default sequence chunk size (`128` rows).
+    pub const DEFAULT_CHUNK_S: usize = 128;
+    /// Default vocabulary tile size (`4096` cols -> `1.0 MiB` BF16 tile).
+    pub const DEFAULT_CHUNK_V: usize = 4096;
+
+    /// Allocates a fixed-size CCE scratchpad with custom `(chunk_s, chunk_v)` tile dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on invalid dimensions or device allocation failure.
+    pub fn allocate(dev: &B, chunk_s: usize, chunk_v: usize) -> Result<Self> {
+        if chunk_s == 0 || chunk_v == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CceScratch::allocate",
+                reason: "chunk_s and chunk_v must be positive".to_owned(),
+            });
+        }
+        Ok(Self {
+            chunk_s,
+            chunk_v,
+            is_cuda: dev.caps().kind == DeviceKind::Cuda,
+            z_tile: dev.alloc_buffer(chunk_s * chunk_v * 2, Placement::Device)?,
+            row_max: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
+            row_sum: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
+            target_logit: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
+            lse: dev.alloc_buffer((chunk_s * 4).max(16), Placement::Device)?,
+            dummy_bias: dev.alloc_zeroed_buffer(64, Placement::Device)?,
+        })
+    }
+
+    /// Allocates a CCE scratchpad with default dimensions (`128 x 4096`, `~1.0 MiB` total VRAM).
+    ///
+    /// # Errors
+    ///
+    /// Propagates device allocation errors.
+    pub fn with_defaults(dev: &B) -> Result<Self> {
+        Self::allocate(dev, Self::DEFAULT_CHUNK_S, Self::DEFAULT_CHUNK_V)
+    }
+
+    /// Total GPU memory occupied by this CCE scratchpad in bytes.
+    #[must_use]
+    pub fn memory_bytes(&self) -> usize {
+        self.z_tile.len_bytes()
+            + self.row_max.len_bytes()
+            + self.row_sum.len_bytes()
+            + self.target_logit.len_bytes()
+            + self.lse.len_bytes()
+            + self.dummy_bias.len_bytes()
+    }
+}
+
 /// Pre-compiled shared BF16/FP32 training backward & optimizer pipelines bound to a [`Backend`].
 pub struct SharedTrainOps<B: Backend> {
+    bf16_gemm_nt: B::Kernel,
+    bf16_gemm_nt_nax: Option<B::Kernel>,
+    bf16_gemm_nt_nax_bm64: Option<B::Kernel>,
     bf16_gemm_nn: B::Kernel,
     bf16_gemm_nn_nax: Option<B::Kernel>,
     bf16_gemm_nn_nax_bm64: Option<B::Kernel>,
@@ -212,6 +363,17 @@ pub struct SharedTrainOps<B: Backend> {
     bf16_gemv_nn_smallk_vec4: Option<B::Kernel>,
     bf16_gemm_tn_f32: B::Kernel,
     bf16_gemm_tn_f32_nax: Option<B::Kernel>,
+    qmv_nt_4b_bf16: B::Kernel,
+    qmv_nt_8b_bf16: B::Kernel,
+    qmv_nn_4b_bf16: B::Kernel,
+    qmv_nn_8b_bf16: B::Kernel,
+    qmm_nt_4b_bf16: B::Kernel,
+    qmm_nt_8b_bf16: B::Kernel,
+    qmm_nn_4b_bf16: B::Kernel,
+    qmm_nn_8b_bf16: B::Kernel,
+    cce_lse_update_bf16: B::Kernel,
+    cce_loss_finalize_f32: B::Kernel,
+    cce_dlogits_tile_bf16: B::Kernel,
     rmsnorm_bwd_bf16: B::Kernel,
     rope_bwd_bf16: B::Kernel,
     geglu_split_bwd_bf16: B::Kernel,
@@ -244,6 +406,13 @@ impl<B: Backend> SharedTrainOps<B> {
     /// Returns [`BackendError`] if any required kernel is missing from `library`.
     pub fn from_library(library: &B::Library, use_matrix_units: bool) -> Result<Self> {
         Ok(Self {
+            bf16_gemm_nt: library.kernel("bf16_gemm")?,
+            bf16_gemm_nt_nax: use_matrix_units
+                .then(|| library.kernel("bf16_gemm_nax").ok())
+                .flatten(),
+            bf16_gemm_nt_nax_bm64: use_matrix_units
+                .then(|| library.kernel("bf16_gemm_nax_bm64").ok())
+                .flatten(),
             bf16_gemm_nn: library.kernel("bf16_gemm_nn")?,
             bf16_gemm_nn_nax: use_matrix_units
                 .then(|| library.kernel("bf16_gemm_nn_nax").ok())
@@ -257,6 +426,17 @@ impl<B: Backend> SharedTrainOps<B> {
             bf16_gemm_tn_f32_nax: use_matrix_units
                 .then(|| library.kernel("bf16_gemm_tn_f32_nax").ok())
                 .flatten(),
+            qmv_nt_4b_bf16: library.kernel("qmv_nt_4b_bf16")?,
+            qmv_nt_8b_bf16: library.kernel("qmv_nt_8b_bf16")?,
+            qmv_nn_4b_bf16: library.kernel("qmv_nn_4b_bf16")?,
+            qmv_nn_8b_bf16: library.kernel("qmv_nn_8b_bf16")?,
+            qmm_nt_4b_bf16: library.kernel("qmm_nt_4b_bf16")?,
+            qmm_nt_8b_bf16: library.kernel("qmm_nt_8b_bf16")?,
+            qmm_nn_4b_bf16: library.kernel("qmm_nn_4b_bf16")?,
+            qmm_nn_8b_bf16: library.kernel("qmm_nn_8b_bf16")?,
+            cce_lse_update_bf16: library.kernel("cce_lse_update_bf16")?,
+            cce_loss_finalize_f32: library.kernel("cce_loss_finalize_f32")?,
+            cce_dlogits_tile_bf16: library.kernel("cce_dlogits_tile_bf16")?,
             rmsnorm_bwd_bf16: library.kernel("rmsnorm_bwd_bf16")?,
             rope_bwd_bf16: library.kernel("rope_bwd_bf16")?,
             geglu_split_bwd_bf16: library.kernel("geglu_split_bwd_bf16")?,
@@ -842,6 +1022,461 @@ impl<B: Backend> SharedTrainOps<B> {
         enc.set_bytes(2, &c)?;
         enc.dispatch_threadgroups((num_blocks, 1, 1), (256, 1, 1))
     }
+
+    /// Encodes zero-materialization fused QLoRA forward:
+    /// `Y[M, N] = beta * Y + alpha * X[M, K] @ dequant(W[N, K])^T` (`bits` in `{4, 8}`,
+    /// `group_size` in `{32, 64, 128}`).
+    ///
+    /// Automatically dispatches warp-tiled QMV for `1 <= M <= 4` and Metal 4 NAX / CUDA SM80+
+    /// Tensor Core tiled QMM for `M > 4` without materializing BF16 weights in HBM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on unsupported `bits` / `group_size` or invalid
+    /// dimensions.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn qmm_nt_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        y: B::View<'_>,
+        m: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        validate_quant_view("qmm_nt_bf16", w)?;
+        if m == 0 {
+            return Ok(());
+        }
+        let n = w.out_dim as usize;
+        let params = QuantTrainParams {
+            m: m as u32,
+            n: w.out_dim,
+            k: w.in_dim,
+            group_size: w.group_size,
+            alpha,
+            beta,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        if m <= 4 {
+            let kern = if w.bits == 4 {
+                &self.qmv_nt_4b_bf16
+            } else {
+                &self.qmv_nt_8b_bf16
+            };
+            enc.set_kernel(kern)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, w.w_q)?;
+            enc.set_buffer(2, w.scales)?;
+            enc.set_buffer(3, w.biases)?;
+            enc.set_buffer(4, y)?;
+            enc.set_bytes(5, &params)?;
+            return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        }
+        let kern = if w.bits == 4 {
+            &self.qmm_nt_4b_bf16
+        } else {
+            &self.qmm_nt_8b_bf16
+        };
+        enc.set_kernel(kern)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, w.w_q)?;
+        enc.set_buffer(2, w.scales)?;
+        enc.set_buffer(3, w.biases)?;
+        enc.set_buffer(4, y)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
+    }
+
+    /// Encodes zero-materialization fused QLoRA backward:
+    /// `dX[M, K] = beta * dX + alpha * dY[M, N] @ dequant(W[N, K])` (`bits` in `{4, 8}`,
+    /// `group_size` in `{32, 64, 128}`).
+    ///
+    /// Automatically dispatches coalesced Split-N QMV for `M == 1` and Metal 4 NAX / CUDA SM80+
+    /// Tensor Core tiled QMM for `M > 1` with zero HBM dequantization buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on unsupported `bits` / `group_size` or invalid
+    /// dimensions.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn qmm_nn_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dy: B::View<'_>,
+        w: QuantView<'_, B>,
+        dx: B::View<'_>,
+        m: usize,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        validate_quant_view("qmm_nn_bf16", w)?;
+        if m == 0 {
+            return Ok(());
+        }
+        let k = w.in_dim as usize;
+        let params = QuantTrainParams {
+            m: m as u32,
+            n: w.out_dim,
+            k: w.in_dim,
+            group_size: w.group_size,
+            alpha,
+            beta,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        if m == 1 {
+            let kern = if w.bits == 4 {
+                &self.qmv_nn_4b_bf16
+            } else {
+                &self.qmv_nn_8b_bf16
+            };
+            enc.set_kernel(kern)?;
+            enc.set_buffer(0, dy)?;
+            enc.set_buffer(1, w.w_q)?;
+            enc.set_buffer(2, w.scales)?;
+            enc.set_buffer(3, w.biases)?;
+            enc.set_buffer(4, dx)?;
+            enc.set_bytes(5, &params)?;
+            return enc.dispatch_threadgroups((k.div_ceil(64), 1, 1), (8, 32, 1));
+        }
+        let kern = if w.bits == 4 {
+            &self.qmm_nn_4b_bf16
+        } else {
+            &self.qmm_nn_8b_bf16
+        };
+        enc.set_kernel(kern)?;
+        enc.set_buffer(0, dy)?;
+        enc.set_buffer(1, w.w_q)?;
+        enc.set_buffer(2, w.scales)?;
+        enc.set_buffer(3, w.biases)?;
+        enc.set_buffer(4, dx)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups((k.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    fn encode_bf16_gemm_nt(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        dummy_bias: B::View<'_>,
+        out: B::View<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+        is_cuda: bool,
+    ) -> Result<()> {
+        let m_u32 = m as u32;
+        let n_u32 = n as u32;
+        let k_u32 = k as u32;
+        let has_bias = 0_u32;
+        if is_cuda {
+            if let Some(nax) = &self.bf16_gemm_nt_nax
+                && m >= 64
+                && n >= 64
+            {
+                batch.set_kernel(nax)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w)?;
+                batch.set_buffer(2, dummy_bias)?;
+                batch.set_buffer(3, out)?;
+                batch.set_bytes(4, &m_u32)?;
+                batch.set_bytes(5, &k_u32)?;
+                batch.set_bytes(6, &n_u32)?;
+                batch.set_bytes(7, &has_bias)?;
+                return batch
+                    .dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1));
+            }
+            batch.set_kernel(&self.bf16_gemm_nt)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w)?;
+            batch.set_buffer(2, dummy_bias)?;
+            batch.set_buffer(3, out)?;
+            batch.set_bytes(4, &m_u32)?;
+            batch.set_bytes(5, &k_u32)?;
+            batch.set_bytes(6, &n_u32)?;
+            batch.set_bytes(7, &has_bias)?;
+            return batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
+        }
+
+        if let Some(nax64) = &self.bf16_gemm_nt_nax_bm64
+            && m >= 64
+            && n >= 64
+        {
+            batch.set_kernel(nax64)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w)?;
+            batch.set_buffer(2, dummy_bias)?;
+            batch.set_buffer(3, out)?;
+            batch.set_bytes(4, &m_u32)?;
+            batch.set_bytes(5, &k_u32)?;
+            batch.set_bytes(6, &n_u32)?;
+            batch.set_bytes(7, &has_bias)?;
+            return batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1));
+        }
+        if let Some(nax) = &self.bf16_gemm_nt_nax {
+            batch.set_kernel(nax)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w)?;
+            batch.set_buffer(2, dummy_bias)?;
+            batch.set_buffer(3, out)?;
+            batch.set_bytes(4, &m_u32)?;
+            batch.set_bytes(5, &k_u32)?;
+            batch.set_bytes(6, &n_u32)?;
+            batch.set_bytes(7, &has_bias)?;
+            return batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
+        }
+        batch.set_kernel(&self.bf16_gemm_nt)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w)?;
+        batch.set_buffer(2, dummy_bias)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &m_u32)?;
+        batch.set_bytes(5, &k_u32)?;
+        batch.set_bytes(6, &n_u32)?;
+        batch.set_bytes(7, &has_bias)?;
+        batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))
+    }
+
+    /// Encodes Apple Cut Cross-Entropy (CCE) fused chunked LM-Head forward loss + exact backward
+    /// into ONE GPU command batch without materializing `[S, V]` logits (`clade:RES-233`, P1).
+    ///
+    /// - Supports arbitrary large vocabularies (`V = 151,936+`, `262,144+`) using only
+    ///   `scratch.memory_bytes()` (`~1.0 MiB` default) of logit workspace.
+    /// - Supports `CCE_IGNORE_INDEX` (`u32::MAX`) for prompt masking, per-token `row_weights`,
+    ///   `ReadoutLossMode::CrossEntropy` & `ReadoutLossMode::Linear` (token-level RL/GRPO/DPO),
+    ///   optional Gemma softcap + temperature, and optional FP32 `d_lm_head_f32` accumulation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid parameters or buffer slicing errors.
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::too_many_lines
+    )]
+    pub fn chunked_ce_bwd_bf16(
+        &self,
+        batch: &mut B::Batch,
+        hidden: &B::Buffer,
+        lm_head_w: &B::Buffer,
+        targets: &B::Buffer,
+        row_weights: &B::Buffer,
+        d_hidden: &B::Buffer,
+        d_lm_head_f32: Option<&B::Buffer>,
+        loss_out: &B::Buffer,
+        logprob_out: &B::Buffer,
+        scratch: &CceScratch<B>,
+        params: &CceParams,
+    ) -> Result<()> {
+        if !params.temperature.is_finite() || params.temperature <= 0.0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_ce_bwd_bf16",
+                reason: "requires finite temperature > 0".to_owned(),
+            });
+        }
+        if matches!(params.mode, ReadoutLossMode::ScoreEmd) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "chunked_ce_bwd_bf16",
+                reason: "ScoreEmd is only supported by readout_ce_bwd_bf16".to_owned(),
+            });
+        }
+        if params.seq_len == 0 || params.vocab == 0 || params.hidden_dim == 0 {
+            return Ok(());
+        }
+
+        let s_total = params.seq_len;
+        let v_total = params.vocab;
+        let d = params.hidden_dim;
+        let chunk_s = scratch.chunk_s;
+        let chunk_v = scratch.chunk_v;
+        let single_v_tile = v_total <= chunk_v;
+
+        let mut s0 = 0_usize;
+        while s0 < s_total {
+            let cs = (s_total - s0).min(chunk_s);
+            let h_chunk = hidden.slice(s0 * d * 2, cs * d * 2)?;
+            let dh_chunk = d_hidden.slice(s0 * d * 2, cs * d * 2)?;
+            let tgt_chunk = targets.slice(s0 * 4, cs * 4)?;
+            let wt_chunk = row_weights.slice(s0 * 4, cs * 4)?;
+            let loss_chunk = loss_out.slice(s0 * 4, cs * 4)?;
+            let lp_chunk = logprob_out.slice(s0 * 4, cs * 4)?;
+
+            // Pass 1: sweep vocabulary tiles to accumulate exact online FP32 LSE & target_logit
+            let mut v0 = 0_usize;
+            while v0 < v_total {
+                let cv = (v_total - v0).min(chunk_v);
+                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
+                self.encode_bf16_gemm_nt(
+                    batch,
+                    B::reborrow(h_chunk),
+                    w_tile,
+                    scratch.dummy_bias.view(),
+                    B::reborrow(z_view),
+                    cs,
+                    cv,
+                    d,
+                    scratch.is_cuda,
+                )?;
+                batch.barrier()?;
+
+                let tp = CceTileParams {
+                    rows: cs as u32,
+                    chunk_v: cv as u32,
+                    v_offset: v0 as u32,
+                    mode: params.mode as u32,
+                    softcap: params.softcap,
+                    temperature: params.temperature,
+                    is_first: u32::from(v0 == 0),
+                    _pad: 0,
+                };
+                batch.set_kernel(&self.cce_lse_update_bf16)?;
+                batch.set_buffer(0, z_view)?;
+                batch.set_buffer(1, B::reborrow(tgt_chunk))?;
+                batch.set_buffer(2, scratch.row_max.view())?;
+                batch.set_buffer(3, scratch.row_sum.view())?;
+                batch.set_buffer(4, scratch.target_logit.view())?;
+                batch.set_bytes(5, &tp)?;
+                batch.dispatch_threadgroups((1, cs, 1), (256, 1, 1))?;
+                batch.barrier()?;
+
+                v0 += cv;
+            }
+
+            // Finalize per-token LSE, logprob, and scalar loss
+            let fin_p = CceTileParams {
+                rows: cs as u32,
+                chunk_v: 0,
+                v_offset: 0,
+                mode: params.mode as u32,
+                softcap: params.softcap,
+                temperature: params.temperature,
+                is_first: 0,
+                _pad: 0,
+            };
+            batch.set_kernel(&self.cce_loss_finalize_f32)?;
+            batch.set_buffer(0, scratch.row_max.view())?;
+            batch.set_buffer(1, scratch.row_sum.view())?;
+            batch.set_buffer(2, scratch.target_logit.view())?;
+            batch.set_buffer(3, B::reborrow(tgt_chunk))?;
+            batch.set_buffer(4, B::reborrow(wt_chunk))?;
+            batch.set_buffer(5, scratch.lse.view())?;
+            batch.set_buffer(6, lp_chunk)?;
+            batch.set_buffer(7, loss_chunk)?;
+            batch.set_bytes(8, &fin_p)?;
+            batch.dispatch_threads((cs, 1, 1), (cs.min(256), 1, 1))?;
+            batch.barrier()?;
+
+            // Pass 2: stream exact `d_logits` tiles into `d_hidden` (+ optional `d_lm_head_f32`)
+            let mut v0 = 0_usize;
+            while v0 < v_total {
+                let cv = (v_total - v0).min(chunk_v);
+                let w_tile = lm_head_w.slice(v0 * d * 2, cv * d * 2)?;
+                let z_view = scratch.z_tile.slice(0, cs * cv * 2)?;
+                if !single_v_tile {
+                    self.encode_bf16_gemm_nt(
+                        batch,
+                        B::reborrow(h_chunk),
+                        B::reborrow(w_tile),
+                        scratch.dummy_bias.view(),
+                        B::reborrow(z_view),
+                        cs,
+                        cv,
+                        d,
+                        scratch.is_cuda,
+                    )?;
+                    batch.barrier()?;
+                }
+
+                let tp = CceTileParams {
+                    rows: cs as u32,
+                    chunk_v: cv as u32,
+                    v_offset: v0 as u32,
+                    mode: params.mode as u32,
+                    softcap: params.softcap,
+                    temperature: params.temperature,
+                    is_first: 0,
+                    _pad: 0,
+                };
+                batch.set_kernel(&self.cce_dlogits_tile_bf16)?;
+                batch.set_buffer(0, B::reborrow(z_view))?;
+                batch.set_buffer(1, scratch.lse.view())?;
+                batch.set_buffer(2, B::reborrow(tgt_chunk))?;
+                batch.set_buffer(3, B::reborrow(wt_chunk))?;
+                batch.set_bytes(4, &tp)?;
+                batch.dispatch_threads((cv, cs, 1), (cv.min(256), 1, 1))?;
+                batch.barrier()?;
+
+                let dh_beta = if v0 == 0 { 0.0 } else { 1.0 };
+                self.bf16_gemm_nn(
+                    batch,
+                    B::reborrow(z_view),
+                    w_tile,
+                    B::reborrow(dh_chunk),
+                    cs,
+                    cv,
+                    d,
+                    1.0,
+                    dh_beta,
+                    false,
+                )?;
+                if let Some(dw_buf) = d_lm_head_f32 {
+                    let dw_tile = dw_buf.slice(v0 * d * 4, cv * d * 4)?;
+                    self.bf16_gemm_tn_f32(
+                        batch,
+                        z_view,
+                        B::reborrow(h_chunk),
+                        dw_tile,
+                        cv,
+                        cs,
+                        d,
+                        1.0,
+                        1.0,
+                        false,
+                    )?;
+                }
+                batch.barrier()?;
+
+                v0 += cv;
+            }
+
+            s0 += cs;
+        }
+        Ok(())
+    }
+}
+
+fn validate_quant_view<B: Backend>(kernel: &'static str, w: QuantView<'_, B>) -> Result<()> {
+    if w.bits != 4 && w.bits != 8 {
+        return Err(BackendError::InvalidArgs {
+            kernel,
+            reason: format!("unsupported quant bits={} (expected 4 or 8)", w.bits),
+        });
+    }
+    if !matches!(w.group_size, 32 | 64 | 128) {
+        return Err(BackendError::InvalidArgs {
+            kernel,
+            reason: format!(
+                "unsupported group_size={} (expected 32, 64, or 128)",
+                w.group_size
+            ),
+        });
+    }
+    if w.out_dim == 0 || w.in_dim == 0 || !w.in_dim.is_multiple_of(w.group_size) {
+        return Err(BackendError::InvalidArgs {
+            kernel,
+            reason: format!(
+                "invalid quantized weight dims [{}, {}] for group_size={}",
+                w.out_dim, w.in_dim, w.group_size
+            ),
+        });
+    }
+    Ok(())
 }
 
 fn validate_sdpa_params(p: &SdpaBwdParams) -> Result<()> {
