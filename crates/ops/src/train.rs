@@ -387,6 +387,7 @@ pub struct SharedTrainOps<B: Backend> {
     readout_ce_bwd_bf16: B::Kernel,
     adamw_step_f32: B::Kernel,
     grad_norm_sq_f32: B::Kernel,
+    bm64_min_m: usize,
 }
 
 impl<B: Backend> fmt::Debug for SharedTrainOps<B> {
@@ -394,36 +395,77 @@ impl<B: Backend> fmt::Debug for SharedTrainOps<B> {
         f.debug_struct("SharedTrainOps")
             .field("has_gemm_nn_nax", &self.bf16_gemm_nn_nax.is_some())
             .field("has_gemm_tn_nax", &self.bf16_gemm_tn_f32_nax.is_some())
+            .field("bm64_min_m", &self.bm64_min_m)
             .finish_non_exhaustive()
     }
 }
 
 impl<B: Backend> SharedTrainOps<B> {
+    /// Returns whether `dev` supports matrix-unit training kernels (Apple Metal 4 NAX or NVIDIA
+    /// CUDA SM75+ Tensor Cores — native BF16 `m16n8k16` on SM80+, clamped FP16 `m16n8k8` on SM75).
+    #[must_use]
+    pub fn supports_matrix_units(dev: &B) -> bool {
+        let caps = dev.caps();
+        caps.has_matrix_units
+            || (caps.kind == DeviceKind::Cuda
+                && caps
+                    .compute_capability
+                    .is_some_and(|(maj, min)| maj > 7 || (maj == 7 && min >= 5)))
+    }
+
+    /// Resolves all training backward & optimizer kernels from a loaded `tensa-ops` library and
+    /// applies the persisted per-GPU micro-autotune profile (`clade:RES-233`, P2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if any required kernel is missing from `library`.
+    pub fn from_library_autotuned(dev: &B, library: &B::Library) -> Result<Self> {
+        let mut ops = Self::from_library_with_caps(
+            library,
+            Self::supports_matrix_units(dev),
+            dev.caps().has_matrix_units,
+        )?;
+        let profile = crate::autotune::load_or_probe_profile(dev, &ops);
+        ops.bm64_min_m = profile.bm64_min_m;
+        Ok(ops)
+    }
+
     /// Resolves all training backward & optimizer kernels from a loaded `tensa-ops` library.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError`] if any required kernel is missing from `library`.
     pub fn from_library(library: &B::Library, use_matrix_units: bool) -> Result<Self> {
+        Self::from_library_with_caps(library, use_matrix_units, use_matrix_units)
+    }
+
+    fn from_library_with_caps(
+        library: &B::Library,
+        use_train_matrix_units: bool,
+        use_dense_nt_nax: bool,
+    ) -> Result<Self> {
         Ok(Self {
             bf16_gemm_nt: library.kernel("bf16_gemm")?,
-            bf16_gemm_nt_nax: use_matrix_units
+            // `bf16_gemm_nax` uses SM80+ `cp.async` on CUDA (falls back to SIMT on SM75),
+            // whereas `bf16_gemm` has a native Turing SM75 FP16 Tensor Core path. Only bind
+            // `bf16_gemm_nax` when `use_dense_nt_nax` (SM80+ or Metal 4 NAX) is true!
+            bf16_gemm_nt_nax: use_dense_nt_nax
                 .then(|| library.kernel("bf16_gemm_nax").ok())
                 .flatten(),
-            bf16_gemm_nt_nax_bm64: use_matrix_units
+            bf16_gemm_nt_nax_bm64: use_dense_nt_nax
                 .then(|| library.kernel("bf16_gemm_nax_bm64").ok())
                 .flatten(),
             bf16_gemm_nn: library.kernel("bf16_gemm_nn")?,
-            bf16_gemm_nn_nax: use_matrix_units
+            bf16_gemm_nn_nax: use_train_matrix_units
                 .then(|| library.kernel("bf16_gemm_nn_nax").ok())
                 .flatten(),
-            bf16_gemm_nn_nax_bm64: use_matrix_units
+            bf16_gemm_nn_nax_bm64: use_train_matrix_units
                 .then(|| library.kernel("bf16_gemm_nn_nax_bm64").ok())
                 .flatten(),
             bf16_gemv_nn_vec4: library.kernel("bf16_gemv_nn_vec4").ok(),
             bf16_gemv_nn_smallk_vec4: library.kernel("bf16_gemv_nn_smallk_vec4").ok(),
             bf16_gemm_tn_f32: library.kernel("bf16_gemm_tn_f32")?,
-            bf16_gemm_tn_f32_nax: use_matrix_units
+            bf16_gemm_tn_f32_nax: use_train_matrix_units
                 .then(|| library.kernel("bf16_gemm_tn_f32_nax").ok())
                 .flatten(),
             qmv_nt_4b_bf16: library.kernel("qmv_nt_4b_bf16")?,
@@ -443,24 +485,80 @@ impl<B: Backend> SharedTrainOps<B> {
             swiglu_split_bwd_bf16: library.kernel("swiglu_split_bwd_bf16")?,
             sdpa_bwd_dq_lse_bf16: library.kernel("sdpa_bwd_dq_lse_bf16")?,
             sdpa_bwd_dq_lse_bf16_vec4: library.kernel("sdpa_bwd_dq_lse_bf16_vec4").ok(),
-            sdpa_bwd_dq_lse_nax_bf16: use_matrix_units
+            sdpa_bwd_dq_lse_nax_bf16: use_train_matrix_units
                 .then(|| library.kernel("sdpa_bwd_dq_lse_nax_bf16").ok())
                 .flatten(),
             sdpa_bwd_dkv_bf16: library.kernel("sdpa_bwd_dkv_bf16")?,
             sdpa_bwd_dkv_bf16_vec4: library.kernel("sdpa_bwd_dkv_bf16_vec4").ok(),
-            sdpa_bwd_dkv_nax_bf16: use_matrix_units
+            sdpa_bwd_dkv_nax_bf16: use_train_matrix_units
                 .then(|| library.kernel("sdpa_bwd_dkv_nax_bf16").ok())
                 .flatten(),
             readout_ce_bwd_bf16: library.kernel("readout_ce_bwd_bf16")?,
             adamw_step_f32: library.kernel("adamw_step_f32")?,
             grad_norm_sq_f32: library.kernel("grad_norm_sq_f32")?,
+            bm64_min_m: crate::autotune::DEFAULT_BM64_MIN_M,
         })
     }
 
-    /// Whether Metal 4 NAX fast-path kernels are active for `NN` and `TN` GEMMs.
+    /// Whether Metal 4 NAX / CUDA Tensor Core fast-path kernels are active for `NN` and `TN` GEMMs.
     #[must_use]
     pub const fn has_nax_gemm(&self) -> bool {
         self.bf16_gemm_nn_nax.is_some() && self.bf16_gemm_tn_f32_nax.is_some()
+    }
+
+    /// Whether both `BM=32` and `BM=64` matrix-unit `NN` GEMM kernels are available for autotuning.
+    #[must_use]
+    pub const fn has_bm64_nn_kernel(&self) -> bool {
+        self.bf16_gemm_nn_nax.is_some() && self.bf16_gemm_nn_nax_bm64.is_some()
+    }
+
+    /// Active autotuned `M` threshold for switching `bf16_gemm_nn` to `BM=64`.
+    #[must_use]
+    pub const fn bm64_min_m(&self) -> usize {
+        self.bm64_min_m
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn bf16_gemm_nn_with_tile<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        y: B::View<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+        alpha: f32,
+        beta: f32,
+        use_bm64: bool,
+    ) -> Result<()> {
+        let params = GemmTrainParams {
+            m: m as u32,
+            k: k as u32,
+            n: n as u32,
+            alpha,
+            beta,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        if use_bm64 && let Some(nax64) = &self.bf16_gemm_nn_nax_bm64 {
+            enc.set_kernel(nax64)?;
+            enc.set_buffer(0, a)?;
+            enc.set_buffer(1, b)?;
+            enc.set_buffer(2, y)?;
+            enc.set_bytes(3, &params)?;
+            enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1))
+        } else if let Some(nax) = &self.bf16_gemm_nn_nax {
+            enc.set_kernel(nax)?;
+            enc.set_buffer(0, a)?;
+            enc.set_buffer(1, b)?;
+            enc.set_buffer(2, y)?;
+            enc.set_bytes(3, &params)?;
+            enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
+        } else {
+            self.bf16_gemm_nn(enc, a, b, y, m, k, n, alpha, beta, true)
+        }
     }
 
     /// Encodes `Y[M, N] = beta * Y + alpha * A[M, K] @ B[K, N]` (all BF16, FP32 accumulation).
@@ -522,7 +620,7 @@ impl<B: Backend> SharedTrainOps<B> {
             }
         }
         if !force_portable
-            && m >= 48
+            && m >= self.bm64_min_m
             && n >= 64
             && let Some(nax64) = &self.bf16_gemm_nn_nax_bm64
         {

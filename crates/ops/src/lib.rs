@@ -13,12 +13,14 @@
 //! dispatches incur zero allocations, zero locks, and zero string lookups.
 #![forbid(unsafe_code)]
 
+pub mod autotune;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod train;
 
+pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
 #[cfg(feature = "cuda")]
 pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,

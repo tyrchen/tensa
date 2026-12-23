@@ -214,16 +214,85 @@ __device__ __forceinline__ T simd_min(T v) {
 }
 
 // ---------------------------------------------------------------------------
-// SM80+ BF16 Tensor Core MMA (`mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`)
+// SM75+ Tensor Core MMA helpers:
+// - SM80+ (Ampere/Ada/Hopper/Blackwell): native BF16 `mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32`
+// - SM75 (Turing T4): clamped FP16 in SMEM + 2x native `mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32`
+//   (65 TFLOPS FP16 Tensor Core, exact 10-bit mantissa >= BF16's 7-bit mantissa, FP32 accumulation).
 // Computes D[16, 8] = A[16, 16] @ B[8, 16]^T + C[16, 8] where A is row-major and B is row-major
 // [8, 16] (i.e. col-major [16, 8]).
 // ---------------------------------------------------------------------------
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 __device__ __forceinline__ uint tensa_pack_bf16x2(ushort lo, ushort hi) {
     return static_cast<uint>(lo) | (static_cast<uint>(hi) << 16);
 }
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+__device__ __forceinline__ ushort tensa_bf16_to_tc_smem(bf16_t bits) {
+#if __CUDA_ARCH__ >= 800
+    return bits;
+#else
+    float f = bf16_to_f32(bits);
+    f = fminf(fmaxf(f, -65504.0f), 65504.0f);
+    return f32_to_f16(f);
+#endif
+}
+
+__device__ __forceinline__ ushort tensa_f32_to_tc_smem(float f) {
+#if __CUDA_ARCH__ >= 800
+    return f32_to_bf16(f);
+#else
+    f = fminf(fmaxf(f, -65504.0f), 65504.0f);
+    return f32_to_f16(f);
+#endif
+}
+
+__device__ __forceinline__ void tensa_mma_m16n8k16_tc(
+    float (&d)[4],
+    const uint (&a)[4],
+    const uint (&b)[2],
+    const float (&c)[4]
+) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5, %6, %7}, "
+        "{%8, %9}, "
+        "{%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "r"(b[0]), "r"(b[1]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+#else
+    float tmp[4];
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5}, "
+        "{%6}, "
+        "{%7, %8, %9, %10};\n"
+        : "=f"(tmp[0]), "=f"(tmp[1]), "=f"(tmp[2]), "=f"(tmp[3])
+        : "r"(a[0]), "r"(a[1]),
+          "r"(b[0]),
+          "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3])
+    );
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, "
+        "{%4, %5}, "
+        "{%6}, "
+        "{%7, %8, %9, %10};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[2]), "r"(a[3]),
+          "r"(b[1]),
+          "f"(tmp[0]), "f"(tmp[1]), "f"(tmp[2]), "f"(tmp[3])
+    );
+#endif
+}
+#endif
+
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 // Hardware round-to-nearest-even float2 -> packed bf16x2 (SM80+ single instruction).
 __device__ __forceinline__ uint tensa_f32x2_to_bf16x2(float lo, float hi) {
     uint out;

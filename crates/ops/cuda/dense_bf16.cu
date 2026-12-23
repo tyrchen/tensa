@@ -492,6 +492,87 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm(
     tensa_bf16_detail::store_warp_mma_bf16<1>(
         y, bias, row0, col0, warp_m_row, warp_n_row, m_dim, n_dim, has_bias, lane, c
     );
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+    // Turing SM75 native FP16 Tensor Core path (`mma.sync.m16n8k8.f32.f16.f16.f32`, 65 TFLOPS on T4):
+    // converts BF16 inputs to clamped FP16 once on SMEM store, then runs back-to-back Tensor Core MMAs
+    // with FP32 accumulation (zero register/conversion overhead inside the inner MMA loop).
+    constexpr uint BK_PAD = 36u;
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+    const uint warp_m_row = (sgitg >> 1) * 16u;
+    const uint warp_n_row = (sgitg & 1u) * 32u;
+
+    __shared__ ushort sA[BM * BK_PAD];
+    __shared__ ushort sB[BN * BK_PAD];
+    float c[1][4][4] = {{{0.f}}};
+
+    for (uint k0 = 0u; k0 < k_dim; k0 += BK) {
+        const uint gr = row0 + r_load;
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) {
+            const uint gk = k0 + c_off + i;
+            sA[r_load * BK_PAD + c_off + i] = (gr < m_dim && gk < k_dim)
+                ? tensa_bf16_to_tc_smem(__ldg(x + static_cast<ulong>(gr) * k_dim + gk))
+                : 0u;
+        }
+#pragma unroll
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint rb = r_load + s * 32u;
+            const uint gc = col0 + rb;
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint gk = k0 + c_off + i;
+                sB[rb * BK_PAD + c_off + i] = (gc < n_dim && gk < k_dim)
+                    ? tensa_bf16_to_tc_smem(__ldg(w + static_cast<ulong>(gc) * k_dim + gk))
+                    : 0u;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (uint kk = 0u; kk < BK; kk += 16u) {
+            const uint c0 = kk + tid4 * 2u;
+            const uint c1 = c0 + 8u;
+            const ushort* ap0 = sA + (warp_m_row + gid) * BK_PAD;
+            const ushort* ap1 = sA + (warp_m_row + gid + 8u) * BK_PAD;
+            const uint af[4] = {
+                tensa_pack_bf16x2(ap0[c0], ap0[c0 + 1u]),
+                tensa_pack_bf16x2(ap1[c0], ap1[c0 + 1u]),
+                tensa_pack_bf16x2(ap0[c1], ap0[c1 + 1u]),
+                tensa_pack_bf16x2(ap1[c1], ap1[c1 + 1u]),
+            };
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const ushort* bp = sB + (warp_n_row + static_cast<uint>(ni) * 8u + gid) * BK_PAD;
+                const uint bf[2] = {
+                    tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
+                    tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
+                };
+                tensa_mma_m16n8k16_tc(c[0][ni], af, bf, c[0][ni]);
+            }
+        }
+        __syncthreads();
+    }
+
+    const uint gr0 = row0 + warp_m_row + gid;
+    const uint gr1 = gr0 + 8u;
+#pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        const uint gc0 = col0 + warp_n_row + static_cast<uint>(ni) * 8u + tid4 * 2u;
+        const uint gc1 = gc0 + 1u;
+        const float b0 = (has_bias != 0u && gc0 < n_dim) ? bf16_to_f32(__ldg(bias + gc0)) : 0.0f;
+        const float b1 = (has_bias != 0u && gc1 < n_dim) ? bf16_to_f32(__ldg(bias + gc1)) : 0.0f;
+        if (gr0 < m_dim) {
+            const ulong base = static_cast<ulong>(gr0) * n_dim;
+            if (gc0 < n_dim) y[base + gc0] = f32_to_bf16(c[0][ni][0] + b0);
+            if (gc1 < n_dim) y[base + gc1] = f32_to_bf16(c[0][ni][1] + b1);
+        }
+        if (gr1 < m_dim) {
+            const ulong base = static_cast<ulong>(gr1) * n_dim;
+            if (gc0 < n_dim) y[base + gc0] = f32_to_bf16(c[0][ni][2] + b0);
+            if (gc1 < n_dim) y[base + gc1] = f32_to_bf16(c[0][ni][3] + b1);
+        }
+    }
 #else
     __shared__ ushort sA[BM * 40u];
     __shared__ ushort sB[BN * 40u];

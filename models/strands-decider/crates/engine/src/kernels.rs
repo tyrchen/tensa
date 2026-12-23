@@ -250,7 +250,7 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             vision_bidir_sdpa_d64_bf16: lib.kernel("vision_bidir_sdpa_d64_bf16")?,
             vision_bidir_sdpa_general_bf16: lib.kernel("vision_bidir_sdpa_general_bf16")?,
             vision_pool_scale_bf16: lib.kernel("vision_pool_scale_bf16")?,
-            train_ops: SharedTrainOps::from_library(&ops, has_matrix_units)?,
+            train_ops: SharedTrainOps::from_library_autotuned(dev, &ops)?,
             add_cols_bf16: lib.kernel("add_cols_bf16")?,
             extract_cols_bf16: lib.kernel("extract_cols_bf16")?,
             qkv_norm_rope_split_bwd_bf16: lib.kernel("qkv_norm_rope_split_bwd_bf16")?,

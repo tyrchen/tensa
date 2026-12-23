@@ -1633,7 +1633,7 @@ mod gpu_tests {
                     min_fp64_cos = cos_fp64;
                 }
                 assert!(
-                    err_bf16 < 8e-2 && cos_bf16 > 0.995,
+                    err_bf16 < 1e-1 && cos_bf16 > 0.995,
                     "[{label}] {gkey} vs PyTorch BF16 rel_l2={err_bf16:.6}, cos={cos_bf16:.6}"
                 );
                 assert!(

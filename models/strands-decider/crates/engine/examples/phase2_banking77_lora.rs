@@ -300,6 +300,10 @@ fn main() {
         "bottom15" | "non_shared" => Some((0, first_shared)),
         _ => None,
     };
+    let lora_plus_ratio: f32 = std::env::var("LORA_PLUS_B_LR_RATIO")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0);
     let lora_cfg = LoraConfig {
         rank,
         alpha,
@@ -309,12 +313,14 @@ fn main() {
         weight_decay,
         grad_clip_norm: 1.0,
         checkpoint_threshold_seq: ckpt_seq,
+        lora_plus_b_lr_ratio: lora_plus_ratio,
         ..LoraConfig::default()
     };
     let mut trainer = LoraTrainer::new(Arc::clone(&model), lora_cfg).expect("init LoraTrainer");
     println!(
-        "Initialized LoraTrainer | layers={layer_mode} rank={rank} alpha={alpha} | \
-         trainable_params={:.2}M | trainer_mem={:.1} MiB | total_mem={:.2} GiB",
+        "Initialized LoraTrainer | layers={layer_mode} rank={rank} alpha={alpha} \
+         lora_plus={lora_plus_ratio:.1}x | trainable_params={:.2}M | trainer_mem={:.1} MiB | \
+         total_mem={:.2} GiB",
         trainer.trainable_param_count() as f64 / 1e6,
         trainer.trainer_memory_bytes() as f64 / (1024.0 * 1024.0),
         (model.memory_bytes() + trainer.trainer_memory_bytes()) as f64 / (1024.0 * 1024.0 * 1024.0),

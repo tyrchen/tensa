@@ -1004,14 +1004,50 @@ TENSA_KERNEL bf16_gemv_nn_smallk_vec4(
 }
 
 // ============================================================================
-// 9. SM80+ BF16 Tensor Core (`mma.sync.m16n8k16`) Backward GEMM & SDPA Kernels
+// 9. SM75+ Tensor Core (`m16n8k16` BF16 on SM80+ / `m16n8k8` FP16 on SM75) Backward GEMM & SDPA
 // ============================================================================
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 
-// Generic SM80+ BF16 Tensor Core MMA core for `sA[BM][BK_PAD]` and `sB_T[BN][BK_PAD]` (both
-// row-major in K, padded to eliminate SMEM bank conflicts). 4 warps = 2x2 warp layout, each warp
-// computing `(M_TILES * 16) x 32` (`M_TILES` in {1, 2}, `N_TILES = 4`) across `BK = 32`.
+#if __CUDA_ARCH__ < 800
+// Block-level exact power-of-2 exponent scaler for SM75 FP16 Tensor Core backward GEMMs:
+// shifts small BF16 gradients (e.g. 1e-5 in GRPO layer-0 backward, which would otherwise fall
+// into FP16 subnormals < 6.1e-5) into FP16 normal range (~[2^0, 2^10]) with zero mantissa
+// rounding error, giving Turing FP16 Tensor Cores full BF16 dynamic range + 10-bit precision.
+__device__ __forceinline__ void tensa_sm75_pow2_scale(
+    float tile_max,
+    float& scale,
+    float& inv_scale
+) {
+    if (tile_max <= 0.0f || !isfinite(tile_max)) {
+        scale = 1.0f;
+        inv_scale = 1.0f;
+        return;
+    }
+    int exp_v = static_cast<int>((__float_as_uint(tile_max) >> 23) & 0xffu) - 127;
+    int shift = 6 - exp_v;
+    shift = max(-60, min(60, shift));
+    scale = __uint_as_float(static_cast<uint>(shift + 127) << 23);
+    inv_scale = __uint_as_float(static_cast<uint>((-shift) + 127) << 23);
+}
+
+// 4-warp (128-thread) CTA max reduction using a 4-float shared scratch array.
+__device__ __forceinline__ float tensa_sm75_block_max4(
+    float local_max,
+    uint warp_id,
+    uint lane,
+    float* s_wmax
+) {
+    float wm = simd_max(local_max);
+    if (lane == 0u) s_wmax[warp_id] = wm;
+    __syncthreads();
+    return fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+}
+#endif
+
+// Generic SM75+ Tensor Core MMA core for `sA[BM][BK_PAD]` and `sB_T[BN][BK_PAD]` (both row-major
+// in K, storing BF16 on SM80+ or clamped FP16 on SM75, padded to eliminate SMEM bank conflicts).
+// 4 warps = 2x2 warp layout, each warp computing `(M_TILES * 16) x 32` across `BK = 32`.
 template <int M_TILES, uint BK_PAD>
 __device__ __forceinline__ void train_mma_warp_k32(
     const bf16_t* sA,
@@ -1047,7 +1083,7 @@ __device__ __forceinline__ void train_mma_warp_k32(
             b_frag[1] = tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]);
 #pragma unroll
             for (int mi = 0; mi < M_TILES; ++mi) {
-                tensa_mma_m16n8k16_bf16(c[mi][ni], a_frag[mi], b_frag, c[mi][ni]);
+                tensa_mma_m16n8k16_tc(c[mi][ni], a_frag[mi], b_frag, c[mi][ni]);
             }
         }
     }
@@ -1082,6 +1118,9 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_nn_nax(
 
     __shared__ bf16_t sA[BM * BK_PAD];
     __shared__ bf16_t sB_T[BN * BK_PAD];
+#if __CUDA_ARCH__ < 800
+    __shared__ float sWMax[4];
+#endif
 
     float c[1][4][4];
 #pragma unroll
@@ -1091,6 +1130,33 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_nn_nax(
             c[0][ni][r] = 0.0f;
 
     for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+#if __CUDA_ARCH__ < 800
+        float av[8];
+        float lmax = 0.0f;
+#pragma unroll
+        for (uint t = 0u; t < 8u; ++t) {
+            uint idx = tid + t * 128u;
+            uint lr = idx >> 5;
+            uint lk = idx & 31u;
+            uint gr = row0 + lr;
+            uint gk = k0 + lk;
+            float v = (gr < p.m && gk < p.k)
+                ? bf16_to_f32(__ldg(a + static_cast<ulong>(gr) * p.k + gk))
+                : 0.0f;
+            av[t] = v;
+            lmax = fmaxf(lmax, fabsf(v));
+        }
+        float bmax = tensa_sm75_block_max4(lmax, warp_id, lane, sWMax);
+        float sc_a, inv_sc_a;
+        tensa_sm75_pow2_scale(bmax, sc_a, inv_sc_a);
+#pragma unroll
+        for (uint t = 0u; t < 8u; ++t) {
+            uint idx = tid + t * 128u;
+            uint lr = idx >> 5;
+            uint lk = idx & 31u;
+            sA[lr * BK_PAD + lk] = tensa_f32_to_tc_smem(av[t] * sc_a);
+        }
+#else
         // Load A[32, 32] (1024 elems -> 8 elems/thread)
         for (uint idx = tid; idx < BM * BK; idx += 128u) {
             uint lr = idx >> 5;
@@ -1098,9 +1164,10 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_nn_nax(
             uint gr = row0 + lr;
             uint gk = k0 + lk;
             sA[lr * BK_PAD + lk] = (gr < p.m && gk < p.k)
-                ? __ldg(a + static_cast<ulong>(gr) * p.k + gk)
+                ? tensa_bf16_to_tc_smem(__ldg(a + static_cast<ulong>(gr) * p.k + gk))
                 : static_cast<bf16_t>(0u);
         }
+#endif
         // Load B[32, 64] transposed into sB_T[64, 32] (2048 elems -> 16 elems/thread)
         for (uint idx = tid; idx < BK * BN; idx += 128u) {
             uint lk = idx >> 6;
@@ -1108,12 +1175,22 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_nn_nax(
             uint gk = k0 + lk;
             uint gn = col0 + ln;
             sB_T[ln * BK_PAD + lk] = (gk < p.k && gn < p.n)
-                ? __ldg(b + static_cast<ulong>(gk) * p.n + gn)
+                ? tensa_bf16_to_tc_smem(__ldg(b + static_cast<ulong>(gk) * p.n + gn))
                 : static_cast<bf16_t>(0u);
         }
         __syncthreads();
 
+#if __CUDA_ARCH__ < 800
+        float ct[1][4][4] = {{{0.0f}}};
+        train_mma_warp_k32<1, BK_PAD>(sA, sB_T, wm_row, wn_row, gid, tid4, ct);
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                c[0][ni][r] = fmaf(ct[0][ni][r], inv_sc_a, c[0][ni][r]);
+#else
         train_mma_warp_k32<1, BK_PAD>(sA, sB_T, wm_row, wn_row, gid, tid4, c);
+#endif
         __syncthreads();
     }
 
@@ -1181,6 +1258,9 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_nn_nax_bm64(
 
     __shared__ bf16_t sA[BM * BK_PAD];
     __shared__ bf16_t sB_T[BN * BK_PAD];
+#if __CUDA_ARCH__ < 800
+    __shared__ float sWMax[4];
+#endif
 
     float c[2][4][4];
 #pragma unroll
@@ -1192,27 +1272,67 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_nn_nax_bm64(
                 c[mi][ni][r] = 0.0f;
 
     for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+#if __CUDA_ARCH__ < 800
+        float av[16];
+        float lmax = 0.0f;
+#pragma unroll
+        for (uint t = 0u; t < 16u; ++t) {
+            uint idx = tid + t * 128u;
+            uint lr = idx >> 5;
+            uint lk = idx & 31u;
+            uint gr = row0 + lr;
+            uint gk = k0 + lk;
+            float v = (gr < p.m && gk < p.k)
+                ? bf16_to_f32(__ldg(a + static_cast<ulong>(gr) * p.k + gk))
+                : 0.0f;
+            av[t] = v;
+            lmax = fmaxf(lmax, fabsf(v));
+        }
+        float bmax = tensa_sm75_block_max4(lmax, warp_id, lane, sWMax);
+        float sc_a, inv_sc_a;
+        tensa_sm75_pow2_scale(bmax, sc_a, inv_sc_a);
+#pragma unroll
+        for (uint t = 0u; t < 16u; ++t) {
+            uint idx = tid + t * 128u;
+            uint lr = idx >> 5;
+            uint lk = idx & 31u;
+            sA[lr * BK_PAD + lk] = tensa_f32_to_tc_smem(av[t] * sc_a);
+        }
+#else
         for (uint idx = tid; idx < BM * BK; idx += 128u) {
             uint lr = idx >> 5;
             uint lk = idx & 31u;
             uint gr = row0 + lr;
             uint gk = k0 + lk;
             sA[lr * BK_PAD + lk] = (gr < p.m && gk < p.k)
-                ? __ldg(a + static_cast<ulong>(gr) * p.k + gk)
+                ? tensa_bf16_to_tc_smem(__ldg(a + static_cast<ulong>(gr) * p.k + gk))
                 : static_cast<bf16_t>(0u);
         }
+#endif
         for (uint idx = tid; idx < BK * BN; idx += 128u) {
             uint lk = idx >> 6;
             uint ln = idx & 63u;
             uint gk = k0 + lk;
             uint gn = col0 + ln;
             sB_T[ln * BK_PAD + lk] = (gk < p.k && gn < p.n)
-                ? __ldg(b + static_cast<ulong>(gk) * p.n + gn)
+                ? tensa_bf16_to_tc_smem(__ldg(b + static_cast<ulong>(gk) * p.n + gn))
                 : static_cast<bf16_t>(0u);
         }
         __syncthreads();
 
+#if __CUDA_ARCH__ < 800
+        float ct[2][4][4] = {{{0.0f}}};
+        train_mma_warp_k32<2, BK_PAD>(sA, sB_T, wm_row, wn_row, gid, tid4, ct);
+#pragma unroll
+        for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+                for (int r = 0; r < 4; ++r)
+                    c[mi][ni][r] = fmaf(ct[mi][ni][r], inv_sc_a, c[mi][ni][r]);
+#else
         train_mma_warp_k32<2, BK_PAD>(sA, sB_T, wm_row, wn_row, gid, tid4, c);
+#endif
         __syncthreads();
     }
 
@@ -1283,6 +1403,9 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_tn_f32_nax(
 
     __shared__ bf16_t sA_T[BM * BK_PAD];
     __shared__ bf16_t sB_T[BN * BK_PAD];
+#if __CUDA_ARCH__ < 800
+    __shared__ float sWMax[4];
+#endif
 
     float c[1][4][4];
 #pragma unroll
@@ -1292,6 +1415,33 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_tn_f32_nax(
             c[0][ni][r] = 0.0f;
 
     for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+#if __CUDA_ARCH__ < 800
+        float av[8];
+        float lmax = 0.0f;
+#pragma unroll
+        for (uint t = 0u; t < 8u; ++t) {
+            uint idx = tid + t * 128u;
+            uint lk = idx >> 5;
+            uint lm = idx & 31u;
+            uint gk = k0 + lk;
+            uint gm = row0 + lm;
+            float v = (gk < p.k && gm < p.m)
+                ? bf16_to_f32(__ldg(a + static_cast<ulong>(gk) * p.m + gm))
+                : 0.0f;
+            av[t] = v;
+            lmax = fmaxf(lmax, fabsf(v));
+        }
+        float bmax = tensa_sm75_block_max4(lmax, warp_id, lane, sWMax);
+        float sc_a, inv_sc_a;
+        tensa_sm75_pow2_scale(bmax, sc_a, inv_sc_a);
+#pragma unroll
+        for (uint t = 0u; t < 8u; ++t) {
+            uint idx = tid + t * 128u;
+            uint lk = idx >> 5;
+            uint lm = idx & 31u;
+            sA_T[lm * BK_PAD + lk] = tensa_f32_to_tc_smem(av[t] * sc_a);
+        }
+#else
         // Load A[K, M] slice [k0..+32, row0..+32] transposed into sA_T[32, 32]
         for (uint idx = tid; idx < BK * BM; idx += 128u) {
             uint lk = idx >> 5;
@@ -1299,9 +1449,10 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_tn_f32_nax(
             uint gk = k0 + lk;
             uint gm = row0 + lm;
             sA_T[lm * BK_PAD + lk] = (gk < p.k && gm < p.m)
-                ? __ldg(a + static_cast<ulong>(gk) * p.m + gm)
+                ? tensa_bf16_to_tc_smem(__ldg(a + static_cast<ulong>(gk) * p.m + gm))
                 : static_cast<bf16_t>(0u);
         }
+#endif
         // Load B[K, N] slice [k0..+32, col0..+64] transposed into sB_T[64, 32]
         for (uint idx = tid; idx < BK * BN; idx += 128u) {
             uint lk = idx >> 6;
@@ -1309,12 +1460,22 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm_tn_f32_nax(
             uint gk = k0 + lk;
             uint gn = col0 + ln;
             sB_T[ln * BK_PAD + lk] = (gk < p.k && gn < p.n)
-                ? __ldg(b + static_cast<ulong>(gk) * p.n + gn)
+                ? tensa_bf16_to_tc_smem(__ldg(b + static_cast<ulong>(gk) * p.n + gn))
                 : static_cast<bf16_t>(0u);
         }
         __syncthreads();
 
+#if __CUDA_ARCH__ < 800
+        float ct[1][4][4] = {{{0.0f}}};
+        train_mma_warp_k32<1, BK_PAD>(sA_T, sB_T, wm_row, wn_row, gid, tid4, ct);
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                c[0][ni][r] = fmaf(ct[0][ni][r], inv_sc_a, c[0][ni][r]);
+#else
         train_mma_warp_k32<1, BK_PAD>(sA_T, sB_T, wm_row, wn_row, gid, tid4, c);
+#endif
         __syncthreads();
     }
 
@@ -1402,6 +1563,9 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
     __shared__ float sDelta[BQ];
     __shared__ float sRowMax[BQ];
     __shared__ float sRowSum[BQ];
+#if __CUDA_ARCH__ < 800
+    __shared__ float sWMax[4];
+#endif
 
     // 1. Compute delta[r] = dot(O[r], dO[r]) and find K-loop union across the 32 queries
     for (uint r = warp_id; r < BQ; r += 4u) {
@@ -1456,7 +1620,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                 uint c = idx & 63u;
                 uint qi = q_start + r;
                 sA[r * D_PAD + c] = (qi < p.q_len && dd + c < hd)
-                    ? __ldg(q + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c)
+                    ? tensa_bf16_to_tc_smem(__ldg(q + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c))
                     : static_cast<bf16_t>(0u);
             }
             for (uint idx = tid; idx < BK * D_STEP; idx += 128u) {
@@ -1464,7 +1628,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                 uint c = idx & 63u;
                 uint kj = k0 + r;
                 sB[r * D_PAD + c] = (kj < p.kv_len && dd + c < hd)
-                    ? __ldg(k + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c)
+                    ? tensa_bf16_to_tc_smem(__ldg(k + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c))
                     : static_cast<bf16_t>(0u);
             }
             __syncthreads();
@@ -1488,7 +1652,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                         tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
                         tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
                     };
-                    tensa_mma_m16n8k16_bf16(s_acc[ni], af, bf, s_acc[ni]);
+                    tensa_mma_m16n8k16_tc(s_acc[ni], af, bf, s_acc[ni]);
                 }
             }
             __syncthreads();
@@ -1577,7 +1741,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                 uint c = idx & 63u;
                 uint qi = q_start + r;
                 sA[r * D_PAD + c] = (qi < p.q_len && dd + c < hd)
-                    ? __ldg(q + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c)
+                    ? tensa_bf16_to_tc_smem(__ldg(q + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c))
                     : static_cast<bf16_t>(0u);
             }
             for (uint idx = tid; idx < BK * D_STEP; idx += 128u) {
@@ -1585,7 +1749,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                 uint c = idx & 63u;
                 uint kj = k0 + r;
                 sB[r * D_PAD + c] = (kj < p.kv_len && dd + c < hd)
-                    ? __ldg(k + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c)
+                    ? tensa_bf16_to_tc_smem(__ldg(k + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c))
                     : static_cast<bf16_t>(0u);
             }
             __syncthreads();
@@ -1609,7 +1773,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                         tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
                         tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
                     };
-                    tensa_mma_m16n8k16_bf16(s_acc[ni], af, bf, s_acc[ni]);
+                    tensa_mma_m16n8k16_tc(s_acc[ni], af, bf, s_acc[ni]);
                 }
             }
             __syncthreads();
@@ -1620,7 +1784,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                 uint c = idx & 63u;
                 uint qi = q_start + r;
                 sA[r * D_PAD + c] = (qi < p.q_len && dd + c < hd)
-                    ? __ldg(do_in + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c)
+                    ? tensa_bf16_to_tc_smem(__ldg(do_in + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c))
                     : static_cast<bf16_t>(0u);
             }
             for (uint idx = tid; idx < BK * D_STEP; idx += 128u) {
@@ -1628,7 +1792,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                 uint c = idx & 63u;
                 uint kj = k0 + r;
                 sB[r * D_PAD + c] = (kj < p.kv_len && dd + c < hd)
-                    ? __ldg(v + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c)
+                    ? tensa_bf16_to_tc_smem(__ldg(v + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c))
                     : static_cast<bf16_t>(0u);
             }
             __syncthreads();
@@ -1652,13 +1816,13 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                         tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
                         tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
                     };
-                    tensa_mma_m16n8k16_bf16(dp_acc[ni], af, bf, dp_acc[ni]);
+                    tensa_mma_m16n8k16_tc(dp_acc[ni], af, bf, dp_acc[ni]);
                 }
             }
             __syncthreads();
         }
 
-        // Convert (S, dP) -> BF16 dS[32, 32] in sDS
+        // Convert (S, dP) -> TC-SMEM dS[32, 32] in sDS
         uint r0 = wm_s + gid;
         uint r1 = r0 + 8u;
         uint qi0 = q_start + r0;
@@ -1667,6 +1831,33 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
         uint2 kr1 = (qi1 < p.q_len) ? tensa_sdpa_k_range(qi1, p) : make_uint2(0u, 0u);
         float lse0 = sLse[r0], del0 = sDelta[r0];
         float lse1 = sLse[r1], del1 = sDelta[r1];
+#if __CUDA_ARCH__ < 800
+        float ds_vals[2][4];
+        float ds_lmax = 0.0f;
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            uint c0 = wn_s + static_cast<uint>(ni) * 8u + tid4 * 2u;
+            uint kj0 = k0 + c0;
+            uint kj1 = kj0 + 1u;
+            ds_vals[ni][0] = (kj0 >= kr0.x && kj0 < kr0.y) ? expf(s_acc[ni][0] * p.scale - lse0) * (dp_acc[ni][0] - del0) * p.scale : 0.0f;
+            ds_vals[ni][1] = (kj1 >= kr0.x && kj1 < kr0.y) ? expf(s_acc[ni][1] * p.scale - lse0) * (dp_acc[ni][1] - del0) * p.scale : 0.0f;
+            ds_vals[ni][2] = (kj0 >= kr1.x && kj0 < kr1.y) ? expf(s_acc[ni][2] * p.scale - lse1) * (dp_acc[ni][2] - del1) * p.scale : 0.0f;
+            ds_vals[ni][3] = (kj1 >= kr1.x && kj1 < kr1.y) ? expf(s_acc[ni][3] * p.scale - lse1) * (dp_acc[ni][3] - del1) * p.scale : 0.0f;
+#pragma unroll
+            for (int rr = 0; rr < 4; ++rr) ds_lmax = fmaxf(ds_lmax, fabsf(ds_vals[ni][rr]));
+        }
+        float ds_bmax = tensa_sm75_block_max4(ds_lmax, warp_id, lane, sWMax);
+        float sc_ds, inv_sc_ds;
+        tensa_sm75_pow2_scale(ds_bmax, sc_ds, inv_sc_ds);
+#pragma unroll
+        for (int ni = 0; ni < 2; ++ni) {
+            uint c0 = wn_s + static_cast<uint>(ni) * 8u + tid4 * 2u;
+            sDS[r0 * K_PAD + c0] = tensa_f32_to_tc_smem(ds_vals[ni][0] * sc_ds);
+            sDS[r0 * K_PAD + c0 + 1u] = tensa_f32_to_tc_smem(ds_vals[ni][1] * sc_ds);
+            sDS[r1 * K_PAD + c0] = tensa_f32_to_tc_smem(ds_vals[ni][2] * sc_ds);
+            sDS[r1 * K_PAD + c0 + 1u] = tensa_f32_to_tc_smem(ds_vals[ni][3] * sc_ds);
+        }
+#else
 #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
             uint c0 = wn_s + static_cast<uint>(ni) * 8u + tid4 * 2u;
@@ -1676,11 +1867,12 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
             float ds01 = (kj1 >= kr0.x && kj1 < kr0.y) ? expf(s_acc[ni][1] * p.scale - lse0) * (dp_acc[ni][1] - del0) * p.scale : 0.0f;
             float ds10 = (kj0 >= kr1.x && kj0 < kr1.y) ? expf(s_acc[ni][2] * p.scale - lse1) * (dp_acc[ni][2] - del1) * p.scale : 0.0f;
             float ds11 = (kj1 >= kr1.x && kj1 < kr1.y) ? expf(s_acc[ni][3] * p.scale - lse1) * (dp_acc[ni][3] - del1) * p.scale : 0.0f;
-            sDS[r0 * K_PAD + c0] = f32_to_bf16(ds00);
-            sDS[r0 * K_PAD + c0 + 1u] = f32_to_bf16(ds01);
-            sDS[r1 * K_PAD + c0] = f32_to_bf16(ds10);
-            sDS[r1 * K_PAD + c0 + 1u] = f32_to_bf16(ds11);
+            sDS[r0 * K_PAD + c0] = tensa_f32_to_tc_smem(ds00);
+            sDS[r0 * K_PAD + c0 + 1u] = tensa_f32_to_tc_smem(ds01);
+            sDS[r1 * K_PAD + c0] = tensa_f32_to_tc_smem(ds10);
+            sDS[r1 * K_PAD + c0 + 1u] = tensa_f32_to_tc_smem(ds11);
         }
+#endif
         __syncthreads();
 
         // Accumulate dQ += dS[32, 32] @ K[32, d_chunk] in two 128-col halves (zero extra SMEM)
@@ -1693,12 +1885,20 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                 uint kj = k0 + lk;
                 uint gd = d_start + d_half_off + ld;
                 sK_T[ld * K_PAD + lk] = (kj < p.kv_len && gd < hd)
-                    ? __ldg(k + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + gd)
+                    ? tensa_bf16_to_tc_smem(__ldg(k + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + gd))
                     : static_cast<bf16_t>(0u);
             }
             __syncthreads();
 
             if (wn_d == d_half_off) {
+#if __CUDA_ARCH__ < 800
+                float dq_k[16][4];
+#pragma unroll
+                for (int nt = 0; nt < 16; ++nt)
+#pragma unroll
+                    for (int rr = 0; rr < 4; ++rr)
+                        dq_k[nt][rr] = 0.0f;
+#endif
 #pragma unroll
                 for (uint kk = 0u; kk < BK; kk += 16u) {
                     uint c0 = kk + tid4 * 2u;
@@ -1718,9 +1918,20 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dq_lse_nax_bf16(
                             tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
                             tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
                         };
-                        tensa_mma_m16n8k16_bf16(dq_acc[nt], af, bf, dq_acc[nt]);
+#if __CUDA_ARCH__ < 800
+                        tensa_mma_m16n8k16_tc(dq_k[nt], af, bf, dq_k[nt]);
+#else
+                        tensa_mma_m16n8k16_tc(dq_acc[nt], af, bf, dq_acc[nt]);
+#endif
                     }
                 }
+#if __CUDA_ARCH__ < 800
+#pragma unroll
+                for (int nt = 0; nt < 16; ++nt)
+#pragma unroll
+                    for (int rr = 0; rr < 4; ++rr)
+                        dq_acc[nt][rr] = fmaf(dq_k[nt][rr], inv_sc_ds, dq_acc[nt][rr]);
+#endif
             }
             __syncthreads();
         }
@@ -1791,6 +2002,9 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
     __shared__ bf16_t sB_T[256 * Q_PAD];   // 18,432 B (dO or Q transposed [256, 32])
     __shared__ bf16_t sP_T[BK * Q_PAD];    // 1,152 B (P^T [16, 32])
     __shared__ bf16_t sDS_T[BK * Q_PAD];   // 1,152 B (dS^T [16, 32])
+#if __CUDA_ARCH__ < 800
+    __shared__ float sWMax[4];
+#endif
 
     // 4 warps split D_CHUNK (256): each warp owns 16 KV rows x 64 D-cols = 8 m16n8k16 tiles
     float dk_acc[8][4];
@@ -1829,7 +2043,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                     uint c = idx & 63u;
                     uint kj = k_start + r;
                     sKV[r * D_PAD + c] = (kj < p.kv_len && dd + c < hd)
-                        ? __ldg(k + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c)
+                        ? tensa_bf16_to_tc_smem(__ldg(k + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c))
                         : static_cast<bf16_t>(0u);
                 }
                 for (uint idx = tid; idx < BQ * D_STEP; idx += 128u) {
@@ -1837,7 +2051,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                     uint c = idx & 63u;
                     uint qi = q0 + r;
                     sQ[r * D_PAD + c] = (qi < p.q_len && dd + c < hd)
-                        ? __ldg(q + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c)
+                        ? tensa_bf16_to_tc_smem(__ldg(q + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c))
                         : static_cast<bf16_t>(0u);
                 }
                 __syncthreads();
@@ -1859,7 +2073,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                         tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
                         tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
                     };
-                    tensa_mma_m16n8k16_bf16(st_acc, af, bf, st_acc);
+                    tensa_mma_m16n8k16_tc(st_acc, af, bf, st_acc);
                 }
                 __syncthreads();
 
@@ -1869,7 +2083,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                     uint c = idx & 63u;
                     uint kj = k_start + r;
                     sKV[r * D_PAD + c] = (kj < p.kv_len && dd + c < hd)
-                        ? __ldg(v + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c)
+                        ? tensa_bf16_to_tc_smem(__ldg(v + static_cast<ulong>(kj) * kv_stride + static_cast<ulong>(kvh) * hd + dd + c))
                         : static_cast<bf16_t>(0u);
                 }
                 for (uint idx = tid; idx < BQ * D_STEP; idx += 128u) {
@@ -1877,7 +2091,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                     uint c = idx & 63u;
                     uint qi = q0 + r;
                     sQ[r * D_PAD + c] = (qi < p.q_len && dd + c < hd)
-                        ? __ldg(do_in + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c)
+                        ? tensa_bf16_to_tc_smem(__ldg(do_in + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + dd + c))
                         : static_cast<bf16_t>(0u);
                 }
                 __syncthreads();
@@ -1899,12 +2113,12 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                         tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
                         tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
                     };
-                    tensa_mma_m16n8k16_bf16(dpt_acc, af, bf, dpt_acc);
+                    tensa_mma_m16n8k16_tc(dpt_acc, af, bf, dpt_acc);
                 }
                 __syncthreads();
             }
 
-            // Convert (S^T, dP^T) -> BF16 P^T[16, 32] and dS^T[16, 32]
+            // Convert (S^T, dP^T) -> TC-SMEM P^T[16, 32] and dS^T[16, 32]
             const uint kr0 = gid;
             const uint kr1 = gid + 8u;
             const uint kj0 = k_start + kr0;
@@ -1925,14 +2139,30 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
             float p10 = (qi0 >= qr1.x && qi0 < qr1.y) ? expf(st_acc[2] * p.scale - lse_q0) : 0.0f;
             float p11 = (qi1 >= qr1.x && qi1 < qr1.y) ? expf(st_acc[3] * p.scale - lse_q1) : 0.0f;
 
-            sP_T[kr0 * Q_PAD + qc0] = f32_to_bf16(p00);
-            sP_T[kr0 * Q_PAD + qc1] = f32_to_bf16(p01);
-            sP_T[kr1 * Q_PAD + qc0] = f32_to_bf16(p10);
-            sP_T[kr1 * Q_PAD + qc1] = f32_to_bf16(p11);
-            sDS_T[kr0 * Q_PAD + qc0] = f32_to_bf16(p00 * (dpt_acc[0] - del_q0) * p.scale);
-            sDS_T[kr0 * Q_PAD + qc1] = f32_to_bf16(p01 * (dpt_acc[1] - del_q1) * p.scale);
-            sDS_T[kr1 * Q_PAD + qc0] = f32_to_bf16(p10 * (dpt_acc[2] - del_q0) * p.scale);
-            sDS_T[kr1 * Q_PAD + qc1] = f32_to_bf16(p11 * (dpt_acc[3] - del_q1) * p.scale);
+            float ds00 = p00 * (dpt_acc[0] - del_q0) * p.scale;
+            float ds01 = p01 * (dpt_acc[1] - del_q1) * p.scale;
+            float ds10 = p10 * (dpt_acc[2] - del_q0) * p.scale;
+            float ds11 = p11 * (dpt_acc[3] - del_q1) * p.scale;
+
+            sP_T[kr0 * Q_PAD + qc0] = tensa_f32_to_tc_smem(p00);
+            sP_T[kr0 * Q_PAD + qc1] = tensa_f32_to_tc_smem(p01);
+            sP_T[kr1 * Q_PAD + qc0] = tensa_f32_to_tc_smem(p10);
+            sP_T[kr1 * Q_PAD + qc1] = tensa_f32_to_tc_smem(p11);
+#if __CUDA_ARCH__ < 800
+            float ds_lmax = fmaxf(fmaxf(fabsf(ds00), fabsf(ds01)), fmaxf(fabsf(ds10), fabsf(ds11)));
+            float ds_bmax = tensa_sm75_block_max4(ds_lmax, warp_id, lane, sWMax);
+            float sc_ds, inv_sc_ds;
+            tensa_sm75_pow2_scale(ds_bmax, sc_ds, inv_sc_ds);
+            sDS_T[kr0 * Q_PAD + qc0] = tensa_f32_to_tc_smem(ds00 * sc_ds);
+            sDS_T[kr0 * Q_PAD + qc1] = tensa_f32_to_tc_smem(ds01 * sc_ds);
+            sDS_T[kr1 * Q_PAD + qc0] = tensa_f32_to_tc_smem(ds10 * sc_ds);
+            sDS_T[kr1 * Q_PAD + qc1] = tensa_f32_to_tc_smem(ds11 * sc_ds);
+#else
+            sDS_T[kr0 * Q_PAD + qc0] = tensa_f32_to_tc_smem(ds00);
+            sDS_T[kr0 * Q_PAD + qc1] = tensa_f32_to_tc_smem(ds01);
+            sDS_T[kr1 * Q_PAD + qc0] = tensa_f32_to_tc_smem(ds10);
+            sDS_T[kr1 * Q_PAD + qc1] = tensa_f32_to_tc_smem(ds11);
+#endif
             __syncthreads();
 
             // dV += P^T[16, 32] @ dO[32, d_chunk]
@@ -1941,7 +2171,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                 uint ld = idx % d_chunk;
                 uint qi = q0 + lq;
                 sB_T[ld * Q_PAD + lq] = (qi < p.q_len)
-                    ? __ldg(do_in + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + d_start + ld)
+                    ? tensa_bf16_to_tc_smem(__ldg(do_in + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + d_start + ld))
                     : static_cast<bf16_t>(0u);
             }
             __syncthreads();
@@ -1968,7 +2198,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                             tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
                             tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
                         };
-                        tensa_mma_m16n8k16_bf16(dv_acc[nt], af, bf, dv_acc[nt]);
+                        tensa_mma_m16n8k16_tc(dv_acc[nt], af, bf, dv_acc[nt]);
                     }
                 }
             }
@@ -1980,12 +2210,20 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                 uint ld = idx % d_chunk;
                 uint qi = q0 + lq;
                 sB_T[ld * Q_PAD + lq] = (qi < p.q_len)
-                    ? __ldg(q + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + d_start + ld)
+                    ? tensa_bf16_to_tc_smem(__ldg(q + static_cast<ulong>(qi) * q_stride + static_cast<ulong>(h) * hd + d_start + ld))
                     : static_cast<bf16_t>(0u);
             }
             __syncthreads();
 
             if (w_d0 < d_chunk) {
+#if __CUDA_ARCH__ < 800
+                float dk_k[8][4];
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+                    for (int rr = 0; rr < 4; ++rr)
+                        dk_k[nt][rr] = 0.0f;
+#endif
 #pragma unroll
                 for (uint kk = 0u; kk < BQ; kk += 16u) {
                     uint c0 = kk + tid4 * 2u;
@@ -2006,9 +2244,20 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
                             tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
                             tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
                         };
-                        tensa_mma_m16n8k16_bf16(dk_acc[nt], af, bf, dk_acc[nt]);
+#if __CUDA_ARCH__ < 800
+                        tensa_mma_m16n8k16_tc(dk_k[nt], af, bf, dk_k[nt]);
+#else
+                        tensa_mma_m16n8k16_tc(dk_acc[nt], af, bf, dk_acc[nt]);
+#endif
                     }
                 }
+#if __CUDA_ARCH__ < 800
+#pragma unroll
+                for (int nt = 0; nt < 8; ++nt)
+#pragma unroll
+                    for (int rr = 0; rr < 4; ++rr)
+                        dk_acc[nt][rr] = fmaf(dk_k[nt][rr], inv_sc_ds, dk_acc[nt][rr]);
+#endif
             }
             __syncthreads();
         }
@@ -2047,7 +2296,7 @@ TENSA_KERNEL_BOUNDS(128, 2) sdpa_bwd_dkv_nax_bf16(
     }
 }
 
-#endif  // __CUDA_ARCH__ >= 800
+#endif  // __CUDA_ARCH__ >= 750
 
 // ============================================================================
 // 10. Zero-Materialization Fused QLoRA Affine Q4/Q8 Forward (NT) & Backward (NN)
@@ -2280,7 +2529,7 @@ __device__ __forceinline__ void qmm_nt_impl(
     const uint n_groups = p.k >> g_shift;
     const ulong row_bytes = (static_cast<ulong>(p.k) * static_cast<ulong>(BITS)) >> 3;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr uint BK_PAD = 36u;
     const uint warp_id = tid >> 5;
     const uint lane = tid & 31u;
@@ -2306,7 +2555,7 @@ __device__ __forceinline__ void qmm_nt_impl(
             uint gr = row0 + lr;
             uint gk = k0 + lk;
             sX[lr * BK_PAD + lk] = (gr < p.m && gk < p.k)
-                ? __ldg(x + static_cast<ulong>(gr) * p.k + gk)
+                ? tensa_bf16_to_tc_smem(__ldg(x + static_cast<ulong>(gr) * p.k + gk))
                 : static_cast<bf16_t>(0u);
         }
         uint g_idx = k0 >> g_shift;
@@ -2322,8 +2571,8 @@ __device__ __forceinline__ void qmm_nt_impl(
             qtrain_load8<BITS>(wr, k0 + k_half + 8u, w1);
 #pragma unroll
             for (uint i = 0u; i < 8u; ++i) {
-                sW[ln * BK_PAD + k_half + i] = f32_to_bf16(fmaf(sc, w0[i], bi));
-                sW[ln * BK_PAD + k_half + 8u + i] = f32_to_bf16(fmaf(sc, w1[i], bi));
+                sW[ln * BK_PAD + k_half + i] = tensa_f32_to_tc_smem(fmaf(sc, w0[i], bi));
+                sW[ln * BK_PAD + k_half + 8u + i] = tensa_f32_to_tc_smem(fmaf(sc, w1[i], bi));
             }
         } else {
 #pragma unroll
@@ -2481,7 +2730,7 @@ __device__ __forceinline__ void qmm_nn_impl(
     const uint n_groups = p.k >> g_shift;
     const ulong row_bytes = (static_cast<ulong>(p.k) * static_cast<ulong>(BITS)) >> 3;
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     constexpr uint BN_PAD = 36u;
     const uint warp_id = tid >> 5;
     const uint lane = tid & 31u;
@@ -2492,6 +2741,9 @@ __device__ __forceinline__ void qmm_nn_impl(
 
     __shared__ bf16_t sDY[BM * BN_PAD];
     __shared__ bf16_t sW_T[BK_OUT * BN_PAD];
+#if __CUDA_ARCH__ < 800
+    __shared__ float sWMax[4];
+#endif
 
     float c[1][4][4];
 #pragma unroll
@@ -2501,15 +2753,43 @@ __device__ __forceinline__ void qmm_nn_impl(
             c[0][ni][r] = 0.0f;
 
     for (uint n0 = 0u; n0 < p.n; n0 += BN_RED) {
+#if __CUDA_ARCH__ < 800
+        float dyv[8];
+        float lmax = 0.0f;
+#pragma unroll
+        for (uint t = 0u; t < 8u; ++t) {
+            uint idx = tid + t * 128u;
+            uint lr = idx >> 5;
+            uint ln = idx & 31u;
+            uint gr = row0 + lr;
+            uint gn = n0 + ln;
+            float v = (gr < p.m && gn < p.n)
+                ? bf16_to_f32(__ldg(dy + static_cast<ulong>(gr) * p.n + gn))
+                : 0.0f;
+            dyv[t] = v;
+            lmax = fmaxf(lmax, fabsf(v));
+        }
+        float bmax = tensa_sm75_block_max4(lmax, warp_id, lane, sWMax);
+        float sc_a, inv_sc_a;
+        tensa_sm75_pow2_scale(bmax, sc_a, inv_sc_a);
+#pragma unroll
+        for (uint t = 0u; t < 8u; ++t) {
+            uint idx = tid + t * 128u;
+            uint lr = idx >> 5;
+            uint ln = idx & 31u;
+            sDY[lr * BN_PAD + ln] = tensa_f32_to_tc_smem(dyv[t] * sc_a);
+        }
+#else
         for (uint idx = tid; idx < BM * BN_RED; idx += 128u) {
             uint lr = idx >> 5;
             uint ln = idx & 31u;
             uint gr = row0 + lr;
             uint gn = n0 + ln;
             sDY[lr * BN_PAD + ln] = (gr < p.m && gn < p.n)
-                ? __ldg(dy + static_cast<ulong>(gr) * p.n + gn)
+                ? tensa_bf16_to_tc_smem(__ldg(dy + static_cast<ulong>(gr) * p.n + gn))
                 : static_cast<bf16_t>(0u);
         }
+#endif
         // 128 threads dequantize 32 rows x 64 cols transposed into sW_T[64, 36]
         uint ln = tid >> 2;
         uint k_off = (tid & 3u) * 16u;
@@ -2525,8 +2805,8 @@ __device__ __forceinline__ void qmm_nn_impl(
             qtrain_load8<BITS>(wr, gk + 8u, w1);
 #pragma unroll
             for (uint i = 0u; i < 8u; ++i) {
-                sW_T[(k_off + i) * BN_PAD + ln] = f32_to_bf16(fmaf(sc, w0[i], bi));
-                sW_T[(k_off + 8u + i) * BN_PAD + ln] = f32_to_bf16(fmaf(sc, w1[i], bi));
+                sW_T[(k_off + i) * BN_PAD + ln] = tensa_f32_to_tc_smem(fmaf(sc, w0[i], bi));
+                sW_T[(k_off + 8u + i) * BN_PAD + ln] = tensa_f32_to_tc_smem(fmaf(sc, w1[i], bi));
             }
         } else {
 #pragma unroll
@@ -2536,7 +2816,17 @@ __device__ __forceinline__ void qmm_nn_impl(
         }
         __syncthreads();
 
+#if __CUDA_ARCH__ < 800
+        float ct[1][4][4] = {{{0.0f}}};
+        train_mma_warp_k32<1, BN_PAD>(sDY, sW_T, wm_row, wn_row, gid, tid4, ct);
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                c[0][ni][r] = fmaf(ct[0][ni][r], inv_sc_a, c[0][ni][r]);
+#else
         train_mma_warp_k32<1, BN_PAD>(sDY, sW_T, wm_row, wn_row, gid, tid4, c);
+#endif
         __syncthreads();
     }
 

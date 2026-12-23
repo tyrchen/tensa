@@ -29,7 +29,7 @@ fn setup() -> (Arc<TestBackend>, SharedTrainOps<TestBackend>) {
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     let dev = Arc::new(tensa_metal::MetalContext::new().expect("MetalContext"));
     let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load SharedOpsLibrary");
-    let train = SharedTrainOps::from_library(lib.library(), lib.supports_nax())
+    let train = SharedTrainOps::from_library_autotuned(dev.as_ref(), lib.library())
         .expect("load SharedTrainOps");
     (dev, train)
 }
