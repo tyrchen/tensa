@@ -956,19 +956,38 @@ fn convert_messages(raw: Vec<OpenAiMessage>) -> Result<Vec<ChatMessage>, ApiErro
                     )));
                 }
                 let mut joined = String::new();
+                let mut after_placeholder = false;
                 for p in parts {
                     match p.kind.as_str() {
                         "text" | "input_text" | "output_text" => {
                             if let Some(t) = p.text {
-                                joined.push_str(&t);
+                                crate::qwen4::routes::push_text_part(
+                                    &mut joined,
+                                    &mut after_placeholder,
+                                    &t,
+                                );
                             }
                         }
-                        "image_url" | "image" | "input_audio" | "file" => {
-                            return Err(ApiError::bad_request(format!(
-                                "content part type `{}` is not supported in text-only mode \
-                                 (multimodal planned for M5)",
-                                p.kind
-                            )));
+                        "image_url" | "image" => {
+                            crate::qwen4::routes::push_multimodal_placeholder(
+                                &mut joined,
+                                &mut after_placeholder,
+                                "[image omitted]",
+                            );
+                        }
+                        "input_audio" => {
+                            crate::qwen4::routes::push_multimodal_placeholder(
+                                &mut joined,
+                                &mut after_placeholder,
+                                "[audio omitted]",
+                            );
+                        }
+                        "file" | "document" => {
+                            crate::qwen4::routes::push_multimodal_placeholder(
+                                &mut joined,
+                                &mut after_placeholder,
+                                "[file omitted]",
+                            );
                         }
                         _ => {}
                     }

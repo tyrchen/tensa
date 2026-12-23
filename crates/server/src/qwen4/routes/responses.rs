@@ -1212,19 +1212,38 @@ fn extract_responses_content(content: Option<ResponsesContent>) -> Result<String
                 )));
             }
             let mut out = String::new();
+            let mut after_placeholder = false;
             for p in parts {
                 match p.kind.as_str() {
                     "text" | "input_text" | "output_text" | "summary_text" | "reasoning_text" => {
                         if let Some(t) = p.text {
-                            out.push_str(&t);
+                            crate::qwen4::routes::push_text_part(
+                                &mut out,
+                                &mut after_placeholder,
+                                &t,
+                            );
                         }
                     }
-                    "input_image" | "image_url" | "input_file" | "input_audio" => {
-                        return Err(ApiError::bad_request(format!(
-                            "input content type `{}` is not supported in text-only mode \
-                             (multimodal planned for M5)",
-                            p.kind
-                        )));
+                    "input_image" | "image_url" | "image" => {
+                        crate::qwen4::routes::push_multimodal_placeholder(
+                            &mut out,
+                            &mut after_placeholder,
+                            "[image omitted]",
+                        );
+                    }
+                    "input_audio" => {
+                        crate::qwen4::routes::push_multimodal_placeholder(
+                            &mut out,
+                            &mut after_placeholder,
+                            "[audio omitted]",
+                        );
+                    }
+                    "input_file" | "file" | "document" => {
+                        crate::qwen4::routes::push_multimodal_placeholder(
+                            &mut out,
+                            &mut after_placeholder,
+                            "[file omitted]",
+                        );
                     }
                     _ => {}
                 }

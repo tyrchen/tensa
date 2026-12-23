@@ -803,6 +803,7 @@ impl<B: Backend> MtpHead<B> {
             scratch,
             out_h_last,
             out_draft,
+            None,
         )
     }
 
@@ -830,6 +831,51 @@ impl<B: Backend> MtpHead<B> {
         out_h_last: Option<B::View<'_>>,
         out_draft: Option<B::View<'_>>,
     ) -> Result<()> {
+        self.encode_step_nvme_with_vocab(
+            ctx,
+            batch,
+            pipes,
+            tc,
+            embed,
+            hidden_in,
+            next_token_ids,
+            s,
+            mtp_cache,
+            scratch,
+            host_tok_idx_buf,
+            q4_accum_buf,
+            out_h_last,
+            out_draft,
+            None,
+        )
+    }
+
+    /// Like [`Self::encode_step_nvme`], additionally capping the active row-prefix of raw
+    /// `draft_lm_head` to `draft_vocab_limit` (lossless adaptive BPE vocabulary tiering,
+    /// `clade:RES-236` P1-6).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoder, NVMe IO, or buffer errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_step_nvme_with_vocab(
+        &self,
+        ctx: &B,
+        batch: &mut B::Batch,
+        pipes: &Qwen4Kernels<B>,
+        tc: &TextConfig,
+        embed: &QuantWeight<B>,
+        hidden_in: B::View<'_>,
+        next_token_ids: B::View<'_>,
+        s: u32,
+        mtp_cache: &mut LayerCache<B>,
+        scratch: &Scratch<B>,
+        host_tok_idx_buf: &mut Option<B::Buffer>,
+        q4_accum_buf: &mut Option<B::Buffer>,
+        out_h_last: Option<B::View<'_>>,
+        out_draft: Option<B::View<'_>>,
+        draft_vocab_limit: Option<u32>,
+    ) -> Result<()> {
         self.encode_step_inner(
             Some((ctx, host_tok_idx_buf, q4_accum_buf)),
             batch,
@@ -843,6 +889,7 @@ impl<B: Backend> MtpHead<B> {
             scratch,
             out_h_last,
             out_draft,
+            draft_vocab_limit,
         )
     }
 
@@ -861,6 +908,7 @@ impl<B: Backend> MtpHead<B> {
         scratch: &Scratch<B>,
         out_h_last: Option<B::View<'_>>,
         out_draft: Option<B::View<'_>>,
+        draft_vocab_limit: Option<u32>,
     ) -> Result<()> {
         let d = tc.hidden_size;
         let hc = tc.hc_count;
@@ -1064,17 +1112,24 @@ impl<B: Backend> MtpHead<B> {
 
         // 6. Shortlist `draft_lm_head` + GPU argmax (emitting original IDs!)
         let c2o = self.vocab_map.as_ref().map(|m| m.compact_to_orig.view());
+        let active_vocab = match (&self.draft_lm_head, c2o) {
+            (LinearWeight::Raw(_), None) => draft_vocab_limit
+                .map_or(self.shortlist_vocab, |limit| {
+                    limit.clamp(1024, self.shortlist_vocab)
+                }),
+            _ => self.shortlist_vocab,
+        };
         match &self.draft_lm_head {
             LinearWeight::Marlin(mw) => {
                 pipes.qmm_marlin(batch, mixed_v, mw.as_view(), logits_v, 1)?;
             }
             LinearWeight::Raw(q) => {
-                let shortlist_w = q.slice_rows_view(self.shortlist_vocab)?;
+                let shortlist_w = q.slice_rows_view(active_vocab)?;
                 pipes.qmv_or_qmm(batch, mixed_v, shortlist_w, logits_v, 1)?;
             }
         }
         batch.barrier()?;
-        pipes.argmax_bf16_mapped(batch, logits_v, draft_tok_out, c2o, 1, self.shortlist_vocab)?;
+        pipes.argmax_bf16_mapped(batch, logits_v, draft_tok_out, c2o, 1, active_vocab)?;
         batch.barrier()?;
         Ok(())
     }
@@ -1881,6 +1936,359 @@ mod tests {
             c3.observe_with_cycle_ms(52, 64, 8, 2, 12.0);
         }
         assert_eq!(c3.choose_k_max(8, 3), 2);
+    }
+
+    #[test]
+    fn test_should_select_optimal_depth_via_dinkelbach_across_hardware_and_regimes() {
+        use super::{AdaptiveDraftVocab, DinkelbachDepthModel};
+
+        // 1. Non-NAX chip (e.g. M2 Max): high marginal verify cost (c0=16 ms, c1=5.5 ms/draft),
+        //    moderate acceptance -> should prefer K=1 or K=2, NOT K=3!
+        let mut m2 = DinkelbachDepthModel::new_enabled(3);
+        for step in 0..24 {
+            let k = m2.choose_k(3);
+            let cycle_ms = 16.0 + 5.5 * (k as f32);
+            let acc = match (k, step % 4) {
+                (0, _) => 0,
+                (1, 0) => 0,
+                (1, _) => 1,
+                (2, 0) => 0,
+                (2, 1) => 1,
+                (2, _) => 2,
+                (_, 0) => 0,
+                (_, 1) => 1,
+                (_, 2) => 2,
+                _ => 2,
+            };
+            m2.observe(k, acc.min(k), cycle_ms);
+        }
+        let steady_k = m2.choose_k(3);
+        assert!(
+            steady_k <= 2,
+            "non-NAX high-slope hardware should avoid K=3, got K={steady_k} (c0={:.2}, c1={:.2}, pos_acc={:?})",
+            m2.c0_ms,
+            m2.c1_ms,
+            m2.pos_acc,
+        );
+
+        // 2. M5 Pro NAX chip: low marginal cost (c0=11.0 ms, c1=1.4 ms/draft), high-acceptance code
+        //    -> should sustain K=3!
+        let mut m5_code = DinkelbachDepthModel::new_enabled(3);
+        for _ in 0..20 {
+            let k = m5_code.choose_k(3);
+            let cycle_ms = 11.0 + 1.4 * (k as f32);
+            m5_code.observe(k, k, cycle_ms);
+        }
+        assert_eq!(m5_code.choose_k(3), 3);
+
+        // 3. Collapsed acceptance (0% accepted) -> drops all the way to K=0.
+        let mut collapse = DinkelbachDepthModel::new_enabled(3);
+        for _ in 0..24 {
+            let k = collapse.choose_k(3);
+            let cycle_ms = 11.0 + 3.0 * (k as f32);
+            collapse.observe(k, 0, cycle_ms);
+        }
+        assert_eq!(collapse.choose_k(3), 0);
+
+        // 4. Adaptive BPE vocabulary tiering widens monotonically and ignores out-of-shortlist IDs.
+        let mut vocab = AdaptiveDraftVocab::new_enabled();
+        assert_eq!(vocab.active_vocab(151_680), 32_768);
+        vocab.observe_tokens(&[100, 15_000, 248_044], 151_680);
+        assert_eq!(vocab.active_vocab(151_680), 32_768);
+        vocab.observe_tokens(&[40_000], 151_680);
+        assert_eq!(vocab.active_vocab(151_680), 49_152);
+        vocab.observe_tokens(&[120_000], 151_680);
+        assert_eq!(vocab.active_vocab(151_680), 151_680);
+    }
+}
+
+/// Online Dinkelbach renewal-reward depth controller for solo Lightning MTP (`clade:RES-236` P0-1).
+///
+/// Learns the hardware-specific `draft(k) + verify(k+1)` latency curve `L(k) = c0 + c1 * k` via
+/// damped EWLS blended with per-depth empirical EMAs (with calibrated outlier spike rejection),
+/// tracks per-position conditional acceptance rates `p_j = P(accept_j | accept_{<j})`, and picks
+/// `argmax_{k in 0..=max_k} [ (1 + sum_{i=1..k} prod_{t<i} p_t) - R * L(k) ]` every cycle.
+#[derive(Debug, Clone)]
+pub struct DinkelbachDepthModel {
+    enabled: bool,
+    warmup_steps: u8,
+    c0_ms: f32,
+    c1_ms: f32,
+    s_w: f32,
+    s_k: f32,
+    s_k2: f32,
+    s_y: f32,
+    s_ky: f32,
+    ema_ms_by_k: [f32; 5],
+    seen_by_k: [f32; 5],
+    pos_acc: [f32; 4],
+    ema_toks: f32,
+    ema_ms: f32,
+    total_obs: u32,
+    steps_since_probe: u32,
+}
+
+impl DinkelbachDepthModel {
+    const EWLS_DECAY: f32 = 0.92;
+    const ACC_ALPHA: f32 = 0.18;
+    const PROBE_INTERVAL_K0: u32 = 24;
+    const PROBE_INTERVAL_UP: u32 = 16;
+
+    /// Creates a new online depth model, honoring `TENSA_MTP_FIXED_DEPTH=1` opt-out.
+    #[must_use]
+    pub fn new(max_k: usize) -> Self {
+        let fixed = std::env::var("TENSA_MTP_FIXED_DEPTH")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        if fixed {
+            Self::new_disabled(max_k)
+        } else {
+            Self::new_enabled(max_k)
+        }
+    }
+
+    /// Creates an always-enabled model (useful for deterministic unit tests).
+    #[must_use]
+    pub fn new_enabled(max_k: usize) -> Self {
+        let c0 = 11.0_f32;
+        let c1 = 2.0_f32;
+        let w = 1.5_f32;
+        let k_mean = (max_k.min(3) as f32) * 0.5;
+        let k_var = 1.5_f32;
+        let s_k = w * k_mean;
+        let s_k2 = w * (k_mean * k_mean + k_var);
+        let s_y = w * (c0 + c1 * k_mean);
+        let s_ky = c0 * s_k + c1 * s_k2;
+        Self {
+            enabled: true,
+            warmup_steps: 0,
+            c0_ms: c0,
+            c1_ms: c1,
+            s_w: w,
+            s_k,
+            s_k2,
+            s_y,
+            s_ky,
+            ema_ms_by_k: [0.0; 5],
+            seen_by_k: [0.0; 5],
+            pos_acc: [0.75, 0.65, 0.55, 0.45],
+            ema_toks: 2.2,
+            ema_ms: c0 + c1 * 2.0,
+            total_obs: 0,
+            steps_since_probe: 0,
+        }
+    }
+
+    /// Creates a pass-through disabled model that always returns `max_k`.
+    #[must_use]
+    pub fn new_disabled(max_k: usize) -> Self {
+        let mut s = Self::new_enabled(max_k);
+        s.enabled = false;
+        s
+    }
+
+    /// Predicts cycle latency in milliseconds for speculative depth `k`.
+    #[must_use]
+    pub fn predict_cycle_ms(&self, k: usize) -> f32 {
+        let lin = self.c0_ms + self.c1_ms * (k as f32);
+        if k < self.ema_ms_by_k.len() && self.seen_by_k[k] > 0.0 {
+            let alpha = self.seen_by_k[k] / (self.seen_by_k[k] + 1.5);
+            alpha * self.ema_ms_by_k[k] + (1.0 - alpha) * lin
+        } else {
+            lin
+        }
+    }
+
+    /// Current long-run throughput estimate in tokens/ms.
+    #[must_use]
+    pub fn rate_tok_per_ms(&self) -> f32 {
+        (self.ema_toks / self.ema_ms.max(0.5)).clamp(0.01, 4.0)
+    }
+
+    /// Picks the Dinkelbach-optimal speculative depth `k in 0..=cap_k` for the upcoming cycle.
+    pub fn choose_k(&mut self, cap_k: usize) -> usize {
+        let cap = cap_k.min(4);
+        if !self.enabled || cap == 0 {
+            return cap;
+        }
+        if self.warmup_steps == 0 {
+            self.warmup_steps = 1;
+            return cap;
+        }
+        if self.warmup_steps == 1 && cap >= 2 {
+            self.warmup_steps = 2;
+            return cap - 1;
+        }
+        self.warmup_steps = 2;
+
+        let rate = self.rate_tok_per_ms();
+        let min_step = 0.25 * self.c1_ms;
+        let mut best_k = 0_usize;
+        let mut best_val = f32::NEG_INFINITY;
+        let mut cum = 1.0_f32;
+        let mut expected = 1.0_f32;
+        let mut cur_ms = 0.0_f32;
+
+        for k in 0..=cap {
+            let base = self.predict_cycle_ms(k);
+            cur_ms = if k == 0 {
+                base
+            } else {
+                base.max(cur_ms + min_step)
+            };
+            if k > 0 {
+                cum *= self.pos_acc[k - 1].clamp(0.01, 0.99);
+                expected += cum;
+            }
+            let val = expected - rate * cur_ms;
+            if val > best_val {
+                best_val = val;
+                best_k = k;
+            }
+        }
+
+        if best_k < cap {
+            self.steps_since_probe = self.steps_since_probe.saturating_add(1);
+            let interval = if best_k == 0 {
+                Self::PROBE_INTERVAL_K0
+            } else {
+                Self::PROBE_INTERVAL_UP
+            };
+            if self.steps_since_probe >= interval {
+                self.steps_since_probe = 0;
+                return (best_k + 1).min(cap);
+            }
+        } else {
+            self.steps_since_probe = 0;
+        }
+        best_k
+    }
+
+    /// Updates latency regression, per-depth EMA, and per-position conditional acceptance after a
+    /// completed cycle of depth `k_used` with `accepted <= k_used` accepted drafts.
+    pub fn observe(&mut self, k_used: usize, accepted: usize, cycle_ms: f32) {
+        if !self.enabled || !cycle_ms.is_finite() || cycle_ms <= 0.1 || cycle_ms > 500.0 {
+            return;
+        }
+        let k = k_used.min(4);
+        let acc = accepted.min(k);
+        let kf = k as f32;
+
+        if self.total_obs == 0 {
+            let est_c1 = (cycle_ms * 0.12).clamp(0.2, 12.0);
+            let est_c0 = (cycle_ms - est_c1 * kf).clamp(0.5, 150.0);
+            self.c0_ms = est_c0;
+            self.c1_ms = est_c1;
+            let w = 0.5_f32;
+            self.s_w = w;
+            self.s_k = w * kf;
+            self.s_k2 = w * (kf * kf + 1.0);
+            self.s_y = w * cycle_ms;
+            self.s_ky = est_c0 * self.s_k + est_c1 * self.s_k2;
+            self.ema_ms = cycle_ms;
+            self.ema_toks = 1.0 + (acc as f32);
+        }
+
+        let lin = self.c0_ms + self.c1_ms * kf;
+        let accept_timing = self.total_obs < 4 || cycle_ms <= (lin * 1.75).max(15.0);
+        if accept_timing {
+            self.total_obs = self.total_obs.saturating_add(1);
+            let d = Self::EWLS_DECAY;
+            self.s_w = self.s_w * d + 1.0;
+            self.s_k = self.s_k * d + kf;
+            self.s_k2 = self.s_k2 * d + kf * kf;
+            self.s_y = self.s_y * d + cycle_ms;
+            self.s_ky = self.s_ky * d + kf * cycle_ms;
+            let det = self.s_w * self.s_k2 - self.s_k * self.s_k;
+            if det > 0.20 {
+                let c0 = (self.s_k2 * self.s_y - self.s_k * self.s_ky) / det;
+                let c1 = (self.s_w * self.s_ky - self.s_k * self.s_y) / det;
+                if c0.is_finite() && c1.is_finite() {
+                    self.c0_ms = c0.clamp(0.5, 150.0);
+                    self.c1_ms = c1.clamp(0.05, 40.0);
+                }
+            }
+            let prev = self.seen_by_k[k];
+            let w_new = prev * 0.85 + 1.0;
+            self.ema_ms_by_k[k] = if prev == 0.0 {
+                cycle_ms
+            } else {
+                (self.ema_ms_by_k[k] * prev * 0.85 + cycle_ms) / w_new
+            };
+            self.seen_by_k[k] = w_new.min(12.0);
+            let toks = 1.0 + (acc as f32);
+            self.ema_toks = 0.88 * self.ema_toks + 0.12 * toks;
+            self.ema_ms = 0.88 * self.ema_ms + 0.12 * cycle_ms;
+        }
+
+        for j in 0..acc.min(4) {
+            self.pos_acc[j] = (1.0 - Self::ACC_ALPHA) * self.pos_acc[j] + Self::ACC_ALPHA * 1.0;
+        }
+        if acc < k && acc < 4 {
+            self.pos_acc[acc] = (1.0 - Self::ACC_ALPHA) * self.pos_acc[acc];
+        }
+    }
+}
+
+/// Lossless self-adapting BPE vocabulary row-prefix tier tracker for `draft_lm_head`
+/// (`clade:RES-236` P1-6).
+#[derive(Debug, Clone, Copy)]
+pub struct AdaptiveDraftVocab {
+    enabled: bool,
+    seen_max_regular: u32,
+}
+
+impl AdaptiveDraftVocab {
+    const TIERS: [u32; 6] = [32_768, 49_152, 65_536, 81_920, 98_304, DRAFT_SHORTLIST_VOCAB];
+
+    /// Creates a tracker honoring `TENSA_MTP_FULL_SHORTLIST=1` opt-out.
+    #[must_use]
+    pub fn new() -> Self {
+        let full = std::env::var("TENSA_MTP_FULL_SHORTLIST")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        Self {
+            enabled: !full,
+            seen_max_regular: 0,
+        }
+    }
+
+    /// Creates an always-enabled tracker (for tests).
+    #[must_use]
+    pub const fn new_enabled() -> Self {
+        Self {
+            enabled: true,
+            seen_max_regular: 0,
+        }
+    }
+
+    /// Observes a slice of prompt or verified tokens (ignoring special IDs `>= shortlist_vocab`).
+    pub fn observe_tokens(&mut self, tokens: &[u32], shortlist_vocab: u32) {
+        for &tok in tokens {
+            if tok < shortlist_vocab && tok > self.seen_max_regular {
+                self.seen_max_regular = tok;
+            }
+        }
+    }
+
+    /// Returns the active `draft_lm_head` row count (`<= shortlist_vocab`).
+    #[must_use]
+    pub fn active_vocab(&self, shortlist_vocab: u32) -> u32 {
+        if !self.enabled {
+            return shortlist_vocab;
+        }
+        for &tier in &Self::TIERS {
+            if self.seen_max_regular < tier && tier <= shortlist_vocab {
+                return tier;
+            }
+        }
+        shortlist_vocab
+    }
+}
+
+impl Default for AdaptiveDraftVocab {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

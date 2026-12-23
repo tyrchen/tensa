@@ -2880,16 +2880,28 @@ fn finalize_generation(
         .prompt_ids
         .len()
         .saturating_add(stats.cached_generated_ids.len());
-    let should_prefix_cache = req.base_state_id.is_none()
-        && stats.finish_reason != FinishReason::Cancelled
-        && cached_len >= MIN_AUTO_PREFIX_HIT
-        && exact_prefix_len == cached_len;
+    let prefix_ids_to_cache: Option<Vec<u32>> =
+        if req.base_state_id.is_none() && cached_len >= MIN_AUTO_PREFIX_HIT {
+            if exact_prefix_len == cached_len {
+                let mut full_ids = Vec::with_capacity(exact_prefix_len);
+                full_ids.extend_from_slice(&req.prompt_ids);
+                full_ids.extend_from_slice(&stats.cached_generated_ids);
+                Some(full_ids)
+            } else if stats.finish_reason == FinishReason::Cancelled
+                && stats.cached_generated_ids.is_empty()
+                && cached_len <= req.prompt_ids.len()
+            {
+                Some(req.prompt_ids[..cached_len].to_vec())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
-    if should_prefix_cache {
-        let mut full_ids = Vec::with_capacity(exact_prefix_len);
-        full_ids.extend_from_slice(&req.prompt_ids);
-        full_ids.extend_from_slice(&stats.cached_generated_ids);
-        if req.save_state {
+    if let Some(full_ids) = prefix_ids_to_cache {
+        let can_save_state = req.save_state && stats.finish_reason != FinishReason::Cancelled;
+        if can_save_state {
             if let Ok(cloned) = model.clone_cache(&cache) {
                 prefix_cache.insert(
                     full_ids,

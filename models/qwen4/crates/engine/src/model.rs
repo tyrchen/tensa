@@ -11139,6 +11139,10 @@ impl<B: Backend> Qwen4Model<B> {
         let mut last_committed_tok = first_tok;
         let mut lookup = PromptLookupDrafter::new(prompt_ids);
         lookup.extend(&[first_tok]);
+        let mut depth_model = crate::mtp::DinkelbachDepthModel::new(k_depth);
+        let mut draft_vocab = crate::mtp::AdaptiveDraftVocab::new();
+        draft_vocab.observe_tokens(prompt_ids, mtp.shortlist_vocab);
+        draft_vocab.observe_tokens(&[first_tok], mtp.shortlist_vocab);
 
         let mut total_drafted = 0_usize;
         let mut total_accepted = 0_usize;
@@ -11156,9 +11160,16 @@ impl<B: Backend> Qwen4Model<B> {
 
         while emitted_count < max_new_tokens {
             let rem = max_new_tokens - emitted_count;
-            let cur_k = k_depth.min(rem.saturating_sub(1));
+            let cap_k = k_depth.min(rem.saturating_sub(1));
+            let cur_k = if cap_k == 0 {
+                0
+            } else {
+                depth_model.choose_k(cap_k)
+            };
             if cur_k == 0 {
-                // Only 1 token left to emit — flush any deferred rollback + S=1 in ONE batch!
+                let t_cycle = Instant::now();
+                let sync_len = u32::try_from(pending_sync_toks.len()).unwrap_or(1);
+                pending_toks_buf.write_slice(&pending_sync_toks)?;
                 verify_ids_buf.write_slice(&[i32::try_from(last_committed_tok).unwrap_or(0)])?;
                 let mut b = self.begin_decode_batch()?;
                 if let Some(rb_len) = pending_rollback.take() {
@@ -11171,6 +11182,37 @@ impl<B: Backend> Qwen4Model<B> {
                     )?;
                     b.barrier()?;
                 }
+                if cap_k > 0 {
+                    if let Some(mtp_c) = cache.mtp_layer.as_mut() {
+                        let h_slice =
+                            saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
+                        mtp.encode_step_nvme(
+                            &*self.ctx,
+                            &mut b,
+                            &self.pipes,
+                            tc,
+                            &self.embed,
+                            h_slice,
+                            pending_toks_buf.view(),
+                            sync_len,
+                            mtp_c,
+                            &verify_scratch,
+                            &mut cache.host_tok_idx_buf,
+                            &mut cache.q4_accum_buf,
+                            None,
+                            None,
+                        )?;
+                        mtp_synced_offset += sync_len;
+                    }
+                    if let Some(offset) = cache
+                        .mtp_layer
+                        .as_mut()
+                        .and_then(LayerCache::qsa_offset_mut)
+                    {
+                        *offset = mtp_synced_offset;
+                    }
+                    b.barrier()?;
+                }
                 self.encode_forward_core(
                     &mut b,
                     verify_ids_buf.view(),
@@ -11178,7 +11220,7 @@ impl<B: Backend> Qwen4Model<B> {
                     cache,
                     &verify_scratch,
                     None,
-                    None,
+                    (cap_k > 0).then(|| saved_verify_h.view()),
                     tok_out_buf.view(),
                     None,
                     sampling,
@@ -11188,9 +11230,23 @@ impl<B: Backend> Qwen4Model<B> {
                     true,
                 )?;
                 b.commit_and_wait()?;
+                if cap_k > 0 {
+                    depth_model.observe(0, 0, t_cycle.elapsed().as_secs_f32() * 1000.0);
+                }
                 let tok = tok_out_buf.read_scalar::<u32>(0)?;
-                let _ = on_token(tok);
-                break;
+                emitted_count += 1;
+                draft_vocab.observe_tokens(&[tok], mtp.shortlist_vocab);
+                pending_sync_toks.clear();
+                pending_sync_toks.push(i32::try_from(tok).unwrap_or(0));
+                last_committed_tok = tok;
+                lookup.extend(&[tok]);
+                if matches!(on_token(tok), ControlFlow::Break(()))
+                    || eos_ids.contains(&tok)
+                    || emitted_count >= max_new_tokens
+                {
+                    break;
+                }
+                continue;
             }
             let cur_m = u32::try_from(cur_k + 1).unwrap_or(3);
             let cur_m_usize = cur_m as usize;
@@ -11216,6 +11272,7 @@ impl<B: Backend> Qwen4Model<B> {
             }
 
             let t_enc = Instant::now();
+            let active_draft_vocab = draft_vocab.active_vocab(mtp.shortlist_vocab);
             let mut batch = self.begin_decode_batch()?;
 
             // 0.00 ms Deferred Partial Rollback: runs 100% CONCURRENTLY with MTP drafting!
@@ -11258,7 +11315,7 @@ impl<B: Backend> Qwen4Model<B> {
                 })?;
 
                 let h_slice = saved_verify_h.slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                mtp.encode_step_nvme(
+                mtp.encode_step_nvme_with_vocab(
                     &*self.ctx,
                     &mut batch,
                     &self.pipes,
@@ -11273,6 +11330,7 @@ impl<B: Backend> Qwen4Model<B> {
                     &mut cache.q4_accum_buf,
                     Some(mtp_chain_h[0].view()),
                     Some(draft_tok_bufs[0].view()),
+                    Some(active_draft_vocab),
                 )?;
                 mtp_synced_offset += sync_len;
                 self.pipes.mtp_pack_token(
@@ -11286,7 +11344,7 @@ impl<B: Backend> Qwen4Model<B> {
                 for j in 1..cur_k {
                     let prev_h_slot = (j - 1) & 1;
                     let next_h_slot = j & 1;
-                    mtp.encode_step_nvme(
+                    mtp.encode_step_nvme_with_vocab(
                         &*self.ctx,
                         &mut batch,
                         &self.pipes,
@@ -11301,6 +11359,7 @@ impl<B: Backend> Qwen4Model<B> {
                         &mut cache.q4_accum_buf,
                         Some(mtp_chain_h[next_h_slot].view()),
                         Some(draft_tok_bufs[j].view()),
+                        Some(active_draft_vocab),
                     )?;
                     self.pipes.mtp_pack_token(
                         &mut batch,
@@ -11347,6 +11406,7 @@ impl<B: Backend> Qwen4Model<B> {
             encode_secs_sum += t_enc.elapsed().as_secs_f64();
             encode_steps += 1;
             committed.wait()?;
+            let cycle_ms = t_enc.elapsed().as_secs_f32() * 1000.0;
 
             verify_ids_buf.read_into(&mut verify_ids_arr[..cur_m_usize])?;
             tok_out_buf.read_into(&mut target_ids_arr[..cur_m_usize])?;
@@ -11355,6 +11415,9 @@ impl<B: Backend> Qwen4Model<B> {
                 &target_ids_arr[..cur_m_usize],
             );
 
+            if lookup_draft.is_none() {
+                depth_model.observe(cur_k, accepted, cycle_ms);
+            }
             total_drafted += cur_k;
             total_accepted += accepted;
             verify_cycles += 1;
@@ -11388,6 +11451,7 @@ impl<B: Backend> Qwen4Model<B> {
             }
             last_committed_tok = bonus_tok;
             lookup.extend(&newly_emitted);
+            draft_vocab.observe_tokens(&newly_emitted, mtp.shortlist_vocab);
 
             let mut should_stop = false;
             for tok in newly_emitted {
@@ -14047,11 +14111,29 @@ pub(crate) fn encode_moe_block<B: Backend>(
     }
     batch.barrier()?;
 
-    // Concurrent Stage 2: `[moe_topk8 || shared_down (or swiglu_split_last)]` — skipped entirely
-    // when both `router+topk` and `shared_down+down_combine` are fused!
+    let use_grouped_moe = pipes.prefer_grouped_moe(s) && scratch.max_s >= 4;
+    let fuse_topk_bucket_sort =
+        use_grouped_moe && !fuse_router_topk && pipes.can_fuse_moe_topk_bucket_sort(moe_p);
+
+    // Concurrent Stage 2: `[moe_topk8(+bucket_sort) || shared_down (or swiglu_split_last)]` —
+    // skipped entirely when both `router+topk` and `shared_down+down_combine` are fused!
     if !fuse_router_topk || !fuse_shared_down {
         if !fuse_router_topk {
-            pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
+            if fuse_topk_bucket_sort {
+                let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
+                let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
+                pipes.moe_topk8_bucket_sort(
+                    batch,
+                    moe_logits_v,
+                    moe_idx_v,
+                    moe_w_v,
+                    expert_offsets_v,
+                    sorted_slots_v,
+                    moe_p,
+                )?;
+            } else {
+                pipes.moe_topk8(batch, moe_logits_v, moe_idx_v, moe_w_v, moe_p)?;
+            }
         }
         if use_fused_shared {
             if !fuse_shared_down {
@@ -14076,33 +14158,59 @@ pub(crate) fn encode_moe_block<B: Backend>(
         mlp.shared_down
             .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
     }
-    if pipes.prefer_grouped_moe(s) && scratch.max_s >= 4 {
+    if use_grouped_moe {
         let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
         let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
         let expert_out_v = a.view(scratch.moe_expert_out)?;
-        pipes.moe_grouped_prefill_4b(
-            batch,
-            mixed_v,
-            moe_idx_v,
-            moe_w_v,
-            switch_gate_w.view(),
-            switch_gate_s.view(),
-            switch_gate_b.view(),
-            switch_up_w.view(),
-            switch_up_s.view(),
-            switch_up_b.view(),
-            switch_down_w.view(),
-            switch_down_s.view(),
-            switch_down_b.view(),
-            sh_out_v,
-            sh_gate_v,
-            expert_offsets_v,
-            sorted_slots_v,
-            moe_inter_v,
-            expert_out_v,
-            block_out_v,
-            moe_p,
-        )?;
+        if fuse_topk_bucket_sort {
+            pipes.moe_grouped_prefill_4b_presorted(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                moe_w_v,
+                switch_gate_w.view(),
+                switch_gate_s.view(),
+                switch_gate_b.view(),
+                switch_up_w.view(),
+                switch_up_s.view(),
+                switch_up_b.view(),
+                switch_down_w.view(),
+                switch_down_s.view(),
+                switch_down_b.view(),
+                sh_out_v,
+                sh_gate_v,
+                expert_offsets_v,
+                sorted_slots_v,
+                moe_inter_v,
+                expert_out_v,
+                block_out_v,
+                moe_p,
+            )?;
+        } else {
+            pipes.moe_grouped_prefill_4b(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                moe_w_v,
+                switch_gate_w.view(),
+                switch_gate_s.view(),
+                switch_gate_b.view(),
+                switch_up_w.view(),
+                switch_up_s.view(),
+                switch_up_b.view(),
+                switch_down_w.view(),
+                switch_down_s.view(),
+                switch_down_b.view(),
+                sh_out_v,
+                sh_gate_v,
+                expert_offsets_v,
+                sorted_slots_v,
+                moe_inter_v,
+                expert_out_v,
+                block_out_v,
+                moe_p,
+            )?;
+        }
     } else {
         pipes.moe_gate_up_swiglu_4b(
             batch,

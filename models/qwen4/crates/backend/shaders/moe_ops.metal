@@ -632,6 +632,117 @@ kernel void moe_bucket_sort_native(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 1c. Single-Threadgroup Fused Top-K Softmax + Expert Bucket Sort (`clade:RES-236` P1-4)
+//     Supports `S <= 8`, `E <= 256`, `top_k <= 16` in ONE 256-thread TG (8 simdgroups = up to
+//     8 tokens in parallel), eliminating 40 separate `moe_bucket_sort_native` dispatches and 40
+//     full-GPU barriers per MTP verify cycle across M1-M5+ (Metal 2.4 / 3.2 / 4.0 / 4.1).
+//     Grid: (1, 1, 1) threadgroups, Threadgroup: (256, 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void moe_topk8_bucket_sort_native(
+    const device float* logits [[buffer(0)]],      // [S, E]
+    device int* top_idx [[buffer(1)]],             // [S * top_k]
+    device float* top_weights [[buffer(2)]],       // [S * top_k]
+    device uint* expert_offsets [[buffer(3)]],     // [E + 2 + E]
+    device uint* sorted_slots [[buffer(4)]],       // [S * top_k]
+    constant MoeParams& p [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint counts[256];
+    threadgroup atomic_uint cursors[256];
+    threadgroup uint tg_top_idx[128]; // max S(8) * top_k(16) = 128
+
+    if (tid < 256u) {
+        atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < p.S) {
+        const device float* row = logits + size_t(sg) * size_t(p.E);
+        uint elems = p.E / 32u;
+        float vals[8];
+        for (uint i = 0; i < elems; ++i) {
+            vals[i] = row[lane + i * 32u];
+        }
+
+        int picked_idx[16];
+        float picked_val[16];
+        for (uint k = 0; k < p.top_k; ++k) {
+            float local_max = -INFINITY;
+            uint local_pos = 0;
+            for (uint i = 0; i < elems; ++i) {
+                if (vals[i] > local_max) {
+                    local_max = vals[i];
+                    local_pos = i;
+                }
+            }
+            float global_max = simd_max(local_max);
+            uint cand = (local_max == global_max) ? (lane + local_pos * 32u) : p.E;
+            uint winner = simd_min(cand);
+            picked_idx[k] = int(winner);
+            picked_val[k] = global_max;
+            if (cand == winner) {
+                vals[local_pos] = -INFINITY;
+            }
+        }
+
+        if (lane == 0) {
+            float m = picked_val[0];
+            float sum_exp = 0.0f;
+            float exps[16];
+            for (uint k = 0; k < p.top_k; ++k) {
+                float ev = exp(picked_val[k] - m);
+                exps[k] = ev;
+                sum_exp += ev;
+            }
+            float inv_sum = 1.0f / sum_exp;
+            uint base = sg * p.top_k;
+            device int* oi = top_idx + size_t(base);
+            device float* ow = top_weights + size_t(base);
+            for (uint k = 0; k < p.top_k; ++k) {
+                int eid = picked_idx[k];
+                oi[k] = eid;
+                ow[k] = exps[k] * inv_sum;
+                tg_top_idx[base + k] = uint(eid);
+                if (uint(eid) < p.E) {
+                    atomic_fetch_add_explicit(&counts[uint(eid)], 1u, memory_order_relaxed);
+                }
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+        uint acc = 0u;
+        uint num_active = 0u;
+        for (uint e = 0; e < p.E; ++e) {
+            expert_offsets[e] = acc;
+            atomic_store_explicit(&cursors[e], acc, memory_order_relaxed);
+            uint c = atomic_load_explicit(&counts[e], memory_order_relaxed);
+            if (c > 0u) {
+                expert_offsets[p.E + 2u + num_active] = e;
+                ++num_active;
+            }
+            acc += c;
+        }
+        expert_offsets[p.E] = acc;
+        expert_offsets[p.E + 1u] = num_active;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint total = p.S * p.top_k;
+    for (uint i = tid; i < total; i += 256u) {
+        uint e = tg_top_idx[i];
+        if (e < p.E) {
+            uint pos = atomic_fetch_add_explicit(&cursors[e], 1u, memory_order_relaxed);
+            sorted_slots[pos] = i;
+        }
+    }
+}
+
 // Helper: cooperatively dequantize `B[64, 64]` (4-bit g64) into `Bs[64 * 72]` using 128 threads.
 // 2 threads per row (`b_row = tid >> 1`, `b_half = tid & 1`): each thread reads 16 contiguous bytes
 // (`uint4` = 32 weights) -> 32 contiguous bytes/row = 1 full quantization group, 1 scale/bias load!

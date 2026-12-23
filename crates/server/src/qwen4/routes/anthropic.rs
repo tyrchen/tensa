@@ -88,15 +88,25 @@ enum AnthropicContentBlock {
         #[serde(default)]
         is_error: bool,
     },
+    Image {},
+    Document {},
     #[serde(other)]
     Unsupported,
+}
+
+#[derive(Debug, Deserialize)]
+struct AnthropicToolResultBlock {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    text: String,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged)]
 enum AnthropicToolResultContent {
     Text(String),
-    Blocks(Vec<AnthropicTextBlock>),
+    Blocks(Vec<AnthropicToolResultBlock>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -1096,13 +1106,18 @@ fn convert_anthropic_messages(
                         }
                     };
 
+                let mut after_placeholder = false;
                 for b in blocks {
                     match b {
-                        AnthropicContentBlock::Text { text: t } => text.push_str(&t),
-                        AnthropicContentBlock::Thinking { thinking: th } => thinking.push_str(&th),
-                        AnthropicContentBlock::RedactedThinking {} => {
-                            // Accepted cleanly on multi-turn replay without triggering 422.
+                        AnthropicContentBlock::Text { text: t } => {
+                            crate::qwen4::routes::push_text_part(
+                                &mut text,
+                                &mut after_placeholder,
+                                &t,
+                            );
                         }
+                        AnthropicContentBlock::Thinking { thinking: th } => thinking.push_str(&th),
+                        AnthropicContentBlock::RedactedThinking {} => {}
                         AnthropicContentBlock::ToolUse { id, name, input } => {
                             let arguments = if input.is_object() { input } else { json!({}) };
                             tool_calls.push(ChatToolCallMessage {
@@ -1122,14 +1137,40 @@ fn convert_anthropic_messages(
                                 &mut thinking,
                                 &mut tool_calls,
                             );
+                            after_placeholder = false;
                             let mut tr_text = match content {
                                 None => String::new(),
                                 Some(AnthropicToolResultContent::Text(s)) => s,
-                                Some(AnthropicToolResultContent::Blocks(bs)) => bs
-                                    .into_iter()
-                                    .map(|x| x.text)
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
+                                Some(AnthropicToolResultContent::Blocks(bs)) => {
+                                    let mut buf = String::new();
+                                    let mut tr_after = false;
+                                    for blk in bs {
+                                        match blk.kind.as_str() {
+                                            "image" => {
+                                                crate::qwen4::routes::push_multimodal_placeholder(
+                                                    &mut buf,
+                                                    &mut tr_after,
+                                                    "[image omitted]",
+                                                );
+                                            }
+                                            "document" => {
+                                                crate::qwen4::routes::push_multimodal_placeholder(
+                                                    &mut buf,
+                                                    &mut tr_after,
+                                                    "[document omitted]",
+                                                );
+                                            }
+                                            _ => {
+                                                crate::qwen4::routes::push_text_part(
+                                                    &mut buf,
+                                                    &mut tr_after,
+                                                    &blk.text,
+                                                );
+                                            }
+                                        }
+                                    }
+                                    buf
+                                }
                             };
                             if is_error && !tr_text.starts_with("[Tool Error]") {
                                 tr_text = format!("[Tool Error]\n{tr_text}");
@@ -1142,11 +1183,26 @@ fn convert_anthropic_messages(
                                 tool_call_id: Some(tool_use_id),
                             });
                         }
+                        AnthropicContentBlock::Image {} => {
+                            crate::qwen4::routes::push_multimodal_placeholder(
+                                &mut text,
+                                &mut after_placeholder,
+                                "[image omitted]",
+                            );
+                        }
+                        AnthropicContentBlock::Document {} => {
+                            crate::qwen4::routes::push_multimodal_placeholder(
+                                &mut text,
+                                &mut after_placeholder,
+                                "[document omitted]",
+                            );
+                        }
                         AnthropicContentBlock::Unsupported => {
-                            return Err(ApiError::bad_request(
-                                "unsupported content block type in text-only mode (multimodal \
-                                 image/document blocks planned for M5)",
-                            ));
+                            crate::qwen4::routes::push_multimodal_placeholder(
+                                &mut text,
+                                &mut after_placeholder,
+                                "[attachment omitted]",
+                            );
                         }
                     }
                 }

@@ -109,6 +109,9 @@ pub struct Qwen4Kernels<B: Backend> {
     pub moe_router_gemm: B::Kernel,
     /// Exact Top-K + Softmax over `[S, E]` logits.
     pub moe_topk8: B::Kernel,
+    /// Optional single-TG fused Top-K softmax + expert bucket sort for `S <= 8`
+    /// (`moe_topk8_bucket_sort_native`, `clade:RES-236` P1-4).
+    pub moe_topk8_bucket_sort: Option<B::Kernel>,
     /// Fused 4-bit g64 MoE `gate_proj + up_proj + SwiGLU`.
     pub moe_gate_up_swiglu_4b: B::Kernel,
     /// Fused 4-bit g64 MoE 8-expert `down_proj + weighted_sum + shared_gate * shared_out`.
@@ -546,6 +549,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             moe_router_mv: lib.kernel("moe_router_matvec_bf16_native")?,
             moe_router_gemm: lib.kernel("moe_router_gemm_bf16_tiled")?,
             moe_topk8: lib.kernel("moe_topk8_softmax_native")?,
+            moe_topk8_bucket_sort: lib.kernel("moe_topk8_bucket_sort_native").ok(),
             moe_gate_up_swiglu_4b: lib.kernel("moe_gate_up_swiglu_qmv_4b")?,
             moe_down_combine_4b: lib.kernel("moe_down_combine_qmv_4b")?,
             moe_bucket_sort: lib.kernel("moe_bucket_sort_native")?,
@@ -1921,6 +1925,58 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.dispatch_threads((32, params.s as usize, 1), (32, tg_y, 1))
     }
 
+    /// Whether the single-TG fused `moe_topk8_bucket_sort_native` kernel is available and supports
+    /// `params` (`S <= 8`, `E <= 256`, `top_k <= 16`).
+    #[must_use]
+    pub const fn can_fuse_moe_topk_bucket_sort(&self, params: MoeParams) -> bool {
+        self.moe_topk8_bucket_sort.is_some()
+            && params.s > 0
+            && params.s <= 8
+            && params.e > 0
+            && params.e <= 256
+            && params.e.is_multiple_of(32)
+            && params.top_k > 0
+            && params.top_k <= 16
+    }
+
+    /// Encodes single-TG fused Top-K softmax + expert bucket sort for `S <= 8`
+    /// (`clade:RES-236` P1-4), eliminating one kernel dispatch and one full-GPU barrier per layer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn moe_topk8_bucket_sort(
+        &self,
+        batch: &mut B::Batch,
+        logits_scratch: B::View<'_>,
+        top_idx_out: B::View<'_>,
+        top_weights_out: B::View<'_>,
+        expert_offsets_out: B::View<'_>,
+        sorted_slots_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        if let Some(kernel) = &self.moe_topk8_bucket_sort
+            && self.can_fuse_moe_topk_bucket_sort(params)
+        {
+            batch.set_kernel(kernel)?;
+            batch.set_buffer(0, logits_scratch)?;
+            batch.set_buffer(1, top_idx_out)?;
+            batch.set_buffer(2, top_weights_out)?;
+            batch.set_buffer(3, expert_offsets_out)?;
+            batch.set_buffer(4, sorted_slots_out)?;
+            batch.set_bytes(5, &params)?;
+            return batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1));
+        }
+        self.moe_topk8(batch, logits_scratch, top_idx_out, top_weights_out, params)?;
+        batch.barrier()?;
+        batch.set_kernel(&self.moe_bucket_sort)?;
+        batch.set_buffer(0, top_idx_out)?;
+        batch.set_buffer(1, expert_offsets_out)?;
+        batch.set_buffer(2, sorted_slots_out)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
+    }
+
     /// Whether `encode_moe_block` should dispatch expert-grouped sorted prefill MoE for sequence
     /// length `s` on this backend.
     #[must_use]
@@ -2246,14 +2302,125 @@ impl<B: Backend> Qwen4Kernels<B> {
         out: B::View<'_>,
         params: MoeParams,
     ) -> Result<()> {
-        // 1. Counting sort `S * top_k` slots into 256 expert buckets on GPU.
-        batch.set_kernel(&self.moe_bucket_sort)?;
-        batch.set_buffer(0, top_idx)?;
-        batch.set_buffer(1, expert_offsets)?;
-        batch.set_buffer(2, sorted_slots)?;
-        batch.set_bytes(3, &params)?;
-        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
-        batch.barrier()?;
+        self.moe_grouped_prefill_4b_inner(
+            batch,
+            x,
+            top_idx,
+            top_weights,
+            gate_w,
+            gate_s,
+            gate_b,
+            up_w,
+            up_s,
+            up_b,
+            down_w,
+            down_s,
+            down_b,
+            shared_out,
+            shared_gate_logit,
+            expert_offsets,
+            sorted_slots,
+            inter_buf,
+            expert_out_buf,
+            out,
+            params,
+            false,
+        )
+    }
+
+    /// Like [`Self::moe_grouped_prefill_4b`], skipping `moe_bucket_sort` when `expert_offsets` and
+    /// `sorted_slots` were already populated by [`Self::moe_topk8_bucket_sort`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_prefill_4b_presorted(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        self.moe_grouped_prefill_4b_inner(
+            batch,
+            x,
+            top_idx,
+            top_weights,
+            gate_w,
+            gate_s,
+            gate_b,
+            up_w,
+            up_s,
+            up_b,
+            down_w,
+            down_s,
+            down_b,
+            shared_out,
+            shared_gate_logit,
+            expert_offsets,
+            sorted_slots,
+            inter_buf,
+            expert_out_buf,
+            out,
+            params,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn moe_grouped_prefill_4b_inner(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+        presorted: bool,
+    ) -> Result<()> {
+        if !presorted {
+            // 1. Counting sort `S * top_k` slots into 256 expert buckets on GPU.
+            batch.set_kernel(&self.moe_bucket_sort)?;
+            batch.set_buffer(0, top_idx)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_bytes(3, &params)?;
+            batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+            batch.barrier()?;
+        }
 
         let grid_z = if self.quant.tuning().grouped_moe_compact_experts {
             (params.e as usize).min((params.s as usize).saturating_mul(params.top_k as usize))

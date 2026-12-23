@@ -820,16 +820,19 @@ async fn test_should_serve_full_openai_protocol_models_completions_and_chat_opti
         "/v1/chat/completions",
         Some(json!({
             "model": "qwen4-instant",
+            "max_tokens": 8,
             "messages": [{
                 "role": "user",
-                "content": [{ "type": "image_url", "image_url": { "url": "https://example.com/a.png" } }]
+                "content": [
+                    { "type": "image_url", "image_url": { "url": "https://example.com/a.png" } },
+                    { "type": "text", "text": "Describe what you see" }
+                ]
             }]
         })),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-    assert!(body.contains("M5"));
+    assert_eq!(status, StatusCode::OK, "body: {body}");
 
     // 4. POST /v1/completions (JSON with echo + SSE)
     let (status, body) = send_json(
@@ -1044,7 +1047,8 @@ async fn test_should_serve_anthropic_count_tokens_redacted_thinking_and_claude_c
         "missing cache_read_input_tokens: {sse_body}"
     );
 
-    // 3. Unsupported image block returns clean 400 invalid_request_error
+    // 3. Multimodal image block normalizes deterministically to a placeholder so multi-turn
+    //    agent prefix caching stays intact (`clade:RES-236` P2-7).
     let (status, body) = send_json(
         &app,
         Method::POST,
@@ -1060,8 +1064,7 @@ async fn test_should_serve_anthropic_count_tokens_redacted_thinking_and_claude_c
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "body: {body}");
-    assert!(body.contains("M5"));
+    assert_eq!(status, StatusCode::OK, "body: {body}");
 }
 
 #[tokio::test]

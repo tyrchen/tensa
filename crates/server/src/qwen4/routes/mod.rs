@@ -348,6 +348,35 @@ pub async fn health(State(state): State<AppState>) -> impl IntoResponse {
     )
 }
 
+/// Appends a text part after optional deterministic multimodal placeholders, inserting a newline
+/// separator when needed so adjacent placeholder and text tokens stay prefix-cache stable
+/// (`clade:RES-236` P2-7).
+pub(crate) fn push_text_part(out: &mut String, after_placeholder: &mut bool, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    if *after_placeholder && !text.starts_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(text);
+    *after_placeholder = false;
+}
+
+/// Appends a deterministic placeholder for a multimodal attachment in text-only Qwen4 routes so
+/// multi-turn agent clients (e.g. Claude Code / OpenAI SDKs) stay prefix-cache stable instead of
+/// failing with 400 (`clade:RES-236` P2-7).
+pub(crate) fn push_multimodal_placeholder(
+    out: &mut String,
+    after_placeholder: &mut bool,
+    placeholder: &str,
+) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(placeholder);
+    *after_placeholder = true;
+}
+
 /// `GET /metrics` Prometheus text exposition endpoint.
 pub async fn metrics(State(state): State<AppState>) -> impl IntoResponse {
     (

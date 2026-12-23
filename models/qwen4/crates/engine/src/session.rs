@@ -16,8 +16,8 @@ use crate::{
     error::{EngineError, Result},
     model::{BatchedMtpSlotOutcome, BatchedSlotSampling, Qwen4Model},
     mtp::{
-        DegenerateLoopDetector, GrammarDriver, MaskAction, PromptLookupDrafter, SamplingConfig,
-        StreamGenerationStats, matched_draft_len,
+        AdaptiveDraftVocab, DegenerateLoopDetector, DinkelbachDepthModel, GrammarDriver,
+        MaskAction, PromptLookupDrafter, SamplingConfig, StreamGenerationStats, matched_draft_len,
     },
 };
 
@@ -137,6 +137,8 @@ struct MtpDecodeState<B: Backend> {
     pending_sync_toks: Vec<i32>,
     last_committed_tok: u32,
     lookup: PromptLookupDrafter,
+    depth_model: DinkelbachDepthModel,
+    draft_vocab: AdaptiveDraftVocab,
     total_drafted: usize,
     total_accepted: usize,
     verify_cycles: usize,
@@ -1021,6 +1023,14 @@ impl<B: Backend> StreamSession<B> {
                 pending_sync_toks.push(i32::try_from(last_tok).unwrap_or(0));
                 let mut lookup = PromptLookupDrafter::new(&self.new_prompt_ids);
                 lookup.extend(&[last_tok]);
+                let shortlist_v = model
+                    .mtp
+                    .as_ref()
+                    .map_or(crate::mtp::DRAFT_SHORTLIST_VOCAB, |m| m.shortlist_vocab);
+                let mut draft_vocab = AdaptiveDraftVocab::new();
+                draft_vocab.observe_tokens(&self.new_prompt_ids, shortlist_v);
+                draft_vocab.observe_tokens(&[last_tok], shortlist_v);
+                let depth_model = DinkelbachDepthModel::new(self.k_depth);
                 let mtp_synced_offset: u32 = cache
                     .mtp_layer
                     .as_ref()
@@ -1038,6 +1048,8 @@ impl<B: Backend> StreamSession<B> {
                     pending_sync_toks,
                     last_committed_tok: last_tok,
                     lookup,
+                    depth_model,
+                    draft_vocab,
                     total_drafted: 0,
                     total_accepted: 0,
                     verify_cycles: 0,
@@ -1090,8 +1102,14 @@ impl<B: Backend> StreamSession<B> {
                         }
                     }
                     let rem = self.max_new_tokens - self.generated_ids.len();
-                    let cur_k = self.k_depth.min(rem.saturating_sub(1));
+                    let cap_k = self.k_depth.min(rem.saturating_sub(1));
+                    let cur_k = if cap_k == 0 {
+                        0
+                    } else {
+                        st.depth_model.choose_k(cap_k)
+                    };
                     if cur_k == 0 {
+                        let t_cycle = Instant::now();
                         let step_seed = self.next_seed();
                         let sync_len = u32::try_from(st.pending_sync_toks.len()).unwrap_or(1);
                         st.pending_toks_buf.write_slice(&st.pending_sync_toks)?;
@@ -1160,8 +1178,14 @@ impl<B: Backend> StreamSession<B> {
                             true,
                         )?;
                         b.commit_and_wait()?;
+                        cycles += 1;
+                        if cap_k > 0 {
+                            st.depth_model
+                                .observe(0, 0, t_cycle.elapsed().as_secs_f32() * 1000.0);
+                        }
                         self.cached_generated_ids.push(st.last_committed_tok);
                         st.last_cycle_unsynced_drafts = 0;
+                        st.last_saved_h_row = 0;
 
                         let tok = self
                             .tok_out_buf
@@ -1170,23 +1194,39 @@ impl<B: Backend> StreamSession<B> {
                                 EngineError::InvalidInput("missing tok_out_buf".to_owned())
                             })?
                             .read_scalar::<u32>(0)?;
-                        let reason = if self.eos_ids.contains(&tok) {
-                            FinishReason::Stop
-                        } else {
-                            self.generated_ids.push(tok);
-                            if !on_token(tok) {
-                                if cancel.load(Ordering::Relaxed) {
-                                    FinishReason::Cancelled
-                                } else {
-                                    FinishReason::Stop
-                                }
+                        if self.eos_ids.contains(&tok) {
+                            finish_reason = Some(FinishReason::Stop);
+                            break;
+                        }
+                        self.generated_ids.push(tok);
+                        st.draft_vocab.observe_tokens(&[tok], mtp.shortlist_vocab);
+                        st.pending_sync_toks.clear();
+                        st.pending_sync_toks
+                            .push(i32::try_from(tok).unwrap_or(0));
+                        st.last_committed_tok = tok;
+                        st.lookup.extend(&[tok]);
+                        if !on_token(tok) {
+                            finish_reason = Some(if cancel.load(Ordering::Relaxed) {
+                                FinishReason::Cancelled
                             } else {
-                                FinishReason::Length
-                            }
-                        };
-                        st.last_saved_h_row = 0;
-                        finish_reason = Some(reason);
-                        break;
+                                FinishReason::Stop
+                            });
+                            break;
+                        }
+                        if let Some(period) = self.loop_detector.push(tok) {
+                            tracing::warn!(
+                                period,
+                                generated_tokens = self.generated_ids.len(),
+                                "degenerate repetition loop detected in MTP decode; halting early"
+                            );
+                            finish_reason = Some(FinishReason::Stop);
+                            break;
+                        }
+                        if self.generated_ids.len() >= self.max_new_tokens {
+                            finish_reason = Some(FinishReason::Length);
+                            break;
+                        }
+                        continue;
                     }
 
                     let cur_m = u32::try_from(cur_k + 1).unwrap_or(3);
@@ -1211,6 +1251,8 @@ impl<B: Backend> StreamSession<B> {
                             .write_slice(&[i32::try_from(st.last_committed_tok).unwrap_or(0)])?;
                     }
 
+                    let t_cycle = Instant::now();
+                    let active_draft_vocab = st.draft_vocab.active_vocab(mtp.shortlist_vocab);
                     let mut batch = model.begin_decode_batch()?;
                     if let Some(rb_len) = st.pending_rollback.take() {
                         model.encode_rollback_partial_verify(
@@ -1252,7 +1294,7 @@ impl<B: Backend> StreamSession<B> {
                         let h_slice = st
                             .saved_verify_h
                             .slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                        mtp.encode_step_nvme(
+                        mtp.encode_step_nvme_with_vocab(
                             model.ctx(),
                             &mut batch,
                             &model.pipes,
@@ -1267,6 +1309,7 @@ impl<B: Backend> StreamSession<B> {
                             &mut cache.q4_accum_buf,
                             Some(st.mtp_chain_h[0].view()),
                             Some(st.draft_tok_bufs[0].view()),
+                            Some(active_draft_vocab),
                         )?;
                         st.mtp_synced_offset += sync_len;
                         model.pipes.mtp_pack_token(
@@ -1279,7 +1322,7 @@ impl<B: Backend> StreamSession<B> {
                         for j in 1..cur_k {
                             let prev_h_slot = (j - 1) & 1;
                             let next_h_slot = j & 1;
-                            mtp.encode_step_nvme(
+                            mtp.encode_step_nvme_with_vocab(
                                 model.ctx(),
                                 &mut batch,
                                 &model.pipes,
@@ -1294,6 +1337,7 @@ impl<B: Backend> StreamSession<B> {
                                 &mut cache.q4_accum_buf,
                                 Some(st.mtp_chain_h[next_h_slot].view()),
                                 Some(st.draft_tok_bufs[j].view()),
+                                Some(active_draft_vocab),
                             )?;
                             model.pipes.mtp_pack_token(
                                 &mut batch,
@@ -1345,6 +1389,7 @@ impl<B: Backend> StreamSession<B> {
                     )?;
 
                     batch.commit_and_wait()?;
+                    let cycle_ms = t_cycle.elapsed().as_secs_f32() * 1000.0;
                     cycles += 1;
 
                     st.verify_ids_buf
@@ -1358,6 +1403,9 @@ impl<B: Backend> StreamSession<B> {
                         &st.target_ids_arr[..cur_m_usize],
                     );
 
+                    if lookup_draft.is_none() {
+                        st.depth_model.observe(cur_k, accepted, cycle_ms);
+                    }
                     st.total_drafted += cur_k;
                     st.total_accepted += accepted;
                     st.verify_cycles += 1;
@@ -1413,6 +1461,8 @@ impl<B: Backend> StreamSession<B> {
                         st.last_committed_tok = *newly_emitted.last().unwrap_or(&bonus_tok);
                     }
                     st.lookup.extend(&newly_emitted);
+                    st.draft_vocab
+                        .observe_tokens(&newly_emitted, mtp.shortlist_vocab);
 
                     let mut stop_now = hit_eos;
                     for tok in newly_emitted {
