@@ -1,0 +1,2355 @@
+//! Interactive 7-primitive Causal LM Trainer HTTP/SSE API (`/v1/train/sessions/*`, Stage B).
+//!
+//! Exposes composable training primitives backed by [`tensa_lm_train::CausalLoraTrainer`] and
+//! [`tensa_lm_train::CausalSampler`] isolated in dedicated per-session GPU worker actors (never
+//! blocking Tokio worker threads):
+//! 1. `POST /v1/train/sessions/{id}/forward` — `weights = "current" | "base" | "snapshot:<name>"`
+//! 2. `POST /v1/train/sessions/{id}/forward_backward` — `cross_entropy` or custom `linear`
+//!    per-token coefficients (`\partial L / \partial \log \pi(y_t)`), packed varlen micro-batching,
+//!    and sequential `seq` idempotency
+//! 3. `POST /v1/train/sessions/{id}/optim_step` — FP32 / 8-bit AdamW + LoRA+ + global grad clip
+//! 4. `POST /v1/train/sessions/{id}/sample` — single-process zero-copy KV-cached rollouts returning
+//!    exact `completionIds`, `samplingLogprobs`, and Shannon `entropies`
+//! 5. `POST /v1/train/sessions/{id}/snapshot` & `/restore` (+ `DELETE .../snapshots/{name}`)
+//! 6. `POST /v1/train/sessions/{id}/save_state` & `/load_state` — atomic BLAKE3 full-state resume
+//! 7. `POST /v1/train/sessions/{id}/export` — standard HuggingFace PEFT adapter export
+//!
+//! Plus session lifecycle (`POST/GET /v1/train/sessions`, `GET/DELETE /v1/train/sessions/{id}`)
+//! and live SSE telemetry (`GET /v1/train/sessions/{id}/events`).
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    path::{Component, Path as FsPath, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{delete, get, post},
+};
+use dashmap::DashMap;
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use tensa_core::Backend;
+use tensa_lm_train::{
+    BaseQuantMode, CausalExample, CausalLmModel, CausalLoraConfig, CausalLoraTrainer,
+    CausalSampler, LoraAdapterSnapshot, LoraTarget, SamplingParams, SplitMix64,
+};
+use tensa_ops::CCE_IGNORE_INDEX;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::{TensaServerState, routes::api_error, wait_shutdown_rx};
+
+// Security & resource bounds enforced at HTTP boundaries.
+const DEFAULT_MAX_SESSIONS: usize = 2;
+const MAX_SNAPSHOTS_PER_SESSION: usize = 16;
+const MAX_PATH_BYTES: usize = 512;
+const MAX_NAME_BYTES: usize = 64;
+const MAX_BATCH_EXAMPLES: usize = 64;
+const MAX_SEQ_LEN: usize = 8192;
+const MAX_PROMPTS_PER_SAMPLE: usize = 32;
+const MAX_SAMPLES_PER_PROMPT: usize = 32;
+const MAX_TOTAL_SAMPLES: usize = 128;
+const MAX_NEW_TOKENS_CAP: usize = 2048;
+const MAX_TEXT_BYTES: usize = 256 * 1024;
+const MAX_STOP_TOKENS: usize = 32;
+const ACTOR_QUEUE_CAPACITY: usize = 64;
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Configuration governing interactive training sessions on `tensa-server`.
+#[derive(Debug, Clone)]
+pub struct TrainManagerConfig {
+    /// Maximum number of concurrently resident GPU training sessions (defaults to `2`).
+    pub max_sessions: usize,
+    /// Optional root directory restricting `save_state`, `load_state`, and `export` paths.
+    /// When `Some`, every output/checkpoint path must resolve inside this directory.
+    pub allowed_output_root: Option<PathBuf>,
+    /// Optional list of allowed model root directories for `POST /v1/train/sessions`.
+    /// When empty, any local directory without `..` / NUL is accepted.
+    pub allowed_model_roots: Vec<PathBuf>,
+}
+
+impl Default for TrainManagerConfig {
+    fn default() -> Self {
+        Self {
+            max_sessions: DEFAULT_MAX_SESSIONS,
+            allowed_output_root: None,
+            allowed_model_roots: Vec::new(),
+        }
+    }
+}
+
+/// Concurrent manager owning active per-session GPU training actors.
+#[derive(Debug, Clone)]
+pub struct TrainSessionManager {
+    config: Arc<TrainManagerConfig>,
+    sessions: Arc<DashMap<String, SessionHandle>>,
+    /// Atomic capacity semaphore acquired *before* loading weights onto GPU, preventing concurrent
+    /// `POST /v1/train/sessions` races from oversubscribing unified/GPU VRAM.
+    session_slots: Arc<Semaphore>,
+}
+
+impl Default for TrainSessionManager {
+    fn default() -> Self {
+        Self::new(TrainManagerConfig::default())
+    }
+}
+
+impl TrainSessionManager {
+    /// Creates a new training session manager with explicit security and concurrency limits.
+    #[must_use]
+    pub fn new(config: TrainManagerConfig) -> Self {
+        let cap = config.max_sessions.max(1);
+        Self {
+            config: Arc::new(config),
+            sessions: Arc::new(DashMap::new()),
+            session_slots: Arc::new(Semaphore::new(cap)),
+        }
+    }
+
+    /// Returns the number of currently active GPU training sessions.
+    #[must_use]
+    pub fn active_session_count(&self) -> usize {
+        self.sessions.len()
+    }
+
+    /// Closes all active training sessions cleanly, releasing GPU memory.
+    pub async fn shutdown_all(&self) {
+        let keys: Vec<String> = self.sessions.iter().map(|e| e.key().clone()).collect();
+        for id in keys {
+            if let Some((_, handle)) = self.sessions.remove(&id) {
+                handle.shutdown().await;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SessionHandle {
+    tx: mpsc::Sender<TrainCommand>,
+    events: broadcast::Sender<TrainEvent>,
+    model_path: String,
+    _slot_permit: Arc<OwnedSemaphorePermit>,
+}
+
+impl SessionHandle {
+    async fn call<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T, TrainApiError>>) -> TrainCommand,
+    ) -> Result<T, TrainApiError> {
+        let (resp_tx, resp_rx) = oneshot::channel();
+        self.tx
+            .send(build(resp_tx))
+            .await
+            .map_err(|_| TrainApiError::gone("training session worker is no longer running"))?;
+        resp_rx
+            .await
+            .map_err(|_| TrainApiError::gone("training session worker terminated unexpectedly"))?
+    }
+
+    async fn shutdown(&self) {
+        let (tx, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(TrainCommand::Shutdown { reply: tx })
+            .await
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
+}
+
+/// Structured SSE telemetry event emitted by a training session.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainEvent {
+    /// Session identifier.
+    pub session_id: String,
+    /// Event kind (`session_created`, `forward`, `forward_backward`, `optim_step`, `sample`,
+    /// `snapshot`, `restore`, `save_state`, `load_state`, `export`, `session_closed`).
+    pub kind: &'static str,
+    /// Current optimizer step when the event was recorded.
+    pub step: u64,
+    /// Unix epoch milliseconds.
+    pub timestamp_ms: u64,
+    /// Event-specific summary metrics.
+    pub data: serde_json::Value,
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+#[derive(Debug)]
+struct TrainApiError {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl TrainApiError {
+    fn bad_request(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            code: "invalid_argument",
+            message: msg.into(),
+        }
+    }
+
+    fn not_found(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::NOT_FOUND,
+            code: "not_found",
+            message: msg.into(),
+        }
+    }
+
+    fn conflict(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            code,
+            message: msg.into(),
+        }
+    }
+
+    fn capacity(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "session_capacity_exceeded",
+            message: msg.into(),
+        }
+    }
+
+    fn gone(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::GONE,
+            code: "session_closed",
+            message: msg.into(),
+        }
+    }
+
+    fn internal(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code: "train_error",
+            message: msg.into(),
+        }
+    }
+
+    fn into_response(self) -> Response {
+        api_error(self.status, self.code, self.message)
+    }
+}
+
+impl From<tensa_lm_train::LmTrainError> for TrainApiError {
+    fn from(err: tensa_lm_train::LmTrainError) -> Self {
+        match err {
+            tensa_lm_train::LmTrainError::InvalidInput(msg)
+            | tensa_lm_train::LmTrainError::Config(msg) => Self::bad_request(msg),
+            other => Self::internal(other.to_string()),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public HTTP Request / Response DTOs (strict camelCase + deny_unknown_fields)
+// ---------------------------------------------------------------------------
+
+/// `POST /v1/train/sessions` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CreateSessionRequest {
+    /// Local Causal LM checkpoint directory or cached preset (`deepseek-r1-1.5b`, `qwen2.5-0.5b`,
+    /// `qwen3-0.6b`, `qwen3-1.7b`, `llama3-1b`, or `owner/repo`).
+    pub model: String,
+    /// Base quantization mode (`bf16`, `q8`, or `q4`; defaults to `q4`).
+    #[serde(default = "default_quant")]
+    pub quant: String,
+    /// Quantization group size (`32`, `64`, or `128`; defaults to `64`).
+    #[serde(default = "default_group_size")]
+    pub group_size: u32,
+    /// LoRA rank `r` (`1..=1024`; defaults to `16`).
+    #[serde(default = "default_rank")]
+    pub rank: usize,
+    /// LoRA scaling alpha (defaults to `2 * rank`).
+    pub alpha: Option<f32>,
+    /// Optional subset of LoRA targets (`q_proj`, `k_proj`, `v_proj`, `o_proj`, `gate_proj`,
+    /// `up_proj`, `down_proj`). Defaults to all 7 projections.
+    #[serde(default)]
+    pub targets: Vec<LoraTarget>,
+    /// Optional inclusive-exclusive layer range `[start, end)`.
+    pub layer_range: Option<(usize, usize)>,
+    /// AdamW decoupled weight decay (defaults to `0.01`).
+    #[serde(default = "default_weight_decay")]
+    pub weight_decay: f32,
+    /// Global gradient L2 clip norm (defaults to `1.0`; `<= 0` disables clipping).
+    #[serde(default = "default_grad_clip")]
+    pub grad_clip_norm: f32,
+    /// LoRA+ B-matrix learning rate ratio (defaults to `1.0`).
+    #[serde(default = "default_lora_plus")]
+    pub lora_plus: f32,
+    /// Enable 8-bit block-quantized AdamW (defaults to `false`).
+    #[serde(default)]
+    pub optim_8bit: bool,
+    /// Deterministic PRNG seed (defaults to `42`).
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+    /// Optional path to an existing atomic `save_state` directory to restore immediately.
+    pub resume_dir: Option<String>,
+}
+
+fn default_quant() -> String {
+    "q4".to_owned()
+}
+const fn default_group_size() -> u32 {
+    64
+}
+const fn default_rank() -> usize {
+    16
+}
+const fn default_weight_decay() -> f32 {
+    0.01
+}
+const fn default_grad_clip() -> f32 {
+    1.0
+}
+const fn default_lora_plus() -> f32 {
+    1.0
+}
+const fn default_seed() -> u64 {
+    42
+}
+const fn default_one() -> usize {
+    1
+}
+const fn default_max_new_tokens() -> usize {
+    64
+}
+const fn default_temperature() -> f32 {
+    1.0
+}
+const fn default_top_p() -> f32 {
+    1.0
+}
+fn default_weights_selector() -> String {
+    "current".to_owned()
+}
+const fn default_true() -> bool {
+    true
+}
+
+/// Summary metadata describing an active training session.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionInfoResponse {
+    /// Unique session identifier.
+    pub session_id: String,
+    /// Resolved model directory path.
+    pub model_path: String,
+    /// Model architecture type (`qwen2`, `qwen3`, `llama`, `mistral`).
+    pub model_type: String,
+    /// Device name running this training actor.
+    pub device: String,
+    /// Number of transformer layers.
+    pub num_layers: usize,
+    /// Hidden dimension `D`.
+    pub hidden_size: usize,
+    /// Vocabulary size `V`.
+    pub vocab_size: usize,
+    /// Total trainable FP32 LoRA parameters.
+    pub trainable_params: usize,
+    /// Base model GPU memory in bytes.
+    pub base_memory_bytes: usize,
+    /// Additional trainer GPU memory in bytes (LoRA + optimizer + checkpoints + 1 MiB CCE).
+    pub trainer_memory_bytes: usize,
+    /// Completed optimizer step count.
+    pub step: u64,
+    /// Number of forward/backward micro-batches accumulated since the last `zero_grad` /
+    /// `optim_step`.
+    pub accumulated_micro_batches: usize,
+    /// Most recent sequential `seq` idempotency token processed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_seq: Option<u64>,
+    /// Named in-memory adapter snapshots held by this session.
+    pub snapshots: Vec<String>,
+    /// Session creation Unix timestamp in seconds.
+    pub created_at_unix_s: u64,
+}
+
+/// One training or evaluation sequence supplied via token IDs or raw `(prompt, completion)` text.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SequenceInput {
+    /// Pre-tokenized input sequence `[S]`. Must be paired with `targets`.
+    pub input_ids: Option<Vec<u32>>,
+    /// Per-position next-token targets `[S]` (`-100` masks ignored/prompt positions).
+    pub targets: Option<Vec<i32>>,
+    /// Raw prompt text (used when `inputIds` is omitted).
+    pub prompt: Option<String>,
+    /// Raw completion text (paired with `prompt`).
+    pub completion: Option<String>,
+    /// Optional truncation cap for text tokenization (defaults to `2048`, max `8192`).
+    pub max_seq_len: Option<usize>,
+}
+
+/// `POST /v1/train/sessions/{id}/forward` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForwardRequest {
+    /// Batch of sequences to evaluate (`1..=64`).
+    pub examples: Vec<SequenceInput>,
+    /// Which adapter weights to evaluate: `"current"` (default), `"base"` (frozen reference
+    /// policy with zero extra VRAM), or `"snapshot:<name>"`.
+    #[serde(default = "default_weights_selector")]
+    pub weights: String,
+}
+
+/// Per-sequence output returned by `/forward`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardExampleResult {
+    /// Per-position target log-probabilities (`0.0` at masked positions).
+    pub logprobs: Vec<f32>,
+    /// Mean NLL across supervised positions.
+    pub mean_nll: f64,
+    /// Number of supervised (non-masked) tokens.
+    pub supervised_tokens: usize,
+}
+
+/// `POST /v1/train/sessions/{id}/forward` response body.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardResponse {
+    /// Weights selector actually evaluated.
+    pub weights: String,
+    /// Per-example log-probability results.
+    pub results: Vec<ForwardExampleResult>,
+    /// Aggregate token-weighted mean NLL across all examples.
+    pub mean_nll: f64,
+    /// Aggregate supervised tokens across all examples.
+    pub supervised_tokens: usize,
+}
+
+/// Loss objective for `POST /v1/train/sessions/{id}/forward_backward`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ForwardBackwardLoss {
+    /// Standard supervised cross-entropy (`-weight * sum log p(y_t)`). When `lossWeight` is
+    /// omitted, defaults to `1.0 / total_supervised_tokens`.
+    CrossEntropy {
+        /// Optional scalar weight multiplied into every supervised token's loss.
+        #[serde(rename = "lossWeight")]
+        loss_weight: Option<f32>,
+    },
+    /// Arbitrary linear per-token surrogate `sum_t coeffs[i][t] * log p(y_{i,t})` where `coeffs`
+    /// are exact analytical derivatives `\partial L / \partial \log \pi_\theta(y_{i,t})` (drives
+    /// external GRPO / RLOO / DPO / GKD / SDFT / multi-turn agent RL).
+    Linear {
+        /// Per-example per-position coefficient vectors matching each example's sequence length.
+        coeffs: Vec<Vec<f32>>,
+    },
+}
+
+impl Default for ForwardBackwardLoss {
+    fn default() -> Self {
+        Self::CrossEntropy { loss_weight: None }
+    }
+}
+
+/// `POST /v1/train/sessions/{id}/forward_backward` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ForwardBackwardRequest {
+    /// Batch of sequences to pack and differentiate (`1..=64`).
+    pub examples: Vec<SequenceInput>,
+    /// Loss specification (`cross_entropy` or `linear`). Defaults to `cross_entropy`.
+    #[serde(default)]
+    pub loss: ForwardBackwardLoss,
+    /// If `true`, zeros accumulated LoRA gradients before running this backward pass.
+    #[serde(default)]
+    pub zero_grad: bool,
+    /// Optional monotonic sequence number for idempotent retries (`seq == last_seq` replays cached
+    /// response; `seq < last_seq` returns `409 Conflict`).
+    pub seq: Option<u64>,
+}
+
+/// Per-example result from `/forward_backward`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardBackwardExampleResult {
+    /// Sum of per-token losses from Apple CCE.
+    pub total_loss: f64,
+    /// Mean NLL across supervised tokens.
+    pub mean_nll: f64,
+    /// Number of supervised tokens in this example.
+    pub supervised_tokens: usize,
+    /// Per-position target log-probabilities from the forward pass.
+    pub logprobs: Vec<f32>,
+}
+
+/// `POST /v1/train/sessions/{id}/forward_backward` response body.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardBackwardResponse {
+    /// Per-example losses and log-probabilities.
+    pub results: Vec<ForwardBackwardExampleResult>,
+    /// Sum of `total_loss` across all examples in this call.
+    pub total_loss: f64,
+    /// Token-weighted mean NLL across all examples in this call.
+    pub mean_nll: f64,
+    /// Total supervised tokens in this call.
+    pub supervised_tokens: usize,
+    /// Total micro-batches accumulated since the last `zero_grad` / `optim_step`.
+    pub accumulated_micro_batches: usize,
+    /// Whether this response was served from the idempotency cache.
+    pub replayed: bool,
+}
+
+/// `POST /v1/train/sessions/{id}/optim_step` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct OptimStepRequest {
+    /// Learning rate applied to LoRA `A` matrices (`B` receives `lr * lora_plus`).
+    pub lr: f32,
+    /// Optional monotonic sequence number for idempotent retries.
+    pub seq: Option<u64>,
+}
+
+/// `POST /v1/train/sessions/{id}/optim_step` response body.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OptimStepResponse {
+    /// Completed optimizer step count after this update.
+    pub step: u64,
+    /// Learning rate applied.
+    pub lr: f32,
+    /// Global pre-clip L2 gradient norm.
+    pub grad_norm: f32,
+    /// Applied gradient clipping factor (`<= 1.0`).
+    pub grad_scale: f32,
+    /// Whether this response was served from the idempotency cache.
+    pub replayed: bool,
+}
+
+/// Prompt input for `POST /v1/train/sessions/{id}/sample`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PromptInput {
+    /// Pre-tokenized prompt IDs.
+    pub prompt_ids: Option<Vec<u32>>,
+    /// Raw prompt text tokenized by the session model's tokenizer.
+    pub prompt: Option<String>,
+}
+
+/// `POST /v1/train/sessions/{id}/sample` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SampleRequest {
+    /// Prompts to sample completions from (`1..=32`).
+    pub prompts: Vec<PromptInput>,
+    /// Number of sampled completions per prompt (`1..=32`, total `prompts.len() * n <= 128`).
+    #[serde(default = "default_one")]
+    pub n: usize,
+    /// Maximum newly generated tokens per completion (`1..=2048`).
+    #[serde(default = "default_max_new_tokens")]
+    pub max_new_tokens: usize,
+    /// Softmax sampling temperature (`0.0` = greedy argmax, `1.0` = unwarped policy).
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    /// Optional top-k truncation (`0` disables top-k).
+    #[serde(default)]
+    pub top_k: usize,
+    /// Nucleus top-p cutoff (`1.0` disables top-p).
+    #[serde(default = "default_top_p")]
+    pub top_p: f32,
+    /// Optional explicit stop token IDs (defaults to the model's EOS token IDs).
+    #[serde(default)]
+    pub stop_token_ids: Vec<u32>,
+    /// Optional explicit PRNG seed override for this call.
+    pub seed: Option<u64>,
+    /// Weights selector (`"current"`, `"base"`, or `"snapshot:<name>"`).
+    #[serde(default = "default_weights_selector")]
+    pub weights: String,
+    /// Whether to include UTF-8 decoded completion text alongside exact token IDs (default
+    /// `true`).
+    #[serde(default = "default_true")]
+    pub decode: bool,
+}
+
+/// One sampled completion returned by `/sample`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SampledCompletion {
+    /// Index into the request's `prompts` array.
+    pub prompt_index: usize,
+    /// Exact prompt token IDs fed to the sampler.
+    pub prompt_ids: Vec<u32>,
+    /// Newly generated completion token IDs.
+    pub completion_ids: Vec<u32>,
+    /// Exact per-token `log pi_sample(y_t | x, y_<t)` recorded during generation.
+    pub sampling_logprobs: Vec<f32>,
+    /// Exact per-token Shannon entropy in nats.
+    pub entropies: Vec<f32>,
+    /// Whether generation terminated on a stop/EOS token.
+    pub finished_eos: bool,
+    /// Optional decoded completion text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+/// `POST /v1/train/sessions/{id}/sample` response body.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SampleResponse {
+    /// Weights selector actually sampled.
+    pub weights: String,
+    /// Sampled trajectories with exact token IDs, log-probabilities, and entropies.
+    pub completions: Vec<SampledCompletion>,
+}
+
+/// `POST /v1/train/sessions/{id}/snapshot` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SnapshotRequest {
+    /// Snapshot identifier (`^[a-zA-Z0-9_-]{1,64}$`).
+    pub name: String,
+}
+
+/// `POST /v1/train/sessions/{id}/snapshot` response body.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotResponse {
+    /// Snapshot identifier stored in host RAM.
+    pub name: String,
+    /// Optimizer step at snapshot capture time.
+    pub step: u64,
+    /// Total named snapshots currently held by this session.
+    pub snapshot_count: usize,
+}
+
+/// `POST /v1/train/sessions/{id}/restore` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RestoreSnapshotRequest {
+    /// Snapshot identifier to restore into active LoRA weights.
+    pub name: String,
+}
+
+/// `POST /v1/train/sessions/{id}/save_state` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SaveStateRequest {
+    /// Target directory for atomic full-state checkpoint (`trainer_state.safetensors` +
+    /// `state_meta.json`).
+    pub out_dir: String,
+    /// Optional epoch number persisted in metadata.
+    #[serde(default)]
+    pub epoch: usize,
+    /// Optional dataset cursor persisted in metadata.
+    #[serde(default)]
+    pub data_cursor: usize,
+}
+
+/// `POST /v1/train/sessions/{id}/save_state` response body.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveStateResponse {
+    /// Written directory path.
+    pub out_dir: String,
+    /// Optimizer step saved.
+    pub step: u64,
+    /// Epoch saved.
+    pub epoch: usize,
+    /// Data cursor saved.
+    pub data_cursor: usize,
+    /// BLAKE3 checksum of `trainer_state.safetensors`.
+    pub state_blake3: String,
+}
+
+/// `POST /v1/train/sessions/{id}/load_state` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct LoadStateRequest {
+    /// Checkpoint directory previously created by `save_state`.
+    pub checkpoint_dir: String,
+}
+
+/// `POST /v1/train/sessions/{id}/export` request body.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ExportPeftRequest {
+    /// Target directory for exported HuggingFace PEFT adapter (`adapter_model.safetensors`,
+    /// `adapter_config.json`, `manifest.json`).
+    pub out_dir: String,
+    /// Optional prompt/dataset digest embedded into `manifest.json`.
+    pub prompt_digest: Option<String>,
+}
+
+/// `POST /v1/train/sessions/{id}/export` response body.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportPeftResponse {
+    /// Written PEFT adapter directory path.
+    pub out_dir: String,
+    /// Optimizer step at export time.
+    pub step: u64,
+    /// Trainable parameter count of the exported adapter.
+    pub trainable_params: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Boundary validation helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum WeightSelector {
+    Current,
+    Base,
+    Snapshot(String),
+}
+
+fn parse_weight_selector(raw: &str) -> Result<WeightSelector, TrainApiError> {
+    let s = raw.trim();
+    if s == "current" {
+        Ok(WeightSelector::Current)
+    } else if s == "base" {
+        Ok(WeightSelector::Base)
+    } else if let Some(name) = s.strip_prefix("snapshot:") {
+        validate_identifier(name, "snapshot name")?;
+        Ok(WeightSelector::Snapshot(name.to_owned()))
+    } else {
+        Err(TrainApiError::bad_request(format!(
+            "invalid weights `{s}`: expected `current`, `base`, or `snapshot:<name>`"
+        )))
+    }
+}
+
+fn validate_identifier(raw: &str, label: &str) -> Result<(), TrainApiError> {
+    if raw.is_empty() || raw.len() > MAX_NAME_BYTES {
+        return Err(TrainApiError::bad_request(format!(
+            "{label} must be 1..={MAX_NAME_BYTES} bytes"
+        )));
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(TrainApiError::bad_request(format!(
+            "{label} `{raw}` must match ^[a-zA-Z0-9_-]{{1,64}}$"
+        )));
+    }
+    Ok(())
+}
+
+fn parse_quant_mode(raw: &str, group_size: u32) -> Result<BaseQuantMode, TrainApiError> {
+    if !matches!(group_size, 32 | 64 | 128) {
+        return Err(TrainApiError::bad_request(format!(
+            "groupSize must be 32, 64, or 128, got {group_size}"
+        )));
+    }
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bf16" => Ok(BaseQuantMode::Bf16),
+        "q8" => Ok(BaseQuantMode::Q8 { group_size }),
+        "q4" => Ok(BaseQuantMode::Q4 { group_size }),
+        other => Err(TrainApiError::bad_request(format!(
+            "invalid quant `{other}`: expected `bf16`, `q8`, or `q4`"
+        ))),
+    }
+}
+
+fn validate_raw_path_str(raw: &str, field: &str) -> Result<PathBuf, TrainApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_PATH_BYTES {
+        return Err(TrainApiError::bad_request(format!(
+            "{field} must be 1..={MAX_PATH_BYTES} bytes"
+        )));
+    }
+    if trimmed.bytes().any(|b| b == 0) {
+        return Err(TrainApiError::bad_request(format!(
+            "{field} must not contain NUL bytes"
+        )));
+    }
+    let path = PathBuf::from(trimmed);
+    for comp in path.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err(TrainApiError::bad_request(format!(
+                "{field} must not contain `..` path traversal components"
+            )));
+        }
+    }
+    Ok(path)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn resolve_model_path(raw: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, TrainApiError> {
+    let direct = validate_raw_path_str(raw, "model")?;
+    let candidate = if direct.is_dir() && direct.join("config.json").is_file() {
+        direct
+    } else {
+        let repo_id = match raw.trim().to_ascii_lowercase().as_str() {
+            "deepseek-r1-1.5b" | "r1-1.5b" => "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+            "qwen2.5-0.5b" => "Qwen/Qwen2.5-0.5B-Instruct",
+            "qwen3-0.6b" => "Qwen/Qwen3-0.6B",
+            "qwen3-1.7b" => "Qwen/Qwen3-1.7B",
+            "llama3-1b" => "meta-llama/Llama-3.2-1B-Instruct",
+            other if other.contains('/') => raw.trim(),
+            _ => {
+                return Err(TrainApiError::bad_request(format!(
+                    "model `{raw}` is neither an existing checkpoint directory nor a known preset"
+                )));
+            }
+        };
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| TrainApiError::internal("HOME environment variable is unset"))?;
+        let hub = std::env::var_os("HF_HUB_CACHE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".cache/huggingface/hub"));
+        let snapshots = hub
+            .join(format!("models--{}", repo_id.replace('/', "--")))
+            .join("snapshots");
+        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&snapshots)
+            .map_err(|_| {
+                TrainApiError::not_found(format!(
+                    "cached model `{repo_id}` not found under `{}`",
+                    snapshots.display()
+                ))
+            })?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir() && p.join("config.json").is_file() && p.join("tokenizer.json").is_file()
+            })
+            .collect();
+        dirs.sort();
+        dirs.pop().ok_or_else(|| {
+            TrainApiError::not_found(format!(
+                "no complete snapshot found under `{}`",
+                snapshots.display()
+            ))
+        })?
+    };
+
+    let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
+        TrainApiError::bad_request(format!(
+            "failed to canonicalize model path `{}`: {e}",
+            candidate.display()
+        ))
+    })?;
+
+    if !allowed_roots.is_empty() {
+        let mut permitted = false;
+        for root in allowed_roots {
+            if let Ok(canon_root) = std::fs::canonicalize(root)
+                && canonical.starts_with(&canon_root)
+            {
+                permitted = true;
+                break;
+            }
+        }
+        if !permitted {
+            return Err(TrainApiError::bad_request(
+                "model path is outside allowed model roots",
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn resolve_output_dir(
+    raw: &str,
+    field: &str,
+    allowed_root: Option<&FsPath>,
+    must_exist: bool,
+) -> Result<PathBuf, TrainApiError> {
+    let path = validate_raw_path_str(raw, field)?;
+    let resolved = if let Some(root) = allowed_root {
+        let canon_root = std::fs::canonicalize(root).map_err(|e| {
+            TrainApiError::internal(format!(
+                "allowed_output_root `{}` is inaccessible: {e}",
+                root.display()
+            ))
+        })?;
+        let candidate = if path.is_absolute() {
+            path
+        } else {
+            canon_root.join(path)
+        };
+        if must_exist {
+            let canon = std::fs::canonicalize(&candidate).map_err(|e| {
+                TrainApiError::not_found(format!(
+                    "{field} `{}` does not exist: {e}",
+                    candidate.display()
+                ))
+            })?;
+            if !canon.starts_with(&canon_root) {
+                return Err(TrainApiError::bad_request(format!(
+                    "{field} escapes allowed output root"
+                )));
+            }
+            canon
+        } else {
+            // Walk up to the nearest existing ancestor and verify it stays inside `canon_root`.
+            let mut ancestor = candidate.as_path();
+            while !ancestor.exists() {
+                ancestor = ancestor.parent().ok_or_else(|| {
+                    TrainApiError::bad_request(format!("{field} has no valid existing parent"))
+                })?;
+            }
+            let canon_anc = std::fs::canonicalize(ancestor).map_err(|e| {
+                TrainApiError::bad_request(format!("failed to canonicalize parent: {e}"))
+            })?;
+            if !canon_anc.starts_with(&canon_root) {
+                return Err(TrainApiError::bad_request(format!(
+                    "{field} escapes allowed output root"
+                )));
+            }
+            let rel = candidate.strip_prefix(ancestor).map_err(|_| {
+                TrainApiError::bad_request(format!("{field} escapes allowed output root"))
+            })?;
+            let joined = canon_anc.join(rel);
+            if !joined.starts_with(&canon_root) {
+                return Err(TrainApiError::bad_request(format!(
+                    "{field} escapes allowed output root"
+                )));
+            }
+            joined
+        }
+    } else if must_exist {
+        std::fs::canonicalize(&path).map_err(|e| {
+            TrainApiError::not_found(format!("{field} `{}` does not exist: {e}", path.display()))
+        })?
+    } else {
+        path
+    };
+    Ok(resolved)
+}
+
+fn materialize_example<B: Backend>(
+    model: &CausalLmModel<B>,
+    input: &SequenceInput,
+) -> Result<CausalExample, TrainApiError> {
+    let eos = model.config().eos_token_ids.first().copied();
+    match (
+        &input.input_ids,
+        &input.targets,
+        &input.prompt,
+        &input.completion,
+    ) {
+        (Some(ids), Some(tgts), None, None) => {
+            if ids.is_empty() || ids.len() > MAX_SEQ_LEN {
+                return Err(TrainApiError::bad_request(format!(
+                    "inputIds length must be in 1..={MAX_SEQ_LEN}, got {}",
+                    ids.len()
+                )));
+            }
+            if ids.len() != tgts.len() {
+                return Err(TrainApiError::bad_request(format!(
+                    "inputIds len ({}) != targets len ({})",
+                    ids.len(),
+                    tgts.len()
+                )));
+            }
+            let vocab = model.config().vocab_size;
+            for &id in ids {
+                if (id as usize) >= vocab {
+                    return Err(TrainApiError::bad_request(format!(
+                        "input token id {id} >= vocab_size ({vocab})"
+                    )));
+                }
+            }
+            let mut u32_targets = Vec::with_capacity(tgts.len());
+            for &t in tgts {
+                if t < 0 {
+                    u32_targets.push(CCE_IGNORE_INDEX);
+                } else {
+                    let t_u32 = u32::try_from(t).map_err(|_| {
+                        TrainApiError::bad_request(format!("invalid target token id {t}"))
+                    })?;
+                    if (t_u32 as usize) >= vocab {
+                        return Err(TrainApiError::bad_request(format!(
+                            "target token id {t_u32} >= vocab_size ({vocab})"
+                        )));
+                    }
+                    u32_targets.push(t_u32);
+                }
+            }
+            Ok(CausalExample {
+                input_ids: ids.clone(),
+                targets: u32_targets,
+            })
+        }
+        (None, None, Some(prompt), Some(completion)) => {
+            if prompt.len() > MAX_TEXT_BYTES || completion.len() > MAX_TEXT_BYTES {
+                return Err(TrainApiError::bad_request(format!(
+                    "prompt and completion must each be <= {MAX_TEXT_BYTES} bytes"
+                )));
+            }
+            let max_len = input.max_seq_len.unwrap_or(2048);
+            if !(2..=MAX_SEQ_LEN).contains(&max_len) {
+                return Err(TrainApiError::bad_request(format!(
+                    "maxSeqLen must be in 2..={MAX_SEQ_LEN}, got {max_len}"
+                )));
+            }
+            let p_enc = model
+                .tokenizer()
+                .encode(prompt.as_str(), false)
+                .map_err(|e| {
+                    TrainApiError::bad_request(format!("prompt tokenization error: {e}"))
+                })?;
+            let c_enc = model
+                .tokenizer()
+                .encode(completion.as_str(), false)
+                .map_err(|e| {
+                    TrainApiError::bad_request(format!("completion tokenization error: {e}"))
+                })?;
+            let mut p_ids: Vec<u32> = p_enc.get_ids().to_vec();
+            let mut c_ids: Vec<u32> = c_enc.get_ids().to_vec();
+            if let Some(eos_id) = eos
+                && c_ids.last().copied() != Some(eos_id)
+            {
+                c_ids.push(eos_id);
+            }
+            if p_ids.is_empty() || c_ids.is_empty() {
+                return Err(TrainApiError::bad_request(
+                    "tokenized prompt and completion must both be non-empty",
+                ));
+            }
+            // Truncate from prompt head if combined length exceeds max_len while keeping >= 1
+            // prompt token and >= 1 completion token.
+            if p_ids.len() + c_ids.len() > max_len + 1 {
+                let cap = max_len + 1;
+                if c_ids.len() >= cap {
+                    c_ids.truncate(cap - 1);
+                    p_ids = vec![p_ids[p_ids.len() - 1]];
+                } else {
+                    let keep_p = cap - c_ids.len();
+                    let drop_n = p_ids.len().saturating_sub(keep_p);
+                    p_ids.drain(..drop_n);
+                }
+            }
+            CausalExample::from_prompt_completion(&p_ids, &c_ids, 0).map_err(TrainApiError::from)
+        }
+        _ => Err(TrainApiError::bad_request(
+            "each example must specify either (`inputIds` + `targets`) or (`prompt` + \
+             `completion`)",
+        )),
+    }
+}
+
+fn materialize_prompt<B: Backend>(
+    model: &CausalLmModel<B>,
+    input: &PromptInput,
+) -> Result<Vec<u32>, TrainApiError> {
+    match (&input.prompt_ids, &input.prompt) {
+        (Some(ids), None) => {
+            if ids.is_empty() || ids.len() > MAX_SEQ_LEN {
+                return Err(TrainApiError::bad_request(format!(
+                    "promptIds length must be in 1..={MAX_SEQ_LEN}, got {}",
+                    ids.len()
+                )));
+            }
+            let vocab = model.config().vocab_size;
+            for &id in ids {
+                if (id as usize) >= vocab {
+                    return Err(TrainApiError::bad_request(format!(
+                        "prompt token id {id} >= vocab_size ({vocab})"
+                    )));
+                }
+            }
+            Ok(ids.clone())
+        }
+        (None, Some(text)) => {
+            if text.is_empty() || text.len() > MAX_TEXT_BYTES {
+                return Err(TrainApiError::bad_request(format!(
+                    "prompt text must be 1..={MAX_TEXT_BYTES} bytes"
+                )));
+            }
+            let enc = model
+                .tokenizer()
+                .encode(text.as_str(), false)
+                .map_err(|e| {
+                    TrainApiError::bad_request(format!("prompt tokenization error: {e}"))
+                })?;
+            let ids = enc.get_ids().to_vec();
+            if ids.is_empty() || ids.len() > MAX_SEQ_LEN {
+                return Err(TrainApiError::bad_request(format!(
+                    "tokenized prompt length must be in 1..={MAX_SEQ_LEN}, got {}",
+                    ids.len()
+                )));
+            }
+            Ok(ids)
+        }
+        _ => Err(TrainApiError::bad_request(
+            "each prompt must specify exactly one of `promptIds` or `prompt`",
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dedicated GPU Worker Actor
+// ---------------------------------------------------------------------------
+
+enum TrainCommand {
+    Info {
+        reply: oneshot::Sender<Result<SessionInfoResponse, TrainApiError>>,
+    },
+    Forward {
+        req: ForwardRequest,
+        reply: oneshot::Sender<Result<ForwardResponse, TrainApiError>>,
+    },
+    ForwardBackward {
+        req: ForwardBackwardRequest,
+        reply: oneshot::Sender<Result<ForwardBackwardResponse, TrainApiError>>,
+    },
+    OptimStep {
+        req: OptimStepRequest,
+        reply: oneshot::Sender<Result<OptimStepResponse, TrainApiError>>,
+    },
+    Sample {
+        req: SampleRequest,
+        reply: oneshot::Sender<Result<SampleResponse, TrainApiError>>,
+    },
+    Snapshot {
+        name: String,
+        reply: oneshot::Sender<Result<SnapshotResponse, TrainApiError>>,
+    },
+    RestoreSnapshot {
+        name: String,
+        reply: oneshot::Sender<Result<SessionInfoResponse, TrainApiError>>,
+    },
+    DeleteSnapshot {
+        name: String,
+        reply: oneshot::Sender<Result<SessionInfoResponse, TrainApiError>>,
+    },
+    SaveState {
+        out_dir: PathBuf,
+        epoch: usize,
+        data_cursor: usize,
+        reply: oneshot::Sender<Result<SaveStateResponse, TrainApiError>>,
+    },
+    LoadState {
+        checkpoint_dir: PathBuf,
+        reply: oneshot::Sender<Result<SessionInfoResponse, TrainApiError>>,
+    },
+    ExportPeft {
+        out_dir: PathBuf,
+        prompt_digest: String,
+        reply: oneshot::Sender<Result<ExportPeftResponse, TrainApiError>>,
+    },
+    Shutdown {
+        reply: oneshot::Sender<()>,
+    },
+}
+
+enum CachedSeqResponse {
+    ForwardBackward(ForwardBackwardResponse),
+    OptimStep(OptimStepResponse),
+}
+
+struct SessionActorState<B: Backend> {
+    session_id: String,
+    model_path: String,
+    device_name: String,
+    created_at_unix_s: u64,
+    trainer: CausalLoraTrainer<B>,
+    sampler: Option<CausalSampler<B>>,
+    snapshots: BTreeMap<String, LoraAdapterSnapshot>,
+    rng: SplitMix64,
+    accumulated_micro_batches: usize,
+    last_seq: Option<u64>,
+    last_seq_cache: Option<(u64, CachedSeqResponse)>,
+    events: broadcast::Sender<TrainEvent>,
+}
+
+impl<B: Backend> SessionActorState<B> {
+    fn emit(&self, kind: &'static str, data: serde_json::Value) {
+        let _ = self.events.send(TrainEvent {
+            session_id: self.session_id.clone(),
+            kind,
+            step: self.trainer.step(),
+            timestamp_ms: now_unix_ms(),
+            data,
+        });
+    }
+
+    fn info(&self) -> SessionInfoResponse {
+        let cfg = self.trainer.model().config();
+        SessionInfoResponse {
+            session_id: self.session_id.clone(),
+            model_path: self.model_path.clone(),
+            model_type: cfg.model_type.clone(),
+            device: self.device_name.clone(),
+            num_layers: cfg.num_hidden_layers,
+            hidden_size: cfg.hidden_size,
+            vocab_size: cfg.vocab_size,
+            trainable_params: self.trainer.trainable_param_count(),
+            base_memory_bytes: self.trainer.model().memory_bytes(),
+            trainer_memory_bytes: self.trainer.trainer_memory_bytes(),
+            step: self.trainer.step(),
+            accumulated_micro_batches: self.accumulated_micro_batches,
+            last_seq: self.last_seq,
+            snapshots: self.snapshots.keys().cloned().collect(),
+            created_at_unix_s: self.created_at_unix_s,
+        }
+    }
+
+    /// Runs `f` with the requested `WeightSelector` (`current`, `base`, or `snapshot:<name>`),
+    /// always restoring active LoRA weights atomically on exit (even if `f` errors) without
+    /// touching accumulated gradients or optimizer state.
+    fn with_weights<T>(
+        &mut self,
+        sel: &WeightSelector,
+        f: impl FnOnce(&mut Self, bool) -> Result<T, TrainApiError>,
+    ) -> Result<T, TrainApiError> {
+        match sel {
+            WeightSelector::Current => f(self, true),
+            WeightSelector::Base => f(self, false),
+            WeightSelector::Snapshot(name) => {
+                let target = self.snapshots.get(name).cloned().ok_or_else(|| {
+                    TrainApiError::not_found(format!("snapshot `{name}` not found"))
+                })?;
+                let saved_live = self.trainer.snapshot()?;
+                self.trainer.restore_snapshot(&target)?;
+                let res = f(self, true);
+                let restore_res = self.trainer.restore_snapshot(&saved_live);
+                match (res, restore_res) {
+                    (Ok(val), Ok(())) => Ok(val),
+                    (Err(err), _) => Err(err),
+                    (Ok(_), Err(restore_err)) => Err(TrainApiError::from(restore_err)),
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn handle_forward(&mut self, req: ForwardRequest) -> Result<ForwardResponse, TrainApiError> {
+        if req.examples.is_empty() || req.examples.len() > MAX_BATCH_EXAMPLES {
+            return Err(TrainApiError::bad_request(format!(
+                "examples length must be in 1..={MAX_BATCH_EXAMPLES}, got {}",
+                req.examples.len()
+            )));
+        }
+        let selector = parse_weight_selector(&req.weights)?;
+        let examples: Vec<CausalExample> = req
+            .examples
+            .iter()
+            .map(|e| materialize_example(self.trainer.model().as_ref(), e))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let ex_refs: Vec<&CausalExample> = examples.iter().collect();
+        let results = self.with_weights(&selector, |this, apply_lora| {
+            let outs = this.trainer.forward_logprobs_batch(&ex_refs, apply_lora)?;
+            Ok(outs
+                .into_iter()
+                .map(|f| ForwardExampleResult {
+                    logprobs: f.logprobs,
+                    mean_nll: f.mean_nll,
+                    supervised_tokens: f.supervised_tokens,
+                })
+                .collect::<Vec<_>>())
+        })?;
+
+        let mut nll_sum = 0.0_f64;
+        let mut sup_total = 0_usize;
+        for r in &results {
+            nll_sum += r.mean_nll * (r.supervised_tokens as f64);
+            sup_total += r.supervised_tokens;
+        }
+        let mean_nll = nll_sum / (sup_total.max(1) as f64);
+        self.emit(
+            "forward",
+            serde_json::json!({
+                "weights": req.weights,
+                "examples": results.len(),
+                "meanNll": mean_nll,
+                "supervisedTokens": sup_total,
+            }),
+        );
+        Ok(ForwardResponse {
+            weights: req.weights,
+            results,
+            mean_nll,
+            supervised_tokens: sup_total,
+        })
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn handle_forward_backward(
+        &mut self,
+        req: ForwardBackwardRequest,
+    ) -> Result<ForwardBackwardResponse, TrainApiError> {
+        if let Some(seq) = req.seq {
+            if let Some((cached_seq, CachedSeqResponse::ForwardBackward(resp))) =
+                &self.last_seq_cache
+                && *cached_seq == seq
+            {
+                let mut replayed = resp.clone();
+                replayed.replayed = true;
+                return Ok(replayed);
+            }
+            if let Some(last) = self.last_seq
+                && seq <= last
+            {
+                return Err(TrainApiError::conflict(
+                    "sequence_conflict",
+                    format!("seq {seq} must be strictly greater than last processed seq {last}"),
+                ));
+            }
+        }
+
+        if req.examples.is_empty() || req.examples.len() > MAX_BATCH_EXAMPLES {
+            return Err(TrainApiError::bad_request(format!(
+                "examples length must be in 1..={MAX_BATCH_EXAMPLES}, got {}",
+                req.examples.len()
+            )));
+        }
+
+        let examples: Vec<CausalExample> = req
+            .examples
+            .iter()
+            .map(|e| materialize_example(self.trainer.model().as_ref(), e))
+            .collect::<Result<Vec<_>, _>>()?;
+        let total_sup_in_req: usize = examples.iter().map(CausalExample::supervised_tokens).sum();
+
+        // Validate loss payload BEFORE touching GPU gradients so failures leave state untouched.
+        match &req.loss {
+            ForwardBackwardLoss::CrossEntropy { loss_weight } => {
+                if let Some(w) = loss_weight
+                    && (!w.is_finite() || *w < 0.0)
+                {
+                    return Err(TrainApiError::bad_request(format!(
+                        "lossWeight must be finite and >= 0, got {w}"
+                    )));
+                }
+            }
+            ForwardBackwardLoss::Linear { coeffs } => {
+                if coeffs.len() != examples.len() {
+                    return Err(TrainApiError::bad_request(format!(
+                        "linear coeffs count ({}) != examples count ({})",
+                        coeffs.len(),
+                        examples.len()
+                    )));
+                }
+                for (i, (ex, c)) in examples.iter().zip(coeffs).enumerate() {
+                    if c.len() != ex.seq_len() {
+                        return Err(TrainApiError::bad_request(format!(
+                            "linear coeffs[{i}] len ({}) != seq_len ({})",
+                            c.len(),
+                            ex.seq_len()
+                        )));
+                    }
+                    if c.iter().any(|v| !v.is_finite()) {
+                        return Err(TrainApiError::bad_request(format!(
+                            "linear coeffs[{i}] contains non-finite value"
+                        )));
+                    }
+                }
+            }
+        }
+
+        if req.zero_grad {
+            self.trainer.zero_grad()?;
+            self.accumulated_micro_batches = 0;
+        }
+
+        let ex_refs: Vec<&CausalExample> = examples.iter().collect();
+        let stats = match &req.loss {
+            ForwardBackwardLoss::CrossEntropy { loss_weight } => {
+                let w = loss_weight.unwrap_or(1.0_f32 / (total_sup_in_req.max(1) as f32));
+                self.trainer.forward_backward_sft_batch(&ex_refs, w)?
+            }
+            ForwardBackwardLoss::Linear { coeffs } => {
+                let c_refs: Vec<&[f32]> = coeffs.iter().map(Vec::as_slice).collect();
+                self.trainer
+                    .forward_backward_linear_batch(&ex_refs, &c_refs)?
+            }
+        };
+        self.accumulated_micro_batches += 1;
+
+        let mut total_loss = 0.0_f64;
+        let mut nll_sum = 0.0_f64;
+        let mut sup_total = 0_usize;
+        let mut results = Vec::with_capacity(stats.len());
+        for st in stats {
+            total_loss += st.total_loss;
+            nll_sum += st.mean_nll * (st.supervised_tokens as f64);
+            sup_total += st.supervised_tokens;
+            results.push(ForwardBackwardExampleResult {
+                total_loss: st.total_loss,
+                mean_nll: st.mean_nll,
+                supervised_tokens: st.supervised_tokens,
+                logprobs: st.logprobs,
+            });
+        }
+        let mean_nll = nll_sum / (sup_total.max(1) as f64);
+        let resp = ForwardBackwardResponse {
+            results,
+            total_loss,
+            mean_nll,
+            supervised_tokens: sup_total,
+            accumulated_micro_batches: self.accumulated_micro_batches,
+            replayed: false,
+        };
+        if let Some(seq) = req.seq {
+            self.last_seq = Some(seq);
+            self.last_seq_cache = Some((seq, CachedSeqResponse::ForwardBackward(resp.clone())));
+        }
+        self.emit(
+            "forward_backward",
+            serde_json::json!({
+                "examples": resp.results.len(),
+                "totalLoss": resp.total_loss,
+                "meanNll": resp.mean_nll,
+                "supervisedTokens": resp.supervised_tokens,
+                "accumulatedMicroBatches": resp.accumulated_micro_batches,
+            }),
+        );
+        Ok(resp)
+    }
+
+    fn handle_optim_step(
+        &mut self,
+        req: OptimStepRequest,
+    ) -> Result<OptimStepResponse, TrainApiError> {
+        if let Some(seq) = req.seq {
+            if let Some((cached_seq, CachedSeqResponse::OptimStep(resp))) = &self.last_seq_cache
+                && *cached_seq == seq
+            {
+                let mut replayed = resp.clone();
+                replayed.replayed = true;
+                return Ok(replayed);
+            }
+            if let Some(last) = self.last_seq
+                && seq <= last
+            {
+                return Err(TrainApiError::conflict(
+                    "sequence_conflict",
+                    format!("seq {seq} must be strictly greater than last processed seq {last}"),
+                ));
+            }
+        }
+        if !req.lr.is_finite() || req.lr <= 0.0 || req.lr > 1.0 {
+            return Err(TrainApiError::bad_request(format!(
+                "lr must be finite and in (0, 1], got {}",
+                req.lr
+            )));
+        }
+        let st = self.trainer.optim_step(req.lr)?;
+        self.accumulated_micro_batches = 0;
+        let resp = OptimStepResponse {
+            step: st.step,
+            lr: st.lr,
+            grad_norm: st.grad_norm,
+            grad_scale: st.grad_scale,
+            replayed: false,
+        };
+        if let Some(seq) = req.seq {
+            self.last_seq = Some(seq);
+            self.last_seq_cache = Some((seq, CachedSeqResponse::OptimStep(resp.clone())));
+        }
+        self.emit(
+            "optim_step",
+            serde_json::json!({
+                "step": resp.step,
+                "lr": resp.lr,
+                "gradNorm": resp.grad_norm,
+                "gradScale": resp.grad_scale,
+            }),
+        );
+        Ok(resp)
+    }
+
+    fn handle_sample(&mut self, req: SampleRequest) -> Result<SampleResponse, TrainApiError> {
+        if req.prompts.is_empty() || req.prompts.len() > MAX_PROMPTS_PER_SAMPLE {
+            return Err(TrainApiError::bad_request(format!(
+                "prompts length must be in 1..={MAX_PROMPTS_PER_SAMPLE}, got {}",
+                req.prompts.len()
+            )));
+        }
+        if req.n == 0 || req.n > MAX_SAMPLES_PER_PROMPT {
+            return Err(TrainApiError::bad_request(format!(
+                "n must be in 1..={MAX_SAMPLES_PER_PROMPT}, got {}",
+                req.n
+            )));
+        }
+        let total_samples = req.prompts.len().saturating_mul(req.n);
+        if total_samples > MAX_TOTAL_SAMPLES {
+            return Err(TrainApiError::bad_request(format!(
+                "prompts.len() * n ({total_samples}) exceeds cap ({MAX_TOTAL_SAMPLES})"
+            )));
+        }
+        if req.max_new_tokens == 0 || req.max_new_tokens > MAX_NEW_TOKENS_CAP {
+            return Err(TrainApiError::bad_request(format!(
+                "maxNewTokens must be in 1..={MAX_NEW_TOKENS_CAP}, got {}",
+                req.max_new_tokens
+            )));
+        }
+        if !req.temperature.is_finite() || req.temperature < 0.0 || req.temperature > 10.0 {
+            return Err(TrainApiError::bad_request(format!(
+                "temperature must be finite and in [0, 10], got {}",
+                req.temperature
+            )));
+        }
+        if !req.top_p.is_finite() || req.top_p <= 0.0 || req.top_p > 1.0 {
+            return Err(TrainApiError::bad_request(format!(
+                "topP must be finite and in (0, 1], got {}",
+                req.top_p
+            )));
+        }
+        if req.stop_token_ids.len() > MAX_STOP_TOKENS {
+            return Err(TrainApiError::bad_request(format!(
+                "stopTokenIds length exceeds {MAX_STOP_TOKENS}"
+            )));
+        }
+
+        let selector = parse_weight_selector(&req.weights)?;
+        let prompts: Vec<Vec<u32>> = req
+            .prompts
+            .iter()
+            .map(|p| materialize_prompt(self.trainer.model().as_ref(), p))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let stop_token_ids = if req.stop_token_ids.is_empty() {
+            self.trainer.model().config().eos_token_ids.clone()
+        } else {
+            req.stop_token_ids.clone()
+        };
+        let params = SamplingParams {
+            max_new_tokens: req.max_new_tokens,
+            temperature: req.temperature,
+            top_k: req.top_k,
+            top_p: req.top_p,
+            stop_token_ids,
+        };
+        let max_total = prompts
+            .iter()
+            .map(Vec::len)
+            .max()
+            .unwrap_or(1)
+            .saturating_add(req.max_new_tokens);
+
+        if self.sampler.is_none() {
+            let dev = self.trainer.model().dev.as_ref();
+            let cfg = self.trainer.model().config();
+            self.sampler = Some(CausalSampler::allocate(dev, cfg, max_total)?);
+        }
+
+        let mut local_rng = req.seed.map(SplitMix64::new);
+        let decode = req.decode;
+        let n_per_prompt = req.n;
+
+        let completions = self.with_weights(&selector, |this, apply_lora| {
+            let mut out = Vec::with_capacity(total_samples);
+            for (prompt_idx, p_ids) in prompts.iter().enumerate() {
+                for _ in 0..n_per_prompt {
+                    let rollout = {
+                        let sampler = this.sampler.as_mut().ok_or_else(|| {
+                            TrainApiError::internal("sampler failed to initialize")
+                        })?;
+                        let rng_ref = local_rng.as_mut().unwrap_or(&mut this.rng);
+                        sampler.generate_rollout(
+                            &mut this.trainer,
+                            p_ids,
+                            &params,
+                            apply_lora,
+                            rng_ref,
+                        )?
+                    };
+                    let text = if decode {
+                        this.trainer
+                            .model()
+                            .tokenizer()
+                            .decode(&rollout.completion_ids, true)
+                            .ok()
+                    } else {
+                        None
+                    };
+                    out.push(SampledCompletion {
+                        prompt_index: prompt_idx,
+                        prompt_ids: rollout.prompt_ids,
+                        completion_ids: rollout.completion_ids,
+                        sampling_logprobs: rollout.sampling_logprobs,
+                        entropies: rollout.entropies,
+                        finished_eos: rollout.finished_eos,
+                        text,
+                    });
+                }
+            }
+            Ok(out)
+        })?;
+
+        self.emit(
+            "sample",
+            serde_json::json!({
+                "weights": req.weights,
+                "prompts": prompts.len(),
+                "completions": completions.len(),
+            }),
+        );
+        Ok(SampleResponse {
+            weights: req.weights,
+            completions,
+        })
+    }
+
+    fn handle_snapshot(&mut self, name: String) -> Result<SnapshotResponse, TrainApiError> {
+        validate_identifier(&name, "snapshot name")?;
+        if !self.snapshots.contains_key(&name) && self.snapshots.len() >= MAX_SNAPSHOTS_PER_SESSION
+        {
+            return Err(TrainApiError::bad_request(format!(
+                "session snapshot limit ({MAX_SNAPSHOTS_PER_SESSION}) reached; delete an unused \
+                 snapshot first"
+            )));
+        }
+        let snap = self.trainer.snapshot()?;
+        let step = snap.step;
+        self.snapshots.insert(name.clone(), snap);
+        let count = self.snapshots.len();
+        self.emit(
+            "snapshot",
+            serde_json::json!({
+                "name": name,
+                "step": step,
+                "snapshotCount": count,
+            }),
+        );
+        Ok(SnapshotResponse {
+            name,
+            step,
+            snapshot_count: count,
+        })
+    }
+
+    fn handle_restore(&mut self, name: &str) -> Result<SessionInfoResponse, TrainApiError> {
+        validate_identifier(name, "snapshot name")?;
+        let snap = self
+            .snapshots
+            .get(name)
+            .cloned()
+            .ok_or_else(|| TrainApiError::not_found(format!("snapshot `{name}` not found")))?;
+        self.trainer.restore_snapshot(&snap)?;
+        self.emit(
+            "restore",
+            serde_json::json!({
+                "name": name,
+                "step": self.trainer.step(),
+            }),
+        );
+        Ok(self.info())
+    }
+
+    fn handle_delete_snapshot(&mut self, name: &str) -> Result<SessionInfoResponse, TrainApiError> {
+        validate_identifier(name, "snapshot name")?;
+        if self.snapshots.remove(name).is_none() {
+            return Err(TrainApiError::not_found(format!(
+                "snapshot `{name}` not found"
+            )));
+        }
+        Ok(self.info())
+    }
+
+    fn handle_save_state(
+        &mut self,
+        out_dir: &FsPath,
+        epoch: usize,
+        data_cursor: usize,
+    ) -> Result<SaveStateResponse, TrainApiError> {
+        let meta = self
+            .trainer
+            .save_state(out_dir, epoch, data_cursor, self.rng.state())?;
+        self.emit(
+            "save_state",
+            serde_json::json!({
+                "outDir": out_dir.display().to_string(),
+                "step": meta.step,
+                "blake3": meta.state_blake3,
+            }),
+        );
+        Ok(SaveStateResponse {
+            out_dir: out_dir.display().to_string(),
+            step: meta.step,
+            epoch: meta.epoch,
+            data_cursor: meta.data_cursor,
+            state_blake3: meta.state_blake3,
+        })
+    }
+
+    fn handle_load_state(
+        &mut self,
+        checkpoint_dir: &FsPath,
+    ) -> Result<SessionInfoResponse, TrainApiError> {
+        let meta = self.trainer.load_state(checkpoint_dir)?;
+        self.rng = SplitMix64::from_state(meta.rng_state);
+        self.accumulated_micro_batches = 0;
+        self.last_seq_cache = None;
+        self.emit(
+            "load_state",
+            serde_json::json!({
+                "checkpointDir": checkpoint_dir.display().to_string(),
+                "step": meta.step,
+                "epoch": meta.epoch,
+            }),
+        );
+        Ok(self.info())
+    }
+
+    fn handle_export(
+        &mut self,
+        out_dir: &FsPath,
+        prompt_digest: &str,
+    ) -> Result<ExportPeftResponse, TrainApiError> {
+        self.trainer.export_peft(out_dir, prompt_digest)?;
+        let resp = ExportPeftResponse {
+            out_dir: out_dir.display().to_string(),
+            step: self.trainer.step(),
+            trainable_params: self.trainer.trainable_param_count(),
+        };
+        self.emit(
+            "export",
+            serde_json::json!({
+                "outDir": resp.out_dir,
+                "step": resp.step,
+                "trainableParams": resp.trainable_params,
+            }),
+        );
+        Ok(resp)
+    }
+
+    fn run_loop(mut self, mut rx: mpsc::Receiver<TrainCommand>) {
+        while let Some(cmd) = rx.blocking_recv() {
+            match cmd {
+                TrainCommand::Info { reply } => {
+                    let _ = reply.send(Ok(self.info()));
+                }
+                TrainCommand::Forward { req, reply } => {
+                    let _ = reply.send(self.handle_forward(req));
+                }
+                TrainCommand::ForwardBackward { req, reply } => {
+                    let _ = reply.send(self.handle_forward_backward(req));
+                }
+                TrainCommand::OptimStep { req, reply } => {
+                    let _ = reply.send(self.handle_optim_step(req));
+                }
+                TrainCommand::Sample { req, reply } => {
+                    let _ = reply.send(self.handle_sample(req));
+                }
+                TrainCommand::Snapshot { name, reply } => {
+                    let _ = reply.send(self.handle_snapshot(name));
+                }
+                TrainCommand::RestoreSnapshot { name, reply } => {
+                    let _ = reply.send(self.handle_restore(&name));
+                }
+                TrainCommand::DeleteSnapshot { name, reply } => {
+                    let _ = reply.send(self.handle_delete_snapshot(&name));
+                }
+                TrainCommand::SaveState {
+                    out_dir,
+                    epoch,
+                    data_cursor,
+                    reply,
+                } => {
+                    let _ = reply.send(self.handle_save_state(&out_dir, epoch, data_cursor));
+                }
+                TrainCommand::LoadState {
+                    checkpoint_dir,
+                    reply,
+                } => {
+                    let _ = reply.send(self.handle_load_state(&checkpoint_dir));
+                }
+                TrainCommand::ExportPeft {
+                    out_dir,
+                    prompt_digest,
+                    reply,
+                } => {
+                    let _ = reply.send(self.handle_export(&out_dir, &prompt_digest));
+                }
+                TrainCommand::Shutdown { reply } => {
+                    self.emit("session_closed", serde_json::json!({}));
+                    let _ = reply.send(());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Axum Router & HTTP Handlers (`/v1/train/*`)
+// ---------------------------------------------------------------------------
+
+/// Builds the `/v1/train/*` sub-router mounted inside [`crate::build_unified_router`].
+pub fn build_train_v1_router(state: TensaServerState) -> Router {
+    Router::new()
+        .route("/train/sessions", post(create_session).get(list_sessions))
+        .route(
+            "/train/sessions/{id}",
+            get(get_session).delete(delete_session),
+        )
+        .route("/train/sessions/{id}/events", get(session_events))
+        .route("/train/sessions/{id}/forward", post(session_forward))
+        .route(
+            "/train/sessions/{id}/forward_backward",
+            post(session_forward_backward),
+        )
+        .route("/train/sessions/{id}/optim_step", post(session_optim_step))
+        .route("/train/sessions/{id}/sample", post(session_sample))
+        .route("/train/sessions/{id}/snapshot", post(session_snapshot))
+        .route("/train/sessions/{id}/restore", post(session_restore))
+        .route(
+            "/train/sessions/{id}/snapshots/{name}",
+            delete(session_delete_snapshot),
+        )
+        .route("/train/sessions/{id}/save_state", post(session_save_state))
+        .route("/train/sessions/{id}/load_state", post(session_load_state))
+        .route("/train/sessions/{id}/export", post(session_export))
+        .with_state(state)
+}
+
+fn lookup_session(state: &TensaServerState, id: &str) -> Result<SessionHandle, TrainApiError> {
+    validate_identifier(id, "session id")?;
+    state
+        .train
+        .sessions
+        .get(id)
+        .map(|e| e.value().clone())
+        .ok_or_else(|| TrainApiError::not_found(format!("training session `{id}` not found")))
+}
+
+/// `POST /v1/train/sessions`
+#[allow(clippy::cast_precision_loss)]
+async fn create_session(
+    State(state): State<TensaServerState>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Response {
+    // Reserve a GPU session slot atomically *before* validating/loading model weights so
+    // concurrent requests can never oversubscribe GPU memory.
+    let Ok(slot_permit) = Arc::clone(&state.train.session_slots).try_acquire_owned() else {
+        return TrainApiError::capacity(format!(
+            "active training session limit ({}) reached; delete an existing session first",
+            state.train.config.max_sessions
+        ))
+        .into_response();
+    };
+
+    let quant = match parse_quant_mode(&req.quant, req.group_size) {
+        Ok(q) => q,
+        Err(e) => return e.into_response(),
+    };
+    let model_dir = match resolve_model_path(&req.model, &state.train.config.allowed_model_roots) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let resume_dir = match &req.resume_dir {
+        Some(raw) => match resolve_output_dir(
+            raw,
+            "resumeDir",
+            state.train.config.allowed_output_root.as_deref(),
+            true,
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => return e.into_response(),
+        },
+        None => None,
+    };
+
+    let targets = if req.targets.is_empty() {
+        LoraTarget::all()
+    } else {
+        req.targets.clone()
+    };
+    let alpha = req.alpha.unwrap_or((req.rank * 2) as f32);
+    let lora_cfg = CausalLoraConfig {
+        rank: req.rank,
+        alpha,
+        targets,
+        layer_range: req.layer_range,
+        weight_decay: req.weight_decay,
+        grad_clip_norm: req.grad_clip_norm,
+        lora_plus_b_lr_ratio: req.lora_plus,
+        optimizer_8bit: req.optim_8bit,
+        seed: req.seed,
+        ..CausalLoraConfig::default()
+    };
+    if !lora_cfg.weight_decay.is_finite() || lora_cfg.weight_decay < 0.0 {
+        return TrainApiError::bad_request("weightDecay must be finite and >= 0").into_response();
+    }
+    if !lora_cfg.grad_clip_norm.is_finite() {
+        return TrainApiError::bad_request("gradClipNorm must be finite").into_response();
+    }
+
+    let session_id = format!("trn_{}", Uuid::new_v4().simple());
+    let created_at_unix_s = now_unix_s();
+    let (cmd_tx, cmd_rx) = mpsc::channel(ACTOR_QUEUE_CAPACITY);
+    let (event_tx, _event_rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+    let (init_tx, init_rx) = oneshot::channel();
+
+    let sid_clone = session_id.clone();
+    let model_path_str = model_dir.display().to_string();
+    let model_path_for_handle = model_path_str.clone();
+    let event_tx_clone = event_tx.clone();
+    let seed = req.seed;
+
+    let spawn_res = thread::Builder::new()
+        .name(format!("tensa-train-{sid_clone}"))
+        .spawn(move || {
+            let init = (|| -> Result<SessionActorState<tensa::DefaultBackend>, TrainApiError> {
+                let backend = Arc::new(
+                    tensa::DefaultBackend::open()
+                        .map_err(|e| TrainApiError::internal(format!("GPU init failed: {e}")))?,
+                );
+                let device_name = backend.device_name().to_owned();
+                let model = Arc::new(CausalLmModel::load_with_quant(
+                    Arc::clone(&backend),
+                    &model_dir,
+                    quant,
+                )?);
+                let mut trainer = CausalLoraTrainer::new(model, lora_cfg)?;
+                let mut rng = SplitMix64::new(seed);
+                if let Some(ref rdir) = resume_dir {
+                    let meta = trainer.load_state(rdir)?;
+                    rng = SplitMix64::from_state(meta.rng_state);
+                }
+                let actor = SessionActorState {
+                    session_id: sid_clone,
+                    model_path: model_path_str,
+                    device_name,
+                    created_at_unix_s,
+                    trainer,
+                    sampler: None,
+                    snapshots: BTreeMap::new(),
+                    rng,
+                    accumulated_micro_batches: 0,
+                    last_seq: None,
+                    last_seq_cache: None,
+                    events: event_tx_clone,
+                };
+                actor.emit(
+                    "session_created",
+                    serde_json::json!({
+                        "modelPath": actor.model_path,
+                        "trainableParams": actor.trainer.trainable_param_count(),
+                    }),
+                );
+                Ok(actor)
+            })();
+
+            match init {
+                Ok(actor) => {
+                    let info = actor.info();
+                    let _ = init_tx.send(Ok(info));
+                    actor.run_loop(cmd_rx);
+                }
+                Err(err) => {
+                    let _ = init_tx.send(Err(err));
+                }
+            }
+        });
+
+    if let Err(err) = spawn_res {
+        return TrainApiError::internal(format!("failed to spawn training worker thread: {err}"))
+            .into_response();
+    }
+
+    match init_rx.await {
+        Ok(Ok(info)) => {
+            state.train.sessions.insert(
+                session_id,
+                SessionHandle {
+                    tx: cmd_tx,
+                    events: event_tx,
+                    model_path: model_path_for_handle,
+                    _slot_permit: Arc::new(slot_permit),
+                },
+            );
+            (StatusCode::CREATED, Json(info)).into_response()
+        }
+        Ok(Err(err)) => err.into_response(),
+        Err(_) => TrainApiError::internal("training worker terminated during initialization")
+            .into_response(),
+    }
+}
+
+/// `GET /v1/train/sessions`
+async fn list_sessions(State(state): State<TensaServerState>) -> Response {
+    let handles: Vec<(String, SessionHandle)> = state
+        .train
+        .sessions
+        .iter()
+        .map(|e| (e.key().clone(), e.value().clone()))
+        .collect();
+    let mut infos = Vec::with_capacity(handles.len());
+    for (_id, handle) in handles {
+        if let Ok(info) = handle.call(|reply| TrainCommand::Info { reply }).await {
+            infos.push(info);
+        }
+    }
+    infos.sort_by_key(|i| i.created_at_unix_s);
+    Json(serde_json::json!({
+        "sessions": infos,
+        "maxSessions": state.train.config.max_sessions,
+    }))
+    .into_response()
+}
+
+/// `GET /v1/train/sessions/{id}`
+async fn get_session(State(state): State<TensaServerState>, Path(id): Path<String>) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    match handle.call(|reply| TrainCommand::Info { reply }).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `DELETE /v1/train/sessions/{id}`
+async fn delete_session(State(state): State<TensaServerState>, Path(id): Path<String>) -> Response {
+    if let Err(e) = validate_identifier(&id, "session id") {
+        return e.into_response();
+    }
+    let Some((_, handle)) = state.train.sessions.remove(&id) else {
+        return TrainApiError::not_found(format!("training session `{id}` not found"))
+            .into_response();
+    };
+    handle.shutdown().await;
+    Json(serde_json::json!({
+        "deleted": true,
+        "sessionId": id,
+    }))
+    .into_response()
+}
+
+/// `GET /v1/train/sessions/{id}/events`
+async fn session_events(State(state): State<TensaServerState>, Path(id): Path<String>) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    let rx = handle.events.subscribe();
+    let shutdown_rx = state.shutdown.subscribe();
+
+    let event_stream = stream::unfold((rx, shutdown_rx), |(mut rx, mut shutdown_rx)| async move {
+        tokio::select! {
+            () = wait_shutdown_rx(&mut shutdown_rx) => None,
+            res = rx.recv() => match res {
+                Ok(ev) => {
+                    let payload = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
+                    let sse_ev = Event::default().event(ev.kind).data(payload);
+                    Some((Ok::<Event, Infallible>(sse_ev), (rx, shutdown_rx)))
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    let sse_ev = Event::default().event("lagged").data("{}");
+                    Some((Ok::<Event, Infallible>(sse_ev), (rx, shutdown_rx)))
+                }
+                Err(broadcast::error::RecvError::Closed) => None,
+            }
+        }
+    });
+
+    Sse::new(event_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
+        .into_response()
+}
+
+/// `POST /v1/train/sessions/{id}/forward`
+async fn session_forward(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<ForwardRequest>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    match handle
+        .call(|reply| TrainCommand::Forward { req, reply })
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/train/sessions/{id}/forward_backward`
+async fn session_forward_backward(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<ForwardBackwardRequest>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    match handle
+        .call(|reply| TrainCommand::ForwardBackward { req, reply })
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/train/sessions/{id}/optim_step`
+async fn session_optim_step(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<OptimStepRequest>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    match handle
+        .call(|reply| TrainCommand::OptimStep { req, reply })
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/train/sessions/{id}/sample`
+async fn session_sample(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<SampleRequest>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    match handle
+        .call(|reply| TrainCommand::Sample { req, reply })
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/train/sessions/{id}/snapshot`
+async fn session_snapshot(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<SnapshotRequest>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    match handle
+        .call(|reply| TrainCommand::Snapshot {
+            name: req.name,
+            reply,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/train/sessions/{id}/restore`
+async fn session_restore(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<RestoreSnapshotRequest>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    match handle
+        .call(|reply| TrainCommand::RestoreSnapshot {
+            name: req.name,
+            reply,
+        })
+        .await
+    {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `DELETE /v1/train/sessions/{id}/snapshots/{name}`
+async fn session_delete_snapshot(
+    State(state): State<TensaServerState>,
+    Path((id, name)): Path<(String, String)>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    match handle
+        .call(|reply| TrainCommand::DeleteSnapshot { name, reply })
+        .await
+    {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/train/sessions/{id}/save_state`
+async fn session_save_state(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<SaveStateRequest>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    let out_dir = match resolve_output_dir(
+        &req.out_dir,
+        "outDir",
+        state.train.config.allowed_output_root.as_deref(),
+        false,
+    ) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    match handle
+        .call(|reply| TrainCommand::SaveState {
+            out_dir,
+            epoch: req.epoch,
+            data_cursor: req.data_cursor,
+            reply,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/train/sessions/{id}/load_state`
+async fn session_load_state(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<LoadStateRequest>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    let ckpt_dir = match resolve_output_dir(
+        &req.checkpoint_dir,
+        "checkpointDir",
+        state.train.config.allowed_output_root.as_deref(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    match handle
+        .call(|reply| TrainCommand::LoadState {
+            checkpoint_dir: ckpt_dir,
+            reply,
+        })
+        .await
+    {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+/// `POST /v1/train/sessions/{id}/export`
+async fn session_export(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<ExportPeftRequest>,
+) -> Response {
+    let handle = match lookup_session(&state, &id) {
+        Ok(h) => h,
+        Err(e) => return e.into_response(),
+    };
+    let out_dir = match resolve_output_dir(
+        &req.out_dir,
+        "outDir",
+        state.train.config.allowed_output_root.as_deref(),
+        false,
+    ) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let digest = req.prompt_digest.unwrap_or_else(|| {
+        blake3::hash(handle.model_path.as_bytes())
+            .to_hex()
+            .to_string()
+    });
+    match handle
+        .call(|reply| TrainCommand::ExportPeft {
+            out_dir,
+            prompt_digest: digest,
+            reply,
+        })
+        .await
+    {
+        Ok(resp) => Json(resp).into_response(),
+        Err(e) => e.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_validate_identifiers_and_weight_selectors() {
+        assert!(validate_identifier("snap_v1-ok", "snapshot").is_ok());
+        assert!(validate_identifier("", "snapshot").is_err());
+        assert!(validate_identifier("../escape", "snapshot").is_err());
+        assert!(validate_identifier("bad/name", "snapshot").is_err());
+        assert!(validate_identifier(&"a".repeat(65), "snapshot").is_err());
+
+        assert_eq!(
+            parse_weight_selector("current").expect("current"),
+            WeightSelector::Current
+        );
+        assert_eq!(
+            parse_weight_selector("base").expect("base"),
+            WeightSelector::Base
+        );
+        assert_eq!(
+            parse_weight_selector("snapshot:step_10").expect("snap"),
+            WeightSelector::Snapshot("step_10".to_owned())
+        );
+        assert!(parse_weight_selector("snapshot:../bad").is_err());
+        assert!(parse_weight_selector("unknown").is_err());
+    }
+
+    #[test]
+    fn test_should_reject_path_traversal_and_root_escape() {
+        let root = tempfile::tempdir().expect("tempdir");
+        assert!(validate_raw_path_str("", "outDir").is_err());
+        assert!(validate_raw_path_str("a\0b", "outDir").is_err());
+        assert!(validate_raw_path_str("../etc", "outDir").is_err());
+        assert!(resolve_output_dir("sub/ok", "outDir", Some(root.path()), false).is_ok());
+        assert!(
+            resolve_output_dir("/tmp/outside_escape", "outDir", Some(root.path()), false).is_err()
+        );
+    }
+}

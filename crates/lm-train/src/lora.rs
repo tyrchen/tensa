@@ -863,41 +863,82 @@ impl<B: Backend> CausalLoraTrainer<B> {
     /// # Errors
     ///
     /// Returns [`LmTrainError`] on invalid input or GPU execution errors.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn forward_logprobs(
         &mut self,
         ex: &CausalExample,
         apply_lora: bool,
     ) -> Result<CausalForwardOutput> {
-        validate_causal_example(ex)?;
-        let s = ex.seq_len();
+        let mut outs = self.forward_logprobs_batch(&[ex], apply_lora)?;
+        outs.pop().ok_or_else(|| {
+            LmTrainError::InvalidInput("empty output from single-example forward".to_owned())
+        })
+    }
+
+    /// Evaluates exact per-token target `logprobs` for a packed varlen micro-batch in ONE GPU
+    /// command batch (block-diagonal causal SDPA + per-sequence RoPE resets + amortized `1.00 MiB`
+    /// Pass-1 Apple CCE).
+    ///
+    /// Pass `apply_lora = false` to batch-score the frozen reference policy $\pi_{\text{ref}}$
+    /// with zero extra model VRAM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError`] on invalid input or GPU execution errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn forward_logprobs_batch(
+        &mut self,
+        examples: &[&CausalExample],
+        apply_lora: bool,
+    ) -> Result<Vec<CausalForwardOutput>> {
+        if examples.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut total_s = 0_usize;
+        let mut max_seq_len = 0_usize;
+        let mut segs = Vec::with_capacity(examples.len());
+        for &ex in examples {
+            validate_causal_example(ex)?;
+            let len = ex.seq_len();
+            segs.push(PackedSeq {
+                offset: total_s,
+                len,
+            });
+            total_s += len;
+            max_seq_len = max_seq_len.max(len);
+        }
+
         let dev = self.model.dev.as_ref();
         let cfg = &self.model.config;
-        self.rope.ensure_capacity(dev, cfg, s)?;
+        self.rope.ensure_capacity(dev, cfg, max_seq_len)?;
         self.scratch
-            .ensure_capacity(dev, cfg, self.config.rank, s)?;
+            .ensure_capacity(dev, cfg, self.config.rank, total_s)?;
 
-        let ids_i32: Vec<i32> = ex.input_ids.iter().map(|&id| id as i32).collect();
-        let pos_ids: Vec<u32> = (0..s as u32).collect();
-        let ones = vec![1.0_f32; s];
+        let mut ids_i32 = Vec::with_capacity(total_s);
+        let mut pos_ids = Vec::with_capacity(total_s);
+        let mut targets = Vec::with_capacity(total_s);
+        for &ex in examples {
+            ids_i32.extend(ex.input_ids.iter().map(|&id| id as i32));
+            pos_ids.extend(0..ex.seq_len() as u32);
+            targets.extend_from_slice(&ex.targets);
+        }
+        let ones = vec![1.0_f32; total_s];
         let ids_buf = dev.device_buffer_from_slice(&ids_i32)?;
         let pos_buf = dev.device_buffer_from_slice(&pos_ids)?;
-        let tgt_buf = dev.device_buffer_from_slice(&ex.targets)?;
+        let tgt_buf = dev.device_buffer_from_slice(&targets)?;
         let wt_buf = dev.device_buffer_from_slice(&ones)?;
 
         let mut batch = dev.begin_batch()?;
-        let segs = [PackedSeq { offset: 0, len: s }];
         self.encode_full_forward(
             &mut batch,
             ids_buf.view(),
             pos_buf.view(),
             &segs,
-            s,
+            total_s,
             apply_lora,
         )?;
 
         let cce_params = CceParams {
-            seq_len: s,
+            seq_len: total_s,
             vocab: cfg.vocab_size,
             hidden_dim: cfg.hidden_size,
             mode: ReadoutLossMode::CrossEntropy,
@@ -917,20 +958,25 @@ impl<B: Backend> CausalLoraTrainer<B> {
         )?;
         batch.commit_and_wait()?;
 
-        let logprobs = read_f32_host::<B>(&self.scratch.logprob_host, s)?;
-        let mut sup = 0_usize;
-        let mut nll_sum = 0.0_f64;
-        for (&t, &lp) in ex.targets.iter().zip(&logprobs) {
-            if t != CCE_IGNORE_INDEX {
-                sup += 1;
-                nll_sum -= f64::from(lp);
+        let all_logprobs = read_f32_host::<B>(&self.scratch.logprob_host, total_s)?;
+        let mut out = Vec::with_capacity(examples.len());
+        for (&ex, seg) in examples.iter().zip(&segs) {
+            let lp_slice = &all_logprobs[seg.offset..seg.offset + seg.len];
+            let mut sup = 0_usize;
+            let mut nll_sum = 0.0_f64;
+            for (&t, &lp) in ex.targets.iter().zip(lp_slice) {
+                if t != CCE_IGNORE_INDEX {
+                    sup += 1;
+                    nll_sum -= f64::from(lp);
+                }
             }
+            out.push(CausalForwardOutput {
+                logprobs: lp_slice.to_vec(),
+                mean_nll: nll_sum / (sup.max(1) as f64),
+                supervised_tokens: sup,
+            });
         }
-        Ok(CausalForwardOutput {
-            logprobs,
-            mean_nll: nll_sum / (sup.max(1) as f64),
-            supervised_tokens: sup,
-        })
+        Ok(out)
     }
 
     /// Runs a full causal forward + `1.00 MiB` Apple CCE cross-entropy loss + L-layer checkpointed

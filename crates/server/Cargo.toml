@@ -13,7 +13,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide"]
+default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train"]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -86,8 +86,18 @@ decide = [
     "dep:strands-decider",
     "dep:tensa",
 ]
+train = [
+    "dep:blake3",
+    "dep:dashmap",
+    "dep:tensa",
+    "dep:tensa-lm-train",
+    "dep:tensa-ops",
+    "dep:uuid",
+]
 cuda = [
     "tensa?/cuda",
+    "tensa-lm-train?/cuda",
+    "tensa-ops?/cuda",
     "qwen4-rs-engine?/cuda",
     "cohere-transcribe?/cuda",
     "voxcpm-rs-core?/cuda",
@@ -115,8 +125,10 @@ anyhow = { workspace = true, optional = true }
 arc-swap = { workspace = true, optional = true }
 axum.workspace = true
 base64 = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
 cohere-transcribe = { workspace = true, optional = true }
 cohere-transcribe-core = { workspace = true, optional = true }
+dashmap = { workspace = true, optional = true }
 fish-atd = { workspace = true, optional = true }
 fish-audio-encoder = { workspace = true, optional = true }
 fish-duplex = { workspace = true, optional = true }
@@ -142,6 +154,8 @@ serde_json.workspace = true
 strands-decider = { workspace = true, optional = true }
 tensa = { workspace = true, optional = true }
 tensa-core.workspace = true
+tensa-lm-train = { workspace = true, optional = true }
+tensa-ops = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -158,6 +172,8 @@ wan-pipeline = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
+half.workspace = true
+safetensors.workspace = true
 tempfile = "3.27.0"
 tokenizers.workspace = true
 tower = { workspace = true, features = ["util"] }
@@ -172,3 +188,7 @@ required-features = ["qwen4"]
 [[test]]
 name = "on_demand_chat"
 required-features = ["qwen4"]
+
+[[test]]
+name = "train_api_integration"
+required-features = ["train"]

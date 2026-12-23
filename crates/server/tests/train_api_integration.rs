@@ -1,0 +1,962 @@
+//! End-to-end real-GPU HTTP integration tests for the Stage B 7-primitive interactive Trainer API
+//! (`/v1/train/sessions/*`, `clade:RES-241`).
+//!
+//! Exercises the real Axum platform router (`build_platform_router`) backed by real GPU
+//! `CausalLoraTrainer` + `CausalSampler` worker actors on Apple Metal / NVIDIA CUDA with zero
+//! mocks:
+//! 1. Session lifecycle (`POST/GET/DELETE /v1/train/sessions`, `max_sessions` enforcement)
+//! 2. All 7 primitives: `forward` (`current`, `base`, `snapshot:<name>`), `forward_backward`
+//!    (`cross_entropy` & custom `linear` per-token RL coefficients), `optim_step`, `sample`
+//!    (KV-cached zero-drift rollouts), `snapshot` / `restore` / `DELETE snapshot`, `save_state` /
+//!    `load_state`, and HuggingFace PEFT `export`
+//! 3. Sequential `seq` idempotency replay & out-of-order `409 Conflict` rejection
+//! 4. Security boundary negative tests (path traversal, output root escape, invalid identifiers,
+//!    unknown fields via `deny_unknown_fields`, invalid hyperparameters)
+#![cfg(any(target_os = "macos", feature = "cuda"))]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+use axum::{
+    body::{Body, to_bytes},
+    http::{Method, Request, StatusCode},
+};
+use half::bf16;
+use safetensors::{Dtype as StDtype, tensor::TensorView};
+use serde_json::{Value, json};
+use tensa_core::{DeviceKind, MetalTier};
+use tensa_lm_train::SplitMix64;
+use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
+use tensa_server::{
+    TensaServerState, build_platform_router,
+    train::{TrainManagerConfig, TrainSessionManager},
+};
+use tower::ServiceExt;
+
+#[derive(Debug)]
+struct TestDriver;
+
+impl MemoryDriver for TestDriver {
+    fn device_name(&self) -> String {
+        "Test GPU".to_owned()
+    }
+    fn device_kind(&self) -> DeviceKind {
+        DeviceKind::Metal
+    }
+    fn metal_tier(&self) -> Option<MetalTier> {
+        Some(MetalTier::Metal4)
+    }
+    fn current_allocated_bytes(&self) -> u64 {
+        0
+    }
+    fn recommended_max_working_set_bytes(&self) -> u64 {
+        48 * 1024 * 1024 * 1024
+    }
+    fn reclaim(&self, f: Box<dyn FnOnce() + Send>) {
+        f();
+    }
+}
+
+/// Writes a real 2-layer Qwen3 (per-head QK-norm) HuggingFace checkpoint directory to `dir`
+/// (`config.json`, `model.safetensors`, `tokenizer.json`) so `POST /v1/train/sessions` exercises
+/// the full disk-to-GPU loading path.
+#[allow(clippy::disallowed_methods)]
+fn write_synthetic_qwen3_checkpoint(dir: &Path, seed: u64) {
+    let vocab_size = 64_usize;
+    let hidden_size = 64_usize;
+    let inter_size = 128_usize;
+    let num_layers = 2_usize;
+    let n_heads = 4_usize;
+    let kv_heads = 2_usize;
+    let head_dim = 16_usize;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+
+    let cfg = json!({
+        "model_type": "qwen3",
+        "vocab_size": vocab_size,
+        "hidden_size": hidden_size,
+        "intermediate_size": inter_size,
+        "num_hidden_layers": num_layers,
+        "num_attention_heads": n_heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": head_dim,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": false,
+        "eos_token_id": 2
+    });
+    std::fs::write(
+        dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg).unwrap(),
+    )
+    .unwrap();
+
+    let mut vocab_map = serde_json::Map::with_capacity(vocab_size);
+    for i in 0..vocab_size {
+        let tok = match i {
+            0 => "<pad>".to_owned(),
+            1 => "<bos>".to_owned(),
+            2 => "<eos>".to_owned(),
+            _ => format!("t{i}"),
+        };
+        vocab_map.insert(tok, json!(i));
+    }
+    let tok_json = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": { "type": "WhitespaceSplit" },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab_map,
+            "unk_token": "<pad>"
+        }
+    });
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        serde_json::to_vec_pretty(&tok_json).unwrap(),
+    )
+    .unwrap();
+
+    let mut rng = SplitMix64::new(seed);
+    let mut raw: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    let mut push_bf16 = |name: String, shape: Vec<usize>, bound: f64, is_norm: bool| {
+        let n: usize = shape.iter().product();
+        let mut bytes = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            let v = if is_norm {
+                (1.0 + (rng.next_f64() * 2.0 - 1.0) * bound) as f32
+            } else {
+                ((rng.next_f64() * 2.0 - 1.0) * bound) as f32
+            };
+            bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+        }
+        raw.insert(name, (shape, bytes));
+    };
+
+    push_bf16(
+        "model.embed_tokens.weight".to_owned(),
+        vec![vocab_size, hidden_size],
+        0.18,
+        false,
+    );
+    push_bf16(
+        "lm_head.weight".to_owned(),
+        vec![vocab_size, hidden_size],
+        0.18,
+        false,
+    );
+    push_bf16(
+        "model.norm.weight".to_owned(),
+        vec![hidden_size],
+        0.05,
+        true,
+    );
+
+    for l in 0..num_layers {
+        let p = format!("model.layers.{l}");
+        push_bf16(
+            format!("{p}.input_layernorm.weight"),
+            vec![hidden_size],
+            0.05,
+            true,
+        );
+        push_bf16(
+            format!("{p}.post_attention_layernorm.weight"),
+            vec![hidden_size],
+            0.05,
+            true,
+        );
+        push_bf16(
+            format!("{p}.self_attn.q_proj.weight"),
+            vec![q_dim, hidden_size],
+            0.12,
+            false,
+        );
+        push_bf16(
+            format!("{p}.self_attn.k_proj.weight"),
+            vec![kv_dim, hidden_size],
+            0.12,
+            false,
+        );
+        push_bf16(
+            format!("{p}.self_attn.v_proj.weight"),
+            vec![kv_dim, hidden_size],
+            0.12,
+            false,
+        );
+        push_bf16(
+            format!("{p}.self_attn.o_proj.weight"),
+            vec![hidden_size, q_dim],
+            0.12,
+            false,
+        );
+        push_bf16(
+            format!("{p}.self_attn.q_norm.weight"),
+            vec![head_dim],
+            0.05,
+            true,
+        );
+        push_bf16(
+            format!("{p}.self_attn.k_norm.weight"),
+            vec![head_dim],
+            0.05,
+            true,
+        );
+        push_bf16(
+            format!("{p}.mlp.gate_proj.weight"),
+            vec![inter_size, hidden_size],
+            0.12,
+            false,
+        );
+        push_bf16(
+            format!("{p}.mlp.up_proj.weight"),
+            vec![inter_size, hidden_size],
+            0.12,
+            false,
+        );
+        push_bf16(
+            format!("{p}.mlp.down_proj.weight"),
+            vec![hidden_size, inter_size],
+            0.12,
+            false,
+        );
+    }
+
+    let mut views: BTreeMap<String, TensorView<'_>> = BTreeMap::new();
+    for (name, (shape, bytes)) in &raw {
+        views.insert(
+            name.clone(),
+            TensorView::new(StDtype::BF16, shape.clone(), bytes).unwrap(),
+        );
+    }
+    let st_bytes = safetensors::serialize(&views, None).unwrap();
+    std::fs::write(dir.join("model.safetensors"), st_bytes).unwrap();
+}
+
+async fn send_json(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    let req = if let Some(val) = body {
+        builder = builder.header("content-type", "application/json");
+        builder
+            .body(Body::from(serde_json::to_vec(&val).unwrap()))
+            .unwrap()
+    } else {
+        builder.body(Body::empty()).unwrap()
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = to_bytes(resp.into_body(), 16 * 1024 * 1024).await.unwrap();
+    let parsed: Value = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes).to_string() }));
+    (status, parsed)
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_should_execute_all_seven_interactive_trainer_primitives_and_security_guards() {
+    let tmp = tempfile::tempdir().unwrap();
+    let model_dir = tmp.path().join("model_qwen3");
+    let out_root = tmp.path().join("outputs");
+    let rt_dir = tmp.path().join("runtime");
+    tokio::fs::create_dir_all(&model_dir).await.unwrap();
+    tokio::fs::create_dir_all(&out_root).await.unwrap();
+    tokio::fs::create_dir_all(&rt_dir).await.unwrap();
+
+    write_synthetic_qwen3_checkpoint(&model_dir, 2026);
+
+    let models = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
+    let jobs = JobManager::new();
+    let artifacts = ArtifactStore::open(&rt_dir).unwrap();
+    let train_mgr = TrainSessionManager::new(TrainManagerConfig {
+        max_sessions: 1,
+        allowed_output_root: Some(out_root.clone()),
+        allowed_model_roots: vec![model_dir.clone()],
+    });
+    let state =
+        TensaServerState::new(models, jobs, artifacts, "0.6.2-test").with_train(train_mgr.clone());
+    let app = build_platform_router(state);
+
+    // 1. Create session (real Qwen3 QK-norm + BF16 + 8-bit AdamW + LoRA+ 4.0x)
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/v1/train/sessions",
+        Some(json!({
+            "model": model_dir.to_string_lossy(),
+            "quant": "bf16",
+            "rank": 8,
+            "alpha": 16.0,
+            "loraPlus": 4.0,
+            "optim8bit": true,
+            "seed": 77
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create failed: {created}");
+    let sid = created["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(created["modelType"], "qwen3");
+    assert_eq!(created["numLayers"], 2);
+    assert_eq!(created["step"], 0);
+    assert!(created["trainableParams"].as_u64().unwrap() > 0);
+
+    // Concurrency cap (max_sessions = 1): second session must return 503
+    let (st_cap, cap_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/train/sessions",
+        Some(json!({ "model": model_dir.to_string_lossy(), "quant": "bf16" })),
+    )
+    .await;
+    assert_eq!(st_cap, StatusCode::SERVICE_UNAVAILABLE, "{cap_body}");
+    assert_eq!(cap_body["code"], "session_capacity_exceeded");
+
+    // List & get sessions
+    let (st_ls, ls_body) = send_json(&app, Method::GET, "/v1/train/sessions", None).await;
+    assert_eq!(st_ls, StatusCode::OK);
+    assert_eq!(ls_body["sessions"].as_array().unwrap().len(), 1);
+    let (st_get, get_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/train/sessions/{sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_get, StatusCode::OK);
+    assert_eq!(get_body["sessionId"], sid);
+
+    let ex1 = json!({
+        "inputIds": [1, 5, 12, 18, 24, 30, 35],
+        "targets": [-100, -100, 18, 24, 30, 35, 2]
+    });
+    let ex2 = json!({
+        "inputIds": [1, 7, 14, 21, 28],
+        "targets": [-100, 14, 21, 28, 2]
+    });
+
+    // 2. Primitive 1: forward(weights="base") vs forward(weights="current") at step 0 (B=0 ->
+    //    identical!)
+    let (st_fb0, fwd_base) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward"),
+        Some(json!({ "examples": [ex1.clone(), ex2.clone()], "weights": "base" })),
+    )
+    .await;
+    assert_eq!(st_fb0, StatusCode::OK, "{fwd_base}");
+    let base_nll = fwd_base["meanNll"].as_f64().unwrap();
+
+    let (st_fc0, fwd_cur0) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward"),
+        Some(json!({ "examples": [ex1.clone(), ex2.clone()], "weights": "current" })),
+    )
+    .await;
+    assert_eq!(st_fc0, StatusCode::OK, "{fwd_cur0}");
+    assert!((base_nll - fwd_cur0["meanNll"].as_f64().unwrap()).abs() < 1e-5);
+
+    // 3. Primitive 2 & 3: forward_backward (packed cross_entropy) + seq idempotency + conflict +
+    //    optim_step
+    let (st_b1, fb1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward_backward"),
+        Some(json!({
+            "examples": [ex1.clone(), ex2.clone()],
+            "loss": { "type": "cross_entropy" },
+            "zeroGrad": true,
+            "seq": 10
+        })),
+    )
+    .await;
+    assert_eq!(st_b1, StatusCode::OK, "{fb1}");
+    assert_eq!(fb1["replayed"], false);
+    assert_eq!(fb1["accumulatedMicroBatches"], 1);
+
+    // Replaying identical seq=10 returns cached response without double-accumulating gradients!
+    let (st_rep, fb1_rep) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward_backward"),
+        Some(json!({
+            "examples": [ex1.clone(), ex2.clone()],
+            "loss": { "type": "cross_entropy" },
+            "zeroGrad": false,
+            "seq": 10
+        })),
+    )
+    .await;
+    assert_eq!(st_rep, StatusCode::OK);
+    assert_eq!(fb1_rep["replayed"], true);
+    assert_eq!(fb1_rep["accumulatedMicroBatches"], 1);
+
+    // Out-of-order seq=9 must be rejected with 409 Conflict
+    let (st_conf, conf_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward_backward"),
+        Some(json!({
+            "examples": [ex1.clone()],
+            "seq": 9
+        })),
+    )
+    .await;
+    assert_eq!(st_conf, StatusCode::CONFLICT, "{conf_body}");
+    assert_eq!(conf_body["code"], "sequence_conflict");
+
+    // Step optimizer (seq=11) + verify idempotent replay of seq=11
+    let (st_opt, opt1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/optim_step"),
+        Some(json!({ "lr": 1e-2, "seq": 11 })),
+    )
+    .await;
+    assert_eq!(st_opt, StatusCode::OK, "{opt1}");
+    assert_eq!(opt1["step"], 1);
+    assert_eq!(opt1["replayed"], false);
+
+    let (st_opt_rep, opt1_rep) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/optim_step"),
+        Some(json!({ "lr": 1e-2, "seq": 11 })),
+    )
+    .await;
+    assert_eq!(st_opt_rep, StatusCode::OK);
+    assert_eq!(opt1_rep["step"], 1);
+    assert_eq!(opt1_rep["replayed"], true);
+
+    // Run 3 more SFT steps to clearly reduce loss
+    for seq_base in [20_u64, 30, 40] {
+        let (s1, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/train/sessions/{sid}/forward_backward"),
+            Some(json!({ "examples": [ex1.clone(), ex2.clone()], "zeroGrad": true, "seq": seq_base })),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK);
+        let (s2, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/train/sessions/{sid}/optim_step"),
+            Some(json!({ "lr": 1e-2, "seq": seq_base + 1 })),
+        )
+        .await;
+        assert_eq!(s2, StatusCode::OK);
+    }
+
+    let (_, fwd_step4) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward"),
+        Some(json!({ "examples": [ex1.clone(), ex2.clone()], "weights": "current" })),
+    )
+    .await;
+    let step4_nll = fwd_step4["meanNll"].as_f64().unwrap();
+    assert!(
+        step4_nll < base_nll * 0.5,
+        "expected SFT NLL drop: base={base_nll:.4}, step4={step4_nll:.4}"
+    );
+
+    // 4. Primitive 5: snapshot("step_4") -> train further -> forward(weights="snapshot:step_4")
+    //    must match step4_nll exactly AND not disturb current weights!
+    let (st_snap, snap_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/snapshot"),
+        Some(json!({ "name": "step_4" })),
+    )
+    .await;
+    assert_eq!(st_snap, StatusCode::OK, "{snap_resp}");
+    assert_eq!(snap_resp["step"], 4);
+
+    // Primitive 2 (Custom Linear RL loss injection — drives external GRPO / DPO / GKD harnesses!)
+    let (st_lin, lin_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward_backward"),
+        Some(json!({
+            "examples": [ex1.clone()],
+            "loss": {
+                "type": "linear",
+                "coeffs": [[0.0, 0.0, -0.25, -0.25, -0.25, -0.25, -0.25]]
+            },
+            "zeroGrad": true,
+            "seq": 50
+        })),
+    )
+    .await;
+    assert_eq!(st_lin, StatusCode::OK, "{lin_resp}");
+    let (st_opt5, opt5) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/optim_step"),
+        Some(json!({ "lr": 1e-2, "seq": 51 })),
+    )
+    .await;
+    assert_eq!(st_opt5, StatusCode::OK, "{opt5}");
+    assert_eq!(opt5["step"], 5);
+
+    // Evaluating snapshot:step_4 must reproduce step4_nll while leaving live step=5 untouched
+    let (st_fsnap, fwd_snap) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward"),
+        Some(json!({ "examples": [ex1.clone(), ex2.clone()], "weights": "snapshot:step_4" })),
+    )
+    .await;
+    assert_eq!(st_fsnap, StatusCode::OK, "{fwd_snap}");
+    assert!(
+        (fwd_snap["meanNll"].as_f64().unwrap() - step4_nll).abs() < 1e-5,
+        "snapshot:step_4 drift: got {}, expected {step4_nll}",
+        fwd_snap["meanNll"]
+    );
+    let (_, info_after_snap_fwd) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/train/sessions/{sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(info_after_snap_fwd["step"], 5);
+
+    // 5. Primitive 4: KV-cached zero-copy sample + zero sampling-vs-training logprob drift check!
+    let (st_smp, smp_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/sample"),
+        Some(json!({
+            "prompts": [{ "promptIds": [1, 5, 12] }],
+            "n": 2,
+            "maxNewTokens": 6,
+            "temperature": 1.0,
+            "seed": 1234,
+            "weights": "current",
+            "decode": true
+        })),
+    )
+    .await;
+    assert_eq!(st_smp, StatusCode::OK, "{smp_resp}");
+    let comps = smp_resp["completions"].as_array().unwrap();
+    assert_eq!(comps.len(), 2);
+    let c0 = &comps[0];
+    let p_ids: Vec<u32> = serde_json::from_value(c0["promptIds"].clone()).unwrap();
+    let c_ids: Vec<u32> = serde_json::from_value(c0["completionIds"].clone()).unwrap();
+    let s_lps: Vec<f32> = serde_json::from_value(c0["samplingLogprobs"].clone()).unwrap();
+    let ents: Vec<f32> = serde_json::from_value(c0["entropies"].clone()).unwrap();
+    assert!(!c_ids.is_empty());
+    assert_eq!(c_ids.len(), s_lps.len());
+    assert_eq!(c_ids.len(), ents.len());
+
+    // Cross-check samplingLogprobs vs forward(weights="current") on exact sampled token IDs!
+    let mut full_ids = p_ids.clone();
+    full_ids.extend_from_slice(&c_ids);
+    let input_ids = full_ids[..full_ids.len() - 1].to_vec();
+    let mut targets = vec![-100_i32; input_ids.len()];
+    let start = p_ids.len() - 1;
+    for (k, &tok) in c_ids.iter().enumerate() {
+        targets[start + k] = tok as i32;
+    }
+    let (_, fwd_check) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward"),
+        Some(json!({
+            "examples": [{ "inputIds": input_ids, "targets": targets }],
+            "weights": "current"
+        })),
+    )
+    .await;
+    let t_lps: Vec<f32> =
+        serde_json::from_value(fwd_check["results"][0]["logprobs"].clone()).unwrap();
+    let mut max_drift = 0.0_f32;
+    for (k, &slp) in s_lps.iter().enumerate() {
+        max_drift = max_drift.max((slp - t_lps[start + k]).abs());
+    }
+    assert!(
+        max_drift < 1e-2,
+        "KV-cached /sample vs /forward logprob drift too large: {max_drift}"
+    );
+
+    // 6. Primitive 6 & 7: save_state -> restore("step_4") -> load_state (back to step=5) -> export
+    //    PEFT
+    let (st_save, save_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/save_state"),
+        Some(json!({ "outDir": "ckpt_step5", "epoch": 2, "dataCursor": 8 })),
+    )
+    .await;
+    assert_eq!(st_save, StatusCode::OK, "{save_resp}");
+    assert_eq!(save_resp["step"], 5);
+    assert_eq!(save_resp["stateBlake3"].as_str().unwrap().len(), 64);
+
+    let (st_rest, rest_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/restore"),
+        Some(json!({ "name": "step_4" })),
+    )
+    .await;
+    assert_eq!(st_rest, StatusCode::OK, "{rest_resp}");
+    assert_eq!(rest_resp["step"], 4);
+
+    let (st_load, load_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/load_state"),
+        Some(json!({ "checkpointDir": "ckpt_step5" })),
+    )
+    .await;
+    assert_eq!(st_load, StatusCode::OK, "{load_resp}");
+    assert_eq!(load_resp["step"], 5);
+
+    let (st_exp, exp_resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/export"),
+        Some(json!({ "outDir": "peft_final" })),
+    )
+    .await;
+    assert_eq!(st_exp, StatusCode::OK, "{exp_resp}");
+    assert!(
+        out_root
+            .join("peft_final/adapter_model.safetensors")
+            .is_file()
+    );
+    assert!(out_root.join("peft_final/adapter_config.json").is_file());
+    assert!(out_root.join("peft_final/manifest.json").is_file());
+
+    // Delete snapshot
+    let (st_ds, ds_resp) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/v1/train/sessions/{sid}/snapshots/step_4"),
+        None,
+    )
+    .await;
+    assert_eq!(st_ds, StatusCode::OK);
+    assert!(ds_resp["snapshots"].as_array().unwrap().is_empty());
+
+    // 7. Security boundary negative tests
+    // 7a. Path traversal & output root escape
+    let (st_esc1, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/export"),
+        Some(json!({ "outDir": "../escape" })),
+    )
+    .await;
+    assert_eq!(st_esc1, StatusCode::BAD_REQUEST);
+
+    let (st_esc2, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/export"),
+        Some(json!({ "outDir": "/tmp/outside_root_escape" })),
+    )
+    .await;
+    assert_eq!(st_esc2, StatusCode::BAD_REQUEST);
+
+    // 7b. Invalid snapshot name
+    let (st_bad_snap, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/snapshot"),
+        Some(json!({ "name": "bad/name" })),
+    )
+    .await;
+    assert_eq!(st_bad_snap, StatusCode::BAD_REQUEST);
+
+    // 7c. Unknown JSON field rejected by `deny_unknown_fields`
+    let (st_unk, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/optim_step"),
+        Some(json!({ "lr": 1e-3, "typoField": 123 })),
+    )
+    .await;
+    assert_eq!(st_unk, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 7d. Out-of-bounds learning rate
+    let (st_bad_lr, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/optim_step"),
+        Some(json!({ "lr": 5.0 })),
+    )
+    .await;
+    assert_eq!(st_bad_lr, StatusCode::BAD_REQUEST);
+
+    // 8. Delete session -> GPU memory released -> subsequent GET returns 404
+    let (st_del, del_resp) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/v1/train/sessions/{sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "{del_resp}");
+    assert_eq!(del_resp["deleted"], true);
+    assert_eq!(train_mgr.active_session_count(), 0);
+
+    let (st_404, _) = send_json(
+        &app,
+        Method::GET,
+        &format!("/v1/train/sessions/{sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_404, StatusCode::NOT_FOUND);
+
+    println!(
+        "[Stage B Interactive Trainer API PASS] base_nll={base_nll:.4} -> \
+         step4_nll={step4_nll:.4} | sample_train_drift={max_drift:.6} | all 7 primitives + \
+         idempotency + security guards verified!"
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn test_should_drive_external_rloo_loop_text_inputs_and_sse_events_over_http() {
+    use futures_util::StreamExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let model_dir = tmp.path().join("model_qwen3");
+    let rt_dir = tmp.path().join("runtime");
+    tokio::fs::create_dir_all(&model_dir).await.unwrap();
+    tokio::fs::create_dir_all(&rt_dir).await.unwrap();
+    write_synthetic_qwen3_checkpoint(&model_dir, 9001);
+
+    let models = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
+    let jobs = JobManager::new();
+    let artifacts = ArtifactStore::open(&rt_dir).unwrap();
+    let state = TensaServerState::new(models, jobs, artifacts, "0.6.2-test");
+    let app = build_platform_router(state);
+
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/v1/train/sessions",
+        Some(json!({
+            "model": model_dir.to_string_lossy(),
+            "quant": "bf16",
+            "rank": 8,
+            "alpha": 16.0,
+            "loraPlus": 4.0,
+            "optim8bit": true,
+            "seed": 19
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().unwrap().to_owned();
+
+    // Subscribe to live SSE event stream BEFORE issuing training calls
+    let sse_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/v1/train/sessions/{sid}/events"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let mut sse_stream = sse_resp.into_body().into_data_stream();
+
+    // 1. Verify raw text (prompt + completion) input mode on /forward & /forward_backward
+    let (st_txt, txt_fwd) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward"),
+        Some(json!({
+            "examples": [{ "prompt": "t5 t6", "completion": "t12 t18" }],
+            "weights": "current"
+        })),
+    )
+    .await;
+    assert_eq!(st_txt, StatusCode::OK, "{txt_fwd}");
+    assert!(txt_fwd["supervisedTokens"].as_u64().unwrap() >= 2);
+
+    // 2. External HTTP Agent RLOO loop: sample G=4 -> score reward (prefer token t24) -> batch
+    //    /forward(weights="base") for exact reference logprobs -> inject analytical linear RL
+    //    coefficients via /forward_backward(linear) -> /optim_step!
+    let target_tok = 24_u32;
+    let prompt_eval = json!({
+        "inputIds": [1, 5, 6],
+        "targets": [-100, -100, target_tok as i32]
+    });
+    let (_, init_eval) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward"),
+        Some(json!({ "examples": [prompt_eval.clone()], "weights": "current" })),
+    )
+    .await;
+    let init_lp = init_eval["results"][0]["logprobs"][2].as_f64().unwrap();
+
+    for iter in 0..4_u64 {
+        let (st_s, smp) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/train/sessions/{sid}/sample"),
+            Some(json!({
+                "prompts": [{ "prompt": "t5 t6" }],
+                "n": 4,
+                "maxNewTokens": 4,
+                "temperature": 1.0,
+                "seed": 100 + iter,
+                "weights": "current",
+                "decode": false
+            })),
+        )
+        .await;
+        assert_eq!(st_s, StatusCode::OK, "{smp}");
+        let comps = smp["completions"].as_array().unwrap();
+        assert_eq!(comps.len(), 4);
+
+        let mut examples = Vec::new();
+        let mut rewards = Vec::new();
+        let mut comp_starts = Vec::new();
+        for (idx, c) in comps.iter().enumerate() {
+            let p_ids: Vec<u32> = serde_json::from_value(c["promptIds"].clone()).unwrap();
+            let mut c_ids: Vec<u32> = serde_json::from_value(c["completionIds"].clone()).unwrap();
+            if idx == 0 {
+                c_ids[0] = target_tok;
+            }
+            let mut full = p_ids.clone();
+            full.extend_from_slice(&c_ids);
+            let in_ids = full[..full.len() - 1].to_vec();
+            let start = p_ids.len() - 1;
+            let mut tgts = vec![-100_i32; in_ids.len()];
+            for (k, &t) in c_ids.iter().enumerate() {
+                tgts[start + k] = t as i32;
+            }
+            let r = if c_ids.contains(&target_tok) {
+                1.0_f32
+            } else {
+                0.0_f32
+            };
+            examples.push(json!({ "inputIds": in_ids, "targets": tgts }));
+            rewards.push(r);
+            comp_starts.push((start, c_ids.len(), in_ids.len()));
+        }
+
+        // Batch reference policy scoring in ONE packed forward(weights="base") call!
+        let (st_ref, ref_fwd) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/train/sessions/{sid}/forward"),
+            Some(json!({ "examples": examples.clone(), "weights": "base" })),
+        )
+        .await;
+        assert_eq!(st_ref, StatusCode::OK, "{ref_fwd}");
+
+        // RLOO leave-one-out advantages + analytical linear token coefficients
+        let g = rewards.len() as f32;
+        let sum_r: f32 = rewards.iter().sum();
+        let mut coeffs_batch = Vec::with_capacity(rewards.len());
+        for (i, &r) in rewards.iter().enumerate() {
+            let baseline = (sum_r - r) / (g - 1.0);
+            let adv = r - baseline;
+            let (start, c_len, seq_len) = comp_starts[i];
+            let mut coeffs = vec![0.0_f32; seq_len];
+            let scale = -adv / ((c_len as f32) * g);
+            for slot in coeffs.iter_mut().skip(start).take(c_len) {
+                *slot = scale;
+            }
+            coeffs_batch.push(coeffs);
+        }
+
+        let (st_fb, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/train/sessions/{sid}/forward_backward"),
+            Some(json!({
+                "examples": examples,
+                "loss": { "type": "linear", "coeffs": coeffs_batch },
+                "zeroGrad": true
+            })),
+        )
+        .await;
+        assert_eq!(st_fb, StatusCode::OK);
+        let (st_opt, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/v1/train/sessions/{sid}/optim_step"),
+            Some(json!({ "lr": 1e-2 })),
+        )
+        .await;
+        assert_eq!(st_opt, StatusCode::OK);
+    }
+
+    let (_, final_eval) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/sessions/{sid}/forward"),
+        Some(json!({ "examples": [prompt_eval], "weights": "current" })),
+    )
+    .await;
+    let final_lp = final_eval["results"][0]["logprobs"][2].as_f64().unwrap();
+    assert!(
+        final_lp > init_lp + 0.2,
+        "external HTTP RLOO loop should boost target token logprob: init={init_lp:.4}, \
+         final={final_lp:.4}"
+    );
+
+    // Close session -> SSE stream must deliver events and terminate cleanly on session_closed
+    let (st_del, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/v1/train/sessions/{sid}"),
+        None,
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK);
+
+    let mut sse_buf = String::new();
+    while let Some(Ok(chunk)) = sse_stream.next().await {
+        sse_buf.push_str(&String::from_utf8_lossy(&chunk));
+        if sse_buf.contains("session_closed") {
+            break;
+        }
+    }
+    assert!(
+        sse_buf.contains("event: forward_backward"),
+        "SSE missing forward_backward: {sse_buf}"
+    );
+    assert!(
+        sse_buf.contains("event: optim_step"),
+        "SSE missing optim_step: {sse_buf}"
+    );
+    assert!(
+        sse_buf.contains("event: session_closed"),
+        "SSE missing session_closed: {sse_buf}"
+    );
+
+    println!(
+        "[Stage B External HTTP RLOO + SSE PASS] target_tok logprob {init_lp:.4} -> {final_lp:.4} \
+         | live SSE events & clean termination verified!"
+    );
+}

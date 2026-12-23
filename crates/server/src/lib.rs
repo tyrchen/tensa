@@ -28,6 +28,8 @@ pub mod registry;
 pub mod routes;
 #[cfg(feature = "svg")]
 pub mod svg;
+#[cfg(feature = "train")]
+pub mod train;
 #[cfg(feature = "tts")]
 pub mod tts;
 #[cfg(feature = "video")]
@@ -134,6 +136,9 @@ pub struct TensaServerState {
     /// Optional Qwen4 chat/state/conversation capability state backed by `models`.
     #[cfg(feature = "qwen4")]
     pub chat: Option<qwen4::AppState>,
+    /// Interactive 7-primitive Causal LM training session manager (`/v1/train/sessions/*`).
+    #[cfg(feature = "train")]
+    pub train: train::TrainSessionManager,
 }
 
 impl TensaServerState {
@@ -153,7 +158,18 @@ impl TensaServerState {
             shutdown: ShutdownSignal::new(),
             #[cfg(feature = "qwen4")]
             chat: None,
+            #[cfg(feature = "train")]
+            train: train::TrainSessionManager::default(),
         }
+    }
+
+    /// Overrides the interactive training session manager configuration (e.g., output root
+    /// sandboxing and concurrency caps).
+    #[cfg(feature = "train")]
+    #[must_use]
+    pub fn with_train(mut self, train: train::TrainSessionManager) -> Self {
+        self.train = train;
+        self
     }
 
     /// Attaches Qwen4 chat / responses / Anthropic / state / conversation capability state.
@@ -255,6 +271,11 @@ pub fn build_unified_router_with_extensions(
     #[cfg(feature = "svg")]
     {
         v1 = v1.merge(svg::build_svg_v1_router(state.clone()));
+    }
+
+    #[cfg(feature = "train")]
+    {
+        v1 = v1.merge(train::build_train_v1_router(state.clone()));
     }
 
     for extra_v1 in extensions.v1_routers {
