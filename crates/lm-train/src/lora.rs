@@ -428,7 +428,7 @@ pub(crate) struct RopeCache<B: Backend> {
 }
 
 impl<B: Backend> RopeCache<B> {
-    fn build(dev: &B, cfg: &CausalLmConfig, max_seq: usize) -> Result<Self> {
+    pub(crate) fn build(dev: &B, cfg: &CausalLmConfig, max_seq: usize) -> Result<Self> {
         let half_d = cfg.head_dim / 2;
         let mut cos = vec![0.0_f32; max_seq * half_d];
         let mut sin = vec![0.0_f32; max_seq * half_d];

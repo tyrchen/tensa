@@ -18,7 +18,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide"]
+default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train"]
 qwen4 = [
     "dep:arc-swap",
     "dep:qwen4-rs-core",
@@ -64,6 +64,9 @@ decide = [
     "dep:strands-decider",
     "tensa-server/decide",
 ]
+train = [
+    "tensa-server/train",
+]
 cuda = [
     "tensa/cuda",
     "tensa-lm-train/cuda",
@@ -86,6 +89,7 @@ base64.workspace = true
 blake3.workspace = true
 clap.workspace = true
 cohere-transcribe = { workspace = true, optional = true }
+dirs.workspace = true
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
 index-tts-rs-core = { workspace = true, optional = true }
@@ -95,6 +99,7 @@ mime_guess.workspace = true
 qwen4-rs-core = { workspace = true, optional = true }
 qwen4-rs-tokenizer = { workspace = true, optional = true }
 reqwest = { workspace = true, features = ["multipart"] }
+rusqlite.workspace = true
 rust-embed.workspace = true
 secrecy.workspace = true
 serde.workspace = true
@@ -111,9 +116,13 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 unlimited-svg-core = { workspace = true, optional = true }
 url.workspace = true
+uuid.workspace = true
 voxcpm-rs-core = { workspace = true, optional = true }
 wan-core = { workspace = true, optional = true }
 wan-pipeline = { workspace = true, optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

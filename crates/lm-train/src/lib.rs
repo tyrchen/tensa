@@ -19,6 +19,8 @@ pub mod data;
 pub mod error;
 pub mod lora;
 pub mod model;
+pub mod plan;
+pub mod recipes;
 pub mod rl;
 pub mod sampler;
 
@@ -34,6 +36,15 @@ pub use lora::{
     LoraTarget, OptimStepStats, SplitMix64,
 };
 pub use model::{BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight};
+pub use plan::{
+    RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
+    estimate_training_plan,
+};
+pub use recipes::{
+    CartridgeConfig, CartridgeExample, CartridgeStepStats, CartridgeTrainer, ModelRouter,
+    ModelRouterConfig, RouterEvalMetrics, RouterExample, RouterPrediction, RouterSpec,
+    TopKTeacherTarget, extract_truncated_hidden, load_router_jsonl,
+};
 pub use rl::{
     AdvantageMode, DpoBatchStats, DpoPairGrad, GenerativeGrpoConfig, GenerativeGrpoStats,
     GenerativeGrpoTrainer, GrpoSeqGrad, compute_advantages, compute_dpo_token_coeffs,

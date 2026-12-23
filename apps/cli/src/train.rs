@@ -23,10 +23,17 @@ use strands_decider::{
 };
 use tensa_core::Backend;
 use tensa_lm_train::{
-    AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CausalLmModel,
-    CausalLoraConfig, CausalLoraTrainer, GenerativeGrpoConfig, GenerativeGrpoTrainer,
-    LoraTarget as LmLoraTarget, SamplingParams, SplitMix64, dpo_step_batch, load_dpo_jsonl,
-    load_grpo_jsonl, load_sft_jsonl, run_with_oom_backoff,
+    AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CartridgeConfig,
+    CartridgeTrainer, CausalLmConfig, CausalLmModel, CausalLoraConfig, CausalLoraTrainer,
+    GenerativeGrpoConfig, GenerativeGrpoTrainer, LoraTarget as LmLoraTarget, ModelRouter,
+    ModelRouterConfig, RouterSpec, SamplingParams, SplitMix64, TrainPlanMode, TrainPlanRequest,
+    count_jsonl_examples, dpo_step_batch, estimate_training_plan, extract_truncated_hidden,
+    load_dpo_jsonl, load_grpo_jsonl, load_router_jsonl, load_sft_jsonl, run_with_oom_backoff,
+};
+
+use crate::train_ops::{
+    TrainRunGuard, TrainRunStore, TrainTarget, dispatch_remote_via_colt,
+    probe_local_vram_budget_bytes, resolve_effective_target,
 };
 
 /// Top-level `tensa train` subcommand arguments.
@@ -58,6 +65,14 @@ pub enum TrainMode {
     /// Single-process zero-copy generative Causal LM GRPO / RLOO / Dr. GRPO with KV-cached
     /// rollouts, exact `sampling_logprob` / `kl_sample_train`, and `1.00 MiB` Apple CCE.
     Grpo(TrainGrpoArgs),
+    /// Train a truncated-depth calibrated multi-model router (`argmax_m (p_m(x) - lambda * c_m)`)
+    /// and export a BLAKE3-verified `router.safetensors` bundle.
+    Router(TrainRouterArgs),
+    /// Train a lightweight K-slot soft-prefix Context Cartridge (`< 2 MiB` artifact) on a frozen
+    /// Causal LM using `1.00 MiB` Apple CCE.
+    Cartridge(TrainCartridgeArgs),
+    /// List local and remote training run history stored in SQLite (`train_runs.db`).
+    Runs(TrainRunsArgs),
 }
 
 /// Arguments for `tensa train lora`.
@@ -251,6 +266,22 @@ pub struct TrainRlArgs {
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+    /// Print static VRAM, step-count, and wall-time plan without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan: bool,
+    /// Print static training plan as JSON and exit.
+    #[arg(long)]
+    pub plan_json: bool,
+    /// Execution target (`local`, `auto`, `kaggle`, or `colab`).
+    #[arg(long, default_value = "local")]
+    pub target: String,
+    /// Remote job wall-clock deadline passed to `colt` (e.g., `30m`, `2h`).
+    #[arg(long, default_value = "2h")]
+    pub deadline: String,
+    /// When dispatching remotely via `colt`, generate the launcher script and print the command
+    /// without submitting a job.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `tensa train sft` (general dense Causal LM supervised fine-tuning).
@@ -321,6 +352,22 @@ pub struct TrainSftArgs {
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+    /// Print static VRAM, step-count, and wall-time plan without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan: bool,
+    /// Print static training plan as JSON and exit.
+    #[arg(long)]
+    pub plan_json: bool,
+    /// Execution target (`local`, `auto`, `kaggle`, or `colab`).
+    #[arg(long, default_value = "local")]
+    pub target: String,
+    /// Remote job wall-clock deadline passed to `colt` (e.g., `30m`, `2h`).
+    #[arg(long, default_value = "2h")]
+    pub deadline: String,
+    /// When dispatching remotely via `colt`, generate the launcher script and print the command
+    /// without submitting a job.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `tensa train dpo` (zero-copy Causal LM Direct Preference Optimization).
@@ -383,6 +430,21 @@ pub struct TrainDpoArgs {
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+    /// Print static VRAM/step/time plan without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan: bool,
+    /// Print static plan as JSON and exit.
+    #[arg(long)]
+    pub plan_json: bool,
+    /// Execution target (`local`, `auto`, `kaggle`, or `colab`).
+    #[arg(long, default_value = "local")]
+    pub target: String,
+    /// Remote job deadline passed to `colt`.
+    #[arg(long, default_value = "2h")]
+    pub deadline: String,
+    /// Dry-run remote dispatch without submitting a `colt` job.
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 /// Arguments for `tensa train grpo` (single-process zero-copy generative Causal LM GRPO/RLOO).
@@ -466,6 +528,130 @@ pub struct TrainGrpoArgs {
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+    /// Print static VRAM/step/time plan without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan: bool,
+    /// Print static plan as JSON and exit.
+    #[arg(long)]
+    pub plan_json: bool,
+    /// Execution target (`local`, `auto`, `kaggle`, or `colab`).
+    #[arg(long, default_value = "local")]
+    pub target: String,
+    /// Remote job deadline passed to `colt`.
+    #[arg(long, default_value = "2h")]
+    pub deadline: String,
+    /// Dry-run remote dispatch without submitting a `colt` job.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments for `tensa train router` (truncated-depth calibrated Model Router).
+#[derive(Debug, Args)]
+pub struct TrainRouterArgs {
+    /// Local HF checkpoint directory or cached preset used as the frozen feature extractor.
+    #[arg(long)]
+    pub model: String,
+    /// Training JSONL (`{"prompt": "...", "scores": [0.9, 0.2, ...]}`).
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Optional validation/calibration JSONL.
+    #[arg(long)]
+    pub eval_data: Option<PathBuf>,
+    /// Candidate model specs formatted as `name=cost` (repeatable, at least 2 models).
+    #[arg(long = "candidate", required = true)]
+    pub candidates: Vec<String>,
+    /// Output directory for `router.safetensors` + `router_config.json`.
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Number of initial transformer layers to run (`0` defaults to `num_layers / 2`).
+    #[arg(long, default_value_t = 0)]
+    pub truncate_layers: usize,
+    /// MLP hidden width (`0` = linear calibrated head).
+    #[arg(long, default_value_t = 128)]
+    pub mlp_hidden: usize,
+    /// Cost-tradeoff coefficient `lambda` evaluated in the final summary.
+    #[arg(long, default_value_t = 0.2)]
+    pub lambda: f32,
+    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    #[arg(long, default_value = "q4")]
+    pub quant: String,
+    /// Quantization group size (`32`, `64`, or `128`).
+    #[arg(long, default_value_t = 64)]
+    pub group_size: u32,
+    /// Maximum prompt length in tokens.
+    #[arg(long, default_value_t = 256)]
+    pub max_seq_len: usize,
+    /// AdamW head fitting epochs.
+    #[arg(long, default_value_t = 200)]
+    pub epochs: usize,
+    /// AdamW learning rate.
+    #[arg(long, default_value_t = 5.0e-3)]
+    pub lr: f32,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Print static plan without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan: bool,
+    /// Print static plan as JSON and exit.
+    #[arg(long)]
+    pub plan_json: bool,
+}
+
+/// Arguments for `tensa train cartridge` (K-slot soft-prefix Context Cartridge).
+#[derive(Debug, Args)]
+pub struct TrainCartridgeArgs {
+    /// Local HF checkpoint directory or cached preset (frozen during cartridge optimization).
+    #[arg(long)]
+    pub model: String,
+    /// QA / distillation JSONL (`{"prompt": "...", "completion": "..."}` or `{"messages":
+    /// [...]}`).
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Output directory for `cartridge.safetensors` + `cartridge_config.json` (`< 2 MiB`).
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Number of learnable prefix embedding slots `K` (`1..=512`).
+    #[arg(long, default_value_t = 32)]
+    pub slots: usize,
+    /// Frozen base quantization (`bf16`, `q8`, or `q4`).
+    #[arg(long, default_value = "q4")]
+    pub quant: String,
+    /// Quantization group size (`32`, `64`, or `128`).
+    #[arg(long, default_value_t = 64)]
+    pub group_size: u32,
+    /// Number of epochs.
+    #[arg(long, default_value_t = 5)]
+    pub epochs: usize,
+    /// Examples per optimizer step.
+    #[arg(long, default_value_t = 4)]
+    pub batch: usize,
+    /// Maximum sequence length in tokens.
+    #[arg(long, default_value_t = 256)]
+    pub max_seq_len: usize,
+    /// Peak AdamW learning rate.
+    #[arg(long, default_value_t = 2.0e-2)]
+    pub lr: f32,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Print static plan without allocating GPU memory and exit.
+    #[arg(long)]
+    pub plan: bool,
+    /// Print static plan as JSON and exit.
+    #[arg(long)]
+    pub plan_json: bool,
+}
+
+/// Arguments for `tensa train runs` (SQLite run history viewer).
+#[derive(Debug, Args)]
+pub struct TrainRunsArgs {
+    /// Maximum number of recent runs to display.
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+    /// Output runs as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// Entrypoint for `tensa train`.
@@ -474,6 +660,9 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Sft(a) => run_train_sft(a),
         TrainMode::Dpo(a) => run_train_dpo(a),
         TrainMode::Grpo(a) => run_train_grpo(a),
+        TrainMode::Router(a) => run_train_router(a),
+        TrainMode::Cartridge(a) => run_train_cartridge(a),
+        TrainMode::Runs(a) => run_train_runs(a),
         #[cfg(feature = "decide")]
         TrainMode::Lora(a) => run_train_lora(a),
         #[cfg(feature = "decide")]
@@ -1551,6 +1740,91 @@ fn score_grpo_completion(decoded: &str, expected_answer: &str) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn maybe_plan_or_dispatch_remote(
+    mode_str: &str,
+    model_spec: &str,
+    model_dir: &Path,
+    data_path: &Path,
+    out_dir: &Path,
+    quant_str: &str,
+    req: &TrainPlanRequest,
+    plan_flag: bool,
+    plan_json_flag: bool,
+    target_str: &str,
+    deadline: &str,
+    dry_run: bool,
+    remote_cli_args: &[String],
+) -> Result<bool> {
+    let target = TrainTarget::parse(target_str)?;
+    let needs_plan = plan_flag || plan_json_flag || target != TrainTarget::Local;
+    if !needs_plan {
+        return Ok(false);
+    }
+
+    let cfg = CausalLmConfig::from_file(&model_dir.join("config.json"))?;
+    let mut plan_req = req.clone();
+    if plan_req.num_examples == 0 {
+        plan_req.num_examples = count_jsonl_examples(data_path).unwrap_or(1);
+    }
+    if plan_req.local_vram_budget_bytes == 0 {
+        plan_req.local_vram_budget_bytes = probe_local_vram_budget_bytes();
+    }
+    let plan = estimate_training_plan(&cfg, &plan_req)?;
+
+    if plan_flag || plan_json_flag {
+        let mut out = io::stdout().lock();
+        if plan_json_flag {
+            writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
+        } else {
+            write!(out, "{}", plan.format_table())?;
+        }
+        return Ok(true);
+    }
+
+    let resolved = resolve_effective_target(target, &plan);
+    if resolved == TrainTarget::Local {
+        return Ok(false);
+    }
+
+    let disp = dispatch_remote_via_colt(
+        resolved,
+        mode_str,
+        model_spec,
+        remote_cli_args,
+        &plan,
+        deadline,
+        dry_run,
+    )?;
+    if let Ok(store) = TrainRunStore::open_default() {
+        let status = if dry_run { "planned" } else { "submitted" };
+        let _ = store.insert_run(
+            mode_str,
+            &disp.target,
+            model_spec,
+            quant_str,
+            req.rank,
+            status,
+            disp.colt_job_id.as_deref(),
+            out_dir,
+            &serde_json::json!({
+                "peakVramBytes": plan.peak_vram_bytes,
+                "totalSteps": plan.total_steps,
+                "scriptPath": disp.script_path,
+            }),
+        );
+    }
+    let mut out = io::stdout().lock();
+    write!(out, "{}", plan.format_table())?;
+    writeln!(out, "\nRemote dispatch ({}):", disp.target)?;
+    writeln!(out, "  script : {}", disp.script_path.display())?;
+    if let Some(ref jid) = disp.colt_job_id {
+        writeln!(out, "  job_id : {jid}")?;
+    }
+    writeln!(out, "  detail : {}", disp.message)?;
+    Ok(true)
+}
+
 #[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     if args.epochs == 0 || args.batch == 0 || args.micro_batch == 0 {
@@ -1561,6 +1835,79 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     }
     let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
     let model_dir = resolve_causal_lm_dir(&args.model)?;
+
+    let plan_req = TrainPlanRequest {
+        mode: TrainPlanMode::Sft,
+        quant: quant_mode,
+        rank: args.rank,
+        targets: LmLoraTarget::all(),
+        layer_range: None,
+        optim_8bit: args.optim_8bit,
+        num_examples: args.max_examples.unwrap_or(0),
+        epochs: args.epochs,
+        batch_size: args.batch,
+        micro_batch: args.micro_batch,
+        max_seq_len: args.max_seq_len,
+        group_size: 1,
+        cartridge_slots: 0,
+        router_layers: 0,
+        local_vram_budget_bytes: 0,
+    };
+    let remote_args = vec![
+        "--model".to_owned(),
+        args.model.clone(),
+        "--data".to_owned(),
+        args.data.display().to_string(),
+        "--out".to_owned(),
+        args.out.display().to_string(),
+        "--quant".to_owned(),
+        args.quant.clone(),
+        "--rank".to_owned(),
+        args.rank.to_string(),
+        "--epochs".to_owned(),
+        args.epochs.to_string(),
+        "--batch".to_owned(),
+        args.batch.to_string(),
+        "--micro-batch".to_owned(),
+        args.micro_batch.to_string(),
+        "--max-seq-len".to_owned(),
+        args.max_seq_len.to_string(),
+        "--lr".to_owned(),
+        args.lr.to_string(),
+    ];
+    if maybe_plan_or_dispatch_remote(
+        "sft",
+        &args.model,
+        &model_dir,
+        &args.data,
+        &args.out,
+        &args.quant,
+        &plan_req,
+        args.plan,
+        args.plan_json,
+        &args.target,
+        &args.deadline,
+        args.dry_run,
+        &remote_args,
+    )? {
+        return Ok(());
+    }
+
+    let run_guard = TrainRunStore::open_default().map_or_else(
+        |_| TrainRunGuard::noop(),
+        |s| {
+            s.start_guarded(
+                "sft",
+                "local",
+                &args.model,
+                &args.quant,
+                args.rank,
+                &args.out,
+                &serde_json::json!({}),
+            )
+        },
+    );
+
     let backend = Arc::new(
         tensa::DefaultBackend::open().context("failed to initialize GPU backend for SFT")?,
     );
@@ -1774,11 +2121,15 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         .to_hex()
         .to_string();
     trainer.export_peft(&args.out, &digest)?;
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+    run_guard.succeed(&serde_json::json!({
+        "steps": trainer.step(),
+        "elapsedSec": elapsed_s,
+    }));
     writeln!(
         out,
-        "\nExported Causal LM PEFT adapter to `{}` in {:.2}s total.",
+        "\nExported Causal LM PEFT adapter to `{}` in {elapsed_s:.2}s total.",
         args.out.display(),
-        t_start.elapsed().as_secs_f64(),
     )?;
     Ok(())
 }
@@ -1790,6 +2141,72 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
     }
     let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
     let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let plan_req = TrainPlanRequest {
+        mode: TrainPlanMode::Dpo,
+        quant: quant_mode,
+        rank: args.rank,
+        targets: LmLoraTarget::all(),
+        layer_range: None,
+        optim_8bit: args.optim_8bit,
+        num_examples: args.max_examples.unwrap_or(0),
+        epochs: args.epochs,
+        batch_size: args.batch,
+        micro_batch: 1,
+        max_seq_len: args.max_seq_len,
+        group_size: 1,
+        cartridge_slots: 0,
+        router_layers: 0,
+        local_vram_budget_bytes: 0,
+    };
+    let remote_args = vec![
+        "--model".to_owned(),
+        args.model.clone(),
+        "--data".to_owned(),
+        args.data.display().to_string(),
+        "--out".to_owned(),
+        args.out.display().to_string(),
+        "--quant".to_owned(),
+        args.quant.clone(),
+        "--rank".to_owned(),
+        args.rank.to_string(),
+        "--beta".to_owned(),
+        args.beta.to_string(),
+        "--epochs".to_owned(),
+        args.epochs.to_string(),
+        "--batch".to_owned(),
+        args.batch.to_string(),
+    ];
+    if maybe_plan_or_dispatch_remote(
+        "dpo",
+        &args.model,
+        &model_dir,
+        &args.data,
+        &args.out,
+        &args.quant,
+        &plan_req,
+        args.plan,
+        args.plan_json,
+        &args.target,
+        &args.deadline,
+        args.dry_run,
+        &remote_args,
+    )? {
+        return Ok(());
+    }
+    let run_guard = TrainRunStore::open_default().map_or_else(
+        |_| TrainRunGuard::noop(),
+        |s| {
+            s.start_guarded(
+                "dpo",
+                "local",
+                &args.model,
+                &args.quant,
+                args.rank,
+                &args.out,
+                &serde_json::json!({ "beta": args.beta }),
+            )
+        },
+    );
     let backend = Arc::new(
         tensa::DefaultBackend::open().context("failed to initialize GPU backend for DPO")?,
     );
@@ -1884,11 +2301,15 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
         .to_hex()
         .to_string();
     trainer.export_peft(&args.out, &digest)?;
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+    run_guard.succeed(&serde_json::json!({
+        "steps": trainer.step(),
+        "elapsedSec": elapsed_s,
+    }));
     writeln!(
         out,
-        "\nExported DPO PEFT adapter to `{}` in {:.2}s total.",
+        "\nExported DPO PEFT adapter to `{}` in {elapsed_s:.2}s total.",
         args.out.display(),
-        t_start.elapsed().as_secs_f64(),
     )?;
     Ok(())
 }
@@ -1901,6 +2322,74 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     let quant_mode = parse_lm_quant(&args.quant, args.group_size_quant)?;
     let adv_mode = parse_lm_advantage(&args.algo)?;
     let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let plan_req = TrainPlanRequest {
+        mode: TrainPlanMode::Grpo,
+        quant: quant_mode,
+        rank: args.rank,
+        targets: LmLoraTarget::all(),
+        layer_range: None,
+        optim_8bit: args.optim_8bit,
+        num_examples: args.max_examples.unwrap_or(0),
+        epochs: args.epochs,
+        batch_size: args.batch,
+        micro_batch: 1,
+        max_seq_len: args.max_prompt_len.saturating_add(args.max_new_tokens),
+        group_size: args.group_size,
+        cartridge_slots: 0,
+        router_layers: 0,
+        local_vram_budget_bytes: 0,
+    };
+    let remote_args = vec![
+        "--model".to_owned(),
+        args.model.clone(),
+        "--data".to_owned(),
+        args.data.display().to_string(),
+        "--out".to_owned(),
+        args.out.display().to_string(),
+        "--quant".to_owned(),
+        args.quant.clone(),
+        "--rank".to_owned(),
+        args.rank.to_string(),
+        "--algo".to_owned(),
+        args.algo.clone(),
+        "--group-size".to_owned(),
+        args.group_size.to_string(),
+        "--max-new-tokens".to_owned(),
+        args.max_new_tokens.to_string(),
+        "--epochs".to_owned(),
+        args.epochs.to_string(),
+    ];
+    if maybe_plan_or_dispatch_remote(
+        "grpo",
+        &args.model,
+        &model_dir,
+        &args.data,
+        &args.out,
+        &args.quant,
+        &plan_req,
+        args.plan,
+        args.plan_json,
+        &args.target,
+        &args.deadline,
+        args.dry_run,
+        &remote_args,
+    )? {
+        return Ok(());
+    }
+    let run_guard = TrainRunStore::open_default().map_or_else(
+        |_| TrainRunGuard::noop(),
+        |s| {
+            s.start_guarded(
+                "grpo",
+                "local",
+                &args.model,
+                &args.quant,
+                args.rank,
+                &args.out,
+                &serde_json::json!({ "algo": args.algo, "groupSize": args.group_size }),
+            )
+        },
+    );
     let backend = Arc::new(
         tensa::DefaultBackend::open().context("failed to initialize GPU backend for GRPO")?,
     );
@@ -2037,11 +2526,379 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         .to_hex()
         .to_string();
     grpo.trainer().export_peft(&args.out, &digest)?;
+    let elapsed_s = t_start.elapsed().as_secs_f64();
+    run_guard.succeed(&serde_json::json!({
+        "steps": grpo.trainer().step(),
+        "elapsedSec": elapsed_s,
+    }));
     writeln!(
         out,
-        "\nExported generative GRPO PEFT adapter to `{}` in {:.2}s total.",
+        "\nExported generative GRPO PEFT adapter to `{}` in {elapsed_s:.2}s total.",
         args.out.display(),
-        t_start.elapsed().as_secs_f64(),
     )?;
+    Ok(())
+}
+
+// ===========================================================================
+// Stage C: Lightweight Recipes (`router`, `cartridge`) & SQLite Run History
+// ===========================================================================
+
+fn parse_router_candidates(raw: &[String]) -> Result<Vec<RouterSpec>> {
+    if raw.len() < 2 {
+        bail!("`tensa train router` requires at least 2 `--candidate name=cost` entries");
+    }
+    let mut specs = Vec::with_capacity(raw.len());
+    for item in raw {
+        let Some((name, cost_str)) = item.split_once('=') else {
+            bail!("invalid --candidate `{item}`: expected `name=cost` (e.g. `fast-1.5b=0.1`)");
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("candidate model name must not be empty");
+        }
+        let cost: f32 = cost_str
+            .trim()
+            .parse()
+            .with_context(|| format!("invalid cost in --candidate `{item}`"))?;
+        if !cost.is_finite() || cost < 0.0 {
+            bail!("candidate cost must be finite and >= 0, got {cost}");
+        }
+        specs.push(RouterSpec {
+            name: name.to_owned(),
+            cost,
+        });
+    }
+    Ok(specs)
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn run_train_router(args: TrainRouterArgs) -> Result<()> {
+    let candidates = parse_router_candidates(&args.candidates)?;
+    let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
+    let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let cfg_static = CausalLmConfig::from_file(&model_dir.join("config.json"))?;
+    let trunc = if args.truncate_layers == 0 {
+        (cfg_static.num_hidden_layers / 2).max(1)
+    } else {
+        args.truncate_layers.min(cfg_static.num_hidden_layers)
+    };
+
+    if args.plan || args.plan_json {
+        let plan = estimate_training_plan(
+            &cfg_static,
+            &TrainPlanRequest {
+                mode: TrainPlanMode::Router,
+                quant: quant_mode,
+                rank: trunc,
+                targets: Vec::new(),
+                layer_range: None,
+                optim_8bit: false,
+                num_examples: count_jsonl_examples(&args.data).unwrap_or(1),
+                epochs: args.epochs,
+                batch_size: 1,
+                micro_batch: 1,
+                max_seq_len: args.max_seq_len,
+                group_size: 1,
+                cartridge_slots: 0,
+                router_layers: trunc,
+                local_vram_budget_bytes: probe_local_vram_budget_bytes(),
+            },
+        )?;
+        let mut out = io::stdout().lock();
+        if args.plan_json {
+            writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
+        } else {
+            write!(out, "{}", plan.format_table())?;
+        }
+        return Ok(());
+    }
+
+    let run_guard = TrainRunStore::open_default().map_or_else(
+        |_| TrainRunGuard::noop(),
+        |s| {
+            s.start_guarded(
+                "router",
+                "local",
+                &args.model,
+                &args.quant,
+                trunc,
+                &args.out,
+                &serde_json::json!({ "candidates": candidates.len(), "truncateLayers": trunc }),
+            )
+        },
+    );
+
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for router")?,
+    );
+    let mut out = io::stdout().lock();
+    let t0 = Instant::now();
+    let model = CausalLmModel::load_with_quant(Arc::clone(&backend), &model_dir, quant_mode)?;
+    let train_rows = load_router_jsonl(
+        &args.data,
+        model.tokenizer(),
+        candidates.len(),
+        args.max_seq_len,
+    )?;
+    let eval_rows = match &args.eval_data {
+        Some(p) => Some(load_router_jsonl(
+            p,
+            model.tokenizer(),
+            candidates.len(),
+            args.max_seq_len,
+        )?),
+        None => None,
+    };
+
+    let train_slices: Vec<&[u32]> = train_rows.iter().map(|r| r.token_ids.as_slice()).collect();
+    let train_feats = extract_truncated_hidden(&model, &train_slices, trunc)?;
+    let train_scores: Vec<Vec<f32>> = train_rows.iter().map(|r| r.scores.clone()).collect();
+
+    let (val_feats, val_scores) = match &eval_rows {
+        Some(rows) => {
+            let sl: Vec<&[u32]> = rows.iter().map(|r| r.token_ids.as_slice()).collect();
+            let f = extract_truncated_hidden(&model, &sl, trunc)?;
+            let sc: Vec<Vec<f32>> = rows.iter().map(|r| r.scores.clone()).collect();
+            (Some(f), Some(sc))
+        }
+        None => (None, None),
+    };
+
+    let router = ModelRouter::fit(
+        candidates,
+        &train_feats,
+        &train_scores,
+        val_feats.as_deref(),
+        val_scores.as_deref(),
+        &ModelRouterConfig {
+            truncate_layers: trunc,
+            mlp_hidden: args.mlp_hidden,
+            epochs: args.epochs,
+            lr: args.lr,
+            weight_decay: 1e-2,
+            seed: args.seed,
+        },
+    )?;
+
+    let eval_f = val_feats.as_deref().unwrap_or(&train_feats);
+    let eval_s = val_scores.as_deref().unwrap_or(&train_scores);
+    let metrics = router.evaluate(eval_f, eval_s, args.lambda)?;
+    router.save(&args.out)?;
+    let elapsed_s = t0.elapsed().as_secs_f64();
+
+    run_guard.succeed(&serde_json::json!({
+        "bceLoss": metrics.bce_loss,
+        "ece": metrics.ece,
+        "utilityTop1Acc": metrics.utility_top1_accuracy,
+        "meanQuality": metrics.mean_quality,
+        "meanCost": metrics.mean_cost,
+        "elapsedSec": elapsed_s,
+    }));
+
+    writeln!(
+        out,
+        "tensa train router | device={} | depth={trunc}/{} | examples={} | temp={:.3}",
+        backend.device_name(),
+        model.config().num_hidden_layers,
+        train_rows.len(),
+        router.temperature,
+    )?;
+    writeln!(
+        out,
+        "  eval (lambda={:.2}): top1_utility_acc={:.2}% quality={:.4} (oracle={:.4}) cost={:.3} \
+         bce={:.4} ece={:.4}",
+        args.lambda,
+        metrics.utility_top1_accuracy * 100.0,
+        metrics.mean_quality,
+        metrics.oracle_quality,
+        metrics.mean_cost,
+        metrics.bce_loss,
+        metrics.ece,
+    )?;
+    writeln!(
+        out,
+        "\nExported calibrated Model Router to `{}` in {elapsed_s:.2}s.",
+        args.out.display(),
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn run_train_cartridge(args: TrainCartridgeArgs) -> Result<()> {
+    if args.epochs == 0 || args.batch == 0 || args.slots == 0 {
+        bail!("--epochs, --batch, and --slots must be >= 1");
+    }
+    let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
+    let model_dir = resolve_causal_lm_dir(&args.model)?;
+
+    if args.plan || args.plan_json {
+        let cfg_static = CausalLmConfig::from_file(&model_dir.join("config.json"))?;
+        let plan = estimate_training_plan(
+            &cfg_static,
+            &TrainPlanRequest {
+                mode: TrainPlanMode::Cartridge,
+                quant: quant_mode,
+                rank: args.slots,
+                targets: Vec::new(),
+                layer_range: None,
+                optim_8bit: false,
+                num_examples: count_jsonl_examples(&args.data).unwrap_or(1),
+                epochs: args.epochs,
+                batch_size: args.batch,
+                micro_batch: 1,
+                max_seq_len: args.max_seq_len,
+                group_size: 1,
+                cartridge_slots: args.slots,
+                router_layers: 0,
+                local_vram_budget_bytes: probe_local_vram_budget_bytes(),
+            },
+        )?;
+        let mut out = io::stdout().lock();
+        if args.plan_json {
+            writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
+        } else {
+            write!(out, "{}", plan.format_table())?;
+        }
+        return Ok(());
+    }
+
+    let run_guard = TrainRunStore::open_default().map_or_else(
+        |_| TrainRunGuard::noop(),
+        |s| {
+            s.start_guarded(
+                "cartridge",
+                "local",
+                &args.model,
+                &args.quant,
+                args.slots,
+                &args.out,
+                &serde_json::json!({ "slots": args.slots }),
+            )
+        },
+    );
+
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for cartridge")?,
+    );
+    let mut out = io::stdout().lock();
+    let t0 = Instant::now();
+    let model = Arc::new(CausalLmModel::load_with_quant(
+        Arc::clone(&backend),
+        &model_dir,
+        quant_mode,
+    )?);
+    let eos = model.config().eos_token_ids.first().copied();
+    let examples = load_sft_jsonl(&args.data, model.tokenizer(), eos, args.max_seq_len)?;
+
+    let mut trainer = CartridgeTrainer::new(
+        Arc::clone(&model),
+        CartridgeConfig {
+            num_slots: args.slots,
+            seed: args.seed,
+            ..CartridgeConfig::default()
+        },
+    )?;
+    writeln!(
+        out,
+        "tensa train cartridge | device={} | slots={} | artifact={:.1} KiB | examples={}",
+        backend.device_name(),
+        args.slots,
+        trainer.artifact_bytes() as f64 / 1024.0,
+        examples.len(),
+    )?;
+
+    let steps_per_epoch = examples.len().div_ceil(args.batch);
+    let total_steps = steps_per_epoch * args.epochs;
+    let warmup_steps = (total_steps / 10).max(1);
+    let mut order: Vec<usize> = (0..examples.len()).collect();
+    let mut last_nll = 0.0_f64;
+
+    for epoch in 0..args.epochs {
+        let mut rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
+        rng.shuffle(&mut order);
+        let mut ep_nll = 0.0_f64;
+        let mut ep_sup = 0_usize;
+        for chunk in order.chunks(args.batch) {
+            let total_sup: usize = chunk
+                .iter()
+                .filter_map(|&i| examples.get(i))
+                .map(|e| e.supervised_tokens())
+                .sum();
+            let inv_sup = 1.0_f32 / (total_sup.max(1) as f32);
+            trainer.zero_grad();
+            for &i in chunk {
+                if let Some(ex) = examples.get(i) {
+                    let st = trainer.forward_backward_sft(ex, inv_sup)?;
+                    ep_nll += st.mean_loss * (st.supervised_tokens as f64);
+                    ep_sup += st.supervised_tokens;
+                }
+            }
+            let step_idx = usize::try_from(trainer.step()).unwrap_or(usize::MAX);
+            let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
+            let (step, gnorm) = trainer.optim_step(lr)?;
+            last_nll = ep_nll / (ep_sup.max(1) as f64);
+            if step == 1 || step.is_multiple_of(5) || step as usize == total_steps {
+                writeln!(
+                    out,
+                    "  [epoch {}/{} step {step}] lr={lr:.2e} nll={last_nll:.4} ppl={:.2} \
+                     gnorm={gnorm:.3}",
+                    epoch + 1,
+                    args.epochs,
+                    last_nll.exp(),
+                )?;
+                out.flush()?;
+            }
+        }
+    }
+
+    let digest = blake3::hash(args.data.to_string_lossy().as_bytes())
+        .to_hex()
+        .to_string();
+    trainer.export(&args.out, &digest)?;
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    run_guard.succeed(&serde_json::json!({
+        "finalNll": last_nll,
+        "artifactBytes": trainer.artifact_bytes(),
+        "elapsedSec": elapsed_s,
+    }));
+    writeln!(
+        out,
+        "\nExported Context Cartridge ({:.1} KiB) to `{}` in {elapsed_s:.2}s.",
+        trainer.artifact_bytes() as f64 / 1024.0,
+        args.out.display(),
+    )?;
+    Ok(())
+}
+
+fn run_train_runs(args: TrainRunsArgs) -> Result<()> {
+    let store = TrainRunStore::open_default()?;
+    let runs = store.list_recent(args.limit)?;
+    let mut out = io::stdout().lock();
+    if args.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&runs)?)?;
+        return Ok(());
+    }
+    if runs.is_empty() {
+        writeln!(out, "No training runs recorded yet.")?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "{:<16} {:<10} {:<8} {:<10} {:<6} {:<10} {:<24}",
+        "RUN_ID", "MODE", "TARGET", "STATUS", "QUANT", "COLT_JOB", "MODEL"
+    )?;
+    for r in runs {
+        writeln!(
+            out,
+            "{:<16} {:<10} {:<8} {:<10} {:<6} {:<10} {}",
+            r.run_id,
+            r.mode,
+            r.target,
+            r.status,
+            r.quant,
+            r.colt_job_id.as_deref().unwrap_or("-"),
+            r.model,
+        )?;
+    }
     Ok(())
 }

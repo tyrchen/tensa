@@ -13,6 +13,7 @@ mod client;
 mod hub;
 mod plugins;
 mod train;
+mod train_ops;
 mod web;
 
 use std::{
