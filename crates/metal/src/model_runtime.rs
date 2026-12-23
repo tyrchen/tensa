@@ -98,7 +98,7 @@ impl ModelMetalRuntime {
         nax_probe_kernel: &str,
     ) -> Result<Self> {
         let library = shared.load_tiered_library(bundle)?;
-        let supports_nax = library.tier() == MetalTier::Metal4
+        let supports_nax = library.tier() >= MetalTier::Metal4
             && (nax_probe_kernel.is_empty() || library.has_function(nax_probe_kernel));
         Ok(Self {
             inner: ModelRuntime::new(shared, library),

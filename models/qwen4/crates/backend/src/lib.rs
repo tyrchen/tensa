@@ -6,12 +6,17 @@
 #![forbid(unsafe_code)]
 
 pub mod kernels;
+pub mod mxfp;
 pub mod params;
 pub mod quant_ext;
 pub mod qwen4_backend;
 pub mod weights_ext;
 
 pub use kernels::{MarlinView, MarlinWeight, Qwen4Kernels};
+pub use mxfp::{
+    FP4_E2M1_LUT, MxfpFormat, MxfpMatParams, MxfpWeight, MxfpWeightView, RequantMxParams,
+    compute_full_vocab_kld, quantize_mxfp4_cpu, should_requantize_shared_tensor, ue8m0_to_f32,
+};
 pub use params::{
     BatchedMtpSampleParams, BatchedSampleSlotDesc, EmbedParams, GdnParams, GdnSlotDesc,
     GdnVarlenPrefillSlotDesc, GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams, HcNormParams,

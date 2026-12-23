@@ -52,6 +52,9 @@ pub enum MetalTier {
     Metal3,
     /// Metal 4.0 NAX fast path (`macOS 26.0+`, Apple10 / M5+ hardware tensor ops).
     Metal4,
+    /// Metal 4.1 NAX fast path (`macOS 27.0+`, Apple10 / M5+ hardware multi-plane
+    /// `tensor_blockwise` MXFP4/MXFP8 & W4A8/W8A8 integer NAX).
+    Metal41,
 }
 
 impl MetalTier {
@@ -62,6 +65,7 @@ impl MetalTier {
             Self::Metal2 => "metal2",
             Self::Metal3 => "metal3",
             Self::Metal4 => "metal4",
+            Self::Metal41 => "metal4.1",
         }
     }
 }
@@ -104,6 +108,8 @@ pub struct TieredMetallib {
     pub metal3: &'static [u8],
     /// Optional Metal 4.0 NAX library (`M5+` / `macOS 26.0+`).
     pub metal4: Option<&'static [u8]>,
+    /// Optional Metal 4.1 hardware multi-plane MXFP4/W4A8 NAX library (`M5+` / `macOS 27.0+`).
+    pub metal41: Option<&'static [u8]>,
 }
 
 impl TieredMetallib {
@@ -115,6 +121,7 @@ impl TieredMetallib {
             metal2: None,
             metal3: bytes,
             metal4: None,
+            metal41: None,
         }
     }
 }

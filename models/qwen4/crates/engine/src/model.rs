@@ -22,9 +22,10 @@ use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
     CommandList, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
     GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerParams, KernelEncoder,
-    MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, PendingWork, Placement, PleGateParams,
-    PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight, Qwen4Backend,
-    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
+    PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
+    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
+    should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
@@ -79,12 +80,13 @@ impl GenReport {
     }
 }
 
-/// Linear projection weight stored either in MLX raw affine format (Metal / pre-SM80 CUDA) or
-/// GPU-repacked SM80+ Marlin Zero-SMEM MMA format (`marlin_ops.cu`).
+/// Linear projection weight stored in MLX raw affine format, SM80+ Marlin Zero-SMEM MMA format
+/// (`marlin_ops.cu`), or OCP MXFP4/MXFP8/Int4Row micro-scaling format (`mxfp_nax.metal`).
 #[derive(Debug)]
 pub(crate) enum LinearWeight<B: Backend> {
     Raw(QuantWeight<B>),
     Marlin(MarlinWeight<B>),
+    Mxfp(MxfpWeight<B>),
 }
 
 impl<B: Backend> LinearWeight<B> {
@@ -93,6 +95,10 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Raw(q) => q.bits,
             Self::Marlin(m) => m.bits,
+            Self::Mxfp(m) => match m.format {
+                MxfpFormat::Mxfp8 => 8,
+                MxfpFormat::Native | MxfpFormat::Mxfp4 | MxfpFormat::Int4Row => 4,
+            },
         }
     }
 
@@ -101,6 +107,7 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Raw(q) => q.w_q.len_bytes() + q.scales.len_bytes() + q.biases.len_bytes(),
             Self::Marlin(m) => m.w_marlin.len_bytes() + m.sb_marlin.len_bytes(),
+            Self::Mxfp(m) => m.total_bytes(),
         }
     }
 
@@ -109,6 +116,7 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Raw(q) => q.out_dim,
             Self::Marlin(m) => m.out_dim,
+            Self::Mxfp(m) => m.out_dim,
         }
     }
 
@@ -116,7 +124,7 @@ impl<B: Backend> LinearWeight<B> {
     pub(crate) fn as_raw_mut(&mut self) -> Option<&mut QuantWeight<B>> {
         match self {
             Self::Raw(q) => Some(q),
-            Self::Marlin(_) => None,
+            Self::Marlin(_) | Self::Mxfp(_) => None,
         }
     }
 
@@ -131,6 +139,10 @@ impl<B: Backend> LinearWeight<B> {
             Self::Marlin(m) => {
                 v.push(&m.w_marlin);
                 v.push(&m.sb_marlin);
+            }
+            Self::Mxfp(m) => {
+                v.push(&m.w_q);
+                v.push(&m.scales);
             }
         }
     }
@@ -147,6 +159,7 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Raw(q) => Ok(pipes.qmv_or_qmm(batch, x, q.as_view(), y, m)?),
             Self::Marlin(mw) => Ok(pipes.qmm_marlin(batch, x, mw.as_view(), y, m)?),
+            Self::Mxfp(mx) => Ok(pipes.mxfp_matmul(batch, x, mx.as_view(), y, m)?),
         }
     }
 }
@@ -1114,6 +1127,147 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
         } else {
             0.0
         };
+
+        // Optional on-load GPU requantization of eligible shared dense projections to OCP
+        // MXFP4 / MXFP8 / Int4Row (W4A8) via `TENSA_DENSE_FORMAT=mxfp4|mxfp8|int4-row`
+        // (`clade:RES-236` P0-3). Layer-by-layer so raw source buffers drop immediately with
+        // zero peak-memory blowup; defaults to `MxfpFormat::Native` (lossless no-op).
+        let mxfp_fmt = MxfpFormat::from_env();
+        if mxfp_fmt != MxfpFormat::Native && pipes.has_mxfp() {
+            let t_mx = Instant::now();
+            let mut converted = 0_usize;
+            for (li, l) in layers.iter_mut().enumerate() {
+                let mut batch = ctx.begin_batch()?;
+                let (new_in, new_out) = match &l.mixer {
+                    Mixer::Gdn(g) => (
+                        match &g.in_proj {
+                            LinearWeight::Raw(q)
+                                if should_requantize_shared_tensor(
+                                    &format!("model.layers.{li}.linear_attn.in_proj"),
+                                    q.out_dim,
+                                    q.in_dim,
+                                    mxfp_fmt,
+                                    false,
+                                ) =>
+                            {
+                                Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                            }
+                            _ => None,
+                        },
+                        match &g.out_proj {
+                            LinearWeight::Raw(q)
+                                if should_requantize_shared_tensor(
+                                    &format!("model.layers.{li}.linear_attn.out_proj"),
+                                    q.out_dim,
+                                    q.in_dim,
+                                    mxfp_fmt,
+                                    false,
+                                ) =>
+                            {
+                                Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                            }
+                            _ => None,
+                        },
+                    ),
+                    Mixer::Qsa(qsa) => (
+                        match &qsa.in_proj {
+                            LinearWeight::Raw(q)
+                                if should_requantize_shared_tensor(
+                                    &format!("model.layers.{li}.self_attn.in_proj"),
+                                    q.out_dim,
+                                    q.in_dim,
+                                    mxfp_fmt,
+                                    false,
+                                ) =>
+                            {
+                                Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                            }
+                            _ => None,
+                        },
+                        match &qsa.o_proj {
+                            LinearWeight::Raw(q)
+                                if should_requantize_shared_tensor(
+                                    &format!("model.layers.{li}.self_attn.o_proj"),
+                                    q.out_dim,
+                                    q.in_dim,
+                                    mxfp_fmt,
+                                    false,
+                                ) =>
+                            {
+                                Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                            }
+                            _ => None,
+                        },
+                    ),
+                };
+                let new_sh_gu = match &l.mlp.shared_gate_up {
+                    LinearWeight::Raw(q)
+                        if should_requantize_shared_tensor(
+                            &format!("model.layers.{li}.mlp.shared_expert.gate_up_proj"),
+                            q.out_dim,
+                            q.in_dim,
+                            mxfp_fmt,
+                            false,
+                        ) =>
+                    {
+                        Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                    }
+                    _ => None,
+                };
+                let new_sh_down = match &l.mlp.shared_down {
+                    LinearWeight::Raw(q)
+                        if should_requantize_shared_tensor(
+                            &format!("model.layers.{li}.mlp.shared_expert.down_proj"),
+                            q.out_dim,
+                            q.in_dim,
+                            mxfp_fmt,
+                            false,
+                        ) =>
+                    {
+                        Some(pipes.requantize_to_mxfp(&*ctx, &mut batch, q, mxfp_fmt)?)
+                    }
+                    _ => None,
+                };
+                batch.commit_and_wait()?;
+                match &mut l.mixer {
+                    Mixer::Gdn(g) => {
+                        if let Some(m) = new_in {
+                            g.in_proj = LinearWeight::Mxfp(m);
+                            converted += 1;
+                        }
+                        if let Some(m) = new_out {
+                            g.out_proj = LinearWeight::Mxfp(m);
+                            converted += 1;
+                        }
+                    }
+                    Mixer::Qsa(qsa) => {
+                        if let Some(m) = new_in {
+                            qsa.in_proj = LinearWeight::Mxfp(m);
+                            converted += 1;
+                        }
+                        if let Some(m) = new_out {
+                            qsa.o_proj = LinearWeight::Mxfp(m);
+                            converted += 1;
+                        }
+                    }
+                }
+                if let Some(m) = new_sh_gu {
+                    l.mlp.shared_gate_up = LinearWeight::Mxfp(m);
+                    converted += 1;
+                }
+                if let Some(m) = new_sh_down {
+                    l.mlp.shared_down = LinearWeight::Mxfp(m);
+                    converted += 1;
+                }
+            }
+            tracing::info!(
+                format = ?mxfp_fmt,
+                metal41_nax = pipes.has_metal41_mxfp_nax(),
+                converted_tensors = converted,
+                elapsed_ms = t_mx.elapsed().as_secs_f64() * 1e3,
+                "selective on-load MXFP/Int4Row shared projection requantization complete"
+            );
+        }
 
         // Detect and load embedded 1-layer Lightning MTP draft head + 3-bit shortlist
         // `draft_lm_head` BEFORE optional 4-bit `lm_head` requantization so 3-bit drafting
@@ -12444,11 +12598,15 @@ impl<B: Backend> Qwen4Model<B> {
                     LinearWeight::Raw(q) => {
                         self.pipes.qmv_or_qmm(b, mixed_v, q.as_view(), sh_gu_v, s)?;
                     }
+                    LinearWeight::Mxfp(mx) => {
+                        self.pipes
+                            .mxfp_matmul(b, mixed_v, mx.as_view(), sh_gu_v, s)?;
+                    }
                 }
                 self.pipes
                     .qmv_or_qmm(b, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
                 b.barrier()?;
-                if matches!(mlp.shared_gate_up, LinearWeight::Raw(_)) {
+                if !matches!(mlp.shared_gate_up, LinearWeight::Marlin(_)) {
                     self.pipes.swiglu_split_last(
                         b,
                         sh_gu_v,
@@ -13975,6 +14133,10 @@ pub(crate) fn encode_moe_block<B: Backend>(
                 pipes.qmv_or_qmm(batch, mixed_v, q.as_view(), sh_gu_v, s)?;
                 false
             }
+            LinearWeight::Mxfp(mx) => {
+                pipes.mxfp_matmul(batch, mixed_v, mx.as_view(), sh_gu_v, s)?;
+                false
+            }
         };
         pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
         batch.barrier()?;
@@ -14064,7 +14226,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
 
     let use_fused_shared = match &mlp.shared_gate_up {
         LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
-        LinearWeight::Marlin(_) => false,
+        LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
     };
     let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
     let fuse_shared_down = use_fused_shared
@@ -14075,7 +14237,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
                 q.bits,
                 q.group_size,
             ),
-            LinearWeight::Marlin(_) => false,
+            LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
         };
 
     // Concurrent Stage 1: `[router(+topk) || shared_fused (or shared_gate_up || shared_gate)]`!

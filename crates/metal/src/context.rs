@@ -352,6 +352,16 @@ impl MetalContext {
         Self::init(None)
     }
 
+    /// Initializes the Metal device forced to Metal 4.0 mode (disabling Metal 4.1 multi-plane
+    /// MXFP4/W4A8 shaders for A/B testing on macOS 27+ M5+ hosts).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if no Metal GPU is present or command queue creation fails.
+    pub fn new_metal4() -> Result<Self> {
+        Self::init(Some(MetalTier::Metal4))
+    }
+
     /// Initializes the Metal device forced to portable Metal 3 mode (disabling Metal 4 NAX
     /// selection for compatibility testing on M5+ hosts).
     ///
@@ -376,21 +386,49 @@ impl MetalContext {
         let device = MTLCreateSystemDefaultDevice().ok_or(BackendError::NoDevice)?;
         let device_name = device.name().to_string();
         let mut gpu_profile = GpuProfile::detect(&device, &device_name);
-        match max_tier {
-            Some(MetalTier::Metal3) => gpu_profile = gpu_profile.downgraded_to_metal3(),
+        let env_cap = std::env::var("TENSA_METAL_TIER")
+            .ok()
+            .and_then(|v| match v.to_ascii_lowercase().as_str() {
+                "metal2" | "2" => Some(MetalTier::Metal2),
+                "metal3" | "3" => Some(MetalTier::Metal3),
+                "metal4" | "4" | "4.0" => Some(MetalTier::Metal4),
+                "metal41" | "metal4.1" | "4.1" => Some(MetalTier::Metal41),
+                _ => None,
+            });
+        let effective_cap = match (max_tier, env_cap) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let mtl4 = if gpu_profile.tier >= MetalTier::Metal4
+            && effective_cap.is_none_or(|cap| cap >= MetalTier::Metal4)
+        {
+            Mtl4Runtime::try_create(&device)
+        } else {
+            None
+        };
+        if gpu_profile.tier == MetalTier::Metal4
+            && mtl4.is_some()
+            && effective_cap.is_none_or(|cap| cap >= MetalTier::Metal41)
+        {
+            // Upgrade logical tier to Metal41 on M5+ / Metal 4 runtime; `load_tiered_library`
+            // safely falls back from `metal41` -> `metal4` if the host OS is macOS 26.x.
+            gpu_profile.tier = MetalTier::Metal41;
+        }
+        match effective_cap {
             Some(MetalTier::Metal2) => gpu_profile = gpu_profile.downgraded_to_metal2(),
-            Some(MetalTier::Metal4) | None => {}
+            Some(MetalTier::Metal3) => gpu_profile = gpu_profile.downgraded_to_metal3(),
+            Some(MetalTier::Metal4) if gpu_profile.tier > MetalTier::Metal4 => {
+                gpu_profile.tier = MetalTier::Metal4;
+            }
+            Some(MetalTier::Metal4 | MetalTier::Metal41) | None => {}
         }
         let queue = device.newCommandQueue().ok_or_else(|| {
             BackendError::CreationFailed("newCommandQueue returned nil".to_owned())
         })?;
         let supports_residency_sets =
             device.respondsToSelector(sel!(newResidencySetWithDescriptor:error:));
-        let mtl4 = if gpu_profile.tier >= MetalTier::Metal4 {
-            Mtl4Runtime::try_create(&device)
-        } else {
-            None
-        };
 
         tracing::info!(
             device = %device_name,
@@ -472,20 +510,25 @@ impl MetalContext {
         })
     }
 
-    /// Loads the highest compatible tier from a [`TieredMetallib`] bundle (`Metal4` -> `Metal3`
-    /// -> `Metal2`), gracefully falling back if an OS or device rejects a higher tier.
+    /// Loads the highest compatible tier from a [`TieredMetallib`] bundle (`Metal41` -> `Metal4`
+    /// -> `Metal3` -> `Metal2`), gracefully falling back if an OS or device rejects a higher tier.
     ///
     /// # Errors
     ///
     /// Returns [`BackendError::Pipeline`] if all available tiers fail to load.
     pub fn load_tiered_library(&self, bundle: &TieredMetallib) -> Result<MetalLibrary> {
-        let mut candidates: Vec<(MetalTier, &[u8])> = Vec::with_capacity(3);
+        let mut candidates: Vec<(MetalTier, &[u8])> = Vec::with_capacity(4);
         if self.gpu_profile.tier == MetalTier::Metal2 {
             if let Some(m2) = bundle.metal2 {
                 candidates.push((MetalTier::Metal2, m2));
             }
             candidates.push((MetalTier::Metal3, bundle.metal3));
         } else {
+            if self.gpu_profile.tier >= MetalTier::Metal41
+                && let Some(m41) = bundle.metal41
+            {
+                candidates.push((MetalTier::Metal41, m41));
+            }
             if self.gpu_profile.tier >= MetalTier::Metal4
                 && let Some(m4) = bundle.metal4
             {

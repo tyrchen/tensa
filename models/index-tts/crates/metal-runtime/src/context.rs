@@ -75,7 +75,7 @@ impl MetalTier {
 impl From<tensa_core::MetalTier> for MetalTier {
     fn from(tier: tensa_core::MetalTier) -> Self {
         match tier {
-            tensa_core::MetalTier::Metal4 => Self::Metal4Nax,
+            tensa_core::MetalTier::Metal4 | tensa_core::MetalTier::Metal41 => Self::Metal4Nax,
             tensa_core::MetalTier::Metal3 => Self::Metal3,
             tensa_core::MetalTier::Metal2 => Self::Metal2Compat,
         }

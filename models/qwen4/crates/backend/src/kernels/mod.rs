@@ -10,10 +10,12 @@
 //! the caller's [`crate::CommandList::barrier`] calls.
 
 mod marlin;
+mod mxfp_ops;
 mod quant;
 
 use marlin::MarlinKernels;
 pub use marlin::{MarlinView, MarlinWeight};
+use mxfp_ops::MxfpKernels;
 use quant::QuantKernels;
 use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
@@ -78,6 +80,8 @@ pub struct Qwen4Kernels<B: Backend> {
     library: B::Library,
     /// Affine quantized linear projections (`3/4/6/8-bit`, `S=1`, `S=2..8`, tiled GEMM `S>=9`).
     pub(crate) quant: QuantKernels<B>,
+    /// Optional OCP MXFP4 / MXFP8 / Int4Row (W4A8) hardware multi-plane NAX & SIMT kernels.
+    mxfp: Option<MxfpKernels<B>>,
     /// Quantized embedding lookup + HC 4-stream tiling.
     pub embed_tile: B::Kernel,
     /// Hyper-Connections grouped RMSNorm.
@@ -271,6 +275,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         let lib = dev.load_qwen4_library()?;
         let tuning = dev.launch_tuning();
         let quant = QuantKernels::load(dev, &lib, tuning)?;
+        let mxfp = MxfpKernels::load(&lib);
         let (hc_inject_norm_down, hc_inject_norm_f32_down, hc_up_post_mix_presilu) =
             if tuning.fuse_hc_inject_norm_down {
                 (
@@ -492,6 +497,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         };
         Ok(Self {
             quant,
+            mxfp,
             embed_tile: lib.kernel("embedding_affine_tile")?,
             hc_norm: lib.kernel("hc_grouped_rms_norm_native")?,
             hc_inject_norm: lib.kernel("hc_inject_and_norm_native")?,
@@ -654,6 +660,87 @@ impl<B: Backend> Qwen4Kernels<B> {
         m: u32,
     ) -> Result<()> {
         self.quant.qmv_or_qmm(batch, x, w, y, m)
+    }
+
+    /// Returns `true` when portable MXFP / Int4Row kernels are available on this backend.
+    #[must_use]
+    pub const fn has_mxfp(&self) -> bool {
+        self.mxfp.is_some()
+    }
+
+    /// Returns `true` when Metal 4.1 hardware multi-plane MXFP4/MXFP8/W4A8 NAX kernels are loaded.
+    #[must_use]
+    pub fn has_metal41_mxfp_nax(&self) -> bool {
+        self.mxfp
+            .as_ref()
+            .is_some_and(MxfpKernels::has_metal41_nax)
+    }
+
+    /// Requantizes an affine [`QuantWeight`] on GPU into an [`crate::MxfpWeight`] (`Mxfp4`,
+    /// `Mxfp8`, or `Int4Row`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] when MXFP kernels are unavailable or shape is invalid.
+    pub fn requantize_to_mxfp(
+        &self,
+        dev: &B,
+        batch: &mut B::Batch,
+        src: &QuantWeight<B>,
+        format: crate::MxfpFormat,
+    ) -> Result<crate::MxfpWeight<B>> {
+        let Some(mxfp) = &self.mxfp else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "requantize_to_mxfp",
+                reason: "MXFP kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mxfp.requantize_from_affine(dev, batch, src, format)
+    }
+
+    /// Encodes `y [M, N] = x [M, K] @ dequant(W)^T` for an [`crate::MxfpWeightView`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] when MXFP kernels are unavailable or shape is invalid.
+    pub fn mxfp_matmul(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: crate::MxfpWeightView<'_, B>,
+        y: B::View<'_>,
+        m: u32,
+    ) -> Result<()> {
+        let Some(mxfp) = &self.mxfp else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "mxfp_matmul",
+                reason: "MXFP kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mxfp.matmul(batch, x, w, y, m)
+    }
+
+    /// Encodes fused `y [M, N] = silu(x @ W_gate^T) * (x @ W_up^T)` for dual MXFP4 weights.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] when MXFP kernels are unavailable or weights mismatch.
+    pub fn mxfp4_swiglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w_gate: crate::MxfpWeightView<'_, B>,
+        w_up: crate::MxfpWeightView<'_, B>,
+        y: B::View<'_>,
+        m: u32,
+    ) -> Result<()> {
+        let Some(mxfp) = &self.mxfp else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "mxfp4_swiglu",
+                reason: "MXFP kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mxfp.mxfp4_swiglu(batch, x, w_gate, w_up, y, m)
     }
 
     /// Encodes affine re-quantization of `params.n` rows from `(src_bits, src_g)` into

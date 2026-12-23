@@ -162,7 +162,8 @@ mod metal_impl {
             grouped_moe_compact_experts: true,
             compact_moe_qmv_max_s: 16,
             small_m_fused_max_s: 16,
-            nax_cb_qmm: profile.has_nax && cfg!(has_metal4_metallib),
+            nax_cb_qmm: profile.has_nax
+                && (cfg!(has_metal4_metallib) || cfg!(has_metal41_metallib)),
             tc_cb_qmm: false,
             batched_slot_tables: true,
             marlin_sm80: false,

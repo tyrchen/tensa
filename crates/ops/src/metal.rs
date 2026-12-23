@@ -26,7 +26,7 @@ impl SharedOpsLibrary {
     pub fn load(shared: Arc<MetalContext>) -> Result<Self> {
         let library = shared.load_tiered_library(&TENSA_OPS_METALLIB)?;
         let supports_nax =
-            library.tier() == MetalTier::Metal4 && library.has_function("bf16_gemm_nax");
+            library.tier() >= MetalTier::Metal4 && library.has_function("bf16_gemm_nax");
         Ok(Self {
             shared,
             library,

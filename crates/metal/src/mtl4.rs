@@ -617,7 +617,13 @@ impl Mtl4Batch {
         if let Some(enc) = self.enc.take() {
             enc.endEncoding();
         }
-        let mut slot = self.slot.take().expect("Mtl4Batch owns its slot");
+        let Some(mut slot) = self.slot.take() else {
+            return Mtl4Pending {
+                rt: Arc::clone(&self.rt),
+                slot: None,
+                ev_val: 0,
+            };
+        };
         slot.cb.endCommandBuffer();
         self.rt.tracker.flush_if_dirty();
         let cb_ptr = NonNull::from(&*slot.cb);

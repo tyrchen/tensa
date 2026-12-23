@@ -101,6 +101,11 @@ impl MetalContext {
             let metallib: &TieredMetallib = &UNLIMITED_SVG_METALLIB;
             let library = shared.load_tiered_library(metallib)?;
             let selected_bytes = match library.tier() {
+                MetalTier::Metal41 => metallib
+                    .metal41
+                    .or(metallib.metal4)
+                    .unwrap_or(metallib.metal3)
+                    .len(),
                 MetalTier::Metal4 => metallib.metal4.unwrap_or(metallib.metal3).len(),
                 MetalTier::Metal2 => metallib.metal2.unwrap_or(metallib.metal3).len(),
                 MetalTier::Metal3 => metallib.metal3.len(),
@@ -190,7 +195,7 @@ impl MetalContext {
         }
         #[cfg(not(feature = "cuda"))]
         {
-            self.library.tier() == MetalTier::Metal4
+            self.library.tier() >= MetalTier::Metal4
         }
     }
 

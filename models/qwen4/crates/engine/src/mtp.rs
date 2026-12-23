@@ -1127,6 +1127,9 @@ impl<B: Backend> MtpHead<B> {
                 let shortlist_w = q.slice_rows_view(active_vocab)?;
                 pipes.qmv_or_qmm(batch, mixed_v, shortlist_w, logits_v, 1)?;
             }
+            LinearWeight::Mxfp(mx) => {
+                pipes.mxfp_matmul(batch, mixed_v, mx.as_view(), logits_v, 1)?;
+            }
         }
         batch.barrier()?;
         pipes.argmax_bf16_mapped(batch, logits_v, draft_tok_out, c2o, 1, active_vocab)?;
@@ -2221,11 +2224,11 @@ impl DinkelbachDepthModel {
             self.ema_ms = 0.88 * self.ema_ms + 0.12 * cycle_ms;
         }
 
-        for j in 0..acc.min(4) {
-            self.pos_acc[j] = (1.0 - Self::ACC_ALPHA) * self.pos_acc[j] + Self::ACC_ALPHA * 1.0;
+        for p in self.pos_acc.iter_mut().take(acc.min(4)) {
+            *p = (1.0 - Self::ACC_ALPHA) * *p + Self::ACC_ALPHA;
         }
         if acc < k && acc < 4 {
-            self.pos_acc[acc] = (1.0 - Self::ACC_ALPHA) * self.pos_acc[acc];
+            self.pos_acc[acc] *= 1.0 - Self::ACC_ALPHA;
         }
     }
 }
