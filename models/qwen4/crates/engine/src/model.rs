@@ -11091,22 +11091,27 @@ impl<B: Backend> Qwen4Model<B> {
         .unwrap_or(8192);
         let mut cache = self.new_cache(max_ctx)?;
         let tc = &self.config.text_config;
-        let max_chunk: usize = 256;
+        let max_chunk: usize = cache.max_prefill_chunk(512);
         let max_block = df.config().block_size as usize;
-        let scratch_max_s = prompt_ids.len().min(max_chunk).max(max_block) as u32;
-        let scratch = self.new_scratch_for_ctx(scratch_max_s, max_ctx)?;
+        let prefill_max_s = prompt_ids.len().clamp(1, max_chunk) as u32;
+        let prefill_scratch = self.new_scratch_for_ctx(prefill_max_s, max_ctx)?;
+        let verify_scratch = self.new_scratch_for_ctx(max_block as u32, max_ctx)?;
         let mut trace = self.new_verify_trace(max_block as u32)?;
         let mut df_sess = df.new_session(&*self.ctx, self.active_vocab())?;
-        df_sess.observe_tokens(prompt_ids);
+        df_sess.observe_prompt_tokens(prompt_ids);
 
         let concat_dim = df.config().concat_dim() as usize;
         let cap_ids = df.target_layer_ids();
+        let buf_max_s = (prefill_max_s as usize).max(max_block);
         let cap_buf = self
             .ctx
-            .alloc_zeroed_buffer((scratch_max_s as usize) * concat_dim * 4, Placement::Host)?;
+            .alloc_zeroed_buffer(buf_max_s * concat_dim * 4, Placement::Host)?;
         let mut ids_buf = self
             .ctx
-            .alloc_zeroed_buffer((scratch_max_s as usize) * 4, Placement::Host)?;
+            .alloc_zeroed_buffer(buf_max_s * 4, Placement::Host)?;
+        let mut rollback_ids_buf = self
+            .ctx
+            .alloc_zeroed_buffer(max_block * 4, Placement::Host)?;
         let out_tok_buf = self
             .ctx
             .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
@@ -11115,11 +11120,14 @@ impl<B: Backend> Qwen4Model<B> {
         let mut out_tokens = Vec::with_capacity(max_new_tokens);
         let mut first_tok = 0_u32;
 
-        // 1. Chunked prefill capturing target features for all prompt tokens.
+        // 1. Chunked prefill capturing ONLY prompt tokens inside DFlash2's sliding window.
+        let keep_ctx = (df.config().sliding_window as usize).saturating_sub(1);
+        let cap_start_pos = prompt_ids.len().saturating_sub(keep_ctx);
         let mut pos = 0_usize;
         while pos < prompt_ids.len() {
             let chunk = (prompt_ids.len() - pos).min(max_chunk);
             let is_last = pos + chunk == prompt_ids.len();
+            let need_cap = pos + chunk > cap_start_pos;
             let chunk_i32: Vec<i32> = prompt_ids[pos..pos + chunk]
                 .iter()
                 .map(|&t| i32::try_from(t).unwrap_or(0))
@@ -11131,7 +11139,7 @@ impl<B: Backend> Qwen4Model<B> {
                 ids_buf.view(),
                 chunk as u32,
                 &mut cache,
-                &scratch,
+                &prefill_scratch,
                 None,
                 None,
                 out_tok_buf.view(),
@@ -11142,12 +11150,20 @@ impl<B: Backend> Qwen4Model<B> {
                 None,
                 true,
                 is_last,
-                Some((cap_ids, cap_buf.view())),
+                need_cap.then_some((cap_ids, cap_buf.view())),
             )?;
             batch.commit_and_wait()?;
-            let mut cap_host = vec![0.0_f32; chunk * concat_dim];
-            cap_buf.read_into(&mut cap_host)?;
-            df_sess.push_captured_flat(&cap_host)?;
+            if need_cap {
+                let mut cap_host = vec![0.0_f32; chunk * concat_dim];
+                cap_buf.read_into(&mut cap_host)?;
+                let drop_prefix = cap_start_pos.saturating_sub(pos);
+                if drop_prefix > 0 {
+                    df_sess.skip_context(drop_prefix);
+                }
+                df_sess.push_captured_flat(&cap_host[drop_prefix * concat_dim..])?;
+            } else {
+                df_sess.skip_context(chunk);
+            }
             if is_last {
                 let mut t0 = [0_u32; 1];
                 out_tok_buf.read_into(&mut t0)?;
@@ -11155,6 +11171,10 @@ impl<B: Backend> Qwen4Model<B> {
             }
             pos += chunk;
         }
+        // Flush prompt context into DFlash2's sliding-window KV ring in ONE GPU submit before
+        // steady-state decode begins!
+        df.flush_prefill_context(&*self.ctx, &self.pipes, &mut df_sess)?;
+        drop(prefill_scratch);
         let ttft_secs = t_start.elapsed().as_secs_f64();
         let t_decode = Instant::now();
 
@@ -11187,16 +11207,21 @@ impl<B: Backend> Qwen4Model<B> {
             });
         }
 
-        // 2. DFlash2 Propose -> Multi-Token Target Verify -> Exact Rollback / Commit Loop!
+        // 2. DFlash2 Propose -> Multi-Token Target Verify -> O(1) Swap / Deferred Rollback!
         let mut last_tok = first_tok;
         let mut cycles = 0_usize;
         let mut total_drafted = 0_usize;
         let mut total_accepted = 0_usize;
         let mut total_enc_us = 0.0_f64;
+        let mut pending_rollback: Option<u32> = None;
+
+        let mut total_draft_ms = 0.0_f64;
+        let mut total_verify_ms = 0.0_f64;
 
         while out_tokens.len() < max_new_tokens {
             let rem = max_new_tokens - out_tokens.len();
             let max_d = rem.saturating_sub(1).min(df.max_drafts());
+            let t_d = Instant::now();
             let proposed = if max_d > 0 {
                 let anchor_emb = self.embed_row_f32(last_tok)?;
                 df.propose(
@@ -11212,6 +11237,7 @@ impl<B: Backend> Qwen4Model<B> {
             } else {
                 Vec::new()
             };
+            total_draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
             let k = proposed.len();
             let verify_len = 1 + k;
             let mut verify_ids = Vec::with_capacity(verify_len);
@@ -11230,13 +11256,23 @@ impl<B: Backend> Qwen4Model<B> {
                 .collect();
 
             let t_v = Instant::now();
-            let mut batch = self.ctx.begin_concurrent_batch(true)?;
+            let mut batch = self.begin_decode_batch()?;
+            if let Some(rb_len) = pending_rollback.take() {
+                self.encode_rollback_partial_verify(
+                    &mut batch,
+                    &mut cache,
+                    &trace,
+                    rollback_ids_buf.view(),
+                    rb_len,
+                )?;
+                batch.barrier()?;
+            }
             self.encode_forward_impl(
                 &mut batch,
                 ids_buf.view(),
                 verify_len as u32,
                 &mut cache,
-                &scratch,
+                &verify_scratch,
                 (k > 0).then_some(&trace),
                 None,
                 out_tok_buf.view(),
@@ -11252,6 +11288,7 @@ impl<B: Backend> Qwen4Model<B> {
             total_enc_us += t_v.elapsed().as_secs_f64() * 1e6;
             batch.commit_and_wait()?;
             let verify_ms = (t_v.elapsed().as_secs_f64() * 1e3) as f32;
+            total_verify_ms += f64::from(verify_ms);
 
             let mut target_preds = vec![0_u32; verify_len];
             out_tok_buf.read_into(&mut target_preds)?;
@@ -11266,23 +11303,16 @@ impl<B: Backend> Qwen4Model<B> {
                     // Full accept: O(1) zero-copy DeltaNet handle swap!
                     Self::swap_commit_verify_state(&mut cache, &mut trace);
                 } else {
-                    // Partial accept: rewind QSA/processed counters and run exact GDN + PLE
-                    // partial rollback for `committed_len` tokens.
+                    // Partial accept: O(1) QSA/processed rewind now + defer GDN/PLE GPU replay
+                    // into the start of the next verify command buffer (zero extra GPU sync!).
                     Self::apply_partial_qsa_rollback(
                         &mut cache,
                         &prev_qsa_offsets,
                         prev_processed,
                         committed_len as u32,
                     );
-                    let mut rb = self.ctx.begin_concurrent_batch(true)?;
-                    self.encode_rollback_partial_verify(
-                        &mut rb,
-                        &mut cache,
-                        &trace,
-                        ids_buf.view(),
-                        committed_len as u32,
-                    )?;
-                    rb.commit_and_wait()?;
+                    rollback_ids_buf.write_slice(&verify_ids)?;
+                    pending_rollback = Some(committed_len as u32);
                 }
                 df_sess.observe_verify(k, accepted, verify_ms);
             }
@@ -11311,6 +11341,19 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
+        if cycles > 0 {
+            tracing::debug!(
+                cycles,
+                avg_draft_ms = format_args!("{:.2}", total_draft_ms / (cycles as f64)),
+                avg_verify_ms = format_args!("{:.2}", total_verify_ms / (cycles as f64)),
+                mean_k = format_args!("{:.2}", (total_drafted as f64) / (cycles as f64)),
+                mean_al = format_args!(
+                    "{:.2}",
+                    ((total_accepted + cycles) as f64) / (cycles as f64)
+                ),
+                "DFlash2 generation telemetry"
+            );
+        }
         let _ = tc;
         Ok(MtpReport {
             token_ids: out_tokens,
@@ -15470,8 +15513,10 @@ fn load_ple<B: Qwen4Backend>(
 }
 
 /// Extracts one dequantized FP32 embedding vector `[hidden_size]` from the target model's
-/// quantized (or dense BF16) `embed_tokens` table via `embedding_tile` (`hc = 1`), guaranteeing
-/// bit-exact parity across all bit widths (`0/4/6/8`) and backends.
+/// quantized (or dense BF16) `embed_tokens` table. Uses a zero-GPU-sync host fast path (~2 µs)
+/// on unified-memory backends (Apple Silicon Metal) and falls back to `embedding_tile` (`hc = 1`)
+/// on discrete-VRAM backends (CUDA), matching `embedding_affine_tile` bit-for-bit across all bit
+/// widths (`0/4/6/8`).
 fn extract_quant_embed_row<B: Backend>(
     ctx: &B,
     pipes: &Qwen4Kernels<B>,
@@ -15485,12 +15530,80 @@ fn extract_quant_embed_row<B: Backend>(
             embed.out_dim
         )));
     }
-    let d = tc.hidden_size;
+    let d = tc.hidden_size as usize;
+    let tok = token_id as usize;
+    if matches!(embed.bits, 0 | 4 | 6 | 8)
+        && let Ok(wq_all) = embed.w_q.as_bytes()
+    {
+        if embed.bits == 0 {
+            let off = tok * d * 2;
+            if let Some(row) = wq_all.get(off..off + d * 2) {
+                let mut out = Vec::with_capacity(d);
+                for c in 0..d {
+                    let bits = u16::from_le_bytes([row[2 * c], row[2 * c + 1]]);
+                    out.push(half::bf16::from_bits(bits).to_f32());
+                }
+                return Ok(out);
+            }
+        } else if let (Ok(sc_all), Ok(bi_all)) = (embed.scales.as_bytes(), embed.biases.as_bytes())
+        {
+            let gs = embed.group_size as usize;
+            let n_groups = d / gs;
+            let row_bytes = (d * (embed.bits as usize)) >> 3;
+            let w_off = tok * row_bytes;
+            let sb_off = tok * n_groups * 2;
+            if let (Some(row), Some(sc_row), Some(bi_row)) = (
+                wq_all.get(w_off..w_off + row_bytes),
+                sc_all.get(sb_off..sb_off + n_groups * 2),
+                bi_all.get(sb_off..sb_off + n_groups * 2),
+            ) {
+                let mut out = Vec::with_capacity(d);
+                for c in 0..d {
+                    let q = match embed.bits {
+                        8 => u32::from(row[c]),
+                        4 => {
+                            let bv = row[c >> 1];
+                            u32::from(if (c & 1) != 0 { bv >> 4 } else { bv & 0x0f })
+                        }
+                        _ => {
+                            let grp = c >> 2;
+                            let rem = c & 3;
+                            let b0 = u32::from(row[grp * 3]);
+                            let b1 = u32::from(row[grp * 3 + 1]);
+                            let b2 = u32::from(row[grp * 3 + 2]);
+                            match rem {
+                                0 => b0 & 0x3f,
+                                1 => ((b0 >> 6) | (b1 << 2)) & 0x3f,
+                                2 => ((b1 >> 4) | (b2 << 4)) & 0x3f,
+                                _ => (b2 >> 2) & 0x3f,
+                            }
+                        }
+                    };
+                    let g_idx = c / gs;
+                    let sc = half::bf16::from_bits(u16::from_le_bytes([
+                        sc_row[2 * g_idx],
+                        sc_row[2 * g_idx + 1],
+                    ]))
+                    .to_f32();
+                    let bi = half::bf16::from_bits(u16::from_le_bytes([
+                        bi_row[2 * g_idx],
+                        bi_row[2 * g_idx + 1],
+                    ]))
+                    .to_f32();
+                    let bf = half::bf16::from_f32((q as f32).mul_add(sc, bi));
+                    out.push(bf.to_f32());
+                }
+                return Ok(out);
+            }
+        }
+    }
+
+    let d_u32 = tc.hidden_size;
     let tok_i32 = i32::try_from(token_id).map_err(|_| {
         EngineError::InvalidInput(format!("embed token_id {token_id} exceeds i32::MAX"))
     })?;
     let tok_buf = ctx.buffer_from_slice(&[tok_i32])?;
-    let out_buf = ctx.alloc_zeroed_buffer((d as usize) * 2, Placement::Host)?;
+    let out_buf = ctx.alloc_zeroed_buffer(d * 2, Placement::Host)?;
     let mut batch = ctx.begin_batch()?;
     pipes.embedding_tile(
         &mut batch,
@@ -15501,14 +15614,14 @@ fn extract_quant_embed_row<B: Backend>(
         out_buf.view(),
         EmbedParams {
             s: 1,
-            d,
+            d: d_u32,
             hc: 1,
             bits: embed.bits,
             g: embed.group_size,
         },
     )?;
     batch.commit_and_wait()?;
-    let mut raw = vec![0_u16; d as usize];
+    let mut raw = vec![0_u16; d];
     out_buf.read_into(&mut raw)?;
     Ok(raw
         .into_iter()

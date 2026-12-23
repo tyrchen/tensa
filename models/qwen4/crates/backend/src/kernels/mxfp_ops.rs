@@ -186,7 +186,7 @@ impl<B: Backend> MxfpKernels<B> {
                         (128, 1, 1),
                     );
                 }
-                if m >= 8
+                if m >= 2
                     && let Some(k16) = &self.mxfp4_nax_16x64
                 {
                     batch.set_kernel(k16)?;
@@ -223,7 +223,7 @@ impl<B: Backend> MxfpKernels<B> {
                         (128, 1, 1),
                     );
                 }
-                if m >= 8
+                if m >= 2
                     && let Some(k16) = &self.mxfp8_nax_16x64
                 {
                     batch.set_kernel(k16)?;
