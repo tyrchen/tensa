@@ -303,6 +303,248 @@ mod metal {
         }
         Ok(())
     }
+
+    #[test]
+    fn test_should_match_paged_gpu_pointer_moe_bit_for_bit_and_signal_miss()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use qwen4_rs_backend::{
+            Backend, CommandList, DeviceBuffer, DeviceView, ExpertPagedLayout, MoeParams,
+            Placement, Qwen4Kernels,
+        };
+
+        let ctx = tensa_metal::MetalContext::open()?;
+        let pipes = Qwen4Kernels::load(&ctx)?;
+        assert!(pipes.has_paged_moe(), "Metal must expose paged MoE kernels");
+
+        let s = 2_u32;
+        let d = 256_u32;
+        let i_dim = 64_u32;
+        let e_tot = 16_u32;
+        let top_k = 4_u32;
+        let g = 64_u32;
+
+        let x_bf16: Vec<u16> = (0..(s * d) as usize)
+            .map(|k| (((((k * 17) % 97) as f32) / 48.0 - 1.0).to_bits() >> 16) as u16)
+            .collect();
+        let top_idx: Vec<i32> = vec![1, 5, 9, 13, 2, 5, 11, 14];
+        let top_w: Vec<f32> = vec![0.4, 0.3, 0.2, 0.1, 0.25, 0.25, 0.25, 0.25];
+        let sh_out_bf16: Vec<u16> = (0..(s * d) as usize)
+            .map(|k| ((((k % 31) as f32) * 0.02 - 0.3).to_bits() >> 16) as u16)
+            .collect();
+        let sh_gate_bf16: Vec<u16> = vec![(0.5_f32.to_bits() >> 16) as u16; s as usize];
+
+        let gu_w_per_e = (i_dim * (d / 2)) as usize;
+        let gu_sb_per_e = (i_dim * (d / g) * 2) as usize;
+        let dn_w_per_e = (d * (i_dim / 2)) as usize;
+        let dn_sb_per_e = (d * (i_dim / g) * 2) as usize;
+
+        let fill_bytes = |len: usize, seed: usize| -> Vec<u8> {
+            (0..len).map(|k| ((k.wrapping_mul(31).wrapping_add(seed)) & 0xFF) as u8).collect()
+        };
+        let fill_bf16_bytes = |count: usize, scale: f32, seed: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(count * 2);
+            for k in 0..count {
+                let v = (((((k + seed) % 29) as f32) / 29.0) - 0.5) * scale;
+                out.extend_from_slice(&(((v.to_bits() >> 16) as u16).to_le_bytes()));
+            }
+            out
+        };
+
+        let gate_w_all = fill_bytes((e_tot as usize) * gu_w_per_e, 1);
+        let gate_s_all = fill_bf16_bytes((e_tot as usize) * (gu_sb_per_e / 2), 0.1, 2);
+        let gate_b_all = fill_bf16_bytes((e_tot as usize) * (gu_sb_per_e / 2), 0.05, 3);
+        let up_w_all = fill_bytes((e_tot as usize) * gu_w_per_e, 4);
+        let up_s_all = fill_bf16_bytes((e_tot as usize) * (gu_sb_per_e / 2), 0.1, 5);
+        let up_b_all = fill_bf16_bytes((e_tot as usize) * (gu_sb_per_e / 2), 0.05, 6);
+        let down_w_all = fill_bytes((e_tot as usize) * dn_w_per_e, 7);
+        let down_s_all = fill_bf16_bytes((e_tot as usize) * (dn_sb_per_e / 2), 0.1, 8);
+        let down_b_all = fill_bf16_bytes((e_tot as usize) * (dn_sb_per_e / 2), 0.05, 9);
+
+        let align256 = |v: usize| (v + 255) & !255;
+        let off_gate_w = 0;
+        let off_gate_s = align256(off_gate_w + gu_w_per_e);
+        let off_gate_b = align256(off_gate_s + gu_sb_per_e);
+        let off_up_w = align256(off_gate_b + gu_sb_per_e);
+        let off_up_s = align256(off_up_w + gu_w_per_e);
+        let off_up_b = align256(off_up_s + gu_sb_per_e);
+        let off_down_w = align256(off_up_b + gu_sb_per_e);
+        let off_down_s = align256(off_down_w + dn_w_per_e);
+        let off_down_b = align256(off_down_s + dn_sb_per_e);
+        let slot_bytes = align256(off_down_b + dn_sb_per_e);
+        let layout = ExpertPagedLayout {
+            off_gate_w: off_gate_w as u32,
+            off_gate_s: off_gate_s as u32,
+            off_gate_b: off_gate_b as u32,
+            off_up_w: off_up_w as u32,
+            off_up_s: off_up_s as u32,
+            off_up_b: off_up_b as u32,
+            off_down_w: off_down_w as u32,
+            off_down_s: off_down_s as u32,
+            off_down_b: off_down_b as u32,
+            slot_bytes: slot_bytes as u32,
+        };
+
+        // Pack all experts into a single Host GPU slab and wire residency!
+        let mut slab = ctx.alloc_zeroed_buffer((e_tot as usize) * slot_bytes, Placement::Host)?;
+        let slab_base_addr = slab.view().gpu_address().expect("Metal exposes gpu_address");
+        {
+            let sb = slab.as_mut_bytes()?;
+            for e in 0..(e_tot as usize) {
+                let base = e * slot_bytes;
+                sb[base + off_gate_w..base + off_gate_w + gu_w_per_e]
+                    .copy_from_slice(&gate_w_all[e * gu_w_per_e..(e + 1) * gu_w_per_e]);
+                sb[base + off_gate_s..base + off_gate_s + gu_sb_per_e]
+                    .copy_from_slice(&gate_s_all[e * gu_sb_per_e..(e + 1) * gu_sb_per_e]);
+                sb[base + off_gate_b..base + off_gate_b + gu_sb_per_e]
+                    .copy_from_slice(&gate_b_all[e * gu_sb_per_e..(e + 1) * gu_sb_per_e]);
+                sb[base + off_up_w..base + off_up_w + gu_w_per_e]
+                    .copy_from_slice(&up_w_all[e * gu_w_per_e..(e + 1) * gu_w_per_e]);
+                sb[base + off_up_s..base + off_up_s + gu_sb_per_e]
+                    .copy_from_slice(&up_s_all[e * gu_sb_per_e..(e + 1) * gu_sb_per_e]);
+                sb[base + off_up_b..base + off_up_b + gu_sb_per_e]
+                    .copy_from_slice(&up_b_all[e * gu_sb_per_e..(e + 1) * gu_sb_per_e]);
+                sb[base + off_down_w..base + off_down_w + dn_w_per_e]
+                    .copy_from_slice(&down_w_all[e * dn_w_per_e..(e + 1) * dn_w_per_e]);
+                sb[base + off_down_s..base + off_down_s + dn_sb_per_e]
+                    .copy_from_slice(&down_s_all[e * dn_sb_per_e..(e + 1) * dn_sb_per_e]);
+                sb[base + off_down_b..base + off_down_b + dn_sb_per_e]
+                    .copy_from_slice(&down_b_all[e * dn_sb_per_e..(e + 1) * dn_sb_per_e]);
+            }
+        }
+        let _res = ctx.wire_buffers(&[&slab])?;
+
+        let x_buf = ctx.buffer_from_slice(&x_bf16)?;
+        let idx_buf = ctx.buffer_from_slice(&top_idx)?;
+        let w_buf = ctx.buffer_from_slice(&top_w)?;
+        let sh_out_buf = ctx.buffer_from_slice(&sh_out_bf16)?;
+        let sh_gate_buf = ctx.buffer_from_slice(&sh_gate_bf16)?;
+        let gw_buf = ctx.buffer_from_slice(&gate_w_all)?;
+        let gs_buf = ctx.buffer_from_slice(&gate_s_all)?;
+        let gb_buf = ctx.buffer_from_slice(&gate_b_all)?;
+        let uw_buf = ctx.buffer_from_slice(&up_w_all)?;
+        let us_buf = ctx.buffer_from_slice(&up_s_all)?;
+        let ub_buf = ctx.buffer_from_slice(&up_b_all)?;
+        let dw_buf = ctx.buffer_from_slice(&down_w_all)?;
+        let ds_buf = ctx.buffer_from_slice(&down_s_all)?;
+        let db_buf = ctx.buffer_from_slice(&down_b_all)?;
+
+        let inter_ref = ctx.alloc_zeroed_buffer((s * top_k * i_dim * 2) as usize, Placement::Host)?;
+        let out_ref = ctx.alloc_zeroed_buffer((s * d * 2) as usize, Placement::Host)?;
+        let inter_pg = ctx.alloc_zeroed_buffer((s * top_k * i_dim * 2) as usize, Placement::Host)?;
+        let out_pg = ctx.alloc_zeroed_buffer((s * d * 2) as usize, Placement::Host)?;
+        let mut miss_flag = ctx.alloc_zeroed_buffer(4, Placement::Host)?;
+
+        let moe_p = MoeParams { s, d, i: i_dim, e: e_tot, top_k, g };
+
+        // 1. Cold miss test: leave expert 5 unmapped (0) -> miss_flag MUST become 1!
+        let mut addrs_miss: Vec<u64> = (0..e_tot as u64)
+            .map(|e| slab_base_addr + e * (slot_bytes as u64))
+            .collect();
+        addrs_miss[5] = 0;
+        let addr_miss_buf = ctx.buffer_from_slice(&addrs_miss)?;
+        let mut b = ctx.begin_batch()?;
+        pipes.moe_gate_up_swiglu_4b_paged(
+            &mut b,
+            x_buf.view(),
+            idx_buf.view(),
+            addr_miss_buf.view(),
+            miss_flag.view(),
+            inter_pg.view(),
+            moe_p,
+            layout,
+        )?;
+        b.barrier()?;
+        pipes.moe_down_combine_4b_paged(
+            &mut b,
+            inter_pg.view(),
+            idx_buf.view(),
+            w_buf.view(),
+            addr_miss_buf.view(),
+            miss_flag.view(),
+            sh_out_buf.view(),
+            sh_gate_buf.view(),
+            out_pg.view(),
+            moe_p,
+            layout,
+        )?;
+        b.commit_and_wait()?;
+        let mut mf = [0_u32; 1];
+        miss_flag.read_into(&mut mf)?;
+        assert_eq!(mf[0], 1, "unmapped expert 5 must trigger miss_flag == 1");
+
+        // 2. Hit parity test: populate all experts -> miss_flag == 0 and BIT-EXACT vs Raw!
+        miss_flag.as_mut_bytes()?[..4].copy_from_slice(&0_u32.to_le_bytes());
+        let addrs_hit: Vec<u64> = (0..e_tot as u64)
+            .map(|e| slab_base_addr + e * (slot_bytes as u64))
+            .collect();
+        let addr_hit_buf = ctx.buffer_from_slice(&addrs_hit)?;
+        let mut b2 = ctx.begin_batch()?;
+        pipes.moe_gate_up_swiglu_4b(
+            &mut b2,
+            x_buf.view(),
+            idx_buf.view(),
+            gw_buf.view(),
+            gs_buf.view(),
+            gb_buf.view(),
+            uw_buf.view(),
+            us_buf.view(),
+            ub_buf.view(),
+            inter_ref.view(),
+            moe_p,
+        )?;
+        b2.barrier()?;
+        pipes.moe_down_combine_4b(
+            &mut b2,
+            inter_ref.view(),
+            idx_buf.view(),
+            w_buf.view(),
+            dw_buf.view(),
+            ds_buf.view(),
+            db_buf.view(),
+            sh_out_buf.view(),
+            sh_gate_buf.view(),
+            out_ref.view(),
+            moe_p,
+        )?;
+        b2.barrier()?;
+        pipes.moe_gate_up_swiglu_4b_paged(
+            &mut b2,
+            x_buf.view(),
+            idx_buf.view(),
+            addr_hit_buf.view(),
+            miss_flag.view(),
+            inter_pg.view(),
+            moe_p,
+            layout,
+        )?;
+        b2.barrier()?;
+        pipes.moe_down_combine_4b_paged(
+            &mut b2,
+            inter_pg.view(),
+            idx_buf.view(),
+            w_buf.view(),
+            addr_hit_buf.view(),
+            miss_flag.view(),
+            sh_out_buf.view(),
+            sh_gate_buf.view(),
+            out_pg.view(),
+            moe_p,
+            layout,
+        )?;
+        b2.commit_and_wait()?;
+
+        miss_flag.read_into(&mut mf)?;
+        assert_eq!(mf[0], 0, "all-resident hit must keep miss_flag == 0");
+        let mut ref_out = vec![0_u16; (s * d) as usize];
+        let mut pg_out = vec![0_u16; (s * d) as usize];
+        out_ref.read_into(&mut ref_out)?;
+        out_pg.read_into(&mut pg_out)?;
+        assert_eq!(
+            pg_out, ref_out,
+            "paged GPU-pointer MoE output must be BIT-FOR-BIT identical to full-resident Raw MoE"
+        );
+        Ok(())
+    }
 }
 
 #[cfg(feature = "cuda")]

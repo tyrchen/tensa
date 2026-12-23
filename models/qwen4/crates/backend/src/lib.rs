@@ -18,10 +18,11 @@ pub use mxfp::{
     compute_full_vocab_kld, quantize_mxfp4_cpu, should_requantize_shared_tensor, ue8m0_to_f32,
 };
 pub use params::{
-    BatchedMtpSampleParams, BatchedSampleSlotDesc, EmbedParams, GdnParams, GdnSlotDesc,
-    GdnVarlenPrefillSlotDesc, GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams, HcNormParams,
-    IndexerParams, MTP_SPARSE_DIST_M, MoeParams, PleGateParams, PleHashParams, PleSlotDesc,
-    QsaDenseIdxParams, QsaParams, QsaRemapParams, QsaSlotDesc, RequantParams, SampleParams,
+    BatchedMtpSampleParams, BatchedSampleSlotDesc, EmbedParams, ExpertPagedLayout, GdnParams,
+    GdnSlotDesc, GdnVarlenPrefillSlotDesc, GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams,
+    HcNormParams, IndexerParams, MTP_SPARSE_DIST_M, MoeParams, PleGateParams, PleHashParams,
+    PleSlotDesc, QsaDenseIdxParams, QsaParams, QsaRemapParams, QsaSlotDesc, RequantParams,
+    SampleParams,
 };
 pub use quant_ext::Qwen4QuantExt;
 pub use qwen4_backend::{LaunchTuning, Qwen4Backend, SimdgroupRows};

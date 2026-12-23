@@ -281,6 +281,24 @@ impl SafetensorsRepo {
         self.tensors.keys().map(String::as_str)
     }
 
+    /// Reads an arbitrary byte slice from shard `shard_idx` at `file_offset` via `pread`
+    /// (`FileExt::read_exact_at`), thread-safe for concurrent multi-threaded expert slab loading.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] if `shard_idx` is out of bounds or I/O fails.
+    pub fn read_slice_at(&self, shard_idx: usize, file_offset: u64, dst: &mut [u8]) -> Result<()> {
+        let file = self
+            .shards
+            .get(shard_idx)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "SafetensorsRepo::read_slice_at",
+                reason: format!("shard_idx {shard_idx} out of bounds (shards={})", self.shards.len()),
+            })?;
+        file.read_exact_at(dst, file_offset)?;
+        Ok(())
+    }
+
     /// Reads tensor `name` directly into caller-provided `dst` via `pread` (`read_exact_at`).
     ///
     /// # Errors

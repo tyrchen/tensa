@@ -170,6 +170,33 @@ pub struct MoeParams {
     pub g: u32,
 }
 
+/// Byte offsets of the 9 tensors for a single routed expert packed inside one contiguous 256-byte
+/// aligned GPU slab slot (`clade:RES-236` P0-2 bounded SLRU expert cache).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ExpertPagedLayout {
+    /// Byte offset to `gate_proj.weight` (`[I, D/2]`).
+    pub off_gate_w: u32,
+    /// Byte offset to `gate_proj.scales` (`[I, D/G]` bf16).
+    pub off_gate_s: u32,
+    /// Byte offset to `gate_proj.biases` (`[I, D/G]` bf16).
+    pub off_gate_b: u32,
+    /// Byte offset to `up_proj.weight` (`[I, D/2]`).
+    pub off_up_w: u32,
+    /// Byte offset to `up_proj.scales` (`[I, D/G]` bf16).
+    pub off_up_s: u32,
+    /// Byte offset to `up_proj.biases` (`[I, D/G]` bf16).
+    pub off_up_b: u32,
+    /// Byte offset to `down_proj.weight` (`[D, I/2]`).
+    pub off_down_w: u32,
+    /// Byte offset to `down_proj.scales` (`[D, I/G]` bf16).
+    pub off_down_s: u32,
+    /// Byte offset to `down_proj.biases` (`[D, I/G]` bf16).
+    pub off_down_b: u32,
+    /// Total 256-byte-aligned slot stride in bytes.
+    pub slot_bytes: u32,
+}
+
 /// Uniform parameters for the QSA attention kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

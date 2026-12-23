@@ -33,6 +33,9 @@ use crate::{
     cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
     error::{EngineError, Result},
+    expert_cache::{
+        ExpertCacheStats, ExpertSlabCache, LayerExpertDiskLayout, expert_cache_mib_from_env,
+    },
     mtp::{
         GrammarDriver, MtpHead, MtpReport, PromptLookupDrafter, SamplingConfig,
         StreamGenerationStats, matched_draft_len,
@@ -183,6 +186,11 @@ pub(crate) enum MoeRoutedWeights<B: Backend> {
         gu: MarlinWeight<B>,
         down: MarlinWeight<B>,
     },
+    /// Bounded SLRU GPU Slab Expert Cache (`clade:RES-236` P0-2): routed expert weights live in
+    /// the model's shared [`ExpertSlabCache`] and are paged on demand via 64-bit GPU pointers.
+    Paged {
+        layer_idx: usize,
+    },
 }
 
 impl<B: Backend> MoeRoutedWeights<B> {
@@ -215,6 +223,7 @@ impl<B: Backend> MoeRoutedWeights<B> {
                 v.push(&down.w_marlin);
                 v.push(&down.sb_marlin);
             }
+            Self::Paged { .. } => {}
         }
     }
 }
@@ -722,6 +731,7 @@ pub struct Qwen4Model<B: Backend> {
     paged_kv_spill_dir: Option<std::path::PathBuf>,
     kv_snapshot_dir: std::path::PathBuf,
     snapshot_fingerprint: ModelFingerprint,
+    expert_cache: Option<Arc<ExpertSlabCache<B>>>,
     _residency: Option<B::Residency>,
 }
 
@@ -823,6 +833,12 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             }
         };
 
+        let expert_cache_budget_mib = opts
+            .expert_cache_mib
+            .or_else(expert_cache_mib_from_env)
+            .filter(|_| pipes.has_paged_moe());
+        let mut paged_disk_layouts: Vec<LayerExpertDiskLayout> = Vec::new();
+        let mut paged_slot_layout = None;
         let mut layers = Vec::with_capacity(tc.num_hidden_layers);
 
         for i in 0..tc.num_hidden_layers {
@@ -872,7 +888,26 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 true,
             )?;
 
-            let mlp = load_moe(&*ctx, &repo, &format!("{lp}.mlp"), tc)?;
+            let mlp = if expert_cache_budget_mib.is_some() {
+                let (disk, layout) = LayerExpertDiskLayout::from_repo(
+                    &repo,
+                    &format!("{lp}.mlp"),
+                    tc.num_experts as usize,
+                )?;
+                if let Some(prev) = paged_slot_layout {
+                    if prev != layout {
+                        return Err(EngineError::InvalidConfig(format!(
+                            "layer {i} switch_mlp expert layout differs from layer 0"
+                        )));
+                    }
+                } else {
+                    paged_slot_layout = Some(layout);
+                }
+                paged_disk_layouts.push(disk);
+                load_moe_paged(&*ctx, &repo, &format!("{lp}.mlp"), tc, i)?
+            } else {
+                load_moe(&*ctx, &repo, &format!("{lp}.mlp"), tc)?
+            };
 
             layers.push(Layer {
                 ple,
@@ -1315,6 +1350,23 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             LinearWeight::Raw(lm_head)
         };
 
+        let expert_cache = if let (Some(budget_mib), Some(layout)) =
+            (expert_cache_budget_mib, paged_slot_layout)
+        {
+            let min_experts = (tc.num_experts_per_tok as usize).max(8);
+            Some(Arc::new(ExpertSlabCache::new(
+                &*ctx,
+                repo,
+                paged_disk_layouts,
+                layout,
+                tc.num_experts as usize,
+                budget_mib,
+                min_experts,
+            )?))
+        } else {
+            None
+        };
+
         // Keep all active model weight buffers resident through the backend residency set (a
         // queue-attached `MTLResidencySet` on Metal, eliminating per-token IOAccelerator
         // wire/unwire overhead across ~1,800+ model buffers!).
@@ -1383,7 +1435,16 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 l.mlp.shared_down.push_buffers(&mut bufs);
                 push_qw(&mut bufs, &l.mlp.shared_gate);
             }
-            ctx.wire_buffers(&bufs).ok()
+            if let Some(ec) = &expert_cache {
+                ec.with_residency_buffers(|ec_bufs| {
+                    let mut all: Vec<&B::Buffer> = Vec::with_capacity(bufs.len() + ec_bufs.len());
+                    all.extend_from_slice(&bufs);
+                    all.extend_from_slice(ec_bufs);
+                    ctx.wire_buffers(&all).ok()
+                })
+            } else {
+                ctx.wire_buffers(&bufs).ok()
+            }
         };
 
         let lm_head_mib = lm_head.len_bytes() / (1024 * 1024);
@@ -1516,12 +1577,20 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             paged_kv_spill_dir,
             kv_snapshot_dir,
             snapshot_fingerprint,
+            expert_cache,
             _residency: residency,
         })
     }
 }
 
 impl<B: Backend> Qwen4Model<B> {
+    /// Returns live statistics of the optional bounded SLRU GPU Slab Expert Cache (`None` when
+    /// running in full-resident mode).
+    #[must_use]
+    pub fn expert_cache_stats(&self) -> Option<ExpertCacheStats> {
+        self.expert_cache.as_deref().map(ExpertSlabCache::stats)
+    }
+
     /// Returns the active output vocabulary size (`<= config.text_config.vocab_size`).
     #[must_use]
     pub const fn active_vocab(&self) -> u32 {
@@ -10316,7 +10385,24 @@ impl<B: Backend> Qwen4Model<B> {
             has_pending = true;
 
             // End-to-End Fused 256-Expert MoE + Shared Expert -> block_out[S, D] / moe_accum_f32
-            pending_is_f32 = encode_moe_block(batch, &self.pipes, tc, &layer.mlp, scratch, s)?;
+            pending_is_f32 = if let (MoeRoutedWeights::Paged { layer_idx }, Some(ec)) =
+                (&layer.mlp.routed, &self.expert_cache)
+            {
+                encode_moe_block_paged(
+                    &*self.ctx,
+                    batch,
+                    &self.pipes,
+                    tc,
+                    &layer.mlp,
+                    scratch,
+                    s,
+                    *layer_idx,
+                    ec,
+                )?;
+                false
+            } else {
+                encode_moe_block(batch, &self.pipes, tc, &layer.mlp, scratch, s)?
+            };
         }
         cache.processed_tokens = cache.processed_tokens.saturating_add(s);
 
@@ -14221,7 +14307,10 @@ pub(crate) fn encode_moe_block<B: Backend>(
         switch_down_b,
     } = &mlp.routed
     else {
-        unreachable!("Marlin routed MoE returned above");
+        return Err(EngineError::InvalidInput(
+            "paged MoE layer requires encode_moe_block_paged (solo decode/prefill/MTP path)"
+                .to_owned(),
+        ));
     };
 
     let use_fused_shared = match &mlp.shared_gate_up {
@@ -14662,6 +14751,184 @@ pub(crate) fn load_moe<B: Backend>(
             switch_down_s,
             switch_down_b,
         },
+        shared_gate_up: LinearWeight::Raw(shared_gate_up),
+        shared_down: LinearWeight::Raw(shared_down),
+        shared_gate,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_moe_block_paged<B: Backend>(
+    ctx: &B,
+    batch: &mut B::Batch,
+    pipes: &Qwen4Kernels<B>,
+    tc: &TextConfig,
+    mlp: &Moe<B>,
+    scratch: &Scratch<B>,
+    s: u32,
+    layer_idx: usize,
+    ec: &ExpertSlabCache<B>,
+) -> Result<()> {
+    let a = &scratch.arena;
+    let mixed_v = a.view(scratch.mixed_in)?;
+    let moe_logits_v = a.view(scratch.moe_logits)?;
+    let moe_w_v = a.view(scratch.moe_top_w)?;
+    let moe_inter_v = a.view(scratch.moe_inter)?;
+    let sh_gu_v = a.view(scratch.shared_gu)?;
+    let sh_act_v = a.view(scratch.shared_act)?;
+    let sh_out_v = a.view(scratch.shared_out)?;
+    let sh_gate_v = a.view(scratch.shared_gate)?;
+    let block_out_v = a.view(scratch.block_out)?;
+
+    let d = tc.hidden_size;
+    let moe_p = MoeParams {
+        s,
+        d,
+        i: tc.moe_intermediate_size,
+        e: tc.num_experts,
+        top_k: tc.num_experts_per_tok,
+        g: 64,
+    };
+    let n_slots = (s as usize) * (tc.num_experts_per_tok as usize);
+    let layout = ec.layout();
+
+    // Stage 1: Router + Shared Expert (runs ONCE even on routed expert cache miss!).
+    pipes.moe_router_mv(batch, mixed_v, mlp.gate_w.view(), moe_logits_v, moe_p)?;
+    let use_fused_shared = match &mlp.shared_gate_up {
+        LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
+        LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
+    };
+    if use_fused_shared && let LinearWeight::Raw(q) = &mlp.shared_gate_up {
+        pipes.moe_shared_fused_m(
+            batch,
+            mixed_v,
+            q.as_view(),
+            mlp.shared_gate.as_view(),
+            sh_act_v,
+            sh_gate_v,
+            s,
+            d,
+            tc.shared_expert_intermediate_size,
+        )?;
+    } else {
+        mlp.shared_gate_up
+            .encode_matmul(pipes, batch, mixed_v, sh_gu_v, s)?;
+        pipes.qmv_or_qmm(batch, mixed_v, mlp.shared_gate.as_view(), sh_gate_v, s)?;
+    }
+    batch.barrier()?;
+
+    // Stage 2: Top-K + Shared SwiGLU/down + speculative paged routed MoE!
+    if use_fused_shared {
+        mlp.shared_down
+            .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+    } else {
+        pipes.swiglu_split_last(
+            batch,
+            sh_gu_v,
+            sh_act_v,
+            s,
+            tc.shared_expert_intermediate_size,
+        )?;
+    }
+    ec.with_layer_step_views(ctx, layer_idx, n_slots, |top_idx_v, addr_v, miss_v| {
+        pipes.moe_topk8(batch, moe_logits_v, top_idx_v, moe_w_v, moe_p)?;
+        batch.barrier()?;
+        if !use_fused_shared {
+            mlp.shared_down
+                .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
+        }
+        pipes.moe_gate_up_swiglu_4b_paged(
+            batch,
+            mixed_v,
+            top_idx_v,
+            addr_v,
+            miss_v,
+            moe_inter_v,
+            moe_p,
+            layout,
+        )?;
+        batch.barrier()?;
+        pipes.moe_down_combine_4b_paged(
+            batch,
+            moe_inter_v,
+            top_idx_v,
+            moe_w_v,
+            addr_v,
+            miss_v,
+            sh_out_v,
+            sh_gate_v,
+            block_out_v,
+            moe_p,
+            layout,
+        )?;
+        batch.barrier()?;
+        Ok(())
+    })?;
+
+    // Commit to check `miss_flag` (4-byte host read) and keep SLRU touches accurate.
+    let concurrent = pipes.tuning().concurrent_decode;
+    std::mem::replace(batch, ctx.begin_concurrent_batch(concurrent)?).commit_and_wait()?;
+    let (missed, selected_ids) = ec.read_step_routing(n_slots)?;
+    let is_prefill = s > 4;
+    let loaded = ec.ensure_experts(layer_idx, &selected_ids, is_prefill)?;
+
+    if missed || loaded > 0 {
+        // Replay ONLY the two paged MoE kernels (router, shared expert, and KV/GDN caches are
+        // already computed and untouched!).
+        ec.with_layer_step_views(ctx, layer_idx, n_slots, |top_idx_v, addr_v, miss_v| {
+            pipes.moe_gate_up_swiglu_4b_paged(
+                batch,
+                mixed_v,
+                top_idx_v,
+                addr_v,
+                miss_v,
+                moe_inter_v,
+                moe_p,
+                layout,
+            )?;
+            batch.barrier()?;
+            pipes.moe_down_combine_4b_paged(
+                batch,
+                moe_inter_v,
+                top_idx_v,
+                moe_w_v,
+                addr_v,
+                miss_v,
+                sh_out_v,
+                sh_gate_v,
+                block_out_v,
+                moe_p,
+                layout,
+            )?;
+            batch.barrier()?;
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn load_moe_paged<B: Backend>(
+    ctx: &B,
+    repo: &SafetensorsRepo,
+    prefix: &str,
+    tc: &TextConfig,
+    layer_idx: usize,
+) -> Result<Moe<B>> {
+    let d = tc.hidden_size;
+    let (_, gate_w) = repo.load_buffer(ctx, &format!("{prefix}.gate.weight"))?;
+    let sh_g = load_quant_linear(ctx, repo, &format!("{prefix}.shared_expert.gate_proj"), d)?;
+    let sh_u = load_quant_linear(ctx, repo, &format!("{prefix}.shared_expert.up_proj"), d)?;
+    let shared_gate_up = QuantWeight::concat_rows(ctx, &[&sh_g, &sh_u])?;
+    let shared_down = load_quant_linear(
+        ctx,
+        repo,
+        &format!("{prefix}.shared_expert.down_proj"),
+        tc.shared_expert_intermediate_size,
+    )?;
+    let shared_gate = load_quant_linear(ctx, repo, &format!("{prefix}.shared_expert_gate"), d)?;
+    Ok(Moe {
+        gate_w,
+        routed: MoeRoutedWeights::Paged { layer_idx },
         shared_gate_up: LinearWeight::Raw(shared_gate_up),
         shared_down: LinearWeight::Raw(shared_down),
         shared_gate,

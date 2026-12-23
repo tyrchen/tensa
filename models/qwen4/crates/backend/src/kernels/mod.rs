@@ -24,9 +24,9 @@ use tensa_core::{
 
 use crate::{
     params::{
-        BatchedMtpSampleParams, EmbedParams, GdnParams, HcMixParams, HcNormParams, IndexerParams,
-        MoeParams, PleGateParams, PleHashParams, QsaParams, QsaRemapParams, RequantParams,
-        SampleParams,
+        BatchedMtpSampleParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams,
+        HcNormParams, IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaParams,
+        QsaRemapParams, RequantParams, SampleParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -120,6 +120,11 @@ pub struct Qwen4Kernels<B: Backend> {
     pub moe_gate_up_swiglu_4b: B::Kernel,
     /// Fused 4-bit g64 MoE 8-expert `down_proj + weighted_sum + shared_gate * shared_out`.
     pub moe_down_combine_4b: B::Kernel,
+    /// Optional indirect GPU-pointer paged 4-bit g64 MoE `gate_proj + up_proj + SwiGLU`
+    /// (`clade:RES-236` P0-2 bounded SLRU expert slab cache).
+    pub moe_gate_up_swiglu_4b_paged: Option<B::Kernel>,
+    /// Optional indirect GPU-pointer paged 4-bit g64 MoE `down_proj + combine`.
+    pub moe_down_combine_4b_paged: Option<B::Kernel>,
     /// Expert-grouped MoE prefill 256-bucket counting sort (`S >= 8`).
     pub moe_bucket_sort: B::Kernel,
     /// Expert-grouped MoE prefill fused `gate + up + SwiGLU` (`TM=16` SRAM tiling).
@@ -558,6 +563,8 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             moe_topk8_bucket_sort: lib.kernel("moe_topk8_bucket_sort_native").ok(),
             moe_gate_up_swiglu_4b: lib.kernel("moe_gate_up_swiglu_qmv_4b")?,
             moe_down_combine_4b: lib.kernel("moe_down_combine_qmv_4b")?,
+            moe_gate_up_swiglu_4b_paged: lib.kernel("moe_gate_up_swiglu_qmv_4b_paged").ok(),
+            moe_down_combine_4b_paged: lib.kernel("moe_down_combine_qmv_4b_paged").ok(),
             moe_bucket_sort: lib.kernel("moe_bucket_sort_native")?,
             moe_grouped_gate_up_4b: lib.kernel("moe_grouped_gate_up_swiglu_4b")?,
             moe_grouped_down_4b: lib.kernel("moe_grouped_down_4b")?,
@@ -644,6 +651,92 @@ impl<B: Backend> Qwen4Kernels<B> {
     pub const fn tuning(&self) -> LaunchTuning {
         self.quant.tuning()
     }
+    /// Returns `true` when indirect GPU-pointer paged MoE expert slab kernels are available.
+    #[must_use]
+    pub const fn has_paged_moe(&self) -> bool {
+        self.moe_gate_up_swiglu_4b_paged.is_some() && self.moe_down_combine_4b_paged.is_some()
+    }
+
+    /// Encodes indirect GPU-pointer paged 4-bit g64 MoE `gate + up + SwiGLU` over SLRU slab slots.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if paged MoE kernels are unavailable.
+    pub fn moe_gate_up_swiglu_4b_paged(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        expert_addrs: B::View<'_>,
+        miss_flag: B::View<'_>,
+        inter_out: B::View<'_>,
+        params: MoeParams,
+        layout: ExpertPagedLayout,
+    ) -> Result<()> {
+        let Some(k) = &self.moe_gate_up_swiglu_4b_paged else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_gate_up_swiglu_4b_paged",
+                reason: "paged MoE kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let nr = self.quant.tuning().rows.moe_gate_up as usize;
+        let rows_grid = (params.i as usize).div_ceil(nr);
+        let slots = (params.s as usize) * (params.top_k as usize);
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, expert_addrs)?;
+        batch.set_buffer(3, miss_flag)?;
+        batch.set_buffer(4, inter_out)?;
+        batch.set_bytes(5, &params)?;
+        batch.set_bytes(6, &layout)?;
+        batch.dispatch_threads((32, rows_grid, slots), (32, 4.min(rows_grid.max(1)), 1))
+    }
+
+    /// Encodes indirect GPU-pointer paged 4-bit g64 MoE `down_proj + weighted_sum + shared`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if paged MoE kernels are unavailable.
+    pub fn moe_down_combine_4b_paged(
+        &self,
+        batch: &mut B::Batch,
+        inter: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        expert_addrs: B::View<'_>,
+        miss_flag: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+        layout: ExpertPagedLayout,
+    ) -> Result<()> {
+        let Some(k) = &self.moe_down_combine_4b_paged else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_down_combine_4b_paged",
+                reason: "paged MoE kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let nr = self.quant.tuning().rows.moe_down as usize;
+        let rows_grid = (params.d as usize).div_ceil(nr);
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, inter)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, expert_addrs)?;
+        batch.set_buffer(4, miss_flag)?;
+        batch.set_buffer(5, shared_out)?;
+        batch.set_buffer(6, shared_gate_logit)?;
+        batch.set_buffer(7, out)?;
+        batch.set_bytes(8, &params)?;
+        batch.set_bytes(9, &layout)?;
+        batch.dispatch_threads(
+            (32, rows_grid, params.s as usize),
+            (32, 4.min(rows_grid.max(1)), 1),
+        )
+    }
+
     /// Encodes `y [M, N] = x [M, K] @ dequant(W)^T` for an MLX-packed affine weight, picking the
     /// fastest kernel for `m` (matrix-vector at `m == 1`, small-M tiles, matrix-unit GEMM).
     ///

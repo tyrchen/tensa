@@ -12,6 +12,7 @@
 pub mod cache;
 pub mod config;
 pub mod error;
+pub mod expert_cache;
 pub mod model;
 pub mod mtp;
 pub mod nvme_store;
@@ -23,6 +24,7 @@ pub mod vocab;
 pub use cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace};
 pub use config::{NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig};
 pub use error::{EngineError, Result};
+pub use expert_cache::{EXPERT_SLAB_BYTES, ExpertCacheStats, ExpertSlabCache};
 pub use model::{
     BatchedDecodeWorkspace, BatchedMtpSlotOutcome, BatchedSlotSampling, BatchedTokenInput,
     GenReport, PendingBatchedDecode, Qwen4Model,

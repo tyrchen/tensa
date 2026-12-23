@@ -140,6 +140,7 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
     println!("cargo:rustc-check-cfg=cfg(has_metal41_metallib)");
     println!("cargo:rustc-check-cfg=cfg(has_metal4_metallib)");
     println!("cargo:rustc-check-cfg=cfg(has_metal2_metallib)");
+    println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=TENSA_METAL_NO_41");
 
     let out_dir = PathBuf::from(
