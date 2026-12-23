@@ -542,8 +542,8 @@ impl<B: StrandsDeciderBackend> RlTrainer<B> {
     }
 
     /// Computes exact reference log-probabilities $\log \pi_{\text{ref}}(\cdot \mid x)$ for a
-    /// dataset once using zero-copy [`LoraTrainer::forward_base_reference`] (base weights only,
-    /// zero extra GPU memory).
+    /// dataset once using zero-copy [`LoraTrainer::forward_base_reference_batch`] (base weights
+    /// only, zero extra GPU memory, packed micro-batching for high throughput).
     ///
     /// # Errors
     ///
@@ -552,10 +552,20 @@ impl<B: StrandsDeciderBackend> RlTrainer<B> {
     pub fn precompute_ref_logprobs(&mut self, examples: &[LoraExample]) -> Result<Vec<Vec<f32>>> {
         let (softcap, temp) = self.policy_params();
         let mut out = Vec::with_capacity(examples.len());
-        for ex in examples {
-            let ev = self.trainer.forward_base_reference(ex)?;
-            let (_, lp, _) = policy_log_probs_f64(&ev.raw_logits, softcap, temp)?;
-            out.push(lp.into_iter().map(|v| v as f32).collect());
+        let mut i = 0_usize;
+        while i < examples.len() {
+            let v_opts = examples[i].num_options;
+            let mut end = (i + 1).min(examples.len());
+            while end < examples.len() && end - i < 8 && examples[end].num_options == v_opts {
+                end += 1;
+            }
+            let chunk: Vec<&LoraExample> = examples[i..end].iter().collect();
+            let evs = self.trainer.forward_base_reference_batch(&chunk)?;
+            for ev in evs {
+                let (_, lp, _) = policy_log_probs_f64(&ev.raw_logits, softcap, temp)?;
+                out.push(lp.into_iter().map(|v| v as f32).collect());
+            }
+            i = end;
         }
         Ok(out)
     }
@@ -614,10 +624,11 @@ impl<B: StrandsDeciderBackend> RlTrainer<B> {
 
     /// Runs one complete on-policy GRPO / RLOO mini-batch step:
     ///
-    /// 1. Collects `G` rollouts per prompt under $\pi_{\text{old}}$ (1 forward per prompt;
-    ///    zero-copy base reference if `cached_ref_log_probs` is not provided).
+    /// 1. Collects `G` rollouts per prompt under $\pi_{\text{old}}$ using packed varlen
+    ///    [`LoraTrainer::forward_batch`] (and zero-copy base reference if `cached_ref_log_probs` is
+    ///    not provided).
     /// 2. Runs `ppo_epochs` policy-update passes where ALL `G` rollouts of each prompt fold into
-    ///    **ONE** 35-layer backward pass via [`LoraTrainer::forward_backward_custom`], followed by
+    ///    packed [`LoraTrainer::forward_backward_custom_batch`] updates, followed by
     ///    [`LoraTrainer::optim_step`].
     ///
     /// # Errors
@@ -649,22 +660,76 @@ impl<B: StrandsDeciderBackend> RlTrainer<B> {
             )));
         }
 
-        // Stage 1: Rollout collection under current policy pi_old
+        let (softcap, temp) = self.policy_params();
+        let all_same_vocab = batch.iter().all(|e| e.num_options == batch[0].num_options);
+
+        // Stage 1: Packed rollout collection under current policy pi_old (chunked <= 8 for bounded
+        // scratch VRAM)
+        const RL_MICRO_BATCH: usize = 8;
         let mut groups = Vec::with_capacity(batch.len());
         let mut reward_sum = 0.0_f64;
         let mut reward_count = 0_usize;
-        for (bi, &ex) in batch.iter().enumerate() {
-            let ref_lp = cached_ref_log_probs.map(|r| r[bi]);
-            let grp = self.sample_group(ex, ref_lp, |action| reward_fn(bi, action))?;
-            for &r in &grp.rewards {
-                reward_sum += f64::from(r);
-                reward_count += 1;
+        if all_same_vocab && batch.len() > 1 {
+            let g = self.config.group_size;
+            let mut base_idx = 0_usize;
+            for chunk in batch.chunks(RL_MICRO_BATCH) {
+                let owned_refs = if cached_ref_log_probs.is_none() {
+                    let ref_evs = self.trainer.forward_base_reference_batch(chunk)?;
+                    let mut v = Vec::with_capacity(chunk.len());
+                    for ev in ref_evs {
+                        let (_, lp, _) = policy_log_probs_f64(&ev.raw_logits, softcap, temp)?;
+                        v.push(lp.into_iter().map(|x| x as f32).collect::<Vec<f32>>());
+                    }
+                    v
+                } else {
+                    Vec::new()
+                };
+                let evs = self.trainer.forward_batch(chunk)?;
+                for (ci, ev) in evs.into_iter().enumerate() {
+                    let bi = base_idx + ci;
+                    let (probs, log_probs, _) =
+                        policy_log_probs_f64(&ev.raw_logits, softcap, temp)?;
+                    let mut actions = Vec::with_capacity(g);
+                    let mut old_log_probs = Vec::with_capacity(g);
+                    let mut rewards = Vec::with_capacity(g);
+                    for _ in 0..g {
+                        let a = self.rng.sample_categorical(&probs);
+                        let r = reward_fn(bi, a);
+                        actions.push(a);
+                        old_log_probs.push(log_probs[a] as f32);
+                        rewards.push(r);
+                        reward_sum += f64::from(r);
+                        reward_count += 1;
+                    }
+                    let advantages = compute_advantages(&rewards, self.config.advantage_mode);
+                    let ref_log_probs = if let Some(refs) = cached_ref_log_probs {
+                        refs[bi].to_vec()
+                    } else {
+                        owned_refs[ci].clone()
+                    };
+                    groups.push(RolloutGroup {
+                        actions,
+                        old_log_probs,
+                        rewards,
+                        advantages,
+                        ref_log_probs,
+                    });
+                }
+                base_idx += chunk.len();
             }
-            groups.push(grp);
+        } else {
+            for (bi, &ex) in batch.iter().enumerate() {
+                let ref_lp = cached_ref_log_probs.map(|r| r[bi]);
+                let grp = self.sample_group(ex, ref_lp, |action| reward_fn(bi, action))?;
+                for &r in &grp.rewards {
+                    reward_sum += f64::from(r);
+                    reward_count += 1;
+                }
+                groups.push(grp);
+            }
         }
 
-        // Stage 2: ppo_epochs of single-backward shared-prompt GRPO/RLOO updates
-        let (softcap, temp) = self.policy_params();
+        // Stage 2: ppo_epochs of packed single-backward shared-prompt GRPO/RLOO updates
         let inv_batch = 1.0 / (batch.len() as f32);
         let clip_lo = self.config.clip_eps_low;
         let clip_hi = self.config.clip_eps_high;
@@ -690,31 +755,67 @@ impl<B: StrandsDeciderBackend> RlTrainer<B> {
             last_kl_sum = 0.0;
             last_ent_sum = 0.0;
 
-            for (&ex, grp) in batch.iter().zip(&groups) {
-                let (out, _) = self.trainer.forward_backward_custom(ex, |raw_logits| {
-                    let g_out = grpo_loss_and_grad(
-                        raw_logits,
-                        &grp.ref_log_probs,
-                        &grp.actions,
-                        &grp.old_log_probs,
-                        &grp.advantages,
-                        softcap,
-                        temp,
-                        clip_lo,
-                        clip_hi,
-                        kl_coef,
-                        ent_coef,
-                        inv_batch,
-                    )?;
-                    let d = g_out.d_logits_raw.clone();
-                    Ok((g_out, d))
-                })?;
-                last_loss_sum += out.total_loss;
-                last_kl_sum += out.kl;
-                last_ent_sum += out.entropy;
-                clip_sum += out.clip_fraction;
-                ratio_sum += out.mean_ratio;
-                total_evals += 1;
+            if all_same_vocab && batch.len() > 1 {
+                let mut base_idx = 0_usize;
+                for chunk in batch.chunks(RL_MICRO_BATCH) {
+                    let (outs, _) =
+                        self.trainer
+                            .forward_backward_custom_batch(chunk, |ci, raw_logits| {
+                                let grp = &groups[base_idx + ci];
+                                let g_out = grpo_loss_and_grad(
+                                    raw_logits,
+                                    &grp.ref_log_probs,
+                                    &grp.actions,
+                                    &grp.old_log_probs,
+                                    &grp.advantages,
+                                    softcap,
+                                    temp,
+                                    clip_lo,
+                                    clip_hi,
+                                    kl_coef,
+                                    ent_coef,
+                                    inv_batch,
+                                )?;
+                                let d = g_out.d_logits_raw.clone();
+                                Ok((g_out, d))
+                            })?;
+                    for out in outs {
+                        last_loss_sum += out.total_loss;
+                        last_kl_sum += out.kl;
+                        last_ent_sum += out.entropy;
+                        clip_sum += out.clip_fraction;
+                        ratio_sum += out.mean_ratio;
+                        total_evals += 1;
+                    }
+                    base_idx += chunk.len();
+                }
+            } else {
+                for (&ex, grp) in batch.iter().zip(&groups) {
+                    let (out, _) = self.trainer.forward_backward_custom(ex, |raw_logits| {
+                        let g_out = grpo_loss_and_grad(
+                            raw_logits,
+                            &grp.ref_log_probs,
+                            &grp.actions,
+                            &grp.old_log_probs,
+                            &grp.advantages,
+                            softcap,
+                            temp,
+                            clip_lo,
+                            clip_hi,
+                            kl_coef,
+                            ent_coef,
+                            inv_batch,
+                        )?;
+                        let d = g_out.d_logits_raw.clone();
+                        Ok((g_out, d))
+                    })?;
+                    last_loss_sum += out.total_loss;
+                    last_kl_sum += out.kl;
+                    last_ent_sum += out.entropy;
+                    clip_sum += out.clip_fraction;
+                    ratio_sum += out.mean_ratio;
+                    total_evals += 1;
+                }
             }
             last_optim = self.trainer.optim_step(lr)?;
         }
@@ -735,7 +836,7 @@ impl<B: StrandsDeciderBackend> RlTrainer<B> {
     /// for all `V` options can be evaluated directly via `rewards_for_example(batch_idx,
     /// num_options)`.
     ///
-    /// Performs **ONLY ONE** forward + backward pass per prompt (no rollout pass needed at all!).
+    /// Performs **ONLY ONE** packed forward + backward pass for the mini-batch!
     ///
     /// # Errors
     ///
@@ -770,15 +871,28 @@ impl<B: StrandsDeciderBackend> RlTrainer<B> {
         let inv_batch = 1.0 / (batch.len() as f32);
         let kl_coef = self.config.kl_coef;
         let ent_coef = self.config.entropy_coef;
+        let all_same_vocab = batch.iter().all(|e| e.num_options == batch[0].num_options);
 
+        const RL_MICRO_BATCH: usize = 8;
         // Precompute any missing reference log-probs using zero-copy base forward
         let mut owned_refs: Vec<Vec<f32>> = Vec::new();
         if cached_ref_log_probs.is_none() {
             owned_refs.reserve(batch.len());
-            for &ex in batch {
-                let ev_ref = self.trainer.forward_base_reference(ex)?;
-                let (_, lp_ref, _) = policy_log_probs_f64(&ev_ref.raw_logits, softcap, temp)?;
-                owned_refs.push(lp_ref.into_iter().map(|v| v as f32).collect());
+            if all_same_vocab && batch.len() > 1 {
+                for chunk in batch.chunks(RL_MICRO_BATCH) {
+                    let ref_evs = self.trainer.forward_base_reference_batch(chunk)?;
+                    for ev_ref in ref_evs {
+                        let (_, lp_ref, _) =
+                            policy_log_probs_f64(&ev_ref.raw_logits, softcap, temp)?;
+                        owned_refs.push(lp_ref.into_iter().map(|v| v as f32).collect());
+                    }
+                }
+            } else {
+                for &ex in batch {
+                    let ev_ref = self.trainer.forward_base_reference(ex)?;
+                    let (_, lp_ref, _) = policy_log_probs_f64(&ev_ref.raw_logits, softcap, temp)?;
+                    owned_refs.push(lp_ref.into_iter().map(|v| v as f32).collect());
+                }
             }
         }
 
@@ -788,30 +902,69 @@ impl<B: StrandsDeciderBackend> RlTrainer<B> {
         let mut kl_sum = 0.0_f64;
         let mut ent_sum = 0.0_f64;
 
-        for (bi, &ex) in batch.iter().enumerate() {
-            let ref_lp: &[f32] = match cached_ref_log_probs {
-                Some(refs) => refs[bi],
-                None => &owned_refs[bi],
-            };
-            let opt_rewards = rewards_for_example(bi, ex.num_options);
-            let (out, _) = self.trainer.forward_backward_custom(ex, |raw_logits| {
-                let g_out = exact_expected_reward_loss_and_grad(
-                    raw_logits,
-                    ref_lp,
-                    &opt_rewards,
-                    softcap,
-                    temp,
-                    kl_coef,
-                    ent_coef,
-                    inv_batch,
-                )?;
-                let d = g_out.d_logits_raw.clone();
-                Ok((g_out, d))
-            })?;
-            reward_sum += -out.pg_loss;
-            loss_sum += out.total_loss;
-            kl_sum += out.kl;
-            ent_sum += out.entropy;
+        if all_same_vocab && batch.len() > 1 {
+            let all_rewards: Vec<Vec<f32>> = batch
+                .iter()
+                .enumerate()
+                .map(|(bi, ex)| rewards_for_example(bi, ex.num_options))
+                .collect();
+            let mut base_idx = 0_usize;
+            for chunk in batch.chunks(RL_MICRO_BATCH) {
+                let (outs, _) =
+                    self.trainer
+                        .forward_backward_custom_batch(chunk, |ci, raw_logits| {
+                            let bi = base_idx + ci;
+                            let ref_lp: &[f32] = match cached_ref_log_probs {
+                                Some(refs) => refs[bi],
+                                None => &owned_refs[bi],
+                            };
+                            let g_out = exact_expected_reward_loss_and_grad(
+                                raw_logits,
+                                ref_lp,
+                                &all_rewards[bi],
+                                softcap,
+                                temp,
+                                kl_coef,
+                                ent_coef,
+                                inv_batch,
+                            )?;
+                            let d = g_out.d_logits_raw.clone();
+                            Ok((g_out, d))
+                        })?;
+                for out in outs {
+                    reward_sum += -out.pg_loss;
+                    loss_sum += out.total_loss;
+                    kl_sum += out.kl;
+                    ent_sum += out.entropy;
+                }
+                base_idx += chunk.len();
+            }
+        } else {
+            for (bi, &ex) in batch.iter().enumerate() {
+                let ref_lp: &[f32] = match cached_ref_log_probs {
+                    Some(refs) => refs[bi],
+                    None => &owned_refs[bi],
+                };
+                let opt_rewards = rewards_for_example(bi, ex.num_options);
+                let (out, _) = self.trainer.forward_backward_custom(ex, |raw_logits| {
+                    let g_out = exact_expected_reward_loss_and_grad(
+                        raw_logits,
+                        ref_lp,
+                        &opt_rewards,
+                        softcap,
+                        temp,
+                        kl_coef,
+                        ent_coef,
+                        inv_batch,
+                    )?;
+                    let d = g_out.d_logits_raw.clone();
+                    Ok((g_out, d))
+                })?;
+                reward_sum += -out.pg_loss;
+                loss_sum += out.total_loss;
+                kl_sum += out.kl;
+                ent_sum += out.entropy;
+            }
         }
         let optim = self.trainer.optim_step(lr)?;
         let b_f64 = batch.len() as f64;

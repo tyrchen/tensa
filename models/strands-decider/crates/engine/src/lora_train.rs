@@ -447,30 +447,45 @@ struct SharedLayerCache<B: Backend> {
     p_proj: Option<B::Buffer>,
 }
 
+/// One sequence's slice inside a packed varlen micro-batch (`M_total = sum(seq_len)`).
+#[derive(Debug, Clone, Copy)]
+struct PackedSeq {
+    row_offset: usize,
+    seq_len: usize,
+    state_len: usize,
+}
+
 impl<B: Backend> SharedLayerCache<B> {
-    fn allocate(dev: &B, d: usize, q_dim: usize, inter: usize, ple_dim: usize) -> Result<Self> {
+    fn allocate(
+        dev: &B,
+        cap_batch: usize,
+        d: usize,
+        q_dim: usize,
+        inter: usize,
+        ple_dim: usize,
+    ) -> Result<Self> {
         let (pg_raw, pg_act, p_proj) = if ple_dim > 0 {
             (
-                Some(dev.alloc_buffer(ple_dim * 2, Placement::Device)?),
-                Some(dev.alloc_buffer(ple_dim * 2, Placement::Device)?),
-                Some(dev.alloc_buffer(d * 2, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_batch * ple_dim * 2, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_batch * ple_dim * 2, Placement::Device)?),
+                Some(dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?),
             )
         } else {
             (None, None, None)
         };
         Ok(Self {
-            h_in: dev.alloc_buffer(d * 2, Placement::Device)?,
-            n1: dev.alloc_buffer(d * 2, Placement::Device)?,
-            q_raw: dev.alloc_buffer(q_dim * 2, Placement::Device)?,
-            q: dev.alloc_buffer(q_dim * 2, Placement::Device)?,
-            attn_out: dev.alloc_buffer(q_dim * 2, Placement::Device)?,
-            o_raw: dev.alloc_buffer(d * 2, Placement::Device)?,
-            h1: dev.alloc_buffer(d * 2, Placement::Device)?,
-            n2: dev.alloc_buffer(d * 2, Placement::Device)?,
-            gate_up: dev.alloc_buffer(inter * 2 * 2, Placement::Device)?,
-            ff_mid: dev.alloc_buffer(inter * 2, Placement::Device)?,
-            down_raw: dev.alloc_buffer(d * 2, Placement::Device)?,
-            h2: dev.alloc_buffer(d * 2, Placement::Device)?,
+            h_in: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            n1: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            q_raw: dev.alloc_buffer(cap_batch * q_dim * 2, Placement::Device)?,
+            q: dev.alloc_buffer(cap_batch * q_dim * 2, Placement::Device)?,
+            attn_out: dev.alloc_buffer(cap_batch * q_dim * 2, Placement::Device)?,
+            o_raw: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            h1: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            n2: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            gate_up: dev.alloc_buffer(cap_batch * inter * 2 * 2, Placement::Device)?,
+            ff_mid: dev.alloc_buffer(cap_batch * inter * 2, Placement::Device)?,
+            down_raw: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            h2: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
             pg_raw,
             pg_act,
             p_proj,
@@ -593,6 +608,7 @@ impl<B: Backend> NsActs<B> {
 /// Static, monotonically-grown GPU activation & gradient workspace for [`LoraTrainer`].
 struct LoraTrainScratch<B: Backend> {
     cap_seq: usize,
+    cap_batch: usize,
     // Checkpointed inputs for non-shared layers `0..first_shared` + output entering slice
     layer_inputs: Vec<B::Buffer>,
     post_ns_hidden: B::Buffer,
@@ -612,7 +628,7 @@ struct LoraTrainScratch<B: Backend> {
     ns_caches: Vec<NsActs<B>>,
     ns_cache_cap_seq: usize,
     tmp_d: B::Buffer,
-    // Full activation cache for shared layers `first_shared..num_layers` (M = 1)
+    // Full activation cache for shared layers `first_shared..num_layers` (`M = batch_size`)
     shared_caches: Vec<SharedLayerCache<B>>,
     pre_final_hidden: B::Buffer,
     final_hidden: B::Buffer,
@@ -659,6 +675,7 @@ impl<B: Backend> LoraTrainScratch<B> {
         tc: &Gemma4DeciderTextConfig,
         rank: usize,
         cap_seq: usize,
+        cap_batch: usize,
     ) -> Result<Self> {
         let d = tc.hidden_size;
         let num_layers = tc.num_hidden_layers;
@@ -681,8 +698,10 @@ impl<B: Backend> LoraTrainScratch<B> {
             .map(|i| tc.layer_intermediate_size(i))
             .max()
             .unwrap_or(tc.intermediate_size);
-        let mlp_elems = (cap_seq * max_inter_ns).max(max_inter_sh);
-        let sub_elems = (cap_seq * max_q_dim.max(max_inter_ns)).max(max_q_dim.max(max_inter_sh));
+        let eff_rows = cap_seq.max(cap_batch);
+        let mlp_elems = (cap_seq * max_inter_ns).max(cap_batch * max_inter_sh);
+        let sub_elems =
+            (cap_seq * max_q_dim.max(max_inter_ns)).max(cap_batch * max_q_dim.max(max_inter_sh));
 
         let mut layer_inputs = Vec::with_capacity(first_shared);
         for _ in 0..first_shared {
@@ -694,7 +713,9 @@ impl<B: Backend> LoraTrainScratch<B> {
             let (hd, _, _) = tc.layer_attn_dims(l);
             let q_dim = n_heads * hd;
             let inter = tc.layer_intermediate_size(l);
-            shared_caches.push(SharedLayerCache::allocate(dev, d, q_dim, inter, ple_dim)?);
+            shared_caches.push(SharedLayerCache::allocate(
+                dev, cap_batch, d, q_dim, inter, ple_dim,
+            )?);
         }
 
         let (ple_tok, ple_ctx, ple_layer_major, ple_sliced, d_pg_act, d_pg_raw) = if ple_dim > 0 {
@@ -703,9 +724,9 @@ impl<B: Backend> LoraTrainScratch<B> {
                 Some(dev.alloc_buffer(ple_total * 2, Placement::Device)?),
                 Some(dev.alloc_buffer(ple_total * 2, Placement::Device)?),
                 Some(dev.alloc_buffer(ple_total * 2, Placement::Device)?),
-                Some(dev.alloc_buffer(num_layers * ple_dim * 2, Placement::Device)?),
-                Some(dev.alloc_buffer(cap_seq * ple_dim * 2, Placement::Device)?),
-                Some(dev.alloc_buffer(cap_seq * ple_dim * 2, Placement::Device)?),
+                Some(dev.alloc_buffer(num_layers * cap_batch * ple_dim * 2, Placement::Device)?),
+                Some(dev.alloc_buffer(eff_rows * ple_dim * 2, Placement::Device)?),
+                Some(dev.alloc_buffer(eff_rows * ple_dim * 2, Placement::Device)?),
             )
         } else {
             (None, None, None, None, None, None)
@@ -726,6 +747,7 @@ impl<B: Backend> LoraTrainScratch<B> {
 
         Ok(Self {
             cap_seq,
+            cap_batch,
             layer_inputs,
             post_ns_hidden: dev.alloc_buffer(cap_seq * d * 2, Placement::Device)?,
             shared_sl_k: dev.alloc_buffer(sl_kv_elems * 2, Placement::Device)?,
@@ -739,41 +761,41 @@ impl<B: Backend> LoraTrainScratch<B> {
             ns_scratch,
             ns_caches: Vec::new(),
             ns_cache_cap_seq: 0,
-            tmp_d: dev.alloc_buffer(cap_seq * d * 2, Placement::Device)?,
+            tmp_d: dev.alloc_buffer(eff_rows * d * 2, Placement::Device)?,
             shared_caches,
-            pre_final_hidden: dev.alloc_buffer(d * 2, Placement::Device)?,
-            final_hidden: dev.alloc_buffer(d * 2, Placement::Device)?,
-            logits_raw: dev.alloc_buffer(MAX_CODES * 2, Placement::Device)?,
+            pre_final_hidden: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            final_hidden: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            logits_raw: dev.alloc_buffer(cap_batch * MAX_CODES * 2, Placement::Device)?,
             dh_full: dev.alloc_buffer(cap_seq * d * 2, Placement::Device)?,
-            dh_sliced: dev.alloc_buffer(d * 2, Placement::Device)?,
-            d_logits_raw: dev.alloc_buffer(MAX_CODES * 2, Placement::Device)?,
-            d_final_hidden: dev.alloc_buffer(d * 2, Placement::Device)?,
-            d_tmp_d: dev.alloc_buffer(cap_seq * d * 2, Placement::Device)?,
-            d_n: dev.alloc_buffer(cap_seq * d * 2, Placement::Device)?,
-            d_attn_out: dev.alloc_buffer(cap_seq * max_q_dim * 2, Placement::Device)?,
-            d_q: dev.alloc_buffer(cap_seq * max_q_dim * 2, Placement::Device)?,
-            d_q_normed: dev.alloc_buffer(max_q_dim * 2, Placement::Device)?,
-            d_q_raw: dev.alloc_buffer(max_q_dim * 2, Placement::Device)?,
+            dh_sliced: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            d_logits_raw: dev.alloc_buffer(cap_batch * MAX_CODES * 2, Placement::Device)?,
+            d_final_hidden: dev.alloc_buffer(cap_batch * d * 2, Placement::Device)?,
+            d_tmp_d: dev.alloc_buffer(eff_rows * d * 2, Placement::Device)?,
+            d_n: dev.alloc_buffer(eff_rows * d * 2, Placement::Device)?,
+            d_attn_out: dev.alloc_buffer(eff_rows * max_q_dim * 2, Placement::Device)?,
+            d_q: dev.alloc_buffer(eff_rows * max_q_dim * 2, Placement::Device)?,
+            d_q_normed: dev.alloc_buffer(cap_batch * max_q_dim * 2, Placement::Device)?,
+            d_q_raw: dev.alloc_buffer(cap_batch * max_q_dim * 2, Placement::Device)?,
             d_qkv: dev.alloc_buffer(cap_seq * max_qkv_dim * 2, Placement::Device)?,
             sub_buf: dev.alloc_buffer(sub_elems * 2, Placement::Device)?,
-            lora_u: dev.alloc_buffer((cap_seq * rank).max(16) * 2, Placement::Device)?,
-            lora_du: dev.alloc_buffer((cap_seq * rank).max(16) * 2, Placement::Device)?,
+            lora_u: dev.alloc_buffer((eff_rows * rank).max(16) * 2, Placement::Device)?,
+            lora_du: dev.alloc_buffer((eff_rows * rank).max(16) * 2, Placement::Device)?,
             d_gate_up: dev.alloc_buffer(mlp_elems * 2 * 2, Placement::Device)?,
             d_ff_mid: dev.alloc_buffer(mlp_elems * 2, Placement::Device)?,
             d_pg_act,
             d_pg_raw,
-            lse_f32: dev.alloc_buffer((cap_seq * n_heads).max(16) * 4, Placement::Device)?,
-            delta_f32: dev.alloc_buffer((cap_seq * n_heads).max(16) * 4, Placement::Device)?,
+            lse_f32: dev.alloc_buffer((eff_rows * n_heads).max(16) * 4, Placement::Device)?,
+            delta_f32: dev.alloc_buffer((eff_rows * n_heads).max(16) * 4, Placement::Device)?,
             dk_tmp_f32: dev.alloc_buffer((cap_seq * max_kv_dim).max(16) * 4, Placement::Device)?,
             dv_tmp_f32: dev.alloc_buffer((cap_seq * max_kv_dim).max(16) * 4, Placement::Device)?,
             dk_shared_sl_f32: dev.alloc_buffer(sl_kv_elems * 4, Placement::Device)?,
             dv_shared_sl_f32: dev.alloc_buffer(sl_kv_elems * 4, Placement::Device)?,
             dk_shared_fl_f32: dev.alloc_buffer(fl_kv_elems * 4, Placement::Device)?,
             dv_shared_fl_f32: dev.alloc_buffer(fl_kv_elems * 4, Placement::Device)?,
-            loss_host: dev.alloc_buffer(16, Placement::Host)?,
-            logprob_host: dev.alloc_buffer(16, Placement::Host)?,
-            entropy_host: dev.alloc_buffer(16, Placement::Host)?,
-            logits_host: dev.alloc_buffer(MAX_CODES * 2, Placement::Host)?,
+            loss_host: dev.alloc_buffer((cap_batch * 4).max(16), Placement::Host)?,
+            logprob_host: dev.alloc_buffer((cap_batch * 4).max(16), Placement::Host)?,
+            entropy_host: dev.alloc_buffer((cap_batch * 4).max(16), Placement::Host)?,
+            logits_host: dev.alloc_buffer(cap_batch * MAX_CODES * 2, Placement::Host)?,
             grad_norm_host: dev.alloc_buffer(
                 (num_layers * 14 * GRAD_NORM_BLOCKS_PER_TENSOR).max(64) * 4,
                 Placement::Host,
@@ -787,12 +809,14 @@ impl<B: Backend> LoraTrainScratch<B> {
         tc: &Gemma4DeciderTextConfig,
         rank: usize,
         need_seq: usize,
+        need_batch: usize,
     ) -> Result<()> {
-        if need_seq <= self.cap_seq {
+        if need_seq <= self.cap_seq && need_batch <= self.cap_batch {
             return Ok(());
         }
-        let next = need_seq.next_power_of_two().max(512);
-        *self = Self::allocate(dev, tc, rank, next)?;
+        let next_seq = need_seq.max(self.cap_seq).next_power_of_two().max(512);
+        let next_batch = need_batch.max(self.cap_batch).next_power_of_two().max(16);
+        *self = Self::allocate(dev, tc, rank, next_seq, next_batch)?;
         Ok(())
     }
 
@@ -1124,7 +1148,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
 
         let readout_weight_gpu = dev.device_buffer_from_slice(&model.readout_weight)?;
         let rope = RopeCache::build(dev, tc, 2048)?;
-        let scratch = LoraTrainScratch::allocate(dev, tc, rank, 512)?;
+        let scratch = LoraTrainScratch::allocate(dev, tc, rank, 512, 16)?;
 
         Ok(Self {
             model,
@@ -1165,7 +1189,20 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
     ///
     /// Propagates validation or GPU execution errors.
     pub fn forward_example(&mut self, ex: &LoraExample) -> Result<LoraEvalOutput> {
-        self.forward_example_inner(ex, true)
+        let mut out = self.forward_batch_inner(&[ex], true)?;
+        out.pop().ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("empty forward_batch output".to_owned())
+        })
+    }
+
+    /// Evaluates a packed micro-batch of `B >= 1` examples in ONE GPU command batch with active
+    /// LoRA weights (`clade:RES-233`, P0).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or GPU execution errors.
+    pub fn forward_batch(&mut self, examples: &[&LoraExample]) -> Result<Vec<LoraEvalOutput>> {
+        self.forward_batch_inner(examples, true)
     }
 
     /// Evaluates one example using ONLY the frozen base weights (`apply_lora = false`) — zero-copy
@@ -1176,32 +1213,44 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
     ///
     /// Propagates validation or GPU execution errors.
     pub fn forward_base_reference(&mut self, ex: &LoraExample) -> Result<LoraEvalOutput> {
-        self.forward_example_inner(ex, false)
+        let mut out = self.forward_batch_inner(&[ex], false)?;
+        out.pop().ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("empty forward_batch output".to_owned())
+        })
+    }
+
+    /// Evaluates a packed micro-batch of `B >= 1` examples using ONLY frozen base weights
+    /// (`apply_lora = false`, zero extra VRAM) in ONE GPU command batch.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or GPU execution errors.
+    pub fn forward_base_reference_batch(
+        &mut self,
+        examples: &[&LoraExample],
+    ) -> Result<Vec<LoraEvalOutput>> {
+        self.forward_batch_inner(examples, false)
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn forward_example_inner(
+    fn forward_batch_inner(
         &mut self,
-        ex: &LoraExample,
+        examples: &[&LoraExample],
         apply_lora: bool,
-    ) -> Result<LoraEvalOutput> {
-        validate_example(ex)?;
-        let total_s = ex.seq_len();
+    ) -> Result<Vec<LoraEvalOutput>> {
+        let (seqs, total_s, max_seq, v_opts, all_ids, pos_all, last_rows, last_pos) =
+            pack_examples(examples)?;
+        let batch_size = examples.len();
         let dev = self.model.dev.as_ref();
         let tc = &self.model.config.text;
-        self.rope.ensure_capacity(dev, tc, total_s)?;
+        self.rope.ensure_capacity(dev, tc, max_seq)?;
         self.scratch
-            .ensure_capacity(dev, tc, self.config.rank, total_s)?;
-
-        let mut all_ids = Vec::with_capacity(total_s);
-        all_ids.extend_from_slice(&ex.state_ids);
-        all_ids.extend_from_slice(&ex.question_ids);
-        let pos_all: Vec<u32> = (0..total_s as u32).collect();
-        let last_pos = [(total_s - 1) as u32];
+            .ensure_capacity(dev, tc, self.config.rank, total_s, batch_size)?;
 
         let ids_buf = dev.device_buffer_from_slice(&all_ids)?;
         let pos_buf = dev.device_buffer_from_slice(&pos_all)?;
-        let last_row_buf = dev.device_buffer_from_slice(&last_pos)?;
+        let last_row_buf = dev.device_buffer_from_slice(&last_rows)?;
+        let last_pos_buf = dev.device_buffer_from_slice(&last_pos)?;
 
         let mut batch = dev.begin_batch()?;
         self.encode_forward_pass(
@@ -1209,49 +1258,52 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             ids_buf.view(),
             pos_buf.view(),
             last_row_buf.view(),
+            last_pos_buf.view(),
+            &seqs,
             total_s,
-            ex.state_ids.len(),
-            ex.num_options,
+            v_opts,
             false,
             apply_lora,
         )?;
-        // Copy raw logits [1, V] into host-visible buffer
+        // Copy raw logits [B, V] into host-visible buffer
         self.model.kernels.scatter_rows(
             &mut batch,
             self.scratch.logits_raw.view(),
             self.scratch.logits_host.view(),
-            1,
-            ex.num_options as u32,
+            batch_size as u32,
+            v_opts as u32,
             0,
         )?;
         batch.commit_and_wait()?;
 
-        let raw_bytes = &self.scratch.logits_host.as_bytes()?[..ex.num_options * 2];
-        let raw_logits: Vec<f32> = raw_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b).to_f32())
-            .collect();
-        let probs = code_probabilities(
-            &raw_logits,
-            self.model.config.decision.final_logit_softcapping,
-            self.model.config.decision.temperature,
-        );
-        let predicted = probs
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map_or(0, |(idx, _)| idx);
-        let nll = -probs[ex.target].max(1e-30).ln();
-
-        Ok(LoraEvalOutput {
-            probs,
-            raw_logits,
-            nll,
-            predicted,
-            correct: predicted == ex.target,
-        })
+        let raw_bytes = &self.scratch.logits_host.as_bytes()?[..batch_size * v_opts * 2];
+        let mut results = Vec::with_capacity(batch_size);
+        let softcap = self.model.config.decision.final_logit_softcapping;
+        let temp = self.model.config.decision.temperature;
+        for (bi, &ex) in examples.iter().enumerate() {
+            let row_bytes = &raw_bytes[bi * v_opts * 2..(bi + 1) * v_opts * 2];
+            let raw_logits: Vec<f32> = row_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16::from_le_bytes(b).to_f32())
+                .collect();
+            let probs = code_probabilities(&raw_logits, softcap, temp);
+            let predicted = probs
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| a.total_cmp(b))
+                .map_or(0, |(idx, _)| idx);
+            let nll = -probs[ex.target].max(1e-30).ln();
+            results.push(LoraEvalOutput {
+                probs,
+                raw_logits,
+                nll,
+                predicted,
+                correct: predicted == ex.target,
+            });
+        }
+        Ok(results)
     }
 
     /// Runs a forward pass with active LoRA weights, invokes `loss_and_grad(&raw_logits)` to
@@ -1265,7 +1317,6 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
     /// # Errors
     ///
     /// Propagates validation, user callback, or GPU execution errors.
-    #[allow(clippy::cast_possible_truncation)]
     pub fn forward_backward_custom<T, F>(
         &mut self,
         ex: &LoraExample,
@@ -1274,14 +1325,47 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
     where
         F: FnOnce(&[f32]) -> Result<(T, Vec<f32>)>,
     {
-        validate_example(ex)?;
-        let total_s = ex.seq_len();
-        let s_state = ex.state_ids.len();
+        let mut opt_f = Some(loss_and_grad);
+        let (mut outs, mut logits) = self.forward_backward_custom_batch(&[ex], |_, row| {
+            let f = opt_f.take().ok_or_else(|| {
+                StrandsDeciderError::InvalidRequest("callback already invoked".to_owned())
+            })?;
+            f(row)
+        })?;
+        let out = outs.pop().ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("empty custom batch output".to_owned())
+        })?;
+        let raw = logits.pop().ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("empty custom batch logits".to_owned())
+        })?;
+        Ok((out, raw))
+    }
+
+    /// Runs a packed varlen micro-batch forward + custom per-example FP64 loss/grad callback +
+    /// single-batch 35-layer backward across all `B >= 1` examples (`clade:RES-233`, P0).
+    ///
+    /// Amortizes ALL 35 layers of weight reads across `B` examples (in particular turning the
+    /// 20 KV-shared layers from `M = 1` GEMV into `M = B` batched GEMM!).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, user callback, or GPU execution errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn forward_backward_custom_batch<T, F>(
+        &mut self,
+        examples: &[&LoraExample],
+        mut loss_and_grad: F,
+    ) -> Result<(Vec<T>, Vec<Vec<f32>>)>
+    where
+        F: FnMut(usize, &[f32]) -> Result<(T, Vec<f32>)>,
+    {
+        let (seqs, total_s, max_seq, v_opts, all_ids, pos_all, last_rows, last_pos) =
+            pack_examples(examples)?;
+        let batch_size = examples.len();
         let dev = self.model.dev.as_ref();
         let tc = &self.model.config.text;
         let first_shared = tc.first_kv_shared_layer();
         let num_layers = tc.num_hidden_layers;
-        let v_opts = ex.num_options;
 
         let min_lora_layer = self
             .layers
@@ -1291,25 +1375,20 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         let need_kv_grads = min_lora_layer < first_shared;
         let use_ns_cache = need_kv_grads && total_s <= self.config.checkpoint_threshold_seq;
 
-        self.rope.ensure_capacity(dev, tc, total_s)?;
+        self.rope.ensure_capacity(dev, tc, max_seq)?;
         self.scratch
-            .ensure_capacity(dev, tc, self.config.rank, total_s)?;
+            .ensure_capacity(dev, tc, self.config.rank, total_s, batch_size)?;
         if use_ns_cache {
             self.scratch
                 .ensure_ns_cache(dev, tc, total_s, self.config.checkpoint_threshold_seq)?;
         }
 
-        let mut all_ids = Vec::with_capacity(total_s);
-        all_ids.extend_from_slice(&ex.state_ids);
-        all_ids.extend_from_slice(&ex.question_ids);
-        let pos_all: Vec<u32> = (0..total_s as u32).collect();
-        let last_pos = [(total_s - 1) as u32];
-
         let ids_buf = dev.device_buffer_from_slice(&all_ids)?;
         let pos_buf = dev.device_buffer_from_slice(&pos_all)?;
-        let last_row_buf = dev.device_buffer_from_slice(&last_pos)?;
+        let last_row_buf = dev.device_buffer_from_slice(&last_rows)?;
+        let last_pos_buf = dev.device_buffer_from_slice(&last_pos)?;
 
-        // Phase A: Forward pass (caching activations for backward) + read back tiny `[V]` logits
+        // Phase A: Packed forward pass + read back tiny `[B, V]` logits
         {
             let mut batch = dev.begin_batch()?;
             self.encode_forward_pass(
@@ -1317,8 +1396,9 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 ids_buf.view(),
                 pos_buf.view(),
                 last_row_buf.view(),
+                last_pos_buf.view(),
+                &seqs,
                 total_s,
-                s_state,
                 v_opts,
                 use_ns_cache,
                 true,
@@ -1327,42 +1407,51 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 &mut batch,
                 self.scratch.logits_raw.view(),
                 self.scratch.logits_host.view(),
-                1,
+                batch_size as u32,
                 v_opts as u32,
                 0,
             )?;
             batch.commit_and_wait()?;
         }
 
-        let raw_bytes = &self.scratch.logits_host.as_bytes()?[..v_opts * 2];
-        let raw_logits: Vec<f32> = raw_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b).to_f32())
-            .collect();
+        let raw_bytes = &self.scratch.logits_host.as_bytes()?[..batch_size * v_opts * 2];
+        let mut custom_outs = Vec::with_capacity(batch_size);
+        let mut all_raw_logits = Vec::with_capacity(batch_size);
+        let mut d_logits_bf16 = Vec::with_capacity(batch_size * v_opts);
 
-        // Phase B: Custom FP64 loss & analytical logit gradient on CPU (< 2 us for V <= 255)
-        let (custom_out, d_logits_f32) = loss_and_grad(&raw_logits)?;
-        if d_logits_f32.len() != v_opts {
-            return Err(StrandsDeciderError::InvalidRequest(format!(
-                "custom d_logits len ({}) != num_options ({v_opts})",
-                d_logits_f32.len()
-            )));
+        // Phase B: Custom FP64 loss & analytical logit gradient per example on CPU
+        for bi in 0..batch_size {
+            let row_bytes = &raw_bytes[bi * v_opts * 2..(bi + 1) * v_opts * 2];
+            let raw_logits: Vec<f32> = row_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16::from_le_bytes(b).to_f32())
+                .collect();
+            let (out_i, d_i) = loss_and_grad(bi, &raw_logits)?;
+            if d_i.len() != v_opts {
+                return Err(StrandsDeciderError::InvalidRequest(format!(
+                    "custom d_logits[{bi}] len ({}) != num_options ({v_opts})",
+                    d_i.len()
+                )));
+            }
+            d_logits_bf16.extend(d_i.iter().map(|&v| bf16::from_f32(v)));
+            custom_outs.push(out_i);
+            all_raw_logits.push(raw_logits);
         }
-        let d_logits_bf16: Vec<bf16> = d_logits_f32.iter().map(|&v| bf16::from_f32(v)).collect();
         let d_logits_buf = dev.device_buffer_from_slice(&d_logits_bf16)?;
 
-        // Phase C: Single-batch 35-layer backward directly from `d_logits_buf`
+        // Phase C: Single-batch 35-layer backward directly from `d_logits_buf[B, V]`
         {
             let mut batch = dev.begin_batch()?;
             self.encode_backward_from_d_logits(
                 &mut batch,
                 d_logits_buf.view(),
                 pos_buf.view(),
-                last_row_buf.view(),
+                last_pos_buf.view(),
+                &seqs,
+                &last_rows,
                 total_s,
-                s_state,
                 v_opts,
                 min_lora_layer,
                 need_kv_grads,
@@ -1371,7 +1460,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             batch.commit_and_wait()?;
         }
 
-        Ok((custom_out, raw_logits))
+        Ok((custom_outs, all_raw_logits))
     }
 
     /// Runs a full 35-layer forward + loss + 35-layer backward pass for one example in ONE single
@@ -1383,20 +1472,56 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
     /// # Errors
     ///
     /// Propagates validation or GPU execution errors.
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
     pub fn forward_backward(
         &mut self,
         ex: &LoraExample,
         loss_weight: f32,
     ) -> Result<LoraStepStats> {
-        validate_example(ex)?;
-        let total_s = ex.seq_len();
-        let s_state = ex.state_ids.len();
+        let mut stats = self.forward_backward_batch(&[ex], &[loss_weight])?;
+        stats.pop().ok_or_else(|| {
+            StrandsDeciderError::InvalidRequest("empty forward_backward_batch output".to_owned())
+        })
+    }
+
+    /// Runs a full 35-layer packed varlen forward + loss + 35-layer backward pass for `B >= 1`
+    /// examples in ONE single GPU command batch (`clade:RES-233`, P0).
+    ///
+    /// All non-shared layers (`0..first_shared`) execute on the contiguous packed sequence
+    /// `[sum(S_b), D]` (zero padding waste) and all KV-shared layers (`first_shared..L`) execute
+    /// on `[B, D]`, amortizing weight memory traffic by `B`x.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation or GPU execution errors.
+    #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+    pub fn forward_backward_batch(
+        &mut self,
+        examples: &[&LoraExample],
+        loss_weights: &[f32],
+    ) -> Result<Vec<LoraStepStats>> {
+        if examples.len() != loss_weights.len() {
+            return Err(StrandsDeciderError::InvalidRequest(format!(
+                "examples len ({}) != loss_weights len ({})",
+                examples.len(),
+                loss_weights.len()
+            )));
+        }
+        let (seqs, total_s, max_seq, v_opts, all_ids, pos_all, last_rows, last_pos) =
+            pack_examples(examples)?;
+        let loss_mode = examples[0].loss_mode;
+        for (bi, ex) in examples.iter().enumerate() {
+            if ex.loss_mode != loss_mode {
+                return Err(StrandsDeciderError::InvalidRequest(format!(
+                    "batch example {bi} loss_mode ({:?}) != batch[0] ({loss_mode:?})",
+                    ex.loss_mode
+                )));
+            }
+        }
+        let batch_size = examples.len();
         let dev = self.model.dev.as_ref();
         let tc = &self.model.config.text;
         let first_shared = tc.first_kv_shared_layer();
         let num_layers = tc.num_hidden_layers;
-        let v_opts = ex.num_options;
 
         let min_lora_layer = self
             .layers
@@ -1406,59 +1531,54 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         let need_kv_grads = min_lora_layer < first_shared;
         let use_ns_cache = need_kv_grads && total_s <= self.config.checkpoint_threshold_seq;
 
-        self.rope.ensure_capacity(dev, tc, total_s)?;
+        self.rope.ensure_capacity(dev, tc, max_seq)?;
         self.scratch
-            .ensure_capacity(dev, tc, self.config.rank, total_s)?;
+            .ensure_capacity(dev, tc, self.config.rank, total_s, batch_size)?;
         if use_ns_cache {
             self.scratch
                 .ensure_ns_cache(dev, tc, total_s, self.config.checkpoint_threshold_seq)?;
         }
 
-        let mut all_ids = Vec::with_capacity(total_s);
-        all_ids.extend_from_slice(&ex.state_ids);
-        all_ids.extend_from_slice(&ex.question_ids);
-        let pos_all: Vec<u32> = (0..total_s as u32).collect();
-        let last_pos = [(total_s - 1) as u32];
-        let target_arr = [ex.target as u32];
-        let weight_arr = [loss_weight];
+        let targets: Vec<u32> = examples.iter().map(|e| e.target as u32).collect();
 
         let ids_buf = dev.device_buffer_from_slice(&all_ids)?;
         let pos_buf = dev.device_buffer_from_slice(&pos_all)?;
-        let last_row_buf = dev.device_buffer_from_slice(&last_pos)?;
-        let target_buf = dev.device_buffer_from_slice(&target_arr)?;
-        let weight_buf = dev.device_buffer_from_slice(&weight_arr)?;
+        let last_row_buf = dev.device_buffer_from_slice(&last_rows)?;
+        let last_pos_buf = dev.device_buffer_from_slice(&last_pos)?;
+        let target_buf = dev.device_buffer_from_slice(&targets)?;
+        let weight_buf = dev.device_buffer_from_slice(loss_weights)?;
 
         let mut batch = dev.begin_batch()?;
 
-        // 1. Full 35-layer forward pass (caches 0..first_shared when S <= checkpoint_threshold_seq,
-        //    otherwise checkpoints inputs only; always caches first_shared..L at M = 1)
+        // 1. Packed 35-layer forward pass
         self.encode_forward_pass(
             &mut batch,
             ids_buf.view(),
             pos_buf.view(),
             last_row_buf.view(),
+            last_pos_buf.view(),
+            &seqs,
             total_s,
-            s_state,
             v_opts,
             use_ns_cache,
             true,
         )?;
-        // Copy raw logits to host for argmax prediction metric
+        // Copy raw logits [B, V] to host for argmax prediction metric
         self.model.kernels.scatter_rows(
             &mut batch,
             self.scratch.logits_raw.view(),
             self.scratch.logits_host.view(),
-            1,
+            batch_size as u32,
             v_opts as u32,
             0,
         )?;
 
-        // 2. Readout softcap + temperature + loss backward
+        // 2. Readout softcap + temperature + loss backward on [B, V]
         let train = self.model.kernels.train_ops();
         let ce_params = ReadoutCeBwdParams {
-            rows: 1,
+            rows: batch_size as u32,
             vocab: v_opts as u32,
-            mode: ex.loss_mode as u32,
+            mode: loss_mode as u32,
             softcap: self.model.config.decision.final_logit_softcapping,
             temperature: self.model.config.decision.temperature,
             emd_weight: self.config.emd_weight,
@@ -1478,14 +1598,15 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         )?;
         batch.barrier()?;
 
-        // 3. Full 35-layer backward from `d_logits_raw`
+        // 3. Full 35-layer packed backward from `d_logits_raw[B, V]`
         self.encode_backward_from_d_logits(
             &mut batch,
             self.scratch.d_logits_raw.view(),
             pos_buf.view(),
-            last_row_buf.view(),
+            last_pos_buf.view(),
+            &seqs,
+            &last_rows,
             total_s,
-            s_state,
             v_opts,
             min_lora_layer,
             need_kv_grads,
@@ -1494,29 +1615,34 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
 
         batch.commit_and_wait()?;
 
-        let loss = read_f32_scalar::<B>(&self.scratch.loss_host)?;
-        let logprob = read_f32_scalar::<B>(&self.scratch.logprob_host)?;
-        let entropy = read_f32_scalar::<B>(&self.scratch.entropy_host)?;
-        let raw_bytes = &self.scratch.logits_host.as_bytes()?[..v_opts * 2];
-        let predicted = raw_bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .enumerate()
-            .max_by(|(_, a), (_, b)| {
-                bf16::from_le_bytes(**a)
-                    .to_f32()
-                    .total_cmp(&bf16::from_le_bytes(**b).to_f32())
-            })
-            .map_or(0, |(idx, _)| idx);
+        let losses = read_f32_slice::<B>(&self.scratch.loss_host, batch_size)?;
+        let logprobs = read_f32_slice::<B>(&self.scratch.logprob_host, batch_size)?;
+        let entropies = read_f32_slice::<B>(&self.scratch.entropy_host, batch_size)?;
+        let raw_bytes = &self.scratch.logits_host.as_bytes()?[..batch_size * v_opts * 2];
 
-        Ok(LoraStepStats {
-            loss,
-            logprob,
-            entropy,
-            predicted,
-            correct: predicted == ex.target,
-        })
+        let mut out = Vec::with_capacity(batch_size);
+        for (bi, &ex) in examples.iter().enumerate() {
+            let row_bytes = &raw_bytes[bi * v_opts * 2..(bi + 1) * v_opts * 2];
+            let predicted = row_bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+                .max_by(|(_, a), (_, b)| {
+                    bf16::from_le_bytes(**a)
+                        .to_f32()
+                        .total_cmp(&bf16::from_le_bytes(**b).to_f32())
+                })
+                .map_or(0, |(idx, _)| idx);
+            out.push(LoraStepStats {
+                loss: losses[bi],
+                logprob: logprobs[bi],
+                entropy: entropies[bi],
+                predicted,
+                correct: predicted == ex.target,
+            });
+        }
+        Ok(out)
     }
 
     /// Computes global L2 gradient norm across all LoRA parameters, applies gradient clipping, and
@@ -1771,14 +1897,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         batch: &mut B::Batch,
         d_logits_raw: B::View<'_>,
         pos_buf: B::View<'_>,
-        last_row_buf: B::View<'_>,
+        last_pos_buf: B::View<'_>,
+        seqs: &[PackedSeq],
+        last_rows: &[u32],
         total_s: usize,
-        s_state: usize,
         v_opts: usize,
         min_lora_layer: usize,
         need_kv_grads: bool,
         use_ns_cache: bool,
     ) -> Result<()> {
+        let batch_size = seqs.len();
         let tc = &self.model.config.text;
         let d = tc.hidden_size;
         let first_shared = tc.first_kv_shared_layer();
@@ -1786,14 +1914,14 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         let eps = tc.rms_norm_eps;
         let train = self.model.kernels.train_ops();
 
-        // Readout linear backward: d_final_hidden[1, D] = d_logits_raw[1, V] @ readout_W[V, D]
+        // Readout linear backward: d_final_hidden[B, D] = d_logits_raw[B, V] @ readout_W[V, D]
         let readout_slice = self.readout_weight_gpu.slice(0, v_opts * d * 2)?;
         train.bf16_gemm_nn(
             batch,
             d_logits_raw,
             readout_slice,
             self.scratch.d_final_hidden.view(),
-            1,
+            batch_size,
             v_opts,
             d,
             1.0,
@@ -1802,14 +1930,14 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         )?;
         batch.barrier()?;
 
-        // Final RMSNorm backward -> dh_sliced[1, D]
+        // Final RMSNorm backward -> dh_sliced[B, D]
         train.rmsnorm_bwd_bf16(
             batch,
             self.scratch.pre_final_hidden.view(),
             self.model.final_norm.view(),
             self.scratch.d_final_hidden.view(),
             self.scratch.dh_sliced.view(),
-            1,
+            batch_size,
             d,
             true,
             eps,
@@ -1852,31 +1980,52 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             self.encode_shared_layer_backward(
                 batch,
                 l,
-                B::reborrow(last_row_buf),
-                total_s,
+                B::reborrow(last_pos_buf),
+                seqs,
                 need_kv_grads,
             )?;
         }
 
-        // Expand dh_sliced[1, D] into dh_full[S, D] at row (S - 1) and run non-shared backward
+        // Expand dh_sliced[B, D] into dh_full[total_s, D] at `last_rows[0..B]`
         if need_kv_grads {
-            self.model.kernels.scatter_single_row_zero(
-                batch,
-                self.scratch.dh_sliced.view(),
-                self.scratch.dh_full.view(),
-                total_s as u32,
-                d as u32,
-                (total_s - 1) as u32,
-            )?;
-            batch.barrier()?;
+            if batch_size == 1 {
+                self.model.kernels.scatter_single_row_zero(
+                    batch,
+                    self.scratch.dh_sliced.view(),
+                    self.scratch.dh_full.view(),
+                    total_s as u32,
+                    d as u32,
+                    last_rows[0],
+                )?;
+                batch.barrier()?;
+            } else {
+                self.model.kernels.zero_u32(
+                    batch,
+                    self.scratch.dh_full.view(),
+                    (total_s * d).div_ceil(2) as u32,
+                )?;
+                batch.barrier()?;
+                for (bi, &dst_row) in last_rows.iter().enumerate() {
+                    let src_row = self.scratch.dh_sliced.slice(bi * d * 2, d * 2)?;
+                    self.model.kernels.scatter_rows(
+                        batch,
+                        src_row,
+                        self.scratch.dh_full.view(),
+                        1,
+                        d as u32,
+                        dst_row,
+                    )?;
+                }
+                batch.barrier()?;
+            }
 
             for l in (min_lora_layer..first_shared).rev() {
                 self.encode_non_shared_layer_backward(
                     batch,
                     l,
                     B::reborrow(pos_buf),
+                    seqs,
                     total_s,
-                    s_state,
                     l > min_lora_layer,
                     use_ns_cache,
                 )?;
@@ -1896,12 +2045,14 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         ids_buf: B::View<'_>,
         pos_buf: B::View<'_>,
         last_row_buf: B::View<'_>,
+        last_pos_buf: B::View<'_>,
+        seqs: &[PackedSeq],
         total_s: usize,
-        s_state: usize,
         v_opts: usize,
         use_ns_cache: bool,
         apply_lora: bool,
     ) -> Result<()> {
+        let batch_size = seqs.len();
         let tc = &self.model.config.text;
         let d = tc.hidden_size;
         let num_layers = tc.num_hidden_layers;
@@ -1971,7 +2122,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             batch.barrier()?;
         }
 
-        // 3. Non-shared layers `0..first_shared` (saving `layer_inputs[l]` checkpoints)
+        // 3. Non-shared layers `0..first_shared` on packed `[total_s, D]`
         for l in 0..first_shared {
             let h_in = ts.layer_inputs[l].view();
             let h_out = if l + 1 < first_shared {
@@ -1985,15 +2136,15 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 h_in,
                 Some(h_out),
                 B::reborrow(pos_buf),
+                seqs,
                 total_s,
-                s_state,
                 true,
                 use_ns_cache,
                 apply_lora,
             )?;
         }
 
-        // 4. Exact last-token slice before KV-shared layers
+        // 4. Exact last-token gather `[total_s, D]` -> `[B, D]` before KV-shared layers
         let first_sh_in = if first_shared < num_layers {
             ts.shared_caches[0].h_in.view()
         } else {
@@ -2004,11 +2155,11 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             ts.post_ns_hidden.view(),
             B::reborrow(last_row_buf),
             first_sh_in,
-            1,
+            batch_size as u32,
             d as u32,
             1,
             (total_s * d) as u32,
-            d as u32,
+            (batch_size * d) as u32,
         )?;
         if let (Some(layer_ple), Some(sliced_ple)) =
             (ts.ple_layer_major.as_ref(), ts.ple_sliced.as_ref())
@@ -2018,16 +2169,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 layer_ple.view(),
                 B::reborrow(last_row_buf),
                 sliced_ple.view(),
-                1,
+                batch_size as u32,
                 ple_dim as u32,
                 num_layers as u32,
                 (total_s * ple_dim) as u32,
-                ple_dim as u32,
+                (batch_size * ple_dim) as u32,
             )?;
         }
         batch.barrier()?;
 
-        // 5. KV-shared layers `first_shared..num_layers` on M = 1 (caching all activations!)
+        // 5. KV-shared layers `first_shared..num_layers` on `[B, D]` (caching all activations!)
         for l in first_shared..num_layers {
             let cache_idx = l - first_shared;
             let h_out = if l + 1 < num_layers {
@@ -2040,19 +2191,19 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 l,
                 cache_idx,
                 h_out,
-                B::reborrow(last_row_buf),
-                total_s,
+                B::reborrow(last_pos_buf),
+                seqs,
                 apply_lora,
             )?;
         }
 
-        // 6. Final RMSNorm -> Readout logits [1, V]
+        // 6. Final RMSNorm -> Readout logits `[B, V]`
         k.rmsnorm(
             batch,
             ts.pre_final_hidden.view(),
             Some(self.model.final_norm.view()),
             ts.final_hidden.view(),
-            1,
+            batch_size as u32,
             d as u32,
             eps,
         )?;
@@ -2063,7 +2214,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             ts.final_hidden.view(),
             readout_slice,
             ts.logits_raw.view(),
-            1,
+            batch_size as u32,
             v_opts as u32,
             d as u32,
         )?;
@@ -2082,8 +2233,8 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         h_in: B::View<'_>,
         h_out_opt: Option<B::View<'_>>,
         pos_buf: B::View<'_>,
+        seqs: &[PackedSeq],
         total_s: usize,
-        s_state: usize,
         store_shared: bool,
         use_ns_cache: bool,
         apply_lora: bool,
@@ -2128,15 +2279,13 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             }
             LayerAttentionType::FullAttention => (self.rope.fl_cos.view(), self.rope.fl_sin.view()),
         };
-        let (k_dst, v_dst) = if store_shared && layer.stores_shared_kv {
+        let (k_dst_buf, v_dst_buf) = if store_shared && layer.stores_shared_kv {
             match layer.attn_type {
-                LayerAttentionType::SlidingAttention => {
-                    (ts.shared_sl_k.view(), ts.shared_sl_v.view())
-                }
-                LayerAttentionType::FullAttention => (ts.shared_fl_k.view(), ts.shared_fl_v.view()),
+                LayerAttentionType::SlidingAttention => (&ts.shared_sl_k, &ts.shared_sl_v),
+                LayerAttentionType::FullAttention => (&ts.shared_fl_k, &ts.shared_fl_v),
             }
         } else {
-            (acts.k.view(), acts.v.view())
+            (&acts.k, &acts.v)
         };
 
         // 1. input_layernorm
@@ -2201,7 +2350,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             }
         }
 
-        // 3. qkv_norm_rope_split + prefix_bidir_sdpa
+        // 3. qkv_norm_rope_split + packed varlen prefix_bidir_sdpa (concurrent across sequences!)
         k.qkv_norm_rope_split(
             batch,
             acts.qkv.view(),
@@ -2211,8 +2360,8 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             cos_v,
             sin_v,
             acts.q.view(),
-            B::reborrow(k_dst),
-            B::reborrow(v_dst),
+            k_dst_buf.view(),
+            v_dst_buf.view(),
             QkvNormRopeSplitParams {
                 s: s_u32,
                 n_heads: n_heads as u32,
@@ -2226,23 +2375,33 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         )?;
         batch.barrier()?;
 
-        k.prefix_bidir_sdpa(
-            batch,
-            acts.q.view(),
-            k_dst,
-            v_dst,
-            acts.attn_out.view(),
-            PrefixBidirSdpaParams {
-                q_len: s_u32,
-                kv_len: s_u32,
-                n_heads: n_heads as u32,
-                kv_heads: kv_h as u32,
-                head_dim: hd as u32,
-                split: s_state as u32,
-                scale: 1.0,
-                _pad: 0,
-            },
-        )?;
+        for seq in seqs {
+            let q_sl = acts
+                .q
+                .slice(seq.row_offset * q_dim * 2, seq.seq_len * q_dim * 2)?;
+            let k_sl = k_dst_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let v_sl = v_dst_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let o_sl = acts
+                .attn_out
+                .slice(seq.row_offset * q_dim * 2, seq.seq_len * q_dim * 2)?;
+            k.prefix_bidir_sdpa(
+                batch,
+                q_sl,
+                k_sl,
+                v_sl,
+                o_sl,
+                PrefixBidirSdpaParams {
+                    q_len: seq.seq_len as u32,
+                    kv_len: seq.seq_len as u32,
+                    n_heads: n_heads as u32,
+                    kv_heads: kv_h as u32,
+                    head_dim: hd as u32,
+                    split: seq.state_len as u32,
+                    scale: 1.0,
+                    _pad: 0,
+                },
+            )?;
+        }
         batch.barrier()?;
 
         // 4. o_proj + LoRA_o + post_attention_layernorm + residual -> h1
@@ -2469,7 +2628,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         Ok(())
     }
 
-    /// Runs KV-shared layer `l >= first_shared` forward on `M = 1`, saving every activation into
+    /// Runs KV-shared layer `l >= first_shared` forward on `[B, D]`, saving every activation into
     /// `ts.shared_caches[cache_idx]` so backward needs ZERO recomputation.
     #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
     fn encode_shared_layer_forward(
@@ -2479,9 +2638,11 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         cache_idx: usize,
         h_out: B::View<'_>,
         last_pos_buf: B::View<'_>,
-        kv_len: usize,
+        seqs: &[PackedSeq],
         apply_lora: bool,
     ) -> Result<()> {
+        let batch_size = seqs.len();
+        let b_u32 = batch_size as u32;
         let tc = &self.model.config.text;
         let d = tc.hidden_size;
         let n_heads = tc.num_attention_heads;
@@ -2502,30 +2663,32 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         let hd = layer.head_dim;
         let kv_h = layer.kv_heads;
         let q_dim = n_heads * hd;
+        let kv_dim = kv_h * hd;
         let inter = layer.inter_dim;
 
-        let (cos_v, sin_v, k_src, v_src) = match layer.attn_type {
+        let (cos_v, sin_v, k_src_buf, v_src_buf) = match layer.attn_type {
             LayerAttentionType::SlidingAttention => (
                 self.rope.sl_cos.view(),
                 self.rope.sl_sin.view(),
-                ts.shared_sl_k.view(),
-                ts.shared_sl_v.view(),
+                &ts.shared_sl_k,
+                &ts.shared_sl_v,
             ),
             LayerAttentionType::FullAttention => (
                 self.rope.fl_cos.view(),
                 self.rope.fl_sin.view(),
-                ts.shared_fl_k.view(),
-                ts.shared_fl_v.view(),
+                &ts.shared_fl_k,
+                &ts.shared_fl_v,
             ),
         };
 
-        // 1. input_layernorm -> q_proj + LoRA_q -> q_norm (non-destructive) -> rope_half
+        // 1. input_layernorm -> q_proj + LoRA_q -> q_norm (non-destructive) -> rope_half on [B,
+        //    ...]
         k.rmsnorm(
             batch,
             c.h_in.view(),
             Some(layer.input_layernorm.view()),
             c.n1.view(),
-            1,
+            b_u32,
             d as u32,
             eps,
         )?;
@@ -2535,20 +2698,29 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             c.n1.view(),
             q_proj.view(),
             c.q_raw.view(),
-            1,
+            b_u32,
             q_dim as u32,
             d as u32,
         )?;
         batch.barrier()?;
         if apply_lora && let Some(lp) = &lora.q {
-            self.encode_lora_add(batch, c.n1.view(), lp, c.q_raw.view(), 1, q_dim, 0, scale)?;
+            self.encode_lora_add(
+                batch,
+                c.n1.view(),
+                lp,
+                c.q_raw.view(),
+                batch_size,
+                q_dim,
+                0,
+                scale,
+            )?;
         }
         k.rmsnorm(
             batch,
             c.q_raw.view(),
             Some(layer.q_norm.view()),
             c.q.view(),
-            n_heads as u32,
+            (batch_size * n_heads) as u32,
             hd as u32,
             eps,
         )?;
@@ -2559,67 +2731,88 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             last_pos_buf,
             cos_v,
             sin_v,
-            1,
+            b_u32,
             n_heads as u32,
             hd as u32,
         )?;
         batch.barrier()?;
 
-        // 2. prefix_bidir_sdpa (q_len = 1, kv_len = total_s, split = 0 -> FullBidir)
-        k.prefix_bidir_sdpa(
-            batch,
-            c.q.view(),
-            k_src,
-            v_src,
-            c.attn_out.view(),
-            PrefixBidirSdpaParams {
-                q_len: 1,
-                kv_len: kv_len as u32,
-                n_heads: n_heads as u32,
-                kv_heads: kv_h as u32,
-                head_dim: hd as u32,
-                split: 0,
-                scale: 1.0,
-                _pad: 0,
-            },
-        )?;
+        // 2. Concurrent per-sequence prefix_bidir_sdpa (q_len = 1 attending to sequence's KV slice)
+        for (bi, seq) in seqs.iter().enumerate() {
+            let q_sl = c.q.slice(bi * q_dim * 2, q_dim * 2)?;
+            let k_sl = k_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let v_sl = v_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let o_sl = c.attn_out.slice(bi * q_dim * 2, q_dim * 2)?;
+            k.prefix_bidir_sdpa(
+                batch,
+                q_sl,
+                k_sl,
+                v_sl,
+                o_sl,
+                PrefixBidirSdpaParams {
+                    q_len: 1,
+                    kv_len: seq.seq_len as u32,
+                    n_heads: n_heads as u32,
+                    kv_heads: kv_h as u32,
+                    head_dim: hd as u32,
+                    split: 0,
+                    scale: 1.0,
+                    _pad: 0,
+                },
+            )?;
+        }
         batch.barrier()?;
 
-        // 3. o_proj + LoRA_o + post_attention_layernorm + residual -> h1
+        // 3. o_proj + LoRA_o + post_attention_layernorm + residual -> h1 on [B, D]
         k.linear_bf16(
             batch,
             c.attn_out.view(),
             layer.o_proj.view(),
             c.o_raw.view(),
-            1,
+            b_u32,
             d as u32,
             q_dim as u32,
         )?;
         batch.barrier()?;
         if apply_lora && let Some(lp) = &lora.o {
-            self.encode_lora_add(batch, c.attn_out.view(), lp, c.o_raw.view(), 1, d, 0, scale)?;
+            self.encode_lora_add(
+                batch,
+                c.attn_out.view(),
+                lp,
+                c.o_raw.view(),
+                batch_size,
+                d,
+                0,
+                scale,
+            )?;
         }
         k.rmsnorm(
             batch,
             c.o_raw.view(),
             Some(layer.post_attention_layernorm.view()),
             ts.tmp_d.view(),
-            1,
+            b_u32,
             d as u32,
             eps,
         )?;
-        k.scatter_rows(batch, c.h_in.view(), c.h1.view(), 1, d as u32, 0)?;
+        k.scatter_rows(batch, c.h_in.view(), c.h1.view(), b_u32, d as u32, 0)?;
         batch.barrier()?;
-        k.residual_add_scaled(batch, c.h1.view(), ts.tmp_d.view(), d as u32, 1.0)?;
+        k.residual_add_scaled(
+            batch,
+            c.h1.view(),
+            ts.tmp_d.view(),
+            (batch_size * d) as u32,
+            1.0,
+        )?;
         batch.barrier()?;
 
-        // 4. MLP
+        // 4. MLP on [B, D]
         k.rmsnorm(
             batch,
             c.h1.view(),
             Some(layer.pre_feedforward_layernorm.view()),
             c.n2.view(),
-            1,
+            b_u32,
             d as u32,
             eps,
         )?;
@@ -2629,7 +2822,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             c.n2.view(),
             layer.gate_up_proj.view(),
             c.gate_up.view(),
-            1,
+            b_u32,
             (inter * 2) as u32,
             d as u32,
         )?;
@@ -2641,7 +2834,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                     c.n2.view(),
                     lp,
                     c.gate_up.view(),
-                    1,
+                    batch_size,
                     inter * 2,
                     0,
                     scale,
@@ -2653,21 +2846,27 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                     c.n2.view(),
                     lp,
                     c.gate_up.view(),
-                    1,
+                    batch_size,
                     inter * 2,
                     inter,
                     scale,
                 )?;
             }
         }
-        k.geglu_split(batch, c.gate_up.view(), c.ff_mid.view(), 1, inter as u32)?;
+        k.geglu_split(
+            batch,
+            c.gate_up.view(),
+            c.ff_mid.view(),
+            b_u32,
+            inter as u32,
+        )?;
         batch.barrier()?;
         k.linear_bf16(
             batch,
             c.ff_mid.view(),
             layer.down_proj.view(),
             c.down_raw.view(),
-            1,
+            b_u32,
             d as u32,
             inter as u32,
         )?;
@@ -2678,7 +2877,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 c.ff_mid.view(),
                 lp,
                 c.down_raw.view(),
-                1,
+                batch_size,
                 d,
                 0,
                 scale,
@@ -2689,16 +2888,22 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             c.down_raw.view(),
             Some(layer.post_feedforward_layernorm.view()),
             ts.tmp_d.view(),
-            1,
+            b_u32,
             d as u32,
             eps,
         )?;
-        k.scatter_rows(batch, c.h1.view(), c.h2.view(), 1, d as u32, 0)?;
+        k.scatter_rows(batch, c.h1.view(), c.h2.view(), b_u32, d as u32, 0)?;
         batch.barrier()?;
-        k.residual_add_scaled(batch, c.h2.view(), ts.tmp_d.view(), d as u32, 1.0)?;
+        k.residual_add_scaled(
+            batch,
+            c.h2.view(),
+            ts.tmp_d.view(),
+            (batch_size * d) as u32,
+            1.0,
+        )?;
         batch.barrier()?;
 
-        // 5. PLE + layer_scalar
+        // 5. PLE + layer_scalar on [B, D]
         if let (Some(lple), Some(sliced_ple), Some(pg_raw), Some(pg_act), Some(p_proj)) = (
             &layer.ple,
             ts.ple_sliced.as_ref(),
@@ -2706,25 +2911,32 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             c.pg_act.as_ref(),
             c.p_proj.as_ref(),
         ) {
-            let ple_in = sliced_ple.slice(l * ple_dim * 2, ple_dim * 2)?;
+            let ple_in =
+                sliced_ple.slice(l * batch_size * ple_dim * 2, batch_size * ple_dim * 2)?;
             k.linear_bf16(
                 batch,
                 c.h2.view(),
                 lple.input_gate.view(),
                 pg_raw.view(),
-                1,
+                b_u32,
                 ple_dim as u32,
                 d as u32,
             )?;
             batch.barrier()?;
-            k.geglu_mul(batch, pg_raw.view(), ple_in, pg_act.view(), ple_dim as u32)?;
+            k.geglu_mul(
+                batch,
+                pg_raw.view(),
+                ple_in,
+                pg_act.view(),
+                (batch_size * ple_dim) as u32,
+            )?;
             batch.barrier()?;
             k.linear_bf16(
                 batch,
                 pg_act.view(),
                 lple.projection.view(),
                 p_proj.view(),
-                1,
+                b_u32,
                 d as u32,
                 ple_dim as u32,
             )?;
@@ -2734,36 +2946,43 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 p_proj.view(),
                 Some(lple.post_norm.view()),
                 ts.tmp_d.view(),
-                1,
+                b_u32,
                 d as u32,
                 eps,
             )?;
-            k.scatter_rows(batch, c.h2.view(), B::reborrow(h_out), 1, d as u32, 0)?;
+            k.scatter_rows(batch, c.h2.view(), B::reborrow(h_out), b_u32, d as u32, 0)?;
             batch.barrier()?;
-            k.residual_add_scaled(batch, h_out, ts.tmp_d.view(), d as u32, layer.layer_scalar)?;
+            k.residual_add_scaled(
+                batch,
+                h_out,
+                ts.tmp_d.view(),
+                (batch_size * d) as u32,
+                layer.layer_scalar,
+            )?;
             batch.barrier()?;
         } else {
-            k.scatter_rows(batch, c.h2.view(), B::reborrow(h_out), 1, d as u32, 0)?;
+            k.scatter_rows(batch, c.h2.view(), B::reborrow(h_out), b_u32, d as u32, 0)?;
             batch.barrier()?;
             if (layer.layer_scalar - 1.0).abs() > 0.0 {
-                k.scale_inplace(batch, h_out, d as u32, layer.layer_scalar)?;
+                k.scale_inplace(batch, h_out, (batch_size * d) as u32, layer.layer_scalar)?;
                 batch.barrier()?;
             }
         }
         Ok(())
     }
 
-    /// Runs backward for KV-shared layer `l >= first_shared` (`M = 1`, zero recompute), updating
-    /// `dh_sliced` in place and accumulating FP32 `dK_shared / dV_shared` + LoRA gradients.
+    /// Runs backward for KV-shared layer `l >= first_shared` on `[B, D]` (zero recompute),
+    /// updating `dh_sliced` in place and accumulating FP32 `dK_shared / dV_shared` + LoRA grads.
     #[allow(clippy::cast_possible_truncation)]
     fn encode_shared_layer_backward(
         &self,
         batch: &mut B::Batch,
         l: usize,
         last_pos_buf: B::View<'_>,
-        kv_len: usize,
+        seqs: &[PackedSeq],
         need_kv_grads: bool,
     ) -> Result<()> {
+        let batch_size = seqs.len();
         let tc = &self.model.config.text;
         let d = tc.hidden_size;
         let n_heads = tc.num_attention_heads;
@@ -2786,13 +3005,14 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         let hd = layer.head_dim;
         let kv_h = layer.kv_heads;
         let q_dim = n_heads * hd;
+        let kv_dim = kv_h * hd;
         let inter = layer.inter_dim;
 
-        // 1. Undo layer_scalar + PLE + MLP + o_proj backward -> `d_attn_out[1, q_dim]`
+        // 1. Undo layer_scalar + PLE + MLP + o_proj backward -> `d_attn_out[B, q_dim]`
         let ple_in_opt = ts
             .ple_sliced
             .as_ref()
-            .map(|b| b.slice(l * ple_dim * 2, ple_dim * 2))
+            .map(|b| b.slice(l * batch_size * ple_dim * 2, batch_size * ple_dim * 2))
             .transpose()?;
         self.encode_ple_mlp_oproj_backward(
             batch,
@@ -2810,71 +3030,91 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             c.pg_raw.as_ref().map(DeviceBuffer::view),
             c.pg_act.as_ref().map(DeviceBuffer::view),
             c.p_proj.as_ref().map(DeviceBuffer::view),
-            1,
+            batch_size,
             inter,
             q_dim,
             scale,
         )?;
 
-        // 2. SDPA backward (q_len = 1, kv_len = total_s, FullBidir, accumulate_kv = 1!)
-        let (cos_v, sin_v, k_src, v_src, dk_dst, dv_dst) = match layer.attn_type {
+        // 2. Concurrent per-sequence SDPA backward (q_len = 1, accumulate_kv = 1)
+        let (cos_v, sin_v, k_src_buf, v_src_buf, dk_dst_buf, dv_dst_buf) = match layer.attn_type {
             LayerAttentionType::SlidingAttention => (
                 self.rope.sl_cos.view(),
                 self.rope.sl_sin.view(),
-                ts.shared_sl_k.view(),
-                ts.shared_sl_v.view(),
-                ts.dk_shared_sl_f32.view(),
-                ts.dv_shared_sl_f32.view(),
+                &ts.shared_sl_k,
+                &ts.shared_sl_v,
+                &ts.dk_shared_sl_f32,
+                &ts.dv_shared_sl_f32,
             ),
             LayerAttentionType::FullAttention => (
                 self.rope.fl_cos.view(),
                 self.rope.fl_sin.view(),
-                ts.shared_fl_k.view(),
-                ts.shared_fl_v.view(),
-                ts.dk_shared_fl_f32.view(),
-                ts.dv_shared_fl_f32.view(),
+                &ts.shared_fl_k,
+                &ts.shared_fl_v,
+                &ts.dk_shared_fl_f32,
+                &ts.dv_shared_fl_f32,
             ),
         };
-        let sdpa_p = SdpaBwdParams {
-            q_len: 1,
-            kv_len: kv_len as u32,
-            n_heads: n_heads as u32,
-            kv_heads: kv_h as u32,
-            head_dim: hd as u32,
-            mask_mode: SdpaMaskMode::FullBidir as u32,
-            split_or_window: 0,
-            accumulate_kv: 1,
-            scale: 1.0,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        };
-        train.sdpa_bwd_dq_lse_bf16(
-            batch,
-            c.q.view(),
-            B::reborrow(k_src),
-            B::reborrow(v_src),
-            c.attn_out.view(),
-            ts.d_attn_out.view(),
-            ts.d_q.view(),
-            ts.lse_f32.view(),
-            ts.delta_f32.view(),
-            &sdpa_p,
-        )?;
+        for (bi, seq) in seqs.iter().enumerate() {
+            let sdpa_p = SdpaBwdParams {
+                q_len: 1,
+                kv_len: seq.seq_len as u32,
+                n_heads: n_heads as u32,
+                kv_heads: kv_h as u32,
+                head_dim: hd as u32,
+                mask_mode: SdpaMaskMode::FullBidir as u32,
+                split_or_window: 0,
+                accumulate_kv: 1,
+                scale: 1.0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let q_sl = c.q.slice(bi * q_dim * 2, q_dim * 2)?;
+            let k_sl = k_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let v_sl = v_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let o_sl = c.attn_out.slice(bi * q_dim * 2, q_dim * 2)?;
+            let do_sl = ts.d_attn_out.slice(bi * q_dim * 2, q_dim * 2)?;
+            let dq_sl = ts.d_q.slice(bi * q_dim * 2, q_dim * 2)?;
+            let lse_sl = ts.lse_f32.slice(bi * n_heads * 4, n_heads * 4)?;
+            let del_sl = ts.delta_f32.slice(bi * n_heads * 4, n_heads * 4)?;
+            train.sdpa_bwd_dq_lse_bf16(
+                batch, q_sl, k_sl, v_sl, o_sl, do_sl, dq_sl, lse_sl, del_sl, &sdpa_p,
+            )?;
+        }
         batch.barrier()?;
         if need_kv_grads {
-            train.sdpa_bwd_dkv_bf16(
-                batch,
-                c.q.view(),
-                k_src,
-                v_src,
-                ts.d_attn_out.view(),
-                ts.lse_f32.view(),
-                ts.delta_f32.view(),
-                dk_dst,
-                dv_dst,
-                &sdpa_p,
-            )?;
+            for (bi, seq) in seqs.iter().enumerate() {
+                let sdpa_p = SdpaBwdParams {
+                    q_len: 1,
+                    kv_len: seq.seq_len as u32,
+                    n_heads: n_heads as u32,
+                    kv_heads: kv_h as u32,
+                    head_dim: hd as u32,
+                    mask_mode: SdpaMaskMode::FullBidir as u32,
+                    split_or_window: 0,
+                    accumulate_kv: 1,
+                    scale: 1.0,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                let q_sl = c.q.slice(bi * q_dim * 2, q_dim * 2)?;
+                let k_sl =
+                    k_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+                let v_sl =
+                    v_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+                let do_sl = ts.d_attn_out.slice(bi * q_dim * 2, q_dim * 2)?;
+                let lse_sl = ts.lse_f32.slice(bi * n_heads * 4, n_heads * 4)?;
+                let del_sl = ts.delta_f32.slice(bi * n_heads * 4, n_heads * 4)?;
+                let dk_sl =
+                    dk_dst_buf.slice(seq.row_offset * kv_dim * 4, seq.seq_len * kv_dim * 4)?;
+                let dv_sl =
+                    dv_dst_buf.slice(seq.row_offset * kv_dim * 4, seq.seq_len * kv_dim * 4)?;
+                train.sdpa_bwd_dkv_bf16(
+                    batch, q_sl, k_sl, v_sl, do_sl, lse_sl, del_sl, dk_sl, dv_sl, &sdpa_p,
+                )?;
+            }
         }
 
         // 3. Inverse RoPE -> q_norm backward -> q_proj + LoRA_q backward -> input_layernorm bwd
@@ -2885,7 +3125,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             cos_v,
             sin_v,
             ts.d_q_normed.view(),
-            1,
+            batch_size,
             n_heads,
             hd,
         )?;
@@ -2896,7 +3136,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             layer.q_norm.view(),
             ts.d_q_normed.view(),
             ts.d_q_raw.view(),
-            n_heads,
+            batch_size * n_heads,
             hd,
             true,
             eps,
@@ -2908,24 +3148,27 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             ts.d_q_raw.view(),
             q_proj.view(),
             ts.d_n.view(),
-            1,
+            batch_size,
             q_dim,
             d,
             1.0,
             0.0,
             false,
         )?;
-        batch.barrier()?;
         if let Some(lp) = &lora.q {
+            // Base q_proj GEMM and LoRA u = n1 @ A^T are independent; barrier inside
+            // encode_lora_backward synchronizes both before d_n += du @ A.
             self.encode_lora_backward(
                 batch,
                 c.n1.view(),
                 ts.d_q_raw.view(),
                 lp,
                 ts.d_n.view(),
-                1,
+                batch_size,
                 scale,
             )?;
+        } else {
+            batch.barrier()?;
         }
         train.rmsnorm_bwd_bf16(
             batch,
@@ -2933,7 +3176,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             layer.input_layernorm.view(),
             ts.d_n.view(),
             ts.dh_sliced.view(),
-            1,
+            batch_size,
             d,
             true,
             eps,
@@ -2943,17 +3186,18 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         Ok(())
     }
 
-    /// Runs exact backward for layer `l < first_shared` on `[S, D]`, folding any accumulated FP32
-    /// shared KV gradients at anchor layers. Reads directly from `ts.ns_caches[l]` when
-    /// `use_ns_cache` is `true` (zero recomputation), otherwise recomputes from `layer_inputs[l]`.
+    /// Runs exact backward for layer `l < first_shared` on packed `[total_s, D]`, folding any
+    /// accumulated FP32 shared KV gradients at anchor layers. Reads directly from `ts.ns_caches[l]`
+    /// when `use_ns_cache` is `true` (zero recomputation), otherwise recomputes from
+    /// `layer_inputs[l]`.
     #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
     fn encode_non_shared_layer_backward(
         &self,
         batch: &mut B::Batch,
         l: usize,
         pos_buf: B::View<'_>,
+        seqs: &[PackedSeq],
         total_s: usize,
-        s_state: usize,
         propagate_dh: bool,
         use_ns_cache: bool,
     ) -> Result<()> {
@@ -2995,8 +3239,8 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 ts.layer_inputs[l].view(),
                 None,
                 B::reborrow(pos_buf),
+                seqs,
                 total_s,
-                s_state,
                 false,
                 false,
                 true,
@@ -3007,18 +3251,16 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         } else {
             &ts.ns_scratch
         };
-        let (k_src, v_src) = if use_ns_cache && layer.stores_shared_kv {
+        let (k_src_buf, v_src_buf) = if use_ns_cache && layer.stores_shared_kv {
             match layer.attn_type {
-                LayerAttentionType::SlidingAttention => {
-                    (ts.shared_sl_k.view(), ts.shared_sl_v.view())
-                }
-                LayerAttentionType::FullAttention => (ts.shared_fl_k.view(), ts.shared_fl_v.view()),
+                LayerAttentionType::SlidingAttention => (&ts.shared_sl_k, &ts.shared_sl_v),
+                LayerAttentionType::FullAttention => (&ts.shared_fl_k, &ts.shared_fl_v),
             }
         } else {
-            (acts.k.view(), acts.v.view())
+            (&acts.k, &acts.v)
         };
 
-        // 2. Undo layer_scalar + PLE + MLP + o_proj backward -> `d_attn_out[S, q_dim]`
+        // 2. Undo layer_scalar + PLE + MLP + o_proj backward -> `d_attn_out[total_s, q_dim]`
         let ple_in_opt = ts
             .ple_layer_major
             .as_ref()
@@ -3046,71 +3288,103 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             scale,
         )?;
 
-        // 3. SDPA backward (`PrefixBidir`, folding into `dk_shared/dv_shared` if anchor layer!)
+        // 3. Packed varlen SDPA backward (concurrent across sequences, folding into shared KV!)
         let (cos_v, sin_v) = match layer.attn_type {
             LayerAttentionType::SlidingAttention => {
                 (self.rope.sl_cos.view(), self.rope.sl_sin.view())
             }
             LayerAttentionType::FullAttention => (self.rope.fl_cos.view(), self.rope.fl_sin.view()),
         };
-        let (dk_dst, dv_dst, acc_kv) = if layer.stores_shared_kv {
+        let (dk_dst_buf, dv_dst_buf, acc_kv) = if layer.stores_shared_kv {
             match layer.attn_type {
-                LayerAttentionType::SlidingAttention => (
-                    ts.dk_shared_sl_f32.view(),
-                    ts.dv_shared_sl_f32.view(),
-                    1_u32,
-                ),
-                LayerAttentionType::FullAttention => (
-                    ts.dk_shared_fl_f32.view(),
-                    ts.dv_shared_fl_f32.view(),
-                    1_u32,
-                ),
+                LayerAttentionType::SlidingAttention => {
+                    (&ts.dk_shared_sl_f32, &ts.dv_shared_sl_f32, 1_u32)
+                }
+                LayerAttentionType::FullAttention => {
+                    (&ts.dk_shared_fl_f32, &ts.dv_shared_fl_f32, 1_u32)
+                }
             }
         } else {
-            (ts.dk_tmp_f32.view(), ts.dv_tmp_f32.view(), 0_u32)
+            (&ts.dk_tmp_f32, &ts.dv_tmp_f32, 0_u32)
         };
-        let sdpa_p = SdpaBwdParams {
-            q_len: s_u32,
-            kv_len: s_u32,
-            n_heads: n_heads as u32,
-            kv_heads: kv_h as u32,
-            head_dim: hd as u32,
-            mask_mode: SdpaMaskMode::PrefixBidir as u32,
-            split_or_window: s_state as u32,
-            accumulate_kv: acc_kv,
-            scale: 1.0,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
-        };
-        train.sdpa_bwd_dq_lse_bf16(
-            batch,
-            acts.q.view(),
-            B::reborrow(k_src),
-            B::reborrow(v_src),
-            acts.attn_out.view(),
-            ts.d_attn_out.view(),
-            ts.d_q.view(),
-            ts.lse_f32.view(),
-            ts.delta_f32.view(),
-            &sdpa_p,
-        )?;
+        for seq in seqs {
+            let sdpa_p = SdpaBwdParams {
+                q_len: seq.seq_len as u32,
+                kv_len: seq.seq_len as u32,
+                n_heads: n_heads as u32,
+                kv_heads: kv_h as u32,
+                head_dim: hd as u32,
+                mask_mode: SdpaMaskMode::PrefixBidir as u32,
+                split_or_window: seq.state_len as u32,
+                accumulate_kv: acc_kv,
+                scale: 1.0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let q_sl = acts
+                .q
+                .slice(seq.row_offset * q_dim * 2, seq.seq_len * q_dim * 2)?;
+            let k_sl = k_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let v_sl = v_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let o_sl = acts
+                .attn_out
+                .slice(seq.row_offset * q_dim * 2, seq.seq_len * q_dim * 2)?;
+            let do_sl = ts
+                .d_attn_out
+                .slice(seq.row_offset * q_dim * 2, seq.seq_len * q_dim * 2)?;
+            let dq_sl = ts
+                .d_q
+                .slice(seq.row_offset * q_dim * 2, seq.seq_len * q_dim * 2)?;
+            let lse_sl = ts
+                .lse_f32
+                .slice(seq.row_offset * n_heads * 4, seq.seq_len * n_heads * 4)?;
+            let del_sl = ts
+                .delta_f32
+                .slice(seq.row_offset * n_heads * 4, seq.seq_len * n_heads * 4)?;
+            train.sdpa_bwd_dq_lse_bf16(
+                batch, q_sl, k_sl, v_sl, o_sl, do_sl, dq_sl, lse_sl, del_sl, &sdpa_p,
+            )?;
+        }
         batch.barrier()?;
-        train.sdpa_bwd_dkv_bf16(
-            batch,
-            acts.q.view(),
-            k_src,
-            v_src,
-            ts.d_attn_out.view(),
-            ts.lse_f32.view(),
-            ts.delta_f32.view(),
-            B::reborrow(dk_dst),
-            B::reborrow(dv_dst),
-            &sdpa_p,
-        )?;
+        for seq in seqs {
+            let sdpa_p = SdpaBwdParams {
+                q_len: seq.seq_len as u32,
+                kv_len: seq.seq_len as u32,
+                n_heads: n_heads as u32,
+                kv_heads: kv_h as u32,
+                head_dim: hd as u32,
+                mask_mode: SdpaMaskMode::PrefixBidir as u32,
+                split_or_window: seq.state_len as u32,
+                accumulate_kv: acc_kv,
+                scale: 1.0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
+            };
+            let q_sl = acts
+                .q
+                .slice(seq.row_offset * q_dim * 2, seq.seq_len * q_dim * 2)?;
+            let k_sl = k_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let v_sl = v_src_buf.slice(seq.row_offset * kv_dim * 2, seq.seq_len * kv_dim * 2)?;
+            let do_sl = ts
+                .d_attn_out
+                .slice(seq.row_offset * q_dim * 2, seq.seq_len * q_dim * 2)?;
+            let lse_sl = ts
+                .lse_f32
+                .slice(seq.row_offset * n_heads * 4, seq.seq_len * n_heads * 4)?;
+            let del_sl = ts
+                .delta_f32
+                .slice(seq.row_offset * n_heads * 4, seq.seq_len * n_heads * 4)?;
+            let dk_sl = dk_dst_buf.slice(seq.row_offset * kv_dim * 4, seq.seq_len * kv_dim * 4)?;
+            let dv_sl = dv_dst_buf.slice(seq.row_offset * kv_dim * 4, seq.seq_len * kv_dim * 4)?;
+            train.sdpa_bwd_dkv_bf16(
+                batch, q_sl, k_sl, v_sl, do_sl, lse_sl, del_sl, dk_sl, dv_sl, &sdpa_p,
+            )?;
+        }
         batch.barrier()?;
 
-        // 4. Fused QKV inverse-RoPE + q_norm / k_norm / v_norm backward -> d_qkv[S, qkv_dim]
+        // 4. Fused QKV inverse-RoPE + q_norm / k_norm / v_norm backward -> d_qkv[total_s, qkv_dim]
         k.qkv_norm_rope_split_bwd(
             batch,
             acts.qkv.view(),
@@ -3120,8 +3394,8 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             cos_v,
             sin_v,
             ts.d_q.view(),
-            dk_dst,
-            dv_dst,
+            dk_dst_buf.view(),
+            dv_dst_buf.view(),
             ts.d_qkv.view(),
             QkvNormRopeSplitParams {
                 s: s_u32,
@@ -3136,7 +3410,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         )?;
         batch.barrier()?;
 
-        // 5. Base qkv_proj backward + LoRA_{q, k, v} backward -> d_n[S, D]
+        // 5. Base qkv_proj backward + LoRA_{q, k, v} backward -> d_n[total_s, D]
         train.bf16_gemm_nn(
             batch,
             ts.d_qkv.view(),
@@ -3149,8 +3423,11 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             0.0,
             false,
         )?;
-        batch.barrier()?;
+        if lora.q.is_none() && lora.k.is_none() && lora.v.is_none() {
+            batch.barrier()?;
+        }
         if let Some(lp) = &lora.q {
+            // Runs concurrently with base qkv_proj GEMM (independent dst `sub_buf` vs `d_n`)!
             k.extract_cols_bf16(
                 batch,
                 ts.d_qkv.view(),
@@ -3376,8 +3653,8 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             0.0,
             false,
         )?;
-        batch.barrier()?;
         if let Some(lp) = &lora.down {
+            // Base down_proj GEMM and LoRA u = ff_mid @ A^T run concurrently!
             self.encode_lora_backward(
                 batch,
                 ff_mid,
@@ -3387,6 +3664,8 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 seq_len,
                 scale,
             )?;
+        } else {
+            batch.barrier()?;
         }
 
         // 4. geglu_split_bwd -> gate_up_proj + LoRA_{gate, up} -> pre_feedforward_layernorm bwd
@@ -3411,7 +3690,9 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             0.0,
             false,
         )?;
-        batch.barrier()?;
+        if lora.gate.is_none() && lora.up.is_none() {
+            batch.barrier()?;
+        }
         if let Some(lp) = &lora.gate {
             k.extract_cols_bf16(
                 batch,
@@ -3494,7 +3775,6 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
             0.0,
             false,
         )?;
-        batch.barrier()?;
         if let Some(lp) = &lora.o {
             self.encode_lora_backward(
                 batch,
@@ -3505,6 +3785,8 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
                 seq_len,
                 scale,
             )?;
+        } else {
+            batch.barrier()?;
         }
         Ok(())
     }
@@ -3694,14 +3976,79 @@ fn validate_example(ex: &LoraExample) -> Result<()> {
     Ok(())
 }
 
-fn read_f32_scalar<B: Backend>(buf: &B::Buffer) -> Result<f32> {
-    let bytes = buf.as_bytes()?;
-    if bytes.len() < 4 {
-        return Err(StrandsDeciderError::Config(
-            "host scalar buffer smaller than 4 bytes".to_owned(),
+#[allow(clippy::type_complexity, clippy::cast_possible_truncation)]
+fn pack_examples(
+    examples: &[&LoraExample],
+) -> Result<(
+    Vec<PackedSeq>,
+    usize,
+    usize,
+    usize,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+    Vec<u32>,
+)> {
+    if examples.is_empty() {
+        return Err(StrandsDeciderError::InvalidRequest(
+            "batch examples must be non-empty".to_owned(),
         ));
     }
-    Ok(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    let v_opts = examples[0].num_options;
+    let mut total_s = 0_usize;
+    let mut max_seq = 0_usize;
+    for (bi, &ex) in examples.iter().enumerate() {
+        validate_example(ex)?;
+        if ex.num_options != v_opts {
+            return Err(StrandsDeciderError::InvalidRequest(format!(
+                "batch example {bi} num_options ({}) != batch[0] ({v_opts})",
+                ex.num_options
+            )));
+        }
+        let s = ex.seq_len();
+        total_s += s;
+        max_seq = max_seq.max(s);
+    }
+
+    let mut seqs = Vec::with_capacity(examples.len());
+    let mut all_ids = Vec::with_capacity(total_s);
+    let mut pos_all = Vec::with_capacity(total_s);
+    let mut last_rows = Vec::with_capacity(examples.len());
+    let mut last_pos = Vec::with_capacity(examples.len());
+    let mut offset = 0_usize;
+    for &ex in examples {
+        let s = ex.seq_len();
+        all_ids.extend_from_slice(&ex.state_ids);
+        all_ids.extend_from_slice(&ex.question_ids);
+        pos_all.extend(0..s as u32);
+        last_rows.push((offset + s - 1) as u32);
+        last_pos.push((s - 1) as u32);
+        seqs.push(PackedSeq {
+            row_offset: offset,
+            seq_len: s,
+            state_len: ex.state_ids.len(),
+        });
+        offset += s;
+    }
+    Ok((
+        seqs, total_s, max_seq, v_opts, all_ids, pos_all, last_rows, last_pos,
+    ))
+}
+
+fn read_f32_slice<B: Backend>(buf: &B::Buffer, count: usize) -> Result<Vec<f32>> {
+    let bytes = buf.as_bytes()?;
+    if bytes.len() < count * 4 {
+        return Err(StrandsDeciderError::Config(format!(
+            "host scalar buffer smaller than {} bytes",
+            count * 4
+        )));
+    }
+    Ok(bytes[..count * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&c| f32::from_le_bytes(c))
+        .collect())
 }
 
 fn decode_peft_tensor(
@@ -3844,9 +4191,9 @@ pub(crate) mod test_helpers {
         (0..n).map(|_| (rng.next_f64() * 2.0 - 1.0) * std).collect()
     }
 
-    fn rnorm(rng: &mut SplitMix64, n: usize) -> Vec<f64> {
+    fn rnorm_scaled(rng: &mut SplitMix64, n: usize, mean: f64, spread: f64) -> Vec<f64> {
         (0..n)
-            .map(|_| 1.0 + (rng.next_f64() * 2.0 - 1.0) * 0.1)
+            .map(|_| mean + (rng.next_f64() * 2.0 - 1.0) * spread)
             .collect()
     }
 
@@ -3937,7 +4284,10 @@ pub(crate) mod test_helpers {
                 dev.as_ref(),
                 &rvec(&mut rng, 4 * ple_dim * d, 0.08),
             ),
-            per_layer_projection_norm: bf16_buf(dev.as_ref(), &rnorm(&mut rng, ple_dim)),
+            per_layer_projection_norm: bf16_buf(
+                dev.as_ref(),
+                &rnorm_scaled(&mut rng, ple_dim, 1.0, 0.1),
+            ),
         });
 
         let scalars = [0.85_f32, 1.15, 0.72, 1.08];
@@ -3957,7 +4307,7 @@ pub(crate) mod test_helpers {
                 qkv.extend(rvec(&mut rng, kv_dim * d, 0.08));
                 AttnProj::FusedQkv {
                     qkv_proj: bf16_buf(dev.as_ref(), &qkv),
-                    k_norm: bf16_buf(dev.as_ref(), &rnorm(&mut rng, hd)),
+                    k_norm: bf16_buf(dev.as_ref(), &rnorm_scaled(&mut rng, hd, 0.35, 0.05)),
                     k_eq_v,
                 }
             };
@@ -3969,24 +4319,33 @@ pub(crate) mod test_helpers {
                 kv_heads: kvh,
                 inter_dim: li,
                 stores_shared_kv: tc.stores_shared_kv(l),
-                input_layernorm: bf16_buf(dev.as_ref(), &rnorm(&mut rng, d)),
+                input_layernorm: bf16_buf(dev.as_ref(), &rnorm_scaled(&mut rng, d, 1.0, 0.1)),
                 attn_proj,
-                q_norm: bf16_buf(dev.as_ref(), &rnorm(&mut rng, hd)),
+                q_norm: bf16_buf(dev.as_ref(), &rnorm_scaled(&mut rng, hd, 0.35, 0.05)),
                 o_proj: bf16_buf(dev.as_ref(), &rvec(&mut rng, d * q_dim, 0.08)),
-                post_attention_layernorm: bf16_buf(dev.as_ref(), &rnorm(&mut rng, d)),
-                pre_feedforward_layernorm: bf16_buf(dev.as_ref(), &rnorm(&mut rng, d)),
+                post_attention_layernorm: bf16_buf(
+                    dev.as_ref(),
+                    &rnorm_scaled(&mut rng, d, 1.0, 0.1),
+                ),
+                pre_feedforward_layernorm: bf16_buf(
+                    dev.as_ref(),
+                    &rnorm_scaled(&mut rng, d, 1.0, 0.1),
+                ),
                 gate_up_proj: bf16_buf(dev.as_ref(), &gu),
                 down_proj: bf16_buf(dev.as_ref(), &rvec(&mut rng, d * li, 0.08)),
-                post_feedforward_layernorm: bf16_buf(dev.as_ref(), &rnorm(&mut rng, d)),
+                post_feedforward_layernorm: bf16_buf(
+                    dev.as_ref(),
+                    &rnorm_scaled(&mut rng, d, 1.0, 0.1),
+                ),
                 ple: Some(LayerPleWeights {
                     input_gate: bf16_buf(dev.as_ref(), &rvec(&mut rng, ple_dim * d, 0.08)),
                     projection: bf16_buf(dev.as_ref(), &rvec(&mut rng, d * ple_dim, 0.08)),
-                    post_norm: bf16_buf(dev.as_ref(), &rnorm(&mut rng, d)),
+                    post_norm: bf16_buf(dev.as_ref(), &rnorm_scaled(&mut rng, d, 1.0, 0.1)),
                 }),
                 layer_scalar: scalars[l],
             });
         }
-        let final_norm = bf16_buf(dev.as_ref(), &rnorm(&mut rng, d));
+        let final_norm = bf16_buf(dev.as_ref(), &rnorm_scaled(&mut rng, d, 1.0, 0.1));
         let readout_weight: Vec<bf16> = rvec(&mut rng, MAX_CODES * d, 0.12)
             .into_iter()
             .map(|v| bf16::from_f32(v as f32))
@@ -4170,6 +4529,160 @@ mod tests {
             trainer2.load_peft(dir.path()).is_err(),
             "tampered PEFT adapter must fail BLAKE3 verification"
         );
+    }
+
+    #[test]
+    fn test_should_match_sequential_gradients_with_packed_varlen_microbatch() {
+        let dev = open_test_backend();
+        let model = build_synthetic_model(dev);
+        // 4 variable-length examples with distinct state_len, question_len, and target
+        let examples = [
+            LoraExample {
+                state_ids: vec![3, 17, 29],
+                question_ids: vec![12, 55, 19, 8],
+                num_options: 7,
+                target: 2,
+                loss_mode: ReadoutLossMode::CrossEntropy,
+            },
+            LoraExample {
+                state_ids: vec![4, 8, 15, 16, 23],
+                question_ids: vec![42, 7, 11, 13, 31, 5],
+                num_options: 7,
+                target: 5,
+                loss_mode: ReadoutLossMode::CrossEntropy,
+            },
+            LoraExample {
+                state_ids: vec![9, 10, 11, 12],
+                question_ids: vec![20, 21, 22, 23, 24],
+                num_options: 7,
+                target: 0,
+                loss_mode: ReadoutLossMode::CrossEntropy,
+            },
+            LoraExample {
+                state_ids: vec![1, 2, 3, 4, 5, 6],
+                question_ids: vec![30, 31, 32, 33, 34, 35, 36],
+                num_options: 7,
+                target: 6,
+                loss_mode: ReadoutLossMode::CrossEntropy,
+            },
+        ];
+        let ex_refs: Vec<&LoraExample> = examples.iter().collect();
+        let weights = [0.25_f32; 4];
+
+        for ckpt_thresh in [1024_usize, 0_usize] {
+            let mut trainer = LoraTrainer::new(
+                Arc::clone(&model),
+                LoraConfig {
+                    rank: 8,
+                    alpha: 16.0,
+                    checkpoint_threshold_seq: ckpt_thresh,
+                    ..LoraConfig::default()
+                },
+            )
+            .expect("init trainer");
+            // Take 1 step first so LoRA B != 0 (tests BOTH dA, dB, and dx_lora paths!)
+            trainer.forward_backward(&examples[0], 1.0).expect("seed");
+            trainer.optim_step(1e-2).expect("seed step");
+
+            // 1. Packed forward_batch vs sequential forward_example
+            let seq_evals: Vec<LoraEvalOutput> = examples
+                .iter()
+                .map(|e| trainer.forward_example(e).expect("seq eval"))
+                .collect();
+            let batch_evals = trainer.forward_batch(&ex_refs).expect("batch eval");
+            for (bi, (s, b)) in seq_evals.iter().zip(&batch_evals).enumerate() {
+                let s_f64: Vec<f64> = s.raw_logits.iter().map(|&v| f64::from(v)).collect();
+                let err = rel_l2(&b.raw_logits, &s_f64);
+                let cos = cosine_sim(&b.raw_logits, &s_f64);
+                assert!(
+                    err < 1e-2 && cos > 0.9999,
+                    "[ckpt={ckpt_thresh}] forward_batch[{bi}] logit drift vs seq: \
+                     rel_l2={err:.6}, cos={cos:.6}"
+                );
+            }
+
+            // 2. Sequential B=1 gradient accumulation vs packed B=4 forward_backward_batch
+            trainer.zero_grad().expect("zero seq");
+            let mut seq_losses = Vec::new();
+            for (ex, &w) in examples.iter().zip(&weights) {
+                seq_losses.push(trainer.forward_backward(ex, w).expect("seq fb").loss);
+            }
+            let seq_grads = read_all_lora_grads(&trainer);
+
+            trainer.zero_grad().expect("zero batch");
+            let batch_stats = trainer
+                .forward_backward_batch(&ex_refs, &weights)
+                .expect("batch fb");
+            let batch_grads = read_all_lora_grads(&trainer);
+
+            for (bi, (&sl, bs)) in seq_losses.iter().zip(&batch_stats).enumerate() {
+                assert!(
+                    (sl - bs.loss).abs() < 5e-3,
+                    "[ckpt={ckpt_thresh}] loss[{bi}] mismatch: seq={sl:.6}, batch={:.6}",
+                    bs.loss
+                );
+            }
+            assert_eq!(seq_grads.len(), 48);
+            let mut max_err = 0.0_f64;
+            let mut min_cos = 1.0_f64;
+            let mut worst_k = String::new();
+            for (k, sg) in &seq_grads {
+                let sg_f64: Vec<f64> = sg.iter().map(|&v| f64::from(v)).collect();
+                let bg = &batch_grads[k];
+                let err = rel_l2(bg, &sg_f64);
+                let cos = cosine_sim(bg, &sg_f64);
+                if err > max_err {
+                    max_err = err;
+                    worst_k = k.clone();
+                }
+                if cos < min_cos {
+                    min_cos = cos;
+                }
+                assert!(
+                    err < 1.5e-2 && cos > 0.9998,
+                    "[ckpt={ckpt_thresh}] packed B=4 grad mismatch on {k}: rel_l2={err:.6}, \
+                     cos={cos:.6}"
+                );
+            }
+
+            // 3. Packed B=4 forward_backward_custom_batch vs 4x sequential forward_backward_custom
+            let custom_grad = |raw: &[f32], bi: usize| -> Vec<f32> {
+                raw.iter()
+                    .enumerate()
+                    .map(|(j, &v)| 0.05 * (v - (bi as f32 * 0.1 + j as f32 * 0.03)))
+                    .collect()
+            };
+            trainer.zero_grad().expect("zero custom seq");
+            for (bi, ex) in examples.iter().enumerate() {
+                trainer
+                    .forward_backward_custom(ex, |raw| Ok(((), custom_grad(raw, bi))))
+                    .expect("custom seq");
+            }
+            let custom_seq_grads = read_all_lora_grads(&trainer);
+
+            trainer.zero_grad().expect("zero custom batch");
+            trainer
+                .forward_backward_custom_batch(&ex_refs, |bi, raw| Ok(((), custom_grad(raw, bi))))
+                .expect("custom batch");
+            let custom_batch_grads = read_all_lora_grads(&trainer);
+            let mut max_custom_err = 0.0_f64;
+            for (k, sg) in &custom_seq_grads {
+                let sg_f64: Vec<f64> = sg.iter().map(|&v| f64::from(v)).collect();
+                let err = rel_l2(&custom_batch_grads[k], &sg_f64);
+                let cos = cosine_sim(&custom_batch_grads[k], &sg_f64);
+                max_custom_err = max_custom_err.max(err);
+                assert!(
+                    err < 1.5e-2 && cos > 0.9998,
+                    "[ckpt={ckpt_thresh}] custom packed B=4 grad mismatch on {k}: \
+                     rel_l2={err:.6}, cos={cos:.6}"
+                );
+            }
+            eprintln!(
+                "[ckpt={ckpt_thresh}] Packed varlen B=4 vs 4x seq PASS (48/48): \
+                 ce_worst={worst_k} (rel_l2={max_err:.6}, min_cos={min_cos:.6}), \
+                 custom_worst={max_custom_err:.6}"
+            );
+        }
     }
 
     #[derive(Deserialize)]

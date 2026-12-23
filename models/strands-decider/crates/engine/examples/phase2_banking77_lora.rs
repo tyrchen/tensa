@@ -218,6 +218,8 @@ fn main() {
     let alpha: f32 = env_parse("LORA_ALPHA", (rank * 2) as f32);
     let epochs: usize = env_parse("LORA_EPOCHS", 3);
     let grad_accum: usize = env_parse("LORA_BATCH", 8);
+    let micro_batch: usize = env_parse("LORA_MICRO_BATCH", 1).max(1);
+    let ckpt_seq: usize = env_parse("LORA_CKPT_SEQ", 1024);
     let peak_lr: f32 = env_parse("LORA_LR", 1.5e-4);
     let weight_decay: f32 = env_parse("LORA_WD", 0.01);
     let max_examples: usize = env_parse("LORA_MAX_EXAMPLES", 0);
@@ -296,6 +298,7 @@ fn main() {
         seed: 42,
         weight_decay,
         grad_clip_norm: 1.0,
+        checkpoint_threshold_seq: ckpt_seq,
         ..LoraConfig::default()
     };
     let mut trainer = LoraTrainer::new(Arc::clone(&model), lora_cfg).expect("init LoraTrainer");
@@ -393,8 +396,9 @@ fn main() {
     }
 
     println!(
-        "\nStarting training: epochs={epochs} batch={grad_accum} steps/ep={steps_per_epoch} \
-         total_steps={total_steps} warmup={warmup_steps} peak_lr={peak_lr:.1e} wd={weight_decay}"
+        "\nStarting training: epochs={epochs} batch={grad_accum} micro_batch={micro_batch} \
+         ckpt_seq={ckpt_seq} steps/ep={steps_per_epoch} total_steps={total_steps} \
+         warmup={warmup_steps} peak_lr={peak_lr:.1e} wd={weight_decay}"
     );
 
     let mut order: Vec<usize> = (0..train_ex.len()).collect();
@@ -411,61 +415,57 @@ fn main() {
         let mut ep_loss_sum = 0.0_f64;
         let mut ep_correct = 0_usize;
         let mut ep_tokens = 0_usize;
-        let mut accum_count = 0_usize;
+        let mut n_done = 0_usize;
 
-        for (i, &idx) in order.iter().enumerate() {
-            let ex = &train_ex[idx];
-            let rem = order.len() - i;
-            let micro_bs = if accum_count == 0 {
-                rem.min(grad_accum)
-            } else {
-                // Keep consistent weight for the current partial tail batch
-                let batch_start = i - accum_count;
-                (order.len() - batch_start).min(grad_accum)
-            };
-            let w = 1.0 / (micro_bs as f32);
-            let st = trainer.forward_backward(ex, w).expect("forward_backward");
-            assert!(
-                st.loss.is_finite(),
-                "non-finite loss at ep={ep} i={i}: {}",
-                st.loss
-            );
-            ep_loss_sum += f64::from(st.loss) * (micro_bs as f64);
-            if st.correct {
-                ep_correct += 1;
-            }
-            ep_tokens += ex.seq_len();
-            total_tokens_trained += ex.seq_len();
-            total_examples_trained += 1;
-            accum_count += 1;
-
-            if accum_count == micro_bs {
-                let lr = cosine_lr(global_step, total_steps, warmup_steps, peak_lr);
-                let opt = trainer.optim_step(lr).expect("optim_step");
-                assert!(
-                    opt.grad_norm.is_finite(),
-                    "non-finite grad_norm at step {}",
-                    opt.step
-                );
-                global_step += 1;
-                accum_count = 0;
-
-                if global_step == 1 || global_step.is_multiple_of(25) || i + 1 == order.len() {
-                    let el = t_ep.elapsed().as_secs_f64();
-                    let n_done = i + 1;
-                    println!(
-                        "  [ep {ep}/{epochs} step {global_step:>3}/{total_steps}] \
-                         ex={n_done:>4}/{} train_loss={:.4} train_acc={:.1}% gnorm={:.2} \
-                         lr={:.2e} | {:.1} ms/ex ({:.0} tok/s)",
-                        order.len(),
-                        ep_loss_sum / (n_done as f64),
-                        (ep_correct as f64) * 100.0 / (n_done as f64),
-                        opt.grad_norm,
-                        lr,
-                        (el * 1000.0) / (n_done as f64),
-                        (ep_tokens as f64) / el.max(1e-6),
+        for step_chunk in order.chunks(grad_accum) {
+            let step_bs = step_chunk.len();
+            let w = 1.0 / (step_bs as f32);
+            for mb in step_chunk.chunks(micro_batch) {
+                let batch_refs: Vec<&LoraExample> = mb.iter().map(|&idx| &train_ex[idx]).collect();
+                let weights = vec![w; batch_refs.len()];
+                let stats = trainer
+                    .forward_backward_batch(&batch_refs, &weights)
+                    .expect("forward_backward_batch");
+                for (st, &ex) in stats.iter().zip(&batch_refs) {
+                    assert!(
+                        st.loss.is_finite(),
+                        "non-finite loss at ep={ep} ex={n_done}: {}",
+                        st.loss
                     );
+                    ep_loss_sum += f64::from(st.loss) * (step_bs as f64);
+                    if st.correct {
+                        ep_correct += 1;
+                    }
+                    ep_tokens += ex.seq_len();
+                    total_tokens_trained += ex.seq_len();
+                    total_examples_trained += 1;
+                    n_done += 1;
                 }
+            }
+
+            let lr = cosine_lr(global_step, total_steps, warmup_steps, peak_lr);
+            let opt = trainer.optim_step(lr).expect("optim_step");
+            assert!(
+                opt.grad_norm.is_finite(),
+                "non-finite grad_norm at step {}",
+                opt.step
+            );
+            global_step += 1;
+
+            if global_step == 1 || global_step.is_multiple_of(25) || n_done == order.len() {
+                let el = t_ep.elapsed().as_secs_f64();
+                println!(
+                    "  [ep {ep}/{epochs} step {global_step:>3}/{total_steps}] ex={n_done:>4}/{} \
+                     train_loss={:.4} train_acc={:.1}% gnorm={:.2} lr={:.2e} | {:.1} ms/ex ({:.0} \
+                     tok/s)",
+                    order.len(),
+                    ep_loss_sum / (n_done as f64),
+                    (ep_correct as f64) * 100.0 / (n_done as f64),
+                    opt.grad_norm,
+                    lr,
+                    (el * 1000.0) / (n_done as f64),
+                    (ep_tokens as f64) / el.max(1e-6),
+                );
             }
         }
 
