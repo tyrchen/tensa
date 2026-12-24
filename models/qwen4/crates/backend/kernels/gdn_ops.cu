@@ -2775,3 +2775,422 @@ GDN_DEFINE_VARLEN_PREFILL(gdn_varlen_prefill_batched_int8_native, 2)
 
 #undef GDN_DEFINE_VARLEN_PREFILL
 #undef GDN_VARLEN_PREFILL_ARGS
+
+// ---------------------------------------------------------------------------
+// 9. Equal-Width `W <= 8` Speculative Tree-Verify & Indexed-Row Replay GDN Kernels
+//    (`clade:DES-476` P3, `clade:DES-477` V4-P6 CUDA parity).
+//    - Zero state write during tree verify (`state_in` & `prev_conv_state` stay untouched
+//      until the accepted root-to-node path is replayed via `gdn_gated_delta_replay_rows*`).
+//    - Zero block barriers in `gdn_gated_delta_step*_tree_w8_native` (each lane owns its own
+//      4 columns `lane * 4..+4` in `__shared__ float st_tg[4 * 8 * 128]` = 16 KiB).
+// ---------------------------------------------------------------------------
+namespace gdn_detail {
+
+struct SpecTreeMetaW8 {
+    uint width;
+    uint accepted_len;
+    int parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    uint accepted_rows[8];
+};
+
+}  // namespace gdn_detail
+
+// 9a. Tree-aware Conv1d(K=4) + SiLU + Q/K L2-norm + (g, beta) along each node's ancestor path.
+//     Grid: (32, ceil((2*HK + HV + 1) / 4) * 4, W), Block: (32, 4, 1).
+Q4_KERNEL gdn_conv_silu_qknorm_gbeta_tree_w8_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ proj_all,
+    const bfloat* __restrict__ prev_conv_state,
+    const bfloat* __restrict__ conv_w,
+    const float* __restrict__ a_log,
+    const bfloat* __restrict__ dt_bias,
+    bfloat* __restrict__ q_out,
+    bfloat* __restrict__ k_out,
+    bfloat* __restrict__ v_out,
+    float* __restrict__ g_out,
+    float* __restrict__ beta_out,
+    const gdn_detail::GdnParams p,
+    const gdn_detail::SpecTreeMetaW8 tree
+) {
+    using namespace gdn_detail;
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint head = gid.y;
+    const uint s = gid.z;
+    const uint total_heads = 2u * p.HK + p.HV;
+    if (head > total_heads || s >= tree.width || s >= p.S) {
+        return;
+    }
+
+    if (head == total_heads) {
+        if (lane < p.HV) {
+            const size_t row = size_t(s) * size_t(p.in_stride);
+            const size_t out_idx = size_t(s) * size_t(p.HV) + lane;
+            const float av = float(proj_all[row + p.a_off + lane]) + float(dt_bias[lane]);
+            const float sp = (av > 20.0f) ? av : logf(1.0f + expf(av));
+            const float a_exp = expf(a_log[lane]);
+            g_out[out_idx] = expf(-a_exp * sp);
+            const float bv = float(proj_all[row + p.b_off + lane]);
+            beta_out[out_idx] = 1.0f / (1.0f + expf(-bv));
+        }
+        return;
+    }
+
+    const uint conv_dim = total_heads * p.D;
+    const uint keep = p.conv_k - 1u;
+    const uint elems = p.D >> 5;
+    const uint d_base = lane * elems;
+
+    int tap_node[8];
+    uint tap_hist[8];
+    for (uint k = 0u; k < p.conv_k; ++k) {
+        int cur = int(s);
+        const uint steps = keep - k;
+        uint underflow = 0u;
+        for (uint st = 0u; st < steps; ++st) {
+            if (cur >= 0) {
+                cur = tree.parent[cur];
+                if (cur < 0) {
+                    underflow = 1u;
+                }
+            } else {
+                underflow += 1u;
+            }
+        }
+        tap_node[k] = cur;
+        tap_hist[k] = keep - underflow;
+    }
+
+    float vals[8];
+    float sum_sq = 0.0f;
+    for (uint i = 0u; i < elems; ++i) {
+        const uint ch = head * p.D + d_base + i;
+        const bfloat* cw = conv_w + size_t(ch) * size_t(p.conv_k);
+        float acc = 0.0f;
+        for (uint k = 0u; k < p.conv_k; ++k) {
+            const float x_tap = (tap_node[k] >= 0)
+                ? float(proj_all[size_t(tap_node[k]) * size_t(p.in_stride) + ch])
+                : float(prev_conv_state[size_t(tap_hist[k]) * size_t(conv_dim) + ch]);
+            acc = fmaf(x_tap, float(cw[k]), acc);
+        }
+        const float silu_v = acc / (1.0f + expf(-acc));
+        vals[i] = silu_v;
+        if (head < 2u * p.HK) {
+            sum_sq = fmaf(silu_v, silu_v, sum_sq);
+        }
+    }
+
+    if (head < p.HK) {
+        const float scale = rsqrtf(simd_sum(sum_sq) + 1e-6f) * rsqrtf(float(p.D));
+        const size_t out_base = (size_t(s) * size_t(p.HK) + size_t(head)) * size_t(p.D);
+        if (elems == 4u) {
+            store_bf4(q_out + out_base + d_base,
+                      vals[0] * scale, vals[1] * scale, vals[2] * scale, vals[3] * scale);
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                q_out[out_base + d_base + i] = bfloat(vals[i] * scale);
+            }
+        }
+    } else if (head < 2u * p.HK) {
+        const uint kh = head - p.HK;
+        const float scale = rsqrtf(simd_sum(sum_sq) + 1e-6f);
+        const size_t out_base = (size_t(s) * size_t(p.HK) + size_t(kh)) * size_t(p.D);
+        if (elems == 4u) {
+            store_bf4(k_out + out_base + d_base,
+                      vals[0] * scale, vals[1] * scale, vals[2] * scale, vals[3] * scale);
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                k_out[out_base + d_base + i] = bfloat(vals[i] * scale);
+            }
+        }
+    } else {
+        const uint vh = head - 2u * p.HK;
+        const size_t out_base = (size_t(s) * size_t(p.HV) + size_t(vh)) * size_t(p.D);
+        if (elems == 4u) {
+            store_bf4(v_out + out_base + d_base, vals[0], vals[1], vals[2], vals[3]);
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                v_out[out_base + d_base + i] = bfloat(vals[i]);
+            }
+        }
+    }
+}
+
+// 9b. FP32 Topological Tree Gated-Delta Recurrence (`W <= 8`, `D = 128`, read-only state!).
+//     Grid: (32, D, HV), Block: (32, 4, 1) -> 4 value rows/CTA, 16 KiB SMEM, 0 barriers!
+Q4_KERNEL gdn_gated_delta_step_tree_w8_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const float* __restrict__ state_in,
+    bfloat* __restrict__ y_out,
+    const gdn_detail::GdnParams p,
+    const gdn_detail::SpecTreeMetaW8 tree
+) {
+    using namespace gdn_detail;
+    __shared__ float st_tg[4u * 8u * 128u];
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 tid = thread_position_in_threadgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint dv = gid.y;
+    const uint hv = gid.z;
+    if (dv >= p.D || hv >= p.HV) {
+        return;
+    }
+
+    const uint hk = hv / (p.HV / p.HK);
+    const uint dk = p.D;
+    const uint k_stride = p.HK * dk;
+    const uint v_stride = p.HV * dk;
+    const uint w_lim = min(tree.width, 8u);
+
+    float* my = st_tg + (size_t(tid.y) * 8u * 128u) + size_t(lane) * 4u;
+    const size_t row_off = (size_t(hv) * size_t(dk) + size_t(dv)) * size_t(dk) + size_t(lane) * 4u;
+    const float4 base = __ldcs(reinterpret_cast<const float4*>(state_in + row_off));
+
+    for (uint t = 0u; t < w_lim; ++t) {
+        const int par = tree.parent[t];
+        float sx, sy, sz, sw;
+        if (par < 0) {
+            sx = base.x; sy = base.y; sz = base.z; sw = base.w;
+        } else {
+            const size_t po = size_t(par) * 128u;
+            sx = my[po + 0u]; sy = my[po + 1u]; sz = my[po + 2u]; sw = my[po + 3u];
+        }
+
+        const float gt = g[size_t(t) * size_t(p.HV) + hv];
+        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + size_t(lane) * 4u;
+        const F4 qv = load_bf4(q + qk_off);
+        const F4 kv = load_bf4(k + qk_off);
+
+        sx *= gt; sy *= gt; sz *= gt; sw *= gt;
+        const float kv_part = fmaf(sx, kv.x, fmaf(sy, kv.y, fmaf(sz, kv.z, sw * kv.w)));
+        const float kv_mem = simd_sum(kv_part);
+        const size_t v_idx = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv;
+        const float delta = (float(v[v_idx]) - kv_mem) * bt;
+        sx = fmaf(kv.x, delta, sx);
+        sy = fmaf(kv.y, delta, sy);
+        sz = fmaf(kv.z, delta, sz);
+        sw = fmaf(kv.w, delta, sw);
+        const float y_part = fmaf(sx, qv.x, fmaf(sy, qv.y, fmaf(sz, qv.z, sw * qv.w)));
+        const float y_val = simd_sum(y_part);
+        if (lane == 0u) {
+            y_out[v_idx] = bfloat(y_val);
+        }
+        const size_t co = size_t(t) * 128u;
+        my[co + 0u] = sx; my[co + 1u] = sy; my[co + 2u] = sz; my[co + 3u] = sw;
+    }
+}
+
+// 9c. INT8 Topological Tree Gated-Delta Recurrence (`W <= 8`, `D = 128`, read-only state!).
+Q4_KERNEL gdn_gated_delta_step_int8_tree_w8_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    const uchar* __restrict__ state_in,
+    bfloat* __restrict__ y_out,
+    const gdn_detail::GdnParams p,
+    const gdn_detail::SpecTreeMetaW8 tree
+) {
+    using namespace gdn_detail;
+    __shared__ float st_tg[4u * 8u * 128u];
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 tid = thread_position_in_threadgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint dv = gid.y;
+    const uint hv = gid.z;
+    if (dv >= p.D || hv >= p.HV) {
+        return;
+    }
+
+    const uint hk = hv / (p.HV / p.HK);
+    const uint dk = p.D;
+    const uint k_stride = p.HK * dk;
+    const uint v_stride = p.HV * dk;
+    const uint w_lim = min(tree.width, 8u);
+
+    float* my = st_tg + (size_t(tid.y) * 8u * 128u) + size_t(lane) * 4u;
+    const size_t row_off = (size_t(hv) * size_t(dk) + size_t(dv)) * size_t(dk) + size_t(lane) * 4u;
+    const float4 base = load_state4_int8_cs(state_in, row_off, hv, dv, p.HV, dk);
+
+    for (uint t = 0u; t < w_lim; ++t) {
+        const int par = tree.parent[t];
+        float sx, sy, sz, sw;
+        if (par < 0) {
+            sx = base.x; sy = base.y; sz = base.z; sw = base.w;
+        } else {
+            const size_t po = size_t(par) * 128u;
+            sx = my[po + 0u]; sy = my[po + 1u]; sz = my[po + 2u]; sw = my[po + 3u];
+        }
+
+        const float gt = g[size_t(t) * size_t(p.HV) + hv];
+        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + size_t(lane) * 4u;
+        const F4 qv = load_bf4(q + qk_off);
+        const F4 kv = load_bf4(k + qk_off);
+
+        sx *= gt; sy *= gt; sz *= gt; sw *= gt;
+        const float kv_part = fmaf(sx, kv.x, fmaf(sy, kv.y, fmaf(sz, kv.z, sw * kv.w)));
+        const float kv_mem = simd_sum(kv_part);
+        const size_t v_idx = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv;
+        const float delta = (float(v[v_idx]) - kv_mem) * bt;
+        sx = fmaf(kv.x, delta, sx);
+        sy = fmaf(kv.y, delta, sy);
+        sz = fmaf(kv.z, delta, sz);
+        sw = fmaf(kv.w, delta, sw);
+        const float y_part = fmaf(sx, qv.x, fmaf(sy, qv.y, fmaf(sz, qv.z, sw * qv.w)));
+        const float y_val = simd_sum(y_part);
+        if (lane == 0u) {
+            y_out[v_idx] = bfloat(y_val);
+        }
+        const size_t co = size_t(t) * 128u;
+        my[co + 0u] = sx; my[co + 1u] = sy; my[co + 2u] = sz; my[co + 3u] = sw;
+    }
+}
+
+// 9d. Indexed-Row GDN State Replay (FP32, state-only update skipping `y_out` write!).
+//     Grid: (32, D / 4, HV), Block: (32, 4, 1).
+Q4_KERNEL gdn_gated_delta_replay_rows_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    float* __restrict__ state_inout,
+    const gdn_detail::GdnParams p,
+    const gdn_detail::SpecTreeMetaW8 tree
+) {
+    using namespace gdn_detail;
+    (void)q;
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    constexpr uint NR = 4u;
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint dv0 = gid.y * NR;
+    const uint hv = gid.z;
+    if (dv0 >= p.D || hv >= p.HV) {
+        return;
+    }
+
+    const uint hk = hv / (p.HV / p.HK);
+    const uint dk = p.D;
+    const uint k_stride = p.HK * dk;
+    const uint v_stride = p.HV * dk;
+    const uint n_acc = min(tree.accepted_len, 8u);
+
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    float st[NR][4];
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        const float4 sv = __ldcs(reinterpret_cast<const float4*>(state_inout + row_off));
+        st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
+    }
+
+    for (uint step = 0u; step < n_acc; ++step) {
+        const uint t = tree.accepted_rows[step];
+        const float gt = g[size_t(t) * size_t(p.HV) + hv];
+        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
+        const F4 kv = load_bf4(k + qk_off);
+        const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
+
+#pragma unroll
+        for (uint r = 0u; r < NR; ++r) {
+            st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
+            const float kv_part = fmaf(st[r][0], kv.x, fmaf(st[r][1], kv.y, fmaf(st[r][2], kv.z, st[r][3] * kv.w)));
+            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
+            st[r][0] = fmaf(kv.x, delta, st[r][0]);
+            st[r][1] = fmaf(kv.y, delta, st[r][1]);
+            st[r][2] = fmaf(kv.z, delta, st[r][2]);
+            st[r][3] = fmaf(kv.w, delta, st[r][3]);
+        }
+    }
+
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        __stcs(reinterpret_cast<float4*>(state_inout + row_off),
+               make_float4(st[r][0], st[r][1], st[r][2], st[r][3]));
+    }
+}
+
+// 9e. Indexed-Row GDN State Replay (INT8, state-only update!).
+Q4_KERNEL gdn_gated_delta_replay_rows_int8_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q,
+    const bfloat* __restrict__ k,
+    const bfloat* __restrict__ v,
+    const float* __restrict__ g,
+    const float* __restrict__ beta,
+    uchar* __restrict__ state_inout,
+    const gdn_detail::GdnParams p,
+    const gdn_detail::SpecTreeMetaW8 tree
+) {
+    using namespace gdn_detail;
+    (void)q;
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    constexpr uint NR = 4u;
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint dv0 = gid.y * NR;
+    const uint hv = gid.z;
+    if (dv0 >= p.D || hv >= p.HV) {
+        return;
+    }
+
+    const uint hk = hv / (p.HV / p.HK);
+    const uint dk = p.D;
+    const uint k_stride = p.HK * dk;
+    const uint v_stride = p.HV * dk;
+    const uint n_acc = min(tree.accepted_len, 8u);
+
+    const size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    float st[NR][4];
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        const float4 sv = load_state4_int8_cs(state_inout, row_off, hv, dv0 + r, p.HV, dk);
+        st[r][0] = sv.x; st[r][1] = sv.y; st[r][2] = sv.z; st[r][3] = sv.w;
+    }
+
+    for (uint step = 0u; step < n_acc; ++step) {
+        const uint t = tree.accepted_rows[step];
+        const float gt = g[size_t(t) * size_t(p.HV) + hv];
+        const float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        const size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
+        const F4 kv = load_bf4(k + qk_off);
+        const size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
+
+#pragma unroll
+        for (uint r = 0u; r < NR; ++r) {
+            st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
+            const float kv_part = fmaf(st[r][0], kv.x, fmaf(st[r][1], kv.y, fmaf(st[r][2], kv.z, st[r][3] * kv.w)));
+            const float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
+            st[r][0] = fmaf(kv.x, delta, st[r][0]);
+            st[r][1] = fmaf(kv.y, delta, st[r][1]);
+            st[r][2] = fmaf(kv.z, delta, st[r][2]);
+            st[r][3] = fmaf(kv.w, delta, st[r][3]);
+        }
+    }
+
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        store_state4_int8_cs(state_inout, row_off, hv, dv0 + r, p.HV, dk, lane,
+                             st[r][0], st[r][1], st[r][2], st[r][3]);
+    }
+}

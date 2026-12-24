@@ -44,6 +44,14 @@ pub const DEFAULT_MAX_SPILL_BYTES: u64 = 16_u64 * 1024 * 1024 * 1024;
 const MAX_ASYNC_DIRTY_PAGES: usize = 64;
 
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+static NVME_ASYNC_INFLIGHT_HITS: AtomicU64 = AtomicU64::new(0);
+
+/// Returns the cumulative count of NVMe cold-KV page reads served directly from the
+/// in-flight RAM write-back cache (zero NVMe round-trip).
+#[must_use]
+pub fn nvme_async_inflight_hits() -> u64 {
+    NVME_ASYNC_INFLIGHT_HITS.load(Ordering::Relaxed)
+}
 
 fn async_flush_enabled() -> bool {
     std::env::var("TENSA_NVME_ASYNC_FLUSH")
@@ -233,6 +241,7 @@ impl AsyncFlusher {
                 )));
             }
             dst.copy_from_slice(bytes);
+            NVME_ASYNC_INFLIGHT_HITS.fetch_add(1, Ordering::Relaxed);
             return Ok(true);
         }
         Ok(false)

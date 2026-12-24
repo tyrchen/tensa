@@ -207,3 +207,7 @@ required-features = ["qwen4"]
 [[test]]
 name = "train_api_integration"
 required-features = ["train"]
+
+[[example]]
+name = "multi_agent_bench"
+required-features = ["qwen4"]

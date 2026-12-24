@@ -235,3 +235,65 @@ Q4_KERNEL mtp_scatter_bf16_rows_batched_native(
     ushort4* dst = reinterpret_cast<ushort4*>(desc.ptr);
     dst[i] = src[size_t(desc.row_idx) * size_t(p.row_b4) + i];
 }
+
+namespace mtp_detail {
+struct SpecTreeMetaW8 {
+    uint width;
+    uint accepted_len;
+    int parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    uint accepted_rows[8];
+};
+}  // namespace mtp_detail
+
+Q4_KERNEL gdn_conv_state_rollback_rows_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ prev_conv,
+    const bfloat* __restrict__ saved_proj,
+    bfloat* __restrict__ out_conv,
+    const mtp_detail::ConvRollbackParams p,
+    const mtp_detail::SpecTreeMetaW8 tree
+) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    const uint ch = thread_position_in_grid().x;
+    if (ch >= p.conv_dim) return;
+    const uint acc = tree.accepted_len;
+    for (uint k = 0u; k < p.keep; ++k) {
+        const int t_src = int(acc) - int(p.keep) + int(k);
+        const bfloat v = (t_src < 0)
+            ? prev_conv[size_t(t_src + int(p.keep)) * size_t(p.conv_dim) + ch]
+            : saved_proj[size_t(tree.accepted_rows[t_src]) * size_t(p.in_stride) + ch];
+        out_conv[size_t(k) * size_t(p.conv_dim) + ch] = v;
+    }
+}
+
+Q4_KERNEL ple_state_rollback_rows_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ prev_conv,
+    const bfloat* __restrict__ saved_conv_in,
+    bfloat* __restrict__ out_conv,
+    const int* __restrict__ prev_tail,
+    const int* __restrict__ verify_ids,
+    int* __restrict__ out_tail,
+    const mtp_detail::PleRollbackParams p,
+    const mtp_detail::SpecTreeMetaW8 tree
+) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    const uint ch = thread_position_in_grid().x;
+    const uint acc = tree.accepted_len;
+    if (ch < p.tail_len) {
+        const int t_src = int(acc) - int(p.tail_len) + int(ch);
+        out_tail[ch] = (t_src < 0)
+            ? prev_tail[t_src + int(p.tail_len)]
+            : verify_ids[tree.accepted_rows[t_src]];
+    }
+    if (ch >= p.dim) return;
+    for (uint k = 0u; k < p.conv_keep; ++k) {
+        const int t_src = int(acc) - int(p.conv_keep) + int(k);
+        const bfloat v = (t_src < 0)
+            ? prev_conv[size_t(t_src + int(p.conv_keep)) * size_t(p.dim) + ch]
+            : saved_conv_in[size_t(tree.accepted_rows[t_src]) * size_t(p.dim) + ch];
+        out_conv[size_t(k) * size_t(p.dim) + ch] = v;
+    }
+}

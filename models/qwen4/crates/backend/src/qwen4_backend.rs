@@ -313,6 +313,34 @@ mod cuda_impl {
             assert!(unit.contains("dflash_bf16_gemm"));
             assert!(unit.contains("moe_gate_up_swiglu_qmv_4b_paged"));
             assert!(unit.contains("moe_down_combine_qmv_4b_paged"));
+            // V4-P6 P3/P4/v4 CUDA kernel parity checks:
+            for kernel_name in [
+                "gpu_tree_verify_sample_w8_native",
+                "gdn_conv_state_rollback_rows_native",
+                "ple_state_rollback_rows_native",
+                "ple_ngram_hash_lookup_tree_w8_native",
+                "ple_short_conv_add_tree_w8_native",
+                "qsa_indexer_update_blocks_rows_native",
+                "qsa_indexer_topk_chunk_stage1_native",
+                "qsa_indexer_topk_chunk_stage2_native",
+                "gdn_conv_silu_qknorm_gbeta_tree_w8_native",
+                "gdn_gated_delta_step_tree_w8_native",
+                "gdn_gated_delta_step_int8_tree_w8_native",
+                "gdn_gated_delta_replay_rows_native",
+                "gdn_gated_delta_replay_rows_int8_native",
+                "qsa_qk_norm_rope_kv_write_tree_w8_native",
+                "qsa_dense_sdpa_gated_tree_w8_native",
+                "qsa_compact_tree_kv_native",
+                "qsa_kv_quantize_q8_native",
+                "qsa_kv_dequantize_q8_native",
+                "moe_gate_up_swiglu_qmv_3b",
+                "moe_down_combine_qmv_3b",
+            ] {
+                assert!(
+                    unit.contains(kernel_name),
+                    "CUDA translation unit missing ported kernel `{kernel_name}`"
+                );
+            }
             for &(name, _) in QWEN4_CUDA_BUNDLE.sources {
                 assert!(unit.contains(&format!("#line 1 \"{name}\"")));
             }

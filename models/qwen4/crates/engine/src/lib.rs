@@ -41,7 +41,9 @@ pub use mtp::{
     DinkelbachDepthModel, GrammarDriver, MaskAction, MtpHead, MtpReport, PromptLookupDrafter,
     SamplingConfig, StreamGenerationStats,
 };
-pub use nvme_store::{DEFAULT_MAX_SPILL_BYTES, NvmeColdStore, default_spill_dir};
+pub use nvme_store::{
+    DEFAULT_MAX_SPILL_BYTES, NvmeColdStore, default_spill_dir, nvme_async_inflight_hits,
+};
 pub use paged_kv::{
     EvictedPage, MIN_HOT_PAGES, PAGE_MASK, PAGE_SHIFT, PAGE_TOKENS, PageAllocOutcome, PageFault,
     PageTable, PagedKvConfig, Q4_GROUP_SIZE, QsaKvMode, RemapOutcome,

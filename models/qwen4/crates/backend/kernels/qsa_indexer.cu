@@ -602,3 +602,320 @@ Q4_KERNEL qsa_indexer_score_blocks_q8_native(Q4_GRID_PARAM, const bfloat* __rest
         }
     }
 }
+
+namespace qsa_indexer_detail {
+struct SpecTreeMetaW8 {
+    uint width;
+    uint accepted_len;
+    int parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    uint accepted_rows[8];
+};
+struct QsaChunkTopkParams {
+    uint S;
+    uint n_blocks;
+    uint prev_offset;
+    uint r;
+    uint block_topk;
+    uint chunk_blocks;
+    uint n_chunks;
+    uint pad0;
+};
+__device__ __forceinline__ uint f32_to_ord(float v) {
+    if (!isfinite(v)) return 0u;
+    const uint u = __float_as_uint(v);
+    return ((u & 0x80000000u) != 0u) ? (~u) : (u | 0x80000000u);
+}
+}  // namespace qsa_indexer_detail
+
+Q4_KERNEL qsa_indexer_update_blocks_rows_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ saved_idx_k,
+    const bfloat* __restrict__ k_norm_w,
+    bfloat* __restrict__ pending_k,
+    bfloat* __restrict__ block_keys,
+    const qsa_indexer_detail::IndexerParams p,
+    const qsa_indexer_detail::SpecTreeMetaW8 tree
+) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    const uint lane = thread_index_in_simdgroup();
+    const uint b_rel = thread_position_in_grid().y;
+    const uint prev_blocks = p.prev_offset / p.r;
+    const uint new_blocks = p.n_blocks - prev_blocks;
+    const uint elems = p.head_dim >> 5;
+
+    if (b_rel < new_blocks) {
+        const uint block_idx = prev_blocks + b_rel;
+        const uint first_tok = block_idx * p.r;
+        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const float inv_r = 1.0f / float(p.r);
+        for (uint j = 0u; j < p.r; ++j) {
+            const uint global_t = first_tok + j;
+            const bfloat* src_ptr;
+            if (global_t < p.prev_offset) {
+                const uint pend_slot = global_t - prev_blocks * p.r;
+                src_ptr = pending_k + size_t(pend_slot) * size_t(p.head_dim);
+            } else {
+                const uint acc_step = global_t - p.prev_offset;
+                const uint local_s = tree.accepted_rows[acc_step];
+                src_ptr = saved_idx_k + size_t(local_s) * size_t(p.head_dim);
+            }
+            for (uint i = 0u; i < elems; ++i) {
+                pooled[i] += float(src_ptr[lane + i * 32u]) * inv_r;
+            }
+        }
+        float sq = 0.0f;
+        for (uint i = 0u; i < elems; ++i) sq = fmaf(pooled[i], pooled[i], sq);
+        const float inv_rms = rsqrtf(simd_sum(sq) / float(p.head_dim) + p.eps);
+        bfloat* dst = block_keys + size_t(block_idx) * size_t(p.head_dim);
+        const float n0 = pooled[0] * inv_rms * float(k_norm_w[lane]);
+        const float n1 = pooled[1] * inv_rms * float(k_norm_w[lane + 32u]);
+        const float n2 = pooled[2] * inv_rms * float(k_norm_w[lane + 64u]);
+        const float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
+        const float angle = float(block_idx) * float(p.r) * exp2f(float(lane) * p.log_theta_inv);
+        float sv, cv;
+        sincosf(angle, &sv, &cv);
+        dst[lane] = bfloat(n0 * cv - n1 * sv);
+        dst[lane + 32u] = bfloat(n0 * sv + n1 * cv);
+        dst[lane + 64u] = bfloat(n2);
+        dst[lane + 96u] = bfloat(n3);
+    }
+
+    if (b_rel == 0u) {
+        const uint new_offset = p.prev_offset + tree.accepted_len;
+        const uint tail_start = p.n_blocks * p.r;
+        const uint tail_len = new_offset - tail_start;
+        for (uint j = 0u; j < tail_len; ++j) {
+            const uint global_t = tail_start + j;
+            if (global_t >= p.prev_offset) {
+                const uint acc_step = global_t - p.prev_offset;
+                const uint local_s = tree.accepted_rows[acc_step];
+                const bfloat* src_ptr = saved_idx_k + size_t(local_s) * size_t(p.head_dim);
+                bfloat* dst_p = pending_k + size_t(j) * size_t(p.head_dim);
+                for (uint i = 0u; i < elems; ++i) dst_p[lane + i * 32u] = src_ptr[lane + i * 32u];
+            }
+        }
+    }
+}
+
+Q4_KERNEL qsa_indexer_topk_chunk_stage1_native(
+    Q4_GRID_PARAM,
+    const float* __restrict__ block_scores,
+    float* __restrict__ chunk_scores,
+    int* __restrict__ chunk_ids,
+    const qsa_indexer_detail::QsaChunkTopkParams p
+) {
+    (void)q4_threads_per_grid;
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint tid = thread_index_in_threadgroup();
+    const uint ch = tgid.x;
+    const uint s = tgid.y;
+    if (ch >= p.n_chunks || s >= p.S) return;
+
+    const uint q_pos = p.prev_offset + s;
+    const uint n_complete = (q_pos + 1u) / p.r;
+    const uint b_start = ch * p.chunk_blocks;
+    const uint b_end = min(b_start + p.chunk_blocks, n_complete);
+    const uint k_out = p.block_topk;
+    const size_t dst_base = (size_t(s) * size_t(p.n_chunks) + size_t(ch)) * size_t(k_out);
+    float* dst_sc = chunk_scores + dst_base;
+    int* dst_id = chunk_ids + dst_base;
+    const float* sc_row = block_scores + size_t(s) * size_t(p.n_blocks);
+
+    if (b_start >= b_end) {
+        for (uint i = tid; i < k_out; i += 256u) {
+            dst_sc[i] = -INFINITY;
+            dst_id[i] = -1;
+        }
+        return;
+    }
+    const uint len = b_end - b_start;
+    if (len <= k_out) {
+        for (uint i = tid; i < k_out; i += 256u) {
+            if (i < len) {
+                const uint b = b_start + i;
+                dst_sc[i] = sc_row[b];
+                dst_id[i] = int(b);
+            } else {
+                dst_sc[i] = -INFINITY;
+                dst_id[i] = -1;
+            }
+        }
+        return;
+    }
+
+    __shared__ uint hist[256];
+    __shared__ uint tg_prefix;
+    __shared__ uint tg_mask;
+    __shared__ uint tg_rem;
+    __shared__ uint write_pos;
+    if (tid == 0u) {
+        tg_prefix = 0u;
+        tg_mask = 0u;
+        tg_rem = k_out;
+        write_pos = 0u;
+    }
+    threadgroup_barrier_all();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0u;
+        threadgroup_barrier_all();
+        const uint pfx = tg_prefix;
+        const uint msk = tg_mask;
+        for (uint b = b_start + tid; b < b_end; b += 256u) {
+            const uint key = qsa_indexer_detail::f32_to_ord(sc_row[b]);
+            if ((key & msk) == pfx) {
+                atomicAdd(&hist[(key >> uint(shift)) & 0xFFu], 1u);
+            }
+        }
+        threadgroup_barrier_all();
+        if (tid == 0u) {
+            uint cum = 0u;
+            const uint rem = tg_rem;
+            uint chosen = 0u;
+            for (int bkt = 255; bkt >= 0; --bkt) {
+                const uint c = hist[bkt];
+                if (cum + c >= rem) {
+                    chosen = uint(bkt);
+                    tg_rem = rem - cum;
+                    break;
+                }
+                cum += c;
+            }
+            tg_prefix = pfx | (chosen << uint(shift));
+            tg_mask = msk | (0xFFu << uint(shift));
+        }
+        threadgroup_barrier_all();
+    }
+
+    const uint thresh = tg_prefix;
+    for (uint b = b_start + tid; b < b_end; b += 256u) {
+        const float v = sc_row[b];
+        if (qsa_indexer_detail::f32_to_ord(v) > thresh) {
+            const uint slot = atomicAdd(&write_pos, 1u);
+            if (slot < k_out) {
+                dst_sc[slot] = v;
+                dst_id[slot] = int(b);
+            }
+        }
+    }
+    threadgroup_barrier_all();
+    for (uint b = b_start + tid; b < b_end; b += 256u) {
+        const float v = sc_row[b];
+        if (qsa_indexer_detail::f32_to_ord(v) == thresh) {
+            const uint slot = atomicAdd(&write_pos, 1u);
+            if (slot < k_out) {
+                dst_sc[slot] = v;
+                dst_id[slot] = int(b);
+            }
+        }
+    }
+}
+
+Q4_KERNEL qsa_indexer_topk_chunk_stage2_native(
+    Q4_GRID_PARAM,
+    const float* __restrict__ chunk_scores,
+    const int* __restrict__ chunk_ids,
+    int* __restrict__ tok_indices,
+    const qsa_indexer_detail::QsaChunkTopkParams p
+) {
+    (void)q4_threads_per_grid;
+    const uint s = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup();
+    if (s >= p.S) return;
+
+    const uint q_pos = p.prev_offset + s;
+    const uint n_complete = (q_pos + 1u) / p.r;
+    const uint k_out = p.block_topk;
+    const uint out_stride = (k_out + 1u) * p.r;
+    int* out_row = tok_indices + size_t(s) * size_t(out_stride);
+    if (tid < p.r) {
+        const uint tok = n_complete * p.r + tid;
+        out_row[k_out * p.r + tid] = (tok <= q_pos) ? int(tok) : -1;
+    }
+    const uint total_cands = p.n_chunks * k_out;
+    const size_t src_base = size_t(s) * size_t(total_cands);
+    const float* c_sc = chunk_scores + src_base;
+    const int* c_id = chunk_ids + src_base;
+
+    if (n_complete <= k_out) {
+        for (uint b = tid; b < k_out; b += 256u) {
+            for (uint j = 0u; j < p.r; ++j) {
+                out_row[b * p.r + j] = (b < n_complete) ? int(b * p.r + j) : -1;
+            }
+        }
+        return;
+    }
+
+    __shared__ uint hist[256];
+    __shared__ uint tg_prefix;
+    __shared__ uint tg_mask;
+    __shared__ uint tg_rem;
+    __shared__ uint write_pos;
+    if (tid == 0u) {
+        tg_prefix = 0u;
+        tg_mask = 0u;
+        tg_rem = k_out;
+        write_pos = 0u;
+    }
+    threadgroup_barrier_all();
+
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        hist[tid] = 0u;
+        threadgroup_barrier_all();
+        const uint pfx = tg_prefix;
+        const uint msk = tg_mask;
+        for (uint i = tid; i < total_cands; i += 256u) {
+            if (c_id[i] >= 0) {
+                const uint key = qsa_indexer_detail::f32_to_ord(c_sc[i]);
+                if ((key & msk) == pfx) {
+                    atomicAdd(&hist[(key >> uint(shift)) & 0xFFu], 1u);
+                }
+            }
+        }
+        threadgroup_barrier_all();
+        if (tid == 0u) {
+            uint cum = 0u;
+            const uint rem = tg_rem;
+            uint chosen = 0u;
+            for (int bkt = 255; bkt >= 0; --bkt) {
+                const uint c = hist[bkt];
+                if (cum + c >= rem) {
+                    chosen = uint(bkt);
+                    tg_rem = rem - cum;
+                    break;
+                }
+                cum += c;
+            }
+            tg_prefix = pfx | (chosen << uint(shift));
+            tg_mask = msk | (0xFFu << uint(shift));
+        }
+        threadgroup_barrier_all();
+    }
+
+    const uint thresh = tg_prefix;
+    for (uint i = tid; i < total_cands; i += 256u) {
+        const int bid = c_id[i];
+        if (bid >= 0 && qsa_indexer_detail::f32_to_ord(c_sc[i]) > thresh) {
+            const uint slot = atomicAdd(&write_pos, 1u);
+            if (slot < k_out) {
+                for (uint j = 0u; j < p.r; ++j) {
+                    out_row[slot * p.r + j] = int(uint(bid) * p.r + j);
+                }
+            }
+        }
+    }
+    threadgroup_barrier_all();
+    for (uint i = tid; i < total_cands; i += 256u) {
+        const int bid = c_id[i];
+        if (bid >= 0 && qsa_indexer_detail::f32_to_ord(c_sc[i]) == thresh) {
+            const uint slot = atomicAdd(&write_pos, 1u);
+            if (slot < k_out) {
+                for (uint j = 0u; j < p.r; ++j) {
+                    out_row[slot * p.r + j] = int(uint(bid) * p.r + j);
+                }
+            }
+        }
+    }
+}

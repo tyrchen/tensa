@@ -1877,6 +1877,299 @@ Q4_KERNEL moe_down_combine_qmv_4b_paged(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Opt-in 3-bit g64 Mixed-Precision Routed MoE Kernels (`clade:DES-477` V4-P5/P6)
+// Matches the fixed `NR = 2` (gate/up) and `NR = 4` (down) launcher geometry in
+// `kernels/mod.rs` using vectorized 32-bit `uint3` / 16-bit `ushort3` loads.
+// ---------------------------------------------------------------------------
+namespace moe_3b_detail {
+
+__device__ __forceinline__ void unpack_8_u3(const uchar* ptr, float (&w)[8]) {
+    const uint bits24 = uint(ptr[0]) | (uint(ptr[1]) << 8) | (uint(ptr[2]) << 16);
+    w[0] = float(bits24 & 0x7u);
+    w[1] = float((bits24 >> 3) & 0x7u);
+    w[2] = float((bits24 >> 6) & 0x7u);
+    w[3] = float((bits24 >> 9) & 0x7u);
+    w[4] = float((bits24 >> 12) & 0x7u);
+    w[5] = float((bits24 >> 15) & 0x7u);
+    w[6] = float((bits24 >> 18) & 0x7u);
+    w[7] = float((bits24 >> 21) & 0x7u);
+}
+
+__device__ __forceinline__ float dot_16_u3_ushort3(const ushort* sp, const float (&x)[16]) {
+    const uint s0 = uint(sp[0]);
+    const uint s1 = uint(sp[1]);
+    const uint s2 = uint(sp[2]);
+    const uint lo = s0 | ((s1 & 0xFFu) << 16);
+    const uint hi = (s1 >> 8) | (s2 << 8);
+    const float a0 = fmaf(float(lo & 7u), x[0], fmaf(float((lo >> 6) & 7u), x[2],
+                     fmaf(float((lo >> 12) & 7u), x[4], float((lo >> 18) & 7u) * x[6])));
+    const float a1 = fmaf(float((lo >> 3) & 7u), x[1], fmaf(float((lo >> 9) & 7u), x[3],
+                     fmaf(float((lo >> 15) & 7u), x[5], float((lo >> 21) & 7u) * x[7])));
+    const float b0 = fmaf(float(hi & 7u), x[8], fmaf(float((hi >> 6) & 7u), x[10],
+                     fmaf(float((hi >> 12) & 7u), x[12], float((hi >> 18) & 7u) * x[14])));
+    const float b1 = fmaf(float((hi >> 3) & 7u), x[9], fmaf(float((hi >> 9) & 7u), x[11],
+                     fmaf(float((hi >> 15) & 7u), x[13], float((hi >> 21) & 7u) * x[15])));
+    return (a0 + a1) + (b0 + b1);
+}
+
+__device__ __forceinline__ float dot_32_u3_uint3(const uint* wp, const float (&x)[32]) {
+    const uint u0 = wp[0];
+    const uint u1 = wp[1];
+    const uint u2 = wp[2];
+    const float d0 = fmaf(float(u0 & 7u), x[0], fmaf(float((u0 >> 6) & 7u), x[2],
+                     fmaf(float((u0 >> 12) & 7u), x[4], fmaf(float((u0 >> 18) & 7u), x[6],
+                     float((u0 >> 24) & 7u) * x[8]))));
+    const float d1 = fmaf(float((u0 >> 3) & 7u), x[1], fmaf(float((u0 >> 9) & 7u), x[3],
+                     fmaf(float((u0 >> 15) & 7u), x[5], fmaf(float((u0 >> 21) & 7u), x[7],
+                     float((u0 >> 27) & 7u) * x[9]))));
+    const uint w10 = (u0 >> 30) | ((u1 & 1u) << 2);
+    const float d2 = fmaf(float(w10), x[10], fmaf(float((u1 >> 4) & 7u), x[12],
+                     fmaf(float((u1 >> 10) & 7u), x[14], fmaf(float((u1 >> 16) & 7u), x[16],
+                     fmaf(float((u1 >> 22) & 7u), x[18], float((u1 >> 28) & 7u) * x[20])))));
+    const float d3 = fmaf(float((u1 >> 1) & 7u), x[11], fmaf(float((u1 >> 7) & 7u), x[13],
+                     fmaf(float((u1 >> 13) & 7u), x[15], fmaf(float((u1 >> 19) & 7u), x[17],
+                     float((u1 >> 25) & 7u) * x[19]))));
+    const uint w21 = (u1 >> 31) | ((u2 & 3u) << 1);
+    const float d4 = fmaf(float((u2 >> 2) & 7u), x[22], fmaf(float((u2 >> 8) & 7u), x[24],
+                     fmaf(float((u2 >> 14) & 7u), x[26], fmaf(float((u2 >> 20) & 7u), x[28],
+                     float((u2 >> 26) & 7u) * x[30]))));
+    const float d5 = fmaf(float(w21), x[21], fmaf(float((u2 >> 5) & 7u), x[23],
+                     fmaf(float((u2 >> 11) & 7u), x[25], fmaf(float((u2 >> 17) & 7u), x[27],
+                     fmaf(float((u2 >> 23) & 7u), x[29], float((u2 >> 29) & 7u) * x[31])))));
+    return ((d0 + d1) + (d2 + d3)) + (d4 + d5);
+}
+
+}  // namespace moe_3b_detail
+
+Q4_KERNEL moe_gate_up_swiglu_qmv_3b(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ x,
+    const int* __restrict__ top_idx,
+    const uchar* __restrict__ gate_w,
+    const bfloat* __restrict__ gate_s,
+    const bfloat* __restrict__ gate_b,
+    const uchar* __restrict__ up_w,
+    const bfloat* __restrict__ up_s,
+    const bfloat* __restrict__ up_b,
+    bfloat* __restrict__ inter_out,
+    const moe_detail::MoeParams p
+) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    constexpr uint NR = 2u;
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint row0 = gid.y * NR;
+    const uint slot_global = gid.z;
+    if (row0 >= p.I || slot_global >= p.S * p.top_k) {
+        return;
+    }
+
+    const uint s = slot_global / p.top_k;
+    const uint expert = static_cast<uint>(top_idx[slot_global]);
+    const uint K = p.D;
+    const uint g_shift = moe_detail::ctz(p.G);
+    const uint n_groups = K >> g_shift;
+    const size_t row_bytes = (size_t(K) * 3u) >> 3;
+    const size_t expert_w_off = size_t(expert) * size_t(p.I) * row_bytes;
+    const size_t expert_sb_off = size_t(expert) * size_t(p.I) * size_t(n_groups);
+
+    const bfloat* xs = x + size_t(s) * size_t(K);
+    float g_acc[NR] = {0.0f, 0.0f};
+    float u_acc[NR] = {0.0f, 0.0f};
+
+    const uchar* gw_r[NR];
+    const bfloat* gs_r[NR];
+    const bfloat* gb_r[NR];
+    const uchar* uw_r[NR];
+    const bfloat* us_r[NR];
+    const bfloat* ub_r[NR];
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const uint row = min(row0 + r, p.I - 1u);
+        gw_r[r] = gate_w + expert_w_off + size_t(row) * row_bytes;
+        gs_r[r] = gate_s + expert_sb_off + size_t(row) * size_t(n_groups);
+        gb_r[r] = gate_b + expert_sb_off + size_t(row) * size_t(n_groups);
+        uw_r[r] = up_w + expert_w_off + size_t(row) * row_bytes;
+        us_r[r] = up_s + expert_sb_off + size_t(row) * size_t(n_groups);
+        ub_r[r] = up_b + expert_sb_off + size_t(row) * size_t(n_groups);
+    }
+
+    if ((K & 1023u) == 0u && p.G >= 32u) {
+        for (uint k_base = 0u; k_base < K; k_base += 1024u) {
+            const uint k_idx = k_base + lane * 32u;
+            float xv[32];
+            float x_sum = 0.0f;
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                moe_detail::load_bf16x4(xs + k_idx + i * 4u, xv + i * 4u);
+                x_sum += (xv[i * 4u + 0u] + xv[i * 4u + 1u]) + (xv[i * 4u + 2u] + xv[i * 4u + 3u]);
+            }
+            const uint g_idx = k_idx >> g_shift;
+            const size_t k_byte = (size_t(k_idx) >> 3) * 3u;
+#pragma unroll
+            for (uint r = 0u; r < NR; ++r) {
+                const float dg = moe_3b_detail::dot_32_u3_uint3(
+                    reinterpret_cast<const uint*>(gw_r[r] + k_byte), xv);
+                g_acc[r] = fmaf(dg, float(gs_r[r][g_idx]), fmaf(x_sum, float(gb_r[r][g_idx]), g_acc[r]));
+                const float du = moe_3b_detail::dot_32_u3_uint3(
+                    reinterpret_cast<const uint*>(uw_r[r] + k_byte), xv);
+                u_acc[r] = fmaf(du, float(us_r[r][g_idx]), fmaf(x_sum, float(ub_r[r][g_idx]), u_acc[r]));
+            }
+        }
+    } else {
+        for (uint k_base = 0u; k_base < K; k_base += 256u) {
+            const uint k_idx = k_base + lane * 8u;
+            if (k_idx < K) {
+                float xv[8];
+                moe_detail::load_bf16x8(xs + k_idx, xv);
+                const float x_sum = ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                const uint g_idx = k_idx >> g_shift;
+                const size_t k_byte = (size_t(k_idx) >> 3) * 3u;
+#pragma unroll
+                for (uint r = 0u; r < NR; ++r) {
+                    float wv[8];
+                    moe_3b_detail::unpack_8_u3(gw_r[r] + k_byte, wv);
+                    const float dg0 = fmaf(wv[0], xv[0], fmaf(wv[2], xv[2], fmaf(wv[4], xv[4], wv[6] * xv[6])));
+                    const float dg1 = fmaf(wv[1], xv[1], fmaf(wv[3], xv[3], fmaf(wv[5], xv[5], wv[7] * xv[7])));
+                    g_acc[r] = fmaf(dg0 + dg1, float(gs_r[r][g_idx]), fmaf(x_sum, float(gb_r[r][g_idx]), g_acc[r]));
+
+                    moe_3b_detail::unpack_8_u3(uw_r[r] + k_byte, wv);
+                    const float du0 = fmaf(wv[0], xv[0], fmaf(wv[2], xv[2], fmaf(wv[4], xv[4], wv[6] * xv[6])));
+                    const float du1 = fmaf(wv[1], xv[1], fmaf(wv[3], xv[3], fmaf(wv[5], xv[5], wv[7] * xv[7])));
+                    u_acc[r] = fmaf(du0 + du1, float(us_r[r][g_idx]), fmaf(x_sum, float(ub_r[r][g_idx]), u_acc[r]));
+                }
+            }
+        }
+    }
+
+    const size_t out_base = size_t(slot_global) * size_t(p.I);
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const float gv = simd_sum(g_acc[r]);
+        const float uv = simd_sum(u_acc[r]);
+        if (lane == 0u && (row0 + r) < p.I) {
+            inter_out[out_base + row0 + r] = bfloat(q4_silu(gv) * uv);
+        }
+    }
+}
+
+Q4_KERNEL moe_down_combine_qmv_3b(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ inter,
+    const int* __restrict__ top_idx,
+    const float* __restrict__ top_weights,
+    const uchar* __restrict__ down_w,
+    const bfloat* __restrict__ down_s,
+    const bfloat* __restrict__ down_b,
+    const bfloat* __restrict__ shared_out,
+    const bfloat* __restrict__ shared_gate_logit,
+    bfloat* __restrict__ out,
+    const moe_detail::MoeParams p
+) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    constexpr uint NR = 4u;
+    const uint lane = thread_index_in_simdgroup();
+    const uint3 gid = thread_position_in_grid();
+    const uint row0 = gid.y * NR;
+    const uint s = gid.z;
+    if (row0 >= p.D || s >= p.S) {
+        return;
+    }
+
+    const uint K = p.I;
+    const uint g_shift = moe_detail::ctz(p.G);
+    const uint n_groups = K >> g_shift;
+    const size_t row_bytes = (size_t(K) * 3u) >> 3;
+    const size_t expert_w_stride = size_t(p.D) * row_bytes;
+    const size_t expert_sb_stride = size_t(p.D) * size_t(n_groups);
+
+    size_t row_w_offs[NR];
+    size_t row_sb_offs[NR];
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const uint row = min(row0 + r, p.D - 1u);
+        row_w_offs[r] = size_t(row) * row_bytes;
+        row_sb_offs[r] = size_t(row) * size_t(n_groups);
+    }
+
+    float acc[NR] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    if (K == 512u) {
+        const uint k_idx = lane * 16u;
+        const uint g_idx = k_idx >> g_shift;
+        const size_t k_byte = size_t(lane) * 6u;
+        for (uint slot = 0u; slot < p.top_k; ++slot) {
+            const uint slot_global = s * p.top_k + slot;
+            const uint expert = static_cast<uint>(top_idx[slot_global]);
+            const float wt = top_weights[slot_global];
+
+            const bfloat* xs = inter + size_t(slot_global) * 512u + k_idx;
+            float xv[16];
+            float x_sum = 0.0f;
+#pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                moe_detail::load_bf16x4(xs + i * 4u, xv + i * 4u);
+                x_sum += (xv[i * 4u + 0u] + xv[i * 4u + 1u]) + (xv[i * 4u + 2u] + xv[i * 4u + 3u]);
+            }
+
+            const uchar* ew_base = down_w + size_t(expert) * expert_w_stride + k_byte;
+            const bfloat* es_base = down_s + size_t(expert) * expert_sb_stride + g_idx;
+            const bfloat* eb_base = down_b + size_t(expert) * expert_sb_stride + g_idx;
+#pragma unroll
+            for (uint r = 0u; r < NR; ++r) {
+                const float dot = moe_3b_detail::dot_16_u3_ushort3(
+                    reinterpret_cast<const ushort*>(ew_base + row_w_offs[r]), xv);
+                const float sc = float(es_base[row_sb_offs[r]]);
+                const float bi = float(eb_base[row_sb_offs[r]]);
+                acc[r] = fmaf(wt, fmaf(dot, sc, x_sum * bi), acc[r]);
+            }
+        }
+    } else {
+        for (uint slot = 0u; slot < p.top_k; ++slot) {
+            const uint slot_global = s * p.top_k + slot;
+            const uint expert = static_cast<uint>(top_idx[slot_global]);
+            const float wt = top_weights[slot_global];
+
+            const bfloat* xs = inter + size_t(slot_global) * size_t(K);
+            const size_t ew = size_t(expert) * expert_w_stride;
+            const size_t esb = size_t(expert) * expert_sb_stride;
+
+            for (uint k_base = 0u; k_base < K; k_base += 256u) {
+                const uint k_idx = k_base + lane * 8u;
+                if (k_idx < K) {
+                    float xv[8];
+                    moe_detail::load_bf16x8(xs + k_idx, xv);
+                    const float x_sum = ((xv[0] + xv[1]) + (xv[2] + xv[3])) + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                    const uint g_idx = k_idx >> g_shift;
+                    const size_t k_byte = (size_t(k_idx) >> 3) * 3u;
+#pragma unroll
+                    for (uint r = 0u; r < NR; ++r) {
+                        float wv[8];
+                        moe_3b_detail::unpack_8_u3(down_w + ew + row_w_offs[r] + k_byte, wv);
+                        const float d0 = fmaf(wv[0], xv[0], fmaf(wv[2], xv[2], fmaf(wv[4], xv[4], wv[6] * xv[6])));
+                        const float d1 = fmaf(wv[1], xv[1], fmaf(wv[3], xv[3], fmaf(wv[5], xv[5], wv[7] * xv[7])));
+                        const float sc = float(down_s[esb + row_sb_offs[r] + g_idx]);
+                        const float bi = float(down_b[esb + row_sb_offs[r] + g_idx]);
+                        acc[r] = fmaf(wt, fmaf(d0 + d1, sc, x_sum * bi), acc[r]);
+                    }
+                }
+            }
+        }
+    }
+
+    const float sg = q4_sigmoid(static_cast<float>(shared_gate_logit[s]));
+    const size_t out_base = size_t(s) * size_t(p.D);
+#pragma unroll
+    for (uint r = 0u; r < NR; ++r) {
+        const float routed = simd_sum(acc[r]);
+        if (lane == 0u && (row0 + r) < p.D) {
+            const float sh = float(shared_out[out_base + row0 + r]);
+            out[out_base + row0 + r] = bfloat(fmaf(sg, sh, routed));
+        }
+    }
+}
+
 #undef MOE_OPS_DEFINE_SHARED_FUSED
 #undef MOE_OPS_SHARED_ARGS
 #undef MOE_OPS_SHARED_PARAMS

@@ -1087,3 +1087,185 @@ Q4_KERNEL gpu_mtp_verify_sample_batched_native(
                                               draft_dist, out_tok_ids, out_accepted, p,
                                               threadgroup_position_in_grid().x);
 }
+
+namespace sampler_detail {
+
+struct SpecTreeSampleW8 {
+    uint width;
+    uint v;
+    uint use_vocab_map;
+    uint stage_salt;
+    uint child_count[8];
+    uint child_toks[8][8];
+};
+
+__device__ __forceinline__ void tree_verify_sample_w8(
+    const bfloat* __restrict__ logits_bf16,
+    const BatchedSampleSlotDesc* __restrict__ slot_descs,
+    const uint* __restrict__ vocab_map,
+    uint* __restrict__ out_tok_ids,
+    const SpecTreeSampleW8& tp,
+    uint u) {
+    __shared__ float sg_max[NSG];
+    __shared__ uint sg_idx[NSG];
+    __shared__ uint hist_cnt[NBINS];
+    __shared__ float hist_prob[NBINS];
+    __shared__ float tg_delta_cut;
+    __shared__ float tg_child_w[8];
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    if (u >= tp.width || u >= 8u) {
+        return;
+    }
+
+    const BatchedSampleSlotDesc sd = slot_descs[u];
+    const usize row_base = usize(u) * usize(tp.v);
+    const uchar* raw = reinterpret_cast<const uchar*>(logits_bf16);
+
+    float my_best = neg_inf();
+    uint my_arg = 0u;
+    scan_row(raw, row_base, tp.v, 0u, tid, [&](uint i, float v) {
+        if (v > my_best) {
+            my_best = v;
+            my_arg = i;
+        }
+        return false;
+    });
+    float max_logit = neg_inf();
+    uint argmax_id = 0u;
+    block_argmax_kv(my_best, my_arg, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
+    const uint argmax_orig =
+        (tp.use_vocab_map != 0u && argmax_id < tp.v) ? vocab_map[argmax_id] : argmax_id;
+
+    if (sd.inv_temp <= 0.0f || !is_finite(max_logit)) {
+        if (tid == 0u) {
+            out_tok_ids[u] = argmax_orig;
+        }
+        return;
+    }
+
+    hist_cnt[tid] = 0u;
+    hist_prob[tid] = 0.0f;
+    if (tid < 8u) {
+        tg_child_w[tid] = 0.0f;
+    }
+    threadgroup_barrier_all();
+
+    const float min_p_cut = (sd.min_p > 0.0f && sd.min_p < 1.0f) ? (-logf(sd.min_p)) : 1e9f;
+    float local_sum = 0.0f;
+    scan_row(raw, row_base, tp.v, 0u, tid, [&](uint, float val) {
+        if (is_finite(val)) {
+            const float delta = (max_logit - val) * sd.inv_temp;
+            local_sum += expf(-delta);
+            if (delta <= min_p_cut) {
+                const uint bin = (delta >= MAX_DELTA) ? (NBINS - 1u) : uint(delta * BIN_SCALE);
+                atomicAdd(&hist_cnt[bin], 1u);
+            }
+        }
+        return false;
+    });
+    const float total_sum = fmaxf(block_sum(local_sum, lane, sg_id, sg_max), 1e-30f);
+
+    const uint bin_c = hist_cnt[tid];
+    hist_prob[tid] = float(bin_c) * expf(-(float(tid) + 0.5f) / BIN_SCALE);
+    threadgroup_barrier_all();
+
+    if (tid == 0u) {
+        tg_delta_cut = histogram_cutoff(hist_cnt, hist_prob, sd.top_k, sd.top_p, total_sum, min_p_cut);
+    }
+    threadgroup_barrier_all();
+    const float delta_cut = tg_delta_cut;
+
+    const uint m = min(tp.child_count[u], 7u);
+    uint c_tok[7];
+#pragma unroll
+    for (uint j = 0u; j < 7u; ++j) {
+        c_tok[j] = (j < m) ? tp.child_toks[u][j] : MTP_EMPTY_TOK;
+    }
+
+    float my_kept = 0.0f;
+    float best_comp_g = neg_inf();
+    uint best_comp_tok = argmax_orig;
+    const uint comp_salt = tp.stage_salt ^ 0x5A5A5A5Au;
+
+    scan_row(raw, row_base, tp.v, 0u, tid, [&](uint i, float val) {
+        if (is_finite(val)) {
+            const float delta = (max_logit - val) * sd.inv_temp;
+            if (delta <= delta_cut) {
+                const float w = expf(-delta);
+                my_kept += w;
+                const uint orig = (tp.use_vocab_map != 0u) ? vocab_map[i] : i;
+                int matched = -1;
+                for (uint j = 0u; j < m; ++j) {
+                    if (orig == c_tok[j]) {
+                        matched = int(j);
+                        break;
+                    }
+                }
+                if (matched >= 0) {
+                    tg_child_w[uint(matched)] = w;
+                } else {
+                    const float u_g = philox_u01(sd.rng_seed, comp_salt, orig);
+                    const float g_key = -delta - logf(-logf(u_g));
+                    if (g_key > best_comp_g) {
+                        best_comp_g = g_key;
+                        best_comp_tok = orig;
+                    }
+                }
+            }
+        }
+        return false;
+    });
+
+    const float kept_total = fmaxf(block_sum(my_kept, lane, sg_id, sg_max), 1e-30f);
+    float comp_max = neg_inf();
+    uint comp_tok = argmax_orig;
+    block_argmax_kv(best_comp_g, best_comp_tok, lane, sg_id, sg_max, sg_idx, comp_max, comp_tok);
+    threadgroup_barrier_all();
+
+    if (tid == 0u) {
+        float child_sum = 0.0f;
+        uint last_pos_j = 0u;
+        for (uint j = 0u; j < m; ++j) {
+            if (tg_child_w[j] > 0.0f) {
+                child_sum += tg_child_w[j];
+                last_pos_j = j;
+            }
+        }
+        const float u_acc = philox_u01(sd.rng_seed, tp.stage_salt ^ 0xA5A5A5A5u, u);
+        const float target_mass = u_acc * kept_total;
+        if (child_sum > 0.0f && (target_mass < child_sum || !is_finite(comp_max))) {
+            const float draw_mass = fminf(target_mass, child_sum);
+            float cum = 0.0f;
+            uint picked = last_pos_j;
+            for (uint j = 0u; j < m; ++j) {
+                const float wj = tg_child_w[j];
+                if (wj > 0.0f) {
+                    cum += wj;
+                    if (cum >= draw_mass) {
+                        picked = j;
+                        break;
+                    }
+                }
+            }
+            out_tok_ids[u] = c_tok[picked];
+        } else {
+            out_tok_ids[u] = is_finite(comp_max) ? comp_tok : argmax_orig;
+        }
+    }
+}
+
+}  // namespace sampler_detail
+
+// Grid (threadgroups): (width, 1, 1), block (256, 1, 1).
+Q4_KERNEL gpu_tree_verify_sample_w8_native(
+    Q4_GRID_PARAM, const bfloat* __restrict__ logits_bf16,
+    const sampler_detail::BatchedSampleSlotDesc* __restrict__ slot_descs,
+    const uint* __restrict__ vocab_map, uint* __restrict__ out_tok_ids,
+    const sampler_detail::SpecTreeSampleW8 tp) {
+    (void)q4_threads_per_grid;
+    sampler_detail::tree_verify_sample_w8(logits_bf16, slot_descs, vocab_map, out_tok_ids, tp,
+                                          threadgroup_position_in_grid().x);
+}
