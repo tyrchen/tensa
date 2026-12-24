@@ -34,6 +34,7 @@ use crate::{
     lora::{CausalLoraConfig, CausalLoraTrainer, LoraTarget, SplitMix64},
     model::{BaseQuantMode, CausalLmModel},
     sampler::{CausalSampler, SamplingParams},
+    telemetry::{MetricRecord, MetricsWriter, ModelCardSpec, write_model_card},
     tok_cache::SftDataset,
 };
 
@@ -602,6 +603,7 @@ where
     let mut epochs_completed = 0_usize;
 
     let mut active_mb = cfg.micro_batch.max(1);
+    let metrics_writer = MetricsWriter::create(&cfg.out_dir).ok();
 
     for epoch in 0..cfg.epochs {
         if cancel_flag.load(Ordering::Acquire) {
@@ -683,6 +685,15 @@ where
             #[allow(clippy::cast_precision_loss)]
             let progress = ((opt.step as f64) / (total_steps.max(1) as f64)).clamp(0.0, 1.0);
 
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(opt.step, epoch + 1, "train");
+                rec.nll = Some(mean_nll);
+                rec.lr = Some(opt.lr);
+                rec.grad_norm = Some(f64::from(opt.grad_norm));
+                rec.tok_per_sec = Some(tok_per_sec);
+                let _ = mw.append(&rec);
+            }
+
             on_event(TrainJobEvent::Step {
                 epoch: epoch + 1,
                 epochs: cfg.epochs,
@@ -717,6 +728,11 @@ where
             }
             if cfg.early_stop_patience > 0 && stale_epochs >= cfg.early_stop_patience {
                 early_stopped = true;
+            }
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(trainer.step(), epoch + 1, "eval");
+                rec.nll = Some(val_nll);
+                let _ = mw.append(&rec);
             }
             on_event(TrainJobEvent::Eval {
                 epoch: epoch + 1,
@@ -761,7 +777,13 @@ where
         }
     }
 
+    let saved_metrics = metrics_writer
+        .as_ref()
+        .and_then(MetricsWriter::snapshot_bytes);
     trainer.export_peft(&cfg.out_dir, "sft-job")?;
+    if let (Some(mw), Some(bytes)) = (&metrics_writer, saved_metrics.as_deref()) {
+        let _ = mw.restore_bytes(bytes);
+    }
 
     let elapsed_secs = t0.elapsed().as_secs_f64();
     let report = SftJobReport {
@@ -781,8 +803,34 @@ where
         comparisons: comparisons.clone(),
     };
 
-    // Persist human- & UI-readable eval report right alongside the PEFT adapter
+    // Persist human- & UI-readable eval report + HuggingFace Model Card (`README.md`) +
+    // `train_config.json` right alongside the PEFT adapter.
     write_eval_report(&cfg.out_dir, &report)?;
+    let quant_label = match model.layers.first().map(|l| &l.q_proj) {
+        Some(crate::model::LinearWeight::Quant(q)) if q.bits == 4 => "q4",
+        Some(crate::model::LinearWeight::Quant(_)) => "q8",
+        _ => "bf16",
+    };
+    let _ = write_model_card(
+        &cfg.out_dir,
+        &ModelCardSpec {
+            mode: "sft".to_owned(),
+            base_model: model.config().model_type.clone(),
+            quant: quant_label.to_owned(),
+            rank: cfg.rank,
+            alpha: cfg.alpha,
+            epochs: epochs_completed,
+            steps: trainer.step(),
+            lr: cfg.lr,
+            train_examples: train_indices.len(),
+            val_examples: val_len,
+            initial_loss: report.initial_train_nll,
+            final_loss: report.final_train_nll,
+            best_val_nll,
+            elapsed_secs,
+            comparisons: comparisons.clone(),
+        },
+    );
 
     on_event(TrainJobEvent::Completed {
         out_dir: report.out_dir.clone(),

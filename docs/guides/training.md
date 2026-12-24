@@ -60,6 +60,20 @@ tensa data pack \
   --model qwen3-1.7b \
   --out ./alpaca-qwen3.tok.safetensors
 
+# Audit a dataset BEFORE burning GPU time (true token lengths, truncation rate, wiped answers, duplicates)
+tensa data inspect \
+  --data tickets.jsonl --model qwen3-1.7b --max-seq-len 512 --fix-out tickets_clean.jsonl
+
+# Quantitative offline evaluation comparing Base vs multiple PEFT adapters (+ regression list vs Base)
+tensa eval \
+  --model qwen3-1.7b --data test.parquet \
+  --adapter v1=./peft_v1 --adapter v2=./peft_v2 \
+  --metric json-keys:category,priority --out ./eval_results.json
+
+# Version-controlled YAML training recipes (writes metrics.jsonl + HuggingFace README.md Model Card)
+tensa train init --out train.yaml
+tensa train run --config train.yaml
+
 # Push any local adapter, merged model, or dataset file/directory to HuggingFace Hub
 tensa push --path ./my_adapter --repo your-org/ticket-lora --private
 tensa push --path ./alpaca-qwen3.tok.safetensors --repo your-org/alpaca-tok --dataset

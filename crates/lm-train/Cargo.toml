@@ -16,6 +16,7 @@ cuda = ["tensa-ops/cuda", "dep:tensa-cuda"]
 
 [dependencies]
 blake3.workspace = true
+config.workspace = true
 half.workspace = true
 memmap2.workspace = true
 minijinja.workspace = true

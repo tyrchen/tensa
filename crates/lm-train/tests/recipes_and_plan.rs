@@ -1164,6 +1164,10 @@ fn test_should_stream_mmap_tok_cache_and_evaluate_base_vs_tuned_on_gpu() {
     )
     .expect("streaming mmap SFT job");
     assert!(report.final_train_nll < report.initial_train_nll);
+    assert!(out_dir.join("metrics.jsonl").is_file());
+    assert!(out_dir.join("train_config.json").is_file());
+    let readme = std::fs::read_to_string(out_dir.join("README.md")).unwrap();
+    assert!(readme.contains("library_name: peft"));
 
     // Evaluate base vs trained adapter on the exact same GPU model instance
     let eval_rep = run_eval_suite(

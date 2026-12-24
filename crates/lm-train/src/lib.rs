@@ -29,10 +29,12 @@ pub mod lora;
 pub mod merge;
 pub mod model;
 pub mod plan;
+pub mod recipe_config;
 pub mod recipes;
 pub mod reward;
 pub mod rl;
 pub mod sampler;
+pub mod telemetry;
 pub mod template;
 pub mod tok_cache;
 
@@ -69,6 +71,7 @@ pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
     estimate_training_plan,
 };
+pub use recipe_config::TrainRecipeConfig;
 pub use recipes::{
     CartridgeConfig, CartridgeExample, CartridgeStepStats, CartridgeTrainer, ModelRouter,
     ModelRouterConfig, RouterEvalMetrics, RouterExample, RouterPrediction, RouterSpec,
@@ -82,6 +85,9 @@ pub use rl::{
 };
 pub use sampler::{
     CausalSampler, GeneratedRollout, SampledToken, SamplingParams, sample_from_logits_f64,
+};
+pub use telemetry::{
+    MetricRecord, MetricsWriter, ModelCardSpec, RlCollapseMonitor, write_model_card,
 };
 pub use template::ChatTemplate;
 pub use tok_cache::{

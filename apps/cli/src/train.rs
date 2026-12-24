@@ -27,14 +27,15 @@ use tensa_lm_train::{
     CartridgeTrainer, CausalExample, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel,
     CausalLoraConfig, CausalLoraTrainer, ChatMessage, DetectedDatasetKind, EvalCandidateSpec,
     ExternalRewardVerifier, GenerativeGrpoConfig, GenerativeGrpoTrainer,
-    LoraTarget as LmLoraTarget, ModelRouter, ModelRouterConfig, RewardVerifier, RouterSpec,
-    SamplingParams, SftDataset, SftJobConfig, SplitMix64, TrainJobEvent, TrainPlanMode,
-    TrainPlanRequest, compute_tokenizer_fingerprint, count_jsonl_examples, dedup_jsonl_file,
-    default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind, dpo_step_batch,
-    estimate_training_plan, extract_truncated_hidden, inspect_sft_dataset_from_model_dir,
-    load_dpo_jsonl, load_grpo_jsonl, load_or_build_tokenized_dataset, load_router_jsonl,
-    load_sft_jsonl_with_template, merge_peft_to_safetensors, pack_indices_by_token_budget,
-    pack_sft_dataset_from_model_dir, run_eval_suite, run_sft_job_dataset, run_with_oom_backoff,
+    LoraTarget as LmLoraTarget, MetricRecord, MetricsWriter, ModelCardSpec, ModelRouter,
+    ModelRouterConfig, RewardVerifier, RlCollapseMonitor, RouterSpec, SamplingParams, SftDataset,
+    SftJobConfig, SplitMix64, TrainJobEvent, TrainPlanMode, TrainPlanRequest, TrainRecipeConfig,
+    compute_tokenizer_fingerprint, count_jsonl_examples, dedup_jsonl_file, default_tok_cache_dir,
+    derive_auto_sft_config, detect_dataset_kind, dpo_step_batch, estimate_training_plan,
+    extract_truncated_hidden, inspect_sft_dataset_from_model_dir, load_dpo_jsonl, load_grpo_jsonl,
+    load_or_build_tokenized_dataset, load_router_jsonl, load_sft_jsonl_with_template,
+    merge_peft_to_safetensors, pack_indices_by_token_budget, pack_sft_dataset_from_model_dir,
+    run_eval_suite, run_sft_job_dataset, run_with_oom_backoff, write_model_card,
 };
 
 use crate::{
@@ -59,6 +60,11 @@ pub enum TrainMode {
     /// single-GPU optimal defaults, auto-splits held-out validation + early stopping, and prints a
     /// Before vs After comparison report.
     Auto(TrainAutoArgs),
+    /// Execute a version-controlled YAML/JSON training recipe (`tensa train run --config
+    /// train.yaml`).
+    Run(TrainRunConfigArgs),
+    /// Generate a documented starter `train.yaml` experiment configuration file.
+    Init(TrainInitArgs),
     /// Full-sequence Causal LM supervised fine-tuning (`qwen2`, `qwen3`, `llama`, `mistral`,
     /// `gemma`, `gemma2`, `gemma3`) with `1.00 MiB` Apple CCE, Q4/Q8 QLoRA, and 8-bit AdamW.
     Sft(TrainSftArgs),
@@ -296,6 +302,10 @@ pub struct TrainRlArgs {
     /// Optional cap on number of training examples.
     #[arg(long)]
     pub max_examples: Option<usize>,
+    /// Stop early and restore the best validation snapshot after this many non-improving eval
+    /// epochs when `--eval-data` is provided (`0` disables early stopping).
+    #[arg(long, default_value_t = 2)]
+    pub early_stop_patience: usize,
     /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
     /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
     #[arg(long)]
@@ -383,6 +393,10 @@ pub struct TrainSftArgs {
     /// Optional cap on number of training examples.
     #[arg(long)]
     pub max_examples: Option<usize>,
+    /// Stop early and restore the best validation snapshot after this many non-improving eval
+    /// epochs when `--eval-data` is provided (`0` disables early stopping).
+    #[arg(long, default_value_t = 2)]
+    pub early_stop_patience: usize,
     /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
     /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
     #[arg(long)]
@@ -935,6 +949,28 @@ pub struct DataSynthArgs {
     pub seed: u64,
 }
 
+/// Arguments for `tensa train run --config train.yaml`.
+#[derive(Debug, Args)]
+pub struct TrainRunConfigArgs {
+    /// Path to a YAML or JSON training recipe file (created with `tensa train init`).
+    #[arg(long, short)]
+    pub config: PathBuf,
+    /// Print static VRAM/step/time plan or dry-run without allocating GPU memory.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+/// Arguments for `tensa train init`.
+#[derive(Debug, Args)]
+pub struct TrainInitArgs {
+    /// Output path for the starter YAML recipe file.
+    #[arg(long, short, default_value = "train.yaml")]
+    pub out: PathBuf,
+    /// Overwrite if the file already exists.
+    #[arg(long)]
+    pub force: bool,
+}
+
 /// Arguments for `tensa train runs` (SQLite run history viewer).
 #[derive(Debug, Args)]
 pub struct TrainRunsArgs {
@@ -950,6 +986,8 @@ pub struct TrainRunsArgs {
 pub fn run_train(args: TrainArgs) -> Result<()> {
     match args.mode {
         TrainMode::Auto(a) => run_train_auto(a),
+        TrainMode::Run(a) => run_train_from_config(a),
+        TrainMode::Init(a) => run_train_init(a),
         TrainMode::Sft(a) => run_train_sft(a),
         TrainMode::Dpo(a) => run_train_dpo(a),
         TrainMode::Grpo(a) => run_train_grpo(a),
@@ -2272,6 +2310,13 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     let mut order: Vec<usize> = (0..train_count).collect();
     let t_start = Instant::now();
     let mut effective_mb = args.micro_batch.min(args.batch);
+    let metrics_writer = MetricsWriter::create(&args.out).ok();
+    let mut initial_train_nll: Option<f64> = None;
+    let mut last_train_nll = 0.0_f64;
+    let mut best_val_nll: Option<f64> = None;
+    let mut best_snap = None;
+    let mut stale_eval_epochs = 0_usize;
+    let mut epochs_completed = 0_usize;
 
     for epoch in start_epoch..args.epochs {
         let mut ep_rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
@@ -2349,19 +2394,31 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
             let _ = rng.next_u64();
 
             let cur_step = trainer.step();
+            let elapsed = t_ep.elapsed().as_secs_f64().max(1e-6);
+            let mean_nll = ep_nll_sum / (ep_sup_toks.max(1) as f64);
+            let tps = ep_total_toks as f64 / elapsed;
+            if initial_train_nll.is_none() {
+                initial_train_nll = Some(mean_nll);
+            }
+            last_train_nll = mean_nll;
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(cur_step, epoch + 1, "train");
+                rec.nll = Some(mean_nll);
+                rec.lr = Some(opt.lr);
+                rec.grad_norm = Some(f64::from(opt.grad_norm));
+                rec.tok_per_sec = Some(tps);
+                let _ = mw.append(&rec);
+            }
             if cur_step == 1 || cur_step.is_multiple_of(5) || cursor >= order.len() {
-                let elapsed = t_ep.elapsed().as_secs_f64().max(1e-6);
-                let mean_nll = ep_nll_sum / (ep_sup_toks.max(1) as f64);
                 writeln!(
                     out,
                     "  [epoch {}/{} step {cur_step}] lr={:.2e} nll={mean_nll:.4} ppl={:.2} \
-                     gnorm={:.3} | {:.0} tok/s | gpu={:.2} GiB",
+                     gnorm={:.3} | {tps:.0} tok/s | gpu={:.2} GiB",
                     epoch + 1,
                     args.epochs,
                     opt.lr,
                     mean_nll.exp(),
                     opt.grad_norm,
-                    ep_total_toks as f64 / elapsed,
                     backend.current_allocated_bytes() as f64 / GIB_F64,
                 )?;
                 out.flush()?;
@@ -2373,35 +2430,91 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
                 let _ = trainer.save_state(ckpt_dir, epoch, cursor, rng.state())?;
             }
         }
+        epochs_completed = epoch + 1;
+
+        if let Some(ref evals) = eval_ex {
+            let mut nll_sum = 0.0_f64;
+            let mut tok_sum = 0_usize;
+            for ex in evals {
+                let f = trainer.forward_logprobs(ex, true)?;
+                nll_sum += f.mean_nll * (f.supervised_tokens as f64);
+                tok_sum += f.supervised_tokens;
+            }
+            let val_nll = nll_sum / (tok_sum.max(1) as f64);
+            let improved = best_val_nll.is_none_or(|b| val_nll < b - 1e-4);
+            if improved {
+                best_val_nll = Some(val_nll);
+                best_snap = Some(trainer.snapshot()?);
+                stale_eval_epochs = 0;
+            } else {
+                stale_eval_epochs += 1;
+            }
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(trainer.step(), epoch + 1, "eval");
+                rec.nll = Some(val_nll);
+                let _ = mw.append(&rec);
+            }
+            writeln!(
+                out,
+                "  [val epoch {}/{}] nll={val_nll:.4} ppl={:.2} (best={:.4}{})",
+                epoch + 1,
+                args.epochs,
+                val_nll.exp(),
+                best_val_nll.unwrap_or(val_nll),
+                if improved { ", best" } else { "" },
+            )?;
+            if args.early_stop_patience > 0 && stale_eval_epochs >= args.early_stop_patience {
+                writeln!(
+                    out,
+                    "  early stopping triggered after {} non-improving eval epoch(s); restoring \
+                     best snapshot",
+                    stale_eval_epochs
+                )?;
+                break;
+            }
+        }
+    }
+
+    if let Some(ref snap) = best_snap {
+        trainer.restore_snapshot(snap)?;
     }
 
     if let Some(ref ckpt_dir) = args.checkpoint_dir {
-        let _ = trainer.save_state(ckpt_dir, args.epochs, 0, rng.state())?;
+        let _ = trainer.save_state(ckpt_dir, epochs_completed, 0, rng.state())?;
         writeln!(out, "  saved atomic full state to `{}`", ckpt_dir.display())?;
-    }
-
-    if let Some(ref evals) = eval_ex {
-        let mut nll_sum = 0.0_f64;
-        let mut tok_sum = 0_usize;
-        for ex in evals {
-            let f = trainer.forward_logprobs(ex, true)?;
-            nll_sum += f.mean_nll * (f.supervised_tokens as f64);
-            tok_sum += f.supervised_tokens;
-        }
-        let mean_nll = nll_sum / (tok_sum.max(1) as f64);
-        writeln!(
-            out,
-            "  final eval ({} ex, {tok_sum} tok): nll={mean_nll:.4} ppl={:.2}",
-            evals.len(),
-            mean_nll.exp(),
-        )?;
     }
 
     let digest = blake3::hash(args.data.to_string_lossy().as_bytes())
         .to_hex()
         .to_string();
+    let saved_metrics = metrics_writer
+        .as_ref()
+        .and_then(MetricsWriter::snapshot_bytes);
     trainer.export_peft(&args.out, &digest)?;
+    if let (Some(mw), Some(bytes)) = (&metrics_writer, saved_metrics.as_deref()) {
+        let _ = mw.restore_bytes(bytes);
+    }
     let elapsed_s = t_start.elapsed().as_secs_f64();
+    let _ = write_model_card(
+        &args.out,
+        &ModelCardSpec {
+            mode: "sft".to_owned(),
+            base_model: args.model.clone(),
+            quant: args.quant.clone(),
+            rank: args.rank,
+            alpha,
+            epochs: epochs_completed,
+            steps: trainer.step(),
+            lr: args.lr,
+            train_examples: train_count,
+            val_examples: eval_ex.as_ref().map_or(0, Vec::len),
+            initial_loss: initial_train_nll.unwrap_or(last_train_nll),
+            final_loss: last_train_nll,
+            best_val_nll,
+            elapsed_secs: elapsed_s,
+            comparisons: Vec::new(),
+        },
+    );
     run_guard.succeed(&serde_json::json!({
         "steps": trainer.step(),
         "elapsedSec": elapsed_s,
@@ -2517,6 +2630,10 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
     let warmup_steps = (total_steps / 10).max(1);
     let mut order: Vec<usize> = (0..pairs.len()).collect();
     let t_start = Instant::now();
+    let metrics_writer = MetricsWriter::create(&args.out).ok();
+    let mut watchdog = RlCollapseMonitor::new(0);
+    let mut initial_loss: Option<f64> = None;
+    let mut last_loss = 0.0_f64;
 
     for epoch in start_epoch..args.epochs {
         let mut rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
@@ -2526,6 +2643,20 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
             let step_idx = usize::try_from(trainer.step()).unwrap_or(usize::MAX);
             let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
             let st = dpo_step_batch(&mut trainer, &batch_refs, args.beta, lr)?;
+            if initial_loss.is_none() {
+                initial_loss = Some(st.mean_loss);
+            }
+            last_loss = st.mean_loss;
+            let warnings = watchdog.check_dpo(st.mean_margin);
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(st.optim.step, epoch + 1, "dpo");
+                rec.nll = Some(st.mean_loss);
+                rec.lr = Some(st.optim.lr);
+                rec.grad_norm = Some(f64::from(st.optim.grad_norm));
+                rec.reward_margin = Some(st.mean_margin);
+                rec.warnings = warnings.clone();
+                let _ = mw.append(&rec);
+            }
             writeln!(
                 out,
                 "  [epoch {}/{} step {}] lr={:.2e} loss={:.4} margin={:+.3} reward_acc={:.1}% \
@@ -2539,6 +2670,9 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
                 st.reward_accuracy * 100.0,
                 st.optim.grad_norm,
             )?;
+            for w in &warnings {
+                writeln!(out, "  [watchdog] {w}")?;
+            }
             out.flush()?;
         }
     }
@@ -2549,8 +2683,34 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
     let digest = blake3::hash(args.data.to_string_lossy().as_bytes())
         .to_hex()
         .to_string();
+    let saved_metrics = metrics_writer
+        .as_ref()
+        .and_then(MetricsWriter::snapshot_bytes);
     trainer.export_peft(&args.out, &digest)?;
+    if let (Some(mw), Some(bytes)) = (&metrics_writer, saved_metrics.as_deref()) {
+        let _ = mw.restore_bytes(bytes);
+    }
     let elapsed_s = t_start.elapsed().as_secs_f64();
+    let _ = write_model_card(
+        &args.out,
+        &ModelCardSpec {
+            mode: "dpo".to_owned(),
+            base_model: args.model.clone(),
+            quant: args.quant.clone(),
+            rank: args.rank,
+            alpha,
+            epochs: args.epochs,
+            steps: trainer.step(),
+            lr: args.lr,
+            train_examples: pairs.len(),
+            val_examples: 0,
+            initial_loss: initial_loss.unwrap_or(last_loss),
+            final_loss: last_loss,
+            best_val_nll: None,
+            elapsed_secs: elapsed_s,
+            comparisons: Vec::new(),
+        },
+    );
     run_guard.succeed(&serde_json::json!({
         "steps": trainer.step(),
         "elapsedSec": elapsed_s,
@@ -2694,6 +2854,10 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     let warmup_steps = (total_steps / 10).max(1);
     let mut order: Vec<usize> = (0..prompts.len()).collect();
     let t_start = Instant::now();
+    let metrics_writer = MetricsWriter::create(&args.out).ok();
+    let mut watchdog = RlCollapseMonitor::new(args.max_new_tokens);
+    let mut initial_loss: Option<f64> = None;
+    let mut last_loss = 0.0_f64;
 
     for epoch in start_epoch..args.epochs {
         let mut rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
@@ -2738,6 +2902,23 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                     score_grpo_completion(&decoded, ans)
                 }
             })?;
+            if initial_loss.is_none() {
+                initial_loss = Some(st.mean_loss);
+            }
+            last_loss = st.mean_loss;
+            let warnings = watchdog.check_grpo(st.mean_kl, st.mean_entropy, st.mean_completion_len);
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(st.optim.step, epoch + 1, "grpo");
+                rec.nll = Some(st.mean_loss);
+                rec.lr = Some(st.optim.lr);
+                rec.grad_norm = Some(f64::from(st.optim.grad_norm));
+                rec.reward_mean = Some(st.mean_reward);
+                rec.kl = Some(st.mean_kl);
+                rec.entropy = Some(st.mean_entropy);
+                rec.mean_gen_len = Some(st.mean_completion_len);
+                rec.warnings = warnings.clone();
+                let _ = mw.append(&rec);
+            }
             writeln!(
                 out,
                 "  [epoch {}/{} step {}] lr={:.2e} reward={:.3} len={:.1} loss={:.4} kl={:.4} \
@@ -2755,6 +2936,9 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                 st.max_sample_train_diff,
                 st.optim.grad_norm,
             )?;
+            for w in &warnings {
+                writeln!(out, "  [watchdog] {w}")?;
+            }
             out.flush()?;
         }
     }
@@ -2767,8 +2951,34 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     let digest = blake3::hash(args.data.to_string_lossy().as_bytes())
         .to_hex()
         .to_string();
+    let saved_metrics = metrics_writer
+        .as_ref()
+        .and_then(MetricsWriter::snapshot_bytes);
     grpo.trainer().export_peft(&args.out, &digest)?;
+    if let (Some(mw), Some(bytes)) = (&metrics_writer, saved_metrics.as_deref()) {
+        let _ = mw.restore_bytes(bytes);
+    }
     let elapsed_s = t_start.elapsed().as_secs_f64();
+    let _ = write_model_card(
+        &args.out,
+        &ModelCardSpec {
+            mode: "grpo".to_owned(),
+            base_model: args.model.clone(),
+            quant: args.quant.clone(),
+            rank: args.rank,
+            alpha,
+            epochs: args.epochs,
+            steps: grpo.trainer().step(),
+            lr: args.lr,
+            train_examples: prompts.len(),
+            val_examples: 0,
+            initial_loss: initial_loss.unwrap_or(last_loss),
+            final_loss: last_loss,
+            best_val_nll: None,
+            elapsed_secs: elapsed_s,
+            comparisons: Vec::new(),
+        },
+    );
     run_guard.succeed(&serde_json::json!({
         "steps": grpo.trainer().step(),
         "elapsedSec": elapsed_s,
@@ -4435,6 +4645,205 @@ fn extract_synth_pairs(raw: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+#[allow(clippy::disallowed_methods)]
+fn run_train_init(args: TrainInitArgs) -> Result<()> {
+    if args.out.exists() && !args.force {
+        bail!(
+            "`{}` already exists (pass --force to overwrite)",
+            args.out.display()
+        );
+    }
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&args.out, TrainRecipeConfig::sample_yaml())?;
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "Wrote starter training recipe -> {}\nEdit as needed and run:\n  tensa train run --config \
+         {}",
+        args.out.display(),
+        args.out.display(),
+    )?;
+    Ok(())
+}
+
+fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
+    let cfg = TrainRecipeConfig::from_file(&args.config)?;
+    let mode = cfg.mode.trim().to_ascii_lowercase();
+    let push_repo = cfg.push_to_hub.clone();
+    let push_private = cfg.private;
+    let out_dir = cfg.out.clone();
+    let chosen_model = cfg.model.clone().unwrap_or_else(|| "qwen3-1.7b".to_owned());
+
+    match mode.as_str() {
+        "auto" => run_train_auto(TrainAutoArgs {
+            data: PathBuf::from(cfg.data),
+            out: cfg.out,
+            model: cfg.model,
+            reward: cfg.reward,
+            epochs: Some(cfg.epochs),
+            rank: Some(cfg.rank),
+            max_seq_len: Some(cfg.max_seq_len),
+            push_to_hub: cfg.push_to_hub,
+            private: cfg.private,
+            dry_run: args.dry_run,
+            seed: cfg.seed,
+        }),
+        "sft" => {
+            run_train_sft(TrainSftArgs {
+                model: chosen_model.clone(),
+                data: PathBuf::from(cfg.data),
+                eval_data: cfg.eval_data.map(PathBuf::from),
+                out: cfg.out,
+                checkpoint_dir: None,
+                save_every: 0,
+                resume: None,
+                quant: cfg.quant,
+                group_size: cfg.group_size,
+                rank: cfg.rank,
+                alpha: cfg.alpha,
+                lora_plus: cfg.lora_plus,
+                optim_8bit: cfg.optim_8bit,
+                epochs: cfg.epochs,
+                batch: cfg.batch,
+                micro_batch: cfg.micro_batch,
+                pack_tokens: cfg.pack_tokens,
+                max_seq_len: cfg.max_seq_len,
+                lr: cfg.lr,
+                weight_decay: cfg.weight_decay,
+                max_examples: cfg.max_examples,
+                early_stop_patience: cfg.early_stop_patience,
+                reward_cmd: None,
+                reward_timeout_ms: 5000,
+                seed: cfg.seed,
+                plan: args.dry_run,
+                plan_json: false,
+            })?;
+            if !args.dry_run {
+                maybe_push_to_hub(
+                    push_repo.as_deref(),
+                    &out_dir,
+                    false,
+                    push_private,
+                    &format!("Upload tensa SFT adapter ({chosen_model})"),
+                )?;
+            }
+            Ok(())
+        }
+        "dpo" => {
+            run_train_dpo(TrainDpoArgs {
+                model: chosen_model.clone(),
+                data: PathBuf::from(cfg.data),
+                out: cfg.out,
+                checkpoint_dir: None,
+                resume: None,
+                beta: cfg.beta,
+                quant: cfg.quant,
+                group_size: cfg.group_size,
+                rank: cfg.rank,
+                alpha: cfg.alpha,
+                lora_plus: cfg.lora_plus,
+                optim_8bit: cfg.optim_8bit,
+                epochs: cfg.epochs,
+                batch: cfg.batch,
+                max_seq_len: cfg.max_seq_len,
+                lr: cfg.lr,
+                weight_decay: cfg.weight_decay,
+                max_examples: cfg.max_examples,
+                seed: cfg.seed,
+                plan: args.dry_run,
+                plan_json: false,
+            })?;
+            if !args.dry_run {
+                maybe_push_to_hub(
+                    push_repo.as_deref(),
+                    &out_dir,
+                    false,
+                    push_private,
+                    &format!("Upload tensa DPO adapter ({chosen_model})"),
+                )?;
+            }
+            Ok(())
+        }
+        "grpo" => {
+            run_train_grpo(TrainGrpoArgs {
+                model: chosen_model.clone(),
+                data: PathBuf::from(cfg.data),
+                out: cfg.out,
+                checkpoint_dir: None,
+                resume: None,
+                algo: cfg.algo,
+                group_size: cfg.group_size_rl,
+                max_new_tokens: cfg.max_new_tokens,
+                temperature: 0.9,
+                top_k: 0,
+                top_p: 0.95,
+                kl_coef: cfg.kl_coef,
+                ppo_epochs: 1,
+                quant: cfg.quant,
+                group_size_quant: cfg.group_size,
+                rank: cfg.rank,
+                alpha: cfg.alpha,
+                lora_plus: cfg.lora_plus,
+                optim_8bit: cfg.optim_8bit,
+                epochs: cfg.epochs,
+                batch: cfg.batch,
+                max_prompt_len: cfg.max_seq_len,
+                lr: cfg.lr,
+                weight_decay: cfg.weight_decay,
+                max_examples: cfg.max_examples,
+                reward: cfg.reward,
+                reward_cmd: None,
+                reward_timeout_ms: 5000,
+                seed: cfg.seed,
+                plan: args.dry_run,
+                plan_json: false,
+            })?;
+            if !args.dry_run {
+                maybe_push_to_hub(
+                    push_repo.as_deref(),
+                    &out_dir,
+                    false,
+                    push_private,
+                    &format!("Upload tensa GRPO adapter ({chosen_model})"),
+                )?;
+            }
+            Ok(())
+        }
+        "cartridge" => {
+            run_train_cartridge(TrainCartridgeArgs {
+                model: chosen_model.clone(),
+                data: PathBuf::from(cfg.data),
+                out: cfg.out,
+                slots: cfg.slots,
+                quant: cfg.quant,
+                group_size: cfg.group_size,
+                epochs: cfg.epochs,
+                batch: cfg.batch,
+                max_seq_len: cfg.max_seq_len,
+                lr: cfg.lr,
+                seed: cfg.seed,
+                plan: args.dry_run,
+                plan_json: false,
+            })?;
+            if !args.dry_run {
+                maybe_push_to_hub(
+                    push_repo.as_deref(),
+                    &out_dir,
+                    false,
+                    push_private,
+                    &format!("Upload tensa Context Cartridge ({chosen_model})"),
+                )?;
+            }
+            Ok(())
+        }
+        other => bail!("unsupported mode `{other}` in `{}`", args.config.display()),
+    }
 }
 
 fn run_train_runs(args: TrainRunsArgs) -> Result<()> {

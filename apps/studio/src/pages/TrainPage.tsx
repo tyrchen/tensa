@@ -402,7 +402,68 @@ export function TrainPage({ onModelActivity }: { onModelActivity?: () => void })
         )}
 
         {viewMode === "wizard" && (
-          <QuickTrainWizard onNotice={setNotice} onError={setError} />
+          <div className="w-full min-w-0 space-y-5">
+            <QuickTrainWizard onNotice={setNotice} onError={setError} />
+            {runs.length > 0 && (
+              <div className="w-full min-w-0 rounded-2xl border border-black/8 bg-white p-4 dark:border-white/10 dark:bg-[#1A1917]">
+                <div className="mb-3 flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <History className="h-4 w-4 text-[#D97757]" />
+                    <h2 className="text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                      Recent Experiments Comparison ({runs.length})
+                    </h2>
+                  </div>
+                  <span className="text-[11px] text-[#7D7B74]">
+                    Compare hyperparameters &amp; outcomes across local runs
+                  </span>
+                </div>
+                <div className="overflow-x-auto">
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-black/8 text-[11px] uppercase tracking-wider text-[#7D7B74] dark:border-white/10">
+                        <th className="py-2 pr-3">Model</th>
+                        <th className="py-2 pr-3">Mode</th>
+                        <th className="py-2 pr-3">Config</th>
+                        <th className="py-2 pr-3">Status</th>
+                        <th className="py-2 pr-3">Output</th>
+                        <th className="py-2">Started</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-black/6 dark:divide-white/8">
+                      {runs.slice(0, 10).map((r) => (
+                        <tr key={r.runId} className="text-[#141413] dark:text-[#F4F3EE]">
+                          <td className="py-2 pr-3 font-mono text-[11px]">{r.model}</td>
+                          <td className="py-2 pr-3 uppercase text-[11px]">{r.mode}</td>
+                          <td className="py-2 pr-3 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                            {r.quant} · r={r.rank}
+                          </td>
+                          <td className="py-2 pr-3">
+                            <span
+                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                r.status === "succeeded"
+                                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                  : r.status === "failed"
+                                    ? "bg-red-500/15 text-red-700 dark:text-red-300"
+                                    : "bg-[#D97757]/15 text-[#D97757]"
+                              }`}
+                            >
+                              {r.status}
+                            </span>
+                          </td>
+                          <td className="max-w-[220px] truncate py-2 pr-3 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                            {r.outDir}
+                          </td>
+                          <td className="py-2 font-mono text-[11px] text-[#7D7B74]">
+                            {formatUnix(r.startedAt)}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
+          </div>
         )}
 
         {viewMode === "lab" && (
