@@ -443,18 +443,18 @@ const QWEN4_PRESET_ORDER: [&str; 3] = ["4bit", "oq4e-mtp", "oq6e-mtp"];
 
 #[cfg(feature = "gemma4")]
 const GEMMA4_DISCOVERY_REPOS: &[&str] = &[
-    "google/gemma-4-E2B-it",
+    "mlx-community/gemma-4-e4b-it-4bit",
+    "mlx-community/gemma-4-e4b-it-8bit",
+    "mlx-community/gemma-4-e2b-it-4bit",
+    "mlx-community/gemma-4-e2b-it-8bit",
+    "mlx-community/gemma-4-12b-it-4bit",
+    "mlx-community/gemma-4-12b-it-8bit",
+    "mlx-community/gemma-4-31b-it-4bit",
+    "mlx-community/gemma-4-31b-it-8bit",
     "google/gemma-4-E4B-it",
+    "google/gemma-4-E2B-it",
     "google/gemma-4-12B-it",
     "google/gemma-4-31B-it",
-    "mlx-community/gemma-4-E2B-it-4bit",
-    "mlx-community/gemma-4-E2B-it-8bit",
-    "mlx-community/gemma-4-E4B-it-4bit",
-    "mlx-community/gemma-4-E4B-it-8bit",
-    "mlx-community/gemma-4-12B-it-4bit",
-    "mlx-community/gemma-4-12B-it-8bit",
-    "mlx-community/gemma-4-31B-it-4bit",
-    "mlx-community/gemma-4-31B-it-8bit",
 ];
 
 #[cfg(feature = "gemma4")]

@@ -180,6 +180,7 @@ pub fn prepare_chat_prompt(
         if enable_thinking {
             let think_id = special_token_id(tokenizer, "<|think|>")?;
             push_token(&mut token_ids, &mut cache_tokens, think_id);
+            push_plain_with_cache(tokenizer, &mut token_ids, &mut cache_tokens, "\n")?;
         }
         append_tool_declarations(tokenizer, &mut token_ids, &mut cache_tokens, tools)?;
         push_token(&mut token_ids, &mut cache_tokens, turn_close);
@@ -205,12 +206,10 @@ pub fn prepare_chat_prompt(
             &format!("{gemma_role}\n"),
         )?;
 
-        if idx == 0 && has_leading_system {
-            if enable_thinking {
-                let think_id = special_token_id(tokenizer, "<|think|>")?;
-                push_token(&mut token_ids, &mut cache_tokens, think_id);
-            }
-            append_tool_declarations(tokenizer, &mut token_ids, &mut cache_tokens, tools)?;
+        if idx == 0 && has_leading_system && enable_thinking {
+            let think_id = special_token_id(tokenizer, "<|think|>")?;
+            push_token(&mut token_ids, &mut cache_tokens, think_id);
+            push_plain_with_cache(tokenizer, &mut token_ids, &mut cache_tokens, "\n")?;
         }
 
         match &msg.content {
@@ -246,6 +245,10 @@ pub fn prepare_chat_prompt(
                     }
                 }
             }
+        }
+
+        if idx == 0 && has_leading_system {
+            append_tool_declarations(tokenizer, &mut token_ids, &mut cache_tokens, tools)?;
         }
 
         push_token(&mut token_ids, &mut cache_tokens, turn_close);
