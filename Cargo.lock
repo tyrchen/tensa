@@ -4966,6 +4966,8 @@ version = "0.6.2"
 dependencies = [
  "blake3",
  "half",
+ "minijinja",
+ "minijinja-contrib",
  "safetensors",
  "serde",
  "serde_json",
@@ -5041,6 +5043,7 @@ dependencies = [
  "cohere-transcribe",
  "cohere-transcribe-core",
  "dashmap",
+ "dirs",
  "fish-atd",
  "fish-audio-encoder",
  "fish-duplex",

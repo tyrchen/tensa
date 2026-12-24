@@ -89,6 +89,8 @@ decide = [
 train = [
     "dep:blake3",
     "dep:dashmap",
+    "dep:dirs",
+    "dep:rusqlite",
     "dep:tensa",
     "dep:tensa-lm-train",
     "dep:tensa-ops",
@@ -129,6 +131,7 @@ blake3 = { workspace = true, optional = true }
 cohere-transcribe = { workspace = true, optional = true }
 cohere-transcribe-core = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
+dirs = { workspace = true, optional = true }
 fish-atd = { workspace = true, optional = true }
 fish-audio-encoder = { workspace = true, optional = true }
 fish-duplex = { workspace = true, optional = true }

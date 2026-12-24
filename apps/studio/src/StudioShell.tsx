@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Cpu,
   Film,
+  Flame,
   Loader2,
   MessageSquare,
   Mic,
@@ -31,6 +32,7 @@ import { RealtimePage } from "./pages/RealtimePage";
 import { RuntimePage } from "./pages/RuntimePage";
 import { SpeechPage } from "./pages/SpeechPage";
 import { SvgPage } from "./pages/SvgPage";
+import { TrainPage } from "./pages/TrainPage";
 import { TranscribePage } from "./pages/TranscribePage";
 import { VideoPage } from "./pages/VideoPage";
 import {
@@ -78,6 +80,7 @@ type StudioTab =
   | "music"
   | "video"
   | "svg"
+  | "train"
   | "runtime";
 
 interface NavItem {
@@ -95,6 +98,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: "music", label: "Music", icon: Music },
   { id: "video", label: "Video", icon: Film },
   { id: "svg", label: "SVG", icon: Shapes },
+  { id: "train", label: "Train", icon: Flame },
   { id: "runtime", label: "Runtime", icon: Cpu },
 ];
 
@@ -150,6 +154,7 @@ export function StudioShell() {
     music: false,
     video: false,
     svg: false,
+    train: false,
     runtime: false,
   });
 
@@ -1038,6 +1043,11 @@ export function StudioShell() {
           {mountedTabs.svg && (
             <div className={tab === "svg" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
               <SvgPage status={status} onModelActivity={() => void refresh()} />
+            </div>
+          )}
+          {mountedTabs.train && (
+            <div className={tab === "train" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
+              <TrainPage onModelActivity={() => void refresh()} />
             </div>
           )}
           {mountedTabs.runtime && (

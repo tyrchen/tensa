@@ -29,7 +29,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     response::{
         IntoResponse, Response,
@@ -917,10 +917,10 @@ fn resolve_output_dir(
                     TrainApiError::bad_request(format!("{field} has no valid existing parent"))
                 })?;
             }
-            let canon_anc = std::fs::canonicalize(ancestor).map_err(|e| {
+            let canon_ancestor = std::fs::canonicalize(ancestor).map_err(|e| {
                 TrainApiError::bad_request(format!("failed to canonicalize parent: {e}"))
             })?;
-            if !canon_anc.starts_with(&canon_root) {
+            if !canon_ancestor.starts_with(&canon_root) {
                 return Err(TrainApiError::bad_request(format!(
                     "{field} escapes allowed output root"
                 )));
@@ -928,7 +928,7 @@ fn resolve_output_dir(
             let rel = candidate.strip_prefix(ancestor).map_err(|_| {
                 TrainApiError::bad_request(format!("{field} escapes allowed output root"))
             })?;
-            let joined = canon_anc.join(rel);
+            let joined = canon_ancestor.join(rel);
             if !joined.starts_with(&canon_root) {
                 return Err(TrainApiError::bad_request(format!(
                     "{field} escapes allowed output root"
@@ -1802,6 +1802,7 @@ impl<B: Backend> SessionActorState<B> {
 /// Builds the `/v1/train/*` sub-router mounted inside [`crate::build_unified_router`].
 pub fn build_train_v1_router(state: TensaServerState) -> Router {
     Router::new()
+        .route("/train/runs", get(list_train_runs))
         .route("/train/sessions", post(create_session).get(list_sessions))
         .route(
             "/train/sessions/{id}",
@@ -1992,6 +1993,98 @@ async fn create_session(
 }
 
 /// `GET /v1/train/sessions`
+#[derive(Debug, Deserialize)]
+struct ListRunsQuery {
+    #[serde(default = "default_runs_limit")]
+    limit: usize,
+}
+
+const fn default_runs_limit() -> usize {
+    50
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrainRunHistoryRow {
+    run_id: String,
+    mode: String,
+    target: String,
+    model: String,
+    quant: String,
+    rank: usize,
+    status: String,
+    out_dir: String,
+    metrics_json: String,
+    started_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    finished_at: Option<i64>,
+}
+
+#[allow(clippy::disallowed_methods)]
+fn read_train_runs_sync(limit: usize) -> Result<Vec<TrainRunHistoryRow>, String> {
+    let path = if let Some(custom) = std::env::var_os("TENSA_TRAIN_DB") {
+        PathBuf::from(custom)
+    } else {
+        let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
+        base.join("tensa").join("train_runs.db")
+    };
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        &path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| format!("failed to open train_runs.db: {e}"))?;
+    let cap = i64::try_from(limit.clamp(1, 200)).unwrap_or(50);
+    let mut stmt = match conn.prepare(
+        "SELECT run_id, mode, target, model, quant, rank, status, out_dir,
+                metrics_json, started_at, finished_at
+         FROM train_runs
+         ORDER BY started_at DESC
+         LIMIT ?1",
+    ) {
+        Ok(s) => s,
+        Err(_) => return Ok(Vec::new()),
+    };
+    let rows = stmt
+        .query_map(rusqlite::params![cap], |row| {
+            let rank_raw: i64 = row.get(5)?;
+            Ok(TrainRunHistoryRow {
+                run_id: row.get(0)?,
+                mode: row.get(1)?,
+                target: row.get(2)?,
+                model: row.get(3)?,
+                quant: row.get(4)?,
+                rank: usize::try_from(rank_raw).unwrap_or(0),
+                status: row.get(6)?,
+                out_dir: row.get(7)?,
+                metrics_json: row.get(8)?,
+                started_at: row.get(9)?,
+                finished_at: row.get(10)?,
+            })
+        })
+        .map_err(|e| format!("failed to query train_runs: {e}"))?;
+    let mut out = Vec::new();
+    for item in rows {
+        out.push(item.map_err(|e| format!("failed to decode train_runs row: {e}"))?);
+    }
+    Ok(out)
+}
+
+async fn list_train_runs(Query(q): Query<ListRunsQuery>) -> Response {
+    let limit = q.limit.clamp(1, 200);
+    match tokio::task::spawn_blocking(move || read_train_runs_sync(limit)).await {
+        Ok(Ok(runs)) => (StatusCode::OK, Json(serde_json::json!({ "runs": runs }))).into_response(),
+        Ok(Err(err)) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "train_runs_error", err),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "train_runs_error",
+            format!("history task panicked: {err}"),
+        ),
+    }
+}
+
 async fn list_sessions(State(state): State<TensaServerState>) -> Response {
     let handles: Vec<(String, SessionHandle)> = state
         .train

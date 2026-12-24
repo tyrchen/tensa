@@ -1157,6 +1157,11 @@ async fn test_should_serve_trained_peft_cartridge_and_router_over_http_and_sse()
     assert!(body_route["selectedModel"].as_str().is_some());
     assert_eq!(body_route["probabilities"].as_array().unwrap().len(), 2);
 
+    // 6b. GET /v1/train/runs returns HTTP 200 with a JSON `runs` array
+    let (st_runs, body_runs) = send_json(&app, Method::GET, "/v1/train/runs?limit=10", None).await;
+    assert_eq!(st_runs, StatusCode::OK, "runs failed: {body_runs}");
+    assert!(body_runs["runs"].is_array());
+
     // 7. Streaming SSE with unknown adapter must return HTTP 400 immediately before opening SSE
     let (st_bad_sse, _) = send_json(
         &app,
