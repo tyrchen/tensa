@@ -1142,6 +1142,347 @@ mod metal {
             }
         }
 
+        // 7. Zero-conversion native BF16 pipeline (`clade:DES-474` Phase 1) vs FP32 reference!
+        {
+            let (m, dim, ks, gs, nq, nk, hd, ring_cap, window, total_ctx) = (
+                4_u32, 128_u32, 2_u32, 32_u32, 4_u32, 2_u32, 64_u32, 16_u32, 8_u32, 10_u32,
+            );
+            let groups = dim / gs;
+            let (eps, theta) = (1e-6_f32, 10_000.0_f32);
+            let x_f32: Vec<f32> = (0..(m * dim)).map(|_| quant_bf16(next_f32())).collect();
+            let w_f32: Vec<f32> = (0..dim).map(|_| quant_bf16(0.9 + next_f32())).collect();
+            let dyn_f32: Vec<f32> = (0..(m * 2 * ks * groups))
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let base_f32: Vec<f32> = (0..(2 * ks * dim))
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let h_init: Vec<f32> = (0..(m * dim)).map(|_| next_f32()).collect();
+
+            // 7a. capture_slice_bf16
+            let cap_dst_bf16 =
+                ctx.alloc_zeroed_buffer((m * 3 * dim * 2) as usize, Placement::Host)?;
+            let x_bf16_b = ctx.buffer_from_slice(&to_bf16(&x_f32))?;
+            let w_bf16_b = ctx.buffer_from_slice(&to_bf16(&w_f32))?;
+            let dyn_bf16_b = ctx.buffer_from_slice(&to_bf16(&dyn_f32))?;
+            let base_bf16_b = ctx.buffer_from_slice(&to_bf16(&base_f32))?;
+
+            let norm_out_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let prep_out_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let sw_out_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let h_f32_ref = ctx.buffer_from_slice(&h_init)?;
+            let h_f32_bf16 = ctx.buffer_from_slice(&h_init)?;
+            let crn_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
+            let crn_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let crn_got_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+
+            let x_f32_b = ctx.buffer_from_slice(&x_f32)?;
+            let dyn_f32_b = ctx.buffer_from_slice(&dyn_f32)?;
+            let norm_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
+            let norm_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let prep_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
+            let prep_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+            let sw_ref_f32 = ctx.alloc_zeroed_buffer((m * dim * 4) as usize, Placement::Host)?;
+            let sw_ref_bf16 = ctx.alloc_zeroed_buffer((m * dim * 2) as usize, Placement::Host)?;
+
+            let mut b = ctx.begin_batch()?;
+            pipes.dflash_capture_slice_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                cap_dst_bf16.view(),
+                DFlashCaptureParams {
+                    s: m,
+                    d: dim,
+                    num_captures: 3,
+                    cap_idx: 1,
+                },
+            )?;
+            pipes.dflash_rms_norm(
+                &mut b,
+                x_f32_b.view(),
+                w_bf16_b.view(),
+                norm_ref_f32.view(),
+                norm_ref_bf16.view(),
+                DFlashNormParams {
+                    m,
+                    dim,
+                    out_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_rms_norm_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                w_bf16_b.view(),
+                norm_out_bf16.view(),
+                DFlashNormParams {
+                    m,
+                    dim,
+                    out_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_conv_prepare(
+                &mut b,
+                x_f32_b.view(),
+                dyn_f32_b.view(),
+                base_bf16_b.view(),
+                prep_ref_f32.view(),
+                prep_ref_bf16.view(),
+                DFlashConvParams {
+                    hidden: dim,
+                    length: m,
+                    ks,
+                    group_size: gs,
+                    set: 0,
+                    skip_first: 0,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_conv_prepare_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                dyn_bf16_b.view(),
+                base_bf16_b.view(),
+                prep_out_bf16.view(),
+                DFlashConvParams {
+                    hidden: dim,
+                    length: m,
+                    ks,
+                    group_size: gs,
+                    set: 0,
+                    skip_first: 0,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_conv_res_norm(
+                &mut b,
+                x_f32_b.view(),
+                dyn_f32_b.view(),
+                base_bf16_b.view(),
+                h_f32_ref.view(),
+                w_bf16_b.view(),
+                crn_ref_f32.view(),
+                crn_ref_bf16.view(),
+                DFlashConvParams {
+                    hidden: dim,
+                    length: m,
+                    ks,
+                    group_size: gs,
+                    set: 1,
+                    skip_first: 1,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_conv_res_norm_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                dyn_bf16_b.view(),
+                base_bf16_b.view(),
+                h_f32_bf16.view(),
+                w_bf16_b.view(),
+                crn_got_bf16.view(),
+                DFlashConvParams {
+                    hidden: dim,
+                    length: m,
+                    ks,
+                    group_size: gs,
+                    set: 1,
+                    skip_first: 1,
+                    write_bf16: 1,
+                    eps,
+                },
+            )?;
+            pipes.dflash_swiglu_elem(
+                &mut b,
+                x_f32_b.view(),
+                x_f32_b.view(),
+                sw_ref_f32.view(),
+                sw_ref_bf16.view(),
+                m * dim,
+            )?;
+            pipes.dflash_swiglu_elem_bf16(
+                &mut b,
+                x_bf16_b.view(),
+                x_bf16_b.view(),
+                sw_out_bf16.view(),
+                m * dim,
+            )?;
+            b.commit_and_wait()?;
+
+            let mut cap_got = vec![0_u16; (m * 3 * dim) as usize];
+            cap_dst_bf16.read_into(&mut cap_got)?;
+            let x_bits = to_bf16(&x_f32);
+            for si in 0..m as usize {
+                for di in 0..dim as usize {
+                    assert_eq!(
+                        cap_got[(si * 3 + 1) * (dim as usize) + di],
+                        x_bits[si * (dim as usize) + di]
+                    );
+                }
+            }
+            for (name, ref_b, got_b, len) in [
+                (
+                    "rms_norm_bf16",
+                    &norm_ref_bf16,
+                    &norm_out_bf16,
+                    (m * dim) as usize,
+                ),
+                (
+                    "conv_prepare_bf16",
+                    &prep_ref_bf16,
+                    &prep_out_bf16,
+                    (m * dim) as usize,
+                ),
+                (
+                    "conv_res_norm_bf16",
+                    &crn_ref_bf16,
+                    &crn_got_bf16,
+                    ((m - 1) * dim) as usize,
+                ),
+                (
+                    "swiglu_elem_bf16",
+                    &sw_ref_bf16,
+                    &sw_out_bf16,
+                    (m * dim) as usize,
+                ),
+            ] {
+                let mut rv = vec![0_u16; len];
+                let mut gv = vec![0_u16; len];
+                ref_b.read_into(&mut rv)?;
+                got_b.read_into(&mut gv)?;
+                assert_eq!(
+                    gv, rv,
+                    "{name} must be BIT-EXACT vs FP32 kernel on BF16 inputs"
+                );
+            }
+
+            // 7b. ctx_kv_write_bf16 + attn_gqa_bf16 vs FP32 ring attention
+            let kv_dim = (nk * hd) as usize;
+            let q_dim = (nq * hd) as usize;
+            let ck: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let cv: Vec<f32> = (0..(total_ctx as usize) * kv_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let q_in: Vec<f32> = (0..(m as usize) * q_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let pk_in: Vec<f32> = (0..(m as usize) * kv_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let pv_in: Vec<f32> = (0..(m as usize) * kv_dim)
+                .map(|_| quant_bf16(next_f32()))
+                .collect();
+            let qn: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
+            let kn: Vec<f32> = (0..hd).map(|_| quant_bf16(0.9 + next_f32())).collect();
+
+            let kv_ring_f32 =
+                ctx.alloc_zeroed_buffer(2 * (ring_cap as usize) * kv_dim * 4, Placement::Device)?;
+            let kv_ring_bf16 =
+                ctx.alloc_zeroed_buffer(2 * (ring_cap as usize) * kv_dim * 2, Placement::Device)?;
+            let ck_f = ctx.buffer_from_slice(&ck)?;
+            let cv_f = ctx.buffer_from_slice(&cv)?;
+            let q_f = ctx.buffer_from_slice(&q_in)?;
+            let pk_f = ctx.buffer_from_slice(&pk_in)?;
+            let pv_f = ctx.buffer_from_slice(&pv_in)?;
+            let ck_b = ctx.buffer_from_slice(&to_bf16(&ck))?;
+            let cv_b = ctx.buffer_from_slice(&to_bf16(&cv))?;
+            let q_b = ctx.buffer_from_slice(&to_bf16(&q_in))?;
+            let pk_b = ctx.buffer_from_slice(&to_bf16(&pk_in))?;
+            let pv_b = ctx.buffer_from_slice(&to_bf16(&pv_in))?;
+            let qn_b = ctx.buffer_from_slice(&to_bf16(&qn))?;
+            let kn_b = ctx.buffer_from_slice(&to_bf16(&kn))?;
+            let out_ref_f32 = ctx.alloc_zeroed_buffer((m as usize) * q_dim * 4, Placement::Host)?;
+            let out_ref_bf16 =
+                ctx.alloc_zeroed_buffer((m as usize) * q_dim * 2, Placement::Host)?;
+            let out_got_bf16 =
+                ctx.alloc_zeroed_buffer((m as usize) * q_dim * 2, Placement::Host)?;
+
+            let rope_p = DFlashRopeParams {
+                count: total_ctx,
+                nq,
+                nk,
+                hd,
+                ring_cap,
+                pos_base: 0,
+                eps,
+                theta,
+            };
+            let attn_p = DFlashAttnParams {
+                block_len: m,
+                nq,
+                nk,
+                hd,
+                ring_cap,
+                window,
+                total_ctx,
+                causal: 1,
+                out_bf16: 1,
+                eps,
+                theta,
+                pad0: 0,
+            };
+            let mut b2 = ctx.begin_batch()?;
+            pipes.dflash_ctx_kv_write(
+                &mut b2,
+                ck_f.view(),
+                cv_f.view(),
+                kn_b.view(),
+                kv_ring_f32.view(),
+                rope_p,
+            )?;
+            pipes.dflash_ctx_kv_write_bf16(
+                &mut b2,
+                ck_b.view(),
+                cv_b.view(),
+                kn_b.view(),
+                kv_ring_bf16.view(),
+                rope_p,
+            )?;
+            b2.barrier()?;
+            pipes.dflash_attn_gqa(
+                &mut b2,
+                q_f.view(),
+                kv_ring_f32.view(),
+                pk_f.view(),
+                pv_f.view(),
+                out_ref_f32.view(),
+                out_ref_bf16.view(),
+                qn_b.view(),
+                kn_b.view(),
+                attn_p,
+            )?;
+            pipes.dflash_attn_gqa_bf16(
+                &mut b2,
+                q_b.view(),
+                kv_ring_bf16.view(),
+                pk_b.view(),
+                pv_b.view(),
+                out_got_bf16.view(),
+                qn_b.view(),
+                kn_b.view(),
+                attn_p,
+            )?;
+            b2.commit_and_wait()?;
+
+            let mut ref_a = vec![0.0_f32; (m as usize) * q_dim];
+            let mut got_a = vec![0_u16; (m as usize) * q_dim];
+            out_ref_f32.read_into(&mut ref_a)?;
+            out_got_bf16.read_into(&mut got_a)?;
+            for (i, (&rv, &gb)) in ref_a.iter().zip(&got_a).enumerate() {
+                let gv = bf16::from_bits(gb).to_f32();
+                assert!(
+                    (gv - rv).abs() < 2e-2,
+                    "attn_gqa_bf16 mismatch at {i}: got={gv} ref={rv}"
+                );
+            }
+        }
+
         Ok(())
     }
 }

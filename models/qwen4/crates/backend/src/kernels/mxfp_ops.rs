@@ -19,6 +19,7 @@ pub(crate) struct MxfpKernels<B: Backend> {
     requant_mxfp8: B::Kernel,
     requant_int4_row: B::Kernel,
     mxfp4_simt: B::Kernel,
+    mxfp4_simt_m8: B::Kernel,
     mxfp8_simt: B::Kernel,
     int4_row_simt: B::Kernel,
     mxfp4_simt_swiglu: B::Kernel,
@@ -27,6 +28,7 @@ pub(crate) struct MxfpKernels<B: Backend> {
     mxfp8_nax_16x64: Option<B::Kernel>,
     mxfp8_nax_64x64: Option<B::Kernel>,
     int4_row_nax_w4a8_64x64: Option<B::Kernel>,
+    mxfp4_nax_swiglu_16x64: Option<B::Kernel>,
     mxfp4_nax_swiglu_64x64: Option<B::Kernel>,
 }
 
@@ -38,6 +40,7 @@ impl<B: Backend> MxfpKernels<B> {
         let requant_mxfp8 = lib.kernel("requantize_affine_to_mxfp8").ok()?;
         let requant_int4_row = lib.kernel("requantize_affine_to_int4_row").ok()?;
         let mxfp4_simt = lib.kernel("mxfp4_simt_q512_bf16").ok()?;
+        let mxfp4_simt_m8 = lib.kernel("mxfp4_simt_m8_bf16").ok()?;
         let mxfp8_simt = lib.kernel("mxfp8_simt_q512_bf16").ok()?;
         let int4_row_simt = lib.kernel("int4_row_simt_q512_bf16").ok()?;
         let mxfp4_simt_swiglu = lib.kernel("mxfp4_simt_swiglu_bf16").ok()?;
@@ -46,6 +49,7 @@ impl<B: Backend> MxfpKernels<B> {
             requant_mxfp8,
             requant_int4_row,
             mxfp4_simt,
+            mxfp4_simt_m8,
             mxfp8_simt,
             int4_row_simt,
             mxfp4_simt_swiglu,
@@ -54,6 +58,7 @@ impl<B: Backend> MxfpKernels<B> {
             mxfp8_nax_16x64: lib.kernel("mxfp8_nax_16x64_bf16").ok(),
             mxfp8_nax_64x64: lib.kernel("mxfp8_nax_64x64_bf16").ok(),
             int4_row_nax_w4a8_64x64: lib.kernel("int4_row_nax_w4a8_64x64_bf16").ok(),
+            mxfp4_nax_swiglu_16x64: lib.kernel("mxfp4_nax_swiglu_16x64_bf16").ok(),
             mxfp4_nax_swiglu_64x64: lib.kernel("mxfp4_nax_swiglu_64x64_bf16").ok(),
         })
     }
@@ -200,6 +205,15 @@ impl<B: Backend> MxfpKernels<B> {
                         (128, 1, 1),
                     );
                 }
+                if (2..=8).contains(&m) {
+                    batch.set_kernel(&self.mxfp4_simt_m8)?;
+                    batch.set_buffer(0, x)?;
+                    batch.set_buffer(1, w.w_q)?;
+                    batch.set_buffer(2, w.scales)?;
+                    batch.set_buffer(3, y)?;
+                    batch.set_bytes(4, &params)?;
+                    return batch.dispatch_threadgroups((n_usize.div_ceil(8), 1, 1), (128, 1, 1));
+                }
                 batch.set_kernel(&self.mxfp4_simt)?;
                 batch.set_buffer(0, x)?;
                 batch.set_buffer(1, w.w_q)?;
@@ -318,6 +332,22 @@ impl<B: Backend> MxfpKernels<B> {
             batch.set_bytes(6, &params)?;
             return batch.dispatch_threadgroups(
                 (n_usize.div_ceil(64), m_usize.div_ceil(64), 1),
+                (128, 1, 1),
+            );
+        }
+        if m >= 2
+            && let Some(k16) = &self.mxfp4_nax_swiglu_16x64
+        {
+            batch.set_kernel(k16)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w_gate.w_q)?;
+            batch.set_buffer(2, w_gate.scales)?;
+            batch.set_buffer(3, w_up.w_q)?;
+            batch.set_buffer(4, w_up.scales)?;
+            batch.set_buffer(5, y)?;
+            batch.set_bytes(6, &params)?;
+            return batch.dispatch_threadgroups(
+                (n_usize.div_ceil(64), m_usize.div_ceil(16), 1),
                 (128, 1, 1),
             );
         }

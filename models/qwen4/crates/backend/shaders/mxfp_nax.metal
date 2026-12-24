@@ -382,6 +382,80 @@ kernel void mxfp4_simt_q512_bf16(
     }
 }
 
+// Multi-M (2 <= M <= 8) 2-row/SIMD MXFP4 kernel: reads & decodes W/S ONCE across all M tokens!
+// Zero threadgroup memory, zero barriers, full core occupancy even for small N (256..2048).
+// Portable across Metal 2.4 / 3.1 / 3.2 / 4.0 / 4.1 (M1–M5+).
+// Grid: (ceil(N / 8), 1, 1) threadgroups, Threadgroup: (128, 1, 1).
+kernel void mxfp4_simt_m8_bf16(
+    const device bf16_t* A [[buffer(0)]],
+    const device uchar* W [[buffer(1)]],
+    const device uchar* S [[buffer(2)]],
+    device bf16_t* C [[buffer(3)]],
+    constant MxfpMatParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgid [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row0 = (tgid * 4u + sgid) * 2u;
+    if (row0 >= p.N) return;
+    uint m_lim = min(p.M, 8u);
+    uint r0 = row0;
+    uint r1 = min(row0 + 1u, p.N - 1u);
+    bool has_r1 = (row0 + 1u) < p.N;
+
+    uint K = p.K;
+    ulong w_stride = ulong(K) >> 1;
+    ulong s_stride = ulong(K) >> 5;
+    const device uchar* w0 = W + ulong(r0) * w_stride;
+    const device uchar* w1 = W + ulong(r1) * w_stride;
+    const device uchar* s0 = S + ulong(r0) * s_stride;
+    const device uchar* s1 = S + ulong(r1) * s_stride;
+
+    float acc0[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    float acc1[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint chunks16 = K >> 4;
+    for (uint c = lane; c < chunks16; c += 32u) {
+        uint k_off = c << 4;
+        uint sg = c >> 1;
+        uint2 pk0 = reinterpret_cast<const device uint2*>(w0)[c];
+        float sc0 = mxfp_ue8m0_to_float(s0[sg]);
+        half4 f00 = mxfp_decode_fp4_u16(ushort(pk0.x));
+        half4 f01 = mxfp_decode_fp4_u16(ushort(pk0.x >> 16));
+        half4 f02 = mxfp_decode_fp4_u16(ushort(pk0.y));
+        half4 f03 = mxfp_decode_fp4_u16(ushort(pk0.y >> 16));
+
+        uint2 pk1 = has_r1 ? reinterpret_cast<const device uint2*>(w1)[c] : uint2(0u);
+        float sc1 = has_r1 ? mxfp_ue8m0_to_float(s1[sg]) : 0.0f;
+        half4 f10 = mxfp_decode_fp4_u16(ushort(pk1.x));
+        half4 f11 = mxfp_decode_fp4_u16(ushort(pk1.x >> 16));
+        half4 f12 = mxfp_decode_fp4_u16(ushort(pk1.y));
+        half4 f13 = mxfp_decode_fp4_u16(ushort(pk1.y >> 16));
+
+        for (uint m = 0u; m < m_lim; ++m) {
+            const device bf16_t* a_row = A + ulong(m) * K + k_off;
+            half4 x0 = half4(bf16x4_to_f32x4(a_row + 0));
+            half4 x1 = half4(bf16x4_to_f32x4(a_row + 4));
+            half4 x2 = half4(bf16x4_to_f32x4(a_row + 8));
+            half4 x3 = half4(bf16x4_to_f32x4(a_row + 12));
+            half d0 = dot(f00, x0) + dot(f01, x1) + dot(f02, x2) + dot(f03, x3);
+            acc0[m] = fma(float(d0), sc0, acc0[m]);
+            if (has_r1) {
+                half d1 = dot(f10, x0) + dot(f11, x1) + dot(f12, x2) + dot(f13, x3);
+                acc1[m] = fma(float(d1), sc1, acc1[m]);
+            }
+        }
+    }
+
+    for (uint m = 0u; m < m_lim; ++m) {
+        float y0 = simd_sum(acc0[m]);
+        float y1 = has_r1 ? simd_sum(acc1[m]) : 0.0f;
+        if (lane == 0u) {
+            C[ulong(m) * p.N + r0] = f32_to_bf16(y0);
+            if (has_r1) C[ulong(m) * p.N + r1] = f32_to_bf16(y1);
+        }
+    }
+}
+
 kernel void mxfp8_simt_q512_bf16(
     const device bf16_t* A [[buffer(0)]],
     const device uchar* W [[buffer(1)]],
@@ -792,19 +866,20 @@ kernel void int4_row_nax_w4a8_64x64_bf16(
 }
 
 // Hardware Fused SwiGLU directly over dual MXFP4 gate & up planes (zero intermediate scratch!).
-kernel void mxfp4_nax_swiglu_64x64_bf16(
-    const device bfloat* A [[buffer(0)]],
-    device uchar* WG [[buffer(1)]],
-    device uchar* SG [[buffer(2)]],
-    device uchar* WU [[buffer(3)]],
-    device uchar* SU [[buffer(4)]],
-    device bfloat* Y [[buffer(5)]],
-    constant MxfpMatParams& p [[buffer(6)]],
-    uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
+template <int BM, int BN>
+inline void mxfp4_nax_swiglu_bf16_impl(
+    const device bfloat* A,
+    device uchar* WG,
+    device uchar* SG,
+    device uchar* WU,
+    device uchar* SU,
+    device bfloat* Y,
+    constant MxfpMatParams& p,
+    threadgroup half* A_tg,
+    uint2 tgid,
+    uint tid
 ) {
-    constexpr int BM = 64, BN = 64, BK = 64;
-    threadgroup half A_tg[BM * BK];
+    constexpr int BK = 64;
     int m0 = int(tgid.y) * BM, n0 = int(tgid.x) * BN;
     int m_rem = min(BM, int(p.M) - m0), n_rem = min(BN, int(p.N) - n0);
     if (m_rem <= 0 || n_rem <= 0) return;
@@ -866,5 +941,35 @@ kernel void mxfp4_nax_swiglu_64x64_bf16(
             }
         }
     }
+}
+
+kernel void mxfp4_nax_swiglu_16x64_bf16(
+    const device bfloat* A [[buffer(0)]],
+    device uchar* WG [[buffer(1)]],
+    device uchar* SG [[buffer(2)]],
+    device uchar* WU [[buffer(3)]],
+    device uchar* SU [[buffer(4)]],
+    device bfloat* Y [[buffer(5)]],
+    constant MxfpMatParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half A_tg[16 * 64];
+    mxfp4_nax_swiglu_bf16_impl<16, 64>(A, WG, SG, WU, SU, Y, p, A_tg, tgid, tid);
+}
+
+kernel void mxfp4_nax_swiglu_64x64_bf16(
+    const device bfloat* A [[buffer(0)]],
+    device uchar* WG [[buffer(1)]],
+    device uchar* SG [[buffer(2)]],
+    device uchar* WU [[buffer(3)]],
+    device uchar* SU [[buffer(4)]],
+    device bfloat* Y [[buffer(5)]],
+    constant MxfpMatParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup half A_tg[64 * 64];
+    mxfp4_nax_swiglu_bf16_impl<64, 64>(A, WG, SG, WU, SU, Y, p, A_tg, tgid, tid);
 }
 #endif

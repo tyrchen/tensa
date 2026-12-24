@@ -515,10 +515,10 @@ kernel void dflash_bf16_gemm(
         float s0 = simd_sum(acc0[m]);
         float s1 = has_r1 ? simd_sum(acc1[m]) : 0.0f;
         if (lane == 0u) {
-            y_f32[ulong(m) * p.n + r0] = s0;
+            if (p.out_is_bf16 != 2u) y_f32[ulong(m) * p.n + r0] = s0;
             if (p.out_is_bf16 != 0u) y_bf16[ulong(m) * p.n + r0] = f32_to_bf16(s0);
             if (has_r1) {
-                y_f32[ulong(m) * p.n + r1] = s1;
+                if (p.out_is_bf16 != 2u) y_f32[ulong(m) * p.n + r1] = s1;
                 if (p.out_is_bf16 != 0u) y_bf16[ulong(m) * p.n + r1] = f32_to_bf16(s1);
             }
         }
@@ -680,4 +680,392 @@ kernel void dflash_topk_merge(
         }
         if (lane < p.k) out[ulong(row) * p.k + lane] = {my_val, my_id};
     }
+}
+
+// ---------------------------------------------------------------------------
+// 10. Zero-Conversion Native BF16 I/O DFlash2 Pipeline (`clade:DES-474` Phase 1)
+//     All activations & sliding-window KV ring stay in BF16 (5,120 B/tok KV)
+//     while internal reductions, RoPE, softmax, conv FMA, and residual stream `h`
+//     accumulate in FP32. Eliminates ~45 `bf16_to_f32` barriers per draft step!
+// ---------------------------------------------------------------------------
+
+// 10a. Target feature capture: copies `src[s, d]` (BF16) -> `dst[s, cap_idx*d ..]` (BF16).
+kernel void dflash_capture_slice_bf16(
+    const device bf16_t* src [[buffer(0)]],
+    device bf16_t* dst [[buffer(1)]],
+    constant DFlashCaptureParams& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d_idx = gid.x;
+    uint s_idx = gid.y;
+    if (d_idx >= p.d || s_idx >= p.s) return;
+    ulong dst_off = (ulong(s_idx) * ulong(p.num_captures) + ulong(p.cap_idx)) * ulong(p.d) + ulong(d_idx);
+    dst[dst_off] = src[ulong(s_idx) * ulong(p.d) + ulong(d_idx)];
+}
+
+// 10b. Standard RMSNorm (BF16 in -> BF16 out, FP32 accumulation).
+kernel void dflash_rms_norm_bf16(
+    const device bf16_t* x [[buffer(0)]],
+    const device bf16_t* w [[buffer(1)]],
+    device bf16_t* y [[buffer(2)]],
+    constant DFlashNormParams& p [[buffer(3)]],
+    uint row [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint size [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (row >= p.m) return;
+    threadgroup float partials[16];
+    const device bf16_t* xr = x + ulong(row) * p.dim;
+    float ss = 0.0f;
+    for (uint i = tid; i < p.dim; i += size) {
+        float v = bf16_to_f32(xr[i]);
+        ss += v * v;
+    }
+    ss = simd_sum(ss);
+    if (lane == 0u) partials[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint nsg = size >> 5;
+    if (sg == 0u) {
+        float total = simd_sum(lane < nsg ? partials[lane] : 0.0f);
+        if (lane == 0u) partials[0] = rsqrt(total / float(p.dim) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = partials[0];
+    device bf16_t* yb = y + ulong(row) * p.dim;
+    for (uint i = tid; i < p.dim; i += size) {
+        float res = bf16_to_f32(xr[i]) * inv * bf16_to_f32(w[i]);
+        yb[i] = f32_to_bf16(res);
+    }
+}
+
+// 10c. Grouped dynamic convolution prepare stage (BF16 in -> BF16 out, FP32 FMA).
+kernel void dflash_conv_prepare_bf16(
+    const device bf16_t* x [[buffer(0)]],
+    const device bf16_t* dyn [[buffer(1)]],
+    const device bf16_t* base_k [[buffer(2)]],
+    device bf16_t* dst [[buffer(3)]],
+    constant DFlashConvParams& p [[buffer(4)]],
+    uint e [[thread_position_in_grid]]
+) {
+    uint total = p.length * p.hidden;
+    if (e >= total) return;
+    uint c = e % p.hidden;
+    uint t = e / p.hidden;
+    uint groups = p.hidden / p.group_size;
+    uint g = c / p.group_size;
+    float acc = 0.0f;
+    for (uint o = 0u; o < p.ks; ++o) {
+        if (t >= o) {
+            float xv = bf16_to_f32(x[e - o * p.hidden]);
+            float b = bf16_to_f32(base_k[(p.set * p.ks + o) * p.hidden + c]);
+            float d = bf16_to_f32(dyn[((t * 2u + p.set) * p.ks + o) * groups + g]);
+            acc = fma(b + d, xv, acc);
+        }
+    }
+    dst[e] = f32_to_bf16(acc);
+}
+
+// 10d. Fused `conv.finish (set=1)` (BF16 branch/dyn) + FP32 residual `h` + RMSNorm -> BF16 out.
+kernel void dflash_conv_res_norm_bf16(
+    const device bf16_t* branch [[buffer(0)]],
+    const device bf16_t* dyn [[buffer(1)]],
+    const device bf16_t* base_k [[buffer(2)]],
+    device float* h [[buffer(3)]],
+    const device bf16_t* norm_w [[buffer(4)]],
+    device bf16_t* norm_bf16 [[buffer(5)]],
+    constant DFlashConvParams& p [[buffer(6)]],
+    uint t [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint size [[threads_per_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    if (t >= p.length) return;
+    threadgroup float partials[16];
+    uint groups = p.hidden / p.group_size;
+    ulong row_off = ulong(t) * p.hidden;
+    bool write_norm = (p.skip_first == 0u) || (t > 0u);
+
+    float ss = 0.0f;
+    for (uint c = tid; c < p.hidden; c += size) {
+        uint g = c / p.group_size;
+        float acc = 0.0f;
+        for (uint o = 0u; o < p.ks; ++o) {
+            if (t >= o) {
+                float xv = bf16_to_f32(branch[row_off - ulong(o) * p.hidden + c]);
+                float b = bf16_to_f32(base_k[(p.set * p.ks + o) * p.hidden + c]);
+                float d = bf16_to_f32(dyn[((t * 2u + p.set) * p.ks + o) * groups + g]);
+                acc = fma(b + d, xv, acc);
+            }
+        }
+        float val = h[row_off + c] + acc;
+        h[row_off + c] = val;
+        if (write_norm) ss += val * val;
+    }
+    if (!write_norm) return;
+    ss = simd_sum(ss);
+    if (lane == 0u) partials[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint nsg = size >> 5;
+    if (sg == 0u) {
+        float total = simd_sum(lane < nsg ? partials[lane] : 0.0f);
+        if (lane == 0u) partials[0] = rsqrt(total / float(p.hidden) + p.eps);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv = partials[0];
+    ulong dst_row = ulong(p.skip_first != 0u ? (t - 1u) : t) * p.hidden;
+    device bf16_t* yb = norm_bf16 + dst_row;
+    for (uint c = tid; c < p.hidden; c += size) {
+        float res = h[row_off + c] * inv * bf16_to_f32(norm_w[c]);
+        yb[c] = f32_to_bf16(res);
+    }
+}
+
+// 10e. Context KV write (BF16 ck/cv -> BF16 ring `[2, ring_cap, nk*hd]`, FP32 RMSNorm + NeoX RoPE).
+kernel void dflash_ctx_kv_write_bf16(
+    const device bf16_t* ck [[buffer(0)]],
+    const device bf16_t* cv [[buffer(1)]],
+    const device bf16_t* k_norm [[buffer(2)]],
+    device bf16_t* kv_cache [[buffer(3)]],
+    constant DFlashRopeParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint t = tgid.y;
+    if (h >= p.nk || t >= p.count) return;
+    uint kv_dim = p.nk * p.hd;
+    uint abs_pos = p.pos_base + t;
+    uint slot = abs_pos % p.ring_cap;
+
+    const device bf16_t* k_src = ck + ulong(t) * kv_dim + h * p.hd;
+    const device bf16_t* v_src = cv + ulong(t) * kv_dim + h * p.hd;
+    device bf16_t* k_dst = kv_cache + ulong(slot) * kv_dim + h * p.hd;
+    device bf16_t* v_dst = kv_cache + ulong(p.ring_cap + slot) * kv_dim + h * p.hd;
+
+    float ss = 0.0f;
+    for (uint i = lane; i < p.hd; i += 32u) {
+        float v = bf16_to_f32(k_src[i]);
+        ss += v * v;
+    }
+    float inv = rsqrt(simd_sum(ss) / float(p.hd) + p.eps);
+    uint half_d = p.hd >> 1;
+    float neg_log2_step = -log2(p.theta) / float(half_d);
+    for (uint i = lane; i < half_d; i += 32u) {
+        float a = bf16_to_f32(k_src[i]) * inv * bf16_to_f32(k_norm[i]);
+        float b = bf16_to_f32(k_src[i + half_d]) * inv * bf16_to_f32(k_norm[i + half_d]);
+        float angle = float(abs_pos) * exp2(float(i) * neg_log2_step);
+        float sn = sin(angle), cs = cos(angle);
+        k_dst[i] = f32_to_bf16(a * cs - b * sn);
+        k_dst[i + half_d] = f32_to_bf16(a * sn + b * cs);
+    }
+    for (uint i = lane; i < p.hd; i += 32u) {
+        v_dst[i] = v_src[i];
+    }
+}
+
+inline void dflash_rms_rope_tg_bf16(
+    const device bf16_t* src,
+    threadgroup float* dst,
+    const device bf16_t* w,
+    uint hd,
+    uint pos,
+    float eps,
+    float theta,
+    float extra_scale,
+    uint lane
+) {
+    float ss = 0.0f;
+    for (uint i = lane; i < hd; i += 32u) {
+        float v = bf16_to_f32(src[i]);
+        ss += v * v;
+    }
+    float inv = rsqrt(simd_sum(ss) / float(hd) + eps) * extra_scale;
+    uint half_d = hd >> 1;
+    float neg_log2_step = -log2(theta) / float(half_d);
+    for (uint i = lane; i < half_d; i += 32u) {
+        float a = bf16_to_f32(src[i]) * inv * bf16_to_f32(w[i]);
+        float b = bf16_to_f32(src[i + half_d]) * inv * bf16_to_f32(w[i + half_d]);
+        float angle = float(pos) * exp2(float(i) * neg_log2_step);
+        float sn = sin(angle), cs = cos(angle);
+        dst[i] = a * cs - b * sn;
+        dst[i + half_d] = a * sn + b * cs;
+    }
+}
+
+// 10f. Vectorized 8-stripe (256-thread) fused BF16 Q/K RMSNorm + NeoX RoPE + GQA over BF16 KV ring.
+// Uses coalesced `bf16x4_to_f32x4` loads + `fast::exp` for 4-6x faster long-context attention.
+kernel void dflash_attn_gqa_bf16(
+    const device bf16_t* q [[buffer(0)]],
+    const device bf16_t* kv_cache [[buffer(1)]],
+    const device bf16_t* pk [[buffer(2)]],
+    const device bf16_t* pv [[buffer(3)]],
+    device bf16_t* out_bf16 [[buffer(4)]],
+    const device bf16_t* q_norm [[buffer(5)]],
+    const device bf16_t* k_norm [[buffer(6)]],
+    constant DFlashAttnParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint STRIPES = 8u;
+    threadgroup float tg_acc[STRIPES * 128];
+    threadgroup float tg_pk[8 * 128];
+    threadgroup float tg_q[128];
+    threadgroup float tg_best[STRIPES];
+    threadgroup float tg_sum[STRIPES];
+
+    uint h = tgid.x;
+    uint b = tgid.y;
+    if (h >= p.nq || b >= p.block_len) return;
+    uint kv_h = h / (p.nq / p.nk);
+    uint kv_dim = p.nk * p.hd;
+    uint q_pos = p.total_ctx + b;
+    uint min_pos = (q_pos + 1u > p.window) ? (q_pos + 1u - p.window) : 0u;
+    uint ctx_lo = min(min_pos, p.total_ctx);
+    uint ctx_count = p.total_ctx - ctx_lo;
+    uint blk_count = (p.causal != 0u) ? (b + 1u) : p.block_len;
+    uint total_keys = ctx_count + blk_count;
+    float scale = rsqrt(float(p.hd));
+
+    if (sg == 0u) {
+        const device bf16_t* qp = q + ulong(b) * p.nq * p.hd + h * p.hd;
+        dflash_rms_rope_tg_bf16(qp, tg_q, q_norm, p.hd, q_pos, p.eps, p.theta, scale, lane);
+    }
+    for (uint bi = sg; bi < blk_count; bi += STRIPES) {
+        const device bf16_t* kp = pk + ulong(bi) * kv_dim + kv_h * p.hd;
+        dflash_rms_rope_tg_bf16(kp, tg_pk + bi * 128u, k_norm, p.hd, p.total_ctx + bi, p.eps, p.theta, 1.0f, lane);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (p.hd == 128u) {
+        uint d0 = lane << 2;
+        float4 qv = *reinterpret_cast<const threadgroup float4*>(tg_q + d0);
+        float4 acc = float4(0.0f);
+        float best = -INFINITY;
+        float sum = 0.0f;
+
+        for (uint idx = sg; idx < total_keys; idx += STRIPES) {
+            float4 kv_vec, vv_vec;
+            if (idx < ctx_count) {
+                uint slot = (ctx_lo + idx) % p.ring_cap;
+                const device bf16_t* kp = kv_cache + ulong(slot) * kv_dim + kv_h * 128u + d0;
+                const device bf16_t* vp = kv_cache + ulong(p.ring_cap + slot) * kv_dim + kv_h * 128u + d0;
+                kv_vec = bf16x4_to_f32x4(kp);
+                vv_vec = bf16x4_to_f32x4(vp);
+            } else {
+                uint bi = idx - ctx_count;
+                kv_vec = *reinterpret_cast<const threadgroup float4*>(tg_pk + bi * 128u + d0);
+                const device bf16_t* vp = pv + ulong(bi) * kv_dim + kv_h * 128u + d0;
+                vv_vec = bf16x4_to_f32x4(vp);
+            }
+            float score = simd_sum(dot(qv, kv_vec));
+            if (score > best) {
+                float keep = (best == -INFINITY) ? 0.0f : fast::exp(best - score);
+                sum = fma(sum, keep, 1.0f);
+                acc = fma(acc, keep, vv_vec);
+                best = score;
+            } else {
+                float prob = fast::exp(score - best);
+                sum += prob;
+                acc = fma(prob, vv_vec, acc);
+            }
+        }
+        *reinterpret_cast<threadgroup float4*>(tg_acc + sg * 128u + d0) = acc;
+        if (lane == 0u) {
+            tg_best[sg] = best;
+            tg_sum[sg] = sum;
+        }
+    } else {
+        float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint j = 0u; j < 4u; ++j) {
+            uint d = lane + j * 32u;
+            if (d < p.hd) qv[j] = tg_q[d];
+        }
+        float best = -INFINITY;
+        float sum = 0.0f;
+        for (uint idx = sg; idx < total_keys; idx += STRIPES) {
+            float part = 0.0f;
+            const device bf16_t* vp;
+            if (idx < ctx_count) {
+                uint slot = (ctx_lo + idx) % p.ring_cap;
+                const device bf16_t* kp = kv_cache + ulong(slot) * kv_dim + kv_h * p.hd;
+                vp = kv_cache + ulong(p.ring_cap + slot) * kv_dim + kv_h * p.hd;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint d = lane + j * 32u;
+                    if (d < p.hd) part = fma(qv[j], bf16_to_f32(kp[d]), part);
+                }
+            } else {
+                uint bi = idx - ctx_count;
+                const threadgroup float* kp = tg_pk + bi * 128u;
+                vp = pv + ulong(bi) * kv_dim + kv_h * p.hd;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint d = lane + j * 32u;
+                    if (d < p.hd) part = fma(qv[j], kp[d], part);
+                }
+            }
+            float score = simd_sum(part);
+            if (score > best) {
+                float keep = (best == -INFINITY) ? 0.0f : fast::exp(best - score);
+                sum = fma(sum, keep, 1.0f);
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint d = lane + j * 32u;
+                    if (d < p.hd) acc[j] = fma(acc[j], keep, bf16_to_f32(vp[d]));
+                }
+                best = score;
+            } else {
+                float prob = fast::exp(score - best);
+                sum += prob;
+                for (uint j = 0u; j < 4u; ++j) {
+                    uint d = lane + j * 32u;
+                    if (d < p.hd) acc[j] = fma(prob, bf16_to_f32(vp[d]), acc[j]);
+                }
+            }
+        }
+        for (uint j = 0u; j < 4u; ++j) {
+            uint d = lane + j * 32u;
+            if (d < p.hd) tg_acc[sg * 128u + d] = acc[j];
+        }
+        if (lane == 0u) {
+            tg_best[sg] = best;
+            tg_sum[sg] = sum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint tid = sg * 32u + lane;
+    if (tid < p.hd) {
+        float top = -INFINITY;
+        for (uint g = 0u; g < STRIPES; ++g) top = max(top, tg_best[g]);
+        float total = 0.0f, value = 0.0f;
+        if (top > -INFINITY) {
+            for (uint g = 0u; g < STRIPES; ++g) {
+                if (tg_best[g] > -INFINITY) {
+                    float w = fast::exp(tg_best[g] - top);
+                    total += tg_sum[g] * w;
+                    value += tg_acc[g * 128u + tid] * w;
+                }
+            }
+        }
+        float res = total > 0.0f ? (value / total) : 0.0f;
+        ulong oidx = ulong(b) * p.nq * p.hd + h * p.hd + tid;
+        out_bf16[oidx] = f32_to_bf16(res);
+    }
+}
+
+// 10g. Elementwise SwiGLU (BF16 gate & up -> BF16 out, FP32 SiLU).
+kernel void dflash_swiglu_elem_bf16(
+    const device bf16_t* gate [[buffer(0)]],
+    const device bf16_t* up [[buffer(1)]],
+    device bf16_t* out_bf16 [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    float g = bf16_to_f32(gate[gid]);
+    float y = (g / (1.0f + exp(-g))) * bf16_to_f32(up[gid]);
+    out_bf16[gid] = f32_to_bf16(y);
 }

@@ -10274,7 +10274,7 @@ impl<B: Backend> Qwen4Model<B> {
                 && let Some((cap_ids, cap_dst)) = dflash_capture
                 && let Some(cap_idx) = cap_ids.iter().position(|&id| id + 1 == li)
             {
-                self.pipes.dflash_capture_slice_f32(
+                self.pipes.dflash_capture_slice_bf16(
                     batch,
                     mixed_v,
                     cap_dst,
@@ -10515,7 +10515,7 @@ impl<B: Backend> Qwen4Model<B> {
                 if final_h == h_alt_view {
                     std::mem::swap(&mut h_view, &mut h_alt_view);
                 }
-                self.pipes.dflash_capture_slice_f32(
+                self.pipes.dflash_capture_slice_bf16(
                     batch,
                     mixed_v,
                     cap_dst,
@@ -10655,7 +10655,7 @@ impl<B: Backend> Qwen4Model<B> {
             std::mem::swap(&mut h_view, &mut h_alt_view);
         }
         if let Some((num_captures, cap_idx, cap_dst)) = final_cap_slot {
-            self.pipes.dflash_capture_slice_f32(
+            self.pipes.dflash_capture_slice_bf16(
                 batch,
                 mixed_v,
                 cap_dst,
@@ -11105,7 +11105,7 @@ impl<B: Backend> Qwen4Model<B> {
         let buf_max_s = (prefill_max_s as usize).max(max_block);
         let cap_buf = self
             .ctx
-            .alloc_zeroed_buffer(buf_max_s * concat_dim * 4, Placement::Host)?;
+            .alloc_zeroed_buffer(buf_max_s * concat_dim * 2, Placement::Host)?;
         let mut ids_buf = self
             .ctx
             .alloc_zeroed_buffer(buf_max_s * 4, Placement::Host)?;
@@ -11154,13 +11154,13 @@ impl<B: Backend> Qwen4Model<B> {
             )?;
             batch.commit_and_wait()?;
             if need_cap {
-                let mut cap_host = vec![0.0_f32; chunk * concat_dim];
+                let mut cap_host = vec![0_u16; chunk * concat_dim];
                 cap_buf.read_into(&mut cap_host)?;
                 let drop_prefix = cap_start_pos.saturating_sub(pos);
                 if drop_prefix > 0 {
                     df_sess.skip_context(drop_prefix);
                 }
-                df_sess.push_captured_flat(&cap_host[drop_prefix * concat_dim..])?;
+                df_sess.push_captured_bf16(&cap_host[drop_prefix * concat_dim..])?;
             } else {
                 df_sess.skip_context(chunk);
             }
@@ -11222,6 +11222,7 @@ impl<B: Backend> Qwen4Model<B> {
             let rem = max_new_tokens - out_tokens.len();
             let max_d = rem.saturating_sub(1).min(df.max_drafts());
             let t_d = Instant::now();
+            let shortlist_head = self.mtp.as_ref().map(|m| &m.draft_lm_head);
             let proposed = if max_d > 0 {
                 let anchor_emb = self.embed_row_f32(last_tok)?;
                 df.propose(
@@ -11231,6 +11232,7 @@ impl<B: Backend> Qwen4Model<B> {
                     last_tok,
                     &anchor_emb,
                     &self.lm_head,
+                    shortlist_head,
                     self.vocab_map.as_deref(),
                     max_d,
                 )?
@@ -11318,9 +11320,9 @@ impl<B: Backend> Qwen4Model<B> {
             }
 
             // Feed ONLY the `committed_len` accepted+bonus positions' target features into DFlash2!
-            let mut cap_host = vec![0.0_f32; committed_len * concat_dim];
+            let mut cap_host = vec![0_u16; committed_len * concat_dim];
             cap_buf.read_into(&mut cap_host)?;
-            df_sess.push_captured_flat(&cap_host)?;
+            df_sess.push_captured_bf16(&cap_host)?;
 
             cycles += 1;
             total_drafted += k;

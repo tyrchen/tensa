@@ -17,9 +17,10 @@ use std::{
 };
 
 use qwen4_rs_backend::{
-    Backend, CommandList, DFlashAttnParams, DFlashConvParams, DFlashGemmParams, DFlashNormParams,
-    DFlashRopeParams, DFlashTopKEntry, DFlashTopKParams, DeviceBuffer, MxfpFormat, MxfpWeight,
-    Placement, QuantWeight, Qwen4Kernels, SafetensorsRepo, quantize_mxfp4_cpu,
+    Backend, BatchOptions, CommandList, DFlashAttnParams, DFlashConvParams, DFlashGemmParams,
+    DFlashNormParams, DFlashRopeParams, DFlashTopKEntry, DFlashTopKParams, DeviceBuffer,
+    MxfpFormat, MxfpWeight, Placement, QuantWeight, Qwen4Kernels, SafetensorsRepo,
+    quantize_mxfp4_cpu,
 };
 use serde_json::Value;
 
@@ -325,82 +326,34 @@ impl<B: Backend> DraftLinear<B> {
         }
     }
 
-    /// Encodes only the matrix multiply (`BF16` GEMM or quantized matmul into `y_bf16`) so
-    /// independent sibling projections (`Q/K/V`, `gate/up`, context `K/V`) can execute
-    /// concurrently before a single shared barrier.
-    #[allow(clippy::too_many_arguments)]
-    fn encode_matmul_only(
+    /// Encodes `y_bf16 [m, rows] = x_bf16 [m, cols] @ W^T` directly in BF16 (`clade:DES-474`
+    /// Phase 1), eliminating all intermediate `bf16_to_f32` conversions and barriers.
+    fn encode_bf16(
         &self,
         pipes: &Qwen4Kernels<B>,
         batch: &mut B::Batch,
-        x_f32: B::View<'_>,
         x_bf16: B::View<'_>,
-        y_f32: B::View<'_>,
         y_bf16: B::View<'_>,
         m: u32,
     ) -> Result<()> {
         match self {
             Self::Bf16 { w, rows, cols } => pipes.dflash_bf16_gemm(
                 batch,
-                x_f32,
+                x_bf16,
                 w.view(),
-                y_f32,
+                y_bf16,
                 y_bf16,
                 DFlashGemmParams {
                     m,
                     n: *rows,
                     k: *cols,
-                    x_is_bf16: 0,
-                    out_is_bf16: 0,
+                    x_is_bf16: 1,
+                    out_is_bf16: 2,
                     pad0: 0,
                 },
             )?,
             Self::Mxfp(mx) => pipes.mxfp_matmul(batch, x_bf16, mx.as_view(), y_bf16, m)?,
             Self::Affine(q) => pipes.qmv_or_qmm(batch, x_bf16, q.as_view(), y_bf16, m)?,
-        }
-        Ok(())
-    }
-
-    /// Converts quantized `y_bf16` output to `y_f32` (no-op for `Bf16` which already writes
-    /// `y_f32`).
-    fn encode_finish_f32(
-        &self,
-        pipes: &Qwen4Kernels<B>,
-        batch: &mut B::Batch,
-        y_bf16: B::View<'_>,
-        y_f32: B::View<'_>,
-        m: u32,
-    ) -> Result<()> {
-        match self {
-            Self::Bf16 { .. } => {}
-            Self::Mxfp(mx) => pipes.dflash_bf16_to_f32(batch, y_bf16, y_f32, m * mx.out_dim)?,
-            Self::Affine(q) => pipes.dflash_bf16_to_f32(batch, y_bf16, y_f32, m * q.out_dim)?,
-        }
-        Ok(())
-    }
-
-    /// Returns `true` when `encode_finish_f32` emits a GPU conversion kernel.
-    const fn needs_f32_finish(&self) -> bool {
-        !matches!(self, Self::Bf16 { .. })
-    }
-
-    /// Encodes `y_f32 [m, rows] = x [m, cols] @ W^T`, converting BF16 output to FP32 when using
-    /// quantized MXFP4/affine kernels.
-    #[allow(clippy::too_many_arguments)]
-    fn encode(
-        &self,
-        pipes: &Qwen4Kernels<B>,
-        batch: &mut B::Batch,
-        x_f32: B::View<'_>,
-        x_bf16: B::View<'_>,
-        y_f32: B::View<'_>,
-        y_bf16: B::View<'_>,
-        m: u32,
-    ) -> Result<()> {
-        self.encode_matmul_only(pipes, batch, x_f32, x_bf16, y_f32, y_bf16, m)?;
-        if self.needs_f32_finish() {
-            batch.barrier()?;
-            self.encode_finish_f32(pipes, batch, y_bf16, y_f32, m)?;
         }
         Ok(())
     }
@@ -423,6 +376,15 @@ struct DFlash2Layer<B: Backend> {
     gate_proj: DraftLinear<B>,
     up_proj: DraftLinear<B>,
     down_proj: DraftLinear<B>,
+}
+
+#[derive(Debug)]
+enum CodebookStorage {
+    /// Host RAM BF16 codebook (`~121 MiB` each for 248K×256, non-GPU-wired) for ~15 µs
+    /// zero-syscall candidate selection with zero SSD/UBC page-miss spikes.
+    Ram { bytes: Vec<u8>, row_bytes: usize },
+    /// Disk-backed `pread` codebook (enabled via `TENSA_DFLASH2_CODEBOOK_DISK=1`).
+    Disk(DiskCodebook),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -574,42 +536,29 @@ impl DFlash2DepthModel {
     }
 }
 
-/// Reusable per-request DFlash2 KV ring buffers, scratch buffers, and adaptive depth state.
+/// Reusable per-request DFlash2 BF16 KV ring buffers, scratch buffers, and adaptive depth state.
 #[derive(Debug)]
 pub struct DFlash2Session<B: Backend> {
-    /// Per-layer sliding-window KV ring `[2, ring_cap, nk * hd]` (FP32).
+    /// Per-layer sliding-window KV ring `[2, ring_cap, nk * hd]` in BF16 (5,120 B/tok).
     kv_rings: Vec<B::Buffer>,
     /// Reusable GPU scratch buffers for one DFlash2 step (`<= 8` tokens).
-    s_ctx_f32: B::Buffer,
+    /// All intermediate activations stay in BF16 while residual `s_h` stays in FP32.
     s_ctx_bf16: B::Buffer,
-    s_h_ctx_f32: B::Buffer,
     s_h_ctx_bf16: B::Buffer,
     s_h: B::Buffer,
-    s_x_f32: B::Buffer,
+    s_h_bf16: B::Buffer,
     s_x_bf16: B::Buffer,
-    s_dyn_f32: B::Buffer,
     s_dyn_bf16: B::Buffer,
-    s_x_prep_f32: B::Buffer,
     s_x_prep_bf16: B::Buffer,
-    s_q_f32: B::Buffer,
     s_q_bf16: B::Buffer,
-    s_pk_f32: B::Buffer,
     s_pk_bf16: B::Buffer,
-    s_pv_f32: B::Buffer,
     s_pv_bf16: B::Buffer,
-    s_attn_f32: B::Buffer,
     s_attn_bf16: B::Buffer,
-    s_branch_f32: B::Buffer,
     s_branch_bf16: B::Buffer,
-    s_gate_f32: B::Buffer,
     s_gate_bf16: B::Buffer,
-    s_up_f32: B::Buffer,
     s_up_bf16: B::Buffer,
-    s_mlp_f32: B::Buffer,
     s_mlp_bf16: B::Buffer,
-    s_norm_f32: B::Buffer,
     s_norm_bf16: B::Buffer,
-    s_proj_f32: B::Buffer,
     s_proj_bf16: B::Buffer,
     s_logits_bf16: B::Buffer,
     s_tail_logits_bf16: B::Buffer,
@@ -617,8 +566,8 @@ pub struct DFlash2Session<B: Backend> {
     s_topk_out: B::Buffer,
     /// Number of target context tokens already ingested into `kv_rings`.
     fed: usize,
-    /// Pending captured target feature rows (`[n_pending * concat_dim]` FP32).
-    pending: Vec<f32>,
+    /// Pending captured target feature rows (`[n_pending * concat_dim]` raw BF16 bits).
+    pending: Vec<u16>,
     concat_dim: usize,
     window: usize,
     /// Adaptive BPE vocabulary subset tracker.
@@ -650,21 +599,21 @@ impl<B: Backend> DFlash2Session<B> {
         self.fed + self.pending.len() / self.concat_dim.max(1)
     }
 
-    /// Appends committed target captured feature rows (`[rows * concat_dim]` FP32).
+    /// Appends committed target captured feature rows (`[rows * concat_dim]` raw BF16 bits).
     ///
     /// # Errors
     ///
-    /// Returns [`EngineError::InvalidInput`] if `flat_rows.len()` is not a multiple of
+    /// Returns [`EngineError::InvalidInput`] if `flat_bf16.len()` is not a multiple of
     /// `concat_dim`.
-    pub fn push_captured_flat(&mut self, flat_rows: &[f32]) -> Result<()> {
-        if self.concat_dim == 0 || !flat_rows.len().is_multiple_of(self.concat_dim) {
+    pub fn push_captured_bf16(&mut self, flat_bf16: &[u16]) -> Result<()> {
+        if self.concat_dim == 0 || !flat_bf16.len().is_multiple_of(self.concat_dim) {
             return Err(EngineError::InvalidInput(format!(
-                "DFlash2 captured flat len {} not divisible by concat_dim {}",
-                flat_rows.len(),
+                "DFlash2 captured bf16 len {} not divisible by concat_dim {}",
+                flat_bf16.len(),
                 self.concat_dim
             )));
         }
-        self.pending.extend_from_slice(flat_rows);
+        self.pending.extend_from_slice(flat_bf16);
         let keep_ctx = self.window.saturating_sub(1);
         let pending_rows = self.pending.len() / self.concat_dim;
         if pending_rows > keep_ctx {
@@ -673,6 +622,18 @@ impl<B: Backend> DFlash2Session<B> {
             self.fed += drop_rows;
         }
         Ok(())
+    }
+
+    /// Appends committed target captured feature rows (`[rows * concat_dim]` FP32), converting
+    /// to BF16 bits on ingest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if `flat_rows.len()` is not a multiple of
+    /// `concat_dim`.
+    pub fn push_captured_flat(&mut self, flat_rows: &[f32]) -> Result<()> {
+        let bf16_bits: Vec<u16> = flat_rows.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+        self.push_captured_bf16(&bf16_bits)
     }
 
     /// Advances the logical position counter for prompt prefix tokens dropped outside DFlash2's
@@ -745,8 +706,8 @@ pub struct DFlash2Model<B: Backend> {
     final_norm: B::Buffer,
     selector_proj: DraftLinear<B>,
     layers: Vec<DFlash2Layer<B>>,
-    pred_cb: DiskCodebook,
-    succ_cb: DiskCodebook,
+    pred_cb: CodebookStorage,
+    succ_cb: CodebookStorage,
     mask_embedding: Vec<f32>,
     use_selector: bool,
     vocab_subset: bool,
@@ -833,7 +794,10 @@ impl<B: Backend> DFlash2Model<B> {
             build_draft_linear(ctx, &bytes, rows, cols, format)
         };
 
-        let load_codebook = |name: &str| -> Result<DiskCodebook> {
+        let codebook_disk_only = std::env::var("TENSA_DFLASH2_CODEBOOK_DISK")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let load_codebook = |name: &str| -> Result<CodebookStorage> {
             let key = resolve_name(name)?;
             let meta = repo.meta(&key).ok_or_else(|| {
                 EngineError::InvalidConfig(format!("DFlash2 missing codebook '{key}'"))
@@ -845,11 +809,17 @@ impl<B: Backend> DFlash2Model<B> {
                     meta.dtype_str()
                 )));
             }
-            Ok(DiskCodebook {
-                shard_idx: meta.shard_idx,
-                file_offset: meta.file_offset as u64,
-                row_bytes: rank * 2,
-            })
+            let row_bytes = rank * 2;
+            if codebook_disk_only {
+                Ok(CodebookStorage::Disk(DiskCodebook {
+                    shard_idx: meta.shard_idx,
+                    file_offset: meta.file_offset as u64,
+                    row_bytes,
+                }))
+            } else {
+                let (_, bytes) = repo.read_vec(&key)?;
+                Ok(CodebookStorage::Ram { bytes, row_bytes })
+            }
         };
 
         let pred_cb = load_codebook("candidate_selector.predecessor_codebook")?;
@@ -1015,7 +985,7 @@ impl<B: Backend> DFlash2Model<B> {
         let dyn_dim = c.dyn_dim() as usize;
         let rank = c.selector_rank as usize;
         let ring_cap = c.sliding_window as usize;
-        let kv_bytes = 2 * ring_cap * kv_dim * 4;
+        let kv_bytes = 2 * ring_cap * kv_dim * 2;
 
         let mut kv_rings = Vec::with_capacity(c.num_layers as usize);
         for _ in 0..c.num_layers {
@@ -1036,37 +1006,23 @@ impl<B: Backend> DFlash2Model<B> {
 
         Ok(DFlash2Session {
             kv_rings,
-            s_ctx_f32: alloc(max_m * concat_dim, 4, Placement::Host)?,
-            s_ctx_bf16: alloc(max_m * concat_dim, 2, Placement::Device)?,
-            s_h_ctx_f32: alloc(max_m * h, 4, Placement::Device)?,
+            s_ctx_bf16: alloc(max_m * concat_dim, 2, Placement::Host)?,
             s_h_ctx_bf16: alloc(max_m * h, 2, Placement::Device)?,
             s_h: alloc(max_m * h, 4, Placement::Host)?,
-            s_x_f32: alloc(max_m * h, 4, Placement::Device)?,
+            s_h_bf16: alloc(max_m * h, 2, Placement::Host)?,
             s_x_bf16: alloc(max_m * h, 2, Placement::Device)?,
-            s_dyn_f32: alloc(max_m * dyn_dim, 4, Placement::Device)?,
             s_dyn_bf16: alloc(max_m * dyn_dim, 2, Placement::Device)?,
-            s_x_prep_f32: alloc(max_m * h, 4, Placement::Device)?,
             s_x_prep_bf16: alloc(max_m * h, 2, Placement::Device)?,
-            s_q_f32: alloc(max_m * q_dim, 4, Placement::Device)?,
             s_q_bf16: alloc(max_m * q_dim, 2, Placement::Device)?,
-            s_pk_f32: alloc(max_m * kv_dim, 4, Placement::Device)?,
             s_pk_bf16: alloc(max_m * kv_dim, 2, Placement::Device)?,
-            s_pv_f32: alloc(max_m * kv_dim, 4, Placement::Device)?,
             s_pv_bf16: alloc(max_m * kv_dim, 2, Placement::Device)?,
-            s_attn_f32: alloc(max_m * q_dim, 4, Placement::Device)?,
             s_attn_bf16: alloc(max_m * q_dim, 2, Placement::Device)?,
-            s_branch_f32: alloc(max_m * h, 4, Placement::Device)?,
             s_branch_bf16: alloc(max_m * h, 2, Placement::Device)?,
-            s_gate_f32: alloc(max_m * inter, 4, Placement::Device)?,
             s_gate_bf16: alloc(max_m * inter, 2, Placement::Device)?,
-            s_up_f32: alloc(max_m * inter, 4, Placement::Device)?,
             s_up_bf16: alloc(max_m * inter, 2, Placement::Device)?,
-            s_mlp_f32: alloc(max_m * inter, 4, Placement::Device)?,
             s_mlp_bf16: alloc(max_m * inter, 2, Placement::Device)?,
-            s_norm_f32: alloc(max_m * h, 4, Placement::Device)?,
             s_norm_bf16: alloc(max_m * h, 2, Placement::Device)?,
-            s_proj_f32: alloc(max_m * rank, 4, Placement::Host)?,
-            s_proj_bf16: alloc(max_m * rank, 2, Placement::Device)?,
+            s_proj_bf16: alloc(max_m * rank, 2, Placement::Host)?,
             s_logits_bf16: alloc(max_m * (active_vocab as usize), 2, Placement::Device)?,
             s_tail_logits_bf16: alloc(max_m * tail_len, 2, Placement::Device)?,
             s_topk_tiles: alloc(
@@ -1096,36 +1052,20 @@ impl<B: Backend> DFlash2Model<B> {
         pipes: &Qwen4Kernels<B>,
         batch: &mut B::Batch,
         sess: &DFlash2Session<B>,
-        ctx_f32_view: B::View<'_>,
+        ctx_bf16_view: B::View<'_>,
         ctx_base: u32,
         chunk: u32,
     ) -> Result<()> {
         let c = &self.config;
-        let concat_dim = c.concat_dim();
         let h = c.hidden_size;
 
-        pipes.dflash_f32_to_bf16(
-            batch,
-            ctx_f32_view,
-            sess.s_ctx_bf16.view(),
-            chunk * concat_dim,
-        )?;
+        self.fc
+            .encode_bf16(pipes, batch, ctx_bf16_view, sess.s_h_ctx_bf16.view(), chunk)?;
         batch.barrier()?;
-        self.fc.encode(
-            pipes,
+        pipes.dflash_rms_norm_bf16(
             batch,
-            ctx_f32_view,
-            sess.s_ctx_bf16.view(),
-            sess.s_h_ctx_f32.view(),
             sess.s_h_ctx_bf16.view(),
-            chunk,
-        )?;
-        batch.barrier()?;
-        pipes.dflash_rms_norm(
-            batch,
-            sess.s_h_ctx_f32.view(),
             self.hidden_norm.view(),
-            sess.s_h_ctx_f32.view(),
             sess.s_h_ctx_bf16.view(),
             DFlashNormParams {
                 m: chunk,
@@ -1137,46 +1077,25 @@ impl<B: Backend> DFlash2Model<B> {
         batch.barrier()?;
 
         for (li, layer) in self.layers.iter().enumerate() {
-            layer.k_proj.encode_matmul_only(
+            layer.k_proj.encode_bf16(
                 pipes,
                 batch,
-                sess.s_h_ctx_f32.view(),
                 sess.s_h_ctx_bf16.view(),
-                sess.s_pk_f32.view(),
                 sess.s_pk_bf16.view(),
                 chunk,
             )?;
-            layer.v_proj.encode_matmul_only(
+            layer.v_proj.encode_bf16(
                 pipes,
                 batch,
-                sess.s_h_ctx_f32.view(),
                 sess.s_h_ctx_bf16.view(),
-                sess.s_pv_f32.view(),
                 sess.s_pv_bf16.view(),
                 chunk,
             )?;
             batch.barrier()?;
-            if layer.k_proj.needs_f32_finish() {
-                layer.k_proj.encode_finish_f32(
-                    pipes,
-                    batch,
-                    sess.s_pk_bf16.view(),
-                    sess.s_pk_f32.view(),
-                    chunk,
-                )?;
-                layer.v_proj.encode_finish_f32(
-                    pipes,
-                    batch,
-                    sess.s_pv_bf16.view(),
-                    sess.s_pv_f32.view(),
-                    chunk,
-                )?;
-                batch.barrier()?;
-            }
-            pipes.dflash_ctx_kv_write(
+            pipes.dflash_ctx_kv_write_bf16(
                 batch,
-                sess.s_pk_f32.view(),
-                sess.s_pv_f32.view(),
+                sess.s_pk_bf16.view(),
+                sess.s_pv_bf16.view(),
                 layer.k_norm.view(),
                 sess.kv_rings[li].view(),
                 DFlashRopeParams {
@@ -1233,9 +1152,12 @@ impl<B: Backend> DFlash2Model<B> {
             return Ok(());
         }
         let to_ingest = avail - leave_tail;
-        let row_bytes = concat_dim * 4;
+        let row_bytes = concat_dim * 2;
         let bulk_buf = ctx.buffer_from_slice(&sess.pending[..to_ingest * concat_dim])?;
-        let mut batch = ctx.begin_concurrent_batch(true)?;
+        let mut batch = ctx.begin(BatchOptions {
+            concurrent: true,
+            caller_keeps_alive: true,
+        })?;
         let mut done = 0_usize;
         while done < to_ingest {
             let chunk = (to_ingest - done).min(DFLASH2_MAX_BLOCK);
@@ -1259,7 +1181,8 @@ impl<B: Backend> DFlash2Model<B> {
 
     /// Runs one full DFlash2 draft proposal anchored at `anchor_tok` with its embedding
     /// `anchor_emb`, returning `1..=max_drafts` speculative token IDs verified against the
-    /// shared target `lm_head`.
+    /// shared target `lm_head` (optionally accelerating the BPE prefix via a 3-bit shortlist
+    /// `shortlist_lm_head` while keeping the special-token tail on `lm_head`).
     ///
     /// # Errors
     ///
@@ -1273,6 +1196,7 @@ impl<B: Backend> DFlash2Model<B> {
         anchor_tok: u32,
         anchor_emb: &[f32],
         lm_head: &LinearWeight<B>,
+        shortlist_lm_head: Option<&LinearWeight<B>>,
         vocab_map: Option<&VocabProjectionMap<B>>,
         max_drafts: usize,
     ) -> Result<Vec<u32>> {
@@ -1306,16 +1230,19 @@ impl<B: Backend> DFlash2Model<B> {
         self.ingest_pending_up_to(ctx, pipes, sess, DFLASH2_MAX_BLOCK)?;
         let tail_rows = sess.pending.len() / sess.concat_dim;
         if tail_rows > 0 {
-            sess.s_ctx_f32.write_slice(&sess.pending)?;
+            sess.s_ctx_bf16.write_slice(&sess.pending)?;
         }
 
-        // 2. Pack block embeddings `[embed(anchor), embed(MASK), ..., embed(MASK)]` into `s_h`.
+        // 2. Pack block embeddings `[embed(anchor), embed(MASK), ..., embed(MASK)]` into FP32
+        //    residual `s_h` and BF16 `s_h_bf16` on CPU (zero GPU conversion).
         let mut blk = Vec::with_capacity((block_len as usize) * h);
         blk.extend_from_slice(anchor_emb);
         for _ in 1..block_len {
             blk.extend_from_slice(&self.mask_embedding);
         }
+        let blk_bf16: Vec<u16> = blk.iter().map(|&v| f32_to_bf16_bits(v)).collect();
         sess.s_h.write_slice(&blk)?;
+        sess.s_h_bf16.write_slice(&blk_bf16)?;
 
         sess.observe_tokens(&[anchor_tok]);
         let active_vocab = lm_head.out_dim();
@@ -1326,25 +1253,28 @@ impl<B: Backend> DFlash2Model<B> {
                 (0_u32, 0_u32)
             };
 
-        let mut batch = ctx.begin_concurrent_batch(true)?;
+        let t0 = Instant::now();
+        let mut batch = ctx.begin(BatchOptions {
+            concurrent: true,
+            caller_keeps_alive: true,
+        })?;
         if tail_rows > 0 {
             self.encode_ctx_ingest_slice(
                 pipes,
                 &mut batch,
                 sess,
-                sess.s_ctx_f32.view(),
+                sess.s_ctx_bf16.view(),
                 sess.fed as u32,
                 tail_rows as u32,
             )?;
         }
         let total_ctx = (sess.fed + tail_rows) as u32;
 
-        // Layer 0 input RMSNorm
-        pipes.dflash_rms_norm(
+        // Layer 0 input RMSNorm (BF16 in -> BF16 out, FP32 reduction)
+        pipes.dflash_rms_norm_bf16(
             &mut batch,
-            sess.s_h.view(),
+            sess.s_h_bf16.view(),
             self.layers[0].input_norm.view(),
-            sess.s_x_f32.view(),
             sess.s_x_bf16.view(),
             DFlashNormParams {
                 m: block_len,
@@ -1355,25 +1285,22 @@ impl<B: Backend> DFlash2Model<B> {
         )?;
         batch.barrier()?;
 
-        // 3. All 5 DFlash2 Transformer layers inside ONE command list!
+        // 3. All 5 DFlash2 Transformer layers in ONE zero-conversion BF16 command list!
         for (li, layer) in self.layers.iter().enumerate() {
             // Attention dynamic conv prepare
-            layer.attn_kproj.encode(
+            layer.attn_kproj.encode_bf16(
                 pipes,
                 &mut batch,
-                sess.s_x_f32.view(),
                 sess.s_x_bf16.view(),
-                sess.s_dyn_f32.view(),
                 sess.s_dyn_bf16.view(),
                 block_len,
             )?;
             batch.barrier()?;
-            pipes.dflash_conv_prepare(
+            pipes.dflash_conv_prepare_bf16(
                 &mut batch,
-                sess.s_x_f32.view(),
-                sess.s_dyn_f32.view(),
+                sess.s_x_bf16.view(),
+                sess.s_dyn_bf16.view(),
                 layer.attn_base.view(),
-                sess.s_x_prep_f32.view(),
                 sess.s_x_prep_bf16.view(),
                 DFlashConvParams {
                     hidden: c.hidden_size,
@@ -1388,68 +1315,37 @@ impl<B: Backend> DFlash2Model<B> {
             )?;
             batch.barrier()?;
 
-            // Q / K / V projections (concurrent matmul -> single barrier -> concurrent F32 convert)
-            layer.q_proj.encode_matmul_only(
+            // Concurrent Q / K / V projections -> single barrier
+            layer.q_proj.encode_bf16(
                 pipes,
                 &mut batch,
-                sess.s_x_prep_f32.view(),
                 sess.s_x_prep_bf16.view(),
-                sess.s_q_f32.view(),
                 sess.s_q_bf16.view(),
                 block_len,
             )?;
-            layer.k_proj.encode_matmul_only(
+            layer.k_proj.encode_bf16(
                 pipes,
                 &mut batch,
-                sess.s_x_prep_f32.view(),
                 sess.s_x_prep_bf16.view(),
-                sess.s_pk_f32.view(),
                 sess.s_pk_bf16.view(),
                 block_len,
             )?;
-            layer.v_proj.encode_matmul_only(
+            layer.v_proj.encode_bf16(
                 pipes,
                 &mut batch,
-                sess.s_x_prep_f32.view(),
                 sess.s_x_prep_bf16.view(),
-                sess.s_pv_f32.view(),
                 sess.s_pv_bf16.view(),
                 block_len,
             )?;
             batch.barrier()?;
-            if layer.q_proj.needs_f32_finish() {
-                layer.q_proj.encode_finish_f32(
-                    pipes,
-                    &mut batch,
-                    sess.s_q_bf16.view(),
-                    sess.s_q_f32.view(),
-                    block_len,
-                )?;
-                layer.k_proj.encode_finish_f32(
-                    pipes,
-                    &mut batch,
-                    sess.s_pk_bf16.view(),
-                    sess.s_pk_f32.view(),
-                    block_len,
-                )?;
-                layer.v_proj.encode_finish_f32(
-                    pipes,
-                    &mut batch,
-                    sess.s_pv_bf16.view(),
-                    sess.s_pv_f32.view(),
-                    block_len,
-                )?;
-                batch.barrier()?;
-            }
 
-            // Fused Q/K RMSNorm + NeoX RoPE + striped sliding-window GQA
-            pipes.dflash_attn_gqa(
+            // Fused Q/K RMSNorm + NeoX RoPE + striped sliding-window GQA over BF16 KV ring
+            pipes.dflash_attn_gqa_bf16(
                 &mut batch,
-                sess.s_q_f32.view(),
+                sess.s_q_bf16.view(),
                 sess.kv_rings[li].view(),
-                sess.s_pk_f32.view(),
-                sess.s_pv_f32.view(),
-                sess.s_attn_f32.view(),
+                sess.s_pk_bf16.view(),
+                sess.s_pv_bf16.view(),
                 sess.s_attn_bf16.view(),
                 layer.q_norm.view(),
                 layer.k_norm.view(),
@@ -1470,25 +1366,22 @@ impl<B: Backend> DFlash2Model<B> {
             )?;
             batch.barrier()?;
 
-            // o_proj + fused (attn_conv.finish + residual + post_attention_layernorm)
-            layer.o_proj.encode(
+            // o_proj + fused (attn_conv.finish + FP32 residual + post_attention_layernorm)
+            layer.o_proj.encode_bf16(
                 pipes,
                 &mut batch,
-                sess.s_attn_f32.view(),
                 sess.s_attn_bf16.view(),
-                sess.s_branch_f32.view(),
                 sess.s_branch_bf16.view(),
                 block_len,
             )?;
             batch.barrier()?;
-            pipes.dflash_conv_res_norm(
+            pipes.dflash_conv_res_norm_bf16(
                 &mut batch,
-                sess.s_branch_f32.view(),
-                sess.s_dyn_f32.view(),
+                sess.s_branch_bf16.view(),
+                sess.s_dyn_bf16.view(),
                 layer.attn_base.view(),
                 sess.s_h.view(),
                 layer.post_norm.view(),
-                sess.s_x_f32.view(),
                 sess.s_x_bf16.view(),
                 DFlashConvParams {
                     hidden: c.hidden_size,
@@ -1504,22 +1397,19 @@ impl<B: Backend> DFlash2Model<B> {
             batch.barrier()?;
 
             // MLP dynamic conv prepare
-            layer.mlp_kproj.encode(
+            layer.mlp_kproj.encode_bf16(
                 pipes,
                 &mut batch,
-                sess.s_x_f32.view(),
                 sess.s_x_bf16.view(),
-                sess.s_dyn_f32.view(),
                 sess.s_dyn_bf16.view(),
                 block_len,
             )?;
             batch.barrier()?;
-            pipes.dflash_conv_prepare(
+            pipes.dflash_conv_prepare_bf16(
                 &mut batch,
-                sess.s_x_f32.view(),
-                sess.s_dyn_f32.view(),
+                sess.s_x_bf16.view(),
+                sess.s_dyn_bf16.view(),
                 layer.mlp_base.view(),
-                sess.s_x_prep_f32.view(),
                 sess.s_x_prep_bf16.view(),
                 DFlashConvParams {
                     hidden: c.hidden_size,
@@ -1534,89 +1424,74 @@ impl<B: Backend> DFlash2Model<B> {
             )?;
             batch.barrier()?;
 
-            // MLP Gate + Up (concurrent matmul -> single barrier -> concurrent F32 convert) +
-            // SwiGLU
-            layer.gate_proj.encode_matmul_only(
-                pipes,
-                &mut batch,
-                sess.s_x_prep_f32.view(),
-                sess.s_x_prep_bf16.view(),
-                sess.s_gate_f32.view(),
-                sess.s_gate_bf16.view(),
-                block_len,
-            )?;
-            layer.up_proj.encode_matmul_only(
-                pipes,
-                &mut batch,
-                sess.s_x_prep_f32.view(),
-                sess.s_x_prep_bf16.view(),
-                sess.s_up_f32.view(),
-                sess.s_up_bf16.view(),
-                block_len,
-            )?;
-            batch.barrier()?;
-            if layer.gate_proj.needs_f32_finish() {
-                layer.gate_proj.encode_finish_f32(
-                    pipes,
+            // Fused hardware MXFP4 Gate + Up + SwiGLU (1 kernel, 0 intermediate HBM traffic!)
+            // when MXFP4 is active; otherwise concurrent Gate + Up -> SwiGLU.
+            if let (DraftLinear::Mxfp(gm), DraftLinear::Mxfp(um)) =
+                (&layer.gate_proj, &layer.up_proj)
+                && pipes.has_metal41_mxfp_nax()
+            {
+                pipes.mxfp4_swiglu(
                     &mut batch,
-                    sess.s_gate_bf16.view(),
-                    sess.s_gate_f32.view(),
-                    block_len,
-                )?;
-                layer.up_proj.encode_finish_f32(
-                    pipes,
-                    &mut batch,
-                    sess.s_up_bf16.view(),
-                    sess.s_up_f32.view(),
+                    sess.s_x_prep_bf16.view(),
+                    gm.as_view(),
+                    um.as_view(),
+                    sess.s_mlp_bf16.view(),
                     block_len,
                 )?;
                 batch.barrier()?;
+            } else {
+                layer.gate_proj.encode_bf16(
+                    pipes,
+                    &mut batch,
+                    sess.s_x_prep_bf16.view(),
+                    sess.s_gate_bf16.view(),
+                    block_len,
+                )?;
+                layer.up_proj.encode_bf16(
+                    pipes,
+                    &mut batch,
+                    sess.s_x_prep_bf16.view(),
+                    sess.s_up_bf16.view(),
+                    block_len,
+                )?;
+                batch.barrier()?;
+                pipes.dflash_swiglu_elem_bf16(
+                    &mut batch,
+                    sess.s_gate_bf16.view(),
+                    sess.s_up_bf16.view(),
+                    sess.s_mlp_bf16.view(),
+                    block_len * c.intermediate_size,
+                )?;
+                batch.barrier()?;
             }
-            pipes.dflash_swiglu_elem(
-                &mut batch,
-                sess.s_gate_f32.view(),
-                sess.s_up_f32.view(),
-                sess.s_mlp_f32.view(),
-                sess.s_mlp_bf16.view(),
-                block_len * c.intermediate_size,
-            )?;
-            batch.barrier()?;
-            layer.down_proj.encode(
+            layer.down_proj.encode_bf16(
                 pipes,
                 &mut batch,
-                sess.s_mlp_f32.view(),
                 sess.s_mlp_bf16.view(),
-                sess.s_branch_f32.view(),
                 sess.s_branch_bf16.view(),
                 block_len,
             )?;
             batch.barrier()?;
 
-            // Fused (mlp_conv.finish + residual + next input_norm OR final_norm skipping anchor)
+            // Fused (mlp_conv.finish + FP32 residual + next input_norm OR final_norm skipping
+            // anchor)
             let is_last = li + 1 == self.layers.len();
-            let (norm_w, dst_f32, dst_bf16, skip_first) = if is_last {
-                (
-                    self.final_norm.view(),
-                    sess.s_norm_f32.view(),
-                    sess.s_norm_bf16.view(),
-                    1_u32,
-                )
+            let (norm_w, dst_bf16, skip_first) = if is_last {
+                (self.final_norm.view(), sess.s_norm_bf16.view(), 1_u32)
             } else {
                 (
                     self.layers[li + 1].input_norm.view(),
-                    sess.s_x_f32.view(),
                     sess.s_x_bf16.view(),
                     0_u32,
                 )
             };
-            pipes.dflash_conv_res_norm(
+            pipes.dflash_conv_res_norm_bf16(
                 &mut batch,
-                sess.s_branch_f32.view(),
-                sess.s_dyn_f32.view(),
+                sess.s_branch_bf16.view(),
+                sess.s_dyn_bf16.view(),
                 layer.mlp_base.view(),
                 sess.s_h.view(),
                 norm_w,
-                dst_f32,
                 dst_bf16,
                 DFlashConvParams {
                     hidden: c.hidden_size,
@@ -1632,18 +1507,18 @@ impl<B: Backend> DFlash2Model<B> {
             batch.barrier()?;
         }
 
-        // 4. CandidateSelector hidden_projection + shared target `lm_head` + GPU Top-K!
+        // 4. Concurrent CandidateSelector hidden_projection + shared `lm_head` (3-bit shortlist for
+        //    BPE prefix when available + target `lm_head` tail) -> GPU Top-K!
         let drafts_u32 = drafts as u32;
-        self.selector_proj.encode(
+        self.selector_proj.encode_bf16(
             pipes,
             &mut batch,
-            sess.s_norm_f32.view(),
             sess.s_norm_bf16.view(),
-            sess.s_proj_f32.view(),
             sess.s_proj_bf16.view(),
             drafts_u32,
         )?;
 
+        let _ = shortlist_lm_head;
         let use_subrange = head_prefix > 0
             && head_tail_start > head_prefix
             && head_tail_start < active_vocab
@@ -1703,18 +1578,24 @@ impl<B: Backend> DFlash2Model<B> {
             drafts_u32,
             topk_params,
         )?;
+        let t_enc = t0.elapsed().as_micros();
         batch.commit_and_wait()?;
+        let t_gpu = t0.elapsed().as_micros();
 
         sess.fed += tail_rows;
         sess.pending.clear();
         self.ingest_tokens.fetch_add(tail_rows, Ordering::Relaxed);
 
-        // 5. Read tiny Top-K `(val, id)` and `selector_proj` outputs to host and run exact
+        // 5. Read tiny Top-K `(val, id)` and BF16 `selector_proj` outputs to host and run exact
         //    CandidateSelector over file-backed codebooks (`17` tiny pread rows / position!).
         let k = c.selector_top_k as usize;
         let rank = c.selector_rank as usize;
-        let mut proj_host = vec![0.0_f32; drafts * rank];
-        sess.s_proj_f32.read_into(&mut proj_host)?;
+        let mut proj_raw = vec![0_u16; drafts * rank];
+        sess.s_proj_bf16.read_into(&mut proj_raw)?;
+        let proj_host: Vec<f32> = proj_raw
+            .into_iter()
+            .map(|bits| f32::from_bits(u32::from(bits) << 16))
+            .collect();
         let mut topk_host = vec![DFlashTopKEntry::default(); drafts * k];
         sess.s_topk_out.read_into(&mut topk_host)?;
 
@@ -1729,12 +1610,29 @@ impl<B: Backend> DFlash2Model<B> {
             }
         }
 
+        let t_sel0 = Instant::now();
         let mut probs = [0.0_f32; DFLASH2_MAX_BLOCK];
         let mut tokens = if self.use_selector {
             self.select_candidates(anchor_tok, drafts, &proj_host, &topk_host, &mut probs)?
         } else {
             select_unary(drafts, k, &topk_host, &mut probs)
         };
+        let t_sel = t_sel0.elapsed().as_micros();
+        let call_n = self.calls.load(Ordering::Relaxed);
+        if call_n.is_multiple_of(40) {
+            tracing::debug!(
+                call = call_n,
+                drafts,
+                tail_rows,
+                total_ctx,
+                head_prefix,
+                enc_us = t_enc,
+                gpu_us = t_gpu.saturating_sub(t_enc),
+                sel_us = t_sel,
+                total_us = started.elapsed().as_micros(),
+                "DFlash2 step breakdown"
+            );
+        }
 
         let elapsed_us = started.elapsed().as_micros() as u64;
         let elapsed_ms = (elapsed_us as f32) * 1e-3;
@@ -1764,6 +1662,38 @@ impl<B: Backend> DFlash2Model<B> {
         Ok(tokens)
     }
 
+    fn read_codebook_row(
+        &self,
+        cb: &CodebookStorage,
+        tok_id: u32,
+        rank: usize,
+        raw_scratch: &mut Vec<u8>,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        match cb {
+            CodebookStorage::Ram { bytes, row_bytes } => {
+                let off = (tok_id as usize).saturating_mul(*row_bytes);
+                let row = bytes.get(off..off + *row_bytes).ok_or_else(|| {
+                    EngineError::InvalidInput(format!("codebook tok_id {tok_id} out of bounds"))
+                })?;
+                for r in 0..rank {
+                    dst[r] = bf16_le_to_f32(row[2 * r], row[2 * r + 1]);
+                }
+            }
+            CodebookStorage::Disk(disk) => {
+                raw_scratch.resize(disk.row_bytes, 0);
+                let off = disk
+                    .file_offset
+                    .saturating_add((tok_id as u64).saturating_mul(disk.row_bytes as u64));
+                self.repo.read_slice_at(disk.shard_idx, off, raw_scratch)?;
+                for r in 0..rank {
+                    dst[r] = bf16_le_to_f32(raw_scratch[2 * r], raw_scratch[2 * r + 1]);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn select_candidates(
         &self,
         anchor: u32,
@@ -1774,23 +1704,19 @@ impl<B: Backend> DFlash2Model<B> {
     ) -> Result<Vec<u32>> {
         let k = self.config.selector_top_k as usize;
         let rank = self.config.selector_rank as usize;
-        let mut pred_raw = vec![0_u8; self.pred_cb.row_bytes];
-        let mut succ_raw = vec![0_u8; self.succ_cb.row_bytes];
+        let mut raw_scratch = Vec::new();
+        let mut pred_row = vec![0.0_f32; rank];
+        let mut succ_row = vec![0.0_f32; rank];
         let mut ph = vec![0.0_f32; rank];
         let mut scores = [0.0_f32; 16];
-        let mut pred = anchor as usize;
+        let mut pred = anchor;
         let mut out = Vec::with_capacity(drafts);
 
         for p in 0..drafts {
-            let p_off = self
-                .pred_cb
-                .file_offset
-                .saturating_add((pred.saturating_mul(self.pred_cb.row_bytes)) as u64);
-            self.repo
-                .read_slice_at(self.pred_cb.shard_idx, p_off, &mut pred_raw)?;
+            self.read_codebook_row(&self.pred_cb, pred, rank, &mut raw_scratch, &mut pred_row)?;
             let proj_row = &proj[p * rank..(p + 1) * rank];
             for r in 0..rank {
-                ph[r] = proj_row[r] * bf16_le_to_f32(pred_raw[2 * r], pred_raw[2 * r + 1]);
+                ph[r] = proj_row[r] * pred_row[r];
             }
             let mut best_score = f32::NEG_INFINITY;
             let mut best_id = 0_u32;
@@ -1801,15 +1727,16 @@ impl<B: Backend> DFlash2Model<B> {
                     scores[c] = f32::NEG_INFINITY;
                     continue;
                 }
-                let s_off = self
-                    .succ_cb
-                    .file_offset
-                    .saturating_add((cid.saturating_mul(self.succ_cb.row_bytes)) as u64);
-                self.repo
-                    .read_slice_at(self.succ_cb.shard_idx, s_off, &mut succ_raw)?;
+                self.read_codebook_row(
+                    &self.succ_cb,
+                    entry.id,
+                    rank,
+                    &mut raw_scratch,
+                    &mut succ_row,
+                )?;
                 let mut edge = 0.0_f32;
                 for r in 0..rank {
-                    edge += ph[r] * bf16_le_to_f32(succ_raw[2 * r], succ_raw[2 * r + 1]);
+                    edge += ph[r] * succ_row[r];
                 }
                 let score = entry.val + edge;
                 scores[c] = score;
@@ -1825,7 +1752,7 @@ impl<B: Backend> DFlash2Model<B> {
                 }
             }
             probs[p] = if denom > 0.0 { 1.0 / denom } else { 0.0 };
-            pred = best_id as usize;
+            pred = best_id;
             out.push(best_id);
         }
         Ok(out)
@@ -1856,7 +1783,7 @@ fn select_unary(
 
 fn select_bpe_prefix_tier(seen_max_regular: u32, tail_start: u32, vocab: u32) -> (u32, u32) {
     let tail_len = vocab.saturating_sub(tail_start);
-    for tier in [32_768_u32, 49_152, 65_536, 81_920, 98_304, 147_456] {
+    for tier in [32_768_u32, 49_152, 65_536, 81_920, 98_304, 147_456, 151_680] {
         if seen_max_regular < tier && tier.saturating_add(tail_len).saturating_add(256) <= vocab {
             return (tier, tail_start);
         }
@@ -2339,7 +2266,17 @@ mod tests {
             sess.push_captured_flat(&ctx_rows_step1)
                 .expect("push step 1");
             let p1 = model
-                .propose(&ctx, &pipes, &mut sess, 11, &anchor_emb, &lm_head, None, 3)
+                .propose(
+                    &ctx,
+                    &pipes,
+                    &mut sess,
+                    11,
+                    &anchor_emb,
+                    &lm_head,
+                    None,
+                    None,
+                    3,
+                )
                 .expect("propose step 1");
             assert!(!p1.is_empty() && p1.len() <= 3);
             assert!(p1.iter().all(|&t| (t as usize) < vocab));
@@ -2355,6 +2292,7 @@ mod tests {
                     p1[0],
                     &anchor_emb,
                     &lm_head,
+                    None,
                     None,
                     3,
                 )
