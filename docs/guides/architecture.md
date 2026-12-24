@@ -29,8 +29,9 @@ tensa/
 │   └── tensa/         # Unified facade crate & DefaultBackend selector (Metal on macOS, CUDA with --features cuda)
 ├── models/
 │   ├── qwen4/           # Qwen4-35B-A3B LLM (GDN + QSA + HC + PLE + 256-expert MoE + Lightning MTP + 1M PagedQ4Nvme)
+│   ├── gemma4/          # Shared gemma4-backbone (E2B/E4B/12B/31B + Vision + ring KV) & gemma4-rs multimodal chat engine
 │   ├── fish-realtime/   # Fish Audio Realtime1-Mini (0.6B AudioEncoder + ATD + 35B-A3B Thinker + Duplex)
-│   ├── strands-decider/ # Strands Decider v2 (Gemma 4 E2B/E4B/12B/31B + Vision Tower + LoRA/Head/RL training)
+│   ├── strands-decider/ # Strands Decider v2 (Gemma 4 E2B/E4B/12B/31B on shared gemma4-backbone + LoRA/Head/RL training)
 │   ├── cohere-asr/      # Cohere Transcribe 2.0 Nano ASR (Conformer + alignment + dual-track diff)
 │   ├── voxcpm/          # VoxCPM2 48 kHz TTS (LM + DiT + AudioVAE + cross-platform WSOLA time-pitch)
 │   ├── index-tts/       # IndexTTS-2.5 expressive TTS (GPT + CFM DiT + BigVGANv2 + director DSL)
@@ -41,7 +42,7 @@ tensa/
 │   └── unlimited-svg/   # Unlimited-SVG image-to-SVG (SAM-ViT-B + CLIP-L-14 + 64-expert MoE LLM)
 ├── apps/
 │   ├── cli/             # Single `tensa` binary (serve, ps, models, chat, realtime, decide, tts, asr, music, video, image, svg, train)
-│   ├── studio/          # Unified 9-tab React 19 + Tailwind CSS v4 Tensa Studio UI (embedded via rust-embed)
+│   ├── studio/          # Unified 10-tab React 19 + Tailwind CSS v4 Tensa Studio UI (embedded via rust-embed, vision chat enabled)
 │   └── studio-native/   # Optional native macOS desktop client on NSH (standalone Cargo workspace)
 └── docs/                # Multi-page GitHub Pages site (`index.html`, `inference.html`, `training.html`, `api.html`) & guides/
 ```

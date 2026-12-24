@@ -411,14 +411,49 @@ pub struct EngineHealth {
     pub mtp_draft_depth: u32,
 }
 
+/// Minimal runtime descriptor nested under `tensa` on `/v1/models` entries.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ModelAliasTensa {
+    /// Model family and advertised capabilities.
+    pub descriptor: ModelDescriptor,
+}
+
 /// One entry of `GET /v1/models`: a model alias.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct ModelAliasInfo {
     /// The alias a request names.
     pub id: String,
+    /// Owning model family (`qwen4`, `gemma4`, ...), if reported by the server.
+    #[serde(default)]
+    pub owned_by: Option<String>,
     /// What the alias selects, in a sentence.
     #[serde(default)]
     pub description: Option<String>,
+    /// Optional runtime snapshot carrying model family & capabilities.
+    #[serde(default)]
+    pub tensa: Option<ModelAliasTensa>,
+}
+
+impl ModelAliasInfo {
+    /// Whether this `/v1/models` entry can serve Chat endpoints (`qwen4`, `gemma4`, or `chat`
+    /// capability; entries without metadata are treated as legacy Qwen4 aliases).
+    #[must_use]
+    pub fn is_chat_model(&self) -> bool {
+        let family = self
+            .tensa
+            .as_ref()
+            .map(|snap| snap.descriptor.family.as_str())
+            .or(self.owned_by.as_deref());
+        if matches!(family, Some("qwen4" | "gemma4")) {
+            return true;
+        }
+        if let Some(ref snap) = self.tensa {
+            return snap.descriptor.capabilities.iter().any(|cap| cap == "chat");
+        }
+        self.owned_by
+            .as_deref()
+            .is_none_or(|owner| owner == "qwen4-rs")
+    }
 }
 
 /// `GET /v1/models`.

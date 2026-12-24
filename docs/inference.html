@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>tensa Inference — 11 Multimodal Model Families on Metal 4 NAX &amp; CUDA</title>
+    <title>tensa Inference — 12 Multimodal Model Families on Metal 4 NAX &amp; CUDA</title>
     <meta
       name="description"
-      content="One pure-Rust, zero-Python native GPU inference platform for 11 multimodal model families (LLM, Realtime Voice, Vision Routing, ASR, 48 kHz TTS, Music, Wan 2.2 FP8 & LTX-2.5 Video, Image, SVG) on Apple Silicon Metal 4 NAX and NVIDIA CUDA Tensor Cores."
+      content="One pure-Rust, zero-Python native GPU inference platform for 12 multimodal model families (Qwen4, Gemma 4 Dense + Vision, Realtime Voice, Vision Routing, ASR, 48 kHz TTS, Music, Wan 2.2 FP8 & LTX-2.5 Video, Image, SVG) on Apple Silicon Metal 4 NAX and NVIDIA CUDA Tensor Cores."
     />
     <script>
       try {
@@ -1134,7 +1134,7 @@
               <span class="kicker-dot" aria-hidden="true"></span>
               <span data-i18n="hero_badge">Pure Rust · Apple Metal 4 NAX + NVIDIA CUDA SM80+</span>
             </div>
-            <h1 data-i18n="hero_title">One runtime.<br />Eleven models.<br /><span class="hero-accent">Zero Python.</span></h1>
+            <h1 data-i18n="hero_title">One runtime.<br />Twelve models.<br /><span class="hero-accent">Zero Python.</span></h1>
             <p class="hero-lead" data-i18n="hero_lead">
               Native Apple Metal and NVIDIA CUDA inference in a single binary with an embedded 9-tab Studio UI. Boots empty, runs to the hardware roofline, and unloads back to 0.00 GiB.
             </p>
@@ -1203,7 +1203,7 @@
                 <div class="bento-kicker" data-i18n="b2_k">On-Demand GPU Memory</div>
                 <div class="bento-stat grad-ember">0.00 GiB</div>
                 <h3 class="bento-title" data-i18n="b2_t">Zero idle footprint.</h3>
-                <p class="bento-desc" data-i18n="b2_d">Boots completely empty. Loads any of 11 model families on first request, then trims CUDA memory pools and Metal residency sets cleanly back to zero.</p>
+                <p class="bento-desc" data-i18n="b2_d">Boots completely empty. Loads any of 12 model families on first request, then trims CUDA memory pools and Metal residency sets cleanly back to zero.</p>
               </div>
               <div class="bento-compare">
                 <div class="bc-row">
@@ -1258,18 +1258,22 @@
         <div class="wrap">
           <div class="stage-head">
             <div class="eyebrow" data-i18n="hub_eyebrow">Interactive Model Hub</div>
-            <h2 data-i18n="hub_title">Eleven families. Every number verified.</h2>
+            <h2 data-i18n="hub_title">Twelve families. Every number verified.</h2>
             <p data-i18n="hub_desc">Select any model to inspect its architecture, strict same-GPU benchmarks, and CLI / API commands.</p>
           </div>
 
           <div class="hub-tabs-bar" role="tablist" aria-label="Model Tabs">
             <button class="hub-tab active" role="tab" aria-selected="true" data-tab="overview">
               <span data-i18n="tab_overview">Overview</span>
-              <span class="tab-sub">11</span>
+              <span class="tab-sub">12</span>
             </button>
             <button class="hub-tab" role="tab" aria-selected="false" data-tab="qwen4">
               <span>Qwen4-35B-A3B</span>
               <span class="tab-sub">LLM</span>
+            </button>
+            <button class="hub-tab" role="tab" aria-selected="false" data-tab="gemma4">
+              <span>Gemma 4 Dense</span>
+              <span class="tab-sub">Vision LLM</span>
             </button>
             <button class="hub-tab" role="tab" aria-selected="false" data-tab="wan">
               <span>Wan 2.2 FP8</span>
@@ -1347,6 +1351,14 @@
                     <td class="num"><strong>265.9 tok/s</strong> (2.10× vLLM)<span class="td-sub">3,503 HTTP · 4,392 Engine</span></td>
                     <td class="num">31.9 GiB → <span class="yes">0.00 GiB</span></td>
                     <td class="num"><button class="jump-btn" type="button" data-jump="qwen4" data-i18n="btn_inspect">Inspect</button></td>
+                  </tr>
+                  <tr>
+                    <td><strong>Gemma 4 Dense</strong></td>
+                    <td><span data-i18n="cap_gemma4">Multimodal Chat &amp; Vision (E2B–31B)</span><span class="td-sub mono">gemma-4-{E2B,E4B,12B,31B}-it</span></td>
+                    <td class="num"><strong>6,597 tok/s</strong> BF16 prefill<span class="td-sub">Q4 85.9 · Q8 67.3 tok/s</span></td>
+                    <td class="num"><strong>CUDA SM80+ Parity</strong><span class="td-sub">BF16 / MLX Q8 / Q4 · Split-KV</span></td>
+                    <td class="num">6.13–8.64 GiB → <span class="yes">0.00 GiB</span></td>
+                    <td class="num"><button class="jump-btn" type="button" data-jump="gemma4" data-i18n="btn_inspect">Inspect</button></td>
                   </tr>
                   <tr>
                     <td><strong>Wan 2.2 FP8</strong></td>
@@ -1462,7 +1474,7 @@
                   </div>
                 </div>
                 <div class="chart-foot" data-i18n="ov_life_f">
-                  <strong>7.2× faster start, 37.3 GiB less VRAM:</strong> On the exact same A100-80GB, <code>tensa</code> trims 100% of VRAM via <code>cuMemPoolTrimTo(0)</code> so all 11 model families time-share one GPU without OOM.
+                  <strong>7.2× faster start, 37.3 GiB less VRAM:</strong> On the exact same A100-80GB, <code>tensa</code> trims 100% of VRAM via <code>cuMemPoolTrimTo(0)</code> so all 12 model families time-share one GPU without OOM.
                 </div>
               </div>
 
@@ -1515,7 +1527,7 @@
                     <td><strong>tensa</strong></td>
                     <td data-i18n="m_tensa_rt">Pure Rust, zero Python, single binary + Studio UI</td>
                     <td><strong>Apple Metal 2/3/4 NAX + NVIDIA CUDA</strong></td>
-                    <td><span class="yes" data-i18n="m_tensa_mod">11 (LLM, Voice, Vision, ASR, TTS, Music, Video, SVG)</span></td>
+                    <td><span class="yes" data-i18n="m_tensa_mod">12 (Qwen4, Gemma 4 Vision, Voice, Routing, ASR, TTS, Music, Video, SVG)</span></td>
                     <td><span class="yes">0.00 GiB</span> <span data-i18n="m_auto">(TTL / LRU / unload)</span></td>
                   </tr>
                   <tr>
@@ -3067,6 +3079,123 @@ tensa decide -s "Inspect this receipt photo" -i receipt.png --noul "Is total ove
               </div>
             </div>
           </div>
+
+          <!-- ==================== TAB 11: GEMMA 4 DENSE ==================== -->
+          <div class="tab-panel" id="panel-gemma4" role="tabpanel">
+            <div class="model-banner">
+              <div>
+                <h3>Gemma 4 Dense (E2B / E4B / 12B / 31B)</h3>
+                <p data-i18n="g4_desc">
+                  Pure-Rust multimodal Gemma 4 Dense chat &amp; vision engine built on shared <code>gemma4-backbone</code> (also powering Strands Decider v2 and RFC-137 duplex voice). Features zero-copy sliding-window ring KV (512 / 1024), O(N) chunked GEMM prefill with KV-shared tail slicing, BF16 + pre-quantized MLX Q4/Q8 + online Q8/Q4, 2-pass Split-KV FlashDecoding, 65,536-bin GPU histogram top-k/top-p sampling, and native <code>&lt;|channel&gt;thought</code> / <code>&lt;|tool_call&gt;</code> streaming.
+                </p>
+                <div class="feature-pills">
+                  <span class="pill metal">M5 Pro BF16 Prefill 6,596.7 tok/s</span>
+                  <span class="pill metal">M5 Pro Q4 Decode 85.9 tok/s</span>
+                  <span class="pill cuda">Metal 4 NAX + CUDA SM80+ Parity</span>
+                  <span class="pill purple">OpenAI + Responses + Anthropic Vision</span>
+                </div>
+              </div>
+              <div class="spec-grid">
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_ckpt">Supported Sizes</div>
+                  <div class="spec-v mono">E2B · E4B · 12B · 31B</div>
+                </div>
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_prec">Precision</div>
+                  <div class="spec-v">BF16 · MLX Q8 / Q4 · Online Q8/Q4</div>
+                </div>
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_vram">E2B Resident → Idle</div>
+                  <div class="spec-v">6.13–8.64 GiB → <span class="yes">0.00 GiB</span></div>
+                </div>
+                <div class="spec-box">
+                  <div class="spec-k" data-i18n="sp_proto">API Endpoints</div>
+                  <div class="spec-v mono">/v1/{chat/completions,responses,messages}</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="chart-grid-2">
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="g4_c1_t">Apple M5 Pro Metal 4 NAX — E2B Decode Throughput</h4>
+                </div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-metal">Apple M5 Pro 64 GB</span>
+                  <span class="scope-tag mode">Bit-Identical Cold vs &gt;512 Cached Prefix</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Q4 (Online Quant g=64 · 6.13 GiB)</span><span class="bar-val metal">85.9 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:100%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Q8 (Online Quant g=64 · 7.00 GiB)</span><span class="bar-val accent">67.3 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:78.3%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">BF16 (Native Weights · 8.64 GiB)</span><span class="bar-val other">48.5 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:56.5%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="g4_c1_f">
+                  <strong>1.65–1.74 s cold load</strong> (including online Q8/Q4 quantization) with automatic multi-turn KV prefix reuse across the 512 sliding-window wrap boundary.
+                </div>
+              </div>
+
+              <div class="chart-card">
+                <div class="chart-head">
+                  <h4 data-i18n="g4_c2_t">Apple M5 Pro Metal 4 NAX — 718-Token Long Prefill</h4>
+                </div>
+                <div class="scope-bar">
+                  <span class="scope-tag hw-metal">Apple M5 Pro 64 GB</span>
+                  <span class="scope-tag mode">O(N) Chunked GEMM + KV-Shared Tail Slicing</span>
+                </div>
+                <div class="bar-list">
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">BF16 Native (108.8 ms TTFT)</span><span class="bar-val metal">6,596.7 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill metal" style="width:100%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Q4 Affine NAX (160.0 ms TTFT)</span><span class="bar-val accent">4,486.8 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill" style="width:68.0%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span class="bar-name">Q8 Affine NAX (162.0 ms TTFT)</span><span class="bar-val other">4,432.9 tok/s</span></div>
+                    <div class="bar-track"><div class="bar-fill other" style="width:67.2%"></div></div>
+                  </div>
+                </div>
+                <div class="chart-foot" data-i18n="g4_c2_f">
+                  <strong>Coexists seamlessly with Qwen4</strong> on unified <code>/v1/chat/completions</code>, <code>/v1/responses</code>, and <code>/v1/messages</code> routes—switch models live in Tensa Studio with inline image attachments.
+                </div>
+              </div>
+            </div>
+
+            <div class="usage-grid">
+              <div class="code-card">
+                <div class="code-head">
+                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span data-i18n="u_cli">CLI Usage</span></span>
+                  <button class="copy-btn" type="button" data-copy="g4-cli" data-i18n="copy">Copy</button>
+                </div>
+                <pre><code id="g4-cli">tensa serve --gemma4-model-dir ./gemma-4-E4B-it --gemma4-quant q4 --open
+tensa chat --model gemma4 "Compare Rust lifetimes and borrowing concisely."
+</code></pre>
+              </div>
+              <div class="code-card">
+                <div class="code-head">
+                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span data-i18n="u_api_g4">OpenAI &amp; Anthropic Multimodal API</span></span>
+                  <button class="copy-btn" type="button" data-copy="g4-api" data-i18n="copy">Copy</button>
+                </div>
+                <pre><code id="g4-api">curl -s http://127.0.0.1:8420/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "gemma4",
+  "messages": [{"role": "user", "content": [
+    {"type": "image_url", "image_url": {"url": "data:image/png;base64,..."}},
+    {"type": "text", "text": "Describe the diagram in three bullet points."}
+  ]}]
+}' | jq</code></pre>
+              </div>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -3126,7 +3255,7 @@ tensa decide -s "Inspect this receipt photo" -i receipt.png --noul "Is total ove
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
               </div>
               <h3 data-i18n="p2_t">Shared <code>tensa-ops</code> Kernels</h3>
-              <p data-i18n="p2_d">260+ CUDA kernels (SM80 <code>cp.async</code>, Marlin, FlashAttention-2, SM89+ FP8 TC) and AOT Metal 4 NAX kernels reused across all 11 model families.</p>
+              <p data-i18n="p2_d">260+ CUDA kernels (SM80 <code>cp.async</code>, Marlin, FlashAttention-2, SM89+ FP8 TC) and AOT Metal 4 NAX kernels reused across all 12 model families.</p>
             </div>
             <div class="pillar-card">
               <div class="pillar-icon" aria-hidden="true">
@@ -3139,8 +3268,8 @@ tensa decide -s "Inspect this receipt photo" -i receipt.png --noul "Is total ove
               <div class="pillar-icon" aria-hidden="true">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="18" x2="12" y2="21"/></svg>
               </div>
-              <h3 data-i18n="p4_t">Embedded 9-Tab Studio UI</h3>
-              <p data-i18n="p4_d">Single binary embeds React 19 workspaces for Chat, Realtime, Decide, Speech, Transcribe, Music, Video, SVG, and live GPU Runtime control via <code>tensa serve --open</code>.</p>
+              <h3 data-i18n="p4_t">Embedded 10-Tab Studio UI</h3>
+              <p data-i18n="p4_d">Single binary embeds React 19 workspaces for Chat (with multimodal vision attachments), Fine-Tune, Realtime, Decide, Speech, Transcribe, Music, Video, SVG, and live GPU Runtime control via <code>tensa serve --open</code>.</p>
             </div>
           </div>
 
@@ -3164,6 +3293,7 @@ tensa decide -s "Inspect this receipt photo" -i receipt.png --noul "Is total ove
 │   └── tensa/       # Unified facade &amp; DefaultBackend selector
 ├── models/
 │   ├── qwen4/           # Qwen4-35B-A3B (GDN + QSA + 256-MoE + 1M NVMe KV + MTP)
+│   ├── gemma4/          # Shared gemma4-backbone (E2B..31B + Vision) &amp; gemma4-rs chat engine
 │   ├── wan/             # Wan 2.2 FP8 14B MoE &amp; 5B Video Diffusion (T2V / I2V)
 │   ├── fish-realtime/   # Fish Audio Realtime1-Mini (ATD + Thinker + Duplex)
 │   ├── strands-decider/ # Strands Decider v2 (Gemma 4 E2B..31B + Vision Tower)
@@ -3298,7 +3428,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         nav_rel: "发行版",
         nav_data: "原始 JSON",
         hero_badge: "纯 Rust · Apple Metal 4 NAX + NVIDIA CUDA SM80+",
-        hero_title: "一套引擎。<br />十一大模型。<br /><span class=\"hero-accent\">零 Python。</span>",
+        hero_title: "一套引擎。<br />十二大模型。<br /><span class=\"hero-accent\">零 Python。</span>",
         hero_lead: "原生 Apple Metal 与 NVIDIA CUDA 推理引擎，内嵌 9 标签页 Studio 工作台。空载启动，满速释放硬件性能，卸载严格归零至 0.00 GiB。",
         cta_hub: "浏览实测基准",
         cta_start: "快速开始",
@@ -3324,7 +3454,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         b5_t: "冷重载提速 9,268×。",
         b5_d: "1,048,576 token 恒定仅占 456 MiB KV 内存，12/12 大海捞针全部命中。",
         hub_eyebrow: "交互式模型与评测中心",
-        hub_title: "十一大模型家族，每项数据同口径实测。",
+        hub_title: "十二大模型家族，每项数据同口径实测。",
         hub_desc: "点击任意模型查看架构亮点、同硬件对比图表与开箱即用的 CLI / API。",
         tab_overview: "总览",
         ov_method_short_b: "严格同口径评测原则",
@@ -3341,6 +3471,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         btn_inspect: "查看",
         btn_try: "使用",
         cap_qwen4: "大语言模型 / 推理 / 编程",
+        cap_gemma4: "多模态图文大语言模型（E2B–31B）",
         cap_wan: "14B MoE 图生/文生视频（FP8）",
         cap_fish: "全双工实时语音对话",
         cap_decider: "System-1 文本与多图决策路由",
@@ -3352,7 +3483,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         cap_svg: "图像 → 语义分层 SVG",
         cap_flux: "4 步文生图 + 运行时 LoRA",
         ov_life_t: "同机启动耗时与 GPU 显存生命周期",
-        ov_life_f: "<strong>启动快 7.2×，显存省 37.3 GiB：</strong>卸载通过 <code>cuMemPoolTrimTo(0)</code> 彻底归零，让 11 大模型无 OOM 共享单卡。",
+        ov_life_f: "<strong>启动快 7.2×，显存省 37.3 GiB：</strong>卸载通过 <code>cuMemPoolTrimTo(0)</code> 彻底归零，让 12 大模型无 OOM 共享单卡。",
         ov_ops_t: "共享算子库 <code>tensa-ops</code> CUDA 微基准",
         ov_ops_f: "实测于 <strong>A100-SXM4-80GB（2,039 GB/s）</strong>，<code>bf16_gemv</code> 达理论带宽 <strong>90.2%</strong>，全模型家族复用同一算子底座。",
         m_eng: "推理引擎",
@@ -3361,7 +3492,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         m_mod: "单运行时模态数",
         m_idle: "空闲显存",
         m_tensa_rt: "纯 Rust、零 Python、单二进制 + Studio UI",
-        m_tensa_mod: "11 大模态（LLM、语音、视觉、ASR、TTS、音乐、视频、SVG）",
+        m_tensa_mod: "12 大模态（Qwen4、Gemma 4 图文、语音、路由、ASR、TTS、音乐、视频、SVG）",
         m_auto: "（TTL / LRU / 一键归零）",
         m_locked: "预占 KV 池（约锁定 90% 显存）",
         m_split: "按模态拆分为独立仓库",
@@ -3431,6 +3562,12 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         dec_c1_f: "<strong>CUDA 提速 7.45–8.36×、Metal 提速 2.30×</strong>，官方 490/490 词元与 Span 全对齐。",
         dec_c2_t: "纯文本路由与共享前缀批处理扩展",
         dec_c2_f: "G4 Blackwell 上纯文本单题仅 <strong>9.03 ms</strong>（快于官方 H100 PyTorch ~62 ms <strong>6.9×</strong>），30 题达 <strong>68,164 tok/s</strong>。",
+        g4_desc: "基于共享 <code>gemma4-backbone</code>（同时驱动 Strands Decider v2 与 RFC-137 全双工语音）构建的纯 Rust Gemma 4 Dense 多模态图文推理引擎。支持 512 / 1024 真环形滑窗 KV、KV-Shared 末位切片分块预填充、BF16 / 预量化 MLX Q4·Q8 / 在线量化、2-pass Split-KV FlashDecoding、65,536-bin GPU 直方图核采样与原生 <code>&lt;|channel&gt;thought</code> / <code>&lt;|tool_call&gt;</code> 流式解码。",
+        g4_c1_t: "Apple M5 Pro Metal 4 NAX — E2B 解码吞吐",
+        g4_c1_f: "<strong>1.65–1.74 秒冷加载</strong>（含在线 Q8/Q4 量化），跨 512 滑窗回绕边界多轮前缀复用冷/热逐字一致。",
+        g4_c2_t: "Apple M5 Pro Metal 4 NAX — 718 Token 长上下文预填充",
+        g4_c2_f: "<strong>与 Qwen4 无缝共存</strong>于统一的 <code>/v1/chat/completions</code>、<code>/v1/responses</code> 与 <code>/v1/messages</code> 路由——可在 Tensa Studio 中直接切换模型并上传图片对话。",
+        u_api_g4: "OpenAI 与 Anthropic 多模态图文 API",
         u_cli: "CLI 命令行用法",
         u_api: "Claude Code 与 HTTP API",
         u_api_std: "OpenAI 兼容语音转写 API",
@@ -3455,11 +3592,11 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         p1_t: "零泄漏 GPU 显存治理",
         p1_d: "冷启动 0.00 GiB，并发首请求 singleflight 合并，支持 TTL/LRU 驱逐，并通过 <code>cuMemPoolTrimTo(0)</code> 与 Metal 常驻集严格归零。",
         p2_t: "全仓复用 <code>tensa-ops</code> 内核",
-        p2_d: "260+ CUDA 内核（SM80 <code>cp.async</code>、Marlin、FlashAttention-2、SM89+ FP8 TC）与 AOT Metal 4 NAX 算子在全部 11 大模型家族复用。",
+        p2_d: "260+ CUDA 内核（SM80 <code>cp.async</code>、Marlin、FlashAttention-2、SM89+ FP8 TC）与 AOT Metal 4 NAX 算子在全部 12 大模型家族复用。",
         p3_t: "热路径零分配与恒定图",
         p3_d: "槽表间接寻址使动态连续批处理下的 CUDA Graph 保持 100% 恒定；异步文件流保持 Tokio 零阻塞。",
-        p4_t: "单二进制内嵌 9 标签页 Studio",
-        p4_d: "内置 React 19 工作台，覆盖 Chat、Realtime、Decide、Speech、Transcribe、Music、Video、SVG 与 Runtime 显存面板，执行 <code>tensa serve --open</code> 即开即用。",
+        p4_t: "单二进制内嵌 10 标签页 Studio",
+        p4_d: "内置 React 19 工作台，覆盖 Chat（支持多模态图片上传）、Fine-Tune、Realtime、Decide、Speech、Transcribe、Music、Video、SVG 与 Runtime 显存面板，执行 <code>tensa serve --open</code> 即开即用。",
         foot_desc: "MIT 开源许可 · 纯 Rust 多模态 GPU 推理平台 · © 2025–2026 Tyr Chen"
       };
 

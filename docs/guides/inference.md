@@ -2,7 +2,7 @@
 
 > **Back to:** [README](../../README.md) · [Training Guide](training.md) · [Benchmarks](benchmarks.md) · [Architecture](architecture.md) · [Interactive Inference Hub (GH Pages)](https://tyrchen.github.io/tensa/inference.html)
 
-`tensa` runs **11 multimodal model families** natively in pure Rust across **Apple Silicon (Metal 2/3/4.1 NAX)** and **NVIDIA GPUs (CUDA SM75–SM90+ Tensor Cores)** behind one unified binary, zero-idle on-demand GPU lifecycle (`0.00 GiB` idle memory), OpenAI / Anthropic / Realtime / Decide APIs, and an embedded 10-tab React 19 Studio UI.
+`tensa` runs **12 multimodal model families** natively in pure Rust across **Apple Silicon (Metal 2/3/4.1 NAX)** and **NVIDIA GPUs (CUDA SM75–SM90+ Tensor Cores)** behind one unified binary, zero-idle on-demand GPU lifecycle (`0.00 GiB` idle memory), OpenAI / Anthropic / Realtime / Decide APIs, and an embedded 10-tab React 19 Studio UI.
 
 ---
 
@@ -13,6 +13,7 @@ All model families compile with `#![forbid(unsafe_code)]` across every model, ru
 | Model Family | Capability | Default Checkpoint | Key Features |
 | :--- | :--- | :--- | :--- |
 | **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+HC+PLE+MoE, **DFlash2 `W<=8` tree verification** (Metal & CUDA, lossless Leviathan sampling, `llguidance` grammars, batched `B=2..8` adaptive controller), **Metal 4.1 NAX FlashAttention**, **W4A8 / OCP MXFP4 / opt-in 3-bit MoE**, **2-pass Split-KV FlashDecoding**, **zero-VRAM `--ple-disk` + SLRU** (`8.54 GiB` wired RAM), **3-tier L1→L3 NVMe BLAKE3 Q8 PrefixCache**, **1M-context `PagedQ4Nvme` KV (`456.2 MiB`)**, dynamic LoRA hot-mount, multi-agent serving governance (`/v1/contexts`, `keepwarm`, `wait_for_leader`), `6.51 ms` `/v1/state/fork` |
+| **`gemma4`** | **Multimodal LLM & Vision Chat** | `google/gemma-4-{E2B,E4B,12B,31B}-it` | Pure-Rust Dense Gemma 4 (`E2B`/`E4B`/`12B`/`31B`) + SigLIP Vision Tower on shared `gemma4-backbone` (Metal 4 NAX & CUDA), BF16 + pre-quantized MLX Q4/Q8 + online Q8/Q4, zero-copy sliding-window ring KV cache (`512`/`1024`), $O(N)$ chunked GEMM prefill with KV-shared tail slicing, 2-pass Split-KV FlashDecoding, 65,536-bin GPU histogram sampling, native `<|channel>thought` & `<|tool_call>` streaming over OpenAI Chat/Completions/Responses and Anthropic Messages |
 | **`fish-realtime`** | **Full-Duplex Realtime Voice** | `realtime1-mini-atd` + `thinker-mlx-4bit` + `VoxCPM2` | End-to-end speech-to-speech voice agent skipping ASR: 320 ms streaming Audio Turn Detection (`ATD`), 35B-A3B speech-in reasoning + native XML tool calling (`Thinker`), duplex barge-in + `VoxCPM2` 48 kHz streaming TTS, OpenAI Realtime GA WebSocket (`/v1/realtime`) |
 | **`strands-decider`** | **System-1 Decision & Routing** | `strands-decider-E2B-gemma4-v2-2611` | Native Gemma 4 E2B/E4B/12B/31B structured decision, routing, guardrails & scoring (`noul`/`choice`/`score`) with `vision_tower` multimodal image input, KV-Shared exact tail slicing, zero-copy multi-question shared-prefix SDPA, runtime PEFT adapter hot-registration |
 | **`cohere-asr`** | **Speech Recognition (ASR)** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer encoder + autoregressive decoder, 10 ms forced alignment, word-level CTC confidence scores, model-config-driven Metal arena sizing, single-encode dual-track verbatim/clean filler diff |
@@ -40,8 +41,10 @@ tensa load qwen4-35b-a3b                   # Preload a model into GPU memory
 tensa unload --all                         # Immediately unload all models and reclaim GPU memory
 tensa pull --list                          # List built-in downloadable model presets
 
-# 1. LLM Chat & Reasoning (Qwen4-35B-A3B)
+# 1. LLM Chat, Reasoning & Multimodal Vision (Qwen4-35B-A3B & Gemma 4 Dense)
+tensa serve --gemma4-model-dir ./gemma-4-E4B-it --gemma4-quant q4 --open
 tensa chat "Explain Rust's borrow checker in two sentences."
+tensa chat --model gemma4 "Summarize this architecture in three bullet points."
 tensa chat --model qwen4-reasoner          # Interactive REPL with thinking display
 
 # 2. Speech Synthesis & Voice Cloning (VoxCPM2 & IndexTTS-2.5)

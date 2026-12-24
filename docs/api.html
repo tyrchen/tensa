@@ -89,6 +89,7 @@
               </div>
               <pre><code id="code-api-cli-inf"># Server, Studio &amp; GPU residency
 tensa serve --open
+tensa serve --gemma4-model-dir ./gemma-4-E4B-it --gemma4-quant q4 --open
 tensa studio
 tensa hardware
 tensa models
@@ -99,6 +100,7 @@ tensa pull --list
 
 # Multimodal inference
 tensa chat "Explain Rust's borrow checker in two sentences."
+tensa chat --model gemma4 "Summarize this architecture in three bullet points."
 tensa realtime --wav speech.wav "Answer concisely in spoken English."
 tensa decide -s "Refund requested" --noul "Needs escalation?" --choice "Route=billing,support,shipping"
 tensa tts --model voxcpm2-8bit "Hello from Tensa." -o hello.wav
@@ -168,7 +170,7 @@ tensa train runs --limit 20</code></pre>
                 <tr>
                   <td><strong>OpenAI Compatible</strong></td>
                   <td><code>POST /v1/chat/completions</code> · <code>/v1/responses</code> · <code>/v1/completions</code> · <code>/v1/audio/speech</code> · <code>/v1/audio/transcriptions</code> · <code>/v1/images/generations</code> · <code>GET /v1/models</code></td>
-                  <td data-i18n="ia_1">Streaming SSE, GPU JSON Schema (<code>llguidance</code>), zero-shot TTS &amp; dual-track ASR</td>
+                  <td data-i18n="ia_1">Multi-model chat dispatch (Qwen4 &amp; Gemma 4 Vision), streaming SSE, GPU JSON Schema (<code>llguidance</code>), zero-shot TTS &amp; dual-track ASR</td>
                 </tr>
                 <tr>
                   <td><strong>Anthropic (Claude Code)</strong></td>
@@ -335,7 +337,7 @@ curl -sf -X DELETE "http://127.0.0.1:8420/v1/train/sessions/${SID}" | jq</code><
         th_cat: "分类",
         th_ep: "端点路径",
         th_notes: "说明",
-        ia_1: "支持 SSE 流式、<code>llguidance</code> GPU JSON Schema、零样本 TTS 与双轨 ASR",
+        ia_1: "多模型统一 Chat 路由（Qwen4 与 Gemma 4 图文多模态）、SSE 流式、<code>llguidance</code> GPU JSON Schema、零样本 TTS 与双轨 ASR",
         ia_2: "完整兼容扩展思考（<code>thinking</code>、<code>redacted_thinking</code>、<code>signature_delta</code>）",
         ia_3: "OpenAI Realtime GA 全双工实时语音 + Strands 系统-1 图文结构化路由",
         ia_4: "异步 SSE 进度推送、取消任务与零拷贝文件流产物下载",

@@ -6,7 +6,7 @@
     <title>tensa — Pure-Rust Native GPU Inference &amp; Training</title>
     <meta
       name="description"
-      content="Run 11 multimodal model families and fine-tune or RL-train LLMs natively on Apple Silicon (Metal) and NVIDIA GPUs (CUDA) with one Rust binary. Zero Python, zero PyTorch."
+      content="Run 12 multimodal model families and fine-tune or RL-train LLMs natively on Apple Silicon (Metal) and NVIDIA GPUs (CUDA) with one Rust binary. Zero Python, zero PyTorch."
     />
     <script>
       try {
@@ -69,7 +69,7 @@
               One binary for local multimodal inference (LLMs, realtime voice, ASR, TTS, music, video, images, SVG) and LLM post-training (SFT, DPO, GRPO, Model Router, Context Cartridge). Starts at 0.00 GiB GPU memory and releases everything when idle.
             </p>
             <div class="hero-actions">
-              <a class="btn-primary" href="inference.html" data-i18n="cta_inf">Inference (11 Models) →</a>
+              <a class="btn-primary" href="inference.html" data-i18n="cta_inf">Inference (12 Models) →</a>
               <a class="btn-secondary" href="training.html" data-i18n="cta_trn">Native Training →</a>
               <a class="btn-secondary" href="api.html" data-i18n="cta_api">API &amp; CLI Reference</a>
             </div>
@@ -96,7 +96,7 @@
             <div class="stage-kicker" data-i18n="cap_kicker">Inference &amp; Training</div>
             <h2 data-i18n="cap_title">One runtime for serving and fine-tuning.</h2>
             <p data-i18n="cap_desc">
-              Serve 11 model families over OpenAI and Anthropic APIs, or fine-tune and RL-train dense LLMs on the same machine—no Python environment, no PyTorch, and no separate inference server.
+              Serve 12 model families over OpenAI and Anthropic APIs, or fine-tune and RL-train dense LLMs on the same machine—no Python environment, no PyTorch, and no separate inference server.
             </p>
           </div>
 
@@ -104,15 +104,15 @@
             <!-- Inference -->
             <div class="card">
               <span class="badge badge-metal" data-i18n="inf_badge">INFERENCE</span>
-              <h3 data-i18n="inf_h3">11 model families, loaded on demand</h3>
+              <h3 data-i18n="inf_h3">12 model families, loaded on demand</h3>
               <p data-i18n="inf_p">
-                Chat &amp; reasoning LLMs, full-duplex voice agents, text/vision routing, 10 ms speech recognition, 48 kHz TTS &amp; voice cloning, stereo music, video, images, and SVG vectorization.
+                Chat &amp; multimodal vision LLMs (Qwen4 &amp; Gemma 4), full-duplex voice agents, text/vision routing, 10 ms speech recognition, 48 kHz TTS &amp; voice cloning, stereo music, video, images, and SVG vectorization.
               </p>
               <ul>
-                <li data-i18n="inf_li1"><strong>Qwen4-35B-A3B</strong>: <code>265.9 tok/s</code> solo and <code>2,431.6 tok/s</code> at B=32 Distinct on A100-80GB (<code>1.23–2.10×</code> vLLM); <code>132.2 tok/s</code> on Apple M5 Pro (<code>3.86×</code> mlx-vlm).</li>
+                <li data-i18n="inf_li1"><strong>Qwen4-35B-A3B &amp; Gemma 4 Dense</strong>: Qwen4 hits <code>265.9 tok/s</code> solo / <code>2,431.6 tok/s</code> B=32 on A100-80GB (<code>1.23–2.10×</code> vLLM); native Gemma 4 (E2B–31B + Vision, BF16/Q8/Q4) reaches <code>6,596.7 tok/s</code> BF16 prefill &amp; <code>85.9 tok/s</code> Q4 decode on Apple M5 Pro.</li>
                 <li data-i18n="inf_li2"><strong>1M-Token Context</strong>: <code>PagedQ4Nvme</code> holds <code>1,048,000</code> tokens in <code>456.2 MiB</code> RAM+VRAM and reloads cold NVMe snapshots in <code>291.7 ms</code> (<code>9,268×</code> faster than prefill).</li>
                 <li data-i18n="inf_li3"><strong>Speech, Audio &amp; Routing</strong>: Cohere ASR <code>77×–130× RT</code> (<code>2.09×</code> faster-whisper), VoxCPM2 <code>4.4× RT</code>, IndexTTS-2.5 <code>3.65× RT</code>, ACE-Music <code>1.6× RT</code>, Strands Decider <code>1.32 ms/q</code>.</li>
-                <li data-i18n="inf_li4"><strong>Drop-In APIs &amp; Studio UI</strong>: Works directly with OpenAI SDKs, Claude Code (Anthropic Messages API), OpenAI Realtime WebSocket, and an embedded 9-tab web Studio.</li>
+                <li data-i18n="inf_li4"><strong>Drop-In APIs &amp; Studio UI</strong>: Works directly with OpenAI SDKs, Claude Code (Anthropic Messages API), OpenAI Realtime WebSocket, and an embedded 10-tab web Studio with multimodal vision chat.</li>
               </ul>
               <a class="btn-primary" href="inference.html" data-i18n="inf_cta">Inference &amp; benchmarks →</a>
             </div>
@@ -198,6 +198,7 @@
                 </div>
                 <pre><code id="code-qs-inf">tensa serve --open
 tensa chat "Explain Rust's borrow checker in two sentences."
+tensa chat --model gemma4 "Summarize this architecture in three bullet points."
 tensa tts --model voxcpm2-8bit "Hello from Tensa native GPU inference." -o hello.wav
 tensa asr hello.wav --dual
 tensa decide -s "Refund requested for damaged item" --noul "Needs escalation?" --choice "Route=billing,support,shipping"
@@ -256,7 +257,7 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
               <div>
                 <span class="badge badge-metal" data-i18n="n1_b">SERVE MODELS</span>
                 <h3 data-i18n="n1_h">Run LLMs, voice, music &amp; video locally</h3>
-                <p data-i18n="n1_p">Browse all 11 supported model families, compare throughput against vLLM, Ollama, mlx-vlm and faster-whisper, and copy per-model commands.</p>
+                <p data-i18n="n1_p">Browse all 12 supported model families, compare throughput against vLLM, Ollama, mlx-vlm and faster-whisper, and copy per-model commands.</p>
               </div>
               <strong style="color:var(--metal)" data-i18n="n1_cta">Inference guide →</strong>
             </a>
@@ -307,8 +308,8 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         nav_rel: "版本发布",
         hero_kicker: "纯 Rust · Apple Silicon (Metal) 与 NVIDIA GPU (CUDA)",
         hero_title: '在本地 GPU 上直接推理与训练。<br /><span class="hero-accent">无需 Python，无需 PyTorch。</span>',
-        hero_lead: "一个原生二进制，同时覆盖 11 类多模态推理（大语言模型、实时语音、ASR、TTS、音乐、视频、生图、SVG）与大语言模型后训练（SFT、DPO、GRPO、模型路由、上下文压缩）。启动空载 0.00 GiB，空闲自动释放显存。",
-        cta_inf: "多模态推理（11 类模型）→",
+        hero_lead: "一个原生二进制，同时覆盖 12 类多模态推理（Qwen4 / Gemma 4 图文大语言模型、实时语音、ASR、TTS、音乐、视频、生图、SVG）与大语言模型后训练（SFT、DPO、GRPO、模型路由、上下文压缩）。启动空载 0.00 GiB，空闲自动释放显存。",
+        cta_inf: "多模态推理（12 类模型）→",
         cta_trn: "原生 GPU 训练 →",
         cta_api: "API 与 CLI 参考",
         copy: "复制",
@@ -317,12 +318,12 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         cap_title: "一套运行时，覆盖本地推理与微调。",
         cap_desc: "对外提供兼容 OpenAI 与 Anthropic 的本地模型服务，也可以直接在同一台机器上做微调与强化学习——不需要配置 Python 环境、不需要装 PyTorch，也不用额外部署推理进程。",
         inf_badge: "多模态推理",
-        inf_h3: "11 类模型，按需加载、用完即放",
-        inf_p: "覆盖对话与推理模型、全双工实时语音、图文路由决策、10 ms 语音识别、48 kHz 语音合成与克隆、立体声音乐、视频、文生图和图像转 SVG。",
-        inf_li1: "<strong>Qwen4-35B-A3B</strong>：A100-80GB 单路 <code>265.9 tok/s</code>、B=32 异构并发 <code>2,431.6 tok/s</code>（<code>1.23–2.10×</code> vLLM）；Apple M5 Pro 单路 <code>132.2 tok/s</code>（<code>3.86×</code> mlx-vlm）。",
+        inf_h3: "12 类模型，按需加载、用完即放",
+        inf_p: "覆盖对话与多模态视觉大语言模型（Qwen4 与 Gemma 4）、全双工实时语音、图文路由决策、10 ms 语音识别、48 kHz 语音合成与克隆、立体声音乐、视频、文生图和图像转 SVG。",
+        inf_li1: "<strong>Qwen4-35B-A3B 与 Gemma 4 Dense</strong>：Qwen4 在 A100-80GB 单路 <code>265.9 tok/s</code>、B=32 异构并发 <code>2,431.6 tok/s</code>（<code>1.23–2.10×</code> vLLM）；原生 Gemma 4（E2B–31B + 视觉，BF16/Q8/Q4）在 M5 Pro 达 <code>6,596.7 tok/s</code> BF16 预填充与 <code>85.9 tok/s</code> Q4 解码。",
         inf_li2: "<strong>百万 Token 长上下文</strong>：<code>PagedQ4Nvme</code> 在 <code>1,048,000</code> token 下总 KV 占用恒定 <code>456.2 MiB</code>，NVMe 快照冷重载仅 <code>291.7 ms</code>（比重新预填充快 <code>9,268×</code>）。",
         inf_li3: "<strong>语音、音频与路由</strong>：Cohere ASR <code>77×–130× RT</code>（<code>2.09×</code> faster-whisper）、VoxCPM2 <code>4.4× RT</code>、IndexTTS-2.5 <code>3.65× RT</code>、ACE-Music <code>1.6× RT</code>、Strands Decider <code>1.32 ms/q</code>。",
-        inf_li4: "<strong>直接接入现有生态</strong>：兼容 OpenAI SDK、Claude Code（Anthropic Messages API）、OpenAI Realtime WebSocket，并内置 9 标签页 Web Studio。",
+        inf_li4: "<strong>直接接入现有生态</strong>：兼容 OpenAI SDK、Claude Code（Anthropic Messages API）、OpenAI Realtime WebSocket，并内置支持多模态识图的 10 标签页 Web Studio。",
         inf_cta: "查看推理能力与实测 →",
         trn_badge: "原生训练",
         trn_h3: "不装 PyTorch，直接在 GPU 上微调与强化学习",
@@ -352,7 +353,7 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         next_title: "选一个场景直接开始。",
         n1_b: "本地推理",
         n1_h: "在本地跑大模型、语音、音乐和视频",
-        n1_p: "查看全部 11 类支持模型、与 vLLM / Ollama / mlx-vlm / faster-whisper 的实测对比，以及对应命令行用法。",
+        n1_p: "查看全部 12 类支持模型、与 vLLM / Ollama / mlx-vlm / faster-whisper 的实测对比，以及对应命令行用法。",
         n1_cta: "进入推理指南 →",
         n2_b: "微调与强化学习",
         n2_h: "在 Mac 或单卡 GPU 上微调模型",

@@ -4,8 +4,15 @@ export type ReasoningEffortChoice = "auto" | "off" | "low" | "high" | "xhigh";
 
 export interface ModelAliasInfo {
   id: string;
+  owned_by?: string;
   description?: string;
   reasoning_effort?: string;
+  tensa?: {
+    descriptor?: {
+      family?: string;
+      capabilities?: string[];
+    };
+  };
 }
 
 export interface EngineHealth {
@@ -44,6 +51,7 @@ export interface ChatItem {
   id: string;
   role: "user" | "assistant";
   content: string;
+  images?: string[];
   reasoning?: string;
   toolCalls?: ToolCallItem[];
   stats?: MessageStats;

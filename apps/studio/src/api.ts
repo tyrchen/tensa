@@ -32,13 +32,28 @@ export async function fetchHealth(): Promise<EngineHealth | null> {
   }
 }
 
+export function isChatCapableModel(model: ModelAliasInfo): boolean {
+  const family = model.tensa?.descriptor?.family ?? model.owned_by;
+  if (family === "qwen4" || family === "gemma4") {
+    return true;
+  }
+  const caps = model.tensa?.descriptor?.capabilities;
+  if (Array.isArray(caps)) {
+    return caps.includes("chat");
+  }
+  // Legacy standalone Qwen4 servers omit `tensa` metadata; treat entries without metadata as chat aliases.
+  return !model.owned_by || model.owned_by === "qwen4-rs";
+}
+
 export async function fetchModels(apiKey: string): Promise<ModelAliasInfo[]> {
   const res = await fetch("/v1/models", { headers: authHeaders(apiKey) });
   if (!res.ok) {
     throw new Error(`GET /v1/models failed (${res.status})`);
   }
   const body = (await res.json()) as { data?: ModelAliasInfo[] };
-  return body.data ?? [];
+  const all = body.data ?? [];
+  const chatOnly = all.filter(isChatCapableModel);
+  return chatOnly.length > 0 ? chatOnly : all;
 }
 
 export async function fetchStateCount(apiKey: string): Promise<number> {
@@ -215,11 +230,22 @@ export async function streamInference(args: {
   const rawSlice = isContinuation
     ? history.slice(stateEncodedMessageCount ?? Math.max(0, history.length - 1))
     : history;
+  const parseDataImageUri = (
+    dataUrl: string,
+  ): { mediaType: string; data: string } | null => {
+    const match = /^data:(image\/(?:png|jpeg|webp|gif));base64,(.+)$/i.exec(
+      dataUrl.trim(),
+    );
+    if (!match) return null;
+    return { mediaType: match[1].toLowerCase(), data: match[2] };
+  };
+
   const effectiveMessages = rawSlice.filter(
     (m) =>
       !m.error &&
       (m.role === "user" ||
         m.content.length > 0 ||
+        (m.images?.length ?? 0) > 0 ||
         Boolean(m.reasoning) ||
         (m.toolCalls?.length ?? 0) > 0),
   );
@@ -261,6 +287,26 @@ export async function streamInference(args: {
 
   if (apiMode === "anthropic") {
     const messages = effectiveMessages.map((m) => {
+      if (m.role === "user" && (m.images?.length ?? 0) > 0) {
+        const blocks: Array<Record<string, unknown>> = [];
+        for (const img of m.images ?? []) {
+          const parsed = parseDataImageUri(img);
+          if (parsed) {
+            blocks.push({
+              type: "image",
+              source: {
+                type: "base64",
+                media_type: parsed.mediaType,
+                data: parsed.data,
+              },
+            });
+          }
+        }
+        if (m.content) {
+          blocks.push({ type: "text", text: m.content });
+        }
+        return { role: m.role, content: blocks };
+      }
       if (
         m.role === "assistant" &&
         (Boolean(m.reasoning) || (m.toolCalls?.length ?? 0) > 0)
@@ -478,9 +524,20 @@ export async function streamInference(args: {
       messages.push({ role: "system", content: settings.systemPrompt.trim() });
     }
     for (const m of effectiveMessages) {
+      let content: unknown = m.content;
+      if (m.role === "user" && (m.images?.length ?? 0) > 0) {
+        const parts: Array<Record<string, unknown>> = [];
+        for (const img of m.images ?? []) {
+          parts.push({ type: "image_url", image_url: { url: img } });
+        }
+        if (m.content) {
+          parts.push({ type: "text", text: m.content });
+        }
+        content = parts;
+      }
       const entry: Record<string, unknown> = {
         role: m.role,
-        content: m.content,
+        content,
       };
       if (m.role === "assistant" && m.reasoning) {
         entry.reasoning_content = m.reasoning;
@@ -631,11 +688,27 @@ export async function streamInference(args: {
   }
 
   // OpenAI Responses API (`/v1/responses`)
-  const inputItems = effectiveMessages.map((m) => ({
-    type: "message",
-    role: m.role,
-    content: m.content,
-  }));
+  const inputItems = effectiveMessages.map((m) => {
+    if (m.role === "user" && (m.images?.length ?? 0) > 0) {
+      const parts: Array<Record<string, unknown>> = [];
+      for (const img of m.images ?? []) {
+        parts.push({ type: "input_image", image_url: img });
+      }
+      if (m.content) {
+        parts.push({ type: "input_text", text: m.content });
+      }
+      return {
+        type: "message",
+        role: m.role,
+        content: parts,
+      };
+    }
+    return {
+      type: "message",
+      role: m.role,
+      content: m.content,
+    };
+  });
   const payload: Record<string, unknown> = {
     model,
     input: inputItems,
@@ -692,7 +765,10 @@ export async function streamInference(args: {
     const body = parseSseJson(data);
     const type = (body.type as string) || evName;
 
-    if (type === "response.reasoning_text.delta") {
+    if (
+      type === "response.reasoning_text.delta" ||
+      type === "response.reasoning_summary_text.delta"
+    ) {
       markFirst();
       if (tThinkingStart === null) tThinkingStart = performance.now();
       if (typeof body.delta === "string") {
@@ -741,7 +817,8 @@ export async function streamInference(args: {
       const r = body.response as
         | { error?: { message?: string } }
         | undefined;
-      throw new Error(r?.error?.message ?? "Response failed");
+      const topErr = body.error as { message?: string } | undefined;
+      throw new Error(r?.error?.message ?? topErr?.message ?? "Response failed");
     }
   });
 
