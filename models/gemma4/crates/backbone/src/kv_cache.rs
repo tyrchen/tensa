@@ -43,8 +43,11 @@ pub enum TruncateOutcome {
 
 /// Persistent GPU KV cache for layers `0..first_kv_shared_layer()`.
 ///
-/// - **Sliding-attention layers**: fixed `[sliding_window, kv_heads * head_dim]` BF16 ring buffer.
-///   Never reallocates and never copies on decode (`phys_row = abs_pos % sliding_window`).
+/// - **Sliding-attention layers**: fixed `[sliding_window + PREFILL_CHUNK_SIZE, kv_heads *
+///   head_dim]` BF16 ring buffer. The extra `PREFILL_CHUNK_SIZE` headroom guarantees that writing
+///   an entire prefill chunk into `k_cache[pos % ring_capacity]` before running `causal_ring_sdpa`
+///   can never overwrite any historical key within `sliding_window` read by any query in the same
+///   chunk.
 /// - **Full-attention layers**: linear `[full_capacity, kv_heads * head_dim]` BF16 buffer that
 ///   grows geometrically when `seq_len` exceeds `full_capacity`, capped at `max_seq_len`.
 pub struct KvCache<B: Backend> {
@@ -53,6 +56,7 @@ pub struct KvCache<B: Backend> {
     pub(crate) layer_types: Vec<LayerAttentionType>,
     pub(crate) layer_widths: Vec<usize>,
     pub(crate) sliding_window: usize,
+    pub(crate) ring_capacity: usize,
     pub(crate) has_sliding: bool,
     pub(crate) full_capacity: usize,
     pub(crate) max_seq_len: usize,
@@ -65,6 +69,7 @@ impl<B: Backend> std::fmt::Debug for KvCache<B> {
         f.debug_struct("KvCache")
             .field("cached_layers", &self.k.len())
             .field("sliding_window", &self.sliding_window)
+            .field("ring_capacity", &self.ring_capacity)
             .field("full_capacity", &self.full_capacity)
             .field("max_seq_len", &self.max_seq_len)
             .field("seq_len", &self.seq_len)
@@ -92,6 +97,7 @@ impl<B: Backend> KvCache<B> {
         }
         let first_shared = tc.first_kv_shared_layer();
         let sliding_window = tc.effective_sliding_window();
+        let ring_capacity = sliding_window.saturating_add(crate::backbone::PREFILL_CHUNK_SIZE);
         let full_capacity = init_full_cap.max(64).min(max_seq_len);
 
         let mut k = Vec::with_capacity(first_shared);
@@ -107,7 +113,7 @@ impl<B: Backend> KvCache<B> {
             let rows = match attn_type {
                 LayerAttentionType::SlidingAttention => {
                     has_sliding = true;
-                    sliding_window
+                    ring_capacity
                 }
                 LayerAttentionType::FullAttention => full_capacity,
             };
@@ -128,6 +134,7 @@ impl<B: Backend> KvCache<B> {
             layer_types,
             layer_widths,
             sliding_window,
+            ring_capacity,
             has_sliding,
             full_capacity,
             max_seq_len,
@@ -152,6 +159,13 @@ impl<B: Backend> KvCache<B> {
     #[must_use]
     pub const fn sliding_window(&self) -> usize {
         self.sliding_window
+    }
+
+    /// Physical ring buffer row capacity for sliding-attention layers
+    /// (`sliding_window + PREFILL_CHUNK_SIZE`).
+    #[must_use]
+    pub const fn ring_capacity(&self) -> usize {
+        self.ring_capacity
     }
 
     /// Logical token history stored in this cache (`len() == seq_len()`).
@@ -205,10 +219,10 @@ impl<B: Backend> KvCache<B> {
             self.clear();
             return TruncateOutcome::Truncated;
         }
-        if self.has_sliding && self.seq_len > self.sliding_window {
+        if self.has_sliding && self.seq_len > self.ring_capacity {
             // The ring currently holds absolute positions `[oldest_in_ring .. self.seq_len)`.
             // Continuing from `new_len` requires `[needed_oldest .. new_len)` to be intact.
-            let oldest_in_ring = self.seq_len - self.sliding_window;
+            let oldest_in_ring = self.seq_len - self.ring_capacity;
             let needed_oldest = new_len.saturating_sub(self.sliding_window);
             if needed_oldest < oldest_in_ring {
                 self.clear();
@@ -309,43 +323,52 @@ mod tests {
     use proptest::prelude::*;
 
     /// Pure-logic mirror of [`KvCache::truncate`] sliding-window validity check.
-    fn sliding_truncate_safe(seq_len: usize, new_len: usize, window: usize) -> bool {
-        if new_len >= seq_len || new_len == 0 || seq_len <= window {
+    fn sliding_truncate_safe(
+        seq_len: usize,
+        new_len: usize,
+        window: usize,
+        ring_capacity: usize,
+    ) -> bool {
+        if new_len >= seq_len || new_len == 0 || seq_len <= ring_capacity {
             return true;
         }
-        let oldest_in_ring = seq_len - window;
+        let oldest_in_ring = seq_len - ring_capacity;
         let needed_oldest = new_len.saturating_sub(window);
         needed_oldest >= oldest_in_ring
     }
 
     #[test]
     fn test_should_allow_o1_truncate_before_ring_wrap_and_flag_recompute_after_wrap() {
-        // Before wrap (seq_len <= 512): any truncate is safe.
-        assert!(sliding_truncate_safe(512, 100, 512));
-        assert!(sliding_truncate_safe(400, 1, 512));
-        // After wrap (seq_len = 600, window = 512 => ring holds [88..600)):
-        // Truncating to 550 needs [38..550), but 38..88 were overwritten -> NeedsRecompute!
-        assert!(!sliding_truncate_safe(600, 550, 512));
+        // With window = 512, chunk = 512 => ring_capacity = 1024:
+        // Before ring wrap (seq_len <= 1024): any truncate is safe.
+        assert!(sliding_truncate_safe(512, 100, 512, 1024));
+        assert!(sliding_truncate_safe(1024, 1, 512, 1024));
+        // After ring wrap (seq_len = 1200 => ring holds [176..1200)):
+        // Truncating to 800 needs [288..800), still intact in [176..1200) -> safe!
+        assert!(sliding_truncate_safe(1200, 800, 512, 1024));
+        // Truncating to 600 needs [88..600), but 88..176 were overwritten -> NeedsRecompute!
+        assert!(!sliding_truncate_safe(1200, 600, 512, 1024));
         // Truncating to 0 always clears cleanly.
-        assert!(sliding_truncate_safe(600, 0, 512));
-        // 12B/31B window = 1024: seq_len = 900 has not wrapped yet -> safe!
-        assert!(sliding_truncate_safe(900, 200, 1024));
-        // 12B/31B after wrap (seq_len = 1100): ring holds [76..1100) -> NeedsRecompute!
-        assert!(!sliding_truncate_safe(1100, 1050, 1024));
+        assert!(sliding_truncate_safe(1200, 0, 512, 1024));
+        // 12B/31B window = 1024, ring_capacity = 1536:
+        assert!(sliding_truncate_safe(1500, 200, 1024, 1536));
+        assert!(!sliding_truncate_safe(1700, 1100, 1024, 1536));
     }
 
     proptest! {
         #[test]
         fn prop_sliding_truncate_never_exposes_overwritten_ring_slot(
             window in prop::sample::select(vec![16_usize, 512, 1024]),
+            chunk in prop::sample::select(vec![16_usize, 512]),
             seq_len in 1_usize..4096,
             new_len in 0_usize..4096,
         ) {
+            let ring_capacity = window + chunk;
             let new_len = new_len.min(seq_len);
-            if sliding_truncate_safe(seq_len, new_len, window) && new_len > 0 {
+            if sliding_truncate_safe(seq_len, new_len, window, ring_capacity) && new_len > 0 {
                 // Every position required at `new_len` must still hold its original value in the ring.
                 let needed_start = new_len.saturating_sub(window);
-                let ring_oldest = seq_len.saturating_sub(window);
+                let ring_oldest = seq_len.saturating_sub(ring_capacity);
                 prop_assert!(needed_start >= ring_oldest);
             }
         }

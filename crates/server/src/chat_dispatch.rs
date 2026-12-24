@@ -8,8 +8,9 @@
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
+    middleware::{self as axum_mw, Next},
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -52,9 +53,28 @@ pub fn has_any_metrics_backend(state: &TensaServerState) -> bool {
     false
 }
 
+/// Axum middleware enforcing authentication and GCRA rate limiting BEFORE JSON body buffering
+/// and parsing, protecting every unified chat backend (`qwen4`, `gemma4`, `causal_lm`).
+#[cfg(feature = "qwen4")]
+async fn unified_chat_guard_middleware(
+    State(state): State<TensaServerState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if let Some(ref qwen) = state.chat {
+        if let Err(err) = crate::qwen4::middleware::check_auth(qwen, req.headers()) {
+            return err.into_response();
+        }
+        if let Err(err) = crate::qwen4::middleware::check_rate_limit(qwen) {
+            return err.into_response();
+        }
+    }
+    next.run(req).await
+}
+
 /// Builds the unified `/v1` chat sub-router routing OpenAI & Anthropic endpoints by `model`.
 pub fn build_unified_chat_v1_router(state: TensaServerState) -> Router {
-    Router::new()
+    let router = Router::new()
         .route("/chat/completions", post(dispatch_chat_completions))
         .route("/completions", post(dispatch_completions))
         .route("/responses", post(dispatch_responses))
@@ -62,8 +82,13 @@ pub fn build_unified_chat_v1_router(state: TensaServerState) -> Router {
         .route(
             "/messages/count_tokens",
             post(dispatch_anthropic_count_tokens),
-        )
-        .with_state(state)
+        );
+    #[cfg(feature = "qwen4")]
+    let router = router.layer(axum_mw::from_fn_with_state(
+        state.clone(),
+        unified_chat_guard_middleware,
+    ));
+    router.with_state(state)
 }
 
 /// Unified `GET /metrics` endpoint aggregating Prometheus text from every attached chat backend.
@@ -125,25 +150,6 @@ fn extract_requested_model(body: &Value) -> Option<&str> {
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-}
-
-#[cfg(feature = "qwen4")]
-fn enforce_qwen4_auth_if_configured(
-    state: &TensaServerState,
-    headers: &HeaderMap,
-) -> Result<(), Response> {
-    if let Some(ref qwen) = state.chat {
-        crate::qwen4::middleware::check_auth(qwen, headers).map_err(IntoResponse::into_response)?;
-    }
-    Ok(())
-}
-
-#[cfg(not(feature = "qwen4"))]
-fn enforce_qwen4_auth_if_configured(
-    _state: &TensaServerState,
-    _headers: &HeaderMap,
-) -> Result<(), Response> {
-    Ok(())
 }
 
 #[allow(unused_variables, clippy::result_large_err)]
@@ -238,9 +244,6 @@ async fn dispatch_chat_completions(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = enforce_qwen4_auth_if_configured(&state, &headers) {
-        return resp;
-    }
     let target = match resolve_target(&state, extract_requested_model(&body), true) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -256,9 +259,6 @@ async fn dispatch_chat_completions(
                     "Qwen4 backend unavailable",
                 );
             };
-            if let Err(err) = crate::qwen4::middleware::check_rate_limit(&qwen) {
-                return err.into_response();
-            }
             let req = match serde_json::from_value(body) {
                 Ok(r) => r,
                 Err(err) => {
@@ -323,9 +323,6 @@ async fn dispatch_completions(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = enforce_qwen4_auth_if_configured(&state, &headers) {
-        return resp;
-    }
     let target = match resolve_target(&state, extract_requested_model(&body), false) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -341,9 +338,6 @@ async fn dispatch_completions(
                     "Qwen4 backend unavailable",
                 );
             };
-            if let Err(err) = crate::qwen4::middleware::check_rate_limit(&qwen) {
-                return err.into_response();
-            }
             let req = match serde_json::from_value(body) {
                 Ok(r) => r,
                 Err(err) => {
@@ -398,9 +392,6 @@ async fn dispatch_responses(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = enforce_qwen4_auth_if_configured(&state, &headers) {
-        return resp;
-    }
     let target = match resolve_target(&state, extract_requested_model(&body), false) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -416,9 +407,6 @@ async fn dispatch_responses(
                     "Qwen4 backend unavailable",
                 );
             };
-            if let Err(err) = crate::qwen4::middleware::check_rate_limit(&qwen) {
-                return err.into_response();
-            }
             let req = match serde_json::from_value(body) {
                 Ok(r) => r,
                 Err(err) => {
@@ -475,9 +463,6 @@ async fn dispatch_anthropic_messages(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = enforce_qwen4_auth_if_configured(&state, &headers) {
-        return resp;
-    }
     let target = match resolve_target(&state, extract_requested_model(&body), false) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -493,9 +478,6 @@ async fn dispatch_anthropic_messages(
                     "Qwen4 backend unavailable",
                 );
             };
-            if let Err(err) = crate::qwen4::middleware::check_rate_limit(&qwen) {
-                return err.into_response();
-            }
             let req = match serde_json::from_value(body) {
                 Ok(r) => r,
                 Err(err) => {
@@ -552,9 +534,6 @@ async fn dispatch_anthropic_count_tokens(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    if let Err(resp) = enforce_qwen4_auth_if_configured(&state, &headers) {
-        return resp;
-    }
     let target = match resolve_target(&state, extract_requested_model(&body), false) {
         Ok(t) => t,
         Err(resp) => return resp,
@@ -570,9 +549,6 @@ async fn dispatch_anthropic_count_tokens(
                     "Qwen4 backend unavailable",
                 );
             };
-            if let Err(err) = crate::qwen4::middleware::check_rate_limit(&qwen) {
-                return err.into_response();
-            }
             let req = match serde_json::from_value(body) {
                 Ok(r) => r,
                 Err(err) => {

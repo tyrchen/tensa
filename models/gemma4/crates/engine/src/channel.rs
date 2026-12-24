@@ -93,7 +93,7 @@ impl ChannelDecoder {
                         self.mode = Mode::Text;
                         continue;
                     }
-                    if end && !self.pending.is_empty() {
+                    if end {
                         let tail = std::mem::take(&mut self.pending);
                         out.push(StreamDelta::Text(format!("{CALL_OPEN}{tail}")));
                         self.mode = Mode::Text;

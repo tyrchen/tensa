@@ -33,9 +33,11 @@ pub const MAX_SDPA_SPLITS: u32 = 64;
 pub const HISTOGRAM_BYTES: usize = 65_536 * size_of::<u32>();
 
 /// Computes required partial buffer bytes for 2-pass Split-KV FlashDecoding.
+/// Each split slot stores `[m_max, l_sum, pad0, pad1, acc[0..head_dim]]` so `acc` is always
+/// 16-byte aligned for `float4` global loads/stores on both Metal and CUDA.
 #[must_use]
 pub const fn sdpa_split_partial_bytes(n_heads: usize, max_head_dim: usize) -> usize {
-    n_heads * (MAX_SDPA_SPLITS as usize) * (max_head_dim + 2) * size_of::<f32>()
+    n_heads * (MAX_SDPA_SPLITS as usize) * (max_head_dim + 4) * size_of::<f32>()
 }
 
 /// Backend extension loading both the Gemma 4 kernel library and shared `tensa-ops`

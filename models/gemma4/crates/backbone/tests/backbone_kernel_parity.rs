@@ -320,6 +320,131 @@ mod metal_tests {
             let got: u32 = out_tok.read_scalar(0)?;
             assert_eq!(got, expected, "draw={draw}");
         }
+
+        // +Inf logit with softcap = 0.0 must not propagate NaN; must select the +Inf token.
+        let mut inf_logits = vec![bf16::from_f32(-2.0); vocab];
+        inf_logits[517] = bf16::from_f32(f32::INFINITY);
+        let inf_buf = dev.device_buffer_from_slice(&bf16_bytes(&inf_logits))?;
+        let mut batch = dev.begin_batch()?;
+        kernels.sample_histogram(
+            &mut batch,
+            inf_buf.view(),
+            hist_buf.view(),
+            out_tok.view(),
+            GemmaSampleParams {
+                vocab: vocab as u32,
+                top_k: 8,
+                softcap: 0.0,
+                inv_temp: 1.0,
+                top_p: 0.95,
+                draw: 0.5,
+                _pad0: 0,
+                _pad1: 0,
+            },
+        )?;
+        batch.commit_and_wait()?;
+        let got_inf: u32 = out_tok.read_scalar(0)?;
+        assert_eq!(got_inf, 517);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_token_by_token_when_chunked_write_crosses_sliding_window() -> Result<()> {
+        use gemma4_backbone::params::QkvWriteKvParams;
+
+        let dev = Arc::new(MetalContext::new()?);
+        let kernels = Gemma4Kernels::load(dev.as_ref())?;
+
+        let sw = 16_usize;
+        let chunk = 12_usize;
+        let ring_cap = sw + chunk;
+        let total = 36_usize;
+        let n_heads = 4_usize;
+        let kv_heads = 2_usize;
+        let hd = 256_usize;
+        let qkv_stride = (n_heads + 2 * kv_heads) * hd;
+
+        let qkv = pseudo_bf16(total * qkv_stride, 777, 0.25);
+        let q_norm = vec![bf16::from_f32(1.0); hd];
+        let k_norm = vec![bf16::from_f32(1.0); hd];
+        let cos = vec![1.0_f32; total * (hd / 2)];
+        let sin = vec![0.0_f32; total * (hd / 2)];
+
+        let qkv_buf = dev.device_buffer_from_slice(&bf16_bytes(&qkv))?;
+        let qn_buf = dev.device_buffer_from_slice(&bf16_bytes(&q_norm))?;
+        let kn_buf = dev.device_buffer_from_slice(&bf16_bytes(&k_norm))?;
+        let cos_buf = dev.device_buffer_from_slice(&cos)?;
+        let sin_buf = dev.device_buffer_from_slice(&sin)?;
+
+        let run_with_chunk = |step: usize| -> Result<Vec<bf16>> {
+            let k_ring = dev.alloc_buffer(ring_cap * kv_heads * hd * 2, Placement::Device)?;
+            let v_ring = dev.alloc_buffer(ring_cap * kv_heads * hd * 2, Placement::Device)?;
+            let q_tmp = dev.alloc_buffer(step * n_heads * hd * 2, Placement::Device)?;
+            let out_tmp = dev.alloc_buffer(step * n_heads * hd * 2, Placement::Host)?;
+            let mut all_out = Vec::with_capacity(total * n_heads * hd);
+            let mut pos = 0_usize;
+            while pos < total {
+                let len = step.min(total - pos);
+                let mut batch = dev.begin_batch()?;
+                kernels.qkv_norm_rope_write_kv(
+                    &mut batch,
+                    qkv_buf.slice(pos * qkv_stride * 2, len * qkv_stride * 2)?,
+                    qn_buf.view(),
+                    kn_buf.view(),
+                    cos_buf.view(),
+                    sin_buf.view(),
+                    q_tmp.view(),
+                    k_ring.view(),
+                    v_ring.view(),
+                    QkvWriteKvParams {
+                        s: len as u32,
+                        start_pos: pos as u32,
+                        n_heads: n_heads as u32,
+                        kv_heads: kv_heads as u32,
+                        head_dim: hd as u32,
+                        ring_capacity: ring_cap as u32,
+                        k_eq_v: 0,
+                        eps: 1e-6,
+                    },
+                )?;
+                batch.barrier()?;
+                kernels.causal_ring_sdpa(
+                    &mut batch,
+                    q_tmp.view(),
+                    k_ring.view(),
+                    v_ring.view(),
+                    out_tmp.view(),
+                    None,
+                    CausalRingSdpaParams {
+                        q_len: len as u32,
+                        n_heads: n_heads as u32,
+                        kv_heads: kv_heads as u32,
+                        head_dim: hd as u32,
+                        query_start_pos: pos as u32,
+                        sliding_window: sw as u32,
+                        ring_capacity: ring_cap as u32,
+                        scale: 1.0,
+                    },
+                )?;
+                batch.commit_and_wait()?;
+                let chunk_out = bytes_to_bf16(&out_tmp.as_bytes()?[..len * n_heads * hd * 2]);
+                all_out.extend_from_slice(&chunk_out);
+                pos += len;
+            }
+            Ok(all_out)
+        };
+
+        let out_chunked = run_with_chunk(chunk)?;
+        let out_step1 = run_with_chunk(1)?;
+        let max_diff = out_chunked
+            .iter()
+            .zip(out_step1.iter())
+            .map(|(a, b)| (a.to_f32() - b.to_f32()).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            max_diff <= 1e-3,
+            "chunked ring write+SDPA diverged from token-by-token across wrap: max_diff={max_diff}"
+        );
         Ok(())
     }
 }

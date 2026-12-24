@@ -603,6 +603,17 @@ fn read_bf16_matrix_bytes(repo: &SafetensorsRepo, name: &str) -> Result<(usize, 
 fn convert_raw_to_bf16_bytes(name: &str, dtype: StDtype, raw: Vec<u8>) -> Result<Vec<u8>> {
     match dtype {
         StDtype::BF16 => Ok(raw),
+        StDtype::F16 => {
+            let mut out = Vec::with_capacity(raw.len());
+            for &b in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(
+                    &bf16::from_f32(half::f16::from_le_bytes(b).to_f32())
+                        .to_bits()
+                        .to_le_bytes(),
+                );
+            }
+            Ok(out)
+        }
         StDtype::F32 => {
             let mut out = Vec::with_capacity(raw.len() / 2);
             for &b in raw.as_chunks::<4>().0 {
@@ -616,7 +627,7 @@ fn convert_raw_to_bf16_bytes(name: &str, dtype: StDtype, raw: Vec<u8>) -> Result
         }
         other => Err(Gemma4Error::Weight {
             name: name.to_owned(),
-            reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
+            reason: format!("unsupported tensor dtype {other:?} (expected BF16, F16, or F32)"),
         }),
     }
 }
@@ -808,6 +819,16 @@ pub fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) ->
     })?;
     match meta.dtype {
         StDtype::BF16 => Ok(repo.load_buffer(dev, name)?.1),
+        StDtype::F16 => {
+            let (_, raw) = repo.read_vec(name)?;
+            let out: Vec<u16> = raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| bf16::from_f32(half::f16::from_le_bytes(b).to_f32()).to_bits())
+                .collect();
+            Ok(dev.buffer_from_slice(&out)?)
+        }
         StDtype::F32 => {
             let (_, raw) = repo.read_vec(name)?;
             let out: Vec<u16> = raw
@@ -820,7 +841,7 @@ pub fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) ->
         }
         other => Err(Gemma4Error::Weight {
             name: name.to_owned(),
-            reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
+            reason: format!("unsupported tensor dtype {other:?} (expected BF16, F16, or F32)"),
         }),
     }
 }
@@ -861,6 +882,12 @@ pub fn load_bf16_vec(repo: &SafetensorsRepo, name: &str) -> Result<Vec<bf16>> {
             .iter()
             .map(|&b| bf16::from_le_bytes(b))
             .collect()),
+        StDtype::F16 => Ok(raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16::from_f32(half::f16::from_le_bytes(b).to_f32()))
+            .collect()),
         StDtype::F32 => Ok(raw
             .as_chunks::<4>()
             .0
@@ -869,7 +896,7 @@ pub fn load_bf16_vec(repo: &SafetensorsRepo, name: &str) -> Result<Vec<bf16>> {
             .collect()),
         other => Err(Gemma4Error::Weight {
             name: name.to_owned(),
-            reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
+            reason: format!("unsupported tensor dtype {other:?} (expected BF16, F16, or F32)"),
         }),
     }
 }
@@ -881,6 +908,7 @@ fn load_scalar_f32_opt(repo: &SafetensorsRepo, name: &str) -> Result<Option<f32>
     let (_, raw) = repo.read_vec(name)?;
     let val = match meta.dtype {
         StDtype::BF16 if raw.len() >= 2 => bf16::from_le_bytes([raw[0], raw[1]]).to_f32(),
+        StDtype::F16 if raw.len() >= 2 => half::f16::from_le_bytes([raw[0], raw[1]]).to_f32(),
         StDtype::F32 if raw.len() >= 4 => f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]),
         other => {
             return Err(Gemma4Error::Weight {

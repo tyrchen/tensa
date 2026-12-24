@@ -2419,13 +2419,15 @@ TENSA_KERNEL causal_ring_sdpa_split_bf16(
     uint s_begin = k_start + split * per_split;
     uint s_end = min(s_begin + per_split, k_end);
 
-    ulong stride = static_cast<ulong>(p.head_dim + 2u);
+    ulong stride = static_cast<ulong>(p.head_dim + 4u);
     float* p_out = partials + (static_cast<ulong>(h) * static_cast<ulong>(p.num_splits) + static_cast<ulong>(split)) * stride;
 
     if (s_begin >= s_end) {
         if (lane == 0u) {
             p_out[0] = -1e30f;
             p_out[1] = 0.0f;
+            p_out[2] = 0.0f;
+            p_out[3] = 0.0f;
         }
         return;
     }
@@ -2476,8 +2478,10 @@ TENSA_KERNEL causal_ring_sdpa_split_bf16(
     if (lane == 0u) {
         p_out[0] = m_max;
         p_out[1] = l_sum;
+        p_out[2] = 0.0f;
+        p_out[3] = 0.0f;
     }
-    float4* acc_out = reinterpret_cast<float4*>(p_out + 2u);
+    float4* acc_out = reinterpret_cast<float4*>(p_out + 4u);
     for (uint j = 0u; j < v4_per_lane; ++j) {
         acc_out[lane + j * 32u] = acc[j];
     }
@@ -2493,7 +2497,7 @@ TENSA_KERNEL causal_ring_sdpa_split_reduce_bf16(
     uint h = threadgroup_position_in_grid().y;
     if (h >= p.n_heads) return;
 
-    ulong stride = static_cast<ulong>(p.head_dim + 2u);
+    ulong stride = static_cast<ulong>(p.head_dim + 4u);
     const float* h_base = partials + static_cast<ulong>(h) * static_cast<ulong>(p.num_splits) * stride;
     uint d4 = p.head_dim >> 2;
     uint v4_per_lane = d4 >> 5;
@@ -2515,7 +2519,7 @@ TENSA_KERNEL causal_ring_sdpa_split_reduce_bf16(
         float a_cur = expf(ms - m_new);
         l_sum = fmaf(l_sum, a_prev, ls * a_cur);
         m_max = m_new;
-        const float4* src_v = reinterpret_cast<const float4*>(p_in + 2u);
+        const float4* src_v = reinterpret_cast<const float4*>(p_in + 4u);
         for (uint j = 0u; j < v4_per_lane; ++j) {
             float4 sv = src_v[lane + j * 32u];
             acc[j].x = fmaf(acc[j].x, a_prev, sv.x * a_cur);
@@ -2637,6 +2641,12 @@ TENSA_KERNEL gemma_hist_sample(
             rank_in_bin = 0u;
         } else {
             float max_sc = apply_softcap_f32(order_key_to_bf16_f32(max_bin), p.softcap);
+            if (!isfinite(max_sc)) {
+                uint take = (max_bin == k_bin) ? k_bin_take : hist[max_bin];
+                uint r = static_cast<uint>(floorf(fminf(fmaxf(p.draw, 0.0f), 0.9999999f) * float(max(take, 1u))));
+                chosen_bin = max_bin;
+                rank_in_bin = (take > 0u) ? min(r, take - 1u) : 0u;
+            } else {
             float total_w = 0.0f;
             for (int blk = static_cast<int>(max_bin >> 8); blk >= static_cast<int>(k_bin >> 8); --blk) {
                 if (block_sum[blk] == 0u) continue;
@@ -2708,6 +2718,7 @@ TENSA_KERNEL gemma_hist_sample(
                     }
                     run_w += bw;
                 }
+            }
             }
         }
     }

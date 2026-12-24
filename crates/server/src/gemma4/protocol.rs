@@ -38,6 +38,7 @@ const MAX_CHAT_MESSAGES: usize = 1024;
 const MAX_CONTENT_PARTS: usize = 128;
 const MAX_STOP_SEQUENCES: usize = 64;
 const MAX_STOP_BYTES: usize = 4096;
+const MAX_COMPLETION_PROMPT_BYTES: usize = 2 * 1024 * 1024;
 const DEFAULT_CHAT_MAX_TOKENS: usize = 2048;
 const DEFAULT_COMPLETION_MAX_TOKENS: usize = 512;
 
@@ -91,7 +92,13 @@ fn validate_inline_image(raw: &str, image_count: &mut usize) -> Result<String, G
             "image payload must be non-empty and within 16 MiB base64 limit",
         ));
     }
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+    let is_http = trimmed
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || trimmed
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if is_http {
         return Err(Gemma4ApiError::bad_request(
             "remote HTTP(S) image URLs are not fetched by tensa-server; pass inline base64 \
              `data:image/...;base64,...` data instead",
@@ -246,7 +253,7 @@ fn resolve_openai_thinking(
 }
 
 async fn collect_stream_result(
-    mut rx: mpsc::UnboundedReceiver<Gemma4StreamEvent>,
+    mut rx: mpsc::Receiver<Gemma4StreamEvent>,
     mut shutdown_rx: watch::Receiver<bool>,
     _guard: Gemma4RequestGuard,
 ) -> Result<GenerationResult, Gemma4ApiError> {
@@ -534,6 +541,11 @@ fn convert_openai_messages(
                         .and_then(|id| call_id_to_name.get(id).map(String::as_str))
                 })
                 .unwrap_or("tool");
+            if !is_valid_tool_name(fn_name) {
+                return Err(Gemma4ApiError::bad_request(format!(
+                    "invalid tool response function name `{fn_name}`"
+                )));
+            }
             let mut tool_parts = Vec::new();
             append_native_tool_response(&mut tool_parts, fn_name, &plain_text_buf);
             out.push(ChatMessage {
@@ -673,7 +685,7 @@ pub async fn handle_chat_completions(
     let shutdown_rx = state.shutdown.subscribe();
 
     struct OpenAiChatStreamState {
-        rx: mpsc::UnboundedReceiver<Gemma4StreamEvent>,
+        rx: mpsc::Receiver<Gemma4StreamEvent>,
         shutdown_rx: watch::Receiver<bool>,
         _guard: Gemma4RequestGuard,
         pending: VecDeque<Event>,
@@ -888,8 +900,10 @@ pub async fn handle_completions(
             ));
         }
     };
-    if prompt_text.is_empty() {
-        return Err(Gemma4ApiError::bad_request("prompt must not be empty"));
+    if prompt_text.is_empty() || prompt_text.len() > MAX_COMPLETION_PROMPT_BYTES {
+        return Err(Gemma4ApiError::bad_request(format!(
+            "prompt must be 1..={MAX_COMPLETION_PROMPT_BYTES} bytes"
+        )));
     }
 
     let model_id = state.resolve_model_id(req.model.as_deref())?;
@@ -944,7 +958,7 @@ pub async fn handle_completions(
 
     let shutdown_rx = state.shutdown.subscribe();
     struct CompletionStreamState {
-        rx: mpsc::UnboundedReceiver<Gemma4StreamEvent>,
+        rx: mpsc::Receiver<Gemma4StreamEvent>,
         shutdown_rx: watch::Receiver<bool>,
         _guard: Gemma4RequestGuard,
         pending: VecDeque<Event>,
@@ -1262,6 +1276,11 @@ fn convert_responses_input(
                                     .and_then(|id| call_id_to_name.get(id).map(String::as_str))
                             })
                             .unwrap_or("tool");
+                        if !is_valid_tool_name(fn_name) {
+                            return Err(Gemma4ApiError::bad_request(format!(
+                                "invalid function_call_output name `{fn_name}`"
+                            )));
+                        }
                         let plain = match item.output {
                             Some(c) => convert_responses_content(c, &mut image_count)?.1,
                             None => String::new(),
@@ -1291,6 +1310,8 @@ fn build_responses_object(
     model_id: &str,
     created: u64,
     done: &GenerationResult,
+    msg_item_id: Option<&str>,
+    emitted_calls: &[(String, String)],
 ) -> Value {
     let mut output = Vec::new();
     if !done.thinking.is_empty() {
@@ -1305,8 +1326,9 @@ fn build_responses_object(
         }));
     }
     if !done.text.is_empty() || done.tool_calls.is_empty() {
+        let mid = msg_item_id.map_or_else(|| new_id("msg"), str::to_owned);
         output.push(json!({
-            "id": new_id("msg"),
+            "id": mid,
             "type": "message",
             "status": "completed",
             "role": "assistant",
@@ -1317,11 +1339,14 @@ fn build_responses_object(
             }],
         }));
     }
-    for tc in &done.tool_calls {
+    for (idx, tc) in done.tool_calls.iter().enumerate() {
         let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_owned());
-        let call_id = new_id("call");
+        let (fc_id, call_id) = emitted_calls
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| (new_id("fc"), new_id("call")));
         output.push(json!({
-            "id": new_id("fc"),
+            "id": fc_id,
             "type": "function_call",
             "status": "completed",
             "call_id": call_id,
@@ -1402,13 +1427,15 @@ pub async fn handle_responses(
             &model_id,
             created,
             &done,
+            None,
+            &[],
         ))
         .into_response());
     }
 
     let shutdown_rx = state.shutdown.subscribe();
     struct ResponsesStreamState {
-        rx: mpsc::UnboundedReceiver<Gemma4StreamEvent>,
+        rx: mpsc::Receiver<Gemma4StreamEvent>,
         shutdown_rx: watch::Receiver<bool>,
         _guard: Gemma4RequestGuard,
         pending: VecDeque<Event>,
@@ -1416,6 +1443,7 @@ pub async fn handle_responses(
         model_id: String,
         created: u64,
         msg_item_id: String,
+        emitted_calls: Vec<(String, String)>,
         sent_created: bool,
         done: bool,
     }
@@ -1429,6 +1457,7 @@ pub async fn handle_responses(
         model_id,
         created,
         msg_item_id: new_id("msg"),
+        emitted_calls: Vec::new(),
         sent_created: false,
         done: false,
     };
@@ -1497,13 +1526,16 @@ pub async fn handle_responses(
                 Some(Gemma4StreamEvent::Delta(StreamDelta::ToolCall { name, arguments })) => {
                     let args_str =
                         serde_json::to_string(&arguments).unwrap_or_else(|_| "{}".to_owned());
+                    let fc_id = new_id("fc");
+                    let call_id = new_id("call");
+                    st.emitted_calls.push((fc_id.clone(), call_id.clone()));
                     let payload = json!({
                         "type": "response.output_item.done",
                         "item": {
-                            "id": new_id("fc"),
+                            "id": fc_id,
                             "type": "function_call",
                             "status": "completed",
-                            "call_id": new_id("call"),
+                            "call_id": call_id,
                             "name": name,
                             "arguments": args_str,
                         }
@@ -1516,8 +1548,14 @@ pub async fn handle_responses(
                 }
                 Some(Gemma4StreamEvent::Progress(_)) => {}
                 Some(Gemma4StreamEvent::Finished(done)) => {
-                    let resp_obj =
-                        build_responses_object(&st.response_id, &st.model_id, st.created, &done);
+                    let resp_obj = build_responses_object(
+                        &st.response_id,
+                        &st.model_id,
+                        st.created,
+                        &done,
+                        Some(&st.msg_item_id),
+                        &st.emitted_calls,
+                    );
                     let completed = json!({
                         "type": "response.completed",
                         "response": resp_obj,
@@ -1769,11 +1807,18 @@ fn convert_anthropic_messages(
     if let Some(sys) = system {
         let sys_text = match sys {
             AnthropicSystem::Text(s) => s,
-            AnthropicSystem::Blocks(blocks) => blocks
-                .into_iter()
-                .map(|b| b.text)
-                .collect::<Vec<_>>()
-                .join("\n"),
+            AnthropicSystem::Blocks(blocks) => {
+                if blocks.len() > MAX_CONTENT_PARTS {
+                    return Err(Gemma4ApiError::bad_request(format!(
+                        "at most {MAX_CONTENT_PARTS} system blocks are accepted"
+                    )));
+                }
+                blocks
+                    .into_iter()
+                    .map(|b| b.text)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
         };
         if !sys_text.trim().is_empty() {
             out.push(ChatMessage {
@@ -1837,11 +1882,18 @@ fn convert_anthropic_messages(
                             let text = match content {
                                 None => String::new(),
                                 Some(AnthropicToolResultContent::Text(s)) => s,
-                                Some(AnthropicToolResultContent::Blocks(bs)) => bs
-                                    .into_iter()
-                                    .map(|b| b.text)
-                                    .collect::<Vec<_>>()
-                                    .join("\n"),
+                                Some(AnthropicToolResultContent::Blocks(bs)) => {
+                                    if bs.len() > MAX_CONTENT_PARTS {
+                                        return Err(Gemma4ApiError::bad_request(format!(
+                                            "at most {MAX_CONTENT_PARTS} tool_result blocks are \
+                                             accepted"
+                                        )));
+                                    }
+                                    bs.into_iter()
+                                        .map(|b| b.text)
+                                        .collect::<Vec<_>>()
+                                        .join("\n")
+                                }
                             };
                             append_native_tool_response(&mut parts, fn_name, &text);
                         }
@@ -1854,7 +1906,15 @@ fn convert_anthropic_messages(
                             let data = source.data.ok_or_else(|| {
                                 Gemma4ApiError::bad_request("image source missing `data`")
                             })?;
-                            let media = source.media_type.as_deref().unwrap_or("image/png");
+                            let media = source.media_type.as_deref().unwrap_or("image/png").trim();
+                            if !matches!(
+                                media,
+                                "image/png" | "image/jpeg" | "image/webp" | "image/gif"
+                            ) {
+                                return Err(Gemma4ApiError::bad_request(format!(
+                                    "unsupported Anthropic image media_type `{media}`"
+                                )));
+                            }
                             let uri = format!("data:{media};base64,{data}");
                             parts.push(ContentPart::Image(validate_inline_image(
                                 &uri,
@@ -1999,7 +2059,7 @@ pub async fn handle_anthropic_messages(
     }
 
     struct AnthropicStreamState {
-        rx: mpsc::UnboundedReceiver<Gemma4StreamEvent>,
+        rx: mpsc::Receiver<Gemma4StreamEvent>,
         shutdown_rx: watch::Receiver<bool>,
         _guard: Gemma4RequestGuard,
         pending: VecDeque<Event>,

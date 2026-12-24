@@ -102,7 +102,7 @@ impl Gemma4Executor for MockGemma4Executor {
     fn start_chat_stream(
         &self,
         input: Gemma4ChatInput,
-    ) -> BoxFuture<'_, Result<mpsc::UnboundedReceiver<Gemma4StreamEvent>, Gemma4ApiError>> {
+    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
         let emit_tool_call = self.emit_tool_call;
         let metrics = Arc::clone(&self.metrics);
         if let Ok(mut guard) = self.calls.lock() {
@@ -115,18 +115,22 @@ impl Gemma4Executor for MockGemma4Executor {
         }
 
         Box::pin(async move {
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(64);
             if input.enable_thinking {
-                let _ = tx.send(Gemma4StreamEvent::Delta(StreamDelta::Thinking(
-                    "checking step".to_owned(),
-                )));
+                let _ = tx
+                    .send(Gemma4StreamEvent::Delta(StreamDelta::Thinking(
+                        "checking step".to_owned(),
+                    )))
+                    .await;
             }
             let (text, tool_calls, finish_reason) = if emit_tool_call {
                 let args = json!({ "city": "Tokyo" });
-                let _ = tx.send(Gemma4StreamEvent::Delta(StreamDelta::ToolCall {
-                    name: "get_weather".to_owned(),
-                    arguments: args.clone(),
-                }));
+                let _ = tx
+                    .send(Gemma4StreamEvent::Delta(StreamDelta::ToolCall {
+                        name: "get_weather".to_owned(),
+                        arguments: args.clone(),
+                    }))
+                    .await;
                 (
                     String::new(),
                     vec![ToolCallRecord {
@@ -136,12 +140,16 @@ impl Gemma4Executor for MockGemma4Executor {
                     "tool_calls".to_owned(),
                 )
             } else {
-                let _ = tx.send(Gemma4StreamEvent::Delta(StreamDelta::Text(
-                    "Hello ".to_owned(),
-                )));
-                let _ = tx.send(Gemma4StreamEvent::Delta(StreamDelta::Text(
-                    "Gemma 4!".to_owned(),
-                )));
+                let _ = tx
+                    .send(Gemma4StreamEvent::Delta(StreamDelta::Text(
+                        "Hello ".to_owned(),
+                    )))
+                    .await;
+                let _ = tx
+                    .send(Gemma4StreamEvent::Delta(StreamDelta::Text(
+                        "Gemma 4!".to_owned(),
+                    )))
+                    .await;
                 ("Hello Gemma 4!".to_owned(), Vec::new(), "stop".to_owned())
             };
 
@@ -162,7 +170,7 @@ impl Gemma4Executor for MockGemma4Executor {
                 matched_stop: None,
             };
             metrics.record_generation(&res);
-            let _ = tx.send(Gemma4StreamEvent::Finished(res));
+            let _ = tx.send(Gemma4StreamEvent::Finished(res)).await;
             Ok(rx)
         })
     }
@@ -170,13 +178,15 @@ impl Gemma4Executor for MockGemma4Executor {
     fn start_completion_stream(
         &self,
         _input: Gemma4CompletionInput,
-    ) -> BoxFuture<'_, Result<mpsc::UnboundedReceiver<Gemma4StreamEvent>, Gemma4ApiError>> {
+    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
         let metrics = Arc::clone(&self.metrics);
         Box::pin(async move {
-            let (tx, rx) = mpsc::unbounded_channel();
-            let _ = tx.send(Gemma4StreamEvent::Delta(StreamDelta::Text(
-                "world".to_owned(),
-            )));
+            let (tx, rx) = mpsc::channel(64);
+            let _ = tx
+                .send(Gemma4StreamEvent::Delta(StreamDelta::Text(
+                    "world".to_owned(),
+                )))
+                .await;
             let res = GenerationResult {
                 text: "world".to_owned(),
                 thinking: String::new(),
@@ -190,7 +200,7 @@ impl Gemma4Executor for MockGemma4Executor {
                 matched_stop: None,
             };
             metrics.record_generation(&res);
-            let _ = tx.send(Gemma4StreamEvent::Finished(res));
+            let _ = tx.send(Gemma4StreamEvent::Finished(res)).await;
             Ok(rx)
         })
     }
@@ -325,7 +335,7 @@ async fn test_should_serve_tool_calls_across_openai_responses_and_anthropic() ->
         "get_weather"
     );
 
-    // OpenAI Responses API JSON + SSE
+    // OpenAI Responses API SSE — verify function_call IDs correlate between delta & completed!
     let (status, bytes) = send_json(
         &router,
         "/v1/responses",
@@ -342,6 +352,25 @@ async fn test_should_serve_tool_calls_across_openai_responses_and_anthropic() ->
     assert!(sse.contains("event: response.reasoning_summary_text.delta"));
     assert!(sse.contains("event: response.output_item.done"));
     assert!(sse.contains("event: response.completed"));
+    let mut emitted_call_id = None;
+    let mut completed_call_id = None;
+    for line in sse.lines() {
+        if let Some(raw) = line.strip_prefix("data: ")
+            && let Ok(val) = serde_json::from_str::<Value>(raw)
+        {
+            if val["type"] == "response.output_item.done" {
+                emitted_call_id = val["item"]["call_id"].as_str().map(str::to_owned);
+            } else if val["type"] == "response.completed" {
+                completed_call_id = val["response"]["output"]
+                    .as_array()
+                    .and_then(|arr| arr.iter().find(|it| it["type"] == "function_call"))
+                    .and_then(|it| it["call_id"].as_str())
+                    .map(str::to_owned);
+            }
+        }
+    }
+    assert!(emitted_call_id.is_some());
+    assert_eq!(emitted_call_id, completed_call_id);
 
     // Anthropic Messages JSON + SSE + count_tokens
     let (status, bytes) = send_json(
@@ -492,6 +521,41 @@ async fn test_should_enforce_input_validation_and_ssrf_guard() -> Result<()> {
     )
     .await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Invalid tool response function name -> 400
+    let (status, _) = send_json(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "tool", "name": "bad name{inject}", "content": "ok"}]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Disallowed Anthropic image media_type -> 400
+    let (status, _) = send_json(
+        &router,
+        "/v1/messages",
+        json!({
+            "model": "gemma4",
+            "max_tokens": 64,
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "text/html",
+                        "data": "AAAA"
+                    }
+                }]
+            }]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     Ok(())
 }
 
@@ -552,17 +616,14 @@ async fn test_should_coexist_with_qwen4_and_enforce_auth_and_metrics() -> Result
 
     let router = build_platform_router(state.with_chat(qwen_state).with_gemma_chat(gemma_state));
 
-    // Unauthenticated request -> 401 (Qwen4 API key protects unified chat endpoint!)
-    let (status, _) = send_json(
-        &router,
-        "/v1/chat/completions",
-        json!({
-            "model": "gemma4",
-            "messages": [{"role": "user", "content": "hi"}]
-        }),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Unauthenticated request with invalid JSON still returns 401 BEFORE JSON parsing!
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from("{not-valid-json"))?;
+    let resp = router.clone().oneshot(req).await?;
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
 
     // Authenticated request for Gemma 4 -> 200 routed to Gemma 4!
     let req = Request::builder()

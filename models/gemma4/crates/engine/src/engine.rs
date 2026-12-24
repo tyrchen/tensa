@@ -346,9 +346,20 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
             })
             .collect();
 
-        // O(N) chunked GEMM prefill of the uncached suffix directly into persistent `KvCache`.
+        // O(N) chunked GEMM prefill of the uncached suffix directly into persistent `KvCache`,
+        // polling cancellation between chunks.
         self.backbone
-            .prefill_tokens(&mut kv, suffix_ids, &suffix_images, suffix_cache_tokens)?;
+            .prefill_tokens_cancellable(
+                &mut kv,
+                suffix_ids,
+                &suffix_images,
+                suffix_cache_tokens,
+                Some(&cancel),
+            )
+            .map_err(|err| match err {
+                gemma4_backbone::Gemma4Error::Cancelled => Error::Cancelled,
+                other => Error::Backbone(other),
+            })?;
 
         let eos_ids = &self.config().eos_token_ids;
         let top_k = u32::try_from(options.top_k).unwrap_or(u32::MAX);

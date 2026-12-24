@@ -47,6 +47,9 @@ impl From<gemma4_backbone::Gemma4Error> for StrandsDeciderError {
             | gemma4_backbone::Gemma4Error::UnsupportedArchitecture(s) => Self::Config(s),
             gemma4_backbone::Gemma4Error::Weight { name, reason } => Self::Weight { name, reason },
             gemma4_backbone::Gemma4Error::InvalidRequest(s) => Self::InvalidRequest(s),
+            gemma4_backbone::Gemma4Error::Cancelled => {
+                Self::InvalidRequest("request cancelled".to_owned())
+            }
         }
     }
 }

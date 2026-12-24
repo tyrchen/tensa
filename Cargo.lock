@@ -1751,6 +1751,47 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "616e8f476a586f1b078d9eece21f7a071f27997e709e2b471f5697deea53bda9"
 
 [[package]]
+name = "gemma4-backbone"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "half",
+ "image",
+ "proptest",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror",
+ "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
+name = "gemma4-rs"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "gemma4-backbone",
+ "proptest",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "thiserror",
+ "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4598,10 +4639,9 @@ dependencies = [
 name = "strands-decider"
 version = "0.1.0"
 dependencies = [
- "base64 0.22.1",
  "blake3",
+ "gemma4-backbone",
  "half",
- "image",
  "safetensors",
  "serde",
  "serde_json",
@@ -4609,7 +4649,6 @@ dependencies = [
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
- "tensa-metal-build",
  "tensa-ops",
  "thiserror",
  "tokenizers 0.23.2",
@@ -5072,6 +5111,7 @@ dependencies = [
  "dirs",
  "flux-schnell-core",
  "futures-util",
+ "gemma4-rs",
  "index-tts-rs-core",
  "indicatif",
  "ltx-pipeline",
@@ -5231,6 +5271,7 @@ dependencies = [
  "flume",
  "flux-schnell-core",
  "futures-util",
+ "gemma4-rs",
  "governor",
  "half",
  "image",

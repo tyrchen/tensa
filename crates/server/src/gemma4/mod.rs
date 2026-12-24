@@ -44,6 +44,13 @@ use crate::ShutdownSignal;
 /// Default maximum HTTP request body size for Gemma 4 multimodal requests (64 MiB).
 pub const DEFAULT_GEMMA4_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Bounded event channel capacity between GPU generation worker and SSE responder.
+const STREAM_CHANNEL_CAP: usize = 64;
+
+/// Maximum number of requests allowed to wait behind the single-GPU semaphore before returning
+/// `429 Overloaded`.
+const MAX_QUEUED_REQUESTS: usize = 16;
+
 /// Boxed `Send` future returned by object-safe [`Gemma4Executor`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -499,17 +506,26 @@ pub trait Gemma4Executor: fmt::Debug + Send + Sync {
         enable_thinking: bool,
     ) -> BoxFuture<'_, Result<usize, Gemma4ApiError>>;
 
-    /// Starts streaming chat generation and returns an unbounded event channel receiver.
+    /// Starts streaming chat generation and returns a bounded event channel receiver.
     fn start_chat_stream(
         &self,
         input: Gemma4ChatInput,
-    ) -> BoxFuture<'_, Result<mpsc::UnboundedReceiver<Gemma4StreamEvent>, Gemma4ApiError>>;
+    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>>;
 
-    /// Starts streaming raw completion generation and returns an unbounded event channel receiver.
+    /// Starts streaming raw completion generation and returns a bounded event channel receiver.
     fn start_completion_stream(
         &self,
         input: Gemma4CompletionInput,
-    ) -> BoxFuture<'_, Result<mpsc::UnboundedReceiver<Gemma4StreamEvent>, Gemma4ApiError>>;
+    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>>;
+}
+
+/// RAII guard decrementing queued-request counter on drop (including early cancellation).
+struct QueueSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for QueueSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 /// Production [`Gemma4Executor`] backed by [`ModelManager`] on-demand loading and bounded GPU
@@ -519,6 +535,7 @@ pub struct OnDemandGemma4Executor {
     manager: ModelManager,
     default_model_id: String,
     concurrency: Arc<Semaphore>,
+    queued: Arc<AtomicUsize>,
     metrics: Arc<Gemma4Metrics>,
 }
 
@@ -534,8 +551,20 @@ impl OnDemandGemma4Executor {
             manager,
             default_model_id: default_model_id.into(),
             concurrency: Arc::new(Semaphore::new(1)),
+            queued: Arc::new(AtomicUsize::new(0)),
             metrics,
         }
+    }
+
+    fn try_enter_queue(&self) -> Result<QueueSlotGuard, Gemma4ApiError> {
+        let prev = self.queued.fetch_add(1, Ordering::AcqRel);
+        let guard = QueueSlotGuard(Arc::clone(&self.queued));
+        if prev >= MAX_QUEUED_REQUESTS {
+            return Err(Gemma4ApiError::overloaded(
+                "Gemma 4 inference queue is full; retry shortly",
+            ));
+        }
+        Ok(guard)
     }
 
     async fn acquire_model(
@@ -598,8 +627,9 @@ impl Gemma4Executor for OnDemandGemma4Executor {
         enable_thinking: bool,
     ) -> BoxFuture<'_, Result<usize, Gemma4ApiError>> {
         Box::pin(async move {
-            let (model, _lease) = self.acquire_model(&model_id, keep_alive).await?;
+            let (model, lease) = self.acquire_model(&model_id, keep_alive).await?;
             tokio::task::spawn_blocking(move || {
+                let _lease = lease;
                 let prepared = model
                     .prepare_chat(&messages, &tools, enable_thinking)
                     .map_err(map_gemma_err)?;
@@ -613,8 +643,9 @@ impl Gemma4Executor for OnDemandGemma4Executor {
     fn start_chat_stream(
         &self,
         input: Gemma4ChatInput,
-    ) -> BoxFuture<'_, Result<mpsc::UnboundedReceiver<Gemma4StreamEvent>, Gemma4ApiError>> {
+    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
         Box::pin(async move {
+            let _queue_slot = self.try_enter_queue()?;
             let permit = Arc::clone(&self.concurrency)
                 .acquire_owned()
                 .await
@@ -622,16 +653,19 @@ impl Gemma4Executor for OnDemandGemma4Executor {
             let (model, lease) = self
                 .acquire_model(&input.model_id, input.keep_alive)
                 .await?;
-            let prepared = tokio::task::spawn_blocking({
+            let (lease, prepared) = tokio::task::spawn_blocking({
                 let model = Arc::clone(&model);
                 let messages = input.messages;
                 let tools = input.tools;
                 let enable_thinking = input.enable_thinking;
-                move || model.prepare_chat(&messages, &tools, enable_thinking)
+                move || {
+                    let res = model.prepare_chat(&messages, &tools, enable_thinking);
+                    (lease, res)
+                }
             })
             .await
-            .map_err(|err| Gemma4ApiError::internal(format!("prompt prep task panicked: {err}")))?
-            .map_err(map_gemma_err)?;
+            .map_err(|err| Gemma4ApiError::internal(format!("prompt prep task panicked: {err}")))?;
+            let prepared = prepared.map_err(map_gemma_err)?;
 
             input
                 .options
@@ -639,7 +673,7 @@ impl Gemma4Executor for OnDemandGemma4Executor {
                 .map_err(map_gemma_err)?;
 
             let prepared = prepared.with_controls(Arc::clone(&input.cancel), input.seed);
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
             let metrics = Arc::clone(&self.metrics);
 
             tokio::task::spawn_blocking(move || {
@@ -651,28 +685,29 @@ impl Gemma4Executor for OnDemandGemma4Executor {
                     prepared,
                     &input.options,
                     move |delta| {
-                        let _ = tx_delta.send(Gemma4StreamEvent::Delta(delta));
-                        Ok(())
+                        tx_delta
+                            .blocking_send(Gemma4StreamEvent::Delta(delta))
+                            .map_err(|_| Gemma4Error::Cancelled)
                     },
                     move |progress| {
-                        let _ = tx_progress.send(Gemma4StreamEvent::Progress(progress));
+                        let _ = tx_progress.try_send(Gemma4StreamEvent::Progress(progress));
                     },
                 );
                 metrics.set_active_gpu_bytes(model.memory_bytes() as u64);
                 match res {
                     Ok(done) => {
                         metrics.record_generation(&done);
-                        let _ = tx.send(Gemma4StreamEvent::Finished(done));
+                        let _ = tx.blocking_send(Gemma4StreamEvent::Finished(done));
                     }
                     Err(Gemma4Error::Cancelled) => {
                         metrics.record_cancelled();
-                        let _ = tx.send(Gemma4StreamEvent::Error(map_gemma_err(
+                        let _ = tx.try_send(Gemma4StreamEvent::Error(map_gemma_err(
                             Gemma4Error::Cancelled,
                         )));
                     }
                     Err(err) => {
                         metrics.record_failure();
-                        let _ = tx.send(Gemma4StreamEvent::Error(map_gemma_err(err)));
+                        let _ = tx.blocking_send(Gemma4StreamEvent::Error(map_gemma_err(err)));
                     }
                 }
             });
@@ -684,8 +719,9 @@ impl Gemma4Executor for OnDemandGemma4Executor {
     fn start_completion_stream(
         &self,
         input: Gemma4CompletionInput,
-    ) -> BoxFuture<'_, Result<mpsc::UnboundedReceiver<Gemma4StreamEvent>, Gemma4ApiError>> {
+    ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
         Box::pin(async move {
+            let _queue_slot = self.try_enter_queue()?;
             let permit = Arc::clone(&self.concurrency)
                 .acquire_owned()
                 .await
@@ -693,14 +729,17 @@ impl Gemma4Executor for OnDemandGemma4Executor {
             let (model, lease) = self
                 .acquire_model(&input.model_id, input.keep_alive)
                 .await?;
-            let prepared = tokio::task::spawn_blocking({
+            let (lease, prepared) = tokio::task::spawn_blocking({
                 let model = Arc::clone(&model);
                 let prompt = input.prompt;
-                move || model.prepare_completion(&prompt)
+                move || {
+                    let res = model.prepare_completion(&prompt);
+                    (lease, res)
+                }
             })
             .await
-            .map_err(|err| Gemma4ApiError::internal(format!("prompt prep task panicked: {err}")))?
-            .map_err(map_gemma_err)?;
+            .map_err(|err| Gemma4ApiError::internal(format!("prompt prep task panicked: {err}")))?;
+            let prepared = prepared.map_err(map_gemma_err)?;
 
             input
                 .options
@@ -708,7 +747,7 @@ impl Gemma4Executor for OnDemandGemma4Executor {
                 .map_err(map_gemma_err)?;
 
             let prepared = prepared.with_controls(Arc::clone(&input.cancel), input.seed);
-            let (tx, rx) = mpsc::unbounded_channel();
+            let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
             let metrics = Arc::clone(&self.metrics);
 
             tokio::task::spawn_blocking(move || {
@@ -720,28 +759,29 @@ impl Gemma4Executor for OnDemandGemma4Executor {
                     prepared,
                     &input.options,
                     move |delta| {
-                        let _ = tx_delta.send(Gemma4StreamEvent::Delta(delta));
-                        Ok(())
+                        tx_delta
+                            .blocking_send(Gemma4StreamEvent::Delta(delta))
+                            .map_err(|_| Gemma4Error::Cancelled)
                     },
                     move |progress| {
-                        let _ = tx_progress.send(Gemma4StreamEvent::Progress(progress));
+                        let _ = tx_progress.try_send(Gemma4StreamEvent::Progress(progress));
                     },
                 );
                 metrics.set_active_gpu_bytes(model.memory_bytes() as u64);
                 match res {
                     Ok(done) => {
                         metrics.record_generation(&done);
-                        let _ = tx.send(Gemma4StreamEvent::Finished(done));
+                        let _ = tx.blocking_send(Gemma4StreamEvent::Finished(done));
                     }
                     Err(Gemma4Error::Cancelled) => {
                         metrics.record_cancelled();
-                        let _ = tx.send(Gemma4StreamEvent::Error(map_gemma_err(
+                        let _ = tx.try_send(Gemma4StreamEvent::Error(map_gemma_err(
                             Gemma4Error::Cancelled,
                         )));
                     }
                     Err(err) => {
                         metrics.record_failure();
-                        let _ = tx.send(Gemma4StreamEvent::Error(map_gemma_err(err)));
+                        let _ = tx.blocking_send(Gemma4StreamEvent::Error(map_gemma_err(err)));
                     }
                 }
             });
@@ -842,7 +882,7 @@ impl Gemma4RequestGuard {
 
 impl Drop for Gemma4RequestGuard {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.cancel.store(true, Ordering::Release);
         self.metrics.dec_in_flight();
     }
 }

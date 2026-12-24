@@ -38,4 +38,7 @@ pub enum Gemma4Error {
     /// Invalid inference request or input bounds violation.
     #[error("invalid Gemma 4 request: {0}")]
     InvalidRequest(String),
+    /// Inference request cancelled between prefill chunks.
+    #[error("Gemma 4 request cancelled")]
+    Cancelled,
 }

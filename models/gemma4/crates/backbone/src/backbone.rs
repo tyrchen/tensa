@@ -13,7 +13,10 @@
 
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use half::bf16;
@@ -463,6 +466,29 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         images: &[PreparedImage],
         cache_tokens: &[CacheToken],
     ) -> Result<()> {
+        self.prefill_tokens_cancellable(kv, token_ids, images, cache_tokens, None)
+    }
+
+    /// Runs $O(N)$ chunked causal prefill while polling an optional cancellation flag between
+    /// chunks.
+    ///
+    /// Commits each completed chunk's metadata to `kv` immediately after GPU completion, and
+    /// clears `kv` if a mid-chunk error occurs so partially overwritten ring slots can never
+    /// poison future turns.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error::Cancelled`] if `cancel` is triggered before a chunk starts, or
+    /// propagates validation / GPU errors.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    pub fn prefill_tokens_cancellable(
+        &self,
+        kv: &mut KvCache<B>,
+        token_ids: &[u32],
+        images: &[PreparedImage],
+        cache_tokens: &[CacheToken],
+        cancel: Option<&AtomicBool>,
+    ) -> Result<()> {
         if token_ids.is_empty() {
             return Err(Gemma4Error::InvalidRequest(
                 "prefill token_ids must not be empty".to_owned(),
@@ -550,6 +576,9 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         let mut offset = 0_usize;
 
         while offset < total {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(Gemma4Error::Cancelled);
+            }
             let chunk_len = PREFILL_CHUNK_SIZE.min(total - offset);
             let is_last_chunk = offset + chunk_len == total;
             let chunk_start_pos = base_pos + offset;
@@ -572,63 +601,71 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 ..
             } = &mut *sc;
 
-            let mut batch = dev.begin_batch()?;
-            self.kernels.embed_weight_scaled(
-                &mut batch,
-                ids_buf.view(),
-                &self.weights.embed_tokens,
-                ts.hidden.view(),
-                chunk_len as u32,
-                d as u32,
-                tc.vocab_size as u32,
-                (d as f32).sqrt(),
-            )?;
-            batch.barrier()?;
-
-            // Scatter any overlapping vision soft tokens into `ts.hidden`.
-            let mut scattered_any = false;
-            for (span_start, num_soft, emb_buf) in &encoded_images {
-                let span_end = span_start.saturating_add(*num_soft);
-                let ov_start = offset.max(*span_start);
-                let ov_end = (offset + chunk_len).min(span_end);
-                if ov_start < ov_end {
-                    let count = ov_end - ov_start;
-                    let src_row = ov_start - *span_start;
-                    let dst_row = ov_start - offset;
-                    let src_off = src_row.saturating_mul(d).saturating_mul(2);
-                    let src_bytes = count.saturating_mul(d).saturating_mul(2);
-                    self.kernels.scatter_rows(
-                        &mut batch,
-                        emb_buf.slice(src_off, src_bytes.max(64))?,
-                        ts.hidden.view(),
-                        count as u32,
-                        d as u32,
-                        dst_row as u32,
-                    )?;
-                    scattered_any = true;
-                }
-            }
-            if scattered_any {
+            let chunk_res: Result<()> = (|| {
+                let mut batch = dev.begin_batch()?;
+                self.kernels.embed_weight_scaled(
+                    &mut batch,
+                    ids_buf.view(),
+                    &self.weights.embed_tokens,
+                    ts.hidden.view(),
+                    chunk_len as u32,
+                    d as u32,
+                    tc.vocab_size as u32,
+                    (d as f32).sqrt(),
+                )?;
                 batch.barrier()?;
+
+                // Scatter any overlapping vision soft tokens into `ts.hidden`.
+                let mut scattered_any = false;
+                for (span_start, num_soft, emb_buf) in &encoded_images {
+                    let span_end = span_start.saturating_add(*num_soft);
+                    let ov_start = offset.max(*span_start);
+                    let ov_end = (offset + chunk_len).min(span_end);
+                    if ov_start < ov_end {
+                        let count = ov_end - ov_start;
+                        let src_row = ov_start - *span_start;
+                        let dst_row = ov_start - offset;
+                        let src_off = src_row.saturating_mul(d).saturating_mul(2);
+                        let src_bytes = count.saturating_mul(d).saturating_mul(2);
+                        self.kernels.scatter_rows(
+                            &mut batch,
+                            emb_buf.slice(src_off, src_bytes.max(64))?,
+                            ts.hidden.view(),
+                            count as u32,
+                            d as u32,
+                            dst_row as u32,
+                        )?;
+                        scattered_any = true;
+                    }
+                }
+                if scattered_any {
+                    batch.barrier()?;
+                }
+
+                self.encode_ple_and_layers(
+                    &mut batch,
+                    rope,
+                    ts,
+                    readout,
+                    kv,
+                    Some(ids_buf.view()),
+                    chunk_len,
+                    chunk_start_pos,
+                    is_last_chunk,
+                )?;
+
+                batch.commit_and_wait()?;
+                Ok(())
+            })();
+
+            if let Err(err) = chunk_res {
+                kv.clear();
+                return Err(err);
             }
-
-            self.encode_ple_and_layers(
-                &mut batch,
-                rope,
-                ts,
-                readout,
-                kv,
-                Some(ids_buf.view()),
-                chunk_len,
-                chunk_start_pos,
-                is_last_chunk,
-            )?;
-
-            batch.commit_and_wait()?;
+            kv.commit_tokens(&cache_tokens[offset..offset + chunk_len]);
             offset += chunk_len;
         }
 
-        kv.commit_tokens(cache_tokens);
         Ok(())
     }
 
@@ -691,36 +728,44 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 ..
             } = &mut *sc;
 
-            let mut batch = dev.begin_batch()?;
-            let src_off = offset.saturating_mul(d).saturating_mul(2);
-            let src_bytes = chunk_len.saturating_mul(d).saturating_mul(2);
-            self.kernels.scatter_rows(
-                &mut batch,
-                embeds_bf16.subslice(src_off, src_bytes.max(64))?,
-                ts.hidden.view(),
-                chunk_len as u32,
-                d as u32,
-                0,
-            )?;
-            batch.barrier()?;
+            let chunk_res: Result<()> = (|| {
+                let mut batch = dev.begin_batch()?;
+                let src_off = offset.saturating_mul(d).saturating_mul(2);
+                let src_bytes = chunk_len.saturating_mul(d).saturating_mul(2);
+                self.kernels.scatter_rows(
+                    &mut batch,
+                    embeds_bf16.subslice(src_off, src_bytes.max(64))?,
+                    ts.hidden.view(),
+                    chunk_len as u32,
+                    d as u32,
+                    0,
+                )?;
+                batch.barrier()?;
 
-            self.encode_ple_and_layers(
-                &mut batch,
-                rope,
-                ts,
-                readout,
-                kv,
-                Some(pad_buf.slice(0, (chunk_len * 4).max(4))?),
-                chunk_len,
-                chunk_start_pos,
-                is_last_chunk,
-            )?;
+                self.encode_ple_and_layers(
+                    &mut batch,
+                    rope,
+                    ts,
+                    readout,
+                    kv,
+                    Some(pad_buf.slice(0, (chunk_len * 4).max(4))?),
+                    chunk_len,
+                    chunk_start_pos,
+                    is_last_chunk,
+                )?;
 
-            batch.commit_and_wait()?;
+                batch.commit_and_wait()?;
+                Ok(())
+            })();
+
+            if let Err(err) = chunk_res {
+                kv.clear();
+                return Err(err);
+            }
+            kv.commit_tokens(&cache_tokens[offset..offset + chunk_len]);
             offset += chunk_len;
         }
 
-        kv.commit_tokens(cache_tokens);
         Ok(())
     }
 
@@ -921,13 +966,14 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
 
         // 2. Non-KV-shared layers (`0..first_shared`) on all `chunk_len` tokens, writing directly
         //    into `kv.k[l]` / `kv.v[l]` (zero-copy ring buffer for sliding layers).
+        let sliding_ring_cap = kv.ring_capacity() as u32;
         for (l, layer) in self.weights.layers.iter().enumerate().take(first_shared) {
             let (cos_v, sin_v, sw, ring_cap) = match layer.attn_type {
                 LayerAttentionType::SlidingAttention => (
                     rope.sl_cos.view(),
                     rope.sl_sin.view(),
                     sliding_window,
-                    sliding_window,
+                    sliding_ring_cap,
                 ),
                 LayerAttentionType::FullAttention => (rope.fl_cos.view(), rope.fl_sin.view(), 0, 0),
             };
@@ -1014,7 +1060,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                         rope.sl_sin.view(),
                         src,
                         sliding_window,
-                        sliding_window,
+                        sliding_ring_cap,
                     )
                 }
                 LayerAttentionType::FullAttention => {
