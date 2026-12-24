@@ -18,6 +18,7 @@ use tokenizers::Tokenizer;
 use crate::{
     config::CausalLmConfig,
     error::{LmTrainError, Result},
+    template::ChatTemplate,
 };
 
 /// Frozen base linear weight storage precision (`BF16`, `Q8`, or `Q4` QLoRA).
@@ -258,6 +259,9 @@ pub struct CausalLmModel<B: Backend> {
     pub config: CausalLmConfig,
     /// Loaded HuggingFace tokenizer (`tokenizer.json`).
     pub tokenizer: Tokenizer,
+    /// Native Jinja chat template loaded from `chat_template.jinja` or `tokenizer_config.json`
+    /// (falls back to ChatML when absent).
+    pub chat_template: ChatTemplate,
     /// Token embedding table `[vocab_size, hidden_size]` in BF16.
     pub embed_tokens: B::Buffer,
     /// Decoder layers `0..num_hidden_layers`.
@@ -298,6 +302,12 @@ impl<B: Backend> CausalLmModel<B> {
     #[must_use]
     pub const fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
+    }
+
+    /// Native chat template associated with this checkpoint.
+    #[must_use]
+    pub const fn chat_template(&self) -> &ChatTemplate {
+        &self.chat_template
     }
 
     /// Total GPU weight memory in bytes.
@@ -413,6 +423,225 @@ impl ShardedSafeTensors {
         })?;
         decode_bf16_bytes(&st, name, expected_shape)
     }
+
+    /// Returns `true` when `prefix` is stored in pre-quantized MLX affine format
+    /// (`{prefix}.weight` + `{prefix}.scales` + `{prefix}.biases`).
+    fn is_mlx_quantized(&self, prefix: &str) -> bool {
+        self.contains(&format!("{prefix}.weight"))
+            && self.contains(&format!("{prefix}.scales"))
+            && self.contains(&format!("{prefix}.biases"))
+    }
+
+    fn load_raw_tensor(&self, name: &str) -> Result<(StDtype, Vec<usize>, Vec<u8>)> {
+        let Some(&sid) = self.weight_map.get(name) else {
+            return Err(LmTrainError::Weight {
+                name: name.to_owned(),
+                reason: "tensor missing from checkpoint".to_owned(),
+            });
+        };
+        let bytes = self
+            .shard_bytes
+            .get(sid)
+            .ok_or_else(|| LmTrainError::Weight {
+                name: name.to_owned(),
+                reason: format!("invalid shard index {sid}"),
+            })?;
+        let st = SafeTensors::deserialize(bytes).map_err(|e| LmTrainError::Weight {
+            name: name.to_owned(),
+            reason: e.to_string(),
+        })?;
+        let t = st.tensor(name).map_err(|e| LmTrainError::Weight {
+            name: name.to_owned(),
+            reason: e.to_string(),
+        })?;
+        Ok((t.dtype(), t.shape().to_vec(), t.data().to_vec()))
+    }
+
+    /// Directly uploads a pre-quantized MLX affine 4-bit or 8-bit linear projection onto the GPU
+    /// with zero dequantization or re-quantization overhead.
+    fn load_mlx_quant_linear<B: Backend>(
+        &self,
+        dev: &B,
+        prefix: &str,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<LinearWeight<B>> {
+        let w_name = format!("{prefix}.weight");
+        let s_name = format!("{prefix}.scales");
+        let b_name = format!("{prefix}.biases");
+
+        let (w_dtype, w_shape, w_bytes) = self.load_raw_tensor(&w_name)?;
+        if w_dtype != StDtype::U32 || w_shape.len() != 2 || w_shape[0] != out_dim {
+            return Err(LmTrainError::Weight {
+                name: w_name,
+                reason: format!(
+                    "expected U32 [{out_dim}, packed] MLX weight, got {w_dtype:?} {w_shape:?}"
+                ),
+            });
+        }
+        let packed_cols = w_shape[1];
+        let total_bits = packed_cols * 32;
+        if packed_cols == 0 || !total_bits.is_multiple_of(in_dim) {
+            return Err(LmTrainError::Weight {
+                name: w_name,
+                reason: format!(
+                    "packed columns {packed_cols} do not divide logical in_dim {in_dim}"
+                ),
+            });
+        }
+        let bits = u32::try_from(total_bits / in_dim).unwrap_or(0);
+        if !matches!(bits, 4 | 8) {
+            return Err(LmTrainError::Weight {
+                name: w_name,
+                reason: format!("unsupported MLX quantization bit-width {bits}; expected 4 or 8"),
+            });
+        }
+
+        let (s_dtype, s_shape, _) = self.load_raw_tensor(&s_name)?;
+        if s_shape.len() != 2 || s_shape[0] != out_dim || s_shape[1] == 0 {
+            return Err(LmTrainError::Weight {
+                name: s_name,
+                reason: format!(
+                    "expected [{out_dim}, n_groups] MLX scales, got {s_dtype:?} {s_shape:?}"
+                ),
+            });
+        }
+        let n_groups = s_shape[1];
+        if !in_dim.is_multiple_of(n_groups) {
+            return Err(LmTrainError::Weight {
+                name: s_name,
+                reason: format!("n_groups {n_groups} does not divide in_dim {in_dim}"),
+            });
+        }
+        let group_size = u32::try_from(in_dim / n_groups).unwrap_or(0);
+        if !matches!(group_size, 32 | 64 | 128) {
+            return Err(LmTrainError::Weight {
+                name: s_name,
+                reason: format!("unsupported MLX group_size {group_size}; expected 32, 64, or 128"),
+            });
+        }
+
+        let scales_bf16 = self.load_bf16_bytes(&s_name, &[out_dim, n_groups])?;
+        let biases_bf16 = self.load_bf16_bytes(&b_name, &[out_dim, n_groups])?;
+
+        let w_u32: Vec<u32> = w_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_le_bytes(b))
+            .collect();
+        let w_q = dev.device_buffer_from_slice(&w_u32)?;
+        let scales = upload_bf16_bytes(dev, &scales_bf16)?;
+        let biases = upload_bf16_bytes(dev, &biases_bf16)?;
+
+        Ok(LinearWeight::Quant(QuantWeight {
+            w_q,
+            scales,
+            biases,
+            out_dim: u32::try_from(out_dim).unwrap_or(u32::MAX),
+            in_dim: u32::try_from(in_dim).unwrap_or(u32::MAX),
+            bits,
+            group_size,
+        }))
+    }
+
+    /// Loads either a dense BF16/F16/F32 matrix or dequantizes a pre-quantized MLX 4-bit/8-bit
+    /// embedding / LM-head matrix into BF16 bytes `[out_dim, in_dim]`.
+    fn load_bf16_or_dequant_mlx(
+        &self,
+        prefix: &str,
+        out_dim: usize,
+        in_dim: usize,
+    ) -> Result<Vec<u8>> {
+        if !self.is_mlx_quantized(prefix) {
+            return self.load_bf16_bytes(&format!("{prefix}.weight"), &[out_dim, in_dim]);
+        }
+        let w_name = format!("{prefix}.weight");
+        let s_name = format!("{prefix}.scales");
+        let b_name = format!("{prefix}.biases");
+        let (w_dtype, w_shape, w_bytes) = self.load_raw_tensor(&w_name)?;
+        if w_dtype != StDtype::U32 || w_shape.len() != 2 || w_shape[0] != out_dim {
+            return Err(LmTrainError::Weight {
+                name: w_name,
+                reason: format!("invalid MLX quantized table shape {w_dtype:?} {w_shape:?}"),
+            });
+        }
+        let packed_cols = w_shape[1];
+        let bits = (packed_cols * 32) / in_dim.max(1);
+        if !matches!(bits, 4 | 8) || packed_cols * 32 != in_dim * bits {
+            return Err(LmTrainError::Weight {
+                name: w_name,
+                reason: format!("unsupported MLX table bits={bits}"),
+            });
+        }
+        let (_, s_shape, _) = self.load_raw_tensor(&s_name)?;
+        if s_shape.len() != 2 || s_shape[0] != out_dim || s_shape[1] == 0 {
+            return Err(LmTrainError::Weight {
+                name: s_name,
+                reason: format!("invalid MLX scales shape {s_shape:?}"),
+            });
+        }
+        let n_groups = s_shape[1];
+        let group_size = in_dim / n_groups;
+        let scales_bytes = self.load_bf16_bytes(&s_name, &[out_dim, n_groups])?;
+        let biases_bytes = self.load_bf16_bytes(&b_name, &[out_dim, n_groups])?;
+
+        let scales: Vec<f32> = scales_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16::from_le_bytes(b).to_f32())
+            .collect();
+        let biases: Vec<f32> = biases_bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16::from_le_bytes(b).to_f32())
+            .collect();
+        let words: Vec<u32> = w_bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&b| u32::from_le_bytes(b))
+            .collect();
+
+        let vals_per_word = 32 / bits;
+        let mask = (1_u32 << bits) - 1;
+        let mut out = Vec::with_capacity(out_dim * in_dim * 2);
+        #[allow(clippy::cast_precision_loss)]
+        for r in 0..out_dim {
+            let row_words = &words[r * packed_cols..(r + 1) * packed_cols];
+            let row_scales = &scales[r * n_groups..(r + 1) * n_groups];
+            let row_biases = &biases[r * n_groups..(r + 1) * n_groups];
+            for c in 0..in_dim {
+                let w = row_words[c / vals_per_word];
+                let shift = (c % vals_per_word) * bits;
+                let q = ((w >> shift) & mask) as f32;
+                let g = c / group_size;
+                let v = q * row_scales[g] + row_biases[g];
+                out.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+            }
+        }
+        Ok(out)
+    }
+
+    /// Loads one transformer linear projection: directly uploads pre-quantized MLX 4-bit/8-bit
+    /// triples when present, otherwise loads BF16/F16/F32 and applies `quant_mode`.
+    fn load_linear<B: Backend>(
+        &self,
+        dev: &B,
+        prefix: &str,
+        out_dim: usize,
+        in_dim: usize,
+        quant_mode: BaseQuantMode,
+    ) -> Result<LinearWeight<B>> {
+        if self.is_mlx_quantized(prefix) {
+            self.load_mlx_quant_linear(dev, prefix, out_dim, in_dim)
+        } else {
+            let bytes = self.load_bf16_bytes(&format!("{prefix}.weight"), &[out_dim, in_dim])?;
+            upload_linear(dev, &bytes, out_dim, in_dim, quant_mode)
+        }
+    }
 }
 
 pub(crate) fn decode_bf16_bytes(
@@ -507,6 +736,7 @@ impl<B: TrainBackend> CausalLmModel<B> {
         let tok_path = model_dir.join("tokenizer.json");
         let tokenizer =
             Tokenizer::from_file(&tok_path).map_err(|e| LmTrainError::Tokenizer(e.to_string()))?;
+        let chat_template = ChatTemplate::load_from_dir(model_dir);
         let ops = dev.load_train_ops()?;
         let is_cuda = dev.caps().kind == DeviceKind::Cuda;
         let dummy_bias = dev.device_buffer_from_slice(&[bf16::ZERO; 4])?;
@@ -519,13 +749,13 @@ impl<B: TrainBackend> CausalLmModel<B> {
         let inter = config.intermediate_size;
         let vocab = config.vocab_size;
 
-        let embed_bytes = st.load_bf16_bytes("model.embed_tokens.weight", &[vocab, d])?;
+        let embed_bytes = st.load_bf16_or_dequant_mlx("model.embed_tokens", vocab, d)?;
         let embed_tokens = upload_bf16_bytes(dev.as_ref(), &embed_bytes)?;
         let norm_bytes = st.load_bf16_bytes("model.norm.weight", &[d])?;
         let final_norm = upload_bf16_bytes(dev.as_ref(), &norm_bytes)?;
 
         let lm_head = if !config.tie_word_embeddings && st.contains("lm_head.weight") {
-            let lh_bytes = st.load_bf16_bytes("lm_head.weight", &[vocab, d])?;
+            let lh_bytes = st.load_bf16_or_dequant_mlx("lm_head", vocab, d)?;
             Some(upload_bf16_bytes(dev.as_ref(), &lh_bytes)?)
         } else {
             None
@@ -538,30 +768,30 @@ impl<B: TrainBackend> CausalLmModel<B> {
                 dev.as_ref(),
                 &st.load_bf16_bytes(&format!("{p}.input_layernorm.weight"), &[d])?,
             )?;
-            let q_proj = upload_linear(
+            let q_proj = st.load_linear(
                 dev.as_ref(),
-                &st.load_bf16_bytes(&format!("{p}.self_attn.q_proj.weight"), &[q_dim, d])?,
+                &format!("{p}.self_attn.q_proj"),
                 q_dim,
                 d,
                 quant_mode,
             )?;
-            let k_proj = upload_linear(
+            let k_proj = st.load_linear(
                 dev.as_ref(),
-                &st.load_bf16_bytes(&format!("{p}.self_attn.k_proj.weight"), &[kv_dim, d])?,
+                &format!("{p}.self_attn.k_proj"),
                 kv_dim,
                 d,
                 quant_mode,
             )?;
-            let v_proj = upload_linear(
+            let v_proj = st.load_linear(
                 dev.as_ref(),
-                &st.load_bf16_bytes(&format!("{p}.self_attn.v_proj.weight"), &[kv_dim, d])?,
+                &format!("{p}.self_attn.v_proj"),
                 kv_dim,
                 d,
                 quant_mode,
             )?;
-            let o_proj = upload_linear(
+            let o_proj = st.load_linear(
                 dev.as_ref(),
-                &st.load_bf16_bytes(&format!("{p}.self_attn.o_proj.weight"), &[d, q_dim])?,
+                &format!("{p}.self_attn.o_proj"),
                 d,
                 q_dim,
                 quant_mode,
@@ -618,23 +848,23 @@ impl<B: TrainBackend> CausalLmModel<B> {
                 dev.as_ref(),
                 &st.load_bf16_bytes(&format!("{p}.post_attention_layernorm.weight"), &[d])?,
             )?;
-            let gate_proj = upload_linear(
+            let gate_proj = st.load_linear(
                 dev.as_ref(),
-                &st.load_bf16_bytes(&format!("{p}.mlp.gate_proj.weight"), &[inter, d])?,
+                &format!("{p}.mlp.gate_proj"),
                 inter,
                 d,
                 quant_mode,
             )?;
-            let up_proj = upload_linear(
+            let up_proj = st.load_linear(
                 dev.as_ref(),
-                &st.load_bf16_bytes(&format!("{p}.mlp.up_proj.weight"), &[inter, d])?,
+                &format!("{p}.mlp.up_proj"),
                 inter,
                 d,
                 quant_mode,
             )?;
-            let down_proj = upload_linear(
+            let down_proj = st.load_linear(
                 dev.as_ref(),
-                &st.load_bf16_bytes(&format!("{p}.mlp.down_proj.weight"), &[d, inter])?,
+                &format!("{p}.mlp.down_proj"),
                 d,
                 inter,
                 quant_mode,
@@ -665,6 +895,7 @@ impl<B: TrainBackend> CausalLmModel<B> {
             dummy_bias,
             config,
             tokenizer,
+            chat_template,
             embed_tokens,
             layers,
             final_norm,

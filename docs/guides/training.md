@@ -44,12 +44,12 @@ tensa train sft \
 ### 2. Local Causal LM SFT, Atomic Resume, DPO & Generative GRPO
 
 ```bash
-# Supervised Fine-Tuning (Q4 QLoRA + 8-bit AdamW + LoRA+ + Packed Varlen + Atomic Checkpoints)
+# Supervised Fine-Tuning (Q4 QLoRA + 8-bit AdamW + LoRA+ + Token-Budget Packing + Native Chat Template)
 tensa train sft \
   --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft \
   --checkpoint-dir ./ckpt_sft --save-every 20 \
   --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit \
-  --epochs 3 --batch 4 --micro-batch 4 --lr 3e-4
+  --epochs 3 --batch 4 --micro-batch 4 --pack-tokens 2048 --lr 3e-4
 
 # Resume from atomic BLAKE3-verified checkpoint (restores FP32 masters + 8-bit AdamW + RNG + cursor)
 tensa train sft \

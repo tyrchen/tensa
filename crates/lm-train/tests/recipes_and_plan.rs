@@ -164,6 +164,7 @@ fn build_tiny_qwen3(backend: &Arc<TestBackend>, seed: u64) -> Arc<CausalLmModel<
         dummy_bias,
         config: cfg,
         tokenizer,
+        chat_template: tensa_lm_train::ChatTemplate::fallback_chatml(),
         embed_tokens: embed,
         layers,
         final_norm,
@@ -529,4 +530,198 @@ fn test_should_match_inference_engine_hot_lora_and_cartridge_on_gpu() {
     assert_eq!(cancelled.completion_ids.len(), 2);
     assert!(engine.remove_cartridge("docs"));
     assert!(engine.remove_adapter("sft"));
+}
+
+#[test]
+fn test_should_load_prequantized_mlx_4bit_checkpoint_and_train_lora_on_gpu() {
+    use safetensors::{Dtype as StDtype, tensor::TensorView};
+    use tensa_core::{DeviceBuffer, QuantWeight};
+    use tensa_lm_train::BaseQuantMode;
+
+    let backend = open_backend();
+    let tmp = tempfile::tempdir().unwrap();
+    let bf16_dir = tmp.path().join("bf16");
+    let mlx_dir = tmp.path().join("mlx4");
+    std::fs::create_dir_all(&bf16_dir).unwrap();
+    std::fs::create_dir_all(&mlx_dir).unwrap();
+
+    let vocab_size = 48_usize;
+    let d = 64_usize;
+    let inter = 128_usize;
+    let n_heads = 4_usize;
+    let kv_heads = 2_usize;
+    let hd = 16_usize;
+    let q_dim = n_heads * hd;
+    let kv_dim = kv_heads * hd;
+    let group_size = 32_u32;
+
+    let cfg = serde_json::json!({
+        "model_type": "qwen3",
+        "hidden_size": d,
+        "intermediate_size": inter,
+        "num_hidden_layers": 1,
+        "num_attention_heads": n_heads,
+        "num_key_value_heads": kv_heads,
+        "head_dim": hd,
+        "vocab_size": vocab_size,
+        "rms_norm_eps": 1e-6,
+        "rope_theta": 10000.0,
+        "tie_word_embeddings": false,
+        "eos_token_id": 2
+    });
+    let tok_json = serde_json::json!({
+        "version": "1.0",
+        "model": {
+            "type": "WordLevel",
+            "vocab": (0..vocab_size).map(|i| (format!("t{i}"), serde_json::json!(i))).collect::<serde_json::Map<_, _>>(),
+            "unk_token": "t0"
+        },
+        "pre_tokenizer": { "type": "WhitespaceSplit" }
+    });
+    for dir in [&bf16_dir, &mlx_dir] {
+        std::fs::write(dir.join("config.json"), cfg.to_string()).unwrap();
+        std::fs::write(dir.join("tokenizer.json"), tok_json.to_string()).unwrap();
+    }
+
+    let mut rng = SplitMix64::new(314);
+    let mut bf16_tensors: BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    let mut mlx_tensors: BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+
+    for (name, len) in [
+        ("model.norm.weight", d),
+        ("model.layers.0.input_layernorm.weight", d),
+        ("model.layers.0.post_attention_layernorm.weight", d),
+        ("model.layers.0.self_attn.q_norm.weight", hd),
+        ("model.layers.0.self_attn.k_norm.weight", hd),
+    ] {
+        let mut bytes = Vec::with_capacity(len * 2);
+        for _ in 0..len {
+            bytes.extend_from_slice(&bf16::from_f32(1.0).to_le_bytes());
+        }
+        bf16_tensors.insert(name.to_owned(), (StDtype::BF16, vec![len], bytes.clone()));
+        mlx_tensors.insert(name.to_owned(), (StDtype::BF16, vec![len], bytes));
+    }
+
+    let mut add_matrix = |prefix: &str, out_dim: usize, in_dim: usize, quantize_in_mlx: bool| {
+        let mut bytes = Vec::with_capacity(out_dim * in_dim * 2);
+        for _ in 0..(out_dim * in_dim) {
+            let v = ((rng.next_f64() * 2.0 - 1.0) * 0.15) as f32;
+            bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+        }
+        bf16_tensors.insert(
+            format!("{prefix}.weight"),
+            (StDtype::BF16, vec![out_dim, in_dim], bytes.clone()),
+        );
+        if quantize_in_mlx {
+            let qw = QuantWeight::from_bf16_bytes(
+                backend.as_ref(),
+                &bytes,
+                out_dim,
+                in_dim,
+                4,
+                group_size,
+            )
+            .unwrap();
+            let packed_cols = (in_dim * 4) / 32;
+            let n_groups = in_dim / (group_size as usize);
+            mlx_tensors.insert(
+                format!("{prefix}.weight"),
+                (
+                    StDtype::U32,
+                    vec![out_dim, packed_cols],
+                    qw.w_q.to_vec::<u8>().unwrap(),
+                ),
+            );
+            mlx_tensors.insert(
+                format!("{prefix}.scales"),
+                (
+                    StDtype::BF16,
+                    vec![out_dim, n_groups],
+                    qw.scales.to_vec::<u8>().unwrap(),
+                ),
+            );
+            mlx_tensors.insert(
+                format!("{prefix}.biases"),
+                (
+                    StDtype::BF16,
+                    vec![out_dim, n_groups],
+                    qw.biases.to_vec::<u8>().unwrap(),
+                ),
+            );
+        } else {
+            mlx_tensors.insert(
+                format!("{prefix}.weight"),
+                (StDtype::BF16, vec![out_dim, in_dim], bytes),
+            );
+        }
+    };
+
+    // Quantize embed_tokens + all 7 linear layers in MLX 4-bit!
+    add_matrix("model.embed_tokens", vocab_size, d, true);
+    add_matrix("lm_head", vocab_size, d, false);
+    add_matrix("model.layers.0.self_attn.q_proj", q_dim, d, true);
+    add_matrix("model.layers.0.self_attn.k_proj", kv_dim, d, true);
+    add_matrix("model.layers.0.self_attn.v_proj", kv_dim, d, true);
+    add_matrix("model.layers.0.self_attn.o_proj", d, q_dim, true);
+    add_matrix("model.layers.0.mlp.gate_proj", inter, d, true);
+    add_matrix("model.layers.0.mlp.up_proj", inter, d, true);
+    add_matrix("model.layers.0.mlp.down_proj", d, inter, true);
+
+    let save_st = |path: &std::path::Path,
+                   map: &BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)>| {
+        let mut views = BTreeMap::new();
+        for (k, (dt, sh, b)) in map {
+            views.insert(k.clone(), TensorView::new(*dt, sh.clone(), b).unwrap());
+        }
+        std::fs::write(path, safetensors::serialize(&views, None).unwrap()).unwrap();
+    };
+    save_st(&bf16_dir.join("model.safetensors"), &bf16_tensors);
+    save_st(&mlx_dir.join("model.safetensors"), &mlx_tensors);
+
+    // Load pre-quantized MLX 4-bit directly (even if caller passes Bf16) and verify Q4 weights!
+    let mlx_model = Arc::new(
+        CausalLmModel::load_with_quant(Arc::clone(&backend), &mlx_dir, BaseQuantMode::Bf16)
+            .unwrap(),
+    );
+    let bf16_as_q4 = Arc::new(
+        CausalLmModel::load_with_quant(
+            Arc::clone(&backend),
+            &bf16_dir,
+            BaseQuantMode::Q4 { group_size },
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        mlx_model.linear_memory_bytes(),
+        bf16_as_q4.linear_memory_bytes()
+    );
+
+    let ex = CausalExample {
+        input_ids: vec![1, 5, 9, 13, 17],
+        targets: vec![CCE_IGNORE_INDEX, 9, 13, 17, CCE_IGNORE_INDEX],
+    };
+    let mut t_mlx =
+        CausalLoraTrainer::new(Arc::clone(&mlx_model), CausalLoraConfig::default()).unwrap();
+    let mut t_q4 =
+        CausalLoraTrainer::new(Arc::clone(&bf16_as_q4), CausalLoraConfig::default()).unwrap();
+    let f_mlx = t_mlx.forward_logprobs(&ex, false).unwrap();
+    let f_q4 = t_q4.forward_logprobs(&ex, false).unwrap();
+    // Small difference comes only from quantized embed_tokens; NLL should be close and finite.
+    assert!(f_mlx.mean_nll.is_finite());
+    assert!(
+        (f_mlx.mean_nll - f_q4.mean_nll).abs() < 0.08,
+        "mlx4 nll {:.4} vs online q4 nll {:.4}",
+        f_mlx.mean_nll,
+        f_q4.mean_nll
+    );
+
+    // Train 3 LoRA steps directly on the pre-quantized MLX 4-bit base and confirm loss drops
+    let mut last_nll = f_mlx.mean_nll;
+    for _ in 0..4 {
+        t_mlx.zero_grad().unwrap();
+        let st = t_mlx.forward_backward_sft(&ex, 1.0 / 3.0).unwrap();
+        last_nll = st.mean_nll;
+        let _ = t_mlx.optim_step(2e-2).unwrap();
+    }
+    assert!(last_nll < f_mlx.mean_nll);
 }

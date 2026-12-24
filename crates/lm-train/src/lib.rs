@@ -23,14 +23,17 @@ pub mod merge;
 pub mod model;
 pub mod plan;
 pub mod recipes;
+pub mod reward;
 pub mod rl;
 pub mod sampler;
+pub mod template;
 
 pub use checkpoint::{TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir};
 pub use config::{CausalLmConfig, CausalLmFamily};
 pub use data::{
     CausalExample, ChatMessage, DpoExample, GrpoPromptExample, load_dpo_jsonl, load_grpo_jsonl,
-    load_sft_jsonl, tokenize_chat_messages,
+    load_sft_jsonl, load_sft_jsonl_with_template, pack_examples_by_token_budget,
+    tokenize_chat_messages,
 };
 pub use error::{LmTrainError, Result};
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
@@ -49,6 +52,7 @@ pub use recipes::{
     ModelRouterConfig, RouterEvalMetrics, RouterExample, RouterPrediction, RouterSpec,
     TopKTeacherTarget, extract_truncated_hidden, load_router_jsonl,
 };
+pub use reward::ExternalRewardVerifier;
 pub use rl::{
     AdvantageMode, DpoBatchStats, DpoPairGrad, GenerativeGrpoConfig, GenerativeGrpoStats,
     GenerativeGrpoTrainer, GrpoSeqGrad, compute_advantages, compute_dpo_token_coeffs,
@@ -57,3 +61,4 @@ pub use rl::{
 pub use sampler::{
     CausalSampler, GeneratedRollout, SampledToken, SamplingParams, sample_from_logits_f64,
 };
+pub use template::ChatTemplate;

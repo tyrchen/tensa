@@ -25,11 +25,12 @@ use tensa_core::Backend;
 use tensa_lm_train::{
     AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CartridgeConfig,
     CartridgeTrainer, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel, CausalLoraConfig,
-    CausalLoraTrainer, ChatMessage, GenerativeGrpoConfig, GenerativeGrpoTrainer,
-    LoraTarget as LmLoraTarget, ModelRouter, ModelRouterConfig, RouterSpec, SamplingParams,
-    SplitMix64, TrainPlanMode, TrainPlanRequest, count_jsonl_examples, dpo_step_batch,
-    estimate_training_plan, extract_truncated_hidden, load_dpo_jsonl, load_grpo_jsonl,
-    load_router_jsonl, load_sft_jsonl, merge_peft_to_safetensors, run_with_oom_backoff,
+    CausalLoraTrainer, ChatMessage, ExternalRewardVerifier, GenerativeGrpoConfig,
+    GenerativeGrpoTrainer, LoraTarget as LmLoraTarget, ModelRouter, ModelRouterConfig, RouterSpec,
+    SamplingParams, SplitMix64, TrainPlanMode, TrainPlanRequest, count_jsonl_examples,
+    dpo_step_batch, estimate_training_plan, extract_truncated_hidden, load_dpo_jsonl,
+    load_grpo_jsonl, load_router_jsonl, load_sft_jsonl_with_template, merge_peft_to_safetensors,
+    pack_examples_by_token_budget, run_with_oom_backoff,
 };
 
 use crate::train_ops::{TrainRunGuard, TrainRunStore, probe_local_vram_budget_bytes};
@@ -143,6 +144,13 @@ pub struct TrainLoraArgs {
     /// Optional cap on number of training examples (useful for smoke runs).
     #[arg(long)]
     pub max_examples: Option<usize>,
+    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
+    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
+    #[arg(long)]
+    pub reward_cmd: Option<String>,
+    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
+    #[arg(long, default_value_t = 5000)]
+    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -181,6 +189,13 @@ pub struct TrainHeadArgs {
     /// Optional cap on number of examples.
     #[arg(long)]
     pub max_examples: Option<usize>,
+    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
+    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
+    #[arg(long)]
+    pub reward_cmd: Option<String>,
+    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
+    #[arg(long, default_value_t = 5000)]
+    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -264,6 +279,13 @@ pub struct TrainRlArgs {
     /// Optional cap on number of training examples.
     #[arg(long)]
     pub max_examples: Option<usize>,
+    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
+    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
+    #[arg(long)]
+    pub reward_cmd: Option<String>,
+    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
+    #[arg(long, default_value_t = 5000)]
+    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -328,6 +350,10 @@ pub struct TrainSftArgs {
     /// off on GPU OOM).
     #[arg(long, default_value_t = 4)]
     pub micro_batch: usize,
+    /// Optional token budget per packed varlen micro-batch (e.g., `2048` or `4096`). When `> 0`,
+    /// uses Best-Fit Decreasing bin packing to bound peak activation VRAM for long sequences.
+    #[arg(long, default_value_t = 0)]
+    pub pack_tokens: usize,
     /// Maximum sequence length in tokens.
     #[arg(long, default_value_t = 512)]
     pub max_seq_len: usize,
@@ -340,6 +366,13 @@ pub struct TrainSftArgs {
     /// Optional cap on number of training examples.
     #[arg(long)]
     pub max_examples: Option<usize>,
+    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
+    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
+    #[arg(long)]
+    pub reward_cmd: Option<String>,
+    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
+    #[arg(long, default_value_t = 5000)]
+    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -408,6 +441,13 @@ pub struct TrainDpoArgs {
     /// Optional cap on number of pairs.
     #[arg(long)]
     pub max_examples: Option<usize>,
+    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
+    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
+    #[arg(long)]
+    pub reward_cmd: Option<String>,
+    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
+    #[arg(long, default_value_t = 5000)]
+    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -497,6 +537,13 @@ pub struct TrainGrpoArgs {
     /// Optional cap on number of prompts.
     #[arg(long)]
     pub max_examples: Option<usize>,
+    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
+    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
+    #[arg(long)]
+    pub reward_cmd: Option<String>,
+    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
+    #[arg(long, default_value_t = 5000)]
+    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -550,6 +597,13 @@ pub struct TrainRouterArgs {
     /// AdamW learning rate.
     #[arg(long, default_value_t = 5.0e-3)]
     pub lr: f32,
+    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
+    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
+    #[arg(long)]
+    pub reward_cmd: Option<String>,
+    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
+    #[arg(long, default_value_t = 5000)]
+    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -595,6 +649,13 @@ pub struct TrainCartridgeArgs {
     /// Peak AdamW learning rate.
     #[arg(long, default_value_t = 2.0e-2)]
     pub lr: f32,
+    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
+    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
+    #[arg(long)]
+    pub reward_cmd: Option<String>,
+    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
+    #[arg(long, default_value_t = 5000)]
+    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -1824,7 +1885,13 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         t_load.elapsed().as_secs_f64(),
     )?;
 
-    let mut train_ex = load_sft_jsonl(&args.data, model.tokenizer(), eos, args.max_seq_len)?;
+    let mut train_ex = load_sft_jsonl_with_template(
+        &args.data,
+        model.tokenizer(),
+        model.chat_template(),
+        eos,
+        args.max_seq_len,
+    )?;
     if let Some(cap) = args.max_examples
         && cap > 0
         && cap < train_ex.len()
@@ -1832,7 +1899,13 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         train_ex.truncate(cap);
     }
     let eval_ex = match &args.eval_data {
-        Some(p) => Some(load_sft_jsonl(p, model.tokenizer(), eos, args.max_seq_len)?),
+        Some(p) => Some(load_sft_jsonl_with_template(
+            p,
+            model.tokenizer(),
+            model.chat_template(),
+            eos,
+            args.max_seq_len,
+        )?),
         None => None,
     };
 
@@ -1937,12 +2010,27 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
                     let mut nll_acc = 0.0_f64;
                     let mut sup_acc = 0_usize;
                     let mut tok_acc = 0_usize;
-                    for chunk in batch_examples.chunks(mb) {
-                        let stats = trainer.forward_backward_sft_batch(chunk, inv_sup)?;
-                        for (ex, st) in chunk.iter().zip(stats) {
-                            nll_acc += st.mean_nll * (st.supervised_tokens as f64);
-                            sup_acc += st.supervised_tokens;
-                            tok_acc += ex.seq_len();
+                    if args.pack_tokens > 0 {
+                        let packs =
+                            pack_examples_by_token_budget(slice, &train_ex, args.pack_tokens, mb);
+                        for pack in packs {
+                            let pack_refs: Vec<&tensa_lm_train::CausalExample> =
+                                pack.iter().filter_map(|&idx| train_ex.get(idx)).collect();
+                            let stats = trainer.forward_backward_sft_batch(&pack_refs, inv_sup)?;
+                            for (ex, st) in pack_refs.iter().zip(stats) {
+                                nll_acc += st.mean_nll * (st.supervised_tokens as f64);
+                                sup_acc += st.supervised_tokens;
+                                tok_acc += ex.seq_len();
+                            }
+                        }
+                    } else {
+                        for chunk in batch_examples.chunks(mb) {
+                            let stats = trainer.forward_backward_sft_batch(chunk, inv_sup)?;
+                            for (ex, st) in chunk.iter().zip(stats) {
+                                nll_acc += st.mean_nll * (st.supervised_tokens as f64);
+                                sup_acc += st.supervised_tokens;
+                                tok_acc += ex.seq_len();
+                            }
                         }
                     }
                     let opt = trainer.optim_step(lr)?;
@@ -2288,6 +2376,10 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         },
     )?;
 
+    let external_verifier = match args.reward_cmd {
+        Some(ref cmd) => Some(ExternalRewardVerifier::parse(cmd, args.reward_timeout_ms)?),
+        None => None,
+    };
     let total_steps = prompts.len().div_ceil(args.batch) * args.epochs;
     let warmup_steps = (total_steps / 10).max(1);
     let mut order: Vec<usize> = (0..prompts.len()).collect();
@@ -2302,6 +2394,11 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
                 .filter_map(|&i| prompts.get(i))
                 .map(|p| p.prompt_ids.as_slice())
                 .collect();
+            let prompt_texts: Vec<&str> = chunk
+                .iter()
+                .filter_map(|&i| prompts.get(i))
+                .map(|p| p.prompt.as_str())
+                .collect();
             let answers: Vec<&str> = chunk
                 .iter()
                 .filter_map(|&i| prompts.get(i))
@@ -2310,13 +2407,26 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
             let step_idx = usize::try_from(grpo.trainer().step()).unwrap_or(usize::MAX);
             let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
             let tok_ref = Arc::clone(&model);
+            let verifier_ref = external_verifier.as_ref();
             let st = grpo.step_batch(&prompt_slices, lr, |pi, comp_ids| {
                 let decoded = tok_ref
                     .tokenizer()
                     .decode(comp_ids, true)
                     .unwrap_or_default();
                 let ans = answers.get(pi).copied().unwrap_or("");
-                score_grpo_completion(&decoded, ans)
+                if let Some(v) = verifier_ref {
+                    let p_txt = prompt_texts.get(pi).copied().unwrap_or("");
+                    #[allow(clippy::cast_possible_truncation)]
+                    match v.score(p_txt, &decoded, ans) {
+                        Ok(r) => r as f32,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "external reward verifier failed; using 0.0");
+                            0.0
+                        }
+                    }
+                } else {
+                    score_grpo_completion(&decoded, ans)
+                }
             })?;
             writeln!(
                 out,
@@ -2610,7 +2720,13 @@ fn run_train_cartridge(args: TrainCartridgeArgs) -> Result<()> {
         quant_mode,
     )?);
     let eos = model.config().eos_token_ids.first().copied();
-    let examples = load_sft_jsonl(&args.data, model.tokenizer(), eos, args.max_seq_len)?;
+    let examples = load_sft_jsonl_with_template(
+        &args.data,
+        model.tokenizer(),
+        model.chat_template(),
+        eos,
+        args.max_seq_len,
+    )?;
 
     let mut trainer = CartridgeTrainer::new(
         Arc::clone(&model),

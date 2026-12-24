@@ -17,6 +17,8 @@ cuda = ["tensa-ops/cuda", "dep:tensa-cuda"]
 [dependencies]
 blake3.workspace = true
 half.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true

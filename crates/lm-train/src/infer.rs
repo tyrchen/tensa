@@ -18,7 +18,7 @@ use tensa_ops::SdpaFwdParams;
 
 use crate::{
     config::CausalLmConfig,
-    data::{ChatMessage, tokenize_chat_messages},
+    data::ChatMessage,
     error::{LmTrainError, Result},
     lora::{RopeCache, SplitMix64},
     model::{CausalLmModel, decode_bf16_bytes},
@@ -520,40 +520,16 @@ impl<B: Backend> CausalLmInferenceEngine<B> {
         self.cartridges.remove(name).is_some()
     }
 
-    /// Encodes a ChatML-formatted chat conversation into prompt token IDs ready for generation
-    /// (ending with the open `<|im_start|>assistant\n` header).
+    /// Encodes a chat conversation into prompt token IDs using the checkpoint's native Jinja
+    /// `chat_template` (or ChatML fallback when no template is shipped).
     ///
     /// # Errors
     ///
-    /// Returns [`LmTrainError`] on empty message lists or tokenizer failure.
+    /// Returns [`LmTrainError`] on empty message lists, template errors, or tokenizer failure.
     pub fn encode_chat_prompt(&self, messages: &[ChatMessage]) -> Result<Vec<u32>> {
-        if messages.is_empty() {
-            return Err(LmTrainError::InvalidInput(
-                "messages must not be empty".to_owned(),
-            ));
-        }
-        // Build prompt using a sentinel empty assistant turn so we share the exact tokenization
-        // format used during SFT/DPO/GRPO training.
-        let mut with_prompt = messages.to_vec();
-        with_prompt.push(ChatMessage {
-            role: "assistant".to_owned(),
-            content: String::new(),
-        });
-        let ex = tokenize_chat_messages(self.model.tokenizer(), &with_prompt, usize::MAX)?;
-        // Strip the synthetic `<|im_end|>\n` suffix added for the empty sentinel turn.
-        let end_enc = self
-            .model
-            .tokenizer()
-            .encode("<|im_end|>\n", false)
-            .map_err(|e| LmTrainError::Tokenizer(e.to_string()))?;
-        let end_len = end_enc.get_ids().len();
-        let prompt_len = ex.input_ids.len().saturating_sub(end_len);
-        if prompt_len == 0 {
-            return Err(LmTrainError::InvalidInput(
-                "encoded prompt is empty".to_owned(),
-            ));
-        }
-        Ok(ex.input_ids[..prompt_len].to_vec())
+        self.model
+            .chat_template()
+            .encode_generation_prompt(self.model.tokenizer(), messages)
     }
 
     /// Generates a completion autoregressively with optional named PEFT LoRA adapter and optional

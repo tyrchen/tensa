@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokenizers::Tokenizer;
 
-use crate::error::{LmTrainError, Result};
+use crate::{
+    error::{LmTrainError, Result},
+    template::ChatTemplate,
+};
 
 const MAX_DATASET_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -242,11 +245,16 @@ pub fn tokenize_chat_messages(
 /// Loads SFT JSONL (`{"messages": [...]}` or `{"prompt": "...", "completion": "..."}`).
 ///
 /// # Errors
+/// Loads SFT JSONL using an explicit [`ChatTemplate`] (`tokenizer_config.json` /
+/// `chat_template.jinja`) for multi-turn `messages` rows with exact assistant-only loss masking.
+///
+/// # Errors
 ///
 /// Returns [`LmTrainError`] on malformed JSONL or empty dataset.
-pub fn load_sft_jsonl(
+pub fn load_sft_jsonl_with_template(
     path: &Path,
     tokenizer: &Tokenizer,
+    template: &ChatTemplate,
     eos_token_id: Option<u32>,
     max_seq_len: usize,
 ) -> Result<Vec<CausalExample>> {
@@ -261,7 +269,11 @@ pub fn load_sft_jsonl(
             .map_err(|e| LmTrainError::InvalidInput(format!("SFT JSONL line {}: {e}", idx + 1)))?;
         let ex = match row {
             RawSftRow::Messages { messages } => {
-                tokenize_chat_messages(tokenizer, &messages, max_seq_len)?
+                if template.is_fallback() {
+                    tokenize_chat_messages(tokenizer, &messages, max_seq_len)?
+                } else {
+                    template.tokenize_messages_with_mask(tokenizer, &messages, max_seq_len)?
+                }
             }
             RawSftRow::PromptCompletion { prompt, completion } => {
                 let p_ids = encode_text(tokenizer, &prompt, true)?;
@@ -285,6 +297,76 @@ pub fn load_sft_jsonl(
         )));
     }
     Ok(out)
+}
+
+/// Loads SFT JSONL using the default ChatML template (`{"messages": [...]}` or
+/// `{"prompt": "...", "completion": "..."}`).
+///
+/// # Errors
+///
+/// Returns [`LmTrainError`] on malformed JSONL or empty dataset.
+pub fn load_sft_jsonl(
+    path: &Path,
+    tokenizer: &Tokenizer,
+    eos_token_id: Option<u32>,
+    max_seq_len: usize,
+) -> Result<Vec<CausalExample>> {
+    load_sft_jsonl_with_template(
+        path,
+        tokenizer,
+        &ChatTemplate::fallback_chatml(),
+        eos_token_id,
+        max_seq_len,
+    )
+}
+
+/// Packs variable-length example indices into token-budgeted varlen micro-batches using Best-Fit
+/// Decreasing bin packing so every micro-batch stays strictly within `token_budget` (bounding peak
+/// activation VRAM for 4k–16k sequences) while maximizing GPU utilization.
+///
+/// Any single sequence longer than `token_budget` is placed in its own 1-example bin rather than
+/// dropped.
+#[must_use]
+pub fn pack_examples_by_token_budget(
+    indices: &[usize],
+    examples: &[CausalExample],
+    token_budget: usize,
+    max_seqs_per_pack: usize,
+) -> Vec<Vec<usize>> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let budget = token_budget.max(1);
+    let cap = max_seqs_per_pack.max(1);
+
+    // Sort descending by sequence length (Best-Fit Decreasing).
+    let mut sorted: Vec<(usize, usize)> = indices
+        .iter()
+        .filter_map(|&idx| examples.get(idx).map(|ex| (idx, ex.seq_len())))
+        .collect();
+    sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
+
+    let mut bins: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (idx, len) in sorted {
+        // Choose the bin with the smallest remaining slack that still fits `len`.
+        let mut best_bin: Option<(usize, usize)> = None;
+        for (bi, (used, items)) in bins.iter().enumerate() {
+            if items.len() < cap && used.saturating_add(len) <= budget {
+                let slack = budget - (used + len);
+                if best_bin.is_none_or(|(_, best_slack)| slack < best_slack) {
+                    best_bin = Some((bi, slack));
+                }
+            }
+        }
+        if let Some((bi, _)) = best_bin {
+            bins[bi].0 += len;
+            bins[bi].1.push(idx);
+        } else {
+            bins.push((len, vec![idx]));
+        }
+    }
+
+    bins.into_iter().map(|(_, items)| items).collect()
 }
 
 /// Loads DPO preference JSONL (`{"prompt": "...", "chosen": "...", "rejected": "..."}`).
@@ -397,5 +479,25 @@ mod tests {
             ]
         );
         assert_eq!(ex.supervised_tokens(), 3);
+    }
+
+    #[test]
+    fn test_should_pack_variable_length_examples_within_token_budget() {
+        let mk = |len: usize| CausalExample {
+            input_ids: vec![1; len],
+            targets: vec![1; len],
+        };
+        let examples = vec![mk(90), mk(60), mk(40), mk(35), mk(120)];
+        let packs = pack_examples_by_token_budget(&[0, 1, 2, 3, 4], &examples, 100, 4);
+        let mut flat: Vec<usize> = packs.iter().flatten().copied().collect();
+        flat.sort_unstable();
+        assert_eq!(flat, vec![0, 1, 2, 3, 4]);
+        assert_eq!(packs.len(), 4);
+        for p in &packs {
+            let total: usize = p.iter().map(|&i| examples[i].seq_len()).sum();
+            if p.len() > 1 {
+                assert!(total <= 100, "packed bin exceeded budget: {total}");
+            }
+        }
     }
 }
