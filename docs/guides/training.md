@@ -33,6 +33,20 @@
 
 ## CLI Workflows
 
+### 0. Fastest Start: From an Idea or CSV to a Fine-Tuned Model (Zero Config)
+
+```bash
+# Optional: turn a plain-language idea into a clean training JSONL (offline GPU or OpenAI-compatible API)
+tensa data synth \
+  --idea "Classify customer tickets into strict JSON {category, priority}" \
+  --count 50 --out tickets.jsonl
+
+# Two-flag auto training: detects dataset kind (SFT/DPO/GRPO/ASR/Docs), downloads the base model,
+# chooses single-GPU defaults, splits 90/10 held-out validation, saves best checkpoint, and prints
+# Before vs After comparison outputs
+tensa train auto --data tickets.jsonl --out ./my_adapter
+```
+
 ### 1. Plan VRAM, Steps & Target Hardware (Zero GPU Allocation)
 
 ```bash
@@ -64,11 +78,11 @@ tensa train dpo \
   --model deepseek-r1-1.5b --data prefs.jsonl --out ./peft_dpo \
   --quant q4 --rank 16 --optim-8bit --beta 0.1 --epochs 1 --batch 2
 
-# Single-Process Zero-Copy Generative GRPO / RLOO / Dr. GRPO (with optional external verifier)
+# Single-Process Zero-Copy Generative GRPO / RLOO / Dr. GRPO (zero-code built-in or external verifier)
 tensa train grpo \
   --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo \
   --algo rloo --group-size 4 --max-new-tokens 64 --kl-coef 0.04 \
-  --reward-cmd "python3 verify_math.py" --reward-timeout-ms 5000 \
+  --reward json-keys:category,priority \
   --quant q4 --rank 16 --optim-8bit --epochs 1 --batch 2
 
 # Cohere Transcribe 2.0 ASR Domain-Term LoRA (~544 KiB artifact, KL-anchored)

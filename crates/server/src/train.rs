@@ -22,7 +22,10 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     path::{Component, Path as FsPath, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -42,8 +45,10 @@ use futures_util::stream;
 use serde::{Deserialize, Serialize};
 use tensa_core::Backend;
 use tensa_lm_train::{
-    BaseQuantMode, CausalExample, CausalLmModel, CausalLoraConfig, CausalLoraTrainer,
-    CausalSampler, LoraAdapterSnapshot, LoraTarget, SamplingParams, SplitMix64,
+    BaseQuantMode, CausalExample, CausalLmConfig, CausalLmModel, CausalLoraConfig,
+    CausalLoraTrainer, CausalSampler, LoraAdapterSnapshot, LoraTarget, SamplingParams,
+    SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent, derive_auto_sft_config,
+    load_sft_dataset, run_sft_job,
 };
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
@@ -63,6 +68,7 @@ const MAX_SAMPLES_PER_PROMPT: usize = 32;
 const MAX_TOTAL_SAMPLES: usize = 128;
 const MAX_NEW_TOKENS_CAP: usize = 2048;
 const MAX_TEXT_BYTES: usize = 256 * 1024;
+const MAX_INLINE_DATA_BYTES: usize = 8 * 1024 * 1024;
 const MAX_STOP_TOKENS: usize = 32;
 const ACTOR_QUEUE_CAPACITY: usize = 64;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -90,13 +96,14 @@ impl Default for TrainManagerConfig {
     }
 }
 
-/// Concurrent manager owning active per-session GPU training actors.
+/// Concurrent manager owning active per-session GPU training actors and end-to-end training jobs.
 #[derive(Debug, Clone)]
 pub struct TrainSessionManager {
     config: Arc<TrainManagerConfig>,
     sessions: Arc<DashMap<String, SessionHandle>>,
+    jobs: Arc<DashMap<String, JobHandle>>,
     /// Atomic capacity semaphore acquired *before* loading weights onto GPU, preventing concurrent
-    /// `POST /v1/train/sessions` races from oversubscribing unified/GPU VRAM.
+    /// `POST /v1/train/sessions` or `POST /v1/train/jobs` races from oversubscribing GPU VRAM.
     session_slots: Arc<Semaphore>,
 }
 
@@ -114,6 +121,7 @@ impl TrainSessionManager {
         Self {
             config: Arc::new(config),
             sessions: Arc::new(DashMap::new()),
+            jobs: Arc::new(DashMap::new()),
             session_slots: Arc::new(Semaphore::new(cap)),
         }
     }
@@ -124,8 +132,11 @@ impl TrainSessionManager {
         self.sessions.len()
     }
 
-    /// Closes all active training sessions cleanly, releasing GPU memory.
+    /// Closes all active training sessions and cancels any running jobs cleanly.
     pub async fn shutdown_all(&self) {
+        for entry in self.jobs.iter() {
+            entry.value().cancel.store(true, Ordering::Release);
+        }
         let keys: Vec<String> = self.sessions.iter().map(|e| e.key().clone()).collect();
         for id in keys {
             if let Some((_, handle)) = self.sessions.remove(&id) {
@@ -133,6 +144,90 @@ impl TrainSessionManager {
             }
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct JobHandle {
+    state: Arc<RwLock<TrainJobInfo>>,
+    cancel: Arc<AtomicBool>,
+    events: broadcast::Sender<TrainJobEvent>,
+}
+
+/// Live and terminal state of an end-to-end single-GPU training job (`POST /v1/train/jobs`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrainJobInfo {
+    /// Unique job identifier.
+    pub job_id: String,
+    /// Lifecycle status (`"running"`, `"completed"`, `"cancelled"`, `"failed"`).
+    pub status: String,
+    /// Base model path.
+    pub model: String,
+    /// Output adapter directory.
+    pub out_dir: String,
+    /// Auto-selected or requested quantization mode.
+    pub quant: String,
+    /// Active LoRA rank `r`.
+    pub rank: usize,
+    /// Planned epochs.
+    pub epochs: usize,
+    /// Current 1-based epoch.
+    pub current_epoch: usize,
+    /// Completed optimizer steps.
+    pub step: u64,
+    /// Planned total optimizer steps.
+    pub total_steps: usize,
+    /// Fractional progress (`0.0..=1.0`).
+    pub progress: f64,
+    /// Latest training NLL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub train_nll: Option<f64>,
+    /// Latest held-out validation NLL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub val_nll: Option<f64>,
+    /// Best held-out validation NLL seen so far.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_val_nll: Option<f64>,
+    /// Auto-config rationale summary.
+    pub rationale: String,
+    /// Unix epoch seconds when the job started.
+    pub created_at_unix_s: u64,
+    /// Final report (including Before vs After comparisons) once completed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub report: Option<SftJobReport>,
+    /// Error message when `status == "failed"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request body for `POST /v1/train/jobs` (one-click end-to-end SFT with Auto-Config).
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StartTrainJobRequest {
+    /// Local Causal LM checkpoint directory.
+    pub model: String,
+    /// Output directory for exported PEFT adapter and `eval_report.json`.
+    pub out_dir: String,
+    /// Local path to a dataset file (`.jsonl`, `.csv`, `.tsv`, `.md`, `.txt`) or docs directory.
+    pub data_path: Option<String>,
+    /// Inline dataset content uploaded directly from Studio (up to 8 MiB).
+    pub inline_data: Option<String>,
+    /// Format hint for `inline_data` (`"jsonl"`, `"csv"`, `"tsv"`, `"md"`, defaults to `"jsonl"`).
+    pub inline_format: Option<String>,
+    /// Optional quantization override (`"bf16"`, `"q8"`, `"q4"`; auto-selected when omitted).
+    pub quant: Option<String>,
+    /// Optional LoRA rank override (`1..=1024`; auto-selected when omitted).
+    pub rank: Option<usize>,
+    /// Optional epochs override (`1..=100`; auto-selected when omitted).
+    pub epochs: Option<usize>,
+    /// Optional peak learning rate override (`auto` when omitted).
+    pub lr: Option<f32>,
+    /// Optional max sequence length override (`16..=8192`; defaults to `512`).
+    pub max_seq_len: Option<usize>,
+    /// Number of held-out prompts to compare Before vs After (`0..=8`; defaults to `3`).
+    pub compare_samples: Option<usize>,
+    /// Deterministic PRNG seed.
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -1803,6 +1898,12 @@ impl<B: Backend> SessionActorState<B> {
 pub fn build_train_v1_router(state: TensaServerState) -> Router {
     Router::new()
         .route("/train/runs", get(list_train_runs))
+        .route("/train/jobs", post(start_train_job).get(list_train_jobs))
+        .route(
+            "/train/jobs/{id}",
+            get(get_train_job).delete(delete_train_job),
+        )
+        .route("/train/jobs/{id}/events", get(train_job_events))
         .route("/train/sessions", post(create_session).get(list_sessions))
         .route(
             "/train/sessions/{id}",
@@ -1836,6 +1937,409 @@ fn lookup_session(state: &TensaServerState, id: &str) -> Result<SessionHandle, T
         .get(id)
         .map(|e| e.value().clone())
         .ok_or_else(|| TrainApiError::not_found(format!("training session `{id}` not found")))
+}
+
+/// `POST /v1/train/jobs` — launches a background single-GPU SFT job with Auto-Config,
+/// automatic held-out validation, early stopping, and Before vs After comparison reporting.
+#[allow(clippy::disallowed_methods, clippy::too_many_lines)]
+async fn start_train_job(
+    State(state): State<TensaServerState>,
+    Json(req): Json<StartTrainJobRequest>,
+) -> Response {
+    let permit = match Arc::clone(&state.train.session_slots).try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return TrainApiError::capacity(format!(
+                "maximum concurrent GPU training slots ({}) reached; wait for an active job or \
+                 close a training session first",
+                state.train.config.max_sessions
+            ))
+            .into_response();
+        }
+    };
+
+    let model_dir = match resolve_model_path(&req.model, &state.train.config.allowed_model_roots) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let out_dir = match resolve_output_dir(
+        &req.out_dir,
+        "outDir",
+        state.train.config.allowed_output_root.as_deref(),
+        false,
+    ) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+
+    if req.data_path.is_none() && req.inline_data.is_none() {
+        return TrainApiError::bad_request(
+            "either `dataPath` or `inlineData` must be provided".to_owned(),
+        )
+        .into_response();
+    }
+    if let Some(ref raw) = req.inline_data
+        && (raw.trim().is_empty() || raw.len() > MAX_INLINE_DATA_BYTES)
+    {
+        return TrainApiError::bad_request(format!(
+            "`inlineData` must be non-empty and <= {MAX_INLINE_DATA_BYTES} bytes"
+        ))
+        .into_response();
+    }
+    let resolved_data_path = if let Some(ref dp) = req.data_path {
+        match resolve_output_dir(
+            dp,
+            "dataPath",
+            state.train.config.allowed_output_root.as_deref(),
+            true,
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        None
+    };
+
+    let inline_ext = match req
+        .inline_format
+        .as_deref()
+        .unwrap_or("jsonl")
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "jsonl" => "jsonl",
+        "csv" => "csv",
+        "tsv" => "tsv",
+        "md" => "md",
+        "txt" => "txt",
+        other => {
+            return TrainApiError::bad_request(format!(
+                "unsupported `inlineFormat` `{other}` (expected jsonl, csv, tsv, md, txt)"
+            ))
+            .into_response();
+        }
+    };
+
+    let cfg_peek = match CausalLmConfig::from_file(&model_dir.join("config.json")) {
+        Ok(c) => c,
+        Err(e) => {
+            return TrainApiError::bad_request(format!("failed to read model config.json: {e}"))
+                .into_response();
+        }
+    };
+
+    let approx_rows = req
+        .inline_data
+        .as_ref()
+        .map_or(32, |s| s.lines().filter(|l| !l.trim().is_empty()).count())
+        .max(1);
+    let mut plan = derive_auto_sft_config(approx_rows, 0, cfg_peek.hidden_size);
+    if let Some(ref q) = req.quant {
+        match parse_quant_mode(q, 64) {
+            Ok(qm) => plan.quant = qm,
+            Err(e) => return e.into_response(),
+        }
+    }
+    if let Some(r) = req.rank {
+        if r == 0 || r > 1024 {
+            return TrainApiError::bad_request("`rank` must be in 1..=1024".to_owned())
+                .into_response();
+        }
+        plan.rank = r;
+        #[allow(clippy::cast_precision_loss)]
+        {
+            plan.alpha = (r * 2) as f32;
+        }
+    }
+    if let Some(ep) = req.epochs {
+        if ep == 0 || ep > 100 {
+            return TrainApiError::bad_request("`epochs` must be in 1..=100".to_owned())
+                .into_response();
+        }
+        plan.epochs = ep;
+    }
+    if let Some(lr) = req.lr {
+        if !lr.is_finite() || lr <= 0.0 || lr > 1.0 {
+            return TrainApiError::bad_request("`lr` must be finite in (0, 1]".to_owned())
+                .into_response();
+        }
+        plan.lr = lr;
+    }
+    if let Some(msl) = req.max_seq_len {
+        if !(16..=MAX_SEQ_LEN).contains(&msl) {
+            return TrainApiError::bad_request(format!(
+                "`maxSeqLen` must be in 16..={MAX_SEQ_LEN}"
+            ))
+            .into_response();
+        }
+        plan.max_seq_len = msl;
+    }
+
+    let quant_str = match plan.quant {
+        BaseQuantMode::Bf16 => "bf16",
+        BaseQuantMode::Q8 { .. } => "q8",
+        BaseQuantMode::Q4 { .. } => "q4",
+    }
+    .to_owned();
+
+    let job_id = format!("job_{}", Uuid::new_v4().simple());
+    let created_at_unix_s = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    let initial_info = TrainJobInfo {
+        job_id: job_id.clone(),
+        status: "running".to_owned(),
+        model: model_dir.display().to_string(),
+        out_dir: out_dir.display().to_string(),
+        quant: quant_str,
+        rank: plan.rank,
+        epochs: plan.epochs,
+        current_epoch: 0,
+        step: 0,
+        total_steps: 0,
+        progress: 0.0,
+        train_nll: None,
+        val_nll: None,
+        best_val_nll: None,
+        rationale: plan.rationale.clone(),
+        created_at_unix_s,
+        report: None,
+        error: None,
+    };
+
+    let state_arc = Arc::new(RwLock::new(initial_info.clone()));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (events_tx, _) = broadcast::channel::<TrainJobEvent>(EVENT_CHANNEL_CAPACITY);
+
+    state.train.jobs.insert(
+        job_id.clone(),
+        JobHandle {
+            state: Arc::clone(&state_arc),
+            cancel: Arc::clone(&cancel_flag),
+            events: events_tx.clone(),
+        },
+    );
+
+    let inline_data = req.inline_data;
+    let compare_samples = req.compare_samples.unwrap_or(3).min(8);
+    let seed = req.seed.unwrap_or(42);
+    let mut job_cfg = SftJobConfig::from_auto_plan(&plan, out_dir.clone());
+    job_cfg.compare_samples = compare_samples;
+    job_cfg.seed = seed;
+
+    let spawn_res = thread::Builder::new()
+        .name(format!("tensa-train-job-{job_id}"))
+        .spawn(move || {
+            let _permit = permit;
+            let run = (|| -> Result<SftJobReport, String> {
+                let data_file = if let Some(p) = resolved_data_path {
+                    p
+                } else {
+                    let raw = inline_data.as_deref().unwrap_or("");
+                    std::fs::create_dir_all(&out_dir)
+                        .map_err(|e| format!("failed to create output dir: {e}"))?;
+                    let f = out_dir.join(format!("uploaded_data.{inline_ext}"));
+                    std::fs::write(&f, raw)
+                        .map_err(|e| format!("failed to write uploaded dataset: {e}"))?;
+                    f
+                };
+
+                let backend = Arc::new(
+                    tensa::DefaultBackend::open()
+                        .map_err(|e| format!("GPU backend init failed: {e}"))?,
+                );
+                let model = Arc::new(
+                    CausalLmModel::load_with_quant(backend, &model_dir, plan.quant)
+                        .map_err(|e| format!("model load failed: {e}"))?,
+                );
+                let eos = model.config().eos_token_ids.first().copied();
+                let examples = load_sft_dataset(
+                    &data_file,
+                    model.tokenizer(),
+                    model.chat_template(),
+                    eos,
+                    plan.max_seq_len,
+                )
+                .map_err(|e| format!("dataset load failed: {e}"))?;
+
+                let state_cb = Arc::clone(&state_arc);
+                let tx_cb = events_tx.clone();
+                run_sft_job(
+                    model,
+                    &examples,
+                    None,
+                    &job_cfg,
+                    cancel_flag.as_ref(),
+                    move |ev| {
+                        if let Ok(mut guard) = state_cb.write() {
+                            match &ev {
+                                TrainJobEvent::Started {
+                                    total_steps,
+                                    epochs,
+                                    ..
+                                } => {
+                                    guard.total_steps = *total_steps;
+                                    guard.epochs = *epochs;
+                                }
+                                TrainJobEvent::Step {
+                                    epoch,
+                                    step,
+                                    total_steps,
+                                    progress,
+                                    train_nll,
+                                    ..
+                                } => {
+                                    guard.current_epoch = *epoch;
+                                    guard.step = *step;
+                                    guard.total_steps = *total_steps;
+                                    guard.progress = *progress;
+                                    guard.train_nll = Some(*train_nll);
+                                }
+                                TrainJobEvent::Eval {
+                                    epoch,
+                                    val_nll,
+                                    best_val_nll,
+                                    ..
+                                } => {
+                                    guard.current_epoch = *epoch;
+                                    guard.val_nll = Some(*val_nll);
+                                    guard.best_val_nll = Some(*best_val_nll);
+                                }
+                                TrainJobEvent::Comparison { .. }
+                                | TrainJobEvent::Completed { .. } => {}
+                            }
+                        }
+                        let _ = tx_cb.send(ev);
+                    },
+                )
+                .map_err(|e| e.to_string())
+            })();
+
+            if let Ok(mut guard) = state_arc.write() {
+                match run {
+                    Ok(report) => {
+                        guard.status = if report.cancelled {
+                            "cancelled".to_owned()
+                        } else {
+                            "completed".to_owned()
+                        };
+                        guard.progress = if report.cancelled {
+                            guard.progress
+                        } else {
+                            1.0
+                        };
+                        guard.report = Some(report);
+                    }
+                    Err(err) => {
+                        guard.status = "failed".to_owned();
+                        guard.error = Some(err);
+                    }
+                }
+            }
+        });
+
+    if let Err(err) = spawn_res {
+        state.train.jobs.remove(&job_id);
+        return TrainApiError::internal(format!("failed to spawn train job thread: {err}"))
+            .into_response();
+    }
+
+    (StatusCode::CREATED, Json(initial_info)).into_response()
+}
+
+/// `GET /v1/train/jobs`
+async fn list_train_jobs(State(state): State<TensaServerState>) -> Response {
+    let mut jobs: Vec<TrainJobInfo> = state
+        .train
+        .jobs
+        .iter()
+        .filter_map(|e| e.value().state.read().ok().map(|g| g.clone()))
+        .collect();
+    jobs.sort_by_key(|a| std::cmp::Reverse(a.created_at_unix_s));
+    Json(serde_json::json!({ "jobs": jobs })).into_response()
+}
+
+/// `GET /v1/train/jobs/{id}`
+async fn get_train_job(State(state): State<TensaServerState>, Path(id): Path<String>) -> Response {
+    if let Err(e) = validate_identifier(&id, "job id") {
+        return e.into_response();
+    }
+    let Some(entry) = state.train.jobs.get(&id) else {
+        return TrainApiError::not_found(format!("training job `{id}` not found")).into_response();
+    };
+    let info = entry.value().state.read().map(|g| g.clone());
+    match info {
+        Ok(i) => Json(i).into_response(),
+        Err(_) => TrainApiError::internal("job state lock poisoned".to_owned()).into_response(),
+    }
+}
+
+/// `DELETE /v1/train/jobs/{id}` — cancels a running job or removes a finished job record.
+async fn delete_train_job(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = validate_identifier(&id, "job id") {
+        return e.into_response();
+    }
+    let Some(entry) = state.train.jobs.get(&id) else {
+        return TrainApiError::not_found(format!("training job `{id}` not found")).into_response();
+    };
+    let is_running = entry
+        .value()
+        .state
+        .read()
+        .is_ok_and(|g| g.status == "running");
+    if is_running {
+        entry.value().cancel.store(true, Ordering::Release);
+        return Json(serde_json::json!({ "jobId": id, "status": "cancelling" })).into_response();
+    }
+    drop(entry);
+    state.train.jobs.remove(&id);
+    Json(serde_json::json!({ "jobId": id, "deleted": true })).into_response()
+}
+
+/// `GET /v1/train/jobs/{id}/events` — live SSE stream of [`TrainJobEvent`].
+async fn train_job_events(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+) -> Response {
+    if let Err(e) = validate_identifier(&id, "job id") {
+        return e.into_response();
+    }
+    let Some(entry) = state.train.jobs.get(&id) else {
+        return TrainApiError::not_found(format!("training job `{id}` not found")).into_response();
+    };
+    let rx = entry.value().events.subscribe();
+    let shutdown_rx = state.shutdown.subscribe();
+    let event_stream = stream::unfold(
+        (rx, shutdown_rx, false),
+        |(mut rx, mut shutdown, done)| async move {
+            if done {
+                return None;
+            }
+            tokio::select! {
+                _ = wait_shutdown_rx(&mut shutdown) => None,
+                recv = rx.recv() => match recv {
+                    Ok(ev) => {
+                        let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".to_owned());
+                        let is_done = matches!(ev, TrainJobEvent::Completed { .. });
+                        let item = Ok::<Event, Infallible>(Event::default().data(data));
+                        Some((item, (rx, shutdown, is_done)))
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        Some((Ok(Event::default().comment("lagged")), (rx, shutdown, false)))
+                    }
+                    Err(broadcast::error::RecvError::Closed) => None,
+                }
+            }
+        },
+    );
+    Sse::new(event_stream)
+        .keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+        .into_response()
 }
 
 /// `POST /v1/train/sessions`

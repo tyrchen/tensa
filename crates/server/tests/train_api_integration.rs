@@ -1184,3 +1184,120 @@ async fn test_should_serve_trained_peft_cartridge_and_router_over_http_and_sse()
     let (st_del2, _) = send_json(&app, Method::DELETE, "/v1/lm/adapters/sft-v1", None).await;
     assert_eq!(st_del2, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn test_should_run_one_click_background_train_job_from_inline_csv_and_mount_adapter() {
+    use tensa_lm_train::BaseQuantMode;
+    use tensa_server::causal_lm::{CausalLmService, CausalLmServiceConfig};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let model_dir = tmp.path().join("tiny_qwen3_job");
+    let out_dir = tmp.path().join("job_peft_out");
+    let data_dir = tmp.path().join("store");
+    tokio::fs::create_dir_all(&model_dir).await.unwrap();
+    write_synthetic_qwen3_checkpoint(&model_dir, 4242);
+
+    let backend = Arc::new(tensa::DefaultBackend::open().expect("open GPU backend"));
+    let svc = CausalLmService::spawn(
+        Arc::clone(&backend),
+        CausalLmServiceConfig {
+            model_id: "tiny-qwen3".to_owned(),
+            model_dir: model_dir.clone(),
+            quant: BaseQuantMode::Bf16,
+            adapters: vec![],
+            cartridges: vec![],
+            routers: vec![],
+            allowed_artifact_root: Some(tmp.path().to_path_buf()),
+        },
+    )
+    .expect("spawn causal lm service");
+
+    let models = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
+    let jobs = JobManager::new();
+    let artifacts = ArtifactStore::open(&data_dir).unwrap();
+    let train_mgr = TrainSessionManager::new(TrainManagerConfig {
+        max_sessions: 2,
+        allowed_output_root: Some(tmp.path().to_path_buf()),
+        allowed_model_roots: vec![tmp.path().to_path_buf()],
+    });
+    let state = TensaServerState::new(models, jobs, artifacts, "test")
+        .with_train(train_mgr)
+        .with_causal_lm(svc);
+    let app = build_platform_router(state);
+
+    // 1. Launch one-click training job directly from inline CSV (auto-config + auto val split)
+    let csv = concat!(
+        "question,answer\n",
+        "t4 t5,t10 t11\n",
+        "t6 t7,t12 t13\n",
+        "t8 t9,t14 t15\n",
+        "t4 t6,t10 t12\n",
+        "t5 t7,t11 t13\n",
+        "t6 t8,t12 t14\n",
+        "t7 t9,t13 t15\n",
+        "t4 t8,t10 t14\n",
+    );
+    let (st_create, created) = send_json(
+        &app,
+        Method::POST,
+        "/v1/train/jobs",
+        Some(json!({
+            "model": model_dir.to_string_lossy(),
+            "outDir": out_dir.to_string_lossy(),
+            "inlineData": csv,
+            "inlineFormat": "csv",
+            "quant": "bf16",
+            "epochs": 3,
+            "lr": 0.02,
+            "compareSamples": 1
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_create,
+        StatusCode::CREATED,
+        "start job failed: {created}"
+    );
+    let job_id = created["jobId"].as_str().unwrap().to_owned();
+
+    // 2. Poll until background GPU job finishes
+    let mut final_body = created;
+    for _ in 0..120 {
+        let (st, body) =
+            send_json(&app, Method::GET, &format!("/v1/train/jobs/{job_id}"), None).await;
+        assert_eq!(st, StatusCode::OK);
+        let status = body["status"].as_str().unwrap_or("");
+        if status != "running" {
+            final_body = body;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        final_body["status"].as_str(),
+        Some("completed"),
+        "job did not complete: {final_body}"
+    );
+    assert!(out_dir.join("adapter_model.safetensors").is_file());
+    assert!(out_dir.join("eval_report.json").is_file());
+    assert_eq!(
+        final_body["report"]["comparisons"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 3. One-click mount trained adapter directly into live Causal LM inference server
+    let (st_mount, mount_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/lm/adapters",
+        Some(json!({
+            "name": "auto-csv-adapter",
+            "path": out_dir.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st_mount, StatusCode::CREATED, "mount failed: {mount_body}");
+}

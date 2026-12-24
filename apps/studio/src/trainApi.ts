@@ -233,3 +233,116 @@ export function subscribeTrainEvents(
     es.close();
   };
 }
+
+export interface BeforeAfterSample {
+  prompt: string;
+  expected: string;
+  baseOutput: string;
+  tunedOutput: string;
+}
+
+export interface SftJobReport {
+  modelType: string;
+  outDir: string;
+  trainExamples: number;
+  valExamples: number;
+  stepsCompleted: number;
+  epochsCompleted: number;
+  earlyStopped: boolean;
+  cancelled: boolean;
+  initialTrainNll: number;
+  finalTrainNll: number;
+  initialValNll?: number;
+  bestValNll?: number;
+  elapsedSecs: number;
+  comparisons: BeforeAfterSample[];
+}
+
+export interface TrainJobInfo {
+  jobId: string;
+  status: "running" | "completed" | "cancelled" | "failed" | string;
+  model: string;
+  outDir: string;
+  quant: string;
+  rank: number;
+  epochs: number;
+  currentEpoch: number;
+  step: number;
+  totalSteps: number;
+  progress: number;
+  trainNll?: number;
+  valNll?: number;
+  bestValNll?: number;
+  rationale: string;
+  createdAtUnixS: number;
+  report?: SftJobReport;
+  error?: string;
+}
+
+export interface StartTrainJobPayload {
+  model: string;
+  outDir: string;
+  dataPath?: string;
+  inlineData?: string;
+  inlineFormat?: "jsonl" | "csv" | "tsv" | "md" | "txt";
+  quant?: "q4" | "q8" | "bf16";
+  rank?: number;
+  epochs?: number;
+  lr?: number;
+  maxSeqLen?: number;
+  compareSamples?: number;
+}
+
+export async function fetchTrainJobs(): Promise<TrainJobInfo[]> {
+  try {
+    const resp = await fetch("/v1/train/jobs");
+    if (!resp.ok) return [];
+    const data = (await resp.json()) as { jobs?: TrainJobInfo[] };
+    return data.jobs ?? [];
+  } catch {
+    return [];
+  }
+}
+
+export async function startTrainJob(payload: StartTrainJobPayload): Promise<TrainJobInfo> {
+  const resp = await fetch("/v1/train/jobs", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as TrainJobInfo;
+}
+
+export async function cancelOrDeleteTrainJob(jobId: string): Promise<void> {
+  const resp = await fetch(`/v1/train/jobs/${encodeURIComponent(jobId)}`, {
+    method: "DELETE",
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+}
+
+export async function mountLmAdapter(name: string, path: string): Promise<void> {
+  const resp = await fetch("/v1/lm/adapters", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name, path }),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+}
+
+export function subscribeTrainJobEvents(
+  jobId: string,
+  onEvent: (ev: Record<string, unknown>) => void,
+): () => void {
+  const es = new EventSource(`/v1/train/jobs/${encodeURIComponent(jobId)}/events`);
+  es.onmessage = (raw) => {
+    try {
+      onEvent(JSON.parse(String(raw.data)) as Record<string, unknown>);
+    } catch {
+      // ignore malformed frames
+    }
+  };
+  return () => {
+    es.close();
+  };
+}
