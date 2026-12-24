@@ -2589,3 +2589,565 @@ TENSA_KERNEL_BOUNDS(128, 4) fp8_gemm_bf16(
         }
     }
 }
+
+// ============================================================================
+// Fused Single-Token Quantized Gate+Up GeGLU (`clade:DES-479`)
+// ============================================================================
+
+__device__ __forceinline__ float tensa_gelu_tanh_f32(float g) {
+    const float SQRT_2_OVER_PI = 0.7978845608028654f;
+    const float K = 0.044715f;
+    float inner = fminf(fmaxf(fmaf(K, g * g * g, g) * SQRT_2_OVER_PI, -15.0f), 15.0f);
+    return 0.5f * g * (1.0f + tanhf(inner));
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_geglu_8b(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* wq,
+    const bf16_t* scales,
+    const bf16_t* zeros,
+    bf16_t* y,
+    uint k_dim,
+    uint n_dim,
+    uint group_size
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint row0 = (tgid * 4u + sgitg) * 2u;
+    if (row0 >= n_dim) return;
+
+    const uint num_groups = k_dim / group_size;
+    const uint r0 = row0;
+    const uint r1 = min(row0 + 1u, n_dim - 1u);
+    const uint u0 = r0 + n_dim;
+    const uint u1 = r1 + n_dim;
+
+    const uchar* wg0 = wq + static_cast<ulong>(r0) * static_cast<ulong>(k_dim);
+    const uchar* wg1 = wq + static_cast<ulong>(r1) * static_cast<ulong>(k_dim);
+    const uchar* wu0 = wq + static_cast<ulong>(u0) * static_cast<ulong>(k_dim);
+    const uchar* wu1 = wq + static_cast<ulong>(u1) * static_cast<ulong>(k_dim);
+
+    const bf16_t* sg0 = scales + static_cast<ulong>(r0) * static_cast<ulong>(num_groups);
+    const bf16_t* sg1 = scales + static_cast<ulong>(r1) * static_cast<ulong>(num_groups);
+    const bf16_t* su0 = scales + static_cast<ulong>(u0) * static_cast<ulong>(num_groups);
+    const bf16_t* su1 = scales + static_cast<ulong>(u1) * static_cast<ulong>(num_groups);
+
+    const bf16_t* zg0 = zeros + static_cast<ulong>(r0) * static_cast<ulong>(num_groups);
+    const bf16_t* zg1 = zeros + static_cast<ulong>(r1) * static_cast<ulong>(num_groups);
+    const bf16_t* zu0 = zeros + static_cast<ulong>(u0) * static_cast<ulong>(num_groups);
+    const bf16_t* zu1 = zeros + static_cast<ulong>(u1) * static_cast<ulong>(num_groups);
+
+    float ga0 = 0.0f, ga1 = 0.0f, ua0 = 0.0f, ua1 = 0.0f;
+
+    const bool pow2_gs = (group_size >= 8u) && ((group_size & (group_size - 1u)) == 0u);
+    const bool fast_vec = pow2_gs
+        && ((k_dim & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(x) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(wg0) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(wg1) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(wu0) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(wu1) & 7u) == 0u);
+
+    if (fast_vec) {
+        const uint gs_shift = static_cast<uint>(__ffs(static_cast<int>(group_size)) - 1);
+        for (uint k = lane * 8u; k < k_dim; k += 256u) {
+            const uint g = k >> gs_shift;
+            const uint4 xr = __ldg(reinterpret_cast<const uint4*>(x + k));
+            const float x0 = bf16_to_f32(xr.x & 0xffffu), x1 = bf16_to_f32(xr.x >> 16);
+            const float x2 = bf16_to_f32(xr.y & 0xffffu), x3 = bf16_to_f32(xr.y >> 16);
+            const float x4 = bf16_to_f32(xr.z & 0xffffu), x5 = bf16_to_f32(xr.z >> 16);
+            const float x6 = bf16_to_f32(xr.w & 0xffffu), x7 = bf16_to_f32(xr.w >> 16);
+            const float xsum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+
+            auto dot_q8x8 = [&](const uchar* wp) -> float {
+                const uint2 p = __ldg(reinterpret_cast<const uint2*>(wp + k));
+                return fmaf(x0, float(p.x & 0xffu),
+                       fmaf(x1, float((p.x >> 8) & 0xffu),
+                       fmaf(x2, float((p.x >> 16) & 0xffu),
+                       fmaf(x3, float(p.x >> 24),
+                       fmaf(x4, float(p.y & 0xffu),
+                       fmaf(x5, float((p.y >> 8) & 0xffu),
+                       fmaf(x6, float((p.y >> 16) & 0xffu),
+                            x7 * float(p.y >> 24))))))));
+            };
+
+            ga0 = fmaf(dot_q8x8(wg0), bf16_to_f32(__ldg(sg0 + g)), fmaf(xsum, bf16_to_f32(__ldg(zg0 + g)), ga0));
+            ga1 = fmaf(dot_q8x8(wg1), bf16_to_f32(__ldg(sg1 + g)), fmaf(xsum, bf16_to_f32(__ldg(zg1 + g)), ga1));
+            ua0 = fmaf(dot_q8x8(wu0), bf16_to_f32(__ldg(su0 + g)), fmaf(xsum, bf16_to_f32(__ldg(zu0 + g)), ua0));
+            ua1 = fmaf(dot_q8x8(wu1), bf16_to_f32(__ldg(su1 + g)), fmaf(xsum, bf16_to_f32(__ldg(zu1 + g)), ua1));
+        }
+    } else {
+        for (uint k = lane; k < k_dim; k += 32u) {
+            const uint g = k / group_size;
+            const float xv = bf16_to_f32(__ldg(x + k));
+            ga0 = fmaf(xv, fmaf(float(__ldg(wg0 + k)), bf16_to_f32(__ldg(sg0 + g)), bf16_to_f32(__ldg(zg0 + g))), ga0);
+            ga1 = fmaf(xv, fmaf(float(__ldg(wg1 + k)), bf16_to_f32(__ldg(sg1 + g)), bf16_to_f32(__ldg(zg1 + g))), ga1);
+            ua0 = fmaf(xv, fmaf(float(__ldg(wu0 + k)), bf16_to_f32(__ldg(su0 + g)), bf16_to_f32(__ldg(zu0 + g))), ua0);
+            ua1 = fmaf(xv, fmaf(float(__ldg(wu1 + k)), bf16_to_f32(__ldg(su1 + g)), bf16_to_f32(__ldg(zu1 + g))), ua1);
+        }
+    }
+
+    ga0 = simd_sum(ga0);
+    ga1 = simd_sum(ga1);
+    ua0 = simd_sum(ua0);
+    ua1 = simd_sum(ua1);
+    if (lane == 0u) {
+        float g0 = bf16_to_f32(f32_to_bf16(ga0));
+        float u0_v = bf16_to_f32(f32_to_bf16(ua0));
+        y[row0] = f32_to_bf16(tensa_gelu_tanh_f32(g0) * u0_v);
+        if (row0 + 1u < n_dim) {
+            float g1 = bf16_to_f32(f32_to_bf16(ga1));
+            float u1_v = bf16_to_f32(f32_to_bf16(ua1));
+            y[row0 + 1u] = f32_to_bf16(tensa_gelu_tanh_f32(g1) * u1_v);
+        }
+    }
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_geglu_4b(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* wq,
+    const bf16_t* scales,
+    const bf16_t* zeros,
+    bf16_t* y,
+    uint k_dim,
+    uint n_dim,
+    uint group_size
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint row0 = (tgid * 4u + sgitg) * 2u;
+    if (row0 >= n_dim) return;
+
+    const uint num_groups = k_dim / group_size;
+    const uint packed_cols = k_dim >> 1;
+    const uint r0 = row0;
+    const uint r1 = min(row0 + 1u, n_dim - 1u);
+    const uint u0 = r0 + n_dim;
+    const uint u1 = r1 + n_dim;
+
+    const uchar* wg0 = wq + static_cast<ulong>(r0) * static_cast<ulong>(packed_cols);
+    const uchar* wg1 = wq + static_cast<ulong>(r1) * static_cast<ulong>(packed_cols);
+    const uchar* wu0 = wq + static_cast<ulong>(u0) * static_cast<ulong>(packed_cols);
+    const uchar* wu1 = wq + static_cast<ulong>(u1) * static_cast<ulong>(packed_cols);
+
+    const bf16_t* sg0 = scales + static_cast<ulong>(r0) * static_cast<ulong>(num_groups);
+    const bf16_t* sg1 = scales + static_cast<ulong>(r1) * static_cast<ulong>(num_groups);
+    const bf16_t* su0 = scales + static_cast<ulong>(u0) * static_cast<ulong>(num_groups);
+    const bf16_t* su1 = scales + static_cast<ulong>(u1) * static_cast<ulong>(num_groups);
+
+    const bf16_t* zg0 = zeros + static_cast<ulong>(r0) * static_cast<ulong>(num_groups);
+    const bf16_t* zg1 = zeros + static_cast<ulong>(r1) * static_cast<ulong>(num_groups);
+    const bf16_t* zu0 = zeros + static_cast<ulong>(u0) * static_cast<ulong>(num_groups);
+    const bf16_t* zu1 = zeros + static_cast<ulong>(u1) * static_cast<ulong>(num_groups);
+
+    float ga0 = 0.0f, ga1 = 0.0f, ua0 = 0.0f, ua1 = 0.0f;
+
+    const bool pow2_gs = (group_size >= 16u) && ((group_size & (group_size - 1u)) == 0u);
+    const bool fast_vec16 = pow2_gs
+        && ((k_dim & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(x) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(wg0) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(wg1) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(wu0) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(wu1) & 7u) == 0u);
+
+    if (fast_vec16) {
+        const uint gs_shift = static_cast<uint>(__ffs(static_cast<int>(group_size)) - 1);
+        for (uint k = lane * 16u; k < k_dim; k += 512u) {
+            const uint g = k >> gs_shift;
+            const uint4 xa = __ldg(reinterpret_cast<const uint4*>(x + k));
+            const uint4 xb = __ldg(reinterpret_cast<const uint4*>(x + k + 8u));
+            const float x0 = bf16_to_f32(xa.x & 0xffffu), x1 = bf16_to_f32(xa.x >> 16);
+            const float x2 = bf16_to_f32(xa.y & 0xffffu), x3 = bf16_to_f32(xa.y >> 16);
+            const float x4 = bf16_to_f32(xa.z & 0xffffu), x5 = bf16_to_f32(xa.z >> 16);
+            const float x6 = bf16_to_f32(xa.w & 0xffffu), x7 = bf16_to_f32(xa.w >> 16);
+            const float x8 = bf16_to_f32(xb.x & 0xffffu), x9 = bf16_to_f32(xb.x >> 16);
+            const float xa0 = bf16_to_f32(xb.y & 0xffffu), xa1 = bf16_to_f32(xb.y >> 16);
+            const float xa2 = bf16_to_f32(xb.z & 0xffffu), xa3 = bf16_to_f32(xb.z >> 16);
+            const float xa4 = bf16_to_f32(xb.w & 0xffffu), xa5 = bf16_to_f32(xb.w >> 16);
+            const float xsum =
+                (((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))) +
+                (((x8 + x9) + (xa0 + xa1)) + ((xa2 + xa3) + (xa4 + xa5)));
+
+            auto dot_q4x16 = [&](const uchar* wp) -> float {
+                const uint2 p = __ldg(reinterpret_cast<const uint2*>(wp + (k >> 1)));
+                float d0 =
+                    fmaf(x0, float( p.x        & 0xFu),
+                    fmaf(x1, float((p.x >>  4) & 0xFu),
+                    fmaf(x2, float((p.x >>  8) & 0xFu),
+                    fmaf(x3, float((p.x >> 12) & 0xFu),
+                    fmaf(x4, float((p.x >> 16) & 0xFu),
+                    fmaf(x5, float((p.x >> 20) & 0xFu),
+                    fmaf(x6, float((p.x >> 24) & 0xFu),
+                         x7 * float(p.x >> 28))))))));
+                float d1 =
+                    fmaf(x8,  float( p.y        & 0xFu),
+                    fmaf(x9,  float((p.y >>  4) & 0xFu),
+                    fmaf(xa0, float((p.y >>  8) & 0xFu),
+                    fmaf(xa1, float((p.y >> 12) & 0xFu),
+                    fmaf(xa2, float((p.y >> 16) & 0xFu),
+                    fmaf(xa3, float((p.y >> 20) & 0xFu),
+                    fmaf(xa4, float((p.y >> 24) & 0xFu),
+                         xa5 * float(p.y >> 28))))))));
+                return d0 + d1;
+            };
+
+            ga0 = fmaf(dot_q4x16(wg0), bf16_to_f32(__ldg(sg0 + g)), fmaf(xsum, bf16_to_f32(__ldg(zg0 + g)), ga0));
+            ga1 = fmaf(dot_q4x16(wg1), bf16_to_f32(__ldg(sg1 + g)), fmaf(xsum, bf16_to_f32(__ldg(zg1 + g)), ga1));
+            ua0 = fmaf(dot_q4x16(wu0), bf16_to_f32(__ldg(su0 + g)), fmaf(xsum, bf16_to_f32(__ldg(zu0 + g)), ua0));
+            ua1 = fmaf(dot_q4x16(wu1), bf16_to_f32(__ldg(su1 + g)), fmaf(xsum, bf16_to_f32(__ldg(zu1 + g)), ua1));
+        }
+    } else {
+        for (uint pb = lane; pb < packed_cols; pb += 32u) {
+            const uint k = pb << 1;
+            const uint g = k / group_size;
+            const float x_lo = bf16_to_f32(__ldg(x + k));
+            const float x_hi = bf16_to_f32(__ldg(x + k + 1u));
+            const float xsum = x_lo + x_hi;
+            uchar bg0 = __ldg(wg0 + pb), bg1 = __ldg(wg1 + pb);
+            uchar bu0 = __ldg(wu0 + pb), bu1 = __ldg(wu1 + pb);
+            ga0 = fmaf(fmaf(x_lo, float(bg0 & 0xFu), x_hi * float(bg0 >> 4)),
+                       bf16_to_f32(__ldg(sg0 + g)), fmaf(xsum, bf16_to_f32(__ldg(zg0 + g)), ga0));
+            ga1 = fmaf(fmaf(x_lo, float(bg1 & 0xFu), x_hi * float(bg1 >> 4)),
+                       bf16_to_f32(__ldg(sg1 + g)), fmaf(xsum, bf16_to_f32(__ldg(zg1 + g)), ga1));
+            ua0 = fmaf(fmaf(x_lo, float(bu0 & 0xFu), x_hi * float(bu0 >> 4)),
+                       bf16_to_f32(__ldg(su0 + g)), fmaf(xsum, bf16_to_f32(__ldg(zu0 + g)), ua0));
+            ua1 = fmaf(fmaf(x_lo, float(bu1 & 0xFu), x_hi * float(bu1 >> 4)),
+                       bf16_to_f32(__ldg(su1 + g)), fmaf(xsum, bf16_to_f32(__ldg(zu1 + g)), ua1));
+        }
+    }
+
+    ga0 = simd_sum(ga0);
+    ga1 = simd_sum(ga1);
+    ua0 = simd_sum(ua0);
+    ua1 = simd_sum(ua1);
+    if (lane == 0u) {
+        float g0 = bf16_to_f32(f32_to_bf16(ga0));
+        float u0_v = bf16_to_f32(f32_to_bf16(ua0));
+        y[row0] = f32_to_bf16(tensa_gelu_tanh_f32(g0) * u0_v);
+        if (row0 + 1u < n_dim) {
+            float g1 = bf16_to_f32(f32_to_bf16(ga1));
+            float u1_v = bf16_to_f32(f32_to_bf16(ua1));
+            y[row0 + 1u] = f32_to_bf16(tensa_gelu_tanh_f32(g1) * u1_v);
+        }
+    }
+}
+
+// ============================================================================
+// Fused LM-Head Matvec + Tile-Local Argmax (`clade:DES-479`)
+// ============================================================================
+
+__device__ __forceinline__ void tensa_tg_argmax_reduce_4(
+    float best_v,
+    uint best_i,
+    uint sgitg,
+    uint lane,
+    uint tgid,
+    float* partial_vals,
+    uint* partial_idxs,
+    float* tg_vals,
+    uint* tg_idxs
+) {
+    if (lane == 0u) {
+        tg_vals[sgitg] = best_v;
+        tg_idxs[sgitg] = best_i;
+    }
+    __syncthreads();
+    if (sgitg == 0u && lane == 0u) {
+        float bv = tg_vals[0];
+        uint bi = tg_idxs[0];
+        #pragma unroll
+        for (uint g = 1u; g < 4u; ++g) {
+            float v = tg_vals[g];
+            uint idx = tg_idxs[g];
+            if (v > bv || (v == bv && idx < bi)) {
+                bv = v;
+                bi = idx;
+            }
+        }
+        partial_vals[tgid] = bv;
+        partial_idxs[tgid] = bi;
+    }
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_lm_head_argmax_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const bf16_t* w,
+    float* partial_vals,
+    uint* partial_idxs,
+    uint k_dim,
+    uint n_dim,
+    uint num_tgs
+) {
+    __shared__ float tg_vals[4];
+    __shared__ uint tg_idxs[4];
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    if (tgid >= num_tgs) return;
+
+    const uint chunk = (n_dim + num_tgs - 1u) / num_tgs;
+    const uint start = tgid * chunk;
+    const uint end = min(start + chunk, n_dim);
+
+    float best_v = -INFINITY;
+    uint best_i = 0xffffffffu;
+    const bool vec4 = ((k_dim & 3u) == 0u)
+        && ((reinterpret_cast<size_t>(x) & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(w) & 7u) == 0u);
+
+    for (uint row = start + sgitg; row < end; row += 4u) {
+        const bf16_t* wr = w + static_cast<ulong>(row) * static_cast<ulong>(k_dim);
+        float acc = 0.0f;
+        if (vec4) {
+            for (uint k = lane * 4u; k < k_dim; k += 128u) {
+                acc += tensa_dot4(bf16x4_to_f32x4(x + k), bf16x4_to_f32x4(wr + k));
+            }
+        } else {
+            for (uint k = lane; k < k_dim; k += 32u) {
+                acc = fmaf(bf16_to_f32(__ldg(x + k)), bf16_to_f32(__ldg(wr + k)), acc);
+            }
+        }
+        float total = simd_sum(acc);
+        if (lane == 0u) {
+            float rounded = bf16_to_f32(f32_to_bf16(total));
+            if (rounded > best_v || (rounded == best_v && row < best_i)) {
+                best_v = rounded;
+                best_i = row;
+            }
+        }
+    }
+
+    tensa_tg_argmax_reduce_4(best_v, best_i, sgitg, lane, tgid, partial_vals, partial_idxs, tg_vals, tg_idxs);
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_lm_head_argmax_8b(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* wq,
+    const bf16_t* scales,
+    const bf16_t* zeros,
+    float* partial_vals,
+    uint* partial_idxs,
+    uint k_dim,
+    uint n_dim,
+    uint group_size,
+    uint num_tgs
+) {
+    __shared__ float tg_vals[4];
+    __shared__ uint tg_idxs[4];
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    if (tgid >= num_tgs) return;
+
+    const uint num_groups = k_dim / group_size;
+    const uint chunk = (n_dim + num_tgs - 1u) / num_tgs;
+    const uint start = tgid * chunk;
+    const uint end = min(start + chunk, n_dim);
+
+    float best_v = -INFINITY;
+    uint best_i = 0xffffffffu;
+    const bool pow2_gs = (group_size >= 8u) && ((group_size & (group_size - 1u)) == 0u);
+    const bool fast_vec = pow2_gs
+        && ((k_dim & 7u) == 0u)
+        && ((reinterpret_cast<size_t>(x) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(wq) & 7u) == 0u);
+    const uint gs_shift = fast_vec ? static_cast<uint>(__ffs(static_cast<int>(group_size)) - 1) : 0u;
+
+    for (uint row = start + sgitg; row < end; row += 4u) {
+        const uchar* wr = wq + static_cast<ulong>(row) * static_cast<ulong>(k_dim);
+        const bf16_t* sr = scales + static_cast<ulong>(row) * static_cast<ulong>(num_groups);
+        const bf16_t* zr = zeros + static_cast<ulong>(row) * static_cast<ulong>(num_groups);
+        float acc = 0.0f;
+        if (fast_vec) {
+            for (uint k = lane * 8u; k < k_dim; k += 256u) {
+                const uint g = k >> gs_shift;
+                const uint4 xr = __ldg(reinterpret_cast<const uint4*>(x + k));
+                const float x0 = bf16_to_f32(xr.x & 0xffffu), x1 = bf16_to_f32(xr.x >> 16);
+                const float x2 = bf16_to_f32(xr.y & 0xffffu), x3 = bf16_to_f32(xr.y >> 16);
+                const float x4 = bf16_to_f32(xr.z & 0xffffu), x5 = bf16_to_f32(xr.z >> 16);
+                const float x6 = bf16_to_f32(xr.w & 0xffffu), x7 = bf16_to_f32(xr.w >> 16);
+                const float xsum = ((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7));
+                const uint2 p = __ldg(reinterpret_cast<const uint2*>(wr + k));
+                const float dot8 =
+                    fmaf(x0, float(p.x & 0xffu),
+                    fmaf(x1, float((p.x >> 8) & 0xffu),
+                    fmaf(x2, float((p.x >> 16) & 0xffu),
+                    fmaf(x3, float(p.x >> 24),
+                    fmaf(x4, float(p.y & 0xffu),
+                    fmaf(x5, float((p.y >> 8) & 0xffu),
+                    fmaf(x6, float((p.y >> 16) & 0xffu),
+                         x7 * float(p.y >> 24))))))));
+                acc = fmaf(dot8, bf16_to_f32(__ldg(sr + g)), fmaf(xsum, bf16_to_f32(__ldg(zr + g)), acc));
+            }
+        } else {
+            for (uint k = lane; k < k_dim; k += 32u) {
+                const uint g = k / group_size;
+                acc = fmaf(bf16_to_f32(__ldg(x + k)),
+                           fmaf(float(__ldg(wr + k)), bf16_to_f32(__ldg(sr + g)), bf16_to_f32(__ldg(zr + g))),
+                           acc);
+            }
+        }
+        float total = simd_sum(acc);
+        if (lane == 0u) {
+            float rounded = bf16_to_f32(f32_to_bf16(total));
+            if (rounded > best_v || (rounded == best_v && row < best_i)) {
+                best_v = rounded;
+                best_i = row;
+            }
+        }
+    }
+
+    tensa_tg_argmax_reduce_4(best_v, best_i, sgitg, lane, tgid, partial_vals, partial_idxs, tg_vals, tg_idxs);
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_lm_head_argmax_4b(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* wq,
+    const bf16_t* scales,
+    const bf16_t* zeros,
+    float* partial_vals,
+    uint* partial_idxs,
+    uint k_dim,
+    uint n_dim,
+    uint group_size,
+    uint num_tgs
+) {
+    __shared__ float tg_vals[4];
+    __shared__ uint tg_idxs[4];
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    if (tgid >= num_tgs) return;
+
+    const uint num_groups = k_dim / group_size;
+    const uint packed_cols = k_dim >> 1;
+    const uint chunk = (n_dim + num_tgs - 1u) / num_tgs;
+    const uint start = tgid * chunk;
+    const uint end = min(start + chunk, n_dim);
+
+    float best_v = -INFINITY;
+    uint best_i = 0xffffffffu;
+    const bool pow2_gs = (group_size >= 16u) && ((group_size & (group_size - 1u)) == 0u);
+    const bool fast_vec16 = pow2_gs
+        && ((k_dim & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(x) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(wq) & 7u) == 0u);
+    const uint gs_shift = fast_vec16 ? static_cast<uint>(__ffs(static_cast<int>(group_size)) - 1) : 0u;
+
+    for (uint row = start + sgitg; row < end; row += 4u) {
+        const uchar* wr = wq + static_cast<ulong>(row) * static_cast<ulong>(packed_cols);
+        const bf16_t* sr = scales + static_cast<ulong>(row) * static_cast<ulong>(num_groups);
+        const bf16_t* zr = zeros + static_cast<ulong>(row) * static_cast<ulong>(num_groups);
+        float acc = 0.0f;
+        if (fast_vec16) {
+            for (uint k = lane * 16u; k < k_dim; k += 512u) {
+                const uint g = k >> gs_shift;
+                const uint4 xa = __ldg(reinterpret_cast<const uint4*>(x + k));
+                const uint4 xb = __ldg(reinterpret_cast<const uint4*>(x + k + 8u));
+                const float x0 = bf16_to_f32(xa.x & 0xffffu), x1 = bf16_to_f32(xa.x >> 16);
+                const float x2 = bf16_to_f32(xa.y & 0xffffu), x3 = bf16_to_f32(xa.y >> 16);
+                const float x4 = bf16_to_f32(xa.z & 0xffffu), x5 = bf16_to_f32(xa.z >> 16);
+                const float x6 = bf16_to_f32(xa.w & 0xffffu), x7 = bf16_to_f32(xa.w >> 16);
+                const float x8 = bf16_to_f32(xb.x & 0xffffu), x9 = bf16_to_f32(xb.x >> 16);
+                const float xa0 = bf16_to_f32(xb.y & 0xffffu), xa1 = bf16_to_f32(xb.y >> 16);
+                const float xa2 = bf16_to_f32(xb.z & 0xffffu), xa3 = bf16_to_f32(xb.z >> 16);
+                const float xa4 = bf16_to_f32(xb.w & 0xffffu), xa5 = bf16_to_f32(xb.w >> 16);
+                const float xsum =
+                    (((x0 + x1) + (x2 + x3)) + ((x4 + x5) + (x6 + x7))) +
+                    (((x8 + x9) + (xa0 + xa1)) + ((xa2 + xa3) + (xa4 + xa5)));
+                const uint2 p = __ldg(reinterpret_cast<const uint2*>(wr + (k >> 1)));
+                float d0 =
+                    fmaf(x0, float( p.x        & 0xFu),
+                    fmaf(x1, float((p.x >>  4) & 0xFu),
+                    fmaf(x2, float((p.x >>  8) & 0xFu),
+                    fmaf(x3, float((p.x >> 12) & 0xFu),
+                    fmaf(x4, float((p.x >> 16) & 0xFu),
+                    fmaf(x5, float((p.x >> 20) & 0xFu),
+                    fmaf(x6, float((p.x >> 24) & 0xFu),
+                         x7 * float(p.x >> 28))))))));
+                float d1 =
+                    fmaf(x8,  float( p.y        & 0xFu),
+                    fmaf(x9,  float((p.y >>  4) & 0xFu),
+                    fmaf(xa0, float((p.y >>  8) & 0xFu),
+                    fmaf(xa1, float((p.y >> 12) & 0xFu),
+                    fmaf(xa2, float((p.y >> 16) & 0xFu),
+                    fmaf(xa3, float((p.y >> 20) & 0xFu),
+                    fmaf(xa4, float((p.y >> 24) & 0xFu),
+                         xa5 * float(p.y >> 28))))))));
+                acc = fmaf(d0 + d1, bf16_to_f32(__ldg(sr + g)), fmaf(xsum, bf16_to_f32(__ldg(zr + g)), acc));
+            }
+        } else {
+            for (uint pb = lane; pb < packed_cols; pb += 32u) {
+                const uint k = pb << 1;
+                const uint g = k / group_size;
+                const float x_lo = bf16_to_f32(__ldg(x + k));
+                const float x_hi = bf16_to_f32(__ldg(x + k + 1u));
+                const uchar b = __ldg(wr + pb);
+                acc = fmaf(fmaf(x_lo, float(b & 0xFu), x_hi * float(b >> 4)),
+                           bf16_to_f32(__ldg(sr + g)), fmaf(x_lo + x_hi, bf16_to_f32(__ldg(zr + g)), acc));
+            }
+        }
+        float total = simd_sum(acc);
+        if (lane == 0u) {
+            float rounded = bf16_to_f32(f32_to_bf16(total));
+            if (rounded > best_v || (rounded == best_v && row < best_i)) {
+                best_v = rounded;
+                best_i = row;
+            }
+        }
+    }
+
+    tensa_tg_argmax_reduce_4(best_v, best_i, sgitg, lane, tgid, partial_vals, partial_idxs, tg_vals, tg_idxs);
+}
+
+TENSA_KERNEL_BOUNDS(256, 1) argmax_reduce_partials_f32(
+    TENSA_GRID_PARAM,
+    const float* partial_vals,
+    const uint* partial_idxs,
+    uint* out_idx,
+    uint count
+) {
+    __shared__ float s_vals[256];
+    __shared__ uint s_idxs[256];
+    const uint tid = threadIdx.x;
+
+    float bv = -INFINITY;
+    uint bi = 0xffffffffu;
+    for (uint i = tid; i < count; i += 256u) {
+        float v = __ldg(partial_vals + i);
+        uint idx = __ldg(partial_idxs + i);
+        if (v > bv || (v == bv && idx < bi)) {
+            bv = v;
+            bi = idx;
+        }
+    }
+    s_vals[tid] = bv;
+    s_idxs[tid] = bi;
+    __syncthreads();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1) {
+        if (tid < stride) {
+            float ov = s_vals[tid + stride];
+            uint oi = s_idxs[tid + stride];
+            float cv = s_vals[tid];
+            uint ci = s_idxs[tid];
+            if (ov > cv || (ov == cv && oi < ci)) {
+                s_vals[tid] = ov;
+                s_idxs[tid] = oi;
+            }
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0u) {
+        out_idx[0] = (s_idxs[0] == 0xffffffffu) ? 0u : s_idxs[0];
+    }
+}

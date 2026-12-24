@@ -18,6 +18,7 @@ pub mod autotune;
 pub mod cuda;
 #[cfg(target_os = "macos")]
 pub mod metal;
+pub mod quant_ops;
 pub mod train;
 
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
@@ -30,6 +31,7 @@ pub use cuda::{
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
+pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, CceTileParams,
     CopyRowsParams, GatedSplitBwdParams, GemmTrainParams, QuantTrainParams, ReadoutCeBwdParams,
