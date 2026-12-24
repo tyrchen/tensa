@@ -2350,7 +2350,23 @@ fn run_gpu_thread(
                                     } => penalty_bufs.is_none() && grammar_mask.is_none(),
                                     BatchedSlotPrep::Finished(_) => false,
                                 });
-                            let (can_k1, can_k2, can_k3) = if all_mtp_eligible {
+                            let all_dflash2_eligible = all_mtp_eligible
+                                && pad_count == 0
+                                && (2..=8).contains(&real_b)
+                                && model.has_dflash2()
+                                && cur_sessions.iter().all(|s| s.session.has_batched_dflash2());
+                            let can_batched_df = if all_dflash2_eligible {
+                                let mut cache_refs: Vec<&mut EngineCache> =
+                                    Vec::with_capacity(real_b);
+                                for s in &mut cur_sessions {
+                                    cache_refs.push(&mut s.cache);
+                                }
+                                model.can_batched_dflash2(&cache_refs)
+                            } else {
+                                false
+                            };
+
+                            let (can_k1, can_k2, can_k3) = if !can_batched_df && all_mtp_eligible {
                                 let mut cache_refs: Vec<&mut EngineCache> =
                                     Vec::with_capacity(real_b + pad_count);
                                 for s in &mut cur_sessions {
@@ -2373,7 +2389,9 @@ fn run_gpu_thread(
                             } else {
                                 (false, false, false)
                             };
-                            let max_k = if can_k3 {
+                            let max_k = if can_batched_df {
+                                2
+                            } else if can_k3 {
                                 3
                             } else if can_k2 {
                                 2
@@ -2382,7 +2400,9 @@ fn run_gpu_thread(
                             } else {
                                 0
                             };
-                            let chosen_k = if max_k >= 1 {
+                            let chosen_k = if can_batched_df {
+                                2
+                            } else if max_k >= 1 {
                                 adaptive_mtp.choose_k_max(real_b + pad_count, max_k)
                             } else {
                                 0
@@ -2401,7 +2421,30 @@ fn run_gpu_thread(
                                 );
                                 scratch_max_accept.extend(std::iter::repeat_n(4, pad_count));
                                 let mtp_t0 = Instant::now();
-                                let mtp_res = {
+                                let mtp_res = if can_batched_df {
+                                    let slot_views = slot_sampling_views(&cur_preps);
+                                    let mut cache_refs: Vec<&mut EngineCache> =
+                                        Vec::with_capacity(real_b);
+                                    let mut df_refs: Vec<
+                                        &mut qwen4_rs_engine::DFlash2Session<EngineBackend>,
+                                    > = Vec::with_capacity(real_b);
+                                    for s in &mut cur_sessions {
+                                        cache_refs.push(&mut s.cache);
+                                        if let Some(df_s) = s.session.batched_dflash2_session_mut()
+                                        {
+                                            df_refs.push(df_s);
+                                        }
+                                    }
+                                    model.step_batched_dflash2_k2_decode(
+                                        &cur_inputs,
+                                        &eos_ids,
+                                        &scratch_max_accept,
+                                        Some(&slot_views),
+                                        &mut cache_refs,
+                                        &mut df_refs,
+                                        ws,
+                                    )
+                                } else {
                                     let mut cache_refs: Vec<&mut EngineCache> =
                                         Vec::with_capacity(real_b + pad_count);
                                     for s in &mut cur_sessions {

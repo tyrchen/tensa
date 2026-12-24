@@ -151,6 +151,12 @@ struct DFlash2DecodeState<B: Backend> {
     decode_start: Instant,
 }
 
+struct BatchedDFlash2Slot<B: Backend> {
+    df_sess: DFlash2Session<B>,
+    tail_ctx: DFlash2TailContext,
+    keep_ctx: usize,
+}
+
 struct SingleDecodeState<B: Backend> {
     decode_scratch: Option<Scratch<B>>,
     in_buf: B::Buffer,
@@ -160,6 +166,9 @@ struct SingleDecodeState<B: Backend> {
     prior_drafted: usize,
     prior_accepted: usize,
     prior_verify_cycles: usize,
+    /// Preserved isolated DFlash2 RING8 state enabling Batched Continuous-Batching DFlash2
+    /// (`B = 2..=8`, `clade:DES-477` V4-P4).
+    dflash2: Option<Box<BatchedDFlash2Slot<B>>>,
 }
 
 struct MtpDecodeState<B: Backend> {
@@ -607,6 +616,7 @@ impl<B: Backend> StreamSession<B> {
                 prior_drafted: 0,
                 prior_accepted: 0,
                 prior_verify_cycles: 0,
+                dflash2: None,
             }))
         };
         Ok((session, StreamStepOutcome::Continue))
@@ -1017,6 +1027,7 @@ impl<B: Backend> StreamSession<B> {
                         prior_drafted: 0,
                         prior_accepted: 0,
                         prior_verify_cycles: 0,
+                        dflash2: None,
                     }));
                     return Ok(StreamStepOutcome::Continue);
                 }
@@ -2277,6 +2288,7 @@ impl<B: Backend> StreamSession<B> {
                 prior_drafted: 0,
                 prior_accepted: 0,
                 prior_verify_cycles: 0,
+                dflash2: None,
             }));
         }
 
@@ -2298,12 +2310,15 @@ impl<B: Backend> StreamSession<B> {
                     prior_drafted: mtp_st.total_drafted,
                     prior_accepted: mtp_st.total_accepted,
                     prior_verify_cycles: mtp_st.verify_cycles,
+                    dflash2: None,
                 }));
             }
         }
 
         // Transition `DecodeDFlash2 -> DecodeSingle` cleanly when concurrent peers arrive for
-        // continuous batching (`B >= 2`): flush deferred rollback and drop unaligned MTP state.
+        // continuous batching (`B >= 2`): flush deferred rollback, preserve the isolated RING8
+        // `DFlash2Session` so Batched Continuous-Batching DFlash2 (`B = 2..=8`) runs with zero
+        // warm-up penalty (`clade:DES-477` V4-P4)!
         if matches!(self.phase, StreamPhase::DecodeDFlash2(_)) {
             let prev = std::mem::replace(&mut self.phase, StreamPhase::Finished);
             if let StreamPhase::DecodeDFlash2(mut df_st) = prev {
@@ -2320,6 +2335,11 @@ impl<B: Backend> StreamSession<B> {
                     prior_drafted: df_st.total_drafted,
                     prior_accepted: df_st.total_accepted,
                     prior_verify_cycles: df_st.verify_cycles,
+                    dflash2: Some(Box::new(BatchedDFlash2Slot {
+                        df_sess: df_st.df_sess,
+                        tail_ctx: df_st.tail_ctx,
+                        keep_ctx: df_st.keep_ctx,
+                    })),
                 }));
             }
         }
@@ -2417,6 +2437,21 @@ impl<B: Backend> StreamSession<B> {
         self.max_new_tokens.saturating_sub(self.generated_ids.len())
     }
 
+    /// Returns `true` when this session carries an isolated RING8 [`DFlash2Session`] eligible for
+    /// Batched Continuous-Batching DFlash2 (`B = 2..=8`, `clade:DES-477` V4-P4).
+    #[must_use]
+    pub fn has_batched_dflash2(&self) -> bool {
+        matches!(&self.phase, StreamPhase::DecodeSingle(st) if st.dflash2.is_some())
+    }
+
+    /// Returns a mutable handle to this session's isolated [`DFlash2Session`] if present.
+    pub fn batched_dflash2_session_mut(&mut self) -> Option<&mut DFlash2Session<B>> {
+        match &mut self.phase {
+            StreamPhase::DecodeSingle(st) => st.dflash2.as_mut().map(|d| &mut d.df_sess),
+            _ => None,
+        }
+    }
+
     /// Advances the per-step RNG seed and returns a penalty/grammar-free [`BatchedSlotSampling`]
     /// descriptor for launching an overlapped 1-step-ahead GPU decode (`clade:RFC-129` M3).
     #[must_use]
@@ -2475,6 +2510,10 @@ impl<B: Backend> StreamSession<B> {
             }
             self.generated_ids.push(tok);
             st.last_tok = tok;
+            if let Some(df) = st.dflash2.as_mut() {
+                df.df_sess.observe_tokens(&[tok]);
+                df.tail_ctx.push_tokens(&[tok], df.keep_ctx);
+            }
             if !on_token(tok) {
                 finish_reason = Some(if cancel.load(Ordering::Relaxed) {
                     FinishReason::Cancelled
@@ -2555,6 +2594,10 @@ impl<B: Backend> StreamSession<B> {
             }
             self.generated_ids.push(tok);
             st.last_tok = tok;
+            if let Some(df) = st.dflash2.as_mut() {
+                df.df_sess.observe_tokens(&[tok]);
+                df.tail_ctx.push_tokens(&[tok], df.keep_ctx);
+            }
             if !on_token(tok) {
                 finish_reason = Some(if cancel.load(Ordering::Relaxed) {
                     FinishReason::Cancelled

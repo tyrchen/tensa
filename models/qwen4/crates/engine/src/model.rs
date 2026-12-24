@@ -66,8 +66,8 @@ use crate::{
     cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
     dflash2::{
-        DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Config, DFlash2Model, DraftProposal,
-        dflash2_dir_from_env,
+        DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Config, DFlash2Model, DFlash2Session,
+        DraftProposal, dflash2_dir_from_env,
     },
     disk_ple::{DiskPleTable, ple_disk_from_env},
     error::{EngineError, Result},
@@ -620,6 +620,9 @@ pub struct BatchedDecodeWorkspace<B: Backend> {
     /// Lazily cached host-visible per-slot sampling descriptors for 1-launch batched prefill
     /// sampling `(cap_slots, buf)` (`clade:RFC-132`).
     prefill_sample_descs: Option<(usize, B::Buffer)>,
+    /// Lazily cached host-visible feature capture buffer for Batched Continuous-Batching DFlash2
+    /// (`[3 * B, concat_dim]` BF16, `clade:DES-477` V4-P4).
+    dflash2_cap_buf: Option<(usize, B::Buffer)>,
     /// Provisioned maximum batch size (`scratch.max_s`).
     pub max_batch: u32,
     /// Provisioned maximum context length for sparse indexer scratch.
@@ -2538,6 +2541,7 @@ impl<B: Backend> Qwen4Model<B> {
             prefill_mtp_ids_buf: None,
             prefill_gdn_descs: None,
             prefill_sample_descs: None,
+            dflash2_cap_buf: None,
             max_batch: cap,
             max_ctx,
         })
@@ -4656,6 +4660,89 @@ impl<B: Backend> Qwen4Model<B> {
     ///
     /// Propagates invalid-input or GPU errors.
     #[allow(clippy::too_many_lines)]
+    /// Returns `true` when an official DFlash2 parallel block draft model is attached.
+    #[must_use]
+    pub const fn has_dflash2(&self) -> bool {
+        self.dflash2.is_some()
+    }
+
+    /// Returns `true` when Batched Continuous-Batching DFlash2 (`B = 2..=8`, `K = 2`,
+    /// `clade:DES-477` V4-P4) can run across all `caches` sharing the single 259 MiB MXFP4
+    /// DFlash2 draft model while keeping per-slot RING8 state isolated.
+    ///
+    /// Opt-out via `TENSA_BATCHED_DFLASH2=0`.
+    #[must_use]
+    pub fn can_batched_dflash2(&self, caches: &[&mut ModelCache<B>]) -> bool {
+        let disabled = std::env::var("TENSA_BATCHED_DFLASH2")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        if disabled
+            || !self.pipes.has_batched_slot_tables()
+            || !self.pipes.has_dflash2()
+            || caches.len() < 2
+            || caches.len() > 8
+        {
+            return false;
+        }
+        let Some(df) = self.dflash2.as_deref() else {
+            return false;
+        };
+        if !df.has_gpu_selector() || df.max_drafts() < 2 {
+            return false;
+        }
+        let sparse_thresh = self.config.text_config.indexer_budget;
+        caches.iter().all(|c| {
+            c.layers.iter().all(|l| match l {
+                LayerCache::DeltaNet { .. } => true,
+                LayerCache::Qsa { offset, .. } => offset.saturating_add(4) <= sparse_thresh,
+                LayerCache::QsaFrozenQ8 { .. }
+                | LayerCache::QsaPaged { .. }
+                | LayerCache::QsaPagedQ4 { .. } => false,
+            })
+        })
+    }
+
+    /// Executes one Batched Continuous-Batching DFlash2 (`B = 2..=8`, `K = 2`) speculative decode
+    /// step (`clade:DES-477` V4-P4):
+    /// 1. Encodes all `B` slots' isolated RING8 DFlash2 draft proposals (`K = 2` tokens each) in
+    ///    ONE shared concurrent GPU command buffer sharing the immutable 259 MiB MXFP4 weights.
+    /// 2. Runs ONE fused 40-layer batched `3 * B` target verify pass (`gdn_verify_1write` + batched
+    ///    QSA/PLE/MoE + DFlash2 feature capture + greedy argmax or exact Leviathan verify).
+    /// 3. Commits each slot via O(1) swap / sparse GDN reject replay and feeds ONLY each slot's
+    ///    committed captured feature rows into its isolated [`DFlash2Session`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU backend errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_batched_dflash2_k2_decode(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        slots: Option<&[BatchedSlotSampling<'_, B>]>,
+        caches: &mut [&mut ModelCache<B>],
+        df_sessions: &mut [&mut DFlash2Session<B>],
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        self.step_batched_k2_impl(
+            cur_toks,
+            eos_ids,
+            max_accept,
+            slots,
+            caches,
+            Some(df_sessions),
+            ws,
+        )
+    }
+
+    /// Executes one Single-Graph `K = 2` Batched MTP speculative decode step across `B` slots
+    /// (`Draft1(B) -> Draft2(B) -> Verify(3B)`) with optional per-slot stochastic Leviathan
+    /// verification.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-input or GPU backend errors.
     pub fn step_batched_mtp_k2_decode_sampled(
         &self,
         cur_toks: &[i32],
@@ -4665,23 +4752,48 @@ impl<B: Backend> Qwen4Model<B> {
         caches: &mut [&mut ModelCache<B>],
         ws: &mut BatchedDecodeWorkspace<B>,
     ) -> Result<Vec<BatchedMtpSlotOutcome>> {
+        self.step_batched_k2_impl(cur_toks, eos_ids, max_accept, slots, caches, None, ws)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn step_batched_k2_impl(
+        &self,
+        cur_toks: &[i32],
+        eos_ids: &[u32],
+        max_accept: &[usize],
+        slots: Option<&[BatchedSlotSampling<'_, B>]>,
+        caches: &mut [&mut ModelCache<B>],
+        mut df_sessions: Option<&mut [&mut DFlash2Session<B>]>,
+        ws: &mut BatchedDecodeWorkspace<B>,
+    ) -> Result<Vec<BatchedMtpSlotOutcome>> {
         let b = caches.len();
         if b < 2
             || cur_toks.len() != b
             || max_accept.len() != b
             || slots.is_some_and(|s| s.len() != b)
+            || df_sessions.as_ref().is_some_and(|d| d.len() != b)
         {
             return Err(EngineError::InvalidInput(format!(
-                "batched MTP K=2 decode length mismatch: b={b}, cur_toks={}, max_accept={}",
+                "batched K=2 decode length mismatch: b={b}, cur_toks={}, max_accept={}",
                 cur_toks.len(),
                 max_accept.len()
             )));
         }
+        let is_dflash2 = df_sessions.is_some();
         let use_stochastic = slots.is_some_and(|sl| sl.iter().any(|s| !s.sampling.is_greedy()));
-        let Some(mtp) = self.mtp.as_ref() else {
+        if !is_dflash2 && self.mtp.is_none() {
             return Err(EngineError::InvalidInput(
                 "batched MTP K=2 requested on model without MTP head".to_owned(),
             ));
+        }
+        let df_model = if is_dflash2 {
+            Some(self.dflash2.as_deref().ok_or_else(|| {
+                EngineError::InvalidInput(
+                    "batched DFlash2 K=2 requested without loaded DFlash2 model".to_owned(),
+                )
+            })?)
+        } else {
+            None
         };
         let b_u32 = u32::try_from(b)
             .map_err(|_| EngineError::InvalidInput(format!("batch size {b} overflows u32")))?;
@@ -4707,8 +4819,77 @@ impl<B: Backend> Qwen4Model<B> {
         }
         self.ensure_batched_workspace(ws, b_u32, max_ctx_needed)?;
         self.ensure_batched_mtp_k2_workspace(ws, b_u32)?;
-        let async_prime = ws.async_prime;
+        if let Some(df) = df_model {
+            let cap_bytes = (3 * b) * (df.config().concat_dim() as usize) * 2;
+            let need_realloc = ws
+                .dflash2_cap_buf
+                .as_ref()
+                .is_none_or(|(cap, _)| *cap < cap_bytes);
+            if need_realloc {
+                let buf = self.ctx.alloc_zeroed_buffer(cap_bytes, Placement::Host)?;
+                ws.dflash2_cap_buf = Some((cap_bytes, buf));
+            }
+        }
+        let async_prime = ws.async_prime && !is_dflash2;
         let mut prev_prime = ws.pending_prime.take();
+
+        // Phase 0 (Batched DFlash2): run all `B` isolated RING8 draft passes in ONE shared
+        // concurrent GPU command buffer sharing the 259 MiB MXFP4 DFlash2 weights!
+        let mut df_verify_ids = Vec::new();
+        let mut df_dist_packed = Vec::new();
+        if let (Some(df), Some(df_list)) = (df_model, df_sessions.as_deref_mut()) {
+            let mut anchor_emb = vec![0.0_f32; tc.hidden_size as usize];
+            let mut draft_batch = self.ctx.begin_concurrent_batch(true)?;
+            for (slot_i, df_sess) in df_list.iter_mut().enumerate() {
+                let anchor_tok = cur_toks[slot_i].cast_unsigned();
+                self.embed_row_f32_into(anchor_tok, &mut anchor_emb)?;
+                let (samp, seed) = slots.and_then(|sl| sl.get(slot_i)).map_or_else(
+                    || {
+                        (
+                            SamplingConfig::default(),
+                            0xD1F2_u32.wrapping_add(slot_i as u32),
+                        )
+                    },
+                    |s| (s.sampling, s.step_seed ^ 0xD1F2_u32),
+                );
+                let _ = df.encode_propose_into(
+                    &*self.ctx,
+                    &self.pipes,
+                    &mut draft_batch,
+                    df_sess,
+                    anchor_tok,
+                    &anchor_emb,
+                    &self.lm_head,
+                    self.vocab_map.as_deref(),
+                    None,
+                    2,
+                    samp,
+                    seed,
+                )?;
+            }
+            draft_batch.commit_and_wait()?;
+            df_verify_ids.resize(3 * b, 0_i32);
+            df_verify_ids[..b].copy_from_slice(&cur_toks[..b]);
+            if use_stochastic {
+                df_dist_packed.resize(2 * b * DFLASH2_SPARSE_M, [u32::MAX, 0_u32]);
+            }
+            let mut slot_drafts = [0_u32; 2];
+            let mut slot_dist = [[u32::MAX, 0_u32]; 2 * DFLASH2_SPARSE_M];
+            for (slot_i, df_sess) in df_list.iter().enumerate() {
+                df_sess.s_draft_ids.read_into(&mut slot_drafts)?;
+                df_verify_ids[b + slot_i] = i32::try_from(slot_drafts[0]).unwrap_or(0);
+                df_verify_ids[2 * b + slot_i] = i32::try_from(slot_drafts[1]).unwrap_or(0);
+                if use_stochastic {
+                    df_sess.s_draft_dist.read_into(&mut slot_dist)?;
+                    let dst0 = slot_i * DFLASH2_SPARSE_M;
+                    let dst1 = (b + slot_i) * DFLASH2_SPARSE_M;
+                    df_dist_packed[dst0..dst0 + DFLASH2_SPARSE_M]
+                        .copy_from_slice(&slot_dist[..DFLASH2_SPARSE_M]);
+                    df_dist_packed[dst1..dst1 + DFLASH2_SPARSE_M]
+                        .copy_from_slice(&slot_dist[DFLASH2_SPARSE_M..2 * DFLASH2_SPARSE_M]);
+                }
+            }
+        }
 
         let Some(mtp_ws) = ws.mtp_k2.as_mut() else {
             return Err(EngineError::InvalidInput(
@@ -4724,7 +4905,14 @@ impl<B: Backend> Qwen4Model<B> {
         };
 
         // 1. Populate unified Draft1(B) + Draft2(B) + Verify(3B) slot table & initial tokens.
-        mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
+        if is_dflash2 {
+            mtp_ws.verify_ids_buf.write_slice(&df_verify_ids)?;
+            if use_stochastic {
+                mtp_ws.draft_dist_buf.write_slice(&df_dist_packed)?;
+            }
+        } else {
+            mtp_ws.verify_ids_buf.write_slice(cur_toks)?;
+        }
         if use_stochastic && let Some(sl) = slots {
             let descs: Vec<BatchedSampleSlotDesc> = sl
                 .iter()
@@ -4745,57 +4933,59 @@ impl<B: Backend> Qwen4Model<B> {
         }
         {
             let bytes = mtp_ws.slot_table.as_mut_bytes()?;
-            for (slot_i, cache) in caches.iter().enumerate() {
-                let Some(LayerCache::Qsa {
-                    k_cache,
-                    v_cache,
-                    pending_k,
-                    block_keys,
-                    offset,
-                    max_ctx,
-                }) = cache.mtp_layer.as_ref()
-                else {
-                    return Err(EngineError::InvalidInput(
-                        "missing mtp_layer QSA cache on batched MTP K=2 slot".to_owned(),
-                    ));
-                };
-                let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
-                    k_cache.view().gpu_address(),
-                    v_cache.view().gpu_address(),
-                    pending_k.view().gpu_address(),
-                    block_keys.view().gpu_address(),
-                ) else {
-                    return Err(EngineError::InvalidInput(
-                        "missing GPU addresses for batched MTP K=2 QSA cache".to_owned(),
-                    ));
-                };
-                let Some(last_h) = cache.last_h.as_ref() else {
-                    return Err(EngineError::InvalidInput(
-                        "missing last_h on batched MTP K=2 slot".to_owned(),
-                    ));
-                };
-                let Some(lh_addr) = last_h.view().gpu_address() else {
-                    return Err(EngineError::InvalidInput(
-                        "missing GPU address for batched MTP K=2 last_h".to_owned(),
-                    ));
-                };
-                let lh_off = mtp_ws.last_h_gather_off + slot_i * 16;
-                write_u64(bytes, lh_off, lh_addr);
-                write_u32(bytes, lh_off + 8, u32::try_from(slot_i).unwrap_or(0));
-                write_u32(bytes, lh_off + 12, 0);
-                for (base_off, pos_off) in [
-                    (mtp_ws.mtp_draft1_qsa_off, *offset),
-                    (mtp_ws.mtp_draft2_qsa_off, *offset + 1),
-                ] {
-                    let off = base_off + slot_i * QSA_SLOT_DESC_BYTES;
-                    write_u64(bytes, off, kc);
-                    write_u64(bytes, off + 8, vc);
-                    write_u64(bytes, off + 16, pk);
-                    write_u64(bytes, off + 24, bk);
-                    write_u32(bytes, off + 32, pos_off);
-                    write_u32(bytes, off + 36, *max_ctx);
-                    write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
-                    write_u32(bytes, off + 44, 0);
+            if !is_dflash2 {
+                for (slot_i, cache) in caches.iter().enumerate() {
+                    let Some(LayerCache::Qsa {
+                        k_cache,
+                        v_cache,
+                        pending_k,
+                        block_keys,
+                        offset,
+                        max_ctx,
+                    }) = cache.mtp_layer.as_ref()
+                    else {
+                        return Err(EngineError::InvalidInput(
+                            "missing mtp_layer QSA cache on batched MTP K=2 slot".to_owned(),
+                        ));
+                    };
+                    let (Some(kc), Some(vc), Some(pk), Some(bk)) = (
+                        k_cache.view().gpu_address(),
+                        v_cache.view().gpu_address(),
+                        pending_k.view().gpu_address(),
+                        block_keys.view().gpu_address(),
+                    ) else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU addresses for batched MTP K=2 QSA cache".to_owned(),
+                        ));
+                    };
+                    let Some(last_h) = cache.last_h.as_ref() else {
+                        return Err(EngineError::InvalidInput(
+                            "missing last_h on batched MTP K=2 slot".to_owned(),
+                        ));
+                    };
+                    let Some(lh_addr) = last_h.view().gpu_address() else {
+                        return Err(EngineError::InvalidInput(
+                            "missing GPU address for batched MTP K=2 last_h".to_owned(),
+                        ));
+                    };
+                    let lh_off = mtp_ws.last_h_gather_off + slot_i * 16;
+                    write_u64(bytes, lh_off, lh_addr);
+                    write_u32(bytes, lh_off + 8, u32::try_from(slot_i).unwrap_or(0));
+                    write_u32(bytes, lh_off + 12, 0);
+                    for (base_off, pos_off) in [
+                        (mtp_ws.mtp_draft1_qsa_off, *offset),
+                        (mtp_ws.mtp_draft2_qsa_off, *offset + 1),
+                    ] {
+                        let off = base_off + slot_i * QSA_SLOT_DESC_BYTES;
+                        write_u64(bytes, off, kc);
+                        write_u64(bytes, off + 8, vc);
+                        write_u64(bytes, off + 16, pk);
+                        write_u64(bytes, off + 24, bk);
+                        write_u32(bytes, off + 32, pos_off);
+                        write_u32(bytes, off + 36, *max_ctx);
+                        write_u32(bytes, off + 40, (pos_off + 1) / r_idx);
+                        write_u32(bytes, off + 44, 0);
+                    }
                 }
             }
             for (li, layer) in self.layers.iter().enumerate() {
@@ -5041,78 +5231,89 @@ impl<B: Backend> Qwen4Model<B> {
 
             let mut batch = self.ctx.begin_concurrent_batch(false)?;
             Self::register_indirect_caches_k2(&mut batch, caches, mtp_ws)?;
-            let gather_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_gather_off, b * 16)?;
-            self.pipes.mtp_gather_bf16_rows_batched(
-                &mut batch,
-                gather_slots_v,
-                mtp_ws.draft_h_in.view(),
-                b_u32,
-                hc_d,
-            )?;
-            batch.barrier()?;
-            // Draft 1: `(last_h, tok0) -> (draft_h1_out, draft1 into verify_ids[B..2B])`
-            let mtp_d1_slots = mtp_ws
-                .slot_table
-                .slice(mtp_ws.mtp_draft1_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
-            let tok0_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
             let draft1_v = mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?;
             let draft2_v = mtp_ws.verify_ids_buf.slice(2 * b * 4, b * 4)?;
-            let dist_seg_bytes = b * (MTP_SPARSE_DIST_M as usize) * 8;
+            let sparse_m_active = if is_dflash2 {
+                DFLASH2_SPARSE_M as u32
+            } else {
+                MTP_SPARSE_DIST_M
+            };
+            let dist_seg_bytes = b * (sparse_m_active as usize) * 8;
             let sd_bytes = b * std::mem::size_of::<BatchedSampleSlotDesc>();
-            let d1_stoch = if use_stochastic {
-                Some((
-                    mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
-                    mtp_ws.draft_dist_buf.slice(0, dist_seg_bytes)?,
-                    0x11_u32,
-                ))
-            } else {
-                None
+            if !is_dflash2 && let Some(mtp) = self.mtp.as_ref() {
+                let gather_slots_v = mtp_ws.slot_table.slice(mtp_ws.last_h_gather_off, b * 16)?;
+                self.pipes.mtp_gather_bf16_rows_batched(
+                    &mut batch,
+                    gather_slots_v,
+                    mtp_ws.draft_h_in.view(),
+                    b_u32,
+                    hc_d,
+                )?;
+                batch.barrier()?;
+                // Draft 1: `(last_h, tok0) -> (draft_h1_out, draft1 into verify_ids[B..2B])`
+                let mtp_d1_slots = mtp_ws
+                    .slot_table
+                    .slice(mtp_ws.mtp_draft1_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                let tok0_v = mtp_ws.verify_ids_buf.slice(0, b * 4)?;
+                let d1_stoch = if use_stochastic {
+                    Some((
+                        mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
+                        mtp_ws.draft_dist_buf.slice(0, dist_seg_bytes)?,
+                        0x11_u32,
+                    ))
+                } else {
+                    None
+                };
+                mtp.encode_batched_step_sampled(
+                    &mut batch,
+                    &self.pipes,
+                    tc,
+                    &self.embed,
+                    mtp_ws.draft_h_in.view(),
+                    tok0_v,
+                    b_u32,
+                    mtp_d1_slots,
+                    &ws.scratch,
+                    Some(draft1_v),
+                    Some(mtp_ws.draft_h1_out.view()),
+                    d1_stoch,
+                )?;
+                batch.barrier()?;
+                // Draft 2: `(draft_h1_out, draft1) -> draft2 into verify_ids[2B..3B]`
+                let mtp_d2_slots = mtp_ws
+                    .slot_table
+                    .slice(mtp_ws.mtp_draft2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
+                let d2_stoch = if use_stochastic {
+                    Some((
+                        mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
+                        mtp_ws
+                            .draft_dist_buf
+                            .slice(dist_seg_bytes, dist_seg_bytes)?,
+                        0x22_u32,
+                    ))
+                } else {
+                    None
+                };
+                mtp.encode_batched_step_sampled(
+                    &mut batch,
+                    &self.pipes,
+                    tc,
+                    &self.embed,
+                    mtp_ws.draft_h1_out.view(),
+                    draft1_v,
+                    b_u32,
+                    mtp_d2_slots,
+                    &ws.scratch,
+                    Some(draft2_v),
+                    None,
+                    d2_stoch,
+                )?;
+                batch.barrier()?;
+            }
+            let df_cap_view = match (df_model, ws.dflash2_cap_buf.as_ref()) {
+                (Some(df), Some((_, buf))) => Some((df.target_layer_ids(), buf.view())),
+                _ => None,
             };
-            mtp.encode_batched_step_sampled(
-                &mut batch,
-                &self.pipes,
-                tc,
-                &self.embed,
-                mtp_ws.draft_h_in.view(),
-                tok0_v,
-                b_u32,
-                mtp_d1_slots,
-                &ws.scratch,
-                Some(draft1_v),
-                Some(mtp_ws.draft_h1_out.view()),
-                d1_stoch,
-            )?;
-            batch.barrier()?;
-            // Draft 2: `(draft_h1_out, draft1) -> draft2 into verify_ids[2B..3B]`
-            let mtp_d2_slots = mtp_ws
-                .slot_table
-                .slice(mtp_ws.mtp_draft2_qsa_off, b * QSA_SLOT_DESC_BYTES)?;
-            let d2_stoch = if use_stochastic {
-                Some((
-                    mtp_ws.sample_slot_descs.slice(0, sd_bytes)?,
-                    mtp_ws
-                        .draft_dist_buf
-                        .slice(dist_seg_bytes, dist_seg_bytes)?,
-                    0x22_u32,
-                ))
-            } else {
-                None
-            };
-            mtp.encode_batched_step_sampled(
-                &mut batch,
-                &self.pipes,
-                tc,
-                &self.embed,
-                mtp_ws.draft_h1_out.view(),
-                draft1_v,
-                b_u32,
-                mtp_d2_slots,
-                &ws.scratch,
-                Some(draft2_v),
-                None,
-                d2_stoch,
-            )?;
-            batch.barrier()?;
 
             // 40-Layer Verify (`S = 3 * B`)
             self.pipes.embedding_tile(
@@ -5362,6 +5563,23 @@ impl<B: Backend> Qwen4Model<B> {
                 }
                 pending_inj = next_inj;
 
+                if li > 0
+                    && let Some((cap_ids, cap_dst)) = df_cap_view
+                    && let Some(cap_idx) = cap_ids.iter().position(|&id| id + 1 == li)
+                {
+                    self.pipes.dflash_capture_slice_bf16(
+                        &mut batch,
+                        mixed_v,
+                        cap_dst,
+                        DFlashCaptureParams {
+                            s: s3_u32,
+                            d,
+                            num_captures: cap_ids.len() as u32,
+                            cap_idx: cap_idx as u32,
+                        },
+                    )?;
+                }
+
                 match &layer.mixer {
                     Mixer::Gdn(gdn) => {
                         let in_stride_bytes = (gdn.in_proj.out_dim() as usize) * 2;
@@ -5580,14 +5798,31 @@ impl<B: Backend> Qwen4Model<B> {
             if final_h == h_alt_view {
                 std::mem::swap(&mut h_view, &mut h_alt_view);
             }
-            self.pipes.copy_bf16_slice(
-                &mut batch,
-                h_view,
-                mtp_ws.verify_h_out.view(),
-                0,
-                0,
-                s3_u32 * hc_d,
-            )?;
+            if let Some((cap_ids, cap_dst)) = df_cap_view
+                && let Some(cap_idx) = cap_ids.iter().position(|&id| id + 1 == self.layers.len())
+            {
+                self.pipes.dflash_capture_slice_bf16(
+                    &mut batch,
+                    mixed_v,
+                    cap_dst,
+                    DFlashCaptureParams {
+                        s: s3_u32,
+                        d,
+                        num_captures: cap_ids.len() as u32,
+                        cap_idx: cap_idx as u32,
+                    },
+                )?;
+            }
+            if !is_dflash2 {
+                self.pipes.copy_bf16_slice(
+                    &mut batch,
+                    h_view,
+                    mtp_ws.verify_h_out.view(),
+                    0,
+                    0,
+                    s3_u32 * hc_d,
+                )?;
+            }
             self.lm_head
                 .encode_matmul(&self.pipes, &mut batch, mixed_v, logits_v, s3_u32)?;
             batch.barrier()?;
@@ -5612,7 +5847,7 @@ impl<B: Backend> Qwen4Model<B> {
                         b: b_u32,
                         v: self.active_vocab(),
                         use_vocab_map: u32::from(self.vocab_c2o().is_some()),
-                        sparse_m: MTP_SPARSE_DIST_M,
+                        sparse_m: sparse_m_active,
                         stage_salt: 0x33,
                         mode: 1,
                     },
@@ -5630,7 +5865,7 @@ impl<B: Backend> Qwen4Model<B> {
                         b: b_u32,
                         v: self.active_vocab(),
                         use_vocab_map: u32::from(self.vocab_c2o().is_some()),
-                        sparse_m: MTP_SPARSE_DIST_M,
+                        sparse_m: sparse_m_active,
                         stage_salt: 0x44,
                         mode: 1,
                     },
@@ -5648,7 +5883,7 @@ impl<B: Backend> Qwen4Model<B> {
                         b: b_u32,
                         v: self.active_vocab(),
                         use_vocab_map: u32::from(self.vocab_c2o().is_some()),
-                        sparse_m: MTP_SPARSE_DIST_M,
+                        sparse_m: sparse_m_active,
                         stage_salt: 0x55,
                         mode: 2,
                     },
@@ -5673,9 +5908,11 @@ impl<B: Backend> Qwen4Model<B> {
         if let Some(p) = prev_prime.take() {
             p.wait()?;
         }
-        for cache in caches.iter_mut() {
-            if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
-                *offset += 1;
+        if !is_dflash2 {
+            for cache in caches.iter_mut() {
+                if let Some(LayerCache::Qsa { offset, .. }) = cache.mtp_layer.as_mut() {
+                    *offset += 1;
+                }
             }
         }
 
@@ -5866,6 +6103,110 @@ impl<B: Backend> Qwen4Model<B> {
             }
         }
 
+        // Batched DFlash2 finish path: run ONLY sparse GDN reject replay (if any slot rejected
+        // under 1-write) and feed each slot's committed rows of `dflash2_cap_buf` into its
+        // isolated `DFlash2Session`!
+        if let (Some(df), Some(df_list)) = (df_model, df_sessions) {
+            let needs_replay = mtp_ws.use_gdn_1write && gdn_replay_steps.iter().any(|&s| s > 0);
+            if needs_replay {
+                if let Some(ref mut rs_buf) = mtp_ws.replay_steps_buf {
+                    rs_buf.write_slice(&gdn_replay_steps)?;
+                }
+                let bytes = mtp_ws.prime_slot_table.as_mut_bytes()?;
+                for (li, layer) in self.layers.iter().enumerate() {
+                    if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                        continue;
+                    }
+                    for (slot_i, cache) in caches.iter().enumerate() {
+                        let LayerCache::DeltaNet {
+                            recurrent_state, ..
+                        } = &cache.layers[li]
+                        else {
+                            return Err(EngineError::InvalidInput(
+                                "mismatched GDN cache on batched DFlash2 replay".to_owned(),
+                            ));
+                        };
+                        let (Some(src_rec), Some(dst_rec)) = (
+                            mtp_ws.spec1_gdn_rec[li][slot_i].view().gpu_address(),
+                            recurrent_state.view().gpu_address(),
+                        ) else {
+                            return Err(EngineError::InvalidInput(
+                                "missing GPU addresses for batched DFlash2 GDN replay".to_owned(),
+                            ));
+                        };
+                        let off = mtp_ws.gdn_replay_offs[li] + slot_i * GDN_VERIFY2_SLOT_DESC_BYTES;
+                        write_u64(bytes, off, src_rec);
+                        write_u64(bytes, off + 8, dst_rec);
+                    }
+                }
+                let mut batch = self.ctx.begin_concurrent_batch(false)?;
+                Self::register_indirect_caches_k2(&mut batch, caches, mtp_ws)?;
+                if let Some(ref rs_buf) = mtp_ws.replay_steps_buf {
+                    let gdn_replay_p = GdnParams {
+                        s: b_u32,
+                        hk: tc.linear_num_key_heads,
+                        hv: tc.linear_num_value_heads,
+                        d: tc.linear_key_head_dim,
+                        conv_k: tc.linear_conv_kernel_dim,
+                        in_stride: 0,
+                        z_off: 0,
+                        b_off: 0,
+                        a_off: 0,
+                        use_sigmoid: 0,
+                        eps: tc.rms_norm_eps,
+                    };
+                    for (li, layer) in self.layers.iter().enumerate() {
+                        if !matches!(layer.mixer, Mixer::Gdn(_)) {
+                            continue;
+                        }
+                        let rep_slots = mtp_ws
+                            .prime_slot_table
+                            .slice(mtp_ws.gdn_replay_offs[li], b * GDN_VERIFY2_SLOT_DESC_BYTES)?;
+                        let rep_in = mtp_ws.replay_gdn_qkvgb[li]
+                            .as_ref()
+                            .ok_or_else(|| {
+                                EngineError::InvalidInput(
+                                    "missing K=2 GDN replay buffer".to_owned(),
+                                )
+                            })?
+                            .view();
+                        self.pipes.gdn_reject_replay_batched(
+                            &mut batch,
+                            rep_in,
+                            rep_slots,
+                            rs_buf.view(),
+                            gdn_replay_p,
+                            self.gdn_state_dtype.storage_mode(),
+                        )?;
+                    }
+                }
+                batch.commit_and_wait()?;
+            }
+            if let Some((_, ref cap_buf)) = ws.dflash2_cap_buf {
+                let concat_dim = df.config().concat_dim() as usize;
+                let mut cap_all = vec![0_u16; 3 * b * concat_dim];
+                cap_buf.read_into(&mut cap_all)?;
+                let mut slot_rows = Vec::with_capacity(3 * concat_dim);
+                for (slot_i, (df_sess, outcome)) in
+                    df_list.iter_mut().zip(outcomes.iter()).enumerate()
+                {
+                    let committed = usize::from(outcome.accepted_drafts) + 1;
+                    slot_rows.clear();
+                    for seg in 0..committed {
+                        let off = (seg * b + slot_i) * concat_dim;
+                        slot_rows.extend_from_slice(&cap_all[off..off + concat_dim]);
+                    }
+                    df_sess.push_captured_bf16(&slot_rows)?;
+                }
+            }
+            return Ok(outcomes);
+        }
+
+        let Some(mtp) = self.mtp.as_ref() else {
+            return Err(EngineError::InvalidInput(
+                "batched MTP K=2 requested on model without MTP head".to_owned(),
+            ));
+        };
         let has_p1 = !prime1_slots.is_empty();
         let has_p2 = !prime2_slots.is_empty();
         if has_p1 {

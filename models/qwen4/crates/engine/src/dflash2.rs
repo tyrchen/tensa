@@ -3477,4 +3477,294 @@ mod tests {
         assert_eq!(meta_s.accepted_len, 2);
         assert_eq!(&meta_s.accepted_rows[..2], &[0, 4]);
     }
+
+    #[test]
+    fn test_should_run_concurrent_multi_slot_dflash2_proposals_without_cross_contamination() {
+        let h = 128_usize;
+        let inter = 256_usize;
+        let num_layers = 2_usize;
+        let nq = 4_usize;
+        let nk = 2_usize;
+        let hd = 32_usize;
+        let q_dim = nq * hd;
+        let kv_dim = nk * hd;
+        let vocab = 256_usize;
+        let block_size = 4_usize;
+        let window = 16_usize;
+        let ks = 2_usize;
+        let gs = 32_usize;
+        let dyn_dim = 2 * ks * (h / gs);
+        let rank = 64_usize;
+        let top_k = 8_usize;
+        let target_layers = [1_usize, 5_usize];
+        let concat_dim = target_layers.len() * h;
+
+        let dir = std::env::temp_dir().join(format!(
+            "tensa-dflash2-batched-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let _guard = TempDirGuard(dir.clone());
+
+        let cfg_json = serde_json::json!({
+            "hidden_size": h,
+            "intermediate_size": inter,
+            "num_hidden_layers": num_layers,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": hd,
+            "vocab_size": vocab,
+            "block_size": block_size,
+            "rms_norm_eps": 1e-6,
+            "rope_theta": 10000.0,
+            "dflash_config": {
+                "target_layer_ids": target_layers,
+                "mask_token_id": 7,
+                "sliding_window": window,
+                "conv_kernel_size": ks,
+                "conv_group_size": gs,
+                "selector_rank": rank,
+                "selector_top_k": top_k,
+                "is_causal": true
+            }
+        });
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&cfg_json).expect("serialize"),
+        )
+        .expect("write config");
+
+        let mut rng = 0xB47C_4ED0_0001_u64;
+        let mut rand_vec = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let u = ((rng >> 40) as f32) / ((1_u32 << 24) as f32);
+                    (u * 2.0 - 1.0) * scale
+                })
+                .collect()
+        };
+        let mut tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+        let mut push_t = |name: &str, shape: Vec<usize>, vals: &[f32]| {
+            tensors.push((name.to_owned(), shape, bf16_bytes(vals)));
+        };
+        push_t(
+            "fc.weight",
+            vec![h, concat_dim],
+            &rand_vec(h * concat_dim, 0.15),
+        );
+        push_t("hidden_norm.weight", vec![h], &vec![1.0_f32; h]);
+        push_t("norm.weight", vec![h], &vec![1.0_f32; h]);
+        push_t(
+            "candidate_selector.hidden_projection.weight",
+            vec![rank, h],
+            &rand_vec(rank * h, 0.15),
+        );
+        push_t(
+            "candidate_selector.predecessor_codebook",
+            vec![vocab, rank],
+            &rand_vec(vocab * rank, 0.2),
+        );
+        push_t(
+            "candidate_selector.successor_codebook",
+            vec![vocab, rank],
+            &rand_vec(vocab * rank, 0.2),
+        );
+        for l in 0..num_layers {
+            let p = |s: &str| format!("layers.{l}.{s}");
+            push_t(&p("input_layernorm.weight"), vec![h], &vec![1.0_f32; h]);
+            push_t(
+                &p("post_attention_layernorm.weight"),
+                vec![h],
+                &vec![1.0_f32; h],
+            );
+            push_t(
+                &p("attention_conv.base_kernel"),
+                vec![2, ks, h],
+                &rand_vec(2 * ks * h, 0.1),
+            );
+            push_t(
+                &p("attention_conv.kernel_projection.weight"),
+                vec![dyn_dim, h],
+                &rand_vec(dyn_dim * h, 0.1),
+            );
+            push_t(
+                &p("mlp_conv.base_kernel"),
+                vec![2, ks, h],
+                &rand_vec(2 * ks * h, 0.1),
+            );
+            push_t(
+                &p("mlp_conv.kernel_projection.weight"),
+                vec![dyn_dim, h],
+                &rand_vec(dyn_dim * h, 0.1),
+            );
+            push_t(
+                &p("self_attn.q_proj.weight"),
+                vec![q_dim, h],
+                &rand_vec(q_dim * h, 0.15),
+            );
+            push_t(
+                &p("self_attn.k_proj.weight"),
+                vec![kv_dim, h],
+                &rand_vec(kv_dim * h, 0.15),
+            );
+            push_t(
+                &p("self_attn.v_proj.weight"),
+                vec![kv_dim, h],
+                &rand_vec(kv_dim * h, 0.15),
+            );
+            push_t(
+                &p("self_attn.o_proj.weight"),
+                vec![h, q_dim],
+                &rand_vec(h * q_dim, 0.15),
+            );
+            push_t(&p("self_attn.q_norm.weight"), vec![hd], &vec![1.0_f32; hd]);
+            push_t(&p("self_attn.k_norm.weight"), vec![hd], &vec![1.0_f32; hd]);
+            push_t(
+                &p("mlp.gate_proj.weight"),
+                vec![inter, h],
+                &rand_vec(inter * h, 0.15),
+            );
+            push_t(
+                &p("mlp.up_proj.weight"),
+                vec![inter, h],
+                &rand_vec(inter * h, 0.15),
+            );
+            push_t(
+                &p("mlp.down_proj.weight"),
+                vec![h, inter],
+                &rand_vec(h * inter, 0.15),
+            );
+        }
+        let borrowed: Vec<(&str, Vec<usize>, Vec<u8>)> = tensors
+            .iter()
+            .map(|(n, s, b)| (n.as_str(), s.clone(), b.clone()))
+            .collect();
+        write_safetensors(&dir.join("model.safetensors"), &borrowed);
+
+        let tc: TextConfig = serde_json::from_value(serde_json::json!({
+            "hidden_size": h,
+            "num_hidden_layers": 10,
+            "vocab_size": vocab,
+            "num_attention_heads": nq,
+            "num_key_value_heads": nk,
+            "head_dim": hd,
+            "num_experts": 8,
+            "num_experts_per_tok": 2,
+            "moe_intermediate_size": 64,
+            "shared_expert_intermediate_size": 64,
+            "linear_num_key_heads": 4,
+            "linear_num_value_heads": 4,
+            "linear_key_head_dim": 32,
+            "linear_value_head_dim": 32,
+            "rms_norm_eps": 1e-6,
+            "hc_count": 4,
+            "hc_lowrank_dim": 64
+        }))
+        .expect("parse TextConfig");
+
+        let ctx = DefaultBackend::open().expect("open backend");
+        let pipes = Qwen4Kernels::load(&ctx).expect("load kernels");
+        let lm_w = bf16_bytes(&quant_bf16_vec(&rand_vec(vocab * h, 0.4)));
+        let lm_head = LinearWeight::Raw(
+            QuantWeight::from_bf16_bytes(&ctx, &lm_w, vocab, h, 8, 64).expect("lm_head"),
+        );
+        let model = DFlash2Model::load(
+            &ctx,
+            &dir,
+            &tc,
+            rand_vec(h, 0.3),
+            DFlash2WeightFormat::Mxfp4,
+        )
+        .expect("load DFlash2");
+
+        // Create 4 distinct slots with distinct prompt features, anchors, and sampling configs.
+        let slot_ctxs: Vec<Vec<f32>> = (0..4)
+            .map(|i| rand_vec((3 + i) * concat_dim, 0.25))
+            .collect();
+        let slot_embs: Vec<Vec<f32>> = (0..4).map(|_| rand_vec(h, 0.3)).collect();
+        let slot_anchors = [11_u32, 37, 89, 145];
+        let slot_samps = [
+            crate::mtp::SamplingConfig::default(),
+            crate::mtp::SamplingConfig {
+                temperature: 0.7,
+                top_p: 0.9,
+                ..crate::mtp::SamplingConfig::default()
+            },
+            crate::mtp::SamplingConfig::default(),
+            crate::mtp::SamplingConfig {
+                temperature: 1.0,
+                top_p: 0.95,
+                ..crate::mtp::SamplingConfig::default()
+            },
+        ];
+
+        // 1. Solo reference runs (independent per slot)
+        let mut solo_ids = Vec::new();
+        for i in 0..4 {
+            let mut s = model.new_session(&ctx, vocab as u32).expect("solo sess");
+            s.push_captured_flat(&slot_ctxs[i]).expect("push");
+            let mut b = ctx.begin_concurrent_batch(true).expect("batch");
+            model
+                .encode_propose_into(
+                    &ctx,
+                    &pipes,
+                    &mut b,
+                    &mut s,
+                    slot_anchors[i],
+                    &slot_embs[i],
+                    &lm_head,
+                    None,
+                    None,
+                    2,
+                    slot_samps[i],
+                    0x5000 + (i as u32),
+                )
+                .expect("solo encode");
+            b.commit_and_wait().expect("wait");
+            let mut ids = [0_u32; 2];
+            s.s_draft_ids.read_into(&mut ids).expect("read");
+            solo_ids.push(ids);
+        }
+
+        // 2. Concurrent B=4 batched run inside ONE shared GPU command buffer!
+        let mut batched_sessions: Vec<_> = (0..4)
+            .map(|i| {
+                let mut s = model.new_session(&ctx, vocab as u32).expect("batch sess");
+                s.push_captured_flat(&slot_ctxs[i]).expect("push");
+                s
+            })
+            .collect();
+        let mut b_all = ctx.begin_concurrent_batch(true).expect("shared batch");
+        for (i, s) in batched_sessions.iter_mut().enumerate() {
+            model
+                .encode_propose_into(
+                    &ctx,
+                    &pipes,
+                    &mut b_all,
+                    s,
+                    slot_anchors[i],
+                    &slot_embs[i],
+                    &lm_head,
+                    None,
+                    None,
+                    2,
+                    slot_samps[i],
+                    0x5000 + (i as u32),
+                )
+                .expect("batched encode");
+        }
+        b_all.commit_and_wait().expect("wait shared");
+        for (i, s) in batched_sessions.iter().enumerate() {
+            let mut ids = [0_u32; 2];
+            s.s_draft_ids.read_into(&mut ids).expect("read");
+            assert_eq!(
+                ids, solo_ids[i],
+                "batched DFlash2 slot {i} diverged from solo reference (cross-slot contamination!)"
+            );
+        }
+    }
 }
