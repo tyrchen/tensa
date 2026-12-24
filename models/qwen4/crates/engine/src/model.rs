@@ -187,6 +187,17 @@ pub(crate) enum MoeRoutedWeights<B: Backend> {
         gu: MarlinWeight<B>,
         down: MarlinWeight<B>,
     },
+    /// OCP MXFP4 (`E2M1` + `UE8M0` per 32 elements) routed 256-expert stacks for Metal 4.1
+    /// hardware multi-plane NAX (`S >= 17`) and compact active-expert QMV (`S = 2..16`)
+    /// (`clade:DES-474` Phase 2).
+    Mxfp4 {
+        switch_gate_w: B::Buffer,
+        switch_gate_s: B::Buffer,
+        switch_up_w: B::Buffer,
+        switch_up_s: B::Buffer,
+        switch_down_w: B::Buffer,
+        switch_down_s: B::Buffer,
+    },
     /// Bounded SLRU GPU Slab Expert Cache (`clade:RES-236` P0-2): routed expert weights live in
     /// the model's shared [`ExpertSlabCache`] and are paged on demand via 64-bit GPU pointers.
     Paged { layer_idx: usize },
@@ -221,6 +232,21 @@ impl<B: Backend> MoeRoutedWeights<B> {
                 v.push(&gu.sb_marlin);
                 v.push(&down.w_marlin);
                 v.push(&down.sb_marlin);
+            }
+            Self::Mxfp4 {
+                switch_gate_w,
+                switch_gate_s,
+                switch_up_w,
+                switch_up_s,
+                switch_down_w,
+                switch_down_s,
+            } => {
+                v.push(switch_gate_w);
+                v.push(switch_gate_s);
+                v.push(switch_up_w);
+                v.push(switch_up_s);
+                v.push(switch_down_w);
+                v.push(switch_down_s);
             }
             Self::Paged { .. } => {}
         }
@@ -1301,6 +1327,91 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 converted_tensors = converted,
                 elapsed_ms = t_mx.elapsed().as_secs_f64() * 1e3,
                 "selective on-load MXFP/Int4Row shared projection requantization complete"
+            );
+        }
+
+        // Optional on-load GPU requantization of routed 256-expert MoE stacks to OCP MXFP4
+        // via `TENSA_MOE_FORMAT=mxfp4` (`clade:DES-474` Phase 2). Converts layer-by-layer so
+        // affine source stacks drop immediately with negligible peak-RAM overhead (~380 MiB).
+        let moe_mxfp4 = std::env::var("TENSA_MOE_FORMAT")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("mxfp4"));
+        if moe_mxfp4 && pipes.has_mxfp() {
+            let t_moe_mx = Instant::now();
+            let mut moe_converted = 0_usize;
+            let gu_rows = tc.num_experts * tc.moe_intermediate_size;
+            let dn_rows = tc.num_experts * tc.hidden_size;
+            for l in &mut layers {
+                let new_routed = match &l.mlp.routed {
+                    MoeRoutedWeights::Raw {
+                        switch_gate_w,
+                        switch_gate_s,
+                        switch_gate_b,
+                        switch_up_w,
+                        switch_up_s,
+                        switch_up_b,
+                        switch_down_w,
+                        switch_down_s,
+                        switch_down_b,
+                    } => {
+                        let mut batch = ctx.begin_batch()?;
+                        let (gw, gs) = pipes.requantize_moe_raw_to_mxfp4(
+                            &*ctx,
+                            &mut batch,
+                            switch_gate_w.view(),
+                            switch_gate_s.view(),
+                            switch_gate_b.view(),
+                            gu_rows,
+                            tc.hidden_size,
+                            4,
+                            64,
+                        )?;
+                        let (uw, us) = pipes.requantize_moe_raw_to_mxfp4(
+                            &*ctx,
+                            &mut batch,
+                            switch_up_w.view(),
+                            switch_up_s.view(),
+                            switch_up_b.view(),
+                            gu_rows,
+                            tc.hidden_size,
+                            4,
+                            64,
+                        )?;
+                        let (dw, ds) = pipes.requantize_moe_raw_to_mxfp4(
+                            &*ctx,
+                            &mut batch,
+                            switch_down_w.view(),
+                            switch_down_s.view(),
+                            switch_down_b.view(),
+                            dn_rows,
+                            tc.moe_intermediate_size,
+                            4,
+                            64,
+                        )?;
+                        batch.commit_and_wait()?;
+                        Some(MoeRoutedWeights::Mxfp4 {
+                            switch_gate_w: gw,
+                            switch_gate_s: gs,
+                            switch_up_w: uw,
+                            switch_up_s: us,
+                            switch_down_w: dw,
+                            switch_down_s: ds,
+                        })
+                    }
+                    MoeRoutedWeights::Marlin { .. }
+                    | MoeRoutedWeights::Mxfp4 { .. }
+                    | MoeRoutedWeights::Paged { .. } => None,
+                };
+                if let Some(m) = new_routed {
+                    l.mlp.routed = m;
+                    moe_converted += 1;
+                }
+            }
+            tracing::info!(
+                metal41_nax = pipes.has_metal41_mxfp_nax(),
+                converted_layers = moe_converted,
+                elapsed_ms = t_moe_mx.elapsed().as_secs_f64() * 1e3,
+                "on-load OCP MXFP4 routed MoE requantization complete"
             );
         }
 
@@ -14759,30 +14870,21 @@ pub(crate) fn encode_moe_block<B: Backend>(
         return Ok(true);
     }
 
-    let MoeRoutedWeights::Raw {
-        switch_gate_w,
-        switch_gate_s,
-        switch_gate_b,
-        switch_up_w,
-        switch_up_s,
-        switch_up_b,
-        switch_down_w,
-        switch_down_s,
-        switch_down_b,
-    } = &mlp.routed
-    else {
+    let is_mxfp4_routed = matches!(&mlp.routed, MoeRoutedWeights::Mxfp4 { .. });
+    if matches!(&mlp.routed, MoeRoutedWeights::Paged { .. }) {
         return Err(EngineError::InvalidInput(
             "paged MoE layer requires encode_moe_block_paged (solo decode/prefill/MTP path)"
                 .to_owned(),
         ));
-    };
+    }
 
     let use_fused_shared = match &mlp.shared_gate_up {
         LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_m(s, q.bits, mlp.shared_gate.bits),
         LinearWeight::Marlin(_) | LinearWeight::Mxfp(_) => false,
     };
     let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
-    let fuse_shared_down = use_fused_shared
+    let fuse_shared_down = !is_mxfp4_routed
+        && use_fused_shared
         && match &mlp.shared_down {
             LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_down(
                 moe_p,
@@ -14826,7 +14928,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     }
     batch.barrier()?;
 
-    let use_grouped_moe = pipes.prefer_grouped_moe(s) && scratch.max_s >= 4;
+    let use_grouped_moe = pipes.prefer_grouped_moe(s) && scratch.max_s >= 2;
     let fuse_topk_bucket_sort =
         use_grouped_moe && !fuse_router_topk && pipes.can_fuse_moe_topk_bucket_sort(moe_p);
 
@@ -14873,103 +14975,177 @@ pub(crate) fn encode_moe_block<B: Backend>(
         mlp.shared_down
             .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
     }
-    if use_grouped_moe {
-        let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
-        let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
-        let expert_out_v = a.view(scratch.moe_expert_out)?;
-        if fuse_topk_bucket_sort {
-            pipes.moe_grouped_prefill_4b_presorted(
-                batch,
-                mixed_v,
-                moe_idx_v,
-                moe_w_v,
-                switch_gate_w.view(),
-                switch_gate_s.view(),
-                switch_gate_b.view(),
-                switch_up_w.view(),
-                switch_up_s.view(),
-                switch_up_b.view(),
-                switch_down_w.view(),
-                switch_down_s.view(),
-                switch_down_b.view(),
-                sh_out_v,
-                sh_gate_v,
-                expert_offsets_v,
-                sorted_slots_v,
-                moe_inter_v,
-                expert_out_v,
-                block_out_v,
-                moe_p,
-            )?;
-        } else {
-            pipes.moe_grouped_prefill_4b(
-                batch,
-                mixed_v,
-                moe_idx_v,
-                moe_w_v,
-                switch_gate_w.view(),
-                switch_gate_s.view(),
-                switch_gate_b.view(),
-                switch_up_w.view(),
-                switch_up_s.view(),
-                switch_up_b.view(),
-                switch_down_w.view(),
-                switch_down_s.view(),
-                switch_down_b.view(),
-                sh_out_v,
-                sh_gate_v,
-                expert_offsets_v,
-                sorted_slots_v,
-                moe_inter_v,
-                expert_out_v,
-                block_out_v,
-                moe_p,
-            )?;
+    match &mlp.routed {
+        MoeRoutedWeights::Mxfp4 {
+            switch_gate_w,
+            switch_gate_s,
+            switch_up_w,
+            switch_up_s,
+            switch_down_w,
+            switch_down_s,
+        } => {
+            if use_grouped_moe {
+                let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
+                let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
+                let expert_out_v = a.view(scratch.moe_expert_out)?;
+                pipes.moe_grouped_mxfp4_and_combine(
+                    batch,
+                    mixed_v,
+                    moe_idx_v,
+                    moe_w_v,
+                    switch_gate_w.view(),
+                    switch_gate_s.view(),
+                    switch_up_w.view(),
+                    switch_up_s.view(),
+                    switch_down_w.view(),
+                    switch_down_s.view(),
+                    sh_out_v,
+                    sh_gate_v,
+                    expert_offsets_v,
+                    sorted_slots_v,
+                    moe_inter_v,
+                    expert_out_v,
+                    block_out_v,
+                    moe_p,
+                    fuse_topk_bucket_sort,
+                )?;
+            } else {
+                pipes.moe_decode_and_combine_mxfp4(
+                    batch,
+                    mixed_v,
+                    moe_idx_v,
+                    moe_w_v,
+                    switch_gate_w.view(),
+                    switch_gate_s.view(),
+                    switch_up_w.view(),
+                    switch_up_s.view(),
+                    switch_down_w.view(),
+                    switch_down_s.view(),
+                    sh_out_v,
+                    sh_gate_v,
+                    moe_inter_v,
+                    block_out_v,
+                    moe_p,
+                )?;
+            }
+            batch.barrier()?;
+            return Ok(false);
         }
-    } else {
-        pipes.moe_gate_up_swiglu_4b(
-            batch,
-            mixed_v,
-            moe_idx_v,
-            switch_gate_w.view(),
-            switch_gate_s.view(),
-            switch_gate_b.view(),
-            switch_up_w.view(),
-            switch_up_s.view(),
-            switch_up_b.view(),
-            moe_inter_v,
-            moe_p,
-        )?;
-        batch.barrier()?;
-        if fuse_shared_down && let LinearWeight::Raw(sh_down_q) = &mlp.shared_down {
-            pipes.moe_down_shared_combine(
-                batch,
-                moe_inter_v,
-                moe_idx_v,
-                moe_w_v,
-                switch_down_w.view(),
-                switch_down_s.view(),
-                switch_down_b.view(),
-                sh_act_v,
-                sh_down_q.as_view(),
-                sh_gate_v,
-                block_out_v,
-                moe_p,
-            )?;
-        } else {
-            pipes.moe_down_combine_4b(
-                batch,
-                moe_inter_v,
-                moe_idx_v,
-                moe_w_v,
-                switch_down_w.view(),
-                switch_down_s.view(),
-                switch_down_b.view(),
-                sh_out_v,
-                sh_gate_v,
-                block_out_v,
-                moe_p,
-            )?;
+        MoeRoutedWeights::Raw {
+            switch_gate_w,
+            switch_gate_s,
+            switch_gate_b,
+            switch_up_w,
+            switch_up_s,
+            switch_up_b,
+            switch_down_w,
+            switch_down_s,
+            switch_down_b,
+        } => {
+            if use_grouped_moe {
+                let expert_offsets_v = a.view(scratch.moe_expert_offsets)?;
+                let sorted_slots_v = a.view(scratch.moe_sorted_slots)?;
+                let expert_out_v = a.view(scratch.moe_expert_out)?;
+                if fuse_topk_bucket_sort {
+                    pipes.moe_grouped_prefill_4b_presorted(
+                        batch,
+                        mixed_v,
+                        moe_idx_v,
+                        moe_w_v,
+                        switch_gate_w.view(),
+                        switch_gate_s.view(),
+                        switch_gate_b.view(),
+                        switch_up_w.view(),
+                        switch_up_s.view(),
+                        switch_up_b.view(),
+                        switch_down_w.view(),
+                        switch_down_s.view(),
+                        switch_down_b.view(),
+                        sh_out_v,
+                        sh_gate_v,
+                        expert_offsets_v,
+                        sorted_slots_v,
+                        moe_inter_v,
+                        expert_out_v,
+                        block_out_v,
+                        moe_p,
+                    )?;
+                } else {
+                    pipes.moe_grouped_prefill_4b(
+                        batch,
+                        mixed_v,
+                        moe_idx_v,
+                        moe_w_v,
+                        switch_gate_w.view(),
+                        switch_gate_s.view(),
+                        switch_gate_b.view(),
+                        switch_up_w.view(),
+                        switch_up_s.view(),
+                        switch_up_b.view(),
+                        switch_down_w.view(),
+                        switch_down_s.view(),
+                        switch_down_b.view(),
+                        sh_out_v,
+                        sh_gate_v,
+                        expert_offsets_v,
+                        sorted_slots_v,
+                        moe_inter_v,
+                        expert_out_v,
+                        block_out_v,
+                        moe_p,
+                    )?;
+                }
+            } else {
+                pipes.moe_gate_up_swiglu_4b(
+                    batch,
+                    mixed_v,
+                    moe_idx_v,
+                    switch_gate_w.view(),
+                    switch_gate_s.view(),
+                    switch_gate_b.view(),
+                    switch_up_w.view(),
+                    switch_up_s.view(),
+                    switch_up_b.view(),
+                    moe_inter_v,
+                    moe_p,
+                )?;
+                batch.barrier()?;
+                if fuse_shared_down && let LinearWeight::Raw(sh_down_q) = &mlp.shared_down {
+                    pipes.moe_down_shared_combine(
+                        batch,
+                        moe_inter_v,
+                        moe_idx_v,
+                        moe_w_v,
+                        switch_down_w.view(),
+                        switch_down_s.view(),
+                        switch_down_b.view(),
+                        sh_act_v,
+                        sh_down_q.as_view(),
+                        sh_gate_v,
+                        block_out_v,
+                        moe_p,
+                    )?;
+                } else {
+                    pipes.moe_down_combine_4b(
+                        batch,
+                        moe_inter_v,
+                        moe_idx_v,
+                        moe_w_v,
+                        switch_down_w.view(),
+                        switch_down_s.view(),
+                        switch_down_b.view(),
+                        sh_out_v,
+                        sh_gate_v,
+                        block_out_v,
+                        moe_p,
+                    )?;
+                }
+            }
+        }
+        MoeRoutedWeights::Marlin { .. } | MoeRoutedWeights::Paged { .. } => {
+            return Err(EngineError::InvalidInput(
+                "unexpected MoE routed weight variant in encode_moe_block".to_owned(),
+            ));
         }
     }
     batch.barrier()?;

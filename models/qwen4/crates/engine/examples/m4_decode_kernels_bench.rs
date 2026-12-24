@@ -15,7 +15,7 @@ use std::time::Instant;
 
 use anyhow::Result;
 use qwen4_rs_backend::{
-    Backend, CommandList, DeviceBuffer, MoeParams, Placement, QuantWeight, Qwen4Kernels,
+    Backend, CommandList, DeviceBuffer, MoeParams, MxfpFormat, Placement, QuantWeight, Qwen4Kernels,
 };
 use qwen4_rs_conformance::support::{bf16_buffer, upload_quant};
 use qwen4_rs_engine::DefaultBackend;
@@ -334,6 +334,265 @@ fn bench_argmax<B: Backend>(ctx: &B, pipes: &Qwen4Kernels<B>, rng: &mut Rng) -> 
 }
 
 #[allow(clippy::print_stdout)]
+fn bench_moe_scaling_and_mxfp<B: Backend>(
+    ctx: &B,
+    pipes: &Qwen4Kernels<B>,
+    rng: &mut Rng,
+) -> Result<()> {
+    let gate = quant(ctx, rng, EXPERTS * MOE_INTER, HIDDEN, 4)?;
+    let up = quant(ctx, rng, EXPERTS * MOE_INTER, HIDDEN, 4)?;
+    let down = quant(ctx, rng, EXPERTS * HIDDEN, MOE_INTER, 4)?;
+    wire_quant(ctx, &[&gate, &up, &down])?;
+
+    let (gw_mx, gs_mx, uw_mx, us_mx, dw_mx, ds_mx) = if pipes.has_mxfp() {
+        let mut rq = ctx.begin_batch()?;
+        let (gw, gs) = pipes.requantize_moe_raw_to_mxfp4(
+            ctx,
+            &mut rq,
+            gate.w_q.view(),
+            gate.scales.view(),
+            gate.biases.view(),
+            EXPERTS * MOE_INTER,
+            HIDDEN,
+            4,
+            GROUP,
+        )?;
+        let (uw, us) = pipes.requantize_moe_raw_to_mxfp4(
+            ctx,
+            &mut rq,
+            up.w_q.view(),
+            up.scales.view(),
+            up.biases.view(),
+            EXPERTS * MOE_INTER,
+            HIDDEN,
+            4,
+            GROUP,
+        )?;
+        let (dw, ds) = pipes.requantize_moe_raw_to_mxfp4(
+            ctx,
+            &mut rq,
+            down.w_q.view(),
+            down.scales.view(),
+            down.biases.view(),
+            EXPERTS * HIDDEN,
+            MOE_INTER,
+            4,
+            GROUP,
+        )?;
+        rq.commit_and_wait()?;
+        wire(ctx, &[&gw, &gs, &uw, &us, &dw, &ds])?;
+        (Some(gw), Some(gs), Some(uw), Some(us), Some(dw), Some(ds))
+    } else {
+        (None, None, None, None, None, None)
+    };
+
+    println!("{}", "-".repeat(67));
+    println!("MoE routed scaling (realistic ~50% overlap at S=2..8; uniform at S>=32):");
+    for s in [1_u32, 2, 3, 4, 5, 6, 7, 8, 64, 512] {
+        let s_us = s as usize;
+        let x = bf16_buffer(ctx, &rng.normal(s_us * HIDDEN as usize, 0.25))?;
+        let sh_out = bf16_buffer(ctx, &rng.normal(s_us * HIDDEN as usize, 0.2))?;
+        let sh_gate = bf16_buffer(ctx, &rng.normal(s_us, 0.5))?;
+        let inter = ctx.alloc_buffer(s_us * (TOP_K * MOE_INTER) as usize * 2, Placement::Device)?;
+        let exp_out = ctx.alloc_buffer(s_us * (TOP_K * HIDDEN) as usize * 2, Placement::Device)?;
+        let offsets = ctx.alloc_buffer(((EXPERTS as usize) * 2 + 2) * 4, Placement::Device)?;
+        let slots = ctx.alloc_buffer(s_us * (TOP_K as usize) * 4, Placement::Device)?;
+        let out = ctx.alloc_buffer(s_us * (HIDDEN as usize) * 2, Placement::Device)?;
+
+        // Build ROUTINGS sets of [s, top_k] IDs with ~50% adjacent-token overlap (realistic
+        // speculative verify routing on Qwen4-35B!).
+        let mut route_sets = Vec::with_capacity(8);
+        let weights = vec![1.0_f32 / TOP_K as f32; s_us * TOP_K as usize];
+        let w_buf = ctx.buffer_from_slice(&weights)?;
+        for r in 0..8_usize {
+            let mut ids = Vec::with_capacity(s_us * TOP_K as usize);
+            let mut prev = vec![0_i32; TOP_K as usize];
+            for (k, slot_e) in prev.iter_mut().enumerate() {
+                *slot_e = ((r * 31 + k * 17) % EXPERTS as usize) as i32;
+            }
+            for t in 0..s_us {
+                if t > 0 && s <= 16 {
+                    // Keep 4 experts from previous token, rotate 4 new experts (~50% overlap).
+                    for (k, slot_e) in prev.iter_mut().enumerate().skip(4) {
+                        *slot_e = ((r * 31 + t * 19 + k * 23) % EXPERTS as usize) as i32;
+                    }
+                } else if t > 0 {
+                    for (k, slot_e) in prev.iter_mut().enumerate() {
+                        *slot_e = ((r * 31 + t * 13 + k * 29) % EXPERTS as usize) as i32;
+                    }
+                }
+                ids.extend_from_slice(&prev);
+            }
+            route_sets.push(ctx.buffer_from_slice(&ids)?);
+        }
+
+        let params = MoeParams {
+            s,
+            d: HIDDEN,
+            i: MOE_INTER,
+            e: EXPERTS,
+            top_k: TOP_K,
+            g: GROUP,
+        };
+        let approx_bytes = 3.0 * f64::from(s * TOP_K) * quant_bytes(MOE_INTER, HIDDEN, 4);
+
+        if s <= 8 {
+            let us = time_op(ctx, |b, i| {
+                let ids = &route_sets[i % route_sets.len()];
+                pipes.moe_gate_up_swiglu_4b(
+                    b,
+                    x.view(),
+                    ids.view(),
+                    gate.w_q.view(),
+                    gate.scales.view(),
+                    gate.biases.view(),
+                    up.w_q.view(),
+                    up.scales.view(),
+                    up.biases.view(),
+                    inter.view(),
+                    params,
+                )?;
+                b.barrier()?;
+                Ok(pipes.moe_down_combine_4b(
+                    b,
+                    inter.view(),
+                    ids.view(),
+                    w_buf.view(),
+                    down.w_q.view(),
+                    down.scales.view(),
+                    down.biases.view(),
+                    sh_out.view(),
+                    sh_gate.view(),
+                    out.view(),
+                    params,
+                )?)
+            })?;
+            report(&format!("moe affine UNGROUPED s={s}"), us, approx_bytes);
+        }
+        if s >= 2 {
+            let us = time_op(ctx, |b, i| {
+                let ids = &route_sets[i % route_sets.len()];
+                Ok(pipes.moe_grouped_prefill_4b(
+                    b,
+                    x.view(),
+                    ids.view(),
+                    w_buf.view(),
+                    gate.w_q.view(),
+                    gate.scales.view(),
+                    gate.biases.view(),
+                    up.w_q.view(),
+                    up.scales.view(),
+                    up.biases.view(),
+                    down.w_q.view(),
+                    down.scales.view(),
+                    down.biases.view(),
+                    sh_out.view(),
+                    sh_gate.view(),
+                    offsets.view(),
+                    slots.view(),
+                    inter.view(),
+                    exp_out.view(),
+                    out.view(),
+                    params,
+                )?)
+            })?;
+            report(&format!("moe affine GROUPED   s={s}"), us, approx_bytes);
+        }
+        if let (Some(gw), Some(gs), Some(uw), Some(us_b), Some(dw), Some(ds)) =
+            (&gw_mx, &gs_mx, &uw_mx, &us_mx, &dw_mx, &ds_mx)
+        {
+            let us = time_op(ctx, |b, i| {
+                let ids = &route_sets[i % route_sets.len()];
+                if s == 1 {
+                    Ok(pipes.moe_decode_and_combine_mxfp4(
+                        b,
+                        x.view(),
+                        ids.view(),
+                        w_buf.view(),
+                        gw.view(),
+                        gs.view(),
+                        uw.view(),
+                        us_b.view(),
+                        dw.view(),
+                        ds.view(),
+                        sh_out.view(),
+                        sh_gate.view(),
+                        inter.view(),
+                        out.view(),
+                        params,
+                    )?)
+                } else {
+                    Ok(pipes.moe_grouped_mxfp4_and_combine(
+                        b,
+                        x.view(),
+                        ids.view(),
+                        w_buf.view(),
+                        gw.view(),
+                        gs.view(),
+                        uw.view(),
+                        us_b.view(),
+                        dw.view(),
+                        ds.view(),
+                        sh_out.view(),
+                        sh_gate.view(),
+                        offsets.view(),
+                        slots.view(),
+                        inter.view(),
+                        exp_out.view(),
+                        out.view(),
+                        params,
+                        false,
+                    )?)
+                }
+            })?;
+            report(&format!("moe MXFP4            s={s}"), us, approx_bytes);
+        }
+    }
+
+    if pipes.has_mxfp() {
+        println!("{}", "-".repeat(67));
+        println!("Dense [8192 x 2048] Affine-4b vs MXFP4 vs W4A8 across M:");
+        let q = quant(ctx, rng, 8192, 2048, 4)?;
+        let mut rq = ctx.begin_batch()?;
+        let mx4 = pipes.requantize_to_mxfp(ctx, &mut rq, &q, MxfpFormat::Mxfp4)?;
+        let w4a8 = pipes.requantize_to_mxfp(ctx, &mut rq, &q, MxfpFormat::Int4Row)?;
+        rq.commit_and_wait()?;
+        wire_quant(ctx, &[&q])?;
+        wire(ctx, &[&mx4.w_q, &mx4.scales, &w4a8.w_q, &w4a8.scales])?;
+        for m in [1_u32, 4, 8, 64, 512] {
+            let x = bf16_buffer(ctx, &rng.normal((m * 2048) as usize, 0.25))?;
+            let y = ctx.alloc_buffer((m * 8192) as usize * 2, Placement::Device)?;
+            let bytes = quant_bytes(8192, 2048, 4);
+            let us_aff = time_op(ctx, |b, _| {
+                Ok(pipes.qmv_or_qmm(b, x.view(), q.as_view(), y.view(), m)?)
+            })?;
+            let us_mx4 = time_op(ctx, |b, _| {
+                Ok(pipes.mxfp_matmul(b, x.view(), mx4.as_view(), y.view(), m)?)
+            })?;
+            let us_w4a8 = time_op(ctx, |b, _| {
+                Ok(pipes.mxfp_matmul(b, x.view(), w4a8.as_view(), y.view(), m)?)
+            })?;
+            report(
+                &format!("dense affine 4b m={m:<3} [8192 x 2048]"),
+                us_aff,
+                bytes,
+            );
+            report(
+                &format!("dense MXFP4     m={m:<3} [8192 x 2048]"),
+                us_mx4,
+                bytes,
+            );
+            report(
+                &format!("dense W4A8      m={m:<3} [8192 x 2048]"),
+                us_w4a8,
+                bytes,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::print_stdout)]
 fn main() -> Result<()> {
     let ctx = DefaultBackend::open()?;
     let pipes = Qwen4Kernels::load(&ctx)?;
@@ -350,5 +609,6 @@ fn main() -> Result<()> {
     bench_routed_experts(&ctx, &pipes, &mut rng)?;
     bench_shared_expert(&ctx, &pipes, &mut rng)?;
     bench_argmax(&ctx, &pipes, &mut rng)?;
+    bench_moe_scaling_and_mxfp(&ctx, &pipes, &mut rng)?;
     Ok(())
 }

@@ -1281,6 +1281,157 @@ impl<B: Backend> Qwen4Kernels<B> {
         mxfp.mxfp4_swiglu(batch, x, w_gate, w_up, y, m)
     }
 
+    /// Requantizes a 3D stacked affine MoE expert weight tensor `[E * rows, K]` directly to
+    /// OCP MXFP4 `(w_q [E * rows, K/2], scales [E * rows, K/32])` on GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] when MXFP kernels are unavailable or shape is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub fn requantize_moe_raw_to_mxfp4(
+        &self,
+        dev: &B,
+        batch: &mut B::Batch,
+        src_w: B::View<'_>,
+        src_s: B::View<'_>,
+        src_b: B::View<'_>,
+        total_rows: u32,
+        k: u32,
+        bits: u32,
+        group_size: u32,
+    ) -> Result<(B::Buffer, B::Buffer)> {
+        let Some(mxfp) = &self.mxfp else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "requantize_moe_raw_to_mxfp4",
+                reason: "MXFP kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mxfp.requantize_moe_raw_to_mxfp4(
+            dev, batch, src_w, src_s, src_b, total_rows, k, bits, group_size,
+        )
+    }
+
+    /// Encodes `S=1` decode MXFP4 MoE `gate+up+SwiGLU` -> barrier -> `down+shared_combine`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] when MXFP kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_decode_and_combine_mxfp4(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        inter_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(mxfp) = &self.mxfp else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_decode_and_combine_mxfp4",
+                reason: "MXFP kernels unavailable on this backend".to_owned(),
+            });
+        };
+        mxfp.moe_decode_and_combine_mxfp4(
+            batch,
+            x,
+            top_idx,
+            top_weights,
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+            shared_out,
+            shared_gate_logit,
+            inter_buf,
+            out,
+            params,
+        )
+    }
+
+    /// Encodes `S >= 2` grouped MXFP4 MoE (`compact_qmv_mxfp4` for `S <= 16` or M1–M4; Metal 4.1
+    /// hardware multi-plane FP4 NAX for `S >= 17`) followed by `moe_combine_shared`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] when MXFP kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_grouped_mxfp4_and_combine(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+        presorted: bool,
+    ) -> Result<()> {
+        let Some(mxfp) = &self.mxfp else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_grouped_mxfp4_and_combine",
+                reason: "MXFP kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if !presorted {
+            batch.set_kernel(&self.moe_bucket_sort)?;
+            batch.set_buffer(0, top_idx)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_bytes(3, &params)?;
+            batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+            batch.barrier()?;
+        }
+        mxfp.moe_grouped_mxfp4(
+            batch,
+            x,
+            expert_offsets,
+            sorted_slots,
+            top_weights,
+            gate_w,
+            gate_s,
+            up_w,
+            up_s,
+            down_w,
+            down_s,
+            inter_buf,
+            expert_out_buf,
+            params,
+        )?;
+        batch.barrier()?;
+
+        batch.set_kernel(&self.moe_combine_shared)?;
+        batch.set_buffer(0, expert_out_buf)?;
+        batch.set_buffer(1, shared_out)?;
+        batch.set_buffer(2, shared_gate_logit)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &params)?;
+        let d4 = (params.d as usize) / 4;
+        batch.dispatch_threads((d4, params.s as usize, 1), (d4.min(256), 1, 1))
+    }
+
     /// Encodes affine re-quantization of `params.n` rows from `(src_bits, src_g)` into
     /// `(dst_bits, 64)`, reading `src_*` and writing `dst_*`.
     ///

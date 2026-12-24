@@ -2,11 +2,14 @@
 //! launchers (`clade:RES-236` P0-3).
 
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, QuantWeight,
-    Result,
+    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
+    QuantWeight, Result,
 };
 
-use crate::mxfp::{MxfpFormat, MxfpMatParams, MxfpWeight, MxfpWeightView, RequantMxParams};
+use crate::{
+    mxfp::{MxfpFormat, MxfpMatParams, MxfpWeight, MxfpWeightView, RequantMxParams},
+    params::MoeParams,
+};
 
 /// Optional MXFP4 / MXFP8 / Int4Row (W4A8) kernels loaded from Qwen4's shader library.
 ///
@@ -30,6 +33,12 @@ pub(crate) struct MxfpKernels<B: Backend> {
     int4_row_nax_w4a8_64x64: Option<B::Kernel>,
     mxfp4_nax_swiglu_16x64: Option<B::Kernel>,
     mxfp4_nax_swiglu_64x64: Option<B::Kernel>,
+    moe_gate_up_swiglu_mxfp4: B::Kernel,
+    moe_down_combine_mxfp4: B::Kernel,
+    moe_compact_qmv_gate_up_mxfp4: B::Kernel,
+    moe_compact_qmv_down_mxfp4: B::Kernel,
+    moe_grouped_gate_up_swiglu_mxfp4_nax: Option<B::Kernel>,
+    moe_grouped_down_mxfp4_nax: Option<B::Kernel>,
 }
 
 impl<B: Backend> MxfpKernels<B> {
@@ -44,6 +53,10 @@ impl<B: Backend> MxfpKernels<B> {
         let mxfp8_simt = lib.kernel("mxfp8_simt_q512_bf16").ok()?;
         let int4_row_simt = lib.kernel("int4_row_simt_q512_bf16").ok()?;
         let mxfp4_simt_swiglu = lib.kernel("mxfp4_simt_swiglu_bf16").ok()?;
+        let moe_gate_up_swiglu_mxfp4 = lib.kernel("moe_gate_up_swiglu_mxfp4").ok()?;
+        let moe_down_combine_mxfp4 = lib.kernel("moe_down_combine_mxfp4").ok()?;
+        let moe_compact_qmv_gate_up_mxfp4 = lib.kernel("moe_compact_qmv_gate_up_mxfp4").ok()?;
+        let moe_compact_qmv_down_mxfp4 = lib.kernel("moe_compact_qmv_down_mxfp4").ok()?;
         Some(Self {
             requant_mxfp4,
             requant_mxfp8,
@@ -60,6 +73,14 @@ impl<B: Backend> MxfpKernels<B> {
             int4_row_nax_w4a8_64x64: lib.kernel("int4_row_nax_w4a8_64x64_bf16").ok(),
             mxfp4_nax_swiglu_16x64: lib.kernel("mxfp4_nax_swiglu_16x64_bf16").ok(),
             mxfp4_nax_swiglu_64x64: lib.kernel("mxfp4_nax_swiglu_64x64_bf16").ok(),
+            moe_gate_up_swiglu_mxfp4,
+            moe_down_combine_mxfp4,
+            moe_compact_qmv_gate_up_mxfp4,
+            moe_compact_qmv_down_mxfp4,
+            moe_grouped_gate_up_swiglu_mxfp4_nax: lib
+                .kernel("moe_grouped_gate_up_swiglu_mxfp4_nax")
+                .ok(),
+            moe_grouped_down_mxfp4_nax: lib.kernel("moe_grouped_down_mxfp4_nax").ok(),
         })
     }
 
@@ -360,5 +381,179 @@ impl<B: Backend> MxfpKernels<B> {
         batch.set_buffer(5, y)?;
         batch.set_bytes(6, &params)?;
         batch.dispatch_threadgroups((n_usize.div_ceil(8), m_usize, 1), (128, 1, 1))
+    }
+
+    /// Requantizes a 3D stacked affine MoE expert weight tensor `[E * rows, K]` directly to
+    /// OCP MXFP4 `(w_q [E * rows, K/2], scales [E * rows, K/32])` on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn requantize_moe_raw_to_mxfp4(
+        &self,
+        dev: &B,
+        batch: &mut B::Batch,
+        src_w: B::View<'_>,
+        src_s: B::View<'_>,
+        src_b: B::View<'_>,
+        total_rows: u32,
+        k: u32,
+        bits: u32,
+        group_size: u32,
+    ) -> Result<(B::Buffer, B::Buffer)> {
+        if total_rows == 0 || k == 0 || !k.is_multiple_of(32) || !matches!(group_size, 64 | 128) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "requantize_moe_raw_to_mxfp4",
+                reason: format!("invalid shape rows={total_rows} k={k} g={group_size}"),
+            });
+        }
+        let w_bytes = (total_rows as usize) * ((k as usize) / 2);
+        let s_bytes = (total_rows as usize) * ((k as usize) / 32);
+        let dst_w = dev.alloc_buffer(w_bytes, Placement::Device)?;
+        let dst_s = dev.alloc_buffer(s_bytes, Placement::Device)?;
+        let params = RequantMxParams {
+            n: total_rows,
+            k,
+            bits,
+            g: group_size,
+        };
+        batch.set_kernel(&self.requant_mxfp4)?;
+        batch.set_buffer(0, src_w)?;
+        batch.set_buffer(1, src_s)?;
+        batch.set_buffer(2, src_b)?;
+        batch.set_buffer(3, dst_w.view())?;
+        batch.set_buffer(4, dst_s.view())?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups(((k / 32) as usize, total_rows as usize, 1), (32, 1, 1))?;
+        Ok((dst_w, dst_s))
+    }
+
+    /// Encodes `S=1` decode MXFP4 MoE `gate+up+SwiGLU` -> barrier -> `down+shared_combine`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_decode_and_combine_mxfp4(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        inter_buf: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let gu_y = (params.i as usize).div_ceil(2).div_ceil(4) * 4;
+        batch.set_kernel(&self.moe_gate_up_swiglu_mxfp4)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, gate_w)?;
+        batch.set_buffer(3, gate_s)?;
+        batch.set_buffer(4, up_w)?;
+        batch.set_buffer(5, up_s)?;
+        batch.set_buffer(6, inter_buf)?;
+        batch.set_bytes(7, &params)?;
+        batch.dispatch_threads(
+            (32, gu_y, (params.s as usize) * (params.top_k as usize)),
+            (32, 4, 1),
+        )?;
+        batch.barrier()?;
+
+        let dn_y = (params.d as usize).div_ceil(4).div_ceil(4) * 4;
+        batch.set_kernel(&self.moe_down_combine_mxfp4)?;
+        batch.set_buffer(0, inter_buf)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, down_w)?;
+        batch.set_buffer(4, down_s)?;
+        batch.set_buffer(5, shared_out)?;
+        batch.set_buffer(6, shared_gate_logit)?;
+        batch.set_buffer(7, out)?;
+        batch.set_bytes(8, &params)?;
+        batch.dispatch_threads((32, dn_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes `S >= 2` active-expert deduplicated MXFP4 MoE (`compact_qmv` for `S <= 16` or
+    /// M1–M4; Metal 4.1 hardware multi-plane FP4 NAX for `S >= 17`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn moe_grouped_mxfp4(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let grid_z = (params.e as usize).min((params.s as usize) * (params.top_k as usize));
+        if params.s >= 17
+            && let (Some(nax_gu), Some(nax_dn)) = (
+                &self.moe_grouped_gate_up_swiglu_mxfp4_nax,
+                &self.moe_grouped_down_mxfp4_nax,
+            )
+        {
+            batch.set_kernel(nax_gu)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, gate_w)?;
+            batch.set_buffer(4, gate_s)?;
+            batch.set_buffer(5, up_w)?;
+            batch.set_buffer(6, up_s)?;
+            batch.set_buffer(7, inter_buf)?;
+            batch.set_bytes(8, &params)?;
+            batch.dispatch_threadgroups(
+                ((params.i as usize).div_ceil(64), 1, grid_z),
+                (128, 1, 1),
+            )?;
+            batch.barrier()?;
+
+            batch.set_kernel(nax_dn)?;
+            batch.set_buffer(0, inter_buf)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, top_weights)?;
+            batch.set_buffer(4, down_w)?;
+            batch.set_buffer(5, down_s)?;
+            batch.set_buffer(6, expert_out_buf)?;
+            batch.set_bytes(7, &params)?;
+            batch.dispatch_threadgroups(((params.d as usize).div_ceil(64), 1, grid_z), (128, 1, 1))
+        } else {
+            let gu_y = (params.i as usize).div_ceil(2).div_ceil(4) * 4;
+            batch.set_kernel(&self.moe_compact_qmv_gate_up_mxfp4)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, gate_w)?;
+            batch.set_buffer(4, gate_s)?;
+            batch.set_buffer(5, up_w)?;
+            batch.set_buffer(6, up_s)?;
+            batch.set_buffer(7, inter_buf)?;
+            batch.set_bytes(8, &params)?;
+            batch.dispatch_threads((32, gu_y, grid_z), (32, 4, 1))?;
+            batch.barrier()?;
+
+            let dn_y = (params.d as usize).div_ceil(4).div_ceil(4) * 4;
+            batch.set_kernel(&self.moe_compact_qmv_down_mxfp4)?;
+            batch.set_buffer(0, inter_buf)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, top_weights)?;
+            batch.set_buffer(4, down_w)?;
+            batch.set_buffer(5, down_s)?;
+            batch.set_buffer(6, expert_out_buf)?;
+            batch.set_bytes(7, &params)?;
+            batch.dispatch_threads((32, dn_y, grid_z), (32, 4, 1))
+        }
     }
 }
