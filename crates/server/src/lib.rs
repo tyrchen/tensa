@@ -11,6 +11,8 @@
 
 #[cfg(feature = "asr")]
 pub mod asr;
+#[cfg(feature = "train")]
+pub mod causal_lm;
 #[cfg(feature = "decide")]
 pub mod decide;
 #[cfg(feature = "image")]
@@ -139,6 +141,9 @@ pub struct TensaServerState {
     /// Interactive 7-primitive Causal LM training session manager (`/v1/train/sessions/*`).
     #[cfg(feature = "train")]
     pub train: train::TrainSessionManager,
+    /// Optional dense Causal LM inference, hot LoRA/Cartridge, and Model Router service.
+    #[cfg(feature = "train")]
+    pub causal_lm: Option<causal_lm::CausalLmService>,
 }
 
 impl TensaServerState {
@@ -160,6 +165,8 @@ impl TensaServerState {
             chat: None,
             #[cfg(feature = "train")]
             train: train::TrainSessionManager::default(),
+            #[cfg(feature = "train")]
+            causal_lm: None,
         }
     }
 
@@ -169,6 +176,14 @@ impl TensaServerState {
     #[must_use]
     pub fn with_train(mut self, train: train::TrainSessionManager) -> Self {
         self.train = train;
+        self
+    }
+
+    /// Attaches a dense Causal LM inference, hot LoRA/Cartridge, and Model Router service.
+    #[cfg(feature = "train")]
+    #[must_use]
+    pub fn with_causal_lm(mut self, causal_lm: causal_lm::CausalLmService) -> Self {
+        self.causal_lm = Some(causal_lm);
         self
     }
 
@@ -276,6 +291,16 @@ pub fn build_unified_router_with_extensions(
     #[cfg(feature = "train")]
     {
         v1 = v1.merge(train::build_train_v1_router(state.clone()));
+        if state.causal_lm.is_some() {
+            #[cfg(feature = "qwen4")]
+            let mount_openai_chat = state.chat.is_none();
+            #[cfg(not(feature = "qwen4"))]
+            let mount_openai_chat = true;
+            v1 = v1.merge(causal_lm::build_causal_lm_v1_router(
+                state.clone(),
+                mount_openai_chat,
+            ));
+        }
     }
 
     for extra_v1 in extensions.v1_routers {

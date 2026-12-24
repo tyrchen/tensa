@@ -132,7 +132,10 @@ tensa train grpo --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo
 tensa train router --model deepseek-r1-1.5b --data router.jsonl --out ./router_out --candidate fast-1.5b=0.1 --candidate frontier-70b=1.0 --truncate-layers 14 --lambda 0.2
 tensa train cartridge --model deepseek-r1-1.5b --data qa.jsonl --out ./cartridge_out --slots 16 --quant q4 --epochs 5
 
-# JSON plan output &amp; SQLite run history
+# Offline PEFT merge, local adapter/cartridge chat, router CLI &amp; SQLite run history
+tensa train merge --model deepseek-r1-1.5b --adapter ./peft_sft --out ./merged_model
+tensa chat --lm-model deepseek-r1-1.5b --adapter ./peft_sft --cartridge ./cartridge_out "Summarize our API."
+tensa route --model deepseek-r1-1.5b --router ./router_out --lambda 0.2 "Classify this support ticket."
 tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --optim-8bit --plan-json
 tensa train runs --limit 20</code></pre>
             </div>

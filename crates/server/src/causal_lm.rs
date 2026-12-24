@@ -1,0 +1,1199 @@
+//! Dense Causal LM inference, hot-swappable PEFT LoRA / Context Cartridge serving, and
+//! truncated-depth Model Router HTTP/SSE endpoints (`/v1/lm/*` and `/v1/route`).
+//!
+//! Closes the train-to-serve loop for `tensa-lm-train` artifacts:
+//! - `POST /v1/lm/chat/completions` (and `/v1/chat/completions` when no Qwen4 chat state is
+//!   attached) — OpenAI-compatible chat completions with optional `adapter` (or `model: "id:name"`)
+//!   and `cartridge` soft-prefix injection, supporting both JSON and `stream: true` SSE.
+//! - `GET / POST /v1/lm/adapters`, `DELETE /v1/lm/adapters/{name}` — hot-register/remove PEFT LoRA
+//!   adapters at runtime on BF16/Q8/Q4 bases.
+//! - `GET / POST /v1/lm/cartridges`, `DELETE /v1/lm/cartridges/{name}` — hot-register/remove
+//!   Context Cartridge soft-prefix embeddings at runtime.
+//! - `GET /v1/lm/models` — inspect the active Causal LM backbone, adapters, cartridges, and
+//!   routers.
+//! - `POST /v1/route` — run a trained truncated-depth [`tensa_lm_train::ModelRouter`] to pick the
+//!   Pareto-optimal candidate model for a prompt.
+#![forbid(unsafe_code)]
+
+use std::{
+    collections::BTreeMap,
+    convert::Infallible,
+    path::{Component, Path as FsPath, PathBuf},
+    sync::Arc,
+    thread,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::StatusCode,
+    response::{
+        IntoResponse, Response,
+        sse::{Event, KeepAlive, Sse},
+    },
+    routing::{delete, get, post},
+};
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use tensa_lm_train::{
+    AdapterInfo, BaseQuantMode, CartridgeInfo, CausalLmInferenceEngine, CausalLmModel, ChatMessage,
+    ModelRouter, RouterPrediction, SamplingParams, extract_truncated_hidden,
+    validate_registry_name,
+};
+use tokio::sync::{mpsc, oneshot};
+use uuid::Uuid;
+
+use crate::{TensaServerState, routes::api_error};
+
+const ACTOR_QUEUE_CAP: usize = 32;
+const MAX_MESSAGES: usize = 128;
+const MAX_PROMPT_BYTES: usize = 256 * 1024;
+const MAX_NEW_TOKENS_CAP: usize = 4096;
+const MAX_PATH_BYTES: usize = 512;
+
+/// Startup configuration for [`CausalLmService`].
+#[derive(Debug, Clone)]
+pub struct CausalLmServiceConfig {
+    /// Model ID advertised by `/v1/lm/models` and matched against `model` in chat requests.
+    pub model_id: String,
+    /// Local HuggingFace checkpoint directory (`qwen2`, `qwen3`, `llama`, or `mistral`).
+    pub model_dir: PathBuf,
+    /// Base quantization mode (`Bf16`, `Q8`, or `Q4`).
+    pub quant: BaseQuantMode,
+    /// Initial PEFT LoRA adapters `(name, dir)` to pre-register on startup.
+    pub adapters: Vec<(String, PathBuf)>,
+    /// Initial Context Cartridges `(name, dir)` to pre-register on startup.
+    pub cartridges: Vec<(String, PathBuf)>,
+    /// Initial trained Model Routers `(name, dir)` to pre-register on startup.
+    pub routers: Vec<(String, PathBuf)>,
+    /// Optional root directory restricting runtime `POST /v1/lm/adapters` and
+    /// `POST /v1/lm/cartridges` paths.
+    pub allowed_artifact_root: Option<PathBuf>,
+}
+
+/// Metadata snapshot of a registered Model Router.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouterInfo {
+    /// Registered router name.
+    pub name: String,
+    /// Number of truncated transformer layers executed per routing query.
+    pub truncate_layers: usize,
+    /// Candidate backend models and normalized costs.
+    pub candidates: Vec<String>,
+    /// Post-hoc calibration temperature.
+    pub temperature: f32,
+}
+
+/// Summary returned by `GET /v1/lm/models`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CausalLmStatus {
+    /// Model ID.
+    pub model_id: String,
+    /// HuggingFace `model_type` (`qwen2`, `qwen3`, `llama`, `mistral`).
+    pub model_type: String,
+    /// Active quantization label.
+    pub quant: String,
+    /// Loaded PEFT LoRA adapters.
+    pub adapters: Vec<AdapterInfo>,
+    /// Loaded Context Cartridges.
+    pub cartridges: Vec<CartridgeInfo>,
+    /// Loaded Model Routers.
+    pub routers: Vec<RouterInfo>,
+}
+
+#[derive(Debug)]
+struct StreamTokenEvent {
+    delta: String,
+    finished: bool,
+    finish_reason: Option<String>,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+}
+
+enum ActorCmd {
+    Status {
+        reply: oneshot::Sender<CausalLmStatus>,
+    },
+    RegisterAdapter {
+        name: String,
+        dir: PathBuf,
+        reply: oneshot::Sender<Result<AdapterInfo, String>>,
+    },
+    RemoveAdapter {
+        name: String,
+        reply: oneshot::Sender<bool>,
+    },
+    RegisterCartridge {
+        name: String,
+        dir: PathBuf,
+        reply: oneshot::Sender<Result<CartridgeInfo, String>>,
+    },
+    RemoveCartridge {
+        name: String,
+        reply: oneshot::Sender<bool>,
+    },
+    Generate {
+        messages: Vec<ChatMessage>,
+        params: SamplingParams,
+        adapter: Option<String>,
+        cartridge: Option<String>,
+        seed: u64,
+        ready_tx: Option<oneshot::Sender<Result<(), String>>>,
+        stream_tx: Option<mpsc::UnboundedSender<StreamTokenEvent>>,
+        reply: oneshot::Sender<Result<GenerateResult, String>>,
+    },
+    Route {
+        router_name: Option<String>,
+        prompt: String,
+        lambda: f32,
+        reply: oneshot::Sender<Result<RouteResponse, String>>,
+    },
+}
+
+#[derive(Debug)]
+struct GenerateResult {
+    text: String,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    finish_reason: String,
+}
+
+/// Response returned by `POST /v1/route`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RouteResponse {
+    /// Name of the router that produced this decision.
+    pub router: String,
+    /// Routing prediction (`selectedModel`, `probabilities`, `utilities`).
+    #[serde(flatten)]
+    pub prediction: RouterPrediction,
+    /// Truncated-depth hidden extraction + head inference latency in milliseconds.
+    pub latency_ms: f64,
+}
+
+/// Cloneable handle to the dedicated single-thread Causal LM inference & routing actor.
+#[derive(Debug, Clone)]
+pub struct CausalLmService {
+    model_id: String,
+    allowed_artifact_root: Option<PathBuf>,
+    tx: mpsc::Sender<ActorCmd>,
+}
+
+impl CausalLmService {
+    /// Loads the Causal LM checkpoint onto the active GPU backend and spawns a dedicated worker
+    /// thread owning the GPU inference engine and registered routers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if model/adapter/cartridge/router loading or thread spawn fails.
+    pub fn spawn(
+        backend: Arc<tensa::DefaultBackend>,
+        cfg: CausalLmServiceConfig,
+    ) -> Result<Self, String> {
+        let model = Arc::new(
+            CausalLmModel::load_with_quant(backend, &cfg.model_dir, cfg.quant)
+                .map_err(|e| format!("failed to load Causal LM `{}`: {e}", cfg.model_id))?,
+        );
+        let mut engine = CausalLmInferenceEngine::new(model, 512)
+            .map_err(|e| format!("failed to allocate Causal LM inference engine: {e}"))?;
+
+        for (name, dir) in &cfg.adapters {
+            engine
+                .register_adapter(name, dir)
+                .map_err(|e| format!("failed to load adapter `{name}`: {e}"))?;
+        }
+        for (name, dir) in &cfg.cartridges {
+            engine
+                .register_cartridge(name, dir)
+                .map_err(|e| format!("failed to load cartridge `{name}`: {e}"))?;
+        }
+        let mut routers = BTreeMap::new();
+        for (name, dir) in &cfg.routers {
+            validate_registry_name(name)
+                .map_err(|e| format!("invalid router name `{name}`: {e}"))?;
+            let router = ModelRouter::load(dir)
+                .map_err(|e| format!("failed to load router `{name}`: {e}"))?;
+            routers.insert(name.clone(), router);
+        }
+
+        let quant_label = match cfg.quant {
+            BaseQuantMode::Bf16 => "bf16".to_owned(),
+            BaseQuantMode::Q8 { group_size } => format!("q8(g={group_size})"),
+            BaseQuantMode::Q4 { group_size } => format!("q4(g={group_size})"),
+        };
+
+        Self::spawn_from_engine(
+            cfg.model_id,
+            quant_label,
+            cfg.allowed_artifact_root,
+            engine,
+            routers,
+        )
+    }
+
+    /// Spawns a service from a pre-built [`CausalLmInferenceEngine`] and router map (useful for
+    /// tests and programmatic embedding).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if spawning the dedicated worker thread fails.
+    pub fn spawn_from_engine(
+        model_id: String,
+        quant_label: String,
+        allowed_artifact_root: Option<PathBuf>,
+        mut engine: CausalLmInferenceEngine<tensa::DefaultBackend>,
+        routers: BTreeMap<String, ModelRouter>,
+    ) -> Result<Self, String> {
+        let (tx, mut rx) = mpsc::channel::<ActorCmd>(ACTOR_QUEUE_CAP);
+        let mid_for_thread = model_id.clone();
+
+        thread::Builder::new()
+            .name(format!("tensa-lm-infer-{mid_for_thread}"))
+            .spawn(move || {
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        ActorCmd::Status { reply } => {
+                            let status = CausalLmStatus {
+                                model_id: mid_for_thread.clone(),
+                                model_type: engine.model().config().model_type.clone(),
+                                quant: quant_label.clone(),
+                                adapters: engine.list_adapters(),
+                                cartridges: engine.list_cartridges(),
+                                routers: routers
+                                    .iter()
+                                    .map(|(name, r)| RouterInfo {
+                                        name: name.clone(),
+                                        truncate_layers: r.truncate_layers,
+                                        candidates: r
+                                            .models
+                                            .iter()
+                                            .map(|m| m.name.clone())
+                                            .collect(),
+                                        temperature: r.temperature,
+                                    })
+                                    .collect(),
+                            };
+                            let _ = reply.send(status);
+                        }
+                        ActorCmd::RegisterAdapter { name, dir, reply } => {
+                            let res = engine
+                                .register_adapter(&name, &dir)
+                                .map_err(|e| e.to_string());
+                            let _ = reply.send(res);
+                        }
+                        ActorCmd::RemoveAdapter { name, reply } => {
+                            let _ = reply.send(engine.remove_adapter(&name));
+                        }
+                        ActorCmd::RegisterCartridge { name, dir, reply } => {
+                            let res = engine
+                                .register_cartridge(&name, &dir)
+                                .map_err(|e| e.to_string());
+                            let _ = reply.send(res);
+                        }
+                        ActorCmd::RemoveCartridge { name, reply } => {
+                            let _ = reply.send(engine.remove_cartridge(&name));
+                        }
+                        ActorCmd::Generate {
+                            messages,
+                            mut params,
+                            adapter,
+                            cartridge,
+                            seed,
+                            ready_tx,
+                            stream_tx,
+                            reply,
+                        } => {
+                            if params.stop_token_ids.is_empty() {
+                                params
+                                    .stop_token_ids
+                                    .extend_from_slice(&engine.model().config().eos_token_ids);
+                            }
+                            let precheck = (|| -> Result<Vec<u32>, String> {
+                                if let Some(ref a) = adapter
+                                    && !engine.list_adapters().iter().any(|info| &info.name == a)
+                                {
+                                    return Err(format!("unknown PEFT adapter `{a}`"));
+                                }
+                                if let Some(ref c) = cartridge
+                                    && !engine.list_cartridges().iter().any(|info| &info.name == c)
+                                {
+                                    return Err(format!("unknown cartridge `{c}`"));
+                                }
+                                engine
+                                    .encode_chat_prompt(&messages)
+                                    .map_err(|e| e.to_string())
+                            })();
+                            let prompt_ids = match precheck {
+                                Ok(ids) => {
+                                    if let Some(rtx) = ready_tx {
+                                        let _ = rtx.send(Ok(()));
+                                    }
+                                    ids
+                                }
+                                Err(err) => {
+                                    if let Some(rtx) = ready_tx {
+                                        let _ = rtx.send(Err(err.clone()));
+                                    }
+                                    let _ = reply.send(Err(err));
+                                    continue;
+                                }
+                            };
+                            let res = (|| -> Result<GenerateResult, String> {
+                                let prompt_tokens = prompt_ids.len();
+                                let rollout = engine
+                                    .generate_stream(
+                                        &prompt_ids,
+                                        &params,
+                                        adapter.as_deref(),
+                                        cartridge.as_deref(),
+                                        seed,
+                                        |_tid, delta| {
+                                            if let Some(ref tx) = stream_tx {
+                                                if delta.is_empty() {
+                                                    return !tx.is_closed();
+                                                }
+                                                return tx
+                                                    .send(StreamTokenEvent {
+                                                        delta: delta.to_owned(),
+                                                        finished: false,
+                                                        finish_reason: None,
+                                                        prompt_tokens,
+                                                        completion_tokens: 0,
+                                                    })
+                                                    .is_ok();
+                                            }
+                                            true
+                                        },
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                let completion_tokens = rollout.completion_ids.len();
+                                let text = engine
+                                    .model()
+                                    .tokenizer()
+                                    .decode(&rollout.completion_ids, true)
+                                    .map_err(|e| e.to_string())?;
+                                let finish_reason = if rollout.finished_eos {
+                                    "stop".to_owned()
+                                } else {
+                                    "length".to_owned()
+                                };
+                                if let Some(ref tx) = stream_tx {
+                                    let _ = tx.send(StreamTokenEvent {
+                                        delta: String::new(),
+                                        finished: true,
+                                        finish_reason: Some(finish_reason.clone()),
+                                        prompt_tokens,
+                                        completion_tokens,
+                                    });
+                                }
+                                Ok(GenerateResult {
+                                    text,
+                                    prompt_tokens,
+                                    completion_tokens,
+                                    finish_reason,
+                                })
+                            })();
+                            let _ = reply.send(res);
+                        }
+                        ActorCmd::Route {
+                            router_name,
+                            prompt,
+                            lambda,
+                            reply,
+                        } => {
+                            let res = (|| -> Result<RouteResponse, String> {
+                                let (name, router) = if let Some(req_name) = router_name {
+                                    let r = routers
+                                        .get(&req_name)
+                                        .ok_or_else(|| format!("unknown router `{req_name}`"))?;
+                                    (req_name, r)
+                                } else {
+                                    routers
+                                        .iter()
+                                        .next()
+                                        .map(|(k, v)| (k.clone(), v))
+                                        .ok_or_else(|| "no ModelRouter registered".to_owned())?
+                                };
+                                let t0 = Instant::now();
+                                let enc = engine
+                                    .model()
+                                    .tokenizer()
+                                    .encode(prompt.as_str(), true)
+                                    .map_err(|e| e.to_string())?;
+                                let ids = enc.get_ids();
+                                if ids.is_empty() {
+                                    return Err("prompt tokenized to 0 tokens".to_owned());
+                                }
+                                let feats = extract_truncated_hidden(
+                                    engine.model(),
+                                    &[ids],
+                                    router.truncate_layers,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let feat = feats.first().ok_or_else(|| {
+                                    "router hidden extractor returned empty output".to_owned()
+                                })?;
+                                let prediction =
+                                    router.route(feat, lambda).map_err(|e| e.to_string())?;
+                                Ok(RouteResponse {
+                                    router: name,
+                                    prediction,
+                                    latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                })
+                            })();
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("failed to spawn Causal LM inference thread: {e}"))?;
+
+        Ok(Self {
+            model_id,
+            allowed_artifact_root,
+            tx,
+        })
+    }
+
+    /// Configured model ID.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+}
+
+/// Validates and optionally sandboxes a user-supplied artifact directory path.
+#[allow(clippy::disallowed_methods)]
+fn validate_artifact_path(
+    raw: &str,
+    allowed_root: Option<&FsPath>,
+) -> Result<PathBuf, (StatusCode, String)> {
+    if raw.is_empty() || raw.len() > MAX_PATH_BYTES || raw.contains('\0') {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "path must be non-empty, <= 512 bytes, and contain no NUL bytes".to_owned(),
+        ));
+    }
+    let candidate = PathBuf::from(raw);
+    for comp in candidate.components() {
+        if matches!(comp, Component::ParentDir) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "path traversal (`..`) is forbidden".to_owned(),
+            ));
+        }
+    }
+    let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
+        (
+            StatusCode::BAD_REQUEST,
+            format!("artifact directory `{raw}` is not accessible: {e}"),
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("artifact path `{raw}` must be a directory"),
+        ));
+    }
+    if let Some(root) = allowed_root {
+        let canonical_root = std::fs::canonicalize(root).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("server artifact root misconfigured: {e}"),
+            )
+        })?;
+        if !canonical.starts_with(&canonical_root) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                format!(
+                    "artifact path `{raw}` escapes allowed root `{}`",
+                    canonical_root.display()
+                ),
+            ));
+        }
+    }
+    Ok(canonical)
+}
+
+// ---------------------------------------------------------------------------
+// HTTP Request / Response Schemas
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OpenAiMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LmChatRequest {
+    #[serde(default)]
+    model: Option<String>,
+    messages: Vec<OpenAiMessage>,
+    #[serde(default)]
+    max_tokens: Option<usize>,
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<usize>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    stream: bool,
+    #[serde(default)]
+    adapter: Option<String>,
+    #[serde(default)]
+    cartridge: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RegisterArtifactRequest {
+    name: String,
+    path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RouteRequest {
+    prompt: String,
+    #[serde(default)]
+    router: Option<String>,
+    #[serde(default = "default_lambda")]
+    lambda: f32,
+}
+
+const fn default_lambda() -> f32 {
+    0.2
+}
+
+/// Builds the `/v1` router for dense Causal LM inference, hot LoRA/Cartridge registration, and
+/// Model Router decisions.
+///
+/// When `mount_openai_chat_root` is `true` (i.e., no Qwen4 chat state is active), also mounts
+/// `POST /chat/completions` directly so OpenAI SDKs work without changing the endpoint path.
+pub fn build_causal_lm_v1_router(state: TensaServerState, mount_openai_chat_root: bool) -> Router {
+    let mut r = Router::new()
+        .route("/lm/models", get(get_lm_models))
+        .route("/lm/chat/completions", post(chat_completions))
+        .route("/lm/adapters", get(list_adapters).post(register_adapter))
+        .route("/lm/adapters/{name}", delete(remove_adapter))
+        .route(
+            "/lm/cartridges",
+            get(list_cartridges).post(register_cartridge),
+        )
+        .route("/lm/cartridges/{name}", delete(remove_cartridge))
+        .route("/route", post(route_query));
+    if mount_openai_chat_root {
+        r = r.route("/chat/completions", post(chat_completions));
+    }
+    r.with_state(state)
+}
+
+fn require_service(state: &TensaServerState) -> Result<&CausalLmService, Response> {
+    state.causal_lm.as_ref().ok_or_else(|| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "causal_lm_unconfigured",
+            "no Causal LM model configured; start `tensa serve --lm-model <dir>`",
+        )
+    })
+}
+
+async fn get_lm_models(State(state): State<TensaServerState>) -> Response {
+    let svc = match require_service(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let (tx, rx) = oneshot::channel();
+    if svc.tx.send(ActorCmd::Status { reply: tx }).await.is_err() {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+    match rx.await {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped status reply",
+        ),
+    }
+}
+
+async fn list_adapters(State(state): State<TensaServerState>) -> Response {
+    let svc = match require_service(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let (tx, rx) = oneshot::channel();
+    if svc.tx.send(ActorCmd::Status { reply: tx }).await.is_err() {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+    match rx.await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "adapters": status.adapters })),
+        )
+            .into_response(),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped reply",
+        ),
+    }
+}
+
+async fn register_adapter(
+    State(state): State<TensaServerState>,
+    Json(req): Json<RegisterArtifactRequest>,
+) -> Response {
+    let svc = match require_service(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_registry_name(&req.name) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
+    }
+    let dir = match validate_artifact_path(&req.path, svc.allowed_artifact_root.as_deref()) {
+        Ok(d) => d,
+        Err((code, msg)) => return api_error(code, "invalid_path", msg),
+    };
+    let (tx, rx) = oneshot::channel();
+    if svc
+        .tx
+        .send(ActorCmd::RegisterAdapter {
+            name: req.name,
+            dir,
+            reply: tx,
+        })
+        .await
+        .is_err()
+    {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+    match rx.await {
+        Ok(Ok(info)) => (StatusCode::CREATED, Json(info)).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "adapter_load_failed", e),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped reply",
+        ),
+    }
+}
+
+async fn remove_adapter(
+    State(state): State<TensaServerState>,
+    Path(name): Path<String>,
+) -> Response {
+    let svc = match require_service(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_registry_name(&name) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
+    }
+    let (tx, rx) = oneshot::channel();
+    if svc
+        .tx
+        .send(ActorCmd::RemoveAdapter {
+            name: name.clone(),
+            reply: tx,
+        })
+        .await
+        .is_err()
+    {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+    match rx.await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "deleted": true, "name": name })),
+        )
+            .into_response(),
+        Ok(false) => api_error(
+            StatusCode::NOT_FOUND,
+            "adapter_not_found",
+            format!("adapter `{name}` is not registered"),
+        ),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped reply",
+        ),
+    }
+}
+
+async fn list_cartridges(State(state): State<TensaServerState>) -> Response {
+    let svc = match require_service(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    let (tx, rx) = oneshot::channel();
+    if svc.tx.send(ActorCmd::Status { reply: tx }).await.is_err() {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+    match rx.await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "cartridges": status.cartridges })),
+        )
+            .into_response(),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped reply",
+        ),
+    }
+}
+
+async fn register_cartridge(
+    State(state): State<TensaServerState>,
+    Json(req): Json<RegisterArtifactRequest>,
+) -> Response {
+    let svc = match require_service(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_registry_name(&req.name) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
+    }
+    let dir = match validate_artifact_path(&req.path, svc.allowed_artifact_root.as_deref()) {
+        Ok(d) => d,
+        Err((code, msg)) => return api_error(code, "invalid_path", msg),
+    };
+    let (tx, rx) = oneshot::channel();
+    if svc
+        .tx
+        .send(ActorCmd::RegisterCartridge {
+            name: req.name,
+            dir,
+            reply: tx,
+        })
+        .await
+        .is_err()
+    {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+    match rx.await {
+        Ok(Ok(info)) => (StatusCode::CREATED, Json(info)).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "cartridge_load_failed", e),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped reply",
+        ),
+    }
+}
+
+async fn remove_cartridge(
+    State(state): State<TensaServerState>,
+    Path(name): Path<String>,
+) -> Response {
+    let svc = match require_service(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if let Err(e) = validate_registry_name(&name) {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_name", e.to_string());
+    }
+    let (tx, rx) = oneshot::channel();
+    if svc
+        .tx
+        .send(ActorCmd::RemoveCartridge {
+            name: name.clone(),
+            reply: tx,
+        })
+        .await
+        .is_err()
+    {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+    match rx.await {
+        Ok(true) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "deleted": true, "name": name })),
+        )
+            .into_response(),
+        Ok(false) => api_error(
+            StatusCode::NOT_FOUND,
+            "cartridge_not_found",
+            format!("cartridge `{name}` is not registered"),
+        ),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped reply",
+        ),
+    }
+}
+
+async fn route_query(
+    State(state): State<TensaServerState>,
+    Json(req): Json<RouteRequest>,
+) -> Response {
+    let svc = match require_service(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if req.prompt.is_empty() || req.prompt.len() > MAX_PROMPT_BYTES {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_prompt",
+            "prompt must be non-empty and <= 256 KiB",
+        );
+    }
+    if !req.lambda.is_finite() || req.lambda < 0.0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_lambda",
+            "lambda must be finite and >= 0.0",
+        );
+    }
+    if let Some(ref rname) = req.router
+        && let Err(e) = validate_registry_name(rname)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_router_name",
+            e.to_string(),
+        );
+    }
+    let (tx, rx) = oneshot::channel();
+    if svc
+        .tx
+        .send(ActorCmd::Route {
+            router_name: req.router,
+            prompt: req.prompt,
+            lambda: req.lambda,
+            reply: tx,
+        })
+        .await
+        .is_err()
+    {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+    match rx.await {
+        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "route_failed", e),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped reply",
+        ),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn chat_completions(
+    State(state): State<TensaServerState>,
+    Json(req): Json<LmChatRequest>,
+) -> Response {
+    let svc = match require_service(&state) {
+        Ok(s) => s,
+        Err(resp) => return resp,
+    };
+    if req.messages.is_empty() || req.messages.len() > MAX_MESSAGES {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_messages",
+            format!("messages must contain 1..={MAX_MESSAGES} entries"),
+        );
+    }
+    let total_bytes: usize = req.messages.iter().map(|m| m.content.len()).sum();
+    if total_bytes > MAX_PROMPT_BYTES {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "prompt_too_large",
+            "combined message content exceeds 256 KiB limit",
+        );
+    }
+    let max_new_tokens = req.max_tokens.unwrap_or(256);
+    if max_new_tokens == 0 || max_new_tokens > MAX_NEW_TOKENS_CAP {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_max_tokens",
+            format!("max_tokens must be in 1..={MAX_NEW_TOKENS_CAP}"),
+        );
+    }
+    let temperature = req.temperature.unwrap_or(0.0);
+    if !temperature.is_finite() || !(0.0..=5.0).contains(&temperature) {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_temperature",
+            "temperature must be finite and in [0.0, 5.0]",
+        );
+    }
+    let top_p = req.top_p.unwrap_or(1.0);
+    if !top_p.is_finite() || !(0.0..=1.0).contains(&top_p) || top_p == 0.0 {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_top_p",
+            "top_p must be finite and in (0.0, 1.0]",
+        );
+    }
+
+    // Resolve optional adapter from either explicit `adapter` field or `model: "base:adapter"`.
+    let adapter = if let Some(a) = req.adapter {
+        Some(a)
+    } else if let Some(ref m) = req.model {
+        m.split_once(':').map(|(_, a)| a.to_owned())
+    } else {
+        None
+    };
+    if let Some(ref a) = adapter
+        && let Err(e) = validate_registry_name(a)
+    {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_adapter", e.to_string());
+    }
+    if let Some(ref c) = req.cartridge
+        && let Err(e) = validate_registry_name(c)
+    {
+        return api_error(StatusCode::BAD_REQUEST, "invalid_cartridge", e.to_string());
+    }
+
+    let messages: Vec<ChatMessage> = req
+        .messages
+        .into_iter()
+        .map(|m| ChatMessage {
+            role: m.role,
+            content: m.content,
+        })
+        .collect();
+    let params = SamplingParams {
+        max_new_tokens,
+        temperature,
+        top_k: req.top_k.unwrap_or(0),
+        top_p,
+        stop_token_ids: Vec::new(),
+    };
+    let seed = req.seed.unwrap_or(42);
+    let resp_model = req.model.unwrap_or_else(|| svc.model_id.clone());
+    let completion_id = format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..16]);
+    let created = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+
+    if req.stream {
+        let (stx, srx) = mpsc::unbounded_channel::<StreamTokenEvent>();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        if svc
+            .tx
+            .send(ActorCmd::Generate {
+                messages,
+                params,
+                adapter,
+                cartridge: req.cartridge,
+                seed,
+                ready_tx: Some(ready_tx),
+                stream_tx: Some(stx),
+                reply: reply_tx,
+            })
+            .await
+            .is_err()
+        {
+            return api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "actor_stopped",
+                "Causal LM worker exited",
+            );
+        }
+        match ready_rx.await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return api_error(StatusCode::BAD_REQUEST, "generation_failed", e),
+            Err(_) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "actor_stopped",
+                    "Causal LM worker dropped precheck reply",
+                );
+            }
+        }
+
+        #[derive(Clone, Copy)]
+        enum SsePhase {
+            Streaming,
+            SendDone,
+            Closed,
+        }
+
+        let sse_stream = stream::unfold(
+            (srx, SsePhase::Streaming, completion_id, resp_model, created),
+            |(mut rx, phase, cid, model_name, ts)| async move {
+                match phase {
+                    SsePhase::Closed => None,
+                    SsePhase::SendDone => Some((
+                        Ok::<Event, Infallible>(Event::default().data("[DONE]")),
+                        (rx, SsePhase::Closed, cid, model_name, ts),
+                    )),
+                    SsePhase::Streaming => match rx.recv().await {
+                        Some(ev) if ev.finished => {
+                            let chunk = serde_json::json!({
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": ts,
+                                "model": model_name,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {},
+                                    "finish_reason": ev.finish_reason,
+                                }],
+                                "usage": {
+                                    "prompt_tokens": ev.prompt_tokens,
+                                    "completion_tokens": ev.completion_tokens,
+                                    "total_tokens": ev.prompt_tokens + ev.completion_tokens,
+                                }
+                            });
+                            Some((
+                                Ok::<Event, Infallible>(Event::default().data(chunk.to_string())),
+                                (rx, SsePhase::SendDone, cid, model_name, ts),
+                            ))
+                        }
+                        Some(ev) => {
+                            let chunk = serde_json::json!({
+                                "id": cid,
+                                "object": "chat.completion.chunk",
+                                "created": ts,
+                                "model": model_name,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": { "content": ev.delta },
+                                    "finish_reason": serde_json::Value::Null,
+                                }]
+                            });
+                            Some((
+                                Ok::<Event, Infallible>(Event::default().data(chunk.to_string())),
+                                (rx, SsePhase::Streaming, cid, model_name, ts),
+                            ))
+                        }
+                        None => Some((
+                            Ok::<Event, Infallible>(Event::default().data("[DONE]")),
+                            (rx, SsePhase::Closed, cid, model_name, ts),
+                        )),
+                    },
+                }
+            },
+        );
+        return Sse::new(sse_stream)
+            .keep_alive(KeepAlive::default())
+            .into_response();
+    }
+
+    let (reply_tx, reply_rx) = oneshot::channel();
+    if svc
+        .tx
+        .send(ActorCmd::Generate {
+            messages,
+            params,
+            adapter,
+            cartridge: req.cartridge,
+            seed,
+            ready_tx: None,
+            stream_tx: None,
+            reply: reply_tx,
+        })
+        .await
+        .is_err()
+    {
+        return api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker exited",
+        );
+    }
+
+    match reply_rx.await {
+        Ok(Ok(gen_res)) => (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "id": completion_id,
+                "object": "chat.completion",
+                "created": created,
+                "model": resp_model,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": gen_res.text,
+                    },
+                    "finish_reason": gen_res.finish_reason,
+                }],
+                "usage": {
+                    "prompt_tokens": gen_res.prompt_tokens,
+                    "completion_tokens": gen_res.completion_tokens,
+                    "total_tokens": gen_res.prompt_tokens + gen_res.completion_tokens,
+                }
+            })),
+        )
+            .into_response(),
+        Ok(Err(e)) => api_error(StatusCode::BAD_REQUEST, "generation_failed", e),
+        Err(_) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "actor_stopped",
+            "Causal LM worker dropped reply",
+        ),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_reject_path_traversal_and_escape_outside_allowed_root() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let allowed = tmp.path().join("allowed");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&allowed).expect("allowed");
+        std::fs::create_dir_all(&outside).expect("outside");
+
+        let traversal = validate_artifact_path("../etc", Some(&allowed));
+        assert!(matches!(traversal, Err((StatusCode::BAD_REQUEST, _))));
+
+        let escaped = validate_artifact_path(outside.to_str().expect("utf8"), Some(&allowed));
+        assert!(matches!(escaped, Err((StatusCode::FORBIDDEN, _))));
+
+        let ok = validate_artifact_path(allowed.to_str().expect("utf8"), Some(&allowed));
+        assert!(ok.is_ok());
+    }
+}

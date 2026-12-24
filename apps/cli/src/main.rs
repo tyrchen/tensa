@@ -202,6 +202,25 @@ struct ServeArgs {
         value_delimiter = ','
     )]
     decider_adapters: Vec<String>,
+    /// Optional dense Causal LM directory or preset served at `/v1/lm/*` (and
+    /// `/v1/chat/completions` when Qwen4 is not configured).
+    #[arg(long)]
+    lm_model: Option<String>,
+    /// Model ID exposed for `--lm-model` (defaults to the `--lm-model` value).
+    #[arg(long)]
+    lm_model_id: Option<String>,
+    /// Base quantization for `--lm-model` (`q4`, `q8`, or `bf16`).
+    #[arg(long, default_value = "q4")]
+    lm_quant: String,
+    /// Pre-registered PEFT LoRA adapter(s) for `--lm-model` (`NAME=PATH`, repeatable).
+    #[arg(long = "lm-adapter")]
+    lm_adapters: Vec<String>,
+    /// Pre-registered Context Cartridge(s) for `--lm-model` (`NAME=PATH`, repeatable).
+    #[arg(long = "lm-cartridge")]
+    lm_cartridges: Vec<String>,
+    /// Pre-registered Model Router(s) for `/v1/route` (`NAME=PATH`, repeatable).
+    #[arg(long = "lm-router")]
+    lm_routers: Vec<String>,
     /// Optional Studio static frontend directory (falls back to embedded Studio UI).
     #[arg(long)]
     studio_dir: Option<PathBuf>,
@@ -257,11 +276,25 @@ enum Command {
         #[arg(long)]
         update: bool,
     },
-    /// Interactive or one-shot terminal chat backed by `tensa serve` (`/v1/chat/completions`).
+    /// Interactive or one-shot terminal chat backed by `tensa serve` (`/v1/chat/completions`),
+    /// or direct local GPU inference when `--lm-model` is provided.
     Chat {
         /// Model alias or ID (`qwen4-35b-a3b`, `qwen4-instant`, `qwen4-reasoner`).
         #[arg(long, short, default_value = "qwen4-35b-a3b")]
         model: String,
+        /// Optional local dense Causal LM directory or preset (`deepseek-r1-1.5b`, `qwen3-0.6b`)
+        /// to run directly on the local GPU without `tensa serve`.
+        #[arg(long)]
+        lm_model: Option<String>,
+        /// Quantization for `--lm-model` (`q4`, `q8`, or `bf16`).
+        #[arg(long, default_value = "q4")]
+        quant: String,
+        /// Optional PEFT LoRA adapter directory to hot-attach to `--lm-model`.
+        #[arg(long)]
+        adapter: Option<PathBuf>,
+        /// Optional Context Cartridge soft-prefix directory to attach to `--lm-model`.
+        #[arg(long)]
+        cartridge: Option<PathBuf>,
         /// Optional system prompt.
         #[arg(long)]
         system: Option<String>,
@@ -279,6 +312,26 @@ enum Command {
         api_key: Option<String>,
         /// Optional one-shot prompt (enters interactive REPL when omitted).
         prompt: Option<String>,
+    },
+    /// Run a trained truncated-depth Model Router to select the optimal candidate model.
+    Route {
+        /// Local HF base model directory or preset (`deepseek-r1-1.5b`, `qwen3-0.6b`).
+        #[arg(long)]
+        model: String,
+        /// Trained Model Router directory (`router.safetensors` + `router_config.json`).
+        #[arg(long)]
+        router: PathBuf,
+        /// Base quantization (`q4`, `q8`, or `bf16`).
+        #[arg(long, default_value = "q4")]
+        quant: String,
+        /// Cost-quality tradeoff weight `lambda >= 0` (`argmax_m (p_m - lambda * c_m)`).
+        #[arg(long, default_value_t = 0.2)]
+        lambda: f32,
+        /// Print raw JSON output.
+        #[arg(long)]
+        json: bool,
+        /// Query prompt to route.
+        prompt: String,
     },
     /// Text-to-speech synthesis and voice cloning backed by `tensa serve` (`/v1/audio/speech`).
     Tts {
@@ -689,6 +742,10 @@ async fn main() -> Result<()> {
         } => cmd_pull(&model, list, hf_endpoint, update).await,
         Command::Chat {
             model,
+            lm_model,
+            quant,
+            adapter,
+            cartridge,
             system,
             temperature,
             max_tokens,
@@ -696,18 +753,47 @@ async fn main() -> Result<()> {
             api_key,
             prompt,
         } => {
-            run_chat(ChatCliOptions {
-                url: cli.url,
-                model,
-                system,
-                temperature,
-                max_tokens,
-                reasoning_effort,
-                api_key: api_key.map(SecretString::from),
-                prompt,
-            })
-            .await
+            if let Some(local_model) = lm_model {
+                tokio::task::spawn_blocking(move || {
+                    train::run_local_lm_chat(train::LocalLmChatOptions {
+                        model: local_model,
+                        quant,
+                        adapter,
+                        cartridge,
+                        system,
+                        max_tokens,
+                        temperature: temperature.unwrap_or(0.0),
+                        prompt,
+                    })
+                })
+                .await
+                .context("local chat worker panicked")?
+            } else {
+                run_chat(ChatCliOptions {
+                    url: cli.url,
+                    model,
+                    system,
+                    temperature,
+                    max_tokens,
+                    reasoning_effort,
+                    api_key: api_key.map(SecretString::from),
+                    prompt,
+                })
+                .await
+            }
         }
+        Command::Route {
+            model,
+            router,
+            quant,
+            lambda,
+            json,
+            prompt,
+        } => tokio::task::spawn_blocking(move || {
+            train::run_route(&model, &router, &quant, lambda, json, &prompt)
+        })
+        .await
+        .context("router worker panicked")?,
         Command::Tts {
             text,
             list_voices,
@@ -1168,6 +1254,34 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         },
     )
     .await;
+
+    if let Some(ref lm_spec) = args.lm_model {
+        let lm_dir = train::resolve_causal_lm_dir(lm_spec)?;
+        let lm_quant = train::parse_lm_quant(&args.lm_quant, 64)?;
+        let parse_named_dirs = |specs: &[String], flag: &str| -> Result<Vec<(String, PathBuf)>> {
+            let mut out = Vec::with_capacity(specs.len());
+            for raw in specs {
+                let (name, path) = raw
+                    .split_once('=')
+                    .with_context(|| format!("invalid {flag} `{raw}`: expected `NAME=PATH`"))?;
+                out.push((name.trim().to_owned(), PathBuf::from(path.trim())));
+            }
+            Ok(out)
+        };
+        let lm_cfg = tensa_server::causal_lm::CausalLmServiceConfig {
+            model_id: args.lm_model_id.clone().unwrap_or_else(|| lm_spec.clone()),
+            model_dir: lm_dir,
+            quant: lm_quant,
+            adapters: parse_named_dirs(&args.lm_adapters, "--lm-adapter")?,
+            cartridges: parse_named_dirs(&args.lm_cartridges, "--lm-cartridge")?,
+            routers: parse_named_dirs(&args.lm_routers, "--lm-router")?,
+            allowed_artifact_root: None,
+        };
+        let lm_svc = tensa_server::causal_lm::CausalLmService::spawn(Arc::clone(&backend), lm_cfg)
+            .map_err(anyhow::Error::msg)?;
+        tracing::info!(model = %lm_svc.model_id(), "registered Causal LM inference & router service");
+        server_state = server_state.with_causal_lm(lm_svc);
+    }
 
     let applied = {
         let mut ctx = PluginContext {

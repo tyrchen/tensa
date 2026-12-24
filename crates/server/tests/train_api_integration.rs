@@ -29,11 +29,12 @@ use axum::{
 use half::bf16;
 use safetensors::{Dtype as StDtype, tensor::TensorView};
 use serde_json::{Value, json};
-use tensa_core::{DeviceKind, MetalTier};
+use tensa_core::{Backend, DeviceKind, MetalTier};
 use tensa_lm_train::SplitMix64;
 use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
 use tensa_server::{
     TensaServerState, build_platform_router,
+    causal_lm::{CausalLmService, CausalLmServiceConfig},
     train::{TrainManagerConfig, TrainSessionManager},
 };
 use tower::ServiceExt;
@@ -959,4 +960,222 @@ async fn test_should_drive_external_rloo_loop_text_inputs_and_sse_events_over_ht
         "[Stage B External HTTP RLOO + SSE PASS] target_tok logprob {init_lp:.4} -> {final_lp:.4} \
          | live SSE events & clean termination verified!"
     );
+}
+
+#[tokio::test]
+#[allow(clippy::disallowed_methods)]
+async fn test_should_serve_trained_peft_cartridge_and_router_over_http_and_sse() {
+    use tensa_lm_train::{
+        BaseQuantMode, CartridgeConfig, CartridgeTrainer, CausalLmModel, CausalLoraConfig,
+        CausalLoraTrainer, ModelRouter, ModelRouterConfig, RouterSpec, extract_truncated_hidden,
+        merge_peft_to_safetensors,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ckpt_dir = tmp.path().join("qwen3_ckpt");
+    let artifacts_root = tmp.path().join("artifacts");
+    let peft_dir = artifacts_root.join("peft_sft");
+    let cart_dir = artifacts_root.join("cart_docs");
+    let router_dir = artifacts_root.join("router_v1");
+    let merged_dir = artifacts_root.join("merged_model");
+    let data_dir = tmp.path().join("data");
+    std::fs::create_dir_all(&ckpt_dir).unwrap();
+    std::fs::create_dir_all(&artifacts_root).unwrap();
+    write_synthetic_qwen3_checkpoint(&ckpt_dir, 909);
+
+    // 1. Train & export PEFT adapter, Context Cartridge, and Model Router on real GPU
+    let backend = Arc::new(tensa::DefaultBackend::open().unwrap());
+    let model = Arc::new(
+        CausalLmModel::load_with_quant(Arc::clone(&backend), &ckpt_dir, BaseQuantMode::Bf16)
+            .unwrap(),
+    );
+
+    let lora_trainer = CausalLoraTrainer::new(
+        Arc::clone(&model),
+        CausalLoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            seed: 11,
+            ..CausalLoraConfig::default()
+        },
+    )
+    .unwrap();
+    lora_trainer.export_peft(&peft_dir, "digest").unwrap();
+
+    let cart_trainer = CartridgeTrainer::new(
+        Arc::clone(&model),
+        CartridgeConfig {
+            num_slots: 4,
+            init_std: 0.2,
+            seed: 22,
+            ..CartridgeConfig::default()
+        },
+    )
+    .unwrap();
+    cart_trainer.export(&cart_dir, "ctx").unwrap();
+
+    let feats = extract_truncated_hidden(&model, &[&[1, 4, 8], &[2, 5, 9]], 1).unwrap();
+    let router = ModelRouter::fit(
+        vec![
+            RouterSpec {
+                name: "fast-1.5b".to_owned(),
+                cost: 0.1,
+            },
+            RouterSpec {
+                name: "frontier-70b".to_owned(),
+                cost: 1.0,
+            },
+        ],
+        &feats,
+        &[vec![0.9, 0.2], vec![0.1, 0.95]],
+        None,
+        None,
+        &ModelRouterConfig {
+            truncate_layers: 1,
+            mlp_hidden: 16,
+            epochs: 40,
+            ..ModelRouterConfig::default()
+        },
+    )
+    .unwrap();
+    router.save(&router_dir).unwrap();
+
+    // Verify offline zero-VRAM PEFT merge produces a loadable standalone checkpoint
+    let merge_report = merge_peft_to_safetensors(&ckpt_dir, &peft_dir, &merged_dir).unwrap();
+    assert!(merge_report.fused_projections > 0);
+    let _merged_model = CausalLmModel::load(Arc::clone(&backend), &merged_dir).unwrap();
+
+    // 2. Spawn CausalLmService with pre-registered router & artifact root sandbox
+    let svc = CausalLmService::spawn(
+        backend,
+        CausalLmServiceConfig {
+            model_id: "tiny-qwen3".to_owned(),
+            model_dir: ckpt_dir,
+            quant: BaseQuantMode::Q4 { group_size: 32 },
+            adapters: vec![],
+            cartridges: vec![],
+            routers: vec![("default".to_owned(), router_dir)],
+            allowed_artifact_root: Some(artifacts_root.clone()),
+        },
+    )
+    .unwrap();
+
+    let models = ModelManager::new(Arc::new(TestDriver), RuntimeConfig::default());
+    let jobs = JobManager::new();
+    let artifacts = ArtifactStore::open(&data_dir).unwrap();
+    let state = TensaServerState::new(models, jobs, artifacts, "test").with_causal_lm(svc);
+    let app = build_platform_router(state);
+
+    // 3. Hot-register PEFT adapter & Context Cartridge over HTTP
+    let (st_a, body_a) = send_json(
+        &app,
+        Method::POST,
+        "/v1/lm/adapters",
+        Some(json!({ "name": "sft-v1", "path": peft_dir.to_str().unwrap() })),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::CREATED, "adapter register: {body_a}");
+    assert_eq!(body_a["rank"], 4);
+
+    let (st_c, body_c) = send_json(
+        &app,
+        Method::POST,
+        "/v1/lm/cartridges",
+        Some(json!({ "name": "docs", "path": cart_dir.to_str().unwrap() })),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::CREATED, "cartridge register: {body_c}");
+    assert_eq!(body_c["numSlots"], 4);
+
+    // Path traversal & root escape must be rejected
+    let (st_esc, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/lm/adapters",
+        Some(json!({ "name": "bad", "path": tmp.path().to_str().unwrap() })),
+    )
+    .await;
+    assert_eq!(st_esc, StatusCode::FORBIDDEN);
+
+    // 4. OpenAI-compatible /v1/chat/completions (mounted automatically when Qwen4 is absent)
+    let (st_chat, body_chat) = send_json(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "tiny-qwen3:sft-v1",
+            "cartridge": "docs",
+            "messages": [{"role": "user", "content": "t4 t8 t12"}],
+            "max_tokens": 4,
+            "temperature": 0.0
+        })),
+    )
+    .await;
+    assert_eq!(st_chat, StatusCode::OK, "chat failed: {body_chat}");
+    assert_eq!(body_chat["choices"][0]["message"]["role"], "assistant");
+    assert!(body_chat["usage"]["completion_tokens"].as_u64().unwrap() >= 1);
+
+    // 5. Streaming SSE /v1/lm/chat/completions must end with [DONE]
+    let sse_req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/lm/chat/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": "tiny-qwen3",
+                "adapter": "sft-v1",
+                "messages": [{"role": "user", "content": "t4 t8"}],
+                "max_tokens": 3,
+                "temperature": 0.0,
+                "stream": true
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let sse_resp = app.clone().oneshot(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    let sse_bytes = to_bytes(sse_resp.into_body(), 1024 * 1024).await.unwrap();
+    let sse_text = String::from_utf8_lossy(&sse_bytes);
+    assert!(
+        sse_text.contains("chat.completion.chunk"),
+        "sse: {sse_text}"
+    );
+    assert!(
+        sse_text.contains("[DONE]"),
+        "sse missing [DONE]: {sse_text}"
+    );
+
+    // 6. Model Router /v1/route
+    let (st_route, body_route) = send_json(
+        &app,
+        Method::POST,
+        "/v1/route",
+        Some(json!({ "prompt": "t4 t8 t12", "lambda": 0.2 })),
+    )
+    .await;
+    assert_eq!(st_route, StatusCode::OK, "route failed: {body_route}");
+    assert!(body_route["selectedModel"].as_str().is_some());
+    assert_eq!(body_route["probabilities"].as_array().unwrap().len(), 2);
+
+    // 7. Streaming SSE with unknown adapter must return HTTP 400 immediately before opening SSE
+    let (st_bad_sse, _) = send_json(
+        &app,
+        Method::POST,
+        "/v1/lm/chat/completions",
+        Some(json!({
+            "model": "tiny-qwen3",
+            "adapter": "nonexistent",
+            "messages": [{"role": "user", "content": "t4"}],
+            "max_tokens": 2,
+            "stream": true
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_sse, StatusCode::BAD_REQUEST);
+
+    // 8. Unregister adapter & verify 404 on second delete
+    let (st_del1, _) = send_json(&app, Method::DELETE, "/v1/lm/adapters/sft-v1", None).await;
+    assert_eq!(st_del1, StatusCode::OK);
+    let (st_del2, _) = send_json(&app, Method::DELETE, "/v1/lm/adapters/sft-v1", None).await;
+    assert_eq!(st_del2, StatusCode::NOT_FOUND);
 }

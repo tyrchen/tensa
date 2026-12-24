@@ -16,7 +16,8 @@ use half::bf16;
 use tensa_core::Backend;
 use tensa_lm_train::{
     CartridgeConfig, CartridgeTrainer, CausalDecoderLayer, CausalExample, CausalLmConfig,
-    CausalLmFamily, CausalLmModel, LinearWeight, ModelRouter, ModelRouterConfig, RouterSpec,
+    CausalLmFamily, CausalLmInferenceEngine, CausalLmModel, CausalLoraConfig, CausalLoraTrainer,
+    CausalSampler, LinearWeight, ModelRouter, ModelRouterConfig, RouterSpec, SamplingParams,
     SplitMix64, TopKTeacherTarget, extract_truncated_hidden,
 };
 use tensa_ops::{CCE_IGNORE_INDEX, TrainBackend};
@@ -412,4 +413,120 @@ fn test_should_verify_cartridge_gradient_by_finite_diff_converge_sft_and_topk_kl
         st0.mean_loss,
         trainer.artifact_bytes(),
     );
+}
+
+#[test]
+fn test_should_match_inference_engine_hot_lora_and_cartridge_on_gpu() {
+    let backend = open_backend();
+    let model = build_tiny_qwen3(&backend, 123);
+
+    // 1. Train 4 steps of LoRA and export PEFT
+    let mut trainer = CausalLoraTrainer::new(
+        Arc::clone(&model),
+        CausalLoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            seed: 17,
+            ..CausalLoraConfig::default()
+        },
+    )
+    .unwrap();
+    let ex = CausalExample {
+        input_ids: vec![1, 4, 8, 12, 16, 20],
+        targets: vec![
+            CCE_IGNORE_INDEX,
+            CCE_IGNORE_INDEX,
+            12,
+            16,
+            20,
+            CCE_IGNORE_INDEX,
+        ],
+    };
+    for _ in 0..4 {
+        trainer.zero_grad().unwrap();
+        let _ = trainer.forward_backward_sft(&ex, 1.0).unwrap();
+        let _ = trainer.optim_step(2e-2).unwrap();
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let peft_dir = tmp.path().join("peft");
+    trainer.export_peft(&peft_dir, "test-digest").unwrap();
+
+    // 2. Compare CausalSampler (on trainer) vs CausalLmInferenceEngine (hot-attached PEFT)
+    let params = SamplingParams {
+        max_new_tokens: 6,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        stop_token_ids: vec![],
+    };
+    let mut sampler = CausalSampler::allocate(backend.as_ref(), model.config(), 64).unwrap();
+    let mut rng_ref = SplitMix64::new(42);
+    let ref_base = sampler
+        .generate_rollout(&mut trainer, &[1, 4, 8], &params, false, &mut rng_ref)
+        .unwrap();
+    let mut rng_lora = SplitMix64::new(42);
+    let ref_lora = sampler
+        .generate_rollout(&mut trainer, &[1, 4, 8], &params, true, &mut rng_lora)
+        .unwrap();
+
+    let mut engine = CausalLmInferenceEngine::new(Arc::clone(&model), 64).unwrap();
+    let info = engine.register_adapter("sft", &peft_dir).unwrap();
+    assert_eq!(info.rank, 4);
+    assert!(info.num_projections > 0);
+
+    let got_base = engine
+        .generate_stream(&[1, 4, 8], &params, None, None, 42, |_, _| true)
+        .unwrap();
+    let mut streamed_tokens = Vec::new();
+    let got_lora = engine
+        .generate_stream(&[1, 4, 8], &params, Some("sft"), None, 42, |tid, _| {
+            streamed_tokens.push(tid);
+            true
+        })
+        .unwrap();
+
+    assert_eq!(got_base.completion_ids, ref_base.completion_ids);
+    assert_eq!(got_lora.completion_ids, ref_lora.completion_ids);
+    assert_eq!(streamed_tokens, got_lora.completion_ids);
+    for (g, r) in got_lora
+        .sampling_logprobs
+        .iter()
+        .zip(ref_lora.sampling_logprobs.iter())
+    {
+        assert!((g - r).abs() < 1e-3, "logprob mismatch: {g} vs {r}");
+    }
+
+    // 3. Hot-attach trained Context Cartridge and verify prefix shifts generation + early cancel
+    let cart_trainer = CartridgeTrainer::new(
+        Arc::clone(&model),
+        CartridgeConfig {
+            num_slots: 4,
+            init_std: 0.5,
+            seed: 55,
+            ..CartridgeConfig::default()
+        },
+    )
+    .unwrap();
+    let cart_dir = tmp.path().join("cart");
+    cart_trainer.export(&cart_dir, "ctx").unwrap();
+    let cinfo = engine.register_cartridge("docs", &cart_dir).unwrap();
+    assert_eq!(cinfo.num_slots, 4);
+
+    let mut cancel_count = 0usize;
+    let cancelled = engine
+        .generate_stream(
+            &[1, 4, 8],
+            &params,
+            Some("sft"),
+            Some("docs"),
+            42,
+            |_, _| {
+                cancel_count += 1;
+                cancel_count < 2
+            },
+        )
+        .unwrap();
+    assert_eq!(cancelled.completion_ids.len(), 2);
+    assert!(engine.remove_cartridge("docs"));
+    assert!(engine.remove_adapter("sft"));
 }

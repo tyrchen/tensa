@@ -24,11 +24,12 @@ use strands_decider::{
 use tensa_core::Backend;
 use tensa_lm_train::{
     AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CartridgeConfig,
-    CartridgeTrainer, CausalLmConfig, CausalLmModel, CausalLoraConfig, CausalLoraTrainer,
-    GenerativeGrpoConfig, GenerativeGrpoTrainer, LoraTarget as LmLoraTarget, ModelRouter,
-    ModelRouterConfig, RouterSpec, SamplingParams, SplitMix64, TrainPlanMode, TrainPlanRequest,
-    count_jsonl_examples, dpo_step_batch, estimate_training_plan, extract_truncated_hidden,
-    load_dpo_jsonl, load_grpo_jsonl, load_router_jsonl, load_sft_jsonl, run_with_oom_backoff,
+    CartridgeTrainer, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel, CausalLoraConfig,
+    CausalLoraTrainer, ChatMessage, GenerativeGrpoConfig, GenerativeGrpoTrainer,
+    LoraTarget as LmLoraTarget, ModelRouter, ModelRouterConfig, RouterSpec, SamplingParams,
+    SplitMix64, TrainPlanMode, TrainPlanRequest, count_jsonl_examples, dpo_step_batch,
+    estimate_training_plan, extract_truncated_hidden, load_dpo_jsonl, load_grpo_jsonl,
+    load_router_jsonl, load_sft_jsonl, merge_peft_to_safetensors, run_with_oom_backoff,
 };
 
 use crate::train_ops::{TrainRunGuard, TrainRunStore, probe_local_vram_budget_bytes};
@@ -68,7 +69,10 @@ pub enum TrainMode {
     /// Train a lightweight K-slot soft-prefix Context Cartridge (`< 2 MiB` artifact) on a frozen
     /// Causal LM using `1.00 MiB` Apple CCE.
     Cartridge(TrainCartridgeArgs),
-    /// List local and remote training run history stored in SQLite (`train_runs.db`).
+    /// Merge a HuggingFace PEFT LoRA adapter offline into a standalone base model directory
+    /// (`model.safetensors`, zero GPU VRAM).
+    Merge(TrainMergeArgs),
+    /// List local training run history stored in SQLite (`train_runs.db`).
     Runs(TrainRunsArgs),
 }
 
@@ -602,6 +606,21 @@ pub struct TrainCartridgeArgs {
     pub plan_json: bool,
 }
 
+/// Arguments for `tensa train merge` (offline zero-VRAM PEFT LoRA merge into safetensors).
+#[derive(Debug, Args)]
+pub struct TrainMergeArgs {
+    /// Local HF base model directory or cached preset (`deepseek-r1-1.5b`, `qwen2.5-0.5b`,
+    /// `qwen3-0.6b`, `qwen3-1.7b`).
+    #[arg(long)]
+    pub model: String,
+    /// Trained PEFT LoRA adapter directory (`adapter_config.json` + `adapter_model.safetensors`).
+    #[arg(long)]
+    pub adapter: PathBuf,
+    /// Output directory for the merged standalone HuggingFace model.
+    #[arg(long, short)]
+    pub out: PathBuf,
+}
+
 /// Arguments for `tensa train runs` (SQLite run history viewer).
 #[derive(Debug, Args)]
 pub struct TrainRunsArgs {
@@ -621,6 +640,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Grpo(a) => run_train_grpo(a),
         TrainMode::Router(a) => run_train_router(a),
         TrainMode::Cartridge(a) => run_train_cartridge(a),
+        TrainMode::Merge(a) => run_train_merge(a),
         TrainMode::Runs(a) => run_train_runs(a),
         #[cfg(feature = "decide")]
         TrainMode::Lora(a) => run_train_lora(a),
@@ -1610,7 +1630,7 @@ mod tests {
 // Stage A: General Dense Causal LM Training (`tensa train sft | dpo | grpo`)
 // ===========================================================================
 
-fn parse_lm_quant(raw: &str, group_size: u32) -> Result<LmQuantMode> {
+pub fn parse_lm_quant(raw: &str, group_size: u32) -> Result<LmQuantMode> {
     if !matches!(group_size, 32 | 64 | 128) {
         bail!("--group-size must be 32, 64, or 128, got {group_size}");
     }
@@ -1632,7 +1652,7 @@ fn parse_lm_advantage(raw: &str) -> Result<LmAdvantageMode> {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn resolve_causal_lm_dir(spec: &str) -> Result<PathBuf> {
+pub fn resolve_causal_lm_dir(spec: &str) -> Result<PathBuf> {
     let direct = PathBuf::from(spec);
     if direct.is_dir() && direct.join("config.json").is_file() {
         return Ok(direct);
@@ -2669,6 +2689,264 @@ fn run_train_cartridge(args: TrainCartridgeArgs) -> Result<()> {
         trainer.artifact_bytes() as f64 / 1024.0,
         args.out.display(),
     )?;
+    Ok(())
+}
+
+fn run_train_merge(args: TrainMergeArgs) -> Result<()> {
+    let base_dir = resolve_causal_lm_dir(&args.model)?;
+    let t0 = Instant::now();
+    let report = merge_peft_to_safetensors(&base_dir, &args.adapter, &args.out)?;
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "Merged PEFT LoRA adapter into `{}` in {elapsed_s:.2}s:",
+        args.out.display()
+    )?;
+    writeln!(out, "  shards      : {}", report.shards_written)?;
+    writeln!(
+        out,
+        "  projections : {} fused (rank={}, scale={:.3})",
+        report.fused_projections, report.rank, report.scale
+    )?;
+    writeln!(
+        out,
+        "  tensors     : {} ({:.2} MiB written)",
+        report.total_tensors,
+        report.total_bytes as f64 / MIB_F64
+    )?;
+    Ok(())
+}
+
+/// Options for local Causal LM chat (`tensa chat --lm-model ...`).
+#[derive(Debug)]
+pub struct LocalLmChatOptions {
+    /// Local HF model directory or preset (`deepseek-r1-1.5b`, `qwen3-0.6b`, etc.).
+    pub model: String,
+    /// Base quantization (`q4`, `q8`, or `bf16`).
+    pub quant: String,
+    /// Optional PEFT LoRA adapter directory.
+    pub adapter: Option<PathBuf>,
+    /// Optional Context Cartridge directory.
+    pub cartridge: Option<PathBuf>,
+    /// Optional system prompt.
+    pub system: Option<String>,
+    /// Maximum newly generated tokens per turn.
+    pub max_tokens: usize,
+    /// Sampling temperature (`0.0` = greedy).
+    pub temperature: f32,
+    /// Optional one-shot prompt (enters interactive REPL when `None`).
+    pub prompt: Option<String>,
+}
+
+/// Runs local Causal LM inference directly on the GPU with optional PEFT LoRA adapter and
+/// Context Cartridge soft prefix (zero server required).
+#[allow(clippy::disallowed_methods)]
+pub fn run_local_lm_chat(opts: LocalLmChatOptions) -> Result<()> {
+    let model_dir = resolve_causal_lm_dir(&opts.model)?;
+    let quant_mode = parse_lm_quant(&opts.quant, 64)?;
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for local chat")?,
+    );
+    let model = Arc::new(CausalLmModel::load_with_quant(
+        backend, &model_dir, quant_mode,
+    )?);
+    let mut engine = CausalLmInferenceEngine::new(model, 512)?;
+    let mut stderr = io::stderr();
+    let adapter_name = if let Some(ref dir) = opts.adapter {
+        let info = engine.register_adapter("cli", dir)?;
+        writeln!(
+            stderr,
+            "[tensa] loaded PEFT adapter (rank={}, alpha={}, {} projections, {:.2} MiB)",
+            info.rank,
+            info.alpha,
+            info.num_projections,
+            info.memory_bytes as f64 / MIB_F64
+        )?;
+        Some("cli")
+    } else {
+        None
+    };
+    let cartridge_name = if let Some(ref dir) = opts.cartridge {
+        let info = engine.register_cartridge("cli", dir)?;
+        writeln!(
+            stderr,
+            "[tensa] loaded Context Cartridge ({} slots x {}, {:.1} KiB)",
+            info.num_slots,
+            info.hidden_size,
+            info.memory_bytes as f64 / 1024.0
+        )?;
+        Some("cli")
+    } else {
+        None
+    };
+
+    let params = SamplingParams {
+        max_new_tokens: opts.max_tokens.clamp(1, 4096),
+        temperature: opts.temperature,
+        top_k: 0,
+        top_p: 1.0,
+        stop_token_ids: engine.model().config().eos_token_ids.clone(),
+    };
+
+    let mut history: Vec<ChatMessage> = Vec::new();
+    if let Some(sys) = opts.system {
+        history.push(ChatMessage {
+            role: "system".to_owned(),
+            content: sys,
+        });
+    }
+
+    if let Some(prompt) = opts.prompt {
+        history.push(ChatMessage {
+            role: "user".to_owned(),
+            content: prompt,
+        });
+        let prompt_ids = engine.encode_chat_prompt(&history)?;
+        let mut stdout = io::stdout().lock();
+        let _ = engine.generate_stream(
+            &prompt_ids,
+            &params,
+            adapter_name,
+            cartridge_name,
+            42,
+            |_tid, delta| {
+                let _ = write!(stdout, "{delta}");
+                let _ = stdout.flush();
+                true
+            },
+        )?;
+        writeln!(stdout)?;
+        return Ok(());
+    }
+
+    writeln!(
+        stderr,
+        "[tensa] interactive local chat on `{}` (quant={:?}); type `/quit` to exit.",
+        opts.model, quant_mode
+    )?;
+    let stdin = io::stdin();
+    let mut turn_seed = 42_u64;
+    loop {
+        {
+            let mut stdout = io::stdout().lock();
+            write!(stdout, "\n> ")?;
+            stdout.flush()?;
+        }
+        let mut line = String::new();
+        let n = stdin.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if matches!(trimmed, "/quit" | "/exit") {
+            break;
+        }
+        history.push(ChatMessage {
+            role: "user".to_owned(),
+            content: trimmed.to_owned(),
+        });
+        let prompt_ids = engine.encode_chat_prompt(&history)?;
+        let mut reply = String::new();
+        {
+            let mut stdout = io::stdout().lock();
+            let _ = engine.generate_stream(
+                &prompt_ids,
+                &params,
+                adapter_name,
+                cartridge_name,
+                turn_seed,
+                |_tid, delta| {
+                    reply.push_str(delta);
+                    let _ = write!(stdout, "{delta}");
+                    let _ = stdout.flush();
+                    true
+                },
+            )?;
+            writeln!(stdout)?;
+        }
+        history.push(ChatMessage {
+            role: "assistant".to_owned(),
+            content: reply,
+        });
+        turn_seed = turn_seed.wrapping_add(1);
+    }
+    Ok(())
+}
+
+/// Runs a trained truncated-depth [`ModelRouter`] directly from the CLI (`tensa route`).
+pub fn run_route(
+    model_spec: &str,
+    router_dir: &Path,
+    quant: &str,
+    lambda: f32,
+    json_output: bool,
+    prompt: &str,
+) -> Result<()> {
+    if !lambda.is_finite() || lambda < 0.0 {
+        bail!("--lambda must be finite and >= 0.0");
+    }
+    let model_dir = resolve_causal_lm_dir(model_spec)?;
+    let quant_mode = parse_lm_quant(quant, 64)?;
+    let router = ModelRouter::load(router_dir)?;
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for routing")?,
+    );
+    let model = Arc::new(CausalLmModel::load_with_quant(
+        backend, &model_dir, quant_mode,
+    )?);
+    let t0 = Instant::now();
+    let enc = model
+        .tokenizer()
+        .encode(prompt, true)
+        .map_err(|e| anyhow::anyhow!("tokenizer error: {e}"))?;
+    let ids = enc.get_ids();
+    if ids.is_empty() {
+        bail!("prompt tokenized to 0 tokens");
+    }
+    let feats = extract_truncated_hidden(&model, &[ids], router.truncate_layers)?;
+    let feat = feats
+        .first()
+        .context("router hidden extractor returned empty output")?;
+    let pred = router.route(feat, lambda)?;
+    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let mut out = io::stdout().lock();
+    if json_output {
+        writeln!(
+            out,
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "selectedModel": pred.selected_model,
+                "selectedIndex": pred.selected_index,
+                "probabilities": pred.probabilities,
+                "utilities": pred.utilities,
+                "truncateLayers": router.truncate_layers,
+                "lambda": lambda,
+                "latencyMs": latency_ms,
+            }))?
+        )?;
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "Selected: {} (truncate={} layers, lambda={:.3}, {:.2} ms)",
+        pred.selected_model, router.truncate_layers, lambda, latency_ms
+    )?;
+    for (i, spec) in router.models.iter().enumerate() {
+        let marker = if i == pred.selected_index { "*" } else { " " };
+        writeln!(
+            out,
+            "  {marker} {:<24} prob={:.4}  cost={:.3}  utility={:+.4}",
+            spec.name,
+            pred.probabilities.get(i).copied().unwrap_or(0.0),
+            spec.cost,
+            pred.utilities.get(i).copied().unwrap_or(0.0),
+        )?;
+    }
     Ok(())
 }
 

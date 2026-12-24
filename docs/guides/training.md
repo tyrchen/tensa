@@ -85,9 +85,21 @@ tensa train cartridge \
   --slots 16 --quant q4 --epochs 5 --batch 4 --max-seq-len 64 --lr 3e-2
 ```
 
-### 4. SQLite Run History
+### 4. Deploy, Merge & Route Trained Artifacts
 
 ```bash
+# Offline zero-VRAM merge of a trained PEFT LoRA adapter into a standalone HF checkpoint
+tensa train merge --model deepseek-r1-1.5b --adapter ./peft_sft --out ./merged_model
+
+# Run local GPU chat directly with a hot-attached PEFT LoRA adapter and/or Context Cartridge
+tensa chat --lm-model deepseek-r1-1.5b --adapter ./peft_sft --cartridge ./cartridge_out "Summarize our release policy."
+
+# Serve Causal LM + hot-swappable PEFT adapters, Context Cartridges, and Model Router over HTTP/SSE
+tensa serve --lm-model deepseek-r1-1.5b --lm-adapter sft=./peft_sft --lm-cartridge docs=./cartridge_out --lm-router default=./router_out
+
+# Route a query with a trained truncated-depth Model Router directly from CLI
+tensa route --model deepseek-r1-1.5b --router ./router_out --lambda 0.2 "Write a formal proof of Fermat's Little Theorem."
+
 # Inspect training runs recorded in SQLite (table or --json)
 tensa train runs --limit 20
 ```

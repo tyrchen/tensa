@@ -17,7 +17,9 @@ pub mod checkpoint;
 pub mod config;
 pub mod data;
 pub mod error;
+pub mod infer;
 pub mod lora;
+pub mod merge;
 pub mod model;
 pub mod plan;
 pub mod recipes;
@@ -31,10 +33,12 @@ pub use data::{
     load_sft_jsonl, tokenize_chat_messages,
 };
 pub use error::{LmTrainError, Result};
+pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use lora::{
     CausalForwardOutput, CausalLoraConfig, CausalLoraTrainer, CausalStepStats, LoraAdapterSnapshot,
     LoraTarget, OptimStepStats, SplitMix64,
 };
+pub use merge::{MergeReport, merge_peft_to_safetensors};
 pub use model::{BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight};
 pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
