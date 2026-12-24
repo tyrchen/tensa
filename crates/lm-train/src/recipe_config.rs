@@ -192,6 +192,9 @@ pub struct TrainRecipeConfig {
     pub data: String,
     /// Optional explicit held-out evaluation dataset path or `hf:` URI.
     pub eval_data: Option<String>,
+    /// Optional system prompt prepended consistently across training, evaluation, and inference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
     /// Output directory for exported adapter, `eval_report.json`, `metrics.jsonl`, and
     /// `README.md`.
     pub out: PathBuf,
@@ -270,6 +273,7 @@ impl Default for TrainRecipeConfig {
             model: Some("qwen3-1.7b".to_owned()),
             data: "train.jsonl".to_owned(),
             eval_data: None,
+            system: None,
             out: PathBuf::from("./peft_out"),
             quant: "q4".to_owned(),
             group_size: 64,
@@ -486,6 +490,7 @@ mode: auto                  # auto | sft | dpo | grpo | cartridge
 model: qwen3-1.7b           # preset, local dir, or HF owner/repo
 data: hf:tatsu-lab/alpaca   # .parquet, .jsonl, .csv, .tok.safetensors, or hf:org/repo[:split]
 # eval_data: ./val.jsonl    # optional explicit validation set (auto 90/10 split when omitted)
+# system: "You are a concise, accurate assistant." # optional consistent system prompt
 out: ./runs/exp01
 
 quant: q4                   # q4 (recommended), q8, or bf16

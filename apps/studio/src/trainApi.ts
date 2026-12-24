@@ -384,11 +384,16 @@ export async function compareTrainJob(
   jobId: string,
   prompt: string,
   maxNewTokens = 96,
+  systemPrompt?: string,
 ): Promise<CompareJobResponse> {
   const resp = await fetch(`/v1/train/jobs/${encodeURIComponent(jobId)}/compare`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ prompt, maxNewTokens }),
+    body: JSON.stringify({
+      prompt,
+      maxNewTokens,
+      ...(systemPrompt?.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
+    }),
   });
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
   return (await resp.json()) as CompareJobResponse;
@@ -496,6 +501,7 @@ export interface StartTrainJobPayload {
   targets?: string;
   neftuneAlpha?: number;
   initAdapter?: string;
+  systemPrompt?: string;
   compareSamples?: number;
 }
 
@@ -571,6 +577,7 @@ export async function chatWithMountedAdapter(payload: {
   useAdapter: boolean;
   maxNewTokens?: number;
   temperature?: number;
+  systemPrompt?: string;
 }): Promise<MountedChatResponse> {
   const resp = await fetch("/v1/train/mounted/chat", {
     method: "POST",

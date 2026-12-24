@@ -801,7 +801,28 @@ async fn main() -> Result<()> {
             api_key,
             prompt,
         } => {
-            if let Some(local_model) = lm_model {
+            let resolved_local_model = if let Some(local_model) = lm_model {
+                Some(local_model)
+            } else if adapter.is_some() || cartridge.is_some() {
+                if model != "qwen4-35b-a3b" {
+                    Some(model.clone())
+                } else if let Some(ref dir) = adapter {
+                    let (base_model, _) = tensa_lm_train::read_peft_adapter_metadata(dir);
+                    Some(base_model.ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "could not infer base model from `{}`; pass `--model <preset-or-path>`",
+                            dir.display()
+                        )
+                    })?)
+                } else {
+                    anyhow::bail!(
+                        "--cartridge requires `--model <preset-or-path>` (or `--lm-model`)"
+                    );
+                }
+            } else {
+                None
+            };
+            if let Some(local_model) = resolved_local_model {
                 tokio::task::spawn_blocking(move || {
                     train::run_local_lm_chat(train::LocalLmChatOptions {
                         model: local_model,

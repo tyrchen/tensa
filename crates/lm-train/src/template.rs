@@ -36,6 +36,7 @@ pub struct ChatTemplate {
     bos_token: String,
     eos_token: String,
     is_fallback: bool,
+    default_system: Option<String>,
 }
 
 impl Default for ChatTemplate {
@@ -53,6 +54,7 @@ impl ChatTemplate {
             bos_token: String::new(),
             eos_token: "<|im_end|>".to_owned(),
             is_fallback: true,
+            default_system: None,
         }
     }
 
@@ -72,10 +74,29 @@ impl ChatTemplate {
             bos_token: bos_token.into(),
             eos_token: eos_token.into(),
             is_fallback: false,
+            default_system: None,
         };
         // Validate syntax eagerly.
         let _ = tmpl.build_env()?;
         Ok(tmpl)
+    }
+
+    /// Returns a cloned template configured with an optional default system prompt prepended to
+    /// conversations that do not already begin with a `"system"` message.
+    #[must_use]
+    pub fn with_system_prompt(&self, system: Option<&str>) -> Self {
+        let mut cloned = self.clone();
+        cloned.default_system = system
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        cloned
+    }
+
+    /// Returns the configured default system prompt, if any.
+    #[must_use]
+    pub fn system_prompt(&self) -> Option<&str> {
+        self.default_system.as_deref()
     }
 
     /// Loads the native chat template from a HuggingFace checkpoint directory
@@ -138,7 +159,8 @@ impl ChatTemplate {
         let tmpl = env
             .get_template("chat")
             .map_err(|e| LmTrainError::Config(format!("chat_template compile error: {e}")))?;
-        let msgs_val = minijinja::Value::from_iter(messages.iter().map(|m| {
+        let with_sys = self.effective_messages(messages);
+        let msgs_val = minijinja::Value::from_iter(with_sys.iter().map(|m| {
             context! {
                 role => m.role.as_str(),
                 content => m.content.as_str(),
@@ -151,6 +173,24 @@ impl ChatTemplate {
             eos_token => self.eos_token.as_str(),
         })
         .map_err(|e| LmTrainError::Config(format!("chat_template render error: {e}")))
+    }
+
+    fn effective_messages<'a>(
+        &self,
+        messages: &'a [ChatMessage],
+    ) -> std::borrow::Cow<'a, [ChatMessage]> {
+        if let Some(ref sys) = self.default_system
+            && !messages.first().is_some_and(|m| m.role == "system")
+        {
+            let mut out = Vec::with_capacity(messages.len() + 1);
+            out.push(ChatMessage {
+                role: "system".to_owned(),
+                content: sys.clone(),
+            });
+            out.extend_from_slice(messages);
+            return std::borrow::Cow::Owned(out);
+        }
+        std::borrow::Cow::Borrowed(messages)
     }
 
     /// Renders an inference prompt (with `add_generation_prompt = true`) and tokenizes it.
@@ -200,6 +240,9 @@ impl ChatTemplate {
                 "chat messages list must not be empty".to_owned(),
             ));
         }
+
+        let effective = self.effective_messages(messages);
+        let messages = effective.as_ref();
 
         let Some(last_asst_idx) = messages.iter().rposition(|m| m.role == "assistant") else {
             return Err(LmTrainError::InvalidInput(
@@ -599,5 +642,37 @@ mod tests {
             .get_ids()
             .to_vec();
         assert_eq!(cot_sup, expected_cot);
+    }
+
+    #[test]
+    fn test_should_prepend_default_system_prompt_consistently() {
+        let tmpl = ChatTemplate::fallback_chatml().with_system_prompt(Some("hello world"));
+        let msgs = [
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "bye".to_owned(),
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: "answer 42".to_owned(),
+            },
+        ];
+        let prompt = tmpl.render(&msgs[..1], true).expect("render prompt");
+        assert!(prompt.starts_with("<|im_start|>system\nhello world<|im_end|>"));
+
+        // Explicit system message in `msgs` must not be duplicated.
+        let with_explicit = [
+            ChatMessage {
+                role: "system".to_owned(),
+                content: "world".to_owned(),
+            },
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "bye".to_owned(),
+            },
+        ];
+        let rendered_explicit = tmpl.render(&with_explicit, true).expect("render explicit");
+        assert_eq!(rendered_explicit.matches("<|im_start|>system").count(), 1);
+        assert!(rendered_explicit.contains("<|im_start|>system\nworld<|im_end|>"));
     }
 }

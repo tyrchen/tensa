@@ -1839,7 +1839,13 @@ impl<B: Backend> CausalLoraTrainer<B> {
             .iter()
             .map(|t| t.peft_module_name())
             .collect();
-        let adapter_cfg = serde_json::json!({
+        let base_model_path = self.model.source_dir().map(|p| p.display().to_string());
+        let system_prompt = self
+            .model
+            .chat_template()
+            .system_prompt()
+            .map(str::to_owned);
+        let mut adapter_cfg = serde_json::json!({
             "peft_type": "LORA",
             "task_type": "CAUSAL_LM",
             "r": self.config.rank,
@@ -1849,7 +1855,13 @@ impl<B: Backend> CausalLoraTrainer<B> {
             "target_modules": target_modules,
             "inference_mode": true,
         });
-        let manifest = serde_json::json!({
+        if let (Some(obj), Some(base)) = (adapter_cfg.as_object_mut(), base_model_path.as_ref()) {
+            obj.insert(
+                "base_model_name_or_path".to_owned(),
+                serde_json::Value::String(base.clone()),
+            );
+        }
+        let mut manifest = serde_json::json!({
             "schema": "tensa.artifact/1",
             "kind": "causal_lm_lora_adapter",
             "model_type": self.model.config.model_type,
@@ -1862,6 +1874,14 @@ impl<B: Backend> CausalLoraTrainer<B> {
             "trainable_params": self.trainable_param_count(),
             "step": self.step,
         });
+        if let Some(obj) = manifest.as_object_mut() {
+            if let Some(base) = base_model_path {
+                obj.insert("base_model".to_owned(), serde_json::Value::String(base));
+            }
+            if let Some(sys) = system_prompt {
+                obj.insert("system_prompt".to_owned(), serde_json::Value::String(sys));
+            }
+        }
 
         let cfg_bytes = serde_json::to_vec_pretty(&adapter_cfg)?;
         let man_bytes = serde_json::to_vec_pretty(&manifest)?;
@@ -1873,6 +1893,14 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 ("manifest.json", &man_bytes),
             ],
         )
+    }
+
+    /// Reads optional `(base_model, system_prompt)` metadata from an exported PEFT adapter
+    /// directory (`manifest.json` and `adapter_config.json`).
+    #[allow(clippy::disallowed_methods)]
+    #[must_use]
+    pub fn read_peft_metadata(adapter_dir: &Path) -> (Option<String>, Option<String>) {
+        read_peft_adapter_metadata(adapter_dir)
     }
 
     /// Loads LoRA weights from a PEFT directory into FP32 masters and synced BF16 buffers.
@@ -2678,6 +2706,86 @@ pub(crate) fn read_f32_host<B: Backend>(buf: &B::Buffer, count: usize) -> Result
         .iter()
         .map(|&b| f32::from_le_bytes(b))
         .collect())
+}
+
+/// Reads optional `(base_model, system_prompt)` metadata from an exported PEFT adapter
+/// directory (`manifest.json` and `adapter_config.json`).
+#[allow(clippy::disallowed_methods)]
+#[must_use]
+pub fn read_peft_adapter_metadata(adapter_dir: &Path) -> (Option<String>, Option<String>) {
+    let mut base_model: Option<String> = None;
+    let mut system_prompt: Option<String> = None;
+
+    if let Ok(text) = std::fs::read_to_string(adapter_dir.join("manifest.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        base_model = val
+            .get("base_model")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        system_prompt = val
+            .get("system_prompt")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+
+    if base_model.is_none()
+        && let Ok(text) = std::fs::read_to_string(adapter_dir.join("adapter_config.json"))
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        base_model = val
+            .get("base_model_name_or_path")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+    }
+
+    (base_model, system_prompt)
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod peft_meta_tests {
+    use super::*;
+
+    #[test]
+    fn test_should_read_peft_adapter_metadata_from_manifest_and_config() {
+        let dir = tempfile::tempdir().expect("tmp");
+        std::fs::write(
+            dir.path().join("manifest.json"),
+            serde_json::json!({
+                "base_model": "/models/qwen3-1.7b",
+                "system_prompt": "Return strict JSON."
+            })
+            .to_string(),
+        )
+        .expect("write manifest");
+        let (base, sys) = read_peft_adapter_metadata(dir.path());
+        assert_eq!(base.as_deref(), Some("/models/qwen3-1.7b"));
+        assert_eq!(sys.as_deref(), Some("Return strict JSON."));
+
+        // Fallback to standard HF `adapter_config.json` (`base_model_name_or_path`) when
+        // `manifest.json` is absent.
+        let hf_dir = tempfile::tempdir().expect("tmp2");
+        std::fs::write(
+            hf_dir.path().join("adapter_config.json"),
+            serde_json::json!({
+                "r": 8,
+                "lora_alpha": 16.0,
+                "base_model_name_or_path": "Qwen/Qwen3-1.7B"
+            })
+            .to_string(),
+        )
+        .expect("write adapter_config");
+        let (hf_base, hf_sys) = read_peft_adapter_metadata(hf_dir.path());
+        assert_eq!(hf_base.as_deref(), Some("Qwen/Qwen3-1.7B"));
+        assert_eq!(hf_sys, None);
+    }
 }
 
 /// Deterministic SplitMix64 PRNG.

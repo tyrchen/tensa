@@ -278,6 +278,9 @@ pub struct CausalLmModel<B: Backend> {
     /// Native Jinja chat template loaded from `chat_template.jinja` or `tokenizer_config.json`
     /// (falls back to ChatML when absent).
     pub chat_template: ChatTemplate,
+    /// Local HuggingFace checkpoint directory this model was loaded from (persisted in PEFT
+    /// `adapter_config.json` / `manifest.json` so `tensa chat --adapter <dir>` auto-resolves).
+    pub source_dir: Option<std::path::PathBuf>,
     /// Token embedding table `[vocab_size, hidden_size]` in BF16.
     pub embed_tokens: B::Buffer,
     /// Decoder layers `0..num_hidden_layers`.
@@ -324,6 +327,19 @@ impl<B: Backend> CausalLmModel<B> {
     #[must_use]
     pub const fn chat_template(&self) -> &ChatTemplate {
         &self.chat_template
+    }
+
+    /// Local checkpoint directory this model was loaded from, if available.
+    #[must_use]
+    pub fn source_dir(&self) -> Option<&Path> {
+        self.source_dir.as_deref()
+    }
+
+    /// Returns this model with an optional default system prompt attached to its [`ChatTemplate`].
+    #[must_use]
+    pub fn with_system_prompt(mut self, system: Option<&str>) -> Self {
+        self.chat_template = self.chat_template.with_system_prompt(system);
+        self
     }
 
     /// Total GPU weight memory in bytes.
@@ -1000,6 +1016,7 @@ impl<B: TrainBackend> CausalLmModel<B> {
             config,
             tokenizer,
             chat_template,
+            source_dir: Some(model_dir.to_path_buf()),
             embed_tokens,
             layers,
             final_norm,

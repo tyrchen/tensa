@@ -46,15 +46,16 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tensa_core::Backend;
 use tensa_lm_train::{
-    AdvantageMode, BaseQuantMode, CausalExample, CausalLmConfig, CausalLmInferenceEngine,
-    CausalLmModel, CausalLoraConfig, CausalLoraTrainer, CausalSampler, ChatMessage,
-    DetectedDatasetKind, GenerativeGrpoConfig, GenerativeGrpoTrainer, LoraAdapterSnapshot,
-    LoraTarget, MetricRecord, MetricsWriter, ModelCardSpec, RewardVerifier, RlCollapseMonitor,
-    SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
+    AdvantageMode, BaseQuantMode, BeforeAfterSample, CausalExample, CausalLmConfig,
+    CausalLmInferenceEngine, CausalLmModel, CausalLoraConfig, CausalLoraTrainer, CausalSampler,
+    ChatMessage, DetectedDatasetKind, GenerativeGrpoConfig, GenerativeGrpoTrainer,
+    LoraAdapterSnapshot, LoraTarget, MetricRecord, MetricsWriter, ModelCardSpec, RewardVerifier,
+    RlCollapseMonitor, SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
     clean_sft_dataset_to_jsonl, compute_tokenizer_fingerprint, count_jsonl_examples,
     default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind, dpo_step_batch,
-    estimate_auto_max_seq_len, load_dpo_jsonl, load_grpo_jsonl, load_or_build_tokenized_dataset,
-    merge_peft_to_safetensors, preview_dataset_samples, run_sft_job_dataset, write_model_card,
+    estimate_auto_max_seq_len, eval_dpo_dataset, load_dpo_dataset, load_grpo_dataset,
+    load_or_build_tokenized_dataset, merge_peft_to_safetensors, preview_dataset_samples,
+    read_peft_adapter_metadata, run_sft_job_dataset, write_model_card,
 };
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
@@ -281,6 +282,8 @@ pub struct StartTrainJobRequest {
     /// Optional existing PEFT LoRA adapter directory to warm-start from (multi-stage
     /// continuation).
     pub init_adapter: Option<String>,
+    /// Optional system prompt prepended consistently across training, evaluation, and inference.
+    pub system_prompt: Option<String>,
     /// Number of held-out prompts to compare Before vs After (`0..=8`; defaults to `3`).
     pub compare_samples: Option<usize>,
     /// Deterministic PRNG seed.
@@ -2241,6 +2244,17 @@ async fn start_train_job(
 
     let inline_data = req.inline_data;
     let reward_spec = req.reward;
+    let system_prompt = match req.system_prompt {
+        Some(ref s) if s.len() > 4096 => {
+            return TrainApiError::bad_request("`systemPrompt` must be <= 4096 bytes".to_owned())
+                .into_response();
+        }
+        Some(s) => {
+            let trimmed = s.trim().to_owned();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }
+        None => None,
+    };
     let req_model_label = req.model.clone();
     let quant_label_for_db = initial_info.quant.clone();
     let job_id_for_db = job_id.clone();
@@ -2316,7 +2330,8 @@ async fn start_train_job(
                 );
                 let model = Arc::new(
                     CausalLmModel::load_with_quant(backend, &model_dir, plan.quant)
-                        .map_err(|e| format!("model load failed: {e}"))?,
+                        .map_err(|e| format!("model load failed: {e}"))?
+                        .with_system_prompt(system_prompt.as_deref()),
                 );
                 let eos = model.config().eos_token_ids.first().copied();
                 let job_started = Instant::now();
@@ -2880,7 +2895,9 @@ fn record_train_run_finish(run_id: &str, status: &str, metrics: &serde_json::Val
 #[allow(
     clippy::disallowed_methods,
     clippy::too_many_arguments,
-    clippy::cast_precision_loss
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
 )]
 fn run_studio_dpo_job(
     model: Arc<CausalLmModel<tensa::DefaultBackend>>,
@@ -2896,8 +2913,20 @@ fn run_studio_dpo_job(
     events_tx: &broadcast::Sender<TrainJobEvent>,
     cancel_flag: &AtomicBool,
 ) -> Result<SftJobReport, String> {
-    let pairs = load_dpo_jsonl(data_file, model.tokenizer(), eos, max_seq_len)
-        .map_err(|e| format!("DPO dataset load failed: {e}"))?;
+    let mut pairs = load_dpo_dataset(
+        data_file,
+        model.tokenizer(),
+        model.chat_template(),
+        eos,
+        max_seq_len,
+    )
+    .map_err(|e| format!("DPO dataset load failed: {e}"))?;
+    let val_pairs = if pairs.len() >= 10 {
+        let val_n = (pairs.len() / 10).max(1);
+        pairs.split_off(pairs.len() - val_n)
+    } else {
+        Vec::new()
+    };
     let parsed_targets = LoraTarget::parse_spec(&cfg.targets).map_err(|e| e.to_string())?;
     let mut trainer = CausalLoraTrainer::new(
         Arc::clone(&model),
@@ -2919,6 +2948,66 @@ fn run_studio_dpo_job(
             .map_err(|e| format!("failed to load init_adapter: {e}"))?;
     }
 
+    let eval_sampling = SamplingParams {
+        max_new_tokens: 64,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        stop_token_ids: model.config().eos_token_ids.clone(),
+    };
+    let compare_src = if !val_pairs.is_empty() {
+        &val_pairs
+    } else {
+        &pairs
+    };
+    let compare_k = cfg.compare_samples.min(3).min(compare_src.len());
+    let mut compare_prompts: Vec<(Vec<u32>, String, String, String)> =
+        Vec::with_capacity(compare_k);
+    let mut sampler = if compare_k > 0 {
+        let max_p = compare_src
+            .iter()
+            .take(compare_k)
+            .map(|p| p.chosen.input_ids.len())
+            .max()
+            .unwrap_or(64);
+        let mut smp = CausalSampler::allocate(
+            model.dev.as_ref(),
+            model.config(),
+            (max_p + eval_sampling.max_new_tokens + 16).max(256),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut base_rng = SplitMix64::new(cfg.seed ^ 0xD00D);
+        for pair in compare_src.iter().take(compare_k) {
+            if let Some(first_sup) = pair
+                .chosen
+                .targets
+                .iter()
+                .position(|&t| t != CCE_IGNORE_INDEX)
+            {
+                let p_end = (first_sup + 1).min(pair.chosen.input_ids.len());
+                let p_ids = pair.chosen.input_ids[..p_end].to_vec();
+                let exp_ids: Vec<u32> = pair.chosen.targets[first_sup..]
+                    .iter()
+                    .copied()
+                    .filter(|&t| t != CCE_IGNORE_INDEX)
+                    .collect();
+                let p_txt = model.tokenizer().decode(&p_ids, true).unwrap_or_default();
+                let e_txt = model.tokenizer().decode(&exp_ids, true).unwrap_or_default();
+                let base_roll = smp
+                    .generate_rollout(&mut trainer, &p_ids, &eval_sampling, false, &mut base_rng)
+                    .map_err(|e| e.to_string())?;
+                let base_txt = model
+                    .tokenizer()
+                    .decode(&base_roll.completion_ids, true)
+                    .unwrap_or_default();
+                compare_prompts.push((p_ids, p_txt, e_txt, base_txt));
+            }
+        }
+        Some(smp)
+    } else {
+        None
+    };
+
     let batch_size = cfg.batch_size.clamp(1, 4);
     let total_steps = pairs.len().div_ceil(batch_size) * cfg.epochs;
     let metrics_writer = MetricsWriter::create(out_dir).ok();
@@ -2926,17 +3015,30 @@ fn run_studio_dpo_job(
     let mut order: Vec<usize> = (0..pairs.len()).collect();
     let mut initial_loss = None;
     let mut last_loss = 0.0_f64;
+    let mut initial_val_nll = None;
+    let mut best_val_nll: Option<f64> = None;
+    let mut best_snap: Option<LoraAdapterSnapshot> = None;
+    let mut stale_epochs = 0_usize;
+    let mut early_stopped = false;
     let mut cancelled = false;
     let mut epochs_completed = 0_usize;
 
     let _ = events_tx.send(TrainJobEvent::Started {
         model_type: model.config().model_type.clone(),
         train_examples: pairs.len(),
-        val_examples: 0,
+        val_examples: val_pairs.len(),
         total_steps,
         epochs: cfg.epochs,
         rank: cfg.rank,
     });
+    if let Ok(mut g) = state_arc.write() {
+        g.phase = "training".to_owned();
+        g.phase_detail = Some(format!(
+            "DPO alignment: {} train / {} val pairs",
+            pairs.len(),
+            val_pairs.len()
+        ));
+    }
 
     for epoch in 0..cfg.epochs {
         if cancel_flag.load(Ordering::Acquire) {
@@ -2997,6 +3099,80 @@ fn run_studio_dpo_job(
             break;
         }
         epochs_completed = epoch + 1;
+
+        if !val_pairs.is_empty() {
+            let val_st =
+                eval_dpo_dataset(&mut trainer, &val_pairs, 0.1).map_err(|e| e.to_string())?;
+            let val_loss = val_st.mean_loss;
+            if initial_val_nll.is_none() {
+                initial_val_nll = Some(val_loss);
+            }
+            let improved = best_val_nll.is_none_or(|b| val_loss + 1e-4 < b);
+            if improved {
+                best_val_nll = Some(val_loss);
+                best_snap = trainer.snapshot().ok();
+                stale_epochs = 0;
+            } else {
+                stale_epochs += 1;
+            }
+            if cfg.early_stop_patience > 0 && stale_epochs >= cfg.early_stop_patience {
+                early_stopped = true;
+            }
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(trainer.step(), epoch + 1, "eval");
+                rec.nll = Some(val_loss);
+                rec.reward_margin = Some(val_st.mean_margin);
+                let _ = mw.append(&rec);
+            }
+            if let Ok(mut g) = state_arc.write() {
+                g.val_nll = Some(val_loss);
+                g.best_val_nll = best_val_nll;
+            }
+            let _ = events_tx.send(TrainJobEvent::Eval {
+                epoch: epoch + 1,
+                epochs: cfg.epochs,
+                val_nll: val_loss,
+                best_val_nll: best_val_nll.unwrap_or(val_loss),
+                improved,
+                early_stopped,
+            });
+            if early_stopped {
+                break;
+            }
+        }
+    }
+
+    if let Some(ref snap) = best_snap {
+        trainer.restore_snapshot(snap).map_err(|e| e.to_string())?;
+    }
+
+    let mut comparisons = Vec::with_capacity(compare_prompts.len());
+    if let Some(ref mut smp) = sampler {
+        if let Ok(mut g) = state_arc.write() {
+            g.phase = "evaluating".to_owned();
+            g.phase_detail = Some("Generating Before vs After DPO samples…".to_owned());
+        }
+        let mut eval_rng = SplitMix64::new(cfg.seed ^ 0xBEEF);
+        for (p_ids, prompt, expected, base_output) in compare_prompts {
+            let tuned_roll = smp
+                .generate_rollout(&mut trainer, &p_ids, &eval_sampling, true, &mut eval_rng)
+                .map_err(|e| e.to_string())?;
+            let tuned_output = model
+                .tokenizer()
+                .decode(&tuned_roll.completion_ids, true)
+                .unwrap_or_default();
+            comparisons.push(BeforeAfterSample {
+                prompt,
+                expected,
+                base_output,
+                tuned_output,
+            });
+        }
+        if !comparisons.is_empty() {
+            let _ = events_tx.send(TrainJobEvent::Comparison {
+                samples: comparisons.clone(),
+            });
+        }
     }
 
     let saved_metrics = metrics_writer
@@ -3021,29 +3197,29 @@ fn run_studio_dpo_job(
             steps: trainer.step(),
             lr: cfg.lr,
             train_examples: pairs.len(),
-            val_examples: 0,
+            val_examples: val_pairs.len(),
             initial_loss: initial_loss.unwrap_or(last_loss),
             final_loss: last_loss,
-            best_val_nll: None,
+            best_val_nll,
             elapsed_secs,
-            comparisons: Vec::new(),
+            comparisons: comparisons.clone(),
         },
     );
     let report = SftJobReport {
         model_type: model.config().model_type.clone(),
         out_dir: out_dir.display().to_string(),
         train_examples: pairs.len(),
-        val_examples: 0,
+        val_examples: val_pairs.len(),
         steps_completed: trainer.step(),
         epochs_completed,
-        early_stopped: false,
+        early_stopped,
         cancelled,
         initial_train_nll: initial_loss.unwrap_or(last_loss),
         final_train_nll: last_loss,
-        initial_val_nll: None,
-        best_val_nll: None,
+        initial_val_nll,
+        best_val_nll,
         elapsed_secs,
-        comparisons: Vec::new(),
+        comparisons: comparisons.clone(),
     };
     let _ = std::fs::write(
         out_dir.join("eval_report.json"),
@@ -3052,9 +3228,9 @@ fn run_studio_dpo_job(
     let _ = events_tx.send(TrainJobEvent::Completed {
         out_dir: report.out_dir.clone(),
         final_train_nll: last_loss,
-        best_val_nll: None,
+        best_val_nll,
         elapsed_secs,
-        comparisons: Vec::new(),
+        comparisons,
     });
     Ok(report)
 }
@@ -3062,6 +3238,7 @@ fn run_studio_dpo_job(
 #[allow(
     clippy::disallowed_methods,
     clippy::too_many_arguments,
+    clippy::too_many_lines,
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation
 )]
@@ -3079,8 +3256,19 @@ fn run_studio_grpo_job(
     events_tx: &broadcast::Sender<TrainJobEvent>,
     cancel_flag: &AtomicBool,
 ) -> Result<SftJobReport, String> {
-    let prompts = load_grpo_jsonl(data_file, model.tokenizer(), max_seq_len.min(256))
-        .map_err(|e| format!("GRPO dataset load failed: {e}"))?;
+    let mut prompts = load_grpo_dataset(
+        data_file,
+        model.tokenizer(),
+        model.chat_template(),
+        max_seq_len.min(256),
+    )
+    .map_err(|e| format!("GRPO dataset load failed: {e}"))?;
+    let val_prompts = if prompts.len() >= 10 {
+        let val_n = (prompts.len() / 10).max(1);
+        prompts.split_off(prompts.len() - val_n)
+    } else {
+        Vec::new()
+    };
     let verifier = RewardVerifier::from_spec(reward_spec.unwrap_or("exact"), 5000)
         .map_err(|e| format!("invalid reward spec: {e}"))?;
     let parsed_targets = LoraTarget::parse_spec(&cfg.targets).map_err(|e| e.to_string())?;
@@ -3124,6 +3312,61 @@ fn run_studio_grpo_job(
     )
     .map_err(|e| e.to_string())?;
 
+    let eval_sampling = SamplingParams {
+        max_new_tokens,
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        stop_token_ids: model.config().eos_token_ids.clone(),
+    };
+    let compare_src = if !val_prompts.is_empty() {
+        &val_prompts
+    } else {
+        &prompts
+    };
+    let compare_k = cfg.compare_samples.min(3).min(compare_src.len());
+    let mut compare_prompts: Vec<(Vec<u32>, String, String, String)> =
+        Vec::with_capacity(compare_k);
+    let mut sampler = if compare_k > 0 {
+        let max_p = compare_src
+            .iter()
+            .take(compare_k)
+            .map(|p| p.prompt_ids.len())
+            .max()
+            .unwrap_or(64);
+        let mut smp = CausalSampler::allocate(
+            model.dev.as_ref(),
+            model.config(),
+            (max_p + max_new_tokens + 16).max(256),
+        )
+        .map_err(|e| e.to_string())?;
+        let mut base_rng = SplitMix64::new(cfg.seed ^ 0xD00D);
+        for item in compare_src.iter().take(compare_k) {
+            let base_roll = smp
+                .generate_rollout(
+                    grpo.trainer_mut(),
+                    &item.prompt_ids,
+                    &eval_sampling,
+                    false,
+                    &mut base_rng,
+                )
+                .map_err(|e| e.to_string())?;
+            let base_txt = model
+                .tokenizer()
+                .decode(&base_roll.completion_ids, true)
+                .unwrap_or_default();
+            compare_prompts.push((
+                item.prompt_ids.clone(),
+                item.prompt.clone(),
+                item.answer.clone(),
+                base_txt,
+            ));
+        }
+        Some(smp)
+    } else {
+        None
+    };
+
     let batch_size = cfg.batch_size.clamp(1, 2);
     let total_steps = prompts.len().div_ceil(batch_size) * cfg.epochs;
     let metrics_writer = MetricsWriter::create(out_dir).ok();
@@ -3131,17 +3374,30 @@ fn run_studio_grpo_job(
     let mut order: Vec<usize> = (0..prompts.len()).collect();
     let mut initial_loss = None;
     let mut last_loss = 0.0_f64;
+    let mut initial_val_err = None;
+    let mut best_val_err: Option<f64> = None;
+    let mut best_snap: Option<LoraAdapterSnapshot> = None;
+    let mut stale_epochs = 0_usize;
+    let mut early_stopped = false;
     let mut cancelled = false;
     let mut epochs_completed = 0_usize;
 
     let _ = events_tx.send(TrainJobEvent::Started {
         model_type: model.config().model_type.clone(),
         train_examples: prompts.len(),
-        val_examples: 0,
+        val_examples: val_prompts.len(),
         total_steps,
         epochs: cfg.epochs,
         rank: cfg.rank,
     });
+    if let Ok(mut g) = state_arc.write() {
+        g.phase = "training".to_owned();
+        g.phase_detail = Some(format!(
+            "GRPO/RLOO optimization: {} train / {} val prompts",
+            prompts.len(),
+            val_prompts.len()
+        ));
+    }
 
     for epoch in 0..cfg.epochs {
         if cancel_flag.load(Ordering::Acquire) {
@@ -3230,6 +3486,104 @@ fn run_studio_grpo_job(
             break;
         }
         epochs_completed = epoch + 1;
+
+        if !val_prompts.is_empty() {
+            let vp_slices: Vec<&[u32]> = val_prompts
+                .iter()
+                .map(|p| p.prompt_ids.as_slice())
+                .collect();
+            let tok_ref = Arc::clone(&model);
+            let ev = grpo
+                .eval_prompts(&vp_slices, |pi, comp_ids| {
+                    let decoded = tok_ref
+                        .tokenizer()
+                        .decode(comp_ids, true)
+                        .unwrap_or_default();
+                    let p_txt = val_prompts.get(pi).map_or("", |p| p.prompt.as_str());
+                    let ans = val_prompts.get(pi).map_or("", |p| p.answer.as_str());
+                    verifier.score(p_txt, &decoded, ans).unwrap_or(0.0) as f32
+                })
+                .map_err(|e| e.to_string())?;
+            // Track `1 - mean_reward` (lower is better) so Studio's validation error chart &
+            // plain-English diagnosis work identically for SFT, DPO, and GRPO.
+            let val_err = (1.0 - ev.mean_reward).max(0.0);
+            if initial_val_err.is_none() {
+                initial_val_err = Some(val_err);
+            }
+            let improved = best_val_err.is_none_or(|b| val_err + 1e-4 < b);
+            if improved {
+                best_val_err = Some(val_err);
+                best_snap = grpo.trainer().snapshot().ok();
+                stale_epochs = 0;
+            } else {
+                stale_epochs += 1;
+            }
+            if cfg.early_stop_patience > 0 && stale_epochs >= cfg.early_stop_patience {
+                early_stopped = true;
+            }
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(grpo.trainer().step(), epoch + 1, "eval");
+                rec.nll = Some(val_err);
+                rec.reward_mean = Some(ev.mean_reward);
+                let _ = mw.append(&rec);
+            }
+            if let Ok(mut g) = state_arc.write() {
+                g.val_nll = Some(val_err);
+                g.best_val_nll = best_val_err;
+            }
+            let _ = events_tx.send(TrainJobEvent::Eval {
+                epoch: epoch + 1,
+                epochs: cfg.epochs,
+                val_nll: val_err,
+                best_val_nll: best_val_err.unwrap_or(val_err),
+                improved,
+                early_stopped,
+            });
+            if early_stopped {
+                break;
+            }
+        }
+    }
+
+    if let Some(ref snap) = best_snap {
+        grpo.trainer_mut()
+            .restore_snapshot(snap)
+            .map_err(|e| e.to_string())?;
+    }
+
+    let mut comparisons = Vec::with_capacity(compare_prompts.len());
+    if let Some(ref mut smp) = sampler {
+        if let Ok(mut g) = state_arc.write() {
+            g.phase = "evaluating".to_owned();
+            g.phase_detail = Some("Generating Before vs After GRPO samples…".to_owned());
+        }
+        let mut eval_rng = SplitMix64::new(cfg.seed ^ 0xBEEF);
+        for (p_ids, prompt, expected, base_output) in compare_prompts {
+            let tuned_roll = smp
+                .generate_rollout(
+                    grpo.trainer_mut(),
+                    &p_ids,
+                    &eval_sampling,
+                    true,
+                    &mut eval_rng,
+                )
+                .map_err(|e| e.to_string())?;
+            let tuned_output = model
+                .tokenizer()
+                .decode(&tuned_roll.completion_ids, true)
+                .unwrap_or_default();
+            comparisons.push(BeforeAfterSample {
+                prompt,
+                expected,
+                base_output,
+                tuned_output,
+            });
+        }
+        if !comparisons.is_empty() {
+            let _ = events_tx.send(TrainJobEvent::Comparison {
+                samples: comparisons.clone(),
+            });
+        }
     }
 
     let saved_metrics = metrics_writer
@@ -3254,29 +3608,29 @@ fn run_studio_grpo_job(
             steps: grpo.trainer().step(),
             lr: cfg.lr,
             train_examples: prompts.len(),
-            val_examples: 0,
+            val_examples: val_prompts.len(),
             initial_loss: initial_loss.unwrap_or(last_loss),
             final_loss: last_loss,
-            best_val_nll: None,
+            best_val_nll: best_val_err,
             elapsed_secs,
-            comparisons: Vec::new(),
+            comparisons: comparisons.clone(),
         },
     );
     let report = SftJobReport {
         model_type: model.config().model_type.clone(),
         out_dir: out_dir.display().to_string(),
         train_examples: prompts.len(),
-        val_examples: 0,
+        val_examples: val_prompts.len(),
         steps_completed: grpo.trainer().step(),
         epochs_completed,
-        early_stopped: false,
+        early_stopped,
         cancelled,
         initial_train_nll: initial_loss.unwrap_or(last_loss),
         final_train_nll: last_loss,
-        initial_val_nll: None,
-        best_val_nll: None,
+        initial_val_nll: initial_val_err,
+        best_val_nll: best_val_err,
         elapsed_secs,
-        comparisons: Vec::new(),
+        comparisons: comparisons.clone(),
     };
     let _ = std::fs::write(
         out_dir.join("eval_report.json"),
@@ -3285,9 +3639,9 @@ fn run_studio_grpo_job(
     let _ = events_tx.send(TrainJobEvent::Completed {
         out_dir: report.out_dir.clone(),
         final_train_nll: last_loss,
-        best_val_nll: None,
+        best_val_nll: best_val_err,
         elapsed_secs,
-        comparisons: Vec::new(),
+        comparisons,
     });
     Ok(report)
 }
@@ -4444,6 +4798,7 @@ async fn clean_train_dataset(
 struct CompareJobRequest {
     prompt: String,
     max_new_tokens: Option<usize>,
+    system_prompt: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -4493,15 +4848,85 @@ async fn compare_train_job(
         .into_response();
     }
 
-    let Ok(permit) = Arc::clone(&state.train.session_slots).try_acquire_owned() else {
-        return TrainApiError::capacity("GPU training slot is currently busy; try again shortly")
-            .into_response();
-    };
-
     let model_dir = PathBuf::from(&job_info.model);
     let adapter_dir = PathBuf::from(&job_info.out_dir);
     let quant =
         parse_quant_mode(&job_info.quant, 64).unwrap_or(BaseQuantMode::Q4 { group_size: 64 });
+    let effective_system = req
+        .system_prompt
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| read_peft_adapter_metadata(&adapter_dir).1);
+
+    // Fast path: reuse the warm hot-mounted GPU inference engine when this exact model & adapter
+    // are already resident in VRAM (sub-second comparison instead of a cold disk reload).
+    let warm_slot = state
+        .train
+        .mounted
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|m| {
+            m.model_dir == job_info.model
+                && m.adapter_dir == job_info.out_dir
+                && m.quant == job_info.quant
+        });
+    if let Some(slot) = warm_slot {
+        let mut msgs = Vec::with_capacity(2);
+        if let Some(sys) = effective_system {
+            msgs.push(ChatMessage {
+                role: "system".to_owned(),
+                content: sys,
+            });
+        }
+        msgs.push(ChatMessage {
+            role: "user".to_owned(),
+            content: prompt_text.clone(),
+        });
+        let t_base = Instant::now();
+        let base_output = match slot
+            .service
+            .generate_chat_text(msgs.clone(), None, max_new_tokens, 0.0, 42)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                return TrainApiError::internal(format!("base generation failed: {e}"))
+                    .into_response();
+            }
+        };
+        let base_ms = u64::try_from(t_base.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let t_tuned = Instant::now();
+        let tuned_output = match slot
+            .service
+            .generate_chat_text(msgs, Some(slot.name.clone()), max_new_tokens, 0.0, 42)
+            .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                return TrainApiError::internal(format!("tuned generation failed: {e}"))
+                    .into_response();
+            }
+        };
+        let tuned_ms = u64::try_from(t_tuned.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        return Json(CompareJobResponse {
+            prompt: prompt_text,
+            base_output: base_output.trim().to_owned(),
+            tuned_output: tuned_output.trim().to_owned(),
+            base_ms,
+            tuned_ms,
+        })
+        .into_response();
+    }
+
+    let Ok(permit) = Arc::clone(&state.train.session_slots).try_acquire_owned() else {
+        return TrainApiError::capacity("GPU training slot is currently busy; try again shortly")
+            .into_response();
+    };
 
     let res = tokio::task::spawn_blocking(move || -> Result<CompareJobResponse, String> {
         let _permit = permit;
@@ -4509,7 +4934,8 @@ async fn compare_train_job(
             Arc::new(tensa::DefaultBackend::open().map_err(|e| format!("GPU init failed: {e}"))?);
         let model = Arc::new(
             CausalLmModel::load_with_quant(backend, &model_dir, quant)
-                .map_err(|e| format!("model load failed: {e}"))?,
+                .map_err(|e| format!("model load failed: {e}"))?
+                .with_system_prompt(effective_system.as_deref()),
         );
         let mut engine = CausalLmInferenceEngine::new(Arc::clone(&model), 2048)
             .map_err(|e| format!("inference engine init failed: {e}"))?;
@@ -4517,7 +4943,9 @@ async fn compare_train_job(
             .register_adapter("tuned", &adapter_dir)
             .map_err(|e| format!("failed attaching trained adapter: {e}"))?;
 
-        let prompt_ids = if model.chat_template().is_fallback() {
+        let prompt_ids = if model.chat_template().is_fallback()
+            && model.chat_template().system_prompt().is_none()
+        {
             model
                 .tokenizer()
                 .encode(prompt_text.as_str(), true)
@@ -4747,6 +5175,7 @@ struct MountedChatRequest {
     use_adapter: bool,
     max_new_tokens: Option<usize>,
     temperature: Option<f32>,
+    system_prompt: Option<String>,
 }
 
 const fn default_true_flag() -> bool {
@@ -4768,7 +5197,7 @@ async fn chat_with_mounted_adapter(
         )
         .into_response();
     };
-    let msgs: Vec<ChatMessage> = req
+    let mut msgs: Vec<ChatMessage> = req
         .messages
         .into_iter()
         .map(|m| ChatMessage {
@@ -4776,6 +5205,24 @@ async fn chat_with_mounted_adapter(
             content: m.content,
         })
         .collect();
+    if !msgs.first().is_some_and(|m| m.role == "system") {
+        let sys = req
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| read_peft_adapter_metadata(FsPath::new(&slot.adapter_dir)).1);
+        if let Some(s) = sys {
+            msgs.insert(
+                0,
+                ChatMessage {
+                    role: "system".to_owned(),
+                    content: s,
+                },
+            );
+        }
+    }
     let adapter = req.use_adapter.then(|| slot.name.clone());
     let max_new = req.max_new_tokens.unwrap_or(160).clamp(1, 1024);
     let temp = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);

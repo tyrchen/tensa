@@ -27,6 +27,7 @@ import {
   compareTrainJob,
   fetchTrainJobs,
   fetchTrainPresets,
+  fetchTrainRunDetails,
   mergeTrainAdapter,
   mountTrainJobAdapter,
   previewTrainDataset,
@@ -57,6 +58,96 @@ const SAMPLE_CSV = `question,answer
 "Classify: Need to update my credit card expiration.","{""category"":""billing"",""priority"":""normal""}"
 "Classify: Exported CSV has broken UTF-8 headers.","{""category"":""bug"",""priority"":""high""}"
 `;
+
+const SAMPLE_DPO_JSONL = [
+  {
+    prompt: "Summarize in one crisp sentence: How does LoRA reduce fine-tuning GPU memory?",
+    chosen:
+      "LoRA freezes the base model weights and trains tiny low-rank adapter matrices, cutting memory by 4x or more.",
+    rejected:
+      "Well, that is a very interesting question! There are many things to consider when talking about LoRA and deep learning models in general, so let me begin with a long history of neural networks...",
+  },
+  {
+    prompt: "Summarize in one crisp sentence: Why use Q4 quantization for single-GPU training?",
+    chosen:
+      "Q4 compresses frozen base weights to 4 bits per parameter so larger models fit comfortably on one GPU.",
+    rejected:
+      "Sure! Here is a comprehensive 10-point essay exploring every aspect of numerical representations...",
+  },
+  {
+    prompt: "Summarize in one crisp sentence: What is early stopping?",
+    chosen:
+      "Early stopping halts training once held-out validation error stops improving and restores the best weights.",
+    rejected:
+      "Early stopping is a concept you might encounter in machine learning courses and textbooks...",
+  },
+  {
+    prompt: "Summarize in one crisp sentence: Why split out a validation set?",
+    chosen:
+      "A held-out validation split measures real generalization on unseen data instead of memorization.",
+    rejected:
+      "Let me walk you through the philosophical foundations of statistics before answering...",
+  },
+  {
+    prompt: "Summarize in one crisp sentence: What does DPO optimize?",
+    chosen:
+      "DPO directly increases the likelihood of preferred answers over rejected ones without training a separate reward model.",
+    rejected:
+      "Preference optimization is a broad field with many papers, let us list twenty of them...",
+  },
+  {
+    prompt: "Summarize in one crisp sentence: What is NEFTune?",
+    chosen:
+      "NEFTune adds tiny uniform noise to token embeddings during training to reduce overfitting on small datasets.",
+    rejected:
+      "Great question! Noise in neural networks has been studied since the 1980s...",
+  },
+  {
+    prompt: "Summarize in one crisp sentence: What does mmap token caching do?",
+    chosen:
+      "Memory-mapped token caches stream pre-tokenized IDs directly from disk so sweeps start instantly with near-zero RAM.",
+    rejected:
+      "Operating systems have virtual memory subsystems that date back decades...",
+  },
+  {
+    prompt: "Summarize in one crisp sentence: Why run a train/eval leakage check?",
+    chosen:
+      "Leakage checks catch prompts duplicated across train and eval sets so validation scores stay trustworthy.",
+    rejected:
+      "Data hygiene is super important for all organizations, here are some general tips...",
+  },
+  {
+    prompt: "Summarize in one crisp sentence: When should you merge a LoRA adapter?",
+    chosen:
+      "Merge LoRA weights into the base checkpoint when you want a standalone model with zero adapter runtime overhead.",
+    rejected:
+      "There are pros and cons to every deployment topology, let us write a long comparison...",
+  },
+  {
+    prompt: "Summarize in one crisp sentence: What is GRPO?",
+    chosen:
+      "GRPO scores multiple candidate rollouts with an automatic verifier and reinforces higher-scoring answers.",
+    rejected:
+      "Reinforcement learning has a fascinating history starting from dynamic programming...",
+  },
+]
+  .map((row) => JSON.stringify(row))
+  .join("\n");
+
+const SAMPLE_GRPO_JSONL = [
+  { prompt: "Compute 12 + 7. Reply with only the integer.", answer: "19" },
+  { prompt: "Compute 9 * 6. Reply with only the integer.", answer: "54" },
+  { prompt: "Compute 45 - 18. Reply with only the integer.", answer: "27" },
+  { prompt: "Compute 84 / 7. Reply with only the integer.", answer: "12" },
+  { prompt: "Compute 15 + 28. Reply with only the integer.", answer: "43" },
+  { prompt: "Compute 8 * 9. Reply with only the integer.", answer: "72" },
+  { prompt: "Compute 100 - 37. Reply with only the integer.", answer: "63" },
+  { prompt: "Compute 64 / 8. Reply with only the integer.", answer: "8" },
+  { prompt: "Compute 23 + 19. Reply with only the integer.", answer: "42" },
+  { prompt: "Compute 11 * 7. Reply with only the integer.", answer: "77" },
+]
+  .map((row) => JSON.stringify(row))
+  .join("\n");
 
 const HF_EXAMPLE_DATASETS = [
   { id: "hf:tatsu-lab/alpaca", label: "Alpaca (52k instructions)" },
@@ -263,6 +354,7 @@ export function QuickTrainWizard({
   const [previewBusy, setPreviewBusy] = useState(false);
   const [evalLeakagePath, setEvalLeakagePath] = useState("");
   const [cleanBusy, setCleanBusy] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState("");
 
   // Step 2: Model & optional overrides
   const [presets, setPresets] = useState<TrainPresetInfo[]>([]);
@@ -352,6 +444,30 @@ export function QuickTrainWizard({
 
   useEffect(() => {
     if (!activeJobId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const details = await fetchTrainRunDetails(activeJobId);
+        if (cancelled) return;
+        const pts: LossPoint[] = [];
+        for (const m of details.metrics) {
+          if (typeof m.nll !== "number" || !Number.isFinite(m.nll)) continue;
+          if (m.phase === "eval") {
+            pts.push({ step: m.step, valNll: m.nll });
+          } else {
+            pts.push({ step: m.step, trainNll: m.nll });
+          }
+        }
+        if (pts.length > 0) {
+          setLossPoints(pts.slice(-240));
+        }
+        if (details.report?.comparisons && details.report.comparisons.length > 0) {
+          setLiveComparisons(details.report.comparisons);
+        }
+      } catch {
+        // Brand-new job may not have flushed metrics.jsonl yet
+      }
+    })();
     const unsub = subscribeTrainJobEvents(activeJobId, (ev) => {
       const ty = String(ev.type ?? "");
       if (ty === "step" && typeof ev.step === "number" && typeof ev.train_nll === "number") {
@@ -370,7 +486,10 @@ export function QuickTrainWizard({
         void refreshJobs();
       }
     });
-    return unsub;
+    return () => {
+      cancelled = true;
+      unsub();
+    };
   }, [activeJobId, refreshJobs]);
 
   const runPreview = useCallback(async () => {
@@ -460,6 +579,7 @@ export function QuickTrainWizard({
         ...(targetsOverride !== "all" ? { targets: targetsOverride } : {}),
         ...(neftuneAlpha > 0 ? { neftuneAlpha } : {}),
         ...(initAdapterPath.trim() ? { initAdapter: initAdapterPath.trim() } : {}),
+        ...(systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
       };
       const created = await startTrainJob(payload);
       setActiveJobId(created.jobId);
@@ -531,7 +651,12 @@ export function QuickTrainWizard({
     onError(null);
     setComparing(true);
     try {
-      const res = await compareTrainJob(activeJob.jobId, testPrompt.trim(), 96);
+      const res = await compareTrainJob(
+        activeJob.jobId,
+        testPrompt.trim(),
+        96,
+        systemPrompt.trim() || undefined,
+      );
       setLiveCompare(res);
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
@@ -584,6 +709,7 @@ export function QuickTrainWizard({
         useAdapter: chatUseAdapter,
         maxNewTokens: 160,
         temperature: 0.2,
+        ...(systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
       });
       setChatHistory((prev) => [
         ...prev,
@@ -839,9 +965,30 @@ export function QuickTrainWizard({
                         setInlineFormat("csv");
                         setInlineData(SAMPLE_CSV);
                       }}
-                      className="text-[11px] text-[#D97757] hover:underline"
+                      className="rounded-lg border border-[#D97757]/25 bg-[#D97757]/8 px-2 py-0.5 text-[11px] font-medium text-[#D97757] hover:bg-[#D97757]/15"
                     >
-                      Load Ticket Classifier Sample
+                      SFT Sample (JSON)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInlineFormat("jsonl");
+                        setInlineData(SAMPLE_DPO_JSONL);
+                      }}
+                      className="rounded-lg border border-black/10 bg-[#FAF9F5] px-2 py-0.5 text-[11px] font-medium text-[#4A4945] hover:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#D1CFC7]"
+                    >
+                      DPO Sample (Style)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInlineFormat("jsonl");
+                        setInlineData(SAMPLE_GRPO_JSONL);
+                        setRewardRule("exact");
+                      }}
+                      className="rounded-lg border border-black/10 bg-[#FAF9F5] px-2 py-0.5 text-[11px] font-medium text-[#4A4945] hover:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#D1CFC7]"
+                    >
+                      GRPO Sample (Rule RL)
                     </button>
                   </div>
                   <select
@@ -909,6 +1056,22 @@ export function QuickTrainWizard({
                 )}
               </div>
             )}
+
+            <label className="flex flex-col gap-1 text-xs">
+              <span className="inline-flex items-center font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                Optional System Prompt (Applied to Training, Eval &amp; Live Chat)
+                <HelpTip
+                  title="Consistent System Prompt (--system)"
+                  body="Prepended automatically to every training example, evaluation sample, and live chat turn so train and serve formatting stay identical. Persisted inside the adapter manifest."
+                />
+              </span>
+              <input
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                placeholder="e.g. You are a strict JSON ticket classifier."
+                className="rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+              />
+            </label>
 
             {/* Instant Data Health Summary */}
             {preview && (
@@ -1645,6 +1808,15 @@ export function QuickTrainWizard({
                 </div>
               )}
 
+              <div className="flex flex-wrap gap-2">
+                <input
+                  value={systemPrompt}
+                  onChange={(e) => setSystemPrompt(e.target.value)}
+                  placeholder="Optional system prompt (auto-loaded from adapter if left blank)..."
+                  className="w-full rounded-xl border border-black/10 bg-white px-3 py-1.5 text-xs text-[#141413] outline-none focus:border-emerald-600 dark:border-white/12 dark:bg-[#1A1917] dark:text-[#F4F3EE]"
+                />
+              </div>
+
               <div className="flex gap-2">
                 <input
                   value={chatInput}
@@ -1689,21 +1861,36 @@ export function QuickTrainWizard({
                     dataMode === "inline" || dataMode === "synth"
                       ? `${activeJob.outDir}/uploaded_data.${inlineFormat}`
                       : dataPathInput.trim();
-                  const yaml = [
+                  const detectedMode =
+                    preview?.detectedKind === "dpo"
+                      ? "dpo"
+                      : preview?.detectedKind === "grpo"
+                        ? "grpo"
+                        : "sft";
+                  const lines = [
                     "# Generated by Tensa Studio",
-                    "mode: sft",
+                    `mode: ${detectedMode}`,
                     `model: ${model.trim()}`,
                     `data: ${dataArg}`,
                     `out: ${activeJob.outDir}`,
                     `quant: ${activeJob.quant}`,
                     `rank: ${activeJob.rank}`,
                     `epochs: ${activeJob.epochs}`,
+                    `targets: ${targetsOverride}`,
+                    ...(neftuneAlpha > 0 ? [`neftune_alpha: ${neftuneAlpha}`] : []),
+                    ...(initAdapterPath.trim() ? [`init_adapter: ${initAdapterPath.trim()}`] : []),
+                    ...(systemPrompt.trim()
+                      ? [`system: ${JSON.stringify(systemPrompt.trim())}`]
+                      : []),
+                    ...(detectedMode === "grpo" && rewardRule.trim()
+                      ? [`reward: ${JSON.stringify(rewardRule.trim())}`]
+                      : []),
                     "early_stop_patience: 2",
                     "# sweep:",
                     "#   rank: [8, 16]",
                     "#   lr: [0.0001, 0.0003]",
-                  ].join("\n");
-                  void navigator.clipboard?.writeText(yaml);
+                  ];
+                  void navigator.clipboard?.writeText(lines.join("\n"));
                   setCopiedKey("yaml");
                   window.setTimeout(() => setCopiedKey(null), 1800);
                 }}
@@ -1723,8 +1910,26 @@ export function QuickTrainWizard({
                     dataMode === "inline" || dataMode === "synth"
                       ? `${activeJob.outDir}/uploaded_data.${inlineFormat}`
                       : dataPathInput.trim();
-                  const cmd = `tensa train auto --model ${model.trim()} --data ${dataArg} --out ${activeJob.outDir} --rank ${activeJob.rank} --epochs ${activeJob.epochs}`;
-                  void navigator.clipboard?.writeText(cmd);
+                  const parts = [
+                    "tensa train auto",
+                    `--model ${model.trim()}`,
+                    `--data ${dataArg}`,
+                    `--out ${activeJob.outDir}`,
+                    `--rank ${activeJob.rank}`,
+                    `--epochs ${activeJob.epochs}`,
+                    ...(targetsOverride !== "all" ? [`--targets ${targetsOverride}`] : []),
+                    ...(neftuneAlpha > 0 ? [`--neftune ${neftuneAlpha}`] : []),
+                    ...(initAdapterPath.trim()
+                      ? [`--init-adapter ${initAdapterPath.trim()}`]
+                      : []),
+                    ...(systemPrompt.trim()
+                      ? [`--system ${JSON.stringify(systemPrompt.trim())}`]
+                      : []),
+                    ...(preview?.detectedKind === "grpo" && rewardRule.trim()
+                      ? [`--reward ${JSON.stringify(rewardRule.trim())}`]
+                      : []),
+                  ];
+                  void navigator.clipboard?.writeText(parts.join(" "));
                   setCopiedKey("cli");
                   window.setTimeout(() => setCopiedKey(null), 1800);
                 }}

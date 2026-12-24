@@ -168,6 +168,7 @@ fn build_tiny_qwen3(backend: &Arc<TestBackend>, seed: u64) -> Arc<CausalLmModel<
         config: cfg,
         tokenizer,
         chat_template: tensa_lm_train::ChatTemplate::fallback_chatml(),
+        source_dir: None,
         embed_tokens: embed,
         layers,
         final_norm,

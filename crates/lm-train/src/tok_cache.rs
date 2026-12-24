@@ -812,6 +812,16 @@ pub fn load_or_build_tokenized_dataset(
         return Ok((ds, source_path.to_path_buf(), true));
     }
 
+    let effective_template_blake3 = if let Some(sys) = template.system_prompt() {
+        let mut h = blake3::Hasher::new();
+        h.update(template_blake3.as_bytes());
+        h.update(b"|sys:");
+        h.update(sys.as_bytes());
+        h.finalize().to_hex().to_string()
+    } else {
+        template_blake3.to_owned()
+    };
+
     let source_blake3 = compute_source_fingerprint(source_path)?;
     let mut key_hasher = blake3::Hasher::new();
     key_hasher.update(TOK_CACHE_FORMAT_VERSION.as_bytes());
@@ -822,7 +832,7 @@ pub fn load_or_build_tokenized_dataset(
     key_hasher.update(b"|");
     key_hasher.update(tokenizer_blake3.as_bytes());
     key_hasher.update(b"|");
-    key_hasher.update(template_blake3.as_bytes());
+    key_hasher.update(effective_template_blake3.as_bytes());
     key_hasher.update(b"|");
     key_hasher.update(max_seq_len.to_string().as_bytes());
     if let Some(eos) = eos_token_id {
@@ -837,7 +847,7 @@ pub fn load_or_build_tokenized_dataset(
         && let Ok(meta) = TokenizedDataset::read_header_meta(&cache_path)
         && meta.source_blake3 == source_blake3
         && meta.tokenizer_blake3 == tokenizer_blake3
-        && meta.template_blake3 == template_blake3
+        && meta.template_blake3 == effective_template_blake3
         && meta.max_seq_len == max_seq_len
         && let Ok(ds) = TokenizedDataset::open_mmap(&cache_path)
     {
@@ -850,7 +860,7 @@ pub fn load_or_build_tokenized_dataset(
         &examples,
         &source_blake3,
         tokenizer_blake3,
-        template_blake3,
+        &effective_template_blake3,
         max_seq_len,
     )?;
     let ds = TokenizedDataset::open_mmap(&cache_path)?;

@@ -35,11 +35,11 @@ use tensa_lm_train::{
     compute_tokenizer_fingerprint, count_jsonl_examples, default_tok_cache_dir,
     derive_auto_sft_config, detect_dataset_kind, dpo_step_batch, estimate_auto_max_seq_len,
     estimate_training_plan, eval_dpo_dataset, extract_truncated_hidden,
-    inspect_sft_dataset_with_eval_from_model_dir, load_dpo_jsonl, load_grpo_jsonl,
+    inspect_sft_dataset_with_eval_from_model_dir, load_dpo_dataset, load_grpo_dataset,
     load_or_build_tokenized_dataset, load_router_jsonl, load_sft_jsonl_with_template,
     merge_peft_to_safetensors, pack_indices_by_token_budget, pack_sft_dataset_from_model_dir,
-    parse_judge_response, run_eval_suite, run_sft_job_dataset, run_with_oom_backoff,
-    summarize_judge_outcomes, write_model_card,
+    parse_judge_response, read_peft_adapter_metadata, run_eval_suite, run_sft_job_dataset,
+    run_with_oom_backoff, summarize_judge_outcomes, write_model_card,
 };
 
 use crate::{
@@ -413,6 +413,10 @@ pub struct TrainSftArgs {
     /// continuation instead of Instruct chat role formatting).
     #[arg(long)]
     pub raw_prompt: bool,
+    /// Optional system prompt prepended consistently to every example without an explicit
+    /// `system` turn (persisted in `manifest.json` for `tensa chat --adapter` and `tensa eval`).
+    #[arg(long)]
+    pub system: Option<String>,
     /// Peak AdamW learning rate (cosine schedule with 10% warmup).
     #[arg(long, default_value_t = 2.0e-4)]
     pub lr: f32,
@@ -468,6 +472,9 @@ pub struct TrainDpoArgs {
     /// Optional existing PEFT LoRA adapter directory to warm-start from (e.g., SFT -> DPO).
     #[arg(long)]
     pub init_adapter: Option<PathBuf>,
+    /// Optional system prompt prepended consistently across preference pairs.
+    #[arg(long)]
+    pub system: Option<String>,
     /// DPO inverse temperature `beta`.
     #[arg(long, default_value_t = 0.1)]
     pub beta: f32,
@@ -549,6 +556,9 @@ pub struct TrainGrpoArgs {
     /// Optional existing PEFT LoRA adapter directory to warm-start from (e.g., SFT -> GRPO).
     #[arg(long)]
     pub init_adapter: Option<PathBuf>,
+    /// Optional system prompt prepended consistently across GRPO prompts.
+    #[arg(long)]
+    pub system: Option<String>,
     /// Advantage mode (`grpo`, `rloo`, or `dr_grpo`).
     #[arg(long, default_value = "rloo")]
     pub algo: String,
@@ -816,6 +826,9 @@ pub struct TrainAutoArgs {
     /// Optional existing PEFT LoRA adapter directory to warm-start from (e.g., SFT -> DPO/GRPO).
     #[arg(long)]
     pub init_adapter: Option<PathBuf>,
+    /// Optional system prompt prepended consistently across training, evaluation, and inference.
+    #[arg(long)]
+    pub system: Option<String>,
     /// Optional directory to write atomic BLAKE3-verified checkpoints after each epoch.
     #[arg(long)]
     pub checkpoint_dir: Option<PathBuf>,
@@ -950,6 +963,22 @@ pub struct EvalArgs {
     /// continuation instead of Instruct chat role formatting).
     #[arg(long)]
     pub raw_prompt: bool,
+    /// Optional system prompt prepended consistently during evaluation (when omitted and a single
+    /// `--adapter` records `system_prompt` in `manifest.json`, it is loaded automatically).
+    #[arg(long)]
+    pub system: Option<String>,
+    /// CI/CD quality gate: exit non-zero if any evaluated adapter's `--metric` pass rate is below
+    /// this threshold (`0.0..=1.0`, e.g. `0.9`).
+    #[arg(long)]
+    pub min_pass_rate: Option<f64>,
+    /// CI/CD quality gate: exit non-zero if any evaluated adapter has more regressions vs Base
+    /// than this count (e.g. `0`).
+    #[arg(long)]
+    pub max_regressions: Option<usize>,
+    /// CI/CD quality gate: exit non-zero if any evaluated adapter's `--judge` win rate is below
+    /// this threshold (`0.0..=1.0`, e.g. `0.6`).
+    #[arg(long)]
+    pub min_win_rate: Option<f64>,
     /// Maximum newly generated tokens when `--metric`, `--generate`, or `--judge` is active.
     #[arg(long, default_value_t = 96)]
     pub max_new_tokens: usize,
@@ -2304,11 +2333,10 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     let mut out = io::stdout().lock();
 
     let t_load = Instant::now();
-    let model = Arc::new(CausalLmModel::load_with_quant(
-        Arc::clone(&backend),
-        &model_dir,
-        quant_mode,
-    )?);
+    let model = Arc::new(
+        CausalLmModel::load_with_quant(Arc::clone(&backend), &model_dir, quant_mode)?
+            .with_system_prompt(args.system.as_deref()),
+    );
     let cfg = model.config();
     let eos = cfg.eos_token_ids.first().copied();
 
@@ -2719,13 +2747,18 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
     );
     let mut out = io::stdout().lock();
 
-    let model = Arc::new(CausalLmModel::load_with_quant(
-        Arc::clone(&backend),
-        &model_dir,
-        quant_mode,
-    )?);
+    let model = Arc::new(
+        CausalLmModel::load_with_quant(Arc::clone(&backend), &model_dir, quant_mode)?
+            .with_system_prompt(args.system.as_deref()),
+    );
     let eos = model.config().eos_token_ids.first().copied();
-    let mut pairs = load_dpo_jsonl(&data_path, model.tokenizer(), eos, args.max_seq_len)?;
+    let mut pairs = load_dpo_dataset(
+        &data_path,
+        model.tokenizer(),
+        model.chat_template(),
+        eos,
+        args.max_seq_len,
+    )?;
     if let Some(cap) = args.max_examples
         && cap > 0
         && cap < pairs.len()
@@ -2768,7 +2801,13 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
 
     let eval_pairs = if let Some(ref ev) = args.eval_data {
         let ev_path = resolve_dataset_input(&ev.to_string_lossy())?;
-        load_dpo_jsonl(&ev_path, model.tokenizer(), eos, args.max_seq_len)?
+        load_dpo_dataset(
+            &ev_path,
+            model.tokenizer(),
+            model.chat_template(),
+            eos,
+            args.max_seq_len,
+        )?
     } else if pairs.len() >= 10 {
         let val_n = (pairs.len() / 10).max(1);
         pairs.split_off(pairs.len() - val_n)
@@ -2983,12 +3022,16 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     );
     let mut out = io::stdout().lock();
 
-    let model = Arc::new(CausalLmModel::load_with_quant(
-        Arc::clone(&backend),
-        &model_dir,
-        quant_mode,
-    )?);
-    let mut prompts = load_grpo_jsonl(&data_path, model.tokenizer(), args.max_prompt_len)?;
+    let model = Arc::new(
+        CausalLmModel::load_with_quant(Arc::clone(&backend), &model_dir, quant_mode)?
+            .with_system_prompt(args.system.as_deref()),
+    );
+    let mut prompts = load_grpo_dataset(
+        &data_path,
+        model.tokenizer(),
+        model.chat_template(),
+        args.max_prompt_len,
+    )?;
     if let Some(cap) = args.max_examples
         && cap > 0
         && cap < prompts.len()
@@ -3048,7 +3091,12 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
 
     let eval_prompts = if let Some(ref ev) = args.eval_data {
         let ev_path = resolve_dataset_input(&ev.to_string_lossy())?;
-        load_grpo_jsonl(&ev_path, model.tokenizer(), args.max_prompt_len)?
+        load_grpo_dataset(
+            &ev_path,
+            model.tokenizer(),
+            model.chat_template(),
+            args.max_prompt_len,
+        )?
     } else if prompts.len() >= 10 {
         let val_n = (prompts.len() / 10).max(1);
         prompts.split_off(prompts.len() - val_n)
@@ -3719,7 +3767,20 @@ pub fn run_local_lm_chat(opts: LocalLmChatOptions) -> Result<()> {
     };
 
     let mut history: Vec<ChatMessage> = Vec::new();
-    if let Some(sys) = opts.system {
+    let effective_system = opts.system.or_else(|| {
+        opts.adapter.as_deref().and_then(|dir| {
+            let (_, sys) = read_peft_adapter_metadata(dir);
+            if let Some(ref s) = sys {
+                let _ = writeln!(
+                    stderr,
+                    "[tensa] using adapter system prompt ({} chars)",
+                    s.chars().count()
+                );
+            }
+            sys
+        })
+    });
+    if let Some(sys) = effective_system {
         history.push(ChatMessage {
             role: "system".to_owned(),
             content: sys,
@@ -4177,6 +4238,7 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 checkpoint_dir: args.checkpoint_dir,
                 resume: args.resume,
                 init_adapter: args.init_adapter,
+                system: args.system,
                 plan: false,
                 plan_json: false,
             })?;
@@ -4223,6 +4285,7 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 checkpoint_dir: args.checkpoint_dir,
                 resume: args.resume,
                 init_adapter: args.init_adapter,
+                system: args.system,
                 plan: false,
                 plan_json: false,
             })?;
@@ -4310,11 +4373,10 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     let backend = Arc::new(
         tensa::DefaultBackend::open().context("failed to initialize GPU backend for auto SFT")?,
     );
-    let model = Arc::new(CausalLmModel::load_with_quant(
-        Arc::clone(&backend),
-        &model_dir,
-        refined.quant,
-    )?);
+    let model = Arc::new(
+        CausalLmModel::load_with_quant(Arc::clone(&backend), &model_dir, refined.quant)?
+            .with_system_prompt(args.system.as_deref()),
+    );
     let eos = model.config().eos_token_ids.first().copied();
     let tok_hash = compute_tokenizer_fingerprint(&model_dir);
     let (tok_ds, cache_path, cache_hit) = load_or_build_tokenized_dataset(
@@ -4721,17 +4783,34 @@ pub fn run_eval(args: EvalArgs) -> Result<()> {
         });
     }
 
+    let effective_system = args.system.clone().or_else(|| {
+        if candidates.len() == 1
+            && let Some(ref dir) = candidates[0].adapter_dir
+        {
+            read_peft_adapter_metadata(dir).1
+        } else {
+            None
+        }
+    });
     let backend = Arc::new(
         tensa::DefaultBackend::open().context("failed to initialize GPU backend for eval")?,
     );
-    let model = Arc::new(CausalLmModel::load_with_quant(
-        backend, &model_dir, quant_mode,
-    )?);
+    let model = Arc::new(
+        CausalLmModel::load_with_quant(backend, &model_dir, quant_mode)?
+            .with_system_prompt(effective_system.as_deref()),
+    );
     let eos = model.config().eos_token_ids.first().copied();
+    let fallback_tpl =
+        ChatTemplate::fallback_chatml().with_system_prompt(effective_system.as_deref());
+    let eval_tpl = if args.raw_prompt {
+        &fallback_tpl
+    } else {
+        model.chat_template()
+    };
     let mut examples = load_sft_jsonl_with_template(
         &data_path,
         model.tokenizer(),
-        model.chat_template(),
+        eval_tpl,
         eos,
         args.max_seq_len,
     )?;
@@ -4816,6 +4895,64 @@ pub fn run_eval(args: EvalArgs) -> Result<()> {
                 )?;
             }
         }
+    }
+
+    // Enforce optional CI/CD quality gates (after writing `--out` and `--export-failures`).
+    let mut gate_failures = Vec::new();
+    for cand in &report.candidates {
+        if cand.name == "base" {
+            continue;
+        }
+        if let Some(min_pr) = args.min_pass_rate {
+            match cand.pass_rate {
+                Some(actual) if actual + 1e-9 < min_pr => {
+                    gate_failures.push(format!(
+                        "`{}` pass_rate {:.1}% < --min-pass-rate {:.1}%",
+                        cand.name,
+                        actual * 100.0,
+                        min_pr * 100.0
+                    ));
+                }
+                None => {
+                    gate_failures.push(format!(
+                        "--min-pass-rate requires `--metric` (no pass rate computed for `{}`)",
+                        cand.name
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if let Some(max_reg) = args.max_regressions {
+            let regs = report.regressions.get(&cand.name).map_or(0, Vec::len);
+            if regs > max_reg {
+                gate_failures.push(format!(
+                    "`{}` regressions {} > --max-regressions {}",
+                    cand.name, regs, max_reg
+                ));
+            }
+        }
+        if let Some(min_wr) = args.min_win_rate {
+            match report.judge_summaries.get(&cand.name) {
+                Some(js) if js.win_rate + 1e-9 < min_wr => {
+                    gate_failures.push(format!(
+                        "`{}` judge win_rate {:.1}% < --min-win-rate {:.1}%",
+                        cand.name,
+                        js.win_rate * 100.0,
+                        min_wr * 100.0
+                    ));
+                }
+                None => {
+                    gate_failures.push(format!(
+                        "--min-win-rate requires `--judge` (no judge summary computed for `{}`)",
+                        cand.name
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    if !gate_failures.is_empty() {
+        bail!("eval quality gate FAILED: {}", gate_failures.join("; "));
     }
     Ok(())
 }
@@ -5150,6 +5287,7 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             model: cfg.model,
             eval_data: cfg.eval_data.map(PathBuf::from),
             init_adapter: cfg.init_adapter,
+            system: cfg.system,
             checkpoint_dir: cfg.checkpoint_dir,
             resume: cfg.resume,
             reward: cfg.reward,
@@ -5187,6 +5325,7 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 pack_tokens: cfg.pack_tokens,
                 max_seq_len: cfg.max_seq_len,
                 raw_prompt: false,
+                system: cfg.system,
                 lr: cfg.lr,
                 weight_decay: cfg.weight_decay,
                 max_examples: cfg.max_examples,
@@ -5217,6 +5356,7 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 checkpoint_dir: cfg.checkpoint_dir,
                 resume: cfg.resume,
                 init_adapter: cfg.init_adapter,
+                system: cfg.system,
                 beta: cfg.beta,
                 quant: cfg.quant,
                 group_size: cfg.group_size,
@@ -5256,6 +5396,7 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 checkpoint_dir: cfg.checkpoint_dir,
                 resume: cfg.resume,
                 init_adapter: cfg.init_adapter,
+                system: cfg.system,
                 algo: cfg.algo,
                 group_size: cfg.group_size_rl,
                 max_new_tokens: cfg.max_new_tokens,
@@ -5408,9 +5549,10 @@ fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
             trials.len(),
         )?;
     }
-    let model = Arc::new(CausalLmModel::load_with_quant(
-        backend, &model_dir, quant_mode,
-    )?);
+    let model = Arc::new(
+        CausalLmModel::load_with_quant(backend, &model_dir, quant_mode)?
+            .with_system_prompt(cfg.system.as_deref()),
+    );
     let eos = model.config().eos_token_ids.first().copied();
     let tok_hash = compute_tokenizer_fingerprint(&model_dir);
     let (tok_ds, cache_path, cache_hit) = load_or_build_tokenized_dataset(
