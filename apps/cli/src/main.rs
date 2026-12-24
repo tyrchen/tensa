@@ -1449,22 +1449,33 @@ mod tests {
     }
 
     /// Extracts every documented `tensa ...` invocation from Markdown fenced bash blocks or
-    /// JavaScript template literals in `docs/index.html`.
+    /// HTML/JavaScript code blocks across the README, guides, and GitHub Pages site.
     fn extract_tensa_commands(content: &str) -> Vec<(usize, Vec<String>)> {
+        let lines: Vec<&str> = content.lines().collect();
         let mut out = Vec::new();
-        for (idx, raw_line) in content.lines().enumerate() {
-            let trimmed = raw_line.trim();
-            let candidate = trimmed
+        let mut idx = 0usize;
+
+        while idx < lines.len() {
+            let line_no = idx + 1;
+            let trimmed = lines[idx].trim();
+            let stripped_html = trimmed
+                .strip_prefix("<pre><code>")
+                .or_else(|| trimmed.strip_prefix("<pre><code class=\"mono\">"))
+                .unwrap_or(trimmed);
+            let candidate = stripped_html
                 .strip_prefix("$ ")
-                .unwrap_or(trimmed)
-                .trim_start_matches("`");
+                .unwrap_or(stripped_html)
+                .trim_start_matches('`');
             let rest = candidate
                 .strip_prefix("tensa ")
                 .or_else(|| candidate.strip_prefix("./target/release/tensa "));
             let Some(rest) = rest else {
+                idx += 1;
                 continue;
             };
-            // Skip prose lines or HTML lines that only mention `tensa ` inside text.
+            // Skip prose lines or HTML lines that only mention `tensa ` inside text
+            // (including Markdown prose starting with an inline code span like `` `tensa serve`
+            // exposes ... ``).
             if rest.starts_with("is ")
                 || rest.starts_with("unifies ")
                 || rest.starts_with("boots ")
@@ -1477,15 +1488,43 @@ mod tests {
                 || rest.contains("</div>")
                 || rest.contains("</p>")
                 || rest.contains("</td>")
+                || (stripped_html.starts_with('`')
+                    && !stripped_html.ends_with("`,")
+                    && rest.contains('`'))
             {
+                idx += 1;
                 continue;
             }
-            let cleaned = rest.trim_end_matches("`,");
-            let mut argv = vec!["tensa".to_owned()];
-            argv.extend(split_shell_command(cleaned));
-            if argv.len() >= 2 {
-                out.push((idx + 1, argv));
+
+            let mut joined = rest
+                .trim_end_matches("</code></pre>")
+                .trim_end_matches("`,")
+                .to_owned();
+            while joined.trim_end().ends_with('\\') && idx + 1 < lines.len() {
+                let without_slash = joined.trim_end().trim_end_matches('\\').trim_end();
+                joined = without_slash.to_owned();
+                idx += 1;
+                let cont = lines[idx]
+                    .trim()
+                    .trim_end_matches("</code></pre>")
+                    .trim_end_matches("`,");
+                if !cont.is_empty() {
+                    joined.push(' ');
+                    joined.push_str(cont);
+                }
             }
+
+            // Decode minimal HTML entities that can appear inside `<pre><code>` blocks.
+            let decoded = joined
+                .replace("&quot;", "\"")
+                .replace("&#39;", "'")
+                .replace("&amp;", "&");
+            let mut argv = vec!["tensa".to_owned()];
+            argv.extend(split_shell_command(&decoded));
+            if argv.len() >= 2 {
+                out.push((line_no, argv));
+            }
+            idx += 1;
         }
         out
     }
@@ -1582,7 +1621,17 @@ mod tests {
     #[tokio::test]
     async fn test_should_parse_all_documented_tensa_cli_commands() {
         let root = workspace_root();
-        let doc_files = ["README.md", "README.zh-CN.md", "docs/index.html"];
+        let doc_files = [
+            "README.md",
+            "README.zh-CN.md",
+            "docs/guides/inference.md",
+            "docs/guides/training.md",
+            "docs/guides/architecture.md",
+            "docs/index.html",
+            "docs/inference.html",
+            "docs/training.html",
+            "docs/api.html",
+        ];
         let mut total_checked = 0usize;
 
         for rel in doc_files {
@@ -1607,15 +1656,26 @@ mod tests {
         }
 
         assert!(
-            total_checked >= 25,
-            "expected >= 25 documented CLI commands to be validated, got {total_checked}"
+            total_checked >= 50,
+            "expected >= 50 documented CLI commands to be validated, got {total_checked}"
         );
     }
 
     #[tokio::test]
     async fn test_should_keep_docs_free_of_stale_ports_targets_and_routes() {
         let root = workspace_root();
-        let doc_files = ["README.md", "README.zh-CN.md", "docs/index.html"];
+        let doc_files = [
+            "README.md",
+            "README.zh-CN.md",
+            "docs/guides/inference.md",
+            "docs/guides/training.md",
+            "docs/guides/benchmarks.md",
+            "docs/guides/architecture.md",
+            "docs/index.html",
+            "docs/inference.html",
+            "docs/training.html",
+            "docs/api.html",
+        ];
         let forbidden = [
             "127.0.0.1:8080",
             "make studio-build",

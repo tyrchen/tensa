@@ -1,0 +1,516 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>tensa Training — Zero-PyTorch Native GPU Post-Training (Metal + CUDA)</title>
+    <meta
+      name="description"
+      content="Zero-PyTorch pure-Rust Causal LM post-training on Apple Silicon Metal and NVIDIA CUDA: SFT with 1.00 MiB Apple CCE, Packed Varlen QLoRA, zero-copy DPO & generative GRPO, Model Router, Context Cartridge, 7-primitive HTTP/SSE Trainer API, and static VRAM planner."
+    />
+    <script>
+      try {
+        const p = new URLSearchParams(location.search);
+        if (p.get("theme") === "dark" || (!p.get("theme") && localStorage.getItem("tensa_pages_theme") === "dark")) {
+          document.documentElement.classList.add("dark");
+        }
+      } catch {}
+    </script>
+    <link rel="stylesheet" href="assets/site.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap nav">
+        <div class="brand-group">
+          <a class="brand" href="index.html">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="#D97757" />
+              <path d="M9 11h14M16 11v12M11.5 17.5h9" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" />
+            </svg>
+            <span>tensa</span>
+          </a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.6.2</a>
+        </div>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="inference.html" data-i18n="nav_inference">Inference</a>
+          <a href="training.html" class="nav-active" data-i18n="nav_training">Training</a>
+          <a href="api.html" data-i18n="nav_api">API &amp; CLI</a>
+          <a href="https://github.com/tyrchen/tensa/releases" target="_blank" rel="noreferrer" data-i18n="nav_rel">Releases</a>
+          <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub</a>
+        </nav>
+        <div class="nav-actions">
+          <button class="pill-btn" id="langBtn" type="button">中文</button>
+          <button class="pill-btn" id="themeBtn" type="button">Dark</button>
+        </div>
+      </div>
+      <nav class="mobile-nav" aria-label="Mobile navigation">
+        <a href="index.html" data-i18n="nav_overview">Overview</a>
+        <a href="inference.html" data-i18n="nav_inference">Inference</a>
+        <a href="training.html" class="nav-active" data-i18n="nav_training">Training</a>
+        <a href="api.html" data-i18n="nav_api">API &amp; CLI</a>
+      </nav>
+    </header>
+
+    <main>
+      <!-- ==================== HERO ==================== -->
+      <section class="hero-stage">
+        <div class="wrap">
+          <div class="hero-inner">
+            <div class="hero-kicker">
+              <span class="kicker-dot" aria-hidden="true"></span>
+              <span data-i18n="t_kicker">Zero PyTorch · Zero Python · Symmetric Metal &amp; CUDA Backward Kernels</span>
+            </div>
+            <h1 data-i18n="t_title">
+              Native GPU Post-Training.<br />
+              <span class="hero-accent">1.00 MiB Loss Scratch.</span>
+            </h1>
+            <p class="hero-lead" data-i18n="t_lead">
+              Train <code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, and Gemma 4 Strands Decider directly in Rust on Apple Silicon and NVIDIA GPUs — covering SFT, DPO, generative GRPO/RLOO, Model Router, Context Cartridge, and a composable 7-primitive HTTP/SSE Trainer API.
+            </p>
+            <div class="hero-actions">
+              <a class="btn-primary" href="#capabilities" data-i18n="t_cta1">Explore Training Modes</a>
+              <a class="btn-secondary" href="#verification" data-i18n="t_cta2">PyTorch Parity &amp; Benchmarks</a>
+              <a class="btn-secondary" href="api.html#train-api" data-i18n="t_cta3">7-Primitive HTTP API →</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 4 HEADLINE METRICS ==================== -->
+      <section class="stage stage-alt">
+        <div class="wrap">
+          <div class="grid-4">
+            <div class="card">
+              <span class="badge badge-accent">APPLE CCE</span>
+              <p class="kpi-num">1.00 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">MiB</span></p>
+              <p class="kpi-label" data-i18n="m1_l">Fixed 151k/262k Vocab LM-Head Scratch</p>
+              <p class="kpi-sub" data-i18n="m1_s">Zero [S, V] logits materialization for both SFT cross-entropy and linear RL policy gradients</p>
+            </div>
+            <div class="card">
+              <span class="badge badge-metal">PACKED VARLEN · 1.5B Q4</span>
+              <p class="kpi-num">2.96×</p>
+              <p class="kpi-label" data-i18n="m2_l">Apple M5 Pro Packed SFT Speedup</p>
+              <p class="kpi-sub" data-i18n="m2_s">478–536 tok/s on M5 Pro (0.85 s) · 298 tok/s on Tesla T4 (2.06×) · 1.84 GiB total VRAM</p>
+            </div>
+            <div class="card">
+              <span class="badge badge-cuda">PYTORCH 2.11 PARITY</span>
+              <p class="kpi-num">0.9998</p>
+              <p class="kpi-label" data-i18n="m3_l">FP64 Autograd Gradient Cosine</p>
+              <p class="kpi-sub" data-i18n="m3_s">112/112 Qwen2 &amp; Qwen3 SFT/LinearRL grads verified on live T4 · 0 bytes CUDA register spill</p>
+            </div>
+            <div class="card">
+              <span class="badge badge-purple">LIGHTWEIGHT RECIPES</span>
+              <p class="kpi-num">48 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">KiB</span></p>
+              <p class="kpi-label" data-i18n="m4_l">1.5B Context Cartridge Artifact</p>
+              <p class="kpi-sub" data-i18n="m4_s">16 soft prefix slots trained through 28 frozen layers · Model Router 770 KiB at 14/28 depth</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== INTERACTIVE CAPABILITY HUB ==================== -->
+      <section class="stage" id="capabilities">
+        <div class="wrap">
+          <div class="stage-head">
+            <div class="stage-kicker" data-i18n="hub_kicker">Training Capabilities</div>
+            <h2 data-i18n="hub_title">Every post-training workflow in one engine.</h2>
+            <p data-i18n="hub_desc">Select a workflow tab to inspect its architecture, throughput, and ready-to-run commands.</p>
+          </div>
+
+          <div>
+            <div class="tabs-wrap" data-tab-group>
+              <div class="tabs-bar" role="tablist">
+                <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="t-overview" data-i18n="tt_overview">All Modes</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-sft" data-i18n="tt_sft">Causal LM SFT</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-rl" data-i18n="tt_rl">DPO &amp; Generative GRPO</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-recipes" data-i18n="tt_recipes">Router &amp; Cartridge</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-api" data-i18n="tt_api">7-Primitive HTTP API</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-ops" data-i18n="tt_ops">Planner &amp; colt Cloud</button>
+              </div>
+            </div>
+
+            <!-- TAB 1: ALL MODES -->
+            <div class="tab-panel active" id="panel-t-overview">
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th data-i18n="th_mode">Training Mode</th>
+                      <th data-i18n="th_cmd">Entrypoint</th>
+                      <th data-i18n="th_arch">Supported Models</th>
+                      <th data-i18n="th_key">Key Techniques &amp; Artifacts</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <td><strong>Causal LM SFT</strong></td>
+                      <td><code>tensa train sft</code></td>
+                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code></td>
+                      <td data-i18n="r_sft">1.00 MiB Apple CCE, Packed Varlen micro-batching, Q4/Q8 QLoRA, LoRA+, 8-bit AdamW (3.94× smaller), atomic BLAKE3 <code>--resume</code>, OOM auto-backoff → HF PEFT</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Zero-Copy DPO</strong></td>
+                      <td><code>tensa train dpo</code></td>
+                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code></td>
+                      <td data-i18n="r_dpo">Frozen reference policy scored via <code>apply_lora=false</code> (0 extra VRAM), analytical per-token linear CCE backward → HF PEFT</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Generative GRPO / RLOO</strong></td>
+                      <td><code>tensa train grpo</code></td>
+                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code></td>
+                      <td data-i18n="r_grpo">Single-process KV-cached rollouts sharing live weights, GRPO / RLOO / Dr. GRPO + Schulman k3 KL + exact <code>sampling_logprob</code> &amp; entropy tracking → HF PEFT</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Model Router</strong></td>
+                      <td><code>tensa train router</code></td>
+                      <td>Any Causal LM backbone</td>
+                      <td data-i18n="r_router">Truncated-depth (<code>N &lt;= L</code>) GPU hidden extraction + temperature-calibrated utility head <code>argmax_m (p_m - λ c_m)</code> → ~770 KiB <code>router.safetensors</code></td>
+                    </tr>
+                    <tr>
+                      <td><strong>Context Cartridge</strong></td>
+                      <td><code>tensa train cartridge</code></td>
+                      <td>Any Causal LM backbone</td>
+                      <td data-i18n="r_cart">K learnable soft-prefix slots backpropagated through all L frozen layers; SFT &amp; exact full-vocab Top-K KL distillation → <code>48 KiB</code> <code>cartridge.safetensors</code></td>
+                    </tr>
+                    <tr>
+                      <td><strong>Strands Decider Training</strong></td>
+                      <td><code>tensa train lora|head|rl</code></td>
+                      <td>Gemma 4 Strands Decider (<code>--features decide</code>)</td>
+                      <td data-i18n="r_dec">Full/range-scoped Q4/Q8 QLoRA, calibrated residual heads, exact-KL RL, and zero-overhead PEFT hot-registration into <code>tensa serve</code></td>
+                    </tr>
+                    <tr>
+                      <td><strong>Interactive 7-Primitive API</strong></td>
+                      <td><code>/v1/train/sessions/*</code></td>
+                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code></td>
+                      <td data-i18n="r_api">Dedicated per-session GPU worker actors, custom <code>linear</code> gradient injection, <code>seq</code> idempotency, host snapshots, and live SSE telemetry</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- TAB 2: SFT -->
+            <div class="tab-panel" id="panel-t-sft">
+              <div class="grid-2">
+                <div class="card">
+                  <span class="badge badge-metal">REAL 1.5B · 151,936 VOCAB · 1.84 GiB VRAM</span>
+                  <h3 data-i18n="sft_chart_h">Packed Varlen Micro-Batch Speedup</h3>
+                  <p data-i18n="sft_chart_p">DeepSeek-R1-Distill-Qwen-1.5B (28L, Q4 QLoRA + 8-bit AdamW + LoRA+ 4.0× + 1.00 MiB Apple CCE). Block-diagonal causal SDPA + RoPE position resets + dead <code>down_proj</code> recompute elision — bit-exact gradients, 0 extra VRAM.</p>
+
+                  <div class="bar-row">
+                    <div class="bar-meta"><strong>Apple M5 Pro — Packed (mb=4)</strong><span><strong>536 tok/s</strong> (2.96× · 0.85 s)</span></div>
+                    <div class="bar-track"><div class="bar-fill fill-metal" style="width:100%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span>Apple M5 Pro — Unpacked (mb=1)</span><span>181 tok/s (2.34 s)</span></div>
+                    <div class="bar-track"><div class="bar-fill fill-muted" style="width:34%"></div></div>
+                  </div>
+                  <div class="bar-row" style="margin-top:20px;">
+                    <div class="bar-meta"><strong>NVIDIA Tesla T4 — Packed (mb=4)</strong><span><strong>298 tok/s</strong> (2.06× · 2.28 s)</span></div>
+                    <div class="bar-track"><div class="bar-fill fill-cuda" style="width:56%"></div></div>
+                  </div>
+                  <div class="bar-row">
+                    <div class="bar-meta"><span>NVIDIA Tesla T4 — Unpacked (mb=1)</span><span>145 tok/s (4.69 s)</span></div>
+                    <div class="bar-track"><div class="bar-fill fill-muted" style="width:27%"></div></div>
+                  </div>
+                </div>
+
+                <div class="code-card">
+                  <div class="code-head">
+                    <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Causal LM SFT + Atomic BLAKE3 Resume</span></span>
+                    <button class="copy-btn" type="button" data-copy="code-t-sft" data-i18n="copy">Copy</button>
+                  </div>
+                  <pre><code id="code-t-sft"># Train with Q4 QLoRA + 8-bit AdamW + LoRA+ + Packed Varlen
+tensa train sft \
+  --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft \
+  --checkpoint-dir ./ckpt_sft --save-every 20 \
+  --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit \
+  --epochs 3 --batch 4 --micro-batch 4 --lr 3e-4
+
+# Resume bit-exactly (FP32 masters + 8-bit AdamW + RNG + cursor)
+tensa train sft \
+  --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft \
+  --resume ./ckpt_sft \
+  --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit \
+  --epochs 5 --batch 4 --micro-batch 4 --lr 3e-4</code></pre>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 3: DPO & GRPO -->
+            <div class="tab-panel" id="panel-t-rl">
+              <div class="grid-2">
+                <div class="card">
+                  <span class="badge badge-cuda">ZERO DUAL-ENGINE OVERHEAD</span>
+                  <h3 data-i18n="rl_h">Single-Process KV-Cached Rollouts + Zero-Copy Reference</h3>
+                  <ul>
+                    <li data-i18n="rl_li1"><strong>No vLLM/SGLang Sidecar</strong>: <code>CausalSampler</code> shares the exact GPU-resident base + live LoRA tensors with the trainer — zero duplicate model VRAM and zero weight-sync latency.</li>
+                    <li data-i18n="rl_li2"><strong>Exact Sampling Hygiene</strong>: Records per-token <code>sampling_logprob</code> and Shannon entropy directly in FP64 during rollout and monitors <code>max_sample_train_diff</code> every step.</li>
+                    <li data-i18n="rl_li3"><strong>Zero-VRAM Reference Policy</strong>: Evaluating $\pi_{\text{ref}}$ for DPO or Schulman k3 KL simply sets <code>apply_lora = false</code> on the frozen weights.</li>
+                    <li data-i18n="rl_li4"><strong>Real 1.5B Verified</strong>: M5 Pro DPO converges <code>loss 0.6931 → 0.2702</code> (<code>margin +1.231</code>, <code>100%</code> reward acc in 1.21 s); T4 generative GRPO runs end-to-end in 2.64 s/step.</li>
+                  </ul>
+                </div>
+
+                <div class="code-card">
+                  <div class="code-head">
+                    <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Zero-Copy DPO &amp; Generative GRPO / RLOO</span></span>
+                    <button class="copy-btn" type="button" data-copy="code-t-rl" data-i18n="copy">Copy</button>
+                  </div>
+                  <pre><code id="code-t-rl"># Zero-copy Direct Preference Optimization (DPO)
+tensa train dpo \
+  --model deepseek-r1-1.5b --data prefs.jsonl --out ./peft_dpo \
+  --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit \
+  --beta 0.1 --epochs 2 --batch 2 --lr 1e-4
+
+# Single-process Generative RLOO / GRPO / Dr. GRPO
+tensa train grpo \
+  --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo \
+  --algo rloo --group-size 4 --max-new-tokens 64 \
+  --temperature 1.0 --kl-coef 0.04 \
+  --quant q4 --rank 16 --optim-8bit --epochs 1 --batch 2</code></pre>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 4: RECIPES -->
+            <div class="tab-panel" id="panel-t-recipes">
+              <div class="grid-2">
+                <div class="card">
+                  <span class="badge badge-purple">MODEL ROUTER · 770 KiB</span>
+                  <h3 data-i18n="rec1_h">Truncated-Depth Calibrated Model Router</h3>
+                  <p data-i18n="rec1_p">Runs only the first <code>N</code> layers of a frozen Causal LM (e.g., 14/28 layers on 1.5B = 2× lower latency) to extract L2-normalized hidden states, fits a temperature-calibrated utility head, and routes via <code>argmax_m (p_m(x) - λ · c_m)</code>.</p>
+                  <div class="code-card" style="margin-top:14px;">
+                    <div class="code-head">
+                      <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>tensa train router</span></span>
+                      <button class="copy-btn" type="button" data-copy="code-t-router" data-i18n="copy">Copy</button>
+                    </div>
+                    <pre><code id="code-t-router">tensa train router \
+  --model deepseek-r1-1.5b --data router.jsonl --out ./router_out \
+  --candidate fast-1.5b=0.1 --candidate frontier-70b=1.0 \
+  --truncate-layers 14 --quant q4 --epochs 200 --lambda 0.2</code></pre>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <span class="badge badge-accent">CONTEXT CARTRIDGE · 48 KiB</span>
+                  <h3 data-i18n="rec2_h">K-Slot Soft-Prefix Context Cartridge</h3>
+                  <p data-i18n="rec2_p">Compresses long static context into <code>K</code> learnable prefix slots on a completely frozen LLM, backpropagating through all <code>L</code> layers (<code>fd_cos = 0.9812</code> vs finite-diff) with both SFT and exact full-vocab Top-K KL distillation in 1.00 MiB Apple CCE.</p>
+                  <div class="code-card" style="margin-top:14px;">
+                    <div class="code-head">
+                      <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>tensa train cartridge</span></span>
+                      <button class="copy-btn" type="button" data-copy="code-t-cart" data-i18n="copy">Copy</button>
+                    </div>
+                    <pre><code id="code-t-cart">tensa train cartridge \
+  --model deepseek-r1-1.5b --data qa.jsonl --out ./cartridge_out \
+  --slots 16 --quant q4 --epochs 5 --batch 4 --max-seq-len 64 --lr 3e-2</code></pre>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- TAB 5: 7-PRIMITIVE API -->
+            <div class="tab-panel" id="panel-t-api">
+              <div class="flow-strip">
+                <div class="flow-step"><div class="flow-num">01 · CREATE</div><h4><code>POST /sessions</code></h4><p data-i18n="f1">Spawns dedicated GPU worker actor guarded by atomic Semaphore</p></div>
+                <div class="flow-step"><div class="flow-num">02 · SAMPLE</div><h4><code>POST /sample</code></h4><p data-i18n="f2">Zero-copy KV-cached rollouts returning exact logprobs &amp; entropies</p></div>
+                <div class="flow-step"><div class="flow-num">03 · REF SCORE</div><h4><code>POST /forward</code></h4><p data-i18n="f3"><code>weights: "base"</code> or <code>"snapshot:&lt;name&gt;"</code> in packed CCE</p></div>
+                <div class="flow-step"><div class="flow-num">04 · LINEAR BWD</div><h4><code>/forward_backward</code></h4><p data-i18n="f4">Inject custom per-token RL coeffs with monotonic <code>seq</code> idempotency</p></div>
+                <div class="flow-step"><div class="flow-num">05 · STEP</div><h4><code>POST /optim_step</code></h4><p data-i18n="f5">FP32 / 8-bit AdamW + LoRA+ + global L2 grad clip + SSE event</p></div>
+                <div class="flow-step"><div class="flow-num">06 · PERSIST</div><h4><code>/save_state &amp; /export</code></h4><p data-i18n="f6">Atomic BLAKE3 checkpoints, host snapshots, and HF PEFT export</p></div>
+              </div>
+              <div class="card">
+                <p data-i18n="api_summary" style="margin-bottom:14px;">Verified end-to-end on both Apple M5 Pro and NVIDIA Tesla T4 with a pure-HTTP external RLOO agent loop (boosting target token logprob from <code>-7.3562</code> to <code>-0.5413</code> across 4 steps) plus live SSE event streaming (<code>GET /v1/train/sessions/{id}/events</code>).</p>
+                <a class="btn-primary" href="api.html#train-api" data-i18n="api_full_link">View Full 7-Primitive API Specification →</a>
+              </div>
+            </div>
+
+            <!-- TAB 6: PLANNER & COLT -->
+            <div class="tab-panel" id="panel-t-ops">
+              <div class="grid-2">
+                <div class="card">
+                  <span class="badge badge-amber">0-GPU STATIC PLANNER + SQLITE HISTORY</span>
+                  <h3 data-i18n="ops_h">Predict VRAM Before Touching the GPU</h3>
+                  <ul>
+                    <li data-i18n="ops_li1"><strong>Exact Byte Accounting</strong>: On 1.5B Q4, <code>--plan</code> predicts <code>1.56 GiB</code> frozen base (<code>0.69 GiB</code> linear) — matching real hardware to 2 decimal places — and reports savings vs full logits.</li>
+                    <li data-i18n="ops_li2"><strong>Smart Routing</strong>: Detects Apple Silicon unified memory budget automatically and routes <code>--target auto</code> across Local, Kaggle T4×2 (0 Colab CU), Colab L4, and Colab A100 via <code>colt</code>.</li>
+                    <li data-i18n="ops_li3"><strong>RAII Run History</strong>: Every local and remote run is tracked in SQLite (<code>train_runs.db</code>) with automatic failure finalization and viewable via <code>tensa train runs</code>.</li>
+                  </ul>
+                </div>
+
+                <div class="code-card">
+                  <div class="code-head">
+                    <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Static --plan, Remote --target &amp; SQLite Runs</span></span>
+                    <button class="copy-btn" type="button" data-copy="code-t-ops" data-i18n="copy">Copy</button>
+                  </div>
+                  <pre><code id="code-t-ops"># Static VRAM, step &amp; wall-time plan (0 GPU alloc, instant)
+tensa train sft \
+  --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft \
+  --quant q4 --rank 16 --optim-8bit --plan
+
+# Dry-run remote Kaggle T4x2 dispatch via colt
+tensa train sft \
+  --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_remote \
+  --quant q4 --rank 16 --optim-8bit --target kaggle --deadline 2h --dry-run
+
+# List all local &amp; cloud training runs from SQLite
+tensa train runs --limit 20</code></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== DUAL-PLATFORM VERIFICATION ==================== -->
+      <section class="stage stage-alt" id="verification">
+        <div class="wrap">
+          <div class="stage-head">
+            <div class="stage-kicker" data-i18n="ver_kicker">Dual-Platform Numerical Verification</div>
+            <h2 data-i18n="ver_title">Verified against PyTorch 2.11 FP64 Autograd.</h2>
+            <p data-i18n="ver_desc">Every training kernel and recipe passes on both Apple M5 Pro (Metal 4 NAX) and NVIDIA Tesla T4 (CUDA sm_75).</p>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="vt_case">Verification Suite</th>
+                  <th class="num" data-i18n="vt_scope">Scope</th>
+                  <th class="num">Apple M5 Pro (Metal)</th>
+                  <th class="num">NVIDIA Tesla T4 (CUDA)</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Qwen2 (QKV bias) — SFT &amp; Linear RL vs PyTorch 2.11</strong></td>
+                  <td class="num">56/56 grads</td>
+                  <td class="num">FP64 parity PASS</td>
+                  <td class="num"><strong>min cos 0.999837 / 0.999886</strong></td>
+                </tr>
+                <tr>
+                  <td><strong>Qwen3 (QK-norm) — SFT &amp; Linear RL vs PyTorch 2.11</strong></td>
+                  <td class="num">56/56 grads</td>
+                  <td class="num">FP64 parity PASS</td>
+                  <td class="num"><strong>min cos 0.999550 / 0.999140</strong></td>
+                </tr>
+                <tr>
+                  <td><strong>Packed Varlen vs Sequential Gradient Parity</strong></td>
+                  <td class="num">28/28 grads</td>
+                  <td class="num"><strong>rel_l2 = 0.000000 · cos = 1.000000</strong></td>
+                  <td class="num"><strong>rel_l2 = 0.000000 · cos = 1.000000</strong></td>
+                </tr>
+                <tr>
+                  <td><strong>Interactive 7-Primitive HTTP/SSE RLOO + Security Suite</strong></td>
+                  <td class="num">All 7 primitives</td>
+                  <td class="num">logprob <code>-7.36 → -0.54</code> · PASS</td>
+                  <td class="num">drift <code>0.000012</code> · <code>-7.36 → -0.54</code> · PASS</td>
+                </tr>
+                <tr>
+                  <td><strong>Model Router (Truncated Depth) &amp; Context Cartridge (Finite-Diff + Top-K KL)</strong></td>
+                  <td class="num">2 recipes + BLAKE3</td>
+                  <td class="num">Router 100% · Cartridge <code>fd_cos=0.9812</code></td>
+                  <td class="num">Router 100% · Cartridge <code>fd_cos=0.9812</code></td>
+                </tr>
+                <tr>
+                  <td><strong>NVRTC + <code>ptxas -v</code> Multi-Arch Compile</strong></td>
+                  <td class="num"><code>sm_75/80/89/90</code></td>
+                  <td class="num">Metal AOT 0 warnings</td>
+                  <td class="num"><strong>0 bytes register spill</strong></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap foot-row">
+        <div><strong>tensa</strong> · Zero-PyTorch Native GPU Training · MITNC-1.0 · © 2025–2026 Tyr Chen</div>
+        <div class="foot-links">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="inference.html" data-i18n="nav_inference">Inference</a>
+          <a href="training.html" data-i18n="nav_training">Training</a>
+          <a href="api.html" data-i18n="nav_api">API &amp; CLI</a>
+          <a href="https://github.com/tyrchen/tensa/blob/master/docs/guides/training.md" target="_blank" rel="noreferrer">Markdown Guide</a>
+          <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="assets/site.js"></script>
+    <script>
+      window.initTensaSite({
+        nav_overview: "平台总览",
+        nav_inference: "多模态推理",
+        nav_training: "原生训练",
+        nav_api: "API 与 CLI",
+        nav_rel: "版本发布",
+        t_kicker: "零 PyTorch · 零 Python · Metal 与 CUDA 对称反向传播核",
+        t_title: '原生 GPU 后训练。<br /><span class="hero-accent">1.00 MiB 词表损失工作区。</span>',
+        t_lead: "在 Apple Silicon 与 NVIDIA GPU 上用纯 Rust 直接微调 <code>qwen2</code>、<code>qwen3</code>、<code>llama</code>、<code>mistral</code> 与 Gemma 4 Strands Decider——完整覆盖 SFT、DPO、生成式 GRPO/RLOO、Model Router、Context Cartridge 以及 7 原语 HTTP/SSE Trainer API。",
+        t_cta1: "查看训练模式",
+        t_cta2: "PyTorch 对拍与实测",
+        t_cta3: "7 原语 HTTP API →",
+        copy: "复制",
+        m1_l: "151k/262k 大词表 LM-Head 固定工作区",
+        m1_s: "SFT 交叉熵与线性 RL 策略梯度均永不物化 [S, V] logits",
+        m2_l: "Apple M5 Pro Packed Varlen SFT 加速",
+        m2_s: "M5 Pro 478–536 tok/s (0.85 s) · Tesla T4 298 tok/s (2.06×) · 总显存仅 1.84 GiB",
+        m3_l: "与 PyTorch 2.11 FP64 自动微分梯度余弦",
+        m3_s: "T4 实机验证 112/112 Qwen2/Qwen3 SFT 与 RL 梯度 · CUDA 0 字节寄存器溢出",
+        m4_l: "1.5B Context Cartridge 上下文弹匣产物",
+        m4_s: "穿透全 28 层冻结模型优化 16 个软前缀槽位 · Model Router 14/28 层产物 770 KiB",
+        hub_kicker: "训练能力中心",
+        hub_title: "一站式覆盖全部单机后训练工作流。",
+        hub_desc: "切换标签查看各训练模式的架构原理、实测吞吐与开箱即用命令。",
+        tt_overview: "全部模式",
+        tt_sft: "Causal LM SFT",
+        tt_rl: "DPO 与生成式 GRPO",
+        tt_recipes: "Router 与 Cartridge",
+        tt_api: "7 原语 HTTP API",
+        tt_ops: "静态规划与 colt 云端",
+        th_mode: "训练模式",
+        th_cmd: "入口命令 / 路径",
+        th_arch: "支持架构",
+        th_key: "核心技术与导出产物",
+        r_sft: "1.00 MiB Apple CCE、Packed Varlen 微批次、Q4/Q8 QLoRA、LoRA+、8-bit AdamW（压缩 3.94×）、原子 BLAKE3 <code>--resume</code>、OOM 自动退避 → 标准 HF PEFT",
+        r_dpo: "<code>apply_lora=false</code> 零额外显存评估冻结参考策略，解析逐 token 线性 CCE 反向传播 → 标准 HF PEFT",
+        r_grpo: "单进程零拷贝 KV-Cache 采样共享实时权重，支持 GRPO / RLOO / Dr. GRPO + Schulman k3 KL 与精确 <code>sampling_logprob</code>/熵监控 → 标准 HF PEFT",
+        r_router: "截断深度（<code>N &lt;= L</code>）GPU 隐藏态提取 + 温度标定多模型效用头 <code>argmax_m (p_m - λ c_m)</code> → ~770 KiB <code>router.safetensors</code>",
+        r_cart: "K 个可学习软前缀槽位反向穿透全部 L 层冻结模型，支持 SFT 与精确全词表 Top-K KL 蒸馏 → <code>48 KiB</code> <code>cartridge.safetensors</code>",
+        r_dec: "全层/区间 Q4/Q8 QLoRA、校准残差头、精确解析 KL RL，支持热注册进 <code>tensa serve</code>",
+        r_api: "每会话专属 GPU Worker Actor、自定义 <code>linear</code> 梯度注入、顺序 <code>seq</code> 幂等、主机快照与实时 SSE 事件流",
+        sft_chart_h: "Packed Varlen 微批次实测加速",
+        sft_chart_p: "真实 DeepSeek-R1-Distill-Qwen-1.5B（28L，Q4 QLoRA + 8-bit AdamW + LoRA+ 4.0× + 1.00 MiB Apple CCE）。块对角因果 SDPA + 独立 RoPE 复位 + 跳过反向重算无用 <code>down_proj</code>——梯度比特级一致，额外显存为 0。",
+        rl_h: "单进程 KV-Cache 采样 + 零拷贝参考策略",
+        rl_li1: "<strong>无 vLLM/SGLang 旁路进程</strong>：<code>CausalSampler</code> 直接共享训练器的冻结基座与实时 LoRA 权重，0 副本显存、0 权重同步延迟。",
+        rl_li2: "<strong>严格数值卫生</strong>：采样步直接以 FP64 记录每 token <code>sampling_logprob</code> 与 Shannon 熵，并持续追踪 <code>max_sample_train_diff</code>。",
+        rl_li3: "<strong>零显存参考策略</strong>：DPO 与 Schulman k3 KL 评估参考策略时仅关闭 LoRA（<code>apply_lora = false</code>），不占额外显存。",
+        rl_li4: "<strong>真实 1.5B 验证</strong>：M5 Pro DPO 1.21 秒内 <code>loss 0.6931 → 0.2702</code>（<code>margin +1.231</code>，<code>100%</code> 奖励准确率）；T4 生成式 GRPO 2.64 秒/步端到端通过。",
+        rec1_h: "截断深度校准 Model Router",
+        rec1_p: "仅运行冻结 Causal LM 前 <code>N</code> 层（如 1.5B 仅跑 14/28 层，路由延迟减半）抽取 L2 归一化隐藏态，拟合温度标定多模型头并按 <code>argmax_m (p_m(x) - λ · c_m)</code> 做帕累托路由。",
+        rec2_h: "K 槽位软前缀 Context Cartridge",
+        rec2_p: "冻结全模型，将长上下文压缩进 <code>K</code> 个可学习前缀槽位，反向穿透全部 <code>L</code> 层（有限差分检验 <code>fd_cos = 0.9812</code>），支持 SFT 与 1.00 MiB Apple CCE 精确全词表 Top-K KL 蒸馏。",
+        f1: "原子 Semaphore 槽位保护，启动专属 GPU Worker Actor",
+        f2: "零拷贝 KV-Cache 采样，返回精确 logprobs 与熵",
+        f3: "Packed CCE 批量评估 <code>base</code> 或命名 <code>snapshot</code>",
+        f4: "注入任意逐 token RL 解析系数，带顺序 <code>seq</code> 幂等",
+        f5: "FP32 / 8-bit AdamW + LoRA+ + 全局梯度裁剪并推 SSE",
+        f6: "原子 BLAKE3 全状态保存、主机快照与 HF PEFT 导出",
+        api_summary: "已在 Apple M5 Pro 与 NVIDIA Tesla T4 双平台通过纯 HTTP 外部 Agent RLOO 闭环实测（4 步将目标 token 对数概率从 <code>-7.3562</code> 提升至 <code>-0.5413</code>），并验证实时 SSE 事件流（<code>GET /v1/train/sessions/{id}/events</code>）。",
+        api_full_link: "查看完整 7 原语 HTTP/SSE API 规范 →",
+        ops_h: "分配显存之前，先精准预估硬件消耗",
+        ops_li1: "<strong>字节级精确建模</strong>：1.5B Q4 场景 <code>--plan</code> 静态预估基座 <code>1.56 GiB</code>（线性层 <code>0.69 GiB</code>），与实机测量小数点后两位完全吻合，并展示相对全 logits 节省的显存。",
+        ops_li2: "<strong>智能云端路由</strong>：零 GPU 开销探测本机 Apple Silicon 统一内存，<code>--target auto</code> 自动在本地、Kaggle T4×2（0 Colab CU）、Colab L4 与 A100 之间决策并通过 <code>colt</code> 编排。",
+        ops_li3: "<strong>RAII SQLite 历史</strong>：每次本地与云端训练均记入 <code>train_runs.db</code>，异常早退自动标记 <code>failed</code>，<code>tensa train runs</code> 一键查询。",
+        ver_kicker: "双平台数值精度验收",
+        ver_title: "与 PyTorch 2.11 FP64 自动微分严格对拍。",
+        ver_desc: "全部训练核函数与高阶配方均在 Apple M5 Pro（Metal 4 NAX）与 NVIDIA Tesla T4（CUDA sm_75）双平台实机通过。",
+        vt_case: "验证套件",
+        vt_scope: "覆盖范围"
+      });
+    </script>
+  </body>
+</html>

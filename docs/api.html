@@ -1,0 +1,353 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>tensa API &amp; CLI Reference — Unified Inference &amp; Training Endpoints</title>
+    <meta
+      name="description"
+      content="Complete CLI and HTTP/SSE/WebSocket API reference for tensa: OpenAI, Anthropic, Realtime, Decide, Multimodal Media Jobs, Runtime Lifecycle, and the 7-primitive /v1/train/sessions/* Trainer API."
+    />
+    <script>
+      try {
+        const p = new URLSearchParams(location.search);
+        if (p.get("theme") === "dark" || (!p.get("theme") && localStorage.getItem("tensa_pages_theme") === "dark")) {
+          document.documentElement.classList.add("dark");
+        }
+      } catch {}
+    </script>
+    <link rel="stylesheet" href="assets/site.css" />
+  </head>
+  <body>
+    <header>
+      <div class="wrap nav">
+        <div class="brand-group">
+          <a class="brand" href="index.html">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="#D97757" />
+              <path d="M9 11h14M16 11v12M11.5 17.5h9" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" />
+            </svg>
+            <span>tensa</span>
+          </a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.6.2</a>
+        </div>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="inference.html" data-i18n="nav_inference">Inference</a>
+          <a href="training.html" data-i18n="nav_training">Training</a>
+          <a href="api.html" class="nav-active" data-i18n="nav_api">API &amp; CLI</a>
+          <a href="https://github.com/tyrchen/tensa/releases" target="_blank" rel="noreferrer" data-i18n="nav_rel">Releases</a>
+          <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub</a>
+        </nav>
+        <div class="nav-actions">
+          <button class="pill-btn" id="langBtn" type="button">中文</button>
+          <button class="pill-btn" id="themeBtn" type="button">Dark</button>
+        </div>
+      </div>
+      <nav class="mobile-nav" aria-label="Mobile navigation">
+        <a href="index.html" data-i18n="nav_overview">Overview</a>
+        <a href="inference.html" data-i18n="nav_inference">Inference</a>
+        <a href="training.html" data-i18n="nav_training">Training</a>
+        <a href="api.html" class="nav-active" data-i18n="nav_api">API &amp; CLI</a>
+      </nav>
+    </header>
+
+    <main>
+      <section class="hero-stage">
+        <div class="wrap">
+          <div class="hero-inner">
+            <div class="hero-kicker">
+              <span class="kicker-dot" aria-hidden="true"></span>
+              <span data-i18n="a_kicker">Default Bind · http://127.0.0.1:8420 · Zero-Drift clap Verified</span>
+            </div>
+            <h1 data-i18n="a_title">Unified <span class="hero-accent">API &amp; CLI</span> Reference</h1>
+            <p class="hero-lead" data-i18n="a_lead">
+              Every Inference and Training command and HTTP/SSE/WebSocket route organized side by side. All CLI snippets on this page are validated automatically against <code>clap</code> by <code>cargo test -p tensa-cli</code>.
+            </p>
+            <div class="hero-actions">
+              <a class="btn-primary" href="#cli-ref" data-i18n="a_cta1">CLI Commands</a>
+              <a class="btn-secondary" href="#infer-api" data-i18n="a_cta2">Inference HTTP/WS API</a>
+              <a class="btn-secondary" href="#train-api" data-i18n="a_cta3">7-Primitive Trainer API</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== CLI SIDE BY SIDE ==================== -->
+      <section class="stage stage-alt" id="cli-ref">
+        <div class="wrap">
+          <div class="stage-head">
+            <div class="stage-kicker">UNIFIED BINARY · tensa</div>
+            <h2 data-i18n="cli_title">Inference CLI vs Training CLI</h2>
+          </div>
+
+          <div class="grid-2">
+            <div class="code-card">
+              <div class="code-head">
+                <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span data-i18n="cli_inf_lbl">Inference &amp; Lifecycle Commands</span></span>
+                <button class="copy-btn" type="button" data-copy="code-api-cli-inf" data-i18n="copy">Copy</button>
+              </div>
+              <pre><code id="code-api-cli-inf"># Server, Studio &amp; GPU residency
+tensa serve --open
+tensa studio
+tensa hardware
+tensa models
+tensa ps
+tensa load qwen4-35b-a3b
+tensa unload --all
+tensa pull --list
+
+# Multimodal inference
+tensa chat "Explain Rust's borrow checker in two sentences."
+tensa realtime --wav speech.wav "Answer concisely in spoken English."
+tensa decide -s "Refund requested" --noul "Needs escalation?" --choice "Route=billing,support,shipping"
+tensa tts --model voxcpm2-8bit "Hello from Tensa." -o hello.wav
+tensa asr hello.wav --dual
+tensa music --preset lofi-rain --duration 30 -o track.wav
+tensa video "Sunlit autumn leaves" --frames 97 -o clip.mp4
+tensa image "Minimalist ceramic teapot" -o teapot.png
+tensa svg icon.png --max-tokens 1024 -o icon.svg
+tensa jobs</code></pre>
+            </div>
+
+            <div class="code-card">
+              <div class="code-head">
+                <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span data-i18n="cli_trn_lbl">Zero-PyTorch Training Commands</span></span>
+                <button class="copy-btn" type="button" data-copy="code-api-cli-trn" data-i18n="copy">Copy</button>
+              </div>
+              <pre><code id="code-api-cli-trn"># Static VRAM / step / target planner (0 GPU alloc)
+tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --rank 16 --optim-8bit --plan
+
+# Causal LM SFT (Q4 QLoRA + 8-bit AdamW + LoRA+ + Packed Varlen)
+tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --checkpoint-dir ./ckpt --save-every 20 --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit --epochs 3 --batch 4 --micro-batch 4
+
+# Atomic BLAKE3 checkpoint resume
+tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --resume ./ckpt --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit --epochs 5 --batch 4 --micro-batch 4
+
+# Zero-copy DPO &amp; Generative GRPO / RLOO / Dr. GRPO
+tensa train dpo --model deepseek-r1-1.5b --data prefs.jsonl --out ./peft_dpo --quant q4 --rank 16 --optim-8bit --beta 0.1
+tensa train grpo --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo --algo rloo --group-size 4 --max-new-tokens 64 --kl-coef 0.04 --quant q4 --optim-8bit
+
+# Lightweight recipes: Model Router &amp; Context Cartridge
+tensa train router --model deepseek-r1-1.5b --data router.jsonl --out ./router_out --candidate fast-1.5b=0.1 --candidate frontier-70b=1.0 --truncate-layers 14 --lambda 0.2
+tensa train cartridge --model deepseek-r1-1.5b --data qa.jsonl --out ./cartridge_out --slots 16 --quant q4 --epochs 5
+
+# Remote colt orchestration (dry-run) &amp; SQLite run history
+tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_remote --quant q4 --optim-8bit --target kaggle --deadline 2h --dry-run
+tensa train runs --limit 20</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== INFERENCE HTTP/WS API ==================== -->
+      <section class="stage" id="infer-api">
+        <div class="wrap">
+          <div class="stage-head">
+            <div class="stage-kicker">INFERENCE SERVER · /v1/*</div>
+            <h2 data-i18n="iapi_title">Drop-In Inference &amp; Runtime Endpoints</h2>
+          </div>
+
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th data-i18n="th_cat">Category</th>
+                  <th data-i18n="th_ep">Endpoints</th>
+                  <th data-i18n="th_notes">Notes</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>OpenAI Compatible</strong></td>
+                  <td><code>POST /v1/chat/completions</code> · <code>/v1/responses</code> · <code>/v1/completions</code> · <code>/v1/audio/speech</code> · <code>/v1/audio/transcriptions</code> · <code>/v1/images/generations</code> · <code>GET /v1/models</code></td>
+                  <td data-i18n="ia_1">Streaming SSE, GPU JSON Schema (<code>llguidance</code>), zero-shot TTS &amp; dual-track ASR</td>
+                </tr>
+                <tr>
+                  <td><strong>Anthropic (Claude Code)</strong></td>
+                  <td><code>POST /v1/messages</code> · <code>POST /v1/messages/count_tokens</code></td>
+                  <td data-i18n="ia_2">Full extended thinking (<code>thinking</code>, <code>redacted_thinking</code>, <code>signature_delta</code>)</td>
+                </tr>
+                <tr>
+                  <td><strong>Realtime &amp; Decision</strong></td>
+                  <td><code>WS /v1/realtime</code> · <code>WS /v1/atd/session</code> · <code>POST /v1/realtime/chat</code> · <code>POST /v1/decide</code></td>
+                  <td data-i18n="ia_3">OpenAI Realtime GA full-duplex voice agent + Strands System-1 text/image routing</td>
+                </tr>
+                <tr>
+                  <td><strong>Media Jobs &amp; Artifacts</strong></td>
+                  <td><code>POST /v1/music/generations</code> · <code>/v1/videos/generations</code> · <code>/v1/svg/vectorize</code> · <code>GET /v1/jobs/{id}/events</code> · <code>GET /v1/artifacts/{id}</code></td>
+                  <td data-i18n="ia_4">Async SSE progress + cancellation + zero-copy artifact streaming</td>
+                </tr>
+                <tr>
+                  <td><strong>State &amp; Runtime Control</strong></td>
+                  <td><code>POST /v1/state/snapshot</code> · <code>/v1/state/fork</code> · <code>/v1/state/{id}/save</code> · <code>GET /v1/runtime/status</code> · <code>POST /v1/runtime/models/load</code> · <code>/v1/runtime/models/unload</code></td>
+                  <td data-i18n="ia_5">6.51 ms CoW state fork, 291.7 ms 1M NVMe reload, and explicit GPU memory reclamation</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== TRAINING 7-PRIMITIVE HTTP/SSE API ==================== -->
+      <section class="stage stage-alt" id="train-api">
+        <div class="wrap">
+          <div class="stage-head">
+            <div class="stage-kicker">INTERACTIVE TRAINER API · /v1/train/sessions/*</div>
+            <h2 data-i18n="tapi_title">7-Primitive Composable Trainer HTTP/SSE API</h2>
+            <p data-i18n="tapi_desc">Drive multi-turn tool-calling RL, online distillation, or custom loss functions from Python, Rust, or TypeScript without touching GPU kernels.</p>
+          </div>
+
+          <div class="table-wrap" style="margin-bottom:24px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Method &amp; Route</th>
+                  <th data-i18n="th_payload">Key Request Parameters (camelCase, <code>deny_unknown_fields</code>)</th>
+                  <th data-i18n="th_resp">Response &amp; Semantics</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>POST /v1/train/sessions</code></td>
+                  <td><code>model</code>, <code>quant</code> (<code>q4|q8|bf16</code>), <code>rank</code>, <code>alpha</code>, <code>loraPlus</code>, <code>optim8bit</code>, <code>resumeDir</code></td>
+                  <td data-i18n="ta_1">Atomically reserves Semaphore slot, spawns dedicated GPU worker actor, returns <code>sessionId</code> &amp; VRAM breakdown</td>
+                </tr>
+                <tr>
+                  <td><code>GET / DELETE /v1/train/sessions/{id}</code></td>
+                  <td>—</td>
+                  <td data-i18n="ta_2">Inspect live step/snapshots or destroy session and immediately release GPU memory</td>
+                </tr>
+                <tr>
+                  <td><code>GET /v1/train/sessions/{id}/events</code></td>
+                  <td>SSE stream</td>
+                  <td data-i18n="ta_3">Real-time events: <code>forward_backward</code>, <code>optim_step</code>, <code>sample</code>, <code>snapshot</code>, <code>export</code>, <code>session_closed</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST .../forward</code></td>
+                  <td><code>examples</code> (<code>inputIds+targets</code> or <code>prompt+completion</code>), <code>weights</code> (<code>current|base|snapshot:&lt;name&gt;</code>)</td>
+                  <td data-i18n="ta_4">Batched packed Apple CCE logprobs; exception-safe snapshot evaluation leaves live weights &amp; grads untouched</td>
+                </tr>
+                <tr>
+                  <td><code>POST .../forward_backward</code></td>
+                  <td><code>examples</code>, <code>loss</code> (<code>cross_entropy</code> or <code>{"type":"linear","coeffs":[...]}</code>), <code>zeroGrad</code>, <code>seq</code></td>
+                  <td data-i18n="ta_5">Packed varlen forward + backward; replays cached response on identical <code>seq</code>, returns <code>409 Conflict</code> on out-of-order <code>seq</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST .../optim_step</code></td>
+                  <td><code>lr</code> (in <code>(0, 1]</code>), optional <code>seq</code></td>
+                  <td data-i18n="ta_6">FP32 / 8-bit AdamW + LoRA+ + global gradient clipping; returns <code>step</code>, <code>gradNorm</code>, <code>gradScale</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST .../sample</code></td>
+                  <td><code>prompts</code>, <code>n</code>, <code>maxNewTokens</code>, <code>temperature</code>, <code>topK</code>, <code>topP</code>, <code>weights</code>, <code>decode</code></td>
+                  <td data-i18n="ta_7">Zero-copy KV-cached rollouts returning <code>completionIds</code>, exact <code>samplingLogprobs</code>, and Shannon <code>entropies</code></td>
+                </tr>
+                <tr>
+                  <td><code>POST .../snapshot</code> · <code>/restore</code> · <code>DELETE .../snapshots/{name}</code></td>
+                  <td><code>name</code> (<code>^[a-zA-Z0-9_-]{1,64}$</code>)</td>
+                  <td data-i18n="ta_8">Zero-VRAM host adapter snapshots &amp; instant weight rollback</td>
+                </tr>
+                <tr>
+                  <td><code>POST .../save_state</code> · <code>/load_state</code> · <code>/export</code></td>
+                  <td><code>outDir</code> / <code>checkpointDir</code> (sandboxed against path traversal)</td>
+                  <td data-i18n="ta_9">Atomic BLAKE3-verified full-state checkpointing &amp; HuggingFace PEFT export</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-card">
+            <div class="code-head">
+              <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span data-i18n="ta_curl_lbl">End-to-End External RL Loop via curl</span></span>
+              <button class="copy-btn" type="button" data-copy="code-api-rl" data-i18n="copy">Copy</button>
+            </div>
+            <pre><code id="code-api-rl"># 1. Create training session
+SID=$(curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"deepseek-r1-1.5b","quant":"q4","rank":16,"loraPlus":4.0,"optim8bit":true}' | jq -r '.sessionId')
+
+# 2. Sample rollouts with exact samplingLogprobs &amp; entropies
+curl -sf -X POST "http://127.0.0.1:8420/v1/train/sessions/${SID}/sample" \
+  -H "Content-Type: application/json" \
+  -d '{"prompts":[{"prompt":"What is 6 * 7?"}],"n":4,"maxNewTokens":32,"temperature":1.0}' | jq
+
+# 3. Score frozen base reference policy pi_ref (0 extra VRAM)
+curl -sf -X POST "http://127.0.0.1:8420/v1/train/sessions/${SID}/forward" \
+  -H "Content-Type: application/json" \
+  -d '{"examples":[{"prompt":"What is 6 * 7?","completion":" 42."}],"weights":"base"}' | jq
+
+# 4. Inject external analytical RL token coefficients &amp; step optimizer (idempotent seq)
+curl -sf -X POST "http://127.0.0.1:8420/v1/train/sessions/${SID}/forward_backward" \
+  -H "Content-Type: application/json" \
+  -d '{"examples":[{"inputIds":[1,5,12,18],"targets":[-100,-100,18,2]}],"loss":{"type":"linear","coeffs":[[0,0,-0.25,-0.25]]},"zeroGrad":true,"seq":1}' | jq
+curl -sf -X POST "http://127.0.0.1:8420/v1/train/sessions/${SID}/optim_step" \
+  -H "Content-Type: application/json" -d '{"lr":3e-4,"seq":2}' | jq
+
+# 5. Export standard HF PEFT adapter &amp; release GPU memory
+curl -sf -X POST "http://127.0.0.1:8420/v1/train/sessions/${SID}/export" \
+  -H "Content-Type: application/json" -d '{"outDir":"./peft_rl"}' | jq
+curl -sf -X DELETE "http://127.0.0.1:8420/v1/train/sessions/${SID}" | jq</code></pre>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap foot-row">
+        <div><strong>tensa</strong> · Unified API &amp; CLI Reference · MITNC-1.0 · © 2025–2026 Tyr Chen</div>
+        <div class="foot-links">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="inference.html" data-i18n="nav_inference">Inference</a>
+          <a href="training.html" data-i18n="nav_training">Training</a>
+          <a href="api.html" data-i18n="nav_api">API &amp; CLI</a>
+          <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub</a>
+        </div>
+      </div>
+    </footer>
+
+    <script src="assets/site.js"></script>
+    <script>
+      window.initTensaSite({
+        nav_overview: "平台总览",
+        nav_inference: "多模态推理",
+        nav_training: "原生训练",
+        nav_api: "API 与 CLI",
+        nav_rel: "版本发布",
+        a_kicker: "默认监听 · http://127.0.0.1:8420 · 全部 CLI 命令经 clap 自动校验",
+        a_title: '统一 <span class="hero-accent">API 与 CLI</span> 速查手册',
+        a_lead: "左右对照查看推理与训练的全部 CLI 命令及 HTTP/SSE/WebSocket 端点规范。本页所有 <code>tensa</code> 命令示例均由 <code>cargo test -p tensa-cli</code> 自动校验防漂移。",
+        a_cta1: "CLI 命令对照",
+        a_cta2: "推理 HTTP/WS API",
+        a_cta3: "7 原语训练 API",
+        copy: "复制",
+        cli_title: "推理 CLI 与训练 CLI 对照",
+        cli_inf_lbl: "多模态推理与生命周期命令",
+        cli_trn_lbl: "零 PyTorch 原生训练命令",
+        iapi_title: "开箱即用的推理与运行时端点",
+        th_cat: "分类",
+        th_ep: "端点路径",
+        th_notes: "说明",
+        ia_1: "支持 SSE 流式、<code>llguidance</code> GPU JSON Schema、零样本 TTS 与双轨 ASR",
+        ia_2: "完整兼容扩展思考（<code>thinking</code>、<code>redacted_thinking</code>、<code>signature_delta</code>）",
+        ia_3: "OpenAI Realtime GA 全双工实时语音 + Strands 系统-1 图文结构化路由",
+        ia_4: "异步 SSE 进度推送、取消任务与零拷贝文件流产物下载",
+        ia_5: "6.51 ms CoW 状态分叉、291.7 ms 1M 上下文冷重载与显存显式回收",
+        tapi_title: "7 原语可组合 Trainer HTTP/SSE API",
+        tapi_desc: "外部 Python / Rust / TypeScript 编排器无需修改 GPU 内核，即可驱动多轮工具调用 RL、在线蒸馏与任意自定义损失。",
+        th_payload: "核心请求参数（camelCase，强制 <code>deny_unknown_fields</code>）",
+        th_resp: "响应与语义保证",
+        ta_1: "原子抢占 Semaphore 槽位，启动专属 GPU Worker Actor，返回 <code>sessionId</code> 与显存拆分",
+        ta_2: "查看实时步数与快照列表，或销毁会话并立即释放 GPU 显存",
+        ta_3: "实时广播 <code>forward_backward</code>、<code>optim_step</code>、<code>sample</code>、<code>snapshot</code>、<code>export</code>、<code>session_closed</code>",
+        ta_4: "Packed Apple CCE 批量打分；评估命名快照异常安全切回，不污染实时权重与梯度",
+        ta_5: "Packed Varlen 前反向传播；同 <code>seq</code> 幂等重放缓存结果，乱序 <code>seq</code> 返回 <code>409 Conflict</code>",
+        ta_6: "FP32 / 8-bit AdamW + LoRA+ + 全局 L2 梯度裁剪；返回 <code>step</code>、<code>gradNorm</code>、<code>gradScale</code>",
+        ta_7: "单进程零拷贝 KV-Cache 采样，返回精确 <code>completionIds</code>、<code>samplingLogprobs</code> 与 Shannon 熵",
+        ta_8: "主机内存轻量快照（0 额外显存）与权重瞬时回滚",
+        ta_9: "原子 BLAKE3 全状态断点持久化与标准 HuggingFace PEFT 导出",
+        ta_curl_lbl: "通过 curl 驱动外部 RL 闭环示例"
+      });
+    </script>
+  </body>
+</html>
