@@ -30,8 +30,8 @@ use crate::{
         DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
         DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
         IndexerParams, LoraParams, MoeParams, PleGateParams, PleHashParams, QsaKvQ8Params,
-        QsaParams, QsaRemapParams, RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
-        TreeDeltaPenaltyParams,
+        QsaParams, QsaRemapParams, QsaSplitKvParams, RequantParams, SampleParams, SpecTreeMetaW8,
+        SpecTreeSampleW8, TreeDeltaPenaltyParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -75,6 +75,11 @@ struct P4AdvancedKernels<B: Backend> {
     moe_down_combine_3b: Option<B::Kernel>,
     lora_project_a_bf16: Option<B::Kernel>,
     lora_add_b_bf16: Option<B::Kernel>,
+    qsa_dense_splitkv_s1: Option<B::Kernel>,
+    qsa_indexed_splitkv_s1: Option<B::Kernel>,
+    qsa_splitkv_reduce: Option<B::Kernel>,
+    qsa_splitkv_buf: Option<B::Buffer>,
+    qsa_splitkv_min_len: u32,
 }
 
 impl<B: Backend> P4AdvancedKernels<B> {
@@ -84,6 +89,10 @@ impl<B: Backend> P4AdvancedKernels<B> {
     const QSA_CHUNK_MAX_S: usize = 64;
     const QSA_CHUNK_MAX_CHUNKS: usize = 64;
     const QSA_CHUNK_TOPK: usize = 512;
+    const QSA_SPLITKV_MAX_S: usize = 8;
+    const QSA_SPLITKV_MAX_HQ: usize = 16;
+    const QSA_SPLITKV_MAX_SPLITS: usize = 8;
+    const QSA_SPLITKV_STRIDE: usize = 258; // D=256 + m + l
 
     fn load(dev: &B, lib: &B::Library) -> Result<Self> {
         let gdn_wy_solve = lib.kernel("gdn_wy_solve_blk16_native").ok();
@@ -141,6 +150,26 @@ impl<B: Backend> P4AdvancedKernels<B> {
         let moe_down_combine_3b = lib.kernel("moe_down_combine_qmv_3b").ok();
         let lora_project_a_bf16 = lib.kernel("lora_project_a_bf16_native").ok();
         let lora_add_b_bf16 = lib.kernel("lora_add_b_bf16_native").ok();
+        let qsa_dense_splitkv_s1 = lib.kernel("qsa_dense_sdpa_splitkv_s1_native").ok();
+        let qsa_indexed_splitkv_s1 = lib.kernel("qsa_indexed_sdpa_splitkv_s1_native").ok();
+        let qsa_splitkv_reduce = lib.kernel("qsa_sdpa_splitkv_reduce_gated_native").ok();
+        let qsa_splitkv_buf = if qsa_dense_splitkv_s1.is_some()
+            && qsa_indexed_splitkv_s1.is_some()
+            && qsa_splitkv_reduce.is_some()
+        {
+            let elems = Self::QSA_SPLITKV_MAX_S
+                * Self::QSA_SPLITKV_MAX_HQ
+                * Self::QSA_SPLITKV_MAX_SPLITS
+                * Self::QSA_SPLITKV_STRIDE;
+            Some(dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?)
+        } else {
+            None
+        };
+        // Configurable minimum KV length for 2-Pass Split-KV FlashDecoding (`0` disables).
+        let qsa_splitkv_min_len = std::env::var("TENSA_QSA_SPLITKV_MIN_LEN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(1024);
 
         Ok(Self {
             gdn_wy_solve,
@@ -166,6 +195,11 @@ impl<B: Backend> P4AdvancedKernels<B> {
             moe_down_combine_3b,
             lora_project_a_bf16,
             lora_add_b_bf16,
+            qsa_dense_splitkv_s1,
+            qsa_indexed_splitkv_s1,
+            qsa_splitkv_reduce,
+            qsa_splitkv_buf,
+            qsa_splitkv_min_len,
         })
     }
 }
@@ -4891,6 +4925,22 @@ impl<B: Backend> Qwen4Kernels<B> {
                 (256, 1, 1),
             );
         }
+        if !is_gqa8 {
+            let eff_len = params.offset.saturating_add(params.s);
+            let min_len = self.p4.qsa_splitkv_min_len;
+            if min_len > 0
+                && params.s <= 4
+                && params.hq <= P4AdvancedKernels::<B>::QSA_SPLITKV_MAX_HQ as u32
+                && params.d <= 256
+                && eff_len >= min_len
+                && self.has_qsa_splitkv()
+            {
+                let splits = if eff_len >= 4096 { 8 } else { 4 };
+                return self.qsa_dense_sdpa_splitkv_explicit(
+                    batch, q_buf, k_cache, v_cache, proj_all, gated_out, params, splits,
+                );
+            }
+        }
         if is_gqa8 {
             batch.set_kernel(&self.qsa_dense_sdpa_prefill_gqa8)?;
         } else {
@@ -4908,6 +4958,108 @@ impl<B: Backend> Qwen4Kernels<B> {
             params.hq as usize
         };
         batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
+    }
+
+    /// Returns `true` when V5-P5 2-Pass Split-KV FlashDecoding QSA decode kernels are available.
+    #[must_use]
+    pub const fn has_qsa_splitkv(&self) -> bool {
+        self.p4.qsa_dense_splitkv_s1.is_some()
+            && self.p4.qsa_indexed_splitkv_s1.is_some()
+            && self.p4.qsa_splitkv_reduce.is_some()
+            && self.p4.qsa_splitkv_buf.is_some()
+    }
+
+    /// Directly invokes single-pass dense QSA decode (`qsa_dense_sdpa_gated_native`) for A/B
+    /// parity and microbenchmark comparison against 2-Pass Split-KV FlashDecoding.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_dense_sdpa_decode_baseline(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.qsa_dense_sdpa_gated)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, gated_out)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, params.hq as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Explicitly invokes V5-P5 2-Pass Split-KV FlashDecoding dense QSA decode with `num_splits`
+    /// (`2..=8`, `clade:DES-478` V5-P5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if Split-KV kernels are unavailable or shape exceeds
+    /// the pre-allocated partial buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_dense_sdpa_splitkv_explicit(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: QsaParams,
+        num_splits: u32,
+    ) -> Result<()> {
+        let (Some(k_s1), Some(k_red), Some(buf)) = (
+            &self.p4.qsa_dense_splitkv_s1,
+            &self.p4.qsa_splitkv_reduce,
+            &self.p4.qsa_splitkv_buf,
+        ) else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_dense_sdpa_splitkv",
+                reason: "Split-KV QSA kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let nsp = num_splits.clamp(2, P4AdvancedKernels::<B>::QSA_SPLITKV_MAX_SPLITS as u32);
+        if (params.s as usize) > P4AdvancedKernels::<B>::QSA_SPLITKV_MAX_S
+            || (params.hq as usize) > P4AdvancedKernels::<B>::QSA_SPLITKV_MAX_HQ
+            || params.d > 256
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_dense_sdpa_splitkv",
+                reason: format!(
+                    "shape s={} hq={} d={} exceeds Split-KV scratch bounds",
+                    params.s, params.hq, params.d
+                ),
+            });
+        }
+        let sp = QsaSplitKvParams {
+            base: params,
+            sel_k: 0,
+            num_splits: nsp,
+            split_stride: P4AdvancedKernels::<B>::QSA_SPLITKV_STRIDE as u32,
+        };
+        batch.set_kernel(k_s1)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, buf.view())?;
+        batch.set_bytes(4, &sp)?;
+        batch.dispatch_threadgroups(
+            (nsp as usize, params.hq as usize, params.s as usize),
+            (256, 1, 1),
+        )?;
+        batch.barrier()?;
+        batch.set_kernel(k_red)?;
+        batch.set_buffer(0, buf.view())?;
+        batch.set_buffer(1, proj_all)?;
+        batch.set_buffer(2, gated_out)?;
+        batch.set_bytes(3, &sp)?;
+        batch.dispatch_threadgroups((1, params.hq as usize, params.s as usize), (256, 1, 1))
     }
 
     /// Directly invokes baseline (non-NAX) dense QSA prefill for A/B parity tests.
@@ -6737,6 +6889,30 @@ impl<B: Backend> Qwen4Kernels<B> {
         let use_gqa8 = qsa_params.s >= 8
             && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
             && qsa_params.d == 256;
+        if !use_gqa8 {
+            let min_len = self.p4.qsa_splitkv_min_len;
+            if min_len > 0
+                && qsa_params.s <= 4
+                && qsa_params.hq <= P4AdvancedKernels::<B>::QSA_SPLITKV_MAX_HQ as u32
+                && qsa_params.d <= 256
+                && sel_k >= min_len
+                && self.has_qsa_splitkv()
+            {
+                let splits = if sel_k >= 2048 { 8 } else { 4 };
+                return self.qsa_indexed_sdpa_splitkv_explicit(
+                    batch,
+                    q_buf,
+                    k_cache,
+                    v_cache,
+                    proj_all,
+                    tok_indices,
+                    gated_out,
+                    qsa_params,
+                    sel_k,
+                    splits,
+                );
+            }
+        }
         if self.p4.use_qsa_nax
             && use_gqa8
             && sel_k >= 64
@@ -6767,6 +6943,124 @@ impl<B: Backend> Qwen4Kernels<B> {
             qsa_params.hq as usize
         };
         batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
+    }
+
+    /// Directly invokes single-pass sparse indexed QSA decode (`qsa_indexed_sdpa_gated_native`)
+    /// for A/B parity and microbenchmark comparison against 2-Pass Split-KV FlashDecoding.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexed_sdpa_decode_baseline(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        tok_indices: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        sel_k: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaSparseParams {
+            base: QsaParams,
+            sel_k: u32,
+        }
+        batch.set_kernel(&self.qsa_indexed_sdpa_gated)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, tok_indices)?;
+        batch.set_buffer(5, gated_out)?;
+        batch.set_bytes(
+            6,
+            &QsaSparseParams {
+                base: qsa_params,
+                sel_k,
+            },
+        )?;
+        batch.dispatch_threadgroups(
+            (1, qsa_params.hq as usize, qsa_params.s as usize),
+            (256, 1, 1),
+        )
+    }
+
+    /// Explicitly invokes V5-P5 2-Pass Split-KV FlashDecoding sparse indexed QSA decode with
+    /// `num_splits` (`2..=8`, `clade:DES-478` V5-P5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if Split-KV kernels are unavailable or shape exceeds
+    /// the pre-allocated partial buffer.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexed_sdpa_splitkv_explicit(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        tok_indices: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        sel_k: u32,
+        num_splits: u32,
+    ) -> Result<()> {
+        let (Some(k_s1), Some(k_red), Some(buf)) = (
+            &self.p4.qsa_indexed_splitkv_s1,
+            &self.p4.qsa_splitkv_reduce,
+            &self.p4.qsa_splitkv_buf,
+        ) else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexed_sdpa_splitkv",
+                reason: "Split-KV QSA kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let nsp = num_splits.clamp(2, P4AdvancedKernels::<B>::QSA_SPLITKV_MAX_SPLITS as u32);
+        if (qsa_params.s as usize) > P4AdvancedKernels::<B>::QSA_SPLITKV_MAX_S
+            || (qsa_params.hq as usize) > P4AdvancedKernels::<B>::QSA_SPLITKV_MAX_HQ
+            || qsa_params.d > 256
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexed_sdpa_splitkv",
+                reason: format!(
+                    "shape s={} hq={} d={} exceeds Split-KV scratch bounds",
+                    qsa_params.s, qsa_params.hq, qsa_params.d
+                ),
+            });
+        }
+        let sp = QsaSplitKvParams {
+            base: qsa_params,
+            sel_k,
+            num_splits: nsp,
+            split_stride: P4AdvancedKernels::<B>::QSA_SPLITKV_STRIDE as u32,
+        };
+        batch.set_kernel(k_s1)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, tok_indices)?;
+        batch.set_buffer(4, buf.view())?;
+        batch.set_bytes(5, &sp)?;
+        batch.dispatch_threadgroups(
+            (nsp as usize, qsa_params.hq as usize, qsa_params.s as usize),
+            (256, 1, 1),
+        )?;
+        batch.barrier()?;
+        batch.set_kernel(k_red)?;
+        batch.set_buffer(0, buf.view())?;
+        batch.set_buffer(1, proj_all)?;
+        batch.set_buffer(2, gated_out)?;
+        batch.set_bytes(3, &sp)?;
+        batch.dispatch_threadgroups(
+            (1, qsa_params.hq as usize, qsa_params.s as usize),
+            (256, 1, 1),
+        )
     }
 
     /// Directly invokes baseline (non-NAX) indexed QSA prefill for A/B parity tests.

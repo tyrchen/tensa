@@ -1741,3 +1741,368 @@ Q4_KERNEL qsa_kv_dequantize_q8_native(
         v_bf16[dst_row + i] = bfloat(float(v_i8[src_row + i]) * v_sc);
     }
 }
+
+// ---------------------------------------------------------------------------
+// V5-P5 Long-Context QSA Decode 2-Pass Split-KV FlashDecoding (`clade:DES-478`)
+// ---------------------------------------------------------------------------
+namespace qsa_ops_detail {
+struct QsaSplitKvParams {
+    QsaParams base;
+    uint sel_k;
+    uint num_splits;
+    uint split_stride;
+};
+}  // namespace qsa_ops_detail
+
+Q4_KERNEL qsa_dense_sdpa_splitkv_s1_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q_in,
+    const bfloat* __restrict__ k_cache,
+    const bfloat* __restrict__ v_cache,
+    float* __restrict__ partial_out,
+    const qsa_ops_detail::QsaSplitKvParams sp
+) {
+    using namespace qsa_ops_detail;
+    (void)q4_threads_per_grid;
+    constexpr uint NSG = 8u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const QsaParams& p = sp.base;
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    const uint split_id = tgid.x;
+    const uint hq = tgid.y;
+    const uint s = tgid.z;
+    if (split_id >= sp.num_splits || hq >= p.HQ || s >= p.S) {
+        return;
+    }
+
+    const uint kv_len = p.offset + s + 1u;
+    const uint chunk = (kv_len + sp.num_splits - 1u) / sp.num_splits;
+    const uint t_start = split_id * chunk;
+    const uint t_end = min(kv_len, t_start + chunk);
+    const usize out_base = (usize(s * p.HQ + hq) * usize(sp.num_splits) + usize(split_id))
+                         * usize(sp.split_stride);
+    if (t_start >= t_end) {
+        if (sg_id == 0u && lane == 0u) {
+            partial_out[out_base + usize(p.D)] = neg_inf();
+            partial_out[out_base + usize(p.D) + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    const uint group = p.HQ / p.HK;
+    const uint hk = hq / group;
+    const uint elems = p.D >> 5;
+    const uint d_off = lane * elems;
+    const float q_scale2 = p.scale * LOG2E;
+
+    const bfloat* q_ptr = q_in + (usize(s) * usize(p.HQ) + usize(hq)) * usize(p.D);
+    float qv[8];
+    float o_acc[8];
+    if (p.D == 256u) {
+        const F4 q0 = load_bf16x4(q_ptr + d_off);
+        const F4 q1 = load_bf16x4(q_ptr + d_off + 4u);
+        qv[0] = q0.x * q_scale2; qv[1] = q0.y * q_scale2;
+        qv[2] = q0.z * q_scale2; qv[3] = q0.w * q_scale2;
+        qv[4] = q1.x * q_scale2; qv[5] = q1.y * q_scale2;
+        qv[6] = q1.z * q_scale2; qv[7] = q1.w * q_scale2;
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) o_acc[i] = 0.0f;
+    } else {
+        for (uint i = 0u; i < elems; ++i) {
+            qv[i] = float(q_ptr[d_off + i]) * q_scale2;
+            o_acc[i] = 0.0f;
+        }
+    }
+
+    const usize kv_head_base = usize(hk) * usize(p.max_ctx) * usize(p.D);
+    float m_max = neg_inf();
+    float l_sum = 0.0f;
+
+    for (uint t = t_start + sg_id; t < t_end; t += NSG) {
+        const bfloat* kp = k_cache + kv_head_base + usize(t) * usize(p.D);
+        const bfloat* vp = v_cache + kv_head_base + usize(t) * usize(p.D);
+        float dot = 0.0f;
+        if (p.D == 256u) {
+            const F4 ka = load_bf16x4(kp + d_off);
+            const F4 kb = load_bf16x4(kp + d_off + 4u);
+            dot = fmaf(qv[0], ka.x, fmaf(qv[1], ka.y, fmaf(qv[2], ka.z, fmaf(qv[3], ka.w,
+                  fmaf(qv[4], kb.x, fmaf(qv[5], kb.y, fmaf(qv[6], kb.z, qv[7] * kb.w)))))));
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                dot = fmaf(qv[i], float(kp[d_off + i]), dot);
+            }
+        }
+        const float score = simd_sum(dot);
+        const float new_m = fmaxf(m_max, score);
+        const float alpha = (l_sum > 0.0f) ? exp2f(m_max - new_m) : 0.0f;
+        const float w = exp2f(score - new_m);
+        l_sum = fmaf(l_sum, alpha, w);
+        m_max = new_m;
+
+        if (p.D == 256u) {
+            const F4 va = load_bf16x4(vp + d_off);
+            const F4 vb = load_bf16x4(vp + d_off + 4u);
+            o_acc[0] = fmaf(o_acc[0], alpha, w * va.x);
+            o_acc[1] = fmaf(o_acc[1], alpha, w * va.y);
+            o_acc[2] = fmaf(o_acc[2], alpha, w * va.z);
+            o_acc[3] = fmaf(o_acc[3], alpha, w * va.w);
+            o_acc[4] = fmaf(o_acc[4], alpha, w * vb.x);
+            o_acc[5] = fmaf(o_acc[5], alpha, w * vb.y);
+            o_acc[6] = fmaf(o_acc[6], alpha, w * vb.z);
+            o_acc[7] = fmaf(o_acc[7], alpha, w * vb.w);
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                o_acc[i] = fmaf(o_acc[i], alpha, w * float(vp[d_off + i]));
+            }
+        }
+    }
+
+    __shared__ float tg_m[NSG];
+    __shared__ float tg_l[NSG];
+    __shared__ float tg_o[NSG][256];
+    if (lane == 0u) {
+        tg_m[sg_id] = m_max;
+        tg_l[sg_id] = l_sum;
+    }
+    for (uint i = 0u; i < elems; ++i) {
+        tg_o[sg_id][d_off + i] = o_acc[i];
+    }
+    threadgroup_barrier_all();
+
+    if (sg_id == 0u) {
+        float g_max = neg_inf();
+#pragma unroll
+        for (uint k = 0u; k < NSG; ++k) {
+            if (tg_l[k] > 0.0f) g_max = fmaxf(g_max, tg_m[k]);
+        }
+        float g_l = 0.0f;
+        float scales[NSG];
+#pragma unroll
+        for (uint k = 0u; k < NSG; ++k) {
+            const float sc = (tg_l[k] > 0.0f) ? exp2f(tg_m[k] - g_max) : 0.0f;
+            scales[k] = sc;
+            g_l = fmaf(tg_l[k], sc, g_l);
+        }
+        for (uint i = 0u; i < elems; ++i) {
+            const uint d = d_off + i;
+            float acc = 0.0f;
+#pragma unroll
+            for (uint k = 0u; k < NSG; ++k) acc = fmaf(tg_o[k][d], scales[k], acc);
+            partial_out[out_base + usize(d)] = acc;
+        }
+        if (lane == 0u) {
+            partial_out[out_base + usize(p.D)] = g_max;
+            partial_out[out_base + usize(p.D) + 1u] = g_l;
+        }
+    }
+}
+
+Q4_KERNEL qsa_indexed_sdpa_splitkv_s1_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ q_in,
+    const bfloat* __restrict__ k_cache,
+    const bfloat* __restrict__ v_cache,
+    const int* __restrict__ tok_indices,
+    float* __restrict__ partial_out,
+    const qsa_ops_detail::QsaSplitKvParams sp
+) {
+    using namespace qsa_ops_detail;
+    (void)q4_threads_per_grid;
+    constexpr uint NSG = 8u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    const QsaParams& p = sp.base;
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_id = simdgroup_index_in_threadgroup();
+    const uint split_id = tgid.x;
+    const uint hq = tgid.y;
+    const uint s = tgid.z;
+    if (split_id >= sp.num_splits || hq >= p.HQ || s >= p.S) {
+        return;
+    }
+
+    const uint chunk = (sp.sel_k + sp.num_splits - 1u) / sp.num_splits;
+    const uint j_start = split_id * chunk;
+    const uint j_end = min(sp.sel_k, j_start + chunk);
+    const usize out_base = (usize(s * p.HQ + hq) * usize(sp.num_splits) + usize(split_id))
+                         * usize(sp.split_stride);
+    if (j_start >= j_end) {
+        if (sg_id == 0u && lane == 0u) {
+            partial_out[out_base + usize(p.D)] = neg_inf();
+            partial_out[out_base + usize(p.D) + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    const uint group = p.HQ / p.HK;
+    const uint hk = hq / group;
+    const uint elems = p.D >> 5;
+    const uint d_off = lane * elems;
+    const float q_scale2 = p.scale * LOG2E;
+
+    const bfloat* q_ptr = q_in + (usize(s) * usize(p.HQ) + usize(hq)) * usize(p.D);
+    float qv[8];
+    float o_acc[8];
+    if (p.D == 256u) {
+        const F4 q0 = load_bf16x4(q_ptr + d_off);
+        const F4 q1 = load_bf16x4(q_ptr + d_off + 4u);
+        qv[0] = q0.x * q_scale2; qv[1] = q0.y * q_scale2;
+        qv[2] = q0.z * q_scale2; qv[3] = q0.w * q_scale2;
+        qv[4] = q1.x * q_scale2; qv[5] = q1.y * q_scale2;
+        qv[6] = q1.z * q_scale2; qv[7] = q1.w * q_scale2;
+#pragma unroll
+        for (uint i = 0u; i < 8u; ++i) o_acc[i] = 0.0f;
+    } else {
+        for (uint i = 0u; i < elems; ++i) {
+            qv[i] = float(q_ptr[d_off + i]) * q_scale2;
+            o_acc[i] = 0.0f;
+        }
+    }
+
+    const usize kv_head_base = usize(hk) * usize(p.max_ctx) * usize(p.D);
+    const int* idx_row = tok_indices + usize(s) * usize(sp.sel_k);
+    float m_max = neg_inf();
+    float l_sum = 0.0f;
+
+    for (uint j = j_start + sg_id; j < j_end; j += NSG) {
+        const int t = idx_row[j];
+        if (t < 0) continue;
+        const bfloat* kp = k_cache + kv_head_base + usize(t) * usize(p.D);
+        const bfloat* vp = v_cache + kv_head_base + usize(t) * usize(p.D);
+        float dot = 0.0f;
+        if (p.D == 256u) {
+            const F4 ka = load_bf16x4(kp + d_off);
+            const F4 kb = load_bf16x4(kp + d_off + 4u);
+            dot = fmaf(qv[0], ka.x, fmaf(qv[1], ka.y, fmaf(qv[2], ka.z, fmaf(qv[3], ka.w,
+                  fmaf(qv[4], kb.x, fmaf(qv[5], kb.y, fmaf(qv[6], kb.z, qv[7] * kb.w)))))));
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                dot = fmaf(qv[i], float(kp[d_off + i]), dot);
+            }
+        }
+        const float score = simd_sum(dot);
+        const float new_m = fmaxf(m_max, score);
+        const float alpha = (l_sum > 0.0f) ? exp2f(m_max - new_m) : 0.0f;
+        const float w = exp2f(score - new_m);
+        l_sum = fmaf(l_sum, alpha, w);
+        m_max = new_m;
+
+        if (p.D == 256u) {
+            const F4 va = load_bf16x4(vp + d_off);
+            const F4 vb = load_bf16x4(vp + d_off + 4u);
+            o_acc[0] = fmaf(o_acc[0], alpha, w * va.x);
+            o_acc[1] = fmaf(o_acc[1], alpha, w * va.y);
+            o_acc[2] = fmaf(o_acc[2], alpha, w * va.z);
+            o_acc[3] = fmaf(o_acc[3], alpha, w * va.w);
+            o_acc[4] = fmaf(o_acc[4], alpha, w * vb.x);
+            o_acc[5] = fmaf(o_acc[5], alpha, w * vb.y);
+            o_acc[6] = fmaf(o_acc[6], alpha, w * vb.z);
+            o_acc[7] = fmaf(o_acc[7], alpha, w * vb.w);
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                o_acc[i] = fmaf(o_acc[i], alpha, w * float(vp[d_off + i]));
+            }
+        }
+    }
+
+    __shared__ float tg_m[NSG];
+    __shared__ float tg_l[NSG];
+    __shared__ float tg_o[NSG][256];
+    if (lane == 0u) {
+        tg_m[sg_id] = m_max;
+        tg_l[sg_id] = l_sum;
+    }
+    for (uint i = 0u; i < elems; ++i) {
+        tg_o[sg_id][d_off + i] = o_acc[i];
+    }
+    threadgroup_barrier_all();
+
+    if (sg_id == 0u) {
+        float g_max = neg_inf();
+#pragma unroll
+        for (uint k = 0u; k < NSG; ++k) {
+            if (tg_l[k] > 0.0f) g_max = fmaxf(g_max, tg_m[k]);
+        }
+        float g_l = 0.0f;
+        float scales[NSG];
+#pragma unroll
+        for (uint k = 0u; k < NSG; ++k) {
+            const float sc = (tg_l[k] > 0.0f) ? exp2f(tg_m[k] - g_max) : 0.0f;
+            scales[k] = sc;
+            g_l = fmaf(tg_l[k], sc, g_l);
+        }
+        for (uint i = 0u; i < elems; ++i) {
+            const uint d = d_off + i;
+            float acc = 0.0f;
+#pragma unroll
+            for (uint k = 0u; k < NSG; ++k) acc = fmaf(tg_o[k][d], scales[k], acc);
+            partial_out[out_base + usize(d)] = acc;
+        }
+        if (lane == 0u) {
+            partial_out[out_base + usize(p.D)] = g_max;
+            partial_out[out_base + usize(p.D) + 1u] = g_l;
+        }
+    }
+}
+
+Q4_KERNEL qsa_sdpa_splitkv_reduce_gated_native(
+    Q4_GRID_PARAM,
+    const float* __restrict__ partial_in,
+    const bfloat* __restrict__ proj_all,
+    bfloat* __restrict__ out,
+    const qsa_ops_detail::QsaSplitKvParams sp
+) {
+    using namespace qsa_ops_detail;
+    (void)q4_threads_per_grid;
+    const QsaParams& p = sp.base;
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint tid = thread_index_in_threadgroup();
+    const uint hq = tgid.y;
+    const uint s = tgid.z;
+    if (hq >= p.HQ || s >= p.S) {
+        return;
+    }
+
+    const uint nsp = min(sp.num_splits, 16u);
+    const usize head_base = usize(s * p.HQ + hq) * usize(sp.num_splits) * usize(sp.split_stride);
+
+    float m_arr[16];
+    float l_arr[16];
+    float g_max = neg_inf();
+    for (uint k = 0u; k < nsp; ++k) {
+        const usize p_off = head_base + usize(k) * usize(sp.split_stride);
+        const float mk = partial_in[p_off + usize(p.D)];
+        const float lk = partial_in[p_off + usize(p.D) + 1u];
+        m_arr[k] = mk;
+        l_arr[k] = lk;
+        if (lk > 0.0f) g_max = fmaxf(g_max, mk);
+    }
+
+    float g_l = 0.0f;
+    float scales[16];
+    for (uint k = 0u; k < nsp; ++k) {
+        const float sc = (l_arr[k] > 0.0f) ? exp2f(m_arr[k] - g_max) : 0.0f;
+        scales[k] = sc;
+        g_l = fmaf(l_arr[k], sc, g_l);
+    }
+    const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+    const bfloat* gate_ptr =
+        proj_all + usize(s) * usize(p.in_stride) + usize(hq) * usize(2u * p.D) + p.D;
+    bfloat* out_ptr = out + usize(s) * usize(p.HQ * p.D) + usize(hq) * usize(p.D);
+
+    for (uint d = tid; d < p.D; d += 256u) {
+        float acc = 0.0f;
+        for (uint k = 0u; k < nsp; ++k) {
+            if (l_arr[k] > 0.0f) {
+                const usize p_off = head_base + usize(k) * usize(sp.split_stride);
+                acc = fmaf(partial_in[p_off + usize(d)], scales[k], acc);
+            }
+        }
+        const float gv = float(gate_ptr[d]);
+        const float sig = 1.0f / (1.0f + expf(-gv));
+        out_ptr[d] = bfloat((acc * inv_l) * sig);
+    }
+}

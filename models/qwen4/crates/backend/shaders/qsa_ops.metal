@@ -2923,3 +2923,382 @@ kernel void qsa_indexed_sdpa_prefill_nax(
 }
 
 #endif // __METAL_VERSION__ >= 400
+
+// ---------------------------------------------------------------------------
+// 11. V5-P5 Long-Context QSA Decode 2-Pass Split-KV FlashDecoding (M1-M5+ portable,
+//     `clade:DES-478` V5-P5).
+//     Splits KV time across `num_splits` threadgroups per `(hq, s)` so `S = 1..4` decode
+//     launches `num_splits * HQ * S` TGs (e.g. `8 * 16 = 128` TGs at `S = 1`), saturating
+//     M5 Pro/Max and A100/H100 cores on long dense contexts and sparse `sel_k = 2048` decode.
+// ---------------------------------------------------------------------------
+
+struct QsaSplitKvParams {
+    QsaParams base;
+    uint sel_k;
+    uint num_splits;
+    uint split_stride; // D + 2 (partial o[0..D], m at D, l at D + 1)
+};
+
+kernel void qsa_dense_sdpa_splitkv_s1_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_cache [[buffer(1)]],
+    const device bfloat* v_cache [[buffer(2)]],
+    device float* partial_out [[buffer(3)]],
+    constant QsaSplitKvParams& sp [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constexpr uint NSG = 8u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constant QsaParams& p = sp.base;
+    uint split_id = tgid.x;
+    uint hq = tgid.y;
+    uint s = tgid.z;
+    if (split_id >= sp.num_splits || hq >= p.HQ || s >= p.S) {
+        return;
+    }
+
+    uint kv_len = p.offset + s + 1u;
+    uint chunk = (kv_len + sp.num_splits - 1u) / sp.num_splits;
+    uint t_start = split_id * chunk;
+    uint t_end = min(kv_len, t_start + chunk);
+
+    size_t out_base = (size_t(s * p.HQ + hq) * size_t(sp.num_splits) + size_t(split_id))
+                    * size_t(sp.split_stride);
+    if (t_start >= t_end) {
+        if (sg_id == 0u && lane == 0u) {
+            partial_out[out_base + size_t(p.D)] = -INFINITY;
+            partial_out[out_base + size_t(p.D) + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    uint group = p.HQ / p.HK;
+    uint hk = hq / group;
+    uint elems = p.D >> 5;
+    uint d_off = lane * elems;
+    float q_scale2 = p.scale * LOG2E;
+
+    const device bfloat* q_ptr = q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * size_t(p.D);
+    float qv[8];
+    float o_acc[8];
+    if (p.D == 256u) {
+        const device bfloat4* qp = reinterpret_cast<const device bfloat4*>(q_ptr + d_off);
+        bfloat4 q0 = qp[0]; bfloat4 q1 = qp[1];
+        qv[0] = float(q0.x) * q_scale2; qv[1] = float(q0.y) * q_scale2;
+        qv[2] = float(q0.z) * q_scale2; qv[3] = float(q0.w) * q_scale2;
+        qv[4] = float(q1.x) * q_scale2; qv[5] = float(q1.y) * q_scale2;
+        qv[6] = float(q1.z) * q_scale2; qv[7] = float(q1.w) * q_scale2;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) o_acc[i] = 0.0f;
+    } else {
+        for (uint i = 0u; i < elems; ++i) {
+            qv[i] = float(q_ptr[d_off + i]) * q_scale2;
+            o_acc[i] = 0.0f;
+        }
+    }
+
+    size_t kv_head_base = size_t(hk) * size_t(p.max_ctx) * size_t(p.D);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint t = t_start + sg_id; t < t_end; t += NSG) {
+        const device bfloat* kp = k_cache + kv_head_base + size_t(t) * size_t(p.D);
+        const device bfloat* vp = v_cache + kv_head_base + size_t(t) * size_t(p.D);
+
+        float dot = 0.0f;
+        if (p.D == 256u) {
+            const device bfloat4* k4 = reinterpret_cast<const device bfloat4*>(kp + d_off);
+            bfloat4 ka = k4[0]; bfloat4 kb = k4[1];
+            dot = fma(qv[0], float(ka.x), fma(qv[1], float(ka.y), fma(qv[2], float(ka.z),
+                  fma(qv[3], float(ka.w), fma(qv[4], float(kb.x), fma(qv[5], float(kb.y),
+                  fma(qv[6], float(kb.z), qv[7] * float(kb.w))))))));
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                dot = fma(qv[i], float(kp[d_off + i]), dot);
+            }
+        }
+        float score = simd_sum(dot);
+        float new_m = max(m_max, score);
+        float alpha = (l_sum > 0.0f) ? exp2(m_max - new_m) : 0.0f;
+        float w = exp2(score - new_m);
+        l_sum = fma(l_sum, alpha, w);
+        m_max = new_m;
+
+        if (p.D == 256u) {
+            const device bfloat4* v4 = reinterpret_cast<const device bfloat4*>(vp + d_off);
+            bfloat4 va = v4[0]; bfloat4 vb = v4[1];
+            o_acc[0] = fma(o_acc[0], alpha, w * float(va.x));
+            o_acc[1] = fma(o_acc[1], alpha, w * float(va.y));
+            o_acc[2] = fma(o_acc[2], alpha, w * float(va.z));
+            o_acc[3] = fma(o_acc[3], alpha, w * float(va.w));
+            o_acc[4] = fma(o_acc[4], alpha, w * float(vb.x));
+            o_acc[5] = fma(o_acc[5], alpha, w * float(vb.y));
+            o_acc[6] = fma(o_acc[6], alpha, w * float(vb.z));
+            o_acc[7] = fma(o_acc[7], alpha, w * float(vb.w));
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                o_acc[i] = fma(o_acc[i], alpha, w * float(vp[d_off + i]));
+            }
+        }
+    }
+
+    threadgroup float tg_m[NSG];
+    threadgroup float tg_l[NSG];
+    threadgroup float tg_o[NSG][256];
+
+    if (lane == 0u) {
+        tg_m[sg_id] = m_max;
+        tg_l[sg_id] = l_sum;
+    }
+    for (uint i = 0u; i < elems; ++i) {
+        tg_o[sg_id][d_off + i] = o_acc[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float g_max = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            if (tg_l[k] > 0.0f) {
+                g_max = max(g_max, tg_m[k]);
+            }
+        }
+        float g_l = 0.0f;
+        float scales[NSG];
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            float sc = (tg_l[k] > 0.0f) ? exp2(tg_m[k] - g_max) : 0.0f;
+            scales[k] = sc;
+            g_l = fma(tg_l[k], sc, g_l);
+        }
+        for (uint i = 0u; i < elems; ++i) {
+            uint d = d_off + i;
+            float acc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < NSG; ++k) {
+                acc = fma(tg_o[k][d], scales[k], acc);
+            }
+            partial_out[out_base + size_t(d)] = acc;
+        }
+        if (lane == 0u) {
+            partial_out[out_base + size_t(p.D)] = g_max;
+            partial_out[out_base + size_t(p.D) + 1u] = g_l;
+        }
+    }
+}
+
+kernel void qsa_indexed_sdpa_splitkv_s1_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_cache [[buffer(1)]],
+    const device bfloat* v_cache [[buffer(2)]],
+    const device int* tok_indices [[buffer(3)]],
+    device float* partial_out [[buffer(4)]],
+    constant QsaSplitKvParams& sp [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constexpr uint NSG = 8u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constant QsaParams& p = sp.base;
+    uint split_id = tgid.x;
+    uint hq = tgid.y;
+    uint s = tgid.z;
+    if (split_id >= sp.num_splits || hq >= p.HQ || s >= p.S) {
+        return;
+    }
+
+    uint chunk = (sp.sel_k + sp.num_splits - 1u) / sp.num_splits;
+    uint j_start = split_id * chunk;
+    uint j_end = min(sp.sel_k, j_start + chunk);
+
+    size_t out_base = (size_t(s * p.HQ + hq) * size_t(sp.num_splits) + size_t(split_id))
+                    * size_t(sp.split_stride);
+    if (j_start >= j_end) {
+        if (sg_id == 0u && lane == 0u) {
+            partial_out[out_base + size_t(p.D)] = -INFINITY;
+            partial_out[out_base + size_t(p.D) + 1u] = 0.0f;
+        }
+        return;
+    }
+
+    uint group = p.HQ / p.HK;
+    uint hk = hq / group;
+    uint elems = p.D >> 5;
+    uint d_off = lane * elems;
+    float q_scale2 = p.scale * LOG2E;
+
+    const device bfloat* q_ptr = q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * size_t(p.D);
+    float qv[8];
+    float o_acc[8];
+    if (p.D == 256u) {
+        const device bfloat4* qp = reinterpret_cast<const device bfloat4*>(q_ptr + d_off);
+        bfloat4 q0 = qp[0]; bfloat4 q1 = qp[1];
+        qv[0] = float(q0.x) * q_scale2; qv[1] = float(q0.y) * q_scale2;
+        qv[2] = float(q0.z) * q_scale2; qv[3] = float(q0.w) * q_scale2;
+        qv[4] = float(q1.x) * q_scale2; qv[5] = float(q1.y) * q_scale2;
+        qv[6] = float(q1.z) * q_scale2; qv[7] = float(q1.w) * q_scale2;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) o_acc[i] = 0.0f;
+    } else {
+        for (uint i = 0u; i < elems; ++i) {
+            qv[i] = float(q_ptr[d_off + i]) * q_scale2;
+            o_acc[i] = 0.0f;
+        }
+    }
+
+    size_t kv_head_base = size_t(hk) * size_t(p.max_ctx) * size_t(p.D);
+    const device int* idx_row = tok_indices + size_t(s) * size_t(sp.sel_k);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint j = j_start + sg_id; j < j_end; j += NSG) {
+        int t = idx_row[j];
+        if (t < 0) {
+            continue;
+        }
+        const device bfloat* kp = k_cache + kv_head_base + size_t(t) * size_t(p.D);
+        const device bfloat* vp = v_cache + kv_head_base + size_t(t) * size_t(p.D);
+
+        float dot = 0.0f;
+        if (p.D == 256u) {
+            const device bfloat4* k4 = reinterpret_cast<const device bfloat4*>(kp + d_off);
+            bfloat4 ka = k4[0]; bfloat4 kb = k4[1];
+            dot = fma(qv[0], float(ka.x), fma(qv[1], float(ka.y), fma(qv[2], float(ka.z),
+                  fma(qv[3], float(ka.w), fma(qv[4], float(kb.x), fma(qv[5], float(kb.y),
+                  fma(qv[6], float(kb.z), qv[7] * float(kb.w))))))));
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                dot = fma(qv[i], float(kp[d_off + i]), dot);
+            }
+        }
+        float score = simd_sum(dot);
+        float new_m = max(m_max, score);
+        float alpha = (l_sum > 0.0f) ? exp2(m_max - new_m) : 0.0f;
+        float w = exp2(score - new_m);
+        l_sum = fma(l_sum, alpha, w);
+        m_max = new_m;
+
+        if (p.D == 256u) {
+            const device bfloat4* v4 = reinterpret_cast<const device bfloat4*>(vp + d_off);
+            bfloat4 va = v4[0]; bfloat4 vb = v4[1];
+            o_acc[0] = fma(o_acc[0], alpha, w * float(va.x));
+            o_acc[1] = fma(o_acc[1], alpha, w * float(va.y));
+            o_acc[2] = fma(o_acc[2], alpha, w * float(va.z));
+            o_acc[3] = fma(o_acc[3], alpha, w * float(va.w));
+            o_acc[4] = fma(o_acc[4], alpha, w * float(vb.x));
+            o_acc[5] = fma(o_acc[5], alpha, w * float(vb.y));
+            o_acc[6] = fma(o_acc[6], alpha, w * float(vb.z));
+            o_acc[7] = fma(o_acc[7], alpha, w * float(vb.w));
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                o_acc[i] = fma(o_acc[i], alpha, w * float(vp[d_off + i]));
+            }
+        }
+    }
+
+    threadgroup float tg_m[NSG];
+    threadgroup float tg_l[NSG];
+    threadgroup float tg_o[NSG][256];
+
+    if (lane == 0u) {
+        tg_m[sg_id] = m_max;
+        tg_l[sg_id] = l_sum;
+    }
+    for (uint i = 0u; i < elems; ++i) {
+        tg_o[sg_id][d_off + i] = o_acc[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float g_max = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            if (tg_l[k] > 0.0f) {
+                g_max = max(g_max, tg_m[k]);
+            }
+        }
+        float g_l = 0.0f;
+        float scales[NSG];
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            float sc = (tg_l[k] > 0.0f) ? exp2(tg_m[k] - g_max) : 0.0f;
+            scales[k] = sc;
+            g_l = fma(tg_l[k], sc, g_l);
+        }
+        for (uint i = 0u; i < elems; ++i) {
+            uint d = d_off + i;
+            float acc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < NSG; ++k) {
+                acc = fma(tg_o[k][d], scales[k], acc);
+            }
+            partial_out[out_base + size_t(d)] = acc;
+        }
+        if (lane == 0u) {
+            partial_out[out_base + size_t(p.D)] = g_max;
+            partial_out[out_base + size_t(p.D) + 1u] = g_l;
+        }
+    }
+}
+
+kernel void qsa_sdpa_splitkv_reduce_gated_native(
+    const device float* partial_in [[buffer(0)]],
+    const device bfloat* proj_all [[buffer(1)]],
+    device bfloat* out [[buffer(2)]],
+    constant QsaSplitKvParams& sp [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constant QsaParams& p = sp.base;
+    uint hq = tgid.y;
+    uint s = tgid.z;
+    if (hq >= p.HQ || s >= p.S) {
+        return;
+    }
+
+    uint nsp = min(sp.num_splits, 16u);
+    size_t head_base = size_t(s * p.HQ + hq) * size_t(sp.num_splits) * size_t(sp.split_stride);
+
+    float m_arr[16];
+    float l_arr[16];
+    float g_max = -INFINITY;
+    for (uint k = 0u; k < nsp; ++k) {
+        size_t p_off = head_base + size_t(k) * size_t(sp.split_stride);
+        float mk = partial_in[p_off + size_t(p.D)];
+        float lk = partial_in[p_off + size_t(p.D) + 1u];
+        m_arr[k] = mk;
+        l_arr[k] = lk;
+        if (lk > 0.0f) {
+            g_max = max(g_max, mk);
+        }
+    }
+
+    float g_l = 0.0f;
+    float scales[16];
+    for (uint k = 0u; k < nsp; ++k) {
+        float sc = (l_arr[k] > 0.0f) ? exp2(m_arr[k] - g_max) : 0.0f;
+        scales[k] = sc;
+        g_l = fma(l_arr[k], sc, g_l);
+    }
+    float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+    const device bfloat* gate_ptr =
+        proj_all + size_t(s) * size_t(p.in_stride) + size_t(hq) * size_t(2u * p.D) + p.D;
+    device bfloat* out_ptr = out + size_t(s) * size_t(p.HQ * p.D) + size_t(hq) * size_t(p.D);
+
+    for (uint d = tid; d < p.D; d += 256u) {
+        float acc = 0.0f;
+        for (uint k = 0u; k < nsp; ++k) {
+            if (l_arr[k] > 0.0f) {
+                size_t p_off = head_base + size_t(k) * size_t(sp.split_stride);
+                acc = fma(partial_in[p_off + size_t(d)], scales[k], acc);
+            }
+        }
+        float gv = float(gate_ptr[d]);
+        float sig = 1.0f / (1.0f + exp(-gv));
+        out_ptr[d] = bfloat((acc * inv_l) * sig);
+    }
+}

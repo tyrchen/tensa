@@ -24,7 +24,8 @@ pub use params::{
     GdnVarlenPrefillSlotDesc, GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams, HcNormParams,
     IndexerParams, LoraParams, MTP_SPARSE_DIST_M, MoeParams, PleGateParams, PleHashParams,
     PleSlotDesc, QsaDenseIdxParams, QsaKvQ8Params, QsaParams, QsaRemapParams, QsaSlotDesc,
-    RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams,
+    QsaSplitKvParams, RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
+    TreeDeltaPenaltyParams,
 };
 pub use quant_ext::Qwen4QuantExt;
 pub use qwen4_backend::{LaunchTuning, Qwen4Backend, SimdgroupRows};

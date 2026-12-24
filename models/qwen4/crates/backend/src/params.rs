@@ -800,3 +800,21 @@ pub struct LoraParams {
 }
 
 const _: () = assert!(std::mem::size_of::<LoraParams>() == 32);
+
+/// Uniform parameters for V5-P5 2-Pass Split-KV FlashDecoding QSA decode kernels
+/// (`qsa_dense_sdpa_splitkv_s1_native`, `qsa_indexed_sdpa_splitkv_s1_native`,
+/// `qsa_sdpa_splitkv_reduce_gated_native`, `clade:DES-478` V5-P5).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QsaSplitKvParams {
+    /// Core QSA attention parameters (`52` bytes).
+    pub base: QsaParams,
+    /// Selected token count `sel_k` for sparse indexed split-KV (`0` for dense).
+    pub sel_k: u32,
+    /// Number of KV-time splits dispatched along `grid.x` (`2..=8`).
+    pub num_splits: u32,
+    /// Stride in `f32` elements per `(s, hq, split)` partial record (`D + 2`, e.g. `258`).
+    pub split_stride: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<QsaSplitKvParams>() == 64);

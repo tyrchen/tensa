@@ -338,6 +338,9 @@ mod cuda_impl {
                 "moe_down_combine_qmv_3b",
                 "lora_project_a_bf16_native",
                 "lora_add_b_bf16_native",
+                "qsa_dense_sdpa_splitkv_s1_native",
+                "qsa_indexed_sdpa_splitkv_s1_native",
+                "qsa_sdpa_splitkv_reduce_gated_native",
             ] {
                 assert!(
                     unit.contains(kernel_name),
