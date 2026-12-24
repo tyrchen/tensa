@@ -1,0 +1,547 @@
+//! Unified single-source-of-truth dense Causal LM decoder layer forward encoder shared across
+//! LoRA training (`lora.rs`), KV-cached inference (`infer.rs`), GRPO rollouts (`sampler.rs`),
+//! truncated-depth Model Router (`recipes/router.rs`), and Context Cartridge
+//! (`recipes/cartridge.rs`).
+//!
+//! Supporting a new dense architecture feature (GeGLU, QK-norm, 4-norm Gemma 2/3, attention
+//! scaling, etc.) only requires updating this single module.
+#![forbid(unsafe_code)]
+
+use tensa_core::{Backend, CommandList, DeviceBuffer};
+use tensa_ops::SdpaFwdParams;
+
+use crate::{
+    error::Result,
+    lora::{PackedSeq, RopeCache},
+    model::{CausalDecoderLayer, CausalLmModel},
+};
+
+/// One borrowed BF16 LoRA projection pair `(A [r, in], B [out, r])`.
+pub(crate) struct LoraProjRef<'a, B: Backend> {
+    pub a_bf16: &'a B::Buffer,
+    pub b_bf16: &'a B::Buffer,
+    pub rank: usize,
+    pub in_dim: usize,
+    pub out_dim: usize,
+}
+
+/// Optional borrowed LoRA weights + scratch buffers for one decoder layer forward pass.
+pub(crate) struct LayerLoraAdd<'a, B: Backend> {
+    pub q: Option<LoraProjRef<'a, B>>,
+    pub k: Option<LoraProjRef<'a, B>>,
+    pub v: Option<LoraProjRef<'a, B>>,
+    pub o: Option<LoraProjRef<'a, B>>,
+    pub gate: Option<LoraProjRef<'a, B>>,
+    pub up: Option<LoraProjRef<'a, B>>,
+    pub down: Option<LoraProjRef<'a, B>>,
+    pub scale: f32,
+    pub lora_u: &'a B::Buffer,
+    pub lora_delta: &'a B::Buffer,
+}
+
+/// Borrowed GPU scratch buffers for one dense decoder layer forward pass.
+pub(crate) struct DecoderLayerBuffers<'a, B: Backend> {
+    pub x_norm: &'a B::Buffer,
+    pub q_raw: &'a B::Buffer,
+    pub q_normed: &'a B::Buffer,
+    pub q_rot: &'a B::Buffer,
+    pub k_raw: &'a B::Buffer,
+    pub k_normed: &'a B::Buffer,
+    pub k_rot: &'a B::Buffer,
+    pub v: &'a B::Buffer,
+    pub attn_out: &'a B::Buffer,
+    pub lse: &'a B::Buffer,
+    pub o_out: &'a B::Buffer,
+    pub h_mid: &'a B::Buffer,
+    pub mlp_norm: &'a B::Buffer,
+    pub gate: &'a B::Buffer,
+    pub up: &'a B::Buffer,
+    pub mlp_act: &'a B::Buffer,
+    pub down_out: &'a B::Buffer,
+    /// Temporary `[S, D]` scratch for optional Gemma 2/3 `post_feedforward_layernorm` output.
+    pub post_ffn_tmp: &'a B::Buffer,
+}
+
+/// Attention execution mode for one decoder layer forward pass.
+pub(crate) enum LayerAttnMode<'a, B: Backend> {
+    /// Block-diagonal packed causal SDPA over `segs` (training, router, cartridge).
+    Packed { segs: &'a [PackedSeq] },
+    /// Incremental KV-cache causal SDPA (inference engine & GRPO rollouts).
+    KvCache {
+        k_cache: &'a B::Buffer,
+        v_cache: &'a B::Buffer,
+        pos_offset: usize,
+        kv_len: usize,
+    },
+}
+
+/// Encodes `dst[m, out] += scale * (x[m, in] @ A^T @ B^T)` using BF16 GEMM + `add_scaled_bf16`.
+fn encode_lora_proj_add<B: Backend>(
+    model: &CausalLmModel<B>,
+    batch: &mut B::Batch,
+    x: B::View<'_>,
+    proj: &LoraProjRef<'_, B>,
+    dst: B::View<'_>,
+    la: &LayerLoraAdd<'_, B>,
+    m: usize,
+) -> Result<()> {
+    let ops = &model.ops;
+    let is_cuda = model.is_cuda;
+    let dummy = model.dummy_bias.view();
+    ops.bf16_gemm_nt(
+        batch,
+        x,
+        proj.a_bf16.view(),
+        None,
+        B::reborrow(dummy),
+        la.lora_u.view(),
+        m,
+        proj.rank,
+        proj.in_dim,
+        is_cuda,
+    )?;
+    batch.barrier()?;
+    ops.bf16_gemm_nt(
+        batch,
+        la.lora_u.view(),
+        proj.b_bf16.view(),
+        None,
+        dummy,
+        la.lora_delta.view(),
+        m,
+        proj.out_dim,
+        proj.rank,
+        is_cuda,
+    )?;
+    batch.barrier()?;
+    ops.add_scaled_bf16(
+        batch,
+        B::reborrow(dst),
+        la.lora_delta.view(),
+        dst,
+        la.scale,
+        m * proj.out_dim,
+    )?;
+    batch.barrier()?;
+    Ok(())
+}
+
+/// Encodes one complete dense Causal LM decoder layer forward pass (`qwen2`, `qwen3`, `llama`,
+/// `mistral`, `gemma`, `gemma2`, `gemma3`).
+///
+/// When `h_out` is `None` (during activation recomputation in backward), `down_proj` and the final
+/// residual add are automatically elided unless `layer.post_feedforward_layernorm` is present and
+/// requires pre-norm `down_out`.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_possible_truncation
+)]
+pub(crate) fn encode_decoder_layer_forward<B: Backend>(
+    model: &CausalLmModel<B>,
+    layer: &CausalDecoderLayer<B>,
+    rope: &RopeCache<B>,
+    bufs: &DecoderLayerBuffers<'_, B>,
+    lora: Option<&LayerLoraAdd<'_, B>>,
+    attn_mode: LayerAttnMode<'_, B>,
+    batch: &mut B::Batch,
+    h_in: B::View<'_>,
+    h_out: Option<B::View<'_>>,
+    pos_ids: B::View<'_>,
+    s: usize,
+) -> Result<()> {
+    let cfg = &model.config;
+    let ops = &model.ops;
+    let d = cfg.hidden_size;
+    let q_dim = cfg.q_dim();
+    let kv_dim = cfg.kv_dim();
+    let inter = cfg.intermediate_size;
+    let is_cuda = model.is_cuda;
+    let dummy = model.dummy_bias.view();
+
+    // 1. Pre-attention RMSNorm
+    ops.rmsnorm_bf16(
+        batch,
+        B::reborrow(h_in),
+        layer.input_layernorm.view(),
+        bufs.x_norm.view(),
+        s,
+        d,
+        cfg.rms_norm_eps,
+    )?;
+    batch.barrier()?;
+
+    // 2. Q / K / V projections + optional LoRA
+    layer.q_proj.forward(
+        ops,
+        batch,
+        bufs.x_norm.view(),
+        layer.q_bias.as_ref().map(DeviceBuffer::view),
+        B::reborrow(dummy),
+        bufs.q_raw.view(),
+        s,
+        q_dim,
+        d,
+        is_cuda,
+    )?;
+    layer.k_proj.forward(
+        ops,
+        batch,
+        bufs.x_norm.view(),
+        layer.k_bias.as_ref().map(DeviceBuffer::view),
+        B::reborrow(dummy),
+        bufs.k_raw.view(),
+        s,
+        kv_dim,
+        d,
+        is_cuda,
+    )?;
+    layer.v_proj.forward(
+        ops,
+        batch,
+        bufs.x_norm.view(),
+        layer.v_bias.as_ref().map(DeviceBuffer::view),
+        B::reborrow(dummy),
+        bufs.v.view(),
+        s,
+        kv_dim,
+        d,
+        is_cuda,
+    )?;
+    batch.barrier()?;
+
+    if let Some(la) = lora {
+        if let Some(ref p) = la.q {
+            encode_lora_proj_add(
+                model,
+                batch,
+                bufs.x_norm.view(),
+                p,
+                bufs.q_raw.view(),
+                la,
+                s,
+            )?;
+        }
+        if let Some(ref p) = la.k {
+            encode_lora_proj_add(
+                model,
+                batch,
+                bufs.x_norm.view(),
+                p,
+                bufs.k_raw.view(),
+                la,
+                s,
+            )?;
+        }
+        if let Some(ref p) = la.v {
+            encode_lora_proj_add(model, batch, bufs.x_norm.view(), p, bufs.v.view(), la, s)?;
+        }
+    }
+
+    // 3. Optional per-head QK RMSNorm (Qwen3 / Gemma 3)
+    let q_for_rope = if let Some(ref qn) = layer.q_norm {
+        ops.rmsnorm_bf16(
+            batch,
+            bufs.q_raw.view(),
+            qn.view(),
+            bufs.q_normed.view(),
+            s * cfg.num_attention_heads,
+            cfg.head_dim,
+            cfg.rms_norm_eps,
+        )?;
+        bufs.q_normed.view()
+    } else {
+        bufs.q_raw.view()
+    };
+    let k_for_rope = if let Some(ref kn) = layer.k_norm {
+        ops.rmsnorm_bf16(
+            batch,
+            bufs.k_raw.view(),
+            kn.view(),
+            bufs.k_normed.view(),
+            s * cfg.num_key_value_heads,
+            cfg.head_dim,
+            cfg.rms_norm_eps,
+        )?;
+        bufs.k_normed.view()
+    } else {
+        bufs.k_raw.view()
+    };
+    if layer.q_norm.is_some() || layer.k_norm.is_some() {
+        batch.barrier()?;
+    }
+
+    // 4. RoPE forward
+    ops.rope_fwd_bf16(
+        batch,
+        q_for_rope,
+        B::reborrow(pos_ids),
+        rope.cos.view(),
+        rope.sin.view(),
+        bufs.q_rot.view(),
+        s,
+        cfg.num_attention_heads,
+        cfg.head_dim,
+    )?;
+    ops.rope_fwd_bf16(
+        batch,
+        k_for_rope,
+        pos_ids,
+        rope.cos.view(),
+        rope.sin.view(),
+        bufs.k_rot.view(),
+        s,
+        cfg.num_key_value_heads,
+        cfg.head_dim,
+    )?;
+    batch.barrier()?;
+
+    // 5. Causal GQA SDPA (packed block-diagonal or incremental KV-cache)
+    let n_heads = cfg.num_attention_heads;
+    match attn_mode {
+        LayerAttnMode::Packed { segs } => {
+            for seg in segs {
+                let sdpa_p = SdpaFwdParams {
+                    q_len: seg.len as u32,
+                    kv_len: seg.len as u32,
+                    n_heads: n_heads as u32,
+                    kv_heads: cfg.num_key_value_heads as u32,
+                    head_dim: cfg.head_dim as u32,
+                    q_pos_offset: 0,
+                    scale: cfg.attn_scale(),
+                    _pad: 0,
+                };
+                ops.sdpa_fwd_causal_bf16(
+                    batch,
+                    bufs.q_rot
+                        .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
+                    bufs.k_rot
+                        .slice(seg.offset * kv_dim * 2, seg.len * kv_dim * 2)?,
+                    bufs.v
+                        .slice(seg.offset * kv_dim * 2, seg.len * kv_dim * 2)?,
+                    bufs.attn_out
+                        .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
+                    bufs.lse
+                        .slice(seg.offset * n_heads * 4, seg.len * n_heads * 4)?,
+                    &sdpa_p,
+                )?;
+            }
+            batch.barrier()?;
+        }
+        LayerAttnMode::KvCache {
+            k_cache,
+            v_cache,
+            pos_offset,
+            kv_len,
+        } => {
+            ops.copy_rows_bf16(
+                batch,
+                bufs.k_rot.view(),
+                k_cache.view(),
+                s,
+                kv_dim,
+                0,
+                pos_offset,
+            )?;
+            ops.copy_rows_bf16(
+                batch,
+                bufs.v.view(),
+                v_cache.view(),
+                s,
+                kv_dim,
+                0,
+                pos_offset,
+            )?;
+            batch.barrier()?;
+
+            let sdpa_p = SdpaFwdParams {
+                q_len: s as u32,
+                kv_len: kv_len as u32,
+                n_heads: n_heads as u32,
+                kv_heads: cfg.num_key_value_heads as u32,
+                head_dim: cfg.head_dim as u32,
+                q_pos_offset: pos_offset as u32,
+                scale: cfg.attn_scale(),
+                _pad: 0,
+            };
+            ops.sdpa_fwd_causal_bf16(
+                batch,
+                bufs.q_rot.view(),
+                k_cache.view(),
+                v_cache.view(),
+                bufs.attn_out.view(),
+                bufs.lse.view(),
+                &sdpa_p,
+            )?;
+            batch.barrier()?;
+        }
+    }
+
+    // 6. O-proj + optional LoRA + optional post-attention RMSNorm (Gemma 2/3) + residual add
+    layer.o_proj.forward(
+        ops,
+        batch,
+        bufs.attn_out.view(),
+        None,
+        B::reborrow(dummy),
+        bufs.o_out.view(),
+        s,
+        d,
+        q_dim,
+        is_cuda,
+    )?;
+    batch.barrier()?;
+    if let Some(la) = lora
+        && let Some(ref p) = la.o
+    {
+        encode_lora_proj_add(
+            model,
+            batch,
+            bufs.attn_out.view(),
+            p,
+            bufs.o_out.view(),
+            la,
+            s,
+        )?;
+    }
+    let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
+        ops.rmsnorm_bf16(
+            batch,
+            bufs.o_out.view(),
+            post_attn.view(),
+            bufs.mlp_norm.view(),
+            s,
+            d,
+            cfg.rms_norm_eps,
+        )?;
+        batch.barrier()?;
+        bufs.mlp_norm.view()
+    } else {
+        bufs.o_out.view()
+    };
+    ops.add_scaled_bf16(batch, h_in, o_post, bufs.h_mid.view(), 1.0, s * d)?;
+    batch.barrier()?;
+
+    // 7. Pre-MLP RMSNorm
+    ops.rmsnorm_bf16(
+        batch,
+        bufs.h_mid.view(),
+        layer.post_attention_layernorm.view(),
+        bufs.mlp_norm.view(),
+        s,
+        d,
+        cfg.rms_norm_eps,
+    )?;
+    batch.barrier()?;
+
+    // 8. Gate + Up projections + optional LoRA + SwiGLU / GeGLU
+    layer.gate_proj.forward(
+        ops,
+        batch,
+        bufs.mlp_norm.view(),
+        None,
+        B::reborrow(dummy),
+        bufs.gate.view(),
+        s,
+        inter,
+        d,
+        is_cuda,
+    )?;
+    layer.up_proj.forward(
+        ops,
+        batch,
+        bufs.mlp_norm.view(),
+        None,
+        B::reborrow(dummy),
+        bufs.up.view(),
+        s,
+        inter,
+        d,
+        is_cuda,
+    )?;
+    batch.barrier()?;
+    if let Some(la) = lora {
+        if let Some(ref p) = la.gate {
+            encode_lora_proj_add(
+                model,
+                batch,
+                bufs.mlp_norm.view(),
+                p,
+                bufs.gate.view(),
+                la,
+                s,
+            )?;
+        }
+        if let Some(ref p) = la.up {
+            encode_lora_proj_add(model, batch, bufs.mlp_norm.view(), p, bufs.up.view(), la, s)?;
+        }
+    }
+    if cfg.use_geglu() {
+        ops.geglu_bf16(
+            batch,
+            bufs.gate.view(),
+            bufs.up.view(),
+            bufs.mlp_act.view(),
+            s * inter,
+        )?;
+    } else {
+        ops.swiglu_bf16(
+            batch,
+            bufs.gate.view(),
+            bufs.up.view(),
+            bufs.mlp_act.view(),
+            s * inter,
+        )?;
+    }
+    batch.barrier()?;
+
+    // 9. Down projection + optional LoRA + optional post-FFN RMSNorm (Gemma 2/3) + residual add
+    if h_out.is_some() || layer.post_feedforward_layernorm.is_some() {
+        layer.down_proj.forward(
+            ops,
+            batch,
+            bufs.mlp_act.view(),
+            None,
+            dummy,
+            bufs.down_out.view(),
+            s,
+            d,
+            inter,
+            is_cuda,
+        )?;
+        batch.barrier()?;
+        if let Some(la) = lora
+            && let Some(ref p) = la.down
+        {
+            encode_lora_proj_add(
+                model,
+                batch,
+                bufs.mlp_act.view(),
+                p,
+                bufs.down_out.view(),
+                la,
+                s,
+            )?;
+        }
+        if let Some(h_out) = h_out {
+            let down_post = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
+                ops.rmsnorm_bf16(
+                    batch,
+                    bufs.down_out.view(),
+                    post_ffn.view(),
+                    bufs.post_ffn_tmp.view(),
+                    s,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                batch.barrier()?;
+                bufs.post_ffn_tmp.view()
+            } else {
+                bufs.down_out.view()
+            };
+            ops.add_scaled_bf16(batch, bufs.h_mid.view(), down_post, h_out, 1.0, s * d)?;
+            batch.barrier()?;
+        }
+    }
+    Ok(())
+}

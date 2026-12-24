@@ -18,16 +18,16 @@ use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
 use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
-    CCE_IGNORE_INDEX, CceParams, CceScratch, ReadoutLossMode, SdpaBwdParams, SdpaFwdParams,
-    SdpaMaskMode,
+    CCE_IGNORE_INDEX, CceParams, CceScratch, ReadoutLossMode, SdpaBwdParams, SdpaMaskMode,
 };
 
 use crate::{
     checkpoint::write_atomic_dir,
     config::CausalLmConfig,
     data::CausalExample,
+    decoder::{DecoderLayerBuffers, LayerAttnMode, encode_decoder_layer_forward},
     error::{LmTrainError, Result},
-    lora::{RopeCache, SplitMix64},
+    lora::{PackedSeq, RopeCache, SplitMix64},
     model::CausalLmModel,
 };
 
@@ -885,7 +885,7 @@ impl<B: Backend> CartridgeTrainer<B> {
         Ok(())
     }
 
-    #[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn encode_layer_fwd(
         &self,
         batch: &mut B::Batch,
@@ -895,264 +895,41 @@ impl<B: Backend> CartridgeTrainer<B> {
         pos_ids: B::View<'_>,
         s: usize,
     ) -> Result<()> {
-        let cfg = self.model.config();
-        let ops = &self.model.ops;
-        let layer = &self.model.layers[l];
         let ts = &self.scratch;
-        let d = cfg.hidden_size;
-        let q_dim = cfg.q_dim();
-        let kv_dim = cfg.kv_dim();
-        let inter = cfg.intermediate_size;
-        let is_cuda = self.model.is_cuda;
-        let dummy = self.model.dummy_bias.view();
-
-        ops.rmsnorm_bf16(
-            batch,
-            B::reborrow(h_in),
-            layer.input_layernorm.view(),
-            ts.x_norm.view(),
-            s,
-            d,
-            cfg.rms_norm_eps,
-        )?;
-        batch.barrier()?;
-
-        layer.q_proj.forward(
-            ops,
-            batch,
-            ts.x_norm.view(),
-            layer.q_bias.as_ref().map(DeviceBuffer::view),
-            B::reborrow(dummy),
-            ts.q_raw.view(),
-            s,
-            q_dim,
-            d,
-            is_cuda,
-        )?;
-        layer.k_proj.forward(
-            ops,
-            batch,
-            ts.x_norm.view(),
-            layer.k_bias.as_ref().map(DeviceBuffer::view),
-            B::reborrow(dummy),
-            ts.k_raw.view(),
-            s,
-            kv_dim,
-            d,
-            is_cuda,
-        )?;
-        layer.v_proj.forward(
-            ops,
-            batch,
-            ts.x_norm.view(),
-            layer.v_bias.as_ref().map(DeviceBuffer::view),
-            B::reborrow(dummy),
-            ts.v.view(),
-            s,
-            kv_dim,
-            d,
-            is_cuda,
-        )?;
-        batch.barrier()?;
-
-        let q_for_rope = if let Some(ref qn) = layer.q_norm {
-            ops.rmsnorm_bf16(
-                batch,
-                ts.q_raw.view(),
-                qn.view(),
-                ts.q_normed.view(),
-                s * cfg.num_attention_heads,
-                cfg.head_dim,
-                cfg.rms_norm_eps,
-            )?;
-            ts.q_normed.view()
-        } else {
-            ts.q_raw.view()
+        let bufs = DecoderLayerBuffers {
+            x_norm: &ts.x_norm,
+            q_raw: &ts.q_raw,
+            q_normed: &ts.q_normed,
+            q_rot: &ts.q_rot,
+            k_raw: &ts.k_raw,
+            k_normed: &ts.k_normed,
+            k_rot: &ts.k_rot,
+            v: &ts.v,
+            attn_out: &ts.attn_out,
+            lse: &ts.lse,
+            o_out: &ts.o_out,
+            h_mid: &ts.h_mid,
+            mlp_norm: &ts.mlp_norm,
+            gate: &ts.gate,
+            up: &ts.up,
+            mlp_act: &ts.mlp_act,
+            down_out: &ts.down_out,
+            post_ffn_tmp: &ts.d_mlp_norm,
         };
-        let k_for_rope = if let Some(ref kn) = layer.k_norm {
-            ops.rmsnorm_bf16(
-                batch,
-                ts.k_raw.view(),
-                kn.view(),
-                ts.k_normed.view(),
-                s * cfg.num_key_value_heads,
-                cfg.head_dim,
-                cfg.rms_norm_eps,
-            )?;
-            ts.k_normed.view()
-        } else {
-            ts.k_raw.view()
-        };
-        if layer.q_norm.is_some() || layer.k_norm.is_some() {
-            batch.barrier()?;
-        }
-
-        ops.rope_fwd_bf16(
+        let segs = [PackedSeq { offset: 0, len: s }];
+        encode_decoder_layer_forward(
+            &self.model,
+            &self.model.layers[l],
+            &self.rope,
+            &bufs,
+            None,
+            LayerAttnMode::Packed { segs: &segs },
             batch,
-            q_for_rope,
-            B::reborrow(pos_ids),
-            self.rope.cos.view(),
-            self.rope.sin.view(),
-            ts.q_rot.view(),
-            s,
-            cfg.num_attention_heads,
-            cfg.head_dim,
-        )?;
-        ops.rope_fwd_bf16(
-            batch,
-            k_for_rope,
+            h_in,
+            h_out,
             pos_ids,
-            self.rope.cos.view(),
-            self.rope.sin.view(),
-            ts.k_rot.view(),
             s,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-        )?;
-        batch.barrier()?;
-
-        let sdpa_p = SdpaFwdParams {
-            q_len: s as u32,
-            kv_len: s as u32,
-            n_heads: cfg.num_attention_heads as u32,
-            kv_heads: cfg.num_key_value_heads as u32,
-            head_dim: cfg.head_dim as u32,
-            q_pos_offset: 0,
-            scale: cfg.attn_scale(),
-            _pad: 0,
-        };
-        ops.sdpa_fwd_causal_bf16(
-            batch,
-            ts.q_rot.view(),
-            ts.k_rot.view(),
-            ts.v.view(),
-            ts.attn_out.view(),
-            ts.lse.view(),
-            &sdpa_p,
-        )?;
-        batch.barrier()?;
-
-        layer.o_proj.forward(
-            ops,
-            batch,
-            ts.attn_out.view(),
-            None,
-            B::reborrow(dummy),
-            ts.o_out.view(),
-            s,
-            d,
-            q_dim,
-            is_cuda,
-        )?;
-        batch.barrier()?;
-        let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
-            ops.rmsnorm_bf16(
-                batch,
-                ts.o_out.view(),
-                post_attn.view(),
-                ts.mlp_norm.view(),
-                s,
-                d,
-                cfg.rms_norm_eps,
-            )?;
-            batch.barrier()?;
-            ts.mlp_norm.view()
-        } else {
-            ts.o_out.view()
-        };
-        ops.add_scaled_bf16(batch, h_in, o_post, ts.h_mid.view(), 1.0, s * d)?;
-        batch.barrier()?;
-
-        ops.rmsnorm_bf16(
-            batch,
-            ts.h_mid.view(),
-            layer.post_attention_layernorm.view(),
-            ts.mlp_norm.view(),
-            s,
-            d,
-            cfg.rms_norm_eps,
-        )?;
-        batch.barrier()?;
-
-        layer.gate_proj.forward(
-            ops,
-            batch,
-            ts.mlp_norm.view(),
-            None,
-            B::reborrow(dummy),
-            ts.gate.view(),
-            s,
-            inter,
-            d,
-            is_cuda,
-        )?;
-        layer.up_proj.forward(
-            ops,
-            batch,
-            ts.mlp_norm.view(),
-            None,
-            B::reborrow(dummy),
-            ts.up.view(),
-            s,
-            inter,
-            d,
-            is_cuda,
-        )?;
-        batch.barrier()?;
-        if cfg.use_geglu() {
-            ops.geglu_bf16(
-                batch,
-                ts.gate.view(),
-                ts.up.view(),
-                ts.mlp_act.view(),
-                s * inter,
-            )?;
-        } else {
-            ops.swiglu_bf16(
-                batch,
-                ts.gate.view(),
-                ts.up.view(),
-                ts.mlp_act.view(),
-                s * inter,
-            )?;
-        }
-        batch.barrier()?;
-
-        if h_out.is_some() || layer.post_feedforward_layernorm.is_some() {
-            layer.down_proj.forward(
-                ops,
-                batch,
-                ts.mlp_act.view(),
-                None,
-                dummy,
-                ts.down_out.view(),
-                s,
-                d,
-                inter,
-                is_cuda,
-            )?;
-            batch.barrier()?;
-            if let Some(out) = h_out {
-                let down_post = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
-                    ops.rmsnorm_bf16(
-                        batch,
-                        ts.down_out.view(),
-                        post_ffn.view(),
-                        ts.d_mlp_norm.view(),
-                        s,
-                        d,
-                        cfg.rms_norm_eps,
-                    )?;
-                    batch.barrier()?;
-                    ts.d_mlp_norm.view()
-                } else {
-                    ts.down_out.view()
-                };
-                ops.add_scaled_bf16(batch, ts.h_mid.view(), down_post, out, 1.0, s * d)?;
-                batch.barrier()?;
-            }
-        }
-        Ok(())
+        )
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]

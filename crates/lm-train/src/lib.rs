@@ -16,6 +16,7 @@
 pub mod checkpoint;
 pub mod config;
 pub mod data;
+mod decoder;
 pub mod error;
 pub mod infer;
 pub mod lora;

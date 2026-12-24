@@ -43,11 +43,11 @@ pub enum TrainPlanMode {
 pub enum RecommendedTarget {
     /// Fits comfortably on the local GPU / Apple Silicon unified memory.
     Local,
-    /// Fits on Kaggle `T4x2` (0 Colab CU, 15 GiB single-GPU VRAM).
+    /// Fits on a single 16 GiB GPU (e.g. NVIDIA Tesla T4).
     KaggleT4,
-    /// Requires Colab L4 (22.5 GiB VRAM).
+    /// Requires a single 24 GiB GPU (e.g. NVIDIA L4).
     ColabL4,
-    /// Requires Colab A100 (40–80 GiB VRAM).
+    /// Requires a single 40–80 GiB GPU (e.g. NVIDIA A100 / H100).
     ColabA100,
     /// Exceeds single-GPU 80 GiB budget; reduce quant/rank/micro_batch.
     Oversized,
@@ -193,7 +193,8 @@ impl TrainingPlan {
             self.packed_tokens_per_micro_batch,
         ));
         s.push_str(&format!(
-            "  Est. wall-time   : Apple Silicon ~{:.1}s | Kaggle T4 ~{:.1}s | Colab L4 ~{:.1}s\n",
+            "  Est. wall-time   : Apple Silicon ~{:.1}s | Single T4 16G ~{:.1}s | Single L4 24G \
+             ~{:.1}s\n",
             self.est_seconds_apple_silicon, self.est_seconds_nvidia_t4, self.est_seconds_nvidia_l4,
         ));
         s.push_str(&format!(
@@ -454,16 +455,20 @@ pub fn estimate_training_plan(
         ));
         RecommendedTarget::Local
     } else if peak_vram_bytes <= 14 * GIB + 512 * MIB {
-        notes.push("Exceeds local budget; fits Kaggle T4x2 (0 Colab CU, <= 14.5 GiB).".to_owned());
+        notes.push(
+            "Exceeds local budget; fits a single 16 GiB GPU (e.g. NVIDIA T4, <= 14.5 GiB)."
+                .to_owned(),
+        );
         RecommendedTarget::KaggleT4
     } else if peak_vram_bytes <= 22 * GIB {
         notes.push(
-            "Fits Colab L4 (22.5 GiB VRAM); enable --quant q4 --optim-8bit to shrink further."
+            "Fits a single 24 GiB GPU (e.g. NVIDIA L4); enable --quant q4 --optim-8bit to shrink \
+             further."
                 .to_owned(),
         );
         RecommendedTarget::ColabL4
     } else if peak_vram_bytes <= 76 * GIB {
-        notes.push("Requires Colab A100 (80 GiB VRAM).".to_owned());
+        notes.push("Requires a single 80 GiB GPU (e.g. NVIDIA A100 / H100).".to_owned());
         RecommendedTarget::ColabA100
     } else {
         notes.push(

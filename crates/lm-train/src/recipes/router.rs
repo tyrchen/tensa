@@ -14,13 +14,13 @@ use half::bf16;
 use safetensors::{Dtype as StDtype, SafeTensors, tensor::TensorView};
 use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
-use tensa_ops::SdpaFwdParams;
 use tokenizers::Tokenizer;
 
 use crate::{
     checkpoint::write_atomic_dir,
+    decoder::{DecoderLayerBuffers, LayerAttnMode, encode_decoder_layer_forward},
     error::{LmTrainError, Result},
-    lora::{RopeCache, SplitMix64},
+    lora::{PackedSeq, RopeCache, SplitMix64},
     model::CausalLmModel,
 };
 
@@ -244,7 +244,6 @@ pub fn extract_truncated_hidden<B: Backend>(
     let q_dim = cfg.q_dim();
     let kv_dim = cfg.kv_dim();
     let inter = cfg.intermediate_size;
-    let is_cuda = model.is_cuda;
 
     let rope = RopeCache::build(dev, cfg, max_s)?;
     let h_a = dev.alloc_buffer(max_s * d * 2, Placement::Device)?;
@@ -294,253 +293,46 @@ pub fn extract_truncated_hidden<B: Backend>(
         )?;
         batch.barrier()?;
 
-        let dummy = model.dummy_bias.view();
+        let bufs = DecoderLayerBuffers {
+            x_norm: &x_norm,
+            q_raw: &q_raw,
+            q_normed: &q_normed,
+            q_rot: &q_rot,
+            k_raw: &k_raw,
+            k_normed: &k_normed,
+            k_rot: &k_rot,
+            v: &v,
+            attn_out: &attn_out,
+            lse: &lse,
+            o_out: &o_out,
+            h_mid: &h_mid,
+            mlp_norm: &mlp_norm,
+            gate: &gate,
+            up: &up,
+            mlp_act: &mlp_act,
+            down_out: &down_out,
+            post_ffn_tmp: &x_norm,
+        };
+        let segs = [PackedSeq { offset: 0, len: s }];
         for (l, layer) in model.layers.iter().enumerate().take(truncate_layers) {
             let (cur_in, cur_out) = if l % 2 == 0 {
                 (h_a.view(), h_b.view())
             } else {
                 (h_b.view(), h_a.view())
             };
-            ops.rmsnorm_bf16(
+            encode_decoder_layer_forward(
+                model,
+                layer,
+                &rope,
+                &bufs,
+                None,
+                LayerAttnMode::Packed { segs: &segs },
                 &mut batch,
-                B::reborrow(cur_in),
-                layer.input_layernorm.view(),
-                x_norm.view(),
-                s,
-                d,
-                cfg.rms_norm_eps,
-            )?;
-            batch.barrier()?;
-            layer.q_proj.forward(
-                ops,
-                &mut batch,
-                x_norm.view(),
-                layer.q_bias.as_ref().map(DeviceBuffer::view),
-                B::reborrow(dummy),
-                q_raw.view(),
-                s,
-                q_dim,
-                d,
-                is_cuda,
-            )?;
-            layer.k_proj.forward(
-                ops,
-                &mut batch,
-                x_norm.view(),
-                layer.k_bias.as_ref().map(DeviceBuffer::view),
-                B::reborrow(dummy),
-                k_raw.view(),
-                s,
-                kv_dim,
-                d,
-                is_cuda,
-            )?;
-            layer.v_proj.forward(
-                ops,
-                &mut batch,
-                x_norm.view(),
-                layer.v_bias.as_ref().map(DeviceBuffer::view),
-                B::reborrow(dummy),
-                v.view(),
-                s,
-                kv_dim,
-                d,
-                is_cuda,
-            )?;
-            batch.barrier()?;
-
-            let q_in = if let Some(ref qn) = layer.q_norm {
-                ops.rmsnorm_bf16(
-                    &mut batch,
-                    q_raw.view(),
-                    qn.view(),
-                    q_normed.view(),
-                    s * cfg.num_attention_heads,
-                    cfg.head_dim,
-                    cfg.rms_norm_eps,
-                )?;
-                q_normed.view()
-            } else {
-                q_raw.view()
-            };
-            let k_in = if let Some(ref kn) = layer.k_norm {
-                ops.rmsnorm_bf16(
-                    &mut batch,
-                    k_raw.view(),
-                    kn.view(),
-                    k_normed.view(),
-                    s * cfg.num_key_value_heads,
-                    cfg.head_dim,
-                    cfg.rms_norm_eps,
-                )?;
-                k_normed.view()
-            } else {
-                k_raw.view()
-            };
-            if layer.q_norm.is_some() || layer.k_norm.is_some() {
-                batch.barrier()?;
-            }
-
-            ops.rope_fwd_bf16(
-                &mut batch,
-                q_in,
+                cur_in,
+                Some(cur_out),
                 pos_buf.view(),
-                rope.cos.view(),
-                rope.sin.view(),
-                q_rot.view(),
                 s,
-                cfg.num_attention_heads,
-                cfg.head_dim,
             )?;
-            ops.rope_fwd_bf16(
-                &mut batch,
-                k_in,
-                pos_buf.view(),
-                rope.cos.view(),
-                rope.sin.view(),
-                k_rot.view(),
-                s,
-                cfg.num_key_value_heads,
-                cfg.head_dim,
-            )?;
-            batch.barrier()?;
-
-            let sdpa_p = SdpaFwdParams {
-                q_len: s as u32,
-                kv_len: s as u32,
-                n_heads: cfg.num_attention_heads as u32,
-                kv_heads: cfg.num_key_value_heads as u32,
-                head_dim: cfg.head_dim as u32,
-                q_pos_offset: 0,
-                scale: cfg.attn_scale(),
-                _pad: 0,
-            };
-            ops.sdpa_fwd_causal_bf16(
-                &mut batch,
-                q_rot.view(),
-                k_rot.view(),
-                v.view(),
-                attn_out.view(),
-                lse.view(),
-                &sdpa_p,
-            )?;
-            batch.barrier()?;
-
-            layer.o_proj.forward(
-                ops,
-                &mut batch,
-                attn_out.view(),
-                None,
-                B::reborrow(dummy),
-                o_out.view(),
-                s,
-                d,
-                q_dim,
-                is_cuda,
-            )?;
-            batch.barrier()?;
-            let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
-                ops.rmsnorm_bf16(
-                    &mut batch,
-                    o_out.view(),
-                    post_attn.view(),
-                    mlp_norm.view(),
-                    s,
-                    d,
-                    cfg.rms_norm_eps,
-                )?;
-                batch.barrier()?;
-                mlp_norm.view()
-            } else {
-                o_out.view()
-            };
-            ops.add_scaled_bf16(&mut batch, cur_in, o_post, h_mid.view(), 1.0, s * d)?;
-            batch.barrier()?;
-
-            ops.rmsnorm_bf16(
-                &mut batch,
-                h_mid.view(),
-                layer.post_attention_layernorm.view(),
-                mlp_norm.view(),
-                s,
-                d,
-                cfg.rms_norm_eps,
-            )?;
-            batch.barrier()?;
-
-            layer.gate_proj.forward(
-                ops,
-                &mut batch,
-                mlp_norm.view(),
-                None,
-                B::reborrow(dummy),
-                gate.view(),
-                s,
-                inter,
-                d,
-                is_cuda,
-            )?;
-            layer.up_proj.forward(
-                ops,
-                &mut batch,
-                mlp_norm.view(),
-                None,
-                B::reborrow(dummy),
-                up.view(),
-                s,
-                inter,
-                d,
-                is_cuda,
-            )?;
-            batch.barrier()?;
-            if cfg.use_geglu() {
-                ops.geglu_bf16(
-                    &mut batch,
-                    gate.view(),
-                    up.view(),
-                    mlp_act.view(),
-                    s * inter,
-                )?;
-            } else {
-                ops.swiglu_bf16(
-                    &mut batch,
-                    gate.view(),
-                    up.view(),
-                    mlp_act.view(),
-                    s * inter,
-                )?;
-            }
-            batch.barrier()?;
-            layer.down_proj.forward(
-                ops,
-                &mut batch,
-                mlp_act.view(),
-                None,
-                B::reborrow(dummy),
-                down_out.view(),
-                s,
-                d,
-                inter,
-                is_cuda,
-            )?;
-            batch.barrier()?;
-            let down_post = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
-                ops.rmsnorm_bf16(
-                    &mut batch,
-                    down_out.view(),
-                    post_ffn.view(),
-                    x_norm.view(),
-                    s,
-                    d,
-                    cfg.rms_norm_eps,
-                )?;
-                batch.barrier()?;
-                x_norm.view()
-            } else {
-                down_out.view()
-            };
-            ops.add_scaled_bf16(&mut batch, h_mid.view(), down_post, cur_out, 1.0, s * d)?;
-            batch.barrier()?;
         }
 
         let final_buf = if truncate_layers % 2 == 1 { &h_b } else { &h_a };

@@ -16,7 +16,7 @@
 | **ASR Domain-Term LoRA** | `tensa train asr` | Cohere Transcribe 2.0 (`nano` 456M / `full` 2B) | Teacher-forcing decoder state caching + analytical CE + KL-to-base LM-Head LoRA (`~544 KiB`), fused directly into GPU `lm_head` via `tensa serve --asr-lora` with **0 ms runtime overhead** |
 | **Model Router** | `tensa train router` | Any Causal LM backbone | Truncated-depth (`N <= L`, e.g., 14/28 layers) GPU hidden extraction + temperature-calibrated utility head $\arg\max_m (p_m(x) - \lambda c_m)$, ~770 KiB BLAKE3 artifact |
 | **Context Cartridge** | `tensa train cartridge` | Any Causal LM backbone | Trains `K` learnable soft-prefix embedding slots on a frozen LLM (backpropagating through all `L` layers), supports SFT & exact full-vocab **Top-K KL distillation** (`48 KiB` for 1.5B `K=16`) |
-| **Strands Decider LoRA / Head / RL** | `tensa train lora \| head \| rl` | Gemma 4 Strands Decider (`--features decide`) | BF16 / Q8 / Q4 QLoRA, calibrated residual heads, exact-KL RL, and zero-overhead PEFT hot-registration into `tensa serve` |
+| **Strands Decider LoRA / Head / RL** | `tensa train decider {lora\|head\|rl}` | Gemma 4 Strands Decider (`--features decide`) | BF16 / Q8 / Q4 QLoRA, calibrated residual heads, exact-KL RL, and zero-overhead PEFT hot-registration into `tensa serve` |
 | **Interactive 7-Primitive HTTP/SSE API & Studio** | `tensa serve` → `/v1/train/sessions/*` + Studio `Train` tab | `qwen2`, `qwen3`, `llama`, `mistral`, `gemma`, `gemma2`, `gemma3` | Drives external multi-turn agent RL, GKD/SDFT distillation, live SSE loss/grad charts, Base vs LoRA A/B comparison, and SQLite run history (`/v1/train/runs`) |
 
 ---

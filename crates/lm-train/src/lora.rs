@@ -15,13 +15,16 @@ use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, ReadoutLossMode,
-    SdpaBwdParams, SdpaFwdParams, SdpaMaskMode,
+    SdpaBwdParams, SdpaMaskMode,
 };
 
 use crate::{
     checkpoint::{TrainingResumeMeta, write_atomic_dir},
     config::CausalLmConfig,
     data::CausalExample,
+    decoder::{
+        DecoderLayerBuffers, LayerAttnMode, LayerLoraAdd, LoraProjRef, encode_decoder_layer_forward,
+    },
     error::{LmTrainError, Result},
     model::{CausalLmModel, decode_bf16_bytes},
 };
@@ -419,6 +422,33 @@ impl<B: Backend> LayerLora<B> {
         .into_iter()
         .flatten()
     }
+
+    pub(crate) fn as_layer_lora_add<'a>(
+        &'a self,
+        scale: f32,
+        lora_u: &'a B::Buffer,
+        lora_delta: &'a B::Buffer,
+    ) -> LayerLoraAdd<'a, B> {
+        let to_ref = |p: &'a LoraParam<B>| LoraProjRef {
+            a_bf16: &p.a_bf16,
+            b_bf16: &p.b_bf16,
+            rank: p.rank,
+            in_dim: p.in_dim,
+            out_dim: p.out_dim,
+        };
+        LayerLoraAdd {
+            q: self.q.as_ref().map(to_ref),
+            k: self.k.as_ref().map(to_ref),
+            v: self.v.as_ref().map(to_ref),
+            o: self.o.as_ref().map(to_ref),
+            gate: self.gate.as_ref().map(to_ref),
+            up: self.up.as_ref().map(to_ref),
+            down: self.down.as_ref().map(to_ref),
+            scale,
+            lora_u,
+            lora_delta,
+        }
+    }
 }
 
 pub(crate) struct RopeCache<B: Backend> {
@@ -465,13 +495,13 @@ impl<B: Backend> RopeCache<B> {
 
 /// Byte-aligned contiguous token range of one sequence inside a packed varlen micro-batch.
 #[derive(Debug, Clone, Copy)]
-struct PackedSeq {
-    offset: usize,
-    len: usize,
+pub(crate) struct PackedSeq {
+    pub(crate) offset: usize,
+    pub(crate) len: usize,
 }
 
 /// Static GPU activation workspace sized to `max_seq` (reused across all layers & steps).
-struct TrainScratch<B: Backend> {
+pub(crate) struct TrainScratch<B: Backend> {
     max_seq: usize,
     layer_inputs: Vec<B::Buffer>,
     pre_final_hidden: B::Buffer,
@@ -513,9 +543,9 @@ struct TrainScratch<B: Backend> {
     d_k: B::Buffer,
     d_x_norm: B::Buffer,
     // LoRA temporary buffers
-    lora_u: B::Buffer,
+    pub(crate) lora_u: B::Buffer,
     lora_du: B::Buffer,
-    lora_delta: B::Buffer,
+    pub(crate) lora_delta: B::Buffer,
     // Per-token loss & logprob host-readable buffers
     loss_host: B::Buffer,
     logprob_host: B::Buffer,
@@ -657,7 +687,7 @@ pub struct CausalLoraTrainer<B: Backend> {
     pub(crate) config: CausalLoraConfig,
     pub(crate) layers: Vec<LayerLora<B>>,
     pub(crate) rope: RopeCache<B>,
-    scratch: TrainScratch<B>,
+    pub(crate) scratch: TrainScratch<B>,
     cce_scratch: CceScratch<B>,
     step: u64,
 }
@@ -1874,7 +1904,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    #[allow(clippy::too_many_arguments)]
     fn encode_layer_forward(
         &self,
         batch: &mut B::Batch,
@@ -1886,310 +1916,43 @@ impl<B: Backend> CausalLoraTrainer<B> {
         s: usize,
         apply_lora: bool,
     ) -> Result<()> {
-        let cfg = &self.model.config;
-        let ops = &self.model.ops;
-        let layer = &self.model.layers[l];
-        let lora = &self.layers[l];
         let ts = &self.scratch;
-        let d = cfg.hidden_size;
-        let q_dim = cfg.q_dim();
-        let kv_dim = cfg.kv_dim();
-        let inter = cfg.intermediate_size;
-        let is_cuda = self.model.is_cuda;
-        let dummy = self.model.dummy_bias.view();
-        let scale = self.config.scale();
-
-        // 1. Pre-attention RMSNorm
-        ops.rmsnorm_bf16(
-            batch,
-            B::reborrow(h_in),
-            layer.input_layernorm.view(),
-            ts.x_norm.view(),
-            s,
-            d,
-            cfg.rms_norm_eps,
-        )?;
-        batch.barrier()?;
-
-        // 2. Q / K / V projections + optional LoRA
-        layer.q_proj.forward(
-            ops,
-            batch,
-            ts.x_norm.view(),
-            layer.q_bias.as_ref().map(DeviceBuffer::view),
-            B::reborrow(dummy),
-            ts.q_raw.view(),
-            s,
-            q_dim,
-            d,
-            is_cuda,
-        )?;
-        layer.k_proj.forward(
-            ops,
-            batch,
-            ts.x_norm.view(),
-            layer.k_bias.as_ref().map(DeviceBuffer::view),
-            B::reborrow(dummy),
-            ts.k_raw.view(),
-            s,
-            kv_dim,
-            d,
-            is_cuda,
-        )?;
-        layer.v_proj.forward(
-            ops,
-            batch,
-            ts.x_norm.view(),
-            layer.v_bias.as_ref().map(DeviceBuffer::view),
-            B::reborrow(dummy),
-            ts.v.view(),
-            s,
-            kv_dim,
-            d,
-            is_cuda,
-        )?;
-        batch.barrier()?;
-
-        if apply_lora {
-            if let Some(ref lp) = lora.q {
-                self.encode_lora_add(batch, ts.x_norm.view(), lp, ts.q_raw.view(), s, scale)?;
-            }
-            if let Some(ref lp) = lora.k {
-                self.encode_lora_add(batch, ts.x_norm.view(), lp, ts.k_raw.view(), s, scale)?;
-            }
-            if let Some(ref lp) = lora.v {
-                self.encode_lora_add(batch, ts.x_norm.view(), lp, ts.v.view(), s, scale)?;
-            }
-        }
-
-        // 3. Optional Qwen3 per-head QK-norm
-        let q_for_rope = if let Some(ref qn) = layer.q_norm {
-            ops.rmsnorm_bf16(
-                batch,
-                ts.q_raw.view(),
-                qn.view(),
-                ts.q_normed.view(),
-                s * cfg.num_attention_heads,
-                cfg.head_dim,
-                cfg.rms_norm_eps,
-            )?;
-            ts.q_normed.view()
-        } else {
-            ts.q_raw.view()
+        let bufs = DecoderLayerBuffers {
+            x_norm: &ts.x_norm,
+            q_raw: &ts.q_raw,
+            q_normed: &ts.q_normed,
+            q_rot: &ts.q_rot,
+            k_raw: &ts.k_raw,
+            k_normed: &ts.k_normed,
+            k_rot: &ts.k_rot,
+            v: &ts.v,
+            attn_out: &ts.attn_out,
+            lse: &ts.lse,
+            o_out: &ts.o_out,
+            h_mid: &ts.h_mid,
+            mlp_norm: &ts.mlp_norm,
+            gate: &ts.gate,
+            up: &ts.up,
+            mlp_act: &ts.mlp_act,
+            down_out: &ts.down_out,
+            post_ffn_tmp: &ts.d_mlp_norm,
         };
-        let k_for_rope = if let Some(ref kn) = layer.k_norm {
-            ops.rmsnorm_bf16(
-                batch,
-                ts.k_raw.view(),
-                kn.view(),
-                ts.k_normed.view(),
-                s * cfg.num_key_value_heads,
-                cfg.head_dim,
-                cfg.rms_norm_eps,
-            )?;
-            ts.k_normed.view()
-        } else {
-            ts.k_raw.view()
-        };
-        if layer.q_norm.is_some() || layer.k_norm.is_some() {
-            batch.barrier()?;
-        }
-
-        // 4. RoPE forward
-        ops.rope_fwd_bf16(
+        let lora_add = apply_lora.then(|| {
+            self.layers[l].as_layer_lora_add(self.config.scale(), &ts.lora_u, &ts.lora_delta)
+        });
+        encode_decoder_layer_forward(
+            &self.model,
+            &self.model.layers[l],
+            &self.rope,
+            &bufs,
+            lora_add.as_ref(),
+            LayerAttnMode::Packed { segs },
             batch,
-            q_for_rope,
-            B::reborrow(pos_ids),
-            self.rope.cos.view(),
-            self.rope.sin.view(),
-            ts.q_rot.view(),
-            s,
-            cfg.num_attention_heads,
-            cfg.head_dim,
-        )?;
-        ops.rope_fwd_bf16(
-            batch,
-            k_for_rope,
+            h_in,
+            h_out,
             pos_ids,
-            self.rope.cos.view(),
-            self.rope.sin.view(),
-            ts.k_rot.view(),
             s,
-            cfg.num_key_value_heads,
-            cfg.head_dim,
-        )?;
-        batch.barrier()?;
-
-        // 5. Block-diagonal Causal GQA SDPA forward (one independent slice per packed sequence)
-        let n_heads = cfg.num_attention_heads;
-        for seg in segs {
-            let sdpa_p = SdpaFwdParams {
-                q_len: seg.len as u32,
-                kv_len: seg.len as u32,
-                n_heads: n_heads as u32,
-                kv_heads: cfg.num_key_value_heads as u32,
-                head_dim: cfg.head_dim as u32,
-                q_pos_offset: 0,
-                scale: cfg.attn_scale(),
-                _pad: 0,
-            };
-            ops.sdpa_fwd_causal_bf16(
-                batch,
-                ts.q_rot
-                    .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
-                ts.k_rot
-                    .slice(seg.offset * kv_dim * 2, seg.len * kv_dim * 2)?,
-                ts.v.slice(seg.offset * kv_dim * 2, seg.len * kv_dim * 2)?,
-                ts.attn_out
-                    .slice(seg.offset * q_dim * 2, seg.len * q_dim * 2)?,
-                ts.lse
-                    .slice(seg.offset * n_heads * 4, seg.len * n_heads * 4)?,
-                &sdpa_p,
-            )?;
-        }
-        batch.barrier()?;
-
-        // 6. O-proj + optional LoRA + residual add -> `h_mid`
-        layer.o_proj.forward(
-            ops,
-            batch,
-            ts.attn_out.view(),
-            None,
-            B::reborrow(dummy),
-            ts.o_out.view(),
-            s,
-            d,
-            q_dim,
-            is_cuda,
-        )?;
-        batch.barrier()?;
-        if apply_lora && let Some(ref lp) = lora.o {
-            self.encode_lora_add(batch, ts.attn_out.view(), lp, ts.o_out.view(), s, scale)?;
-        }
-        let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
-            ops.rmsnorm_bf16(
-                batch,
-                ts.o_out.view(),
-                post_attn.view(),
-                ts.mlp_norm.view(),
-                s,
-                d,
-                cfg.rms_norm_eps,
-            )?;
-            batch.barrier()?;
-            ts.mlp_norm.view()
-        } else {
-            ts.o_out.view()
-        };
-        ops.add_scaled_bf16(batch, h_in, o_post, ts.h_mid.view(), 1.0, s * d)?;
-        batch.barrier()?;
-
-        // 7. Pre-MLP RMSNorm
-        ops.rmsnorm_bf16(
-            batch,
-            ts.h_mid.view(),
-            layer.post_attention_layernorm.view(),
-            ts.mlp_norm.view(),
-            s,
-            d,
-            cfg.rms_norm_eps,
-        )?;
-        batch.barrier()?;
-
-        // 8. Gate + Up projections + optional LoRA + SwiGLU
-        layer.gate_proj.forward(
-            ops,
-            batch,
-            ts.mlp_norm.view(),
-            None,
-            B::reborrow(dummy),
-            ts.gate.view(),
-            s,
-            inter,
-            d,
-            is_cuda,
-        )?;
-        layer.up_proj.forward(
-            ops,
-            batch,
-            ts.mlp_norm.view(),
-            None,
-            B::reborrow(dummy),
-            ts.up.view(),
-            s,
-            inter,
-            d,
-            is_cuda,
-        )?;
-        batch.barrier()?;
-        if apply_lora {
-            if let Some(ref lp) = lora.gate {
-                self.encode_lora_add(batch, ts.mlp_norm.view(), lp, ts.gate.view(), s, scale)?;
-            }
-            if let Some(ref lp) = lora.up {
-                self.encode_lora_add(batch, ts.mlp_norm.view(), lp, ts.up.view(), s, scale)?;
-            }
-        }
-        if cfg.use_geglu() {
-            ops.geglu_bf16(
-                batch,
-                ts.gate.view(),
-                ts.up.view(),
-                ts.mlp_act.view(),
-                s * inter,
-            )?;
-        } else {
-            ops.swiglu_bf16(
-                batch,
-                ts.gate.view(),
-                ts.up.view(),
-                ts.mlp_act.view(),
-                s * inter,
-            )?;
-        }
-        batch.barrier()?;
-
-        // 9. Down projection + optional LoRA + optional post-FFN RMSNorm + residual add -> `h_out`
-        //    (skipped during backward recomputation unless `post_feedforward_layernorm` needs
-        //    pre-norm `down_out`, saving ~12% of layer FLOPs for standard 2-norm models).
-        if h_out.is_some() || layer.post_feedforward_layernorm.is_some() {
-            layer.down_proj.forward(
-                ops,
-                batch,
-                ts.mlp_act.view(),
-                None,
-                dummy,
-                ts.down_out.view(),
-                s,
-                d,
-                inter,
-                is_cuda,
-            )?;
-            batch.barrier()?;
-            if apply_lora && let Some(ref lp) = lora.down {
-                self.encode_lora_add(batch, ts.mlp_act.view(), lp, ts.down_out.view(), s, scale)?;
-            }
-            if let Some(h_out) = h_out {
-                let down_post = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
-                    ops.rmsnorm_bf16(
-                        batch,
-                        ts.down_out.view(),
-                        post_ffn.view(),
-                        ts.d_mlp_norm.view(),
-                        s,
-                        d,
-                        cfg.rms_norm_eps,
-                    )?;
-                    batch.barrier()?;
-                    ts.d_mlp_norm.view()
-                } else {
-                    ts.down_out.view()
-                };
-                ops.add_scaled_bf16(batch, ts.h_mid.view(), down_post, h_out, 1.0, s * d)?;
-                batch.barrier()?;
-            }
-        }
-        Ok(())
+        )
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
@@ -2620,59 +2383,6 @@ impl<B: Backend> CausalLoraTrainer<B> {
             )?;
             batch.barrier()?;
         }
-        Ok(())
-    }
-
-    pub(crate) fn encode_lora_add(
-        &self,
-        batch: &mut B::Batch,
-        x: B::View<'_>,
-        lp: &LoraParam<B>,
-        dst: B::View<'_>,
-        m: usize,
-        scale: f32,
-    ) -> Result<()> {
-        let ops = &self.model.ops;
-        let is_cuda = self.model.is_cuda;
-        let dummy = self.model.dummy_bias.view();
-        // u[m, r] = x[m, in] @ A[r, in]^T
-        ops.bf16_gemm_nt(
-            batch,
-            x,
-            lp.a_bf16.view(),
-            None,
-            B::reborrow(dummy),
-            self.scratch.lora_u.view(),
-            m,
-            lp.rank,
-            lp.in_dim,
-            is_cuda,
-        )?;
-        batch.barrier()?;
-        // delta[m, out] = u[m, r] @ B[out, r]^T
-        ops.bf16_gemm_nt(
-            batch,
-            self.scratch.lora_u.view(),
-            lp.b_bf16.view(),
-            None,
-            dummy,
-            self.scratch.lora_delta.view(),
-            m,
-            lp.out_dim,
-            lp.rank,
-            is_cuda,
-        )?;
-        batch.barrier()?;
-        // dst += scale * delta
-        ops.add_scaled_bf16(
-            batch,
-            B::reborrow(dst),
-            self.scratch.lora_delta.view(),
-            dst,
-            scale,
-            m * lp.out_dim,
-        )?;
-        batch.barrier()?;
         Ok(())
     }
 

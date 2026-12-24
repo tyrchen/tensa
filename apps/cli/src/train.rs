@@ -38,32 +38,27 @@ use crate::train_ops::{TrainRunGuard, TrainRunStore, probe_local_vram_budget_byt
 /// Top-level `tensa train` subcommand arguments.
 #[derive(Debug, Args)]
 pub struct TrainArgs {
-    /// Training mode (`lora`, `head`, `rl`, `sft`, `dpo`, or `grpo`).
+    /// Training mode (`sft`, `dpo`, `grpo`, `asr`, `router`, `cartridge`, `merge`, `runs`,
+    /// `decider`).
     #[command(subcommand)]
     pub mode: TrainMode,
 }
 
-/// Supported native zero-PyTorch training modes.
+/// Supported native zero-PyTorch single-GPU training modes.
 #[derive(Debug, Subcommand)]
 pub enum TrainMode {
-    /// Fine-tune a Gemma 4 Strands Decider checkpoint with BF16 / Q8 / Q4 QLoRA, LoRA+, and
-    /// optional 8-bit block-quantized AdamW, exporting a standard HuggingFace PEFT adapter.
-    Lora(TrainLoraArgs),
-    /// Train a calibrated frozen-backbone residual head (`TempOnly` / `LinearResidual` /
-    /// `MlpResidual`) and export a BLAKE3-verified `head.safetensors` bundle.
-    Head(TrainHeadArgs),
-    /// Run single-process zero-copy GRPO / RLOO / ExactRL post-training for Strands Decider with
-    /// exact analytical KL regularization (0 extra reference-model VRAM) and export a PEFT adapter.
-    Rl(TrainRlArgs),
-    /// Full-sequence Causal LM supervised fine-tuning (`qwen2` / `qwen3` / `llama` / `mistral`)
-    /// with `1.00 MiB` Apple CCE, Q4/Q8 QLoRA, 8-bit AdamW, and atomic `--resume` checkpointing.
+    /// Full-sequence Causal LM supervised fine-tuning (`qwen2`, `qwen3`, `llama`, `mistral`,
+    /// `gemma`, `gemma2`, `gemma3`) with `1.00 MiB` Apple CCE, Q4/Q8 QLoRA, and 8-bit AdamW.
     Sft(TrainSftArgs),
     /// Zero-copy Causal LM Direct Preference Optimization (DPO) on `(prompt, chosen, rejected)`
     /// JSONL with `1.00 MiB` Apple CCE and atomic `--resume` checkpointing.
     Dpo(TrainDpoArgs),
     /// Single-process zero-copy generative Causal LM GRPO / RLOO / Dr. GRPO with KV-cached
-    /// rollouts, exact `sampling_logprob` / `kl_sample_train`, and `1.00 MiB` Apple CCE.
+    /// rollouts, pluggable reward verifiers, and `1.00 MiB` Apple CCE.
     Grpo(TrainGrpoArgs),
+    /// Fine-tune Cohere Transcribe 2.0 ASR LM-Head LoRA (`~544 KiB`) on `(audio, text)` JSONL
+    /// pairs with KL-to-base anchoring (zero PyTorch, zero runtime inference overhead when fused).
+    Asr(TrainAsrArgs),
     /// Train a truncated-depth calibrated multi-model router (`argmax_m (p_m(x) - lambda * c_m)`)
     /// and export a BLAKE3-verified `router.safetensors` bundle.
     Router(TrainRouterArgs),
@@ -73,11 +68,32 @@ pub enum TrainMode {
     /// Merge a HuggingFace PEFT LoRA adapter offline into a standalone base model directory
     /// (`model.safetensors`, zero GPU VRAM).
     Merge(TrainMergeArgs),
-    /// Fine-tune Cohere Transcribe 2.0 ASR LM-Head LoRA (`~544 KiB`) on `(audio, text)` JSONL
-    /// pairs with KL-to-base anchoring (zero PyTorch, zero runtime inference overhead when fused).
-    Asr(TrainAsrArgs),
     /// List local training run history stored in SQLite (`train_runs.db`).
     Runs(TrainRunsArgs),
+    /// Gemma 4 Strands Decider classifier training (`lora`, `head`, `rl`).
+    Decider(TrainDeciderArgs),
+}
+
+/// Arguments for `tensa train decider` (Gemma 4 Strands Decider classifier training).
+#[derive(Debug, Args)]
+pub struct TrainDeciderArgs {
+    /// Strands Decider training sub-mode (`lora`, `head`, or `rl`).
+    #[command(subcommand)]
+    pub mode: DeciderTrainMode,
+}
+
+/// Supported Gemma 4 Strands Decider training modes.
+#[derive(Debug, Subcommand)]
+pub enum DeciderTrainMode {
+    /// Fine-tune a Gemma 4 Strands Decider checkpoint with BF16 / Q8 / Q4 QLoRA, LoRA+, and
+    /// optional 8-bit block-quantized AdamW, exporting a standard HuggingFace PEFT adapter.
+    Lora(TrainLoraArgs),
+    /// Train a calibrated frozen-backbone residual head (`TempOnly` / `LinearResidual` /
+    /// `MlpResidual`) and export a BLAKE3-verified `head.safetensors` bundle.
+    Head(TrainHeadArgs),
+    /// Run single-process zero-copy GRPO / RLOO / ExactRL post-training for Strands Decider with
+    /// exact analytical KL regularization (0 extra reference-model VRAM) and export a PEFT adapter.
+    Rl(TrainRlArgs),
 }
 
 /// Arguments for `tensa train lora`.
@@ -753,13 +769,13 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Asr(a) => run_train_asr(a),
         TrainMode::Runs(a) => run_train_runs(a),
         #[cfg(feature = "decide")]
-        TrainMode::Lora(a) => run_train_lora(a),
-        #[cfg(feature = "decide")]
-        TrainMode::Head(a) => run_train_head(a),
-        #[cfg(feature = "decide")]
-        TrainMode::Rl(a) => run_train_rl(a),
+        TrainMode::Decider(d) => match d.mode {
+            DeciderTrainMode::Lora(a) => run_train_lora(a),
+            DeciderTrainMode::Head(a) => run_train_head(a),
+            DeciderTrainMode::Rl(a) => run_train_rl(a),
+        },
         #[cfg(not(feature = "decide"))]
-        TrainMode::Lora(_) | TrainMode::Head(_) | TrainMode::Rl(_) => bail!(
+        TrainMode::Decider(_) => bail!(
             "Strands Decider training modes require the `decide` Cargo feature (rebuild with \
              `--features decide`)"
         ),
