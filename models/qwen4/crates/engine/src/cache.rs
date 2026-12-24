@@ -515,6 +515,10 @@ pub struct GdnLayerVerifyTrace<B: Backend> {
 pub struct VerifyTrace<B: Backend> {
     /// Per-layer DeltaNet trace slots (indexed by `layer_idx`, `Some` for DeltaNet layers).
     pub gdn: Vec<Option<GdnLayerVerifyTrace<B>>>,
+    /// Per-layer QSA raw indexer key capture `[max_m, idx_hd]` (BF16, indexed by `layer_idx`,
+    /// `Some` for QSA layers) used by equal-width tree verification (`clade:DES-476` P3) so
+    /// `pending_k` and `block_keys` are updated strictly along the accepted root-to-node path.
+    pub qsa_idx_k: Vec<Option<B::Buffer>>,
     /// Saved PLE `conv_in` `[max_m, HC * D]` (BF16) for Layer-1 PLE rollback.
     pub ple_conv_in: B::Buffer,
     /// Dedicated `y` scratch `[max_m, HV * Dv]` (BF16) for deferred DeltaNet partial rollback so
@@ -589,12 +593,18 @@ impl<B: Backend> VerifyTrace<B> {
                 EngineError::InvalidInput("verify trace GDN recurrent state overflow".to_owned())
             })?;
         let ple_conv_bytes = checked_bytes(&[m, hc_d, 2])?;
+        let idx_k_bytes = checked_bytes(&[m, cfg.indexer_head_dim as usize, 2])?.max(16);
 
         let mut gdn = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut qsa_idx_k = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
             if cfg.is_full_attention(i) {
                 gdn.push(None);
+                qsa_idx_k.push(Some(
+                    ctx.alloc_buffer(idx_k_bytes, Placement::DeviceUntracked)?,
+                ));
             } else {
+                qsa_idx_k.push(None);
                 gdn.push(Some(GdnLayerVerifyTrace {
                     in_proj: ctx.alloc_buffer(in_proj_bytes, Placement::DeviceUntracked)?,
                     q: ctx.alloc_buffer(qk_bytes, Placement::DeviceUntracked)?,
@@ -610,6 +620,7 @@ impl<B: Backend> VerifyTrace<B> {
         let y_scratch = ctx.alloc_buffer(v_bytes, Placement::DeviceUntracked)?;
         Ok(Self {
             gdn,
+            qsa_idx_k,
             ple_conv_in,
             y_scratch,
             max_m,

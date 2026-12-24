@@ -33,6 +33,7 @@ pub(crate) struct DFlash2Kernels<B: Backend> {
     topk_tiles: B::Kernel,
     topk_merge: B::Kernel,
     selector_walk_i8: B::Kernel,
+    selector_lattice_i8: B::Kernel,
 }
 
 impl<B: Backend> DFlash2Kernels<B> {
@@ -61,6 +62,7 @@ impl<B: Backend> DFlash2Kernels<B> {
             topk_tiles: lib.kernel("dflash_topk_tiles_bf16").ok()?,
             topk_merge: lib.kernel("dflash_topk_merge").ok()?,
             selector_walk_i8: lib.kernel("dflash_selector_walk_i8").ok()?,
+            selector_lattice_i8: lib.kernel("dflash_selector_lattice_i8").ok()?,
         })
     }
 
@@ -526,5 +528,36 @@ impl<B: Backend> DFlash2Kernels<B> {
         batch.set_buffer(10, out_probs)?;
         batch.set_bytes(11, &params)?;
         batch.dispatch_threadgroups((1, 1, 1), (32, 1, 1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn selector_lattice_i8(
+        &self,
+        batch: &mut B::Batch,
+        proj_bf16: B::View<'_>,
+        topk_in: B::View<'_>,
+        pred_cb_i8: B::View<'_>,
+        pred_cb_sc: B::View<'_>,
+        succ_cb_i8: B::View<'_>,
+        succ_cb_sc: B::View<'_>,
+        vocab_map: B::View<'_>,
+        out_cand_ids: B::View<'_>,
+        out_logprobs: B::View<'_>,
+        params: DFlashSelectorParams,
+    ) -> Result<()> {
+        let k_lim = params.k.clamp(1, 16) as usize;
+        let drafts = params.drafts.max(1) as usize;
+        batch.set_kernel(&self.selector_lattice_i8)?;
+        batch.set_buffer(0, proj_bf16)?;
+        batch.set_buffer(1, topk_in)?;
+        batch.set_buffer(2, pred_cb_i8)?;
+        batch.set_buffer(3, pred_cb_sc)?;
+        batch.set_buffer(4, succ_cb_i8)?;
+        batch.set_buffer(5, succ_cb_sc)?;
+        batch.set_buffer(6, vocab_map)?;
+        batch.set_buffer(7, out_cand_ids)?;
+        batch.set_buffer(8, out_logprobs)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threadgroups((k_lim, drafts, 1), (32, 1, 1))
     }
 }

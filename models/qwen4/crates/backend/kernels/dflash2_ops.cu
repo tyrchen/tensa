@@ -1712,3 +1712,113 @@ Q4_KERNEL dflash_selector_walk_i8(
         pred = tg_next_pred;
     }
 }
+
+// 11d. Full Selector Lattice Log-Prob Scorer (`clade:DES-476` P3, CUDA parity).
+Q4_KERNEL dflash_selector_lattice_i8(
+    Q4_GRID_PARAM,
+    const ushort* __restrict__ proj_bf16,
+    const dflash2_detail::DFlashTopKEntry* __restrict__ topk_in,
+    const int8_t* __restrict__ pred_cb_i8,
+    const float* __restrict__ pred_cb_sc,
+    const int8_t* __restrict__ succ_cb_i8,
+    const float* __restrict__ succ_cb_sc,
+    const uint* __restrict__ vocab_map,
+    uint* __restrict__ out_cand_ids,
+    float* __restrict__ out_logprobs,
+    const dflash2_detail::DFlashSelectorParams p
+) {
+    (void)q4_threads_per_grid;
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint p_idx = tgid.x;
+    const uint pos = tgid.y;
+    const uint k_lim = (p.k < 16u) ? p.k : 16u;
+    if (pos >= p.drafts || p_idx >= k_lim) return;
+    if (pos == 0u && p_idx > 0u) return;
+    const uint lane = thread_index_in_simdgroup();
+
+    uint pred = p.anchor_tok;
+    bool pred_valid = true;
+    if (pos > 0u) {
+        const dflash2_detail::DFlashTopKEntry pe = topk_in[(pos - 1u) * p.k + p_idx];
+        const uint raw_p = pe.id;
+        pred = (p.use_vocab_map != 0u && raw_p < p.vocab_size) ? vocab_map[raw_p] : raw_p;
+        pred_valid = (pred < p.vocab_size) && isfinite(pe.val);
+    }
+
+    const bool use_pred = (p.use_selector != 0u) && pred_valid && (pred < p.vocab_size);
+    const float p_sc = use_pred ? pred_cb_sc[pred] : 0.0f;
+    const ushort* proj_row = proj_bf16 + static_cast<unsigned long long>(pos) * p.rank;
+    const int8_t* pred_row = use_pred
+        ? (pred_cb_i8 + static_cast<unsigned long long>(pred) * p.rank)
+        : nullptr;
+
+    float ph[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    if (use_pred) {
+        for (uint j = 0u; j < 8u; ++j) {
+            const uint r = lane + j * 32u;
+            if (r < p.rank) {
+                ph[j] = q4_bf16_to_f32(proj_row[r]) * (static_cast<float>(pred_row[r]) * p_sc);
+            }
+        }
+    }
+
+    __shared__ float tg_sc[16];
+    for (uint c = 0u; c < k_lim; ++c) {
+        const dflash2_detail::DFlashTopKEntry entry = topk_in[pos * p.k + c];
+        const uint raw_id = entry.id;
+        const uint cid = (p.use_vocab_map != 0u && raw_id < p.vocab_size) ? vocab_map[raw_id] : raw_id;
+        if (p_idx == 0u && lane == 0u) {
+            out_cand_ids[pos * 16u + c] = cid;
+        }
+        float sc = -INFINITY;
+        if (pred_valid && cid < p.vocab_size && isfinite(entry.val)) {
+            float edge = 0.0f;
+            if (use_pred) {
+                const float s_sc = succ_cb_sc[cid];
+                const int8_t* succ_row = succ_cb_i8 + static_cast<unsigned long long>(cid) * p.rank;
+                float part = 0.0f;
+                for (uint j = 0u; j < 8u; ++j) {
+                    const uint r = lane + j * 32u;
+                    if (r < p.rank) {
+                        part = fmaf(ph[j], static_cast<float>(succ_row[r]) * s_sc, part);
+                    }
+                }
+                for (uint r = lane + 256u; r < p.rank; r += 32u) {
+                    const float phr = q4_bf16_to_f32(proj_row[r]) * (static_cast<float>(pred_row[r]) * p_sc);
+                    part = fmaf(phr, static_cast<float>(succ_row[r]) * s_sc, part);
+                }
+                edge = simd_sum(part);
+            }
+            sc = entry.val + edge;
+        }
+        if (lane == 0u) {
+            tg_sc[c] = sc;
+        }
+    }
+    simdgroup_barrier_all();
+
+    if (lane == 0u) {
+        const unsigned long long row_base =
+            (static_cast<unsigned long long>(pos) * 16u + p_idx) * 16u;
+        float max_s = -INFINITY;
+        for (uint c = 0u; c < k_lim; ++c) {
+            max_s = fmaxf(max_s, tg_sc[c]);
+        }
+        float sum_e = 0.0f;
+        if (isfinite(max_s)) {
+            for (uint c = 0u; c < k_lim; ++c) {
+                if (isfinite(tg_sc[c])) {
+                    sum_e += __expf(tg_sc[c] - max_s);
+                }
+            }
+        }
+        const float lse = (sum_e > 0.0f) ? (max_s + logf(sum_e)) : 0.0f;
+        for (uint c = 0u; c < 16u; ++c) {
+            if (c < k_lim && isfinite(tg_sc[c]) && sum_e > 0.0f) {
+                out_logprobs[row_base + c] = tg_sc[c] - lse;
+            } else {
+                out_logprobs[row_base + c] = -1e30f;
+            }
+        }
+    }
+}

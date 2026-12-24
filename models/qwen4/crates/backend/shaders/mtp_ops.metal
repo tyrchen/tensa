@@ -262,3 +262,68 @@ kernel void mtp_scatter_bf16_rows_batched_native(
     LastHSlotDesc desc = slots[s];
     desc.ptr[i] = src[size_t(desc.row_idx) * size_t(p.row_b4) + i];
 }
+
+// ---------------------------------------------------------------------------
+// 9 & 10. Indexed-Row GDN Conv1d & PLE State Commit/Rollback (`clade:DES-476` P3)
+//         Reconstructs trailing state windows along `tree.accepted_rows[0..tree.accepted_len]`.
+// ---------------------------------------------------------------------------
+
+struct SpecTreeMetaW8 {
+    uint width;
+    uint accepted_len;
+    int parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    uint accepted_rows[8];
+};
+
+kernel void gdn_conv_state_rollback_rows_native(
+    const device bfloat* prev_conv [[buffer(0)]],
+    const device bfloat* saved_proj [[buffer(1)]],
+    device bfloat* out_conv [[buffer(2)]],
+    constant ConvRollbackParams& p [[buffer(3)]],
+    constant SpecTreeMetaW8& tree [[buffer(4)]],
+    uint ch [[thread_position_in_grid]]
+) {
+    if (ch >= p.conv_dim) {
+        return;
+    }
+    uint acc = tree.accepted_len;
+    for (uint k = 0u; k < p.keep; ++k) {
+        int t_src = int(acc) - int(p.keep) + int(k);
+        bfloat v = (t_src < 0)
+            ? prev_conv[size_t(t_src + int(p.keep)) * size_t(p.conv_dim) + ch]
+            : saved_proj[size_t(tree.accepted_rows[t_src]) * size_t(p.in_stride) + ch];
+        out_conv[size_t(k) * size_t(p.conv_dim) + ch] = v;
+    }
+}
+
+kernel void ple_state_rollback_rows_native(
+    const device bfloat* prev_conv [[buffer(0)]],
+    const device bfloat* saved_conv_in [[buffer(1)]],
+    device bfloat* out_conv [[buffer(2)]],
+    const device int* prev_tail [[buffer(3)]],
+    const device int* verify_ids [[buffer(4)]],
+    device int* out_tail [[buffer(5)]],
+    constant PleRollbackParams& p [[buffer(6)]],
+    constant SpecTreeMetaW8& tree [[buffer(7)]],
+    uint ch [[thread_position_in_grid]]
+) {
+    uint acc = tree.accepted_len;
+    if (ch < p.tail_len) {
+        int t_src = int(acc) - int(p.tail_len) + int(ch);
+        out_tail[ch] = (t_src < 0)
+            ? prev_tail[t_src + int(p.tail_len)]
+            : verify_ids[tree.accepted_rows[t_src]];
+    }
+    if (ch >= p.dim) {
+        return;
+    }
+    for (uint k = 0u; k < p.conv_keep; ++k) {
+        int t_src = int(acc) - int(p.conv_keep) + int(k);
+        bfloat v = (t_src < 0)
+            ? prev_conv[size_t(t_src + int(p.conv_keep)) * size_t(p.dim) + ch]
+            : saved_conv_in[size_t(tree.accepted_rows[t_src]) * size_t(p.dim) + ch];
+        out_conv[size_t(k) * size_t(p.dim) + ch] = v;
+    }
+}

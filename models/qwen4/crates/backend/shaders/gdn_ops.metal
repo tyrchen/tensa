@@ -1013,3 +1013,413 @@ kernel void gdn_step_norm_gated_verify2_batched_int8_native(
             bfloat4(bfloat(res.x), bfloat(res.y), bfloat(res.z), bfloat(res.w));
     }
 }
+
+// ---------------------------------------------------------------------------
+// 9. Equal-Width `W <= 8` Speculative Tree-Verify & Indexed-Row Replay GDN Kernels
+//    (`clade:DES-476` P3, inspired by `mlx-dspark/tree_gdn.py`).
+//    - Zero state write during tree verify (60 MB/round saved!) — `state_in` & `prev_conv_state`
+//      stay untouched until the accepted root-to-node path is replayed concurrently with the next
+//      DFlash2 draft pass!
+//    - Zero threadgroup barriers in `gdn_gated_delta_step_tree_w8_native` (each lane owns its own
+//      4 columns `lane * 4..+4` in `threadgroup float st[4 * 8 * 128]` = 16 KiB).
+// ---------------------------------------------------------------------------
+
+struct SpecTreeMetaW8 {
+    uint width;
+    uint accepted_len;
+    int parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    uint accepted_rows[8];
+};
+
+// 9a. Tree-aware Conv1d(K=4) + SiLU + Q/K L2-norm + (g, beta) along each node's ancestor path.
+//     Does NOT write `new_conv_state` (deferred to `gdn_conv_state_rollback_rows_native`).
+//     Grid: (32, ceil((2*HK + HV + 1) / 4) * 4, W), Threadgroup: (32, 4, 1).
+kernel void gdn_conv_silu_qknorm_gbeta_tree_w8_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* prev_conv_state [[buffer(1)]],
+    const device bfloat* conv_w [[buffer(2)]],
+    const device float* a_log [[buffer(3)]],
+    const device bfloat* dt_bias [[buffer(4)]],
+    device bfloat* q_out [[buffer(5)]],
+    device bfloat* k_out [[buffer(6)]],
+    device bfloat* v_out [[buffer(7)]],
+    device float* g_out [[buffer(8)]],
+    device float* beta_out [[buffer(9)]],
+    constant GdnParams& p [[buffer(10)]],
+    constant SpecTreeMetaW8& tree [[buffer(11)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint head = gid.y;
+    uint s = gid.z;
+    uint total_heads = 2u * p.HK + p.HV;
+    if (head > total_heads || s >= tree.width || s >= p.S) {
+        return;
+    }
+
+    if (head == total_heads) {
+        if (lane < p.HV) {
+            size_t row = size_t(s) * size_t(p.in_stride);
+            size_t out_idx = size_t(s) * size_t(p.HV) + lane;
+            float av = float(proj_all[row + p.a_off + lane]) + float(dt_bias[lane]);
+            float sp = (av > 20.0f) ? av : log(1.0f + exp(av));
+            float a_exp = exp(float(a_log[lane]));
+            g_out[out_idx] = exp(-a_exp * sp);
+            float bv = float(proj_all[row + p.b_off + lane]);
+            beta_out[out_idx] = 1.0f / (1.0f + exp(-bv));
+        }
+        return;
+    }
+
+    uint conv_dim = total_heads * p.D;
+    uint keep = p.conv_k - 1u;
+    uint elems = p.D >> 5;
+    uint d_base = lane * elems;
+
+    // Precompute the `conv_k` ancestor tap sources for node `s` once (<= 4 taps).
+    int tap_node[8];
+    uint tap_hist[8];
+    for (uint k = 0u; k < p.conv_k; ++k) {
+        int cur = int(s);
+        uint steps = keep - k;
+        uint underflow = 0u;
+        for (uint st = 0u; st < steps; ++st) {
+            if (cur >= 0) {
+                cur = tree.parent[cur];
+                if (cur < 0) {
+                    underflow = 1u;
+                }
+            } else {
+                underflow += 1u;
+            }
+        }
+        tap_node[k] = cur;
+        tap_hist[k] = keep - underflow;
+    }
+
+    float vals[8];
+    float sum_sq = 0.0f;
+    for (uint i = 0u; i < elems; ++i) {
+        uint ch = head * p.D + d_base + i;
+        const device bfloat* cw = conv_w + size_t(ch) * size_t(p.conv_k);
+        float acc = 0.0f;
+        for (uint k = 0u; k < p.conv_k; ++k) {
+            float x_tap = (tap_node[k] >= 0)
+                ? float(proj_all[size_t(tap_node[k]) * size_t(p.in_stride) + ch])
+                : float(prev_conv_state[size_t(tap_hist[k]) * size_t(conv_dim) + ch]);
+            acc = fma(x_tap, float(cw[k]), acc);
+        }
+        float silu_v = acc / (1.0f + exp(-acc));
+        vals[i] = silu_v;
+        if (head < 2u * p.HK) {
+            sum_sq = fma(silu_v, silu_v, sum_sq);
+        }
+    }
+
+    if (head < p.HK) {
+        float scale = rsqrt(simd_sum(sum_sq) + 1e-6f) * rsqrt(float(p.D));
+        size_t out_base = (size_t(s) * size_t(p.HK) + size_t(head)) * size_t(p.D);
+        if (elems == 4u) {
+            *reinterpret_cast<device bfloat4*>(q_out + out_base + d_base) = bfloat4(
+                bfloat(vals[0] * scale), bfloat(vals[1] * scale),
+                bfloat(vals[2] * scale), bfloat(vals[3] * scale)
+            );
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                q_out[out_base + d_base + i] = bfloat(vals[i] * scale);
+            }
+        }
+    } else if (head < 2u * p.HK) {
+        uint kh = head - p.HK;
+        float scale = rsqrt(simd_sum(sum_sq) + 1e-6f);
+        size_t out_base = (size_t(s) * size_t(p.HK) + size_t(kh)) * size_t(p.D);
+        if (elems == 4u) {
+            *reinterpret_cast<device bfloat4*>(k_out + out_base + d_base) = bfloat4(
+                bfloat(vals[0] * scale), bfloat(vals[1] * scale),
+                bfloat(vals[2] * scale), bfloat(vals[3] * scale)
+            );
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                k_out[out_base + d_base + i] = bfloat(vals[i] * scale);
+            }
+        }
+    } else {
+        uint vh = head - 2u * p.HK;
+        size_t out_base = (size_t(s) * size_t(p.HV) + size_t(vh)) * size_t(p.D);
+        if (elems == 4u) {
+            *reinterpret_cast<device bfloat4*>(v_out + out_base + d_base) = bfloat4(
+                bfloat(vals[0]), bfloat(vals[1]), bfloat(vals[2]), bfloat(vals[3])
+            );
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                v_out[out_base + d_base + i] = bfloat(vals[i]);
+            }
+        }
+    }
+}
+
+// 9b. FP32 Topological Tree Gated-Delta Recurrence (`W <= 8`, `D = 128`, read-only state!).
+//     Grid: (32, D, HV), Threadgroup: (32, 4, 1) -> 4 value rows/TG, 16 KiB SRAM, 0 barriers!
+kernel void gdn_gated_delta_step_tree_w8_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device float* state_in [[buffer(5)]],
+    device bfloat* y_out [[buffer(6)]],
+    constant GdnParams& p [[buffer(7)]],
+    constant SpecTreeMetaW8& tree [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    threadgroup float st_tg[4u * 8u * 128u]; // 16 KiB
+    uint dv = gid.y;
+    uint hv = gid.z;
+    if (dv >= p.D || hv >= p.HV) {
+        return;
+    }
+
+    uint hk = hv / (p.HV / p.HK);
+    uint dk = p.D; // 128
+    uint k_stride = p.HK * dk;
+    uint v_stride = p.HV * dk;
+    uint w_lim = min(tree.width, 8u);
+
+    threadgroup float* my = st_tg + (size_t(tid.y) * 8u * 128u) + size_t(lane) * 4u;
+    size_t row_off = (size_t(hv) * size_t(dk) + size_t(dv)) * size_t(dk) + size_t(lane) * 4u;
+    float4 base = *reinterpret_cast<const device float4*>(state_in + row_off);
+
+    for (uint t = 0u; t < w_lim; ++t) {
+        int par = tree.parent[t];
+        float4 state;
+        if (par < 0) {
+            state = base;
+        } else {
+            size_t po = size_t(par) * 128u;
+            state = float4(my[po + 0u], my[po + 1u], my[po + 2u], my[po + 3u]);
+        }
+
+        float gt = g[size_t(t) * size_t(p.HV) + hv];
+        float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + size_t(lane) * 4u;
+        float4 qv = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off));
+        float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
+
+        state *= gt;
+        float kv_part = fma(state.x, kv.x, fma(state.y, kv.y, fma(state.z, kv.z, state.w * kv.w)));
+        float kv_mem = simd_sum(kv_part);
+        size_t v_idx = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv;
+        float delta = (float(v[v_idx]) - kv_mem) * bt;
+        state = fma(kv, float4(delta), state);
+        float y_part = fma(state.x, qv.x, fma(state.y, qv.y, fma(state.z, qv.z, state.w * qv.w)));
+        float y_val = simd_sum(y_part);
+        if (lane == 0u) {
+            y_out[v_idx] = bfloat(y_val);
+        }
+        size_t co = size_t(t) * 128u;
+        my[co + 0u] = state.x;
+        my[co + 1u] = state.y;
+        my[co + 2u] = state.z;
+        my[co + 3u] = state.w;
+    }
+}
+
+// 9c. INT8 Topological Tree Gated-Delta Recurrence (`W <= 8`, `D = 128`, read-only state!).
+kernel void gdn_gated_delta_step_int8_tree_w8_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    const device uchar* state_in [[buffer(5)]],
+    device bfloat* y_out [[buffer(6)]],
+    constant GdnParams& p [[buffer(7)]],
+    constant SpecTreeMetaW8& tree [[buffer(8)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    threadgroup float st_tg[4u * 8u * 128u];
+    uint dv = gid.y;
+    uint hv = gid.z;
+    if (dv >= p.D || hv >= p.HV) {
+        return;
+    }
+
+    uint hk = hv / (p.HV / p.HK);
+    uint dk = p.D;
+    uint k_stride = p.HK * dk;
+    uint v_stride = p.HV * dk;
+    uint w_lim = min(tree.width, 8u);
+
+    threadgroup float* my = st_tg + (size_t(tid.y) * 8u * 128u) + size_t(lane) * 4u;
+    size_t row_off = (size_t(hv) * size_t(dk) + size_t(dv)) * size_t(dk) + size_t(lane) * 4u;
+    float4 base = gdn_load_state4_int8(state_in, row_off, hv, dv, p.HV, dk);
+
+    for (uint t = 0u; t < w_lim; ++t) {
+        int par = tree.parent[t];
+        float4 state;
+        if (par < 0) {
+            state = base;
+        } else {
+            size_t po = size_t(par) * 128u;
+            state = float4(my[po + 0u], my[po + 1u], my[po + 2u], my[po + 3u]);
+        }
+
+        float gt = g[size_t(t) * size_t(p.HV) + hv];
+        float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + size_t(lane) * 4u;
+        float4 qv = float4(*reinterpret_cast<const device bfloat4*>(q + qk_off));
+        float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
+
+        state *= gt;
+        float kv_part = fma(state.x, kv.x, fma(state.y, kv.y, fma(state.z, kv.z, state.w * kv.w)));
+        float kv_mem = simd_sum(kv_part);
+        size_t v_idx = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv;
+        float delta = (float(v[v_idx]) - kv_mem) * bt;
+        state = fma(kv, float4(delta), state);
+        float y_part = fma(state.x, qv.x, fma(state.y, qv.y, fma(state.z, qv.z, state.w * qv.w)));
+        float y_val = simd_sum(y_part);
+        if (lane == 0u) {
+            y_out[v_idx] = bfloat(y_val);
+        }
+        size_t co = size_t(t) * 128u;
+        my[co + 0u] = state.x;
+        my[co + 1u] = state.y;
+        my[co + 2u] = state.z;
+        my[co + 3u] = state.w;
+    }
+}
+
+// 9d. Indexed-Row GDN State Replay (FP32, state-only update skipping `y_out` write!).
+//     Replays `tree.accepted_rows[0..tree.accepted_len]` in-place using `gdn_tree4` butterfly.
+kernel void gdn_gated_delta_replay_rows_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    device float* state_inout [[buffer(5)]],
+    constant GdnParams& p [[buffer(6)]],
+    constant SpecTreeMetaW8& tree [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    constexpr uint NR = 4u;
+    uint dv0 = gid.y * NR;
+    uint hv = gid.z;
+    if (dv0 >= p.D || hv >= p.HV) {
+        return;
+    }
+
+    uint hk = hv / (p.HV / p.HK);
+    uint dk = p.D;
+    uint k_stride = p.HK * dk;
+    uint v_stride = p.HV * dk;
+    uint n_acc = min(tree.accepted_len, 8u);
+
+    size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    float4 st[NR];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < NR; ++r) {
+        size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        st[r] = *reinterpret_cast<const device float4*>(state_inout + row_off);
+    }
+
+    for (uint step = 0u; step < n_acc; ++step) {
+        uint t = tree.accepted_rows[step];
+        float gt = g[size_t(t) * size_t(p.HV) + hv];
+        float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
+        float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
+        size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
+
+        float kv_p[NR];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            st[r] *= gt;
+            kv_p[r] = fma(st[r].x, kv.x, fma(st[r].y, kv.y, fma(st[r].z, kv.z, st[r].w * kv.w)));
+        }
+        float kv_m = gdn_tree4(kv_p[0], kv_p[1], kv_p[2], kv_p[3], lane);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            float kv_mem = simd_shuffle(kv_m, GDN_TREE_LANE(r));
+            float delta = (float(v[v_base + r]) - kv_mem) * bt;
+            st[r] = fma(kv, float4(delta), st[r]);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < NR; ++r) {
+        size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        *reinterpret_cast<device float4*>(state_inout + row_off) = st[r];
+    }
+}
+
+// 9e. Indexed-Row GDN State Replay (INT8, state-only update!).
+kernel void gdn_gated_delta_replay_rows_int8_native(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    const device float* g [[buffer(3)]],
+    const device float* beta [[buffer(4)]],
+    device uchar* state_inout [[buffer(5)]],
+    constant GdnParams& p [[buffer(6)]],
+    constant SpecTreeMetaW8& tree [[buffer(7)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    constexpr uint NR = 4u;
+    uint dv0 = gid.y * NR;
+    uint hv = gid.z;
+    if (dv0 >= p.D || hv >= p.HV) {
+        return;
+    }
+
+    uint hk = hv / (p.HV / p.HK);
+    uint dk = p.D;
+    uint k_stride = p.HK * dk;
+    uint v_stride = p.HV * dk;
+    uint n_acc = min(tree.accepted_len, 8u);
+
+    size_t st_head_base = size_t(hv) * size_t(dk) * size_t(dk);
+    float4 st[NR];
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < NR; ++r) {
+        size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        st[r] = gdn_load_state4_int8(state_inout, row_off, hv, dv0 + r, p.HV, dk);
+    }
+
+    for (uint step = 0u; step < n_acc; ++step) {
+        uint t = tree.accepted_rows[step];
+        float gt = g[size_t(t) * size_t(p.HV) + hv];
+        float bt = beta[size_t(t) * size_t(p.HV) + hv];
+        size_t qk_off = size_t(t) * size_t(k_stride) + size_t(hk) * size_t(dk) + lane * 4u;
+        float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
+        size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
+
+        float kv_p[NR];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            st[r] *= gt;
+            kv_p[r] = fma(st[r].x, kv.x, fma(st[r].y, kv.y, fma(st[r].z, kv.z, st[r].w * kv.w)));
+        }
+        float kv_m = gdn_tree4(kv_p[0], kv_p[1], kv_p[2], kv_p[3], lane);
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            float kv_mem = simd_shuffle(kv_m, GDN_TREE_LANE(r));
+            float delta = (float(v[v_base + r]) - kv_mem) * bt;
+            st[r] = fma(kv, float4(delta), st[r]);
+        }
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint r = 0u; r < NR; ++r) {
+        size_t row_off = st_head_base + size_t(dv0 + r) * size_t(dk) + lane * 4u;
+        gdn_store_state4_int8(state_inout, row_off, hv, dv0 + r, p.HV, dk, lane, st[r]);
+    }
+}

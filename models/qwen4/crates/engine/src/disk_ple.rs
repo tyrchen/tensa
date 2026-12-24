@@ -25,6 +25,7 @@ use std::{
 use half::bf16;
 use qwen4_rs_backend::{
     Backend, CommandList, DeviceBuffer, DeviceView, Placement, Qwen4Kernels, SafetensorsRepo,
+    SpecTreeMetaW8,
 };
 
 use crate::{
@@ -739,6 +740,111 @@ impl<B: Backend> DiskPleTable<B> {
             }
         }
         Self::write_buf_i32s(ple_nt_nxt, &new_tail)?;
+
+        let count_elems = u32::try_from(total_elems).map_err(|_| {
+            EngineError::InvalidInput("PLE staging elems exceed u32::MAX".to_owned())
+        })?;
+        pipes.copy_bf16_slice(
+            batch,
+            staging.slice(0, total_bytes)?,
+            ple_emb_v,
+            0,
+            0,
+            count_elems,
+        )?;
+        Ok(())
+    }
+
+    /// Tree-aware on-disk PLE lookup (`clade:DES-476` P3): computes n-gram hashes along each
+    /// node's ancestor path in `tree.parent` and leaves `ple_nt_cur` untouched.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_lookup_solo_tree_w8(
+        &self,
+        ctx: &B,
+        batch: &mut B::Batch,
+        pipes: &Qwen4Kernels<B>,
+        ple_nt_cur: &B::Buffer,
+        token_ids: B::View<'_>,
+        eos_token_id: i64,
+        ple_emb_v: B::View<'_>,
+        tree: SpecTreeMetaW8,
+        flush_prior_gpu: bool,
+    ) -> Result<()> {
+        if flush_prior_gpu {
+            let concurrent = pipes.tuning().concurrent_decode;
+            std::mem::replace(batch, ctx.begin_concurrent_batch(concurrent)?).commit_and_wait()?;
+        }
+
+        let s_len = tree.width as usize;
+        let prev_len = (self.core.ngram_size as usize).saturating_sub(1);
+        let prev_tail = Self::read_buf_i32s(ple_nt_cur, prev_len)?;
+        let ids = Self::read_view_i32s(token_ids, s_len)?;
+        let num_heads = self.core.num_heads as usize;
+        let head_dim = self.core.head_dim as usize;
+        let d_total = num_heads.saturating_mul(head_dim);
+        let total_elems = s_len.saturating_mul(d_total);
+        let total_bytes = total_elems.saturating_mul(2);
+
+        let heads_per_ngram = self.core.heads_per_ngram as usize;
+        let mut global_rows = Vec::with_capacity(s_len.saturating_mul(num_heads));
+        for (s, &t0_i32) in ids.iter().enumerate() {
+            let t0 = i64::from(t0_i32);
+            for h in 0..num_heads {
+                let target_order = 1 + (h / heads_per_ngram);
+                let mut mixed = t0.wrapping_mul(self.core.multipliers[0]);
+                let mut prev_tok = t0;
+                let mut cur = s as i32;
+                let mut underflow = 0_usize;
+                for (order, &mult) in self
+                    .core
+                    .multipliers
+                    .iter()
+                    .enumerate()
+                    .take(target_order + 1)
+                    .skip(1)
+                {
+                    if cur >= 0 {
+                        cur = tree.parent[cur as usize];
+                        if cur < 0 {
+                            underflow = 1;
+                        }
+                    } else {
+                        underflow += 1;
+                    }
+                    let raw_older = if cur >= 0 {
+                        i64::from(ids[cur as usize])
+                    } else {
+                        i64::from(prev_tail[prev_len.saturating_sub(underflow)])
+                    };
+                    let tok = if order >= 2 && prev_tok == eos_token_id {
+                        eos_token_id
+                    } else {
+                        raw_older
+                    };
+                    prev_tok = tok;
+                    mixed ^= tok.wrapping_mul(mult);
+                }
+                let sz = self.core.head_vocab_sizes[h];
+                let r = mixed.rem_euclid(sz);
+                let global_row = usize::try_from(self.core.head_offsets[h].saturating_add(r))
+                    .map_err(|_| EngineError::InvalidInput("negative PLE global_row".to_owned()))?;
+                global_rows.push(global_row);
+            }
+        }
+
+        let mut staging = self.staging_emb.lock().unwrap_or_else(|e| e.into_inner());
+        if staging.len_bytes() < total_bytes {
+            *staging = ctx.alloc_zeroed_buffer(total_bytes, Placement::Host)?;
+        }
+        {
+            let mut emb_u16 = vec![0_u16; total_elems];
+            self.pool
+                .execute_rows(&self.core, &global_rows, 1.0, &mut emb_u16)?;
+            let dst_bytes = &mut staging.as_mut_bytes()?[..total_bytes];
+            for (chunk, &u) in dst_bytes.as_chunks_mut::<2>().0.iter_mut().zip(&emb_u16) {
+                chunk.copy_from_slice(&u.to_le_bytes());
+            }
+        }
 
         let count_elems = u32::try_from(total_elems).map_err(|_| {
             EngineError::InvalidInput("PLE staging elems exceed u32::MAX".to_owned())

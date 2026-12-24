@@ -2001,3 +2001,313 @@ kernel void qsa_indexed_sdpa_q4_accum_gqa8_native(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Equal-Width `W <= 8` Tree-Verify QSA Kernels & Side-Branch KV Compaction
+//     (`clade:DES-476` P3).
+//     - `qsa_qk_norm_rope_kv_write_tree_w8_native`: applies RoPE at `offset + tree.depth[s]`
+//       (while writing K/V into cache slot `offset + s`) and optionally captures raw indexer
+//       keys `[W, idx_hd]` into `saved_idx_k` so `pending_k`/`block_keys` are updated cleanly
+//       ONLY along the accepted root-to-node path!
+//     - `qsa_dense_sdpa_gated_tree_w8_native`: attends to `t < offset` + tree ancestors
+//       `(tree.anc_mask[s] & (1u << (t - offset))) != 0`.
+//     - `qsa_compact_tree_kv_native`: race-free sequential in-place compaction when a side branch
+//       is accepted (`accepted_rows != [0..L)`).
+// ---------------------------------------------------------------------------
+
+struct SpecTreeMetaW8 {
+    uint width;
+    uint accepted_len;
+    int parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    uint accepted_rows[8];
+};
+
+// Grid: (32, HQ + 2 * HK + 1, W), Threadgroup: (32, 1, 1).
+// Extra slot `head_slot == HQ + 2 * HK` copies raw indexer key `[idx_meta.y]` from
+// `proj_all[s, idx_meta.x ..]` into `saved_idx_k[s, ..]` when `idx_meta.y > 0`.
+kernel void qsa_qk_norm_rope_kv_write_tree_w8_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* q_w [[buffer(1)]],
+    const device bfloat* k_w [[buffer(2)]],
+    device bfloat* q_out [[buffer(3)]],
+    device bfloat* k_cache [[buffer(4)]],
+    device bfloat* v_cache [[buffer(5)]],
+    device bfloat* saved_idx_k [[buffer(6)]],
+    constant QsaParams& p [[buffer(7)]],
+    constant SpecTreeMetaW8& tree [[buffer(8)]],
+    constant uint2& idx_meta [[buffer(9)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint head_slot = gid.y;
+    uint s = gid.z;
+    uint total_slots = p.HQ + 2u * p.HK;
+    if (s >= tree.width || s >= p.S || head_slot > total_slots) {
+        return;
+    }
+
+    size_t tok_base = size_t(s) * size_t(p.in_stride);
+    if (head_slot == total_slots) {
+        uint idx_k_off = idx_meta.x;
+        uint idx_hd = idx_meta.y;
+        if (idx_hd > 0u) {
+            const device bfloat* src = proj_all + tok_base + idx_k_off;
+            device bfloat* dst = saved_idx_k + size_t(s) * size_t(idx_hd);
+            for (uint d = lane; d < idx_hd; d += 32u) {
+                dst[d] = src[d];
+            }
+        }
+        return;
+    }
+
+    uint kv_pos = p.offset + s;
+    uint rope_pos = p.offset + tree.depth[s];
+
+    if (head_slot >= p.HQ + p.HK) {
+        uint vh = head_slot - (p.HQ + p.HK);
+        const device bfloat* v_in = proj_all + tok_base + p.v_off + size_t(vh) * size_t(p.D);
+        device bfloat* v_dst =
+            v_cache + (size_t(vh) * size_t(p.max_ctx) + size_t(kv_pos)) * size_t(p.D);
+        uint d4 = p.D >> 2;
+        const device bfloat4* vs4 = reinterpret_cast<const device bfloat4*>(v_in);
+        device bfloat4* vd4 = reinterpret_cast<device bfloat4*>(v_dst);
+        for (uint i = lane; i < d4; i += 32u) {
+            vd4[i] = vs4[i];
+        }
+        return;
+    }
+
+    bool is_q = (head_slot < p.HQ);
+    uint h_idx = is_q ? head_slot : (head_slot - p.HQ);
+    const device bfloat* in_ptr = is_q
+        ? (proj_all + tok_base + size_t(h_idx) * size_t(2u * p.D))
+        : (proj_all + tok_base + p.k_off + size_t(h_idx) * size_t(p.D));
+    const device bfloat* w_ptr = is_q ? q_w : k_w;
+    device bfloat* out_ptr = is_q
+        ? (q_out + (size_t(s) * size_t(p.HQ) + size_t(h_idx)) * size_t(p.D))
+        : (k_cache + (size_t(h_idx) * size_t(p.max_ctx) + size_t(kv_pos)) * size_t(p.D));
+
+    if (p.D == 256u && p.rotary_dim == 64u) {
+        float xv[8];
+        float sq = 0.0f;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) {
+            float v = float(in_ptr[lane + i * 32u]);
+            xv[i] = v;
+            sq = fma(v, v, sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) * (1.0f / 256.0f) + p.eps);
+        float x0 = xv[0] * inv_rms * float(w_ptr[lane]);
+        float x1 = xv[1] * inv_rms * float(w_ptr[lane + 32u]);
+        float angle = float(rope_pos) * exp2(float(lane) * p.log_theta_inv);
+        float c_val;
+        float s_val = sincos(angle, c_val);
+        out_ptr[lane] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[lane + 32u] = bfloat(x0 * s_val + x1 * c_val);
+        #pragma clang loop unroll(full)
+        for (uint i = 2u; i < 8u; ++i) {
+            uint d = lane + i * 32u;
+            out_ptr[d] = bfloat(xv[i] * inv_rms * float(w_ptr[d]));
+        }
+        return;
+    }
+
+    float sq = 0.0f;
+    for (uint d = lane; d < p.D; d += 32u) {
+        float v = float(in_ptr[d]);
+        sq = fma(v, v, sq);
+    }
+    float inv_rms = rsqrt(simd_sum(sq) / float(p.D) + p.eps);
+
+    float pos = float(rope_pos);
+    uint half_rot = p.rotary_dim >> 1;
+    for (uint j = lane; j < half_rot; j += 32u) {
+        float x0 = float(in_ptr[j]) * inv_rms * float(w_ptr[j]);
+        float x1 = float(in_ptr[j + half_rot]) * inv_rms * float(w_ptr[j + half_rot]);
+        float angle = pos * exp2(float(j) * p.log_theta_inv);
+        float c_val;
+        float s_val = sincos(angle, c_val);
+        out_ptr[j] = bfloat(x0 * c_val - x1 * s_val);
+        out_ptr[j + half_rot] = bfloat(x0 * s_val + x1 * c_val);
+    }
+    for (uint d = p.rotary_dim + lane; d < p.D; d += 32u) {
+        out_ptr[d] = bfloat(float(in_ptr[d]) * inv_rms * float(w_ptr[d]));
+    }
+}
+
+// Grid (threadgroups): (1, HQ, W), Threadgroup: (256, 1, 1).
+kernel void qsa_dense_sdpa_gated_tree_w8_native(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_cache [[buffer(1)]],
+    const device bfloat* v_cache [[buffer(2)]],
+    const device bfloat* proj_all [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant QsaParams& p [[buffer(5)]],
+    constant SpecTreeMetaW8& tree [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    constexpr uint NSG = 8u;
+    uint hq = tgid.y;
+    uint s = tgid.z;
+    if (hq >= p.HQ || s >= tree.width || s >= p.S) {
+        return;
+    }
+
+    uint group = p.HQ / p.HK;
+    uint hk = hq / group;
+    uint total_kv = p.offset + tree.width;
+    uint mask = tree.anc_mask[s];
+    uint elems = p.D >> 5;
+    uint d_off = lane * elems;
+
+    const device bfloat* q_ptr = q_in + (size_t(s) * size_t(p.HQ) + size_t(hq)) * size_t(p.D);
+    float qv[8];
+    float o_acc[8];
+    if (p.D == 256u) {
+        const device bfloat4* qp = reinterpret_cast<const device bfloat4*>(q_ptr + d_off);
+        bfloat4 q0 = qp[0]; bfloat4 q1 = qp[1];
+        qv[0] = float(q0.x) * p.scale; qv[1] = float(q0.y) * p.scale;
+        qv[2] = float(q0.z) * p.scale; qv[3] = float(q0.w) * p.scale;
+        qv[4] = float(q1.x) * p.scale; qv[5] = float(q1.y) * p.scale;
+        qv[6] = float(q1.z) * p.scale; qv[7] = float(q1.w) * p.scale;
+        #pragma clang loop unroll(full)
+        for (uint i = 0u; i < 8u; ++i) o_acc[i] = 0.0f;
+    } else {
+        for (uint i = 0u; i < elems; ++i) {
+            qv[i] = float(q_ptr[d_off + i]) * p.scale;
+            o_acc[i] = 0.0f;
+        }
+    }
+
+    size_t kv_head_base = size_t(hk) * size_t(p.max_ctx) * size_t(p.D);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    for (uint t = sg_id; t < total_kv; t += NSG) {
+        if (t >= p.offset) {
+            uint c = t - p.offset;
+            if ((mask & (1u << c)) == 0u) {
+                continue;
+            }
+        }
+        const device bfloat* kp = k_cache + kv_head_base + size_t(t) * size_t(p.D);
+        const device bfloat* vp = v_cache + kv_head_base + size_t(t) * size_t(p.D);
+
+        float dot = 0.0f;
+        if (p.D == 256u) {
+            const device bfloat4* k4 = reinterpret_cast<const device bfloat4*>(kp + d_off);
+            bfloat4 ka = k4[0]; bfloat4 kb = k4[1];
+            dot = fma(qv[0], float(ka.x), fma(qv[1], float(ka.y), fma(qv[2], float(ka.z),
+                  fma(qv[3], float(ka.w), fma(qv[4], float(kb.x), fma(qv[5], float(kb.y),
+                  fma(qv[6], float(kb.z), qv[7] * float(kb.w))))))));
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                dot = fma(qv[i], float(kp[d_off + i]), dot);
+            }
+        }
+        float score = simd_sum(dot);
+
+        float new_m = max(m_max, score);
+        float alpha = (l_sum > 0.0f) ? exp(m_max - new_m) : 0.0f;
+        float w = exp(score - new_m);
+        l_sum = fma(l_sum, alpha, w);
+        m_max = new_m;
+
+        if (p.D == 256u) {
+            const device bfloat4* v4 = reinterpret_cast<const device bfloat4*>(vp + d_off);
+            bfloat4 va = v4[0]; bfloat4 vb = v4[1];
+            o_acc[0] = fma(o_acc[0], alpha, w * float(va.x));
+            o_acc[1] = fma(o_acc[1], alpha, w * float(va.y));
+            o_acc[2] = fma(o_acc[2], alpha, w * float(va.z));
+            o_acc[3] = fma(o_acc[3], alpha, w * float(va.w));
+            o_acc[4] = fma(o_acc[4], alpha, w * float(vb.x));
+            o_acc[5] = fma(o_acc[5], alpha, w * float(vb.y));
+            o_acc[6] = fma(o_acc[6], alpha, w * float(vb.z));
+            o_acc[7] = fma(o_acc[7], alpha, w * float(vb.w));
+        } else {
+            for (uint i = 0u; i < elems; ++i) {
+                o_acc[i] = fma(o_acc[i], alpha, w * float(vp[d_off + i]));
+            }
+        }
+    }
+
+    threadgroup float tg_m[NSG];
+    threadgroup float tg_l[NSG];
+    threadgroup float tg_o[NSG][256];
+
+    if (lane == 0u) {
+        tg_m[sg_id] = m_max;
+        tg_l[sg_id] = l_sum;
+    }
+    for (uint i = 0u; i < elems; ++i) {
+        tg_o[sg_id][d_off + i] = o_acc[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_id == 0u) {
+        float g_max = -INFINITY;
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            if (tg_l[k] > 0.0f) {
+                g_max = max(g_max, tg_m[k]);
+            }
+        }
+        float g_l = 0.0f;
+        float scales[NSG];
+        #pragma clang loop unroll(full)
+        for (uint k = 0u; k < NSG; ++k) {
+            float sc = (tg_l[k] > 0.0f) ? exp(tg_m[k] - g_max) : 0.0f;
+            scales[k] = sc;
+            g_l = fma(tg_l[k], sc, g_l);
+        }
+        float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
+
+        const device bfloat* gate_ptr =
+            proj_all + size_t(s) * size_t(p.in_stride) + size_t(hq) * size_t(2u * p.D) + p.D;
+        device bfloat* out_ptr = out + size_t(s) * size_t(p.HQ * p.D) + size_t(hq) * size_t(p.D);
+
+        for (uint i = 0u; i < elems; ++i) {
+            uint d = d_off + i;
+            float acc = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint k = 0u; k < NSG; ++k) {
+                acc = fma(tg_o[k][d], scales[k], acc);
+            }
+            float gv = float(gate_ptr[d]);
+            float sig = 1.0f / (1.0f + exp(-gv));
+            out_ptr[d] = bfloat((acc * inv_l) * sig);
+        }
+    }
+}
+
+// Race-free sequential in-place KV compaction for side-branch accepts (`accepted_rows` strictly
+// increasing with `accepted_rows[i] >= i`).
+// Grid: (D, HK, 1), Threadgroup: (min(D, 256), 1, 1).
+kernel void qsa_compact_tree_kv_native(
+    device bfloat* k_cache [[buffer(0)]],
+    device bfloat* v_cache [[buffer(1)]],
+    constant QsaParams& p [[buffer(2)]],
+    constant SpecTreeMetaW8& tree [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint hk = gid.y;
+    if (d >= p.D || hk >= p.HK) {
+        return;
+    }
+    uint n_acc = min(tree.accepted_len, 8u);
+    size_t kv_head_base = size_t(hk) * size_t(p.max_ctx) * size_t(p.D);
+    for (uint i = 1u; i < n_acc; ++i) {
+        uint src_row = tree.accepted_rows[i];
+        if (src_row != i) {
+            size_t dst_idx = kv_head_base + size_t(p.offset + i) * size_t(p.D) + d;
+            size_t src_idx = kv_head_base + size_t(p.offset + src_row) * size_t(p.D) + d;
+            k_cache[dst_idx] = k_cache[src_idx];
+            v_cache[dst_idx] = v_cache[src_idx];
+        }
+    }
+}

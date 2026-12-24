@@ -645,3 +645,43 @@ pub struct GdnVarlenPrefillSlotDesc {
 }
 
 const _: () = assert!(std::mem::size_of::<GdnVarlenPrefillSlotDesc>() == 40);
+
+/// Equal-width `W <= 8` speculative draft-tree metadata (`clade:DES-476` P3).
+///
+/// 136 bytes, 4-byte aligned, shared verbatim by Metal tree-verify kernels (GDN, PLE, QSA) and
+/// indexed accepted-path commit/compaction kernels.
+///
+/// Row `0` is always the verified anchor (`parent[0] = -1, depth[0] = 0, anc_mask[0] = 1`).
+/// Rows `1..width` are in topological order (`0 <= parent[r] < r`) laid out main-path-first so
+/// main-chain accepts commit with O(1) zero-copy QSA KV trim.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct SpecTreeMetaW8 {
+    /// Active tree width `W` (`1..=8`, anchor + drafted nodes).
+    pub width: u32,
+    /// Number of accepted rows during indexed commit/replay (`1..=8`).
+    pub accepted_len: u32,
+    /// Parent row index per tree row (`parent[0] = -1`, `0 <= parent[r] < r`).
+    pub parent: [i32; 8],
+    /// Distance from anchor (`depth[0] = 0`, `depth[r] = depth[parent[r]] + 1`).
+    pub depth: [u32; 8],
+    /// Ancestor-or-self bitmask (`bit c` set iff `c` lies on root-to-`r` path).
+    pub anc_mask: [u32; 8],
+    /// Accepted tree row indices in ascending topological order (`accepted_rows[0] = 0`).
+    pub accepted_rows: [u32; 8],
+}
+
+impl Default for SpecTreeMetaW8 {
+    fn default() -> Self {
+        Self {
+            width: 1,
+            accepted_len: 1,
+            parent: [-1, 0, 1, 2, 3, 4, 5, 6],
+            depth: [0, 1, 2, 3, 4, 5, 6, 7],
+            anc_mask: [1, 3, 7, 15, 31, 63, 127, 255],
+            accepted_rows: [0, 1, 2, 3, 4, 5, 6, 7],
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<SpecTreeMetaW8>() == 136);

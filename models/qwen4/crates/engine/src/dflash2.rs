@@ -11,6 +11,8 @@
 //! All proposed tokens are non-authoritative hints verified losslessly by the target model.
 
 use std::{
+    cmp::Ordering as CmpOrdering,
+    collections::BinaryHeap,
     path::Path,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::Instant,
@@ -20,7 +22,7 @@ use qwen4_rs_backend::{
     Backend, BatchOptions, CommandList, DFlashAttnParams, DFlashConvParams, DFlashGemmParams,
     DFlashNormParams, DFlashRopeParams, DFlashSelectorParams, DFlashTopKEntry, DFlashTopKParams,
     DeviceBuffer, MxfpFormat, MxfpWeight, Placement, QuantWeight, Qwen4Kernels, SafetensorsRepo,
-    quantize_mxfp4_cpu,
+    SpecTreeMetaW8, quantize_mxfp4_cpu,
 };
 use serde_json::Value;
 
@@ -427,6 +429,269 @@ struct DiskCodebook {
     row_bytes: usize,
 }
 
+/// Equal-width (`W <= 8`) best-first speculative draft tree laid out main-path-first
+/// (`clade:DES-476` P3, inspired by `mlx-dspark/tree.py`).
+///
+/// Row `0` is always the verified anchor token (`parent[0] = -1, depth[0] = 0`); rows `1..W`
+/// are drafted nodes in DFS preorder with highest-probability children visited first.
+#[derive(Debug, Clone)]
+pub struct DraftTreeW8 {
+    /// Token IDs for each row (`tokens[0] == anchor_tok`, `tokens.len() <= 8`).
+    pub tokens: Vec<u32>,
+    /// Parent row index per row (`parent[0] = -1`, `0 <= parent[r] < r`).
+    pub parent: Vec<i32>,
+    /// Depth from root (`depth[0] = 0`, `depth[r] = depth[parent[r]] + 1`).
+    pub depth: Vec<u32>,
+    /// Ancestor-or-self bitmask (`bit c` set iff `c` lies on root-to-`r` path).
+    pub anc_mask: Vec<u32>,
+    /// Cumulative path log-probability for each row (`path_logprobs[0] = 0.0`, `<= 0.0`).
+    pub path_logprobs: Vec<f32>,
+}
+
+impl DraftTreeW8 {
+    /// Total verify width (`1` anchor + drafted nodes, `<= 8`).
+    #[must_use]
+    pub fn width(&self) -> usize {
+        self.tokens.len()
+    }
+
+    /// Number of drafted nodes (`width() - 1`).
+    #[must_use]
+    pub fn n_nodes(&self) -> usize {
+        self.tokens.len().saturating_sub(1)
+    }
+
+    /// Returns `true` when the tree is a single linear chain in row order (`parent[r] == r - 1`),
+    /// allowing the caller to execute the zero-overhead chain verify path!
+    #[must_use]
+    pub fn is_chain(&self) -> bool {
+        (1..self.tokens.len()).all(|r| self.parent[r] == (r as i32) - 1)
+    }
+
+    /// Converts tree geometry into GPU uniform metadata [`SpecTreeMetaW8`].
+    #[must_use]
+    pub fn to_meta(&self) -> SpecTreeMetaW8 {
+        let mut meta = SpecTreeMetaW8 {
+            width: self.tokens.len() as u32,
+            accepted_len: 1,
+            parent: [-1; 8],
+            depth: [0; 8],
+            anc_mask: [0; 8],
+            accepted_rows: [0, 1, 2, 3, 4, 5, 6, 7],
+        };
+        for r in 0..self.tokens.len().min(8) {
+            meta.parent[r] = self.parent[r];
+            meta.depth[r] = self.depth[r];
+            meta.anc_mask[r] = self.anc_mask[r];
+        }
+        meta
+    }
+
+    /// Returns a commit [`SpecTreeMetaW8`] populated with `accepted_rows` (plus whether side-branch
+    /// QSA KV compaction is required).
+    #[must_use]
+    pub fn commit_meta(&self, accepted_rows: &[u32]) -> (SpecTreeMetaW8, bool) {
+        let mut meta = self.to_meta();
+        let len = accepted_rows.len().min(8);
+        meta.accepted_len = len as u32;
+        let mut needs_compact = false;
+        for (i, &r) in accepted_rows.iter().take(len).enumerate() {
+            meta.accepted_rows[i] = r;
+            if r != (i as u32) {
+                needs_compact = true;
+            }
+        }
+        (meta, needs_compact)
+    }
+
+    /// Lossless greedy tree walk: starting from root `0`, follows the child matching
+    /// `target_preds[cur]` until none matches; returns `(accepted_rows, bonus_tok)`.
+    #[must_use]
+    pub fn walk(&self, target_preds: &[u32]) -> (Vec<u32>, u32) {
+        let mut cur = 0_usize;
+        let mut path = Vec::with_capacity(self.tokens.len());
+        path.push(0_u32);
+        loop {
+            let want = target_preds[cur];
+            let next_child = (cur + 1..self.tokens.len())
+                .find(|&c| self.parent[c] == (cur as i32) && self.tokens[c] == want);
+            match next_child {
+                Some(c) => {
+                    path.push(c as u32);
+                    cur = c;
+                }
+                None => return (path, want),
+            }
+        }
+    }
+}
+
+/// Result of one DFlash2 draft proposal step: either a zero-overhead linear chain or a branching
+/// equal-width `W <= 8` best-first tree.
+#[derive(Debug, Clone)]
+pub enum DraftProposal {
+    /// Linear draft chain (`proposed[0..k]` following `anchor_tok`).
+    Chain(Vec<u32>),
+    /// Branching equal-width `W <= 8` best-first tree (`!tree.is_chain()`).
+    Tree(DraftTreeW8),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct HeapEntry {
+    score: f32,
+    seq: u32,
+    parent_row: usize,
+    cand_idx: usize,
+}
+
+impl PartialEq for HeapEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.score.to_bits() == other.score.to_bits() && self.seq == other.seq
+    }
+}
+
+impl Eq for HeapEntry {}
+
+impl PartialOrd for HeapEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for HeapEntry {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        self.score
+            .total_cmp(&other.score)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+/// Builds a best-first top-`n_nodes` tree over the `[slots, 16, 16]` log-probability lattice
+/// (`cand_ids[slots * 16]`, `logprobs[(slot * 16 + parent_cand) * 16 + cand]`), then re-lays rows
+/// in main-path-first DFS preorder so main-chain accepts commit with O(1) zero-copy KV trim!
+#[must_use]
+pub fn build_best_first_tree_w8(
+    anchor: u32,
+    cand_ids: &[u32],
+    logprobs: &[f32],
+    slots: usize,
+    k: usize,
+    n_nodes: usize,
+) -> DraftTreeW8 {
+    let k_lim = k.min(16);
+    let cap_nodes = n_nodes.min(DFLASH2_MAX_BLOCK - 1);
+    let mut raw_tokens = Vec::with_capacity(cap_nodes + 1);
+    let mut raw_parent = Vec::with_capacity(cap_nodes + 1);
+    let mut raw_depth = Vec::with_capacity(cap_nodes + 1);
+    let mut raw_lp = Vec::with_capacity(cap_nodes + 1);
+
+    raw_tokens.push(anchor);
+    raw_parent.push(-1_i32);
+    raw_depth.push(0_u32);
+    raw_lp.push(0.0_f32);
+
+    let mut heap = BinaryHeap::new();
+    let mut seq = 0_u32;
+    if slots > 0 {
+        for (c, &lp) in logprobs.iter().enumerate().take(k_lim) {
+            if lp > -1e20 {
+                heap.push(HeapEntry {
+                    score: lp,
+                    seq,
+                    parent_row: 0,
+                    cand_idx: c,
+                });
+                seq += 1;
+            }
+        }
+    }
+
+    while let Some(top) = heap.pop() {
+        if raw_tokens.len() > cap_nodes {
+            break;
+        }
+        let d = (raw_depth[top.parent_row] as usize) + 1;
+        let tok = cand_ids[(d - 1) * 16 + top.cand_idx];
+        // Guarantee sibling token distinctness so `walk()` is unambiguous.
+        let dup_sibling = (1..raw_tokens.len())
+            .any(|r| raw_parent[r] == (top.parent_row as i32) && raw_tokens[r] == tok);
+        if dup_sibling {
+            continue;
+        }
+        let row = raw_tokens.len();
+        raw_tokens.push(tok);
+        raw_parent.push(top.parent_row as i32);
+        raw_depth.push(d as u32);
+        raw_lp.push(top.score);
+
+        if d < slots {
+            let row_base = (d * 16 + top.cand_idx) * 16;
+            for c2 in 0..k_lim {
+                let edge_lp = logprobs[row_base + c2];
+                if edge_lp > -1e20 {
+                    heap.push(HeapEntry {
+                        score: top.score + edge_lp,
+                        seq,
+                        parent_row: row,
+                        cand_idx: c2,
+                    });
+                    seq += 1;
+                }
+            }
+        }
+    }
+
+    main_path_first_relayout(&raw_tokens, &raw_parent, &raw_lp)
+}
+
+fn main_path_first_relayout(tokens: &[u32], parent: &[i32], path_lps: &[f32]) -> DraftTreeW8 {
+    let n = tokens.len();
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for r in 1..n {
+        kids[parent[r] as usize].push(r); // already pushed in descending best-first score order!
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut stack = Vec::with_capacity(n);
+    stack.push(0_usize);
+    while let Some(r) = stack.pop() {
+        order.push(r);
+        for &ch in kids[r].iter().rev() {
+            stack.push(ch);
+        }
+    }
+    let mut new_of = vec![0_usize; n];
+    for (new_r, &old_r) in order.iter().enumerate() {
+        new_of[old_r] = new_r;
+    }
+
+    let mut out_tokens = Vec::with_capacity(n);
+    let mut out_parent = Vec::with_capacity(n);
+    let mut out_depth = Vec::with_capacity(n);
+    let mut out_anc = Vec::with_capacity(n);
+    let mut out_lps = Vec::with_capacity(n);
+    for (new_r, &old_r) in order.iter().enumerate() {
+        out_tokens.push(tokens[old_r]);
+        out_lps.push(path_lps[old_r]);
+        if new_r == 0 {
+            out_parent.push(-1_i32);
+            out_depth.push(0_u32);
+            out_anc.push(1_u32);
+        } else {
+            let p_new = new_of[parent[old_r] as usize];
+            out_parent.push(p_new as i32);
+            out_depth.push(out_depth[p_new] + 1);
+            out_anc.push(out_anc[p_new] | (1_u32 << new_r));
+        }
+    }
+    DraftTreeW8 {
+        tokens: out_tokens,
+        parent: out_parent,
+        depth: out_depth,
+        anc_mask: out_anc,
+        path_logprobs: out_lps,
+    }
+}
+
 /// Online renewal-reward estimator (`Dinkelbach`) for DFlash2 draft verify depth (`0..=7`),
 /// learning per-depth empirical target verification costs `v(j)` and acceptance calibration.
 #[derive(Debug, Clone, Copy)]
@@ -567,6 +832,45 @@ impl DFlash2DepthModel {
         }
         best_j
     }
+
+    /// Selects tree node count `n in min_drafts..=path_logprobs.len()` maximizing Dinkelbach
+    /// renewal reward `E_tree[tokens(n)] - R * (draft_ms + v(n))` where each tree node `r`
+    /// contributes exact acceptance probability `exp(path_logprobs[r] * sharp)` (linearity of
+    /// expectation over mutually exclusive branches!).
+    #[must_use]
+    pub fn choose_tree_nodes(
+        &self,
+        path_logprobs: &[f32],
+        min_drafts: usize,
+        sharp: f32,
+        draft_ms: f32,
+    ) -> usize {
+        let rate = (self.ema_toks / self.ema_ms.max(0.5)).clamp(0.02, 2.5);
+        let min_step = 0.25 * self.v1_ms;
+        let mut best_n = min_drafts.min(path_logprobs.len());
+        let mut best_val = f32::NEG_INFINITY;
+        let mut expected = 1.0_f32;
+        let mut cur_v = 0.0_f32;
+        for n in 0..=path_logprobs.len() {
+            let base = self.verify_cost_ms(n);
+            cur_v = if n == 0 {
+                base
+            } else {
+                base.max(cur_v + min_step)
+            };
+            if n > 0 {
+                expected += (path_logprobs[n - 1] * sharp).exp().clamp(0.0, 1.0);
+            }
+            if n >= min_drafts {
+                let val = expected - rate * (draft_ms + cur_v);
+                if val > best_val {
+                    best_val = val;
+                    best_n = n;
+                }
+            }
+        }
+        best_n
+    }
 }
 
 /// Reusable per-request DFlash2 KV ring buffers, scratch buffers, and adaptive depth state.
@@ -604,6 +908,10 @@ pub struct DFlash2Session<B: Backend> {
     pub(crate) s_draft_ids: B::Buffer,
     pub(crate) s_draft_dist: B::Buffer,
     pub(crate) s_probs: B::Buffer,
+    /// Full selector lattice outputs (`cand_ids[8 * 16]` + `logprobs[8 * 16 * 16]`) for best-first
+    /// equal-width `W <= 8` draft trees (`clade:DES-476` P3).
+    s_lattice_ids: B::Buffer,
+    s_lattice_lps: B::Buffer,
     /// Number of target context tokens already ingested into `kv_ring`.
     fed: usize,
     /// Pending captured target feature rows (`[n_pending * concat_dim]` raw BF16 bits).
@@ -620,6 +928,8 @@ pub struct DFlash2Session<B: Backend> {
     ema_chosen: f32,
     full_accept_streak: u8,
     last_probs: [f32; DFLASH2_MAX_BLOCK],
+    last_tree_lps: [f32; DFLASH2_MAX_BLOCK],
+    last_was_tree: bool,
     last_proposed: usize,
 }
 
@@ -719,12 +1029,19 @@ impl<B: Backend> DFlash2Session<B> {
         if m == 0 {
             return;
         }
-        // Online cumulative acceptance sharpness calibration (matching Dinkelbach E[accepted]).
-        let mut cum = 1.0_f32;
+        // Online cumulative acceptance sharpness calibration (matching Dinkelbach E[accepted]
+        // for both chains and branching trees!).
         let mut pred = 0.0_f32;
-        for &p in &self.last_probs[..m] {
-            cum *= p.clamp(1e-6, 1.0).powf(self.sharp);
-            pred += cum;
+        if self.last_was_tree {
+            for &lp in &self.last_tree_lps[..m] {
+                pred += (lp * self.sharp).exp().clamp(0.0, 1.0);
+            }
+        } else {
+            let mut cum = 1.0_f32;
+            for &p in &self.last_probs[..m] {
+                cum *= p.clamp(1e-6, 1.0).powf(self.sharp);
+                pred += cum;
+            }
         }
         let err = (pred - (accepted as f32)) / ((m as f32) + 1.0);
         self.sharp = (self.sharp * (0.35 * err).exp()).clamp(0.5, 2.5);
@@ -750,6 +1067,7 @@ pub struct DFlash2Model<B: Backend> {
     succ_cb: CodebookStorage<B>,
     mask_embedding: Vec<f32>,
     use_selector: bool,
+    use_tree: bool,
     use_ring8: bool,
     vocab_subset: bool,
     throughput_sizing: bool,
@@ -978,6 +1296,9 @@ impl<B: Backend> DFlash2Model<B> {
         let throughput_sizing = !std::env::var("TENSA_DFLASH2_FULL_BLOCK")
             .ok()
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let use_tree = !std::env::var("TENSA_DFLASH2_TREE")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
 
         Ok(Self {
             config,
@@ -992,6 +1313,7 @@ impl<B: Backend> DFlash2Model<B> {
             succ_cb,
             mask_embedding,
             use_selector: true,
+            use_tree,
             use_ring8,
             vocab_subset: true,
             throughput_sizing,
@@ -1137,6 +1459,8 @@ impl<B: Backend> DFlash2Model<B> {
             s_draft_ids: alloc(max_m, 4, Placement::Host)?,
             s_draft_dist: alloc(max_m * DFLASH2_SPARSE_M, 8, Placement::Host)?,
             s_probs: alloc(max_m, 4, Placement::Host)?,
+            s_lattice_ids: alloc(max_m * 16, 4, Placement::Host)?,
+            s_lattice_lps: alloc(max_m * 16 * 16, 4, Placement::Host)?,
             fed: 0,
             pending: Vec::new(),
             concat_dim,
@@ -1149,6 +1473,8 @@ impl<B: Backend> DFlash2Model<B> {
             ema_chosen: c.max_drafts() as f32,
             full_accept_streak: 0,
             last_probs: [0.0; DFLASH2_MAX_BLOCK],
+            last_tree_lps: [0.0; DFLASH2_MAX_BLOCK],
+            last_was_tree: false,
             last_proposed: 0,
         })
     }
@@ -1314,6 +1640,7 @@ impl<B: Backend> DFlash2Model<B> {
         head_prefix: u32,
         head_tail_start: u32,
         out_verify_ids: Option<B::View<'_>>,
+        emit_lattice: bool,
         sampling: SamplingConfig,
         selector_seed: u32,
     ) -> Result<()> {
@@ -1650,7 +1977,6 @@ impl<B: Backend> DFlash2Model<B> {
         )?;
 
         if let (
-            Some(verify_ids_dst),
             CodebookStorage::GpuInt8 {
                 q: pred_q,
                 scales: pred_sc,
@@ -1659,9 +1985,8 @@ impl<B: Backend> DFlash2Model<B> {
                 q: succ_q,
                 scales: succ_sc,
             },
-        ) = (out_verify_ids, &self.pred_cb, &self.succ_cb)
+        ) = (&self.pred_cb, &self.succ_cb)
         {
-            batch.barrier()?;
             let vm_view = vocab_map.map(|vm| vm.compact_to_orig.view());
             let use_vm = u32::from(vm_view.is_some());
             let inv_temp = if sampling.is_greedy() {
@@ -1669,38 +1994,57 @@ impl<B: Backend> DFlash2Model<B> {
             } else {
                 1.0 / sampling.temperature
             };
-            pipes.dflash_selector_walk_i8(
-                batch,
-                sess.s_proj_bf16.view(),
-                sess.s_topk_out.view(),
-                pred_q.view(),
-                pred_sc.view(),
-                succ_q.view(),
-                succ_sc.view(),
-                vm_view,
-                verify_ids_dst,
-                sess.s_draft_ids.view(),
-                sess.s_draft_dist.view(),
-                sess.s_probs.view(),
-                DFlashSelectorParams {
-                    anchor_tok,
-                    drafts: drafts_u32,
-                    k: c.selector_top_k,
-                    rank: c.selector_rank,
-                    vocab_size: c.vocab_size as u32,
-                    use_vocab_map: use_vm,
-                    use_selector: u32::from(self.use_selector),
-                    sparse_m: DFLASH2_SPARSE_M as u32,
-                    inv_temp,
-                    top_p: sampling.top_p,
-                    min_p: sampling.min_p,
-                    top_k: sampling.top_k,
-                    rng_seed: selector_seed,
-                    pad0: 0,
-                    pad1: 0,
-                    pad2: 0,
-                },
-            )?;
+            let sel_params = DFlashSelectorParams {
+                anchor_tok,
+                drafts: drafts_u32,
+                k: c.selector_top_k,
+                rank: c.selector_rank,
+                vocab_size: c.vocab_size as u32,
+                use_vocab_map: use_vm,
+                use_selector: u32::from(self.use_selector),
+                sparse_m: DFLASH2_SPARSE_M as u32,
+                inv_temp,
+                top_p: sampling.top_p,
+                min_p: sampling.min_p,
+                top_k: sampling.top_k,
+                rng_seed: selector_seed,
+                pad0: 0,
+                pad1: 0,
+                pad2: 0,
+            };
+            if emit_lattice {
+                batch.barrier()?;
+                pipes.dflash_selector_lattice_i8(
+                    batch,
+                    sess.s_proj_bf16.view(),
+                    sess.s_topk_out.view(),
+                    pred_q.view(),
+                    pred_sc.view(),
+                    succ_q.view(),
+                    succ_sc.view(),
+                    vm_view,
+                    sess.s_lattice_ids.view(),
+                    sess.s_lattice_lps.view(),
+                    sel_params,
+                )?;
+            } else if let Some(verify_ids_dst) = out_verify_ids {
+                batch.barrier()?;
+                pipes.dflash_selector_walk_i8(
+                    batch,
+                    sess.s_proj_bf16.view(),
+                    sess.s_topk_out.view(),
+                    pred_q.view(),
+                    pred_sc.view(),
+                    succ_q.view(),
+                    succ_sc.view(),
+                    vm_view,
+                    verify_ids_dst,
+                    sess.s_draft_ids.view(),
+                    sess.s_draft_dist.view(),
+                    sess.s_probs.view(),
+                    sel_params,
+                )?;
+            }
         }
         Ok(())
     }
@@ -1783,6 +2127,7 @@ impl<B: Backend> DFlash2Model<B> {
             head_prefix,
             head_tail_start,
             Some(verify_ids_v),
+            false,
             sampling,
             selector_seed,
         )?;
@@ -1942,10 +2287,188 @@ impl<B: Backend> DFlash2Model<B> {
             }
             tokens.truncate(best_j);
         }
+        sess.last_was_tree = false;
         sess.last_proposed = tokens.len();
         sess.last_probs[..tokens.len()].copy_from_slice(&probs[..tokens.len()]);
         self.total_us.fetch_add(elapsed_us, Ordering::Relaxed);
         Ok(tokens)
+    }
+
+    /// Runs one DFlash2 draft proposal returning either a zero-overhead linear chain or a
+    /// branching equal-width `W <= 8` best-first tree (`clade:DES-476` P3).
+    ///
+    /// Automatically falls back to [`Self::propose_with_sampling`] when `allow_tree` is `false`,
+    /// `TENSA_DFLASH2_TREE=0`, stochastic sampling is active, or GPU INT8 codebooks are disabled.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn propose_tree_or_chain<F>(
+        &self,
+        ctx: &B,
+        pipes: &Qwen4Kernels<B>,
+        sess: &mut DFlash2Session<B>,
+        anchor_tok: u32,
+        anchor_emb: &[f32],
+        lm_head: &LinearWeight<B>,
+        vocab_map: Option<&VocabProjectionMap<B>>,
+        max_drafts: usize,
+        sampling: SamplingConfig,
+        selector_seed: u32,
+        allow_tree: bool,
+        overlap_fn: F,
+    ) -> Result<DraftProposal>
+    where
+        F: FnOnce(&mut B::Batch) -> Result<()>,
+    {
+        if !allow_tree
+            || !self.use_tree
+            || !sampling.is_greedy()
+            || !self.has_gpu_selector()
+            || max_drafts <= 1
+        {
+            return self
+                .propose_with_sampling(
+                    ctx,
+                    pipes,
+                    sess,
+                    anchor_tok,
+                    anchor_emb,
+                    lm_head,
+                    vocab_map,
+                    max_drafts,
+                    sampling,
+                    selector_seed,
+                    overlap_fn,
+                )
+                .map(DraftProposal::Chain);
+        }
+
+        let cap_drafts = max_drafts.min(self.max_drafts());
+        let c = &self.config;
+        let h = c.hidden_size as usize;
+        if anchor_emb.len() != h {
+            return Err(EngineError::InvalidInput(format!(
+                "DFlash2 anchor_emb len {} != hidden_size {h}",
+                anchor_emb.len()
+            )));
+        }
+        let drafts = if self.throughput_sizing && cap_drafts > 5 {
+            if sess.full_accept_streak > 0 {
+                sess.full_accept_streak -= 1;
+                cap_drafts
+            } else {
+                ((sess.ema_chosen + 2.5).ceil() as usize).clamp(4, cap_drafts)
+            }
+        } else {
+            cap_drafts
+        };
+
+        let started = Instant::now();
+        self.ingest_pending_up_to(ctx, pipes, sess, DFLASH2_MAX_BLOCK)?;
+        let tail_rows = sess.pending.len() / sess.concat_dim;
+        if tail_rows > 0 {
+            sess.s_ctx_bf16.write_slice(&sess.pending)?;
+        }
+
+        let block_len = self.backbone_len(drafts) as usize;
+        let mut blk = Vec::with_capacity(block_len * h);
+        blk.extend_from_slice(anchor_emb);
+        for _ in 1..block_len {
+            blk.extend_from_slice(&self.mask_embedding);
+        }
+        let blk_bf16: Vec<u16> = blk.iter().map(|&v| f32_to_bf16_bits(v)).collect();
+        sess.s_h.write_slice(&blk)?;
+        sess.s_h_bf16.write_slice(&blk_bf16)?;
+
+        sess.observe_tokens(&[anchor_tok]);
+        let active_vocab = lm_head.out_dim();
+        let (head_prefix, head_tail_start) =
+            if self.vocab_subset && vocab_map.is_none() && (active_vocab as usize) >= 163_840 {
+                select_bpe_prefix_tier(sess.seen_max_regular, sess.tail_start, active_vocab)
+            } else {
+                (0_u32, 0_u32)
+            };
+
+        let mut batch = ctx.begin(BatchOptions {
+            concurrent: true,
+            caller_keeps_alive: true,
+        })?;
+        overlap_fn(&mut batch)?;
+        self.encode_draft_graph(
+            pipes,
+            &mut batch,
+            sess,
+            anchor_tok,
+            tail_rows,
+            drafts,
+            lm_head,
+            vocab_map,
+            head_prefix,
+            head_tail_start,
+            None,
+            true,
+            SamplingConfig::default(),
+            selector_seed,
+        )?;
+        batch.commit_and_wait()?;
+
+        sess.fed += tail_rows;
+        sess.pending.clear();
+        self.ingest_tokens.fetch_add(tail_rows, Ordering::Relaxed);
+        self.calls.fetch_add(1, Ordering::Relaxed);
+
+        let mut cand_ids = vec![0_u32; drafts * 16];
+        let mut logprobs = vec![-1e30_f32; drafts * 16 * 16];
+        sess.s_lattice_ids.read_into(&mut cand_ids)?;
+        sess.s_lattice_lps.read_into(&mut logprobs)?;
+
+        // First expand the full `drafts`-node best-first frontier to obtain exact per-node
+        // path log-probabilities in best-first order, then size via Dinkelbach renewal reward!
+        let k_lim = c.selector_top_k as usize;
+        let full_tree =
+            build_best_first_tree_w8(anchor_tok, &cand_ids, &logprobs, drafts, k_lim, drafts);
+        let mut sorted_lps: Vec<f32> = full_tree.path_logprobs[1..].to_vec();
+        sorted_lps.sort_by(|a, b| b.total_cmp(a));
+
+        let elapsed_us = started.elapsed().as_micros() as u64;
+        let elapsed_ms = (elapsed_us as f32) * 1e-3;
+        sess.est_draft_ms = 0.8 * sess.est_draft_ms + 0.2 * elapsed_ms.clamp(0.3, 12.0);
+        sess.depth_model.last_draft_ms = elapsed_ms.clamp(0.3, 12.0);
+
+        let chosen_n = if self.throughput_sizing && !sorted_lps.is_empty() {
+            let best_n =
+                sess.depth_model
+                    .choose_tree_nodes(&sorted_lps, 1, sess.sharp, sess.est_draft_ms);
+            sess.ema_chosen = 0.72 * sess.ema_chosen + 0.28 * (best_n as f32);
+            if best_n == drafts && drafts < cap_drafts {
+                sess.full_accept_streak = sess.full_accept_streak.max(1);
+            }
+            best_n
+        } else {
+            full_tree.n_nodes()
+        };
+
+        let tree = if chosen_n == full_tree.n_nodes() {
+            full_tree
+        } else {
+            build_best_first_tree_w8(anchor_tok, &cand_ids, &logprobs, drafts, k_lim, chosen_n)
+        };
+        let n_nodes = tree.n_nodes();
+        sess.last_was_tree = true;
+        sess.last_proposed = n_nodes;
+        for (i, &lp) in tree.path_logprobs[1..]
+            .iter()
+            .take(DFLASH2_MAX_BLOCK)
+            .enumerate()
+        {
+            sess.last_tree_lps[i] = lp;
+        }
+        self.drafted_tokens.fetch_add(n_nodes, Ordering::Relaxed);
+        self.total_us.fetch_add(elapsed_us, Ordering::Relaxed);
+
+        if tree.is_chain() {
+            Ok(DraftProposal::Chain(tree.tokens[1..].to_vec()))
+        } else {
+            Ok(DraftProposal::Tree(tree))
+        }
     }
 
     fn read_codebook_row(
@@ -2816,5 +3339,62 @@ mod tests {
                 probs[p]
             );
         }
+    }
+
+    #[test]
+    fn test_should_build_best_first_tree_w8_and_walk_branches() {
+        // 1. Confident lattice must degenerate to a zero-overhead linear chain!
+        let mut cands = vec![0_u32; 4 * 16];
+        let mut lps = vec![-1e30_f32; 4 * 16 * 16];
+        for s in 0..4 {
+            cands[s * 16] = (100 + s) as u32;
+            cands[s * 16 + 1] = (200 + s) as u32;
+            for p in 0..16 {
+                lps[(s * 16 + p) * 16] = (0.95_f32).ln();
+                lps[(s * 16 + p) * 16 + 1] = (0.05_f32).ln();
+            }
+        }
+        let chain = super::build_best_first_tree_w8(42, &cands, &lps, 4, 2, 4);
+        assert!(chain.is_chain());
+        assert_eq!(chain.tokens, vec![42, 100, 101, 102, 103]);
+
+        // 2. Ambiguous root (0.55 vs 0.45) must fork and lay out main path first!
+        let mut lps2 = vec![-1e30_f32; 4 * 16 * 16];
+        lps2[0] = (0.55_f32).ln();
+        lps2[1] = (0.45_f32).ln();
+        // Both root children have confident single continuations (0.90)
+        lps2[16 * 16] = (0.90_f32).ln();
+        lps2[(16 + 1) * 16 + 1] = (0.90_f32).ln();
+        lps2[32 * 16] = (0.90_f32).ln();
+        let tree = super::build_best_first_tree_w8(42, &cands, &lps2, 3, 2, 4);
+        assert!(!tree.is_chain());
+        assert_eq!(tree.width(), 5);
+        // Main path 42 -> 100 -> 101 -> 102 occupies rows 0, 1, 2, 3 contiguously;
+        // side branch 42 -> 200 occupies row 4 (parent == 0)!
+        assert_eq!(tree.tokens[0], 42);
+        assert_eq!(tree.tokens[1], 100);
+        assert_eq!(tree.parent[1], 0);
+        assert_eq!(tree.parent[2], 1);
+        assert_eq!(tree.tokens[4], 200);
+        assert_eq!(tree.parent[4], 0);
+        assert_eq!(tree.depth[4], 1);
+        assert_eq!(tree.anc_mask[4], (1 << 0) | (1 << 4));
+
+        // Main-chain accept requires NO KV compaction!
+        let preds_main = [100_u32, 101, 999, 0, 0];
+        let (rows_m, bonus_m) = tree.walk(&preds_main);
+        assert_eq!(rows_m, vec![0, 1, 2]);
+        assert_eq!(bonus_m, 999);
+        assert!(!tree.commit_meta(&rows_m).1);
+
+        // Side-branch accept (42 -> 200, then bonus 777) flags KV compaction!
+        let preds_side = [200_u32, 0, 0, 0, 777];
+        let (rows_s, bonus_s) = tree.walk(&preds_side);
+        assert_eq!(rows_s, vec![0, 4]);
+        assert_eq!(bonus_s, 777);
+        let (meta_s, needs_compact) = tree.commit_meta(&rows_s);
+        assert!(needs_compact);
+        assert_eq!(meta_s.accepted_len, 2);
+        assert_eq!(&meta_s.accepted_rows[..2], &[0, 4]);
     }
 }

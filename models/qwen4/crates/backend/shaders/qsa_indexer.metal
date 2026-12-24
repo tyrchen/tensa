@@ -807,3 +807,98 @@ kernel void qsa_indexer_score_blocks_q8_gemm_native(
     }
 #endif
 }
+
+// ---------------------------------------------------------------------------
+// 5. Indexed-Row QSA Indexer Block Key Update (`clade:DES-476` P3)
+//    Reads densely captured raw indexer keys `saved_idx_k[W, head_dim]` along
+//    `tree.accepted_rows[0..tree.accepted_len]` so `pending_k` and `block_keys` stay bit-exact
+//    after any tree accept (main chain OR side branch)!
+//    Grid: (32, max(num_new_blocks, 1), 1), Threadgroup: (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+struct SpecTreeMetaW8 {
+    uint width;
+    uint accepted_len;
+    int parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    uint accepted_rows[8];
+};
+
+kernel void qsa_indexer_update_blocks_rows_native(
+    const device bfloat* saved_idx_k [[buffer(0)]],
+    const device bfloat* k_norm_w [[buffer(1)]],
+    device bfloat* pending_k [[buffer(2)]],
+    device bfloat* block_keys [[buffer(3)]],
+    constant IndexerParams& p [[buffer(4)]],
+    constant SpecTreeMetaW8& tree [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint prev_blocks = p.prev_offset / p.r;
+    uint new_blocks = p.n_blocks - prev_blocks;
+    uint elems = p.head_dim >> 5;
+    uint b_rel = gid.y;
+
+    if (b_rel < new_blocks) {
+        uint block_idx = prev_blocks + b_rel;
+        uint first_tok = block_idx * p.r;
+        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float inv_r = 1.0f / float(p.r);
+
+        for (uint j = 0u; j < p.r; ++j) {
+            uint global_t = first_tok + j;
+            const device bfloat* src_ptr;
+            if (global_t < p.prev_offset) {
+                uint pend_slot = global_t - prev_blocks * p.r;
+                src_ptr = pending_k + size_t(pend_slot) * size_t(p.head_dim);
+            } else {
+                uint acc_step = global_t - p.prev_offset;
+                uint local_s = tree.accepted_rows[acc_step];
+                src_ptr = saved_idx_k + size_t(local_s) * size_t(p.head_dim);
+            }
+            for (uint i = 0u; i < elems; ++i) {
+                pooled[i] += float(src_ptr[lane + i * 32u]) * inv_r;
+            }
+        }
+
+        float sq = 0.0f;
+        for (uint i = 0u; i < elems; ++i) {
+            sq = fma(pooled[i], pooled[i], sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps);
+
+        device bfloat* dst = block_keys + size_t(block_idx) * size_t(p.head_dim);
+        float n0 = pooled[0] * inv_rms * float(k_norm_w[lane]);
+        float n1 = pooled[1] * inv_rms * float(k_norm_w[lane + 32u]);
+        float n2 = pooled[2] * inv_rms * float(k_norm_w[lane + 64u]);
+        float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
+
+        float pos = float(block_idx) * float(p.r);
+        float angle = pos * exp2(float(lane) * p.log_theta_inv);
+        float cv;
+        float sv = sincos(angle, cv);
+        dst[lane]      = bfloat(n0 * cv - n1 * sv);
+        dst[lane + 32] = bfloat(n0 * sv + n1 * cv);
+        dst[lane + 64] = bfloat(n2);
+        dst[lane + 96] = bfloat(n3);
+    }
+
+    if (b_rel == 0u) {
+        uint new_offset = p.prev_offset + tree.accepted_len;
+        uint tail_start = p.n_blocks * p.r;
+        uint tail_len = new_offset - tail_start;
+        for (uint j = 0u; j < tail_len; ++j) {
+            uint global_t = tail_start + j;
+            if (global_t >= p.prev_offset) {
+                uint acc_step = global_t - p.prev_offset;
+                uint local_s = tree.accepted_rows[acc_step];
+                const device bfloat* src_ptr = saved_idx_k + size_t(local_s) * size_t(p.head_dim);
+                device bfloat* dst_p = pending_k + size_t(j) * size_t(p.head_dim);
+                for (uint i = 0u; i < elems; ++i) {
+                    dst_p[lane + i * 32u] = src_ptr[lane + i * 32u];
+                }
+            }
+        }
+    }
+}

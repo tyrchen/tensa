@@ -547,3 +547,140 @@ kernel void ple_short_conv_add_batched_native(
             : cur_in;
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7. Equal-Width `W <= 8` Tree-Aware PLE N-gram Hash Lookup & Dilated Short Conv
+//    (`clade:DES-476` P3). Leaves `prev_tail` & `prev_conv_state` untouched; deferred
+//    commit via `ple_state_rollback_rows_native` updates them from `accepted_rows`.
+// ---------------------------------------------------------------------------
+
+struct SpecTreeMetaW8 {
+    uint width;
+    uint accepted_len;
+    int parent[8];
+    uint depth[8];
+    uint anc_mask[8];
+    uint accepted_rows[8];
+};
+
+kernel void ple_ngram_hash_lookup_tree_w8_native(
+    const device int* prev_tail [[buffer(0)]],
+    const device int* token_ids [[buffer(1)]],
+    const device long* mults [[buffer(2)]],
+    const device long* head_sizes [[buffer(3)]],
+    const device long* head_row_offs [[buffer(4)]],
+    const device uchar* table_w [[buffer(5)]],
+    const device bfloat* table_s [[buffer(6)]],
+    const device bfloat* table_b [[buffer(7)]],
+    device bfloat* emb_out [[buffer(8)]],
+    constant PleHashParams& p [[buffer(9)]],
+    constant SpecTreeMetaW8& tree [[buffer(10)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint h = gid.y;
+    uint s = gid.z;
+    if (d >= p.head_dim || h >= p.num_heads || s >= tree.width || s >= p.S) {
+        return;
+    }
+
+    uint prev_len = p.ngram_size - 1u;
+    uint target_order = 1u + (h / p.heads_per_ngram);
+    long t0 = long(token_ids[s]);
+    long mixed = t0 * mults[0];
+    long prev_tok = t0;
+    int cur = int(s);
+    uint underflow = 0u;
+    for (uint order = 1u; order <= target_order; ++order) {
+        if (cur >= 0) {
+            cur = tree.parent[cur];
+            if (cur < 0) {
+                underflow = 1u;
+            }
+        } else {
+            underflow += 1u;
+        }
+        long raw_older = (cur >= 0)
+            ? long(token_ids[cur])
+            : long(prev_tail[prev_len - underflow]);
+        long tok = (order >= 2u && prev_tok == p.eos_token_id) ? p.eos_token_id : raw_older;
+        prev_tok = tok;
+        mixed = mixed ^ (tok * mults[order]);
+    }
+    long sz = head_sizes[h];
+    long r = mixed % sz;
+    if (r < 0) {
+        r += sz;
+    }
+
+    size_t global_row = size_t(head_row_offs[h] + r);
+    size_t row_bytes = (size_t(p.head_dim) * size_t(p.bits)) >> 3;
+    uint n_groups = p.head_dim / p.group_size;
+    uint g_idx = d / p.group_size;
+
+    const device uchar* wp = table_w + global_row * row_bytes;
+    uint q = 0u;
+    if (p.bits == 4u) {
+        uchar bv = wp[d >> 1];
+        q = (d & 1u) ? ((bv >> 4) & 0xFu) : (bv & 0xFu);
+    } else if (p.bits == 3u) {
+        uint grp = d >> 3;
+        uint rem = d & 7u;
+        const device uchar* ptr = wp + grp * 3u;
+        uint bits24 = uint(ptr[0]) | (uint(ptr[1]) << 8) | (uint(ptr[2]) << 16);
+        q = (bits24 >> (rem * 3u)) & 0x7u;
+    } else if (p.bits == 8u) {
+        q = uint(wp[d]);
+    }
+    float sc = float(table_s[global_row * size_t(n_groups) + g_idx]);
+    float bi = float(table_b[global_row * size_t(n_groups) + g_idx]);
+    float val = fma(float(q), sc, bi) * p.weight_scale;
+
+    emb_out[size_t(s) * size_t(p.num_heads * p.head_dim) + size_t(h) * size_t(p.head_dim) + d] =
+        bfloat(val);
+}
+
+kernel void ple_short_conv_add_tree_w8_native(
+    const device bfloat* conv_in [[buffer(0)]],
+    const device bfloat* gated [[buffer(1)]],
+    const device bfloat* prev_conv_state [[buffer(2)]],
+    const device bfloat* conv_w [[buffer(3)]],
+    device bfloat* hidden_inout [[buffer(4)]],
+    constant PleGateParams& p [[buffer(5)]],
+    constant SpecTreeMetaW8& tree [[buffer(6)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint ch = gid.x;
+    uint s = gid.y;
+    uint dim = p.HC * p.D;
+    if (ch >= dim || s >= tree.width || s >= p.S) {
+        return;
+    }
+
+    uint keep = (p.conv_k - 1u) * p.dilation;
+    const device bfloat* cw = conv_w + size_t(ch) * size_t(p.conv_k);
+
+    float acc = 0.0f;
+    for (uint k = 0u; k < p.conv_k; ++k) {
+        int cur = int(s);
+        uint steps = (p.conv_k - 1u - k) * p.dilation;
+        uint underflow = 0u;
+        for (uint st = 0u; st < steps; ++st) {
+            if (cur >= 0) {
+                cur = tree.parent[cur];
+                if (cur < 0) {
+                    underflow = 1u;
+                }
+            } else {
+                underflow += 1u;
+            }
+        }
+        float tap = (cur >= 0)
+            ? float(conv_in[size_t(cur) * size_t(dim) + ch])
+            : float(prev_conv_state[size_t(keep - underflow) * size_t(dim) + ch]);
+        acc = fma(tap, float(cw[k]), acc);
+    }
+    float sc_v = acc / (1.0f + exp(-acc));
+    size_t idx = size_t(s) * size_t(dim) + ch;
+    hidden_inout[idx] = bfloat(float(hidden_inout[idx]) + float(gated[idx]) + sc_v);
+}
