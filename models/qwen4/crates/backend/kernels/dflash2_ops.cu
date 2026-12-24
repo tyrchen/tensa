@@ -1191,3 +1191,524 @@ Q4_KERNEL dflash_swiglu_elem_bf16(
     const float y = q4_silu(g) * q4_bf16_to_f32(up[gid]);
     out_bf16[gid] = q4_f32_to_bf16(y);
 }
+
+// ---------------------------------------------------------------------------
+// 11. RING8 INT8 DFlash2 Context KV Ring + Single-Sync GPU CandidateSelector
+//     (`clade:DES-476` P1)
+// ---------------------------------------------------------------------------
+namespace dflash2_detail {
+
+struct DFlashSelectorParams {
+    uint anchor_tok;
+    uint drafts;
+    uint k;
+    uint rank;
+    uint vocab_size;
+    uint use_vocab_map;
+    uint use_selector;
+    uint sparse_m;
+    float inv_temp;
+    float top_p;
+    float min_p;
+    uint top_k;
+    uint rng_seed;
+    uint pad0;
+    uint pad1;
+    uint pad2;
+};
+
+__device__ __forceinline__ float4 load_i8x4_f32(const int8_t* p, const float sc) {
+    const uint u = __ldg(reinterpret_cast<const uint*>(p));
+    return make_float4(
+        static_cast<float>(static_cast<int8_t>(u & 0xffu)) * sc,
+        static_cast<float>(static_cast<int8_t>((u >> 8) & 0xffu)) * sc,
+        static_cast<float>(static_cast<int8_t>((u >> 16) & 0xffu)) * sc,
+        static_cast<float>(static_cast<int8_t>((u >> 24) & 0xffu)) * sc
+    );
+}
+
+__device__ __forceinline__ int8_t quant_i8_sym(const float v) {
+    const float c = fminf(fmaxf(rintf(v), -127.0f), 127.0f);
+    return static_cast<int8_t>(static_cast<int>(c));
+}
+
+__device__ __forceinline__ float dflash_philox_u01(uint seed, uint salt, uint key) {
+    uint hi = seed ^ (salt * 0x9E3779B9u);
+    uint lo = key + 0xBB67AE85u;
+#pragma unroll
+    for (uint r = 0u; r < 4u; ++r) {
+        const unsigned long long prod =
+            static_cast<unsigned long long>(lo) * 0xD256D193ull;
+        lo = static_cast<uint>(prod >> 32) ^ hi ^ (seed + r * 0x9E3779B9u);
+        hi = static_cast<uint>(prod);
+    }
+    const uint bits = (hi ^ lo) >> 8;
+    const float u = (static_cast<float>(bits) + 0.5f) * (1.0f / 16777216.0f);
+    return fminf(fmaxf(u, 1e-7f), 1.0f - 1e-7f);
+}
+
+}  // namespace dflash2_detail
+
+// 11a. Context KV write -> symmetric INT8 `[2, ring_cap, nk*hd]` + per-(pos, head) FP32 scale.
+Q4_KERNEL dflash_ctx_kv_write_i8(
+    Q4_GRID_PARAM,
+    const ushort* __restrict__ ck,
+    const ushort* __restrict__ cv,
+    const ushort* __restrict__ k_norm,
+    int8_t* __restrict__ kv_cache_i8,
+    float* __restrict__ kv_scales,
+    const dflash2_detail::DFlashRopeParams p
+) {
+    (void)q4_threads_per_grid;
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint h = tgid.x;
+    const uint t = tgid.y;
+    if (h >= p.nk || t >= p.count) return;
+    const uint lane = thread_index_in_simdgroup();
+    const uint kv_dim = p.nk * p.hd;
+    const uint abs_pos = p.pos_base + t;
+    const uint slot = abs_pos % p.ring_cap;
+
+    const ushort* k_src = ck + static_cast<unsigned long long>(t) * kv_dim + h * p.hd;
+    const ushort* v_src = cv + static_cast<unsigned long long>(t) * kv_dim + h * p.hd;
+    int8_t* k_dst = kv_cache_i8 + static_cast<unsigned long long>(slot) * kv_dim + h * p.hd;
+    int8_t* v_dst = kv_cache_i8 + static_cast<unsigned long long>(p.ring_cap + slot) * kv_dim + h * p.hd;
+
+    float ss = 0.0f;
+    for (uint i = lane; i < p.hd; i += 32u) {
+        const float v = q4_bf16_to_f32(k_src[i]);
+        ss = fmaf(v, v, ss);
+    }
+    const float inv = rsqrtf(simd_sum(ss) / static_cast<float>(p.hd) + p.eps);
+    const uint half_d = p.hd >> 1;
+    const float neg_log2_step = -log2f(p.theta) / static_cast<float>(half_d);
+
+    float kr_lo[2] = {0.0f, 0.0f};
+    float kr_hi[2] = {0.0f, 0.0f};
+    float k_max = 0.0f;
+    for (uint j = 0u; j < 2u; ++j) {
+        const uint i = lane + j * 32u;
+        if (i < half_d) {
+            const float a = q4_bf16_to_f32(k_src[i]) * inv * q4_bf16_to_f32(k_norm[i]);
+            const float b = q4_bf16_to_f32(k_src[i + half_d]) * inv * q4_bf16_to_f32(k_norm[i + half_d]);
+            const float angle = static_cast<float>(abs_pos) * exp2f(static_cast<float>(i) * neg_log2_step);
+            float sn, cs;
+            __sincosf(angle, &sn, &cs);
+            const float r0 = a * cs - b * sn;
+            const float r1 = a * sn + b * cs;
+            kr_lo[j] = r0;
+            kr_hi[j] = r1;
+            k_max = fmaxf(k_max, fmaxf(fabsf(r0), fabsf(r1)));
+        }
+    }
+    const float k_sc = fmaxf(simd_max(k_max) / 127.0f, 1e-8f);
+    const float k_inv_sc = 1.0f / k_sc;
+    for (uint j = 0u; j < 2u; ++j) {
+        const uint i = lane + j * 32u;
+        if (i < half_d) {
+            k_dst[i] = dflash2_detail::quant_i8_sym(kr_lo[j] * k_inv_sc);
+            k_dst[i + half_d] = dflash2_detail::quant_i8_sym(kr_hi[j] * k_inv_sc);
+        }
+    }
+
+    float vv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float v_max = 0.0f;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint i = lane + j * 32u;
+        if (i < p.hd) {
+            const float val = q4_bf16_to_f32(v_src[i]);
+            vv[j] = val;
+            v_max = fmaxf(v_max, fabsf(val));
+        }
+    }
+    const float v_sc = fmaxf(simd_max(v_max) / 127.0f, 1e-8f);
+    const float v_inv_sc = 1.0f / v_sc;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint i = lane + j * 32u;
+        if (i < p.hd) {
+            v_dst[i] = dflash2_detail::quant_i8_sym(vv[j] * v_inv_sc);
+        }
+    }
+    if (lane == 0u) {
+        kv_scales[static_cast<unsigned long long>(slot) * p.nk + h] = k_sc;
+        kv_scales[static_cast<unsigned long long>(p.ring_cap + slot) * p.nk + h] = v_sc;
+    }
+}
+
+// 11b. Vectorized 8-stripe fused BF16 Q/K RMSNorm + NeoX RoPE + GQA over RING8 INT8 KV ring.
+Q4_KERNEL dflash_attn_gqa_i8(
+    Q4_GRID_PARAM,
+    const ushort* __restrict__ q,
+    const int8_t* __restrict__ kv_cache_i8,
+    const float* __restrict__ kv_scales,
+    const ushort* __restrict__ pk,
+    const ushort* __restrict__ pv,
+    ushort* __restrict__ out_bf16,
+    const ushort* __restrict__ q_norm,
+    const ushort* __restrict__ k_norm,
+    const dflash2_detail::DFlashAttnParams p
+) {
+    (void)q4_threads_per_grid;
+    constexpr uint STRIPES = 8u;
+    __shared__ float tg_acc[STRIPES * 128];
+    __shared__ float tg_pk[8 * 128];
+    __shared__ float tg_q[128];
+    __shared__ float tg_best[STRIPES];
+    __shared__ float tg_sum[STRIPES];
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint h = tgid.x;
+    const uint b = tgid.y;
+    if (h >= p.nq || b >= p.block_len) return;
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg = simdgroup_index_in_threadgroup();
+    const uint kv_h = h / (p.nq / p.nk);
+    const uint kv_dim = p.nk * p.hd;
+    const uint q_pos = p.total_ctx + b;
+    const uint min_pos = (q_pos + 1u > p.window) ? (q_pos + 1u - p.window) : 0u;
+    const uint ctx_lo = min(min_pos, p.total_ctx);
+    const uint ctx_count = p.total_ctx - ctx_lo;
+    const uint blk_count = (p.causal != 0u) ? (b + 1u) : p.block_len;
+    const uint total_keys = ctx_count + blk_count;
+    const float scale = rsqrtf(static_cast<float>(p.hd));
+
+    if (sg == 0u) {
+        const ushort* qp = q + static_cast<unsigned long long>(b) * p.nq * p.hd + h * p.hd;
+        dflash2_detail::rms_rope_smem_bf16(qp, tg_q, q_norm, p.hd, q_pos, p.eps, p.theta, scale, lane);
+    }
+    for (uint bi = sg; bi < blk_count; bi += STRIPES) {
+        const ushort* kp = pk + static_cast<unsigned long long>(bi) * kv_dim + kv_h * p.hd;
+        dflash2_detail::rms_rope_smem_bf16(
+            kp, tg_pk + bi * 128u, k_norm, p.hd, p.total_ctx + bi, p.eps, p.theta, 1.0f, lane
+        );
+    }
+    threadgroup_barrier_all();
+
+    if (p.hd == 128u) {
+        const uint d0 = lane << 2;
+        const float4 qv = *reinterpret_cast<const float4*>(tg_q + d0);
+        float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        float best = -INFINITY;
+        float sum = 0.0f;
+
+        for (uint idx = sg; idx < total_keys; idx += STRIPES) {
+            float4 kv_vec, vv_vec;
+            if (idx < ctx_count) {
+                const uint slot = (ctx_lo + idx) % p.ring_cap;
+                const float k_sc = kv_scales[static_cast<unsigned long long>(slot) * p.nk + kv_h];
+                const float v_sc = kv_scales[static_cast<unsigned long long>(p.ring_cap + slot) * p.nk + kv_h];
+                kv_vec = dflash2_detail::load_i8x4_f32(
+                    kv_cache_i8 + static_cast<unsigned long long>(slot) * kv_dim + kv_h * 128u + d0, k_sc);
+                vv_vec = dflash2_detail::load_i8x4_f32(
+                    kv_cache_i8 + static_cast<unsigned long long>(p.ring_cap + slot) * kv_dim + kv_h * 128u + d0, v_sc);
+            } else {
+                const uint bi = idx - ctx_count;
+                kv_vec = *reinterpret_cast<const float4*>(tg_pk + bi * 128u + d0);
+                const ushort* vp = pv + static_cast<unsigned long long>(bi) * kv_dim + kv_h * 128u + d0;
+                vv_vec = dflash2_detail::load_bf16x4_f32(vp);
+            }
+            const float score = simd_sum(dflash2_detail::dot4(qv, kv_vec));
+            if (score > best) {
+                const float keep = (best == -INFINITY) ? 0.0f : __expf(best - score);
+                sum = fmaf(sum, keep, 1.0f);
+                acc = dflash2_detail::fma4(acc, keep, vv_vec);
+                best = score;
+            } else {
+                const float prob = __expf(score - best);
+                sum += prob;
+                acc = dflash2_detail::fma4_scale(prob, vv_vec, acc);
+            }
+        }
+        *reinterpret_cast<float4*>(tg_acc + sg * 128u + d0) = acc;
+        if (lane == 0u) {
+            tg_best[sg] = best;
+            tg_sum[sg] = sum;
+        }
+    } else {
+        float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint d = lane + j * 32u;
+            if (d < p.hd) qv[j] = tg_q[d];
+        }
+        float best = -INFINITY;
+        float sum = 0.0f;
+        for (uint idx = sg; idx < total_keys; idx += STRIPES) {
+            float part = 0.0f;
+            float v_sc = 1.0f;
+            const int8_t* vp_i8 = nullptr;
+            const ushort* vp_bf16 = nullptr;
+            if (idx < ctx_count) {
+                const uint slot = (ctx_lo + idx) % p.ring_cap;
+                const float k_sc = kv_scales[static_cast<unsigned long long>(slot) * p.nk + kv_h];
+                v_sc = kv_scales[static_cast<unsigned long long>(p.ring_cap + slot) * p.nk + kv_h];
+                const int8_t* kp = kv_cache_i8 + static_cast<unsigned long long>(slot) * kv_dim + kv_h * p.hd;
+                vp_i8 = kv_cache_i8 + static_cast<unsigned long long>(p.ring_cap + slot) * kv_dim + kv_h * p.hd;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint d = lane + j * 32u;
+                    if (d < p.hd) part = fmaf(qv[j], static_cast<float>(kp[d]) * k_sc, part);
+                }
+            } else {
+                const uint bi = idx - ctx_count;
+                const float* kp = tg_pk + bi * 128u;
+                vp_bf16 = pv + static_cast<unsigned long long>(bi) * kv_dim + kv_h * p.hd;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint d = lane + j * 32u;
+                    if (d < p.hd) part = fmaf(qv[j], kp[d], part);
+                }
+            }
+            const float score = simd_sum(part);
+            if (score > best) {
+                const float keep = (best == -INFINITY) ? 0.0f : __expf(best - score);
+                sum = fmaf(sum, keep, 1.0f);
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint d = lane + j * 32u;
+                    if (d < p.hd) {
+                        const float vv = (vp_i8 != nullptr)
+                            ? (static_cast<float>(vp_i8[d]) * v_sc)
+                            : q4_bf16_to_f32(vp_bf16[d]);
+                        acc[j] = fmaf(acc[j], keep, vv);
+                    }
+                }
+                best = score;
+            } else {
+                const float prob = __expf(score - best);
+                sum += prob;
+                for (uint j = 0u; j < 4u; ++j) {
+                    const uint d = lane + j * 32u;
+                    if (d < p.hd) {
+                        const float vv = (vp_i8 != nullptr)
+                            ? (static_cast<float>(vp_i8[d]) * v_sc)
+                            : q4_bf16_to_f32(vp_bf16[d]);
+                        acc[j] = fmaf(prob, vv, acc[j]);
+                    }
+                }
+            }
+        }
+        for (uint j = 0u; j < 4u; ++j) {
+            const uint d = lane + j * 32u;
+            if (d < p.hd) tg_acc[sg * 128u + d] = acc[j];
+        }
+        if (lane == 0u) {
+            tg_best[sg] = best;
+            tg_sum[sg] = sum;
+        }
+    }
+    threadgroup_barrier_all();
+
+    const uint tid = sg * 32u + lane;
+    if (tid < p.hd) {
+        float top = -INFINITY;
+        for (uint g = 0u; g < STRIPES; ++g) top = fmaxf(top, tg_best[g]);
+        float total = 0.0f, value = 0.0f;
+        if (top > -INFINITY) {
+            for (uint g = 0u; g < STRIPES; ++g) {
+                if (tg_best[g] > -INFINITY) {
+                    const float w = __expf(tg_best[g] - top);
+                    total += tg_sum[g] * w;
+                    value += tg_acc[g * 128u + tid] * w;
+                }
+            }
+        }
+        const float res = total > 0.0f ? (value / total) : 0.0f;
+        const unsigned long long oidx =
+            static_cast<unsigned long long>(b) * p.nq * p.hd + h * p.hd + tid;
+        out_bf16[oidx] = q4_f32_to_bf16(res);
+    }
+}
+
+// 11c. Single-Sync GPU CandidateSelector (`walk_greedy` + `walk_sampled` over INT8 codebooks).
+Q4_KERNEL dflash_selector_walk_i8(
+    Q4_GRID_PARAM,
+    const ushort* __restrict__ proj_bf16,
+    const dflash2_detail::DFlashTopKEntry* __restrict__ topk_in,
+    const int8_t* __restrict__ pred_cb_i8,
+    const float* __restrict__ pred_cb_sc,
+    const int8_t* __restrict__ succ_cb_i8,
+    const float* __restrict__ succ_cb_sc,
+    const uint* __restrict__ vocab_map,
+    int* __restrict__ out_verify_ids,
+    uint* __restrict__ out_draft_ids,
+    uint2* __restrict__ out_draft_dist,
+    float* __restrict__ out_probs,
+    const dflash2_detail::DFlashSelectorParams p
+) {
+    (void)q4_threads_per_grid;
+    (void)q4_block_offset;
+    constexpr uint EMPTY_TOK = 0xFFFFFFFFu;
+    const uint lane = thread_index_in_simdgroup();
+    if (lane == 0u) {
+        out_verify_ids[0] = static_cast<int>(p.anchor_tok);
+    }
+
+    uint pred = p.anchor_tok;
+    const uint k_lim = min(p.k, 16u);
+    const uint sparse_m = min(p.sparse_m, 64u);
+
+    __shared__ float tg_scores[16];
+    __shared__ uint tg_ids[16];
+    __shared__ uint tg_next_pred;
+
+    for (uint pos = 0u; pos < p.drafts; ++pos) {
+        float ph[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const bool pred_ok = (p.use_selector != 0u) && (pred < p.vocab_size);
+        const float p_sc = pred_ok ? pred_cb_sc[pred] : 0.0f;
+        const ushort* proj_row = proj_bf16 + static_cast<unsigned long long>(pos) * p.rank;
+        const int8_t* pred_row = pred_ok
+            ? (pred_cb_i8 + static_cast<unsigned long long>(pred) * p.rank)
+            : nullptr;
+        if (pred_ok) {
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint r = lane + j * 32u;
+                if (r < p.rank) {
+                    ph[j] = q4_bf16_to_f32(proj_row[r]) * (static_cast<float>(pred_row[r]) * p_sc);
+                }
+            }
+        }
+
+        for (uint c = 0u; c < k_lim; ++c) {
+            const dflash2_detail::DFlashTopKEntry entry = topk_in[pos * p.k + c];
+            const uint raw_id = entry.id;
+            const uint cid = (p.use_vocab_map != 0u && raw_id < p.vocab_size) ? vocab_map[raw_id] : raw_id;
+            float sc = -INFINITY;
+            if (cid < p.vocab_size && isfinite(entry.val)) {
+                float edge = 0.0f;
+                if (pred_ok) {
+                    const float s_sc = succ_cb_sc[cid];
+                    const int8_t* succ_row = succ_cb_i8 + static_cast<unsigned long long>(cid) * p.rank;
+                    float part = 0.0f;
+                    for (uint j = 0u; j < 8u; ++j) {
+                        const uint r = lane + j * 32u;
+                        if (r < p.rank) {
+                            part = fmaf(ph[j], static_cast<float>(succ_row[r]) * s_sc, part);
+                        }
+                    }
+                    for (uint r = lane + 256u; r < p.rank; r += 32u) {
+                        const float phr =
+                            q4_bf16_to_f32(proj_row[r]) * (static_cast<float>(pred_row[r]) * p_sc);
+                        part = fmaf(phr, static_cast<float>(succ_row[r]) * s_sc, part);
+                    }
+                    edge = simd_sum(part);
+                }
+                sc = entry.val + edge;
+            }
+            if (lane == 0u) {
+                tg_scores[c] = sc;
+                tg_ids[c] = cid;
+            }
+        }
+        simdgroup_barrier_all();
+
+        if (lane == 0u) {
+            const unsigned long long dist_base = static_cast<unsigned long long>(pos) * sparse_m;
+            for (uint m = 0u; m < sparse_m; ++m) {
+                out_draft_dist[dist_base + m] = make_uint2(EMPTY_TOK, 0u);
+            }
+            if (p.inv_temp <= 0.0f) {
+                float best_sc = -INFINITY;
+                uint best_id = 0u;
+                for (uint c = 0u; c < k_lim; ++c) {
+                    if (tg_scores[c] > best_sc) {
+                        best_sc = tg_scores[c];
+                        best_id = tg_ids[c];
+                    }
+                }
+                float denom = 0.0f;
+                for (uint c = 0u; c < k_lim; ++c) {
+                    if (isfinite(tg_scores[c])) {
+                        denom += expf(tg_scores[c] - best_sc);
+                    }
+                }
+                out_probs[pos] = (denom > 0.0f) ? (1.0f / denom) : 0.0f;
+                out_draft_dist[dist_base] = make_uint2(best_id, __float_as_uint(1.0f));
+                out_verify_ids[1u + pos] = static_cast<int>(best_id);
+                out_draft_ids[pos] = best_id;
+                tg_next_pred = best_id;
+            } else {
+                float s_sc[16];
+                uint s_id[16];
+                uint cnt = 0u;
+                for (uint c = 0u; c < k_lim; ++c) {
+                    if (isfinite(tg_scores[c]) && tg_ids[c] < p.vocab_size) {
+                        s_sc[cnt] = tg_scores[c];
+                        s_id[cnt] = tg_ids[c];
+                        cnt++;
+                    }
+                }
+                for (uint i = 1u; i < cnt; ++i) {
+                    const float kv = s_sc[i];
+                    const uint ki = s_id[i];
+                    uint j = i;
+                    while (j > 0u && s_sc[j - 1u] < kv) {
+                        s_sc[j] = s_sc[j - 1u];
+                        s_id[j] = s_id[j - 1u];
+                        j--;
+                    }
+                    s_sc[j] = kv;
+                    s_id[j] = ki;
+                }
+                if (cnt == 0u) {
+                    out_probs[pos] = 0.0f;
+                    out_verify_ids[1u + pos] = 0;
+                    out_draft_ids[pos] = 0u;
+                    tg_next_pred = 0u;
+                } else {
+                    const float max_s = s_sc[0];
+                    float w[16];
+                    float sum_all = 0.0f;
+                    uint tk_cap = (p.top_k > 0u && p.top_k < cnt) ? p.top_k : cnt;
+                    const float min_p_val = (p.min_p > 0.0f && p.min_p < 1.0f) ? p.min_p : 0.0f;
+                    for (uint i = 0u; i < tk_cap; ++i) {
+                        const float wi = expf((s_sc[i] - max_s) * p.inv_temp);
+                        if (i == 0u || wi >= min_p_val) {
+                            w[i] = wi;
+                            sum_all += wi;
+                        } else {
+                            tk_cap = i;
+                            break;
+                        }
+                    }
+                    uint kept = tk_cap;
+                    float kept_sum = sum_all;
+                    if (p.top_p > 0.0f && p.top_p < 1.0f && sum_all > 0.0f) {
+                        const float target = p.top_p * sum_all;
+                        float cum = 0.0f;
+                        kept = 0u;
+                        for (uint i = 0u; i < tk_cap; ++i) {
+                            cum += w[i];
+                            kept = i + 1u;
+                            if (cum >= target) break;
+                        }
+                        kept_sum = cum;
+                    }
+                    float denom_t1 = 0.0f;
+                    for (uint i = 0u; i < cnt; ++i) {
+                        denom_t1 += __expf(s_sc[i] - max_s);
+                    }
+                    const float inv_sum = (kept_sum > 0.0f) ? (1.0f / kept_sum) : 1.0f;
+                    const float u = dflash2_detail::dflash_philox_u01(p.rng_seed, 0xD1F2u + pos, pos);
+                    float acc = 0.0f;
+                    uint chosen = s_id[kept - 1u];
+                    bool picked = false;
+                    for (uint i = 0u; i < kept; ++i) {
+                        const float qi = w[i] * inv_sum;
+                        if (i < sparse_m) {
+                            out_draft_dist[dist_base + i] = make_uint2(s_id[i], __float_as_uint(qi));
+                        }
+                        acc += qi;
+                        if (!picked && acc >= u) {
+                            chosen = s_id[i];
+                            picked = true;
+                        }
+                    }
+                    out_probs[pos] = (denom_t1 > 0.0f) ? (1.0f / denom_t1) : 0.0f;
+                    out_verify_ids[1u + pos] = static_cast<int>(chosen);
+                    out_draft_ids[pos] = chosen;
+                    tg_next_pred = chosen;
+                }
+            }
+        }
+        simdgroup_barrier_all();
+        pred = tg_next_pred;
+    }
+}

@@ -4,7 +4,7 @@ use tensa_core::{Backend, BackendError, CommandList, KernelEncoder, KernelLibrar
 
 use crate::params::{
     DFlashAttnParams, DFlashCaptureParams, DFlashConvParams, DFlashGemmParams, DFlashNormParams,
-    DFlashRopeParams, DFlashTopKParams,
+    DFlashRopeParams, DFlashSelectorParams, DFlashTopKParams,
 };
 
 /// Optional DFlash2 compute kernels loaded from Qwen4's shader library (portable across Metal
@@ -23,13 +23,16 @@ pub(crate) struct DFlash2Kernels<B: Backend> {
     conv_res_norm_bf16: B::Kernel,
     ctx_kv_write: B::Kernel,
     ctx_kv_write_bf16: B::Kernel,
+    ctx_kv_write_i8: B::Kernel,
     attn_gqa: B::Kernel,
     attn_gqa_bf16: B::Kernel,
+    attn_gqa_i8: B::Kernel,
     bf16_gemm: B::Kernel,
     swiglu_elem: B::Kernel,
     swiglu_elem_bf16: B::Kernel,
     topk_tiles: B::Kernel,
     topk_merge: B::Kernel,
+    selector_walk_i8: B::Kernel,
 }
 
 impl<B: Backend> DFlash2Kernels<B> {
@@ -48,13 +51,16 @@ impl<B: Backend> DFlash2Kernels<B> {
             conv_res_norm_bf16: lib.kernel("dflash_conv_res_norm_bf16").ok()?,
             ctx_kv_write: lib.kernel("dflash_ctx_kv_write").ok()?,
             ctx_kv_write_bf16: lib.kernel("dflash_ctx_kv_write_bf16").ok()?,
+            ctx_kv_write_i8: lib.kernel("dflash_ctx_kv_write_i8").ok()?,
             attn_gqa: lib.kernel("dflash_attn_gqa").ok()?,
             attn_gqa_bf16: lib.kernel("dflash_attn_gqa_bf16").ok()?,
+            attn_gqa_i8: lib.kernel("dflash_attn_gqa_i8").ok()?,
             bf16_gemm: lib.kernel("dflash_bf16_gemm").ok()?,
             swiglu_elem: lib.kernel("dflash_swiglu_elem").ok()?,
             swiglu_elem_bf16: lib.kernel("dflash_swiglu_elem_bf16").ok()?,
             topk_tiles: lib.kernel("dflash_topk_tiles_bf16").ok()?,
             topk_merge: lib.kernel("dflash_topk_merge").ok()?,
+            selector_walk_i8: lib.kernel("dflash_selector_walk_i8").ok()?,
         })
     }
 
@@ -436,5 +442,89 @@ impl<B: Backend> DFlash2Kernels<B> {
         batch.set_buffer(1, out_entries)?;
         batch.set_bytes(2, &params)?;
         batch.dispatch_threadgroups((drafts as usize, 1, 1), (128, 1, 1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn ctx_kv_write_i8(
+        &self,
+        batch: &mut B::Batch,
+        ck: B::View<'_>,
+        cv: B::View<'_>,
+        k_norm: B::View<'_>,
+        kv_cache_i8: B::View<'_>,
+        kv_scales: B::View<'_>,
+        params: DFlashRopeParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.ctx_kv_write_i8)?;
+        batch.set_buffer(0, ck)?;
+        batch.set_buffer(1, cv)?;
+        batch.set_buffer(2, k_norm)?;
+        batch.set_buffer(3, kv_cache_i8)?;
+        batch.set_buffer(4, kv_scales)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((params.nk as usize, params.count as usize, 1), (32, 1, 1))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn attn_gqa_i8(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        kv_cache_i8: B::View<'_>,
+        kv_scales: B::View<'_>,
+        pk: B::View<'_>,
+        pv: B::View<'_>,
+        out_bf16: B::View<'_>,
+        q_norm: B::View<'_>,
+        k_norm: B::View<'_>,
+        params: DFlashAttnParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.attn_gqa_i8)?;
+        batch.set_buffer(0, q)?;
+        batch.set_buffer(1, kv_cache_i8)?;
+        batch.set_buffer(2, kv_scales)?;
+        batch.set_buffer(3, pk)?;
+        batch.set_buffer(4, pv)?;
+        batch.set_buffer(5, out_bf16)?;
+        batch.set_buffer(6, q_norm)?;
+        batch.set_buffer(7, k_norm)?;
+        batch.set_bytes(8, &params)?;
+        batch.dispatch_threadgroups(
+            (params.nq as usize, params.block_len as usize, 1),
+            (256, 1, 1),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn selector_walk_i8(
+        &self,
+        batch: &mut B::Batch,
+        proj_bf16: B::View<'_>,
+        topk_in: B::View<'_>,
+        pred_cb_i8: B::View<'_>,
+        pred_cb_sc: B::View<'_>,
+        succ_cb_i8: B::View<'_>,
+        succ_cb_sc: B::View<'_>,
+        vocab_map: B::View<'_>,
+        out_verify_ids: B::View<'_>,
+        out_draft_ids: B::View<'_>,
+        out_draft_dist: B::View<'_>,
+        out_probs: B::View<'_>,
+        params: DFlashSelectorParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.selector_walk_i8)?;
+        batch.set_buffer(0, proj_bf16)?;
+        batch.set_buffer(1, topk_in)?;
+        batch.set_buffer(2, pred_cb_i8)?;
+        batch.set_buffer(3, pred_cb_sc)?;
+        batch.set_buffer(4, succ_cb_i8)?;
+        batch.set_buffer(5, succ_cb_sc)?;
+        batch.set_buffer(6, vocab_map)?;
+        batch.set_buffer(7, out_verify_ids)?;
+        batch.set_buffer(8, out_draft_ids)?;
+        batch.set_buffer(9, out_draft_dist)?;
+        batch.set_buffer(10, out_probs)?;
+        batch.set_bytes(11, &params)?;
+        batch.dispatch_threadgroups((1, 1, 1), (32, 1, 1))
     }
 }

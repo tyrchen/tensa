@@ -29,10 +29,22 @@ use qwen4_rs_backend::{
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
+/// Views for exact GPU Leviathan rejection sampling + bonus draw inside `encode_forward_core`
+/// (`clade:DES-476` P1).
+pub(crate) struct DFlashLeviathanViews<'a, B: Backend> {
+    pub(crate) slot_descs: B::View<'a>,
+    pub(crate) draft_ids: B::View<'a>,
+    pub(crate) draft_dist: B::View<'a>,
+    pub(crate) out_accepted: B::View<'a>,
+    pub(crate) sparse_m: u32,
+}
+
 use crate::{
     cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
-    dflash2::{DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2Model, dflash2_dir_from_env},
+    dflash2::{
+        DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Config, DFlash2Model, dflash2_dir_from_env,
+    },
     disk_ple::{DiskPleTable, ple_disk_from_env},
     error::{EngineError, Result},
     expert_cache::{
@@ -10499,7 +10511,7 @@ impl<B: Backend> Qwen4Model<B> {
         )
     }
 
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_forward_impl(
         &self,
         batch: &mut B::Batch,
@@ -10518,6 +10530,48 @@ impl<B: Backend> Qwen4Model<B> {
         last_only: bool,
         compute_logits: bool,
         dflash_capture: Option<(&[usize], B::View<'_>)>,
+    ) -> Result<()> {
+        self.encode_forward_with_verify(
+            batch,
+            token_ids,
+            s,
+            cache,
+            scratch,
+            trace,
+            save_h_out,
+            out_tok_ids,
+            out_probs,
+            sampling,
+            step_seed,
+            penalty_bufs,
+            grammar_mask,
+            last_only,
+            compute_logits,
+            dflash_capture,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub(crate) fn encode_forward_with_verify(
+        &self,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
+        s: u32,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        trace: Option<&VerifyTrace<B>>,
+        save_h_out: Option<B::View<'_>>,
+        out_tok_ids: B::View<'_>,
+        out_probs: Option<B::View<'_>>,
+        sampling: SamplingConfig,
+        step_seed: u32,
+        penalty_bufs: Option<(B::View<'_>, B::View<'_>, u32)>,
+        grammar_mask: Option<(B::View<'_>, u32)>,
+        last_only: bool,
+        compute_logits: bool,
+        dflash_capture: Option<(&[usize], B::View<'_>)>,
+        dflash_leviathan: Option<DFlashLeviathanViews<'_, B>>,
     ) -> Result<()> {
         if s == 0 || s > scratch.max_s {
             return Err(EngineError::InvalidInput(format!(
@@ -11234,6 +11288,52 @@ impl<B: Backend> Qwen4Model<B> {
                 c2o,
                 sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, true, step_seed),
             )?;
+        } else if let Some(lev) = dflash_leviathan
+            && !sampling.is_greedy()
+            && proj_s >= 2
+        {
+            // True lossless Leviathan rejection sampling (`mode = 1` over 0..k) + concurrent
+            // bonus draw (`mode = 2` on row k) directly from BF16 logits (`clade:DES-476` P1).
+            let k_u32 = proj_s - 1;
+            let k = k_u32 as usize;
+            let row_bytes = (active_v as usize) * 2;
+            let sd_bytes = std::mem::size_of::<BatchedSampleSlotDesc>();
+            self.pipes.mtp_verify_sample_batched(
+                batch,
+                logits_v.subslice(0, k * row_bytes)?,
+                lev.slot_descs.subslice(0, k * sd_bytes)?,
+                c2o,
+                lev.draft_ids,
+                lev.draft_dist,
+                out_tok_ids.subslice(0, k * 4)?,
+                lev.out_accepted.subslice(0, k * 4)?,
+                BatchedMtpSampleParams {
+                    b: k_u32,
+                    v: active_v,
+                    use_vocab_map: u32::from(c2o.is_some()),
+                    sparse_m: lev.sparse_m,
+                    stage_salt: 0x33,
+                    mode: 1,
+                },
+            )?;
+            self.pipes.mtp_verify_sample_batched(
+                batch,
+                logits_v.subslice(k * row_bytes, row_bytes)?,
+                lev.slot_descs.subslice(k * sd_bytes, sd_bytes)?,
+                c2o,
+                lev.draft_ids,
+                lev.draft_dist,
+                out_tok_ids.subslice(k * 4, 4)?,
+                lev.out_accepted.subslice(k * 4, 4)?,
+                BatchedMtpSampleParams {
+                    b: 1,
+                    v: active_v,
+                    use_vocab_map: u32::from(c2o.is_some()),
+                    sparse_m: lev.sparse_m,
+                    stage_salt: 0x55,
+                    mode: 2,
+                },
+            )?;
         } else if sampling.is_greedy() {
             self.pipes
                 .argmax_bf16_mapped(batch, logits_v, out_tok_ids, c2o, proj_s, active_v)?;
@@ -11638,6 +11738,13 @@ impl<B: Backend> Qwen4Model<B> {
         let out_tok_buf = self
             .ctx
             .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
+        let mut slot_descs_buf = self.ctx.alloc_zeroed_buffer(
+            DFLASH2_MAX_BLOCK * std::mem::size_of::<BatchedSampleSlotDesc>(),
+            Placement::Host,
+        )?;
+        let accepted_buf = self
+            .ctx
+            .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
 
         let t_start = Instant::now();
         let mut out_tokens = Vec::with_capacity(max_new_tokens);
@@ -11759,25 +11866,53 @@ impl<B: Backend> Qwen4Model<B> {
         while out_tokens.len() < max_new_tokens {
             let rem = max_new_tokens - out_tokens.len();
             let max_d = rem.saturating_sub(1).min(df.max_drafts());
+            let use_leviathan = max_d > 0
+                && df.has_gpu_selector()
+                && !sampling.is_greedy()
+                && !sampling.has_penalties();
+
+            // 1. Draft batch overlapping deferred GDN/PLE partial rollback (touches ONLY target
+            //    `cache`) concurrently with DFlash2 RING8 + GPU `dflash_selector_walk_i8` (touches
+            //    ONLY `df_sess`), followed by exact per-step Dinkelbach depth truncation!
             let t_d = Instant::now();
-            let shortlist_head = self.mtp.as_ref().map(|m| &m.draft_lm_head);
+            let selector_seed = next_seed();
+            let rb_len_for_draft = pending_rollback.take();
             let proposed = if max_d > 0 {
                 let anchor_emb = self.embed_row_f32(last_tok)?;
-                df.propose(
+                df.propose_with_sampling(
                     &*self.ctx,
                     &self.pipes,
                     &mut df_sess,
                     last_tok,
                     &anchor_emb,
                     &self.lm_head,
-                    shortlist_head,
                     self.vocab_map.as_deref(),
                     max_d,
+                    if use_leviathan {
+                        sampling
+                    } else {
+                        SamplingConfig::default()
+                    },
+                    selector_seed,
+                    |batch| {
+                        if let Some(rb_len) = rb_len_for_draft {
+                            self.encode_rollback_partial_verify(
+                                batch,
+                                &mut cache,
+                                &trace,
+                                rollback_ids_buf.view(),
+                                rb_len,
+                            )?;
+                        }
+                        Ok(())
+                    },
                 )?
             } else {
+                pending_rollback = rb_len_for_draft;
                 Vec::new()
             };
             total_draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
+
             let k = proposed.len();
             let verify_len = 1 + k;
             let mut verify_ids = Vec::with_capacity(verify_len);
@@ -11786,6 +11921,19 @@ impl<B: Backend> Qwen4Model<B> {
                 verify_ids.push(i32::try_from(t).unwrap_or(0));
             }
             ids_buf.write_slice(&verify_ids)?;
+            if use_leviathan && k > 0 {
+                let descs: Vec<BatchedSampleSlotDesc> = (0..verify_len)
+                    .map(|_| BatchedSampleSlotDesc {
+                        inv_temp: 1.0 / sampling.temperature,
+                        top_p: sampling.top_p,
+                        min_p: sampling.min_p,
+                        top_k: sampling.top_k,
+                        rng_seed: next_seed(),
+                        ..BatchedSampleSlotDesc::default()
+                    })
+                    .collect();
+                slot_descs_buf.write_slice(&descs)?;
+            }
 
             // Snapshot pre-verify offsets for exact partial-accept rewind.
             let prev_processed = cache.processed_tokens;
@@ -11808,7 +11956,14 @@ impl<B: Backend> Qwen4Model<B> {
                 batch.barrier()?;
             }
             let verify_seed = next_seed();
-            self.encode_forward_impl(
+            let leviathan = (use_leviathan && k > 0).then(|| DFlashLeviathanViews {
+                slot_descs: slot_descs_buf.view(),
+                draft_ids: df_sess.s_draft_ids.view(),
+                draft_dist: df_sess.s_draft_dist.view(),
+                out_accepted: accepted_buf.view(),
+                sparse_m: DFLASH2_SPARSE_M as u32,
+            });
+            self.encode_forward_with_verify(
                 &mut batch,
                 ids_buf.view(),
                 verify_len as u32,
@@ -11825,6 +11980,7 @@ impl<B: Backend> Qwen4Model<B> {
                 false,
                 true,
                 Some((cap_ids, cap_buf.view())),
+                leviathan,
             )?;
             total_enc_us += t_v.elapsed().as_secs_f64() * 1e6;
             batch.commit_and_wait()?;
@@ -11834,8 +11990,16 @@ impl<B: Backend> Qwen4Model<B> {
             let mut target_preds = vec![0_u32; verify_len];
             out_tok_buf.read_into(&mut target_preds)?;
             let mut accepted = 0_usize;
-            while accepted < k && target_preds[accepted] == proposed[accepted] {
-                accepted += 1;
+            if use_leviathan && k > 0 {
+                let mut acc_flags = vec![0_u32; k];
+                accepted_buf.read_into(&mut acc_flags)?;
+                while accepted < k && acc_flags[accepted] != 0 {
+                    accepted += 1;
+                }
+            } else {
+                while accepted < k && target_preds[accepted] == proposed[accepted] {
+                    accepted += 1;
+                }
             }
             let committed_len = accepted + 1;
 
@@ -11845,7 +12009,7 @@ impl<B: Backend> Qwen4Model<B> {
                     Self::swap_commit_verify_state(&mut cache, &mut trace);
                 } else {
                     // Partial accept: O(1) QSA/processed rewind now + defer GDN/PLE GPU replay
-                    // into the start of the next verify command buffer (zero extra GPU sync!).
+                    // into the start of the next draft command buffer (100% overlapped!).
                     Self::apply_partial_qsa_rollback(
                         &mut cache,
                         &prev_qsa_offsets,

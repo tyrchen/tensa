@@ -346,6 +346,48 @@ pub struct DFlashTopKParams {
     pub pad0: u32,
 }
 
+/// Uniform parameters for single-sync GPU DFlash2 `CandidateSelector`
+/// (`dflash_selector_walk_i8`). Byte-identical to `DFlashSelectorParams` in
+/// `dflash2_ops.metal` and `dflash2_ops.cu` (64 bytes).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DFlashSelectorParams {
+    /// Anchor token ID written to `out_verify_ids[0]` and used as initial predecessor.
+    pub anchor_tok: u32,
+    /// Number of draft positions to walk (`1..=7`).
+    pub drafts: u32,
+    /// Candidate pool width per position (`1..=16`).
+    pub k: u32,
+    /// Codebook rank (`<= 256`).
+    pub rank: u32,
+    /// Full vocabulary size.
+    pub vocab_size: u32,
+    /// Non-zero when `vocab_map` remaps compact Top-K indices to original vocab IDs.
+    pub use_vocab_map: u32,
+    /// Non-zero to score bilinear predecessor/successor codebooks; `0` for unary Top-K only.
+    pub use_selector: u32,
+    /// Sparse draft distribution width per position (`<= 64`, typically `16`).
+    pub sparse_m: u32,
+    /// `1.0 / temperature` (`<= 0.0` runs exact greedy `walk_greedy`).
+    pub inv_temp: f32,
+    /// Nucleus Top-P cutoff (`0 < top_p <= 1.0`).
+    pub top_p: f32,
+    /// Relative Min-P cutoff (`0.0` = disabled).
+    pub min_p: f32,
+    /// Top-K cutoff (`0` = disabled).
+    pub top_k: u32,
+    /// Deterministic Philox2x32 RNG seed for `walk_sampled`.
+    pub rng_seed: u32,
+    /// Explicit padding.
+    pub pad0: u32,
+    /// Explicit padding.
+    pub pad1: u32,
+    /// Explicit padding.
+    pub pad2: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<DFlashSelectorParams>() == 64);
+
 /// Uniform parameters for the QSA attention kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

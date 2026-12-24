@@ -27,9 +27,10 @@ use tensa_core::{
 use crate::{
     params::{
         BatchedMtpSampleParams, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
-        DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashTopKParams, EmbedParams,
-        ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams, IndexerParams, MoeParams,
-        PleGateParams, PleHashParams, QsaParams, QsaRemapParams, RequantParams, SampleParams,
+        DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
+        DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
+        IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaParams, QsaRemapParams,
+        RequantParams, SampleParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -1123,6 +1124,122 @@ impl<B: Backend> Qwen4Kernels<B> {
             tiles_scratch,
             out_entries,
             drafts,
+            params,
+        )
+    }
+
+    /// Writes DFlash2 context K/V into a RING8 symmetric INT8 sliding-window ring + per-head FP32
+    /// scale buffer (`clade:DES-476` P1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    pub fn dflash_ctx_kv_write_i8(
+        &self,
+        batch: &mut B::Batch,
+        ck: B::View<'_>,
+        cv: B::View<'_>,
+        k_norm: B::View<'_>,
+        kv_cache_i8: B::View<'_>,
+        kv_scales: B::View<'_>,
+        params: DFlashRopeParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_ctx_kv_write_i8",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.ctx_kv_write_i8(batch, ck, cv, k_norm, kv_cache_i8, kv_scales, params)
+    }
+
+    /// Vectorized 8-stripe GQA over RING8 INT8 DFlash2 sliding-window KV ring (`clade:DES-476`
+    /// P1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_attn_gqa_i8(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        kv_cache_i8: B::View<'_>,
+        kv_scales: B::View<'_>,
+        pk: B::View<'_>,
+        pv: B::View<'_>,
+        out_bf16: B::View<'_>,
+        q_norm: B::View<'_>,
+        k_norm: B::View<'_>,
+        params: DFlashAttnParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_attn_gqa_i8",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        df.attn_gqa_i8(
+            batch,
+            q,
+            kv_cache_i8,
+            kv_scales,
+            pk,
+            pv,
+            out_bf16,
+            q_norm,
+            k_norm,
+            params,
+        )
+    }
+
+    /// Single-sync GPU DFlash2 `CandidateSelector` (`walk_greedy` + `walk_sampled`,
+    /// `clade:DES-476` P1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if DFlash2 kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dflash_selector_walk_i8(
+        &self,
+        batch: &mut B::Batch,
+        proj_bf16: B::View<'_>,
+        topk_in: B::View<'_>,
+        pred_cb_i8: B::View<'_>,
+        pred_cb_sc: B::View<'_>,
+        succ_cb_i8: B::View<'_>,
+        succ_cb_sc: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        out_verify_ids: B::View<'_>,
+        out_draft_ids: B::View<'_>,
+        out_draft_dist: B::View<'_>,
+        out_probs: B::View<'_>,
+        mut params: DFlashSelectorParams,
+    ) -> Result<()> {
+        let Some(df) = &self.dflash2 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "dflash_selector_walk_i8",
+                reason: "DFlash2 kernels unavailable on this backend".to_owned(),
+            });
+        };
+        params.use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(v) => B::reborrow(v),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        df.selector_walk_i8(
+            batch,
+            proj_bf16,
+            topk_in,
+            pred_cb_i8,
+            pred_cb_sc,
+            succ_cb_i8,
+            succ_cb_sc,
+            map_view,
+            out_verify_ids,
+            out_draft_ids,
+            out_draft_dist,
+            out_probs,
             params,
         )
     }

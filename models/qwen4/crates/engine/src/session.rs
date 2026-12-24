@@ -8,14 +8,16 @@ use std::{
     time::Instant,
 };
 
-use qwen4_rs_backend::{Backend, BackendError, CommandList, DeviceBuffer, Placement};
+use qwen4_rs_backend::{
+    Backend, BackendError, BatchedSampleSlotDesc, CommandList, DeviceBuffer, Placement,
+};
 use qwen4_rs_core::{FinishReason, SamplingParams};
 
 use crate::{
     cache::{DFlash2TailContext, LayerCache, ModelCache, Scratch, VerifyTrace},
-    dflash2::{DFLASH2_MAX_BLOCK, DFlash2Session},
+    dflash2::{DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Session},
     error::{EngineError, Result},
-    model::{BatchedMtpSlotOutcome, BatchedSlotSampling, Qwen4Model},
+    model::{BatchedMtpSlotOutcome, BatchedSlotSampling, DFlashLeviathanViews, Qwen4Model},
     mtp::{
         AdaptiveDraftVocab, DegenerateLoopDetector, DinkelbachDepthModel, GrammarDriver,
         MaskAction, PromptLookupDrafter, SamplingConfig, StreamGenerationStats, matched_draft_len,
@@ -128,6 +130,8 @@ struct DFlash2DecodeState<B: Backend> {
     rollback_ids_buf: B::Buffer,
     cap_buf: B::Buffer,
     out_tok_buf: B::Buffer,
+    slot_descs_buf: B::Buffer,
+    accepted_buf: B::Buffer,
     df_sess: DFlash2Session<B>,
     tail_ctx: DFlash2TailContext,
     keep_ctx: usize,
@@ -958,6 +962,13 @@ impl<B: Backend> StreamSession<B> {
                     let out_tok_buf = model
                         .ctx
                         .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
+                    let slot_descs_buf = model.ctx.alloc_zeroed_buffer(
+                        DFLASH2_MAX_BLOCK * std::mem::size_of::<BatchedSampleSlotDesc>(),
+                        Placement::Host,
+                    )?;
+                    let accepted_buf = model
+                        .ctx
+                        .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
                     cache.dflash2_tail = Some(tail_ctx.clone());
                     self.phase = StreamPhase::DecodeDFlash2(Box::new(DFlash2DecodeState {
                         verify_scratch,
@@ -966,6 +977,8 @@ impl<B: Backend> StreamSession<B> {
                         rollback_ids_buf,
                         cap_buf,
                         out_tok_buf,
+                        slot_descs_buf,
+                        accepted_buf,
                         df_sess,
                         tail_ctx,
                         keep_ctx: df_keep_ctx,
@@ -1723,23 +1736,48 @@ impl<B: Backend> StreamSession<B> {
                     }
                     let rem = self.max_new_tokens - self.generated_ids.len();
                     let max_d = rem.saturating_sub(1).min(df.max_drafts());
-                    let shortlist_head = model.mtp.as_ref().map(|m| &m.draft_lm_head);
+                    let use_leviathan = max_d > 0
+                        && df.has_gpu_selector()
+                        && !self.sampling.is_greedy()
+                        && !self.sampling.has_penalties();
+
+                    let selector_seed = self.next_seed();
+                    let rb_len_for_draft = st.pending_rollback.take();
                     let proposed = if max_d > 0 {
                         let anchor_emb = model.embed_row_f32(st.last_committed_tok)?;
-                        df.propose(
+                        df.propose_with_sampling(
                             model.ctx(),
                             &model.pipes,
                             &mut st.df_sess,
                             st.last_committed_tok,
                             &anchor_emb,
                             &model.lm_head,
-                            shortlist_head,
                             model.vocab_map.as_deref(),
                             max_d,
+                            if use_leviathan {
+                                self.sampling
+                            } else {
+                                SamplingConfig::default()
+                            },
+                            selector_seed,
+                            |batch| {
+                                if let Some(rb_len) = rb_len_for_draft {
+                                    model.encode_rollback_partial_verify(
+                                        batch,
+                                        cache,
+                                        &st.verify_trace,
+                                        st.rollback_ids_buf.view(),
+                                        rb_len,
+                                    )?;
+                                }
+                                Ok(())
+                            },
                         )?
                     } else {
+                        st.pending_rollback = rb_len_for_draft;
                         Vec::new()
                     };
+
                     let k = proposed.len();
                     let verify_len = 1 + k;
                     let mut verify_ids = Vec::with_capacity(verify_len);
@@ -1748,6 +1786,19 @@ impl<B: Backend> StreamSession<B> {
                         verify_ids.push(i32::try_from(t).unwrap_or(0));
                     }
                     st.ids_buf.write_slice(&verify_ids)?;
+                    if use_leviathan && k > 0 {
+                        let descs: Vec<BatchedSampleSlotDesc> = (0..verify_len)
+                            .map(|_| BatchedSampleSlotDesc {
+                                inv_temp: 1.0 / self.sampling.temperature,
+                                top_p: self.sampling.top_p,
+                                min_p: self.sampling.min_p,
+                                top_k: self.sampling.top_k,
+                                rng_seed: self.next_seed(),
+                                ..BatchedSampleSlotDesc::default()
+                            })
+                            .collect();
+                        st.slot_descs_buf.write_slice(&descs)?;
+                    }
 
                     let prev_processed = cache.processed_tokens;
                     let prev_qsa_offsets: Vec<u32> = cache
@@ -1769,7 +1820,14 @@ impl<B: Backend> StreamSession<B> {
                         )?;
                         batch.barrier()?;
                     }
-                    model.encode_forward_impl(
+                    let leviathan = (use_leviathan && k > 0).then(|| DFlashLeviathanViews {
+                        slot_descs: st.slot_descs_buf.view(),
+                        draft_ids: st.df_sess.s_draft_ids.view(),
+                        draft_dist: st.df_sess.s_draft_dist.view(),
+                        out_accepted: st.accepted_buf.view(),
+                        sparse_m: DFLASH2_SPARSE_M as u32,
+                    });
+                    model.encode_forward_with_verify(
                         &mut batch,
                         st.ids_buf.view(),
                         verify_len as u32,
@@ -1786,6 +1844,7 @@ impl<B: Backend> StreamSession<B> {
                         false,
                         true,
                         Some((cap_ids, st.cap_buf.view())),
+                        leviathan,
                     )?;
                     batch.commit_and_wait()?;
                     let verify_ms = (t_v.elapsed().as_secs_f64() * 1e3) as f32;
@@ -1793,8 +1852,16 @@ impl<B: Backend> StreamSession<B> {
                     let mut target_preds = vec![0_u32; verify_len];
                     st.out_tok_buf.read_into(&mut target_preds)?;
                     let mut accepted = 0_usize;
-                    while accepted < k && target_preds[accepted] == proposed[accepted] {
-                        accepted += 1;
+                    if use_leviathan && k > 0 {
+                        let mut acc_flags = vec![0_u32; k];
+                        st.accepted_buf.read_into(&mut acc_flags)?;
+                        while accepted < k && acc_flags[accepted] != 0 {
+                            accepted += 1;
+                        }
+                    } else {
+                        while accepted < k && target_preds[accepted] == proposed[accepted] {
+                            accepted += 1;
+                        }
                     }
                     let committed_len = accepted + 1;
 
