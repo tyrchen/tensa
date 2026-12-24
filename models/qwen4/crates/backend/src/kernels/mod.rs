@@ -75,12 +75,14 @@ impl<B: Backend> P4AdvancedKernels<B> {
 
     fn load(dev: &B, lib: &B::Library) -> Result<Self> {
         let gdn_wy_solve = lib.kernel("gdn_wy_solve_blk16_native").ok();
-        // Prefer Metal 4.1 hardware NAX block scan (`gdn_wy_scan_blk16_nax`); on Metal 3 stay on
-        // the faster P2 `gdn_tree4` recurrence (`gdn_wy_scan` is `None`).
+        // Opt-in Metal 4.1 NAX 16-row WY block scan (`TENSA_GDN_WY=1`, default off: while 1.26x-
+        // 1.76x faster in isolated S=512 microbenchmarks, real 35B M5 Pro A/B showed BF16 WY
+        // staging shifts multi-layer prefill hidden states and lowers DFlash2 acceptance on
+        // 6420t LongCtx vs exact FP32 P2 `gdn_tree4`).
         let gdn_wy_scan = lib.kernel("gdn_wy_scan_blk16_nax").ok();
-        let use_gdn_wy = !std::env::var("TENSA_GDN_WY")
+        let use_gdn_wy = std::env::var("TENSA_GDN_WY")
             .ok()
-            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         let gdn_wy_sol_buf = if gdn_wy_solve.is_some() && gdn_wy_scan.is_some() {
             let elems = Self::GDN_WY_MAX_HV * Self::GDN_WY_MAX_BLKS * Self::GDN_WY_SOL_FLOATS;
             Some(dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?)
@@ -5320,9 +5322,50 @@ impl<B: Backend> Qwen4Kernels<B> {
         state_out: B::View<'_>,
         params: GdnParams,
     ) -> Result<()> {
-        let n_blks = (params.s as usize).div_ceil(16);
         if self.p4.use_gdn_wy
-            && params.s >= 32
+            && self.gdn_step_wy_blk16(
+                batch, q_buf, k_buf, v_buf, g_buf, beta_buf, state_in, y_buf, state_out, params,
+            )?
+        {
+            return Ok(());
+        }
+        batch.set_kernel(&self.gdn_step)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_buffer(7, state_out)?;
+        batch.set_bytes(8, &params)?;
+        let dv_groups = (params.d as usize).div_ceil(4);
+        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Directly invokes the opt-in Metal 4.1 NAX 16-row WY block-matrix GDN prefill kernel
+    /// (`clade:DES-476` P4), returning `Ok(true)` if dispatched or `Ok(false)` when unsupported for
+    /// the shape/tier.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_wy_blk16(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        state_out: B::View<'_>,
+        params: GdnParams,
+    ) -> Result<bool> {
+        let n_blks = (params.s as usize).div_ceil(16);
+        if params.s >= 32
             && params.d == 128
             && (params.hv as usize) <= P4AdvancedKernels::<B>::GDN_WY_MAX_HV
             && n_blks <= P4AdvancedKernels::<B>::GDN_WY_MAX_BLKS
@@ -5351,20 +5394,10 @@ impl<B: Backend> Qwen4Kernels<B> {
             batch.set_buffer(5, y_buf)?;
             batch.set_buffer(6, state_out)?;
             batch.set_bytes(7, &params)?;
-            return batch.dispatch_threadgroups((4, params.hv as usize, 1), (128, 1, 1));
+            batch.dispatch_threadgroups((4, params.hv as usize, 1), (128, 1, 1))?;
+            return Ok(true);
         }
-        batch.set_kernel(&self.gdn_step)?;
-        batch.set_buffer(0, q_buf)?;
-        batch.set_buffer(1, k_buf)?;
-        batch.set_buffer(2, v_buf)?;
-        batch.set_buffer(3, g_buf)?;
-        batch.set_buffer(4, beta_buf)?;
-        batch.set_buffer(5, state_in)?;
-        batch.set_buffer(6, y_buf)?;
-        batch.set_buffer(7, state_out)?;
-        batch.set_bytes(8, &params)?;
-        let dv_groups = (params.d as usize).div_ceil(4);
-        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+        Ok(false)
     }
 
     /// Directly invokes baseline (non-pipelined) FP32/INT8 GDN step for A/B parity tests.

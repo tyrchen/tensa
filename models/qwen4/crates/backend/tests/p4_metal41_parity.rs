@@ -114,20 +114,22 @@ fn test_should_match_gdn_wy_blk16_against_baseline_and_speedup_prefill() {
             .unwrap();
 
         let mut batch = dev.begin_concurrent_batch(true).unwrap();
-        pipes
-            .gdn_step_only(
-                &mut batch,
-                q_buf.view(),
-                k_buf.view(),
-                v_buf.view(),
-                g_buf.view(),
-                b_buf.view(),
-                st_in.view(),
-                y_wy.view(),
-                st_wy.view(),
-                params,
-            )
-            .unwrap();
+        assert!(
+            pipes
+                .gdn_step_wy_blk16(
+                    &mut batch,
+                    q_buf.view(),
+                    k_buf.view(),
+                    v_buf.view(),
+                    g_buf.view(),
+                    b_buf.view(),
+                    st_in.view(),
+                    y_wy.view(),
+                    st_wy.view(),
+                    params,
+                )
+                .unwrap()
+        );
         pipes
             .gdn_step_baseline_typed(
                 &mut batch,
@@ -210,7 +212,7 @@ fn test_should_match_gdn_wy_blk16_against_baseline_and_speedup_prefill() {
     for _ in 0..2 {
         let mut b = dev.begin_concurrent_batch(true).unwrap();
         pipes
-            .gdn_step_only(
+            .gdn_step_wy_blk16(
                 &mut b,
                 q_bm.view(),
                 k_bm.view(),
@@ -247,7 +249,7 @@ fn test_should_match_gdn_wy_blk16_against_baseline_and_speedup_prefill() {
         let mut b = dev.begin_concurrent_batch(true).unwrap();
         for _ in 0..20 {
             pipes
-                .gdn_step_only(
+                .gdn_step_wy_blk16(
                     &mut b,
                     q_bm.view(),
                     k_bm.view(),
