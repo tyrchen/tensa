@@ -66,7 +66,7 @@
               <span class="hero-accent">No Python. No PyTorch.</span>
             </h1>
             <p class="hero-lead" data-i18n="t_lead">
-              Train <code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, and Gemma 4 Strands Decider natively on Apple Silicon and NVIDIA GPUs—SFT, DPO, generative GRPO/RLOO, Model Router, Context Cartridge, and an HTTP Training API—exporting standard HuggingFace PEFT adapters.
+              Train <code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, <code>gemma2/3</code>, Cohere ASR, and Gemma 4 Strands Decider natively on Apple Silicon and NVIDIA GPUs—reading Parquet, <code>mmap</code> token caches, and HuggingFace datasets end-to-end across SFT, DPO, GRPO/RLOO, single-GPU sweeps, offline eval, and Studio UI.
             </p>
             <div class="hero-actions">
               <a class="btn-primary" href="#capabilities" data-i18n="t_cta1">Training Modes</a>
@@ -144,22 +144,34 @@
                   </thead>
                   <tbody>
                     <tr>
+                      <td><strong>Smart Auto &amp; YAML Sweeps</strong></td>
+                      <td><code>tensa train auto</code> / <code>run</code> / <code>sweep</code></td>
+                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, <code>gemma2/3</code></td>
+                      <td data-i18n="r_auto">Auto-detects SFT/DPO/GRPO/ASR from Parquet/CSV/JSONL/<code>hf:</code>, auto-sizes <code>max_seq_len</code> from <code>p95</code>, shares one loaded base model across sweep trials, pushes directly via <code>--push-to-hub</code></td>
+                    </tr>
+                    <tr>
                       <td><strong>Causal LM SFT</strong></td>
                       <td><code>tensa train sft</code></td>
-                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code></td>
-                      <td data-i18n="r_sft">1.00 MiB Apple CCE, Packed Varlen micro-batching, Q4/Q8 QLoRA, LoRA+, 8-bit AdamW (3.94× smaller), atomic BLAKE3 <code>--resume</code>, OOM auto-backoff → HF PEFT</td>
+                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, <code>gemma2/3</code></td>
+                      <td data-i18n="r_sft">1.00 MiB Apple CCE, native Jinja <code>chat_template</code>, zero-copy <code>mmap</code> cache, Packed Varlen, Q4/Q8 QLoRA, LoRA+, <code>--targets</code>, NEFTune, <code>--init-adapter</code>, 8-bit AdamW, atomic BLAKE3 <code>--resume</code></td>
                     </tr>
                     <tr>
                       <td><strong>Zero-Copy DPO</strong></td>
                       <td><code>tensa train dpo</code></td>
-                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code></td>
-                      <td data-i18n="r_dpo">Frozen reference policy scored via <code>apply_lora=false</code> (0 extra VRAM), analytical per-token linear CCE backward → HF PEFT</td>
+                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, <code>gemma2/3</code></td>
+                      <td data-i18n="r_dpo">Frozen reference policy via <code>apply_lora=false</code> (0 extra VRAM), <code>--init-adapter</code> SFT→DPO continuation, held-out preference accuracy &amp; early stopping</td>
                     </tr>
                     <tr>
                       <td><strong>Generative GRPO / RLOO</strong></td>
                       <td><code>tensa train grpo</code></td>
-                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code></td>
-                      <td data-i18n="r_grpo">Single-process KV-cached rollouts sharing live weights, GRPO / RLOO / Dr. GRPO + Schulman k3 KL + exact <code>sampling_logprob</code> &amp; entropy tracking → HF PEFT</td>
+                      <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, <code>gemma2/3</code></td>
+                      <td data-i18n="r_grpo">Single-process KV-cached rollouts, zero-code verifiers (<code>exact</code>/<code>json-keys</code>/<code>regex</code>/<code>cmd</code>), held-out reward eval + early stopping, collapse watchdog</td>
+                    </tr>
+                    <tr>
+                      <td><strong>Data Hygiene &amp; Evaluation</strong></td>
+                      <td><code>tensa data {synth|inspect|pack}</code> · <code>tensa eval</code></td>
+                      <td>All supported Causal LM backbones</td>
+                      <td data-i18n="r_eval">AI dataset synthesis, length/truncation/train-eval leakage audit, multi-format cleaning, multi-adapter eval with position-swapped LLM-as-a-Judge &amp; <code>--export-failures</code></td>
                     </tr>
                     <tr>
                       <td><strong>Model Router</strong></td>
@@ -449,7 +461,7 @@ tensa train runs --limit 20</code></pre>
         nav_rel: "版本发布",
         t_kicker: "纯 Rust · Apple Silicon (Metal) 与 NVIDIA GPU (CUDA)",
         t_title: '原生 GPU 微调与强化学习。<br /><span class="hero-accent">无需 Python，无需 PyTorch。</span>',
-        t_lead: "直接在 Apple Silicon 与 NVIDIA GPU 上训练 <code>qwen2</code>、<code>qwen3</code>、<code>llama</code>、<code>mistral</code> 与 Gemma 4 Strands Decider——覆盖 SFT、DPO、生成式 GRPO/RLOO、模型路由、上下文压缩以及 HTTP 训练接口，直接导出标准 HuggingFace PEFT 适配器。",
+        t_lead: "直接在 Apple Silicon 与 NVIDIA GPU 上训练 <code>qwen2</code>、<code>qwen3</code>、<code>llama</code>、<code>mistral</code>、<code>gemma2/3</code>、Cohere ASR 与 Gemma 4 Strands Decider——原生读写 Parquet、<code>mmap</code> 分词缓存与 HuggingFace 数据集，覆盖 SFT、DPO、GRPO/RLOO、单卡超参搜索、离线评测与 Studio 界面。",
         t_cta1: "查看训练模式",
         t_cta2: "PyTorch 对拍与实测",
         t_cta3: "HTTP 训练接口 →",
@@ -475,9 +487,11 @@ tensa train runs --limit 20</code></pre>
         th_cmd: "入口命令 / 路径",
         th_arch: "支持架构",
         th_key: "核心技术与导出产物",
-        r_sft: "1.00 MiB Apple CCE、Packed Varlen 微批次、Q4/Q8 QLoRA、LoRA+、8-bit AdamW（压缩 3.94×）、原子 BLAKE3 <code>--resume</code>、OOM 自动退避 → 标准 HF PEFT",
-        r_dpo: "<code>apply_lora=false</code> 零额外显存评估冻结参考策略，解析逐 token 线性 CCE 反向传播 → 标准 HF PEFT",
-        r_grpo: "单进程零拷贝 KV-Cache 采样共享实时权重，支持 GRPO / RLOO / Dr. GRPO + Schulman k3 KL 与精确 <code>sampling_logprob</code>/熵监控 → 标准 HF PEFT",
+        r_auto: "从 Parquet/CSV/JSONL/<code>hf:</code> 自动识别 SFT/DPO/GRPO/ASR，按 <code>p95</code> 自动设置 <code>max_seq_len</code>，网格搜索共享基座零重载，支持 <code>--push-to-hub</code> 一键发布",
+        r_sft: "1.00 MiB Apple CCE、原生 Jinja <code>chat_template</code>、零拷贝 <code>mmap</code> 缓存、Packed Varlen、Q4/Q8 QLoRA、LoRA+、<code>--targets</code>、NEFTune、<code>--init-adapter</code>、8-bit AdamW 与原子 BLAKE3 <code>--resume</code>",
+        r_dpo: "<code>apply_lora=false</code> 零额外显存评估冻结参考策略，支持 <code>--init-adapter</code> 接力与验证集早停",
+        r_grpo: "单进程零拷贝 KV-Cache 采样，内置零代码规则验证器（<code>exact</code>/<code>json-keys</code>/<code>regex</code>/<code>cmd</code>）、验证集早停与崩塌监控",
+        r_eval: "AI 合成起始数据、长度/截断/训练-验证泄漏检测与全格式清洗、多 Adapter 对比评测、去位置偏置 LLM-as-a-Judge 与 <code>--export-failures</code> 难例飞轮",
         r_router: "截断深度（<code>N &lt;= L</code>）GPU 隐藏态提取 + 温度标定多模型效用头 <code>argmax_m (p_m - λ c_m)</code> → ~770 KiB <code>router.safetensors</code>",
         r_cart: "K 个可学习软前缀槽位反向穿透全部 L 层冻结模型，支持 SFT 与精确全词表 Top-K KL 蒸馏 → <code>48 KiB</code> <code>cartridge.safetensors</code>",
         r_dec: "全层/区间 Q4/Q8 QLoRA、校准残差头、精确解析 KL RL，支持热注册进 <code>tensa serve</code>",

@@ -21,7 +21,7 @@
 | Workload | What's Included | Measured Hardware Numbers | Guide |
 | :--- | :--- | :--- | :--- |
 | **Inference** | **11 model families**: LLM (`Qwen4-35B-A3B`), Full-Duplex Realtime Voice (`Fish Realtime1-Mini`), System-1 Vision/Text Routing (`Strands Decider v2`), ASR (`Cohere Transcribe 2.0`), 48 kHz TTS (`VoxCPM2`, `IndexTTS-2.5`), Stereo Music (`ACE-Music`), Video (`LTX-2.5`, `Wan 2.2 FP8`), Image (`FLUX.1-schnell`), Image→SVG (`Unlimited-SVG`) | A100-80GB `Qwen4` HTTP/SSE **`265.9 tok/s`** solo (`2.10×` vLLM) & **`2,431.6 tok/s`** `B=32` Distinct (`1.23×` vLLM); M5 Pro **`132.2 tok/s`** solo (`3.86×` `mlx-vlm`); **1M context** in **`456.2 MiB`** KV + **`291.7 ms`** cold reload (`9,268×`) | [Inference Guide](docs/guides/inference.md) · [Web Docs ↗](https://tyrchen.github.io/tensa/inference.html) |
-| **Training** | **Causal LM** (`qwen2` / `qwen3` / `llama` / `mistral`): **SFT**, **zero-copy DPO**, **generative GRPO / RLOO / Dr. GRPO**; **Lightweight Adapters**: **Model Router** (truncated depth) & **Context Cartridge** (K-slot soft prefix + Top-K KL); **Strands Decider** LoRA/Head/RL; **HTTP Training API** (`/v1/train/sessions/*`); **`--plan`** VRAM estimator & SQLite run history | **`1.00 MiB`** Apple CCE (151k/262k vocab, no full `[S, V]` logits); 1.5B Q4 QLoRA + 8-bit AdamW Packed SFT **`478–536 tok/s`** on M5 Pro (**`2.96×`**) & **`298 tok/s`** on T4 (**`2.06×`**) in **`1.84 GiB`** VRAM; **`0.9991–0.9999`** cosine parity vs PyTorch 2.11 FP64 autograd; **`48 KiB`** 1.5B Context Cartridge | [Training Guide](docs/guides/training.md) · [Web Docs ↗](https://tyrchen.github.io/tensa/training.html) |
+| **Training** | **Causal LM** (`qwen2` / `qwen3` / `llama` / `mistral` / `gemma` / `gemma2` / `gemma3`): **2-flag `train auto`**, **SFT**, **zero-copy DPO**, **generative GRPO / RLOO / Dr. GRPO**, **single-GPU `train sweep`**, **multi-stage `--init-adapter`**, **NEFTune**; **Zero-Python Data**: native **Parquet**, zero-copy `mmap` `.tok.safetensors`, **`hf:` pull & `tensa push`**, `data synth` / `inspect` (leakage check + cleaner) / `pack`; **Offline `tensa eval`** (multi-adapter + position-swapped LLM-as-a-Judge + `--export-failures`); **Model Router**, **Context Cartridge**, **ASR LoRA**, **4-step Guided Fine-Tuning Studio**, & **HTTP Training API** | **`1.00 MiB`** Apple CCE (151k/262k vocab, no full `[S, V]` logits); 1.5B Q4 QLoRA + 8-bit AdamW Packed SFT **`478–536 tok/s`** on M5 Pro (**`2.96×`**) & **`298 tok/s`** on T4 (**`2.06×`**) in **`1.84 GiB`** VRAM; **`0.9991–0.9999`** cosine parity vs PyTorch 2.11 FP64 autograd; **`48 KiB`** 1.5B Context Cartridge | [Training Guide](docs/guides/training.md) · [Web Docs ↗](https://tyrchen.github.io/tensa/training.html) |
 
 ---
 
@@ -49,18 +49,22 @@ tensa asr hello.wav --dual
 tensa decide -s "Refund requested for damaged item" --noul "Needs escalation?" --choice "Route=billing,support,shipping"
 ```
 
-### 3. Zero-PyTorch Training in 3 Commands
+### 3. Zero-PyTorch Training from Idea, Parquet, or HuggingFace
 
 ```bash
-# Static VRAM, step & hardware planner (0 GPU allocation, instant)
-tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --rank 16 --optim-8bit --plan
+# Audit lengths, truncation, duplicates & train/eval leakage (0 GPU)
+tensa data inspect --data train.parquet --eval-data val.parquet --model qwen3-1.7b --fix-out clean.jsonl
 
-# Full-sequence Q4 QLoRA + 8-bit AdamW + LoRA+ + Packed Varlen SFT with atomic --resume
-tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit --epochs 3 --batch 4 --micro-batch 4
+# Two-flag smart training (auto-detects SFT/DPO/GRPO/ASR, pulls HF Parquet, auto-sizes max_seq_len, early-stops)
+tensa train auto --data hf:tatsu-lab/alpaca --out ./alpaca-lora --push-to-hub your-org/alpaca-lora
 
-# Single-process zero-copy generative GRPO / RLOO (or train router / cartridge / dpo)
-tensa train grpo --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo --algo rloo --group-size 4 --quant q4 --optim-8bit
+# Reproducible YAML recipes, single-GPU grid sweep (zero base-model reload), and offline evaluation
+tensa train init --out train.yaml
+tensa train sweep --config train.yaml
+tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./alpaca-lora --judge gpt-4o-mini --export-failures ./failures.jsonl
 ```
+
+Or launch `tensa serve --open` and open **Fine-Tune Studio** for the guided 4-step workflow (paste CSV / AI generate / HuggingFace Parquet → live error curves → one-click mount & multi-turn chat → offline merge or Hub publish).
 
 ---
 

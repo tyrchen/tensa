@@ -122,13 +122,13 @@
               <span class="badge badge-accent" data-i18n="trn_badge">TRAINING</span>
               <h3 data-i18n="trn_h3">Fine-tune and RL-train LLMs without PyTorch</h3>
               <p data-i18n="trn_p">
-                Native Metal and CUDA training for <code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, and Gemma 4 Strands Decider. Exports standard HuggingFace PEFT adapters directly usable in inference.
+                Native Metal and CUDA single-GPU training for <code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, <code>gemma2/3</code>, Cohere ASR, and Gemma 4 Strands Decider—reading Parquet, <code>mmap</code> token caches, and HuggingFace datasets with zero Python.
               </p>
               <ul>
-                <li data-i18n="trn_li1"><strong>Low-Memory SFT &amp; QLoRA</strong>: 151k/262k vocab cross-entropy runs in <code>1.00 MiB</code> scratch (no full logits buffer). Packed 1.5B Q4 QLoRA + 8-bit AdamW reaches <code>536 tok/s</code> on M5 Pro and <code>298 tok/s</code> on Tesla T4 in <code>1.84 GiB</code> VRAM.</li>
-                <li data-i18n="trn_li2"><strong>Single-Process DPO &amp; GRPO</strong>: Rollouts read live LoRA weights directly in-process (no vLLM sidecar, zero weight-sync lag), and reference scoring toggles LoRA off at zero extra VRAM.</li>
-                <li data-i18n="trn_li3"><strong>Small, Deployable Adapters</strong>: Train a truncated-depth <code>Model Router</code> (14/28 layers, <code>770 KiB</code>) or compress long prompts into a <code>Context Cartridge</code> (<code>48 KiB</code> for 1.5B).</li>
-                <li data-i18n="trn_li4"><strong>HTTP Training API &amp; Planning</strong>: Drive custom RL loops over <code>/v1/train/sessions/*</code>, estimate VRAM ahead of time with <code>--plan</code>, and track every run in local SQLite (<code>tensa train runs</code>).</li>
+                <li data-i18n="trn_li1"><strong>Low-Memory SFT, QLoRA &amp; Sweeps</strong>: 151k/262k vocab loss runs in <code>1.00 MiB</code> scratch; packed 1.5B Q4 QLoRA reaches <code>536 tok/s</code> on M5 Pro and <code>298 tok/s</code> on Tesla T4 in <code>1.84 GiB</code> VRAM; <code>train sweep</code> runs grid searches without reloading the base model.</li>
+                <li data-i18n="trn_li2"><strong>Multi-Stage DPO &amp; GRPO</strong>: Warm-start from SFT via <code>--init-adapter</code>; in-process KV-cached rollouts share live LoRA weights with zero-VRAM reference scoring and held-out early stopping.</li>
+                <li data-i18n="trn_li3"><strong>Data Hygiene &amp; Evaluation Flywheel</strong>: <code>data synth</code> generates starter pairs, <code>data inspect</code> checks truncation &amp; train/eval leakage across Parquet/CSV/JSONL, and <code>tensa eval</code> compares adapters with position-swapped LLM-as-a-Judge and <code>--export-failures</code>.</li>
+                <li data-i18n="trn_li4"><strong>4-Step Studio UI &amp; HTTP API</strong>: Fine-tune, mount live for multi-turn chat, merge offline, or push to HuggingFace Hub from Studio—or drive custom RL loops over <code>/v1/train/sessions/*</code>.</li>
               </ul>
               <a class="btn-primary" href="training.html" data-i18n="trn_cta">Training guide &amp; benchmarks →</a>
             </div>
@@ -211,11 +211,12 @@ tensa unload --all</code></pre>
                   <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Native GPU Training — Estimate VRAM, SFT, GRPO, Router, Cartridge</span></span>
                   <button class="copy-btn" type="button" data-copy="code-qs-trn" data-i18n="copy">Copy</button>
                 </div>
-                <pre><code id="code-qs-trn">tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --rank 16 --optim-8bit --plan
-tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit --epochs 3 --batch 4 --micro-batch 4
-tensa train grpo --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo --algo rloo --group-size 4 --quant q4 --optim-8bit
-tensa train router --model deepseek-r1-1.5b --data router.jsonl --out ./router_out --candidate fast-1.5b=0.1 --candidate frontier-70b=1.0 --truncate-layers 14
-tensa train cartridge --model deepseek-r1-1.5b --data qa.jsonl --out ./cartridge_out --slots 16 --quant q4 --epochs 5
+                <pre><code id="code-qs-trn">tensa data inspect --data train.parquet --eval-data val.parquet --model qwen3-1.7b --fix-out clean.jsonl
+tensa train auto --data hf:tatsu-lab/alpaca --out ./alpaca-lora --push-to-hub your-org/alpaca-lora
+tensa train init --out train.yaml
+tensa train sweep --config train.yaml
+tensa train dpo --model qwen3-1.7b --data prefs.jsonl --init-adapter ./alpaca-lora --out ./dpo-lora
+tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./dpo-lora --judge gpt-4o-mini --export-failures ./failures.jsonl
 tensa train runs --limit 20</code></pre>
               </div>
             </div>
@@ -325,11 +326,11 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         inf_cta: "查看推理能力与实测 →",
         trn_badge: "原生训练",
         trn_h3: "不装 PyTorch，直接在 GPU 上微调与强化学习",
-        trn_p: "原生支持在 Metal 与 CUDA 上训练 <code>qwen2</code>、<code>qwen3</code>、<code>llama</code>、<code>mistral</code> 与 Gemma 4 Strands Decider，直接导出标准 HuggingFace PEFT 适配器用于推理。",
-        trn_li1: "<strong>低显存 SFT 与 QLoRA</strong>：151k/262k 大词表交叉熵固定在 <code>1.00 MiB</code> 工作区内计算（不展开完整 logits）。1.5B Q4 QLoRA + 8-bit AdamW 在 M5 Pro 达 <code>536 tok/s</code>、Tesla T4 达 <code>298 tok/s</code>，总显存仅 <code>1.84 GiB</code>。",
-        trn_li2: "<strong>单进程 DPO 与 GRPO</strong>：采样直接读取训练进程内的实时 LoRA 权重（无需 vLLM 旁路，无权重同步开销），评估参考策略只需临时关闭 LoRA，不占额外显存。",
-        trn_li3: "<strong>小巧易部署的轻量适配器</strong>：可训练截断深度的 <code>Model Router</code>（14/28 层，<code>770 KiB</code>），或把长提示词压缩进 <code>Context Cartridge</code>（1.5B 仅 <code>48 KiB</code>）。",
-        trn_li4: "<strong>HTTP 训练接口与显存预估</strong>：通过 <code>/v1/train/sessions/*</code> 驱动自定义 RL 循环，用 <code>--plan</code> 提前估算显存与耗时，并在本地 SQLite 记录每次训练（<code>tensa train runs</code>）。",
+        trn_p: "原生支持在 Metal 与 CUDA 单卡上训练 <code>qwen2</code>、<code>qwen3</code>、<code>llama</code>、<code>mistral</code>、<code>gemma2/3</code>、Cohere ASR 与 Gemma 4 Strands Decider——无需 Python，直接读写 Parquet、<code>mmap</code> 分词缓存与 HuggingFace 数据集。",
+        trn_li1: "<strong>低显存 SFT、QLoRA 与超参搜索</strong>：151k/262k 大词表损失固定在 <code>1.00 MiB</code> 工作区内计算；1.5B Q4 QLoRA 在 M5 Pro 达 <code>536 tok/s</code>、Tesla T4 达 <code>298 tok/s</code>（总显存 <code>1.84 GiB</code>）；<code>train sweep</code> 共享基座零重载跑网格搜索。",
+        trn_li2: "<strong>多阶段 DPO 与 GRPO</strong>：通过 <code>--init-adapter</code> 直接从 SFT 接力继续训练；单进程 KV-Cache 采样共享实时 LoRA 权重，参考策略零额外显存，内置验证集早停。",
+        trn_li3: "<strong>数据体检与评测飞轮</strong>：<code>data synth</code> 合成起始数据，<code>data inspect</code> 在 Parquet/CSV/JSONL 上检测截断与训练/验证泄漏，<code>tensa eval</code> 支持多 Adapter 对比、去位置偏置 LLM-as-a-Judge 与 <code>--export-failures</code>。",
+        trn_li4: "<strong>4 步 Studio 向导与 HTTP 训练接口</strong>：在 Studio 里直接微调、热挂载多轮试聊、离线合并或一键推送 HuggingFace Hub，也可用 <code>/v1/train/sessions/*</code> 驱动自定义 RL 循环。",
         trn_cta: "查看训练指南与实测 →",
         kpi_kicker: "真机实测",
         kpi_title: "全部数据来自真实硬件。",

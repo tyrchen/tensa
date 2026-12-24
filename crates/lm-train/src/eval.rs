@@ -400,6 +400,117 @@ impl EvalSuiteReport {
         }
         s
     }
+
+    /// Exports every failed, regressed, or LLM-as-a-Judge-lost example into a deduplicated,
+    /// SFT-ready JSONL file at `out_path` (`{"prompt","completion","candidate","modelOutput",
+    /// "reason"}`) to power the error-driven fine-tuning flywheel (`tensa eval --export-failures`
+    /// -> `tensa data synth --seed-examples` / `tensa train auto --init-adapter`).
+    ///
+    /// Returns the number of unique failure rows written.
+    ///
+    /// # Errors
+    ///
+    /// Propagates filesystem write errors.
+    #[allow(clippy::disallowed_methods)]
+    pub fn export_failures_jsonl(&self, out_path: &Path) -> Result<usize> {
+        let mut seen: std::collections::HashSet<(String, usize)> = std::collections::HashSet::new();
+        let mut lines = String::new();
+        let mut written = 0_usize;
+
+        let mut push_row = |cand: &str,
+                            idx: usize,
+                            prompt: &str,
+                            expected: &str,
+                            model_output: &str,
+                            reason: &str| {
+            if prompt.trim().is_empty() || expected.trim().is_empty() {
+                return;
+            }
+            if !seen.insert((cand.to_owned(), idx)) {
+                return;
+            }
+            let row = serde_json::json!({
+                "prompt": prompt,
+                "completion": expected,
+                "candidate": cand,
+                "modelOutput": model_output,
+                "reason": reason,
+            });
+            if let Ok(s) = serde_json::to_string(&row) {
+                lines.push_str(&s);
+                lines.push('\n');
+                written += 1;
+            }
+        };
+
+        // 1. Regressions vs Base (highest priority)
+        for (cand, regs) in &self.regressions {
+            for r in regs {
+                push_row(
+                    cand,
+                    r.index,
+                    &r.prompt,
+                    &r.expected,
+                    &r.candidate_output,
+                    "regression_vs_base",
+                );
+            }
+        }
+
+        // 2. Any adapter sample that failed the metric verifier (`passed == Some(false)`)
+        let has_adapters = self.candidates.iter().any(|c| c.name != "base");
+        for cand in &self.candidates {
+            if has_adapters && cand.name == "base" {
+                continue;
+            }
+            for s in &cand.samples {
+                if s.passed == Some(false) {
+                    push_row(
+                        &cand.name,
+                        s.index,
+                        &s.prompt,
+                        &s.expected,
+                        &s.output,
+                        "metric_failed",
+                    );
+                }
+            }
+        }
+
+        // 3. Any pair that lost under position-swapped LLM-as-a-Judge
+        for (cand_name, summary) in &self.judge_summaries {
+            let sample_map: BTreeMap<usize, &EvalSampleOutcome> = self
+                .candidates
+                .iter()
+                .find(|c| c.name == *cand_name)
+                .map(|c| c.samples.iter().map(|s| (s.index, s)).collect())
+                .unwrap_or_default();
+            for o in &summary.outcomes {
+                if o.verdict == JudgeVerdict::Loss
+                    && let Some(sample) = sample_map.get(&o.index)
+                {
+                    push_row(
+                        cand_name,
+                        o.index,
+                        &sample.prompt,
+                        &sample.expected,
+                        &sample.output,
+                        "judge_loss",
+                    );
+                }
+            }
+        }
+
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let tmp = out_path.with_extension("failures.tmp");
+        fs::write(&tmp, lines)?;
+        fs::rename(&tmp, out_path)?;
+        Ok(written)
+    }
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -793,5 +904,69 @@ mod tests {
         assert_eq!(summary.losses, 0);
         assert!((summary.win_rate - 0.5).abs() < 1e-6);
         assert!((summary.position_consistent_rate - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_should_export_deduplicated_eval_failures_jsonl() {
+        let rep = EvalSuiteReport {
+            model_type: "qwen3".to_owned(),
+            metric: Some("exact".to_owned()),
+            num_examples: 2,
+            candidates: vec![EvalCandidateSummary {
+                name: "v1".to_owned(),
+                num_examples: 2,
+                mean_nll: 1.0,
+                perplexity: 1.0_f64.exp(),
+                mean_score: Some(0.5),
+                pass_rate: Some(0.5),
+                avg_output_chars: 5.0,
+                avg_latency_ms: 5.0,
+                samples: vec![
+                    EvalSampleOutcome {
+                        index: 0,
+                        prompt: "Q1".to_owned(),
+                        expected: "A1".to_owned(),
+                        output: "WRONG".to_owned(),
+                        nll: 1.5,
+                        score: Some(0.0),
+                        passed: Some(false),
+                        latency_ms: 5,
+                    },
+                    EvalSampleOutcome {
+                        index: 1,
+                        prompt: "Q2".to_owned(),
+                        expected: "A2".to_owned(),
+                        output: "A2".to_owned(),
+                        nll: 0.5,
+                        score: Some(1.0),
+                        passed: Some(true),
+                        latency_ms: 5,
+                    },
+                ],
+            }],
+            regressions: BTreeMap::from([(
+                "v1".to_owned(),
+                vec![EvalRegressionItem {
+                    index: 0,
+                    prompt: "Q1".to_owned(),
+                    expected: "A1".to_owned(),
+                    base_output: "A1".to_owned(),
+                    candidate_output: "WRONG".to_owned(),
+                    base_score: 1.0,
+                    candidate_score: 0.0,
+                }],
+            )]),
+            judge_summaries: BTreeMap::new(),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let out_file = dir.path().join("failures.jsonl");
+        let n = rep.export_failures_jsonl(&out_file).unwrap();
+        // Index 0 appears in both regressions and failed metric -> deduplicated to 1 row.
+        assert_eq!(n, 1);
+        let text = fs::read_to_string(&out_file).unwrap();
+        assert!(text.contains("\"prompt\":\"Q1\""));
+        assert!(text.contains("\"completion\":\"A1\""));
+        assert!(text.contains("regression_vs_base"));
     }
 }

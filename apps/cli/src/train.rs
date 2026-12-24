@@ -966,6 +966,10 @@ pub struct EvalArgs {
     /// regressions, and LLM-as-a-Judge summaries).
     #[arg(long, short)]
     pub out: Option<PathBuf>,
+    /// Optional path to export failed, regressed, or judge-lost examples as SFT-ready JSONL for
+    /// error-driven iterative fine-tuning (`--init-adapter` / `tensa data synth --seed-examples`).
+    #[arg(long)]
+    pub export_failures: Option<PathBuf>,
     /// Print full JSON report to stdout.
     #[arg(long)]
     pub json: bool,
@@ -4769,6 +4773,11 @@ pub fn run_eval(args: EvalArgs) -> Result<()> {
         std::fs::write(out_path, serde_json::to_vec_pretty(&report)?)?;
     }
 
+    let exported_failures = match args.export_failures {
+        Some(ref fail_path) => Some((fail_path.clone(), report.export_failures_jsonl(fail_path)?)),
+        None => None,
+    };
+
     let mut out = io::stdout().lock();
     if args.json {
         writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
@@ -4787,6 +4796,23 @@ pub fn run_eval(args: EvalArgs) -> Result<()> {
                         r.candidate_score
                     )?;
                 }
+            }
+        }
+        if let Some((fail_path, count)) = exported_failures {
+            writeln!(
+                out,
+                "\nExported {count} failure/regression example(s) -> {}",
+                fail_path.display()
+            )?;
+            if count > 0 {
+                writeln!(
+                    out,
+                    "Data flywheel next step:\n  tensa data synth --idea \"Fix failure patterns\" \
+                     --seed-examples {} --out harder_cases.jsonl\n  tensa train auto --data {} \
+                     --init-adapter <prev_adapter> --out ./peft_v2",
+                    fail_path.display(),
+                    fail_path.display(),
+                )?;
             }
         }
     }

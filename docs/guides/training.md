@@ -65,11 +65,12 @@ tensa data inspect \
   --data tickets.jsonl --eval-data tickets_eval.jsonl \
   --model qwen3-1.7b --max-seq-len 512 --fix-out tickets_clean.jsonl --drop-truncated
 
-# Quantitative offline evaluation comparing Base vs multiple PEFT adapters (+ optional LLM-as-a-Judge)
+# Quantitative offline evaluation comparing Base vs multiple PEFT adapters (+ optional LLM-as-a-Judge & failure export)
 tensa eval \
   --model qwen3-1.7b --data test.parquet \
   --adapter v1=./peft_v1 --adapter v2=./peft_v2 \
-  --metric json-keys:category,priority --judge gpt-4o-mini --out ./eval_results.json
+  --metric json-keys:category,priority --judge gpt-4o-mini \
+  --export-failures ./failures.jsonl --out ./eval_results.json
 
 # Version-controlled YAML training recipes & single-GPU hyperparameter sweep (zero base-model reload)
 tensa train init --out train.yaml
