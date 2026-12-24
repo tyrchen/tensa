@@ -210,6 +210,11 @@ expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
+crate = "gemma4-rs"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
 crate = "index-tts-metal-runtime"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
