@@ -38,6 +38,9 @@ pub struct ModelLoadOptions {
     pub ple_bits: PleBits,
     /// Whether to pin the Layer-1 PLE table inside the backend residency set (default: `true`).
     pub ple_resident: bool,
+    /// Load Layer-1 PLE n-gram rows on demand via direct `pread` instead of loading the 12.23 GiB
+    /// table into GPU memory (default: `false`; also honors `TENSA_PLE_DISK=1`).
+    pub ple_disk: bool,
     /// Optional explicit path to `tokenizer.json` (used when `vocab_filter != VocabFilter::All`).
     pub tokenizer_path: Option<PathBuf>,
     /// Whether to load the embedded 1-layer Lightning MTP head when present (default: `true`).
@@ -76,6 +79,7 @@ impl Default for ModelLoadOptions {
             lm_head_bits: LmHeadBits::Native,
             ple_bits: PleBits::Native,
             ple_resident: true,
+            ple_disk: false,
             tokenizer_path: None,
             include_mtp: true,
             gdn_state_dtype: GdnStateDtype::Fp32,

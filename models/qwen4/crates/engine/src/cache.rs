@@ -1236,16 +1236,8 @@ impl<B: Backend> ModelCache<B> {
                             ctx.alloc_zeroed_buffer(ple_conv_bytes, Placement::DeviceUntracked)?,
                         ]),
                         Some([
-                            ctx.alloc_filled_u32_buffer(
-                                ngram_keep,
-                                eos_u32,
-                                Placement::DeviceUntracked,
-                            )?,
-                            ctx.alloc_filled_u32_buffer(
-                                ngram_keep,
-                                eos_u32,
-                                Placement::DeviceUntracked,
-                            )?,
+                            ctx.alloc_filled_u32_buffer(ngram_keep, eos_u32, Placement::Host)?,
+                            ctx.alloc_filled_u32_buffer(ngram_keep, eos_u32, Placement::Host)?,
                         ]),
                     )
                 } else {

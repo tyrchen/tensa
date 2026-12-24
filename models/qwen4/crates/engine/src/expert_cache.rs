@@ -15,8 +15,9 @@
 //!   (`pread`) directly into the destination slab slices with zero intermediate heap copies.
 
 use std::{
-    collections::{HashMap, HashSet},
-    sync::Mutex,
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex, mpsc},
+    thread::JoinHandle,
 };
 
 use qwen4_rs_backend::{
@@ -31,6 +32,8 @@ pub const EXPERT_SLAB_BYTES: usize = 128 * 1024 * 1024;
 const SLOT_ALIGN: usize = 256;
 /// Sentinel index for empty intrusive doubly-linked list links.
 const NONE_IDX: u32 = u32::MAX;
+/// Maximum number of pre-fetched experts retained in host staging RAM (~24 MiB cap).
+const MAX_PREFETCH_STAGED: usize = 16;
 
 #[inline]
 const fn align_up(v: usize, align: usize) -> usize {
@@ -55,6 +58,9 @@ pub struct ExpertCacheStats {
     pub misses: u64,
     /// Total resident expert slots evicted by SLRU.
     pub evictions: u64,
+    /// Number of cache misses satisfied immediately from the async background prefetcher staging
+    /// pool (`memcpy` instead of blocking NVMe `pread`).
+    pub prefetch_hits: u64,
     /// Cumulative bytes read from SafeTensors shards via `pread`.
     pub bytes_read: u64,
     /// Number of experts currently resident in GPU slabs.
@@ -407,17 +413,141 @@ struct SlabInner<B: Backend> {
     miss_flag: B::Buffer,
     host_top_idx: B::Buffer,
     tracker: SlruTracker,
+    last_routed: Vec<Vec<u16>>,
+    prefetch_hits: u64,
     bytes_read: u64,
 }
 
-/// Bounded scan-resistant SLRU GPU Slab Cache for routed MoE experts (`clade:RES-236` P0-2).
+#[derive(Default)]
+struct PrefetchStaging {
+    entries: HashMap<ExpertKey, Vec<u8>>,
+    fifo: VecDeque<ExpertKey>,
+}
+
+impl PrefetchStaging {
+    fn insert(&mut self, key: ExpertKey, data: Vec<u8>) {
+        if self.entries.contains_key(&key) {
+            return;
+        }
+        while self.entries.len() >= MAX_PREFETCH_STAGED {
+            let Some(old) = self.fifo.pop_front() else {
+                break;
+            };
+            self.entries.remove(&old);
+        }
+        self.entries.insert(key, data);
+        self.fifo.push_back(key);
+    }
+
+    fn take(&mut self, key: ExpertKey) -> Option<Vec<u8>> {
+        self.entries.remove(&key)
+    }
+
+    fn contains(&self, key: ExpertKey) -> bool {
+        self.entries.contains_key(&key)
+    }
+}
+
+struct PrefetchJob {
+    layer_idx: usize,
+    experts: Vec<u16>,
+}
+
+/// Non-blocking single-worker background prefetcher that overlaps layer `li + 1` NVMe `pread`
+/// with GPU execution of layer `li`, completely decoupled from the GPU slab mutex (`clade:DES-474`
+/// Phase 6B).
+struct ExpertPrefetcher {
+    tx: Option<mpsc::SyncSender<PrefetchJob>>,
+    staging: Arc<Mutex<PrefetchStaging>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl ExpertPrefetcher {
+    fn spawn(
+        repo: Arc<SafetensorsRepo>,
+        layer_disk: Arc<[LayerExpertDiskLayout]>,
+        layout: ExpertPagedLayout,
+        slot_bytes: usize,
+    ) -> Self {
+        let staging = Arc::new(Mutex::new(PrefetchStaging::default()));
+        let staging_bg = Arc::clone(&staging);
+        let (tx, rx) = mpsc::sync_channel::<PrefetchJob>(4);
+        let sub_offs = LayerExpertDiskLayout::layout_offsets(&layout);
+        let worker = std::thread::Builder::new()
+            .name("tensa-expert-prefetch".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let Some(disk) = layer_disk.get(job.layer_idx).copied() else {
+                        continue;
+                    };
+                    let Ok(layer_u16) = u16::try_from(job.layer_idx) else {
+                        continue;
+                    };
+                    for expert_id in job.experts {
+                        let key = (layer_u16, expert_id);
+                        {
+                            let g = staging_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            if g.contains(key) {
+                                continue;
+                            }
+                        }
+                        let mut buf = vec![0_u8; slot_bytes];
+                        if load_one_expert_into_slot(&repo, &disk, &sub_offs, expert_id, &mut buf)
+                            .is_ok()
+                        {
+                            let mut g = staging_bg.lock().unwrap_or_else(|e| e.into_inner());
+                            g.insert(key, buf);
+                        }
+                    }
+                }
+            })
+            .ok();
+        Self {
+            tx: worker.as_ref().map(|_| tx),
+            staging,
+            worker,
+        }
+    }
+
+    fn try_prefetch(&self, layer_idx: usize, experts: Vec<u16>) {
+        if experts.is_empty() {
+            return;
+        }
+        if let Some(tx) = &self.tx {
+            let _ = tx.try_send(PrefetchJob { layer_idx, experts });
+        }
+    }
+
+    fn take_staged(&self, layer_u16: u16, expert_id: u16) -> Option<Vec<u8>> {
+        let mut g = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        g.take((layer_u16, expert_id))
+    }
+
+    fn is_staged(&self, layer_u16: u16, expert_id: u16) -> bool {
+        let g = self.staging.lock().unwrap_or_else(|e| e.into_inner());
+        g.contains((layer_u16, expert_id))
+    }
+}
+
+impl Drop for ExpertPrefetcher {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Bounded scan-resistant SLRU GPU Slab Cache for routed MoE experts (`clade:RES-236` P0-2,
+/// `clade:DES-474` Phase 6B async lookahead prefetcher).
 pub struct ExpertSlabCache<B: Backend> {
-    repo: SafetensorsRepo,
-    layer_disk: Vec<LayerExpertDiskLayout>,
+    repo: Arc<SafetensorsRepo>,
+    layer_disk: Arc<[LayerExpertDiskLayout]>,
     layout: ExpertPagedLayout,
     slot_bytes: usize,
     num_experts: usize,
     total_slab_bytes: usize,
+    prefetcher: ExpertPrefetcher,
     inner: Mutex<SlabInner<B>>,
 }
 
@@ -446,7 +576,7 @@ impl<B: Backend> ExpertSlabCache<B> {
     /// `budget_mib` cannot fit at least `min_experts` (e.g., `top_k`), or on allocation failure.
     pub(crate) fn new(
         ctx: &B,
-        repo: SafetensorsRepo,
+        repo: Arc<SafetensorsRepo>,
         layer_disk: Vec<LayerExpertDiskLayout>,
         layout: ExpertPagedLayout,
         num_experts: usize,
@@ -523,22 +653,61 @@ impl<B: Backend> ExpertSlabCache<B> {
             "initialized bounded SLRU GPU Slab Expert Cache"
         );
 
+        let num_layers = layer_disk.len();
+        let layer_disk_arc: Arc<[LayerExpertDiskLayout]> = Arc::from(layer_disk);
+        let prefetcher = ExpertPrefetcher::spawn(
+            Arc::clone(&repo),
+            Arc::clone(&layer_disk_arc),
+            layout,
+            slot_bytes,
+        );
+
         Ok(Self {
             repo,
-            layer_disk,
+            layer_disk: layer_disk_arc,
             layout,
             slot_bytes,
             num_experts,
             total_slab_bytes,
+            prefetcher,
             inner: Mutex::new(SlabInner {
                 slabs,
                 expert_addrs,
                 miss_flag,
                 host_top_idx,
                 tracker: SlruTracker::new(slots),
+                last_routed: vec![Vec::new(); num_layers],
+                prefetch_hits: 0,
                 bytes_read: 0,
             }),
         })
+    }
+
+    /// Issues a non-blocking lookahead prefetch hint for `layer_idx` using its most recently
+    /// routed decode experts that are not currently resident in GPU slabs or already staged.
+    pub(crate) fn prefetch_layer_hint(&self, layer_idx: usize) {
+        if layer_idx >= self.layer_disk.len() {
+            return;
+        }
+        let Ok(layer_u16) = u16::try_from(layer_idx) else {
+            return;
+        };
+        let candidates: Vec<u16> = {
+            let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(prev) = guard.last_routed.get(layer_idx) else {
+                return;
+            };
+            prev.iter()
+                .copied()
+                .filter(|&e| !guard.tracker.map.contains_key(&(layer_u16, e)))
+                .take(8)
+                .collect()
+        };
+        let to_fetch: Vec<u16> = candidates
+            .into_iter()
+            .filter(|&e| !self.prefetcher.is_staged(layer_u16, e))
+            .collect();
+        self.prefetcher.try_prefetch(layer_idx, to_fetch);
     }
 
     /// Returns the fixed sub-tensor byte layout inside every expert slab slot.
@@ -632,6 +801,18 @@ impl<B: Backend> ExpertSlabCache<B> {
         }
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if !is_prefill && let Some(hist) = guard.last_routed.get_mut(layer_idx) {
+            hist.clear();
+            let mut seen = HashSet::with_capacity(experts_u16.len().min(16));
+            for &e in &experts_u16 {
+                if seen.insert(e) {
+                    hist.push(e);
+                    if hist.len() >= 16 {
+                        break;
+                    }
+                }
+            }
+        }
         let plan = guard
             .tracker
             .ensure_batch(layer_u16, &experts_u16, is_prefill)
@@ -650,7 +831,8 @@ impl<B: Backend> ExpertSlabCache<B> {
         }
 
         // 2. Group miss reads by slab so disjoint `chunks_exact_mut(slot_bytes)` slices can be
-        //    filled concurrently with `std::thread::scope` and ZERO `unsafe`!
+        //    filled concurrently with `std::thread::scope` and ZERO `unsafe`! Any expert already
+        //    staged by the background lookahead prefetcher is copied directly from RAM (~35 µs).
         let disk = self.layer_disk[layer_idx];
         let sub_offs = LayerExpertDiskLayout::layout_offsets(&self.layout);
         let slot_bytes = self.slot_bytes;
@@ -668,24 +850,32 @@ impl<B: Backend> ExpertSlabCache<B> {
             }
         }
 
+        let mut prefetch_hits_this_step = 0_u64;
         for (slab_idx, slot_map) in by_slab {
             let slab_bytes = guard.slabs[slab_idx].as_mut_bytes()?;
-            let mut jobs: Vec<(u16, &mut [u8])> = Vec::with_capacity(slot_map.len());
+            let mut disk_jobs: Vec<(u16, &mut [u8])> = Vec::with_capacity(slot_map.len());
             for (slot_in_slab, slice) in slab_bytes.chunks_exact_mut(slot_bytes).enumerate() {
                 if let Some(&expert_id) = slot_map.get(&slot_in_slab) {
-                    jobs.push((expert_id, slice));
+                    if let Some(staged) = self.prefetcher.take_staged(layer_u16, expert_id)
+                        && staged.len() == slice.len()
+                    {
+                        slice.copy_from_slice(&staged);
+                        prefetch_hits_this_step += 1;
+                    } else {
+                        disk_jobs.push((expert_id, slice));
+                    }
                 }
             }
-            if jobs.len() <= 1 {
-                for (expert_id, dst_slot) in jobs {
+            if disk_jobs.len() <= 1 {
+                for (expert_id, dst_slot) in disk_jobs {
                     load_one_expert_into_slot(repo, &disk, &sub_offs, expert_id, dst_slot)?;
                 }
             } else {
                 let first_err: Mutex<Option<EngineError>> = Mutex::new(None);
                 std::thread::scope(|s| {
-                    let workers = jobs.len().min(8);
-                    let chunk = jobs.len().div_ceil(workers);
-                    for part in jobs.chunks_mut(chunk) {
+                    let workers = disk_jobs.len().min(8);
+                    let chunk = disk_jobs.len().div_ceil(workers);
+                    for part in disk_jobs.chunks_mut(chunk) {
                         let first_err = &first_err;
                         s.spawn(move || {
                             for (expert_id, dst_slot) in part.iter_mut() {
@@ -723,6 +913,7 @@ impl<B: Backend> ExpertSlabCache<B> {
             let off = (expert_id as usize) * 8;
             addr_bytes[off..off + 8].copy_from_slice(&gpu_addr.to_le_bytes());
         }
+        guard.prefetch_hits = guard.prefetch_hits.saturating_add(prefetch_hits_this_step);
         guard.bytes_read = guard.bytes_read.saturating_add(bytes_loaded);
         Ok(plan.len())
     }
@@ -735,6 +926,7 @@ impl<B: Backend> ExpertSlabCache<B> {
             hits: guard.tracker.hits,
             misses: guard.tracker.misses,
             evictions: guard.tracker.evictions,
+            prefetch_hits: guard.prefetch_hits,
             bytes_read: guard.bytes_read,
             resident_experts: guard.tracker.map.len(),
             capacity_experts: guard.tracker.slots.len(),
@@ -830,5 +1022,23 @@ mod tests {
         // error.
         let step9 = [200_u16, 201, 202, 203, 204, 205, 206, 207, 208];
         assert!(tr.ensure_batch(0, &step9, false).is_err());
+    }
+
+    #[test]
+    fn test_should_cap_prefetch_staging_without_unbounded_growth() {
+        let mut st = super::PrefetchStaging::default();
+        for i in 0..(super::MAX_PREFETCH_STAGED as u16 + 10) {
+            st.insert((0, i), vec![i as u8; 16]);
+        }
+        assert_eq!(st.entries.len(), super::MAX_PREFETCH_STAGED);
+        assert!(
+            st.take((0, 0)).is_none(),
+            "oldest staged entry must be evicted"
+        );
+        let newest = (super::MAX_PREFETCH_STAGED as u16) + 9;
+        assert_eq!(
+            st.take((0, newest)).expect("newest present")[0],
+            newest as u8
+        );
     }
 }

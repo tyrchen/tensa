@@ -33,6 +33,7 @@ use crate::{
     cache::{GdnStateDtype, LayerCache, MAX_PAGED_WRITE_SLOTS, ModelCache, Scratch, VerifyTrace},
     config::{NgramLayout, Qwen4Config, TextConfig},
     dflash2::{DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2Model, dflash2_dir_from_env},
+    disk_ple::{DiskPleTable, ple_disk_from_env},
     error::{EngineError, Result},
     expert_cache::{
         ExpertCacheStats, ExpertSlabCache, LayerExpertDiskLayout, expert_cache_mib_from_env,
@@ -290,13 +291,23 @@ pub(crate) enum Mixer<B: Backend> {
 }
 
 #[derive(Debug)]
+pub(crate) enum PleTable<B: Backend> {
+    /// Full GPU-resident concatenated Layer-1 PLE n-gram table (default; ~12.23 GiB at 4-bit).
+    Resident {
+        mults: B::Buffer,
+        head_sizes: B::Buffer,
+        head_row_offs: B::Buffer,
+        table_w: B::Buffer,
+        table_s: B::Buffer,
+        table_b: B::Buffer,
+    },
+    /// Zero-GPU-resident on-disk `pread` PLE table (`TENSA_PLE_DISK=1` / `--ple-disk`).
+    Disk(DiskPleTable<B>),
+}
+
+#[derive(Debug)]
 pub(crate) struct Ple<B: Backend> {
-    pub(crate) mults: B::Buffer,
-    pub(crate) head_sizes: B::Buffer,
-    pub(crate) head_row_offs: B::Buffer,
-    pub(crate) table_w: B::Buffer,
-    pub(crate) table_s: B::Buffer,
-    pub(crate) table_b: B::Buffer,
+    pub(crate) table: PleTable<B>,
     pub(crate) head_dim: u32,
     pub(crate) bits: u32,
     pub(crate) group_size: u32,
@@ -825,8 +836,9 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
         let t0 = Instant::now();
         let pipes = Qwen4Kernels::load(ctx.as_ref())?;
         let config = Qwen4Config::from_dir(model_dir)?;
-        let repo = SafetensorsRepo::open(model_dir)?;
+        let repo = Arc::new(SafetensorsRepo::open(model_dir)?);
         let tc = &config.text_config;
+        let ple_disk = opts.ple_disk || ple_disk_from_env();
 
         // Detect weight prefix & HF/mlx-vlm offset-norm (`1 + w`) convention.
         let (root_pfx, lm_head_key, fold_one) = detect_prefix_and_fold(&repo)?;
@@ -879,6 +891,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                     ple_idx,
                     fold_one,
                     opts.ple_bits,
+                    ple_disk,
                 )?)
             } else {
                 None
@@ -1492,7 +1505,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             let min_experts = (tc.num_experts_per_tok as usize).max(8);
             Some(Arc::new(ExpertSlabCache::new(
                 &*ctx,
-                repo,
+                Arc::clone(&repo),
                 paged_disk_layouts,
                 layout,
                 tc.num_experts as usize,
@@ -1530,13 +1543,23 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             }
             for l in &layers {
                 if let Some(p) = &l.ple {
-                    bufs.push(&p.mults);
-                    bufs.push(&p.head_sizes);
-                    bufs.push(&p.head_row_offs);
-                    if opts.ple_resident {
-                        bufs.push(&p.table_w);
-                        bufs.push(&p.table_s);
-                        bufs.push(&p.table_b);
+                    if let PleTable::Resident {
+                        mults,
+                        head_sizes,
+                        head_row_offs,
+                        table_w,
+                        table_s,
+                        table_b,
+                    } = &p.table
+                    {
+                        bufs.push(mults);
+                        bufs.push(head_sizes);
+                        bufs.push(head_row_offs);
+                        if opts.ple_resident {
+                            bufs.push(table_w);
+                            bufs.push(table_s);
+                            bufs.push(table_b);
+                        }
                     }
                     push_qw(&mut bufs, &p.key_proj);
                     push_qw(&mut bufs, &p.value_proj);
@@ -1589,11 +1612,16 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 .iter()
                 .find_map(|l| l.ple.as_ref())
                 .map_or((0, 0), |p| {
-                    (
-                        p.bits,
-                        (p.table_w.len_bytes() + p.table_s.len_bytes() + p.table_b.len_bytes())
-                            / (1024 * 1024),
-                    )
+                    let bytes = match &p.table {
+                        PleTable::Resident {
+                            table_w,
+                            table_s,
+                            table_b,
+                            ..
+                        } => table_w.len_bytes() + table_s.len_bytes() + table_b.len_bytes(),
+                        PleTable::Disk(_) => 0,
+                    };
+                    (p.bits, bytes / (1024 * 1024))
                 });
 
         const GIB: u64 = 1024 * 1024 * 1024;
@@ -1686,7 +1714,8 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             lm_head_mib,
             ple_bits = ple_bits_actual,
             ple_mib,
-            ple_resident = opts.ple_resident,
+            ple_resident = opts.ple_resident && !ple_disk,
+            ple_disk,
             compressed_count,
             fold_one,
             has_mtp = mtp.is_some(),
@@ -1760,6 +1789,21 @@ impl<B: Backend> Qwen4Model<B> {
     #[must_use]
     pub const fn paged_kv_policy(&self) -> PagedKvPolicy {
         self.paged_kv_policy
+    }
+
+    /// Returns `true` when Layer-1 PLE n-gram rows are streamed on demand via `pread`
+    /// (`TENSA_PLE_DISK=1` / `--ple-disk`) instead of resident in GPU memory.
+    #[must_use]
+    pub fn has_disk_ple(&self) -> bool {
+        self.layers
+            .iter()
+            .any(|l| matches!(l.ple.as_ref().map(|p| &p.table), Some(PleTable::Disk(_))))
+    }
+
+    /// Returns `true` when routed MoE experts are served through the bounded SLRU slab cache.
+    #[must_use]
+    pub const fn has_expert_cache(&self) -> bool {
+        self.expert_cache.is_some()
     }
 
     /// Returns `true` when paged KV is forced on for all context lengths (`PagedKvPolicy::On`).
@@ -2692,7 +2736,7 @@ impl<B: Backend> Qwen4Model<B> {
                     );
                     pt.push(
                         self.ctx
-                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Host)?,
                     );
                 }
                 spec_ple_conv.push(pc);
@@ -3302,33 +3346,93 @@ impl<B: Backend> Qwen4Model<B> {
                         st_v.subslice(mtp_ws.ple_ver0_offs[li], b * PLE_SLOT_DESC_BYTES)?;
                     let ple1_v =
                         st_v.subslice(mtp_ws.ple_ver1_offs[li], b * PLE_SLOT_DESC_BYTES)?;
-                    self.pipes.ple_hash_lookup_batched(
-                        &mut batch,
-                        ple0_v,
-                        mtp_ws.verify_ids_buf.slice(0, b * 4)?,
-                        ple.mults.view(),
-                        ple.head_sizes.view(),
-                        ple.head_row_offs.view(),
-                        ple.table_w.view(),
-                        ple.table_s.view(),
-                        ple.table_b.view(),
-                        ple_emb_v.subslice(0, b * d_bytes)?,
-                        ple_hash_p,
-                    )?;
-                    batch.barrier()?;
-                    self.pipes.ple_hash_lookup_batched(
-                        &mut batch,
-                        ple1_v,
-                        mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?,
-                        ple.mults.view(),
-                        ple.head_sizes.view(),
-                        ple.head_row_offs.view(),
-                        ple.table_w.view(),
-                        ple.table_s.view(),
-                        ple.table_b.view(),
-                        ple_emb_v.subslice(b * d_bytes, b * d_bytes)?,
-                        ple_hash_p,
-                    )?;
+                    match &ple.table {
+                        PleTable::Resident {
+                            mults,
+                            head_sizes,
+                            head_row_offs,
+                            table_w,
+                            table_s,
+                            table_b,
+                        } => {
+                            self.pipes.ple_hash_lookup_batched(
+                                &mut batch,
+                                ple0_v,
+                                mtp_ws.verify_ids_buf.slice(0, b * 4)?,
+                                mults.view(),
+                                head_sizes.view(),
+                                head_row_offs.view(),
+                                table_w.view(),
+                                table_s.view(),
+                                table_b.view(),
+                                ple_emb_v.subslice(0, b * d_bytes)?,
+                                ple_hash_p,
+                            )?;
+                            batch.barrier()?;
+                            self.pipes.ple_hash_lookup_batched(
+                                &mut batch,
+                                ple1_v,
+                                mtp_ws.verify_ids_buf.slice(b * 4, b * 4)?,
+                                mults.view(),
+                                head_sizes.view(),
+                                head_row_offs.view(),
+                                table_w.view(),
+                                table_s.view(),
+                                table_b.view(),
+                                ple_emb_v.subslice(b * d_bytes, b * d_bytes)?,
+                                ple_hash_p,
+                            )?;
+                        }
+                        PleTable::Disk(disk) => {
+                            let d_elems = d as usize;
+                            disk.encode_lookup_segments(
+                                &*self.ctx,
+                                &mut batch,
+                                &self.pipes,
+                                2 * b,
+                                i64::from(self.eos_token_id),
+                                ple_emb_v,
+                                true,
+                                |dp, out, eos| {
+                                    for (slot_i, cache) in caches.iter_mut().enumerate() {
+                                        let LayerCache::DeltaNet {
+                                            ple_ngram_tail: Some(ple_nt),
+                                            ple_active,
+                                            ..
+                                        } = &mut cache.layers[li]
+                                        else {
+                                            return Err(EngineError::InvalidInput(
+                                                "missing PLE cache on batched MTP verify"
+                                                    .to_owned(),
+                                            ));
+                                        };
+                                        let cur_p = *ple_active;
+                                        let [p0, p1] = ple_nt;
+                                        let (nt_cur, nt_nxt) =
+                                            if cur_p == 0 { (&*p0, p1) } else { (&*p1, p0) };
+                                        dp.lookup_one_slot_into(
+                                            nt_cur,
+                                            nt_nxt,
+                                            mtp_ws.verify_ids_buf.slice(slot_i * 4, 4)?,
+                                            1,
+                                            eos,
+                                            &mut out[slot_i * d_elems..(slot_i + 1) * d_elems],
+                                        )?;
+                                        dp.lookup_one_slot_into(
+                                            nt_nxt,
+                                            &mut mtp_ws.spec_ple_tail[li][slot_i],
+                                            mtp_ws.verify_ids_buf.slice((b + slot_i) * 4, 4)?,
+                                            1,
+                                            eos,
+                                            &mut out[(b + slot_i) * d_elems
+                                                ..(b + slot_i + 1) * d_elems],
+                                        )?;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                        }
+                    }
                     batch.barrier()?;
                     self.pipes.qmv_or_qmm(
                         &mut batch,
@@ -4256,11 +4360,11 @@ impl<B: Backend> Qwen4Model<B> {
                     );
                     pt1.push(
                         self.ctx
-                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Host)?,
                     );
                     pt2.push(
                         self.ctx
-                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Host)?,
                     );
                 }
                 spec1_ple_conv.push(pc1);
@@ -4978,22 +5082,92 @@ impl<B: Backend> Qwen4Model<B> {
                         mtp_ws.ple_ver1_offs[li],
                         mtp_ws.ple_ver2_offs[li],
                     ];
-                    for (seg, &poff) in ple_offs.iter().enumerate() {
-                        let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
-                        self.pipes.ple_hash_lookup_batched(
-                            &mut batch,
-                            pv,
-                            mtp_ws.verify_ids_buf.slice(seg * b * 4, b * 4)?,
-                            ple.mults.view(),
-                            ple.head_sizes.view(),
-                            ple.head_row_offs.view(),
-                            ple.table_w.view(),
-                            ple.table_s.view(),
-                            ple.table_b.view(),
-                            ple_emb_v.subslice(seg * b * d_bytes, b * d_bytes)?,
-                            ple_hash_p,
-                        )?;
-                        batch.barrier()?;
+                    match &ple.table {
+                        PleTable::Resident {
+                            mults,
+                            head_sizes,
+                            head_row_offs,
+                            table_w,
+                            table_s,
+                            table_b,
+                        } => {
+                            for (seg, &poff) in ple_offs.iter().enumerate() {
+                                let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
+                                self.pipes.ple_hash_lookup_batched(
+                                    &mut batch,
+                                    pv,
+                                    mtp_ws.verify_ids_buf.slice(seg * b * 4, b * 4)?,
+                                    mults.view(),
+                                    head_sizes.view(),
+                                    head_row_offs.view(),
+                                    table_w.view(),
+                                    table_s.view(),
+                                    table_b.view(),
+                                    ple_emb_v.subslice(seg * b * d_bytes, b * d_bytes)?,
+                                    ple_hash_p,
+                                )?;
+                                batch.barrier()?;
+                            }
+                        }
+                        PleTable::Disk(disk) => {
+                            let d_elems = d as usize;
+                            disk.encode_lookup_segments(
+                                &*self.ctx,
+                                &mut batch,
+                                &self.pipes,
+                                3 * b,
+                                i64::from(self.eos_token_id),
+                                ple_emb_v,
+                                true,
+                                |dp, out, eos| {
+                                    for (slot_i, cache) in caches.iter_mut().enumerate() {
+                                        let LayerCache::DeltaNet {
+                                            ple_ngram_tail: Some(ple_nt),
+                                            ple_active,
+                                            ..
+                                        } = &mut cache.layers[li]
+                                        else {
+                                            return Err(EngineError::InvalidInput(
+                                                "missing PLE cache on batched MTP-K2 verify"
+                                                    .to_owned(),
+                                            ));
+                                        };
+                                        let cur_p = *ple_active;
+                                        let [p0, p1] = ple_nt;
+                                        let (nt_cur, nt_nxt) =
+                                            if cur_p == 0 { (&*p0, p1) } else { (&*p1, p0) };
+                                        dp.lookup_one_slot_into(
+                                            nt_cur,
+                                            nt_nxt,
+                                            mtp_ws.verify_ids_buf.slice(slot_i * 4, 4)?,
+                                            1,
+                                            eos,
+                                            &mut out[slot_i * d_elems..(slot_i + 1) * d_elems],
+                                        )?;
+                                        dp.lookup_one_slot_into(
+                                            nt_nxt,
+                                            &mut mtp_ws.spec1_ple_tail[li][slot_i],
+                                            mtp_ws.verify_ids_buf.slice((b + slot_i) * 4, 4)?,
+                                            1,
+                                            eos,
+                                            &mut out[(b + slot_i) * d_elems
+                                                ..(b + slot_i + 1) * d_elems],
+                                        )?;
+                                        dp.lookup_one_slot_into(
+                                            &mtp_ws.spec1_ple_tail[li][slot_i],
+                                            &mut mtp_ws.spec2_ple_tail[li][slot_i],
+                                            mtp_ws.verify_ids_buf.slice((2 * b + slot_i) * 4, 4)?,
+                                            1,
+                                            eos,
+                                            &mut out[(2 * b + slot_i) * d_elems
+                                                ..(2 * b + slot_i + 1) * d_elems],
+                                        )?;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            batch.barrier()?;
+                        }
                     }
                     self.pipes.qmv_or_qmm(
                         &mut batch,
@@ -6037,15 +6211,15 @@ impl<B: Backend> Qwen4Model<B> {
                     );
                     pt1.push(
                         self.ctx
-                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Host)?,
                     );
                     pt2.push(
                         self.ctx
-                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Host)?,
                     );
                     pt3.push(
                         self.ctx
-                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Device)?,
+                            .alloc_zeroed_buffer(ple_tail_bytes, Placement::Host)?,
                     );
                 }
                 spec1_ple_conv.push(pc1);
@@ -6723,22 +6897,101 @@ impl<B: Backend> Qwen4Model<B> {
                         mtp_ws.ple_ver2_offs[li],
                         mtp_ws.ple_ver3_offs[li],
                     ];
-                    for (seg, &poff) in ple_offs.iter().enumerate() {
-                        let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
-                        self.pipes.ple_hash_lookup_batched(
-                            &mut batch,
-                            pv,
-                            mtp_ws.verify_ids_buf.slice(seg * b * 4, b * 4)?,
-                            ple.mults.view(),
-                            ple.head_sizes.view(),
-                            ple.head_row_offs.view(),
-                            ple.table_w.view(),
-                            ple.table_s.view(),
-                            ple.table_b.view(),
-                            ple_emb_v.subslice(seg * b * d_bytes, b * d_bytes)?,
-                            ple_hash_p,
-                        )?;
-                        batch.barrier()?;
+                    match &ple.table {
+                        PleTable::Resident {
+                            mults,
+                            head_sizes,
+                            head_row_offs,
+                            table_w,
+                            table_s,
+                            table_b,
+                        } => {
+                            for (seg, &poff) in ple_offs.iter().enumerate() {
+                                let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
+                                self.pipes.ple_hash_lookup_batched(
+                                    &mut batch,
+                                    pv,
+                                    mtp_ws.verify_ids_buf.slice(seg * b * 4, b * 4)?,
+                                    mults.view(),
+                                    head_sizes.view(),
+                                    head_row_offs.view(),
+                                    table_w.view(),
+                                    table_s.view(),
+                                    table_b.view(),
+                                    ple_emb_v.subslice(seg * b * d_bytes, b * d_bytes)?,
+                                    ple_hash_p,
+                                )?;
+                                batch.barrier()?;
+                            }
+                        }
+                        PleTable::Disk(disk) => {
+                            let d_elems = d as usize;
+                            disk.encode_lookup_segments(
+                                &*self.ctx,
+                                &mut batch,
+                                &self.pipes,
+                                4 * b,
+                                i64::from(self.eos_token_id),
+                                ple_emb_v,
+                                true,
+                                |dp, out, eos| {
+                                    for (slot_i, cache) in caches.iter_mut().enumerate() {
+                                        let LayerCache::DeltaNet {
+                                            ple_ngram_tail: Some(ple_nt),
+                                            ple_active,
+                                            ..
+                                        } = &mut cache.layers[li]
+                                        else {
+                                            return Err(EngineError::InvalidInput(
+                                                "missing PLE cache on batched MTP-K3 verify"
+                                                    .to_owned(),
+                                            ));
+                                        };
+                                        let cur_p = *ple_active;
+                                        let [p0, p1] = ple_nt;
+                                        let (nt_cur, nt_nxt) =
+                                            if cur_p == 0 { (&*p0, p1) } else { (&*p1, p0) };
+                                        dp.lookup_one_slot_into(
+                                            nt_cur,
+                                            nt_nxt,
+                                            mtp_ws.verify_ids_buf.slice(slot_i * 4, 4)?,
+                                            1,
+                                            eos,
+                                            &mut out[slot_i * d_elems..(slot_i + 1) * d_elems],
+                                        )?;
+                                        dp.lookup_one_slot_into(
+                                            nt_nxt,
+                                            &mut mtp_ws.spec1_ple_tail[li][slot_i],
+                                            mtp_ws.verify_ids_buf.slice((b + slot_i) * 4, 4)?,
+                                            1,
+                                            eos,
+                                            &mut out[(b + slot_i) * d_elems
+                                                ..(b + slot_i + 1) * d_elems],
+                                        )?;
+                                        dp.lookup_one_slot_into(
+                                            &mtp_ws.spec1_ple_tail[li][slot_i],
+                                            &mut mtp_ws.spec2_ple_tail[li][slot_i],
+                                            mtp_ws.verify_ids_buf.slice((2 * b + slot_i) * 4, 4)?,
+                                            1,
+                                            eos,
+                                            &mut out[(2 * b + slot_i) * d_elems
+                                                ..(2 * b + slot_i + 1) * d_elems],
+                                        )?;
+                                        dp.lookup_one_slot_into(
+                                            &mtp_ws.spec2_ple_tail[li][slot_i],
+                                            &mut mtp_ws.spec3_ple_tail[li][slot_i],
+                                            mtp_ws.verify_ids_buf.slice((3 * b + slot_i) * 4, 4)?,
+                                            1,
+                                            eos,
+                                            &mut out[(3 * b + slot_i) * d_elems
+                                                ..(3 * b + slot_i + 1) * d_elems],
+                                        )?;
+                                    }
+                                    Ok(())
+                                },
+                            )?;
+                            batch.barrier()?;
+                        }
                     }
                     self.pipes.qmv_or_qmm(
                         &mut batch,
@@ -7933,47 +8186,99 @@ impl<B: Backend> Qwen4Model<B> {
                 let ple_val_v = a.view(prefill_scratch.ple_val)?;
                 let ple_gated_v = a.view(prefill_scratch.ple_gated)?;
                 let ple_cin_v = a.view(prefill_scratch.ple_conv_in)?;
-                for (pi, cache) in caches.iter().enumerate() {
-                    let LayerCache::DeltaNet {
-                        ple_ngram_tail: Some(ple_nt),
-                        ple_active,
-                        ..
-                    } = &cache.layers[li]
-                    else {
-                        return Err(EngineError::InvalidInput(
-                            "missing PLE cache on packed prefill".to_owned(),
-                        ));
-                    };
-                    let cur_p = *ple_active;
-                    let nxt_p = 1 - cur_p;
-                    let off = offsets[pi];
-                    let len = lens[pi];
-                    self.pipes.ple_hash_lookup(
-                        &mut batch,
-                        ple_nt[cur_p].view(),
-                        ids_buf.slice(off * 4, (len as usize) * 4)?,
-                        ple.mults.view(),
-                        ple.head_sizes.view(),
-                        ple.head_row_offs.view(),
-                        ple.table_w.view(),
-                        ple.table_s.view(),
-                        ple.table_b.view(),
-                        ple_emb_v.subslice(off * d_bytes, (len as usize) * d_bytes)?,
-                        ple_nt[nxt_p].view(),
-                        PleHashParams {
-                            s: len,
-                            ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
-                            heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
-                            num_heads: ple.num_heads,
-                            head_dim: ple.head_dim,
-                            bits: ple.bits,
-                            group_size: ple.group_size,
-                            _pad0: 0,
-                            eos_token_id: i64::from(self.eos_token_id),
-                            weight_scale: 1.0,
-                            _pad1: 0,
-                        },
-                    )?;
+                match &ple.table {
+                    PleTable::Resident {
+                        mults,
+                        head_sizes,
+                        head_row_offs,
+                        table_w,
+                        table_s,
+                        table_b,
+                    } => {
+                        for (pi, cache) in caches.iter().enumerate() {
+                            let LayerCache::DeltaNet {
+                                ple_ngram_tail: Some(ple_nt),
+                                ple_active,
+                                ..
+                            } = &cache.layers[li]
+                            else {
+                                return Err(EngineError::InvalidInput(
+                                    "missing PLE cache on packed prefill".to_owned(),
+                                ));
+                            };
+                            let cur_p = *ple_active;
+                            let nxt_p = 1 - cur_p;
+                            let off = offsets[pi];
+                            let len = lens[pi];
+                            self.pipes.ple_hash_lookup(
+                                &mut batch,
+                                ple_nt[cur_p].view(),
+                                ids_buf.slice(off * 4, (len as usize) * 4)?,
+                                mults.view(),
+                                head_sizes.view(),
+                                head_row_offs.view(),
+                                table_w.view(),
+                                table_s.view(),
+                                table_b.view(),
+                                ple_emb_v.subslice(off * d_bytes, (len as usize) * d_bytes)?,
+                                ple_nt[nxt_p].view(),
+                                PleHashParams {
+                                    s: len,
+                                    ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
+                                    heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
+                                    num_heads: ple.num_heads,
+                                    head_dim: ple.head_dim,
+                                    bits: ple.bits,
+                                    group_size: ple.group_size,
+                                    _pad0: 0,
+                                    eos_token_id: i64::from(self.eos_token_id),
+                                    weight_scale: 1.0,
+                                    _pad1: 0,
+                                },
+                            )?;
+                        }
+                    }
+                    PleTable::Disk(disk) => {
+                        let d_elems = d as usize;
+                        disk.encode_lookup_segments(
+                            &*self.ctx,
+                            &mut batch,
+                            &self.pipes,
+                            total_s as usize,
+                            i64::from(self.eos_token_id),
+                            ple_emb_v,
+                            false,
+                            |dp, out, eos| {
+                                for (pi, cache) in caches.iter_mut().enumerate() {
+                                    let LayerCache::DeltaNet {
+                                        ple_ngram_tail: Some(ple_nt),
+                                        ple_active,
+                                        ..
+                                    } = &mut cache.layers[li]
+                                    else {
+                                        return Err(EngineError::InvalidInput(
+                                            "missing PLE cache on packed prefill".to_owned(),
+                                        ));
+                                    };
+                                    let cur_p = *ple_active;
+                                    let [p0, p1] = ple_nt;
+                                    let (nt_cur, nt_nxt) =
+                                        if cur_p == 0 { (&*p0, p1) } else { (&*p1, p0) };
+                                    let off = offsets[pi];
+                                    let len = lens[pi] as usize;
+                                    dp.lookup_one_slot_into(
+                                        nt_cur,
+                                        nt_nxt,
+                                        ids_buf.slice(off * 4, len * 4)?,
+                                        len,
+                                        eos,
+                                        &mut out[off * d_elems..(off + len) * d_elems],
+                                    )?;
+                                }
+                                Ok(())
+                            },
+                        )?;
+                    }
                 }
                 batch.barrier()?;
                 self.pipes.qmv_or_qmm(
@@ -9146,6 +9451,7 @@ impl<B: Backend> Qwen4Model<B> {
         let idx_scale = (tc.indexer_head_dim as f32).sqrt().recip();
 
         // 1. Batched Embedding Lookup + 4-Stream HC Tile -> h_stream[B, HC*D]
+        let entered_with_prior_dispatches = batch.dispatch_count() > 0;
         self.pipes.embedding_tile(
             batch,
             token_ids,
@@ -9219,49 +9525,100 @@ impl<B: Backend> Qwen4Model<B> {
                     weight_scale: 1.0,
                     _pad1: 0,
                 };
-                // Batched or concurrent per-slot `ple_hash_lookup`
-                if let Some((st_v, _, ple_offs)) = slot_table {
-                    let ple_slots_v = st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
-                    self.pipes.ple_hash_lookup_batched(
-                        batch,
-                        ple_slots_v,
-                        token_ids,
-                        ple.mults.view(),
-                        ple.head_sizes.view(),
-                        ple.head_row_offs.view(),
-                        ple.table_w.view(),
-                        ple.table_s.view(),
-                        ple.table_b.view(),
-                        ple_emb_v,
-                        PleHashParams { s, ..ple_hash_p },
-                    )?;
-                } else {
-                    for (b, cache) in caches.iter().enumerate() {
-                        let LayerCache::DeltaNet {
-                            ple_ngram_tail: Some(ple_nt),
-                            ple_active,
-                            ..
-                        } = &cache.layers[li]
-                        else {
-                            return Err(EngineError::InvalidInput(
-                                "missing PLE cache state on PLE layer".to_owned(),
-                            ));
-                        };
-                        let cur_p = *ple_active;
-                        let nxt_p = 1 - cur_p;
-                        self.pipes.ple_hash_lookup(
+                // Batched or concurrent per-slot `ple_hash_lookup` (or zero-VRAM on-disk `pread`)
+                match &ple.table {
+                    PleTable::Resident {
+                        mults,
+                        head_sizes,
+                        head_row_offs,
+                        table_w,
+                        table_s,
+                        table_b,
+                    } => {
+                        if let Some((st_v, _, ple_offs)) = slot_table {
+                            let ple_slots_v =
+                                st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
+                            self.pipes.ple_hash_lookup_batched(
+                                batch,
+                                ple_slots_v,
+                                token_ids,
+                                mults.view(),
+                                head_sizes.view(),
+                                head_row_offs.view(),
+                                table_w.view(),
+                                table_s.view(),
+                                table_b.view(),
+                                ple_emb_v,
+                                PleHashParams { s, ..ple_hash_p },
+                            )?;
+                        } else {
+                            for (b, cache) in caches.iter().enumerate() {
+                                let LayerCache::DeltaNet {
+                                    ple_ngram_tail: Some(ple_nt),
+                                    ple_active,
+                                    ..
+                                } = &cache.layers[li]
+                                else {
+                                    return Err(EngineError::InvalidInput(
+                                        "missing PLE cache state on PLE layer".to_owned(),
+                                    ));
+                                };
+                                let cur_p = *ple_active;
+                                let nxt_p = 1 - cur_p;
+                                self.pipes.ple_hash_lookup(
+                                    batch,
+                                    ple_nt[cur_p].view(),
+                                    token_ids.subslice(b * 4, 4)?,
+                                    mults.view(),
+                                    head_sizes.view(),
+                                    head_row_offs.view(),
+                                    table_w.view(),
+                                    table_s.view(),
+                                    table_b.view(),
+                                    ple_emb_v.subslice(b * d_bytes, d_bytes)?,
+                                    ple_nt[nxt_p].view(),
+                                    ple_hash_p,
+                                )?;
+                            }
+                        }
+                    }
+                    PleTable::Disk(disk) => {
+                        let d_elems = d as usize;
+                        disk.encode_lookup_segments(
+                            &*self.ctx,
                             batch,
-                            ple_nt[cur_p].view(),
-                            token_ids.subslice(b * 4, 4)?,
-                            ple.mults.view(),
-                            ple.head_sizes.view(),
-                            ple.head_row_offs.view(),
-                            ple.table_w.view(),
-                            ple.table_s.view(),
-                            ple.table_b.view(),
-                            ple_emb_v.subslice(b * d_bytes, d_bytes)?,
-                            ple_nt[nxt_p].view(),
-                            ple_hash_p,
+                            &self.pipes,
+                            b_usize,
+                            i64::from(self.eos_token_id),
+                            ple_emb_v,
+                            entered_with_prior_dispatches,
+                            |dp, out, eos| {
+                                for (b, cache) in caches.iter_mut().enumerate() {
+                                    let LayerCache::DeltaNet {
+                                        ple_ngram_tail: Some(ple_nt),
+                                        ple_active,
+                                        ..
+                                    } = &mut cache.layers[li]
+                                    else {
+                                        return Err(EngineError::InvalidInput(
+                                            "missing PLE cache state on PLE layer".to_owned(),
+                                        ));
+                                    };
+                                    let cur_p = *ple_active;
+                                    let [p0, p1] = ple_nt;
+                                    let (nt_cur, nt_nxt) =
+                                        if cur_p == 0 { (&*p0, p1) } else { (&*p1, p0) };
+                                    dp.lookup_one_slot_into(
+                                        nt_cur,
+                                        nt_nxt,
+                                        token_ids.subslice(b * 4, 4)?,
+                                        1,
+                                        eos,
+                                        &mut out[b * d_elems..(b + 1) * d_elems],
+                                    )?;
+                                }
+                                Ok(())
+                            },
                         )?;
                     }
                 }
@@ -10205,6 +10562,7 @@ impl<B: Backend> Qwen4Model<B> {
         let logits_v = a.view(scratch.logits)?;
 
         // 1. Quantized Embedding Lookup + 4-Stream HC Tile -> h_stream[S, HC*D]
+        let entered_with_prior_dispatches = batch.dispatch_count() > 0;
         self.pipes.embedding_tile(
             batch,
             token_ids,
@@ -10285,32 +10643,59 @@ impl<B: Backend> Qwen4Model<B> {
                     .map(|tr| tr.ple_conv_in.view())
                     .unwrap_or(a.view(scratch.ple_conv_in)?);
 
-                self.pipes.ple_hash_lookup(
-                    batch,
-                    ple_nt[cur_p].view(),
-                    token_ids,
-                    ple.mults.view(),
-                    ple.head_sizes.view(),
-                    ple.head_row_offs.view(),
-                    ple.table_w.view(),
-                    ple.table_s.view(),
-                    ple.table_b.view(),
-                    ple_emb_v,
-                    ple_nt[nxt_p].view(),
-                    PleHashParams {
-                        s,
-                        ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
-                        heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
-                        num_heads: ple.num_heads,
-                        head_dim: ple.head_dim,
-                        bits: ple.bits,
-                        group_size: ple.group_size,
-                        _pad0: 0,
-                        eos_token_id: i64::from(self.eos_token_id),
-                        weight_scale: 1.0,
-                        _pad1: 0,
-                    },
-                )?;
+                match &ple.table {
+                    PleTable::Resident {
+                        mults,
+                        head_sizes,
+                        head_row_offs,
+                        table_w,
+                        table_s,
+                        table_b,
+                    } => {
+                        self.pipes.ple_hash_lookup(
+                            batch,
+                            ple_nt[cur_p].view(),
+                            token_ids,
+                            mults.view(),
+                            head_sizes.view(),
+                            head_row_offs.view(),
+                            table_w.view(),
+                            table_s.view(),
+                            table_b.view(),
+                            ple_emb_v,
+                            ple_nt[nxt_p].view(),
+                            PleHashParams {
+                                s,
+                                ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
+                                heads_per_ngram: u32::try_from(tc.heads_per_ngram).unwrap_or(8),
+                                num_heads: ple.num_heads,
+                                head_dim: ple.head_dim,
+                                bits: ple.bits,
+                                group_size: ple.group_size,
+                                _pad0: 0,
+                                eos_token_id: i64::from(self.eos_token_id),
+                                weight_scale: 1.0,
+                                _pad1: 0,
+                            },
+                        )?;
+                    }
+                    PleTable::Disk(disk) => {
+                        let [p0, p1] = ple_nt;
+                        let (nt_cur, nt_nxt) = if cur_p == 0 { (&*p0, p1) } else { (&*p1, p0) };
+                        disk.encode_lookup_solo(
+                            &*self.ctx,
+                            batch,
+                            &self.pipes,
+                            nt_cur,
+                            nt_nxt,
+                            token_ids,
+                            s,
+                            i64::from(self.eos_token_id),
+                            ple_emb_v,
+                            entered_with_prior_dispatches,
+                        )?;
+                    }
+                }
                 batch.barrier()?;
                 // Concurrent: `[ple.key_proj || ple.value_proj]`!
                 self.pipes
@@ -11044,59 +11429,86 @@ impl<B: Backend> Qwen4Model<B> {
         let mut encode_secs_sum = 0.0_f64;
         let mut encode_steps = 0_usize;
 
-        // Kick off step 1 asynchronously reading `tok_slots[0]` -> writing `tok_slots[1]`.
-        let t_enc0 = Instant::now();
-        let mut b1 = self.begin_decode_batch()?;
-        self.encode_forward_and_argmax(
-            &mut b1,
-            tok_slots[0].view(),
-            1,
-            &mut cache,
-            &decode_scratch,
-            tok_slots[1].view(),
-            true,
-        )?;
-        let mut inflight = Some(b1.commit_async());
-        encode_secs_sum += t_enc0.elapsed().as_secs_f64();
-        encode_steps += 1;
-        let mut cur_out_slot = 1_usize;
-
-        for step in 1..max_new_tokens {
-            let has_next = step + 1 < max_new_tokens;
-            let next_out_slot = 1 - cur_out_slot;
-            let next_inflight = if has_next {
+        if self.has_disk_ple() || self.has_expert_cache() {
+            let mut cur_in_slot = 0_usize;
+            for _step in 1..max_new_tokens {
+                let next_out_slot = 1 - cur_in_slot;
                 let t_enc = Instant::now();
                 let mut bn = self.begin_decode_batch()?;
                 self.encode_forward_and_argmax(
                     &mut bn,
-                    tok_slots[cur_out_slot].view(),
+                    tok_slots[cur_in_slot].view(),
                     1,
                     &mut cache,
                     &decode_scratch,
                     tok_slots[next_out_slot].view(),
                     true,
                 )?;
-                let h = bn.commit_async();
                 encode_secs_sum += t_enc.elapsed().as_secs_f64();
                 encode_steps += 1;
-                Some(h)
-            } else {
-                None
-            };
-
-            if let Some(h) = inflight.take() {
-                h.wait()?;
-            }
-            let emitted = tok_slots[cur_out_slot].read_scalar::<u32>(0)?;
-            generated.push(emitted);
-            if eos_ids.contains(&emitted) {
-                if let Some(h) = next_inflight {
-                    let _ = h.wait();
+                bn.commit_and_wait()?;
+                let emitted = tok_slots[next_out_slot].read_scalar::<u32>(0)?;
+                generated.push(emitted);
+                if eos_ids.contains(&emitted) {
+                    break;
                 }
-                break;
+                cur_in_slot = next_out_slot;
             }
-            inflight = next_inflight;
-            cur_out_slot = next_out_slot;
+        } else {
+            // Kick off step 1 asynchronously reading `tok_slots[0]` -> writing `tok_slots[1]`.
+            let t_enc0 = Instant::now();
+            let mut b1 = self.begin_decode_batch()?;
+            self.encode_forward_and_argmax(
+                &mut b1,
+                tok_slots[0].view(),
+                1,
+                &mut cache,
+                &decode_scratch,
+                tok_slots[1].view(),
+                true,
+            )?;
+            let mut inflight = Some(b1.commit_async());
+            encode_secs_sum += t_enc0.elapsed().as_secs_f64();
+            encode_steps += 1;
+            let mut cur_out_slot = 1_usize;
+
+            for step in 1..max_new_tokens {
+                let has_next = step + 1 < max_new_tokens;
+                let next_out_slot = 1 - cur_out_slot;
+                let next_inflight = if has_next {
+                    let t_enc = Instant::now();
+                    let mut bn = self.begin_decode_batch()?;
+                    self.encode_forward_and_argmax(
+                        &mut bn,
+                        tok_slots[cur_out_slot].view(),
+                        1,
+                        &mut cache,
+                        &decode_scratch,
+                        tok_slots[next_out_slot].view(),
+                        true,
+                    )?;
+                    let h = bn.commit_async();
+                    encode_secs_sum += t_enc.elapsed().as_secs_f64();
+                    encode_steps += 1;
+                    Some(h)
+                } else {
+                    None
+                };
+
+                if let Some(h) = inflight.take() {
+                    h.wait()?;
+                }
+                let emitted = tok_slots[cur_out_slot].read_scalar::<u32>(0)?;
+                generated.push(emitted);
+                if eos_ids.contains(&emitted) {
+                    if let Some(h) = next_inflight {
+                        let _ = h.wait();
+                    }
+                    break;
+                }
+                inflight = next_inflight;
+                cur_out_slot = next_out_slot;
+            }
         }
 
         let decode_secs = decode_start.elapsed().as_secs_f64();
@@ -11778,7 +12190,10 @@ impl<B: Backend> Qwen4Model<B> {
                     .buffer_from_slice(&[i32::try_from(first_tok).unwrap_or(0)])?,
                 self.ctx.alloc_buffer(4, Placement::Host)?,
             ];
-            let can_double_buf = grammar_mask_fn.is_none() && !sampling.has_penalties();
+            let can_double_buf = grammar_mask_fn.is_none()
+                && !sampling.has_penalties()
+                && !self.has_disk_ple()
+                && !self.has_expert_cache();
 
             if can_double_buf {
                 let t_e0 = Instant::now();
@@ -15473,7 +15888,17 @@ fn encode_moe_block_paged<B: Backend>(
     }
     batch.barrier()?;
 
-    // Stage 2: Top-K + Shared SwiGLU/down + speculative paged routed MoE!
+    let is_prefill = s > 4;
+
+    // Stage 2:
+    // - Decode / verify (`s <= 4`): speculative single-pass paged MoE + non-blocking lookahead
+    //   prefetch for layer `layer_idx + 1` overlapped with GPU execution!
+    // - Prefill (`s > 4`): route-only first pass (skips wasted speculative paged MoE compute that
+    //   would miss and replay), bulk-loads all unique active experts via 8-thread `pread`, then
+    //   executes the two paged MoE kernels ONCE (`clade:DES-474` Phase 6B)!
+    if !is_prefill {
+        ec.prefetch_layer_hint(layer_idx + 1);
+    }
     if use_fused_shared {
         mlp.shared_down
             .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
@@ -15493,44 +15918,45 @@ fn encode_moe_block_paged<B: Backend>(
             mlp.shared_down
                 .encode_matmul(pipes, batch, sh_act_v, sh_out_v, s)?;
         }
-        pipes.moe_gate_up_swiglu_4b_paged(
-            batch,
-            mixed_v,
-            top_idx_v,
-            addr_v,
-            miss_v,
-            moe_inter_v,
-            moe_p,
-            layout,
-        )?;
-        batch.barrier()?;
-        pipes.moe_down_combine_4b_paged(
-            batch,
-            moe_inter_v,
-            top_idx_v,
-            moe_w_v,
-            addr_v,
-            miss_v,
-            sh_out_v,
-            sh_gate_v,
-            block_out_v,
-            moe_p,
-            layout,
-        )?;
+        if !is_prefill {
+            pipes.moe_gate_up_swiglu_4b_paged(
+                batch,
+                mixed_v,
+                top_idx_v,
+                addr_v,
+                miss_v,
+                moe_inter_v,
+                moe_p,
+                layout,
+            )?;
+            batch.barrier()?;
+            pipes.moe_down_combine_4b_paged(
+                batch,
+                moe_inter_v,
+                top_idx_v,
+                moe_w_v,
+                addr_v,
+                miss_v,
+                sh_out_v,
+                sh_gate_v,
+                block_out_v,
+                moe_p,
+                layout,
+            )?;
+        }
         batch.barrier()?;
         Ok(())
     })?;
 
-    // Commit to check `miss_flag` (4-byte host read) and keep SLRU touches accurate.
+    // Commit to check `miss_flag` (decode) or retrieve route-only `selected_ids` (prefill).
     let concurrent = pipes.tuning().concurrent_decode;
     std::mem::replace(batch, ctx.begin_concurrent_batch(concurrent)?).commit_and_wait()?;
     let (missed, selected_ids) = ec.read_step_routing(n_slots)?;
-    let is_prefill = s > 4;
     let loaded = ec.ensure_experts(layer_idx, &selected_ids, is_prefill)?;
 
-    if missed || loaded > 0 {
-        // Replay ONLY the two paged MoE kernels (router, shared expert, and KV/GDN caches are
-        // already computed and untouched!).
+    if is_prefill || missed || loaded > 0 {
+        // Execute the two paged MoE kernels (first and only pass on prefill; targeted replay on
+        // decode cache miss — router, shared expert, and KV/GDN caches are untouched!).
         ec.with_layer_step_views(ctx, layer_idx, n_slots, |top_idx_v, addr_v, miss_v| {
             pipes.moe_gate_up_swiglu_4b_paged(
                 batch,
@@ -15595,12 +16021,13 @@ fn load_moe_paged<B: Backend>(
 fn load_ple<B: Qwen4Backend>(
     ctx: &B,
     kernels: &Qwen4Kernels<B>,
-    repo: &SafetensorsRepo,
+    repo: &Arc<SafetensorsRepo>,
     prefix: &str,
     tc: &TextConfig,
     ple_idx: usize,
     fold_one: bool,
     ple_bits: PleBits,
+    ple_disk: bool,
 ) -> Result<Ple<B>> {
     let layout = NgramLayout::build(
         tc.vocab_size as usize,
@@ -15610,9 +16037,6 @@ fn load_ple<B: Qwen4Backend>(
         tc.seed,
         ple_idx,
     );
-    let mults = ctx.buffer_from_slice(&layout.multipliers)?;
-    let head_sizes = ctx.buffer_from_slice(&layout.head_vocab_sizes)?;
-    let head_row_offs = ctx.buffer_from_slice(&layout.head_offsets)?;
 
     let ng_pfx = format!("{prefix}.ple_embedding.ngram_embedding");
     let num_shards = (0..)
@@ -15651,8 +16075,26 @@ fn load_ple<B: Qwen4Backend>(
     let src_bits = (w_cols * 32) / head_dim.max(1);
     let src_group_size = head_dim / s_cols.max(1);
 
-    let (table_w, table_s, table_b, bits, group_size) =
-        if ple_bits == PleBits::Bits3 && src_bits > 3 {
+    let (table, bits, group_size) = if ple_disk {
+        let disk = DiskPleTable::from_repo(
+            ctx,
+            Arc::clone(repo),
+            &prefixes,
+            &layout,
+            head_dim,
+            src_bits,
+            src_group_size,
+            tc.ngram_size,
+            tc.heads_per_ngram,
+        )?;
+        (PleTable::Disk(disk), src_bits, src_group_size)
+    } else {
+        let mults = ctx.buffer_from_slice(&layout.multipliers)?;
+        let head_sizes = ctx.buffer_from_slice(&layout.head_vocab_sizes)?;
+        let head_row_offs = ctx.buffer_from_slice(&layout.head_offsets)?;
+        let (table_w, table_s, table_b, bits, group_size) = if ple_bits == PleBits::Bits3
+            && src_bits > 3
+        {
             let (tw, ts, tb) = repo.load_concat_ple_requantized_3bit(
                 ctx,
                 kernels,
@@ -15675,6 +16117,19 @@ fn load_ple<B: Qwen4Backend>(
                 src_group_size,
             )
         };
+        (
+            PleTable::Resident {
+                mults,
+                head_sizes,
+                head_row_offs,
+                table_w,
+                table_s,
+                table_b,
+            },
+            bits,
+            group_size,
+        )
+    };
 
     let key_proj = load_quant_linear(ctx, repo, &format!("{prefix}.key_proj"), tc.hidden_size)?;
     let value_proj = load_quant_linear(ctx, repo, &format!("{prefix}.value_proj"), tc.hidden_size)?;
@@ -15687,12 +16142,7 @@ fn load_ple<B: Qwen4Backend>(
     let (_, conv_w) = repo.load_buffer(ctx, &format!("{prefix}.conv1d.weight"))?;
 
     Ok(Ple {
-        mults,
-        head_sizes,
-        head_row_offs,
-        table_w,
-        table_s,
-        table_b,
+        table,
         head_dim,
         bits,
         group_size,

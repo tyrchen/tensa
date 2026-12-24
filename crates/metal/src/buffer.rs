@@ -142,6 +142,7 @@ impl DeviceBuffer<MetalContext> for MetalBuffer {
             raw: &self.raw,
             offset: self.base_offset,
             len_bytes: self.len_bytes,
+            host_accessible: self.placement == Placement::Host,
             mtl4_tracked: self.mtl4_tracked.as_deref(),
             _marker: PhantomData,
         }
@@ -211,6 +212,7 @@ impl DeviceBuffer<MetalContext> for MetalBuffer {
             raw: &self.raw,
             offset: view_offset,
             len_bytes,
+            host_accessible: self.placement == Placement::Host,
             mtl4_tracked: self.mtl4_tracked.as_deref(),
             _marker: PhantomData,
         })
@@ -461,6 +463,7 @@ pub struct BufferView<'a> {
     raw: &'a ProtocolObject<dyn MTLBuffer>,
     offset: usize,
     len_bytes: usize,
+    host_accessible: bool,
     mtl4_tracked: Option<&'a Mtl4TrackedAllocation>,
     _marker: PhantomData<&'a ()>,
 }
@@ -545,6 +548,7 @@ impl DeviceView for BufferView<'_> {
             raw: self.raw,
             offset,
             len_bytes,
+            host_accessible: self.host_accessible,
             mtl4_tracked: self.mtl4_tracked,
             _marker: PhantomData,
         })
@@ -552,6 +556,21 @@ impl DeviceView for BufferView<'_> {
 
     fn gpu_address(&self) -> Option<u64> {
         Some(self.raw.gpuAddress().wrapping_add(self.offset as u64))
+    }
+
+    fn as_host_bytes(&self) -> Option<&[u8]> {
+        if !self.host_accessible {
+            return None;
+        }
+        if self.len_bytes == 0 {
+            return Some(&[]);
+        }
+        // SAFETY: `self.host_accessible` holds only for `Placement::Host` (`StorageModeShared`),
+        // and `self.offset + self.len_bytes` is bounds-checked at view/subslice construction.
+        #[allow(unsafe_code)]
+        let ptr = unsafe { self.raw.contents().as_ptr().cast::<u8>().add(self.offset) };
+        #[allow(unsafe_code)]
+        Some(unsafe { std::slice::from_raw_parts(ptr, self.len_bytes) })
     }
 }
 

@@ -12,6 +12,7 @@
 pub mod cache;
 pub mod config;
 pub mod dflash2;
+pub mod disk_ple;
 pub mod error;
 pub mod expert_cache;
 pub mod model;
@@ -28,6 +29,7 @@ pub use dflash2::{
     DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2DepthModel, DFlash2Model, DFlash2Session,
     DFlash2Stats, DFlash2WeightFormat,
 };
+pub use disk_ple::ple_disk_from_env;
 pub use error::{EngineError, Result};
 pub use expert_cache::{EXPERT_SLAB_BYTES, ExpertCacheStats, ExpertSlabCache};
 pub use model::{

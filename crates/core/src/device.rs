@@ -570,6 +570,14 @@ pub trait DeviceView: Copy + PartialEq + fmt::Debug {
     fn gpu_address(&self) -> Option<u64> {
         None
     }
+
+    /// Returns the host-accessible byte slice backing this view when the underlying allocation
+    /// uses [`Placement::Host`] (zero-copy on unified-memory backends).
+    ///
+    /// Callers must ensure all prior GPU writes to this view have completed before reading.
+    fn as_host_bytes(&self) -> Option<&[u8]> {
+        None
+    }
 }
 
 /// Records kernel launches and submits them as one unit of GPU work.

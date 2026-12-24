@@ -293,13 +293,14 @@ fn main() -> Result<()> {
         };
         println!(
             " [ExpertCache SLRU] slabs={} ({} MiB) | resident={}/{} experts | hits={} misses={} \
-             ({hit_pct:.1}% hit) | evictions={} | pread={:.1} MiB",
+             ({hit_pct:.1}% hit, prefetch_hits={}) | evictions={} | pread={:.1} MiB",
             ec.slabs_allocated,
             ec.total_slab_bytes / (1024 * 1024),
             ec.resident_experts,
             ec.capacity_experts,
             ec.hits,
             ec.misses,
+            ec.prefetch_hits,
             ec.evictions,
             (ec.bytes_read as f64) / (1024.0 * 1024.0),
         );

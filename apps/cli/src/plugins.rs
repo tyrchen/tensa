@@ -56,6 +56,7 @@ pub struct ModelServeOptions {
     pub qwen4_kv_snapshot_dir: Option<PathBuf>,
     pub dflash2_dir: Option<PathBuf>,
     pub dflash2_format: Option<String>,
+    pub ple_disk: bool,
     pub asr_model_dir: Option<PathBuf>,
     pub asr_model_id: String,
     pub tts_model: Option<String>,
@@ -106,6 +107,7 @@ pub async fn build_default_registry(
             qwen4_kv_snapshot_dir: opts.qwen4_kv_snapshot_dir,
             dflash2_dir: opts.dflash2_dir,
             dflash2_format: opts.dflash2_format,
+            ple_disk: opts.ple_disk,
             resolved,
         }));
     }
@@ -233,6 +235,7 @@ struct Qwen4Plugin {
     qwen4_kv_snapshot_dir: Option<PathBuf>,
     dflash2_dir: Option<PathBuf>,
     dflash2_format: Option<String>,
+    ple_disk: bool,
     resolved: Option<(PathBuf, PathBuf, Option<PathBuf>)>,
 }
 
@@ -280,6 +283,9 @@ impl CapabilityPlugin for Qwen4Plugin {
         }
         if let Some(ref snap_dir) = self.qwen4_kv_snapshot_dir {
             server_cfg.qwen4_kv_snapshot_dir = Some(snap_dir.clone());
+        }
+        if self.ple_disk {
+            server_cfg.ple_disk = true;
         }
         if let Some(ref df_dir) = self.dflash2_dir {
             server_cfg.dflash2_dir = Some(df_dir.clone());

@@ -131,6 +131,10 @@ struct ServeArgs {
     /// Optional DFlash2 draft weight format (`mxfp4`, `bf16`, `q4`, `q8`; default: `mxfp4`).
     #[arg(long, env = "TENSA_DFLASH2_FORMAT")]
     dflash2_format: Option<String>,
+    /// Stream Layer-1 PLE n-gram rows on demand via `pread` instead of loading the 12.23 GiB GPU
+    /// table (saves ~12.2 GiB VRAM & ~5 s cold load; default: off).
+    #[arg(long, env = "TENSA_PLE_DISK")]
+    ple_disk: bool,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,
@@ -1150,6 +1154,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             qwen4_kv_snapshot_dir: args.qwen4_kv_snapshot_dir,
             dflash2_dir: args.dflash2_dir,
             dflash2_format: args.dflash2_format,
+            ple_disk: args.ple_disk,
             asr_model_dir: args.asr_model_dir,
             asr_model_id: args.asr_model_id,
             tts_model: args.tts_model,
