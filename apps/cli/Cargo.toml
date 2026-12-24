@@ -110,7 +110,7 @@ tensa.workspace = true
 tensa-core.workspace = true
 tensa-lm-train.workspace = true
 tensa-runtime.workspace = true
-tensa-server = { workspace = true, default-features = false }
+tensa-server = { workspace = true, default-features = false, features = ["hf_io"] }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "signal"] }
 tower-http.workspace = true
 tracing.workspace = true

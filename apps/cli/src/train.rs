@@ -3822,6 +3822,34 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}")),
         args.out.display(),
     )?;
+    if let (Some(init_v), Some(best_v)) = (report.initial_val_nll, report.best_val_nll)
+        && init_v > 0.0
+    {
+        let drop_pct = ((init_v - best_v) / init_v) * 100.0;
+        let summary = if drop_pct >= 15.0 {
+            if report.early_stopped {
+                format!(
+                    "Verdict: Held-out error dropped {drop_pct:.0}% ({init_v:.2} -> {best_v:.2}); \
+                     stopped early & restored best weights to prevent overfitting."
+                )
+            } else {
+                format!(
+                    "Verdict: Held-out error dropped {drop_pct:.0}% ({init_v:.2} -> {best_v:.2}) \
+                     with clean generalization — ready to test!"
+                )
+            }
+        } else if drop_pct > 0.0 {
+            format!(
+                "Verdict: Modest held-out improvement ({drop_pct:.0}%); consider adding 20+ more \
+                 examples or increasing --epochs."
+            )
+        } else {
+            "Verdict: Held-out error did not drop — inspect dataset consistency or add more \
+             examples."
+                .to_owned()
+        };
+        writeln!(out, "{summary}")?;
+    }
     if !report.comparisons.is_empty() {
         writeln!(out, "\nBefore vs After (held-out validation samples):")?;
         for (idx, c) in report.comparisons.iter().enumerate() {

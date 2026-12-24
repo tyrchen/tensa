@@ -1,6 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertTriangle,
+  ArrowRight,
+  BookOpen,
   CheckCircle2,
+  CloudUpload,
+  Database,
+  ExternalLink,
+  HelpCircle,
+  Loader2,
+  MessageSquare,
   Play,
   Rocket,
   SlidersHorizontal,
@@ -11,12 +20,20 @@ import {
 } from "lucide-react";
 import {
   cancelOrDeleteTrainJob,
+  compareTrainJob,
   fetchTrainJobs,
+  fetchTrainPresets,
   mountLmAdapter,
+  previewTrainDataset,
+  pushTrainArtifact,
   startTrainJob,
   subscribeTrainJobEvents,
   type BeforeAfterSample,
+  type CompareJobResponse,
+  type DatasetPreviewResponse,
+  type PushHubReport,
   type TrainJobInfo,
+  type TrainPresetInfo,
 } from "../trainApi";
 
 const SAMPLE_CSV = `question,answer
@@ -28,7 +45,14 @@ const SAMPLE_CSV = `question,answer
 "Classify: Where can I download my VAT receipt?","{\\"category\\":\\"billing\\",\\"priority\\":\\"low\\"}"
 "Classify: Feature request: dark mode export.","{\\"category\\":\\"feature\\",\\"priority\\":\\"low\\"}"
 "Classify: Webhook delivery timed out twice.","{\\"category\\":\\"bug\\",\\"priority\\":\\"high\\"}"
+"Classify: Need to update my credit card expiration.","{\\"category\\":\\"billing\\",\\"priority\\":\\"normal\\"}"
+"Classify: Exported CSV has broken UTF-8 headers.","{\\"category\\":\\"bug\\",\\"priority\\":\\"high\\"}"
 `;
+
+const HF_EXAMPLE_DATASETS = [
+  { id: "hf:tatsu-lab/alpaca", label: "Alpaca (52k instructions)" },
+  { id: "hf:databricks/databricks-dolly-15k", label: "Dolly 15k (Q&A)" },
+];
 
 interface LossPoint {
   step: number;
@@ -36,13 +60,48 @@ interface LossPoint {
   valNll?: number;
 }
 
+function HelpTip({ title, body }: { title: string; body: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <span className="relative inline-flex items-center">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        onBlur={() => setOpen(false)}
+        aria-label={`Explain ${title}`}
+        className="ml-1 inline-flex text-[#8A8880] transition hover:text-[#D97757]"
+      >
+        <HelpCircle className="h-3.5 w-3.5" />
+      </button>
+      {open && (
+        <span className="absolute bottom-full left-0 z-30 mb-1.5 w-64 rounded-xl border border-black/12 bg-[#141413] p-2.5 text-left text-[11px] leading-relaxed font-normal text-[#F4F3EE] shadow-xl dark:border-white/15 dark:bg-[#262522]">
+          <span className="mb-0.5 block font-semibold text-[#F6B99E]">{title}</span>
+          {body}
+        </span>
+      )}
+    </span>
+  );
+}
+
+function formatDuration(secs?: number): string {
+  if (secs === undefined || !Number.isFinite(secs) || secs < 0) return "—";
+  if (secs < 60) return `${Math.round(secs)}s`;
+  const m = Math.floor(secs / 60);
+  const s = Math.round(secs % 60);
+  return `${m}m ${s}s`;
+}
+
 function DualLossSvg({ points }: { points: LossPoint[] }) {
   const trainPts = points.filter((p) => p.trainNll !== undefined);
   const valPts = points.filter((p) => p.valNll !== undefined);
   if (trainPts.length === 0 && valPts.length === 0) {
     return (
-      <div className="flex h-44 w-full items-center justify-center rounded-xl border border-dashed border-black/10 text-xs text-[#7D7B74] dark:border-white/10">
-        Start a training job to stream live Train &amp; Validation NLL curves
+      <div className="flex h-44 w-full flex-col items-center justify-center gap-1 rounded-xl border border-dashed border-black/10 px-4 text-center text-xs text-[#7D7B74] dark:border-white/10">
+        <span>Learning curve will stream here as soon as training starts.</span>
+        <span className="text-[11px] opacity-80">
+          Lower error = better predictions. Tensa automatically tracks held-out accuracy to prevent
+          memorization.
+        </span>
       </div>
     );
   }
@@ -63,27 +122,33 @@ function DualLossSvg({ points }: { points: LossPoint[] }) {
   const toY = (v: number) => h - padY - ((v - minV) / spanV) * (h - padY * 2);
 
   const trainPath = trainPts
-    .map((p, i) => `${i === 0 ? "M" : "L"}${toX(p.step).toFixed(1)},${toY(p.trainNll as number).toFixed(1)}`)
+    .map(
+      (p, i) =>
+        `${i === 0 ? "M" : "L"}${toX(p.step).toFixed(1)},${toY(p.trainNll as number).toFixed(1)}`,
+    )
     .join(" ");
   const valPath = valPts
-    .map((p, i) => `${i === 0 ? "M" : "L"}${toX(p.step).toFixed(1)},${toY(p.valNll as number).toFixed(1)}`)
+    .map(
+      (p, i) =>
+        `${i === 0 ? "M" : "L"}${toX(p.step).toFixed(1)},${toY(p.valNll as number).toFixed(1)}`,
+    )
     .join(" ");
 
   return (
     <div className="w-full rounded-xl border border-black/8 bg-[#FAF9F5] p-3 dark:border-white/10 dark:bg-[#141413]">
-      <div className="mb-2 flex items-center justify-between text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
         <div className="flex items-center gap-3">
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-[#D97757]" />
-            Train NLL
+            Training Error (NLL)
           </span>
           <span className="inline-flex items-center gap-1.5">
             <span className="h-2 w-2 rounded-full bg-[#10B981]" />
-            Val NLL (held-out)
+            Validation Error (unseen 10%)
           </span>
         </div>
         <span className="font-mono">
-          range {minV.toFixed(3)} – {maxV.toFixed(3)}
+          lower is better · range {minV.toFixed(2)} – {maxV.toFixed(2)}
         </span>
       </div>
       <svg viewBox={`0 0 ${w} ${h}`} className="h-40 w-full">
@@ -114,6 +179,55 @@ function DualLossSvg({ points }: { points: LossPoint[] }) {
   );
 }
 
+function buildPlainDiagnosis(job: TrainJobInfo): {
+  tone: "good" | "warn" | "info";
+  headline: string;
+  detail: string;
+} | null {
+  if (job.status !== "completed" || !job.report) return null;
+  const r = job.report;
+  const initVal = r.initialValNll;
+  const bestVal = r.bestValNll;
+
+  if (initVal !== undefined && bestVal !== undefined && initVal > 0) {
+    const dropPct = ((initVal - bestVal) / initVal) * 100;
+    if (dropPct >= 15) {
+      return {
+        tone: "good",
+        headline: `Unseen validation error dropped ${dropPct.toFixed(0)}% (${initVal.toFixed(2)} → ${bestVal.toFixed(2)})`,
+        detail: r.earlyStopped
+          ? "Tensa stopped early and automatically restored the best checkpoint before overfitting could start. Ready to test below."
+          : "The fine-tuned model generalizes well on held-out examples and is ready to test or deploy.",
+      };
+    }
+    if (dropPct > 0) {
+      return {
+        tone: "warn",
+        headline: `Modest validation improvement (${dropPct.toFixed(0)}%: ${initVal.toFixed(2)} → ${bestVal.toFixed(2)})`,
+        detail:
+          "Try testing below — if outputs still miss your target style, add 20–50 more diverse examples or raise Epochs by 1–2.",
+      };
+    }
+    return {
+      tone: "warn",
+      headline: "Validation error did not decrease significantly",
+      detail:
+        "Your dataset may be very small or noisy. Check that prompt/answer pairs are consistent and add more examples.",
+    };
+  }
+
+  const trainDrop =
+    r.initialTrainNll > 0
+      ? ((r.initialTrainNll - r.finalTrainNll) / r.initialTrainNll) * 100
+      : 0;
+  return {
+    tone: "info",
+    headline: `Training error dropped ${Math.max(0, trainDrop).toFixed(0)}% (${r.initialTrainNll.toFixed(2)} → ${r.finalTrainNll.toFixed(2)})`,
+    detail:
+      "Dataset had fewer than 5 examples so no held-out validation split was reserved. Add 10+ examples for automatic overfitting protection.",
+  };
+}
+
 export function QuickTrainWizard({
   onNotice,
   onError,
@@ -121,23 +235,68 @@ export function QuickTrainWizard({
   onNotice: (msg: string | null) => void;
   onError: (msg: string | null) => void;
 }) {
-  const [model, setModel] = useState("./model");
-  const [outDir, setOutDir] = useState("./peft_quick_out");
+  // Step 1: Data source
+  const [dataMode, setDataMode] = useState<"inline" | "hf" | "path">("inline");
   const [inlineFormat, setInlineFormat] = useState<"jsonl" | "csv" | "tsv" | "md" | "txt">("csv");
   const [inlineData, setInlineData] = useState(SAMPLE_CSV);
+  const [dataPathInput, setDataPathInput] = useState("hf:tatsu-lab/alpaca");
+  const [preview, setPreview] = useState<DatasetPreviewResponse | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
+
+  // Step 2: Model & optional overrides
+  const [presets, setPresets] = useState<TrainPresetInfo[]>([]);
+  const [hfTokenConfigured, setHfTokenConfigured] = useState(false);
+  const [useCustomModel, setUseCustomModel] = useState(false);
+  const [model, setModel] = useState("qwen3-1.7b");
+  const [outDir, setOutDir] = useState("./peft_quick_out");
   const [showOverrides, setShowOverrides] = useState(false);
+  const [showGlossary, setShowGlossary] = useState(false);
   const [quantOverride, setQuantOverride] = useState<"" | "q4" | "q8" | "bf16">("");
   const [epochsOverride, setEpochsOverride] = useState("");
   const [rankOverride, setRankOverride] = useState("");
 
+  // Step 3: Live jobs & telemetry
   const [jobs, setJobs] = useState<TrainJobInfo[]>([]);
   const [activeJobId, setActiveJobId] = useState<string | null>(null);
   const [lossPoints, setLossPoints] = useState<LossPoint[]>([]);
   const [liveComparisons, setLiveComparisons] = useState<BeforeAfterSample[]>([]);
   const [submitting, setSubmitting] = useState(false);
+
+  // Step 4: Live side-by-side playground + Mount + Push HF
+  const [testPrompt, setTestPrompt] = useState(
+    "Classify: My credit card was billed twice for April.",
+  );
+  const [comparing, setComparing] = useState(false);
+  const [liveCompare, setLiveCompare] = useState<CompareJobResponse | null>(null);
   const [mounting, setMounting] = useState(false);
   const [adapterName, setAdapterName] = useState("quick-ft");
+  const [hfRepoId, setHfRepoId] = useState("");
+  const [hfPrivate, setHfPrivate] = useState(true);
+  const [hfTokenInput, setHfTokenInput] = useState("");
+  const [pushing, setPushing] = useState(false);
+  const [pushReport, setPushReport] = useState<PushHubReport | null>(null);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Load presets once
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await fetchTrainPresets();
+        setPresets(res.presets);
+        setHfTokenConfigured(res.hfTokenConfigured);
+        const firstCached = res.presets.find((p) => p.cached);
+        const recommended = res.presets.find((p) => p.recommended) ?? res.presets[0];
+        if (firstCached) {
+          setModel(firstCached.id);
+        } else if (recommended) {
+          setModel(recommended.id);
+        }
+      } catch {
+        // server might be starting up
+      }
+    })();
+  }, []);
 
   const refreshJobs = useCallback(async () => {
     const list = await fetchTrainJobs();
@@ -178,8 +337,35 @@ export function QuickTrainWizard({
     return unsub;
   }, [activeJobId, refreshJobs]);
 
+  const runPreview = useCallback(async () => {
+    setPreviewBusy(true);
+    try {
+      const payload =
+        dataMode === "inline"
+          ? { inlineData, inlineFormat }
+          : { dataPath: dataPathInput.trim() };
+      const res = await previewTrainDataset(payload);
+      setPreview(res);
+    } catch (e) {
+      setPreview(null);
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPreviewBusy(false);
+    }
+  }, [dataMode, inlineData, inlineFormat, dataPathInput, onError]);
+
+  // Auto-preview inline data cleanly (debounced)
+  useEffect(() => {
+    if (dataMode !== "inline" || !inlineData.trim()) return;
+    const t = window.setTimeout(() => {
+      void runPreview();
+    }, 450);
+    return () => window.clearTimeout(t);
+  }, [dataMode, inlineData, inlineFormat, runPreview]);
+
   const handleFilePick = async (file: File) => {
     const text = await file.text();
+    setDataMode("inline");
     setInlineData(text);
     const lower = file.name.toLowerCase();
     if (lower.endsWith(".csv")) setInlineFormat("csv");
@@ -196,12 +382,17 @@ export function QuickTrainWizard({
     setSubmitting(true);
     setLossPoints([]);
     setLiveComparisons([]);
+    setLiveCompare(null);
+    setPushReport(null);
     try {
+      const dataPart =
+        dataMode === "inline"
+          ? { inlineData, inlineFormat }
+          : { dataPath: dataPathInput.trim() };
       const payload = {
         model: model.trim(),
         outDir: outDir.trim(),
-        inlineData,
-        inlineFormat,
+        ...dataPart,
         ...(quantOverride ? { quant: quantOverride } : {}),
         ...(epochsOverride.trim() ? { epochs: Number(epochsOverride) } : {}),
         ...(rankOverride.trim() ? { rank: Number(rankOverride) } : {}),
@@ -209,7 +400,7 @@ export function QuickTrainWizard({
       const created = await startTrainJob(payload);
       setActiveJobId(created.jobId);
       setJobs((prev) => [created, ...prev.filter((j) => j.jobId !== created.jobId)]);
-      onNotice(`Training job ${created.jobId} launched (${created.rationale})`);
+      onNotice(`Fine-tuning launched (${created.rationale})`);
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -226,6 +417,20 @@ export function QuickTrainWizard({
     }
   };
 
+  const handleCompare = async () => {
+    if (!activeJob || !testPrompt.trim()) return;
+    onError(null);
+    setComparing(true);
+    try {
+      const res = await compareTrainJob(activeJob.jobId, testPrompt.trim(), 96);
+      setLiveCompare(res);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setComparing(false);
+    }
+  };
+
   const handleMount = async (dir: string) => {
     onError(null);
     onNotice(null);
@@ -233,7 +438,7 @@ export function QuickTrainWizard({
     try {
       await mountLmAdapter(adapterName.trim() || "quick-ft", dir);
       onNotice(
-        `Mounted PEFT adapter "${adapterName.trim() || "quick-ft"}" into live /v1/lm/chat/completions`,
+        `Mounted adapter "${adapterName.trim() || "quick-ft"}" into live /v1/lm/chat/completions`,
       );
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
@@ -242,55 +447,386 @@ export function QuickTrainWizard({
     }
   };
 
+  const handlePush = async (dir: string) => {
+    if (!hfRepoId.trim()) {
+      onError("Enter a HuggingFace repository ID like your-name/my-adapter");
+      return;
+    }
+    onError(null);
+    onNotice(null);
+    setPushing(true);
+    try {
+      const rep = await pushTrainArtifact({
+        path: dir,
+        repoId: hfRepoId.trim(),
+        isDataset: false,
+        private: hfPrivate,
+        ...(hfTokenInput.trim() ? { token: hfTokenInput.trim() } : {}),
+      });
+      setPushReport(rep);
+      onNotice(`Published ${rep.regularFiles + rep.lfsFiles} files to ${rep.repoUrl}`);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPushing(false);
+    }
+  };
+
   const comparisons = activeJob?.report?.comparisons ?? liveComparisons;
+  const diagnosis = useMemo(
+    () => (activeJob ? buildPlainDiagnosis(activeJob) : null),
+    [activeJob],
+  );
+
+  const activeStep = activeJob?.status === "completed" ? 4 : activeJob?.status === "running" ? 3 : 1;
 
   return (
     <div className="w-full min-w-0 space-y-5">
-      {/* Row 1: 12-col split — Left 6: One-Click Job Form; Right 6: Live Progress & Curves */}
-      <div className="grid w-full min-w-0 grid-cols-1 gap-4 xl:grid-cols-12">
-        <div className="flex min-w-0 flex-col gap-3 rounded-2xl border border-black/8 bg-white p-4 xl:col-span-6 dark:border-white/10 dark:bg-[#1A1917]">
-          <div className="flex items-center justify-between gap-2">
-            <h2 className="flex items-center gap-2 text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
-              <Sparkles className="h-4 w-4 text-[#D97757]" />
-              One-Click Fine-Tuning (Auto-Config)
-            </h2>
-            <div className="flex items-center gap-2">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".jsonl,.csv,.tsv,.md,.txt"
-                className="hidden"
-                onChange={(e) => {
-                  const f = e.target.files?.[0];
-                  if (f) void handleFilePick(f);
-                }}
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1 text-xs font-medium text-[#141413] hover:bg-black/5 dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+      {/* 4-Step Visual Guide Bar + Plain-English Glossary Toggle */}
+      <div className="flex w-full flex-wrap items-center justify-between gap-3 rounded-2xl border border-black/8 bg-white px-4 py-3 dark:border-white/10 dark:bg-[#1A1917]">
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {[
+            { n: 1, label: "1. Choose Data" },
+            { n: 2, label: "2. Pick Base Model" },
+            { n: 3, label: "3. Train & Monitor" },
+            { n: 4, label: "4. Test & Publish" },
+          ].map((s, idx) => (
+            <div key={s.n} className="flex items-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 font-medium ${
+                  activeStep === s.n
+                    ? "bg-[#D97757] text-white"
+                    : activeStep > s.n
+                      ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                      : "bg-black/[0.04] text-[#6B6A64] dark:bg-white/[0.06] dark:text-[#9E9C94]"
+                }`}
               >
-                <Upload className="h-3.5 w-3.5" />
-                Upload CSV / JSONL / MD
-              </button>
+                {activeStep > s.n && <CheckCircle2 className="h-3 w-3" />}
+                {s.label}
+              </span>
+              {idx < 3 && <ArrowRight className="h-3 w-3 text-[#B0AEA6]" />}
             </div>
+          ))}
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowGlossary((v) => !v)}
+          className="inline-flex items-center gap-1.5 rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1 text-xs font-medium text-[#4A4945] hover:bg-black/5 dark:border-white/12 dark:bg-[#141413] dark:text-[#D1CFC7]"
+        >
+          <BookOpen className="h-3.5 w-3.5 text-[#D97757]" />
+          {showGlossary ? "Hide Plain-English Guide" : "New to Fine-Tuning? Quick Guide"}
+        </button>
+      </div>
+
+      {showGlossary && (
+        <div className="grid w-full grid-cols-1 gap-3 rounded-2xl border border-[#D97757]/25 bg-[#FFF9F6] p-4 text-xs md:grid-cols-2 xl:grid-cols-4 dark:bg-[#231B17]">
+          <div>
+            <div className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+              What is LoRA Fine-Tuning?
+            </div>
+            <p className="mt-1 leading-relaxed text-[#5C5B55] dark:text-[#C5C3BB]">
+              Instead of retraining billions of weights, Tensa freezes the base model and trains a
+              tiny adapter (~10–40 MB) that teaches your exact output format, rules, or tone.
+            </p>
+          </div>
+          <div>
+            <div className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+              Error Score (NLL) — Lower is Better
+            </div>
+            <p className="mt-1 leading-relaxed text-[#5C5B55] dark:text-[#C5C3BB]">
+              Measures how surprised the model is by your expected answer. Tensa holds back 10% of
+              your data as an unseen quiz (green line) so you know it is truly learning, not
+              memorizing.
+            </p>
+          </div>
+          <div>
+            <div className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+              Q4 / Q8 / BF16 &amp; Rank r
+            </div>
+            <p className="mt-1 leading-relaxed text-[#5C5B55] dark:text-[#C5C3BB]">
+              <strong>Q4</strong> shrinks GPU memory ~4× with almost identical accuracy.{" "}
+              <strong>Rank r</strong> sets adapter capacity: 8 for style/JSON, 16 for general tasks,
+              32 for rich domain knowledge. Auto handles both safely.
+            </p>
+          </div>
+          <div>
+            <div className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+              Zero-Config Safety Nets
+            </div>
+            <p className="mt-1 leading-relaxed text-[#5C5B55] dark:text-[#C5C3BB]">
+              Tensa automatically splits validation data, snapshots the best weights in RAM, stops
+              early if validation stops improving, and halves batch size automatically on GPU memory
+              spikes.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Main 12-Col Grid: Left 6 = Step 1 & Step 2 Setup; Right 6 = Step 3 Live Monitor */}
+      <div className="grid w-full min-w-0 grid-cols-1 gap-4 xl:grid-cols-12">
+        <div className="flex min-w-0 flex-col gap-4 rounded-2xl border border-black/8 bg-white p-4 xl:col-span-6 dark:border-white/10 dark:bg-[#1A1917]">
+          {/* Step 1: Data Source */}
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                <Database className="h-4 w-4 text-[#D97757]" />
+                Step 1 · Training Data
+              </h2>
+              <div className="inline-flex rounded-xl border border-black/10 bg-[#FAF9F5] p-0.5 text-[11px] dark:border-white/12 dark:bg-[#141413]">
+                {(
+                  [
+                    ["inline", "Paste / Upload"],
+                    ["hf", "HuggingFace (hf:)"],
+                    ["path", "Local Parquet / File"],
+                  ] as const
+                ).map(([m, label]) => (
+                  <button
+                    key={m}
+                    type="button"
+                    onClick={() => {
+                      setDataMode(m);
+                      setPreview(null);
+                      if (m === "hf" && !dataPathInput.startsWith("hf:")) {
+                        setDataPathInput("hf:tatsu-lab/alpaca");
+                      } else if (m === "path" && dataPathInput.startsWith("hf:")) {
+                        setDataPathInput("./train.parquet");
+                      }
+                    }}
+                    className={`rounded-lg px-2.5 py-1 font-medium transition ${
+                      dataMode === m
+                        ? "bg-[#D97757] text-white"
+                        : "text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94]"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {dataMode === "inline" ? (
+              <div className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <input
+                      ref={fileInputRef}
+                      type="file"
+                      accept=".jsonl,.csv,.tsv,.md,.txt"
+                      className="hidden"
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleFilePick(f);
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => fileInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 rounded-xl border border-black/10 bg-[#FAF9F5] px-2.5 py-1 text-xs font-medium text-[#141413] hover:bg-black/5 dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Upload CSV / JSONL / MD
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setInlineFormat("csv");
+                        setInlineData(SAMPLE_CSV);
+                      }}
+                      className="text-[11px] text-[#D97757] hover:underline"
+                    >
+                      Load Ticket Classifier Sample
+                    </button>
+                  </div>
+                  <select
+                    value={inlineFormat}
+                    onChange={(e) =>
+                      setInlineFormat(e.target.value as "jsonl" | "csv" | "tsv" | "md" | "txt")
+                    }
+                    className="rounded-lg border border-black/10 bg-[#FAF9F5] px-2 py-1 text-xs text-[#141413] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+                  >
+                    <option value="csv">CSV</option>
+                    <option value="jsonl">JSONL (OpenAI / ShareGPT / Alpaca)</option>
+                    <option value="tsv">TSV</option>
+                    <option value="md">Markdown</option>
+                    <option value="txt">Plain Text</option>
+                  </select>
+                </div>
+                <textarea
+                  value={inlineData}
+                  onChange={(e) => setInlineData(e.target.value)}
+                  rows={5}
+                  className="w-full rounded-xl border border-black/10 bg-[#FAF9F5] p-2.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+                />
+              </div>
+            ) : (
+              <div className="space-y-2">
+                <div className="flex gap-2">
+                  <input
+                    value={dataPathInput}
+                    onChange={(e) => setDataPathInput(e.target.value)}
+                    placeholder={
+                      dataMode === "hf"
+                        ? "hf:owner/dataset[:split] (e.g. hf:tatsu-lab/alpaca)"
+                        : "/path/to/train.parquet or ./data.tok.safetensors"
+                    }
+                    className="flex-1 rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+                  />
+                  <button
+                    type="button"
+                    disabled={previewBusy || !dataPathInput.trim()}
+                    onClick={() => void runPreview()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 text-xs font-medium text-[#141413] hover:bg-black/5 disabled:opacity-50 dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+                  >
+                    {previewBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600" />
+                    )}
+                    Inspect
+                  </button>
+                </div>
+                {dataMode === "hf" && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-[#7D7B74]">Try public Parquet datasets:</span>
+                    {HF_EXAMPLE_DATASETS.map((ds) => (
+                      <button
+                        key={ds.id}
+                        type="button"
+                        onClick={() => setDataPathInput(ds.id)}
+                        className="rounded-lg border border-black/10 bg-[#FAF9F5] px-2 py-0.5 font-mono text-[11px] text-[#4A4945] hover:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#D1CFC7]"
+                      >
+                        {ds.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Instant Data Health Summary */}
+            {preview && (
+              <div className="space-y-2 rounded-xl border border-black/8 bg-[#FAF9F5] p-2.5 text-xs dark:border-white/10 dark:bg-[#141413]">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                        preview.ready
+                          ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                          : "bg-red-500/15 text-red-700 dark:text-red-300"
+                      }`}
+                    >
+                      {preview.ready ? "Ready" : "Needs attention"}
+                    </span>
+                    <span className="font-medium text-[#141413] dark:text-[#F4F3EE]">
+                      {preview.rowCount.toLocaleString()} examples
+                    </span>
+                    <span className="rounded bg-black/5 px-1.5 py-0.5 font-mono text-[10px] uppercase text-[#6B6A64] dark:bg-white/10">
+                      {preview.detectedKind}
+                    </span>
+                    {preview.duplicateCount > 0 && (
+                      <span className="text-[11px] text-amber-600 dark:text-amber-400">
+                        {preview.duplicateCount} duplicates
+                      </span>
+                    )}
+                  </div>
+                </div>
+                {preview.warnings.map((w, i) => (
+                  <div
+                    key={i}
+                    className="flex items-start gap-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+                  >
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{w}</span>
+                  </div>
+                ))}
+                {preview.samples.length > 0 && (
+                  <div className="max-h-24 space-y-1 overflow-y-auto border-t border-black/6 pt-1.5 font-mono text-[11px] dark:border-white/8">
+                    {preview.samples.slice(0, 2).map((s, i) => (
+                      <div key={i} className="truncate text-[#5C5B55] dark:text-[#B5B3AB]">
+                        <span className="text-[#D97757]">Q:</span> {s.prompt}{" "}
+                        <span className="text-emerald-600">→</span> {s.completion}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+          {/* Step 2: Base Model Cards */}
+          <div className="space-y-2.5 border-t border-black/8 pt-3 dark:border-white/10">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="flex items-center gap-2 text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                <Sparkles className="h-4 w-4 text-[#D97757]" />
+                Step 2 · Base Model &amp; Output
+              </h2>
+              <button
+                type="button"
+                onClick={() => setUseCustomModel((v) => !v)}
+                className="text-[11px] font-medium text-[#D97757] hover:underline"
+              >
+                {useCustomModel ? "Choose from Presets" : "Use Custom Local Path / HF Repo"}
+              </button>
+            </div>
+
+            {!useCustomModel && presets.length > 0 ? (
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {presets.slice(0, 6).map((p) => {
+                  const selected = model === p.id || (p.cachedPath && model === p.cachedPath);
+                  return (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => setModel(p.id)}
+                      className={`flex flex-col gap-1 rounded-xl border p-2.5 text-left transition ${
+                        selected
+                          ? "border-[#D97757] bg-[#FFF8F5] ring-1 ring-[#D97757]/40 dark:bg-[#241B17]"
+                          : "border-black/10 bg-[#FAF9F5] hover:border-black/25 dark:border-white/10 dark:bg-[#141413]"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                          {p.label}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                            p.cached
+                              ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                              : p.recommended
+                                ? "bg-[#D97757]/15 text-[#D97757]"
+                                : "bg-black/5 text-[#6B6A64] dark:bg-white/10 dark:text-[#9E9C94]"
+                          }`}
+                        >
+                          {p.cached ? "Cached locally" : `~${p.approxDownloadGib} GB`}
+                        </span>
+                      </div>
+                      <p className="line-clamp-2 text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                        {p.summary}
+                      </p>
+                      <span className="font-mono text-[10px] text-[#8A8880]">
+                        {p.params} · ~{p.approxVramQ4Gib} GiB GPU memory (Q4)
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            ) : (
+              <label className="flex flex-col gap-1 text-xs">
+                <span className="font-medium text-[#6B6A64] dark:text-[#9E9C94]">
+                  Base Model Preset, Local Directory, or HF Repo
+                </span>
+                <input
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder="qwen3-1.7b or /path/to/checkpoint"
+                  className="rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+                />
+              </label>
+            )}
+
             <label className="flex flex-col gap-1 text-xs">
               <span className="font-medium text-[#6B6A64] dark:text-[#9E9C94]">
-                Base Model Directory
-              </span>
-              <input
-                value={model}
-                onChange={(e) => setModel(e.target.value)}
-                placeholder="/path/to/qwen3-1.7b"
-                className="rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
-              />
-            </label>
-            <label className="flex flex-col gap-1 text-xs">
-              <span className="font-medium text-[#6B6A64] dark:text-[#9E9C94]">
-                Output Adapter Directory
+                Save Trained Adapter To
               </span>
               <input
                 value={outDir}
@@ -299,101 +835,104 @@ export function QuickTrainWizard({
                 className="rounded-xl border border-black/10 bg-[#FAF9F5] px-3 py-1.5 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
               />
             </label>
-          </div>
 
-          <div className="flex items-center justify-between">
-            <span className="text-xs font-medium text-[#6B6A64] dark:text-[#9E9C94]">
-              Training Examples (CSV, JSONL, Alpaca, ShareGPT, or Markdown)
-            </span>
-            <select
-              value={inlineFormat}
-              onChange={(e) =>
-                setInlineFormat(e.target.value as "jsonl" | "csv" | "tsv" | "md" | "txt")
-              }
-              className="rounded-lg border border-black/10 bg-[#FAF9F5] px-2 py-1 text-xs text-[#141413] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+            <button
+              type="button"
+              onClick={() => setShowOverrides((v) => !v)}
+              className="inline-flex w-fit items-center gap-1.5 text-xs text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
             >
-              <option value="csv">CSV</option>
-              <option value="jsonl">JSONL</option>
-              <option value="tsv">TSV</option>
-              <option value="md">Markdown</option>
-              <option value="txt">Plain Text</option>
-            </select>
+              <SlidersHorizontal className="h-3.5 w-3.5" />
+              {showOverrides
+                ? "Hide optional tuning controls"
+                : "Optional tuning controls (auto-configured by default)"}
+            </button>
+
+            {showOverrides && (
+              <div className="grid grid-cols-3 gap-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 dark:border-white/10 dark:bg-[#141413]">
+                <label className="flex flex-col gap-1 text-[11px]">
+                  <span className="inline-flex items-center text-[#6B6A64]">
+                    Memory Mode
+                    <HelpTip
+                      title="Base Quantization (Q4 / Q8 / BF16)"
+                      body="Compresses the frozen base model to save GPU memory. Q4 uses ~4× less VRAM with nearly identical fine-tuning quality — best default for single GPUs."
+                    />
+                  </span>
+                  <select
+                    value={quantOverride}
+                    onChange={(e) =>
+                      setQuantOverride(e.target.value as "" | "q4" | "q8" | "bf16")
+                    }
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                  >
+                    <option value="">Auto (Recommended)</option>
+                    <option value="q4">Q4 · Low VRAM</option>
+                    <option value="q8">Q8 · Balanced</option>
+                    <option value="bf16">BF16 · Full Precision</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-[11px]">
+                  <span className="inline-flex items-center text-[#6B6A64]">
+                    Adapter Size (r)
+                    <HelpTip
+                      title="LoRA Rank r"
+                      body="How many trainable parameters the adapter has. Use 8 for simple tone/JSON formatting, 16 for general tasks, 32 for complex domain knowledge."
+                    />
+                  </span>
+                  <input
+                    value={rankOverride}
+                    onChange={(e) => setRankOverride(e.target.value)}
+                    placeholder="Auto (8–32)"
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-[11px]">
+                  <span className="inline-flex items-center text-[#6B6A64]">
+                    Passes (Epochs)
+                    <HelpTip
+                      title="Training Epochs"
+                      body="How many full passes the model reads your dataset. Too many causes memorization; Tensa automatically stops early if validation stops improving."
+                    />
+                  </span>
+                  <input
+                    value={epochsOverride}
+                    onChange={(e) => setEpochsOverride(e.target.value)}
+                    placeholder="Auto (2–5)"
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                  />
+                </label>
+              </div>
+            )}
+
+            <button
+              type="button"
+              disabled={
+                submitting ||
+                !model.trim() ||
+                !outDir.trim() ||
+                (dataMode === "inline" ? !inlineData.trim() : !dataPathInput.trim())
+              }
+              onClick={() => void handleStart()}
+              className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-[#D97757] px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-[#C96848] disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {submitting ? "Launching Single-GPU Job..." : "Start Auto Fine-Tuning"}
+            </button>
           </div>
-
-          <textarea
-            value={inlineData}
-            onChange={(e) => setInlineData(e.target.value)}
-            rows={7}
-            className="w-full rounded-xl border border-black/10 bg-[#FAF9F5] p-3 font-mono text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
-          />
-
-          <button
-            type="button"
-            onClick={() => setShowOverrides((v) => !v)}
-            className="inline-flex w-fit items-center gap-1.5 text-xs text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
-          >
-            <SlidersHorizontal className="h-3.5 w-3.5" />
-            {showOverrides ? "Hide optional overrides" : "Optional hyperparameter overrides (auto by default)"}
-          </button>
-
-          {showOverrides && (
-            <div className="grid grid-cols-3 gap-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 dark:border-white/10 dark:bg-[#141413]">
-              <label className="flex flex-col gap-1 text-[11px]">
-                <span className="text-[#6B6A64]">Quant</span>
-                <select
-                  value={quantOverride}
-                  onChange={(e) =>
-                    setQuantOverride(e.target.value as "" | "q4" | "q8" | "bf16")
-                  }
-                  className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
-                >
-                  <option value="">Auto</option>
-                  <option value="q4">Q4 QLoRA</option>
-                  <option value="q8">Q8 QLoRA</option>
-                  <option value="bf16">BF16</option>
-                </select>
-              </label>
-              <label className="flex flex-col gap-1 text-[11px]">
-                <span className="text-[#6B6A64]">Rank r</span>
-                <input
-                  value={rankOverride}
-                  onChange={(e) => setRankOverride(e.target.value)}
-                  placeholder="Auto"
-                  className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
-                />
-              </label>
-              <label className="flex flex-col gap-1 text-[11px]">
-                <span className="text-[#6B6A64]">Epochs</span>
-                <input
-                  value={epochsOverride}
-                  onChange={(e) => setEpochsOverride(e.target.value)}
-                  placeholder="Auto"
-                  className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
-                />
-              </label>
-            </div>
-          )}
-
-          <button
-            type="button"
-            disabled={submitting || !model.trim() || !outDir.trim() || !inlineData.trim()}
-            onClick={() => void handleStart()}
-            className="inline-flex items-center justify-center gap-2 rounded-xl bg-[#D97757] px-4 py-2 text-xs font-semibold text-white transition hover:bg-[#C96848] disabled:opacity-50"
-          >
-            <Play className="h-3.5 w-3.5" />
-            {submitting ? "Launching GPU Job..." : "Start Auto Fine-Tuning"}
-          </button>
         </div>
 
-        {/* Right 6 cols: Live Job Status, Progress Bar & Dual Train/Val Curves */}
+        {/* Right 6 cols: Step 3 Live Monitor & Plain-English Diagnosis */}
         <div className="flex min-w-0 flex-col gap-3 rounded-2xl border border-black/8 bg-white p-4 xl:col-span-6 dark:border-white/10 dark:bg-[#1A1917]">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
-                Live Job Telemetry &amp; Held-Out Validation
+              <h2 className="inline-flex items-center text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                Step 3 · Live Learning Progress
+                <HelpTip
+                  title="How to read this chart"
+                  body="Orange = error on training examples. Green dashed = error on 10% held-out examples the model never trained on. Both going down means real learning; if green goes up while orange goes down, Tensa restores the best checkpoint automatically."
+                />
               </h2>
               <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                Automatic 90/10 val split, zero-VRAM best checkpoint snapshot &amp; early stopping
+                Automatic 90/10 validation split · zero-VRAM best snapshot · automatic early stop
               </p>
             </div>
             {activeJob && (
@@ -415,9 +954,8 @@ export function QuickTrainWizard({
             <div className="space-y-2 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="font-mono text-[11px] text-[#6B6A64]">
-                  {activeJob.jobId} · {activeJob.quant} r={activeJob.rank} · epoch{" "}
-                  {activeJob.currentEpoch}/{activeJob.epochs} (step {activeJob.step}/
-                  {activeJob.totalSteps || "…"})
+                  Pass {activeJob.currentEpoch}/{activeJob.epochs} · Step {activeJob.step}/
+                  {activeJob.totalSteps || "…"} · {activeJob.quant.toUpperCase()} r={activeJob.rank}
                 </span>
                 <button
                   type="button"
@@ -441,44 +979,49 @@ export function QuickTrainWizard({
                   style={{ width: `${Math.min(100, Math.max(2, activeJob.progress * 100))}%` }}
                 />
               </div>
-              <div className="flex flex-wrap items-center gap-4 font-mono text-[11px]">
+              <div className="flex flex-wrap items-center gap-4 font-mono text-[11px] text-[#4A4945] dark:text-[#C5C3BB]">
                 <span>
-                  train_nll:{" "}
+                  Train Error:{" "}
                   <strong className="text-[#D97757]">
-                    {activeJob.trainNll !== undefined ? activeJob.trainNll.toFixed(4) : "—"}
+                    {activeJob.trainNll !== undefined ? activeJob.trainNll.toFixed(3) : "—"}
                   </strong>
                 </span>
                 <span>
-                  best_val_nll:{" "}
+                  Best Val Error:{" "}
                   <strong className="text-emerald-600 dark:text-emerald-400">
-                    {activeJob.bestValNll !== undefined ? activeJob.bestValNll.toFixed(4) : "—"}
+                    {activeJob.bestValNll !== undefined ? activeJob.bestValNll.toFixed(3) : "—"}
                   </strong>
                 </span>
+                {activeJob.tokensPerSec !== undefined && activeJob.tokensPerSec > 0 && (
+                  <span>{Math.round(activeJob.tokensPerSec)} tok/s</span>
+                )}
+                {activeJob.status === "running" && activeJob.etaSecs !== undefined && (
+                  <span>ETA ~{formatDuration(activeJob.etaSecs)}</span>
+                )}
+                {activeJob.elapsedSecs !== undefined && activeJob.status !== "running" && (
+                  <span>Done in {formatDuration(activeJob.elapsedSecs)}</span>
+                )}
               </div>
               {activeJob.error && (
                 <div className="rounded-lg bg-red-500/10 px-2.5 py-1.5 text-[11px] text-red-700 dark:text-red-300">
                   {activeJob.error}
                 </div>
               )}
-              {activeJob.status === "completed" && (
-                <div className="flex flex-wrap items-center gap-2 pt-1">
-                  <input
-                    value={adapterName}
-                    onChange={(e) => setAdapterName(e.target.value)}
-                    placeholder="adapter name"
-                    className="w-36 rounded-lg border border-black/10 bg-white px-2.5 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
-                  />
-                  <button
-                    type="button"
-                    disabled={mounting}
-                    onClick={() => void handleMount(activeJob.outDir)}
-                    className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1 text-xs font-medium text-white hover:bg-emerald-700 disabled:opacity-50"
-                  >
-                    <Rocket className="h-3.5 w-3.5" />
-                    {mounting ? "Mounting..." : "Mount to Live Inference"}
-                  </button>
-                </div>
-              )}
+            </div>
+          )}
+
+          {diagnosis && (
+            <div
+              className={`rounded-xl border p-3 text-xs ${
+                diagnosis.tone === "good"
+                  ? "border-emerald-500/30 bg-emerald-500/8 text-emerald-900 dark:text-emerald-200"
+                  : diagnosis.tone === "warn"
+                    ? "border-amber-500/30 bg-amber-500/8 text-amber-900 dark:text-amber-200"
+                    : "border-black/10 bg-[#FAF9F5] text-[#141413] dark:border-white/10 dark:bg-[#141413] dark:text-[#F4F3EE]"
+              }`}
+            >
+              <div className="font-semibold">{diagnosis.headline}</div>
+              <p className="mt-0.5 text-[11px] opacity-90">{diagnosis.detail}</p>
             </div>
           )}
 
@@ -486,46 +1029,203 @@ export function QuickTrainWizard({
         </div>
       </div>
 
-      {/* Row 2: Automatic Before vs After Held-Out Validation Comparison Cards */}
-      {comparisons.length > 0 && (
-        <div className="w-full min-w-0 rounded-2xl border border-black/8 bg-white p-4 dark:border-white/10 dark:bg-[#1A1917]">
-          <div className="mb-3 flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-            <h2 className="text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
-              Before vs After — Held-Out Validation Samples
+      {/* Step 4: Test Side-by-Side & Publish (Mount Live + Push to HuggingFace Hub) */}
+      {activeJob?.status === "completed" && (
+        <div className="w-full min-w-0 space-y-4 rounded-2xl border border-black/8 bg-white p-4 dark:border-white/10 dark:bg-[#1A1917]">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="flex items-center gap-2 text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
+              <MessageSquare className="h-4 w-4 text-emerald-600" />
+              Step 4 · Test Side-by-Side &amp; Publish
             </h2>
+            <span className="font-mono text-[11px] text-[#6B6A64]">
+              Saved adapter: {activeJob.outDir}
+            </span>
           </div>
-          <div className="grid w-full grid-cols-1 gap-3 lg:grid-cols-3">
-            {comparisons.map((c, idx) => (
-              <div
-                key={`cmp-${idx}`}
-                className="flex min-w-0 flex-col gap-2 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]"
+
+          {/* Interactive Live Side-by-Side Test */}
+          <div className="space-y-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 dark:border-white/10 dark:bg-[#141413]">
+            <div className="text-xs font-medium text-[#141413] dark:text-[#F4F3EE]">
+              Try a brand-new prompt right now (Base Model vs Your Fine-Tuned Model)
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                value={testPrompt}
+                onChange={(e) => setTestPrompt(e.target.value)}
+                placeholder="Type any new prompt to compare Base vs Fine-Tuned..."
+                className="min-w-[240px] flex-1 rounded-xl border border-black/10 bg-white px-3 py-1.5 text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#1A1917] dark:text-[#F4F3EE]"
+              />
+              <button
+                type="button"
+                disabled={comparing || !testPrompt.trim()}
+                onClick={() => void handleCompare()}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-[#141413] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-black/80 disabled:opacity-50 dark:bg-[#F4F3EE] dark:text-[#141413]"
               >
-                <div className="font-medium text-[#141413] dark:text-[#F4F3EE]">
-                  Prompt: <span className="font-mono font-normal">{c.prompt}</span>
+                {comparing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                {comparing ? "Generating..." : "Compare Base vs Tuned"}
+              </button>
+            </div>
+
+            {liveCompare && (
+              <div className="grid grid-cols-1 gap-3 pt-1 md:grid-cols-2">
+                <div className="rounded-xl border border-black/8 bg-white p-3 text-xs dark:border-white/10 dark:bg-[#1A1917]">
+                  <div className="mb-1 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-[#7D7B74]">
+                    <span>Base Model (Before)</span>
+                    <span className="font-mono font-normal">{liveCompare.baseMs} ms</span>
+                  </div>
+                  <pre className="whitespace-pre-wrap break-words font-mono text-xs text-[#5C5B55] dark:text-[#B5B3AB]">
+                    {liveCompare.baseOutput || "(empty)"}
+                  </pre>
                 </div>
-                <div className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                  Expected: <span className="font-mono">{c.expected}</span>
-                </div>
-                <div className="rounded-lg border border-black/8 bg-white p-2 dark:border-white/10 dark:bg-[#1A1917]">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-[#7D7B74]">
-                    Base Model (Before)
+                <div className="rounded-xl border border-emerald-500/35 bg-emerald-500/5 p-3 text-xs">
+                  <div className="mb-1 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                    <span>Your Fine-Tuned Model (After)</span>
+                    <span className="font-mono font-normal">{liveCompare.tunedMs} ms</span>
                   </div>
-                  <div className="mt-0.5 break-words font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                    {c.baseOutput || "(empty)"}
-                  </div>
-                </div>
-                <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2">
-                  <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
-                    Fine-Tuned (After)
-                  </div>
-                  <div className="mt-0.5 break-words font-mono text-[11px] text-[#141413] dark:text-[#F4F3EE]">
-                    {c.tunedOutput || "(empty)"}
-                  </div>
+                  <pre className="whitespace-pre-wrap break-words font-mono text-xs text-[#141413] dark:text-[#F4F3EE]">
+                    {liveCompare.tunedOutput || "(empty)"}
+                  </pre>
                 </div>
               </div>
-            ))}
+            )}
           </div>
+
+          {/* One-Click Mount & Push to HuggingFace Hub */}
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+            <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]">
+              <div>
+                <div className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  Deploy Locally to Live Inference
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  Hot-mount this LoRA adapter into `/v1/lm/chat/completions` with zero restart.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={adapterName}
+                  onChange={(e) => setAdapterName(e.target.value)}
+                  placeholder="adapter-name"
+                  className="w-40 rounded-lg border border-black/10 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                />
+                <button
+                  type="button"
+                  disabled={mounting}
+                  onClick={() => void handleMount(activeJob.outDir)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  <Rocket className="h-3.5 w-3.5" />
+                  {mounting ? "Mounting..." : "Mount to Live Server"}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]">
+              <div>
+                <div className="flex items-center justify-between font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  <span>Publish to HuggingFace Hub</span>
+                  <span className="font-mono text-[10px] font-normal text-[#6B6A64]">
+                    {hfTokenConfigured ? "HF_TOKEN ready" : "token required"}
+                  </span>
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  Creates the repo if needed and uploads weights via Git-LFS (zero Python).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={hfRepoId}
+                  onChange={(e) => setHfRepoId(e.target.value)}
+                  placeholder="your-org/my-adapter"
+                  className="min-w-[160px] flex-1 rounded-lg border border-black/10 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                />
+                {!hfTokenConfigured && (
+                  <input
+                    type="password"
+                    value={hfTokenInput}
+                    onChange={(e) => setHfTokenInput(e.target.value)}
+                    placeholder="hf_... write token"
+                    className="w-36 rounded-lg border border-black/10 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                  />
+                )}
+                <label className="inline-flex items-center gap-1 text-[11px] text-[#6B6A64]">
+                  <input
+                    type="checkbox"
+                    checked={hfPrivate}
+                    onChange={(e) => setHfPrivate(e.target.checked)}
+                  />
+                  Private
+                </label>
+                <button
+                  type="button"
+                  disabled={pushing || !hfRepoId.trim()}
+                  onClick={() => void handlePush(activeJob.outDir)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#D97757] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#C96848] disabled:opacity-50"
+                >
+                  {pushing ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <CloudUpload className="h-3.5 w-3.5" />
+                  )}
+                  {pushing ? "Pushing..." : "Push to Hub"}
+                </button>
+              </div>
+              {pushReport && (
+                <a
+                  href={pushReport.repoUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-700 hover:underline dark:text-emerald-300"
+                >
+                  Published: {pushReport.repoUrl}
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              )}
+            </div>
+          </div>
+
+          {/* Held-Out Automatic Before vs After Samples */}
+          {comparisons.length > 0 && (
+            <div className="space-y-2 border-t border-black/8 pt-3 dark:border-white/10">
+              <div className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                Automatic Held-Out Validation Samples (Never Seen During Training)
+              </div>
+              <div className="grid w-full grid-cols-1 gap-3 lg:grid-cols-3">
+                {comparisons.map((c, idx) => (
+                  <div
+                    key={`cmp-${idx}`}
+                    className="flex min-w-0 flex-col gap-2 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]"
+                  >
+                    <div className="font-medium text-[#141413] dark:text-[#F4F3EE]">
+                      Prompt: <span className="font-mono font-normal">{c.prompt}</span>
+                    </div>
+                    <div className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                      Expected: <span className="font-mono">{c.expected}</span>
+                    </div>
+                    <div className="rounded-lg border border-black/8 bg-white p-2 dark:border-white/10 dark:bg-[#1A1917]">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[#7D7B74]">
+                        Base Model (Before)
+                      </div>
+                      <div className="mt-0.5 break-words font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                        {c.baseOutput || "(empty)"}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                        Fine-Tuned (After)
+                      </div>
+                      <div className="mt-0.5 break-words font-mono text-[11px] text-[#141413] dark:text-[#F4F3EE]">
+                        {c.tunedOutput || "(empty)"}
+                      </div>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
       )}
     </div>

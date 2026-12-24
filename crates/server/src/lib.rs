@@ -15,6 +15,8 @@ pub mod asr;
 pub mod causal_lm;
 #[cfg(feature = "decide")]
 pub mod decide;
+#[cfg(feature = "hf_io")]
+pub mod hf_hub;
 #[cfg(feature = "image")]
 pub mod image;
 #[cfg(feature = "indextts")]

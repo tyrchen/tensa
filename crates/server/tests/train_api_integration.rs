@@ -1225,6 +1225,17 @@ async fn test_should_run_one_click_background_train_job_from_inline_csv_and_moun
         .with_causal_lm(svc);
     let app = build_platform_router(state);
 
+    // 0. Verify Guided Studio presets & zero-GPU dataset preview health check
+    let (st_pre, pre_body) = send_json(&app, Method::GET, "/v1/train/presets", None).await;
+    assert_eq!(st_pre, StatusCode::OK, "presets failed: {pre_body}");
+    let presets = pre_body["presets"].as_array().unwrap();
+    assert!(presets.len() >= 8);
+    assert!(
+        presets
+            .iter()
+            .any(|p| p["id"] == "qwen3-1.7b" && p["recommended"] == true)
+    );
+
     // 1. Launch one-click training job directly from inline CSV (auto-config + auto val split)
     let csv = concat!(
         "question,answer\n",
@@ -1237,6 +1248,21 @@ async fn test_should_run_one_click_background_train_job_from_inline_csv_and_moun
         "t7 t9,t13 t15\n",
         "t4 t8,t10 t14\n",
     );
+    let (st_prev, prev_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/train/preview",
+        Some(json!({
+            "inlineData": csv,
+            "inlineFormat": "csv"
+        })),
+    )
+    .await;
+    assert_eq!(st_prev, StatusCode::OK, "preview failed: {prev_body}");
+    assert_eq!(prev_body["detectedKind"], "sft");
+    assert_eq!(prev_body["rowCount"], 8);
+    assert_eq!(prev_body["ready"], true);
+    assert_eq!(prev_body["samples"].as_array().unwrap().len(), 5);
     let (st_create, created) = send_json(
         &app,
         Method::POST,
@@ -1288,7 +1314,23 @@ async fn test_should_run_one_click_background_train_job_from_inline_csv_and_moun
         1
     );
 
-    // 3. One-click mount trained adapter directly into live Causal LM inference server
+    // 3. Live side-by-side Base vs Fine-Tuned comparison on a brand-new prompt
+    let (st_cmp, cmp_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/v1/train/jobs/{job_id}/compare"),
+        Some(json!({
+            "prompt": "t4 t5",
+            "maxNewTokens": 4
+        })),
+    )
+    .await;
+    assert_eq!(st_cmp, StatusCode::OK, "compare failed: {cmp_body}");
+    assert_eq!(cmp_body["prompt"], "t4 t5");
+    assert!(cmp_body["baseOutput"].is_string());
+    assert!(cmp_body["tunedOutput"].is_string());
+
+    // 4. One-click mount trained adapter directly into live Causal LM inference server
     let (st_mount, mount_body) = send_json(
         &app,
         Method::POST,

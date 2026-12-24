@@ -273,10 +273,114 @@ export interface TrainJobInfo {
   trainNll?: number;
   valNll?: number;
   bestValNll?: number;
+  tokensPerSec?: number;
+  elapsedSecs?: number;
+  etaSecs?: number;
   rationale: string;
   createdAtUnixS: number;
   report?: SftJobReport;
   error?: string;
+}
+
+export interface TrainPresetInfo {
+  id: string;
+  repoId: string;
+  label: string;
+  params: string;
+  approxVramQ4Gib: number;
+  approxDownloadGib: number;
+  recommended: boolean;
+  cached: boolean;
+  cachedPath?: string;
+  summary: string;
+}
+
+export interface TrainPresetsResponse {
+  presets: TrainPresetInfo[];
+  hfTokenConfigured: boolean;
+}
+
+export interface PreviewSampleRow {
+  prompt: string;
+  completion: string;
+}
+
+export interface DatasetPreviewResponse {
+  detectedKind: string;
+  rowCount: number;
+  duplicateCount: number;
+  emptyCount: number;
+  samples: PreviewSampleRow[];
+  warnings: string[];
+  ready: boolean;
+}
+
+export interface CompareJobResponse {
+  prompt: string;
+  baseOutput: string;
+  tunedOutput: string;
+  baseMs: number;
+  tunedMs: number;
+}
+
+export interface PushHubReport {
+  repoId: string;
+  repoUrl: string;
+  commitUrl?: string;
+  regularFiles: number;
+  lfsFiles: number;
+  totalBytes: number;
+}
+
+export async function fetchTrainPresets(): Promise<TrainPresetsResponse> {
+  const resp = await fetch("/v1/train/presets");
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as TrainPresetsResponse;
+}
+
+export async function previewTrainDataset(payload: {
+  inlineData?: string;
+  inlineFormat?: string;
+  dataPath?: string;
+}): Promise<DatasetPreviewResponse> {
+  const resp = await fetch("/v1/train/preview", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as DatasetPreviewResponse;
+}
+
+export async function compareTrainJob(
+  jobId: string,
+  prompt: string,
+  maxNewTokens = 96,
+): Promise<CompareJobResponse> {
+  const resp = await fetch(`/v1/train/jobs/${encodeURIComponent(jobId)}/compare`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ prompt, maxNewTokens }),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as CompareJobResponse;
+}
+
+export async function pushTrainArtifact(payload: {
+  path: string;
+  repoId: string;
+  isDataset?: boolean;
+  private?: boolean;
+  commitMessage?: string;
+  token?: string;
+}): Promise<PushHubReport> {
+  const resp = await fetch("/v1/train/push", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as PushHubReport;
 }
 
 export interface StartTrainJobPayload {

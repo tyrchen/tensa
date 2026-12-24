@@ -19,7 +19,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     convert::Infallible,
     path::{Component, Path as FsPath, PathBuf},
     sync::{
@@ -27,7 +27,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -42,19 +42,29 @@ use axum::{
 };
 use dashmap::DashMap;
 use futures_util::stream;
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tensa_core::Backend;
 use tensa_lm_train::{
-    BaseQuantMode, CausalExample, CausalLmConfig, CausalLmModel, CausalLoraConfig,
-    CausalLoraTrainer, CausalSampler, LoraAdapterSnapshot, LoraTarget, SamplingParams,
-    SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent, derive_auto_sft_config,
-    load_sft_dataset, run_sft_job,
+    BaseQuantMode, CausalExample, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel,
+    CausalLoraConfig, CausalLoraTrainer, CausalSampler, ChatMessage, LoraAdapterSnapshot,
+    LoraTarget, SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
+    compute_tokenizer_fingerprint, count_jsonl_examples, default_tok_cache_dir,
+    derive_auto_sft_config, detect_dataset_kind, load_or_build_tokenized_dataset, run_sft_job,
 };
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
-use crate::{TensaServerState, routes::api_error, wait_shutdown_rx};
+use crate::{
+    TensaServerState,
+    hf_hub::{
+        DEFAULT_HF_ENDPOINT, HfDatasetPullOptions, HfDatasetSpec, PushHubOptions, push_to_hf_hub,
+        resolve_or_download_hf_dataset,
+    },
+    routes::api_error,
+    wait_shutdown_rx,
+};
 
 // Security & resource bounds enforced at HTTP boundaries.
 const DEFAULT_MAX_SESSIONS: usize = 2;
@@ -188,6 +198,15 @@ pub struct TrainJobInfo {
     /// Best held-out validation NLL seen so far.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_val_nll: Option<f64>,
+    /// Latest measured training throughput in tokens/sec.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f64>,
+    /// Elapsed wall-clock seconds since job launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_secs: Option<f64>,
+    /// Estimated remaining wall-clock seconds (when progress > 0).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<f64>,
     /// Auto-config rationale summary.
     pub rationale: String,
     /// Unix epoch seconds when the job started.
@@ -1897,6 +1916,9 @@ impl<B: Backend> SessionActorState<B> {
 /// Builds the `/v1/train/*` sub-router mounted inside [`crate::build_unified_router`].
 pub fn build_train_v1_router(state: TensaServerState) -> Router {
     Router::new()
+        .route("/train/presets", get(list_train_presets))
+        .route("/train/preview", post(preview_train_dataset))
+        .route("/train/push", post(push_train_artifact))
         .route("/train/runs", get(list_train_runs))
         .route("/train/jobs", post(start_train_job).get(list_train_jobs))
         .route(
@@ -1904,6 +1926,7 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
             get(get_train_job).delete(delete_train_job),
         )
         .route("/train/jobs/{id}/events", get(train_job_events))
+        .route("/train/jobs/{id}/compare", post(compare_train_job))
         .route("/train/sessions", post(create_session).get(list_sessions))
         .route(
             "/train/sessions/{id}",
@@ -1987,14 +2010,36 @@ async fn start_train_job(
         .into_response();
     }
     let resolved_data_path = if let Some(ref dp) = req.data_path {
-        match resolve_output_dir(
-            dp,
-            "dataPath",
-            state.train.config.allowed_output_root.as_deref(),
-            true,
-        ) {
-            Ok(p) => Some(p),
-            Err(e) => return e.into_response(),
+        let trimmed = dp.trim();
+        if let Some(spec) = HfDatasetSpec::parse(trimmed)
+            .map_err(|e| TrainApiError::bad_request(e.to_string()))
+            .transpose()
+        {
+            match spec {
+                Ok(parsed) => {
+                    let opts = HfDatasetPullOptions::from_env();
+                    match resolve_or_download_hf_dataset(&parsed, &opts).await {
+                        Ok((local_dir, _)) => Some(local_dir),
+                        Err(e) => {
+                            return TrainApiError::bad_request(format!(
+                                "failed to pull HuggingFace dataset `{trimmed}`: {e}"
+                            ))
+                            .into_response();
+                        }
+                    }
+                }
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            match resolve_output_dir(
+                trimmed,
+                "dataPath",
+                state.train.config.allowed_output_root.as_deref(),
+                true,
+            ) {
+                Ok(p) => Some(p),
+                Err(e) => return e.into_response(),
+            }
         }
     } else {
         None
@@ -2029,11 +2074,14 @@ async fn start_train_job(
         }
     };
 
-    let approx_rows = req
-        .inline_data
-        .as_ref()
-        .map_or(32, |s| s.lines().filter(|l| !l.trim().is_empty()).count())
-        .max(1);
+    let approx_rows = if let Some(ref p) = resolved_data_path {
+        count_jsonl_examples(p).unwrap_or(32).max(1)
+    } else {
+        req.inline_data
+            .as_ref()
+            .map_or(32, |s| s.lines().filter(|l| !l.trim().is_empty()).count())
+            .max(1)
+    };
     let mut plan = derive_auto_sft_config(approx_rows, 0, cfg_peek.hidden_size);
     if let Some(ref q) = req.quant {
         match parse_quant_mode(q, 64) {
@@ -2103,6 +2151,9 @@ async fn start_train_job(
         train_nll: None,
         val_nll: None,
         best_val_nll: None,
+        tokens_per_sec: None,
+        elapsed_secs: Some(0.0),
+        eta_secs: None,
         rationale: plan.rationale.clone(),
         created_at_unix_s,
         report: None,
@@ -2155,15 +2206,21 @@ async fn start_train_job(
                         .map_err(|e| format!("model load failed: {e}"))?,
                 );
                 let eos = model.config().eos_token_ids.first().copied();
-                let examples = load_sft_dataset(
+                let tok_hash = compute_tokenizer_fingerprint(&model_dir);
+                let (tok_ds, _, _) = load_or_build_tokenized_dataset(
                     &data_file,
+                    &default_tok_cache_dir(),
                     model.tokenizer(),
+                    &tok_hash,
                     model.chat_template(),
+                    &tok_hash,
                     eos,
                     plan.max_seq_len,
                 )
                 .map_err(|e| format!("dataset load failed: {e}"))?;
+                let examples = tok_ds.all_examples();
 
+                let job_started = Instant::now();
                 let state_cb = Arc::clone(&state_arc);
                 let tx_cb = events_tx.clone();
                 run_sft_job(
@@ -2174,6 +2231,8 @@ async fn start_train_job(
                     cancel_flag.as_ref(),
                     move |ev| {
                         if let Ok(mut guard) = state_cb.write() {
+                            let elapsed = job_started.elapsed().as_secs_f64();
+                            guard.elapsed_secs = Some(elapsed);
                             match &ev {
                                 TrainJobEvent::Started {
                                     total_steps,
@@ -2189,6 +2248,7 @@ async fn start_train_job(
                                     total_steps,
                                     progress,
                                     train_nll,
+                                    tok_per_sec,
                                     ..
                                 } => {
                                     guard.current_epoch = *epoch;
@@ -2196,6 +2256,14 @@ async fn start_train_job(
                                     guard.total_steps = *total_steps;
                                     guard.progress = *progress;
                                     guard.train_nll = Some(*train_nll);
+                                    guard.tokens_per_sec = Some(*tok_per_sec);
+                                    if *progress > 0.02 && *progress < 1.0 {
+                                        guard.eta_secs = Some(
+                                            (elapsed * (1.0 - *progress) / *progress).max(0.0),
+                                        );
+                                    } else {
+                                        guard.eta_secs = Some(0.0);
+                                    }
                                 }
                                 TrainJobEvent::Eval {
                                     epoch,
@@ -2208,7 +2276,9 @@ async fn start_train_job(
                                     guard.best_val_nll = Some(*best_val_nll);
                                 }
                                 TrainJobEvent::Comparison { .. }
-                                | TrainJobEvent::Completed { .. } => {}
+                                | TrainJobEvent::Completed { .. } => {
+                                    guard.eta_secs = Some(0.0);
+                                }
                             }
                         }
                         let _ = tx_cb.send(ev);
@@ -2907,6 +2977,761 @@ async fn session_export(
     {
         Ok(resp) => Json(resp).into_response(),
         Err(e) => e.into_response(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Guided Studio Endpoints: Presets, Dataset Preview, Side-by-Side Compare, Push
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TrainPresetInfo {
+    id: &'static str,
+    repo_id: &'static str,
+    label: &'static str,
+    params: &'static str,
+    approx_vram_q4_gib: f32,
+    approx_download_gib: f32,
+    recommended: bool,
+    cached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cached_path: Option<String>,
+    summary: &'static str,
+}
+
+#[allow(clippy::disallowed_methods)]
+fn find_cached_hf_snapshot(repo_id: &str) -> Option<PathBuf> {
+    let hub = std::env::var_os("HF_HUB_CACHE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
+        })?;
+    let snapshots = hub
+        .join(format!("models--{}", repo_id.replace('/', "--")))
+        .join("snapshots");
+    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&snapshots)
+        .ok()?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir() && p.join("config.json").is_file() && p.join("tokenizer.json").is_file()
+        })
+        .collect();
+    dirs.sort();
+    dirs.pop()
+}
+
+struct PresetSpec {
+    id: &'static str,
+    repo_id: &'static str,
+    label: &'static str,
+    params: &'static str,
+    vram_q4_gib: f32,
+    download_gib: f32,
+    recommended: bool,
+    summary: &'static str,
+}
+
+/// `GET /v1/train/presets` — lists curated single-GPU Causal LM presets with live local cache
+/// detection so Studio users pick models by card instead of typing raw filesystem paths.
+async fn list_train_presets() -> Response {
+    const SPECS: &[PresetSpec] = &[
+        PresetSpec {
+            id: "qwen3-1.7b",
+            repo_id: "Qwen/Qwen3-1.7B",
+            label: "Qwen3 1.7B",
+            params: "1.7B",
+            vram_q4_gib: 1.7,
+            download_gib: 3.4,
+            recommended: true,
+            summary: "Best all-around balance of speed and accuracy for JSON extraction, \
+                      classification, and domain tone.",
+        },
+        PresetSpec {
+            id: "qwen3-0.6b",
+            repo_id: "Qwen/Qwen3-0.6B",
+            label: "Qwen3 0.6B",
+            params: "0.6B",
+            vram_q4_gib: 0.9,
+            download_gib: 1.2,
+            recommended: false,
+            summary: "Fastest iteration on 8–16 GiB laptops; ideal for formatting, routing, and \
+                      quick experiments.",
+        },
+        PresetSpec {
+            id: "deepseek-r1-1.5b",
+            repo_id: "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
+            label: "DeepSeek-R1 1.5B",
+            params: "1.5B",
+            vram_q4_gib: 1.6,
+            download_gib: 3.1,
+            recommended: false,
+            summary: "Strong reasoning & step-by-step problem solving on a single GPU.",
+        },
+        PresetSpec {
+            id: "qwen2.5-0.5b",
+            repo_id: "Qwen/Qwen2.5-0.5B-Instruct",
+            label: "Qwen2.5 0.5B Instruct",
+            params: "0.5B",
+            vram_q4_gib: 0.8,
+            download_gib: 1.0,
+            recommended: false,
+            summary: "Ultra-lightweight instruction model for latency-sensitive edge tasks.",
+        },
+        PresetSpec {
+            id: "gemma-3-1b",
+            repo_id: "google/gemma-3-1b-it",
+            label: "Gemma 3 1B",
+            params: "1B",
+            vram_q4_gib: 1.3,
+            download_gib: 2.1,
+            recommended: false,
+            summary: "Google Gemma 3 compact instruction model (GeGLU, 4-norm).",
+        },
+        PresetSpec {
+            id: "llama3-1b",
+            repo_id: "meta-llama/Llama-3.2-1B-Instruct",
+            label: "Llama 3.2 1B",
+            params: "1.2B",
+            vram_q4_gib: 1.4,
+            download_gib: 2.5,
+            recommended: false,
+            summary: "Meta Llama 3.2 compact instruct backbone (requires HF gated access).",
+        },
+        PresetSpec {
+            id: "gemma-2-2b",
+            repo_id: "google/gemma-2-2b-it",
+            label: "Gemma 2 2B",
+            params: "2.6B",
+            vram_q4_gib: 2.6,
+            download_gib: 5.2,
+            recommended: false,
+            summary: "Higher-capacity Gemma 2 model for richer writing and multi-step \
+                      instructions.",
+        },
+        PresetSpec {
+            id: "gemma-3-4b",
+            repo_id: "google/gemma-3-4b-it",
+            label: "Gemma 3 4B",
+            params: "4B",
+            vram_q4_gib: 3.8,
+            download_gib: 8.0,
+            recommended: false,
+            summary: "Strongest single-GPU preset for complex reasoning on 24 GiB+ memory.",
+        },
+    ];
+
+    let presets: Vec<TrainPresetInfo> = SPECS
+        .iter()
+        .map(|s| {
+            let cached_path = find_cached_hf_snapshot(s.repo_id).map(|p| p.display().to_string());
+            TrainPresetInfo {
+                id: s.id,
+                repo_id: s.repo_id,
+                label: s.label,
+                params: s.params,
+                approx_vram_q4_gib: s.vram_q4_gib,
+                approx_download_gib: s.download_gib,
+                recommended: s.recommended,
+                cached: cached_path.is_some(),
+                cached_path,
+                summary: s.summary,
+            }
+        })
+        .collect();
+
+    let hf_token_configured = std::env::var("HF_TOKEN")
+        .ok()
+        .is_some_and(|t| !t.trim().is_empty());
+
+    Json(serde_json::json!({
+        "presets": presets,
+        "hfTokenConfigured": hf_token_configured,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviewDatasetRequest {
+    inline_data: Option<String>,
+    inline_format: Option<String>,
+    data_path: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewSampleRow {
+    prompt: String,
+    completion: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewDatasetResponse {
+    detected_kind: String,
+    row_count: usize,
+    duplicate_count: usize,
+    empty_count: usize,
+    samples: Vec<PreviewSampleRow>,
+    warnings: Vec<String>,
+    ready: bool,
+}
+
+fn truncate_str_chars(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let head: String = trimmed.chars().take(max_chars).collect();
+        format!("{head}...")
+    }
+}
+
+fn extract_preview_pair_from_json(val: &serde_json::Value) -> Option<(String, String)> {
+    let obj = val.as_object()?;
+    if let Some(arr) = obj.get("messages").and_then(|v| v.as_array()) {
+        let user = arr
+            .iter()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("user"))
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        let asst = arr
+            .iter()
+            .rev()
+            .find(|m| m.get("role").and_then(|r| r.as_str()) == Some("assistant"))
+            .and_then(|m| m.get("content"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        return Some((user.to_owned(), asst.to_owned()));
+    }
+    if let Some(arr) = obj.get("conversations").and_then(|v| v.as_array()) {
+        let user = arr
+            .iter()
+            .find(|m| {
+                matches!(
+                    m.get("from").and_then(|r| r.as_str()),
+                    Some("human" | "user")
+                )
+            })
+            .and_then(|m| m.get("value"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        let asst = arr
+            .iter()
+            .rev()
+            .find(|m| {
+                matches!(
+                    m.get("from").and_then(|r| r.as_str()),
+                    Some("gpt" | "assistant" | "model")
+                )
+            })
+            .and_then(|m| m.get("value"))
+            .and_then(|c| c.as_str())
+            .unwrap_or("");
+        return Some((user.to_owned(), asst.to_owned()));
+    }
+    if let (Some(inst), Some(out)) = (
+        obj.get("instruction").and_then(|v| v.as_str()),
+        obj.get("output").and_then(|v| v.as_str()),
+    ) {
+        let inp = obj.get("input").and_then(|v| v.as_str()).unwrap_or("");
+        let prompt = if inp.trim().is_empty() {
+            inst.to_owned()
+        } else {
+            format!("{inst}\n{inp}")
+        };
+        return Some((prompt, out.to_owned()));
+    }
+    if let (Some(p), Some(c)) = (
+        obj.get("prompt")
+            .or_else(|| obj.get("question"))
+            .or_else(|| obj.get("user"))
+            .and_then(|v| v.as_str()),
+        obj.get("completion")
+            .or_else(|| obj.get("answer"))
+            .or_else(|| obj.get("chosen"))
+            .or_else(|| obj.get("response"))
+            .or_else(|| obj.get("output"))
+            .or_else(|| obj.get("assistant"))
+            .and_then(|v| v.as_str()),
+    ) {
+        return Some((p.to_owned(), c.to_owned()));
+    }
+    if let Some(t) = obj.get("text").and_then(|v| v.as_str()) {
+        return Some(("(plain text)".to_owned(), t.to_owned()));
+    }
+    None
+}
+
+fn parse_simple_delimited(text: &str, delim: char) -> Vec<Vec<String>> {
+    let mut rows = Vec::new();
+    let mut row = Vec::new();
+    let mut cell = String::new();
+    let mut in_quotes = false;
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_quotes {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                    cell.push('"');
+                } else {
+                    in_quotes = false;
+                }
+            } else {
+                cell.push(ch);
+            }
+        } else if ch == '"' && cell.is_empty() {
+            in_quotes = true;
+        } else if ch == delim {
+            row.push(std::mem::take(&mut cell));
+        } else if ch == '\n' {
+            if cell.ends_with('\r') {
+                cell.pop();
+            }
+            row.push(std::mem::take(&mut cell));
+            if row.iter().any(|c| !c.trim().is_empty()) {
+                rows.push(std::mem::take(&mut row));
+            } else {
+                row.clear();
+            }
+        } else {
+            cell.push(ch);
+        }
+    }
+    if cell.ends_with('\r') {
+        cell.pop();
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        if row.iter().any(|c| !c.trim().is_empty()) {
+            rows.push(row);
+        }
+    }
+    rows
+}
+
+/// `POST /v1/train/preview` — zero-GPU instant dataset health check & sample preview for Studio
+/// Step 1.
+#[allow(clippy::disallowed_methods, clippy::too_many_lines)]
+async fn preview_train_dataset(
+    State(state): State<TensaServerState>,
+    Json(req): Json<PreviewDatasetRequest>,
+) -> Response {
+    if req.inline_data.is_none() && req.data_path.is_none() {
+        return TrainApiError::bad_request("provide either `inlineData` or `dataPath`")
+            .into_response();
+    }
+
+    if let Some(ref dp) = req.data_path {
+        let trimmed = dp.trim();
+        let resolved = if let Some(spec_res) = HfDatasetSpec::parse(trimmed)
+            .map_err(|e| TrainApiError::bad_request(e.to_string()))
+            .transpose()
+        {
+            match spec_res {
+                Ok(spec) => {
+                    let opts = HfDatasetPullOptions::from_env();
+                    match resolve_or_download_hf_dataset(&spec, &opts).await {
+                        Ok((dir, _)) => dir,
+                        Err(e) => {
+                            return TrainApiError::bad_request(format!(
+                                "failed to fetch `{trimmed}`: {e}"
+                            ))
+                            .into_response();
+                        }
+                    }
+                }
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            match resolve_output_dir(
+                trimmed,
+                "dataPath",
+                state.train.config.allowed_output_root.as_deref(),
+                true,
+            ) {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            }
+        };
+
+        let res = tokio::task::spawn_blocking(move || -> Result<PreviewDatasetResponse, String> {
+            let kind = detect_dataset_kind(&resolved).map_err(|e| e.to_string())?;
+            let row_count = count_jsonl_examples(&resolved).unwrap_or(0);
+            let mut warnings = Vec::new();
+            if row_count == 0 {
+                warnings.push("Dataset appears to contain 0 readable examples.".to_owned());
+            } else if row_count < 10 {
+                warnings.push(format!(
+                    "Only {row_count} examples found — 20+ examples give much stronger \
+                     generalization."
+                ));
+            }
+            let kind_str = format!("{kind:?}").to_ascii_lowercase();
+            Ok(PreviewDatasetResponse {
+                detected_kind: kind_str,
+                row_count,
+                duplicate_count: 0,
+                empty_count: 0,
+                samples: Vec::new(),
+                warnings,
+                ready: row_count > 0,
+            })
+        })
+        .await;
+
+        return match res {
+            Ok(Ok(preview)) => Json(preview).into_response(),
+            Ok(Err(e)) => TrainApiError::bad_request(e).into_response(),
+            Err(e) => TrainApiError::internal(format!("preview task failed: {e}")).into_response(),
+        };
+    }
+
+    let raw = req.inline_data.unwrap_or_default();
+    if raw.len() > MAX_INLINE_DATA_BYTES {
+        return TrainApiError::bad_request(format!(
+            "`inlineData` exceeds {MAX_INLINE_DATA_BYTES} bytes"
+        ))
+        .into_response();
+    }
+    let fmt = req
+        .inline_format
+        .unwrap_or_else(|| "jsonl".to_owned())
+        .trim()
+        .to_ascii_lowercase();
+
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    let mut empty_count = 0_usize;
+    let mut detected_kind = "sft".to_owned();
+
+    if matches!(fmt.as_str(), "csv" | "tsv") {
+        let delim = if fmt == "tsv" { '\t' } else { ',' };
+        let rows = parse_simple_delimited(&raw, delim);
+        if let Some((header, data_rows)) = rows.split_first() {
+            let cols: Vec<String> = header
+                .iter()
+                .map(|c| c.trim().to_ascii_lowercase())
+                .collect();
+            if cols.iter().any(|c| c == "chosen") && cols.iter().any(|c| c == "rejected") {
+                detected_kind = "dpo".to_owned();
+            }
+            let p_idx = cols
+                .iter()
+                .position(|c| {
+                    matches!(
+                        c.as_str(),
+                        "prompt" | "question" | "instruction" | "user" | "input"
+                    )
+                })
+                .unwrap_or(0);
+            let c_idx = cols
+                .iter()
+                .position(|c| {
+                    matches!(
+                        c.as_str(),
+                        "completion" | "answer" | "output" | "assistant" | "response" | "chosen"
+                    )
+                })
+                .unwrap_or(1);
+            for r in data_rows {
+                let p = r.get(p_idx).cloned().unwrap_or_default();
+                let c = r.get(c_idx).cloned().unwrap_or_default();
+                if p.trim().is_empty() || c.trim().is_empty() {
+                    empty_count += 1;
+                } else {
+                    pairs.push((p, c));
+                }
+            }
+        }
+    } else if matches!(fmt.as_str(), "md" | "txt") {
+        detected_kind = "text_corpus".to_owned();
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            pairs.push(("(document)".to_owned(), trimmed.to_owned()));
+        }
+    } else {
+        for line in raw.lines() {
+            let t = line.trim();
+            if t.is_empty() {
+                continue;
+            }
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(t) {
+                if let Some(obj) = val.as_object() {
+                    if obj.contains_key("chosen") && obj.contains_key("rejected") {
+                        detected_kind = "dpo".to_owned();
+                    } else if obj.contains_key("prompt")
+                        && obj.contains_key("answer")
+                        && !obj.contains_key("completion")
+                    {
+                        detected_kind = "grpo".to_owned();
+                    }
+                }
+                if let Some((p, c)) = extract_preview_pair_from_json(&val) {
+                    if c.trim().is_empty() {
+                        empty_count += 1;
+                    } else {
+                        pairs.push((p, c));
+                    }
+                } else {
+                    empty_count += 1;
+                }
+            } else {
+                empty_count += 1;
+            }
+        }
+    }
+
+    let mut seen = HashSet::new();
+    let mut duplicate_count = 0_usize;
+    for (p, _) in &pairs {
+        let key = p.trim().to_ascii_lowercase();
+        if !key.is_empty() && !seen.insert(key) {
+            duplicate_count += 1;
+        }
+    }
+
+    let mut warnings = Vec::new();
+    if pairs.is_empty() {
+        warnings.push(
+            "No valid training rows detected — check column headers or JSON syntax.".to_owned(),
+        );
+    } else if pairs.len() < 10 {
+        warnings.push(format!(
+            "Only {} examples found — add 20+ examples for reliable held-out validation.",
+            pairs.len()
+        ));
+    }
+    if empty_count > 0 {
+        warnings.push(format!(
+            "{empty_count} row(s) had missing answers or malformed syntax and will be skipped."
+        ));
+    }
+    if duplicate_count > 0 {
+        warnings.push(format!(
+            "{duplicate_count} duplicate prompt(s) detected — removing duplicates reduces \
+             overfitting."
+        ));
+    }
+
+    let samples: Vec<PreviewSampleRow> = pairs
+        .iter()
+        .take(5)
+        .map(|(p, c)| PreviewSampleRow {
+            prompt: truncate_str_chars(p, 240),
+            completion: truncate_str_chars(c, 240),
+        })
+        .collect();
+
+    Json(PreviewDatasetResponse {
+        detected_kind,
+        row_count: pairs.len(),
+        duplicate_count,
+        empty_count,
+        samples,
+        warnings,
+        ready: !pairs.is_empty(),
+    })
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CompareJobRequest {
+    prompt: String,
+    max_new_tokens: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompareJobResponse {
+    prompt: String,
+    base_output: String,
+    tuned_output: String,
+    base_ms: u64,
+    tuned_ms: u64,
+}
+
+/// `POST /v1/train/jobs/{id}/compare` — live side-by-side Base vs Fine-Tuned inference for any
+/// new user prompt right inside Studio Step 4.
+async fn compare_train_job(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<CompareJobRequest>,
+) -> Response {
+    if let Err(e) = validate_identifier(&id, "job id") {
+        return e.into_response();
+    }
+    let prompt_text = req.prompt.trim().to_owned();
+    if prompt_text.is_empty() || prompt_text.len() > 8192 {
+        return TrainApiError::bad_request("`prompt` must be 1..=8192 bytes").into_response();
+    }
+    let max_new_tokens = req.max_new_tokens.unwrap_or(96).clamp(1, 512);
+
+    let job_info = match state.train.jobs.get(&id) {
+        Some(entry) => match entry.value().state.read() {
+            Ok(g) => g.clone(),
+            Err(_) => {
+                return TrainApiError::internal("job state lock poisoned".to_owned())
+                    .into_response();
+            }
+        },
+        None => {
+            return TrainApiError::not_found(format!("training job `{id}` not found"))
+                .into_response();
+        }
+    };
+    if job_info.status != "completed" {
+        return TrainApiError::bad_request(format!(
+            "job `{id}` is `{}` — wait until it completes before side-by-side testing",
+            job_info.status
+        ))
+        .into_response();
+    }
+
+    let Ok(permit) = Arc::clone(&state.train.session_slots).try_acquire_owned() else {
+        return TrainApiError::capacity("GPU training slot is currently busy; try again shortly")
+            .into_response();
+    };
+
+    let model_dir = PathBuf::from(&job_info.model);
+    let adapter_dir = PathBuf::from(&job_info.out_dir);
+    let quant =
+        parse_quant_mode(&job_info.quant, 64).unwrap_or(BaseQuantMode::Q4 { group_size: 64 });
+
+    let res = tokio::task::spawn_blocking(move || -> Result<CompareJobResponse, String> {
+        let _permit = permit;
+        let backend =
+            Arc::new(tensa::DefaultBackend::open().map_err(|e| format!("GPU init failed: {e}"))?);
+        let model = Arc::new(
+            CausalLmModel::load_with_quant(backend, &model_dir, quant)
+                .map_err(|e| format!("model load failed: {e}"))?,
+        );
+        let mut engine = CausalLmInferenceEngine::new(Arc::clone(&model), 2048)
+            .map_err(|e| format!("inference engine init failed: {e}"))?;
+        engine
+            .register_adapter("tuned", &adapter_dir)
+            .map_err(|e| format!("failed attaching trained adapter: {e}"))?;
+
+        let msgs = vec![ChatMessage {
+            role: "user".to_owned(),
+            content: prompt_text.clone(),
+        }];
+        let prompt_ids = engine
+            .encode_chat_prompt(&msgs)
+            .map_err(|e| format!("prompt encoding failed: {e}"))?;
+        let params = SamplingParams {
+            max_new_tokens,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            stop_token_ids: model.config().eos_token_ids.clone(),
+        };
+
+        let t_base = Instant::now();
+        let mut base_output = String::new();
+        let _ = engine
+            .generate_stream(&prompt_ids, &params, None, None, 42, |_, delta| {
+                base_output.push_str(delta);
+                true
+            })
+            .map_err(|e| format!("base generation failed: {e}"))?;
+        let base_ms = u64::try_from(t_base.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        let t_tuned = Instant::now();
+        let mut tuned_output = String::new();
+        let _ = engine
+            .generate_stream(&prompt_ids, &params, Some("tuned"), None, 42, |_, delta| {
+                tuned_output.push_str(delta);
+                true
+            })
+            .map_err(|e| format!("tuned generation failed: {e}"))?;
+        let tuned_ms = u64::try_from(t_tuned.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        Ok(CompareJobResponse {
+            prompt: prompt_text,
+            base_output: base_output.trim().to_owned(),
+            tuned_output: tuned_output.trim().to_owned(),
+            base_ms,
+            tuned_ms,
+        })
+    })
+    .await;
+
+    match res {
+        Ok(Ok(cmp)) => Json(cmp).into_response(),
+        Ok(Err(e)) => TrainApiError::internal(e).into_response(),
+        Err(e) => TrainApiError::internal(format!("compare worker panicked: {e}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PushTrainArtifactRequest {
+    path: String,
+    repo_id: String,
+    #[serde(default)]
+    is_dataset: bool,
+    #[serde(default)]
+    private: bool,
+    commit_message: Option<String>,
+    /// Optional Hugging Face write token when `HF_TOKEN` is not set on the server process.
+    token: Option<String>,
+}
+
+/// `POST /v1/train/push` — one-click push of a trained PEFT adapter, merged model, or dataset to
+/// Hugging Face Hub directly from Tensa Studio.
+async fn push_train_artifact(
+    State(state): State<TensaServerState>,
+    Json(req): Json<PushTrainArtifactRequest>,
+) -> Response {
+    let source_path = match resolve_output_dir(
+        &req.path,
+        "path",
+        state.train.config.allowed_output_root.as_deref(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let raw_token = req.token.filter(|t| !t.trim().is_empty()).or_else(|| {
+        std::env::var("HF_TOKEN")
+            .ok()
+            .filter(|t| !t.trim().is_empty())
+    });
+    let Some(tok) = raw_token else {
+        return TrainApiError::bad_request(
+            "missing HuggingFace write token: set HF_TOKEN on the server or paste your hf_... \
+             write token",
+        )
+        .into_response();
+    };
+    let endpoint = std::env::var("HF_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_owned());
+
+    let opts = PushHubOptions {
+        source_path,
+        repo_id: req.repo_id.trim().to_owned(),
+        is_dataset: req.is_dataset,
+        private: req.private,
+        commit_message: req
+            .commit_message
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Upload trained model via Tensa Studio".to_owned()),
+        endpoint,
+        token: SecretString::from(tok.trim().to_owned()),
+    };
+
+    match push_to_hf_hub(&opts).await {
+        Ok(report) => Json(report).into_response(),
+        Err(e) => {
+            TrainApiError::bad_request(format!("HuggingFace push failed: {e}")).into_response()
+        }
     }
 }
 

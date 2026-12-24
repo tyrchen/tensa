@@ -343,11 +343,11 @@ export function TrainPage({ onModelActivity }: { onModelActivity?: () => void })
             </div>
             <div>
               <h1 className="font-serif-editorial text-xl font-semibold tracking-tight text-[#141413] dark:text-[#F4F3EE]">
-                Training Studio
+                Fine-Tune Studio
               </h1>
               <p className="text-xs text-[#6B6A64] dark:text-[#9E9C94]">
-                One-click Auto-Config fine-tuning with live Train/Val curves &amp; Before/After
-                comparison, plus the 7-primitive interactive RL lab
+                Guided 4-step fine-tuning from CSV, Parquet, or HuggingFace datasets to side-by-side
+                testing and one-click publishing
               </p>
             </div>
           </div>
@@ -362,7 +362,7 @@ export function TrainPage({ onModelActivity }: { onModelActivity?: () => void })
                     : "text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
                 }`}
               >
-                Quick Train
+                Guided Fine-Tuning
               </button>
               <button
                 type="button"
@@ -373,7 +373,7 @@ export function TrainPage({ onModelActivity }: { onModelActivity?: () => void })
                     : "text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
                 }`}
               >
-                7-Primitive Lab
+                Advanced API Lab
               </button>
             </div>
             <button
