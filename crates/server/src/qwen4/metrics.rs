@@ -30,6 +30,9 @@ pub struct ServerMetrics {
     wait_for_leader_dedups_total: AtomicU64,
     short_prompt_prioritized_total: AtomicU64,
     contexts_pinned_tokens: AtomicUsize,
+    prefix_l3_spills_total: AtomicU64,
+    prefix_l3_hits_total: AtomicU64,
+    prefix_l3_bytes: AtomicU64,
 }
 
 impl ServerMetrics {
@@ -122,6 +125,21 @@ impl ServerMetrics {
     /// Updates the current total pinned tokens gauge across `/v1/contexts`.
     pub fn set_contexts_pinned_tokens(&self, tokens: usize) {
         self.contexts_pinned_tokens.store(tokens, Ordering::Relaxed);
+    }
+
+    /// Records an automatic L1 -> L3 NVMe prefix cache spill (`clade:DES-478` V5-P2).
+    pub fn record_prefix_l3_spill(&self) {
+        self.prefix_l3_spills_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Records a successful L3 NVMe prefix cache recall hit (`clade:DES-478` V5-P2).
+    pub fn record_prefix_l3_hit(&self) {
+        self.prefix_l3_hits_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Updates the current disk bytes occupied by automatic L3 NVMe prefix snapshots.
+    pub fn set_prefix_l3_bytes(&self, bytes: u64) {
+        self.prefix_l3_bytes.store(bytes, Ordering::Relaxed);
     }
 
     /// Renders all metrics in standard Prometheus text exposition format (`0.0.4`).
@@ -232,6 +250,24 @@ impl ServerMetrics {
             "qwen4_nvme_async_inflight_hits_total {}",
             qwen4_rs_engine::nvme_async_inflight_hits()
         );
+        let _ = writeln!(out, "# TYPE qwen4_prefix_l3_spills_total counter");
+        let _ = writeln!(
+            out,
+            "qwen4_prefix_l3_spills_total {}",
+            self.prefix_l3_spills_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE qwen4_prefix_l3_hits_total counter");
+        let _ = writeln!(
+            out,
+            "qwen4_prefix_l3_hits_total {}",
+            self.prefix_l3_hits_total.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(out, "# TYPE qwen4_prefix_l3_bytes gauge");
+        let _ = writeln!(
+            out,
+            "qwen4_prefix_l3_bytes {}",
+            self.prefix_l3_bytes.load(Ordering::Relaxed)
+        );
         out
     }
 }
@@ -250,6 +286,9 @@ mod tests {
         m.record_short_prompt_prioritized();
         m.record_short_prompt_prioritized();
         m.set_contexts_pinned_tokens(4_096);
+        m.record_prefix_l3_spill();
+        m.record_prefix_l3_hit();
+        m.set_prefix_l3_bytes(1_048_576);
 
         let text = m.render_prometheus();
         assert!(text.contains("qwen4_keepwarm_ticks_total 2\n"));
@@ -257,5 +296,8 @@ mod tests {
         assert!(text.contains("qwen4_short_prompt_prioritized_total 3\n"));
         assert!(text.contains("qwen4_contexts_pinned_tokens 4096\n"));
         assert!(text.contains("qwen4_nvme_async_inflight_hits_total "));
+        assert!(text.contains("qwen4_prefix_l3_spills_total 1\n"));
+        assert!(text.contains("qwen4_prefix_l3_hits_total 1\n"));
+        assert!(text.contains("qwen4_prefix_l3_bytes 1048576\n"));
     }
 }

@@ -7,6 +7,7 @@
 pub mod actor;
 pub mod metrics;
 pub mod middleware;
+pub mod prefix_disk;
 pub(crate) mod routes;
 pub mod store;
 pub mod telemetry;

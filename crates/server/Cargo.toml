@@ -17,6 +17,7 @@ default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", 
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
+    "dep:blake3",
     "dep:flume",
     "dep:governor",
     "dep:qwen4-rs-core",

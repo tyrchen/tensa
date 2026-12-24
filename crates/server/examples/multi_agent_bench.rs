@@ -10,7 +10,10 @@ use std::time::Instant;
 use qwen4_rs_engine::{
     DEFAULT_MAX_SPILL_BYTES, NvmeColdStore, nvme_async_inflight_hits, q4_page_bytes,
 };
-use tensa_server::qwen4::actor::benchmark_multi_agent_governance;
+use tensa_server::qwen4::{
+    actor::benchmark_multi_agent_governance,
+    prefix_disk::{DiskPrefixTier, l3_snapshot_name},
+};
 
 fn main() -> anyhow::Result<()> {
     // 1. Benchmark NVMe cold store async write-back + in-flight RAM cache hit speed (64 x 40 KiB).
@@ -64,6 +67,39 @@ fn main() -> anyhow::Result<()> {
         (64 * page_bytes) / 1024,
         hits_after.saturating_sub(hits_before),
     );
+    // 3. Benchmark V5-P2 L3 NVMe PrefixCache tier (16 agents x 2,048 tokens spilling under 200 MiB
+    //    disk quota with longest-prefix recall).
+    let t_l3 = Instant::now();
+    let mut l3 = DiskPrefixTier::new(200 * 1024 * 1024);
+    let mut l3_evictions = 0_usize;
+    let mut l3_hits = 0_usize;
+    for agent in 0..16_u32 {
+        let base = agent * 10_000;
+        let prefix: Vec<u32> = (base..(base + 2_048)).collect();
+        let name = l3_snapshot_name(&prefix);
+        l3.record_spilled(name, prefix, 18 * 1024 * 1024, |_| {
+            l3_evictions += 1;
+        });
+    }
+    for agent in 6..16_u32 {
+        let base = agent * 10_000;
+        let mut q: Vec<u32> = (base..(base + 2_048)).collect();
+        q.extend(900_000..900_032);
+        if l3.match_longest_beyond(&q, 0).is_some() {
+            l3_hits += 1;
+        }
+    }
+    let l3_us = t_l3.elapsed().as_micros();
+
+    println!(
+        "L3 NVMe PrefixTier ({l3_us} us): resident_entries={}, resident_mib={}, \
+         lru_evictions={l3_evictions}, recall_hits={l3_hits}/10",
+        l3.len(),
+        l3.total_bytes() / (1024 * 1024),
+    );
+    assert!(l3_evictions >= 5);
+    assert_eq!(l3_hits, 10);
+
     println!("--- Governance Prometheus Metrics ---");
     for line in report.prometheus_snapshot.lines() {
         if line.contains("keepwarm")
@@ -71,6 +107,7 @@ fn main() -> anyhow::Result<()> {
             || line.contains("short_prompt")
             || line.contains("contexts_pinned")
             || line.contains("nvme_async_inflight")
+            || line.contains("prefix_l3")
         {
             println!("{line}");
         }
