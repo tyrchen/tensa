@@ -39,6 +39,10 @@ use tensa_core::{BackendError, Result};
 const MAX_BUFFER_BIND_COUNT: usize = 31;
 /// Size of each slot's bump-allocated uniform ring buffer (4 MiB -> >65,000 `set_bytes` calls).
 const UNIFORM_RING_BYTES: usize = 4 * 1024 * 1024;
+/// Direct-mapped inline constant deduplication table size (power of two).
+const INLINE_DEDUP_SLOTS: usize = 32;
+/// Maximum inline constant struct size eligible for uniform-ring deduplication.
+const INLINE_DEDUP_MAX_BYTES: usize = 64;
 /// Number of reusable command encoding slots (supports 1-step CPU–GPU overlap).
 const SLOT_COUNT: usize = 2;
 /// Short-horizon spin-yield deadline before falling back to kernel blocking wait.
@@ -172,6 +176,12 @@ pub(crate) struct Mtl4Slot {
     uniform_cap: usize,
     uniform_cursor: usize,
     last_ev_val: u64,
+    /// Per-slot shadow cache of the currently bound GPU virtual address in `arg_table`.
+    bound_addrs: [u64; MAX_BUFFER_BIND_COUNT],
+    /// Bitmask of buffer slots whose `bound_addrs[i]` entry is valid in the active command buffer.
+    bound_mask: u32,
+    /// Direct-mapped cache deduplicating identical `<= 64 B` uniform structs across layers.
+    inline_dedup: [InlineDedupEntry; INLINE_DEDUP_SLOTS],
 }
 
 // SAFETY: A slot is exclusively owned by either the pool `Mutex` or one active `Mtl4Batch` /
@@ -211,6 +221,9 @@ impl Mtl4Slot {
             uniform_cap: UNIFORM_RING_BYTES,
             uniform_cursor: 0,
             last_ev_val: 0,
+            bound_addrs: [0_u64; MAX_BUFFER_BIND_COUNT],
+            bound_mask: 0,
+            inline_dedup: [InlineDedupEntry::EMPTY; INLINE_DEDUP_SLOTS],
         })
     }
 }
@@ -221,7 +234,10 @@ pub(crate) struct Mtl4Runtime {
     tracker: Arc<Mtl4ResidencyTracker>,
     ev: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     ev_val: AtomicU64,
-    slots: Mutex<Vec<Mtl4Slot>>,
+    // Boxed so checking out/returning a slot moves an 8-byte pointer instead of the 2.9 KiB
+    // shadow-cache/inline-dedup state, keeping `Mtl4Batch` tiny inside `BatchInner`.
+    #[allow(clippy::vec_box)]
+    slots: Mutex<Vec<Box<Mtl4Slot>>>,
     poll_enabled: bool,
     vis_opt: MTL4VisibilityOptions,
 }
@@ -288,7 +304,7 @@ impl Mtl4Runtime {
                 }
                 return None;
             };
-            slots.push(slot);
+            slots.push(Box::new(slot));
         }
         tracker.flush_if_dirty();
 
@@ -329,6 +345,10 @@ impl Mtl4Runtime {
         }
         slot.alloc.reset();
         slot.uniform_cursor = 0;
+        slot.bound_mask = 0;
+        for entry in &mut slot.inline_dedup {
+            entry.len = 0;
+        }
         slot.cb.beginCommandBufferWithAllocator(&slot.alloc);
         let Some(enc) = slot.cb.computeCommandEncoder() else {
             slot.cb.endCommandBuffer();
@@ -358,7 +378,7 @@ impl Mtl4Runtime {
         }))
     }
 
-    fn return_slot(&self, slot: Mtl4Slot) {
+    fn return_slot(&self, slot: Box<Mtl4Slot>) {
         if let Ok(mut s) = self.slots.lock() {
             s.push(slot);
         }
@@ -418,10 +438,36 @@ impl Drop for Mtl4Runtime {
     }
 }
 
+#[derive(Clone, Copy)]
+struct InlineDedupEntry {
+    len: u16,
+    bytes: [u8; INLINE_DEDUP_MAX_BYTES],
+    gpu_addr: u64,
+}
+
+impl InlineDedupEntry {
+    const EMPTY: Self = Self {
+        len: 0,
+        bytes: [0; INLINE_DEDUP_MAX_BYTES],
+        gpu_addr: 0,
+    };
+}
+
+/// Fast FNV-1a mix for small (`<= 64 B`) inline kernel parameter structs.
+#[inline]
+fn hash_inline_bytes(bytes: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    ((h ^ (h >> 16)) as usize) & (INLINE_DEDUP_SLOTS - 1)
+}
+
 /// Active native Metal 4 compute batch using `MTL4ArgumentTable` + Bump Uniform Ring.
 pub(crate) struct Mtl4Batch {
     rt: Arc<Mtl4Runtime>,
-    slot: Option<Mtl4Slot>,
+    slot: Option<Box<Mtl4Slot>>,
     enc: Option<Retained<ProtocolObject<dyn MTL4ComputeCommandEncoder>>>,
     concurrent: bool,
     last_pipeline: Option<*const ProtocolObject<dyn objc2_metal::MTLComputePipelineState>>,
@@ -470,13 +516,19 @@ impl Mtl4Batch {
         }
         let slot = self
             .slot
-            .as_ref()
+            .as_mut()
             .ok_or_else(|| BackendError::Execution("Metal 4 slot already released".to_owned()))?;
+        let bit = 1_u32 << index;
+        if (slot.bound_mask & bit) != 0 && slot.bound_addrs[index] == gpu_addr {
+            return Ok(());
+        }
         // SAFETY: `index < MAX_BUFFER_BIND_COUNT` and `gpu_addr` points into a resident buffer.
         #[allow(unsafe_code)]
         unsafe {
             slot.arg_table.setAddress_atIndex(gpu_addr, index);
         }
+        slot.bound_addrs[index] = gpu_addr;
+        slot.bound_mask |= bit;
         Ok(())
     }
 
@@ -494,6 +546,56 @@ impl Mtl4Batch {
                 reason: format!("buffer index {index} >= {MAX_BUFFER_BIND_COUNT}"),
             });
         }
+        if len > 0 && len <= INLINE_DEDUP_MAX_BYTES {
+            // SAFETY: `value` is `Copy` and initialized for `len` bytes; we only read raw bytes
+            // into a stack buffer for exact equality comparison (never mutating `value`).
+            let mut tmp = [0_u8; INLINE_DEDUP_MAX_BYTES];
+            #[allow(unsafe_code)]
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::from_ref(value).cast::<u8>(),
+                    tmp.as_mut_ptr(),
+                    len,
+                );
+            }
+            let h = hash_inline_bytes(&tmp[..len]);
+            let gpu_addr = {
+                let slot = self.slot.as_mut().ok_or_else(|| {
+                    BackendError::Execution("Metal 4 slot already released".to_owned())
+                })?;
+                let entry = &slot.inline_dedup[h];
+                if usize::from(entry.len) == len && entry.bytes[..len] == tmp[..len] {
+                    entry.gpu_addr
+                } else {
+                    let aligned = (len + 15) & !15;
+                    if slot.uniform_cursor.saturating_add(aligned) > slot.uniform_cap {
+                        return Err(BackendError::Execution(format!(
+                            "Metal 4 uniform ring buffer overflow ({} + {aligned} > {})",
+                            slot.uniform_cursor, slot.uniform_cap
+                        )));
+                    }
+                    let off = slot.uniform_cursor;
+                    slot.uniform_cursor += aligned;
+                    let addr = slot.uniform_gpu + (off as u64);
+                    // SAFETY: `off + len <= uniform_cap`; `uniform_ptr` is uniquely owned by slot.
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            tmp.as_ptr(),
+                            slot.uniform_ptr.as_ptr().add(off),
+                            len,
+                        );
+                    }
+                    slot.inline_dedup[h] = InlineDedupEntry {
+                        len: len as u16,
+                        bytes: tmp,
+                        gpu_addr: addr,
+                    };
+                    addr
+                }
+            };
+            return self.set_buffer_addr(index, gpu_addr);
+        }
         let aligned = (len + 15) & !15;
         let slot = self
             .slot
@@ -507,6 +609,7 @@ impl Mtl4Batch {
         }
         let off = slot.uniform_cursor;
         slot.uniform_cursor += aligned;
+        let gpu_addr = slot.uniform_gpu + (off as u64);
         // SAFETY: `off + len <= uniform_cap`; `uniform_ptr` is uniquely owned by this slot until
         // GPU completion; `value` is a live `Copy` reference of `len` bytes.
         #[allow(unsafe_code)]
@@ -516,10 +619,8 @@ impl Mtl4Batch {
                 slot.uniform_ptr.as_ptr().add(off),
                 len,
             );
-            slot.arg_table
-                .setAddress_atIndex(slot.uniform_gpu + (off as u64), index);
         }
-        Ok(())
+        self.set_buffer_addr(index, gpu_addr)
     }
 
     pub(crate) fn dispatch_threads(
@@ -662,7 +763,7 @@ impl Drop for Mtl4Batch {
 /// Asynchronous handle for a committed Metal 4 command buffer.
 pub(crate) struct Mtl4Pending {
     rt: Arc<Mtl4Runtime>,
-    slot: Option<Mtl4Slot>,
+    slot: Option<Box<Mtl4Slot>>,
     ev_val: u64,
 }
 

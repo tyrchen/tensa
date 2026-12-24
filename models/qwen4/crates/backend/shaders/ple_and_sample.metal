@@ -301,6 +301,112 @@ kernel void gpu_argmax_bf16_native(
 }
 
 // ---------------------------------------------------------------------------
+// 4b. Multi-Block Parallel BF16 Argmax (128 TGs/token, Metal 3.2+ coherent device fence).
+//     Grid: (128, S, 1) threadgroups, Threadgroup: (256, 1, 1).
+//     Saturates full GPU bandwidth on 248K vocab; last TG reduces 128 partials and resets done[s].
+// ---------------------------------------------------------------------------
+#if __METAL_VERSION__ >= 320
+kernel void gpu_argmax_bf16_multiblock_native(
+    const device bfloat* logits [[buffer(0)]],
+    device uint* out_ids [[buffer(1)]],
+    const device uint* vocab_map [[buffer(2)]],
+    coherent(device) device float* partial_vals [[buffer(3)]],
+    coherent(device) device uint* partial_idxs [[buffer(4)]],
+    coherent(device) device atomic_uint* done_cnt [[buffer(5)]],
+    constant ArgmaxParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 num_tgs [[threadgroups_per_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]]
+) {
+    uint blk = tgid.x;
+    uint s = tgid.y;
+    uint nb = num_tgs.x;
+    if (s >= p.S || blk >= nb) return;
+
+    const device bfloat* row = logits + size_t(s) * size_t(p.V);
+    uint chunk = (p.V + nb - 1u) / nb;
+    chunk = (chunk + 3u) & ~3u;
+    uint start = blk * chunk;
+    uint end = min(start + chunk, p.V);
+
+    float best_v = -INFINITY;
+    uint best_i = p.V;
+    uint end4 = start + ((end > start ? (end - start) : 0u) & ~3u);
+    for (uint i = start + tid * 4u; i < end4; i += 256u * 4u) {
+        bfloat4 v = *reinterpret_cast<const device bfloat4*>(row + i);
+        float f0 = float(v.x), f1 = float(v.y), f2 = float(v.z), f3 = float(v.w);
+        if (f0 > best_v) { best_v = f0; best_i = i; }
+        if (f1 > best_v) { best_v = f1; best_i = i + 1u; }
+        if (f2 > best_v) { best_v = f2; best_i = i + 2u; }
+        if (f3 > best_v) { best_v = f3; best_i = i + 3u; }
+    }
+    for (uint i = end4 + tid; i < end; i += 256u) {
+        float f = float(row[i]);
+        if (f > best_v) { best_v = f; best_i = i; }
+    }
+
+    float sg_max = simd_max(best_v);
+    uint cand = (best_v == sg_max) ? best_i : p.V;
+    uint sg_win = simd_min(cand);
+
+    threadgroup float tg_vals[8];
+    threadgroup uint tg_idxs[8];
+    if (lane == 0u) {
+        tg_vals[sg_idx] = sg_max;
+        tg_idxs[sg_idx] = sg_win;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup bool is_last;
+    if (sg_idx == 0u) {
+        float v = (lane < 8u) ? tg_vals[lane] : -INFINITY;
+        uint id = (lane < 8u) ? tg_idxs[lane] : p.V;
+        float b_max = simd_max(v);
+        uint c2 = (v == b_max) ? id : p.V;
+        uint b_win = simd_min(c2);
+        if (lane == 0u) {
+            size_t po = size_t(s) * size_t(nb) + size_t(blk);
+            partial_vals[po] = b_max;
+            partial_idxs[po] = b_win;
+            atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+            uint prev = atomic_fetch_add_explicit(&done_cnt[s], 1u, memory_order_relaxed);
+            is_last = (prev + 1u == nb);
+            if (is_last) {
+                atomic_store_explicit(&done_cnt[s], 0u, memory_order_relaxed);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!is_last) return;
+
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    size_t pbase = size_t(s) * size_t(nb);
+    float lv = (tid < nb) ? partial_vals[pbase + tid] : -INFINITY;
+    uint li = (tid < nb) ? partial_idxs[pbase + tid] : p.V;
+    float sm = simd_max(lv);
+    uint sc = (lv == sm) ? li : p.V;
+    uint sw = simd_min(sc);
+    if (lane == 0u) {
+        tg_vals[sg_idx] = sm;
+        tg_idxs[sg_idx] = sw;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_idx == 0u) {
+        float v = (lane < 8u) ? tg_vals[lane] : -INFINITY;
+        uint id = (lane < 8u) ? tg_idxs[lane] : p.V;
+        float gm = simd_max(v);
+        uint c2 = (v == gm) ? id : p.V;
+        uint winner = simd_min(c2);
+        if (lane == 0u) {
+            out_ids[s] = (p.use_vocab_map != 0u && winner < p.V) ? vocab_map[winner] : winner;
+        }
+    }
+}
+#endif
+
+// ---------------------------------------------------------------------------
 // 5–6. Batched Pointer-Table PLE Kernels (Metal 3/4 `MTLBuffer.gpuAddress`)
 //      Matches Rust `#[repr(C)] PleSlotDesc` (32 bytes, 8-byte aligned).
 // ---------------------------------------------------------------------------

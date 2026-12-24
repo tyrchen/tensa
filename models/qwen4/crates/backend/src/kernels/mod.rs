@@ -335,24 +335,30 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         } else {
             None
         };
-        let (moe_router_topk_fused, moe_router_topk_tc, moe_router_done) = if tuning
-            .fuse_moe_router_topk
-        {
-            let tc = if tuning.marlin_sm80 {
-                Some(lib.kernel("moe_router_topk_tc_native")?)
+        let (moe_router_topk_fused, moe_router_topk_tc, moe_router_done) =
+            if tuning.fuse_moe_router_topk {
+                let tc = if tuning.marlin_sm80 {
+                    Some(lib.kernel("moe_router_topk_tc_native")?)
+                } else {
+                    None
+                };
+                // On Metal, `moe_router_topk_fused_native` uses Metal 3.2+ `coherent(device)`
+                // fences and is gracefully absent on older `metal3` / `metal2` fallback slices.
+                if let Ok(fused) = lib.kernel("moe_router_topk_fused_native") {
+                    (
+                        Some(fused),
+                        tc,
+                        Some(dev.alloc_zeroed_buffer(
+                            (FUSED_ATOMIC_MAX_S as usize) * 4,
+                            Placement::Device,
+                        )?),
+                    )
+                } else {
+                    (None, tc, None)
+                }
             } else {
-                None
+                (None, None, None)
             };
-            (
-                Some(lib.kernel("moe_router_topk_fused_native")?),
-                tc,
-                Some(
-                    dev.alloc_zeroed_buffer((FUSED_ATOMIC_MAX_S as usize) * 4, Placement::Device)?,
-                ),
-            )
-        } else {
-            (None, None, None)
-        };
         let marlin = MarlinKernels::load(dev, &lib, tuning)?;
         let (hc_inject_norm_f32, hc_inject_add_f32, gdn_step_fp16) = if tuning.marlin_sm80 {
             (
@@ -373,10 +379,12 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             None
         };
         let (argmax_bf16_multiblock, argmax_partial_vals, argmax_partial_idxs, argmax_done) =
-            if tuning.multiblock_argmax {
+            if tuning.multiblock_argmax
+                && let Ok(mb_k) = lib.kernel("gpu_argmax_bf16_multiblock_native")
+            {
                 let slots = (FUSED_ATOMIC_MAX_S as usize) * (ARGMAX_MULTIBLOCK_BLOCKS as usize) * 4;
                 (
-                    Some(lib.kernel("gpu_argmax_bf16_multiblock_native")?),
+                    Some(mb_k),
                     Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
                     Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
                     Some(dev.alloc_zeroed_buffer(
@@ -2767,7 +2775,16 @@ impl<B: Backend> Qwen4Kernels<B> {
             && params.s >= 5
             && params.d.is_multiple_of(64)
             && params.s.div_ceil(16) <= FUSED_ATOMIC_MAX_S;
-        let mv_ok = self.moe_router_topk_fused.is_some() && params.s <= FUSED_ATOMIC_MAX_S;
+        // On Metal, keep `S >= grouped_moe_min_s` on the Metal 4 NAX router GEMM + fused
+        // `moe_topk8_bucket_sort` path so speculative verify (`S = 4..8`) and prefill keep full
+        // NAX/bucket-sort fusion while `S = 1..3` eliminate Stage 2 completely.
+        let mv_max_s = if !self.quant.tuning().marlin_sm80 && self.moe_router_nax.is_some() {
+            let min_g = self.quant.tuning().grouped_moe_min_s;
+            if min_g > 1 { min_g - 1 } else { 1 }
+        } else {
+            FUSED_ATOMIC_MAX_S
+        };
+        let mv_ok = self.moe_router_topk_fused.is_some() && params.s <= mv_max_s;
         (tc_ok || mv_ok)
             && params.s > 0
             && params.e > 0
