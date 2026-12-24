@@ -59,19 +59,19 @@
           <div class="hero-inner">
             <div class="hero-kicker">
               <span class="kicker-dot" aria-hidden="true"></span>
-              <span data-i18n="t_kicker">Zero PyTorch · Zero Python · Symmetric Metal &amp; CUDA Backward Kernels</span>
+              <span data-i18n="t_kicker">Pure Rust · Apple Silicon (Metal) &amp; NVIDIA GPUs (CUDA)</span>
             </div>
             <h1 data-i18n="t_title">
-              Native GPU Post-Training.<br />
-              <span class="hero-accent">1.00 MiB Loss Scratch.</span>
+              Fine-tune and RL-train LLMs.<br />
+              <span class="hero-accent">No Python. No PyTorch.</span>
             </h1>
             <p class="hero-lead" data-i18n="t_lead">
-              Train <code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, and Gemma 4 Strands Decider directly in Rust on Apple Silicon and NVIDIA GPUs — covering SFT, DPO, generative GRPO/RLOO, Model Router, Context Cartridge, and a composable 7-primitive HTTP/SSE Trainer API.
+              Train <code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, and Gemma 4 Strands Decider natively on Apple Silicon and NVIDIA GPUs—SFT, DPO, generative GRPO/RLOO, Model Router, Context Cartridge, and an HTTP Training API—exporting standard HuggingFace PEFT adapters.
             </p>
             <div class="hero-actions">
-              <a class="btn-primary" href="#capabilities" data-i18n="t_cta1">Explore Training Modes</a>
+              <a class="btn-primary" href="#capabilities" data-i18n="t_cta1">Training Modes</a>
               <a class="btn-secondary" href="#verification" data-i18n="t_cta2">PyTorch Parity &amp; Benchmarks</a>
-              <a class="btn-secondary" href="api.html#train-api" data-i18n="t_cta3">7-Primitive HTTP API →</a>
+              <a class="btn-secondary" href="api.html#train-api" data-i18n="t_cta3">HTTP Training API →</a>
             </div>
           </div>
         </div>
@@ -113,9 +113,9 @@
       <section class="stage" id="capabilities">
         <div class="wrap">
           <div class="stage-head">
-            <div class="stage-kicker" data-i18n="hub_kicker">Training Capabilities</div>
-            <h2 data-i18n="hub_title">Every post-training workflow in one engine.</h2>
-            <p data-i18n="hub_desc">Select a workflow tab to inspect its architecture, throughput, and ready-to-run commands.</p>
+            <div class="stage-kicker" data-i18n="hub_kicker">Workflows</div>
+            <h2 data-i18n="hub_title">What you can train.</h2>
+            <p data-i18n="hub_desc">One binary handles supervised fine-tuning, preference optimization, on-policy RL, lightweight adapters, and remote cloud runs.</p>
           </div>
 
           <div>
@@ -125,8 +125,8 @@
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-sft" data-i18n="tt_sft">Causal LM SFT</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-rl" data-i18n="tt_rl">DPO &amp; Generative GRPO</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-recipes" data-i18n="tt_recipes">Router &amp; Cartridge</button>
-                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-api" data-i18n="tt_api">7-Primitive HTTP API</button>
-                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-ops" data-i18n="tt_ops">Planner &amp; colt Cloud</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-api" data-i18n="tt_api">HTTP Training API</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-ops" data-i18n="tt_ops">VRAM Planner &amp; Cloud</button>
               </div>
             </div>
 
@@ -175,12 +175,12 @@
                     </tr>
                     <tr>
                       <td><strong>Strands Decider Training</strong></td>
-                      <td><code>tensa train lora|head|rl</code></td>
+                      <td><code>tensa train lora</code> / <code>head</code> / <code>rl</code></td>
                       <td>Gemma 4 Strands Decider (<code>--features decide</code>)</td>
                       <td data-i18n="r_dec">Full/range-scoped Q4/Q8 QLoRA, calibrated residual heads, exact-KL RL, and zero-overhead PEFT hot-registration into <code>tensa serve</code></td>
                     </tr>
                     <tr>
-                      <td><strong>Interactive 7-Primitive API</strong></td>
+                      <td><strong>HTTP Training API</strong></td>
                       <td><code>/v1/train/sessions/*</code></td>
                       <td><code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code></td>
                       <td data-i18n="r_api">Dedicated per-session GPU worker actors, custom <code>linear</code> gradient injection, <code>seq</code> idempotency, host snapshots, and live SSE telemetry</td>
@@ -247,7 +247,7 @@ tensa train sft \
                   <ul>
                     <li data-i18n="rl_li1"><strong>No vLLM/SGLang Sidecar</strong>: <code>CausalSampler</code> shares the exact GPU-resident base + live LoRA tensors with the trainer — zero duplicate model VRAM and zero weight-sync latency.</li>
                     <li data-i18n="rl_li2"><strong>Exact Sampling Hygiene</strong>: Records per-token <code>sampling_logprob</code> and Shannon entropy directly in FP64 during rollout and monitors <code>max_sample_train_diff</code> every step.</li>
-                    <li data-i18n="rl_li3"><strong>Zero-VRAM Reference Policy</strong>: Evaluating $\pi_{\text{ref}}$ for DPO or Schulman k3 KL simply sets <code>apply_lora = false</code> on the frozen weights.</li>
+                    <li data-i18n="rl_li3"><strong>Zero-VRAM Reference Policy</strong>: Evaluating <code>π<sub>ref</sub></code> for DPO or Schulman k3 KL simply sets <code>apply_lora = false</code> on the frozen weights.</li>
                     <li data-i18n="rl_li4"><strong>Real 1.5B Verified</strong>: M5 Pro DPO converges <code>loss 0.6931 → 0.2702</code> (<code>margin +1.231</code>, <code>100%</code> reward acc in 1.21 s); T4 generative GRPO runs end-to-end in 2.64 s/step.</li>
                   </ul>
                 </div>
@@ -321,7 +321,7 @@ tensa train grpo \
               </div>
               <div class="card">
                 <p data-i18n="api_summary" style="margin-bottom:14px;">Verified end-to-end on both Apple M5 Pro and NVIDIA Tesla T4 with a pure-HTTP external RLOO agent loop (boosting target token logprob from <code>-7.3562</code> to <code>-0.5413</code> across 4 steps) plus live SSE event streaming (<code>GET /v1/train/sessions/{id}/events</code>).</p>
-                <a class="btn-primary" href="api.html#train-api" data-i18n="api_full_link">View Full 7-Primitive API Specification →</a>
+                <a class="btn-primary" href="api.html#train-api" data-i18n="api_full_link">View Full HTTP Training API Reference →</a>
               </div>
             </div>
 
@@ -401,8 +401,8 @@ tensa train runs --limit 20</code></pre>
                   <td class="num"><strong>rel_l2 = 0.000000 · cos = 1.000000</strong></td>
                 </tr>
                 <tr>
-                  <td><strong>Interactive 7-Primitive HTTP/SSE RLOO + Security Suite</strong></td>
-                  <td class="num">All 7 primitives</td>
+                  <td><strong>Session HTTP/SSE RLOO Loop &amp; Security Suite</strong></td>
+                  <td class="num">All endpoints</td>
                   <td class="num">logprob <code>-7.36 → -0.54</code> · PASS</td>
                   <td class="num">drift <code>0.000012</code> · <code>-7.36 → -0.54</code> · PASS</td>
                 </tr>
@@ -442,17 +442,17 @@ tensa train runs --limit 20</code></pre>
     <script src="assets/site.js"></script>
     <script>
       window.initTensaSite({
-        nav_overview: "平台总览",
+        nav_overview: "首页",
         nav_inference: "多模态推理",
         nav_training: "原生训练",
         nav_api: "API 与 CLI",
         nav_rel: "版本发布",
-        t_kicker: "零 PyTorch · 零 Python · Metal 与 CUDA 对称反向传播核",
-        t_title: '原生 GPU 后训练。<br /><span class="hero-accent">1.00 MiB 词表损失工作区。</span>',
-        t_lead: "在 Apple Silicon 与 NVIDIA GPU 上用纯 Rust 直接微调 <code>qwen2</code>、<code>qwen3</code>、<code>llama</code>、<code>mistral</code> 与 Gemma 4 Strands Decider——完整覆盖 SFT、DPO、生成式 GRPO/RLOO、Model Router、Context Cartridge 以及 7 原语 HTTP/SSE Trainer API。",
+        t_kicker: "纯 Rust · Apple Silicon (Metal) 与 NVIDIA GPU (CUDA)",
+        t_title: '原生 GPU 微调与强化学习。<br /><span class="hero-accent">无需 Python，无需 PyTorch。</span>',
+        t_lead: "直接在 Apple Silicon 与 NVIDIA GPU 上训练 <code>qwen2</code>、<code>qwen3</code>、<code>llama</code>、<code>mistral</code> 与 Gemma 4 Strands Decider——覆盖 SFT、DPO、生成式 GRPO/RLOO、模型路由、上下文压缩以及 HTTP 训练接口，直接导出标准 HuggingFace PEFT 适配器。",
         t_cta1: "查看训练模式",
         t_cta2: "PyTorch 对拍与实测",
-        t_cta3: "7 原语 HTTP API →",
+        t_cta3: "HTTP 训练接口 →",
         copy: "复制",
         m1_l: "151k/262k 大词表 LM-Head 固定工作区",
         m1_s: "SFT 交叉熵与线性 RL 策略梯度均永不物化 [S, V] logits",
@@ -462,15 +462,15 @@ tensa train runs --limit 20</code></pre>
         m3_s: "T4 实机验证 112/112 Qwen2/Qwen3 SFT 与 RL 梯度 · CUDA 0 字节寄存器溢出",
         m4_l: "1.5B Context Cartridge 上下文弹匣产物",
         m4_s: "穿透全 28 层冻结模型优化 16 个软前缀槽位 · Model Router 14/28 层产物 770 KiB",
-        hub_kicker: "训练能力中心",
-        hub_title: "一站式覆盖全部单机后训练工作流。",
-        hub_desc: "切换标签查看各训练模式的架构原理、实测吞吐与开箱即用命令。",
+        hub_kicker: "训练模式",
+        hub_title: "支持哪些训练任务。",
+        hub_desc: "一套命令行即可完成有监督微调、偏好对齐、在线强化学习、轻量适配器和云端调度。",
         tt_overview: "全部模式",
         tt_sft: "Causal LM SFT",
         tt_rl: "DPO 与生成式 GRPO",
         tt_recipes: "Router 与 Cartridge",
-        tt_api: "7 原语 HTTP API",
-        tt_ops: "静态规划与 colt 云端",
+        tt_api: "HTTP 训练接口",
+        tt_ops: "显存规划与云端调度",
         th_mode: "训练模式",
         th_cmd: "入口命令 / 路径",
         th_arch: "支持架构",
@@ -500,7 +500,7 @@ tensa train runs --limit 20</code></pre>
         f5: "FP32 / 8-bit AdamW + LoRA+ + 全局梯度裁剪并推 SSE",
         f6: "原子 BLAKE3 全状态保存、主机快照与 HF PEFT 导出",
         api_summary: "已在 Apple M5 Pro 与 NVIDIA Tesla T4 双平台通过纯 HTTP 外部 Agent RLOO 闭环实测（4 步将目标 token 对数概率从 <code>-7.3562</code> 提升至 <code>-0.5413</code>），并验证实时 SSE 事件流（<code>GET /v1/train/sessions/{id}/events</code>）。",
-        api_full_link: "查看完整 7 原语 HTTP/SSE API 规范 →",
+        api_full_link: "查看完整 HTTP 训练接口参考 →",
         ops_h: "分配显存之前，先精准预估硬件消耗",
         ops_li1: "<strong>字节级精确建模</strong>：1.5B Q4 场景 <code>--plan</code> 静态预估基座 <code>1.56 GiB</code>（线性层 <code>0.69 GiB</code>），与实机测量小数点后两位完全吻合，并展示相对全 logits 节省的显存。",
         ops_li2: "<strong>智能云端路由</strong>：零 GPU 开销探测本机 Apple Silicon 统一内存，<code>--target auto</code> 自动在本地、Kaggle T4×2（0 Colab CU）、Colab L4 与 A100 之间决策并通过 <code>colt</code> 编排。",

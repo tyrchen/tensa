@@ -58,16 +58,16 @@
           <div class="hero-inner">
             <div class="hero-kicker">
               <span class="kicker-dot" aria-hidden="true"></span>
-              <span data-i18n="a_kicker">Default Bind · http://127.0.0.1:8420 · Zero-Drift clap Verified</span>
+              <span data-i18n="a_kicker">Default server · http://127.0.0.1:8420 · OpenAI &amp; Anthropic compatible</span>
             </div>
-            <h1 data-i18n="a_title">Unified <span class="hero-accent">API &amp; CLI</span> Reference</h1>
+            <h1 data-i18n="a_title"><span class="hero-accent">API &amp; CLI</span> Reference</h1>
             <p class="hero-lead" data-i18n="a_lead">
-              Every Inference and Training command and HTTP/SSE/WebSocket route organized side by side. All CLI snippets on this page are validated automatically against <code>clap</code> by <code>cargo test -p tensa-cli</code>.
+              Command-line reference for inference and training, drop-in OpenAI / Anthropic / Realtime HTTP endpoints, and the session-based HTTP Training API.
             </p>
             <div class="hero-actions">
               <a class="btn-primary" href="#cli-ref" data-i18n="a_cta1">CLI Commands</a>
               <a class="btn-secondary" href="#infer-api" data-i18n="a_cta2">Inference HTTP/WS API</a>
-              <a class="btn-secondary" href="#train-api" data-i18n="a_cta3">7-Primitive Trainer API</a>
+              <a class="btn-secondary" href="#train-api" data-i18n="a_cta3">HTTP Training API</a>
             </div>
           </div>
         </div>
@@ -193,8 +193,8 @@ tensa train runs --limit 20</code></pre>
       <section class="stage stage-alt" id="train-api">
         <div class="wrap">
           <div class="stage-head">
-            <div class="stage-kicker">INTERACTIVE TRAINER API · /v1/train/sessions/*</div>
-            <h2 data-i18n="tapi_title">7-Primitive Composable Trainer HTTP/SSE API</h2>
+            <div class="stage-kicker">HTTP TRAINING API · /v1/train/sessions/*</div>
+            <h2 data-i18n="tapi_title">Session-Based HTTP Training API</h2>
             <p data-i18n="tapi_desc">Drive multi-turn tool-calling RL, online distillation, or custom loss functions from Python, Rust, or TypeScript without touching GPU kernels.</p>
           </div>
 
@@ -309,21 +309,21 @@ curl -sf -X DELETE "http://127.0.0.1:8420/v1/train/sessions/${SID}" | jq</code><
     <script src="assets/site.js"></script>
     <script>
       window.initTensaSite({
-        nav_overview: "平台总览",
+        nav_overview: "首页",
         nav_inference: "多模态推理",
         nav_training: "原生训练",
         nav_api: "API 与 CLI",
         nav_rel: "版本发布",
-        a_kicker: "默认监听 · http://127.0.0.1:8420 · 全部 CLI 命令经 clap 自动校验",
-        a_title: '统一 <span class="hero-accent">API 与 CLI</span> 速查手册',
-        a_lead: "左右对照查看推理与训练的全部 CLI 命令及 HTTP/SSE/WebSocket 端点规范。本页所有 <code>tensa</code> 命令示例均由 <code>cargo test -p tensa-cli</code> 自动校验防漂移。",
-        a_cta1: "CLI 命令对照",
+        a_kicker: "默认服务地址 · http://127.0.0.1:8420 · 兼容 OpenAI 与 Anthropic 协议",
+        a_title: '<span class="hero-accent">API 与 CLI</span> 参考手册',
+        a_lead: "推理与训练的全部命令行用法、兼容 OpenAI / Anthropic / Realtime 的推理服务端点，以及面向自定义强化学习与蒸馏的 HTTP 训练接口参考。",
+        a_cta1: "CLI 命令参考",
         a_cta2: "推理 HTTP/WS API",
-        a_cta3: "7 原语训练 API",
+        a_cta3: "HTTP 训练接口",
         copy: "复制",
-        cli_title: "推理 CLI 与训练 CLI 对照",
+        cli_title: "推理 CLI 与训练 CLI",
         cli_inf_lbl: "多模态推理与生命周期命令",
-        cli_trn_lbl: "零 PyTorch 原生训练命令",
+        cli_trn_lbl: "原生 GPU 训练命令",
         iapi_title: "开箱即用的推理与运行时端点",
         th_cat: "分类",
         th_ep: "端点路径",
@@ -333,7 +333,7 @@ curl -sf -X DELETE "http://127.0.0.1:8420/v1/train/sessions/${SID}" | jq</code><
         ia_3: "OpenAI Realtime GA 全双工实时语音 + Strands 系统-1 图文结构化路由",
         ia_4: "异步 SSE 进度推送、取消任务与零拷贝文件流产物下载",
         ia_5: "6.51 ms CoW 状态分叉、291.7 ms 1M 上下文冷重载与显存显式回收",
-        tapi_title: "7 原语可组合 Trainer HTTP/SSE API",
+        tapi_title: "会话式 HTTP 训练接口",
         tapi_desc: "外部 Python / Rust / TypeScript 编排器无需修改 GPU 内核，即可驱动多轮工具调用 RL、在线蒸馏与任意自定义损失。",
         th_payload: "核心请求参数（camelCase，强制 <code>deny_unknown_fields</code>）",
         th_resp: "响应与语义保证",

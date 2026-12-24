@@ -16,12 +16,12 @@
 
 ---
 
-## 一体双翼：推理与训练一览
+## 核心能力：推理与训练
 
-| 核心能力 | 支持范围 | 实测硬件关键指标 | 详细文档 |
+| 场景 | 支持范围 | 实测硬件关键指标 | 详细文档 |
 | :--- | :--- | :--- | :--- |
-| **多模态推理 (Inference)** | **11 个模型家族**：LLM（`Qwen4-35B-A3B`）、全双工实时语音（`Fish Realtime1-Mini`）、系统-1 图文路由决策（`Strands Decider v2`）、ASR（`Cohere Transcribe 2.0`）、48 kHz TTS（`VoxCPM2`、`IndexTTS-2.5`）、立体声音乐（`ACE-Music`）、音视频生成（`LTX-2.5`、`Wan 2.2 FP8`）、文生图（`FLUX.1-schnell`）、图像矢量化（`Unlimited-SVG`） | A100-80GB `Qwen4` HTTP/SSE 单路 **`265.9 tok/s`**（`2.10×` vLLM）、`B=32` 异构并发 **`2,431.6 tok/s`**（`1.23×` vLLM）；M5 Pro 单路 **`132.2 tok/s`**（`3.86×` `mlx-vlm`）；**1M 长上下文**恒定 **`456.2 MiB`** KV + **`291.7 ms`** 冷重载（`9,268×`） | [推理指南](docs/guides/inference.md) · [多模态推理站点 ↗](https://tyrchen.github.io/tensa/inference.html?lang=zh) |
-| **原生后训练 (Training)** | **通用稠密 Causal LM**（`qwen2` / `qwen3` / `llama` / `mistral`）：**SFT**、**零拷贝 DPO**、**单进程生成式 GRPO / RLOO / Dr. GRPO**；**高 ROI 轻量配方**：截断深度 **Model Router** 与 K 槽位软前缀 **Context Cartridge**（支持 Top-K KL 蒸馏）；**Strands Decider** LoRA/Head/RL；**7 原语交互式 HTTP/SSE Trainer API**（`/v1/train/sessions/*`）；**`--plan`** 静态显存规划与 **`colt`** 云端编排 | **`1.00 MiB`** Apple CCE（151k/262k 大词表零 `[S, V]` logits 物化）；1.5B Q4 QLoRA + 8-bit AdamW Packed SFT 在 M5 Pro 达 **`478–536 tok/s`**（**`2.96×`**）、Tesla T4 达 **`298 tok/s`**（**`2.06×`**），总显存仅 **`1.84 GiB`**；与 PyTorch 2.11 FP64 自动微分 112/112 梯度余弦 **`0.9991–0.9999`**；1.5B Context Cartridge 产物仅 **`48 KiB`** | [训练指南](docs/guides/training.md) · [原生训练站点 ↗](https://tyrchen.github.io/tensa/training.html?lang=zh) |
+| **多模态推理** | **11 个模型家族**：LLM（`Qwen4-35B-A3B`）、全双工实时语音（`Fish Realtime1-Mini`）、系统-1 图文路由决策（`Strands Decider v2`）、ASR（`Cohere Transcribe 2.0`）、48 kHz TTS（`VoxCPM2`、`IndexTTS-2.5`）、立体声音乐（`ACE-Music`）、音视频生成（`LTX-2.5`、`Wan 2.2 FP8`）、文生图（`FLUX.1-schnell`）、图像矢量化（`Unlimited-SVG`） | A100-80GB `Qwen4` HTTP/SSE 单路 **`265.9 tok/s`**（`2.10×` vLLM）、`B=32` 异构并发 **`2,431.6 tok/s`**（`1.23×` vLLM）；M5 Pro 单路 **`132.2 tok/s`**（`3.86×` `mlx-vlm`）；**1M 长上下文**恒定 **`456.2 MiB`** KV + **`291.7 ms`** 冷重载（`9,268×`） | [推理指南](docs/guides/inference.md) · [在线文档 ↗](https://tyrchen.github.io/tensa/inference.html?lang=zh) |
+| **原生后训练** | **通用稠密 Causal LM**（`qwen2` / `qwen3` / `llama` / `mistral`）：**SFT**、**零拷贝 DPO**、**单进程生成式 GRPO / RLOO / Dr. GRPO**；**轻量适配器**：截断深度 **Model Router** 与 K 槽位软前缀 **Context Cartridge**（支持 Top-K KL 蒸馏）；**Strands Decider** LoRA/Head/RL；**HTTP 训练接口**（`/v1/train/sessions/*`）；**`--plan`** 显存预估与 **`colt`** 云端调度 | **`1.00 MiB`** Apple CCE（151k/262k 大词表不展开完整 `[S, V]` logits）；1.5B Q4 QLoRA + 8-bit AdamW Packed SFT 在 M5 Pro 达 **`478–536 tok/s`**（**`2.96×`**）、Tesla T4 达 **`298 tok/s`**（**`2.06×`**），总显存仅 **`1.84 GiB`**；与 PyTorch 2.11 FP64 自动微分 112/112 梯度余弦 **`0.9991–0.9999`**；1.5B Context Cartridge 产物仅 **`48 KiB`** | [训练指南](docs/guides/training.md) · [在线文档 ↗](https://tyrchen.github.io/tensa/training.html?lang=zh) |
 
 ---
 
@@ -64,18 +64,15 @@ tensa train grpo --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo
 
 ---
 
-## 文档导航
+## 详细文档
 
-`README.md`、`README.zh-CN.md`、`docs/guides/*.md` 与 `docs/*.html` 中的所有 CLI 命令示例均由 `cargo test -p tensa-cli` 自动通过 `clap` 校验，确保文档与代码零漂移。
-
-| 主题 | 仓库专题文档（Markdown） | 多页交互站点（GitHub Pages） |
+| 主题 | Markdown 文档 | 在线文档 |
 | :--- | :--- | :--- |
-| **平台总览** | [README.md](README.md) · [README.zh-CN.md](README.zh-CN.md) | [tyrchen.github.io/tensa/?lang=zh](https://tyrchen.github.io/tensa/?lang=zh) |
 | **多模态推理（11 家族、CLI、Studio）** | [docs/guides/inference.md](docs/guides/inference.md) | [tyrchen.github.io/tensa/inference.html?lang=zh](https://tyrchen.github.io/tensa/inference.html?lang=zh) |
-| **零 PyTorch 原生训练与 7 原语 API** | [docs/guides/training.md](docs/guides/training.md) | [tyrchen.github.io/tensa/training.html?lang=zh](https://tyrchen.github.io/tensa/training.html?lang=zh) |
-| **统一 CLI 与 HTTP/SSE API 速查** | [推理 API](docs/guides/inference.md#http--sse--websocket-api-examples) · [训练 API](docs/guides/training.md#interactive-7-primitive-httpsse-trainer-api-v1trainsessions) | [tyrchen.github.io/tensa/api.html?lang=zh](https://tyrchen.github.io/tensa/api.html?lang=zh) |
-| **全平台实测基准（推理 + 训练）** | [docs/guides/benchmarks.md](docs/guides/benchmarks.md) · [benchmarks/](benchmarks/README.md) | [推理交互图表](https://tyrchen.github.io/tensa/inference.html?lang=zh) · [训练精度对拍](https://tyrchen.github.io/tensa/training.html?lang=zh#verification) |
-| **系统架构与源码构建** | [docs/guides/architecture.md](docs/guides/architecture.md) | [架构总览](https://tyrchen.github.io/tensa/?lang=zh#architecture) |
+| **原生 GPU 训练与 HTTP 训练接口** | [docs/guides/training.md](docs/guides/training.md) | [tyrchen.github.io/tensa/training.html?lang=zh](https://tyrchen.github.io/tensa/training.html?lang=zh) |
+| **CLI 与 HTTP/SSE/WebSocket 参考** | [推理 API](docs/guides/inference.md#http--sse--websocket-api-examples) · [训练 API](docs/guides/training.md#interactive-7-primitive-httpsse-trainer-api-v1trainsessions) | [tyrchen.github.io/tensa/api.html?lang=zh](https://tyrchen.github.io/tensa/api.html?lang=zh) |
+| **全平台实测基准（推理与训练）** | [docs/guides/benchmarks.md](docs/guides/benchmarks.md) · [benchmarks/](benchmarks/README.md) | [推理基准](https://tyrchen.github.io/tensa/inference.html?lang=zh) · [训练对拍](https://tyrchen.github.io/tensa/training.html?lang=zh#verification) |
+| **系统架构与源码构建** | [docs/guides/architecture.md](docs/guides/architecture.md) | [首页总览](https://tyrchen.github.io/tensa/?lang=zh) |
 
 ---
 
@@ -86,7 +83,7 @@ tensa/
 ├── crates/   # core, metal, metal-build, cuda, ops (推理+训练共享核), lm-train, runtime, server, tensa
 ├── models/   # qwen4, fish-realtime, strands-decider, cohere-asr, voxcpm, index-tts, ace-music, ltx, wan, flux-schnell, unlimited-svg
 ├── apps/     # cli (`tensa` 单二进制), studio (内置 React 19 UI), studio-native (可选 macOS 原生客户端)
-└── docs/     # 多页 GitHub Pages 站点（index.html / inference.html / training.html / api.html）与 guides/
+└── docs/     # 专题指南与在线文档站点
 ```
 
 完整架构解析与 macOS Apple Silicon / Linux CUDA 源码构建指南见 [docs/guides/architecture.md](docs/guides/architecture.md)。

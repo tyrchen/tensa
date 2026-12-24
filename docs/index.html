@@ -3,10 +3,10 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>tensa — Pure-Rust Native GPU Inference &amp; Zero-PyTorch Training Platform</title>
+    <title>tensa — Pure-Rust Native GPU Inference &amp; Training</title>
     <meta
       name="description"
-      content="One pure-Rust, zero-Python, zero-PyTorch native GPU platform for 11 multimodal inference model families and full Causal LM post-training (SFT, DPO, GRPO, Model Router, Context Cartridge, 7-primitive Trainer API) on Apple Silicon Metal 4 NAX and NVIDIA CUDA."
+      content="Run 11 multimodal model families and fine-tune or RL-train LLMs natively on Apple Silicon (Metal) and NVIDIA GPUs (CUDA) with one Rust binary. Zero Python, zero PyTorch."
     />
     <script>
       try {
@@ -59,19 +59,18 @@
           <div class="hero-inner">
             <div class="hero-kicker">
               <span class="kicker-dot" aria-hidden="true"></span>
-              <span data-i18n="hero_kicker">Pure Rust · Apple Metal 2/3/4 NAX + NVIDIA CUDA SM75–SM90+</span>
+              <span data-i18n="hero_kicker">Pure Rust · Apple Silicon (Metal) &amp; NVIDIA GPUs (CUDA)</span>
             </div>
             <h1 data-i18n="hero_title">
-              One runtime.<br />
-              Inference &amp; Training.<br />
+              Run and train models natively on your GPU.<br />
               <span class="hero-accent">Zero Python. Zero PyTorch.</span>
             </h1>
             <p class="hero-lead" data-i18n="hero_lead">
-              A single native GPU binary serving 11 multimodal inference model families and full Causal LM post-training (SFT, DPO, generative GRPO, Model Router, Context Cartridge, and a 7-primitive HTTP/SSE Trainer API) — booting at 0.00 GiB idle GPU memory.
+              One binary for local multimodal inference (LLMs, realtime voice, ASR, TTS, music, video, images, SVG) and LLM post-training (SFT, DPO, GRPO, Model Router, Context Cartridge). Starts at 0.00 GiB GPU memory and releases everything when idle.
             </p>
             <div class="hero-actions">
-              <a class="btn-primary" href="inference.html" data-i18n="cta_inf">Explore Inference (11 Models) →</a>
-              <a class="btn-secondary" href="training.html" data-i18n="cta_trn">Explore Native Training →</a>
+              <a class="btn-primary" href="inference.html" data-i18n="cta_inf">Inference (11 Models) →</a>
+              <a class="btn-secondary" href="training.html" data-i18n="cta_trn">Native Training →</a>
               <a class="btn-secondary" href="api.html" data-i18n="cta_api">API &amp; CLI Reference</a>
             </div>
             <div class="install-shell">
@@ -90,48 +89,48 @@
         </div>
       </section>
 
-      <!-- ==================== TWO PILLARS SIDE BY SIDE ==================== -->
-      <section class="stage stage-alt" id="pillars">
+      <!-- ==================== INFERENCE & TRAINING ==================== -->
+      <section class="stage stage-alt" id="capabilities">
         <div class="wrap">
           <div class="stage-head">
-            <div class="stage-kicker" data-i18n="pillars_kicker">Two Complete Workloads · One Shared GPU Substrate</div>
-            <h2 data-i18n="pillars_title">Inference and Training, clearly separated.</h2>
-            <p data-i18n="pillars_desc">
-              Both subsystems share one Rust device context, one fused Metal/CUDA operator library (<code>tensa-ops</code>), and one HTTP/SSE server — with dedicated pages and documentation for each.
+            <div class="stage-kicker" data-i18n="cap_kicker">Inference &amp; Training</div>
+            <h2 data-i18n="cap_title">One runtime for serving and fine-tuning.</h2>
+            <p data-i18n="cap_desc">
+              Serve 11 model families over OpenAI and Anthropic APIs, or fine-tune and RL-train dense LLMs on the same machine—no Python environment, no PyTorch, and no separate inference server.
             </p>
           </div>
 
           <div class="grid-2">
-            <!-- Inference Pillar -->
+            <!-- Inference -->
             <div class="card">
-              <span class="badge badge-metal" data-i18n="inf_badge">PILLAR 1 · MULTIMODAL INFERENCE</span>
-              <h3 data-i18n="inf_h3">11 Model Families, Zero-Idle Lifecycle</h3>
+              <span class="badge badge-metal" data-i18n="inf_badge">INFERENCE</span>
+              <h3 data-i18n="inf_h3">11 model families, loaded on demand</h3>
               <p data-i18n="inf_p">
-                LLM reasoning, full-duplex speech-to-speech, vision routing, 10 ms ASR, 48 kHz TTS &amp; voice cloning, stereo music, video diffusion, image generation, and semantic SVG vectorization.
+                Chat &amp; reasoning LLMs, full-duplex voice agents, text/vision routing, 10 ms speech recognition, 48 kHz TTS &amp; voice cloning, stereo music, video, images, and SVG vectorization.
               </p>
               <ul>
-                <li data-i18n="inf_li1"><strong>Qwen4-35B-A3B</strong>: <code>265.9 tok/s</code> solo &amp; <code>2,431.6 tok/s</code> B=32 Distinct on A100-80GB (<code>1.23–2.10×</code> vLLM); <code>132.2 tok/s</code> on Apple M5 Pro (<code>3.86×</code> mlx-vlm).</li>
-                <li data-i18n="inf_li2"><strong>1M Context Flat KV</strong>: <code>PagedQ4Nvme</code> holds <code>1,048,000</code> tokens in <code>456.2 MiB</code> RAM+VRAM with <code>291.7 ms</code> cold snapshot reload (<code>9,268×</code> faster than prefill).</li>
-                <li data-i18n="inf_li3"><strong>Multimodal Speedups</strong>: Cohere ASR <code>77×–130× RT</code> (<code>2.09×</code> faster-whisper), VoxCPM2 <code>4.4× RT</code>, IndexTTS-2.5 <code>3.65× RT</code>, ACE-Music <code>1.6× RT</code>, Strands Decider <code>1.32 ms/q</code>.</li>
-                <li data-i18n="inf_li4"><strong>Drop-In APIs &amp; 9-Tab Studio</strong>: OpenAI, Anthropic (Claude Code ready), Realtime WebSocket, Decide, Async Jobs, and embedded React 19 Studio UI.</li>
+                <li data-i18n="inf_li1"><strong>Qwen4-35B-A3B</strong>: <code>265.9 tok/s</code> solo and <code>2,431.6 tok/s</code> at B=32 Distinct on A100-80GB (<code>1.23–2.10×</code> vLLM); <code>132.2 tok/s</code> on Apple M5 Pro (<code>3.86×</code> mlx-vlm).</li>
+                <li data-i18n="inf_li2"><strong>1M-Token Context</strong>: <code>PagedQ4Nvme</code> holds <code>1,048,000</code> tokens in <code>456.2 MiB</code> RAM+VRAM and reloads cold NVMe snapshots in <code>291.7 ms</code> (<code>9,268×</code> faster than prefill).</li>
+                <li data-i18n="inf_li3"><strong>Speech, Audio &amp; Routing</strong>: Cohere ASR <code>77×–130× RT</code> (<code>2.09×</code> faster-whisper), VoxCPM2 <code>4.4× RT</code>, IndexTTS-2.5 <code>3.65× RT</code>, ACE-Music <code>1.6× RT</code>, Strands Decider <code>1.32 ms/q</code>.</li>
+                <li data-i18n="inf_li4"><strong>Drop-In APIs &amp; Studio UI</strong>: Works directly with OpenAI SDKs, Claude Code (Anthropic Messages API), OpenAI Realtime WebSocket, and an embedded 9-tab web Studio.</li>
               </ul>
-              <a class="btn-primary" href="inference.html" data-i18n="inf_cta">Open Inference Hub &amp; Benchmarks →</a>
+              <a class="btn-primary" href="inference.html" data-i18n="inf_cta">Inference &amp; benchmarks →</a>
             </div>
 
-            <!-- Training Pillar -->
+            <!-- Training -->
             <div class="card">
-              <span class="badge badge-accent" data-i18n="trn_badge">PILLAR 2 · ZERO-PYTORCH NATIVE TRAINING</span>
-              <h3 data-i18n="trn_h3">Full Causal LM Post-Training Without Python</h3>
+              <span class="badge badge-accent" data-i18n="trn_badge">TRAINING</span>
+              <h3 data-i18n="trn_h3">Fine-tune and RL-train LLMs without PyTorch</h3>
               <p data-i18n="trn_p">
-                Native Metal &amp; CUDA backward passes for <code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, and Gemma 4 Strands Decider — with zero PyTorch, zero vLLM sidecar, and standard HuggingFace PEFT export.
+                Native Metal and CUDA training for <code>qwen2</code>, <code>qwen3</code>, <code>llama</code>, <code>mistral</code>, and Gemma 4 Strands Decider. Exports standard HuggingFace PEFT adapters directly usable in inference.
               </p>
               <ul>
-                <li data-i18n="trn_li1"><strong>1.00 MiB Apple CCE + Packed Varlen</strong>: 151k/262k vocab loss with zero <code>[S, V]</code> logits; 1.5B Q4 QLoRA + 8-bit AdamW reaches <code>536 tok/s</code> on M5 Pro (<code>2.96×</code>) and <code>298 tok/s</code> on Tesla T4 (<code>2.06×</code>) in <code>1.84 GiB</code> VRAM.</li>
-                <li data-i18n="trn_li2"><strong>Zero-Copy DPO &amp; Generative GRPO/RLOO</strong>: Single-process KV-cached rollouts share live LoRA weights (0 weight-sync lag); frozen reference policy via <code>apply_lora=false</code> (0 extra VRAM).</li>
-                <li data-i18n="trn_li3"><strong>High-ROI Lightweight Recipes</strong>: Truncated-depth <code>Model Router</code> (14/28 layers, <code>770 KiB</code>) &amp; K-slot <code>Context Cartridge</code> (<code>48 KiB</code> for 1.5B, exact Top-K KL distillation).</li>
-                <li data-i18n="trn_li4"><strong>7-Primitive HTTP/SSE API + Planner + <code>colt</code></strong>: <code>/v1/train/sessions/*</code> for external Agent RL, <code>--plan</code> 0-GPU VRAM estimator, SQLite <code>runs</code> history, and Kaggle/Colab remote orchestration.</li>
+                <li data-i18n="trn_li1"><strong>Low-Memory SFT &amp; QLoRA</strong>: 151k/262k vocab cross-entropy runs in <code>1.00 MiB</code> scratch (no full logits buffer). Packed 1.5B Q4 QLoRA + 8-bit AdamW reaches <code>536 tok/s</code> on M5 Pro and <code>298 tok/s</code> on Tesla T4 in <code>1.84 GiB</code> VRAM.</li>
+                <li data-i18n="trn_li2"><strong>Single-Process DPO &amp; GRPO</strong>: Rollouts read live LoRA weights directly in-process (no vLLM sidecar, zero weight-sync lag), and reference scoring toggles LoRA off at zero extra VRAM.</li>
+                <li data-i18n="trn_li3"><strong>Small, Deployable Adapters</strong>: Train a truncated-depth <code>Model Router</code> (14/28 layers, <code>770 KiB</code>) or compress long prompts into a <code>Context Cartridge</code> (<code>48 KiB</code> for 1.5B).</li>
+                <li data-i18n="trn_li4"><strong>HTTP Training API &amp; Cloud Dispatch</strong>: Drive custom RL loops over <code>/v1/train/sessions/*</code>, estimate VRAM ahead of time with <code>--plan</code>, and dispatch heavy jobs to Kaggle/Colab via <code>colt</code>.</li>
               </ul>
-              <a class="btn-primary" href="training.html" data-i18n="trn_cta">Open Native Training Guide &amp; Parity →</a>
+              <a class="btn-primary" href="training.html" data-i18n="trn_cta">Training guide &amp; benchmarks →</a>
             </div>
           </div>
         </div>
@@ -141,9 +140,9 @@
       <section class="stage">
         <div class="wrap">
           <div class="stage-head">
-            <div class="stage-kicker" data-i18n="kpi_kicker">Verified on Real Hardware</div>
-            <h2 data-i18n="kpi_title">Built to the hardware roofline.</h2>
-            <p data-i18n="kpi_desc">Measured directly on Apple M5 Pro, Apple M4 Max, NVIDIA A100-SXM4-80GB, NVIDIA G4 Blackwell, and NVIDIA Tesla T4.</p>
+            <div class="stage-kicker" data-i18n="kpi_kicker">Benchmarks</div>
+            <h2 data-i18n="kpi_title">Measured on real hardware.</h2>
+            <p data-i18n="kpi_desc">Tested on Apple M5 Pro, Apple M4 Max, NVIDIA A100-SXM4-80GB, NVIDIA G4 Blackwell, and NVIDIA Tesla T4.</p>
           </div>
           <div class="grid-4">
             <div class="card">
@@ -155,20 +154,20 @@
             <div class="card">
               <span class="badge badge-metal">LONG CONTEXT · M4 MAX</span>
               <p class="kpi-num">456.2 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">MiB</span></p>
-              <p class="kpi-label" data-i18n="k2_l">Flat KV RAM+VRAM at 1,048,000 Tokens</p>
+              <p class="kpi-label" data-i18n="k2_l">Total KV Memory at 1,048,000 Tokens</p>
               <p class="kpi-sub" data-i18n="k2_s">291.7 ms cold NVMe snapshot reload (9,268× vs prefill) · 12/12 needles</p>
             </div>
             <div class="card">
               <span class="badge badge-accent">TRAINING · M5 PRO &amp; T4</span>
-              <p class="kpi-num">1.00 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">MiB</span></p>
-              <p class="kpi-label" data-i18n="k3_l">Apple CCE Scratch for 151k/262k Vocab</p>
-              <p class="kpi-sub" data-i18n="k3_s">1.5B Q4 QLoRA + 8-bit AdamW runs in 1.84 GiB · 536 tok/s M5 Pro · 298 tok/s T4</p>
+              <p class="kpi-num">1.84 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">GiB</span></p>
+              <p class="kpi-label" data-i18n="k3_l">Peak VRAM for 1.5B Q4 QLoRA + 8-bit AdamW</p>
+              <p class="kpi-sub" data-i18n="k3_s">1.00 MiB Apple CCE loss · 536 tok/s on M5 Pro (2.96×) · 298 tok/s on T4 (2.06×)</p>
             </div>
             <div class="card">
-              <span class="badge badge-purple">GRADIENT PARITY · PYTORCH 2.11</span>
+              <span class="badge badge-purple">ACCURACY · PYTORCH 2.11</span>
               <p class="kpi-num">0.9998</p>
-              <p class="kpi-label" data-i18n="k4_l">FP64 Autograd Cosine Similarity</p>
-              <p class="kpi-sub" data-i18n="k4_s">112/112 Qwen2 &amp; Qwen3 SFT/RL grads verified · 0 bytes CUDA register spill</p>
+              <p class="kpi-label" data-i18n="k4_l">Gradient Cosine vs PyTorch FP64 Autograd</p>
+              <p class="kpi-sub" data-i18n="k4_s">112/112 Qwen2 &amp; Qwen3 SFT/RL gradients checked · 0 bytes CUDA register spill</p>
             </div>
           </div>
         </div>
@@ -179,7 +178,7 @@
         <div class="wrap">
           <div class="stage-head">
             <div class="stage-kicker" data-i18n="qs_kicker">Quick Start</div>
-            <h2 data-i18n="qs_title">From install to inference and training in minutes.</h2>
+            <h2 data-i18n="qs_title">Try it in your terminal.</h2>
           </div>
 
           <div>
@@ -187,14 +186,14 @@
               <div class="tabs-bar" role="tablist">
                 <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="qs-inf" data-i18n="tab_qs_inf">Inference CLI</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="qs-trn" data-i18n="tab_qs_trn">Training CLI</button>
-                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="qs-srv" data-i18n="tab_qs_srv">Server &amp; 7-Primitive API</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="qs-srv" data-i18n="tab_qs_srv">HTTP API &amp; Claude Code</button>
               </div>
             </div>
 
             <div class="tab-panel active" id="panel-qs-inf">
-              <div class="code-card" style="max-width:960px;margin:0 auto;">
+              <div class="code-card">
                 <div class="code-head">
-                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Inference — One Binary, 11 Model Families</span></span>
+                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Inference — Chat, TTS, ASR, Structured Routing</span></span>
                   <button class="copy-btn" type="button" data-copy="code-qs-inf" data-i18n="copy">Copy</button>
                 </div>
                 <pre><code id="code-qs-inf">tensa serve --open
@@ -207,9 +206,9 @@ tensa unload --all</code></pre>
             </div>
 
             <div class="tab-panel" id="panel-qs-trn">
-              <div class="code-card" style="max-width:960px;margin:0 auto;">
+              <div class="code-card">
                 <div class="code-head">
-                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Zero-PyTorch Native Training — Plan, SFT, GRPO, Recipes &amp; Runs</span></span>
+                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Native GPU Training — Estimate VRAM, SFT, GRPO, Router, Cartridge</span></span>
                   <button class="copy-btn" type="button" data-copy="code-qs-trn" data-i18n="copy">Copy</button>
                 </div>
                 <pre><code id="code-qs-trn">tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --rank 16 --optim-8bit --plan
@@ -222,18 +221,18 @@ tensa train runs --limit 20</code></pre>
             </div>
 
             <div class="tab-panel" id="panel-qs-srv">
-              <div class="code-card" style="max-width:960px;margin:0 auto;">
+              <div class="code-card">
                 <div class="code-head">
-                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>HTTP/SSE Server — OpenAI, Anthropic &amp; /v1/train/sessions/*</span></span>
+                  <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>HTTP Server — Claude Code &amp; Interactive Training Sessions</span></span>
                   <button class="copy-btn" type="button" data-copy="code-qs-srv" data-i18n="copy">Copy</button>
                 </div>
-                <pre><code id="code-qs-srv"># Start unified inference + interactive training server (0.00 GiB idle)
+                <pre><code id="code-qs-srv"># Start local inference + training server (0.00 GiB idle)
 tensa serve --bind 127.0.0.1:8420
 
 # Point Claude Code at local tensa
 ANTHROPIC_BASE_URL=http://127.0.0.1:8420 ANTHROPIC_AUTH_TOKEN=local claude --model qwen4-35b-a3b
 
-# Create an interactive Q4 QLoRA training session over HTTP
+# Start an interactive Q4 QLoRA training session over HTTP
 curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
   -H "Content-Type: application/json" \
   -d '{"model":"deepseek-r1-1.5b","quant":"q4","rank":16,"loraPlus":4.0,"optim8bit":true}' | jq</code></pre>
@@ -243,40 +242,40 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
         </div>
       </section>
 
-      <!-- ==================== SITE MAP & ARCHITECTURE ==================== -->
+      <!-- ==================== NEXT STEPS ==================== -->
       <section class="stage" id="architecture">
         <div class="wrap">
           <div class="stage-head">
-            <div class="stage-kicker" data-i18n="map_kicker">Explore the Documentation</div>
-            <h2 data-i18n="map_title">Four focused pages, zero clutter.</h2>
+            <div class="stage-kicker" data-i18n="next_kicker">Next Steps</div>
+            <h2 data-i18n="next_title">Pick what you want to do next.</h2>
           </div>
 
           <div class="grid-3">
             <a class="card card-link" href="inference.html">
               <div>
-                <span class="badge badge-metal">PAGE 1 · INFERENCE</span>
-                <h3 data-i18n="m1_h">Multimodal Inference Hub</h3>
-                <p data-i18n="m1_p">Interactive 11-model benchmark tabs, A100 vs vLLM/Ollama/faster-whisper shootouts, Apple M5 Pro &amp; M4 Max 1M-context NVMe KV charts, and per-model CLI/API examples.</p>
+                <span class="badge badge-metal" data-i18n="n1_b">SERVE MODELS</span>
+                <h3 data-i18n="n1_h">Run LLMs, voice, music &amp; video locally</h3>
+                <p data-i18n="n1_p">Browse all 11 supported model families, compare throughput against vLLM, Ollama, mlx-vlm and faster-whisper, and copy per-model commands.</p>
               </div>
-              <strong style="color:var(--metal)" data-i18n="open_page">Open page →</strong>
+              <strong style="color:var(--metal)" data-i18n="n1_cta">Inference guide →</strong>
             </a>
 
             <a class="card card-link" href="training.html">
               <div>
-                <span class="badge badge-accent">PAGE 2 · TRAINING</span>
-                <h3 data-i18n="m2_h">Zero-PyTorch Native Training</h3>
-                <p data-i18n="m2_p">Causal LM SFT/DPO/GRPO, 1.00 MiB Apple CCE, Packed Varlen speedups, Model Router &amp; Context Cartridge recipes, 7-primitive Trainer API, static --plan, and PyTorch 2.11 parity.</p>
+                <span class="badge badge-accent" data-i18n="n2_b">FINE-TUNE &amp; RL</span>
+                <h3 data-i18n="n2_h">Train adapters on a Mac or single GPU</h3>
+                <p data-i18n="n2_p">Run Q4/Q8 QLoRA SFT, zero-copy DPO, generative GRPO/RLOO, Model Router, and Context Cartridge in under 2 GiB VRAM—with PyTorch 2.11 gradient parity.</p>
               </div>
-              <strong style="color:var(--accent)" data-i18n="open_page">Open page →</strong>
+              <strong style="color:var(--accent)" data-i18n="n2_cta">Training guide →</strong>
             </a>
 
             <a class="card card-link" href="api.html">
               <div>
-                <span class="badge badge-purple">PAGE 3 · API &amp; CLI</span>
-                <h3 data-i18n="m3_h">Unified CLI &amp; HTTP/SSE Reference</h3>
-                <p data-i18n="m3_p">Side-by-side cheat sheet of all Inference &amp; Training CLI commands, OpenAI/Anthropic/Realtime/Decide routes, and the complete /v1/train/sessions/* endpoint schema.</p>
+                <span class="badge badge-purple" data-i18n="n3_b">INTEGRATE</span>
+                <h3 data-i18n="n3_h">Connect Claude Code, SDKs &amp; agent loops</h3>
+                <p data-i18n="n3_p">Look up CLI commands, OpenAI / Anthropic / Realtime HTTP routes, and the session-based HTTP Training API for custom RL and distillation loops.</p>
               </div>
-              <strong style="color:var(--purple)" data-i18n="open_page">Open page →</strong>
+              <strong style="color:var(--purple)" data-i18n="n3_cta">CLI &amp; API reference →</strong>
             </a>
           </div>
         </div>
@@ -300,63 +299,68 @@ curl -sf -X POST http://127.0.0.1:8420/v1/train/sessions \
     <script src="assets/site.js"></script>
     <script>
       window.initTensaSite({
-        nav_overview: "平台总览",
+        nav_overview: "首页",
         nav_inference: "多模态推理",
         nav_training: "原生训练",
         nav_api: "API 与 CLI",
         nav_rel: "版本发布",
-        hero_kicker: "纯 Rust · Apple Metal 2/3/4 NAX + NVIDIA CUDA SM75–SM90+",
-        hero_title: '一个运行时。<br />推理与训练一体。<br /><span class="hero-accent">零 Python，零 PyTorch。</span>',
-        hero_lead: "单个原生 GPU 二进制，同时承载 11 个多模态推理模型家族与通用 Causal LM 零 PyTorch 后训练（SFT、DPO、生成式 GRPO、Model Router、Context Cartridge 以及 7 原语 HTTP/SSE Trainer API），空载启动 0.00 GiB。",
-        cta_inf: "探索多模态推理（11 模型）→",
-        cta_trn: "探索零 PyTorch 原生训练 →",
-        cta_api: "API 与 CLI 速查",
+        hero_kicker: "纯 Rust · Apple Silicon (Metal) 与 NVIDIA GPU (CUDA)",
+        hero_title: '在本地 GPU 上直接推理与训练。<br /><span class="hero-accent">无需 Python，无需 PyTorch。</span>',
+        hero_lead: "一个原生二进制，同时覆盖 11 类多模态推理（大语言模型、实时语音、ASR、TTS、音乐、视频、生图、SVG）与大语言模型后训练（SFT、DPO、GRPO、模型路由、上下文压缩）。启动空载 0.00 GiB，空闲自动释放显存。",
+        cta_inf: "多模态推理（11 类模型）→",
+        cta_trn: "原生 GPU 训练 →",
+        cta_api: "API 与 CLI 参考",
         copy: "复制",
         install_cap: "macOS Apple Silicon (Metal 2/3/4 NAX) · Linux x86_64 与 ARM64 (CUDA) · SHA-256 校验",
-        pillars_kicker: "两大完整支柱 · 同一套 Rust GPU 底座",
-        pillars_title: "推理与训练，分门别类，一目了然。",
-        pillars_desc: "推理与训练共享同一个 Rust 设备上下文、同一套 Metal/CUDA 融合算子库（<code>tensa-ops</code>）和同一个 HTTP/SSE 服务，并在本站点各自拥有独立专题页。",
-        inf_badge: "支柱 1 · 多模态推理 (INFERENCE)",
-        inf_h3: "11 个模型家族，0.00 GiB 空载按需生命周期",
-        inf_p: "覆盖 LLM 推理、全双工实时语音、系统-1 图文路由、10 ms ASR、48 kHz TTS 与声音克隆、立体声音乐、视频扩散、文生图及图像矢量化。",
-        inf_li1: "<strong>Qwen4-35B-A3B</strong>：A100-80GB HTTP/SSE 单路 <code>265.9 tok/s</code>、B=32 异构并发 <code>2,431.6 tok/s</code>（<code>1.23–2.10×</code> vLLM）；Apple M5 Pro 单路 <code>132.2 tok/s</code>（<code>3.86×</code> mlx-vlm）。",
-        inf_li2: "<strong>1M 长上下文恒定 KV</strong>：<code>PagedQ4Nvme</code> 在 <code>1,048,000</code> token 下恒定占用 <code>456.2 MiB</code>，NVMe 快照冷重载仅 <code>291.7 ms</code>（比预填充快 <code>9,268×</code>）。",
-        inf_li3: "<strong>多模态全面加速</strong>：Cohere ASR <code>77×–130× RT</code>（<code>2.09×</code> faster-whisper）、VoxCPM2 <code>4.4× RT</code>、IndexTTS-2.5 <code>3.65× RT</code>、ACE-Music <code>1.6× RT</code>、Strands Decider <code>1.32 ms/q</code>。",
-        inf_li4: "<strong>开箱即用 API 与 9 标签 Studio</strong>：兼容 OpenAI、Anthropic（支持 Claude Code）、Realtime WebSocket、Decide 与嵌入式 React 19 Studio UI。",
-        inf_cta: "进入多模态推理与基准页 →",
-        trn_badge: "支柱 2 · 零 PYTORCH 原生训练 (TRAINING)",
-        trn_h3: "脱离 Python 的全栈 Causal LM 原生后训练",
-        trn_p: "在 Metal 与 CUDA 上原生支持 <code>qwen2</code>、<code>qwen3</code>、<code>llama</code>、<code>mistral</code> 与 Gemma 4 Strands Decider 反向传播，无需 PyTorch 与额外推理引擎进程，直接导出标准 HuggingFace PEFT。",
-        trn_li1: "<strong>1.00 MiB Apple CCE + Packed Varlen</strong>：151k/262k 大词表零 <code>[S, V]</code> logits 物化；1.5B Q4 QLoRA + 8-bit AdamW 在 M5 Pro 达 <code>536 tok/s</code>（<code>2.96×</code>）、T4 达 <code>298 tok/s</code>（<code>2.06×</code>），显存仅 <code>1.84 GiB</code>。",
-        trn_li2: "<strong>零拷贝 DPO 与生成式 GRPO/RLOO</strong>：单进程 KV-Cache 采样直接复用实时 LoRA 权重（0 权重同步延迟），<code>apply_lora=false</code> 零显存评估参考策略。",
-        trn_li3: "<strong>高 ROI 轻量配方</strong>：截断深度 <code>Model Router</code>（14/28 层，<code>770 KiB</code>）与 K 槽位 <code>Context Cartridge</code>（1.5B 仅 <code>48 KiB</code>，支持精确 Top-K KL 蒸馏）。",
-        trn_li4: "<strong>7 原语 HTTP/SSE API + 规划器 + <code>colt</code></strong>：<code>/v1/train/sessions/*</code> 驱动外部 Agent RL、<code>--plan</code> 零显存规划、SQLite 运行历史与 Kaggle/Colab 远端编排。",
-        trn_cta: "进入原生训练专题与对拍页 →",
-        kpi_kicker: "全真机实测数据",
-        kpi_title: "直抵硬件屋顶线的性能与精度。",
-        kpi_desc: "全部数据实测自 Apple M5 Pro、Apple M4 Max、NVIDIA A100-SXM4-80GB、NVIDIA G4 Blackwell 与 NVIDIA Tesla T4。",
+        cap_kicker: "推理与训练",
+        cap_title: "一套运行时，覆盖本地推理与微调。",
+        cap_desc: "对外提供兼容 OpenAI 与 Anthropic 的本地模型服务，也可以直接在同一台机器上做微调与强化学习——不需要配置 Python 环境、不需要装 PyTorch，也不用额外部署推理进程。",
+        inf_badge: "多模态推理",
+        inf_h3: "11 类模型，按需加载、用完即放",
+        inf_p: "覆盖对话与推理模型、全双工实时语音、图文路由决策、10 ms 语音识别、48 kHz 语音合成与克隆、立体声音乐、视频、文生图和图像转 SVG。",
+        inf_li1: "<strong>Qwen4-35B-A3B</strong>：A100-80GB 单路 <code>265.9 tok/s</code>、B=32 异构并发 <code>2,431.6 tok/s</code>（<code>1.23–2.10×</code> vLLM）；Apple M5 Pro 单路 <code>132.2 tok/s</code>（<code>3.86×</code> mlx-vlm）。",
+        inf_li2: "<strong>百万 Token 长上下文</strong>：<code>PagedQ4Nvme</code> 在 <code>1,048,000</code> token 下总 KV 占用恒定 <code>456.2 MiB</code>，NVMe 快照冷重载仅 <code>291.7 ms</code>（比重新预填充快 <code>9,268×</code>）。",
+        inf_li3: "<strong>语音、音频与路由</strong>：Cohere ASR <code>77×–130× RT</code>（<code>2.09×</code> faster-whisper）、VoxCPM2 <code>4.4× RT</code>、IndexTTS-2.5 <code>3.65× RT</code>、ACE-Music <code>1.6× RT</code>、Strands Decider <code>1.32 ms/q</code>。",
+        inf_li4: "<strong>直接接入现有生态</strong>：兼容 OpenAI SDK、Claude Code（Anthropic Messages API）、OpenAI Realtime WebSocket，并内置 9 标签页 Web Studio。",
+        inf_cta: "查看推理能力与实测 →",
+        trn_badge: "原生训练",
+        trn_h3: "不装 PyTorch，直接在 GPU 上微调与强化学习",
+        trn_p: "原生支持在 Metal 与 CUDA 上训练 <code>qwen2</code>、<code>qwen3</code>、<code>llama</code>、<code>mistral</code> 与 Gemma 4 Strands Decider，直接导出标准 HuggingFace PEFT 适配器用于推理。",
+        trn_li1: "<strong>低显存 SFT 与 QLoRA</strong>：151k/262k 大词表交叉熵固定在 <code>1.00 MiB</code> 工作区内计算（不展开完整 logits）。1.5B Q4 QLoRA + 8-bit AdamW 在 M5 Pro 达 <code>536 tok/s</code>、Tesla T4 达 <code>298 tok/s</code>，总显存仅 <code>1.84 GiB</code>。",
+        trn_li2: "<strong>单进程 DPO 与 GRPO</strong>：采样直接读取训练进程内的实时 LoRA 权重（无需 vLLM 旁路，无权重同步开销），评估参考策略只需临时关闭 LoRA，不占额外显存。",
+        trn_li3: "<strong>小巧易部署的轻量适配器</strong>：可训练截断深度的 <code>Model Router</code>（14/28 层，<code>770 KiB</code>），或把长提示词压缩进 <code>Context Cartridge</code>（1.5B 仅 <code>48 KiB</code>）。",
+        trn_li4: "<strong>HTTP 训练接口与云端调度</strong>：通过 <code>/v1/train/sessions/*</code> 驱动自定义 RL 循环，用 <code>--plan</code> 提前估算显存，重任务可通过 <code>colt</code> 发往 Kaggle/Colab。",
+        trn_cta: "查看训练指南与实测 →",
+        kpi_kicker: "真机实测",
+        kpi_title: "全部数据来自真实硬件。",
+        kpi_desc: "实测硬件涵盖 Apple M5 Pro、Apple M4 Max、NVIDIA A100-SXM4-80GB、NVIDIA G4 Blackwell 与 NVIDIA Tesla T4。",
         k1_l: "Qwen4-35B HTTP/SSE 异构并发 (B=32)",
-        k1_s: "1.23× vLLM · 纯引擎 4,392 tok/s · 卸载回收至 0.00 GiB",
-        k2_l: "1,048,000 Token 恒定 KV 内存占用",
+        k1_s: "1.23× vLLM · 纯引擎 4,392 tok/s · 卸载后显存归零",
+        k2_l: "1,048,000 Token 总 KV 内存占用",
         k2_s: "NVMe 快照 291.7 ms 冷重载（9,268×）· 12/12 大海捞针全过",
-        k3_l: "151k/262k 大词表 Apple CCE 固定工作区",
-        k3_s: "1.5B Q4 QLoRA + 8-bit AdamW 仅占 1.84 GiB · M5 Pro 536 / T4 298 tok/s",
-        k4_l: "与 PyTorch 2.11 FP64 自动微分梯度余弦",
+        k3_l: "1.5B Q4 QLoRA + 8-bit AdamW 峰值显存",
+        k3_s: "1.00 MiB Apple CCE · M5 Pro 536 tok/s (2.96×) · T4 298 tok/s (2.06×)",
+        k4_l: "与 PyTorch 2.11 FP64 自动微分的梯度余弦",
         k4_s: "112/112 Qwen2 & Qwen3 SFT/RL 梯度全对拍 · CUDA 0 字节寄存器溢出",
         qs_kicker: "快速上手",
-        qs_title: "几分钟内完成安装、推理与原生训练。",
+        qs_title: "打开终端直接用。",
         tab_qs_inf: "推理 CLI",
         tab_qs_trn: "训练 CLI",
-        tab_qs_srv: "服务与 7 原语 API",
-        map_kicker: "多页文档导览",
-        map_title: "四个聚焦页面，各司其职。",
-        m1_h: "多模态推理中心 (Inference)",
-        m1_p: "11 模型交互式基准面板、A100 对比 vLLM/Ollama/faster-whisper 实测、M5 Pro 与 M4 Max 1M 上下文图表及逐模型命令示例。",
-        m2_h: "零 PyTorch 原生训练 (Training)",
-        m2_p: "Causal LM SFT/DPO/GRPO、1.00 MiB Apple CCE、Packed Varlen 加速、Model Router 与 Context Cartridge、7 原语 API、--plan 及 PyTorch 对拍。",
-        m3_h: "统一 API 与 CLI 速查 (API & CLI)",
-        m3_p: "左右对照推理与训练全部 CLI 命令、OpenAI/Anthropic/Realtime/Decide 端点，以及完整的 /v1/train/sessions/* 接口规范。",
-        open_page: "打开页面 →"
+        tab_qs_srv: "HTTP 服务与 Claude Code",
+        next_kicker: "继续了解",
+        next_title: "选一个场景直接开始。",
+        n1_b: "本地推理",
+        n1_h: "在本地跑大模型、语音、音乐和视频",
+        n1_p: "查看全部 11 类支持模型、与 vLLM / Ollama / mlx-vlm / faster-whisper 的实测对比，以及对应命令行用法。",
+        n1_cta: "进入推理指南 →",
+        n2_b: "微调与强化学习",
+        n2_h: "在 Mac 或单卡 GPU 上微调模型",
+        n2_p: "不到 2 GiB 显存即可运行 Q4/Q8 QLoRA SFT、零拷贝 DPO、生成式 GRPO/RLOO、模型路由与上下文压缩，与 PyTorch 2.11 梯度逐项对齐。",
+        n2_cta: "进入训练指南 →",
+        n3_b: "接入应用",
+        n3_h: "接入 Claude Code、SDK 和 Agent 训练循环",
+        n3_p: "查阅完整命令行参数、OpenAI / Anthropic / Realtime 推理接口，以及面向自定义 RL 与蒸馏的会话式 HTTP 训练 API。",
+        n3_cta: "查看 CLI 与 API 参考 →"
       });
     </script>
   </body>
