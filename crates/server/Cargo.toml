@@ -13,7 +13,12 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train"]
+gemma4 = [
+    "dep:gemma4-rs",
+    "dep:tensa",
+    "dep:uuid",
+]
 qwen4 = [
     "dep:anyhow",
     "dep:arc-swap",
@@ -111,6 +116,7 @@ cuda = [
     "tensa-lm-train?/cuda",
     "tensa-ops?/cuda",
     "qwen4-rs-engine?/cuda",
+    "gemma4-rs?/cuda",
     "cohere-transcribe?/cuda",
     "voxcpm-rs-core?/cuda",
     "index-tts-rs-core?/cuda",
@@ -149,6 +155,7 @@ fish-thinker = { workspace = true, optional = true }
 flume = { workspace = true, optional = true }
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
+gemma4-rs = { workspace = true, optional = true }
 governor = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 index-tts-rs-core = { workspace = true, optional = true }
@@ -200,6 +207,10 @@ workspace = true
 [[test]]
 name = "qwen4_api_integration"
 required-features = ["qwen4"]
+
+[[test]]
+name = "gemma4_chat_dispatch"
+required-features = ["gemma4"]
 
 [[test]]
 name = "on_demand_chat"

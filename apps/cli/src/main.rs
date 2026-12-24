@@ -137,6 +137,19 @@ struct ServeArgs {
     /// table (saves ~12.2 GiB VRAM & ~5 s cold load; default: off).
     #[arg(long, env = "TENSA_PLE_DISK")]
     ple_disk: bool,
+    /// Optional local Gemma 4 Dense (`E2B`/`E4B`/`12B`/`31B`) checkpoint directory (auto-detects
+    /// cached official HuggingFace Gemma 4 instruct snapshots when omitted).
+    #[arg(long, env = "GEMMA4_MODEL_DIR")]
+    gemma4_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/models` and `/v1/runtime/models` for Gemma 4.
+    #[arg(long, default_value = "gemma4")]
+    gemma4_model_id: String,
+    /// Weight quantization for Gemma 4 (`bf16`, `q8`, or `q4`; default: `bf16`).
+    #[arg(long, default_value = "bf16")]
+    gemma4_quant: String,
+    /// Disable Gemma 4 vision tower loading (text-only mode, saves vision VRAM).
+    #[arg(long)]
+    gemma4_no_vision: bool,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,
@@ -1347,6 +1360,10 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             dflash2_dir: args.dflash2_dir,
             dflash2_format: args.dflash2_format,
             ple_disk: args.ple_disk,
+            gemma4_model_dir: args.gemma4_model_dir,
+            gemma4_model_id: args.gemma4_model_id,
+            gemma4_quant: args.gemma4_quant,
+            gemma4_no_vision: args.gemma4_no_vision,
             asr_model_dir: args.asr_model_dir,
             asr_model_id: args.asr_model_id,
             asr_lora: args.asr_lora,
@@ -1375,6 +1392,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
     )
     .await;
 
+    #[cfg(feature = "train")]
     if let Some(ref lm_spec) = args.lm_model {
         let lm_dir = train::resolve_causal_lm_dir(lm_spec)?;
         let lm_quant = train::parse_lm_quant(&args.lm_quant, 64)?;
@@ -1401,6 +1419,10 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         tracing::info!(model = %lm_svc.model_id(), "registered Causal LM inference & router service");
         server_state = server_state.with_causal_lm(lm_svc);
+    }
+    #[cfg(not(feature = "train"))]
+    if args.lm_model.is_some() {
+        anyhow::bail!("`--lm-model` requires building `tensa-cli` with the `train` feature");
     }
 
     let applied = {

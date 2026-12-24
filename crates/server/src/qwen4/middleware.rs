@@ -186,29 +186,29 @@ fn extract_api_key(headers: &HeaderMap) -> Option<&str> {
         .map(str::trim)
 }
 
-/// Axum middleware enforcing constant-time Bearer / `x-api-key` verification when configured.
-pub async fn auth_middleware(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    req: Request,
-    next: Next,
-) -> std::result::Result<Response, ApiError> {
+/// Checks constant-time Bearer / `x-api-key` verification against Qwen4 server config.
+///
+/// # Errors
+///
+/// Returns `401 Unauthorized` when an API key is configured and the request header does not match.
+pub(crate) fn check_auth(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
     let authorized = {
         let cfg = state.config.load();
-        let provided = extract_api_key(req.headers());
+        let provided = extract_api_key(headers);
         cfg.verify_api_key(provided)
     };
     if !authorized {
         return Err(ApiError::unauthorized("invalid or missing API key"));
     }
-    Ok(next.run(req).await)
+    Ok(())
 }
 
-/// Axum middleware enforcing optional lock-free GCRA request rate limiting (`rate_limit_rpm`).
-pub async fn rate_limit_middleware(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    req: Request,
-    next: Next,
-) -> std::result::Result<Response, ApiError> {
+/// Checks optional lock-free GCRA request rate limiting (`rate_limit_rpm`).
+///
+/// # Errors
+///
+/// Returns `429 Too Many Requests` when the rate limiter rejects the request.
+pub(crate) fn check_rate_limit(state: &AppState) -> Result<(), ApiError> {
     let wait_secs = {
         let limiter_guard = state.rate_limiter.load();
         if let Some(ref limiter) = **limiter_guard
@@ -230,6 +230,26 @@ pub async fn rate_limit_middleware(
             wait,
         ));
     }
+    Ok(())
+}
+
+/// Axum middleware enforcing constant-time Bearer / `x-api-key` verification when configured.
+pub async fn auth_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request,
+    next: Next,
+) -> std::result::Result<Response, ApiError> {
+    check_auth(&state, req.headers())?;
+    Ok(next.run(req).await)
+}
+
+/// Axum middleware enforcing optional lock-free GCRA request rate limiting (`rate_limit_rpm`).
+pub async fn rate_limit_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: Request,
+    next: Next,
+) -> std::result::Result<Response, ApiError> {
+    check_rate_limit(&state)?;
     Ok(next.run(req).await)
 }
 

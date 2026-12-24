@@ -13,8 +13,11 @@
 pub mod asr;
 #[cfg(feature = "train")]
 pub mod causal_lm;
+pub mod chat_dispatch;
 #[cfg(feature = "decide")]
 pub mod decide;
+#[cfg(feature = "gemma4")]
+pub mod gemma4;
 #[cfg(feature = "hf_io")]
 pub mod hf_hub;
 #[cfg(feature = "image")]
@@ -140,6 +143,9 @@ pub struct TensaServerState {
     /// Optional Qwen4 chat/state/conversation capability state backed by `models`.
     #[cfg(feature = "qwen4")]
     pub chat: Option<qwen4::AppState>,
+    /// Optional Gemma 4 Dense chat/multimodal capability state backed by `models`.
+    #[cfg(feature = "gemma4")]
+    pub gemma_chat: Option<gemma4::Gemma4AppState>,
     /// Interactive 7-primitive Causal LM training session manager (`/v1/train/sessions/*`).
     #[cfg(feature = "train")]
     pub train: train::TrainSessionManager,
@@ -165,6 +171,8 @@ impl TensaServerState {
             shutdown: ShutdownSignal::new(),
             #[cfg(feature = "qwen4")]
             chat: None,
+            #[cfg(feature = "gemma4")]
+            gemma_chat: None,
             #[cfg(feature = "train")]
             train: train::TrainSessionManager::default(),
             #[cfg(feature = "train")]
@@ -194,6 +202,14 @@ impl TensaServerState {
     #[must_use]
     pub fn with_chat(mut self, chat: qwen4::AppState) -> Self {
         self.chat = Some(chat);
+        self
+    }
+
+    /// Attaches native Gemma 4 chat and multimodal capability state.
+    #[cfg(feature = "gemma4")]
+    #[must_use]
+    pub fn with_gemma_chat(mut self, gemma_chat: gemma4::Gemma4AppState) -> Self {
+        self.gemma_chat = Some(gemma_chat);
         self
     }
 
@@ -244,7 +260,7 @@ pub fn build_unified_router_with_extensions(
         .route("/history", get(routes::list_history))
         .with_state(state.clone());
 
-    #[cfg_attr(not(feature = "qwen4"), allow(unused_mut))]
+    #[cfg_attr(not(any(feature = "qwen4", feature = "gemma4")), allow(unused_mut))]
     let mut max_body_bytes = extensions
         .max_body_bytes
         .map_or(DEFAULT_MAX_BODY_BYTES, |limit| {
@@ -252,12 +268,18 @@ pub fn build_unified_router_with_extensions(
         });
 
     #[cfg(feature = "qwen4")]
-    let chat_for_metrics = state.chat.clone();
-
-    #[cfg(feature = "qwen4")]
     if let Some(ref chat_state) = state.chat {
         max_body_bytes = max_body_bytes.max(chat_state.config.load().max_body_bytes);
-        v1 = v1.merge(qwen4::build_chat_v1_router(chat_state.clone()));
+        v1 = v1.merge(qwen4::build_proprietary_v1_router(chat_state.clone()));
+    }
+
+    #[cfg(feature = "gemma4")]
+    if let Some(ref gemma_state) = state.gemma_chat {
+        max_body_bytes = max_body_bytes.max(gemma_state.max_body_bytes);
+    }
+
+    if chat_dispatch::has_any_chat_backend(&state) {
+        v1 = v1.merge(chat_dispatch::build_unified_chat_v1_router(state.clone()));
     }
 
     #[cfg(feature = "asr")]
@@ -294,14 +316,7 @@ pub fn build_unified_router_with_extensions(
     {
         v1 = v1.merge(train::build_train_v1_router(state.clone()));
         if state.causal_lm.is_some() {
-            #[cfg(feature = "qwen4")]
-            let mount_openai_chat = state.chat.is_none();
-            #[cfg(not(feature = "qwen4"))]
-            let mount_openai_chat = true;
-            v1 = v1.merge(causal_lm::build_causal_lm_v1_router(
-                state.clone(),
-                mount_openai_chat,
-            ));
+            v1 = v1.merge(causal_lm::build_causal_lm_v1_router(state.clone(), false));
         }
     }
 
@@ -309,16 +324,18 @@ pub fn build_unified_router_with_extensions(
         v1 = v1.merge(extra_v1);
     }
 
+    let mount_metrics = chat_dispatch::has_any_metrics_backend(&state);
+    let metrics_state = state.clone();
+
     let mut router = Router::new()
         .route("/health", get(routes::health))
         .with_state(state)
         .nest("/v1", v1);
 
-    #[cfg(feature = "qwen4")]
-    if let Some(chat_state) = chat_for_metrics {
+    if mount_metrics {
         let metrics_router = Router::new()
-            .route("/metrics", get(qwen4::routes::metrics))
-            .with_state(chat_state);
+            .route("/metrics", get(chat_dispatch::unified_metrics))
+            .with_state(metrics_state);
         router = router.merge(metrics_router);
     }
 

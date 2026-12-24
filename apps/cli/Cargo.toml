@@ -18,7 +18,11 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train"]
+gemma4 = [
+    "dep:gemma4-rs",
+    "tensa-server/gemma4",
+]
 qwen4 = [
     "dep:arc-swap",
     "dep:qwen4-rs-core",
@@ -71,6 +75,7 @@ cuda = [
     "tensa/cuda",
     "tensa-lm-train/cuda",
     "tensa-server/cuda",
+    "gemma4-rs?/cuda",
     "cohere-transcribe?/cuda",
     "voxcpm-rs-core?/cuda",
     "index-tts-rs-core?/cuda",
@@ -92,6 +97,7 @@ cohere-transcribe = { workspace = true, optional = true }
 dirs.workspace = true
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
+gemma4-rs = { workspace = true, optional = true }
 index-tts-rs-core = { workspace = true, optional = true }
 indicatif.workspace = true
 ltx-pipeline = { workspace = true, optional = true }
