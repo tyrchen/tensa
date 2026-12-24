@@ -201,7 +201,50 @@ impl ChatTemplate {
             ));
         }
 
-        let full_text = self.render(messages, false)?;
+        let Some(last_asst_idx) = messages.iter().rposition(|m| m.role == "assistant") else {
+            return Err(LmTrainError::InvalidInput(
+                "chat messages must include at least one `assistant` turn".to_owned(),
+            ));
+        };
+
+        let raw_full_text = self.render(messages, false)?;
+        let mut aligned_final_turn = false;
+        let full_text = if last_asst_idx + 1 == messages.len() {
+            let before_last = self.render(&messages[..last_asst_idx], true)?;
+            if !before_last.is_empty() && !raw_full_text.starts_with(&before_last) {
+                // Reasoning templates (e.g. DeepSeek-R1) inject an opening tag such as
+                // `<think>\n` when `add_generation_prompt=true` while omitting it (or stripping
+                // prior `<think>...</think>`) when `add_generation_prompt=false`. Aligning the
+                // final supervised turn to start right after `before_last` guarantees exact
+                // train/serve parity across `tensa eval`, `tensa serve`, Studio Live Chat, and
+                // external PEFT engines (vLLM / HuggingFace).
+                let lcp = common_prefix_bytes(&before_last, &raw_full_text);
+                let extra_gen_suffix = &before_last[lcp..];
+                let rendered_tail = &raw_full_text[lcp..];
+                let raw_content = messages[last_asst_idx].content.as_str();
+                let turn_suffix = if let Some(rest) = rendered_tail.strip_prefix(raw_content) {
+                    rest
+                } else if let Some((_, after_think)) = raw_content.rsplit_once("</think>")
+                    && let Some(rest) = rendered_tail.strip_prefix(after_think)
+                {
+                    rest
+                } else if !self.eos_token.is_empty() && raw_full_text.ends_with(&self.eos_token) {
+                    self.eos_token.as_str()
+                } else {
+                    ""
+                };
+                let completion_body = raw_content
+                    .strip_prefix(extra_gen_suffix)
+                    .unwrap_or(raw_content);
+                aligned_final_turn = true;
+                format!("{before_last}{completion_body}{turn_suffix}")
+            } else {
+                raw_full_text
+            }
+        } else {
+            raw_full_text
+        };
+
         let full_enc = tokenizer
             .encode(full_text.as_str(), false)
             .map_err(|e| LmTrainError::Tokenizer(e.to_string()))?;
@@ -214,24 +257,16 @@ impl ChatTemplate {
         }
 
         let mut is_assistant = vec![false; full_len];
-        let mut any_assistant = false;
 
         for (idx, msg) in messages.iter().enumerate() {
             if msg.role != "assistant" {
                 continue;
             }
-            any_assistant = true;
             // Prefix right before assistant content starts (`messages[..idx]` with generation
             // prompt enabled) vs prefix right after assistant turn ends (`messages[..=idx]`).
             let before_text = self.render(&messages[..idx], true)?;
-            let after_text = self.render(&messages[..=idx], false)?;
             let before_ids = tokenizer
                 .encode(before_text.as_str(), false)
-                .map_err(|e| LmTrainError::Tokenizer(e.to_string()))?
-                .get_ids()
-                .to_vec();
-            let after_ids = tokenizer
-                .encode(after_text.as_str(), false)
                 .map_err(|e| LmTrainError::Tokenizer(e.to_string()))?
                 .get_ids()
                 .to_vec();
@@ -239,16 +274,20 @@ impl ChatTemplate {
             // Longest common prefix between `before_ids` and `input_ids` marks the exact start
             // token of this assistant turn's completion.
             let start = common_prefix_len(&before_ids, &input_ids);
-            let end = common_prefix_len(&after_ids, &input_ids).max(start);
+            let end = if aligned_final_turn && idx == last_asst_idx {
+                full_len
+            } else {
+                let after_text = self.render(&messages[..=idx], false)?;
+                let after_ids = tokenizer
+                    .encode(after_text.as_str(), false)
+                    .map_err(|e| LmTrainError::Tokenizer(e.to_string()))?
+                    .get_ids()
+                    .to_vec();
+                common_prefix_len(&after_ids, &input_ids).max(start)
+            };
             for slot in is_assistant.iter_mut().take(end.min(full_len)).skip(start) {
                 *slot = true;
             }
-        }
-
-        if !any_assistant {
-            return Err(LmTrainError::InvalidInput(
-                "chat messages must include at least one `assistant` turn".to_owned(),
-            ));
         }
 
         if max_seq_len >= 2 && input_ids.len() > max_seq_len {
@@ -300,6 +339,18 @@ impl ChatTemplate {
 
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+fn common_prefix_bytes(a: &str, b: &str) -> usize {
+    let mut len = 0;
+    for (ca, cb) in a.chars().zip(b.chars()) {
+        if ca == cb {
+            len += ca.len_utf8();
+        } else {
+            break;
+        }
+    }
+    len
 }
 
 fn extract_special_token(val: &serde_json::Value, key: &str) -> String {
@@ -356,6 +407,8 @@ mod tests {
             "<|im_end|>",
             "[INST]",
             "[/INST]",
+            "<think>",
+            "</think>",
             "system",
             "user",
             "assistant",
@@ -459,5 +512,92 @@ mod tests {
             )
             .expect("render");
         assert_eq!(rendered, "[INST] hello [/INST]");
+    }
+
+    #[test]
+    fn test_should_align_deepseek_r1_think_generation_prompt_in_sft_mask() {
+        // Mirrors DeepSeek-R1's official Jinja template:
+        // - `add_generation_prompt=true` appends `<think> ` after the assistant header
+        // - `add_generation_prompt=false` strips prior `</think>` and omits `<think> `
+        let r1 = "\
+{{ bos_token }} {% for message in messages %}{% if message.role == 'user' %}[INST] {{ \
+                  message.content }} [/INST] {% else %}{% set c = message.content %}{% if \
+                  '</think>' in c %}{% set c = c.split('</think>')[-1] %}{% endif %}assistant {{ \
+                  c }} <|eot_id|>{% endif %}{% endfor %}{% if add_generation_prompt %}assistant \
+                  <think> {% endif %}";
+        let tmpl =
+            ChatTemplate::from_source(r1, "<|begin_of_text|>", "<|eot_id|>").expect("compile r1");
+        let tok = test_tokenizer();
+
+        // Case 1: direct non-CoT answer (e.g. JSON classification SFT)
+        let direct_msgs = vec![
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "hello world".to_owned(),
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: "answer 42".to_owned(),
+            },
+        ];
+        let gen_prompt = tmpl
+            .encode_generation_prompt(&tok, &direct_msgs[..1])
+            .expect("gen prompt");
+        let direct_ex = tmpl
+            .tokenize_messages_with_mask(&tok, &direct_msgs, 128)
+            .expect("direct mask");
+        let first_sup = direct_ex
+            .targets
+            .iter()
+            .position(|&t| t != CCE_IGNORE_INDEX)
+            .expect("has supervised");
+        // Prompt prefix during training MUST match `encode_generation_prompt` token-for-token!
+        assert_eq!(&direct_ex.input_ids[..=first_sup], gen_prompt.as_slice());
+        let direct_sup: Vec<u32> = direct_ex
+            .targets
+            .iter()
+            .copied()
+            .filter(|&t| t != CCE_IGNORE_INDEX)
+            .collect();
+        let expected_direct: Vec<u32> = tok
+            .encode("answer 42 <|eot_id|>", false)
+            .expect("enc")
+            .get_ids()
+            .to_vec();
+        assert_eq!(direct_sup, expected_direct);
+
+        // Case 2: reasoning CoT answer preserves `<think> ... </think>` tokens instead of
+        // letting DeepSeek-R1's history-stripping branch delete them.
+        let cot_msgs = vec![
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "hello world".to_owned(),
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: "<think> bye </think> answer 42".to_owned(),
+            },
+        ];
+        let cot_ex = tmpl
+            .tokenize_messages_with_mask(&tok, &cot_msgs, 128)
+            .expect("cot mask");
+        let cot_first_sup = cot_ex
+            .targets
+            .iter()
+            .position(|&t| t != CCE_IGNORE_INDEX)
+            .expect("has supervised");
+        assert_eq!(&cot_ex.input_ids[..=cot_first_sup], gen_prompt.as_slice());
+        let cot_sup: Vec<u32> = cot_ex
+            .targets
+            .iter()
+            .copied()
+            .filter(|&t| t != CCE_IGNORE_INDEX)
+            .collect();
+        let expected_cot: Vec<u32> = tok
+            .encode("bye </think> answer 42 <|eot_id|>", false)
+            .expect("enc")
+            .get_ids()
+            .to_vec();
+        assert_eq!(cot_sup, expected_cot);
     }
 }

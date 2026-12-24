@@ -2140,15 +2140,16 @@ pub fn resolve_causal_lm_dir(spec: &str) -> Result<PathBuf> {
         "qwen2.5-0.5b" => "Qwen/Qwen2.5-0.5B-Instruct",
         "qwen3-0.6b" => "Qwen/Qwen3-0.6B",
         "qwen3-1.7b" => "Qwen/Qwen3-1.7B",
-        "llama3-1b" => "meta-llama/Llama-3.2-1B-Instruct",
+        "llama3-1b" | "llama-3.2-1b" => "meta-llama/Llama-3.2-1B-Instruct",
+        "llama3-3b" | "llama-3.2-3b" => "meta-llama/Llama-3.2-3B-Instruct",
         "gemma-2-2b" => "google/gemma-2-2b-it",
         "gemma-3-1b" => "google/gemma-3-1b-it",
         "gemma-3-4b" => "google/gemma-3-4b-it",
         other if other.contains('/') => spec.trim(),
         _ => bail!(
             "model `{spec}` is neither a local checkpoint directory nor a known Causal LM preset \
-             (`deepseek-r1-1.5b`, `qwen2.5-0.5b`, `qwen3-0.6b`, `qwen3-1.7b`, `llama3-1b`, \
-             `gemma-2-2b`, `gemma-3-1b`, `gemma-3-4b`, or `owner/repo`)"
+             (`deepseek-r1-1.5b`, `qwen2.5-0.5b`, `qwen3-0.6b`, `qwen3-1.7b`, `llama-3.2-1b`, \
+             `llama-3.2-3b`, `gemma-2-2b`, `gemma-3-1b`, `gemma-3-4b`, or `owner/repo`)"
         ),
     };
     if let Some(hub) = std::env::var_os("HF_HUB_CACHE")
@@ -5552,9 +5553,14 @@ fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
     let report_path = cfg.out.join("sweep_report.json");
     std::fs::write(&report_path, serde_json::to_vec_pretty(&sweep_report)?)?;
 
+    let total_sweep_secs: f64 = sweep_report.trials.iter().map(|t| t.elapsed_secs).sum();
+    let best_trial = sweep_report.trials.first();
     run_guard.succeed(&serde_json::json!({
         "trials": sweep_report.trials.len(),
         "winner": sweep_report.winner,
+        "best_val_nll": best_trial.and_then(|t| t.best_val_nll),
+        "final_train_nll": best_trial.map(|t| t.final_train_nll),
+        "elapsed_secs": total_sweep_secs,
         "report_path": report_path,
     }));
 

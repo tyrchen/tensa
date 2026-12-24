@@ -46,16 +46,16 @@ import {
 } from "../trainApi";
 
 const SAMPLE_CSV = `question,answer
-"Classify: My invoice #4021 was double charged.","{\\"category\\":\\"billing\\",\\"priority\\":\\"high\\"}"
-"Classify: How do I reset my API token?","{\\"category\\":\\"account\\",\\"priority\\":\\"normal\\"}"
-"Classify: Package arrived damaged in transit.","{\\"category\\":\\"shipping\\",\\"priority\\":\\"high\\"}"
-"Classify: Can I upgrade from Pro to Team?","{\\"category\\":\\"billing\\",\\"priority\\":\\"normal\\"}"
-"Classify: Login returns 500 on Safari.","{\\"category\\":\\"bug\\",\\"priority\\":\\"high\\"}"
-"Classify: Where can I download my VAT receipt?","{\\"category\\":\\"billing\\",\\"priority\\":\\"low\\"}"
-"Classify: Feature request: dark mode export.","{\\"category\\":\\"feature\\",\\"priority\\":\\"low\\"}"
-"Classify: Webhook delivery timed out twice.","{\\"category\\":\\"bug\\",\\"priority\\":\\"high\\"}"
-"Classify: Need to update my credit card expiration.","{\\"category\\":\\"billing\\",\\"priority\\":\\"normal\\"}"
-"Classify: Exported CSV has broken UTF-8 headers.","{\\"category\\":\\"bug\\",\\"priority\\":\\"high\\"}"
+"Classify: My invoice #4021 was double charged.","{""category"":""billing"",""priority"":""high""}"
+"Classify: How do I reset my API token?","{""category"":""account"",""priority"":""normal""}"
+"Classify: Package arrived damaged in transit.","{""category"":""shipping"",""priority"":""high""}"
+"Classify: Can I upgrade from Pro to Team?","{""category"":""billing"",""priority"":""normal""}"
+"Classify: Login returns 500 on Safari.","{""category"":""bug"",""priority"":""high""}"
+"Classify: Where can I download my VAT receipt?","{""category"":""billing"",""priority"":""low""}"
+"Classify: Feature request: dark mode export.","{""category"":""feature"",""priority"":""low""}"
+"Classify: Webhook delivery timed out twice.","{""category"":""bug"",""priority"":""high""}"
+"Classify: Need to update my credit card expiration.","{""category"":""billing"",""priority"":""normal""}"
+"Classify: Exported CSV has broken UTF-8 headers.","{""category"":""bug"",""priority"":""high""}"
 `;
 
 const HF_EXAMPLE_DATASETS = [
@@ -277,6 +277,7 @@ export function QuickTrainWizard({
   const [rankOverride, setRankOverride] = useState("");
   const [targetsOverride, setTargetsOverride] = useState<"all" | "attn" | "mlp">("all");
   const [neftuneAlpha, setNeftuneAlpha] = useState<number>(0);
+  const [initAdapterPath, setInitAdapterPath] = useState("");
 
   // Step 3: Live jobs & telemetry
   const [jobs, setJobs] = useState<TrainJobInfo[]>([]);
@@ -458,6 +459,7 @@ export function QuickTrainWizard({
         ...(rankOverride.trim() ? { rank: Number(rankOverride) } : {}),
         ...(targetsOverride !== "all" ? { targets: targetsOverride } : {}),
         ...(neftuneAlpha > 0 ? { neftuneAlpha } : {}),
+        ...(initAdapterPath.trim() ? { initAdapter: initAdapterPath.trim() } : {}),
       };
       const created = await startTrainJob(payload);
       setActiveJobId(created.jobId);
@@ -1197,6 +1199,21 @@ export function QuickTrainWizard({
                     <option value="5">Standard (5.0 · Small Data)</option>
                     <option value="10">Strong (10.0)</option>
                   </select>
+                </label>
+                <label className="flex flex-col gap-1 text-[11px]">
+                  <span className="inline-flex items-center text-[#6B6A64]">
+                    Continue From Adapter
+                    <HelpTip
+                      title="Multi-Stage Training (--init-adapter)"
+                      body="Optional path to an existing PEFT adapter directory to warm-start from (e.g. run DPO or GRPO on top of an SFT adapter without merging base weights first)."
+                    />
+                  </span>
+                  <input
+                    value={initAdapterPath}
+                    onChange={(e) => setInitAdapterPath(e.target.value)}
+                    placeholder="./prev_peft_adapter"
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                  />
                 </label>
               </div>
             )}

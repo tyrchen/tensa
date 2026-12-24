@@ -495,6 +495,7 @@ export interface StartTrainJobPayload {
   reward?: string;
   targets?: string;
   neftuneAlpha?: number;
+  initAdapter?: string;
   compareSamples?: number;
 }
 

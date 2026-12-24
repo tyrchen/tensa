@@ -39,6 +39,11 @@ use crate::{
 /// Current `.tok.safetensors` metadata schema version.
 pub const TOK_CACHE_FORMAT_VERSION: &str = "1";
 
+/// Cache-key salt bumped whenever chat-template alignment or masking rules change so stale
+/// auto-cached `.tok.safetensors` files are transparently rebuilt while keeping explicit
+/// `TOK_CACHE_FORMAT_VERSION` files forward-compatible.
+const TOKENIZATION_LOGIC_VERSION: &str = "chat-template-align-v2";
+
 const MAX_HEADER_BYTES: usize = 16 * 1024 * 1024;
 const FULL_HASH_THRESHOLD_BYTES: u64 = 16 * 1024 * 1024;
 const SAMPLE_HASH_BYTES: usize = 256 * 1024;
@@ -810,6 +815,8 @@ pub fn load_or_build_tokenized_dataset(
     let source_blake3 = compute_source_fingerprint(source_path)?;
     let mut key_hasher = blake3::Hasher::new();
     key_hasher.update(TOK_CACHE_FORMAT_VERSION.as_bytes());
+    key_hasher.update(b"|");
+    key_hasher.update(TOKENIZATION_LOGIC_VERSION.as_bytes());
     key_hasher.update(b"|");
     key_hasher.update(source_blake3.as_bytes());
     key_hasher.update(b"|");

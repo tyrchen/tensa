@@ -21,7 +21,7 @@
 | 场景 | 支持范围 | 实测硬件关键指标 | 详细文档 |
 | :--- | :--- | :--- | :--- |
 | **多模态推理** | **11 个模型家族**：LLM（`Qwen4-35B-A3B`）、全双工实时语音（`Fish Realtime1-Mini`）、系统-1 图文路由决策（`Strands Decider v2`）、ASR（`Cohere Transcribe 2.0`）、48 kHz TTS（`VoxCPM2`、`IndexTTS-2.5`）、立体声音乐（`ACE-Music`）、音视频生成（`LTX-2.5`、`Wan 2.2 FP8`）、文生图（`FLUX.1-schnell`）、图像矢量化（`Unlimited-SVG`） | A100-80GB `Qwen4` HTTP/SSE 单路 **`265.9 tok/s`**（`2.10×` vLLM）、`B=32` 异构并发 **`2,431.6 tok/s`**（`1.23×` vLLM）；M5 Pro 单路 **`132.2 tok/s`**（`3.86×` `mlx-vlm`）；**1M 长上下文**恒定 **`456.2 MiB`** KV + **`291.7 ms`** 冷重载（`9,268×`） | [推理指南](docs/guides/inference.md) · [在线文档 ↗](https://tyrchen.github.io/tensa/inference.html?lang=zh) |
-| **原生后训练** | **通用稠密 Causal LM**（`qwen2` / `qwen3` / `llama` / `mistral`）：**SFT**、**零拷贝 DPO**、**单进程生成式 GRPO / RLOO / Dr. GRPO**；**轻量适配器**：截断深度 **Model Router** 与 K 槽位软前缀 **Context Cartridge**（支持 Top-K KL 蒸馏）；**Strands Decider** LoRA/Head/RL；**HTTP 训练接口**（`/v1/train/sessions/*`）；**`--plan`** 显存预估与 SQLite 运行历史 | **`1.00 MiB`** Apple CCE（151k/262k 大词表不展开完整 `[S, V]` logits）；1.5B Q4 QLoRA + 8-bit AdamW Packed SFT 在 M5 Pro 达 **`478–536 tok/s`**（**`2.96×`**）、Tesla T4 达 **`298 tok/s`**（**`2.06×`**），总显存仅 **`1.84 GiB`**；与 PyTorch 2.11 FP64 自动微分 112/112 梯度余弦 **`0.9991–0.9999`**；1.5B Context Cartridge 产物仅 **`48 KiB`** | [训练指南](docs/guides/training.md) · [在线文档 ↗](https://tyrchen.github.io/tensa/training.html?lang=zh) |
+| **原生后训练** | **通用稠密 Causal LM**（`qwen2` / `qwen3` / `llama` / `mistral` / `gemma` / `gemma2` / `gemma3`）：**2 参数 `train auto`**、**SFT**、**零拷贝 DPO**、**单进程生成式 GRPO / RLOO / Dr. GRPO**、**单卡零重载 `train sweep`**、**多阶段 `--init-adapter`**、**NEFTune**；**零 Python 数据链路**：原生 **Parquet**、零拷贝 `mmap` `.tok.safetensors`、**`hf:` 拉推与 `tensa push`**、`data synth` / `inspect`（截断与训练-验证泄漏检测 + 全格式清洗）/ `pack`；**离线 `tensa eval`**（多 Adapter + 去位置偏置 LLM-as-a-Judge + `--export-failures` 难例飞轮）；**Model Router**、**Context Cartridge**、**ASR LoRA**、**4 步 Fine-Tune Studio 向导**与 **HTTP 训练接口** | **`1.00 MiB`** Apple CCE（151k/262k 大词表不展开完整 `[S, V]` logits）；1.5B Q4 QLoRA + 8-bit AdamW Packed SFT 在 M5 Pro 达 **`478–536 tok/s`**（**`2.96×`**）、Tesla T4 达 **`298 tok/s`**（**`2.06×`**），总显存仅 **`1.84 GiB`**；与 PyTorch 2.11 FP64 自动微分 112/112 梯度余弦 **`0.9991–0.9999`**；1.5B Context Cartridge 产物仅 **`48 KiB`** | [训练指南](docs/guides/training.md) · [在线文档 ↗](https://tyrchen.github.io/tensa/training.html?lang=zh) |
 
 ---
 
@@ -49,18 +49,22 @@ tensa asr hello.wav --dual
 tensa decide -s "Refund requested for damaged item" --noul "Needs escalation?" --choice "Route=billing,support,shipping"
 ```
 
-### 3. 三条命令体验零 PyTorch 原生后训练
+### 3. 从想法、Parquet 或 HuggingFace 开始零 PyTorch 训练
 
 ```bash
-# 零 GPU 分配静态显存、步数与目标硬件规划
-tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --rank 16 --optim-8bit --plan
+# 训练前零 GPU 体检：统计真实长度分布、截断、重复与训练/验证泄漏，并导出清洗集
+tensa data inspect --data train.parquet --eval-data val.parquet --model qwen3-1.7b --fix-out clean.jsonl
 
-# 全序列 Q4 QLoRA + 8-bit AdamW + LoRA+ + Packed Varlen SFT（支持原子 --resume）
-tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit --epochs 3 --batch 4 --micro-batch 4
+# 两参数智能训练（自动识别 SFT/DPO/GRPO/ASR、拉取 HF Parquet、按 p95 自适应长度与早停）
+tensa train auto --data hf:tatsu-lab/alpaca --out ./alpaca-lora --push-to-hub your-org/alpaca-lora
 
-# 单进程零拷贝生成式 GRPO / RLOO（另支持 dpo / router / cartridge）
-tensa train grpo --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo --algo rloo --group-size 4 --quant q4 --optim-8bit
+# Git 可复现 YAML 配方、单卡零重载超参搜索与离线对比评测（含 LLM-as-a-Judge 与难例导出）
+tensa train init --out train.yaml
+tensa train sweep --config train.yaml
+tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./alpaca-lora --judge gpt-4o-mini --export-failures ./failures.jsonl
 ```
+
+也可以直接运行 `tensa serve --open` 打开 **Fine-Tune Studio**，按 4 步向导完成数据上传/AI 造数/一键清洗 → 训练与实时曲线监控 → 零重启热挂载多轮试聊 → 离线合并或一键推送 HuggingFace Hub。
 
 ---
 

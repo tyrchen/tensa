@@ -278,6 +278,9 @@ pub struct StartTrainJobRequest {
     pub targets: Option<String>,
     /// Optional NEFTune uniform embedding noise `alpha` (`0.0` disables; e.g. `5.0`).
     pub neftune_alpha: Option<f32>,
+    /// Optional existing PEFT LoRA adapter directory to warm-start from (multi-stage
+    /// continuation).
+    pub init_adapter: Option<String>,
     /// Number of held-out prompts to compare Before vs After (`0..=8`; defaults to `3`).
     pub compare_samples: Option<usize>,
     /// Deterministic PRNG seed.
@@ -2261,6 +2264,19 @@ async fn start_train_job(
         }
         job_cfg.neftune_alpha = na;
     }
+    if let Some(ref raw_init) = req.init_adapter
+        && !raw_init.trim().is_empty()
+    {
+        match resolve_output_dir(
+            raw_init.trim(),
+            "initAdapter",
+            state.train.config.allowed_output_root.as_deref(),
+            true,
+        ) {
+            Ok(p) => job_cfg.init_adapter = Some(p),
+            Err(e) => return e.into_response(),
+        }
+    }
 
     let spawn_res = thread::Builder::new()
         .name(format!("tensa-train-job-{job_id}"))
@@ -2882,12 +2898,13 @@ fn run_studio_dpo_job(
 ) -> Result<SftJobReport, String> {
     let pairs = load_dpo_jsonl(data_file, model.tokenizer(), eos, max_seq_len)
         .map_err(|e| format!("DPO dataset load failed: {e}"))?;
+    let parsed_targets = LoraTarget::parse_spec(&cfg.targets).map_err(|e| e.to_string())?;
     let mut trainer = CausalLoraTrainer::new(
         Arc::clone(&model),
         CausalLoraConfig {
             rank: cfg.rank,
             alpha: cfg.alpha,
-            targets: LoraTarget::all(),
+            targets: parsed_targets,
             weight_decay: cfg.weight_decay,
             lora_plus_b_lr_ratio: cfg.lora_plus,
             optimizer_8bit: cfg.optim_8bit,
@@ -2896,6 +2913,11 @@ fn run_studio_dpo_job(
         },
     )
     .map_err(|e| e.to_string())?;
+    if let Some(ref init_dir) = cfg.init_adapter {
+        trainer
+            .load_peft(init_dir)
+            .map_err(|e| format!("failed to load init_adapter: {e}"))?;
+    }
 
     let batch_size = cfg.batch_size.clamp(1, 4);
     let total_steps = pairs.len().div_ceil(batch_size) * cfg.epochs;
@@ -3061,12 +3083,13 @@ fn run_studio_grpo_job(
         .map_err(|e| format!("GRPO dataset load failed: {e}"))?;
     let verifier = RewardVerifier::from_spec(reward_spec.unwrap_or("exact"), 5000)
         .map_err(|e| format!("invalid reward spec: {e}"))?;
-    let lora_tr = CausalLoraTrainer::new(
+    let parsed_targets = LoraTarget::parse_spec(&cfg.targets).map_err(|e| e.to_string())?;
+    let mut lora_tr = CausalLoraTrainer::new(
         Arc::clone(&model),
         CausalLoraConfig {
             rank: cfg.rank,
             alpha: cfg.alpha,
-            targets: LoraTarget::all(),
+            targets: parsed_targets,
             weight_decay: cfg.weight_decay,
             lora_plus_b_lr_ratio: cfg.lora_plus,
             optimizer_8bit: cfg.optim_8bit,
@@ -3075,6 +3098,11 @@ fn run_studio_grpo_job(
         },
     )
     .map_err(|e| e.to_string())?;
+    if let Some(ref init_dir) = cfg.init_adapter {
+        lora_tr
+            .load_peft(init_dir)
+            .map_err(|e| format!("failed to load init_adapter: {e}"))?;
+    }
     let max_new_tokens = 48_usize;
     let mut grpo = GenerativeGrpoTrainer::new(
         lora_tr,
