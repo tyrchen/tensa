@@ -13,6 +13,7 @@
 //! dispatches incur zero allocations, zero locks, and zero string lookups.
 #![forbid(unsafe_code)]
 
+pub mod audio;
 pub mod autotune;
 #[cfg(feature = "cuda")]
 pub mod cuda;
@@ -20,6 +21,12 @@ pub mod cuda;
 pub mod metal;
 pub mod train;
 
+pub use audio::{
+    AudioGemmParams, AudioRopeParams, AudioSdpaParams, Conv1dDwParams, ElemParams, Im2Col1dParams,
+    Im2Col2dParams, ImplicitConv2dParams, Layout4dParams, LengthRegParams, MelCropParams,
+    NormParams, Pad1dParams, PowerSpecParams, ResScaleParams, SharedAudioOps, SpecLossParams,
+    SplitKGemmParams, StftParams, VocosHeadParams, WeightNormParams,
+};
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
 #[cfg(feature = "cuda")]
 pub use cuda::{
@@ -46,6 +53,13 @@ pub trait TrainBackend: tensa_core::Backend {
     ///
     /// Propagates shader library compilation or kernel lookup errors.
     fn load_train_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedTrainOps<Self>>;
+
+    /// Loads [`SharedAudioOps`] (Stage-D multimodal & audio training kernels) bound to this GPU.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_audio_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedAudioOps<Self>>;
 }
 
 #[cfg(target_os = "macos")]
@@ -54,6 +68,11 @@ impl TrainBackend for tensa_metal::MetalContext {
         let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedTrainOps::from_library_autotuned(self.as_ref(), lib.library())
     }
+
+    fn load_audio_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedAudioOps<Self>> {
+        let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedAudioOps::from_library(lib.library())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -61,5 +80,10 @@ impl TrainBackend for tensa_cuda::CudaContext {
     fn load_train_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedTrainOps<Self>> {
         let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
         SharedTrainOps::from_library_autotuned(self.as_ref(), lib.library())
+    }
+
+    fn load_audio_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedAudioOps<Self>> {
+        let lib = cuda::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        SharedAudioOps::from_library(lib.library())
     }
 }

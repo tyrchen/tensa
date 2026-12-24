@@ -5058,6 +5058,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-audio-train"
+version = "0.7.0"
+dependencies = [
+ "hound",
+ "rand 0.9.5",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-cli"
 version = "0.7.0"
 dependencies = [
@@ -5088,6 +5106,7 @@ dependencies = [
  "strands-decider",
  "tempfile",
  "tensa",
+ "tensa-audio-train",
  "tensa-core",
  "tensa-lm-train",
  "tensa-runtime",

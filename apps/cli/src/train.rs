@@ -86,6 +86,9 @@ pub enum TrainMode {
     /// [Speech ASR] Fine-tune Cohere Transcribe 2.0 ASR domain vocabulary (~544 KiB LoRA, 0 ms
     /// runtime overhead when fused).
     Asr(TrainAsrArgs),
+    /// [Neural TTS] Train Tier-C pure-neural edge TTS (VocosMini ConvNeXt + AcousticMini
+    /// BiTransformer + MPD/MRD GAN) natively on GPU with zero PyTorch.
+    Tts(TrainTtsArgs),
     /// [Routing] Train a fast truncated-depth Model Router (`argmax_m (p_m(x) - lambda * c_m)`).
     Router(TrainRouterArgs),
     /// [Docs Injection] Compress a documents folder into a `< 2 MiB` soft-prefix Context
@@ -1142,6 +1145,59 @@ pub struct TrainInitArgs {
     pub force: bool,
 }
 
+/// Arguments for `tensa train tts` (Tier-C pure-neural edge TTS training & native synthesis).
+#[derive(Debug, Args)]
+pub struct TrainTtsArgs {
+    /// Synthetic teacher dataset (`.tcdat`, domain 0).
+    #[arg(long)]
+    pub synth_data: Option<PathBuf>,
+    /// Real studio dataset (`.tcdat`, domain 1).
+    #[arg(long)]
+    pub studio_data: Option<PathBuf>,
+    /// Output directory for checkpoints (`tierc_*_final.safetensors`) and metrics JSON.
+    #[arg(long, short, default_value = "ckpt_tierc_tensa")]
+    pub out: PathBuf,
+    /// Stage 1 mixed-domain Vocos+GAN steps.
+    #[arg(long, default_value_t = 22_000)]
+    pub s1_steps: usize,
+    /// Stage 1 pure-studio fine-tune steps.
+    #[arg(long, default_value_t = 5_000)]
+    pub s1_ft_steps: usize,
+    /// Stage 2 AcousticMini steps.
+    #[arg(long, default_value_t = 18_000)]
+    pub s2_steps: usize,
+    /// Stage 3 end-to-end joint fine-tune steps.
+    #[arg(long, default_value_t = 5_000)]
+    pub s3_steps: usize,
+    /// Stage 1 vocoder batch size.
+    #[arg(long, default_value_t = 16)]
+    pub bs_voc: usize,
+    /// Stage 2/3 acoustic batch size.
+    #[arg(long, default_value_t = 16)]
+    pub bs_ac: usize,
+    /// Step logging interval.
+    #[arg(long, default_value_t = 250)]
+    pub log: usize,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Optional checkpoint to resume `VocosMini`.
+    #[arg(long)]
+    pub resume_vocos: Option<PathBuf>,
+    /// Optional checkpoint to resume `AcousticMini`.
+    #[arg(long)]
+    pub resume_acoustic: Option<PathBuf>,
+    /// Optional comma-separated phoneme IDs to synthesize directly from `--out` checkpoint dir.
+    #[arg(long)]
+    pub infer_ids: Option<String>,
+    /// Domain ID for synthesis (`0 = synth`, `1 = studio`).
+    #[arg(long, default_value_t = 1)]
+    pub infer_domain: u32,
+    /// Output WAV path when `--infer-ids` is set.
+    #[arg(long)]
+    pub infer_out: Option<PathBuf>,
+}
+
 /// Arguments for `tensa train runs` (SQLite run history viewer).
 #[derive(Debug, Args)]
 pub struct TrainRunsArgs {
@@ -1167,6 +1223,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Cartridge(a) => run_train_cartridge(a),
         TrainMode::Merge(a) => run_train_merge(a),
         TrainMode::Asr(a) => run_train_asr(a),
+        TrainMode::Tts(a) => run_train_tts(a),
         TrainMode::Runs(a) => run_train_runs(a),
         #[cfg(feature = "decide")]
         TrainMode::Decider(d) => match d.mode {
@@ -4192,6 +4249,76 @@ fn run_train_asr(args: TrainAsrArgs) -> Result<()> {
 #[cfg(not(feature = "asr"))]
 fn run_train_asr(_args: TrainAsrArgs) -> Result<()> {
     bail!("`tensa train asr` requires the `asr` Cargo feature")
+}
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
+    if let Some(raw_ids) = args.infer_ids {
+        let ids: Vec<u32> = raw_ids
+            .split(',')
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| s.trim().parse::<u32>())
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .context("invalid --infer-ids (expected comma-separated u32 phoneme IDs)")?;
+        let out_wav = args
+            .infer_out
+            .unwrap_or_else(|| args.out.join("sample_tensa.wav"));
+        let (n_samples, dt) = tensa_audio_train::synthesize_tierc_wav_default(
+            &args.out,
+            &ids,
+            args.infer_domain,
+            &out_wav,
+        )
+        .context("Tier-C native GPU synthesis failed")?;
+        let dur_s = n_samples as f64 / tensa_audio_train::SR as f64;
+        println!(
+            "Synthesized {dur_s:.2}s ({n_samples} samples @ 24kHz) in {:.1}ms ({:.1}x RT) -> {}",
+            dt * 1e3,
+            dur_s / dt.max(1e-6),
+            out_wav.display()
+        );
+        return Ok(());
+    }
+
+    let synth_data = args
+        .synth_data
+        .context("--synth-data <path.tcdat> is required for training")?;
+    let studio_data = args
+        .studio_data
+        .context("--studio-data <path.tcdat> is required for training")?;
+    let cfg = tensa_audio_train::TierCTrainConfig {
+        synth_data,
+        studio_data,
+        out_dir: args.out.clone(),
+        s1_steps: args.s1_steps,
+        s1_ft_steps: args.s1_ft_steps,
+        s2_steps: args.s2_steps,
+        s3_steps: args.s3_steps,
+        bs_voc: args.bs_voc,
+        bs_ac: args.bs_ac,
+        log_every: args.log,
+        seed: args.seed,
+        resume_vocos: args.resume_vocos,
+        resume_acoustic: args.resume_acoustic,
+        ..tensa_audio_train::TierCTrainConfig::default()
+    };
+    let report = tensa_audio_train::run_tierc_training_default(&cfg, &mut |line| {
+        eprintln!("{line}");
+    })
+    .context("Tier-C native GPU training failed")?;
+    println!(
+        "Tier-C training complete ({:.2}M ac + {:.2}M voc + {:.2}M disc). Report -> {}",
+        report.acoustic_params as f64 / 1e6,
+        report.vocos_params as f64 / 1e6,
+        report.disc_params as f64 / 1e6,
+        args.out.join("tensa_tierc_report.json").display()
+    );
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", feature = "cuda")))]
+fn run_train_tts(_args: TrainTtsArgs) -> Result<()> {
+    bail!("`tensa train tts` requires Apple Metal (macOS) or `--features cuda`")
 }
 
 #[allow(clippy::cast_precision_loss)]
