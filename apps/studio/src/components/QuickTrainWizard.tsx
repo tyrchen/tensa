@@ -22,21 +22,24 @@ import {
 } from "lucide-react";
 import {
   cancelOrDeleteTrainJob,
+  chatWithMountedAdapter,
   cleanTrainDataset,
   compareTrainJob,
   fetchTrainJobs,
   fetchTrainPresets,
   mergeTrainAdapter,
-  mountLmAdapter,
+  mountTrainJobAdapter,
   previewTrainDataset,
   pushTrainArtifact,
   startTrainJob,
   subscribeTrainJobEvents,
   synthTrainDataset,
+  unmountLiveAdapter,
   type BeforeAfterSample,
   type CompareJobResponse,
   type DatasetPreviewResponse,
   type MergeAdapterResponse,
+  type MountedChatTurn,
   type PushHubReport,
   type TrainJobInfo,
   type TrainPresetInfo,
@@ -290,7 +293,14 @@ export function QuickTrainWizard({
   const [liveCompare, setLiveCompare] = useState<CompareJobResponse | null>(null);
   const [mounting, setMounting] = useState(false);
   const [mountedLive, setMountedLive] = useState(false);
+  const [mountedName, setMountedName] = useState<string | null>(null);
   const [adapterName, setAdapterName] = useState("quick-ft");
+  const [chatHistory, setChatHistory] = useState<
+    (MountedChatTurn & { latencyMs?: number; usingAdapter?: boolean })[]
+  >([]);
+  const [chatInput, setChatInput] = useState("");
+  const [chatUseAdapter, setChatUseAdapter] = useState(true);
+  const [chatBusy, setChatBusy] = useState(false);
   const [mergeOutDir, setMergeOutDir] = useState("./merged_standalone");
   const [merging, setMerging] = useState(false);
   const [mergeReport, setMergeReport] = useState<MergeAdapterResponse | null>(null);
@@ -528,20 +538,64 @@ export function QuickTrainWizard({
     }
   };
 
-  const handleMount = async (dir: string) => {
+  const handleMount = async (jobId: string) => {
     onError(null);
     onNotice(null);
     setMounting(true);
     try {
-      await mountLmAdapter(adapterName.trim() || "quick-ft", dir);
+      const res = await mountTrainJobAdapter(jobId, adapterName.trim() || "quick-ft");
       setMountedLive(true);
-      onNotice(
-        `Mounted adapter "${adapterName.trim() || "quick-ft"}" into live /v1/lm/chat/completions`,
-      );
+      setMountedName(res.name);
+      setChatHistory([]);
+      onNotice(`Mounted "${res.name}" live on GPU — chat directly below (zero server restart)!`);
     } catch (e) {
       onError(e instanceof Error ? e.message : String(e));
     } finally {
       setMounting(false);
+    }
+  };
+
+  const handleUnmount = async () => {
+    onError(null);
+    try {
+      await unmountLiveAdapter();
+      setMountedLive(false);
+      setMountedName(null);
+      setChatHistory([]);
+      onNotice("Unmounted live adapter and released GPU memory.");
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleSendChat = async () => {
+    const text = chatInput.trim();
+    if (!text || chatBusy) return;
+    onError(null);
+    const nextHistory = [...chatHistory, { role: "user" as const, content: text }];
+    setChatHistory(nextHistory);
+    setChatInput("");
+    setChatBusy(true);
+    try {
+      const res = await chatWithMountedAdapter({
+        messages: nextHistory.map((m) => ({ role: m.role, content: m.content })),
+        useAdapter: chatUseAdapter,
+        maxNewTokens: 160,
+        temperature: 0.2,
+      });
+      setChatHistory((prev) => [
+        ...prev,
+        {
+          role: "assistant",
+          content: res.reply,
+          latencyMs: res.latencyMs,
+          usingAdapter: res.usingAdapter,
+        },
+      ]);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setChatBusy(false);
     }
   };
 
@@ -1368,19 +1422,28 @@ export function QuickTrainWizard({
                 <button
                   type="button"
                   disabled={mounting}
-                  onClick={() => void handleMount(activeJob.outDir)}
+                  onClick={() => void handleMount(activeJob.jobId)}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
                   <Rocket className="h-3.5 w-3.5" />
-                  {mounting ? "Mounting..." : "Mount Live"}
+                  {mounting ? "Mounting..." : mountedLive ? "Remount Live" : "Mount Live"}
                 </button>
+                {mountedLive && (
+                  <button
+                    type="button"
+                    onClick={() => void handleUnmount()}
+                    className="rounded-lg border border-black/10 px-2.5 py-1.5 text-xs text-[#6B6A64] hover:text-red-600 dark:border-white/12"
+                  >
+                    Unmount
+                  </button>
+                )}
                 {mountedLive && onOpenChat && (
                   <button
                     type="button"
                     onClick={onOpenChat}
                     className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
                   >
-                    Open in Chat
+                    Main Chat
                     <ArrowRight className="h-3 w-3" />
                   </button>
                 )}
@@ -1483,6 +1546,113 @@ export function QuickTrainWizard({
               )}
             </div>
           </div>
+
+          {/* Live Multi-Turn Chat Playground with Mounted LoRA Adapter */}
+          {mountedLive && (
+            <div className="space-y-2.5 rounded-xl border border-emerald-500/30 bg-emerald-500/[0.04] p-3 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  <MessageSquare className="h-4 w-4 text-emerald-600" />
+                  <span>
+                    Live Multi-Turn Chat ·{" "}
+                    <span className="font-mono text-emerald-700 dark:text-emerald-300">
+                      {mountedName ?? adapterName}
+                    </span>
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <div className="inline-flex rounded-lg border border-black/10 bg-white p-0.5 text-[11px] dark:border-white/12 dark:bg-[#1A1917]">
+                    <button
+                      type="button"
+                      onClick={() => setChatUseAdapter(true)}
+                      className={`rounded-md px-2 py-0.5 font-medium ${
+                        chatUseAdapter
+                          ? "bg-emerald-600 text-white"
+                          : "text-[#6B6A64] dark:text-[#9E9C94]"
+                      }`}
+                    >
+                      Fine-Tuned Adapter
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setChatUseAdapter(false)}
+                      className={`rounded-md px-2 py-0.5 font-medium ${
+                        !chatUseAdapter
+                          ? "bg-[#141413] text-white dark:bg-[#F4F3EE] dark:text-[#141413]"
+                          : "text-[#6B6A64] dark:text-[#9E9C94]"
+                      }`}
+                    >
+                      Base Model
+                    </button>
+                  </div>
+                  {chatHistory.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setChatHistory([])}
+                      className="text-[11px] text-[#7D7B74] hover:text-[#141413]"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {chatHistory.length > 0 && (
+                <div className="max-h-60 space-y-2 overflow-y-auto rounded-lg border border-black/8 bg-white p-2.5 dark:border-white/10 dark:bg-[#1A1917]">
+                  {chatHistory.map((m, idx) => (
+                    <div
+                      key={`chat-${idx}`}
+                      className={`rounded-lg px-2.5 py-1.5 ${
+                        m.role === "user"
+                          ? "bg-[#FAF9F5] text-[#141413] dark:bg-[#141413] dark:text-[#F4F3EE]"
+                          : "border border-emerald-500/20 bg-emerald-500/5 text-[#141413] dark:text-[#F4F3EE]"
+                      }`}
+                    >
+                      <div className="mb-0.5 flex items-center justify-between text-[10px] font-semibold uppercase tracking-wider text-[#7D7B74]">
+                        <span>
+                          {m.role === "user"
+                            ? "You"
+                            : m.usingAdapter
+                              ? `Fine-Tuned (${mountedName ?? adapterName})`
+                              : "Base Model"}
+                        </span>
+                        {m.latencyMs !== undefined && (
+                          <span className="font-mono font-normal">{m.latencyMs} ms</span>
+                        )}
+                      </div>
+                      <pre className="whitespace-pre-wrap break-words font-mono text-xs">
+                        {m.content || "(empty)"}
+                      </pre>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex gap-2">
+                <input
+                  value={chatInput}
+                  onChange={(e) => setChatInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSendChat();
+                    }
+                  }}
+                  placeholder="Chat multi-turn with your mounted model (Enter to send)..."
+                  className="flex-1 rounded-xl border border-black/10 bg-white px-3 py-1.5 text-xs text-[#141413] outline-none focus:border-emerald-600 dark:border-white/12 dark:bg-[#1A1917] dark:text-[#F4F3EE]"
+                />
+                <button
+                  type="button"
+                  disabled={chatBusy || !chatInput.trim()}
+                  onClick={() => void handleSendChat()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                >
+                  {chatBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  {chatBusy ? "Replying..." : "Send"}
+                </button>
+              </div>
+            </div>
+          )}
 
           {/* Reproduce in CLI / Git (`train.yaml`) */}
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-black/8 bg-[#FAF9F5] px-3 py-2 text-xs dark:border-white/10 dark:bg-[#141413]">

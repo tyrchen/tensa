@@ -53,8 +53,8 @@ use tensa_lm_train::{
     SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
     clean_sft_dataset_to_jsonl, compute_tokenizer_fingerprint, count_jsonl_examples,
     default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind, dpo_step_batch,
-    load_dpo_jsonl, load_grpo_jsonl, load_or_build_tokenized_dataset, merge_peft_to_safetensors,
-    preview_dataset_samples, run_sft_job_dataset, write_model_card,
+    estimate_auto_max_seq_len, load_dpo_jsonl, load_grpo_jsonl, load_or_build_tokenized_dataset,
+    merge_peft_to_safetensors, preview_dataset_samples, run_sft_job_dataset, write_model_card,
 };
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
@@ -111,12 +111,25 @@ impl Default for TrainManagerConfig {
     }
 }
 
+/// Live hot-mounted adapter runtime owned by [`TrainSessionManager`] so Studio Step 4 can mount
+/// and chat multi-turn with any freshly trained adapter even when `tensa serve --open` was started
+/// without `--lm-model`.
+#[derive(Debug, Clone)]
+struct MountedAdapterSlot {
+    name: String,
+    model_dir: String,
+    adapter_dir: String,
+    quant: String,
+    service: crate::causal_lm::CausalLmService,
+}
+
 /// Concurrent manager owning active per-session GPU training actors and end-to-end training jobs.
 #[derive(Debug, Clone)]
 pub struct TrainSessionManager {
     config: Arc<TrainManagerConfig>,
     sessions: Arc<DashMap<String, SessionHandle>>,
     jobs: Arc<DashMap<String, JobHandle>>,
+    mounted: Arc<RwLock<Option<MountedAdapterSlot>>>,
     /// Atomic capacity semaphore acquired *before* loading weights onto GPU, preventing concurrent
     /// `POST /v1/train/sessions` or `POST /v1/train/jobs` races from oversubscribing GPU VRAM.
     session_slots: Arc<Semaphore>,
@@ -137,6 +150,7 @@ impl TrainSessionManager {
             config: Arc::new(config),
             sessions: Arc::new(DashMap::new()),
             jobs: Arc::new(DashMap::new()),
+            mounted: Arc::new(RwLock::new(None)),
             session_slots: Arc::new(Semaphore::new(cap)),
         }
     }
@@ -149,6 +163,9 @@ impl TrainSessionManager {
 
     /// Closes all active training sessions and cancels any running jobs cleanly.
     pub async fn shutdown_all(&self) {
+        if let Ok(mut g) = self.mounted.write() {
+            *g = None;
+        }
         for entry in self.jobs.iter() {
             entry.value().cancel.store(true, Ordering::Release);
         }
@@ -1950,6 +1967,12 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
         )
         .route("/train/jobs/{id}/events", get(train_job_events))
         .route("/train/jobs/{id}/compare", post(compare_train_job))
+        .route("/train/jobs/{id}/mount", post(mount_train_job_adapter))
+        .route(
+            "/train/mounted",
+            get(get_mounted_adapter).delete(unmount_live_adapter),
+        )
+        .route("/train/mounted/chat", post(chat_with_mounted_adapter))
         .route("/train/sessions", post(create_session).get(list_sessions))
         .route(
             "/train/sessions/{id}",
@@ -2146,6 +2169,20 @@ async fn start_train_job(
             .into_response();
         }
         plan.max_seq_len = msl;
+    } else if let Some(ref p) = resolved_data_path
+        && let Some((auto_msl, p95)) = estimate_auto_max_seq_len(p, &model_dir, 0)
+    {
+        plan.max_seq_len = auto_msl;
+        plan.rationale = format!(
+            "{} · auto max_seq_len={auto_msl} (p95={p95} tok)",
+            plan.rationale
+        );
+    }
+
+    // Release any previously hot-mounted inference engine before starting GPU training so VRAM is
+    // never oversubscribed on single-GPU machines.
+    if let Ok(mut g) = state.train.mounted.write() {
+        *g = None;
     }
 
     let quant_str = match plan.quant {
@@ -4452,13 +4489,22 @@ async fn compare_train_job(
             .register_adapter("tuned", &adapter_dir)
             .map_err(|e| format!("failed attaching trained adapter: {e}"))?;
 
-        let msgs = vec![ChatMessage {
-            role: "user".to_owned(),
-            content: prompt_text.clone(),
-        }];
-        let prompt_ids = engine
-            .encode_chat_prompt(&msgs)
-            .map_err(|e| format!("prompt encoding failed: {e}"))?;
+        let prompt_ids = if model.chat_template().is_fallback() {
+            model
+                .tokenizer()
+                .encode(prompt_text.as_str(), true)
+                .map_err(|e| format!("prompt encoding failed: {e}"))?
+                .get_ids()
+                .to_vec()
+        } else {
+            let msgs = vec![ChatMessage {
+                role: "user".to_owned(),
+                content: prompt_text.clone(),
+            }];
+            engine
+                .encode_chat_prompt(&msgs)
+                .map_err(|e| format!("prompt encoding failed: {e}"))?
+        };
         let params = SamplingParams {
             max_new_tokens,
             temperature: 0.0,
@@ -4501,6 +4547,229 @@ async fn compare_train_job(
         Ok(Ok(cmp)) => Json(cmp).into_response(),
         Ok(Err(e)) => TrainApiError::internal(e).into_response(),
         Err(e) => TrainApiError::internal(format!("compare worker panicked: {e}")).into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MountJobAdapterRequest {
+    name: Option<String>,
+}
+
+/// `POST /v1/train/jobs/{id}/mount` — hot-mounts a completed training job's PEFT LoRA adapter for
+/// instant multi-turn live chat without needing `--lm-model` at server startup or any restart.
+#[allow(clippy::too_many_lines)]
+async fn mount_train_job_adapter(
+    State(state): State<TensaServerState>,
+    Path(id): Path<String>,
+    Json(req): Json<MountJobAdapterRequest>,
+) -> Response {
+    if let Err(e) = validate_identifier(&id, "job id") {
+        return e.into_response();
+    }
+    let name = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("quick-ft")
+        .to_owned();
+    if let Err(e) = validate_identifier(&name, "adapter name") {
+        return e.into_response();
+    }
+
+    let job_info = match state.train.jobs.get(&id) {
+        Some(entry) => match entry.value().state.read() {
+            Ok(g) => g.clone(),
+            Err(_) => {
+                return TrainApiError::internal("job state lock poisoned".to_owned())
+                    .into_response();
+            }
+        },
+        None => {
+            return TrainApiError::not_found(format!("training job `{id}` not found"))
+                .into_response();
+        }
+    };
+    if job_info.status != "completed" {
+        return TrainApiError::bad_request(format!(
+            "job `{id}` is `{}` — wait until training completes before mounting",
+            job_info.status
+        ))
+        .into_response();
+    }
+
+    let model_dir = PathBuf::from(&job_info.model);
+    let adapter_dir = PathBuf::from(&job_info.out_dir);
+    let quant_mode =
+        parse_quant_mode(&job_info.quant, 64).unwrap_or(BaseQuantMode::Q4 { group_size: 64 });
+
+    if let Some(ref svc) = state.causal_lm {
+        let _ = svc
+            .register_adapter_dir(name.clone(), adapter_dir.clone())
+            .await;
+    }
+
+    let existing = state
+        .train
+        .mounted
+        .read()
+        .ok()
+        .and_then(|g| g.clone())
+        .filter(|m| m.model_dir == job_info.model && m.quant == job_info.quant);
+
+    let slot_res = if let Some(mut slot) = existing {
+        slot.service
+            .register_adapter_dir(name.clone(), adapter_dir.clone())
+            .await
+            .map(|_| {
+                slot.name = name.clone();
+                slot.adapter_dir = job_info.out_dir.clone();
+                slot
+            })
+    } else {
+        if let Ok(mut g) = state.train.mounted.write() {
+            *g = None;
+        }
+        let cfg = crate::causal_lm::CausalLmServiceConfig {
+            model_id: name.clone(),
+            model_dir,
+            quant: quant_mode,
+            adapters: vec![(name.clone(), adapter_dir)],
+            cartridges: Vec::new(),
+            routers: Vec::new(),
+            allowed_artifact_root: state.train.config.allowed_output_root.clone(),
+        };
+        let model_str = job_info.model.clone();
+        let out_str = job_info.out_dir.clone();
+        let quant_str = job_info.quant.clone();
+        let adapter_name = name.clone();
+        tokio::task::spawn_blocking(move || -> Result<MountedAdapterSlot, String> {
+            let backend = Arc::new(
+                tensa::DefaultBackend::open().map_err(|e| format!("GPU init failed: {e}"))?,
+            );
+            let service = crate::causal_lm::CausalLmService::spawn(backend, cfg)?;
+            Ok(MountedAdapterSlot {
+                name: adapter_name,
+                model_dir: model_str,
+                adapter_dir: out_str,
+                quant: quant_str,
+                service,
+            })
+        })
+        .await
+        .map_err(|e| format!("mount worker panicked: {e}"))
+        .and_then(|r| r)
+    };
+
+    match slot_res {
+        Ok(slot) => {
+            let resp = serde_json::json!({
+                "mounted": true,
+                "name": slot.name,
+                "model": slot.model_dir,
+                "adapterDir": slot.adapter_dir,
+                "quant": slot.quant,
+                "endpoint": "/v1/train/mounted/chat",
+            });
+            if let Ok(mut g) = state.train.mounted.write() {
+                *g = Some(slot);
+            }
+            Json(resp).into_response()
+        }
+        Err(e) => TrainApiError::bad_request(format!("mount failed: {e}")).into_response(),
+    }
+}
+
+/// `GET /v1/train/mounted` — returns metadata about the currently hot-mounted LoRA adapter.
+async fn get_mounted_adapter(State(state): State<TensaServerState>) -> Response {
+    let info = state.train.mounted.read().ok().and_then(|g| {
+        g.as_ref().map(|m| {
+            serde_json::json!({
+                "name": m.name,
+                "model": m.model_dir,
+                "adapterDir": m.adapter_dir,
+                "quant": m.quant,
+            })
+        })
+    });
+    Json(serde_json::json!({ "mounted": info })).into_response()
+}
+
+/// `DELETE /v1/train/mounted` — unmounts the live adapter and releases GPU memory immediately.
+async fn unmount_live_adapter(State(state): State<TensaServerState>) -> Response {
+    if let Ok(mut g) = state.train.mounted.write() {
+        *g = None;
+    }
+    Json(serde_json::json!({ "unmounted": true })).into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MountedChatMessage {
+    role: String,
+    content: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MountedChatRequest {
+    messages: Vec<MountedChatMessage>,
+    #[serde(default = "default_true_flag")]
+    use_adapter: bool,
+    max_new_tokens: Option<usize>,
+    temperature: Option<f32>,
+}
+
+const fn default_true_flag() -> bool {
+    true
+}
+
+/// `POST /v1/train/mounted/chat` — runs an instant multi-turn chat turn against the hot-mounted
+/// LoRA adapter (or its frozen Base model when `useAdapter: false`).
+async fn chat_with_mounted_adapter(
+    State(state): State<TensaServerState>,
+    Json(req): Json<MountedChatRequest>,
+) -> Response {
+    if req.messages.is_empty() || req.messages.len() > 64 {
+        return TrainApiError::bad_request("`messages` must contain 1..=64 turns").into_response();
+    }
+    let Some(slot) = state.train.mounted.read().ok().and_then(|g| g.clone()) else {
+        return TrainApiError::not_found(
+            "no fine-tuned adapter is currently mounted — click Mount Live first".to_owned(),
+        )
+        .into_response();
+    };
+    let msgs: Vec<ChatMessage> = req
+        .messages
+        .into_iter()
+        .map(|m| ChatMessage {
+            role: m.role,
+            content: m.content,
+        })
+        .collect();
+    let adapter = req.use_adapter.then(|| slot.name.clone());
+    let max_new = req.max_new_tokens.unwrap_or(160).clamp(1, 1024);
+    let temp = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
+    let t0 = Instant::now();
+    match slot
+        .service
+        .generate_chat_text(msgs, adapter, max_new, temp, 42)
+        .await
+    {
+        Ok(reply) => {
+            let latency_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
+            Json(serde_json::json!({
+                "reply": reply.trim(),
+                "latencyMs": latency_ms,
+                "usingAdapter": req.use_adapter,
+                "adapterName": slot.name,
+            }))
+            .into_response()
+        }
+        Err(e) => {
+            TrainApiError::bad_request(format!("chat generation failed: {e}")).into_response()
+        }
     }
 }
 

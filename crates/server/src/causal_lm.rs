@@ -463,6 +463,57 @@ impl CausalLmService {
     pub fn model_id(&self) -> &str {
         &self.model_id
     }
+
+    /// Hot-registers a PEFT LoRA adapter directory on this running service.
+    pub(crate) async fn register_adapter_dir(
+        &self,
+        name: String,
+        dir: PathBuf,
+    ) -> Result<AdapterInfo, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorCmd::RegisterAdapter { name, dir, reply })
+            .await
+            .map_err(|_| "Causal LM inference actor stopped".to_owned())?;
+        rx.await
+            .map_err(|_| "Causal LM inference actor dropped reply".to_owned())?
+    }
+
+    /// Runs one non-streaming chat turn on this running service, optionally applying a registered
+    /// LoRA adapter.
+    pub(crate) async fn generate_chat_text(
+        &self,
+        messages: Vec<ChatMessage>,
+        adapter: Option<String>,
+        max_new_tokens: usize,
+        temperature: f32,
+        seed: u64,
+    ) -> Result<String, String> {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(ActorCmd::Generate {
+                messages,
+                adapter,
+                cartridge: None,
+                params: SamplingParams {
+                    max_new_tokens: max_new_tokens.clamp(1, 1024),
+                    temperature: temperature.clamp(0.0, 2.0),
+                    top_k: 0,
+                    top_p: 0.95,
+                    stop_token_ids: Vec::new(),
+                },
+                seed,
+                ready_tx: None,
+                stream_tx: None,
+                reply,
+            })
+            .await
+            .map_err(|_| "Causal LM inference actor stopped".to_owned())?;
+        let out = rx
+            .await
+            .map_err(|_| "Causal LM inference actor dropped reply".to_owned())??;
+        Ok(out.text)
+    }
 }
 
 /// Validates and optionally sandboxes a user-supplied artifact directory path.

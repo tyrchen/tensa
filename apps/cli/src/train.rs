@@ -25,15 +25,16 @@ use tensa_core::Backend;
 use tensa_lm_train::{
     AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CartridgeConfig,
     CartridgeTrainer, CausalExample, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel,
-    CausalLoraConfig, CausalLoraTrainer, ChatMessage, DetectedDatasetKind, EvalCandidateSpec,
-    EvalSuiteReport, ExternalRewardVerifier, GenerativeGrpoConfig, GenerativeGrpoTrainer,
-    JudgePairOutcome, LoraTarget as LmLoraTarget, MetricRecord, MetricsWriter, ModelCardSpec,
-    ModelRouter, ModelRouterConfig, RewardVerifier, RlCollapseMonitor, RouterSpec, SamplingParams,
-    SftDataset, SftJobConfig, SplitMix64, SweepReport, SweepTrialOutcome, TrainJobEvent,
-    TrainPlanMode, TrainPlanRequest, TrainRecipeConfig, aggregate_judge_verdict,
-    build_judge_prompt, clean_sft_dataset_to_jsonl, compute_tokenizer_fingerprint,
-    count_jsonl_examples, default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind,
-    dpo_step_batch, estimate_training_plan, eval_dpo_dataset, extract_truncated_hidden,
+    CausalLoraConfig, CausalLoraTrainer, ChatMessage, ChatTemplate, DetectedDatasetKind,
+    EvalCandidateSpec, EvalSuiteReport, ExternalRewardVerifier, GenerativeGrpoConfig,
+    GenerativeGrpoTrainer, JudgePairOutcome, LoraTarget as LmLoraTarget, MetricRecord,
+    MetricsWriter, ModelCardSpec, ModelRouter, ModelRouterConfig, RewardVerifier,
+    RlCollapseMonitor, RouterSpec, SamplingParams, SftDataset, SftJobConfig, SplitMix64,
+    SweepReport, SweepTrialOutcome, TrainJobEvent, TrainPlanMode, TrainPlanRequest,
+    TrainRecipeConfig, aggregate_judge_verdict, build_judge_prompt, clean_sft_dataset_to_jsonl,
+    compute_tokenizer_fingerprint, count_jsonl_examples, default_tok_cache_dir,
+    derive_auto_sft_config, detect_dataset_kind, dpo_step_batch, estimate_auto_max_seq_len,
+    estimate_training_plan, eval_dpo_dataset, extract_truncated_hidden,
     inspect_sft_dataset_with_eval_from_model_dir, load_dpo_jsonl, load_grpo_jsonl,
     load_or_build_tokenized_dataset, load_router_jsonl, load_sft_jsonl_with_template,
     merge_peft_to_safetensors, pack_indices_by_token_budget, pack_sft_dataset_from_model_dir,
@@ -408,6 +409,10 @@ pub struct TrainSftArgs {
     /// Maximum sequence length in tokens.
     #[arg(long, default_value_t = 512)]
     pub max_seq_len: usize,
+    /// Skip the model's `chat_template` for `prompt`/`completion` rows (use raw base-model text
+    /// continuation instead of Instruct chat role formatting).
+    #[arg(long)]
+    pub raw_prompt: bool,
     /// Peak AdamW learning rate (cosine schedule with 10% warmup).
     #[arg(long, default_value_t = 2.0e-4)]
     pub lr: f32,
@@ -941,6 +946,10 @@ pub struct EvalArgs {
     /// Maximum sequence length in tokens.
     #[arg(long, default_value_t = 512)]
     pub max_seq_len: usize,
+    /// Skip the model's `chat_template` for `prompt`/`completion` rows (use raw base-model text
+    /// continuation instead of Instruct chat role formatting).
+    #[arg(long)]
+    pub raw_prompt: bool,
     /// Maximum newly generated tokens when `--metric`, `--generate`, or `--judge` is active.
     #[arg(long, default_value_t = 96)]
     pub max_new_tokens: usize,
@@ -982,6 +991,10 @@ pub struct DataPackArgs {
     /// Maximum sequence length in tokens.
     #[arg(long, default_value_t = 512)]
     pub max_seq_len: usize,
+    /// Skip the model's `chat_template` for `prompt`/`completion` rows (use raw base-model text
+    /// continuation instead of Instruct chat role formatting).
+    #[arg(long)]
+    pub raw_prompt: bool,
     /// Optional Hugging Face dataset repo (`owner/name`) to upload the packed `.tok.safetensors`
     /// file to (uses `HF_TOKEN`).
     #[arg(long)]
@@ -2309,13 +2322,24 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     )?;
 
     let tok_hash = compute_tokenizer_fingerprint(&model_dir);
+    let fallback_tpl = ChatTemplate::fallback_chatml();
+    let active_tpl = if args.raw_prompt {
+        &fallback_tpl
+    } else {
+        model.chat_template()
+    };
+    let tpl_hash = if args.raw_prompt {
+        format!("{tok_hash}_raw")
+    } else {
+        tok_hash.clone()
+    };
     let (tok_ds, cache_path, cache_hit) = load_or_build_tokenized_dataset(
         &data_path,
         &default_tok_cache_dir(),
         model.tokenizer(),
         &tok_hash,
-        model.chat_template(),
-        &tok_hash,
+        active_tpl,
+        &tpl_hash,
         eos,
         args.max_seq_len,
     )?;
@@ -4247,6 +4271,15 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     }
     if let Some(msl) = args.max_seq_len {
         refined.max_seq_len = msl.max(16);
+    } else if let Some((auto_msl, p95)) =
+        estimate_auto_max_seq_len(&data_path, &model_dir, vram_budget)
+    {
+        refined.max_seq_len = auto_msl;
+        let mut out = io::stdout().lock();
+        let _ = writeln!(
+            out,
+            "  auto max_seq_len={auto_msl} (sampled dataset p95={p95} tok)"
+        );
     }
 
     let quant_str = match refined.quant {
@@ -5126,6 +5159,7 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 micro_batch: cfg.micro_batch,
                 pack_tokens: cfg.pack_tokens,
                 max_seq_len: cfg.max_seq_len,
+                raw_prompt: false,
                 lr: cfg.lr,
                 weight_decay: cfg.weight_decay,
                 max_examples: cfg.max_examples,

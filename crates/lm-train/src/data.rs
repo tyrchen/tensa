@@ -636,6 +636,23 @@ fn convert_sft_row(
             Ok(vec![ex])
         }
         RawSftRow::PromptCompletion { prompt, completion } => {
+            if !template.is_fallback() {
+                let messages = vec![
+                    ChatMessage {
+                        role: "user".to_owned(),
+                        content: prompt,
+                    },
+                    ChatMessage {
+                        role: "assistant".to_owned(),
+                        content: completion,
+                    },
+                ];
+                return Ok(vec![template.tokenize_messages_with_mask(
+                    tokenizer,
+                    &messages,
+                    max_seq_len,
+                )?]);
+            }
             let p_ids = encode_text(tokenizer, &prompt, true)?;
             let mut c_ids = encode_text(tokenizer, &completion, false)?;
             if let Some(eos) = eos_token_id
@@ -1885,5 +1902,52 @@ mod tests {
         assert_eq!(tok_prev.total_rows, 3);
         assert_eq!(tok_prev.duplicate_count, 0);
         assert_eq!(tok_prev.samples.len(), 1);
+    }
+
+    #[test]
+    fn test_should_apply_chat_template_to_prompt_completion_when_instruct_template_present() {
+        use tokenizers::{models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace};
+        let vocab = [
+            "<unk>",
+            "hello",
+            "world",
+            "user",
+            "assistant",
+            "U:",
+            "A:",
+            "END",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((*s).to_owned(), i as u32))
+        .collect();
+        let mut tok = Tokenizer::new(
+            WordLevel::builder()
+                .vocab(vocab)
+                .unk_token("<unk>".to_owned())
+                .build()
+                .unwrap(),
+        );
+        tok.with_pre_tokenizer(Some(Whitespace {}));
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("pairs.jsonl");
+        std::fs::write(&src, "{\"prompt\":\"hello\",\"completion\":\"world\"}\n").unwrap();
+
+        let raw_ex =
+            load_sft_dataset(&src, &tok, &ChatTemplate::fallback_chatml(), None, 64).unwrap();
+        let tpl = ChatTemplate::from_source(
+            "{% for m in messages %}{% if m.role == 'user' %}U: {{ m.content }} {% else %}A: {{ \
+             m.content }} END{% endif %}{% endfor %}{% if add_generation_prompt %}A: {% endif %}",
+            "",
+            "",
+        )
+        .unwrap();
+        let templated_ex = load_sft_dataset(&src, &tok, &tpl, None, 64).unwrap();
+
+        // Instruct template adds role prefix/suffix tokens while keeping only the assistant tokens
+        // supervised, matching `CausalLmInferenceEngine::encode_chat_prompt`.
+        assert!(templated_ex[0].seq_len() > raw_ex[0].seq_len());
+        assert!(templated_ex[0].supervised_tokens() >= 1);
     }
 }

@@ -16,7 +16,7 @@ use crate::{
     config::CausalLmConfig,
     data::{
         CausalExample, DetectedDatasetKind, detect_dataset_kind, extract_raw_sft_json_rows,
-        load_sft_dataset, tokenize_raw_json_value,
+        load_sft_dataset, preview_dataset_samples, tokenize_raw_json_value,
     },
     error::{LmTrainError, Result},
     template::ChatTemplate,
@@ -202,6 +202,61 @@ fn suggest_max_seq_len(p95: usize) -> usize {
         }
     }
     8192
+}
+
+/// Zero-GPU fast estimator that samples up to 200 rows from `source_path`, measures their true
+/// tokenized `p95` sequence length using `model_dir`'s tokenizer & chat template, and returns
+/// `Some((recommended_max_seq_len, p95_len))` bounded safely by `vram_budget_bytes`.
+#[must_use]
+pub fn estimate_auto_max_seq_len(
+    source_path: &Path,
+    model_dir: &Path,
+    vram_budget_bytes: usize,
+) -> Option<(usize, usize)> {
+    const GIB: usize = 1024 * 1024 * 1024;
+    let budget_cap = if vram_budget_bytes == 0 || vram_budget_bytes >= 20 * GIB {
+        2048
+    } else if vram_budget_bytes >= 12 * GIB {
+        1024
+    } else {
+        512
+    };
+
+    if crate::tok_cache::is_tok_safetensors_path(source_path) {
+        let ds = crate::tok_cache::TokenizedDataset::open_mmap(source_path).ok()?;
+        let p95 = ds.meta().p95_len;
+        let rec = suggest_max_seq_len(p95).clamp(256, budget_cap);
+        return Some((rec, p95));
+    }
+
+    let tok_path = model_dir.join("tokenizer.json");
+    let tokenizer = Tokenizer::from_file(&tok_path).ok()?;
+    let template = ChatTemplate::load_from_dir(model_dir);
+    let eos = CausalLmConfig::from_file(&model_dir.join("config.json"))
+        .ok()
+        .and_then(|c| c.eos_token_ids.first().copied());
+
+    let prev = preview_dataset_samples(source_path, 20).ok()?;
+    if prev.samples.is_empty() {
+        return None;
+    }
+
+    let mut lengths = Vec::with_capacity(prev.samples.len());
+    for (p, c) in &prev.samples {
+        let val = serde_json::json!({"prompt": p, "completion": c});
+        if let Ok(exs) = tokenize_raw_json_value(&val, &tokenizer, &template, eos) {
+            for ex in exs {
+                lengths.push(ex.seq_len());
+            }
+        }
+    }
+    if lengths.is_empty() {
+        return None;
+    }
+    lengths.sort_unstable();
+    let p95 = percentile(&lengths, 95);
+    let rec = suggest_max_seq_len(p95).clamp(256, budget_cap);
+    Some((rec, p95))
 }
 
 /// Inspects an SFT dataset against `tokenizer`, `template`, and `target_max_seq_len`.
@@ -851,5 +906,14 @@ mod tests {
         assert_eq!(summary.removed_malformed, 1);
         assert_eq!(summary.removed_truncated, 1);
         assert_eq!(summary.kept_rows, 2);
+
+        // Adaptive max_seq_len estimator should scale up for long prompts when VRAM permits.
+        let long_csv = dir.path().join("long.csv");
+        let huge = "hello ".repeat(700);
+        fs::write(&long_csv, format!("prompt,completion\n{huge},yes\n")).unwrap();
+        let (rec, p95) =
+            estimate_auto_max_seq_len(&long_csv, &model_dir, 24 * 1024 * 1024 * 1024).unwrap();
+        assert!(p95 >= 700);
+        assert_eq!(rec, 1024);
     }
 }

@@ -56,8 +56,9 @@ pub use eval::{
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{
     CleanDatasetSummary, DatasetInspectionReport, LeakageReport, analyze_tokenized_examples,
-    check_train_eval_leakage, clean_sft_dataset_to_jsonl, dedup_jsonl_file, inspect_sft_dataset,
-    inspect_sft_dataset_from_model_dir, inspect_sft_dataset_with_eval_from_model_dir,
+    check_train_eval_leakage, clean_sft_dataset_to_jsonl, dedup_jsonl_file,
+    estimate_auto_max_seq_len, inspect_sft_dataset, inspect_sft_dataset_from_model_dir,
+    inspect_sft_dataset_with_eval_from_model_dir,
 };
 pub use job::{
     AutoSftPlan, BeforeAfterSample, SftJobConfig, SftJobReport, TrainJobEvent,

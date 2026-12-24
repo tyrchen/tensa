@@ -526,6 +526,60 @@ export async function cancelOrDeleteTrainJob(jobId: string): Promise<void> {
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
 }
 
+export interface MountedAdapterResponse {
+  mounted: boolean;
+  name: string;
+  model: string;
+  adapterDir: string;
+  quant: string;
+  endpoint: string;
+}
+
+export async function mountTrainJobAdapter(
+  jobId: string,
+  name: string,
+): Promise<MountedAdapterResponse> {
+  const resp = await fetch(`/v1/train/jobs/${encodeURIComponent(jobId)}/mount`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ name }),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as MountedAdapterResponse;
+}
+
+export async function unmountLiveAdapter(): Promise<void> {
+  const resp = await fetch("/v1/train/mounted", { method: "DELETE" });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+}
+
+export interface MountedChatTurn {
+  role: "user" | "assistant" | "system";
+  content: string;
+}
+
+export interface MountedChatResponse {
+  reply: string;
+  latencyMs: number;
+  usingAdapter: boolean;
+  adapterName: string;
+}
+
+export async function chatWithMountedAdapter(payload: {
+  messages: MountedChatTurn[];
+  useAdapter: boolean;
+  maxNewTokens?: number;
+  temperature?: number;
+}): Promise<MountedChatResponse> {
+  const resp = await fetch("/v1/train/mounted/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as MountedChatResponse;
+}
+
 export async function mountLmAdapter(name: string, path: string): Promise<void> {
   const resp = await fetch("/v1/lm/adapters", {
     method: "POST",
