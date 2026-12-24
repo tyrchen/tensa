@@ -1128,3 +1128,162 @@ DEFINE_QMM_NAX_NARROW_KERNEL(8)
 DEFINE_QMM_NAX_NARROW_KERNEL(6)
 DEFINE_QMM_NAX_NARROW_KERNEL(4)
 DEFINE_QMM_NAX_NARROW_KERNEL(3)
+
+// ---------------------------------------------------------------------------
+// 7. Fused `lm_head` + Stage-1 Tile-Argmax (`S = 1..=8`, M1–M5+ portable, `clade:DES-476` P2)
+//    Eliminates writing `[S, 248320]` BF16 logits to HBM (-1 MB at S=1, -8 MB at S=8!) and
+//    replaces `[lm_head -> barrier -> argmax_stage1 -> barrier -> argmax_stage2]` with
+//    `[lm_head_argmax_stage1 -> barrier -> argmax_stage2]`.
+//    ZERO cross-TG atomics: relies strictly on explicit hardware `batch.barrier()` before Stage 2!
+//    Grid (threadgroups): (nb, 1, 1) with `nb <= 256`, Threadgroup: (32, 4, 1).
+// ---------------------------------------------------------------------------
+
+template <int BITS>
+inline void qmv_lm_head_argmax_impl(
+    const device bfloat* x,
+    const device uchar* w_q,
+    const device bfloat* scales,
+    const device bfloat* biases,
+    device float* partial_vals,
+    device uint* partial_idxs,
+    constant QuantParams& p,
+    uint lane,
+    uint sg_idx,
+    uint tgid_x,
+    uint nb,
+    threadgroup bfloat* x_s,
+    threadgroup float* tg_vals,
+    threadgroup uint* tg_idxs
+) {
+    constexpr uint NR = 4;
+    uint K = p.K;
+    uint g_shift = ctz(p.G);
+    uint n_groups = K >> g_shift;
+    size_t row_stride_bytes = (size_t(K) * size_t(BITS)) >> 3;
+    uint tid = sg_idx * 32u + lane;
+
+    // Cache `x[0..K]` once in TG SRAM (4 KB for K=2048) so all ~60 row iterations read 1-cycle
+    // SRAM instead of re-fetching `x` from L1/L2!
+    bool use_xs = (K <= 2048u);
+    if (use_xs) {
+        for (uint i = tid * 4u; i < K; i += 128u * 4u) {
+            *reinterpret_cast<threadgroup bfloat4*>(x_s + i) =
+                *reinterpret_cast<const device bfloat4*>(x + i);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Contiguous row slice `[start, end)` per TG for 100% sequential DRAM/SLC prefetching!
+    uint chunk = (((p.N + nb - 1u) / nb) + 15u) & ~15u;
+    uint start = tgid_x * chunk;
+    uint end = min(start + chunk, p.N);
+
+    float best_v = -INFINITY;
+    uint best_i = p.N;
+
+    for (uint row0 = start + sg_idx * NR; row0 < end; row0 += 4u * NR) {
+        float acc[NR] = {0.0f, 0.0f, 0.0f, 0.0f};
+        const device uchar* w_rows[NR];
+        const device bfloat* s_rows[NR];
+        const device bfloat* b_rows[NR];
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            uint row = min(row0 + r, p.N - 1u);
+            w_rows[r] = w_q + size_t(row) * row_stride_bytes;
+            s_rows[r] = scales + size_t(row) * size_t(n_groups);
+            b_rows[r] = biases + size_t(row) * size_t(n_groups);
+        }
+
+        for (uint k_base = 0u; k_base < K; k_base += 256u) {
+            uint k_idx = k_base + lane * 8u;
+            if (k_idx < K) {
+                bfloat4 x0, x1;
+                if (use_xs) {
+                    const threadgroup bfloat4* xp = reinterpret_cast<const threadgroup bfloat4*>(x_s + k_idx);
+                    x0 = xp[0]; x1 = xp[1];
+                } else {
+                    const device bfloat4* xp = reinterpret_cast<const device bfloat4*>(x + k_idx);
+                    x0 = xp[0]; x1 = xp[1];
+                }
+                float xv[8] = {
+                    float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                    float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+                };
+                float x_sum = ((xv[0] + xv[1]) + (xv[2] + xv[3]))
+                            + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                uint g_idx = k_idx >> g_shift;
+                #pragma clang loop unroll(full)
+                for (uint r = 0u; r < NR; ++r) {
+                    float wv[8];
+                    load_8_weights<BITS>(w_rows[r], k_idx, wv);
+                    float dot = dot8_ilp(wv, xv);
+                    float sc = float(s_rows[r][g_idx]);
+                    float bi = float(b_rows[r][g_idx]);
+                    acc[r] = fma(dot, sc, fma(x_sum, bi, acc[r]));
+                }
+            }
+        }
+
+        #pragma clang loop unroll(full)
+        for (uint r = 0u; r < NR; ++r) {
+            float total = simd_sum(acc[r]);
+            uint row = row0 + r;
+            if (lane == 0u && row < end) {
+                float rounded = float(bfloat(total));
+                if (rounded > best_v || (rounded == best_v && row < best_i)) {
+                    best_v = rounded;
+                    best_i = row;
+                }
+            }
+        }
+    }
+
+    if (lane == 0u) {
+        tg_vals[sg_idx] = best_v;
+        tg_idxs[sg_idx] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_idx == 0u && lane == 0u) {
+        float bv = tg_vals[0];
+        uint bi = tg_idxs[0];
+        #pragma clang loop unroll(full)
+        for (uint g = 1u; g < 4u; ++g) {
+            float v = tg_vals[g];
+            uint idx = tg_idxs[g];
+            if (v > bv || (v == bv && idx < bi)) {
+                bv = v;
+                bi = idx;
+            }
+        }
+        partial_vals[tgid_x] = bv;
+        partial_idxs[tgid_x] = bi;
+    }
+}
+
+#define DEFINE_LM_HEAD_ARGMAX_KERNELS(BITS)                                            \
+    kernel void qmv_lm_head_argmax_##BITS##b(                                          \
+        const device bfloat* x [[buffer(0)]],                                          \
+        const device uchar* w_q [[buffer(1)]],                                         \
+        const device bfloat* scales [[buffer(2)]],                                     \
+        const device bfloat* biases [[buffer(3)]],                                     \
+        device float* partial_vals [[buffer(4)]],                                      \
+        device uint* partial_idxs [[buffer(5)]],                                       \
+        constant QuantParams& p [[buffer(6)]],                                         \
+        uint lane [[thread_index_in_simdgroup]],                                       \
+        uint sg_idx [[simdgroup_index_in_threadgroup]],                                \
+        uint tgid_x [[threadgroup_position_in_grid]],                                  \
+        uint num_tgs_x [[threadgroups_per_grid]]                                       \
+    ) {                                                                                \
+        threadgroup bfloat x_s[2048];                                                  \
+        threadgroup float tg_vals[4];                                                  \
+        threadgroup uint tg_idxs[4];                                                   \
+        qmv_lm_head_argmax_impl<BITS>(                                                 \
+            x, w_q, scales, biases, partial_vals, partial_idxs, p,                     \
+            lane, sg_idx, tgid_x, num_tgs_x, x_s, tg_vals, tg_idxs                     \
+        );                                                                             \
+    }
+
+DEFINE_LM_HEAD_ARGMAX_KERNELS(8)
+DEFINE_LM_HEAD_ARGMAX_KERNELS(6)
+DEFINE_LM_HEAD_ARGMAX_KERNELS(4)

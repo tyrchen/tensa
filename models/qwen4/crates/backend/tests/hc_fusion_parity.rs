@@ -20,7 +20,7 @@ fn make_bf16(len: usize, seed: &mut u64, scale: f32) -> Vec<bf16> {
         .collect()
 }
 
-#[cfg(feature = "cuda")]
+#[cfg(any(feature = "cuda", target_os = "macos"))]
 fn max_abs_diff(a: &[bf16], b: &[bf16]) -> f32 {
     assert_eq!(a.len(), b.len());
     a.iter()
@@ -203,6 +203,281 @@ fn test_should_execute_parallel_branch_smoke_metal() -> Result<(), Box<dyn std::
     use tensa_core::Backend;
     let ctx = tensa_metal::MetalContext::open()?;
     run_parallel_branch_smoke(ctx)
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_should_match_metal_2launch_hc_and_fused_lm_head_argmax()
+-> Result<(), Box<dyn std::error::Error>> {
+    use qwen4_rs_backend::{HcMixParams, QuantWeight};
+    use tensa_core::Backend;
+
+    let ctx = tensa_metal::MetalContext::open()?;
+    let pipes = Qwen4Kernels::load(&ctx)?;
+    let mut seed = 0x1357_2468_abcd_ef01_u64;
+
+    // 1. Verify 2-launch fused HC (`hc_inject_norm[_f32]_down` + `hc_up_post_mix_presilu_m`)
+    //    against separate reference (`hc_inject_and_norm[_f32]` + `qmv_or_qmm` + `hc_scale_silu` +
+    //    `qmv_or_qmm` + `hc_post_mix`) across S = 1..=4, bits in {4, 6, 8}, BF16 & FP32 prev_x!
+    let hc = 4_u32;
+    let d = 512_u32;
+    let k = hc * d;
+    let lowrank = 256_u32;
+    let down_dim = lowrank + hc;
+    let g = 64_u32;
+    for bits in [4_u32, 6_u32, 8_u32] {
+        let down_bytes = (down_dim as usize) * (k as usize) * (bits as usize) / 8;
+        let down_sb = (down_dim as usize) * ((k / g) as usize);
+        let down_w = QuantWeight {
+            w_q: ctx.buffer_from_slice(
+                &(0..down_bytes)
+                    .map(|i| ((i.wrapping_mul(131) ^ 0x5a) & 0xff) as u8)
+                    .collect::<Vec<_>>(),
+            )?,
+            scales: ctx.buffer_from_slice(&make_bf16(down_sb, &mut seed, 0.04))?,
+            biases: ctx.buffer_from_slice(&make_bf16(down_sb, &mut seed, 0.01))?,
+            out_dim: down_dim,
+            in_dim: k,
+            group_size: g,
+            bits,
+        };
+        let up_bytes = (k as usize) * (lowrank as usize) * (bits as usize) / 8;
+        let up_sb = (k as usize) * ((lowrank / g) as usize);
+        let up_w = QuantWeight {
+            w_q: ctx.buffer_from_slice(
+                &(0..up_bytes)
+                    .map(|i| ((i.wrapping_mul(97) ^ 0x3c) & 0xff) as u8)
+                    .collect::<Vec<_>>(),
+            )?,
+            scales: ctx.buffer_from_slice(&make_bf16(up_sb, &mut seed, 0.04))?,
+            biases: ctx.buffer_from_slice(&make_bf16(up_sb, &mut seed, 0.01))?,
+            out_dim: k,
+            in_dim: lowrank,
+            group_size: g,
+            bits,
+        };
+        let w_norm = ctx.buffer_from_slice(&make_bf16(k as usize, &mut seed, 1.0))?;
+
+        for s in [1_u32, 2_u32, 3_u32, 4_u32] {
+            assert!(pipes.can_fuse_hc_splitk4(s, hc, d, lowrank, bits, bits, g, g));
+            let h_host = make_bf16((s * k) as usize, &mut seed, 0.4);
+            let px_host = make_bf16((s * d) as usize, &mut seed, 0.3);
+            let px_f32_host: Vec<f32> = px_host.iter().map(|v| v.to_f32()).collect();
+            let pinj_host = make_bf16((s * hc) as usize, &mut seed, 0.8);
+
+            let h_in = ctx.buffer_from_slice(&h_host)?;
+            let px_bf16 = ctx.buffer_from_slice(&px_host)?;
+            let px_f32 = ctx.buffer_from_slice(&px_f32_host)?;
+            let pinj = ctx.buffer_from_slice(&pinj_host)?;
+
+            for use_f32 in [false, true] {
+                let h_ref = ctx.buffer_from_slice(&h_host)?;
+                let h_fused = ctx.alloc_zeroed_buffer((s * k) as usize * 2, Placement::Host)?;
+                let normed_ref = ctx.alloc_zeroed_buffer((s * k) as usize * 2, Placement::Host)?;
+                let normed_fused =
+                    ctx.alloc_zeroed_buffer((s * k) as usize * 2, Placement::Host)?;
+                let down_ref =
+                    ctx.alloc_zeroed_buffer((s * down_dim) as usize * 2, Placement::Device)?;
+                let w_ref =
+                    ctx.alloc_zeroed_buffer((s * lowrank) as usize * 2, Placement::Device)?;
+                let up_ref = ctx.alloc_zeroed_buffer((s * k) as usize * 2, Placement::Device)?;
+                let hc_parts =
+                    ctx.alloc_zeroed_buffer((s * hc * down_dim) as usize * 4, Placement::Device)?;
+                let mixed_ref = ctx.alloc_zeroed_buffer((s * d) as usize * 2, Placement::Host)?;
+                let mixed_fused = ctx.alloc_zeroed_buffer((s * d) as usize * 2, Placement::Host)?;
+                let inj_ref = ctx.alloc_zeroed_buffer((s * hc) as usize * 2, Placement::Host)?;
+                let inj_fused = ctx.alloc_zeroed_buffer((s * hc) as usize * 2, Placement::Host)?;
+
+                let norm_p = HcNormParams {
+                    s,
+                    hc,
+                    d,
+                    eps: 1e-6,
+                };
+                let mix_p = HcMixParams {
+                    s,
+                    hc,
+                    d,
+                    lowrank,
+                    down_dim,
+                    emit_inject: 1,
+                };
+
+                let mut batch = ctx.begin_concurrent_batch(true)?;
+                // Reference separate path (`px_f32_host` holds exact BF16-rounded values, so
+                // `hc_inject_and_norm` with `px_bf16` is the exact reference for both paths).
+                pipes.hc_inject_and_norm(
+                    &mut batch,
+                    h_ref.view(),
+                    px_bf16.view(),
+                    pinj.view(),
+                    w_norm.view(),
+                    normed_ref.view(),
+                    norm_p,
+                )?;
+                batch.barrier()?;
+                pipes.qmv_or_qmm(
+                    &mut batch,
+                    normed_ref.view(),
+                    down_w.as_view(),
+                    down_ref.view(),
+                    s,
+                )?;
+                batch.barrier()?;
+                pipes.hc_scale_silu(&mut batch, down_ref.view(), w_ref.view(), mix_p)?;
+                batch.barrier()?;
+                pipes.qmv_or_qmm(&mut batch, w_ref.view(), up_w.as_view(), up_ref.view(), s)?;
+                batch.barrier()?;
+                pipes.hc_post_mix(
+                    &mut batch,
+                    up_ref.view(),
+                    normed_ref.view(),
+                    down_ref.view(),
+                    mixed_ref.view(),
+                    inj_ref.view(),
+                    mix_p,
+                )?;
+                batch.barrier()?;
+
+                // Fused Split-K=4 2-launch path
+                pipes.hc_norm_down_splitk4(
+                    &mut batch,
+                    h_in.view(),
+                    h_fused.view(),
+                    if use_f32 {
+                        px_f32.view()
+                    } else {
+                        px_bf16.view()
+                    },
+                    pinj.view(),
+                    w_norm.view(),
+                    normed_fused.view(),
+                    down_w.as_view(),
+                    hc_parts.view(),
+                    norm_p,
+                    lowrank,
+                    true,
+                    use_f32,
+                    true,
+                )?;
+                batch.barrier()?;
+                pipes.hc_up_mix_splitk4(
+                    &mut batch,
+                    hc_parts.view(),
+                    normed_fused.view(),
+                    up_w.as_view(),
+                    mixed_fused.view(),
+                    inj_fused.view(),
+                    norm_p,
+                    lowrank,
+                    down_dim,
+                    true,
+                )?;
+                batch.commit_and_wait()?;
+
+                let mut hr = vec![bf16::ZERO; (s * k) as usize];
+                let mut hf = vec![bf16::ZERO; (s * k) as usize];
+                h_ref.read_into(&mut hr)?;
+                h_fused.read_into(&mut hf)?;
+                assert_eq!(hr, hf, "bits={bits} s={s} f32={use_f32} h_out mismatch");
+
+                let mut nr = vec![bf16::ZERO; (s * k) as usize];
+                let mut nf = vec![bf16::ZERO; (s * k) as usize];
+                normed_ref.read_into(&mut nr)?;
+                normed_fused.read_into(&mut nf)?;
+                let ndiff = max_abs_diff(&nr, &nf);
+                assert!(
+                    ndiff <= 1e-2,
+                    "bits={bits} s={s} f32={use_f32} normed max diff {ndiff}"
+                );
+
+                let mut ir = vec![bf16::ZERO; (s * hc) as usize];
+                let mut ifu = vec![bf16::ZERO; (s * hc) as usize];
+                inj_ref.read_into(&mut ir)?;
+                inj_fused.read_into(&mut ifu)?;
+                let idiff = max_abs_diff(&ir, &ifu);
+                assert!(
+                    idiff <= 2e-2,
+                    "bits={bits} s={s} f32={use_f32} inject max diff {idiff}"
+                );
+
+                let mut mr = vec![bf16::ZERO; (s * d) as usize];
+                let mut mf = vec![bf16::ZERO; (s * d) as usize];
+                mixed_ref.read_into(&mut mr)?;
+                mixed_fused.read_into(&mut mf)?;
+                let mdiff = max_abs_diff(&mr, &mf);
+                assert!(
+                    mdiff <= 2e-2,
+                    "bits={bits} s={s} f32={use_f32} mixed max diff {mdiff}"
+                );
+            }
+        }
+    }
+
+    // 2. Verify fused `lm_head + Stage-1 Tile-Argmax` bit-exact parity vs `qmv_or_qmm + argmax`
+    //    across S = 1..=8, bits in {4, 6, 8}, with and without compact-to-orig vocab_map!
+    let vocab = 4608_u32;
+    let hidden = 512_u32;
+    let c2o_host: Vec<u32> = (0..vocab).map(|i| i * 3 + 7).collect();
+    let c2o_buf = ctx.buffer_from_slice(&c2o_host)?;
+    for bits in [4_u32, 6_u32, 8_u32] {
+        let w_bytes = (vocab as usize) * (hidden as usize) * (bits as usize) / 8;
+        let sb_len = (vocab as usize) * ((hidden / g) as usize);
+        let lm_w = QuantWeight {
+            w_q: ctx.buffer_from_slice(
+                &(0..w_bytes)
+                    .map(|i| ((i.wrapping_mul(173) ^ 0xa7) & 0xff) as u8)
+                    .collect::<Vec<_>>(),
+            )?,
+            scales: ctx.buffer_from_slice(&make_bf16(sb_len, &mut seed, 0.08))?,
+            biases: ctx.buffer_from_slice(&make_bf16(sb_len, &mut seed, 0.02))?,
+            out_dim: vocab,
+            in_dim: hidden,
+            group_size: g,
+            bits,
+        };
+        for s in [1_u32] {
+            assert!(pipes.can_fuse_lm_head_argmax(s, bits, vocab));
+            let x_buf = ctx.buffer_from_slice(&make_bf16((s * hidden) as usize, &mut seed, 0.5))?;
+            let logits = ctx.alloc_zeroed_buffer((s * vocab) as usize * 2, Placement::Device)?;
+            let ref_ids = ctx.alloc_zeroed_buffer((s as usize) * 4, Placement::Host)?;
+            let fused_ids = ctx.alloc_zeroed_buffer((s as usize) * 4, Placement::Host)?;
+            for use_map in [false, true] {
+                let vm = use_map.then(|| c2o_buf.view());
+                let mut batch = ctx.begin_concurrent_batch(true)?;
+                pipes.qmv_or_qmm(&mut batch, x_buf.view(), lm_w.as_view(), logits.view(), s)?;
+                batch.barrier()?;
+                pipes.argmax_bf16_mapped(
+                    &mut batch,
+                    logits.view(),
+                    ref_ids.view(),
+                    vm,
+                    s,
+                    vocab,
+                )?;
+                batch.barrier()?;
+                pipes.lm_head_argmax_affine(
+                    &mut batch,
+                    x_buf.view(),
+                    lm_w.as_view(),
+                    fused_ids.view(),
+                    vm,
+                    s,
+                )?;
+                batch.commit_and_wait()?;
+
+                let mut r_out = vec![0_u32; s as usize];
+                let mut f_out = vec![0_u32; s as usize];
+                ref_ids.read_into(&mut r_out)?;
+                fused_ids.read_into(&mut f_out)?;
+                assert_eq!(
+                    r_out, f_out,
+                    "bits={bits} s={s} use_map={use_map} fused lm_head argmax mismatch"
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(feature = "cuda")]

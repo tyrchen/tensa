@@ -157,6 +157,25 @@ kernel void gdn_conv_silu_qknorm_gbeta_native(
     }
 }
 
+// 7-shuffle transposed butterfly reducing 4 rows simultaneously in exact `simd_sum` pair order
+// (`clade:DES-476` P2, inspired by `lithos-metal/kernels/common/gdn_mixer.metal:169-185`).
+// Lane `GDN_TREE_LANE(j)` receives the exact 32-lane sum of `p_j` (`0->0, 1->2, 2->1, 3->3`).
+inline float gdn_tree4(float p0, float p1, float p2, float p3, uint lane) {
+    bool b0 = (lane & 1u) != 0u;
+    bool b1 = (lane & 2u) != 0u;
+    float k0 = b0 ? p2 : p0;
+    float k1 = b0 ? p3 : p1;
+    k0 += simd_shuffle_xor(b0 ? p0 : p2, ushort(1));
+    k1 += simd_shuffle_xor(b0 ? p1 : p3, ushort(1));
+    float m = b1 ? k1 : k0;
+    m += simd_shuffle_xor(b1 ? k0 : k1, ushort(2));
+    m += simd_shuffle_xor(m, ushort(4));
+    m += simd_shuffle_xor(m, ushort(8));
+    m += simd_shuffle_xor(m, ushort(16));
+    return m;
+}
+#define GDN_TREE_LANE(j) ushort((((j) >> 1u) & 1u) | (((j) & 1u) << 1u))
+
 // ---------------------------------------------------------------------------
 // 2. Packed Gated DeltaNet Recurrence (`Hv=32, Hk=16, D=128`)
 //    Reads `state_in` and writes `state_out` (can alias the exact same buffer for
@@ -214,29 +233,34 @@ kernel void gdn_gated_delta_step_native(
 
         size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
 
+        // 4-row `tree4` transposed butterfly: 18 SIMD shuffles/token instead of 40!
+        float kv_p[NR];
         #pragma clang loop unroll(full)
         for (uint r = 0; r < NR; ++r) {
-            // Decay + read projection `kv_mem = dot(state_row, k)`
             st[r][0] *= gt; st[r][1] *= gt; st[r][2] *= gt; st[r][3] *= gt;
-            float kv_part = fma(st[r][0], kv[0],
-                            fma(st[r][1], kv[1],
-                            fma(st[r][2], kv[2], st[r][3] * kv[3])));
-            float kv_mem = simd_sum(kv_part);
-            float delta = (float(v[v_base + r]) - kv_mem) * bt;
+            kv_p[r] = fma(st[r][0], kv[0],
+                      fma(st[r][1], kv[1],
+                      fma(st[r][2], kv[2], st[r][3] * kv[3])));
+        }
+        float kv_m = gdn_tree4(kv_p[0], kv_p[1], kv_p[2], kv_p[3], lane);
 
-            // Rank-1 state update + output readout `y = dot(state_row, q)`
+        float y_p[NR];
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < NR; ++r) {
+            float kv_mem = simd_shuffle(kv_m, GDN_TREE_LANE(r));
+            float delta = (float(v[v_base + r]) - kv_mem) * bt;
             st[r][0] = fma(kv[0], delta, st[r][0]);
             st[r][1] = fma(kv[1], delta, st[r][1]);
             st[r][2] = fma(kv[2], delta, st[r][2]);
             st[r][3] = fma(kv[3], delta, st[r][3]);
-
-            float y_part = fma(st[r][0], qv[0],
-                           fma(st[r][1], qv[1],
-                           fma(st[r][2], qv[2], st[r][3] * qv[3])));
-            float y_val = simd_sum(y_part);
-            if (lane == 0) {
-                y_out[v_base + r] = bfloat(y_val);
-            }
+            y_p[r] = fma(st[r][0], qv[0],
+                     fma(st[r][1], qv[1],
+                     fma(st[r][2], qv[2], st[r][3] * qv[3])));
+        }
+        float y_m = gdn_tree4(y_p[0], y_p[1], y_p[2], y_p[3], lane);
+        if (lane < 4u) {
+            uint r_out = ((lane & 1u) << 1u) | ((lane >> 1u) & 1u);
+            y_out[v_base + r_out] = bfloat(y_m);
         }
     }
 
@@ -779,17 +803,25 @@ kernel void gdn_gated_delta_step_int8_native(
         float4 kv = float4(*reinterpret_cast<const device bfloat4*>(k + qk_off));
         size_t v_base = size_t(t) * size_t(v_stride) + size_t(hv) * size_t(dk) + dv0;
 
+        float kv_p[NR];
         #pragma clang loop unroll(full)
         for (uint r = 0; r < NR; ++r) {
             st[r] *= gt;
-            float kv_part = fma(st[r].x, kv.x, fma(st[r].y, kv.y, fma(st[r].z, kv.z, st[r].w * kv.w)));
-            float delta = (float(v[v_base + r]) - simd_sum(kv_part)) * bt;
+            kv_p[r] = fma(st[r].x, kv.x, fma(st[r].y, kv.y, fma(st[r].z, kv.z, st[r].w * kv.w)));
+        }
+        float kv_m = gdn_tree4(kv_p[0], kv_p[1], kv_p[2], kv_p[3], lane);
+        float y_p[NR];
+        #pragma clang loop unroll(full)
+        for (uint r = 0; r < NR; ++r) {
+            float kv_mem = simd_shuffle(kv_m, GDN_TREE_LANE(r));
+            float delta = (float(v[v_base + r]) - kv_mem) * bt;
             st[r] = fma(kv, float4(delta), st[r]);
-            float y_part = fma(st[r].x, qv.x, fma(st[r].y, qv.y, fma(st[r].z, qv.z, st[r].w * qv.w)));
-            float y_val = simd_sum(y_part);
-            if (lane == 0u) {
-                y_out[v_base + r] = bfloat(y_val);
-            }
+            y_p[r] = fma(st[r].x, qv.x, fma(st[r].y, qv.y, fma(st[r].z, qv.z, st[r].w * qv.w)));
+        }
+        float y_m = gdn_tree4(y_p[0], y_p[1], y_p[2], y_p[3], lane);
+        if (lane < 4u) {
+            uint r_out = ((lane & 1u) << 1u) | ((lane >> 1u) & 1u);
+            y_out[v_base + r_out] = bfloat(y_m);
         }
     }
 

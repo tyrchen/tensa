@@ -717,3 +717,442 @@ inline void hc_up_post_mix_qmm_impl(
 DEFINE_HC_UP_FUSED_SMALL_M(8)
 DEFINE_HC_UP_FUSED_SMALL_M(6)
 DEFINE_HC_UP_FUSED_SMALL_M(4)
+
+// ---------------------------------------------------------------------------
+// 10. Apple Silicon Split-K=4 2-Launch Fused Hyper-Connections (`S = 1..=4`, M1–M5+ portable,
+//     `clade:DES-476` P2, inspired by `oxil/qwen4_hc_fused.hpp`).
+//     - Launch 1 (`hc_norm_down_splitk4[_f32]_{8,6,4}b`):
+//       Grid `(1, 4 * (ceil(lowrank/32) + emit_inject), S)` = 36 TGs/token, TG `(256, 1, 1)`.
+//       Each TG handles ONE HC stream `s` + 32 rows of `down_w` (quarter-SIMD: 4 rows/SG x 8 SGs),
+//       keeping normalized `xs[D]` in 4 KB TG SRAM and partitioning `h_out`/`normed_out` writes
+//       cleanly across the `D/256` TGs (zero single-TG bottleneck, 9x less redundant RMSNorm!).
+//     - Launch 2 (`hc_up_mix_splitk4_m{1,2,3,4}_{8,6,4}b`):
+//       Grid `(ceil(D / 8), 1, 1)` = 256 TGs, TG `(64, 1, 1)`.
+//       Reduces the 4 stream partials in TG SRAM (`scale + SiLU` + optional `inject_out`), then
+//       computes all 4 HC streams in parallel per simdgroup (quarter-SIMD `q_id = 0..3`, zero K
+//       loop for `lowrank == 256`) and reduces across streams in 2 shuffles!
+// ---------------------------------------------------------------------------
+
+struct HcSplitK4Params {
+    uint S;
+    uint HC;
+    uint D;
+    uint N;
+    uint lowrank;
+    uint G;
+    uint has_inject;
+    uint emit_inject;
+    float eps;
+};
+
+template <int BITS, bool PREV_IS_F32>
+inline void hc_norm_down_splitk4_impl(
+    const device bfloat* h_in,
+    device bfloat* h_out,
+    const device void* prev_x_raw,
+    const device bfloat* inject,
+    const device bfloat* w_norm,
+    device bfloat* normed_out,
+    const device uchar* down_w,
+    const device bfloat* down_s,
+    const device bfloat* down_b,
+    device float* hc_parts,
+    constant HcSplitK4Params& p,
+    uint tid,
+    uint sg,
+    uint lane,
+    uint3 tgid,
+    threadgroup bfloat* xs,
+    threadgroup float* npart
+) {
+    uint s_stream = tgid.y & 3u;
+    uint g = tgid.y >> 2u;
+    uint tk = tgid.z;
+    if (tk >= p.S) {
+        return;
+    }
+
+    uint D = p.D;
+    uint K = p.HC * D;
+    uint per = D >> 8; // D / 256 (<= 8 for D <= 2048)
+    size_t s_base = size_t(s_stream) * size_t(D);
+    size_t h_base = size_t(tk) * size_t(K) + s_base;
+    size_t x_base = size_t(tk) * size_t(D);
+
+    const device bfloat* h_row = h_in + h_base;
+    device bfloat* ho_row = h_out + h_base;
+    const device bfloat* x_bf16 = reinterpret_cast<const device bfloat*>(prev_x_raw) + x_base;
+    const device float* x_f32 = reinterpret_cast<const device float*>(prev_x_raw) + x_base;
+    const device bfloat* w_row = w_norm + s_base;
+    device bfloat* n_row = normed_out + h_base;
+    float inj = (p.has_inject != 0u) ? float(inject[size_t(tk) * size_t(p.HC) + size_t(s_stream)]) : 0.0f;
+
+    float v_reg[8];
+    bfloat y_mine = bfloat(0.0f);
+    float ss = 0.0f;
+    for (uint i = 0u; i < per; ++i) {
+        uint c = i * 256u + tid;
+        bfloat u = h_row[c];
+        if (p.has_inject != 0u) {
+            float xv = PREV_IS_F32 ? float(bfloat(x_f32[c])) : float(x_bf16[c]);
+            u = bfloat(fma(inj, xv, float(u)));
+        }
+        if (i == g) y_mine = u;
+        float uf = float(u);
+        v_reg[i] = uf;
+        ss = fma(uf, uf, ss);
+    }
+
+    float sg_ss = simd_sum(ss);
+    if (lane == 0u) npart[sg] = sg_ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_ss = ((npart[0] + npart[1]) + (npart[2] + npart[3]))
+                 + ((npart[4] + npart[5]) + (npart[6] + npart[7]));
+    float inv_rms = rsqrt(tot_ss / float(D) + p.eps);
+
+    bfloat n_mine = bfloat(0.0f);
+    for (uint i = 0u; i < per; ++i) {
+        uint c = i * 256u + tid;
+        bfloat yn = bfloat(v_reg[i] * inv_rms * float(w_row[c]));
+        xs[c] = yn;
+        if (i == g) n_mine = yn;
+    }
+    if (g < per) {
+        uint c_mine = g * 256u + tid;
+        n_row[c_mine] = n_mine;
+        if (p.has_inject != 0u) {
+            ho_row[c_mine] = y_mine;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint g_shift = ctz(p.G);
+    uint n_groups = K >> g_shift;
+    size_t row_bytes = (size_t(K) * size_t(BITS)) >> 3;
+    uint ndg = (p.lowrank + 31u) >> 5;
+    device float* pp = hc_parts + size_t(tk * p.HC + s_stream) * size_t(p.N);
+
+    if (g < ndg) {
+        // Quarter-SIMD: 8 lanes/row x 32 elems = 256 elems/iter, 4 rows/SG = 32 rows/TG!
+        uint q_id = lane >> 3u;
+        uint q_lane = lane & 7u;
+        uint r = g * 32u + sg * 4u + q_id;
+        if (r < p.lowrank) {
+            const device uchar* wr = down_w + size_t(r) * row_bytes;
+            const device bfloat* sr = down_s + size_t(r) * size_t(n_groups);
+            const device bfloat* br = down_b + size_t(r) * size_t(n_groups);
+            float acc = 0.0f;
+            for (uint k_base = 0u; k_base < D; k_base += 256u) {
+                uint kl = k_base + q_lane * 32u;
+                uint k_glob = s_stream * D + kl;
+                uint gi = k_glob >> g_shift;
+                float sc = float(sr[gi]);
+                float bi = float(br[gi]);
+                float dot_sum = 0.0f;
+                float x_sum = 0.0f;
+                #pragma clang loop unroll(full)
+                for (uint ch = 0u; ch < 4u; ++ch) {
+                    uint kc = kl + ch * 8u;
+                    const threadgroup bfloat4* xp = reinterpret_cast<const threadgroup bfloat4*>(xs + kc);
+                    bfloat4 x0 = xp[0];
+                    bfloat4 x1 = xp[1];
+                    float xv[8] = {
+                        float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                        float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+                    };
+                    x_sum += ((xv[0] + xv[1]) + (xv[2] + xv[3]))
+                           + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                    float wv[8];
+                    hc_load_8<BITS>(wr, k_glob + ch * 8u, wv);
+                    float d0 = fma(wv[0], xv[0], fma(wv[2], xv[2], fma(wv[4], xv[4], wv[6] * xv[6])));
+                    float d1 = fma(wv[1], xv[1], fma(wv[3], xv[3], fma(wv[5], xv[5], wv[7] * xv[7])));
+                    dot_sum += d0 + d1;
+                }
+                acc = fma(dot_sum, sc, fma(x_sum, bi, acc));
+            }
+            acc += simd_shuffle_down(acc, 4);
+            acc += simd_shuffle_down(acc, 2);
+            acc += simd_shuffle_down(acc, 1);
+            if (q_lane == 0u) {
+                pp[r] = acc;
+            }
+        }
+    } else if (p.emit_inject != 0u && sg < p.HC) {
+        uint r = p.lowrank + sg;
+        if (r < p.N) {
+            const device uchar* wr = down_w + size_t(r) * row_bytes;
+            const device bfloat* sr = down_s + size_t(r) * size_t(n_groups);
+            const device bfloat* br = down_b + size_t(r) * size_t(n_groups);
+            float acc = 0.0f;
+            for (uint k_base = 0u; k_base < D; k_base += 256u) {
+                uint kl = k_base + lane * 8u;
+                if (kl < D) {
+                    const threadgroup bfloat4* xp = reinterpret_cast<const threadgroup bfloat4*>(xs + kl);
+                    bfloat4 x0 = xp[0];
+                    bfloat4 x1 = xp[1];
+                    float xv[8] = {
+                        float(x0.x), float(x0.y), float(x0.z), float(x0.w),
+                        float(x1.x), float(x1.y), float(x1.z), float(x1.w)
+                    };
+                    float xsum = ((xv[0] + xv[1]) + (xv[2] + xv[3]))
+                               + ((xv[4] + xv[5]) + (xv[6] + xv[7]));
+                    uint k_glob = s_stream * D + kl;
+                    float wv[8];
+                    hc_load_8<BITS>(wr, k_glob, wv);
+                    float d0 = fma(wv[0], xv[0], fma(wv[2], xv[2], fma(wv[4], xv[4], wv[6] * xv[6])));
+                    float d1 = fma(wv[1], xv[1], fma(wv[3], xv[3], fma(wv[5], xv[5], wv[7] * xv[7])));
+                    uint gi = k_glob >> g_shift;
+                    acc = fma(d0 + d1, float(sr[gi]), fma(xsum, float(br[gi]), acc));
+                }
+            }
+            float total = simd_sum(acc);
+            if (lane == 0u) {
+                pp[r] = total;
+            }
+        }
+    }
+}
+
+template <int BITS, uint M_FIXED>
+inline void hc_up_mix_splitk4_impl(
+    const device float* hc_parts,
+    const device bfloat* normed,
+    const device uchar* up_w,
+    const device bfloat* up_s,
+    const device bfloat* up_b,
+    device bfloat* mixed_out,
+    device bfloat* inject_out,
+    constant HcSplitK4Params& p,
+    uint tid,
+    uint sg,
+    uint lane,
+    uint tgid_x,
+    threadgroup float* acts
+) {
+    float inv_hc = 1.0f / float(p.HC);
+    uint R = p.lowrank; // 256
+    uint pr = p.N;
+
+    // Prologue: sum 4 Split-K stream partials -> scale + SiLU in TG SRAM (+ inject_out on TG 0).
+    #pragma clang loop unroll(full)
+    for (uint tk = 0u; tk < M_FIXED; ++tk) {
+        const device float* pt = hc_parts + size_t(tk * p.HC) * size_t(pr);
+        for (uint i = tid; i < R; i += 64u) {
+            float raw = (pt[i] + pt[pr + i]) + (pt[2u * pr + i] + pt[3u * pr + i]);
+            float v = float(bfloat(raw)) * inv_hc;
+            acts[tk * R + i] = v / (1.0f + exp(-v));
+        }
+        if (p.emit_inject != 0u && tgid_x == 0u && tid < p.HC) {
+            uint i = R + tid;
+            float raw = (pt[i] + pt[pr + i]) + (pt[2u * pr + i] + pt[3u * pr + i]);
+            float v = float(bfloat(raw)) * inv_hc;
+            inject_out[size_t(tk) * size_t(p.HC) + size_t(tid)] = bfloat(2.0f / (1.0f + exp(-v)));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // 4-stream parallel quarter-SIMD (`q_id = 0..3` = HC streams, `q_lane = 0..7` = 32 elems of R=256).
+    uint q_id = lane >> 3u;
+    uint q_lane = lane & 7u;
+    uint h_sg = tgid_x * 8u + sg * 4u;
+    if (h_sg >= p.D) {
+        return;
+    }
+
+    uint g_shift = ctz(p.G);
+    uint n_groups = R >> g_shift;
+    size_t row_bytes = (size_t(R) * size_t(BITS)) >> 3;
+    size_t hc_d = size_t(p.HC) * size_t(p.D);
+    uint k_base = q_lane * 32u;
+    uint gi = k_base >> g_shift;
+
+    // Preload `acts[0..M_FIXED][32]` into registers ONCE (reused across all 4 columns `ci = 0..4`!).
+    float x_sum[M_FIXED];
+    #pragma clang loop unroll(full)
+    for (uint tk = 0u; tk < M_FIXED; ++tk) {
+        float xs = 0.0f;
+        const threadgroup float4* ap = reinterpret_cast<const threadgroup float4*>(acts + tk * R + k_base);
+        #pragma clang loop unroll(full)
+        for (uint c4 = 0u; c4 < 8u; ++c4) {
+            float4 a = ap[c4];
+            xs += (a.x + a.y) + (a.z + a.w);
+        }
+        x_sum[tk] = xs;
+    }
+
+    #pragma clang loop unroll(full)
+    for (uint ci = 0u; ci < 4u; ++ci) {
+        uint col = h_sg + ci;
+        if (col >= p.D) break;
+        size_t row = size_t(q_id) * size_t(p.D) + size_t(col);
+        const device uchar* wr = up_w + row * row_bytes;
+        float sc = float(up_s[row * size_t(n_groups) + gi]);
+        float bi = float(up_b[row * size_t(n_groups) + gi]);
+
+        float dot_acc[M_FIXED];
+        #pragma clang loop unroll(full)
+        for (uint tk = 0u; tk < M_FIXED; ++tk) {
+            dot_acc[tk] = 0.0f;
+        }
+        #pragma clang loop unroll(full)
+        for (uint ch = 0u; ch < 4u; ++ch) {
+            float wv[8];
+            hc_load_8<BITS>(wr, k_base + ch * 8u, wv);
+            #pragma clang loop unroll(full)
+            for (uint tk = 0u; tk < M_FIXED; ++tk) {
+                const threadgroup float4* ap =
+                    reinterpret_cast<const threadgroup float4*>(acts + tk * R + k_base + ch * 8u);
+                float4 a0 = ap[0];
+                float4 a1 = ap[1];
+                float d0 = fma(wv[0], a0.x, fma(wv[2], a0.z, fma(wv[4], a1.x, wv[6] * a1.z)));
+                float d1 = fma(wv[1], a0.y, fma(wv[3], a0.w, fma(wv[5], a1.y, wv[7] * a1.w)));
+                dot_acc[tk] += d0 + d1;
+            }
+        }
+        #pragma clang loop unroll(full)
+        for (uint tk = 0u; tk < M_FIXED; ++tk) {
+            float acc = fma(dot_acc[tk], sc, x_sum[tk] * bi);
+            acc += simd_shuffle_down(acc, 4);
+            acc += simd_shuffle_down(acc, 2);
+            acc += simd_shuffle_down(acc, 1);
+            float m = 0.0f;
+            if (q_lane == 0u) {
+                float sig = 1.0f / (1.0f + exp(-acc));
+                m = sig * float(normed[size_t(tk) * hc_d + row]);
+            }
+            m += simd_shuffle_down(m, 16);
+            m += simd_shuffle_down(m, 8);
+            if (lane == 0u) {
+                mixed_out[size_t(tk) * size_t(p.D) + size_t(col)] = bfloat(m * inv_hc);
+            }
+        }
+    }
+}
+
+#define DEFINE_HC_SPLITK4_KERNELS(BITS)                                                         \
+    kernel void hc_norm_down_splitk4_##BITS##b(                                                 \
+        const device bfloat* h_in [[buffer(0)]],                                                \
+        device bfloat* h_out [[buffer(1)]],                                                     \
+        const device void* prev_x [[buffer(2)]],                                                \
+        const device bfloat* inject [[buffer(3)]],                                              \
+        const device bfloat* w_norm [[buffer(4)]],                                              \
+        device bfloat* normed_out [[buffer(5)]],                                                \
+        const device uchar* down_w [[buffer(6)]],                                               \
+        const device bfloat* down_s [[buffer(7)]],                                              \
+        const device bfloat* down_b [[buffer(8)]],                                              \
+        device float* hc_parts [[buffer(9)]],                                                   \
+        constant HcSplitK4Params& p [[buffer(10)]],                                             \
+        uint tid [[thread_index_in_threadgroup]],                                               \
+        uint sg [[simdgroup_index_in_threadgroup]],                                             \
+        uint lane [[thread_index_in_simdgroup]],                                                \
+        uint3 tgid [[threadgroup_position_in_grid]]                                             \
+    ) {                                                                                         \
+        threadgroup bfloat xs[2048];                                                            \
+        threadgroup float npart[8];                                                             \
+        hc_norm_down_splitk4_impl<BITS, false>(                                                 \
+            h_in, h_out, prev_x, inject, w_norm, normed_out, down_w, down_s, down_b,            \
+            hc_parts, p, tid, sg, lane, tgid, xs, npart);                                       \
+    }                                                                                           \
+    kernel void hc_norm_down_f32_splitk4_##BITS##b(                                             \
+        const device bfloat* h_in [[buffer(0)]],                                                \
+        device bfloat* h_out [[buffer(1)]],                                                     \
+        const device void* prev_x [[buffer(2)]],                                                \
+        const device bfloat* inject [[buffer(3)]],                                              \
+        const device bfloat* w_norm [[buffer(4)]],                                              \
+        device bfloat* normed_out [[buffer(5)]],                                                \
+        const device uchar* down_w [[buffer(6)]],                                               \
+        const device bfloat* down_s [[buffer(7)]],                                              \
+        const device bfloat* down_b [[buffer(8)]],                                              \
+        device float* hc_parts [[buffer(9)]],                                                   \
+        constant HcSplitK4Params& p [[buffer(10)]],                                             \
+        uint tid [[thread_index_in_threadgroup]],                                               \
+        uint sg [[simdgroup_index_in_threadgroup]],                                             \
+        uint lane [[thread_index_in_simdgroup]],                                                \
+        uint3 tgid [[threadgroup_position_in_grid]]                                             \
+    ) {                                                                                         \
+        threadgroup bfloat xs[2048];                                                            \
+        threadgroup float npart[8];                                                             \
+        hc_norm_down_splitk4_impl<BITS, true>(                                                  \
+            h_in, h_out, prev_x, inject, w_norm, normed_out, down_w, down_s, down_b,            \
+            hc_parts, p, tid, sg, lane, tgid, xs, npart);                                       \
+    }                                                                                           \
+    kernel void hc_up_mix_splitk4_m1_##BITS##b(                                                 \
+        const device float* hc_parts [[buffer(0)]],                                             \
+        const device bfloat* normed [[buffer(1)]],                                              \
+        const device uchar* up_w [[buffer(2)]],                                                 \
+        const device bfloat* up_s [[buffer(3)]],                                                \
+        const device bfloat* up_b [[buffer(4)]],                                                \
+        device bfloat* mixed_out [[buffer(5)]],                                                 \
+        device bfloat* inject_out [[buffer(6)]],                                                \
+        constant HcSplitK4Params& p [[buffer(7)]],                                              \
+        uint tid [[thread_index_in_threadgroup]],                                               \
+        uint sg [[simdgroup_index_in_threadgroup]],                                             \
+        uint lane [[thread_index_in_simdgroup]],                                                \
+        uint tgid_x [[threadgroup_position_in_grid]]                                            \
+    ) {                                                                                         \
+        threadgroup float acts[256];                                                            \
+        hc_up_mix_splitk4_impl<BITS, 1>(                                                        \
+            hc_parts, normed, up_w, up_s, up_b, mixed_out, inject_out,                          \
+            p, tid, sg, lane, tgid_x, acts);                                                    \
+    }                                                                                           \
+    kernel void hc_up_mix_splitk4_m2_##BITS##b(                                                 \
+        const device float* hc_parts [[buffer(0)]],                                             \
+        const device bfloat* normed [[buffer(1)]],                                              \
+        const device uchar* up_w [[buffer(2)]],                                                 \
+        const device bfloat* up_s [[buffer(3)]],                                                \
+        const device bfloat* up_b [[buffer(4)]],                                                \
+        device bfloat* mixed_out [[buffer(5)]],                                                 \
+        device bfloat* inject_out [[buffer(6)]],                                                \
+        constant HcSplitK4Params& p [[buffer(7)]],                                              \
+        uint tid [[thread_index_in_threadgroup]],                                               \
+        uint sg [[simdgroup_index_in_threadgroup]],                                             \
+        uint lane [[thread_index_in_simdgroup]],                                                \
+        uint tgid_x [[threadgroup_position_in_grid]]                                            \
+    ) {                                                                                         \
+        threadgroup float acts[512];                                                            \
+        hc_up_mix_splitk4_impl<BITS, 2>(                                                        \
+            hc_parts, normed, up_w, up_s, up_b, mixed_out, inject_out,                          \
+            p, tid, sg, lane, tgid_x, acts);                                                    \
+    }                                                                                           \
+    kernel void hc_up_mix_splitk4_m3_##BITS##b(                                                 \
+        const device float* hc_parts [[buffer(0)]],                                             \
+        const device bfloat* normed [[buffer(1)]],                                              \
+        const device uchar* up_w [[buffer(2)]],                                                 \
+        const device bfloat* up_s [[buffer(3)]],                                                \
+        const device bfloat* up_b [[buffer(4)]],                                                \
+        device bfloat* mixed_out [[buffer(5)]],                                                 \
+        device bfloat* inject_out [[buffer(6)]],                                                \
+        constant HcSplitK4Params& p [[buffer(7)]],                                              \
+        uint tid [[thread_index_in_threadgroup]],                                               \
+        uint sg [[simdgroup_index_in_threadgroup]],                                             \
+        uint lane [[thread_index_in_simdgroup]],                                                \
+        uint tgid_x [[threadgroup_position_in_grid]]                                            \
+    ) {                                                                                         \
+        threadgroup float acts[768];                                                            \
+        hc_up_mix_splitk4_impl<BITS, 3>(                                                        \
+            hc_parts, normed, up_w, up_s, up_b, mixed_out, inject_out,                          \
+            p, tid, sg, lane, tgid_x, acts);                                                    \
+    }                                                                                           \
+    kernel void hc_up_mix_splitk4_m4_##BITS##b(                                                 \
+        const device float* hc_parts [[buffer(0)]],                                             \
+        const device bfloat* normed [[buffer(1)]],                                              \
+        const device uchar* up_w [[buffer(2)]],                                                 \
+        const device bfloat* up_s [[buffer(3)]],                                                \
+        const device bfloat* up_b [[buffer(4)]],                                                \
+        device bfloat* mixed_out [[buffer(5)]],                                                 \
+        device bfloat* inject_out [[buffer(6)]],                                                \
+        constant HcSplitK4Params& p [[buffer(7)]],                                              \
+        uint tid [[thread_index_in_threadgroup]],                                               \
+        uint sg [[simdgroup_index_in_threadgroup]],                                             \
+        uint lane [[thread_index_in_simdgroup]],                                                \
+        uint tgid_x [[threadgroup_position_in_grid]]                                            \
+    ) {                                                                                         \
+        threadgroup float acts[1024];                                                           \
+        hc_up_mix_splitk4_impl<BITS, 4>(                                                        \
+            hc_parts, normed, up_w, up_s, up_b, mixed_out, inject_out,                          \
+            p, tid, sg, lane, tgid_x, acts);                                                    \
+    }
+
+DEFINE_HC_SPLITK4_KERNELS(8)
+DEFINE_HC_SPLITK4_KERNELS(6)
+DEFINE_HC_SPLITK4_KERNELS(4)

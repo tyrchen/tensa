@@ -41,6 +41,9 @@ use crate::{
 const FUSED_ATOMIC_MAX_S: u32 = 192;
 /// Number of blocks per token launched by `argmax_bf16_multiblock`.
 const ARGMAX_MULTIBLOCK_BLOCKS: u32 = 128;
+/// Number of threadgroups launched by fused `lm_head + Stage-1 Tile-Argmax` (`<= 256` so Stage 2
+/// reduces all tiles in one 256-thread pass; 256 TGs x 4 SGs = 1,024 SGs saturating M5 Pro/Max).
+const LM_HEAD_ARGMAX_TILES: u32 = 256;
 
 /// Indirect pointer-table batched kernels for per-slot stateful GDN/QSA/PLE decode steps.
 #[derive(Debug)]
@@ -251,8 +254,18 @@ pub struct Qwen4Kernels<B: Backend> {
     pub moe_down_shared_combine: Option<[B::Kernel; 3]>,
     /// Optional single-launch atomic multi-block BF16 argmax (CUDA, `S <= 192`).
     pub argmax_bf16_multiblock: Option<B::Kernel>,
+    /// Optional 2-Launch Apple Silicon Split-K=4 fused HC (`down`, `f32_down`, `up_mix m1..4`),
+    /// loaded on Metal (`S = 1..=4`, `HC = 4`, `lowrank = 256`, `D <= 2048`).
+    pub hc_splitk4_down: Option<[B::Kernel; 3]>,
+    /// FP32-prev_x Split-K=4 fused HC down (`[8b/6b/4b]`).
+    pub hc_splitk4_f32_down: Option<[B::Kernel; 3]>,
+    /// Split-K=4 fused HC up + post-mix (`m1..m4 x [8b/6b/4b]`).
+    pub hc_splitk4_up_mix: Option<[[B::Kernel; 3]; 4]>,
     /// Optional 2-stage barrier-synchronized multi-block BF16 argmax (Metal, portable M1–M5+).
     pub argmax_bf16_two_stage: Option<(B::Kernel, B::Kernel)>,
+    /// Optional fused `lm_head + Stage-1 Tile-Argmax` kernels (`S == 1` QMV, `[8b/6b/4b]`),
+    /// paired with `argmax_bf16_two_stage.1` via explicit `batch.barrier()`.
+    pub lm_head_argmax_qmv: Option<[B::Kernel; 3]>,
     /// Optional zero-TG-memory compact active-expert MoE kernels (`gate_up`, `down`) for small-S
     /// grouped batching (`S <= LaunchTuning::compact_moe_qmv_max_s`), loaded on Metal.
     pub moe_compact_qmv_4b: Option<(B::Kernel, B::Kernel)>,
@@ -387,7 +400,8 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             argmax_partial_idxs,
             argmax_done,
         ) = if tuning.multiblock_argmax {
-            let slots = (FUSED_ATOMIC_MAX_S as usize) * (ARGMAX_MULTIBLOCK_BLOCKS as usize) * 4;
+            let max_blocks = ARGMAX_MULTIBLOCK_BLOCKS.max(LM_HEAD_ARGMAX_TILES) as usize;
+            let slots = (FUSED_ATOMIC_MAX_S as usize) * max_blocks * 4;
             if let (Ok(s1), Ok(s2)) = (
                 lib.kernel("gpu_argmax_bf16_stage1_native"),
                 lib.kernel("gpu_argmax_bf16_stage2_native"),
@@ -416,6 +430,54 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         } else {
             (None, None, None, None, None)
         };
+        let lm_head_argmax_qmv = match (
+            lib.kernel("qmv_lm_head_argmax_8b"),
+            lib.kernel("qmv_lm_head_argmax_6b"),
+            lib.kernel("qmv_lm_head_argmax_4b"),
+        ) {
+            (Ok(k8), Ok(k6), Ok(k4)) => Some([k8, k6, k4]),
+            _ => None,
+        };
+        let hc_splitk4_down = match (
+            lib.kernel("hc_norm_down_splitk4_8b"),
+            lib.kernel("hc_norm_down_splitk4_6b"),
+            lib.kernel("hc_norm_down_splitk4_4b"),
+        ) {
+            (Ok(k8), Ok(k6), Ok(k4)) => Some([k8, k6, k4]),
+            _ => None,
+        };
+        let hc_splitk4_f32_down = match (
+            lib.kernel("hc_norm_down_f32_splitk4_8b"),
+            lib.kernel("hc_norm_down_f32_splitk4_6b"),
+            lib.kernel("hc_norm_down_f32_splitk4_4b"),
+        ) {
+            (Ok(k8), Ok(k6), Ok(k4)) => Some([k8, k6, k4]),
+            _ => None,
+        };
+        let hc_splitk4_up_mix = (|| -> Option<[[B::Kernel; 3]; 4]> {
+            Some([
+                [
+                    lib.kernel("hc_up_mix_splitk4_m1_8b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m1_6b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m1_4b").ok()?,
+                ],
+                [
+                    lib.kernel("hc_up_mix_splitk4_m2_8b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m2_6b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m2_4b").ok()?,
+                ],
+                [
+                    lib.kernel("hc_up_mix_splitk4_m3_8b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m3_6b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m3_4b").ok()?,
+                ],
+                [
+                    lib.kernel("hc_up_mix_splitk4_m4_8b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m4_6b").ok()?,
+                    lib.kernel("hc_up_mix_splitk4_m4_4b").ok()?,
+                ],
+            ])
+        })();
         let moe_compact_qmv_4b = if tuning.compact_moe_qmv_max_s > 0 {
             Some((
                 lib.kernel("moe_compact_qmv_gate_up_4b")?,
@@ -659,6 +721,10 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             moe_down_shared_combine,
             argmax_bf16_multiblock,
             argmax_bf16_two_stage,
+            hc_splitk4_down,
+            hc_splitk4_f32_down,
+            hc_splitk4_up_mix,
+            lm_head_argmax_qmv,
             moe_compact_qmv_4b,
             moe_router_nax,
             moe_shared_fused_small_m,
@@ -1711,6 +1777,206 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(4, normed_out)?;
         batch.set_bytes(5, &params)?;
         batch.dispatch_threadgroups((1, params.hc as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Returns `true` when Apple Silicon Split-K=4 2-launch fused HC is loaded and supports the
+    /// shape (`S = 1..=4`, `HC = 4`, `lowrank == 256`, `D <= 2048`, `D % 256 == 0`, `bits in
+    /// {4, 6, 8}`, `G >= 32`).
+    #[must_use]
+    pub const fn can_fuse_hc_splitk4(
+        &self,
+        s: u32,
+        hc: u32,
+        d: u32,
+        lowrank: u32,
+        down_bits: u32,
+        up_bits: u32,
+        down_g: u32,
+        up_g: u32,
+    ) -> bool {
+        self.hc_splitk4_down.is_some()
+            && self.hc_splitk4_f32_down.is_some()
+            && self.hc_splitk4_up_mix.is_some()
+            && matches!(s, 1..=4)
+            && hc == 4
+            && lowrank == 256
+            && d > 0
+            && d <= 2048
+            && d.is_multiple_of(256)
+            && matches!(down_bits, 8 | 6 | 4)
+            && matches!(up_bits, 8 | 6 | 4)
+            && down_g >= 32
+            && up_g >= 32
+            && down_g.is_power_of_two()
+            && up_g.is_power_of_two()
+            && d.is_multiple_of(down_g)
+            && lowrank.is_multiple_of(up_g)
+    }
+
+    /// Launch 1 of Apple Silicon Split-K=4 2-launch fused HC (`hc_norm_down_splitk4[_f32]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if unsupported or unavailable.
+    pub fn hc_norm_down_splitk4<'h>(
+        &self,
+        batch: &mut B::Batch,
+        h_in: B::View<'h>,
+        h_out: B::View<'h>,
+        prev_x: B::View<'_>,
+        inject: B::View<'_>,
+        w_norm: B::View<'_>,
+        normed_out: B::View<'_>,
+        down: QuantView<'_, B>,
+        hc_parts: B::View<'_>,
+        params: HcNormParams,
+        lowrank: u32,
+        has_inject: bool,
+        prev_is_f32: bool,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcSplitK4Params {
+            s: u32,
+            hc: u32,
+            d: u32,
+            n: u32,
+            lowrank: u32,
+            g: u32,
+            has_inject: u32,
+            emit_inject: u32,
+            eps: f32,
+        }
+        let ks = if prev_is_f32 {
+            self.hc_splitk4_f32_down.as_ref()
+        } else {
+            self.hc_splitk4_down.as_ref()
+        };
+        let Some(kernels) = ks else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_norm_down_splitk4",
+                reason: "Split-K=4 fused HC kernel not loaded".to_owned(),
+            });
+        };
+        let slot = match down.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_norm_down_splitk4",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        let ndg = lowrank.div_ceil(32).max(params.d / 256);
+        let groups_y = (ndg + u32::from(emit_inject)) * params.hc;
+        batch.set_kernel(&kernels[slot])?;
+        batch.set_buffer(0, h_in)?;
+        batch.set_buffer(1, h_out)?;
+        batch.set_buffer(2, prev_x)?;
+        batch.set_buffer(3, inject)?;
+        batch.set_buffer(4, w_norm)?;
+        batch.set_buffer(5, normed_out)?;
+        batch.set_buffer(6, down.w_q)?;
+        batch.set_buffer(7, down.scales)?;
+        batch.set_buffer(8, down.biases)?;
+        batch.set_buffer(9, hc_parts)?;
+        batch.set_bytes(
+            10,
+            &HcSplitK4Params {
+                s: params.s,
+                hc: params.hc,
+                d: params.d,
+                n: down.out_dim,
+                lowrank,
+                g: down.group_size,
+                has_inject: u32::from(has_inject),
+                emit_inject: u32::from(emit_inject),
+                eps: params.eps,
+            },
+        )?;
+        batch.dispatch_threadgroups((1, groups_y as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Launch 2 of Apple Silicon Split-K=4 2-launch fused HC (`hc_up_mix_splitk4_m{1..4}`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if unsupported or unavailable.
+    pub fn hc_up_mix_splitk4(
+        &self,
+        batch: &mut B::Batch,
+        hc_parts: B::View<'_>,
+        normed: B::View<'_>,
+        up: QuantView<'_, B>,
+        mixed_out: B::View<'_>,
+        inject_out: B::View<'_>,
+        params: HcNormParams,
+        lowrank: u32,
+        down_dim: u32,
+        emit_inject: bool,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct HcSplitK4Params {
+            s: u32,
+            hc: u32,
+            d: u32,
+            n: u32,
+            lowrank: u32,
+            g: u32,
+            has_inject: u32,
+            emit_inject: u32,
+            eps: f32,
+        }
+        let Some(kernels) = &self.hc_splitk4_up_mix else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_mix_splitk4",
+                reason: "Split-K=4 fused HC up_mix kernel not loaded".to_owned(),
+            });
+        };
+        if !(1..=4).contains(&params.s) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "hc_up_mix_splitk4",
+                reason: format!("unsupported s={}", params.s),
+            });
+        }
+        let slot = match up.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "hc_up_mix_splitk4",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        batch.set_kernel(&kernels[(params.s - 1) as usize][slot])?;
+        batch.set_buffer(0, hc_parts)?;
+        batch.set_buffer(1, normed)?;
+        batch.set_buffer(2, up.w_q)?;
+        batch.set_buffer(3, up.scales)?;
+        batch.set_buffer(4, up.biases)?;
+        batch.set_buffer(5, mixed_out)?;
+        batch.set_buffer(6, inject_out)?;
+        batch.set_bytes(
+            7,
+            &HcSplitK4Params {
+                s: params.s,
+                hc: params.hc,
+                d: params.d,
+                n: down_dim,
+                lowrank,
+                g: up.group_size,
+                has_inject: 0,
+                emit_inject: u32::from(emit_inject),
+                eps: params.eps,
+            },
+        )?;
+        batch.dispatch_threadgroups(((params.d as usize).div_ceil(8), 1, 1), (64, 1, 1))
     }
 
     /// Encodes standalone in-place Hyper-Connections inject add reading an L2-hot FP32 `[S, D]`
@@ -3879,6 +4145,123 @@ impl<B: Backend> Qwen4Kernels<B> {
         vocab: u32,
     ) -> Result<()> {
         self.argmax_bf16_mapped(batch, logits, out_ids, None, s, vocab)
+    }
+
+    /// Returns `true` when fused `lm_head + Stage-1 Tile-Argmax` is available for affine `w`
+    /// (`S == 1`, `bits in {4, 6, 8}`, `vocab >= 4096`; `S >= 2` keeps hardware NAX / specialized
+    /// small-M `qmm`).
+    #[must_use]
+    pub const fn can_fuse_lm_head_argmax(&self, s: u32, bits: u32, vocab: u32) -> bool {
+        s == 1
+            && self.lm_head_argmax_qmv.is_some()
+            && self.argmax_bf16_two_stage.is_some()
+            && self.argmax_partial_vals.is_some()
+            && self.argmax_partial_idxs.is_some()
+            && matches!(bits, 8 | 6 | 4)
+            && vocab >= 4096
+    }
+
+    /// Encodes fused affine `lm_head + Stage-1 Tile-Argmax` -> explicit `batch.barrier()` ->
+    /// `gpu_argmax_bf16_stage2_native`, eliminating the `[S, V]` BF16 logits DRAM round-trip
+    /// (`clade:DES-476` P2, portable M1–M5+, zero cross-TG atomics).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the fused kernel is unavailable or unsupported.
+    pub fn lm_head_argmax_affine(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        out_ids: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        s: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QuantParams {
+            m: u32,
+            n: u32,
+            k: u32,
+            g: u32,
+        }
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ArgmaxParams {
+            s: u32,
+            v: u32,
+            use_vocab_map: u32,
+        }
+        let Some((_, stage2)) = &self.argmax_bf16_two_stage else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lm_head_argmax_affine",
+                reason: "2-stage argmax stage2 kernel unavailable".to_owned(),
+            });
+        };
+        let (Some(pvals), Some(pidxs)) = (&self.argmax_partial_vals, &self.argmax_partial_idxs)
+        else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lm_head_argmax_affine",
+                reason: "argmax partial scratch buffers unavailable".to_owned(),
+            });
+        };
+        let slot = match w.bits {
+            8 => 0,
+            6 => 1,
+            4 => 2,
+            other => {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "lm_head_argmax_affine",
+                    reason: format!("unsupported bits={other}"),
+                });
+            }
+        };
+        let stage1 = if s == 1 {
+            self.lm_head_argmax_qmv.as_ref().map(|ks| &ks[slot])
+        } else {
+            None
+        };
+        let Some(stage1) = stage1 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lm_head_argmax_affine",
+                reason: format!("fused lm_head argmax unavailable for s={s}"),
+            });
+        };
+        let qp = QuantParams {
+            m: s,
+            n: w.out_dim,
+            k: w.in_dim,
+            g: w.group_size,
+        };
+        batch.set_kernel(stage1)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w.w_q)?;
+        batch.set_buffer(2, w.scales)?;
+        batch.set_buffer(3, w.biases)?;
+        batch.set_buffer(4, pvals.view())?;
+        batch.set_buffer(5, pidxs.view())?;
+        batch.set_bytes(6, &qp)?;
+        batch.dispatch_threadgroups((LM_HEAD_ARGMAX_TILES as usize, 1, 1), (32, 4, 1))?;
+        batch.barrier()?;
+
+        let use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        let ap = ArgmaxParams {
+            s,
+            v: w.out_dim,
+            use_vocab_map,
+        };
+        batch.set_kernel(stage2)?;
+        batch.set_buffer(0, pvals.view())?;
+        batch.set_buffer(1, pidxs.view())?;
+        batch.set_buffer(2, out_ids)?;
+        batch.set_buffer(3, map_view)?;
+        batch.set_bytes(4, &ap)?;
+        batch.set_bytes(5, &LM_HEAD_ARGMAX_TILES)?;
+        batch.dispatch_threadgroups((s as usize, 1, 1), (256, 1, 1))
     }
 
     /// Encodes GPU argmax with optional compact-to-original vocabulary index remapping

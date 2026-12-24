@@ -11231,15 +11231,35 @@ impl<B: Backend> Qwen4Model<B> {
             (mixed_v, proj_s)
         };
         let proj_s = lm_s;
-        self.lm_head
-            .encode_matmul(&self.pipes, batch, lm_in, logits_v, proj_s)?;
-        batch.barrier()?;
 
-        // 4. GPU Sampling (Fast BF16 Argmax, or Penalties/Grammar Mask + GPU Top-P)
+        // 4. GPU Sampling (Fused lm_head + Tile-Argmax for greedy S=1..=8, or full logits +
+        //    Leviathan / Top-P / Penalties / Grammar Mask)
         let active_v = self.active_vocab();
         let c2o = self.vocab_c2o();
         let need_f32_preproc = grammar_mask.is_some()
             || (sampling.has_penalties() && penalty_bufs.is_some_and(|(_, _, n)| n > 0));
+        if !need_f32_preproc
+            && sampling.is_greedy()
+            && dflash_leviathan.is_none()
+            && let LinearWeight::Raw(q) = &self.lm_head
+            && self.pipes.can_fuse_lm_head_argmax(proj_s, q.bits, active_v)
+        {
+            self.pipes.lm_head_argmax_affine(
+                batch,
+                lm_in,
+                q.as_view(),
+                out_tok_ids,
+                c2o,
+                proj_s,
+            )?;
+            batch.barrier()?;
+            return Ok(());
+        }
+
+        self.lm_head
+            .encode_matmul(&self.pipes, batch, lm_in, logits_v, proj_s)?;
+        batch.barrier()?;
+
         if need_f32_preproc {
             let logits_f32_v = a.view(scratch.logits_f32)?;
             let (mask_v, has_mask, mask_words) = match grammar_mask {
@@ -13928,6 +13948,97 @@ pub(crate) fn encode_hc_block<'a, B: Backend>(
     norm_p: HcNormParams,
     lowrank: u32,
 ) -> Result<B::View<'a>> {
+    // Apple Silicon Split-K=4 2-launch fused HC (`clade:DES-476` P2): 36 TGs Launch 1 + 256 TGs
+    // Launch 2, reusing unused `hc_up_v` as `hc_parts[S, 4, down_dim]` (f32).
+    if let (LinearWeight::Raw(down_q), LinearWeight::Raw(up_q)) = (&hc.down, &hc.up)
+        && pipes.can_fuse_hc_splitk4(
+            norm_p.s,
+            norm_p.hc,
+            norm_p.d,
+            lowrank,
+            down_q.bits,
+            up_q.bits,
+            down_q.group_size,
+            up_q.group_size,
+        )
+        && hc_up_v.len_bytes() >= (norm_p.s * norm_p.hc * down_q.out_dim) as usize * 4
+    {
+        let next_h = match pending {
+            Some(PendingInject::F32(px_f32, pinj)) => {
+                pipes.hc_norm_down_splitk4(
+                    batch,
+                    h_view,
+                    h_alt_view,
+                    B::reborrow(px_f32),
+                    B::reborrow(pinj),
+                    hc.hc_norm.view(),
+                    normed_v,
+                    down_q.as_view(),
+                    hc_up_v,
+                    norm_p,
+                    lowrank,
+                    true,
+                    true,
+                    hc.emit_inject,
+                )?;
+                h_alt_view
+            }
+            Some(PendingInject::Bf16(px, pinj)) => {
+                pipes.hc_norm_down_splitk4(
+                    batch,
+                    h_view,
+                    h_alt_view,
+                    B::reborrow(px),
+                    B::reborrow(pinj),
+                    hc.hc_norm.view(),
+                    normed_v,
+                    down_q.as_view(),
+                    hc_up_v,
+                    norm_p,
+                    lowrank,
+                    true,
+                    false,
+                    hc.emit_inject,
+                )?;
+                h_alt_view
+            }
+            None => {
+                pipes.hc_norm_down_splitk4(
+                    batch,
+                    h_view,
+                    h_view,
+                    B::reborrow(mixed_v),
+                    B::reborrow(inject_out_v),
+                    hc.hc_norm.view(),
+                    normed_v,
+                    down_q.as_view(),
+                    hc_up_v,
+                    norm_p,
+                    lowrank,
+                    false,
+                    false,
+                    hc.emit_inject,
+                )?;
+                h_view
+            }
+        };
+        batch.barrier()?;
+        pipes.hc_up_mix_splitk4(
+            batch,
+            hc_up_v,
+            normed_v,
+            up_q.as_view(),
+            mixed_v,
+            inject_out_v,
+            norm_p,
+            lowrank,
+            down_q.out_dim,
+            hc.emit_inject,
+        )?;
+        batch.barrier()?;
+        return Ok(next_h);
+    }
+
     if let (LinearWeight::Raw(down_q), LinearWeight::Raw(up_q)) = (&hc.down, &hc.up)
         && pipes.can_fuse_hc_inject_norm_down(
             norm_p.s,
