@@ -9,7 +9,7 @@
 #
 # Usage:
 #   curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
-#   curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.7.0 sh
+#   curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.8.0 sh
 #   curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_INSTALL_DIR=/usr/local/bin sh
 
 set -eu

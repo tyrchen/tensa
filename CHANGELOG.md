@@ -2,6 +2,32 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.8.0] - 2026-12-24
+
+Major release introducing **native Gemma 4 Dense (`E2B` / `E4B` / `12B` / `31B`) multimodal chat & reasoning**, unified multi-model chat serving across Web & Native Studio, and Metal 4.1 / CUDA bandwidth-roofline optimizations reaching **~90% of Apple Silicon memory bandwidth** on 4-bit decode.
+
+### Added
+- **Native Gemma 4 Dense Chat & Multimodal Engine (`gemma4-backbone`, `gemma4-rs`)**:
+  - Full pure-Rust (`#![forbid(unsafe_code)]`) support for **Gemma 4 E2B, E4B, 12B, and 31B** with **SigLIP Vision Tower** (`vision_tower` + MLX Q4/BF16 `embedding_projection`), hybrid sliding-window + global RoPE (`partial_rotary_factor`, `sliding_window`), Per-Layer Embeddings (`PLE`) + `layer_scalar`, KV-Shared tail layers, `logit_softcapping`, `final_logit_softcapping`, and BF16 / MLX 4-bit / 8-bit safetensors loading.
+  - Native `<|think|>\n` reasoning template alignment, streaming `<|thought|>` separation, OpenAI-compatible tool calling (`tool_calls`), `llguidance` structured JSON output, and multi-image multimodal chat turns.
+  - Unified shared `gemma4-backbone` reused by both `gemma4-rs` and `strands-decider`.
+- **Unified Multi-Model Chat Serving, CLI & Studio Integration**:
+  - `tensa-server` dispatches `/v1/chat/completions`, `/v1/responses`, and `/v1/messages` cleanly across both `qwen4` and `gemma4` with on-demand GPU residency (`0.00 GiB` idle) and `tensa pull` presets (`gemma4`, `gemma4-e2b-4bit`, `gemma4-e4b-4bit`, `gemma4-12b-4bit`, `gemma4-31b-4bit`).
+  - CLI `tensa chat --model gemma4` (including `--image` multimodal inputs) plus model switcher and image attachment support in both **Web Tensa Studio** (`apps/studio`) and **Native macOS Studio** (`apps/studio-native`).
+  - Updated READMEs (EN/ZH), inference/architecture/benchmark guides, and GitHub Pages (`index`, `inference`, `api`) to **12 model families** with a dedicated Gemma 4 Dense tab.
+
+### Performance (Metal 4.1 NAX & CUDA SM80+ Parity)
+- **Near-Roofline 4-bit Quantized Decode (~90% Memory Bandwidth on Apple M5 Pro)**:
+  - `uint2` 2-way ILP 4-bit QMV (`qmv_geglu_4b` **272.6 GB/s** = **89%** of 307 GB/s peak; LM head **253–260 GB/s**) with 8-byte alignment guards and zero register spills.
+  - GQA-grouped unrolled Split-KV SDPA (`head_dim = 256 / 512`, **4.5×** faster long-context attention) with fused logit softcapping.
+  - Fused 42 layer/PLE norms and fused `qmv_geglu_mul_{4,8}b` PLE gates eliminating **84 dispatches and barriers per token**.
+  - 24-nat filtered zero-contention histogram GPU sampler and bit-exact **GPU-chained 2-deep async decode pipeline**.
+  - Full CUDA SM80+ kernel parity across all new Gemma 4 quantized, norm, GeGLU, and Split-KV SDPA operators.
+
+### Fixed
+- **CI & Workspace Hygiene (`#146`)**:
+  - Fixed `cargo-deny` policy checks, headless GPU test gating, and workflow build speedups.
+
 ## [0.7.0] - 2026-12-24
 
 Major milestone introducing the **Zero-PyTorch Native Single-GPU Post-Training Engine**, end-to-end Zero-Python data & evaluation workflows, the **4-step Guided Fine-Tune Studio**, and Metal 4.1 / CUDA inference roofline upgrades.
