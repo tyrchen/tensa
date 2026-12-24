@@ -63,15 +63,12 @@ feature-depth = 1
 # More documentation for the advisories section can be found here:
 # https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
 [advisories]
-# The path where the advisory databases are cloned/fetched into
-#db-path = "$CARGO_HOME/advisory-dbs"
-# The url(s) of the advisory databases to use
-#db-urls = ["https://github.com/rustsec/advisory-db"]
+# Only fail on unmaintained crates referenced directly by workspace manifests;
+# real security vulnerabilities (`vulnerability`) are still denied across the entire tree.
+unmaintained = "workspace"
 # A list of advisory IDs to ignore. Note that ignored advisories will still
 # output a note when they are encountered.
-ignore = [
-  { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is a compile-time proc-macro pulled transitively by tokenizers (archived, no vulnerability)" },
-]
+ignore = []
 # If this is true, then cargo deny will use the git executable to fetch advisory database.
 # If this is false, then it uses a built-in git library.
 # Setting this to true can be helpful if you have special authentication requirements that cargo-deny does not support.
@@ -82,6 +79,7 @@ ignore = [
 # More documentation for the licenses section can be found here:
 # https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
 [licenses]
+unused-allowed-license = "allow"
 # List of explicitly allowed licenses
 # See https://spdx.org/licenses/ for list of possible licenses
 # [possible values: any SPDX 3.11 short identifier (+ optional exception)].
@@ -90,7 +88,6 @@ allow = [
   "MIT",
   "MIT-0",
   "Apache-2.0",
-  "Unicode-DFS-2016",
   "CDLA-Permissive-2.0",
   "MPL-2.0",
   "BSD-2-Clause",
@@ -99,7 +96,6 @@ allow = [
   "CC0-1.0",
   "Unicode-3.0",
   "BSL-1.0",
-  "OpenSSL",
   "Zlib",
 ]
 # The confidence threshold for detecting a license from license text.
@@ -306,6 +302,11 @@ license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
 crate = "tensa-cuda"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-lm-train"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 

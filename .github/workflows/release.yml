@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to build and publish (e.g. v0.6.0)"
+        description: "Existing git tag to build and publish (e.g. v0.7.0)"
         required: true
         type: string
 
@@ -17,6 +17,10 @@ permissions:
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
 
 jobs:
   verify-tag:
@@ -75,6 +79,29 @@ jobs:
             exit 1
           fi
 
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/studio/pnpm-lock.yaml
+
+      - name: Build embedded 10-tab Tensa Studio UI once
+        working-directory: apps/studio
+        run: pnpm install --frozen-lockfile && pnpm build
+
+      - name: Upload built Studio UI bundle for all platform builds
+        uses: actions/upload-artifact@v7
+        with:
+          name: studio-dist
+          path: apps/studio/dist
+          if-no-files-found: error
+
   build:
     needs: verify-tag
     strategy:
@@ -103,21 +130,11 @@ jobs:
         with:
           ref: ${{ needs.verify-tag.outputs.tag }}
 
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v6
+      - name: Download prebuilt Studio UI bundle
+        uses: actions/download-artifact@v8
         with:
-          version: 10
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/studio/pnpm-lock.yaml
-
-      - name: Build embedded 9-tab Tensa Studio UI
-        working-directory: apps/studio
-        run: pnpm install --frozen-lockfile && pnpm build
+          name: studio-dist
+          path: apps/studio/dist
 
       - name: Install Rust (pinned in rust-toolchain.toml)
         run: rustup toolchain install
@@ -126,14 +143,23 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
+          cache-on-failure: true
 
-      - name: Install Linux build essentials
+      - name: Ensure Linux build essentials and lld linker
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+          MISSING=""
+          for bin in gcc cmake pkg-config ld.lld; do
+            command -v "$bin" >/dev/null 2>&1 || MISSING="1"
+          done
+          if [ -n "$MISSING" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config lld
+          fi
 
       - name: Build release binary (${{ matrix.target }})
+        env:
+          RUSTFLAGS: ${{ runner.os == 'Linux' && '-C link-arg=-fuse-ld=lld' || '' }}
         run: cargo build --release --locked -p tensa-cli ${{ matrix.cargo_features }} --bin tensa
 
       - name: Smoke-test binary version
@@ -203,13 +229,13 @@ jobs:
           curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=${TAG} sh
           \`\`\`
 
-          ## Prebuilt Binaries (Embedded 9-Tab Studio UI Included)
+          ## Prebuilt Binaries (Embedded 10-Tab Studio UI Included)
 
           | Platform | Artifact | GPU Backend |
           | :--- | :--- | :--- |
-          | macOS Apple Silicon (M1–M5) | \`tensa-${TAG}-aarch64-apple-darwin.tar.gz\` | Native Metal 2/3/4 NAX |
-          | Linux x86_64 (glibc >= 2.39) | \`tensa-${TAG}-x86_64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM80+ / SM89+ Tensor Cores (dynamic \`libcuda\` / \`libnvrtc\`) |
-          | Linux ARM64 (Grace / DGX Spark) | \`tensa-${TAG}-aarch64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM80+ / SM90+ / SM120 Tensor Cores |
+          | macOS Apple Silicon (M1–M5) | \`tensa-${TAG}-aarch64-apple-darwin.tar.gz\` | Native Metal 2/3/4.1 NAX |
+          | Linux x86_64 (glibc >= 2.39) | \`tensa-${TAG}-x86_64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM75–SM90+ Tensor Cores (dynamic \`libcuda\` / \`libnvrtc\`) |
+          | Linux ARM64 (Grace / DGX Spark) | \`tensa-${TAG}-aarch64-unknown-linux-gnu-cuda.tar.gz\` | Native CUDA SM80–SM120 Tensor Cores |
 
           ### SHA-256 Checksums
 

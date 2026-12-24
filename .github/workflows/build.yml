@@ -23,8 +23,45 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      studio: ${{ steps.filter.outputs.studio }}
+      studio_native: ${{ steps.filter.outputs.studio_native }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'deny.toml'
+              - 'crates/**'
+              - 'models/**'
+              - 'apps/cli/**'
+              - '.github/workflows/build.yml'
+            studio:
+              - 'apps/studio/**'
+              - '.github/workflows/build.yml'
+            studio_native:
+              - 'apps/studio-native/**'
+              - '.github/workflows/build.yml'
+
   web:
+    needs: changes
+    if: needs.changes.outputs.studio == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -43,78 +80,58 @@ jobs:
         working-directory: apps/studio
         run: pnpm typecheck && pnpm build
 
-  build-rust:
-    runs-on: macos-15
+  quick-checks:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 10
-      - uses: actions/setup-node@v7
-        with:
-          node-version: 22
-          cache: pnpm
-          cache-dependency-path: apps/studio/pnpm-lock.yaml
-      - name: Build embedded Studio UI
-        working-directory: apps/studio
-        run: pnpm install --frozen-lockfile && pnpm build
-      - name: Install Rust (pinned in rust-toolchain.toml)
-        run: rustup toolchain install
       - name: Install nightly rustfmt
         run: rustup toolchain install nightly --profile minimal --component rustfmt
-      - name: Install nextest & cargo-deny
+      - name: Install cargo-deny
         uses: taiki-e/install-action@v2
         with:
-          tool: nextest,cargo-deny
-      - uses: Swatinem/rust-cache@v2
+          tool: cargo-deny
       - name: Check code format
         run: cargo +nightly fmt --all -- --check
-      - name: Lint and typecheck workspace (all targets)
-        run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Execute CPU-safe Rust tests (headless macOS VM has no Metal GPU)
-        run: >-
-          cargo nextest run
-          -p tensa-core
-          -p tensa-runtime
-          -p tensa-server
-          -p tensa-cli
-          -p qwen4-rs-core
-          -p qwen4-rs-reference
-          -p qwen4-rs-tokenizer
-          && cargo nextest run -p qwen4-rs-backend --lib
-      - name: Execute doc tests
-        run: >-
-          cargo test
-          -p tensa-core
-          -p tensa-runtime
-          -p qwen4-rs-core
-          -p qwen4-rs-backend
-          -p qwen4-rs-reference
-          --doc
       - name: Check dependencies (advisories, licenses, bans, sources)
         run: cargo deny check
 
   build-linux-cuda:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
     steps:
       - uses: actions/checkout@v7
-      - name: Install Linux build essentials
+      - name: Ensure Linux build essentials and lld linker
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config
+          MISSING=""
+          for bin in gcc cmake pkg-config ld.lld; do
+            command -v "$bin" >/dev/null 2>&1 || MISSING="1"
+          done
+          if [ -n "$MISSING" ]; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential cmake pkg-config lld
+          fi
       - name: Install Rust (pinned in rust-toolchain.toml)
         run: rustup toolchain install
+      - name: Install nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
       - uses: Swatinem/rust-cache@v2
         with:
           key: build-linux-cuda
+          cache-on-failure: true
       - name: Lint CUDA-enabled workspace targets on Linux
         run: >-
           cargo clippy
           -p tensa-core
           -p tensa-cuda
           -p tensa-ops
+          -p tensa-lm-train
           -p tensa-runtime
           -p tensa-server
           -p tensa-cli
@@ -126,8 +143,48 @@ jobs:
           --features cuda
           --all-targets
           -- -D warnings
+      - name: Execute CPU-safe Rust tests (with CUDA compilation)
+        run: >-
+          cargo nextest run
+          --features cuda
+          -p tensa-core
+          -p tensa-runtime
+          -p tensa-lm-train
+          -p tensa-server
+          -p tensa-cli
+          -p qwen4-rs-core
+          -p qwen4-rs-reference
+          -p qwen4-rs-tokenizer
+          && cargo nextest run --features cuda -p qwen4-rs-backend --lib
+      - name: Execute doc tests
+        run: >-
+          cargo test
+          --features cuda
+          -p tensa-core
+          -p tensa-runtime
+          -p qwen4-rs-core
+          -p qwen4-rs-backend
+          -p qwen4-rs-reference
+          --doc
+
+  build-rust:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust (pinned in rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-macos-metal
+          cache-on-failure: true
+      - name: Lint and typecheck macOS Metal workspace (all targets)
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
   studio-native:
+    needs: changes
+    if: needs.changes.outputs.studio_native == 'true'
     runs-on: macos-15
     defaults:
       run:
@@ -145,6 +202,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/studio-native -> target
+          cache-on-failure: true
       - name: Check code format
         run: cargo +nightly fmt --all -- --check
       - name: Lint all targets (pedantic)

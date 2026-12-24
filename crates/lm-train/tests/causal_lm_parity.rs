@@ -38,15 +38,25 @@ type TestBackend = tensa_cuda::CudaContext;
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 type TestBackend = tensa_metal::MetalContext;
 
-fn open_backend() -> Arc<TestBackend> {
+fn try_open_backend() -> Option<Arc<TestBackend>> {
     #[cfg(feature = "cuda")]
     {
-        Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("CudaContext"))
+        tensa_cuda::CudaContext::with_ordinal(0).ok().map(Arc::new)
     }
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     {
-        Arc::new(tensa_metal::MetalContext::new().expect("MetalContext"))
+        tensa_metal::MetalContext::new().ok().map(Arc::new)
     }
+}
+
+/// Opens the local GPU backend or skips cleanly on headless CI VMs without a GPU.
+macro_rules! require_gpu {
+    () => {
+        match try_open_backend() {
+            Some(backend) => backend,
+            None => return,
+        }
+    };
 }
 
 fn rvec(rng: &mut SplitMix64, n: usize, bound: f64) -> Vec<f64> {
@@ -232,7 +242,7 @@ fn build_synthetic_lm<B: TrainBackend>(
 
 #[test]
 fn test_should_converge_q4_qlora_8bit_adamw_lora_plus_and_roundtrip_state_and_snapshot() {
-    let dev = open_backend();
+    let dev = require_gpu!();
     let model = build_synthetic_lm(
         Arc::clone(&dev),
         CausalLmFamily::Qwen2,
@@ -330,7 +340,7 @@ fn test_should_converge_q4_qlora_8bit_adamw_lora_plus_and_roundtrip_state_and_sn
 
 #[test]
 fn test_should_train_qwen3_qk_norm_export_peft_and_merge_offline_zero_divergence() {
-    let dev = open_backend();
+    let dev = require_gpu!();
     let model = build_synthetic_lm(
         Arc::clone(&dev),
         CausalLmFamily::Qwen3,
@@ -400,7 +410,7 @@ fn test_should_train_qwen3_qk_norm_export_peft_and_merge_offline_zero_divergence
 
 #[test]
 fn test_should_match_kv_cached_sampler_logprobs_with_full_forward_zero_drift() {
-    let dev = open_backend();
+    let dev = require_gpu!();
     let model = build_synthetic_lm(
         Arc::clone(&dev),
         CausalLmFamily::Qwen2,
@@ -473,7 +483,7 @@ fn test_should_match_kv_cached_sampler_logprobs_with_full_forward_zero_drift() {
 
 #[test]
 fn test_should_optimize_zero_copy_dpo_and_generative_grpo_on_gpu() {
-    let dev = open_backend();
+    let dev = require_gpu!();
 
     // 1. DPO preference optimization (zero-copy pi_ref via apply_lora=false)
     let model_dpo = build_synthetic_lm(
@@ -742,7 +752,7 @@ fn test_should_match_pytorch_fp64_autograd_for_qwen2_and_qwen3_sft_and_linear() 
     };
     let text = std::fs::read_to_string(&path).expect("read golden json");
     let bundle: GoldenBundle = serde_json::from_str(&text).expect("parse golden json");
-    let dev = open_backend();
+    let dev = require_gpu!();
     let has_native_bf16 = dev.caps().has_native_bf16;
 
     for case in [&bundle.qwen2, &bundle.qwen3] {
@@ -909,7 +919,7 @@ fn test_should_match_pytorch_fp64_autograd_for_qwen2_and_qwen3_sft_and_linear() 
 
 #[test]
 fn test_should_match_sequential_gradients_with_packed_varlen_sft_batch() {
-    let dev = open_backend();
+    let dev = require_gpu!();
     let model = build_synthetic_lm(
         Arc::clone(&dev),
         CausalLmFamily::Qwen2,
@@ -990,7 +1000,7 @@ fn test_should_match_sequential_gradients_with_packed_varlen_sft_batch() {
 #[test]
 #[allow(clippy::disallowed_methods)]
 fn test_should_support_tied_embeddings_odd_rank_8bit_resume_and_reject_corrupt_checkpoint() {
-    let dev = open_backend();
+    let dev = require_gpu!();
     let mut base = Arc::try_unwrap(build_synthetic_lm(
         Arc::clone(&dev),
         CausalLmFamily::Llama,
@@ -1045,7 +1055,7 @@ fn test_should_support_tied_embeddings_odd_rank_8bit_resume_and_reject_corrupt_c
 
 #[test]
 fn test_should_anchor_dpo_and_grpo_kl_to_init_adapter_ref_snapshot() {
-    let dev = open_backend();
+    let dev = require_gpu!();
     let model = build_synthetic_lm(dev, CausalLmFamily::Qwen2, BaseQuantMode::Bf16, 909);
     let cfg = CausalLoraConfig {
         rank: 4,
