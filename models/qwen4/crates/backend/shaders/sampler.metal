@@ -1096,3 +1096,189 @@ kernel void gpu_mtp_verify_sample_batched_native(
         out_accepted[s] = 0u;
     }
 }
+
+// ---------------------------------------------------------------------------
+// 7. V4-P2 Lossless Stochastic Multi-Branch Tree Verification (W <= 8)
+//    Exact 3-pass deterministic-set partition sampling (`clade:DES-477` V4-P2):
+//    Given distinct draft children S_u = {x_0, ..., x_{m-1}} at tree node u
+//    (chosen solely by the draft model, independent of target p and RNG U):
+//      - Accept x_j in S_u with exact probability p(x_j) (total accept = sum_{x in S_u} p(x)).
+//      - Otherwise emit a complement token v not in S_u via Gumbel-Max with exact
+//        conditional probability p(v) / (1 - P(S_u)), giving exact marginal Pr(out == v) = p(v)!
+//    Matches Rust `#[repr(C)] SpecTreeSampleW8` (304 bytes).
+//    Grid: (width, 1, 1) threadgroups, TG: (256, 1, 1). Portable Metal 3/4/4.1.
+// ---------------------------------------------------------------------------
+
+struct SpecTreeSampleW8 {
+    uint width;
+    uint v;
+    uint use_vocab_map;
+    uint stage_salt;
+    uint child_count[8];
+    uint child_toks[8][8];
+};
+
+kernel void gpu_tree_verify_sample_w8_native(
+    const device bfloat* logits_bf16 [[buffer(0)]],
+    const device BatchedSampleSlotDesc* slot_descs [[buffer(1)]],
+    const device uint* vocab_map [[buffer(2)]],
+    device uint* out_tok_ids [[buffer(3)]],
+    constant SpecTreeSampleW8& tp [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]]
+) {
+    constexpr uint NBINS = 256u;
+    constexpr float MAX_DELTA = 16.0f;
+    constexpr float BIN_SCALE = float(NBINS - 1u) / MAX_DELTA;
+
+    uint u = tgid;
+    if (u >= tp.width || u >= 8u) return;
+
+    BatchedSampleSlotDesc sd = slot_descs[u];
+    size_t row_base = size_t(u) * size_t(tp.v);
+
+    threadgroup float sg_max[8];
+    threadgroup uint sg_idx[8];
+    threadgroup atomic_uint hist_cnt[NBINS];
+    threadgroup float hist_prob[NBINS];
+    threadgroup float tg_delta_cut;
+    threadgroup float tg_child_w[8];
+
+    // Pass 1: exact row max & argmax.
+    float my_best = -INFINITY;
+    uint my_arg = 0u;
+    for (uint i = tid; i < tp.v; i += 256u) {
+        float val = float(logits_bf16[row_base + i]);
+        if (val > my_best) {
+            my_best = val;
+            my_arg = i;
+        }
+    }
+    float max_logit = -INFINITY;
+    uint argmax_id = 0u;
+    mtp_block_argmax_kv(my_best, my_arg, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
+    uint argmax_orig = (tp.use_vocab_map != 0u && argmax_id < tp.v) ? vocab_map[argmax_id] : argmax_id;
+
+    if (sd.inv_temp <= 0.0f || !isfinite(max_logit)) {
+        if (tid == 0u) {
+            out_tok_ids[u] = argmax_orig;
+        }
+        return;
+    }
+
+    // Pass 2: 256-bin histogram -> exact top_k / top_p / min_p delta cutoff.
+    atomic_store_explicit(&hist_cnt[tid], 0u, memory_order_relaxed);
+    hist_prob[tid] = 0.0f;
+    if (tid < 8u) {
+        tg_child_w[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float min_p_cut = (sd.min_p > 0.0f && sd.min_p < 1.0f) ? (-log(sd.min_p)) : 1e9f;
+    float local_sum = 0.0f;
+    for (uint i = tid; i < tp.v; i += 256u) {
+        float val = float(logits_bf16[row_base + i]);
+        if (isfinite(val)) {
+            float delta = (max_logit - val) * sd.inv_temp;
+            local_sum += exp(-delta);
+            if (delta <= min_p_cut) {
+                uint bin = (delta >= MAX_DELTA) ? (NBINS - 1u) : uint(delta * BIN_SCALE);
+                atomic_fetch_add_explicit(&hist_cnt[bin], 1u, memory_order_relaxed);
+            }
+        }
+    }
+    float total_sum = max(mtp_block_sum(local_sum, lane, sg_id, sg_max), 1e-30f);
+
+    uint bin_c = atomic_load_explicit(&hist_cnt[tid], memory_order_relaxed);
+    hist_prob[tid] = float(bin_c) * exp(-(float(tid) + 0.5f) / BIN_SCALE);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        tg_delta_cut = mtp_histogram_cutoff(hist_cnt, hist_prob, sd.top_k, sd.top_p, total_sum, min_p_cut);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float delta_cut = tg_delta_cut;
+
+    // Pass 3 (fused): accumulate `kept_total`, capture exact target weights `tg_child_w[0..m]`
+    // for the distinct child set S_u, and simultaneously Gumbel-Max sample the exact complement
+    // token over V \ S_u in ONE pass (no Pass 4!).
+    uint m = min(tp.child_count[u], 7u);
+    uint c_tok[7];
+    #pragma clang loop unroll(full)
+    for (uint j = 0u; j < 7u; ++j) {
+        c_tok[j] = (j < m) ? tp.child_toks[u][j] : MTP_EMPTY_TOK;
+    }
+
+    float my_kept = 0.0f;
+    float best_comp_g = -INFINITY;
+    uint best_comp_tok = argmax_orig;
+    uint comp_salt = tp.stage_salt ^ 0x5A5A5A5Au;
+
+    for (uint i = tid; i < tp.v; i += 256u) {
+        float val = float(logits_bf16[row_base + i]);
+        if (isfinite(val)) {
+            float delta = (max_logit - val) * sd.inv_temp;
+            if (delta <= delta_cut) {
+                float w = exp(-delta);
+                my_kept += w;
+                uint orig = (tp.use_vocab_map != 0u) ? vocab_map[i] : i;
+                int matched = -1;
+                for (uint j = 0u; j < m; ++j) {
+                    if (orig == c_tok[j]) {
+                        matched = int(j);
+                        break;
+                    }
+                }
+                if (matched >= 0) {
+                    tg_child_w[uint(matched)] = w;
+                } else {
+                    float u_g = philox_u01(sd.rng_seed, comp_salt, orig);
+                    float g_key = -delta - log(-log(u_g));
+                    if (g_key > best_comp_g) {
+                        best_comp_g = g_key;
+                        best_comp_tok = orig;
+                    }
+                }
+            }
+        }
+    }
+
+    float kept_total = max(mtp_block_sum(my_kept, lane, sg_id, sg_max), 1e-30f);
+    float comp_max = -INFINITY;
+    uint comp_tok = argmax_orig;
+    mtp_block_argmax_kv(best_comp_g, best_comp_tok, lane, sg_id, sg_max, sg_idx, comp_max, comp_tok);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float child_sum = 0.0f;
+        uint last_pos_j = 0u;
+        for (uint j = 0u; j < m; ++j) {
+            if (tg_child_w[j] > 0.0f) {
+                child_sum += tg_child_w[j];
+                last_pos_j = j;
+            }
+        }
+        float u_acc = philox_u01(sd.rng_seed, tp.stage_salt ^ 0xA5A5A5A5u, u);
+        float target_mass = u_acc * kept_total;
+        if (child_sum > 0.0f && (target_mass < child_sum || !isfinite(comp_max))) {
+            float draw_mass = min(target_mass, child_sum);
+            float cum = 0.0f;
+            uint picked = last_pos_j;
+            for (uint j = 0u; j < m; ++j) {
+                float wj = tg_child_w[j];
+                if (wj > 0.0f) {
+                    cum += wj;
+                    if (cum >= draw_mass) {
+                        picked = j;
+                        break;
+                    }
+                }
+            }
+            out_tok_ids[u] = c_tok[picked];
+        } else {
+            out_tok_ids[u] = isfinite(comp_max) ? comp_tok : argmax_orig;
+        }
+    }
+}

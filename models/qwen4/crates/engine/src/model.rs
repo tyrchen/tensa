@@ -25,7 +25,7 @@ use qwen4_rs_backend::{
     MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
     PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
     Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
-    SpecTreeMetaW8, should_requantize_shared_tensor,
+    SpecTreeMetaW8, SpecTreeSampleW8, should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
@@ -37,6 +37,13 @@ pub(crate) struct DFlashLeviathanViews<'a, B: Backend> {
     pub(crate) draft_dist: B::View<'a>,
     pub(crate) out_accepted: B::View<'a>,
     pub(crate) sparse_m: u32,
+}
+
+/// Views for exact GPU lossless stochastic multi-branch tree verification (`W <= 8`,
+/// `clade:DES-477` V4-P2).
+pub(crate) struct DFlashTreeSampleViews<'a, B: Backend> {
+    pub(crate) slot_descs: B::View<'a>,
+    pub(crate) params: SpecTreeSampleW8,
 }
 
 /// Deferred target-cache commit/rollback carried between consecutive DFlash2 verify rounds
@@ -1791,12 +1798,25 @@ impl<B: Backend> Qwen4Model<B> {
     ///
     /// Propagates GPU backend or out-of-range errors.
     pub fn embed_row_f32(&self, token_id: u32) -> Result<Vec<f32>> {
-        extract_quant_embed_row(
+        let mut out = vec![0.0_f32; self.config.text_config.hidden_size as usize];
+        self.embed_row_f32_into(token_id, &mut out)?;
+        Ok(out)
+    }
+
+    /// Extracts one target `embed_tokens` row directly into `out` (`len == hidden_size`) with
+    /// zero heap allocation on unified-memory backends (`clade:DES-477` V4-P2).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::InvalidInput`] if `token_id` or `out.len()` is out of range.
+    pub fn embed_row_f32_into(&self, token_id: u32, out: &mut [f32]) -> Result<()> {
+        extract_quant_embed_row_into(
             &*self.ctx,
             &self.pipes,
             &self.embed,
             &self.config.text_config,
             token_id,
+            out,
         )
     }
 
@@ -10668,6 +10688,7 @@ impl<B: Backend> Qwen4Model<B> {
             dflash_capture,
             dflash_leviathan,
             None,
+            None,
         )
     }
 
@@ -10691,6 +10712,7 @@ impl<B: Backend> Qwen4Model<B> {
         compute_logits: bool,
         dflash_capture: Option<(&[usize], B::View<'_>)>,
         dflash_leviathan: Option<DFlashLeviathanViews<'_, B>>,
+        dflash_tree_sample: Option<DFlashTreeSampleViews<'_, B>>,
         spec_tree: Option<SpecTreeMetaW8>,
     ) -> Result<()> {
         if s == 0 || s > scratch.max_s {
@@ -11467,6 +11489,7 @@ impl<B: Backend> Qwen4Model<B> {
         if !need_f32_preproc
             && sampling.is_greedy()
             && dflash_leviathan.is_none()
+            && dflash_tree_sample.is_none()
             && let LinearWeight::Raw(q) = &self.lm_head
             && self.pipes.can_fuse_lm_head_argmax(proj_s, q.bits, active_v)
         {
@@ -11533,6 +11556,20 @@ impl<B: Backend> Qwen4Model<B> {
                 prob_dst,
                 c2o,
                 sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, true, step_seed),
+            )?;
+        } else if let Some(ts) = dflash_tree_sample
+            && !sampling.is_greedy()
+            && proj_s >= 1
+        {
+            // V4-P2 lossless 3-pass exact deterministic-set stochastic tree verification (`W <= 8`,
+            // `clade:DES-477`): preserves exact target distribution `p(v)` at every tree node!
+            self.pipes.tree_verify_sample_w8(
+                batch,
+                logits_v,
+                ts.slot_descs,
+                c2o,
+                out_tok_ids,
+                ts.params,
             )?;
         } else if let Some(lev) = dflash_leviathan
             && !sampling.is_greedy()
@@ -12111,15 +12148,32 @@ impl<B: Backend> Qwen4Model<B> {
 
         let mut total_draft_ms = 0.0_f64;
         let mut total_verify_ms = 0.0_f64;
+        // Reusable per-cycle host scratch eliminating heap churn (`clade:DES-477` V4-P2).
+        let mut anchor_emb = vec![0.0_f32; tc.hidden_size as usize];
+        let mut verify_ids_arr = [0_i32; DFLASH2_MAX_BLOCK];
+        let mut slot_descs_arr = [BatchedSampleSlotDesc::default(); DFLASH2_MAX_BLOCK];
+        let mut target_preds_arr = [0_u32; DFLASH2_MAX_BLOCK];
+        let mut acc_flags_arr = [0_u32; DFLASH2_MAX_BLOCK];
+        let mut prev_qsa_offsets = vec![0_u32; cache.layers.len()];
+        let mut cap_host_scratch = vec![0_u16; max_block * concat_dim];
+        let mut cap_gathered_scratch = Vec::with_capacity(max_block * concat_dim);
 
         while out_tokens.len() < max_new_tokens {
             let rem = max_new_tokens - out_tokens.len();
             let max_d = rem.saturating_sub(1).min(df.max_drafts());
+            let use_stoch_tree = max_d > 1
+                && !sampling.is_greedy()
+                && !sampling.has_penalties()
+                && df.use_stoch_tree()
+                && self.pipes.has_tree_verify_sample()
+                && self.can_use_spec_tree(&cache, max_d);
             let use_leviathan = max_d > 0
+                && !use_stoch_tree
                 && df.has_gpu_selector()
                 && !sampling.is_greedy()
                 && !sampling.has_penalties();
-            let allow_tree = sampling.is_greedy() && self.can_use_spec_tree(&cache, max_d);
+            let allow_tree =
+                (sampling.is_greedy() && self.can_use_spec_tree(&cache, max_d)) || use_stoch_tree;
 
             // 1. Draft batch overlapping deferred GDN/PLE/QSA commit (touches ONLY target `cache`)
             //    concurrently with DFlash2 RING8 + GPU selector/lattice (touches ONLY `df_sess`),
@@ -12128,7 +12182,7 @@ impl<B: Backend> Qwen4Model<B> {
             let selector_seed = next_seed();
             let commit_for_draft = pending_commit.take();
             let proposal = if max_d > 0 {
-                let anchor_emb = self.embed_row_f32(last_tok)?;
+                self.embed_row_f32_into(last_tok, &mut anchor_emb)?;
                 df.propose_tree_or_chain(
                     &*self.ctx,
                     &self.pipes,
@@ -12138,7 +12192,7 @@ impl<B: Backend> Qwen4Model<B> {
                     &self.lm_head,
                     self.vocab_map.as_deref(),
                     max_d,
-                    if use_leviathan {
+                    if use_leviathan || use_stoch_tree {
                         sampling
                     } else {
                         SamplingConfig::default()
@@ -12164,47 +12218,47 @@ impl<B: Backend> Qwen4Model<B> {
             };
             total_draft_ms += t_d.elapsed().as_secs_f64() * 1e3;
 
-            let (k, verify_ids, spec_tree_opt) = match &proposal {
+            let (k, verify_len, spec_tree_opt, tree_sample_params) = match &proposal {
                 DraftProposal::Chain(proposed) => {
-                    let mut vids = Vec::with_capacity(1 + proposed.len());
-                    vids.push(i32::try_from(last_tok).unwrap_or(0));
-                    for &t in proposed {
-                        vids.push(i32::try_from(t).unwrap_or(0));
+                    verify_ids_arr[0] = i32::try_from(last_tok).unwrap_or(0);
+                    for (j, &t) in proposed.iter().enumerate() {
+                        verify_ids_arr[j + 1] = i32::try_from(t).unwrap_or(0);
                     }
-                    (proposed.len(), vids, None)
+                    (proposed.len(), 1 + proposed.len(), None, None)
                 }
                 DraftProposal::Tree(tree) => {
-                    let vids: Vec<i32> = tree
-                        .tokens
-                        .iter()
-                        .map(|&t| i32::try_from(t).unwrap_or(0))
-                        .collect();
-                    (tree.n_nodes(), vids, Some(tree.to_meta()))
+                    let w = tree.width();
+                    for (j, &t) in tree.tokens.iter().enumerate() {
+                        verify_ids_arr[j] = i32::try_from(t).unwrap_or(0);
+                    }
+                    let meta_opt = (!tree.is_chain()).then(|| tree.to_meta());
+                    let samp_opt = (!sampling.is_greedy()).then(|| {
+                        tree.to_sample_w8(self.active_vocab(), self.vocab_c2o().is_some(), 0x42)
+                    });
+                    (tree.n_nodes(), w, meta_opt, samp_opt)
                 }
             };
-            let verify_len = verify_ids.len();
-            ids_buf.write_slice(&verify_ids)?;
-            if use_leviathan && k > 0 && spec_tree_opt.is_none() {
-                let descs: Vec<BatchedSampleSlotDesc> = (0..verify_len)
-                    .map(|_| BatchedSampleSlotDesc {
+            let verify_ids = &verify_ids_arr[..verify_len];
+            ids_buf.write_slice(verify_ids)?;
+            if (use_leviathan && k > 0 && spec_tree_opt.is_none()) || tree_sample_params.is_some() {
+                for desc in &mut slot_descs_arr[..verify_len] {
+                    *desc = BatchedSampleSlotDesc {
                         inv_temp: 1.0 / sampling.temperature,
                         top_p: sampling.top_p,
                         min_p: sampling.min_p,
                         top_k: sampling.top_k,
                         rng_seed: next_seed(),
                         ..BatchedSampleSlotDesc::default()
-                    })
-                    .collect();
-                slot_descs_buf.write_slice(&descs)?;
+                    };
+                }
+                slot_descs_buf.write_slice(&slot_descs_arr[..verify_len])?;
             }
 
             // Snapshot pre-verify offsets for exact partial-accept / tree-branch rewind.
             let prev_processed = cache.processed_tokens;
-            let prev_qsa_offsets: Vec<u32> = cache
-                .layers
-                .iter()
-                .map(|lc| lc.qsa_offset().unwrap_or(0))
-                .collect();
+            for (dst, lc) in prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
+                *dst = lc.qsa_offset().unwrap_or(0);
+            }
 
             let t_v = Instant::now();
             let mut batch = self.begin_decode_batch()?;
@@ -12219,8 +12273,12 @@ impl<B: Backend> Qwen4Model<B> {
                 batch.barrier()?;
             }
             let verify_seed = next_seed();
+            let tree_sample = tree_sample_params.map(|params| DFlashTreeSampleViews {
+                slot_descs: slot_descs_buf.view(),
+                params,
+            });
             let leviathan =
-                (use_leviathan && k > 0 && spec_tree_opt.is_none()).then(|| DFlashLeviathanViews {
+                (use_leviathan && k > 0 && tree_sample.is_none()).then(|| DFlashLeviathanViews {
                     slot_descs: slot_descs_buf.view(),
                     draft_ids: df_sess.s_draft_ids.view(),
                     draft_dist: df_sess.s_draft_dist.view(),
@@ -12245,6 +12303,7 @@ impl<B: Backend> Qwen4Model<B> {
                 true,
                 Some((cap_ids, cap_buf.view())),
                 leviathan,
+                tree_sample,
                 spec_tree_opt,
             )?;
             total_enc_us += t_v.elapsed().as_secs_f64() * 1e6;
@@ -12252,15 +12311,15 @@ impl<B: Backend> Qwen4Model<B> {
             let verify_ms = (t_v.elapsed().as_secs_f64() * 1e3) as f32;
             total_verify_ms += f64::from(verify_ms);
 
-            let mut target_preds = vec![0_u32; verify_len];
-            out_tok_buf.read_into(&mut target_preds)?;
+            let target_preds = &mut target_preds_arr[..verify_len];
+            out_tok_buf.read_into(target_preds)?;
 
             let accepted_rows: Vec<u32> = match &proposal {
                 DraftProposal::Chain(proposed) => {
                     let mut accepted = 0_usize;
                     if use_leviathan && k > 0 {
-                        let mut acc_flags = vec![0_u32; k];
-                        accepted_buf.read_into(&mut acc_flags)?;
+                        let acc_flags = &mut acc_flags_arr[..k];
+                        accepted_buf.read_into(acc_flags)?;
                         while accepted < k && acc_flags[accepted] != 0 {
                             accepted += 1;
                         }
@@ -12272,8 +12331,10 @@ impl<B: Backend> Qwen4Model<B> {
                     (0..=(accepted as u32)).collect()
                 }
                 DraftProposal::Tree(tree) => {
-                    tree_cycles += 1;
-                    let (rows, _bonus) = tree.walk(&target_preds);
+                    if !tree.is_chain() {
+                        tree_cycles += 1;
+                    }
+                    let (rows, _bonus) = tree.walk(target_preds);
                     rows
                 }
             };
@@ -12292,27 +12353,43 @@ impl<B: Backend> Qwen4Model<B> {
                                 prev_processed,
                                 committed_len as u32,
                             );
-                            rollback_ids_buf.write_slice(&verify_ids)?;
+                            rollback_ids_buf.write_slice(verify_ids)?;
                             pending_commit = Some(PendingDFlashCommit::Chain(committed_len as u32));
                         }
                     }
                     DraftProposal::Tree(tree) => {
-                        let (commit_meta, needs_kv_compact) = tree.commit_meta(&accepted_rows);
-                        if needs_kv_compact {
-                            side_branch_accepts += 1;
+                        if tree.is_chain() {
+                            if accepted == k {
+                                Self::swap_commit_verify_state(&mut cache, &mut trace);
+                            } else {
+                                Self::apply_partial_qsa_rollback(
+                                    &mut cache,
+                                    &prev_qsa_offsets,
+                                    prev_processed,
+                                    committed_len as u32,
+                                );
+                                rollback_ids_buf.write_slice(verify_ids)?;
+                                pending_commit =
+                                    Some(PendingDFlashCommit::Chain(committed_len as u32));
+                            }
+                        } else {
+                            let (commit_meta, needs_kv_compact) = tree.commit_meta(&accepted_rows);
+                            if needs_kv_compact {
+                                side_branch_accepts += 1;
+                            }
+                            Self::apply_partial_qsa_rollback(
+                                &mut cache,
+                                &prev_qsa_offsets,
+                                prev_processed,
+                                committed_len as u32,
+                            );
+                            rollback_ids_buf.write_slice(verify_ids)?;
+                            pending_commit = Some(PendingDFlashCommit::Tree {
+                                meta: commit_meta,
+                                prev_qsa_offsets: prev_qsa_offsets.clone(),
+                                needs_kv_compact,
+                            });
                         }
-                        Self::apply_partial_qsa_rollback(
-                            &mut cache,
-                            &prev_qsa_offsets,
-                            prev_processed,
-                            committed_len as u32,
-                        );
-                        rollback_ids_buf.write_slice(&verify_ids)?;
-                        pending_commit = Some(PendingDFlashCommit::Tree {
-                            meta: commit_meta,
-                            prev_qsa_offsets,
-                            needs_kv_compact,
-                        });
                     }
                 }
                 df_sess.observe_verify(k, accepted, verify_ms);
@@ -12324,18 +12401,19 @@ impl<B: Backend> Qwen4Model<B> {
                 .enumerate()
                 .all(|(i, &r)| r == (i as u32));
             if is_contiguous_prefix {
-                let mut cap_host = vec![0_u16; committed_len * concat_dim];
-                cap_buf.read_into(&mut cap_host)?;
-                df_sess.push_captured_bf16(&cap_host)?;
+                let n = committed_len * concat_dim;
+                cap_buf.read_into(&mut cap_host_scratch[..n])?;
+                df_sess.push_captured_bf16(&cap_host_scratch[..n])?;
             } else {
-                let mut cap_all = vec![0_u16; verify_len * concat_dim];
-                cap_buf.read_into(&mut cap_all)?;
-                let mut cap_gathered = Vec::with_capacity(committed_len * concat_dim);
+                let n_all = verify_len * concat_dim;
+                cap_buf.read_into(&mut cap_host_scratch[..n_all])?;
+                cap_gathered_scratch.clear();
                 for &r in &accepted_rows {
                     let off = (r as usize) * concat_dim;
-                    cap_gathered.extend_from_slice(&cap_all[off..off + concat_dim]);
+                    cap_gathered_scratch
+                        .extend_from_slice(&cap_host_scratch[off..off + concat_dim]);
                 }
-                df_sess.push_captured_bf16(&cap_gathered)?;
+                df_sess.push_captured_bf16(&cap_gathered_scratch)?;
             }
 
             cycles += 1;
@@ -17050,6 +17128,19 @@ fn extract_quant_embed_row<B: Backend>(
     tc: &TextConfig,
     token_id: u32,
 ) -> Result<Vec<f32>> {
+    let mut out = vec![0.0_f32; tc.hidden_size as usize];
+    extract_quant_embed_row_into(ctx, pipes, embed, tc, token_id, &mut out)?;
+    Ok(out)
+}
+
+fn extract_quant_embed_row_into<B: Backend>(
+    ctx: &B,
+    pipes: &Qwen4Kernels<B>,
+    embed: &QuantWeight<B>,
+    tc: &TextConfig,
+    token_id: u32,
+    out: &mut [f32],
+) -> Result<()> {
     if token_id >= embed.out_dim {
         return Err(EngineError::InvalidInput(format!(
             "embed token_id {token_id} out of range (vocab {})",
@@ -17057,6 +17148,12 @@ fn extract_quant_embed_row<B: Backend>(
         )));
     }
     let d = tc.hidden_size as usize;
+    if out.len() != d {
+        return Err(EngineError::InvalidInput(format!(
+            "embed_row_f32_into output len {} != hidden_size {d}",
+            out.len()
+        )));
+    }
     let tok = token_id as usize;
     if matches!(embed.bits, 0 | 4 | 6 | 8)
         && let Ok(wq_all) = embed.w_q.as_bytes()
@@ -17064,12 +17161,11 @@ fn extract_quant_embed_row<B: Backend>(
         if embed.bits == 0 {
             let off = tok * d * 2;
             if let Some(row) = wq_all.get(off..off + d * 2) {
-                let mut out = Vec::with_capacity(d);
-                for c in 0..d {
+                for (c, slot) in out.iter_mut().enumerate() {
                     let bits = u16::from_le_bytes([row[2 * c], row[2 * c + 1]]);
-                    out.push(half::bf16::from_bits(bits).to_f32());
+                    *slot = half::bf16::from_bits(bits).to_f32();
                 }
-                return Ok(out);
+                return Ok(());
             }
         } else if let (Ok(sc_all), Ok(bi_all)) = (embed.scales.as_bytes(), embed.biases.as_bytes())
         {
@@ -17083,8 +17179,7 @@ fn extract_quant_embed_row<B: Backend>(
                 sc_all.get(sb_off..sb_off + n_groups * 2),
                 bi_all.get(sb_off..sb_off + n_groups * 2),
             ) {
-                let mut out = Vec::with_capacity(d);
-                for c in 0..d {
+                for (c, slot) in out.iter_mut().enumerate() {
                     let q = match embed.bits {
                         8 => u32::from(row[c]),
                         4 => {
@@ -17117,9 +17212,9 @@ fn extract_quant_embed_row<B: Backend>(
                     ]))
                     .to_f32();
                     let bf = half::bf16::from_f32((q as f32).mul_add(sc, bi));
-                    out.push(bf.to_f32());
+                    *slot = bf.to_f32();
                 }
-                return Ok(out);
+                return Ok(());
             }
         }
     }
@@ -17149,8 +17244,8 @@ fn extract_quant_embed_row<B: Backend>(
     batch.commit_and_wait()?;
     let mut raw = vec![0_u16; d];
     out_buf.read_into(&mut raw)?;
-    Ok(raw
-        .into_iter()
-        .map(|bits| half::bf16::from_bits(bits).to_f32())
-        .collect())
+    for (slot, bits) in out.iter_mut().zip(raw) {
+        *slot = half::bf16::from_bits(bits).to_f32();
+    }
+    Ok(())
 }

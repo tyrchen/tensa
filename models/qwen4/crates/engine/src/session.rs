@@ -18,8 +18,8 @@ use crate::{
     dflash2::{DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Session, DraftProposal},
     error::{EngineError, Result},
     model::{
-        BatchedMtpSlotOutcome, BatchedSlotSampling, DFlashLeviathanViews, PendingDFlashCommit,
-        Qwen4Model,
+        BatchedMtpSlotOutcome, BatchedSlotSampling, DFlashLeviathanViews, DFlashTreeSampleViews,
+        PendingDFlashCommit, Qwen4Model,
     },
     mtp::{
         AdaptiveDraftVocab, DegenerateLoopDetector, DinkelbachDepthModel, GrammarDriver,
@@ -140,6 +140,11 @@ struct DFlash2DecodeState<B: Backend> {
     keep_ctx: usize,
     last_committed_tok: u32,
     pending_rollback: Option<PendingDFlashCommit>,
+    /// Pre-allocated per-cycle host scratch eliminating heap allocations (`clade:DES-477` V4-P2).
+    anchor_emb: Vec<f32>,
+    prev_qsa_offsets: Vec<u32>,
+    cap_host_scratch: Vec<u16>,
+    cap_gathered_scratch: Vec<u16>,
     total_drafted: usize,
     total_accepted: usize,
     verify_cycles: usize,
@@ -987,6 +992,10 @@ impl<B: Backend> StreamSession<B> {
                         keep_ctx: df_keep_ctx,
                         last_committed_tok: first_tok,
                         pending_rollback: None,
+                        anchor_emb: vec![0.0_f32; tc.hidden_size as usize],
+                        prev_qsa_offsets: vec![0_u32; cache.layers.len()],
+                        cap_host_scratch: vec![0_u16; max_block * concat_dim],
+                        cap_gathered_scratch: Vec::with_capacity(max_block * concat_dim),
                         total_drafted: 0,
                         total_accepted: 0,
                         verify_cycles: 0,
@@ -1720,6 +1729,11 @@ impl<B: Backend> StreamSession<B> {
                 let mut finish_reason: Option<FinishReason> = None;
                 let mut cycles_this_step = 0_usize;
 
+                let mut verify_ids_arr = [0_i32; DFLASH2_MAX_BLOCK];
+                let mut slot_descs_arr = [BatchedSampleSlotDesc::default(); DFLASH2_MAX_BLOCK];
+                let mut target_preds_arr = [0_u32; DFLASH2_MAX_BLOCK];
+                let mut acc_flags_arr = [0_u32; DFLASH2_MAX_BLOCK];
+
                 while self.generated_ids.len() < self.max_new_tokens && cycles_this_step < budget {
                     if cancel.load(Ordering::Relaxed) {
                         finish_reason = Some(FinishReason::Cancelled);
@@ -1739,27 +1753,35 @@ impl<B: Backend> StreamSession<B> {
                     }
                     let rem = self.max_new_tokens - self.generated_ids.len();
                     let max_d = rem.saturating_sub(1).min(df.max_drafts());
+                    let use_stoch_tree = max_d > 1
+                        && !self.sampling.is_greedy()
+                        && !self.sampling.has_penalties()
+                        && df.use_stoch_tree()
+                        && model.pipes.has_tree_verify_sample()
+                        && model.can_use_spec_tree(cache, max_d);
                     let use_leviathan = max_d > 0
+                        && !use_stoch_tree
                         && df.has_gpu_selector()
                         && !self.sampling.is_greedy()
                         && !self.sampling.has_penalties();
-                    let allow_tree =
-                        self.sampling.is_greedy() && model.can_use_spec_tree(cache, max_d);
+                    let allow_tree = (self.sampling.is_greedy()
+                        && model.can_use_spec_tree(cache, max_d))
+                        || use_stoch_tree;
 
                     let selector_seed = self.next_seed();
                     let commit_for_draft = st.pending_rollback.take();
                     let proposal = if max_d > 0 {
-                        let anchor_emb = model.embed_row_f32(st.last_committed_tok)?;
+                        model.embed_row_f32_into(st.last_committed_tok, &mut st.anchor_emb)?;
                         df.propose_tree_or_chain(
                             model.ctx(),
                             &model.pipes,
                             &mut st.df_sess,
                             st.last_committed_tok,
-                            &anchor_emb,
+                            &st.anchor_emb,
                             &model.lm_head,
                             model.vocab_map.as_deref(),
                             max_d,
-                            if use_leviathan {
+                            if use_leviathan || use_stoch_tree {
                                 self.sampling
                             } else {
                                 SamplingConfig::default()
@@ -1784,46 +1806,53 @@ impl<B: Backend> StreamSession<B> {
                         DraftProposal::Chain(Vec::new())
                     };
 
-                    let (k, verify_ids, spec_tree_opt) = match &proposal {
+                    let (k, verify_len, spec_tree_opt, tree_sample_params) = match &proposal {
                         DraftProposal::Chain(proposed) => {
-                            let mut vids = Vec::with_capacity(1 + proposed.len());
-                            vids.push(i32::try_from(st.last_committed_tok).unwrap_or(0));
-                            for &t in proposed {
-                                vids.push(i32::try_from(t).unwrap_or(0));
+                            verify_ids_arr[0] = i32::try_from(st.last_committed_tok).unwrap_or(0);
+                            for (j, &t) in proposed.iter().enumerate() {
+                                verify_ids_arr[j + 1] = i32::try_from(t).unwrap_or(0);
                             }
-                            (proposed.len(), vids, None)
+                            (proposed.len(), 1 + proposed.len(), None, None)
                         }
                         DraftProposal::Tree(tree) => {
-                            let vids: Vec<i32> = tree
-                                .tokens
-                                .iter()
-                                .map(|&t| i32::try_from(t).unwrap_or(0))
-                                .collect();
-                            (tree.n_nodes(), vids, Some(tree.to_meta()))
+                            let w = tree.width();
+                            for (j, &t) in tree.tokens.iter().enumerate() {
+                                verify_ids_arr[j] = i32::try_from(t).unwrap_or(0);
+                            }
+                            let meta_opt = (!tree.is_chain()).then(|| tree.to_meta());
+                            let samp_opt = (!self.sampling.is_greedy()).then(|| {
+                                tree.to_sample_w8(
+                                    model.active_vocab(),
+                                    model.vocab_map.is_some(),
+                                    0x42,
+                                )
+                            });
+                            (tree.n_nodes(), w, meta_opt, samp_opt)
                         }
                     };
-                    let verify_len = verify_ids.len();
-                    st.ids_buf.write_slice(&verify_ids)?;
-                    if use_leviathan && k > 0 && spec_tree_opt.is_none() {
-                        let descs: Vec<BatchedSampleSlotDesc> = (0..verify_len)
-                            .map(|_| BatchedSampleSlotDesc {
+                    let verify_ids = &verify_ids_arr[..verify_len];
+                    st.ids_buf.write_slice(verify_ids)?;
+                    if (use_leviathan && k > 0 && spec_tree_opt.is_none())
+                        || tree_sample_params.is_some()
+                    {
+                        for desc in &mut slot_descs_arr[..verify_len] {
+                            *desc = BatchedSampleSlotDesc {
                                 inv_temp: 1.0 / self.sampling.temperature,
                                 top_p: self.sampling.top_p,
                                 min_p: self.sampling.min_p,
                                 top_k: self.sampling.top_k,
                                 rng_seed: self.next_seed(),
                                 ..BatchedSampleSlotDesc::default()
-                            })
-                            .collect();
-                        st.slot_descs_buf.write_slice(&descs)?;
+                            };
+                        }
+                        st.slot_descs_buf
+                            .write_slice(&slot_descs_arr[..verify_len])?;
                     }
 
                     let prev_processed = cache.processed_tokens;
-                    let prev_qsa_offsets: Vec<u32> = cache
-                        .layers
-                        .iter()
-                        .map(|lc| lc.qsa_offset().unwrap_or(0))
-                        .collect();
+                    for (dst, lc) in st.prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
+                        *dst = lc.qsa_offset().unwrap_or(0);
+                    }
 
                     let verify_seed = self.next_seed();
                     let t_v = Instant::now();
@@ -1838,16 +1867,19 @@ impl<B: Backend> StreamSession<B> {
                         )?;
                         batch.barrier()?;
                     }
-                    let leviathan =
-                        (use_leviathan && k > 0 && spec_tree_opt.is_none()).then(|| {
-                            DFlashLeviathanViews {
-                                slot_descs: st.slot_descs_buf.view(),
-                                draft_ids: st.df_sess.s_draft_ids.view(),
-                                draft_dist: st.df_sess.s_draft_dist.view(),
-                                out_accepted: st.accepted_buf.view(),
-                                sparse_m: DFLASH2_SPARSE_M as u32,
-                            }
-                        });
+                    let tree_sample = tree_sample_params.map(|params| DFlashTreeSampleViews {
+                        slot_descs: st.slot_descs_buf.view(),
+                        params,
+                    });
+                    let leviathan = (use_leviathan && k > 0 && tree_sample.is_none()).then(|| {
+                        DFlashLeviathanViews {
+                            slot_descs: st.slot_descs_buf.view(),
+                            draft_ids: st.df_sess.s_draft_ids.view(),
+                            draft_dist: st.df_sess.s_draft_dist.view(),
+                            out_accepted: st.accepted_buf.view(),
+                            sparse_m: DFLASH2_SPARSE_M as u32,
+                        }
+                    });
                     model.encode_forward_with_verify_tree(
                         &mut batch,
                         st.ids_buf.view(),
@@ -1866,19 +1898,20 @@ impl<B: Backend> StreamSession<B> {
                         true,
                         Some((cap_ids, st.cap_buf.view())),
                         leviathan,
+                        tree_sample,
                         spec_tree_opt,
                     )?;
                     batch.commit_and_wait()?;
                     let verify_ms = (t_v.elapsed().as_secs_f64() * 1e3) as f32;
 
-                    let mut target_preds = vec![0_u32; verify_len];
-                    st.out_tok_buf.read_into(&mut target_preds)?;
+                    let target_preds = &mut target_preds_arr[..verify_len];
+                    st.out_tok_buf.read_into(target_preds)?;
                     let accepted_rows: Vec<u32> = match &proposal {
                         DraftProposal::Chain(proposed) => {
                             let mut accepted = 0_usize;
                             if use_leviathan && k > 0 {
-                                let mut acc_flags = vec![0_u32; k];
-                                st.accepted_buf.read_into(&mut acc_flags)?;
+                                let acc_flags = &mut acc_flags_arr[..k];
+                                st.accepted_buf.read_into(acc_flags)?;
                                 while accepted < k && acc_flags[accepted] != 0 {
                                     accepted += 1;
                                 }
@@ -1890,7 +1923,7 @@ impl<B: Backend> StreamSession<B> {
                             (0..=(accepted as u32)).collect()
                         }
                         DraftProposal::Tree(tree) => {
-                            let (rows, _bonus) = tree.walk(&target_preds);
+                            let (rows, _bonus) = tree.walk(target_preds);
                             rows
                         }
                     };
@@ -1908,30 +1941,49 @@ impl<B: Backend> StreamSession<B> {
                                 } else {
                                     Qwen4Model::apply_partial_qsa_rollback(
                                         cache,
-                                        &prev_qsa_offsets,
+                                        &st.prev_qsa_offsets,
                                         prev_processed,
                                         committed_len as u32,
                                     );
-                                    st.rollback_ids_buf.write_slice(&verify_ids)?;
+                                    st.rollback_ids_buf.write_slice(verify_ids)?;
                                     st.pending_rollback =
                                         Some(PendingDFlashCommit::Chain(committed_len as u32));
                                 }
                             }
                             DraftProposal::Tree(tree) => {
-                                let (commit_meta, needs_kv_compact) =
-                                    tree.commit_meta(&accepted_rows);
-                                Qwen4Model::apply_partial_qsa_rollback(
-                                    cache,
-                                    &prev_qsa_offsets,
-                                    prev_processed,
-                                    committed_len as u32,
-                                );
-                                st.rollback_ids_buf.write_slice(&verify_ids)?;
-                                st.pending_rollback = Some(PendingDFlashCommit::Tree {
-                                    meta: commit_meta,
-                                    prev_qsa_offsets,
-                                    needs_kv_compact,
-                                });
+                                if tree.is_chain() {
+                                    if accepted == k {
+                                        Qwen4Model::swap_commit_verify_state(
+                                            cache,
+                                            &mut st.verify_trace,
+                                        );
+                                    } else {
+                                        Qwen4Model::apply_partial_qsa_rollback(
+                                            cache,
+                                            &st.prev_qsa_offsets,
+                                            prev_processed,
+                                            committed_len as u32,
+                                        );
+                                        st.rollback_ids_buf.write_slice(verify_ids)?;
+                                        st.pending_rollback =
+                                            Some(PendingDFlashCommit::Chain(committed_len as u32));
+                                    }
+                                } else {
+                                    let (commit_meta, needs_kv_compact) =
+                                        tree.commit_meta(&accepted_rows);
+                                    Qwen4Model::apply_partial_qsa_rollback(
+                                        cache,
+                                        &st.prev_qsa_offsets,
+                                        prev_processed,
+                                        committed_len as u32,
+                                    );
+                                    st.rollback_ids_buf.write_slice(verify_ids)?;
+                                    st.pending_rollback = Some(PendingDFlashCommit::Tree {
+                                        meta: commit_meta,
+                                        prev_qsa_offsets: st.prev_qsa_offsets.clone(),
+                                        needs_kv_compact,
+                                    });
+                                }
                             }
                         }
                         st.df_sess.observe_verify(k, accepted, verify_ms);
@@ -1947,22 +1999,25 @@ impl<B: Backend> StreamSession<B> {
                         .iter()
                         .enumerate()
                         .all(|(i, &r)| r == (i as u32));
-                    let cap_host = if is_contiguous_prefix {
-                        let mut buf = vec![0_u16; committed_len * concat_dim];
-                        st.cap_buf.read_into(&mut buf)?;
-                        buf
+                    if is_contiguous_prefix {
+                        let n = committed_len * concat_dim;
+                        st.cap_buf.read_into(&mut st.cap_host_scratch[..n])?;
+                        st.df_sess.push_captured_bf16(&st.cap_host_scratch[..n])?;
+                        st.tail_ctx
+                            .push_features(&st.cap_host_scratch[..n], st.keep_ctx);
                     } else {
-                        let mut cap_all = vec![0_u16; verify_len * concat_dim];
-                        st.cap_buf.read_into(&mut cap_all)?;
-                        let mut gathered = Vec::with_capacity(committed_len * concat_dim);
+                        let n_all = verify_len * concat_dim;
+                        st.cap_buf.read_into(&mut st.cap_host_scratch[..n_all])?;
+                        st.cap_gathered_scratch.clear();
                         for &r in &accepted_rows {
                             let off = (r as usize) * concat_dim;
-                            gathered.extend_from_slice(&cap_all[off..off + concat_dim]);
+                            st.cap_gathered_scratch
+                                .extend_from_slice(&st.cap_host_scratch[off..off + concat_dim]);
                         }
-                        gathered
-                    };
-                    st.df_sess.push_captured_bf16(&cap_host)?;
-                    st.tail_ctx.push_features(&cap_host, st.keep_ctx);
+                        st.df_sess.push_captured_bf16(&st.cap_gathered_scratch)?;
+                        st.tail_ctx
+                            .push_features(&st.cap_gathered_scratch, st.keep_ctx);
+                    }
                     st.tail_ctx.aligned_processed = cache.processed_tokens;
 
                     st.verify_cycles += 1;

@@ -1652,22 +1652,25 @@ kernel void dflash_selector_lattice_i8(
 
     if (lane == 0u) {
         ulong row_base = (ulong(pos) * 16u + ulong(p_idx)) * 16u;
+        float scale_t = (p.inv_temp > 0.0f) ? p.inv_temp : 1.0f;
         float max_s = -INFINITY;
         for (uint c = 0u; c < k_lim; ++c) {
-            max_s = max(max_s, tg_sc[c]);
+            if (isfinite(tg_sc[c])) {
+                max_s = max(max_s, tg_sc[c] * scale_t);
+            }
         }
         float sum_e = 0.0f;
         if (isfinite(max_s)) {
             for (uint c = 0u; c < k_lim; ++c) {
                 if (isfinite(tg_sc[c])) {
-                    sum_e += exp(tg_sc[c] - max_s);
+                    sum_e += exp(tg_sc[c] * scale_t - max_s);
                 }
             }
         }
         float lse = (sum_e > 0.0f) ? (max_s + log(sum_e)) : 0.0f;
         for (uint c = 0u; c < 16u; ++c) {
             if (c < k_lim && isfinite(tg_sc[c]) && sum_e > 0.0f) {
-                out_logprobs[row_base + c] = tg_sc[c] - lse;
+                out_logprobs[row_base + c] = tg_sc[c] * scale_t - lse;
             } else {
                 out_logprobs[row_base + c] = -1e30f;
             }

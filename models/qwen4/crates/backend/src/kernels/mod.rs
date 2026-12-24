@@ -30,7 +30,7 @@ use crate::{
         DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
         DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
         IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaParams, QsaRemapParams,
-        RequantParams, SampleParams, SpecTreeMetaW8,
+        RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -66,6 +66,7 @@ struct P4AdvancedKernels<B: Backend> {
     qsa_dense_prefill_nax: Option<B::Kernel>,
     qsa_indexed_prefill_nax: Option<B::Kernel>,
     use_qsa_nax: bool,
+    tree_verify_sample_w8: Option<B::Kernel>,
 }
 
 impl<B: Backend> P4AdvancedKernels<B> {
@@ -123,6 +124,7 @@ impl<B: Backend> P4AdvancedKernels<B> {
         let use_qsa_nax = !std::env::var("TENSA_QSA_NAX")
             .ok()
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        let tree_verify_sample_w8 = lib.kernel("gpu_tree_verify_sample_w8_native").ok();
 
         Ok(Self {
             gdn_wy_solve,
@@ -140,6 +142,7 @@ impl<B: Backend> P4AdvancedKernels<B> {
             qsa_dense_prefill_nax,
             qsa_indexed_prefill_nax,
             use_qsa_nax,
+            tree_verify_sample_w8,
         })
     }
 }
@@ -1980,6 +1983,52 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(4, &params)?;
         batch.set_bytes(5, &tree)?;
         batch.dispatch_threads((32, new_blocks as usize, 1), (32, 1, 1))
+    }
+
+    /// Returns `true` when lossless stochastic multi-branch tree verification (`W <= 8`) is loaded.
+    #[must_use]
+    pub const fn has_tree_verify_sample(&self) -> bool {
+        self.p4.tree_verify_sample_w8.is_some()
+    }
+
+    /// Encodes 3-pass exact multi-branch deterministic-set stochastic tree verification (`W <= 8`,
+    /// `clade:DES-477` V4-P2), preserving exact target sampling distribution `p(v)` at every node.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the kernel is unavailable or `params.width == 0`.
+    pub fn tree_verify_sample_w8(
+        &self,
+        batch: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        slot_descs: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        out_tok_ids: B::View<'_>,
+        params: SpecTreeSampleW8,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.tree_verify_sample_w8 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "tree_verify_sample_w8",
+                reason: "stochastic tree verify kernel unavailable on this backend".to_owned(),
+            });
+        };
+        if params.width == 0 || params.width > 8 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "tree_verify_sample_w8",
+                reason: format!("width {} out of 1..=8", params.width),
+            });
+        }
+        let vm = match vocab_map {
+            Some(v) => B::reborrow(v),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, logits_bf16)?;
+        batch.set_buffer(1, slot_descs)?;
+        batch.set_buffer(2, vm)?;
+        batch.set_buffer(3, out_tok_ids)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups((params.width as usize, 1, 1), (256, 1, 1))
     }
 
     /// Returns `true` when indirect GPU-pointer paged MoE expert slab kernels are available.
