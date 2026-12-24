@@ -1287,3 +1287,93 @@ inline void qmv_lm_head_argmax_impl(
 DEFINE_LM_HEAD_ARGMAX_KERNELS(8)
 DEFINE_LM_HEAD_ARGMAX_KERNELS(6)
 DEFINE_LM_HEAD_ARGMAX_KERNELS(4)
+
+// ---------------------------------------------------------------------------
+// 8. Dynamic LoRA Hot-Mount Inference Kernels (M1-M5+ portable, `clade:DES-478` V5-P4)
+//    Stage 1: `mid[S, R] = x[S, K] @ A[R, K]^T` (FP32 accumulation)
+//    Stage 2: `y[s, col_offset + n] += scale * sum_r mid[s, r] * B[n, r]` (in-place BF16 add)
+// ---------------------------------------------------------------------------
+
+struct LoraParams {
+    uint s;
+    uint in_dim;
+    uint rank;
+    uint out_dim;
+    uint out_stride;
+    uint col_offset;
+    float scale;
+    uint _pad0;
+};
+
+kernel void lora_project_a_bf16_native(
+    const device bfloat* x [[buffer(0)]],
+    const device bfloat* a [[buffer(1)]],
+    device float* mid [[buffer(2)]],
+    constant LoraParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]]
+) {
+    uint s_idx = tgid.z;
+    uint r_idx = tgid.y * 4u + sg_idx;
+    if (s_idx >= p.s || r_idx >= p.rank) {
+        return;
+    }
+    const device bfloat* x_row = x + size_t(s_idx) * size_t(p.in_dim);
+    const device bfloat* a_row = a + size_t(r_idx) * size_t(p.in_dim);
+    float acc = 0.0f;
+    uint k4_end = p.in_dim & ~3u;
+    for (uint k = lane * 4u; k < k4_end; k += 128u) {
+        bfloat4 xv = *reinterpret_cast<const device bfloat4*>(x_row + k);
+        bfloat4 av = *reinterpret_cast<const device bfloat4*>(a_row + k);
+        acc = fma(float(xv.x), float(av.x), acc);
+        acc = fma(float(xv.y), float(av.y), acc);
+        acc = fma(float(xv.z), float(av.z), acc);
+        acc = fma(float(xv.w), float(av.w), acc);
+    }
+    for (uint k = k4_end + lane; k < p.in_dim; k += 32u) {
+        acc = fma(float(x_row[k]), float(a_row[k]), acc);
+    }
+    float total = simd_sum(acc);
+    if (lane == 0u) {
+        mid[size_t(s_idx) * size_t(p.rank) + r_idx] = total;
+    }
+}
+
+kernel void lora_add_b_bf16_native(
+    const device float* mid [[buffer(0)]],
+    const device bfloat* b [[buffer(1)]],
+    device bfloat* y [[buffer(2)]],
+    constant LoraParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float s_mid[256];
+    uint s_idx = tgid.y;
+    bool use_smem = (p.rank <= 256u);
+    if (use_smem && s_idx < p.s && tid < p.rank) {
+        s_mid[tid] = mid[size_t(s_idx) * size_t(p.rank) + tid];
+    }
+    if (use_smem) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint n_idx = tgid.x * 256u + tid;
+    if (s_idx >= p.s || n_idx >= p.out_dim) {
+        return;
+    }
+    const device bfloat* b_row = b + size_t(n_idx) * size_t(p.rank);
+    const device float* mid_row = mid + size_t(s_idx) * size_t(p.rank);
+    float delta = 0.0f;
+    if (use_smem) {
+        for (uint r = 0u; r < p.rank; ++r) {
+            delta = fma(s_mid[r], float(b_row[r]), delta);
+        }
+    } else {
+        for (uint r = 0u; r < p.rank; ++r) {
+            delta = fma(mid_row[r], float(b_row[r]), delta);
+        }
+    }
+    size_t y_off = size_t(s_idx) * size_t(p.out_stride) + size_t(p.col_offset) + size_t(n_idx);
+    y[y_off] = bfloat(fma(delta, p.scale, float(y[y_off])));
+}

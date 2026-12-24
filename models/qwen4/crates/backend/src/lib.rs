@@ -22,9 +22,9 @@ pub use params::{
     DFlashConvParams, DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
     DFlashTopKEntry, DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, GdnSlotDesc,
     GdnVarlenPrefillSlotDesc, GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams, HcNormParams,
-    IndexerParams, MTP_SPARSE_DIST_M, MoeParams, PleGateParams, PleHashParams, PleSlotDesc,
-    QsaDenseIdxParams, QsaKvQ8Params, QsaParams, QsaRemapParams, QsaSlotDesc, RequantParams,
-    SampleParams, SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams,
+    IndexerParams, LoraParams, MTP_SPARSE_DIST_M, MoeParams, PleGateParams, PleHashParams,
+    PleSlotDesc, QsaDenseIdxParams, QsaKvQ8Params, QsaParams, QsaRemapParams, QsaSlotDesc,
+    RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams,
 };
 pub use quant_ext::Qwen4QuantExt;
 pub use qwen4_backend::{LaunchTuning, Qwen4Backend, SimdgroupRows};

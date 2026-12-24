@@ -29,8 +29,8 @@ use crate::{
         BatchedMtpSampleParams, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
         DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
         DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
-        IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaKvQ8Params, QsaParams,
-        QsaRemapParams, RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
+        IndexerParams, LoraParams, MoeParams, PleGateParams, PleHashParams, QsaKvQ8Params,
+        QsaParams, QsaRemapParams, RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
         TreeDeltaPenaltyParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
@@ -73,6 +73,8 @@ struct P4AdvancedKernels<B: Backend> {
     qsa_kv_dequantize_q8: Option<B::Kernel>,
     moe_gate_up_swiglu_3b: Option<B::Kernel>,
     moe_down_combine_3b: Option<B::Kernel>,
+    lora_project_a_bf16: Option<B::Kernel>,
+    lora_add_b_bf16: Option<B::Kernel>,
 }
 
 impl<B: Backend> P4AdvancedKernels<B> {
@@ -137,6 +139,8 @@ impl<B: Backend> P4AdvancedKernels<B> {
         let qsa_kv_dequantize_q8 = lib.kernel("qsa_kv_dequantize_q8_native").ok();
         let moe_gate_up_swiglu_3b = lib.kernel("moe_gate_up_swiglu_qmv_3b").ok();
         let moe_down_combine_3b = lib.kernel("moe_down_combine_qmv_3b").ok();
+        let lora_project_a_bf16 = lib.kernel("lora_project_a_bf16_native").ok();
+        let lora_add_b_bf16 = lib.kernel("lora_add_b_bf16_native").ok();
 
         Ok(Self {
             gdn_wy_solve,
@@ -160,6 +164,8 @@ impl<B: Backend> P4AdvancedKernels<B> {
             qsa_kv_dequantize_q8,
             moe_gate_up_swiglu_3b,
             moe_down_combine_3b,
+            lora_project_a_bf16,
+            lora_add_b_bf16,
         })
     }
 }
@@ -8349,5 +8355,94 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(5, &params)?;
         let width = (params.hc as usize).saturating_mul(params.d as usize);
         batch.dispatch_threads((width, params.s as usize, 1), (width.min(256), 1, 1))
+    }
+
+    /// Returns `true` when dynamic LoRA hot-mount kernels (`lora_project_a_bf16_native` +
+    /// `lora_add_b_bf16_native`, `clade:DES-478` V5-P4) are compiled on this backend.
+    #[must_use]
+    pub const fn has_lora(&self) -> bool {
+        self.p4.lora_project_a_bf16.is_some() && self.p4.lora_add_b_bf16.is_some()
+    }
+
+    /// Encodes Stage 1 of dynamic LoRA hot-mount projection (`mid[S, R] = x[S, K] @ A[R, K]^T`,
+    /// FP32 accumulation, `clade:DES-478` V5-P4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if LoRA kernels are unavailable or dimensions are
+    /// zero.
+    pub fn lora_project_a_bf16(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        a: B::View<'_>,
+        mid: B::View<'_>,
+        params: LoraParams,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.lora_project_a_bf16 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lora_project_a_bf16_native",
+                reason: "LoRA kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if params.s == 0 || params.in_dim == 0 || params.rank == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lora_project_a_bf16_native",
+                reason: format!(
+                    "invalid LoRA A shape s={} in_dim={} rank={}",
+                    params.s, params.in_dim, params.rank
+                ),
+            });
+        }
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, a)?;
+        batch.set_buffer(2, mid)?;
+        batch.set_bytes(3, &params)?;
+        let grid_y = (params.rank as usize).div_ceil(4);
+        batch.dispatch_threadgroups((1, grid_y, params.s as usize), (32, 4, 1))
+    }
+
+    /// Encodes Stage 2 of dynamic LoRA hot-mount projection (`y[s, col_offset..+N] += scale *
+    /// mid[s, :] @ B[N, R]^T`, in-place BF16 add, `clade:DES-478` V5-P4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if LoRA kernels are unavailable or output slice
+    /// exceeds `out_stride`.
+    pub fn lora_add_b_bf16(
+        &self,
+        batch: &mut B::Batch,
+        mid: B::View<'_>,
+        b: B::View<'_>,
+        y: B::View<'_>,
+        params: LoraParams,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.lora_add_b_bf16 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lora_add_b_bf16_native",
+                reason: "LoRA kernels unavailable on this backend".to_owned(),
+            });
+        };
+        if params.s == 0
+            || params.rank == 0
+            || params.out_dim == 0
+            || params.col_offset.saturating_add(params.out_dim) > params.out_stride
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "lora_add_b_bf16_native",
+                reason: format!(
+                    "invalid LoRA B shape s={} rank={} out_dim={} col_offset={} out_stride={}",
+                    params.s, params.rank, params.out_dim, params.col_offset, params.out_stride
+                ),
+            });
+        }
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, mid)?;
+        batch.set_buffer(1, b)?;
+        batch.set_buffer(2, y)?;
+        batch.set_bytes(3, &params)?;
+        let grid_x = (params.out_dim as usize).div_ceil(256);
+        batch.dispatch_threadgroups((grid_x, params.s as usize, 1), (256, 1, 1))
     }
 }

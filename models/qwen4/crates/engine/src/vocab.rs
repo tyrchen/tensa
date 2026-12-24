@@ -69,6 +69,9 @@ pub struct ModelLoadOptions {
     pub dflash2_dir: Option<PathBuf>,
     /// Weight format for on-load DFlash2 draft projections (also honors `TENSA_DFLASH2_FORMAT`).
     pub dflash2_format: DFlash2WeightFormat,
+    /// Optional PEFT / `tensa train` LoRA adapter directory to hot-mount after loading base
+    /// weights (also honors `TENSA_LORA_DIR`, `clade:DES-478` V5-P4).
+    pub lora_dir: Option<PathBuf>,
 }
 
 impl Default for ModelLoadOptions {
@@ -92,6 +95,7 @@ impl Default for ModelLoadOptions {
             expert_cache_mib: None,
             dflash2_dir: None,
             dflash2_format: DFlash2WeightFormat::from_env(),
+            lora_dir: None,
         }
     }
 }

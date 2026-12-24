@@ -1923,6 +1923,7 @@ fn run_gpu_thread(
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&k| k <= 3);
     let mut adaptive_mtp = qwen4_rs_engine::AdaptiveMtpController::new(batched_mtp_k_override);
+    let mut adaptive_dflash2 = qwen4_rs_engine::AdaptiveDFlash2Controller::from_env();
 
     while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
@@ -2704,7 +2705,7 @@ fn run_gpu_thread(
                                 && (2..=8).contains(&real_b)
                                 && model.has_dflash2()
                                 && cur_sessions.iter().all(|s| s.session.has_batched_dflash2());
-                            let can_batched_df = if all_dflash2_eligible {
+                            let can_batched_df_hw = if all_dflash2_eligible {
                                 let mut cache_refs: Vec<&mut EngineCache> =
                                     Vec::with_capacity(real_b);
                                 for s in &mut cur_sessions {
@@ -2714,6 +2715,12 @@ fn run_gpu_thread(
                             } else {
                                 false
                             };
+                            let df_chosen_k = if can_batched_df_hw {
+                                adaptive_dflash2.choose_k(real_b, 2)
+                            } else {
+                                0
+                            };
+                            let can_batched_df = df_chosen_k >= 2;
 
                             let (can_k1, can_k2, can_k3) = if !can_batched_df && all_mtp_eligible {
                                 let mut cache_refs: Vec<&mut EngineCache> =
@@ -2960,13 +2967,22 @@ fn run_gpu_thread(
                                             && all_unbounded
                                             && cycle_ms < 60.0
                                         {
-                                            adaptive_mtp.observe_with_cycle_ms(
-                                                step_acc,
-                                                step_drafted,
-                                                real_b,
-                                                chosen_k,
-                                                cycle_ms,
-                                            );
+                                            if can_batched_df {
+                                                adaptive_dflash2.observe(
+                                                    step_acc,
+                                                    step_drafted,
+                                                    real_b,
+                                                    cycle_ms,
+                                                );
+                                            } else {
+                                                adaptive_mtp.observe_with_cycle_ms(
+                                                    step_acc,
+                                                    step_drafted,
+                                                    real_b,
+                                                    chosen_k,
+                                                    cycle_ms,
+                                                );
+                                            }
                                         }
                                     }
                                     Err(e) => {

@@ -771,3 +771,32 @@ pub struct TreeDeltaPenaltyParams {
 }
 
 const _: () = assert!(std::mem::size_of::<TreeDeltaPenaltyParams>() == 128);
+
+/// Uniform parameters for dynamic LoRA hot-mount inference (`lora_project_a_bf16_native` +
+/// `lora_add_b_bf16_native`, `clade:DES-478` V5-P4).
+///
+/// Supports both standalone projections (`col_offset = 0`, `out_dim = out_stride`) and sub-slices
+/// of fused projections (`q_proj`/`k_proj`/`v_proj` inside `qsa.in_proj`, or `gate_proj`/`up_proj`
+/// inside `shared_gate_up`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LoraParams {
+    /// Sequence / batch row count `S`.
+    pub s: u32,
+    /// Input width `K`.
+    pub in_dim: u32,
+    /// Low-rank bottleneck `R` (`>= 1`).
+    pub rank: u32,
+    /// Adapter output width `N` (`col_offset + out_dim <= out_stride`).
+    pub out_dim: u32,
+    /// Row stride of destination tensor `y` (`[S, out_stride]`).
+    pub out_stride: u32,
+    /// Column offset inside each destination row of `y`.
+    pub col_offset: u32,
+    /// Scaling factor (`lora_alpha / rank`).
+    pub scale: f32,
+    /// Alignment padding to 32 bytes.
+    pub _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<LoraParams>() == 32);

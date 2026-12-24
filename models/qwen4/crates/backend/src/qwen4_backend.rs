@@ -336,6 +336,8 @@ mod cuda_impl {
                 "qsa_kv_dequantize_q8_native",
                 "moe_gate_up_swiglu_qmv_3b",
                 "moe_down_combine_qmv_3b",
+                "lora_project_a_bf16_native",
+                "lora_add_b_bf16_native",
             ] {
                 assert!(
                     unit.contains(kernel_name),

@@ -1567,3 +1567,86 @@ QMV_AFFINE_DEFINE_KERNELS(3)
 #undef QMV_AFFINE_BOUNDED_KERNEL
 #undef QMV_AFFINE_WARP_KERNEL
 #undef QMV_AFFINE_ARGS
+
+// ---------------------------------------------------------------------------
+// Dynamic LoRA Hot-Mount Inference Kernels (`clade:DES-478` V5-P4)
+// ---------------------------------------------------------------------------
+namespace qmv_detail {
+struct LoraParams {
+    uint s;
+    uint in_dim;
+    uint rank;
+    uint out_dim;
+    uint out_stride;
+    uint col_offset;
+    float scale;
+    uint _pad0;
+};
+}  // namespace qmv_detail
+
+Q4_KERNEL lora_project_a_bf16_native(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ x,
+    const bfloat* __restrict__ a,
+    float* __restrict__ mid,
+    const qmv_detail::LoraParams p
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint sg_idx = simdgroup_index_in_threadgroup();
+    const uint s_idx = tgid.z;
+    const uint r_idx = tgid.y * 4u + sg_idx;
+    if (s_idx >= p.s || r_idx >= p.rank) {
+        return;
+    }
+    const bfloat* x_row = x + static_cast<size_t>(s_idx) * static_cast<size_t>(p.in_dim);
+    const bfloat* a_row = a + static_cast<size_t>(r_idx) * static_cast<size_t>(p.in_dim);
+    float acc = 0.0f;
+    for (uint k = lane; k < p.in_dim; k += 32u) {
+        acc = fmaf(float(x_row[k]), float(a_row[k]), acc);
+    }
+    const float total = simd_sum(acc);
+    if (lane == 0u) {
+        mid[static_cast<size_t>(s_idx) * static_cast<size_t>(p.rank) + r_idx] = total;
+    }
+}
+
+Q4_KERNEL lora_add_b_bf16_native(
+    Q4_GRID_PARAM,
+    const float* __restrict__ mid,
+    const bfloat* __restrict__ b,
+    bfloat* __restrict__ y,
+    const qmv_detail::LoraParams p
+) {
+    __shared__ float s_mid[256];
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint tid = thread_index_in_threadgroup();
+    const uint s_idx = tgid.y;
+    const bool use_smem = (p.rank <= 256u);
+    if (use_smem && s_idx < p.s && tid < p.rank) {
+        s_mid[tid] = mid[static_cast<size_t>(s_idx) * static_cast<size_t>(p.rank) + tid];
+    }
+    if (use_smem) {
+        threadgroup_barrier_all();
+    }
+
+    const uint n_idx = tgid.x * 256u + tid;
+    if (s_idx >= p.s || n_idx >= p.out_dim) {
+        return;
+    }
+    const bfloat* b_row = b + static_cast<size_t>(n_idx) * static_cast<size_t>(p.rank);
+    const float* mid_row = mid + static_cast<size_t>(s_idx) * static_cast<size_t>(p.rank);
+    float delta = 0.0f;
+    if (use_smem) {
+        for (uint r = 0u; r < p.rank; ++r) {
+            delta = fmaf(s_mid[r], float(b_row[r]), delta);
+        }
+    } else {
+        for (uint r = 0u; r < p.rank; ++r) {
+            delta = fmaf(mid_row[r], float(b_row[r]), delta);
+        }
+    }
+    const size_t y_off = static_cast<size_t>(s_idx) * static_cast<size_t>(p.out_stride)
+                       + static_cast<size_t>(p.col_offset) + static_cast<size_t>(n_idx);
+    y[y_off] = bfloat(fmaf(delta, p.scale, float(y[y_off])));
+}

@@ -15,6 +15,7 @@ pub mod dflash2;
 pub mod disk_ple;
 pub mod error;
 pub mod expert_cache;
+pub mod lora;
 pub mod model;
 pub mod mtp;
 pub mod nvme_store;
@@ -26,12 +27,16 @@ pub mod vocab;
 pub use cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace};
 pub use config::{NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig};
 pub use dflash2::{
-    DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2DepthModel, DFlash2Model, DFlash2Session,
-    DFlash2Stats, DFlash2WeightFormat,
+    AdaptiveDFlash2Controller, DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2DepthModel, DFlash2Model,
+    DFlash2Session, DFlash2Stats, DFlash2WeightFormat,
 };
 pub use disk_ple::ple_disk_from_env;
 pub use error::{EngineError, Result};
 pub use expert_cache::{EXPERT_SLAB_BYTES, ExpertCacheStats, ExpertSlabCache};
+pub use lora::{
+    LoraAdapter, LoraConfig, LoraMatrixPair, LoraTargetModule, lora_dir_from_env,
+    parse_lora_tensor_name,
+};
 pub use model::{
     BatchedDecodeWorkspace, BatchedMtpSlotOutcome, BatchedSlotSampling, BatchedTokenInput,
     GenReport, PendingBatchedDecode, Qwen4Model,
