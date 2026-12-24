@@ -2,7 +2,7 @@
 
 > **Back to:** [README](../../README.md) · [Training Guide](training.md) · [Benchmarks](benchmarks.md) · [Architecture](architecture.md) · [Interactive Inference Hub (GH Pages)](https://tyrchen.github.io/tensa/inference.html)
 
-`tensa` runs **11 multimodal model families** natively in pure Rust across **Apple Silicon (Metal 2/3/4 NAX)** and **NVIDIA GPUs (CUDA SM75–SM90+ Tensor Cores)** behind one unified binary, zero-idle on-demand GPU lifecycle (`0.00 GiB` idle memory), OpenAI / Anthropic / Realtime / Decide APIs, and an embedded 9-tab React 19 Studio UI.
+`tensa` runs **11 multimodal model families** natively in pure Rust across **Apple Silicon (Metal 2/3/4.1 NAX)** and **NVIDIA GPUs (CUDA SM75–SM90+ Tensor Cores)** behind one unified binary, zero-idle on-demand GPU lifecycle (`0.00 GiB` idle memory), OpenAI / Anthropic / Realtime / Decide APIs, and an embedded 10-tab React 19 Studio UI.
 
 ---
 
@@ -12,10 +12,10 @@ All model families compile with `#![forbid(unsafe_code)]` across every model, ru
 
 | Model Family | Capability | Default Checkpoint | Key Features |
 | :--- | :--- | :--- | :--- |
-| **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+HC+PLE+MoE, lossless greedy & stochastic (`temp>0`) single-graph Batched MTP (`K in {0,1,2}`), Per-Row INT8 GDN state (`-74.6%`), **1M-context `PagedQ4Nvme` KV (`456.2 MiB` flat RAM+VRAM)**, Persistent NVMe KV Snapshots (`291.7 ms` 1M cold reload), Fork/Join dual-branch MoE CUDA Graph, `llguidance` GPU JSON Schema, `6.51 ms` `/v1/state/fork` |
+| **`qwen4`** | **LLM / Reasoning / Code** | `Qwen4-35B-A3B-oQ4e-mtp` | 40-layer hybrid GDN+QSA+HC+PLE+MoE, **DFlash2 `W<=8` tree verification** (Metal & CUDA, lossless Leviathan sampling, `llguidance` grammars, batched `B=2..8` adaptive controller), **Metal 4.1 NAX FlashAttention**, **W4A8 / OCP MXFP4 / opt-in 3-bit MoE**, **2-pass Split-KV FlashDecoding**, **zero-VRAM `--ple-disk` + SLRU** (`8.54 GiB` wired RAM), **3-tier L1→L3 NVMe BLAKE3 Q8 PrefixCache**, **1M-context `PagedQ4Nvme` KV (`456.2 MiB`)**, dynamic LoRA hot-mount, multi-agent serving governance (`/v1/contexts`, `keepwarm`, `wait_for_leader`), `6.51 ms` `/v1/state/fork` |
 | **`fish-realtime`** | **Full-Duplex Realtime Voice** | `realtime1-mini-atd` + `thinker-mlx-4bit` + `VoxCPM2` | End-to-end speech-to-speech voice agent skipping ASR: 320 ms streaming Audio Turn Detection (`ATD`), 35B-A3B speech-in reasoning + native XML tool calling (`Thinker`), duplex barge-in + `VoxCPM2` 48 kHz streaming TTS, OpenAI Realtime GA WebSocket (`/v1/realtime`) |
 | **`strands-decider`** | **System-1 Decision & Routing** | `strands-decider-E2B-gemma4-v2-2611` | Native Gemma 4 E2B/E4B/12B/31B structured decision, routing, guardrails & scoring (`noul`/`choice`/`score`) with `vision_tower` multimodal image input, KV-Shared exact tail slicing, zero-copy multi-question shared-prefix SDPA, runtime PEFT adapter hot-registration |
-| **`cohere-asr`** | **Speech Recognition (ASR)** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer encoder + autoregressive decoder, 10 ms forced alignment, single-encode dual-track verbatim/clean filler diff |
+| **`cohere-asr`** | **Speech Recognition (ASR)** | `CohereLabs/cohere-transcribe-2.0-nano` | Conformer encoder + autoregressive decoder, 10 ms forced alignment, word-level CTC confidence scores, model-config-driven Metal arena sizing, single-encode dual-track verbatim/clean filler diff |
 | **`voxcpm`** | **Zero-Shot TTS (48 kHz)** | `mlx-community/VoxCPM2-8bit` | Streaming 48 kHz neural speech synthesis, natural-language voice design (`--instruct`), zero-shot & continuation voice cloning |
 | **`index-tts`** | **Expressive TTS + Cloning** | `yunfengwang/IndexTTS-2.5-mlx` | 8-class emotion control (`[[emo=...]]` director scripts), `.itts_voice` profiles, GPT + CFM DiT + implicit-GEMM BigVGANv2 vocoder |
 | **`ace-music`** | **Music & Lyrics Generation** | `ACE-Music-V1-Flash` | Full-song 48 kHz stereo music generation from prompt/lyrics, curated style presets, LM + DiT + Stereo Audio VAE |
@@ -158,5 +158,5 @@ FORK_ID=$(curl -s -X POST http://127.0.0.1:8420/v1/state/fork \
 
 ## Embedded Studio UI & Native macOS Studio
 
-- **Web Studio UI (default)**: Embedded via `rust-embed` inside `tensa` (`apps/studio`, React 19 + Tailwind CSS v4) with 9 workspaces (**Chat**, **Realtime**, **Decide**, **Speech**, **Transcribe**, **Music**, **Video**, **SVG**, **Runtime**). Launch with `tensa serve --open`.
+- **Web Studio UI (default)**: Embedded via `rust-embed` inside `tensa` (`apps/studio`, React 19 + Tailwind CSS v4) with 10 workspaces (**Chat**, **Fine-Tune**, **Realtime**, **Decide**, **Speech**, **Transcribe**, **Music**, **Video**, **SVG**, **Runtime**). Launch with `tensa serve --open`.
 - **Native Tensa Studio (macOS, optional)**: `apps/studio-native` is a standalone Rust desktop client built on NSH 0.10 (excluded from the main Cargo workspace). Launch with `tensa studio` while `tensa serve` is running. See [apps/studio-native/README.md](../../apps/studio-native/README.md).

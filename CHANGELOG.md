@@ -2,6 +2,38 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.7.0] - 2026-12-24
+
+Major milestone introducing the **Zero-PyTorch Native Single-GPU Post-Training Engine**, end-to-end Zero-Python data & evaluation workflows, the **4-step Guided Fine-Tune Studio**, and Metal 4.1 / CUDA inference roofline upgrades.
+
+### Added
+- **Zero-PyTorch Native Single-GPU Post-Training (`tensa-lm-train`)**:
+  - Universal dense Causal LM training across `qwen2`, `qwen3`, `llama`, `mistral`, `gemma`, `gemma2`, and `gemma3` (GeGLU + 4-norm) on Apple Metal 4 NAX and NVIDIA CUDA — `1.00 MiB` Apple Cut Cross-Entropy (no `[S, V]` logits materialization), BF16 / Q8 / Q4 QLoRA (plus pre-quantized MLX 4/8-bit bases), 8-bit block-quantized AdamW, LoRA+, NEFTune, `--targets`, token-budget varlen packing, and atomic BLAKE3 resumable checkpoints.
+  - Full post-training recipe suite: 2-flag `tensa train auto`, `sft`, zero-copy `dpo`, single-process generative `grpo` / `rloo` / `dr_grpo` (built-in zero-code and subprocess verifiers), truncated-depth `router`, `< 2 MiB` soft-prefix `cartridge`, and Cohere Transcribe 2.0 `asr` LoRA.
+  - Multi-stage continuation (`--init-adapter`) with **zero-VRAM SFT reference snapshot anchoring** for `SFT -> DPO` and `SFT -> GRPO/RLOO` (exact `D_KL(pi_theta || pi_SFT) == 0` at step 1).
+  - Reasoning `chat_template` (`<think>\n`) train/serve alignment, unified `--system` prompt persisted in PEFT `manifest.json`, intra-epoch `--eval-every-steps` / `--save-every-steps` validation and checkpointing, offline zero-VRAM `tensa train merge`, and zero-flag `tensa chat --adapter <dir>`.
+- **Zero-Python Data, Sweep & Evaluation Lifecycle**:
+  - Native Parquet reader, zero-copy `mmap` `.tok.safetensors` cache with template/system-prompt isolation salt, `hf:` dataset pull, `tensa push` (Git-LFS + auto HF Model Cards), `tensa data synth`, `tensa data inspect` (token histograms, truncation, exact/normalized train-eval leakage, length distribution shift warnings, multi-format cleaner), and `tensa data pack`.
+  - Git-versioned `train.yaml` recipes (`tensa train init / run`) and single-GPU `tensa train sweep` (1 frozen base load + shared `mmap` cache across all trials) with SQLite experiment ledger (`tensa train runs`).
+  - Quantitative `tensa eval` comparing Base vs multiple adapters with `--baseline-report` reuse (2–3× faster iteration), position-swapped blind LLM-as-a-Judge (`--judge`), CI/CD quality gates (`--min-pass-rate`, `--max-regressions`, `--min-win-rate`), and `--export-failures` error-driven data flywheel.
+- **Guided 4-Step Fine-Tune Studio & Live Serving**:
+  - Built-in SFT / DPO / GRPO starter samples, inline upload / AI synthesis / HF Parquet, leakage check & clean, explicit `evalDataPath` passthrough, 8 auto-downloadable model presets, plain-English glossary & tooltips, live dual-curve telemetry with refresh replay and multi-run curve overlay, zero-restart live hot-mount + multi-turn Base vs Tuned playground, warm compare reuse, offline merge, Hub publish, and reproducible `train.yaml` / CLI export.
+- **Modular Documentation & Multi-Page GitHub Pages**:
+  - Split READMEs (EN/ZH) into focused guides (`docs/guides/inference.md`, `docs/guides/training.md`) and 4-page GitHub Pages (`index`, `inference`, `training`, `api`).
+
+### Performance & Inference Upgrades (v2–v5 Roofline)
+- **DFlash2 Speculative Decoding & `W <= 8` Tree Verification (Metal & CUDA)**:
+  - Zero-conversion BF16 DFlash2 pipeline, `RING8` INT8 ring, GPU lattice selector, overlapped deferred commits/rollback, and lossless Leviathan stochastic sampling (`159–162 tok/s` = `1.74×–2.08×` on M5 Pro).
+  - Best-first equal-width `W <= 8` tree verification (GDN FP32/INT8, PLE, QSA depth-indexed RoPE & in-place KV compaction), batched continuous-batching DFlash2 (`B=2..8`) with adaptive controller, plus `llguidance` grammar, jump-forward, and exact penalty support.
+- **Metal 4.1 Hardware NAX & CUDA Parity**:
+  - Metal 4.1 NAX FlashAttention dense/sparse QSA prefill, OCP MXFP4 routed 256-expert MoE (`-960 MiB` VRAM, `+10.5–11.7%` vs affine 4-bit), zero-TG-SRAM direct-device W4A8 NAX (`36.0 TOPS`, `-19.0%` 6420t TTFT, `+7.6%` `B=8` decode), opt-in 3-bit g64 MoE (`TENSA_MOE_BITS=3`), MTL4 argument-table dedup (`-66%` host CPU encode), and persistent `MTLBinaryArchive` pipeline cache.
+  - 2-pass Split-KV FlashDecoding for long-context QSA decode (Metal + CUDA) and real NVIDIA T4 NVRTC fixes.
+- **Memory & Multi-Agent Serving Governance**:
+  - Zero-VRAM on-disk PLE (`--ple-disk` / `TENSA_PLE_DISK=1`) with progressive warmup + SLRU route-only prefill and async lookahead prefetcher (`8,536 MiB` wired RAM = `-73.2%`, `0.99 s` cold load, `86.1%` SLRU hit rate).
+  - Automatic 3-tier L1 GPU → L3 NVMe BLAKE3 PrefixCache with Q8 KV compression and disk LRU quota, dynamic LoRA hot-mount inference, and multi-agent serving governance (`keepwarm`, `F_NOCACHE` async spill, `wait_for_leader`, `/v1/contexts`, short-prompt priority, Prometheus metrics).
+- **Cohere Transcribe 2.0 ASR**:
+  - Model-config-driven Metal scratch arena sizing and word-level CTC confidence scores.
+
 ## [0.6.2] - 2026-12-20
 
 ### Fixed
