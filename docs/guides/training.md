@@ -10,13 +10,14 @@
 
 | Mode | CLI Command | Target Architectures | Highlights |
 | :--- | :--- | :--- | :--- |
-| **Causal LM SFT** | `tensa train sft` | `qwen2`, `qwen3`, `llama`, `mistral` | `1.00 MiB` Apple CCE (151k/262k vocab), Packed Varlen micro-batches (`2.06–2.96×`), Q4/Q8 QLoRA, LoRA+, 8-bit AdamW (`3.94×` smaller state), atomic BLAKE3 `--resume`, OOM `micro_batch` auto-backoff |
-| **Zero-Copy DPO** | `tensa train dpo` | `qwen2`, `qwen3`, `llama`, `mistral` | Evaluates frozen reference policy $\pi_{\text{ref}}$ via `apply_lora = false` with **0 extra model VRAM**; analytical token gradients via `1.00 MiB` Apple CCE |
-| **Generative GRPO / RLOO** | `tensa train grpo` | `qwen2`, `qwen3`, `llama`, `mistral` | Single-process zero-copy KV-cached rollouts sharing live weights (no vLLM/SGLang sidecar), GRPO / RLOO / Dr. GRPO + Schulman k3 KL + exact `sampling_logprob` & Shannon entropy tracking |
+| **Causal LM SFT** | `tensa train sft` | `qwen2`, `qwen3`, `llama`, `mistral`, `gemma`, `gemma2`, `gemma3` | `1.00 MiB` Apple CCE (151k/262k vocab), native HF Jinja `chat_template`, token-budget packing (`--pack-tokens`), Packed Varlen (`2.06–2.96×`), direct pre-quantized MLX 4-bit/8-bit QLoRA, LoRA+, 8-bit AdamW (`3.94×` smaller state), atomic BLAKE3 `--resume`, OOM auto-backoff |
+| **Zero-Copy DPO** | `tensa train dpo` | `qwen2`, `qwen3`, `llama`, `mistral`, `gemma`, `gemma2`, `gemma3` | Evaluates frozen reference policy $\pi_{\text{ref}}$ via `apply_lora = false` with **0 extra model VRAM**; analytical token gradients via `1.00 MiB` Apple CCE |
+| **Generative GRPO / RLOO** | `tensa train grpo` | `qwen2`, `qwen3`, `llama`, `mistral`, `gemma`, `gemma2`, `gemma3` | Single-process zero-copy KV-cached rollouts sharing live weights, pluggable `--reward-cmd` external verifiers (sandboxed argv + timeout), GRPO / RLOO / Dr. GRPO + Schulman k3 KL |
+| **ASR Domain-Term LoRA** | `tensa train asr` | Cohere Transcribe 2.0 (`nano` 456M / `full` 2B) | Teacher-forcing decoder state caching + analytical CE + KL-to-base LM-Head LoRA (`~544 KiB`), fused directly into GPU `lm_head` via `tensa serve --asr-lora` with **0 ms runtime overhead** |
 | **Model Router** | `tensa train router` | Any Causal LM backbone | Truncated-depth (`N <= L`, e.g., 14/28 layers) GPU hidden extraction + temperature-calibrated utility head $\arg\max_m (p_m(x) - \lambda c_m)$, ~770 KiB BLAKE3 artifact |
 | **Context Cartridge** | `tensa train cartridge` | Any Causal LM backbone | Trains `K` learnable soft-prefix embedding slots on a frozen LLM (backpropagating through all `L` layers), supports SFT & exact full-vocab **Top-K KL distillation** (`48 KiB` for 1.5B `K=16`) |
 | **Strands Decider LoRA / Head / RL** | `tensa train lora \| head \| rl` | Gemma 4 Strands Decider (`--features decide`) | BF16 / Q8 / Q4 QLoRA, calibrated residual heads, exact-KL RL, and zero-overhead PEFT hot-registration into `tensa serve` |
-| **Interactive 7-Primitive HTTP/SSE API** | `tensa serve` → `/v1/train/sessions/*` | `qwen2`, `qwen3`, `llama`, `mistral` | Drives external multi-turn agent RL, GKD/SDFT distillation, and custom losses without modifying GPU kernels |
+| **Interactive 7-Primitive HTTP/SSE API & Studio** | `tensa serve` → `/v1/train/sessions/*` + Studio `Train` tab | `qwen2`, `qwen3`, `llama`, `mistral`, `gemma`, `gemma2`, `gemma3` | Drives external multi-turn agent RL, GKD/SDFT distillation, live SSE loss/grad charts, Base vs LoRA A/B comparison, and SQLite run history (`/v1/train/runs`) |
 
 ---
 
@@ -63,11 +64,17 @@ tensa train dpo \
   --model deepseek-r1-1.5b --data prefs.jsonl --out ./peft_dpo \
   --quant q4 --rank 16 --optim-8bit --beta 0.1 --epochs 1 --batch 2
 
-# Single-Process Zero-Copy Generative GRPO / RLOO / Dr. GRPO
+# Single-Process Zero-Copy Generative GRPO / RLOO / Dr. GRPO (with optional external verifier)
 tensa train grpo \
   --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo \
   --algo rloo --group-size 4 --max-new-tokens 64 --kl-coef 0.04 \
+  --reward-cmd "python3 verify_math.py" --reward-timeout-ms 5000 \
   --quant q4 --rank 16 --optim-8bit --epochs 1 --batch 2
+
+# Cohere Transcribe 2.0 ASR Domain-Term LoRA (~544 KiB artifact, KL-anchored)
+tensa train asr \
+  --model nano --data asr_pairs.jsonl --out ./asr_lora \
+  --language en --rank 16 --kl-coef 0.1 --epochs 30 --lr 3e-3
 ```
 
 ### 3. Lightweight Recipes: Model Router & Context Cartridge
@@ -94,8 +101,11 @@ tensa train merge --model deepseek-r1-1.5b --adapter ./peft_sft --out ./merged_m
 # Run local GPU chat directly with a hot-attached PEFT LoRA adapter and/or Context Cartridge
 tensa chat --lm-model deepseek-r1-1.5b --adapter ./peft_sft --cartridge ./cartridge_out "Summarize our release policy."
 
-# Serve Causal LM + hot-swappable PEFT adapters, Context Cartridges, and Model Router over HTTP/SSE
-tensa serve --lm-model deepseek-r1-1.5b --lm-adapter sft=./peft_sft --lm-cartridge docs=./cartridge_out --lm-router default=./router_out
+# Serve Causal LM + hot-swappable PEFT adapters, Context Cartridges, Model Router, and ASR LoRA
+tensa serve \
+  --lm-model deepseek-r1-1.5b --lm-adapter sft=./peft_sft \
+  --lm-cartridge docs=./cartridge_out --lm-router default=./router_out \
+  --asr-lora ./asr_lora
 
 # Route a query with a trained truncated-depth Model Router directly from CLI
 tensa route --model deepseek-r1-1.5b --router ./router_out --lambda 0.2 "Write a formal proof of Fermat's Little Theorem."

@@ -1,5 +1,6 @@
-//! Dense Causal LM model loader (`qwen2`, `qwen3`, `llama`, `mistral`) with BF16 / Q8 / Q4
-//! frozen base weights and zero-overhead offline PEFT adapter fusion (`clade:RES-233`, Stage A).
+//! Dense Causal LM model loader (`qwen2`, `qwen3`, `llama`, `mistral`, `gemma`, `gemma2`,
+//! `gemma3`) with BF16 / Q8 / Q4 frozen base weights and zero-overhead offline PEFT adapter fusion
+//! (`clade:RES-233`, Stage A).
 #![forbid(unsafe_code)]
 
 use std::{
@@ -191,7 +192,11 @@ pub struct CausalDecoderLayer<B: Backend> {
     pub v_bias: Option<B::Buffer>,
     /// Attention output projection `[D, q_dim]`.
     pub o_proj: LinearWeight<B>,
-    /// Pre-MLP RMSNorm weight `[D]`.
+    /// Optional post-attention RMSNorm `[D]` applied to `o_proj` output before residual add
+    /// (Gemma 2 / Gemma 3 4-norm topology).
+    pub post_attention_subnorm: Option<B::Buffer>,
+    /// Pre-MLP RMSNorm weight `[D]` (`post_attention_layernorm` in Llama/Qwen/Mistral/Gemma1,
+    /// `pre_feedforward_layernorm` in Gemma 2/3).
     pub post_attention_layernorm: B::Buffer,
     /// MLP gate projection `[inter, D]`.
     pub gate_proj: LinearWeight<B>,
@@ -199,6 +204,9 @@ pub struct CausalDecoderLayer<B: Backend> {
     pub up_proj: LinearWeight<B>,
     /// MLP down projection `[D, inter]`.
     pub down_proj: LinearWeight<B>,
+    /// Optional post-feedforward RMSNorm `[D]` applied to `down_proj` output before residual add
+    /// (Gemma 2 / Gemma 3 4-norm topology).
+    pub post_feedforward_layernorm: Option<B::Buffer>,
 }
 
 impl<B: Backend> std::fmt::Debug for CausalDecoderLayer<B> {
@@ -225,10 +233,18 @@ impl<B: Backend> CausalDecoderLayer<B> {
             + self.v_proj.memory_bytes()
             + self.v_bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
             + self.o_proj.memory_bytes()
+            + self
+                .post_attention_subnorm
+                .as_ref()
+                .map_or(0, DeviceBuffer::len_bytes)
             + self.post_attention_layernorm.len_bytes()
             + self.gate_proj.memory_bytes()
             + self.up_proj.memory_bytes()
             + self.down_proj.memory_bytes()
+            + self
+                .post_feedforward_layernorm
+                .as_ref()
+                .map_or(0, DeviceBuffer::len_bytes)
     }
 
     /// Linear projection weight memory in bytes for this layer.
@@ -694,6 +710,29 @@ fn upload_bf16_bytes<B: Backend>(dev: &B, bytes: &[u8]) -> Result<B::Buffer> {
     Ok(dev.device_buffer_from_slice(&vals)?)
 }
 
+fn upload_bf16_scaled<B: Backend>(dev: &B, bytes: &[u8], scale: f32) -> Result<B::Buffer> {
+    let vals: Vec<bf16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| bf16::from_f32(bf16::from_le_bytes(b).to_f32() * scale))
+        .collect();
+    Ok(dev.device_buffer_from_slice(&vals)?)
+}
+
+fn upload_norm_bf16<B: Backend>(dev: &B, bytes: &[u8], unit_offset: bool) -> Result<B::Buffer> {
+    if !unit_offset {
+        return upload_bf16_bytes(dev, bytes);
+    }
+    let vals: Vec<bf16> = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&b| bf16::from_f32(bf16::from_le_bytes(b).to_f32() + 1.0))
+        .collect();
+    Ok(dev.device_buffer_from_slice(&vals)?)
+}
+
 fn upload_linear<B: Backend>(
     dev: &B,
     bf16_bytes: &[u8],
@@ -748,25 +787,56 @@ impl<B: TrainBackend> CausalLmModel<B> {
         let hd = config.head_dim;
         let inter = config.intermediate_size;
         let vocab = config.vocab_size;
+        let unit_offset = config.rmsnorm_unit_offset();
+        let embed_scale = config.embed_scale();
 
-        let embed_bytes = st.load_bf16_or_dequant_mlx("model.embed_tokens", vocab, d)?;
-        let embed_tokens = upload_bf16_bytes(dev.as_ref(), &embed_bytes)?;
-        let norm_bytes = st.load_bf16_bytes("model.norm.weight", &[d])?;
-        let final_norm = upload_bf16_bytes(dev.as_ref(), &norm_bytes)?;
+        let model_prefix = if st.contains("language_model.model.embed_tokens.weight")
+            || st.is_mlx_quantized("language_model.model.embed_tokens")
+        {
+            "language_model.model"
+        } else {
+            "model"
+        };
+        let lm_head_prefix = if model_prefix == "language_model.model"
+            && (st.contains("language_model.lm_head.weight")
+                || st.is_mlx_quantized("language_model.lm_head"))
+        {
+            "language_model.lm_head"
+        } else {
+            "lm_head"
+        };
 
-        let lm_head = if !config.tie_word_embeddings && st.contains("lm_head.weight") {
-            let lh_bytes = st.load_bf16_or_dequant_mlx("lm_head", vocab, d)?;
+        let embed_bytes =
+            st.load_bf16_or_dequant_mlx(&format!("{model_prefix}.embed_tokens"), vocab, d)?;
+        let embed_tokens = if (embed_scale - 1.0).abs() > f32::EPSILON {
+            upload_bf16_scaled(dev.as_ref(), &embed_bytes, embed_scale)?
+        } else {
+            upload_bf16_bytes(dev.as_ref(), &embed_bytes)?
+        };
+        let norm_bytes = st.load_bf16_bytes(&format!("{model_prefix}.norm.weight"), &[d])?;
+        let final_norm = upload_norm_bf16(dev.as_ref(), &norm_bytes, unit_offset)?;
+
+        let lm_head = if !config.tie_word_embeddings
+            && (st.contains(&format!("{lm_head_prefix}.weight"))
+                || st.is_mlx_quantized(lm_head_prefix))
+        {
+            let lh_bytes = st.load_bf16_or_dequant_mlx(lm_head_prefix, vocab, d)?;
             Some(upload_bf16_bytes(dev.as_ref(), &lh_bytes)?)
+        } else if (embed_scale - 1.0).abs() > f32::EPSILON {
+            // Keep unscaled tied weights for `lm_head` while `embed_tokens` stays pre-scaled by
+            // `sqrt(hidden_size)` for Gemma families.
+            Some(upload_bf16_bytes(dev.as_ref(), &embed_bytes)?)
         } else {
             None
         };
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for l in 0..config.num_hidden_layers {
-            let p = format!("model.layers.{l}");
-            let input_layernorm = upload_bf16_bytes(
+            let p = format!("{model_prefix}.layers.{l}");
+            let input_layernorm = upload_norm_bf16(
                 dev.as_ref(),
                 &st.load_bf16_bytes(&format!("{p}.input_layernorm.weight"), &[d])?,
+                unit_offset,
             )?;
             let q_proj = st.load_linear(
                 dev.as_ref(),
@@ -827,27 +897,59 @@ impl<B: TrainBackend> CausalLmModel<B> {
 
             let q_norm_name = format!("{p}.self_attn.q_norm.weight");
             let q_norm = if st.contains(&q_norm_name) {
-                Some(upload_bf16_bytes(
+                Some(upload_norm_bf16(
                     dev.as_ref(),
                     &st.load_bf16_bytes(&q_norm_name, &[hd])?,
+                    unit_offset,
                 )?)
             } else {
                 None
             };
             let k_norm_name = format!("{p}.self_attn.k_norm.weight");
             let k_norm = if st.contains(&k_norm_name) {
-                Some(upload_bf16_bytes(
+                Some(upload_norm_bf16(
                     dev.as_ref(),
                     &st.load_bf16_bytes(&k_norm_name, &[hd])?,
+                    unit_offset,
                 )?)
             } else {
                 None
             };
 
-            let post_attention_layernorm = upload_bf16_bytes(
-                dev.as_ref(),
-                &st.load_bf16_bytes(&format!("{p}.post_attention_layernorm.weight"), &[d])?,
-            )?;
+            let pre_ffn_name = format!("{p}.pre_feedforward_layernorm.weight");
+            let post_ffn_name = format!("{p}.post_feedforward_layernorm.weight");
+            let post_attn_name = format!("{p}.post_attention_layernorm.weight");
+            let (post_attention_subnorm, post_attention_layernorm, post_feedforward_layernorm) =
+                if st.contains(&pre_ffn_name) {
+                    let sub = Some(upload_norm_bf16(
+                        dev.as_ref(),
+                        &st.load_bf16_bytes(&post_attn_name, &[d])?,
+                        unit_offset,
+                    )?);
+                    let pre_ffn = upload_norm_bf16(
+                        dev.as_ref(),
+                        &st.load_bf16_bytes(&pre_ffn_name, &[d])?,
+                        unit_offset,
+                    )?;
+                    let post_ffn = if st.contains(&post_ffn_name) {
+                        Some(upload_norm_bf16(
+                            dev.as_ref(),
+                            &st.load_bf16_bytes(&post_ffn_name, &[d])?,
+                            unit_offset,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (sub, pre_ffn, post_ffn)
+                } else {
+                    let pre_ffn = upload_norm_bf16(
+                        dev.as_ref(),
+                        &st.load_bf16_bytes(&post_attn_name, &[d])?,
+                        unit_offset,
+                    )?;
+                    (None, pre_ffn, None)
+                };
+
             let gate_proj = st.load_linear(
                 dev.as_ref(),
                 &format!("{p}.mlp.gate_proj"),
@@ -881,10 +983,12 @@ impl<B: TrainBackend> CausalLmModel<B> {
                 v_proj,
                 v_bias,
                 o_proj,
+                post_attention_subnorm,
                 post_attention_layernorm,
                 gate_proj,
                 up_proj,
                 down_proj,
+                post_feedforward_layernorm,
             });
         }
 
@@ -990,6 +1094,8 @@ impl<B: TrainBackend> CausalLmModel<B> {
 
         fn find_pair(st: &SafeTensors<'_>, layer: usize, sub: &str) -> Option<(String, String)> {
             let prefixes = [
+                format!("base_model.model.language_model.model.layers.{layer}.{sub}"),
+                format!("language_model.model.layers.{layer}.{sub}"),
                 format!("base_model.model.model.layers.{layer}.{sub}"),
                 format!("model.layers.{layer}.{sub}"),
                 format!("layers.{layer}.{sub}"),

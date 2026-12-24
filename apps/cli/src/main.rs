@@ -131,6 +131,9 @@ struct ServeArgs {
     /// Model ID exposed in `/v1/runtime/models` for Cohere ASR.
     #[arg(long, default_value = "cohere-transcribe-nano")]
     asr_model_id: String,
+    /// Optional trained Cohere ASR LM-Head LoRA adapter directory (`tensa train asr --out ...`).
+    #[arg(long)]
+    asr_lora: Option<PathBuf>,
     /// Optional VoxCPM2 TTS local directory or HF repo ID (auto-detects HF cache).
     #[arg(long)]
     tts_model: Option<String>,
@@ -1230,6 +1233,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             qwen4_kv_snapshot_dir: args.qwen4_kv_snapshot_dir,
             asr_model_dir: args.asr_model_dir,
             asr_model_id: args.asr_model_id,
+            asr_lora: args.asr_lora,
             tts_model: args.tts_model,
             tts_model_id: args.tts_model_id,
             tts_lora: args.tts_lora,

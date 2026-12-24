@@ -1927,6 +1927,49 @@ kernel void swiglu_bf16(
     out[gid] = f32_to_bf16(s * bf16_to_f32(up[gid]));
 }
 
+kernel void geglu_bf16(
+    device const bf16_t* gate [[buffer(0)]],
+    device const bf16_t* up [[buffer(1)]],
+    device bf16_t* out [[buffer(2)]],
+    constant uint& count [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    constexpr float K = 0.044715f;
+    float g = bf16_to_f32(gate[gid]);
+    float inner = clamp(fma(K, g * g * g, g) * SQRT_2_OVER_PI, -15.0f, 15.0f);
+    float gelu = 0.5f * g * (1.0f + tanh(inner));
+    out[gid] = f32_to_bf16(gelu * bf16_to_f32(up[gid]));
+}
+
+kernel void geglu_bwd_bf16(
+    device const bf16_t* gate [[buffer(0)]],
+    device const bf16_t* up [[buffer(1)]],
+    device const bf16_t* dy [[buffer(2)]],
+    device bf16_t* d_gate [[buffer(3)]],
+    device bf16_t* d_up [[buffer(4)]],
+    constant uint& count [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= count) return;
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    constexpr float K = 0.044715f;
+    float g = bf16_to_f32(gate[gid]);
+    float u = bf16_to_f32(up[gid]);
+    float dyv = bf16_to_f32(dy[gid]);
+    float g2 = g * g;
+    float inner_raw = fma(K, g2 * g, g) * SQRT_2_OVER_PI;
+    float inner = clamp(inner_raw, -15.0f, 15.0f);
+    float t = tanh(inner);
+    float gelu = 0.5f * g * (1.0f + t);
+    float sech2 = (inner_raw > -15.0f && inner_raw < 15.0f) ? (1.0f - t * t) : 0.0f;
+    float d_inner = SQRT_2_OVER_PI * fma(3.0f * K, g2, 1.0f);
+    float gelu_grad = 0.5f * (1.0f + t) + 0.5f * g * sech2 * d_inner;
+    d_gate[gid] = f32_to_bf16(dyv * u * gelu_grad);
+    d_up[gid] = f32_to_bf16(dyv * gelu);
+}
+
 kernel void silu_bf16(
     device const bf16_t* x [[buffer(0)]],
     device bf16_t* out [[buffer(1)]],

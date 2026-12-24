@@ -416,7 +416,10 @@ pub fn merge_peft_to_safetensors(
                 let shape = t.shape().to_vec();
                 total_tensors += 1;
 
-                if let Some(pair) = pairs.get(name) {
+                if let Some(pair) = pairs.get(name).or_else(|| {
+                    name.strip_prefix("language_model.")
+                        .and_then(|s| pairs.get(s))
+                }) {
                     if shape != [pair.out_dim, pair.in_dim] {
                         return Err(LmTrainError::Weight {
                             name: name.to_owned(),

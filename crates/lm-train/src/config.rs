@@ -1,5 +1,5 @@
 //! HuggingFace `config.json` parser & validator for dense Causal LMs (`qwen2`, `qwen3`, `llama`,
-//! `mistral`, `smollm`).
+//! `mistral`, `smollm`, `gemma`, `gemma2`, `gemma3`).
 #![forbid(unsafe_code)]
 
 use std::path::Path;
@@ -22,6 +22,13 @@ pub enum CausalLmFamily {
     Llama,
     /// Mistral dense (SwiGLU, GQA, no bias).
     Mistral,
+    /// Gemma 1 (GeGLU, unit-offset RMSNorm, `sqrt(D)` embed scale, 2 norms/layer).
+    Gemma,
+    /// Gemma 2 (GeGLU, unit-offset RMSNorm, `sqrt(D)` embed scale, 4 norms/layer).
+    Gemma2,
+    /// Gemma 3 text backbone (GeGLU, QK-norm, unit-offset RMSNorm, `sqrt(D)` embed scale,
+    /// 4 norms/layer, supports nested `text_config` multimodal checkpoints).
+    Gemma3,
 }
 
 impl CausalLmFamily {
@@ -36,9 +43,12 @@ impl CausalLmFamily {
             "qwen3" => Ok(Self::Qwen3),
             "llama" => Ok(Self::Llama),
             "mistral" => Ok(Self::Mistral),
+            "gemma" => Ok(Self::Gemma),
+            "gemma2" => Ok(Self::Gemma2),
+            "gemma3" | "gemma3_text" => Ok(Self::Gemma3),
             other => Err(LmTrainError::Config(format!(
                 "unsupported Causal LM model_type `{other}` (supported: qwen2, qwen3, llama, \
-                 mistral)"
+                 mistral, gemma, gemma2, gemma3)"
             ))),
         }
     }
@@ -75,8 +85,12 @@ pub struct CausalLmConfig {
     pub tie_word_embeddings: bool,
     /// Whether Q/K/V projections carry bias vectors (true by default for `qwen2`).
     pub attention_bias: bool,
-    /// Whether per-head Q/K RMSNorm is applied before RoPE (true for `qwen3`).
+    /// Whether per-head Q/K RMSNorm is applied before RoPE (true for `qwen3` and `gemma3`).
     pub has_qk_norm: bool,
+    /// Optional explicit attention pre-scaling denominator (`query_pre_attn_scalar` in Gemma 2/3;
+    /// when `None`, defaults to `head_dim`).
+    #[serde(default)]
+    pub query_pre_attn_scalar: Option<f32>,
     /// Optional BOS token ID.
     pub bos_token_id: Option<u32>,
     /// EOS token IDs (supports single integer or list in HF `config.json`).
@@ -102,15 +116,19 @@ struct RawHfConfig {
     #[serde(default = "default_max_pos")]
     max_position_embeddings: usize,
     #[serde(default)]
-    tie_word_embeddings: bool,
+    tie_word_embeddings: Option<bool>,
     #[serde(default)]
     attention_bias: Option<bool>,
+    #[serde(default)]
+    query_pre_attn_scalar: Option<f32>,
     #[serde(default)]
     bos_token_id: Option<serde_json::Value>,
     #[serde(default)]
     eos_token_id: Option<serde_json::Value>,
     #[serde(default)]
     hidden_act: Option<String>,
+    #[serde(default)]
+    hidden_activation: Option<String>,
 }
 
 const fn default_rms_eps() -> f32 {
@@ -168,20 +186,59 @@ impl CausalLmConfig {
         Self::from_json_str(&text)
     }
 
-    /// Parses and validates a HuggingFace `config.json` string.
+    /// Parses and validates a HuggingFace `config.json` string (including nested `text_config`
+    /// multimodal checkpoints such as `gemma3`).
     ///
     /// # Errors
     ///
     /// Returns [`LmTrainError::Config`] on invalid fields or unsupported architecture.
     pub fn from_json_str(json: &str) -> Result<Self> {
-        let raw: RawHfConfig = serde_json::from_str(json)?;
+        let root: serde_json::Value = serde_json::from_str(json)?;
+        let (effective_val, top_bos, top_eos, top_tie) =
+            if let Some(text_cfg) = root.get("text_config").filter(|v| v.is_object()) {
+                let mut merged = text_cfg.clone();
+                if let Some(obj) = merged.as_object_mut()
+                    && !obj.contains_key("model_type")
+                    && let Some(mt) = root.get("model_type")
+                {
+                    obj.insert("model_type".to_owned(), mt.clone());
+                }
+                (
+                    merged,
+                    root.get("bos_token_id"),
+                    root.get("eos_token_id"),
+                    root.get("tie_word_embeddings")
+                        .and_then(serde_json::Value::as_bool),
+                )
+            } else {
+                (root.clone(), None, None, None)
+            };
+
+        let raw: RawHfConfig = serde_json::from_value(effective_val)?;
         let family = CausalLmFamily::from_model_type(&raw.model_type)?;
-        if let Some(ref act) = raw.hidden_act
-            && act != "silu"
-        {
-            return Err(LmTrainError::Config(format!(
-                "unsupported hidden_act `{act}` (only SwiGLU/`silu` is supported)"
-            )));
+        let is_gemma = matches!(
+            family,
+            CausalLmFamily::Gemma | CausalLmFamily::Gemma2 | CausalLmFamily::Gemma3
+        );
+        let act = raw
+            .hidden_activation
+            .as_deref()
+            .or(raw.hidden_act.as_deref());
+        if let Some(act_name) = act {
+            let ok = if is_gemma {
+                matches!(
+                    act_name,
+                    "gelu_pytorch_tanh" | "gelu_new" | "gelu" | "gelu_fast"
+                )
+            } else {
+                act_name == "silu"
+            };
+            if !ok {
+                return Err(LmTrainError::Config(format!(
+                    "unsupported hidden_act `{act_name}` for model family `{:?}`",
+                    family
+                )));
+            }
         }
         if raw.hidden_size == 0
             || raw.intermediate_size == 0
@@ -208,10 +265,27 @@ impl CausalLmConfig {
                 "head_dim must be even and in 2..=256, got {head_dim}"
             )));
         }
+        if let Some(scalar) = raw.query_pre_attn_scalar
+            && (!scalar.is_finite() || scalar <= 0.0)
+        {
+            return Err(LmTrainError::Config(format!(
+                "query_pre_attn_scalar must be finite and > 0, got {scalar}"
+            )));
+        }
         let attention_bias = raw
             .attention_bias
             .unwrap_or(matches!(family, CausalLmFamily::Qwen2));
-        let has_qk_norm = matches!(family, CausalLmFamily::Qwen3);
+        let has_qk_norm = matches!(family, CausalLmFamily::Qwen3 | CausalLmFamily::Gemma3);
+        let tie_word_embeddings = raw.tie_word_embeddings.or(top_tie).unwrap_or(is_gemma);
+        let bos_token_id = parse_first_u32(raw.bos_token_id.as_ref().or(top_bos));
+        let eos_token_ids = {
+            let v = parse_all_u32(raw.eos_token_id.as_ref());
+            if v.is_empty() {
+                parse_all_u32(top_eos)
+            } else {
+                v
+            }
+        };
 
         Ok(Self {
             model_type: raw.model_type,
@@ -226,11 +300,12 @@ impl CausalLmConfig {
             rms_norm_eps: raw.rms_norm_eps,
             rope_theta: raw.rope_theta,
             max_position_embeddings: raw.max_position_embeddings,
-            tie_word_embeddings: raw.tie_word_embeddings,
+            tie_word_embeddings,
             attention_bias,
             has_qk_norm,
-            bos_token_id: parse_first_u32(raw.bos_token_id.as_ref()),
-            eos_token_ids: parse_all_u32(raw.eos_token_id.as_ref()),
+            query_pre_attn_scalar: raw.query_pre_attn_scalar,
+            bos_token_id,
+            eos_token_ids,
         })
     }
 
@@ -246,11 +321,41 @@ impl CausalLmConfig {
         self.num_key_value_heads * self.head_dim
     }
 
-    /// Attention scale `1 / sqrt(head_dim)`.
+    /// Returns `true` for architectures using GeGLU (`gelu_pytorch_tanh`) instead of SwiGLU.
+    #[must_use]
+    pub const fn use_geglu(&self) -> bool {
+        matches!(
+            self.family,
+            CausalLmFamily::Gemma | CausalLmFamily::Gemma2 | CausalLmFamily::Gemma3
+        )
+    }
+
+    /// Returns `true` when checkpoint RMSNorm weights store `w - 1` (`(1 + w) * rmsnorm(x)`).
+    #[must_use]
+    pub const fn rmsnorm_unit_offset(&self) -> bool {
+        matches!(
+            self.family,
+            CausalLmFamily::Gemma | CausalLmFamily::Gemma2 | CausalLmFamily::Gemma3
+        )
+    }
+
+    /// Input token embedding multiplier (`sqrt(hidden_size)` for Gemma families, `1.0` otherwise).
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn embed_scale(&self) -> f32 {
+        if self.use_geglu() {
+            (self.hidden_size as f32).sqrt()
+        } else {
+            1.0
+        }
+    }
+
+    /// Attention scale `1 / sqrt(query_pre_attn_scalar.unwrap_or(head_dim))`.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn attn_scale(&self) -> f32 {
-        (self.head_dim as f32).sqrt().recip()
+        let denom = self.query_pre_attn_scalar.unwrap_or(self.head_dim as f32);
+        denom.sqrt().recip()
     }
 }
 
@@ -301,5 +406,60 @@ mod tests {
         assert!(!q3.attention_bias);
         assert!(q3.has_qk_norm);
         assert_eq!(q3.eos_token_ids, vec![151_645, 151_643]);
+    }
+
+    #[test]
+    fn test_should_parse_gemma2_and_nested_gemma3_configs() {
+        let g2 = CausalLmConfig::from_json_str(
+            r#"{
+                "model_type": "gemma2",
+                "hidden_size": 2304,
+                "intermediate_size": 9216,
+                "num_hidden_layers": 26,
+                "num_attention_heads": 8,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "query_pre_attn_scalar": 256,
+                "hidden_activation": "gelu_pytorch_tanh",
+                "vocab_size": 256000,
+                "eos_token_id": [1, 107]
+            }"#,
+        )
+        .expect("gemma2 config");
+        assert_eq!(g2.family, CausalLmFamily::Gemma2);
+        assert!(g2.use_geglu());
+        assert!(g2.rmsnorm_unit_offset());
+        assert!(!g2.has_qk_norm);
+        assert!(g2.tie_word_embeddings);
+        assert!((g2.embed_scale() - 48.0).abs() < 1e-4);
+        assert!((g2.attn_scale() - 1.0 / 16.0).abs() < 1e-6);
+
+        let g3 = CausalLmConfig::from_json_str(
+            r#"{
+                "model_type": "gemma3",
+                "bos_token_id": 2,
+                "eos_token_id": [1, 106],
+                "text_config": {
+                    "model_type": "gemma3_text",
+                    "hidden_size": 2560,
+                    "intermediate_size": 10240,
+                    "num_hidden_layers": 34,
+                    "num_attention_heads": 8,
+                    "num_key_value_heads": 4,
+                    "head_dim": 256,
+                    "query_pre_attn_scalar": 256,
+                    "hidden_activation": "gelu_pytorch_tanh",
+                    "vocab_size": 262208,
+                    "rope_theta": 1000000.0
+                }
+            }"#,
+        )
+        .expect("gemma3 multimodal config");
+        assert_eq!(g3.family, CausalLmFamily::Gemma3);
+        assert!(g3.use_geglu());
+        assert!(g3.has_qk_norm);
+        assert!(g3.rmsnorm_unit_offset());
+        assert_eq!(g3.bos_token_id, Some(2));
+        assert_eq!(g3.eos_token_ids, vec![1, 106]);
     }
 }

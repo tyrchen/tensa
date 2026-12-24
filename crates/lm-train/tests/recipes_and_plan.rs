@@ -56,6 +56,7 @@ fn build_tiny_qwen3(backend: &Arc<TestBackend>, seed: u64) -> Arc<CausalLmModel<
         tie_word_embeddings: false,
         attention_bias: false,
         has_qk_norm: true,
+        query_pre_attn_scalar: None,
         bos_token_id: Some(1),
         eos_token_ids: vec![2],
     };
@@ -123,6 +124,7 @@ fn build_tiny_qwen3(backend: &Arc<TestBackend>, seed: u64) -> Arc<CausalLmModel<
                 dev.device_buffer_from_slice(&make_bf16(d * q_dim, 0.14, false, &mut rng))
                     .unwrap(),
             ),
+            post_attention_subnorm: None,
             post_attention_layernorm: dev
                 .device_buffer_from_slice(&make_bf16(d, 0.05, true, &mut rng))
                 .unwrap(),
@@ -138,6 +140,7 @@ fn build_tiny_qwen3(backend: &Arc<TestBackend>, seed: u64) -> Arc<CausalLmModel<
                 dev.device_buffer_from_slice(&make_bf16(d * inter, 0.14, false, &mut rng))
                     .unwrap(),
             ),
+            post_feedforward_layernorm: None,
         });
     }
 
@@ -724,4 +727,315 @@ fn test_should_load_prequantized_mlx_4bit_checkpoint_and_train_lora_on_gpu() {
         let _ = t_mlx.optim_step(2e-2).unwrap();
     }
     assert!(last_nll < f_mlx.mean_nll);
+}
+
+#[test]
+fn test_should_load_train_merge_and_infer_gemma3_4norm_geglu_end_to_end() {
+    use safetensors::{Dtype as StDtype, tensor::TensorView};
+    use tensa_lm_train::{
+        BaseQuantMode, CausalLmInferenceEngine, SamplingParams, merge_peft_to_safetensors,
+    };
+
+    let backend = open_backend();
+    let dir = tempfile::tempdir().unwrap();
+    let model_dir = dir.path().join("gemma3_tiny");
+    let adapter_dir = dir.path().join("gemma3_lora");
+    let merged_dir = dir.path().join("gemma3_merged");
+    std::fs::create_dir_all(&model_dir).unwrap();
+
+    let vocab_size = 48_usize;
+    let d = 64_usize;
+    let inter = 128_usize;
+    let n_heads = 4_usize;
+    let kv_heads = 2_usize;
+    let head_dim = 16_usize;
+    let q_dim = n_heads * head_dim;
+    let kv_dim = kv_heads * head_dim;
+
+    // Multimodal Gemma 3 config with nested `text_config` and `language_model.model.*` tensors
+    let cfg_json = format!(
+        r#"{{
+            "model_type": "gemma3",
+            "bos_token_id": 1,
+            "eos_token_id": [2],
+            "tie_word_embeddings": true,
+            "text_config": {{
+                "model_type": "gemma3_text",
+                "hidden_size": {d},
+                "intermediate_size": {inter},
+                "num_hidden_layers": 2,
+                "num_attention_heads": {n_heads},
+                "num_key_value_heads": {kv_heads},
+                "head_dim": {head_dim},
+                "query_pre_attn_scalar": 25.0,
+                "hidden_activation": "gelu_pytorch_tanh",
+                "vocab_size": {vocab_size},
+                "rms_norm_eps": 1e-6,
+                "rope_theta": 10000.0
+            }}
+        }}"#
+    );
+    std::fs::write(model_dir.join("config.json"), cfg_json).unwrap();
+
+    let vocab = (0..vocab_size)
+        .map(|i| (format!("t{i}"), i as u32))
+        .collect();
+    let wl = WordLevel::builder()
+        .vocab(vocab)
+        .unk_token("t0".to_owned())
+        .build()
+        .unwrap();
+    Tokenizer::new(wl)
+        .save(model_dir.join("tokenizer.json"), false)
+        .unwrap();
+
+    let mut rng = SplitMix64::new(0x6E33_A300);
+    let mut tensors: BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+    let mut add_bf16 = |name: String, shape: Vec<usize>, bound: f64, r: &mut SplitMix64| {
+        let n: usize = shape.iter().product();
+        let mut bytes = Vec::with_capacity(n * 2);
+        for _ in 0..n {
+            let v = ((r.next_f64() * 2.0 - 1.0) * bound) as f32;
+            bytes.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+        }
+        tensors.insert(name, (StDtype::BF16, shape, bytes));
+    };
+
+    let pfx = "language_model.model";
+    add_bf16(
+        format!("{pfx}.embed_tokens.weight"),
+        vec![vocab_size, d],
+        0.1,
+        &mut rng,
+    );
+    // Gemma RMSNorm weights are stored zero-centered (`w - 1`)
+    add_bf16(format!("{pfx}.norm.weight"), vec![d], 0.05, &mut rng);
+    for l in 0..2 {
+        let lp = format!("{pfx}.layers.{l}");
+        add_bf16(
+            format!("{lp}.input_layernorm.weight"),
+            vec![d],
+            0.05,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.post_attention_layernorm.weight"),
+            vec![d],
+            0.05,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.pre_feedforward_layernorm.weight"),
+            vec![d],
+            0.05,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.post_feedforward_layernorm.weight"),
+            vec![d],
+            0.05,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.self_attn.q_norm.weight"),
+            vec![head_dim],
+            0.05,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.self_attn.k_norm.weight"),
+            vec![head_dim],
+            0.05,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.self_attn.q_proj.weight"),
+            vec![q_dim, d],
+            0.12,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.self_attn.k_proj.weight"),
+            vec![kv_dim, d],
+            0.12,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.self_attn.v_proj.weight"),
+            vec![kv_dim, d],
+            0.12,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.self_attn.o_proj.weight"),
+            vec![d, q_dim],
+            0.12,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.mlp.gate_proj.weight"),
+            vec![inter, d],
+            0.12,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.mlp.up_proj.weight"),
+            vec![inter, d],
+            0.12,
+            &mut rng,
+        );
+        add_bf16(
+            format!("{lp}.mlp.down_proj.weight"),
+            vec![d, inter],
+            0.12,
+            &mut rng,
+        );
+    }
+
+    let mut views = BTreeMap::new();
+    for (k, (dt, sh, b)) in &tensors {
+        views.insert(k.clone(), TensorView::new(*dt, sh.clone(), b).unwrap());
+    }
+    std::fs::write(
+        model_dir.join("model.safetensors"),
+        safetensors::serialize(&views, None).unwrap(),
+    )
+    .unwrap();
+
+    let model = Arc::new(
+        CausalLmModel::load_with_quant(Arc::clone(&backend), &model_dir, BaseQuantMode::Bf16)
+            .unwrap(),
+    );
+    assert_eq!(model.config.family, CausalLmFamily::Gemma3);
+    assert!(model.config.use_geglu());
+    assert!(model.config.rmsnorm_unit_offset());
+    assert!(model.lm_head.is_some());
+    assert!(model.layers[0].post_attention_subnorm.is_some());
+    assert!(model.layers[0].post_feedforward_layernorm.is_some());
+
+    let ex = CausalExample {
+        input_ids: vec![1, 5, 9, 13, 17, 21],
+        targets: vec![CCE_IGNORE_INDEX, 9, 13, 17, 21, CCE_IGNORE_INDEX],
+    };
+
+    let mut trainer =
+        CausalLoraTrainer::new(Arc::clone(&model), CausalLoraConfig::default()).unwrap();
+    let init_nll = trainer.forward_logprobs(&ex, false).unwrap().mean_nll;
+    assert!(init_nll.is_finite());
+
+    let mut final_nll = init_nll;
+    for _ in 0..8 {
+        trainer.zero_grad().unwrap();
+        let st = trainer.forward_backward_sft(&ex, 1.0 / 4.0).unwrap();
+        assert!(st.mean_nll.is_finite());
+        final_nll = st.mean_nll;
+        let step_stats = trainer.optim_step(2e-2).unwrap();
+        assert!(step_stats.grad_norm.is_finite() && step_stats.grad_norm > 0.0);
+    }
+    assert!(
+        final_nll < init_nll - 0.15,
+        "Gemma 3 SFT loss should converge: init={init_nll:.4}, final={final_nll:.4}"
+    );
+
+    trainer.export_peft(&adapter_dir, "gemma3-test").unwrap();
+    let merge_rep = merge_peft_to_safetensors(&model_dir, &adapter_dir, &merged_dir).unwrap();
+    assert_eq!(merge_rep.fused_projections, 14);
+
+    // Hot-swap trained LoRA in inference engine and verify deterministic generation
+    let mut engine = CausalLmInferenceEngine::new(Arc::clone(&model), 64).unwrap();
+    engine.register_adapter("gemma3-ft", &adapter_dir).unwrap();
+    let gparams = SamplingParams {
+        max_new_tokens: 4,
+        temperature: 0.0,
+        ..Default::default()
+    };
+    let out = engine
+        .generate_stream(&[1, 5, 9], &gparams, Some("gemma3-ft"), None, 42, |_, _| {
+            true
+        })
+        .unwrap();
+    assert_eq!(out.completion_ids.len(), 4);
+}
+
+#[test]
+fn test_should_match_fp64_reference_for_geglu_fwd_and_bwd_gpu_kernels() {
+    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+
+    let backend = open_backend();
+    let ops = backend.load_train_ops().expect("load_train_ops");
+    let n = 512_usize;
+    let mut rng = SplitMix64::new(0x6E67_1001);
+
+    let g_bf16: Vec<bf16> = (0..n)
+        .map(|_| bf16::from_f32(((rng.next_f64() * 2.0 - 1.0) * 3.0) as f32))
+        .collect();
+    let u_bf16: Vec<bf16> = (0..n)
+        .map(|_| bf16::from_f32(((rng.next_f64() * 2.0 - 1.0) * 2.0) as f32))
+        .collect();
+    let dy_bf16: Vec<bf16> = (0..n)
+        .map(|_| bf16::from_f32(((rng.next_f64() * 2.0 - 1.0) * 1.5) as f32))
+        .collect();
+
+    let g_buf = backend.device_buffer_from_slice(&g_bf16).unwrap();
+    let u_buf = backend.device_buffer_from_slice(&u_bf16).unwrap();
+    let dy_buf = backend.device_buffer_from_slice(&dy_bf16).unwrap();
+    let out_buf = backend.alloc_buffer(n * 2, Placement::Host).unwrap();
+    let dg_buf = backend.alloc_buffer(n * 2, Placement::Host).unwrap();
+    let du_buf = backend.alloc_buffer(n * 2, Placement::Host).unwrap();
+
+    let mut batch = backend.begin_batch().unwrap();
+    ops.geglu_bf16(&mut batch, g_buf.view(), u_buf.view(), out_buf.view(), n)
+        .unwrap();
+    batch.barrier().unwrap();
+    ops.geglu_bwd_bf16(
+        &mut batch,
+        g_buf.view(),
+        u_buf.view(),
+        dy_buf.view(),
+        dg_buf.view(),
+        du_buf.view(),
+        n,
+    )
+    .unwrap();
+    batch.commit_and_wait().unwrap();
+
+    let decode_bf16 = |buf: &<TestBackend as Backend>::Buffer| -> Vec<bf16> {
+        buf.as_bytes()
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| bf16::from_le_bytes(b))
+            .collect()
+    };
+    let out_gpu = decode_bf16(&out_buf);
+    let dg_gpu = decode_bf16(&dg_buf);
+    let du_gpu = decode_bf16(&du_buf);
+
+    let c = (2.0_f64 / std::f64::consts::PI).sqrt();
+    let k = 0.044_715_f64;
+    let mut max_err_out = 0.0_f64;
+    let mut max_err_dg = 0.0_f64;
+    let mut max_err_du = 0.0_f64;
+
+    for i in 0..n {
+        let g = f64::from(g_bf16[i].to_f32());
+        let u = f64::from(u_bf16[i].to_f32());
+        let d = f64::from(dy_bf16[i].to_f32());
+        let inner = c * (g + k * g * g * g);
+        let t = inner.tanh();
+        let gelu = 0.5 * g * (1.0 + t);
+        let sech2 = 1.0 - t * t;
+        let dgelu = 0.5 * (1.0 + t) + 0.5 * g * sech2 * c * (1.0 + 3.0 * k * g * g);
+        let ref_out = gelu * u;
+        let ref_dg = d * u * dgelu;
+        let ref_du = d * gelu;
+
+        max_err_out = max_err_out.max((f64::from(out_gpu[i].to_f32()) - ref_out).abs());
+        max_err_dg = max_err_dg.max((f64::from(dg_gpu[i].to_f32()) - ref_dg).abs());
+        max_err_du = max_err_du.max((f64::from(du_gpu[i].to_f32()) - ref_du).abs());
+    }
+    assert!(max_err_out < 2.5e-2, "geglu fwd max_err={max_err_out}");
+    assert!(max_err_dg < 2.5e-2, "geglu bwd dg max_err={max_err_dg}");
+    assert!(max_err_du < 2.5e-2, "geglu bwd du max_err={max_err_du}");
 }

@@ -73,6 +73,9 @@ pub enum TrainMode {
     /// Merge a HuggingFace PEFT LoRA adapter offline into a standalone base model directory
     /// (`model.safetensors`, zero GPU VRAM).
     Merge(TrainMergeArgs),
+    /// Fine-tune Cohere Transcribe 2.0 ASR LM-Head LoRA (`~544 KiB`) on `(audio, text)` JSONL
+    /// pairs with KL-to-base anchoring (zero PyTorch, zero runtime inference overhead when fused).
+    Asr(TrainAsrArgs),
     /// List local training run history stored in SQLite (`train_runs.db`).
     Runs(TrainRunsArgs),
 }
@@ -682,6 +685,51 @@ pub struct TrainMergeArgs {
     pub out: PathBuf,
 }
 
+/// Arguments for `tensa train asr` (zero-PyTorch Cohere Transcribe 2.0 LM-Head LoRA).
+#[derive(Debug, Args)]
+pub struct TrainAsrArgs {
+    /// Cohere Transcribe 2.0 model shorthand (`nano`, `full`), HF repo ID, or local directory.
+    #[arg(long, default_value = "nano")]
+    pub model: String,
+    /// Audio-transcript dataset JSONL (`{"audio": "clip.wav", "text": "target transcript"}`).
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Output directory for BLAKE3-verified `asr_lora.safetensors` bundle.
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Language prompt code (`en`, `zh`, `ja`, `fr`, `de`, `es`, `auto`, ...).
+    #[arg(long, default_value = "en")]
+    pub language: String,
+    /// Transcript conditioning mode (`verbatim` or `clean`).
+    #[arg(long, default_value = "verbatim")]
+    pub mode: String,
+    /// Frozen ASR encoder/decoder precision (`bf16`, `q8`, or `q4`).
+    #[arg(long, default_value = "bf16")]
+    pub precision: String,
+    /// LoRA rank `r` (`1..=512`).
+    #[arg(long, default_value_t = 16)]
+    pub rank: usize,
+    /// LoRA alpha scaling (defaults to `2 * rank`).
+    #[arg(long)]
+    pub alpha: Option<f32>,
+    /// KL-to-base regularization weight (`0.1` prevents catastrophic forgetting on general
+    /// speech).
+    #[arg(long, default_value_t = 0.1)]
+    pub kl_coef: f32,
+    /// Training epochs over cached teacher-forcing decoder states.
+    #[arg(long, default_value_t = 30)]
+    pub epochs: usize,
+    /// Peak AdamW learning rate.
+    #[arg(long, default_value_t = 3e-3)]
+    pub lr: f32,
+    /// Decoupled AdamW weight decay.
+    #[arg(long, default_value_t = 1e-2)]
+    pub weight_decay: f32,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+}
+
 /// Arguments for `tensa train runs` (SQLite run history viewer).
 #[derive(Debug, Args)]
 pub struct TrainRunsArgs {
@@ -702,6 +750,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
         TrainMode::Router(a) => run_train_router(a),
         TrainMode::Cartridge(a) => run_train_cartridge(a),
         TrainMode::Merge(a) => run_train_merge(a),
+        TrainMode::Asr(a) => run_train_asr(a),
         TrainMode::Runs(a) => run_train_runs(a),
         #[cfg(feature = "decide")]
         TrainMode::Lora(a) => run_train_lora(a),
@@ -1724,10 +1773,14 @@ pub fn resolve_causal_lm_dir(spec: &str) -> Result<PathBuf> {
         "qwen3-0.6b" => "Qwen/Qwen3-0.6B",
         "qwen3-1.7b" => "Qwen/Qwen3-1.7B",
         "llama3-1b" => "meta-llama/Llama-3.2-1B-Instruct",
+        "gemma-2-2b" => "google/gemma-2-2b-it",
+        "gemma-3-1b" => "google/gemma-3-1b-it",
+        "gemma-3-4b" => "google/gemma-3-4b-it",
         other if other.contains('/') => spec.trim(),
         _ => bail!(
             "model `{spec}` is neither a local checkpoint directory nor a known Causal LM preset \
-             (`deepseek-r1-1.5b`, `qwen2.5-0.5b`, `qwen3-0.6b`, `qwen3-1.7b`, or `owner/repo`)"
+             (`deepseek-r1-1.5b`, `qwen2.5-0.5b`, `qwen3-0.6b`, `qwen3-1.7b`, `llama3-1b`, \
+             `gemma-2-2b`, `gemma-3-1b`, `gemma-3-4b`, or `owner/repo`)"
         ),
     };
     let home = std::env::var_os("HOME")
@@ -3064,6 +3117,171 @@ pub fn run_route(
         )?;
     }
     Ok(())
+}
+
+#[cfg(feature = "asr")]
+#[derive(Debug, serde::Deserialize)]
+struct AsrPairRecord {
+    audio: String,
+    text: String,
+}
+
+#[cfg(feature = "asr")]
+#[allow(clippy::disallowed_methods)]
+fn run_train_asr(args: TrainAsrArgs) -> Result<()> {
+    use std::str::FromStr as _;
+
+    use cohere_transcribe::{
+        AsrLoraConfig, AsrLoraTrainer, EngineConfig, Language, Precision, TranscribeEngine,
+        TranscriptMode,
+    };
+
+    let lang = Language::from_str(&args.language)
+        .map_err(|e| anyhow::anyhow!("invalid --language `{}`: {e}", args.language))?;
+    let mode = match args.mode.trim().to_ascii_lowercase().as_str() {
+        "verbatim" => TranscriptMode::Verbatim,
+        "clean" => TranscriptMode::Clean,
+        other => bail!("invalid --mode `{other}` (expected `verbatim` or `clean`)"),
+    };
+    let precision = match args.precision.trim().to_ascii_lowercase().as_str() {
+        "bf16" => Precision::Bf16,
+        "q8" => Precision::Q8,
+        "q4" => Precision::Q4,
+        other => bail!("invalid --precision `{other}` (expected `bf16`, `q8`, or `q4`)"),
+    };
+
+    let raw = std::fs::read_to_string(&args.data)
+        .with_context(|| format!("failed to read `{}`", args.data.display()))?;
+    let base_dir = args.data.parent().unwrap_or_else(|| Path::new("."));
+    let mut pairs = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let rec: AsrPairRecord = serde_json::from_str(trimmed)
+            .with_context(|| format!("invalid JSONL at line {}", idx + 1))?;
+        let audio_path = {
+            let p = PathBuf::from(&rec.audio);
+            if p.is_absolute() { p } else { base_dir.join(p) }
+        };
+        pairs.push((audio_path, rec.text));
+    }
+    if pairs.is_empty() {
+        bail!(
+            "ASR training JSONL `{}` contains 0 rows",
+            args.data.display()
+        );
+    }
+
+    let run_guard = TrainRunStore::open_default().map_or_else(
+        |_| TrainRunGuard::noop(),
+        |s| {
+            s.start_guarded(
+                "asr",
+                "local",
+                &args.model,
+                &args.precision,
+                args.rank,
+                &args.out,
+                &serde_json::json!({
+                    "language": args.language,
+                    "mode": args.mode,
+                    "kl_coef": args.kl_coef,
+                    "epochs": args.epochs,
+                }),
+            )
+        },
+    );
+
+    let t0 = Instant::now();
+    let cfg = EngineConfig::default()
+        .with_model(args.model.clone())
+        .with_precision(precision)
+        .with_progress(true);
+    let direct = PathBuf::from(&args.model);
+    let mut engine = if direct.is_dir() && direct.join("config.json").is_file() {
+        TranscribeEngine::from_local(&direct, cfg)?
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed to start async runtime for ASR model resolution")?;
+        rt.block_on(TranscribeEngine::from_pretrained(cfg))?
+    };
+
+    let mut samples = Vec::with_capacity(pairs.len());
+    let mut total_tokens = 0_usize;
+    for (audio_path, text) in &pairs {
+        let sample = engine.extract_training_sample(audio_path, text, lang, mode)?;
+        total_tokens += sample.num_tokens();
+        samples.push(sample);
+    }
+    let cache_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+    #[allow(clippy::cast_precision_loss)]
+    let lora_cfg = AsrLoraConfig {
+        rank: args.rank,
+        alpha: args.alpha.unwrap_or((args.rank * 2) as f32),
+        lr: args.lr,
+        weight_decay: args.weight_decay,
+        kl_coef: args.kl_coef,
+        epochs: args.epochs,
+        max_grad_norm: 1.0,
+        seed: args.seed,
+    };
+    let (hidden_size, vocab_size) = engine.decoder_dims();
+    let mut trainer = AsrLoraTrainer::new(hidden_size, vocab_size, lora_cfg)?;
+    let t_fit = Instant::now();
+    let history = trainer.fit(&samples)?;
+    let fit_ms = t_fit.elapsed().as_secs_f64() * 1000.0;
+    let info = trainer.export_adapter(&args.out, engine.model_id())?;
+    let first = history.first();
+    let last = history.last();
+    run_guard.succeed(&serde_json::json!({
+        "samples": samples.len(),
+        "tokens": total_tokens,
+        "final_ce_loss": last.map(|m| m.ce_loss),
+        "final_kl_loss": last.map(|m| m.kl_loss),
+        "final_token_accuracy": last.map(|m| m.token_accuracy),
+        "adapter_blake3": info.adapter_blake3,
+    }));
+
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "ASR LoRA trained: {} samples ({total_tokens} tokens), cache={cache_ms:.1} ms, \
+         train={fit_ms:.1} ms, r={}, alpha={:.1}, kl_coef={:.3}",
+        samples.len(),
+        info.rank,
+        info.alpha,
+        args.kl_coef,
+    )?;
+    if let (Some(f), Some(l)) = (first, last) {
+        writeln!(
+            out,
+            "  ce_loss: {:.4} -> {:.4} | kl_loss: {:.4} -> {:.4} | token_acc: {:.1}% -> {:.1}%",
+            f.ce_loss,
+            l.ce_loss,
+            f.kl_loss,
+            l.kl_loss,
+            f.token_accuracy * 100.0,
+            l.token_accuracy * 100.0,
+        )?;
+    }
+    writeln!(
+        out,
+        "Exported BLAKE3-verified ASR LoRA ({}) to {} — deploy with `tensa serve --asr-lora {}`",
+        &info.adapter_blake3[..16],
+        args.out.display(),
+        args.out.display(),
+    )?;
+    Ok(())
+}
+
+#[cfg(not(feature = "asr"))]
+fn run_train_asr(_args: TrainAsrArgs) -> Result<()> {
+    bail!("`tensa train asr` requires the `asr` Cargo feature")
 }
 
 fn run_train_runs(args: TrainRunsArgs) -> Result<()> {

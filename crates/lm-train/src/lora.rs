@@ -2066,7 +2066,22 @@ impl<B: Backend> CausalLoraTrainer<B> {
         if apply_lora && let Some(ref lp) = lora.o {
             self.encode_lora_add(batch, ts.attn_out.view(), lp, ts.o_out.view(), s, scale)?;
         }
-        ops.add_scaled_bf16(batch, h_in, ts.o_out.view(), ts.h_mid.view(), 1.0, s * d)?;
+        let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
+            ops.rmsnorm_bf16(
+                batch,
+                ts.o_out.view(),
+                post_attn.view(),
+                ts.mlp_norm.view(),
+                s,
+                d,
+                cfg.rms_norm_eps,
+            )?;
+            batch.barrier()?;
+            ts.mlp_norm.view()
+        } else {
+            ts.o_out.view()
+        };
+        ops.add_scaled_bf16(batch, h_in, o_post, ts.h_mid.view(), 1.0, s * d)?;
         batch.barrier()?;
 
         // 7. Pre-MLP RMSNorm
@@ -2115,19 +2130,29 @@ impl<B: Backend> CausalLoraTrainer<B> {
                 self.encode_lora_add(batch, ts.mlp_norm.view(), lp, ts.up.view(), s, scale)?;
             }
         }
-        ops.swiglu_bf16(
-            batch,
-            ts.gate.view(),
-            ts.up.view(),
-            ts.mlp_act.view(),
-            s * inter,
-        )?;
+        if cfg.use_geglu() {
+            ops.geglu_bf16(
+                batch,
+                ts.gate.view(),
+                ts.up.view(),
+                ts.mlp_act.view(),
+                s * inter,
+            )?;
+        } else {
+            ops.swiglu_bf16(
+                batch,
+                ts.gate.view(),
+                ts.up.view(),
+                ts.mlp_act.view(),
+                s * inter,
+            )?;
+        }
         batch.barrier()?;
 
-        // 9. Down projection + optional LoRA + residual add -> `h_out` (skipped during backward
-        //    recomputation because `down_proj` backward only needs `mlp_act` and `dh`, saving ~12%
-        //    of layer FLOPs for free).
-        if let Some(h_out) = h_out {
+        // 9. Down projection + optional LoRA + optional post-FFN RMSNorm + residual add -> `h_out`
+        //    (skipped during backward recomputation unless `post_feedforward_layernorm` needs
+        //    pre-norm `down_out`, saving ~12% of layer FLOPs for standard 2-norm models).
+        if h_out.is_some() || layer.post_feedforward_layernorm.is_some() {
             layer.down_proj.forward(
                 ops,
                 batch,
@@ -2144,15 +2169,25 @@ impl<B: Backend> CausalLoraTrainer<B> {
             if apply_lora && let Some(ref lp) = lora.down {
                 self.encode_lora_add(batch, ts.mlp_act.view(), lp, ts.down_out.view(), s, scale)?;
             }
-            ops.add_scaled_bf16(
-                batch,
-                ts.h_mid.view(),
-                ts.down_out.view(),
-                h_out,
-                1.0,
-                s * d,
-            )?;
-            batch.barrier()?;
+            if let Some(h_out) = h_out {
+                let down_post = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
+                    ops.rmsnorm_bf16(
+                        batch,
+                        ts.down_out.view(),
+                        post_ffn.view(),
+                        ts.d_mlp_norm.view(),
+                        s,
+                        d,
+                        cfg.rms_norm_eps,
+                    )?;
+                    batch.barrier()?;
+                    ts.d_mlp_norm.view()
+                } else {
+                    ts.down_out.view()
+                };
+                ops.add_scaled_bf16(batch, ts.h_mid.view(), down_post, h_out, 1.0, s * d)?;
+                batch.barrier()?;
+            }
         }
         Ok(())
     }
@@ -2191,11 +2226,30 @@ impl<B: Backend> CausalLoraTrainer<B> {
             true,
         )?;
 
-        // 2. MLP backward: `down_proj` -> `swiglu_bwd` -> `gate/up` -> `post_attention_layernorm`
+        // 2. MLP backward: optional `post_feedforward_layernorm` -> `down_proj` -> `swiglu/geglu`
+        //    -> `gate/up` -> `post_attention_layernorm`
+        let dy_down = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
+            ops.rmsnorm_bwd_bf16(
+                batch,
+                ts.down_out.view(),
+                post_ffn.view(),
+                ts.dh.view(),
+                ts.d_mlp_norm.view(),
+                s,
+                d,
+                true,
+                cfg.rms_norm_eps,
+                0.0,
+            )?;
+            batch.barrier()?;
+            ts.d_mlp_norm.view()
+        } else {
+            ts.dh.view()
+        };
         layer.down_proj.backward_dx(
             ops,
             batch,
-            ts.dh.view(),
+            B::reborrow(dy_down),
             ts.d_mlp_act.view(),
             s,
             d,
@@ -2207,7 +2261,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             self.encode_lora_bwd(
                 batch,
                 ts.mlp_act.view(),
-                ts.dh.view(),
+                dy_down,
                 lp,
                 ts.d_mlp_act.view(),
                 s,
@@ -2215,15 +2269,27 @@ impl<B: Backend> CausalLoraTrainer<B> {
             )?;
         }
 
-        ops.swiglu_bwd_bf16(
-            batch,
-            ts.gate.view(),
-            ts.up.view(),
-            ts.d_mlp_act.view(),
-            ts.d_gate.view(),
-            ts.d_up.view(),
-            s * inter,
-        )?;
+        if cfg.use_geglu() {
+            ops.geglu_bwd_bf16(
+                batch,
+                ts.gate.view(),
+                ts.up.view(),
+                ts.d_mlp_act.view(),
+                ts.d_gate.view(),
+                ts.d_up.view(),
+                s * inter,
+            )?;
+        } else {
+            ops.swiglu_bwd_bf16(
+                batch,
+                ts.gate.view(),
+                ts.up.view(),
+                ts.d_mlp_act.view(),
+                ts.d_gate.view(),
+                ts.d_up.view(),
+                s * inter,
+            )?;
+        }
         batch.barrier()?;
 
         layer.gate_proj.backward_dx(
@@ -2287,12 +2353,30 @@ impl<B: Backend> CausalLoraTrainer<B> {
         )?;
         batch.barrier()?;
 
-        // 3. Attention backward: `o_proj` -> `sdpa_bwd` -> `rope_bwd` -> optional QK-norm bwd ->
-        //    Q/K/V
+        // 3. Attention backward: optional `post_attention_subnorm` -> `o_proj` -> `sdpa_bwd` ->
+        //    `rope_bwd` -> optional QK-norm bwd -> Q/K/V
+        let dy_o = if let Some(ref post_attn) = layer.post_attention_subnorm {
+            ops.rmsnorm_bwd_bf16(
+                batch,
+                ts.o_out.view(),
+                post_attn.view(),
+                ts.dh.view(),
+                ts.d_mlp_norm.view(),
+                s,
+                d,
+                true,
+                cfg.rms_norm_eps,
+                0.0,
+            )?;
+            batch.barrier()?;
+            ts.d_mlp_norm.view()
+        } else {
+            ts.dh.view()
+        };
         layer.o_proj.backward_dx(
             ops,
             batch,
-            ts.dh.view(),
+            B::reborrow(dy_o),
             ts.d_attn_out.view(),
             s,
             d,
@@ -2304,7 +2388,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             self.encode_lora_bwd(
                 batch,
                 ts.attn_out.view(),
-                ts.dh.view(),
+                dy_o,
                 lp,
                 ts.d_attn_out.view(),
                 s,

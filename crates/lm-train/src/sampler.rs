@@ -657,14 +657,22 @@ impl<B: Backend> CausalSampler<B> {
                     scale,
                 )?;
             }
-            ops.add_scaled_bf16(
-                &mut batch,
-                h_in,
-                self.o_out.view(),
-                self.h_mid.view(),
-                1.0,
-                s * d,
-            )?;
+            let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
+                ops.rmsnorm_bf16(
+                    &mut batch,
+                    self.o_out.view(),
+                    post_attn.view(),
+                    self.mlp_norm.view(),
+                    s,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                batch.barrier()?;
+                self.mlp_norm.view()
+            } else {
+                self.o_out.view()
+            };
+            ops.add_scaled_bf16(&mut batch, h_in, o_post, self.h_mid.view(), 1.0, s * d)?;
             batch.barrier()?;
 
             ops.rmsnorm_bf16(
@@ -725,13 +733,23 @@ impl<B: Backend> CausalSampler<B> {
                     )?;
                 }
             }
-            ops.swiglu_bf16(
-                &mut batch,
-                self.gate.view(),
-                self.up.view(),
-                self.mlp_act.view(),
-                s * inter,
-            )?;
+            if cfg.use_geglu() {
+                ops.geglu_bf16(
+                    &mut batch,
+                    self.gate.view(),
+                    self.up.view(),
+                    self.mlp_act.view(),
+                    s * inter,
+                )?;
+            } else {
+                ops.swiglu_bf16(
+                    &mut batch,
+                    self.gate.view(),
+                    self.up.view(),
+                    self.mlp_act.view(),
+                    s * inter,
+                )?;
+            }
             batch.barrier()?;
 
             layer.down_proj.forward(
@@ -757,14 +775,22 @@ impl<B: Backend> CausalSampler<B> {
                     scale,
                 )?;
             }
-            ops.add_scaled_bf16(
-                &mut batch,
-                self.h_mid.view(),
-                self.down_out.view(),
-                h_out,
-                1.0,
-                s * d,
-            )?;
+            let down_post = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
+                ops.rmsnorm_bf16(
+                    &mut batch,
+                    self.down_out.view(),
+                    post_ffn.view(),
+                    self.x_norm.view(),
+                    s,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                batch.barrier()?;
+                self.x_norm.view()
+            } else {
+                self.down_out.view()
+            };
+            ops.add_scaled_bf16(&mut batch, self.h_mid.view(), down_post, h_out, 1.0, s * d)?;
             batch.barrier()?;
             use_a_as_in = !use_a_as_in;
         }

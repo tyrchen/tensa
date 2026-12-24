@@ -15,7 +15,12 @@ use cohere_transcribe_metal_runtime::{DeviceContext, MetalError};
 use thiserror::Error;
 use tokenizers::Tokenizer;
 
-use crate::{config::ModelConfig, hub, model::CohereAsrModel};
+use crate::{
+    config::ModelConfig,
+    hub,
+    lora_train::{AsrLoraInfo, AsrTrainingSample},
+    model::CohereAsrModel,
+};
 
 /// Default lightweight 456M Apache-2.0 model (`CohereLabs/cohere-transcribe-2.0-nano`).
 pub const NANO_MODEL: &str = "CohereLabs/cohere-transcribe-2.0-nano";
@@ -234,6 +239,81 @@ impl TranscribeEngine {
     #[must_use]
     pub const fn load_ms(&self) -> f64 {
         self.model.load_ms()
+    }
+
+    /// Decoder `(hidden_size, vocab_size)` dimensions for LM-Head LoRA training.
+    #[must_use]
+    pub const fn decoder_dims(&self) -> (usize, usize) {
+        (
+            self.model.config().decoder_config.hidden_size,
+            self.model.config().decoder_config.vocab_size,
+        )
+    }
+
+    /// Fuses a BLAKE3-verified Cohere ASR LM-Head LoRA adapter directly into the GPU `lm_head`
+    /// matrix with zero inference latency overhead.
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] if adapter loading, verification, or fusion fails.
+    pub fn apply_lora(&mut self, adapter_dir: &Path) -> Result<AsrLoraInfo, EngineError> {
+        self.model.apply_lm_head_lora(adapter_dir)
+    }
+
+    /// Encodes one audio clip and runs a single teacher-forcing decoder pass to extract supervised
+    /// `(hidden_states, base_logits, target_ids)` for [`crate::AsrLoraTrainer`].
+    ///
+    /// # Errors
+    /// Returns [`EngineError`] on audio decode, tokenization, or GPU forward errors.
+    pub fn extract_training_sample(
+        &mut self,
+        audio_path: impl AsRef<Path>,
+        transcript: &str,
+        language: Language,
+        mode: TranscriptMode,
+    ) -> Result<AsrTrainingSample, EngineError> {
+        let samples = decode_audio_file(audio_path.as_ref())?;
+        let mel = extract_log_mel(&samples, &self.mel_cfg, 0.0)?;
+        let _enc = self.model.encode_chunk(&mel, false)?;
+
+        let prompt_ids = self.build_prompt_ids(language, mode)?;
+        let enc_text = self
+            .tokenizer
+            .encode(transcript.trim(), false)
+            .map_err(|e| EngineError::Tokenizer(e.to_string()))?;
+        let text_ids = enc_text.get_ids();
+        if text_ids.is_empty() {
+            return Err(EngineError::Config(
+                "transcript tokenized to 0 tokens".to_owned(),
+            ));
+        }
+
+        // Input sequence: [prompt_0 .. prompt_{P-1}, tok_0 .. tok_{T-1}]
+        // At index P-1 (last prompt token), target is tok_0; ...; at index P+T-1 (last text
+        // token), target is EOS.
+        let prompt_len = prompt_ids.len();
+        let mut input_ids = Vec::with_capacity(prompt_len + text_ids.len());
+        input_ids.extend_from_slice(&prompt_ids);
+        input_ids.extend_from_slice(text_ids);
+
+        let mut target_ids = Vec::with_capacity(text_ids.len() + 1);
+        target_ids.extend_from_slice(text_ids);
+        target_ids.push(self.model.config().eos_token_id);
+
+        let (all_hidden, all_logits) = self
+            .model
+            .extract_decoder_teacher_forcing_states(&input_ids)?;
+        let (d, v) = self.decoder_dims();
+        let start = prompt_len - 1;
+        let hidden_states = all_hidden[start * d..].to_vec();
+        let base_logits = all_logits[start * v..].to_vec();
+
+        Ok(AsrTrainingSample {
+            hidden_states,
+            base_logits,
+            target_ids,
+            hidden_size: d,
+            vocab_size: v,
+        })
     }
 
     /// Builds the exact 6-token decoder prompt matching `chat_template.jinja` +

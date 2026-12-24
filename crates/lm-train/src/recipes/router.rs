@@ -439,7 +439,22 @@ pub fn extract_truncated_hidden<B: Backend>(
                 is_cuda,
             )?;
             batch.barrier()?;
-            ops.add_scaled_bf16(&mut batch, cur_in, o_out.view(), h_mid.view(), 1.0, s * d)?;
+            let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
+                ops.rmsnorm_bf16(
+                    &mut batch,
+                    o_out.view(),
+                    post_attn.view(),
+                    mlp_norm.view(),
+                    s,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                batch.barrier()?;
+                mlp_norm.view()
+            } else {
+                o_out.view()
+            };
+            ops.add_scaled_bf16(&mut batch, cur_in, o_post, h_mid.view(), 1.0, s * d)?;
             batch.barrier()?;
 
             ops.rmsnorm_bf16(
@@ -478,13 +493,23 @@ pub fn extract_truncated_hidden<B: Backend>(
                 is_cuda,
             )?;
             batch.barrier()?;
-            ops.swiglu_bf16(
-                &mut batch,
-                gate.view(),
-                up.view(),
-                mlp_act.view(),
-                s * inter,
-            )?;
+            if cfg.use_geglu() {
+                ops.geglu_bf16(
+                    &mut batch,
+                    gate.view(),
+                    up.view(),
+                    mlp_act.view(),
+                    s * inter,
+                )?;
+            } else {
+                ops.swiglu_bf16(
+                    &mut batch,
+                    gate.view(),
+                    up.view(),
+                    mlp_act.view(),
+                    s * inter,
+                )?;
+            }
             batch.barrier()?;
             layer.down_proj.forward(
                 ops,
@@ -499,14 +524,22 @@ pub fn extract_truncated_hidden<B: Backend>(
                 is_cuda,
             )?;
             batch.barrier()?;
-            ops.add_scaled_bf16(
-                &mut batch,
-                h_mid.view(),
-                down_out.view(),
-                cur_out,
-                1.0,
-                s * d,
-            )?;
+            let down_post = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
+                ops.rmsnorm_bf16(
+                    &mut batch,
+                    down_out.view(),
+                    post_ffn.view(),
+                    x_norm.view(),
+                    s,
+                    d,
+                    cfg.rms_norm_eps,
+                )?;
+                batch.barrier()?;
+                x_norm.view()
+            } else {
+                down_out.view()
+            };
+            ops.add_scaled_bf16(&mut batch, h_mid.view(), down_post, cur_out, 1.0, s * d)?;
             batch.barrier()?;
         }
 

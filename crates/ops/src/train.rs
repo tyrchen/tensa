@@ -402,6 +402,8 @@ pub struct SharedTrainOps<B: Backend> {
     swiglu_split_bf16: B::Kernel,
     swiglu_bf16: B::Kernel,
     swiglu_bwd_bf16: B::Kernel,
+    geglu_bf16: B::Kernel,
+    geglu_bwd_bf16: B::Kernel,
     f32_to_bf16: B::Kernel,
     add_scaled_bf16: B::Kernel,
     rope_fwd_bf16: B::Kernel,
@@ -515,6 +517,8 @@ impl<B: Backend> SharedTrainOps<B> {
             swiglu_split_bf16: library.kernel("swiglu_split_bf16")?,
             swiglu_bf16: library.kernel("swiglu_bf16")?,
             swiglu_bwd_bf16: library.kernel("swiglu_bwd_bf16")?,
+            geglu_bf16: library.kernel("geglu_bf16")?,
+            geglu_bwd_bf16: library.kernel("geglu_bwd_bf16")?,
             f32_to_bf16: library.kernel("f32_to_bf16")?,
             add_scaled_bf16: library.kernel("add_scaled_bf16")?,
             rope_fwd_bf16: library.kernel("rope_fwd_bf16")?,
@@ -2017,6 +2021,62 @@ impl<B: Backend> SharedTrainOps<B> {
         }
         let c_u = count as u32;
         enc.set_kernel(&self.swiglu_bwd_bf16)?;
+        enc.set_buffer(0, gate)?;
+        enc.set_buffer(1, up)?;
+        enc.set_buffer(2, dy)?;
+        enc.set_buffer(3, d_gate)?;
+        enc.set_buffer(4, d_up)?;
+        enc.set_bytes(5, &c_u)?;
+        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+    }
+
+    /// Encodes separate-buffer GeGLU forward `out[i] = gelu_tanh(gate[i]) * up[i]` (Gemma 2 / 3).
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn geglu_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        gate: B::View<'_>,
+        up: B::View<'_>,
+        out: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let c_u = count as u32;
+        enc.set_kernel(&self.geglu_bf16)?;
+        enc.set_buffer(0, gate)?;
+        enc.set_buffer(1, up)?;
+        enc.set_buffer(2, out)?;
+        enc.set_bytes(3, &c_u)?;
+        enc.dispatch_threads((count, 1, 1), (count.min(256), 1, 1))
+    }
+
+    /// Encodes separate-buffer GeGLU backward `(d_gate, d_up)` from `(gate, up, dy)` (Gemma 2 / 3).
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn geglu_bwd_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        gate: B::View<'_>,
+        up: B::View<'_>,
+        dy: B::View<'_>,
+        d_gate: B::View<'_>,
+        d_up: B::View<'_>,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let c_u = count as u32;
+        enc.set_kernel(&self.geglu_bwd_bf16)?;
         enc.set_buffer(0, gate)?;
         enc.set_buffer(1, up)?;
         enc.set_buffer(2, dy)?;

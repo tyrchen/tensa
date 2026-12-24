@@ -21,6 +21,7 @@
 pub mod config;
 pub mod engine;
 pub mod hub;
+pub mod lora_train;
 pub mod model;
 
 pub use cohere_transcribe_core::{
@@ -31,4 +32,8 @@ pub use cohere_transcribe_core::{
 pub use config::ModelConfig;
 pub use engine::{
     DEFAULT_MODEL, EngineConfig, EngineError, FULL_MODEL, NANO_MODEL, TranscribeEngine,
+};
+pub use lora_train::{
+    AsrLoraConfig, AsrLoraInfo, AsrLoraMetrics, AsrLoraTrainer, AsrTrainingSample,
+    load_asr_lora_adapter,
 };

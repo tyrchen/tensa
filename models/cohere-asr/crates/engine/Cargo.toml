@@ -16,12 +16,15 @@ default = []
 cuda = ["dep:tensa-cuda", "cohere-transcribe-metal-runtime/cuda"]
 
 [dependencies]
+blake3.workspace = true
 cohere-transcribe-core.workspace = true
 cohere-transcribe-metal-runtime.workspace = true
 futures-util.workspace = true
+half.workspace = true
 indicatif.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true

@@ -56,6 +56,7 @@ pub struct ModelServeOptions {
     pub qwen4_kv_snapshot_dir: Option<PathBuf>,
     pub asr_model_dir: Option<PathBuf>,
     pub asr_model_id: String,
+    pub asr_lora: Option<PathBuf>,
     pub tts_model: Option<String>,
     pub tts_model_id: String,
     pub tts_lora: Option<PathBuf>,
@@ -112,6 +113,7 @@ pub async fn build_default_registry(
             backend: Arc::clone(&backend),
             model_dir: opts.asr_model_dir,
             model_id: opts.asr_model_id,
+            lora: opts.asr_lora,
         }));
     }
 
@@ -389,6 +391,7 @@ struct CohereAsrPlugin {
     backend: Arc<tensa::DefaultBackend>,
     model_dir: Option<PathBuf>,
     model_id: String,
+    lora: Option<PathBuf>,
 }
 
 #[cfg(feature = "asr")]
@@ -411,10 +414,13 @@ impl CapabilityPlugin for CohereAsrPlugin {
         } else {
             4_200 * 1024 * 1024
         };
-        let loader = Arc::new(tensa_server::asr::CohereAsrLoader::new(
-            Arc::clone(&self.backend),
-            cohere_transcribe::Precision::Bf16,
-        ));
+        let loader = Arc::new(
+            tensa_server::asr::CohereAsrLoader::new(
+                Arc::clone(&self.backend),
+                cohere_transcribe::Precision::Bf16,
+            )
+            .with_lora_dir(self.lora.clone()),
+        );
         ctx.models.register_model(
             tensa_runtime::ModelDescriptor {
                 id: self.model_id.clone(),

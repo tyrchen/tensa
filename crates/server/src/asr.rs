@@ -183,6 +183,7 @@ impl LoadedCohereAsr {
         model_dir: std::path::PathBuf,
         precision: Precision,
         estimated_floor_bytes: u64,
+        lora_dir: Option<std::path::PathBuf>,
     ) -> RuntimeResult<Self> {
         let (tx, mut rx) = mpsc::channel::<AsrCommand>(16);
         let (ready_tx, ready_rx) = oneshot::channel::<Result<(u64, String, String), String>>();
@@ -199,7 +200,27 @@ impl LoadedCohereAsr {
                     .with_progress(false);
                 let mut engine =
                     match TranscribeEngine::from_local_on(Arc::clone(&backend), &model_dir, cfg) {
-                        Ok(engine) => {
+                        Ok(mut engine) => {
+                            if let Some(ref ldir) = lora_dir {
+                                match engine.apply_lora(ldir) {
+                                    Ok(info) => {
+                                        tracing::info!(
+                                            lora_dir = %ldir.display(),
+                                            rank = info.rank,
+                                            alpha = info.alpha,
+                                            "fused Cohere ASR LM-Head LoRA adapter onto GPU"
+                                        );
+                                    }
+                                    Err(err) => {
+                                        let _ = ready_tx.send(Err(format!(
+                                            "failed to apply ASR LoRA `{}`: {err}",
+                                            ldir.display()
+                                        )));
+                                        backend.with_autoreleasepool(|| drop(engine));
+                                        return;
+                                    }
+                                }
+                            }
                             let mem = engine.residency_bytes().max(estimated_floor_bytes);
                             let mid = engine.model_id().to_owned();
                             let prec = engine.precision().as_str().to_owned();
@@ -338,13 +359,25 @@ impl LoadedModel for LoadedCohereAsr {
 pub struct CohereAsrLoader {
     backend: Arc<tensa::DefaultBackend>,
     precision: Precision,
+    lora_dir: Option<std::path::PathBuf>,
 }
 
 impl CohereAsrLoader {
     /// Creates a new on-demand Cohere ASR loader sharing `backend`.
     #[must_use]
     pub const fn new(backend: Arc<tensa::DefaultBackend>, precision: Precision) -> Self {
-        Self { backend, precision }
+        Self {
+            backend,
+            precision,
+            lora_dir: None,
+        }
+    }
+
+    /// Attaches an optional LM-Head LoRA adapter fused onto `lm_head` at model load time.
+    #[must_use]
+    pub fn with_lora_dir(mut self, lora_dir: Option<std::path::PathBuf>) -> Self {
+        self.lora_dir = lora_dir;
+        self
     }
 }
 
@@ -365,6 +398,7 @@ impl ModelLoader for CohereAsrLoader {
             model_dir,
             self.precision,
             desc.estimated_bytes,
+            self.lora_dir.clone(),
         )?;
         Ok(Box::new(loaded))
     }

@@ -1045,7 +1045,22 @@ impl<B: Backend> CartridgeTrainer<B> {
             is_cuda,
         )?;
         batch.barrier()?;
-        ops.add_scaled_bf16(batch, h_in, ts.o_out.view(), ts.h_mid.view(), 1.0, s * d)?;
+        let o_post = if let Some(ref post_attn) = layer.post_attention_subnorm {
+            ops.rmsnorm_bf16(
+                batch,
+                ts.o_out.view(),
+                post_attn.view(),
+                ts.mlp_norm.view(),
+                s,
+                d,
+                cfg.rms_norm_eps,
+            )?;
+            batch.barrier()?;
+            ts.mlp_norm.view()
+        } else {
+            ts.o_out.view()
+        };
+        ops.add_scaled_bf16(batch, h_in, o_post, ts.h_mid.view(), 1.0, s * d)?;
         batch.barrier()?;
 
         ops.rmsnorm_bf16(
@@ -1084,16 +1099,26 @@ impl<B: Backend> CartridgeTrainer<B> {
             is_cuda,
         )?;
         batch.barrier()?;
-        ops.swiglu_bf16(
-            batch,
-            ts.gate.view(),
-            ts.up.view(),
-            ts.mlp_act.view(),
-            s * inter,
-        )?;
+        if cfg.use_geglu() {
+            ops.geglu_bf16(
+                batch,
+                ts.gate.view(),
+                ts.up.view(),
+                ts.mlp_act.view(),
+                s * inter,
+            )?;
+        } else {
+            ops.swiglu_bf16(
+                batch,
+                ts.gate.view(),
+                ts.up.view(),
+                ts.mlp_act.view(),
+                s * inter,
+            )?;
+        }
         batch.barrier()?;
 
-        if let Some(out) = h_out {
+        if h_out.is_some() || layer.post_feedforward_layernorm.is_some() {
             layer.down_proj.forward(
                 ops,
                 batch,
@@ -1107,8 +1132,25 @@ impl<B: Backend> CartridgeTrainer<B> {
                 is_cuda,
             )?;
             batch.barrier()?;
-            ops.add_scaled_bf16(batch, ts.h_mid.view(), ts.down_out.view(), out, 1.0, s * d)?;
-            batch.barrier()?;
+            if let Some(out) = h_out {
+                let down_post = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
+                    ops.rmsnorm_bf16(
+                        batch,
+                        ts.down_out.view(),
+                        post_ffn.view(),
+                        ts.d_mlp_norm.view(),
+                        s,
+                        d,
+                        cfg.rms_norm_eps,
+                    )?;
+                    batch.barrier()?;
+                    ts.d_mlp_norm.view()
+                } else {
+                    ts.down_out.view()
+                };
+                ops.add_scaled_bf16(batch, ts.h_mid.view(), down_post, out, 1.0, s * d)?;
+                batch.barrier()?;
+            }
         }
         Ok(())
     }
@@ -1157,10 +1199,28 @@ impl<B: Backend> CartridgeTrainer<B> {
                 total_s,
             )?;
 
+            let dy_down = if let Some(ref post_ffn) = layer.post_feedforward_layernorm {
+                ops.rmsnorm_bwd_bf16(
+                    batch,
+                    ts.down_out.view(),
+                    post_ffn.view(),
+                    ts.dh.view(),
+                    ts.d_mlp_norm.view(),
+                    total_s,
+                    d,
+                    true,
+                    cfg.rms_norm_eps,
+                    0.0,
+                )?;
+                batch.barrier()?;
+                ts.d_mlp_norm.view()
+            } else {
+                ts.dh.view()
+            };
             layer.down_proj.backward_dx(
                 ops,
                 batch,
-                ts.dh.view(),
+                dy_down,
                 ts.d_mlp_act.view(),
                 total_s,
                 d,
@@ -1168,15 +1228,27 @@ impl<B: Backend> CartridgeTrainer<B> {
                 0.0,
             )?;
             batch.barrier()?;
-            ops.swiglu_bwd_bf16(
-                batch,
-                ts.gate.view(),
-                ts.up.view(),
-                ts.d_mlp_act.view(),
-                ts.d_gate.view(),
-                ts.d_up.view(),
-                total_s * inter,
-            )?;
+            if cfg.use_geglu() {
+                ops.geglu_bwd_bf16(
+                    batch,
+                    ts.gate.view(),
+                    ts.up.view(),
+                    ts.d_mlp_act.view(),
+                    ts.d_gate.view(),
+                    ts.d_up.view(),
+                    total_s * inter,
+                )?;
+            } else {
+                ops.swiglu_bwd_bf16(
+                    batch,
+                    ts.gate.view(),
+                    ts.up.view(),
+                    ts.d_mlp_act.view(),
+                    ts.d_gate.view(),
+                    ts.d_up.view(),
+                    total_s * inter,
+                )?;
+            }
             batch.barrier()?;
             layer.gate_proj.backward_dx(
                 ops,
@@ -1214,10 +1286,28 @@ impl<B: Backend> CartridgeTrainer<B> {
             )?;
             batch.barrier()?;
 
+            let dy_o = if let Some(ref post_attn) = layer.post_attention_subnorm {
+                ops.rmsnorm_bwd_bf16(
+                    batch,
+                    ts.o_out.view(),
+                    post_attn.view(),
+                    ts.dh.view(),
+                    ts.d_mlp_norm.view(),
+                    total_s,
+                    d,
+                    true,
+                    cfg.rms_norm_eps,
+                    0.0,
+                )?;
+                batch.barrier()?;
+                ts.d_mlp_norm.view()
+            } else {
+                ts.dh.view()
+            };
             layer.o_proj.backward_dx(
                 ops,
                 batch,
-                ts.dh.view(),
+                dy_o,
                 ts.d_attn_out.view(),
                 total_s,
                 d,

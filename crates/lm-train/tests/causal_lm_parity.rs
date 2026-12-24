@@ -118,6 +118,9 @@ fn build_synthetic_lm<B: TrainBackend>(
             CausalLmFamily::Qwen3 => "qwen3".to_owned(),
             CausalLmFamily::Llama => "llama".to_owned(),
             CausalLmFamily::Mistral => "mistral".to_owned(),
+            CausalLmFamily::Gemma => "gemma".to_owned(),
+            CausalLmFamily::Gemma2 => "gemma2".to_owned(),
+            CausalLmFamily::Gemma3 => "gemma3".to_owned(),
         },
         family,
         hidden_size: d,
@@ -133,6 +136,7 @@ fn build_synthetic_lm<B: TrainBackend>(
         tie_word_embeddings: false,
         attention_bias: has_bias,
         has_qk_norm,
+        query_pre_attn_scalar: None,
         bos_token_id: Some(1),
         eos_token_ids: vec![2],
     };
@@ -183,6 +187,7 @@ fn build_synthetic_lm<B: TrainBackend>(
                 q_dim,
                 quant,
             ),
+            post_attention_subnorm: None,
             post_attention_layernorm: bf16_buf(dev.as_ref(), &rnorm(&mut rng, d, 1.0, 0.1)),
             gate_proj: linear_w(
                 dev.as_ref(),
@@ -205,6 +210,7 @@ fn build_synthetic_lm<B: TrainBackend>(
                 inter,
                 quant,
             ),
+            post_feedforward_layernorm: None,
         });
     }
 
@@ -725,6 +731,7 @@ fn test_should_match_pytorch_fp64_autograd_for_qwen2_and_qwen3_sft_and_linear() 
             tie_word_embeddings: false,
             attention_bias: family == CausalLmFamily::Qwen2,
             has_qk_norm: family == CausalLmFamily::Qwen3,
+            query_pre_attn_scalar: None,
             bos_token_id: Some(1),
             eos_token_ids: vec![2],
         };
@@ -743,10 +750,12 @@ fn test_should_match_pytorch_fp64_autograd_for_qwen2_and_qwen3_sft_and_linear() 
                 v_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &lw.v_proj)),
                 v_bias: lw.v_bias.as_ref().map(|v| bf16_buf(dev.as_ref(), v)),
                 o_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &lw.o_proj)),
+                post_attention_subnorm: None,
                 post_attention_layernorm: bf16_buf(dev.as_ref(), &lw.post_attention_layernorm),
                 gate_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &lw.gate_proj)),
                 up_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &lw.up_proj)),
                 down_proj: LinearWeight::Bf16(bf16_buf(dev.as_ref(), &lw.down_proj)),
+                post_feedforward_layernorm: None,
             })
             .collect();
 

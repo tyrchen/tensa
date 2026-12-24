@@ -1814,6 +1814,51 @@ TENSA_KERNEL swiglu_bf16(
     out[gid] = f32_to_bf16(tensa_silu_f32(g) * bf16_to_f32(up[gid]));
 }
 
+TENSA_KERNEL geglu_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* gate,
+    const bf16_t* up,
+    bf16_t* out,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    constexpr float K = 0.044715f;
+    const float g = bf16_to_f32(gate[gid]);
+    const float inner = fminf(fmaxf(fmaf(K, g * g * g, g) * SQRT_2_OVER_PI, -15.0f), 15.0f);
+    const float gelu = 0.5f * g * (1.0f + tanhf(inner));
+    out[gid] = f32_to_bf16(gelu * bf16_to_f32(up[gid]));
+}
+
+TENSA_KERNEL geglu_bwd_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* gate,
+    const bf16_t* up,
+    const bf16_t* dy,
+    bf16_t* d_gate,
+    bf16_t* d_up,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    constexpr float SQRT_2_OVER_PI = 0.7978845608028654f;
+    constexpr float K = 0.044715f;
+    const float g = bf16_to_f32(gate[gid]);
+    const float u = bf16_to_f32(up[gid]);
+    const float dyv = bf16_to_f32(dy[gid]);
+    const float g2 = g * g;
+    const float inner_raw = fmaf(K, g2 * g, g) * SQRT_2_OVER_PI;
+    const float inner = fminf(fmaxf(inner_raw, -15.0f), 15.0f);
+    const float t = tanhf(inner);
+    const float gelu = 0.5f * g * (1.0f + t);
+    const float sech2 = (inner_raw > -15.0f && inner_raw < 15.0f) ? (1.0f - t * t) : 0.0f;
+    const float d_inner = SQRT_2_OVER_PI * fmaf(3.0f * K, g2, 1.0f);
+    const float gelu_grad = 0.5f * (1.0f + t) + 0.5f * g * sech2 * d_inner;
+    d_gate[gid] = f32_to_bf16(dyv * u * gelu_grad);
+    d_up[gid] = f32_to_bf16(dyv * gelu);
+}
+
 TENSA_KERNEL silu_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* x,
