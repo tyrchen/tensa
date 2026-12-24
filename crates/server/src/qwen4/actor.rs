@@ -1570,19 +1570,24 @@ impl Drop for LivenessGuard {
 }
 
 /// Owned stateful `llguidance` driver implementing [`GrammarDriver`] with optional delayed
-/// activation after `</think>`.
+/// activation after `</think>` and exact speculative tree rollback (`clade:DES-478` V5-P1).
 struct OwnedGrammarDriver {
     matcher: GuidanceMatcher,
     activate_after: Option<u32>,
     active: bool,
+    committed_total: usize,
+    activated_at: Option<usize>,
 }
 
 impl OwnedGrammarDriver {
     fn new(matcher: GuidanceMatcher, activate_after: Option<u32>) -> Self {
+        let active = activate_after.is_none();
         Self {
             matcher,
             activate_after,
-            active: activate_after.is_none(),
+            active,
+            committed_total: 0,
+            activated_at: active.then_some(0),
         }
     }
 }
@@ -1604,12 +1609,48 @@ impl GrammarDriver for OwnedGrammarDriver {
 
     fn commit_token(&mut self, tok: u32) -> std::result::Result<(), String> {
         if !self.active {
+            self.committed_total = self.committed_total.saturating_add(1);
             if Some(tok) == self.activate_after {
                 self.active = true;
+                self.activated_at = Some(self.committed_total);
             }
             return Ok(());
         }
-        self.matcher.commit_token(tok).map_err(|e| e.to_string())
+        self.matcher.commit_token(tok).map_err(|e| e.to_string())?;
+        self.committed_total = self.committed_total.saturating_add(1);
+        Ok(())
+    }
+
+    fn supports_speculative(&self) -> bool {
+        true
+    }
+
+    fn rollback(&mut self, num_tokens: usize) -> std::result::Result<(), String> {
+        if num_tokens == 0 {
+            return Ok(());
+        }
+        let new_total = self.committed_total.saturating_sub(num_tokens);
+        if let Some(act_at) = self.activated_at {
+            let old_matcher_len = self.committed_total.saturating_sub(act_at);
+            let new_matcher_len = new_total.saturating_sub(act_at);
+            let to_rb = old_matcher_len.saturating_sub(new_matcher_len);
+            if to_rb > 0 {
+                self.matcher.rollback(to_rb).map_err(|e| e.to_string())?;
+            }
+            if new_total < act_at && self.activate_after.is_some() {
+                self.active = false;
+                self.activated_at = None;
+            }
+        }
+        self.committed_total = new_total;
+        Ok(())
+    }
+
+    fn compute_ff_tokens(&mut self) -> Vec<u32> {
+        if !self.active {
+            return Vec::new();
+        }
+        self.matcher.compute_ff_tokens()
     }
 }
 

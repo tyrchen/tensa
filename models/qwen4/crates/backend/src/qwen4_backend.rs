@@ -316,6 +316,7 @@ mod cuda_impl {
             // V4-P6 P3/P4/v4 CUDA kernel parity checks:
             for kernel_name in [
                 "gpu_tree_verify_sample_w8_native",
+                "logits_apply_tree_delta_penalties_native",
                 "gdn_conv_state_rollback_rows_native",
                 "ple_state_rollback_rows_native",
                 "ple_ngram_hash_lookup_tree_w8_native",

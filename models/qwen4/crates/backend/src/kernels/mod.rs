@@ -31,6 +31,7 @@ use crate::{
         DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
         IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaKvQ8Params, QsaParams,
         QsaRemapParams, RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
+        TreeDeltaPenaltyParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -67,6 +68,7 @@ struct P4AdvancedKernels<B: Backend> {
     qsa_indexed_prefill_nax: Option<B::Kernel>,
     use_qsa_nax: bool,
     tree_verify_sample_w8: Option<B::Kernel>,
+    logits_tree_delta_penalties: Option<B::Kernel>,
     qsa_kv_quantize_q8: Option<B::Kernel>,
     qsa_kv_dequantize_q8: Option<B::Kernel>,
     moe_gate_up_swiglu_3b: Option<B::Kernel>,
@@ -129,6 +131,8 @@ impl<B: Backend> P4AdvancedKernels<B> {
             .ok()
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
         let tree_verify_sample_w8 = lib.kernel("gpu_tree_verify_sample_w8_native").ok();
+        let logits_tree_delta_penalties =
+            lib.kernel("logits_apply_tree_delta_penalties_native").ok();
         let qsa_kv_quantize_q8 = lib.kernel("qsa_kv_quantize_q8_native").ok();
         let qsa_kv_dequantize_q8 = lib.kernel("qsa_kv_dequantize_q8_native").ok();
         let moe_gate_up_swiglu_3b = lib.kernel("moe_gate_up_swiglu_qmv_3b").ok();
@@ -151,6 +155,7 @@ impl<B: Backend> P4AdvancedKernels<B> {
             qsa_indexed_prefill_nax,
             use_qsa_nax,
             tree_verify_sample_w8,
+            logits_tree_delta_penalties,
             qsa_kv_quantize_q8,
             qsa_kv_dequantize_q8,
             moe_gate_up_swiglu_3b,
@@ -6121,6 +6126,90 @@ impl<B: Backend> Qwen4Kernels<B> {
             },
         )?;
         batch.dispatch_threads((vocab as usize, s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes BF16 -> F32 logits conversion with per-row `llguidance` u32 bitmasks for `W <= 8`
+    /// tree verification (`clade:DES-478` V5-P1). `row_mask_bits` bit `s` enables reading
+    /// `grammar_masks[s * mask_words ..]` for tree node `s`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn logits_bf16_to_f32_tree_masks_mapped(
+        &self,
+        batch: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        grammar_masks: B::View<'_>,
+        logits_f32: B::View<'_>,
+        vocab_map: Option<B::View<'_>>,
+        s: u32,
+        vocab: u32,
+        row_mask_bits: u8,
+        mask_words: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct PenaltyMaskParams {
+            s: u32,
+            v: u32,
+            has_mask: u32,
+            mask_words: u32,
+            use_vocab_map: u32,
+        }
+        let use_vocab_map = u32::from(vocab_map.is_some());
+        let map_view = match vocab_map {
+            Some(view) => B::reborrow(view),
+            None => B::reborrow(self.dummy_vocab_map.view()),
+        };
+        let has_mask = if row_mask_bits == 0 {
+            0u32
+        } else {
+            2u32 | (u32::from(row_mask_bits) << 8)
+        };
+        batch.set_kernel(&self.logits_bf16_to_f32_mask)?;
+        batch.set_buffer(0, logits_bf16)?;
+        batch.set_buffer(1, grammar_masks)?;
+        batch.set_buffer(2, logits_f32)?;
+        batch.set_buffer(3, map_view)?;
+        batch.set_bytes(
+            4,
+            &PenaltyMaskParams {
+                s,
+                v: vocab,
+                has_mask,
+                mask_words,
+                use_vocab_map,
+            },
+        )?;
+        batch.dispatch_threads((vocab as usize, s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes exact ancestor-incremental tree penalty adjustment on F32 logits (`W <= 8`,
+    /// `clade:DES-478` V5-P1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if the kernel is unavailable.
+    pub fn logits_apply_tree_delta_penalties(
+        &self,
+        batch: &mut B::Batch,
+        logits_f32: B::View<'_>,
+        params: TreeDeltaPenaltyParams,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.logits_tree_delta_penalties else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "logits_apply_tree_delta_penalties",
+                reason: "tree delta penalty kernel unavailable on this backend".to_owned(),
+            });
+        };
+        if params.width <= 1 || params.width > 8 {
+            return Ok(());
+        }
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, logits_f32)?;
+        batch.set_bytes(1, &params)?;
+        batch.dispatch_threads((params.width as usize, 1, 1), (params.width as usize, 1, 1))
     }
 
     /// Encodes in-place repetition, presence, and frequency penalties on F32 logits.

@@ -36,13 +36,22 @@ kernel void logits_bf16_to_f32_mask_native(
     }
     size_t idx = size_t(s) * size_t(p.V) + v;
     float val = float(logits_bf16[idx]);
-    if (p.has_mask != 0) {
+    if (p.has_mask != 0u) {
         uint orig_v = (p.use_vocab_map != 0u) ? vocab_map[v] : v;
         uint word = orig_v >> 5;
         uint bit = orig_v & 31u;
-        bool allowed = (word < p.mask_words) && (((grammar_mask[word] >> bit) & 1u) != 0u);
-        if (!allowed) {
-            val = -INFINITY;
+        bool check_row = true;
+        size_t mask_off = 0u;
+        if ((p.has_mask & 2u) != 0u) {
+            check_row = (s < 8u) && (((p.has_mask >> (8u + s)) & 1u) != 0u);
+            mask_off = size_t(s) * size_t(p.mask_words);
+        }
+        if (check_row) {
+            bool allowed =
+                (word < p.mask_words) && (((grammar_mask[mask_off + word] >> bit) & 1u) != 0u);
+            if (!allowed) {
+                val = -INFINITY;
+            }
         }
     }
     logits_f32[idx] = val;
@@ -1112,14 +1121,91 @@ kernel void gpu_mtp_verify_sample_batched_native(
 struct SpecTreeSampleW8 {
     uint width;
     uint v;
-    uint use_vocab_map;
+    uint use_vocab_map; // bit 0: use_vocab_map, bit 1: src_is_f32
     uint stage_salt;
     uint child_count[8];
     uint child_toks[8][8];
 };
 
+// Exact ancestor-incremental tree penalty adjustment (`clade:DES-478` V5-P1).
+// Matches Rust `#[repr(C)] TreeDeltaPenaltyParams` (128 bytes).
+// Grid: (width, 1, 1), TG: (width, 1, 1) — touches only `<= 8 * 7` logits (< 2 us!).
+struct TreeDeltaPenaltyParams {
+    uint width;
+    uint v;
+    float rep_penalty;
+    float presence_penalty;
+    float frequency_penalty;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    int parent[8];
+    uint verify_toks[8];
+    uint prior_counts[8];
+};
+
+kernel void logits_apply_tree_delta_penalties_native(
+    device float* logits_f32 [[buffer(0)]],
+    constant TreeDeltaPenaltyParams& p [[buffer(1)]],
+    uint u [[thread_position_in_grid]]
+) {
+    if (u == 0u || u >= p.width || u >= 8u) {
+        return;
+    }
+    uint uniq_tok[8];
+    uint uniq_prior[8];
+    uint uniq_delta[8];
+    uint n_uniq = 0u;
+
+    int cur = int(u);
+    for (uint hops = 0u; hops < 8u && cur > 0; ++hops) {
+        uint tid = p.verify_toks[cur];
+        uint prior = p.prior_counts[cur];
+        if (tid < p.v) {
+            bool found = false;
+            for (uint j = 0u; j < n_uniq; ++j) {
+                if (uniq_tok[j] == tid) {
+                    uniq_delta[j] += 1u;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found && n_uniq < 8u) {
+                uniq_tok[n_uniq] = tid;
+                uniq_prior[n_uniq] = prior;
+                uniq_delta[n_uniq] = 1u;
+                n_uniq += 1u;
+            }
+        }
+        cur = p.parent[cur];
+    }
+
+    size_t row_base = size_t(u) * size_t(p.v);
+    for (uint j = 0u; j < n_uniq; ++j) {
+        size_t idx = row_base + size_t(uniq_tok[j]);
+        float l = logits_f32[idx];
+        if (!isfinite(l)) {
+            continue;
+        }
+        if (uniq_prior[j] == 0u) {
+            if (p.rep_penalty != 1.0f && p.rep_penalty > 0.0f) {
+                l = (l > 0.0f) ? (l / p.rep_penalty) : (l * p.rep_penalty);
+            }
+            if (p.presence_penalty != 0.0f) {
+                l -= p.presence_penalty;
+            }
+            if (p.frequency_penalty != 0.0f) {
+                l -= p.frequency_penalty * float(uniq_delta[j]);
+            }
+        } else if (p.frequency_penalty != 0.0f) {
+            l -= p.frequency_penalty * float(uniq_delta[j]);
+        }
+        logits_f32[idx] = l;
+    }
+}
+
 kernel void gpu_tree_verify_sample_w8_native(
-    const device bfloat* logits_bf16 [[buffer(0)]],
+    const device uchar* logits_raw [[buffer(0)]],
     const device BatchedSampleSlotDesc* slot_descs [[buffer(1)]],
     const device uint* vocab_map [[buffer(2)]],
     device uint* out_tok_ids [[buffer(3)]],
@@ -1136,6 +1222,9 @@ kernel void gpu_tree_verify_sample_w8_native(
     uint u = tgid;
     if (u >= tp.width || u >= 8u) return;
 
+    bool use_vm = (tp.use_vocab_map & 1u) != 0u;
+    uint is_f32 = (tp.use_vocab_map >> 1u) & 1u;
+
     BatchedSampleSlotDesc sd = slot_descs[u];
     size_t row_base = size_t(u) * size_t(tp.v);
 
@@ -1150,7 +1239,7 @@ kernel void gpu_tree_verify_sample_w8_native(
     float my_best = -INFINITY;
     uint my_arg = 0u;
     for (uint i = tid; i < tp.v; i += 256u) {
-        float val = float(logits_bf16[row_base + i]);
+        float val = read_logit(logits_raw, row_base + i, is_f32);
         if (val > my_best) {
             my_best = val;
             my_arg = i;
@@ -1159,7 +1248,7 @@ kernel void gpu_tree_verify_sample_w8_native(
     float max_logit = -INFINITY;
     uint argmax_id = 0u;
     mtp_block_argmax_kv(my_best, my_arg, lane, sg_id, sg_max, sg_idx, max_logit, argmax_id);
-    uint argmax_orig = (tp.use_vocab_map != 0u && argmax_id < tp.v) ? vocab_map[argmax_id] : argmax_id;
+    uint argmax_orig = (use_vm && argmax_id < tp.v) ? vocab_map[argmax_id] : argmax_id;
 
     if (sd.inv_temp <= 0.0f || !isfinite(max_logit)) {
         if (tid == 0u) {
@@ -1179,7 +1268,7 @@ kernel void gpu_tree_verify_sample_w8_native(
     float min_p_cut = (sd.min_p > 0.0f && sd.min_p < 1.0f) ? (-log(sd.min_p)) : 1e9f;
     float local_sum = 0.0f;
     for (uint i = tid; i < tp.v; i += 256u) {
-        float val = float(logits_bf16[row_base + i]);
+        float val = read_logit(logits_raw, row_base + i, is_f32);
         if (isfinite(val)) {
             float delta = (max_logit - val) * sd.inv_temp;
             local_sum += exp(-delta);
@@ -1217,13 +1306,13 @@ kernel void gpu_tree_verify_sample_w8_native(
     uint comp_salt = tp.stage_salt ^ 0x5A5A5A5Au;
 
     for (uint i = tid; i < tp.v; i += 256u) {
-        float val = float(logits_bf16[row_base + i]);
+        float val = read_logit(logits_raw, row_base + i, is_f32);
         if (isfinite(val)) {
             float delta = (max_logit - val) * sd.inv_temp;
             if (delta <= delta_cut) {
                 float w = exp(-delta);
                 my_kept += w;
-                uint orig = (tp.use_vocab_map != 0u) ? vocab_map[i] : i;
+                uint orig = use_vm ? vocab_map[i] : i;
                 int matched = -1;
                 for (uint j = 0u; j < m; ++j) {
                     if (orig == c_tok[j]) {

@@ -10,12 +10,13 @@ use std::{
 
 use qwen4_rs_backend::{
     Backend, BackendError, BatchedSampleSlotDesc, CommandList, DeviceBuffer, Placement,
+    TreeDeltaPenaltyParams,
 };
 use qwen4_rs_core::{FinishReason, SamplingParams};
 
 use crate::{
     cache::{DFlash2TailContext, LayerCache, ModelCache, Scratch, VerifyTrace},
-    dflash2::{DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Session, DraftProposal},
+    dflash2::{DFLASH2_MAX_BLOCK, DFLASH2_SPARSE_M, DFlash2Session, DraftProposal, DraftTreeW8},
     error::{EngineError, Result},
     model::{
         BatchedMtpSlotOutcome, BatchedSlotSampling, DFlashLeviathanViews, DFlashTreeSampleViews,
@@ -145,6 +146,9 @@ struct DFlash2DecodeState<B: Backend> {
     prev_qsa_offsets: Vec<u32>,
     cap_host_scratch: Vec<u16>,
     cap_gathered_scratch: Vec<u16>,
+    /// Lazily allocated flattened `[8, mask_words]` host-visible GPU buffer for V5-P1 per-node
+    /// `llguidance` grammar masks during speculative tree verification.
+    tree_masks_buf: Option<(B::Buffer, u32)>,
     total_drafted: usize,
     total_accepted: usize,
     verify_cycles: usize,
@@ -323,9 +327,9 @@ impl<B: Backend> StreamSession<B> {
         let use_dflash2 = mtp_enabled
             && model.dflash2.is_some()
             && mtp_draft_depth > 0
-            && !has_grammar
-            && !sampling.has_penalties()
-            && dflash2_cache_ready;
+            && dflash2_cache_ready
+            && ((!has_grammar && !sampling.has_penalties())
+                || model.pipes.has_tree_verify_sample());
         let use_mtp = !use_dflash2
             && mtp_enabled
             && model.mtp.is_some()
@@ -1006,6 +1010,7 @@ impl<B: Backend> StreamSession<B> {
                         prev_qsa_offsets: vec![0_u32; cache.layers.len()],
                         cap_host_scratch: vec![0_u16; max_block * concat_dim],
                         cap_gathered_scratch: Vec::with_capacity(max_block * concat_dim),
+                        tree_masks_buf: None,
                         total_drafted: 0,
                         total_accepted: 0,
                         verify_cycles: 0,
@@ -1763,25 +1768,75 @@ impl<B: Backend> StreamSession<B> {
                             model.new_scratch_for_ctx(max_block as u32, cache.max_ctx)?;
                     }
                     let rem = self.max_new_tokens - self.generated_ids.len();
-                    let max_d = rem.saturating_sub(1).min(df.max_drafts());
+                    let has_pen = self.sampling.has_penalties();
+                    let has_gram = grammar.is_some();
+
+                    // V5-P1: Check root grammar state before drafting; if `Stop`, terminate
+                    // cleanly. If `compute_ff_tokens()` yields deterministic Jump-Forward tokens,
+                    // skip the 5-layer DFlash2 draft pass completely and verify them as a
+                    // 100%-certain chain!
+                    let mut root_mask_opt: Option<MaskAction> = None;
+                    let mut jump_forward_toks: Vec<u32> = Vec::new();
+                    let mut gram_spec_ok = true;
+                    if let Some(drv) = grammar.as_deref_mut() {
+                        match drv.next_mask().map_err(EngineError::InvalidInput)? {
+                            MaskAction::Stop => {
+                                finish_reason = Some(FinishReason::Stop);
+                                break;
+                            }
+                            other => {
+                                gram_spec_ok = drv.supports_speculative();
+                                if gram_spec_ok && rem > 1 {
+                                    let ff = drv.compute_ff_tokens();
+                                    if !ff.is_empty() {
+                                        let take = ff
+                                            .len()
+                                            .min(rem.saturating_sub(1))
+                                            .min(df.max_drafts());
+                                        jump_forward_toks.extend_from_slice(&ff[..take]);
+                                    }
+                                }
+                                root_mask_opt = Some(other);
+                            }
+                        }
+                    }
+
+                    let max_d = if has_gram && !gram_spec_ok {
+                        0
+                    } else {
+                        rem.saturating_sub(1).min(df.max_drafts())
+                    };
+                    let need_tree_f32_path = has_pen || has_gram;
                     let use_stoch_tree = max_d > 1
                         && !self.sampling.is_greedy()
-                        && !self.sampling.has_penalties()
+                        && !need_tree_f32_path
                         && df.use_stoch_tree()
                         && model.pipes.has_tree_verify_sample()
                         && model.can_use_spec_tree(cache, max_d);
                     let use_leviathan = max_d > 0
                         && !use_stoch_tree
+                        && !need_tree_f32_path
                         && df.has_gpu_selector()
-                        && !self.sampling.is_greedy()
-                        && !self.sampling.has_penalties();
+                        && !self.sampling.is_greedy();
                     let allow_tree = (self.sampling.is_greedy()
                         && model.can_use_spec_tree(cache, max_d))
-                        || use_stoch_tree;
+                        || use_stoch_tree
+                        || (need_tree_f32_path
+                            && max_d > 1
+                            && model.pipes.has_tree_verify_sample()
+                            && model.can_use_spec_tree(cache, max_d));
 
                     let selector_seed = self.next_seed();
                     let commit_for_draft = st.pending_rollback.take();
-                    let proposal = if max_d > 0 {
+                    let mut proposal = if !jump_forward_toks.is_empty() {
+                        // Deterministic Jump-Forward: keep any pending commit for the verify batch
+                        // and skip the 5-layer DFlash2 draft forward completely!
+                        st.pending_rollback = commit_for_draft;
+                        DraftProposal::Tree(DraftTreeW8::from_chain(
+                            st.last_committed_tok,
+                            &jump_forward_toks,
+                        ))
+                    } else if max_d > 0 {
                         model.embed_row_f32_into(st.last_committed_tok, &mut st.anchor_emb)?;
                         df.propose_tree_or_chain(
                             model.ctx(),
@@ -1792,7 +1847,7 @@ impl<B: Backend> StreamSession<B> {
                             &model.lm_head,
                             model.vocab_map.as_deref(),
                             max_d,
-                            if use_leviathan || use_stoch_tree {
+                            if use_leviathan || use_stoch_tree || need_tree_f32_path {
                                 self.sampling
                             } else {
                                 SamplingConfig::default()
@@ -1817,6 +1872,59 @@ impl<B: Backend> StreamSession<B> {
                         DraftProposal::Chain(Vec::new())
                     };
 
+                    // Unify to `DraftProposal::Tree` whenever per-node grammar masks or
+                    // ancestor-incremental penalties are active so chains, Jump-Forward, and
+                    // branching trees share one mathematically exact GPU verification path!
+                    let mut tree_mask_meta: Option<(u32, u8)> = None;
+                    if need_tree_f32_path {
+                        let raw_tree = match proposal {
+                            DraftProposal::Tree(t) => t,
+                            DraftProposal::Chain(c) => {
+                                DraftTreeW8::from_chain(st.last_committed_tok, &c)
+                            }
+                        };
+                        if let Some(drv) = grammar.as_deref_mut() {
+                            let root_m = root_mask_opt.take().unwrap_or(MaskAction::Unconstrained);
+                            let PrunedTreeMasks {
+                                tree: pruned,
+                                masks: masks_per_node,
+                                mask_words,
+                                row_bits,
+                            } = collect_tree_grammar_masks(&raw_tree, drv, root_m)
+                                .map_err(EngineError::InvalidInput)?;
+                            if row_bits != 0 && mask_words > 0 {
+                                let needed_words = DFLASH2_MAX_BLOCK * (mask_words as usize);
+                                let reallocate = st
+                                    .tree_masks_buf
+                                    .as_ref()
+                                    .is_none_or(|(_, mw)| *mw < mask_words);
+                                if reallocate {
+                                    let buf = model
+                                        .ctx
+                                        .alloc_zeroed_buffer(needed_words * 4, Placement::Host)?;
+                                    st.tree_masks_buf = Some((buf, mask_words));
+                                }
+                                if let Some((ref mut buf, _)) = st.tree_masks_buf {
+                                    let mut flat =
+                                        vec![0u32; pruned.width() * (mask_words as usize)];
+                                    for (u, m_opt) in masks_per_node.iter().enumerate() {
+                                        if let Some(words) = m_opt {
+                                            let dst = &mut flat[u * (mask_words as usize)
+                                                ..(u + 1) * (mask_words as usize)];
+                                            let copy_n = dst.len().min(words.len());
+                                            dst[..copy_n].copy_from_slice(&words[..copy_n]);
+                                        }
+                                    }
+                                    buf.write_slice(&flat)?;
+                                }
+                                tree_mask_meta = Some((mask_words, row_bits));
+                            }
+                            proposal = DraftProposal::Tree(pruned);
+                        } else {
+                            proposal = DraftProposal::Tree(raw_tree);
+                        }
+                    }
+
                     let (k, verify_len, spec_tree_opt, tree_sample_params) = match &proposal {
                         DraftProposal::Chain(proposed) => {
                             verify_ids_arr[0] = i32::try_from(st.last_committed_tok).unwrap_or(0);
@@ -1831,13 +1939,14 @@ impl<B: Backend> StreamSession<B> {
                                 verify_ids_arr[j] = i32::try_from(t).unwrap_or(0);
                             }
                             let meta_opt = (!tree.is_chain()).then(|| tree.to_meta());
-                            let samp_opt = (!self.sampling.is_greedy()).then(|| {
-                                tree.to_sample_w8(
-                                    model.active_vocab(),
-                                    model.vocab_map.is_some(),
-                                    0x42,
-                                )
-                            });
+                            let samp_opt =
+                                (!self.sampling.is_greedy() || need_tree_f32_path).then(|| {
+                                    tree.to_sample_w8(
+                                        model.active_vocab(),
+                                        model.vocab_map.is_some(),
+                                        0x42,
+                                    )
+                                });
                             (tree.n_nodes(), w, meta_opt, samp_opt)
                         }
                     };
@@ -1846,9 +1955,14 @@ impl<B: Backend> StreamSession<B> {
                     if (use_leviathan && k > 0 && spec_tree_opt.is_none())
                         || tree_sample_params.is_some()
                     {
+                        let inv_temp = if self.sampling.is_greedy() {
+                            0.0
+                        } else {
+                            1.0 / self.sampling.temperature
+                        };
                         for desc in &mut slot_descs_arr[..verify_len] {
                             *desc = BatchedSampleSlotDesc {
-                                inv_temp: 1.0 / self.sampling.temperature,
+                                inv_temp,
                                 top_p: self.sampling.top_p,
                                 min_p: self.sampling.min_p,
                                 top_k: self.sampling.top_k,
@@ -1859,6 +1973,39 @@ impl<B: Backend> StreamSession<B> {
                         st.slot_descs_buf
                             .write_slice(&slot_descs_arr[..verify_len])?;
                     }
+
+                    let pen_bufs = if has_pen {
+                        model.build_penalty_bufs(&self.freq_map)?
+                    } else {
+                        None
+                    };
+                    let tree_delta_penalties = if has_pen && verify_len > 1 {
+                        if let DraftProposal::Tree(ref tree) = proposal {
+                            let mut dp = TreeDeltaPenaltyParams {
+                                width: verify_len as u32,
+                                v: model.active_vocab(),
+                                rep_penalty: self.sampling.repetition_penalty,
+                                presence_penalty: self.sampling.presence_penalty,
+                                frequency_penalty: self.sampling.frequency_penalty,
+                                parent: [-1; 8],
+                                verify_toks: [u32::MAX; 8],
+                                prior_counts: [0; 8],
+                                ..TreeDeltaPenaltyParams::default()
+                            };
+                            for u in 0..verify_len.min(8) {
+                                dp.parent[u] = tree.parent[u];
+                                let orig = tree.tokens[u];
+                                dp.verify_toks[u] =
+                                    model.orig_to_compact_id(orig).unwrap_or(u32::MAX);
+                                dp.prior_counts[u] = self.freq_map.get(&orig).copied().unwrap_or(0);
+                            }
+                            Some(dp)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
 
                     let prev_processed = cache.processed_tokens;
                     for (dst, lc) in st.prev_qsa_offsets.iter_mut().zip(cache.layers.iter()) {
@@ -1878,9 +2025,16 @@ impl<B: Backend> StreamSession<B> {
                         )?;
                         batch.barrier()?;
                     }
+                    let tree_masks_view = tree_mask_meta.and_then(|(mw, bits)| {
+                        st.tree_masks_buf
+                            .as_ref()
+                            .map(|(buf, _)| (buf.view(), mw, bits))
+                    });
                     let tree_sample = tree_sample_params.map(|params| DFlashTreeSampleViews {
                         slot_descs: st.slot_descs_buf.view(),
                         params,
+                        tree_masks: tree_masks_view,
+                        tree_delta_penalties,
                     });
                     let leviathan = (use_leviathan && k > 0 && tree_sample.is_none()).then(|| {
                         DFlashLeviathanViews {
@@ -1903,7 +2057,9 @@ impl<B: Backend> StreamSession<B> {
                         None,
                         self.sampling,
                         verify_seed,
-                        None,
+                        pen_bufs
+                            .as_ref()
+                            .map(|(ib, cb, n)| (ib.view(), cb.view(), *n)),
                         None,
                         false,
                         true,
@@ -2045,6 +2201,12 @@ impl<B: Backend> StreamSession<B> {
                             break;
                         }
                         self.generated_ids.push(tok);
+                        if has_pen {
+                            *self.freq_map.entry(tok).or_insert(0) += 1;
+                        }
+                        if let Some(drv) = grammar.as_deref_mut() {
+                            drv.commit_token(tok).map_err(EngineError::InvalidInput)?;
+                        }
                         st.df_sess.observe_tokens(&[tok]);
                         st.tail_ctx.push_tokens(&[tok], st.keep_ctx);
                         st.last_committed_tok = tok;
@@ -2630,5 +2792,214 @@ impl<B: Backend> StreamSession<B> {
             self.phase = StreamPhase::DecodeSingle(st);
             Ok(StreamStepOutcome::Continue)
         }
+    }
+}
+
+/// Checks whether `token_id` is permitted by a [`MaskAction`].
+fn mask_allows_token(mask: &MaskAction, token_id: u32) -> bool {
+    match mask {
+        MaskAction::Unconstrained => true,
+        MaskAction::Stop => false,
+        MaskAction::Bitmask(words) => {
+            let w = (token_id >> 5) as usize;
+            let b = token_id & 31;
+            words.get(w).is_some_and(|&word| ((word >> b) & 1) != 0)
+        }
+    }
+}
+
+/// Output of [`collect_tree_grammar_masks`].
+struct PrunedTreeMasks {
+    tree: DraftTreeW8,
+    masks: Vec<Option<Vec<u32>>>,
+    mask_words: u32,
+    row_bits: u8,
+}
+
+/// DFS-walks `raw_tree` with a speculative-capable [`GrammarDriver`] (`clade:DES-478` V5-P1):
+/// - Prunes any drafted child disallowed by its parent node's grammar bitmask.
+/// - Collects per-node `u32` bitmasks for all surviving nodes via `commit_token` + `next_mask` +
+///   exact `rollback(1)` on unwind so `drv` returns unchanged to the root state.
+fn collect_tree_grammar_masks<G: GrammarDriver + ?Sized>(
+    raw_tree: &DraftTreeW8,
+    drv: &mut G,
+    root_mask: MaskAction,
+) -> std::result::Result<PrunedTreeMasks, String> {
+    let n = raw_tree.width();
+    let mut keep = vec![false; n];
+    let mut raw_masks: Vec<Option<Vec<u32>>> = vec![None; n];
+    if n == 0 {
+        return Ok(PrunedTreeMasks {
+            tree: raw_tree.clone(),
+            masks: Vec::new(),
+            mask_words: 0,
+            row_bits: 0,
+        });
+    }
+
+    keep[0] = true;
+    let mut children_of: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (r, &parent_r) in raw_tree.parent.iter().enumerate().take(n).skip(1) {
+        if let Ok(p) = usize::try_from(parent_r)
+            && p < n
+        {
+            children_of[p].push(r);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dfs<G: GrammarDriver + ?Sized>(
+        u: usize,
+        u_mask: MaskAction,
+        raw_tree: &DraftTreeW8,
+        children_of: &[Vec<usize>],
+        drv: &mut G,
+        keep: &mut [bool],
+        raw_masks: &mut [Option<Vec<u32>>],
+    ) -> std::result::Result<(), String> {
+        let children = &children_of[u];
+        if drv.supports_speculative() {
+            for &c in children {
+                let tok = raw_tree.tokens[c];
+                if !mask_allows_token(&u_mask, tok) {
+                    continue;
+                }
+                if drv.commit_token(tok).is_err() {
+                    continue;
+                }
+                let child_mask_res = drv.next_mask();
+                let visit_res = match child_mask_res {
+                    Ok(MaskAction::Stop) => {
+                        // Accepting stop after `tok`: keep `c` as a leaf so verifying `u -> c`
+                        // can still accept `tok`, but do not expand children beyond `c`.
+                        keep[c] = true;
+                        Ok(())
+                    }
+                    Ok(child_mask) => {
+                        keep[c] = true;
+                        dfs(c, child_mask, raw_tree, children_of, drv, keep, raw_masks)
+                    }
+                    Err(e) => Err(e),
+                };
+                drv.rollback(1)?;
+                visit_res?;
+            }
+        }
+        if let MaskAction::Bitmask(words) = u_mask {
+            raw_masks[u] = Some(words);
+        }
+        Ok(())
+    }
+
+    dfs(
+        0,
+        root_mask,
+        raw_tree,
+        &children_of,
+        drv,
+        &mut keep,
+        &mut raw_masks,
+    )?;
+
+    let (pruned, old_to_new) = raw_tree.prune_with_keep(&keep);
+    let mut compact_masks: Vec<Option<Vec<u32>>> = vec![None; pruned.width()];
+    let mut max_words = 0_u32;
+    let mut row_bits = 0_u8;
+    for (old_idx, new_opt) in old_to_new.into_iter().enumerate() {
+        if let Some(new_idx) = new_opt
+            && let Some(words) = raw_masks[old_idx].take()
+        {
+            max_words = max_words.max(u32::try_from(words.len()).unwrap_or(0));
+            if new_idx < 8 {
+                row_bits |= 1u8 << new_idx;
+            }
+            compact_masks[new_idx] = Some(words);
+        }
+    }
+    Ok(PrunedTreeMasks {
+        tree: pruned,
+        masks: compact_masks,
+        mask_words: max_words,
+        row_bits,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DraftTreeW8, GrammarDriver, MaskAction, PrunedTreeMasks, collect_tree_grammar_masks,
+    };
+
+    /// Deterministic toy grammar: position 0 allows {1, 2}, after `1` allows {3}, after `2` allows
+    /// {4, 5}, after depth 2 stops. Verifies pruning + exact rollback invariance.
+    struct ToyTreeGrammar {
+        history: Vec<u32>,
+    }
+
+    impl GrammarDriver for ToyTreeGrammar {
+        fn next_mask(&mut self) -> Result<MaskAction, String> {
+            let w = match self.history.as_slice() {
+                [] => (1 << 1) | (1 << 2),
+                [1] => 1 << 3,
+                [2] => (1 << 4) | (1 << 5),
+                _ => return Ok(MaskAction::Stop),
+            };
+            Ok(MaskAction::Bitmask(vec![w]))
+        }
+
+        fn commit_token(&mut self, tok: u32) -> Result<(), String> {
+            self.history.push(tok);
+            Ok(())
+        }
+
+        fn supports_speculative(&self) -> bool {
+            true
+        }
+
+        fn rollback(&mut self, num_tokens: usize) -> Result<(), String> {
+            let new_len = self.history.len().saturating_sub(num_tokens);
+            self.history.truncate(new_len);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_should_prune_illegal_draft_branches_and_restore_grammar_state_on_rollback() {
+        // Tree:
+        //   0 (root=99)
+        //   ├── 1 (tok=1, legal) -> 3 (tok=7, ILLEGAL! pruned)
+        //   │                    -> 4 (tok=3, legal)
+        //   ├── 2 (tok=8, ILLEGAL! pruned along with its child 5)
+        //   │   └── 5 (tok=4)
+        //   └── 6 (tok=2, legal) -> 7 (tok=5, legal)
+        let raw = DraftTreeW8 {
+            tokens: vec![99, 1, 8, 7, 3, 4, 2, 5],
+            parent: vec![-1, 0, 0, 1, 1, 2, 0, 6],
+            depth: vec![0, 1, 1, 2, 2, 2, 1, 2],
+            anc_mask: vec![1, 3, 5, 11, 19, 37, 65, 193],
+            path_logprobs: vec![0.0; 8],
+        };
+        let mut drv = ToyTreeGrammar {
+            history: Vec::new(),
+        };
+        let root_m = drv.next_mask().expect("root mask");
+        let PrunedTreeMasks {
+            tree: pruned,
+            masks,
+            mask_words: mw,
+            row_bits,
+        } = collect_tree_grammar_masks(&raw, &mut drv, root_m).expect("dfs masks");
+
+        // Grammar state MUST be rolled back cleanly to empty root!
+        assert!(drv.history.is_empty(), "grammar leaked speculative state");
+        // Kept nodes: 0(99), 1(1), 4(3), 6(2), 7(5) -> compacted width 5!
+        assert_eq!(pruned.tokens, vec![99, 1, 3, 2, 5]);
+        assert_eq!(pruned.parent, vec![-1, 0, 1, 0, 3]);
+        assert_eq!(mw, 1);
+        // Nodes 0, 1, 3 have active bitmasks; leaves 2 and 4 reached Stop -> no extra bitmask.
+        assert_eq!(row_bits, (1 << 0) | (1 << 1) | (1 << 3));
+        assert_eq!(masks[0].as_deref(), Some(&[(1 << 1) | (1 << 2)][..]));
+        assert_eq!(masks[1].as_deref(), Some(&[1 << 3][..]));
+        assert_eq!(masks[3].as_deref(), Some(&[(1 << 4) | (1 << 5)][..]));
     }
 }

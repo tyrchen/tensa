@@ -740,3 +740,34 @@ pub struct QsaKvQ8Params {
 }
 
 const _: () = assert!(std::mem::size_of::<QsaKvQ8Params>() == 24);
+
+/// Uniform parameters for exact ancestor-incremental tree penalty adjustment
+/// (`logits_apply_tree_delta_penalties_native`, `clade:DES-478` V5-P1).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TreeDeltaPenaltyParams {
+    /// Active tree width `W <= 8`.
+    pub width: u32,
+    /// Active vocabulary size `V`.
+    pub v: u32,
+    /// Repetition penalty (`1.0` = disabled).
+    pub rep_penalty: f32,
+    /// Presence penalty (`0.0` = disabled).
+    pub presence_penalty: f32,
+    /// Frequency penalty (`0.0` = disabled).
+    pub frequency_penalty: f32,
+    /// Padding to 32-byte alignment.
+    pub _pad0: u32,
+    /// Padding to 32-byte alignment.
+    pub _pad1: u32,
+    /// Padding to 32-byte alignment.
+    pub _pad2: u32,
+    /// Parent index for each tree node (`-1` for root node 0).
+    pub parent: [i32; 8],
+    /// Compact vocabulary token ID for each tree node (`u32::MAX` if unmapped).
+    pub verify_toks: [u32; 8],
+    /// History frequency of `verify_toks[i]` BEFORE the current verify round.
+    pub prior_counts: [u32; 8],
+}
+
+const _: () = assert!(std::mem::size_of::<TreeDeltaPenaltyParams>() == 128);

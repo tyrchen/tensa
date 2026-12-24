@@ -461,6 +461,104 @@ impl DraftTreeW8 {
         self.tokens.len().saturating_sub(1)
     }
 
+    /// Builds a linear chain [`DraftTreeW8`] from `root_tok` followed by `chain[0..k]` (`k <= 7`,
+    /// `clade:DES-478` V5-P1 — used for Jump-Forward fast-forward drafts and unified
+    /// grammar/penalty tree verification).
+    #[must_use]
+    pub fn from_chain(root_tok: u32, chain: &[u32]) -> Self {
+        let take = chain.len().min(DFLASH2_MAX_BLOCK - 1);
+        let width = 1 + take;
+        let mut tokens = Vec::with_capacity(width);
+        let mut parent = Vec::with_capacity(width);
+        let mut depth = Vec::with_capacity(width);
+        let mut anc_mask = Vec::with_capacity(width);
+        let mut path_logprobs = Vec::with_capacity(width);
+        tokens.push(root_tok);
+        parent.push(-1);
+        depth.push(0);
+        anc_mask.push(1);
+        path_logprobs.push(0.0);
+        for (i, &tok) in chain.iter().take(take).enumerate() {
+            let idx = i + 1;
+            tokens.push(tok);
+            parent.push(i as i32);
+            depth.push(idx as u32);
+            anc_mask.push(anc_mask[i] | (1u32 << idx));
+            path_logprobs.push(0.0);
+        }
+        Self {
+            tokens,
+            parent,
+            depth,
+            anc_mask,
+            path_logprobs,
+        }
+    }
+
+    /// Compacts the tree keeping only nodes where `keep[r]` is `true` and their ancestors are kept
+    /// (root `0` is always kept). Returns `(pruned_tree, old_to_new_index)` where removed nodes
+    /// map to `None`.
+    #[must_use]
+    pub fn prune_with_keep(&self, keep: &[bool]) -> (Self, Vec<Option<usize>>) {
+        let n = self.tokens.len();
+        let mut old_to_new: Vec<Option<usize>> = vec![None; n];
+        let mut tokens = Vec::with_capacity(n);
+        let mut parent = Vec::with_capacity(n);
+        let mut depth = Vec::with_capacity(n);
+        let mut anc_mask = Vec::with_capacity(n);
+        let mut path_logprobs = Vec::with_capacity(n);
+
+        if n == 0 {
+            return (
+                Self {
+                    tokens,
+                    parent,
+                    depth,
+                    anc_mask,
+                    path_logprobs,
+                },
+                old_to_new,
+            );
+        }
+        old_to_new[0] = Some(0);
+        tokens.push(self.tokens[0]);
+        parent.push(-1);
+        depth.push(0);
+        anc_mask.push(1);
+        path_logprobs.push(self.path_logprobs.first().copied().unwrap_or(0.0));
+
+        for r in 1..n {
+            if !keep.get(r).copied().unwrap_or(false) {
+                continue;
+            }
+            let old_p = self.parent[r];
+            let Some(new_p) = usize::try_from(old_p)
+                .ok()
+                .and_then(|p| old_to_new.get(p).copied().flatten())
+            else {
+                continue;
+            };
+            let new_idx = tokens.len();
+            old_to_new[r] = Some(new_idx);
+            tokens.push(self.tokens[r]);
+            parent.push(new_p as i32);
+            depth.push(depth[new_p] + 1);
+            anc_mask.push(anc_mask[new_p] | (1u32 << new_idx));
+            path_logprobs.push(self.path_logprobs.get(r).copied().unwrap_or(0.0));
+        }
+
+        (
+            Self {
+                tokens,
+                parent,
+                depth,
+                anc_mask,
+                path_logprobs,
+            },
+            old_to_new,
+        )
+    }
+
     /// Returns `true` when the tree is a single linear chain in row order (`parent[r] == r - 1`),
     /// allowing the caller to execute the zero-overhead chain verify path!
     #[must_use]

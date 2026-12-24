@@ -25,7 +25,8 @@ use qwen4_rs_backend::{
     MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
     PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
     Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, RequantParams, ResidencySet,
-    SafetensorsRepo, SpecTreeMetaW8, SpecTreeSampleW8, should_requantize_shared_tensor,
+    SafetensorsRepo, SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams,
+    should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
@@ -39,11 +40,16 @@ pub(crate) struct DFlashLeviathanViews<'a, B: Backend> {
     pub(crate) sparse_m: u32,
 }
 
-/// Views for exact GPU lossless stochastic multi-branch tree verification (`W <= 8`,
-/// `clade:DES-477` V4-P2).
+/// Views for exact GPU lossless multi-branch tree verification (`W <= 8`,
+/// `clade:DES-477` V4-P2, `clade:DES-478` V5-P1 with optional per-node grammar bitmasks and
+/// exact ancestor-incremental history penalties).
 pub(crate) struct DFlashTreeSampleViews<'a, B: Backend> {
     pub(crate) slot_descs: B::View<'a>,
     pub(crate) params: SpecTreeSampleW8,
+    /// Optional per-node grammar masks `(flattened [W, mask_words], mask_words, row_mask_bits)`.
+    pub(crate) tree_masks: Option<(B::View<'a>, u32, u8)>,
+    /// Optional exact ancestor-incremental penalty descriptor for nodes `1..W`.
+    pub(crate) tree_delta_penalties: Option<TreeDeltaPenaltyParams>,
 }
 
 /// Deferred target-cache commit/rollback carried between consecutive DFlash2 verify rounds
@@ -2117,6 +2123,16 @@ impl<B: Backend> Qwen4Model<B> {
     #[inline]
     fn vocab_c2o(&self) -> Option<B::View<'_>> {
         self.vocab_map.as_ref().map(|m| m.compact_to_orig.view())
+    }
+
+    /// Maps an original full-vocabulary token ID to its compact active-vocabulary index (or
+    /// returns `Some(orig)` when no vocabulary filter is active).
+    #[must_use]
+    pub(crate) fn orig_to_compact_id(&self, orig: u32) -> Option<u32> {
+        match &self.vocab_map {
+            Some(vm) => vm.orig_to_compact(orig),
+            None => (orig < self.active_vocab()).then_some(orig),
+        }
     }
 
     /// Builds GPU penalty `(tok_ids, tok_counts, unique_n)` buffers, automatically remapping
@@ -12005,7 +12021,11 @@ impl<B: Backend> Qwen4Model<B> {
         let active_v = self.active_vocab();
         let c2o = self.vocab_c2o();
         let need_f32_preproc = grammar_mask.is_some()
-            || (sampling.has_penalties() && penalty_bufs.is_some_and(|(_, _, n)| n > 0));
+            || (sampling.has_penalties() && penalty_bufs.is_some_and(|(_, _, n)| n > 0))
+            || dflash_tree_sample.as_ref().is_some_and(|ts| {
+                ts.tree_masks.is_some_and(|(_, _, bits)| bits != 0)
+                    || ts.tree_delta_penalties.is_some()
+            });
         if !need_f32_preproc
             && sampling.is_greedy()
             && dflash_leviathan.is_none()
@@ -12029,7 +12049,89 @@ impl<B: Backend> Qwen4Model<B> {
             .encode_matmul(&self.pipes, batch, lm_in, logits_v, proj_s)?;
         batch.barrier()?;
 
-        if need_f32_preproc {
+        if let Some(mut ts) = dflash_tree_sample
+            && proj_s >= 1
+        {
+            // V4-P2 / V5-P1 unified 3-pass exact tree verification (`W <= 8`):
+            // - Plain BF16 fast path when no grammar mask and no penalties are active.
+            // - F32 preprocessed path applying per-node `llguidance` bitmasks + base history
+            //   penalties + exact ancestor-incremental tree penalties (works for both greedy
+            //   `inv_temp == 0` and stochastic `inv_temp > 0`!).
+            if need_f32_preproc {
+                let logits_f32_v = a.view(scratch.logits_f32)?;
+                if let Some((tm_v, mw, row_bits)) = ts.tree_masks {
+                    self.pipes.logits_bf16_to_f32_tree_masks_mapped(
+                        batch,
+                        logits_v,
+                        tm_v,
+                        logits_f32_v,
+                        c2o,
+                        proj_s,
+                        active_v,
+                        row_bits,
+                        mw,
+                    )?;
+                } else {
+                    let (mask_v, has_mask, mask_words) = match grammar_mask {
+                        Some((mv, mw)) => (B::reborrow(mv), true, mw),
+                        None => (logits_v, false, 0),
+                    };
+                    self.pipes.logits_bf16_to_f32_mask_mapped(
+                        batch,
+                        logits_v,
+                        mask_v,
+                        logits_f32_v,
+                        c2o,
+                        proj_s,
+                        active_v,
+                        has_mask,
+                        mask_words,
+                    )?;
+                }
+                batch.barrier()?;
+                if let Some((ids_v, cnts_v, unique_n)) = penalty_bufs
+                    && unique_n > 0
+                    && sampling.has_penalties()
+                {
+                    self.pipes.logits_apply_penalties(
+                        batch,
+                        logits_f32_v,
+                        ids_v,
+                        cnts_v,
+                        proj_s,
+                        active_v,
+                        unique_n,
+                        sampling.repetition_penalty,
+                        sampling.presence_penalty,
+                        sampling.frequency_penalty,
+                    )?;
+                    batch.barrier()?;
+                }
+                if let Some(delta_p) = ts.tree_delta_penalties {
+                    self.pipes
+                        .logits_apply_tree_delta_penalties(batch, logits_f32_v, delta_p)?;
+                    batch.barrier()?;
+                }
+                ts.params.use_vocab_map |= 2;
+                self.pipes.tree_verify_sample_w8(
+                    batch,
+                    logits_f32_v,
+                    ts.slot_descs,
+                    c2o,
+                    out_tok_ids,
+                    ts.params,
+                )?;
+            } else {
+                self.pipes.tree_verify_sample_w8(
+                    batch,
+                    logits_v,
+                    ts.slot_descs,
+                    c2o,
+                    out_tok_ids,
+                    ts.params,
+                )?;
+            }
+        } else if need_f32_preproc {
             let logits_f32_v = a.view(scratch.logits_f32)?;
             let (mask_v, has_mask, mask_words) = match grammar_mask {
                 Some((mv, mw)) => (B::reborrow(mv), true, mw),
@@ -12076,20 +12178,6 @@ impl<B: Backend> Qwen4Model<B> {
                 prob_dst,
                 c2o,
                 sampling.to_gpu_params_full(proj_s, active_v, tc.vocab_size, true, step_seed),
-            )?;
-        } else if let Some(ts) = dflash_tree_sample
-            && !sampling.is_greedy()
-            && proj_s >= 1
-        {
-            // V4-P2 lossless 3-pass exact deterministic-set stochastic tree verification (`W <= 8`,
-            // `clade:DES-477`): preserves exact target distribution `p(v)` at every tree node!
-            self.pipes.tree_verify_sample_w8(
-                batch,
-                logits_v,
-                ts.slot_descs,
-                c2o,
-                out_tok_ids,
-                ts.params,
             )?;
         } else if let Some(lev) = dflash_leviathan
             && !sampling.is_greedy()
@@ -12796,6 +12884,8 @@ impl<B: Backend> Qwen4Model<B> {
             let tree_sample = tree_sample_params.map(|params| DFlashTreeSampleViews {
                 slot_descs: slot_descs_buf.view(),
                 params,
+                tree_masks: None,
+                tree_delta_penalties: None,
             });
             let leviathan =
                 (use_leviathan && k > 0 && tree_sample.is_none()).then(|| DFlashLeviathanViews {

@@ -147,6 +147,17 @@ impl GuidanceMatcher {
         Ok(())
     }
 
+    /// Returns zero-cost forced fast-forward token IDs when the active grammar deterministically
+    /// prescribes the next token(s) (e.g. JSON keys, quotes, colons, delimiters; `clade:DES-478`
+    /// V5-P1).
+    #[must_use]
+    pub fn compute_ff_tokens(&mut self) -> Vec<u32> {
+        if self.matcher.is_stopped() {
+            return Vec::new();
+        }
+        self.matcher.compute_ff_tokens()
+    }
+
     /// Rolls back the last `num_tokens` speculatively committed tokens (`clade:REV-57` P4:
     /// enables grammar-aware Lightning MTP verification).
     ///
