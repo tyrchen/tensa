@@ -195,6 +195,10 @@ pub trait KernelLibrary<B: Backend>: fmt::Debug + Send + Sync {
 
     /// Size in bytes of the loaded library payload (compiled metallib or embedded CUDA source).
     fn library_bytes(&self) -> usize;
+
+    /// Persists any newly compiled pipelines in this library to its backing on-disk cache (e.g.
+    /// Metal `MTLBinaryArchive`), speeding up cold restarts across processes. Default no-op.
+    fn flush_pipeline_cache(&self) {}
 }
 
 /// A GPU device context: allocation, command submission, residency, and kernel library loading.

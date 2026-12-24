@@ -4,7 +4,11 @@
 use std::{
     collections::HashMap,
     fmt,
-    sync::{Arc, RwLock},
+    path::PathBuf,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
 };
 
 use dispatch2::DispatchData;
@@ -13,12 +17,13 @@ use objc2::{
     runtime::ProtocolObject,
     sel,
 };
-use objc2_foundation::{NSObjectProtocol, NSString};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSString, NSURL};
 use objc2_metal::{
-    MTL4CommandQueue, MTLAllocation, MTLBlitCommandEncoder, MTLCommandBuffer,
-    MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLibrary, MTLResidencySet,
-    MTLResidencySetDescriptor,
+    MTL4CommandQueue, MTLAllocation, MTLBinaryArchive, MTLBinaryArchiveDescriptor,
+    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLComputePipelineDescriptor, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLibrary, MTLPipelineOption,
+    MTLResidencySet, MTLResidencySetDescriptor,
 };
 use tensa_core::{
     Backend, BackendError, BatchOptions, DeviceBuffer, DeviceCaps, DeviceKind, KernelLibrary,
@@ -206,7 +211,206 @@ impl GpuProfile {
     }
 }
 
-/// Namespace-isolated Metal shader library with its own compute pipeline cache.
+static ARCHIVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn metal_archive_enabled() -> bool {
+    std::env::var("TENSA_METAL_ARCHIVE")
+        .ok()
+        .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off" | "no"))
+}
+
+fn metal_archive_dir() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("TENSA_METAL_ARCHIVE_DIR") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() && !trimmed.contains('\0') {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("tensa").join("metal-archives"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(
+                PathBuf::from(trimmed)
+                    .join("Library")
+                    .join("Caches")
+                    .join("tensa")
+                    .join("metal-archives"),
+            );
+        }
+    }
+    None
+}
+
+// Synchronous on-disk MTLBinaryArchive persistence inside the non-Tokio Metal runtime.
+#[allow(clippy::disallowed_methods)]
+fn macos_build_fingerprint() -> Vec<u8> {
+    std::fs::read("/System/Library/CoreServices/SystemVersion.plist").unwrap_or_default()
+}
+
+fn sanitize_archive_label(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(48)
+        .collect();
+    if clean.is_empty() {
+        "lib".to_owned()
+    } else {
+        clean
+    }
+}
+
+struct PersistentArchive {
+    raw: Retained<ProtocolObject<dyn MTLBinaryArchive>>,
+    path: PathBuf,
+    dirty: AtomicBool,
+    loaded_from_disk: bool,
+}
+
+#[allow(clippy::disallowed_methods)]
+impl PersistentArchive {
+    fn open_or_create(
+        device: &ProtocolObject<dyn MTLDevice>,
+        lib_name: &str,
+        device_name: &str,
+        tier: MetalTier,
+        metallib_bytes: &[u8],
+    ) -> Option<Self> {
+        if !metal_archive_enabled() {
+            return None;
+        }
+        let dir = metal_archive_dir()?;
+        Self::open_or_create_in_dir(device, &dir, lib_name, device_name, tier, metallib_bytes)
+    }
+
+    fn open_or_create_in_dir(
+        device: &ProtocolObject<dyn MTLDevice>,
+        dir: &std::path::Path,
+        lib_name: &str,
+        device_name: &str,
+        tier: MetalTier,
+        metallib_bytes: &[u8],
+    ) -> Option<Self> {
+        if std::fs::create_dir_all(dir).is_err() {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"tensa-mtl-archive-v1\0");
+        hasher.update(lib_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(device_name.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(tier.as_str().as_bytes());
+        hasher.update(b"\0");
+        hasher.update(&macos_build_fingerprint());
+        hasher.update(b"\0");
+        hasher.update(metallib_bytes);
+        let digest = hasher.finalize().to_hex();
+        let filename = format!(
+            "{}-{}-{}.metallib.archive",
+            sanitize_archive_label(lib_name),
+            tier.as_str(),
+            &digest[..16]
+        );
+        let path = dir.join(filename);
+
+        let desc = MTLBinaryArchiveDescriptor::new();
+        let mut loaded_from_disk = false;
+        let raw = if path.is_file() {
+            let ns_path = NSString::from_str(&path.to_string_lossy());
+            let url = NSURL::fileURLWithPath(&ns_path);
+            desc.setUrl(Some(&url));
+            match device.newBinaryArchiveWithDescriptor_error(&desc) {
+                Ok(arch) => {
+                    loaded_from_disk = true;
+                    arch
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        path = %path.display(),
+                        error = %err.localizedDescription(),
+                        "discarding stale or corrupt Metal binary archive and rebuilding"
+                    );
+                    let _ = std::fs::remove_file(&path);
+                    desc.setUrl(None);
+                    device.newBinaryArchiveWithDescriptor_error(&desc).ok()?
+                }
+            }
+        } else {
+            device.newBinaryArchiveWithDescriptor_error(&desc).ok()?
+        };
+
+        tracing::debug!(
+            library = lib_name,
+            tier = tier.as_str(),
+            loaded_from_disk,
+            path = %path.display(),
+            "attached Metal binary pipeline archive"
+        );
+        Some(Self {
+            raw,
+            path,
+            dirty: AtomicBool::new(false),
+            loaded_from_disk,
+        })
+    }
+
+    fn flush(&self) {
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let seq = ARCHIVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_name = format!(
+            "{}.tmp.{}.{}",
+            self.path.file_name().map_or_else(
+                || "archive".to_owned(),
+                |n| n.to_string_lossy().into_owned()
+            ),
+            std::process::id(),
+            seq
+        );
+        let tmp_path = self.path.with_file_name(tmp_name);
+        let ns_tmp = NSString::from_str(&tmp_path.to_string_lossy());
+        let tmp_url = NSURL::fileURLWithPath(&ns_tmp);
+        if let Err(err) = self.raw.serializeToURL_error(&tmp_url) {
+            let _ = std::fs::remove_file(&tmp_path);
+            tracing::debug!(
+                path = %self.path.display(),
+                error = %err.localizedDescription(),
+                "failed to serialize Metal binary archive"
+            );
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+        if let Err(err) = std::fs::rename(&tmp_path, &self.path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            tracing::debug!(
+                path = %self.path.display(),
+                error = %err,
+                "failed to atomically replace Metal binary archive"
+            );
+        }
+    }
+}
+
+/// Namespace-isolated Metal shader library with its own compute pipeline cache and optional
+/// cross-process on-disk `MTLBinaryArchive` (`clade:DES-478` V5-P3).
 ///
 /// Each model crate loads its own `MetalLibrary` onto the shared [`MetalContext`], ensuring
 /// identically named kernels across models never collide.
@@ -216,7 +420,16 @@ pub struct MetalLibrary {
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
     tier: MetalTier,
     library_bytes: usize,
+    archive: Option<PersistentArchive>,
     pipelines: RwLock<HashMap<String, Retained<ProtocolObject<dyn MTLComputePipelineState>>>>,
+}
+
+impl Drop for MetalLibrary {
+    fn drop(&mut self) {
+        if let Some(ref arch) = self.archive {
+            arch.flush();
+        }
+    }
 }
 
 impl fmt::Debug for MetalLibrary {
@@ -256,6 +469,19 @@ impl MetalLibrary {
         self.library.newFunctionWithName(&ns_name).is_some()
     }
 
+    /// Returns `true` when this library attached an existing persisted on-disk `MTLBinaryArchive`.
+    #[must_use]
+    pub fn archive_loaded_from_disk(&self) -> bool {
+        self.archive.as_ref().is_some_and(|a| a.loaded_from_disk)
+    }
+
+    /// Flushes any newly compiled compute pipelines to the on-disk `MTLBinaryArchive` atomically.
+    pub fn flush_archive(&self) {
+        if let Some(ref arch) = self.archive {
+            arch.flush();
+        }
+    }
+
     /// Fetches (or lazily compiles and caches) a [`ComputePipeline`] for `fn_name`.
     ///
     /// # Errors
@@ -281,13 +507,38 @@ impl MetalLibrary {
                     reason: "kernel function not found in Metal library".to_owned(),
                 })?;
 
-        let state = self
-            .device
-            .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|err| BackendError::Pipeline {
-                name: format!("{}::{fn_name}", self.name),
-                reason: err.localizedDescription().to_string(),
-            })?;
+        let state = if let Some(ref arch) = self.archive {
+            let desc = MTLComputePipelineDescriptor::new();
+            desc.setComputeFunction(Some(&function));
+            let archives = NSArray::from_slice(&[&*arch.raw]);
+            desc.setBinaryArchives(Some(&archives));
+            let compiled = self
+                .device
+                .newComputePipelineStateWithDescriptor_options_reflection_error(
+                    &desc,
+                    MTLPipelineOption::None,
+                    None,
+                )
+                .map_err(|err| BackendError::Pipeline {
+                    name: format!("{}::{fn_name}", self.name),
+                    reason: err.localizedDescription().to_string(),
+                })?;
+            if arch
+                .raw
+                .addComputePipelineFunctionsWithDescriptor_error(&desc)
+                .is_ok()
+            {
+                arch.dirty.store(true, Ordering::Release);
+            }
+            compiled
+        } else {
+            self.device
+                .newComputePipelineStateWithFunction_error(&function)
+                .map_err(|err| BackendError::Pipeline {
+                    name: format!("{}::{fn_name}", self.name),
+                    reason: err.localizedDescription().to_string(),
+                })?
+        };
 
         let pipeline = ComputePipeline {
             max_threads_per_tg: state.maxTotalThreadsPerThreadgroup(),
@@ -309,6 +560,10 @@ impl KernelLibrary<MetalContext> for MetalLibrary {
 
     fn library_bytes(&self) -> usize {
         self.library_bytes
+    }
+
+    fn flush_pipeline_cache(&self) {
+        self.flush_archive();
     }
 }
 
@@ -500,12 +755,15 @@ impl MetalContext {
                     name: name.to_owned(),
                     reason: err.localizedDescription().to_string(),
                 })?;
+        let archive =
+            PersistentArchive::open_or_create(&self.device, name, &self.device_name, tier, bytes);
         Ok(MetalLibrary {
             name: name.to_owned(),
             device: self.device.clone(),
             library,
             tier,
             library_bytes: bytes.len(),
+            archive,
             pipelines: RwLock::new(HashMap::new()),
         })
     }
@@ -590,6 +848,7 @@ impl MetalContext {
             library,
             tier: self.gpu_profile.tier,
             library_bytes: source.len(),
+            archive: None,
             pipelines: RwLock::new(HashMap::new()),
         })
     }
@@ -886,8 +1145,9 @@ impl Backend for MetalContext {
 }
 
 #[cfg(test)]
+#[allow(clippy::expect_used, clippy::disallowed_methods)]
 mod tests {
-    use tensa_core::MetalTier;
+    use tensa_core::{Backend, MetalTier};
 
     use super::GpuProfile;
 
@@ -916,5 +1176,75 @@ mod tests {
         let m5_m3 = m5_pro.downgraded_to_metal3();
         assert_eq!(m5_m3.tier, MetalTier::Metal3);
         assert!(!m5_m3.has_nax);
+    }
+
+    #[test]
+    fn test_should_persist_reload_and_recover_corrupt_metal_binary_archive() {
+        let Ok(ctx) = super::MetalContext::new() else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("tensa-mtl-arch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Compile a tiny shader and attach a fresh binary archive in `dir`.
+        let src = r#"
+            #include <metal_stdlib>
+            using namespace metal;
+            kernel void v5_noop(device float* x [[buffer(0)]], uint id [[thread_position_in_grid]]) {
+                if (id == 0u) x[0] = x[0] + 1.0f;
+            }
+        "#;
+        let mut lib1 = ctx.compile_source("v5_arch_test", src).expect("compile");
+        lib1.archive = super::PersistentArchive::open_or_create_in_dir(
+            ctx.device(),
+            &dir,
+            "v5_arch_test",
+            ctx.device_name(),
+            ctx.gpu_profile().tier,
+            src.as_bytes(),
+        );
+        assert!(lib1.archive.is_some());
+        assert!(!lib1.archive_loaded_from_disk());
+        let _ = lib1.pipeline("v5_noop").expect("compile pipeline 1");
+        lib1.flush_archive();
+        let arch_path = lib1.archive.as_ref().map(|a| a.path.clone()).expect("path");
+        assert!(
+            arch_path.is_file(),
+            "binary archive must be persisted on disk"
+        );
+        drop(lib1);
+
+        // Second load must attach the persisted binary archive cleanly from disk.
+        let mut lib2 = ctx.compile_source("v5_arch_test", src).expect("compile 2");
+        lib2.archive = super::PersistentArchive::open_or_create_in_dir(
+            ctx.device(),
+            &dir,
+            "v5_arch_test",
+            ctx.device_name(),
+            ctx.gpu_profile().tier,
+            src.as_bytes(),
+        );
+        assert!(lib2.archive_loaded_from_disk());
+        let _ = lib2
+            .pipeline("v5_noop")
+            .expect("reload pipeline from archive");
+        drop(lib2);
+
+        // Corrupt the on-disk archive -> must silently recover & rebuild without failing!
+        std::fs::write(&arch_path, b"corrupt-metal-archive-garbage").expect("write corrupt");
+        let recovered = super::PersistentArchive::open_or_create_in_dir(
+            ctx.device(),
+            &dir,
+            "v5_arch_test",
+            ctx.device_name(),
+            ctx.gpu_profile().tier,
+            src.as_bytes(),
+        );
+        assert!(recovered.is_some());
+        assert!(
+            !recovered.as_ref().is_some_and(|a| a.loaded_from_disk),
+            "corrupt archive must be discarded and rebuilt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

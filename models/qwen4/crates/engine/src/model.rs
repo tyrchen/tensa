@@ -12,7 +12,7 @@ use std::{
     ops::ControlFlow,
     path::Path,
     sync::{
-        Arc,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Instant,
@@ -358,18 +358,58 @@ pub(crate) enum Mixer<B: Backend> {
 }
 
 #[derive(Debug)]
+pub(crate) struct ResidentPleBuffers<B: Backend> {
+    pub(crate) mults: B::Buffer,
+    pub(crate) head_sizes: B::Buffer,
+    pub(crate) head_row_offs: B::Buffer,
+    pub(crate) table_w: B::Buffer,
+    pub(crate) table_s: B::Buffer,
+    pub(crate) table_b: B::Buffer,
+}
+
+pub(crate) enum PleTableRef<'a, B: Backend> {
+    Resident(&'a ResidentPleBuffers<B>),
+    Disk(&'a DiskPleTable<B>),
+}
+
+#[derive(Debug)]
 pub(crate) enum PleTable<B: Backend> {
     /// Full GPU-resident concatenated Layer-1 PLE n-gram table (default; ~12.23 GiB at 4-bit).
-    Resident {
-        mults: B::Buffer,
-        head_sizes: B::Buffer,
-        head_row_offs: B::Buffer,
-        table_w: B::Buffer,
-        table_s: B::Buffer,
-        table_b: B::Buffer,
-    },
+    Resident(ResidentPleBuffers<B>),
     /// Zero-GPU-resident on-disk `pread` PLE table (`TENSA_PLE_DISK=1` / `--ple-disk`).
     Disk(DiskPleTable<B>),
+    /// Fast cold-start progressive PLE (`TENSA_PLE_PROGRESSIVE=1`, `clade:DES-478` V5-P3):
+    /// serves immediately via `DiskPleTable + HotPleRowCache` (<10 ms load) while a background
+    /// thread streams the full 12.2 GiB PLE table into GPU memory and swaps atomically via
+    /// `OnceLock` once ready!
+    Progressive {
+        disk: DiskPleTable<B>,
+        resident: Arc<OnceLock<ResidentPleBuffers<B>>>,
+        _loader: Mutex<Option<std::thread::JoinHandle<()>>>,
+    },
+}
+
+impl<B: Backend> PleTable<B> {
+    #[inline]
+    pub(crate) fn active_ref(&self) -> PleTableRef<'_, B> {
+        match self {
+            Self::Resident(r) => PleTableRef::Resident(r),
+            Self::Disk(d) => PleTableRef::Disk(d),
+            Self::Progressive { disk, resident, .. } => match resident.get() {
+                Some(r) => PleTableRef::Resident(r),
+                None => PleTableRef::Disk(disk),
+            },
+        }
+    }
+}
+
+fn ple_progressive_from_env() -> bool {
+    std::env::var("TENSA_PLE_PROGRESSIVE").is_ok_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
 #[derive(Debug)]
@@ -953,7 +993,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             let lp = format!("{root_pfx}layers.{i}");
             let ple = if let Some(ple_idx) = tc.ple_index_for_layer(i) {
                 Some(load_ple(
-                    &*ctx,
+                    &ctx,
                     &pipes,
                     &repo,
                     &format!("{lp}.ple"),
@@ -1727,14 +1767,14 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             }
             for l in &layers {
                 if let Some(p) = &l.ple {
-                    if let PleTable::Resident {
+                    if let PleTable::Resident(ResidentPleBuffers {
                         mults,
                         head_sizes,
                         head_row_offs,
                         table_w,
                         table_s,
                         table_b,
-                    } = &p.table
+                    }) = &p.table
                     {
                         bufs.push(mults);
                         bufs.push(head_sizes);
@@ -1797,13 +1837,13 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 .find_map(|l| l.ple.as_ref())
                 .map_or((0, 0), |p| {
                     let bytes = match &p.table {
-                        PleTable::Resident {
+                        PleTable::Resident(ResidentPleBuffers {
                             table_w,
                             table_s,
                             table_b,
                             ..
-                        } => table_w.len_bytes() + table_s.len_bytes() + table_b.len_bytes(),
-                        PleTable::Disk(_) => 0,
+                        }) => table_w.len_bytes() + table_s.len_bytes() + table_b.len_bytes(),
+                        PleTable::Disk(_) | PleTable::Progressive { .. } => 0,
                     };
                     (p.bits, bytes / (1024 * 1024))
                 });
@@ -1992,9 +2032,12 @@ impl<B: Backend> Qwen4Model<B> {
     /// (`TENSA_PLE_DISK=1` / `--ple-disk`) instead of resident in GPU memory.
     #[must_use]
     pub fn has_disk_ple(&self) -> bool {
-        self.layers
-            .iter()
-            .any(|l| matches!(l.ple.as_ref().map(|p| &p.table), Some(PleTable::Disk(_))))
+        self.layers.iter().any(|l| {
+            matches!(
+                l.ple.as_ref().map(|p| p.table.active_ref()),
+                Some(PleTableRef::Disk(_))
+            )
+        })
     }
 
     /// Returns `true` when routed MoE experts are served through the bounded SLRU slab cache.
@@ -3607,15 +3650,15 @@ impl<B: Backend> Qwen4Model<B> {
                         st_v.subslice(mtp_ws.ple_ver0_offs[li], b * PLE_SLOT_DESC_BYTES)?;
                     let ple1_v =
                         st_v.subslice(mtp_ws.ple_ver1_offs[li], b * PLE_SLOT_DESC_BYTES)?;
-                    match &ple.table {
-                        PleTable::Resident {
+                    match ple.table.active_ref() {
+                        PleTableRef::Resident(ResidentPleBuffers {
                             mults,
                             head_sizes,
                             head_row_offs,
                             table_w,
                             table_s,
                             table_b,
-                        } => {
+                        }) => {
                             self.pipes.ple_hash_lookup_batched(
                                 &mut batch,
                                 ple0_v,
@@ -3644,7 +3687,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 ple_hash_p,
                             )?;
                         }
-                        PleTable::Disk(disk) => {
+                        PleTableRef::Disk(disk) => {
                             let d_elems = d as usize;
                             disk.encode_lookup_segments(
                                 &*self.ctx,
@@ -5542,15 +5585,15 @@ impl<B: Backend> Qwen4Model<B> {
                         mtp_ws.ple_ver1_offs[li],
                         mtp_ws.ple_ver2_offs[li],
                     ];
-                    match &ple.table {
-                        PleTable::Resident {
+                    match ple.table.active_ref() {
+                        PleTableRef::Resident(ResidentPleBuffers {
                             mults,
                             head_sizes,
                             head_row_offs,
                             table_w,
                             table_s,
                             table_b,
-                        } => {
+                        }) => {
                             for (seg, &poff) in ple_offs.iter().enumerate() {
                                 let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
                                 self.pipes.ple_hash_lookup_batched(
@@ -5569,7 +5612,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 batch.barrier()?;
                             }
                         }
-                        PleTable::Disk(disk) => {
+                        PleTableRef::Disk(disk) => {
                             let d_elems = d as usize;
                             disk.encode_lookup_segments(
                                 &*self.ctx,
@@ -7500,15 +7543,15 @@ impl<B: Backend> Qwen4Model<B> {
                         mtp_ws.ple_ver2_offs[li],
                         mtp_ws.ple_ver3_offs[li],
                     ];
-                    match &ple.table {
-                        PleTable::Resident {
+                    match ple.table.active_ref() {
+                        PleTableRef::Resident(ResidentPleBuffers {
                             mults,
                             head_sizes,
                             head_row_offs,
                             table_w,
                             table_s,
                             table_b,
-                        } => {
+                        }) => {
                             for (seg, &poff) in ple_offs.iter().enumerate() {
                                 let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
                                 self.pipes.ple_hash_lookup_batched(
@@ -7527,7 +7570,7 @@ impl<B: Backend> Qwen4Model<B> {
                                 batch.barrier()?;
                             }
                         }
-                        PleTable::Disk(disk) => {
+                        PleTableRef::Disk(disk) => {
                             let d_elems = d as usize;
                             disk.encode_lookup_segments(
                                 &*self.ctx,
@@ -8790,15 +8833,15 @@ impl<B: Backend> Qwen4Model<B> {
                 let ple_val_v = a.view(prefill_scratch.ple_val)?;
                 let ple_gated_v = a.view(prefill_scratch.ple_gated)?;
                 let ple_cin_v = a.view(prefill_scratch.ple_conv_in)?;
-                match &ple.table {
-                    PleTable::Resident {
+                match ple.table.active_ref() {
+                    PleTableRef::Resident(ResidentPleBuffers {
                         mults,
                         head_sizes,
                         head_row_offs,
                         table_w,
                         table_s,
                         table_b,
-                    } => {
+                    }) => {
                         for (pi, cache) in caches.iter().enumerate() {
                             let LayerCache::DeltaNet {
                                 ple_ngram_tail: Some(ple_nt),
@@ -8842,7 +8885,7 @@ impl<B: Backend> Qwen4Model<B> {
                             )?;
                         }
                     }
-                    PleTable::Disk(disk) => {
+                    PleTableRef::Disk(disk) => {
                         let d_elems = d as usize;
                         disk.encode_lookup_segments(
                             &*self.ctx,
@@ -10170,15 +10213,15 @@ impl<B: Backend> Qwen4Model<B> {
                     _pad1: 0,
                 };
                 // Batched or concurrent per-slot `ple_hash_lookup` (or zero-VRAM on-disk `pread`)
-                match &ple.table {
-                    PleTable::Resident {
+                match ple.table.active_ref() {
+                    PleTableRef::Resident(ResidentPleBuffers {
                         mults,
                         head_sizes,
                         head_row_offs,
                         table_w,
                         table_s,
                         table_b,
-                    } => {
+                    }) => {
                         if let Some((st_v, _, ple_offs)) = slot_table {
                             let ple_slots_v =
                                 st_v.subslice(ple_offs[li], b_usize * PLE_SLOT_DESC_BYTES)?;
@@ -10226,7 +10269,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                     }
-                    PleTable::Disk(disk) => {
+                    PleTableRef::Disk(disk) => {
                         let d_elems = d as usize;
                         disk.encode_lookup_segments(
                             &*self.ctx,
@@ -11375,15 +11418,15 @@ impl<B: Backend> Qwen4Model<B> {
                     .map(|tr| tr.ple_conv_in.view())
                     .unwrap_or(a.view(scratch.ple_conv_in)?);
 
-                match &ple.table {
-                    PleTable::Resident {
+                match ple.table.active_ref() {
+                    PleTableRef::Resident(ResidentPleBuffers {
                         mults,
                         head_sizes,
                         head_row_offs,
                         table_w,
                         table_s,
                         table_b,
-                    } => {
+                    }) => {
                         let ple_hash_p = PleHashParams {
                             s,
                             ngram_size: u32::try_from(tc.ngram_size).unwrap_or(3),
@@ -11429,7 +11472,7 @@ impl<B: Backend> Qwen4Model<B> {
                             )?;
                         }
                     }
-                    PleTable::Disk(disk) => {
+                    PleTableRef::Disk(disk) => {
                         let [p0, p1] = ple_nt;
                         let (nt_cur, nt_nxt) = if cur_p == 0 { (&*p0, p1) } else { (&*p1, p0) };
                         if let Some(tree) = spec_tree {
@@ -17630,7 +17673,7 @@ fn load_moe_paged<B: Backend>(
 
 #[allow(clippy::too_many_arguments)]
 fn load_ple<B: Qwen4Backend>(
-    ctx: &B,
+    ctx: &Arc<B>,
     kernels: &Qwen4Kernels<B>,
     repo: &Arc<SafetensorsRepo>,
     prefix: &str,
@@ -17686,9 +17729,10 @@ fn load_ple<B: Qwen4Backend>(
     let src_bits = (w_cols * 32) / head_dim.max(1);
     let src_group_size = head_dim / s_cols.max(1);
 
+    let progressive = !ple_disk && ple_bits != PleBits::Bits3 && ple_progressive_from_env();
     let (table, bits, group_size) = if ple_disk {
         let disk = DiskPleTable::from_repo(
-            ctx,
+            &**ctx,
             Arc::clone(repo),
             &prefixes,
             &layout,
@@ -17699,6 +17743,79 @@ fn load_ple<B: Qwen4Backend>(
             tc.heads_per_ngram,
         )?;
         (PleTable::Disk(disk), src_bits, src_group_size)
+    } else if progressive {
+        let disk = DiskPleTable::from_repo(
+            &**ctx,
+            Arc::clone(repo),
+            &prefixes,
+            &layout,
+            head_dim,
+            src_bits,
+            src_group_size,
+            tc.ngram_size,
+            tc.heads_per_ngram,
+        )?;
+        let resident: Arc<OnceLock<ResidentPleBuffers<B>>> = Arc::new(OnceLock::new());
+        let resident_bg = Arc::clone(&resident);
+        let ctx_bg = Arc::clone(ctx);
+        let repo_bg = Arc::clone(repo);
+        let prefixes_bg = prefixes.clone();
+        let mults_v = layout.multipliers.clone();
+        let head_sizes_v = layout.head_vocab_sizes.clone();
+        let head_offs_v = layout.head_offsets.clone();
+        let handle = std::thread::Builder::new()
+            .name("tensa-ple-warmup".to_owned())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let load_res = (|| -> Result<ResidentPleBuffers<B>> {
+                    let mults = ctx_bg.buffer_from_slice(&mults_v)?;
+                    let head_sizes = ctx_bg.buffer_from_slice(&head_sizes_v)?;
+                    let head_row_offs = ctx_bg.buffer_from_slice(&head_offs_v)?;
+                    let load_part = |part: &str| -> Result<B::Buffer> {
+                        let names: Vec<String> =
+                            prefixes_bg.iter().map(|p| format!("{p}.{part}")).collect();
+                        Ok(repo_bg.load_concat_parallel(&*ctx_bg, &names)?)
+                    };
+                    Ok(ResidentPleBuffers {
+                        mults,
+                        head_sizes,
+                        head_row_offs,
+                        table_w: load_part("weight")?,
+                        table_s: load_part("scales")?,
+                        table_b: load_part("biases")?,
+                    })
+                })();
+                match load_res {
+                    Ok(bufs) => {
+                        let mib = (bufs.table_w.len_bytes()
+                            + bufs.table_s.len_bytes()
+                            + bufs.table_b.len_bytes())
+                            / (1024 * 1024);
+                        let _ = resident_bg.set(bufs);
+                        tracing::info!(
+                            ple_mib = mib,
+                            elapsed_secs = format_args!("{:.2}", t0.elapsed().as_secs_f64()),
+                            "progressive background PLE GPU warmup complete; switched to resident GPU table"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "progressive background PLE warmup failed; staying on DiskPleTable + HotPleRowCache"
+                        );
+                    }
+                }
+            })
+            .ok();
+        (
+            PleTable::Progressive {
+                disk,
+                resident,
+                _loader: Mutex::new(handle),
+            },
+            src_bits,
+            src_group_size,
+        )
     } else {
         let mults = ctx.buffer_from_slice(&layout.multipliers)?;
         let head_sizes = ctx.buffer_from_slice(&layout.head_vocab_sizes)?;
@@ -17707,7 +17824,7 @@ fn load_ple<B: Qwen4Backend>(
             && src_bits > 3
         {
             let (tw, ts, tb) = repo.load_concat_ple_requantized_3bit(
-                ctx,
+                &**ctx,
                 kernels,
                 &prefixes,
                 head_dim,
@@ -17718,7 +17835,7 @@ fn load_ple<B: Qwen4Backend>(
         } else {
             let load_part = |part: &str| -> Result<B::Buffer> {
                 let names: Vec<String> = prefixes.iter().map(|p| format!("{p}.{part}")).collect();
-                Ok(repo.load_concat_parallel(ctx, &names)?)
+                Ok(repo.load_concat_parallel(&**ctx, &names)?)
             };
             (
                 load_part("weight")?,
@@ -17729,28 +17846,33 @@ fn load_ple<B: Qwen4Backend>(
             )
         };
         (
-            PleTable::Resident {
+            PleTable::Resident(ResidentPleBuffers {
                 mults,
                 head_sizes,
                 head_row_offs,
                 table_w,
                 table_s,
                 table_b,
-            },
+            }),
             bits,
             group_size,
         )
     };
 
-    let key_proj = load_quant_linear(ctx, repo, &format!("{prefix}.key_proj"), tc.hidden_size)?;
-    let value_proj = load_quant_linear(ctx, repo, &format!("{prefix}.value_proj"), tc.hidden_size)?;
+    let key_proj = load_quant_linear(&**ctx, repo, &format!("{prefix}.key_proj"), tc.hidden_size)?;
+    let value_proj = load_quant_linear(
+        &**ctx,
+        repo,
+        &format!("{prefix}.value_proj"),
+        tc.hidden_size,
+    )?;
     let norm_key =
-        repo.load_bf16_norm_weight(ctx, &format!("{prefix}.norm_key.weight"), fold_one)?;
+        repo.load_bf16_norm_weight(&**ctx, &format!("{prefix}.norm_key.weight"), fold_one)?;
     let norm_query =
-        repo.load_bf16_norm_weight(ctx, &format!("{prefix}.norm_query.weight"), fold_one)?;
+        repo.load_bf16_norm_weight(&**ctx, &format!("{prefix}.norm_query.weight"), fold_one)?;
     let norm_conv =
-        repo.load_bf16_norm_weight(ctx, &format!("{prefix}.norm_conv.weight"), fold_one)?;
-    let (_, conv_w) = repo.load_buffer(ctx, &format!("{prefix}.conv1d.weight"))?;
+        repo.load_bf16_norm_weight(&**ctx, &format!("{prefix}.norm_conv.weight"), fold_one)?;
+    let (_, conv_w) = repo.load_buffer(&**ctx, &format!("{prefix}.conv1d.weight"))?;
 
     Ok(Ple {
         table,

@@ -5165,6 +5165,7 @@ name = "tensa-metal"
 version = "0.6.2"
 dependencies = [
  "anyhow",
+ "blake3",
  "dispatch2",
  "objc2",
  "objc2-foundation",

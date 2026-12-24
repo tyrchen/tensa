@@ -769,7 +769,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         } else {
             None
         };
-        Ok(Self {
+        let kernels = Self {
             quant,
             mxfp,
             dflash2,
@@ -909,7 +909,11 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             argmax_done,
             dummy_vocab_map: dev.buffer_from_slice(&[0_u32])?,
             library: lib,
-        })
+        };
+        // Persist newly compiled pipelines to on-disk `MTLBinaryArchive` (`clade:DES-478` V5-P3)
+        // immediately so cold restarts across processes reuse precompiled machine code.
+        kernels.library.flush_pipeline_cache();
+        Ok(kernels)
     }
 }
 
