@@ -3151,3 +3151,101 @@ TENSA_KERNEL_BOUNDS(256, 1) argmax_reduce_partials_f32(
         out_idx[0] = (s_idxs[0] == 0xffffffffu) ? 0u : s_idxs[0];
     }
 }
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_geglu_mul_4b(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* wq,
+    const bf16_t* scales,
+    const bf16_t* zeros,
+    const bf16_t* mul_in,
+    bf16_t* y,
+    uint k_dim,
+    uint n_dim,
+    uint group_size
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint row = tgid * 4u + sgitg;
+    if (row >= n_dim) return;
+
+    const uint num_groups = k_dim / group_size;
+    const uint packed_cols = k_dim >> 1;
+    const uchar* w_row = wq + static_cast<ulong>(row) * static_cast<ulong>(packed_cols);
+    const bf16_t* s_row = scales + static_cast<ulong>(row) * static_cast<ulong>(num_groups);
+    const bf16_t* z_row = zeros + static_cast<ulong>(row) * static_cast<ulong>(num_groups);
+
+    float acc = 0.0f;
+    for (uint k_base = 0u; k_base < k_dim; k_base += 256u) {
+        uint k_idx = k_base + (lane << 3);
+        if (k_idx < k_dim) {
+            float4 xa = bf16x4_to_f32x4(x + k_idx);
+            float4 xb = bf16x4_to_f32x4(x + k_idx + 4u);
+            float xsum = (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+            uint g = k_idx / group_size;
+            uint packed = *reinterpret_cast<const uint*>(w_row + (k_idx >> 1));
+            float d = fmaf(float((packed      ) & 0xFu), xa.x,
+                      fmaf(float((packed >>  4) & 0xFu), xa.y,
+                      fmaf(float((packed >>  8) & 0xFu), xa.z,
+                      fmaf(float((packed >> 12) & 0xFu), xa.w,
+                      fmaf(float((packed >> 16) & 0xFu), xb.x,
+                      fmaf(float((packed >> 20) & 0xFu), xb.y,
+                      fmaf(float((packed >> 24) & 0xFu), xb.z,
+                           float((packed >> 28) & 0xFu) * xb.w)))))));
+            acc = fmaf(d, bf16_to_f32(__ldg(s_row + g)), fmaf(xsum, bf16_to_f32(__ldg(z_row + g)), acc));
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        float g_val = bf16_to_f32(f32_to_bf16(acc));
+        float m_val = bf16_to_f32(mul_in[row]);
+        y[row] = f32_to_bf16(tensa_gelu_tanh_f32(g_val) * m_val);
+    }
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_geglu_mul_8b(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const uchar* wq,
+    const bf16_t* scales,
+    const bf16_t* zeros,
+    const bf16_t* mul_in,
+    bf16_t* y,
+    uint k_dim,
+    uint n_dim,
+    uint group_size
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint sgitg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    const uint row = tgid * 4u + sgitg;
+    if (row >= n_dim) return;
+
+    const uint num_groups = k_dim / group_size;
+    const uchar* w_row = wq + static_cast<ulong>(row) * static_cast<ulong>(k_dim);
+    const bf16_t* s_row = scales + static_cast<ulong>(row) * static_cast<ulong>(num_groups);
+    const bf16_t* z_row = zeros + static_cast<ulong>(row) * static_cast<ulong>(num_groups);
+
+    float acc = 0.0f;
+    for (uint k_base = 0u; k_base < k_dim; k_base += 256u) {
+        uint k_idx = k_base + (lane << 3);
+        if (k_idx < k_dim) {
+            float4 xa = bf16x4_to_f32x4(x + k_idx);
+            float4 xb = bf16x4_to_f32x4(x + k_idx + 4u);
+            float xsum = (xa.x + xa.y + xa.z + xa.w) + (xb.x + xb.y + xb.z + xb.w);
+            uint g = k_idx / group_size;
+            uchar4 wa = *reinterpret_cast<const uchar4*>(w_row + k_idx);
+            uchar4 wb = *reinterpret_cast<const uchar4*>(w_row + k_idx + 4u);
+            float d = fmaf(float(wa.x), xa.x, fmaf(float(wa.y), xa.y, fmaf(float(wa.z), xa.z, float(wa.w) * xa.w)))
+                    + fmaf(float(wb.x), xb.x, fmaf(float(wb.y), xb.y, fmaf(float(wb.z), xb.z, float(wb.w) * xb.w)));
+            acc = fmaf(d, bf16_to_f32(__ldg(s_row + g)), fmaf(xsum, bf16_to_f32(__ldg(z_row + g)), acc));
+        }
+    }
+    acc = simd_sum(acc);
+    if (lane == 0u) {
+        float g_val = bf16_to_f32(f32_to_bf16(acc));
+        float m_val = bf16_to_f32(mul_in[row]);
+        y[row] = f32_to_bf16(tensa_gelu_tanh_f32(g_val) * m_val);
+    }
+}

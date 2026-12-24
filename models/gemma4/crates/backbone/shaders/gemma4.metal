@@ -2574,9 +2574,12 @@ inline uint bf16_bits_to_order_key(ushort raw) {
     return ((raw & 0x8000u) != 0u) ? (uint((~raw) & 0xFFFFu)) : (uint(raw | 0x8000u));
 }
 
+inline ushort order_key_to_bf16_bits(uint key) {
+    return ((key & 0x8000u) != 0u) ? ushort(key & 0x7FFFu) : ushort((~key) & 0xFFFFu);
+}
+
 inline float order_key_to_bf16_f32(uint key) {
-    ushort raw = ((key & 0x8000u) != 0u) ? ushort(key & 0x7FFFu) : ushort((~key) & 0xFFFFu);
-    return as_type<float>(uint(raw) << 16);
+    return as_type<float>(uint(order_key_to_bf16_bits(key)) << 16);
 }
 
 inline float apply_softcap_f32(float v, float cap) {
@@ -2587,29 +2590,118 @@ inline float apply_softcap_f32(float v, float cap) {
     return v;
 }
 
-/// Zeroes the 65,536-bin `uint` histogram. Grid: `(256, 1, 1)`, TG: `(256, 1, 1)`.
+inline uint compute_hist_cutoff_key(uint max_key, float softcap, float inv_temp) {
+    if (max_key == 0u) return 0u;
+    float max_v = order_key_to_bf16_f32(max_key);
+    if (!isfinite(max_v)) return max_key;
+    float max_sc = apply_softcap_f32(max_v, softcap);
+    float cut_sc = max_sc - 24.0f / max(inv_temp, 1e-6f);
+    float cut_raw;
+    if (softcap > 0.0f) {
+        if (cut_sc <= -softcap * 0.9999f) return 0u;
+        cut_raw = softcap * atanh(clamp(cut_sc / softcap, -0.9999f, 0.9999f));
+    } else {
+        cut_raw = cut_sc;
+    }
+    if (!isfinite(cut_raw)) return 0u;
+    ushort cut_bits = as_type<ushort>(bfloat(cut_raw));
+    uint k = bf16_bits_to_order_key(cut_bits);
+    return (k > 2u) ? (k - 2u) : 0u;
+}
+
+/// Zeroes the 65,536-bin `uint` histogram + `hist[65536]` max-key slot.
+/// Grid: `(257, 1, 1)`, TG: `(256, 1, 1)`.
 kernel void gemma_hist_clear(
     device uint* hist [[buffer(0)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid < 65536u) {
+    if (gid <= 65536u) {
         hist[gid] = 0u;
     }
 }
 
-/// Accumulates finite BF16 logits into the 65,536-bin order-preserving histogram.
-/// Grid: `(ceil(vocab / 256), 1, 1)`, TG: `(256, 1, 1)`.
+/// Parallel vectorized `ushort4` max-order-key finder writing `global_max_key` to `hist[65536]`.
+/// Grid: `(64, 1, 1)`, TG: `(256, 1, 1)`.
+kernel void gemma_hist_max(
+    const device ushort* logits [[buffer(0)]],
+    device atomic_uint* hist [[buffer(1)]],
+    constant GemmaSampleParams& p [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]
+) {
+    uint local_max = 0u;
+    uint v4 = p.vocab & ~3u;
+    uint stride = 64u * 256u * 4u;
+    uint start = (tgid * 256u + tid) * 4u;
+    for (uint i = start; i < v4; i += stride) {
+        ushort4 r = *reinterpret_cast<const device ushort4*>(logits + i);
+        if (!(((r.x & 0x7F80u) == 0x7F80u) && ((r.x & 0x007Fu) != 0u)))
+            local_max = max(local_max, bf16_bits_to_order_key(r.x));
+        if (!(((r.y & 0x7F80u) == 0x7F80u) && ((r.y & 0x007Fu) != 0u)))
+            local_max = max(local_max, bf16_bits_to_order_key(r.y));
+        if (!(((r.z & 0x7F80u) == 0x7F80u) && ((r.z & 0x007Fu) != 0u)))
+            local_max = max(local_max, bf16_bits_to_order_key(r.z));
+        if (!(((r.w & 0x7F80u) == 0x7F80u) && ((r.w & 0x007Fu) != 0u)))
+            local_max = max(local_max, bf16_bits_to_order_key(r.w));
+    }
+    if (tgid == 0u && v4 + tid < p.vocab) {
+        ushort r = logits[v4 + tid];
+        if (!(((r & 0x7F80u) == 0x7F80u) && ((r & 0x007Fu) != 0u)))
+            local_max = max(local_max, bf16_bits_to_order_key(r));
+    }
+    threadgroup uint sg_max[8];
+    uint sm = simd_max(local_max);
+    if (lane == 0u) sg_max[sg] = sm;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        uint gm = simd_max((lane < 8u) ? sg_max[lane] : 0u);
+        if (lane == 0u && gm > 0u) {
+            atomic_fetch_max_explicit(&hist[65536], gm, memory_order_relaxed);
+        }
+    }
+}
+
+/// Accumulates top-mass finite BF16 logits into the 65,536-bin order-preserving histogram,
+/// skipping tail logits > 24 nats below max (`< 4e-11` prob) to eliminate 99.5% of L2 atomics.
+/// Grid: `(ceil(ceil(vocab / 4) / 256), 1, 1)`, TG: `(256, 1, 1)`.
 kernel void gemma_hist_count(
     const device ushort* logits [[buffer(0)]],
     device atomic_uint* hist [[buffer(1)]],
     constant GemmaSampleParams& p [[buffer(2)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid >= p.vocab) return;
-    ushort raw = logits[gid];
-    if (((raw & 0x7F80u) == 0x7F80u) && ((raw & 0x007Fu) != 0u)) return; // skip NaN
-    uint key = bf16_bits_to_order_key(raw);
-    atomic_fetch_add_explicit(&hist[key], 1u, memory_order_relaxed);
+    uint base = gid * 4u;
+    if (base >= p.vocab) return;
+    uint max_key = atomic_load_explicit(&hist[65536], memory_order_relaxed);
+    uint cutoff = compute_hist_cutoff_key(max_key, p.softcap, p.inv_temp);
+    if (base + 4u <= p.vocab) {
+        ushort4 r = *reinterpret_cast<const device ushort4*>(logits + base);
+        if (!(((r.x & 0x7F80u) == 0x7F80u) && ((r.x & 0x007Fu) != 0u))) {
+            uint k = bf16_bits_to_order_key(r.x);
+            if (k >= cutoff) atomic_fetch_add_explicit(&hist[k], 1u, memory_order_relaxed);
+        }
+        if (!(((r.y & 0x7F80u) == 0x7F80u) && ((r.y & 0x007Fu) != 0u))) {
+            uint k = bf16_bits_to_order_key(r.y);
+            if (k >= cutoff) atomic_fetch_add_explicit(&hist[k], 1u, memory_order_relaxed);
+        }
+        if (!(((r.z & 0x7F80u) == 0x7F80u) && ((r.z & 0x007Fu) != 0u))) {
+            uint k = bf16_bits_to_order_key(r.z);
+            if (k >= cutoff) atomic_fetch_add_explicit(&hist[k], 1u, memory_order_relaxed);
+        }
+        if (!(((r.w & 0x7F80u) == 0x7F80u) && ((r.w & 0x007Fu) != 0u))) {
+            uint k = bf16_bits_to_order_key(r.w);
+            if (k >= cutoff) atomic_fetch_add_explicit(&hist[k], 1u, memory_order_relaxed);
+        }
+    } else {
+        for (uint idx = base; idx < p.vocab; ++idx) {
+            ushort raw = logits[idx];
+            if (((raw & 0x7F80u) == 0x7F80u) && ((raw & 0x007Fu) != 0u)) continue;
+            uint k = bf16_bits_to_order_key(raw);
+            if (k >= cutoff) atomic_fetch_add_explicit(&hist[k], 1u, memory_order_relaxed);
+        }
+    }
 }
 
 /// Deterministic single-TG top-k + top-p sampling from the 65,536-bin histogram.
@@ -2758,20 +2850,24 @@ kernel void gemma_hist_sample(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Parallel deterministic lookup of the `rank_in_bin`-th token matching `chosen_bin`.
+    // Parallel deterministic lookup of the `rank_in_bin`-th token matching `chosen_bin`
+    // using vectorized `ushort4` comparisons directly against `target_raw`.
     uint target_bin = chosen_bin;
+    ushort target_raw = order_key_to_bf16_bits(target_bin);
     uint target_rank = rank_in_bin;
-    uint chunk = (p.vocab + 255u) / 256u;
-    uint start = tid * chunk;
+    uint chunk = (((p.vocab + 255u) / 256u) + 3u) & ~3u;
+    uint start = min(tid * chunk, p.vocab);
     uint end = min(start + chunk, p.vocab);
+    uint end4 = start + ((end - start) & ~3u);
 
     uint local_cnt = 0u;
-    for (uint idx = start; idx < end; ++idx) {
-        ushort raw = logits[idx];
-        if (((raw & 0x7F80u) == 0x7F80u) && ((raw & 0x007Fu) != 0u)) continue;
-        if (bf16_bits_to_order_key(raw) == target_bin) {
-            local_cnt += 1u;
-        }
+    for (uint idx = start; idx < end4; idx += 4u) {
+        ushort4 r = *reinterpret_cast<const device ushort4*>(logits + idx);
+        local_cnt += uint(r.x == target_raw) + uint(r.y == target_raw)
+                   + uint(r.z == target_raw) + uint(r.w == target_raw);
+    }
+    for (uint idx = end4; idx < end; ++idx) {
+        local_cnt += uint(logits[idx] == target_raw);
     }
     chunk_counts[tid] = local_cnt;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2784,9 +2880,7 @@ kernel void gemma_hist_sample(
     if (target_rank >= before && target_rank < before + local_cnt) {
         uint seen = before;
         for (uint idx = start; idx < end; ++idx) {
-            ushort raw = logits[idx];
-            if (((raw & 0x7F80u) == 0x7F80u) && ((raw & 0x007Fu) != 0u)) continue;
-            if (bf16_bits_to_order_key(raw) == target_bin) {
+            if (logits[idx] == target_raw) {
                 if (seen == target_rank) {
                     out_token[0] = idx;
                     return;

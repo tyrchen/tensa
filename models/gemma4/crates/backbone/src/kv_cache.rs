@@ -149,10 +149,22 @@ impl<B: Backend> KvCache<B> {
         self.seq_len
     }
 
+    /// Current allocated capacity for full-attention layers.
+    #[must_use]
+    pub const fn full_capacity(&self) -> usize {
+        self.full_capacity
+    }
+
     /// Maximum sequence length permitted by this cache.
     #[must_use]
     pub const fn max_seq_len(&self) -> usize {
         self.max_seq_len
+    }
+
+    /// Appends one committed token to logical history (used by pipelined async decode).
+    pub fn commit_single_token(&mut self, token: CacheToken) {
+        self.tokens.push(token);
+        self.seq_len += 1;
     }
 
     /// Effective sliding window size of sliding-attention layers.

@@ -10,12 +10,12 @@ use std::{
 };
 
 use gemma4_backbone::{
-    Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, KvCache, LoadOptions, SamplingParams,
-    TruncateOutcome,
+    CacheToken, Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, KvCache, LoadOptions,
+    SamplingParams, TruncateOutcome,
 };
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
-use tensa_core::Backend;
+use tensa_core::{Backend, CommandList, PendingWork};
 use tokenizers::Tokenizer;
 
 use crate::{
@@ -180,7 +180,7 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
             .text
             .max_position_embeddings
             .min(MAX_CONTEXT_TOKENS);
-        let kv = backbone.allocate_kv_cache(1024, max_ctx)?;
+        let kv = backbone.allocate_kv_cache(4096, max_ctx)?;
         Ok(Self {
             backbone,
             session_kv: Arc::new(Mutex::new(kv)),
@@ -198,7 +198,7 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
             .text
             .max_position_embeddings
             .min(MAX_CONTEXT_TOKENS);
-        let kv = backbone.allocate_kv_cache(1024, max_ctx)?;
+        let kv = backbone.allocate_kv_cache(4096, max_ctx)?;
         Ok(Self {
             backbone,
             session_kv: Arc::new(Mutex::new(kv)),
@@ -403,13 +403,41 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
             Ok(())
         };
 
-        // Sample token 0 directly from prefill's post-final_norm hidden state, then loop decode.
+        // Sample token 0 directly from prefill's post-final_norm hidden state into slot 0, then
+        // run GPU-chained 1-step async pipelined decode so Metal 4 / CUDA executes back-to-back
+        // with zero CPU encoding, tokenizer, or SSE gaps between tokens.
+        let mut cur_slot = 0_usize;
         let mut next_tok = self
             .backbone
-            .sample_from_last_hidden(next_sampling(&mut rng))?;
+            .sample_from_last_hidden_into_slot(cur_slot, next_sampling(&mut rng))?;
+
+        // Two-deep FIFO pipeline of submitted GPU decode steps:
+        // - `inflight_cur`: `(pending, pos_written, out_slot)` currently executing on GPU
+        // - `inflight_next`: `(pending, pos_written, out_slot)` chained right behind it reading
+        //   `token_id_slots[cur_out_slot]` directly on GPU without waiting for CPU!
+        type PendingStep<Bk> = (
+            <<Bk as Backend>::Batch as CommandList>::Pending,
+            usize,
+            usize,
+        );
+        let mut inflight_cur: Option<PendingStep<B>> = None;
+        let mut inflight_next: Option<PendingStep<B>> = None;
+
+        let drain_pipeline = |cur: &mut Option<PendingStep<B>>,
+                              nxt: &mut Option<PendingStep<B>>| {
+            if let Some((p, _, _)) = cur.take() {
+                let _ = p.wait();
+            }
+            if let Some((p, _, _)) = nxt.take() {
+                let _ = p.wait();
+            }
+        };
 
         for step in 0..options.max_tokens {
-            check_cancelled(&cancel)?;
+            if let Err(err) = check_cancelled(&cancel) {
+                drain_pipeline(&mut inflight_cur, &mut inflight_next);
+                return Err(err);
+            }
 
             let now = Instant::now();
             let first_at = *first_token_at.get_or_insert(now);
@@ -421,8 +449,32 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
             };
 
             if is_eos(next_tok, eos_ids) {
+                drain_pipeline(&mut inflight_cur, &mut inflight_next);
                 finish_reason = "stop".to_owned();
                 break;
+            }
+
+            // Immediately keep the GPU fed with step `step + 1` BEFORE CPU decoding / SSE work.
+            if step + 1 < options.max_tokens && inflight_cur.is_none() {
+                let pos_w = kv.seq_len();
+                if let Err(err) = self.backbone.ensure_decode_capacity(&mut kv, pos_w + 1) {
+                    drain_pipeline(&mut inflight_cur, &mut inflight_next);
+                    return Err(err.into());
+                }
+                let out_slot = 1 - cur_slot;
+                match self.backbone.decode_step_async_from_slot(
+                    &kv,
+                    pos_w,
+                    cur_slot,
+                    out_slot,
+                    next_sampling(&mut rng),
+                ) {
+                    Ok(pending) => inflight_cur = Some((pending, pos_w, out_slot)),
+                    Err(err) => {
+                        drain_pipeline(&mut inflight_cur, &mut inflight_next);
+                        return Err(err.into());
+                    }
+                }
             }
 
             generated_tokens += 1;
@@ -448,28 +500,83 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
                 live_decode_tps,
             });
 
-            if let Some(piece) = decoder_stream
+            let piece_res = decoder_stream
                 .step(next_tok)
-                .map_err(|e| Error::Tokenizer(e.to_string()))?
-            {
+                .map_err(|e| Error::Tokenizer(e.to_string()));
+            let piece_opt = match piece_res {
+                Ok(v) => v,
+                Err(err) => {
+                    drain_pipeline(&mut inflight_cur, &mut inflight_next);
+                    return Err(err);
+                }
+            };
+            if let Some(piece) = piece_opt {
                 let (visible, hit_stop) = stop_matcher.push(&piece);
                 if !visible.is_empty() {
                     let deltas = channel.push(&visible);
-                    emit_deltas(deltas)?;
+                    if let Err(err) = emit_deltas(deltas) {
+                        drain_pipeline(&mut inflight_cur, &mut inflight_next);
+                        return Err(err);
+                    }
                 }
                 if hit_stop {
+                    drain_pipeline(&mut inflight_cur, &mut inflight_next);
                     finish_reason = "stop".to_owned();
                     break;
                 }
             }
 
-            // Advance autoregressive KV state for the next token unless we already hit max_tokens.
-            if step + 1 < options.max_tokens {
-                next_tok = self
+            // Chain `step + 2` directly onto the GPU command queue BEFORE waiting on `step + 1`
+            // so the GPU never sits idle while CPU wakes up and encodes the next command buffer.
+            if step + 2 < options.max_tokens
+                && inflight_next.is_none()
+                && let Some((_, cur_pos, cur_out_slot)) = inflight_cur.as_ref()
+            {
+                let next_pos = *cur_pos + 1;
+                let can_chain = self
                     .backbone
-                    .decode_step(&mut kv, next_tok, next_sampling(&mut rng))?;
+                    .has_decode_capacity(&kv, next_pos + 1)
+                    .unwrap_or(false);
+                if can_chain {
+                    let next_in = *cur_out_slot;
+                    let next_out = 1 - next_in;
+                    match self.backbone.decode_step_async_from_slot(
+                        &kv,
+                        next_pos,
+                        next_in,
+                        next_out,
+                        next_sampling(&mut rng),
+                    ) {
+                        Ok(pending) => inflight_next = Some((pending, next_pos, next_out)),
+                        Err(err) => {
+                            drain_pipeline(&mut inflight_cur, &mut inflight_next);
+                            return Err(err.into());
+                        }
+                    }
+                }
+            }
+
+            // Advance autoregressive KV state for the next token unless we already hit max_tokens.
+            if step + 1 < options.max_tokens
+                && let Some((pending, _pos_w, out_slot)) = inflight_cur.take()
+            {
+                if let Err(err) = pending.wait() {
+                    drain_pipeline(&mut inflight_cur, &mut inflight_next);
+                    return Err(gemma4_backbone::Gemma4Error::Backend(err).into());
+                }
+                kv.commit_single_token(CacheToken::Text(next_tok));
+                cur_slot = out_slot;
+                next_tok = match self.backbone.read_sampled_slot(cur_slot) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        drain_pipeline(&mut inflight_cur, &mut inflight_next);
+                        return Err(err.into());
+                    }
+                };
+                inflight_cur = inflight_next.take();
             }
         }
+        drain_pipeline(&mut inflight_cur, &mut inflight_next);
 
         // Flush remaining buffered bytes and semantic channel state.
         let tail = stop_matcher.finish();

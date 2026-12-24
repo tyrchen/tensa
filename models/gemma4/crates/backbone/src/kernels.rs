@@ -29,8 +29,8 @@ use crate::{
 /// Maximum splits used by 2-pass Split-KV FlashDecoding (`causal_ring_sdpa_split_bf16`).
 pub const MAX_SDPA_SPLITS: u32 = 64;
 
-/// Size in bytes of the 65,536-bin GPU BF16 logit histogram (`65536 * 4 = 256 KiB`).
-pub const HISTOGRAM_BYTES: usize = 65_536 * size_of::<u32>();
+/// Size in bytes of the 65,536-bin GPU BF16 logit histogram + 1 max-key slot (`65537 * 4`).
+pub const HISTOGRAM_BYTES: usize = 65_537 * size_of::<u32>();
 
 /// Computes required partial buffer bytes for 2-pass Split-KV FlashDecoding.
 /// Each split slot stores `[m_max, l_sum, pad0, pad1, acc[0..head_dim]]` so `acc` is always
@@ -166,6 +166,7 @@ pub struct Gemma4Kernels<B: Backend> {
     causal_ring_sdpa_split_bf16: B::Kernel,
     causal_ring_sdpa_split_reduce_bf16: B::Kernel,
     gemma_hist_clear: B::Kernel,
+    gemma_hist_max: B::Kernel,
     gemma_hist_count: B::Kernel,
     gemma_hist_sample: B::Kernel,
     // Gemma 4 Vision Tower kernels
@@ -276,6 +277,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             causal_ring_sdpa_split_bf16: lib.kernel("causal_ring_sdpa_split_bf16")?,
             causal_ring_sdpa_split_reduce_bf16: lib.kernel("causal_ring_sdpa_split_reduce_bf16")?,
             gemma_hist_clear: lib.kernel("gemma_hist_clear")?,
+            gemma_hist_max: lib.kernel("gemma_hist_max")?,
             gemma_hist_count: lib.kernel("gemma_hist_count")?,
             gemma_hist_sample: lib.kernel("gemma_hist_sample")?,
             vision_patch_pos_add_bf16: lib.kernel("vision_patch_pos_add_bf16")?,
@@ -576,6 +578,28 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         };
         self.quant_ops
             .qmv_geglu_quantized(batch, x, qw.as_view(), out)?;
+        Ok(true)
+    }
+
+    /// Encodes single-token fused quantized PLE gate + GeGLU multiply (`NR = 1`, 4 rows/TG) when
+    /// `w` is affine quantized and `m == 1`.
+    pub fn try_qmv_geglu_mul_weight(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: &LinearWeight<B>,
+        mul_in: B::View<'_>,
+        out: B::View<'_>,
+        m: u32,
+    ) -> CoreResult<bool> {
+        if m != 1 {
+            return Ok(false);
+        }
+        let LinearWeight::Quant(qw) = w else {
+            return Ok(false);
+        };
+        self.quant_ops
+            .qmv_geglu_mul_quantized(batch, x, qw.as_view(), mul_in, out)?;
         Ok(true)
     }
 
@@ -1657,7 +1681,47 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         batch.dispatch_threadgroups((1, q_groups, params.n_heads as usize), (32, 4, 1))
     }
 
+    /// Zeroes the 65,536-bin histogram + max-key slot so callers in a concurrent batch can overlap
+    /// clearing with LM-head matvec before calling [`Self::sample_histogram_precleared`].
+    pub fn clear_histogram(&self, batch: &mut B::Batch, hist: B::View<'_>) -> CoreResult<()> {
+        batch.set_kernel(&self.gemma_hist_clear)?;
+        batch.set_buffer(0, hist)?;
+        batch.dispatch_threads((65_537, 1, 1), (256, 1, 1))
+    }
+
     /// Encodes 3-pass GPU 65,536-bin BF16 histogram top-k / top-p sampling with logit softcapping,
+    /// assuming `hist` has already been zeroed via [`Self::clear_histogram`].
+    pub fn sample_histogram_precleared(
+        &self,
+        batch: &mut B::Batch,
+        logits: B::View<'_>,
+        hist: B::View<'_>,
+        out_token: B::View<'_>,
+        params: GemmaSampleParams,
+    ) -> CoreResult<()> {
+        batch.set_kernel(&self.gemma_hist_max)?;
+        batch.set_buffer(0, B::reborrow(logits))?;
+        batch.set_buffer(1, B::reborrow(hist))?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threadgroups((64, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+
+        batch.set_kernel(&self.gemma_hist_count)?;
+        batch.set_buffer(0, B::reborrow(logits))?;
+        batch.set_buffer(1, B::reborrow(hist))?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threads(((params.vocab as usize).div_ceil(4), 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+
+        batch.set_kernel(&self.gemma_hist_sample)?;
+        batch.set_buffer(0, logits)?;
+        batch.set_buffer(1, hist)?;
+        batch.set_buffer(2, out_token)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes 4-pass GPU 65,536-bin BF16 histogram top-k / top-p sampling with logit softcapping,
     /// writing the selected token ID directly into `out_token[0]` (`u32`).
     pub fn sample_histogram(
         &self,
@@ -1667,23 +1731,8 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         out_token: B::View<'_>,
         params: GemmaSampleParams,
     ) -> CoreResult<()> {
-        batch.set_kernel(&self.gemma_hist_clear)?;
-        batch.set_buffer(0, B::reborrow(hist))?;
-        batch.dispatch_threads((65_536, 1, 1), (256, 1, 1))?;
+        self.clear_histogram(batch, B::reborrow(hist))?;
         batch.barrier()?;
-
-        batch.set_kernel(&self.gemma_hist_count)?;
-        batch.set_buffer(0, B::reborrow(logits))?;
-        batch.set_buffer(1, B::reborrow(hist))?;
-        batch.set_bytes(2, &params)?;
-        batch.dispatch_threads((params.vocab as usize, 1, 1), (256, 1, 1))?;
-        batch.barrier()?;
-
-        batch.set_kernel(&self.gemma_hist_sample)?;
-        batch.set_buffer(0, logits)?;
-        batch.set_buffer(1, hist)?;
-        batch.set_buffer(2, out_token)?;
-        batch.set_bytes(3, &params)?;
-        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
+        self.sample_histogram_precleared(batch, logits, hist, out_token, params)
     }
 }

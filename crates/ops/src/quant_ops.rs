@@ -22,6 +22,8 @@ pub struct SharedQuantOps<B: Backend> {
     is_cuda: bool,
     qmv_affine_8b: B::Kernel,
     qmv_affine_4b: B::Kernel,
+    qmv_affine_4b_nr2: Option<B::Kernel>,
+    qmv_lm_head_logits_4b: Option<B::Kernel>,
     qmv_affine_8b_smallm: B::Kernel,
     qmv_affine_4b_smallm: B::Kernel,
     qmm_affine_8b: B::Kernel,
@@ -32,6 +34,8 @@ pub struct SharedQuantOps<B: Backend> {
     embed_lookup_q4: B::Kernel,
     qmv_geglu_8b: B::Kernel,
     qmv_geglu_4b: B::Kernel,
+    qmv_geglu_mul_8b: B::Kernel,
+    qmv_geglu_mul_4b: B::Kernel,
     qmv_lm_head_argmax_bf16: B::Kernel,
     qmv_lm_head_argmax_8b: B::Kernel,
     qmv_lm_head_argmax_4b: B::Kernel,
@@ -64,6 +68,8 @@ impl<B: Backend> SharedQuantOps<B> {
             is_cuda,
             qmv_affine_8b: lib.kernel("qmv_affine_8b")?,
             qmv_affine_4b: lib.kernel("qmv_affine_4b")?,
+            qmv_affine_4b_nr2: lib.kernel("qmv_affine_4b_nr2").ok(),
+            qmv_lm_head_logits_4b: lib.kernel("qmv_lm_head_logits_4b").ok(),
             qmv_affine_8b_smallm: lib.kernel("qmv_affine_8b_smallm")?,
             qmv_affine_4b_smallm: lib.kernel("qmv_affine_4b_smallm")?,
             qmm_affine_8b: lib.kernel("qmm_affine_8b")?,
@@ -78,6 +84,8 @@ impl<B: Backend> SharedQuantOps<B> {
             embed_lookup_q4: lib.kernel("embed_lookup_q4")?,
             qmv_geglu_8b: lib.kernel("qmv_geglu_8b")?,
             qmv_geglu_4b: lib.kernel("qmv_geglu_4b")?,
+            qmv_geglu_mul_8b: lib.kernel("qmv_geglu_mul_8b")?,
+            qmv_geglu_mul_4b: lib.kernel("qmv_geglu_mul_4b")?,
             qmv_lm_head_argmax_bf16: lib.kernel("qmv_lm_head_argmax_bf16")?,
             qmv_lm_head_argmax_8b: lib.kernel("qmv_lm_head_argmax_8b")?,
             qmv_lm_head_argmax_4b: lib.kernel("qmv_lm_head_argmax_4b")?,
@@ -183,6 +191,46 @@ impl<B: Backend> SharedQuantOps<B> {
 
         let has_bias = 0_u32;
         if m == 1 {
+            if w.bits == 4
+                && n_s >= 32_768
+                && let Some(lm_pso) = self.qmv_lm_head_logits_4b.as_ref()
+            {
+                let num_tgs = n_s.div_ceil(64).clamp(1, LM_HEAD_ARGMAX_MAX_TGS);
+                let num_tgs_u32 =
+                    u32::try_from(num_tgs).map_err(|_| BackendError::InvalidArgs {
+                        kernel: KERNEL,
+                        reason: "num_tgs exceeds u32".to_owned(),
+                    })?;
+                batch.set_kernel(lm_pso)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w.w_q)?;
+                batch.set_buffer(2, w.scales)?;
+                batch.set_buffer(3, w.biases)?;
+                batch.set_buffer(4, out)?;
+                batch.set_bytes(5, &w.in_dim)?;
+                batch.set_bytes(6, &w.out_dim)?;
+                batch.set_bytes(7, &w.group_size)?;
+                batch.set_bytes(8, &num_tgs_u32)?;
+                return batch.dispatch_threadgroups((num_tgs, 1, 1), (128, 1, 1));
+            }
+            if w.bits == 4
+                && !self.is_cuda
+                && n_s <= 8192
+                && let Some(nr2_pso) = self.qmv_affine_4b_nr2.as_ref()
+            {
+                batch.set_kernel(nr2_pso)?;
+                batch.set_buffer(0, x)?;
+                batch.set_buffer(1, w.w_q)?;
+                batch.set_buffer(2, w.scales)?;
+                batch.set_buffer(3, w.biases)?;
+                batch.set_buffer(4, self.dummy_buf.view())?;
+                batch.set_buffer(5, out)?;
+                batch.set_bytes(6, &w.in_dim)?;
+                batch.set_bytes(7, &w.out_dim)?;
+                batch.set_bytes(8, &w.group_size)?;
+                batch.set_bytes(9, &has_bias)?;
+                return batch.dispatch_threadgroups((n_s.div_ceil(8), 1, 1), (128, 1, 1));
+            }
             let pso = if w.bits == 8 {
                 &self.qmv_affine_8b
             } else {
@@ -322,6 +370,51 @@ impl<B: Backend> SharedQuantOps<B> {
         batch.set_bytes(6, &inter)?;
         batch.set_bytes(7, &w.group_size)?;
         batch.dispatch_threadgroups(((inter as usize).div_ceil(8), 1, 1), (128, 1, 1))
+    }
+
+    /// Encodes fused single-token (`M == 1`) affine-quantized projection + GeGLU elementwise
+    /// multiply: `out[n] = gelu_tanh(bf16(dot(x, W[n]))) * bf16(mul_in[n])` (`NR = 1`, 4 rows/TG).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on unsupported bit width, group size, or buffer
+    /// bounds.
+    pub fn qmv_geglu_mul_quantized(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        mul_in: B::View<'_>,
+        out: B::View<'_>,
+    ) -> Result<()> {
+        const KERNEL: &str = "SharedQuantOps::qmv_geglu_mul_quantized";
+        Self::validate_quant_weight(KERNEL, w)?;
+        let n_s = w.out_dim as usize;
+        if x.len_bytes() < (w.in_dim as usize) * 2
+            || mul_in.len_bytes() < n_s * 2
+            || out.len_bytes() < n_s * 2
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: "activation buffer smaller than required BF16 shape".to_owned(),
+            });
+        }
+        let pso = if w.bits == 8 {
+            &self.qmv_geglu_mul_8b
+        } else {
+            &self.qmv_geglu_mul_4b
+        };
+        batch.set_kernel(pso)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w.w_q)?;
+        batch.set_buffer(2, w.scales)?;
+        batch.set_buffer(3, w.biases)?;
+        batch.set_buffer(4, mul_in)?;
+        batch.set_buffer(5, out)?;
+        batch.set_bytes(6, &w.in_dim)?;
+        batch.set_bytes(7, &w.out_dim)?;
+        batch.set_bytes(8, &w.group_size)?;
+        batch.dispatch_threadgroups((n_s.div_ceil(4), 1, 1), (128, 1, 1))
     }
 
     /// Encodes affine-quantized (`Q8`/`Q4`) embedding lookup `out[seq_len, D] = dequant(table[ids])

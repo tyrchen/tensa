@@ -237,7 +237,7 @@ struct ReadoutScratch<B: Backend> {
     hidden_host: B::Buffer,
     partial_vals: B::Buffer,
     partial_idxs: B::Buffer,
-    token_id_host: B::Buffer,
+    token_id_slots: [B::Buffer; 2],
     logits: Option<B::Buffer>,
     histogram: Option<B::Buffer>,
 }
@@ -250,7 +250,10 @@ impl<B: Backend> ReadoutScratch<B> {
             hidden_host: dev.alloc_buffer(hidden_size * 2, Placement::Host)?,
             partial_vals: dev.alloc_buffer(LM_HEAD_ARGMAX_MAX_TGS * 4, Placement::Device)?,
             partial_idxs: dev.alloc_buffer(LM_HEAD_ARGMAX_MAX_TGS * 4, Placement::Device)?,
-            token_id_host: dev.alloc_buffer(4, Placement::Host)?,
+            token_id_slots: [
+                dev.alloc_buffer(4, Placement::Host)?,
+                dev.alloc_buffer(4, Placement::Host)?,
+            ],
             logits: None,
             histogram: None,
         })
@@ -784,7 +787,6 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
     ) -> Result<u32> {
         let dev = self.dev.as_ref();
         let tc = &self.config.text;
-        let d = tc.hidden_size;
         let pos = kv.seq_len();
         let next_len = pos
             .checked_add(1)
@@ -809,36 +811,182 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
 
         dev.write_device_slice(&mut readout.decode_id_buf, &[token_id])?;
 
-        let mut batch = dev.begin_unretained_batch()?;
-        self.kernels.embed_weight_scaled(
-            &mut batch,
-            readout.decode_id_buf.view(),
-            &self.weights.embed_tokens,
-            ts.hidden.view(),
-            1,
-            d as u32,
-            tc.vocab_size as u32,
-            (d as f32).sqrt(),
-        )?;
-        batch.barrier()?;
-
-        self.encode_ple_and_layers(
+        let mut batch = dev.begin_concurrent_batch(true)?;
+        self.encode_single_decode_step(
             &mut batch,
             rope,
             ts,
             readout,
             kv,
-            Some(readout.decode_id_buf.view()),
-            1,
+            readout.decode_id_buf.view(),
+            readout.token_id_slots[0].view(),
             pos,
-            true,
+            sampling,
         )?;
-
-        self.encode_readout_sample(&mut batch, readout, sampling)?;
         batch.commit_and_wait()?;
 
         kv.commit_tokens(&[CacheToken::Text(token_id)]);
-        Ok(readout.token_id_host.read_scalar::<u32>(0)?)
+        Ok(readout.token_id_slots[0].read_scalar::<u32>(0)?)
+    }
+
+    /// Ensures KV full-attention and RoPE caches can hold at least `needed_len` tokens without
+    /// reallocating mid-pipeline.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error`] on context overflow or GPU allocation failure.
+    pub fn ensure_decode_capacity(&self, kv: &mut KvCache<B>, needed_len: usize) -> Result<()> {
+        let dev = self.dev.as_ref();
+        let tc = &self.config.text;
+        kv.ensure_full_capacity(dev, &self.kernels, needed_len)?;
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
+        sc.rope.ensure_capacity(dev, tc, needed_len)?;
+        Ok(())
+    }
+
+    /// Returns `true` when `needed_len` fits inside both `kv` and `rope` without reallocation,
+    /// allowing an async chained decode step to be queued safely while a prior step is in flight.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error`] if the internal scratch mutex is poisoned.
+    pub fn has_decode_capacity(&self, kv: &KvCache<B>, needed_len: usize) -> Result<bool> {
+        if needed_len > kv.full_capacity() {
+            return Ok(false);
+        }
+        let sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
+        Ok(needed_len <= sc.rope.capacity)
+    }
+
+    /// Launches an asynchronous single-token decode step at position `pos` that reads its input
+    /// token ID directly from GPU `token_id_slots[in_slot]` (written by the previous step) and
+    /// writes the next sampled token ID into `token_id_slots[out_slot]`.
+    ///
+    /// Caller must ensure `has_decode_capacity(kv, pos + 1)` is `true` before calling while a
+    /// previous GPU batch is still executing, and must commit the token to `kv` after waiting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error`] on invalid slot index, capacity overflow, or GPU encoding error.
+    pub fn decode_step_async_from_slot(
+        &self,
+        kv: &KvCache<B>,
+        pos: usize,
+        in_slot: usize,
+        out_slot: usize,
+        sampling: SamplingParams,
+    ) -> Result<<B::Batch as CommandList>::Pending> {
+        if in_slot >= 2 || out_slot >= 2 {
+            return Err(Gemma4Error::InvalidRequest(
+                "decode slot index must be 0 or 1".to_owned(),
+            ));
+        }
+        let dev = self.dev.as_ref();
+        let tc = &self.config.text;
+        let next_len = pos
+            .checked_add(1)
+            .ok_or_else(|| Gemma4Error::InvalidRequest("sequence length overflow".to_owned()))?;
+        if next_len > kv.full_capacity() {
+            return Err(Gemma4Error::InvalidRequest(
+                "KV cache capacity insufficient for async decode step".to_owned(),
+            ));
+        }
+
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
+        if next_len > sc.rope.capacity {
+            return Err(Gemma4Error::InvalidRequest(
+                "RoPE cache capacity insufficient for async decode step".to_owned(),
+            ));
+        }
+        if sampling.temperature > 0.0 {
+            sc.readout.ensure_sampling_buffers(dev, tc.vocab_size)?;
+        }
+
+        let BackboneScratch {
+            rope,
+            chunk: ts,
+            readout,
+            ..
+        } = &mut *sc;
+
+        let mut batch = dev.begin_concurrent_batch(true)?;
+        self.encode_single_decode_step(
+            &mut batch,
+            rope,
+            ts,
+            readout,
+            kv,
+            readout.token_id_slots[in_slot].view(),
+            readout.token_id_slots[out_slot].view(),
+            pos,
+            sampling,
+        )?;
+        Ok(batch.commit_async())
+    }
+
+    /// Reads the sampled token ID from `token_id_slots[slot]` after the corresponding pending
+    /// GPU batch has completed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error`] on invalid slot index or host-readback error.
+    pub fn read_sampled_slot(&self, slot: usize) -> Result<u32> {
+        if slot >= 2 {
+            return Err(Gemma4Error::InvalidRequest(
+                "decode slot index must be 0 or 1".to_owned(),
+            ));
+        }
+        let sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
+        Ok(sc.readout.token_id_slots[slot].read_scalar::<u32>(0)?)
+    }
+
+    /// Samples the next token ID directly on GPU from the post-`final_norm` hidden state produced
+    /// by the most recent [`Self::prefill_tokens`], [`Self::prefill_embeds`], or
+    /// [`Self::decode_step`], writing the result into `token_id_slots[out_slot]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution errors.
+    pub fn sample_from_last_hidden_into_slot(
+        &self,
+        out_slot: usize,
+        sampling: SamplingParams,
+    ) -> Result<u32> {
+        if out_slot >= 2 {
+            return Err(Gemma4Error::InvalidRequest(
+                "decode slot index must be 0 or 1".to_owned(),
+            ));
+        }
+        let dev = self.dev.as_ref();
+        let tc = &self.config.text;
+        let mut sc = self
+            .scratch
+            .lock()
+            .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
+        if sampling.temperature > 0.0 {
+            sc.readout.ensure_sampling_buffers(dev, tc.vocab_size)?;
+        }
+        let mut batch = dev.begin_concurrent_batch(true)?;
+        self.encode_readout_sample(
+            &mut batch,
+            &sc.readout,
+            sc.readout.token_id_slots[out_slot].view(),
+            sampling,
+        )?;
+        batch.commit_and_wait()?;
+        Ok(sc.readout.token_id_slots[out_slot].read_scalar::<u32>(0)?)
     }
 
     /// Samples the next token ID directly on GPU from the post-`final_norm` hidden state produced
@@ -849,19 +997,75 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
     ///
     /// Propagates GPU execution errors.
     pub fn sample_from_last_hidden(&self, sampling: SamplingParams) -> Result<u32> {
-        let dev = self.dev.as_ref();
+        self.sample_from_last_hidden_into_slot(0, sampling)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss
+    )]
+    fn encode_single_decode_step(
+        &self,
+        batch: &mut B::Batch,
+        rope: &RopeCache<B>,
+        ts: &mut ChunkScratch<B>,
+        readout: &ReadoutScratch<B>,
+        kv: &KvCache<B>,
+        in_tok_view: B::View<'_>,
+        out_tok_view: B::View<'_>,
+        pos: usize,
+        sampling: SamplingParams,
+    ) -> Result<()> {
         let tc = &self.config.text;
-        let mut sc = self
-            .scratch
-            .lock()
-            .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
-        if sampling.temperature > 0.0 {
-            sc.readout.ensure_sampling_buffers(dev, tc.vocab_size)?;
-        }
-        let mut batch = dev.begin_batch()?;
-        self.encode_readout_sample(&mut batch, &sc.readout, sampling)?;
-        batch.commit_and_wait()?;
-        Ok(sc.readout.token_id_host.read_scalar::<u32>(0)?)
+        let d = tc.hidden_size;
+        let num_layers = tc.num_hidden_layers;
+        let ple_dim = tc.hidden_size_per_layer_input;
+
+        // Overlap `embed_tokens` and `embed_tokens_per_layer` concurrently (both only read
+        // `in_tok_view` and write disjoint buffers).
+        self.kernels.embed_weight_scaled(
+            batch,
+            B::reborrow(in_tok_view),
+            &self.weights.embed_tokens,
+            ts.hidden.view(),
+            1,
+            d as u32,
+            tc.vocab_size as u32,
+            (d as f32).sqrt(),
+        )?;
+        let preloaded_ple_tok =
+            if let (Some(ple_w), Some(tok_ple)) = (&self.weights.ple, ts.ple_tok.as_ref()) {
+                self.kernels.embed_weight_scaled(
+                    batch,
+                    in_tok_view,
+                    &ple_w.embed_tokens_per_layer,
+                    tok_ple.view(),
+                    1,
+                    (num_layers * ple_dim) as u32,
+                    tc.vocab_size_per_layer_input as u32,
+                    (ple_dim as f32).sqrt(),
+                )?;
+                true
+            } else {
+                false
+            };
+        batch.barrier()?;
+
+        self.encode_ple_and_layers_inner(
+            batch,
+            rope,
+            ts,
+            readout,
+            kv,
+            None,
+            preloaded_ple_tok,
+            1,
+            pos,
+            true,
+        )?;
+
+        self.encode_readout_sample(batch, readout, out_tok_view, sampling)
     }
 
     /// Reads the post-`final_norm` hidden vector `[hidden_size]` of the last processed token back
@@ -913,6 +1117,38 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         chunk_start_pos: usize,
         compute_final_hidden: bool,
     ) -> Result<()> {
+        self.encode_ple_and_layers_inner(
+            batch,
+            rope,
+            ts,
+            readout,
+            kv,
+            ple_ids,
+            false,
+            chunk_len,
+            chunk_start_pos,
+            compute_final_hidden,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        clippy::cast_possible_truncation,
+        clippy::cast_precision_loss
+    )]
+    fn encode_ple_and_layers_inner(
+        &self,
+        batch: &mut B::Batch,
+        rope: &RopeCache<B>,
+        ts: &mut ChunkScratch<B>,
+        readout: &ReadoutScratch<B>,
+        kv: &KvCache<B>,
+        ple_ids: Option<B::View<'_>>,
+        preloaded_ple_tok: bool,
+        chunk_len: usize,
+        chunk_start_pos: usize,
+        compute_final_hidden: bool,
+    ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size;
         let num_layers = tc.num_hidden_layers;
@@ -921,24 +1157,28 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         let eps = tc.rms_norm_eps;
         let sliding_window = tc.effective_sliding_window() as u32;
 
-        // 1. Optional Per-Layer Embeddings (E2B / E4B)
-        if let (Some(ple_w), Some(tok_ple), Some(ctx_ple), Some(layer_ple), Some(ids_v)) = (
+        // 1. Optional Per-Layer Embeddings (E2B / E4B), overlapped with layer 0 `input_layernorm`
+        //    since both only read `ts.hidden`.
+        let mut layer0_norm_ready = false;
+        if let (Some(ple_w), Some(tok_ple), Some(ctx_ple), Some(layer_ple)) = (
             &self.weights.ple,
             ts.ple_tok.as_ref(),
             ts.ple_ctx.as_ref(),
             ts.ple_layer_major.as_ref(),
-            ple_ids,
-        ) {
-            self.kernels.embed_weight_scaled(
-                batch,
-                ids_v,
-                &ple_w.embed_tokens_per_layer,
-                tok_ple.view(),
-                chunk_len as u32,
-                (num_layers * ple_dim) as u32,
-                tc.vocab_size_per_layer_input as u32,
-                (ple_dim as f32).sqrt(),
-            )?;
+        ) && (preloaded_ple_tok || ple_ids.is_some())
+        {
+            if !preloaded_ple_tok && let Some(ids_v) = ple_ids {
+                self.kernels.embed_weight_scaled(
+                    batch,
+                    ids_v,
+                    &ple_w.embed_tokens_per_layer,
+                    tok_ple.view(),
+                    chunk_len as u32,
+                    (num_layers * ple_dim) as u32,
+                    tc.vocab_size_per_layer_input as u32,
+                    (ple_dim as f32).sqrt(),
+                )?;
+            }
             self.kernels.linear_weight_fwd(
                 batch,
                 ts.hidden.view(),
@@ -948,6 +1188,18 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 (num_layers * ple_dim) as u32,
                 d as u32,
             )?;
+            if first_shared > 0 {
+                self.kernels.rmsnorm(
+                    batch,
+                    ts.hidden.view(),
+                    Some(self.weights.layers[0].input_layernorm.view()),
+                    ts.norm.view(),
+                    chunk_len as u32,
+                    d as u32,
+                    eps,
+                )?;
+                layer0_norm_ready = true;
+            }
             batch.barrier()?;
             self.kernels.ple_combine(
                 batch,
@@ -965,8 +1217,11 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         }
 
         // 2. Non-KV-shared layers (`0..first_shared`) on all `chunk_len` tokens, writing directly
-        //    into `kv.k[l]` / `kv.v[l]` (zero-copy ring buffer for sliding layers).
+        //    into `kv.k[l]` / `kv.v[l]` (zero-copy ring buffer for sliding layers). Each layer
+        //    fuses its tail post-norm + residual + scalar with the NEXT layer's `input_layernorm`
+        //    (or `final_norm` when `first_shared == num_layers` and `S == 1`).
         let sliding_ring_cap = kv.ring_capacity() as u32;
+        let mut final_norm_fused = false;
         for (l, layer) in self.weights.layers.iter().enumerate().take(first_shared) {
             let (cos_v, sin_v, sw, ring_cap) = match layer.attn_type {
                 LayerAttentionType::SlidingAttention => (
@@ -983,6 +1238,28 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                     pg.view(),
                 )),
                 _ => None,
+            };
+            let input_norm_ready = l > 0 || layer0_norm_ready;
+            let next_norm = if l + 1 < first_shared {
+                Some((
+                    self.weights.layers[l + 1].input_layernorm.view(),
+                    ts.norm.view(),
+                ))
+            } else if chunk_len == 1 && compute_final_hidden {
+                if first_shared < num_layers {
+                    Some((
+                        self.weights.layers[first_shared].input_layernorm.view(),
+                        ts.norm.view(),
+                    ))
+                } else {
+                    final_norm_fused = true;
+                    Some((
+                        self.weights.final_norm.view(),
+                        readout.last_hidden_norm.view(),
+                    ))
+                }
+            } else {
+                None
             };
             self.encode_non_shared_layer(
                 batch,
@@ -1001,6 +1278,8 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 cos_v,
                 sin_v,
                 ple_view,
+                input_norm_ready,
+                next_norm,
                 chunk_len as u32,
                 chunk_start_pos as u32,
                 sw,
@@ -1079,6 +1358,19 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 (Some(lp), Some(pg)) => Some((lp.slice(l * ple_dim * 2, ple_dim * 2)?, pg.view())),
                 _ => None,
             };
+            let input_norm_ready = l > first_shared || (chunk_len == 1 && first_shared > 0);
+            let next_norm = if l + 1 < num_layers {
+                Some((
+                    self.weights.layers[l + 1].input_layernorm.view(),
+                    ts.norm.view(),
+                ))
+            } else {
+                final_norm_fused = true;
+                Some((
+                    self.weights.final_norm.view(),
+                    readout.last_hidden_norm.view(),
+                ))
+            };
             self.encode_shared_layer(
                 batch,
                 layer,
@@ -1095,23 +1387,28 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 cos_v,
                 sin_v,
                 ple_view,
+                input_norm_ready,
+                next_norm,
                 last_pos as u32,
                 sw,
                 ring_cap,
             )?;
         }
 
-        // 5. Final RMSNorm directly into `readout.last_hidden_norm`.
-        self.kernels.rmsnorm(
-            batch,
-            hidden_for_shared,
-            Some(self.weights.final_norm.view()),
-            readout.last_hidden_norm.view(),
-            1,
-            d as u32,
-            eps,
-        )?;
-        batch.barrier()?;
+        // 5. Final RMSNorm directly into `readout.last_hidden_norm` (when not already fused into
+        //    the last layer's tail residual norm).
+        if !final_norm_fused {
+            self.kernels.rmsnorm(
+                batch,
+                hidden_for_shared,
+                Some(self.weights.final_norm.view()),
+                readout.last_hidden_norm.view(),
+                1,
+                d as u32,
+                eps,
+            )?;
+            batch.barrier()?;
+        }
         Ok(())
     }
 
@@ -1134,6 +1431,8 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         cos_tbl: B::View<'_>,
         sin_tbl: B::View<'_>,
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
+        input_norm_ready: bool,
+        next_norm: Option<(B::View<'_>, B::View<'_>)>,
         seq_len: u32,
         start_pos: u32,
         sliding_window: u32,
@@ -1158,16 +1457,18 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         };
         let qkv_dim = (n_heads + if *k_eq_v { kv_heads } else { 2 * kv_heads }) * hd;
 
-        self.kernels.rmsnorm(
-            batch,
-            B::reborrow(hidden),
-            Some(layer.input_layernorm.view()),
-            B::reborrow(norm_buf),
-            seq_len,
-            d,
-            eps,
-        )?;
-        batch.barrier()?;
+        if !input_norm_ready {
+            self.kernels.rmsnorm(
+                batch,
+                B::reborrow(hidden),
+                Some(layer.input_layernorm.view()),
+                B::reborrow(norm_buf),
+                seq_len,
+                d,
+                eps,
+            )?;
+            batch.barrier()?;
+        }
 
         self.kernels.linear_weight_fwd(
             batch,
@@ -1224,7 +1525,8 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         batch.barrier()?;
 
         self.encode_post_attn_mlp_ple(
-            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, seq_len,
+            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, next_norm,
+            seq_len,
         )
     }
 
@@ -1246,6 +1548,8 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         cos_tbl: B::View<'_>,
         sin_tbl: B::View<'_>,
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
+        input_norm_ready: bool,
+        next_norm: Option<(B::View<'_>, B::View<'_>)>,
         pos: u32,
         sliding_window: u32,
         ring_capacity: u32,
@@ -1264,16 +1568,18 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         };
         let q_dim = n_heads * hd;
 
-        self.kernels.rmsnorm(
-            batch,
-            B::reborrow(hidden),
-            Some(layer.input_layernorm.view()),
-            B::reborrow(norm_buf),
-            1,
-            d,
-            eps,
-        )?;
-        batch.barrier()?;
+        if !input_norm_ready {
+            self.kernels.rmsnorm(
+                batch,
+                B::reborrow(hidden),
+                Some(layer.input_layernorm.view()),
+                B::reborrow(norm_buf),
+                1,
+                d,
+                eps,
+            )?;
+            batch.barrier()?;
+        }
 
         self.kernels.linear_weight_fwd(
             batch,
@@ -1327,7 +1633,8 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         batch.barrier()?;
 
         self.encode_post_attn_mlp_ple(
-            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, 1,
+            batch, layer, hidden, norm_buf, attn_out, o_out, gate_up, ff_mid, ple_view, next_norm,
+            1,
         )
     }
 
@@ -1343,6 +1650,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         gate_up: B::View<'_>,
         ff_mid: B::View<'_>,
         ple_view: Option<(B::View<'_>, B::View<'_>)>,
+        next_norm: Option<(B::View<'_>, B::View<'_>)>,
         seq_len: u32,
     ) -> Result<()> {
         let tc = &self.config.text;
@@ -1414,8 +1722,10 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         )?;
         batch.barrier()?;
 
-        // Post-FFN norm + residual add (+ optional PLE sub-block) + layer_scalar
-        if let (Some(lple), Some((ple_in, ple_gate))) = (&layer.ple, ple_view) {
+        // Post-FFN norm + residual add (+ optional PLE sub-block) + layer_scalar (+ fused next
+        // layer `input_layernorm` or `final_norm` when `next_norm` is supplied).
+        let tail_post_norm = if let (Some(lple), Some((ple_in, ple_gate))) = (&layer.ple, ple_view)
+        {
             let ple_dim = tc.hidden_size_per_layer_input as u32;
             self.kernels.rmsnorm_residual_add_scaled(
                 batch,
@@ -1429,24 +1739,34 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             )?;
             batch.barrier()?;
 
-            self.kernels.linear_weight_fwd(
+            let fused_ple_gate = self.kernels.try_qmv_geglu_mul_weight(
                 batch,
                 B::reborrow(hidden),
                 &lple.input_gate,
+                B::reborrow(ple_in),
                 B::reborrow(ple_gate),
                 seq_len,
-                ple_dim,
-                d,
             )?;
-            batch.barrier()?;
+            if !fused_ple_gate {
+                self.kernels.linear_weight_fwd(
+                    batch,
+                    B::reborrow(hidden),
+                    &lple.input_gate,
+                    B::reborrow(ple_gate),
+                    seq_len,
+                    ple_dim,
+                    d,
+                )?;
+                batch.barrier()?;
 
-            self.kernels.geglu_mul(
-                batch,
-                B::reborrow(ple_gate),
-                ple_in,
-                B::reborrow(ple_gate),
-                seq_len * ple_dim,
-            )?;
+                self.kernels.geglu_mul(
+                    batch,
+                    B::reborrow(ple_gate),
+                    ple_in,
+                    B::reborrow(ple_gate),
+                    seq_len * ple_dim,
+                )?;
+            }
             batch.barrier()?;
 
             self.kernels.linear_weight_fwd(
@@ -1460,11 +1780,19 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             )?;
             batch.barrier()?;
 
-            self.kernels.rmsnorm_residual_add_scaled(
+            lple.post_norm.view()
+        } else {
+            layer.post_feedforward_layernorm.view()
+        };
+
+        if let Some((pre_w, next_out)) = next_norm {
+            self.kernels.rmsnorm_residual_add_rmsnorm(
                 batch,
                 hidden,
                 o_out,
-                lple.post_norm.view(),
+                tail_post_norm,
+                pre_w,
+                next_out,
                 seq_len,
                 d,
                 eps,
@@ -1475,7 +1803,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 batch,
                 hidden,
                 o_out,
-                layer.post_feedforward_layernorm.view(),
+                tail_post_norm,
                 seq_len,
                 d,
                 eps,
@@ -1491,6 +1819,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         &self,
         batch: &mut B::Batch,
         readout: &ReadoutScratch<B>,
+        out_tok_view: B::View<'_>,
         sampling: SamplingParams,
     ) -> Result<()> {
         let tc = &self.config.text;
@@ -1506,7 +1835,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
                 lm_head,
                 readout.partial_vals.view(),
                 readout.partial_idxs.view(),
-                readout.token_id_host.view(),
+                out_tok_view,
                 vocab,
                 d,
             )?;
@@ -1524,6 +1853,8 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             ));
         };
 
+        // Overlap histogram clear with LM-head matvec inside the concurrent encoder.
+        self.kernels.clear_histogram(batch, hist_buf.view())?;
         self.kernels.linear_weight_fwd(
             batch,
             readout.last_hidden_norm.view(),
@@ -1546,11 +1877,11 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         } else {
             0.0
         };
-        self.kernels.sample_histogram(
+        self.kernels.sample_histogram_precleared(
             batch,
             logits_buf.view(),
             hist_buf.view(),
-            readout.token_id_host.view(),
+            out_tok_view,
             GemmaSampleParams {
                 vocab,
                 top_k,
