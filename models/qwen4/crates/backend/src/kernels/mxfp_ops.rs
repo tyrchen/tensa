@@ -11,6 +11,12 @@ use crate::{
     params::MoeParams,
 };
 
+/// Maximum `M * K` elements supported by the pre-allocated zero-TG-SRAM direct NAX activation
+/// staging buffer (`512 * 4096` = 2M elements -> 4 MiB FP16 / 2 MiB INT8).
+const DIRECT_ACT_MAX_ELEMS: usize = 512 * 4096;
+/// Maximum `M` rows supported by the W4A8 per-row scale buffer (`2048` rows = 8 KiB).
+const DIRECT_ACT_MAX_ROWS: usize = 2048;
+
 /// Optional MXFP4 / MXFP8 / Int4Row (W4A8) kernels loaded from Qwen4's shader library.
 ///
 /// Portable SIMT `q512` + on-GPU requantizers load on all Metal tiers (M1–M5+); hardware
@@ -31,6 +37,14 @@ pub(crate) struct MxfpKernels<B: Backend> {
     mxfp8_nax_16x64: Option<B::Kernel>,
     mxfp8_nax_64x64: Option<B::Kernel>,
     int4_row_nax_w4a8_64x64: Option<B::Kernel>,
+    cast_bf16_to_f16: Option<B::Kernel>,
+    quant_bf16_to_i8_row: Option<B::Kernel>,
+    mxfp4_nax_64x64_f16_direct: Option<B::Kernel>,
+    mxfp8_nax_64x64_f16_direct: Option<B::Kernel>,
+    int4_row_nax_w4a8_16x64_i8_direct: Option<B::Kernel>,
+    int4_row_nax_w4a8_64x64_i8_direct: Option<B::Kernel>,
+    direct_act_scratch: Option<B::Buffer>,
+    direct_act_scales: Option<B::Buffer>,
     mxfp4_nax_swiglu_16x64: Option<B::Kernel>,
     mxfp4_nax_swiglu_64x64: Option<B::Kernel>,
     moe_gate_up_swiglu_mxfp4: B::Kernel,
@@ -44,7 +58,7 @@ pub(crate) struct MxfpKernels<B: Backend> {
 impl<B: Backend> MxfpKernels<B> {
     /// Loads portable MXFP/Int4Row kernels (returning `None` on backends without them, e.g. CUDA)
     /// and optionally attaches Metal 4.1 hardware multi-plane NAX kernels when present in `lib`.
-    pub(crate) fn load(lib: &B::Library) -> Option<Self> {
+    pub(crate) fn load(dev: &B, lib: &B::Library) -> Option<Self> {
         let requant_mxfp4 = lib.kernel("requantize_affine_to_mxfp4").ok()?;
         let requant_mxfp8 = lib.kernel("requantize_affine_to_mxfp8").ok()?;
         let requant_int4_row = lib.kernel("requantize_affine_to_int4_row").ok()?;
@@ -57,6 +71,24 @@ impl<B: Backend> MxfpKernels<B> {
         let moe_down_combine_mxfp4 = lib.kernel("moe_down_combine_mxfp4").ok()?;
         let moe_compact_qmv_gate_up_mxfp4 = lib.kernel("moe_compact_qmv_gate_up_mxfp4").ok()?;
         let moe_compact_qmv_down_mxfp4 = lib.kernel("moe_compact_qmv_down_mxfp4").ok()?;
+        let mxfp4_nax_64x64_f16_direct = lib.kernel("mxfp4_nax_64x64_f16_direct").ok();
+        let mxfp8_nax_64x64_f16_direct = lib.kernel("mxfp8_nax_64x64_f16_direct").ok();
+        let int4_row_nax_w4a8_16x64_i8_direct =
+            lib.kernel("int4_row_nax_w4a8_16x64_i8_direct").ok();
+        let int4_row_nax_w4a8_64x64_i8_direct =
+            lib.kernel("int4_row_nax_w4a8_64x64_i8_direct").ok();
+        let (direct_act_scratch, direct_act_scales) = if mxfp4_nax_64x64_f16_direct.is_some()
+            || int4_row_nax_w4a8_64x64_i8_direct.is_some()
+        {
+            (
+                dev.alloc_buffer(DIRECT_ACT_MAX_ELEMS * 2, Placement::DeviceUntracked)
+                    .ok(),
+                dev.alloc_buffer(DIRECT_ACT_MAX_ROWS * 4, Placement::DeviceUntracked)
+                    .ok(),
+            )
+        } else {
+            (None, None)
+        };
         Some(Self {
             requant_mxfp4,
             requant_mxfp8,
@@ -71,6 +103,14 @@ impl<B: Backend> MxfpKernels<B> {
             mxfp8_nax_16x64: lib.kernel("mxfp8_nax_16x64_bf16").ok(),
             mxfp8_nax_64x64: lib.kernel("mxfp8_nax_64x64_bf16").ok(),
             int4_row_nax_w4a8_64x64: lib.kernel("int4_row_nax_w4a8_64x64_bf16").ok(),
+            cast_bf16_to_f16: lib.kernel("mxfp_cast_bf16_to_f16").ok(),
+            quant_bf16_to_i8_row: lib.kernel("mxfp_quant_bf16_to_i8_row").ok(),
+            mxfp4_nax_64x64_f16_direct,
+            mxfp8_nax_64x64_f16_direct,
+            int4_row_nax_w4a8_16x64_i8_direct,
+            int4_row_nax_w4a8_64x64_i8_direct,
+            direct_act_scratch,
+            direct_act_scales,
             mxfp4_nax_swiglu_16x64: lib.kernel("mxfp4_nax_swiglu_16x64_bf16").ok(),
             mxfp4_nax_swiglu_64x64: lib.kernel("mxfp4_nax_swiglu_64x64_bf16").ok(),
             moe_gate_up_swiglu_mxfp4,
@@ -195,9 +235,38 @@ impl<B: Backend> MxfpKernels<B> {
         };
         let n_usize = w.out_dim as usize;
         let m_usize = m as usize;
+        let k_usize = w.in_dim as usize;
+        let mk_elems = m_usize.saturating_mul(k_usize);
 
         match w.format {
             MxfpFormat::Mxfp4 => {
+                if m >= 32
+                    && mk_elems <= DIRECT_ACT_MAX_ELEMS
+                    && let (Some(cast_k), Some(dir_k), Some(scratch)) = (
+                        &self.cast_bf16_to_f16,
+                        &self.mxfp4_nax_64x64_f16_direct,
+                        &self.direct_act_scratch,
+                    )
+                {
+                    let total_v4 = (mk_elems / 4) as u32;
+                    batch.set_kernel(cast_k)?;
+                    batch.set_buffer(0, x)?;
+                    batch.set_buffer(1, scratch.view())?;
+                    batch.set_bytes(2, &total_v4)?;
+                    batch.dispatch_threads((total_v4 as usize, 1, 1), (256, 1, 1))?;
+                    batch.barrier()?;
+
+                    batch.set_kernel(dir_k)?;
+                    batch.set_buffer(0, scratch.view())?;
+                    batch.set_buffer(1, w.w_q)?;
+                    batch.set_buffer(2, w.scales)?;
+                    batch.set_buffer(3, y)?;
+                    batch.set_bytes(4, &params)?;
+                    return batch.dispatch_threadgroups(
+                        (n_usize.div_ceil(64), m_usize.div_ceil(64), 1),
+                        (128, 1, 1),
+                    );
+                }
                 if m >= 64
                     && let Some(k64) = &self.mxfp4_nax_64x64
                 {
@@ -244,6 +313,33 @@ impl<B: Backend> MxfpKernels<B> {
                 batch.dispatch_threadgroups((n_usize.div_ceil(16), m_usize, 1), (128, 1, 1))
             }
             MxfpFormat::Mxfp8 => {
+                if m >= 32
+                    && mk_elems <= DIRECT_ACT_MAX_ELEMS
+                    && let (Some(cast_k), Some(dir_k), Some(scratch)) = (
+                        &self.cast_bf16_to_f16,
+                        &self.mxfp8_nax_64x64_f16_direct,
+                        &self.direct_act_scratch,
+                    )
+                {
+                    let total_v4 = (mk_elems / 4) as u32;
+                    batch.set_kernel(cast_k)?;
+                    batch.set_buffer(0, x)?;
+                    batch.set_buffer(1, scratch.view())?;
+                    batch.set_bytes(2, &total_v4)?;
+                    batch.dispatch_threads((total_v4 as usize, 1, 1), (256, 1, 1))?;
+                    batch.barrier()?;
+
+                    batch.set_kernel(dir_k)?;
+                    batch.set_buffer(0, scratch.view())?;
+                    batch.set_buffer(1, w.w_q)?;
+                    batch.set_buffer(2, w.scales)?;
+                    batch.set_buffer(3, y)?;
+                    batch.set_bytes(4, &params)?;
+                    return batch.dispatch_threadgroups(
+                        (n_usize.div_ceil(64), m_usize.div_ceil(64), 1),
+                        (128, 1, 1),
+                    );
+                }
                 if m >= 64
                     && let Some(k64) = &self.mxfp8_nax_64x64
                 {
@@ -281,6 +377,42 @@ impl<B: Backend> MxfpKernels<B> {
                 batch.dispatch_threadgroups((n_usize.div_ceil(16), m_usize, 1), (128, 1, 1))
             }
             MxfpFormat::Int4Row => {
+                if m >= 2
+                    && mk_elems <= DIRECT_ACT_MAX_ELEMS
+                    && m_usize <= DIRECT_ACT_MAX_ROWS
+                    && let (Some(q_k), Some(scratch), Some(scales)) = (
+                        &self.quant_bf16_to_i8_row,
+                        &self.direct_act_scratch,
+                        &self.direct_act_scales,
+                    )
+                {
+                    let (dir_k, bm) = if m >= 32 {
+                        (self.int4_row_nax_w4a8_64x64_i8_direct.as_ref(), 64_usize)
+                    } else {
+                        (self.int4_row_nax_w4a8_16x64_i8_direct.as_ref(), 16_usize)
+                    };
+                    if let Some(dir_k) = dir_k {
+                        batch.set_kernel(q_k)?;
+                        batch.set_buffer(0, x)?;
+                        batch.set_buffer(1, scratch.view())?;
+                        batch.set_buffer(2, scales.view())?;
+                        batch.set_bytes(3, &params)?;
+                        batch.dispatch_threadgroups((m_usize, 1, 1), (32, 1, 1))?;
+                        batch.barrier()?;
+
+                        batch.set_kernel(dir_k)?;
+                        batch.set_buffer(0, scratch.view())?;
+                        batch.set_buffer(1, scales.view())?;
+                        batch.set_buffer(2, w.w_q)?;
+                        batch.set_buffer(3, w.scales)?;
+                        batch.set_buffer(4, y)?;
+                        batch.set_bytes(5, &params)?;
+                        return batch.dispatch_threadgroups(
+                            (n_usize.div_ceil(64), m_usize.div_ceil(bm), 1),
+                            (128, 1, 1),
+                        );
+                    }
+                }
                 if m >= 16
                     && let Some(k64) = &self.int4_row_nax_w4a8_64x64
                 {

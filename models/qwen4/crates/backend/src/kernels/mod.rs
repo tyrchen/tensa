@@ -285,7 +285,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         let lib = dev.load_qwen4_library()?;
         let tuning = dev.launch_tuning();
         let quant = QuantKernels::load(dev, &lib, tuning)?;
-        let mxfp = MxfpKernels::load(&lib);
+        let mxfp = MxfpKernels::load(dev, &lib);
         let dflash2 = DFlash2Kernels::load(&lib);
         let (hc_inject_norm_down, hc_inject_norm_f32_down, hc_up_post_mix_presilu) =
             if tuning.fuse_hc_inject_norm_down {

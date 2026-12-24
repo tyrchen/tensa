@@ -776,7 +776,8 @@ kernel void mxfp8_nax_64x64_bf16(
 }
 
 // Hardware W4A8: INT8 x INT4 -> INT32 NAX (~90 TOPS on M5 Max!) with on-chip dynamic per-row
-// INT8 activation quantization and coalesced TG dequant epilogue (zero scratch buffer!).
+// INT8 activation quantization and register cooperative_tensor<int32_t> accumulator (only 4.5 KiB
+// TG SRAM, zero C_tg read-modify-write, zero scratch buffer!).
 kernel void int4_row_nax_w4a8_64x64_bf16(
     const device bfloat* A [[buffer(0)]],
     device uchar* W [[buffer(1)]],
@@ -790,7 +791,6 @@ kernel void int4_row_nax_w4a8_64x64_bf16(
     threadgroup int8_t A_tg[BM * BK];
     threadgroup float SA_tg[BM];
     threadgroup float INV_SA_tg[BM];
-    threadgroup int32_t C_tg[BM * BN];
 
     int m0 = int(tgid.y) * BM, n0 = int(tgid.x) * BN;
     int m_rem = min(BM, int(p.M) - m0), n_rem = min(BN, int(p.N) - n0);
@@ -815,9 +815,6 @@ kernel void int4_row_nax_w4a8_64x64_bf16(
         SA_tg[row_pair] = sc;
         INV_SA_tg[row_pair] = 1.0f / sc;
     }
-    for (int idx = int(tid); idx < BM * BN; idx += 128) {
-        C_tg[idx] = 0;
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     using BPtr = typename tensor<device int4b_format, dextents<int, 2>, tensor_inline>::data_handle_type;
@@ -825,12 +822,16 @@ kernel void int4_row_nax_w4a8_64x64_bf16(
         reinterpret_cast<BPtr>(W + ulong(n0) * (K >> 1)), dextents<int, 2>(K, n_rem));
     auto tA = tensor<threadgroup int8_t, dextents<int, 2>, tensor_inline>(
         A_tg, dextents<int, 2>(BK, m_rem), array<int, 2>{1, BK});
-    auto tC_tg = tensor<threadgroup int32_t, dextents<int, 2>, tensor_inline>(
-        C_tg, dextents<int, 2>(BN, m_rem), array<int, 2>{1, BN});
     constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
-        BM, BN, BK, false, true, false,
+        BM, BN, BK, false, true, true,
         mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
     mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto tB0 = tB_full.slice<BK, dynamic_extent>(0, 0);
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA), decltype(tB0), int32_t>();
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0;
+    }
 
     int total_v4 = m_rem * (BK / 4);
     for (int k0 = 0; k0 < K; k0 += BK) {
@@ -839,27 +840,199 @@ kernel void int4_row_nax_w4a8_64x64_bf16(
             int c4 = (idx % (BK / 4)) * 4;
             float inv_s = INV_SA_tg[r];
             float4 v = float4(*reinterpret_cast<const device bfloat4*>(A + ulong(m0 + r) * K + k0 + c4)) * inv_s;
-            A_tg[r * BK + c4 + 0] = int8_t(clamp(rint(v.x), -127.0f, 127.0f));
-            A_tg[r * BK + c4 + 1] = int8_t(clamp(rint(v.y), -127.0f, 127.0f));
-            A_tg[r * BK + c4 + 2] = int8_t(clamp(rint(v.z), -127.0f, 127.0f));
-            A_tg[r * BK + c4 + 3] = int8_t(clamp(rint(v.w), -127.0f, 127.0f));
+            *reinterpret_cast<threadgroup char4*>(A_tg + r * BK + c4) = char4(clamp(rint(v), -127.0f, 127.0f));
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto tB_tile = tB_full.slice<BK, dynamic_extent>(k0, 0);
-        op.run(tA, tB_tile, tC_tg);
+        op.run(tA, tB_tile, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    uint total_out_v4 = uint(m_rem) * (BN / 4);
-    for (uint idx = tid; idx < total_out_v4; idx += 128u) {
-        uint r = idx / (BN / 4);
-        uint c4 = (idx % (BN / 4)) * 4;
-        float sa = SA_tg[r];
-        for (uint j = 0; j < 4 && int(c4 + j) < n_rem; ++j) {
-            float v = float(C_tg[r * BN + c4 + j]) * (sa * SW[n0 + c4 + j]);
-            C[ulong(m0 + r) * N + n0 + c4 + j] = bfloat(v);
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int r = idx[1], col = n0 + idx[0];
+            if (r < m_rem && col < N) {
+                C[ulong(m0 + r) * N + col] = bfloat(float(cT[i]) * (SA_tg[r] * SW[col]));
+            }
         }
     }
+}
+
+// Fast vectorized pre-pass: BF16 [M, K] -> FP16 [M, K] once per matmul so Metal 4.1 hardware
+// multi-plane MXFP4/MXFP8 NAX reads `device half` directly with 0 B TG SRAM and 0 barriers!
+kernel void mxfp_cast_bf16_to_f16(
+    const device bfloat* src [[buffer(0)]],
+    device half* dst [[buffer(1)]],
+    constant uint& total_v4 [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= total_v4) return;
+    bfloat4 v = reinterpret_cast<const device bfloat4*>(src)[gid];
+    reinterpret_cast<device half4*>(dst)[gid] = half4(float4(v));
+}
+
+// Fast coalesced pre-pass: BF16 [M, K] -> INT8 [M, K] + per-row scale SA [M] once per matmul
+// (1 simdgroup = 32 threads per row) so Metal 4.1 W4A8 NAX runs with 0 B TG SRAM and 0 barriers!
+kernel void mxfp_quant_bf16_to_i8_row(
+    const device bfloat* src [[buffer(0)]],
+    device int8_t* dst [[buffer(1)]],
+    device float* scales [[buffer(2)]],
+    constant MxfpMatParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid;
+    if (row >= p.M) return;
+    uint K = p.K;
+    uint chunks4 = K >> 2;
+    const device bfloat4* s4 = reinterpret_cast<const device bfloat4*>(src + ulong(row) * K);
+    float lmax = 0.0f;
+    for (uint c = lane; c < chunks4; c += 32u) {
+        float4 v = fabs(float4(s4[c]));
+        lmax = max(lmax, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    float rmax = simd_max(lmax);
+    float sc = rmax > 0.0f ? (rmax / 127.0f) : 1.0f;
+    float inv_sc = 1.0f / sc;
+    if (lane == 0u) scales[row] = sc;
+    device char4* d4 = reinterpret_cast<device char4*>(dst + ulong(row) * K);
+    for (uint c = lane; c < chunks4; c += 32u) {
+        float4 v = float4(s4[c]) * inv_sc;
+        d4[c] = char4(clamp(rint(v), -127.0f, 127.0f));
+    }
+}
+
+// Zero-TG-SRAM, zero-barrier direct-device Metal 4.1 hardware multi-plane MXFP4/MXFP8 NAX!
+template <class WType, int WBits, int BM, int BN>
+inline void mxfp_nax_wa16_f16_direct_impl(
+    device half* A,
+    device uchar* W,
+    device uchar* WS,
+    device bfloat* C,
+    constant MxfpMatParams& p,
+    uint2 tgid
+) {
+    int m0 = int(tgid.y) * BM, n0 = int(tgid.x) * BN;
+    int m_rem = min(BM, int(p.M) - m0), n_rem = min(BN, int(p.N) - n0);
+    if (m_rem <= 0 || n_rem <= 0) return;
+
+    int K = int(p.K), N = int(p.N);
+    auto b_scales = tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>(
+        WS + ulong(n0) * (K >> 5));
+    using WPtr = typename tensor<device WType, dextents<int, 2>, tensor_inline,
+                                 tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>>::data_handle_type;
+    ulong w_row_bytes = (WBits == 4) ? (ulong(K) >> 1) : ulong(K);
+    auto tA_full = tensor<device half, dextents<int, 2>, tensor_inline>(
+        A + ulong(m0) * K, dextents<int, 2>(K, m_rem));
+    auto tB_full = tensor<device WType, dextents<int, 2>, tensor_inline,
+                          tensor_blockwise<tensor_plane_scales, device metal_fp8_ue8m0_format, 32, 1>>(
+        reinterpret_cast<WPtr>(W + ulong(n0) * w_row_bytes),
+        dextents<int, 2>(K, n_rem), b_scales);
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, dynamic_extent, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA_full), decltype(tB_full), float>();
+    op.run(tA_full, tB_full, cT);
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int r = m0 + idx[1], col = n0 + idx[0];
+            if (r < int(p.M) && col < N) {
+                C[ulong(r) * N + col] = bfloat(cT[i]);
+            }
+        }
+    }
+}
+
+kernel void mxfp4_nax_64x64_f16_direct(
+    device half* A [[buffer(0)]],
+    device uchar* W [[buffer(1)]],
+    device uchar* WS [[buffer(2)]],
+    device bfloat* C [[buffer(3)]],
+    constant MxfpMatParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    mxfp_nax_wa16_f16_direct_impl<metal_fp4_e2m1_format, 4, 64, 64>(A, W, WS, C, p, tgid);
+}
+
+kernel void mxfp8_nax_64x64_f16_direct(
+    device half* A [[buffer(0)]],
+    device uchar* W [[buffer(1)]],
+    device uchar* WS [[buffer(2)]],
+    device bfloat* C [[buffer(3)]],
+    constant MxfpMatParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    mxfp_nax_wa16_f16_direct_impl<metal_fp8_e4m3_format, 8, 64, 64>(A, W, WS, C, p, tgid);
+}
+
+// Zero-TG-SRAM, zero-barrier direct-device Metal 4.1 90-TOPS W4A8 NAX (`device int8_t x int4b`)!
+template <int BM, int BN>
+inline void int4_row_nax_w4a8_i8_direct_impl(
+    device int8_t* A,
+    const device float* SA,
+    device uchar* W,
+    const device float* SW,
+    device bfloat* C,
+    constant MxfpMatParams& p,
+    uint2 tgid
+) {
+    int m0 = int(tgid.y) * BM, n0 = int(tgid.x) * BN;
+    int m_rem = min(BM, int(p.M) - m0), n_rem = min(BN, int(p.N) - n0);
+    if (m_rem <= 0 || n_rem <= 0) return;
+
+    int K = int(p.K), N = int(p.N);
+    auto tA_full = tensor<device int8_t, dextents<int, 2>, tensor_inline>(
+        A + ulong(m0) * K, dextents<int, 2>(K, m_rem));
+    using BPtr = typename tensor<device int4b_format, dextents<int, 2>, tensor_inline>::data_handle_type;
+    auto tB_full = tensor<device int4b_format, dextents<int, 2>, tensor_inline>(
+        reinterpret_cast<BPtr>(W + ulong(n0) * (K >> 1)), dextents<int, 2>(K, n_rem));
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        BM, BN, dynamic_extent, false, true, true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc, execution_simdgroups<4>> op;
+    auto cT = op.template get_destination_cooperative_tensor<decltype(tA_full), decltype(tB_full), int32_t>();
+    op.run(tA_full, tB_full, cT);
+
+    #pragma clang loop unroll(full)
+    for (uint16_t i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto idx = cT.get_multidimensional_index(i);
+            int r = m0 + idx[1], col = n0 + idx[0];
+            if (r < int(p.M) && col < N) {
+                C[ulong(r) * N + col] = bfloat(float(cT[i]) * (SA[r] * SW[col]));
+            }
+        }
+    }
+}
+
+kernel void int4_row_nax_w4a8_16x64_i8_direct(
+    device int8_t* A [[buffer(0)]],
+    const device float* SA [[buffer(1)]],
+    device uchar* W [[buffer(2)]],
+    const device float* SW [[buffer(3)]],
+    device bfloat* C [[buffer(4)]],
+    constant MxfpMatParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    int4_row_nax_w4a8_i8_direct_impl<16, 64>(A, SA, W, SW, C, p, tgid);
+}
+
+kernel void int4_row_nax_w4a8_64x64_i8_direct(
+    device int8_t* A [[buffer(0)]],
+    const device float* SA [[buffer(1)]],
+    device uchar* W [[buffer(2)]],
+    const device float* SW [[buffer(3)]],
+    device bfloat* C [[buffer(4)]],
+    constant MxfpMatParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) {
+    int4_row_nax_w4a8_i8_direct_impl<64, 64>(A, SA, W, SW, C, p, tgid);
 }
 
 // Hardware Fused SwiGLU directly over dual MXFP4 gate & up planes (zero intermediate scratch!).
