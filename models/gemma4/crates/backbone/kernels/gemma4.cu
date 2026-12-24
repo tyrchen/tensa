@@ -2405,10 +2405,11 @@ TENSA_KERNEL causal_ring_sdpa_split_bf16(
     float* __restrict__ partials,
     CausalRingSdpaSplitParams p
 ) {
+    constexpr float LOG2E = 1.4426950408889634f;
     uint lane = threadIdx.x;
     uint split = threadgroup_position_in_grid().x;
-    uint h = threadgroup_position_in_grid().y;
-    if (split >= p.num_splits || h >= p.n_heads) return;
+    uint kvh = threadgroup_position_in_grid().y;
+    if (split >= p.num_splits || kvh >= p.kv_heads) return;
 
     uint k_end = p.q_pos + 1u;
     uint k_start = (p.sliding_window > 0u && k_end > p.sliding_window)
@@ -2419,71 +2420,139 @@ TENSA_KERNEL causal_ring_sdpa_split_bf16(
     uint s_begin = k_start + split * per_split;
     uint s_end = min(s_begin + per_split, k_end);
 
+    uint gqa_ratio = p.n_heads / p.kv_heads;
     ulong stride = static_cast<ulong>(p.head_dim + 4u);
-    float* p_out = partials + (static_cast<ulong>(h) * static_cast<ulong>(p.num_splits) + static_cast<ulong>(split)) * stride;
+    uint d4 = p.head_dim >> 2;
+    uint v4_per_lane = d4 >> 5;
+    float scale_log2 = p.scale * LOG2E;
 
-    if (s_begin >= s_end) {
+    for (uint gh = threadIdx.y; gh < gqa_ratio; gh += blockDim.y) {
+        uint h = kvh * gqa_ratio + gh;
+        float* p_out = partials + (static_cast<ulong>(h) * static_cast<ulong>(p.num_splits) + static_cast<ulong>(split)) * stride;
+
+        if (s_begin >= s_end) {
+            if (lane == 0u) {
+                p_out[0] = -1e30f;
+                p_out[1] = 0.0f;
+                p_out[2] = 0.0f;
+                p_out[3] = 0.0f;
+            }
+            continue;
+        }
+
+        const bf16_t* q_ptr = q + static_cast<ulong>(h) * static_cast<ulong>(p.head_dim);
+        uint phys = (p.ring_capacity > 0u) ? (s_begin % p.ring_capacity) : s_begin;
+        float m_max = -1e30f;
+        float l_sum = 0.0f;
+        float4* acc_out = reinterpret_cast<float4*>(p_out + 4u);
+
+        if (v4_per_lane == 2u) {
+            float4 q0 = bf16x4_to_f32x4(q_ptr + lane * 4u);
+            float4 q1 = bf16x4_to_f32x4(q_ptr + (lane + 32u) * 4u);
+            float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint ki = s_begin; ki < s_end; ++ki) {
+                ulong kv_off = (static_cast<ulong>(phys) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * 256ull;
+                const bf16_t* k_ptr = k_cache + kv_off;
+                const bf16_t* v_ptr = v_cache + kv_off;
+                float dot_val = tensa_dot4(q0, bf16x4_to_f32x4(k_ptr + lane * 4u))
+                              + tensa_dot4(q1, bf16x4_to_f32x4(k_ptr + (lane + 32u) * 4u));
+                float score = simd_sum(dot_val) * scale_log2;
+
+                float m_new = (ki == s_begin) ? score : fmaxf(m_max, score);
+                float alpha = (ki == s_begin) ? 0.0f : exp2f(m_max - m_new);
+                float w = exp2f(score - m_new);
+                l_sum = fmaf(l_sum, alpha, w);
+                m_max = m_new;
+
+                float4 v0 = bf16x4_to_f32x4(v_ptr + lane * 4u);
+                float4 v1 = bf16x4_to_f32x4(v_ptr + (lane + 32u) * 4u);
+                a0.x = fmaf(a0.x, alpha, w * v0.x); a0.y = fmaf(a0.y, alpha, w * v0.y);
+                a0.z = fmaf(a0.z, alpha, w * v0.z); a0.w = fmaf(a0.w, alpha, w * v0.w);
+                a1.x = fmaf(a1.x, alpha, w * v1.x); a1.y = fmaf(a1.y, alpha, w * v1.y);
+                a1.z = fmaf(a1.z, alpha, w * v1.z); a1.w = fmaf(a1.w, alpha, w * v1.w);
+
+                phys += 1u;
+                if (p.ring_capacity > 0u && phys == p.ring_capacity) phys = 0u;
+            }
+            acc_out[lane] = a0;
+            acc_out[lane + 32u] = a1;
+        } else if (v4_per_lane == 4u) {
+            float4 q0 = bf16x4_to_f32x4(q_ptr + lane * 4u);
+            float4 q1 = bf16x4_to_f32x4(q_ptr + (lane + 32u) * 4u);
+            float4 q2 = bf16x4_to_f32x4(q_ptr + (lane + 64u) * 4u);
+            float4 q3 = bf16x4_to_f32x4(q_ptr + (lane + 96u) * 4u);
+            float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a1 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a2 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            float4 a3 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint ki = s_begin; ki < s_end; ++ki) {
+                ulong kv_off = (static_cast<ulong>(phys) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * 512ull;
+                const bf16_t* k_ptr = k_cache + kv_off;
+                const bf16_t* v_ptr = v_cache + kv_off;
+                float dot_val = (tensa_dot4(q0, bf16x4_to_f32x4(k_ptr + lane * 4u))
+                               + tensa_dot4(q1, bf16x4_to_f32x4(k_ptr + (lane + 32u) * 4u)))
+                              + (tensa_dot4(q2, bf16x4_to_f32x4(k_ptr + (lane + 64u) * 4u))
+                               + tensa_dot4(q3, bf16x4_to_f32x4(k_ptr + (lane + 96u) * 4u)));
+                float score = simd_sum(dot_val) * scale_log2;
+
+                float m_new = (ki == s_begin) ? score : fmaxf(m_max, score);
+                float alpha = (ki == s_begin) ? 0.0f : exp2f(m_max - m_new);
+                float w = exp2f(score - m_new);
+                l_sum = fmaf(l_sum, alpha, w);
+                m_max = m_new;
+
+                float4 v0 = bf16x4_to_f32x4(v_ptr + lane * 4u);
+                float4 v1 = bf16x4_to_f32x4(v_ptr + (lane + 32u) * 4u);
+                float4 v2 = bf16x4_to_f32x4(v_ptr + (lane + 64u) * 4u);
+                float4 v3 = bf16x4_to_f32x4(v_ptr + (lane + 96u) * 4u);
+                a0.x = fmaf(a0.x, alpha, w * v0.x); a0.y = fmaf(a0.y, alpha, w * v0.y);
+                a0.z = fmaf(a0.z, alpha, w * v0.z); a0.w = fmaf(a0.w, alpha, w * v0.w);
+                a1.x = fmaf(a1.x, alpha, w * v1.x); a1.y = fmaf(a1.y, alpha, w * v1.y);
+                a1.z = fmaf(a1.z, alpha, w * v1.z); a1.w = fmaf(a1.w, alpha, w * v1.w);
+                a2.x = fmaf(a2.x, alpha, w * v2.x); a2.y = fmaf(a2.y, alpha, w * v2.y);
+                a2.z = fmaf(a2.z, alpha, w * v2.z); a2.w = fmaf(a2.w, alpha, w * v2.w);
+                a3.x = fmaf(a3.x, alpha, w * v3.x); a3.y = fmaf(a3.y, alpha, w * v3.y);
+                a3.z = fmaf(a3.z, alpha, w * v3.z); a3.w = fmaf(a3.w, alpha, w * v3.w);
+
+                phys += 1u;
+                if (p.ring_capacity > 0u && phys == p.ring_capacity) phys = 0u;
+            }
+            acc_out[lane] = a0;
+            acc_out[lane + 32u] = a1;
+            acc_out[lane + 64u] = a2;
+            acc_out[lane + 96u] = a3;
+        } else {
+            float4 q0 = bf16x4_to_f32x4(q_ptr + lane * 4u);
+            float4 a0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (uint ki = s_begin; ki < s_end; ++ki) {
+                ulong kv_off = (static_cast<ulong>(phys) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * static_cast<ulong>(p.head_dim);
+                const bf16_t* k_ptr = k_cache + kv_off;
+                const bf16_t* v_ptr = v_cache + kv_off;
+                float score = simd_sum(tensa_dot4(q0, bf16x4_to_f32x4(k_ptr + lane * 4u))) * scale_log2;
+
+                float m_new = (ki == s_begin) ? score : fmaxf(m_max, score);
+                float alpha = (ki == s_begin) ? 0.0f : exp2f(m_max - m_new);
+                float w = exp2f(score - m_new);
+                l_sum = fmaf(l_sum, alpha, w);
+                m_max = m_new;
+
+                float4 v0 = bf16x4_to_f32x4(v_ptr + lane * 4u);
+                a0.x = fmaf(a0.x, alpha, w * v0.x); a0.y = fmaf(a0.y, alpha, w * v0.y);
+                a0.z = fmaf(a0.z, alpha, w * v0.z); a0.w = fmaf(a0.w, alpha, w * v0.w);
+
+                phys += 1u;
+                if (p.ring_capacity > 0u && phys == p.ring_capacity) phys = 0u;
+            }
+            acc_out[lane] = a0;
+        }
+
         if (lane == 0u) {
-            p_out[0] = -1e30f;
-            p_out[1] = 0.0f;
+            p_out[0] = m_max;
+            p_out[1] = l_sum;
             p_out[2] = 0.0f;
             p_out[3] = 0.0f;
         }
-        return;
-    }
-
-    uint gqa_ratio = p.n_heads / p.kv_heads;
-    uint kvh = h / gqa_ratio;
-    uint d4 = p.head_dim >> 2;
-    uint v4_per_lane = d4 >> 5;
-
-    const bf16_t* q_ptr = q + static_cast<ulong>(h) * static_cast<ulong>(p.head_dim);
-    float4 q_reg[4];
-    float4 acc[4];
-    for (uint j = 0u; j < v4_per_lane; ++j) {
-        q_reg[j] = bf16x4_to_f32x4(q_ptr + (lane + j * 32u) * 4u);
-        acc[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
-
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-    for (uint ki = s_begin; ki < s_end; ++ki) {
-        uint phys = (p.ring_capacity > 0u) ? (ki % p.ring_capacity) : ki;
-        ulong kv_off = (static_cast<ulong>(phys) * static_cast<ulong>(p.kv_heads) + static_cast<ulong>(kvh)) * static_cast<ulong>(p.head_dim);
-        const bf16_t* k_ptr = k_cache + kv_off;
-        const bf16_t* v_ptr = v_cache + kv_off;
-
-        float dot_val = 0.0f;
-        for (uint j = 0u; j < v4_per_lane; ++j) {
-            float4 kv = bf16x4_to_f32x4(k_ptr + (lane + j * 32u) * 4u);
-            dot_val += tensa_dot4(q_reg[j], kv);
-        }
-        float score = simd_sum(dot_val) * p.scale;
-
-        float m_new = (ki == s_begin) ? score : fmaxf(m_max, score);
-        float alpha = (ki == s_begin) ? 0.0f : expf(m_max - m_new);
-        float w = expf(score - m_new);
-        l_sum = fmaf(l_sum, alpha, w);
-        m_max = m_new;
-
-        for (uint j = 0u; j < v4_per_lane; ++j) {
-            float4 vv = bf16x4_to_f32x4(v_ptr + (lane + j * 32u) * 4u);
-            acc[j].x = fmaf(acc[j].x, alpha, w * vv.x);
-            acc[j].y = fmaf(acc[j].y, alpha, w * vv.y);
-            acc[j].z = fmaf(acc[j].z, alpha, w * vv.z);
-            acc[j].w = fmaf(acc[j].w, alpha, w * vv.w);
-        }
-    }
-
-    if (lane == 0u) {
-        p_out[0] = m_max;
-        p_out[1] = l_sum;
-        p_out[2] = 0.0f;
-        p_out[3] = 0.0f;
-    }
-    float4* acc_out = reinterpret_cast<float4*>(p_out + 4u);
-    for (uint j = 0u; j < v4_per_lane; ++j) {
-        acc_out[lane + j * 32u] = acc[j];
     }
 }
 
@@ -2515,8 +2584,8 @@ TENSA_KERNEL causal_ring_sdpa_split_reduce_bf16(
         if (ls <= 0.0f) continue;
         float ms = p_in[0];
         float m_new = (l_sum == 0.0f) ? ms : fmaxf(m_max, ms);
-        float a_prev = (l_sum == 0.0f) ? 0.0f : expf(m_max - m_new);
-        float a_cur = expf(ms - m_new);
+        float a_prev = (l_sum == 0.0f) ? 0.0f : exp2f(m_max - m_new);
+        float a_cur = exp2f(ms - m_new);
         l_sum = fmaf(l_sum, a_prev, ls * a_cur);
         m_max = m_new;
         const float4* src_v = reinterpret_cast<const float4*>(p_in + 4u);

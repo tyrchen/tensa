@@ -2327,21 +2327,25 @@ kernel void causal_ring_sdpa_bf16(
     }
 }
 
-/// Pass 1 of 2-pass Split-KV FlashDecoding (`q_len == 1`) over ring/linear KV cache.
-/// Partial layout per `(head, split)`: `[m_max, l_sum, acc[0..head_dim]]` (`head_dim + 2` f32s).
-/// Threadgroup: (32, 1, 1), Grid: (num_splits, n_heads, 1).
+/// Pass 1 of 2-pass GQA-grouped Split-KV FlashDecoding (`q_len == 1`) over ring/linear KV cache.
+/// Partial layout per `(head, split)`: `[m_max_log2, l_sum, 0, 0, acc[0..head_dim]]` (`head_dim + 4` f32s).
+/// Threadgroup: `(32, min(gqa_ratio, 8), 1)`, Grid: `(num_splits, kv_heads, 1)` so all Q heads
+/// sharing `kvh` execute in lockstep on the same GPU core and read K/V from DRAM once.
 kernel void causal_ring_sdpa_split_bf16(
     const device bfloat* q [[buffer(0)]],
     const device bfloat* k_cache [[buffer(1)]],
     const device bfloat* v_cache [[buffer(2)]],
     device float* partials [[buffer(3)]],
     constant CausalRingSdpaSplitParams& p [[buffer(4)]],
-    uint lane [[thread_index_in_simdgroup]],
+    uint3 tid [[thread_position_in_threadgroup]],
+    uint3 tg_dim [[threads_per_threadgroup]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) {
+    constexpr float LOG2E = 1.4426950408889634f;
+    uint lane = tid.x;
     uint split = tgid.x;
-    uint h = tgid.y;
-    if (split >= p.num_splits || h >= p.n_heads) return;
+    uint kvh = tgid.y;
+    if (split >= p.num_splits || kvh >= p.kv_heads) return;
 
     uint k_end = p.q_pos + 1u;
     uint k_start = (p.sliding_window > 0u && k_end > p.sliding_window)
@@ -2352,77 +2356,132 @@ kernel void causal_ring_sdpa_split_bf16(
     uint s_begin = k_start + split * per_split;
     uint s_end = min(s_begin + per_split, k_end);
 
+    uint gqa_ratio = p.n_heads / p.kv_heads;
     size_t stride = size_t(p.head_dim + 4u);
-    device float* p_out = partials + (size_t(h) * size_t(p.num_splits) + size_t(split)) * stride;
+    uint d4 = p.head_dim >> 2;
+    uint v4_per_lane = d4 >> 5;
+    float scale_log2 = p.scale * LOG2E;
 
-    if (s_begin >= s_end) {
+    for (uint gh = tid.y; gh < gqa_ratio; gh += tg_dim.y) {
+        uint h = kvh * gqa_ratio + gh;
+        device float* p_out = partials + (size_t(h) * size_t(p.num_splits) + size_t(split)) * stride;
+
+        if (s_begin >= s_end) {
+            if (lane == 0u) {
+                p_out[0] = -1e30f;
+                p_out[1] = 0.0f;
+                p_out[2] = 0.0f;
+                p_out[3] = 0.0f;
+            }
+            continue;
+        }
+
+        const device bfloat4* q_ptr = reinterpret_cast<const device bfloat4*>(
+            q + size_t(h) * size_t(p.head_dim)
+        );
+        uint phys = (p.ring_capacity > 0u) ? (s_begin % p.ring_capacity) : s_begin;
+        float m_max = -1e30f;
+        float l_sum = 0.0f;
+        device float4* acc_out = reinterpret_cast<device float4*>(p_out + 4u);
+
+        if (v4_per_lane == 2u) {
+            // Unrolled register-resident path for head_dim == 256 (all Gemma 4 sliding layers): zero spills!
+            float4 q0 = float4(q_ptr[lane]);
+            float4 q1 = float4(q_ptr[lane + 32u]);
+            float4 a0 = float4(0.0f);
+            float4 a1 = float4(0.0f);
+            for (uint ki = s_begin; ki < s_end; ++ki) {
+                size_t kv_off = (size_t(phys) * size_t(p.kv_heads) + size_t(kvh)) * 256ul;
+                const device bfloat4* k_ptr = reinterpret_cast<const device bfloat4*>(k_cache + kv_off);
+                const device bfloat4* v_ptr = reinterpret_cast<const device bfloat4*>(v_cache + kv_off);
+                float4 k0 = float4(k_ptr[lane]);
+                float4 k1 = float4(k_ptr[lane + 32u]);
+                float dot_val = dot(q0, k0) + dot(q1, k1);
+                float score = simd_sum(dot_val) * scale_log2;
+
+                float m_new = (ki == s_begin) ? score : max(m_max, score);
+                float alpha = (ki == s_begin) ? 0.0f : fast::exp2(m_max - m_new);
+                float w = fast::exp2(score - m_new);
+                l_sum = fma(l_sum, alpha, w);
+                m_max = m_new;
+
+                a0 = fma(a0, alpha, w * float4(v_ptr[lane]));
+                a1 = fma(a1, alpha, w * float4(v_ptr[lane + 32u]));
+
+                phys += 1u;
+                if (p.ring_capacity > 0u && phys == p.ring_capacity) phys = 0u;
+            }
+            acc_out[lane] = a0;
+            acc_out[lane + 32u] = a1;
+        } else if (v4_per_lane == 4u) {
+            // Unrolled register-resident path for head_dim == 512 (all Gemma 4 full layers): zero spills!
+            float4 q0 = float4(q_ptr[lane]);
+            float4 q1 = float4(q_ptr[lane + 32u]);
+            float4 q2 = float4(q_ptr[lane + 64u]);
+            float4 q3 = float4(q_ptr[lane + 96u]);
+            float4 a0 = float4(0.0f);
+            float4 a1 = float4(0.0f);
+            float4 a2 = float4(0.0f);
+            float4 a3 = float4(0.0f);
+            for (uint ki = s_begin; ki < s_end; ++ki) {
+                size_t kv_off = (size_t(phys) * size_t(p.kv_heads) + size_t(kvh)) * 512ul;
+                const device bfloat4* k_ptr = reinterpret_cast<const device bfloat4*>(k_cache + kv_off);
+                const device bfloat4* v_ptr = reinterpret_cast<const device bfloat4*>(v_cache + kv_off);
+                float dot_val = (dot(q0, float4(k_ptr[lane])) + dot(q1, float4(k_ptr[lane + 32u])))
+                              + (dot(q2, float4(k_ptr[lane + 64u])) + dot(q3, float4(k_ptr[lane + 96u])));
+                float score = simd_sum(dot_val) * scale_log2;
+
+                float m_new = (ki == s_begin) ? score : max(m_max, score);
+                float alpha = (ki == s_begin) ? 0.0f : fast::exp2(m_max - m_new);
+                float w = fast::exp2(score - m_new);
+                l_sum = fma(l_sum, alpha, w);
+                m_max = m_new;
+
+                a0 = fma(a0, alpha, w * float4(v_ptr[lane]));
+                a1 = fma(a1, alpha, w * float4(v_ptr[lane + 32u]));
+                a2 = fma(a2, alpha, w * float4(v_ptr[lane + 64u]));
+                a3 = fma(a3, alpha, w * float4(v_ptr[lane + 96u]));
+
+                phys += 1u;
+                if (p.ring_capacity > 0u && phys == p.ring_capacity) phys = 0u;
+            }
+            acc_out[lane] = a0;
+            acc_out[lane + 32u] = a1;
+            acc_out[lane + 64u] = a2;
+            acc_out[lane + 96u] = a3;
+        } else {
+            float4 q0 = float4(q_ptr[lane]);
+            float4 a0 = float4(0.0f);
+            for (uint ki = s_begin; ki < s_end; ++ki) {
+                size_t kv_off = (size_t(phys) * size_t(p.kv_heads) + size_t(kvh)) * size_t(p.head_dim);
+                const device bfloat4* k_ptr = reinterpret_cast<const device bfloat4*>(k_cache + kv_off);
+                const device bfloat4* v_ptr = reinterpret_cast<const device bfloat4*>(v_cache + kv_off);
+                float score = simd_sum(dot(q0, float4(k_ptr[lane]))) * scale_log2;
+
+                float m_new = (ki == s_begin) ? score : max(m_max, score);
+                float alpha = (ki == s_begin) ? 0.0f : fast::exp2(m_max - m_new);
+                float w = fast::exp2(score - m_new);
+                l_sum = fma(l_sum, alpha, w);
+                m_max = m_new;
+
+                a0 = fma(a0, alpha, w * float4(v_ptr[lane]));
+
+                phys += 1u;
+                if (p.ring_capacity > 0u && phys == p.ring_capacity) phys = 0u;
+            }
+            acc_out[lane] = a0;
+        }
+
         if (lane == 0u) {
-            p_out[0] = -1e30f;
-            p_out[1] = 0.0f;
+            p_out[0] = m_max;
+            p_out[1] = l_sum;
             p_out[2] = 0.0f;
             p_out[3] = 0.0f;
         }
-        return;
-    }
-
-    uint gqa_ratio = p.n_heads / p.kv_heads;
-    uint kvh = h / gqa_ratio;
-    uint d4 = p.head_dim >> 2;
-    uint v4_per_lane = d4 >> 5;
-
-    const device bfloat4* q_ptr = reinterpret_cast<const device bfloat4*>(
-        q + size_t(h) * size_t(p.head_dim)
-    );
-    float4 q_reg[4];
-    float4 acc[4];
-    for (uint j = 0u; j < v4_per_lane; ++j) {
-        q_reg[j] = float4(q_ptr[lane + j * 32u]);
-        acc[j] = float4(0.0f);
-    }
-
-    float m_max = -1e30f;
-    float l_sum = 0.0f;
-    for (uint ki = s_begin; ki < s_end; ++ki) {
-        uint phys = (p.ring_capacity > 0u) ? (ki % p.ring_capacity) : ki;
-        size_t kv_off = (size_t(phys) * size_t(p.kv_heads) + size_t(kvh)) * size_t(p.head_dim);
-        const device bfloat4* k_ptr = reinterpret_cast<const device bfloat4*>(k_cache + kv_off);
-        const device bfloat4* v_ptr = reinterpret_cast<const device bfloat4*>(v_cache + kv_off);
-
-        float dot_val = 0.0f;
-        for (uint j = 0u; j < v4_per_lane; ++j) {
-            float4 kv = float4(k_ptr[lane + j * 32u]);
-            dot_val = fma(q_reg[j].x, kv.x, dot_val);
-            dot_val = fma(q_reg[j].y, kv.y, dot_val);
-            dot_val = fma(q_reg[j].z, kv.z, dot_val);
-            dot_val = fma(q_reg[j].w, kv.w, dot_val);
-        }
-        float score = simd_sum(dot_val) * p.scale;
-
-        float m_new = (ki == s_begin) ? score : max(m_max, score);
-        float alpha = (ki == s_begin) ? 0.0f : exp(m_max - m_new);
-        float w = exp(score - m_new);
-        l_sum = fma(l_sum, alpha, w);
-        m_max = m_new;
-
-        for (uint j = 0u; j < v4_per_lane; ++j) {
-            float4 vv = float4(v_ptr[lane + j * 32u]);
-            acc[j] = fma(acc[j], alpha, w * vv);
-        }
-    }
-
-    if (lane == 0u) {
-        p_out[0] = m_max;
-        p_out[1] = l_sum;
-        p_out[2] = 0.0f;
-        p_out[3] = 0.0f;
-    }
-    device float4* acc_out = reinterpret_cast<device float4*>(p_out + 4u);
-    for (uint j = 0u; j < v4_per_lane; ++j) {
-        acc_out[lane + j * 32u] = acc[j];
     }
 }
 
-/// Pass 2 of 2-pass Split-KV FlashDecoding: merges `num_splits` partials per head.
+/// Pass 2 of 2-pass Split-KV FlashDecoding: merges `num_splits` partials per head (`m_max` in log2).
 /// Threadgroup: (32, 1, 1), Grid: (1, n_heads, 1).
 kernel void causal_ring_sdpa_split_reduce_bf16(
     const device float* partials [[buffer(0)]],
@@ -2441,33 +2500,69 @@ kernel void causal_ring_sdpa_split_reduce_bf16(
 
     float m_max = -1e30f;
     float l_sum = 0.0f;
-    float4 acc[4];
-    for (uint j = 0u; j < v4_per_lane; ++j) {
-        acc[j] = float4(0.0f);
-    }
-
-    for (uint sp = 0u; sp < p.num_splits; ++sp) {
-        const device float* p_in = h_base + size_t(sp) * stride;
-        float ls = p_in[1];
-        if (ls <= 0.0f) continue;
-        float ms = p_in[0];
-        float m_new = (l_sum == 0.0f) ? ms : max(m_max, ms);
-        float a_prev = (l_sum == 0.0f) ? 0.0f : exp(m_max - m_new);
-        float a_cur = exp(ms - m_new);
-        l_sum = fma(l_sum, a_prev, ls * a_cur);
-        m_max = m_new;
-        const device float4* src_v = reinterpret_cast<const device float4*>(p_in + 4u);
-        for (uint j = 0u; j < v4_per_lane; ++j) {
-            acc[j] = fma(acc[j], a_prev, src_v[lane + j * 32u] * a_cur);
-        }
-    }
-
-    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
     device bfloat4* o_ptr = reinterpret_cast<device bfloat4*>(
         out + size_t(h) * size_t(p.head_dim)
     );
-    for (uint j = 0u; j < v4_per_lane; ++j) {
-        o_ptr[lane + j * 32u] = bfloat4(acc[j] * inv_l);
+
+    if (v4_per_lane == 2u) {
+        float4 a0 = float4(0.0f), a1 = float4(0.0f);
+        for (uint sp = 0u; sp < p.num_splits; ++sp) {
+            const device float* p_in = h_base + size_t(sp) * stride;
+            float ls = p_in[1];
+            if (ls <= 0.0f) continue;
+            float ms = p_in[0];
+            float m_new = (l_sum == 0.0f) ? ms : max(m_max, ms);
+            float a_prev = (l_sum == 0.0f) ? 0.0f : fast::exp2(m_max - m_new);
+            float a_cur = fast::exp2(ms - m_new);
+            l_sum = fma(l_sum, a_prev, ls * a_cur);
+            m_max = m_new;
+            const device float4* src_v = reinterpret_cast<const device float4*>(p_in + 4u);
+            a0 = fma(a0, a_prev, src_v[lane] * a_cur);
+            a1 = fma(a1, a_prev, src_v[lane + 32u] * a_cur);
+        }
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        o_ptr[lane] = bfloat4(a0 * inv_l);
+        o_ptr[lane + 32u] = bfloat4(a1 * inv_l);
+    } else if (v4_per_lane == 4u) {
+        float4 a0 = float4(0.0f), a1 = float4(0.0f), a2 = float4(0.0f), a3 = float4(0.0f);
+        for (uint sp = 0u; sp < p.num_splits; ++sp) {
+            const device float* p_in = h_base + size_t(sp) * stride;
+            float ls = p_in[1];
+            if (ls <= 0.0f) continue;
+            float ms = p_in[0];
+            float m_new = (l_sum == 0.0f) ? ms : max(m_max, ms);
+            float a_prev = (l_sum == 0.0f) ? 0.0f : fast::exp2(m_max - m_new);
+            float a_cur = fast::exp2(ms - m_new);
+            l_sum = fma(l_sum, a_prev, ls * a_cur);
+            m_max = m_new;
+            const device float4* src_v = reinterpret_cast<const device float4*>(p_in + 4u);
+            a0 = fma(a0, a_prev, src_v[lane] * a_cur);
+            a1 = fma(a1, a_prev, src_v[lane + 32u] * a_cur);
+            a2 = fma(a2, a_prev, src_v[lane + 64u] * a_cur);
+            a3 = fma(a3, a_prev, src_v[lane + 96u] * a_cur);
+        }
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        o_ptr[lane] = bfloat4(a0 * inv_l);
+        o_ptr[lane + 32u] = bfloat4(a1 * inv_l);
+        o_ptr[lane + 64u] = bfloat4(a2 * inv_l);
+        o_ptr[lane + 96u] = bfloat4(a3 * inv_l);
+    } else {
+        float4 a0 = float4(0.0f);
+        for (uint sp = 0u; sp < p.num_splits; ++sp) {
+            const device float* p_in = h_base + size_t(sp) * stride;
+            float ls = p_in[1];
+            if (ls <= 0.0f) continue;
+            float ms = p_in[0];
+            float m_new = (l_sum == 0.0f) ? ms : max(m_max, ms);
+            float a_prev = (l_sum == 0.0f) ? 0.0f : fast::exp2(m_max - m_new);
+            float a_cur = fast::exp2(ms - m_new);
+            l_sum = fma(l_sum, a_prev, ls * a_cur);
+            m_max = m_new;
+            const device float4* src_v = reinterpret_cast<const device float4*>(p_in + 4u);
+            a0 = fma(a0, a_prev, src_v[lane] * a_cur);
+        }
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        o_ptr[lane] = bfloat4(a0 * inv_l);
     }
 }
 

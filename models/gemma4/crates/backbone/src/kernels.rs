@@ -1613,10 +1613,11 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             k_end
         };
         if params.q_len == 1
-            && kv_span >= 128
+            && kv_span >= 64
             && let Some(part_buf) = partials
         {
-            let num_splits = (kv_span / 64).clamp(2, MAX_SDPA_SPLITS);
+            let num_splits = (kv_span / 32).clamp(2, MAX_SDPA_SPLITS);
+            let gqa_ratio = (params.n_heads / params.kv_heads.max(1)).clamp(1, 8) as usize;
             let sp = CausalRingSdpaSplitParams {
                 n_heads: params.n_heads,
                 kv_heads: params.kv_heads,
@@ -1634,8 +1635,8 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             batch.set_buffer(3, B::reborrow(part_buf))?;
             batch.set_bytes(4, &sp)?;
             batch.dispatch_threadgroups(
-                (num_splits as usize, params.n_heads as usize, 1),
-                (32, 1, 1),
+                (num_splits as usize, params.kv_heads as usize, 1),
+                (32, gqa_ratio, 1),
             )?;
             batch.barrier()?;
 
