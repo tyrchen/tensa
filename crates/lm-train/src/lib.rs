@@ -11,7 +11,10 @@
 //! - Generative `GRPO` / `RLOO` / `Dr. GRPO` and `DPO` post-training
 //! - In-memory adapter snapshots (`snapshot` / `restore_snapshot`), atomic full-state checkpoints
 //!   (`save_state` / `load_state`), and GPU OOM automatic `micro_batch` backoff
-#![forbid(unsafe_code)]
+//!
+//! All modules except the single isolated read-only `mmap` helper in [`tok_cache`] remain strictly
+//! `#![forbid(unsafe_code)]`.
+#![deny(unsafe_code)]
 
 pub mod checkpoint;
 pub mod config;
@@ -29,13 +32,15 @@ pub mod reward;
 pub mod rl;
 pub mod sampler;
 pub mod template;
+pub mod tok_cache;
 
 pub use checkpoint::{TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir};
 pub use config::{CausalLmConfig, CausalLmFamily};
 pub use data::{
     CausalExample, ChatMessage, DetectedDatasetKind, DpoExample, GrpoPromptExample,
-    detect_dataset_kind, load_dpo_jsonl, load_grpo_jsonl, load_sft_dataset, load_sft_jsonl,
-    load_sft_jsonl_with_template, pack_examples_by_token_budget, tokenize_chat_messages,
+    count_parquet_rows, detect_dataset_kind, load_dpo_jsonl, load_grpo_jsonl, load_sft_dataset,
+    load_sft_jsonl, load_sft_jsonl_with_template, pack_examples_by_token_budget,
+    tokenize_chat_messages,
 };
 pub use error::{LmTrainError, Result};
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
@@ -68,3 +73,8 @@ pub use sampler::{
     CausalSampler, GeneratedRollout, SampledToken, SamplingParams, sample_from_logits_f64,
 };
 pub use template::ChatTemplate;
+pub use tok_cache::{
+    TOK_CACHE_FORMAT_VERSION, TokenizedDataset, TokenizedDatasetMeta, compute_source_fingerprint,
+    compute_tokenizer_fingerprint, default_tok_cache_dir, is_tok_safetensors_path,
+    load_or_build_tokenized_dataset, pack_sft_dataset_from_model_dir,
+};

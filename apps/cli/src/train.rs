@@ -28,13 +28,19 @@ use tensa_lm_train::{
     CausalLoraTrainer, ChatMessage, DetectedDatasetKind, ExternalRewardVerifier,
     GenerativeGrpoConfig, GenerativeGrpoTrainer, LoraTarget as LmLoraTarget, ModelRouter,
     ModelRouterConfig, RewardVerifier, RouterSpec, SamplingParams, SftJobConfig, SplitMix64,
-    TrainJobEvent, TrainPlanMode, TrainPlanRequest, count_jsonl_examples, derive_auto_sft_config,
-    detect_dataset_kind, dpo_step_batch, estimate_training_plan, extract_truncated_hidden,
-    load_dpo_jsonl, load_grpo_jsonl, load_router_jsonl, load_sft_jsonl_with_template,
-    merge_peft_to_safetensors, pack_examples_by_token_budget, run_sft_job, run_with_oom_backoff,
+    TrainJobEvent, TrainPlanMode, TrainPlanRequest, compute_tokenizer_fingerprint,
+    count_jsonl_examples, default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind,
+    dpo_step_batch, estimate_training_plan, extract_truncated_hidden, load_dpo_jsonl,
+    load_grpo_jsonl, load_or_build_tokenized_dataset, load_router_jsonl,
+    load_sft_jsonl_with_template, merge_peft_to_safetensors, pack_examples_by_token_budget,
+    pack_sft_dataset_from_model_dir, run_sft_job, run_with_oom_backoff,
 };
 
-use crate::train_ops::{TrainRunGuard, TrainRunStore, probe_local_vram_budget_bytes};
+use crate::{
+    hf_hub_io::{PushHubOptions, push_to_hf_hub_blocking, require_hf_token, resolve_dataset_input},
+    hub::DEFAULT_HF_ENDPOINT,
+    train_ops::{TrainRunGuard, TrainRunStore, probe_local_vram_budget_bytes},
+};
 
 /// Top-level `tensa train` subcommand arguments.
 #[derive(Debug, Args)]
@@ -723,7 +729,8 @@ pub struct TrainAsrArgs {
 /// Arguments for `tensa train auto` (2-flag smart single-GPU training entrypoint).
 #[derive(Debug, Args)]
 pub struct TrainAutoArgs {
-    /// Dataset file (`.jsonl`, `.csv`, `.tsv`, `.md`, `.txt`) or directory of `.md`/`.txt` docs.
+    /// Local dataset (`.parquet`, `.tok.safetensors`, `.jsonl`, `.csv`, `.tsv`, `.md`, `.txt`, or
+    /// directory) or Hugging Face dataset URI (`hf:owner/repo[:subset][:split]`).
     #[arg(long)]
     pub data: PathBuf,
     /// Output directory for the trained artifact + `eval_report.json`.
@@ -746,6 +753,13 @@ pub struct TrainAutoArgs {
     /// Optional override for maximum sequence length.
     #[arg(long)]
     pub max_seq_len: Option<usize>,
+    /// Optional Hugging Face repository (`owner/name`) to upload the trained adapter to right
+    /// after training succeeds (uses `HF_TOKEN`).
+    #[arg(long)]
+    pub push_to_hub: Option<String>,
+    /// Create `--push-to-hub` repository as private if it does not yet exist.
+    #[arg(long)]
+    pub private: bool,
     /// Print auto-detected dataset type and hyperparameter plan without loading GPU weights.
     #[arg(long)]
     pub dry_run: bool,
@@ -757,7 +771,7 @@ pub struct TrainAutoArgs {
 /// Top-level `tensa data` subcommand arguments.
 #[derive(Debug, Args)]
 pub struct DataArgs {
-    /// Data workflow (`synth`).
+    /// Data workflow (`synth` or `pack`).
     #[command(subcommand)]
     pub mode: DataMode,
 }
@@ -769,6 +783,35 @@ pub enum DataMode {
     /// optional seed examples or docs folder) using either a local GPU model or an
     /// OpenAI-compatible API.
     Synth(DataSynthArgs),
+    /// Pre-tokenize any local or `hf:owner/repo[:split]` dataset into a zero-copy `mmap`-ready
+    /// `*.tok.safetensors` archive (zero GPU needed).
+    Pack(DataPackArgs),
+}
+
+/// Arguments for `tensa data pack`.
+#[derive(Debug, Args)]
+pub struct DataPackArgs {
+    /// Source dataset (`.parquet`, `.jsonl`, `.csv`, `.tsv`, `.md`/`.txt` dir, or
+    /// `hf:owner/repo[:subset][:split]`).
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Target Causal LM preset, local checkpoint directory, or HF `owner/repo` (provides
+    /// `tokenizer.json` and `chat_template`).
+    #[arg(long)]
+    pub model: String,
+    /// Output `.tok.safetensors` file path.
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Maximum sequence length in tokens.
+    #[arg(long, default_value_t = 512)]
+    pub max_seq_len: usize,
+    /// Optional Hugging Face dataset repo (`owner/name`) to upload the packed `.tok.safetensors`
+    /// file to (uses `HF_TOKEN`).
+    #[arg(long)]
+    pub push_to_hub: Option<String>,
+    /// Create `--push-to-hub` dataset repository as private if it does not yet exist.
+    #[arg(long)]
+    pub private: bool,
 }
 
 /// Arguments for `tensa data synth`.
@@ -806,6 +849,13 @@ pub struct DataSynthArgs {
     /// Environment variable holding the Bearer API key for `--api-base`.
     #[arg(long, default_value = "OPENAI_API_KEY")]
     pub api_key_env: String,
+    /// Optional Hugging Face dataset repo (`owner/name`) to upload the synthesized JSONL to (uses
+    /// `HF_TOKEN`).
+    #[arg(long)]
+    pub push_to_hub: Option<String>,
+    /// Create `--push-to-hub` dataset repository as private if it does not yet exist.
+    #[arg(long)]
+    pub private: bool,
     /// Deterministic PRNG seed for local generation.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -1969,6 +2019,11 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     }
     let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
     let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
+    let eval_path = match &args.eval_data {
+        Some(p) => Some(resolve_dataset_input(&p.to_string_lossy())?),
+        None => None,
+    };
 
     let plan_req = TrainPlanRequest {
         mode: TrainPlanMode::Sft,
@@ -1987,7 +2042,7 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         router_layers: 0,
         local_vram_budget_bytes: 0,
     };
-    if maybe_print_plan(&model_dir, &args.data, &plan_req, args.plan, args.plan_json)? {
+    if maybe_print_plan(&model_dir, &data_path, &plan_req, args.plan, args.plan_json)? {
         return Ok(());
     }
 
@@ -2034,20 +2089,37 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         t_load.elapsed().as_secs_f64(),
     )?;
 
-    let mut train_ex = load_sft_jsonl_with_template(
-        &args.data,
+    let tok_hash = compute_tokenizer_fingerprint(&model_dir);
+    let (tok_ds, cache_path, cache_hit) = load_or_build_tokenized_dataset(
+        &data_path,
+        &default_tok_cache_dir(),
         model.tokenizer(),
+        &tok_hash,
         model.chat_template(),
+        &tok_hash,
         eos,
         args.max_seq_len,
     )?;
+    let meta = tok_ds.meta();
+    writeln!(
+        out,
+        "  tok_cache ({}) : {} examples | {} tok (p50={} p95={} max={}) | {}",
+        if cache_hit { "mmap hit" } else { "built+mmap" },
+        meta.num_examples,
+        meta.total_tokens,
+        meta.p50_len,
+        meta.p95_len,
+        meta.max_len,
+        cache_path.display(),
+    )?;
+    let mut train_ex = tok_ds.all_examples();
     if let Some(cap) = args.max_examples
         && cap > 0
         && cap < train_ex.len()
     {
         train_ex.truncate(cap);
     }
-    let eval_ex = match &args.eval_data {
+    let eval_ex = match &eval_path {
         Some(p) => Some(load_sft_jsonl_with_template(
             p,
             model.tokenizer(),
@@ -2266,6 +2338,7 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
     }
     let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
     let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
     let plan_req = TrainPlanRequest {
         mode: TrainPlanMode::Dpo,
         quant: quant_mode,
@@ -2283,7 +2356,7 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
         router_layers: 0,
         local_vram_budget_bytes: 0,
     };
-    if maybe_print_plan(&model_dir, &args.data, &plan_req, args.plan, args.plan_json)? {
+    if maybe_print_plan(&model_dir, &data_path, &plan_req, args.plan, args.plan_json)? {
         return Ok(());
     }
     let run_guard = TrainRunStore::open_default().map_or_else(
@@ -2311,7 +2384,7 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
         quant_mode,
     )?);
     let eos = model.config().eos_token_ids.first().copied();
-    let mut pairs = load_dpo_jsonl(&args.data, model.tokenizer(), eos, args.max_seq_len)?;
+    let mut pairs = load_dpo_jsonl(&data_path, model.tokenizer(), eos, args.max_seq_len)?;
     if let Some(cap) = args.max_examples
         && cap > 0
         && cap < pairs.len()
@@ -2415,6 +2488,7 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     let quant_mode = parse_lm_quant(&args.quant, args.group_size_quant)?;
     let adv_mode = parse_lm_advantage(&args.algo)?;
     let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
     let plan_req = TrainPlanRequest {
         mode: TrainPlanMode::Grpo,
         quant: quant_mode,
@@ -2432,7 +2506,7 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         router_layers: 0,
         local_vram_budget_bytes: 0,
     };
-    if maybe_print_plan(&model_dir, &args.data, &plan_req, args.plan, args.plan_json)? {
+    if maybe_print_plan(&model_dir, &data_path, &plan_req, args.plan, args.plan_json)? {
         return Ok(());
     }
     let run_guard = TrainRunStore::open_default().map_or_else(
@@ -2459,7 +2533,7 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         &model_dir,
         quant_mode,
     )?);
-    let mut prompts = load_grpo_jsonl(&args.data, model.tokenizer(), args.max_prompt_len)?;
+    let mut prompts = load_grpo_jsonl(&data_path, model.tokenizer(), args.max_prompt_len)?;
     if let Some(cap) = args.max_examples
         && cap > 0
         && cap < prompts.len()
@@ -2815,6 +2889,7 @@ fn run_train_cartridge(args: TrainCartridgeArgs) -> Result<()> {
     }
     let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
     let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
 
     if args.plan || args.plan_json {
         let cfg_static = CausalLmConfig::from_file(&model_dir.join("config.json"))?;
@@ -2827,7 +2902,7 @@ fn run_train_cartridge(args: TrainCartridgeArgs) -> Result<()> {
                 targets: Vec::new(),
                 layer_range: None,
                 optim_8bit: false,
-                num_examples: count_jsonl_examples(&args.data).unwrap_or(1),
+                num_examples: count_jsonl_examples(&data_path).unwrap_or(1),
                 epochs: args.epochs,
                 batch_size: args.batch,
                 micro_batch: 1,
@@ -2874,7 +2949,7 @@ fn run_train_cartridge(args: TrainCartridgeArgs) -> Result<()> {
     )?);
     let eos = model.config().eos_token_ids.first().copied();
     let examples = load_sft_jsonl_with_template(
-        &args.data,
+        &data_path,
         model.tokenizer(),
         model.chat_template(),
         eos,
@@ -3384,15 +3459,52 @@ fn run_train_asr(_args: TrainAsrArgs) -> Result<()> {
     bail!("`tensa train asr` requires the `asr` Cargo feature")
 }
 
+#[allow(clippy::cast_precision_loss)]
+fn maybe_push_to_hub(
+    repo_opt: Option<&str>,
+    source_path: &Path,
+    is_dataset: bool,
+    private: bool,
+    commit_message: &str,
+) -> Result<()> {
+    let Some(repo_id) = repo_opt else {
+        return Ok(());
+    };
+    let token = require_hf_token("HF_TOKEN")?;
+    let endpoint = std::env::var("HF_ENDPOINT")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| DEFAULT_HF_ENDPOINT.to_owned());
+    let report = push_to_hf_hub_blocking(&PushHubOptions {
+        source_path: source_path.to_path_buf(),
+        repo_id: repo_id.to_owned(),
+        is_dataset,
+        private,
+        commit_message: commit_message.to_owned(),
+        endpoint,
+        token,
+    })?;
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "Pushed to Hugging Face Hub ({} regular + {} LFS, {:.2} MiB) -> {}",
+        report.regular_files,
+        report.lfs_files,
+        report.total_bytes as f64 / MIB_F64,
+        report.repo_url,
+    )?;
+    if let Some(url) = report.commit_url {
+        writeln!(out, "  commit: {url}")?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::disallowed_methods, clippy::too_many_lines)]
 fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
-    let kind = detect_dataset_kind(&args.data)?;
+    let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
+    let kind = detect_dataset_kind(&data_path)?;
     let vram_budget = probe_local_vram_budget_bytes();
-    let approx_rows = if args.data.is_file() {
-        count_jsonl_examples(&args.data).unwrap_or(32).max(1)
-    } else {
-        32
-    };
+    let approx_rows = count_jsonl_examples(&data_path).unwrap_or(32).max(1);
     let mut plan = derive_auto_sft_config(approx_rows, vram_budget, 0);
     if let Some(ep) = args.epochs {
         plan.epochs = ep.max(1);
@@ -3417,7 +3529,7 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         writeln!(
             out,
             "tensa train auto | detected={kind:?} | model={chosen_model} | data={}",
-            args.data.display()
+            data_path.display()
         )?;
         writeln!(out, "  plan: {}", plan.rationale)?;
     }
@@ -3426,11 +3538,15 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         return Ok(());
     }
 
+    let push_repo = args.push_to_hub.clone();
+    let push_private = args.private;
+    let out_dir_for_push = args.out.clone();
+
     match kind {
         DetectedDatasetKind::Asr => {
-            return run_train_asr(TrainAsrArgs {
-                model: chosen_model,
-                data: args.data,
+            run_train_asr(TrainAsrArgs {
+                model: chosen_model.clone(),
+                data: data_path,
                 out: args.out,
                 language: "en".to_owned(),
                 mode: "verbatim".to_owned(),
@@ -3442,12 +3558,19 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 lr: 3e-3,
                 weight_decay: 1e-2,
                 seed: args.seed,
-            });
+            })?;
+            return maybe_push_to_hub(
+                push_repo.as_deref(),
+                &out_dir_for_push,
+                false,
+                push_private,
+                &format!("Upload tensa ASR LoRA adapter ({chosen_model})"),
+            );
         }
         DetectedDatasetKind::Dpo => {
-            return run_train_dpo(TrainDpoArgs {
-                model: chosen_model,
-                data: args.data,
+            run_train_dpo(TrainDpoArgs {
+                model: chosen_model.clone(),
+                data: data_path,
                 out: args.out,
                 quant: "q4".to_owned(),
                 group_size: 64,
@@ -3467,12 +3590,19 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 resume: None,
                 plan: false,
                 plan_json: false,
-            });
+            })?;
+            return maybe_push_to_hub(
+                push_repo.as_deref(),
+                &out_dir_for_push,
+                false,
+                push_private,
+                &format!("Upload tensa DPO adapter ({chosen_model})"),
+            );
         }
         DetectedDatasetKind::Grpo => {
-            return run_train_grpo(TrainGrpoArgs {
-                model: chosen_model,
-                data: args.data,
+            run_train_grpo(TrainGrpoArgs {
+                model: chosen_model.clone(),
+                data: data_path,
                 out: args.out,
                 quant: "q4".to_owned(),
                 group_size: 4,
@@ -3502,12 +3632,19 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 resume: None,
                 plan: false,
                 plan_json: false,
-            });
+            })?;
+            return maybe_push_to_hub(
+                push_repo.as_deref(),
+                &out_dir_for_push,
+                false,
+                push_private,
+                &format!("Upload tensa GRPO adapter ({chosen_model})"),
+            );
         }
-        DetectedDatasetKind::TextCorpus if args.data.is_dir() => {
-            return run_train_cartridge(TrainCartridgeArgs {
-                model: chosen_model,
-                data: args.data,
+        DetectedDatasetKind::TextCorpus if is_markdown_docs_dir(&data_path) => {
+            run_train_cartridge(TrainCartridgeArgs {
+                model: chosen_model.clone(),
+                data: data_path,
                 out: args.out,
                 slots: 16,
                 quant: "q4".to_owned(),
@@ -3519,7 +3656,14 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 seed: args.seed,
                 plan: false,
                 plan_json: false,
-            });
+            })?;
+            return maybe_push_to_hub(
+                push_repo.as_deref(),
+                &out_dir_for_push,
+                false,
+                push_private,
+                &format!("Upload tensa Context Cartridge ({chosen_model})"),
+            );
         }
         DetectedDatasetKind::Sft | DetectedDatasetKind::TextCorpus => {}
     }
@@ -3570,13 +3714,33 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         refined.quant,
     )?);
     let eos = model.config().eos_token_ids.first().copied();
-    let examples = load_sft_jsonl_with_template(
-        &args.data,
+    let tok_hash = compute_tokenizer_fingerprint(&model_dir);
+    let (tok_ds, cache_path, cache_hit) = load_or_build_tokenized_dataset(
+        &data_path,
+        &default_tok_cache_dir(),
         model.tokenizer(),
+        &tok_hash,
         model.chat_template(),
+        &tok_hash,
         eos,
         refined.max_seq_len,
     )?;
+    {
+        let meta = tok_ds.meta();
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "  tok_cache ({}) : {} examples | {} tok (p50={} p95={} max={}) | {}",
+            if cache_hit { "mmap hit" } else { "built+mmap" },
+            meta.num_examples,
+            meta.total_tokens,
+            meta.p50_len,
+            meta.p95_len,
+            meta.max_len,
+            cache_path.display(),
+        )?;
+    }
+    let examples = tok_ds.all_examples();
 
     let mut job_cfg = SftJobConfig::from_auto_plan(&refined, args.out.clone());
     job_cfg.seed = args.seed;
@@ -3683,7 +3847,42 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
         args.out.display(),
         args.out.display(),
     )?;
+    drop(out);
+
+    maybe_push_to_hub(
+        push_repo.as_deref(),
+        &out_dir_for_push,
+        false,
+        push_private,
+        &format!("Upload tensa SFT PEFT adapter ({chosen_model})"),
+    )?;
     Ok(())
+}
+
+#[allow(clippy::disallowed_methods)]
+fn is_markdown_docs_dir(path: &Path) -> bool {
+    if !path.is_dir() {
+        return false;
+    }
+    let Ok(rd) = std::fs::read_dir(path) else {
+        return false;
+    };
+    let mut has_md_txt = false;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && let Some(ext) = p.extension().and_then(|e| e.to_str())
+        {
+            let lower = ext.to_ascii_lowercase();
+            if matches!(lower.as_str(), "parquet" | "jsonl" | "json" | "csv" | "tsv") {
+                return false;
+            }
+            if matches!(lower.as_str(), "md" | "txt") {
+                has_md_txt = true;
+            }
+        }
+    }
+    has_md_txt
 }
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
@@ -3701,7 +3900,59 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
 pub fn run_data(args: DataArgs) -> Result<()> {
     match args.mode {
         DataMode::Synth(a) => run_data_synth(a),
+        DataMode::Pack(a) => run_data_pack(a),
     }
+}
+
+fn run_data_pack(args: DataPackArgs) -> Result<()> {
+    let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
+    let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let out_path = if args
+        .out
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with(".tok.safetensors"))
+    {
+        args.out
+    } else {
+        let mut s = args.out.into_os_string();
+        s.push(".tok.safetensors");
+        PathBuf::from(s)
+    };
+    let t0 = Instant::now();
+    let meta =
+        pack_sft_dataset_from_model_dir(&data_path, &model_dir, &out_path, args.max_seq_len)?;
+    {
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "Packed {} examples ({} total / {} supervised tokens; p50={} p95={} max={}) -> {} in \
+             {:.2}s",
+            meta.num_examples,
+            meta.total_tokens,
+            meta.total_supervised_tokens,
+            meta.p50_len,
+            meta.p95_len,
+            meta.max_len,
+            out_path.display(),
+            t0.elapsed().as_secs_f64(),
+        )?;
+        writeln!(
+            out,
+            "Train directly with zero-copy mmap:\n  tensa train auto --data {} --model {} --out \
+             ./my_adapter",
+            out_path.display(),
+            args.model,
+        )?;
+    }
+    maybe_push_to_hub(
+        args.push_to_hub.as_deref(),
+        &out_path,
+        true,
+        args.private,
+        &format!("Upload pre-tokenized dataset ({})", args.model),
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::disallowed_methods, clippy::too_many_lines)]
@@ -3868,14 +4119,23 @@ fn run_data_synth(args: DataSynthArgs) -> Result<()> {
     }
     std::fs::write(&args.out, lines)?;
 
-    let mut out = io::stdout().lock();
-    writeln!(
-        out,
-        "Synthesized {} unique examples -> {}\nTrain next with:\n  tensa train auto --data {} \
-         --out ./my_adapter",
-        collected.len(),
-        args.out.display(),
-        args.out.display(),
+    {
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "Synthesized {} unique examples -> {}\nTrain next with:\n  tensa train auto --data {} \
+             --out ./my_adapter",
+            collected.len(),
+            args.out.display(),
+            args.out.display(),
+        )?;
+    }
+    maybe_push_to_hub(
+        args.push_to_hub.as_deref(),
+        &args.out,
+        true,
+        args.private,
+        "Upload tensa synthesized training dataset",
     )?;
     Ok(())
 }

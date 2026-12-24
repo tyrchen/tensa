@@ -10,6 +10,7 @@
 mod audio;
 mod chat;
 mod client;
+mod hf_hub_io;
 mod hub;
 mod plugins;
 mod train;
@@ -644,9 +645,35 @@ enum Command {
     /// Native zero-PyTorch single-GPU training (`auto`, `sft`, `dpo`, `grpo`, `asr`, `router`,
     /// `cartridge`, `merge`, `runs`, `decider`).
     Train(train::TrainArgs),
-    /// Dataset tools: turn a plain-language idea or docs folder into a clean training JSONL
-    /// (`tensa data synth`).
+    /// Dataset tools: synthesize JSONL (`tensa data synth`) or pre-tokenize into `mmap`-ready
+    /// `*.tok.safetensors` (`tensa data pack`).
     Data(train::DataArgs),
+    /// Push a trained adapter, merged model, or dataset file/directory to Hugging Face Hub.
+    Push {
+        /// Local directory (e.g. `./my_adapter`) or file (e.g. `train.jsonl`,
+        /// `train.tok.safetensors`).
+        #[arg(long)]
+        path: PathBuf,
+        /// Target Hugging Face repository ID (`owner/name`).
+        #[arg(long)]
+        repo: String,
+        /// Push as a dataset repository (`datasets/<owner>/<name>`) instead of a model repository.
+        #[arg(long)]
+        dataset: bool,
+        /// Create the repository as private if it does not yet exist.
+        #[arg(long)]
+        private: bool,
+        /// Commit summary message.
+        #[arg(long, default_value = "Upload via tensa")]
+        message: String,
+        /// Optional Hugging Face endpoint override (defaults to `HF_ENDPOINT` or
+        /// `https://huggingface.co`).
+        #[arg(long)]
+        hf_endpoint: Option<String>,
+        /// Environment variable holding the Hugging Face write token.
+        #[arg(long, default_value = "HF_TOKEN")]
+        token_env: String,
+    },
 }
 
 fn default_log_filter(is_serve: bool, verbose: bool) -> &'static str {
@@ -1052,6 +1079,47 @@ async fn main() -> Result<()> {
         Command::Data(args) => tokio::task::spawn_blocking(move || train::run_data(args))
             .await
             .context("data worker panicked")?,
+        Command::Push {
+            path,
+            repo,
+            dataset,
+            private,
+            message,
+            hf_endpoint,
+            token_env,
+        } => {
+            let token = hf_hub_io::require_hf_token(&token_env)?;
+            let endpoint = hf_endpoint
+                .or_else(|| {
+                    std::env::var("HF_ENDPOINT")
+                        .ok()
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .unwrap_or_else(|| hub::DEFAULT_HF_ENDPOINT.to_owned());
+            let report = hf_hub_io::push_to_hf_hub(&hf_hub_io::PushHubOptions {
+                source_path: path,
+                repo_id: repo,
+                is_dataset: dataset,
+                private,
+                commit_message: message,
+                endpoint,
+                token,
+            })
+            .await?;
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "Pushed {} regular + {} LFS file(s) ({:.2} MiB) -> {}",
+                report.regular_files,
+                report.lfs_files,
+                report.total_bytes as f64 / (1024.0 * 1024.0),
+                report.repo_url,
+            )?;
+            if let Some(url) = report.commit_url {
+                writeln!(out, "  commit: {url}")?;
+            }
+            Ok(())
+        }
     }
 }
 

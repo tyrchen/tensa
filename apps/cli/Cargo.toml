@@ -104,6 +104,7 @@ rust-embed.workspace = true
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 strands-decider = { workspace = true, optional = true }
 tensa.workspace = true
 tensa-core.workspace = true

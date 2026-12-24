@@ -2,8 +2,12 @@
 //! and generative GRPO/RLOO prompt-verifier records.
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use parquet::{
+    file::reader::{FileReader, SerializedFileReader},
+    record::{Field as ParquetField, Row as ParquetRow},
+};
 use serde::{Deserialize, Serialize};
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokenizers::Tokenizer;
@@ -11,6 +15,7 @@ use tokenizers::Tokenizer;
 use crate::{
     error::{LmTrainError, Result},
     template::ChatTemplate,
+    tok_cache::{TokenizedDataset, is_tok_safetensors_path},
 };
 
 const MAX_DATASET_BYTES: u64 = 256 * 1024 * 1024;
@@ -166,10 +171,18 @@ pub struct DpoExample {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum DpoSide {
+    Text(String),
+    Messages(Vec<ChatMessage>),
+}
+
+#[derive(Debug, Deserialize)]
 struct RawDpoRow {
+    #[serde(default)]
     prompt: String,
-    chosen: String,
-    rejected: String,
+    chosen: DpoSide,
+    rejected: DpoSide,
 }
 
 /// Prompt + expected answer/verifier metadata for generative GRPO / RLOO training.
@@ -191,16 +204,236 @@ struct RawGrpoRow {
     answer: String,
 }
 
-/// Inspects a file or directory to automatically identify its training dataset kind
-/// (`Sft`, `Dpo`, `Grpo`, `Asr`, or `TextCorpus`).
+fn parquet_field_to_json(field: &ParquetField) -> serde_json::Value {
+    match field {
+        ParquetField::Null => serde_json::Value::Null,
+        ParquetField::Bool(v) => serde_json::Value::Bool(*v),
+        ParquetField::Byte(v) => serde_json::Value::from(*v),
+        ParquetField::Short(v) => serde_json::Value::from(*v),
+        ParquetField::Int(v) => serde_json::Value::from(*v),
+        ParquetField::Long(v) => serde_json::Value::from(*v),
+        ParquetField::UByte(v) => serde_json::Value::from(*v),
+        ParquetField::UShort(v) => serde_json::Value::from(*v),
+        ParquetField::UInt(v) => serde_json::Value::from(*v),
+        ParquetField::ULong(v) => serde_json::Value::from(*v),
+        ParquetField::Float(v) => serde_json::Number::from_f64(f64::from(*v))
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        ParquetField::Double(v) => serde_json::Number::from_f64(*v)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        ParquetField::Str(s) => serde_json::Value::String(s.clone()),
+        ParquetField::Bytes(b) => std::str::from_utf8(b.data())
+            .map_or(serde_json::Value::Null, |s| {
+                serde_json::Value::String(s.to_owned())
+            }),
+        ParquetField::Group(row) => parquet_row_to_json(row),
+        ParquetField::ListInternal(list) => {
+            serde_json::Value::Array(list.elements().iter().map(parquet_field_to_json).collect())
+        }
+        ParquetField::MapInternal(map) => {
+            let mut obj = serde_json::Map::new();
+            for (k, v) in map.entries() {
+                if let ParquetField::Str(key) = k {
+                    obj.insert(key.clone(), parquet_field_to_json(v));
+                }
+            }
+            serde_json::Value::Object(obj)
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
+fn parquet_row_to_json(row: &ParquetRow) -> serde_json::Value {
+    let mut obj = serde_json::Map::new();
+    for (name, field) in row.get_column_iter() {
+        if !matches!(field, ParquetField::Null) {
+            obj.insert(name.clone(), parquet_field_to_json(field));
+        }
+    }
+    serde_json::Value::Object(obj)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn collect_parquet_shards(path: &Path) -> Result<Vec<PathBuf>> {
+    let meta = std::fs::metadata(path)?;
+    if meta.is_file() {
+        let is_pq = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("parquet"));
+        return Ok(if is_pq {
+            vec![path.to_path_buf()]
+        } else {
+            Vec::new()
+        });
+    }
+    if meta.is_dir() {
+        let mut shards: Vec<PathBuf> = std::fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("parquet"))
+            })
+            .collect();
+        shards.sort();
+        return Ok(shards);
+    }
+    Ok(Vec::new())
+}
+
+/// Counts total rows across a `.parquet` file or directory of `.parquet` shards by reading only
+/// Parquet file footers (`O(1)` per shard, zero row decompression).
+///
+/// Returns `Ok(None)` when `path` is not a Parquet file or directory containing `.parquet` shards.
+///
+/// # Errors
+///
+/// Returns [`LmTrainError`] if a Parquet shard cannot be opened or its footer is corrupt.
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+pub fn count_parquet_rows(path: &Path) -> Result<Option<usize>> {
+    let shards = collect_parquet_shards(path)?;
+    if shards.is_empty() {
+        return Ok(None);
+    }
+    let mut total = 0_usize;
+    for shard in shards {
+        let file = std::fs::File::open(&shard)?;
+        let reader = SerializedFileReader::new(file).map_err(|e| {
+            LmTrainError::InvalidInput(format!("parquet `{}` footer error: {e}", shard.display()))
+        })?;
+        let rows = usize::try_from(reader.metadata().file_metadata().num_rows()).map_err(|_| {
+            LmTrainError::InvalidInput(format!("parquet `{}` row count overflow", shard.display()))
+        })?;
+        total = total.saturating_add(rows);
+    }
+    Ok(Some(total))
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn for_each_parquet_row_json<F>(path: &Path, mut f: F) -> Result<()>
+where
+    F: FnMut(usize, serde_json::Value) -> Result<()>,
+{
+    let shards = collect_parquet_shards(path)?;
+    if shards.is_empty() {
+        return Err(LmTrainError::InvalidInput(format!(
+            "no .parquet files found at `{}`",
+            path.display()
+        )));
+    }
+    let mut row_idx = 0_usize;
+    for shard in shards {
+        let file = std::fs::File::open(&shard)?;
+        let reader = SerializedFileReader::new(file).map_err(|e| {
+            LmTrainError::InvalidInput(format!("parquet `{}` open error: {e}", shard.display()))
+        })?;
+        let iter = reader.get_row_iter(None).map_err(|e| {
+            LmTrainError::InvalidInput(format!("parquet `{}` row iter error: {e}", shard.display()))
+        })?;
+        for row_res in iter {
+            let row = row_res.map_err(|e| {
+                LmTrainError::InvalidInput(format!(
+                    "parquet `{}` row {} decode error: {e}",
+                    shard.display(),
+                    row_idx + 1
+                ))
+            })?;
+            f(row_idx, parquet_row_to_json(&row))?;
+            row_idx += 1;
+        }
+    }
+    Ok(())
+}
+
+fn classify_json_object(obj: &serde_json::Map<String, serde_json::Value>) -> DetectedDatasetKind {
+    if obj.contains_key("chosen") && obj.contains_key("rejected") {
+        return DetectedDatasetKind::Dpo;
+    }
+    if obj.contains_key("audio") && obj.contains_key("text") {
+        return DetectedDatasetKind::Asr;
+    }
+    if obj.contains_key("messages")
+        || obj.contains_key("conversations")
+        || obj.contains_key("instruction")
+        || obj.contains_key("completion")
+        || obj.contains_key("response")
+        || obj.contains_key("output")
+        || obj.contains_key("assistant")
+    {
+        return DetectedDatasetKind::Sft;
+    }
+    if obj.contains_key("prompt") && obj.contains_key("answer") {
+        return DetectedDatasetKind::Grpo;
+    }
+    if obj.contains_key("text") {
+        return DetectedDatasetKind::TextCorpus;
+    }
+    DetectedDatasetKind::Sft
+}
+
+/// Inspects a file or directory (`.tok.safetensors`, `.parquet`, `.jsonl`, `.csv`, `.tsv`, `.md`,
+/// `.txt`, or sharded directory) to automatically identify its training dataset kind (`Sft`,
+/// `Dpo`, `Grpo`, `Asr`, or `TextCorpus`).
 ///
 /// # Errors
 ///
 /// Returns [`LmTrainError`] if the path does not exist or cannot be read.
-#[allow(clippy::disallowed_methods)]
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn detect_dataset_kind(path: &Path) -> Result<DetectedDatasetKind> {
+    if is_tok_safetensors_path(path) {
+        return Ok(DetectedDatasetKind::Sft);
+    }
+    let pq_shards = collect_parquet_shards(path)?;
+    if let Some(first_shard) = pq_shards.first() {
+        let file = std::fs::File::open(first_shard)?;
+        let reader = SerializedFileReader::new(file).map_err(|e| {
+            LmTrainError::InvalidInput(format!(
+                "parquet `{}` open error: {e}",
+                first_shard.display()
+            ))
+        })?;
+        let mut iter = reader.get_row_iter(None).map_err(|e| {
+            LmTrainError::InvalidInput(format!(
+                "parquet `{}` row iter error: {e}",
+                first_shard.display()
+            ))
+        })?;
+        if let Some(row_res) = iter.next() {
+            let row = row_res.map_err(|e| {
+                LmTrainError::InvalidInput(format!(
+                    "parquet `{}` first row error: {e}",
+                    first_shard.display()
+                ))
+            })?;
+            let val = parquet_row_to_json(&row);
+            if let Some(obj) = val.as_object() {
+                return Ok(classify_json_object(obj));
+            }
+        }
+        return Ok(DetectedDatasetKind::Sft);
+    }
+
     let meta = std::fs::metadata(path)?;
     if meta.is_dir() {
+        let mut data_shards: Vec<PathBuf> = std::fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        matches!(
+                            e.to_ascii_lowercase().as_str(),
+                            "jsonl" | "json" | "csv" | "tsv"
+                        )
+                    })
+            })
+            .collect();
+        data_shards.sort();
+        if let Some(first) = data_shards.first() {
+            return detect_dataset_kind(first);
+        }
         return Ok(DetectedDatasetKind::TextCorpus);
     }
     let ext = path
@@ -239,28 +472,7 @@ pub fn detect_dataset_kind(path: &Path) -> Result<DetectedDatasetKind> {
         }
         let val: serde_json::Value = serde_json::from_str(trimmed)?;
         if let Some(obj) = val.as_object() {
-            if obj.contains_key("chosen") && obj.contains_key("rejected") {
-                return Ok(DetectedDatasetKind::Dpo);
-            }
-            if obj.contains_key("audio") && obj.contains_key("text") {
-                return Ok(DetectedDatasetKind::Asr);
-            }
-            if obj.contains_key("messages")
-                || obj.contains_key("conversations")
-                || obj.contains_key("instruction")
-                || obj.contains_key("completion")
-                || obj.contains_key("response")
-                || obj.contains_key("output")
-                || obj.contains_key("assistant")
-            {
-                return Ok(DetectedDatasetKind::Sft);
-            }
-            if obj.contains_key("prompt") && obj.contains_key("answer") {
-                return Ok(DetectedDatasetKind::Grpo);
-            }
-            if obj.contains_key("text") {
-                return Ok(DetectedDatasetKind::TextCorpus);
-            }
+            return Ok(classify_json_object(obj));
         }
         break;
     }
@@ -443,9 +655,10 @@ fn convert_sft_row(
     }
 }
 
-/// Loads an SFT dataset from `.jsonl` (OpenAI `messages`, ShareGPT `conversations`, Alpaca
+/// Loads an SFT dataset from `*.tok.safetensors` (`mmap`), `.parquet` (single file or directory
+/// of shards), `.jsonl` (OpenAI `messages`, ShareGPT `conversations`, Alpaca
 /// `instruction/input/output`, `prompt/completion`, or plain `text`), `.csv`/`.tsv`, `.md`/`.txt`,
-/// or a directory of `.md`/`.txt` documents.
+/// or a directory of `.jsonl`/`.csv`/`.md`/`.txt` files.
 ///
 /// # Errors
 ///
@@ -458,9 +671,64 @@ pub fn load_sft_dataset(
     eos_token_id: Option<u32>,
     max_seq_len: usize,
 ) -> Result<Vec<CausalExample>> {
+    if is_tok_safetensors_path(path) {
+        let mapped = TokenizedDataset::open_mmap(path)?;
+        return Ok(mapped.all_examples());
+    }
+
+    let pq_shards = collect_parquet_shards(path)?;
+    if !pq_shards.is_empty() {
+        let mut out = Vec::new();
+        for_each_parquet_row_json(path, |idx, val| {
+            let row: RawSftRow = serde_json::from_value(val).map_err(|e| {
+                LmTrainError::InvalidInput(format!("SFT Parquet row {}: {e}", idx + 1))
+            })?;
+            for ex in convert_sft_row(row, tokenizer, template, eos_token_id, max_seq_len)? {
+                if ex.supervised_tokens() > 0 {
+                    out.push(ex);
+                }
+            }
+            Ok(())
+        })?;
+        if out.is_empty() {
+            return Err(LmTrainError::InvalidInput(format!(
+                "Parquet SFT dataset `{}` yielded zero valid examples",
+                path.display()
+            )));
+        }
+        return Ok(out);
+    }
+
     let meta = std::fs::metadata(path)?;
     let mut out = Vec::new();
     if meta.is_dir() {
+        let mut structured: Vec<PathBuf> = std::fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        matches!(
+                            e.to_ascii_lowercase().as_str(),
+                            "jsonl" | "json" | "csv" | "tsv"
+                        )
+                    })
+            })
+            .collect();
+        structured.sort();
+        if !structured.is_empty() {
+            for shard in structured {
+                out.extend(load_sft_dataset(
+                    &shard,
+                    tokenizer,
+                    template,
+                    eos_token_id,
+                    max_seq_len,
+                )?);
+            }
+            return Ok(out);
+        }
+
         let mut files: Vec<std::path::PathBuf> = std::fs::read_dir(path)?
             .flatten()
             .map(|e| e.path())
@@ -483,7 +751,7 @@ pub fn load_sft_dataset(
         }
         if out.is_empty() {
             return Err(LmTrainError::InvalidInput(format!(
-                "directory `{}` contains no readable .md/.txt documents",
+                "directory `{}` contains no readable dataset files",
                 path.display()
             )));
         }
@@ -769,17 +1037,95 @@ pub fn pack_examples_by_token_budget(
     bins.into_iter().map(|(_, items)| items).collect()
 }
 
-/// Loads DPO preference JSONL (`{"prompt": "...", "chosen": "...", "rejected": "..."}`).
+fn convert_dpo_row(
+    row: RawDpoRow,
+    tokenizer: &Tokenizer,
+    eos_token_id: Option<u32>,
+    max_seq_len: usize,
+) -> Result<DpoExample> {
+    let encode_side = |side: DpoSide| -> Result<CausalExample> {
+        match side {
+            DpoSide::Messages(msgs) => tokenize_chat_messages(tokenizer, &msgs, max_seq_len),
+            DpoSide::Text(resp) => {
+                let p_ids = encode_text(tokenizer, &row.prompt, true)?;
+                let mut r_ids = encode_text(tokenizer, &resp, false)?;
+                if let Some(eos) = eos_token_id
+                    && r_ids.last().copied() != Some(eos)
+                {
+                    r_ids.push(eos);
+                }
+                CausalExample::from_prompt_completion(&p_ids, &r_ids, max_seq_len)
+            }
+        }
+    };
+    let chosen = encode_side(row.chosen)?;
+    let rejected = encode_side(row.rejected)?;
+    Ok(DpoExample { chosen, rejected })
+}
+
+/// Loads DPO preference data from `.jsonl` or `.parquet` (file or directory of shards) containing
+/// `{"prompt": "...", "chosen": "...", "rejected": "..."}` or chat-message `chosen`/`rejected`
+/// lists.
 ///
 /// # Errors
 ///
-/// Returns [`LmTrainError`] on malformed JSONL or empty dataset.
+/// Returns [`LmTrainError`] on malformed data or empty dataset.
+#[allow(clippy::disallowed_methods)]
 pub fn load_dpo_jsonl(
     path: &Path,
     tokenizer: &Tokenizer,
     eos_token_id: Option<u32>,
     max_seq_len: usize,
 ) -> Result<Vec<DpoExample>> {
+    let pq_shards = collect_parquet_shards(path)?;
+    if !pq_shards.is_empty() {
+        let mut out = Vec::new();
+        for_each_parquet_row_json(path, |idx, val| {
+            let row: RawDpoRow = serde_json::from_value(val).map_err(|e| {
+                LmTrainError::InvalidInput(format!("DPO Parquet row {}: {e}", idx + 1))
+            })?;
+            out.push(convert_dpo_row(row, tokenizer, eos_token_id, max_seq_len)?);
+            Ok(())
+        })?;
+        if out.is_empty() {
+            return Err(LmTrainError::InvalidInput(format!(
+                "DPO Parquet dataset `{}` yielded zero valid examples",
+                path.display()
+            )));
+        }
+        return Ok(out);
+    }
+
+    if path.is_dir() {
+        let mut shards: Vec<PathBuf> = std::fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        matches!(e.to_ascii_lowercase().as_str(), "jsonl" | "json")
+                    })
+            })
+            .collect();
+        shards.sort();
+        let mut out = Vec::new();
+        for shard in shards {
+            out.extend(load_dpo_jsonl(
+                &shard,
+                tokenizer,
+                eos_token_id,
+                max_seq_len,
+            )?);
+        }
+        if out.is_empty() {
+            return Err(LmTrainError::InvalidInput(format!(
+                "DPO directory `{}` yielded zero valid examples",
+                path.display()
+            )));
+        }
+        return Ok(out);
+    }
+
     let text = read_bounded_jsonl(path)?;
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -789,20 +1135,7 @@ pub fn load_dpo_jsonl(
         }
         let row: RawDpoRow = serde_json::from_str(trimmed)
             .map_err(|e| LmTrainError::InvalidInput(format!("DPO JSONL line {}: {e}", idx + 1)))?;
-        let p_ids = encode_text(tokenizer, &row.prompt, true)?;
-        let mut c_ids = encode_text(tokenizer, &row.chosen, false)?;
-        let mut r_ids = encode_text(tokenizer, &row.rejected, false)?;
-        if let Some(eos) = eos_token_id {
-            if c_ids.last().copied() != Some(eos) {
-                c_ids.push(eos);
-            }
-            if r_ids.last().copied() != Some(eos) {
-                r_ids.push(eos);
-            }
-        }
-        let chosen = CausalExample::from_prompt_completion(&p_ids, &c_ids, max_seq_len)?;
-        let rejected = CausalExample::from_prompt_completion(&p_ids, &r_ids, max_seq_len)?;
-        out.push(DpoExample { chosen, rejected });
+        out.push(convert_dpo_row(row, tokenizer, eos_token_id, max_seq_len)?);
     }
     if out.is_empty() {
         return Err(LmTrainError::InvalidInput(format!(
@@ -813,16 +1146,76 @@ pub fn load_dpo_jsonl(
     Ok(out)
 }
 
-/// Loads GRPO / RLOO prompt-verifier JSONL (`{"prompt": "...", "answer": "..."}`).
+/// Loads GRPO / RLOO prompt-verifier data from `.jsonl` or `.parquet` (file or directory of
+/// shards) containing `{"prompt": "...", "answer": "..."}` (or `"question"`).
 ///
 /// # Errors
 ///
-/// Returns [`LmTrainError`] on malformed JSONL or empty dataset.
+/// Returns [`LmTrainError`] on malformed data or empty dataset.
+#[allow(clippy::disallowed_methods)]
 pub fn load_grpo_jsonl(
     path: &Path,
     tokenizer: &Tokenizer,
     max_prompt_len: usize,
 ) -> Result<Vec<GrpoPromptExample>> {
+    let pq_shards = collect_parquet_shards(path)?;
+    if !pq_shards.is_empty() {
+        let mut out = Vec::new();
+        for_each_parquet_row_json(path, |idx, val| {
+            let row: RawGrpoRow = serde_json::from_value(val).map_err(|e| {
+                LmTrainError::InvalidInput(format!("GRPO Parquet row {}: {e}", idx + 1))
+            })?;
+            let mut prompt_ids = encode_text(tokenizer, &row.prompt, true)?;
+            if max_prompt_len > 0 && prompt_ids.len() > max_prompt_len {
+                prompt_ids.truncate(max_prompt_len);
+            }
+            if prompt_ids.is_empty() {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "GRPO Parquet row {} encoded to empty prompt",
+                    idx + 1
+                )));
+            }
+            out.push(GrpoPromptExample {
+                prompt: row.prompt,
+                prompt_ids,
+                answer: row.answer,
+            });
+            Ok(())
+        })?;
+        if out.is_empty() {
+            return Err(LmTrainError::InvalidInput(format!(
+                "GRPO Parquet dataset `{}` yielded zero valid examples",
+                path.display()
+            )));
+        }
+        return Ok(out);
+    }
+
+    if path.is_dir() {
+        let mut shards: Vec<PathBuf> = std::fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        matches!(e.to_ascii_lowercase().as_str(), "jsonl" | "json")
+                    })
+            })
+            .collect();
+        shards.sort();
+        let mut out = Vec::new();
+        for shard in shards {
+            out.extend(load_grpo_jsonl(&shard, tokenizer, max_prompt_len)?);
+        }
+        if out.is_empty() {
+            return Err(LmTrainError::InvalidInput(format!(
+                "GRPO directory `{}` yielded zero valid examples",
+                path.display()
+            )));
+        }
+        return Ok(out);
+    }
+
     let text = read_bounded_jsonl(path)?;
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -991,5 +1384,131 @@ mod tests {
         let asr = dir.path().join("asr.jsonl");
         std::fs::write(&asr, "{\"audio\":\"a.wav\",\"text\":\"hello\"}\n").unwrap();
         assert_eq!(detect_dataset_kind(&asr).unwrap(), DetectedDatasetKind::Asr);
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_types)]
+    fn test_should_load_sft_dpo_grpo_from_native_parquet_and_sharded_dir() {
+        use std::sync::Arc;
+
+        use parquet::{
+            data_type::ByteArray,
+            file::{properties::WriterProperties, writer::SerializedFileWriter},
+            schema::parser::parse_message_type,
+        };
+        use tokenizers::{models::wordlevel::WordLevel, pre_tokenizers::whitespace::Whitespace};
+
+        let write_str_parquet = |path: &Path, cols: &[(&str, Vec<&str>)]| {
+            let mut schema_str = String::from("message schema {\n");
+            for (name, _) in cols {
+                schema_str.push_str(&format!("  REQUIRED BINARY {name} (UTF8);\n"));
+            }
+            schema_str.push('}');
+            let schema = Arc::new(parse_message_type(&schema_str).unwrap());
+            let props = Arc::new(WriterProperties::builder().build());
+            let file = std::fs::File::create(path).unwrap();
+            let mut writer = SerializedFileWriter::new(file, schema, props).unwrap();
+            let mut rg = writer.next_row_group().unwrap();
+            for (_, values) in cols {
+                let mut col = rg.next_column().unwrap().unwrap();
+                let byte_arrays: Vec<ByteArray> =
+                    values.iter().map(|s| ByteArray::from(*s)).collect();
+                col.typed::<parquet::data_type::ByteArrayType>()
+                    .write_batch(&byte_arrays, None, None)
+                    .unwrap();
+                col.close().unwrap();
+            }
+            rg.close().unwrap();
+            writer.close().unwrap();
+        };
+
+        let vocab = [
+            "<unk>", "hello", "world", "fix", "bug", "done", "yes", "no", "42",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, s)| ((*s).to_owned(), i as u32))
+        .collect();
+        let mut tok = Tokenizer::new(
+            WordLevel::builder()
+                .vocab(vocab)
+                .unk_token("<unk>".to_owned())
+                .build()
+                .unwrap(),
+        );
+        tok.with_pre_tokenizer(Some(Whitespace {}));
+
+        let dir = tempfile::tempdir().unwrap();
+
+        // 1. Sharded Parquet directory for SFT + footer row count + tok cache roundtrip
+        let sft_dir = dir.path().join("sft_shards");
+        std::fs::create_dir_all(&sft_dir).unwrap();
+        write_str_parquet(
+            &sft_dir.join("train-00000.parquet"),
+            &[
+                ("prompt", vec!["hello", "fix"]),
+                ("completion", vec!["world done", "bug done"]),
+            ],
+        );
+        write_str_parquet(
+            &sft_dir.join("train-00001.parquet"),
+            &[
+                ("prompt", vec!["hello world"]),
+                ("completion", vec!["done 42"]),
+            ],
+        );
+        assert_eq!(count_parquet_rows(&sft_dir).unwrap(), Some(3));
+        assert_eq!(crate::plan::count_jsonl_examples(&sft_dir).unwrap(), 3);
+        assert_eq!(
+            detect_dataset_kind(&sft_dir).unwrap(),
+            DetectedDatasetKind::Sft
+        );
+        let sft = load_sft_jsonl(&sft_dir, &tok, None, 64).unwrap();
+        assert_eq!(sft.len(), 3);
+
+        // Build mmap tok cache directly from Parquet shard dir
+        let cache_dir = dir.path().join("tok_cache");
+        let tpl = ChatTemplate::fallback_chatml();
+        let (mapped, cache_path, hit1) = crate::tok_cache::load_or_build_tokenized_dataset(
+            &sft_dir, &cache_dir, &tok, "t1", &tpl, "p1", None, 64,
+        )
+        .unwrap();
+        assert!(!hit1);
+        assert_eq!(mapped.len(), 3);
+        assert_eq!(crate::plan::count_jsonl_examples(&cache_path).unwrap(), 3);
+        // Load directly from `.tok.safetensors` through `load_sft_jsonl`
+        let from_tok = load_sft_jsonl(&cache_path, &tok, None, 64).unwrap();
+        assert_eq!(from_tok, sft);
+
+        // 2. DPO Parquet
+        let dpo_pq = dir.path().join("dpo.parquet");
+        write_str_parquet(
+            &dpo_pq,
+            &[
+                ("prompt", vec!["hello"]),
+                ("chosen", vec!["world yes"]),
+                ("rejected", vec!["bug no"]),
+            ],
+        );
+        assert_eq!(
+            detect_dataset_kind(&dpo_pq).unwrap(),
+            DetectedDatasetKind::Dpo
+        );
+        let dpo = load_dpo_jsonl(&dpo_pq, &tok, None, 64).unwrap();
+        assert_eq!(dpo.len(), 1);
+
+        // 3. GRPO Parquet
+        let grpo_pq = dir.path().join("grpo.parquet");
+        write_str_parquet(
+            &grpo_pq,
+            &[("prompt", vec!["fix bug"]), ("answer", vec!["42"])],
+        );
+        assert_eq!(
+            detect_dataset_kind(&grpo_pq).unwrap(),
+            DetectedDatasetKind::Grpo
+        );
+        let grpo = load_grpo_jsonl(&grpo_pq, &tok, 64).unwrap();
+        assert_eq!(grpo.len(), 1);
+        assert_eq!(grpo[0].answer, "42");
     }
 }

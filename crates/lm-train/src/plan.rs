@@ -227,14 +227,48 @@ fn quantized_weight_bytes(out_dim: usize, in_dim: usize, mode: BaseQuantMode) ->
     }
 }
 
-/// Counts non-empty lines in a JSONL dataset without loading the entire file into memory.
+/// Counts examples in a dataset file or directory with minimal I/O:
+/// - `*.tok.safetensors`: reads only the `< 1 KiB` JSON header (`O(1)`).
+/// - `*.parquet` (or directory of `*.parquet` shards): sums Parquet footer row counts (`O(1)`).
+/// - `*.jsonl` / `*.csv` / `*.tsv` / directories: streams line counts without loading into RAM.
 ///
 /// # Errors
 ///
-/// Returns [`LmTrainError::Io`] if the file cannot be read.
+/// Returns [`LmTrainError`] if the path cannot be inspected or read.
 #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
 pub fn count_jsonl_examples(path: &Path) -> Result<usize> {
     use std::io::{BufRead, BufReader};
+
+    if crate::tok_cache::is_tok_safetensors_path(path) {
+        return Ok(crate::tok_cache::TokenizedDataset::read_header_meta(path)?.num_examples);
+    }
+    if let Ok(Some(rows)) = crate::data::count_parquet_rows(path) {
+        return Ok(rows);
+    }
+
+    let meta = std::fs::metadata(path)?;
+    if meta.is_dir() {
+        let mut total = 0_usize;
+        for entry in std::fs::read_dir(path)?.flatten() {
+            let p = entry.path();
+            if p.is_file() {
+                let ext = p
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(str::to_ascii_lowercase)
+                    .unwrap_or_default();
+                if matches!(ext.as_str(), "jsonl" | "json") {
+                    total = total.saturating_add(count_jsonl_examples(&p)?);
+                } else if matches!(ext.as_str(), "csv" | "tsv") {
+                    total = total.saturating_add(count_jsonl_examples(&p)?.saturating_sub(1));
+                } else if matches!(ext.as_str(), "md" | "txt") {
+                    total = total.saturating_add(1);
+                }
+            }
+        }
+        return Ok(total);
+    }
+
     let file = std::fs::File::open(path)?;
     let reader = BufReader::new(file);
     let mut count = 0_usize;

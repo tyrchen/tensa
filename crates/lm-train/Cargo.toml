@@ -17,8 +17,10 @@ cuda = ["tensa-ops/cuda", "dep:tensa-cuda"]
 [dependencies]
 blake3.workspace = true
 half.workspace = true
+memmap2.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
+parquet.workspace = true
 regex.workspace = true
 safetensors.workspace = true
 serde.workspace = true
@@ -39,5 +41,19 @@ optional = true
 [dev-dependencies]
 tempfile.workspace = true
 
-[lints]
-workspace = true
+# Isolated read-only `memmap2::Mmap` wrapper in `src/tok_cache.rs`; every other module in
+# `tensa-lm-train` remains `#![forbid(unsafe_code)]`.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

@@ -2,7 +2,7 @@
 
 > **Back to:** [README](../../README.md) · [Inference Guide](inference.md) · [Benchmarks](benchmarks.md) · [Architecture](architecture.md) · [Interactive Training Page (GH Pages)](https://tyrchen.github.io/tensa/training.html)
 
-`tensa` ships a **pure-Rust, zero-PyTorch native GPU post-training engine** (`crates/lm-train`, `crates/ops`, and `crates/server/src/train.rs`) running on **both Apple Silicon (Metal 2.4/3.1/4.0 NAX) and NVIDIA GPUs (CUDA `sm_75–sm_90+`)** with `#![forbid(unsafe_code)]`.
+`tensa` ships a **pure-Rust, zero-PyTorch native GPU post-training engine** (`crates/lm-train`, `crates/ops`, and `crates/server/src/train.rs`) running on **both Apple Silicon (Metal 2.4/3.1/4.0 NAX) and NVIDIA GPUs (CUDA `sm_75–sm_90+`)**.
 
 ---
 
@@ -33,18 +33,36 @@
 
 ## CLI Workflows
 
-### 0. Fastest Start: From an Idea or CSV to a Fine-Tuned Model (Zero Config)
+### 0. Fastest Start: From an Idea, Local File, or HuggingFace Dataset to a Published Model
+
+`tensa` natively reads **Parquet** (`.parquet` files or shard folders), **`mmap` pre-tokenized `.tok.safetensors`**, **JSONL** (OpenAI `messages`, ShareGPT, Alpaca, `prompt/completion`, `text`), **CSV/TSV**, **Markdown/TXT**, and **HuggingFace Datasets (`hf:owner/repo[:subset][:split]`)** — with zero Python required. On first run, SFT datasets are automatically tokenized once and cached as `*.tok.safetensors` (`mmap` zero-copy on subsequent runs).
 
 ```bash
-# Optional: turn a plain-language idea into a clean training JSONL (offline GPU or OpenAI-compatible API)
+# Option A: One-line HuggingFace roundtrip (pull HF Parquet dataset -> train on single GPU -> push adapter back)
+export HF_TOKEN=hf_...
+tensa train auto \
+  --data hf:tatsu-lab/alpaca \
+  --out ./alpaca-lora \
+  --push-to-hub your-org/alpaca-lora
+
+# Option B: Turn a plain-language idea into a clean training JSONL, optionally push it as an HF dataset
 tensa data synth \
   --idea "Classify customer tickets into strict JSON {category, priority}" \
-  --count 50 --out tickets.jsonl
+  --count 50 --out tickets.jsonl \
+  --push-to-hub your-org/ticket-sft
 
-# Two-flag auto training: detects dataset kind (SFT/DPO/GRPO/ASR/Docs), downloads the base model,
-# chooses single-GPU defaults, splits 90/10 held-out validation, saves best checkpoint, and prints
-# Before vs After comparison outputs
+# Two-flag auto training on any local file (.parquet / .jsonl / .csv / .tok.safetensors / docs dir)
 tensa train auto --data tickets.jsonl --out ./my_adapter
+
+# Optional: pre-tokenize a large Parquet/HF dataset once into a portable mmap-ready .tok.safetensors file (0 GPU)
+tensa data pack \
+  --data hf:tatsu-lab/alpaca \
+  --model qwen3-1.7b \
+  --out ./alpaca-qwen3.tok.safetensors
+
+# Push any local adapter, merged model, or dataset file/directory to HuggingFace Hub
+tensa push --path ./my_adapter --repo your-org/ticket-lora --private
+tensa push --path ./alpaca-qwen3.tok.safetensors --repo your-org/alpaca-tok --dataset
 ```
 
 ### 1. Plan VRAM, Steps & Target Hardware (Zero GPU Allocation)
