@@ -23,14 +23,17 @@ import {
   compareTrainJob,
   fetchTrainJobs,
   fetchTrainPresets,
+  mergeTrainAdapter,
   mountLmAdapter,
   previewTrainDataset,
   pushTrainArtifact,
   startTrainJob,
   subscribeTrainJobEvents,
+  synthTrainDataset,
   type BeforeAfterSample,
   type CompareJobResponse,
   type DatasetPreviewResponse,
+  type MergeAdapterResponse,
   type PushHubReport,
   type TrainJobInfo,
   type TrainPresetInfo,
@@ -231,15 +234,25 @@ function buildPlainDiagnosis(job: TrainJobInfo): {
 export function QuickTrainWizard({
   onNotice,
   onError,
+  onOpenChat,
 }: {
   onNotice: (msg: string | null) => void;
   onError: (msg: string | null) => void;
+  onOpenChat?: () => void;
 }) {
   // Step 1: Data source
-  const [dataMode, setDataMode] = useState<"inline" | "hf" | "path">("inline");
+  const [dataMode, setDataMode] = useState<"inline" | "hf" | "path" | "synth">("inline");
   const [inlineFormat, setInlineFormat] = useState<"jsonl" | "csv" | "tsv" | "md" | "txt">("csv");
   const [inlineData, setInlineData] = useState(SAMPLE_CSV);
   const [dataPathInput, setDataPathInput] = useState("hf:tatsu-lab/alpaca");
+  const [synthIdea, setSynthIdea] = useState(
+    "Classify customer support messages into strict JSON {category, priority}",
+  );
+  const [synthCount, setSynthCount] = useState(20);
+  const [synthApiBase, setSynthApiBase] = useState("");
+  const [synthApiKey, setSynthApiKey] = useState("");
+  const [synthBusy, setSynthBusy] = useState(false);
+  const [rewardRule, setRewardRule] = useState("exact");
   const [preview, setPreview] = useState<DatasetPreviewResponse | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
 
@@ -269,7 +282,11 @@ export function QuickTrainWizard({
   const [comparing, setComparing] = useState(false);
   const [liveCompare, setLiveCompare] = useState<CompareJobResponse | null>(null);
   const [mounting, setMounting] = useState(false);
+  const [mountedLive, setMountedLive] = useState(false);
   const [adapterName, setAdapterName] = useState("quick-ft");
+  const [mergeOutDir, setMergeOutDir] = useState("./merged_standalone");
+  const [merging, setMerging] = useState(false);
+  const [mergeReport, setMergeReport] = useState<MergeAdapterResponse | null>(null);
   const [hfRepoId, setHfRepoId] = useState("");
   const [hfPrivate, setHfPrivate] = useState(true);
   const [hfTokenInput, setHfTokenInput] = useState("");
@@ -384,15 +401,20 @@ export function QuickTrainWizard({
     setLiveComparisons([]);
     setLiveCompare(null);
     setPushReport(null);
+    setMergeReport(null);
+    setMountedLive(false);
     try {
       const dataPart =
-        dataMode === "inline"
+        dataMode === "inline" || dataMode === "synth"
           ? { inlineData, inlineFormat }
           : { dataPath: dataPathInput.trim() };
       const payload = {
         model: model.trim(),
         outDir: outDir.trim(),
         ...dataPart,
+        ...(preview?.detectedKind === "grpo" && rewardRule.trim()
+          ? { reward: rewardRule.trim() }
+          : {}),
         ...(quantOverride ? { quant: quantOverride } : {}),
         ...(epochsOverride.trim() ? { epochs: Number(epochsOverride) } : {}),
         ...(rankOverride.trim() ? { rank: Number(rankOverride) } : {}),
@@ -405,6 +427,51 @@ export function QuickTrainWizard({
       onError(e instanceof Error ? e.message : String(e));
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSynth = async () => {
+    if (!synthIdea.trim()) return;
+    onError(null);
+    onNotice(null);
+    setSynthBusy(true);
+    try {
+      const res = await synthTrainDataset({
+        idea: synthIdea.trim(),
+        count: synthCount,
+        ...(synthApiBase.trim() ? { apiBase: synthApiBase.trim() } : {}),
+        ...(synthApiKey.trim() ? { apiKey: synthApiKey.trim() } : {}),
+      });
+      setInlineFormat("jsonl");
+      setInlineData(res.jsonl);
+      setDataMode("inline");
+      onNotice(`Generated ${res.count} deduplicated examples — review below and start training!`);
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSynthBusy(false);
+    }
+  };
+
+  const handleMerge = async (job: TrainJobInfo) => {
+    if (!mergeOutDir.trim()) return;
+    onError(null);
+    onNotice(null);
+    setMerging(true);
+    try {
+      const rep = await mergeTrainAdapter({
+        model: job.model,
+        adapterDir: job.outDir,
+        outDir: mergeOutDir.trim(),
+      });
+      setMergeReport(rep);
+      onNotice(
+        `Merged standalone HuggingFace model (${rep.fusedProjections} projections) -> ${rep.outDir}`,
+      );
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMerging(false);
     }
   };
 
@@ -437,6 +504,7 @@ export function QuickTrainWizard({
     setMounting(true);
     try {
       await mountLmAdapter(adapterName.trim() || "quick-ft", dir);
+      setMountedLive(true);
       onNotice(
         `Mounted adapter "${adapterName.trim() || "quick-ft"}" into live /v1/lm/chat/completions`,
       );
@@ -576,6 +644,7 @@ export function QuickTrainWizard({
                 {(
                   [
                     ["inline", "Paste / Upload"],
+                    ["synth", "AI Generate"],
                     ["hf", "HuggingFace (hf:)"],
                     ["path", "Local Parquet / File"],
                   ] as const
@@ -604,7 +673,59 @@ export function QuickTrainWizard({
               </div>
             </div>
 
-            {dataMode === "inline" ? (
+            {dataMode === "synth" ? (
+              <div className="space-y-2 rounded-xl border border-[#D97757]/25 bg-[#FFF9F6] p-3 text-xs dark:bg-[#231B17]">
+                <div className="font-medium text-[#141413] dark:text-[#F4F3EE]">
+                  No dataset yet? Describe what you want and generate clean training pairs
+                </div>
+                <textarea
+                  value={synthIdea}
+                  onChange={(e) => setSynthIdea(e.target.value)}
+                  rows={2}
+                  placeholder="Describe the task, tone, or output JSON format..."
+                  className="w-full rounded-xl border border-black/10 bg-white p-2 text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-white/12 dark:bg-[#141413] dark:text-[#F4F3EE]"
+                />
+                <div className="flex flex-wrap items-center gap-2">
+                  <label className="inline-flex items-center gap-1 text-[11px] text-[#6B6A64]">
+                    Examples:
+                    <input
+                      type="number"
+                      min={5}
+                      max={200}
+                      value={synthCount}
+                      onChange={(e) => setSynthCount(Number(e.target.value) || 20)}
+                      className="w-16 rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#141413]"
+                    />
+                  </label>
+                  <input
+                    value={synthApiBase}
+                    onChange={(e) => setSynthApiBase(e.target.value)}
+                    placeholder="API Base (default: OpenAI or local :8420/v1)"
+                    className="min-w-[180px] flex-1 rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-[11px] dark:border-white/12 dark:bg-[#141413]"
+                  />
+                  <input
+                    type="password"
+                    value={synthApiKey}
+                    onChange={(e) => setSynthApiKey(e.target.value)}
+                    placeholder="Optional API key"
+                    className="w-32 rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-[11px] dark:border-white/12 dark:bg-[#141413]"
+                  />
+                  <button
+                    type="button"
+                    disabled={synthBusy || !synthIdea.trim()}
+                    onClick={() => void handleSynth()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-[#D97757] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#C96848] disabled:opacity-50"
+                  >
+                    {synthBusy ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {synthBusy ? "Generating..." : "Generate Dataset"}
+                  </button>
+                </div>
+              </div>
+            ) : dataMode === "inline" ? (
               <div className="space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2">
@@ -739,6 +860,19 @@ export function QuickTrainWizard({
                     <span>{w}</span>
                   </div>
                 ))}
+                {preview.detectedKind === "grpo" && (
+                  <div className="flex flex-wrap items-center gap-2 border-t border-black/6 pt-2 text-[11px] dark:border-white/8">
+                    <span className="font-medium text-[#141413] dark:text-[#F4F3EE]">
+                      GRPO Auto-Verifier Rule:
+                    </span>
+                    <input
+                      value={rewardRule}
+                      onChange={(e) => setRewardRule(e.target.value)}
+                      placeholder="exact | contains | json | json-keys:k1,k2 | regex:..."
+                      className="min-w-[200px] flex-1 rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-[11px] dark:border-white/12 dark:bg-[#1A1917]"
+                    />
+                  </div>
+                )}
                 {preview.samples.length > 0 && (
                   <div className="max-h-24 space-y-1 overflow-y-auto border-t border-black/6 pt-1.5 font-mono text-[11px] dark:border-white/8">
                     {preview.samples.slice(0, 2).map((s, i) => (
@@ -1093,8 +1227,8 @@ export function QuickTrainWizard({
             )}
           </div>
 
-          {/* One-Click Mount & Push to HuggingFace Hub */}
-          <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+          {/* One-Click Mount, Standalone Merge & Push to HuggingFace Hub */}
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
             <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]">
               <div>
                 <div className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
@@ -1109,7 +1243,7 @@ export function QuickTrainWizard({
                   value={adapterName}
                   onChange={(e) => setAdapterName(e.target.value)}
                   placeholder="adapter-name"
-                  className="w-40 rounded-lg border border-black/10 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                  className="w-36 rounded-lg border border-black/10 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
                 />
                 <button
                   type="button"
@@ -1118,9 +1252,52 @@ export function QuickTrainWizard({
                   className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                 >
                   <Rocket className="h-3.5 w-3.5" />
-                  {mounting ? "Mounting..." : "Mount to Live Server"}
+                  {mounting ? "Mounting..." : "Mount Live"}
+                </button>
+                {mountedLive && onOpenChat && (
+                  <button
+                    type="button"
+                    onClick={onOpenChat}
+                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-600/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                  >
+                    Open in Chat
+                    <ArrowRight className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]">
+              <div>
+                <div className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  Export Standalone Model (Merge)
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                  Fuse LoRA weights offline into a standalone HF checkpoint (0 GPU VRAM).
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  value={mergeOutDir}
+                  onChange={(e) => setMergeOutDir(e.target.value)}
+                  placeholder="./merged_standalone"
+                  className="min-w-[140px] flex-1 rounded-lg border border-black/10 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                />
+                <button
+                  type="button"
+                  disabled={merging || !mergeOutDir.trim()}
+                  onClick={() => void handleMerge(activeJob)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#141413] px-3 py-1.5 text-xs font-semibold text-white hover:bg-black/80 disabled:opacity-50 dark:bg-[#F4F3EE] dark:text-[#141413]"
+                >
+                  {merging ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                  {merging ? "Merging..." : "Merge Offline"}
                 </button>
               </div>
+              {mergeReport && (
+                <div className="font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+                  Merged {mergeReport.fusedProjections} projections → {mergeReport.outDir}
+                </div>
+              )}
             </div>
 
             <div className="flex flex-col justify-between gap-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]">

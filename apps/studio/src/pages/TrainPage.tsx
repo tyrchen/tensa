@@ -19,6 +19,7 @@ import {
   createTrainSession,
   deleteTrainSession,
   exportTrainSession,
+  fetchTrainRunDetails,
   fetchTrainRuns,
   fetchTrainSessions,
   runForwardBackward,
@@ -27,6 +28,7 @@ import {
   subscribeTrainEvents,
   type SampledCompletion,
   type TrainEventRecord,
+  type TrainRunDetailsResponse,
   type TrainRunRecord,
   type TrainSessionInfo,
 } from "../trainApi";
@@ -136,8 +138,18 @@ function meanOf(xs: number[]): number {
   return xs.reduce((a, b) => a + b, 0) / xs.length;
 }
 
-export function TrainPage({ onModelActivity }: { onModelActivity?: () => void }) {
+export function TrainPage({
+  onModelActivity,
+  onOpenChat,
+}: {
+  onModelActivity?: () => void;
+  onOpenChat?: () => void;
+}) {
   const [viewMode, setViewMode] = useState<"wizard" | "lab">("wizard");
+  const [selectedRunDetails, setSelectedRunDetails] = useState<TrainRunDetailsResponse | null>(
+    null,
+  );
+  const [loadingRunId, setLoadingRunId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<TrainSessionInfo[]>([]);
   const [maxSessions, setMaxSessions] = useState<number>(2);
   const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -403,7 +415,11 @@ export function TrainPage({ onModelActivity }: { onModelActivity?: () => void })
 
         {viewMode === "wizard" && (
           <div className="w-full min-w-0 space-y-5">
-            <QuickTrainWizard onNotice={setNotice} onError={setError} />
+            <QuickTrainWizard
+              onNotice={setNotice}
+              onError={setError}
+              onOpenChat={onOpenChat}
+            />
             {runs.length > 0 && (
               <div className="w-full min-w-0 rounded-2xl border border-black/8 bg-white p-4 dark:border-white/10 dark:bg-[#1A1917]">
                 <div className="mb-3 flex items-center justify-between">
@@ -414,7 +430,7 @@ export function TrainPage({ onModelActivity }: { onModelActivity?: () => void })
                     </h2>
                   </div>
                   <span className="text-[11px] text-[#7D7B74]">
-                    Compare hyperparameters &amp; outcomes across local runs
+                    Click any row to replay saved loss curves &amp; Before/After samples
                   </span>
                 </div>
                 <div className="overflow-x-auto">
@@ -431,8 +447,27 @@ export function TrainPage({ onModelActivity }: { onModelActivity?: () => void })
                     </thead>
                     <tbody className="divide-y divide-black/6 dark:divide-white/8">
                       {runs.slice(0, 10).map((r) => (
-                        <tr key={r.runId} className="text-[#141413] dark:text-[#F4F3EE]">
-                          <td className="py-2 pr-3 font-mono text-[11px]">{r.model}</td>
+                        <tr
+                          key={r.runId}
+                          onClick={() => {
+                            setLoadingRunId(r.runId);
+                            void fetchTrainRunDetails(r.runId)
+                              .then((d) => setSelectedRunDetails(d))
+                              .catch((e) =>
+                                setError(e instanceof Error ? e.message : String(e)),
+                              )
+                              .finally(() => setLoadingRunId(null));
+                          }}
+                          className={`cursor-pointer transition hover:bg-black/[0.025] dark:hover:bg-white/[0.03] ${
+                            selectedRunDetails?.runId === r.runId
+                              ? "bg-[#FFF8F5] dark:bg-[#241B17]"
+                              : ""
+                          } text-[#141413] dark:text-[#F4F3EE]`}
+                        >
+                          <td className="py-2 pr-3 font-mono text-[11px]">
+                            {loadingRunId === r.runId ? "Loading… " : ""}
+                            {r.model}
+                          </td>
                           <td className="py-2 pr-3 uppercase text-[11px]">{r.mode}</td>
                           <td className="py-2 pr-3 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
                             {r.quant} · r={r.rank}
@@ -461,6 +496,34 @@ export function TrainPage({ onModelActivity }: { onModelActivity?: () => void })
                     </tbody>
                   </table>
                 </div>
+
+                {selectedRunDetails && (
+                  <div className="mt-4 space-y-3 border-t border-black/8 pt-3 dark:border-white/10">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                        Historical Replay ·{" "}
+                        <span className="font-mono font-normal text-[#6B6A64]">
+                          {selectedRunDetails.runId}
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedRunDetails(null)}
+                        className="text-[11px] text-[#7D7B74] hover:text-[#141413]"
+                      >
+                        Close
+                      </button>
+                    </div>
+                    <SvgMetricChart
+                      points={selectedRunDetails.metrics
+                        .filter((m) => typeof m.nll === "number")
+                        .map((m) => ({ step: m.step, loss: m.nll, ts: m.step }))}
+                      metric="loss"
+                      stroke="#D97757"
+                      label="Saved Training / Eval Error (NLL)"
+                    />
+                  </div>
+                )}
               </div>
             )}
           </div>

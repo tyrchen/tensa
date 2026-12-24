@@ -56,39 +56,38 @@ pub struct TrainArgs {
 /// Supported native zero-PyTorch single-GPU training modes.
 #[derive(Debug, Subcommand)]
 pub enum TrainMode {
-    /// Zero-config smart training: auto-detects dataset kind (SFT/DPO/GRPO/ASR/Docs), chooses
-    /// single-GPU optimal defaults, auto-splits held-out validation + early stopping, and prints a
-    /// Before vs After comparison report.
+    /// [Start Here] Zero-config smart training: auto-detects data format (SFT/DPO/GRPO/ASR/Docs),
+    /// pulls models & HF datasets, picks single-GPU defaults, splits validation, and prints
+    /// Before vs After results.
     Auto(TrainAutoArgs),
-    /// Execute a version-controlled YAML/JSON training recipe (`tensa train run --config
+    /// [Recipe] Run a Git-versioned YAML/JSON training recipe (`tensa train run --config
     /// train.yaml`).
     Run(TrainRunConfigArgs),
-    /// Generate a documented starter `train.yaml` experiment configuration file.
+    /// [Recipe] Generate a documented starter `train.yaml` experiment file.
     Init(TrainInitArgs),
-    /// Full-sequence Causal LM supervised fine-tuning (`qwen2`, `qwen3`, `llama`, `mistral`,
-    /// `gemma`, `gemma2`, `gemma3`) with `1.00 MiB` Apple CCE, Q4/Q8 QLoRA, and 8-bit AdamW.
+    /// [Supervised / SFT] Teach the model exact outputs or style from prompt/completion or chat
+    /// examples (Q4/Q8 QLoRA, 1 MiB Apple CCE, 8-bit AdamW, early stopping, atomic `--resume`).
     Sft(TrainSftArgs),
-    /// Zero-copy Causal LM Direct Preference Optimization (DPO) on `(prompt, chosen, rejected)`
-    /// JSONL with `1.00 MiB` Apple CCE and atomic `--resume` checkpointing.
+    /// [Preference / DPO] Align the model using `(prompt, chosen, rejected)` preference pairs with
+    /// zero extra reference-model VRAM.
     Dpo(TrainDpoArgs),
-    /// Single-process zero-copy generative Causal LM GRPO / RLOO / Dr. GRPO with KV-cached
-    /// rollouts, pluggable reward verifiers, and `1.00 MiB` Apple CCE.
+    /// [Rule-Verified RL] Optimize reasoning/format via GRPO/RLOO whenever an automatic rule
+    /// (`exact`, `json`, `regex`, `exit-code`, `cmd`) can score completions.
     Grpo(TrainGrpoArgs),
-    /// Fine-tune Cohere Transcribe 2.0 ASR LM-Head LoRA (`~544 KiB`) on `(audio, text)` JSONL
-    /// pairs with KL-to-base anchoring (zero PyTorch, zero runtime inference overhead when fused).
+    /// [Speech ASR] Fine-tune Cohere Transcribe 2.0 ASR domain vocabulary (~544 KiB LoRA, 0 ms
+    /// runtime overhead when fused).
     Asr(TrainAsrArgs),
-    /// Train a truncated-depth calibrated multi-model router (`argmax_m (p_m(x) - lambda * c_m)`)
-    /// and export a BLAKE3-verified `router.safetensors` bundle.
+    /// [Routing] Train a fast truncated-depth Model Router (`argmax_m (p_m(x) - lambda * c_m)`).
     Router(TrainRouterArgs),
-    /// Train a lightweight K-slot soft-prefix Context Cartridge (`< 2 MiB` artifact) on a frozen
-    /// Causal LM using `1.00 MiB` Apple CCE.
+    /// [Docs Injection] Compress a documents folder into a `< 2 MiB` soft-prefix Context
+    /// Cartridge on a frozen base model.
     Cartridge(TrainCartridgeArgs),
-    /// Merge a HuggingFace PEFT LoRA adapter offline into a standalone base model directory
-    /// (`model.safetensors`, zero GPU VRAM).
+    /// [Deploy] Merge a trained PEFT LoRA adapter offline into a standalone HuggingFace model
+    /// directory (zero GPU VRAM).
     Merge(TrainMergeArgs),
-    /// List local training run history stored in SQLite (`train_runs.db`).
+    /// [History] List local training runs stored in SQLite (`train_runs.db`).
     Runs(TrainRunsArgs),
-    /// Gemma 4 Strands Decider classifier training (`lora`, `head`, `rl`).
+    /// [Classifier] Gemma 4 Strands Decider training (`lora`, `head`, `rl`).
     Decider(TrainDeciderArgs),
 }
 

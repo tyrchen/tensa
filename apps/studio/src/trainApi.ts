@@ -383,6 +383,76 @@ export async function pushTrainArtifact(payload: {
   return (await resp.json()) as PushHubReport;
 }
 
+export interface SynthDatasetResponse {
+  count: number;
+  jsonl: string;
+}
+
+export async function synthTrainDataset(payload: {
+  idea: string;
+  count?: number;
+  apiBase?: string;
+  apiModel?: string;
+  apiKey?: string;
+  seedExamples?: string;
+}): Promise<SynthDatasetResponse> {
+  const resp = await fetch("/v1/train/synth", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as SynthDatasetResponse;
+}
+
+export interface MergeAdapterResponse {
+  outDir: string;
+  shardsWritten: number;
+  fusedProjections: number;
+  totalTensors: number;
+  totalBytes: number;
+  rank: number;
+  scale: number;
+}
+
+export async function mergeTrainAdapter(payload: {
+  model: string;
+  adapterDir: string;
+  outDir: string;
+}): Promise<MergeAdapterResponse> {
+  const resp = await fetch("/v1/train/merge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as MergeAdapterResponse;
+}
+
+export interface RunMetricRow {
+  step: number;
+  epoch: number;
+  phase: string;
+  nll?: number;
+  lr?: number;
+  gradNorm?: number;
+  rewardMean?: number;
+  rewardMargin?: number;
+}
+
+export interface TrainRunDetailsResponse {
+  runId: string;
+  outDir: string;
+  metrics: RunMetricRow[];
+  report?: SftJobReport | null;
+}
+
+export async function fetchTrainRunDetails(runId: string): Promise<TrainRunDetailsResponse> {
+  const resp = await fetch(`/v1/train/runs/${encodeURIComponent(runId)}/details`);
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as TrainRunDetailsResponse;
+}
+
 export interface StartTrainJobPayload {
   model: string;
   outDir: string;
@@ -394,6 +464,7 @@ export interface StartTrainJobPayload {
   epochs?: number;
   lr?: number;
   maxSeqLen?: number;
+  reward?: string;
   compareSamples?: number;
 }
 

@@ -1330,7 +1330,23 @@ async fn test_should_run_one_click_background_train_job_from_inline_csv_and_moun
     assert!(cmp_body["baseOutput"].is_string());
     assert!(cmp_body["tunedOutput"].is_string());
 
-    // 4. One-click mount trained adapter directly into live Causal LM inference server
+    // 4. One-click offline merge into standalone HuggingFace checkpoint (zero GPU VRAM)
+    let merged_dir = tmp.path().join("merged_standalone");
+    let (st_merge, merge_body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/train/merge",
+        Some(json!({
+            "model": model_dir.to_string_lossy(),
+            "adapterDir": out_dir.to_string_lossy(),
+            "outDir": merged_dir.to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st_merge, StatusCode::OK, "merge failed: {merge_body}");
+    assert!(merged_dir.join("model.safetensors").is_file());
+
+    // 5. One-click mount trained adapter directly into live Causal LM inference server
     let (st_mount, mount_body) = send_json(
         &app,
         Method::POST,

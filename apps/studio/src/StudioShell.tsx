@@ -1047,7 +1047,10 @@ export function StudioShell() {
           )}
           {mountedTabs.train && (
             <div className={tab === "train" ? "h-full w-full min-h-0 min-w-0" : "hidden"}>
-              <TrainPage onModelActivity={() => void refresh()} />
+              <TrainPage
+                onModelActivity={() => void refresh()}
+                onOpenChat={() => selectTab("chat")}
+              />
             </div>
           )}
           {mountedTabs.runtime && (

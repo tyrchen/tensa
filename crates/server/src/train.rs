@@ -46,12 +46,15 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use tensa_core::Backend;
 use tensa_lm_train::{
-    BaseQuantMode, CausalExample, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel,
-    CausalLoraConfig, CausalLoraTrainer, CausalSampler, ChatMessage, LoraAdapterSnapshot,
-    LoraTarget, SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
+    AdvantageMode, BaseQuantMode, CausalExample, CausalLmConfig, CausalLmInferenceEngine,
+    CausalLmModel, CausalLoraConfig, CausalLoraTrainer, CausalSampler, ChatMessage,
+    DetectedDatasetKind, GenerativeGrpoConfig, GenerativeGrpoTrainer, LoraAdapterSnapshot,
+    LoraTarget, MetricRecord, MetricsWriter, ModelCardSpec, RewardVerifier, RlCollapseMonitor,
+    SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
     compute_tokenizer_fingerprint, count_jsonl_examples, default_tok_cache_dir,
-    derive_auto_sft_config, detect_dataset_kind, load_or_build_tokenized_dataset,
-    run_sft_job_dataset,
+    derive_auto_sft_config, detect_dataset_kind, dpo_step_batch, load_dpo_jsonl, load_grpo_jsonl,
+    load_or_build_tokenized_dataset, merge_peft_to_safetensors, run_sft_job_dataset,
+    write_model_card,
 };
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
@@ -60,7 +63,8 @@ use uuid::Uuid;
 use crate::{
     TensaServerState,
     hf_hub::{
-        DEFAULT_HF_ENDPOINT, HfDatasetPullOptions, HfDatasetSpec, PushHubOptions, push_to_hf_hub,
+        DEFAULT_HF_ENDPOINT, HfDatasetPullOptions, HfDatasetSpec, PushHubOptions,
+        default_hf_models_cache_root, download_hf_model_snapshot, push_to_hf_hub,
         resolve_or_download_hf_dataset,
     },
     routes::api_error,
@@ -244,6 +248,9 @@ pub struct StartTrainJobRequest {
     pub lr: Option<f32>,
     /// Optional max sequence length override (`16..=8192`; defaults to `512`).
     pub max_seq_len: Option<usize>,
+    /// Optional GRPO reward verifier spec (`exact`, `contains`, `json`, `json-keys:...`,
+    /// `regex:...`; defaults to `"exact"` when GRPO dataset is detected).
+    pub reward: Option<String>,
     /// Number of held-out prompts to compare Before vs After (`0..=8`; defaults to `3`).
     pub compare_samples: Option<usize>,
     /// Deterministic PRNG seed.
@@ -915,54 +922,55 @@ fn validate_raw_path_str(raw: &str, field: &str) -> Result<PathBuf, TrainApiErro
     Ok(path)
 }
 
+fn preset_repo_id(raw: &str) -> Option<&str> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "deepseek-r1-1.5b" | "r1-1.5b" => Some("deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B"),
+        "qwen2.5-0.5b" => Some("Qwen/Qwen2.5-0.5B-Instruct"),
+        "qwen3-0.6b" => Some("Qwen/Qwen3-0.6B"),
+        "qwen3-1.7b" => Some("Qwen/Qwen3-1.7B"),
+        "llama3-1b" => Some("meta-llama/Llama-3.2-1B-Instruct"),
+        "gemma-2-2b" => Some("google/gemma-2-2b-it"),
+        "gemma-3-1b" => Some("google/gemma-3-1b-it"),
+        "gemma-3-4b" => Some("google/gemma-3-4b-it"),
+        other if other.contains('/') => Some(raw.trim()),
+        _ => None,
+    }
+}
+
 #[allow(clippy::disallowed_methods)]
-fn resolve_model_path(raw: &str, allowed_roots: &[PathBuf]) -> Result<PathBuf, TrainApiError> {
+async fn resolve_model_path_async(
+    raw: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, TrainApiError> {
     let direct = validate_raw_path_str(raw, "model")?;
     let candidate = if direct.is_dir() && direct.join("config.json").is_file() {
         direct
     } else {
-        let repo_id = match raw.trim().to_ascii_lowercase().as_str() {
-            "deepseek-r1-1.5b" | "r1-1.5b" => "deepseek-ai/DeepSeek-R1-Distill-Qwen-1.5B",
-            "qwen2.5-0.5b" => "Qwen/Qwen2.5-0.5B-Instruct",
-            "qwen3-0.6b" => "Qwen/Qwen3-0.6B",
-            "qwen3-1.7b" => "Qwen/Qwen3-1.7B",
-            "llama3-1b" => "meta-llama/Llama-3.2-1B-Instruct",
-            other if other.contains('/') => raw.trim(),
-            _ => {
-                return Err(TrainApiError::bad_request(format!(
-                    "model `{raw}` is neither an existing checkpoint directory nor a known preset"
-                )));
-            }
-        };
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| TrainApiError::internal("HOME environment variable is unset"))?;
-        let hub = std::env::var_os("HF_HUB_CACHE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".cache/huggingface/hub"));
-        let snapshots = hub
-            .join(format!("models--{}", repo_id.replace('/', "--")))
-            .join("snapshots");
-        let mut dirs: Vec<PathBuf> = std::fs::read_dir(&snapshots)
-            .map_err(|_| {
-                TrainApiError::not_found(format!(
-                    "cached model `{repo_id}` not found under `{}`",
-                    snapshots.display()
-                ))
-            })?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_dir() && p.join("config.json").is_file() && p.join("tokenizer.json").is_file()
-            })
-            .collect();
-        dirs.sort();
-        dirs.pop().ok_or_else(|| {
-            TrainApiError::not_found(format!(
-                "no complete snapshot found under `{}`",
-                snapshots.display()
+        let repo_id = preset_repo_id(raw).ok_or_else(|| {
+            TrainApiError::bad_request(format!(
+                "model `{raw}` is neither an existing checkpoint directory nor a known preset \
+                 (qwen3-1.7b, qwen3-0.6b, deepseek-r1-1.5b, qwen2.5-0.5b, llama3-1b, gemma-2-2b, \
+                 gemma-3-1b, gemma-3-4b, or owner/repo)"
             ))
-        })?
+        })?;
+        if let Some(cached) = find_cached_hf_snapshot(repo_id) {
+            cached
+        } else if !allowed_roots.is_empty() {
+            return Err(TrainApiError::not_found(format!(
+                "cached model `{repo_id}` not found locally (auto-download disabled when \
+                 allowed_model_roots is restricted)"
+            )));
+        } else {
+            let hub_root = default_hf_models_cache_root();
+            let opts = HfDatasetPullOptions::from_env();
+            download_hf_model_snapshot(repo_id, &hub_root, &opts)
+                .await
+                .map_err(|e| {
+                    TrainApiError::not_found(format!(
+                        "failed to auto-download HuggingFace model `{repo_id}`: {e}"
+                    ))
+                })?
+        }
     };
 
     let canonical = std::fs::canonicalize(&candidate).map_err(|e| {
@@ -1919,8 +1927,11 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
     Router::new()
         .route("/train/presets", get(list_train_presets))
         .route("/train/preview", post(preview_train_dataset))
+        .route("/train/synth", post(synth_train_dataset))
+        .route("/train/merge", post(merge_train_adapter))
         .route("/train/push", post(push_train_artifact))
         .route("/train/runs", get(list_train_runs))
+        .route("/train/runs/{id}/details", get(get_train_run_details))
         .route("/train/jobs", post(start_train_job).get(list_train_jobs))
         .route(
             "/train/jobs/{id}",
@@ -1982,10 +1993,11 @@ async fn start_train_job(
         }
     };
 
-    let model_dir = match resolve_model_path(&req.model, &state.train.config.allowed_model_roots) {
-        Ok(p) => p,
-        Err(e) => return e.into_response(),
-    };
+    let model_dir =
+        match resolve_model_path_async(&req.model, &state.train.config.allowed_model_roots).await {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        };
     let out_dir = match resolve_output_dir(
         &req.out_dir,
         "outDir",
@@ -2175,6 +2187,10 @@ async fn start_train_job(
     );
 
     let inline_data = req.inline_data;
+    let reward_spec = req.reward;
+    let req_model_label = req.model.clone();
+    let quant_label_for_db = initial_info.quant.clone();
+    let job_id_for_db = job_id.clone();
     let compare_samples = req.compare_samples.unwrap_or(3).min(8);
     let seed = req.seed.unwrap_or(42);
     let mut job_cfg = SftJobConfig::from_auto_plan(&plan, out_dir.clone());
@@ -2198,6 +2214,21 @@ async fn start_train_job(
                     f
                 };
 
+                let kind = detect_dataset_kind(&data_file).unwrap_or(DetectedDatasetKind::Sft);
+                let mode_tag = match kind {
+                    DetectedDatasetKind::Dpo => "studio_dpo",
+                    DetectedDatasetKind::Grpo => "studio_grpo",
+                    _ => "studio_sft",
+                };
+                record_train_run_start(
+                    &job_id_for_db,
+                    mode_tag,
+                    &req_model_label,
+                    &quant_label_for_db,
+                    plan.rank,
+                    &out_dir,
+                );
+
                 let backend = Arc::new(
                     tensa::DefaultBackend::open()
                         .map_err(|e| format!("GPU backend init failed: {e}"))?,
@@ -2207,84 +2238,118 @@ async fn start_train_job(
                         .map_err(|e| format!("model load failed: {e}"))?,
                 );
                 let eos = model.config().eos_token_ids.first().copied();
-                let tok_hash = compute_tokenizer_fingerprint(&model_dir);
-                let (tok_ds, _, _) = load_or_build_tokenized_dataset(
-                    &data_file,
-                    &default_tok_cache_dir(),
-                    model.tokenizer(),
-                    &tok_hash,
-                    model.chat_template(),
-                    &tok_hash,
-                    eos,
-                    plan.max_seq_len,
-                )
-                .map_err(|e| format!("dataset load failed: {e}"))?;
-
                 let job_started = Instant::now();
-                let state_cb = Arc::clone(&state_arc);
-                let tx_cb = events_tx.clone();
-                run_sft_job_dataset(
-                    model,
-                    &tok_ds,
-                    None::<&[CausalExample]>,
-                    &job_cfg,
-                    cancel_flag.as_ref(),
-                    move |ev| {
-                        if let Ok(mut guard) = state_cb.write() {
-                            let elapsed = job_started.elapsed().as_secs_f64();
-                            guard.elapsed_secs = Some(elapsed);
-                            match &ev {
-                                TrainJobEvent::Started {
-                                    total_steps,
-                                    epochs,
-                                    ..
-                                } => {
-                                    guard.total_steps = *total_steps;
-                                    guard.epochs = *epochs;
-                                }
-                                TrainJobEvent::Step {
-                                    epoch,
-                                    step,
-                                    total_steps,
-                                    progress,
-                                    train_nll,
-                                    tok_per_sec,
-                                    ..
-                                } => {
-                                    guard.current_epoch = *epoch;
-                                    guard.step = *step;
-                                    guard.total_steps = *total_steps;
-                                    guard.progress = *progress;
-                                    guard.train_nll = Some(*train_nll);
-                                    guard.tokens_per_sec = Some(*tok_per_sec);
-                                    if *progress > 0.02 && *progress < 1.0 {
-                                        guard.eta_secs = Some(
-                                            (elapsed * (1.0 - *progress) / *progress).max(0.0),
-                                        );
-                                    } else {
-                                        guard.eta_secs = Some(0.0);
+
+                match kind {
+                    DetectedDatasetKind::Dpo => run_studio_dpo_job(
+                        model,
+                        &data_file,
+                        &out_dir,
+                        &req_model_label,
+                        &quant_label_for_db,
+                        &job_cfg,
+                        plan.max_seq_len,
+                        eos,
+                        job_started,
+                        &state_arc,
+                        &events_tx,
+                        cancel_flag.as_ref(),
+                    ),
+                    DetectedDatasetKind::Grpo => run_studio_grpo_job(
+                        model,
+                        &data_file,
+                        &out_dir,
+                        &req_model_label,
+                        &quant_label_for_db,
+                        &job_cfg,
+                        plan.max_seq_len,
+                        reward_spec.as_deref(),
+                        job_started,
+                        &state_arc,
+                        &events_tx,
+                        cancel_flag.as_ref(),
+                    ),
+                    _ => {
+                        let tok_hash = compute_tokenizer_fingerprint(&model_dir);
+                        let (tok_ds, _, _) = load_or_build_tokenized_dataset(
+                            &data_file,
+                            &default_tok_cache_dir(),
+                            model.tokenizer(),
+                            &tok_hash,
+                            model.chat_template(),
+                            &tok_hash,
+                            eos,
+                            plan.max_seq_len,
+                        )
+                        .map_err(|e| format!("dataset load failed: {e}"))?;
+
+                        let state_cb = Arc::clone(&state_arc);
+                        let tx_cb = events_tx.clone();
+                        run_sft_job_dataset(
+                            model,
+                            &tok_ds,
+                            None::<&[CausalExample]>,
+                            &job_cfg,
+                            cancel_flag.as_ref(),
+                            move |ev| {
+                                if let Ok(mut guard) = state_cb.write() {
+                                    let elapsed = job_started.elapsed().as_secs_f64();
+                                    guard.elapsed_secs = Some(elapsed);
+                                    match &ev {
+                                        TrainJobEvent::Started {
+                                            total_steps,
+                                            epochs,
+                                            ..
+                                        } => {
+                                            guard.total_steps = *total_steps;
+                                            guard.epochs = *epochs;
+                                        }
+                                        TrainJobEvent::Step {
+                                            epoch,
+                                            step,
+                                            total_steps,
+                                            progress,
+                                            train_nll,
+                                            tok_per_sec,
+                                            ..
+                                        } => {
+                                            guard.current_epoch = *epoch;
+                                            guard.step = *step;
+                                            guard.total_steps = *total_steps;
+                                            guard.progress = *progress;
+                                            guard.train_nll = Some(*train_nll);
+                                            guard.tokens_per_sec = Some(*tok_per_sec);
+                                            if *progress > 0.02 && *progress < 1.0 {
+                                                guard.eta_secs = Some(
+                                                    (elapsed * (1.0 - *progress) / *progress)
+                                                        .max(0.0),
+                                                );
+                                            } else {
+                                                guard.eta_secs = Some(0.0);
+                                            }
+                                        }
+                                        TrainJobEvent::Eval {
+                                            epoch,
+                                            val_nll,
+                                            best_val_nll,
+                                            ..
+                                        } => {
+                                            guard.current_epoch = *epoch;
+                                            guard.val_nll = Some(*val_nll);
+                                            guard.best_val_nll = Some(*best_val_nll);
+                                        }
+                                        TrainJobEvent::Comparison { .. }
+                                        | TrainJobEvent::Completed { .. } => {
+                                            guard.eta_secs = Some(0.0);
+                                        }
                                     }
                                 }
-                                TrainJobEvent::Eval {
-                                    epoch,
-                                    val_nll,
-                                    best_val_nll,
-                                    ..
-                                } => {
-                                    guard.current_epoch = *epoch;
-                                    guard.val_nll = Some(*val_nll);
-                                    guard.best_val_nll = Some(*best_val_nll);
-                                }
-                                TrainJobEvent::Comparison { .. }
-                                | TrainJobEvent::Completed { .. } => {
-                                    guard.eta_secs = Some(0.0);
-                                }
-                            }
-                        }
-                        let _ = tx_cb.send(ev);
-                    },
-                )
-                .map_err(|e| e.to_string())
+                                let _ = tx_cb.send(ev);
+                            },
+                        )
+                        .map_err(|e| e.to_string())
+                    }
+                }
             })();
 
             if let Ok(mut guard) = state_arc.write() {
@@ -2300,9 +2365,29 @@ async fn start_train_job(
                         } else {
                             1.0
                         };
+                        record_train_run_finish(
+                            &job_id_for_db,
+                            if report.cancelled {
+                                "failed"
+                            } else {
+                                "succeeded"
+                            },
+                            &serde_json::json!({
+                                "initialTrainNll": report.initial_train_nll,
+                                "finalTrainNll": report.final_train_nll,
+                                "bestValNll": report.best_val_nll,
+                                "elapsedSecs": report.elapsed_secs,
+                                "stepsCompleted": report.steps_completed,
+                            }),
+                        );
                         guard.report = Some(report);
                     }
                     Err(err) => {
+                        record_train_run_finish(
+                            &job_id_for_db,
+                            "failed",
+                            &serde_json::json!({ "error": err }),
+                        );
                         guard.status = "failed".to_owned();
                         guard.error = Some(err);
                     }
@@ -2432,10 +2517,11 @@ async fn create_session(
         Ok(q) => q,
         Err(e) => return e.into_response(),
     };
-    let model_dir = match resolve_model_path(&req.model, &state.train.config.allowed_model_roots) {
-        Ok(p) => p,
-        Err(e) => return e.into_response(),
-    };
+    let model_dir =
+        match resolve_model_path_async(&req.model, &state.train.config.allowed_model_roots).await {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        };
     let resume_dir = match &req.resume_dir {
         Some(raw) => match resolve_output_dir(
             raw,
@@ -2595,13 +2681,493 @@ struct TrainRunHistoryRow {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn read_train_runs_sync(limit: usize) -> Result<Vec<TrainRunHistoryRow>, String> {
-    let path = if let Some(custom) = std::env::var_os("TENSA_TRAIN_DB") {
+fn train_runs_db_path() -> PathBuf {
+    if let Some(custom) = std::env::var_os("TENSA_TRAIN_DB") {
         PathBuf::from(custom)
     } else {
         let base = dirs::data_local_dir().unwrap_or_else(|| PathBuf::from("."));
         base.join("tensa").join("train_runs.db")
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn open_train_runs_db_rw() -> Option<rusqlite::Connection> {
+    let path = train_runs_db_path();
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let conn = rusqlite::Connection::open(&path).ok()?;
+    let _ = conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS train_runs (
+             run_id TEXT PRIMARY KEY,
+             mode TEXT NOT NULL,
+             target TEXT NOT NULL,
+             model TEXT NOT NULL,
+             quant TEXT NOT NULL,
+             rank INTEGER NOT NULL,
+             status TEXT NOT NULL,
+             out_dir TEXT NOT NULL,
+             metrics_json TEXT NOT NULL,
+             started_at INTEGER NOT NULL,
+             finished_at INTEGER
+         );
+         CREATE INDEX IF NOT EXISTS idx_train_runs_started ON train_runs(started_at DESC);",
+    );
+    Some(conn)
+}
+
+fn record_train_run_start(
+    run_id: &str,
+    mode: &str,
+    model: &str,
+    quant: &str,
+    rank: usize,
+    out_dir: &FsPath,
+) {
+    let Some(conn) = open_train_runs_db_rw() else {
+        return;
     };
+    let started_at = i64::try_from(now_unix_s()).unwrap_or(0);
+    let rank_i64 = i64::try_from(rank).unwrap_or(0);
+    let _ = conn.execute(
+        "INSERT OR REPLACE INTO train_runs
+         (run_id, mode, target, model, quant, rank, status, out_dir, metrics_json, started_at, \
+         finished_at)
+         VALUES (?1, ?2, 'local', ?3, ?4, ?5, 'running', ?6, '{}', ?7, NULL)",
+        rusqlite::params![
+            run_id,
+            mode,
+            model,
+            quant,
+            rank_i64,
+            out_dir.display().to_string(),
+            started_at
+        ],
+    );
+}
+
+fn record_train_run_finish(run_id: &str, status: &str, metrics: &serde_json::Value) {
+    let Some(conn) = open_train_runs_db_rw() else {
+        return;
+    };
+    let finished_at = i64::try_from(now_unix_s()).unwrap_or(0);
+    let metrics_str = serde_json::to_string(metrics).unwrap_or_else(|_| "{}".to_owned());
+    let _ = conn.execute(
+        "UPDATE train_runs SET status = ?1, metrics_json = ?2, finished_at = ?3 WHERE run_id = ?4",
+        rusqlite::params![status, metrics_str, finished_at, run_id],
+    );
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss
+)]
+fn run_studio_dpo_job(
+    model: Arc<CausalLmModel<tensa::DefaultBackend>>,
+    data_file: &FsPath,
+    out_dir: &FsPath,
+    model_label: &str,
+    quant_label: &str,
+    cfg: &SftJobConfig,
+    max_seq_len: usize,
+    eos: Option<u32>,
+    started: Instant,
+    state_arc: &Arc<RwLock<TrainJobInfo>>,
+    events_tx: &broadcast::Sender<TrainJobEvent>,
+    cancel_flag: &AtomicBool,
+) -> Result<SftJobReport, String> {
+    let pairs = load_dpo_jsonl(data_file, model.tokenizer(), eos, max_seq_len)
+        .map_err(|e| format!("DPO dataset load failed: {e}"))?;
+    let mut trainer = CausalLoraTrainer::new(
+        Arc::clone(&model),
+        CausalLoraConfig {
+            rank: cfg.rank,
+            alpha: cfg.alpha,
+            targets: LoraTarget::all(),
+            weight_decay: cfg.weight_decay,
+            lora_plus_b_lr_ratio: cfg.lora_plus,
+            optimizer_8bit: cfg.optim_8bit,
+            seed: cfg.seed,
+            ..CausalLoraConfig::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let batch_size = cfg.batch_size.clamp(1, 4);
+    let total_steps = pairs.len().div_ceil(batch_size) * cfg.epochs;
+    let metrics_writer = MetricsWriter::create(out_dir).ok();
+    let mut watchdog = RlCollapseMonitor::new(0);
+    let mut order: Vec<usize> = (0..pairs.len()).collect();
+    let mut initial_loss = None;
+    let mut last_loss = 0.0_f64;
+    let mut cancelled = false;
+    let mut epochs_completed = 0_usize;
+
+    let _ = events_tx.send(TrainJobEvent::Started {
+        model_type: model.config().model_type.clone(),
+        train_examples: pairs.len(),
+        val_examples: 0,
+        total_steps,
+        epochs: cfg.epochs,
+        rank: cfg.rank,
+    });
+
+    for epoch in 0..cfg.epochs {
+        if cancel_flag.load(Ordering::Acquire) {
+            cancelled = true;
+            break;
+        }
+        let mut rng = SplitMix64::new(cfg.seed.wrapping_add(epoch as u64 + 1));
+        rng.shuffle(&mut order);
+        for chunk in order.chunks(batch_size) {
+            if cancel_flag.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
+            let refs: Vec<_> = chunk.iter().filter_map(|&i| pairs.get(i)).collect();
+            let st = dpo_step_batch(&mut trainer, &refs, 0.1, cfg.lr).map_err(|e| e.to_string())?;
+            if initial_loss.is_none() {
+                initial_loss = Some(st.mean_loss);
+            }
+            last_loss = st.mean_loss;
+            let warnings = watchdog.check_dpo(st.mean_margin);
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(st.optim.step, epoch + 1, "dpo");
+                rec.nll = Some(st.mean_loss);
+                rec.lr = Some(st.optim.lr);
+                rec.grad_norm = Some(f64::from(st.optim.grad_norm));
+                rec.reward_margin = Some(st.mean_margin);
+                rec.warnings = warnings;
+                let _ = mw.append(&rec);
+            }
+            let progress = ((st.optim.step as f64) / (total_steps.max(1) as f64)).clamp(0.0, 1.0);
+            let elapsed = started.elapsed().as_secs_f64();
+            if let Ok(mut g) = state_arc.write() {
+                g.current_epoch = epoch + 1;
+                g.step = st.optim.step;
+                g.total_steps = total_steps;
+                g.progress = progress;
+                g.train_nll = Some(st.mean_loss);
+                g.elapsed_secs = Some(elapsed);
+                g.eta_secs = if progress > 0.02 && progress < 1.0 {
+                    Some((elapsed * (1.0 - progress) / progress).max(0.0))
+                } else {
+                    Some(0.0)
+                };
+            }
+            let _ = events_tx.send(TrainJobEvent::Step {
+                epoch: epoch + 1,
+                epochs: cfg.epochs,
+                step: st.optim.step,
+                total_steps,
+                progress,
+                lr: st.optim.lr,
+                train_nll: st.mean_loss,
+                grad_norm: f64::from(st.optim.grad_norm),
+                tok_per_sec: 0.0,
+            });
+        }
+        if cancelled {
+            break;
+        }
+        epochs_completed = epoch + 1;
+    }
+
+    let saved_metrics = metrics_writer
+        .as_ref()
+        .and_then(MetricsWriter::snapshot_bytes);
+    trainer
+        .export_peft(out_dir, "studio-dpo")
+        .map_err(|e| e.to_string())?;
+    if let (Some(mw), Some(bytes)) = (&metrics_writer, saved_metrics.as_deref()) {
+        let _ = mw.restore_bytes(bytes);
+    }
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    let _ = write_model_card(
+        out_dir,
+        &ModelCardSpec {
+            mode: "dpo".to_owned(),
+            base_model: model_label.to_owned(),
+            quant: quant_label.to_owned(),
+            rank: cfg.rank,
+            alpha: cfg.alpha,
+            epochs: epochs_completed,
+            steps: trainer.step(),
+            lr: cfg.lr,
+            train_examples: pairs.len(),
+            val_examples: 0,
+            initial_loss: initial_loss.unwrap_or(last_loss),
+            final_loss: last_loss,
+            best_val_nll: None,
+            elapsed_secs,
+            comparisons: Vec::new(),
+        },
+    );
+    let report = SftJobReport {
+        model_type: model.config().model_type.clone(),
+        out_dir: out_dir.display().to_string(),
+        train_examples: pairs.len(),
+        val_examples: 0,
+        steps_completed: trainer.step(),
+        epochs_completed,
+        early_stopped: false,
+        cancelled,
+        initial_train_nll: initial_loss.unwrap_or(last_loss),
+        final_train_nll: last_loss,
+        initial_val_nll: None,
+        best_val_nll: None,
+        elapsed_secs,
+        comparisons: Vec::new(),
+    };
+    let _ = std::fs::write(
+        out_dir.join("eval_report.json"),
+        serde_json::to_vec_pretty(&report).unwrap_or_default(),
+    );
+    let _ = events_tx.send(TrainJobEvent::Completed {
+        out_dir: report.out_dir.clone(),
+        final_train_nll: last_loss,
+        best_val_nll: None,
+        elapsed_secs,
+        comparisons: Vec::new(),
+    });
+    Ok(report)
+}
+
+#[allow(
+    clippy::disallowed_methods,
+    clippy::too_many_arguments,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+fn run_studio_grpo_job(
+    model: Arc<CausalLmModel<tensa::DefaultBackend>>,
+    data_file: &FsPath,
+    out_dir: &FsPath,
+    model_label: &str,
+    quant_label: &str,
+    cfg: &SftJobConfig,
+    max_seq_len: usize,
+    reward_spec: Option<&str>,
+    started: Instant,
+    state_arc: &Arc<RwLock<TrainJobInfo>>,
+    events_tx: &broadcast::Sender<TrainJobEvent>,
+    cancel_flag: &AtomicBool,
+) -> Result<SftJobReport, String> {
+    let prompts = load_grpo_jsonl(data_file, model.tokenizer(), max_seq_len.min(256))
+        .map_err(|e| format!("GRPO dataset load failed: {e}"))?;
+    let verifier = RewardVerifier::from_spec(reward_spec.unwrap_or("exact"), 5000)
+        .map_err(|e| format!("invalid reward spec: {e}"))?;
+    let lora_tr = CausalLoraTrainer::new(
+        Arc::clone(&model),
+        CausalLoraConfig {
+            rank: cfg.rank,
+            alpha: cfg.alpha,
+            targets: LoraTarget::all(),
+            weight_decay: cfg.weight_decay,
+            lora_plus_b_lr_ratio: cfg.lora_plus,
+            optimizer_8bit: cfg.optim_8bit,
+            seed: cfg.seed,
+            ..CausalLoraConfig::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+    let max_new_tokens = 48_usize;
+    let mut grpo = GenerativeGrpoTrainer::new(
+        lora_tr,
+        GenerativeGrpoConfig {
+            group_size: 4,
+            advantage_mode: AdvantageMode::Rloo,
+            kl_coef: 0.04,
+            ppo_epochs: 1,
+            sampling: SamplingParams {
+                max_new_tokens,
+                temperature: 0.9,
+                top_k: 0,
+                top_p: 0.95,
+                stop_token_ids: model.config().eos_token_ids.clone(),
+            },
+            seed: cfg.seed,
+            ..GenerativeGrpoConfig::default()
+        },
+    )
+    .map_err(|e| e.to_string())?;
+
+    let batch_size = cfg.batch_size.clamp(1, 2);
+    let total_steps = prompts.len().div_ceil(batch_size) * cfg.epochs;
+    let metrics_writer = MetricsWriter::create(out_dir).ok();
+    let mut watchdog = RlCollapseMonitor::new(max_new_tokens);
+    let mut order: Vec<usize> = (0..prompts.len()).collect();
+    let mut initial_loss = None;
+    let mut last_loss = 0.0_f64;
+    let mut cancelled = false;
+    let mut epochs_completed = 0_usize;
+
+    let _ = events_tx.send(TrainJobEvent::Started {
+        model_type: model.config().model_type.clone(),
+        train_examples: prompts.len(),
+        val_examples: 0,
+        total_steps,
+        epochs: cfg.epochs,
+        rank: cfg.rank,
+    });
+
+    for epoch in 0..cfg.epochs {
+        if cancel_flag.load(Ordering::Acquire) {
+            cancelled = true;
+            break;
+        }
+        let mut rng = SplitMix64::new(cfg.seed.wrapping_add(epoch as u64 + 1));
+        rng.shuffle(&mut order);
+        for chunk in order.chunks(batch_size) {
+            if cancel_flag.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
+            let p_slices: Vec<&[u32]> = chunk
+                .iter()
+                .filter_map(|&i| prompts.get(i))
+                .map(|p| p.prompt_ids.as_slice())
+                .collect();
+            let p_texts: Vec<&str> = chunk
+                .iter()
+                .filter_map(|&i| prompts.get(i))
+                .map(|p| p.prompt.as_str())
+                .collect();
+            let answers: Vec<&str> = chunk
+                .iter()
+                .filter_map(|&i| prompts.get(i))
+                .map(|p| p.answer.as_str())
+                .collect();
+            let tok_ref = Arc::clone(&model);
+            let st = grpo
+                .step_batch(&p_slices, cfg.lr, |pi, comp_ids| {
+                    let decoded = tok_ref
+                        .tokenizer()
+                        .decode(comp_ids, true)
+                        .unwrap_or_default();
+                    let p_txt = p_texts.get(pi).copied().unwrap_or("");
+                    let ans = answers.get(pi).copied().unwrap_or("");
+                    verifier.score(p_txt, &decoded, ans).unwrap_or(0.0) as f32
+                })
+                .map_err(|e| e.to_string())?;
+            if initial_loss.is_none() {
+                initial_loss = Some(st.mean_loss);
+            }
+            last_loss = st.mean_loss;
+            let warnings = watchdog.check_grpo(st.mean_kl, st.mean_entropy, st.mean_completion_len);
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(st.optim.step, epoch + 1, "grpo");
+                rec.nll = Some(st.mean_loss);
+                rec.lr = Some(st.optim.lr);
+                rec.grad_norm = Some(f64::from(st.optim.grad_norm));
+                rec.reward_mean = Some(st.mean_reward);
+                rec.kl = Some(st.mean_kl);
+                rec.entropy = Some(st.mean_entropy);
+                rec.mean_gen_len = Some(st.mean_completion_len);
+                rec.warnings = warnings;
+                let _ = mw.append(&rec);
+            }
+            let progress = ((st.optim.step as f64) / (total_steps.max(1) as f64)).clamp(0.0, 1.0);
+            let elapsed = started.elapsed().as_secs_f64();
+            if let Ok(mut g) = state_arc.write() {
+                g.current_epoch = epoch + 1;
+                g.step = st.optim.step;
+                g.total_steps = total_steps;
+                g.progress = progress;
+                g.train_nll = Some(st.mean_loss);
+                g.elapsed_secs = Some(elapsed);
+                g.eta_secs = if progress > 0.02 && progress < 1.0 {
+                    Some((elapsed * (1.0 - progress) / progress).max(0.0))
+                } else {
+                    Some(0.0)
+                };
+            }
+            let _ = events_tx.send(TrainJobEvent::Step {
+                epoch: epoch + 1,
+                epochs: cfg.epochs,
+                step: st.optim.step,
+                total_steps,
+                progress,
+                lr: st.optim.lr,
+                train_nll: st.mean_loss,
+                grad_norm: f64::from(st.optim.grad_norm),
+                tok_per_sec: 0.0,
+            });
+        }
+        if cancelled {
+            break;
+        }
+        epochs_completed = epoch + 1;
+    }
+
+    let saved_metrics = metrics_writer
+        .as_ref()
+        .and_then(MetricsWriter::snapshot_bytes);
+    grpo.trainer()
+        .export_peft(out_dir, "studio-grpo")
+        .map_err(|e| e.to_string())?;
+    if let (Some(mw), Some(bytes)) = (&metrics_writer, saved_metrics.as_deref()) {
+        let _ = mw.restore_bytes(bytes);
+    }
+    let elapsed_secs = started.elapsed().as_secs_f64();
+    let _ = write_model_card(
+        out_dir,
+        &ModelCardSpec {
+            mode: "grpo".to_owned(),
+            base_model: model_label.to_owned(),
+            quant: quant_label.to_owned(),
+            rank: cfg.rank,
+            alpha: cfg.alpha,
+            epochs: epochs_completed,
+            steps: grpo.trainer().step(),
+            lr: cfg.lr,
+            train_examples: prompts.len(),
+            val_examples: 0,
+            initial_loss: initial_loss.unwrap_or(last_loss),
+            final_loss: last_loss,
+            best_val_nll: None,
+            elapsed_secs,
+            comparisons: Vec::new(),
+        },
+    );
+    let report = SftJobReport {
+        model_type: model.config().model_type.clone(),
+        out_dir: out_dir.display().to_string(),
+        train_examples: prompts.len(),
+        val_examples: 0,
+        steps_completed: grpo.trainer().step(),
+        epochs_completed,
+        early_stopped: false,
+        cancelled,
+        initial_train_nll: initial_loss.unwrap_or(last_loss),
+        final_train_nll: last_loss,
+        initial_val_nll: None,
+        best_val_nll: None,
+        elapsed_secs,
+        comparisons: Vec::new(),
+    };
+    let _ = std::fs::write(
+        out_dir.join("eval_report.json"),
+        serde_json::to_vec_pretty(&report).unwrap_or_default(),
+    );
+    let _ = events_tx.send(TrainJobEvent::Completed {
+        out_dir: report.out_dir.clone(),
+        final_train_nll: last_loss,
+        best_val_nll: None,
+        elapsed_secs,
+        comparisons: Vec::new(),
+    });
+    Ok(report)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn read_train_runs_sync(limit: usize) -> Result<Vec<TrainRunHistoryRow>, String> {
+    let path = train_runs_db_path();
     if !path.is_file() {
         return Ok(Vec::new());
     }
@@ -3732,6 +4298,328 @@ async fn push_train_artifact(
         Err(e) => {
             TrainApiError::bad_request(format!("HuggingFace push failed: {e}")).into_response()
         }
+    }
+}
+
+/// `GET /v1/train/runs/{id}/details` — replays persisted `metrics.jsonl` curves and
+/// `eval_report.json` Before/After samples for any historical run recorded in `train_runs.db`.
+#[allow(clippy::disallowed_methods)]
+async fn get_train_run_details(Path(id): Path<String>) -> Response {
+    if let Err(e) = validate_identifier(&id, "run id") {
+        return e.into_response();
+    }
+    let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let db_path = train_runs_db_path();
+        if !db_path.is_file() {
+            return Err(format!("run `{id}` not found"));
+        }
+        let conn = rusqlite::Connection::open_with_flags(
+            &db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| e.to_string())?;
+        let out_dir: String = conn
+            .query_row(
+                "SELECT out_dir FROM train_runs WHERE run_id = ?1",
+                rusqlite::params![id],
+                |row| row.get(0),
+            )
+            .map_err(|_| format!("run `{id}` not found"))?;
+        let dir = PathBuf::from(&out_dir);
+        let mut metrics = Vec::new();
+        if let Ok(raw) = std::fs::read_to_string(dir.join("metrics.jsonl")) {
+            for line in raw.lines().take(2000) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+                    metrics.push(val);
+                }
+            }
+        }
+        let report: Option<serde_json::Value> =
+            std::fs::read_to_string(dir.join("eval_report.json"))
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok());
+        Ok(serde_json::json!({
+            "runId": id,
+            "outDir": out_dir,
+            "metrics": metrics,
+            "report": report,
+        }))
+    })
+    .await;
+
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => TrainApiError::not_found(e).into_response(),
+        Err(e) => TrainApiError::internal(format!("details task failed: {e}")).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SynthDatasetRequest {
+    idea: String,
+    count: Option<usize>,
+    api_base: Option<String>,
+    api_model: Option<String>,
+    api_key: Option<String>,
+    seed_examples: Option<String>,
+}
+
+fn parse_synth_jsonl_pairs(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim().trim_start_matches('-').trim();
+        if t.starts_with('{')
+            && t.ends_with('}')
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(t)
+            && let (Some(p), Some(c)) = (
+                v.get("prompt")
+                    .or_else(|| v.get("question"))
+                    .and_then(serde_json::Value::as_str),
+                v.get("completion")
+                    .or_else(|| v.get("answer"))
+                    .or_else(|| v.get("output"))
+                    .and_then(serde_json::Value::as_str),
+            )
+        {
+            out.push((p.to_owned(), c.to_owned()));
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    if let (Some(l), Some(r)) = (raw.find('['), raw.rfind(']'))
+        && l < r
+        && let Ok(serde_json::Value::Array(arr)) = serde_json::from_str(&raw[l..=r])
+    {
+        for v in arr {
+            if let (Some(p), Some(c)) = (
+                v.get("prompt")
+                    .or_else(|| v.get("question"))
+                    .and_then(serde_json::Value::as_str),
+                v.get("completion")
+                    .or_else(|| v.get("answer"))
+                    .or_else(|| v.get("output"))
+                    .and_then(serde_json::Value::as_str),
+            ) {
+                out.push((p.to_owned(), c.to_owned()));
+            }
+        }
+    }
+    out
+}
+
+/// `POST /v1/train/synth` — generates clean, deduplicated SFT JSONL pairs from a plain-language
+/// idea via an OpenAI-compatible endpoint (defaults to `OPENAI_API_KEY` + OpenAI API, or a local
+/// `tensa serve` `/v1` endpoint when configured).
+async fn synth_train_dataset(Json(req): Json<SynthDatasetRequest>) -> Response {
+    let idea = req.idea.trim();
+    if idea.is_empty() || idea.len() > 4096 {
+        return TrainApiError::bad_request("`idea` must be 1..=4096 bytes").into_response();
+    }
+    let count = req.count.unwrap_or(20).clamp(1, 200);
+    let api_key = req
+        .api_key
+        .filter(|k| !k.trim().is_empty())
+        .or_else(|| {
+            std::env::var("OPENAI_API_KEY")
+                .ok()
+                .filter(|k| !k.trim().is_empty())
+        })
+        .unwrap_or_default();
+    let api_base = req
+        .api_base
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if api_key.is_empty() {
+                "http://127.0.0.1:8420/v1".to_owned()
+            } else {
+                "https://api.openai.com/v1".to_owned()
+            }
+        });
+    let api_model = req
+        .api_model
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            if api_base.contains("127.0.0.1") || api_base.contains("localhost") {
+                "qwen4-35b-a3b".to_owned()
+            } else {
+                "gpt-4o-mini".to_owned()
+            }
+        });
+
+    let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(90))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return TrainApiError::internal(format!("HTTP client error: {e}")).into_response();
+        }
+    };
+
+    let seed_ctx = req
+        .seed_examples
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| {
+            format!(
+                "\nStyle seed examples:\n{}\n",
+                s.chars().take(2000).collect::<String>()
+            )
+        })
+        .unwrap_or_default();
+
+    let mut collected: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let batch_n = 10_usize;
+    let max_rounds = (count.div_ceil(batch_n) * 2).clamp(2, 12);
+
+    for round in 0..max_rounds {
+        if collected.len() >= count {
+            break;
+        }
+        let needed = (count - collected.len()).min(batch_n);
+        let user_prompt = format!(
+            "Task goal: {idea}\n{seed_ctx}Generate {needed} diverse, realistic training examples \
+             (batch #{round}). Output ONLY valid JSONL lines (one JSON object per line with \
+             string fields `prompt` and `completion`), with no extra commentary."
+        );
+        let mut http_req = client.post(&url).json(&serde_json::json!({
+            "model": api_model,
+            "temperature": 0.85,
+            "messages": [
+                {"role": "system", "content": "Output ONLY JSONL lines of {\"prompt\":\"...\",\"completion\":\"...\"}."},
+                {"role": "user", "content": user_prompt}
+            ]
+        }));
+        if !api_key.is_empty() {
+            http_req = http_req.bearer_auth(&api_key);
+        }
+        let resp = match http_req.send().await {
+            Ok(r) => r,
+            Err(e) => {
+                return TrainApiError::bad_request(format!(
+                    "failed contacting synthesis API `{url}` (start a local chat model or supply \
+                     an OpenAI-compatible API Base + Key): {e}"
+                ))
+                .into_response();
+            }
+        };
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return TrainApiError::bad_request(format!(
+                "synthesis API returned HTTP {st}: {}",
+                truncate_str_chars(&txt, 240)
+            ))
+            .into_response();
+        }
+        let body: serde_json::Value = match resp.json().await {
+            Ok(v) => v,
+            Err(e) => {
+                return TrainApiError::bad_request(format!("invalid synthesis JSON: {e}"))
+                    .into_response();
+            }
+        };
+        let content = body["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("");
+        for (p, c) in parse_synth_jsonl_pairs(content) {
+            let key = p.trim().to_ascii_lowercase();
+            if !key.is_empty() && !c.trim().is_empty() && seen.insert(key) {
+                collected.push((p, c));
+                if collected.len() >= count {
+                    break;
+                }
+            }
+        }
+    }
+
+    if collected.is_empty() {
+        return TrainApiError::bad_request(
+            "synthesis model returned 0 valid JSONL examples; try clarifying your idea or using a \
+             stronger API model",
+        )
+        .into_response();
+    }
+
+    let mut jsonl = String::new();
+    for (p, c) in &collected {
+        if let Ok(line) = serde_json::to_string(&serde_json::json!({
+            "prompt": p,
+            "completion": c,
+        })) {
+            jsonl.push_str(&line);
+            jsonl.push('\n');
+        }
+    }
+
+    Json(serde_json::json!({
+        "count": collected.len(),
+        "jsonl": jsonl,
+    }))
+    .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MergeAdapterRequest {
+    model: String,
+    adapter_dir: String,
+    out_dir: String,
+}
+
+/// `POST /v1/train/merge` — offline zero-GPU-VRAM merge of a trained PEFT LoRA adapter into a
+/// standalone Hugging Face safetensors model directory.
+async fn merge_train_adapter(
+    State(state): State<TensaServerState>,
+    Json(req): Json<MergeAdapterRequest>,
+) -> Response {
+    let model_dir =
+        match resolve_model_path_async(&req.model, &state.train.config.allowed_model_roots).await {
+            Ok(p) => p,
+            Err(e) => return e.into_response(),
+        };
+    let adapter_dir = match resolve_output_dir(
+        &req.adapter_dir,
+        "adapterDir",
+        state.train.config.allowed_output_root.as_deref(),
+        true,
+    ) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let out_dir = match resolve_output_dir(
+        &req.out_dir,
+        "outDir",
+        state.train.config.allowed_output_root.as_deref(),
+        false,
+    ) {
+        Ok(p) => p,
+        Err(e) => return e.into_response(),
+    };
+    let out_display = out_dir.display().to_string();
+
+    let res = tokio::task::spawn_blocking(move || {
+        merge_peft_to_safetensors(&model_dir, &adapter_dir, &out_dir)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(report)) => Json(serde_json::json!({
+            "outDir": out_display,
+            "shardsWritten": report.shards_written,
+            "fusedProjections": report.fused_projections,
+            "totalTensors": report.total_tensors,
+            "totalBytes": report.total_bytes,
+            "rank": report.rank,
+            "scale": report.scale,
+        }))
+        .into_response(),
+        Ok(Err(e)) => TrainApiError::bad_request(format!("merge failed: {e}")).into_response(),
+        Err(e) => TrainApiError::internal(format!("merge worker panicked: {e}")).into_response(),
     }
 }
 

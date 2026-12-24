@@ -209,6 +209,159 @@ struct HfTreeEntry {
     path: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct HfModelInfo {
+    sha: String,
+    #[serde(default)]
+    siblings: Vec<HfModelSibling>,
+}
+
+#[derive(Debug, Deserialize)]
+struct HfModelSibling {
+    rfilename: String,
+}
+
+/// Default Hugging Face model hub cache root (`~/.cache/huggingface/hub`).
+#[must_use]
+pub fn default_hf_models_cache_root() -> PathBuf {
+    if let Ok(dir) = std::env::var("HF_HUB_CACHE")
+        && !dir.trim().is_empty()
+    {
+        return PathBuf::from(dir);
+    }
+    if let Ok(home) = std::env::var("HF_HOME")
+        && !home.trim().is_empty()
+    {
+        return PathBuf::from(home).join("hub");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".cache")
+            .join("huggingface")
+            .join("hub");
+    }
+    std::env::temp_dir().join("tensa-hf-hub")
+}
+
+fn should_fetch_causal_lm_file(rel: &str) -> bool {
+    if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
+        return false;
+    }
+    let lower = rel.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "config.json"
+            | "tokenizer.json"
+            | "tokenizer_config.json"
+            | "generation_config.json"
+            | "special_tokens_map.json"
+            | "chat_template.jinja"
+            | "vocab.json"
+            | "merges.txt"
+    ) || lower.ends_with(".safetensors")
+        || lower.ends_with(".safetensors.index.json")
+}
+
+/// Downloads a Hugging Face Causal LM checkpoint into standard
+/// `~/.cache/huggingface/hub/models--<org>--<repo>/snapshots/<sha>/` layout (zero Python) when
+/// not already cached locally.
+///
+/// # Errors
+///
+/// Returns an error if `repo_id` is invalid, offline mode is active without a cached snapshot, or
+/// any required file fails to download.
+#[allow(clippy::disallowed_methods)]
+pub async fn download_hf_model_snapshot(
+    repo_id: &str,
+    hub_cache_root: &Path,
+    opts: &HfDatasetPullOptions,
+) -> Result<PathBuf> {
+    validate_hf_repo_id(repo_id)?;
+    let repo_dir = hub_cache_root.join(format!("models--{}", repo_id.replace('/', "--")));
+    let snapshots_dir = repo_dir.join("snapshots");
+
+    // Fast path: reuse any complete existing snapshot on disk.
+    if let Ok(rd) = fs::read_dir(&snapshots_dir) {
+        let mut dirs: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir() && p.join("config.json").is_file() && p.join("tokenizer.json").is_file()
+            })
+            .collect();
+        dirs.sort();
+        if let Some(found) = dirs.pop() {
+            return Ok(found);
+        }
+    }
+
+    if opts.offline {
+        bail!(
+            "model `{repo_id}` is not cached under `{}` and HF_HUB_OFFLINE is active",
+            snapshots_dir.display()
+        );
+    }
+
+    let base_url = parse_endpoint_url(&opts.endpoint)?;
+    let base_str = base_url.as_str().trim_end_matches('/');
+    let client = build_http_client()?;
+
+    let meta_url = format!("{base_str}/api/models/{repo_id}/revision/main");
+    let mut req = client.get(&meta_url);
+    if let Some(ref tok) = opts.token {
+        req = req.header(AUTHORIZATION, bearer_header(tok)?);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed querying model metadata `{meta_url}`"))?;
+    if !resp.status().is_success() {
+        bail!(
+            "HuggingFace model `{repo_id}` metadata returned HTTP {}. Set HF_TOKEN if gated.",
+            resp.status()
+        );
+    }
+    let info: HfModelInfo = resp
+        .json()
+        .await
+        .context("failed parsing HuggingFace model metadata JSON")?;
+    validate_hf_segment("snapshot sha", &info.sha)?;
+
+    let files: Vec<String> = info
+        .siblings
+        .into_iter()
+        .map(|s| s.rfilename)
+        .filter(|r| should_fetch_causal_lm_file(r))
+        .collect();
+    if files.is_empty() {
+        bail!("HuggingFace model `{repo_id}` has no downloadable safetensors/config files");
+    }
+
+    let snap_dir = snapshots_dir.join(&info.sha);
+    tokio::fs::create_dir_all(&snap_dir).await?;
+
+    for rel in &files {
+        let dest = snap_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        if tokio::fs::metadata(&dest)
+            .await
+            .is_ok_and(|m| m.is_file() && m.len() > 0)
+        {
+            continue;
+        }
+        let url = format!("{base_str}/{repo_id}/resolve/{}/{rel}", info.sha);
+        download_shard_atomic(&client, &url, &dest, opts.token.as_ref(), base_str).await?;
+    }
+
+    let refs_dir = repo_dir.join("refs");
+    tokio::fs::create_dir_all(&refs_dir).await?;
+    let _ = tokio::fs::write(refs_dir.join("main"), &info.sha).await;
+
+    Ok(snap_dir)
+}
+
 fn build_http_client() -> Result<Client> {
     Client::builder()
         .connect_timeout(Duration::from_secs(30))
@@ -1285,6 +1438,65 @@ mod tests {
         assert!(guard.commit_ndjson.contains("\"key\":\"file\""));
         assert!(guard.commit_ndjson.contains("\"key\":\"lfsFile\""));
         assert!(!guard.commit_ndjson.contains(".DS_Store"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_should_auto_download_model_snapshot_and_hit_offline_cache() {
+        let app = Router::new()
+            .route(
+                "/api/models/demo/mini-lm/revision/main",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "siblings": [
+                            { "rfilename": "config.json" },
+                            { "rfilename": "tokenizer.json" },
+                            { "rfilename": "model.safetensors" },
+                            { "rfilename": "README.md" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/demo/mini-lm/resolve/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/{file}",
+                get(
+                    |axum::extract::Path(file): axum::extract::Path<String>| async move {
+                        format!("bytes-for-{file}")
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hub_root = tempfile::tempdir().unwrap();
+        let opts = HfDatasetPullOptions {
+            endpoint: format!("http://{addr}"),
+            token: None,
+            cache_root: hub_root.path().to_path_buf(),
+            offline: false,
+            max_shards: 8,
+        };
+
+        let snap1 = download_hf_model_snapshot("demo/mini-lm", hub_root.path(), &opts)
+            .await
+            .unwrap();
+        assert!(snap1.join("config.json").is_file());
+        assert!(snap1.join("tokenizer.json").is_file());
+        assert!(snap1.join("model.safetensors").is_file());
+        assert!(!snap1.join("README.md").exists());
+
+        let mut offline_opts = opts.clone();
+        offline_opts.offline = true;
+        let snap2 = download_hf_model_snapshot("demo/mini-lm", hub_root.path(), &offline_opts)
+            .await
+            .unwrap();
+        assert_eq!(snap1, snap2);
 
         server.abort();
     }
