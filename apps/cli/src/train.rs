@@ -26,11 +26,11 @@ use tensa_lm_train::{
     AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CartridgeConfig,
     CartridgeTrainer, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel, CausalLoraConfig,
     CausalLoraTrainer, ChatMessage, ExternalRewardVerifier, GenerativeGrpoConfig,
-    GenerativeGrpoTrainer, LoraTarget as LmLoraTarget, ModelRouter, ModelRouterConfig, RouterSpec,
-    SamplingParams, SplitMix64, TrainPlanMode, TrainPlanRequest, count_jsonl_examples,
-    dpo_step_batch, estimate_training_plan, extract_truncated_hidden, load_dpo_jsonl,
-    load_grpo_jsonl, load_router_jsonl, load_sft_jsonl_with_template, merge_peft_to_safetensors,
-    pack_examples_by_token_budget, run_with_oom_backoff,
+    GenerativeGrpoTrainer, LoraTarget as LmLoraTarget, ModelRouter, ModelRouterConfig,
+    RewardVerifier, RouterSpec, SamplingParams, SplitMix64, TrainPlanMode, TrainPlanRequest,
+    count_jsonl_examples, dpo_step_batch, estimate_training_plan, extract_truncated_hidden,
+    load_dpo_jsonl, load_grpo_jsonl, load_router_jsonl, load_sft_jsonl_with_template,
+    merge_peft_to_safetensors, pack_examples_by_token_budget, run_with_oom_backoff,
 };
 
 use crate::train_ops::{TrainRunGuard, TrainRunStore, probe_local_vram_budget_bytes};
@@ -163,13 +163,6 @@ pub struct TrainLoraArgs {
     /// Optional cap on number of training examples (useful for smoke runs).
     #[arg(long)]
     pub max_examples: Option<usize>,
-    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
-    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
-    #[arg(long)]
-    pub reward_cmd: Option<String>,
-    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
-    #[arg(long, default_value_t = 5000)]
-    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -208,13 +201,6 @@ pub struct TrainHeadArgs {
     /// Optional cap on number of examples.
     #[arg(long)]
     pub max_examples: Option<usize>,
-    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
-    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
-    #[arg(long)]
-    pub reward_cmd: Option<String>,
-    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
-    #[arg(long, default_value_t = 5000)]
-    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -460,13 +446,6 @@ pub struct TrainDpoArgs {
     /// Optional cap on number of pairs.
     #[arg(long)]
     pub max_examples: Option<usize>,
-    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
-    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
-    #[arg(long)]
-    pub reward_cmd: Option<String>,
-    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
-    #[arg(long, default_value_t = 5000)]
-    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -556,11 +535,15 @@ pub struct TrainGrpoArgs {
     /// Optional cap on number of prompts.
     #[arg(long)]
     pub max_examples: Option<usize>,
+    /// Built-in zero-code reward verifier (`exact`, `contains`, `regex:<pat>`, `json`,
+    /// `json-keys:<k1,k2>`, `json-schema:<path>`, `exit-code:<cmd>`, `cmd:<cmd>`).
+    #[arg(long)]
+    pub reward: Option<String>,
     /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
     /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
     #[arg(long)]
     pub reward_cmd: Option<String>,
-    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
+    /// Hard wall-clock timeout in milliseconds per subprocess reward invocation.
     #[arg(long, default_value_t = 5000)]
     pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
@@ -616,13 +599,6 @@ pub struct TrainRouterArgs {
     /// AdamW learning rate.
     #[arg(long, default_value_t = 5.0e-3)]
     pub lr: f32,
-    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
-    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
-    #[arg(long)]
-    pub reward_cmd: Option<String>,
-    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
-    #[arg(long, default_value_t = 5000)]
-    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -668,13 +644,6 @@ pub struct TrainCartridgeArgs {
     /// Peak AdamW learning rate.
     #[arg(long, default_value_t = 2.0e-2)]
     pub lr: f32,
-    /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
-    /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
-    #[arg(long)]
-    pub reward_cmd: Option<String>,
-    /// Hard wall-clock timeout in milliseconds per `--reward-cmd` invocation.
-    #[arg(long, default_value_t = 5000)]
-    pub reward_timeout_ms: u64,
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
@@ -1799,36 +1768,50 @@ pub fn resolve_causal_lm_dir(spec: &str) -> Result<PathBuf> {
              `gemma-2-2b`, `gemma-3-1b`, `gemma-3-4b`, or `owner/repo`)"
         ),
     };
-    let home = std::env::var_os("HOME")
+    if let Some(hub) = std::env::var_os("HF_HUB_CACHE")
         .map(PathBuf::from)
-        .context("HOME environment variable is unset")?;
-    let hub = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".cache/huggingface/hub"));
-    let snapshots = hub
-        .join(format!("models--{}", repo_id.replace('/', "--")))
-        .join("snapshots");
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(&snapshots)
-        .with_context(|| {
-            format!(
-                "cached snapshot not found under `{}`; pass `--model <LOCAL_DIR>` or download \
-                 `{repo_id}` into HF cache",
-                snapshots.display()
-            )
-        })?
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_dir() && p.join("config.json").is_file() && p.join("tokenizer.json").is_file()
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
         })
-        .collect();
-    dirs.sort();
-    dirs.pop().with_context(|| {
-        format!(
-            "no complete Causal LM snapshot in `{}` (need config.json + tokenizer.json)",
-            snapshots.display()
-        )
-    })
+    {
+        let snapshots = hub
+            .join(format!("models--{}", repo_id.replace('/', "--")))
+            .join("snapshots");
+        if let Ok(rd) = std::fs::read_dir(&snapshots) {
+            let mut dirs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_dir()
+                        && p.join("config.json").is_file()
+                        && p.join("tokenizer.json").is_file()
+                })
+                .collect();
+            dirs.sort();
+            if let Some(found) = dirs.pop() {
+                return Ok(found);
+            }
+        }
+    }
+
+    // Zero-Python automatic download from Hugging Face Hub (resumable, respects HF_HUB_OFFLINE).
+    let opts = crate::hub::HubOptions::from_env(None, false);
+    if opts.offline {
+        bail!(
+            "cached snapshot for `{repo_id}` not found and offline mode is active; run `tensa \
+             pull {spec}` or pass `--model <LOCAL_DIR>`"
+        );
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to initialize async runtime for Hugging Face Hub download")?;
+    let resolved = rt
+        .block_on(crate::hub::resolve_or_download_model(
+            repo_id, None, None, &opts,
+        ))
+        .with_context(|| format!("failed to auto-download `{repo_id}` via Hugging Face Hub"))?;
+    Ok(resolved.model_dir)
 }
 
 fn score_grpo_completion(decoded: &str, expected_answer: &str) -> f32 {
@@ -2445,9 +2428,13 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         },
     )?;
 
-    let external_verifier = match args.reward_cmd {
-        Some(ref cmd) => Some(ExternalRewardVerifier::parse(cmd, args.reward_timeout_ms)?),
-        None => None,
+    let reward_verifier = match (&args.reward, &args.reward_cmd) {
+        (Some(spec), _) => Some(RewardVerifier::from_spec(spec, args.reward_timeout_ms)?),
+        (None, Some(cmd)) => Some(RewardVerifier::External(ExternalRewardVerifier::parse(
+            cmd,
+            args.reward_timeout_ms,
+        )?)),
+        (None, None) => None,
     };
     let total_steps = prompts.len().div_ceil(args.batch) * args.epochs;
     let warmup_steps = (total_steps / 10).max(1);
@@ -2476,7 +2463,7 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
             let step_idx = usize::try_from(grpo.trainer().step()).unwrap_or(usize::MAX);
             let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
             let tok_ref = Arc::clone(&model);
-            let verifier_ref = external_verifier.as_ref();
+            let verifier_ref = reward_verifier.as_ref();
             let st = grpo.step_batch(&prompt_slices, lr, |pi, comp_ids| {
                 let decoded = tok_ref
                     .tokenizer()

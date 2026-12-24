@@ -4971,6 +4971,7 @@ dependencies = [
  "half",
  "minijinja",
  "minijinja-contrib",
+ "regex",
  "safetensors",
  "serde",
  "serde_json",

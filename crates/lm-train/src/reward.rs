@@ -1,28 +1,327 @@
-//! Pluggable external reward / verifier subprocess runner for generative GRPO / RLOO
-//! (`tensa train grpo --reward-cmd "..."`).
+//! Built-in zero-code reward verifiers (`exact`, `contains`, `regex:...`, `json`, `json-keys:...`,
+//! `json-schema:...`, `exit-code:...`) and pluggable external subprocess verifiers (`--reward-cmd`)
+//! for generative GRPO / RLOO.
 //!
 //! Security & reliability invariants:
-//! - Executes commands via **strict argv** (`Command::new(&argv[0]).args(&argv[1..])`), never via
-//!   `sh -c` string concatenation.
-//! - Passes each `(prompt, completion, answer)` payload as one JSON object over `stdin`.
-//! - Parses either a bare floating-point score (e.g. `1.0`) or a JSON object (`{"reward": 1.0}`)
-//!   from `stdout`, rejecting non-finite scores.
-//! - Enforces a hard wall-clock timeout per rollout (`timeout_ms`), killing hung verifier
-//!   subprocesses deterministically.
+//! - Executes subprocesses via **strict argv** (`Command::new(&argv[0]).args(&argv[1..])`), never
+//!   via `sh -c` string concatenation.
+//! - Compiles untrusted regex patterns with explicit `size_limit` and `dfa_size_limit` caps.
+//! - Drains `stdout` and `stderr` concurrently and enforces a hard wall-clock timeout per rollout.
 #![forbid(unsafe_code)]
 
 use std::{
     io::{Read, Write},
+    path::Path,
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
+use regex::{Regex, RegexBuilder};
 use serde::Serialize;
+use serde_json::Value;
 
 use crate::error::{LmTrainError, Result};
 
 const MAX_REWARD_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_REGEX_PATTERN_BYTES: usize = 4096;
+const MAX_SCHEMA_FILE_BYTES: u64 = 1024 * 1024;
 const POLL_INTERVAL_MS: u64 = 10;
+
+/// Unified reward verifier for generative GRPO / RLOO (`--reward <SPEC>` or `--reward-cmd <CMD>`).
+#[derive(Debug, Clone)]
+pub enum RewardVerifier {
+    /// Exact trimmed match (also extracts `#### <ans>` or `\boxed{<ans>}` when present).
+    Exact,
+    /// Case-insensitive substring match against `answer`.
+    Contains,
+    /// Linear-time regular expression match against completion (`regex:<pattern>`).
+    Regex(Regex),
+    /// Valid JSON completion (strips optional markdown ````json ... ```` fences).
+    JsonValid {
+        /// Optional top-level keys that must exist on a JSON object.
+        required_keys: Vec<String>,
+    },
+    /// Valid JSON conforming to a loaded JSON Schema (`json-schema:<path>`).
+    JsonSchema(Value),
+    /// Strict-argv command piping `completion` to stdin; exit 0 => `1.0`, non-zero => `0.0`.
+    ExitCode(ExternalRewardVerifier),
+    /// Strict-argv command reading JSON `{"prompt","completion","answer"}` and printing float/JSON.
+    External(ExternalRewardVerifier),
+}
+
+impl RewardVerifier {
+    /// Parses a human-friendly `--reward` specification:
+    /// - `"exact"` — exact match (supports `#### <ans>` and `\boxed{<ans>}`)
+    /// - `"contains"` — case-insensitive substring match
+    /// - `"regex:<pattern>"` — regex match on completion
+    /// - `"json"` — valid JSON (fenced or bare)
+    /// - `"json-keys:k1,k2"` — valid JSON object containing all listed keys
+    /// - `"json-schema:<path>"` — valid JSON matching schema file
+    /// - `"exit-code:<cmd>"` — subprocess exit code 0 => 1.0, else 0.0
+    /// - `"cmd:<cmd>"` — external subprocess returning float or `{"reward": f64}`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError::InvalidInput`] on unknown spec, invalid regex, missing schema, or
+    /// malformed command.
+    #[allow(clippy::disallowed_methods)]
+    pub fn from_spec(spec: &str, timeout_ms: u64) -> Result<Self> {
+        let trimmed = spec.trim();
+        if trimmed.eq_ignore_ascii_case("exact") {
+            return Ok(Self::Exact);
+        }
+        if trimmed.eq_ignore_ascii_case("contains") {
+            return Ok(Self::Contains);
+        }
+        if trimmed.eq_ignore_ascii_case("json") {
+            return Ok(Self::JsonValid {
+                required_keys: Vec::new(),
+            });
+        }
+        if let Some(keys_raw) = trimmed.strip_prefix("json-keys:") {
+            let keys: Vec<String> = keys_raw
+                .split(',')
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if keys.is_empty() {
+                return Err(LmTrainError::InvalidInput(
+                    "json-keys:<k1,k2> requires at least one key name".to_owned(),
+                ));
+            }
+            return Ok(Self::JsonValid {
+                required_keys: keys,
+            });
+        }
+        if let Some(pat) = trimmed.strip_prefix("regex:") {
+            if pat.is_empty() || pat.len() > MAX_REGEX_PATTERN_BYTES {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "regex pattern length must be in 1..={MAX_REGEX_PATTERN_BYTES}"
+                )));
+            }
+            let re = RegexBuilder::new(pat)
+                .size_limit(1024 * 1024)
+                .dfa_size_limit(1024 * 1024)
+                .build()
+                .map_err(|e| LmTrainError::InvalidInput(format!("invalid regex `{pat}`: {e}")))?;
+            return Ok(Self::Regex(re));
+        }
+        if let Some(schema_path) = trimmed.strip_prefix("json-schema:") {
+            let p = Path::new(schema_path.trim());
+            let meta = std::fs::metadata(p)?;
+            if !meta.is_file() || meta.len() > MAX_SCHEMA_FILE_BYTES {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "json-schema `{}` must be a regular file <= {MAX_SCHEMA_FILE_BYTES} bytes",
+                    p.display()
+                )));
+            }
+            let text = std::fs::read_to_string(p)?;
+            let schema: Value = serde_json::from_str(&text)?;
+            return Ok(Self::JsonSchema(schema));
+        }
+        if let Some(cmd) = trimmed.strip_prefix("exit-code:") {
+            return Ok(Self::ExitCode(ExternalRewardVerifier::parse(
+                cmd, timeout_ms,
+            )?));
+        }
+        if let Some(cmd) = trimmed.strip_prefix("cmd:") {
+            return Ok(Self::External(ExternalRewardVerifier::parse(
+                cmd, timeout_ms,
+            )?));
+        }
+        Err(LmTrainError::InvalidInput(format!(
+            "unknown --reward spec `{trimmed}` (supported: exact, contains, regex:<pat>, json, \
+             json-keys:<k1,k2>, json-schema:<path>, exit-code:<cmd>, cmd:<cmd>)"
+        )))
+    }
+
+    /// Scores one `(prompt, completion, answer)` rollout in `[-inf, +inf]` (built-ins return `0.0`
+    /// or `1.0`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates subprocess spawn/timeout errors for external verifiers.
+    pub fn score(&self, prompt: &str, completion: &str, answer: &str) -> Result<f64> {
+        match self {
+            Self::Exact => Ok(score_exact(completion, answer)),
+            Self::Contains => {
+                let ans = answer.trim().to_ascii_lowercase();
+                if ans.is_empty() {
+                    return Ok(0.0);
+                }
+                Ok(if completion.to_ascii_lowercase().contains(&ans) {
+                    1.0
+                } else {
+                    0.0
+                })
+            }
+            Self::Regex(re) => Ok(if re.is_match(completion) { 1.0 } else { 0.0 }),
+            Self::JsonValid { required_keys } => {
+                let Some(val) = parse_completion_json(completion) else {
+                    return Ok(0.0);
+                };
+                if required_keys.is_empty() {
+                    return Ok(1.0);
+                }
+                let ok = val
+                    .as_object()
+                    .is_some_and(|obj| required_keys.iter().all(|k| obj.contains_key(k)));
+                Ok(if ok { 1.0 } else { 0.0 })
+            }
+            Self::JsonSchema(schema) => {
+                let Some(val) = parse_completion_json(completion) else {
+                    return Ok(0.0);
+                };
+                Ok(if validate_json_schema(&val, schema, 0) {
+                    1.0
+                } else {
+                    0.0
+                })
+            }
+            Self::ExitCode(ext) => ext.score_exit_code(completion),
+            Self::External(ext) => ext.score(prompt, completion, answer),
+        }
+    }
+}
+
+fn score_exact(completion: &str, answer: &str) -> f64 {
+    let ans = answer.trim();
+    if ans.is_empty() {
+        return 0.0;
+    }
+    let comp = completion.trim();
+    if comp.eq_ignore_ascii_case(ans) {
+        return 1.0;
+    }
+    if let Some((_, tail)) = comp.rsplit_once("####")
+        && tail.trim().eq_ignore_ascii_case(ans)
+    {
+        return 1.0;
+    }
+    if let Some(idx) = comp.rfind("\\boxed{") {
+        let rest = &comp[idx + "\\boxed{".len()..];
+        if let Some(end) = rest.find('}')
+            && rest[..end].trim().eq_ignore_ascii_case(ans)
+        {
+            return 1.0;
+        }
+    }
+    0.0
+}
+
+fn parse_completion_json(completion: &str) -> Option<Value> {
+    let trimmed = completion.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    // Extract from ```json ... ``` or ``` ... ``` markdown fence
+    if let Some(start) = trimmed.find("```") {
+        let after = &trimmed[start + 3..];
+        let body = after
+            .strip_prefix("json")
+            .or_else(|| after.strip_prefix("JSON"))
+            .unwrap_or(after);
+        if let Some(end) = body.find("```") {
+            let candidate = body[..end].trim();
+            if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+                return Some(v);
+            }
+        }
+    }
+    // Fallback: slice outermost `{ ... }` or `[ ... ]`
+    if let (Some(l), Some(r)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && l < r
+        && let Ok(v) = serde_json::from_str::<Value>(&trimmed[l..=r])
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn validate_json_schema(val: &Value, schema: &Value, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    let Some(s_obj) = schema.as_object() else {
+        return true;
+    };
+    if let Some(ty) = s_obj.get("type").and_then(Value::as_str) {
+        let ok = match ty {
+            "object" => val.is_object(),
+            "array" => val.is_array(),
+            "string" => val.is_string(),
+            "number" => val.is_number(),
+            "integer" => val.as_i64().is_some() || val.as_u64().is_some(),
+            "boolean" => val.is_boolean(),
+            "null" => val.is_null(),
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    if let Some(allowed) = s_obj.get("enum").and_then(Value::as_array)
+        && !allowed.contains(val)
+    {
+        return false;
+    }
+    if let Some(s) = val.as_str() {
+        let len = s.chars().count();
+        if let Some(min_l) = s_obj.get("minLength").and_then(Value::as_u64)
+            && (len as u64) < min_l
+        {
+            return false;
+        }
+        if let Some(max_l) = s_obj.get("maxLength").and_then(Value::as_u64)
+            && (len as u64) > max_l
+        {
+            return false;
+        }
+    }
+    if let Some(num) = val.as_f64() {
+        if let Some(min_v) = s_obj.get("minimum").and_then(Value::as_f64)
+            && num < min_v
+        {
+            return false;
+        }
+        if let Some(max_v) = s_obj.get("maximum").and_then(Value::as_f64)
+            && num > max_v
+        {
+            return false;
+        }
+    }
+    if let Some(obj) = val.as_object() {
+        if let Some(req) = s_obj.get("required").and_then(Value::as_array) {
+            for r in req {
+                if let Some(key) = r.as_str()
+                    && !obj.contains_key(key)
+                {
+                    return false;
+                }
+            }
+        }
+        if let Some(props) = s_obj.get("properties").and_then(Value::as_object) {
+            for (k, prop_schema) in props {
+                if let Some(child) = obj.get(k)
+                    && !validate_json_schema(child, prop_schema, depth + 1)
+                {
+                    return false;
+                }
+            }
+        }
+    }
+    if let Some(arr) = val.as_array()
+        && let Some(item_schema) = s_obj.get("items")
+    {
+        for item in arr {
+            if !validate_json_schema(item, item_schema, depth + 1) {
+                return false;
+            }
+        }
+    }
+    true
+}
 
 /// Strict-argv external reward verifier executed for each generated completion during GRPO/RLOO.
 #[derive(Debug, Clone)]
@@ -165,6 +464,44 @@ impl ExternalRewardVerifier {
         let stdout_str = String::from_utf8_lossy(&stdout_buf);
         parse_reward_output(&stdout_str)
     }
+
+    /// Pipes `completion` directly to `stdin` and maps process exit status (`0` => `1.0`, non-zero
+    /// or timeout => `0.0`), letting users reuse any compiler, linter, or unit test command with
+    /// zero wrapper scripts.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError`] only if the executable fails to spawn.
+    #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+    pub fn score_exit_code(&self, completion: &str) -> Result<f64> {
+        let mut child = Command::new(&self.program)
+            .args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|e| {
+                LmTrainError::InvalidInput(format!(
+                    "failed to spawn exit-code verifier `{}`: {e}",
+                    self.program
+                ))
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(completion.as_bytes());
+        }
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            if let Some(st) = child.try_wait()? {
+                return Ok(if st.success() { 1.0 } else { 0.0 });
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(0.0);
+            }
+            std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+        }
+    }
 }
 
 fn parse_reward_output(raw: &str) -> Result<f64> {
@@ -252,6 +589,7 @@ fn split_argv(input: &str) -> Result<Vec<String>> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
@@ -284,5 +622,85 @@ mod tests {
             .expect("slow");
         let err = slow.score("p", "c", "a").unwrap_err();
         assert!(err.to_string().contains("timed out"));
+    }
+
+    #[test]
+    fn test_should_score_builtin_zero_code_reward_verifiers() {
+        let exact = RewardVerifier::from_spec("exact", 5000).expect("exact");
+        assert!((exact.score("q", "#### 42", "42").unwrap() - 1.0).abs() < 1e-9);
+        assert!((exact.score("q", "So \\boxed{42}", "42").unwrap() - 1.0).abs() < 1e-9);
+        assert!((exact.score("q", "41", "42").unwrap() - 0.0).abs() < 1e-9);
+
+        let re = RewardVerifier::from_spec("regex:^TICKET-[0-9]{3}$", 5000).expect("regex");
+        assert!((re.score("", "TICKET-123", "").unwrap() - 1.0).abs() < 1e-9);
+        assert!((re.score("", "nope", "").unwrap() - 0.0).abs() < 1e-9);
+
+        let json_keys = RewardVerifier::from_spec("json-keys:category,priority", 5000).unwrap();
+        assert!(
+            (json_keys
+                .score(
+                    "",
+                    "```json\n{\"category\":\"billing\",\"priority\":1}\n```",
+                    ""
+                )
+                .unwrap()
+                - 1.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (json_keys
+                .score("", "{\"category\":\"billing\"}", "")
+                .unwrap()
+                - 0.0)
+                .abs()
+                < 1e-9
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema_path = dir.path().join("schema.json");
+        std::fs::write(
+            &schema_path,
+            r#"{
+                "type": "object",
+                "required": ["route", "score"],
+                "properties": {
+                    "route": {"type": "string", "enum": ["billing", "support"]},
+                    "score": {"type": "integer", "minimum": 1, "maximum": 5}
+                }
+            }"#,
+        )
+        .unwrap();
+        let js = RewardVerifier::from_spec(&format!("json-schema:{}", schema_path.display()), 5000)
+            .unwrap();
+        assert!(
+            (js.score("", r#"{"route":"billing","score":4}"#, "")
+                .unwrap()
+                - 1.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (js.score("", r#"{"route":"unknown","score":4}"#, "")
+                .unwrap()
+                - 0.0)
+                .abs()
+                < 1e-9
+        );
+        assert!(
+            (js.score("", r#"{"route":"billing","score":9}"#, "")
+                .unwrap()
+                - 0.0)
+                .abs()
+                < 1e-9
+        );
+
+        let exit_ok = RewardVerifier::from_spec(
+            "exit-code:python3 -c \"import sys; sys.exit(0 if 'OK' in sys.stdin.read() else 1)\"",
+            5000,
+        )
+        .unwrap();
+        assert!((exit_ok.score("", "result: OK", "").unwrap() - 1.0).abs() < 1e-9);
+        assert!((exit_ok.score("", "result: FAIL", "").unwrap() - 0.0).abs() < 1e-9);
     }
 }
