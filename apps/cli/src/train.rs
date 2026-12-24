@@ -2474,6 +2474,8 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         trainer.trainer_memory_bytes() as f64 / MIB_F64,
     )?;
 
+    let mut best_val_nll: Option<f64> = None;
+    let mut best_snap = None;
     if let Some(ref evals) = eval_ex {
         let mut nll_sum = 0.0_f64;
         let mut tok_sum = 0_usize;
@@ -2483,6 +2485,8 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
             tok_sum += f.supervised_tokens;
         }
         let mean_nll = nll_sum / (tok_sum.max(1) as f64);
+        best_val_nll = Some(mean_nll);
+        best_snap = Some(trainer.snapshot()?);
         writeln!(
             out,
             "  initial eval ({} ex, {tok_sum} tok): nll={mean_nll:.4} ppl={:.2}",
@@ -2500,8 +2504,6 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     let metrics_writer = MetricsWriter::create(&args.out).ok();
     let mut initial_train_nll: Option<f64> = None;
     let mut last_train_nll = 0.0_f64;
-    let mut best_val_nll: Option<f64> = None;
-    let mut best_snap = None;
     let mut stale_eval_epochs = 0_usize;
     let mut early_stopped = false;
     let mut last_eval_step = 0_u64;
@@ -2754,7 +2756,9 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     );
     run_guard.succeed(&serde_json::json!({
         "steps": trainer.step(),
-        "elapsedSec": elapsed_s,
+        "best_val_nll": best_val_nll,
+        "final_train_nll": last_train_nll,
+        "elapsed_secs": elapsed_s,
     }));
     writeln!(
         out,
@@ -5787,11 +5791,11 @@ fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
         write!(out, "{}", sweep_report.format_leaderboard())?;
         writeln!(out, "\nSaved sweep report -> {}", report_path.display())?;
         if let Some(ref win_dir) = sweep_report.winner_out_dir {
+            let eval_target = cfg.eval_data.as_deref().unwrap_or(&cfg.data);
             writeln!(
                 out,
-                "Evaluate winner:\n  tensa eval --model {chosen_model} --data {} --adapter \
-                 winner={}",
-                cfg.data,
+                "Evaluate winner:\n  tensa eval --model {chosen_model} --data {eval_target} \
+                 --adapter winner={}",
                 win_dir.display(),
             )?;
         }
