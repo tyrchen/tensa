@@ -249,6 +249,7 @@ mod cuda_impl {
             ("moe_ops.cu", include_str!("../kernels/moe_ops.cu")),
             ("qsa_ops.cu", include_str!("../kernels/qsa_ops.cu")),
             ("qsa_indexer.cu", include_str!("../kernels/qsa_indexer.cu")),
+            ("dflash2_ops.cu", include_str!("../kernels/dflash2_ops.cu")),
             (
                 "ple_and_sample.cu",
                 include_str!("../kernels/ple_and_sample.cu"),
@@ -308,6 +309,10 @@ mod cuda_impl {
         fn test_should_assemble_qwen4_cuda_translation_unit_cleanly() {
             let unit = QWEN4_CUDA_BUNDLE.translation_unit();
             assert!(!unit.contains("#include \"common.cuh\""));
+            assert!(unit.contains("dflash_attn_gqa_bf16"));
+            assert!(unit.contains("dflash_bf16_gemm"));
+            assert!(unit.contains("moe_gate_up_swiglu_qmv_4b_paged"));
+            assert!(unit.contains("moe_down_combine_qmv_4b_paged"));
             for &(name, _) in QWEN4_CUDA_BUNDLE.sources {
                 assert!(unit.contains(&format!("#line 1 \"{name}\"")));
             }

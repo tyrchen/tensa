@@ -554,4 +554,21 @@ impl DeviceView for CudaView<'_> {
     fn gpu_address(&self) -> Option<u64> {
         Some(self.device_ptr())
     }
+
+    fn as_host_bytes(&self) -> Option<&[u8]> {
+        if self.alloc.placement != Placement::Host {
+            return None;
+        }
+        if self.len_bytes == 0 {
+            return Some(&[]);
+        }
+        let addr = usize::try_from(self.alloc.ptr)
+            .ok()
+            .and_then(|base| base.checked_add(self.offset))?;
+        let ptr = std::ptr::with_exposed_provenance::<u8>(addr);
+        // SAFETY: `self.alloc.placement == Host` uses CUDA managed memory with a valid host
+        // address; `self.offset + self.len_bytes` is bounds-checked at view/subslice creation.
+        #[allow(unsafe_code)]
+        Some(unsafe { std::slice::from_raw_parts(ptr, self.len_bytes) })
+    }
 }

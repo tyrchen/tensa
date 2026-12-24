@@ -437,7 +437,7 @@ __device__ __forceinline__ void gate_up_swiglu_qmv_4b(
     const uint s = slot_global / p.top_k;
     const size_t expert = static_cast<size_t>(top_idx[slot_global]);
     const uint K = p.D;
-    const uint g_shift = ctz(p.G);
+    const uint g_shift = moe_detail::ctz(p.G);
 
     q4q::Row rows[2 * NR];
 #pragma unroll
@@ -473,7 +473,7 @@ __device__ __forceinline__ float routed_down_row_4b(
     constexpr uint SLOT_U = 4;
     constexpr uint STEP = LPR * CW;  // 512: covers I = 512 in one pass
     const uint K = p.I;
-    const uint g_shift = ctz(p.G);
+    const uint g_shift = moe_detail::ctz(p.G);
     const uint sub = lane / LPR;
     const uint sl = lane % LPR;
     const uint my_slot = s * p.top_k + min(lane, p.top_k - 1);
@@ -853,7 +853,7 @@ __device__ __forceinline__ void grouped_gate_up_swiglu_4b(
     const uint block_col0 = tgid.x * 8u;
     const uint col0 = block_col0 + sg_idx * 2u;
     const uint K = p.D;
-    const uint g_shift = ctz(p.G);
+    const uint g_shift = moe_detail::ctz(p.G);
     const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.I);
 
     // Zero-barrier fast path for the common `total_cnt == 1` case (~75% of active experts at batch <= 16):
@@ -1184,7 +1184,7 @@ __device__ __forceinline__ void grouped_down_4b(
     const uint block_col0 = tgid.x * (8u * NR);
     const uint col0 = block_col0 + hw_idx * NR;
     const uint K = p.I;
-    const uint g_shift = ctz(p.G);
+    const uint g_shift = moe_detail::ctz(p.G);
     const size_t expert_row_base = static_cast<size_t>(expert) * static_cast<size_t>(p.D);
 
     // Zero-barrier fast path for `total_cnt == 1` (~75% of active experts at batch <= 16).
@@ -1744,6 +1744,137 @@ Q4_KERNEL moe_combine_shared_native(Q4_GRID_PARAM, const bfloat* __restrict__ ex
                                     const moe_detail::MoeParams p) {
     if (!q4_in_grid(q4_threads_per_grid)) return;  // last block may extend past D/4
     moe_detail::combine_shared(expert_out, shared_out, shared_gate_logit, out, p, thread_position_in_grid());
+}
+
+// ---------------------------------------------------------------------------
+// Bounded SLRU GPU Slab Paged 4-bit MoE kernels (`clade:RES-236` P0-2, `clade:DES-474` Phase 6B)
+// Uses native 64-bit CUDA virtual addresses in `expert_addrs[E]` (`0` = cold miss).
+// Matches `LaunchTuning` CUDA `rows.moe_gate_up = 1` and `rows.moe_down = 1`.
+// ---------------------------------------------------------------------------
+namespace moe_paged_detail {
+
+struct ExpertPagedLayout {
+    uint off_gate_w;
+    uint off_gate_s;
+    uint off_gate_b;
+    uint off_up_w;
+    uint off_up_s;
+    uint off_up_b;
+    uint off_down_w;
+    uint off_down_s;
+    uint off_down_b;
+    uint slot_bytes;
+};
+
+}  // namespace moe_paged_detail
+
+Q4_KERNEL moe_gate_up_swiglu_qmv_4b_paged(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ x,
+    const int* __restrict__ top_idx,
+    const unsigned long long* __restrict__ expert_addrs,
+    uint* __restrict__ miss_flag,
+    bfloat* __restrict__ inter_out,
+    const moe_detail::MoeParams p,
+    const moe_paged_detail::ExpertPagedLayout lay
+) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    constexpr uint CW = q4q::DefaultCw<4>::value;
+    const uint3 gid = thread_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint row = gid.y;
+    const uint slot_global = gid.z;
+    if (row >= p.I || slot_global >= p.S * p.top_k) {
+        return;  // warp-uniform
+    }
+    const uint s = slot_global / p.top_k;
+    const uint expert = static_cast<uint>(top_idx[slot_global]);
+    const unsigned long long base_addr = expert_addrs[expert];
+    if (base_addr == 0ull) {
+        if (lane == 0u) {
+            atomicOr(miss_flag, 1u);
+        }
+        return;
+    }
+
+    const uchar* gate_w = reinterpret_cast<const uchar*>(base_addr + lay.off_gate_w);
+    const bfloat* gate_s = reinterpret_cast<const bfloat*>(base_addr + lay.off_gate_s);
+    const bfloat* gate_b = reinterpret_cast<const bfloat*>(base_addr + lay.off_gate_b);
+    const uchar* up_w = reinterpret_cast<const uchar*>(base_addr + lay.off_up_w);
+    const bfloat* up_s = reinterpret_cast<const bfloat*>(base_addr + lay.off_up_s);
+    const bfloat* up_b = reinterpret_cast<const bfloat*>(base_addr + lay.off_up_b);
+    const uint K = p.D;
+    const uint g_shift = moe_detail::ctz(p.G);
+
+    q4q::Row rows[2];
+    rows[0] = q4q::row_of<4>(gate_w, gate_s, gate_b, row, K, g_shift);
+    rows[1] = q4q::row_of<4>(up_w, up_s, up_b, row, K, g_shift);
+    float acc[2] = {0.0f, 0.0f};
+    q4q::rows_dot<4, CW, 2, 2, 32>(rows, q4q::XBf16{x + static_cast<size_t>(s) * K}, K, g_shift, lane, acc);
+
+    const float gv = q4q::subgroup_sum<32>(acc[0]);
+    const float uv = q4q::subgroup_sum<32>(acc[1]);
+    if (lane == 0u) {
+        inter_out[static_cast<size_t>(slot_global) * p.I + row] = bfloat(q4_silu(gv) * uv);
+    }
+}
+
+Q4_KERNEL moe_down_combine_qmv_4b_paged(
+    Q4_GRID_PARAM,
+    const bfloat* __restrict__ inter,
+    const int* __restrict__ top_idx,
+    const float* __restrict__ top_weights,
+    const unsigned long long* __restrict__ expert_addrs,
+    uint* __restrict__ miss_flag,
+    const bfloat* __restrict__ shared_out,
+    const bfloat* __restrict__ shared_gate_logit,
+    bfloat* __restrict__ out,
+    const moe_detail::MoeParams p,
+    const moe_paged_detail::ExpertPagedLayout lay
+) {
+    if (!q4_in_grid(q4_threads_per_grid)) return;
+    if (*miss_flag != 0u) {
+        return;
+    }
+    constexpr uint CW = q4q::DefaultCw<4>::value;
+    const uint3 gid = thread_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint row = gid.y;
+    const uint s = gid.z;
+    if (row >= p.D || s >= p.S) {
+        return;  // warp-uniform
+    }
+    const uint K = p.I;
+    const uint g_shift = moe_detail::ctz(p.G);
+    float routed = 0.0f;
+
+    for (uint slot = 0u; slot < p.top_k; ++slot) {
+        const uint slot_global = s * p.top_k + slot;
+        const uint expert = static_cast<uint>(top_idx[slot_global]);
+        const unsigned long long base_addr = expert_addrs[expert];
+        if (base_addr == 0ull) {
+            if (lane == 0u) {
+                atomicOr(miss_flag, 1u);
+            }
+            return;
+        }
+        const uchar* down_w = reinterpret_cast<const uchar*>(base_addr + lay.off_down_w);
+        const bfloat* down_s = reinterpret_cast<const bfloat*>(base_addr + lay.off_down_s);
+        const bfloat* down_b = reinterpret_cast<const bfloat*>(base_addr + lay.off_down_b);
+        q4q::Row r[1];
+        r[0] = q4q::row_of<4>(down_w, down_s, down_b, row, K, g_shift);
+        float acc[1] = {0.0f};
+        q4q::rows_dot<4, CW, 1, 2, 32>(
+            r, q4q::XBf16{inter + static_cast<size_t>(slot_global) * K}, K, g_shift, lane, acc
+        );
+        routed = fmaf(top_weights[slot_global], q4q::subgroup_sum<32>(acc[0]), routed);
+    }
+
+    const float sg = q4_sigmoid(static_cast<float>(shared_gate_logit[s]));
+    if (lane == 0u) {
+        const size_t idx = static_cast<size_t>(s) * p.D + row;
+        out[idx] = bfloat(fmaf(sg, static_cast<float>(shared_out[idx]), routed));
+    }
 }
 
 #undef MOE_OPS_DEFINE_SHARED_FUSED
