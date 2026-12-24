@@ -3201,6 +3201,7 @@ fn run_studio_dpo_job(
             let _ = events_tx.send(TrainJobEvent::Eval {
                 epoch: epoch + 1,
                 epochs: cfg.epochs,
+                step: trainer.step(),
                 val_nll: val_loss,
                 best_val_nll: best_val_nll.unwrap_or(val_loss),
                 improved,
@@ -3613,6 +3614,7 @@ fn run_studio_grpo_job(
             let _ = events_tx.send(TrainJobEvent::Eval {
                 epoch: epoch + 1,
                 epochs: cfg.epochs,
+                step: grpo.trainer().step(),
                 val_nll: val_err,
                 best_val_nll: best_val_err.unwrap_or(val_err),
                 improved,

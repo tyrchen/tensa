@@ -477,7 +477,10 @@ export function QuickTrainWizard({
         ]);
       } else if (ty === "eval" && typeof ev.val_nll === "number") {
         setLossPoints((prev) => {
-          const lastStep = prev[prev.length - 1]?.step ?? Number(ev.epoch ?? 1);
+          const lastStep =
+            typeof ev.step === "number" && ev.step > 0
+              ? ev.step
+              : (prev[prev.length - 1]?.step ?? Number(ev.epoch ?? 1));
           return [...prev.slice(-240), { step: lastStep, valNll: ev.val_nll as number }];
         });
       } else if (ty === "comparison" && Array.isArray(ev.samples)) {

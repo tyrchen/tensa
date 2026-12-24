@@ -38,6 +38,15 @@ pub struct LeakageReport {
     pub overlap_ratio: f64,
     /// Up to 5 short snippets of leaked evaluation prompts.
     pub sample_leaked_prompts: Vec<String>,
+    /// Mean total token length across training examples.
+    #[serde(default)]
+    pub train_mean_tokens: f64,
+    /// Mean total token length across held-out evaluation examples.
+    #[serde(default)]
+    pub eval_mean_tokens: f64,
+    /// Relative percentage shift between train and eval mean token lengths (`0.0..`).
+    #[serde(default)]
+    pub length_shift_pct: f64,
 }
 
 /// Complete pre-training diagnostic report returned by [`inspect_sft_dataset`].
@@ -99,6 +108,13 @@ impl DatasetInspectionReport {
                 leakage.normalized_prompt_overlaps,
                 leakage.overlap_ratio * 100.0,
                 leakage.eval_examples,
+            ));
+        }
+        if leakage.length_shift_pct >= 30.0 {
+            self.warnings.push(format!(
+                "DISTRIBUTION SHIFT: train mean length ({:.0} tok) differs {:.0}% from eval \
+                 ({:.0} tok) — check sampling balance to avoid domain drift.",
+                leakage.train_mean_tokens, leakage.length_shift_pct, leakage.eval_mean_tokens,
             ));
         }
         self.leakage = Some(leakage);
@@ -417,12 +433,31 @@ pub fn check_train_eval_leakage(
         any_overlaps as f64 / eval.len() as f64
     };
 
+    let train_mean_tokens = if train.is_empty() {
+        0.0
+    } else {
+        train.iter().map(CausalExample::seq_len).sum::<usize>() as f64 / train.len() as f64
+    };
+    let eval_mean_tokens = if eval.is_empty() {
+        0.0
+    } else {
+        eval.iter().map(CausalExample::seq_len).sum::<usize>() as f64 / eval.len() as f64
+    };
+    let length_shift_pct = if eval_mean_tokens > 0.0 && train_mean_tokens > 0.0 {
+        ((train_mean_tokens - eval_mean_tokens).abs() / eval_mean_tokens) * 100.0
+    } else {
+        0.0
+    };
+
     LeakageReport {
         eval_examples: eval.len(),
         exact_prompt_overlaps,
         normalized_prompt_overlaps,
         overlap_ratio,
         sample_leaked_prompts,
+        train_mean_tokens,
+        eval_mean_tokens,
+        length_shift_pct,
     }
 }
 

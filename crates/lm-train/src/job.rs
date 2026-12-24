@@ -308,12 +308,14 @@ pub enum TrainJobEvent {
         /// Instantaneous token throughput (`tok/s`).
         tok_per_sec: f64,
     },
-    /// End-of-epoch held-out validation checkpoint evaluation.
+    /// Held-out validation checkpoint evaluation (mid-epoch or end-of-epoch).
     Eval {
         /// 1-based epoch index.
         epoch: usize,
         /// Total planned epochs.
         epochs: usize,
+        /// Global optimizer step at which validation ran.
+        step: u64,
         /// Mean held-out validation NLL.
         val_nll: f64,
         /// Best held-out validation NLL seen so far.
@@ -797,6 +799,7 @@ where
                 on_event(TrainJobEvent::Eval {
                     epoch: epoch + 1,
                     epochs: cfg.epochs,
+                    step: opt.step,
                     val_nll,
                     best_val_nll: best_val_nll.unwrap_or(val_nll),
                     improved,
@@ -857,6 +860,7 @@ where
             on_event(TrainJobEvent::Eval {
                 epoch: epoch + 1,
                 epochs: cfg.epochs,
+                step: trainer.step(),
                 val_nll,
                 best_val_nll: best_val_nll.unwrap_or(val_nll),
                 improved,

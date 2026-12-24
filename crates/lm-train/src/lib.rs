@@ -52,7 +52,7 @@ pub use eval::{
     EvalCandidateSpec, EvalCandidateSummary, EvalRegressionItem, EvalSampleOutcome,
     EvalSuiteReport, JudgeChoice, JudgePairOutcome, JudgeSummary, JudgeVerdict,
     aggregate_judge_verdict, build_judge_prompt, parse_judge_response, run_eval_suite,
-    summarize_judge_outcomes,
+    run_eval_suite_with_baseline, summarize_judge_outcomes,
 };
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{

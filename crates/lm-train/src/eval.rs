@@ -570,10 +570,56 @@ pub fn run_eval_suite<B: TrainBackend>(
     reward_timeout_ms: u64,
     seed: u64,
 ) -> Result<EvalSuiteReport> {
+    run_eval_suite_with_baseline(
+        model,
+        examples,
+        adapters,
+        metric_spec,
+        generate_outputs,
+        max_new_tokens,
+        reward_timeout_ms,
+        seed,
+        None,
+    )
+}
+
+/// Evaluates `base` (or reuses a precomputed `baseline_base` summary from an earlier
+/// `EvalSuiteReport` to avoid re-generating base outputs on every iteration) plus every PEFT
+/// adapter in `adapters`.
+///
+/// # Errors
+///
+/// Returns [`LmTrainError`] on empty examples, mismatched baseline length, invalid metric specs,
+/// missing adapter files, or GPU runtime errors.
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
+pub fn run_eval_suite_with_baseline<B: TrainBackend>(
+    model: Arc<CausalLmModel<B>>,
+    examples: &[CausalExample],
+    adapters: &[EvalCandidateSpec],
+    metric_spec: Option<&str>,
+    generate_outputs: bool,
+    max_new_tokens: usize,
+    reward_timeout_ms: u64,
+    seed: u64,
+    baseline_base: Option<EvalCandidateSummary>,
+) -> Result<EvalSuiteReport> {
     if examples.is_empty() {
         return Err(LmTrainError::InvalidInput(
             "eval suite requires at least 1 test example".to_owned(),
         ));
+    }
+    if let Some(ref base) = baseline_base
+        && (base.num_examples != examples.len() || base.samples.len() != examples.len())
+    {
+        return Err(LmTrainError::InvalidInput(format!(
+            "baseline report `base` has {} examples, expected {} to match current eval dataset",
+            base.num_examples,
+            examples.len()
+        )));
     }
     let verifier = match metric_spec {
         Some(spec) if !spec.trim().is_empty() => {
@@ -583,9 +629,14 @@ pub fn run_eval_suite<B: TrainBackend>(
     };
     let do_generate = generate_outputs || verifier.is_some();
 
-    // Always include "base" as candidate 0 unless the caller already supplied one with None.
+    // Always include "base" as candidate 0 unless reused from `baseline_base` or supplied
+    // explicitly.
+    let mut summaries = Vec::with_capacity(adapters.len() + 1);
     let mut specs = Vec::with_capacity(adapters.len() + 1);
-    if !adapters.iter().any(|c| c.adapter_dir.is_none()) {
+    if let Some(mut reused_base) = baseline_base {
+        reused_base.name = "base".to_owned();
+        summaries.push(reused_base);
+    } else if !adapters.iter().any(|c| c.adapter_dir.is_none()) {
         specs.push(EvalCandidateSpec {
             name: "base".to_owned(),
             adapter_dir: None,
@@ -630,8 +681,6 @@ pub fn run_eval_suite<B: TrainBackend>(
         top_p: 1.0,
         stop_token_ids: model.config().eos_token_ids.clone(),
     };
-
-    let mut summaries = Vec::with_capacity(specs.len());
 
     for spec in &specs {
         let (rank, alpha, apply_lora) = match &spec.adapter_dir {

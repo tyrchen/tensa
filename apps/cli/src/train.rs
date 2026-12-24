@@ -38,8 +38,8 @@ use tensa_lm_train::{
     inspect_sft_dataset_with_eval_from_model_dir, load_dpo_dataset, load_grpo_dataset,
     load_or_build_tokenized_dataset, load_router_jsonl, load_sft_jsonl_with_template,
     merge_peft_to_safetensors, pack_indices_by_token_budget, pack_sft_dataset_from_model_dir,
-    parse_judge_response, read_peft_adapter_metadata, run_eval_suite, run_sft_job_dataset,
-    run_with_oom_backoff, summarize_judge_outcomes, write_model_card,
+    parse_judge_response, read_peft_adapter_metadata, run_eval_suite_with_baseline,
+    run_sft_job_dataset, run_with_oom_backoff, summarize_judge_outcomes, write_model_card,
 };
 
 use crate::{
@@ -1009,6 +1009,10 @@ pub struct EvalArgs {
     /// regressions, and LLM-as-a-Judge summaries).
     #[arg(long, short)]
     pub out: Option<PathBuf>,
+    /// Optional previous `tensa eval --out <report.json>` report to reuse its precomputed `base`
+    /// candidate outputs & metrics without regenerating base model responses (2-3x faster eval).
+    #[arg(long)]
+    pub baseline_report: Option<PathBuf>,
     /// Optional path to export failed, regressed, or judge-lost examples as SFT-ready JSONL for
     /// error-driven iterative fine-tuning (`--init-adapter` / `tensa data synth --seed-examples`).
     #[arg(long)]
@@ -4544,6 +4548,7 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 TrainJobEvent::Eval {
                     epoch,
                     epochs,
+                    step,
                     val_nll,
                     best_val_nll,
                     improved,
@@ -4552,7 +4557,7 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                     let tag = if improved { "best" } else { "plateau" };
                     let _ = writeln!(
                         out,
-                        "  [val epoch {epoch}/{epochs}] val_nll={val_nll:.4} \
+                        "  [val epoch {epoch}/{epochs} step {step}] val_nll={val_nll:.4} \
                          (best={best_val_nll:.4}, {tag}{})",
                         if early_stopped { ", early stop" } else { "" }
                     );
@@ -4893,7 +4898,47 @@ pub fn run_eval(args: EvalArgs) -> Result<()> {
         examples.truncate(cap);
     }
 
-    let mut report = run_eval_suite(
+    let reused_base = if let Some(ref base_path) = args.baseline_report {
+        let raw = std::fs::read_to_string(base_path).with_context(|| {
+            format!("failed reading --baseline-report `{}`", base_path.display())
+        })?;
+        let prev: EvalSuiteReport = serde_json::from_str(&raw).with_context(|| {
+            format!(
+                "invalid JSON in --baseline-report `{}`",
+                base_path.display()
+            )
+        })?;
+        let base_cand = prev
+            .candidates
+            .into_iter()
+            .find(|c| c.name == "base")
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "--baseline-report `{}` does not contain a `base` candidate",
+                    base_path.display()
+                )
+            })?;
+        if base_cand.num_examples != examples.len() {
+            bail!(
+                "--baseline-report `{}` has {} examples, but current eval dataset has {}",
+                base_path.display(),
+                base_cand.num_examples,
+                examples.len()
+            );
+        }
+        let mut stderr = io::stderr();
+        let _ = writeln!(
+            stderr,
+            "[tensa] reusing cached `base` baseline ({} examples) from {}",
+            base_cand.num_examples,
+            base_path.display()
+        );
+        Some(base_cand)
+    } else {
+        None
+    };
+
+    let mut report = run_eval_suite_with_baseline(
         model,
         &examples,
         &candidates,
@@ -4902,6 +4947,7 @@ pub fn run_eval(args: EvalArgs) -> Result<()> {
         args.max_new_tokens,
         args.reward_timeout_ms,
         args.seed,
+        reused_base,
     )?;
 
     if let Some(ref judge_model) = args.judge {
@@ -5718,6 +5764,7 @@ fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
             if let TrainJobEvent::Eval {
                 epoch,
                 epochs,
+                step,
                 val_nll,
                 best_val_nll,
                 early_stopped,
@@ -5727,7 +5774,8 @@ fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
                 let mut out = io::stdout().lock();
                 let _ = writeln!(
                     out,
-                    "    [val {epoch}/{epochs}] val_nll={val_nll:.4} (best={best_val_nll:.4}{})",
+                    "    [val {epoch}/{epochs} step {step}] val_nll={val_nll:.4} \
+                     (best={best_val_nll:.4}{})",
                     if early_stopped { ", early stop" } else { "" }
                 );
             }
