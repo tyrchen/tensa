@@ -25,8 +25,55 @@ const MAX_ENC_FRAMES: usize = 520;
 const MAX_DEC_TOKENS: usize = 1024;
 /// Maximum concurrent decoder tracks (`2` for lockstep `verbatim + clean` dual decode).
 const MAX_DEC_BATCH: usize = 2;
-/// Scratch arena capacity (96 MiB — comfortably covers 456M Nano & 2B Full with zero allocations).
-const ARENA_BYTES: usize = 96 * 1024 * 1024;
+/// Output length of one stride-2, kernel-3, pad-1 subsampling stage.
+const fn subsampled_len(x: usize) -> usize {
+    (x + 2 - 3) / 2 + 1
+}
+
+/// Worst-case bytes one arena allocation occupies (256-byte aligned, 16-byte minimum).
+const fn arena_slot(byte_len: usize) -> usize {
+    (if byte_len < 16 { 16 } else { byte_len } + 255) & !255
+}
+
+/// Scratch arena capacity derived from the model config: the larger of the encoder pass over a
+/// maximum-size chunk (with the alignment head) and a batched decoder pass over a maximum-length
+/// prompt. A fixed 96 MiB arena overflows on full 35 s chunks (`clade:IDEA-471`).
+fn scratch_arena_bytes(config: &ModelConfig) -> usize {
+    let enc = &config.encoder_config;
+    let dec = &config.decoder_config;
+    let (d_enc, d_ff, d_dec, c_sub) = (
+        enc.hidden_size,
+        enc.intermediate_size,
+        dec.hidden_size,
+        enc.subsampling_conv_channels,
+    );
+
+    let t0 = MAX_MEL_FRAMES;
+    let f0 = enc.num_mel_bins;
+    let (t1, f1) = (subsampled_len(t0), subsampled_len(f0));
+    let (t2, f2) = (subsampled_len(t1), subsampled_len(f1));
+    let (t3, f3) = (subsampled_len(t2), subsampled_len(f2));
+    let c_align = config.alignment_head_config.hidden_size;
+    let encoder = arena_slot(t0 * f0 * 2)
+        + arena_slot(c_sub * t1 * f1 * 2)
+        + 2 * arena_slot(c_sub * t2 * f2 * 2)
+        + 2 * arena_slot(c_sub * t3 * f3 * 2)
+        + arena_slot(t3 * c_sub * f3 * 2)
+        + 6 * arena_slot(t3 * d_enc * 2)
+        + 2 * arena_slot(t3 * d_ff * 2)
+        + arena_slot(t3 * 2 * d_enc * 2)
+        + arena_slot(t3 * d_dec * 2)
+        + 4 * arena_slot(t0 * c_align * 4);
+
+    let seq = MAX_DEC_BATCH * MAX_DEC_TOKENS;
+    let kv_dim = dec.num_key_value_heads * dec.head_dim;
+    let decoder = 5 * arena_slot(seq * d_dec * 2)
+        + 2 * arena_slot(seq * kv_dim * 2)
+        + 2 * arena_slot(seq * dec.intermediate_size * 2)
+        + arena_slot(MAX_DEC_BATCH * dec.vocab_size * 2);
+
+    encoder.max(decoder)
+}
 
 struct SubsamplerWeights {
     conv0_w: MetalBuffer,
@@ -671,7 +718,7 @@ impl CohereAsrModel {
             residency.add_buffer(b);
         }
 
-        let arena = ScratchArena::new(&ctx, ARENA_BYTES)?;
+        let arena = ScratchArena::new(&ctx, scratch_arena_bytes(&config))?;
         residency.add_buffer(arena.buffer());
         residency.commit();
         ctx.attach_residency_set(&mut residency);

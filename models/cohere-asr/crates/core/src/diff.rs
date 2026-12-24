@@ -304,31 +304,37 @@ mod tests {
                 text: "Um,".into(),
                 start: 0.10,
                 end: 0.35,
+                score: None,
             },
             WordTimestamp {
                 text: "so".into(),
                 start: 0.36,
                 end: 0.55,
+                score: None,
             },
             WordTimestamp {
                 text: "I".into(),
                 start: 0.60,
                 end: 0.72,
+                score: None,
             },
             WordTimestamp {
                 text: "I".into(),
                 start: 0.75,
                 end: 0.88,
+                score: None,
             },
             WordTimestamp {
                 text: "built".into(),
                 start: 0.90,
                 end: 1.20,
+                score: None,
             },
             WordTimestamp {
                 text: "this.".into(),
                 start: 1.22,
                 end: 1.50,
+                score: None,
             },
         ];
         let diff = diff_verbatim_clean(&words, "Um, so I I built this.", "So I built this.");

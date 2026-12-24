@@ -279,6 +279,10 @@ pub struct WordTimestamp {
     pub start: f64,
     /// End time in seconds from the beginning of the audio.
     pub end: f64,
+    /// Mean CTC alignment posterior probability across the word's tokens (`0.0..=1.0`), when
+    /// available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f32>,
 }
 
 /// Difference category comparing `verbatim` vs `clean` transcripts.

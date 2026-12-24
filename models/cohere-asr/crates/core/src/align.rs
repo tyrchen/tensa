@@ -443,29 +443,34 @@ pub fn align_words_single_chunk(
         );
     }
 
-    // Group token spans into word anchors on 10 ms spectrogram frames.
+    // Group token spans into word anchors on 10 ms spectrogram frames along with mean CTC
+    // confidence.
     let mut cursor = 0usize;
-    let mut word_anchors: Vec<(&str, usize, usize)> = Vec::new();
+    let mut word_anchors: Vec<(&str, usize, usize, f32)> = Vec::new();
     for (word, w_labels) in words_with_labels {
         if w_labels.is_empty() {
             continue;
         }
-        let first = spans[cursor];
-        let last = spans[cursor + w_labels.len() - 1];
+        let slice = &spans[cursor..cursor + w_labels.len()];
+        let first = slice[0];
+        let last = slice[slice.len() - 1];
+        let mean_score = slice.iter().map(|s| s.score).sum::<f32>() / (slice.len() as f32);
+        let score = (mean_score * 10_000.0).round() / 10_000.0;
         cursor += w_labels.len();
-        word_anchors.push((word.as_str(), first.start * step, last.end * step));
+        word_anchors.push((word.as_str(), first.start * step, last.end * step, score));
     }
 
     let round2 = |v: f64| (v * 100.0).round() / 100.0;
     let ctc_timed = || -> Vec<WordTimestamp> {
         word_anchors
             .iter()
-            .map(|&(w, st, en)| WordTimestamp {
+            .map(|&(w, st, en, score)| WordTimestamp {
                 text: w.to_owned(),
                 start: round2(chunk_offset_s + st as f64 * params.hop_duration_s),
                 end: round2(
                     chunk_offset_s + en.min(valid_mel_frames) as f64 * params.hop_duration_s,
                 ),
+                score: Some(score),
             })
             .collect()
     };
@@ -501,7 +506,7 @@ pub fn align_words_single_chunk(
 
     let anchors_f64: Vec<(f64, f64)> = word_anchors
         .iter()
-        .map(|&(_, st, en)| (st as f64, en as f64))
+        .map(|&(_, st, en, _)| (st as f64, en as f64))
         .collect();
 
     match place_word_boundaries(
@@ -516,10 +521,11 @@ pub fn align_words_single_chunk(
             let timed = word_anchors
                 .iter()
                 .zip(placed)
-                .map(|(&(w, _, _), (st, en))| WordTimestamp {
+                .map(|(&(w, _, _, score), (st, en))| WordTimestamp {
                     text: w.to_owned(),
                     start: round2(chunk_offset_s + st as f64 * params.hop_duration_s),
                     end: round2(chunk_offset_s + en as f64 * params.hop_duration_s),
+                    score: Some(score),
                 })
                 .collect();
             (timed, None)
@@ -576,5 +582,34 @@ mod tests {
         let placed = place_word_boundaries(&s, &e, &[(7.0, 14.0), (19.0, 28.0)], 10, 0.05, 6)
             .expect("placed");
         assert_eq!(placed, vec![(5, 15), (18, 30)]);
+    }
+
+    #[test]
+    fn align_words_single_chunk_emits_word_confidence_scores() {
+        let probs = [
+            [0.05_f32, 0.90, 0.03, 0.02],
+            [0.05, 0.90, 0.03, 0.02],
+            [0.90, 0.05, 0.03, 0.02],
+            [0.05, 0.05, 0.85, 0.05],
+        ];
+        let logits: Vec<f32> = probs.into_iter().flatten().map(f32::ln).collect();
+        let words = vec![("hello".to_owned(), vec![1]), ("world".to_owned(), vec![2])];
+        let (timed, warn) = align_words_single_chunk(
+            &words,
+            &logits,
+            4,
+            4,
+            0,
+            None,
+            32,
+            0.0,
+            AlignmentParams::default(),
+        );
+        assert!(warn.is_none());
+        assert_eq!(timed.len(), 2);
+        let s0 = timed[0].score.expect("score for word 0");
+        let s1 = timed[1].score.expect("score for word 1");
+        assert!((s0 - 0.90).abs() < 0.01, "expected ~0.90, got {s0}");
+        assert!((s1 - 0.85).abs() < 0.01, "expected ~0.85, got {s1}");
     }
 }
