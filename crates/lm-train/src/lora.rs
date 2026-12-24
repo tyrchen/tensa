@@ -64,6 +64,68 @@ impl LoraTarget {
         ]
     }
 
+    /// Attention-only projections (`q_proj`, `k_proj`, `v_proj`, `o_proj`).
+    #[must_use]
+    pub fn attention() -> Vec<Self> {
+        vec![Self::QProj, Self::KProj, Self::VProj, Self::OProj]
+    }
+
+    /// MLP/FFN-only projections (`gate_proj`, `up_proj`, `down_proj`).
+    #[must_use]
+    pub fn mlp() -> Vec<Self> {
+        vec![Self::GateProj, Self::UpProj, Self::DownProj]
+    }
+
+    /// Parses a LoRA target specification (`"all"`, `"attn"`, `"mlp"`, or comma-separated names
+    /// such as `"q_proj,v_proj"` / `"q,k,v,o"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError::Config`] on unknown target names or empty specs.
+    pub fn parse_spec(spec: &str) -> Result<Vec<Self>> {
+        let trimmed = spec.trim().to_ascii_lowercase();
+        if trimmed.is_empty() || trimmed == "all" {
+            return Ok(Self::all());
+        }
+        if matches!(trimmed.as_str(), "attn" | "attention") {
+            return Ok(Self::attention());
+        }
+        if matches!(trimmed.as_str(), "mlp" | "ffn") {
+            return Ok(Self::mlp());
+        }
+        let mut out = Vec::new();
+        for tok in trimmed.split(',') {
+            let t = tok.trim();
+            if t.is_empty() {
+                continue;
+            }
+            let target = match t {
+                "q" | "q_proj" => Self::QProj,
+                "k" | "k_proj" => Self::KProj,
+                "v" | "v_proj" => Self::VProj,
+                "o" | "o_proj" => Self::OProj,
+                "gate" | "gate_proj" => Self::GateProj,
+                "up" | "up_proj" => Self::UpProj,
+                "down" | "down_proj" => Self::DownProj,
+                other => {
+                    return Err(LmTrainError::Config(format!(
+                        "unknown LoRA target `{other}` (expected `all`, `attn`, `mlp`, or \
+                         comma-separated q_proj,k_proj,v_proj,o_proj,gate_proj,up_proj,down_proj)"
+                    )));
+                }
+            };
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        if out.is_empty() {
+            return Err(LmTrainError::Config(
+                "LoRA targets list must not be empty".to_owned(),
+            ));
+        }
+        Ok(out)
+    }
+
     /// Standard HuggingFace PEFT `target_modules` short name.
     #[must_use]
     pub const fn peft_module_name(self) -> &'static str {
@@ -124,6 +186,10 @@ pub struct CausalLoraConfig {
     pub cce_chunk_s: usize,
     /// Apple CCE vocabulary tile width (default `4096`; `128 * 4096 * 2 B = 1.00 MiB`).
     pub cce_chunk_v: usize,
+    /// Optional NEFTune uniform embedding noise magnitude `alpha` (`0.0` disables; typical value
+    /// `5.0` improves small-dataset SFT generalization with zero extra VRAM).
+    #[serde(default)]
+    pub neftune_noise_alpha: f32,
 }
 
 impl Default for CausalLoraConfig {
@@ -143,6 +209,7 @@ impl Default for CausalLoraConfig {
             seed: 42,
             cce_chunk_s: 128,
             cce_chunk_v: 4096,
+            neftune_noise_alpha: 0.0,
         }
     }
 }
@@ -171,6 +238,12 @@ impl CausalLoraConfig {
             return Err(LmTrainError::Config(format!(
                 "alpha must be finite and > 0, got {}",
                 self.alpha
+            )));
+        }
+        if !self.neftune_noise_alpha.is_finite() || self.neftune_noise_alpha < 0.0 {
+            return Err(LmTrainError::Config(format!(
+                "neftune_noise_alpha must be finite and >= 0, got {}",
+                self.neftune_noise_alpha
             )));
         }
         if self.targets.is_empty() {
@@ -965,6 +1038,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             &segs,
             total_s,
             apply_lora,
+            None,
         )?;
 
         let cce_params = CceParams {
@@ -1162,6 +1236,30 @@ impl<B: Backend> CausalLoraTrainer<B> {
         let tgt_buf = dev.device_buffer_from_slice(&targets)?;
         let wt_buf = dev.device_buffer_from_slice(row_weights)?;
 
+        let neftune_buf =
+            if self.config.neftune_noise_alpha > 0.0 && mode == ReadoutLossMode::CrossEntropy {
+                let avg_len = (total_s as f64) / (examples.len().max(1) as f64);
+                #[allow(clippy::cast_possible_truncation)]
+                let mag = self.config.neftune_noise_alpha
+                    / ((avg_len * (cfg.hidden_size as f64)).sqrt().max(1.0) as f32);
+                let mut nrng = SplitMix64::new(
+                    self.config
+                        .seed
+                        .wrapping_add(self.step.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                        .wrapping_add(total_s as u64),
+                );
+                let n_elems = total_s * cfg.hidden_size;
+                let mut noise = Vec::with_capacity(n_elems);
+                for _ in 0..n_elems {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let u = (nrng.next_f64() * 2.0 - 1.0) as f32;
+                    noise.push(bf16::from_f32(u));
+                }
+                Some((dev.device_buffer_from_slice(&noise)?, mag))
+            } else {
+                None
+            };
+
         let mut batch = dev.begin_batch()?;
 
         // 1. Full L-layer packed forward saving ONLY `layer_inputs[l]` checkpoints
@@ -1172,6 +1270,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
             &segs,
             total_s,
             true,
+            neftune_buf.as_ref().map(|(b, m)| (b.view(), *m)),
         )?;
 
         // 2. Apple CCE chunked LM-head loss + exact `d_final[total_s, D]` in 1.00 MiB scratch
@@ -1844,6 +1943,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
     // Internal GPU forward / recompute / backward encoders
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     fn encode_full_forward(
         &self,
         batch: &mut B::Batch,
@@ -1852,12 +1952,13 @@ impl<B: Backend> CausalLoraTrainer<B> {
         segs: &[PackedSeq],
         s: usize,
         apply_lora: bool,
+        neftune_noise: Option<(B::View<'_>, f32)>,
     ) -> Result<()> {
         let cfg = &self.model.config;
         let ops = &self.model.ops;
         let num_layers = cfg.num_hidden_layers;
 
-        // 1. Token embeddings -> `layer_inputs[0]`
+        // 1. Token embeddings -> `layer_inputs[0]` (+ optional NEFTune uniform noise during SFT)
         ops.embed_lookup_bf16(
             batch,
             ids_i32,
@@ -1869,6 +1970,17 @@ impl<B: Backend> CausalLoraTrainer<B> {
             1.0,
         )?;
         batch.barrier()?;
+        if let Some((noise_view, mag)) = neftune_noise {
+            ops.add_scaled_bf16(
+                batch,
+                self.scratch.layer_inputs[0].view(),
+                noise_view,
+                self.scratch.layer_inputs[0].view(),
+                mag,
+                s * cfg.hidden_size,
+            )?;
+            batch.barrier()?;
+        }
 
         // 2. Layers 0..L
         for l in 0..num_layers {
@@ -2613,5 +2725,25 @@ impl SplitMix64 {
             let j = (self.next_u64() as usize) % (i + 1);
             slice.swap(i, j);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_parse_lora_target_presets_and_custom_lists() {
+        assert_eq!(LoraTarget::parse_spec("all").unwrap().len(), 7);
+        assert_eq!(
+            LoraTarget::parse_spec("attn").unwrap(),
+            LoraTarget::attention()
+        );
+        assert_eq!(LoraTarget::parse_spec("mlp").unwrap(), LoraTarget::mlp());
+        assert_eq!(
+            LoraTarget::parse_spec("q,v_proj,q_proj").unwrap(),
+            vec![LoraTarget::QProj, LoraTarget::VProj]
+        );
+        assert!(LoraTarget::parse_spec("bogus").is_err());
     }
 }

@@ -22,6 +22,7 @@ import {
 } from "lucide-react";
 import {
   cancelOrDeleteTrainJob,
+  cleanTrainDataset,
   compareTrainJob,
   fetchTrainJobs,
   fetchTrainPresets,
@@ -257,6 +258,8 @@ export function QuickTrainWizard({
   const [rewardRule, setRewardRule] = useState("exact");
   const [preview, setPreview] = useState<DatasetPreviewResponse | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
+  const [evalLeakagePath, setEvalLeakagePath] = useState("");
+  const [cleanBusy, setCleanBusy] = useState(false);
 
   // Step 2: Model & optional overrides
   const [presets, setPresets] = useState<TrainPresetInfo[]>([]);
@@ -269,6 +272,8 @@ export function QuickTrainWizard({
   const [quantOverride, setQuantOverride] = useState<"" | "q4" | "q8" | "bf16">("");
   const [epochsOverride, setEpochsOverride] = useState("");
   const [rankOverride, setRankOverride] = useState("");
+  const [targetsOverride, setTargetsOverride] = useState<"all" | "attn" | "mlp">("all");
+  const [neftuneAlpha, setNeftuneAlpha] = useState<number>(0);
 
   // Step 3: Live jobs & telemetry
   const [jobs, setJobs] = useState<TrainJobInfo[]>([]);
@@ -360,10 +365,12 @@ export function QuickTrainWizard({
   const runPreview = useCallback(async () => {
     setPreviewBusy(true);
     try {
-      const payload =
-        dataMode === "inline"
+      const payload = {
+        ...(dataMode === "inline"
           ? { inlineData, inlineFormat }
-          : { dataPath: dataPathInput.trim() };
+          : { dataPath: dataPathInput.trim() }),
+        ...(evalLeakagePath.trim() ? { evalDataPath: evalLeakagePath.trim() } : {}),
+      };
       const res = await previewTrainDataset(payload);
       setPreview(res);
     } catch (e) {
@@ -372,7 +379,25 @@ export function QuickTrainWizard({
     } finally {
       setPreviewBusy(false);
     }
-  }, [dataMode, inlineData, inlineFormat, dataPathInput, onError]);
+  }, [dataMode, inlineData, inlineFormat, dataPathInput, evalLeakagePath, onError]);
+
+  const handleCleanInline = async () => {
+    onError(null);
+    onNotice(null);
+    setCleanBusy(true);
+    try {
+      const res = await cleanTrainDataset({ inlineData, inlineFormat });
+      setInlineFormat("jsonl");
+      setInlineData(res.cleanedJsonl);
+      onNotice(
+        `Cleaned dataset: kept ${res.keptRows}/${res.inputRows} rows (removed ${res.removedDuplicates} duplicates + ${res.removedMalformed} malformed)`,
+      );
+    } catch (e) {
+      onError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCleanBusy(false);
+    }
+  };
 
   // Auto-preview inline data cleanly (debounced)
   useEffect(() => {
@@ -421,6 +446,8 @@ export function QuickTrainWizard({
         ...(quantOverride ? { quant: quantOverride } : {}),
         ...(epochsOverride.trim() ? { epochs: Number(epochsOverride) } : {}),
         ...(rankOverride.trim() ? { rank: Number(rankOverride) } : {}),
+        ...(targetsOverride !== "all" ? { targets: targetsOverride } : {}),
+        ...(neftuneAlpha > 0 ? { neftuneAlpha } : {}),
       };
       const created = await startTrainJob(payload);
       setActiveJobId(created.jobId);
@@ -852,8 +879,50 @@ export function QuickTrainWizard({
                         {preview.duplicateCount} duplicates
                       </span>
                     )}
+                    {(preview.leakageCount ?? 0) > 0 && (
+                      <span className="rounded-full bg-red-500/15 px-2 py-0.5 text-[11px] font-semibold text-red-700 dark:text-red-300">
+                        {preview.leakageCount} eval leakage
+                      </span>
+                    )}
                   </div>
+                  {dataMode === "inline" && (
+                    <button
+                      type="button"
+                      disabled={cleanBusy || !inlineData.trim()}
+                      onClick={() => void handleCleanInline()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-black/10 bg-white px-2 py-0.5 text-[11px] font-medium text-[#141413] hover:border-[#D97757] disabled:opacity-50 dark:border-white/12 dark:bg-[#1A1917] dark:text-[#F4F3EE]"
+                    >
+                      {cleanBusy ? <Loader2 className="h-3 w-3 animate-spin" /> : null}
+                      Clean &amp; Deduplicate
+                    </button>
+                  )}
                 </div>
+                <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                  <input
+                    value={evalLeakagePath}
+                    onChange={(e) => setEvalLeakagePath(e.target.value)}
+                    placeholder="Optional: eval set path or hf:... to check train/eval leakage"
+                    className="min-w-[200px] flex-1 rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-[11px] dark:border-white/12 dark:bg-[#1A1917]"
+                  />
+                  <button
+                    type="button"
+                    disabled={previewBusy || !evalLeakagePath.trim()}
+                    onClick={() => void runPreview()}
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 text-[11px] font-medium text-[#141413] hover:bg-black/5 disabled:opacity-50 dark:border-white/12 dark:bg-[#1A1917] dark:text-[#F4F3EE]"
+                  >
+                    Check Leakage
+                  </button>
+                </div>
+                {preview.leakageSamples && preview.leakageSamples.length > 0 && (
+                  <div className="rounded-lg border border-red-500/25 bg-red-500/8 p-2 text-[11px] text-red-700 dark:text-red-300">
+                    <div className="font-semibold">Overlapping eval prompts detected:</div>
+                    {preview.leakageSamples.map((s, idx) => (
+                      <div key={idx} className="truncate font-mono">
+                        • {s}
+                      </div>
+                    ))}
+                  </div>
+                )}
                 {preview.warnings.map((w, i) => (
                   <div
                     key={i}
@@ -985,7 +1054,7 @@ export function QuickTrainWizard({
             </button>
 
             {showOverrides && (
-              <div className="grid grid-cols-3 gap-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 dark:border-white/10 dark:bg-[#141413]">
+              <div className="grid grid-cols-2 gap-2.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 sm:grid-cols-3 dark:border-white/10 dark:bg-[#141413]">
                 <label className="flex flex-col gap-1 text-[11px]">
                   <span className="inline-flex items-center text-[#6B6A64]">
                     Memory Mode
@@ -1036,6 +1105,44 @@ export function QuickTrainWizard({
                     placeholder="Auto (2–5)"
                     className="rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-xs dark:border-white/12 dark:bg-[#1A1917]"
                   />
+                </label>
+                <label className="flex flex-col gap-1 text-[11px]">
+                  <span className="inline-flex items-center text-[#6B6A64]">
+                    Adapted Layers
+                    <HelpTip
+                      title="LoRA Target Modules"
+                      body="All (7 projections) gives maximum quality. Attention-only uses fewer trainable params for fast style tuning; MLP-only targets factual/domain capacity."
+                    />
+                  </span>
+                  <select
+                    value={targetsOverride}
+                    onChange={(e) =>
+                      setTargetsOverride(e.target.value as "all" | "attn" | "mlp")
+                    }
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                  >
+                    <option value="all">All Layers (Best Quality)</option>
+                    <option value="attn">Attention Only (Faster)</option>
+                    <option value="mlp">MLP Only (Domain Facts)</option>
+                  </select>
+                </label>
+                <label className="flex flex-col gap-1 text-[11px]">
+                  <span className="inline-flex items-center text-[#6B6A64]">
+                    NEFTune Noise
+                    <HelpTip
+                      title="NEFTune Embedding Regularization"
+                      body="Adds tiny uniform noise to token embeddings during training (alpha=5 is standard). Helps small datasets generalize without memorizing exact phrasings, at zero extra VRAM."
+                    />
+                  </span>
+                  <select
+                    value={String(neftuneAlpha)}
+                    onChange={(e) => setNeftuneAlpha(Number(e.target.value))}
+                    className="rounded-lg border border-black/10 bg-white px-2 py-1 text-xs dark:border-white/12 dark:bg-[#1A1917]"
+                  >
+                    <option value="0">Off (0.0)</option>
+                    <option value="5">Standard (5.0 · Small Data)</option>
+                    <option value="10">Strong (10.0)</option>
+                  </select>
                 </label>
               </div>
             )}

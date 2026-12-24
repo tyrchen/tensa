@@ -107,17 +107,17 @@ tensa train sft \
   --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit \
   --epochs 5 --batch 4 --micro-batch 4 --lr 3e-4
 
-# Zero-Copy Direct Preference Optimization (DPO)
+# Zero-Copy Direct Preference Optimization (DPO — optionally warm-start from SFT via --init-adapter, auto held-out eval + early stopping)
 tensa train dpo \
   --model deepseek-r1-1.5b --data prefs.jsonl --out ./peft_dpo \
-  --quant q4 --rank 16 --optim-8bit --beta 0.1 --epochs 1 --batch 2
+  --init-adapter ./peft_sft --targets all --quant q4 --rank 16 --optim-8bit --beta 0.1 --epochs 2 --batch 2
 
-# Single-Process Zero-Copy Generative GRPO / RLOO / Dr. GRPO (zero-code built-in or external verifier)
+# Single-Process Zero-Copy Generative GRPO / RLOO / Dr. GRPO (zero-code built-in or external verifier + held-out eval)
 tensa train grpo \
   --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo \
-  --algo rloo --group-size 4 --max-new-tokens 64 --kl-coef 0.04 \
+  --init-adapter ./peft_sft --algo rloo --group-size 4 --max-new-tokens 64 --kl-coef 0.04 \
   --reward json-keys:category,priority \
-  --quant q4 --rank 16 --optim-8bit --epochs 1 --batch 2
+  --quant q4 --rank 16 --optim-8bit --epochs 2 --batch 2
 
 # Cohere Transcribe 2.0 ASR Domain-Term LoRA (~544 KiB artifact, KL-anchored)
 tensa train asr \

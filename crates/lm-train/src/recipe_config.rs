@@ -205,6 +205,10 @@ pub struct TrainRecipeConfig {
     pub alpha: Option<f32>,
     /// LoRA+ B-matrix learning rate multiplier.
     pub lora_plus: f32,
+    /// LoRA target modules (`"all"`, `"attn"`, `"mlp"`, or comma-separated names).
+    pub targets: String,
+    /// Optional NEFTune uniform embedding noise `alpha` (`0.0` disables; e.g. `5.0`).
+    pub neftune_alpha: f32,
     /// Use 8-bit block-quantized AdamW.
     pub optim_8bit: bool,
     /// Number of training epochs.
@@ -272,6 +276,8 @@ impl Default for TrainRecipeConfig {
             rank: 16,
             alpha: None,
             lora_plus: 4.0,
+            targets: "all".to_owned(),
+            neftune_alpha: 0.0,
             optim_8bit: true,
             epochs: 3,
             batch: 4,

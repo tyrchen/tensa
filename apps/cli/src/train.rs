@@ -33,7 +33,7 @@ use tensa_lm_train::{
     TrainPlanMode, TrainPlanRequest, TrainRecipeConfig, aggregate_judge_verdict,
     build_judge_prompt, clean_sft_dataset_to_jsonl, compute_tokenizer_fingerprint,
     count_jsonl_examples, default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind,
-    dpo_step_batch, estimate_training_plan, extract_truncated_hidden,
+    dpo_step_batch, estimate_training_plan, eval_dpo_dataset, extract_truncated_hidden,
     inspect_sft_dataset_with_eval_from_model_dir, load_dpo_jsonl, load_grpo_jsonl,
     load_or_build_tokenized_dataset, load_router_jsonl, load_sft_jsonl_with_template,
     merge_peft_to_safetensors, pack_indices_by_token_budget, pack_sft_dataset_from_model_dir,
@@ -287,6 +287,13 @@ pub struct TrainRlArgs {
     /// LoRA+ B-matrix learning rate multiplier.
     #[arg(long, default_value_t = 1.0)]
     pub lora_plus: f32,
+    /// LoRA adapted modules (`all`, `attn`, `mlp`, or comma-separated `q_proj,v_proj,...`).
+    #[arg(long, default_value = "all")]
+    pub targets: String,
+    /// Optional NEFTune uniform embedding noise magnitude (`0.0` disables; e.g. `5.0` improves
+    /// small-dataset generalization with zero extra VRAM).
+    #[arg(long, default_value_t = 0.0)]
+    pub neftune: f32,
     /// Use 8-bit block-quantized AdamW (`3.94x` smaller optimizer state).
     #[arg(long)]
     pub optim_8bit: bool,
@@ -374,6 +381,13 @@ pub struct TrainSftArgs {
     /// LoRA+ B-matrix learning rate multiplier.
     #[arg(long, default_value_t = 1.0)]
     pub lora_plus: f32,
+    /// LoRA adapted modules (`all`, `attn`, `mlp`, or comma-separated `q_proj,v_proj,...`).
+    #[arg(long, default_value = "all")]
+    pub targets: String,
+    /// Optional NEFTune uniform embedding noise magnitude (`0.0` disables; e.g. `5.0` improves
+    /// small-dataset generalization with zero extra VRAM).
+    #[arg(long, default_value_t = 0.0)]
+    pub neftune: f32,
     /// Use 8-bit block-quantized AdamW (`3.94x` smaller optimizer state).
     #[arg(long)]
     pub optim_8bit: bool,
@@ -434,6 +448,9 @@ pub struct TrainDpoArgs {
     /// DPO preference JSONL (`{"prompt": "...", "chosen": "...", "rejected": "..."}`).
     #[arg(long)]
     pub data: PathBuf,
+    /// Optional held-out DPO evaluation dataset (auto 90/10 split when omitted and >= 10 pairs).
+    #[arg(long)]
+    pub eval_data: Option<PathBuf>,
     /// Output directory for exported HuggingFace PEFT adapter.
     #[arg(long, short)]
     pub out: PathBuf,
@@ -464,6 +481,12 @@ pub struct TrainDpoArgs {
     /// LoRA+ B-matrix learning rate multiplier.
     #[arg(long, default_value_t = 1.0)]
     pub lora_plus: f32,
+    /// LoRA adapted modules (`all`, `attn`, `mlp`, or comma-separated names).
+    #[arg(long, default_value = "all")]
+    pub targets: String,
+    /// Consecutive non-improving validation epochs before early stopping (`0` disables).
+    #[arg(long, default_value_t = 2)]
+    pub early_stop_patience: usize,
     /// Use 8-bit block-quantized AdamW.
     #[arg(long)]
     pub optim_8bit: bool,
@@ -505,6 +528,10 @@ pub struct TrainGrpoArgs {
     /// GRPO prompt/answer JSONL (`{"prompt": "...", "answer": "..."}`).
     #[arg(long)]
     pub data: PathBuf,
+    /// Optional held-out GRPO evaluation prompts (auto 90/10 split when omitted and >= 10
+    /// prompts).
+    #[arg(long)]
+    pub eval_data: Option<PathBuf>,
     /// Output directory for exported HuggingFace PEFT adapter.
     #[arg(long, short)]
     pub out: PathBuf,
@@ -556,6 +583,12 @@ pub struct TrainGrpoArgs {
     /// LoRA+ B-matrix learning rate multiplier.
     #[arg(long, default_value_t = 1.0)]
     pub lora_plus: f32,
+    /// LoRA adapted modules (`all`, `attn`, `mlp`, or comma-separated names).
+    #[arg(long, default_value = "all")]
+    pub targets: String,
+    /// Consecutive non-improving validation epochs before early stopping (`0` disables).
+    #[arg(long, default_value_t = 2)]
+    pub early_stop_patience: usize,
     /// Use 8-bit block-quantized AdamW.
     #[arg(long)]
     pub optim_8bit: bool,
@@ -797,6 +830,12 @@ pub struct TrainAutoArgs {
     /// Optional override for maximum sequence length.
     #[arg(long)]
     pub max_seq_len: Option<usize>,
+    /// LoRA adapted modules (`all`, `attn`, `mlp`, or comma-separated names).
+    #[arg(long, default_value = "all")]
+    pub targets: String,
+    /// Optional NEFTune uniform embedding noise magnitude (`0.0` disables; e.g. `5.0`).
+    #[arg(long, default_value_t = 0.0)]
+    pub neftune: f32,
     /// Optional Hugging Face repository (`owner/name`) to upload the trained adapter to right
     /// after training succeeds (uses `HF_TOKEN`).
     #[arg(long)]
@@ -2308,14 +2347,16 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     };
 
     let alpha = args.alpha.unwrap_or((args.rank * 2) as f32);
+    let parsed_targets = LmLoraTarget::parse_spec(&args.targets)?;
     let lora_cfg = CausalLoraConfig {
         rank: args.rank,
         alpha,
-        targets: LmLoraTarget::all(),
+        targets: parsed_targets,
         weight_decay: args.weight_decay,
         lora_plus_b_lr_ratio: args.lora_plus,
         optimizer_8bit: args.optim_8bit,
         seed: args.seed,
+        neftune_noise_alpha: args.neftune,
         ..CausalLoraConfig::default()
     };
     let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;
@@ -2664,12 +2705,13 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
     }
 
     let alpha = args.alpha.unwrap_or((args.rank * 2) as f32);
+    let parsed_targets = LmLoraTarget::parse_spec(&args.targets)?;
     let mut trainer = CausalLoraTrainer::new(
         Arc::clone(&model),
         CausalLoraConfig {
             rank: args.rank,
             alpha,
-            targets: LmLoraTarget::all(),
+            targets: parsed_targets,
             weight_decay: args.weight_decay,
             lora_plus_b_lr_ratio: args.lora_plus,
             optimizer_8bit: args.optim_8bit,
@@ -2695,11 +2737,23 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
         )?;
     }
 
+    let eval_pairs = if let Some(ref ev) = args.eval_data {
+        let ev_path = resolve_dataset_input(&ev.to_string_lossy())?;
+        load_dpo_jsonl(&ev_path, model.tokenizer(), eos, args.max_seq_len)?
+    } else if pairs.len() >= 10 {
+        let val_n = (pairs.len() / 10).max(1);
+        pairs.split_off(pairs.len() - val_n)
+    } else {
+        Vec::new()
+    };
+
     writeln!(
         out,
-        "tensa train dpo | device={} | pairs={} | beta={:.3} | quant={quant_mode:?} | optim={}",
+        "tensa train dpo | device={} | train_pairs={} val_pairs={} | beta={:.3} | \
+         quant={quant_mode:?} | optim={}",
         backend.device_name(),
         pairs.len(),
+        eval_pairs.len(),
         args.beta,
         if args.optim_8bit {
             "AdamW-8bit"
@@ -2716,6 +2770,10 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
     let mut watchdog = RlCollapseMonitor::new(0);
     let mut initial_loss: Option<f64> = None;
     let mut last_loss = 0.0_f64;
+    let mut best_val_loss: Option<f64> = None;
+    let mut best_val_acc: Option<f64> = None;
+    let mut best_snap = None;
+    let mut stale_epochs = 0_usize;
 
     for epoch in start_epoch..args.epochs {
         let mut rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
@@ -2757,6 +2815,46 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
             }
             out.flush()?;
         }
+
+        if !eval_pairs.is_empty() {
+            let ev = eval_dpo_dataset(&mut trainer, &eval_pairs, args.beta)?;
+            let improved = best_val_loss.is_none_or(|b| ev.mean_loss < b - 1e-4);
+            if improved {
+                best_val_loss = Some(ev.mean_loss);
+                best_val_acc = Some(ev.accuracy);
+                best_snap = Some(trainer.snapshot()?);
+                stale_epochs = 0;
+            } else {
+                stale_epochs += 1;
+            }
+            let early_stop =
+                args.early_stop_patience > 0 && stale_epochs >= args.early_stop_patience;
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(trainer.step(), epoch + 1, "eval");
+                rec.nll = Some(ev.mean_loss);
+                rec.reward_margin = Some(ev.mean_margin);
+                let _ = mw.append(&rec);
+            }
+            writeln!(
+                out,
+                "  [val epoch {}/{}] dpo_loss={:.4} pref_acc={:.1}% margin={:+.3} ({}{})",
+                epoch + 1,
+                args.epochs,
+                ev.mean_loss,
+                ev.accuracy * 100.0,
+                ev.mean_margin,
+                if improved { "best" } else { "plateau" },
+                if early_stop { ", early stop" } else { "" },
+            )?;
+            out.flush()?;
+            if early_stop {
+                break;
+            }
+        }
+    }
+
+    if let Some(ref snap) = best_snap {
+        trainer.restore_snapshot(snap)?;
     }
 
     if let Some(ref ckpt_dir) = args.checkpoint_dir {
@@ -2785,17 +2883,20 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
             steps: trainer.step(),
             lr: args.lr,
             train_examples: pairs.len(),
-            val_examples: 0,
+            val_examples: eval_pairs.len(),
             initial_loss: initial_loss.unwrap_or(last_loss),
             final_loss: last_loss,
-            best_val_nll: None,
+            best_val_nll: best_val_loss,
             elapsed_secs: elapsed_s,
             comparisons: Vec::new(),
         },
     );
     run_guard.succeed(&serde_json::json!({
         "steps": trainer.step(),
-        "elapsedSec": elapsed_s,
+        "final_loss": last_loss,
+        "best_val_nll": best_val_loss,
+        "val_pref_acc": best_val_acc,
+        "elapsed_secs": elapsed_s,
     }));
     writeln!(
         out,
@@ -2867,12 +2968,13 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     }
 
     let alpha = args.alpha.unwrap_or((args.rank * 2) as f32);
+    let parsed_targets = LmLoraTarget::parse_spec(&args.targets)?;
     let mut lora_tr = CausalLoraTrainer::new(
         Arc::clone(&model),
         CausalLoraConfig {
             rank: args.rank,
             alpha,
-            targets: LmLoraTarget::all(),
+            targets: parsed_targets,
             weight_decay: args.weight_decay,
             lora_plus_b_lr_ratio: args.lora_plus,
             optimizer_8bit: args.optim_8bit,
@@ -2915,12 +3017,23 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     };
     let mut grpo = GenerativeGrpoTrainer::new(lora_tr, grpo_cfg)?;
 
+    let eval_prompts = if let Some(ref ev) = args.eval_data {
+        let ev_path = resolve_dataset_input(&ev.to_string_lossy())?;
+        load_grpo_jsonl(&ev_path, model.tokenizer(), args.max_prompt_len)?
+    } else if prompts.len() >= 10 {
+        let val_n = (prompts.len() / 10).max(1);
+        prompts.split_off(prompts.len() - val_n)
+    } else {
+        Vec::new()
+    };
+
     writeln!(
         out,
-        "tensa train grpo | device={} | prompts={} | algo={adv_mode:?} G={} max_new={} kl={:.3} | \
-         quant={quant_mode:?} | optim={}",
+        "tensa train grpo | device={} | train_prompts={} val_prompts={} | algo={adv_mode:?} G={} \
+         max_new={} kl={:.3} | quant={quant_mode:?} | optim={}",
         backend.device_name(),
         prompts.len(),
+        eval_prompts.len(),
         args.group_size,
         args.max_new_tokens,
         args.kl_coef,
@@ -2947,6 +3060,9 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
     let mut watchdog = RlCollapseMonitor::new(args.max_new_tokens);
     let mut initial_loss: Option<f64> = None;
     let mut last_loss = 0.0_f64;
+    let mut best_val_reward: Option<f64> = None;
+    let mut best_snap = None;
+    let mut stale_epochs = 0_usize;
 
     for epoch in start_epoch..args.epochs {
         let mut rng = SplitMix64::new(args.seed.wrapping_add(epoch as u64 + 1));
@@ -3030,6 +3146,64 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
             }
             out.flush()?;
         }
+
+        if !eval_prompts.is_empty() {
+            let ev_slices: Vec<&[u32]> = eval_prompts
+                .iter()
+                .map(|p| p.prompt_ids.as_slice())
+                .collect();
+            let tok_ref = Arc::clone(&model);
+            let verifier_ref = reward_verifier.as_ref();
+            let ev = grpo.eval_prompts(&ev_slices, |pi, comp_ids| {
+                let decoded = tok_ref
+                    .tokenizer()
+                    .decode(comp_ids, true)
+                    .unwrap_or_default();
+                let ans = eval_prompts.get(pi).map_or("", |p| p.answer.as_str());
+                if let Some(v) = verifier_ref {
+                    let p_txt = eval_prompts.get(pi).map_or("", |p| p.prompt.as_str());
+                    let score_f64 = v.score(p_txt, &decoded, ans).unwrap_or(0.0);
+                    #[allow(clippy::cast_possible_truncation)]
+                    let score_f32 = score_f64 as f32;
+                    score_f32
+                } else {
+                    score_grpo_completion(&decoded, ans)
+                }
+            })?;
+            let improved = best_val_reward.is_none_or(|b| ev.mean_reward > b + 1e-4);
+            if improved {
+                best_val_reward = Some(ev.mean_reward);
+                best_snap = Some(grpo.trainer().snapshot()?);
+                stale_epochs = 0;
+            } else {
+                stale_epochs += 1;
+            }
+            let early_stop =
+                args.early_stop_patience > 0 && stale_epochs >= args.early_stop_patience;
+            if let Some(ref mw) = metrics_writer {
+                let mut rec = MetricRecord::new(grpo.trainer().step(), epoch + 1, "eval");
+                rec.reward_mean = Some(ev.mean_reward);
+                let _ = mw.append(&rec);
+            }
+            writeln!(
+                out,
+                "  [val epoch {}/{}] val_reward={:.3} pass_rate={:.1}% ({}{})",
+                epoch + 1,
+                args.epochs,
+                ev.mean_reward,
+                ev.pass_rate * 100.0,
+                if improved { "best" } else { "plateau" },
+                if early_stop { ", early stop" } else { "" },
+            )?;
+            out.flush()?;
+            if early_stop {
+                break;
+            }
+        }
+    }
+
+    if let Some(ref snap) = best_snap {
+        grpo.trainer_mut().restore_snapshot(snap)?;
     }
 
     if let Some(ref ckpt_dir) = args.checkpoint_dir {
@@ -3060,7 +3234,7 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
             steps: grpo.trainer().step(),
             lr: args.lr,
             train_examples: prompts.len(),
-            val_examples: 0,
+            val_examples: eval_prompts.len(),
             initial_loss: initial_loss.unwrap_or(last_loss),
             final_loss: last_loss,
             best_val_nll: None,
@@ -3953,12 +4127,15 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             run_train_dpo(TrainDpoArgs {
                 model: chosen_model.clone(),
                 data: data_path,
+                eval_data: args.eval_data,
                 out: args.out,
                 quant: "q4".to_owned(),
                 group_size: 64,
                 rank: plan.rank,
                 alpha: Some(plan.alpha),
                 lora_plus: plan.lora_plus,
+                targets: args.targets,
+                early_stop_patience: 2,
                 optim_8bit: plan.optim_8bit,
                 beta: 0.1,
                 epochs: plan.epochs,
@@ -3986,6 +4163,7 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             run_train_grpo(TrainGrpoArgs {
                 model: chosen_model.clone(),
                 data: data_path,
+                eval_data: args.eval_data,
                 out: args.out,
                 quant: "q4".to_owned(),
                 group_size: 4,
@@ -3993,6 +4171,8 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 rank: plan.rank,
                 alpha: Some(plan.alpha),
                 lora_plus: plan.lora_plus,
+                targets: args.targets,
+                early_stop_patience: 2,
                 optim_8bit: plan.optim_8bit,
                 algo: "rloo".to_owned(),
                 max_new_tokens: 64,
@@ -4142,6 +4322,8 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     job_cfg.init_adapter = args.init_adapter;
     job_cfg.checkpoint_dir = args.checkpoint_dir;
     job_cfg.resume = args.resume;
+    job_cfg.targets = args.targets;
+    job_cfg.neftune_alpha = args.neftune;
     if eval_examples.is_some() {
         job_cfg.val_ratio = 0.0;
     }
@@ -4914,6 +5096,8 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             epochs: Some(cfg.epochs),
             rank: Some(cfg.rank),
             max_seq_len: Some(cfg.max_seq_len),
+            targets: cfg.targets,
+            neftune: cfg.neftune_alpha,
             push_to_hub: cfg.push_to_hub,
             private: cfg.private,
             dry_run: args.dry_run,
@@ -4934,6 +5118,8 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 rank: cfg.rank,
                 alpha: cfg.alpha,
                 lora_plus: cfg.lora_plus,
+                targets: cfg.targets,
+                neftune: cfg.neftune_alpha,
                 optim_8bit: cfg.optim_8bit,
                 epochs: cfg.epochs,
                 batch: cfg.batch,
@@ -4965,6 +5151,7 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             run_train_dpo(TrainDpoArgs {
                 model: chosen_model.clone(),
                 data: PathBuf::from(cfg.data),
+                eval_data: cfg.eval_data.map(PathBuf::from),
                 out: cfg.out,
                 checkpoint_dir: cfg.checkpoint_dir,
                 resume: cfg.resume,
@@ -4975,6 +5162,8 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 rank: cfg.rank,
                 alpha: cfg.alpha,
                 lora_plus: cfg.lora_plus,
+                targets: cfg.targets,
+                early_stop_patience: cfg.early_stop_patience,
                 optim_8bit: cfg.optim_8bit,
                 epochs: cfg.epochs,
                 batch: cfg.batch,
@@ -5001,6 +5190,7 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             run_train_grpo(TrainGrpoArgs {
                 model: chosen_model.clone(),
                 data: PathBuf::from(cfg.data),
+                eval_data: cfg.eval_data.map(PathBuf::from),
                 out: cfg.out,
                 checkpoint_dir: cfg.checkpoint_dir,
                 resume: cfg.resume,
@@ -5018,6 +5208,8 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 rank: cfg.rank,
                 alpha: cfg.alpha,
                 lora_plus: cfg.lora_plus,
+                targets: cfg.targets,
+                early_stop_patience: cfg.early_stop_patience,
                 optim_8bit: cfg.optim_8bit,
                 epochs: cfg.epochs,
                 batch: cfg.batch,
@@ -5239,6 +5431,8 @@ fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
             init_adapter: cfg.init_adapter.clone(),
             checkpoint_dir: None,
             resume: None,
+            targets: cfg.targets.clone(),
+            neftune_alpha: cfg.neftune_alpha,
         };
         let on_event = |ev: TrainJobEvent| {
             if let TrainJobEvent::Eval {

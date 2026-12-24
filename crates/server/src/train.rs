@@ -51,10 +51,10 @@ use tensa_lm_train::{
     DetectedDatasetKind, GenerativeGrpoConfig, GenerativeGrpoTrainer, LoraAdapterSnapshot,
     LoraTarget, MetricRecord, MetricsWriter, ModelCardSpec, RewardVerifier, RlCollapseMonitor,
     SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
-    compute_tokenizer_fingerprint, count_jsonl_examples, default_tok_cache_dir,
-    derive_auto_sft_config, detect_dataset_kind, dpo_step_batch, load_dpo_jsonl, load_grpo_jsonl,
-    load_or_build_tokenized_dataset, merge_peft_to_safetensors, preview_dataset_samples,
-    run_sft_job_dataset, write_model_card,
+    clean_sft_dataset_to_jsonl, compute_tokenizer_fingerprint, count_jsonl_examples,
+    default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind, dpo_step_batch,
+    load_dpo_jsonl, load_grpo_jsonl, load_or_build_tokenized_dataset, merge_peft_to_safetensors,
+    preview_dataset_samples, run_sft_job_dataset, write_model_card,
 };
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
@@ -257,6 +257,10 @@ pub struct StartTrainJobRequest {
     /// Optional GRPO reward verifier spec (`exact`, `contains`, `json`, `json-keys:...`,
     /// `regex:...`; defaults to `"exact"` when GRPO dataset is detected).
     pub reward: Option<String>,
+    /// Optional LoRA target modules (`"all"`, `"attn"`, `"mlp"`, or comma-separated names).
+    pub targets: Option<String>,
+    /// Optional NEFTune uniform embedding noise `alpha` (`0.0` disables; e.g. `5.0`).
+    pub neftune_alpha: Option<f32>,
     /// Number of held-out prompts to compare Before vs After (`0..=8`; defaults to `3`).
     pub compare_samples: Option<usize>,
     /// Deterministic PRNG seed.
@@ -1933,6 +1937,7 @@ pub fn build_train_v1_router(state: TensaServerState) -> Router {
     Router::new()
         .route("/train/presets", get(list_train_presets))
         .route("/train/preview", post(preview_train_dataset))
+        .route("/train/clean", post(clean_train_dataset))
         .route("/train/synth", post(synth_train_dataset))
         .route("/train/merge", post(merge_train_adapter))
         .route("/train/push", post(push_train_artifact))
@@ -2204,6 +2209,21 @@ async fn start_train_job(
     let mut job_cfg = SftJobConfig::from_auto_plan(&plan, out_dir.clone());
     job_cfg.compare_samples = compare_samples;
     job_cfg.seed = seed;
+    if let Some(ref targets_spec) = req.targets
+        && !targets_spec.trim().is_empty()
+    {
+        if let Err(e) = LoraTarget::parse_spec(targets_spec) {
+            return TrainApiError::bad_request(e.to_string()).into_response();
+        }
+        job_cfg.targets = targets_spec.trim().to_owned();
+    }
+    if let Some(na) = req.neftune_alpha {
+        if !na.is_finite() || !(0.0..=50.0).contains(&na) {
+            return TrainApiError::bad_request("`neftuneAlpha` must be in 0..=50".to_owned())
+                .into_response();
+        }
+        job_cfg.neftune_alpha = na;
+    }
 
     let spawn_res = thread::Builder::new()
         .name(format!("tensa-train-job-{job_id}"))
@@ -3766,6 +3786,7 @@ struct PreviewDatasetRequest {
     inline_data: Option<String>,
     inline_format: Option<String>,
     data_path: Option<String>,
+    eval_data_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -3782,9 +3803,39 @@ struct PreviewDatasetResponse {
     row_count: usize,
     duplicate_count: usize,
     empty_count: usize,
+    leakage_count: usize,
+    leakage_samples: Vec<String>,
     samples: Vec<PreviewSampleRow>,
     warnings: Vec<String>,
     ready: bool,
+}
+
+fn normalize_leakage_key(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn compute_prompt_leakage_against_path(
+    train_prompt_keys: &HashSet<String>,
+    eval_path: &FsPath,
+) -> (usize, Vec<String>) {
+    let Ok(ev_prev) = preview_dataset_samples(eval_path, 20) else {
+        return (0, Vec::new());
+    };
+    let mut leaked = 0_usize;
+    let mut snippets = Vec::new();
+    for (p, _) in ev_prev.samples {
+        let key = normalize_leakage_key(&p);
+        if !key.is_empty() && train_prompt_keys.contains(&key) {
+            leaked += 1;
+            if snippets.len() < 5 {
+                snippets.push(truncate_str_chars(&p, 90));
+            }
+        }
+    }
+    (leaked, snippets)
 }
 
 fn truncate_str_chars(s: &str, max_chars: usize) -> String {
@@ -3934,6 +3985,44 @@ async fn preview_train_dataset(
             .into_response();
     }
 
+    let resolved_eval_path = if let Some(ref ep) = req.eval_data_path
+        && !ep.trim().is_empty()
+    {
+        let trimmed = ep.trim();
+        if let Some(spec_res) = HfDatasetSpec::parse(trimmed)
+            .map_err(|e| TrainApiError::bad_request(e.to_string()))
+            .transpose()
+        {
+            match spec_res {
+                Ok(spec) => {
+                    let opts = HfDatasetPullOptions::from_env();
+                    match resolve_or_download_hf_dataset(&spec, &opts).await {
+                        Ok((dir, _)) => Some(dir),
+                        Err(e) => {
+                            return TrainApiError::bad_request(format!(
+                                "failed to fetch eval dataset `{trimmed}`: {e}"
+                            ))
+                            .into_response();
+                        }
+                    }
+                }
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            match resolve_output_dir(
+                trimmed,
+                "evalDataPath",
+                state.train.config.allowed_output_root.as_deref(),
+                true,
+            ) {
+                Ok(p) => Some(p),
+                Err(e) => return e.into_response(),
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(ref dp) = req.data_path {
         let trimmed = dp.trim();
         let resolved = if let Some(spec_res) = HfDatasetSpec::parse(trimmed)
@@ -3967,15 +4056,26 @@ async fn preview_train_dataset(
             }
         };
 
+        let eval_path_clone = resolved_eval_path.clone();
         let res = tokio::task::spawn_blocking(move || -> Result<PreviewDatasetResponse, String> {
             let kind = detect_dataset_kind(&resolved).map_err(|e| e.to_string())?;
             let (row_count, duplicate_count, raw_samples) =
-                match preview_dataset_samples(&resolved, 3) {
+                match preview_dataset_samples(&resolved, 20) {
                     Ok(v) => (v.total_rows, v.duplicate_count, v.samples),
                     Err(_) => (count_jsonl_examples(&resolved).unwrap_or(0), 0, Vec::new()),
                 };
+            let train_keys: HashSet<String> = raw_samples
+                .iter()
+                .map(|(p, _)| normalize_leakage_key(p))
+                .filter(|k| !k.is_empty())
+                .collect();
+            let (leakage_count, leakage_samples) =
+                eval_path_clone.as_deref().map_or((0, Vec::new()), |ep| {
+                    compute_prompt_leakage_against_path(&train_keys, ep)
+                });
             let samples: Vec<PreviewSampleRow> = raw_samples
                 .into_iter()
+                .take(3)
                 .map(|(p, c)| PreviewSampleRow {
                     prompt: p.chars().take(180).collect(),
                     completion: c.chars().take(180).collect(),
@@ -3993,7 +4093,12 @@ async fn preview_train_dataset(
             if duplicate_count > 0 {
                 warnings.push(format!(
                     "Detected {duplicate_count} duplicate row(s) in preview window — consider \
-                     running `tensa data inspect --fix-out clean.jsonl`."
+                     clicking Clean & Deduplicate or running `tensa data inspect --fix-out`."
+                ));
+            }
+            if leakage_count > 0 {
+                warnings.push(format!(
+                    "DATA LEAKAGE: {leakage_count} eval prompt(s) overlap with training data!"
                 ));
             }
             let kind_str = format!("{kind:?}").to_ascii_lowercase();
@@ -4002,6 +4107,8 @@ async fn preview_train_dataset(
                 row_count,
                 duplicate_count,
                 empty_count: 0,
+                leakage_count,
+                leakage_samples,
                 samples,
                 warnings,
                 ready: row_count > 0,
@@ -4113,11 +4220,15 @@ async fn preview_train_dataset(
     let mut seen = HashSet::new();
     let mut duplicate_count = 0_usize;
     for (p, _) in &pairs {
-        let key = p.trim().to_ascii_lowercase();
+        let key = normalize_leakage_key(p);
         if !key.is_empty() && !seen.insert(key) {
             duplicate_count += 1;
         }
     }
+    let (leakage_count, leakage_samples) =
+        resolved_eval_path.as_deref().map_or((0, Vec::new()), |ep| {
+            compute_prompt_leakage_against_path(&seen, ep)
+        });
 
     let mut warnings = Vec::new();
     if pairs.is_empty() {
@@ -4141,6 +4252,12 @@ async fn preview_train_dataset(
              overfitting."
         ));
     }
+    if leakage_count > 0 {
+        warnings.push(format!(
+            "DATA LEAKAGE: {leakage_count} eval prompt(s) overlap with training data — remove \
+             leaked rows before trusting validation metrics."
+        ));
+    }
 
     let samples: Vec<PreviewSampleRow> = pairs
         .iter()
@@ -4156,11 +4273,105 @@ async fn preview_train_dataset(
         row_count: pairs.len(),
         duplicate_count,
         empty_count,
+        leakage_count,
+        leakage_samples,
         samples,
         warnings,
         ready: !pairs.is_empty(),
     })
     .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CleanDatasetRequest {
+    inline_data: Option<String>,
+    inline_format: Option<String>,
+    data_path: Option<String>,
+}
+
+/// `POST /v1/train/clean` — cleans and canonically deduplicates an inline dataset (or local
+/// `.parquet`/`.csv`/`.tsv`/`.jsonl` file) into ready-to-train JSONL for Studio Step 1.
+#[allow(clippy::disallowed_methods)]
+async fn clean_train_dataset(
+    State(state): State<TensaServerState>,
+    Json(req): Json<CleanDatasetRequest>,
+) -> Response {
+    if req.inline_data.is_none() && req.data_path.is_none() {
+        return TrainApiError::bad_request("provide either `inlineData` or `dataPath`")
+            .into_response();
+    }
+    if let Some(ref raw) = req.inline_data
+        && (raw.trim().is_empty() || raw.len() > MAX_INLINE_DATA_BYTES)
+    {
+        return TrainApiError::bad_request(format!(
+            "`inlineData` must be non-empty and <= {MAX_INLINE_DATA_BYTES} bytes"
+        ))
+        .into_response();
+    }
+
+    let resolved_path = if let Some(ref dp) = req.data_path {
+        match resolve_output_dir(
+            dp.trim(),
+            "dataPath",
+            state.train.config.allowed_output_root.as_deref(),
+            true,
+        ) {
+            Ok(p) => Some(p),
+            Err(e) => return e.into_response(),
+        }
+    } else {
+        None
+    };
+
+    let fmt = req
+        .inline_format
+        .as_deref()
+        .unwrap_or("jsonl")
+        .trim()
+        .to_ascii_lowercase();
+    let ext = match fmt.as_str() {
+        "csv" => "csv",
+        "tsv" => "tsv",
+        _ => "jsonl",
+    };
+    let inline_data = req.inline_data;
+
+    let res = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, String> {
+        let tmp_dir = std::env::temp_dir().join(format!("tensa_clean_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+        let run = (|| -> Result<serde_json::Value, String> {
+            let src_path = if let Some(p) = resolved_path {
+                p
+            } else {
+                let p = tmp_dir.join(format!("input.{ext}"));
+                std::fs::write(&p, inline_data.as_deref().unwrap_or(""))
+                    .map_err(|e| e.to_string())?;
+                p
+            };
+            let out_path = tmp_dir.join("cleaned.jsonl");
+            let summary = clean_sft_dataset_to_jsonl(&src_path, &out_path, None)
+                .map_err(|e| e.to_string())?;
+            let cleaned_jsonl = std::fs::read_to_string(&out_path).map_err(|e| e.to_string())?;
+            Ok(serde_json::json!({
+                "inputRows": summary.input_rows,
+                "keptRows": summary.kept_rows,
+                "removedDuplicates": summary.removed_duplicates,
+                "removedMalformed": summary.removed_malformed,
+                "removedTruncated": summary.removed_truncated,
+                "cleanedJsonl": cleaned_jsonl,
+            }))
+        })();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        run
+    })
+    .await;
+
+    match res {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(e)) => TrainApiError::bad_request(format!("clean failed: {e}")).into_response(),
+        Err(e) => TrainApiError::internal(format!("clean worker panicked: {e}")).into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]

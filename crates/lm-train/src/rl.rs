@@ -323,6 +323,86 @@ pub struct DpoBatchStats {
     pub optim: OptimStepStats,
 }
 
+/// Held-out validation metrics for zero-copy DPO evaluation ([`eval_dpo_dataset`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DpoEvalStats {
+    /// Mean DPO loss `-log sigmoid(beta * margin)` across held-out pairs.
+    pub mean_loss: f64,
+    /// Fraction of held-out pairs where chosen implicit reward > rejected implicit reward.
+    pub accuracy: f64,
+    /// Mean implicit reward margin `beta * (delta_chosen - delta_rejected)`.
+    pub mean_margin: f64,
+    /// Number of held-out pairs evaluated.
+    pub num_pairs: usize,
+}
+
+/// Evaluates held-out DPO preference pairs with zero extra reference-model VRAM (`apply_lora =
+/// false` for reference policy, `apply_lora = true` for active LoRA policy).
+///
+/// # Errors
+///
+/// Propagates GPU forward errors.
+#[allow(clippy::cast_precision_loss)]
+pub fn eval_dpo_dataset<B: Backend>(
+    trainer: &mut CausalLoraTrainer<B>,
+    pairs: &[DpoExample],
+    beta: f32,
+) -> Result<DpoEvalStats> {
+    if pairs.is_empty() {
+        return Ok(DpoEvalStats {
+            mean_loss: 0.0,
+            accuracy: 0.0,
+            mean_margin: 0.0,
+            num_pairs: 0,
+        });
+    }
+    let mut loss_sum = 0.0_f64;
+    let mut margin_sum = 0.0_f64;
+    let mut correct = 0_usize;
+    for pair in pairs {
+        let ref_c = trainer.forward_logprobs(&pair.chosen, false)?;
+        let ref_r = trainer.forward_logprobs(&pair.rejected, false)?;
+        let cur_c = trainer.forward_logprobs(&pair.chosen, true)?;
+        let cur_r = trainer.forward_logprobs(&pair.rejected, true)?;
+        let g = compute_dpo_token_coeffs(
+            &cur_c.logprobs,
+            &ref_c.logprobs,
+            &pair.chosen.targets,
+            &cur_r.logprobs,
+            &ref_r.logprobs,
+            &pair.rejected.targets,
+            beta,
+            1.0,
+        )?;
+        loss_sum += g.loss;
+        margin_sum += g.chosen_reward - g.rejected_reward;
+        if g.margin_correct {
+            correct += 1;
+        }
+    }
+    let n = pairs.len() as f64;
+    Ok(DpoEvalStats {
+        mean_loss: loss_sum / n,
+        accuracy: (correct as f64) / n,
+        mean_margin: margin_sum / n,
+        num_pairs: pairs.len(),
+    })
+}
+
+/// Held-out validation metrics for greedy generative GRPO evaluation
+/// ([`GenerativeGrpoTrainer::eval_prompts`]).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GrpoEvalStats {
+    /// Mean verifier reward across greedy rollouts on held-out prompts.
+    pub mean_reward: f64,
+    /// Fraction of held-out prompts scoring `>= 0.5`.
+    pub pass_rate: f64,
+    /// Number of held-out prompts evaluated.
+    pub num_prompts: usize,
+}
+
 /// Runs one complete zero-copy DPO mini-batch update on `trainer` (`pi_ref` evaluated with
 /// `apply_lora = false`, zero duplicate model VRAM, `1.00 MiB` Apple CCE).
 ///
@@ -508,6 +588,56 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
     /// Mutably borrows the underlying [`CausalLoraTrainer`].
     pub const fn trainer_mut(&mut self) -> &mut CausalLoraTrainer<B> {
         &mut self.trainer
+    }
+
+    /// Evaluates held-out `prompts` greedily (`temperature = 0.0`) with active LoRA weights and
+    /// scores each completion via `reward_fn(prompt_idx, &completion_ids)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU sampling errors.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn eval_prompts<F>(&mut self, prompts: &[&[u32]], mut reward_fn: F) -> Result<GrpoEvalStats>
+    where
+        F: FnMut(usize, &[u32]) -> f32,
+    {
+        if prompts.is_empty() {
+            return Ok(GrpoEvalStats {
+                mean_reward: 0.0,
+                pass_rate: 0.0,
+                num_prompts: 0,
+            });
+        }
+        let greedy = SamplingParams {
+            max_new_tokens: self.config.sampling.max_new_tokens,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            stop_token_ids: self.config.sampling.stop_token_ids.clone(),
+        };
+        let mut eval_rng = SplitMix64::new(self.config.seed ^ 0xA11C_E5EED);
+        let mut reward_sum = 0.0_f64;
+        let mut passes = 0_usize;
+        for (idx, prompt_ids) in prompts.iter().enumerate() {
+            let roll = self.sampler.generate_rollout(
+                &mut self.trainer,
+                prompt_ids,
+                &greedy,
+                true,
+                &mut eval_rng,
+            )?;
+            let r = f64::from(reward_fn(idx, &roll.completion_ids));
+            reward_sum += r;
+            if r >= 0.5 {
+                passes += 1;
+            }
+        }
+        let n = prompts.len() as f64;
+        Ok(GrpoEvalStats {
+            mean_reward: reward_sum / n,
+            pass_rate: (passes as f64) / n,
+            num_prompts: prompts.len(),
+        })
     }
 
     /// Runs one full generative RL step over `prompts`:

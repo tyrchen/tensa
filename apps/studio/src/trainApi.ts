@@ -312,9 +312,20 @@ export interface DatasetPreviewResponse {
   rowCount: number;
   duplicateCount: number;
   emptyCount: number;
+  leakageCount?: number;
+  leakageSamples?: string[];
   samples: PreviewSampleRow[];
   warnings: string[];
   ready: boolean;
+}
+
+export interface CleanDatasetResponse {
+  inputRows: number;
+  keptRows: number;
+  removedDuplicates: number;
+  removedMalformed: number;
+  removedTruncated: number;
+  cleanedJsonl: string;
 }
 
 export interface CompareJobResponse {
@@ -344,6 +355,7 @@ export async function previewTrainDataset(payload: {
   inlineData?: string;
   inlineFormat?: string;
   dataPath?: string;
+  evalDataPath?: string;
 }): Promise<DatasetPreviewResponse> {
   const resp = await fetch("/v1/train/preview", {
     method: "POST",
@@ -352,6 +364,20 @@ export async function previewTrainDataset(payload: {
   });
   if (!resp.ok) throw new Error(await readErrorMessage(resp));
   return (await resp.json()) as DatasetPreviewResponse;
+}
+
+export async function cleanTrainDataset(payload: {
+  inlineData?: string;
+  inlineFormat?: string;
+  dataPath?: string;
+}): Promise<CleanDatasetResponse> {
+  const resp = await fetch("/v1/train/clean", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+  if (!resp.ok) throw new Error(await readErrorMessage(resp));
+  return (await resp.json()) as CleanDatasetResponse;
 }
 
 export async function compareTrainJob(
@@ -467,6 +493,8 @@ export interface StartTrainJobPayload {
   lr?: number;
   maxSeqLen?: number;
   reward?: string;
+  targets?: string;
+  neftuneAlpha?: number;
   compareSamples?: number;
 }
 

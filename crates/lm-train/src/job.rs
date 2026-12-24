@@ -144,6 +144,10 @@ pub fn derive_auto_sft_config(
     }
 }
 
+fn default_targets_spec() -> String {
+    "all".to_owned()
+}
+
 /// Complete configuration for [`run_sft_job`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -191,6 +195,12 @@ pub struct SftJobConfig {
     /// and step counter from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resume: Option<PathBuf>,
+    /// LoRA target modules specification (`"all"`, `"attn"`, `"mlp"`, or comma-separated names).
+    #[serde(default = "default_targets_spec")]
+    pub targets: String,
+    /// Optional NEFTune uniform embedding noise magnitude (`0.0` disables; e.g. `5.0`).
+    #[serde(default)]
+    pub neftune_alpha: f32,
 }
 
 impl SftJobConfig {
@@ -217,6 +227,8 @@ impl SftJobConfig {
             init_adapter: None,
             checkpoint_dir: None,
             resume: None,
+            targets: "all".to_owned(),
+            neftune_alpha: 0.0,
         }
     }
 }
@@ -498,6 +510,7 @@ where
         internal_val_indices.len()
     };
 
+    let parsed_targets = LoraTarget::parse_spec(&cfg.targets)?;
     let lora_cfg = CausalLoraConfig {
         rank: cfg.rank,
         alpha: cfg.alpha,
@@ -505,9 +518,10 @@ where
         optimizer_8bit: cfg.optim_8bit,
         weight_decay: cfg.weight_decay,
         grad_clip_norm: 1.0,
-        targets: LoraTarget::all().to_vec(),
+        targets: parsed_targets,
         layer_range: None,
         seed: cfg.seed,
+        neftune_noise_alpha: cfg.neftune_alpha,
         ..Default::default()
     };
     let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;

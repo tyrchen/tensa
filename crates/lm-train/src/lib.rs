@@ -84,9 +84,9 @@ pub use recipes::{
 };
 pub use reward::{ExternalRewardVerifier, RewardVerifier};
 pub use rl::{
-    AdvantageMode, DpoBatchStats, DpoPairGrad, GenerativeGrpoConfig, GenerativeGrpoStats,
-    GenerativeGrpoTrainer, GrpoSeqGrad, compute_advantages, compute_dpo_token_coeffs,
-    compute_grpo_token_coeffs, dpo_step_batch,
+    AdvantageMode, DpoBatchStats, DpoEvalStats, DpoPairGrad, GenerativeGrpoConfig,
+    GenerativeGrpoStats, GenerativeGrpoTrainer, GrpoEvalStats, GrpoSeqGrad, compute_advantages,
+    compute_dpo_token_coeffs, compute_grpo_token_coeffs, dpo_step_batch, eval_dpo_dataset,
 };
 pub use sampler::{
     CausalSampler, GeneratedRollout, SampledToken, SamplingParams, sample_from_logits_f64,

@@ -515,6 +515,11 @@ fn test_should_optimize_zero_copy_dpo_and_generative_grpo_on_gpu() {
         last_dpo.mean_loss,
         last_dpo.mean_margin
     );
+    let dpo_eval = tensa_lm_train::eval_dpo_dataset(&mut tr_dpo, std::slice::from_ref(&pair), 0.1)
+        .expect("eval_dpo_dataset");
+    assert_eq!(dpo_eval.num_pairs, 1);
+    assert!(dpo_eval.mean_loss.is_finite());
+    assert!(dpo_eval.accuracy >= 0.99);
 
     // 2. Single-process zero-copy generative GRPO / RLOO rollout + reward optimization
     let model_rl = build_synthetic_lm(
@@ -580,6 +585,37 @@ fn test_should_optimize_zero_copy_dpo_and_generative_grpo_on_gpu() {
     }
     let s0 = first_st.expect("s0");
     let s1 = last_st.expect("s1");
+    let grpo_eval = grpo
+        .eval_prompts(&[prompt], |_pi, comp| {
+            let hits = comp.iter().filter(|&&id| id.is_multiple_of(2)).count();
+            hits as f32 / (comp.len().max(1) as f32)
+        })
+        .expect("grpo eval_prompts");
+    assert_eq!(grpo_eval.num_prompts, 1);
+    assert!(grpo_eval.mean_reward.is_finite());
+
+    // 3. Attention-only LoRA targets + NEFTune uniform embedding noise on GPU
+    let mut tr_neft = CausalLoraTrainer::new(
+        Arc::clone(&model_rl),
+        CausalLoraConfig {
+            rank: 4,
+            alpha: 8.0,
+            targets: LoraTarget::attention(),
+            neftune_noise_alpha: 5.0,
+            cce_chunk_s: 16,
+            cce_chunk_v: 48,
+            ..CausalLoraConfig::default()
+        },
+    )
+    .expect("tr_neft");
+    tr_neft.zero_grad().expect("zero_grad");
+    let neft_st = tr_neft
+        .forward_backward_sft(&pair.chosen, 1.0)
+        .expect("neftune sft fwd/bwd");
+    assert!(neft_st.mean_nll.is_finite() && neft_st.mean_nll > 0.0);
+    let neft_opt = tr_neft.optim_step(1e-3).expect("neftune optim_step");
+    assert!(neft_opt.grad_norm.is_finite());
+
     eprintln!(
         "[Stage A DPO & Generative GRPO PASS] DPO loss {first_loss:.4}->{:.4} margin={:.3} | GRPO \
          reward {:.3}->{:.3} kl={:.4} max_drift={:.6}",
