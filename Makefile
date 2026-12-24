@@ -184,27 +184,27 @@ CUDA_TOKENIZER_JSON ?= /content/tokenizer.json
 CUDA_TARBALL ?= $(patsubst %/,%,$(or $(TMPDIR),/tmp))/qwen4-rs-cuda-src.tgz
 
 cuda-kernels-check:
-	@colt upload -s $(CUDA_SESSION) models/qwen4/crates/backend/kernels/common.cuh $(CUDA_REMOTE_DIR)/common.cuh >/dev/null
-	@for f in $(CUDA_FILES); do colt upload -s $(CUDA_SESSION) models/qwen4/crates/backend/kernels/$$f $(CUDA_REMOTE_DIR)/$$f >/dev/null || exit 1; done
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_REMOTE_DIR) && for f in $(CUDA_FILES); do nvcc -arch=$(CUDA_ARCH) -std=c++17 --ptx --Werror all-warnings -o /dev/null $$f || exit 1; done && echo CUDA_KERNELS_OK"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 600
+	@colab upload -s $(CUDA_SESSION) models/qwen4/crates/backend/kernels/common.cuh $(CUDA_REMOTE_DIR)/common.cuh >/dev/null
+	@for f in $(CUDA_FILES); do colab upload -s $(CUDA_SESSION) models/qwen4/crates/backend/kernels/$$f $(CUDA_REMOTE_DIR)/$$f >/dev/null || exit 1; done
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_REMOTE_DIR) && for f in $(CUDA_FILES); do nvcc -arch=$(CUDA_ARCH) -std=c++17 --ptx --Werror all-warnings -o /dev/null $$f || exit 1; done && echo CUDA_KERNELS_OK"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 600
 
 cuda-sync:
 	@git ls-files -co --exclude-standard | grep -v '^vendors/' | while read -r f; do [ -e "$$f" ] && echo "$$f"; done | COPYFILE_DISABLE=1 tar --no-xattrs -czf $(CUDA_TARBALL) -T -
-	@colt upload -s $(CUDA_SESSION) $(CUDA_TARBALL) $(CUDA_SRC_DIR).tgz >/dev/null
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "mkdir -p $(CUDA_SRC_DIR) && cd $(CUDA_SRC_DIR) && find . -path ./target -prune -o -type f -print0 | xargs -0 rm -f && tar -xzf $(CUDA_SRC_DIR).tgz && echo CUDA_SYNC_OK"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 600
+	@colab upload -s $(CUDA_SESSION) $(CUDA_TARBALL) $(CUDA_SRC_DIR).tgz >/dev/null
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "mkdir -p $(CUDA_SRC_DIR) && cd $(CUDA_SRC_DIR) && find . -path ./target -prune -o -type f -print0 | xargs -0 rm -f && tar -xzf $(CUDA_SRC_DIR).tgz && echo CUDA_SYNC_OK"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 600
 
 cuda-test: cuda-sync
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-backend --features cuda -- --include-ignored --test-threads=1 $(CUDA_TEST_ARGS) 2>&1 | grep -v Compiling | tail -150"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-backend --features cuda -- --include-ignored --test-threads=1 $(CUDA_TEST_ARGS) 2>&1 | grep -v Compiling | tail -150"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
 
 cuda-bench-kernels: cuda-sync
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo run --release -p qwen4-rs-engine --example m4_decode_kernels_bench 2>&1 | grep -v Compiling | tail -40"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo run --release -p qwen4-rs-engine --example m4_decode_kernels_bench 2>&1 | grep -v Compiling | tail -40"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
 
 cuda-golden-record: cuda-sync
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && QWEN4_MODEL_DIR=$(CUDA_MODEL_DIR) QWEN4_TOKENIZER_JSON=$(CUDA_TOKENIZER_JSON) QWEN4_GOLDEN_RECORD=1 $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1 2>&1 | grep -v Compiling | tail -30"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600
-	@colt download -s $(CUDA_SESSION) $(CUDA_SRC_DIR)/crates/engine/tests/fixtures/golden_greedy_oq4e_mtp_cuda.json crates/engine/tests/fixtures/golden_greedy_oq4e_mtp_cuda.json
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && QWEN4_MODEL_DIR=$(CUDA_MODEL_DIR) QWEN4_TOKENIZER_JSON=$(CUDA_TOKENIZER_JSON) QWEN4_GOLDEN_RECORD=1 $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1 2>&1 | grep -v Compiling | tail -30"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
+	@colab download -s $(CUDA_SESSION) $(CUDA_SRC_DIR)/crates/engine/tests/fixtures/golden_greedy_oq4e_mtp_cuda.json crates/engine/tests/fixtures/golden_greedy_oq4e_mtp_cuda.json
 
 cuda-golden-check: cuda-sync
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && QWEN4_MODEL_DIR=$(CUDA_MODEL_DIR) RUST_LOG=info $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1 --nocapture 2>&1 | grep -v Compiling | tail -60"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colt exec -s $(CUDA_SESSION) --timeout 3600
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && QWEN4_MODEL_DIR=$(CUDA_MODEL_DIR) RUST_LOG=info $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1 --nocapture 2>&1 | grep -v Compiling | tail -60"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
 
 check:
 	@cargo check --workspace --all-targets --all-features
