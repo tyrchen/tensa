@@ -2315,6 +2315,112 @@ kernel void qsa_compact_tree_kv_native(
     }
 }
 
+// ---------------------------------------------------------------------------
+// 10b. Portable PrefixCache Q8 KV Compression (`clade:DES-477` V4-P3)
+//      Symmetric per-(head, token) INT8 quantization of frozen PrefixCache QSA K/V
+//      tensors (`[HK, len, D]` BF16 -> `[HK, len, D]` INT8 + `[HK, len]` FP32 scales),
+//      delivering >=2x effective PrefixCache capacity on Metal 3, Metal 4, and Metal 4.1.
+//      Grid: (len, hk, 1) threadgroups, TG: (256, 1, 1).
+// ---------------------------------------------------------------------------
+struct QsaKvQ8Params {
+    uint hk;
+    uint len;
+    uint src_max_ctx;
+    uint dst_max_ctx;
+    uint d;
+    uint pad0;
+};
+
+kernel void qsa_kv_quantize_q8_native(
+    const device bfloat* k_bf16 [[buffer(0)]],
+    const device bfloat* v_bf16 [[buffer(1)]],
+    device char* k_i8 [[buffer(2)]],
+    device char* v_i8 [[buffer(3)]],
+    device float* k_scales [[buffer(4)]],
+    device float* v_scales [[buffer(5)]],
+    constant QsaKvQ8Params& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]]
+) {
+    uint t = tgid.x;
+    uint h = tgid.y;
+    if (t >= p.len || h >= p.hk) return;
+
+    size_t src_row = (size_t(h) * size_t(p.src_max_ctx) + size_t(t)) * size_t(p.d);
+    size_t dst_row = (size_t(h) * size_t(p.dst_max_ctx) + size_t(t)) * size_t(p.d);
+    size_t sc_idx = size_t(h) * size_t(p.dst_max_ctx) + size_t(t);
+
+    float k_max = 0.0f;
+    float v_max = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        k_max = max(k_max, abs(float(k_bf16[src_row + i])));
+        v_max = max(v_max, abs(float(v_bf16[src_row + i])));
+    }
+    k_max = simd_max(k_max);
+    v_max = simd_max(v_max);
+
+    threadgroup float tg_kmax[8];
+    threadgroup float tg_vmax[8];
+    if (lane == 0u) {
+        tg_kmax[sg_idx] = k_max;
+        tg_vmax[sg_idx] = v_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg_idx == 0u) {
+        float km = (lane < 8u) ? tg_kmax[lane] : 0.0f;
+        float vm = (lane < 8u) ? tg_vmax[lane] : 0.0f;
+        km = simd_max(km);
+        vm = simd_max(vm);
+        if (lane == 0u) {
+            float k_sc = max(km / 127.0f, 1e-8f);
+            float v_sc = max(vm / 127.0f, 1e-8f);
+            tg_kmax[0] = k_sc;
+            tg_vmax[0] = v_sc;
+            k_scales[sc_idx] = k_sc;
+            v_scales[sc_idx] = v_sc;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float k_inv = 1.0f / tg_kmax[0];
+    float v_inv = 1.0f / tg_vmax[0];
+    for (uint i = tid; i < p.d; i += 256u) {
+        float kv = float(k_bf16[src_row + i]);
+        float vv = float(v_bf16[src_row + i]);
+        k_i8[dst_row + i] = char(clamp(rint(kv * k_inv), -127.0f, 127.0f));
+        v_i8[dst_row + i] = char(clamp(rint(vv * v_inv), -127.0f, 127.0f));
+    }
+}
+
+kernel void qsa_kv_dequantize_q8_native(
+    const device char* k_i8 [[buffer(0)]],
+    const device char* v_i8 [[buffer(1)]],
+    const device float* k_scales [[buffer(2)]],
+    const device float* v_scales [[buffer(3)]],
+    device bfloat* k_bf16 [[buffer(4)]],
+    device bfloat* v_bf16 [[buffer(5)]],
+    constant QsaKvQ8Params& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint t = tgid.x;
+    uint h = tgid.y;
+    if (t >= p.len || h >= p.hk) return;
+
+    size_t src_row = (size_t(h) * size_t(p.src_max_ctx) + size_t(t)) * size_t(p.d);
+    size_t dst_row = (size_t(h) * size_t(p.dst_max_ctx) + size_t(t)) * size_t(p.d);
+    size_t sc_idx = size_t(h) * size_t(p.src_max_ctx) + size_t(t);
+    float k_sc = k_scales[sc_idx];
+    float v_sc = v_scales[sc_idx];
+    for (uint i = tid; i < p.d; i += 256u) {
+        k_bf16[dst_row + i] = bfloat(float(k_i8[src_row + i]) * k_sc);
+        v_bf16[dst_row + i] = bfloat(float(v_i8[src_row + i]) * v_sc);
+    }
+}
+
 #if __METAL_VERSION__ >= 400
 
 // ---------------------------------------------------------------------------

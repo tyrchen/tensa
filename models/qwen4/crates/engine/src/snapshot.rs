@@ -835,11 +835,11 @@ pub fn save_cache_snapshot<B: Backend>(
                     hw.write_section(ctx, block_scales, 0, cur_blocks * 2, stage)?;
                     Ok(())
                 }
-                LayerCache::DeltaNet { .. } | LayerCache::QsaPaged { .. } => {
-                    Err(EngineError::InvalidInput(
-                        "unexpected layer cache variant during QSA snapshot save".to_owned(),
-                    ))
-                }
+                LayerCache::DeltaNet { .. }
+                | LayerCache::QsaPaged { .. }
+                | LayerCache::QsaFrozenQ8 { .. } => Err(EngineError::InvalidInput(
+                    "unexpected layer cache variant during QSA snapshot save".to_owned(),
+                )),
             }
         };
 
@@ -1240,11 +1240,11 @@ pub fn load_cache_snapshot<B: Backend>(
                 *offset = meta.offset;
                 Ok(())
             }
-            LayerCache::DeltaNet { .. } | LayerCache::QsaPaged { .. } => {
-                Err(EngineError::InvalidInput(
-                    "unexpected layer cache variant during QSA snapshot load".to_owned(),
-                ))
-            }
+            LayerCache::DeltaNet { .. }
+            | LayerCache::QsaPaged { .. }
+            | LayerCache::QsaFrozenQ8 { .. } => Err(EngineError::InvalidInput(
+                "unexpected layer cache variant during QSA snapshot load".to_owned(),
+            )),
         }
     };
 

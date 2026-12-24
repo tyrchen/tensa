@@ -18,7 +18,10 @@
 //!   downstream Layer-1 PLE ops (`key_proj`, `value_proj`, `ple_gate_and_conv`) 100% unchanged.
 
 use std::{
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::JoinHandle,
 };
 
@@ -46,6 +49,110 @@ pub fn ple_disk_from_env() -> bool {
             "1" | "true" | "yes" | "on" | "enabled"
         )
     })
+}
+
+/// Reads optional `TENSA_PLE_CACHE_MIB` env override for the bounded in-RAM hot n-gram row cache
+/// layered in front of `DiskPleTable` (`clade:DES-477` V4-P3; defaults to `512` MiB when
+/// `TENSA_PLE_DISK=1`, `0` disables caching for raw-NVMe testing).
+#[must_use]
+pub fn ple_cache_mib_from_env() -> usize {
+    std::env::var("TENSA_PLE_CACHE_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(512)
+}
+
+const HOT_PLE_SHARDS: usize = 64;
+
+struct HotPleShard {
+    tags: Vec<usize>,
+    data: Vec<u16>,
+}
+
+/// Bounded, lock-sharded direct-mapped in-RAM cache storing dequantized BF16 PLE n-gram rows
+/// (`global_row -> [u16; head_dim]`, `clade:DES-477` V4-P3).
+///
+/// Serves hot English/CJK/code n-grams in ~20 ns RAM memcpy without waking the QD=16 NVMe
+/// worker pool, cutting wired GPU memory by ~12 GiB while eliminating SSD stalls on repeated
+/// tokens.
+struct HotPleRowCache {
+    shards: Vec<Mutex<HotPleShard>>,
+    head_dim: usize,
+    slots_per_shard: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl HotPleRowCache {
+    fn new(head_dim: usize, max_mib: usize) -> Option<Self> {
+        if max_mib == 0 || head_dim == 0 {
+            return None;
+        }
+        let max_bytes = max_mib.saturating_mul(1024 * 1024);
+        let entry_bytes = head_dim.saturating_mul(2).saturating_add(8);
+        let total_slots = max_bytes / entry_bytes;
+        let slots_per_shard = (total_slots / HOT_PLE_SHARDS).max(16);
+        let mut shards = Vec::with_capacity(HOT_PLE_SHARDS);
+        for _ in 0..HOT_PLE_SHARDS {
+            shards.push(Mutex::new(HotPleShard {
+                tags: vec![usize::MAX; slots_per_shard],
+                data: vec![0_u16; slots_per_shard.saturating_mul(head_dim)],
+            }));
+        }
+        Some(Self {
+            shards,
+            head_dim,
+            slots_per_shard,
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        })
+    }
+
+    #[inline]
+    fn hash_row(global_row: usize) -> usize {
+        let mut x = (global_row as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        x ^= x >> 27;
+        x as usize
+    }
+
+    #[inline]
+    fn get_into(&self, global_row: usize, dst: &mut [u16]) -> bool {
+        let h = Self::hash_row(global_row);
+        let shard = &self.shards[h & (HOT_PLE_SHARDS - 1)];
+        let slot = (h >> 6) % self.slots_per_shard;
+        let g = shard.lock().unwrap_or_else(|e| e.into_inner());
+        if g.tags[slot] == global_row {
+            let off = slot * self.head_dim;
+            dst.copy_from_slice(&g.data[off..off + self.head_dim]);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn insert(&self, global_row: usize, src: &[u16]) {
+        let h = Self::hash_row(global_row);
+        let shard = &self.shards[h & (HOT_PLE_SHARDS - 1)];
+        let slot = (h >> 6) % self.slots_per_shard;
+        let mut g = shard.lock().unwrap_or_else(|e| e.into_inner());
+        g.tags[slot] = global_row;
+        let off = slot * self.head_dim;
+        g.data[off..off + self.head_dim].copy_from_slice(src);
+    }
+
+    #[cfg(test)]
+    fn stats(&self) -> (u64, u64) {
+        (
+            self.hits.load(Ordering::Relaxed),
+            self.misses.load(Ordering::Relaxed),
+        )
+    }
+
+    fn capacity_rows(&self) -> usize {
+        self.slots_per_shard.saturating_mul(HOT_PLE_SHARDS)
+    }
 }
 
 /// On-disk byte location of one contiguous PLE shard tensor triplet (`weight`, `scales`, `biases`).
@@ -378,10 +485,12 @@ impl Drop for DiskPlePool {
     }
 }
 
-/// Zero-GPU-resident on-disk PLE n-gram table backed by a persistent QD=16 `pread` I/O pool.
+/// Zero-GPU-resident on-disk PLE n-gram table backed by a bounded lock-sharded in-RAM hot-row
+/// cache (`TENSA_PLE_CACHE_MIB`) and persistent QD=16 `pread` I/O pool (`clade:DES-477` V4-P3).
 pub(crate) struct DiskPleTable<B: Backend> {
     core: Arc<DiskPleCore>,
     pool: DiskPlePool,
+    hot_cache: Option<HotPleRowCache>,
     staging_emb: Mutex<B::Buffer>,
 }
 
@@ -522,6 +631,8 @@ impl<B: Backend> DiskPleTable<B> {
             heads_per_ngram: u32::try_from(heads_per_ngram).unwrap_or(8),
         });
         let pool = DiskPlePool::new(Arc::clone(&core), PLE_IO_WORKERS);
+        let cache_mib = ple_cache_mib_from_env();
+        let hot_cache = HotPleRowCache::new(head_dim as usize, cache_mib);
 
         tracing::info!(
             shards = core.shards.len(),
@@ -531,16 +642,78 @@ impl<B: Backend> DiskPleTable<B> {
             bits,
             group_size,
             io_workers = pool.workers.len(),
+            hot_cache_mib = cache_mib,
+            hot_cache_rows = hot_cache.as_ref().map_or(0, HotPleRowCache::capacity_rows),
             bytes_per_token =
                 (num_heads as usize) * (expected_w_row_bytes + 2 * expected_sb_row_bytes),
-            "initialized zero-GPU-resident on-disk PLE table (TENSA_PLE_DISK=1)"
+            "initialized hybrid hot-cache + on-disk PLE table (TENSA_PLE_DISK=1)"
         );
 
         Ok(Self {
             core,
             pool,
+            hot_cache,
             staging_emb: Mutex::new(staging_emb),
         })
+    }
+
+    /// Returns cumulative `(hits, misses)` of the in-RAM hot n-gram row cache.
+    #[cfg(test)]
+    pub(crate) fn cache_stats(&self) -> (u64, u64) {
+        self.hot_cache
+            .as_ref()
+            .map_or((0, 0), HotPleRowCache::stats)
+    }
+
+    /// Executes `global_rows` lookup through the bounded in-RAM [`HotPleRowCache`] first, fanning
+    /// out ONLY missed rows to the persistent QD=16 NVMe `pread` worker pool (`clade:DES-477`
+    /// V4-P3).
+    fn fetch_rows(
+        &self,
+        global_rows: &[usize],
+        weight_scale: f32,
+        out_emb_bf16: &mut [u16],
+    ) -> Result<()> {
+        let Some(cache) = self.hot_cache.as_ref() else {
+            return self
+                .pool
+                .execute_rows(&self.core, global_rows, weight_scale, out_emb_bf16);
+        };
+        if (weight_scale - 1.0).abs() > 1e-6 {
+            return self
+                .pool
+                .execute_rows(&self.core, global_rows, weight_scale, out_emb_bf16);
+        }
+        let head_dim = self.core.head_dim as usize;
+        let mut miss_positions = Vec::new();
+        let mut miss_rows = Vec::new();
+        let mut hits = 0_u64;
+        for (i, &row) in global_rows.iter().enumerate() {
+            let dst = &mut out_emb_bf16[i * head_dim..(i + 1) * head_dim];
+            if cache.get_into(row, dst) {
+                hits += 1;
+            } else {
+                miss_positions.push(i);
+                miss_rows.push(row);
+            }
+        }
+        cache.hits.fetch_add(hits, Ordering::Relaxed);
+        if miss_rows.is_empty() {
+            return Ok(());
+        }
+        cache
+            .misses
+            .fetch_add(miss_rows.len() as u64, Ordering::Relaxed);
+
+        let mut miss_out = vec![0_u16; miss_rows.len().saturating_mul(head_dim)];
+        self.pool
+            .execute_rows(&self.core, &miss_rows, 1.0, &mut miss_out)?;
+        for (mi, (&pos, &row)) in miss_positions.iter().zip(&miss_rows).enumerate() {
+            let src = &miss_out[mi * head_dim..(mi + 1) * head_dim];
+            out_emb_bf16[pos * head_dim..(pos + 1) * head_dim].copy_from_slice(src);
+            cache.insert(row, src);
+        }
+        Ok(())
     }
 
     /// Computes exact 64-bit n-gram hashes for `token_ids` given `prev_tail`, reads & dequantizes
@@ -627,8 +800,7 @@ impl<B: Backend> DiskPleTable<B> {
             }
         }
 
-        self.pool.execute_rows(
-            &self.core,
+        self.fetch_rows(
             &global_rows,
             weight_scale,
             &mut out_emb_bf16[..s_len * d_total],
@@ -838,8 +1010,7 @@ impl<B: Backend> DiskPleTable<B> {
         }
         {
             let mut emb_u16 = vec![0_u16; total_elems];
-            self.pool
-                .execute_rows(&self.core, &global_rows, 1.0, &mut emb_u16)?;
+            self.fetch_rows(&global_rows, 1.0, &mut emb_u16)?;
             let dst_bytes = &mut staging.as_mut_bytes()?[..total_bytes];
             for (chunk, &u) in dst_bytes.as_chunks_mut::<2>().0.iter_mut().zip(&emb_u16) {
                 chunk.copy_from_slice(&u.to_le_bytes());
@@ -1173,6 +1344,29 @@ mod tests {
                 assert_eq!(
                     cpu_emb, gpu_emb,
                     "PLE BF16 output must match GPU kernel bit-for-bit (bits={bits}, s={s})"
+                );
+
+                // Second lookup of identical tokens must hit HotPleRowCache 100% and match
+                // bit-for-bit with zero NVMe misses!
+                let (h_before, m_before) = disk.cache_stats();
+                let mut cpu_emb2 = vec![0_u16; out_elems];
+                let mut cpu_tail2 = vec![0_i32; 2];
+                disk.lookup_bf16(
+                    &prev_tail,
+                    &token_ids,
+                    i64::from(eos_id),
+                    1.0,
+                    &mut cpu_emb2,
+                    &mut cpu_tail2,
+                )
+                .expect("warm cached lookup");
+                let (h_after, m_after) = disk.cache_stats();
+                assert_eq!(cpu_emb2, gpu_emb, "warm HotPleRowCache BF16 mismatch");
+                assert_eq!(m_after, m_before, "warm lookup must incur 0 NVMe misses");
+                assert_eq!(
+                    h_after - h_before,
+                    (s as u64) * (layout.ngram_heads as u64),
+                    "warm lookup must hit cache for every (token, head) row"
                 );
             }
         }

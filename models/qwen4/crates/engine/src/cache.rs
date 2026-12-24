@@ -6,8 +6,8 @@
 //! recurrent/conv/KV/indexer state lives in pre-allocated `Placement::Device` GPU buffers.
 
 use qwen4_rs_backend::{
-    ArenaSlot, Backend, CommandList, DeviceBuffer, DeviceKind, Placement, Qwen4Kernels,
-    ScratchArena,
+    ArenaSlot, Backend, CommandList, DeviceBuffer, DeviceKind, Placement, QsaKvQ8Params,
+    Qwen4Kernels, ScratchArena,
 };
 
 use crate::{
@@ -664,6 +664,27 @@ pub enum LayerCache<B: Backend> {
         /// Number of valid KV tokens currently stored.
         offset: u32,
     },
+    /// Frozen symmetric-INT8 compressed QSA KV snapshot stored inside `PrefixCache`
+    /// (`clade:DES-477` V4-P3). Cuts KV RAM by `>= 2x` (plus trims `max_ctx - offset` slack);
+    /// transparently GPU-dequantized into live BF16 `LayerCache::Qsa` on `clone_on_gpu`!
+    QsaFrozenQ8 {
+        /// Quantized key cache `[HK, offset, D]` (`i8`).
+        k_i8: B::Buffer,
+        /// Quantized value cache `[HK, offset, D]` (`i8`).
+        v_i8: B::Buffer,
+        /// Per-(head, token) symmetric FP32 key scales `[HK, offset]`.
+        k_scales: B::Buffer,
+        /// Per-(head, token) symmetric FP32 value scales `[HK, offset]`.
+        v_scales: B::Buffer,
+        /// Sparse indexer trailing partial keys `[r, idx_head_dim]` (BF16).
+        pending_k: B::Buffer,
+        /// Sparse indexer compressed block keys `[max_blocks, idx_head_dim]` (BF16).
+        block_keys: B::Buffer,
+        /// Original live `max_ctx` capacity before compression.
+        orig_max_ctx: u32,
+        /// Exact number of valid compressed KV tokens stored.
+        offset: u32,
+    },
     /// Paged QSA KV hot pool (`[HK, hot_tokens, D]` BF16) + compact sparse `IndexerCache` +
     /// host/GPU logical->physical page table (`clade:DES-458`, Phase 1).
     QsaPaged {
@@ -718,6 +739,7 @@ impl<B: Backend> LayerCache<B> {
     pub const fn qsa_offset(&self) -> Option<u32> {
         match self {
             Self::Qsa { offset, .. }
+            | Self::QsaFrozenQ8 { offset, .. }
             | Self::QsaPaged { offset, .. }
             | Self::QsaPagedQ4 { offset, .. } => Some(*offset),
             Self::DeltaNet { .. } => None,
@@ -729,6 +751,7 @@ impl<B: Backend> LayerCache<B> {
     pub const fn qsa_offset_mut(&mut self) -> Option<&mut u32> {
         match self {
             Self::Qsa { offset, .. }
+            | Self::QsaFrozenQ8 { offset, .. }
             | Self::QsaPaged { offset, .. }
             | Self::QsaPagedQ4 { offset, .. } => Some(offset),
             Self::DeltaNet { .. } => None,
@@ -1349,7 +1372,7 @@ impl<B: Backend> ModelCache<B> {
                         ctx.fill_u32_buffer(&mut pt[0], eos_u32)?;
                     }
                 }
-                LayerCache::Qsa { offset, .. } => {
+                LayerCache::Qsa { offset, .. } | LayerCache::QsaFrozenQ8 { offset, .. } => {
                     *offset = 0;
                 }
                 LayerCache::QsaPaged {
@@ -1441,6 +1464,9 @@ impl<B: Backend> ModelCache<B> {
                     }
                 }
                 LayerCache::Qsa {
+                    pending_k, offset, ..
+                }
+                | LayerCache::QsaFrozenQ8 {
                     pending_k, offset, ..
                 } => {
                     *offset = 0;
@@ -1722,7 +1748,7 @@ impl<B: Backend> ModelCache<B> {
                         old_keepalive.push(std::mem::replace(page_table_buf, new_pt_buf));
                     }
                 }
-                LayerCache::DeltaNet { .. } => {}
+                LayerCache::DeltaNet { .. } | LayerCache::QsaFrozenQ8 { .. } => {}
             }
             Ok(())
         };
@@ -1932,6 +1958,62 @@ impl<B: Backend> ModelCache<B> {
                     *doff = *so;
                 }
                 (
+                    LayerCache::QsaFrozenQ8 {
+                        k_i8,
+                        v_i8,
+                        k_scales,
+                        v_scales,
+                        pending_k: spk,
+                        block_keys: sbk,
+                        orig_max_ctx,
+                        offset: so,
+                    },
+                    LayerCache::Qsa {
+                        k_cache: dk,
+                        v_cache: dv,
+                        pending_k: dpk,
+                        block_keys: dbk,
+                        max_ctx: dmax,
+                        offset: doff,
+                    },
+                ) => {
+                    if *so > 0 {
+                        let copy_len = (*so).min(*dmax);
+                        pipes.qsa_kv_dequantize_q8(
+                            &mut batch,
+                            k_i8.view(),
+                            v_i8.view(),
+                            k_scales.view(),
+                            v_scales.view(),
+                            dk.view(),
+                            dv.view(),
+                            QsaKvQ8Params {
+                                hk,
+                                len: copy_len,
+                                src_max_ctx: *so,
+                                dst_max_ctx: *dmax,
+                                d: hd,
+                                pad0: 0,
+                            },
+                        )?;
+                        let cur_blocks = *so / r;
+                        if cur_blocks > 0 {
+                            let max_blocks = (*orig_max_ctx / r).min(*dmax / r);
+                            let copy_blocks = cur_blocks.next_multiple_of(4).min(max_blocks);
+                            pipes.copy_bf16_slice(
+                                &mut batch,
+                                sbk.view(),
+                                dbk.view(),
+                                0,
+                                0,
+                                copy_blocks * idx_d,
+                            )?;
+                        }
+                    }
+                    copy_buf(&mut batch, spk, dpk)?;
+                    *doff = *so;
+                }
+                (
                     LayerCache::QsaPaged {
                         k_pool: sk,
                         v_pool: sv,
@@ -2055,6 +2137,69 @@ impl<B: Backend> ModelCache<B> {
                     copy_qsa_active(
                         &mut batch, sk, sv, spk, sbk, *so, *smax, dk, dv, dpk, dbk, *dmax,
                     )?;
+                    *doff = *so;
+                }
+                dst.mtp_layer = Some(dm);
+            }
+            Some(LayerCache::QsaFrozenQ8 {
+                k_i8,
+                v_i8,
+                k_scales,
+                v_scales,
+                pending_k: spk,
+                block_keys: sbk,
+                orig_max_ctx,
+                offset: so,
+            }) => {
+                let mtp_dst_max = (*so)
+                    .saturating_add(256)
+                    .next_power_of_two()
+                    .clamp(512, (*orig_max_ctx).max(512))
+                    .max(dst_max_ctx);
+                let mut dm = Self::new_qsa_layer(ctx, cfg, mtp_dst_max)?;
+                if let LayerCache::Qsa {
+                    k_cache: dk,
+                    v_cache: dv,
+                    pending_k: dpk,
+                    block_keys: dbk,
+                    max_ctx: dmax,
+                    offset: doff,
+                } = &mut dm
+                {
+                    if *so > 0 {
+                        let copy_len = (*so).min(*dmax);
+                        pipes.qsa_kv_dequantize_q8(
+                            &mut batch,
+                            k_i8.view(),
+                            v_i8.view(),
+                            k_scales.view(),
+                            v_scales.view(),
+                            dk.view(),
+                            dv.view(),
+                            QsaKvQ8Params {
+                                hk,
+                                len: copy_len,
+                                src_max_ctx: *so,
+                                dst_max_ctx: *dmax,
+                                d: hd,
+                                pad0: 0,
+                            },
+                        )?;
+                        let cur_blocks = *so / r;
+                        if cur_blocks > 0 {
+                            let max_blocks = (*orig_max_ctx / r).min(*dmax / r);
+                            let copy_blocks = cur_blocks.next_multiple_of(4).min(max_blocks);
+                            pipes.copy_bf16_slice(
+                                &mut batch,
+                                sbk.view(),
+                                dbk.view(),
+                                0,
+                                0,
+                                copy_blocks * idx_d,
+                            )?;
+                        }
+                    }
+                    copy_buf(&mut batch, spk, dpk)?;
                     *doff = *so;
                 }
                 dst.mtp_layer = Some(dm);
@@ -2183,6 +2328,138 @@ impl<B: Backend> ModelCache<B> {
         Ok(dst)
     }
 
+    /// Returns `true` if any QSA layer inside this cache is stored in frozen symmetric-INT8
+    /// `PrefixCache` form (`LayerCache::QsaFrozenQ8`, `clade:DES-477` V4-P3).
+    #[must_use]
+    pub fn is_qsa_frozen_q8(&self) -> bool {
+        self.layers
+            .iter()
+            .chain(self.mtp_layer.iter())
+            .any(|l| matches!(l, LayerCache::QsaFrozenQ8 { .. }))
+    }
+
+    /// Compresses dense BF16 QSA layers (`offset >= 64`) in-place into compact symmetric INT8
+    /// `LayerCache::QsaFrozenQ8` snapshots (`[HK, offset, D]` INT8 + `[HK, offset]` FP32 scales),
+    /// freeing the oversized BF16 buffers immediately and returning net bytes saved
+    /// (`clade:DES-477` V4-P3).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation or kernel dispatch errors.
+    pub fn compress_qsa_to_q8(
+        &mut self,
+        ctx: &B,
+        pipes: &Qwen4Kernels<B>,
+        cfg: &TextConfig,
+    ) -> Result<usize> {
+        if !pipes.has_qsa_kv_q8() {
+            return Ok(0);
+        }
+        let hk = cfg.num_key_value_heads;
+        let hd = cfg.head_dim;
+        let has_compressible = self
+            .layers
+            .iter()
+            .chain(self.mtp_layer.iter())
+            .any(|l| matches!(l, LayerCache::Qsa { offset, .. } if *offset >= 64));
+        if !has_compressible {
+            return Ok(0);
+        }
+
+        let mut old_keepalive: Vec<B::Buffer> = Vec::new();
+        let mut saved_bytes = 0_usize;
+        let mut batch = ctx.begin_concurrent_batch(true)?;
+
+        let mut compress_layer = |layer: &mut LayerCache<B>| -> Result<()> {
+            let (orig_max_ctx, offset) = match layer {
+                LayerCache::Qsa {
+                    max_ctx, offset, ..
+                } if *offset >= 64 => (*max_ctx, *offset),
+                _ => return Ok(()),
+            };
+            let q8_bytes = (hk as usize) * (offset as usize) * (hd as usize);
+            let sc_bytes = (hk as usize) * (offset as usize) * 4;
+            let k_i8 = ctx.alloc_buffer(q8_bytes, Placement::DeviceUntracked)?;
+            let v_i8 = ctx.alloc_buffer(q8_bytes, Placement::DeviceUntracked)?;
+            let k_scales = ctx.alloc_buffer(sc_bytes, Placement::DeviceUntracked)?;
+            let v_scales = ctx.alloc_buffer(sc_bytes, Placement::DeviceUntracked)?;
+
+            let params = QsaKvQ8Params {
+                hk,
+                len: offset,
+                src_max_ctx: orig_max_ctx,
+                dst_max_ctx: offset,
+                d: hd,
+                pad0: 0,
+            };
+            if let LayerCache::Qsa {
+                k_cache, v_cache, ..
+            } = layer
+            {
+                pipes.qsa_kv_quantize_q8(
+                    &mut batch,
+                    k_cache.view(),
+                    v_cache.view(),
+                    k_i8.view(),
+                    v_i8.view(),
+                    k_scales.view(),
+                    v_scales.view(),
+                    params,
+                )?;
+            }
+
+            let dummy_p = ctx.alloc_buffer(4, Placement::DeviceUntracked)?;
+            let dummy_b = ctx.alloc_buffer(4, Placement::DeviceUntracked)?;
+            let old = std::mem::replace(
+                layer,
+                LayerCache::QsaFrozenQ8 {
+                    k_i8,
+                    v_i8,
+                    k_scales,
+                    v_scales,
+                    pending_k: dummy_p,
+                    block_keys: dummy_b,
+                    orig_max_ctx,
+                    offset,
+                },
+            );
+            if let (
+                LayerCache::Qsa {
+                    k_cache,
+                    v_cache,
+                    pending_k,
+                    block_keys,
+                    ..
+                },
+                LayerCache::QsaFrozenQ8 {
+                    pending_k: dst_p,
+                    block_keys: dst_b,
+                    ..
+                },
+            ) = (old, layer)
+            {
+                let orig_kv = k_cache.len_bytes() + v_cache.len_bytes();
+                let new_kv = q8_bytes * 2 + sc_bytes * 2;
+                saved_bytes = saved_bytes.saturating_add(orig_kv.saturating_sub(new_kv));
+                *dst_p = pending_k;
+                *dst_b = block_keys;
+                old_keepalive.push(k_cache);
+                old_keepalive.push(v_cache);
+            }
+            Ok(())
+        };
+
+        for layer in &mut self.layers {
+            compress_layer(layer)?;
+        }
+        if let Some(mtp) = self.mtp_layer.as_mut() {
+            compress_layer(mtp)?;
+        }
+        batch.commit_and_wait()?;
+        drop(old_keepalive);
+        Ok(saved_bytes)
+    }
+
     /// Approximate GPU memory footprint in bytes (for `/v1/state/*` & `PrefixCache` budgets).
     #[must_use]
     pub fn memory_bytes(&self) -> usize {
@@ -2207,6 +2484,20 @@ impl<B: Backend> ModelCache<B> {
                     ..
                 } => {
                     total += k_cache.len_bytes() + v_cache.len_bytes() + block_keys.len_bytes();
+                }
+                LayerCache::QsaFrozenQ8 {
+                    k_i8,
+                    v_i8,
+                    k_scales,
+                    v_scales,
+                    block_keys,
+                    ..
+                } => {
+                    total += k_i8.len_bytes()
+                        + v_i8.len_bytes()
+                        + k_scales.len_bytes()
+                        + v_scales.len_bytes()
+                        + block_keys.len_bytes();
                 }
                 LayerCache::QsaPaged {
                     k_pool,

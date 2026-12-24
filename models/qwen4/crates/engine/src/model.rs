@@ -2107,6 +2107,24 @@ impl<B: Backend> Qwen4Model<B> {
         )
     }
 
+    /// Compresses dense BF16 QSA layers inside a frozen `PrefixCache` snapshot into compact
+    /// symmetric INT8 (`LayerCache::QsaFrozenQ8`, `clade:DES-477` V4-P3), cutting KV memory by
+    /// `>= 2x` (plus trimming `max_ctx - offset` slack). Enabled by default; opt-out via
+    /// `TENSA_PREFIX_CACHE_Q8=0`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation or kernel dispatch errors.
+    pub fn compress_cache_for_prefix(&self, cache: &mut ModelCache<B>) -> Result<usize> {
+        let disabled = std::env::var("TENSA_PREFIX_CACHE_Q8")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        if disabled || !self.pipes.has_qsa_kv_q8() {
+            return Ok(0);
+        }
+        cache.compress_qsa_to_q8(&*self.ctx, &self.pipes, &self.config.text_config)
+    }
+
     /// Resets a recycled [`ModelCache`] in place for a new request without reallocating its
     /// underlying GPU buffers (`clade:RFC-132`).
     ///
@@ -3982,6 +4000,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 2;
@@ -4021,6 +4040,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 1;
@@ -5731,6 +5751,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 3;
@@ -5784,6 +5805,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 2;
@@ -5823,6 +5845,7 @@ impl<B: Backend> Qwen4Model<B> {
                             }
                         }
                         LayerCache::Qsa { offset, .. }
+                        | LayerCache::QsaFrozenQ8 { offset, .. }
                         | LayerCache::QsaPaged { offset, .. }
                         | LayerCache::QsaPagedQ4 { offset, .. } => {
                             *offset += 1;
@@ -7524,6 +7547,7 @@ impl<B: Backend> Qwen4Model<B> {
                         }
                     }
                     LayerCache::Qsa { offset, .. }
+                    | LayerCache::QsaFrozenQ8 { offset, .. }
                     | LayerCache::QsaPaged { offset, .. }
                     | LayerCache::QsaPagedQ4 { offset, .. } => {
                         *offset += accept_level + 1;
@@ -9209,6 +9233,22 @@ impl<B: Backend> Qwen4Model<B> {
                         batch.use_buffer_rw(block_scales.view())?;
                         batch.use_buffer_rw(dst_slots_buf.view())?;
                         batch.use_buffer_rw(page_table_buf.view())?;
+                    }
+                    LayerCache::QsaFrozenQ8 {
+                        k_i8,
+                        v_i8,
+                        k_scales,
+                        v_scales,
+                        pending_k,
+                        block_keys,
+                        ..
+                    } => {
+                        batch.use_buffer_rw(k_i8.view())?;
+                        batch.use_buffer_rw(v_i8.view())?;
+                        batch.use_buffer_rw(k_scales.view())?;
+                        batch.use_buffer_rw(v_scales.view())?;
+                        batch.use_buffer_rw(pending_k.view())?;
+                        batch.use_buffer_rw(block_keys.view())?;
                     }
                 }
             }
@@ -15518,9 +15558,9 @@ pub(crate) fn encode_qsa_block<B: Backend>(
             batch.barrier()?;
             Ok(())
         }
-        LayerCache::DeltaNet { .. } => Err(EngineError::InvalidInput(
-            "expected QSA cache slot for QSA layer".to_owned(),
-        )),
+        LayerCache::DeltaNet { .. } | LayerCache::QsaFrozenQ8 { .. } => Err(
+            EngineError::InvalidInput("expected live QSA cache slot for QSA layer".to_owned()),
+        ),
     }
 }
 

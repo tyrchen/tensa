@@ -719,3 +719,24 @@ impl Default for SpecTreeSampleW8 {
 }
 
 const _: () = assert!(std::mem::size_of::<SpecTreeSampleW8>() == 304);
+
+/// Uniform parameters for V4-P3 `PrefixCache` Q8 QSA KV compression/decompression
+/// (`qsa_kv_quantize_q8_native` / `qsa_kv_dequantize_q8_native`, `clade:DES-477`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct QsaKvQ8Params {
+    /// Number of KV heads (`HK`, e.g. 2).
+    pub hk: u32,
+    /// Active token length to quantize or dequantize.
+    pub len: u32,
+    /// Source time-axis stride (`src_max_ctx`).
+    pub src_max_ctx: u32,
+    /// Destination time-axis stride (`dst_max_ctx`).
+    pub dst_max_ctx: u32,
+    /// Head dimension (`D`, e.g. 256).
+    pub d: u32,
+    /// Padding to 8-byte alignment.
+    pub pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<QsaKvQ8Params>() == 24);

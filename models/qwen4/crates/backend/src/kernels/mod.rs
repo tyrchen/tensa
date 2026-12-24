@@ -29,8 +29,8 @@ use crate::{
         BatchedMtpSampleParams, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
         DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
         DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
-        IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaParams, QsaRemapParams,
-        RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
+        IndexerParams, MoeParams, PleGateParams, PleHashParams, QsaKvQ8Params, QsaParams,
+        QsaRemapParams, RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -67,6 +67,8 @@ struct P4AdvancedKernels<B: Backend> {
     qsa_indexed_prefill_nax: Option<B::Kernel>,
     use_qsa_nax: bool,
     tree_verify_sample_w8: Option<B::Kernel>,
+    qsa_kv_quantize_q8: Option<B::Kernel>,
+    qsa_kv_dequantize_q8: Option<B::Kernel>,
 }
 
 impl<B: Backend> P4AdvancedKernels<B> {
@@ -125,6 +127,8 @@ impl<B: Backend> P4AdvancedKernels<B> {
             .ok()
             .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
         let tree_verify_sample_w8 = lib.kernel("gpu_tree_verify_sample_w8_native").ok();
+        let qsa_kv_quantize_q8 = lib.kernel("qsa_kv_quantize_q8_native").ok();
+        let qsa_kv_dequantize_q8 = lib.kernel("qsa_kv_dequantize_q8_native").ok();
 
         Ok(Self {
             gdn_wy_solve,
@@ -143,6 +147,8 @@ impl<B: Backend> P4AdvancedKernels<B> {
             qsa_indexed_prefill_nax,
             use_qsa_nax,
             tree_verify_sample_w8,
+            qsa_kv_quantize_q8,
+            qsa_kv_dequantize_q8,
         })
     }
 }
@@ -1983,6 +1989,88 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(4, &params)?;
         batch.set_bytes(5, &tree)?;
         batch.dispatch_threads((32, new_blocks as usize, 1), (32, 1, 1))
+    }
+
+    /// Returns `true` when portable `PrefixCache` Q8 QSA KV compression kernels are loaded.
+    #[must_use]
+    pub const fn has_qsa_kv_q8(&self) -> bool {
+        self.p4.qsa_kv_quantize_q8.is_some() && self.p4.qsa_kv_dequantize_q8.is_some()
+    }
+
+    /// Quantizes dense QSA BF16 `[HK, src_max_ctx, D]` K/V caches into compact symmetric INT8
+    /// `[HK, dst_max_ctx, D]` + per-(head, token) FP32 scales (`clade:DES-477` V4-P3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if Q8 KV kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_kv_quantize_q8(
+        &self,
+        batch: &mut B::Batch,
+        k_bf16: B::View<'_>,
+        v_bf16: B::View<'_>,
+        k_i8: B::View<'_>,
+        v_i8: B::View<'_>,
+        k_scales: B::View<'_>,
+        v_scales: B::View<'_>,
+        params: QsaKvQ8Params,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.qsa_kv_quantize_q8 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_kv_quantize_q8",
+                reason: "Q8 KV quantize kernel unavailable on this backend".to_owned(),
+            });
+        };
+        if params.len == 0 || params.hk == 0 {
+            return Ok(());
+        }
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, k_bf16)?;
+        batch.set_buffer(1, v_bf16)?;
+        batch.set_buffer(2, k_i8)?;
+        batch.set_buffer(3, v_i8)?;
+        batch.set_buffer(4, k_scales)?;
+        batch.set_buffer(5, v_scales)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threadgroups((params.len as usize, params.hk as usize, 1), (256, 1, 1))
+    }
+
+    /// Dequantizes compact symmetric INT8 `[HK, src_max_ctx, D]` QSA K/V snapshots directly into
+    /// live BF16 `[HK, dst_max_ctx, D]` KV buffers (`clade:DES-477` V4-P3).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if Q8 KV kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_kv_dequantize_q8(
+        &self,
+        batch: &mut B::Batch,
+        k_i8: B::View<'_>,
+        v_i8: B::View<'_>,
+        k_scales: B::View<'_>,
+        v_scales: B::View<'_>,
+        k_bf16: B::View<'_>,
+        v_bf16: B::View<'_>,
+        params: QsaKvQ8Params,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.qsa_kv_dequantize_q8 else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_kv_dequantize_q8",
+                reason: "Q8 KV dequantize kernel unavailable on this backend".to_owned(),
+            });
+        };
+        if params.len == 0 || params.hk == 0 {
+            return Ok(());
+        }
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, k_i8)?;
+        batch.set_buffer(1, v_i8)?;
+        batch.set_buffer(2, k_scales)?;
+        batch.set_buffer(3, v_scales)?;
+        batch.set_buffer(4, k_bf16)?;
+        batch.set_buffer(5, v_bf16)?;
+        batch.set_bytes(6, &params)?;
+        batch.dispatch_threadgroups((params.len as usize, params.hk as usize, 1), (256, 1, 1))
     }
 
     /// Returns `true` when lossless stochastic multi-branch tree verification (`W <= 8`) is loaded.

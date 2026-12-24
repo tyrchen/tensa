@@ -1341,6 +1341,33 @@ impl PrefixCache<EngineCache> {
             model.clone_cache(c).map_err(|e| e.to_string())
         })
     }
+
+    /// Compresses dense BF16 QSA layers to symmetric INT8 (`clade:DES-477` V4-P3) before storing
+    /// the frozen snapshot inside `PrefixCache`, delivering `>= 2x` effective KV cache capacity.
+    fn insert_compressed(
+        &mut self,
+        model: &EngineModel,
+        token_ids: Vec<u32>,
+        mut cache: EngineCache,
+        kind: PrefixKind,
+        keep_pregen_len: Option<usize>,
+    ) {
+        if self.max_entries > 0 && token_ids.len() >= MIN_AUTO_PREFIX_HIT {
+            let _ = model.compress_cache_for_prefix(&mut cache);
+        }
+        self.insert(token_ids, cache, kind, keep_pregen_len);
+    }
+
+    /// Pops a live (uncompressed) recycled `EngineCache` from the free-list, dropping any
+    /// Q8-frozen caches that were evicted from `PrefixCache`.
+    fn pop_recycled_live(&mut self) -> Option<EngineCache> {
+        while let Some(c) = self.pop_recycled() {
+            if !c.is_qsa_frozen_q8() {
+                return Some(c);
+            }
+        }
+        None
+    }
 }
 
 /// RAII guard marking the `qwen4-gpu` actor thread dead on exit or panic.
@@ -1806,7 +1833,7 @@ fn run_gpu_thread(
                             .unwrap_or(1024)
                             .next_power_of_two()
                             .max(512);
-                    let cache_res = match prefix_cache.pop_recycled() {
+                    let cache_res = match prefix_cache.pop_recycled_live() {
                         Some(mut c) => model
                             .reset_cache_for_batched_prefill(&mut c, init_ctx)
                             .map(|()| c),
@@ -2966,7 +2993,7 @@ fn step_solo_session(
                 } else {
                     PrefixKind::PreGen
                 };
-                prefix_cache.insert(prefix_slice.to_vec(), cloned, kind, None);
+                prefix_cache.insert_compressed(model, prefix_slice.to_vec(), cloned, kind, None);
             }
         },
         |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
@@ -3066,7 +3093,8 @@ fn dispatch_or_enqueue(
                     prefix_cache.make_room_for(token_ids.len());
                     match model.clone_cache(&cache) {
                         Ok(cloned) => {
-                            prefix_cache.insert(
+                            prefix_cache.insert_compressed(
+                                model,
                                 token_ids.clone(),
                                 cloned,
                                 PrefixKind::SystemHeader,
@@ -3126,7 +3154,8 @@ fn dispatch_or_enqueue(
                     prefix_cache.make_room_for(loaded.token_ids.len());
                     match model.clone_cache(&loaded.cache) {
                         Ok(cloned) => {
-                            prefix_cache.insert(
+                            prefix_cache.insert_compressed(
+                                model,
                                 loaded.token_ids.clone(),
                                 cloned,
                                 PrefixKind::SystemHeader,
@@ -3241,12 +3270,14 @@ fn dispatch_or_enqueue(
             reply,
         } => {
             let res = if let Some(mut entry) = prefix_cache.remove_context(&context_id) {
-                match model.save_cache_snapshot(
-                    &mut entry.cache,
-                    &entry.token_ids,
-                    &name,
-                    overwrite,
-                ) {
+                let save_res = if entry.cache.is_qsa_frozen_q8() {
+                    model.clone_cache(&entry.cache).and_then(|mut live| {
+                        model.save_cache_snapshot(&mut live, &entry.token_ids, &name, overwrite)
+                    })
+                } else {
+                    model.save_cache_snapshot(&mut entry.cache, &entry.token_ids, &name, overwrite)
+                };
+                match save_res {
                     Ok(saved) => {
                         prefix_cache.recycle_cache(entry.cache);
                         update_gpu_metrics(model, metrics, peak_gpu_bytes);
@@ -3345,7 +3376,7 @@ fn resolve_initial_cache(
             Ok(Some(_) | None) => {
                 prefix_cache.make_room_for(req.prompt_ids.len());
                 let init_ctx = expected_ctx;
-                let cache_res = match prefix_cache.pop_recycled() {
+                let cache_res = match prefix_cache.pop_recycled_live() {
                     Some(mut c) => model.reset_cache(&mut c, init_ctx).map(|()| c),
                     None => model.new_cache(init_ctx),
                 };
@@ -3413,7 +3444,8 @@ fn finalize_generation(
         let can_save_state = req.save_state && stats.finish_reason != FinishReason::Cancelled;
         if can_save_state {
             if let Ok(cloned) = model.clone_cache(&cache) {
-                prefix_cache.insert(
+                prefix_cache.insert_compressed(
+                    model,
                     full_ids,
                     cloned,
                     PrefixKind::Conversation,
@@ -3421,7 +3453,8 @@ fn finalize_generation(
                 );
             }
         } else {
-            prefix_cache.insert(
+            prefix_cache.insert_compressed(
+                model,
                 full_ids,
                 cache,
                 PrefixKind::Conversation,
