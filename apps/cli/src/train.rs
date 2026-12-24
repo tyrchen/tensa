@@ -31,10 +31,7 @@ use tensa_lm_train::{
     load_dpo_jsonl, load_grpo_jsonl, load_router_jsonl, load_sft_jsonl, run_with_oom_backoff,
 };
 
-use crate::train_ops::{
-    TrainRunGuard, TrainRunStore, TrainTarget, dispatch_remote_via_colt,
-    probe_local_vram_budget_bytes, resolve_effective_target,
-};
+use crate::train_ops::{TrainRunGuard, TrainRunStore, probe_local_vram_budget_bytes};
 
 /// Top-level `tensa train` subcommand arguments.
 #[derive(Debug, Args)]
@@ -272,16 +269,6 @@ pub struct TrainRlArgs {
     /// Print static training plan as JSON and exit.
     #[arg(long)]
     pub plan_json: bool,
-    /// Execution target (`local`, `auto`, `kaggle`, or `colab`).
-    #[arg(long, default_value = "local")]
-    pub target: String,
-    /// Remote job wall-clock deadline passed to `colt` (e.g., `30m`, `2h`).
-    #[arg(long, default_value = "2h")]
-    pub deadline: String,
-    /// When dispatching remotely via `colt`, generate the launcher script and print the command
-    /// without submitting a job.
-    #[arg(long)]
-    pub dry_run: bool,
 }
 
 /// Arguments for `tensa train sft` (general dense Causal LM supervised fine-tuning).
@@ -358,16 +345,6 @@ pub struct TrainSftArgs {
     /// Print static training plan as JSON and exit.
     #[arg(long)]
     pub plan_json: bool,
-    /// Execution target (`local`, `auto`, `kaggle`, or `colab`).
-    #[arg(long, default_value = "local")]
-    pub target: String,
-    /// Remote job wall-clock deadline passed to `colt` (e.g., `30m`, `2h`).
-    #[arg(long, default_value = "2h")]
-    pub deadline: String,
-    /// When dispatching remotely via `colt`, generate the launcher script and print the command
-    /// without submitting a job.
-    #[arg(long)]
-    pub dry_run: bool,
 }
 
 /// Arguments for `tensa train dpo` (zero-copy Causal LM Direct Preference Optimization).
@@ -436,15 +413,6 @@ pub struct TrainDpoArgs {
     /// Print static plan as JSON and exit.
     #[arg(long)]
     pub plan_json: bool,
-    /// Execution target (`local`, `auto`, `kaggle`, or `colab`).
-    #[arg(long, default_value = "local")]
-    pub target: String,
-    /// Remote job deadline passed to `colt`.
-    #[arg(long, default_value = "2h")]
-    pub deadline: String,
-    /// Dry-run remote dispatch without submitting a `colt` job.
-    #[arg(long)]
-    pub dry_run: bool,
 }
 
 /// Arguments for `tensa train grpo` (single-process zero-copy generative Causal LM GRPO/RLOO).
@@ -534,15 +502,6 @@ pub struct TrainGrpoArgs {
     /// Print static plan as JSON and exit.
     #[arg(long)]
     pub plan_json: bool,
-    /// Execution target (`local`, `auto`, `kaggle`, or `colab`).
-    #[arg(long, default_value = "local")]
-    pub target: String,
-    /// Remote job deadline passed to `colt`.
-    #[arg(long, default_value = "2h")]
-    pub deadline: String,
-    /// Dry-run remote dispatch without submitting a `colt` job.
-    #[arg(long)]
-    pub dry_run: bool,
 }
 
 /// Arguments for `tensa train router` (truncated-depth calibrated Model Router).
@@ -1740,25 +1699,14 @@ fn score_grpo_completion(decoded: &str, expected_answer: &str) -> f32 {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn maybe_plan_or_dispatch_remote(
-    mode_str: &str,
-    model_spec: &str,
+fn maybe_print_plan(
     model_dir: &Path,
     data_path: &Path,
-    out_dir: &Path,
-    quant_str: &str,
     req: &TrainPlanRequest,
     plan_flag: bool,
     plan_json_flag: bool,
-    target_str: &str,
-    deadline: &str,
-    dry_run: bool,
-    remote_cli_args: &[String],
 ) -> Result<bool> {
-    let target = TrainTarget::parse(target_str)?;
-    let needs_plan = plan_flag || plan_json_flag || target != TrainTarget::Local;
-    if !needs_plan {
+    if !plan_flag && !plan_json_flag {
         return Ok(false);
     }
 
@@ -1772,56 +1720,12 @@ fn maybe_plan_or_dispatch_remote(
     }
     let plan = estimate_training_plan(&cfg, &plan_req)?;
 
-    if plan_flag || plan_json_flag {
-        let mut out = io::stdout().lock();
-        if plan_json_flag {
-            writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
-        } else {
-            write!(out, "{}", plan.format_table())?;
-        }
-        return Ok(true);
-    }
-
-    let resolved = resolve_effective_target(target, &plan);
-    if resolved == TrainTarget::Local {
-        return Ok(false);
-    }
-
-    let disp = dispatch_remote_via_colt(
-        resolved,
-        mode_str,
-        model_spec,
-        remote_cli_args,
-        &plan,
-        deadline,
-        dry_run,
-    )?;
-    if let Ok(store) = TrainRunStore::open_default() {
-        let status = if dry_run { "planned" } else { "submitted" };
-        let _ = store.insert_run(
-            mode_str,
-            &disp.target,
-            model_spec,
-            quant_str,
-            req.rank,
-            status,
-            disp.colt_job_id.as_deref(),
-            out_dir,
-            &serde_json::json!({
-                "peakVramBytes": plan.peak_vram_bytes,
-                "totalSteps": plan.total_steps,
-                "scriptPath": disp.script_path,
-            }),
-        );
-    }
     let mut out = io::stdout().lock();
-    write!(out, "{}", plan.format_table())?;
-    writeln!(out, "\nRemote dispatch ({}):", disp.target)?;
-    writeln!(out, "  script : {}", disp.script_path.display())?;
-    if let Some(ref jid) = disp.colt_job_id {
-        writeln!(out, "  job_id : {jid}")?;
+    if plan_json_flag {
+        writeln!(out, "{}", serde_json::to_string_pretty(&plan)?)?;
+    } else {
+        write!(out, "{}", plan.format_table())?;
     }
-    writeln!(out, "  detail : {}", disp.message)?;
     Ok(true)
 }
 
@@ -1853,43 +1757,7 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         router_layers: 0,
         local_vram_budget_bytes: 0,
     };
-    let remote_args = vec![
-        "--model".to_owned(),
-        args.model.clone(),
-        "--data".to_owned(),
-        args.data.display().to_string(),
-        "--out".to_owned(),
-        args.out.display().to_string(),
-        "--quant".to_owned(),
-        args.quant.clone(),
-        "--rank".to_owned(),
-        args.rank.to_string(),
-        "--epochs".to_owned(),
-        args.epochs.to_string(),
-        "--batch".to_owned(),
-        args.batch.to_string(),
-        "--micro-batch".to_owned(),
-        args.micro_batch.to_string(),
-        "--max-seq-len".to_owned(),
-        args.max_seq_len.to_string(),
-        "--lr".to_owned(),
-        args.lr.to_string(),
-    ];
-    if maybe_plan_or_dispatch_remote(
-        "sft",
-        &args.model,
-        &model_dir,
-        &args.data,
-        &args.out,
-        &args.quant,
-        &plan_req,
-        args.plan,
-        args.plan_json,
-        &args.target,
-        &args.deadline,
-        args.dry_run,
-        &remote_args,
-    )? {
+    if maybe_print_plan(&model_dir, &args.data, &plan_req, args.plan, args.plan_json)? {
         return Ok(());
     }
 
@@ -2158,39 +2026,7 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
         router_layers: 0,
         local_vram_budget_bytes: 0,
     };
-    let remote_args = vec![
-        "--model".to_owned(),
-        args.model.clone(),
-        "--data".to_owned(),
-        args.data.display().to_string(),
-        "--out".to_owned(),
-        args.out.display().to_string(),
-        "--quant".to_owned(),
-        args.quant.clone(),
-        "--rank".to_owned(),
-        args.rank.to_string(),
-        "--beta".to_owned(),
-        args.beta.to_string(),
-        "--epochs".to_owned(),
-        args.epochs.to_string(),
-        "--batch".to_owned(),
-        args.batch.to_string(),
-    ];
-    if maybe_plan_or_dispatch_remote(
-        "dpo",
-        &args.model,
-        &model_dir,
-        &args.data,
-        &args.out,
-        &args.quant,
-        &plan_req,
-        args.plan,
-        args.plan_json,
-        &args.target,
-        &args.deadline,
-        args.dry_run,
-        &remote_args,
-    )? {
+    if maybe_print_plan(&model_dir, &args.data, &plan_req, args.plan, args.plan_json)? {
         return Ok(());
     }
     let run_guard = TrainRunStore::open_default().map_or_else(
@@ -2339,41 +2175,7 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         router_layers: 0,
         local_vram_budget_bytes: 0,
     };
-    let remote_args = vec![
-        "--model".to_owned(),
-        args.model.clone(),
-        "--data".to_owned(),
-        args.data.display().to_string(),
-        "--out".to_owned(),
-        args.out.display().to_string(),
-        "--quant".to_owned(),
-        args.quant.clone(),
-        "--rank".to_owned(),
-        args.rank.to_string(),
-        "--algo".to_owned(),
-        args.algo.clone(),
-        "--group-size".to_owned(),
-        args.group_size.to_string(),
-        "--max-new-tokens".to_owned(),
-        args.max_new_tokens.to_string(),
-        "--epochs".to_owned(),
-        args.epochs.to_string(),
-    ];
-    if maybe_plan_or_dispatch_remote(
-        "grpo",
-        &args.model,
-        &model_dir,
-        &args.data,
-        &args.out,
-        &args.quant,
-        &plan_req,
-        args.plan,
-        args.plan_json,
-        &args.target,
-        &args.deadline,
-        args.dry_run,
-        &remote_args,
-    )? {
+    if maybe_print_plan(&model_dir, &args.data, &plan_req, args.plan, args.plan_json)? {
         return Ok(());
     }
     let run_guard = TrainRunStore::open_default().map_or_else(
@@ -2884,20 +2686,14 @@ fn run_train_runs(args: TrainRunsArgs) -> Result<()> {
     }
     writeln!(
         out,
-        "{:<16} {:<10} {:<8} {:<10} {:<6} {:<10} {:<24}",
-        "RUN_ID", "MODE", "TARGET", "STATUS", "QUANT", "COLT_JOB", "MODEL"
+        "{:<16} {:<10} {:<8} {:<10} {:<6} {:<24}",
+        "RUN_ID", "MODE", "TARGET", "STATUS", "QUANT", "MODEL"
     )?;
     for r in runs {
         writeln!(
             out,
-            "{:<16} {:<10} {:<8} {:<10} {:<6} {:<10} {}",
-            r.run_id,
-            r.mode,
-            r.target,
-            r.status,
-            r.quant,
-            r.colt_job_id.as_deref().unwrap_or("-"),
-            r.model,
+            "{:<16} {:<10} {:<8} {:<10} {:<6} {}",
+            r.run_id, r.mode, r.target, r.status, r.quant, r.model,
         )?;
     }
     Ok(())

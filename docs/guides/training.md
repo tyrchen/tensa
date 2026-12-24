@@ -25,7 +25,7 @@
 1. **`1.00 MiB` Apple Cut Cross-Entropy (CCE)**: Computes exact full-vocabulary (151,936 / 262,144) cross-entropy and linear RL policy gradients inside a fixed `128 × 4096 × 2 B = 1.00 MiB` tile scratch — never materializing multi-gigabyte `[S, V]` logits.
 2. **Packed Varlen Micro-Batching**: Packs `B` variable-length sequences into `[total_s, D]` with block-diagonal causal SDPA, per-sequence RoPE position resets, and dead `down_proj` recomputation elision — achieving **2.96×** SFT speedup on Apple M5 Pro (`478–536 tok/s`) and **2.06×** on NVIDIA Tesla T4 (`298 tok/s`) on real 1.5B models with **0 extra VRAM** and bit-exact gradient parity (`worst_rel_l2 = 0.000000`, `min_cos = 1.000000`).
 3. **Zero-Materialization Q4/Q8 QLoRA + 8-bit AdamW + LoRA+**: Dequantizes frozen 4-bit/8-bit weights on the fly inside fused GEMM/backward kernels; 8-bit block-quantized AdamW shrinks optimizer states by **3.94×**; LoRA+ scales B-matrix learning rates independently.
-4. **Zero-Allocation Static Planner (`--plan`) & Cloud Orchestration (`--target`)**: Reads only `config.json` and dataset line counts (0 GPU allocation) to predict VRAM, steps, wall-time, and recommend `Local` vs `KaggleT4` vs `ColabL4` vs `ColabA100`; dispatches remote jobs via `colt` and logs every run into SQLite (`tensa train runs`).
+4. **Zero-Allocation Static Planner (`--plan`) & SQLite Run History**: Reads only `config.json` and dataset line counts (0 GPU allocation) to predict VRAM, steps, wall-time, and recommended GPU tier (`Local` vs `16 GiB T4` vs `24 GiB L4` vs `80 GiB A100`), and logs every training run into SQLite (`tensa train runs`).
 5. **Production Reliability**: Atomic temp-dir + `fsync` + rename checkpointing with BLAKE3 integrity verification (`save_state` / `load_state`), zero-VRAM host snapshots (`snapshot` / `restore_snapshot`), and automatic OOM `micro_batch` halving.
 
 ---
@@ -85,16 +85,10 @@ tensa train cartridge \
   --slots 16 --quant q4 --epochs 5 --batch 4 --max-seq-len 64 --lr 3e-2
 ```
 
-### 4. Built-In Cloud Orchestration (`colt`) & SQLite Run History
+### 4. SQLite Run History
 
 ```bash
-# Preview remote Kaggle T4x2 dispatch without spending quota
-tensa train sft \
-  --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_remote \
-  --quant q4 --rank 16 --optim-8bit \
-  --target kaggle --deadline 2h --dry-run
-
-# Inspect local & remote training runs recorded in SQLite
+# Inspect training runs recorded in SQLite (table or --json)
 tensa train runs --limit 20
 ```
 

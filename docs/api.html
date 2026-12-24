@@ -132,8 +132,8 @@ tensa train grpo --model deepseek-r1-1.5b --data prompts.jsonl --out ./peft_grpo
 tensa train router --model deepseek-r1-1.5b --data router.jsonl --out ./router_out --candidate fast-1.5b=0.1 --candidate frontier-70b=1.0 --truncate-layers 14 --lambda 0.2
 tensa train cartridge --model deepseek-r1-1.5b --data qa.jsonl --out ./cartridge_out --slots 16 --quant q4 --epochs 5
 
-# Remote colt orchestration (dry-run) &amp; SQLite run history
-tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_remote --quant q4 --optim-8bit --target kaggle --deadline 2h --dry-run
+# JSON plan output &amp; SQLite run history
+tensa train sft --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft --quant q4 --optim-8bit --plan-json
 tensa train runs --limit 20</code></pre>
             </div>
           </div>

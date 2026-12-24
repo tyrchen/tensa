@@ -115,7 +115,7 @@
           <div class="stage-head">
             <div class="stage-kicker" data-i18n="hub_kicker">Workflows</div>
             <h2 data-i18n="hub_title">What you can train.</h2>
-            <p data-i18n="hub_desc">One binary handles supervised fine-tuning, preference optimization, on-policy RL, lightweight adapters, and remote cloud runs.</p>
+            <p data-i18n="hub_desc">One binary handles supervised fine-tuning, preference optimization, on-policy RL, lightweight adapters, and VRAM planning.</p>
           </div>
 
           <div>
@@ -126,7 +126,7 @@
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-rl" data-i18n="tt_rl">DPO &amp; Generative GRPO</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-recipes" data-i18n="tt_recipes">Router &amp; Cartridge</button>
                 <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-api" data-i18n="tt_api">HTTP Training API</button>
-                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-ops" data-i18n="tt_ops">VRAM Planner &amp; Cloud</button>
+                <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="t-ops" data-i18n="tt_ops">VRAM Planner &amp; Runs</button>
               </div>
             </div>
 
@@ -325,7 +325,7 @@ tensa train grpo \
               </div>
             </div>
 
-            <!-- TAB 6: PLANNER & COLT -->
+            <!-- TAB 6: PLANNER & RUNS -->
             <div class="tab-panel" id="panel-t-ops">
               <div class="grid-2">
                 <div class="card">
@@ -333,14 +333,14 @@ tensa train grpo \
                   <h3 data-i18n="ops_h">Predict VRAM Before Touching the GPU</h3>
                   <ul>
                     <li data-i18n="ops_li1"><strong>Exact Byte Accounting</strong>: On 1.5B Q4, <code>--plan</code> predicts <code>1.56 GiB</code> frozen base (<code>0.69 GiB</code> linear) — matching real hardware to 2 decimal places — and reports savings vs full logits.</li>
-                    <li data-i18n="ops_li2"><strong>Smart Routing</strong>: Detects Apple Silicon unified memory budget automatically and routes <code>--target auto</code> across Local, Kaggle T4×2 (0 Colab CU), Colab L4, and Colab A100 via <code>colt</code>.</li>
-                    <li data-i18n="ops_li3"><strong>RAII Run History</strong>: Every local and remote run is tracked in SQLite (<code>train_runs.db</code>) with automatic failure finalization and viewable via <code>tensa train runs</code>.</li>
+                    <li data-i18n="ops_li2"><strong>Hardware Fit Check</strong>: Detects local Apple Silicon unified memory budget without allocating GPU memory and flags whether the job fits locally or needs a 16 GiB / 24 GiB / 80 GiB GPU.</li>
+                    <li data-i18n="ops_li3"><strong>RAII Run History</strong>: Every training run is recorded in local SQLite (<code>train_runs.db</code>) with automatic failure finalization and viewable via <code>tensa train runs</code>.</li>
                   </ul>
                 </div>
 
                 <div class="code-card">
                   <div class="code-head">
-                    <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Static --plan, Remote --target &amp; SQLite Runs</span></span>
+                    <span class="term-title"><span class="term-dots"><span></span><span></span><span></span></span><span>Static --plan &amp; SQLite Run History</span></span>
                     <button class="copy-btn" type="button" data-copy="code-t-ops" data-i18n="copy">Copy</button>
                   </div>
                   <pre><code id="code-t-ops"># Static VRAM, step &amp; wall-time plan (0 GPU alloc, instant)
@@ -348,12 +348,12 @@ tensa train sft \
   --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft \
   --quant q4 --rank 16 --optim-8bit --plan
 
-# Dry-run remote Kaggle T4x2 dispatch via colt
+# Machine-readable JSON plan for CI or scripts
 tensa train sft \
-  --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_remote \
-  --quant q4 --rank 16 --optim-8bit --target kaggle --deadline 2h --dry-run
+  --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft \
+  --quant q4 --rank 16 --optim-8bit --plan-json
 
-# List all local &amp; cloud training runs from SQLite
+# List recorded training runs from local SQLite
 tensa train runs --limit 20</code></pre>
                 </div>
               </div>
@@ -464,13 +464,13 @@ tensa train runs --limit 20</code></pre>
         m4_s: "穿透全 28 层冻结模型优化 16 个软前缀槽位 · Model Router 14/28 层产物 770 KiB",
         hub_kicker: "训练模式",
         hub_title: "支持哪些训练任务。",
-        hub_desc: "一套命令行即可完成有监督微调、偏好对齐、在线强化学习、轻量适配器和云端调度。",
+        hub_desc: "一套命令行即可完成有监督微调、偏好对齐、在线强化学习、轻量适配器与显存预估。",
         tt_overview: "全部模式",
         tt_sft: "Causal LM SFT",
         tt_rl: "DPO 与生成式 GRPO",
         tt_recipes: "Router 与 Cartridge",
         tt_api: "HTTP 训练接口",
-        tt_ops: "显存规划与云端调度",
+        tt_ops: "显存预估与运行历史",
         th_mode: "训练模式",
         th_cmd: "入口命令 / 路径",
         th_arch: "支持架构",
@@ -503,8 +503,8 @@ tensa train runs --limit 20</code></pre>
         api_full_link: "查看完整 HTTP 训练接口参考 →",
         ops_h: "分配显存之前，先精准预估硬件消耗",
         ops_li1: "<strong>字节级精确建模</strong>：1.5B Q4 场景 <code>--plan</code> 静态预估基座 <code>1.56 GiB</code>（线性层 <code>0.69 GiB</code>），与实机测量小数点后两位完全吻合，并展示相对全 logits 节省的显存。",
-        ops_li2: "<strong>智能云端路由</strong>：零 GPU 开销探测本机 Apple Silicon 统一内存，<code>--target auto</code> 自动在本地、Kaggle T4×2（0 Colab CU）、Colab L4 与 A100 之间决策并通过 <code>colt</code> 编排。",
-        ops_li3: "<strong>RAII SQLite 历史</strong>：每次本地与云端训练均记入 <code>train_runs.db</code>，异常早退自动标记 <code>failed</code>，<code>tensa train runs</code> 一键查询。",
+        ops_li2: "<strong>硬件容量检查</strong>：零 GPU 分配探测本机 Apple Silicon 统一内存预算，提前判断任务适合本机还是需要 16 GiB / 24 GiB / 80 GiB GPU。",
+        ops_li3: "<strong>本地 SQLite 历史</strong>：每次训练自动记入 <code>train_runs.db</code>，异常早退自动标记 <code>failed</code>，可用 <code>tensa train runs</code> 随时查询。",
         ver_kicker: "双平台数值精度验收",
         ver_title: "与 PyTorch 2.11 FP64 自动微分严格对拍。",
         ver_desc: "全部训练核函数与高阶配方均在 Apple M5 Pro（Metal 4 NAX）与 NVIDIA Tesla T4（CUDA sm_75）双平台实机通过。",
