@@ -33,13 +33,14 @@ use tensa_lm_train::{
     SweepReport, SweepTrialOutcome, TrainJobEvent, TrainPlanMode, TrainPlanRequest,
     TrainRecipeConfig, aggregate_judge_verdict, build_judge_prompt, clean_sft_dataset_to_jsonl,
     compute_tokenizer_fingerprint, count_jsonl_examples, default_tok_cache_dir,
-    derive_auto_sft_config, detect_dataset_kind, dpo_step_batch, estimate_auto_max_seq_len,
-    estimate_training_plan, eval_dpo_dataset, extract_truncated_hidden,
-    inspect_sft_dataset_with_eval_from_model_dir, load_dpo_dataset, load_grpo_dataset,
-    load_or_build_tokenized_dataset, load_router_jsonl, load_sft_jsonl_with_template,
-    merge_peft_to_safetensors, pack_indices_by_token_budget, pack_sft_dataset_from_model_dir,
-    parse_judge_response, read_peft_adapter_metadata, run_eval_suite_with_baseline,
-    run_sft_job_dataset, run_with_oom_backoff, summarize_judge_outcomes, write_model_card,
+    derive_auto_sft_config, detect_dataset_kind, dpo_step_batch_with_ref,
+    estimate_auto_max_seq_len, estimate_training_plan, eval_dpo_dataset_with_ref,
+    extract_truncated_hidden, inspect_sft_dataset_with_eval_from_model_dir, load_dpo_dataset,
+    load_grpo_dataset, load_or_build_tokenized_dataset, load_router_jsonl,
+    load_sft_jsonl_with_template, merge_peft_to_safetensors, pack_indices_by_token_budget,
+    pack_sft_dataset_from_model_dir, parse_judge_response, read_peft_adapter_metadata,
+    run_eval_suite_with_baseline, run_sft_job_dataset, run_with_oom_backoff,
+    summarize_judge_outcomes, write_model_card,
 };
 
 use crate::{
@@ -2854,6 +2855,7 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
         },
     )?;
     let mut start_epoch = 0_usize;
+    let mut ref_snap = None;
     if let Some(ref resume_dir) = args.resume {
         let meta = trainer.load_state(resume_dir)?;
         start_epoch = meta.epoch;
@@ -2864,9 +2866,11 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
         )?;
     } else if let Some(ref init_dir) = args.init_adapter {
         trainer.load_peft(init_dir)?;
+        ref_snap = Some(trainer.snapshot()?);
         writeln!(
             out,
-            "  warm-started DPO LoRA from `--init-adapter {}`",
+            "  warm-started DPO LoRA from `--init-adapter {}` (reference anchored to SFT \
+             snapshot, 0 extra VRAM)",
             init_dir.display()
         )?;
     }
@@ -2922,7 +2926,13 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
             let batch_refs: Vec<_> = chunk.iter().filter_map(|&i| pairs.get(i)).collect();
             let step_idx = usize::try_from(trainer.step()).unwrap_or(usize::MAX);
             let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
-            let st = dpo_step_batch(&mut trainer, &batch_refs, args.beta, lr)?;
+            let st = dpo_step_batch_with_ref(
+                &mut trainer,
+                &batch_refs,
+                args.beta,
+                lr,
+                ref_snap.as_ref(),
+            )?;
             if initial_loss.is_none() {
                 initial_loss = Some(st.mean_loss);
             }
@@ -2957,7 +2967,8 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
         }
 
         if !eval_pairs.is_empty() {
-            let ev = eval_dpo_dataset(&mut trainer, &eval_pairs, args.beta)?;
+            let ev =
+                eval_dpo_dataset_with_ref(&mut trainer, &eval_pairs, args.beta, ref_snap.as_ref())?;
             let improved = best_val_loss.is_none_or(|b| ev.mean_loss < b - 1e-4);
             if improved {
                 best_val_loss = Some(ev.mean_loss);
@@ -3127,6 +3138,7 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         },
     )?;
     let mut start_epoch = 0_usize;
+    let mut ref_snap = None;
     if let Some(ref resume_dir) = args.resume {
         let meta = lora_tr.load_state(resume_dir)?;
         start_epoch = meta.epoch;
@@ -3137,9 +3149,11 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         )?;
     } else if let Some(ref init_dir) = args.init_adapter {
         lora_tr.load_peft(init_dir)?;
+        ref_snap = Some(lora_tr.snapshot()?);
         writeln!(
             out,
-            "  warm-started GRPO LoRA from `--init-adapter {}`",
+            "  warm-started GRPO LoRA from `--init-adapter {}` (KL reference anchored to SFT \
+             snapshot, 0 extra VRAM)",
             init_dir.display()
         )?;
     }
@@ -3160,6 +3174,9 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
         ..GenerativeGrpoConfig::default()
     };
     let mut grpo = GenerativeGrpoTrainer::new(lora_tr, grpo_cfg)?;
+    if let Some(snap) = ref_snap {
+        grpo.set_ref_snapshot(Some(snap));
+    }
 
     let eval_prompts = if let Some(ref ev) = args.eval_data {
         let ev_path = resolve_dataset_input(&ev.to_string_lossy())?;

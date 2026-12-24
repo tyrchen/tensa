@@ -1042,3 +1042,98 @@ fn test_should_support_tied_embeddings_odd_rank_8bit_resume_and_reject_corrupt_c
         "expected BLAKE3 error, got: {err}"
     );
 }
+
+#[test]
+fn test_should_anchor_dpo_and_grpo_kl_to_init_adapter_ref_snapshot() {
+    let dev = open_backend();
+    let model = build_synthetic_lm(dev, CausalLmFamily::Qwen2, BaseQuantMode::Bf16, 909);
+    let cfg = CausalLoraConfig {
+        rank: 4,
+        alpha: 8.0,
+        optimizer_8bit: false,
+        cce_chunk_s: 8,
+        cce_chunk_v: 32,
+        ..CausalLoraConfig::default()
+    };
+
+    // 1. Run 3 SFT steps so the warm-started LoRA adapter diverges substantially from raw base.
+    let mut tr = CausalLoraTrainer::new(Arc::clone(&model), cfg).expect("tr");
+    let sft_ex =
+        CausalExample::from_prompt_completion(&[1, 4, 7], &[12, 15, 19, 2], 64).expect("sft ex");
+    for _ in 0..3 {
+        tr.zero_grad().expect("z");
+        let _ = tr.forward_backward_sft(&sft_ex, 0.25).expect("fb");
+        let _ = tr.optim_step(2e-2).expect("opt");
+    }
+    let sft_ref_snap = tr.snapshot().expect("sft snap");
+
+    // 2. DPO anchored to `sft_ref_snap`: at step 0, `cur == ref`, so margin == 0 and loss == ln(2).
+    let pair = DpoExample {
+        chosen: CausalExample::from_prompt_completion(&[1, 4, 7], &[12, 15, 2], 64).expect("c"),
+        rejected: CausalExample::from_prompt_completion(&[1, 4, 7], &[9, 11, 2], 64).expect("r"),
+    };
+    let ev_base =
+        tensa_lm_train::eval_dpo_dataset_with_ref(&mut tr, std::slice::from_ref(&pair), 0.1, None)
+            .expect("ev base");
+    let ev_sft = tensa_lm_train::eval_dpo_dataset_with_ref(
+        &mut tr,
+        std::slice::from_ref(&pair),
+        0.1,
+        Some(&sft_ref_snap),
+    )
+    .expect("ev sft");
+    assert!(
+        ev_base.mean_margin.abs() > 1e-3,
+        "expected non-zero DPO margin vs raw base after SFT, got {}",
+        ev_base.mean_margin
+    );
+    assert!(
+        ev_sft.mean_margin.abs() < 1e-5,
+        "expected zero DPO margin at step 0 when anchored to SFT snapshot, got {}",
+        ev_sft.mean_margin
+    );
+    assert!(
+        (ev_sft.mean_loss - std::f64::consts::LN_2).abs() < 1e-4,
+        "expected initial anchored DPO loss == ln(2), got {}",
+        ev_sft.mean_loss
+    );
+
+    // 3. GRPO anchored to `sft_ref_snap`: on PPO step 1, `cur_fwd == ref_fwd`, so `mean_kl == 0`.
+    let mut grpo = GenerativeGrpoTrainer::new(
+        tr,
+        GenerativeGrpoConfig {
+            group_size: 2,
+            kl_coef: 0.04,
+            ppo_epochs: 1,
+            advantage_mode: AdvantageMode::Rloo,
+            sampling: SamplingParams {
+                max_new_tokens: 4,
+                temperature: 0.8,
+                top_k: 0,
+                top_p: 1.0,
+                stop_token_ids: vec![2],
+            },
+            seed: 42,
+            ..GenerativeGrpoConfig::default()
+        },
+    )
+    .expect("grpo");
+    grpo.set_ref_snapshot(Some(sft_ref_snap));
+    assert!(grpo.has_ref_snapshot());
+
+    let prompt: &[u32] = &[1, 4, 7];
+    let st = grpo
+        .step_batch(
+            &[prompt],
+            1e-3,
+            |_, comp| {
+                if comp.contains(&12) { 1.0 } else { 0.0 }
+            },
+        )
+        .expect("grpo step");
+    assert!(
+        st.mean_kl < 1e-5,
+        "expected step-1 GRPO KL == 0.0 when anchored to SFT snapshot, got {}",
+        st.mean_kl
+    );
+}

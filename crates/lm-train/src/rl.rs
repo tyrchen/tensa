@@ -13,7 +13,7 @@ use tensa_ops::CCE_IGNORE_INDEX;
 use crate::{
     data::{CausalExample, DpoExample},
     error::{LmTrainError, Result},
-    lora::{CausalLoraTrainer, OptimStepStats, SplitMix64},
+    lora::{CausalLoraTrainer, LoraAdapterSnapshot, OptimStepStats, SplitMix64},
     sampler::{CausalSampler, GeneratedRollout, SamplingParams},
 };
 
@@ -337,17 +337,66 @@ pub struct DpoEvalStats {
     pub num_pairs: usize,
 }
 
+/// Evaluates reference-policy logprobs for a slice of examples with zero extra GPU VRAM:
+/// - When `ref_snapshot` is `None`, runs `apply_lora = false` (frozen base model).
+/// - When `ref_snapshot` is `Some(snap)` (multi-stage `SFT -> DPO/GRPO` via `--init-adapter`),
+///   temporarily swaps the lightweight CPU-RAM snapshot onto the existing LoRA buffers, evaluates
+///   `apply_lora = true` for the entire batch in one swap pair, and unconditionally restores the
+///   active LoRA weights before returning.
+fn eval_ref_logprobs_batch<B: Backend>(
+    trainer: &mut CausalLoraTrainer<B>,
+    examples: &[&CausalExample],
+    ref_snapshot: Option<&LoraAdapterSnapshot>,
+) -> Result<Vec<Vec<f32>>> {
+    let Some(ref_snap) = ref_snapshot else {
+        let mut out = Vec::with_capacity(examples.len());
+        for ex in examples {
+            out.push(trainer.forward_logprobs(ex, false)?.logprobs);
+        }
+        return Ok(out);
+    };
+
+    let active_snap = trainer.snapshot()?;
+    let eval_res = (|| -> Result<Vec<Vec<f32>>> {
+        trainer.restore_snapshot(ref_snap)?;
+        let mut out = Vec::with_capacity(examples.len());
+        for ex in examples {
+            out.push(trainer.forward_logprobs(ex, true)?.logprobs);
+        }
+        Ok(out)
+    })();
+    let restore_res = trainer.restore_snapshot(&active_snap);
+    let logprobs = eval_res?;
+    restore_res?;
+    Ok(logprobs)
+}
+
 /// Evaluates held-out DPO preference pairs with zero extra reference-model VRAM (`apply_lora =
 /// false` for reference policy, `apply_lora = true` for active LoRA policy).
 ///
 /// # Errors
 ///
 /// Propagates GPU forward errors.
-#[allow(clippy::cast_precision_loss)]
 pub fn eval_dpo_dataset<B: Backend>(
     trainer: &mut CausalLoraTrainer<B>,
     pairs: &[DpoExample],
     beta: f32,
+) -> Result<DpoEvalStats> {
+    eval_dpo_dataset_with_ref(trainer, pairs, beta, None)
+}
+
+/// Evaluates held-out DPO preference pairs anchored to an optional CPU-RAM reference LoRA snapshot
+/// (e.g. an `--init-adapter` SFT checkpoint) with zero extra GPU VRAM.
+///
+/// # Errors
+///
+/// Propagates GPU forward errors.
+#[allow(clippy::cast_precision_loss)]
+pub fn eval_dpo_dataset_with_ref<B: Backend>(
+    trainer: &mut CausalLoraTrainer<B>,
+    pairs: &[DpoExample],
+    beta: f32,
+    ref_snapshot: Option<&LoraAdapterSnapshot>,
 ) -> Result<DpoEvalStats> {
     if pairs.is_empty() {
         return Ok(DpoEvalStats {
@@ -357,20 +406,27 @@ pub fn eval_dpo_dataset<B: Backend>(
             num_pairs: 0,
         });
     }
+    let mut ref_examples: Vec<&CausalExample> = Vec::with_capacity(pairs.len() * 2);
+    for pair in pairs {
+        ref_examples.push(&pair.chosen);
+        ref_examples.push(&pair.rejected);
+    }
+    let ref_lps = eval_ref_logprobs_batch(trainer, &ref_examples, ref_snapshot)?;
+
     let mut loss_sum = 0.0_f64;
     let mut margin_sum = 0.0_f64;
     let mut correct = 0_usize;
-    for pair in pairs {
-        let ref_c = trainer.forward_logprobs(&pair.chosen, false)?;
-        let ref_r = trainer.forward_logprobs(&pair.rejected, false)?;
+    for (idx, pair) in pairs.iter().enumerate() {
+        let ref_c = &ref_lps[idx * 2];
+        let ref_r = &ref_lps[idx * 2 + 1];
         let cur_c = trainer.forward_logprobs(&pair.chosen, true)?;
         let cur_r = trainer.forward_logprobs(&pair.rejected, true)?;
         let g = compute_dpo_token_coeffs(
             &cur_c.logprobs,
-            &ref_c.logprobs,
+            ref_c,
             &pair.chosen.targets,
             &cur_r.logprobs,
-            &ref_r.logprobs,
+            ref_r,
             &pair.rejected.targets,
             beta,
             1.0,
@@ -409,38 +465,61 @@ pub struct GrpoEvalStats {
 /// # Errors
 ///
 /// Propagates validation or GPU execution errors.
-#[allow(clippy::cast_precision_loss)]
 pub fn dpo_step_batch<B: Backend>(
     trainer: &mut CausalLoraTrainer<B>,
     batch: &[&DpoExample],
     beta: f32,
     lr: f32,
 ) -> Result<DpoBatchStats> {
+    dpo_step_batch_with_ref(trainer, batch, beta, lr, None)
+}
+
+/// Runs one complete zero-copy DPO mini-batch update anchored to an optional CPU-RAM reference LoRA
+/// snapshot (`--init-adapter` SFT checkpoint) so multi-stage `SFT -> DPO` measures implicit reward
+/// margins strictly relative to `pi_SFT` with zero extra GPU VRAM.
+///
+/// # Errors
+///
+/// Propagates validation or GPU execution errors.
+#[allow(clippy::cast_precision_loss)]
+pub fn dpo_step_batch_with_ref<B: Backend>(
+    trainer: &mut CausalLoraTrainer<B>,
+    batch: &[&DpoExample],
+    beta: f32,
+    lr: f32,
+    ref_snapshot: Option<&LoraAdapterSnapshot>,
+) -> Result<DpoBatchStats> {
     if batch.is_empty() {
         return Err(LmTrainError::InvalidInput(
             "DPO batch must be non-empty".to_owned(),
         ));
     }
+    let mut ref_examples: Vec<&CausalExample> = Vec::with_capacity(batch.len() * 2);
+    for &pair in batch {
+        ref_examples.push(&pair.chosen);
+        ref_examples.push(&pair.rejected);
+    }
+    let ref_lps = eval_ref_logprobs_batch(trainer, &ref_examples, ref_snapshot)?;
+
     trainer.zero_grad()?;
     let inv_b = 1.0_f32 / (batch.len() as f32);
     let mut loss_sum = 0.0_f64;
     let mut margin_sum = 0.0_f64;
     let mut correct = 0_usize;
 
-    for &pair in batch {
-        // Zero-copy frozen reference policy logprobs
-        let ref_c = trainer.forward_logprobs(&pair.chosen, false)?;
-        let ref_r = trainer.forward_logprobs(&pair.rejected, false)?;
+    for (idx, &pair) in batch.iter().enumerate() {
+        let ref_c = &ref_lps[idx * 2];
+        let ref_r = &ref_lps[idx * 2 + 1];
         // Current policy logprobs
         let cur_c = trainer.forward_logprobs(&pair.chosen, true)?;
         let cur_r = trainer.forward_logprobs(&pair.rejected, true)?;
 
         let dpo = compute_dpo_token_coeffs(
             &cur_c.logprobs,
-            &ref_c.logprobs,
+            ref_c,
             &pair.chosen.targets,
             &cur_r.logprobs,
-            &ref_r.logprobs,
+            ref_r,
             &pair.rejected.targets,
             beta,
             inv_b,
@@ -532,6 +611,7 @@ pub struct GenerativeGrpoTrainer<B: Backend> {
     sampler: CausalSampler<B>,
     config: GenerativeGrpoConfig,
     rng: SplitMix64,
+    ref_snapshot: Option<LoraAdapterSnapshot>,
 }
 
 impl<B: Backend> std::fmt::Debug for GenerativeGrpoTrainer<B> {
@@ -576,7 +656,21 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
             sampler,
             config,
             rng,
+            ref_snapshot: None,
         })
+    }
+
+    /// Anchors the KL reference policy `pi_ref` to a lightweight CPU-RAM [`LoraAdapterSnapshot`]
+    /// (typically captured right after loading `--init-adapter` in `SFT -> GRPO`) with zero extra
+    /// GPU VRAM. Pass `None` to anchor to the frozen base model (`apply_lora = false`).
+    pub fn set_ref_snapshot(&mut self, snapshot: Option<LoraAdapterSnapshot>) {
+        self.ref_snapshot = snapshot;
+    }
+
+    /// Returns whether KL regularization is currently anchored to a LoRA reference snapshot.
+    #[must_use]
+    pub const fn has_ref_snapshot(&self) -> bool {
+        self.ref_snapshot.is_some()
     }
 
     /// Borrows the underlying [`CausalLoraTrainer`].
@@ -675,7 +769,8 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
         }
 
         let g = self.config.group_size;
-        let mut collected = Vec::with_capacity(prompts.len() * g);
+        let mut raw_collected: Vec<(CausalExample, GeneratedRollout, f32)> =
+            Vec::with_capacity(prompts.len() * g);
         let mut reward_sum = 0.0_f64;
         let mut comp_len_sum = 0_usize;
         let mut entropy_sum = 0.0_f64;
@@ -702,16 +797,27 @@ impl<B: Backend> GenerativeGrpoTrainer<B> {
             let advs = compute_advantages(&rewards, self.config.advantage_mode);
             for (rollout, adv) in rollouts.into_iter().zip(advs) {
                 let example = rollout.to_causal_example()?;
-                let ref_fwd = self.trainer.forward_logprobs(&example, false)?;
                 total_comp_tokens += example.supervised_tokens();
-                collected.push(CollectedRollout {
-                    example,
-                    rollout,
-                    ref_logprobs: ref_fwd.logprobs,
-                    advantage: adv,
-                });
+                raw_collected.push((example, rollout, adv));
             }
         }
+
+        // Compute all reference logprobs in a single swap pair (zero extra GPU VRAM).
+        let ref_ex_refs: Vec<&CausalExample> = raw_collected.iter().map(|(e, _, _)| e).collect();
+        let ref_lps =
+            eval_ref_logprobs_batch(&mut self.trainer, &ref_ex_refs, self.ref_snapshot.as_ref())?;
+        let collected: Vec<CollectedRollout> = raw_collected
+            .into_iter()
+            .zip(ref_lps)
+            .map(
+                |((example, rollout, advantage), ref_logprobs)| CollectedRollout {
+                    example,
+                    rollout,
+                    ref_logprobs,
+                    advantage,
+                },
+            )
+            .collect();
 
         let inv_total_tokens = 1.0_f32 / (total_comp_tokens.max(1) as f32);
         let mut last_loss = 0.0_f64;

@@ -52,8 +52,8 @@ use tensa_lm_train::{
     LoraAdapterSnapshot, LoraTarget, MetricRecord, MetricsWriter, ModelCardSpec, RewardVerifier,
     RlCollapseMonitor, SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
     clean_sft_dataset_to_jsonl, compute_tokenizer_fingerprint, count_jsonl_examples,
-    default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind, dpo_step_batch,
-    estimate_auto_max_seq_len, eval_dpo_dataset, load_dpo_dataset, load_grpo_dataset,
+    default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind, dpo_step_batch_with_ref,
+    estimate_auto_max_seq_len, eval_dpo_dataset_with_ref, load_dpo_dataset, load_grpo_dataset,
     load_or_build_tokenized_dataset, load_sft_jsonl_with_template, merge_peft_to_safetensors,
     preview_dataset_samples, read_peft_adapter_metadata, run_sft_job_dataset, write_model_card,
 };
@@ -3012,10 +3012,12 @@ fn run_studio_dpo_job(
         },
     )
     .map_err(|e| e.to_string())?;
+    let mut ref_snap = None;
     if let Some(ref init_dir) = cfg.init_adapter {
         trainer
             .load_peft(init_dir)
             .map_err(|e| format!("failed to load init_adapter: {e}"))?;
+        ref_snap = trainer.snapshot().ok();
     }
 
     let eval_sampling = SamplingParams {
@@ -3123,7 +3125,8 @@ fn run_studio_dpo_job(
                 break;
             }
             let refs: Vec<_> = chunk.iter().filter_map(|&i| pairs.get(i)).collect();
-            let st = dpo_step_batch(&mut trainer, &refs, 0.1, cfg.lr).map_err(|e| e.to_string())?;
+            let st = dpo_step_batch_with_ref(&mut trainer, &refs, 0.1, cfg.lr, ref_snap.as_ref())
+                .map_err(|e| e.to_string())?;
             if initial_loss.is_none() {
                 initial_loss = Some(st.mean_loss);
             }
@@ -3172,7 +3175,8 @@ fn run_studio_dpo_job(
 
         if !val_pairs.is_empty() {
             let val_st =
-                eval_dpo_dataset(&mut trainer, &val_pairs, 0.1).map_err(|e| e.to_string())?;
+                eval_dpo_dataset_with_ref(&mut trainer, &val_pairs, 0.1, ref_snap.as_ref())
+                    .map_err(|e| e.to_string())?;
             let val_loss = val_st.mean_loss;
             if initial_val_nll.is_none() {
                 initial_val_nll = Some(val_loss);
@@ -3366,10 +3370,12 @@ fn run_studio_grpo_job(
         },
     )
     .map_err(|e| e.to_string())?;
+    let mut ref_snap = None;
     if let Some(ref init_dir) = cfg.init_adapter {
         lora_tr
             .load_peft(init_dir)
             .map_err(|e| format!("failed to load init_adapter: {e}"))?;
+        ref_snap = lora_tr.snapshot().ok();
     }
     let max_new_tokens = 48_usize;
     let mut grpo = GenerativeGrpoTrainer::new(
@@ -3391,6 +3397,9 @@ fn run_studio_grpo_job(
         },
     )
     .map_err(|e| e.to_string())?;
+    if let Some(snap) = ref_snap {
+        grpo.set_ref_snapshot(Some(snap));
+    }
 
     let eval_sampling = SamplingParams {
         max_new_tokens,
