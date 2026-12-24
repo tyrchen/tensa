@@ -261,6 +261,8 @@ export interface SftJobReport {
 export interface TrainJobInfo {
   jobId: string;
   status: "running" | "completed" | "cancelled" | "failed" | string;
+  phase?: string;
+  phaseDetail?: string;
   model: string;
   outDir: string;
   quant: string;

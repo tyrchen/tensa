@@ -180,6 +180,17 @@ pub struct SftJobConfig {
     pub compare_max_new_tokens: usize,
     /// Deterministic PRNG seed.
     pub seed: u64,
+    /// Optional existing PEFT adapter directory to warm-start LoRA weights from (multi-stage
+    /// training continuation without offline weight merge).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_adapter: Option<PathBuf>,
+    /// Optional directory to save atomic BLAKE3-verified full-state checkpoints after every epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Optional existing `save_state` checkpoint directory to resume weights, optimizer state,
+    /// and step counter from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<PathBuf>,
 }
 
 impl SftJobConfig {
@@ -203,6 +214,9 @@ impl SftJobConfig {
             compare_samples: 3,
             compare_max_new_tokens: 48,
             seed: 42,
+            init_adapter: None,
+            checkpoint_dir: None,
+            resume: None,
         }
     }
 }
@@ -497,6 +511,15 @@ where
         ..Default::default()
     };
     let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;
+    let mut start_epoch = 0_usize;
+    if let Some(ref rdir) = cfg.resume
+        && rdir.join("resume_meta.json").is_file()
+    {
+        let meta = trainer.load_state(rdir)?;
+        start_epoch = meta.epoch.min(cfg.epochs);
+    } else if let Some(ref adir) = cfg.init_adapter {
+        trainer.load_peft(adir)?;
+    }
 
     let batch_size = cfg.batch_size.max(1);
     let total_steps = train_indices.len().div_ceil(batch_size) * cfg.epochs;
@@ -604,8 +627,9 @@ where
 
     let mut active_mb = cfg.micro_batch.max(1);
     let metrics_writer = MetricsWriter::create(&cfg.out_dir).ok();
+    let ckpt_save_dir = cfg.checkpoint_dir.as_ref().or(cfg.resume.as_ref());
 
-    for epoch in 0..cfg.epochs {
+    for epoch in start_epoch..cfg.epochs {
         if cancel_flag.load(Ordering::Acquire) {
             cancelled = true;
             break;
@@ -745,6 +769,10 @@ where
             if early_stopped {
                 break;
             }
+        }
+
+        if let Some(cdir) = ckpt_save_dir {
+            let _ = trainer.save_state(cdir, epoch + 1, 0, rng.state());
         }
     }
 

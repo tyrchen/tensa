@@ -245,6 +245,15 @@ pub struct TrainRecipeConfig {
     pub private: bool,
     /// Deterministic PRNG seed.
     pub seed: u64,
+    /// Optional existing PEFT adapter directory to warm-start from (e.g. SFT -> DPO/GRPO).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub init_adapter: Option<PathBuf>,
+    /// Optional directory for atomic BLAKE3 resumable checkpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Optional existing checkpoint directory to resume from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume: Option<PathBuf>,
     /// Optional hyperparameter grid for `tensa train sweep --config train.yaml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sweep: Option<SweepGrid>,
@@ -283,6 +292,9 @@ impl Default for TrainRecipeConfig {
             push_to_hub: None,
             private: true,
             seed: 42,
+            init_adapter: None,
+            checkpoint_dir: None,
+            resume: None,
             sweep: None,
         }
     }

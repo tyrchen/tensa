@@ -52,7 +52,8 @@ const GIB: u64 = 1024 * 1024 * 1024;
 #[command(
     name = "tensa",
     version = VERSION,
-    about = "Unified native Rust multi-model AI runtime (LLM, TTS, ASR, Music, Video, SVG)"
+    about = "Unified native Rust GPU AI runtime — zero-PyTorch fine-tuning & multimodal inference \
+             (LLM, TTS, ASR, Music, Video, SVG)"
 )]
 struct Cli {
     /// Base URL of a running `tensa serve` daemon.

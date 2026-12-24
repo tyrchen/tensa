@@ -53,8 +53,8 @@ use tensa_lm_train::{
     SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
     compute_tokenizer_fingerprint, count_jsonl_examples, default_tok_cache_dir,
     derive_auto_sft_config, detect_dataset_kind, dpo_step_batch, load_dpo_jsonl, load_grpo_jsonl,
-    load_or_build_tokenized_dataset, merge_peft_to_safetensors, run_sft_job_dataset,
-    write_model_card,
+    load_or_build_tokenized_dataset, merge_peft_to_safetensors, preview_dataset_samples,
+    run_sft_job_dataset, write_model_card,
 };
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
@@ -176,6 +176,12 @@ pub struct TrainJobInfo {
     pub job_id: String,
     /// Lifecycle status (`"running"`, `"completed"`, `"cancelled"`, `"failed"`).
     pub status: String,
+    /// Fine-grained execution phase (`"loading_model"`, `"tokenizing"`, `"training"`,
+    /// `"evaluating"`, `"completed"`, `"cancelled"`, `"failed"`).
+    pub phase: String,
+    /// Human-readable status detail for the current phase (shown in Studio progress banner).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub phase_detail: Option<String>,
     /// Base model path.
     pub model: String,
     /// Output adapter directory.
@@ -2152,6 +2158,8 @@ async fn start_train_job(
     let initial_info = TrainJobInfo {
         job_id: job_id.clone(),
         status: "running".to_owned(),
+        phase: "loading_model".to_owned(),
+        phase_detail: Some(format!("Loading {} weights onto GPU…", req.model.trim())),
         model: model_dir.display().to_string(),
         out_dir: out_dir.display().to_string(),
         quant: quant_str,
@@ -2239,6 +2247,11 @@ async fn start_train_job(
                 );
                 let eos = model.config().eos_token_ids.first().copied();
                 let job_started = Instant::now();
+                if let Ok(mut guard) = state_arc.write() {
+                    guard.phase = "tokenizing".to_owned();
+                    guard.phase_detail =
+                        Some("Tokenizing dataset & preparing zero-copy mmap cache…".to_owned());
+                }
 
                 match kind {
                     DetectedDatasetKind::Dpo => run_studio_dpo_job(
@@ -2301,11 +2314,17 @@ async fn start_train_job(
                                             epochs,
                                             ..
                                         } => {
+                                            guard.phase = "training".to_owned();
+                                            guard.phase_detail = Some(format!(
+                                                "Training started ({epochs} passes, {total_steps} \
+                                                 steps)…"
+                                            ));
                                             guard.total_steps = *total_steps;
                                             guard.epochs = *epochs;
                                         }
                                         TrainJobEvent::Step {
                                             epoch,
+                                            epochs,
                                             step,
                                             total_steps,
                                             progress,
@@ -2313,6 +2332,10 @@ async fn start_train_job(
                                             tok_per_sec,
                                             ..
                                         } => {
+                                            guard.phase = "training".to_owned();
+                                            guard.phase_detail = Some(format!(
+                                                "Pass {epoch}/{epochs} · Step {step}/{total_steps}"
+                                            ));
                                             guard.current_epoch = *epoch;
                                             guard.step = *step;
                                             guard.total_steps = *total_steps;
@@ -2330,16 +2353,31 @@ async fn start_train_job(
                                         }
                                         TrainJobEvent::Eval {
                                             epoch,
+                                            epochs,
                                             val_nll,
                                             best_val_nll,
                                             ..
                                         } => {
+                                            guard.phase = "evaluating".to_owned();
+                                            guard.phase_detail = Some(format!(
+                                                "Checked held-out validation (pass \
+                                                 {epoch}/{epochs})"
+                                            ));
                                             guard.current_epoch = *epoch;
                                             guard.val_nll = Some(*val_nll);
                                             guard.best_val_nll = Some(*best_val_nll);
                                         }
-                                        TrainJobEvent::Comparison { .. }
-                                        | TrainJobEvent::Completed { .. } => {
+                                        TrainJobEvent::Comparison { .. } => {
+                                            guard.phase = "evaluating".to_owned();
+                                            guard.phase_detail = Some(
+                                                "Generating Before vs After comparison samples…"
+                                                    .to_owned(),
+                                            );
+                                            guard.eta_secs = Some(0.0);
+                                        }
+                                        TrainJobEvent::Completed { .. } => {
+                                            guard.phase = "completed".to_owned();
+                                            guard.phase_detail = None;
                                             guard.eta_secs = Some(0.0);
                                         }
                                     }
@@ -2360,6 +2398,8 @@ async fn start_train_job(
                         } else {
                             "completed".to_owned()
                         };
+                        guard.phase = guard.status.clone();
+                        guard.phase_detail = None;
                         guard.progress = if report.cancelled {
                             guard.progress
                         } else {
@@ -2389,6 +2429,8 @@ async fn start_train_job(
                             &serde_json::json!({ "error": err }),
                         );
                         guard.status = "failed".to_owned();
+                        guard.phase = "failed".to_owned();
+                        guard.phase_detail = None;
                         guard.error = Some(err);
                     }
                 }
@@ -3927,7 +3969,18 @@ async fn preview_train_dataset(
 
         let res = tokio::task::spawn_blocking(move || -> Result<PreviewDatasetResponse, String> {
             let kind = detect_dataset_kind(&resolved).map_err(|e| e.to_string())?;
-            let row_count = count_jsonl_examples(&resolved).unwrap_or(0);
+            let (row_count, duplicate_count, raw_samples) =
+                match preview_dataset_samples(&resolved, 3) {
+                    Ok(v) => (v.total_rows, v.duplicate_count, v.samples),
+                    Err(_) => (count_jsonl_examples(&resolved).unwrap_or(0), 0, Vec::new()),
+                };
+            let samples: Vec<PreviewSampleRow> = raw_samples
+                .into_iter()
+                .map(|(p, c)| PreviewSampleRow {
+                    prompt: p.chars().take(180).collect(),
+                    completion: c.chars().take(180).collect(),
+                })
+                .collect();
             let mut warnings = Vec::new();
             if row_count == 0 {
                 warnings.push("Dataset appears to contain 0 readable examples.".to_owned());
@@ -3937,13 +3990,19 @@ async fn preview_train_dataset(
                      generalization."
                 ));
             }
+            if duplicate_count > 0 {
+                warnings.push(format!(
+                    "Detected {duplicate_count} duplicate row(s) in preview window — consider \
+                     running `tensa data inspect --fix-out clean.jsonl`."
+                ));
+            }
             let kind_str = format!("{kind:?}").to_ascii_lowercase();
             Ok(PreviewDatasetResponse {
                 detected_kind: kind_str,
                 row_count,
-                duplicate_count: 0,
+                duplicate_count,
                 empty_count: 0,
-                samples: Vec::new(),
+                samples,
                 warnings,
                 ready: row_count > 0,
             })
@@ -4410,9 +4469,13 @@ fn parse_synth_jsonl_pairs(raw: &str) -> Vec<(String, String)> {
 }
 
 /// `POST /v1/train/synth` — generates clean, deduplicated SFT JSONL pairs from a plain-language
-/// idea via an OpenAI-compatible endpoint (defaults to `OPENAI_API_KEY` + OpenAI API, or a local
-/// `tensa serve` `/v1` endpoint when configured).
-async fn synth_train_dataset(Json(req): Json<SynthDatasetRequest>) -> Response {
+/// idea via an OpenAI-compatible endpoint (uses explicit `apiBase`/`apiKey`, `OPENAI_API_KEY`, or
+/// automatically routes to an available local chat model served by this `tensa serve` instance).
+async fn synth_train_dataset(
+    State(state): State<TensaServerState>,
+    headers: axum::http::HeaderMap,
+    Json(req): Json<SynthDatasetRequest>,
+) -> Response {
     let idea = req.idea.trim();
     if idea.is_empty() || idea.len() > 4096 {
         return TrainApiError::bad_request("`idea` must be 1..=4096 bytes").into_response();
@@ -4427,28 +4490,61 @@ async fn synth_train_dataset(Json(req): Json<SynthDatasetRequest>) -> Response {
                 .filter(|k| !k.trim().is_empty())
         })
         .unwrap_or_default();
-    let api_base = req
-        .api_base
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            if api_key.is_empty() {
-                "http://127.0.0.1:8420/v1".to_owned()
-            } else {
-                "https://api.openai.com/v1".to_owned()
-            }
-        });
-    let api_model = req
-        .api_model
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| {
-            if api_base.contains("127.0.0.1") || api_base.contains("localhost") {
-                "qwen4-35b-a3b".to_owned()
-            } else {
-                "gpt-4o-mini".to_owned()
-            }
-        });
 
-    let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
+    let local_origin = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .filter(|h| !h.trim().is_empty())
+        .map_or_else(
+            || "http://127.0.0.1:8420".to_owned(),
+            |h| format!("http://{}", h.trim()),
+        );
+
+    let (url, api_model) = if let Some(custom_base) = req.api_base.filter(|s| !s.trim().is_empty())
+    {
+        let u = format!("{}/chat/completions", custom_base.trim_end_matches('/'));
+        let m = req
+            .api_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "gpt-4o-mini".to_owned());
+        (u, m)
+    } else if !api_key.is_empty() {
+        let m = req
+            .api_model
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "gpt-4o-mini".to_owned());
+        ("https://api.openai.com/v1/chat/completions".to_owned(), m)
+    } else if state.causal_lm.is_some() {
+        (
+            format!("{local_origin}/v1/lm/chat/completions"),
+            req.api_model
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "default".to_owned()),
+        )
+    } else {
+        let local_chat = state.models.list_models().into_iter().find(|m| {
+            let cap = format!("{:?}", m.descriptor.capabilities).to_ascii_lowercase();
+            cap.contains("chat")
+                || cap.contains("llm")
+                || m.descriptor.id.to_ascii_lowercase().contains("qwen")
+        });
+        if let Some(m_info) = local_chat {
+            (
+                format!("{local_origin}/v1/chat/completions"),
+                req.api_model
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(m_info.descriptor.id),
+            )
+        } else {
+            return TrainApiError::bad_request(
+                "No local chat model is loaded and OPENAI_API_KEY is not set. Enter an API key \
+                 (or OpenAI-compatible API Base URL) above, or launch `tensa serve --lm-model \
+                 qwen3-1.7b` for offline dataset generation.",
+            )
+            .into_response();
+        }
+    };
+
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(90))
         .build()

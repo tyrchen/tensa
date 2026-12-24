@@ -138,6 +138,91 @@ function meanOf(xs: number[]): number {
   return xs.reduce((a, b) => a + b, 0) / xs.length;
 }
 
+const OVERLAY_COLORS = ["#D97757", "#10B981", "#3B82F6", "#8B5CF6"];
+
+function parseRunMetricsSummary(metricsJson: string): {
+  bestValNll?: number;
+  finalTrainNll?: number;
+  elapsedSecs?: number;
+} {
+  try {
+    const m = JSON.parse(metricsJson) as Record<string, unknown>;
+    const num = (...keys: string[]) => {
+      for (const k of keys) {
+        const v = m[k];
+        if (typeof v === "number" && Number.isFinite(v)) return v;
+      }
+      return undefined;
+    };
+    return {
+      bestValNll: num("bestValNll", "best_val_nll"),
+      finalTrainNll: num("finalTrainNll", "final_train_nll", "final_loss"),
+      elapsedSecs: num("elapsedSecs", "elapsed_secs"),
+    };
+  } catch {
+    return {};
+  }
+}
+
+function MultiRunOverlaySvg({
+  series,
+}: {
+  series: { runId: string; label: string; color: string; points: { step: number; nll: number }[] }[];
+}) {
+  const nonEmpty = series.filter((s) => s.points.length > 0);
+  if (nonEmpty.length === 0) return null;
+  const allVals = nonEmpty.flatMap((s) => s.points.map((p) => p.nll));
+  const minV = Math.min(...allVals);
+  const maxV = Math.max(...allVals);
+  const spanV = Math.max(maxV - minV, 1e-4);
+  const maxStep = Math.max(...nonEmpty.flatMap((s) => s.points.map((p) => p.step)), 1);
+  const width = 640;
+  const height = 170;
+  const padX = 24;
+  const padY = 16;
+  const toX = (st: number) => padX + (st / maxStep) * (width - padX * 2);
+  const toY = (v: number) => height - padY - ((v - minV) / spanV) * (height - padY * 2);
+
+  return (
+    <div className="w-full rounded-xl border border-black/8 bg-[#FAF9F5] p-3 dark:border-white/10 dark:bg-[#141413]">
+      <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+        <div className="flex flex-wrap items-center gap-3">
+          {nonEmpty.map((s) => (
+            <span
+              key={s.runId}
+              className="inline-flex items-center gap-1.5 font-mono text-[#141413] dark:text-[#F4F3EE]"
+            >
+              <span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: s.color }} />
+              {s.label}
+            </span>
+          ))}
+        </div>
+        <span className="font-mono text-[#7D7B74]">
+          range {minV.toFixed(3)} – {maxV.toFixed(3)} (lower is better)
+        </span>
+      </div>
+      <svg viewBox={`0 0 ${width} ${height}`} className="h-44 w-full">
+        {nonEmpty.map((s) => {
+          const d = s.points
+            .map((p, i) => `${i === 0 ? "M" : "L"}${toX(p.step).toFixed(1)},${toY(p.nll).toFixed(1)}`)
+            .join(" ");
+          return (
+            <path
+              key={s.runId}
+              d={d}
+              fill="none"
+              stroke={s.color}
+              strokeWidth="2.2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          );
+        })}
+      </svg>
+    </div>
+  );
+}
+
 export function TrainPage({
   onModelActivity,
   onOpenChat,
@@ -149,6 +234,8 @@ export function TrainPage({
   const [selectedRunDetails, setSelectedRunDetails] = useState<TrainRunDetailsResponse | null>(
     null,
   );
+  const [compareRunIds, setCompareRunIds] = useState<string[]>([]);
+  const [compareCache, setCompareCache] = useState<Record<string, TrainRunDetailsResponse>>({});
   const [loadingRunId, setLoadingRunId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<TrainSessionInfo[]>([]);
   const [maxSessions, setMaxSessions] = useState<number>(2);
@@ -430,72 +517,149 @@ export function TrainPage({
                     </h2>
                   </div>
                   <span className="text-[11px] text-[#7D7B74]">
-                    Click any row to replay saved loss curves &amp; Before/After samples
+                    Check 2–4 runs to overlay curves · click a row to replay Before/After samples
                   </span>
                 </div>
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-xs">
                     <thead>
                       <tr className="border-b border-black/8 text-[11px] uppercase tracking-wider text-[#7D7B74] dark:border-white/10">
+                        <th className="py-2 pr-2">Cmp</th>
                         <th className="py-2 pr-3">Model</th>
                         <th className="py-2 pr-3">Mode</th>
                         <th className="py-2 pr-3">Config</th>
+                        <th className="py-2 pr-3">Val NLL</th>
+                        <th className="py-2 pr-3">Train NLL</th>
+                        <th className="py-2 pr-3">Time</th>
                         <th className="py-2 pr-3">Status</th>
                         <th className="py-2 pr-3">Output</th>
                         <th className="py-2">Started</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-black/6 dark:divide-white/8">
-                      {runs.slice(0, 10).map((r) => (
-                        <tr
-                          key={r.runId}
-                          onClick={() => {
-                            setLoadingRunId(r.runId);
-                            void fetchTrainRunDetails(r.runId)
-                              .then((d) => setSelectedRunDetails(d))
-                              .catch((e) =>
-                                setError(e instanceof Error ? e.message : String(e)),
-                              )
-                              .finally(() => setLoadingRunId(null));
-                          }}
-                          className={`cursor-pointer transition hover:bg-black/[0.025] dark:hover:bg-white/[0.03] ${
-                            selectedRunDetails?.runId === r.runId
-                              ? "bg-[#FFF8F5] dark:bg-[#241B17]"
-                              : ""
-                          } text-[#141413] dark:text-[#F4F3EE]`}
-                        >
-                          <td className="py-2 pr-3 font-mono text-[11px]">
-                            {loadingRunId === r.runId ? "Loading… " : ""}
-                            {r.model}
-                          </td>
-                          <td className="py-2 pr-3 uppercase text-[11px]">{r.mode}</td>
-                          <td className="py-2 pr-3 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                            {r.quant} · r={r.rank}
-                          </td>
-                          <td className="py-2 pr-3">
-                            <span
-                              className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                                r.status === "succeeded"
-                                  ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                  : r.status === "failed"
-                                    ? "bg-red-500/15 text-red-700 dark:text-red-300"
-                                    : "bg-[#D97757]/15 text-[#D97757]"
-                              }`}
+                      {runs.slice(0, 12).map((r) => {
+                        const ms = parseRunMetricsSummary(r.metricsJson);
+                        const checked = compareRunIds.includes(r.runId);
+                        return (
+                          <tr
+                            key={r.runId}
+                            onClick={() => {
+                              setLoadingRunId(r.runId);
+                              void fetchTrainRunDetails(r.runId)
+                                .then((d) => {
+                                  setSelectedRunDetails(d);
+                                  setCompareCache((prev) => ({ ...prev, [r.runId]: d }));
+                                })
+                                .catch((e) =>
+                                  setError(e instanceof Error ? e.message : String(e)),
+                                )
+                                .finally(() => setLoadingRunId(null));
+                            }}
+                            className={`cursor-pointer transition hover:bg-black/[0.025] dark:hover:bg-white/[0.03] ${
+                              selectedRunDetails?.runId === r.runId
+                                ? "bg-[#FFF8F5] dark:bg-[#241B17]"
+                                : ""
+                            } text-[#141413] dark:text-[#F4F3EE]`}
+                          >
+                            <td
+                              className="py-2 pr-2"
+                              onClick={(e) => e.stopPropagation()}
                             >
-                              {r.status}
-                            </span>
-                          </td>
-                          <td className="max-w-[220px] truncate py-2 pr-3 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                            {r.outDir}
-                          </td>
-                          <td className="py-2 font-mono text-[11px] text-[#7D7B74]">
-                            {formatUnix(r.startedAt)}
-                          </td>
-                        </tr>
-                      ))}
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() => {
+                                  if (checked) {
+                                    setCompareRunIds((prev) => prev.filter((id) => id !== r.runId));
+                                  } else {
+                                    setCompareRunIds((prev) => [...prev.slice(-3), r.runId]);
+                                    if (!compareCache[r.runId]) {
+                                      void fetchTrainRunDetails(r.runId)
+                                        .then((d) =>
+                                          setCompareCache((prev) => ({ ...prev, [r.runId]: d })),
+                                        )
+                                        .catch(() => {});
+                                    }
+                                  }
+                                }}
+                                aria-label={`Compare ${r.runId}`}
+                                className="accent-[#D97757]"
+                              />
+                            </td>
+                            <td className="py-2 pr-3 font-mono text-[11px]">
+                              {loadingRunId === r.runId ? "Loading… " : ""}
+                              {r.model}
+                            </td>
+                            <td className="py-2 pr-3 uppercase text-[11px]">{r.mode}</td>
+                            <td className="py-2 pr-3 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                              {r.quant} · r={r.rank}
+                            </td>
+                            <td className="py-2 pr-3 font-mono text-[11px] text-emerald-700 dark:text-emerald-300">
+                              {ms.bestValNll !== undefined ? ms.bestValNll.toFixed(4) : "—"}
+                            </td>
+                            <td className="py-2 pr-3 font-mono text-[11px] text-[#D97757]">
+                              {ms.finalTrainNll !== undefined ? ms.finalTrainNll.toFixed(4) : "—"}
+                            </td>
+                            <td className="py-2 pr-3 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                              {ms.elapsedSecs !== undefined ? `${ms.elapsedSecs.toFixed(1)}s` : "—"}
+                            </td>
+                            <td className="py-2 pr-3">
+                              <span
+                                className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                  r.status === "succeeded"
+                                    ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
+                                    : r.status === "failed"
+                                      ? "bg-red-500/15 text-red-700 dark:text-red-300"
+                                      : "bg-[#D97757]/15 text-[#D97757]"
+                                }`}
+                              >
+                                {r.status}
+                              </span>
+                            </td>
+                            <td className="max-w-[200px] truncate py-2 pr-3 font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                              {r.outDir}
+                            </td>
+                            <td className="py-2 font-mono text-[11px] text-[#7D7B74]">
+                              {formatUnix(r.startedAt)}
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>
+
+                {compareRunIds.length >= 2 && (
+                  <div className="mt-4 space-y-2 border-t border-black/8 pt-3 dark:border-white/10">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                        Multi-Run Loss Curve Overlay ({compareRunIds.length} runs)
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCompareRunIds([])}
+                        className="text-[11px] text-[#7D7B74] hover:text-[#141413]"
+                      >
+                        Clear Comparison
+                      </button>
+                    </div>
+                    <MultiRunOverlaySvg
+                      series={compareRunIds.map((id, idx) => {
+                        const row = runs.find((x) => x.runId === id);
+                        const det = compareCache[id];
+                        const pts = (det?.metrics ?? [])
+                          .filter((m) => typeof m.nll === "number")
+                          .map((m) => ({ step: m.step, nll: m.nll as number }));
+                        return {
+                          runId: id,
+                          label: row ? `${row.model} (r=${row.rank} ${row.quant})` : id,
+                          color: OVERLAY_COLORS[idx % OVERLAY_COLORS.length],
+                          points: pts,
+                        };
+                      })}
+                    />
+                  </div>
+                )}
 
                 {selectedRunDetails && (
                   <div className="mt-4 space-y-3 border-t border-black/8 pt-3 dark:border-white/10">
@@ -522,6 +686,42 @@ export function TrainPage({
                       stroke="#D97757"
                       label="Saved Training / Eval Error (NLL)"
                     />
+                    {selectedRunDetails.report?.comparisons &&
+                      selectedRunDetails.report.comparisons.length > 0 && (
+                        <div className="space-y-2 pt-1">
+                          <div className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                            Saved Before vs After Held-Out Samples
+                          </div>
+                          <div className="grid grid-cols-1 gap-3 lg:grid-cols-3">
+                            {selectedRunDetails.report.comparisons.map((c, idx) => (
+                              <div
+                                key={`hist-cmp-${idx}`}
+                                className="flex min-w-0 flex-col gap-1.5 rounded-xl border border-black/8 bg-[#FAF9F5] p-3 text-xs dark:border-white/10 dark:bg-[#141413]"
+                              >
+                                <div className="truncate font-mono text-[11px] text-[#141413] dark:text-[#F4F3EE]">
+                                  Q: {c.prompt}
+                                </div>
+                                <div className="rounded-lg border border-black/8 bg-white p-2 dark:border-white/10 dark:bg-[#1A1917]">
+                                  <div className="text-[10px] font-semibold uppercase text-[#7D7B74]">
+                                    Base
+                                  </div>
+                                  <div className="mt-0.5 break-words font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
+                                    {c.baseOutput || "(empty)"}
+                                  </div>
+                                </div>
+                                <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-2">
+                                  <div className="text-[10px] font-semibold uppercase text-emerald-700 dark:text-emerald-300">
+                                    Fine-Tuned
+                                  </div>
+                                  <div className="mt-0.5 break-words font-mono text-[11px] text-[#141413] dark:text-[#F4F3EE]">
+                                    {c.tunedOutput || "(empty)"}
+                                  </div>
+                                </div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
                   </div>
                 )}
               </div>
@@ -531,6 +731,20 @@ export function TrainPage({
 
         {viewMode === "lab" && (
           <>
+            <div className="rounded-xl border border-black/8 bg-white px-3.5 py-2 text-xs text-[#6B6A64] dark:border-white/10 dark:bg-[#1A1917] dark:text-[#9E9C94]">
+              <strong className="text-[#141413] dark:text-[#F4F3EE]">Advanced API Lab</strong>{" "}
+              exposes the low-level 7-primitive HTTP/SSE Trainer API (
+              <code className="font-mono">/v1/train/sessions/*</code>) for custom multi-turn agent
+              RL or external distillation scripts. For standard SFT/DPO/GRPO fine-tuning, use{" "}
+              <button
+                type="button"
+                onClick={() => setViewMode("wizard")}
+                className="font-medium text-[#D97757] hover:underline"
+              >
+                Guided Fine-Tuning
+              </button>
+              .
+            </div>
 
         {/* Top KPI Row (full width 4-col grid) */}
         <div className="grid w-full grid-cols-2 gap-3 lg:grid-cols-4">

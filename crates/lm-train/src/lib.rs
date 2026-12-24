@@ -41,10 +41,10 @@ pub mod tok_cache;
 pub use checkpoint::{TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir};
 pub use config::{CausalLmConfig, CausalLmFamily};
 pub use data::{
-    CausalExample, ChatMessage, DetectedDatasetKind, DpoExample, GrpoPromptExample,
-    count_parquet_rows, detect_dataset_kind, load_dpo_jsonl, load_grpo_jsonl, load_sft_dataset,
-    load_sft_jsonl, load_sft_jsonl_with_template, pack_examples_by_token_budget,
-    pack_indices_by_token_budget, tokenize_chat_messages,
+    CausalExample, ChatMessage, DatasetSamplePreview, DetectedDatasetKind, DpoExample,
+    GrpoPromptExample, count_parquet_rows, detect_dataset_kind, load_dpo_jsonl, load_grpo_jsonl,
+    load_sft_dataset, load_sft_jsonl, load_sft_jsonl_with_template, pack_examples_by_token_budget,
+    pack_indices_by_token_budget, preview_dataset_samples, tokenize_chat_messages,
 };
 pub use error::{LmTrainError, Result};
 pub use eval::{

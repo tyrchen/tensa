@@ -355,6 +355,10 @@ pub struct TrainSftArgs {
     /// Optional path to an existing `save_state` checkpoint directory to resume from.
     #[arg(long)]
     pub resume: Option<PathBuf>,
+    /// Optional existing PEFT LoRA adapter directory to warm-start LoRA weights from (multi-stage
+    /// training continuation without offline weight merge).
+    #[arg(long)]
+    pub init_adapter: Option<PathBuf>,
     /// Frozen base quantization (`bf16`, `q8`, or `q4`).
     #[arg(long, default_value = "q4")]
     pub quant: String,
@@ -439,6 +443,9 @@ pub struct TrainDpoArgs {
     /// Optional path to a `save_state` checkpoint directory to resume from.
     #[arg(long)]
     pub resume: Option<PathBuf>,
+    /// Optional existing PEFT LoRA adapter directory to warm-start from (e.g., SFT -> DPO).
+    #[arg(long)]
+    pub init_adapter: Option<PathBuf>,
     /// DPO inverse temperature `beta`.
     #[arg(long, default_value_t = 0.1)]
     pub beta: f32,
@@ -507,6 +514,9 @@ pub struct TrainGrpoArgs {
     /// Optional path to a `save_state` checkpoint directory to resume from.
     #[arg(long)]
     pub resume: Option<PathBuf>,
+    /// Optional existing PEFT LoRA adapter directory to warm-start from (e.g., SFT -> GRPO).
+    #[arg(long)]
+    pub init_adapter: Option<PathBuf>,
     /// Advantage mode (`grpo`, `rloo`, or `dr_grpo`).
     #[arg(long, default_value = "rloo")]
     pub algo: String,
@@ -761,6 +771,19 @@ pub struct TrainAutoArgs {
     /// memory and auto-downloaded when omitted).
     #[arg(long)]
     pub model: Option<String>,
+    /// Optional held-out evaluation dataset (`.parquet`, `.jsonl`, `.csv`, `.tok.safetensors`, or
+    /// `hf:...`; auto 90/10 split when omitted).
+    #[arg(long)]
+    pub eval_data: Option<PathBuf>,
+    /// Optional existing PEFT LoRA adapter directory to warm-start from (e.g., SFT -> DPO/GRPO).
+    #[arg(long)]
+    pub init_adapter: Option<PathBuf>,
+    /// Optional directory to write atomic BLAKE3-verified checkpoints after each epoch.
+    #[arg(long)]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// Optional existing atomic checkpoint directory to resume training from.
+    #[arg(long)]
+    pub resume: Option<PathBuf>,
     /// Optional GRPO reward spec when `--data` is a verifiable RL dataset (`exact`, `regex:...`,
     /// `json`, `json-schema:...`, `exit-code:...`).
     #[arg(long)]
@@ -2313,6 +2336,13 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
             meta.epoch,
             meta.data_cursor,
         )?;
+    } else if let Some(ref init_dir) = args.init_adapter {
+        trainer.load_peft(init_dir)?;
+        writeln!(
+            out,
+            "  warm-started LoRA weights from `--init-adapter {}`",
+            init_dir.display()
+        )?;
     }
 
     writeln!(
@@ -2656,6 +2686,13 @@ fn run_train_dpo(args: TrainDpoArgs) -> Result<()> {
             "  resumed DPO state from step={} epoch={}",
             meta.step, meta.epoch
         )?;
+    } else if let Some(ref init_dir) = args.init_adapter {
+        trainer.load_peft(init_dir)?;
+        writeln!(
+            out,
+            "  warm-started DPO LoRA from `--init-adapter {}`",
+            init_dir.display()
+        )?;
     }
 
     writeln!(
@@ -2851,6 +2888,13 @@ fn run_train_grpo(args: TrainGrpoArgs) -> Result<()> {
             out,
             "  resumed GRPO state from step={} epoch={}",
             meta.step, meta.epoch
+        )?;
+    } else if let Some(ref init_dir) = args.init_adapter {
+        lora_tr.load_peft(init_dir)?;
+        writeln!(
+            out,
+            "  warm-started GRPO LoRA from `--init-adapter {}`",
+            init_dir.display()
         )?;
     }
 
@@ -3924,8 +3968,9 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 weight_decay: 1e-2,
                 max_examples: None,
                 seed: args.seed,
-                checkpoint_dir: None,
-                resume: None,
+                checkpoint_dir: args.checkpoint_dir,
+                resume: args.resume,
+                init_adapter: args.init_adapter,
                 plan: false,
                 plan_json: false,
             })?;
@@ -3966,8 +4011,9 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
                 reward_cmd: None,
                 reward_timeout_ms: 5000,
                 seed: args.seed,
-                checkpoint_dir: None,
-                resume: None,
+                checkpoint_dir: args.checkpoint_dir,
+                resume: args.resume,
+                init_adapter: args.init_adapter,
                 plan: false,
                 plan_json: false,
             })?;
@@ -4078,14 +4124,33 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             cache_path.display(),
         )?;
     }
+    let eval_examples = match args.eval_data {
+        Some(ref ev) => {
+            let ev_path = resolve_dataset_input(&ev.to_string_lossy())?;
+            Some(load_sft_jsonl_with_template(
+                &ev_path,
+                model.tokenizer(),
+                model.chat_template(),
+                eos,
+                refined.max_seq_len,
+            )?)
+        }
+        None => None,
+    };
     let mut job_cfg = SftJobConfig::from_auto_plan(&refined, args.out.clone());
     job_cfg.seed = args.seed;
+    job_cfg.init_adapter = args.init_adapter;
+    job_cfg.checkpoint_dir = args.checkpoint_dir;
+    job_cfg.resume = args.resume;
+    if eval_examples.is_some() {
+        job_cfg.val_ratio = 0.0;
+    }
     let cancel = AtomicBool::new(false);
 
     let report = run_sft_job_dataset(
         model,
         &tok_ds,
-        None::<&[CausalExample]>,
+        eval_examples.as_deref(),
         &job_cfg,
         &cancel,
         |ev| {
@@ -4841,6 +4906,10 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             data: PathBuf::from(cfg.data),
             out: cfg.out,
             model: cfg.model,
+            eval_data: cfg.eval_data.map(PathBuf::from),
+            init_adapter: cfg.init_adapter,
+            checkpoint_dir: cfg.checkpoint_dir,
+            resume: cfg.resume,
             reward: cfg.reward,
             epochs: Some(cfg.epochs),
             rank: Some(cfg.rank),
@@ -4856,9 +4925,10 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 data: PathBuf::from(cfg.data),
                 eval_data: cfg.eval_data.map(PathBuf::from),
                 out: cfg.out,
-                checkpoint_dir: None,
+                checkpoint_dir: cfg.checkpoint_dir,
                 save_every: 0,
-                resume: None,
+                resume: cfg.resume,
+                init_adapter: cfg.init_adapter,
                 quant: cfg.quant,
                 group_size: cfg.group_size,
                 rank: cfg.rank,
@@ -4896,8 +4966,9 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 model: chosen_model.clone(),
                 data: PathBuf::from(cfg.data),
                 out: cfg.out,
-                checkpoint_dir: None,
-                resume: None,
+                checkpoint_dir: cfg.checkpoint_dir,
+                resume: cfg.resume,
+                init_adapter: cfg.init_adapter,
                 beta: cfg.beta,
                 quant: cfg.quant,
                 group_size: cfg.group_size,
@@ -4931,8 +5002,9 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 model: chosen_model.clone(),
                 data: PathBuf::from(cfg.data),
                 out: cfg.out,
-                checkpoint_dir: None,
-                resume: None,
+                checkpoint_dir: cfg.checkpoint_dir,
+                resume: cfg.resume,
+                init_adapter: cfg.init_adapter,
                 algo: cfg.algo,
                 group_size: cfg.group_size_rl,
                 max_new_tokens: cfg.max_new_tokens,
@@ -5164,6 +5236,9 @@ fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
             compare_samples: 0,
             compare_max_new_tokens: 0,
             seed: cfg.seed,
+            init_adapter: cfg.init_adapter.clone(),
+            checkpoint_dir: None,
+            resume: None,
         };
         let on_event = |ev: TrainJobEvent| {
             if let TrainJobEvent::Eval {
@@ -5263,14 +5338,32 @@ fn run_train_runs(args: TrainRunsArgs) -> Result<()> {
     }
     writeln!(
         out,
-        "{:<16} {:<10} {:<8} {:<10} {:<6} {:<24}",
-        "RUN_ID", "MODE", "TARGET", "STATUS", "QUANT", "MODEL"
+        "{:<16} {:<10} {:<10} {:<6} {:<18} {:>9} {:>9} {:>7}  OUT_DIR",
+        "RUN_ID", "MODE", "STATUS", "QUANT", "MODEL", "VAL_NLL", "TRAIN_NLL", "TIME"
     )?;
     for r in runs {
+        let m: serde_json::Value =
+            serde_json::from_str(&r.metrics_json).unwrap_or(serde_json::Value::Null);
+        let val_s = m
+            .get("best_val_nll")
+            .or_else(|| m.get("bestValNll"))
+            .and_then(serde_json::Value::as_f64)
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.4}"));
+        let train_s = m
+            .get("final_train_nll")
+            .or_else(|| m.get("finalTrainNll"))
+            .or_else(|| m.get("final_loss"))
+            .and_then(serde_json::Value::as_f64)
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.4}"));
+        let time_s = m
+            .get("elapsed_secs")
+            .or_else(|| m.get("elapsedSecs"))
+            .and_then(serde_json::Value::as_f64)
+            .map_or_else(|| "—".to_owned(), |v| format!("{v:.1}s"));
         writeln!(
             out,
-            "{:<16} {:<10} {:<8} {:<10} {:<6} {}",
-            r.run_id, r.mode, r.target, r.status, r.quant, r.model,
+            "{:<16} {:<10} {:<10} {:<6} {:<18} {:>9} {:>9} {:>7}  {}",
+            r.run_id, r.mode, r.status, r.quant, r.model, val_s, train_s, time_s, r.out_dir,
         )?;
     }
     Ok(())
