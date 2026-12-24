@@ -248,9 +248,10 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional fused MoE `down_combine + shared_down` (`[8b/6b/4b]`), loaded when
     /// `LaunchTuning::fuse_moe_shared_down` is set.
     pub moe_down_shared_combine: Option<[B::Kernel; 3]>,
-    /// Optional multi-block BF16 argmax (`S <= 16`), loaded when
-    /// `LaunchTuning::multiblock_argmax` is set.
+    /// Optional single-launch atomic multi-block BF16 argmax (CUDA, `S <= 192`).
     pub argmax_bf16_multiblock: Option<B::Kernel>,
+    /// Optional 2-stage barrier-synchronized multi-block BF16 argmax (Metal, portable M1–M5+).
+    pub argmax_bf16_two_stage: Option<(B::Kernel, B::Kernel)>,
     /// Optional zero-TG-memory compact active-expert MoE kernels (`gate_up`, `down`) for small-S
     /// grouped batching (`S <= LaunchTuning::compact_moe_qmv_max_s`), loaded on Metal.
     pub moe_compact_qmv_4b: Option<(B::Kernel, B::Kernel)>,
@@ -378,13 +379,29 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         } else {
             None
         };
-        let (argmax_bf16_multiblock, argmax_partial_vals, argmax_partial_idxs, argmax_done) =
-            if tuning.multiblock_argmax
-                && let Ok(mb_k) = lib.kernel("gpu_argmax_bf16_multiblock_native")
-            {
-                let slots = (FUSED_ATOMIC_MAX_S as usize) * (ARGMAX_MULTIBLOCK_BLOCKS as usize) * 4;
+        let (
+            argmax_bf16_multiblock,
+            argmax_bf16_two_stage,
+            argmax_partial_vals,
+            argmax_partial_idxs,
+            argmax_done,
+        ) = if tuning.multiblock_argmax {
+            let slots = (FUSED_ATOMIC_MAX_S as usize) * (ARGMAX_MULTIBLOCK_BLOCKS as usize) * 4;
+            if let (Ok(s1), Ok(s2)) = (
+                lib.kernel("gpu_argmax_bf16_stage1_native"),
+                lib.kernel("gpu_argmax_bf16_stage2_native"),
+            ) {
+                (
+                    None,
+                    Some((s1, s2)),
+                    Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
+                    Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
+                    None,
+                )
+            } else if let Ok(mb_k) = lib.kernel("gpu_argmax_bf16_multiblock_native") {
                 (
                     Some(mb_k),
+                    None,
                     Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
                     Some(dev.alloc_zeroed_buffer(slots, Placement::Device)?),
                     Some(dev.alloc_zeroed_buffer(
@@ -393,8 +410,11 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
                     )?),
                 )
             } else {
-                (None, None, None, None)
-            };
+                (None, None, None, None, None)
+            }
+        } else {
+            (None, None, None, None, None)
+        };
         let moe_compact_qmv_4b = if tuning.compact_moe_qmv_max_s > 0 {
             Some((
                 lib.kernel("moe_compact_qmv_gate_up_4b")?,
@@ -637,6 +657,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             gdn_step_int8: lib.kernel("gdn_gated_delta_step_int8_native")?,
             moe_down_shared_combine,
             argmax_bf16_multiblock,
+            argmax_bf16_two_stage,
             moe_compact_qmv_4b,
             moe_router_nax,
             moe_shared_fused_small_m,
@@ -3770,6 +3791,39 @@ impl<B: Backend> Qwen4Kernels<B> {
             Some(view) => B::reborrow(view),
             None => B::reborrow(self.dummy_vocab_map.view()),
         };
+        if let (Some((stage1, stage2)), Some(pvals), Some(pidxs)) = (
+            &self.argmax_bf16_two_stage,
+            &self.argmax_partial_vals,
+            &self.argmax_partial_idxs,
+        ) && s > 0
+            && s <= FUSED_ATOMIC_MAX_S
+            && vocab >= 4096
+        {
+            let params = ArgmaxParams {
+                s,
+                v: vocab,
+                use_vocab_map,
+            };
+            batch.set_kernel(stage1)?;
+            batch.set_buffer(0, logits)?;
+            batch.set_buffer(1, pvals.view())?;
+            batch.set_buffer(2, pidxs.view())?;
+            batch.set_bytes(3, &params)?;
+            batch.dispatch_threadgroups(
+                (ARGMAX_MULTIBLOCK_BLOCKS as usize, s as usize, 1),
+                (256, 1, 1),
+            )?;
+            batch.barrier()?;
+
+            batch.set_kernel(stage2)?;
+            batch.set_buffer(0, pvals.view())?;
+            batch.set_buffer(1, pidxs.view())?;
+            batch.set_buffer(2, out_ids)?;
+            batch.set_buffer(3, map_view)?;
+            batch.set_bytes(4, &params)?;
+            batch.set_bytes(5, &ARGMAX_MULTIBLOCK_BLOCKS)?;
+            return batch.dispatch_threadgroups((s as usize, 1, 1), (256, 1, 1));
+        }
         if let (Some(kernel), Some(pvals), Some(pidxs), Some(done)) = (
             &self.argmax_bf16_multiblock,
             &self.argmax_partial_vals,

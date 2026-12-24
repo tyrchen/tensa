@@ -725,6 +725,61 @@ impl<B: Backend> LayerCache<B> {
     }
 }
 
+/// Rolling host-side tail of committed target captured features (`<= sliding_window - 1` tokens)
+/// attached to [`ModelCache`] so `PrefixCache` hits and `/v1/state/*` forks resume DFlash2
+/// parallel speculative decoding immediately without re-prefilling (`clade:DES-474` Phase 5).
+#[derive(Debug, Clone)]
+pub struct DFlash2TailContext {
+    /// Width of one concatenated multi-layer captured feature vector (`C * D`, e.g. `10,240`).
+    pub concat_dim: usize,
+    /// Flattened BF16 captured features for the last `len <= sliding_window - 1` committed tokens.
+    pub bf16_features: Vec<u16>,
+    /// Most recent committed token IDs for DFlash2 candidate-selector n-gram history.
+    pub recent_tokens: Vec<u32>,
+    /// `ModelCache::processed_tokens` value this tail context is aligned to.
+    pub aligned_processed: u32,
+}
+
+impl DFlash2TailContext {
+    /// Creates an empty tail context for a DFlash2 model with concatenated feature width
+    /// `concat_dim`.
+    #[must_use]
+    pub const fn new(concat_dim: usize) -> Self {
+        Self {
+            concat_dim,
+            bf16_features: Vec::new(),
+            recent_tokens: Vec::new(),
+            aligned_processed: 0,
+        }
+    }
+
+    /// Appends committed BF16 feature rows (`[rows * concat_dim]`) and trims to the last
+    /// `max_rows`.
+    pub fn push_features(&mut self, rows_bf16: &[u16], max_rows: usize) {
+        if self.concat_dim == 0 || max_rows == 0 || rows_bf16.is_empty() {
+            return;
+        }
+        self.bf16_features.extend_from_slice(rows_bf16);
+        let max_elems = max_rows.saturating_mul(self.concat_dim);
+        if self.bf16_features.len() > max_elems {
+            let drop_elems = self.bf16_features.len() - max_elems;
+            self.bf16_features.drain(..drop_elems);
+        }
+    }
+
+    /// Appends committed token IDs and trims to the last `max_tokens`.
+    pub fn push_tokens(&mut self, toks: &[u32], max_tokens: usize) {
+        if max_tokens == 0 || toks.is_empty() {
+            return;
+        }
+        self.recent_tokens.extend_from_slice(toks);
+        if self.recent_tokens.len() > max_tokens {
+            let drop_n = self.recent_tokens.len() - max_tokens;
+            self.recent_tokens.drain(..drop_n);
+        }
+    }
+}
+
 /// Complete 40-layer GPU inference state (+ optional 1-layer MTP QSA cache) for one
 /// generation session.
 #[derive(Debug)]
@@ -736,6 +791,8 @@ pub struct ModelCache<B: Backend> {
     /// Saved 4-stream hidden state of the last committed token `[1, HC*D]` (BF16) for MTP
     /// continuation.
     pub last_h: Option<B::Buffer>,
+    /// Optional rolling tail of captured target features for DFlash2 prefix-cache resumption.
+    pub dflash2_tail: Option<DFlash2TailContext>,
     /// Total tokens processed so far.
     pub processed_tokens: u32,
     /// Maximum context capacity allocated.
@@ -1217,6 +1274,7 @@ impl<B: Backend> ModelCache<B> {
             layers,
             mtp_layer: None,
             last_h: None,
+            dflash2_tail: None,
             processed_tokens: 0,
             max_ctx,
             gdn_state_dtype,
@@ -1336,6 +1394,7 @@ impl<B: Backend> ModelCache<B> {
             _ => {}
         }
         self.processed_tokens = 0;
+        self.dflash2_tail = None;
         self.gdn_state_dirty = true;
         self.ensure_capacity(ctx, pipes, cfg, required_ctx)?;
         Ok(())
@@ -1444,6 +1503,7 @@ impl<B: Backend> ModelCache<B> {
             _ => {}
         }
         self.processed_tokens = 0;
+        self.dflash2_tail = None;
         self.gdn_state_dirty = false;
         self.ensure_capacity(ctx, pipes, cfg, required_ctx)?;
         Ok(())
@@ -2114,6 +2174,7 @@ impl<B: Backend> ModelCache<B> {
             copy_buf(&mut batch, lh, &dh)?;
             dst.last_h = Some(dh);
         }
+        dst.dflash2_tail = self.dflash2_tail.clone();
 
         batch.commit_and_wait()?;
         Ok(dst)
@@ -2326,5 +2387,19 @@ mod tests {
             total_cache_bytes < 550 * 1024 * 1024,
             "1M Q4 paged cache bytes {total_cache_bytes} exceeded 550 MiB target"
         );
+    }
+
+    #[test]
+    fn test_should_trim_dflash2_tail_context_to_sliding_window() {
+        let mut tail = super::DFlash2TailContext::new(4);
+        tail.push_features(&[1, 2, 3, 4, 5, 6, 7, 8], 3);
+        tail.push_features(&[9, 10, 11, 12, 13, 14, 15, 16], 3);
+        assert_eq!(
+            tail.bf16_features,
+            vec![5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        );
+        tail.push_tokens(&[10, 20, 30], 3);
+        tail.push_tokens(&[40, 50], 3);
+        assert_eq!(tail.recent_tokens, vec![30, 40, 50]);
     }
 }

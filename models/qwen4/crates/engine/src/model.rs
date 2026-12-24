@@ -744,10 +744,10 @@ pub struct Qwen4Model<B: Backend> {
     pub(crate) embed: QuantWeight<B>,
     layers: Vec<Layer<B>>,
     final_hc: GatedResidual<B>,
-    lm_head: LinearWeight<B>,
-    vocab_map: Option<Arc<VocabProjectionMap<B>>>,
+    pub(crate) lm_head: LinearWeight<B>,
+    pub(crate) vocab_map: Option<Arc<VocabProjectionMap<B>>>,
     pub(crate) mtp: Option<MtpHead<B>>,
-    dflash2: Option<Arc<DFlash2Model<B>>>,
+    pub(crate) dflash2: Option<Arc<DFlash2Model<B>>>,
     eos_token_id: i32,
     gdn_state_dtype: GdnStateDtype,
     paged_kv_policy: PagedKvPolicy,
@@ -11139,7 +11139,7 @@ impl<B: Backend> Qwen4Model<B> {
         draft_depth: usize,
         sampling: SamplingConfig,
     ) -> Result<MtpReport> {
-        if self.dflash2.is_some() && draft_depth > 0 && sampling.temperature <= 0.0 {
+        if self.dflash2.is_some() && draft_depth > 0 && !sampling.has_penalties() {
             return self.generate_dflash2(prompt_ids, max_new_tokens, eos_ids, sampling);
         }
         let max_ctx = u32::try_from(
@@ -11230,6 +11230,16 @@ impl<B: Backend> Qwen4Model<B> {
         let t_start = Instant::now();
         let mut out_tokens = Vec::with_capacity(max_new_tokens);
         let mut first_tok = 0_u32;
+        let mut rng_counter: u64 = sampling
+            .seed
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(1);
+        let mut next_seed = || -> u32 {
+            rng_counter = rng_counter
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (rng_counter >> 32) as u32
+        };
 
         // 1. Chunked prefill capturing ONLY prompt tokens inside DFlash2's sliding window.
         let keep_ctx = (df.config().sliding_window as usize).saturating_sub(1);
@@ -11244,6 +11254,7 @@ impl<B: Backend> Qwen4Model<B> {
                 .map(|&t| i32::try_from(t).unwrap_or(0))
                 .collect();
             ids_buf.write_slice(&chunk_i32)?;
+            let step_seed = if is_last { next_seed() } else { 0 };
             let mut batch = self.ctx.begin_concurrent_batch(true)?;
             self.encode_forward_impl(
                 &mut batch,
@@ -11255,8 +11266,12 @@ impl<B: Backend> Qwen4Model<B> {
                 None,
                 out_tok_buf.view(),
                 None,
-                sampling,
-                0,
+                if is_last {
+                    sampling
+                } else {
+                    SamplingConfig::default()
+                },
+                step_seed,
                 None,
                 None,
                 true,
@@ -11380,6 +11395,7 @@ impl<B: Backend> Qwen4Model<B> {
                 )?;
                 batch.barrier()?;
             }
+            let verify_seed = next_seed();
             self.encode_forward_impl(
                 &mut batch,
                 ids_buf.view(),
@@ -11391,7 +11407,7 @@ impl<B: Backend> Qwen4Model<B> {
                 out_tok_buf.view(),
                 None,
                 sampling,
-                u32::try_from(cycles).unwrap_or(0),
+                verify_seed,
                 None,
                 None,
                 false,

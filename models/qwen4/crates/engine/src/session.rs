@@ -12,7 +12,8 @@ use qwen4_rs_backend::{Backend, BackendError, CommandList, DeviceBuffer, Placeme
 use qwen4_rs_core::{FinishReason, SamplingParams};
 
 use crate::{
-    cache::{LayerCache, ModelCache, Scratch, VerifyTrace},
+    cache::{DFlash2TailContext, LayerCache, ModelCache, Scratch, VerifyTrace},
+    dflash2::{DFLASH2_MAX_BLOCK, DFlash2Session},
     error::{EngineError, Result},
     model::{BatchedMtpSlotOutcome, BatchedSlotSampling, Qwen4Model},
     mtp::{
@@ -110,8 +111,32 @@ struct PrefillState<B: Backend> {
     prefill_h_buf: Option<B::Buffer>,
     prev_chunk_last_h: Option<B::Buffer>,
     had_prev_chunk_h: bool,
+    /// Optional DFlash2 parallel draft session & capture buffer populated during prefill.
+    dflash2_sess: Option<DFlash2Session<B>>,
+    dflash2_cap_buf: Option<B::Buffer>,
+    dflash2_tail: Option<DFlash2TailContext>,
+    dflash2_cap_start: usize,
+    dflash2_keep_ctx: usize,
     grammar_stopped_at_zero: bool,
     prefill_start: Instant,
+}
+
+struct DFlash2DecodeState<B: Backend> {
+    verify_scratch: Scratch<B>,
+    verify_trace: VerifyTrace<B>,
+    ids_buf: B::Buffer,
+    rollback_ids_buf: B::Buffer,
+    cap_buf: B::Buffer,
+    out_tok_buf: B::Buffer,
+    df_sess: DFlash2Session<B>,
+    tail_ctx: DFlash2TailContext,
+    keep_ctx: usize,
+    last_committed_tok: u32,
+    pending_rollback: Option<u32>,
+    total_drafted: usize,
+    total_accepted: usize,
+    verify_cycles: usize,
+    decode_start: Instant,
 }
 
 struct SingleDecodeState<B: Backend> {
@@ -167,6 +192,10 @@ enum StreamPhase<B: Backend> {
         decode_start: Instant,
     },
     DecodeMtp(Box<MtpDecodeState<B>>),
+    /// Solo DFlash2 parallel block speculative decoding (`clade:DES-474` Phase 5), supporting
+    /// both greedy and stochastic sample-and-match (`temperature > 0`) plus `PrefixCache` tail
+    /// resumption.
+    DecodeDFlash2(Box<DFlash2DecodeState<B>>),
     Finished,
 }
 
@@ -204,6 +233,7 @@ impl<B: Backend> std::fmt::Debug for StreamSession<B> {
             StreamPhase::DecodeSingle(_) => "DecodeSingle",
             StreamPhase::DecodeMtpPending { .. } => "DecodeMtpPending",
             StreamPhase::DecodeMtp(_) => "DecodeMtp",
+            StreamPhase::DecodeDFlash2(_) => "DecodeDFlash2",
             StreamPhase::Finished => "Finished",
         };
         f.debug_struct("StreamSession")
@@ -264,7 +294,19 @@ impl<B: Backend> StreamSession<B> {
             .is_some_and(|offset| offset == cache.processed_tokens.saturating_sub(1));
         let mtp_cache_ready =
             cache.processed_tokens == 0 || (mtp_offset_aligned && cache.last_h.is_some());
-        let use_mtp = mtp_enabled
+        let dflash2_cache_ready = cache.processed_tokens == 0
+            || cache
+                .dflash2_tail
+                .as_ref()
+                .is_some_and(|t| t.aligned_processed == cache.processed_tokens);
+        let use_dflash2 = mtp_enabled
+            && model.dflash2.is_some()
+            && mtp_draft_depth > 0
+            && !has_grammar
+            && !sampling.has_penalties()
+            && dflash2_cache_ready;
+        let use_mtp = !use_dflash2
+            && mtp_enabled
             && model.mtp.is_some()
             && mtp_draft_depth > 0
             && !has_grammar
@@ -376,6 +418,45 @@ impl<B: Backend> StreamSession<B> {
             None
         };
         let had_prev_chunk_h = cache.processed_tokens > 0;
+        let (dflash2_sess, dflash2_cap_buf, dflash2_tail, dflash2_cap_start, dflash2_keep_ctx) =
+            if use_dflash2 && let Some(df) = model.dflash2.as_deref() {
+                let keep_ctx = (df.config().sliding_window as usize).saturating_sub(1);
+                let concat_dim = df.config().concat_dim() as usize;
+                let mut df_sess = df.new_session(model.ctx(), model.active_vocab())?;
+                let mut tail = if let Some(prev_tail) = cache.dflash2_tail.as_ref()
+                    && prev_tail.aligned_processed == cache.processed_tokens
+                    && prev_tail.concat_dim == concat_dim
+                {
+                    if !prev_tail.recent_tokens.is_empty() {
+                        df_sess.observe_prompt_tokens(&prev_tail.recent_tokens);
+                    }
+                    if !prev_tail.bf16_features.is_empty() {
+                        df_sess.push_captured_bf16(&prev_tail.bf16_features)?;
+                    }
+                    prev_tail.clone()
+                } else {
+                    DFlash2TailContext::new(concat_dim)
+                };
+                df_sess.observe_prompt_tokens(new_prompt_ids);
+                tail.push_tokens(new_prompt_ids, keep_ctx);
+                let cap_start = new_prompt_ids.len().saturating_sub(keep_ctx);
+                let cap_bytes = (prefill_max_s as usize)
+                    .checked_mul(concat_dim)
+                    .and_then(|v| v.checked_mul(2))
+                    .ok_or_else(|| {
+                        EngineError::InvalidConfig("dflash2_cap_buf size overflow".to_owned())
+                    })?;
+                let cap_buf = model.ctx.alloc_zeroed_buffer(cap_bytes, Placement::Host)?;
+                (
+                    Some(df_sess),
+                    Some(cap_buf),
+                    Some(tail),
+                    cap_start,
+                    keep_ctx,
+                )
+            } else {
+                (None, None, None, 0, 0)
+            };
 
         Ok(Self {
             eos_ids: eos_ids.to_vec(),
@@ -404,6 +485,11 @@ impl<B: Backend> StreamSession<B> {
                 prefill_h_buf,
                 prev_chunk_last_h,
                 had_prev_chunk_h,
+                dflash2_sess,
+                dflash2_cap_buf,
+                dflash2_tail,
+                dflash2_cap_start,
+                dflash2_keep_ctx,
                 grammar_stopped_at_zero: false,
                 prefill_start: Instant::now(),
             })),
@@ -635,6 +721,16 @@ impl<B: Backend> StreamSession<B> {
                 };
 
                 let step_seed = self.next_seed();
+                let need_df_cap =
+                    st.dflash2_sess.is_some() && (end > st.dflash2_cap_start || is_cp);
+                let df_capture_arg = if need_df_cap
+                    && let (Some(df), Some(cap_buf)) =
+                        (model.dflash2.as_deref(), st.dflash2_cap_buf.as_ref())
+                {
+                    Some((df.target_layer_ids(), cap_buf.view()))
+                } else {
+                    None
+                };
                 let mut batch = model.ctx.begin_concurrent_batch(true)?;
                 model.encode_forward_impl(
                     &mut batch,
@@ -668,7 +764,7 @@ impl<B: Backend> StreamSession<B> {
                     gmask_buf.as_ref().map(|(mb, mw)| (mb.view(), *mw)),
                     true,
                     is_last_chunk,
-                    None,
+                    df_capture_arg,
                 )?;
 
                 if let (Some(mtp), Some(mtp_c), Some(ph), Some(prev_h)) = (
@@ -728,8 +824,32 @@ impl<B: Backend> StreamSession<B> {
                 }
                 batch.commit_and_wait()?;
 
+                if let (Some(df), Some(df_sess), Some(cap_buf), Some(tail)) = (
+                    model.dflash2.as_deref(),
+                    st.dflash2_sess.as_mut(),
+                    st.dflash2_cap_buf.as_ref(),
+                    st.dflash2_tail.as_mut(),
+                ) {
+                    let concat_dim = df.config().concat_dim() as usize;
+                    if need_df_cap {
+                        let mut cap_host = vec![0_u16; (cs as usize) * concat_dim];
+                        cap_buf.read_into(&mut cap_host)?;
+                        let drop_prefix = st.dflash2_cap_start.saturating_sub(start);
+                        if drop_prefix > 0 {
+                            df_sess.skip_context(drop_prefix);
+                        }
+                        let kept_rows = &cap_host[drop_prefix * concat_dim..];
+                        df_sess.push_captured_bf16(kept_rows)?;
+                        tail.push_features(&cap_host, st.dflash2_keep_ctx);
+                        tail.aligned_processed = cache.processed_tokens;
+                    } else {
+                        df_sess.skip_context(cs as usize);
+                    }
+                }
+
                 if is_cp {
                     cache.last_h = st.prev_chunk_last_h.take();
+                    cache.dflash2_tail = st.dflash2_tail.clone();
                     on_checkpoint(cache, self.cached_prefix_tokens + end);
                     st.prev_chunk_last_h = cache.last_h.take();
                 }
@@ -743,6 +863,9 @@ impl<B: Backend> StreamSession<B> {
                 // Prefill completed: sample token 0 and either finish or transition to decode.
                 self.ttft_secs = st.prefill_start.elapsed().as_secs_f64();
                 let prev_chunk_last_h = st.prev_chunk_last_h.take();
+                let mut df_sess_opt = st.dflash2_sess.take();
+                let mut df_tail_opt = st.dflash2_tail.take();
+                let df_keep_ctx = st.dflash2_keep_ctx;
                 let grammar_stopped_at_zero = st.grammar_stopped_at_zero;
                 // Explicitly release the ~47 MiB prefill scratch arena before allocating decode
                 // state.
@@ -808,6 +931,52 @@ impl<B: Backend> StreamSession<B> {
                         0,
                         0,
                     )));
+                }
+
+                if let (Some(df), Some(mut df_sess), Some(mut tail_ctx)) = (
+                    model.dflash2.as_deref(),
+                    df_sess_opt.take(),
+                    df_tail_opt.take(),
+                ) {
+                    df_sess.observe_tokens(&[first_tok]);
+                    tail_ctx.push_tokens(&[first_tok], df_keep_ctx);
+                    df.flush_prefill_context(model.ctx(), &model.pipes, &mut df_sess)?;
+                    let max_block = df.config().block_size as usize;
+                    let concat_dim = df.config().concat_dim() as usize;
+                    let verify_scratch =
+                        model.new_scratch_for_ctx(max_block as u32, cache.max_ctx)?;
+                    let verify_trace = model.new_verify_trace(max_block as u32)?;
+                    let ids_buf = model
+                        .ctx
+                        .alloc_zeroed_buffer(max_block * 4, Placement::Host)?;
+                    let rollback_ids_buf = model
+                        .ctx
+                        .alloc_zeroed_buffer(max_block * 4, Placement::Host)?;
+                    let cap_buf = model
+                        .ctx
+                        .alloc_zeroed_buffer(max_block * concat_dim * 2, Placement::Host)?;
+                    let out_tok_buf = model
+                        .ctx
+                        .alloc_zeroed_buffer(DFLASH2_MAX_BLOCK * 4, Placement::Host)?;
+                    cache.dflash2_tail = Some(tail_ctx.clone());
+                    self.phase = StreamPhase::DecodeDFlash2(Box::new(DFlash2DecodeState {
+                        verify_scratch,
+                        verify_trace,
+                        ids_buf,
+                        rollback_ids_buf,
+                        cap_buf,
+                        out_tok_buf,
+                        df_sess,
+                        tail_ctx,
+                        keep_ctx: df_keep_ctx,
+                        last_committed_tok: first_tok,
+                        pending_rollback: None,
+                        total_drafted: 0,
+                        total_accepted: 0,
+                        verify_cycles: 0,
+                        decode_start: Instant::now(),
+                    }));
+                    return Ok(StreamStepOutcome::Continue);
                 }
 
                 if !self.use_mtp {
@@ -1521,6 +1690,212 @@ impl<B: Backend> StreamSession<B> {
                 }
             }
 
+            StreamPhase::DecodeDFlash2(mut st) => {
+                let Some(df) = model.dflash2.as_deref() else {
+                    return Err(EngineError::InvalidConfig(
+                        "DecodeDFlash2 phase active without attached DFlash2 model".to_owned(),
+                    ));
+                };
+                let tc = &model.config.text_config;
+                let idx_r = tc.indexer_compress_ratio.max(1);
+                let max_block = df.config().block_size as usize;
+                let concat_dim = df.config().concat_dim() as usize;
+                let cap_ids = df.target_layer_ids();
+                let mut finish_reason: Option<FinishReason> = None;
+                let mut cycles_this_step = 0_usize;
+
+                while self.generated_ids.len() < self.max_new_tokens && cycles_this_step < budget {
+                    if cancel.load(Ordering::Relaxed) {
+                        finish_reason = Some(FinishReason::Cancelled);
+                        break;
+                    }
+                    if cache.processed_tokens + (max_block as u32) + 4 > cache.max_ctx {
+                        cache.ensure_capacity(
+                            &model.ctx,
+                            &model.pipes,
+                            tc,
+                            cache.processed_tokens + 128,
+                        )?;
+                    }
+                    if cache.max_ctx / idx_r + 16 > st.verify_scratch.max_idx_blocks {
+                        st.verify_scratch =
+                            model.new_scratch_for_ctx(max_block as u32, cache.max_ctx)?;
+                    }
+                    let rem = self.max_new_tokens - self.generated_ids.len();
+                    let max_d = rem.saturating_sub(1).min(df.max_drafts());
+                    let shortlist_head = model.mtp.as_ref().map(|m| &m.draft_lm_head);
+                    let proposed = if max_d > 0 {
+                        let anchor_emb = model.embed_row_f32(st.last_committed_tok)?;
+                        df.propose(
+                            model.ctx(),
+                            &model.pipes,
+                            &mut st.df_sess,
+                            st.last_committed_tok,
+                            &anchor_emb,
+                            &model.lm_head,
+                            shortlist_head,
+                            model.vocab_map.as_deref(),
+                            max_d,
+                        )?
+                    } else {
+                        Vec::new()
+                    };
+                    let k = proposed.len();
+                    let verify_len = 1 + k;
+                    let mut verify_ids = Vec::with_capacity(verify_len);
+                    verify_ids.push(i32::try_from(st.last_committed_tok).unwrap_or(0));
+                    for &t in &proposed {
+                        verify_ids.push(i32::try_from(t).unwrap_or(0));
+                    }
+                    st.ids_buf.write_slice(&verify_ids)?;
+
+                    let prev_processed = cache.processed_tokens;
+                    let prev_qsa_offsets: Vec<u32> = cache
+                        .layers
+                        .iter()
+                        .map(|lc| lc.qsa_offset().unwrap_or(0))
+                        .collect();
+
+                    let verify_seed = self.next_seed();
+                    let t_v = Instant::now();
+                    let mut batch = model.begin_decode_batch()?;
+                    if let Some(rb_len) = st.pending_rollback.take() {
+                        model.encode_rollback_partial_verify(
+                            &mut batch,
+                            cache,
+                            &st.verify_trace,
+                            st.rollback_ids_buf.view(),
+                            rb_len,
+                        )?;
+                        batch.barrier()?;
+                    }
+                    model.encode_forward_impl(
+                        &mut batch,
+                        st.ids_buf.view(),
+                        verify_len as u32,
+                        cache,
+                        &st.verify_scratch,
+                        (k > 0).then_some(&st.verify_trace),
+                        None,
+                        st.out_tok_buf.view(),
+                        None,
+                        self.sampling,
+                        verify_seed,
+                        None,
+                        None,
+                        false,
+                        true,
+                        Some((cap_ids, st.cap_buf.view())),
+                    )?;
+                    batch.commit_and_wait()?;
+                    let verify_ms = (t_v.elapsed().as_secs_f64() * 1e3) as f32;
+
+                    let mut target_preds = vec![0_u32; verify_len];
+                    st.out_tok_buf.read_into(&mut target_preds)?;
+                    let mut accepted = 0_usize;
+                    while accepted < k && target_preds[accepted] == proposed[accepted] {
+                        accepted += 1;
+                    }
+                    let committed_len = accepted + 1;
+
+                    if k > 0 {
+                        if accepted == k {
+                            Qwen4Model::swap_commit_verify_state(cache, &mut st.verify_trace);
+                        } else {
+                            Qwen4Model::apply_partial_qsa_rollback(
+                                cache,
+                                &prev_qsa_offsets,
+                                prev_processed,
+                                committed_len as u32,
+                            );
+                            st.rollback_ids_buf.write_slice(&verify_ids)?;
+                            st.pending_rollback = Some(committed_len as u32);
+                        }
+                        st.df_sess.observe_verify(k, accepted, verify_ms);
+                    }
+
+                    // Record committed token inputs (`verify_ids[..committed_len]`) into
+                    // `cached_generated_ids` and DFlash2 captured features!
+                    for &vid in verify_ids.iter().take(committed_len) {
+                        self.cached_generated_ids.push(vid.cast_unsigned());
+                    }
+                    let mut cap_host = vec![0_u16; committed_len * concat_dim];
+                    st.cap_buf.read_into(&mut cap_host)?;
+                    st.df_sess.push_captured_bf16(&cap_host)?;
+                    st.tail_ctx.push_features(&cap_host, st.keep_ctx);
+                    st.tail_ctx.aligned_processed = cache.processed_tokens;
+
+                    st.verify_cycles += 1;
+                    st.total_drafted += k;
+                    st.total_accepted += accepted;
+                    cycles_this_step += 1;
+
+                    let mut stopped = false;
+                    for &tok in target_preds.iter().take(committed_len) {
+                        if self.eos_ids.contains(&tok) {
+                            finish_reason = Some(FinishReason::Stop);
+                            stopped = true;
+                            break;
+                        }
+                        self.generated_ids.push(tok);
+                        st.df_sess.observe_tokens(&[tok]);
+                        st.tail_ctx.push_tokens(&[tok], st.keep_ctx);
+                        st.last_committed_tok = tok;
+                        if !on_token(tok) {
+                            finish_reason = Some(if cancel.load(Ordering::Relaxed) {
+                                FinishReason::Cancelled
+                            } else {
+                                FinishReason::Stop
+                            });
+                            stopped = true;
+                            break;
+                        }
+                        if self.loop_detector.push(tok).is_some() {
+                            tracing::warn!(
+                                generated = self.generated_ids.len(),
+                                "breaking degenerate repetition loop during DFlash2 streaming"
+                            );
+                            finish_reason = Some(FinishReason::Stop);
+                            stopped = true;
+                            break;
+                        }
+                        if self.generated_ids.len() >= self.max_new_tokens {
+                            finish_reason = Some(FinishReason::Length);
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    if stopped {
+                        break;
+                    }
+                }
+
+                if let Some(reason) = finish_reason {
+                    self.finalize_dflash2_state(model, cache, &mut st)?;
+                    return Ok(StreamStepOutcome::Finished(self.make_stats(
+                        st.decode_start.elapsed().as_secs_f64(),
+                        reason,
+                        st.verify_cycles > 0,
+                        st.total_drafted,
+                        st.total_accepted,
+                        st.verify_cycles,
+                    )));
+                }
+                if self.generated_ids.len() >= self.max_new_tokens {
+                    self.finalize_dflash2_state(model, cache, &mut st)?;
+                    return Ok(StreamStepOutcome::Finished(self.make_stats(
+                        st.decode_start.elapsed().as_secs_f64(),
+                        FinishReason::Length,
+                        st.verify_cycles > 0,
+                        st.total_drafted,
+                        st.total_accepted,
+                        st.verify_cycles,
+                    )));
+                }
+                self.phase = StreamPhase::DecodeDFlash2(st);
+                Ok(StreamStepOutcome::Continue)
+            }
+
             StreamPhase::Finished => Ok(StreamStepOutcome::Finished(self.make_stats(
                 0.0,
                 FinishReason::Stop,
@@ -1530,6 +1905,30 @@ impl<B: Backend> StreamSession<B> {
                 0,
             ))),
         }
+    }
+
+    /// Flushes any deferred DeltaNet/PLE partial rollback from DFlash2 verify and persists the
+    /// aligned rolling tail context onto `cache.dflash2_tail` for `PrefixCache` reuse.
+    fn finalize_dflash2_state(
+        &self,
+        model: &Qwen4Model<B>,
+        cache: &mut ModelCache<B>,
+        st: &mut DFlash2DecodeState<B>,
+    ) -> Result<()> {
+        if let Some(rb_len) = st.pending_rollback.take() {
+            let mut b_end = model.begin_decode_batch()?;
+            model.encode_rollback_partial_verify(
+                &mut b_end,
+                cache,
+                &st.verify_trace,
+                st.rollback_ids_buf.view(),
+                rb_len,
+            )?;
+            b_end.commit_and_wait()?;
+        }
+        st.tail_ctx.aligned_processed = cache.processed_tokens;
+        cache.dflash2_tail = Some(st.tail_ctx.clone());
+        Ok(())
     }
 
     /// Flushes any deferred DeltaNet/PLE rollback, synchronizes remaining accepted draft tokens
@@ -1646,6 +2045,7 @@ impl<B: Backend> StreamSession<B> {
             StreamPhase::DecodeSingle(_)
                 | StreamPhase::DecodeMtpPending { .. }
                 | StreamPhase::DecodeMtp(_)
+                | StreamPhase::DecodeDFlash2(_)
         )
     }
 
@@ -1702,6 +2102,28 @@ impl<B: Backend> StreamSession<B> {
                     prior_drafted: mtp_st.total_drafted,
                     prior_accepted: mtp_st.total_accepted,
                     prior_verify_cycles: mtp_st.verify_cycles,
+                }));
+            }
+        }
+
+        // Transition `DecodeDFlash2 -> DecodeSingle` cleanly when concurrent peers arrive for
+        // continuous batching (`B >= 2`): flush deferred rollback and drop unaligned MTP state.
+        if matches!(self.phase, StreamPhase::DecodeDFlash2(_)) {
+            let prev = std::mem::replace(&mut self.phase, StreamPhase::Finished);
+            if let StreamPhase::DecodeDFlash2(mut df_st) = prev {
+                self.finalize_dflash2_state(model, cache, &mut df_st)?;
+                cache.mtp_layer = None;
+                cache.last_h = None;
+                let in_buf = model.ctx.alloc_buffer(4, Placement::Host)?;
+                self.phase = StreamPhase::DecodeSingle(Box::new(SingleDecodeState {
+                    decode_scratch: None,
+                    in_buf,
+                    last_tok: df_st.last_committed_tok,
+                    decode_start: df_st.decode_start,
+                    prior_mtp_used: df_st.verify_cycles > 0,
+                    prior_drafted: df_st.total_drafted,
+                    prior_accepted: df_st.total_accepted,
+                    prior_verify_cycles: df_st.verify_cycles,
                 }));
             }
         }

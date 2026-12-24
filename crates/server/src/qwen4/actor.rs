@@ -1039,6 +1039,11 @@ fn run_gpu_thread(
     let _liveness = LivenessGuard(alive);
 
     let load_start = Instant::now();
+    let dflash2_format = cfg
+        .dflash2_format
+        .as_deref()
+        .and_then(qwen4_rs_engine::DFlash2WeightFormat::parse)
+        .unwrap_or_else(qwen4_rs_engine::DFlash2WeightFormat::from_env);
     let load_opts = ModelLoadOptions {
         dense_bits: cfg.dense_bits,
         vocab_filter: cfg.vocab_filter,
@@ -1052,6 +1057,8 @@ fn run_gpu_thread(
         paged_kv_hot_tokens: cfg.qwen4_kv_hot_tokens,
         paged_kv_spill_dir: cfg.qwen4_kv_spill_dir.clone(),
         kv_snapshot_dir: cfg.qwen4_kv_snapshot_dir.clone(),
+        dflash2_dir: cfg.dflash2_dir.clone(),
+        dflash2_format,
         ..ModelLoadOptions::default()
     };
     let model = match shared_backend {
@@ -1118,6 +1125,7 @@ fn run_gpu_thread(
         has_native_bf16 = caps.has_native_bf16,
         is_wide_gpu = caps.is_wide_gpu,
         has_mtp = model.has_mtp(),
+        has_dflash2 = model.dflash2().is_some(),
         mtp_enabled = cfg.mtp_enabled,
         mtp_draft_depth = cfg.mtp_draft_depth,
         prefix_cache_entries = max_prefix_cache,
