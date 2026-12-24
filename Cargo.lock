@@ -714,12 +714,15 @@ dependencies = [
 name = "cohere-transcribe"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "cohere-transcribe-core",
  "cohere-transcribe-metal-runtime",
  "futures-util",
+ "half",
  "indicatif",
  "rand 0.9.5",
  "reqwest",
+ "safetensors",
  "serde",
  "serde_json",
  "tensa-core",
