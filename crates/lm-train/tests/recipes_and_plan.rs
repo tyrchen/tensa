@@ -1111,3 +1111,82 @@ fn test_should_run_unified_sft_job_with_auto_val_split_best_snapshot_and_before_
             .any(|e| matches!(e, TrainJobEvent::Completed { .. }))
     );
 }
+
+#[test]
+fn test_should_stream_mmap_tok_cache_and_evaluate_base_vs_tuned_on_gpu() {
+    use std::sync::atomic::AtomicBool;
+
+    use tensa_lm_train::{
+        EvalCandidateSpec, SftJobConfig, TokenizedDataset, derive_auto_sft_config, run_eval_suite,
+        run_sft_job_dataset,
+    };
+
+    let backend = open_backend();
+    let model = build_tiny_qwen3(&backend, 0x99A1);
+    let dir = tempfile::tempdir().unwrap();
+    let tok_path = dir.path().join("stream.tok.safetensors");
+    let out_dir = dir.path().join("stream_peft");
+
+    let examples: Vec<CausalExample> = (0..8)
+        .map(|i| {
+            let base = 4 + (i % 4) as u32;
+            CausalExample {
+                input_ids: vec![1, base, base + 1, 20, 21, 2],
+                targets: vec![
+                    CCE_IGNORE_INDEX,
+                    CCE_IGNORE_INDEX,
+                    20,
+                    21,
+                    2,
+                    CCE_IGNORE_INDEX,
+                ],
+            }
+        })
+        .collect();
+
+    TokenizedDataset::write_atomic(&tok_path, &examples, "s", "t", "p", 64).unwrap();
+    let mapped = TokenizedDataset::open_mmap(&tok_path).unwrap();
+
+    let plan = derive_auto_sft_config(examples.len(), 16 * 1024 * 1024 * 1024, 64);
+    let mut job_cfg = SftJobConfig::from_auto_plan(&plan, out_dir.clone());
+    job_cfg.epochs = 4;
+    job_cfg.lr = 2e-2;
+    job_cfg.compare_samples = 0;
+
+    let cancel = AtomicBool::new(false);
+    let report = run_sft_job_dataset(
+        Arc::clone(&model),
+        &mapped,
+        None::<&[CausalExample]>,
+        &job_cfg,
+        &cancel,
+        |_| {},
+    )
+    .expect("streaming mmap SFT job");
+    assert!(report.final_train_nll < report.initial_train_nll);
+
+    // Evaluate base vs trained adapter on the exact same GPU model instance
+    let eval_rep = run_eval_suite(
+        Arc::clone(&model),
+        &examples,
+        &[EvalCandidateSpec {
+            name: "tuned".to_owned(),
+            adapter_dir: Some(out_dir),
+        }],
+        Some("contains"),
+        true,
+        4,
+        2000,
+        42,
+    )
+    .expect("run_eval_suite");
+
+    assert_eq!(eval_rep.candidates.len(), 2);
+    let base_nll = eval_rep.candidates[0].mean_nll;
+    let tuned_nll = eval_rep.candidates[1].mean_nll;
+    assert!(
+        tuned_nll < base_nll,
+        "expected tuned_nll ({tuned_nll:.4}) < base_nll ({base_nll:.4})"
+    );
+    assert!(eval_rep.format_table().contains("tuned"));
+}

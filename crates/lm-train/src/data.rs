@@ -988,16 +988,13 @@ pub fn load_sft_jsonl(
     )
 }
 
-/// Packs variable-length example indices into token-budgeted varlen micro-batches using Best-Fit
-/// Decreasing bin packing so every micro-batch stays strictly within `token_budget` (bounding peak
-/// activation VRAM for 4k–16k sequences) while maximizing GPU utilization.
-///
-/// Any single sequence longer than `token_budget` is placed in its own 1-example bin rather than
-/// dropped.
+/// Packs variable-length example indices from any [`crate::SftDataset`] (`mmap` or in-memory)
+/// into token-budgeted varlen micro-batches using Best-Fit Decreasing bin packing in `O(1)`
+/// length lookup per example.
 #[must_use]
-pub fn pack_examples_by_token_budget(
+pub fn pack_indices_by_token_budget<D: crate::tok_cache::SftDataset + ?Sized>(
     indices: &[usize],
-    examples: &[CausalExample],
+    dataset: &D,
     token_budget: usize,
     max_seqs_per_pack: usize,
 ) -> Vec<Vec<usize>> {
@@ -1007,16 +1004,14 @@ pub fn pack_examples_by_token_budget(
     let budget = token_budget.max(1);
     let cap = max_seqs_per_pack.max(1);
 
-    // Sort descending by sequence length (Best-Fit Decreasing).
     let mut sorted: Vec<(usize, usize)> = indices
         .iter()
-        .filter_map(|&idx| examples.get(idx).map(|ex| (idx, ex.seq_len())))
+        .filter_map(|&idx| dataset.seq_len(idx).map(|len| (idx, len)))
         .collect();
     sorted.sort_by_key(|a| std::cmp::Reverse(a.1));
 
     let mut bins: Vec<(usize, Vec<usize>)> = Vec::new();
     for (idx, len) in sorted {
-        // Choose the bin with the smallest remaining slack that still fits `len`.
         let mut best_bin: Option<(usize, usize)> = None;
         for (bi, (used, items)) in bins.iter().enumerate() {
             if items.len() < cap && used.saturating_add(len) <= budget {
@@ -1035,6 +1030,22 @@ pub fn pack_examples_by_token_budget(
     }
 
     bins.into_iter().map(|(_, items)| items).collect()
+}
+
+/// Packs variable-length example indices into token-budgeted varlen micro-batches using Best-Fit
+/// Decreasing bin packing so every micro-batch stays strictly within `token_budget` (bounding peak
+/// activation VRAM for 4k–16k sequences) while maximizing GPU utilization.
+///
+/// Any single sequence longer than `token_budget` is placed in its own 1-example bin rather than
+/// dropped.
+#[must_use]
+pub fn pack_examples_by_token_budget(
+    indices: &[usize],
+    examples: &[CausalExample],
+    token_budget: usize,
+    max_seqs_per_pack: usize,
+) -> Vec<Vec<usize>> {
+    pack_indices_by_token_budget(indices, examples, token_budget, max_seqs_per_pack)
 }
 
 fn convert_dpo_row(

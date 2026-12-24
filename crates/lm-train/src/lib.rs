@@ -21,7 +21,9 @@ pub mod config;
 pub mod data;
 mod decoder;
 pub mod error;
+pub mod eval;
 pub mod infer;
+pub mod inspect;
 pub mod job;
 pub mod lora;
 pub mod merge;
@@ -40,13 +42,22 @@ pub use data::{
     CausalExample, ChatMessage, DetectedDatasetKind, DpoExample, GrpoPromptExample,
     count_parquet_rows, detect_dataset_kind, load_dpo_jsonl, load_grpo_jsonl, load_sft_dataset,
     load_sft_jsonl, load_sft_jsonl_with_template, pack_examples_by_token_budget,
-    tokenize_chat_messages,
+    pack_indices_by_token_budget, tokenize_chat_messages,
 };
 pub use error::{LmTrainError, Result};
+pub use eval::{
+    EvalCandidateSpec, EvalCandidateSummary, EvalRegressionItem, EvalSampleOutcome,
+    EvalSuiteReport, run_eval_suite,
+};
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
+pub use inspect::{
+    CleanDatasetSummary, DatasetInspectionReport, analyze_tokenized_examples, dedup_jsonl_file,
+    inspect_sft_dataset, inspect_sft_dataset_from_model_dir,
+};
 pub use job::{
     AutoSftPlan, BeforeAfterSample, SftJobConfig, SftJobReport, TrainJobEvent,
-    derive_auto_sft_config, run_sft_job, split_train_val,
+    derive_auto_sft_config, run_sft_job, run_sft_job_dataset, split_train_val,
+    split_train_val_indices,
 };
 pub use lora::{
     CausalForwardOutput, CausalLoraConfig, CausalLoraTrainer, CausalStepStats, LoraAdapterSnapshot,
@@ -74,7 +85,7 @@ pub use sampler::{
 };
 pub use template::ChatTemplate;
 pub use tok_cache::{
-    TOK_CACHE_FORMAT_VERSION, TokenizedDataset, TokenizedDatasetMeta, compute_source_fingerprint,
-    compute_tokenizer_fingerprint, default_tok_cache_dir, is_tok_safetensors_path,
-    load_or_build_tokenized_dataset, pack_sft_dataset_from_model_dir,
+    SftDataset, TOK_CACHE_FORMAT_VERSION, TokenizedDataset, TokenizedDatasetMeta,
+    compute_source_fingerprint, compute_tokenizer_fingerprint, default_tok_cache_dir,
+    is_tok_safetensors_path, load_or_build_tokenized_dataset, pack_sft_dataset_from_model_dir,
 };

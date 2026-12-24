@@ -590,6 +590,67 @@ impl TokenizedDataset {
     }
 }
 
+/// Zero-copy random-access view over an SFT dataset (implemented by both `mmap`-backed
+/// [`TokenizedDataset`] and in-memory slices `&[CausalExample]`), allowing training loops to
+/// stream only the active mini-batch into RAM rather than materializing the entire corpus.
+pub trait SftDataset {
+    /// Total number of examples in the dataset.
+    fn len(&self) -> usize;
+
+    /// Returns `true` if the dataset contains zero examples.
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Returns token sequence length of example `idx` in `O(1)`.
+    fn seq_len(&self, idx: usize) -> Option<usize>;
+
+    /// Loads example `idx` on demand (zero-copy slice decode for `mmap`).
+    fn get_example(&self, idx: usize) -> Option<CausalExample>;
+}
+
+impl SftDataset for TokenizedDataset {
+    fn len(&self) -> usize {
+        self.num_examples
+    }
+
+    fn seq_len(&self, idx: usize) -> Option<usize> {
+        Self::seq_len(self, idx)
+    }
+
+    fn get_example(&self, idx: usize) -> Option<CausalExample> {
+        self.get(idx)
+    }
+}
+
+impl SftDataset for [CausalExample] {
+    fn len(&self) -> usize {
+        <[CausalExample]>::len(self)
+    }
+
+    fn seq_len(&self, idx: usize) -> Option<usize> {
+        self.get(idx).map(CausalExample::seq_len)
+    }
+
+    fn get_example(&self, idx: usize) -> Option<CausalExample> {
+        self.get(idx).cloned()
+    }
+}
+
+impl SftDataset for Vec<CausalExample> {
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+
+    fn seq_len(&self, idx: usize) -> Option<usize> {
+        self.get(idx).map(CausalExample::seq_len)
+    }
+
+    fn get_example(&self, idx: usize) -> Option<CausalExample> {
+        self.get(idx).cloned()
+    }
+}
+
 fn parse_header_meta_bytes(header_bytes: &[u8]) -> Result<TokenizedDatasetMeta> {
     let val: serde_json::Value = serde_json::from_slice(header_bytes)
         .map_err(|e| LmTrainError::InvalidInput(format!("invalid safetensors header JSON: {e}")))?;

@@ -645,9 +645,12 @@ enum Command {
     /// Native zero-PyTorch single-GPU training (`auto`, `sft`, `dpo`, `grpo`, `asr`, `router`,
     /// `cartridge`, `merge`, `runs`, `decider`).
     Train(train::TrainArgs),
-    /// Dataset tools: synthesize JSONL (`tensa data synth`) or pre-tokenize into `mmap`-ready
-    /// `*.tok.safetensors` (`tensa data pack`).
+    /// Dataset tools: inspect & clean (`tensa data inspect`), synthesize (`tensa data synth`), or
+    /// pre-tokenize into `mmap`-ready `*.tok.safetensors` (`tensa data pack`).
     Data(train::DataArgs),
+    /// Quantitative offline evaluation comparing Base vs one or more PEFT LoRA adapters (NLL,
+    /// perplexity, verifier pass rate, latency, and regressions).
+    Eval(train::EvalArgs),
     /// Push a trained adapter, merged model, or dataset file/directory to Hugging Face Hub.
     Push {
         /// Local directory (e.g. `./my_adapter`) or file (e.g. `train.jsonl`,
@@ -1079,6 +1082,9 @@ async fn main() -> Result<()> {
         Command::Data(args) => tokio::task::spawn_blocking(move || train::run_data(args))
             .await
             .context("data worker panicked")?,
+        Command::Eval(args) => tokio::task::spawn_blocking(move || train::run_eval(args))
+            .await
+            .context("eval worker panicked")?,
         Command::Push {
             path,
             repo,

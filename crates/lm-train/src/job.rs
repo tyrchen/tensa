@@ -29,11 +29,12 @@ use tensa_ops::{CCE_IGNORE_INDEX, TrainBackend};
 
 use crate::{
     checkpoint::run_with_oom_backoff,
-    data::{CausalExample, pack_examples_by_token_budget},
+    data::{CausalExample, pack_indices_by_token_budget},
     error::{LmTrainError, Result},
     lora::{CausalLoraConfig, CausalLoraTrainer, LoraTarget, SplitMix64},
     model::{BaseQuantMode, CausalLmModel},
     sampler::{CausalSampler, SamplingParams},
+    tok_cache::SftDataset,
 };
 
 const GIB: usize = 1024 * 1024 * 1024;
@@ -328,37 +329,45 @@ pub struct SftJobReport {
     pub comparisons: Vec<BeforeAfterSample>,
 }
 
-/// Deterministically splits `examples` into `(train, val)` according to `val_ratio` (`0.0..0.5`).
+/// Deterministically splits `0..total` into `(train_indices, val_indices)` without copying any
+/// examples (for zero-copy `mmap` streaming).
 #[must_use]
 #[allow(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
+pub fn split_train_val_indices(
+    total: usize,
+    val_ratio: f32,
+    seed: u64,
+) -> (Vec<usize>, Vec<usize>) {
+    if total < 4 || val_ratio <= 0.0 {
+        return ((0..total).collect(), Vec::new());
+    }
+    let ratio = val_ratio.clamp(0.0, 0.4);
+    let val_count = ((total as f32) * ratio).round().max(1.0) as usize;
+    let val_count = val_count.min(total / 2);
+
+    let mut indices: Vec<usize> = (0..total).collect();
+    let mut rng = SplitMix64::new(seed ^ 0x517C_C1B7);
+    rng.shuffle(&mut indices);
+
+    let val = indices[..val_count].to_vec();
+    let train = indices[val_count..].to_vec();
+    (train, val)
+}
+
+/// Deterministically splits `examples` into `(train, val)` according to `val_ratio` (`0.0..0.5`).
+#[must_use]
 pub fn split_train_val(
     examples: &[CausalExample],
     val_ratio: f32,
     seed: u64,
 ) -> (Vec<CausalExample>, Vec<CausalExample>) {
-    if examples.len() < 4 || val_ratio <= 0.0 {
-        return (examples.to_vec(), Vec::new());
-    }
-    let ratio = val_ratio.clamp(0.0, 0.4);
-    let val_count = ((examples.len() as f32) * ratio).round().max(1.0) as usize;
-    let val_count = val_count.min(examples.len() / 2);
-
-    let mut indices: Vec<usize> = (0..examples.len()).collect();
-    let mut rng = SplitMix64::new(seed ^ 0x517C_C1B7);
-    rng.shuffle(&mut indices);
-
-    let val: Vec<CausalExample> = indices[..val_count]
-        .iter()
-        .map(|&i| examples[i].clone())
-        .collect();
-    let train: Vec<CausalExample> = indices[val_count..]
-        .iter()
-        .map(|&i| examples[i].clone())
-        .collect();
+    let (train_idx, val_idx) = split_train_val_indices(examples.len(), val_ratio, seed);
+    let train = train_idx.into_iter().map(|i| examples[i].clone()).collect();
+    let val = val_idx.into_iter().map(|i| examples[i].clone()).collect();
     (train, val)
 }
 
@@ -394,18 +403,22 @@ fn split_example_prompt_expected(ex: &CausalExample) -> Option<(Vec<u32>, Vec<u3
     Some((prompt_ids, expected_ids))
 }
 
-fn eval_mean_nll<B: TrainBackend>(
+fn eval_mean_nll_indices<B: TrainBackend, D: SftDataset + ?Sized>(
     trainer: &mut CausalLoraTrainer<B>,
-    val: &[CausalExample],
+    dataset: &D,
+    indices: &[usize],
     apply_lora: bool,
 ) -> Result<f64> {
-    if val.is_empty() {
+    if indices.is_empty() {
         return Ok(0.0);
     }
     let mut nll_sum = 0.0_f64;
     let mut tok_sum = 0_usize;
-    for ex in val {
-        let out = trainer.forward_logprobs(ex, apply_lora)?;
+    for &idx in indices {
+        let Some(ex) = dataset.get_example(idx) else {
+            continue;
+        };
+        let out = trainer.forward_logprobs(&ex, apply_lora)?;
         if out.supervised_tokens > 0 {
             #[allow(clippy::cast_precision_loss)]
             {
@@ -422,26 +435,29 @@ fn eval_mean_nll<B: TrainBackend>(
     })
 }
 
-/// Runs a complete, cancellation-aware single-GPU SFT job with automatic held-out validation,
-/// best-checkpoint snapshotting, early stopping, and Before vs After comparison reporting.
+/// Runs a complete, cancellation-aware single-GPU SFT job streaming mini-batches directly from
+/// any [`SftDataset`] (such as an `mmap`-backed [`crate::TokenizedDataset`]) without materializing
+/// the full corpus in heap RAM.
 ///
 /// # Errors
 ///
 /// Returns [`LmTrainError`] on empty training data, GPU errors, or export I/O errors.
 #[allow(clippy::too_many_lines, clippy::disallowed_methods)]
-pub fn run_sft_job<B, F>(
+pub fn run_sft_job_dataset<B, D, E, F>(
     model: Arc<CausalLmModel<B>>,
-    examples: &[CausalExample],
-    explicit_eval: Option<&[CausalExample]>,
+    dataset: &D,
+    explicit_eval: Option<&E>,
     cfg: &SftJobConfig,
     cancel_flag: &AtomicBool,
     mut on_event: F,
 ) -> Result<SftJobReport>
 where
     B: TrainBackend,
+    D: SftDataset + ?Sized,
+    E: SftDataset + ?Sized,
     F: FnMut(TrainJobEvent),
 {
-    if examples.is_empty() {
+    if dataset.is_empty() {
         return Err(LmTrainError::InvalidInput(
             "SFT job requires at least 1 training example".to_owned(),
         ));
@@ -453,9 +469,18 @@ where
     }
 
     let t0 = Instant::now();
-    let (train_set, val_set) = match explicit_eval {
-        Some(ev) if !ev.is_empty() => (examples.to_vec(), ev.to_vec()),
-        _ => split_train_val(examples, cfg.val_ratio, cfg.seed),
+    let has_explicit_eval = explicit_eval.is_some_and(|e| !e.is_empty());
+    let (mut train_indices, internal_val_indices) = if has_explicit_eval {
+        ((0..dataset.len()).collect(), Vec::new())
+    } else {
+        split_train_val_indices(dataset.len(), cfg.val_ratio, cfg.seed)
+    };
+    let explicit_val_indices: Vec<usize> =
+        explicit_eval.map_or_else(Vec::new, |e| (0..e.len()).collect());
+    let val_len = if has_explicit_eval {
+        explicit_val_indices.len()
+    } else {
+        internal_val_indices.len()
     };
 
     let lora_cfg = CausalLoraConfig {
@@ -473,29 +498,47 @@ where
     let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;
 
     let batch_size = cfg.batch_size.max(1);
-    let total_steps = train_set.len().div_ceil(batch_size) * cfg.epochs;
+    let total_steps = train_indices.len().div_ceil(batch_size) * cfg.epochs;
     let warmup_steps = (total_steps / 10).max(1);
 
     on_event(TrainJobEvent::Started {
         model_type: model.config().model_type.clone(),
-        train_examples: train_set.len(),
-        val_examples: val_set.len(),
+        train_examples: train_indices.len(),
+        val_examples: val_len,
         total_steps,
         epochs: cfg.epochs,
         rank: cfg.rank,
     });
 
-    // Capture held-out prompts & BASE model outputs before updating any LoRA weights
-    let compare_source = if !val_set.is_empty() {
-        &val_set
-    } else {
-        &train_set
-    };
-    let mut compare_prompts: Vec<(Vec<u32>, String, String, String)> = Vec::new();
-    let mut sampler = if cfg.compare_samples > 0 && !compare_source.is_empty() {
-        let max_len = compare_source
+    // Materialize ONLY the small subset of examples used for Before vs After qualitative samples.
+    let compare_examples: Vec<CausalExample> = if cfg.compare_samples == 0 {
+        Vec::new()
+    } else if has_explicit_eval {
+        explicit_eval
+            .map(|e| {
+                (0..e.len().min(cfg.compare_samples))
+                    .filter_map(|i| e.get_example(i))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else if !internal_val_indices.is_empty() {
+        internal_val_indices
             .iter()
             .take(cfg.compare_samples)
+            .filter_map(|&i| dataset.get_example(i))
+            .collect()
+    } else {
+        train_indices
+            .iter()
+            .take(cfg.compare_samples)
+            .filter_map(|&i| dataset.get_example(i))
+            .collect()
+    };
+
+    let mut compare_prompts: Vec<(Vec<u32>, String, String, String)> = Vec::new();
+    let mut sampler = if !compare_examples.is_empty() {
+        let max_len = compare_examples
+            .iter()
             .map(CausalExample::seq_len)
             .max()
             .unwrap_or(64)
@@ -518,7 +561,7 @@ where
     };
     if let Some(ref mut smp) = sampler {
         let mut eval_rng = SplitMix64::new(cfg.seed ^ 0xBEEF);
-        for ex in compare_source.iter().take(cfg.compare_samples) {
+        for ex in &compare_examples {
             if let Some((p_ids, exp_ids)) = split_example_prompt_expected(ex) {
                 let base_roll = smp.generate_rollout(
                     &mut trainer,
@@ -539,8 +582,12 @@ where
     }
 
     let mut best_snap = None;
-    let initial_val_nll = if !val_set.is_empty() {
-        let nll = eval_mean_nll(&mut trainer, &val_set, false)?;
+    let initial_val_nll = if val_len > 0 {
+        let nll = if let Some(ev) = explicit_eval.filter(|e| !e.is_empty()) {
+            eval_mean_nll_indices(&mut trainer, ev, &explicit_val_indices, false)?
+        } else {
+            eval_mean_nll_indices(&mut trainer, dataset, &internal_val_indices, false)?
+        };
         best_snap = Some(trainer.snapshot()?);
         Some(nll)
     } else {
@@ -554,7 +601,6 @@ where
     let mut final_train_nll = 0.0_f64;
     let mut epochs_completed = 0_usize;
 
-    let mut order: Vec<usize> = (0..train_set.len()).collect();
     let mut active_mb = cfg.micro_batch.max(1);
 
     for epoch in 0..cfg.epochs {
@@ -563,39 +609,47 @@ where
             break;
         }
         let mut rng = SplitMix64::new(cfg.seed.wrapping_add(epoch as u64 + 1));
-        rng.shuffle(&mut order);
+        rng.shuffle(&mut train_indices);
 
-        for chunk in order.chunks(batch_size) {
+        for chunk in train_indices.chunks(batch_size) {
             if cancel_flag.load(Ordering::Acquire) {
                 cancelled = true;
                 break;
             }
             let step_t0 = Instant::now();
             trainer.zero_grad()?;
-            let total_sup: usize = chunk
+
+            // Stream ONLY this mini-batch's examples from `mmap` into host memory.
+            let batch_examples: Vec<CausalExample> = chunk
                 .iter()
-                .filter_map(|&i| train_set.get(i))
+                .filter_map(|&i| dataset.get_example(i))
+                .collect();
+            let local_indices: Vec<usize> = (0..batch_examples.len()).collect();
+
+            let total_sup: usize = batch_examples
+                .iter()
                 .map(CausalExample::supervised_tokens)
                 .sum();
-            let total_toks: usize = chunk
-                .iter()
-                .filter_map(|&i| train_set.get(i))
-                .map(CausalExample::seq_len)
-                .sum();
+            let total_toks: usize = batch_examples.iter().map(CausalExample::seq_len).sum();
             #[allow(clippy::cast_precision_loss)]
             let grad_scale = 1.0_f32 / (total_sup.max(1) as f32);
 
             let ((nll_sum, sup_sum), used_mb) = run_with_oom_backoff(active_mb, |mb| {
                 let packs: Vec<Vec<usize>> = if cfg.pack_tokens > 0 {
-                    pack_examples_by_token_budget(chunk, &train_set, cfg.pack_tokens, mb)
+                    pack_indices_by_token_budget(
+                        &local_indices,
+                        &batch_examples,
+                        cfg.pack_tokens,
+                        mb,
+                    )
                 } else {
-                    chunk.chunks(mb).map(<[usize]>::to_vec).collect()
+                    local_indices.chunks(mb).map(<[usize]>::to_vec).collect()
                 };
                 let mut acc_nll = 0.0_f64;
                 let mut acc_sup = 0_usize;
                 for pack in &packs {
                     let refs: Vec<&CausalExample> =
-                        pack.iter().filter_map(|&i| train_set.get(i)).collect();
+                        pack.iter().filter_map(|&i| batch_examples.get(i)).collect();
                     let stats = trainer.forward_backward_sft_batch(&refs, grad_scale)?;
                     for st in stats {
                         #[allow(clippy::cast_precision_loss)]
@@ -647,8 +701,12 @@ where
         }
         epochs_completed = epoch + 1;
 
-        if !val_set.is_empty() {
-            let val_nll = eval_mean_nll(&mut trainer, &val_set, true)?;
+        if val_len > 0 {
+            let val_nll = if let Some(ev) = explicit_eval.filter(|e| !e.is_empty()) {
+                eval_mean_nll_indices(&mut trainer, ev, &explicit_val_indices, true)?
+            } else {
+                eval_mean_nll_indices(&mut trainer, dataset, &internal_val_indices, true)?
+            };
             let improved = best_val_nll.is_none_or(|b| val_nll < b - 1e-4);
             if improved {
                 best_val_nll = Some(val_nll);
@@ -709,8 +767,8 @@ where
     let report = SftJobReport {
         model_type: model.config().model_type.clone(),
         out_dir: cfg.out_dir.display().to_string(),
-        train_examples: train_set.len(),
-        val_examples: val_set.len(),
+        train_examples: train_indices.len(),
+        val_examples: val_len,
         steps_completed: trainer.step(),
         epochs_completed,
         early_stopped,
@@ -734,6 +792,28 @@ where
         comparisons,
     });
     Ok(report)
+}
+
+/// Runs a complete, cancellation-aware single-GPU SFT job over an in-memory slice of
+/// [`CausalExample`]. For large datasets, prefer [`run_sft_job_dataset`] with an `mmap`-backed
+/// [`crate::TokenizedDataset`].
+///
+/// # Errors
+///
+/// Returns [`LmTrainError`] on empty training data, GPU errors, or export I/O errors.
+pub fn run_sft_job<B, F>(
+    model: Arc<CausalLmModel<B>>,
+    examples: &[CausalExample],
+    explicit_eval: Option<&[CausalExample]>,
+    cfg: &SftJobConfig,
+    cancel_flag: &AtomicBool,
+    on_event: F,
+) -> Result<SftJobReport>
+where
+    B: TrainBackend,
+    F: FnMut(TrainJobEvent),
+{
+    run_sft_job_dataset(model, examples, explicit_eval, cfg, cancel_flag, on_event)
 }
 
 #[allow(clippy::disallowed_methods)]

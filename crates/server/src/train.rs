@@ -50,7 +50,8 @@ use tensa_lm_train::{
     CausalLoraConfig, CausalLoraTrainer, CausalSampler, ChatMessage, LoraAdapterSnapshot,
     LoraTarget, SamplingParams, SftJobConfig, SftJobReport, SplitMix64, TrainJobEvent,
     compute_tokenizer_fingerprint, count_jsonl_examples, default_tok_cache_dir,
-    derive_auto_sft_config, detect_dataset_kind, load_or_build_tokenized_dataset, run_sft_job,
+    derive_auto_sft_config, detect_dataset_kind, load_or_build_tokenized_dataset,
+    run_sft_job_dataset,
 };
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
@@ -2218,15 +2219,14 @@ async fn start_train_job(
                     plan.max_seq_len,
                 )
                 .map_err(|e| format!("dataset load failed: {e}"))?;
-                let examples = tok_ds.all_examples();
 
                 let job_started = Instant::now();
                 let state_cb = Arc::clone(&state_arc);
                 let tx_cb = events_tx.clone();
-                run_sft_job(
+                run_sft_job_dataset(
                     model,
-                    &examples,
-                    None,
+                    &tok_ds,
+                    None::<&[CausalExample]>,
                     &job_cfg,
                     cancel_flag.as_ref(),
                     move |ev| {

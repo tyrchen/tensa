@@ -24,16 +24,17 @@ use strands_decider::{
 use tensa_core::Backend;
 use tensa_lm_train::{
     AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CartridgeConfig,
-    CartridgeTrainer, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel, CausalLoraConfig,
-    CausalLoraTrainer, ChatMessage, DetectedDatasetKind, ExternalRewardVerifier,
-    GenerativeGrpoConfig, GenerativeGrpoTrainer, LoraTarget as LmLoraTarget, ModelRouter,
-    ModelRouterConfig, RewardVerifier, RouterSpec, SamplingParams, SftJobConfig, SplitMix64,
-    TrainJobEvent, TrainPlanMode, TrainPlanRequest, compute_tokenizer_fingerprint,
-    count_jsonl_examples, default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind,
-    dpo_step_batch, estimate_training_plan, extract_truncated_hidden, load_dpo_jsonl,
-    load_grpo_jsonl, load_or_build_tokenized_dataset, load_router_jsonl,
-    load_sft_jsonl_with_template, merge_peft_to_safetensors, pack_examples_by_token_budget,
-    pack_sft_dataset_from_model_dir, run_sft_job, run_with_oom_backoff,
+    CartridgeTrainer, CausalExample, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel,
+    CausalLoraConfig, CausalLoraTrainer, ChatMessage, DetectedDatasetKind, EvalCandidateSpec,
+    ExternalRewardVerifier, GenerativeGrpoConfig, GenerativeGrpoTrainer,
+    LoraTarget as LmLoraTarget, ModelRouter, ModelRouterConfig, RewardVerifier, RouterSpec,
+    SamplingParams, SftDataset, SftJobConfig, SplitMix64, TrainJobEvent, TrainPlanMode,
+    TrainPlanRequest, compute_tokenizer_fingerprint, count_jsonl_examples, dedup_jsonl_file,
+    default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind, dpo_step_batch,
+    estimate_training_plan, extract_truncated_hidden, inspect_sft_dataset_from_model_dir,
+    load_dpo_jsonl, load_grpo_jsonl, load_or_build_tokenized_dataset, load_router_jsonl,
+    load_sft_jsonl_with_template, merge_peft_to_safetensors, pack_indices_by_token_budget,
+    pack_sft_dataset_from_model_dir, run_eval_suite, run_sft_job_dataset, run_with_oom_backoff,
 };
 
 use crate::{
@@ -771,7 +772,7 @@ pub struct TrainAutoArgs {
 /// Top-level `tensa data` subcommand arguments.
 #[derive(Debug, Args)]
 pub struct DataArgs {
-    /// Data workflow (`synth` or `pack`).
+    /// Data workflow (`inspect`, `synth`, or `pack`).
     #[command(subcommand)]
     pub mode: DataMode,
 }
@@ -779,6 +780,9 @@ pub struct DataArgs {
 /// Supported dataset preparation workflows.
 #[derive(Debug, Subcommand)]
 pub enum DataMode {
+    /// Pre-training dataset health audit: measures true token lengths, truncation impact, wiped
+    /// assistant replies, duplicates, and optional `--fix-out` deduplicated export (zero GPU).
+    Inspect(DataInspectArgs),
     /// Synthesize a clean, deduplicated training JSONL dataset from a plain-language idea (and
     /// optional seed examples or docs folder) using either a local GPU model or an
     /// OpenAI-compatible API.
@@ -786,6 +790,76 @@ pub enum DataMode {
     /// Pre-tokenize any local or `hf:owner/repo[:split]` dataset into a zero-copy `mmap`-ready
     /// `*.tok.safetensors` archive (zero GPU needed).
     Pack(DataPackArgs),
+}
+
+/// Arguments for `tensa data inspect`.
+#[derive(Debug, Args)]
+pub struct DataInspectArgs {
+    /// Dataset file/dir (`.parquet`, `.jsonl`, `.csv`, `.tsv`, `.tok.safetensors`) or
+    /// `hf:owner/repo[:subset][:split]`.
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Target Causal LM preset, local directory, or HF repo (uses its tokenizer + chat template).
+    #[arg(long, default_value = "qwen3-1.7b")]
+    pub model: String,
+    /// Target `--max-seq-len` to audit truncation impact against.
+    #[arg(long, default_value_t = 512)]
+    pub max_seq_len: usize,
+    /// Optional path to write a cleaned, deduplicated JSONL copy (when input is JSONL).
+    #[arg(long)]
+    pub fix_out: Option<PathBuf>,
+    /// Print full inspection report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `tensa eval` (quantitative Base vs multi-adapter evaluation).
+#[derive(Debug, Args)]
+pub struct EvalArgs {
+    /// Base Causal LM preset, local directory, or HF `owner/repo`.
+    #[arg(long)]
+    pub model: String,
+    /// Held-out test dataset (`.parquet`, `.jsonl`, `.csv`, `.tok.safetensors`, or `hf:...`).
+    #[arg(long)]
+    pub data: PathBuf,
+    /// PEFT LoRA adapter(s) to compare against Base (`NAME=PATH` or `PATH`, repeatable).
+    #[arg(long = "adapter")]
+    pub adapters: Vec<String>,
+    /// Optional task verifier metric (`exact`, `contains`, `regex:<pat>`, `json`,
+    /// `json-keys:<k1,k2>`, `json-schema:<path>`, `exit-code:<cmd>`, `cmd:<cmd>`).
+    #[arg(long)]
+    pub metric: Option<String>,
+    /// Base quantization (`bf16`, `q8`, or `q4`).
+    #[arg(long, default_value = "q4")]
+    pub quant: String,
+    /// Quantization group size (`32`, `64`, or `128`).
+    #[arg(long, default_value_t = 64)]
+    pub group_size: u32,
+    /// Maximum sequence length in tokens.
+    #[arg(long, default_value_t = 512)]
+    pub max_seq_len: usize,
+    /// Maximum newly generated tokens when `--metric` or `--generate` is active.
+    #[arg(long, default_value_t = 96)]
+    pub max_new_tokens: usize,
+    /// Generate outputs even without `--metric`.
+    #[arg(long)]
+    pub generate: bool,
+    /// Optional cap on number of test examples evaluated.
+    #[arg(long)]
+    pub max_examples: Option<usize>,
+    /// Subprocess verifier timeout in milliseconds.
+    #[arg(long, default_value_t = 5000)]
+    pub reward_timeout_ms: u64,
+    /// Optional path to save full JSON evaluation report (including per-sample outputs &
+    /// regressions).
+    #[arg(long, short)]
+    pub out: Option<PathBuf>,
+    /// Print full JSON report to stdout.
+    #[arg(long)]
+    pub json: bool,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
 }
 
 /// Arguments for `tensa data pack`.
@@ -2112,13 +2186,10 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         meta.max_len,
         cache_path.display(),
     )?;
-    let mut train_ex = tok_ds.all_examples();
-    if let Some(cap) = args.max_examples
-        && cap > 0
-        && cap < train_ex.len()
-    {
-        train_ex.truncate(cap);
-    }
+    let train_count = args
+        .max_examples
+        .filter(|&c| c > 0)
+        .map_or(tok_ds.len(), |c| c.min(tok_ds.len()));
     let eval_ex = match &eval_path {
         Some(p) => Some(load_sft_jsonl_with_template(
             p,
@@ -2163,9 +2234,9 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
 
     writeln!(
         out,
-        "  examples={} | rank={} alpha={} | lora_plus={:.1}x | optim={} | trainable={:.2}M | \
-         trainer_mem={:.1} MiB (CCE=1.00 MiB)",
-        train_ex.len(),
+        "  examples={} (streaming mmap) | rank={} alpha={} | lora_plus={:.1}x | optim={} | \
+         trainable={:.2}M | trainer_mem={:.1} MiB (CCE=1.00 MiB)",
+        train_count,
         args.rank,
         alpha,
         args.lora_plus,
@@ -2195,10 +2266,10 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         )?;
     }
 
-    let steps_per_epoch = train_ex.len().div_ceil(args.batch);
+    let steps_per_epoch = train_count.div_ceil(args.batch);
     let total_steps = steps_per_epoch * args.epochs;
     let warmup_steps = (total_steps / 10).max(1);
-    let mut order: Vec<usize> = (0..train_ex.len()).collect();
+    let mut order: Vec<usize> = (0..train_count).collect();
     let t_start = Instant::now();
     let mut effective_mb = args.micro_batch.min(args.batch);
 
@@ -2218,25 +2289,37 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
         while cursor < order.len() {
             let end = (cursor + args.batch).min(order.len());
             let slice = &order[cursor..end];
-            let batch_examples: Vec<&tensa_lm_train::CausalExample> =
-                slice.iter().filter_map(|&idx| train_ex.get(idx)).collect();
-            let total_sup: usize = batch_examples.iter().map(|e| e.supervised_tokens()).sum();
+            // Stream ONLY this mini-batch from `mmap` into host memory.
+            let batch_owned: Vec<CausalExample> = slice
+                .iter()
+                .filter_map(|&idx| tok_ds.get_example(idx))
+                .collect();
+            let batch_refs: Vec<&CausalExample> = batch_owned.iter().collect();
+            let local_indices: Vec<usize> = (0..batch_owned.len()).collect();
+            let total_sup: usize = batch_owned
+                .iter()
+                .map(CausalExample::supervised_tokens)
+                .sum();
             let inv_sup = 1.0_f32 / (total_sup.max(1) as f32);
             let step_idx = usize::try_from(trainer.step()).unwrap_or(usize::MAX);
             let lr = cosine_lr(step_idx, total_steps, warmup_steps, args.lr);
 
             let ((step_nll, step_sup, step_toks, opt), used_mb) =
-                run_with_oom_backoff(effective_mb.min(batch_examples.len()), |mb| {
+                run_with_oom_backoff(effective_mb.min(batch_owned.len().max(1)), |mb| {
                     trainer.zero_grad()?;
                     let mut nll_acc = 0.0_f64;
                     let mut sup_acc = 0_usize;
                     let mut tok_acc = 0_usize;
                     if args.pack_tokens > 0 {
-                        let packs =
-                            pack_examples_by_token_budget(slice, &train_ex, args.pack_tokens, mb);
+                        let packs = pack_indices_by_token_budget(
+                            &local_indices,
+                            &batch_owned,
+                            args.pack_tokens,
+                            mb,
+                        );
                         for pack in packs {
-                            let pack_refs: Vec<&tensa_lm_train::CausalExample> =
-                                pack.iter().filter_map(|&idx| train_ex.get(idx)).collect();
+                            let pack_refs: Vec<&CausalExample> =
+                                pack.iter().filter_map(|&i| batch_owned.get(i)).collect();
                             let stats = trainer.forward_backward_sft_batch(&pack_refs, inv_sup)?;
                             for (ex, st) in pack_refs.iter().zip(stats) {
                                 nll_acc += st.mean_nll * (st.supervised_tokens as f64);
@@ -2245,7 +2328,7 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
                             }
                         }
                     } else {
-                        for chunk in batch_examples.chunks(mb) {
+                        for chunk in batch_refs.chunks(mb) {
                             let stats = trainer.forward_backward_sft_batch(chunk, inv_sup)?;
                             for (ex, st) in chunk.iter().zip(stats) {
                                 nll_acc += st.mean_nll * (st.supervised_tokens as f64);
@@ -3740,65 +3823,70 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
             cache_path.display(),
         )?;
     }
-    let examples = tok_ds.all_examples();
-
     let mut job_cfg = SftJobConfig::from_auto_plan(&refined, args.out.clone());
     job_cfg.seed = args.seed;
     let cancel = AtomicBool::new(false);
 
-    let report = run_sft_job(model, &examples, None, &job_cfg, &cancel, |ev| {
-        let mut out = io::stdout().lock();
-        match ev {
-            TrainJobEvent::Started {
-                model_type,
-                train_examples,
-                val_examples,
-                total_steps,
-                epochs,
-                rank,
-            } => {
-                let _ = writeln!(
-                    out,
-                    "Started SFT ({model_type}, r={rank}): {train_examples} train / \
-                     {val_examples} val examples, {epochs} epochs ({total_steps} steps)"
-                );
+    let report = run_sft_job_dataset(
+        model,
+        &tok_ds,
+        None::<&[CausalExample]>,
+        &job_cfg,
+        &cancel,
+        |ev| {
+            let mut out = io::stdout().lock();
+            match ev {
+                TrainJobEvent::Started {
+                    model_type,
+                    train_examples,
+                    val_examples,
+                    total_steps,
+                    epochs,
+                    rank,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "Started SFT ({model_type}, r={rank}): {train_examples} train / \
+                         {val_examples} val examples, {epochs} epochs ({total_steps} steps)"
+                    );
+                }
+                TrainJobEvent::Step {
+                    epoch,
+                    epochs,
+                    step,
+                    total_steps,
+                    lr,
+                    train_nll,
+                    grad_norm,
+                    tok_per_sec,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "  [epoch {epoch}/{epochs} step {step}/{total_steps}] lr={lr:.2e} \
+                         nll={train_nll:.4} gnorm={grad_norm:.3} {tok_per_sec:.0} tok/s"
+                    );
+                }
+                TrainJobEvent::Eval {
+                    epoch,
+                    epochs,
+                    val_nll,
+                    best_val_nll,
+                    improved,
+                    early_stopped,
+                } => {
+                    let tag = if improved { "best" } else { "plateau" };
+                    let _ = writeln!(
+                        out,
+                        "  [val epoch {epoch}/{epochs}] val_nll={val_nll:.4} \
+                         (best={best_val_nll:.4}, {tag}{})",
+                        if early_stopped { ", early stop" } else { "" }
+                    );
+                }
+                TrainJobEvent::Comparison { .. } | TrainJobEvent::Completed { .. } => {}
             }
-            TrainJobEvent::Step {
-                epoch,
-                epochs,
-                step,
-                total_steps,
-                lr,
-                train_nll,
-                grad_norm,
-                tok_per_sec,
-                ..
-            } => {
-                let _ = writeln!(
-                    out,
-                    "  [epoch {epoch}/{epochs} step {step}/{total_steps}] lr={lr:.2e} \
-                     nll={train_nll:.4} gnorm={grad_norm:.3} {tok_per_sec:.0} tok/s"
-                );
-            }
-            TrainJobEvent::Eval {
-                epoch,
-                epochs,
-                val_nll,
-                best_val_nll,
-                improved,
-                early_stopped,
-            } => {
-                let tag = if improved { "best" } else { "plateau" };
-                let _ = writeln!(
-                    out,
-                    "  [val epoch {epoch}/{epochs}] val_nll={val_nll:.4} (best={best_val_nll:.4}, \
-                     {tag}{})",
-                    if early_stopped { ", early stop" } else { "" }
-                );
-            }
-            TrainJobEvent::Comparison { .. } | TrainJobEvent::Completed { .. } => {}
-        }
-    })?;
+        },
+    )?;
 
     run_guard.succeed(&serde_json::json!({
         "train_examples": report.train_examples,
@@ -3927,9 +4015,136 @@ fn truncate_preview(s: &str, max_chars: usize) -> String {
 /// Entrypoint for `tensa data`.
 pub fn run_data(args: DataArgs) -> Result<()> {
     match args.mode {
+        DataMode::Inspect(a) => run_data_inspect(a),
         DataMode::Synth(a) => run_data_synth(a),
         DataMode::Pack(a) => run_data_pack(a),
     }
+}
+
+fn run_data_inspect(args: DataInspectArgs) -> Result<()> {
+    let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
+    let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let report = inspect_sft_dataset_from_model_dir(&data_path, &model_dir, args.max_seq_len)?;
+    let mut out = io::stdout().lock();
+    if args.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        write!(out, "{}", report.format_report())?;
+    }
+    if let Some(ref fix_out) = args.fix_out {
+        let summary = dedup_jsonl_file(&data_path, fix_out)?;
+        writeln!(
+            out,
+            "\nCleaned JSONL -> {} (kept {}/{}, removed {} duplicate + {} malformed)",
+            fix_out.display(),
+            summary.kept_rows,
+            summary.input_rows,
+            summary.removed_duplicates,
+            summary.removed_malformed,
+        )?;
+    }
+    Ok(())
+}
+
+/// Entrypoint for `tensa eval` (quantitative Base vs multi-adapter evaluation).
+#[allow(clippy::disallowed_methods)]
+pub fn run_eval(args: EvalArgs) -> Result<()> {
+    let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
+    let model_dir = resolve_causal_lm_dir(&args.model)?;
+    let quant_mode = parse_lm_quant(&args.quant, args.group_size)?;
+
+    let mut candidates = Vec::new();
+    for (idx, raw) in args.adapters.iter().enumerate() {
+        let (name, path_str) = match raw.split_once('=') {
+            Some((n, p)) if !n.trim().is_empty() && !p.trim().is_empty() => {
+                (n.trim().to_owned(), p.trim())
+            }
+            _ => {
+                let p = Path::new(raw.trim());
+                let fallback = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| !n.is_empty())
+                    .map_or_else(|| format!("adapter_{}", idx + 1), str::to_owned);
+                (fallback, raw.trim())
+            }
+        };
+        let dir = PathBuf::from(path_str);
+        if !dir.is_dir() {
+            bail!(
+                "--adapter `{raw}` directory does not exist: {}",
+                dir.display()
+            );
+        }
+        candidates.push(EvalCandidateSpec {
+            name,
+            adapter_dir: Some(dir),
+        });
+    }
+
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for eval")?,
+    );
+    let model = Arc::new(CausalLmModel::load_with_quant(
+        backend, &model_dir, quant_mode,
+    )?);
+    let eos = model.config().eos_token_ids.first().copied();
+    let mut examples = load_sft_jsonl_with_template(
+        &data_path,
+        model.tokenizer(),
+        model.chat_template(),
+        eos,
+        args.max_seq_len,
+    )?;
+    if let Some(cap) = args.max_examples
+        && cap > 0
+        && cap < examples.len()
+    {
+        examples.truncate(cap);
+    }
+
+    let report = run_eval_suite(
+        model,
+        &examples,
+        &candidates,
+        args.metric.as_deref(),
+        args.generate,
+        args.max_new_tokens,
+        args.reward_timeout_ms,
+        args.seed,
+    )?;
+
+    if let Some(ref out_path) = args.out {
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(out_path, serde_json::to_vec_pretty(&report)?)?;
+    }
+
+    let mut out = io::stdout().lock();
+    if args.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+    } else {
+        write!(out, "{}", report.format_table())?;
+        for (cand, regs) in &report.regressions {
+            if !regs.is_empty() {
+                writeln!(out, "\nRegressions in `{cand}` vs base ({}):", regs.len())?;
+                for r in regs.iter().take(5) {
+                    writeln!(
+                        out,
+                        "  #{} prompt={} | base={:.2} -> cand={:.2}",
+                        r.index,
+                        truncate_preview(&r.prompt, 70),
+                        r.base_score,
+                        r.candidate_score
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn run_data_pack(args: DataPackArgs) -> Result<()> {
