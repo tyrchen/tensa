@@ -320,6 +320,9 @@ pub struct TrainRlArgs {
     /// epochs when `--eval-data` is provided (`0` disables early stopping).
     #[arg(long, default_value_t = 2)]
     pub early_stop_patience: usize,
+    /// Optional intra-epoch validation interval in optimizer steps (`0` = end-of-epoch only).
+    #[arg(long, default_value_t = 0)]
+    pub eval_every_steps: usize,
     /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
     /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
     #[arg(long)]
@@ -430,6 +433,9 @@ pub struct TrainSftArgs {
     /// epochs when `--eval-data` is provided (`0` disables early stopping).
     #[arg(long, default_value_t = 2)]
     pub early_stop_patience: usize,
+    /// Optional intra-epoch validation interval in optimizer steps (`0` = end-of-epoch only).
+    #[arg(long, default_value_t = 0)]
+    pub eval_every_steps: usize,
     /// Optional external reward verifier command executed via strict argv per rollout (reads JSON
     /// `{"prompt","completion","answer"}` on stdin and prints a float or `{"reward": f64}`).
     #[arg(long)]
@@ -854,6 +860,14 @@ pub struct TrainAutoArgs {
     /// Optional NEFTune uniform embedding noise magnitude (`0.0` disables; e.g. `5.0`).
     #[arg(long, default_value_t = 0.0)]
     pub neftune: f32,
+    /// Optional intra-epoch validation interval in optimizer steps (`0` = auto: 200 on large
+    /// datasets with >= 400 steps/epoch, end-of-epoch otherwise).
+    #[arg(long)]
+    pub eval_every_steps: Option<usize>,
+    /// Optional intra-epoch atomic checkpoint interval in optimizer steps (`0` = end-of-epoch
+    /// only; requires `--checkpoint-dir` or `--resume`).
+    #[arg(long, default_value_t = 0)]
+    pub save_every_steps: usize,
     /// Optional Hugging Face repository (`owner/name`) to upload the trained adapter to right
     /// after training succeeds (uses `HF_TOKEN`).
     #[arg(long)]
@@ -2489,6 +2503,8 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
     let mut best_val_nll: Option<f64> = None;
     let mut best_snap = None;
     let mut stale_eval_epochs = 0_usize;
+    let mut early_stopped = false;
+    let mut last_eval_step = 0_u64;
     let mut epochs_completed = 0_usize;
 
     for epoch in start_epoch..args.epochs {
@@ -2602,10 +2618,58 @@ fn run_train_sft(args: TrainSftArgs) -> Result<()> {
             {
                 let _ = trainer.save_state(ckpt_dir, epoch, cursor, rng.state())?;
             }
+            if args.eval_every_steps > 0
+                && cur_step.is_multiple_of(args.eval_every_steps as u64)
+                && let Some(ref evals) = eval_ex
+            {
+                let mut nll_sum = 0.0_f64;
+                let mut tok_sum = 0_usize;
+                for ex in evals {
+                    let f = trainer.forward_logprobs(ex, true)?;
+                    nll_sum += f.mean_nll * (f.supervised_tokens as f64);
+                    tok_sum += f.supervised_tokens;
+                }
+                let val_nll = nll_sum / (tok_sum.max(1) as f64);
+                last_eval_step = cur_step;
+                let improved = best_val_nll.is_none_or(|b| val_nll < b - 1e-4);
+                if improved {
+                    best_val_nll = Some(val_nll);
+                    best_snap = Some(trainer.snapshot()?);
+                    stale_eval_epochs = 0;
+                } else {
+                    stale_eval_epochs += 1;
+                }
+                if let Some(ref mw) = metrics_writer {
+                    let mut rec = MetricRecord::new(cur_step, epoch + 1, "eval");
+                    rec.nll = Some(val_nll);
+                    let _ = mw.append(&rec);
+                }
+                writeln!(
+                    out,
+                    "  [eval epoch {}/{} step {cur_step}] val_nll={val_nll:.4} ppl={:.2} \
+                     best={:.4} ({})",
+                    epoch + 1,
+                    args.epochs,
+                    val_nll.exp(),
+                    best_val_nll.unwrap_or(val_nll),
+                    if improved { "best" } else { "plateau" },
+                )?;
+                out.flush()?;
+                if args.early_stop_patience > 0 && stale_eval_epochs >= args.early_stop_patience {
+                    early_stopped = true;
+                    break;
+                }
+            }
+        }
+        if early_stopped {
+            epochs_completed = epoch + 1;
+            break;
         }
         epochs_completed = epoch + 1;
 
-        if let Some(ref evals) = eval_ex {
+        if let Some(ref evals) = eval_ex
+            && trainer.step() != last_eval_step
+        {
             let mut nll_sum = 0.0_f64;
             let mut tok_sum = 0_usize;
             for ex in evals {
@@ -4424,6 +4488,10 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     job_cfg.resume = args.resume;
     job_cfg.targets = args.targets;
     job_cfg.neftune_alpha = args.neftune;
+    if let Some(ev_steps) = args.eval_every_steps {
+        job_cfg.eval_every_steps = ev_steps;
+    }
+    job_cfg.save_every_steps = args.save_every_steps;
     if eval_examples.is_some() {
         job_cfg.val_ratio = 0.0;
     }
@@ -4560,8 +4628,8 @@ fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
     }
     writeln!(
         out,
-        "\nTry it immediately:\n  tensa chat --lm-model {chosen_model} --adapter {}\n  tensa \
-         serve --lm-model {chosen_model} --lm-adapter tuned={}",
+        "\nTry it immediately:\n  tensa chat --adapter {}\n  tensa serve --lm-model \
+         {chosen_model} --lm-adapter tuned={}",
         args.out.display(),
         args.out.display(),
     )?;
@@ -5296,6 +5364,8 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
             max_seq_len: Some(cfg.max_seq_len),
             targets: cfg.targets,
             neftune: cfg.neftune_alpha,
+            eval_every_steps: (cfg.eval_every_steps > 0).then_some(cfg.eval_every_steps),
+            save_every_steps: cfg.save_every_steps,
             push_to_hub: cfg.push_to_hub,
             private: cfg.private,
             dry_run: args.dry_run,
@@ -5308,7 +5378,7 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 eval_data: cfg.eval_data.map(PathBuf::from),
                 out: cfg.out,
                 checkpoint_dir: cfg.checkpoint_dir,
-                save_every: 0,
+                save_every: cfg.save_every_steps as u64,
                 resume: cfg.resume,
                 init_adapter: cfg.init_adapter,
                 quant: cfg.quant,
@@ -5330,6 +5400,7 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
                 weight_decay: cfg.weight_decay,
                 max_examples: cfg.max_examples,
                 early_stop_patience: cfg.early_stop_patience,
+                eval_every_steps: cfg.eval_every_steps,
                 reward_cmd: None,
                 reward_timeout_ms: 5000,
                 seed: cfg.seed,
@@ -5636,6 +5707,8 @@ fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
             resume: None,
             targets: cfg.targets.clone(),
             neftune_alpha: cfg.neftune_alpha,
+            eval_every_steps: cfg.eval_every_steps,
+            save_every_steps: 0,
         };
         let on_event = |ev: TrainJobEvent| {
             if let TrainJobEvent::Eval {

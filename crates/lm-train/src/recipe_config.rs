@@ -230,6 +230,11 @@ pub struct TrainRecipeConfig {
     pub weight_decay: f32,
     /// Consecutive non-improving validation epochs before early stopping (`0` disables).
     pub early_stop_patience: usize,
+    /// Optional intra-epoch validation interval in optimizer steps (`0` = end-of-epoch only).
+    pub eval_every_steps: usize,
+    /// Optional intra-epoch atomic checkpoint interval in optimizer steps (`0` = end-of-epoch
+    /// only).
+    pub save_every_steps: usize,
     /// Optional cap on number of training examples.
     pub max_examples: Option<usize>,
     /// DPO inverse temperature `beta`.
@@ -291,6 +296,8 @@ impl Default for TrainRecipeConfig {
             lr: 3.0e-4,
             weight_decay: 0.01,
             early_stop_patience: 2,
+            eval_every_steps: 0,
+            save_every_steps: 0,
             max_examples: None,
             beta: 0.1,
             algo: "rloo".to_owned(),

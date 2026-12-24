@@ -70,8 +70,12 @@ pub struct AutoSftPlan {
     pub max_seq_len: usize,
     /// Held-out validation split ratio (`0.0..0.5`).
     pub val_ratio: f32,
-    /// Stop early after this many consecutive epochs without `val_nll` improvement (`0` disables).
+    /// Stop early after this many consecutive non-improving validation evaluations (`0` disables).
     pub early_stop_patience: usize,
+    /// Optional intra-epoch validation interval in optimizer steps (`0` = end-of-epoch only; auto
+    /// defaults to `200` on large datasets with `>= 400` steps/epoch).
+    #[serde(default)]
+    pub eval_every_steps: usize,
     /// Human-readable explanation of why these settings were chosen.
     pub rationale: String,
 }
@@ -117,12 +121,19 @@ pub fn derive_auto_sft_config(
     let micro_batch = batch_size.min(4);
     let val_ratio = if num_examples >= 5 { 0.1 } else { 0.0 };
     let early_stop_patience = 2;
+    let steps_per_epoch = num_examples.div_ceil(batch_size.max(1));
+    let eval_every_steps = if steps_per_epoch >= 400 { 200 } else { 0 };
 
     let rationale = format!(
         "auto-tuned for {num_examples} examples on {:.1} GiB single-GPU budget: quant={quant:?}, \
-         r={rank}, epochs={epochs}, lr={lr:.1e}, pack_tokens={pack_tokens}, val_split={:.0}%",
+         r={rank}, epochs={epochs}, lr={lr:.1e}, pack_tokens={pack_tokens}, val_split={:.0}%{}",
         budget as f64 / GIB as f64,
         val_ratio * 100.0,
+        if eval_every_steps > 0 {
+            format!(", eval_every={eval_every_steps} steps")
+        } else {
+            String::new()
+        }
     );
 
     AutoSftPlan {
@@ -140,6 +151,7 @@ pub fn derive_auto_sft_config(
         max_seq_len: 512,
         val_ratio,
         early_stop_patience,
+        eval_every_steps,
         rationale,
     }
 }
@@ -201,6 +213,13 @@ pub struct SftJobConfig {
     /// Optional NEFTune uniform embedding noise magnitude (`0.0` disables; e.g. `5.0`).
     #[serde(default)]
     pub neftune_alpha: f32,
+    /// Optional intra-epoch validation interval in optimizer steps (`0` = end-of-epoch only).
+    #[serde(default)]
+    pub eval_every_steps: usize,
+    /// Optional intra-epoch atomic checkpoint interval in optimizer steps (`0` = end-of-epoch
+    /// only).
+    #[serde(default)]
+    pub save_every_steps: usize,
 }
 
 impl SftJobConfig {
@@ -229,6 +248,8 @@ impl SftJobConfig {
             resume: None,
             targets: "all".to_owned(),
             neftune_alpha: 0.0,
+            eval_every_steps: plan.eval_every_steps,
+            save_every_steps: 0,
         }
     }
 }
@@ -642,6 +663,8 @@ where
     let mut active_mb = cfg.micro_batch.max(1);
     let metrics_writer = MetricsWriter::create(&cfg.out_dir).ok();
     let ckpt_save_dir = cfg.checkpoint_dir.as_ref().or(cfg.resume.as_ref());
+    let mut last_eval_step: u64 = 0;
+    let mut last_save_step: u64 = 0;
 
     for epoch in start_epoch..cfg.epochs {
         if cancel_flag.load(Ordering::Acquire) {
@@ -651,7 +674,7 @@ where
         let mut rng = SplitMix64::new(cfg.seed.wrapping_add(epoch as u64 + 1));
         rng.shuffle(&mut train_indices);
 
-        for chunk in train_indices.chunks(batch_size) {
+        for (chunk_idx, chunk) in train_indices.chunks(batch_size).enumerate() {
             if cancel_flag.load(Ordering::Acquire) {
                 cancelled = true;
                 break;
@@ -743,6 +766,55 @@ where
                 grad_norm: f64::from(opt.grad_norm),
                 tok_per_sec,
             });
+
+            if cfg.eval_every_steps > 0
+                && val_len > 0
+                && opt.step > 0
+                && opt.step.is_multiple_of(cfg.eval_every_steps as u64)
+            {
+                let val_nll = if let Some(ev) = explicit_eval.filter(|e| !e.is_empty()) {
+                    eval_mean_nll_indices(&mut trainer, ev, &explicit_val_indices, true)?
+                } else {
+                    eval_mean_nll_indices(&mut trainer, dataset, &internal_val_indices, true)?
+                };
+                last_eval_step = opt.step;
+                let improved = best_val_nll.is_none_or(|b| val_nll < b - 1e-4);
+                if improved {
+                    best_val_nll = Some(val_nll);
+                    best_snap = Some(trainer.snapshot()?);
+                    stale_epochs = 0;
+                } else {
+                    stale_epochs += 1;
+                }
+                if cfg.early_stop_patience > 0 && stale_epochs >= cfg.early_stop_patience {
+                    early_stopped = true;
+                }
+                if let Some(ref mw) = metrics_writer {
+                    let mut rec = MetricRecord::new(opt.step, epoch + 1, "eval");
+                    rec.nll = Some(val_nll);
+                    let _ = mw.append(&rec);
+                }
+                on_event(TrainJobEvent::Eval {
+                    epoch: epoch + 1,
+                    epochs: cfg.epochs,
+                    val_nll,
+                    best_val_nll: best_val_nll.unwrap_or(val_nll),
+                    improved,
+                    early_stopped,
+                });
+                if early_stopped {
+                    break;
+                }
+            }
+
+            if cfg.save_every_steps > 0
+                && opt.step > 0
+                && opt.step.is_multiple_of(cfg.save_every_steps as u64)
+                && let Some(cdir) = ckpt_save_dir
+            {
+                let _ = trainer.save_state(cdir, epoch, chunk_idx + 1, rng.state());
+                last_save_step = opt.step;
+            }
         }
 
         if cancelled {
@@ -750,12 +822,22 @@ where
         }
         epochs_completed = epoch + 1;
 
-        if val_len > 0 {
+        if early_stopped {
+            if let Some(cdir) = ckpt_save_dir
+                && trainer.step() != last_save_step
+            {
+                let _ = trainer.save_state(cdir, epoch + 1, 0, rng.state());
+            }
+            break;
+        }
+
+        if val_len > 0 && trainer.step() != last_eval_step {
             let val_nll = if let Some(ev) = explicit_eval.filter(|e| !e.is_empty()) {
                 eval_mean_nll_indices(&mut trainer, ev, &explicit_val_indices, true)?
             } else {
                 eval_mean_nll_indices(&mut trainer, dataset, &internal_val_indices, true)?
             };
+            last_eval_step = trainer.step();
             let improved = best_val_nll.is_none_or(|b| val_nll < b - 1e-4);
             if improved {
                 best_val_nll = Some(val_nll);
@@ -785,8 +867,11 @@ where
             }
         }
 
-        if let Some(cdir) = ckpt_save_dir {
+        if let Some(cdir) = ckpt_save_dir
+            && trainer.step() != last_save_step
+        {
             let _ = trainer.save_state(cdir, epoch + 1, 0, rng.state());
+            last_save_step = trainer.step();
         }
     }
 
@@ -934,6 +1019,10 @@ mod tests {
 
         let bf16_tiny = derive_auto_sft_config(100, 24 * GIB, 1024);
         assert_eq!(bf16_tiny.quant, BaseQuantMode::Bf16);
+        assert_eq!(bf16_tiny.eval_every_steps, 0);
+
+        let large = derive_auto_sft_config(10_000, 24 * GIB, 2048);
+        assert_eq!(large.eval_every_steps, 200);
     }
 
     #[test]

@@ -56,12 +56,15 @@ tensa decide -s "Refund requested for damaged item" --noul "Needs escalation?" -
 tensa data inspect --data train.parquet --eval-data val.parquet --model qwen3-1.7b --fix-out clean.jsonl
 
 # Two-flag smart training (auto-detects SFT/DPO/GRPO/ASR, pulls HF Parquet, auto-sizes max_seq_len, early-stops)
-tensa train auto --data hf:tatsu-lab/alpaca --out ./alpaca-lora --push-to-hub your-org/alpaca-lora
+tensa train auto --data hf:tatsu-lab/alpaca --out ./alpaca-lora --system "You are a concise, accurate assistant." --push-to-hub your-org/alpaca-lora
 
-# Reproducible YAML recipes, single-GPU grid sweep (zero base-model reload), and offline evaluation
+# Chat immediately with your trained adapter (auto-loads base model & system prompt, zero server needed)
+tensa chat --adapter ./alpaca-lora "Explain Rust ownership in two sentences."
+
+# Reproducible YAML recipes, single-GPU grid sweep (zero base-model reload), and CI-gated offline evaluation
 tensa train init --out train.yaml
 tensa train sweep --config train.yaml
-tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./alpaca-lora --judge gpt-4o-mini --export-failures ./failures.jsonl
+tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./alpaca-lora --metric json-keys:category,priority --min-pass-rate 0.9 --max-regressions 0 --judge gpt-4o-mini --export-failures ./failures.jsonl
 ```
 
 Or launch `tensa serve --open` and open **Fine-Tune Studio** for the guided 4-step workflow (paste CSV / AI generate / HuggingFace Parquet → live error curves → one-click mount & multi-turn chat → offline merge or Hub publish).

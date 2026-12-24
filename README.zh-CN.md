@@ -56,12 +56,15 @@ tensa decide -s "Refund requested for damaged item" --noul "Needs escalation?" -
 tensa data inspect --data train.parquet --eval-data val.parquet --model qwen3-1.7b --fix-out clean.jsonl
 
 # 两参数智能训练（自动识别 SFT/DPO/GRPO/ASR、拉取 HF Parquet、按 p95 自适应长度与早停）
-tensa train auto --data hf:tatsu-lab/alpaca --out ./alpaca-lora --push-to-hub your-org/alpaca-lora
+tensa train auto --data hf:tatsu-lab/alpaca --out ./alpaca-lora --system "You are a concise, accurate assistant." --push-to-hub your-org/alpaca-lora
 
-# Git 可复现 YAML 配方、单卡零重载超参搜索与离线对比评测（含 LLM-as-a-Judge 与难例导出）
+# 训完一行直接开聊（自动从 manifest 读取基座模型与系统提示词，无需起服务）
+tensa chat --adapter ./alpaca-lora "Explain Rust ownership in two sentences."
+
+# Git 可复现 YAML 配方、单卡零重载超参搜索与支持 CI 门禁的离线对比评测（含 LLM-as-a-Judge 与难例导出）
 tensa train init --out train.yaml
 tensa train sweep --config train.yaml
-tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./alpaca-lora --judge gpt-4o-mini --export-failures ./failures.jsonl
+tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./alpaca-lora --metric json-keys:category,priority --min-pass-rate 0.9 --max-regressions 0 --judge gpt-4o-mini --export-failures ./failures.jsonl
 ```
 
 也可以直接运行 `tensa serve --open` 打开 **Fine-Tune Studio**，按 4 步向导完成数据上传/AI 造数/一键清洗 → 训练与实时曲线监控 → 零重启热挂载多轮试聊 → 离线合并或一键推送 HuggingFace Hub。

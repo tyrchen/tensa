@@ -490,6 +490,7 @@ export interface StartTrainJobPayload {
   model: string;
   outDir: string;
   dataPath?: string;
+  evalDataPath?: string;
   inlineData?: string;
   inlineFormat?: "jsonl" | "csv" | "tsv" | "md" | "txt";
   quant?: "q4" | "q8" | "bf16";

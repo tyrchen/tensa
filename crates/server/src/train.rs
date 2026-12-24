@@ -54,8 +54,8 @@ use tensa_lm_train::{
     clean_sft_dataset_to_jsonl, compute_tokenizer_fingerprint, count_jsonl_examples,
     default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind, dpo_step_batch,
     estimate_auto_max_seq_len, eval_dpo_dataset, load_dpo_dataset, load_grpo_dataset,
-    load_or_build_tokenized_dataset, merge_peft_to_safetensors, preview_dataset_samples,
-    read_peft_adapter_metadata, run_sft_job_dataset, write_model_card,
+    load_or_build_tokenized_dataset, load_sft_jsonl_with_template, merge_peft_to_safetensors,
+    preview_dataset_samples, read_peft_adapter_metadata, run_sft_job_dataset, write_model_card,
 };
 use tensa_ops::CCE_IGNORE_INDEX;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
@@ -258,6 +258,9 @@ pub struct StartTrainJobRequest {
     pub out_dir: String,
     /// Local path to a dataset file (`.jsonl`, `.csv`, `.tsv`, `.md`, `.txt`) or docs directory.
     pub data_path: Option<String>,
+    /// Optional explicit held-out evaluation dataset path or `hf:owner/repo[:split]` (replaces
+    /// automatic 90/10 validation split when provided).
+    pub eval_data_path: Option<String>,
     /// Inline dataset content uploaded directly from Studio (up to 8 MiB).
     pub inline_data: Option<String>,
     /// Format hint for `inline_data` (`"jsonl"`, `"csv"`, `"tsv"`, `"md"`, defaults to `"jsonl"`).
@@ -2098,6 +2101,44 @@ async fn start_train_job(
         None
     };
 
+    let resolved_eval_path = if let Some(ref ep) = req.eval_data_path
+        && !ep.trim().is_empty()
+    {
+        let trimmed = ep.trim();
+        if let Some(spec) = HfDatasetSpec::parse(trimmed)
+            .map_err(|e| TrainApiError::bad_request(e.to_string()))
+            .transpose()
+        {
+            match spec {
+                Ok(parsed) => {
+                    let opts = HfDatasetPullOptions::from_env();
+                    match resolve_or_download_hf_dataset(&parsed, &opts).await {
+                        Ok((local_dir, _)) => Some(local_dir),
+                        Err(e) => {
+                            return TrainApiError::bad_request(format!(
+                                "failed to pull HuggingFace eval dataset `{trimmed}`: {e}"
+                            ))
+                            .into_response();
+                        }
+                    }
+                }
+                Err(e) => return e.into_response(),
+            }
+        } else {
+            match resolve_output_dir(
+                trimmed,
+                "evalDataPath",
+                state.train.config.allowed_output_root.as_deref(),
+                true,
+            ) {
+                Ok(p) => Some(p),
+                Err(e) => return e.into_response(),
+            }
+        }
+    } else {
+        None
+    };
+
     let inline_ext = match req
         .inline_format
         .as_deref()
@@ -2345,6 +2386,7 @@ async fn start_train_job(
                     DetectedDatasetKind::Dpo => run_studio_dpo_job(
                         model,
                         &data_file,
+                        resolved_eval_path.as_deref(),
                         &out_dir,
                         &req_model_label,
                         &quant_label_for_db,
@@ -2359,6 +2401,7 @@ async fn start_train_job(
                     DetectedDatasetKind::Grpo => run_studio_grpo_job(
                         model,
                         &data_file,
+                        resolved_eval_path.as_deref(),
                         &out_dir,
                         &req_model_label,
                         &quant_label_for_db,
@@ -2383,14 +2426,31 @@ async fn start_train_job(
                             plan.max_seq_len,
                         )
                         .map_err(|e| format!("dataset load failed: {e}"))?;
+                        let explicit_eval = match resolved_eval_path {
+                            Some(ref ep) => Some(
+                                load_sft_jsonl_with_template(
+                                    ep,
+                                    model.tokenizer(),
+                                    model.chat_template(),
+                                    eos,
+                                    plan.max_seq_len,
+                                )
+                                .map_err(|e| format!("eval dataset load failed: {e}"))?,
+                            ),
+                            None => None,
+                        };
+                        let mut eff_cfg = job_cfg.clone();
+                        if explicit_eval.is_some() {
+                            eff_cfg.val_ratio = 0.0;
+                        }
 
                         let state_cb = Arc::clone(&state_arc);
                         let tx_cb = events_tx.clone();
                         run_sft_job_dataset(
                             model,
                             &tok_ds,
-                            None::<&[CausalExample]>,
-                            &job_cfg,
+                            explicit_eval.as_deref(),
+                            &eff_cfg,
                             cancel_flag.as_ref(),
                             move |ev| {
                                 if let Ok(mut guard) = state_cb.write() {
@@ -2902,6 +2962,7 @@ fn record_train_run_finish(run_id: &str, status: &str, metrics: &serde_json::Val
 fn run_studio_dpo_job(
     model: Arc<CausalLmModel<tensa::DefaultBackend>>,
     data_file: &FsPath,
+    eval_file: Option<&FsPath>,
     out_dir: &FsPath,
     model_label: &str,
     quant_label: &str,
@@ -2921,7 +2982,16 @@ fn run_studio_dpo_job(
         max_seq_len,
     )
     .map_err(|e| format!("DPO dataset load failed: {e}"))?;
-    let val_pairs = if pairs.len() >= 10 {
+    let val_pairs = if let Some(ev_path) = eval_file {
+        load_dpo_dataset(
+            ev_path,
+            model.tokenizer(),
+            model.chat_template(),
+            eos,
+            max_seq_len,
+        )
+        .map_err(|e| format!("DPO eval dataset load failed: {e}"))?
+    } else if pairs.len() >= 10 {
         let val_n = (pairs.len() / 10).max(1);
         pairs.split_off(pairs.len() - val_n)
     } else {
@@ -3245,6 +3315,7 @@ fn run_studio_dpo_job(
 fn run_studio_grpo_job(
     model: Arc<CausalLmModel<tensa::DefaultBackend>>,
     data_file: &FsPath,
+    eval_file: Option<&FsPath>,
     out_dir: &FsPath,
     model_label: &str,
     quant_label: &str,
@@ -3263,7 +3334,15 @@ fn run_studio_grpo_job(
         max_seq_len.min(256),
     )
     .map_err(|e| format!("GRPO dataset load failed: {e}"))?;
-    let val_prompts = if prompts.len() >= 10 {
+    let val_prompts = if let Some(ev_path) = eval_file {
+        load_grpo_dataset(
+            ev_path,
+            model.tokenizer(),
+            model.chat_template(),
+            max_seq_len.min(256),
+        )
+        .map_err(|e| format!("GRPO eval dataset load failed: {e}"))?
+    } else if prompts.len() >= 10 {
         let val_n = (prompts.len() / 10).max(1);
         prompts.split_off(prompts.len() - val_n)
     } else {

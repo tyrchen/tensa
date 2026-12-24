@@ -580,6 +580,7 @@ export function QuickTrainWizard({
         ...(neftuneAlpha > 0 ? { neftuneAlpha } : {}),
         ...(initAdapterPath.trim() ? { initAdapter: initAdapterPath.trim() } : {}),
         ...(systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
+        ...(evalLeakagePath.trim() ? { evalDataPath: evalLeakagePath.trim() } : {}),
       };
       const created = await startTrainJob(payload);
       setActiveJobId(created.jobId);
@@ -1120,7 +1121,7 @@ export function QuickTrainWizard({
                   <input
                     value={evalLeakagePath}
                     onChange={(e) => setEvalLeakagePath(e.target.value)}
-                    placeholder="Optional: eval set path or hf:... to check train/eval leakage"
+                    placeholder="Optional: held-out eval set path or hf:... (used for leakage check & validation curve)"
                     className="min-w-[200px] flex-1 rounded-lg border border-black/10 bg-white px-2 py-1 font-mono text-[11px] dark:border-white/12 dark:bg-[#1A1917]"
                   />
                   <button
@@ -1872,6 +1873,7 @@ export function QuickTrainWizard({
                     `mode: ${detectedMode}`,
                     `model: ${model.trim()}`,
                     `data: ${dataArg}`,
+                    ...(evalLeakagePath.trim() ? [`eval_data: ${evalLeakagePath.trim()}`] : []),
                     `out: ${activeJob.outDir}`,
                     `quant: ${activeJob.quant}`,
                     `rank: ${activeJob.rank}`,
@@ -1914,6 +1916,7 @@ export function QuickTrainWizard({
                     "tensa train auto",
                     `--model ${model.trim()}`,
                     `--data ${dataArg}`,
+                    ...(evalLeakagePath.trim() ? [`--eval-data ${evalLeakagePath.trim()}`] : []),
                     `--out ${activeJob.outDir}`,
                     `--rank ${activeJob.rank}`,
                     `--epochs ${activeJob.epochs}`,

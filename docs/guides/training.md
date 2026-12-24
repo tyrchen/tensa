@@ -65,12 +65,12 @@ tensa data inspect \
   --data tickets.jsonl --eval-data tickets_eval.jsonl \
   --model qwen3-1.7b --max-seq-len 512 --fix-out tickets_clean.jsonl --drop-truncated
 
-# Quantitative offline evaluation comparing Base vs multiple PEFT adapters (+ optional LLM-as-a-Judge & failure export)
+# Quantitative offline evaluation comparing Base vs multiple PEFT adapters (+ CI/CD quality gates, LLM-as-a-Judge & failure export)
 tensa eval \
   --model qwen3-1.7b --data test.parquet \
   --adapter v1=./peft_v1 --adapter v2=./peft_v2 \
-  --metric json-keys:category,priority --judge gpt-4o-mini \
-  --export-failures ./failures.jsonl --out ./eval_results.json
+  --metric json-keys:category,priority --min-pass-rate 0.9 --max-regressions 0 \
+  --judge gpt-4o-mini --export-failures ./failures.jsonl --out ./eval_results.json
 
 # Version-controlled YAML training recipes & single-GPU hyperparameter sweep (zero base-model reload)
 tensa train init --out train.yaml
@@ -94,10 +94,11 @@ tensa train sft \
 ### 2. Local Causal LM SFT, Atomic Resume, DPO & Generative GRPO
 
 ```bash
-# Supervised Fine-Tuning (Q4 QLoRA + 8-bit AdamW + LoRA+ + Token-Budget Packing + Native Chat Template)
+# Supervised Fine-Tuning (Q4 QLoRA + 8-bit AdamW + LoRA+ + Token-Budget Packing + Intra-Epoch Eval/Save + System Prompt)
 tensa train sft \
   --model deepseek-r1-1.5b --data sft.jsonl --out ./peft_sft \
-  --checkpoint-dir ./ckpt_sft --save-every 20 \
+  --system "You are a strict JSON classifier." \
+  --checkpoint-dir ./ckpt_sft --save-every 20 --eval-every-steps 100 \
   --quant q4 --rank 16 --lora-plus 4.0 --optim-8bit \
   --epochs 3 --batch 4 --micro-batch 4 --pack-tokens 2048 --lr 3e-4
 
@@ -147,8 +148,11 @@ tensa train cartridge \
 # Offline zero-VRAM merge of a trained PEFT LoRA adapter into a standalone HF checkpoint
 tensa train merge --model deepseek-r1-1.5b --adapter ./peft_sft --out ./merged_model
 
-# Run local GPU chat directly with a hot-attached PEFT LoRA adapter and/or Context Cartridge
-tensa chat --lm-model deepseek-r1-1.5b --adapter ./peft_sft --cartridge ./cartridge_out "Summarize our release policy."
+# Run local GPU chat directly with a trained PEFT adapter (auto-loads base model & system prompt from manifest.json)
+tensa chat --adapter ./peft_sft "Summarize our release policy."
+
+# Or combine a PEFT LoRA adapter + Context Cartridge on an explicit base model
+tensa chat --model deepseek-r1-1.5b --adapter ./peft_sft --cartridge ./cartridge_out "Summarize our release policy."
 
 # Serve Causal LM + hot-swappable PEFT adapters, Context Cartridges, Model Router, and ASR LoRA
 tensa serve \
