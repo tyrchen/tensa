@@ -19,6 +19,7 @@ pub mod data;
 mod decoder;
 pub mod error;
 pub mod infer;
+pub mod job;
 pub mod lora;
 pub mod merge;
 pub mod model;
@@ -38,6 +39,10 @@ pub use data::{
 };
 pub use error::{LmTrainError, Result};
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
+pub use job::{
+    AutoSftPlan, BeforeAfterSample, SftJobConfig, SftJobReport, TrainJobEvent,
+    derive_auto_sft_config, run_sft_job, split_train_val,
+};
 pub use lora::{
     CausalForwardOutput, CausalLoraConfig, CausalLoraTrainer, CausalStepStats, LoraAdapterSnapshot,
     LoraTarget, OptimStepStats, SplitMix64,

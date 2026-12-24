@@ -1039,3 +1039,75 @@ fn test_should_match_fp64_reference_for_geglu_fwd_and_bwd_gpu_kernels() {
     assert!(max_err_dg < 2.5e-2, "geglu bwd dg max_err={max_err_dg}");
     assert!(max_err_du < 2.5e-2, "geglu bwd du max_err={max_err_du}");
 }
+
+#[test]
+fn test_should_run_unified_sft_job_with_auto_val_split_best_snapshot_and_before_after_report() {
+    use std::sync::atomic::AtomicBool;
+
+    use tensa_lm_train::{SftJobConfig, TrainJobEvent, derive_auto_sft_config, run_sft_job};
+
+    let backend = open_backend();
+    let model = build_tiny_qwen3(&backend, 0x70B1);
+    let dir = tempfile::tempdir().unwrap();
+    let out_dir = dir.path().join("auto_peft");
+
+    // 10 synthetic examples -> auto 90/10 split yields 9 train + 1 val
+    let examples: Vec<CausalExample> = (0..10)
+        .map(|i| {
+            let base = 4 + (i % 5) as u32;
+            CausalExample {
+                input_ids: vec![1, base, base + 1, 20, 21, 2],
+                targets: vec![
+                    CCE_IGNORE_INDEX,
+                    CCE_IGNORE_INDEX,
+                    20,
+                    21,
+                    2,
+                    CCE_IGNORE_INDEX,
+                ],
+            }
+        })
+        .collect();
+
+    let plan = derive_auto_sft_config(examples.len(), 16 * 1024 * 1024 * 1024, 64);
+    let mut job_cfg = SftJobConfig::from_auto_plan(&plan, out_dir.clone());
+    job_cfg.epochs = 4;
+    job_cfg.lr = 2e-2;
+    job_cfg.compare_samples = 1;
+    job_cfg.compare_max_new_tokens = 4;
+
+    let cancel = AtomicBool::new(false);
+    let mut events = Vec::new();
+    let report = run_sft_job(
+        Arc::clone(&model),
+        &examples,
+        None,
+        &job_cfg,
+        &cancel,
+        |ev| events.push(ev),
+    )
+    .expect("run_sft_job");
+
+    assert_eq!(report.train_examples, 9);
+    assert_eq!(report.val_examples, 1);
+    assert!(report.final_train_nll < report.initial_train_nll);
+    assert!(report.best_val_nll.is_some());
+    assert_eq!(report.comparisons.len(), 1);
+    assert!(out_dir.join("adapter_model.safetensors").is_file());
+    assert!(out_dir.join("eval_report.json").is_file());
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, TrainJobEvent::Started { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, TrainJobEvent::Eval { .. }))
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, TrainJobEvent::Completed { .. }))
+    );
+}

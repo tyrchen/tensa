@@ -1,0 +1,784 @@
+//! Unified library-level end-to-end SFT training job runner (`job.rs`) shared by both the CLI
+//! (`tensa train auto` / `tensa train sft`) and `tensa serve` / Tensa Studio (`POST
+//! /v1/train/jobs`).
+//!
+//! Eliminates boilerplate and turns raw examples into a verified, evaluated PEFT adapter:
+//! 1. **Auto-Config** (`derive_auto_sft_config`): picks single-GPU-optimal defaults (quantization,
+//!    LoRA rank, LoRA+ multiplier, 8-bit AdamW, learning rate, epochs, token packing budget, and
+//!    validation split) from dataset size and available GPU memory.
+//! 2. **Automatic Held-Out Validation, Best Snapshot & Early Stopping**: splits 90/10 when no
+//!    explicit eval split is given, tracks `val_nll` after every epoch, snapshots the best LoRA
+//!    weights in host RAM (`0` extra GPU VRAM), and stops early if validation stops improving.
+//! 3. **Before vs After Evaluation Report**: greedily samples up to `N` held-out validation prompts
+//!    with `apply_lora = false` (base) before training and `apply_lora = true` (best adapted
+//!    weights) after training, writing `eval_report.json` alongside the exported PEFT adapter so
+//!    users immediately see whether their model actually improved.
+#![forbid(unsafe_code)]
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+use serde::{Deserialize, Serialize};
+use tensa_ops::{CCE_IGNORE_INDEX, TrainBackend};
+
+use crate::{
+    checkpoint::run_with_oom_backoff,
+    data::{CausalExample, pack_examples_by_token_budget},
+    error::{LmTrainError, Result},
+    lora::{CausalLoraConfig, CausalLoraTrainer, LoraTarget, SplitMix64},
+    model::{BaseQuantMode, CausalLmModel},
+    sampler::{CausalSampler, SamplingParams},
+};
+
+const GIB: usize = 1024 * 1024 * 1024;
+
+/// Single-GPU auto-derived training hyperparameters produced by [`derive_auto_sft_config`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoSftPlan {
+    /// Recommended base model preset when the user did not specify `--model`.
+    pub recommended_model: String,
+    /// Recommended quantization mode (`bf16` / `q8` / `q4`).
+    pub quant: BaseQuantMode,
+    /// LoRA rank `r`.
+    pub rank: usize,
+    /// LoRA scaling `alpha`.
+    pub alpha: f32,
+    /// LoRA+ B-matrix LR multiplier.
+    pub lora_plus: f32,
+    /// Use 8-bit block-quantized AdamW.
+    pub optim_8bit: bool,
+    /// Peak learning rate.
+    pub lr: f32,
+    /// Number of training epochs.
+    pub epochs: usize,
+    /// Effective mini-batch size.
+    pub batch_size: usize,
+    /// Maximum sequences per packed micro-batch.
+    pub micro_batch: usize,
+    /// Token-budget packing cap (`0` disables token packing).
+    pub pack_tokens: usize,
+    /// Maximum sequence length in tokens.
+    pub max_seq_len: usize,
+    /// Held-out validation split ratio (`0.0..0.5`).
+    pub val_ratio: f32,
+    /// Stop early after this many consecutive epochs without `val_nll` improvement (`0` disables).
+    pub early_stop_patience: usize,
+    /// Human-readable explanation of why these settings were chosen.
+    pub rationale: String,
+}
+
+/// Derives sensible single-GPU SFT defaults from dataset size, available VRAM budget (in bytes,
+/// `0` when unknown), and model hidden size (`0` when model is not yet loaded).
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn derive_auto_sft_config(
+    num_examples: usize,
+    vram_budget_bytes: usize,
+    hidden_size: usize,
+) -> AutoSftPlan {
+    let budget = if vram_budget_bytes == 0 {
+        16 * GIB
+    } else {
+        vram_budget_bytes
+    };
+    let recommended_model = if budget >= 12 * GIB {
+        "qwen3-1.7b".to_owned()
+    } else {
+        "qwen3-0.6b".to_owned()
+    };
+
+    // Tiny models (< 1B, hidden_size <= 1024) on >= 16 GiB fit easily in full BF16; larger models
+    // default to zero-materialization Q4 QLoRA + 8-bit AdamW.
+    let quant = if hidden_size > 0 && hidden_size <= 1024 && budget >= 16 * GIB {
+        BaseQuantMode::Bf16
+    } else {
+        BaseQuantMode::Q4 { group_size: 64 }
+    };
+
+    let (rank, epochs, lr) = if num_examples <= 60 {
+        (8, 5, 3.0e-4_f32)
+    } else if num_examples <= 500 {
+        (16, 3, 3.0e-4_f32)
+    } else {
+        (32, 2, 2.0e-4_f32)
+    };
+    let alpha = (rank * 2) as f32;
+    let pack_tokens = if budget >= 20 * GIB { 2048 } else { 1024 };
+    let batch_size = if num_examples < 16 { 2 } else { 4 };
+    let micro_batch = batch_size.min(4);
+    let val_ratio = if num_examples >= 5 { 0.1 } else { 0.0 };
+    let early_stop_patience = 2;
+
+    let rationale = format!(
+        "auto-tuned for {num_examples} examples on {:.1} GiB single-GPU budget: quant={quant:?}, \
+         r={rank}, epochs={epochs}, lr={lr:.1e}, pack_tokens={pack_tokens}, val_split={:.0}%",
+        budget as f64 / GIB as f64,
+        val_ratio * 100.0,
+    );
+
+    AutoSftPlan {
+        recommended_model,
+        quant,
+        rank,
+        alpha,
+        lora_plus: 4.0,
+        optim_8bit: true,
+        lr,
+        epochs,
+        batch_size,
+        micro_batch,
+        pack_tokens,
+        max_seq_len: 512,
+        val_ratio,
+        early_stop_patience,
+        rationale,
+    }
+}
+
+/// Complete configuration for [`run_sft_job`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftJobConfig {
+    /// Output directory for exported PEFT adapter + `eval_report.json`.
+    pub out_dir: PathBuf,
+    /// LoRA rank `r`.
+    pub rank: usize,
+    /// LoRA scaling `alpha`.
+    pub alpha: f32,
+    /// LoRA+ B-matrix multiplier (`1.0` = standard LoRA, `4.0` = LoRA+).
+    pub lora_plus: f32,
+    /// Use 8-bit block-quantized AdamW.
+    pub optim_8bit: bool,
+    /// Peak AdamW learning rate.
+    pub lr: f32,
+    /// Decoupled AdamW weight decay.
+    pub weight_decay: f32,
+    /// Number of training epochs.
+    pub epochs: usize,
+    /// Effective mini-batch size.
+    pub batch_size: usize,
+    /// Maximum sequences per packed GPU micro-batch.
+    pub micro_batch: usize,
+    /// Optional token-budget packing cap (`0` disables token-budget packing).
+    pub pack_tokens: usize,
+    /// Held-out validation fraction when `eval_examples` is empty (`0.0` disables auto-split).
+    pub val_ratio: f32,
+    /// Consecutive non-improving validation epochs before early stopping (`0` disables).
+    pub early_stop_patience: usize,
+    /// Number of held-out prompts to compare Before vs After (`0` disables generation compare).
+    pub compare_samples: usize,
+    /// Maximum new tokens generated per Before/After comparison sample.
+    pub compare_max_new_tokens: usize,
+    /// Deterministic PRNG seed.
+    pub seed: u64,
+}
+
+impl SftJobConfig {
+    /// Builds an [`SftJobConfig`] directly from an [`AutoSftPlan`] and output directory.
+    #[must_use]
+    pub fn from_auto_plan(plan: &AutoSftPlan, out_dir: PathBuf) -> Self {
+        Self {
+            out_dir,
+            rank: plan.rank,
+            alpha: plan.alpha,
+            lora_plus: plan.lora_plus,
+            optim_8bit: plan.optim_8bit,
+            lr: plan.lr,
+            weight_decay: 1e-2,
+            epochs: plan.epochs,
+            batch_size: plan.batch_size,
+            micro_batch: plan.micro_batch,
+            pack_tokens: plan.pack_tokens,
+            val_ratio: plan.val_ratio,
+            early_stop_patience: plan.early_stop_patience,
+            compare_samples: 3,
+            compare_max_new_tokens: 48,
+            seed: 42,
+        }
+    }
+}
+
+/// One side-by-side Before (base model) vs After (best adapted model) held-out sample.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BeforeAfterSample {
+    /// Decoded prompt prefix shown to the model.
+    pub prompt: String,
+    /// Ground-truth target response from the held-out validation example.
+    pub expected: String,
+    /// Greedy completion from the frozen base model (`apply_lora = false`).
+    pub base_output: String,
+    /// Greedy completion from the best adapted model (`apply_lora = true`).
+    pub tuned_output: String,
+}
+
+/// Structured live event emitted during [`run_sft_job`] (consumed by CLI stdout or Server SSE).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TrainJobEvent {
+    /// Job initialized and split into train/val subsets.
+    Started {
+        /// Model architecture string.
+        model_type: String,
+        /// Number of training examples.
+        train_examples: usize,
+        /// Number of held-out validation examples.
+        val_examples: usize,
+        /// Planned optimizer steps across all epochs.
+        total_steps: usize,
+        /// Planned epochs.
+        epochs: usize,
+        /// LoRA rank `r`.
+        rank: usize,
+    },
+    /// One optimizer step completed.
+    Step {
+        /// 1-based epoch index.
+        epoch: usize,
+        /// Total planned epochs.
+        epochs: usize,
+        /// Global optimizer step.
+        step: u64,
+        /// Planned total steps.
+        total_steps: usize,
+        /// Fractional progress (`0.0..=1.0`).
+        progress: f64,
+        /// Active learning rate.
+        lr: f32,
+        /// Mean NLL across the mini-batch.
+        train_nll: f64,
+        /// Global gradient L2 norm.
+        grad_norm: f64,
+        /// Instantaneous token throughput (`tok/s`).
+        tok_per_sec: f64,
+    },
+    /// End-of-epoch held-out validation checkpoint evaluation.
+    Eval {
+        /// 1-based epoch index.
+        epoch: usize,
+        /// Total planned epochs.
+        epochs: usize,
+        /// Mean held-out validation NLL.
+        val_nll: f64,
+        /// Best held-out validation NLL seen so far.
+        best_val_nll: f64,
+        /// Whether this epoch improved the best snapshot.
+        improved: bool,
+        /// Whether early stopping triggered after this epoch.
+        early_stopped: bool,
+    },
+    /// Side-by-side Before vs After comparison samples ready.
+    Comparison {
+        /// Evaluated held-out samples.
+        samples: Vec<BeforeAfterSample>,
+    },
+    /// Training completed and PEFT adapter + `eval_report.json` exported.
+    Completed {
+        /// Output directory path.
+        out_dir: String,
+        /// Final training NLL.
+        final_train_nll: f64,
+        /// Best held-out validation NLL (`None` when validation disabled).
+        best_val_nll: Option<f64>,
+        /// Total wall-clock elapsed seconds.
+        elapsed_secs: f64,
+        /// Before vs After held-out comparison samples.
+        comparisons: Vec<BeforeAfterSample>,
+    },
+}
+
+/// Final summary report returned by [`run_sft_job`] and written to `<out_dir>/eval_report.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SftJobReport {
+    /// Model architecture string.
+    pub model_type: String,
+    /// Output adapter directory.
+    pub out_dir: String,
+    /// Number of training examples used.
+    pub train_examples: usize,
+    /// Number of held-out validation examples used.
+    pub val_examples: usize,
+    /// Completed optimizer steps.
+    pub steps_completed: u64,
+    /// Completed epochs.
+    pub epochs_completed: usize,
+    /// Whether early stopping terminated training early.
+    pub early_stopped: bool,
+    /// Whether the job was cancelled via `cancel_flag`.
+    pub cancelled: bool,
+    /// Initial training NLL (step 1).
+    pub initial_train_nll: f64,
+    /// Final training NLL.
+    pub final_train_nll: f64,
+    /// Initial held-out validation NLL before training (`None` if no val set).
+    pub initial_val_nll: Option<f64>,
+    /// Best held-out validation NLL achieved (`None` if no val set).
+    pub best_val_nll: Option<f64>,
+    /// Total wall-clock seconds.
+    pub elapsed_secs: f64,
+    /// Before vs After held-out comparisons.
+    pub comparisons: Vec<BeforeAfterSample>,
+}
+
+/// Deterministically splits `examples` into `(train, val)` according to `val_ratio` (`0.0..0.5`).
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub fn split_train_val(
+    examples: &[CausalExample],
+    val_ratio: f32,
+    seed: u64,
+) -> (Vec<CausalExample>, Vec<CausalExample>) {
+    if examples.len() < 4 || val_ratio <= 0.0 {
+        return (examples.to_vec(), Vec::new());
+    }
+    let ratio = val_ratio.clamp(0.0, 0.4);
+    let val_count = ((examples.len() as f32) * ratio).round().max(1.0) as usize;
+    let val_count = val_count.min(examples.len() / 2);
+
+    let mut indices: Vec<usize> = (0..examples.len()).collect();
+    let mut rng = SplitMix64::new(seed ^ 0x517C_C1B7);
+    rng.shuffle(&mut indices);
+
+    let val: Vec<CausalExample> = indices[..val_count]
+        .iter()
+        .map(|&i| examples[i].clone())
+        .collect();
+    let train: Vec<CausalExample> = indices[val_count..]
+        .iter()
+        .map(|&i| examples[i].clone())
+        .collect();
+    (train, val)
+}
+
+fn cosine_schedule_lr(step: usize, total_steps: usize, warmup_steps: usize, peak_lr: f32) -> f32 {
+    if total_steps <= 1 {
+        return peak_lr;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    if step < warmup_steps {
+        return peak_lr * ((step + 1) as f32 / warmup_steps.max(1) as f32);
+    }
+    let decay_steps = total_steps.saturating_sub(warmup_steps).max(1);
+    #[allow(clippy::cast_precision_loss)]
+    let progress = ((step - warmup_steps) as f64 / decay_steps as f64).clamp(0.0, 1.0);
+    #[allow(clippy::cast_possible_truncation)]
+    let factor = (0.1 + 0.9 * 0.5 * (1.0 + (std::f64::consts::PI * progress).cos())) as f32;
+    peak_lr * factor
+}
+
+/// Extracts `(prompt_ids, expected_completion_ids)` from a masked [`CausalExample`].
+fn split_example_prompt_expected(ex: &CausalExample) -> Option<(Vec<u32>, Vec<u32>)> {
+    let first_sup = ex.targets.iter().position(|&t| t != CCE_IGNORE_INDEX)?;
+    let prompt_end = (first_sup + 1).min(ex.input_ids.len());
+    if prompt_end == 0 {
+        return None;
+    }
+    let prompt_ids = ex.input_ids[..prompt_end].to_vec();
+    let expected_ids: Vec<u32> = ex.targets[first_sup..]
+        .iter()
+        .copied()
+        .filter(|&t| t != CCE_IGNORE_INDEX)
+        .collect();
+    Some((prompt_ids, expected_ids))
+}
+
+fn eval_mean_nll<B: TrainBackend>(
+    trainer: &mut CausalLoraTrainer<B>,
+    val: &[CausalExample],
+    apply_lora: bool,
+) -> Result<f64> {
+    if val.is_empty() {
+        return Ok(0.0);
+    }
+    let mut nll_sum = 0.0_f64;
+    let mut tok_sum = 0_usize;
+    for ex in val {
+        let out = trainer.forward_logprobs(ex, apply_lora)?;
+        if out.supervised_tokens > 0 {
+            #[allow(clippy::cast_precision_loss)]
+            {
+                nll_sum += out.mean_nll * (out.supervised_tokens as f64);
+            }
+            tok_sum += out.supervised_tokens;
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    Ok(if tok_sum > 0 {
+        nll_sum / (tok_sum as f64)
+    } else {
+        0.0
+    })
+}
+
+/// Runs a complete, cancellation-aware single-GPU SFT job with automatic held-out validation,
+/// best-checkpoint snapshotting, early stopping, and Before vs After comparison reporting.
+///
+/// # Errors
+///
+/// Returns [`LmTrainError`] on empty training data, GPU errors, or export I/O errors.
+#[allow(clippy::too_many_lines, clippy::disallowed_methods)]
+pub fn run_sft_job<B, F>(
+    model: Arc<CausalLmModel<B>>,
+    examples: &[CausalExample],
+    explicit_eval: Option<&[CausalExample]>,
+    cfg: &SftJobConfig,
+    cancel_flag: &AtomicBool,
+    mut on_event: F,
+) -> Result<SftJobReport>
+where
+    B: TrainBackend,
+    F: FnMut(TrainJobEvent),
+{
+    if examples.is_empty() {
+        return Err(LmTrainError::InvalidInput(
+            "SFT job requires at least 1 training example".to_owned(),
+        ));
+    }
+    if cfg.epochs == 0 {
+        return Err(LmTrainError::InvalidInput(
+            "SFT job epochs must be >= 1".to_owned(),
+        ));
+    }
+
+    let t0 = Instant::now();
+    let (train_set, val_set) = match explicit_eval {
+        Some(ev) if !ev.is_empty() => (examples.to_vec(), ev.to_vec()),
+        _ => split_train_val(examples, cfg.val_ratio, cfg.seed),
+    };
+
+    let lora_cfg = CausalLoraConfig {
+        rank: cfg.rank,
+        alpha: cfg.alpha,
+        lora_plus_b_lr_ratio: cfg.lora_plus,
+        optimizer_8bit: cfg.optim_8bit,
+        weight_decay: cfg.weight_decay,
+        grad_clip_norm: 1.0,
+        targets: LoraTarget::all().to_vec(),
+        layer_range: None,
+        seed: cfg.seed,
+        ..Default::default()
+    };
+    let mut trainer = CausalLoraTrainer::new(Arc::clone(&model), lora_cfg)?;
+
+    let batch_size = cfg.batch_size.max(1);
+    let total_steps = train_set.len().div_ceil(batch_size) * cfg.epochs;
+    let warmup_steps = (total_steps / 10).max(1);
+
+    on_event(TrainJobEvent::Started {
+        model_type: model.config().model_type.clone(),
+        train_examples: train_set.len(),
+        val_examples: val_set.len(),
+        total_steps,
+        epochs: cfg.epochs,
+        rank: cfg.rank,
+    });
+
+    // Capture held-out prompts & BASE model outputs before updating any LoRA weights
+    let compare_source = if !val_set.is_empty() {
+        &val_set
+    } else {
+        &train_set
+    };
+    let mut compare_prompts: Vec<(Vec<u32>, String, String, String)> = Vec::new();
+    let mut sampler = if cfg.compare_samples > 0 && !compare_source.is_empty() {
+        let max_len = compare_source
+            .iter()
+            .take(cfg.compare_samples)
+            .map(CausalExample::seq_len)
+            .max()
+            .unwrap_or(64)
+            + cfg.compare_max_new_tokens.max(16);
+        Some(CausalSampler::allocate(
+            model.dev.as_ref(),
+            model.config(),
+            max_len,
+        )?)
+    } else {
+        None
+    };
+
+    let eval_sampling = SamplingParams {
+        max_new_tokens: cfg.compare_max_new_tokens.max(8),
+        temperature: 0.0,
+        top_k: 0,
+        top_p: 1.0,
+        stop_token_ids: model.config().eos_token_ids.clone(),
+    };
+    if let Some(ref mut smp) = sampler {
+        let mut eval_rng = SplitMix64::new(cfg.seed ^ 0xBEEF);
+        for ex in compare_source.iter().take(cfg.compare_samples) {
+            if let Some((p_ids, exp_ids)) = split_example_prompt_expected(ex) {
+                let base_roll = smp.generate_rollout(
+                    &mut trainer,
+                    &p_ids,
+                    &eval_sampling,
+                    false,
+                    &mut eval_rng,
+                )?;
+                let prompt_txt = model.tokenizer().decode(&p_ids, true).unwrap_or_default();
+                let exp_txt = model.tokenizer().decode(&exp_ids, true).unwrap_or_default();
+                let base_txt = model
+                    .tokenizer()
+                    .decode(&base_roll.completion_ids, true)
+                    .unwrap_or_default();
+                compare_prompts.push((p_ids, prompt_txt, exp_txt, base_txt));
+            }
+        }
+    }
+
+    let mut best_snap = None;
+    let initial_val_nll = if !val_set.is_empty() {
+        let nll = eval_mean_nll(&mut trainer, &val_set, false)?;
+        best_snap = Some(trainer.snapshot()?);
+        Some(nll)
+    } else {
+        None
+    };
+    let mut best_val_nll = initial_val_nll;
+    let mut stale_epochs = 0_usize;
+    let mut early_stopped = false;
+    let mut cancelled = false;
+    let mut initial_train_nll = None;
+    let mut final_train_nll = 0.0_f64;
+    let mut epochs_completed = 0_usize;
+
+    let mut order: Vec<usize> = (0..train_set.len()).collect();
+    let mut active_mb = cfg.micro_batch.max(1);
+
+    for epoch in 0..cfg.epochs {
+        if cancel_flag.load(Ordering::Acquire) {
+            cancelled = true;
+            break;
+        }
+        let mut rng = SplitMix64::new(cfg.seed.wrapping_add(epoch as u64 + 1));
+        rng.shuffle(&mut order);
+
+        for chunk in order.chunks(batch_size) {
+            if cancel_flag.load(Ordering::Acquire) {
+                cancelled = true;
+                break;
+            }
+            let step_t0 = Instant::now();
+            trainer.zero_grad()?;
+            let total_sup: usize = chunk
+                .iter()
+                .filter_map(|&i| train_set.get(i))
+                .map(CausalExample::supervised_tokens)
+                .sum();
+            let total_toks: usize = chunk
+                .iter()
+                .filter_map(|&i| train_set.get(i))
+                .map(CausalExample::seq_len)
+                .sum();
+            #[allow(clippy::cast_precision_loss)]
+            let grad_scale = 1.0_f32 / (total_sup.max(1) as f32);
+
+            let ((nll_sum, sup_sum), used_mb) = run_with_oom_backoff(active_mb, |mb| {
+                let packs: Vec<Vec<usize>> = if cfg.pack_tokens > 0 {
+                    pack_examples_by_token_budget(chunk, &train_set, cfg.pack_tokens, mb)
+                } else {
+                    chunk.chunks(mb).map(<[usize]>::to_vec).collect()
+                };
+                let mut acc_nll = 0.0_f64;
+                let mut acc_sup = 0_usize;
+                for pack in &packs {
+                    let refs: Vec<&CausalExample> =
+                        pack.iter().filter_map(|&i| train_set.get(i)).collect();
+                    let stats = trainer.forward_backward_sft_batch(&refs, grad_scale)?;
+                    for st in stats {
+                        #[allow(clippy::cast_precision_loss)]
+                        {
+                            acc_nll += st.mean_nll * (st.supervised_tokens as f64);
+                        }
+                        acc_sup += st.supervised_tokens;
+                    }
+                }
+                Ok((acc_nll, acc_sup))
+            })?;
+            active_mb = used_mb;
+
+            let step_idx = usize::try_from(trainer.step()).unwrap_or(usize::MAX);
+            let lr = cosine_schedule_lr(step_idx, total_steps, warmup_steps, cfg.lr);
+            let opt = trainer.optim_step(lr)?;
+            #[allow(clippy::cast_precision_loss)]
+            let mean_nll = if sup_sum > 0 {
+                nll_sum / (sup_sum as f64)
+            } else {
+                0.0
+            };
+            if initial_train_nll.is_none() {
+                initial_train_nll = Some(mean_nll);
+            }
+            final_train_nll = mean_nll;
+
+            let step_secs = step_t0.elapsed().as_secs_f64().max(1e-6);
+            #[allow(clippy::cast_precision_loss)]
+            let tok_per_sec = (total_toks as f64) / step_secs;
+            #[allow(clippy::cast_precision_loss)]
+            let progress = ((opt.step as f64) / (total_steps.max(1) as f64)).clamp(0.0, 1.0);
+
+            on_event(TrainJobEvent::Step {
+                epoch: epoch + 1,
+                epochs: cfg.epochs,
+                step: opt.step,
+                total_steps,
+                progress,
+                lr: opt.lr,
+                train_nll: mean_nll,
+                grad_norm: f64::from(opt.grad_norm),
+                tok_per_sec,
+            });
+        }
+
+        if cancelled {
+            break;
+        }
+        epochs_completed = epoch + 1;
+
+        if !val_set.is_empty() {
+            let val_nll = eval_mean_nll(&mut trainer, &val_set, true)?;
+            let improved = best_val_nll.is_none_or(|b| val_nll < b - 1e-4);
+            if improved {
+                best_val_nll = Some(val_nll);
+                best_snap = Some(trainer.snapshot()?);
+                stale_epochs = 0;
+            } else {
+                stale_epochs += 1;
+            }
+            if cfg.early_stop_patience > 0 && stale_epochs >= cfg.early_stop_patience {
+                early_stopped = true;
+            }
+            on_event(TrainJobEvent::Eval {
+                epoch: epoch + 1,
+                epochs: cfg.epochs,
+                val_nll,
+                best_val_nll: best_val_nll.unwrap_or(val_nll),
+                improved,
+                early_stopped,
+            });
+            if early_stopped {
+                break;
+            }
+        }
+    }
+
+    // Restore best validation snapshot (if one was captured) before exporting & comparing
+    if let Some(ref snap) = best_snap {
+        trainer.restore_snapshot(snap)?;
+    }
+
+    let mut comparisons = Vec::with_capacity(compare_prompts.len());
+    if let Some(ref mut smp) = sampler {
+        let mut eval_rng = SplitMix64::new(cfg.seed ^ 0xBEEF);
+        for (p_ids, prompt, expected, base_output) in compare_prompts {
+            let tuned_roll =
+                smp.generate_rollout(&mut trainer, &p_ids, &eval_sampling, true, &mut eval_rng)?;
+            let tuned_output = model
+                .tokenizer()
+                .decode(&tuned_roll.completion_ids, true)
+                .unwrap_or_default();
+            comparisons.push(BeforeAfterSample {
+                prompt,
+                expected,
+                base_output,
+                tuned_output,
+            });
+        }
+        if !comparisons.is_empty() {
+            on_event(TrainJobEvent::Comparison {
+                samples: comparisons.clone(),
+            });
+        }
+    }
+
+    trainer.export_peft(&cfg.out_dir, "sft-job")?;
+
+    let elapsed_secs = t0.elapsed().as_secs_f64();
+    let report = SftJobReport {
+        model_type: model.config().model_type.clone(),
+        out_dir: cfg.out_dir.display().to_string(),
+        train_examples: train_set.len(),
+        val_examples: val_set.len(),
+        steps_completed: trainer.step(),
+        epochs_completed,
+        early_stopped,
+        cancelled,
+        initial_train_nll: initial_train_nll.unwrap_or(final_train_nll),
+        final_train_nll,
+        initial_val_nll,
+        best_val_nll,
+        elapsed_secs,
+        comparisons: comparisons.clone(),
+    };
+
+    // Persist human- & UI-readable eval report right alongside the PEFT adapter
+    write_eval_report(&cfg.out_dir, &report)?;
+
+    on_event(TrainJobEvent::Completed {
+        out_dir: report.out_dir.clone(),
+        final_train_nll,
+        best_val_nll,
+        elapsed_secs,
+        comparisons,
+    });
+    Ok(report)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn write_eval_report(out_dir: &Path, report: &SftJobReport) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(report)?;
+    std::fs::write(out_dir.join("eval_report.json"), bytes)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_derive_sensible_single_gpu_auto_sft_configs() {
+        let small = derive_auto_sft_config(30, 8 * GIB, 1024);
+        assert_eq!(small.recommended_model, "qwen3-0.6b");
+        assert_eq!(small.rank, 8);
+        assert_eq!(small.epochs, 5);
+        assert!(small.optim_8bit);
+        assert!(matches!(small.quant, BaseQuantMode::Q4 { .. }));
+
+        let medium = derive_auto_sft_config(200, 24 * GIB, 2048);
+        assert_eq!(medium.recommended_model, "qwen3-1.7b");
+        assert_eq!(medium.rank, 16);
+        assert_eq!(medium.epochs, 3);
+        assert_eq!(medium.pack_tokens, 2048);
+
+        let bf16_tiny = derive_auto_sft_config(100, 24 * GIB, 1024);
+        assert_eq!(bf16_tiny.quant, BaseQuantMode::Bf16);
+    }
+
+    #[test]
+    fn test_should_split_train_val_deterministically() {
+        let exs: Vec<CausalExample> = (0..20)
+            .map(|i| CausalExample {
+                input_ids: vec![1, i as u32 + 2, 3],
+                targets: vec![CCE_IGNORE_INDEX, 3, CCE_IGNORE_INDEX],
+            })
+            .collect();
+        let (tr1, va1) = split_train_val(&exs, 0.1, 42);
+        let (tr2, va2) = split_train_val(&exs, 0.1, 42);
+        assert_eq!(tr1.len(), 18);
+        assert_eq!(va1.len(), 2);
+        assert_eq!(tr1, tr2);
+        assert_eq!(va1, va2);
+    }
+}

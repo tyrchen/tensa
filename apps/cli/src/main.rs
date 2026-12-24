@@ -631,8 +631,12 @@ enum Command {
         #[arg(long)]
         raw: bool,
     },
-    /// Native zero-PyTorch GPU training (QLoRA / Residual Head / Zero-Copy GRPO & RLOO RL).
+    /// Native zero-PyTorch single-GPU training (`auto`, `sft`, `dpo`, `grpo`, `asr`, `router`,
+    /// `cartridge`, `merge`, `runs`, `decider`).
     Train(train::TrainArgs),
+    /// Dataset tools: turn a plain-language idea or docs folder into a clean training JSONL
+    /// (`tensa data synth`).
+    Data(train::DataArgs),
 }
 
 fn default_log_filter(is_serve: bool, verbose: bool) -> &'static str {
@@ -1035,6 +1039,9 @@ async fn main() -> Result<()> {
         Command::Train(args) => tokio::task::spawn_blocking(move || train::run_train(args))
             .await
             .context("training worker panicked")?,
+        Command::Data(args) => tokio::task::spawn_blocking(move || train::run_data(args))
+            .await
+            .context("data worker panicked")?,
     }
 }
 

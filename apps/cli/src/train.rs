@@ -6,7 +6,7 @@
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -25,12 +25,13 @@ use tensa_core::Backend;
 use tensa_lm_train::{
     AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CartridgeConfig,
     CartridgeTrainer, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel, CausalLoraConfig,
-    CausalLoraTrainer, ChatMessage, ExternalRewardVerifier, GenerativeGrpoConfig,
-    GenerativeGrpoTrainer, LoraTarget as LmLoraTarget, ModelRouter, ModelRouterConfig,
-    RewardVerifier, RouterSpec, SamplingParams, SplitMix64, TrainPlanMode, TrainPlanRequest,
-    count_jsonl_examples, dpo_step_batch, estimate_training_plan, extract_truncated_hidden,
+    CausalLoraTrainer, ChatMessage, DetectedDatasetKind, ExternalRewardVerifier,
+    GenerativeGrpoConfig, GenerativeGrpoTrainer, LoraTarget as LmLoraTarget, ModelRouter,
+    ModelRouterConfig, RewardVerifier, RouterSpec, SamplingParams, SftJobConfig, SplitMix64,
+    TrainJobEvent, TrainPlanMode, TrainPlanRequest, count_jsonl_examples, derive_auto_sft_config,
+    detect_dataset_kind, dpo_step_batch, estimate_training_plan, extract_truncated_hidden,
     load_dpo_jsonl, load_grpo_jsonl, load_router_jsonl, load_sft_jsonl_with_template,
-    merge_peft_to_safetensors, pack_examples_by_token_budget, run_with_oom_backoff,
+    merge_peft_to_safetensors, pack_examples_by_token_budget, run_sft_job, run_with_oom_backoff,
 };
 
 use crate::train_ops::{TrainRunGuard, TrainRunStore, probe_local_vram_budget_bytes};
@@ -47,6 +48,10 @@ pub struct TrainArgs {
 /// Supported native zero-PyTorch single-GPU training modes.
 #[derive(Debug, Subcommand)]
 pub enum TrainMode {
+    /// Zero-config smart training: auto-detects dataset kind (SFT/DPO/GRPO/ASR/Docs), chooses
+    /// single-GPU optimal defaults, auto-splits held-out validation + early stopping, and prints a
+    /// Before vs After comparison report.
+    Auto(TrainAutoArgs),
     /// Full-sequence Causal LM supervised fine-tuning (`qwen2`, `qwen3`, `llama`, `mistral`,
     /// `gemma`, `gemma2`, `gemma3`) with `1.00 MiB` Apple CCE, Q4/Q8 QLoRA, and 8-bit AdamW.
     Sft(TrainSftArgs),
@@ -715,6 +720,97 @@ pub struct TrainAsrArgs {
     pub seed: u64,
 }
 
+/// Arguments for `tensa train auto` (2-flag smart single-GPU training entrypoint).
+#[derive(Debug, Args)]
+pub struct TrainAutoArgs {
+    /// Dataset file (`.jsonl`, `.csv`, `.tsv`, `.md`, `.txt`) or directory of `.md`/`.txt` docs.
+    #[arg(long)]
+    pub data: PathBuf,
+    /// Output directory for the trained artifact + `eval_report.json`.
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Optional base model preset, local directory, or HF `owner/repo` (auto-selected from GPU
+    /// memory and auto-downloaded when omitted).
+    #[arg(long)]
+    pub model: Option<String>,
+    /// Optional GRPO reward spec when `--data` is a verifiable RL dataset (`exact`, `regex:...`,
+    /// `json`, `json-schema:...`, `exit-code:...`).
+    #[arg(long)]
+    pub reward: Option<String>,
+    /// Optional override for number of training epochs.
+    #[arg(long)]
+    pub epochs: Option<usize>,
+    /// Optional override for LoRA rank `r`.
+    #[arg(long)]
+    pub rank: Option<usize>,
+    /// Optional override for maximum sequence length.
+    #[arg(long)]
+    pub max_seq_len: Option<usize>,
+    /// Print auto-detected dataset type and hyperparameter plan without loading GPU weights.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Deterministic PRNG seed.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+}
+
+/// Top-level `tensa data` subcommand arguments.
+#[derive(Debug, Args)]
+pub struct DataArgs {
+    /// Data workflow (`synth`).
+    #[command(subcommand)]
+    pub mode: DataMode,
+}
+
+/// Supported dataset preparation workflows.
+#[derive(Debug, Subcommand)]
+pub enum DataMode {
+    /// Synthesize a clean, deduplicated training JSONL dataset from a plain-language idea (and
+    /// optional seed examples or docs folder) using either a local GPU model or an
+    /// OpenAI-compatible API.
+    Synth(DataSynthArgs),
+}
+
+/// Arguments for `tensa data synth`.
+#[derive(Debug, Args)]
+pub struct DataSynthArgs {
+    /// Plain-language description of the capability you want the fine-tuned model to learn.
+    #[arg(long)]
+    pub idea: String,
+    /// Number of training examples to generate.
+    #[arg(long, default_value_t = 40)]
+    pub count: usize,
+    /// Output `.jsonl` file path ready for `tensa train auto --data <OUT>`.
+    #[arg(long, short)]
+    pub out: PathBuf,
+    /// Local Causal LM preset / directory / HF repo used for offline synthesis (ignored when
+    /// `--api-base` is set).
+    #[arg(long, default_value = "qwen3-1.7b")]
+    pub model: String,
+    /// Frozen model quantization for local GPU synthesis (`bf16`, `q8`, `q4`).
+    #[arg(long, default_value = "q4")]
+    pub quant: String,
+    /// Optional file with 2–10 hand-written seed examples (JSONL or plain text) to guide style.
+    #[arg(long)]
+    pub seed_examples: Option<PathBuf>,
+    /// Optional directory or file of reference documents (`.md`/`.txt`) to ground examples in.
+    #[arg(long)]
+    pub docs: Option<PathBuf>,
+    /// Optional OpenAI-compatible API base URL (e.g. `https://api.openai.com/v1` or local
+    /// `http://127.0.0.1:8420/v1`) instead of loading a local model directly.
+    #[arg(long)]
+    pub api_base: Option<String>,
+    /// Model name passed to `--api-base` (defaults to `gpt-4o-mini` or server default).
+    #[arg(long, default_value = "gpt-4o-mini")]
+    pub api_model: String,
+    /// Environment variable holding the Bearer API key for `--api-base`.
+    #[arg(long, default_value = "OPENAI_API_KEY")]
+    pub api_key_env: String,
+    /// Deterministic PRNG seed for local generation.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+}
+
 /// Arguments for `tensa train runs` (SQLite run history viewer).
 #[derive(Debug, Args)]
 pub struct TrainRunsArgs {
@@ -729,6 +825,7 @@ pub struct TrainRunsArgs {
 /// Entrypoint for `tensa train`.
 pub fn run_train(args: TrainArgs) -> Result<()> {
     match args.mode {
+        TrainMode::Auto(a) => run_train_auto(a),
         TrainMode::Sft(a) => run_train_sft(a),
         TrainMode::Dpo(a) => run_train_dpo(a),
         TrainMode::Grpo(a) => run_train_grpo(a),
@@ -3285,6 +3382,556 @@ fn run_train_asr(args: TrainAsrArgs) -> Result<()> {
 #[cfg(not(feature = "asr"))]
 fn run_train_asr(_args: TrainAsrArgs) -> Result<()> {
     bail!("`tensa train asr` requires the `asr` Cargo feature")
+}
+
+#[allow(clippy::disallowed_methods, clippy::too_many_lines)]
+fn run_train_auto(args: TrainAutoArgs) -> Result<()> {
+    let kind = detect_dataset_kind(&args.data)?;
+    let vram_budget = probe_local_vram_budget_bytes();
+    let approx_rows = if args.data.is_file() {
+        count_jsonl_examples(&args.data).unwrap_or(32).max(1)
+    } else {
+        32
+    };
+    let mut plan = derive_auto_sft_config(approx_rows, vram_budget, 0);
+    if let Some(ep) = args.epochs {
+        plan.epochs = ep.max(1);
+    }
+    if let Some(r) = args.rank {
+        plan.rank = r.clamp(1, 1024);
+        #[allow(clippy::cast_precision_loss)]
+        {
+            plan.alpha = (plan.rank * 2) as f32;
+        }
+    }
+    if let Some(msl) = args.max_seq_len {
+        plan.max_seq_len = msl.max(16);
+    }
+    let chosen_model = args.model.clone().unwrap_or_else(|| match kind {
+        DetectedDatasetKind::Asr => "nano".to_owned(),
+        _ => plan.recommended_model.clone(),
+    });
+
+    {
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "tensa train auto | detected={kind:?} | model={chosen_model} | data={}",
+            args.data.display()
+        )?;
+        writeln!(out, "  plan: {}", plan.rationale)?;
+    }
+
+    if args.dry_run {
+        return Ok(());
+    }
+
+    match kind {
+        DetectedDatasetKind::Asr => {
+            return run_train_asr(TrainAsrArgs {
+                model: chosen_model,
+                data: args.data,
+                out: args.out,
+                language: "en".to_owned(),
+                mode: "verbatim".to_owned(),
+                precision: "bf16".to_owned(),
+                rank: args.rank.unwrap_or(16),
+                alpha: None,
+                kl_coef: 0.1,
+                epochs: args.epochs.unwrap_or(30),
+                lr: 3e-3,
+                weight_decay: 1e-2,
+                seed: args.seed,
+            });
+        }
+        DetectedDatasetKind::Dpo => {
+            return run_train_dpo(TrainDpoArgs {
+                model: chosen_model,
+                data: args.data,
+                out: args.out,
+                quant: "q4".to_owned(),
+                group_size: 64,
+                rank: plan.rank,
+                alpha: Some(plan.alpha),
+                lora_plus: plan.lora_plus,
+                optim_8bit: plan.optim_8bit,
+                beta: 0.1,
+                epochs: plan.epochs,
+                batch: plan.batch_size,
+                max_seq_len: plan.max_seq_len,
+                lr: plan.lr,
+                weight_decay: 1e-2,
+                max_examples: None,
+                seed: args.seed,
+                checkpoint_dir: None,
+                resume: None,
+                plan: false,
+                plan_json: false,
+            });
+        }
+        DetectedDatasetKind::Grpo => {
+            return run_train_grpo(TrainGrpoArgs {
+                model: chosen_model,
+                data: args.data,
+                out: args.out,
+                quant: "q4".to_owned(),
+                group_size: 4,
+                group_size_quant: 64,
+                rank: plan.rank,
+                alpha: Some(plan.alpha),
+                lora_plus: plan.lora_plus,
+                optim_8bit: plan.optim_8bit,
+                algo: "rloo".to_owned(),
+                max_new_tokens: 64,
+                max_prompt_len: 256,
+                temperature: 0.9,
+                top_k: 0,
+                top_p: 0.95,
+                kl_coef: 0.04,
+                ppo_epochs: 1,
+                epochs: plan.epochs,
+                batch: plan.batch_size.min(2),
+                lr: 1.5e-4,
+                weight_decay: 1e-2,
+                max_examples: None,
+                reward: Some(args.reward.unwrap_or_else(|| "exact".to_owned())),
+                reward_cmd: None,
+                reward_timeout_ms: 5000,
+                seed: args.seed,
+                checkpoint_dir: None,
+                resume: None,
+                plan: false,
+                plan_json: false,
+            });
+        }
+        DetectedDatasetKind::TextCorpus if args.data.is_dir() => {
+            return run_train_cartridge(TrainCartridgeArgs {
+                model: chosen_model,
+                data: args.data,
+                out: args.out,
+                slots: 16,
+                quant: "q4".to_owned(),
+                group_size: 64,
+                epochs: plan.epochs.max(4),
+                batch: plan.batch_size,
+                max_seq_len: plan.max_seq_len,
+                lr: 2e-2,
+                seed: args.seed,
+                plan: false,
+                plan_json: false,
+            });
+        }
+        DetectedDatasetKind::Sft | DetectedDatasetKind::TextCorpus => {}
+    }
+
+    let model_dir = resolve_causal_lm_dir(&chosen_model)?;
+    let cfg_peek = CausalLmConfig::from_file(&model_dir.join("config.json"))?;
+    let mut refined = derive_auto_sft_config(approx_rows, vram_budget, cfg_peek.hidden_size);
+    if let Some(ep) = args.epochs {
+        refined.epochs = ep.max(1);
+    }
+    if let Some(r) = args.rank {
+        refined.rank = r.clamp(1, 1024);
+        #[allow(clippy::cast_precision_loss)]
+        {
+            refined.alpha = (refined.rank * 2) as f32;
+        }
+    }
+    if let Some(msl) = args.max_seq_len {
+        refined.max_seq_len = msl.max(16);
+    }
+
+    let quant_str = match refined.quant {
+        LmQuantMode::Bf16 => "bf16",
+        LmQuantMode::Q8 { .. } => "q8",
+        LmQuantMode::Q4 { .. } => "q4",
+    };
+    let run_guard = TrainRunStore::open_default().map_or_else(
+        |_| TrainRunGuard::noop(),
+        |s| {
+            s.start_guarded(
+                "auto_sft",
+                "local",
+                &chosen_model,
+                quant_str,
+                refined.rank,
+                &args.out,
+                &serde_json::json!({ "rationale": refined.rationale }),
+            )
+        },
+    );
+
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for auto SFT")?,
+    );
+    let model = Arc::new(CausalLmModel::load_with_quant(
+        Arc::clone(&backend),
+        &model_dir,
+        refined.quant,
+    )?);
+    let eos = model.config().eos_token_ids.first().copied();
+    let examples = load_sft_jsonl_with_template(
+        &args.data,
+        model.tokenizer(),
+        model.chat_template(),
+        eos,
+        refined.max_seq_len,
+    )?;
+
+    let mut job_cfg = SftJobConfig::from_auto_plan(&refined, args.out.clone());
+    job_cfg.seed = args.seed;
+    let cancel = AtomicBool::new(false);
+
+    let report = run_sft_job(model, &examples, None, &job_cfg, &cancel, |ev| {
+        let mut out = io::stdout().lock();
+        match ev {
+            TrainJobEvent::Started {
+                model_type,
+                train_examples,
+                val_examples,
+                total_steps,
+                epochs,
+                rank,
+            } => {
+                let _ = writeln!(
+                    out,
+                    "Started SFT ({model_type}, r={rank}): {train_examples} train / \
+                     {val_examples} val examples, {epochs} epochs ({total_steps} steps)"
+                );
+            }
+            TrainJobEvent::Step {
+                epoch,
+                epochs,
+                step,
+                total_steps,
+                lr,
+                train_nll,
+                grad_norm,
+                tok_per_sec,
+                ..
+            } => {
+                let _ = writeln!(
+                    out,
+                    "  [epoch {epoch}/{epochs} step {step}/{total_steps}] lr={lr:.2e} \
+                     nll={train_nll:.4} gnorm={grad_norm:.3} {tok_per_sec:.0} tok/s"
+                );
+            }
+            TrainJobEvent::Eval {
+                epoch,
+                epochs,
+                val_nll,
+                best_val_nll,
+                improved,
+                early_stopped,
+            } => {
+                let tag = if improved { "best" } else { "plateau" };
+                let _ = writeln!(
+                    out,
+                    "  [val epoch {epoch}/{epochs}] val_nll={val_nll:.4} (best={best_val_nll:.4}, \
+                     {tag}{})",
+                    if early_stopped { ", early stop" } else { "" }
+                );
+            }
+            TrainJobEvent::Comparison { .. } | TrainJobEvent::Completed { .. } => {}
+        }
+    })?;
+
+    run_guard.succeed(&serde_json::json!({
+        "train_examples": report.train_examples,
+        "val_examples": report.val_examples,
+        "initial_train_nll": report.initial_train_nll,
+        "final_train_nll": report.final_train_nll,
+        "best_val_nll": report.best_val_nll,
+        "early_stopped": report.early_stopped,
+        "elapsed_secs": report.elapsed_secs,
+    }));
+
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "\nDone in {:.1}s | train_nll: {:.4} -> {:.4} | best_val_nll: {} | saved to {}",
+        report.elapsed_secs,
+        report.initial_train_nll,
+        report.final_train_nll,
+        report
+            .best_val_nll
+            .map_or_else(|| "n/a".to_owned(), |v| format!("{v:.4}")),
+        args.out.display(),
+    )?;
+    if !report.comparisons.is_empty() {
+        writeln!(out, "\nBefore vs After (held-out validation samples):")?;
+        for (idx, c) in report.comparisons.iter().enumerate() {
+            writeln!(out, "  --- Sample {} ---", idx + 1)?;
+            writeln!(out, "  Prompt   : {}", truncate_preview(&c.prompt, 140))?;
+            writeln!(out, "  Expected : {}", truncate_preview(&c.expected, 140))?;
+            writeln!(
+                out,
+                "  Base     : {}",
+                truncate_preview(&c.base_output, 140)
+            )?;
+            writeln!(
+                out,
+                "  Tuned    : {}",
+                truncate_preview(&c.tuned_output, 140)
+            )?;
+        }
+    }
+    writeln!(
+        out,
+        "\nTry it immediately:\n  tensa chat --lm-model {chosen_model} --adapter {}\n  tensa \
+         serve --lm-model {chosen_model} --lm-adapter tuned={}",
+        args.out.display(),
+        args.out.display(),
+    )?;
+    Ok(())
+}
+
+fn truncate_preview(s: &str, max_chars: usize) -> String {
+    let flat = s.replace(['\n', '\r'], " ");
+    let trimmed = flat.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let head: String = trimmed.chars().take(max_chars).collect();
+        format!("{head}...")
+    }
+}
+
+/// Entrypoint for `tensa data`.
+pub fn run_data(args: DataArgs) -> Result<()> {
+    match args.mode {
+        DataMode::Synth(a) => run_data_synth(a),
+    }
+}
+
+#[allow(clippy::disallowed_methods, clippy::too_many_lines)]
+fn run_data_synth(args: DataSynthArgs) -> Result<()> {
+    if args.count == 0 || args.count > 10_000 {
+        bail!("--count must be in 1..=10000");
+    }
+    let mut context_block = String::new();
+    if let Some(ref seed_path) = args.seed_examples {
+        let s = std::fs::read_to_string(seed_path)
+            .with_context(|| format!("failed to read --seed-examples `{}`", seed_path.display()))?;
+        context_block.push_str("\nSeed examples to match in format and tone:\n");
+        context_block.push_str(&s.chars().take(4000).collect::<String>());
+        context_block.push('\n');
+    }
+    if let Some(ref docs_path) = args.docs {
+        context_block.push_str("\nReference documentation:\n");
+        if docs_path.is_dir() {
+            for entry in std::fs::read_dir(docs_path)?.flatten().take(8) {
+                let p = entry.path();
+                if p.is_file()
+                    && let Ok(t) = std::fs::read_to_string(&p)
+                {
+                    context_block.push_str(&t.chars().take(1500).collect::<String>());
+                    context_block.push('\n');
+                }
+            }
+        } else if let Ok(t) = std::fs::read_to_string(docs_path) {
+            context_block.push_str(&t.chars().take(6000).collect::<String>());
+            context_block.push('\n');
+        }
+    }
+
+    let mut collected: Vec<(String, String)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let batch_n = 5_usize;
+    let max_rounds = (args.count.div_ceil(batch_n) * 3).max(4);
+
+    if let Some(ref api_base) = args.api_base {
+        let api_key = std::env::var(&args.api_key_env).unwrap_or_default();
+        let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("failed to build HTTP runtime for data synthesis")?;
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(120))
+            .build()?;
+
+        for round in 0..max_rounds {
+            if collected.len() >= args.count {
+                break;
+            }
+            let needed = (args.count - collected.len()).min(batch_n);
+            let prompt = build_synth_prompt(&args.idea, &context_block, needed, round);
+            let mut req = client.post(&url).json(&serde_json::json!({
+                "model": args.api_model,
+                "temperature": 0.85,
+                "messages": [
+                    {"role": "system", "content": "You generate high-quality, diverse supervised fine-tuning pairs as strict JSONL (one JSON object per line with keys `prompt` and `completion`)."},
+                    {"role": "user", "content": prompt}
+                ]
+            }));
+            if !api_key.is_empty() {
+                req = req.bearer_auth(&api_key);
+            }
+            let body: serde_json::Value = rt.block_on(async {
+                let resp = req.send().await?.error_for_status()?;
+                resp.json::<serde_json::Value>().await
+            })?;
+            let text = body["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or("");
+            for (p, c) in extract_synth_pairs(text) {
+                let key = p.trim().to_ascii_lowercase();
+                if !key.is_empty() && !c.trim().is_empty() && seen.insert(key) {
+                    collected.push((p, c));
+                    if collected.len() >= args.count {
+                        break;
+                    }
+                }
+            }
+        }
+    } else {
+        let model_dir = resolve_causal_lm_dir(&args.model)?;
+        let quant_mode = parse_lm_quant(&args.quant, 64)?;
+        let backend = Arc::new(
+            tensa::DefaultBackend::open()
+                .context("failed to initialize GPU backend for local data synthesis")?,
+        );
+        let model = Arc::new(CausalLmModel::load_with_quant(
+            backend, &model_dir, quant_mode,
+        )?);
+        let mut engine = CausalLmInferenceEngine::new(Arc::clone(&model), 2048)?;
+        let params = SamplingParams {
+            max_new_tokens: 512,
+            temperature: 0.85,
+            top_k: 40,
+            top_p: 0.95,
+            stop_token_ids: model.config().eos_token_ids.clone(),
+        };
+
+        for round in 0..max_rounds {
+            if collected.len() >= args.count {
+                break;
+            }
+            let needed = (args.count - collected.len()).min(batch_n);
+            let user_prompt = build_synth_prompt(&args.idea, &context_block, needed, round);
+            let msgs = vec![
+                ChatMessage {
+                    role: "system".to_owned(),
+                    content: "Output ONLY JSONL lines of \
+                              {\"prompt\":\"...\",\"completion\":\"...\"}."
+                        .to_owned(),
+                },
+                ChatMessage {
+                    role: "user".to_owned(),
+                    content: user_prompt,
+                },
+            ];
+            let mut prompt_ids = engine.encode_chat_prompt(&msgs)?;
+            if prompt_ids.len() > 1536 {
+                prompt_ids.truncate(1536);
+            }
+            let mut raw_text = String::new();
+            let _ = engine.generate_stream(
+                &prompt_ids,
+                &params,
+                None,
+                None,
+                args.seed.wrapping_add(round as u64),
+                |_, delta| {
+                    raw_text.push_str(delta);
+                    true
+                },
+            )?;
+            for (p, c) in extract_synth_pairs(&raw_text) {
+                let key = p.trim().to_ascii_lowercase();
+                if !key.is_empty() && !c.trim().is_empty() && seen.insert(key) {
+                    collected.push((p, c));
+                    if collected.len() >= args.count {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    if collected.is_empty() {
+        bail!("data synthesis produced 0 valid JSONL examples; try a larger model or --api-base");
+    }
+    if let Some(parent) = args.out.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lines = String::new();
+    for (p, c) in &collected {
+        lines.push_str(&serde_json::to_string(&serde_json::json!({
+            "prompt": p,
+            "completion": c,
+        }))?);
+        lines.push('\n');
+    }
+    std::fs::write(&args.out, lines)?;
+
+    let mut out = io::stdout().lock();
+    writeln!(
+        out,
+        "Synthesized {} unique examples -> {}\nTrain next with:\n  tensa train auto --data {} \
+         --out ./my_adapter",
+        collected.len(),
+        args.out.display(),
+        args.out.display(),
+    )?;
+    Ok(())
+}
+
+fn build_synth_prompt(idea: &str, context: &str, count: usize, round: usize) -> String {
+    format!(
+        "Task goal: {idea}\n{context}\nGenerate {count} diverse, realistic training examples \
+         (batch #{round}). Output ONLY valid JSONL lines (one JSON object per line with string \
+         fields `prompt` and `completion`), with no extra commentary."
+    )
+}
+
+fn extract_synth_pairs(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    // 1. Try line-by-line JSON objects (most reliable for JSONL)
+    for line in raw.lines() {
+        let t = line.trim().trim_start_matches('-').trim();
+        if t.starts_with('{')
+            && t.ends_with('}')
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(t)
+            && let (Some(p), Some(c)) = (
+                v.get("prompt")
+                    .or_else(|| v.get("question"))
+                    .and_then(serde_json::Value::as_str),
+                v.get("completion")
+                    .or_else(|| v.get("answer"))
+                    .or_else(|| v.get("output"))
+                    .and_then(serde_json::Value::as_str),
+            )
+        {
+            out.push((p.to_owned(), c.to_owned()));
+        }
+    }
+    if !out.is_empty() {
+        return out;
+    }
+    // 2. Fallback: JSON array `[ {"prompt": ..., "completion": ...}, ... ]`
+    if let (Some(l), Some(r)) = (raw.find('['), raw.rfind(']'))
+        && l < r
+        && let Ok(serde_json::Value::Array(arr)) = serde_json::from_str(&raw[l..=r])
+    {
+        for v in arr {
+            if let (Some(p), Some(c)) = (
+                v.get("prompt")
+                    .or_else(|| v.get("question"))
+                    .and_then(serde_json::Value::as_str),
+                v.get("completion")
+                    .or_else(|| v.get("answer"))
+                    .or_else(|| v.get("output"))
+                    .and_then(serde_json::Value::as_str),
+            ) {
+                out.push((p.to_owned(), c.to_owned()));
+            }
+        }
+    }
+    out
 }
 
 fn run_train_runs(args: TrainRunsArgs) -> Result<()> {
