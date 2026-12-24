@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing git tag to build and publish (e.g. v0.7.0)"
+        description: "Existing git tag to build and publish (e.g. v0.8.0)"
         required: true
         type: string
 
@@ -28,6 +28,7 @@ jobs:
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
+      already_published: ${{ steps.check_existing.outputs.already_published }}
     steps:
       - name: Determine release tag
         id: meta
@@ -68,23 +69,33 @@ jobs:
           fi
           echo "Verified workspace version == $ACTUAL"
 
-      - name: Ensure release tag does not already exist (immutable releases)
+      - name: Check whether release already exists (immutable releases)
+        id: check_existing
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ steps.meta.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
-            echo "GitHub Release $TAG already exists; bump version and push a new tag instead of overwriting." >&2
-            exit 1
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "GitHub Release $TAG already exists; bump version and push a new tag instead of overwriting." >&2
+              exit 1
+            fi
+            echo "::notice::GitHub Release $TAG already exists (published externally); skipping duplicate CI build to preserve immutable release."
+            echo "already_published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already_published=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Setup pnpm
+        if: steps.check_existing.outputs.already_published != 'true'
         uses: pnpm/action-setup@v6
         with:
           version: 10
 
       - name: Setup Node.js
+        if: steps.check_existing.outputs.already_published != 'true'
         uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -92,10 +103,12 @@ jobs:
           cache-dependency-path: apps/studio/pnpm-lock.yaml
 
       - name: Build embedded 10-tab Tensa Studio UI once
+        if: steps.check_existing.outputs.already_published != 'true'
         working-directory: apps/studio
         run: pnpm install --frozen-lockfile && pnpm build
 
       - name: Upload built Studio UI bundle for all platform builds
+        if: steps.check_existing.outputs.already_published != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: studio-dist
@@ -104,6 +117,7 @@ jobs:
 
   build:
     needs: verify-tag
+    if: needs.verify-tag.outputs.already_published != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -196,6 +210,7 @@ jobs:
 
   publish:
     needs: [verify-tag, build]
+    if: needs.verify-tag.outputs.already_published != 'true'
     runs-on: ubuntu-latest
     steps:
       - name: Download all platform artifacts
@@ -215,7 +230,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ needs.verify-tag.outputs.tag }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "GitHub Release $TAG already exists; refusing to overwrite." >&2
+              exit 1
+            fi
+            echo "::notice::GitHub Release $TAG was already published while CI was building; preserving immutable release."
+            exit 0
+          fi
+
           cat > release-notes.md <<EOF
           ## One-Line Install
 
