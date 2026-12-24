@@ -2180,6 +2180,41 @@ impl<B: Backend> Qwen4Model<B> {
         Ok(())
     }
 
+    /// Runs a lightweight single-dispatch GPU residency heartbeat (`clade:DES-476` P5) during idle
+    /// server pauses so unified-memory `MTLResidencySet` page tables and GPU clocks remain warm
+    /// across multi-agent tool-use gaps without allocating any KV cache.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU execution errors.
+    pub fn keepwarm_tick(&self) -> Result<()> {
+        let tc = &self.config.text_config;
+        let d = tc.hidden_size;
+        let hc = tc.hc_count;
+        let id_buf = self.ctx.buffer_from_slice(&[0_i32])?;
+        let out_buf = self
+            .ctx
+            .alloc_buffer((hc as usize) * (d as usize) * 2, Placement::Device)?;
+        let mut batch = self.ctx.begin_concurrent_batch(true)?;
+        self.pipes.embedding_tile(
+            &mut batch,
+            id_buf.view(),
+            self.embed.w_q.view(),
+            self.embed.scales.view(),
+            self.embed.biases.view(),
+            out_buf.view(),
+            EmbedParams {
+                s: 1,
+                d,
+                hc,
+                bits: self.embed.bits,
+                g: self.embed.group_size,
+            },
+        )?;
+        batch.commit_and_wait()?;
+        Ok(())
+    }
+
     /// Prefills `token_ids` into `cache` (advancing both 40-layer hybrid state and the 1-layer
     /// MTP cache when available) without generating output tokens.
     ///

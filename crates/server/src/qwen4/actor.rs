@@ -36,6 +36,39 @@ use super::metrics::ServerMetrics;
 /// Minimum shared prefix token count required to trigger an automatic prefix-cache hit.
 const MIN_AUTO_PREFIX_HIT: usize = 16;
 
+/// Default idle residency heartbeat interval (`25 s`, configurable via `TENSA_KEEPWARM_MS`; `0`
+/// disables). Prevents cold GPU page-table/clock stalls across multi-agent tool-use pauses
+/// (`clade:DES-476` P5).
+const DEFAULT_KEEPWARM_MS: u64 = 25_000;
+
+/// Minimum shared prefix length between an active prefilling leader and a queued follower to
+/// trigger `wait_for_leader` fan-out deduplication (`clade:DES-476` P5).
+const WAIT_FOR_LEADER_MIN_PREFIX: usize = 1_024;
+
+/// Minimum extra prefix tokens saved beyond an existing `PrefixCache` hit to justify deferring a
+/// follower behind an active prefilling leader.
+const WAIT_FOR_LEADER_MIN_SAVINGS: usize = 256;
+
+/// Maximum uncached prompt length eligible for short-prompt priority scheduling (`clade:DES-476`
+/// P5) so interactive short turns never stall behind multi-thousand-token batch prefills.
+const SHORT_PROMPT_PRIORITY_MAX_TOKENS: usize = 512;
+
+/// Fairness bound on consecutive short-prompt admissions before admitting a waiting long prompt.
+const MAX_CONSECUTIVE_SHORT_ADMITS: usize = 8;
+
+/// Hard fraction (`50%`) of prefix-cache token budget that may be pinned via
+/// `/v1/contexts/{id}/pin` so pinned entries can never starve normal multi-agent requests
+/// (`clade:DES-476` P5).
+const PIN_MAX_FRAC: f64 = 0.50;
+
+fn keepwarm_interval_from_env() -> Duration {
+    let ms = std::env::var("TENSA_KEEPWARM_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_KEEPWARM_MS);
+    Duration::from_millis(ms)
+}
+
 /// Decode quantum (steps or MTP verify cycles) when only a single request is active: keeps solo
 /// `batch=1` at full Lightning MTP speed while checking `rx` every ~30–60 ms so newly arriving
 /// requests join continuous batching without head-of-line stalls.
@@ -206,6 +239,70 @@ pub struct ForkResult {
     pub fork_ms: f64,
 }
 
+/// Structured error returned by explicit `/v1/contexts/*` management operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContextOpError {
+    /// Context ID was not found in the prefix cache (`404`).
+    NotFound(String),
+    /// Invalid request parameter (`400`).
+    BadRequest(String),
+    /// Pinning would exceed the hard `PIN_MAX_FRAC = 0.50` cap (`400`).
+    PinBudgetExceeded(String),
+    /// Unexpected engine/IO error (`500`).
+    Internal(String),
+}
+
+/// Public summary of one resident prefix-cache context returned by `/v1/contexts`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextSummary {
+    /// Stable resident context identifier (e.g. `ctx_1`).
+    pub id: String,
+    /// Classification (`systemHeader`, `preGen`, `conversation`).
+    pub kind: &'static str,
+    /// Number of tokens cached in this context.
+    pub tokens: usize,
+    /// Whether this context is currently pinned against LRU eviction.
+    pub pinned: bool,
+    /// Remaining pin TTL in seconds when pinned with a finite TTL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_ttl_remaining_secs: Option<u64>,
+    /// Seconds since this context was inserted.
+    pub age_secs: u64,
+    /// Seconds since this context was last matched or created.
+    pub idle_secs: u64,
+}
+
+/// Response payload for `GET /v1/contexts`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextListResponse {
+    /// Resident prefix-cache contexts.
+    pub contexts: Vec<ContextSummary>,
+    /// Total tokens currently occupied across all resident contexts.
+    pub total_tokens: usize,
+    /// Configured total prefix-cache token budget.
+    pub max_tokens: usize,
+    /// Total tokens currently pinned.
+    pub pinned_tokens: usize,
+    /// Hard maximum pinnable tokens (`PIN_MAX_FRAC = 0.50` of `max_tokens`).
+    pub max_pinned_tokens: usize,
+    /// Configured maximum pin fraction (`0.50`).
+    pub pin_max_frac: f64,
+}
+
+/// Result payload for `POST /v1/contexts/{id}/offload`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OffloadContextResult {
+    /// Always `true` on success.
+    pub offloaded: bool,
+    /// Evicted resident context identifier.
+    pub context_id: String,
+    /// Persisted NVMe snapshot metadata.
+    pub saved: SavedSnapshotInfo,
+}
+
 /// Request payload sent to the GPU actor for streaming generation.
 #[derive(Debug)]
 pub struct GenerateCommand {
@@ -219,6 +316,9 @@ pub struct GenerateCommand {
     pub base_state_id: Option<StateId>,
     /// When `true`, saves the post-generation `EngineCache` into the state pool.
     pub save_state: bool,
+    /// When `true` (`cache: "drop"`), still reads existing prefix-cache hits but skips inserting
+    /// this request's checkpoints or post-generation cache into `PrefixCache`.
+    pub cache_drop: bool,
     /// Optional explicit [`StateId`] used when `save_state` is `true` (e.g. `resp_<uuid>` for
     /// OpenAI Responses API `previous_response_id` zero-copy continuation).
     pub requested_state_id: Option<StateId>,
@@ -302,6 +402,46 @@ pub enum ActorCommand {
     DeleteState {
         /// Handle to remove.
         state_id: StateId,
+        /// Reply channel (`true` if existed).
+        reply: oneshot::Sender<bool>,
+    },
+    /// List all resident prefix-cache contexts and pin budget usage (`GET /v1/contexts`).
+    ListContexts {
+        /// Reply channel.
+        reply: oneshot::Sender<ContextListResponse>,
+    },
+    /// Pin a resident prefix-cache context with optional TTL (`POST /v1/contexts/{id}/pin`).
+    PinContext {
+        /// Context identifier.
+        context_id: String,
+        /// Optional finite TTL (`None` = pinned until explicitly unpinned/deleted).
+        ttl: Option<Duration>,
+        /// Reply channel.
+        reply: oneshot::Sender<std::result::Result<ContextSummary, ContextOpError>>,
+    },
+    /// Unpin a resident prefix-cache context (`POST /v1/contexts/{id}/unpin`).
+    UnpinContext {
+        /// Context identifier.
+        context_id: String,
+        /// Reply channel.
+        reply: oneshot::Sender<std::result::Result<ContextSummary, ContextOpError>>,
+    },
+    /// Persist a resident prefix-cache context to NVMe and evict from GPU RAM
+    /// (`POST /v1/contexts/{id}/offload`).
+    OffloadContext {
+        /// Context identifier.
+        context_id: String,
+        /// Validated persistent snapshot name.
+        name: String,
+        /// Overwrite an existing snapshot with the same name.
+        overwrite: bool,
+        /// Reply channel.
+        reply: oneshot::Sender<std::result::Result<OffloadContextResult, ContextOpError>>,
+    },
+    /// Evict a resident prefix-cache context immediately (`DELETE /v1/contexts/{id}`).
+    DeleteContext {
+        /// Context identifier.
+        context_id: String,
         /// Reply channel (`true` if existed).
         reply: oneshot::Sender<bool>,
     },
@@ -748,10 +888,45 @@ enum PrefixKind {
     Conversation,
 }
 
+impl PrefixKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::SystemHeader => "systemHeader",
+            Self::PreGen => "preGen",
+            Self::Conversation => "conversation",
+        }
+    }
+}
+
 struct PrefixEntry<V> {
+    id: String,
     token_ids: Vec<u32>,
     kind: PrefixKind,
     cache: V,
+    pinned: bool,
+    pin_expires_at: Option<Instant>,
+    created_at: Instant,
+    last_used_at: Instant,
+}
+
+impl<V> PrefixEntry<V> {
+    fn summary(&self, now: Instant) -> ContextSummary {
+        let pin_ttl_remaining_secs = if self.pinned {
+            self.pin_expires_at
+                .map(|exp| exp.saturating_duration_since(now).as_secs())
+        } else {
+            None
+        };
+        ContextSummary {
+            id: self.id.clone(),
+            kind: self.kind.as_str(),
+            tokens: self.token_ids.len(),
+            pinned: self.pinned,
+            pin_ttl_remaining_secs,
+            age_secs: now.saturating_duration_since(self.created_at).as_secs(),
+            idle_secs: now.saturating_duration_since(self.last_used_at).as_secs(),
+        }
+    }
 }
 
 struct PrefixCache<V = EngineCache> {
@@ -759,6 +934,7 @@ struct PrefixCache<V = EngineCache> {
     max_tokens: usize,
     entries: VecDeque<PrefixEntry<V>>,
     total_tokens: usize,
+    next_id: u64,
     recycle: Vec<V>,
     max_recycle: usize,
 }
@@ -775,9 +951,110 @@ impl<V> PrefixCache<V> {
             max_tokens: max_tokens.max(MIN_AUTO_PREFIX_HIT),
             entries: VecDeque::new(),
             total_tokens: 0,
+            next_id: 1,
             recycle: Vec::new(),
             max_recycle,
         }
+    }
+
+    fn alloc_id(&mut self) -> String {
+        let seq = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        format!("ctx_{seq}")
+    }
+
+    const fn max_pinned_tokens(&self) -> usize {
+        self.max_tokens / 2
+    }
+
+    fn expire_pins(&mut self, now: Instant) {
+        for entry in &mut self.entries {
+            if entry.pinned
+                && let Some(exp) = entry.pin_expires_at
+                && now >= exp
+            {
+                entry.pinned = false;
+                entry.pin_expires_at = None;
+            }
+        }
+    }
+
+    fn pinned_tokens(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.pinned)
+            .map(|e| e.token_ids.len())
+            .sum()
+    }
+
+    fn list_contexts(&mut self, now: Instant) -> ContextListResponse {
+        self.expire_pins(now);
+        let contexts = self.entries.iter().map(|e| e.summary(now)).collect();
+        ContextListResponse {
+            contexts,
+            total_tokens: self.total_tokens,
+            max_tokens: self.max_tokens,
+            pinned_tokens: self.pinned_tokens(),
+            max_pinned_tokens: self.max_pinned_tokens(),
+            pin_max_frac: PIN_MAX_FRAC,
+        }
+    }
+
+    fn pin_context(
+        &mut self,
+        id: &str,
+        ttl: Option<Duration>,
+        now: Instant,
+    ) -> std::result::Result<ContextSummary, ContextOpError> {
+        self.expire_pins(now);
+        let Some(pos) = self.entries.iter().position(|e| e.id == id) else {
+            return Err(ContextOpError::NotFound(format!(
+                "context `{id}` not found"
+            )));
+        };
+        let entry_tokens = self.entries[pos].token_ids.len();
+        let already_pinned = self.entries[pos].pinned;
+        let current_pinned = self.pinned_tokens();
+        let projected_pinned = if already_pinned {
+            current_pinned
+        } else {
+            current_pinned.saturating_add(entry_tokens)
+        };
+        let cap = self.max_pinned_tokens();
+        if projected_pinned > cap {
+            return Err(ContextOpError::PinBudgetExceeded(format!(
+                "pinning `{id}` ({entry_tokens} tokens) would use {projected_pinned}/{cap} pinned \
+                 tokens (PIN_MAX_FRAC = 0.50 of {} total prefix-cache budget)",
+                self.max_tokens
+            )));
+        }
+        let entry = &mut self.entries[pos];
+        entry.pinned = true;
+        entry.pin_expires_at = ttl.and_then(|d| now.checked_add(d));
+        Ok(entry.summary(now))
+    }
+
+    fn unpin_context(
+        &mut self,
+        id: &str,
+        now: Instant,
+    ) -> std::result::Result<ContextSummary, ContextOpError> {
+        self.expire_pins(now);
+        let Some(entry) = self.entries.iter_mut().find(|e| e.id == id) else {
+            return Err(ContextOpError::NotFound(format!(
+                "context `{id}` not found"
+            )));
+        };
+        entry.pinned = false;
+        entry.pin_expires_at = None;
+        Ok(entry.summary(now))
+    }
+
+    fn remove_context(&mut self, id: &str) -> Option<PrefixEntry<V>> {
+        let pos = self.entries.iter().position(|e| e.id == id)?;
+        let removed = self.entries.remove(pos)?;
+        self.total_tokens = self.total_tokens.saturating_sub(removed.token_ids.len());
+        Some(removed)
     }
 
     fn recycle_cache(&mut self, cache: V) {
@@ -834,23 +1111,28 @@ impl<V> PrefixCache<V> {
         let Some((best_idx, best_len)) = best else {
             return Ok(None);
         };
-        let Some(entry) = self.entries.remove(best_idx) else {
+        let Some(mut entry) = self.entries.remove(best_idx) else {
             return Ok(None);
         };
         let forked = clone_fn(&entry.cache)?;
+        entry.last_used_at = Instant::now();
         self.entries.push_back(entry);
         Ok(Some((forked, best_len)))
     }
 
-    /// Evicts one LRU entry, preferring non-`SystemHeader` entries so shared system/tool prompts
-    /// are protected against multi-agent eviction thrashing.
+    /// Evicts one unpinned LRU entry, preferring non-`SystemHeader` entries so shared system/tool
+    /// prompts and live pinned contexts survive multi-agent churn.
     fn evict_one(&mut self) -> bool {
+        self.expire_pins(Instant::now());
         let victim_idx = self
             .entries
             .iter()
-            .position(|e| e.kind != PrefixKind::SystemHeader)
-            .unwrap_or(0);
-        if let Some(old) = self.entries.remove(victim_idx) {
+            .position(|e| !e.pinned && e.kind != PrefixKind::SystemHeader)
+            .or_else(|| self.entries.iter().position(|e| !e.pinned));
+        let Some(idx) = victim_idx else {
+            return false;
+        };
+        if let Some(old) = self.entries.remove(idx) {
             self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
             self.recycle_cache(old.cache);
             true
@@ -859,26 +1141,27 @@ impl<V> PrefixCache<V> {
         }
     }
 
-    /// Proactively evicts oldest non-header entries BEFORE a large incoming prefill so GPU memory
-    /// stays within budget without unnecessarily wiping shared `SystemHeader` prefixes.
+    /// Proactively evicts oldest unpinned non-header entries BEFORE a large incoming prefill so
+    /// GPU memory stays within budget without wiping shared `SystemHeader` or pinned contexts.
     fn make_room_for(&mut self, incoming_tokens: usize) {
         if self.max_entries == 0 || incoming_tokens < 16_384 {
             return;
         }
+        self.expire_pins(Instant::now());
         while !self.entries.is_empty()
             && self.total_tokens.saturating_add(incoming_tokens) > self.max_tokens
         {
             if let Some(idx) = self
                 .entries
                 .iter()
-                .position(|e| e.kind != PrefixKind::SystemHeader)
+                .position(|e| !e.pinned && e.kind != PrefixKind::SystemHeader)
             {
                 if let Some(old) = self.entries.remove(idx) {
                     self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
                     self.recycle_cache(old.cache);
                 }
             } else {
-                // Keep shared SystemHeaders intact unless another insert explicitly needs room.
+                // Keep shared SystemHeaders and pinned contexts intact.
                 break;
             }
         }
@@ -888,9 +1171,7 @@ impl<V> PrefixCache<V> {
     /// prefixes so a single multi-turn agent never fills the cache with stale ancestors and
     /// evicts sibling concurrent agents.
     ///
-    /// When `keep_pregen_len` is `Some(p)`, a matching `PreGen` entry of exact length `p` (the
-    /// current turn's pre-generation checkpoint) is preserved alongside the new `Conversation`
-    /// entry so clients that omit `reasoning_content` on the next turn still hit `PreGen`.
+    /// Preserves live pinned entries and honors `max_entries` / `max_tokens`.
     fn insert(
         &mut self,
         token_ids: Vec<u32>,
@@ -900,31 +1181,44 @@ impl<V> PrefixCache<V> {
     ) {
         let new_len = token_ids.len();
         if self.max_entries == 0 || new_len < MIN_AUTO_PREFIX_HIT {
+            self.recycle_cache(cache);
             return;
         }
-        // 1. Deduplicate identical prefixes & prune superseded same-session non-header ancestors,
-        //    recycling evicted GPU caches into the free-list instead of freeing & reallocating!
+        let now = Instant::now();
+        self.expire_pins(now);
+
+        // Preserve existing ID & pin state if replacing an identical token prefix.
+        let mut preserved_id: Option<String> = None;
+        let mut preserved_pin: Option<(bool, Option<Instant>)> = None;
+
+        // 1. Deduplicate identical prefixes & prune superseded same-session non-header unpinned
+        //    ancestors, recycling evicted GPU caches into the free-list.
         let mut idx = 0;
         while idx < self.entries.len() {
-            let remove = {
+            let (is_exact, remove) = {
                 let e = &self.entries[idx];
                 if e.token_ids == token_ids {
-                    true
-                } else if kind != PrefixKind::SystemHeader
+                    (true, true)
+                } else if !e.pinned
+                    && kind != PrefixKind::SystemHeader
                     && e.kind != PrefixKind::SystemHeader
                     && e.token_ids.len() < new_len
                     && token_ids.starts_with(&e.token_ids)
                 {
                     let preserve_current_pregen = e.kind == PrefixKind::PreGen
                         && keep_pregen_len.is_some_and(|p| e.token_ids.len() == p);
-                    !preserve_current_pregen
+                    (false, !preserve_current_pregen)
                 } else {
-                    false
+                    (false, false)
                 }
             };
             if remove {
                 if let Some(old) = self.entries.remove(idx) {
                     self.total_tokens = self.total_tokens.saturating_sub(old.token_ids.len());
+                    if is_exact {
+                        preserved_id = Some(old.id);
+                        preserved_pin = Some((old.pinned, old.pin_expires_at));
+                    }
                     self.recycle_cache(old.cache);
                 }
             } else {
@@ -932,7 +1226,7 @@ impl<V> PrefixCache<V> {
             }
         }
 
-        // 2. Enforce entry-count and total-token ceilings, protecting shared SystemHeaders.
+        // 2. Enforce entry-count and total-token ceilings, protecting pinned & SystemHeaders.
         while self.entries.len() >= self.max_entries
             || (self.total_tokens.saturating_add(new_len) > self.max_tokens
                 && !self.entries.is_empty())
@@ -941,15 +1235,100 @@ impl<V> PrefixCache<V> {
                 break;
             }
         }
-        if new_len <= self.max_tokens {
+        if self.entries.len() < self.max_entries
+            && self.total_tokens.saturating_add(new_len) <= self.max_tokens
+        {
+            let id = preserved_id.unwrap_or_else(|| self.alloc_id());
+            let (pinned, pin_expires_at) = preserved_pin.unwrap_or((false, None));
             self.total_tokens = self.total_tokens.saturating_add(new_len);
             self.entries.push_back(PrefixEntry {
+                id,
                 token_ids,
                 kind,
                 cache,
+                pinned,
+                pin_expires_at,
+                created_at: now,
+                last_used_at: now,
             });
+        } else {
+            self.recycle_cache(cache);
         }
     }
+}
+
+/// Computes the exact shared prefix length between two token slices.
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// Returns `true` when `candidate` should wait for an active prefilling leader sharing a long
+/// uncached prefix (`>= WAIT_FOR_LEADER_MIN_PREFIX`), avoiding duplicate multi-thousand-token
+/// fan-out prefills (`clade:DES-476` P5).
+fn should_wait_for_leader(
+    candidate: &[u32],
+    active_prefill_prompts: &[&[u32]],
+    prefix_cache_hit_len: usize,
+) -> bool {
+    if candidate.len() < WAIT_FOR_LEADER_MIN_PREFIX {
+        return false;
+    }
+    let min_needed = prefix_cache_hit_len
+        .saturating_add(WAIT_FOR_LEADER_MIN_SAVINGS)
+        .max(WAIT_FOR_LEADER_MIN_PREFIX);
+    active_prefill_prompts
+        .iter()
+        .any(|leader| common_prefix_len(candidate, leader) >= min_needed)
+}
+
+/// Selects the next admissible request index from `pending_gens` combining:
+/// 1. `wait_for_leader` fan-out deduplication (skips followers whose leader is actively prefilling
+///    their shared `>= 1024`-token prefix without head-of-line blocking unrelated requests), and
+/// 2. Short-prompt priority scheduling (`<= 512` uncached tokens jump ahead of long prefills, with
+///    a fairness cap of `MAX_CONSECUTIVE_SHORT_ADMITS` so long prompts never starve).
+///
+/// Returns `Some((index, is_short))`.
+fn select_next_admissible_index<V>(
+    pending: &VecDeque<GenerateCommand>,
+    active_prefill_prompts: &[&[u32]],
+    prefix_cache: &PrefixCache<V>,
+    consecutive_short_admits: usize,
+) -> Option<(usize, bool)> {
+    let mut first_admissible: Option<(usize, bool)> = None;
+    let mut first_long: Option<usize> = None;
+    let prefer_short = consecutive_short_admits < MAX_CONSECUTIVE_SHORT_ADMITS;
+
+    for (idx, req) in pending.iter().enumerate() {
+        if req.cancel.load(Ordering::Relaxed) {
+            return Some((idx, true));
+        }
+        let hit_len = if req.base_state_id.is_none() {
+            prefix_cache.longest_match_len(&req.prompt_ids)
+        } else {
+            0
+        };
+        if req.base_state_id.is_none()
+            && should_wait_for_leader(&req.prompt_ids, active_prefill_prompts, hit_len)
+        {
+            continue;
+        }
+        let uncached_len = req.prompt_ids.len().saturating_sub(hit_len);
+        let is_short = uncached_len <= SHORT_PROMPT_PRIORITY_MAX_TOKENS;
+        if prefer_short && is_short {
+            return Some((idx, true));
+        }
+        if !prefer_short && !is_short && first_long.is_none() {
+            first_long = Some(idx);
+        }
+        if first_admissible.is_none() {
+            first_admissible = Some((idx, is_short));
+        }
+    }
+
+    if !prefer_short && let Some(idx) = first_long {
+        return Some((idx, false));
+    }
+    first_admissible
 }
 
 impl PrefixCache<EngineCache> {
@@ -1163,6 +1542,8 @@ fn run_gpu_thread(
     let mut batched_ws: Option<BatchedDecodeWorkspace<EngineBackend>> = None;
     let mut prefill_cursor: usize = 0;
     let mut consecutive_short_prefills: usize = 0;
+    let mut consecutive_short_admits: usize = 0;
+    let keepwarm_interval = keepwarm_interval_from_env();
     // Fixed-bucket ramp-down pad caches (`clade:RFC-131` M0): retains recently finished caches
     // (zero extra GPU allocation!) during the tail of a high-batch burst so the GPU keeps
     // replaying the steady-state CUDA Graph instead of re-capturing B-1, B-2, ... graphs.
@@ -1183,8 +1564,27 @@ fn run_gpu_thread(
                 }
                 pad_bucket = 0;
             }
-            let Ok(first) = rx.recv() else {
-                break;
+            let first = if keepwarm_interval > Duration::ZERO {
+                match rx.recv_timeout(keepwarm_interval) {
+                    Ok(cmd) => cmd,
+                    Err(flume::RecvTimeoutError::Timeout) => {
+                        if let Err(err) = model.keepwarm_tick() {
+                            tracing::debug!(error = %err, "idle keepwarm GPU tick failed");
+                        } else {
+                            tracing::debug!(
+                                keepwarm_ms = keepwarm_interval.as_millis(),
+                                "completed idle GPU residency keepwarm heartbeat"
+                            );
+                        }
+                        continue;
+                    }
+                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                let Ok(cmd) = rx.recv() else {
+                    break;
+                };
+                cmd
             };
             if matches!(first, ActorCommand::Shutdown) {
                 break;
@@ -1578,17 +1978,39 @@ fn run_gpu_thread(
             }
         }
 
-        // Admit queued requests up to `max_active_sessions`, skipping already-cancelled entries
-        // immediately so disconnected clients never allocate GPU caches.
+        // Admit queued requests up to `max_active_sessions` using `wait_for_leader` fan-out dedup
+        // (deferring followers sharing an uncached >=1024-token prefix with an active leader) and
+        // short-prompt priority scheduling (`<= 512` uncached tokens jump ahead of long prefills,
+        // bounded by `MAX_CONSECUTIVE_SHORT_ADMITS` for fairness).
         while active_sessions.len() < max_active_sessions {
             if burst_cold_start
                 && (has_active_prefill || active_sessions.iter().any(|s| s.session.is_prefill()))
             {
                 break;
             }
-            let Some(req) = pending_gens.pop_front() else {
+            let active_prefill_prompts: Vec<&[u32]> = active_sessions
+                .iter()
+                .filter(|s| {
+                    s.session.is_prefill() && s.req.base_state_id.is_none() && !s.req.cache_drop
+                })
+                .map(|s| s.req.prompt_ids.as_slice())
+                .collect();
+            let Some((pick_idx, is_short)) = select_next_admissible_index(
+                &pending_gens,
+                &active_prefill_prompts,
+                &prefix_cache,
+                consecutive_short_admits,
+            ) else {
                 break;
             };
+            let Some(req) = pending_gens.remove(pick_idx) else {
+                break;
+            };
+            if is_short {
+                consecutive_short_admits = consecutive_short_admits.saturating_add(1);
+            } else {
+                consecutive_short_admits = 0;
+            }
             if let Some(session) = start_active_session(
                 &model,
                 &cfg,
@@ -1607,15 +2029,24 @@ fn run_gpu_thread(
             continue;
         }
 
-        // 1. Chunked Prefill: advance at most ONE prefill chunk per loop turn (round-robin across
-        //    prefilling sessions) so incoming requests enter the decode batch rapidly while
-        //    existing decode streams never stall.
+        // 1. Chunked Prefill: prioritize short interactive prefills (`<= 512` remaining tokens)
+        //    ahead of multi-thousand-token prefills (bounded by fairness), advancing at most ONE
+        //    chunk per loop turn so active decode streams maintain smooth pacing.
         let prefill_idx = if !active_sessions.is_empty() {
             let n = active_sessions.len();
             let start = prefill_cursor % n;
-            (0..n)
-                .map(|off| (start + off) % n)
-                .find(|&idx| active_sessions[idx].session.is_prefill())
+            let short_pick = if consecutive_short_prefills < MAX_CONSECUTIVE_SHORT_ADMITS {
+                (0..n)
+                    .map(|off| (start + off) % n)
+                    .find(|&idx| active_sessions[idx].session.is_short_prefill())
+            } else {
+                None
+            };
+            short_pick.or_else(|| {
+                (0..n)
+                    .map(|off| (start + off) % n)
+                    .find(|&idx| active_sessions[idx].session.is_prefill())
+            })
         } else {
             None
         };
@@ -2514,6 +2945,7 @@ fn step_solo_session(
 ) -> qwen4_rs_engine::Result<StreamStepOutcome> {
     let prompt_for_cp = active.req.prompt_ids.clone();
     let header_cp = active.header_checkpoint_len;
+    let cache_drop = active.req.cache_drop;
     let tx = active.req.tx.clone();
     let cancel = Arc::clone(&active.req.cancel);
     active.session.step(
@@ -2523,7 +2955,8 @@ fn step_solo_session(
         decode_quantum,
         active.grammar.as_mut(),
         |cp_cache, cp_len| {
-            if cp_len >= MIN_AUTO_PREFIX_HIT
+            if !cache_drop
+                && cp_len >= MIN_AUTO_PREFIX_HIT
                 && usize::try_from(cp_cache.processed_tokens).unwrap_or(0) == cp_len
                 && let Some(prefix_slice) = prompt_for_cp.get(..cp_len)
                 && let Ok(cloned) = model.clone_cache(cp_cache)
@@ -2788,6 +3221,73 @@ fn dispatch_or_enqueue(
             }
             let _ = reply.send(removed);
         }
+        ActorCommand::ListContexts { reply } => {
+            let _ = reply.send(prefix_cache.list_contexts(Instant::now()));
+        }
+        ActorCommand::PinContext {
+            context_id,
+            ttl,
+            reply,
+        } => {
+            let _ = reply.send(prefix_cache.pin_context(&context_id, ttl, Instant::now()));
+        }
+        ActorCommand::UnpinContext { context_id, reply } => {
+            let _ = reply.send(prefix_cache.unpin_context(&context_id, Instant::now()));
+        }
+        ActorCommand::OffloadContext {
+            context_id,
+            name,
+            overwrite,
+            reply,
+        } => {
+            let res = if let Some(mut entry) = prefix_cache.remove_context(&context_id) {
+                match model.save_cache_snapshot(
+                    &mut entry.cache,
+                    &entry.token_ids,
+                    &name,
+                    overwrite,
+                ) {
+                    Ok(saved) => {
+                        prefix_cache.recycle_cache(entry.cache);
+                        update_gpu_metrics(model, metrics, peak_gpu_bytes);
+                        Ok(OffloadContextResult {
+                            offloaded: true,
+                            context_id,
+                            saved,
+                        })
+                    }
+                    Err(e) => {
+                        // Restore entry back into prefix cache on save failure (e.g. name
+                        // collision).
+                        let msg = e.to_string();
+                        prefix_cache.total_tokens = prefix_cache
+                            .total_tokens
+                            .saturating_add(entry.token_ids.len());
+                        prefix_cache.entries.push_back(entry);
+                        if msg.contains("already exists") {
+                            Err(ContextOpError::BadRequest(msg))
+                        } else {
+                            Err(ContextOpError::Internal(msg))
+                        }
+                    }
+                }
+            } else {
+                Err(ContextOpError::NotFound(format!(
+                    "context `{context_id}` not found"
+                )))
+            };
+            let _ = reply.send(res);
+        }
+        ActorCommand::DeleteContext { context_id, reply } => {
+            let removed = if let Some(entry) = prefix_cache.remove_context(&context_id) {
+                prefix_cache.recycle_cache(entry.cache);
+                update_gpu_metrics(model, metrics, peak_gpu_bytes);
+                true
+            } else {
+                false
+            };
+            let _ = reply.send(removed);
+        }
         ActorCommand::Shutdown => {}
     }
 }
@@ -2891,7 +3391,7 @@ fn finalize_generation(
         .len()
         .saturating_add(stats.cached_generated_ids.len());
     let prefix_ids_to_cache: Option<Vec<u32>> =
-        if req.base_state_id.is_none() && cached_len >= MIN_AUTO_PREFIX_HIT {
+        if !req.cache_drop && req.base_state_id.is_none() && cached_len >= MIN_AUTO_PREFIX_HIT {
             if exact_prefix_len == cached_len {
                 let mut full_ids = Vec::with_capacity(exact_prefix_len);
                 full_ids.extend_from_slice(&req.prompt_ids);
@@ -2973,6 +3473,7 @@ fn finalize_generation(
             None
         }
     } else {
+        prefix_cache.recycle_cache(cache);
         None
     };
 
@@ -3048,17 +3549,36 @@ fn start_active_session(
     // any short `PreGen` (`>= 16`) that matches a waiting sibling request in `pending_gens` so
     // shared-prompt bursts (`same_prompt`) immediately hit `PreGen` on peers #1..N!
     let mut filtered_checkpoints: Vec<usize> = Vec::with_capacity(raw_checkpoints.len());
-    for &cp in raw_checkpoints {
-        let is_header = header_checkpoint_len == Some(cp);
-        let min_cp = if is_header { 64 } else { 128 };
-        let sibling_shares = cp >= MIN_AUTO_PREFIX_HIT
-            && req.prompt_ids.get(..cp).is_some_and(|prefix| {
-                pending_gens
-                    .iter()
-                    .any(|p| p.prompt_ids.get(..cp) == Some(prefix))
-            });
-        if cp >= min_cp || sibling_shares {
-            filtered_checkpoints.push(cp);
+    if !req.cache_drop {
+        for &cp in raw_checkpoints {
+            let is_header = header_checkpoint_len == Some(cp);
+            let min_cp = if is_header { 64 } else { 128 };
+            let sibling_shares = cp >= MIN_AUTO_PREFIX_HIT
+                && req.prompt_ids.get(..cp).is_some_and(|prefix| {
+                    pending_gens
+                        .iter()
+                        .any(|p| p.prompt_ids.get(..cp) == Some(prefix))
+                });
+            if cp >= min_cp || sibling_shares {
+                filtered_checkpoints.push(cp);
+            }
+        }
+        // `wait_for_leader` checkpoint injection: if any waiting follower shares a >=1024-token
+        // prefix with this leader (not already in `filtered_checkpoints`), inject that exact
+        // shared prefix length so followers hit `PrefixCache` as soon as the leader crosses it!
+        if req.base_state_id.is_none() && req.prompt_ids.len() > WAIT_FOR_LEADER_MIN_PREFIX {
+            let max_shared = pending_gens
+                .iter()
+                .filter(|p| p.base_state_id.is_none())
+                .map(|p| common_prefix_len(&req.prompt_ids, &p.prompt_ids))
+                .filter(|&n| n >= WAIT_FOR_LEADER_MIN_PREFIX && n < req.prompt_ids.len())
+                .max();
+            if let Some(shared_cp) = max_shared
+                && !filtered_checkpoints.contains(&shared_cp)
+            {
+                filtered_checkpoints.push(shared_cp);
+                filtered_checkpoints.sort_unstable();
+            }
         }
     }
     let new_prompt_slice = req.prompt_ids.get(slice_start..).unwrap_or_default();
@@ -3097,17 +3617,40 @@ fn start_active_session(
 #[cfg(test)]
 mod tests {
     use std::{
+        collections::VecDeque,
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         },
         thread,
+        time::{Duration, Instant},
     };
 
+    use qwen4_rs_core::SamplingParams;
+    use tokio::sync::mpsc;
+
     use super::{
-        ActorCommand, ActorHandle, EngineActor, EngineInfo, LivenessGuard, LoadedQwen4Engine,
-        PrefixCache, PrefixKind, default_max_active_sessions, default_prefix_cache_tokens,
+        ActorCommand, ActorHandle, ContextOpError, EngineActor, EngineInfo, GenerateCommand,
+        LivenessGuard, LoadedQwen4Engine, PrefixCache, PrefixKind, default_max_active_sessions,
+        default_prefix_cache_tokens, select_next_admissible_index, should_wait_for_leader,
     };
+
+    fn dummy_gen(prompt_ids: Vec<u32>) -> GenerateCommand {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        GenerateCommand {
+            prompt_ids,
+            checkpoint_offsets: Vec::new(),
+            base_state_id: None,
+            save_state: false,
+            cache_drop: false,
+            requested_state_id: None,
+            params: SamplingParams::default(),
+            matcher: None,
+            matcher_activate_after: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx,
+        }
+    }
 
     #[test]
     fn test_should_scale_prefix_budget_and_active_sessions_by_working_set() {
@@ -3225,6 +3768,113 @@ mod tests {
         assert!(
             !leaked_handle.is_alive(),
             "actor thread must exit cleanly even when a cloned handle is still held"
+        );
+    }
+
+    #[test]
+    fn test_should_enforce_pin_max_frac_50_percent_and_ttl_expiry_and_eviction_protection() {
+        let mut cache: PrefixCache<u32> = PrefixCache::new(8, 200);
+        let t0 = Instant::now();
+        // Max pinned tokens = 200 / 2 = 100 (`PIN_MAX_FRAC = 0.50`).
+        let p1: Vec<u32> = (1..=60).collect();
+        let p2: Vec<u32> = (101..=160).collect();
+        let p3: Vec<u32> = (201..=250).collect();
+        cache.insert(p1.clone(), 1, PrefixKind::Conversation, None);
+        cache.insert(p2.clone(), 2, PrefixKind::Conversation, None);
+
+        let list0 = cache.list_contexts(t0);
+        assert_eq!(list0.max_pinned_tokens, 100);
+        let id1 = list0.contexts[0].id.clone();
+        let id2 = list0.contexts[1].id.clone();
+
+        // Pin id1 (60 <= 100) with a 10s TTL -> succeeds!
+        let pinned1 = cache
+            .pin_context(&id1, Some(Duration::from_secs(10)), t0)
+            .expect("pin id1 within 50% cap");
+        assert!(pinned1.pinned);
+
+        // Pinning id2 (60 + 60 = 120 > 100) must be rejected by PIN_MAX_FRAC = 0.50!
+        assert!(matches!(
+            cache.pin_context(&id2, None, t0),
+            Err(ContextOpError::PinBudgetExceeded(_))
+        ));
+
+        // Insert heavy unpinned traffic -> pinned id1 must survive eviction while unpinned id2
+        // gets evicted first!
+        cache.insert(p3.clone(), 3, PrefixKind::Conversation, None);
+        let p4: Vec<u32> = (301..=380).collect();
+        cache.insert(p4, 4, PrefixKind::Conversation, None);
+        let after_churn = cache.list_contexts(t0);
+        assert!(
+            after_churn.contexts.iter().any(|c| c.id == id1 && c.pinned),
+            "pinned context must never be evicted before TTL expiry"
+        );
+
+        // Once TTL expires (`t0 + 11s`), id1 automatically unpins and frees pin budget!
+        let after_ttl = cache.list_contexts(t0 + Duration::from_secs(11));
+        assert_eq!(after_ttl.pinned_tokens, 0);
+        assert!(after_ttl.contexts.iter().all(|c| !c.pinned));
+    }
+
+    #[test]
+    fn test_should_deduplicate_fanout_prefill_via_wait_for_leader_without_hol_blocking() {
+        let shared_prefix: Vec<u32> = (0..1_200).collect();
+        let mut leader_prompt = shared_prefix.clone();
+        leader_prompt.extend(50_000..50_064);
+        let mut follower_prompt = shared_prefix.clone();
+        follower_prompt.extend(60_000..60_064);
+        let unrelated_long: Vec<u32> = (90_000..91_300).collect();
+
+        assert!(should_wait_for_leader(
+            &follower_prompt,
+            &[leader_prompt.as_slice()],
+            0
+        ));
+        // Already cached up to 1,100 -> savings (100) < 256 -> no need to wait!
+        assert!(!should_wait_for_leader(
+            &follower_prompt,
+            &[leader_prompt.as_slice()],
+            1_100
+        ));
+
+        let cache: PrefixCache<u32> = PrefixCache::new(8, 16_384);
+        let mut pending = VecDeque::new();
+        pending.push_back(dummy_gen(follower_prompt));
+        pending.push_back(dummy_gen(unrelated_long));
+
+        // Follower at index 0 is deferred behind leader; unrelated long request at index 1 MUST
+        // be admitted immediately (zero head-of-line blocking even without short-prompt priority!).
+        let pick = select_next_admissible_index(&pending, &[leader_prompt.as_slice()], &cache, 0);
+        assert_eq!(pick, Some((1, false)));
+        pending.remove(1);
+
+        // While leader still prefills, follower stays deferred (`None`).
+        assert_eq!(
+            select_next_admissible_index(&pending, &[leader_prompt.as_slice()], &cache, 0),
+            None
+        );
+
+        // Once leader finishes prefill (active_prefill_prompts empty), follower admits immediately!
+        let pick_after = select_next_admissible_index(&pending, &[], &cache, 0);
+        assert_eq!(pick_after, Some((0, false)));
+    }
+
+    #[test]
+    fn test_should_prioritize_short_prompts_with_fairness_cap() {
+        let cache: PrefixCache<u32> = PrefixCache::new(8, 16_384);
+        let mut pending = VecDeque::new();
+        pending.push_back(dummy_gen((0..2_000).collect())); // idx 0: long prompt (> 512)
+        pending.push_back(dummy_gen((5_000..5_200).collect())); // idx 1: short prompt (<= 512)
+
+        // Short prompt jumps ahead of long prompt while under fairness cap.
+        assert_eq!(
+            select_next_admissible_index(&pending, &[], &cache, 0),
+            Some((1, true))
+        );
+        // Once fairness cap (`8` consecutive short admits) is hit, long prompt is admitted!
+        assert_eq!(
+            select_next_admissible_index(&pending, &[], &cache, 8),
+            Some((0, false))
         );
     }
 }

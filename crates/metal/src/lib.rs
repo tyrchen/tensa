@@ -28,3 +28,30 @@ pub use model_runtime::{
     AtomicScratchArena, BufferSlice, ModelMetalRuntime, ResidencyBuilder, ScopedBatch,
     ScopedInflightBatch, SharedBuffer,
 };
+
+/// Enables macOS `F_NOCACHE` (`fcntl(fd, F_NOCACHE, 1)`) on `file` so bulk NVMe KV spill I/O
+/// bypasses the unified-memory OS page cache and never evicts wired GPU model weights
+/// (`clade:DES-476` P5).
+///
+/// Isolated inside `tensa-metal` so higher-level crates (`qwen4-rs-engine`, `tensa-server`) keep
+/// `#![forbid(unsafe_code)]`.
+///
+/// # Errors
+///
+/// Returns the underlying OS error if `fcntl` fails.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn set_file_nocache(file: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
+    // Darwin `sys/fcntl.h`: `#define F_NOCACHE 48`
+    const F_NOCACHE: i32 = 48;
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    // SAFETY: `file.as_raw_fd()` is a live open file descriptor owned by `file` for the duration
+    // of this call, and `F_NOCACHE` takes a single `c_int` boolean argument (`1`).
+    let rc = unsafe { fcntl(file.as_raw_fd(), F_NOCACHE, 1_i32) };
+    if rc == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}

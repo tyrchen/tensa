@@ -232,6 +232,9 @@ pub(crate) struct OpenAiChatRequest {
     /// Private extension: persist the post-generation hybrid state and return its new `state_id`.
     #[serde(default)]
     save_state: bool,
+    /// Prefix-cache write policy (`"auto"` default, `"drop"` skips inserting ephemeral turns).
+    #[serde(default, alias = "cacheMode")]
+    cache: Option<String>,
 }
 
 /// `POST /v1/chat/completions` handler (OpenAI streaming SSE + non-streaming JSON).
@@ -353,6 +356,7 @@ pub(crate) async fn chat_completions(
         )));
     }
 
+    let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
     let (actor, lease) = state.acquire_actor(keep_alive).await?;
     guard.attach_lease(lease);
 
@@ -363,6 +367,7 @@ pub(crate) async fn chat_completions(
             checkpoint_offsets: encoded.checkpoint_offsets,
             base_state_id: req.state_id,
             save_state: req.save_state,
+            cache_drop,
             requested_state_id: None,
             params,
             matcher,
@@ -1069,6 +1074,8 @@ pub(crate) struct OpenAiCompletionRequest {
     state_id: Option<StateId>,
     #[serde(default)]
     save_state: bool,
+    #[serde(default, alias = "cacheMode")]
+    cache: Option<String>,
 }
 
 /// `POST /v1/completions` handler (legacy raw-prompt OpenAI completions, SSE + JSON).
@@ -1157,6 +1164,7 @@ pub(crate) async fn completions(
         )));
     }
 
+    let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
     let (actor, lease) = state.acquire_actor(keep_alive).await?;
     guard.attach_lease(lease);
 
@@ -1167,6 +1175,7 @@ pub(crate) async fn completions(
             checkpoint_offsets: Vec::new(),
             base_state_id: req.state_id,
             save_state: req.save_state,
+            cache_drop,
             requested_state_id: None,
             params,
             matcher: None,

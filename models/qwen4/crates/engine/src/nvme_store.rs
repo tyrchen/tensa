@@ -22,12 +22,14 @@ use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::{
+    collections::{HashMap, VecDeque},
     fs::{self, File, OpenOptions},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    thread::{self, JoinHandle},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -37,7 +39,30 @@ use crate::error::{EngineError, Result};
 /// + CoW forks while bounding runaway disk usage).
 pub const DEFAULT_MAX_SPILL_BYTES: u64 = 16_u64 * 1024 * 1024 * 1024;
 
+/// Maximum number of dirty `40 KiB` KV pages buffered in the async background write-back queue
+/// (~2.5 MiB peak RAM; bounds memory while hiding NVMe `pwrite` latency from GPU decode).
+const MAX_ASYNC_DIRTY_PAGES: usize = 64;
+
 static SPILL_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn async_flush_enabled() -> bool {
+    std::env::var("TENSA_NVME_ASYNC_FLUSH")
+        .ok()
+        .is_none_or(|v| !matches!(v.trim(), "0" | "false" | "off" | "no"))
+}
+
+fn apply_nocache_hint(file: &File) {
+    #[cfg(target_os = "macos")]
+    {
+        if let Err(err) = tensa_metal::set_file_nocache(file) {
+            tracing::debug!(error = %err, "F_NOCACHE hint skipped on NVMe spill file");
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = file;
+    }
+}
 
 #[derive(Debug)]
 struct OpenedSpillFile {
@@ -48,6 +73,201 @@ struct OpenedSpillFile {
     file: Mutex<File>,
 }
 
+impl OpenedSpillFile {
+    fn write_raw(&self, off: u64, data: &[u8]) -> Result<()> {
+        #[cfg(unix)]
+        {
+            self.file.write_all_at(data, off).map_err(|e| {
+                EngineError::InvalidInput(format!(
+                    "NVMe cold store write_all_at(off={off}) failed: {e}"
+                ))
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let mut guard = self.file.lock().map_err(|_| {
+                EngineError::InvalidInput("NVMe cold store mutex poisoned".to_owned())
+            })?;
+            guard
+                .seek(SeekFrom::Start(off))
+                .and_then(|_| guard.write_all(data))
+                .map_err(|e| {
+                    EngineError::InvalidInput(format!("NVMe cold store write failed: {e}"))
+                })
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct AsyncFlushState {
+    queue: VecDeque<(u64, Arc<[u8]>)>,
+    inflight: HashMap<u64, Arc<[u8]>>,
+    active_workers: usize,
+    shutdown: bool,
+    sticky_error: Option<String>,
+}
+
+#[derive(Debug)]
+struct AsyncFlusher {
+    state: Arc<(Mutex<AsyncFlushState>, Condvar)>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl AsyncFlusher {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(AsyncFlushState::default()), Condvar::new())),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn ensure_worker(&self, opened: &Arc<OpenedSpillFile>, page_bytes: usize) -> Result<()> {
+        let mut guard = self.worker.lock().map_err(|_| {
+            EngineError::InvalidInput("NVMe async flush worker mutex poisoned".to_owned())
+        })?;
+        if guard.is_some() {
+            return Ok(());
+        }
+        let state = Arc::clone(&self.state);
+        let file = Arc::clone(opened);
+        let pb = page_bytes as u64;
+        let handle = thread::Builder::new()
+            .name("tensa-nvme-flush".to_owned())
+            .spawn(move || {
+                let (lock, cv) = &*state;
+                loop {
+                    let job = {
+                        let Ok(mut st) = lock.lock() else {
+                            return;
+                        };
+                        while st.queue.is_empty() && !st.shutdown {
+                            let Ok(next) = cv.wait(st) else {
+                                return;
+                            };
+                            st = next;
+                        }
+                        if let Some(item) = st.queue.pop_front() {
+                            st.active_workers = st.active_workers.saturating_add(1);
+                            cv.notify_all();
+                            Some(item)
+                        } else {
+                            None
+                        }
+                    };
+                    let Some((slot, bytes)) = job else {
+                        return;
+                    };
+                    let write_res = slot
+                        .checked_mul(pb)
+                        .ok_or_else(|| {
+                            EngineError::InvalidInput(
+                                "NVMe cold KV store file offset overflow".to_owned(),
+                            )
+                        })
+                        .and_then(|off| file.write_raw(off, &bytes));
+                    if let Ok(mut st) = lock.lock() {
+                        if let Err(err) = write_res
+                            && st.sticky_error.is_none()
+                        {
+                            st.sticky_error = Some(err.to_string());
+                        }
+                        // Only remove from `inflight` if no newer write superseded this slot!
+                        if let Some(cur) = st.inflight.get(&slot)
+                            && Arc::ptr_eq(cur, &bytes)
+                        {
+                            st.inflight.remove(&slot);
+                        }
+                        st.active_workers = st.active_workers.saturating_sub(1);
+                        cv.notify_all();
+                    }
+                }
+            })
+            .map_err(|e| {
+                EngineError::InvalidInput(format!("failed to spawn NVMe flush worker: {e}"))
+            })?;
+        *guard = Some(handle);
+        Ok(())
+    }
+
+    fn enqueue(
+        &self,
+        opened: &Arc<OpenedSpillFile>,
+        page_bytes: usize,
+        slot: u64,
+        data: &[u8],
+    ) -> Result<()> {
+        self.ensure_worker(opened, page_bytes)?;
+        let bytes: Arc<[u8]> = Arc::from(data);
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().map_err(|_| {
+            EngineError::InvalidInput("NVMe async flush state mutex poisoned".to_owned())
+        })?;
+        if let Some(ref err) = st.sticky_error {
+            return Err(EngineError::InvalidInput(err.clone()));
+        }
+        while st.queue.len() >= MAX_ASYNC_DIRTY_PAGES && !st.shutdown {
+            st = cv.wait(st).map_err(|_| {
+                EngineError::InvalidInput("NVMe async flush condvar wait poisoned".to_owned())
+            })?;
+        }
+        if let Some(ref err) = st.sticky_error {
+            return Err(EngineError::InvalidInput(err.clone()));
+        }
+        st.inflight.insert(slot, Arc::clone(&bytes));
+        st.queue.push_back((slot, bytes));
+        cv.notify_one();
+        Ok(())
+    }
+
+    fn read_inflight(&self, slot: u64, dst: &mut [u8]) -> Result<bool> {
+        let (lock, _) = &*self.state;
+        let st = lock.lock().map_err(|_| {
+            EngineError::InvalidInput("NVMe async flush state mutex poisoned".to_owned())
+        })?;
+        if let Some(bytes) = st.inflight.get(&slot) {
+            if bytes.len() != dst.len() {
+                return Err(EngineError::InvalidInput(format!(
+                    "in-flight cold store page size mismatch: got {}, expected {}",
+                    dst.len(),
+                    bytes.len()
+                )));
+            }
+            dst.copy_from_slice(bytes);
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn flush_all(&self) -> Result<()> {
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().map_err(|_| {
+            EngineError::InvalidInput("NVMe async flush state mutex poisoned".to_owned())
+        })?;
+        while !st.queue.is_empty() || st.active_workers > 0 {
+            st = cv.wait(st).map_err(|_| {
+                EngineError::InvalidInput("NVMe async flush condvar wait poisoned".to_owned())
+            })?;
+        }
+        if let Some(ref err) = st.sticky_error {
+            return Err(EngineError::InvalidInput(err.clone()));
+        }
+        Ok(())
+    }
+
+    fn shutdown(&self) {
+        let (lock, cv) = &*self.state;
+        if let Ok(mut st) = lock.lock() {
+            st.shutdown = true;
+            cv.notify_all();
+        }
+        if let Ok(mut guard) = self.worker.lock()
+            && let Some(handle) = guard.take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Debug)]
 struct ColdStoreBacking {
     spill_dir: PathBuf,
@@ -55,6 +275,8 @@ struct ColdStoreBacking {
     page_bytes: usize,
     max_slots: u64,
     next_slot: AtomicU64,
+    async_flush: bool,
+    flusher: AsyncFlusher,
 }
 
 impl ColdStoreBacking {
@@ -115,6 +337,7 @@ impl ColdStoreBacking {
                 "exhausted attempts to create unique NVMe spill file".to_owned(),
             ));
         };
+        apply_nocache_hint(&file);
 
         let opened = Arc::new(OpenedSpillFile {
             path,
@@ -160,26 +383,16 @@ impl ColdStoreBacking {
             )));
         }
         let opened = self.ensure_file()?;
-        let off = self.slot_offset(slot)?;
-        #[cfg(unix)]
-        {
-            opened.file.write_all_at(data, off).map_err(|e| {
-                EngineError::InvalidInput(format!(
-                    "NVMe cold store write_all_at(off={off}) failed: {e}"
-                ))
-            })?;
+        if self.async_flush {
+            return self.flusher.enqueue(&opened, self.page_bytes, slot, data);
         }
-        #[cfg(not(unix))]
-        {
-            let mut guard = opened.file.lock().map_err(|_| {
-                EngineError::InvalidInput("NVMe cold store mutex poisoned".to_owned())
-            })?;
-            guard
-                .seek(SeekFrom::Start(off))
-                .and_then(|_| guard.write_all(data))
-                .map_err(|e| {
-                    EngineError::InvalidInput(format!("NVMe cold store write failed: {e}"))
-                })?;
+        let off = self.slot_offset(slot)?;
+        opened.write_raw(off, data)
+    }
+
+    fn flush_all(&self) -> Result<()> {
+        if self.async_flush {
+            self.flusher.flush_all()?;
         }
         Ok(())
     }
@@ -191,6 +404,11 @@ impl ColdStoreBacking {
                 dst.len(),
                 self.page_bytes
             )));
+        }
+        // Serve recently spilled dirty pages directly from the in-flight RAM write-back cache
+        // (zero read-after-write race, zero NVMe round-trip!).
+        if self.async_flush && self.flusher.read_inflight(slot, dst)? {
+            return Ok(());
         }
         let Some(opened) = self.current_file()? else {
             return Err(EngineError::InvalidInput(
@@ -224,6 +442,7 @@ impl ColdStoreBacking {
 
 impl Drop for ColdStoreBacking {
     fn drop(&mut self) {
+        self.flusher.shutdown();
         if let Ok(mut guard) = self.opened.lock()
             && let Some(opened) = guard.take()
         {
@@ -256,6 +475,7 @@ impl ReadonlyBacking {
                 path.display()
             ))
         })?;
+        apply_nocache_hint(&file);
         let len = file
             .metadata()
             .map_err(|e| {
@@ -423,6 +643,8 @@ impl NvmeColdStore {
             page_bytes,
             max_slots,
             next_slot: AtomicU64::new(0),
+            async_flush: async_flush_enabled(),
+            flusher: AsyncFlusher::new(),
         });
 
         let cap = num_logical_pages as usize;
@@ -471,6 +693,8 @@ impl NvmeColdStore {
             page_bytes,
             max_slots: max_overlay_bytes / (page_bytes as u64),
             next_slot: AtomicU64::new(0),
+            async_flush: async_flush_enabled(),
+            flusher: AsyncFlusher::new(),
         });
 
         let mut stores = Vec::with_capacity(layer_slot_maps.len());
@@ -691,6 +915,11 @@ impl NvmeColdStore {
 
         if total_live == 0 {
             return Ok((0, vec![Vec::new(); stores.len()]));
+        }
+
+        // Drain any in-flight async dirty writes before cloning or compacting the spill file!
+        for s in stores {
+            s.backing.flush_all()?;
         }
 
         // Zero-copy fast path: single backing file with zero dead CoW holes -> `fs::copy`
@@ -1200,6 +1429,71 @@ mod tests {
 
         drop(reopened1);
         drop(reopened2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_should_serve_inflight_async_dirty_pages_without_read_after_write_race() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "tensa-nvme-async-test-{}-{nanos:x}",
+            std::process::id()
+        ));
+        let spill_dir = root.join("spill");
+        let export_file = root.join("exported.spill");
+        let page_bytes = 40_960;
+
+        let mut store =
+            NvmeColdStore::create_single(&spill_dir, page_bytes, 32, DEFAULT_MAX_SPILL_BYTES)
+                .expect("create async cold store");
+        let mut buf = vec![0_u8; page_bytes];
+
+        // Burst-write 24 pages and immediately read-after-write + overwrite page 0 while the
+        // background worker is actively flushing dirty pages to disk.
+        for lp in 0_u32..24 {
+            let pattern = vec![(lp as u8).wrapping_mul(11).wrapping_add(3); page_bytes];
+            store.write_page(lp, &pattern).expect("async write");
+            store
+                .read_page(lp, &mut buf)
+                .expect("immediate read-after-write");
+            assert_eq!(buf, pattern);
+        }
+        let updated_p0 = vec![0xEE_u8; page_bytes];
+        store
+            .write_page(0, &updated_p0)
+            .expect("overwrite page 0 in flight");
+        store.read_page(0, &mut buf).expect("read overwritten p0");
+        assert_eq!(buf, updated_p0);
+
+        // Export must flush all pending dirty writes and match every page byte-for-byte.
+        let (total_slots, maps) = NvmeColdStore::export_session_spill_file(&[&store], &export_file)
+            .expect("export flushed spill");
+        assert_eq!(total_slots, 24);
+        let map_slices: Vec<&[(u32, u64)]> = maps.iter().map(Vec::as_slice).collect();
+        let reopened = NvmeColdStore::open_readonly_session(
+            Some(&export_file),
+            &spill_dir,
+            page_bytes,
+            32,
+            &map_slices,
+            DEFAULT_MAX_SPILL_BYTES,
+        )
+        .expect("reopen exported");
+        reopened[0]
+            .read_page(0, &mut buf)
+            .expect("read exported p0");
+        assert_eq!(buf, updated_p0);
+        for lp in 1_u32..24 {
+            let expected = vec![(lp as u8).wrapping_mul(11).wrapping_add(3); page_bytes];
+            reopened[0].read_page(lp, &mut buf).expect("read exported");
+            assert_eq!(buf, expected);
+        }
+
+        drop(reopened);
+        drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

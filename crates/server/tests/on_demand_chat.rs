@@ -122,6 +122,36 @@ impl ModelLoader for MockQwen4Loader {
                     ActorCommand::ListSavedSnapshots { reply } => {
                         let _ = reply.send(Ok(Vec::new()));
                     }
+                    ActorCommand::ListContexts { reply } => {
+                        let _ = reply.send(tensa_server::qwen4::actor::ContextListResponse {
+                            contexts: Vec::new(),
+                            total_tokens: 0,
+                            max_tokens: 0,
+                            pinned_tokens: 0,
+                            max_pinned_tokens: 0,
+                            pin_max_frac: 0.5,
+                        });
+                    }
+                    ActorCommand::PinContext {
+                        context_id, reply, ..
+                    }
+                    | ActorCommand::UnpinContext { context_id, reply } => {
+                        let _ =
+                            reply.send(Err(tensa_server::qwen4::actor::ContextOpError::NotFound(
+                                format!("context `{context_id}` not found"),
+                            )));
+                    }
+                    ActorCommand::OffloadContext {
+                        context_id, reply, ..
+                    } => {
+                        let _ =
+                            reply.send(Err(tensa_server::qwen4::actor::ContextOpError::NotFound(
+                                format!("context `{context_id}` not found"),
+                            )));
+                    }
+                    ActorCommand::DeleteContext { reply, .. } => {
+                        let _ = reply.send(false);
+                    }
                     ActorCommand::Shutdown => break,
                 }
             }

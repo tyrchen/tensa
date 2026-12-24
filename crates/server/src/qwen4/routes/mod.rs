@@ -1,6 +1,7 @@
 //! HTTP route handlers for OpenAI, Anthropic, `/v1/state/*`, health, and Prometheus metrics.
 
 pub mod anthropic;
+pub mod contexts;
 pub mod conversations;
 pub mod openai;
 pub mod responses;
@@ -28,6 +29,20 @@ use tensa_runtime::ModelLease;
 use tokio::{sync::OwnedSemaphorePermit, task};
 
 use super::{AppState, metrics::ServerMetrics, middleware::ApiError};
+
+/// Validates the optional request `cache` directive (`"auto"` / `"drop"`).
+///
+/// `"drop"` lets ephemeral one-shot requests still read existing prefix-cache hits while skipping
+/// prefix-cache insertion so they never evict hot multi-agent contexts (`clade:DES-476` P5).
+pub(crate) fn parse_cache_drop(raw: Option<&str>) -> Result<bool, ApiError> {
+    match raw.map(str::trim) {
+        None | Some("" | "auto" | "default") => Ok(false),
+        Some("drop") => Ok(true),
+        Some(other) => Err(ApiError::bad_request(format!(
+            "unsupported cache mode `{other}` (expected `auto` or `drop`)"
+        ))),
+    }
+}
 
 /// Stable fingerprint string reported in OpenAI responses for client cache / telemetry parity.
 pub(crate) fn system_fingerprint() -> String {

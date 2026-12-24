@@ -330,7 +330,14 @@ impl StreamGenerationStats {
     }
 }
 
-/// Zero-cost 6-gram / 4-gram Prompt Lookup hybrid drafter (for refactoring, editing, and structured
+/// Minimum n-gram length for zero-cost Prompt Lookup drafting (`clade:DES-476` P5: strict 4-gram
+/// prevents 3-gram false positives on prose/JSON while preserving exact code/edit continuations).
+pub const PROMPT_LOOKUP_MIN_NGRAM: usize = 4;
+
+/// Maximum n-gram length tried first by [`PromptLookupDrafter`].
+pub const PROMPT_LOOKUP_MAX_NGRAM: usize = 6;
+
+/// Zero-cost 6-gram..4-gram Prompt Lookup hybrid drafter (for refactoring, editing, and structured
 /// repetition where exact suffix matches give 0.00 ms drafting!). Its drafts carry no probability,
 /// which sample-and-match verification does not need, so it serves greedy and sampled decoding.
 #[derive(Debug, Default)]
@@ -353,14 +360,14 @@ impl PromptLookupDrafter {
     }
 
     /// Attempts to propose `k` continuation tokens by finding the most recent exact suffix match
-    /// of length `6` (falling back to `5`, `4`) inside `history`.
+    /// of length `6` down to strict `4` (`PROMPT_LOOKUP_MIN_NGRAM`) inside `history`.
     #[must_use]
     pub fn try_draft(&self, k: usize) -> Option<Vec<u32>> {
         let n = self.history.len();
-        if k == 0 || n < 6 {
+        if k == 0 || n < PROMPT_LOOKUP_MIN_NGRAM + k + 1 {
             return None;
         }
-        for ngram in [6_usize, 5, 4] {
+        for ngram in (PROMPT_LOOKUP_MIN_NGRAM..=PROMPT_LOOKUP_MAX_NGRAM).rev() {
             if n < ngram + k + 1 {
                 continue;
             }
@@ -1716,7 +1723,9 @@ impl DegenerateLoopDetector {
 
 #[cfg(test)]
 mod tests {
-    use super::{DegenerateLoopDetector, matched_draft_len};
+    use super::{
+        DegenerateLoopDetector, PROMPT_LOOKUP_MIN_NGRAM, PromptLookupDrafter, matched_draft_len,
+    };
 
     /// Deterministic uniform draws in `[0, 1)` (SplitMix64) for the sampling simulation below.
     struct Uniform(u64);
@@ -1750,6 +1759,21 @@ mod tests {
             1 => [0.1, 0.6, 0.3],
             _ => [0.25, 0.25, 0.5],
         }
+    }
+
+    #[test]
+    fn test_should_require_strict_4gram_match_in_prompt_lookup_drafter() {
+        assert_eq!(PROMPT_LOOKUP_MIN_NGRAM, 4);
+        // Only a 3-gram suffix `[10, 11, 12]` matches earlier history -> must return `None`!
+        let only_3gram = PromptLookupDrafter::new(&[10, 11, 12, 99, 100, 1, 2, 10, 11, 12]);
+        assert_eq!(only_3gram.try_draft(2), None);
+
+        // Strict 4-gram suffix `[10, 11, 12, 13]` matches -> returns most recent continuation!
+        let mut with_4gram = PromptLookupDrafter::new(&[
+            10, 11, 12, 13, 50, 51, 9, 10, 11, 12, 13, 60, 61, 7, 10, 11, 12,
+        ]);
+        with_4gram.extend(&[13]);
+        assert_eq!(with_4gram.try_draft(2), Some(vec![60, 61]));
     }
 
     #[test]

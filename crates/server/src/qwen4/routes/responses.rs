@@ -228,6 +228,9 @@ pub(crate) struct CreateResponseRequest {
     /// Private extension alias for `store`.
     #[serde(default)]
     save_state: bool,
+    /// Prefix-cache write policy (`"auto"` default, `"drop"` skips inserting ephemeral turns).
+    #[serde(default, alias = "cacheMode")]
+    cache: Option<String>,
 }
 
 /// `POST /v1/responses` handler (OpenAI Responses API SSE + JSON).
@@ -336,6 +339,7 @@ pub(crate) async fn create_response(
         None
     };
 
+    let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
     let (actor, lease) = state.acquire_actor(keep_alive).await?;
     guard.attach_lease(lease);
 
@@ -346,6 +350,7 @@ pub(crate) async fn create_response(
             checkpoint_offsets: encoded.checkpoint_offsets,
             base_state_id,
             save_state: should_save,
+            cache_drop,
             requested_state_id,
             params,
             matcher,

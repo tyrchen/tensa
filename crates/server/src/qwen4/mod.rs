@@ -201,6 +201,17 @@ pub fn build_chat_v1_router(state: AppState) -> Router {
         .route("/state/{id}/save", post(routes::state::save_state_snapshot))
         .route("/state", get(routes::state::list_states))
         .route("/state/{id}", delete(routes::state::delete_state))
+        .route("/contexts", get(routes::contexts::list_contexts))
+        .route("/contexts/{id}", delete(routes::contexts::delete_context))
+        .route("/contexts/{id}/pin", post(routes::contexts::pin_context))
+        .route(
+            "/contexts/{id}/unpin",
+            post(routes::contexts::unpin_context),
+        )
+        .route(
+            "/contexts/{id}/offload",
+            post(routes::contexts::offload_context),
+        )
         .route("/sandbox/run", post(routes::sandbox::run_sandbox))
         .route(
             "/users",
