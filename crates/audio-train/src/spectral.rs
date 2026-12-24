@@ -5,7 +5,7 @@
 //! executed entirely on GPU with pre-allocated workspaces and zero mid-step host readbacks.
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, CommandList, DeviceBuffer, KernelEncoder};
+use tensa_core::{Backend, CommandList, DeviceBuffer, KernelEncoder, Placement};
 use tensa_ops::{MelCropParams, SharedAudioOps, SpecLossParams};
 
 use crate::error::Result;
@@ -134,22 +134,26 @@ impl<B: Backend> GpuMelExtractor<B> {
         let nf = p.n_frames as usize;
         let n_freq = p.n_freq as usize;
         let t_out = wav_len / HOP;
-        let z = |n: usize| dev.buffer_from_slice(&vec![0.0f32; n.max(1)]);
+        let dev_f32 =
+            |n: usize| dev.alloc_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Device);
+        let host_f32 = |n: usize| {
+            dev.alloc_zeroed_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Host)
+        };
         Ok(MelWorkspace {
             batch,
             wav_len,
             t_out,
             n_frames: nf,
-            spec: z(batch * nf * n_freq * 2)?,
-            mag: z(batch * nf * n_freq)?,
-            raw_mel: z(batch * nf * N_MEL)?,
-            log_mel: z(batch * t_out * N_MEL)?,
-            d_raw_mel: z(batch * nf * N_MEL)?,
-            d_mag: z(batch * nf * n_freq)?,
-            d_spec: z(batch * nf * n_freq * 2)?,
-            bwd_frames: z(batch * nf * MEL_NFFT)?,
-            d_wav: z(batch * wav_len)?,
-            loss_buf: z(1)?,
+            spec: dev_f32(batch * nf * n_freq * 2)?,
+            mag: dev_f32(batch * nf * n_freq)?,
+            raw_mel: dev_f32(batch * nf * N_MEL)?,
+            log_mel: host_f32(batch * t_out * N_MEL)?,
+            d_raw_mel: dev_f32(batch * nf * N_MEL)?,
+            d_mag: dev_f32(batch * nf * n_freq)?,
+            d_spec: dev_f32(batch * nf * n_freq * 2)?,
+            bwd_frames: dev_f32(batch * nf * MEL_NFFT)?,
+            d_wav: dev_f32(batch * wav_len)?,
+            loss_buf: host_f32(1)?,
         })
     }
 
@@ -168,8 +172,7 @@ impl<B: Backend> GpuMelExtractor<B> {
         let nf = ws.n_frames;
         let n_freq = p.n_freq as usize;
         let rows = ws.batch * nf;
-        audio.stft_fwd(enc, wav, self.win.view(), ws.spec.view(), p)?;
-        audio.spec_mag_fwd(enc, ws.spec.view(), ws.mag.view(), rows * n_freq, 1e-7)?;
+        audio.stft_fwd_mag(enc, wav, self.win.view(), ws.spec.view(), ws.mag.view(), p)?;
         audio.gemm_nt(
             enc,
             ws.mag.view(),
@@ -474,7 +477,11 @@ impl<B: Backend> GpuMultiResSpecLoss<B> {
         batch: usize,
         wav_len: usize,
     ) -> Result<SpecLossWorkspace<B>> {
-        let z = |n: usize| dev.buffer_from_slice(&vec![0.0f32; n.max(1)]);
+        let dev_f32 =
+            |n: usize| dev.alloc_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Device);
+        let host_f32 = |n: usize| {
+            dev.alloc_zeroed_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Host)
+        };
         let mut res = Vec::with_capacity(self.entries.len());
         for e in &self.entries {
             let p = SharedAudioOps::<B>::stft_params(batch, wav_len, e.n_fft, e.hop, true)?;
@@ -484,26 +491,26 @@ impl<B: Backend> GpuMultiResSpecLoss<B> {
             let mel_len = rows * e.n_mels;
             res.push(ResScratch {
                 n_frames: nf,
-                sp_p: z(mag_len * 2)?,
-                sp_g: z(mag_len * 2)?,
-                mg_p: z(mag_len)?,
-                mg_g: z(mag_len)?,
-                ml_p: z(mel_len)?,
-                ml_g: z(mel_len)?,
-                stats_partial: z(64 * 4)?,
-                stats: z(4)?,
-                d_ml: z(mel_len)?,
-                d_mag: z(mag_len)?,
-                d_sp: z(mag_len * 2)?,
-                bwd_frames: z(rows * e.n_fft)?,
-                d_wav: z(batch * wav_len)?,
+                sp_p: dev_f32(mag_len * 2)?,
+                sp_g: dev_f32(mag_len * 2)?,
+                mg_p: dev_f32(mag_len)?,
+                mg_g: dev_f32(mag_len)?,
+                ml_p: dev_f32(mel_len)?,
+                ml_g: dev_f32(mel_len)?,
+                stats_partial: dev_f32(64 * 4)?,
+                stats: host_f32(4)?,
+                d_ml: dev_f32(mel_len)?,
+                d_mag: dev_f32(mag_len)?,
+                d_sp: dev_f32(mag_len * 2)?,
+                bwd_frames: dev_f32(rows * e.n_fft)?,
+                d_wav: dev_f32(batch * wav_len)?,
             });
         }
         Ok(SpecLossWorkspace {
             batch,
             wav_len,
             res,
-            d_wav: z(batch * wav_len)?,
+            d_wav: host_f32(batch * wav_len)?,
         })
     }
 
@@ -531,11 +538,9 @@ impl<B: Backend> GpuMultiResSpecLoss<B> {
             let mag_len = rows * e.n_freq;
             let mel_len = rows * e.n_mels;
 
-            // Forward STFT + Mag + MelFB
-            audio.stft_fwd(enc, wav_pred, e.win.view(), r.sp_p.view(), p)?;
-            audio.stft_fwd(enc, wav_gt, e.win.view(), r.sp_g.view(), p)?;
-            audio.spec_mag_fwd(enc, r.sp_p.view(), r.mg_p.view(), mag_len, 1e-7)?;
-            audio.spec_mag_fwd(enc, r.sp_g.view(), r.mg_g.view(), mag_len, 1e-7)?;
+            // Fused forward STFT + Mag + MelFB
+            audio.stft_fwd_mag(enc, wav_pred, e.win.view(), r.sp_p.view(), r.mg_p.view(), p)?;
+            audio.stft_fwd_mag(enc, wav_gt, e.win.view(), r.sp_g.view(), r.mg_g.view(), p)?;
             audio.gemm_nt(
                 enc,
                 r.mg_p.view(),

@@ -9,11 +9,8 @@
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use safetensors::SafeTensors;
-use tensa_core::{Backend, DeviceBuffer, KernelEncoder};
-use tensa_ops::{
-    Im2Col2dParams, ImplicitConv2dParams, Layout4dParams, Pad1dParams, PowerSpecParams,
-    SharedAudioOps,
-};
+use tensa_core::{Backend, DeviceBuffer, KernelEncoder, Placement};
+use tensa_ops::{ImplicitConv2dParams, Pad1dParams, PowerSpecParams, SharedAudioOps};
 
 use crate::{
     error::Result,
@@ -87,7 +84,8 @@ impl<B: Backend> WnConv2d<B> {
             g_init.push(s.sqrt().max(1e-6));
         }
         let b_init = vec![0.0f32; spec.c_out];
-        let z = |n: usize| dev.buffer_from_slice(&vec![0.0f32; n.max(1)]);
+        let dev_f32 =
+            |n: usize| dev.alloc_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Device);
         Ok(Self {
             spec,
             v: GpuParam::new(
@@ -111,11 +109,11 @@ impl<B: Backend> WnConv2d<B> {
                 &b_init,
                 false,
             )?,
-            w_eff: z(spec.c_out * fan_in)?,
-            dw_eff: z(spec.c_out * fan_in)?,
-            dv_tmp: z(spec.c_out * fan_in)?,
-            dg_tmp: z(spec.c_out)?,
-            db_tmp: z(spec.c_out)?,
+            w_eff: dev_f32(spec.c_out * fan_in)?,
+            dw_eff: dev_f32(spec.c_out * fan_in)?,
+            dv_tmp: dev_f32(spec.c_out * fan_in)?,
+            dg_tmp: dev_f32(spec.c_out)?,
+            db_tmp: dev_f32(spec.c_out)?,
         })
     }
 
@@ -128,7 +126,8 @@ impl<B: Backend> WnConv2d<B> {
     }
 }
 
-/// Pre-allocated activation & gradient buffers for one [`WnConv2d`] layer (zero `im2col` buffers!).
+/// Pre-allocated activation & gradient buffers for one [`WnConv2d`] layer (zero `im2col`, zero
+/// `d_col`, zero `d_y_nhwc`!).
 struct Conv2dScratch<B: Backend> {
     h_in: usize,
     w_in: usize,
@@ -138,24 +137,22 @@ struct Conv2dScratch<B: Backend> {
     act_nchw: B::Buffer,
     d_act_nchw: B::Buffer,
     d_y_nchw: B::Buffer,
-    d_y_nhwc: B::Buffer,
 }
 
 impl<B: Backend> Conv2dScratch<B> {
     fn new(dev: &B, spec: Conv2dSpec, batch: usize, h_in: usize, w_in: usize) -> Result<Self> {
         let (h_out, w_out) = spec.out_hw(h_in, w_in);
-        let out_n = batch * h_out * w_out * spec.c_out;
-        let z = |n: usize| dev.buffer_from_slice(&vec![0.0f32; n.max(1)]);
+        let out_bytes = (batch * h_out * w_out * spec.c_out).max(1) * std::mem::size_of::<f32>();
+        let alloc = || dev.alloc_buffer(out_bytes, Placement::Device);
         Ok(Self {
             h_in,
             w_in,
             h_out,
             w_out,
-            y_nchw: z(out_n)?,
-            act_nchw: z(out_n)?,
-            d_act_nchw: z(out_n)?,
-            d_y_nchw: z(out_n)?,
-            d_y_nhwc: z(if spec.c_out > 1 { out_n } else { 1 })?,
+            y_nchw: alloc()?,
+            act_nchw: alloc()?,
+            d_act_nchw: alloc()?,
+            d_y_nchw: alloc()?,
         })
     }
 
@@ -211,8 +208,6 @@ pub struct DiscWorkspace<B: Backend> {
     /// Shared Split-K reduction scratch buffer reused across all 45 Conv2d layers.
     splitk_buf: B::Buffer,
     splitk_cap: usize,
-    /// Single shared `d_col` scratch reused sequentially only during G-step `dx` backward.
-    d_col_shared: B::Buffer,
     /// Scalar GPU loss accumulators: `[loss_d, loss_adv, loss_fm]`.
     pub loss_d: B::Buffer,
     /// Generator adversarial loss accumulator.
@@ -255,6 +250,8 @@ impl<B: Backend> DiscWorkspace<B> {
 pub struct CombinedDisc<B: Backend> {
     mrd: Vec<MrdSub<B>>,
     mpd: Vec<MpdSub<B>>,
+    /// Use FP16-input / FP32-accumulate Implicit-GEMM Conv2d kernels (2x Apple NAX/SIMD rate).
+    f16_acc: bool,
 }
 
 impl<B: Backend> std::fmt::Debug for CombinedDisc<B> {
@@ -262,6 +259,7 @@ impl<B: Backend> std::fmt::Debug for CombinedDisc<B> {
         f.debug_struct("CombinedDisc")
             .field("n_mrd", &self.mrd.len())
             .field("n_mpd", &self.mpd.len())
+            .field("f16_acc", &self.f16_acc)
             .finish_non_exhaustive()
     }
 }
@@ -273,6 +271,7 @@ fn encode_conv_chain_fwd<'a, B: Backend, E: KernelEncoder<B>>(
     scratches: &'a [Conv2dScratch<B>],
     x0: B::View<'a>,
     batch: usize,
+    f16_acc: bool,
 ) -> Result<()> {
     for (i, (layer, sc)) in layers.iter().zip(scratches.iter()).enumerate() {
         let s = layer.spec;
@@ -308,7 +307,7 @@ fn encode_conv_chain_fwd<'a, B: Backend, E: KernelEncoder<B>>(
             has_act: u32::from(s.has_act),
             act_slope: LEAKY_SLOPE,
         };
-        audio.conv2d_implicit_fwd(
+        audio.conv2d_implicit_fwd_prec(
             enc,
             x_in,
             layer.w_eff.view(),
@@ -316,13 +315,14 @@ fn encode_conv_chain_fwd<'a, B: Backend, E: KernelEncoder<B>>(
             sc.y_nchw.view(),
             sc.act_nchw.view(),
             icp,
+            f16_acc,
         )?;
     }
     Ok(())
 }
 
-/// Backward through a `WnConv2d` chain using Zero-Materialization Implicit-GEMM for `dw` and
-/// NCHW Split-K for `db`, reusing one shared `d_col` buffer only when `need_dx` is true.
+/// Backward through a `WnConv2d` chain using 100% Zero-Materialization Implicit-GEMM for both
+/// `dw` (Split-K) and `dx` (zero `d_col` buffer, zero layout transposes!).
 #[allow(clippy::too_many_arguments)]
 fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
     enc: &mut E,
@@ -338,7 +338,7 @@ fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
     d_x0: Option<B::View<'a>>,
     splitk_buf: B::View<'a>,
     splitk_cap: usize,
-    d_col_shared: B::View<'a>,
+    f16_acc: bool,
 ) -> Result<()> {
     let n_layers = layers.len();
     for i in (0..n_layers).rev() {
@@ -373,6 +373,25 @@ fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
             )?;
         }
 
+        let icp_base = ImplicitConv2dParams {
+            batch: batch as u32,
+            c_in: s.c_in as u32,
+            c_out: s.c_out as u32,
+            h_in: sc.h_in as u32,
+            w_in: sc.w_in as u32,
+            kh: s.kh as u32,
+            kw: s.kw as u32,
+            sh: s.sh as u32,
+            sw: s.sw as u32,
+            ph: s.ph as u32,
+            pw: s.pw as u32,
+            h_out: sc.h_out as u32,
+            w_out: sc.w_out as u32,
+            splits: 1,
+            has_act: 0,
+            act_slope: 0.0,
+        };
+
         if update_weights {
             let x_in = if i == 0 {
                 x0
@@ -383,24 +402,10 @@ fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
             let max_splits = splitk_cap.checked_div(mn).unwrap_or(1);
             let splits = (rows / 1024).clamp(1, 64).min(max_splits.max(1));
             let icp = ImplicitConv2dParams {
-                batch: batch as u32,
-                c_in: s.c_in as u32,
-                c_out: s.c_out as u32,
-                h_in: sc.h_in as u32,
-                w_in: sc.w_in as u32,
-                kh: s.kh as u32,
-                kw: s.kw as u32,
-                sh: s.sh as u32,
-                sw: s.sw as u32,
-                ph: s.ph as u32,
-                pw: s.pw as u32,
-                h_out: sc.h_out as u32,
-                w_out: sc.w_out as u32,
                 splits: splits as u32,
-                has_act: 0,
-                act_slope: 0.0,
+                ..icp_base
             };
-            audio.conv2d_implicit_bwd_dw(
+            audio.conv2d_implicit_bwd_dw_prec(
                 enc,
                 sc.d_y_nchw.view(),
                 x_in,
@@ -408,13 +413,14 @@ fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
                 layer.dw_eff.view(),
                 icp,
                 0.0,
+                f16_acc,
             )?;
             let b_splits = (rows / 2048)
                 .clamp(1, 64)
                 .min((splitk_cap / s.c_out.max(1)).max(1));
             let icp_b = ImplicitConv2dParams {
                 splits: b_splits as u32,
-                ..icp
+                ..icp_base
             };
             audio.bias_bwd_nchw_splitk(
                 enc,
@@ -466,43 +472,6 @@ fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
 
         let need_dx = i > 0 || d_x0.is_some();
         if need_dx {
-            let dy_nhwc_v = if s.c_out == 1 {
-                sc.d_y_nchw.view()
-            } else {
-                let lp = Layout4dParams {
-                    batch: batch as u32,
-                    c: s.c_out as u32,
-                    h: sc.h_out as u32,
-                    w: sc.w_out as u32,
-                };
-                audio.nchw_to_nhwc(enc, sc.d_y_nchw.view(), sc.d_y_nhwc.view(), lp)?;
-                sc.d_y_nhwc.view()
-            };
-            audio.gemm_nn(
-                enc,
-                dy_nhwc_v,
-                layer.w_eff.view(),
-                d_col_shared,
-                rows,
-                s.c_out,
-                s.fan_in(),
-                1.0,
-                0.0,
-            )?;
-            let p2d = Im2Col2dParams {
-                batch: batch as u32,
-                c_in: s.c_in as u32,
-                h_in: sc.h_in as u32,
-                w_in: sc.w_in as u32,
-                kh: s.kh as u32,
-                kw: s.kw as u32,
-                sh: s.sh as u32,
-                sw: s.sw as u32,
-                ph: s.ph as u32,
-                pw: s.pw as u32,
-                h_out: sc.h_out as u32,
-                w_out: sc.w_out as u32,
-            };
             let dx_dst = if i > 0 {
                 scratches[i - 1].d_act_nchw.view()
             } else if let Some(dx0) = d_x0 {
@@ -510,7 +479,14 @@ fn encode_conv_chain_bwd<'a, B: Backend, E: KernelEncoder<B>>(
             } else {
                 continue;
             };
-            audio.col2im_2d(enc, d_col_shared, dx_dst, p2d)?;
+            audio.conv2d_implicit_bwd_dx(
+                enc,
+                sc.d_y_nchw.view(),
+                layer.w_eff.view(),
+                dx_dst,
+                icp_base,
+                f16_acc,
+            )?;
         }
     }
     Ok(())
@@ -676,7 +652,23 @@ impl<B: Backend> CombinedDisc<B> {
             }
             mpd.push(MpdSub { period, layers });
         }
-        Ok(Self { mrd, mpd })
+        Ok(Self {
+            mrd,
+            mpd,
+            f16_acc: false,
+        })
+    }
+
+    /// Enables or disables FP16-input / FP32-accumulate mixed-precision Conv2d kernels.
+    pub const fn set_f16_acc(&mut self, enabled: bool) {
+        self.f16_acc = enabled;
+    }
+
+    /// Builder variant of [`Self::set_f16_acc`].
+    #[must_use]
+    pub const fn with_f16_acc(mut self, enabled: bool) -> Self {
+        self.f16_acc = enabled;
+        self
     }
 
     /// Returns total trainable parameter count across all MRD and MPD sub-discriminators.
@@ -755,7 +747,9 @@ impl<B: Backend> CombinedDisc<B> {
         batch: usize,
         wav_len: usize,
     ) -> Result<DiscWorkspace<B>> {
-        let z = |n: usize| dev.buffer_from_slice(&vec![0.0f32; n.max(1)]);
+        let dev_f32 =
+            |n: usize| dev.alloc_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Device);
+        let host_scalar = || dev.buffer_from_slice(&[0.0f32]);
         let mut mrd_ws = Vec::with_capacity(self.mrd.len());
         for m in &self.mrd {
             let stft_p = SharedAudioOps::<B>::stft_params(batch, wav_len, m.n_fft, m.hop, true)?;
@@ -774,14 +768,14 @@ impl<B: Backend> CombinedDisc<B> {
             mrd_ws.push(MrdScratch {
                 n_frames: nf,
                 n_freq,
-                spec: z(batch * nf * n_freq * 2)?,
-                x0: z(batch * n_freq * nf)?,
-                d_x0: z(batch * n_freq * nf)?,
-                d_spec: z(batch * nf * n_freq * 2)?,
-                bwd_frames: z(batch * nf * m.n_fft)?,
-                d_wav: z(batch * wav_len)?,
+                spec: dev_f32(batch * nf * n_freq * 2)?,
+                x0: dev_f32(batch * n_freq * nf)?,
+                d_x0: dev_f32(batch * n_freq * nf)?,
+                d_spec: dev_f32(batch * nf * n_freq * 2)?,
+                bwd_frames: dev_f32(batch * nf * m.n_fft)?,
+                d_wav: dev_f32(batch * wav_len)?,
                 layers: l_ws,
-                elem_loss: z(last_n)?,
+                elem_loss: dev_f32(last_n)?,
             });
         }
 
@@ -800,11 +794,11 @@ impl<B: Backend> CombinedDisc<B> {
             let last_n = batch * h * w;
             mpd_ws.push(MpdScratch {
                 out_len,
-                x0: z(batch * out_len)?,
-                d_x0: z(batch * out_len)?,
-                d_wav: z(batch * wav_len)?,
+                x0: dev_f32(batch * out_len)?,
+                d_x0: dev_f32(batch * out_len)?,
+                d_wav: dev_f32(batch * wav_len)?,
                 layers: l_ws,
-                elem_loss: z(last_n)?,
+                elem_loss: dev_f32(last_n)?,
             });
         }
 
@@ -820,31 +814,16 @@ impl<B: Backend> CombinedDisc<B> {
             .unwrap_or(1024);
         let splitk_cap = max_mn * 64;
 
-        let max_dcol = mrd_ws
-            .iter()
-            .zip(self.mrd.iter())
-            .flat_map(|(s, m)| s.layers.iter().zip(m.layers.iter()))
-            .chain(
-                mpd_ws
-                    .iter()
-                    .zip(self.mpd.iter())
-                    .flat_map(|(s, m)| s.layers.iter().zip(m.layers.iter())),
-            )
-            .map(|(sc, l)| batch * sc.h_out * sc.w_out * l.spec.fan_in())
-            .max()
-            .unwrap_or(1);
-
         Ok(DiscWorkspace {
             batch,
             wav_len,
             mrd: mrd_ws,
             mpd: mpd_ws,
-            splitk_buf: z(splitk_cap)?,
+            splitk_buf: dev_f32(splitk_cap)?,
             splitk_cap,
-            d_col_shared: z(max_dcol)?,
-            loss_d: z(1)?,
-            loss_adv: z(1)?,
-            loss_fm: z(1)?,
+            loss_d: host_scalar()?,
+            loss_adv: host_scalar()?,
+            loss_fm: host_scalar()?,
         })
     }
 
@@ -874,7 +853,15 @@ impl<B: Backend> CombinedDisc<B> {
                 _pad2: 0,
             };
             audio.power_log_spec_fwd(enc, s.spec.view(), s.x0.view(), pp)?;
-            encode_conv_chain_fwd(enc, audio, &m.layers, &s.layers, s.x0.view(), ws.batch)?;
+            encode_conv_chain_fwd(
+                enc,
+                audio,
+                &m.layers,
+                &s.layers,
+                s.x0.view(),
+                ws.batch,
+                self.f16_acc,
+            )?;
         }
         for (m, s) in self.mpd.iter().zip(ws.mpd.iter()) {
             let pp = Pad1dParams {
@@ -884,7 +871,15 @@ impl<B: Backend> CombinedDisc<B> {
                 _pad0: 0,
             };
             audio.reflect_pad_1d_fwd(enc, wav, s.x0.view(), pp)?;
-            encode_conv_chain_fwd(enc, audio, &m.layers, &s.layers, s.x0.view(), ws.batch)?;
+            encode_conv_chain_fwd(
+                enc,
+                audio,
+                &m.layers,
+                &s.layers,
+                s.x0.view(),
+                ws.batch,
+                self.f16_acc,
+            )?;
         }
         Ok(())
     }
@@ -951,7 +946,7 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
-                ws_real.d_col_shared.view(),
+                self.f16_acc,
             )?;
         }
         for (m, s) in self.mpd.iter().zip(ws_real.mpd.iter()) {
@@ -990,7 +985,7 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_real.splitk_buf.view(),
                 ws_real.splitk_cap,
-                ws_real.d_col_shared.view(),
+                self.f16_acc,
             )?;
         }
 
@@ -1031,7 +1026,7 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.d_col_shared.view(),
+                self.f16_acc,
             )?;
         }
         for (m, s) in self.mpd.iter().zip(ws_fake.mpd.iter()) {
@@ -1070,7 +1065,7 @@ impl<B: Backend> CombinedDisc<B> {
                 None,
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.d_col_shared.view(),
+                self.f16_acc,
             )?;
         }
         Ok(())
@@ -1164,7 +1159,7 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.d_col_shared.view(),
+                self.f16_acc,
             )?;
             let pp = PowerSpecParams {
                 batch: ws_fake.batch as u32,
@@ -1255,7 +1250,7 @@ impl<B: Backend> CombinedDisc<B> {
                 Some(sf.d_x0.view()),
                 ws_fake.splitk_buf.view(),
                 ws_fake.splitk_cap,
-                ws_fake.d_col_shared.view(),
+                self.f16_acc,
             )?;
             let pp = Pad1dParams {
                 batch: ws_fake.batch as u32,

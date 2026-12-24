@@ -13,13 +13,14 @@
 
 use std::{
     path::{Path, PathBuf},
+    sync::mpsc,
     time::Instant,
 };
 
 use rand::{Rng, SeedableRng, rngs::StdRng, seq::SliceRandom};
 use safetensors::SafeTensors;
 use serde::Serialize;
-use tensa_core::{Backend, CommandList, DeviceBuffer};
+use tensa_core::{Backend, CommandList, DeviceBuffer, PendingWork, Placement};
 use tensa_ops::{SharedAudioOps, SharedTrainOps};
 
 use crate::{
@@ -27,7 +28,7 @@ use crate::{
     data::{AudioExample, load_tcdat, write_wav_24k},
     disc::CombinedDisc,
     error::{AudioTrainError, Result},
-    param::{AdamWWorkspace, save_params_safetensors},
+    param::{DeviceAdamWWorkspace, save_params_safetensors},
     spectral::{GpuMelExtractor, GpuMultiResSpecLoss, HOP, N_MEL, SR},
     vocos::{VocosConfig, VocosMini},
 };
@@ -61,6 +62,8 @@ pub struct TierCTrainConfig {
     pub log_every: usize,
     /// Deterministic seed.
     pub seed: u64,
+    /// Enable FP16-input / FP32-accumulate mixed-precision Conv2d kernels (default `true`).
+    pub mixed_precision: bool,
     /// Optional checkpoint to resume Stage 1 vocoder from.
     pub resume_vocos: Option<PathBuf>,
     /// Optional checkpoint to resume Stage 2 acoustic from.
@@ -83,6 +86,7 @@ impl Default for TierCTrainConfig {
             seg_frames_s3: 48,
             log_every: 250,
             seed: 42,
+            mixed_precision: true,
             resume_vocos: None,
             resume_acoustic: None,
         }
@@ -344,7 +348,8 @@ pub fn run_tierc_training_with_progress<B: Backend>(
 
     let mut ac = AcousticMini::new(dev, AcousticConfig::default(), cfg.seed)?;
     let mut voc = VocosMini::new(dev, VocosConfig::default(), cfg.seed + 1)?;
-    let mut disc = CombinedDisc::new(dev, 24, 24, cfg.seed + 2)?;
+    let disc = CombinedDisc::new(dev, 24, 24, cfg.seed + 2)?.with_f16_acc(cfg.mixed_precision);
+    let _ = train_ops;
 
     if let Some(p) = &cfg.resume_vocos {
         let bytes = std::fs::read(p)?;
@@ -371,10 +376,12 @@ pub fn run_tierc_training_with_progress<B: Backend>(
     let voc_params = voc.num_params();
     let disc_params = disc.num_params();
     emit(format!(
-        "[tensa-tts] params: AcousticMini={:.2}M  VocosMini={:.2}M  CombinedDisc={:.2}M",
+        "[tensa-tts] params: AcousticMini={:.2}M  VocosMini={:.2}M  CombinedDisc={:.2}M  \
+         mixed_precision={}",
         ac_params as f64 / 1e6,
         voc_params as f64 / 1e6,
-        disc_params as f64 / 1e6
+        disc_params as f64 / 1e6,
+        cfg.mixed_precision
     ));
 
     let mel_ext = GpuMelExtractor::new(dev)?;
@@ -388,8 +395,9 @@ pub fn run_tierc_training_with_progress<B: Backend>(
     let tot_s1 = cfg.s1_steps + cfg.s1_ft_steps;
     if tot_s1 > 0 {
         emit(format!(
-            "=== [tensa-tts] STAGE 1: VocosMini + CombinedDisc ({tot_s1} steps, bs={}) ===",
-            cfg.bs_voc
+            "=== [tensa-tts] STAGE 1: VocosMini + CombinedDisc ({tot_s1} steps, bs={}, \
+             f16_acc={}) ===",
+            cfg.bs_voc, cfg.mixed_precision
         ));
         let seg_len = cfg.seg_frames_s1 * HOP;
         let voc_ws = voc.alloc_workspace(dev, cfg.bs_voc, cfg.seg_frames_s1)?;
@@ -398,40 +406,71 @@ pub fn run_tierc_training_with_progress<B: Backend>(
         let spec_ws = spec_loss.alloc_workspace(dev, cfg.bs_voc, seg_len)?;
         let disc_ws_r = disc.alloc_workspace(dev, cfg.bs_voc, seg_len)?;
         let disc_ws_f = disc.alloc_workspace(dev, cfg.bs_voc, seg_len)?;
-        let opt_v_ws = AdamWWorkspace::new(dev, &voc.params())?;
-        let opt_d_ws = AdamWWorkspace::new(dev, &disc.params())?;
+        let voc_params_ref = voc.params();
+        let disc_params_ref = disc.params();
+        let opt_v_ws = DeviceAdamWWorkspace::new(dev, voc_params_ref.len())?;
+        let opt_d_ws = DeviceAdamWWorkspace::new(dev, disc_params_ref.len())?;
+
+        // Ping-pong host staging buffers for zero-alloc, 1-deep async-pipelined GPU execution
+        let wav_bytes = cfg.bs_voc * seg_len * std::mem::size_of::<f32>();
+        let mut wav_staging = [
+            dev.alloc_zeroed_buffer(wav_bytes, Placement::Host)?,
+            dev.alloc_zeroed_buffer(wav_bytes, Placement::Host)?,
+        ];
 
         let t0 = Instant::now();
         let mut last_msg = String::new();
         let gan_ramp = if tot_s1 <= 20 { 2.0f32 } else { 1500.0f32 };
+        let s1_seed = cfg.seed.wrapping_add(101);
+        let s1_steps = cfg.s1_steps;
+        let bs_voc = cfg.bs_voc;
 
-        for step in 0..tot_s1 {
-            let in_studio_ft = step >= cfg.s1_steps;
-            let prob_studio = if in_studio_ft { 1.0 } else { 0.5 };
-            let lr_scale = if in_studio_ft {
-                0.25
-            } else {
-                cosine_warmup_lr(step, cfg.s1_steps, 500.min(cfg.s1_steps.max(1)), 0.05)
-            };
-            let lr_v = 3e-4 * lr_scale;
-            let lr_d = 2e-4 * lr_scale;
-            let gan_w = ((step + 1) as f32 / gan_ramp).min(1.0);
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = mpsc::sync_channel::<Vec<f32>>(2);
+            scope.spawn(move || {
+                let mut prng = StdRng::seed_from_u64(s1_seed);
+                for step in 0..tot_s1 {
+                    let prob_studio = if step >= s1_steps { 1.0 } else { 0.5 };
+                    let batch_wav = sample_voc_batch_host(
+                        &mut prng,
+                        tr_synth,
+                        tr_studio,
+                        prob_studio,
+                        bs_voc,
+                        seg_len,
+                    );
+                    if tx.send(batch_wav).is_err() {
+                        break;
+                    }
+                }
+            });
 
-            let wav_real_h = sample_voc_batch_host(
-                &mut rng,
-                tr_synth,
-                tr_studio,
-                prob_studio,
-                cfg.bs_voc,
-                seg_len,
-            );
-            let b_wav_real = dev.buffer_from_slice(&wav_real_h)?;
-            let log_this = step % cfg.log_every == 0 || step == tot_s1 - 1;
+            let mut in_flight: Option<<B::Batch as CommandList>::Pending> = None;
 
-            // Command Batch 1: Mel(real) -> Vocos(mel_gt) -> Discriminator D-step
-            {
-                let mut enc = dev.begin_batch()?;
-                mel_ext.encode_extract(&mut enc, audio, b_wav_real.view(), &mel_ws_gt)?;
+            for step in 0..tot_s1 {
+                let in_studio_ft = step >= cfg.s1_steps;
+                let lr_scale = if in_studio_ft {
+                    0.25
+                } else {
+                    cosine_warmup_lr(step, cfg.s1_steps, 500.min(cfg.s1_steps.max(1)), 0.05)
+                };
+                let lr_v = 3e-4 * lr_scale;
+                let lr_d = 2e-4 * lr_scale;
+                let gan_w = ((step + 1) as f32 / gan_ramp).min(1.0);
+                let log_this = step % cfg.log_every == 0 || step == tot_s1 - 1;
+
+                let wav_real_h = rx.recv().map_err(|_| {
+                    AudioTrainError::InvalidArg("Stage 1 batch prefetcher ended early".into())
+                })?;
+                let slot = step & 1;
+                dev.write_device_slice(&mut wav_staging[slot], &wav_real_h)?;
+                let wav_real_v = wav_staging[slot].view();
+
+                // Single Zero-Sync Unretained Command Buffer:
+                // Mel(real) -> Vocos fwd -> Disc D-step -> Disc AdamW ->
+                // SpecLoss + MelL1 -> Disc G-step -> Vocos bwd -> Vocos AdamW
+                let mut enc = dev.begin_unretained_batch()?;
+                mel_ext.encode_extract(&mut enc, audio, wav_real_v, &mel_ws_gt)?;
                 voc.encode_forward_from_gpu_mel(
                     &mut enc,
                     audio,
@@ -441,20 +480,16 @@ pub fn run_tierc_training_with_progress<B: Backend>(
                 disc.encode_d_step(
                     &mut enc,
                     audio,
-                    b_wav_real.view(),
+                    wav_real_v,
                     voc_ws.wav_out.view(),
                     &disc_ws_r,
                     &disc_ws_f,
                     log_this,
                 )?;
-                enc.commit_and_wait()?;
-            }
-            {
-                let mut dp = disc.params_mut();
-                let _ = opt_d_ws.step(
-                    dev,
-                    train_ops,
-                    &mut dp,
+                opt_d_ws.encode_step(
+                    &mut enc,
+                    audio,
+                    &disc_params_ref,
                     (step + 1) as u64,
                     lr_d,
                     0.8,
@@ -463,17 +498,11 @@ pub fn run_tierc_training_with_progress<B: Backend>(
                     0.0,
                     5.0,
                 )?;
-            }
-
-            // Command Batch 2: MultiResSpec(2.0) + MelL1(4.0) + AdvG(0.25*gan_w) + FM(3.0*gan_w) ->
-            // Vocos bwd
-            {
-                let mut enc = dev.begin_batch()?;
                 spec_loss.encode_loss_and_grad(
                     &mut enc,
                     audio,
                     voc_ws.wav_out.view(),
-                    b_wav_real.view(),
+                    wav_real_v,
                     &spec_ws,
                     2.0,
                 )?;
@@ -490,7 +519,7 @@ pub fn run_tierc_training_with_progress<B: Backend>(
                 disc.encode_g_step(
                     &mut enc,
                     audio,
-                    b_wav_real.view(),
+                    wav_real_v,
                     voc_ws.wav_out.view(),
                     &disc_ws_r,
                     &disc_ws_f,
@@ -501,14 +530,10 @@ pub fn run_tierc_training_with_progress<B: Backend>(
                     log_this,
                 )?;
                 voc.encode_backward(&mut enc, audio, spec_ws.d_wav.view(), &voc_ws)?;
-                enc.commit_and_wait()?;
-            }
-            {
-                let mut vp = voc.params_mut();
-                let _ = opt_v_ws.step(
-                    dev,
-                    train_ops,
-                    &mut vp,
+                opt_v_ws.encode_step(
+                    &mut enc,
+                    audio,
+                    &voc_params_ref,
                     (step + 1) as u64,
                     lr_v,
                     0.8,
@@ -517,23 +542,36 @@ pub fn run_tierc_training_with_progress<B: Backend>(
                     1e-2,
                     5.0,
                 )?;
-            }
 
-            if log_this {
-                let ls = spec_ws.read_loss()?;
-                let lm = mel_ws_fake.loss_buf.to_vec::<f32>()?[0];
-                let ld = disc_ws_r.read_loss_d()?;
-                let (la, lf) = disc_ws_f.read_loss_g()?;
-                let dt = t0.elapsed().as_secs_f64() / (step + 1) as f64;
-                let phase = if in_studio_ft { "S1-studio" } else { "S1-mix" };
-                last_msg = format!("spec={ls:.3} mel={lm:.3} adv={la:.3} fm={lf:.3} D={ld:.3}");
-                emit(format!(
-                    "[{phase}] {step}/{tot_s1} [{:.1}ms/it | {:.1} clips/s] {last_msg}",
-                    dt * 1e3,
-                    cfg.bs_voc as f64 / dt
-                ));
+                if log_this {
+                    if let Some(prev) = in_flight.take() {
+                        prev.wait()?;
+                    }
+                    enc.commit_and_wait()?;
+                    let ls = spec_ws.read_loss()?;
+                    let lm = mel_ws_fake.loss_buf.to_vec::<f32>()?[0];
+                    let ld = disc_ws_r.read_loss_d()?;
+                    let (la, lf) = disc_ws_f.read_loss_g()?;
+                    let dt = t0.elapsed().as_secs_f64() / (step + 1) as f64;
+                    let phase = if in_studio_ft { "S1-studio" } else { "S1-mix" };
+                    last_msg = format!("spec={ls:.3} mel={lm:.3} adv={la:.3} fm={lf:.3} D={ld:.3}");
+                    emit(format!(
+                        "[{phase}] {step}/{tot_s1} [{:.1}ms/it | {:.1} clips/s] {last_msg}",
+                        dt * 1e3,
+                        cfg.bs_voc as f64 / dt
+                    ));
+                } else {
+                    let cur = enc.commit_async();
+                    if let Some(prev) = in_flight.replace(cur) {
+                        prev.wait()?;
+                    }
+                }
             }
-        }
+            if let Some(prev) = in_flight.take() {
+                prev.wait()?;
+            }
+            Ok(())
+        })?;
         let elapsed = t0.elapsed().as_secs_f64();
         save_params_safetensors(
             &cfg.out_dir.join("tierc_vocos_s1.safetensors"),
@@ -561,140 +599,164 @@ pub fn run_tierc_training_with_progress<B: Backend>(
             "=== [tensa-tts] STAGE 2: AcousticMini ({} steps, bs={}) ===",
             cfg.s2_steps, cfg.bs_ac
         ));
-        let opt_a_ws = AdamWWorkspace::new(dev, &ac.params())?;
+        let opt_a_ws = DeviceAdamWWorkspace::new(dev, ac.params().len())?;
         let t0 = Instant::now();
         let mut last_msg = String::new();
+        let s2_seed = cfg.seed.wrapping_add(202);
+        let s2_steps = cfg.s2_steps;
+        let bs_ac = cfg.bs_ac;
 
-        for step in 0..cfg.s2_steps {
-            let lr_a =
-                4e-4 * cosine_warmup_lr(step, cfg.s2_steps, 500.min(cfg.s2_steps.max(1)), 0.03);
-            let batch = sample_ac_batch(&mut rng, tr_synth, tr_studio, 0.35, cfg.bs_ac);
-            let b_wav = dev.buffer_from_slice(&batch.wav_padded)?;
-            let mel_gt = mel_ext.extract_host(dev, audio, &b_wav, batch.bs, batch.wav_len)?;
-
-            let mut s_mel = 0.0f32;
-            let mut s_tail = 0.0f32;
-            let mut s_dur = 0.0f32;
-
-            let _ = ac.forward_and_backward(
-                dev,
-                audio,
-                &batch.ids,
-                &batch.dur,
-                &batch.domains,
-                &batch.pmask,
-                &batch.fmask,
-                batch.bs,
-                batch.p_len,
-                |mel_pred, log_dur, t_len| {
-                    let fm_sum = batch.fmask.iter().sum::<f32>().max(1.0) * N_MEL as f32;
-                    let tm_sum = batch.tail_m.iter().sum::<f32>().max(1.0) * N_MEL as f32;
-                    let mut d_mel = vec![0.0f32; mel_pred.len()];
-                    let mut l_mel = 0.0f64;
-                    let mut l_tail = 0.0f64;
-                    for b in 0..batch.bs {
-                        for t in 0..t_len {
-                            let fm = batch.fmask[b * t_len + t];
-                            let tm = batch.tail_m[b * t_len + t];
-                            if fm <= 0.0 {
-                                continue;
-                            }
-                            let base = (b * t_len + t) * N_MEL;
-                            for m in 0..N_MEL {
-                                let diff = mel_pred[base + m] - mel_gt[base + m];
-                                let ad = diff.abs();
-                                let sgn = if diff > 0.0 {
-                                    1.0
-                                } else if diff < 0.0 {
-                                    -1.0
-                                } else {
-                                    0.0
-                                };
-                                l_mel += f64::from(ad);
-                                let mut g = sgn / fm_sum + 0.5 * diff / fm_sum; // L1 + 0.25*MSE
-                                if tm > 0.0 {
-                                    l_tail += f64::from(ad);
-                                    g += 0.5 * sgn / tm_sum;
-                                }
-                                d_mel[base + m] = g;
-                            }
-                        }
+        std::thread::scope(|scope| -> Result<()> {
+            let (tx, rx) = mpsc::sync_channel::<AcBatch>(2);
+            scope.spawn(move || {
+                let mut prng = StdRng::seed_from_u64(s2_seed);
+                for _ in 0..s2_steps {
+                    let b = sample_ac_batch(&mut prng, tr_synth, tr_studio, 0.35, bs_ac);
+                    if tx.send(b).is_err() {
+                        break;
                     }
-                    s_mel = (l_mel / f64::from(fm_sum)) as f32;
-                    s_tail = (l_tail / f64::from(tm_sum)) as f32;
+                }
+            });
 
-                    // Duration SmoothL1(beta=0.2) + 0.3 * TotalDuration L1
-                    let pm_sum = batch.pmask.iter().sum::<f32>().max(1.0);
-                    let mut d_ld = vec![0.0f32; log_dur.len()];
-                    let mut l_dur = 0.0f64;
-                    for b in 0..batch.bs {
-                        let mut pred_tot = 0.0f32;
-                        let true_tot = (batch.lens[b].max(1)) as f32;
-                        for p in 0..batch.p_len {
-                            let idx = b * batch.p_len + p;
-                            if batch.pmask[idx] <= 0.0 {
-                                continue;
-                            }
-                            let tgt = (batch.dur[idx].max(1) as f32).ln();
-                            let diff = log_dur[idx] - tgt;
-                            let ad = diff.abs();
-                            let (sl, g_sl) = if ad < 0.2 {
-                                (0.5 * diff * diff / 0.2, diff / 0.2)
-                            } else {
-                                (ad - 0.1, if diff > 0.0 { 1.0 } else { -1.0 })
-                            };
-                            l_dur += f64::from(sl);
-                            d_ld[idx] = g_sl / pm_sum;
-                            pred_tot += log_dur[idx].clamp(0.0, 4.5).exp();
-                        }
-                        let tot_diff = pred_tot - true_tot;
-                        let tot_sgn = if tot_diff > 0.0 {
-                            1.0
-                        } else if tot_diff < 0.0 {
-                            -1.0
-                        } else {
-                            0.0
-                        };
-                        let tot_scale = 0.3 * tot_sgn / (batch.bs as f32 * true_tot);
-                        for p in 0..batch.p_len {
-                            let idx = b * batch.p_len + p;
-                            if batch.pmask[idx] > 0.0 && log_dur[idx] > 0.0 && log_dur[idx] < 4.5 {
-                                d_ld[idx] += tot_scale * log_dur[idx].exp();
-                            }
-                        }
-                    }
-                    s_dur = (l_dur / f64::from(pm_sum)) as f32;
-                    (d_mel, d_ld)
-                },
-            )?;
+            for step in 0..cfg.s2_steps {
+                let lr_a =
+                    4e-4 * cosine_warmup_lr(step, cfg.s2_steps, 500.min(cfg.s2_steps.max(1)), 0.03);
+                let batch = rx.recv().map_err(|_| {
+                    AudioTrainError::InvalidArg("Stage 2 batch prefetcher ended early".into())
+                })?;
+                let b_wav = dev.device_buffer_from_slice(&batch.wav_padded)?;
+                let mel_gt = mel_ext.extract_host(dev, audio, &b_wav, batch.bs, batch.wav_len)?;
 
-            {
-                let mut ap = ac.params_mut();
-                let _ = opt_a_ws.step(
+                let mut s_mel = 0.0f32;
+                let mut s_tail = 0.0f32;
+                let mut s_dur = 0.0f32;
+
+                let _ = ac.forward_and_backward(
                     dev,
-                    train_ops,
-                    &mut ap,
-                    (step + 1) as u64,
-                    lr_a,
-                    0.9,
-                    0.98,
-                    1e-8,
-                    1e-2,
-                    3.0,
-                )?;
-            }
+                    audio,
+                    &batch.ids,
+                    &batch.dur,
+                    &batch.domains,
+                    &batch.pmask,
+                    &batch.fmask,
+                    batch.bs,
+                    batch.p_len,
+                    |mel_pred, log_dur, t_len| {
+                        let fm_sum = batch.fmask.iter().sum::<f32>().max(1.0) * N_MEL as f32;
+                        let tm_sum = batch.tail_m.iter().sum::<f32>().max(1.0) * N_MEL as f32;
+                        let mut d_mel = vec![0.0f32; mel_pred.len()];
+                        let mut l_mel = 0.0f64;
+                        let mut l_tail = 0.0f64;
+                        for b in 0..batch.bs {
+                            for t in 0..t_len {
+                                let fm = batch.fmask[b * t_len + t];
+                                let tm = batch.tail_m[b * t_len + t];
+                                if fm <= 0.0 {
+                                    continue;
+                                }
+                                let base = (b * t_len + t) * N_MEL;
+                                for m in 0..N_MEL {
+                                    let diff = mel_pred[base + m] - mel_gt[base + m];
+                                    let ad = diff.abs();
+                                    let sgn = if diff > 0.0 {
+                                        1.0
+                                    } else if diff < 0.0 {
+                                        -1.0
+                                    } else {
+                                        0.0
+                                    };
+                                    l_mel += f64::from(ad);
+                                    let mut g = sgn / fm_sum + 0.5 * diff / fm_sum; // L1 + 0.25*MSE
+                                    if tm > 0.0 {
+                                        l_tail += f64::from(ad);
+                                        g += 0.5 * sgn / tm_sum;
+                                    }
+                                    d_mel[base + m] = g;
+                                }
+                            }
+                        }
+                        s_mel = (l_mel / f64::from(fm_sum)) as f32;
+                        s_tail = (l_tail / f64::from(tm_sum)) as f32;
 
-            if step % cfg.log_every == 0 || step == cfg.s2_steps - 1 {
-                let dt = t0.elapsed().as_secs_f64() / (step + 1) as f64;
-                last_msg = format!("mel={s_mel:.3} tail={s_tail:.3} dur={s_dur:.3}");
-                emit(format!(
-                    "[S2-ac] {step}/{} [{:.1}ms/it | {:.1} clips/s] {last_msg}",
-                    cfg.s2_steps,
-                    dt * 1e3,
-                    cfg.bs_ac as f64 / dt
-                ));
+                        // Duration SmoothL1(beta=0.2) + 0.3 * TotalDuration L1
+                        let pm_sum = batch.pmask.iter().sum::<f32>().max(1.0);
+                        let mut d_ld = vec![0.0f32; log_dur.len()];
+                        let mut l_dur = 0.0f64;
+                        for b in 0..batch.bs {
+                            let mut pred_tot = 0.0f32;
+                            let true_tot = (batch.lens[b].max(1)) as f32;
+                            for p in 0..batch.p_len {
+                                let idx = b * batch.p_len + p;
+                                if batch.pmask[idx] <= 0.0 {
+                                    continue;
+                                }
+                                let tgt = (batch.dur[idx].max(1) as f32).ln();
+                                let diff = log_dur[idx] - tgt;
+                                let ad = diff.abs();
+                                let (sl, g_sl) = if ad < 0.2 {
+                                    (0.5 * diff * diff / 0.2, diff / 0.2)
+                                } else {
+                                    (ad - 0.1, if diff > 0.0 { 1.0 } else { -1.0 })
+                                };
+                                l_dur += f64::from(sl);
+                                d_ld[idx] = g_sl / pm_sum;
+                                pred_tot += log_dur[idx].clamp(0.0, 4.5).exp();
+                            }
+                            let tot_diff = pred_tot - true_tot;
+                            let tot_sgn = if tot_diff > 0.0 {
+                                1.0
+                            } else if tot_diff < 0.0 {
+                                -1.0
+                            } else {
+                                0.0
+                            };
+                            let tot_scale = 0.3 * tot_sgn / (batch.bs as f32 * true_tot);
+                            for p in 0..batch.p_len {
+                                let idx = b * batch.p_len + p;
+                                if batch.pmask[idx] > 0.0
+                                    && log_dur[idx] > 0.0
+                                    && log_dur[idx] < 4.5
+                                {
+                                    d_ld[idx] += tot_scale * log_dur[idx].exp();
+                                }
+                            }
+                        }
+                        s_dur = (l_dur / f64::from(pm_sum)) as f32;
+                        (d_mel, d_ld)
+                    },
+                )?;
+
+                {
+                    let ap = ac.params();
+                    let mut enc = dev.begin_unretained_batch()?;
+                    opt_a_ws.encode_step(
+                        &mut enc,
+                        audio,
+                        &ap,
+                        (step + 1) as u64,
+                        lr_a,
+                        0.9,
+                        0.98,
+                        1e-8,
+                        1e-2,
+                        3.0,
+                    )?;
+                    enc.commit_and_wait()?;
+                }
+
+                if step % cfg.log_every == 0 || step == cfg.s2_steps - 1 {
+                    let dt = t0.elapsed().as_secs_f64() / (step + 1) as f64;
+                    last_msg = format!("mel={s_mel:.3} tail={s_tail:.3} dur={s_dur:.3}");
+                    emit(format!(
+                        "[S2-ac] {step}/{} [{:.1}ms/it | {:.1} clips/s] {last_msg}",
+                        cfg.s2_steps,
+                        dt * 1e3,
+                        cfg.bs_ac as f64 / dt
+                    ));
+                }
             }
-        }
+            Ok(())
+        })?;
         let elapsed = t0.elapsed().as_secs_f64();
         save_params_safetensors(&cfg.out_dir.join("tierc_ac_s2.safetensors"), &ac.params())?;
         stages.push(StageReport {
@@ -721,9 +783,10 @@ pub fn run_tierc_training_with_progress<B: Backend>(
         let spec_ws = spec_loss.alloc_workspace(dev, cfg.bs_ac, seg_len)?;
         let disc_ws_r = disc.alloc_workspace(dev, cfg.bs_ac, seg_len)?;
         let disc_ws_f = disc.alloc_workspace(dev, cfg.bs_ac, seg_len)?;
-        let opt_a_ws = AdamWWorkspace::new(dev, &ac.params())?;
-        let opt_v_ws = AdamWWorkspace::new(dev, &voc.params())?;
-        let opt_d_ws = AdamWWorkspace::new(dev, &disc.params())?;
+        let opt_a_ws = DeviceAdamWWorkspace::new(dev, ac.params().len())?;
+        let opt_v_ws = DeviceAdamWWorkspace::new(dev, voc.params().len())?;
+        let opt_d_ws = DeviceAdamWWorkspace::new(dev, disc.params().len())?;
+        let disc_params_ref = disc.params();
         let t0 = Instant::now();
         let mut last_msg = String::new();
 
@@ -789,71 +852,57 @@ pub fn run_tierc_training_with_progress<B: Backend>(
                     let mut d_mel_win = vec![0.0f32; mel_win.len()];
                     if let Ok(b_mel_win) = dev.buffer_from_slice(&mel_win) {
                         let ok = (|| -> Result<()> {
-                            {
-                                let mut enc = dev.begin_batch()?;
-                                voc.encode_forward_from_gpu_mel(
-                                    &mut enc,
-                                    audio,
-                                    b_mel_win.view(),
-                                    &voc_ws,
-                                )?;
-                                disc.encode_d_step(
-                                    &mut enc,
-                                    audio,
-                                    b_wav_real.view(),
-                                    voc_ws.wav_out.view(),
-                                    &disc_ws_r,
-                                    &disc_ws_f,
-                                    log_this,
-                                )?;
-                                enc.commit_and_wait()?;
-                            }
-                            {
-                                let mut dp = disc.params_mut();
-                                let _ = opt_d_ws.step(
-                                    dev,
-                                    train_ops,
-                                    &mut dp,
-                                    (step + 1) as u64,
-                                    8e-5,
-                                    0.8,
-                                    0.99,
-                                    1e-8,
-                                    0.0,
-                                    5.0,
-                                )?;
-                            }
-                            {
-                                let mut enc = dev.begin_batch()?;
-                                spec_loss.encode_loss_and_grad(
-                                    &mut enc,
-                                    audio,
-                                    voc_ws.wav_out.view(),
-                                    b_wav_real.view(),
-                                    &spec_ws,
-                                    2.0,
-                                )?;
-                                disc.encode_g_step(
-                                    &mut enc,
-                                    audio,
-                                    b_wav_real.view(),
-                                    voc_ws.wav_out.view(),
-                                    &disc_ws_r,
-                                    &disc_ws_f,
-                                    spec_ws.d_wav.view(),
-                                    0.2,
-                                    2.5,
-                                    1.0,
-                                    log_this,
-                                )?;
-                                voc.encode_backward(
-                                    &mut enc,
-                                    audio,
-                                    spec_ws.d_wav.view(),
-                                    &voc_ws,
-                                )?;
-                                enc.commit_and_wait()?;
-                            }
+                            let mut enc = dev.begin_unretained_batch()?;
+                            voc.encode_forward_from_gpu_mel(
+                                &mut enc,
+                                audio,
+                                b_mel_win.view(),
+                                &voc_ws,
+                            )?;
+                            disc.encode_d_step(
+                                &mut enc,
+                                audio,
+                                b_wav_real.view(),
+                                voc_ws.wav_out.view(),
+                                &disc_ws_r,
+                                &disc_ws_f,
+                                log_this,
+                            )?;
+                            opt_d_ws.encode_step(
+                                &mut enc,
+                                audio,
+                                &disc_params_ref,
+                                (step + 1) as u64,
+                                8e-5,
+                                0.8,
+                                0.99,
+                                1e-8,
+                                0.0,
+                                5.0,
+                            )?;
+                            spec_loss.encode_loss_and_grad(
+                                &mut enc,
+                                audio,
+                                voc_ws.wav_out.view(),
+                                b_wav_real.view(),
+                                &spec_ws,
+                                2.0,
+                            )?;
+                            disc.encode_g_step(
+                                &mut enc,
+                                audio,
+                                b_wav_real.view(),
+                                voc_ws.wav_out.view(),
+                                &disc_ws_r,
+                                &disc_ws_f,
+                                spec_ws.d_wav.view(),
+                                0.2,
+                                2.5,
+                                1.0,
+                                log_this,
+                            )?;
+                            voc.encode_backward(&mut enc, audio, spec_ws.d_wav.view(), &voc_ws)?;
+                            enc.commit_and_wait()?;
                             d_mel_win = voc_ws.d_mel.to_vec()?;
                             if log_this {
                                 s_spec = spec_ws.read_loss()?;
@@ -925,11 +974,13 @@ pub fn run_tierc_training_with_progress<B: Backend>(
             )?;
 
             {
-                let mut ap = ac.params_mut();
-                let _ = opt_a_ws.step(
-                    dev,
-                    train_ops,
-                    &mut ap,
+                let ap = ac.params();
+                let vp = voc.params();
+                let mut enc = dev.begin_unretained_batch()?;
+                opt_a_ws.encode_step(
+                    &mut enc,
+                    audio,
+                    &ap,
                     (step + 1) as u64,
                     8e-5,
                     0.85,
@@ -938,13 +989,10 @@ pub fn run_tierc_training_with_progress<B: Backend>(
                     1e-2,
                     3.0,
                 )?;
-            }
-            {
-                let mut vp = voc.params_mut();
-                let _ = opt_v_ws.step(
-                    dev,
-                    train_ops,
-                    &mut vp,
+                opt_v_ws.encode_step(
+                    &mut enc,
+                    audio,
+                    &vp,
                     (step + 1) as u64,
                     8e-5,
                     0.85,
@@ -953,6 +1001,7 @@ pub fn run_tierc_training_with_progress<B: Backend>(
                     1e-2,
                     3.0,
                 )?;
+                enc.commit_and_wait()?;
             }
 
             if log_this {

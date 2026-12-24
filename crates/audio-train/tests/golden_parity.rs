@@ -18,10 +18,10 @@ fn lock_gpu() -> MutexGuard<'static, ()> {
 
 use safetensors::SafeTensors;
 use tensa_audio_train::{
-    AcousticConfig, AcousticMini, AdamWWorkspace, CombinedDisc, GpuMelExtractor,
-    GpuMultiResSpecLoss, HOP, N_MEL, VocosConfig, VocosMini, read_f32_tensor,
+    AcousticConfig, AcousticMini, AdamWWorkspace, CombinedDisc, DeviceAdamWWorkspace,
+    GpuMelExtractor, GpuMultiResSpecLoss, HOP, N_MEL, VocosConfig, VocosMini, read_f32_tensor,
 };
-use tensa_core::{Backend, CommandList, DeviceBuffer};
+use tensa_core::{Backend, CommandList, DeviceBuffer, PendingWork, Placement};
 use tensa_ops::{SharedAudioOps, SharedTrainOps, TrainBackend};
 
 #[cfg(feature = "cuda")]
@@ -522,6 +522,76 @@ fn test_pytorch_golden_parity_combined_disc() {
     assert!((loss_adv_got - loss_adv_ref[0]).abs() < 2e-3);
     assert!((loss_fm_got - loss_fm_ref[0]).abs() < 2e-3);
     assert!(dwav_rel < 5e-3, "CombinedDisc G d_wav mismatch: {dwav_rel}");
+
+    // 3. Verify FP16-input / FP32-accumulate mixed-precision Conv2d parity (both D-step & G-step)
+    disc.set_f16_acc(true);
+    {
+        let mut enc = dev.begin_unretained_batch().unwrap();
+        disc.encode_d_step(
+            &mut enc,
+            &audio,
+            b_real.view(),
+            b_fake.view(),
+            &ws_r,
+            &ws_f,
+            true,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+    }
+    let loss_d_f16 = ws_r.read_loss_d().unwrap();
+    let mut worst_d_f16 = 0.0f64;
+    let mut worst_d_f16_abs = 0.0f32;
+    let mut worst_d_f16_name = String::new();
+    for p in disc.params() {
+        let (_, g_ref) = read_f32_tensor(&st, &format!("disc.g.{}", p.name)).unwrap();
+        let g_got = p.read_g().unwrap();
+        let abs_e = max_abs(&g_got, &g_ref);
+        let r = rel_l2(&g_got, &g_ref);
+        if abs_e > 1e-4 && r > worst_d_f16 {
+            worst_d_f16 = r;
+            worst_d_f16_name = p.name.clone();
+        }
+        worst_d_f16_abs = worst_d_f16_abs.max(abs_e);
+    }
+    {
+        let mut enc = dev.begin_unretained_batch().unwrap();
+        disc.encode_g_step(
+            &mut enc,
+            &audio,
+            b_real.view(),
+            b_fake.view(),
+            &ws_r,
+            &ws_f,
+            b_dwav.view(),
+            0.25,
+            3.0,
+            0.0,
+            true,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+    }
+    let (loss_adv_f16, loss_fm_f16) = ws_f.read_loss_g().unwrap();
+    let dwav_f16: Vec<f32> = b_dwav.to_vec().unwrap();
+    let dwav_rel_f16 = rel_l2(&dwav_f16, &dwav_fake_ref);
+    println!(
+        "CombinedDisc BF16-Acc: loss_d_err={:.3e} worst_grad={worst_d_f16:.3e} \
+         (max_abs={worst_d_f16_abs:.3e}, {worst_d_f16_name}) adv_err={:.3e} fm_err={:.3e} \
+         d_wav_rel={dwav_rel_f16:.3e}",
+        (loss_d_f16 - loss_d_ref[0]).abs(),
+        (loss_adv_f16 - loss_adv_ref[0]).abs(),
+        (loss_fm_f16 - loss_fm_ref[0]).abs(),
+    );
+    assert!((loss_d_f16 - loss_d_ref[0]).abs() < 1e-2);
+    assert!(
+        worst_d_f16_abs < 5e-4,
+        "BF16-Acc disc grad max_abs mismatch: {worst_d_f16_abs}"
+    );
+    assert!(
+        dwav_rel_f16 < 3e-2,
+        "BF16-Acc disc G d_wav mismatch: {dwav_rel_f16}"
+    );
 }
 
 #[test]
@@ -776,6 +846,203 @@ fn profile_tierc_breakdown() {
 
     println!("=== S2 Breakdown (bs=16, P=96, T=384) ===");
     let mut ac = AcousticMini::new(dev.as_ref(), AcousticConfig::default(), 3).unwrap();
+    let opt_a_dev = DeviceAdamWWorkspace::new(dev.as_ref(), ac.params().len()).unwrap();
+    let opt_v_dev = DeviceAdamWWorkspace::new(dev.as_ref(), voc.params().len()).unwrap();
+    let opt_d_dev = DeviceAdamWWorkspace::new(dev.as_ref(), disc.params().len()).unwrap();
+    let vp_refs = voc.params();
+
+    // Also benchmark fused 1-CB P0/P1/P2 S1 step (FP32 and FP16-Acc) with async ping-pong!
+    for f16 in [false, true] {
+        disc.set_f16_acc(f16);
+        let dp_refs = disc.params();
+        let mut staging = [
+            dev.alloc_zeroed_buffer(batch * wav_len * 4, Placement::Host)
+                .unwrap(),
+            dev.alloc_zeroed_buffer(batch * wav_len * 4, Placement::Host)
+                .unwrap(),
+        ];
+        dev.write_device_slice(&mut staging[0], &wav_h).unwrap();
+        dev.write_device_slice(&mut staging[1], &wav_h).unwrap();
+        // Warmup 2
+        for s in 0..2usize {
+            let mut enc = dev.begin_unretained_batch().unwrap();
+            let rv = staging[s & 1].view();
+            mel_ext
+                .encode_extract(&mut enc, &audio, rv, &mel_ws_gt)
+                .unwrap();
+            voc.encode_forward_from_gpu_mel(&mut enc, &audio, mel_ws_gt.log_mel.view(), &voc_ws)
+                .unwrap();
+            disc.encode_d_step(
+                &mut enc,
+                &audio,
+                rv,
+                voc_ws.wav_out.view(),
+                &disc_ws_r,
+                &disc_ws_f,
+                false,
+            )
+            .unwrap();
+            opt_d_dev
+                .encode_step(
+                    &mut enc,
+                    &audio,
+                    &dp_refs,
+                    (s + 1) as u64,
+                    2e-4,
+                    0.8,
+                    0.99,
+                    1e-8,
+                    0.0,
+                    5.0,
+                )
+                .unwrap();
+            spec_loss
+                .encode_loss_and_grad(&mut enc, &audio, voc_ws.wav_out.view(), rv, &spec_ws, 2.0)
+                .unwrap();
+            mel_ext
+                .encode_extract(&mut enc, &audio, voc_ws.wav_out.view(), &mel_ws_fk)
+                .unwrap();
+            mel_ext
+                .encode_mel_l1_from_ws(
+                    &mut enc,
+                    &audio,
+                    &mel_ws_fk,
+                    &mel_ws_gt,
+                    spec_ws.d_wav.view(),
+                    4.0,
+                    1.0,
+                )
+                .unwrap();
+            disc.encode_g_step(
+                &mut enc,
+                &audio,
+                rv,
+                voc_ws.wav_out.view(),
+                &disc_ws_r,
+                &disc_ws_f,
+                spec_ws.d_wav.view(),
+                0.25,
+                3.0,
+                1.0,
+                false,
+            )
+            .unwrap();
+            voc.encode_backward(&mut enc, &audio, spec_ws.d_wav.view(), &voc_ws)
+                .unwrap();
+            opt_v_dev
+                .encode_step(
+                    &mut enc,
+                    &audio,
+                    &vp_refs,
+                    (s + 1) as u64,
+                    3e-4,
+                    0.8,
+                    0.99,
+                    1e-8,
+                    1e-2,
+                    5.0,
+                )
+                .unwrap();
+            enc.commit_and_wait().unwrap();
+        }
+        let t_s1 = Instant::now();
+        let mut in_flight: Option<<TestBackend as Backend>::Batch> = None;
+        let _ = in_flight.take();
+        let mut pending: Option<<<TestBackend as Backend>::Batch as CommandList>::Pending> = None;
+        for s in 0..n {
+            let mut enc = dev.begin_unretained_batch().unwrap();
+            let rv = staging[s & 1].view();
+            mel_ext
+                .encode_extract(&mut enc, &audio, rv, &mel_ws_gt)
+                .unwrap();
+            voc.encode_forward_from_gpu_mel(&mut enc, &audio, mel_ws_gt.log_mel.view(), &voc_ws)
+                .unwrap();
+            disc.encode_d_step(
+                &mut enc,
+                &audio,
+                rv,
+                voc_ws.wav_out.view(),
+                &disc_ws_r,
+                &disc_ws_f,
+                false,
+            )
+            .unwrap();
+            opt_d_dev
+                .encode_step(
+                    &mut enc,
+                    &audio,
+                    &dp_refs,
+                    (s + 10) as u64,
+                    2e-4,
+                    0.8,
+                    0.99,
+                    1e-8,
+                    0.0,
+                    5.0,
+                )
+                .unwrap();
+            spec_loss
+                .encode_loss_and_grad(&mut enc, &audio, voc_ws.wav_out.view(), rv, &spec_ws, 2.0)
+                .unwrap();
+            mel_ext
+                .encode_extract(&mut enc, &audio, voc_ws.wav_out.view(), &mel_ws_fk)
+                .unwrap();
+            mel_ext
+                .encode_mel_l1_from_ws(
+                    &mut enc,
+                    &audio,
+                    &mel_ws_fk,
+                    &mel_ws_gt,
+                    spec_ws.d_wav.view(),
+                    4.0,
+                    1.0,
+                )
+                .unwrap();
+            disc.encode_g_step(
+                &mut enc,
+                &audio,
+                rv,
+                voc_ws.wav_out.view(),
+                &disc_ws_r,
+                &disc_ws_f,
+                spec_ws.d_wav.view(),
+                0.25,
+                3.0,
+                1.0,
+                false,
+            )
+            .unwrap();
+            voc.encode_backward(&mut enc, &audio, spec_ws.d_wav.view(), &voc_ws)
+                .unwrap();
+            opt_v_dev
+                .encode_step(
+                    &mut enc,
+                    &audio,
+                    &vp_refs,
+                    (s + 10) as u64,
+                    3e-4,
+                    0.8,
+                    0.99,
+                    1e-8,
+                    1e-2,
+                    5.0,
+                )
+                .unwrap();
+            let cur = enc.commit_async();
+            if let Some(prev) = pending.replace(cur) {
+                prev.wait().unwrap();
+            }
+        }
+        if let Some(prev) = pending.take() {
+            prev.wait().unwrap();
+        }
+        let ms = t_s1.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!(
+            "  S1 1-CB fused (f16_acc={f16:<5})  : {ms:7.2} ms ({:.1} clips/s)",
+            1000.0 * batch as f64 / ms
+        );
+    }
+    let _ = opt_a_dev;
     let opt_a = AdamWWorkspace::new(dev.as_ref(), &ac.params()).unwrap();
     let ids = vec![10u32; batch * 96];
     let dur = vec![4u32; batch * 96];

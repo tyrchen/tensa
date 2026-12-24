@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
 use tensa_ops::{
-    Conv1dDwParams, Im2Col1dParams, Im2Col2dParams, LengthRegParams, SharedAudioOps, TrainBackend,
-    VocosHeadParams,
+    AudioAdamWParams, Conv1dDwParams, Im2Col1dParams, Im2Col2dParams, ImplicitConv2dParams,
+    LengthRegParams, SharedAudioOps, TrainBackend, VocosHeadParams,
 };
 
 #[cfg(feature = "cuda")]
@@ -631,4 +631,287 @@ fn test_layernorm_weightnorm_sdpa_vocos_lenreg_gradcheck() {
         "LengthReg adjoint: {ip_l} vs {ip_r}"
     );
     println!("PASS LayerNorm / WeightNorm / FullBidir SDPA / VocosHead / LengthReg gradchecks");
+}
+
+#[test]
+fn test_p0_p1_p2_flash_implicit_and_fused_parity() {
+    let (dev, ops) = setup();
+
+    // 1. Implicit-GEMM Conv2d fwd + bwd_dw + bwd_dx (FP32 and FP16-Acc) adjoint checks on MRD & MPD
+    for &(c_in, c_out, h_in, w_in, kh, kw, sh, sw, ph, pw) in &[
+        (
+            24usize, 48usize, 33usize, 19usize, 7usize, 5usize, 2usize, 1usize, 3usize, 2usize,
+        ),
+        (48, 96, 37, 5, 5, 1, 3, 1, 2, 0),
+    ] {
+        let b = 2usize;
+        let h_out = (h_in + 2 * ph - kh) / sh + 1;
+        let w_out = (w_in + 2 * pw - kw) / sw + 1;
+        let fan_in = c_in * kh * kw;
+        let x = det_vec(b * c_in * h_in * w_in, 301 + c_in as u64, 0.4);
+        let w = det_vec(c_out * fan_in, 302 + c_out as u64, 0.2);
+        let bias = vec![0.0f32; c_out];
+        let dy = det_vec(b * c_out * h_out * w_out, 303 + kh as u64, 0.4);
+
+        let bx = alloc_f32(&dev, &x);
+        let bw = alloc_f32(&dev, &w);
+        let bb = alloc_f32(&dev, &bias);
+        let bdy = alloc_f32(&dev, &dy);
+        let by = alloc_zeros(&dev, dy.len());
+        let bact = alloc_zeros(&dev, dy.len());
+        let bdx = alloc_zeros(&dev, x.len());
+        let bsplit = alloc_zeros(&dev, c_out * fan_in * 4);
+        let bdw = alloc_zeros(&dev, w.len());
+
+        let icp = ImplicitConv2dParams {
+            batch: b as u32,
+            c_in: c_in as u32,
+            c_out: c_out as u32,
+            h_in: h_in as u32,
+            w_in: w_in as u32,
+            kh: kh as u32,
+            kw: kw as u32,
+            sh: sh as u32,
+            sw: sw as u32,
+            ph: ph as u32,
+            pw: pw as u32,
+            h_out: h_out as u32,
+            w_out: w_out as u32,
+            splits: 4,
+            has_act: 0,
+            act_slope: 0.0,
+        };
+
+        for f16_acc in [false, true] {
+            let mut enc = dev.begin_batch().unwrap();
+            ops.conv2d_implicit_fwd_prec(
+                &mut enc,
+                bx.view(),
+                bw.view(),
+                bb.view(),
+                by.view(),
+                bact.view(),
+                icp,
+                f16_acc,
+            )
+            .unwrap();
+            ops.conv2d_implicit_bwd_dx(&mut enc, bdy.view(), bw.view(), bdx.view(), icp, f16_acc)
+                .unwrap();
+            ops.conv2d_implicit_bwd_dw_prec(
+                &mut enc,
+                bdy.view(),
+                bx.view(),
+                bsplit.view(),
+                bdw.view(),
+                icp,
+                0.0,
+                f16_acc,
+            )
+            .unwrap();
+            enc.commit_and_wait().unwrap();
+
+            let y: Vec<f32> = by.to_vec().unwrap();
+            let dx: Vec<f32> = bdx.to_vec().unwrap();
+            let dw: Vec<f32> = bdw.to_vec().unwrap();
+            let ip_y = dot(&y, &dy);
+            let ip_x = dot(&x, &dx);
+            let ip_w = dot(&w, &dw);
+            let tol = if f16_acc { 5e-3 } else { 1e-4 };
+            let rx = (ip_y - ip_x).abs() / ip_y.abs().max(1.0);
+            let rw = (ip_y - ip_w).abs() / ip_y.abs().max(1.0);
+            assert!(
+                rx < tol && rw < tol,
+                "ImplicitConv2d(f16={f16_acc}) adjoint fail: rx={rx:.3e} rw={rw:.3e}"
+            );
+        }
+    }
+
+    // 2. FlashAttention-2 32x32 SDPA exact parity vs reference SDPA (non-multiple-of-32 seq_len!)
+    let (bs, tl, nh, hd) = (2usize, 67usize, 4usize, 48usize);
+    let q = det_vec(bs * tl * nh * hd, 401, 0.4);
+    let k = det_vec(bs * tl * nh * hd, 402, 0.4);
+    let v = det_vec(bs * tl * nh * hd, 403, 0.4);
+    let dout = det_vec(bs * tl * nh * hd, 404, 0.4);
+    let mut mask = vec![1.0f32; bs * tl];
+    for t in 55..tl {
+        mask[tl + t] = 0.0; // partial padding on batch item 1
+    }
+    let scale = (hd as f32).sqrt().recip();
+
+    let bq = alloc_f32(&dev, &q);
+    let bk = alloc_f32(&dev, &k);
+    let bv = alloc_f32(&dev, &v);
+    let bm = alloc_f32(&dev, &mask);
+    let bdo = alloc_f32(&dev, &dout);
+
+    let bo_ref = alloc_zeros(&dev, q.len());
+    let blse_ref = alloc_zeros(&dev, bs * nh * tl);
+    let bdb_ref = alloc_zeros(&dev, bs * nh * tl);
+    let bdq_ref = alloc_zeros(&dev, q.len());
+    let bdk_ref = alloc_zeros(&dev, q.len());
+    let bdv_ref = alloc_zeros(&dev, q.len());
+
+    let bo_fl = alloc_zeros(&dev, q.len());
+    let blse_fl = alloc_zeros(&dev, bs * nh * tl);
+    let bdb_fl = alloc_zeros(&dev, bs * nh * tl);
+    let bdq_fl = alloc_zeros(&dev, q.len());
+    let bdk_fl = alloc_zeros(&dev, q.len());
+    let bdv_fl = alloc_zeros(&dev, q.len());
+
+    let mut enc = dev.begin_batch().unwrap();
+    ops.sdpa_fwd(
+        &mut enc,
+        bq.view(),
+        bk.view(),
+        bv.view(),
+        bm.view(),
+        bo_ref.view(),
+        blse_ref.view(),
+        bs,
+        tl,
+        nh,
+        hd,
+        scale,
+    )
+    .unwrap();
+    ops.sdpa_bwd(
+        &mut enc,
+        bq.view(),
+        bk.view(),
+        bv.view(),
+        bm.view(),
+        bo_ref.view(),
+        bdo.view(),
+        blse_ref.view(),
+        bdb_ref.view(),
+        bdq_ref.view(),
+        bdk_ref.view(),
+        bdv_ref.view(),
+        bs,
+        tl,
+        nh,
+        hd,
+        scale,
+    )
+    .unwrap();
+    ops.sdpa_flash_fwd(
+        &mut enc,
+        bq.view(),
+        bk.view(),
+        bv.view(),
+        bm.view(),
+        bo_fl.view(),
+        blse_fl.view(),
+        bs,
+        tl,
+        nh,
+        hd,
+        scale,
+    )
+    .unwrap();
+    ops.sdpa_flash_bwd(
+        &mut enc,
+        bq.view(),
+        bk.view(),
+        bv.view(),
+        bm.view(),
+        bo_fl.view(),
+        bdo.view(),
+        blse_fl.view(),
+        bdb_fl.view(),
+        bdq_fl.view(),
+        bdk_fl.view(),
+        bdv_fl.view(),
+        bs,
+        tl,
+        nh,
+        hd,
+        scale,
+    )
+    .unwrap();
+    enc.commit_and_wait().unwrap();
+
+    let err_o = max_abs_diff(
+        &bo_ref.to_vec::<f32>().unwrap(),
+        &bo_fl.to_vec::<f32>().unwrap(),
+    );
+    let err_dq = max_abs_diff(
+        &bdq_ref.to_vec::<f32>().unwrap(),
+        &bdq_fl.to_vec::<f32>().unwrap(),
+    );
+    let err_dk = max_abs_diff(
+        &bdk_ref.to_vec::<f32>().unwrap(),
+        &bdk_fl.to_vec::<f32>().unwrap(),
+    );
+    let err_dv = max_abs_diff(
+        &bdv_ref.to_vec::<f32>().unwrap(),
+        &bdv_fl.to_vec::<f32>().unwrap(),
+    );
+    assert!(
+        err_o < 1e-4 && err_dq < 2e-4 && err_dk < 2e-4 && err_dv < 2e-4,
+        "FlashAttention-2 mismatch: o={err_o:.2e} dq={err_dq:.2e} dk={err_dk:.2e} dv={err_dv:.2e}"
+    );
+
+    // 3. Device-side zero-sync AdamW + grad-norm clip parity against CPU reference
+    let w0 = det_vec(517, 501, 0.5);
+    let g0 = det_vec(517, 502, 1.5);
+    let bw = alloc_f32(&dev, &w0);
+    let bg = alloc_f32(&dev, &g0);
+    let bm_a = alloc_zeros(&dev, 517);
+    let bv_a = alloc_zeros(&dev, 517);
+    let bnorms = alloc_zeros(&dev, 1);
+    let bscale = alloc_zeros(&dev, 2);
+    let (lr, beta1, beta2, eps, wd, max_gn) = (1e-3f32, 0.9f32, 0.99f32, 1e-8f32, 1e-2f32, 2.0f32);
+    let bc1 = 1.0 - beta1;
+    let bc2 = 1.0 - beta2;
+    let mut enc = dev.begin_batch().unwrap();
+    ops.param_norm_sq(&mut enc, bg.view(), bnorms.view(), 517, 0)
+        .unwrap();
+    ops.grad_scale_compute(&mut enc, bnorms.view(), bscale.view(), 1, max_gn)
+        .unwrap();
+    ops.adamw_devscale(
+        &mut enc,
+        bw.view(),
+        bg.view(),
+        bm_a.view(),
+        bv_a.view(),
+        bscale.view(),
+        AudioAdamWParams {
+            count: 517,
+            lr,
+            beta1,
+            beta2,
+            eps,
+            weight_decay: wd,
+            bc1,
+            bc2,
+        },
+    )
+    .unwrap();
+    enc.commit_and_wait().unwrap();
+
+    let norm_ref = (g0.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>()).sqrt() as f32;
+    let gs_ref = if norm_ref > max_gn {
+        max_gn / (norm_ref + 1e-6)
+    } else {
+        1.0
+    };
+    let w_ref: Vec<f32> = w0
+        .iter()
+        .zip(g0.iter())
+        .map(|(&wi, &gi)| {
+            let gg = gi * gs_ref;
+            let mi = (1.0 - beta1) * gg;
+            let vi = (1.0 - beta2) * gg * gg;
+            wi * (1.0 - lr * wd) - lr * (mi / bc1) / ((vi / bc2).sqrt() + eps)
+        })
+        .collect();
+    let w_got: Vec<f32> = bw.to_vec().unwrap();
+    let g_after: Vec<f32> = bg.to_vec().unwrap();
+    assert!(max_abs_diff(&w_got, &w_ref) < 1e-5);
+    assert!(g_after.iter().all(|&x| x == 0.0));
+    println!(
+        "PASS P0/P1/P2: ImplicitConv2d(FP32/FP16-Acc) + FlashAttn2(o={err_o:.2e},dq={err_dq:.2e}) \
+         + DeviceAdamW"
+    );
 }

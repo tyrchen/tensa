@@ -2594,8 +2594,9 @@ kernel void audio_conv2d_implicit_fwd_f32(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint idx = tid; idx < BM * BK; idx += 128) {
-            uint r = idx / BK;
-            uint kk = idx % BK;
+            // Coalesced load along spatial row r (32 contiguous ow pixels per simdgroup!)
+            uint kk = idx / BM;
+            uint r = idx % BM;
             uint gr = row0 + r;
             uint gk = k0 + kk;
             float va = 0.0f;
@@ -2607,8 +2608,12 @@ kernel void audio_conv2d_implicit_fwd_f32(
                 }
             }
             sA[r * PAD + kk] = va;
-            uint gc = col0 + r;
-            sB[r * PAD + kk] = (gc < p.c_out && gk < k_tot) ? w[(ulong)gc * k_tot + gk] : 0.0f;
+            // Coalesced load along contiguous weight dimension gk
+            uint r_w = idx / BK;
+            uint kk_w = idx % BK;
+            uint gc = col0 + r_w;
+            uint gkw = k0 + kk_w;
+            sB[r_w * PAD + kk_w] = (gc < p.c_out && gkw < k_tot) ? w[(ulong)gc * k_tot + gkw] : 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -2634,14 +2639,15 @@ kernel void audio_conv2d_implicit_fwd_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     for (uint idx = tid; idx < BM * BN; idx += 128) {
-        uint r = idx / BN;
-        uint col = idx % BN;
+        // Coalesced NCHW store along contiguous spatial pixels r
+        uint col = idx / BM;
+        uint r = idx % BM;
         uint gr = row0 + r;
         uint gc = col0 + col;
         if (gr < m_tot && gc < p.c_out) {
-            uint b = gr / hw_out;
+            uint b = s_b[r];
             uint rem = gr - b * hw_out;
-            float val = sC[idx] + bias[gc];
+            float val = sC[r * BN + col] + bias[gc];
             ulong dst = ((ulong)b * p.c_out + gc) * hw_out + rem;
             y_nchw[dst] = val;
             if (p.has_act != 0) {
@@ -2651,10 +2657,10 @@ kernel void audio_conv2d_implicit_fwd_f32(
     }
 }
 
-// Implicit-GEMM Conv2d Backward DW Split-K Pass 1:
+// Implicit-GEMM Conv2d Backward DW Split-K Pass 1 (32x64x32 zero-spill high-reuse tile, 13.3 KiB smem!):
 // Reads d_y_nchw[B, C_out, H_out, W_out] and x_nchw[B, C_in, H_in, W_in] directly (zero im2col!).
 // Output: partial[splits, C_out, fan_in]
-// Grid: (ceil(fan_in/32), ceil(C_out/32), splits), TG: (128, 1, 1)
+// Grid: (ceil(fan_in/64), ceil(C_out/32), splits), TG: (128, 1, 1)
 kernel void audio_conv2d_implicit_bwd_dw_splitk_f32(
     device const float* dy_nchw [[buffer(0)]],
     device const float* x_nchw [[buffer(1)]],
@@ -2665,17 +2671,18 @@ kernel void audio_conv2d_implicit_bwd_dw_splitk_f32(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     constexpr uint BM = 32;
-    constexpr uint BN = 32;
+    constexpr uint BN = 64;
     constexpr uint BK = 32;
-    constexpr uint PAD = 36;
+    constexpr uint PA = 36;
+    constexpr uint PB = 68;
 
     uint hw_out = p.h_out * p.w_out;
     uint k_tot = p.batch * hw_out;
     uint k_area = p.kh * p.kw;
     uint fan_in = p.c_in * k_area;
 
-    uint row0 = tgid.y * BM; // C_out tile
-    uint col0 = tgid.x * BN; // fan_in tile
+    uint row0 = tgid.y * BM; // C_out tile (32)
+    uint col0 = tgid.x * BN; // fan_in tile (64)
     uint s = tgid.z;
     if (row0 >= p.c_out || col0 >= fan_in || s >= p.splits) return;
 
@@ -2687,12 +2694,13 @@ kernel void audio_conv2d_implicit_bwd_dw_splitk_f32(
     uint sg_m = sgitg >> 1;
     uint sg_n = sgitg & 1u;
 
-    threadgroup float sA[BM * PAD];
-    threadgroup float sB[BK * PAD];
+    // Aliased threadgroup buffer: sA[32*36] + sB[32*68] = 3328 floats (13.3 KiB), reused as sC[32*64]!
+    threadgroup float smem[BM * PA + BK * PB];
+    threadgroup float* sA = smem;
+    threadgroup float* sB = smem + BM * PA;
     threadgroup uint s_ci[BN], s_ky[BN], s_kx[BN];
     threadgroup uint s_b[BK], s_rem[BK], s_oh[BK], s_ow[BK];
 
-    // Precompute (ci, ky, kx) once per fan_in column
     if (tid < BN) {
         uint gc = col0 + tid;
         if (gc < fan_in) {
@@ -2706,10 +2714,10 @@ kernel void audio_conv2d_implicit_bwd_dw_splitk_f32(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     for (uint k0 = k_start; k0 < k_end; k0 += BK) {
         if (tid < BK) {
@@ -2726,51 +2734,64 @@ kernel void audio_conv2d_implicit_bwd_dw_splitk_f32(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint idx = tid; idx < BK * BM; idx += 128) {
-            uint kk = idx / BM;
-            uint r = idx % BM;
+        // Coalesced load sA[32, 32] along contiguous spatial kk
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK;
+            uint kk = idx % BK;
             uint gk = k0 + kk;
             float va = 0.0f;
-            float vb = 0.0f;
             if (gk < k_end) {
-                uint b = s_b[kk];
                 uint gr = row0 + r;
                 if (gr < p.c_out) {
-                    va = dy_nchw[((ulong)b * p.c_out + gr) * hw_out + s_rem[kk]];
+                    va = dy_nchw[((ulong)s_b[kk] * p.c_out + gr) * hw_out + s_rem[kk]];
                 }
-                uint gc = col0 + r;
+            }
+            sA[r * PA + kk] = va;
+        }
+        // Coalesced load sB[32, 64] along contiguous spatial kk
+        for (uint idx = tid; idx < BN * BK; idx += 128) {
+            uint c = idx / BK;
+            uint kk = idx % BK;
+            uint gk = k0 + kk;
+            float vb = 0.0f;
+            if (gk < k_end) {
+                uint gc = col0 + c;
                 if (gc < fan_in) {
-                    int iy = int(s_oh[kk] * p.sh + s_ky[r]) - int(p.ph);
-                    int ix = int(s_ow[kk] * p.sw + s_kx[r]) - int(p.pw);
+                    int iy = int(s_oh[kk] * p.sh + s_ky[c]) - int(p.ph);
+                    int ix = int(s_ow[kk] * p.sw + s_kx[c]) - int(p.pw);
                     if (iy >= 0 && iy < int(p.h_in) && ix >= 0 && ix < int(p.w_in)) {
-                        vb = x_nchw[(((ulong)b * p.c_in + s_ci[r]) * p.h_in + uint(iy)) * p.w_in + uint(ix)];
+                        vb = x_nchw[(((ulong)s_b[kk] * p.c_in + s_ci[c]) * p.h_in + uint(iy)) * p.w_in + uint(ix)];
                     }
                 }
             }
-            sA[r * PAD + kk] = va;
-            sB[kk * PAD + r] = vb;
+            sB[kk * PB + c] = vb;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         for (uint kk = 0; kk < BK; kk += 8) {
-            simdgroup_float8x8 a0, a1, b0, b1;
-            simdgroup_load(a0, sA + (sg_m * 16 + 0) * PAD + kk, PAD);
-            simdgroup_load(a1, sA + (sg_m * 16 + 8) * PAD + kk, PAD);
-            simdgroup_load(b0, sB + kk * PAD + (sg_n * 16 + 0), PAD);
-            simdgroup_load(b1, sB + kk * PAD + (sg_n * 16 + 8), PAD);
-            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
-            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
-            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
-            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+            simdgroup_float8x8 a0, a1, b0, b1, b2, b3;
+            simdgroup_load(a0, sA + (sg_m * 16 + 0) * PA + kk, PA);
+            simdgroup_load(a1, sA + (sg_m * 16 + 8) * PA + kk, PA);
+            simdgroup_load(b0, sB + kk * PB + (sg_n * 32 + 0), PB);
+            simdgroup_load(b1, sB + kk * PB + (sg_n * 32 + 8), PB);
+            simdgroup_load(b2, sB + kk * PB + (sg_n * 32 + 16), PB);
+            simdgroup_load(b3, sB + kk * PB + (sg_n * 32 + 24), PB);
+            simdgroup_multiply_accumulate(acc[0][0], a0, b0, acc[0][0]);
+            simdgroup_multiply_accumulate(acc[0][1], a0, b1, acc[0][1]);
+            simdgroup_multiply_accumulate(acc[0][2], a0, b2, acc[0][2]);
+            simdgroup_multiply_accumulate(acc[0][3], a0, b3, acc[0][3]);
+            simdgroup_multiply_accumulate(acc[1][0], a1, b0, acc[1][0]);
+            simdgroup_multiply_accumulate(acc[1][1], a1, b1, acc[1][1]);
+            simdgroup_multiply_accumulate(acc[1][2], a1, b2, acc[1][2]);
+            simdgroup_multiply_accumulate(acc[1][3], a1, b3, acc[1][3]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    threadgroup float sC[BM * BN];
-    simdgroup_store(acc00, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 0), BN);
-    simdgroup_store(acc01, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 8), BN);
-    simdgroup_store(acc10, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 0), BN);
-    simdgroup_store(acc11, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 8), BN);
+    threadgroup float* sC = smem; // 32 * 64 = 2048 floats fits inside 3328-float smem!
+    for (uint i = 0; i < 2; ++i)
+        for (uint j = 0; j < 4; ++j)
+            simdgroup_store(acc[i][j], sC + (sg_m * 16 + i * 8) * BN + (sg_n * 32 + j * 8), BN);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     ulong s_base = (ulong)s * p.c_out * fan_in;
@@ -2819,4 +2840,1443 @@ kernel void audio_bias_bwd_nchw_splitk_f32(
         for (uint i = 0; i < 8; ++i) t += sh[i];
         partial[(ulong)s * p.c_out + c] = t;
     }
+}
+
+// ============================================================================
+// 11. P0/P1/P2 Extreme Hardware Utilization Kernels:
+//     - Zero-Materialization Implicit-GEMM Conv2d Bwd DX (FP32 & FP16-Acc)
+//     - FP16-Input / FP32-Acc Mixed-Precision Implicit-GEMM Conv2d Fwd & Bwd DW
+//     - FlashAttention-2 Tiled 32x32 Matrix SDPA (Fwd + Bwd dQ + Bwd dKV)
+//     - Device-Side Zero-Sync Grad-Norm Clip + AdamW
+//     - Epilogue-Fused GEMM+GELU, GEMM+ResScaleAdd, STFT+Mag, Embed+Domain
+// ============================================================================
+
+struct ParamNormParams {
+    uint count;
+    uint slot;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct GradScaleParams {
+    uint num_params;
+    float max_grad_norm;
+    uint _pad0;
+    uint _pad1;
+};
+
+struct AudioAdamWParams {
+    uint count;
+    float lr;
+    float beta1;
+    float beta2;
+    float eps;
+    float weight_decay;
+    float bc1;
+    float bc2;
+};
+
+struct EmbedDomParams {
+    uint batch;
+    uint seq_len;
+    uint dim;
+    uint _pad0;
+};
+
+// 11.1 Device-Side Zero-Sync Grad-Norm & AdamW
+// Single-TG reduction per parameter into out_norms[slot] (atomic-free, concurrent-safe!)
+kernel void audio_param_norm_sq_f32(
+    device const float* g [[buffer(0)]],
+    device float* out_norms [[buffer(1)]],
+    constant ParamNormParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    float sq = 0.0f;
+    for (uint i = tid; i < p.count; i += 256) {
+        float v = g[i];
+        sq = fma(v, v, sq);
+    }
+    sq = simd_sum(sq);
+    threadgroup float sh[8];
+    if (lane == 0) sh[sgitg] = sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8; ++i) tot += sh[i];
+        out_norms[p.slot] = tot;
+    }
+}
+
+// Computes scale_out[0] = grad_scale (0.0 if non-finite!), scale_out[1] = grad_norm
+kernel void audio_grad_scale_compute_f32(
+    device const float* in_norms [[buffer(0)]],
+    device float* scale_out [[buffer(1)]],
+    constant GradScaleParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    float s = 0.0f;
+    for (uint i = tid; i < p.num_params; i += 256) s += in_norms[i];
+    s = simd_sum(s);
+    threadgroup float sh[8];
+    if (lane == 0) sh[sgitg] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float tot = 0.0f;
+        for (uint i = 0; i < 8; ++i) tot += sh[i];
+        float norm = sqrt(tot);
+        float scale = 0.0f;
+        if (isfinite(norm)) {
+            scale = (p.max_grad_norm > 0.0f && norm > p.max_grad_norm)
+                ? (p.max_grad_norm / (norm + 1e-6f))
+                : 1.0f;
+        }
+        scale_out[0] = scale;
+        scale_out[1] = norm;
+    }
+}
+
+// Device-scaled fused AdamW + zero_grad (zero host sync!)
+kernel void audio_adamw_devscale_f32(
+    device float* w [[buffer(0)]],
+    device float* g [[buffer(1)]],
+    device float* m [[buffer(2)]],
+    device float* v [[buffer(3)]],
+    device const float* scale_in [[buffer(4)]],
+    constant AudioAdamWParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    float gs = scale_in[0];
+    float grad = g[gid];
+    g[gid] = 0.0f;
+    if (gs == 0.0f) return;
+    grad *= gs;
+    float mi = fma(p.beta1, m[gid], (1.0f - p.beta1) * grad);
+    float vi = fma(p.beta2, v[gid], (1.0f - p.beta2) * grad * grad);
+    m[gid] = mi;
+    v[gid] = vi;
+    float m_hat = mi / p.bc1;
+    float v_hat = vi / p.bc2;
+    float wi = w[gid];
+    wi = wi * (1.0f - p.lr * p.weight_decay) - p.lr * m_hat / (sqrt(v_hat) + p.eps);
+    w[gid] = wi;
+}
+
+// 11.2 Phase-Decomposed Zero-Division Implicit-GEMM Conv2d Bwd DX (FP32)
+// Groups input rows by phase = (ih + ph) % sh in tgid.z, eliminating 50%-67% zero MACs & all sh divisions!
+// Grid: (ceil(C_in/32), ceil(B * ceil(H_in/sh) * W_in / 32), sh), TG: (128, 1, 1)
+kernel void audio_conv2d_implicit_bwd_dx_f32(
+    device const float* dy_nchw [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* dx_nchw [[buffer(2)]],
+    constant ImplicitConv2dParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+    constexpr uint PAD = 36;
+
+    uint phase = tgid.z;
+    if (phase >= p.sh) return;
+    uint first_ih = (phase + p.sh - (p.ph % p.sh)) % p.sh;
+    uint h_phase = (p.h_in > first_ih) ? ((p.h_in - 1 - first_ih) / p.sh + 1) : 0;
+    uint hw_phase = h_phase * p.w_in;
+    uint m_tot = p.batch * hw_phase;
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= m_tot || col0 >= p.c_in) return;
+
+    uint hw_in = p.h_in * p.w_in;
+    uint k_area = p.kh * p.kw;
+    uint fan_in = p.c_in * k_area;
+    uint kh_sub = (p.kh > phase) ? ((p.kh - 1 - phase) / p.sh + 1) : 0;
+    uint k_sub_area = kh_sub * p.kw;
+    uint k_tot = p.c_out * k_sub_area;
+    uint qh_base = (first_ih + p.ph) / p.sh;
+
+    uint tid = sgitg * 32 + lane;
+    uint sg_m = sgitg >> 1;
+    uint sg_n = sgitg & 1u;
+
+    threadgroup float sA[BM * PAD];
+    threadgroup float sB[BN * PAD];
+    threadgroup uint s_b[BM], s_ih[BM], s_qh[BM], s_iw[BM];
+    threadgroup uint s_co[BK], s_j[BK], s_ky[BK], s_kx[BK];
+
+    if (tid < BM) {
+        uint gr = row0 + tid;
+        if (gr < m_tot) {
+            uint b = gr / hw_phase;
+            uint rem = gr - b * hw_phase;
+            uint ih_idx = rem / p.w_in;
+            s_b[tid] = b;
+            s_ih[tid] = first_ih + ih_idx * p.sh;
+            s_qh[tid] = qh_base + ih_idx;
+            s_iw[tid] = rem - ih_idx * p.w_in;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < k_tot; k0 += BK) {
+        if (tid < BK) {
+            uint gk = k0 + tid;
+            if (gk < k_tot) {
+                uint co = gk / k_sub_area;
+                uint rk = gk - co * k_sub_area;
+                uint j = rk / p.kw;
+                s_co[tid] = co;
+                s_j[tid] = j;
+                s_ky[tid] = phase + j * p.sh;
+                s_kx[tid] = rk - j * p.kw;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint kk = idx / BM;
+            uint r = idx % BM;
+            uint gr = row0 + r;
+            uint gk = k0 + kk;
+            float va = 0.0f;
+            if (gr < m_tot && gk < k_tot) {
+                int oh_i = int(s_qh[r]) - int(s_j[kk]);
+                int nw = int(s_iw[r] + p.pw) - int(s_kx[kk]);
+                if (oh_i >= 0 && uint(oh_i) < p.h_out && nw >= 0) {
+                    if (p.sw == 1) {
+                        uint ow = uint(nw);
+                        if (ow < p.w_out) {
+                            va = dy_nchw[(((ulong)s_b[r] * p.c_out + s_co[kk]) * p.h_out + uint(oh_i)) * p.w_out + ow];
+                        }
+                    } else {
+                        uint ow = uint(nw) / p.sw;
+                        if (ow * p.sw == uint(nw) && ow < p.w_out) {
+                            va = dy_nchw[(((ulong)s_b[r] * p.c_out + s_co[kk]) * p.h_out + uint(oh_i)) * p.w_out + ow];
+                        }
+                    }
+                }
+            }
+            sA[r * PAD + kk] = va;
+            uint r_w = idx / BK;
+            uint kk_w = idx % BK;
+            uint ci = col0 + r_w;
+            uint gkw = k0 + kk_w;
+            float vb = 0.0f;
+            if (ci < p.c_in && gkw < k_tot) {
+                vb = w[(ulong)s_co[kk_w] * fan_in + (ulong)ci * k_area + (ulong)s_ky[kk_w] * p.kw + s_kx[kk_w]];
+            }
+            sB[r_w * PAD + kk_w] = vb;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, sA + (sg_m * 16 + 0) * PAD + kk, PAD);
+            simdgroup_load(a1, sA + (sg_m * 16 + 8) * PAD + kk, PAD);
+            simdgroup_load(b0, sB + (sg_n * 16 + 0) * PAD + kk, PAD, 0, true);
+            simdgroup_load(b1, sB + (sg_n * 16 + 8) * PAD + kk, PAD, 0, true);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float sC[BM * BN];
+    simdgroup_store(acc00, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc01, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 8), BN);
+    simdgroup_store(acc10, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc11, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 8), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint col = idx / BM;
+        uint r = idx % BM;
+        uint gr = row0 + r;
+        uint ci = col0 + col;
+        if (gr < m_tot && ci < p.c_in) {
+            ulong dst = (((ulong)s_b[r] * p.c_in + ci) * p.h_in + s_ih[r]) * p.w_in + s_iw[r];
+            dx_nchw[dst] = sC[r * BN + col];
+        }
+    }
+}
+
+// 11.3 Hardware BF16 (Metal 3.1+) / FP16 (Metal 2.4) Input + FP32-Acc Mixed-Precision Conv2d
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+typedef bfloat audio_lp_t;
+typedef simdgroup_bfloat8x8 audio_lp_mat_t;
+#else
+typedef half audio_lp_t;
+typedef simdgroup_half8x8 audio_lp_mat_t;
+#endif
+
+kernel void audio_conv2d_implicit_fwd_f16acc(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* y_nchw [[buffer(3)]],
+    device float* act_nchw [[buffer(4)]],
+    constant ImplicitConv2dParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+    constexpr uint PAD = 40;
+
+    uint hw_out = p.h_out * p.w_out;
+    uint m_tot = p.batch * hw_out;
+    uint k_area = p.kh * p.kw;
+    uint k_tot = p.c_in * k_area;
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= m_tot || col0 >= p.c_out) return;
+
+    uint tid = sgitg * 32 + lane;
+    uint sg_m = sgitg >> 1;
+    uint sg_n = sgitg & 1u;
+
+    threadgroup audio_lp_t sA[BM * PAD];
+    threadgroup audio_lp_t sB[BN * PAD];
+    threadgroup uint s_b[BM], s_oh[BM], s_ow[BM];
+    threadgroup uint s_ci[BK], s_ky[BK], s_kx[BK];
+
+    if (tid < BM) {
+        uint gr = row0 + tid;
+        if (gr < m_tot) {
+            uint b = gr / hw_out;
+            uint rem = gr - b * hw_out;
+            uint oh = rem / p.w_out;
+            s_b[tid] = b; s_oh[tid] = oh; s_ow[tid] = rem - oh * p.w_out;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < k_tot; k0 += BK) {
+        if (tid < BK) {
+            uint gk = k0 + tid;
+            if (gk < k_tot) {
+                uint ci = gk / k_area;
+                uint rk = gk - ci * k_area;
+                uint ky = rk / p.kw;
+                s_ci[tid] = ci; s_ky[tid] = ky; s_kx[tid] = rk - ky * p.kw;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint kk = idx / BM;
+            uint r = idx % BM;
+            uint gr = row0 + r;
+            uint gk = k0 + kk;
+            float va = 0.0f;
+            if (gr < m_tot && gk < k_tot) {
+                int iy = int(s_oh[r] * p.sh + s_ky[kk]) - int(p.ph);
+                int ix = int(s_ow[r] * p.sw + s_kx[kk]) - int(p.pw);
+                if (iy >= 0 && iy < int(p.h_in) && ix >= 0 && ix < int(p.w_in)) {
+                    va = x[(((ulong)s_b[r] * p.c_in + s_ci[kk]) * p.h_in + uint(iy)) * p.w_in + uint(ix)];
+                }
+            }
+            sA[r * PAD + kk] = audio_lp_t(va);
+            uint r_w = idx / BK;
+            uint kk_w = idx % BK;
+            uint gc = col0 + r_w;
+            uint gkw = k0 + kk_w;
+            sB[r_w * PAD + kk_w] = audio_lp_t((gc < p.c_out && gkw < k_tot) ? w[(ulong)gc * k_tot + gkw] : 0.0f);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            audio_lp_mat_t a0, a1, b0, b1;
+            simdgroup_load(a0, sA + (sg_m * 16 + 0) * PAD + kk, PAD);
+            simdgroup_load(a1, sA + (sg_m * 16 + 8) * PAD + kk, PAD);
+            simdgroup_load(b0, sB + (sg_n * 16 + 0) * PAD + kk, PAD, 0, true);
+            simdgroup_load(b1, sB + (sg_n * 16 + 8) * PAD + kk, PAD, 0, true);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float sC[BM * BN];
+    simdgroup_store(acc00, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc01, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 8), BN);
+    simdgroup_store(acc10, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc11, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 8), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint col = idx / BM;
+        uint r = idx % BM;
+        uint gr = row0 + r;
+        uint gc = col0 + col;
+        if (gr < m_tot && gc < p.c_out) {
+            uint b = s_b[r];
+            uint rem = gr - b * hw_out;
+            float val = sC[r * BN + col] + bias[gc];
+            ulong dst = ((ulong)b * p.c_out + gc) * hw_out + rem;
+            y_nchw[dst] = val;
+            if (p.has_act != 0) {
+                act_nchw[dst] = (val >= 0.0f) ? val : (val * p.act_slope);
+            }
+        }
+    }
+}
+
+kernel void audio_conv2d_implicit_bwd_dw_splitk_f16acc(
+    device const float* dy_nchw [[buffer(0)]],
+    device const float* x_nchw [[buffer(1)]],
+    device float* partial [[buffer(2)]],
+    constant ImplicitConv2dParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 64;
+    constexpr uint BN = 64;
+    constexpr uint BK = 32;
+    constexpr uint PA = 40;
+    constexpr uint PB = 72;
+
+    uint hw_out = p.h_out * p.w_out;
+    uint k_tot = p.batch * hw_out;
+    uint k_area = p.kh * p.kw;
+    uint fan_in = p.c_in * k_area;
+
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    uint s = tgid.z;
+    if (row0 >= p.c_out || col0 >= fan_in || s >= p.splits) return;
+
+    uint k_per = (k_tot + p.splits - 1) / p.splits;
+    uint k_start = s * k_per;
+    uint k_end = min(k_tot, k_start + k_per);
+
+    uint tid = sgitg * 32 + lane;
+    uint sg_m = sgitg >> 1;
+    uint sg_n = sgitg & 1u;
+
+    threadgroup float smem[BM * BN]; // 4096 floats (16 KiB) >= (64*40 + 32*72)/2 = 2432 floats!
+    threadgroup audio_lp_t* sA = reinterpret_cast<threadgroup audio_lp_t*>(smem);
+    threadgroup audio_lp_t* sB = sA + BM * PA;
+    threadgroup uint s_ci[BN], s_ky[BN], s_kx[BN];
+    threadgroup uint s_b[BK], s_rem[BK], s_oh[BK], s_ow[BK];
+
+    if (tid < BN) {
+        uint gc = col0 + tid;
+        if (gc < fan_in) {
+            uint ci = gc / k_area;
+            uint rk = gc - ci * k_area;
+            uint ky = rk / p.kw;
+            s_ci[tid] = ci; s_ky[tid] = ky; s_kx[tid] = rk - ky * p.kw;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 acc[4][4];
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 4; ++j)
+            acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = k_start; k0 < k_end; k0 += BK) {
+        if (tid < BK) {
+            uint gk = k0 + tid;
+            if (gk < k_end) {
+                uint b = gk / hw_out;
+                uint rem = gk - b * hw_out;
+                uint oh = rem / p.w_out;
+                s_b[tid] = b; s_rem[tid] = rem; s_oh[tid] = oh; s_ow[tid] = rem - oh * p.w_out;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK;
+            uint kk = idx % BK;
+            uint gk = k0 + kk;
+            float va = 0.0f, vb = 0.0f;
+            if (gk < k_end) {
+                uint b = s_b[kk];
+                uint gr = row0 + r;
+                if (gr < p.c_out) va = dy_nchw[((ulong)b * p.c_out + gr) * hw_out + s_rem[kk]];
+                uint gc = col0 + r;
+                if (gc < fan_in) {
+                    int iy = int(s_oh[kk] * p.sh + s_ky[r]) - int(p.ph);
+                    int ix = int(s_ow[kk] * p.sw + s_kx[r]) - int(p.pw);
+                    if (iy >= 0 && iy < int(p.h_in) && ix >= 0 && ix < int(p.w_in)) {
+                        vb = x_nchw[(((ulong)b * p.c_in + s_ci[r]) * p.h_in + uint(iy)) * p.w_in + uint(ix)];
+                    }
+                }
+            }
+            sA[r * PA + kk] = audio_lp_t(va);
+            sB[kk * PB + r] = audio_lp_t(vb);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            audio_lp_mat_t a[4], b[4];
+            for (uint i = 0; i < 4; ++i)
+                simdgroup_load(a[i], sA + (sg_m * 32 + i * 8) * PA + kk, PA);
+            for (uint j = 0; j < 4; ++j)
+                simdgroup_load(b[j], sB + kk * PB + (sg_n * 32 + j * 8), PB);
+            for (uint i = 0; i < 4; ++i)
+                for (uint j = 0; j < 4; ++j)
+                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint i = 0; i < 4; ++i)
+        for (uint j = 0; j < 4; ++j)
+            simdgroup_store(acc[i][j], smem + (sg_m * 32 + i * 8) * BN + (sg_n * 32 + j * 8), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong s_base = (ulong)s * p.c_out * fan_in;
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint r = idx / BN;
+        uint col = idx % BN;
+        uint gr = row0 + r;
+        uint gc = col0 + col;
+        if (gr < p.c_out && gc < fan_in) {
+            partial[s_base + (ulong)gr * fan_in + gc] = smem[idx];
+        }
+    }
+}
+
+kernel void audio_conv2d_implicit_bwd_dx_f16acc(
+    device const float* dy_nchw [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device float* dx_nchw [[buffer(2)]],
+    constant ImplicitConv2dParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+    constexpr uint PAD = 40;
+
+    uint phase = tgid.z;
+    if (phase >= p.sh) return;
+    uint first_ih = (phase + p.sh - (p.ph % p.sh)) % p.sh;
+    uint h_phase = (p.h_in > first_ih) ? ((p.h_in - 1 - first_ih) / p.sh + 1) : 0;
+    uint hw_phase = h_phase * p.w_in;
+    uint m_tot = p.batch * hw_phase;
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= m_tot || col0 >= p.c_in) return;
+
+    uint k_area = p.kh * p.kw;
+    uint fan_in = p.c_in * k_area;
+    uint kh_sub = (p.kh > phase) ? ((p.kh - 1 - phase) / p.sh + 1) : 0;
+    uint k_sub_area = kh_sub * p.kw;
+    uint k_tot = p.c_out * k_sub_area;
+    uint qh_base = (first_ih + p.ph) / p.sh;
+
+    uint tid = sgitg * 32 + lane;
+    uint sg_m = sgitg >> 1;
+    uint sg_n = sgitg & 1u;
+
+    threadgroup audio_lp_t sA[BM * PAD];
+    threadgroup audio_lp_t sB[BN * PAD];
+    threadgroup uint s_b[BM], s_ih[BM], s_qh[BM], s_iw[BM];
+    threadgroup uint s_co[BK], s_j[BK], s_ky[BK], s_kx[BK];
+
+    if (tid < BM) {
+        uint gr = row0 + tid;
+        if (gr < m_tot) {
+            uint b = gr / hw_phase;
+            uint rem = gr - b * hw_phase;
+            uint ih_idx = rem / p.w_in;
+            s_b[tid] = b;
+            s_ih[tid] = first_ih + ih_idx * p.sh;
+            s_qh[tid] = qh_base + ih_idx;
+            s_iw[tid] = rem - ih_idx * p.w_in;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < k_tot; k0 += BK) {
+        if (tid < BK) {
+            uint gk = k0 + tid;
+            if (gk < k_tot) {
+                uint co = gk / k_sub_area;
+                uint rk = gk - co * k_sub_area;
+                uint j = rk / p.kw;
+                s_co[tid] = co;
+                s_j[tid] = j;
+                s_ky[tid] = phase + j * p.sh;
+                s_kx[tid] = rk - j * p.kw;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint kk = idx / BM;
+            uint r = idx % BM;
+            uint gr = row0 + r;
+            uint gk = k0 + kk;
+            float va = 0.0f;
+            if (gr < m_tot && gk < k_tot) {
+                int oh_i = int(s_qh[r]) - int(s_j[kk]);
+                int nw = int(s_iw[r] + p.pw) - int(s_kx[kk]);
+                if (oh_i >= 0 && uint(oh_i) < p.h_out && nw >= 0) {
+                    if (p.sw == 1) {
+                        uint ow = uint(nw);
+                        if (ow < p.w_out) {
+                            va = dy_nchw[(((ulong)s_b[r] * p.c_out + s_co[kk]) * p.h_out + uint(oh_i)) * p.w_out + ow];
+                        }
+                    } else {
+                        uint ow = uint(nw) / p.sw;
+                        if (ow * p.sw == uint(nw) && ow < p.w_out) {
+                            va = dy_nchw[(((ulong)s_b[r] * p.c_out + s_co[kk]) * p.h_out + uint(oh_i)) * p.w_out + ow];
+                        }
+                    }
+                }
+            }
+            sA[r * PAD + kk] = audio_lp_t(va);
+            uint r_w = idx / BK;
+            uint kk_w = idx % BK;
+            uint ci = col0 + r_w;
+            uint gkw = k0 + kk_w;
+            float vb = 0.0f;
+            if (ci < p.c_in && gkw < k_tot) {
+                vb = w[(ulong)s_co[kk_w] * fan_in + (ulong)ci * k_area + (ulong)s_ky[kk_w] * p.kw + s_kx[kk_w]];
+            }
+            sB[r_w * PAD + kk_w] = audio_lp_t(vb);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0; kk < BK; kk += 8) {
+            audio_lp_mat_t a0, a1, b0, b1;
+            simdgroup_load(a0, sA + (sg_m * 16 + 0) * PAD + kk, PAD);
+            simdgroup_load(a1, sA + (sg_m * 16 + 8) * PAD + kk, PAD);
+            simdgroup_load(b0, sB + (sg_n * 16 + 0) * PAD + kk, PAD, 0, true);
+            simdgroup_load(b1, sB + (sg_n * 16 + 8) * PAD + kk, PAD, 0, true);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float sC[BM * BN];
+    simdgroup_store(acc00, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc01, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 8), BN);
+    simdgroup_store(acc10, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc11, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 8), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint col = idx / BM;
+        uint r = idx % BM;
+        uint gr = row0 + r;
+        uint ci = col0 + col;
+        if (gr < m_tot && ci < p.c_in) {
+            ulong dst = (((ulong)s_b[r] * p.c_in + ci) * p.h_in + s_ih[r]) * p.w_in + s_iw[r];
+            dx_nchw[dst] = sC[r * BN + col];
+        }
+    }
+}
+
+// 11.4 FlashAttention-2 Tiled 16x32 / 16x16 Matrix SDPA (head_dim <= 64, <= 28.2 KiB TG memory!)
+// Grid: (ceil(T/16), H, B), TG: (64, 1, 1) — 2 simdgroups, each owns 8 rows x 64 dims.
+kernel void audio_sdpa_flash_fwd_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* mask [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    device float* lse [[buffer(5)]],
+    constant AudioSdpaParams& p [[buffer(6)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BR = 16;
+    constexpr uint BC = 32;
+    constexpr uint HD_PAD = 68;
+    constexpr uint S_PAD = 36;
+
+    uint q0 = tgid.x * BR;
+    uint h = tgid.y;
+    uint b = tgid.z;
+    if (q0 >= p.t_len || h >= p.heads || b >= p.batch) return;
+
+    uint tid = sgitg * 32 + lane;
+    ulong stride_t = (ulong)p.heads * p.head_dim;
+    ulong hb_base = ((ulong)b * p.t_len * p.heads + h) * p.head_dim;
+    device const float* mask_b = mask + (ulong)b * p.t_len;
+
+    // Total TG memory: (16+16+32)*68*4 + 16*36*4 + 256 = 19,968 bytes (19.5 KiB!)
+    threadgroup float sQ[BR * HD_PAD];
+    threadgroup float sKV[BC * HD_PAD]; // reused for K then V
+    threadgroup float sO[BR * HD_PAD];
+    threadgroup float sS[BR * S_PAD];
+    threadgroup float sM[BC];
+    threadgroup float s_max[BR];
+    threadgroup float s_lsum[BR];
+
+    for (uint idx = tid; idx < BR * 64; idx += 64) {
+        uint r = idx >> 6;
+        uint d = idx & 63u;
+        uint qi = q0 + r;
+        sQ[r * HD_PAD + d] = (qi < p.t_len && d < p.head_dim) ? q[hb_base + (ulong)qi * stride_t + d] : 0.0f;
+        sO[r * HD_PAD + d] = 0.0f;
+    }
+    if (tid < BR) {
+        s_max[tid] = -1e30f;
+        s_lsum[tid] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row_sg = sgitg * 8;
+    for (uint k0 = 0; k0 < p.t_len; k0 += BC) {
+        if (tid < BC) {
+            uint ki = k0 + tid;
+            sM[tid] = (ki < p.t_len && mask_b[ki] > 0.5f) ? 1.0f : 0.0f;
+        }
+        // Load K tile into sKV
+        for (uint idx = tid; idx < BC * 64; idx += 64) {
+            uint r = idx >> 6;
+            uint d = idx & 63u;
+            uint ki = k0 + r;
+            sKV[r * HD_PAD + d] = (ki < p.t_len && d < p.head_dim) ? k[hb_base + (ulong)ki * stride_t + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Compute S[16, 32] = Q[16, 64] @ K[32, 64]^T
+        simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d0 = 0; d0 < p.head_dim; d0 += 8) {
+            simdgroup_float8x8 qa, k0m, k1m, k2m, k3m;
+            simdgroup_load(qa, sQ + row_sg * HD_PAD + d0, HD_PAD);
+            simdgroup_load(k0m, sKV + 0 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(k1m, sKV + 8 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(k2m, sKV + 16 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(k3m, sKV + 24 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_multiply_accumulate(s0, qa, k0m, s0);
+            simdgroup_multiply_accumulate(s1, qa, k1m, s1);
+            simdgroup_multiply_accumulate(s2, qa, k2m, s2);
+            simdgroup_multiply_accumulate(s3, qa, k3m, s3);
+        }
+        simdgroup_store(s0, sS + row_sg * S_PAD + 0, S_PAD);
+        simdgroup_store(s1, sS + row_sg * S_PAD + 8, S_PAD);
+        simdgroup_store(s2, sS + row_sg * S_PAD + 16, S_PAD);
+        simdgroup_store(s3, sS + row_sg * S_PAD + 24, S_PAD);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Online softmax per row + load V into sKV concurrently after barrier
+        for (uint rr = 0; rr < 8; ++rr) {
+            uint r = row_sg + rr;
+            float valid = sM[lane];
+            float sc = (valid > 0.5f) ? (sS[r * S_PAD + lane] * p.scale) : -1e30f;
+            float blk_max = simd_max(sc);
+            float m_old = s_max[r];
+            float m_new = max(m_old, blk_max);
+            float eo = (m_old > -1e29f) ? exp(m_old - m_new) : 0.0f;
+            float pv = (valid > 0.5f && m_new > -1e29f) ? exp(sc - m_new) : 0.0f;
+            float p_sum = simd_sum(pv);
+            sS[r * S_PAD + lane] = pv;
+            if (eo != 1.0f) {
+                sO[r * HD_PAD + lane] *= eo;
+                sO[r * HD_PAD + lane + 32] *= eo;
+            }
+            if (lane == 0) {
+                s_max[r] = m_new;
+                s_lsum[r] = fma(s_lsum[r], eo, p_sum);
+            }
+        }
+        // Load V tile into sKV (all threads already finished reading K before the previous barrier!)
+        for (uint idx = tid; idx < BC * 64; idx += 64) {
+            uint r = idx >> 6;
+            uint d = idx & 63u;
+            uint ki = k0 + r;
+            sKV[r * HD_PAD + d] = (ki < p.t_len && d < p.head_dim) ? v[hb_base + (ulong)ki * stride_t + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // O[row_sg..+8, 0..64] += P[row_sg..+8, 0..32] @ V[0..32, 0..64]
+        for (uint d_blk = 0; d_blk < 64; d_blk += 32) {
+            if (d_blk >= p.head_dim) break;
+            simdgroup_float8x8 o0, o1, o2, o3;
+            simdgroup_load(o0, sO + row_sg * HD_PAD + d_blk + 0, HD_PAD);
+            simdgroup_load(o1, sO + row_sg * HD_PAD + d_blk + 8, HD_PAD);
+            simdgroup_load(o2, sO + row_sg * HD_PAD + d_blk + 16, HD_PAD);
+            simdgroup_load(o3, sO + row_sg * HD_PAD + d_blk + 24, HD_PAD);
+            for (uint kk = 0; kk < BC; kk += 8) {
+                simdgroup_float8x8 pm, v0, v1, v2, v3;
+                simdgroup_load(pm, sS + row_sg * S_PAD + kk, S_PAD);
+                simdgroup_load(v0, sKV + kk * HD_PAD + d_blk + 0, HD_PAD);
+                simdgroup_load(v1, sKV + kk * HD_PAD + d_blk + 8, HD_PAD);
+                simdgroup_load(v2, sKV + kk * HD_PAD + d_blk + 16, HD_PAD);
+                simdgroup_load(v3, sKV + kk * HD_PAD + d_blk + 24, HD_PAD);
+                simdgroup_multiply_accumulate(o0, pm, v0, o0);
+                simdgroup_multiply_accumulate(o1, pm, v1, o1);
+                simdgroup_multiply_accumulate(o2, pm, v2, o2);
+                simdgroup_multiply_accumulate(o3, pm, v3, o3);
+            }
+            simdgroup_store(o0, sO + row_sg * HD_PAD + d_blk + 0, HD_PAD);
+            simdgroup_store(o1, sO + row_sg * HD_PAD + d_blk + 8, HD_PAD);
+            simdgroup_store(o2, sO + row_sg * HD_PAD + d_blk + 16, HD_PAD);
+            simdgroup_store(o3, sO + row_sg * HD_PAD + d_blk + 24, HD_PAD);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint idx = tid; idx < BR * 64; idx += 64) {
+        uint r = idx >> 6;
+        uint d = idx & 63u;
+        uint qi = q0 + r;
+        if (qi < p.t_len && d < p.head_dim) {
+            float l = s_lsum[r];
+            out[hb_base + (ulong)qi * stride_t + d] = (l > 0.0f) ? (sO[r * HD_PAD + d] / l) : 0.0f;
+        }
+    }
+    if (tid < BR) {
+        uint qi = q0 + tid;
+        if (qi < p.t_len) {
+            float l = s_lsum[tid];
+            lse[((ulong)b * p.heads + h) * p.t_len + qi] = (l > 0.0f) ? (s_max[tid] + log(l)) : 0.0f;
+        }
+    }
+}
+
+// FlashAttention-2 Tiled 16x32 Backward dQ + D_i (26.0 KiB TG memory, zero K/V reload!)
+// Grid: (ceil(T/16), H, B), TG: (64, 1, 1)
+kernel void audio_sdpa_flash_bwd_dq_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* mask [[buffer(3)]],
+    device const float* out [[buffer(4)]],
+    device const float* dout [[buffer(5)]],
+    device const float* lse [[buffer(6)]],
+    device float* dq [[buffer(7)]],
+    device float* d_buf [[buffer(8)]],
+    constant AudioSdpaParams& p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BR = 16;
+    constexpr uint BC = 32;
+    constexpr uint HD_PAD = 68;
+    constexpr uint S_PAD = 36;
+
+    uint q0 = tgid.x * BR;
+    uint h = tgid.y;
+    uint b = tgid.z;
+    if (q0 >= p.t_len || h >= p.heads || b >= p.batch) return;
+
+    uint tid = sgitg * 32 + lane;
+    ulong stride_t = (ulong)p.heads * p.head_dim;
+    ulong hb_base = ((ulong)b * p.t_len * p.heads + h) * p.head_dim;
+    ulong lse_base = ((ulong)b * p.heads + h) * p.t_len;
+    device const float* mask_b = mask + (ulong)b * p.t_len;
+
+    // Total TG memory: (16*3 + 32)*68*4 + 16*36*2*4 + 256 = 26,624 bytes (26.0 KiB!)
+    threadgroup float sQ[BR * HD_PAD];
+    threadgroup float sdO[BR * HD_PAD];
+    threadgroup float sdQ[BR * HD_PAD];
+    threadgroup float sKV[BC * HD_PAD]; // Stage 1: V -> dP, Stage 2: K -> S, dS, dQ += dS @ K
+    threadgroup float sS[BR * S_PAD];
+    threadgroup float sDP[BR * S_PAD];
+    threadgroup float sM[BC];
+    threadgroup float s_lse[BR];
+    threadgroup float s_di[BR];
+
+    for (uint idx = tid; idx < BR * 64; idx += 64) {
+        uint r = idx >> 6;
+        uint d = idx & 63u;
+        uint qi = q0 + r;
+        bool ok = (qi < p.t_len && d < p.head_dim);
+        sQ[r * HD_PAD + d] = ok ? q[hb_base + (ulong)qi * stride_t + d] : 0.0f;
+        sdO[r * HD_PAD + d] = ok ? dout[hb_base + (ulong)qi * stride_t + d] : 0.0f;
+        sdQ[r * HD_PAD + d] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row_sg = sgitg * 8;
+    for (uint rr = 0; rr < 8; ++rr) {
+        uint r = row_sg + rr;
+        uint qi = q0 + r;
+        float part = 0.0f;
+        if (qi < p.t_len) {
+            if (lane < p.head_dim) part += sdO[r * HD_PAD + lane] * out[hb_base + (ulong)qi * stride_t + lane];
+            if (lane + 32 < p.head_dim) part += sdO[r * HD_PAD + lane + 32] * out[hb_base + (ulong)qi * stride_t + lane + 32];
+        }
+        float di = simd_sum(part);
+        if (lane == 0) {
+            s_di[r] = di;
+            if (qi < p.t_len) {
+                d_buf[lse_base + qi] = di;
+                s_lse[r] = lse[lse_base + qi];
+            } else {
+                s_lse[r] = 0.0f;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint k0 = 0; k0 < p.t_len; k0 += BC) {
+        if (tid < BC) {
+            uint ki = k0 + tid;
+            sM[tid] = (ki < p.t_len && mask_b[ki] > 0.5f) ? 1.0f : 0.0f;
+        }
+        // Stage 1: Load V into sKV, compute dP = dO @ V^T
+        for (uint idx = tid; idx < BC * 64; idx += 64) {
+            uint r = idx >> 6;
+            uint d = idx & 63u;
+            uint ki = k0 + r;
+            sKV[r * HD_PAD + d] = (ki < p.t_len && d < p.head_dim) ? v[hb_base + (ulong)ki * stride_t + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 p0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 p1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 p2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 p3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d0 = 0; d0 < p.head_dim; d0 += 8) {
+            simdgroup_float8x8 doa, vm0, vm1, vm2, vm3;
+            simdgroup_load(doa, sdO + row_sg * HD_PAD + d0, HD_PAD);
+            simdgroup_load(vm0, sKV + 0 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(vm1, sKV + 8 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(vm2, sKV + 16 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(vm3, sKV + 24 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_multiply_accumulate(p0, doa, vm0, p0);
+            simdgroup_multiply_accumulate(p1, doa, vm1, p1);
+            simdgroup_multiply_accumulate(p2, doa, vm2, p2);
+            simdgroup_multiply_accumulate(p3, doa, vm3, p3);
+        }
+        simdgroup_store(p0, sDP + row_sg * S_PAD + 0, S_PAD);
+        simdgroup_store(p1, sDP + row_sg * S_PAD + 8, S_PAD);
+        simdgroup_store(p2, sDP + row_sg * S_PAD + 16, S_PAD);
+        simdgroup_store(p3, sDP + row_sg * S_PAD + 24, S_PAD);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Stage 2: Load K into sKV, compute S = Q @ K^T, dS, and dQ += dS @ K
+        for (uint idx = tid; idx < BC * 64; idx += 64) {
+            uint r = idx >> 6;
+            uint d = idx & 63u;
+            uint ki = k0 + r;
+            sKV[r * HD_PAD + d] = (ki < p.t_len && d < p.head_dim) ? k[hb_base + (ulong)ki * stride_t + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s2 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s3 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d0 = 0; d0 < p.head_dim; d0 += 8) {
+            simdgroup_float8x8 qa, km0, km1, km2, km3;
+            simdgroup_load(qa, sQ + row_sg * HD_PAD + d0, HD_PAD);
+            simdgroup_load(km0, sKV + 0 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(km1, sKV + 8 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(km2, sKV + 16 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(km3, sKV + 24 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_multiply_accumulate(s0, qa, km0, s0);
+            simdgroup_multiply_accumulate(s1, qa, km1, s1);
+            simdgroup_multiply_accumulate(s2, qa, km2, s2);
+            simdgroup_multiply_accumulate(s3, qa, km3, s3);
+        }
+        simdgroup_store(s0, sS + row_sg * S_PAD + 0, S_PAD);
+        simdgroup_store(s1, sS + row_sg * S_PAD + 8, S_PAD);
+        simdgroup_store(s2, sS + row_sg * S_PAD + 16, S_PAD);
+        simdgroup_store(s3, sS + row_sg * S_PAD + 24, S_PAD);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint rr = 0; rr < 8; ++rr) {
+            uint r = row_sg + rr;
+            float valid = sM[lane];
+            float ds = 0.0f;
+            if (valid > 0.5f && (q0 + r) < p.t_len) {
+                float sc = sS[r * S_PAD + lane] * p.scale;
+                float prob = exp(sc - s_lse[r]);
+                ds = prob * (sDP[r * S_PAD + lane] - s_di[r]) * p.scale;
+            }
+            sS[r * S_PAD + lane] = ds;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint d_blk = 0; d_blk < 64; d_blk += 32) {
+            if (d_blk >= p.head_dim) break;
+            simdgroup_float8x8 o0, o1, o2, o3;
+            simdgroup_load(o0, sdQ + row_sg * HD_PAD + d_blk + 0, HD_PAD);
+            simdgroup_load(o1, sdQ + row_sg * HD_PAD + d_blk + 8, HD_PAD);
+            simdgroup_load(o2, sdQ + row_sg * HD_PAD + d_blk + 16, HD_PAD);
+            simdgroup_load(o3, sdQ + row_sg * HD_PAD + d_blk + 24, HD_PAD);
+            for (uint kk = 0; kk < BC; kk += 8) {
+                simdgroup_float8x8 dm, k0m, k1m, k2m, k3m;
+                simdgroup_load(dm, sS + row_sg * S_PAD + kk, S_PAD);
+                simdgroup_load(k0m, sKV + kk * HD_PAD + d_blk + 0, HD_PAD);
+                simdgroup_load(k1m, sKV + kk * HD_PAD + d_blk + 8, HD_PAD);
+                simdgroup_load(k2m, sKV + kk * HD_PAD + d_blk + 16, HD_PAD);
+                simdgroup_load(k3m, sKV + kk * HD_PAD + d_blk + 24, HD_PAD);
+                simdgroup_multiply_accumulate(o0, dm, k0m, o0);
+                simdgroup_multiply_accumulate(o1, dm, k1m, o1);
+                simdgroup_multiply_accumulate(o2, dm, k2m, o2);
+                simdgroup_multiply_accumulate(o3, dm, k3m, o3);
+            }
+            simdgroup_store(o0, sdQ + row_sg * HD_PAD + d_blk + 0, HD_PAD);
+            simdgroup_store(o1, sdQ + row_sg * HD_PAD + d_blk + 8, HD_PAD);
+            simdgroup_store(o2, sdQ + row_sg * HD_PAD + d_blk + 16, HD_PAD);
+            simdgroup_store(o3, sdQ + row_sg * HD_PAD + d_blk + 24, HD_PAD);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint idx = tid; idx < BR * 64; idx += 64) {
+        uint r = idx >> 6;
+        uint d = idx & 63u;
+        uint qi = q0 + r;
+        if (qi < p.t_len && d < p.head_dim) {
+            dq[hb_base + (ulong)qi * stride_t + d] = sdQ[r * HD_PAD + d];
+        }
+    }
+}
+
+// FlashAttention-2 Tiled 16x16 Backward dK, dV (28.2 KiB TG memory, zero Q/dO reload!)
+// Grid: (ceil(T/16), H, B), TG: (64, 1, 1)
+kernel void audio_sdpa_flash_bwd_dkv_f32(
+    device const float* q [[buffer(0)]],
+    device const float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const float* mask [[buffer(3)]],
+    device const float* dout [[buffer(4)]],
+    device const float* lse [[buffer(5)]],
+    device const float* d_buf [[buffer(6)]],
+    device float* dk [[buffer(7)]],
+    device float* dv [[buffer(8)]],
+    constant AudioSdpaParams& p [[buffer(9)]],
+    uint3 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BC = 16;
+    constexpr uint BR = 16;
+    constexpr uint HD_PAD = 68;
+    constexpr uint S_PAD = 20;
+
+    uint k0 = tgid.x * BC;
+    uint h = tgid.y;
+    uint b = tgid.z;
+    if (k0 >= p.t_len || h >= p.heads || b >= p.batch) return;
+
+    uint tid = sgitg * 32 + lane;
+    ulong stride_t = (ulong)p.heads * p.head_dim;
+    ulong hb_base = ((ulong)b * p.t_len * p.heads + h) * p.head_dim;
+    ulong lse_base = ((ulong)b * p.heads + h) * p.t_len;
+    device const float* mask_b = mask + (ulong)b * p.t_len;
+
+    // Total TG memory: 6 * 16 * 68 * 4 + 2 * 16 * 20 * 4 + 192 = 28,864 bytes (28.2 KiB!)
+    threadgroup float sK[BC * HD_PAD];
+    threadgroup float sV[BC * HD_PAD];
+    threadgroup float sQ[BR * HD_PAD];
+    threadgroup float sdO[BR * HD_PAD];
+    threadgroup float sdK[BC * HD_PAD];
+    threadgroup float sdV[BC * HD_PAD];
+    threadgroup float sP[BC * S_PAD];
+    threadgroup float sdS[BC * S_PAD];
+    threadgroup float sMK[BC];
+    threadgroup float s_lse[BR];
+    threadgroup float s_di[BR];
+
+    if (tid < BC) {
+        uint ki = k0 + tid;
+        sMK[tid] = (ki < p.t_len && mask_b[ki] > 0.5f) ? 1.0f : 0.0f;
+    }
+    for (uint idx = tid; idx < BC * 64; idx += 64) {
+        uint r = idx >> 6;
+        uint d = idx & 63u;
+        uint ki = k0 + r;
+        bool ok = (ki < p.t_len && d < p.head_dim);
+        sK[r * HD_PAD + d] = ok ? k[hb_base + (ulong)ki * stride_t + d] : 0.0f;
+        sV[r * HD_PAD + d] = ok ? v[hb_base + (ulong)ki * stride_t + d] : 0.0f;
+        sdK[r * HD_PAD + d] = 0.0f;
+        sdV[r * HD_PAD + d] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint row_sg = sgitg * 8;
+    for (uint q0 = 0; q0 < p.t_len; q0 += BR) {
+        if (tid < BR) {
+            uint qi = q0 + tid;
+            s_lse[tid] = (qi < p.t_len) ? lse[lse_base + qi] : 0.0f;
+            s_di[tid] = (qi < p.t_len) ? d_buf[lse_base + qi] : 0.0f;
+        }
+        for (uint idx = tid; idx < BR * 64; idx += 64) {
+            uint r = idx >> 6;
+            uint d = idx & 63u;
+            uint qi = q0 + r;
+            bool ok = (qi < p.t_len && d < p.head_dim);
+            sQ[r * HD_PAD + d] = ok ? q[hb_base + (ulong)qi * stride_t + d] : 0.0f;
+            sdO[r * HD_PAD + d] = ok ? dout[hb_base + (ulong)qi * stride_t + d] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Compute S^T[8, 16] = K @ Q^T and dP^T[8, 16] = V @ dO^T
+        simdgroup_float8x8 s0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 s1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 p0 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        simdgroup_float8x8 p1 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        for (uint d0 = 0; d0 < p.head_dim; d0 += 8) {
+            simdgroup_float8x8 ka, va, qm0, qm1, om0, om1;
+            simdgroup_load(ka, sK + row_sg * HD_PAD + d0, HD_PAD);
+            simdgroup_load(va, sV + row_sg * HD_PAD + d0, HD_PAD);
+            simdgroup_load(qm0, sQ + 0 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(qm1, sQ + 8 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(om0, sdO + 0 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_load(om1, sdO + 8 * HD_PAD + d0, HD_PAD, 0, true);
+            simdgroup_multiply_accumulate(s0, ka, qm0, s0);
+            simdgroup_multiply_accumulate(s1, ka, qm1, s1);
+            simdgroup_multiply_accumulate(p0, va, om0, p0);
+            simdgroup_multiply_accumulate(p1, va, om1, p1);
+        }
+        simdgroup_store(s0, sP + row_sg * S_PAD + 0, S_PAD);
+        simdgroup_store(s1, sP + row_sg * S_PAD + 8, S_PAD);
+        simdgroup_store(p0, sdS + row_sg * S_PAD + 0, S_PAD);
+        simdgroup_store(p1, sdS + row_sg * S_PAD + 8, S_PAD);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // 32 lanes process 2 rows x 16 cols per iteration (4 iterations = 8 rows!)
+        uint sub_r = lane >> 4;
+        uint col = lane & 15u;
+        uint qi = q0 + col;
+        for (uint rr = 0; rr < 8; rr += 2) {
+            uint r = row_sg + rr + sub_r;
+            float prob = 0.0f;
+            float ds = 0.0f;
+            if (sMK[r] > 0.5f && qi < p.t_len) {
+                float sc = sP[r * S_PAD + col] * p.scale;
+                prob = exp(sc - s_lse[col]);
+                ds = prob * (sdS[r * S_PAD + col] - s_di[col]) * p.scale;
+            }
+            sP[r * S_PAD + col] = prob;
+            sdS[r * S_PAD + col] = ds;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // dV += P^T @ dO, dK += dS^T @ Q
+        for (uint d_blk = 0; d_blk < 64; d_blk += 32) {
+            if (d_blk >= p.head_dim) break;
+            simdgroup_float8x8 v0, v1, v2, v3, k0a, k1a, k2a, k3a;
+            simdgroup_load(v0, sdV + row_sg * HD_PAD + d_blk + 0, HD_PAD);
+            simdgroup_load(v1, sdV + row_sg * HD_PAD + d_blk + 8, HD_PAD);
+            simdgroup_load(v2, sdV + row_sg * HD_PAD + d_blk + 16, HD_PAD);
+            simdgroup_load(v3, sdV + row_sg * HD_PAD + d_blk + 24, HD_PAD);
+            simdgroup_load(k0a, sdK + row_sg * HD_PAD + d_blk + 0, HD_PAD);
+            simdgroup_load(k1a, sdK + row_sg * HD_PAD + d_blk + 8, HD_PAD);
+            simdgroup_load(k2a, sdK + row_sg * HD_PAD + d_blk + 16, HD_PAD);
+            simdgroup_load(k3a, sdK + row_sg * HD_PAD + d_blk + 24, HD_PAD);
+            for (uint kk = 0; kk < BR; kk += 8) {
+                simdgroup_float8x8 pm, dm, om0, om1, om2, om3, qm0, qm1, qm2, qm3;
+                simdgroup_load(pm, sP + row_sg * S_PAD + kk, S_PAD);
+                simdgroup_load(dm, sdS + row_sg * S_PAD + kk, S_PAD);
+                simdgroup_load(om0, sdO + kk * HD_PAD + d_blk + 0, HD_PAD);
+                simdgroup_load(om1, sdO + kk * HD_PAD + d_blk + 8, HD_PAD);
+                simdgroup_load(om2, sdO + kk * HD_PAD + d_blk + 16, HD_PAD);
+                simdgroup_load(om3, sdO + kk * HD_PAD + d_blk + 24, HD_PAD);
+                simdgroup_load(qm0, sQ + kk * HD_PAD + d_blk + 0, HD_PAD);
+                simdgroup_load(qm1, sQ + kk * HD_PAD + d_blk + 8, HD_PAD);
+                simdgroup_load(qm2, sQ + kk * HD_PAD + d_blk + 16, HD_PAD);
+                simdgroup_load(qm3, sQ + kk * HD_PAD + d_blk + 24, HD_PAD);
+                simdgroup_multiply_accumulate(v0, pm, om0, v0);
+                simdgroup_multiply_accumulate(v1, pm, om1, v1);
+                simdgroup_multiply_accumulate(v2, pm, om2, v2);
+                simdgroup_multiply_accumulate(v3, pm, om3, v3);
+                simdgroup_multiply_accumulate(k0a, dm, qm0, k0a);
+                simdgroup_multiply_accumulate(k1a, dm, qm1, k1a);
+                simdgroup_multiply_accumulate(k2a, dm, qm2, k2a);
+                simdgroup_multiply_accumulate(k3a, dm, qm3, k3a);
+            }
+            simdgroup_store(v0, sdV + row_sg * HD_PAD + d_blk + 0, HD_PAD);
+            simdgroup_store(v1, sdV + row_sg * HD_PAD + d_blk + 8, HD_PAD);
+            simdgroup_store(v2, sdV + row_sg * HD_PAD + d_blk + 16, HD_PAD);
+            simdgroup_store(v3, sdV + row_sg * HD_PAD + d_blk + 24, HD_PAD);
+            simdgroup_store(k0a, sdK + row_sg * HD_PAD + d_blk + 0, HD_PAD);
+            simdgroup_store(k1a, sdK + row_sg * HD_PAD + d_blk + 8, HD_PAD);
+            simdgroup_store(k2a, sdK + row_sg * HD_PAD + d_blk + 16, HD_PAD);
+            simdgroup_store(k3a, sdK + row_sg * HD_PAD + d_blk + 24, HD_PAD);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint idx = tid; idx < BC * 64; idx += 64) {
+        uint r = idx >> 6;
+        uint d = idx & 63u;
+        uint ki = k0 + r;
+        if (ki < p.t_len && d < p.head_dim) {
+            dk[hb_base + (ulong)ki * stride_t + d] = (sMK[r] > 0.5f) ? sdK[r * HD_PAD + d] : 0.0f;
+            dv[hb_base + (ulong)ki * stride_t + d] = (sMK[r] > 0.5f) ? sdV[r * HD_PAD + d] : 0.0f;
+        }
+    }
+}
+
+// 11.5 Epilogue-Fused Kernels: GEMM+GELU, GEMM+ResScaleAdd, STFT+Mag, Embed+Domain
+kernel void audio_f32_gemm_nt_gelu(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* pre_out [[buffer(3)]],
+    device float* gelu_out [[buffer(4)]],
+    constant AudioGemmParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+    constexpr uint BK_PAD = 36;
+
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= p.m || col0 >= p.n) return;
+
+    uint tid = sgitg * 32 + lane;
+    uint sg_m = sgitg >> 1;
+    uint sg_n = sgitg & 1u;
+
+    threadgroup float sA[BM * BK_PAD];
+    threadgroup float sB[BN * BK_PAD];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < p.k; k0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK;
+            uint kk = idx % BK;
+            uint gr = row0 + r;
+            uint gk = k0 + kk;
+            sA[r * BK_PAD + kk] = (gr < p.m && gk < p.k) ? a[(ulong)gr * p.k + gk] : 0.0f;
+            uint gc = col0 + r;
+            sB[r * BK_PAD + kk] = (gc < p.n && gk < p.k) ? b[(ulong)gc * p.k + gk] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, sA + (sg_m * 16 + 0) * BK_PAD + kk, BK_PAD);
+            simdgroup_load(a1, sA + (sg_m * 16 + 8) * BK_PAD + kk, BK_PAD);
+            simdgroup_load(b0, sB + (sg_n * 16 + 0) * BK_PAD + kk, BK_PAD, 0, true);
+            simdgroup_load(b1, sB + (sg_n * 16 + 8) * BK_PAD + kk, BK_PAD, 0, true);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float sC[BM * BN];
+    simdgroup_store(acc00, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc01, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 8), BN);
+    simdgroup_store(acc10, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc11, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 8), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint r = idx / BN;
+        uint col = idx % BN;
+        uint gr = row0 + r;
+        uint gc = col0 + col;
+        if (gr < p.m && gc < p.n) {
+            float v = p.alpha * sC[idx] + bias[gc];
+            ulong dst = (ulong)gr * p.n + gc;
+            pre_out[dst] = v;
+            gelu_out[dst] = 0.5f * v * (1.0f + erf_approx(v * 0.7071067811865475f));
+        }
+    }
+}
+
+kernel void audio_f32_gemm_nt_res_scale(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device const float* res [[buffer(3)]],
+    device const float* gamma [[buffer(4)]],
+    device float* raw_out [[buffer(5)]],
+    device float* fused_out [[buffer(6)]],
+    constant AudioGemmParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    constexpr uint BM = 32;
+    constexpr uint BN = 32;
+    constexpr uint BK = 32;
+    constexpr uint BK_PAD = 36;
+
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= p.m || col0 >= p.n) return;
+
+    uint tid = sgitg * 32 + lane;
+    uint sg_m = sgitg >> 1;
+    uint sg_n = sgitg & 1u;
+
+    threadgroup float sA[BM * BK_PAD];
+    threadgroup float sB[BN * BK_PAD];
+
+    simdgroup_float8x8 acc00 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc01 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc10 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+
+    for (uint k0 = 0; k0 < p.k; k0 += BK) {
+        for (uint idx = tid; idx < BM * BK; idx += 128) {
+            uint r = idx / BK;
+            uint kk = idx % BK;
+            uint gr = row0 + r;
+            uint gk = k0 + kk;
+            sA[r * BK_PAD + kk] = (gr < p.m && gk < p.k) ? a[(ulong)gr * p.k + gk] : 0.0f;
+            uint gc = col0 + r;
+            sB[r * BK_PAD + kk] = (gc < p.n && gk < p.k) ? b[(ulong)gc * p.k + gk] : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint kk = 0; kk < BK; kk += 8) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, sA + (sg_m * 16 + 0) * BK_PAD + kk, BK_PAD);
+            simdgroup_load(a1, sA + (sg_m * 16 + 8) * BK_PAD + kk, BK_PAD);
+            simdgroup_load(b0, sB + (sg_n * 16 + 0) * BK_PAD + kk, BK_PAD, 0, true);
+            simdgroup_load(b1, sB + (sg_n * 16 + 8) * BK_PAD + kk, BK_PAD, 0, true);
+            simdgroup_multiply_accumulate(acc00, a0, b0, acc00);
+            simdgroup_multiply_accumulate(acc01, a0, b1, acc01);
+            simdgroup_multiply_accumulate(acc10, a1, b0, acc10);
+            simdgroup_multiply_accumulate(acc11, a1, b1, acc11);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    threadgroup float sC[BM * BN];
+    simdgroup_store(acc00, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc01, sC + (sg_m * 16 + 0) * BN + (sg_n * 16 + 8), BN);
+    simdgroup_store(acc10, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 0), BN);
+    simdgroup_store(acc11, sC + (sg_m * 16 + 8) * BN + (sg_n * 16 + 8), BN);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint idx = tid; idx < BM * BN; idx += 128) {
+        uint r = idx / BN;
+        uint col = idx % BN;
+        uint gr = row0 + r;
+        uint gc = col0 + col;
+        if (gr < p.m && gc < p.n) {
+            float v = p.alpha * sC[idx] + bias[gc];
+            ulong dst = (ulong)gr * p.n + gc;
+            raw_out[dst] = v;
+            fused_out[dst] = fma(v, gamma[gc], res[dst]);
+        }
+    }
+}
+
+// Fused STFT forward + magnitude write (eliminates separate spec_mag_fwd pass!)
+kernel void audio_stft_fwd_mag_f32(
+    device const float* wav [[buffer(0)]],
+    device const float* win [[buffer(1)]],
+    device float* spec [[buffer(2)]],
+    device float* mag [[buffer(3)]],
+    constant StftParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint f = tgid.x;
+    uint b = tgid.y;
+    if (f >= p.n_frames || b >= p.batch) return;
+
+    threadgroup float re[2048];
+    threadgroup float im[2048];
+    int start = int(f * p.hop) - (p.center != 0 ? int(p.n_fft / 2) : 0);
+    ulong w_base = (ulong)b * p.wav_len;
+
+    for (uint i = tid; i < p.n_fft; i += 256) {
+        int pos = start + int(i);
+        float sample = 0.0f;
+        if (p.center != 0) {
+            sample = wav[w_base + uint(reflect_index(pos, int(p.wav_len)))];
+        } else if (pos >= 0 && pos < int(p.wav_len)) {
+            sample = wav[w_base + uint(pos)];
+        }
+        re[i] = sample * win[i];
+        im[i] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tg_fft_inplace(re, im, p.n_fft, p.log2_n, tid, 256, -1.0f);
+
+    ulong m_base = ((ulong)b * p.n_frames + f) * p.n_freq;
+    ulong s_base = m_base * 2;
+    for (uint k = tid; k < p.n_freq; k += 256) {
+        float r = re[k];
+        float ii = im[k];
+        spec[s_base + k * 2 + 0] = r;
+        spec[s_base + k * 2 + 1] = ii;
+        mag[m_base + k] = sqrt(fma(r, r, ii * ii) + 1e-7f);
+    }
+}
+
+// GPU Embedding + Domain broadcast add: out[b, s, d] = emb[ids[b, s], d] + dom[domains[b], d]
+kernel void audio_embed_dom_fwd_f32(
+    device const float* emb [[buffer(0)]],
+    device const float* dom_emb [[buffer(1)]],
+    device const uint* ids [[buffer(2)]],
+    device const uint* domains [[buffer(3)]],
+    device float* out [[buffer(4)]],
+    constant EmbedDomParams& p [[buffer(5)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint s = gid.y;
+    uint b = gid.z;
+    if (d >= p.dim || s >= p.seq_len || b >= p.batch) return;
+    uint tok = ids[(ulong)b * p.seq_len + s];
+    uint dm = domains[b];
+    out[((ulong)b * p.seq_len + s) * p.dim + d] = emb[(ulong)tok * p.dim + d] + dom_emb[(ulong)dm * p.dim + d];
+}
+
+// GPU Domain broadcast add in-place: x[b, s, d] += dom[domains[b], d]
+kernel void audio_add_dom_f32(
+    device const float* dom_emb [[buffer(0)]],
+    device const uint* domains [[buffer(1)]],
+    device float* x [[buffer(2)]],
+    constant EmbedDomParams& p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint s = gid.y;
+    uint b = gid.z;
+    if (d >= p.dim || s >= p.seq_len || b >= p.batch) return;
+    uint dm = domains[b];
+    x[((ulong)b * p.seq_len + s) * p.dim + d] += dom_emb[(ulong)dm * p.dim + d];
 }

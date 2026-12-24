@@ -1181,6 +1181,9 @@ pub struct TrainTtsArgs {
     /// Deterministic PRNG seed.
     #[arg(long, default_value_t = 42)]
     pub seed: u64,
+    /// Disable FP16-input/FP32-acc mixed-precision Conv2d kernels (run pure FP32 everywhere).
+    #[arg(long)]
+    pub fp32: bool,
     /// Optional checkpoint to resume `VocosMini`.
     #[arg(long)]
     pub resume_vocos: Option<PathBuf>,
@@ -4252,6 +4255,7 @@ fn run_train_asr(_args: TrainAsrArgs) -> Result<()> {
 }
 
 #[cfg(any(target_os = "macos", feature = "cuda"))]
+#[allow(clippy::print_stdout, clippy::print_stderr)]
 fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
     if let Some(raw_ids) = args.infer_ids {
         let ids: Vec<u32> = raw_ids
@@ -4298,6 +4302,7 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
         bs_ac: args.bs_ac,
         log_every: args.log,
         seed: args.seed,
+        mixed_precision: !args.fp32,
         resume_vocos: args.resume_vocos,
         resume_acoustic: args.resume_acoustic,
         ..tensa_audio_train::TierCTrainConfig::default()

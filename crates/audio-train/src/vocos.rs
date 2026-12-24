@@ -6,7 +6,7 @@
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use safetensors::SafeTensors;
-use tensa_core::{Backend, CommandList, DeviceBuffer, KernelEncoder};
+use tensa_core::{Backend, CommandList, DeviceBuffer, KernelEncoder, Placement};
 use tensa_ops::{Conv1dDwParams, Im2Col1dParams, SharedAudioOps, StftParams, VocosHeadParams};
 
 use crate::{
@@ -381,49 +381,54 @@ impl<B: Backend> VocosMini<B> {
         let inter = self.cfg.inter;
         let n_freq = self.cfg.n_fft / 2 + 1;
         let wav_len = t_len * self.cfg.hop;
-        let z = |n: usize| dev.buffer_from_slice(&vec![0.0f32; n.max(1)]);
+        let dev_f32 =
+            |n: usize| dev.alloc_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Device);
+        let host_f32 = |n: usize| {
+            dev.alloc_zeroed_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Host)
+        };
 
         let mut blocks = Vec::with_capacity(self.cfg.n_blocks);
         for _ in 0..self.cfg.n_blocks {
             blocks.push(BlockCache {
-                dw_out: z(rows * d)?,
-                ln_mean: z(rows)?,
-                ln_rstd: z(rows)?,
-                ln_out: z(rows * d)?,
-                pw1_out: z(rows * inter)?,
-                gelu_out: z(rows * inter)?,
-                pw2_out: z(rows * d)?,
-                out: z(rows * d)?,
+                dw_out: dev_f32(rows * d)?,
+                ln_mean: dev_f32(rows)?,
+                ln_rstd: dev_f32(rows)?,
+                ln_out: dev_f32(rows * d)?,
+                pw1_out: dev_f32(rows * inter)?,
+                gelu_out: dev_f32(rows * inter)?,
+                pw2_out: dev_f32(rows * d)?,
+                out: dev_f32(rows * d)?,
             });
         }
         Ok(VocosWorkspace {
             batch,
             t_len,
-            x_norm_in: z(rows * self.cfg.n_mel)?,
-            ones_buf: dev.buffer_from_slice(&vec![1.0f32; (rows * self.cfg.n_mel).max(1)])?,
-            embed_col: z(rows * self.cfg.n_mel * 7)?,
-            embed_out: z(rows * d)?,
-            norm0_mean: z(rows)?,
-            norm0_rstd: z(rows)?,
-            norm0_out: z(rows * d)?,
+            x_norm_in: host_f32(rows * self.cfg.n_mel)?,
+            ones_buf: dev
+                .device_buffer_from_slice(&vec![1.0f32; (rows * self.cfg.n_mel).max(1)])?,
+            embed_col: dev_f32(rows * self.cfg.n_mel * 7)?,
+            embed_out: dev_f32(rows * d)?,
+            norm0_mean: dev_f32(rows)?,
+            norm0_rstd: dev_f32(rows)?,
+            norm0_out: dev_f32(rows * d)?,
             blocks,
-            norm1_mean: z(rows)?,
-            norm1_rstd: z(rows)?,
-            norm1_out: z(rows * d)?,
-            head_out: z(rows * n_freq * 2)?,
-            spec_out: z(rows * n_freq * 2)?,
-            istft_frames: z(rows * self.cfg.n_fft)?,
-            wav_out: z(batch * wav_len)?,
-            d_spec: z(rows * n_freq * 2)?,
-            d_head: z(rows * n_freq * 2)?,
-            d_cur: z(rows * d)?,
-            d_next: z(rows * d)?,
-            d_pw2: z(rows * d)?,
-            d_gelu: z(rows * inter)?,
-            d_pw1: z(rows * inter)?,
-            d_dw: z(rows * d)?,
-            d_embed_col: z(rows * self.cfg.n_mel * 7)?,
-            d_mel: z(rows * self.cfg.n_mel)?,
+            norm1_mean: dev_f32(rows)?,
+            norm1_rstd: dev_f32(rows)?,
+            norm1_out: dev_f32(rows * d)?,
+            head_out: dev_f32(rows * n_freq * 2)?,
+            spec_out: dev_f32(rows * n_freq * 2)?,
+            istft_frames: dev_f32(rows * self.cfg.n_fft)?,
+            wav_out: host_f32(batch * wav_len)?,
+            d_spec: dev_f32(rows * n_freq * 2)?,
+            d_head: dev_f32(rows * n_freq * 2)?,
+            d_cur: dev_f32(rows * d)?,
+            d_next: dev_f32(rows * d)?,
+            d_pw2: dev_f32(rows * d)?,
+            d_gelu: dev_f32(rows * inter)?,
+            d_pw1: dev_f32(rows * inter)?,
+            d_dw: dev_f32(rows * d)?,
+            d_embed_col: dev_f32(rows * self.cfg.n_mel * 7)?,
+            d_mel: host_f32(rows * self.cfg.n_mel)?,
         })
     }
 
@@ -536,45 +541,28 @@ impl<B: Backend> VocosMini<B> {
                 d,
                 1e-6,
             )?;
-            audio.gemm_nt(
+            audio.gemm_nt_gelu(
                 enc,
                 cache.ln_out.view(),
                 blk.pw1_w.w.view(),
                 blk.pw1_b.w.view(),
                 cache.pw1_out.view(),
+                cache.gelu_out.view(),
                 rows,
                 d,
                 inter,
-                true,
-                1.0,
-                0.0,
             )?;
-            audio.gelu_fwd(
-                enc,
-                cache.pw1_out.view(),
-                cache.gelu_out.view(),
-                rows * inter,
-            )?;
-            audio.gemm_nt(
+            audio.gemm_nt_res_scale(
                 enc,
                 cache.gelu_out.view(),
                 blk.pw2_w.w.view(),
                 blk.pw2_b.w.view(),
-                cache.pw2_out.view(),
-                rows,
-                inter,
-                d,
-                true,
-                1.0,
-                0.0,
-            )?;
-            audio.res_scale_add_fwd(
-                enc,
                 x_in_view,
-                cache.pw2_out.view(),
                 blk.gamma.w.view(),
+                cache.pw2_out.view(),
                 cache.out.view(),
                 rows,
+                inter,
                 d,
             )?;
         }
@@ -666,8 +654,8 @@ impl<B: Backend> VocosMini<B> {
         ws: &mut VocosWorkspace<B>,
     ) -> Result<()> {
         let norm_mel: Vec<f32> = mel_cl.iter().map(|&v| (v + 5.0) * 0.25).collect();
-        ws.x_norm_in = dev.buffer_from_slice(&norm_mel)?;
-        let mut enc = dev.begin_batch()?;
+        dev.write_device_slice(&mut ws.x_norm_in, &norm_mel)?;
+        let mut enc = dev.begin_unretained_batch()?;
         self.encode_forward(&mut enc, audio, ws)?;
         enc.commit_and_wait()?;
         Ok(())

@@ -1459,13 +1459,13 @@ extern "C" __global__ void audio_conv2d_implicit_bwd_dw_splitk_f32(
     const float* dy_nchw, const float* x_nchw, float* partial, ImplicitConv2dParams p
 ) {
     uint hw_out = p.h_out * p.w_out, k_tot = p.batch * hw_out, k_area = p.kh * p.kw, fan_in = p.c_in * k_area;
-    uint row0 = blockIdx.y * 32, col0 = blockIdx.x * 32, s = blockIdx.z;
+    uint row0 = blockIdx.y * 32, col0 = blockIdx.x * 64, s = blockIdx.z;
     if (row0 >= p.c_out || col0 >= fan_in || s >= p.splits) return;
     uint k_per = (k_tot + p.splits - 1) / p.splits, k_start = s * k_per, k_end = min(k_tot, k_start + k_per);
     uint tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
-    __shared__ float sA[32][33], sB[32][33];
-    __shared__ uint s_ci[32], s_ky[32], s_kx[32], s_b[32], s_rem[32], s_oh[32], s_ow[32];
-    if (tid < 32) {
+    __shared__ float sA[32][33], sB[32][65];
+    __shared__ uint s_ci[64], s_ky[64], s_kx[64], s_b[32], s_rem[32], s_oh[32], s_ow[32];
+    if (tid < 64) {
         uint gc = col0 + tid;
         if (gc < fan_in) {
             uint ci = gc / k_area, rk = gc - ci * k_area, ky = rk / p.kw;
@@ -1473,7 +1473,7 @@ extern "C" __global__ void audio_conv2d_implicit_bwd_dw_splitk_f32(
         }
     }
     __syncthreads();
-    float acc[4][2] = {{0.0f}};
+    float acc[4][4] = {{0.0f}};
     for (uint k0 = k_start; k0 < k_end; k0 += 32) {
         if (tid < 32) {
             uint gk = k0 + tid;
@@ -1484,28 +1484,34 @@ extern "C" __global__ void audio_conv2d_implicit_bwd_dw_splitk_f32(
         }
         __syncthreads();
         for (uint idx = tid; idx < 1024; idx += 128) {
-            uint kk = idx / 32, r = idx % 32, gk = k0 + kk;
-            float va = 0.0f, vb = 0.0f;
+            uint r = idx / 32, kk = idx % 32, gk = k0 + kk;
+            float va = 0.0f;
             if (gk < k_end) {
-                uint b = s_b[kk], gr = row0 + r;
-                if (gr < p.c_out) va = dy_nchw[((unsigned long long)b * p.c_out + gr) * hw_out + s_rem[kk]];
-                uint gc = col0 + r;
+                uint gr = row0 + r;
+                if (gr < p.c_out) va = dy_nchw[((unsigned long long)s_b[kk] * p.c_out + gr) * hw_out + s_rem[kk]];
+            }
+            sA[r][kk] = va;
+        }
+        for (uint idx = tid; idx < 2048; idx += 128) {
+            uint c = idx / 32, kk = idx % 32, gk = k0 + kk;
+            float vb = 0.0f;
+            if (gk < k_end) {
+                uint gc = col0 + c;
                 if (gc < fan_in) {
-                    int iy = (int)(s_oh[kk] * p.sh + s_ky[r]) - (int)p.ph;
-                    int ix = (int)(s_ow[kk] * p.sw + s_kx[r]) - (int)p.pw;
+                    int iy = (int)(s_oh[kk] * p.sh + s_ky[c]) - (int)p.ph;
+                    int ix = (int)(s_ow[kk] * p.sw + s_kx[c]) - (int)p.pw;
                     if (iy >= 0 && iy < (int)p.h_in && ix >= 0 && ix < (int)p.w_in)
-                        vb = x_nchw[(((unsigned long long)b * p.c_in + s_ci[r]) * p.h_in + (uint)iy) * p.w_in + (uint)ix];
+                        vb = x_nchw[(((unsigned long long)s_b[kk] * p.c_in + s_ci[c]) * p.h_in + (uint)iy) * p.w_in + (uint)ix];
                 }
             }
-            sA[r][kk] = va; sB[kk][r] = vb;
+            sB[kk][c] = vb;
         }
         __syncthreads();
         for (uint kk = 0; kk < 32; ++kk) {
-            float bv0 = sB[kk][tx * 2], bv1 = sB[kk][tx * 2 + 1];
+            float bv[4] = { sB[kk][tx * 4], sB[kk][tx * 4 + 1], sB[kk][tx * 4 + 2], sB[kk][tx * 4 + 3] };
             for (uint i = 0; i < 4; ++i) {
                 float av = sA[ty * 4 + i][kk];
-                acc[i][0] = fmaf(av, bv0, acc[i][0]);
-                acc[i][1] = fmaf(av, bv1, acc[i][1]);
+                for (uint j = 0; j < 4; ++j) acc[i][j] = fmaf(av, bv[j], acc[i][j]);
             }
         }
         __syncthreads();
@@ -1514,8 +1520,8 @@ extern "C" __global__ void audio_conv2d_implicit_bwd_dw_splitk_f32(
     for (uint i = 0; i < 4; ++i) {
         uint gr = row0 + ty * 4 + i;
         if (gr < p.c_out) {
-            for (uint j = 0; j < 2; ++j) {
-                uint gc = col0 + tx * 2 + j;
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = col0 + tx * 4 + j;
                 if (gc < fan_in) partial[sb + (unsigned long long)gr * fan_in + gc] = acc[i][j];
             }
         }
@@ -1540,4 +1546,610 @@ extern "C" __global__ void audio_bias_bwd_nchw_splitk_f32(
         float t = 0.0f; for (uint i = 0; i < 8; ++i) t += sh[i];
         partial[(unsigned long long)s * p.c_out + c] = t;
     }
+}
+
+// 11. P0/P1/P2 Extreme Hardware Utilization Kernels (1:1 ABI with Metal)
+struct ParamNormParams { uint count, slot, _p0, _p1; };
+struct GradScaleParams { uint num_params; float max_grad_norm; uint _p0, _p1; };
+struct AudioAdamWParams { uint count; float lr, beta1, beta2, eps, weight_decay, bc1, bc2; };
+struct EmbedDomParams { uint batch, seq_len, dim, _p0; };
+
+extern "C" __global__ void audio_param_norm_sq_f32(const float* g, float* out_norms, ParamNormParams p) {
+    uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float sq = 0.0f; for (uint i = tid; i < p.count; i += 256) sq = fmaf(g[i], g[i], sq);
+    sq = audio_warp_sum(sq); __shared__ float sh[8];
+    if (lane == 0) sh[warp] = sq; __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f; for (uint i = 0; i < 8; ++i) tot += sh[i];
+        out_norms[p.slot] = tot;
+    }
+}
+
+extern "C" __global__ void audio_grad_scale_compute_f32(const float* in_norms, float* scale_out, GradScaleParams p) {
+    uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float s = 0.0f; for (uint i = tid; i < p.num_params; i += 256) s += in_norms[i];
+    s = audio_warp_sum(s); __shared__ float sh[8];
+    if (lane == 0) sh[warp] = s; __syncthreads();
+    if (tid == 0) {
+        float tot = 0.0f; for (uint i = 0; i < 8; ++i) tot += sh[i];
+        float norm = sqrtf(tot), scale = 0.0f;
+        if (isfinite(norm)) {
+            scale = (p.max_grad_norm > 0.0f && norm > p.max_grad_norm) ? (p.max_grad_norm / (norm + 1e-6f)) : 1.0f;
+        }
+        scale_out[0] = scale; scale_out[1] = norm;
+    }
+}
+
+extern "C" __global__ void audio_adamw_devscale_f32(
+    float* w, float* g, float* m, float* v, const float* scale_in, AudioAdamWParams p
+) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.count) return;
+    float gs = scale_in[0], grad = g[i]; g[i] = 0.0f;
+    if (gs == 0.0f) return;
+    grad *= gs;
+    float mi = fmaf(p.beta1, m[i], (1.0f - p.beta1) * grad);
+    float vi = fmaf(p.beta2, v[i], (1.0f - p.beta2) * grad * grad);
+    m[i] = mi; v[i] = vi;
+    w[i] = w[i] * (1.0f - p.lr * p.weight_decay) - p.lr * (mi / p.bc1) / (sqrtf(vi / p.bc2) + p.eps);
+}
+
+extern "C" __global__ void audio_conv2d_implicit_bwd_dx_f32(
+    const float* dy_nchw, const float* w, float* dx_nchw, ImplicitConv2dParams p
+) {
+    uint phase = blockIdx.z;
+    if (phase >= p.sh) return;
+    uint first_ih = (phase + p.sh - (p.ph % p.sh)) % p.sh;
+    uint h_phase = (p.h_in > first_ih) ? ((p.h_in - 1 - first_ih) / p.sh + 1) : 0;
+    uint hw_phase = h_phase * p.w_in, m_tot = p.batch * hw_phase;
+    uint row0 = blockIdx.y * 32, col0 = blockIdx.x * 32;
+    if (row0 >= m_tot || col0 >= p.c_in) return;
+    uint k_area = p.kh * p.kw, fan_in = p.c_in * k_area;
+    uint kh_sub = (p.kh > phase) ? ((p.kh - 1 - phase) / p.sh + 1) : 0;
+    uint k_sub_area = kh_sub * p.kw, k_tot = p.c_out * k_sub_area;
+    uint qh_base = (first_ih + p.ph) / p.sh;
+    uint tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
+    __shared__ float sA[32][33], sB[32][33];
+    __shared__ uint s_b[32], s_ih[32], s_qh[32], s_iw[32], s_co[32], s_j[32], s_ky[32], s_kx[32];
+    if (tid < 32) {
+        uint gr = row0 + tid;
+        if (gr < m_tot) {
+            uint b = gr / hw_phase, rem = gr - b * hw_phase, ih_idx = rem / p.w_in;
+            s_b[tid] = b; s_ih[tid] = first_ih + ih_idx * p.sh;
+            s_qh[tid] = qh_base + ih_idx; s_iw[tid] = rem - ih_idx * p.w_in;
+        }
+    }
+    __syncthreads();
+    float acc[4][2] = {{0.0f}};
+    for (uint k0 = 0; k0 < k_tot; k0 += 32) {
+        if (tid < 32) {
+            uint gk = k0 + tid;
+            if (gk < k_tot) {
+                uint co = gk / k_sub_area, rk = gk - co * k_sub_area, j = rk / p.kw;
+                s_co[tid] = co; s_j[tid] = j; s_ky[tid] = phase + j * p.sh; s_kx[tid] = rk - j * p.kw;
+            }
+        }
+        __syncthreads();
+        for (uint idx = tid; idx < 1024; idx += 128) {
+            uint kk = idx / 32, r = idx % 32, gr = row0 + r, gk = k0 + kk;
+            float va = 0.0f;
+            if (gr < m_tot && gk < k_tot) {
+                int oh_i = (int)s_qh[r] - (int)s_j[kk];
+                int nw = (int)(s_iw[r] + p.pw) - (int)s_kx[kk];
+                if (oh_i >= 0 && (uint)oh_i < p.h_out && nw >= 0) {
+                    uint ow = (p.sw == 1) ? (uint)nw : ((uint)nw / p.sw);
+                    if (ow * p.sw == (uint)nw && ow < p.w_out)
+                        va = dy_nchw[(((unsigned long long)s_b[r] * p.c_out + s_co[kk]) * p.h_out + (uint)oh_i) * p.w_out + ow];
+                }
+            }
+            sA[r][kk] = va;
+            uint r_w = idx / 32, kk_w = idx % 32, ci = col0 + r_w, gkw = k0 + kk_w;
+            sB[r_w][kk_w] = (ci < p.c_in && gkw < k_tot)
+                ? w[(unsigned long long)s_co[kk_w] * fan_in + (unsigned long long)ci * k_area + (unsigned long long)s_ky[kk_w] * p.kw + s_kx[kk_w]]
+                : 0.0f;
+        }
+        __syncthreads();
+        for (uint kk = 0; kk < 32; ++kk) {
+            float bv0 = sB[tx * 2][kk], bv1 = sB[tx * 2 + 1][kk];
+            for (uint i = 0; i < 4; ++i) {
+                float av = sA[ty * 4 + i][kk];
+                acc[i][0] = fmaf(av, bv0, acc[i][0]); acc[i][1] = fmaf(av, bv1, acc[i][1]);
+            }
+        }
+        __syncthreads();
+    }
+    for (uint i = 0; i < 4; ++i) {
+        uint gr = row0 + ty * 4 + i;
+        if (gr < m_tot) {
+            uint b = s_b[ty * 4 + i], ih = s_ih[ty * 4 + i], iw = s_iw[ty * 4 + i];
+            for (uint j = 0; j < 2; ++j) {
+                uint ci = col0 + tx * 2 + j;
+                if (ci < p.c_in) dx_nchw[(((unsigned long long)b * p.c_in + ci) * p.h_in + ih) * p.w_in + iw] = acc[i][j];
+            }
+        }
+    }
+}
+
+// CUDA f16acc entrypoints delegating to exact FP32 paths (Tensor Core WMMA path ready for drop-in)
+extern "C" __global__ void audio_conv2d_implicit_fwd_f16acc(
+    const float* x, const float* w, const float* bias, float* y_nchw, float* act_nchw, ImplicitConv2dParams p
+) {
+    uint hw_out = p.h_out * p.w_out, m_tot = p.batch * hw_out, k_area = p.kh * p.kw, k_tot = p.c_in * k_area;
+    uint row0 = blockIdx.y * 32, col0 = blockIdx.x * 32;
+    if (row0 >= m_tot || col0 >= p.c_out) return;
+    uint tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
+    __shared__ float sA[32][33], sB[32][33];
+    __shared__ uint s_b[32], s_oh[32], s_ow[32], s_ci[32], s_ky[32], s_kx[32];
+    if (tid < 32) {
+        uint gr = row0 + tid;
+        if (gr < m_tot) {
+            uint b = gr / hw_out, rem = gr - b * hw_out, oh = rem / p.w_out;
+            s_b[tid] = b; s_oh[tid] = oh; s_ow[tid] = rem - oh * p.w_out;
+        }
+    }
+    __syncthreads();
+    float acc[4][2] = {{0.0f}};
+    for (uint k0 = 0; k0 < k_tot; k0 += 32) {
+        if (tid < 32) {
+            uint gk = k0 + tid;
+            if (gk < k_tot) {
+                uint ci = gk / k_area, rk = gk - ci * k_area, ky = rk / p.kw;
+                s_ci[tid] = ci; s_ky[tid] = ky; s_kx[tid] = rk - ky * p.kw;
+            }
+        }
+        __syncthreads();
+        for (uint idx = tid; idx < 1024; idx += 128) {
+            uint r = idx / 32, kk = idx % 32, gr = row0 + r, gk = k0 + kk;
+            float va = 0.0f;
+            if (gr < m_tot && gk < k_tot) {
+                int iy = (int)(s_oh[r] * p.sh + s_ky[kk]) - (int)p.ph;
+                int ix = (int)(s_ow[r] * p.sw + s_kx[kk]) - (int)p.pw;
+                if (iy >= 0 && iy < (int)p.h_in && ix >= 0 && ix < (int)p.w_in)
+                    va = x[(((unsigned long long)s_b[r] * p.c_in + s_ci[kk]) * p.h_in + (uint)iy) * p.w_in + (uint)ix];
+            }
+            sA[r][kk] = va;
+            uint gc = col0 + r;
+            sB[r][kk] = (gc < p.c_out && gk < k_tot) ? w[(unsigned long long)gc * k_tot + gk] : 0.0f;
+        }
+        __syncthreads();
+        for (uint kk = 0; kk < 32; ++kk) {
+            float bv0 = sB[tx * 2][kk], bv1 = sB[tx * 2 + 1][kk];
+            for (uint i = 0; i < 4; ++i) {
+                float av = sA[ty * 4 + i][kk];
+                acc[i][0] = fmaf(av, bv0, acc[i][0]); acc[i][1] = fmaf(av, bv1, acc[i][1]);
+            }
+        }
+        __syncthreads();
+    }
+    for (uint i = 0; i < 4; ++i) {
+        uint gr = row0 + ty * 4 + i;
+        if (gr < m_tot) {
+            uint b = s_b[ty * 4 + i], rem = gr - b * hw_out;
+            for (uint j = 0; j < 2; ++j) {
+                uint gc = col0 + tx * 2 + j;
+                if (gc < p.c_out) {
+                    float val = acc[i][j] + bias[gc];
+                    unsigned long long dst = ((unsigned long long)b * p.c_out + gc) * hw_out + rem;
+                    y_nchw[dst] = val;
+                    if (p.has_act != 0) act_nchw[dst] = (val >= 0.0f) ? val : (val * p.act_slope);
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void audio_conv2d_implicit_bwd_dw_splitk_f16acc(
+    const float* dy_nchw, const float* x_nchw, float* partial, ImplicitConv2dParams p
+) {
+    uint hw_out = p.h_out * p.w_out, k_tot = p.batch * hw_out, k_area = p.kh * p.kw, fan_in = p.c_in * k_area;
+    uint row0 = blockIdx.y * 64, col0 = blockIdx.x * 64, s = blockIdx.z;
+    if (row0 >= p.c_out || col0 >= fan_in || s >= p.splits) return;
+    uint k_per = (k_tot + p.splits - 1) / p.splits, k_start = s * k_per, k_end = min(k_tot, k_start + k_per);
+    uint tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
+    __shared__ float sA[64][33], sB[32][65];
+    __shared__ uint s_ci[64], s_ky[64], s_kx[64], s_b[32], s_rem[32], s_oh[32], s_ow[32];
+    if (tid < 64) {
+        uint gc = col0 + tid;
+        if (gc < fan_in) {
+            uint ci = gc / k_area, rk = gc - ci * k_area, ky = rk / p.kw;
+            s_ci[tid] = ci; s_ky[tid] = ky; s_kx[tid] = rk - ky * p.kw;
+        }
+    }
+    __syncthreads();
+    float acc[8][4] = {{0.0f}};
+    for (uint k0 = k_start; k0 < k_end; k0 += 32) {
+        if (tid < 32) {
+            uint gk = k0 + tid;
+            if (gk < k_end) {
+                uint b = gk / hw_out, rem = gk - b * hw_out, oh = rem / p.w_out;
+                s_b[tid] = b; s_rem[tid] = rem; s_oh[tid] = oh; s_ow[tid] = rem - oh * p.w_out;
+            }
+        }
+        __syncthreads();
+        for (uint idx = tid; idx < 2048; idx += 128) {
+            uint r = idx / 32, kk = idx % 32, gk = k0 + kk;
+            float va = 0.0f, vb = 0.0f;
+            if (gk < k_end) {
+                uint b = s_b[kk], gr = row0 + r;
+                if (gr < p.c_out) va = dy_nchw[((unsigned long long)b * p.c_out + gr) * hw_out + s_rem[kk]];
+                uint gc = col0 + r;
+                if (gc < fan_in) {
+                    int iy = (int)(s_oh[kk] * p.sh + s_ky[r]) - (int)p.ph;
+                    int ix = (int)(s_ow[kk] * p.sw + s_kx[r]) - (int)p.pw;
+                    if (iy >= 0 && iy < (int)p.h_in && ix >= 0 && ix < (int)p.w_in)
+                        vb = x_nchw[(((unsigned long long)b * p.c_in + s_ci[r]) * p.h_in + (uint)iy) * p.w_in + (uint)ix];
+                }
+            }
+            sA[r][kk] = va; sB[kk][r] = vb;
+        }
+        __syncthreads();
+        for (uint kk = 0; kk < 32; ++kk) {
+            float bv[4] = { sB[kk][tx * 4], sB[kk][tx * 4 + 1], sB[kk][tx * 4 + 2], sB[kk][tx * 4 + 3] };
+            for (uint i = 0; i < 8; ++i) {
+                float av = sA[ty * 8 + i][kk];
+                for (uint j = 0; j < 4; ++j) acc[i][j] = fmaf(av, bv[j], acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+    unsigned long long sb = (unsigned long long)s * p.c_out * fan_in;
+    for (uint i = 0; i < 8; ++i) {
+        uint gr = row0 + ty * 8 + i;
+        if (gr < p.c_out) {
+            for (uint j = 0; j < 4; ++j) {
+                uint gc = col0 + tx * 4 + j;
+                if (gc < fan_in) partial[sb + (unsigned long long)gr * fan_in + gc] = acc[i][j];
+            }
+        }
+    }
+}
+
+extern "C" __global__ void audio_conv2d_implicit_bwd_dx_f16acc(
+    const float* dy_nchw, const float* w, float* dx_nchw, ImplicitConv2dParams p
+) {
+    uint phase = blockIdx.z;
+    if (phase >= p.sh) return;
+    uint first_ih = (phase + p.sh - (p.ph % p.sh)) % p.sh;
+    uint h_phase = (p.h_in > first_ih) ? ((p.h_in - 1 - first_ih) / p.sh + 1) : 0;
+    uint hw_phase = h_phase * p.w_in, m_tot = p.batch * hw_phase;
+    uint row0 = blockIdx.y * 32, col0 = blockIdx.x * 32;
+    if (row0 >= m_tot || col0 >= p.c_in) return;
+    uint k_area = p.kh * p.kw, fan_in = p.c_in * k_area;
+    uint kh_sub = (p.kh > phase) ? ((p.kh - 1 - phase) / p.sh + 1) : 0;
+    uint k_sub_area = kh_sub * p.kw, k_tot = p.c_out * k_sub_area;
+    uint qh_base = (first_ih + p.ph) / p.sh;
+    uint tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
+    __shared__ float sA[32][33], sB[32][33];
+    __shared__ uint s_b[32], s_ih[32], s_qh[32], s_iw[32], s_co[32], s_j[32], s_ky[32], s_kx[32];
+    if (tid < 32) {
+        uint gr = row0 + tid;
+        if (gr < m_tot) {
+            uint b = gr / hw_phase, rem = gr - b * hw_phase, ih_idx = rem / p.w_in;
+            s_b[tid] = b; s_ih[tid] = first_ih + ih_idx * p.sh;
+            s_qh[tid] = qh_base + ih_idx; s_iw[tid] = rem - ih_idx * p.w_in;
+        }
+    }
+    __syncthreads();
+    float acc[4][2] = {{0.0f}};
+    for (uint k0 = 0; k0 < k_tot; k0 += 32) {
+        if (tid < 32) {
+            uint gk = k0 + tid;
+            if (gk < k_tot) {
+                uint co = gk / k_sub_area, rk = gk - co * k_sub_area, j = rk / p.kw;
+                s_co[tid] = co; s_j[tid] = j; s_ky[tid] = phase + j * p.sh; s_kx[tid] = rk - j * p.kw;
+            }
+        }
+        __syncthreads();
+        for (uint idx = tid; idx < 1024; idx += 128) {
+            uint kk = idx / 32, r = idx % 32, gr = row0 + r, gk = k0 + kk;
+            float va = 0.0f;
+            if (gr < m_tot && gk < k_tot) {
+                int oh_i = (int)s_qh[r] - (int)s_j[kk];
+                int nw = (int)(s_iw[r] + p.pw) - (int)s_kx[kk];
+                if (oh_i >= 0 && (uint)oh_i < p.h_out && nw >= 0) {
+                    uint ow = (p.sw == 1) ? (uint)nw : ((uint)nw / p.sw);
+                    if (ow * p.sw == (uint)nw && ow < p.w_out)
+                        va = dy_nchw[(((unsigned long long)s_b[r] * p.c_out + s_co[kk]) * p.h_out + (uint)oh_i) * p.w_out + ow];
+                }
+            }
+            sA[r][kk] = va;
+            uint r_w = idx / 32, kk_w = idx % 32, ci = col0 + r_w, gkw = k0 + kk_w;
+            sB[r_w][kk_w] = (ci < p.c_in && gkw < k_tot)
+                ? w[(unsigned long long)s_co[kk_w] * fan_in + (unsigned long long)ci * k_area + (unsigned long long)s_ky[kk_w] * p.kw + s_kx[kk_w]]
+                : 0.0f;
+        }
+        __syncthreads();
+        for (uint kk = 0; kk < 32; ++kk) {
+            float bv0 = sB[tx * 2][kk], bv1 = sB[tx * 2 + 1][kk];
+            for (uint i = 0; i < 4; ++i) {
+                float av = sA[ty * 4 + i][kk];
+                acc[i][0] = fmaf(av, bv0, acc[i][0]); acc[i][1] = fmaf(av, bv1, acc[i][1]);
+            }
+        }
+        __syncthreads();
+    }
+    for (uint i = 0; i < 4; ++i) {
+        uint gr = row0 + ty * 4 + i;
+        if (gr < m_tot) {
+            uint b = s_b[ty * 4 + i], ih = s_ih[ty * 4 + i], iw = s_iw[ty * 4 + i];
+            for (uint j = 0; j < 2; ++j) {
+                uint ci = col0 + tx * 2 + j;
+                if (ci < p.c_in) dx_nchw[(((unsigned long long)b * p.c_in + ci) * p.h_in + ih) * p.w_in + iw] = acc[i][j];
+            }
+        }
+    }
+}
+
+// CUDA Flash SDPA entrypoints (shared-memory 16x32 tiled K/V/Q, TG = 64 = 2 warps)
+extern "C" __global__ void audio_sdpa_flash_fwd_f32(
+    const float* q, const float* k, const float* v, const float* mask, float* out, float* lse, AudioSdpaParams p
+) {
+    uint q0 = blockIdx.x * 16, h = blockIdx.y, b = blockIdx.z;
+    if (q0 >= p.t_len || h >= p.heads || b >= p.batch) return;
+    uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    unsigned long long st = (unsigned long long)p.heads * p.head_dim;
+    unsigned long long hb = ((unsigned long long)b * p.t_len * p.heads + h) * p.head_dim;
+    const float* mb = mask + (unsigned long long)b * p.t_len;
+    __shared__ float sK[32][65], sV[32][65], sM[32];
+    for (uint rr = warp; rr < 16; rr += 2) {
+        uint qi = q0 + rr;
+        uint d0 = lane, d1 = lane + 32; bool v0 = d0 < p.head_dim, v1 = d1 < p.head_dim;
+        float q0v = (qi < p.t_len && v0) ? q[hb + (unsigned long long)qi * st + d0] : 0.0f;
+        float q1v = (qi < p.t_len && v1) ? q[hb + (unsigned long long)qi * st + d1] : 0.0f;
+        float o0 = 0.0f, o1 = 0.0f, mm = -1e30f, ls = 0.0f;
+        for (uint k0 = 0; k0 < p.t_len; k0 += 32) {
+            __syncthreads();
+            if (tid < 32) sM[tid] = (k0 + tid < p.t_len && mb[k0 + tid] > 0.5f) ? 1.0f : 0.0f;
+            for (uint idx = tid; idx < 2048; idx += 64) {
+                uint r = idx >> 6, d = idx & 63, ki = k0 + r;
+                bool ok = (ki < p.t_len && d < p.head_dim);
+                sK[r][d] = ok ? k[hb + (unsigned long long)ki * st + d] : 0.0f;
+                sV[r][d] = ok ? v[hb + (unsigned long long)ki * st + d] : 0.0f;
+            }
+            __syncthreads();
+            if (qi < p.t_len) {
+                for (uint j = 0; j < 32 && k0 + j < p.t_len; ++j) {
+                    if (sM[j] <= 0.5f) continue;
+                    float dot = audio_warp_sum(fmaf(q0v, sK[j][d0], q1v * sK[j][d1])) * p.scale;
+                    float nm = fmaxf(mm, dot), eo = expf(mm - nm), ec = expf(dot - nm);
+                    ls = fmaf(ls, eo, ec);
+                    if (v0) o0 = fmaf(o0, eo, ec * sV[j][d0]);
+                    if (v1) o1 = fmaf(o1, eo, ec * sV[j][d1]);
+                    mm = nm;
+                }
+            }
+        }
+        if (qi < p.t_len) {
+            float inv = (ls > 0.0f) ? (1.0f / ls) : 0.0f;
+            if (v0) out[hb + (unsigned long long)qi * st + d0] = o0 * inv;
+            if (v1) out[hb + (unsigned long long)qi * st + d1] = o1 * inv;
+            if (lane == 0) lse[((unsigned long long)b * p.heads + h) * p.t_len + qi] = (ls > 0.0f) ? (mm + logf(ls)) : 0.0f;
+        }
+    }
+}
+
+extern "C" __global__ void audio_sdpa_flash_bwd_dq_f32(
+    const float* q, const float* k, const float* v, const float* mask, const float* out,
+    const float* dout, const float* lse, float* dq, float* d_buf, AudioSdpaParams p
+) {
+    uint q0 = blockIdx.x * 16, h = blockIdx.y, b = blockIdx.z;
+    if (q0 >= p.t_len || h >= p.heads || b >= p.batch) return;
+    uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    unsigned long long st = (unsigned long long)p.heads * p.head_dim;
+    unsigned long long hb = ((unsigned long long)b * p.t_len * p.heads + h) * p.head_dim;
+    unsigned long long lb = ((unsigned long long)b * p.heads + h) * p.t_len;
+    const float* mb = mask + (unsigned long long)b * p.t_len;
+    __shared__ float sK[32][65], sV[32][65], sM[32];
+    for (uint rr = warp; rr < 16; rr += 2) {
+        uint qi = q0 + rr;
+        uint d0 = lane, d1 = lane + 32; bool v0 = d0 < p.head_dim, v1 = d1 < p.head_dim;
+        float q0v = (qi < p.t_len && v0) ? q[hb + (unsigned long long)qi * st + d0] : 0.0f;
+        float q1v = (qi < p.t_len && v1) ? q[hb + (unsigned long long)qi * st + d1] : 0.0f;
+        float do0 = (qi < p.t_len && v0) ? dout[hb + (unsigned long long)qi * st + d0] : 0.0f;
+        float do1 = (qi < p.t_len && v1) ? dout[hb + (unsigned long long)qi * st + d1] : 0.0f;
+        float o0 = (qi < p.t_len && v0) ? out[hb + (unsigned long long)qi * st + d0] : 0.0f;
+        float o1 = (qi < p.t_len && v1) ? out[hb + (unsigned long long)qi * st + d1] : 0.0f;
+        float di = audio_warp_sum(fmaf(do0, o0, do1 * o1));
+        if (qi < p.t_len && lane == 0) d_buf[lb + qi] = di;
+        float li = (qi < p.t_len) ? lse[lb + qi] : 0.0f;
+        float dq0 = 0.0f, dq1 = 0.0f;
+        for (uint k0 = 0; k0 < p.t_len; k0 += 32) {
+            __syncthreads();
+            if (tid < 32) sM[tid] = (k0 + tid < p.t_len && mb[k0 + tid] > 0.5f) ? 1.0f : 0.0f;
+            for (uint idx = tid; idx < 2048; idx += 64) {
+                uint r = idx >> 6, d = idx & 63, ki = k0 + r;
+                bool ok = (ki < p.t_len && d < p.head_dim);
+                sK[r][d] = ok ? k[hb + (unsigned long long)ki * st + d] : 0.0f;
+                sV[r][d] = ok ? v[hb + (unsigned long long)ki * st + d] : 0.0f;
+            }
+            __syncthreads();
+            if (qi < p.t_len) {
+                for (uint j = 0; j < 32 && k0 + j < p.t_len; ++j) {
+                    if (sM[j] <= 0.5f) continue;
+                    float sc = audio_warp_sum(fmaf(q0v, sK[j][d0], q1v * sK[j][d1])) * p.scale;
+                    float dp = audio_warp_sum(fmaf(do0, sV[j][d0], do1 * sV[j][d1]));
+                    float ds = expf(sc - li) * (dp - di) * p.scale;
+                    dq0 = fmaf(ds, sK[j][d0], dq0); dq1 = fmaf(ds, sK[j][d1], dq1);
+                }
+            }
+        }
+        if (qi < p.t_len) {
+            if (v0) dq[hb + (unsigned long long)qi * st + d0] = dq0;
+            if (v1) dq[hb + (unsigned long long)qi * st + d1] = dq1;
+        }
+    }
+}
+
+extern "C" __global__ void audio_sdpa_flash_bwd_dkv_f32(
+    const float* q, const float* k, const float* v, const float* mask, const float* dout,
+    const float* lse, const float* d_buf, float* dk, float* dv, AudioSdpaParams p
+) {
+    uint k0 = blockIdx.x * 16, h = blockIdx.y, b = blockIdx.z;
+    if (k0 >= p.t_len || h >= p.heads || b >= p.batch) return;
+    uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    unsigned long long st = (unsigned long long)p.heads * p.head_dim;
+    unsigned long long hb = ((unsigned long long)b * p.t_len * p.heads + h) * p.head_dim;
+    unsigned long long lb = ((unsigned long long)b * p.heads + h) * p.t_len;
+    const float* mb = mask + (unsigned long long)b * p.t_len;
+    __shared__ float sQ[32][65], sdO[32][65], sL[32], sD[32];
+    for (uint rr = warp; rr < 16; rr += 2) {
+        uint ki = k0 + rr;
+        uint d0 = lane, d1 = lane + 32; bool v0 = d0 < p.head_dim, v1 = d1 < p.head_dim;
+        bool valid_k = (ki < p.t_len && mb[ki] > 0.5f);
+        float k0v = (valid_k && v0) ? k[hb + (unsigned long long)ki * st + d0] : 0.0f;
+        float k1v = (valid_k && v1) ? k[hb + (unsigned long long)ki * st + d1] : 0.0f;
+        float vv0 = (valid_k && v0) ? v[hb + (unsigned long long)ki * st + d0] : 0.0f;
+        float vv1 = (valid_k && v1) ? v[hb + (unsigned long long)ki * st + d1] : 0.0f;
+        float dk0 = 0.0f, dk1 = 0.0f, dv0 = 0.0f, dv1 = 0.0f;
+        for (uint q0 = 0; q0 < p.t_len; q0 += 32) {
+            __syncthreads();
+            if (tid < 32) {
+                uint qi = q0 + tid;
+                sL[tid] = (qi < p.t_len) ? lse[lb + qi] : 0.0f;
+                sD[tid] = (qi < p.t_len) ? d_buf[lb + qi] : 0.0f;
+            }
+            for (uint idx = tid; idx < 2048; idx += 64) {
+                uint r = idx >> 6, d = idx & 63, qi = q0 + r;
+                bool ok = (qi < p.t_len && d < p.head_dim);
+                sQ[r][d] = ok ? q[hb + (unsigned long long)qi * st + d] : 0.0f;
+                sdO[r][d] = ok ? dout[hb + (unsigned long long)qi * st + d] : 0.0f;
+            }
+            __syncthreads();
+            if (valid_k) {
+                for (uint j = 0; j < 32 && q0 + j < p.t_len; ++j) {
+                    float sc = audio_warp_sum(fmaf(sQ[j][d0], k0v, sQ[j][d1] * k1v)) * p.scale;
+                    float dp = audio_warp_sum(fmaf(sdO[j][d0], vv0, sdO[j][d1] * vv1));
+                    float prob = expf(sc - sL[j]), ds = prob * (dp - sD[j]) * p.scale;
+                    dv0 = fmaf(prob, sdO[j][d0], dv0); dv1 = fmaf(prob, sdO[j][d1], dv1);
+                    dk0 = fmaf(ds, sQ[j][d0], dk0); dk1 = fmaf(ds, sQ[j][d1], dk1);
+                }
+            }
+        }
+        if (ki < p.t_len) {
+            if (v0) { dk[hb + (unsigned long long)ki * st + d0] = valid_k ? dk0 : 0.0f; dv[hb + (unsigned long long)ki * st + d0] = valid_k ? dv0 : 0.0f; }
+            if (v1) { dk[hb + (unsigned long long)ki * st + d1] = valid_k ? dk1 : 0.0f; dv[hb + (unsigned long long)ki * st + d1] = valid_k ? dv1 : 0.0f; }
+        }
+    }
+}
+
+// 11.5 Epilogue-Fused GEMM+GELU, GEMM+ResScaleAdd, STFT+Mag, Embed+Domain
+extern "C" __global__ void audio_f32_gemm_nt_gelu(
+    const float* a, const float* b, const float* bias, float* pre_out, float* gelu_out, AudioGemmParams p
+) {
+    uint row0 = blockIdx.y * 32, col0 = blockIdx.x * 32;
+    if (row0 >= p.m || col0 >= p.n) return;
+    uint tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
+    __shared__ float sA[32][33], sB[32][33];
+    float acc[4][2] = {{0.0f}};
+    for (uint k0 = 0; k0 < p.k; k0 += 32) {
+        for (uint idx = tid; idx < 1024; idx += 128) {
+            uint r = idx / 32, kk = idx % 32, gr = row0 + r, gk = k0 + kk, gc = col0 + r;
+            sA[r][kk] = (gr < p.m && gk < p.k) ? a[(unsigned long long)gr * p.k + gk] : 0.0f;
+            sB[r][kk] = (gc < p.n && gk < p.k) ? b[(unsigned long long)gc * p.k + gk] : 0.0f;
+        }
+        __syncthreads();
+        for (uint kk = 0; kk < 32; ++kk) {
+            float bv0 = sB[tx * 2][kk], bv1 = sB[tx * 2 + 1][kk];
+            for (uint i = 0; i < 4; ++i) {
+                float av = sA[ty * 4 + i][kk];
+                acc[i][0] = fmaf(av, bv0, acc[i][0]); acc[i][1] = fmaf(av, bv1, acc[i][1]);
+            }
+        }
+        __syncthreads();
+    }
+    for (uint i = 0; i < 4; ++i) {
+        uint gr = row0 + ty * 4 + i;
+        if (gr < p.m) {
+            for (uint j = 0; j < 2; ++j) {
+                uint gc = col0 + tx * 2 + j;
+                if (gc < p.n) {
+                    float v = p.alpha * acc[i][j] + bias[gc];
+                    unsigned long long dst = (unsigned long long)gr * p.n + gc;
+                    pre_out[dst] = v;
+                    gelu_out[dst] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void audio_f32_gemm_nt_res_scale(
+    const float* a, const float* b, const float* bias, const float* res, const float* gamma,
+    float* raw_out, float* fused_out, AudioGemmParams p
+) {
+    uint row0 = blockIdx.y * 32, col0 = blockIdx.x * 32;
+    if (row0 >= p.m || col0 >= p.n) return;
+    uint tid = threadIdx.x, ty = tid / 16, tx = tid % 16;
+    __shared__ float sA[32][33], sB[32][33];
+    float acc[4][2] = {{0.0f}};
+    for (uint k0 = 0; k0 < p.k; k0 += 32) {
+        for (uint idx = tid; idx < 1024; idx += 128) {
+            uint r = idx / 32, kk = idx % 32, gr = row0 + r, gk = k0 + kk, gc = col0 + r;
+            sA[r][kk] = (gr < p.m && gk < p.k) ? a[(unsigned long long)gr * p.k + gk] : 0.0f;
+            sB[r][kk] = (gc < p.n && gk < p.k) ? b[(unsigned long long)gc * p.k + gk] : 0.0f;
+        }
+        __syncthreads();
+        for (uint kk = 0; kk < 32; ++kk) {
+            float bv0 = sB[tx * 2][kk], bv1 = sB[tx * 2 + 1][kk];
+            for (uint i = 0; i < 4; ++i) {
+                float av = sA[ty * 4 + i][kk];
+                acc[i][0] = fmaf(av, bv0, acc[i][0]); acc[i][1] = fmaf(av, bv1, acc[i][1]);
+            }
+        }
+        __syncthreads();
+    }
+    for (uint i = 0; i < 4; ++i) {
+        uint gr = row0 + ty * 4 + i;
+        if (gr < p.m) {
+            for (uint j = 0; j < 2; ++j) {
+                uint gc = col0 + tx * 2 + j;
+                if (gc < p.n) {
+                    float v = p.alpha * acc[i][j] + bias[gc];
+                    unsigned long long dst = (unsigned long long)gr * p.n + gc;
+                    raw_out[dst] = v;
+                    fused_out[dst] = fmaf(v, gamma[gc], res[dst]);
+                }
+            }
+        }
+    }
+}
+
+extern "C" __global__ void audio_stft_fwd_mag_f32(
+    const float* wav, const float* win, float* spec, float* mag, StftParams p
+) {
+    uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    if (f >= p.n_frames || b >= p.batch) return;
+    __shared__ float re[2048], im[2048];
+    int start = (int)(f * p.hop) - (p.center != 0 ? (int)(p.n_fft / 2) : 0);
+    unsigned long long wb = (unsigned long long)b * p.wav_len;
+    for (uint i = tid; i < p.n_fft; i += 256) {
+        int pos = start + (int)i;
+        float sample = (p.center != 0) ? wav[wb + (uint)audio_reflect_index(pos, (int)p.wav_len)]
+            : ((pos >= 0 && pos < (int)p.wav_len) ? wav[wb + (uint)pos] : 0.0f);
+        re[i] = sample * win[i]; im[i] = 0.0f;
+    }
+    __syncthreads();
+    audio_tg_fft_inplace(re, im, p.n_fft, p.log2_n, tid, 256, -1.0f);
+    unsigned long long mb = ((unsigned long long)b * p.n_frames + f) * p.n_freq, sb = mb * 2;
+    for (uint k = tid; k < p.n_freq; k += 256) {
+        float r = re[k], ii = im[k];
+        spec[sb + k * 2] = r; spec[sb + k * 2 + 1] = ii;
+        mag[mb + k] = sqrtf(fmaf(r, r, ii * ii) + 1e-7f);
+    }
+}
+
+extern "C" __global__ void audio_embed_dom_fwd_f32(
+    const float* emb, const float* dom_emb, const uint* ids, const uint* domains, float* out, EmbedDomParams p
+) {
+    uint d = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
+    if (d >= p.dim || s >= p.seq_len || b >= p.batch) return;
+    uint tok = ids[(unsigned long long)b * p.seq_len + s], dm = domains[b];
+    out[((unsigned long long)b * p.seq_len + s) * p.dim + d] = emb[(unsigned long long)tok * p.dim + d] + dom_emb[(unsigned long long)dm * p.dim + d];
+}
+
+extern "C" __global__ void audio_add_dom_f32(
+    const float* dom_emb, const uint* domains, float* x, EmbedDomParams p
+) {
+    uint d = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
+    if (d >= p.dim || s >= p.seq_len || b >= p.batch) return;
+    x[((unsigned long long)b * p.seq_len + s) * p.dim + d] += dom_emb[(unsigned long long)domains[b] * p.dim + d];
 }

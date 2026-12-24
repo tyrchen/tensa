@@ -5,8 +5,8 @@
 use std::{collections::BTreeMap, path::Path};
 
 use safetensors::{Dtype, SafeTensors, tensor::TensorView};
-use tensa_core::{Backend, CommandList, DeviceBuffer};
-use tensa_ops::{AdamWStepParams, SharedTrainOps};
+use tensa_core::{Backend, CommandList, DeviceBuffer, KernelEncoder, Placement};
+use tensa_ops::{AdamWStepParams, AudioAdamWParams, SharedAudioOps, SharedTrainOps};
 
 use crate::error::{AudioTrainError, Result};
 
@@ -61,14 +61,15 @@ impl<B: Backend> GpuParam<B> {
             )));
         }
         let zeros = vec![0.0f32; len.max(1)];
+        let bytes = len.max(1) * std::mem::size_of::<f32>();
         Ok(Self {
             name: name.into(),
             shape,
             len,
             w: dev.buffer_from_slice(init)?,
             g: dev.buffer_from_slice(&zeros)?,
-            m: dev.buffer_from_slice(&zeros)?,
-            v: dev.buffer_from_slice(&zeros)?,
+            m: dev.alloc_zeroed_buffer(bytes, Placement::Device)?,
+            v: dev.alloc_zeroed_buffer(bytes, Placement::Device)?,
             weight_decay,
         })
     }
@@ -227,6 +228,115 @@ impl<B: Backend> AdamWWorkspace<B> {
             enc.commit_and_wait()?;
         }
         Ok(grad_norm)
+    }
+}
+
+/// Device-side zero-sync AdamW + global grad-norm clip workspace (`clade:DES-481`).
+///
+/// Executes per-parameter norm reduction, global clip scale computation, and fused AdamW +
+/// `zero_grad` inside the caller's existing command buffer with **zero host readbacks and zero
+/// mid-step synchronization stalls**.
+pub struct DeviceAdamWWorkspace<B: Backend> {
+    param_norms: B::Buffer,
+    scale_buf: B::Buffer,
+    num_params: usize,
+}
+
+impl<B: Backend> std::fmt::Debug for DeviceAdamWWorkspace<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeviceAdamWWorkspace")
+            .field("num_params", &self.num_params)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Backend> DeviceAdamWWorkspace<B> {
+    /// Pre-allocates tiny device-side norm & scale buffers for `num_params` parameters.
+    ///
+    /// # Errors
+    /// Propagates GPU buffer allocation errors.
+    pub fn new(dev: &B, num_params: usize) -> Result<Self> {
+        let param_norms = dev.alloc_buffer(
+            num_params.max(1) * std::mem::size_of::<f32>(),
+            Placement::Device,
+        )?;
+        let scale_buf = dev.buffer_from_slice(&[1.0f32, 0.0f32])?;
+        Ok(Self {
+            param_norms,
+            scale_buf,
+            num_params,
+        })
+    }
+
+    /// Encodes global grad-norm clipping + AdamW update + `zero_grad = 1` directly into `enc`
+    /// without any CPU synchronization.
+    ///
+    /// # Errors
+    /// Propagates GPU dispatch errors or parameter count mismatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_step<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        audio: &SharedAudioOps<B>,
+        params: &[&GpuParam<B>],
+        step: u64,
+        lr: f32,
+        beta1: f32,
+        beta2: f32,
+        eps: f32,
+        wd: f32,
+        max_grad_norm: f32,
+    ) -> Result<()> {
+        if params.len() > self.num_params {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "DeviceAdamWWorkspace capacity {} < {} params",
+                self.num_params,
+                params.len()
+            )));
+        }
+        for (slot, p) in params.iter().enumerate() {
+            audio.param_norm_sq(enc, p.g.view(), self.param_norms.view(), p.len, slot)?;
+        }
+        audio.grad_scale_compute(
+            enc,
+            self.param_norms.view(),
+            self.scale_buf.view(),
+            params.len(),
+            max_grad_norm,
+        )?;
+        let t = step.max(1) as f32;
+        let bc1 = 1.0 - beta1.powf(t);
+        let bc2 = 1.0 - beta2.powf(t);
+        for p in params {
+            let ap = AudioAdamWParams {
+                count: p.len as u32,
+                lr,
+                beta1,
+                beta2,
+                eps,
+                weight_decay: if p.weight_decay { wd } else { 0.0 },
+                bc1,
+                bc2,
+            };
+            audio.adamw_devscale(
+                enc,
+                p.w.view(),
+                p.g.view(),
+                p.m.view(),
+                p.v.view(),
+                self.scale_buf.view(),
+                ap,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Reads the last computed global gradient L2 norm after the command buffer completes.
+    ///
+    /// # Errors
+    /// Propagates GPU readback errors.
+    pub fn read_last_grad_norm(&self) -> Result<f32> {
+        Ok(self.scale_buf.to_vec::<f32>()?[1])
     }
 }
 

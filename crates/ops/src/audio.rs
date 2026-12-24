@@ -410,6 +410,70 @@ pub struct ImplicitConv2dParams {
     pub act_slope: f32,
 }
 
+/// `#[repr(C)]` parameters for per-parameter GPU L2 norm squared reduction.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ParamNormParams {
+    /// Number of FP32 elements in parameter gradient.
+    pub count: u32,
+    /// Output slot index in `out_norms`.
+    pub slot: u32,
+    /// Alignment padding.
+    pub _pad0: u32,
+    /// Alignment padding.
+    pub _pad1: u32,
+}
+
+/// `#[repr(C)]` parameters for device-side global grad-norm clip scale computation.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct GradScaleParams {
+    /// Number of parameters reduced in `in_norms`.
+    pub num_params: u32,
+    /// Maximum L2 norm (`<= 0.0` disables clipping).
+    pub max_grad_norm: f32,
+    /// Alignment padding.
+    pub _pad0: u32,
+    /// Alignment padding.
+    pub _pad1: u32,
+}
+
+/// `#[repr(C)]` parameters for device-scaled zero-sync FP32 AdamW.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AudioAdamWParams {
+    /// Number of FP32 elements.
+    pub count: u32,
+    /// Learning rate.
+    pub lr: f32,
+    /// AdamW beta1.
+    pub beta1: f32,
+    /// AdamW beta2.
+    pub beta2: f32,
+    /// AdamW epsilon.
+    pub eps: f32,
+    /// Decoupled weight decay.
+    pub weight_decay: f32,
+    /// Bias correction `1 - beta1^t`.
+    pub bc1: f32,
+    /// Bias correction `1 - beta2^t`.
+    pub bc2: f32,
+}
+
+/// `#[repr(C)]` parameters for GPU embedding + domain broadcast kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EmbedDomParams {
+    /// Batch size `B`.
+    pub batch: u32,
+    /// Sequence length `S`.
+    pub seq_len: u32,
+    /// Feature width `D`.
+    pub dim: u32,
+    /// Alignment padding.
+    pub _pad0: u32,
+}
+
 /// Pre-compiled Stage-D multimodal & audio training kernels bound to a [`Backend`].
 pub struct SharedAudioOps<B: Backend> {
     gemm_nt: B::Kernel,
@@ -486,7 +550,22 @@ pub struct SharedAudioOps<B: Backend> {
     spec_stats_p2: B::Kernel,
     conv2d_implicit_fwd: B::Kernel,
     conv2d_implicit_bwd_dw_splitk: B::Kernel,
+    conv2d_implicit_bwd_dx: B::Kernel,
+    conv2d_implicit_fwd_f16acc: B::Kernel,
+    conv2d_implicit_bwd_dw_splitk_f16acc: B::Kernel,
+    conv2d_implicit_bwd_dx_f16acc: B::Kernel,
     bias_bwd_nchw_splitk: B::Kernel,
+    param_norm_sq: B::Kernel,
+    grad_scale_compute: B::Kernel,
+    adamw_devscale: B::Kernel,
+    sdpa_flash_fwd: B::Kernel,
+    sdpa_flash_bwd_dq: B::Kernel,
+    sdpa_flash_bwd_dkv: B::Kernel,
+    gemm_nt_gelu: B::Kernel,
+    gemm_nt_res_scale: B::Kernel,
+    stft_fwd_mag: B::Kernel,
+    embed_dom_fwd: B::Kernel,
+    add_dom: B::Kernel,
 }
 
 impl<B: Backend> fmt::Debug for SharedAudioOps<B> {
@@ -577,7 +656,23 @@ impl<B: Backend> SharedAudioOps<B> {
             spec_stats_p2: lib.kernel("audio_spec_stats_p2_f32")?,
             conv2d_implicit_fwd: lib.kernel("audio_conv2d_implicit_fwd_f32")?,
             conv2d_implicit_bwd_dw_splitk: lib.kernel("audio_conv2d_implicit_bwd_dw_splitk_f32")?,
+            conv2d_implicit_bwd_dx: lib.kernel("audio_conv2d_implicit_bwd_dx_f32")?,
+            conv2d_implicit_fwd_f16acc: lib.kernel("audio_conv2d_implicit_fwd_f16acc")?,
+            conv2d_implicit_bwd_dw_splitk_f16acc: lib
+                .kernel("audio_conv2d_implicit_bwd_dw_splitk_f16acc")?,
+            conv2d_implicit_bwd_dx_f16acc: lib.kernel("audio_conv2d_implicit_bwd_dx_f16acc")?,
             bias_bwd_nchw_splitk: lib.kernel("audio_bias_bwd_nchw_splitk_f32")?,
+            param_norm_sq: lib.kernel("audio_param_norm_sq_f32")?,
+            grad_scale_compute: lib.kernel("audio_grad_scale_compute_f32")?,
+            adamw_devscale: lib.kernel("audio_adamw_devscale_f32")?,
+            sdpa_flash_fwd: lib.kernel("audio_sdpa_flash_fwd_f32")?,
+            sdpa_flash_bwd_dq: lib.kernel("audio_sdpa_flash_bwd_dq_f32")?,
+            sdpa_flash_bwd_dkv: lib.kernel("audio_sdpa_flash_bwd_dkv_f32")?,
+            gemm_nt_gelu: lib.kernel("audio_f32_gemm_nt_gelu")?,
+            gemm_nt_res_scale: lib.kernel("audio_f32_gemm_nt_res_scale")?,
+            stft_fwd_mag: lib.kernel("audio_stft_fwd_mag_f32")?,
+            embed_dom_fwd: lib.kernel("audio_embed_dom_fwd_f32")?,
+            add_dom: lib.kernel("audio_add_dom_f32")?,
         })
     }
 
@@ -2624,7 +2719,7 @@ impl<B: Backend> SharedAudioOps<B> {
         enc.set_buffer(2, partial)?;
         enc.set_bytes(3, &params)?;
         enc.dispatch_threadgroups(
-            (fan_in.div_ceil(32), c_out.div_ceil(32), splits),
+            (fan_in.div_ceil(64), c_out.div_ceil(32), splits),
             (128, 1, 1),
         )?;
 
@@ -2683,5 +2778,483 @@ impl<B: Backend> SharedAudioOps<B> {
         enc.set_buffer(1, db)?;
         enc.set_bytes(2, &rp)?;
         enc.dispatch_threads((c_out, 1, 1), (c_out.min(256), 1, 1))
+    }
+
+    /// Encodes zero-materialization Implicit-GEMM Conv2d backward `dx` directly into NCHW
+    /// `dx_nchw[B, C_in, H_in, W_in]` (eliminates the `d_col` buffer completely!).
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    pub fn conv2d_implicit_bwd_dx<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dy_nchw: B::View<'_>,
+        w: B::View<'_>,
+        dx_nchw: B::View<'_>,
+        params: ImplicitConv2dParams,
+        f16_acc: bool,
+    ) -> Result<()> {
+        let sh = params.sh.max(1) as usize;
+        let max_h_phase = (params.h_in as usize).div_ceil(sh);
+        let m_phase_max = (params.batch as usize) * max_h_phase * (params.w_in as usize);
+        let c_in = params.c_in as usize;
+        enc.set_kernel(if f16_acc {
+            &self.conv2d_implicit_bwd_dx_f16acc
+        } else {
+            &self.conv2d_implicit_bwd_dx
+        })?;
+        enc.set_buffer(0, dy_nchw)?;
+        enc.set_buffer(1, w)?;
+        enc.set_buffer(2, dx_nchw)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threadgroups(
+            (c_in.div_ceil(32), m_phase_max.div_ceil(32), sh),
+            (128, 1, 1),
+        )
+    }
+
+    /// Encodes mixed-precision FP16-input/FP32-acc Implicit-GEMM Conv2d forward (`f16_acc = true`)
+    /// or exact FP32 (`f16_acc = false`).
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_implicit_fwd_prec<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x_nchw: B::View<'_>,
+        w: B::View<'_>,
+        bias: B::View<'_>,
+        y_nchw: B::View<'_>,
+        act_nchw: B::View<'_>,
+        params: ImplicitConv2dParams,
+        f16_acc: bool,
+    ) -> Result<()> {
+        let m_tot = (params.batch * params.h_out * params.w_out) as usize;
+        let c_out = params.c_out as usize;
+        enc.set_kernel(if f16_acc {
+            &self.conv2d_implicit_fwd_f16acc
+        } else {
+            &self.conv2d_implicit_fwd
+        })?;
+        enc.set_buffer(0, x_nchw)?;
+        enc.set_buffer(1, w)?;
+        enc.set_buffer(2, bias)?;
+        enc.set_buffer(3, y_nchw)?;
+        enc.set_buffer(4, act_nchw)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups((c_out.div_ceil(32), m_tot.div_ceil(32), 1), (128, 1, 1))
+    }
+
+    /// Encodes mixed-precision FP16-input/FP32-acc Implicit-GEMM Conv2d backward `dw`
+    /// (`f16_acc = true`) or exact FP32 (`f16_acc = false`).
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn conv2d_implicit_bwd_dw_prec<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dy_nchw: B::View<'_>,
+        x_nchw: B::View<'_>,
+        partial: B::View<'_>,
+        dw: B::View<'_>,
+        params: ImplicitConv2dParams,
+        beta: f32,
+        f16_acc: bool,
+    ) -> Result<()> {
+        let c_out = params.c_out as usize;
+        let fan_in = (params.c_in * params.kh * params.kw) as usize;
+        let splits = params.splits.max(1) as usize;
+        enc.set_kernel(if f16_acc {
+            &self.conv2d_implicit_bwd_dw_splitk_f16acc
+        } else {
+            &self.conv2d_implicit_bwd_dw_splitk
+        })?;
+        enc.set_buffer(0, dy_nchw)?;
+        enc.set_buffer(1, x_nchw)?;
+        enc.set_buffer(2, partial)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threadgroups(
+            (
+                fan_in.div_ceil(64),
+                c_out.div_ceil(if f16_acc { 64 } else { 32 }),
+                splits,
+            ),
+            (128, 1, 1),
+        )?;
+
+        let rp = SplitKGemmParams {
+            m: c_out as u32,
+            k: params.batch * params.h_out * params.w_out,
+            n: fan_in as u32,
+            splits: splits as u32,
+            alpha: 1.0,
+            beta,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let mn = c_out * fan_in;
+        enc.set_kernel(&self.splitk_reduce)?;
+        enc.set_buffer(0, partial)?;
+        enc.set_buffer(1, dw)?;
+        enc.set_bytes(2, &rp)?;
+        enc.dispatch_threads((mn, 1, 1), (mn.min(256), 1, 1))
+    }
+
+    /// Encodes atomic-free per-parameter L2 norm squared into `out_norms[slot]`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    pub fn param_norm_sq<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        g: B::View<'_>,
+        out_norms: B::View<'_>,
+        count: usize,
+        slot: usize,
+    ) -> Result<()> {
+        let params = ParamNormParams {
+            count: count as u32,
+            slot: slot as u32,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        enc.set_kernel(&self.param_norm_sq)?;
+        enc.set_buffer(0, g)?;
+        enc.set_buffer(1, out_norms)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
+    }
+
+    /// Computes global `grad_scale` and `grad_norm` directly on GPU into `scale_out[2]`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    pub fn grad_scale_compute<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        in_norms: B::View<'_>,
+        scale_out: B::View<'_>,
+        num_params: usize,
+        max_grad_norm: f32,
+    ) -> Result<()> {
+        let params = GradScaleParams {
+            num_params: num_params as u32,
+            max_grad_norm,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        enc.set_kernel(&self.grad_scale_compute)?;
+        enc.set_buffer(0, in_norms)?;
+        enc.set_buffer(1, scale_out)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes zero-sync device-scaled AdamW + `zero_grad = 1`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adamw_devscale<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        w: B::View<'_>,
+        g: B::View<'_>,
+        m: B::View<'_>,
+        v: B::View<'_>,
+        scale_in: B::View<'_>,
+        params: AudioAdamWParams,
+    ) -> Result<()> {
+        let n = params.count as usize;
+        enc.set_kernel(&self.adamw_devscale)?;
+        enc.set_buffer(0, w)?;
+        enc.set_buffer(1, g)?;
+        enc.set_buffer(2, m)?;
+        enc.set_buffer(3, v)?;
+        enc.set_buffer(4, scale_in)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+    }
+
+    /// Encodes FlashAttention-2 Tiled 32x32 Matrix SDPA forward (`head_dim <= 64`).
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_flash_fwd<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        mask: B::View<'_>,
+        out: B::View<'_>,
+        lse: B::View<'_>,
+        batch: usize,
+        t_len: usize,
+        heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if head_dim > 64 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "audio_sdpa_flash_fwd_f32",
+                reason: format!("head_dim must be <= 64, got {head_dim}"),
+            });
+        }
+        let params = AudioSdpaParams {
+            batch: batch as u32,
+            t_len: t_len as u32,
+            heads: heads as u32,
+            head_dim: head_dim as u32,
+            scale,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_kernel(&self.sdpa_flash_fwd)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k)?;
+        enc.set_buffer(2, v)?;
+        enc.set_buffer(3, mask)?;
+        enc.set_buffer(4, out)?;
+        enc.set_buffer(5, lse)?;
+        enc.set_bytes(6, &params)?;
+        enc.dispatch_threadgroups((t_len.div_ceil(16), heads, batch), (64, 1, 1))
+    }
+
+    /// Encodes FlashAttention-2 Tiled 32x32 Matrix SDPA backward (`dQ`, `dK`, `dV`).
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_flash_bwd<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        mask: B::View<'_>,
+        out: B::View<'_>,
+        dout: B::View<'_>,
+        lse: B::View<'_>,
+        d_buf: B::View<'_>,
+        dq: B::View<'_>,
+        dk: B::View<'_>,
+        dv: B::View<'_>,
+        batch: usize,
+        t_len: usize,
+        heads: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if head_dim > 64 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "audio_sdpa_flash_bwd_f32",
+                reason: format!("head_dim must be <= 64, got {head_dim}"),
+            });
+        }
+        let params = AudioSdpaParams {
+            batch: batch as u32,
+            t_len: t_len as u32,
+            heads: heads as u32,
+            head_dim: head_dim as u32,
+            scale,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_kernel(&self.sdpa_flash_bwd_dq)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k)?;
+        enc.set_buffer(2, v)?;
+        enc.set_buffer(3, mask)?;
+        enc.set_buffer(4, out)?;
+        enc.set_buffer(5, dout)?;
+        enc.set_buffer(6, lse)?;
+        enc.set_buffer(7, dq)?;
+        enc.set_buffer(8, d_buf)?;
+        enc.set_bytes(9, &params)?;
+        enc.dispatch_threadgroups((t_len.div_ceil(16), heads, batch), (64, 1, 1))?;
+
+        enc.set_kernel(&self.sdpa_flash_bwd_dkv)?;
+        enc.set_buffer(0, q)?;
+        enc.set_buffer(1, k)?;
+        enc.set_buffer(2, v)?;
+        enc.set_buffer(3, mask)?;
+        enc.set_buffer(4, dout)?;
+        enc.set_buffer(5, lse)?;
+        enc.set_buffer(6, d_buf)?;
+        enc.set_buffer(7, dk)?;
+        enc.set_buffer(8, dv)?;
+        enc.set_bytes(9, &params)?;
+        enc.dispatch_threadgroups((t_len.div_ceil(16), heads, batch), (64, 1, 1))
+    }
+
+    /// Encodes epilogue-fused `pre = A @ B^T + bias; gelu = GELU(pre)`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_nt_gelu<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        bias: B::View<'_>,
+        pre_out: B::View<'_>,
+        gelu_out: B::View<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()> {
+        let params = AudioGemmParams {
+            m: m as u32,
+            k: k as u32,
+            n: n as u32,
+            has_bias: 1,
+            alpha: 1.0,
+            beta: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        enc.set_kernel(&self.gemm_nt_gelu)?;
+        enc.set_buffer(0, a)?;
+        enc.set_buffer(1, b)?;
+        enc.set_buffer(2, bias)?;
+        enc.set_buffer(3, pre_out)?;
+        enc.set_buffer(4, gelu_out)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))
+    }
+
+    /// Encodes epilogue-fused `raw = A @ B^T + bias; fused = res + raw * gamma`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gemm_nt_res_scale<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        bias: B::View<'_>,
+        res: B::View<'_>,
+        gamma: B::View<'_>,
+        raw_out: B::View<'_>,
+        fused_out: B::View<'_>,
+        m: usize,
+        k: usize,
+        n: usize,
+    ) -> Result<()> {
+        let params = AudioGemmParams {
+            m: m as u32,
+            k: k as u32,
+            n: n as u32,
+            has_bias: 1,
+            alpha: 1.0,
+            beta: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        enc.set_kernel(&self.gemm_nt_res_scale)?;
+        enc.set_buffer(0, a)?;
+        enc.set_buffer(1, b)?;
+        enc.set_buffer(2, bias)?;
+        enc.set_buffer(3, res)?;
+        enc.set_buffer(4, gamma)?;
+        enc.set_buffer(5, raw_out)?;
+        enc.set_buffer(6, fused_out)?;
+        enc.set_bytes(7, &params)?;
+        enc.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))
+    }
+
+    /// Encodes fused STFT forward + magnitude write (`mag = sqrt(re^2 + im^2 + 1e-7)`).
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    pub fn stft_fwd_mag<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        wav: B::View<'_>,
+        win: B::View<'_>,
+        spec: B::View<'_>,
+        mag: B::View<'_>,
+        params: StftParams,
+    ) -> Result<()> {
+        enc.set_kernel(&self.stft_fwd_mag)?;
+        enc.set_buffer(0, wav)?;
+        enc.set_buffer(1, win)?;
+        enc.set_buffer(2, spec)?;
+        enc.set_buffer(3, mag)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threadgroups(
+            (params.n_frames as usize, params.batch as usize, 1),
+            (256, 1, 1),
+        )
+    }
+
+    /// Encodes GPU embedding + domain broadcast addition.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_dom_fwd<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        emb: B::View<'_>,
+        dom_emb: B::View<'_>,
+        ids: B::View<'_>,
+        domains: B::View<'_>,
+        out: B::View<'_>,
+        batch: usize,
+        seq_len: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let params = EmbedDomParams {
+            batch: batch as u32,
+            seq_len: seq_len as u32,
+            dim: dim as u32,
+            _pad0: 0,
+        };
+        enc.set_kernel(&self.embed_dom_fwd)?;
+        enc.set_buffer(0, emb)?;
+        enc.set_buffer(1, dom_emb)?;
+        enc.set_buffer(2, ids)?;
+        enc.set_buffer(3, domains)?;
+        enc.set_buffer(4, out)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threads((dim, seq_len, batch), (dim.min(32), seq_len.min(8), 1))
+    }
+
+    /// Encodes in-place GPU domain broadcast addition onto `x[B, S, D]`.
+    ///
+    /// # Errors
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_dom<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dom_emb: B::View<'_>,
+        domains: B::View<'_>,
+        x: B::View<'_>,
+        batch: usize,
+        seq_len: usize,
+        dim: usize,
+    ) -> Result<()> {
+        let params = EmbedDomParams {
+            batch: batch as u32,
+            seq_len: seq_len as u32,
+            dim: dim as u32,
+            _pad0: 0,
+        };
+        enc.set_kernel(&self.add_dom)?;
+        enc.set_buffer(0, dom_emb)?;
+        enc.set_buffer(1, domains)?;
+        enc.set_buffer(2, x)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threads((dim, seq_len, batch), (dim.min(32), seq_len.min(8), 1))
     }
 }

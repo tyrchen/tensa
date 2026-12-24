@@ -10,7 +10,7 @@
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use safetensors::SafeTensors;
-use tensa_core::{Backend, CommandList, DeviceBuffer};
+use tensa_core::{Backend, CommandList, DeviceBuffer, KernelEncoder, Placement};
 use tensa_ops::{Im2Col1dParams, LengthRegParams, SharedAudioOps};
 
 use crate::{
@@ -71,10 +71,13 @@ pub struct BiTransformerBlock<B: Backend> {
     pub w_down: GpuParam<B>,
 }
 
-/// Reusable GPU scratch buffers for a Transformer stack (grown lazily by `max_rows`).
+/// Reusable GPU scratch buffers for a Transformer stack (grown lazily by `max_rows` / `max_seq`).
 struct TfStackPool<B: Backend> {
     cap_rows: usize,
     cap_bht: usize,
+    cap_seq: usize,
+    rope_cos: B::Buffer,
+    rope_sin: B::Buffer,
     x_bufs: Vec<B::Buffer>,
     scratch_qkv: B::Buffer,
     scratch_qraw: B::Buffer,
@@ -99,60 +102,73 @@ struct TfStackPool<B: Backend> {
 }
 
 impl<B: Backend> TfStackPool<B> {
+    #[allow(clippy::too_many_arguments)]
     fn alloc(
         dev: &B,
         n_blocks: usize,
         cap_rows: usize,
         cap_bht: usize,
+        cap_seq: usize,
         d: usize,
         ffn: usize,
+        hd: usize,
     ) -> Result<Self> {
-        let z = |n: usize| dev.buffer_from_slice(&vec![0.0f32; n.max(1)]);
+        let dev_f32 =
+            |n: usize| dev.alloc_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Device);
+        let host_f32 = |n: usize| {
+            dev.alloc_zeroed_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Host)
+        };
+        let (cos_h, sin_h) = make_rope_tables(cap_seq, hd);
+        let rope_cos = dev.device_buffer_from_slice(&cos_h)?;
+        let rope_sin = dev.device_buffer_from_slice(&sin_h)?;
         let mut x_bufs = Vec::with_capacity(n_blocks + 1);
         for _ in 0..=n_blocks {
-            x_bufs.push(z(cap_rows * d)?);
+            x_bufs.push(dev_f32(cap_rows * d)?);
         }
         let mut caches = Vec::with_capacity(n_blocks);
         for _ in 0..n_blocks {
             caches.push(TfCache {
-                n1_rstd: z(cap_rows)?,
-                n1_out: z(cap_rows * d)?,
-                q_rot: z(cap_rows * d)?,
-                k_rot: z(cap_rows * d)?,
-                v: z(cap_rows * d)?,
-                attn_out: z(cap_rows * d)?,
-                lse: z(cap_bht)?,
-                x_mid: z(cap_rows * d)?,
-                n2_rstd: z(cap_rows)?,
-                n2_out: z(cap_rows * d)?,
-                gate_out: z(cap_rows * ffn)?,
-                up_out: z(cap_rows * ffn)?,
-                swiglu_out: z(cap_rows * ffn)?,
+                n1_rstd: dev_f32(cap_rows)?,
+                n1_out: dev_f32(cap_rows * d)?,
+                q_rot: dev_f32(cap_rows * d)?,
+                k_rot: dev_f32(cap_rows * d)?,
+                v: dev_f32(cap_rows * d)?,
+                attn_out: dev_f32(cap_rows * d)?,
+                lse: dev_f32(cap_bht)?,
+                x_mid: dev_f32(cap_rows * d)?,
+                n2_rstd: dev_f32(cap_rows)?,
+                n2_out: dev_f32(cap_rows * d)?,
+                gate_out: dev_f32(cap_rows * ffn)?,
+                up_out: dev_f32(cap_rows * ffn)?,
+                swiglu_out: dev_f32(cap_rows * ffn)?,
             });
         }
         Ok(Self {
             cap_rows,
             cap_bht,
+            cap_seq,
+            rope_cos,
+            rope_sin,
             x_bufs,
-            scratch_qkv: z(cap_rows * 3 * d)?,
-            scratch_qraw: z(cap_rows * d)?,
-            scratch_kraw: z(cap_rows * d)?,
-            scratch_ffnout: z(cap_rows * d)?,
+            scratch_qkv: dev_f32(cap_rows * 3 * d)?,
+            scratch_qraw: dev_f32(cap_rows * d)?,
+            scratch_kraw: dev_f32(cap_rows * d)?,
+            scratch_ffnout: dev_f32(cap_rows * d)?,
             caches,
-            b_dcur: z(cap_rows * d)?,
-            b_dswig: z(cap_rows * ffn)?,
-            b_dgate: z(cap_rows * ffn)?,
-            b_dup: z(cap_rows * ffn)?,
-            b_dn2: z(cap_rows * d)?,
-            b_dattn: z(cap_rows * d)?,
-            b_dbuf: z(cap_bht)?,
-            b_dq_rot: z(cap_rows * d)?,
-            b_dk_rot: z(cap_rows * d)?,
-            b_dv: z(cap_rows * d)?,
-            b_dq: z(cap_rows * d)?,
-            b_dk: z(cap_rows * d)?,
-            b_dqkv: z(cap_rows * 3 * d)?,
-            b_dn1: z(cap_rows * d)?,
+            b_dcur: host_f32(cap_rows * d)?,
+            b_dswig: dev_f32(cap_rows * ffn)?,
+            b_dgate: dev_f32(cap_rows * ffn)?,
+            b_dup: dev_f32(cap_rows * ffn)?,
+            b_dn2: dev_f32(cap_rows * d)?,
+            b_dattn: dev_f32(cap_rows * d)?,
+            b_dbuf: dev_f32(cap_bht)?,
+            b_dq_rot: dev_f32(cap_rows * d)?,
+            b_dk_rot: dev_f32(cap_rows * d)?,
+            b_dv: dev_f32(cap_rows * d)?,
+            b_dq: dev_f32(cap_rows * d)?,
+            b_dk: dev_f32(cap_rows * d)?,
+            b_dqkv: dev_f32(cap_rows * 3 * d)?,
+            b_dn1: dev_f32(cap_rows * d)?,
         })
     }
 }
@@ -541,16 +557,11 @@ impl<B: Backend> AcousticMini<B> {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn run_tf_stack_fwd_pooled(
+    fn ensure_tf_pool(
         dev: &B,
-        audio: &SharedAudioOps<B>,
         cfg: AcousticConfig,
-        dummy_bias: &B::Buffer,
-        blocks: &[BiTransformerBlock<B>],
+        n_blocks: usize,
         pool_opt: &mut Option<TfStackPool<B>>,
-        x_init: &[f32],
-        mask: &[f32],
         batch: usize,
         seq_len: usize,
     ) -> Result<()> {
@@ -561,451 +572,439 @@ impl<B: Backend> AcousticMini<B> {
         let rows = batch * seq_len;
         let bht = batch * heads * seq_len;
         let need_alloc = match pool_opt {
-            Some(p) => p.cap_rows < rows || p.cap_bht < bht,
+            Some(p) => p.cap_rows < rows || p.cap_bht < bht || p.cap_seq < seq_len,
             None => true,
         };
         if need_alloc {
             let new_rows = rows.next_power_of_two().max(512);
             let new_bht = (new_rows * heads).max(bht);
+            let new_seq = seq_len.next_power_of_two().max(128);
             *pool_opt = Some(TfStackPool::alloc(
-                dev,
-                blocks.len(),
-                new_rows,
-                new_bht,
-                d,
-                ffn,
+                dev, n_blocks, new_rows, new_bht, new_seq, d, ffn, hd,
             )?);
-        }
-        let pool = pool_opt.as_mut().ok_or_else(|| {
-            crate::error::AudioTrainError::InvalidArg("missing TfStackPool".into())
-        })?;
-
-        let scale = (hd as f32).sqrt().recip();
-        let (cos_h, sin_h) = make_rope_tables(seq_len, hd);
-        let b_cos = dev.buffer_from_slice(&cos_h)?;
-        let b_sin = dev.buffer_from_slice(&sin_h)?;
-        let b_mask = dev.buffer_from_slice(mask)?;
-        let b_x_in = dev.buffer_from_slice(x_init)?;
-
-        {
-            let mut enc = dev.begin_batch()?;
-            audio.axpby(
-                &mut enc,
-                b_x_in.view(),
-                b_x_in.view(),
-                pool.x_bufs[0].view(),
-                rows * d,
-                1.0,
-                0.0,
-            )?;
-            for (i, blk) in blocks.iter().enumerate() {
-                let c = &pool.caches[i];
-                let bx = &pool.x_bufs[i];
-                let bx_out = &pool.x_bufs[i + 1];
-                audio.rmsnorm_fwd(
-                    &mut enc,
-                    bx.view(),
-                    blk.norm1_w.w.view(),
-                    c.n1_out.view(),
-                    c.n1_rstd.view(),
-                    rows,
-                    d,
-                    1e-5,
-                )?;
-                audio.gemm_nt(
-                    &mut enc,
-                    c.n1_out.view(),
-                    blk.qkv_w.w.view(),
-                    dummy_bias.view(),
-                    pool.scratch_qkv.view(),
-                    rows,
-                    d,
-                    3 * d,
-                    false,
-                    1.0,
-                    0.0,
-                )?;
-                audio.qkv_split(
-                    &mut enc,
-                    pool.scratch_qkv.view(),
-                    pool.scratch_qraw.view(),
-                    pool.scratch_kraw.view(),
-                    c.v.view(),
-                    rows,
-                    d,
-                )?;
-                audio.rope_fwd(
-                    &mut enc,
-                    pool.scratch_qraw.view(),
-                    b_cos.view(),
-                    b_sin.view(),
-                    c.q_rot.view(),
-                    batch,
-                    seq_len,
-                    heads,
-                    hd,
-                )?;
-                audio.rope_fwd(
-                    &mut enc,
-                    pool.scratch_kraw.view(),
-                    b_cos.view(),
-                    b_sin.view(),
-                    c.k_rot.view(),
-                    batch,
-                    seq_len,
-                    heads,
-                    hd,
-                )?;
-                audio.sdpa_fwd(
-                    &mut enc,
-                    c.q_rot.view(),
-                    c.k_rot.view(),
-                    c.v.view(),
-                    b_mask.view(),
-                    c.attn_out.view(),
-                    c.lse.view(),
-                    batch,
-                    seq_len,
-                    heads,
-                    hd,
-                    scale,
-                )?;
-                audio.axpby(
-                    &mut enc,
-                    bx.view(),
-                    bx.view(),
-                    c.x_mid.view(),
-                    rows * d,
-                    1.0,
-                    0.0,
-                )?;
-                audio.gemm_nt(
-                    &mut enc,
-                    c.attn_out.view(),
-                    blk.proj_w.w.view(),
-                    dummy_bias.view(),
-                    c.x_mid.view(),
-                    rows,
-                    d,
-                    d,
-                    false,
-                    1.0,
-                    1.0,
-                )?;
-                audio.rmsnorm_fwd(
-                    &mut enc,
-                    c.x_mid.view(),
-                    blk.norm2_w.w.view(),
-                    c.n2_out.view(),
-                    c.n2_rstd.view(),
-                    rows,
-                    d,
-                    1e-5,
-                )?;
-                audio.gemm_nt(
-                    &mut enc,
-                    c.n2_out.view(),
-                    blk.w_gate.w.view(),
-                    dummy_bias.view(),
-                    c.gate_out.view(),
-                    rows,
-                    d,
-                    ffn,
-                    false,
-                    1.0,
-                    0.0,
-                )?;
-                audio.gemm_nt(
-                    &mut enc,
-                    c.n2_out.view(),
-                    blk.w_up.w.view(),
-                    dummy_bias.view(),
-                    c.up_out.view(),
-                    rows,
-                    d,
-                    ffn,
-                    false,
-                    1.0,
-                    0.0,
-                )?;
-                audio.swiglu_fwd(
-                    &mut enc,
-                    c.gate_out.view(),
-                    c.up_out.view(),
-                    c.swiglu_out.view(),
-                    rows * ffn,
-                )?;
-                audio.gemm_nt(
-                    &mut enc,
-                    c.swiglu_out.view(),
-                    blk.w_down.w.view(),
-                    dummy_bias.view(),
-                    pool.scratch_ffnout.view(),
-                    rows,
-                    ffn,
-                    d,
-                    false,
-                    1.0,
-                    0.0,
-                )?;
-                audio.axpby(
-                    &mut enc,
-                    c.x_mid.view(),
-                    pool.scratch_ffnout.view(),
-                    bx_out.view(),
-                    rows * d,
-                    1.0,
-                    1.0,
-                )?;
-            }
-            enc.commit_and_wait()?;
         }
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_tf_stack_bwd_pooled(
-        dev: &B,
+    fn encode_tf_stack_fwd<E: KernelEncoder<B>>(
+        enc: &mut E,
         audio: &SharedAudioOps<B>,
         cfg: AcousticConfig,
+        dummy_bias: &B::Buffer,
         blocks: &[BiTransformerBlock<B>],
         pool: &TfStackPool<B>,
-        b_dout_init: &B::Buffer,
-        mask: &[f32],
+        b_mask: B::View<'_>,
         batch: usize,
         seq_len: usize,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<()> {
         let d = cfg.dim;
         let heads = cfg.heads;
         let hd = d / heads;
         let ffn = cfg.ffn;
         let rows = batch * seq_len;
         let scale = (hd as f32).sqrt().recip();
-        let (cos_h, sin_h) = make_rope_tables(seq_len, hd);
-        let b_cos = dev.buffer_from_slice(&cos_h)?;
-        let b_sin = dev.buffer_from_slice(&sin_h)?;
-        let b_mask = dev.buffer_from_slice(mask)?;
 
-        {
-            let mut enc = dev.begin_batch()?;
+        for (i, blk) in blocks.iter().enumerate() {
+            let c = &pool.caches[i];
+            let bx = &pool.x_bufs[i];
+            let bx_out = &pool.x_bufs[i + 1];
+            audio.rmsnorm_fwd(
+                enc,
+                bx.view(),
+                blk.norm1_w.w.view(),
+                c.n1_out.view(),
+                c.n1_rstd.view(),
+                rows,
+                d,
+                1e-5,
+            )?;
+            audio.gemm_nt(
+                enc,
+                c.n1_out.view(),
+                blk.qkv_w.w.view(),
+                dummy_bias.view(),
+                pool.scratch_qkv.view(),
+                rows,
+                d,
+                3 * d,
+                false,
+                1.0,
+                0.0,
+            )?;
+            audio.qkv_split(
+                enc,
+                pool.scratch_qkv.view(),
+                pool.scratch_qraw.view(),
+                pool.scratch_kraw.view(),
+                c.v.view(),
+                rows,
+                d,
+            )?;
+            audio.rope_fwd(
+                enc,
+                pool.scratch_qraw.view(),
+                pool.rope_cos.view(),
+                pool.rope_sin.view(),
+                c.q_rot.view(),
+                batch,
+                seq_len,
+                heads,
+                hd,
+            )?;
+            audio.rope_fwd(
+                enc,
+                pool.scratch_kraw.view(),
+                pool.rope_cos.view(),
+                pool.rope_sin.view(),
+                c.k_rot.view(),
+                batch,
+                seq_len,
+                heads,
+                hd,
+            )?;
+            audio.sdpa_flash_fwd(
+                enc,
+                c.q_rot.view(),
+                c.k_rot.view(),
+                c.v.view(),
+                b_mask,
+                c.attn_out.view(),
+                c.lse.view(),
+                batch,
+                seq_len,
+                heads,
+                hd,
+                scale,
+            )?;
             audio.axpby(
-                &mut enc,
-                b_dout_init.view(),
-                b_dout_init.view(),
-                pool.b_dcur.view(),
+                enc,
+                bx.view(),
+                bx.view(),
+                c.x_mid.view(),
                 rows * d,
                 1.0,
                 0.0,
             )?;
-            for (i, blk) in blocks.iter().enumerate().rev() {
-                let c = &pool.caches[i];
-                let x_in = &pool.x_bufs[i];
-                audio.gemm_nn(
-                    &mut enc,
-                    pool.b_dcur.view(),
-                    blk.w_down.w.view(),
-                    pool.b_dswig.view(),
-                    rows,
-                    d,
-                    ffn,
-                    1.0,
-                    0.0,
-                )?;
-                audio.gemm_tn(
-                    &mut enc,
-                    pool.b_dcur.view(),
-                    c.swiglu_out.view(),
-                    blk.w_down.g.view(),
-                    d,
-                    rows,
-                    ffn,
-                    1.0,
-                    0.0,
-                )?;
-                audio.swiglu_bwd(
-                    &mut enc,
-                    c.gate_out.view(),
-                    c.up_out.view(),
-                    pool.b_dswig.view(),
-                    pool.b_dgate.view(),
-                    pool.b_dup.view(),
-                    rows * ffn,
-                )?;
-                audio.gemm_nn(
-                    &mut enc,
-                    pool.b_dgate.view(),
-                    blk.w_gate.w.view(),
-                    pool.b_dn2.view(),
-                    rows,
-                    ffn,
-                    d,
-                    1.0,
-                    0.0,
-                )?;
-                audio.gemm_tn(
-                    &mut enc,
-                    pool.b_dgate.view(),
-                    c.n2_out.view(),
-                    blk.w_gate.g.view(),
-                    ffn,
-                    rows,
-                    d,
-                    1.0,
-                    0.0,
-                )?;
-                audio.gemm_nn(
-                    &mut enc,
-                    pool.b_dup.view(),
-                    blk.w_up.w.view(),
-                    pool.b_dn2.view(),
-                    rows,
-                    ffn,
-                    d,
-                    1.0,
-                    1.0,
-                )?;
-                audio.gemm_tn(
-                    &mut enc,
-                    pool.b_dup.view(),
-                    c.n2_out.view(),
-                    blk.w_up.g.view(),
-                    ffn,
-                    rows,
-                    d,
-                    1.0,
-                    0.0,
-                )?;
-                audio.rmsnorm_bwd(
-                    &mut enc,
-                    c.x_mid.view(),
-                    blk.norm2_w.w.view(),
-                    c.n2_rstd.view(),
-                    pool.b_dn2.view(),
-                    pool.b_dcur.view(),
-                    blk.norm2_w.g.view(),
-                    rows,
-                    d,
-                    1.0,
-                    0.0,
-                )?;
-                audio.gemm_nn(
-                    &mut enc,
-                    pool.b_dcur.view(),
-                    blk.proj_w.w.view(),
-                    pool.b_dattn.view(),
-                    rows,
-                    d,
-                    d,
-                    1.0,
-                    0.0,
-                )?;
-                audio.gemm_tn(
-                    &mut enc,
-                    pool.b_dcur.view(),
-                    c.attn_out.view(),
-                    blk.proj_w.g.view(),
-                    d,
-                    rows,
-                    d,
-                    1.0,
-                    0.0,
-                )?;
-                audio.sdpa_bwd(
-                    &mut enc,
-                    c.q_rot.view(),
-                    c.k_rot.view(),
-                    c.v.view(),
-                    b_mask.view(),
-                    c.attn_out.view(),
-                    pool.b_dattn.view(),
-                    c.lse.view(),
-                    pool.b_dbuf.view(),
-                    pool.b_dq_rot.view(),
-                    pool.b_dk_rot.view(),
-                    pool.b_dv.view(),
-                    batch,
-                    seq_len,
-                    heads,
-                    hd,
-                    scale,
-                )?;
-                audio.rope_bwd(
-                    &mut enc,
-                    pool.b_dq_rot.view(),
-                    b_cos.view(),
-                    b_sin.view(),
-                    pool.b_dq.view(),
-                    batch,
-                    seq_len,
-                    heads,
-                    hd,
-                )?;
-                audio.rope_bwd(
-                    &mut enc,
-                    pool.b_dk_rot.view(),
-                    b_cos.view(),
-                    b_sin.view(),
-                    pool.b_dk.view(),
-                    batch,
-                    seq_len,
-                    heads,
-                    hd,
-                )?;
-                audio.qkv_merge(
-                    &mut enc,
-                    pool.b_dq.view(),
-                    pool.b_dk.view(),
-                    pool.b_dv.view(),
-                    pool.b_dqkv.view(),
-                    rows,
-                    d,
-                )?;
-                audio.gemm_nn(
-                    &mut enc,
-                    pool.b_dqkv.view(),
-                    blk.qkv_w.w.view(),
-                    pool.b_dn1.view(),
-                    rows,
-                    3 * d,
-                    d,
-                    1.0,
-                    0.0,
-                )?;
-                audio.gemm_tn(
-                    &mut enc,
-                    pool.b_dqkv.view(),
-                    c.n1_out.view(),
-                    blk.qkv_w.g.view(),
-                    3 * d,
-                    rows,
-                    d,
-                    1.0,
-                    0.0,
-                )?;
-                audio.rmsnorm_bwd(
-                    &mut enc,
-                    x_in.view(),
-                    blk.norm1_w.w.view(),
-                    c.n1_rstd.view(),
-                    pool.b_dn1.view(),
-                    pool.b_dcur.view(),
-                    blk.norm1_w.g.view(),
-                    rows,
-                    d,
-                    1.0,
-                    0.0,
-                )?;
-            }
-            enc.commit_and_wait()?;
+            audio.gemm_nt(
+                enc,
+                c.attn_out.view(),
+                blk.proj_w.w.view(),
+                dummy_bias.view(),
+                c.x_mid.view(),
+                rows,
+                d,
+                d,
+                false,
+                1.0,
+                1.0,
+            )?;
+            audio.rmsnorm_fwd(
+                enc,
+                c.x_mid.view(),
+                blk.norm2_w.w.view(),
+                c.n2_out.view(),
+                c.n2_rstd.view(),
+                rows,
+                d,
+                1e-5,
+            )?;
+            audio.gemm_nt(
+                enc,
+                c.n2_out.view(),
+                blk.w_gate.w.view(),
+                dummy_bias.view(),
+                c.gate_out.view(),
+                rows,
+                d,
+                ffn,
+                false,
+                1.0,
+                0.0,
+            )?;
+            audio.gemm_nt(
+                enc,
+                c.n2_out.view(),
+                blk.w_up.w.view(),
+                dummy_bias.view(),
+                c.up_out.view(),
+                rows,
+                d,
+                ffn,
+                false,
+                1.0,
+                0.0,
+            )?;
+            audio.swiglu_fwd(
+                enc,
+                c.gate_out.view(),
+                c.up_out.view(),
+                c.swiglu_out.view(),
+                rows * ffn,
+            )?;
+            audio.gemm_nt(
+                enc,
+                c.swiglu_out.view(),
+                blk.w_down.w.view(),
+                dummy_bias.view(),
+                pool.scratch_ffnout.view(),
+                rows,
+                ffn,
+                d,
+                false,
+                1.0,
+                0.0,
+            )?;
+            audio.axpby(
+                enc,
+                c.x_mid.view(),
+                pool.scratch_ffnout.view(),
+                bx_out.view(),
+                rows * d,
+                1.0,
+                1.0,
+            )?;
         }
-        let mut out: Vec<f32> = pool.b_dcur.to_vec()?;
-        out.truncate(rows * d);
-        Ok(out)
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_tf_stack_bwd<E: KernelEncoder<B>>(
+        enc: &mut E,
+        audio: &SharedAudioOps<B>,
+        cfg: AcousticConfig,
+        blocks: &[BiTransformerBlock<B>],
+        pool: &TfStackPool<B>,
+        b_dout_init: B::View<'_>,
+        b_mask: B::View<'_>,
+        batch: usize,
+        seq_len: usize,
+    ) -> Result<()> {
+        let d = cfg.dim;
+        let heads = cfg.heads;
+        let hd = d / heads;
+        let ffn = cfg.ffn;
+        let rows = batch * seq_len;
+        let scale = (hd as f32).sqrt().recip();
+
+        audio.axpby(
+            enc,
+            b_dout_init,
+            b_dout_init,
+            pool.b_dcur.view(),
+            rows * d,
+            1.0,
+            0.0,
+        )?;
+        for (i, blk) in blocks.iter().enumerate().rev() {
+            let c = &pool.caches[i];
+            let x_in = &pool.x_bufs[i];
+            audio.gemm_nn(
+                enc,
+                pool.b_dcur.view(),
+                blk.w_down.w.view(),
+                pool.b_dswig.view(),
+                rows,
+                d,
+                ffn,
+                1.0,
+                0.0,
+            )?;
+            audio.gemm_tn(
+                enc,
+                pool.b_dcur.view(),
+                c.swiglu_out.view(),
+                blk.w_down.g.view(),
+                d,
+                rows,
+                ffn,
+                1.0,
+                0.0,
+            )?;
+            audio.swiglu_bwd(
+                enc,
+                c.gate_out.view(),
+                c.up_out.view(),
+                pool.b_dswig.view(),
+                pool.b_dgate.view(),
+                pool.b_dup.view(),
+                rows * ffn,
+            )?;
+            audio.gemm_nn(
+                enc,
+                pool.b_dgate.view(),
+                blk.w_gate.w.view(),
+                pool.b_dn2.view(),
+                rows,
+                ffn,
+                d,
+                1.0,
+                0.0,
+            )?;
+            audio.gemm_tn(
+                enc,
+                pool.b_dgate.view(),
+                c.n2_out.view(),
+                blk.w_gate.g.view(),
+                ffn,
+                rows,
+                d,
+                1.0,
+                0.0,
+            )?;
+            audio.gemm_nn(
+                enc,
+                pool.b_dup.view(),
+                blk.w_up.w.view(),
+                pool.b_dn2.view(),
+                rows,
+                ffn,
+                d,
+                1.0,
+                1.0,
+            )?;
+            audio.gemm_tn(
+                enc,
+                pool.b_dup.view(),
+                c.n2_out.view(),
+                blk.w_up.g.view(),
+                ffn,
+                rows,
+                d,
+                1.0,
+                0.0,
+            )?;
+            audio.rmsnorm_bwd(
+                enc,
+                c.x_mid.view(),
+                blk.norm2_w.w.view(),
+                c.n2_rstd.view(),
+                pool.b_dn2.view(),
+                pool.b_dcur.view(),
+                blk.norm2_w.g.view(),
+                rows,
+                d,
+                1.0,
+                0.0,
+            )?;
+            audio.gemm_nn(
+                enc,
+                pool.b_dcur.view(),
+                blk.proj_w.w.view(),
+                pool.b_dattn.view(),
+                rows,
+                d,
+                d,
+                1.0,
+                0.0,
+            )?;
+            audio.gemm_tn(
+                enc,
+                pool.b_dcur.view(),
+                c.attn_out.view(),
+                blk.proj_w.g.view(),
+                d,
+                rows,
+                d,
+                1.0,
+                0.0,
+            )?;
+            audio.sdpa_flash_bwd(
+                enc,
+                c.q_rot.view(),
+                c.k_rot.view(),
+                c.v.view(),
+                b_mask,
+                c.attn_out.view(),
+                pool.b_dattn.view(),
+                c.lse.view(),
+                pool.b_dbuf.view(),
+                pool.b_dq_rot.view(),
+                pool.b_dk_rot.view(),
+                pool.b_dv.view(),
+                batch,
+                seq_len,
+                heads,
+                hd,
+                scale,
+            )?;
+            audio.rope_bwd(
+                enc,
+                pool.b_dq_rot.view(),
+                pool.rope_cos.view(),
+                pool.rope_sin.view(),
+                pool.b_dq.view(),
+                batch,
+                seq_len,
+                heads,
+                hd,
+            )?;
+            audio.rope_bwd(
+                enc,
+                pool.b_dk_rot.view(),
+                pool.rope_cos.view(),
+                pool.rope_sin.view(),
+                pool.b_dk.view(),
+                batch,
+                seq_len,
+                heads,
+                hd,
+            )?;
+            audio.qkv_merge(
+                enc,
+                pool.b_dq.view(),
+                pool.b_dk.view(),
+                pool.b_dv.view(),
+                pool.b_dqkv.view(),
+                rows,
+                d,
+            )?;
+            audio.gemm_nn(
+                enc,
+                pool.b_dqkv.view(),
+                blk.qkv_w.w.view(),
+                pool.b_dn1.view(),
+                rows,
+                3 * d,
+                d,
+                1.0,
+                0.0,
+            )?;
+            audio.gemm_tn(
+                enc,
+                pool.b_dqkv.view(),
+                c.n1_out.view(),
+                blk.qkv_w.g.view(),
+                3 * d,
+                rows,
+                d,
+                1.0,
+                0.0,
+            )?;
+            audio.rmsnorm_bwd(
+                enc,
+                x_in.view(),
+                blk.norm1_w.w.view(),
+                c.n1_rstd.view(),
+                pool.b_dn1.view(),
+                pool.b_dcur.view(),
+                blk.norm1_w.g.view(),
+                rows,
+                d,
+                1.0,
+                0.0,
+            )?;
+        }
+        Ok(())
     }
 
     /// Runs full forward + backward pass for a batch, returning `(mel_pred_cl[B,T,80],
     /// log_dur[B,P])` and populating all parameter `.g` buffers given external gradients `d_mel_cl`
     /// and `d_log_dur`.
+    ///
+    /// Executes the entire forward graph in **1 unretained command buffer** and the entire
+    /// backward graph in **1 unretained command buffer**, using FlashAttention-2 32x32 matrix SDPA,
+    /// GPU `embed_dom_fwd`/`add_dom`, cached RoPE tables, and `Placement::Device` activations.
     ///
     /// # Errors
     /// Propagates GPU dispatch or readback errors.
@@ -1025,44 +1024,52 @@ impl<B: Backend> AcousticMini<B> {
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let d = self.cfg.dim;
         let p_rows = batch * p_len;
-        let emb_w = self.emb.read_w()?;
-        let dom_w = self.domain_emb.read_w()?;
+        let (t_len, lr_idx, lr_starts, pos_feat) = build_length_reg_tables(dur, batch, p_len);
+        let t_rows = batch * t_len;
 
-        // 1. Embedding lookup + domain add
-        let mut x0 = vec![0.0f32; p_rows * d];
-        for (b, &dom_u32) in domains.iter().enumerate().take(batch) {
-            let dom = dom_u32 as usize;
-            for p in 0..p_len {
-                let tok = ids[b * p_len + p] as usize;
-                let dst = (b * p_len + p) * d;
-                for c in 0..d {
-                    x0[dst + c] = emb_w[tok * d + c] + dom_w[dom * d + c];
-                }
-            }
-        }
-
-        // 2. Encoder stack + enc_norm (pooled, zero per-step allocation!)
-        Self::run_tf_stack_fwd_pooled(
+        Self::ensure_tf_pool(
             dev,
-            audio,
             self.cfg,
-            &self.dummy_bias,
-            &self.enc,
+            self.enc.len(),
             &mut self.enc_pool,
-            &x0,
-            pmask,
             batch,
             p_len,
+        )?;
+        Self::ensure_tf_pool(
+            dev,
+            self.cfg,
+            self.dec.len(),
+            &mut self.dec_pool,
+            batch,
+            t_len,
         )?;
         let enc_pool = self
             .enc_pool
             .as_ref()
             .ok_or_else(|| crate::error::AudioTrainError::InvalidArg("missing enc_pool".into()))?;
-        let b_enc_pre = &enc_pool.x_bufs[self.enc.len()];
-        let b_enc_rs = dev.buffer_from_slice(&vec![0.0f32; p_rows])?;
-        let b_h = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
+        let dec_pool = self
+            .dec_pool
+            .as_ref()
+            .ok_or_else(|| crate::error::AudioTrainError::InvalidArg("missing dec_pool".into()))?;
 
-        // 3. Duration predictor: c1 -> n1 -> silu -> c2 -> n2 -> silu -> dur_out
+        let dev_f32 =
+            |n: usize| dev.alloc_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Device);
+        let host_f32 = |n: usize| {
+            dev.alloc_zeroed_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Host)
+        };
+
+        let b_ids = dev.device_buffer_from_slice(ids)?;
+        let b_domains = dev.device_buffer_from_slice(domains)?;
+        let b_pmask = dev.device_buffer_from_slice(pmask)?;
+        let b_fmask = dev.device_buffer_from_slice(fmask)?;
+        let b_idx = dev.device_buffer_from_slice(&lr_idx)?;
+        let b_starts = dev.device_buffer_from_slice(&lr_starts)?;
+        let b_dur_u32 = dev.device_buffer_from_slice(dur)?;
+        let b_pos = dev.device_buffer_from_slice(&pos_feat)?;
+
+        let b_enc_pre = &enc_pool.x_bufs[self.enc.len()];
+        let b_enc_rs = dev_f32(p_rows)?;
+        let b_h = dev_f32(p_rows * d)?;
         let p_c = Im2Col1dParams {
             batch: batch as u32,
             t_in: p_len as u32,
@@ -1073,20 +1080,55 @@ impl<B: Backend> AcousticMini<B> {
             dilation: 1,
             t_out: p_len as u32,
         };
-        let b_dc1_col = dev.buffer_from_slice(&vec![0.0f32; p_rows * d * 3])?;
-        let b_dc1_out = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_dn1_rs = dev.buffer_from_slice(&vec![0.0f32; p_rows])?;
-        let b_dn1_out = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_ds1_out = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_dc2_col = dev.buffer_from_slice(&vec![0.0f32; p_rows * d * 3])?;
-        let b_dc2_out = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_dn2_rs = dev.buffer_from_slice(&vec![0.0f32; p_rows])?;
-        let b_dn2_out = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_ds2_out = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_ld = dev.buffer_from_slice(&vec![0.0f32; p_rows])?;
+        let b_dc1_col = dev_f32(p_rows * d * 3)?;
+        let b_dc1_out = dev_f32(p_rows * d)?;
+        let b_dn1_rs = dev_f32(p_rows)?;
+        let b_dn1_out = dev_f32(p_rows * d)?;
+        let b_ds1_out = dev_f32(p_rows * d)?;
+        let b_dc2_col = dev_f32(p_rows * d * 3)?;
+        let b_dc2_out = dev_f32(p_rows * d)?;
+        let b_dn2_rs = dev_f32(p_rows)?;
+        let b_dn2_out = dev_f32(p_rows * d)?;
+        let b_ds2_out = dev_f32(p_rows * d)?;
+        let b_ld = host_f32(p_rows)?;
 
+        let lr_p = LengthRegParams {
+            batch: batch as u32,
+            p_len: p_len as u32,
+            t_len: t_len as u32,
+            dim: d as u32,
+        };
+        let b_dec_pre = &dec_pool.x_bufs[self.dec.len()];
+        let b_dec_rs = dev_f32(t_rows)?;
+        let b_dec_n = dev_f32(t_rows * d)?;
+        let b_mel = host_f32(t_rows * self.cfg.n_mel)?;
+
+        // Single Command Buffer 1: Entire Forward Pass (Embed+Dom -> Encoder -> Dur ->
+        // LenReg+Pos+Dom -> Decoder -> Mel)
         {
-            let mut enc = dev.begin_batch()?;
+            let mut enc = dev.begin_unretained_batch()?;
+            audio.embed_dom_fwd(
+                &mut enc,
+                self.emb.w.view(),
+                self.domain_emb.w.view(),
+                b_ids.view(),
+                b_domains.view(),
+                enc_pool.x_bufs[0].view(),
+                batch,
+                p_len,
+                d,
+            )?;
+            Self::encode_tf_stack_fwd(
+                &mut enc,
+                audio,
+                self.cfg,
+                &self.dummy_bias,
+                &self.enc,
+                enc_pool,
+                b_pmask.view(),
+                batch,
+                p_len,
+            )?;
             audio.rmsnorm_fwd(
                 &mut enc,
                 b_enc_pre.view(),
@@ -1160,33 +1202,20 @@ impl<B: Backend> AcousticMini<B> {
                 1.0,
                 0.0,
             )?;
-            enc.commit_and_wait()?;
-        }
-        let log_dur: Vec<f32> = b_ld.to_vec()?;
-
-        // 4. LengthRegulator + pos_proj + domain_emb
-        let (t_len, lr_idx, lr_starts, pos_feat) = build_length_reg_tables(dur, batch, p_len);
-        let t_rows = batch * t_len;
-        let b_idx = dev.buffer_from_slice(&lr_idx)?;
-        let b_starts = dev.buffer_from_slice(&lr_starts)?;
-        let b_dur_u32 = dev.buffer_from_slice(dur)?;
-        let b_hexp = dev.buffer_from_slice(&vec![0.0f32; t_rows * d])?;
-        let b_pos = dev.buffer_from_slice(&pos_feat)?;
-        let lr_p = LengthRegParams {
-            batch: batch as u32,
-            p_len: p_len as u32,
-            t_len: t_len as u32,
-            dim: d as u32,
-        };
-        {
-            let mut enc = dev.begin_batch()?;
-            audio.len_reg_fwd(&mut enc, b_h.view(), b_idx.view(), b_hexp.view(), lr_p)?;
+            // LengthRegulator + pos_proj + domain_emb directly into dec_pool.x_bufs[0]
+            audio.len_reg_fwd(
+                &mut enc,
+                b_h.view(),
+                b_idx.view(),
+                dec_pool.x_bufs[0].view(),
+                lr_p,
+            )?;
             audio.gemm_nt(
                 &mut enc,
                 b_pos.view(),
                 self.pos_proj_w.w.view(),
                 self.pos_proj_b.w.view(),
-                b_hexp.view(),
+                dec_pool.x_bufs[0].view(),
                 t_rows,
                 4,
                 d,
@@ -1194,42 +1223,26 @@ impl<B: Backend> AcousticMini<B> {
                 1.0,
                 1.0,
             )?;
-            enc.commit_and_wait()?;
-        }
-        let mut dec_in: Vec<f32> = b_hexp.to_vec()?;
-        for (b, &dom_u32) in domains.iter().enumerate().take(batch) {
-            let dom = dom_u32 as usize;
-            for t in 0..t_len {
-                let dst = (b * t_len + t) * d;
-                for c in 0..d {
-                    dec_in[dst + c] += dom_w[dom * d + c];
-                }
-            }
-        }
-
-        // 5. Decoder stack + dec_norm + mel_head (pooled!)
-        Self::run_tf_stack_fwd_pooled(
-            dev,
-            audio,
-            self.cfg,
-            &self.dummy_bias,
-            &self.dec,
-            &mut self.dec_pool,
-            &dec_in,
-            fmask,
-            batch,
-            t_len,
-        )?;
-        let dec_pool = self
-            .dec_pool
-            .as_ref()
-            .ok_or_else(|| crate::error::AudioTrainError::InvalidArg("missing dec_pool".into()))?;
-        let b_dec_pre = &dec_pool.x_bufs[self.dec.len()];
-        let b_dec_rs = dev.buffer_from_slice(&vec![0.0f32; t_rows])?;
-        let b_dec_n = dev.buffer_from_slice(&vec![0.0f32; t_rows * d])?;
-        let b_mel = dev.buffer_from_slice(&vec![0.0f32; t_rows * self.cfg.n_mel])?;
-        {
-            let mut enc = dev.begin_batch()?;
+            audio.add_dom(
+                &mut enc,
+                self.domain_emb.w.view(),
+                b_domains.view(),
+                dec_pool.x_bufs[0].view(),
+                batch,
+                t_len,
+                d,
+            )?;
+            Self::encode_tf_stack_fwd(
+                &mut enc,
+                audio,
+                self.cfg,
+                &self.dummy_bias,
+                &self.dec,
+                dec_pool,
+                b_fmask.view(),
+                batch,
+                t_len,
+            )?;
             audio.rmsnorm_fwd(
                 &mut enc,
                 b_dec_pre.view(),
@@ -1255,17 +1268,31 @@ impl<B: Backend> AcousticMini<B> {
             )?;
             enc.commit_and_wait()?;
         }
+        let log_dur: Vec<f32> = b_ld.to_vec()?;
         let mel_pred: Vec<f32> = b_mel.to_vec()?;
 
-        // 6. Compute external loss gradients
+        // Compute external loss gradients
         let (d_mel, d_ld) = loss_grad_fn(&mel_pred, &log_dur, t_len);
 
-        // 7. Backward: mel_head + dec_norm + Decoder stack
-        let b_dmel = dev.buffer_from_slice(&d_mel)?;
-        let b_ddec_n = dev.buffer_from_slice(&vec![0.0f32; t_rows * d])?;
-        let b_ddec_pre = dev.buffer_from_slice(&vec![0.0f32; t_rows * d])?;
+        // Single Command Buffer 2: Entire Backward Pass (Mel -> Decoder -> LenReg+Dur -> Encoder)
+        let b_dmel = dev.device_buffer_from_slice(&d_mel)?;
+        let b_dld = dev.device_buffer_from_slice(&d_ld)?;
+        let b_ddec_n = dev_f32(t_rows * d)?;
+        let b_ddec_pre = dev_f32(t_rows * d)?;
+        let b_dh = dev_f32(p_rows * d)?;
+        let b_dds2 = dev_f32(p_rows * d)?;
+        let b_ddn2 = dev_f32(p_rows * d)?;
+        let b_ddc2 = dev_f32(p_rows * d)?;
+        let b_ddc2_col = dev_f32(p_rows * d * 3)?;
+        let b_dds1 = dev_f32(p_rows * d)?;
+        let b_ddn1 = dev_f32(p_rows * d)?;
+        let b_ddc1 = dev_f32(p_rows * d)?;
+        let b_ddc1_col = dev_f32(p_rows * d * 3)?;
+        let b_dh_dur = dev_f32(p_rows * d)?;
+        let b_denc_pre = dev_f32(p_rows * d)?;
+
         {
-            let mut enc = dev.begin_batch()?;
+            let mut enc = dev.begin_unretained_batch()?;
             audio.gemm_nn(
                 &mut enc,
                 b_dmel.view(),
@@ -1309,39 +1336,21 @@ impl<B: Backend> AcousticMini<B> {
                 0.0,
                 0.0,
             )?;
-            enc.commit_and_wait()?;
-        }
-        let d_dec_in = Self::run_tf_stack_bwd_pooled(
-            dev,
-            audio,
-            self.cfg,
-            &self.dec,
-            dec_pool,
-            &b_ddec_pre,
-            fmask,
-            batch,
-            t_len,
-        )?;
-
-        // 8. Backward: pos_proj + LengthRegulator + Duration Predictor + enc_norm
-        let b_ddec_in = dev.buffer_from_slice(&d_dec_in)?;
-        let b_dh = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_dld = dev.buffer_from_slice(&d_ld)?;
-        let b_dds2 = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_ddn2 = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_ddc2 = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_ddc2_col = dev.buffer_from_slice(&vec![0.0f32; p_rows * d * 3])?;
-        let b_dds1 = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_ddn1 = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_ddc1 = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        let b_ddc1_col = dev.buffer_from_slice(&vec![0.0f32; p_rows * d * 3])?;
-        let b_dh_dur = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-
-        {
-            let mut enc = dev.begin_batch()?;
+            Self::encode_tf_stack_bwd(
+                &mut enc,
+                audio,
+                self.cfg,
+                &self.dec,
+                dec_pool,
+                b_ddec_pre.view(),
+                b_fmask.view(),
+                batch,
+                t_len,
+            )?;
+            // dec_pool.b_dcur now holds d_dec_in directly on GPU!
             audio.gemm_tn(
                 &mut enc,
-                b_ddec_in.view(),
+                dec_pool.b_dcur.view(),
                 b_pos.view(),
                 self.pos_proj_w.g.view(),
                 d,
@@ -1352,7 +1361,7 @@ impl<B: Backend> AcousticMini<B> {
             )?;
             audio.bias_bwd(
                 &mut enc,
-                b_ddec_in.view(),
+                dec_pool.b_dcur.view(),
                 self.pos_proj_b.g.view(),
                 t_rows,
                 d,
@@ -1360,7 +1369,7 @@ impl<B: Backend> AcousticMini<B> {
             )?;
             audio.len_reg_bwd(
                 &mut enc,
-                b_ddec_in.view(),
+                dec_pool.b_dcur.view(),
                 b_starts.view(),
                 b_dur_u32.view(),
                 b_dh.view(),
@@ -1499,14 +1508,6 @@ impl<B: Backend> AcousticMini<B> {
                 0.0,
             )?;
             audio.col2im_1d(&mut enc, b_ddc1_col.view(), b_dh_dur.view(), p_c)?;
-            enc.commit_and_wait()?;
-        }
-
-        // Sum d_h (from LengthReg) + d_h_dur (from DurationPredictor) directly on GPU, then
-        // enc_norm + Encoder stack
-        let b_denc_pre = dev.buffer_from_slice(&vec![0.0f32; p_rows * d])?;
-        {
-            let mut enc = dev.begin_batch()?;
             audio.axpby(
                 &mut enc,
                 b_dh.view(),
@@ -1529,21 +1530,25 @@ impl<B: Backend> AcousticMini<B> {
                 0.0,
                 0.0,
             )?;
+            Self::encode_tf_stack_bwd(
+                &mut enc,
+                audio,
+                self.cfg,
+                &self.enc,
+                enc_pool,
+                b_denc_pre.view(),
+                b_pmask.view(),
+                batch,
+                p_len,
+            )?;
             enc.commit_and_wait()?;
         }
-        let d_x0 = Self::run_tf_stack_bwd_pooled(
-            dev,
-            audio,
-            self.cfg,
-            &self.enc,
-            enc_pool,
-            &b_denc_pre,
-            pmask,
-            batch,
-            p_len,
-        )?;
 
-        // 9. Scatter gradients into emb.g and domain_emb.g (encoder + decoder contributions)
+        // Scatter gradients into emb.g and domain_emb.g in-place (zero reallocation!)
+        let mut d_dec_in: Vec<f32> = dec_pool.b_dcur.to_vec()?;
+        d_dec_in.truncate(t_rows * d);
+        let mut d_x0: Vec<f32> = enc_pool.b_dcur.to_vec()?;
+        d_x0.truncate(p_rows * d);
         let mut d_emb = vec![0.0f32; self.cfg.vocab * d];
         let mut d_dom = vec![0.0f32; 2 * d];
         for (b, &dom_u32) in domains.iter().enumerate().take(batch) {
@@ -1564,10 +1569,8 @@ impl<B: Backend> AcousticMini<B> {
                 }
             }
         }
-        // Upload emb.g and domain_emb.g
-        // (Write into existing .g buffers via buffer copy)
-        self.emb.g = dev.buffer_from_slice(&d_emb)?;
-        self.domain_emb.g = dev.buffer_from_slice(&d_dom)?;
+        dev.write_device_slice(&mut self.emb.g, &d_emb)?;
+        dev.write_device_slice(&mut self.domain_emb.g, &d_dom)?;
 
         Ok((mel_pred, log_dur))
     }
@@ -1585,34 +1588,25 @@ impl<B: Backend> AcousticMini<B> {
     ) -> Result<(Vec<f32>, Vec<u32>)> {
         let p_len = ids.len();
         let d = self.cfg.dim;
-        let emb_w = self.emb.read_w()?;
-        let dom_w = self.domain_emb.read_w()?;
-        let mut x0 = vec![0.0f32; p_len * d];
-        for (p, &tok) in ids.iter().enumerate() {
-            for c in 0..d {
-                x0[p * d + c] = emb_w[tok as usize * d + c] + dom_w[domain as usize * d + c];
-            }
-        }
+        let dev_f32 =
+            |n: usize| dev.alloc_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Device);
+        let host_f32 = |n: usize| {
+            dev.alloc_zeroed_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Host)
+        };
+        let domains = [domain];
         let pmask = vec![1.0f32; p_len];
-        Self::run_tf_stack_fwd_pooled(
-            dev,
-            audio,
-            self.cfg,
-            &self.dummy_bias,
-            &self.enc,
-            &mut self.enc_pool,
-            &x0,
-            &pmask,
-            1,
-            p_len,
-        )?;
+        let b_ids = dev.device_buffer_from_slice(ids)?;
+        let b_domains = dev.device_buffer_from_slice(&domains)?;
+        let b_pmask = dev.device_buffer_from_slice(&pmask)?;
+
+        Self::ensure_tf_pool(dev, self.cfg, self.enc.len(), &mut self.enc_pool, 1, p_len)?;
         let enc_pool = self
             .enc_pool
             .as_ref()
             .ok_or_else(|| crate::error::AudioTrainError::InvalidArg("missing enc_pool".into()))?;
         let b_enc_pre = &enc_pool.x_bufs[self.enc.len()];
-        let b_enc_rs = dev.buffer_from_slice(&vec![0.0f32; p_len])?;
-        let b_h = dev.buffer_from_slice(&vec![0.0f32; p_len * d])?;
+        let b_enc_rs = dev_f32(p_len)?;
+        let b_h = dev_f32(p_len * d)?;
         let p_c = Im2Col1dParams {
             batch: 1,
             t_in: p_len as u32,
@@ -1623,19 +1617,41 @@ impl<B: Backend> AcousticMini<B> {
             dilation: 1,
             t_out: p_len as u32,
         };
-        let b_c1_col = dev.buffer_from_slice(&vec![0.0f32; p_len * d * 3])?;
-        let b_c1_out = dev.buffer_from_slice(&vec![0.0f32; p_len * d])?;
-        let b_n1_rs = dev.buffer_from_slice(&vec![0.0f32; p_len])?;
-        let b_n1_out = dev.buffer_from_slice(&vec![0.0f32; p_len * d])?;
-        let b_s1_out = dev.buffer_from_slice(&vec![0.0f32; p_len * d])?;
-        let b_c2_col = dev.buffer_from_slice(&vec![0.0f32; p_len * d * 3])?;
-        let b_c2_out = dev.buffer_from_slice(&vec![0.0f32; p_len * d])?;
-        let b_n2_rs = dev.buffer_from_slice(&vec![0.0f32; p_len])?;
-        let b_n2_out = dev.buffer_from_slice(&vec![0.0f32; p_len * d])?;
-        let b_s2_out = dev.buffer_from_slice(&vec![0.0f32; p_len * d])?;
-        let b_ld = dev.buffer_from_slice(&vec![0.0f32; p_len])?;
+        let b_c1_col = dev_f32(p_len * d * 3)?;
+        let b_c1_out = dev_f32(p_len * d)?;
+        let b_n1_rs = dev_f32(p_len)?;
+        let b_n1_out = dev_f32(p_len * d)?;
+        let b_s1_out = dev_f32(p_len * d)?;
+        let b_c2_col = dev_f32(p_len * d * 3)?;
+        let b_c2_out = dev_f32(p_len * d)?;
+        let b_n2_rs = dev_f32(p_len)?;
+        let b_n2_out = dev_f32(p_len * d)?;
+        let b_s2_out = dev_f32(p_len * d)?;
+        let b_ld = host_f32(p_len)?;
         {
-            let mut enc = dev.begin_batch()?;
+            let mut enc = dev.begin_unretained_batch()?;
+            audio.embed_dom_fwd(
+                &mut enc,
+                self.emb.w.view(),
+                self.domain_emb.w.view(),
+                b_ids.view(),
+                b_domains.view(),
+                enc_pool.x_bufs[0].view(),
+                1,
+                p_len,
+                d,
+            )?;
+            Self::encode_tf_stack_fwd(
+                &mut enc,
+                audio,
+                self.cfg,
+                &self.dummy_bias,
+                &self.enc,
+                enc_pool,
+                b_pmask.view(),
+                1,
+                p_len,
+            )?;
             audio.rmsnorm_fwd(
                 &mut enc,
                 b_enc_pre.view(),
@@ -1717,24 +1733,40 @@ impl<B: Backend> AcousticMini<B> {
             .map(|&v| v.clamp(0.0, 4.5).exp().round().max(1.0) as u32)
             .collect();
         let (t_len, lr_idx, _, pos_feat) = build_length_reg_tables(&dur, 1, p_len);
-        let b_idx = dev.buffer_from_slice(&lr_idx)?;
-        let b_hexp = dev.buffer_from_slice(&vec![0.0f32; t_len * d])?;
-        let b_pos = dev.buffer_from_slice(&pos_feat)?;
+        let fmask = vec![1.0f32; t_len];
+        let b_idx = dev.device_buffer_from_slice(&lr_idx)?;
+        let b_pos = dev.device_buffer_from_slice(&pos_feat)?;
+        let b_fmask = dev.device_buffer_from_slice(&fmask)?;
         let lr_p = LengthRegParams {
             batch: 1,
             p_len: p_len as u32,
             t_len: t_len as u32,
             dim: d as u32,
         };
+        Self::ensure_tf_pool(dev, self.cfg, self.dec.len(), &mut self.dec_pool, 1, t_len)?;
+        let dec_pool = self
+            .dec_pool
+            .as_ref()
+            .ok_or_else(|| crate::error::AudioTrainError::InvalidArg("missing dec_pool".into()))?;
+        let b_dec_pre = &dec_pool.x_bufs[self.dec.len()];
+        let b_dec_rs = dev_f32(t_len)?;
+        let b_dec_n = dev_f32(t_len * d)?;
+        let b_mel = host_f32(t_len * self.cfg.n_mel)?;
         {
-            let mut enc = dev.begin_batch()?;
-            audio.len_reg_fwd(&mut enc, b_h.view(), b_idx.view(), b_hexp.view(), lr_p)?;
+            let mut enc = dev.begin_unretained_batch()?;
+            audio.len_reg_fwd(
+                &mut enc,
+                b_h.view(),
+                b_idx.view(),
+                dec_pool.x_bufs[0].view(),
+                lr_p,
+            )?;
             audio.gemm_nt(
                 &mut enc,
                 b_pos.view(),
                 self.pos_proj_w.w.view(),
                 self.pos_proj_b.w.view(),
-                b_hexp.view(),
+                dec_pool.x_bufs[0].view(),
                 t_len,
                 4,
                 d,
@@ -1742,37 +1774,26 @@ impl<B: Backend> AcousticMini<B> {
                 1.0,
                 1.0,
             )?;
-            enc.commit_and_wait()?;
-        }
-        let mut dec_in: Vec<f32> = b_hexp.to_vec()?;
-        for t in 0..t_len {
-            for c in 0..d {
-                dec_in[t * d + c] += dom_w[domain as usize * d + c];
-            }
-        }
-        let fmask = vec![1.0f32; t_len];
-        Self::run_tf_stack_fwd_pooled(
-            dev,
-            audio,
-            self.cfg,
-            &self.dummy_bias,
-            &self.dec,
-            &mut self.dec_pool,
-            &dec_in,
-            &fmask,
-            1,
-            t_len,
-        )?;
-        let dec_pool = self
-            .dec_pool
-            .as_ref()
-            .ok_or_else(|| crate::error::AudioTrainError::InvalidArg("missing dec_pool".into()))?;
-        let b_dec_pre = &dec_pool.x_bufs[self.dec.len()];
-        let b_dec_rs = dev.buffer_from_slice(&vec![0.0f32; t_len])?;
-        let b_dec_n = dev.buffer_from_slice(&vec![0.0f32; t_len * d])?;
-        let b_mel = dev.buffer_from_slice(&vec![0.0f32; t_len * self.cfg.n_mel])?;
-        {
-            let mut enc = dev.begin_batch()?;
+            audio.add_dom(
+                &mut enc,
+                self.domain_emb.w.view(),
+                b_domains.view(),
+                dec_pool.x_bufs[0].view(),
+                1,
+                t_len,
+                d,
+            )?;
+            Self::encode_tf_stack_fwd(
+                &mut enc,
+                audio,
+                self.cfg,
+                &self.dummy_bias,
+                &self.dec,
+                dec_pool,
+                b_fmask.view(),
+                1,
+                t_len,
+            )?;
             audio.rmsnorm_fwd(
                 &mut enc,
                 b_dec_pre.view(),

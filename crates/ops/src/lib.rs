@@ -22,9 +22,10 @@ pub mod metal;
 pub mod train;
 
 pub use audio::{
-    AudioGemmParams, AudioRopeParams, AudioSdpaParams, Conv1dDwParams, ElemParams, Im2Col1dParams,
-    Im2Col2dParams, ImplicitConv2dParams, Layout4dParams, LengthRegParams, MelCropParams,
-    NormParams, Pad1dParams, PowerSpecParams, ResScaleParams, SharedAudioOps, SpecLossParams,
+    AudioAdamWParams, AudioGemmParams, AudioRopeParams, AudioSdpaParams, Conv1dDwParams,
+    ElemParams, EmbedDomParams, GradScaleParams, Im2Col1dParams, Im2Col2dParams,
+    ImplicitConv2dParams, Layout4dParams, LengthRegParams, MelCropParams, NormParams, Pad1dParams,
+    ParamNormParams, PowerSpecParams, ResScaleParams, SharedAudioOps, SpecLossParams,
     SplitKGemmParams, StftParams, VocosHeadParams, WeightNormParams,
 };
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};

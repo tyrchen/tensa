@@ -23,7 +23,8 @@ pub use data::{AudioExample, load_tcdat, write_wav_24k};
 pub use disc::{CombinedDisc, DiscWorkspace};
 pub use error::{AudioTrainError, Result};
 pub use param::{
-    AdamWWorkspace, GpuParam, adamw_clip_step, read_f32_tensor, save_params_safetensors,
+    AdamWWorkspace, DeviceAdamWWorkspace, GpuParam, adamw_clip_step, read_f32_tensor,
+    save_params_safetensors,
 };
 pub use spectral::{
     GpuMelExtractor, GpuMultiResSpecLoss, HOP, MEL_NFFT, MelWorkspace, N_MEL, SR,
