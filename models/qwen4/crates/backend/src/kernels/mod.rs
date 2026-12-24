@@ -45,6 +45,91 @@ const ARGMAX_MULTIBLOCK_BLOCKS: u32 = 128;
 /// reduces all tiles in one 256-thread pass; 256 TGs x 4 SGs = 1,024 SGs saturating M5 Pro/Max).
 const LM_HEAD_ARGMAX_TILES: u32 = 256;
 
+/// Optional Metal 4.1+ & P4 advanced kernels (`clade:DES-476` P4):
+/// - 16-row WY block-matrix GDN prefill (`simdgroup_float8x8`, portable M1-M5+)
+/// - Two-stage chunked exact 8-bit radix QSA Top-K (`> 32K` / `> 131K` / `1M` ctx)
+/// - Opt-in (`TENSA_CHAINED_MOE=1`) deadlock-free Metal 4.1 chained NAX MoE
+#[derive(Debug)]
+struct P4AdvancedKernels<B: Backend> {
+    gdn_wy_solve: Option<B::Kernel>,
+    gdn_wy_scan: Option<B::Kernel>,
+    gdn_wy_sol_buf: Option<B::Buffer>,
+    use_gdn_wy: bool,
+    qsa_topk_chunk_s1: Option<B::Kernel>,
+    qsa_topk_chunk_s2: Option<B::Kernel>,
+    qsa_chunk_scores: Option<B::Buffer>,
+    qsa_chunk_ids: Option<B::Buffer>,
+    moe_chained_zero: Option<B::Kernel>,
+    moe_chained_nax: Option<B::Kernel>,
+    moe_chained_sync: Option<B::Buffer>,
+    use_chained_moe: bool,
+}
+
+impl<B: Backend> P4AdvancedKernels<B> {
+    const GDN_WY_MAX_HV: usize = 32;
+    const GDN_WY_MAX_BLKS: usize = 64; // covers up to S = 1024 prefill chunks!
+    const GDN_WY_SOL_FLOATS: usize = 544;
+    const QSA_CHUNK_MAX_S: usize = 64;
+    const QSA_CHUNK_MAX_CHUNKS: usize = 64;
+    const QSA_CHUNK_TOPK: usize = 512;
+
+    fn load(dev: &B, lib: &B::Library) -> Result<Self> {
+        let gdn_wy_solve = lib.kernel("gdn_wy_solve_blk16_native").ok();
+        // Prefer Metal 4.1 hardware NAX block scan (`gdn_wy_scan_blk16_nax`); on Metal 3 stay on
+        // the faster P2 `gdn_tree4` recurrence (`gdn_wy_scan` is `None`).
+        let gdn_wy_scan = lib.kernel("gdn_wy_scan_blk16_nax").ok();
+        let use_gdn_wy = !std::env::var("TENSA_GDN_WY")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+        let gdn_wy_sol_buf = if gdn_wy_solve.is_some() && gdn_wy_scan.is_some() {
+            let elems = Self::GDN_WY_MAX_HV * Self::GDN_WY_MAX_BLKS * Self::GDN_WY_SOL_FLOATS;
+            Some(dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?)
+        } else {
+            None
+        };
+
+        let qsa_topk_chunk_s1 = lib.kernel("qsa_indexer_topk_chunk_stage1_native").ok();
+        let qsa_topk_chunk_s2 = lib.kernel("qsa_indexer_topk_chunk_stage2_native").ok();
+        let (qsa_chunk_scores, qsa_chunk_ids) = if qsa_topk_chunk_s1.is_some()
+            && qsa_topk_chunk_s2.is_some()
+        {
+            let elems = Self::QSA_CHUNK_MAX_S * Self::QSA_CHUNK_MAX_CHUNKS * Self::QSA_CHUNK_TOPK;
+            (
+                Some(dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?),
+                Some(dev.alloc_zeroed_buffer(elems * 4, Placement::Device)?),
+            )
+        } else {
+            (None, None)
+        };
+
+        let moe_chained_zero = lib.kernel("moe_chained_zero_sync_native").ok();
+        let moe_chained_nax = lib.kernel("moe_chained_grouped_nax_4b").ok();
+        let use_chained_moe = std::env::var("TENSA_CHAINED_MOE")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let moe_chained_sync = if moe_chained_zero.is_some() && moe_chained_nax.is_some() {
+            Some(dev.alloc_zeroed_buffer(3 * 256 * 4, Placement::Device)?)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            gdn_wy_solve,
+            gdn_wy_scan,
+            gdn_wy_sol_buf,
+            use_gdn_wy,
+            qsa_topk_chunk_s1,
+            qsa_topk_chunk_s2,
+            qsa_chunk_scores,
+            qsa_chunk_ids,
+            moe_chained_zero,
+            moe_chained_nax,
+            moe_chained_sync,
+            use_chained_moe,
+        })
+    }
+}
+
 /// Optional equal-width `W <= 8` speculative tree-verify & indexed-row commit kernels
 /// (`clade:DES-476` P3). Loaded via `.ok()?` so Metal 3/4/4.1 enable tree verify automatically
 /// while backends without tree shaders gracefully stay on chain verification.
@@ -326,6 +411,8 @@ pub struct Qwen4Kernels<B: Backend> {
     /// Optional equal-width `W <= 8` speculative tree-verify & indexed-row commit kernels
     /// (`clade:DES-476` P3).
     spec_tree: Option<SpecTreeKernels<B>>,
+    /// P4 advanced kernels: TB=12 GDN prefill, 2-stage chunked QSA Top-K, opt-in chained NAX MoE.
+    p4: P4AdvancedKernels<B>,
     /// Zeroed device completion counters `[FUSED_ATOMIC_MAX_S]` (u32) for `moe_router_topk_fused`.
     moe_router_done: Option<B::Buffer>,
     /// Scratch partial max values `[FUSED_ATOMIC_MAX_S, ARGMAX_MULTIBLOCK_BLOCKS]` (f32).
@@ -352,6 +439,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         let mxfp = MxfpKernels::load(dev, &lib);
         let dflash2 = DFlash2Kernels::load(&lib);
         let spec_tree = SpecTreeKernels::load(&lib);
+        let p4 = P4AdvancedKernels::load(dev, &lib)?;
         let (hc_inject_norm_down, hc_inject_norm_f32_down, hc_up_post_mix_presilu) =
             if tuning.fuse_hc_inject_norm_down {
                 (
@@ -780,6 +868,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             moe_shared_fused_small_m,
             batched_slots,
             spec_tree,
+            p4,
             moe_router_done,
             argmax_partial_vals,
             argmax_partial_idxs,
@@ -4243,6 +4332,43 @@ impl<B: Backend> Qwen4Kernels<B> {
             batch.set_bytes(8, &params)?;
             batch.dispatch_threads((32, dn_grid_y, grid_z), (32, 4, 1))?;
             batch.barrier()?;
+        } else if self.p4.use_chained_moe
+            && params.e <= 256
+            && let (Some(zero_k), Some(chain_k), Some(sync_buf)) = (
+                &self.p4.moe_chained_zero,
+                &self.p4.moe_chained_nax,
+                &self.p4.moe_chained_sync,
+            )
+        {
+            // Opt-in Metal 4.1 deadlock-free chained NAX MoE (`TENSA_CHAINED_MOE=1`,
+            // `clade:DES-476` P4): eliminates the chip-wide barrier between `gate_up` and `down`!
+            batch.set_kernel(zero_k)?;
+            batch.set_buffer(0, sync_buf.view())?;
+            batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+            batch.barrier()?;
+
+            let gu_tiles = (params.i as usize).div_ceil(64);
+            let dn_tiles = (params.d as usize).div_ceil(64);
+            batch.set_kernel(chain_k)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, expert_offsets)?;
+            batch.set_buffer(2, sorted_slots)?;
+            batch.set_buffer(3, top_weights)?;
+            batch.set_buffer(4, gate_w)?;
+            batch.set_buffer(5, gate_s)?;
+            batch.set_buffer(6, gate_b)?;
+            batch.set_buffer(7, up_w)?;
+            batch.set_buffer(8, up_s)?;
+            batch.set_buffer(9, up_b)?;
+            batch.set_buffer(10, down_w)?;
+            batch.set_buffer(11, down_s)?;
+            batch.set_buffer(12, down_b)?;
+            batch.set_buffer(13, inter_buf)?;
+            batch.set_buffer(14, expert_out_buf)?;
+            batch.set_buffer(15, sync_buf.view())?;
+            batch.set_bytes(16, &params)?;
+            batch.dispatch_threadgroups((gu_tiles.max(dn_tiles), 1, grid_z), (32, 4, 1))?;
+            batch.barrier()?;
         } else {
             // 2. Expert-grouped tiled fused `gate_proj + up_proj + SwiGLU` (`TM=32, BN=64, BK=64`).
             batch.set_kernel(&self.moe_grouped_gate_up_4b)?;
@@ -5194,6 +5320,39 @@ impl<B: Backend> Qwen4Kernels<B> {
         state_out: B::View<'_>,
         params: GdnParams,
     ) -> Result<()> {
+        let n_blks = (params.s as usize).div_ceil(16);
+        if self.p4.use_gdn_wy
+            && params.s >= 32
+            && params.d == 128
+            && (params.hv as usize) <= P4AdvancedKernels::<B>::GDN_WY_MAX_HV
+            && n_blks <= P4AdvancedKernels::<B>::GDN_WY_MAX_BLKS
+            && let (Some(solve_k), Some(scan_k), Some(sol_buf)) = (
+                &self.p4.gdn_wy_solve,
+                &self.p4.gdn_wy_scan,
+                &self.p4.gdn_wy_sol_buf,
+            )
+        {
+            batch.set_kernel(solve_k)?;
+            batch.set_buffer(0, q_buf)?;
+            batch.set_buffer(1, k_buf)?;
+            batch.set_buffer(2, g_buf)?;
+            batch.set_buffer(3, beta_buf)?;
+            batch.set_buffer(4, sol_buf.view())?;
+            batch.set_bytes(5, &params)?;
+            batch.dispatch_threadgroups((params.hk as usize, n_blks, 1), (128, 1, 1))?;
+            batch.barrier()?;
+
+            batch.set_kernel(scan_k)?;
+            batch.set_buffer(0, q_buf)?;
+            batch.set_buffer(1, k_buf)?;
+            batch.set_buffer(2, v_buf)?;
+            batch.set_buffer(3, sol_buf.view())?;
+            batch.set_buffer(4, state_in)?;
+            batch.set_buffer(5, y_buf)?;
+            batch.set_buffer(6, state_out)?;
+            batch.set_bytes(7, &params)?;
+            return batch.dispatch_threadgroups((4, params.hv as usize, 1), (128, 1, 1));
+        }
         batch.set_kernel(&self.gdn_step)?;
         batch.set_buffer(0, q_buf)?;
         batch.set_buffer(1, k_buf)?;
@@ -5206,6 +5365,130 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(8, &params)?;
         let dv_groups = (params.d as usize).div_ceil(4);
         batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Directly invokes baseline (non-pipelined) FP32/INT8 GDN step for A/B parity tests.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step_baseline_typed(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_buf: B::View<'_>,
+        v_buf: B::View<'_>,
+        g_buf: B::View<'_>,
+        beta_buf: B::View<'_>,
+        state_in: B::View<'_>,
+        y_buf: B::View<'_>,
+        state_out: B::View<'_>,
+        params: GdnParams,
+        state_mode: u8,
+    ) -> Result<()> {
+        let kern = if state_mode == 2 {
+            &self.gdn_step_int8
+        } else {
+            &self.gdn_step
+        };
+        batch.set_kernel(kern)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_buf)?;
+        batch.set_buffer(2, v_buf)?;
+        batch.set_buffer(3, g_buf)?;
+        batch.set_buffer(4, beta_buf)?;
+        batch.set_buffer(5, state_in)?;
+        batch.set_buffer(6, y_buf)?;
+        batch.set_buffer(7, state_out)?;
+        batch.set_bytes(8, &params)?;
+        let dv_groups = (params.d as usize).div_ceil(4);
+        batch.dispatch_threads((32, dv_groups, params.hv as usize), (32, 4, 1))
+    }
+
+    /// Returns `true` when 16-row WY block-matrix GDN prefill kernels are loaded.
+    #[must_use]
+    pub const fn has_gdn_wy_blk16(&self) -> bool {
+        self.p4.gdn_wy_solve.is_some() && self.p4.gdn_wy_scan.is_some()
+    }
+
+    /// Returns `true` when opt-in Metal 4.1 deadlock-free chained NAX MoE is loaded.
+    #[must_use]
+    pub const fn has_chained_moe_nax(&self) -> bool {
+        self.p4.moe_chained_nax.is_some()
+    }
+
+    /// Returns `true` when 2-stage chunked exact radix QSA Top-K is loaded.
+    #[must_use]
+    pub const fn has_qsa_topk_chunked(&self) -> bool {
+        self.p4.qsa_topk_chunk_s1.is_some() && self.p4.qsa_topk_chunk_s2.is_some()
+    }
+
+    /// Directly invokes Metal 4.1 deadlock-free chained NAX grouped MoE (`gate+up+SwiGLU` ->
+    /// coherent handoff -> `down_proj * top_weights`) for parity/stress tests (`clade:DES-476` P4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if chained NAX MoE is unavailable (e.g. Metal 3).
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_chained_grouped_nax_4b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        expert_offsets: B::View<'_>,
+        sorted_slots: B::View<'_>,
+        top_weights: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        inter_buf: B::View<'_>,
+        expert_out_buf: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let (Some(zero_k), Some(chain_k), Some(sync_buf)) = (
+            &self.p4.moe_chained_zero,
+            &self.p4.moe_chained_nax,
+            &self.p4.moe_chained_sync,
+        ) else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_chained_grouped_nax_4b",
+                reason: "Metal 4.1 chained NAX MoE unavailable on this backend/tier".to_owned(),
+            });
+        };
+        let grid_z =
+            (params.e as usize).min((params.s as usize).saturating_mul(params.top_k as usize));
+        batch.set_kernel(zero_k)?;
+        batch.set_buffer(0, sync_buf.view())?;
+        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+
+        let gu_tiles = (params.i as usize).div_ceil(64);
+        let dn_tiles = (params.d as usize).div_ceil(64);
+        batch.set_kernel(chain_k)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, expert_offsets)?;
+        batch.set_buffer(2, sorted_slots)?;
+        batch.set_buffer(3, top_weights)?;
+        batch.set_buffer(4, gate_w)?;
+        batch.set_buffer(5, gate_s)?;
+        batch.set_buffer(6, gate_b)?;
+        batch.set_buffer(7, up_w)?;
+        batch.set_buffer(8, up_s)?;
+        batch.set_buffer(9, up_b)?;
+        batch.set_buffer(10, down_w)?;
+        batch.set_buffer(11, down_s)?;
+        batch.set_buffer(12, down_b)?;
+        batch.set_buffer(13, inter_buf)?;
+        batch.set_buffer(14, expert_out_buf)?;
+        batch.set_buffer(15, sync_buf.view())?;
+        batch.set_bytes(16, &params)?;
+        batch.dispatch_threadgroups((gu_tiles.max(dn_tiles), 1, grid_z), (32, 4, 1))
     }
 
     /// Whether the FP16-storage / FP32-compute DeltaNet kernels are available on this backend.
@@ -5907,10 +6190,93 @@ impl<B: Backend> Qwen4Kernels<B> {
         tok_indices: B::View<'_>,
         idx_params: IndexerParams,
     ) -> Result<()> {
+        if idx_params.n_blocks > 8192
+            && (idx_params.s as usize) <= P4AdvancedKernels::<B>::QSA_CHUNK_MAX_S
+            && (idx_params.block_topk as usize) <= P4AdvancedKernels::<B>::QSA_CHUNK_TOPK
+            && self.has_qsa_topk_chunked()
+        {
+            return self.qsa_indexer_topk_chunked(batch, block_scores, tok_indices, idx_params);
+        }
         batch.set_kernel(&self.qsa_indexer_topk)?;
         batch.set_buffer(0, block_scores)?;
         batch.set_buffer(1, tok_indices)?;
         batch.set_bytes(2, &idx_params)?;
+        batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))
+    }
+
+    /// Directly invokes 2-stage chunked exact 8-bit radix QSA Top-K (`clade:DES-476` P4) for
+    /// long-context (`> 32K` / `> 131K` / `1M` ctx) selection and unit parity verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if chunked Top-K kernels are unavailable or
+    /// parameters exceed scratch capacity.
+    pub fn qsa_indexer_topk_chunked(
+        &self,
+        batch: &mut B::Batch,
+        block_scores: B::View<'_>,
+        tok_indices: B::View<'_>,
+        idx_params: IndexerParams,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaChunkTopkParams {
+            s: u32,
+            n_blocks: u32,
+            prev_offset: u32,
+            r: u32,
+            block_topk: u32,
+            chunk_blocks: u32,
+            n_chunks: u32,
+            pad0: u32,
+        }
+        let (Some(s1), Some(s2), Some(ch_sc), Some(ch_id)) = (
+            &self.p4.qsa_topk_chunk_s1,
+            &self.p4.qsa_topk_chunk_s2,
+            &self.p4.qsa_chunk_scores,
+            &self.p4.qsa_chunk_ids,
+        ) else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexer_topk_chunked",
+                reason: "chunked QSA Top-K kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let chunk_blocks = 4096_u32;
+        let n_chunks = idx_params.n_blocks.div_ceil(chunk_blocks).max(1);
+        if (idx_params.s as usize) > P4AdvancedKernels::<B>::QSA_CHUNK_MAX_S
+            || (n_chunks as usize) > P4AdvancedKernels::<B>::QSA_CHUNK_MAX_CHUNKS
+            || (idx_params.block_topk as usize) > P4AdvancedKernels::<B>::QSA_CHUNK_TOPK
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexer_topk_chunked",
+                reason: format!(
+                    "chunked Top-K exceeds scratch: s={} n_chunks={} topk={}",
+                    idx_params.s, n_chunks, idx_params.block_topk
+                ),
+            });
+        }
+        let cp = QsaChunkTopkParams {
+            s: idx_params.s,
+            n_blocks: idx_params.n_blocks,
+            prev_offset: idx_params.prev_offset,
+            r: idx_params.r,
+            block_topk: idx_params.block_topk,
+            chunk_blocks,
+            n_chunks,
+            pad0: 0,
+        };
+        batch.set_kernel(s1)?;
+        batch.set_buffer(0, block_scores)?;
+        batch.set_buffer(1, ch_sc.view())?;
+        batch.set_buffer(2, ch_id.view())?;
+        batch.set_bytes(3, &cp)?;
+        batch.dispatch_threadgroups((n_chunks as usize, idx_params.s as usize, 1), (256, 1, 1))?;
+        batch.barrier()?;
+        batch.set_kernel(s2)?;
+        batch.set_buffer(0, ch_sc.view())?;
+        batch.set_buffer(1, ch_id.view())?;
+        batch.set_buffer(2, tok_indices)?;
+        batch.set_bytes(3, &cp)?;
         batch.dispatch_threadgroups((idx_params.s as usize, 1, 1), (256, 1, 1))
     }
 

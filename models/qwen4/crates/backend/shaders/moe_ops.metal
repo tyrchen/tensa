@@ -2932,3 +2932,373 @@ kernel void moe_down_combine_qmv_4b_paged(
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// 11. Opt-in Deadlock-Free Chained Metal 4.1 NAX Grouped MoE (`clade:DES-476` P4,
+//     gated by `TENSA_CHAINED_MOE=1` and `__METAL_VERSION__ >= 400`).
+//     Eliminates the chip-wide barrier between `moe_grouped_gate_up_swiglu_4b` and
+//     `moe_grouped_down_4b` using oxil's `PENDING(0)/READY(1)/GIVEN_UP(2)` adoption protocol!
+// ---------------------------------------------------------------------------
+
+#if __METAL_VERSION__ >= 400
+
+constant constexpr uint kMoeChainedMaxExperts = 256u;
+constant constexpr uint kMoeChainedSpinBudget = 256u;
+
+inline bool moe_chained_p1_arrive(
+    device atomic_uint* st_ptr,
+    device atomic_uint* p1_done,
+    uint p1_tiles,
+    uint tid,
+    threadgroup uint& ctrl_s
+) {
+    threadgroup_barrier(mem_flags::mem_device);
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    if (tid == 0u) {
+        uint prev = atomic_fetch_add_explicit(p1_done, 1u, memory_order_relaxed);
+        ctrl_s = (prev + 1u == p1_tiles)
+            ? ((atomic_exchange_explicit(st_ptr, 1u, memory_order_relaxed) == 2u) ? 2u : 1u)
+            : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return ctrl_s == 2u;
+}
+
+inline bool moe_chained_p2_wait(
+    device atomic_uint* st_ptr,
+    uint spin_budget,
+    uint tid,
+    threadgroup uint& ctrl_s
+) {
+    if (tid == 0u) {
+        uint st = atomic_load_explicit(st_ptr, memory_order_relaxed);
+        for (uint sp = 0u; st == 0u && sp < spin_budget; ++sp) {
+            st = atomic_load_explicit(st_ptr, memory_order_relaxed);
+        }
+        while (st == 0u) {
+            if (atomic_compare_exchange_weak_explicit(
+                    st_ptr, &st, 2u, memory_order_relaxed, memory_order_relaxed)) {
+                st = 2u;
+                break;
+            }
+        }
+        ctrl_s = (st == 1u) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return ctrl_s != 0u;
+}
+
+// Tiny 1-TG zeroing pass for `sync_buf[3 * 256]` (state, p1_done, p2_next).
+kernel void moe_chained_zero_sync_native(
+    device atomic_uint* sync_buf [[buffer(0)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    for (uint i = tid; i < 3u * kMoeChainedMaxExperts; i += 256u) {
+        atomic_store_explicit(&sync_buf[i], 0u, memory_order_relaxed);
+    }
+}
+
+// Single-launch deadlock-free chained Metal 4.1 NAX MoE (`gate+up+SwiGLU` -> coherent L2 handoff
+// -> `down_proj * top_weights`).
+// Grid (threadgroups): (max(ceil(I/64), ceil(D/64)), 1, grid_z), Threadgroup: (32, 4, 1).
+kernel void moe_chained_grouped_nax_4b(
+    const device bfloat* x [[buffer(0)]],
+    const device uint* expert_offsets [[buffer(1)]],
+    const device uint* sorted_slots [[buffer(2)]],
+    const device float* top_weights [[buffer(3)]],
+    const device uchar* gate_w [[buffer(4)]],
+    const device bfloat* gate_s [[buffer(5)]],
+    const device bfloat* gate_b [[buffer(6)]],
+    const device uchar* up_w [[buffer(7)]],
+    const device bfloat* up_s [[buffer(8)]],
+    const device bfloat* up_b [[buffer(9)]],
+    const device uchar* down_w [[buffer(10)]],
+    const device bfloat* down_s [[buffer(11)]],
+    const device bfloat* down_b [[buffer(12)]],
+    device coherent(device) bfloat* inter_buf [[buffer(13)]],
+    device bfloat* expert_out [[buffer(14)]],
+    device atomic_uint* sync_buf [[buffer(15)]],
+    constant MoeParams& p [[buffer(16)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_idx [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint num_active = expert_offsets[p.E + 1u];
+    uint z = tgid.z;
+    if (z >= num_active || z >= kMoeChainedMaxExperts) {
+        return;
+    }
+    uint expert = expert_offsets[p.E + 2u + z];
+    if (expert >= p.E) {
+        return;
+    }
+    uint start = expert_offsets[expert];
+    uint end = expert_offsets[expert + 1u];
+    if (start >= end) {
+        return;
+    }
+
+    uint tid = sg_idx * 32u + lane;
+    uint sg_m = (sg_idx >> 1) * 16u;
+    uint sg_n = (sg_idx & 1u) * 32u;
+    uint gu_tiles = (p.I + MOE_NAX_BN - 1u) / MOE_NAX_BN;
+    uint dn_tiles = (p.D + MOE_NAX_BN - 1u) / MOE_NAX_BN;
+
+    alignas(16) threadgroup bfloat As[MOE_NAX_TM * MOE_NAX_STRIDE];
+    alignas(16) threadgroup bfloat Bs[MOE_NAX_BN * MOE_NAX_STRIDE];
+    threadgroup uint tok_ids[MOE_NAX_TM];
+    threadgroup uint slot_ids[MOE_NAX_TM];
+    threadgroup float slot_w[MOE_NAX_TM];
+    threadgroup uint tg_ctrl[4];
+
+    using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+        16, 32, 16,
+        false,
+        true,
+        true,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate
+    );
+    mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> mm_op;
+
+    device atomic_uint* st_ptr = sync_buf + z;
+    device atomic_uint* p1_done = sync_buf + kMoeChainedMaxExperts + z;
+    device atomic_uint* p2_next = sync_buf + 2u * kMoeChainedMaxExperts + z;
+
+    bool adopted = false;
+
+    // ---- Phase 1: `gate_proj + up_proj + SwiGLU` -> coherent `inter_buf` ----
+    if (tgid.x < gu_tiles) {
+        uint n_block = tgid.x * MOE_NAX_BN;
+        uint K = p.D;
+        uint g_shift = ctz(p.G);
+        uint n_groups = K >> g_shift;
+        size_t row_bytes = size_t(K) >> 1;
+        size_t expert_w_off = size_t(expert) * size_t(p.I) * row_bytes;
+        size_t expert_sb_off = size_t(expert) * size_t(p.I) * size_t(n_groups);
+
+        const device uchar* gw_base = gate_w + expert_w_off;
+        const device bfloat* gs_base = gate_s + expert_sb_off;
+        const device bfloat* gb_base = gate_b + expert_sb_off;
+        const device uchar* uw_base = up_w + expert_w_off;
+        const device bfloat* us_base = up_s + expert_sb_off;
+        const device bfloat* ub_base = up_b + expert_sb_off;
+
+        for (uint m0 = start; m0 < end; m0 += MOE_NAX_TM) {
+            uint cnt = min(MOE_NAX_TM, end - m0);
+            if (tid < cnt) {
+                uint slot = sorted_slots[m0 + tid];
+                slot_ids[tid] = slot;
+                tok_ids[tid] = slot / p.top_k;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            bool sg_active = (sg_m < cnt);
+
+            auto cg = mm_op.get_destination_cooperative_tensor<TgBf16Tensor, TgBf16Tensor, float>();
+            auto cu = mm_op.get_destination_cooperative_tensor<TgBf16Tensor, TgBf16Tensor, float>();
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < cg.get_capacity(); ++i) {
+                if (cg.is_valid_element(i)) {
+                    cg[i] = 0.0f;
+                    cu[i] = 0.0f;
+                }
+            }
+
+            for (uint k_base = 0u; k_base < K; k_base += MOE_NAX_BK) {
+                uint a_row = tid >> 2;
+                uint a_col4 = (tid & 3u) * 4u;
+                threadgroup bfloat4* dst4 =
+                    reinterpret_cast<threadgroup bfloat4*>(As + a_row * MOE_NAX_STRIDE);
+                if (a_row < cnt) {
+                    const device bfloat4* src4 = reinterpret_cast<const device bfloat4*>(
+                        x + size_t(tok_ids[a_row]) * size_t(K) + k_base
+                    );
+                    dst4[a_col4 + 0] = src4[a_col4 + 0];
+                    dst4[a_col4 + 1] = src4[a_col4 + 1];
+                    dst4[a_col4 + 2] = src4[a_col4 + 2];
+                    dst4[a_col4 + 3] = src4[a_col4 + 3];
+                } else {
+                    dst4[a_col4 + 0] = bfloat4(bfloat(0.0f));
+                    dst4[a_col4 + 1] = bfloat4(bfloat(0.0f));
+                    dst4[a_col4 + 2] = bfloat4(bfloat(0.0f));
+                    dst4[a_col4 + 3] = bfloat4(bfloat(0.0f));
+                }
+
+                load_b_tile_64x64_4b(
+                    gw_base, gs_base, gb_base, n_block, p.I, k_base, K, n_groups, p.G, row_bytes, tid, Bs
+                );
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg_active) {
+                    #pragma clang loop unroll(full)
+                    for (uint kk = 0u; kk < MOE_NAX_BK; kk += 16u) {
+                        auto a_sub = TgBf16Tensor(
+                            As + sg_m * MOE_NAX_STRIDE + kk,
+                            dextents<int, 2>(16, 16),
+                            array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                        );
+                        auto b_sub = TgBf16Tensor(
+                            Bs + sg_n * MOE_NAX_STRIDE + kk,
+                            dextents<int, 2>(16, 32),
+                            array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                        );
+                        mm_op.run(a_sub, b_sub, cg);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+
+                load_b_tile_64x64_4b(
+                    uw_base, us_base, ub_base, n_block, p.I, k_base, K, n_groups, p.G, row_bytes, tid, Bs
+                );
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg_active) {
+                    #pragma clang loop unroll(full)
+                    for (uint kk = 0u; kk < MOE_NAX_BK; kk += 16u) {
+                        auto a_sub = TgBf16Tensor(
+                            As + sg_m * MOE_NAX_STRIDE + kk,
+                            dextents<int, 2>(16, 16),
+                            array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                        );
+                        auto b_sub = TgBf16Tensor(
+                            Bs + sg_n * MOE_NAX_STRIDE + kk,
+                            dextents<int, 2>(16, 32),
+                            array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                        );
+                        mm_op.run(a_sub, b_sub, cu);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (sg_active) {
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < cg.get_capacity(); ++i) {
+                    if (cg.is_valid_element(i)) {
+                        auto coord = cg.get_multidimensional_index(i);
+                        uint col = n_block + sg_n + uint(coord[0]);
+                        uint t = sg_m + uint(coord[1]);
+                        if (t < cnt && col < p.I) {
+                            float gv = cg[i];
+                            float silu_g = gv / (1.0f + exp(-gv));
+                            inter_buf[size_t(slot_ids[t]) * size_t(p.I) + col] =
+                                bfloat(silu_g * cu[i]);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        adopted = moe_chained_p1_arrive(st_ptr, p1_done, gu_tiles, tid, tg_ctrl[0]);
+    }
+
+    if (!adopted && tgid.x >= dn_tiles) {
+        return;
+    }
+    if (!adopted && !moe_chained_p2_wait(st_ptr, kMoeChainedSpinBudget, tid, tg_ctrl[1])) {
+        return;
+    }
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+
+    // ---- Phase 2: Dynamic-claim `down_proj * top_weights` reading coherent `inter_buf` ----
+    uint K = p.I;
+    uint g_shift = ctz(p.G);
+    uint n_groups = K >> g_shift;
+    size_t row_bytes = size_t(K) >> 1;
+    size_t expert_w_off = size_t(expert) * size_t(p.D) * row_bytes;
+    size_t expert_sb_off = size_t(expert) * size_t(p.D) * size_t(n_groups);
+    const device uchar* dw_base = down_w + expert_w_off;
+    const device bfloat* ds_base = down_s + expert_sb_off;
+    const device bfloat* db_base = down_b + expert_sb_off;
+
+    for (;;) {
+        if (tid == 0u) {
+            tg_ctrl[2] = atomic_fetch_add_explicit(p2_next, 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint dt = tg_ctrl[2];
+        if (dt >= dn_tiles) {
+            break;
+        }
+        uint n_block = dt * MOE_NAX_BN;
+
+        for (uint m0 = start; m0 < end; m0 += MOE_NAX_TM) {
+            uint cnt = min(MOE_NAX_TM, end - m0);
+            if (tid < cnt) {
+                uint slot = sorted_slots[m0 + tid];
+                slot_ids[tid] = slot;
+                slot_w[tid] = top_weights[slot];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            bool sg_active = (sg_m < cnt);
+
+            auto cd = mm_op.get_destination_cooperative_tensor<TgBf16Tensor, TgBf16Tensor, float>();
+            #pragma clang loop unroll(full)
+            for (int i = 0; i < cd.get_capacity(); ++i) {
+                if (cd.is_valid_element(i)) {
+                    cd[i] = 0.0f;
+                }
+            }
+
+            for (uint k_base = 0u; k_base < K; k_base += MOE_NAX_BK) {
+                uint a_row = tid >> 2;
+                uint a_col = (tid & 3u) * 16u;
+                threadgroup bfloat* dst_row = As + a_row * MOE_NAX_STRIDE + a_col;
+                if (a_row < cnt) {
+                    size_t base = size_t(slot_ids[a_row]) * size_t(K) + k_base + a_col;
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 16u; ++i) {
+                        dst_row[i] = inter_buf[base + i];
+                    }
+                } else {
+                    #pragma clang loop unroll(full)
+                    for (uint i = 0u; i < 16u; ++i) {
+                        dst_row[i] = bfloat(0.0f);
+                    }
+                }
+
+                load_b_tile_64x64_4b(
+                    dw_base, ds_base, db_base, n_block, p.D, k_base, K, n_groups, p.G, row_bytes, tid, Bs
+                );
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                if (sg_active) {
+                    #pragma clang loop unroll(full)
+                    for (uint kk = 0u; kk < MOE_NAX_BK; kk += 16u) {
+                        auto a_sub = TgBf16Tensor(
+                            As + sg_m * MOE_NAX_STRIDE + kk,
+                            dextents<int, 2>(16, 16),
+                            array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                        );
+                        auto b_sub = TgBf16Tensor(
+                            Bs + sg_n * MOE_NAX_STRIDE + kk,
+                            dextents<int, 2>(16, 32),
+                            array<int, 2>{1, int(MOE_NAX_STRIDE)}
+                        );
+                        mm_op.run(a_sub, b_sub, cd);
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+
+            if (sg_active) {
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < cd.get_capacity(); ++i) {
+                    if (cd.is_valid_element(i)) {
+                        auto coord = cd.get_multidimensional_index(i);
+                        uint col = n_block + sg_n + uint(coord[0]);
+                        uint t = sg_m + uint(coord[1]);
+                        if (t < cnt && col < p.D) {
+                            expert_out[size_t(slot_ids[t]) * size_t(p.D) + col] =
+                                bfloat(cd[i] * slot_w[t]);
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        if (!adopted) {
+            break;
+        }
+    }
+}
+
+#endif // __METAL_VERSION__ >= 400

@@ -8513,6 +8513,7 @@ impl<B: Backend> Qwen4Model<B> {
                         }
                         batch.barrier()?;
                         // Stage 2: concurrent per-prompt `gdn_step_only`
+                        let multi_prompt = caches.len() > 1;
                         for (pi, cache) in caches.iter_mut().enumerate() {
                             let LayerCache::DeltaNet {
                                 conv_active,
@@ -8541,20 +8542,43 @@ impl<B: Backend> Qwen4Model<B> {
                                 use_sigmoid: u32::from(tc.gdn_use_sigmoid()),
                                 eps: tc.rms_norm_eps,
                             };
-                            self.pipes.gdn_step_only_typed(
-                                &mut batch,
-                                q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                                k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
-                                v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                                g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                beta_v
-                                    .subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
-                                recurrent_state.view(),
-                                gdn_y_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
-                                recurrent_state.view(),
-                                gp,
-                                self.gdn_state_dtype.storage_mode(),
-                            )?;
+                            if multi_prompt {
+                                self.pipes.gdn_step_baseline_typed(
+                                    &mut batch,
+                                    q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                    k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                    v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                    g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                    beta_v.subslice(
+                                        off * gdn_hv_f32_bytes,
+                                        len_u * gdn_hv_f32_bytes,
+                                    )?,
+                                    recurrent_state.view(),
+                                    gdn_y_v
+                                        .subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                    recurrent_state.view(),
+                                    gp,
+                                    self.gdn_state_dtype.storage_mode(),
+                                )?;
+                            } else {
+                                self.pipes.gdn_step_only_typed(
+                                    &mut batch,
+                                    q_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                    k_v.subslice(off * gdn_qk_row_bytes, len_u * gdn_qk_row_bytes)?,
+                                    v_v.subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                    g_v.subslice(off * gdn_hv_f32_bytes, len_u * gdn_hv_f32_bytes)?,
+                                    beta_v.subslice(
+                                        off * gdn_hv_f32_bytes,
+                                        len_u * gdn_hv_f32_bytes,
+                                    )?,
+                                    recurrent_state.view(),
+                                    gdn_y_v
+                                        .subslice(off * gdn_v_row_bytes, len_u * gdn_v_row_bytes)?,
+                                    recurrent_state.view(),
+                                    gp,
+                                    self.gdn_state_dtype.storage_mode(),
+                                )?;
+                            }
                         }
                         batch.barrier()?;
                         // Stage 3: packed stateless `gdn_norm_gated` (`S = total_s`)
