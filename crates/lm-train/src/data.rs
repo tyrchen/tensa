@@ -848,6 +848,165 @@ pub fn load_sft_dataset(
     Ok(out)
 }
 
+/// Reads raw JSON object rows from `.parquet` (file or directory of shards), `.csv`, `.tsv`,
+/// `.jsonl`, or a directory of structured shards for dataset cleaning and deduplication.
+///
+/// Returns `(total_input_rows, malformed_rows, valid_json_objects)`.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn extract_raw_sft_json_rows(
+    path: &Path,
+) -> Result<(usize, usize, Vec<serde_json::Value>)> {
+    if is_tok_safetensors_path(path) {
+        return Err(LmTrainError::InvalidInput(
+            "cannot export raw JSONL from a pre-tokenized `.tok.safetensors` cache; pass the \
+             original `.parquet`/`.jsonl`/`.csv` source"
+                .to_owned(),
+        ));
+    }
+    let pq_shards = collect_parquet_shards(path)?;
+    if !pq_shards.is_empty() {
+        let mut input_rows = 0_usize;
+        let mut malformed = 0_usize;
+        let mut rows = Vec::new();
+        for_each_parquet_row_json(path, |_idx, val| {
+            input_rows += 1;
+            if val.is_object() {
+                rows.push(val);
+            } else {
+                malformed += 1;
+            }
+            Ok(())
+        })?;
+        return Ok((input_rows, malformed, rows));
+    }
+
+    let meta = std::fs::metadata(path)?;
+    if meta.is_dir() {
+        let mut structured: Vec<PathBuf> = std::fs::read_dir(path)?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_file()
+                    && p.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        matches!(
+                            e.to_ascii_lowercase().as_str(),
+                            "jsonl" | "json" | "csv" | "tsv"
+                        )
+                    })
+            })
+            .collect();
+        structured.sort();
+        let mut total_in = 0_usize;
+        let mut total_bad = 0_usize;
+        let mut all_rows = Vec::new();
+        for shard in structured {
+            let (i, b, r) = extract_raw_sft_json_rows(&shard)?;
+            total_in = total_in.saturating_add(i);
+            total_bad = total_bad.saturating_add(b);
+            all_rows.extend(r);
+        }
+        return Ok((total_in, total_bad, all_rows));
+    }
+
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+
+    if matches!(ext.as_str(), "csv" | "tsv") {
+        let text = read_bounded_jsonl(path)?;
+        let delim = if ext == "tsv" { '\t' } else { ',' };
+        let table = parse_delimited_table(&text, delim);
+        let Some((header, data_rows)) = table.split_first() else {
+            return Ok((0, 0, Vec::new()));
+        };
+        let cols: Vec<String> = header
+            .iter()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .collect();
+        let find_col = |names: &[&str]| cols.iter().position(|c| names.contains(&c.as_str()));
+        let inst_col = find_col(&["instruction"]);
+        let input_col = find_col(&["input"]);
+        let prompt_col = find_col(&["prompt", "question", "user", "input"]);
+        let comp_col = find_col(&["completion", "output", "answer", "assistant", "response"]);
+        let text_col = find_col(&["text", "content"]);
+
+        let mut input_rows = 0_usize;
+        let mut malformed = 0_usize;
+        let mut out_rows = Vec::with_capacity(data_rows.len());
+        for row in data_rows {
+            input_rows += 1;
+            let cell = |idx: usize| row.get(idx).map(|s| s.as_str()).unwrap_or("").to_owned();
+            let obj = if let (Some(ic), Some(oc)) = (inst_col, comp_col) {
+                let inst = cell(ic);
+                let out_s = cell(oc);
+                if inst.trim().is_empty() || out_s.trim().is_empty() {
+                    malformed += 1;
+                    continue;
+                }
+                serde_json::json!({
+                    "instruction": inst,
+                    "input": input_col.map(cell).unwrap_or_default(),
+                    "output": out_s,
+                })
+            } else if let (Some(pc), Some(cc)) = (prompt_col, comp_col) {
+                let p = cell(pc);
+                let c = cell(cc);
+                if p.trim().is_empty() || c.trim().is_empty() {
+                    malformed += 1;
+                    continue;
+                }
+                serde_json::json!({"prompt": p, "completion": c})
+            } else if let Some(tc) = text_col {
+                let t = cell(tc);
+                if t.trim().is_empty() {
+                    malformed += 1;
+                    continue;
+                }
+                serde_json::json!({"text": t})
+            } else if row.len() >= 2 && !cell(0).trim().is_empty() && !cell(1).trim().is_empty() {
+                serde_json::json!({"prompt": cell(0), "completion": cell(1)})
+            } else {
+                malformed += 1;
+                continue;
+            };
+            out_rows.push(obj);
+        }
+        return Ok((input_rows, malformed, out_rows));
+    }
+
+    let text = read_bounded_jsonl(path)?;
+    let mut input_rows = 0_usize;
+    let mut malformed = 0_usize;
+    let mut out_rows = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        input_rows += 1;
+        match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(val) if val.is_object() => out_rows.push(val),
+            _ => malformed += 1,
+        }
+    }
+    Ok((input_rows, malformed, out_rows))
+}
+
+/// Tokenizes one raw SFT JSON object with no truncation (`max_seq_len = 0`) so cleaners can audit
+/// true sequence lengths and drop overlong rows when `--drop-truncated` is enabled.
+pub(crate) fn tokenize_raw_json_value(
+    val: &serde_json::Value,
+    tokenizer: &Tokenizer,
+    template: &ChatTemplate,
+    eos_token_id: Option<u32>,
+) -> Result<Vec<CausalExample>> {
+    let row: RawSftRow = serde_json::from_value(val.clone())
+        .map_err(|e| LmTrainError::InvalidInput(format!("SFT row schema error: {e}")))?;
+    convert_sft_row(row, tokenizer, template, eos_token_id, 0)
+}
+
 #[allow(clippy::disallowed_methods)]
 fn read_bounded_jsonl(path: &Path) -> Result<String> {
     let meta = std::fs::metadata(path)?;

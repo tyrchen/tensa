@@ -26,16 +26,19 @@ use tensa_lm_train::{
     AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CartridgeConfig,
     CartridgeTrainer, CausalExample, CausalLmConfig, CausalLmInferenceEngine, CausalLmModel,
     CausalLoraConfig, CausalLoraTrainer, ChatMessage, DetectedDatasetKind, EvalCandidateSpec,
-    ExternalRewardVerifier, GenerativeGrpoConfig, GenerativeGrpoTrainer,
-    LoraTarget as LmLoraTarget, MetricRecord, MetricsWriter, ModelCardSpec, ModelRouter,
-    ModelRouterConfig, RewardVerifier, RlCollapseMonitor, RouterSpec, SamplingParams, SftDataset,
-    SftJobConfig, SplitMix64, TrainJobEvent, TrainPlanMode, TrainPlanRequest, TrainRecipeConfig,
-    compute_tokenizer_fingerprint, count_jsonl_examples, dedup_jsonl_file, default_tok_cache_dir,
-    derive_auto_sft_config, detect_dataset_kind, dpo_step_batch, estimate_training_plan,
-    extract_truncated_hidden, inspect_sft_dataset_from_model_dir, load_dpo_jsonl, load_grpo_jsonl,
+    EvalSuiteReport, ExternalRewardVerifier, GenerativeGrpoConfig, GenerativeGrpoTrainer,
+    JudgePairOutcome, LoraTarget as LmLoraTarget, MetricRecord, MetricsWriter, ModelCardSpec,
+    ModelRouter, ModelRouterConfig, RewardVerifier, RlCollapseMonitor, RouterSpec, SamplingParams,
+    SftDataset, SftJobConfig, SplitMix64, SweepReport, SweepTrialOutcome, TrainJobEvent,
+    TrainPlanMode, TrainPlanRequest, TrainRecipeConfig, aggregate_judge_verdict,
+    build_judge_prompt, clean_sft_dataset_to_jsonl, compute_tokenizer_fingerprint,
+    count_jsonl_examples, default_tok_cache_dir, derive_auto_sft_config, detect_dataset_kind,
+    dpo_step_batch, estimate_training_plan, extract_truncated_hidden,
+    inspect_sft_dataset_with_eval_from_model_dir, load_dpo_jsonl, load_grpo_jsonl,
     load_or_build_tokenized_dataset, load_router_jsonl, load_sft_jsonl_with_template,
     merge_peft_to_safetensors, pack_indices_by_token_budget, pack_sft_dataset_from_model_dir,
-    run_eval_suite, run_sft_job_dataset, run_with_oom_backoff, write_model_card,
+    parse_judge_response, run_eval_suite, run_sft_job_dataset, run_with_oom_backoff,
+    summarize_judge_outcomes, write_model_card,
 };
 
 use crate::{
@@ -63,6 +66,10 @@ pub enum TrainMode {
     /// [Recipe] Run a Git-versioned YAML/JSON training recipe (`tensa train run --config
     /// train.yaml`).
     Run(TrainRunConfigArgs),
+    /// [Sweep] Single-GPU hyperparameter grid search from `sweep:` in `train.yaml` — loads the
+    /// frozen base model and `mmap` token cache ONCE across all trials and ranks winners by
+    /// validation NLL.
+    Sweep(TrainSweepArgs),
     /// [Recipe] Generate a documented starter `train.yaml` experiment file.
     Init(TrainInitArgs),
     /// [Supervised / SFT] Teach the model exact outputs or style from prompt/completion or chat
@@ -812,15 +819,24 @@ pub struct DataInspectArgs {
     /// `hf:owner/repo[:subset][:split]`.
     #[arg(long)]
     pub data: PathBuf,
+    /// Optional held-out evaluation dataset (`.parquet`, `.jsonl`, `.csv`, `.tok.safetensors`,
+    /// or `hf:...`) to check for exact and normalized train/eval prompt leakage.
+    #[arg(long)]
+    pub eval_data: Option<PathBuf>,
     /// Target Causal LM preset, local directory, or HF repo (uses its tokenizer + chat template).
     #[arg(long, default_value = "qwen3-1.7b")]
     pub model: String,
     /// Target `--max-seq-len` to audit truncation impact against.
     #[arg(long, default_value_t = 512)]
     pub max_seq_len: usize,
-    /// Optional path to write a cleaned, deduplicated JSONL copy (when input is JSONL).
+    /// Optional path to write a cleaned, deduplicated JSONL copy (supports `.parquet`, `.csv`,
+    /// `.tsv`, and `.jsonl` inputs).
     #[arg(long)]
     pub fix_out: Option<PathBuf>,
+    /// When used with `--fix-out`, drop rows whose tokenized sequence exceeds `--max-seq-len`
+    /// instead of keeping overlong rows that would be truncated during training.
+    #[arg(long)]
+    pub drop_truncated: bool,
     /// Print full inspection report as JSON.
     #[arg(long)]
     pub json: bool,
@@ -842,6 +858,18 @@ pub struct EvalArgs {
     /// `json-keys:<k1,k2>`, `json-schema:<path>`, `exit-code:<cmd>`, `cmd:<cmd>`).
     #[arg(long)]
     pub metric: Option<String>,
+    /// Optional LLM-as-a-Judge model name (e.g. `gpt-4o-mini` or local `tensa serve` model) for
+    /// position-swapped blind pairwise A/B evaluation of each adapter vs Base.
+    #[arg(long)]
+    pub judge: Option<String>,
+    /// Optional OpenAI-compatible API base URL for `--judge` (defaults to
+    /// `https://api.openai.com/v1` when the API key env var is set, else local
+    /// `http://127.0.0.1:8420/v1`).
+    #[arg(long)]
+    pub judge_api_base: Option<String>,
+    /// Environment variable holding the Bearer token for `--judge`.
+    #[arg(long, default_value = "OPENAI_API_KEY")]
+    pub judge_api_key_env: String,
     /// Base quantization (`bf16`, `q8`, or `q4`).
     #[arg(long, default_value = "q4")]
     pub quant: String,
@@ -851,10 +879,10 @@ pub struct EvalArgs {
     /// Maximum sequence length in tokens.
     #[arg(long, default_value_t = 512)]
     pub max_seq_len: usize,
-    /// Maximum newly generated tokens when `--metric` or `--generate` is active.
+    /// Maximum newly generated tokens when `--metric`, `--generate`, or `--judge` is active.
     #[arg(long, default_value_t = 96)]
     pub max_new_tokens: usize,
-    /// Generate outputs even without `--metric`.
+    /// Generate outputs even without `--metric` or `--judge`.
     #[arg(long)]
     pub generate: bool,
     /// Optional cap on number of test examples evaluated.
@@ -863,8 +891,8 @@ pub struct EvalArgs {
     /// Subprocess verifier timeout in milliseconds.
     #[arg(long, default_value_t = 5000)]
     pub reward_timeout_ms: u64,
-    /// Optional path to save full JSON evaluation report (including per-sample outputs &
-    /// regressions).
+    /// Optional path to save full JSON evaluation report (including per-sample outputs,
+    /// regressions, and LLM-as-a-Judge summaries).
     #[arg(long, short)]
     pub out: Option<PathBuf>,
     /// Print full JSON report to stdout.
@@ -959,6 +987,23 @@ pub struct TrainRunConfigArgs {
     pub dry_run: bool,
 }
 
+/// Arguments for `tensa train sweep --config train.yaml`.
+#[derive(Debug, Args)]
+pub struct TrainSweepArgs {
+    /// Path to a YAML/JSON recipe containing a `sweep:` hyperparameter grid.
+    #[arg(long, short)]
+    pub config: PathBuf,
+    /// Maximum number of grid trials allowed (clamped to `1..=32`).
+    #[arg(long, default_value_t = 16)]
+    pub max_trials: usize,
+    /// Print the expanded hyperparameter grid without loading GPU weights and exit.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Output final sweep report as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
 /// Arguments for `tensa train init`.
 #[derive(Debug, Args)]
 pub struct TrainInitArgs {
@@ -986,6 +1031,7 @@ pub fn run_train(args: TrainArgs) -> Result<()> {
     match args.mode {
         TrainMode::Auto(a) => run_train_auto(a),
         TrainMode::Run(a) => run_train_from_config(a),
+        TrainMode::Sweep(a) => run_train_sweep(a),
         TrainMode::Init(a) => run_train_init(a),
         TrainMode::Sft(a) => run_train_sft(a),
         TrainMode::Dpo(a) => run_train_dpo(a),
@@ -4232,8 +4278,17 @@ pub fn run_data(args: DataArgs) -> Result<()> {
 
 fn run_data_inspect(args: DataInspectArgs) -> Result<()> {
     let data_path = resolve_dataset_input(&args.data.to_string_lossy())?;
+    let eval_path = match args.eval_data {
+        Some(ref p) => Some(resolve_dataset_input(&p.to_string_lossy())?),
+        None => None,
+    };
     let model_dir = resolve_causal_lm_dir(&args.model)?;
-    let report = inspect_sft_dataset_from_model_dir(&data_path, &model_dir, args.max_seq_len)?;
+    let report = inspect_sft_dataset_with_eval_from_model_dir(
+        &data_path,
+        eval_path.as_deref(),
+        &model_dir,
+        args.max_seq_len,
+    )?;
     let mut out = io::stdout().lock();
     if args.json {
         writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
@@ -4241,16 +4296,106 @@ fn run_data_inspect(args: DataInspectArgs) -> Result<()> {
         write!(out, "{}", report.format_report())?;
     }
     if let Some(ref fix_out) = args.fix_out {
-        let summary = dedup_jsonl_file(&data_path, fix_out)?;
+        let len_filter = args
+            .drop_truncated
+            .then_some((args.max_seq_len, model_dir.as_path()));
+        let summary = clean_sft_dataset_to_jsonl(&data_path, fix_out, len_filter)?;
         writeln!(
             out,
-            "\nCleaned JSONL -> {} (kept {}/{}, removed {} duplicate + {} malformed)",
+            "\nCleaned JSONL -> {} (kept {}/{}, removed {} duplicate + {} malformed + {} overlong)",
             fix_out.display(),
             summary.kept_rows,
             summary.input_rows,
             summary.removed_duplicates,
             summary.removed_malformed,
+            summary.removed_truncated,
         )?;
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn run_llm_judge_pairwise(
+    report: &mut EvalSuiteReport,
+    judge_model: &str,
+    api_base: &str,
+    api_key: &str,
+) -> Result<()> {
+    let Some(base_samples) = report
+        .candidates
+        .iter()
+        .find(|c| c.name == "base")
+        .map(|c| c.samples.clone())
+    else {
+        return Ok(());
+    };
+    let adapters: Vec<(String, Vec<_>)> = report
+        .candidates
+        .iter()
+        .filter(|c| c.name != "base")
+        .map(|c| (c.name.clone(), c.samples.clone()))
+        .collect();
+    if adapters.is_empty() {
+        return Ok(());
+    }
+
+    let url = format!("{}/chat/completions", api_base.trim_end_matches('/'));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .context("failed to build HTTP runtime for LLM-as-a-Judge")?;
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(90))
+        .build()?;
+
+    let call_judge = |prompt_text: String| -> Result<(tensa_lm_train::JudgeChoice, String)> {
+        let mut req = client.post(&url).json(&serde_json::json!({
+            "model": judge_model,
+            "temperature": 0.0,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "You are an impartial, strict pairwise evaluator. Output ONLY valid JSON: {\"winner\":\"A\"|\"B\"|\"TIE\",\"reason\":\"...\"}."
+                },
+                {"role": "user", "content": prompt_text}
+            ]
+        }));
+        if !api_key.is_empty() {
+            req = req.bearer_auth(api_key);
+        }
+        let body: serde_json::Value = rt.block_on(async {
+            let resp = req.send().await?.error_for_status()?;
+            resp.json::<serde_json::Value>().await
+        })?;
+        let text = body["choices"][0]["message"]["content"]
+            .as_str()
+            .unwrap_or("");
+        Ok(parse_judge_response(text))
+    };
+
+    for (cand_name, cand_samples) in adapters {
+        let mut outcomes = Vec::with_capacity(cand_samples.len());
+        for (b, c) in base_samples.iter().zip(&cand_samples) {
+            let prompt_forward = build_judge_prompt(&b.prompt, &b.expected, &b.output, &c.output);
+            let (forward_choice, rationale) = call_judge(prompt_forward)?;
+            let prompt_swapped = build_judge_prompt(&b.prompt, &b.expected, &c.output, &b.output);
+            let (swapped_choice, _) = call_judge(prompt_swapped)?;
+            let (verdict, position_consistent) =
+                aggregate_judge_verdict(forward_choice, swapped_choice);
+            outcomes.push(JudgePairOutcome {
+                index: b.index,
+                prompt: b.prompt.clone(),
+                forward_choice,
+                swapped_choice,
+                verdict,
+                position_consistent,
+                rationale,
+            });
+        }
+        report.judge_summaries.insert(
+            cand_name,
+            summarize_judge_outcomes(judge_model.to_owned(), outcomes),
+        );
     }
     Ok(())
 }
@@ -4312,16 +4457,28 @@ pub fn run_eval(args: EvalArgs) -> Result<()> {
         examples.truncate(cap);
     }
 
-    let report = run_eval_suite(
+    let mut report = run_eval_suite(
         model,
         &examples,
         &candidates,
         args.metric.as_deref(),
-        args.generate,
+        args.generate || args.judge.is_some(),
         args.max_new_tokens,
         args.reward_timeout_ms,
         args.seed,
     )?;
+
+    if let Some(ref judge_model) = args.judge {
+        let api_key = std::env::var(&args.judge_api_key_env).unwrap_or_default();
+        let api_base = args.judge_api_base.clone().unwrap_or_else(|| {
+            if api_key.is_empty() {
+                "http://127.0.0.1:8420/v1".to_owned()
+            } else {
+                "https://api.openai.com/v1".to_owned()
+            }
+        });
+        run_llm_judge_pairwise(&mut report, judge_model, &api_base, &api_key)?;
+    }
 
     if let Some(ref out_path) = args.out {
         if let Some(parent) = out_path.parent()
@@ -4845,6 +5002,253 @@ fn run_train_from_config(args: TrainRunConfigArgs) -> Result<()> {
     }
 }
 
+#[allow(clippy::disallowed_methods, clippy::too_many_lines)]
+fn run_train_sweep(args: TrainSweepArgs) -> Result<()> {
+    let cfg = TrainRecipeConfig::from_file(&args.config)?;
+    let mode = cfg.mode.trim().to_ascii_lowercase();
+    if !matches!(mode.as_str(), "auto" | "sft") {
+        bail!(
+            "tensa train sweep currently supports SFT recipes (`mode: auto` or `mode: sft`), got \
+             `mode: {mode}`"
+        );
+    }
+    let trials = cfg.expand_sweep_trials(args.max_trials)?;
+    let chosen_model = cfg.model.clone().unwrap_or_else(|| "qwen3-1.7b".to_owned());
+
+    if args.dry_run {
+        let mut out = io::stdout().lock();
+        if args.json {
+            writeln!(out, "{}", serde_json::to_string_pretty(&trials)?)?;
+        } else {
+            writeln!(
+                out,
+                "tensa train sweep (dry-run) | model={chosen_model} | data={} | trials={}",
+                cfg.data,
+                trials.len()
+            )?;
+            writeln!(
+                out,
+                "  {:<28} {:>4} {:>9} {:>3} {:>5}  OUT_DIR",
+                "TRIAL", "r", "LR", "EP", "L+"
+            )?;
+            for t in &trials {
+                writeln!(
+                    out,
+                    "  {:<28} {:>4} {:>9.2e} {:>3} {:>5.1}  {}",
+                    t.name,
+                    t.rank,
+                    t.lr,
+                    t.epochs,
+                    t.lora_plus,
+                    t.out_dir.display()
+                )?;
+            }
+        }
+        return Ok(());
+    }
+
+    let data_path = resolve_dataset_input(&cfg.data)?;
+    let eval_path = match cfg.eval_data {
+        Some(ref ev) => Some(resolve_dataset_input(ev)?),
+        None => None,
+    };
+    let model_dir = resolve_causal_lm_dir(&chosen_model)?;
+    let quant_mode = parse_lm_quant(&cfg.quant, cfg.group_size)?;
+
+    let run_guard = TrainRunStore::open_default().map_or_else(
+        |_| TrainRunGuard::noop(),
+        |s| {
+            s.start_guarded(
+                "sweep",
+                "local",
+                &chosen_model,
+                &cfg.quant,
+                cfg.rank,
+                &cfg.out,
+                &serde_json::json!({ "trials": trials.len(), "data": cfg.data }),
+            )
+        },
+    );
+
+    let backend = Arc::new(
+        tensa::DefaultBackend::open().context("failed to initialize GPU backend for sweep")?,
+    );
+    {
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "tensa train sweep | device={} | model={chosen_model} | quant={quant_mode:?} | \
+             trials={} (shared frozen base model + mmap cache)",
+            backend.device_name(),
+            trials.len(),
+        )?;
+    }
+    let model = Arc::new(CausalLmModel::load_with_quant(
+        backend, &model_dir, quant_mode,
+    )?);
+    let eos = model.config().eos_token_ids.first().copied();
+    let tok_hash = compute_tokenizer_fingerprint(&model_dir);
+    let (tok_ds, cache_path, cache_hit) = load_or_build_tokenized_dataset(
+        &data_path,
+        &default_tok_cache_dir(),
+        model.tokenizer(),
+        &tok_hash,
+        model.chat_template(),
+        &tok_hash,
+        eos,
+        cfg.max_seq_len,
+    )?;
+    let eval_examples = match eval_path {
+        Some(ref ep) => Some(load_sft_jsonl_with_template(
+            ep,
+            model.tokenizer(),
+            model.chat_template(),
+            eos,
+            cfg.max_seq_len,
+        )?),
+        None => None,
+    };
+    {
+        let meta = tok_ds.meta();
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "  tok_cache ({}) : {} examples | {} tok | {}",
+            if cache_hit { "mmap hit" } else { "built+mmap" },
+            meta.num_examples,
+            meta.total_tokens,
+            cache_path.display(),
+        )?;
+    }
+
+    let capped_slice: Option<Vec<CausalExample>> = cfg.max_examples.and_then(|cap| {
+        if cap > 0 && cap < tok_ds.len() {
+            Some((0..cap).filter_map(|i| tok_ds.get(i)).collect())
+        } else {
+            None
+        }
+    });
+
+    let cancel = AtomicBool::new(false);
+    let mut outcomes = Vec::with_capacity(trials.len());
+
+    for trial in &trials {
+        {
+            let mut out = io::stdout().lock();
+            writeln!(
+                out,
+                "\n==> [{}/{}] {} (r={}, lr={:.2e}, epochs={}, lora_plus={:.1})",
+                trial.index,
+                trials.len(),
+                trial.name,
+                trial.rank,
+                trial.lr,
+                trial.epochs,
+                trial.lora_plus,
+            )?;
+        }
+        let job_cfg = SftJobConfig {
+            out_dir: trial.out_dir.clone(),
+            rank: trial.rank,
+            alpha: trial.alpha,
+            lora_plus: trial.lora_plus,
+            optim_8bit: cfg.optim_8bit,
+            lr: trial.lr,
+            weight_decay: cfg.weight_decay,
+            epochs: trial.epochs,
+            batch_size: cfg.batch,
+            micro_batch: cfg.micro_batch,
+            pack_tokens: cfg.pack_tokens,
+            val_ratio: if eval_examples.is_some() { 0.0 } else { 0.1 },
+            early_stop_patience: cfg.early_stop_patience,
+            compare_samples: 0,
+            compare_max_new_tokens: 0,
+            seed: cfg.seed,
+        };
+        let on_event = |ev: TrainJobEvent| {
+            if let TrainJobEvent::Eval {
+                epoch,
+                epochs,
+                val_nll,
+                best_val_nll,
+                early_stopped,
+                ..
+            } = ev
+            {
+                let mut out = io::stdout().lock();
+                let _ = writeln!(
+                    out,
+                    "    [val {epoch}/{epochs}] val_nll={val_nll:.4} (best={best_val_nll:.4}{})",
+                    if early_stopped { ", early stop" } else { "" }
+                );
+            }
+        };
+        let rep = if let Some(ref slice) = capped_slice {
+            run_sft_job_dataset(
+                Arc::clone(&model),
+                slice.as_slice(),
+                eval_examples.as_deref(),
+                &job_cfg,
+                &cancel,
+                on_event,
+            )?
+        } else {
+            run_sft_job_dataset(
+                Arc::clone(&model),
+                &tok_ds,
+                eval_examples.as_deref(),
+                &job_cfg,
+                &cancel,
+                on_event,
+            )?
+        };
+        outcomes.push(SweepTrialOutcome {
+            index: trial.index,
+            name: trial.name.clone(),
+            lr: trial.lr,
+            rank: trial.rank,
+            epochs: trial.epochs,
+            lora_plus: trial.lora_plus,
+            out_dir: trial.out_dir.clone(),
+            initial_train_nll: rep.initial_train_nll,
+            final_train_nll: rep.final_train_nll,
+            best_val_nll: rep.best_val_nll,
+            early_stopped: rep.early_stopped,
+            elapsed_secs: rep.elapsed_secs,
+        });
+    }
+
+    let sweep_report = SweepReport::from_outcomes(chosen_model.clone(), cfg.data.clone(), outcomes);
+    std::fs::create_dir_all(&cfg.out)?;
+    let report_path = cfg.out.join("sweep_report.json");
+    std::fs::write(&report_path, serde_json::to_vec_pretty(&sweep_report)?)?;
+
+    run_guard.succeed(&serde_json::json!({
+        "trials": sweep_report.trials.len(),
+        "winner": sweep_report.winner,
+        "report_path": report_path,
+    }));
+
+    let mut out = io::stdout().lock();
+    if args.json {
+        writeln!(out, "{}", serde_json::to_string_pretty(&sweep_report)?)?;
+    } else {
+        writeln!(out)?;
+        write!(out, "{}", sweep_report.format_leaderboard())?;
+        writeln!(out, "\nSaved sweep report -> {}", report_path.display())?;
+        if let Some(ref win_dir) = sweep_report.winner_out_dir {
+            writeln!(
+                out,
+                "Evaluate winner:\n  tensa eval --model {chosen_model} --data {} --adapter \
+                 winner={}",
+                cfg.data,
+                win_dir.display(),
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn run_train_runs(args: TrainRunsArgs) -> Result<()> {
     let store = TrainRunStore::open_default()?;
     let runs = store.list_recent(args.limit)?;
@@ -4870,4 +5274,157 @@ fn run_train_runs(args: TrainRunsArgs) -> Result<()> {
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod stage_b_tests {
+    use std::collections::BTreeMap;
+
+    use tensa_lm_train::{EvalCandidateSummary, EvalSampleOutcome, JudgeVerdict};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::*;
+
+    #[test]
+    fn test_should_run_position_swapped_llm_judge_over_http() {
+        // Spin up a local mock OpenAI /v1/chat/completions server that prefers whichever response
+        // contains "GOOD_ANSWER" (consistent win) and always picks Response A for "BIAS_CASE"
+        // (pure position bias -> must cancel to Tie!).
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = std_listener.local_addr().expect("local_addr");
+        std_listener.set_nonblocking(true).expect("nonblocking");
+
+        let server_thread = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("rt");
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(std_listener).expect("tokio bind");
+                // 2 examples * 2 passes (forward + swapped) = 4 requests
+                for _ in 0..4 {
+                    let (mut sock, _) = listener.accept().await.expect("accept");
+                    let mut buf = vec![0_u8; 16_384];
+                    let n = sock.read(&mut buf).await.expect("read");
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let winner = if req.contains("BIAS_CASE") {
+                        "A"
+                    } else if let (Some(pos_a), Some(pos_b)) =
+                        (req.find("[Response A]"), req.find("[Response B]"))
+                    {
+                        let part_a = &req[pos_a..pos_b];
+                        if part_a.contains("GOOD_ANSWER") {
+                            "A"
+                        } else {
+                            "B"
+                        }
+                    } else {
+                        "TIE"
+                    };
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "content": format!("{{\"winner\":\"{winner}\",\"reason\":\"mock\"}}")
+                            }
+                        }]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \
+                         {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    sock.write_all(resp.as_bytes()).await.expect("write");
+                }
+            });
+        });
+
+        let mut report = EvalSuiteReport {
+            model_type: "qwen3".to_owned(),
+            metric: None,
+            num_examples: 2,
+            candidates: vec![
+                EvalCandidateSummary {
+                    name: "base".to_owned(),
+                    num_examples: 2,
+                    mean_nll: 2.0,
+                    perplexity: 2.0_f64.exp(),
+                    mean_score: None,
+                    pass_rate: None,
+                    avg_output_chars: 10.0,
+                    avg_latency_ms: 5.0,
+                    samples: vec![
+                        EvalSampleOutcome {
+                            index: 0,
+                            prompt: "Q1".to_owned(),
+                            expected: "GOOD_ANSWER".to_owned(),
+                            output: "WEAK_ANSWER".to_owned(),
+                            nll: 2.0,
+                            score: None,
+                            passed: None,
+                            latency_ms: 5,
+                        },
+                        EvalSampleOutcome {
+                            index: 1,
+                            prompt: "BIAS_CASE".to_owned(),
+                            expected: "ref".to_owned(),
+                            output: "ans1".to_owned(),
+                            nll: 2.0,
+                            score: None,
+                            passed: None,
+                            latency_ms: 5,
+                        },
+                    ],
+                },
+                EvalCandidateSummary {
+                    name: "v1".to_owned(),
+                    num_examples: 2,
+                    mean_nll: 1.0,
+                    perplexity: 1.0_f64.exp(),
+                    mean_score: None,
+                    pass_rate: None,
+                    avg_output_chars: 10.0,
+                    avg_latency_ms: 5.0,
+                    samples: vec![
+                        EvalSampleOutcome {
+                            index: 0,
+                            prompt: "Q1".to_owned(),
+                            expected: "GOOD_ANSWER".to_owned(),
+                            output: "GOOD_ANSWER".to_owned(),
+                            nll: 1.0,
+                            score: None,
+                            passed: None,
+                            latency_ms: 5,
+                        },
+                        EvalSampleOutcome {
+                            index: 1,
+                            prompt: "BIAS_CASE".to_owned(),
+                            expected: "ref".to_owned(),
+                            output: "ans2".to_owned(),
+                            nll: 1.0,
+                            score: None,
+                            passed: None,
+                            latency_ms: 5,
+                        },
+                    ],
+                },
+            ],
+            regressions: BTreeMap::new(),
+            judge_summaries: BTreeMap::new(),
+        };
+
+        let api_base = format!("http://{addr}/v1");
+        run_llm_judge_pairwise(&mut report, "mock-judge", &api_base, "").expect("judge run");
+        server_thread.join().expect("server thread");
+
+        let summary = report.judge_summaries.get("v1").expect("v1 judge summary");
+        assert_eq!(summary.total, 2);
+        assert_eq!(summary.wins, 1);
+        assert_eq!(summary.ties, 1);
+        assert_eq!(summary.losses, 0);
+        assert_eq!(summary.outcomes[0].verdict, JudgeVerdict::Win);
+        assert!(summary.outcomes[0].position_consistent);
+        assert_eq!(summary.outcomes[1].verdict, JudgeVerdict::Tie);
+        assert!(!summary.outcomes[1].position_consistent);
+    }
 }

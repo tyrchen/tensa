@@ -5,11 +5,180 @@
 //! recipes cleanly in Git instead of fragile 15-flag shell scripts.
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+use std::{
+    fmt::Write as _,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
 use crate::error::{LmTrainError, Result};
+
+/// Hard safety cap on the number of grid trials in a single `tensa train sweep` run.
+pub const MAX_SWEEP_TRIALS: usize = 32;
+
+/// Optional hyperparameter search grid declared under `sweep:` in `train.yaml`
+/// (`tensa train sweep --config train.yaml`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SweepGrid {
+    /// Candidate peak AdamW learning rates (e.g. `[1e-4, 3e-4, 5e-4]`).
+    pub lr: Vec<f32>,
+    /// Candidate LoRA ranks `r` (e.g. `[8, 16, 32]`).
+    pub rank: Vec<usize>,
+    /// Candidate epoch counts (e.g. `[2, 4]`).
+    pub epochs: Vec<usize>,
+    /// Candidate LoRA+ B-matrix learning-rate multipliers (e.g. `[1.0, 4.0]`).
+    pub lora_plus: Vec<f32>,
+}
+
+/// One concrete trial expanded from [`TrainRecipeConfig::expand_sweep_trials`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SweepTrialSpec {
+    /// 1-based trial number.
+    pub index: usize,
+    /// Unique filesystem-safe trial directory name (e.g. `trial_01_r16_lr3e-4`).
+    pub name: String,
+    /// Peak learning rate for this trial.
+    pub lr: f32,
+    /// LoRA rank `r` for this trial.
+    pub rank: usize,
+    /// LoRA scaling `alpha` (`config.alpha` if explicitly configured, else `2 * rank`).
+    pub alpha: f32,
+    /// Number of training epochs for this trial.
+    pub epochs: usize,
+    /// LoRA+ B-matrix learning rate multiplier for this trial.
+    pub lora_plus: f32,
+    /// Output directory for this trial's exported PEFT adapter and telemetry.
+    pub out_dir: PathBuf,
+}
+
+/// Measured result of a completed hyperparameter sweep trial.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SweepTrialOutcome {
+    /// 1-based trial number.
+    pub index: usize,
+    /// Trial directory slug.
+    pub name: String,
+    /// Peak learning rate used.
+    pub lr: f32,
+    /// LoRA rank used.
+    pub rank: usize,
+    /// Training epochs configured.
+    pub epochs: usize,
+    /// LoRA+ multiplier used.
+    pub lora_plus: f32,
+    /// Output directory where this trial's adapter was saved.
+    pub out_dir: PathBuf,
+    /// Initial training NLL (step 1).
+    pub initial_train_nll: f64,
+    /// Final training NLL.
+    pub final_train_nll: f64,
+    /// Best held-out validation NLL (`None` if no validation split).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_val_nll: Option<f64>,
+    /// Whether early stopping triggered.
+    pub early_stopped: bool,
+    /// Wall-clock duration in seconds.
+    pub elapsed_secs: f64,
+}
+
+impl SweepTrialOutcome {
+    /// Ranking metric: prefers `best_val_nll`, falling back to `final_train_nll`.
+    #[must_use]
+    pub fn selection_metric(&self) -> f64 {
+        self.best_val_nll.unwrap_or(self.final_train_nll)
+    }
+}
+
+/// Ranked hyperparameter sweep report saved to `<out>/sweep_report.json`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SweepReport {
+    /// Base model preset/path shared across all trials.
+    pub model: String,
+    /// Dataset source shared across all trials.
+    pub data: String,
+    /// Winning trial name (lowest `best_val_nll`, or lowest `final_train_nll` if no val split).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub winner: Option<String>,
+    /// Path to the winning adapter directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub winner_out_dir: Option<PathBuf>,
+    /// All trial outcomes sorted best-first.
+    pub trials: Vec<SweepTrialOutcome>,
+}
+
+impl SweepReport {
+    /// Ranks `outcomes` best-first by `best_val_nll` (falling back to `final_train_nll`) and
+    /// records the winning adapter.
+    #[must_use]
+    pub fn from_outcomes(
+        model: String,
+        data: String,
+        mut outcomes: Vec<SweepTrialOutcome>,
+    ) -> Self {
+        outcomes.sort_by(|a, b| {
+            let ma = a.selection_metric();
+            let mb = b.selection_metric();
+            ma.total_cmp(&mb).then_with(|| a.index.cmp(&b.index))
+        });
+        let winner = outcomes.first().map(|t| t.name.clone());
+        let winner_out_dir = outcomes.first().map(|t| t.out_dir.clone());
+        Self {
+            model,
+            data,
+            winner,
+            winner_out_dir,
+            trials: outcomes,
+        }
+    }
+
+    /// Formats a clean terminal leaderboard sorted from best to worst trial.
+    #[must_use]
+    pub fn format_leaderboard(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(
+            s,
+            "tensa train sweep | model={} | trials={} | winner={}",
+            self.model,
+            self.trials.len(),
+            self.winner.as_deref().unwrap_or("none")
+        );
+        let _ = writeln!(
+            s,
+            "  {:<4} {:<26} {:>4} {:>9} {:>3} {:>5} {:>9} {:>9} {:>7}",
+            "RANK", "TRIAL", "r", "LR", "EP", "L+", "VAL_NLL", "TRAIN_NLL", "TIME"
+        );
+        for (pos, t) in self.trials.iter().enumerate() {
+            let mark = if pos == 0 { "*" } else { " " };
+            let val_s = t
+                .best_val_nll
+                .map_or_else(|| "—".to_owned(), |v| format!("{v:.4}"));
+            let _ = writeln!(
+                s,
+                "{mark} #{:<2} {:<26} {:>4} {:>9.2e} {:>3} {:>5.1} {:>9} {:>9.4} {:>6.1}s",
+                pos + 1,
+                t.name,
+                t.rank,
+                t.lr,
+                t.epochs,
+                t.lora_plus,
+                val_s,
+                t.final_train_nll,
+                t.elapsed_secs,
+            );
+        }
+        s
+    }
+}
+
+fn format_compact_lr(lr: f32) -> String {
+    let raw = format!("{lr:.2e}");
+    raw.replace(".00e", "e").replace("0e", "e")
+}
 
 /// Declarative single-GPU training recipe loaded from `train.yaml` (or `.json`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,6 +245,9 @@ pub struct TrainRecipeConfig {
     pub private: bool,
     /// Deterministic PRNG seed.
     pub seed: u64,
+    /// Optional hyperparameter grid for `tensa train sweep --config train.yaml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep: Option<SweepGrid>,
 }
 
 impl Default for TrainRecipeConfig {
@@ -111,6 +283,7 @@ impl Default for TrainRecipeConfig {
             push_to_hub: None,
             private: true,
             seed: 42,
+            sweep: None,
         }
     }
 }
@@ -171,11 +344,125 @@ impl TrainRecipeConfig {
         Ok(())
     }
 
+    /// Expands the optional `sweep:` grid into a deterministic list of [`SweepTrialSpec`]s
+    /// (Cartesian product of non-empty axes, falling back to the base recipe's scalar value for
+    /// omitted axes).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LmTrainError::InvalidInput`] if any candidate hyperparameter is invalid or if
+    /// the expanded grid exceeds `max_trials.clamp(1, MAX_SWEEP_TRIALS)`.
+    #[allow(clippy::cast_precision_loss)]
+    pub fn expand_sweep_trials(&self, max_trials: usize) -> Result<Vec<SweepTrialSpec>> {
+        self.validate()?;
+        let cap = max_trials.clamp(1, MAX_SWEEP_TRIALS);
+        let grid = self.sweep.clone().unwrap_or_default();
+
+        let ranks = if grid.rank.is_empty() {
+            vec![self.rank]
+        } else {
+            grid.rank
+        };
+        let lrs = if grid.lr.is_empty() {
+            vec![self.lr]
+        } else {
+            grid.lr
+        };
+        let epochs_list = if grid.epochs.is_empty() {
+            vec![self.epochs]
+        } else {
+            grid.epochs
+        };
+        let lora_pluses = if grid.lora_plus.is_empty() {
+            vec![self.lora_plus]
+        } else {
+            grid.lora_plus
+        };
+
+        for &r in &ranks {
+            if r == 0 || r > 1024 {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "sweep `rank` must be in 1..=1024, got {r}"
+                )));
+            }
+        }
+        for &lr in &lrs {
+            if !lr.is_finite() || lr <= 0.0 {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "sweep `lr` must be finite and > 0, got {lr}"
+                )));
+            }
+        }
+        for &ep in &epochs_list {
+            if ep == 0 {
+                return Err(LmTrainError::InvalidInput(
+                    "sweep `epochs` values must be >= 1".to_owned(),
+                ));
+            }
+        }
+        for &lp in &lora_pluses {
+            if !lp.is_finite() || lp <= 0.0 {
+                return Err(LmTrainError::InvalidInput(format!(
+                    "sweep `lora_plus` must be finite and > 0, got {lp}"
+                )));
+            }
+        }
+
+        let total = ranks
+            .len()
+            .saturating_mul(lrs.len())
+            .saturating_mul(epochs_list.len())
+            .saturating_mul(lora_pluses.len());
+        if total > cap {
+            return Err(LmTrainError::InvalidInput(format!(
+                "sweep grid expands to {total} trials, exceeding limit {cap} (max allowed: \
+                 {MAX_SWEEP_TRIALS}); narrow `sweep:` lists or raise `--max-trials`"
+            )));
+        }
+
+        let multi_ep = epochs_list.len() > 1;
+        let multi_lp = lora_pluses.len() > 1;
+        let mut trials = Vec::with_capacity(total);
+        let mut idx = 0_usize;
+
+        for &rank in &ranks {
+            for &lr in &lrs {
+                for &epochs in &epochs_list {
+                    for &lora_plus in &lora_pluses {
+                        idx += 1;
+                        let mut name =
+                            format!("trial_{idx:02}_r{rank}_lr{}", format_compact_lr(lr));
+                        if multi_ep {
+                            let _ = write!(name, "_e{epochs}");
+                        }
+                        if multi_lp {
+                            let _ = write!(name, "_lp{lora_plus:.1}");
+                        }
+                        let alpha = self.alpha.unwrap_or((rank * 2) as f32);
+                        let out_dir = self.out.join(&name);
+                        trials.push(SweepTrialSpec {
+                            index: idx,
+                            name,
+                            lr,
+                            rank,
+                            alpha,
+                            epochs,
+                            lora_plus,
+                            out_dir,
+                        });
+                    }
+                }
+            }
+        }
+        Ok(trials)
+    }
+
     /// Returns a well-commented starter `train.yaml` template for `tensa train init`.
     #[must_use]
     pub const fn sample_yaml() -> &'static str {
         r#"# Tensa reproducible single-GPU training recipe
 # Run with: tensa train run --config train.yaml
+# Grid sweep: tensa train sweep --config train.yaml
 
 mode: auto                  # auto | sft | dpo | grpo | cartridge
 model: qwen3-1.7b           # preset, local dir, or HF owner/repo
@@ -196,6 +483,12 @@ max_seq_len: 512
 lr: 0.0003
 weight_decay: 0.01
 early_stop_patience: 2      # stop early & restore best checkpoint when val NLL stops improving
+
+# Optional: uncomment to run a single-GPU hyperparameter sweep sharing one loaded base model
+# sweep:
+#   rank: [8, 16]
+#   lr: [0.0001, 0.0003]
+#   epochs: [2, 3]
 
 # Optional: publish adapter + Model Card straight to HuggingFace Hub (uses HF_TOKEN)
 # push_to_hub: your-org/exp01-lora
@@ -226,5 +519,75 @@ mod tests {
         let bad = dir.path().join("bad.yaml");
         std::fs::write(&bad, "mode: unknown\ndata: a.jsonl\n").unwrap();
         assert!(TrainRecipeConfig::from_file(&bad).is_err());
+    }
+
+    #[test]
+    fn test_should_expand_sweep_grid_enforce_cap_and_rank_leaderboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sweep.yaml");
+        std::fs::write(
+            &path,
+            r#"
+mode: sft
+model: qwen3-1.7b
+data: train.jsonl
+out: ./sweep_out
+sweep:
+  rank: [8, 16]
+  lr: [0.0001, 0.0003]
+  epochs: [2]
+"#,
+        )
+        .unwrap();
+
+        let cfg = TrainRecipeConfig::from_file(&path).unwrap();
+        let trials = cfg.expand_sweep_trials(16).unwrap();
+        assert_eq!(trials.len(), 4);
+        assert_eq!(trials[0].rank, 8);
+        assert!((trials[0].lr - 1e-4).abs() < 1e-8);
+        assert_eq!(trials[3].rank, 16);
+        assert!((trials[3].lr - 3e-4).abs() < 1e-8);
+        assert!(trials[0].out_dir.starts_with("./sweep_out"));
+
+        // Reject when exceeding requested cap.
+        assert!(cfg.expand_sweep_trials(2).is_err());
+
+        // Leaderboard should rank by best_val_nll ascending.
+        let outcomes = vec![
+            SweepTrialOutcome {
+                index: 1,
+                name: trials[0].name.clone(),
+                lr: trials[0].lr,
+                rank: trials[0].rank,
+                epochs: trials[0].epochs,
+                lora_plus: trials[0].lora_plus,
+                out_dir: trials[0].out_dir.clone(),
+                initial_train_nll: 2.0,
+                final_train_nll: 1.2,
+                best_val_nll: Some(1.15),
+                early_stopped: false,
+                elapsed_secs: 10.0,
+            },
+            SweepTrialOutcome {
+                index: 2,
+                name: trials[1].name.clone(),
+                lr: trials[1].lr,
+                rank: trials[1].rank,
+                epochs: trials[1].epochs,
+                lora_plus: trials[1].lora_plus,
+                out_dir: trials[1].out_dir.clone(),
+                initial_train_nll: 2.0,
+                final_train_nll: 0.9,
+                best_val_nll: Some(0.82),
+                early_stopped: true,
+                elapsed_secs: 9.5,
+            },
+        ];
+        let report =
+            SweepReport::from_outcomes("qwen3-1.7b".to_owned(), "train.jsonl".to_owned(), outcomes);
+        assert_eq!(report.winner.as_deref(), Some(trials[1].name.as_str()));
+        let lb = report.format_leaderboard();
+        assert!(lb.contains("tensa train sweep"));
+        assert!(lb.contains("0.8200"));
     }
 }

@@ -111,6 +111,213 @@ pub struct EvalRegressionItem {
     pub candidate_score: f64,
 }
 
+/// Raw single-pass choice parsed from a pairwise LLM judge response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum JudgeChoice {
+    /// Response A was preferred.
+    A,
+    /// Response B was preferred.
+    B,
+    /// Both responses were rated equal.
+    Tie,
+}
+
+/// De-biased pairwise outcome for a candidate adapter vs Base after judging BOTH presentation
+/// orders (`(Base=A, Candidate=B)` and `(Candidate=A, Base=B)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JudgeVerdict {
+    /// Candidate adapter beat Base.
+    Win,
+    /// Tie (including position-biased flips cancelled out to eliminate position bias).
+    Tie,
+    /// Base model beat candidate adapter.
+    Loss,
+}
+
+/// Per-example position-swapped blind LLM-as-a-Judge outcome.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgePairOutcome {
+    /// 0-based test example index.
+    pub index: usize,
+    /// Prompt evaluated.
+    pub prompt: String,
+    /// Judge choice when `A = base`, `B = candidate`.
+    pub forward_choice: JudgeChoice,
+    /// Judge choice when `A = candidate`, `B = base` (position-swapped pass).
+    pub swapped_choice: JudgeChoice,
+    /// Final position-de-biased verdict for the candidate adapter vs Base.
+    pub verdict: JudgeVerdict,
+    /// `true` when both presentation orders agreed.
+    pub position_consistent: bool,
+    /// Brief judge rationale.
+    pub rationale: String,
+}
+
+/// Aggregate LLM-as-a-Judge pairwise summary for one candidate adapter vs Base.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JudgeSummary {
+    /// Judge model name used (e.g. `gpt-4o-mini` or local `qwen3-4b`).
+    pub judge_model: String,
+    /// Total examples judged.
+    pub total: usize,
+    /// Candidate wins.
+    pub wins: usize,
+    /// Ties (including position-inconsistent flips).
+    pub ties: usize,
+    /// Candidate losses.
+    pub losses: usize,
+    /// Strict win rate (`wins / total`).
+    pub win_rate: f64,
+    /// Fraction of pairs where `(A=Base, B=Cand)` and `(A=Cand, B=Base)` agreed.
+    pub position_consistent_rate: f64,
+    /// Per-example pairwise outcomes.
+    pub outcomes: Vec<JudgePairOutcome>,
+}
+
+/// Builds a strict blind pairwise evaluation prompt for an LLM judge.
+#[must_use]
+pub fn build_judge_prompt(
+    prompt: &str,
+    expected: &str,
+    response_a: &str,
+    response_b: &str,
+) -> String {
+    let ref_block = if expected.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n[Reference Answer]\n{expected}\n")
+    };
+    format!(
+        "Compare Response A and Response B for the user prompt below. Judge accuracy, \
+         completeness, instruction following, and conciseness. Do NOT favor position or \
+         length.\nOutput ONLY a single JSON object: {{\"winner\": \"A\" | \"B\" | \"TIE\", \
+         \"reason\": \"<one short sentence>\"}}\n\n[User Prompt]\n{prompt}{ref_block}\n[Response \
+         A]\n{response_a}\n\n[Response B]\n{response_b}"
+    )
+}
+
+/// Parses a pairwise judge response into `(JudgeChoice, rationale)`.
+///
+/// Accepts strict JSON (`{"winner":"A","reason":"..."}`), markdown-fenced JSON, or plain-text
+/// markers (`[[A]]`, `Winner: B`, `TIE`). Unparsable responses degrade safely to `Tie`.
+#[must_use]
+pub fn parse_judge_response(raw: &str) -> (JudgeChoice, String) {
+    let trimmed = raw.trim();
+    if let (Some(l), Some(r)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && l < r
+        && let Ok(v) = serde_json::from_str::<serde_json::Value>(&trimmed[l..=r])
+        && let Some(w) = v
+            .get("winner")
+            .or_else(|| v.get("choice"))
+            .or_else(|| v.get("verdict"))
+            .and_then(serde_json::Value::as_str)
+    {
+        let reason = v
+            .get("reason")
+            .or_else(|| v.get("rationale"))
+            .or_else(|| v.get("explanation"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let choice = match w.trim().to_ascii_uppercase().as_str() {
+            "A" | "RESPONSE A" | "[[A]]" => JudgeChoice::A,
+            "B" | "RESPONSE B" | "[[B]]" => JudgeChoice::B,
+            _ => JudgeChoice::Tie,
+        };
+        return (choice, reason);
+    }
+
+    let upper = trimmed.to_ascii_uppercase();
+    let choice = if upper.contains("[[A]]") || upper.contains("WINNER: A") || upper == "A" {
+        JudgeChoice::A
+    } else if upper.contains("[[B]]") || upper.contains("WINNER: B") || upper == "B" {
+        JudgeChoice::B
+    } else {
+        JudgeChoice::Tie
+    };
+    let short_reason: String = trimmed
+        .replace(['\n', '\r'], " ")
+        .chars()
+        .take(160)
+        .collect();
+    (choice, short_reason)
+}
+
+/// Combines `(A=Base, B=Candidate)` and `(A=Candidate, B=Base)` judge choices into a single
+/// position-de-biased `(JudgeVerdict, position_consistent)`.
+///
+/// - Candidate wins both passes (`B` then `A`) -> `(Win, true)`
+/// - Candidate wins one pass and ties the other -> `(Win, false)`
+/// - Base wins both passes (`A` then `B`) -> `(Loss, true)`
+/// - Base wins one pass and ties the other -> `(Loss, false)`
+/// - Both passes tie (`Tie` + `Tie`) -> `(Tie, true)`
+/// - Contradictory passes (`A` + `A` or `B` + `B`, pure position bias) -> `(Tie, false)`
+#[must_use]
+pub const fn aggregate_judge_verdict(
+    forward_choice: JudgeChoice,
+    swapped_choice: JudgeChoice,
+) -> (JudgeVerdict, bool) {
+    let forward_score: i8 = match forward_choice {
+        JudgeChoice::B => 1,
+        JudgeChoice::Tie => 0,
+        JudgeChoice::A => -1,
+    };
+    let swapped_score: i8 = match swapped_choice {
+        JudgeChoice::A => 1,
+        JudgeChoice::Tie => 0,
+        JudgeChoice::B => -1,
+    };
+    let consistent = forward_score == swapped_score;
+    let sum = forward_score + swapped_score;
+    let verdict = if sum > 0 {
+        JudgeVerdict::Win
+    } else if sum < 0 {
+        JudgeVerdict::Loss
+    } else {
+        JudgeVerdict::Tie
+    };
+    (verdict, consistent)
+}
+
+/// Aggregates per-example pairwise [`JudgePairOutcome`]s into a [`JudgeSummary`].
+#[must_use]
+#[allow(clippy::cast_precision_loss)]
+pub fn summarize_judge_outcomes(
+    judge_model: String,
+    outcomes: Vec<JudgePairOutcome>,
+) -> JudgeSummary {
+    let total = outcomes.len();
+    let wins = outcomes
+        .iter()
+        .filter(|o| o.verdict == JudgeVerdict::Win)
+        .count();
+    let ties = outcomes
+        .iter()
+        .filter(|o| o.verdict == JudgeVerdict::Tie)
+        .count();
+    let losses = outcomes
+        .iter()
+        .filter(|o| o.verdict == JudgeVerdict::Loss)
+        .count();
+    let consistent = outcomes.iter().filter(|o| o.position_consistent).count();
+    let denom = total.max(1) as f64;
+    JudgeSummary {
+        judge_model,
+        total,
+        wins,
+        ties,
+        losses,
+        win_rate: wins as f64 / denom,
+        position_consistent_rate: consistent as f64 / denom,
+        outcomes,
+    }
+}
+
 /// Complete multi-candidate evaluation report returned by [`run_eval_suite`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -126,6 +333,9 @@ pub struct EvalSuiteReport {
     pub candidates: Vec<EvalCandidateSummary>,
     /// Per-adapter regressions relative to `base`.
     pub regressions: BTreeMap<String, Vec<EvalRegressionItem>>,
+    /// Optional per-adapter position-swapped LLM-as-a-Judge summaries vs `base`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub judge_summaries: BTreeMap<String, JudgeSummary>,
 }
 
 impl EvalSuiteReport {
@@ -164,6 +374,29 @@ impl EvalSuiteReport {
                 "  {:<18} {:>9.4} {:>9.2} {:>8} {:>8} {:>8.1} {:>12}",
                 c.name, c.mean_nll, c.perplexity, score_s, pass_s, c.avg_latency_ms, reg_s
             );
+        }
+        if !self.judge_summaries.is_empty() {
+            let _ = writeln!(
+                s,
+                "\n  LLM-as-a-Judge (position-swapped blind A/B vs base):"
+            );
+            let _ = writeln!(
+                s,
+                "  {:<18} {:>8} {:>11} {:>12}  JUDGE",
+                "CANDIDATE", "WIN%", "W / T / L", "CONSISTENT%"
+            );
+            for (name, j) in &self.judge_summaries {
+                let wtl = format!("{} / {} / {}", j.wins, j.ties, j.losses);
+                let _ = writeln!(
+                    s,
+                    "  {:<18} {:>7.1}% {:>11} {:>11.1}%  {}",
+                    name,
+                    j.win_rate * 100.0,
+                    wtl,
+                    j.position_consistent_rate * 100.0,
+                    j.judge_model
+                );
+            }
         }
         s
     }
@@ -427,6 +660,7 @@ pub fn run_eval_suite<B: TrainBackend>(
         num_examples: examples.len(),
         candidates: summaries,
         regressions,
+        judge_summaries: BTreeMap::new(),
     })
 }
 
@@ -465,10 +699,99 @@ mod tests {
                 },
             ],
             regressions: BTreeMap::from([("v1".to_owned(), Vec::new())]),
+            judge_summaries: BTreeMap::from([(
+                "v1".to_owned(),
+                JudgeSummary {
+                    judge_model: "gpt-4o-mini".to_owned(),
+                    total: 20,
+                    wins: 16,
+                    ties: 3,
+                    losses: 1,
+                    win_rate: 0.8,
+                    position_consistent_rate: 0.9,
+                    outcomes: Vec::new(),
+                },
+            )]),
         };
         let table = rep.format_table();
         assert!(table.contains("base"));
         assert!(table.contains("v1"));
         assert!(table.contains("95.0%"));
+        assert!(table.contains("LLM-as-a-Judge"));
+        assert!(table.contains("80.0%"));
+    }
+
+    #[test]
+    fn test_should_cancel_position_bias_and_parse_judge_responses() {
+        // Consistent candidate win (B in forward pass, A in swapped pass).
+        assert_eq!(
+            aggregate_judge_verdict(JudgeChoice::B, JudgeChoice::A),
+            (JudgeVerdict::Win, true)
+        );
+        // Consistent base win (A in forward pass, B in swapped pass).
+        assert_eq!(
+            aggregate_judge_verdict(JudgeChoice::A, JudgeChoice::B),
+            (JudgeVerdict::Loss, true)
+        );
+        // Consistent tie.
+        assert_eq!(
+            aggregate_judge_verdict(JudgeChoice::Tie, JudgeChoice::Tie),
+            (JudgeVerdict::Tie, true)
+        );
+        // Pure position bias (always picks A or always picks B) -> cancelled to Tie!
+        assert_eq!(
+            aggregate_judge_verdict(JudgeChoice::A, JudgeChoice::A),
+            (JudgeVerdict::Tie, false)
+        );
+        assert_eq!(
+            aggregate_judge_verdict(JudgeChoice::B, JudgeChoice::B),
+            (JudgeVerdict::Tie, false)
+        );
+        // One win + one tie -> Win (not fully consistent).
+        assert_eq!(
+            aggregate_judge_verdict(JudgeChoice::B, JudgeChoice::Tie),
+            (JudgeVerdict::Win, false)
+        );
+        assert_eq!(
+            aggregate_judge_verdict(JudgeChoice::Tie, JudgeChoice::B),
+            (JudgeVerdict::Loss, false)
+        );
+
+        let (ch, why) =
+            parse_judge_response("```json\n{\"winner\":\"B\",\"reason\":\"More accurate\"}\n```");
+        assert_eq!(ch, JudgeChoice::B);
+        assert_eq!(why, "More accurate");
+
+        let (ch2, _) = parse_judge_response("Winner: A because it followed JSON schema.");
+        assert_eq!(ch2, JudgeChoice::A);
+
+        let summary = summarize_judge_outcomes(
+            "judge-test".to_owned(),
+            vec![
+                JudgePairOutcome {
+                    index: 0,
+                    prompt: "p1".to_owned(),
+                    forward_choice: JudgeChoice::B,
+                    swapped_choice: JudgeChoice::A,
+                    verdict: JudgeVerdict::Win,
+                    position_consistent: true,
+                    rationale: "better".to_owned(),
+                },
+                JudgePairOutcome {
+                    index: 1,
+                    prompt: "p2".to_owned(),
+                    forward_choice: JudgeChoice::A,
+                    swapped_choice: JudgeChoice::A,
+                    verdict: JudgeVerdict::Tie,
+                    position_consistent: false,
+                    rationale: "biased".to_owned(),
+                },
+            ],
+        );
+        assert_eq!(summary.wins, 1);
+        assert_eq!(summary.ties, 1);
+        assert_eq!(summary.losses, 0);
+        assert!((summary.win_rate - 0.5).abs() < 1e-6);
+        assert!((summary.position_consistent_rate - 0.5).abs() < 1e-6);
     }
 }

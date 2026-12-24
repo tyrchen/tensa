@@ -49,12 +49,15 @@ pub use data::{
 pub use error::{LmTrainError, Result};
 pub use eval::{
     EvalCandidateSpec, EvalCandidateSummary, EvalRegressionItem, EvalSampleOutcome,
-    EvalSuiteReport, run_eval_suite,
+    EvalSuiteReport, JudgeChoice, JudgePairOutcome, JudgeSummary, JudgeVerdict,
+    aggregate_judge_verdict, build_judge_prompt, parse_judge_response, run_eval_suite,
+    summarize_judge_outcomes,
 };
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{
-    CleanDatasetSummary, DatasetInspectionReport, analyze_tokenized_examples, dedup_jsonl_file,
-    inspect_sft_dataset, inspect_sft_dataset_from_model_dir,
+    CleanDatasetSummary, DatasetInspectionReport, LeakageReport, analyze_tokenized_examples,
+    check_train_eval_leakage, clean_sft_dataset_to_jsonl, dedup_jsonl_file, inspect_sft_dataset,
+    inspect_sft_dataset_from_model_dir, inspect_sft_dataset_with_eval_from_model_dir,
 };
 pub use job::{
     AutoSftPlan, BeforeAfterSample, SftJobConfig, SftJobReport, TrainJobEvent,
@@ -71,7 +74,9 @@ pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
     estimate_training_plan,
 };
-pub use recipe_config::TrainRecipeConfig;
+pub use recipe_config::{
+    MAX_SWEEP_TRIALS, SweepGrid, SweepReport, SweepTrialOutcome, SweepTrialSpec, TrainRecipeConfig,
+};
 pub use recipes::{
     CartridgeConfig, CartridgeExample, CartridgeStepStats, CartridgeTrainer, ModelRouter,
     ModelRouterConfig, RouterEvalMetrics, RouterExample, RouterPrediction, RouterSpec,
