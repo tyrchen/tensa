@@ -1,39 +1,54 @@
-//! GPU kernel wrappers and [`StrandsDeciderBackend`] trait for `strands-decider`
-//! (`clade:RFC-135`).
+//! GPU kernel wrappers and [`Gemma4Backend`] trait for `gemma4-backbone`
+//! (`clade:DES-479`, `clade:RFC-135`, `clade:RFC-137`).
 //!
-//! Dense BF16 GEMM/GEMV is delegated directly to `tensa-ops` (`TENSA_OPS_METALLIB` on Metal 3/4
-//! NAX; `TENSA_OPS_CUDA_BUNDLE` on CUDA SM80+ Tensor Cores), while Gemma 4 Decider's fused
-//! QKV/PLE/SDPA/Vision kernels live in `gemma4_decider.{metal,cu}`.
+//! Dense BF16 and MLX affine Q4/Q8 GEMM/GEMV/GeGLU/LM-head-argmax are delegated directly to
+//! `tensa-ops` (`TENSA_OPS_METALLIB` on Metal 3/4 NAX; `TENSA_OPS_CUDA_BUNDLE` on CUDA SM80+
+//! Tensor Cores), while Gemma 4's fused QKV/PLE/Ring-SDPA/Vision/Sampling kernels live in
+//! `gemma4.{metal,cu}`.
 
 use tensa_core::{
-    Backend, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, QuantView, Result as CoreResult,
+    Backend, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, QuantView,
+    Result as CoreResult,
 };
-use tensa_ops::SharedTrainOps;
+use tensa_ops::{SharedQuantOps, SharedTrainOps};
 
 use crate::{
-    model::LinearWeight,
     params::{
-        ClampParams, ColSliceParams, ElemParams, EmbedGatherParams, GatherRowsParams,
-        GegluSplitParams, PleCombineParams, PrefixBidirSdpaParams, QkvNormRopeSplitParams,
-        ResidualAddRmsNormParams, RmsNormClampedParams, RmsNormParams, RopeParamsGpu,
+        CausalRingSdpaParams, CausalRingSdpaSplitParams, ClampParams, ColSliceParams, ElemParams,
+        EmbedGatherParams, GatherRowsParams, GegluSplitParams, GemmaSampleParams, PleCombineParams,
+        PrefixBidirSdpaParams, QNormRopeParams, QkvNormRopeSplitParams, QkvWriteKvParams,
+        ResidualAddRmsNormParams, RmsNormClampedParams, RmsNormParams,
+        RmsNormResidualAddRmsNormParams, RmsNormResidualAddScaledParams, RopeParamsGpu,
         ScatterRowsParams, ScatterSingleRowParams, SharedPrefixSdpaParams, VisionGegluSplitParams,
         VisionPoolParams, VisionPosAddParams, VisionQkvSplitParams, VisionRope2dParams,
         VisionSdpaParams,
     },
+    weights::LinearWeight,
 };
 
-/// Backend extension loading both the Gemma 4 Decider kernel library and shared `tensa-ops`
-/// dense BF16 GEMM/GEMV library on Metal and CUDA.
-pub trait StrandsDeciderBackend: Backend {
-    /// Loads the crate's Gemma 4 Decider shader/kernel library on this GPU device.
+/// Maximum splits used by 2-pass Split-KV FlashDecoding (`causal_ring_sdpa_split_bf16`).
+pub const MAX_SDPA_SPLITS: u32 = 64;
+
+/// Size in bytes of the 65,536-bin GPU BF16 logit histogram (`65536 * 4 = 256 KiB`).
+pub const HISTOGRAM_BYTES: usize = 65_536 * size_of::<u32>();
+
+/// Computes required partial buffer bytes for 2-pass Split-KV FlashDecoding.
+#[must_use]
+pub const fn sdpa_split_partial_bytes(n_heads: usize, max_head_dim: usize) -> usize {
+    n_heads * (MAX_SDPA_SPLITS as usize) * (max_head_dim + 2) * size_of::<f32>()
+}
+
+/// Backend extension loading both the Gemma 4 kernel library and shared `tensa-ops`
+/// dense/quantized library on Metal and CUDA.
+pub trait Gemma4Backend: Backend {
+    /// Loads the crate's Gemma 4 shader/kernel library on this GPU device.
     ///
     /// # Errors
     ///
     /// Propagates backend library load/compile errors.
-    fn load_gemma4_decider_library(&self) -> CoreResult<Self::Library>;
+    fn load_gemma4_library(&self) -> CoreResult<Self::Library>;
 
-    /// Loads the shared `tensa-ops` dense BF16 library (`TENSA_OPS_METALLIB` /
-    /// `TENSA_OPS_CUDA_BUNDLE`) on this GPU device.
+    /// Loads the shared `tensa-ops` library (`TENSA_OPS_METALLIB` / `TENSA_OPS_CUDA_BUNDLE`).
     ///
     /// # Errors
     ///
@@ -52,13 +67,13 @@ mod metal_impl {
     use tensa_core::Result;
     use tensa_metal::{MetalContext, MetalLibrary};
 
-    use super::StrandsDeciderBackend;
+    use super::Gemma4Backend;
 
-    include!(concat!(env!("OUT_DIR"), "/gemma4_decider_metallib.rs"));
+    include!(concat!(env!("OUT_DIR"), "/gemma4_metallib.rs"));
 
-    impl StrandsDeciderBackend for MetalContext {
-        fn load_gemma4_decider_library(&self) -> Result<MetalLibrary> {
-            self.load_tiered_library(&GEMMA4_DECIDER_METALLIB)
+    impl Gemma4Backend for MetalContext {
+        fn load_gemma4_library(&self) -> Result<MetalLibrary> {
+            self.load_tiered_library(&GEMMA4_METALLIB)
         }
 
         fn load_tensa_ops_library(&self) -> Result<MetalLibrary> {
@@ -72,23 +87,20 @@ mod cuda_impl {
     use tensa_core::{CudaSourceBundle, Result};
     use tensa_cuda::{CudaContext, CudaLibrary};
 
-    use super::StrandsDeciderBackend;
+    use super::Gemma4Backend;
 
-    /// Embedded Gemma 4 Decider CUDA kernel bundle compiled via NVRTC on first load using
-    /// `tensa-ops`'s `common.cuh` ABI prelude.
-    pub const GEMMA4_DECIDER_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
-        name: "gemma4_decider.cu",
+    /// Embedded Gemma 4 CUDA kernel bundle compiled via NVRTC on first load using `tensa-ops`'s
+    /// `common.cuh` ABI prelude.
+    pub const GEMMA4_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
+        name: "gemma4.cu",
         prelude_name: "common.cuh",
         prelude: tensa_ops::TENSA_CUDA_PRELUDE,
-        sources: &[(
-            "gemma4_decider.cu",
-            include_str!("../kernels/gemma4_decider.cu"),
-        )],
+        sources: &[("gemma4.cu", include_str!("../kernels/gemma4.cu"))],
     };
 
-    impl StrandsDeciderBackend for CudaContext {
-        fn load_gemma4_decider_library(&self) -> Result<CudaLibrary> {
-            self.load_source_bundle(&GEMMA4_DECIDER_CUDA_BUNDLE)
+    impl Gemma4Backend for CudaContext {
+        fn load_gemma4_library(&self) -> Result<CudaLibrary> {
+            self.load_source_bundle(&GEMMA4_CUDA_BUNDLE)
         }
 
         fn load_tensa_ops_library(&self) -> Result<CudaLibrary> {
@@ -101,9 +113,12 @@ mod cuda_impl {
     }
 }
 
-/// Compiled GPU kernels for Gemma 4 Strands Decider v2 (text decoder + vision tower).
-pub struct Gemma4DeciderKernels<B: Backend> {
+/// Compiled GPU kernels for Gemma 4 Dense models (text decoder, causal ring KV, vision tower,
+/// GPU histogram sampling, and training helpers).
+pub struct Gemma4Kernels<B: Backend> {
     is_cuda: bool,
+    // Shared `tensa-ops` forward quantized/fused kernels (QMV/QMM/NAX/GeGLU/LM-head argmax)
+    quant_ops: SharedQuantOps<B>,
     // Shared `tensa-ops` dense BF16 GEMV/GEMM pipelines (Metal 4 NAX & CUDA SM80+ Tensor Cores)
     bf16_gemv: B::Kernel,
     bf16_gemv_nr2: Option<B::Kernel>,
@@ -118,14 +133,18 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     bf16_gemm_nax_bm16: Option<B::Kernel>,
     bf16_gemm_nax_splitk_bm16: Option<B::Kernel>,
     bf16_gemm_nax_splitk_bm8: Option<B::Kernel>,
-    // Gemma 4 Decider model-specific fused kernels
+    // Gemma 4 model-specific fused kernels
     rmsnorm_bf16: B::Kernel,
     rmsnorm_clamped_bf16: B::Kernel,
     residual_add_rmsnorm_bf16: B::Kernel,
+    rmsnorm_residual_add_rmsnorm_bf16: B::Kernel,
+    rmsnorm_residual_add_scaled_bf16: B::Kernel,
     embed_gather_scaled_bf16: B::Kernel,
     ple_combine_bf16: B::Kernel,
     rope_half_bf16: B::Kernel,
+    q_norm_rope_bf16: B::Kernel,
     qkv_norm_rope_split_bf16: B::Kernel,
+    qkv_norm_rope_write_kv_bf16: B::Kernel,
     geglu_mul_bf16: B::Kernel,
     geglu_split_bf16: B::Kernel,
     clamp_bf16: B::Kernel,
@@ -140,6 +159,13 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     shared_prefix_sdpa_bf16: B::Kernel,
     shared_prefix_sdpa_mqa8_d256_tc_bf16: Option<B::Kernel>,
     shared_prefix_sdpa_mqa8_d512_tc_bf16: Option<B::Kernel>,
+    // Causal ring-KV SDPA & GPU histogram sampling (`clade:DES-479`)
+    causal_ring_sdpa_bf16: B::Kernel,
+    causal_ring_sdpa_split_bf16: B::Kernel,
+    causal_ring_sdpa_split_reduce_bf16: B::Kernel,
+    gemma_hist_clear: B::Kernel,
+    gemma_hist_count: B::Kernel,
+    gemma_hist_sample: B::Kernel,
     // Gemma 4 Vision Tower kernels
     vision_patch_pos_add_bf16: B::Kernel,
     vision_qkv_clamp_norm_rope_split_bf16: B::Kernel,
@@ -149,7 +175,7 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     vision_bidir_sdpa_d64_bf16: B::Kernel,
     vision_bidir_sdpa_general_bf16: B::Kernel,
     vision_pool_scale_bf16: B::Kernel,
-    // Shared `tensa-ops` backward & optimizer pipelines + Gemma 4 Decider backward helpers
+    // Shared `tensa-ops` backward & optimizer pipelines + Gemma 4 backward helpers
     train_ops: SharedTrainOps<B>,
     add_cols_bf16: B::Kernel,
     extract_cols_bf16: B::Kernel,
@@ -160,27 +186,28 @@ pub struct Gemma4DeciderKernels<B: Backend> {
     dummy_buf: B::Buffer,
 }
 
-impl<B: Backend> std::fmt::Debug for Gemma4DeciderKernels<B> {
+impl<B: Backend> std::fmt::Debug for Gemma4Kernels<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Gemma4DeciderKernels")
+        f.debug_struct("Gemma4Kernels")
             .field("is_cuda", &self.is_cuda)
             .field("has_nax_or_tc", &self.bf16_gemm_nax.is_some())
             .finish_non_exhaustive()
     }
 }
 
-impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
-    /// Compiles/loads all Gemma 4 Decider + shared `tensa-ops` GPU kernels on `dev`.
+impl<B: Gemma4Backend> Gemma4Kernels<B> {
+    /// Compiles/loads all Gemma 4 + shared `tensa-ops` GPU kernels on `dev`.
     ///
     /// # Errors
     ///
     /// Propagates GPU library load or kernel lookup errors.
     pub fn load(dev: &B) -> CoreResult<Self> {
         let ops = dev.load_tensa_ops_library()?;
-        let lib = dev.load_gemma4_decider_library()?;
+        let lib = dev.load_gemma4_library()?;
         let has_matrix_units = dev.caps().has_matrix_units;
         Ok(Self {
             is_cuda: dev.is_cuda_backend(),
+            quant_ops: SharedQuantOps::from_library(dev, &ops)?,
             bf16_gemv: ops.kernel("bf16_gemv")?,
             bf16_gemv_nr2: lib.kernel("bf16_gemv_nr2").ok(),
             bf16_gemv_smallm: ops.kernel("bf16_gemv_smallm")?,
@@ -211,10 +238,14 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             rmsnorm_bf16: lib.kernel("rmsnorm_bf16")?,
             rmsnorm_clamped_bf16: lib.kernel("rmsnorm_clamped_bf16")?,
             residual_add_rmsnorm_bf16: lib.kernel("residual_add_rmsnorm_bf16")?,
+            rmsnorm_residual_add_rmsnorm_bf16: lib.kernel("rmsnorm_residual_add_rmsnorm_bf16")?,
+            rmsnorm_residual_add_scaled_bf16: lib.kernel("rmsnorm_residual_add_scaled_bf16")?,
             embed_gather_scaled_bf16: lib.kernel("embed_gather_scaled_bf16")?,
             ple_combine_bf16: lib.kernel("ple_combine_bf16")?,
             rope_half_bf16: lib.kernel("rope_half_bf16")?,
+            q_norm_rope_bf16: lib.kernel("q_norm_rope_bf16")?,
             qkv_norm_rope_split_bf16: lib.kernel("qkv_norm_rope_split_bf16")?,
+            qkv_norm_rope_write_kv_bf16: lib.kernel("qkv_norm_rope_write_kv_bf16")?,
             geglu_mul_bf16: lib.kernel("geglu_mul_bf16")?,
             geglu_split_bf16: lib.kernel("geglu_split_bf16")?,
             clamp_bf16: lib.kernel("clamp_bf16")?,
@@ -239,6 +270,12 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             shared_prefix_sdpa_mqa8_d512_tc_bf16: has_matrix_units
                 .then(|| lib.kernel("shared_prefix_sdpa_mqa8_d512_tc_bf16").ok())
                 .flatten(),
+            causal_ring_sdpa_bf16: lib.kernel("causal_ring_sdpa_bf16")?,
+            causal_ring_sdpa_split_bf16: lib.kernel("causal_ring_sdpa_split_bf16")?,
+            causal_ring_sdpa_split_reduce_bf16: lib.kernel("causal_ring_sdpa_split_reduce_bf16")?,
+            gemma_hist_clear: lib.kernel("gemma_hist_clear")?,
+            gemma_hist_count: lib.kernel("gemma_hist_count")?,
+            gemma_hist_sample: lib.kernel("gemma_hist_sample")?,
             vision_patch_pos_add_bf16: lib.kernel("vision_patch_pos_add_bf16")?,
             vision_qkv_clamp_norm_rope_split_bf16: lib
                 .kernel("vision_qkv_clamp_norm_rope_split_bf16")?,
@@ -259,6 +296,12 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
             scatter_single_row_zero_bf16: lib.kernel("scatter_single_row_zero_bf16")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
+    }
+
+    /// Returns the shared `tensa-ops` forward quantized/fused kernel bundle.
+    #[must_use]
+    pub const fn quant_ops(&self) -> &SharedQuantOps<B> {
+        &self.quant_ops
     }
 
     /// Returns the shared `tensa-ops` BF16/FP32 backward & optimizer kernels.
@@ -434,9 +477,9 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
     }
 
     /// Encodes forward linear projection `out[m, n] = x[m, k] @ W[n, k]^T` for either a BF16
-    /// buffer or a zero-materialization affine `Q4`/`Q8` quantized weight (`clade:RES-233`, P1).
+    /// buffer or an MLX affine `Q4`/`Q8` quantized weight (`clade:DES-479`).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn linear_weight_fwd(
+    pub fn linear_weight_fwd(
         &self,
         batch: &mut B::Batch,
         x: B::View<'_>,
@@ -449,8 +492,8 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         match w {
             LinearWeight::Bf16(buf) => self.linear_bf16(batch, x, buf.view(), out, m, n, k),
             LinearWeight::Quant(qw) => {
-                self.train_ops
-                    .qmm_nt_bf16(batch, x, qw.as_view(), out, m as usize, 1.0, 0.0)
+                self.quant_ops
+                    .linear_affine_quantized(batch, x, qw.as_view(), out, m)
             }
         }
     }
@@ -459,7 +502,7 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
     /// W[n, k]` for either a BF16 buffer or a zero-materialization affine `Q4`/`Q8` weight
     /// (`clade:RES-233`, P1 QLoRA).
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn linear_weight_bwd(
+    pub fn linear_weight_bwd(
         &self,
         batch: &mut B::Batch,
         dy: B::View<'_>,
@@ -481,6 +524,92 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
                 self.train_ops
                     .qmm_nn_bf16(batch, dy, qv, dx, m, alpha, beta)
             }
+        }
+    }
+
+    /// Encodes scaled embedding lookup for either BF16 or MLX affine `Q4`/`Q8` embedding tables.
+    #[allow(clippy::too_many_arguments)]
+    pub fn embed_weight_scaled(
+        &self,
+        batch: &mut B::Batch,
+        ids: B::View<'_>,
+        table: &LinearWeight<B>,
+        out: B::View<'_>,
+        s: u32,
+        d: u32,
+        vocab: u32,
+        scale: f32,
+    ) -> CoreResult<()> {
+        match table {
+            LinearWeight::Bf16(buf) => {
+                self.embed_gather_scaled(batch, ids, buf.view(), out, s, d, vocab, scale)
+            }
+            LinearWeight::Quant(qw) => self.quant_ops.embed_lookup_affine_quantized(
+                batch,
+                ids,
+                qw.as_view(),
+                out,
+                s,
+                scale,
+            ),
+        }
+    }
+
+    /// Encodes single-token fused quantized gate+up GeGLU when `w` is affine quantized and `m ==
+    /// 1`. Returns `Ok(true)` if encoded fused, `Ok(false)` if caller should run linear +
+    /// `geglu_split`.
+    pub fn try_qmv_geglu_weight(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: &LinearWeight<B>,
+        out: B::View<'_>,
+        m: u32,
+    ) -> CoreResult<bool> {
+        if m != 1 {
+            return Ok(false);
+        }
+        let LinearWeight::Quant(qw) = w else {
+            return Ok(false);
+        };
+        self.quant_ops
+            .qmv_geglu_quantized(batch, x, qw.as_view(), out)?;
+        Ok(true)
+    }
+
+    /// Encodes fused LM-head matvec + argmax directly into `out_idx[0]` (`u32`) for BF16 or
+    /// affine `Q4`/`Q8` weights, avoiding `[vocab]` logits materialization on greedy decode.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lm_head_argmax(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: &LinearWeight<B>,
+        partial_vals: B::View<'_>,
+        partial_idxs: B::View<'_>,
+        out_idx: B::View<'_>,
+        vocab: u32,
+        k: u32,
+    ) -> CoreResult<()> {
+        match w {
+            LinearWeight::Bf16(buf) => self.quant_ops.lm_head_argmax_bf16(
+                batch,
+                x,
+                buf.view(),
+                partial_vals,
+                partial_idxs,
+                out_idx,
+                vocab,
+                k,
+            ),
+            LinearWeight::Quant(qw) => self.quant_ops.lm_head_argmax_quantized(
+                batch,
+                x,
+                qw.as_view(),
+                partial_vals,
+                partial_idxs,
+                out_idx,
+            ),
         }
     }
 
@@ -1354,5 +1483,204 @@ impl<B: StrandsDeciderBackend> Gemma4DeciderKernels<B> {
         batch.set_bytes(2, &params)?;
         let tg_x = (d as usize).min(256);
         batch.dispatch_threads((d as usize, s as usize, 1), (tg_x, 1, 1))
+    }
+
+    /// Encodes fused post-subblock RMSNorm(`delta`, `post_w`) + residual add into `hidden` +
+    /// pre-next-subblock RMSNorm(`hidden`, `pre_w`) into `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_residual_add_rmsnorm(
+        &self,
+        batch: &mut B::Batch,
+        hidden: B::View<'_>,
+        delta: B::View<'_>,
+        post_w: B::View<'_>,
+        pre_w: B::View<'_>,
+        out: B::View<'_>,
+        s: u32,
+        d: u32,
+        eps: f32,
+        scalar: f32,
+    ) -> CoreResult<()> {
+        let params = RmsNormResidualAddRmsNormParams { s, d, eps, scalar };
+        batch.set_kernel(&self.rmsnorm_residual_add_rmsnorm_bf16)?;
+        batch.set_buffer(0, hidden)?;
+        batch.set_buffer(1, delta)?;
+        batch.set_buffer(2, post_w)?;
+        batch.set_buffer(3, pre_w)?;
+        batch.set_buffer(4, out)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused post-subblock RMSNorm(`delta`, `post_w`) + residual add + `scalar` into
+    /// `hidden`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rmsnorm_residual_add_scaled(
+        &self,
+        batch: &mut B::Batch,
+        hidden: B::View<'_>,
+        delta: B::View<'_>,
+        post_w: B::View<'_>,
+        s: u32,
+        d: u32,
+        eps: f32,
+        scalar: f32,
+    ) -> CoreResult<()> {
+        let params = RmsNormResidualAddScaledParams { s, d, eps, scalar };
+        batch.set_kernel(&self.rmsnorm_residual_add_scaled_bf16)?;
+        batch.set_buffer(0, hidden)?;
+        batch.set_buffer(1, delta)?;
+        batch.set_buffer(2, post_w)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused per-head Q-norm + RoPE for KV-shared layers (`pos = start_pos + s`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn q_norm_rope(
+        &self,
+        batch: &mut B::Batch,
+        q_in: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        q_out: B::View<'_>,
+        params: QNormRopeParams,
+    ) -> CoreResult<()> {
+        batch.set_kernel(&self.q_norm_rope_bf16)?;
+        batch.set_buffer(0, q_in)?;
+        batch.set_buffer(1, q_norm_w)?;
+        batch.set_buffer(2, cos_tbl)?;
+        batch.set_buffer(3, sin_tbl)?;
+        batch.set_buffer(4, q_out)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((params.n_heads as usize, params.s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused QKV split + per-head norm + RoPE + direct scatter into ring/linear KV cache.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qkv_norm_rope_write_kv(
+        &self,
+        batch: &mut B::Batch,
+        qkv: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        cos_tbl: B::View<'_>,
+        sin_tbl: B::View<'_>,
+        q_out: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        params: QkvWriteKvParams,
+    ) -> CoreResult<()> {
+        let total_heads = params.n_heads
+            + if params.k_eq_v != 0 {
+                params.kv_heads
+            } else {
+                2 * params.kv_heads
+            };
+        batch.set_kernel(&self.qkv_norm_rope_write_kv_bf16)?;
+        batch.set_buffer(0, qkv)?;
+        batch.set_buffer(1, q_norm_w)?;
+        batch.set_buffer(2, k_norm_w)?;
+        batch.set_buffer(3, cos_tbl)?;
+        batch.set_buffer(4, sin_tbl)?;
+        batch.set_buffer(5, q_out)?;
+        batch.set_buffer(6, k_cache)?;
+        batch.set_buffer(7, v_cache)?;
+        batch.set_bytes(8, &params)?;
+        batch.dispatch_threadgroups((total_heads as usize, params.s as usize, 1), (256, 1, 1))
+    }
+
+    /// Encodes zero-copy causal ring-buffered SDPA (automatically using 2-pass Split-KV
+    /// FlashDecoding when `q_len == 1`, `kv_span >= 128`, and `partials` is provided).
+    #[allow(clippy::too_many_arguments)]
+    pub fn causal_ring_sdpa(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        out: B::View<'_>,
+        partials: Option<B::View<'_>>,
+        params: CausalRingSdpaParams,
+    ) -> CoreResult<()> {
+        let k_end = params.query_start_pos.saturating_add(1);
+        let kv_span = if params.sliding_window > 0 {
+            k_end.min(params.sliding_window)
+        } else {
+            k_end
+        };
+        if params.q_len == 1
+            && kv_span >= 128
+            && let Some(part_buf) = partials
+        {
+            let num_splits = (kv_span / 64).clamp(2, MAX_SDPA_SPLITS);
+            let sp = CausalRingSdpaSplitParams {
+                n_heads: params.n_heads,
+                kv_heads: params.kv_heads,
+                head_dim: params.head_dim,
+                q_pos: params.query_start_pos,
+                sliding_window: params.sliding_window,
+                ring_capacity: params.ring_capacity,
+                num_splits,
+                scale: params.scale,
+            };
+            batch.set_kernel(&self.causal_ring_sdpa_split_bf16)?;
+            batch.set_buffer(0, q)?;
+            batch.set_buffer(1, k_cache)?;
+            batch.set_buffer(2, v_cache)?;
+            batch.set_buffer(3, B::reborrow(part_buf))?;
+            batch.set_bytes(4, &sp)?;
+            batch.dispatch_threadgroups(
+                (num_splits as usize, params.n_heads as usize, 1),
+                (32, 1, 1),
+            )?;
+            batch.barrier()?;
+
+            batch.set_kernel(&self.causal_ring_sdpa_split_reduce_bf16)?;
+            batch.set_buffer(0, part_buf)?;
+            batch.set_buffer(1, out)?;
+            batch.set_bytes(2, &sp)?;
+            return batch.dispatch_threadgroups((1, params.n_heads as usize, 1), (32, 1, 1));
+        }
+
+        batch.set_kernel(&self.causal_ring_sdpa_bf16)?;
+        batch.set_buffer(0, q)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &params)?;
+        let q_groups = (params.q_len as usize).div_ceil(4);
+        batch.dispatch_threadgroups((1, q_groups, params.n_heads as usize), (32, 4, 1))
+    }
+
+    /// Encodes 3-pass GPU 65,536-bin BF16 histogram top-k / top-p sampling with logit softcapping,
+    /// writing the selected token ID directly into `out_token[0]` (`u32`).
+    pub fn sample_histogram(
+        &self,
+        batch: &mut B::Batch,
+        logits: B::View<'_>,
+        hist: B::View<'_>,
+        out_token: B::View<'_>,
+        params: GemmaSampleParams,
+    ) -> CoreResult<()> {
+        batch.set_kernel(&self.gemma_hist_clear)?;
+        batch.set_buffer(0, B::reborrow(hist))?;
+        batch.dispatch_threads((65_536, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+
+        batch.set_kernel(&self.gemma_hist_count)?;
+        batch.set_buffer(0, B::reborrow(logits))?;
+        batch.set_buffer(1, B::reborrow(hist))?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threads((params.vocab as usize, 1, 1), (256, 1, 1))?;
+        batch.barrier()?;
+
+        batch.set_kernel(&self.gemma_hist_sample)?;
+        batch.set_buffer(0, logits)?;
+        batch.set_buffer(1, hist)?;
+        batch.set_buffer(2, out_token)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, 1, 1), (256, 1, 1))
     }
 }

@@ -42,191 +42,15 @@ const DEFAULT_STATE_KV_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum number of cached state prefix KV entries kept in LRU order.
 const DEFAULT_STATE_KV_CACHE_MAX_ENTRIES: usize = 32;
 
-/// Storage precision for frozen base transformer linear weights (`clade:RES-233`, P1 QLoRA).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum BaseQuantMode {
-    /// Native BF16 dense weights (default).
-    #[default]
-    Bf16,
-    /// MLX-compatible affine 8-bit quantized linear projections (~2× linear VRAM reduction).
-    Q8 {
-        /// Group size along the input dimension (`32`, `64`, or `128`).
-        group_size: u32,
-    },
-    /// MLX-compatible affine 4-bit quantized linear projections (~3.5× linear VRAM reduction).
-    Q4 {
-        /// Group size along the input dimension (`32`, `64`, or `128`).
-        group_size: u32,
-    },
-}
-
-pub(crate) enum LinearWeight<B: Backend> {
-    Bf16(B::Buffer),
-    Quant(QuantWeight<B>),
-}
-
-impl<B: Backend> LinearWeight<B> {
-    pub(crate) fn memory_bytes(&self) -> usize {
-        match self {
-            Self::Bf16(b) => b.len_bytes(),
-            Self::Quant(q) => q.memory_bytes(),
-        }
-    }
-
-    fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
-        match self {
-            Self::Bf16(b) => out.push(b),
-            Self::Quant(q) => {
-                out.push(&q.w_q);
-                out.push(&q.scales);
-                out.push(&q.biases);
-            }
-        }
-    }
-}
+pub use gemma4_backbone::{
+    AttnProj, BaseQuantMode, Gemma4Layer as DeciderLayer, LayerPleWeights, LinearWeight, RopeCache,
+};
+use gemma4_backbone::{load_bf16_buf, load_bf16_vec};
 
 pub(crate) struct PleWeights<B: Backend> {
     pub(crate) embed_tokens_per_layer: B::Buffer,
     pub(crate) per_layer_model_projection: B::Buffer,
     pub(crate) per_layer_projection_norm: B::Buffer,
-}
-
-pub(crate) struct LayerPleWeights<B: Backend> {
-    pub(crate) input_gate: LinearWeight<B>,
-    pub(crate) projection: LinearWeight<B>,
-    pub(crate) post_norm: B::Buffer,
-}
-
-pub(crate) enum AttnProj<B: Backend> {
-    /// Non-KV-shared layer: fused `[q_proj; k_proj (; v_proj)]` weight + `k_norm`.
-    FusedQkv {
-        qkv_proj: LinearWeight<B>,
-        k_norm: B::Buffer,
-        k_eq_v: bool,
-    },
-    /// KV-shared layer (`l >= first_kv_shared_layer`): Q projection only.
-    SharedQOnly { q_proj: LinearWeight<B> },
-}
-
-pub(crate) struct DeciderLayer<B: Backend> {
-    pub(crate) attn_type: LayerAttentionType,
-    pub(crate) head_dim: usize,
-    pub(crate) kv_heads: usize,
-    pub(crate) inter_dim: usize,
-    pub(crate) stores_shared_kv: bool,
-    pub(crate) input_layernorm: B::Buffer,
-    pub(crate) attn_proj: AttnProj<B>,
-    pub(crate) q_norm: B::Buffer,
-    pub(crate) o_proj: LinearWeight<B>,
-    pub(crate) post_attention_layernorm: B::Buffer,
-    pub(crate) pre_feedforward_layernorm: B::Buffer,
-    /// Load-time fused `[gate_proj; up_proj]` (`[2 * inter_dim, hidden_size]`).
-    pub(crate) gate_up_proj: LinearWeight<B>,
-    pub(crate) down_proj: LinearWeight<B>,
-    pub(crate) post_feedforward_layernorm: B::Buffer,
-    pub(crate) ple: Option<LayerPleWeights<B>>,
-    pub(crate) layer_scalar: f32,
-}
-
-impl<B: Backend> DeciderLayer<B> {
-    fn linear_memory_bytes(&self) -> usize {
-        let proj_bytes = match &self.attn_proj {
-            AttnProj::FusedQkv { qkv_proj, .. } => qkv_proj.memory_bytes(),
-            AttnProj::SharedQOnly { q_proj } => q_proj.memory_bytes(),
-        };
-        let mut total = proj_bytes
-            + self.o_proj.memory_bytes()
-            + self.gate_up_proj.memory_bytes()
-            + self.down_proj.memory_bytes();
-        if let Some(ple) = &self.ple {
-            total += ple.input_gate.memory_bytes() + ple.projection.memory_bytes();
-        }
-        total
-    }
-
-    fn memory_bytes(&self) -> usize {
-        let k_norm_bytes = match &self.attn_proj {
-            AttnProj::FusedQkv { k_norm, .. } => k_norm.len_bytes(),
-            AttnProj::SharedQOnly { .. } => 0,
-        };
-        let ple_norm_bytes = self.ple.as_ref().map_or(0, |p| p.post_norm.len_bytes());
-        self.linear_memory_bytes()
-            + self.input_layernorm.len_bytes()
-            + k_norm_bytes
-            + self.q_norm.len_bytes()
-            + self.post_attention_layernorm.len_bytes()
-            + self.pre_feedforward_layernorm.len_bytes()
-            + self.post_feedforward_layernorm.len_bytes()
-            + ple_norm_bytes
-    }
-
-    fn collect_weight_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
-        out.push(&self.input_layernorm);
-        match &self.attn_proj {
-            AttnProj::FusedQkv {
-                qkv_proj, k_norm, ..
-            } => {
-                qkv_proj.collect_buffers(out);
-                out.push(k_norm);
-            }
-            AttnProj::SharedQOnly { q_proj } => q_proj.collect_buffers(out),
-        }
-        out.push(&self.q_norm);
-        self.o_proj.collect_buffers(out);
-        out.push(&self.post_attention_layernorm);
-        out.push(&self.pre_feedforward_layernorm);
-        self.gate_up_proj.collect_buffers(out);
-        self.down_proj.collect_buffers(out);
-        out.push(&self.post_feedforward_layernorm);
-        if let Some(ple) = &self.ple {
-            ple.input_gate.collect_buffers(out);
-            ple.projection.collect_buffers(out);
-            out.push(&ple.post_norm);
-        }
-    }
-}
-
-pub(crate) struct RopeCache<B: Backend> {
-    pub(crate) max_pos: usize,
-    pub(crate) sl_cos: B::Buffer,
-    pub(crate) sl_sin: B::Buffer,
-    pub(crate) fl_cos: B::Buffer,
-    pub(crate) fl_sin: B::Buffer,
-}
-
-impl<B: Backend> RopeCache<B> {
-    pub(crate) fn build(dev: &B, tc: &Gemma4DeciderTextConfig, max_pos: usize) -> Result<Self> {
-        let (sl_cos, sl_sin) = Gemma4DeciderTextConfig::build_rope_tables(
-            max_pos,
-            tc.head_dim,
-            &tc.rope_parameters.sliding_attention,
-        );
-        let (fl_cos, fl_sin) = Gemma4DeciderTextConfig::build_rope_tables(
-            max_pos,
-            tc.global_head_dim,
-            &tc.rope_parameters.full_attention,
-        );
-        Ok(Self {
-            max_pos,
-            sl_cos: dev.buffer_from_slice(&sl_cos)?,
-            sl_sin: dev.buffer_from_slice(&sl_sin)?,
-            fl_cos: dev.buffer_from_slice(&fl_cos)?,
-            fl_sin: dev.buffer_from_slice(&fl_sin)?,
-        })
-    }
-
-    pub(crate) fn ensure_capacity(
-        &mut self,
-        dev: &B,
-        tc: &Gemma4DeciderTextConfig,
-        needed_pos: usize,
-    ) -> Result<()> {
-        if needed_pos > self.max_pos {
-            let next = needed_pos.next_power_of_two().max(self.max_pos * 2);
-            *self = Self::build(dev, tc, next)?;
-        }
-        Ok(())
-    }
 }
 
 /// Monotonically-grown GPU activation scratchpad for zero-allocation steady-state inference.
@@ -846,7 +670,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             v.collect_weight_buffers(&mut weight_bufs);
         }
         for layer in &layers {
-            layer.collect_weight_buffers(&mut weight_bufs);
+            layer.collect_buffers(&mut weight_bufs);
         }
         let residency = dev.wire_buffers(&weight_bufs)?;
         let scratch = Mutex::new(RuntimeScratch {
@@ -2946,30 +2770,6 @@ fn load_concat_linear_weight<B: Backend>(
     }
 }
 
-fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Result<B::Buffer> {
-    let meta = repo.meta(name).ok_or_else(|| StrandsDeciderError::Weight {
-        name: name.to_owned(),
-        reason: "tensor not found".to_owned(),
-    })?;
-    match meta.dtype {
-        StDtype::BF16 => Ok(repo.load_buffer(dev, name)?.1),
-        StDtype::F32 => {
-            let (_, raw) = repo.read_vec(name)?;
-            let out: Vec<u16> = raw
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|&b| bf16::from_f32(f32::from_le_bytes(b)).to_bits())
-                .collect();
-            Ok(dev.buffer_from_slice(&out)?)
-        }
-        other => Err(StrandsDeciderError::Weight {
-            name: name.to_owned(),
-            reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
-        }),
-    }
-}
-
 /// Concatenates multiple row-major BF16/F32 weight matrices along axis 0 into a single contiguous
 /// GPU buffer at load time (zero extra VRAM; enables fused QKV & Gate+Up GEMM dispatches).
 fn load_concat_bf16_buf<B: Backend>(
@@ -3008,28 +2808,6 @@ fn load_concat_bf16_buf<B: Backend>(
         }
     }
     Ok(dev.buffer_from_slice(&combined)?)
-}
-
-fn load_bf16_vec(repo: &SafetensorsRepo, name: &str) -> Result<Vec<bf16>> {
-    let (meta, raw) = repo.read_vec(name)?;
-    match meta.dtype {
-        StDtype::BF16 => Ok(raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b))
-            .collect()),
-        StDtype::F32 => Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_f32(f32::from_le_bytes(b)))
-            .collect()),
-        other => Err(StrandsDeciderError::Weight {
-            name: name.to_owned(),
-            reason: format!("unsupported tensor dtype {other:?} (expected BF16 or F32)"),
-        }),
-    }
 }
 
 #[cfg(test)]

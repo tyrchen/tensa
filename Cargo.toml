@@ -12,6 +12,7 @@ members = [
     "models/unlimited-svg/crates/*",
     "models/fish-realtime/crates/*",
     "models/strands-decider/crates/*",
+    "models/gemma4/crates/*",
     "apps/*",
 ]
 # `apps/studio` is the pnpm project of the web UI; `apps/studio-native` is the
@@ -176,6 +177,9 @@ fish-duplex = { version = "0.1.0", path = "models/fish-realtime/crates/duplex" }
 
 # strands-decider model crate (clade:RFC-135)
 strands-decider = { version = "0.1.0", path = "models/strands-decider/crates/engine" }
+
+# gemma4 model crates (clade:DES-479, clade:RFC-137)
+gemma4-backbone = { version = "0.1.0", path = "models/gemma4/crates/backbone" }
 
 [profile.release]
 opt-level = 3

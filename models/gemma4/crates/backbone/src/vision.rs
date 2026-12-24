@@ -11,8 +11,8 @@ use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo}
 
 use crate::{
     config::Gemma4VisionConfig,
-    error::{Result, StrandsDeciderError},
-    kernels::{Gemma4DeciderKernels, StrandsDeciderBackend},
+    error::{Gemma4Error, Result},
+    kernels::{Gemma4Backend, Gemma4Kernels},
     params::{
         RmsNormClampedParams, VisionGegluSplitParams, VisionPoolParams, VisionPosAddParams,
         VisionQkvSplitParams, VisionSdpaParams,
@@ -22,6 +22,8 @@ use crate::{
 const CLAMP_LO_NONE: f32 = -1e30;
 const CLAMP_HI_NONE: f32 = 1e30;
 
+/// Maximum accepted image dimension per side (`16384` px) to prevent extreme-aspect resize DoS.
+pub const MAX_IMAGE_SIDE: u32 = 16_384;
 /// Maximum accepted raw image payload size (`16 MiB`, matching `strands_decider.core.images`).
 pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum accepted decoded pixel count (`4096 x 4096`, matching `strands_decider.core.images`).
@@ -235,7 +237,7 @@ fn pillow_bicubic_resize_rgb(img: &RgbImage, dst_w: usize, dst_h: usize) -> Vec<
 ///
 /// # Errors
 ///
-/// Returns [`StrandsDeciderError::InvalidRequest`] on invalid base64, unsupported format,
+/// Returns [`Gemma4Error::InvalidRequest`] on invalid base64, unsupported format,
 /// oversized image, or corrupted pixel data.
 pub fn decode_and_prepare_image(
     data: &str,
@@ -244,11 +246,16 @@ pub fn decode_and_prepare_image(
     max_soft_tokens: usize,
 ) -> Result<PreparedImage> {
     let payload = strip_data_uri(data);
-    let raw = BASE64_STANDARD.decode(payload).map_err(|e| {
-        StrandsDeciderError::InvalidRequest(format!("image is not valid base64: {e}"))
-    })?;
+    if payload.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
+        return Err(Gemma4Error::InvalidRequest(format!(
+            "base64 image exceeds {MAX_IMAGE_BYTES} byte decoded limit"
+        )));
+    }
+    let raw = BASE64_STANDARD
+        .decode(payload)
+        .map_err(|e| Gemma4Error::InvalidRequest(format!("image is not valid base64: {e}")))?;
     if raw.len() > MAX_IMAGE_BYTES {
-        return Err(StrandsDeciderError::InvalidRequest(format!(
+        return Err(Gemma4Error::InvalidRequest(format!(
             "image is {} bytes; at most {MAX_IMAGE_BYTES} bytes are accepted",
             raw.len()
         )));
@@ -256,42 +263,43 @@ pub fn decode_and_prepare_image(
 
     let reader = ImageReader::new(Cursor::new(&raw))
         .with_guessed_format()
-        .map_err(|e| {
-            StrandsDeciderError::InvalidRequest(format!("image header unreadable: {e}"))
-        })?;
+        .map_err(|e| Gemma4Error::InvalidRequest(format!("image header unreadable: {e}")))?;
     let format = reader.format().ok_or_else(|| {
-        StrandsDeciderError::InvalidRequest(
-            "image could not be read as PNG/JPEG/WEBP/GIF".to_owned(),
-        )
+        Gemma4Error::InvalidRequest("image could not be read as PNG/JPEG/WEBP/GIF".to_owned())
     })?;
     if !matches!(
         format,
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
     ) {
-        return Err(StrandsDeciderError::InvalidRequest(format!(
+        return Err(Gemma4Error::InvalidRequest(format!(
             "unsupported image format {format:?}; expected PNG/JPEG/WEBP/GIF"
         )));
     }
 
     let mut decoder = reader
         .into_decoder()
-        .map_err(|e| StrandsDeciderError::InvalidRequest(format!("image decoder failed: {e}")))?;
+        .map_err(|e| Gemma4Error::InvalidRequest(format!("image decoder failed: {e}")))?;
     let (hdr_w, hdr_h) = decoder.dimensions();
     if hdr_w == 0 || hdr_h == 0 {
-        return Err(StrandsDeciderError::InvalidRequest(format!(
+        return Err(Gemma4Error::InvalidRequest(format!(
             "image header gives invalid size {hdr_w}x{hdr_h}"
         )));
     }
+    if hdr_w.max(hdr_h) > MAX_IMAGE_SIDE {
+        return Err(Gemma4Error::InvalidRequest(format!(
+            "image side {} exceeds {MAX_IMAGE_SIDE} pixel limit",
+            hdr_w.max(hdr_h)
+        )));
+    }
     if u64::from(hdr_w) * u64::from(hdr_h) > MAX_IMAGE_PIXELS {
-        return Err(StrandsDeciderError::InvalidRequest(format!(
+        return Err(Gemma4Error::InvalidRequest(format!(
             "image is {hdr_w}x{hdr_h}; at most {MAX_IMAGE_PIXELS} pixels are accepted"
         )));
     }
 
     let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
-    let mut dyn_img = image::DynamicImage::from_decoder(decoder).map_err(|e| {
-        StrandsDeciderError::InvalidRequest(format!("image could not be decoded: {e}"))
-    })?;
+    let mut dyn_img = image::DynamicImage::from_decoder(decoder)
+        .map_err(|e| Gemma4Error::InvalidRequest(format!("image could not be decoded: {e}")))?;
     dyn_img.apply_orientation(orientation);
 
     // Composite RGBA/LA/transparent images onto opaque white (matching `strands_decider.images`).
@@ -317,7 +325,7 @@ pub fn decode_and_prepare_image(
             }
         }
         RgbImage::from_raw(w, h, out).ok_or_else(|| {
-            StrandsDeciderError::InvalidRequest("failed to build composited RGB image".to_owned())
+            Gemma4Error::InvalidRequest("failed to build composited RGB image".to_owned())
         })?
     } else {
         dyn_img.to_rgb8()
@@ -420,9 +428,8 @@ impl<B: Backend> VisionLayer<B> {
     }
 }
 
-/// Reusable GPU scratch buffers for [`VisionTower::encode_image`], grown monotonically so steady-
-/// state image encoding performs zero GPU allocations.
-pub(crate) struct VisionScratch<B: Backend> {
+/// Pre-allocated GPU scratch buffers for [`VisionTower`] encoding.
+pub struct VisionScratch<B: Backend> {
     max_patches: usize,
     hidden: B::Buffer,
     norm: B::Buffer,
@@ -438,8 +445,21 @@ pub(crate) struct VisionScratch<B: Backend> {
     pooled_norm: B::Buffer,
 }
 
+impl<B: Backend> std::fmt::Debug for VisionScratch<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionScratch")
+            .field("max_patches", &self.max_patches)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<B: Backend> VisionScratch<B> {
-    pub(crate) fn allocate(dev: &B, cfg: &Gemma4VisionConfig, max_patches: usize) -> Result<Self> {
+    /// Allocates GPU scratch workspace sized for up to `max_patches` patches.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation errors.
+    pub fn allocate(dev: &B, cfg: &Gemma4VisionConfig, max_patches: usize) -> Result<Self> {
         let dv = cfg.hidden_size;
         let iv = cfg.intermediate_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
@@ -465,7 +485,12 @@ impl<B: Backend> VisionScratch<B> {
         })
     }
 
-    pub(crate) fn ensure_capacity(
+    /// Grows scratch buffers if `needed_patches` exceeds current capacity.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation errors.
+    pub fn ensure_capacity(
         &mut self,
         dev: &B,
         cfg: &Gemma4VisionConfig,
@@ -478,8 +503,8 @@ impl<B: Backend> VisionScratch<B> {
     }
 }
 
-/// GPU-resident Gemma 4 Vision Encoder (`vision_tower` + `embed_vision`).
-pub(crate) struct VisionTower<B: Backend> {
+/// GPU-resident Gemma 4 Vision Tower (`vision_tower` + `embed_vision`).
+pub struct VisionTower<B: Backend> {
     config: Gemma4VisionConfig,
     text_hidden_size: usize,
     input_proj: B::Buffer,
@@ -492,10 +517,25 @@ pub(crate) struct VisionTower<B: Backend> {
     memory_bytes: usize,
 }
 
-impl<B: StrandsDeciderBackend> VisionTower<B> {
+impl<B: Backend> std::fmt::Debug for VisionTower<B> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VisionTower")
+            .field("layers", &self.layers.len())
+            .field("text_hidden_size", &self.text_hidden_size)
+            .field("memory_bytes", &self.memory_bytes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<B: Gemma4Backend> VisionTower<B> {
     /// Loads `model.vision_tower.*` and `model.embed_vision.*` onto `dev`.
     #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    pub(crate) fn load(
+    /// Loads vision tower and multimodal projector weights onto `dev`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Gemma4Error`] on missing tensors or GPU upload failures.
+    pub fn load(
         dev: &B,
         repo: &SafetensorsRepo,
         vcfg: &Gemma4VisionConfig,
@@ -633,19 +673,22 @@ impl<B: StrandsDeciderBackend> VisionTower<B> {
         })
     }
 
+    /// Returns the vision tower configuration.
     #[must_use]
-    pub(crate) const fn config(&self) -> &Gemma4VisionConfig {
+    pub const fn config(&self) -> &Gemma4VisionConfig {
         &self.config
     }
 
+    /// Returns total resident GPU memory in bytes.
     #[must_use]
-    pub(crate) const fn memory_bytes(&self) -> usize {
+    pub const fn memory_bytes(&self) -> usize {
         self.memory_bytes
     }
 
     /// Appends all GPU weight buffers owned by the vision tower & embedder so the parent model can
     /// wire/prefetch them into VRAM (`dev.wire_buffers`) once at load time.
-    pub(crate) fn collect_weight_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+    /// Appends all GPU weight buffers for residency pinning.
+    pub fn collect_weight_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
         out.push(&self.input_proj);
         out.push(&self.position_embedding_table);
         out.push(&self.embed_vision_proj);
@@ -677,9 +720,14 @@ impl<B: StrandsDeciderBackend> VisionTower<B> {
         clippy::cast_precision_loss,
         clippy::cast_possible_truncation
     )]
-    pub(crate) fn encode_image(
+    /// Encodes one prepared image patch tensor into `[num_soft_tokens, text_hidden_size]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU dispatch errors.
+    pub fn encode_image(
         &self,
-        kernels: &Gemma4DeciderKernels<B>,
+        kernels: &Gemma4Kernels<B>,
         batch: &mut B::Batch,
         scratch: &VisionScratch<B>,
         patches_buf: B::View<'_>,
@@ -1062,7 +1110,7 @@ fn load_concat_clippable<B: Backend>(
         .collect();
     let mut total_bytes = 0_usize;
     for name in &names {
-        let meta = repo.meta(name).ok_or_else(|| StrandsDeciderError::Weight {
+        let meta = repo.meta(name).ok_or_else(|| Gemma4Error::Weight {
             name: name.clone(),
             reason: "tensor not found".to_owned(),
         })?;
@@ -1083,7 +1131,7 @@ fn load_concat_clippable<B: Backend>(
                 }
             }
             other => {
-                return Err(StrandsDeciderError::Weight {
+                return Err(Gemma4Error::Weight {
                     name: name.clone(),
                     reason: format!("unsupported dtype {other:?} (expected BF16 or F32)"),
                 });
@@ -1094,7 +1142,7 @@ fn load_concat_clippable<B: Backend>(
 }
 
 fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Result<B::Buffer> {
-    let meta = repo.meta(name).ok_or_else(|| StrandsDeciderError::Weight {
+    let meta = repo.meta(name).ok_or_else(|| Gemma4Error::Weight {
         name: name.to_owned(),
         reason: "tensor not found".to_owned(),
     })?;
@@ -1110,7 +1158,7 @@ fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Res
                 .collect();
             Ok(dev.buffer_from_slice(&out)?)
         }
-        other => Err(StrandsDeciderError::Weight {
+        other => Err(Gemma4Error::Weight {
             name: name.to_owned(),
             reason: format!("unsupported dtype {other:?} (expected BF16 or F32)"),
         }),
@@ -1133,7 +1181,7 @@ fn load_f32_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Resu
             .map(|&b| bf16::from_le_bytes(b).to_f32())
             .collect(),
         other => {
-            return Err(StrandsDeciderError::Weight {
+            return Err(Gemma4Error::Weight {
                 name: name.to_owned(),
                 reason: format!("unsupported dtype {other:?} (expected F32 or BF16)"),
             });
@@ -1160,7 +1208,7 @@ fn load_scalar_f32(repo: &SafetensorsRepo, name: &str, default_val: f32) -> Resu
             }
             Ok(f32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]))
         }
-        other => Err(StrandsDeciderError::Weight {
+        other => Err(Gemma4Error::Weight {
             name: name.to_owned(),
             reason: format!("unsupported scalar dtype {other:?}"),
         }),
