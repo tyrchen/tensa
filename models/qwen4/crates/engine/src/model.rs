@@ -24,8 +24,8 @@ use qwen4_rs_backend::{
     GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerParams, KernelEncoder,
     MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
     PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
-    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, ResidencySet, SafetensorsRepo,
-    SpecTreeMetaW8, SpecTreeSampleW8, should_requantize_shared_tensor,
+    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, RequantParams, ResidencySet,
+    SafetensorsRepo, SpecTreeMetaW8, SpecTreeSampleW8, should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
@@ -235,6 +235,20 @@ pub(crate) enum MoeRoutedWeights<B: Backend> {
         switch_down_w: B::Buffer,
         switch_down_s: B::Buffer,
     },
+    /// Opt-in 3-bit g64 affine routed 256-expert MoE stacks (`TENSA_MOE_BITS=3`,
+    /// `clade:DES-477` V4-P5), cutting routed MoE bandwidth by ~22% and wired memory by ~3.6 GiB
+    /// while keeping shared experts, attention, GDN, PLE, and `lm_head` at full precision.
+    Raw3b {
+        switch_gate_w: B::Buffer,
+        switch_gate_s: B::Buffer,
+        switch_gate_b: B::Buffer,
+        switch_up_w: B::Buffer,
+        switch_up_s: B::Buffer,
+        switch_up_b: B::Buffer,
+        switch_down_w: B::Buffer,
+        switch_down_s: B::Buffer,
+        switch_down_b: B::Buffer,
+    },
     /// Bounded SLRU GPU Slab Expert Cache (`clade:RES-236` P0-2): routed expert weights live in
     /// the model's shared [`ExpertSlabCache`] and are paged on demand via 64-bit GPU pointers.
     Paged { layer_idx: usize },
@@ -244,6 +258,17 @@ impl<B: Backend> MoeRoutedWeights<B> {
     pub(crate) fn push_buffers<'a>(&'a self, v: &mut Vec<&'a B::Buffer>) {
         match self {
             Self::Raw {
+                switch_gate_w,
+                switch_gate_s,
+                switch_gate_b,
+                switch_up_w,
+                switch_up_s,
+                switch_up_b,
+                switch_down_w,
+                switch_down_s,
+                switch_down_b,
+            }
+            | Self::Raw3b {
                 switch_gate_w,
                 switch_gate_s,
                 switch_gate_b,
@@ -1452,6 +1477,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                     }
                     MoeRoutedWeights::Marlin { .. }
                     | MoeRoutedWeights::Mxfp4 { .. }
+                    | MoeRoutedWeights::Raw3b { .. }
                     | MoeRoutedWeights::Paged { .. } => None,
                 };
                 if let Some(m) = new_routed {
@@ -1464,6 +1490,119 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                 converted_layers = moe_converted,
                 elapsed_ms = t_moe_mx.elapsed().as_secs_f64() * 1e3,
                 "on-load OCP MXFP4 routed MoE requantization complete"
+            );
+        }
+
+        // Optional on-load GPU requantization of routed 256-expert MoE stacks to 3-bit g64 via
+        // `TENSA_MOE_BITS=3` (`clade:DES-477` V4-P5). Keeps shared experts, attention, GDN, PLE,
+        // and `lm_head` at full precision while cutting wired GPU memory by ~3.6 GiB and active
+        // routed MoE weight traffic by ~22%!
+        let moe_3b = std::env::var("TENSA_MOE_BITS")
+            .ok()
+            .is_some_and(|v| v.trim() == "3");
+        if moe_3b && !moe_mxfp4 && pipes.has_moe_3b() {
+            let t_moe_3b = Instant::now();
+            let mut moe_3b_converted = 0_usize;
+            let gu_rows = tc.num_experts * tc.moe_intermediate_size;
+            let dn_rows = tc.num_experts * tc.hidden_size;
+            let gu_w_bytes = (gu_rows as usize) * (tc.hidden_size as usize) * 3 / 8;
+            let gu_sb_bytes = (gu_rows as usize) * ((tc.hidden_size / 64) as usize) * 2;
+            let dn_w_bytes = (dn_rows as usize) * (tc.moe_intermediate_size as usize) * 3 / 8;
+            let dn_sb_bytes = (dn_rows as usize) * ((tc.moe_intermediate_size / 64) as usize) * 2;
+            for l in &mut layers {
+                let new_routed = match &l.mlp.routed {
+                    MoeRoutedWeights::Raw {
+                        switch_gate_w,
+                        switch_gate_s,
+                        switch_gate_b,
+                        switch_up_w,
+                        switch_up_s,
+                        switch_up_b,
+                        switch_down_w,
+                        switch_down_s,
+                        switch_down_b,
+                    } => {
+                        let gw = ctx.alloc_buffer(gu_w_bytes, Placement::Device)?;
+                        let gs = ctx.alloc_buffer(gu_sb_bytes, Placement::Device)?;
+                        let gb = ctx.alloc_buffer(gu_sb_bytes, Placement::Device)?;
+                        let uw = ctx.alloc_buffer(gu_w_bytes, Placement::Device)?;
+                        let us = ctx.alloc_buffer(gu_sb_bytes, Placement::Device)?;
+                        let ub = ctx.alloc_buffer(gu_sb_bytes, Placement::Device)?;
+                        let dw = ctx.alloc_buffer(dn_w_bytes, Placement::Device)?;
+                        let ds = ctx.alloc_buffer(dn_sb_bytes, Placement::Device)?;
+                        let db = ctx.alloc_buffer(dn_sb_bytes, Placement::Device)?;
+                        let gu_p = RequantParams {
+                            n: gu_rows,
+                            k: tc.hidden_size,
+                            src_bits: 4,
+                            src_g: 64,
+                            dst_bits: 3,
+                        };
+                        let dn_p = RequantParams {
+                            n: dn_rows,
+                            k: tc.moe_intermediate_size,
+                            src_bits: 4,
+                            src_g: 64,
+                            dst_bits: 3,
+                        };
+                        let mut batch = ctx.begin_concurrent_batch(true)?;
+                        pipes.requantize_affine_g64(
+                            &mut batch,
+                            switch_gate_w.view(),
+                            switch_gate_s.view(),
+                            switch_gate_b.view(),
+                            gw.view(),
+                            gs.view(),
+                            gb.view(),
+                            gu_p,
+                        )?;
+                        pipes.requantize_affine_g64(
+                            &mut batch,
+                            switch_up_w.view(),
+                            switch_up_s.view(),
+                            switch_up_b.view(),
+                            uw.view(),
+                            us.view(),
+                            ub.view(),
+                            gu_p,
+                        )?;
+                        pipes.requantize_affine_g64(
+                            &mut batch,
+                            switch_down_w.view(),
+                            switch_down_s.view(),
+                            switch_down_b.view(),
+                            dw.view(),
+                            ds.view(),
+                            db.view(),
+                            dn_p,
+                        )?;
+                        batch.commit_and_wait()?;
+                        Some(MoeRoutedWeights::Raw3b {
+                            switch_gate_w: gw,
+                            switch_gate_s: gs,
+                            switch_gate_b: gb,
+                            switch_up_w: uw,
+                            switch_up_s: us,
+                            switch_up_b: ub,
+                            switch_down_w: dw,
+                            switch_down_s: ds,
+                            switch_down_b: db,
+                        })
+                    }
+                    MoeRoutedWeights::Marlin { .. }
+                    | MoeRoutedWeights::Mxfp4 { .. }
+                    | MoeRoutedWeights::Raw3b { .. }
+                    | MoeRoutedWeights::Paged { .. } => None,
+                };
+                if let Some(m) = new_routed {
+                    l.mlp.routed = m;
+                    moe_3b_converted += 1;
+                }
+            }
+            tracing::info!(
+                converted_layers = moe_3b_converted,
+                elapsed_ms = t_moe_3b.elapsed().as_secs_f64() * 1e3,
+                "on-load 3-bit g64 routed MoE requantization complete (TENSA_MOE_BITS=3)"
             );
         }
 
@@ -16643,6 +16782,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     }
 
     let is_mxfp4_routed = matches!(&mlp.routed, MoeRoutedWeights::Mxfp4 { .. });
+    let is_raw3b_routed = matches!(&mlp.routed, MoeRoutedWeights::Raw3b { .. });
     if matches!(&mlp.routed, MoeRoutedWeights::Paged { .. }) {
         return Err(EngineError::InvalidInput(
             "paged MoE layer requires encode_moe_block_paged (solo decode/prefill/MTP path)"
@@ -16656,6 +16796,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     };
     let fuse_router_topk = pipes.can_fuse_moe_router_topk(moe_p);
     let fuse_shared_down = !is_mxfp4_routed
+        && !is_raw3b_routed
         && use_fused_shared
         && match &mlp.shared_down {
             LinearWeight::Raw(q) => pipes.can_fuse_moe_shared_down(
@@ -16700,7 +16841,7 @@ pub(crate) fn encode_moe_block<B: Backend>(
     }
     batch.barrier()?;
 
-    let use_grouped_moe = pipes.prefer_grouped_moe(s) && scratch.max_s >= 2;
+    let use_grouped_moe = !is_raw3b_routed && pipes.prefer_grouped_moe(s) && scratch.max_s >= 2;
     let fuse_topk_bucket_sort =
         use_grouped_moe && !fuse_router_topk && pipes.can_fuse_moe_topk_bucket_sort(moe_p);
 
@@ -16913,6 +17054,45 @@ pub(crate) fn encode_moe_block<B: Backend>(
                     )?;
                 }
             }
+        }
+        MoeRoutedWeights::Raw3b {
+            switch_gate_w,
+            switch_gate_s,
+            switch_gate_b,
+            switch_up_w,
+            switch_up_s,
+            switch_up_b,
+            switch_down_w,
+            switch_down_s,
+            switch_down_b,
+        } => {
+            pipes.moe_gate_up_swiglu_3b(
+                batch,
+                mixed_v,
+                moe_idx_v,
+                switch_gate_w.view(),
+                switch_gate_s.view(),
+                switch_gate_b.view(),
+                switch_up_w.view(),
+                switch_up_s.view(),
+                switch_up_b.view(),
+                moe_inter_v,
+                moe_p,
+            )?;
+            batch.barrier()?;
+            pipes.moe_down_combine_3b(
+                batch,
+                moe_inter_v,
+                moe_idx_v,
+                moe_w_v,
+                switch_down_w.view(),
+                switch_down_s.view(),
+                switch_down_b.view(),
+                sh_out_v,
+                sh_gate_v,
+                block_out_v,
+                moe_p,
+            )?;
         }
         MoeRoutedWeights::Marlin { .. } | MoeRoutedWeights::Paged { .. } => {
             return Err(EngineError::InvalidInput(

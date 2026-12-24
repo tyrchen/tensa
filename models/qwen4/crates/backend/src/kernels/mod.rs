@@ -69,6 +69,8 @@ struct P4AdvancedKernels<B: Backend> {
     tree_verify_sample_w8: Option<B::Kernel>,
     qsa_kv_quantize_q8: Option<B::Kernel>,
     qsa_kv_dequantize_q8: Option<B::Kernel>,
+    moe_gate_up_swiglu_3b: Option<B::Kernel>,
+    moe_down_combine_3b: Option<B::Kernel>,
 }
 
 impl<B: Backend> P4AdvancedKernels<B> {
@@ -129,6 +131,8 @@ impl<B: Backend> P4AdvancedKernels<B> {
         let tree_verify_sample_w8 = lib.kernel("gpu_tree_verify_sample_w8_native").ok();
         let qsa_kv_quantize_q8 = lib.kernel("qsa_kv_quantize_q8_native").ok();
         let qsa_kv_dequantize_q8 = lib.kernel("qsa_kv_dequantize_q8_native").ok();
+        let moe_gate_up_swiglu_3b = lib.kernel("moe_gate_up_swiglu_qmv_3b").ok();
+        let moe_down_combine_3b = lib.kernel("moe_down_combine_qmv_3b").ok();
 
         Ok(Self {
             gdn_wy_solve,
@@ -149,6 +153,8 @@ impl<B: Backend> P4AdvancedKernels<B> {
             tree_verify_sample_w8,
             qsa_kv_quantize_q8,
             qsa_kv_dequantize_q8,
+            moe_gate_up_swiglu_3b,
+            moe_down_combine_3b,
         })
     }
 }
@@ -1989,6 +1995,99 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_bytes(4, &params)?;
         batch.set_bytes(5, &tree)?;
         batch.dispatch_threads((32, new_blocks as usize, 1), (32, 1, 1))
+    }
+
+    /// Returns `true` when portable 3-bit g64 routed MoE decode kernels (`TENSA_MOE_BITS=3`,
+    /// `clade:DES-477` V4-P5) are loaded.
+    #[must_use]
+    pub const fn has_moe_3b(&self) -> bool {
+        self.p4.moe_gate_up_swiglu_3b.is_some() && self.p4.moe_down_combine_3b.is_some()
+    }
+
+    /// Encodes fused 3-bit g64 routed MoE `gate_proj + up_proj + SwiGLU` (`clade:DES-477` V4-P5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if 3-bit MoE kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_gate_up_swiglu_3b(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        top_idx: B::View<'_>,
+        gate_w: B::View<'_>,
+        gate_s: B::View<'_>,
+        gate_b: B::View<'_>,
+        up_w: B::View<'_>,
+        up_s: B::View<'_>,
+        up_b: B::View<'_>,
+        inter_out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.moe_gate_up_swiglu_3b else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_gate_up_swiglu_3b",
+                reason: "3-bit MoE kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let num_sgs = (params.i as usize).div_ceil(2);
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        let grid_z = (params.s as usize) * (params.top_k as usize);
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, gate_w)?;
+        batch.set_buffer(3, gate_s)?;
+        batch.set_buffer(4, gate_b)?;
+        batch.set_buffer(5, up_w)?;
+        batch.set_buffer(6, up_s)?;
+        batch.set_buffer(7, up_b)?;
+        batch.set_buffer(8, inter_out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threads((32, grid_y, grid_z), (32, 4, 1))
+    }
+
+    /// Encodes fused 3-bit g64 routed MoE `down_proj + weighted combine + sigmoid(shared_gate) *
+    /// shared_out` (`clade:DES-477` V4-P5).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if 3-bit MoE kernels are unavailable.
+    #[allow(clippy::too_many_arguments)]
+    pub fn moe_down_combine_3b(
+        &self,
+        batch: &mut B::Batch,
+        inter: B::View<'_>,
+        top_idx: B::View<'_>,
+        top_weights: B::View<'_>,
+        down_w: B::View<'_>,
+        down_s: B::View<'_>,
+        down_b: B::View<'_>,
+        shared_out: B::View<'_>,
+        shared_gate_logit: B::View<'_>,
+        out: B::View<'_>,
+        params: MoeParams,
+    ) -> Result<()> {
+        let Some(k) = &self.p4.moe_down_combine_3b else {
+            return Err(BackendError::InvalidArgs {
+                kernel: "moe_down_combine_3b",
+                reason: "3-bit MoE kernels unavailable on this backend".to_owned(),
+            });
+        };
+        let num_sgs = (params.d as usize).div_ceil(4);
+        let grid_y = num_sgs.div_ceil(4) * 4;
+        batch.set_kernel(k)?;
+        batch.set_buffer(0, inter)?;
+        batch.set_buffer(1, top_idx)?;
+        batch.set_buffer(2, top_weights)?;
+        batch.set_buffer(3, down_w)?;
+        batch.set_buffer(4, down_s)?;
+        batch.set_buffer(5, down_b)?;
+        batch.set_buffer(6, shared_out)?;
+        batch.set_buffer(7, shared_gate_logit)?;
+        batch.set_buffer(8, out)?;
+        batch.set_bytes(9, &params)?;
+        batch.dispatch_threads((32, grid_y, params.s as usize), (32, 4, 1))
     }
 
     /// Returns `true` when portable `PrefixCache` Q8 QSA KV compression kernels are loaded.
