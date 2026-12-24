@@ -1249,14 +1249,17 @@ __device__ __forceinline__ void tree_verify_sample_w8(
         }
         return false;
     });
-    const float total_sum = fmaxf(block_sum(local_sum, lane, sg_id, sg_max), 1e-30f);
+    const float total_sum = fmaxf(block_sum(local_sum, sg_max, lane, sg_id), 1e-30f);
 
     const uint bin_c = hist_cnt[tid];
     hist_prob[tid] = float(bin_c) * expf(-(float(tid) + 0.5f) / BIN_SCALE);
     threadgroup_barrier_all();
 
     if (tid == 0u) {
-        tg_delta_cut = histogram_cutoff(hist_cnt, hist_prob, sd.top_k, sd.top_p, total_sum, min_p_cut);
+        SampleParams tmp{};
+        tmp.top_k = sd.top_k;
+        tmp.top_p = sd.top_p;
+        tg_delta_cut = histogram_cutoff(hist_cnt, hist_prob, tmp, total_sum, min_p_cut);
     }
     threadgroup_barrier_all();
     const float delta_cut = tg_delta_cut;
@@ -1302,7 +1305,7 @@ __device__ __forceinline__ void tree_verify_sample_w8(
         return false;
     });
 
-    const float kept_total = fmaxf(block_sum(my_kept, lane, sg_id, sg_max), 1e-30f);
+    const float kept_total = fmaxf(block_sum(my_kept, sg_max, lane, sg_id), 1e-30f);
     float comp_max = neg_inf();
     uint comp_tok = argmax_orig;
     block_argmax_kv(best_comp_g, best_comp_tok, lane, sg_id, sg_max, sg_idx, comp_max, comp_tok);

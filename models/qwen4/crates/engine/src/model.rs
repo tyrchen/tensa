@@ -442,6 +442,7 @@ pub(crate) struct ResidentPleBuffers<B: Backend> {
     pub(crate) table_w: B::Buffer,
     pub(crate) table_s: B::Buffer,
     pub(crate) table_b: B::Buffer,
+    pub(crate) _residency: Option<B::Residency>,
 }
 
 pub(crate) enum PleTableRef<'a, B: Backend> {
@@ -1890,6 +1891,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
                         table_w,
                         table_s,
                         table_b,
+                        ..
                     }) = &p.table
                     {
                         bufs.push(mults);
@@ -3993,6 +3995,7 @@ impl<B: Backend> Qwen4Model<B> {
                             table_w,
                             table_s,
                             table_b,
+                            ..
                         }) => {
                             self.pipes.ple_hash_lookup_batched(
                                 &mut batch,
@@ -5916,6 +5919,7 @@ impl<B: Backend> Qwen4Model<B> {
                             table_w,
                             table_s,
                             table_b,
+                            ..
                         }) => {
                             for (seg, &poff) in ple_offs.iter().enumerate() {
                                 let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
@@ -7862,6 +7866,7 @@ impl<B: Backend> Qwen4Model<B> {
                             table_w,
                             table_s,
                             table_b,
+                            ..
                         }) => {
                             for (seg, &poff) in ple_offs.iter().enumerate() {
                                 let pv = st_v.subslice(poff, b * PLE_SLOT_DESC_BYTES)?;
@@ -9140,6 +9145,7 @@ impl<B: Backend> Qwen4Model<B> {
                         table_w,
                         table_s,
                         table_b,
+                        ..
                     }) => {
                         for (pi, cache) in caches.iter().enumerate() {
                             let LayerCache::DeltaNet {
@@ -10502,6 +10508,7 @@ impl<B: Backend> Qwen4Model<B> {
                         table_w,
                         table_s,
                         table_b,
+                        ..
                     }) => {
                         if let Some((st_v, _, ple_offs)) = slot_table {
                             let ple_slots_v =
@@ -11703,6 +11710,7 @@ impl<B: Backend> Qwen4Model<B> {
                         table_w,
                         table_s,
                         table_b,
+                        ..
                     }) => {
                         let ple_hash_p = PleHashParams {
                             s,
@@ -12860,8 +12868,72 @@ impl<B: Backend> Qwen4Model<B> {
         draft_depth: usize,
         sampling: SamplingConfig,
     ) -> Result<MtpReport> {
-        if self.dflash2.is_some() && draft_depth > 0 && !sampling.has_penalties() {
-            return self.generate_dflash2(prompt_ids, max_new_tokens, eos_ids, sampling);
+        if self.dflash2.is_some() && draft_depth > 0 {
+            if !sampling.has_penalties() {
+                return self.generate_dflash2(prompt_ids, max_new_tokens, eos_ids, sampling);
+            }
+            // V5-P1 exact ancestor-incremental tree penalties + DFlash2 via StreamSession!
+            let max_ctx = u32::try_from(
+                prompt_ids
+                    .len()
+                    .saturating_add(max_new_tokens)
+                    .saturating_add(64),
+            )
+            .unwrap_or(8192);
+            let mut cache = self.new_cache(max_ctx)?;
+            let mut params = SamplingParams::default();
+            params.temperature = sampling.temperature;
+            params.top_p = sampling.top_p;
+            params.top_k = sampling.top_k as usize;
+            params.min_p = sampling.min_p;
+            params.repetition_penalty = sampling.repetition_penalty;
+            params.presence_penalty = sampling.presence_penalty;
+            params.frequency_penalty = sampling.frequency_penalty;
+            params.max_tokens = max_new_tokens;
+            params.seed = Some(sampling.seed);
+            let mut sess = StreamSession::start(
+                self,
+                prompt_ids,
+                0,
+                &mut cache,
+                &params,
+                eos_ids,
+                true,
+                draft_depth,
+                false,
+                &[],
+            )?;
+            let cancel = AtomicBool::new(false);
+            let mut tokens = Vec::with_capacity(max_new_tokens);
+            loop {
+                match sess.step(
+                    self,
+                    &mut cache,
+                    &cancel,
+                    64,
+                    None::<&mut ()>,
+                    |_, _| {},
+                    |tok| {
+                        tokens.push(tok);
+                        true
+                    },
+                )? {
+                    StreamStepOutcome::Continue => {}
+                    StreamStepOutcome::Finished(stats) => {
+                        return Ok(MtpReport {
+                            token_ids: tokens,
+                            prompt_tokens: prompt_ids.len(),
+                            ttft_secs: stats.ttft_secs,
+                            decode_secs: stats.decode_secs,
+                            total_drafted: stats.mtp_total_drafts,
+                            total_accepted: stats.mtp_accepted_drafts,
+                            verify_cycles: stats.mtp_verify_steps,
+                            prompt_lookup_cycles: 0,
+                            mean_encode_us: 0.0,
+                        });
+                    }
+                }
+            }
         }
         let max_ctx = u32::try_from(
             prompt_ids
@@ -18040,13 +18112,27 @@ fn load_ple<B: Qwen4Backend>(
                             prefixes_bg.iter().map(|p| format!("{p}.{part}")).collect();
                         Ok(repo_bg.load_concat_parallel(&*ctx_bg, &names)?)
                     };
+                    let table_w = load_part("weight")?;
+                    let table_s = load_part("scales")?;
+                    let table_b = load_part("biases")?;
+                    let residency = ctx_bg
+                        .wire_buffers(&[
+                            &mults,
+                            &head_sizes,
+                            &head_row_offs,
+                            &table_w,
+                            &table_s,
+                            &table_b,
+                        ])
+                        .ok();
                     Ok(ResidentPleBuffers {
                         mults,
                         head_sizes,
                         head_row_offs,
-                        table_w: load_part("weight")?,
-                        table_s: load_part("scales")?,
-                        table_b: load_part("biases")?,
+                        table_w,
+                        table_s,
+                        table_b,
+                        _residency: residency,
                     })
                 })();
                 match load_res {
@@ -18117,6 +18203,7 @@ fn load_ple<B: Qwen4Backend>(
                 table_w,
                 table_s,
                 table_b,
+                _residency: None,
             }),
             bits,
             group_size,

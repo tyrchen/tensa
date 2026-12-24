@@ -97,7 +97,7 @@ fn max_bf16_diff(a: &[u16], b: &[u16]) -> f32 {
 
 #[test]
 fn test_should_match_serial_root_paths_for_gdn_tree_and_side_branch_replay() {
-    let dev = TestBackend::new().expect("init GPU backend");
+    let dev = TestBackend::open().expect("init GPU backend");
     let pipes = Qwen4Kernels::load(&dev).expect("load kernels");
     if !pipes.has_spec_tree_w8() {
         return;
@@ -350,7 +350,7 @@ fn test_should_match_serial_root_paths_for_gdn_tree_and_side_branch_replay() {
 
 #[test]
 fn test_should_match_serial_root_paths_for_ple_tree_and_side_branch_rollback() {
-    let dev = TestBackend::new().expect("init GPU backend");
+    let dev = TestBackend::open().expect("init GPU backend");
     let pipes = Qwen4Kernels::load(&dev).expect("load kernels");
     if !pipes.has_spec_tree_w8() {
         return;
@@ -614,7 +614,7 @@ fn test_should_match_serial_root_paths_for_ple_tree_and_side_branch_rollback() {
 
 #[test]
 fn test_should_match_serial_root_paths_for_qsa_tree_compact_and_indexer() {
-    let dev = TestBackend::new().expect("init GPU backend");
+    let dev = TestBackend::open().expect("init GPU backend");
     let pipes = Qwen4Kernels::load(&dev).expect("load kernels");
     if !pipes.has_spec_tree_w8() {
         return;
@@ -913,7 +913,7 @@ fn test_should_match_serial_root_paths_for_qsa_tree_compact_and_indexer() {
 
 #[test]
 fn test_should_match_serial_root_paths_for_gdn_int8_tree_and_side_branch_replay() {
-    let dev = TestBackend::new().expect("init GPU backend");
+    let dev = TestBackend::open().expect("init GPU backend");
     let pipes = Qwen4Kernels::load(&dev).expect("load kernels");
     if !pipes.has_spec_tree_w8() {
         return;

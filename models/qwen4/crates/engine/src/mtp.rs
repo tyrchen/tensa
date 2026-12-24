@@ -270,6 +270,16 @@ pub trait GrammarDriver {
     }
 }
 
+impl GrammarDriver for () {
+    fn next_mask(&mut self) -> std::result::Result<MaskAction, String> {
+        Ok(MaskAction::Unconstrained)
+    }
+
+    fn commit_token(&mut self, _tok: u32) -> std::result::Result<(), String> {
+        Ok(())
+    }
+}
+
 /// Telemetry returned by [`crate::Qwen4Model::generate_server_stream`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]

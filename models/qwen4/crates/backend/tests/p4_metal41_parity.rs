@@ -57,7 +57,7 @@ fn max_bf16_diff(a: &[u16], b: &[u16]) -> f32 {
 
 #[test]
 fn test_should_match_gdn_wy_blk16_against_baseline_and_speedup_prefill() {
-    let dev = TestBackend::new().expect("init GPU backend");
+    let dev = TestBackend::open().expect("init GPU backend");
     let pipes = Qwen4Kernels::load(&dev).expect("load kernels");
     if !pipes.has_gdn_wy_blk16() {
         return;
@@ -303,7 +303,7 @@ fn test_should_match_gdn_wy_blk16_against_baseline_and_speedup_prefill() {
 
 #[test]
 fn test_should_select_exact_top512_blocks_with_chunked_radix_topk_over_131k_ctx() {
-    let dev = TestBackend::new().expect("init GPU backend");
+    let dev = TestBackend::open().expect("init GPU backend");
     let pipes = Qwen4Kernels::load(&dev).expect("load kernels");
     if !pipes.has_qsa_topk_chunked() {
         return;
@@ -410,7 +410,7 @@ fn test_should_select_exact_top512_blocks_with_chunked_radix_topk_over_131k_ctx(
 
 #[test]
 fn test_should_match_chained_nax_moe_against_2stage_grouped_moe_without_deadlock() {
-    let dev = TestBackend::new().expect("init GPU backend");
+    let dev = TestBackend::open().expect("init GPU backend");
     let pipes = Qwen4Kernels::load(&dev).expect("load kernels");
     if !pipes.has_chained_moe_nax() {
         return;

@@ -255,6 +255,27 @@ fn main() -> Result<()> {
             .replace('\n', " "),
     );
 
+    // 4c. V5-P1 Exact Penalty + DFlash2 / MTP Tree Verification (presence_penalty=0.6, rep=1.05).
+    let pen_sampling = SamplingConfig {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 40,
+        repetition_penalty: 1.05,
+        presence_penalty: 0.6,
+        frequency_penalty: 0.1,
+        seed: 2026,
+        ..SamplingConfig::default()
+    };
+    let r_pen = model.generate_mtp(&zh_ids, 256, &eos_ids, k, pen_sampling)?;
+    println!(
+        " [V5-P1 Penalty ZH-Rust 256t K={k}] {:.1} tok/s | TTFT={:.1} ms | accept={:.2} tok/cyc \
+         ({:.1}%)",
+        r_pen.decode_tok_per_sec(),
+        r_pen.ttft_secs * 1e3,
+        r_pen.mean_tokens_per_cycle(),
+        r_pen.acceptance_rate() * 100.0,
+    );
+
     // 5. Long-Context QSA Sparse Indexer (> 2048 tokens!)
     let mut long_text =
         String::from("<|im_start|>user\nRemember this exact secret codename: TITAN-M5-4096.\n\n");

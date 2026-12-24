@@ -1151,6 +1151,18 @@ __device__ __forceinline__ void qmm_tc_cb_impl(
 #endif
 }
 
+// Forward declaration for pre-SM80 fallback inside `qmm_tc_wide_impl`.
+template <int BITS>
+__device__ __forceinline__ void qmm_tiled_impl(
+    const bfloat* __restrict__ x,
+    const uchar* __restrict__ w_q,
+    const bfloat* __restrict__ scales,
+    const bfloat* __restrict__ biases,
+    bfloat* __restrict__ y,
+    const QuantParams& p,
+    uint3 tgid
+);
+
 // 5. SM80+ Wide-N Continuous-Batching Tensor Core QMM (`BM in {16, 32}, BN = 64, BK = 64`,
 //    4 warps = 128 threads, 4 warps x 16 N-cols, 2-stage double-buffered SMEM, ZERO intra-CTA
 //    K-reduction!). Cuts A-matrix traffic by 4x on wide projections (`N >= 4096`: `gdn.in_proj`

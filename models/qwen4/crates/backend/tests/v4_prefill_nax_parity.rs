@@ -39,7 +39,7 @@ fn max_bf16_diff(a: &[u16], b: &[u16]) -> f32 {
 
 #[test]
 fn test_should_match_qsa_dense_prefill_nax_and_speedup_over_gqa8() {
-    let dev = TestBackend::new().expect("init GPU backend");
+    let dev = TestBackend::open().expect("init GPU backend");
     let pipes = Qwen4Kernels::load(&dev).expect("load kernels");
     if !pipes.has_qsa_prefill_nax() {
         return;
@@ -242,7 +242,7 @@ fn test_should_match_qsa_dense_prefill_nax_and_speedup_over_gqa8() {
 
 #[test]
 fn test_should_match_qsa_indexed_prefill_nax_and_speedup_over_gqa8() {
-    let dev = TestBackend::new().expect("init GPU backend");
+    let dev = TestBackend::open().expect("init GPU backend");
     let pipes = Qwen4Kernels::load(&dev).expect("load kernels");
     if !pipes.has_qsa_prefill_nax() {
         return;
