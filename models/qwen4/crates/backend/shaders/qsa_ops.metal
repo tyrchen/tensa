@@ -12,6 +12,9 @@
 
 #include <metal_stdlib>
 #include <metal_simdgroup>
+#if __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#endif
 
 using namespace metal;
 
@@ -2311,3 +2314,506 @@ kernel void qsa_compact_tree_kv_native(
         }
     }
 }
+
+#if __METAL_VERSION__ >= 400
+
+// ---------------------------------------------------------------------------
+// 11. Metal 4.1 (Apple10+) Hardware NAX FlashAttention Prefill (`clade:DES-477` V4-P1)
+//     Replaces scalar `gqa8` FP32 dot loops with 8-SIMDgroup `matmul2d` BF16 NAX tiles
+//     processing 256 KV tokens per outer iteration (`D = 256, GQA = 8`):
+//       - `qsa_dense_sdpa_prefill_nax`:   `M_TILE = 32` (4 query tokens x 8 GQA heads)
+//       - `qsa_indexed_sdpa_prefill_nax`: `M_TILE = 16` (1 query token x 8 GQA heads padded to 16)
+//     `MTLMathModeFast` safe (finite sentinel `-1e30f`, subnormal-free FP16/FP32 `exp2`).
+// ---------------------------------------------------------------------------
+
+constant constexpr float kQsaNaxNegSentinel = -1e30f;
+constant constexpr float kQsaNaxNegCheck    = -1e29f;
+constant constexpr float kQsaNaxLog2E       = 1.4426950408889634f;
+constant constexpr float kQsaNaxLazyHead    = 4.0f;
+constant constexpr float kQsaNaxEGuard      = 15.0f;
+
+inline half qsa_nax_exp2_h(float d) {
+    return (d >= -14.0f) ? fast::exp2(half(min(d, 15.5f))) : half(0.0h);
+}
+
+inline float qsa_nax_exp2_f(float dm) {
+    return (dm >= -126.0f) ? fast::exp2(min(dm, 0.0f)) : 0.0f;
+}
+
+inline float qsa_nax_sigmoid(float x) {
+    float e = precise::exp(-abs(x));
+    return (x >= 0.0f) ? (1.0f / (1.0f + e)) : (e / (1.0f + e));
+}
+
+struct QsaNaxChunkScratch {
+    float ref[8][32];
+    float lsum[8][32];
+};
+
+template <uint M_TILE, typename QMatOp, typename QLType, typename KRType, typename SCT>
+inline void qsa_nax_page_softmax(
+    thread const QMatOp& op_qk,
+    thread SCT& s_ct,
+    float m_ref_r,
+    uint sg,
+    uint lane,
+    threadgroup bfloat* P_sg,
+    threadgroup QsaNaxChunkScratch& scratch,
+    bool sg_act
+) {
+    using namespace mpp::tensor_ops;
+    if (sg_act) {
+        auto rmax_ct = op_qk.template get_row_reduction_destination_cooperative_tensor<QLType, KRType, float>();
+        reduce_rows(s_ct, rmax_ct, reduction_operation::max, kQsaNaxNegSentinel);
+        rmax_ct.store(tensor<threadgroup float, dextents<int, 1>, tensor_inline>(
+            scratch.ref[sg], dextents<int, 1>{int(M_TILE)}, array<int, 1>{1}
+        ));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_act) {
+        if (lane < M_TILE) {
+            float pmax = scratch.ref[sg][lane];
+            bool ph = (pmax > kQsaNaxNegCheck);
+            bool sh = ph && ((m_ref_r <= kQsaNaxNegCheck) || ((pmax - m_ref_r) > kQsaNaxEGuard));
+            scratch.ref[sg][lane] = ph ? (sh ? (pmax - kQsaNaxLazyHead) : m_ref_r) : kQsaNaxNegSentinel;
+        }
+    } else if (lane < M_TILE) {
+        scratch.ref[sg][lane] = kQsaNaxNegSentinel;
+        scratch.lsum[sg][lane] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg_act) {
+        #pragma clang loop unroll(full)
+        for (ushort e = 0; e < s_ct.get_capacity(); ++e) {
+            if (!s_ct.is_valid_element(e)) continue;
+            auto idx = s_ct.get_multidimensional_index(e);
+            uint r = uint(idx[1]);
+            uint c = uint(idx[0]);
+            float pref = scratch.ref[sg][r];
+            half ph = (pref > kQsaNaxNegCheck) ? qsa_nax_exp2_h(s_ct[e] - pref) : half(0.0h);
+            s_ct[e] = float(ph);
+            P_sg[r * 32u + c] = bfloat(ph);
+        }
+        auto rsum_ct = op_qk.template get_row_reduction_destination_cooperative_tensor<QLType, KRType, float>();
+        reduce_rows(s_ct, rsum_ct, reduction_operation::sum, 0.0f);
+        rsum_ct.store(tensor<threadgroup float, dextents<int, 1>, tensor_inline>(
+            scratch.lsum[sg], dextents<int, 1>{int(M_TILE)}, array<int, 1>{1}
+        ));
+    }
+}
+
+// Dense QSA NAX Prefill (`D = 256, GQA = 8, M_TILE = 32` = 4 tokens x 8 heads).
+// Grid (threadgroups): (1, HK, ceil(S / 4)), Threadgroup: (256, 1, 1).
+kernel void qsa_dense_sdpa_prefill_nax(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_cache [[buffer(1)]],
+    const device bfloat* v_cache [[buffer(2)]],
+    const device bfloat* proj_all [[buffer(3)]],
+    device bfloat* out [[buffer(4)]],
+    constant QsaParams& p [[buffer(5)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tgp [[threadgroup_position_in_grid]]
+) {
+    using namespace mpp::tensor_ops;
+    constexpr uint M_TILE = 32u;
+    uint hk = tgp.y;
+    uint s0 = tgp.z * 4u;
+    if (hk >= p.HK || s0 >= p.S) {
+        return;
+    }
+
+    uint n_tok = min(4u, p.S - s0);
+    uint n_rows = n_tok * 8u;
+    uint max_q_end = p.offset + s0 + n_tok;
+    size_t kv_head_base = size_t(hk) * size_t(p.max_ctx) * 256u;
+    const device bfloat* kc_h = k_cache + kv_head_base;
+    const device bfloat* vc_h = v_cache + kv_head_base;
+
+    alignas(16) threadgroup bfloat P_s[8][M_TILE * 32u]; // 16,384 B
+    alignas(16) threadgroup QsaNaxChunkScratch scratch;  //  2,048 B
+
+    using DevBf16 = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TgBf16 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        32, 32, 32, false, true, false, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    constexpr auto desc_pv = matmul2d_descriptor(
+        32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc_qk, execution_simdgroup> op_qk;
+    matmul2d<desc_pv, execution_simdgroup> op_pv;
+
+    auto p_dummy = TgBf16(P_s[0], dextents<int, 2>{32, 32}, array<int, 2>{1, 32});
+    auto v_dummy = DevBf16(const_cast<device bfloat*>(vc_h), dextents<int, 2>{32, 32}, array<int, 2>{1, 256});
+    auto o_acc = op_pv.template get_destination_cooperative_tensor<decltype(p_dummy), decltype(v_dummy), float>();
+    auto o_tmp = op_pv.template get_destination_cooperative_tensor<decltype(p_dummy), decltype(v_dummy), float>();
+    #pragma clang loop unroll(full)
+    for (ushort e = 0; e < o_acc.get_capacity(); ++e) {
+        if (o_acc.is_valid_element(e)) o_acc[e] = 0.0f;
+    }
+
+    auto q_ct = op_qk.template get_left_input_cooperative_tensor<bfloat, bfloat, float>();
+    float m_ref_r = kQsaNaxNegSentinel;
+    float l_tot_r = 0.0f;
+    float q_scale = p.scale * kQsaNaxLog2E;
+    uint my_q_end = p.offset + s0 + (lane >> 3u) + 1u;
+    uint d_sg = sg * 32u;
+
+    for (uint step_t = 0u; step_t < max_q_end; step_t += 256u) {
+        uint sg_t0 = step_t + sg * 32u;
+        bool sg_act = (sg_t0 < max_q_end);
+        uint sg_cnt = sg_act ? min(32u, max_q_end - sg_t0) : 0u;
+
+        auto k_sub0 = DevBf16(
+            const_cast<device bfloat*>(kc_h + size_t(sg_t0) * 256u),
+            dextents<int, 2>{32, int(sg_cnt)},
+            array<int, 2>{1, 256}
+        );
+        auto s_ct = op_qk.template get_destination_cooperative_tensor<TgBf16, DevBf16, float>();
+        if (sg_act) {
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < s_ct.get_capacity(); ++e) {
+                if (s_ct.is_valid_element(e)) s_ct[e] = 0.0f;
+            }
+            for (uint db = 0u; db < 8u; ++db) {
+                uint d_off = db * 32u;
+                #pragma clang loop unroll(full)
+                for (ushort e = 0; e < q_ct.get_capacity(); ++e) {
+                    if (!q_ct.is_valid_element(e)) continue;
+                    auto idx = q_ct.get_multidimensional_index(e);
+                    uint r = uint(idx[1]);
+                    if (r < n_rows) {
+                        uint qi = s0 + (r >> 3u);
+                        uint qh = hk * 8u + (r & 7u);
+                        q_ct[e] = q_in[(size_t(qi) * size_t(p.HQ) + size_t(qh)) * 256u + d_off + uint(idx[0])];
+                    } else {
+                        q_ct[e] = bfloat(0.0f);
+                    }
+                }
+                auto k_sub = DevBf16(
+                    const_cast<device bfloat*>(kc_h + size_t(sg_t0) * 256u + d_off),
+                    dextents<int, 2>{32, int(sg_cnt)},
+                    array<int, 2>{1, 256}
+                );
+                op_qk.run(q_ct, k_sub, s_ct);
+            }
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < s_ct.get_capacity(); ++e) {
+                bool ve = s_ct.is_valid_element(e);
+                auto idx = ve ? s_ct.get_multidimensional_index(e) : array<int, 2>{0, 0};
+                uint r = uint(idx[1]);
+                uint r_qend = simd_shuffle(my_q_end, ushort(r));
+                if (ve) {
+                    uint tp = sg_t0 + uint(idx[0]);
+                    bool vis = (r < n_rows) && (tp < r_qend);
+                    s_ct[e] = vis ? (s_ct[e] * q_scale) : kQsaNaxNegSentinel;
+                }
+            }
+        }
+        qsa_nax_page_softmax<M_TILE, decltype(op_qk), TgBf16, DevBf16>(
+            op_qk, s_ct, m_ref_r, sg, lane, P_s[sg], scratch, sg_act
+        );
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Phase 2: optimistic / guarded-raise PV accumulation across all 8 pages.
+        bool row_raised = false;
+        float new_ref = m_ref_r;
+        #pragma clang loop unroll(full)
+        for (uint pg = 0u; pg < 8u; ++pg) {
+            float pl = scratch.lsum[pg][lane];
+            if (pl > 0.0f) {
+                float pr = scratch.ref[pg][lane];
+                if ((m_ref_r <= kQsaNaxNegCheck) || (pr != m_ref_r)) row_raised = true;
+                new_ref = max(new_ref, pr);
+            }
+        }
+        bool any_raise = simd_any(row_raised);
+        if (!any_raise) {
+            #pragma clang loop unroll(full)
+            for (uint pg = 0u; pg < 8u; ++pg) {
+                uint pg_t0 = step_t + pg * 32u;
+                if (pg_t0 >= max_q_end) break;
+                uint pg_cnt = min(32u, max_q_end - pg_t0);
+                auto p_t = TgBf16(P_s[pg], dextents<int, 2>{32, 32}, array<int, 2>{1, 32});
+                auto v_t = DevBf16(
+                    const_cast<device bfloat*>(vc_h + size_t(pg_t0) * 256u + d_sg),
+                    dextents<int, 2>{32, int(pg_cnt)},
+                    array<int, 2>{1, 256}
+                );
+                op_pv.run(p_t, v_t, o_acc);
+                l_tot_r += scratch.lsum[pg][lane];
+            }
+        } else {
+            float alpha_old = (m_ref_r > kQsaNaxNegCheck && new_ref > kQsaNaxNegCheck)
+                ? qsa_nax_exp2_f(m_ref_r - new_ref)
+                : 0.0f;
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < o_acc.get_capacity(); ++e) {
+                bool ve = o_acc.is_valid_element(e);
+                float alp = simd_shuffle(alpha_old, ushort(ve ? uint(o_acc.get_multidimensional_index(e)[1]) : 0u));
+                if (ve) o_acc[e] *= alp;
+            }
+            l_tot_r *= alpha_old;
+            #pragma clang loop unroll(full)
+            for (uint pg = 0u; pg < 8u; ++pg) {
+                uint pg_t0 = step_t + pg * 32u;
+                if (pg_t0 >= max_q_end) break;
+                uint pg_cnt = min(32u, max_q_end - pg_t0);
+                float pl = scratch.lsum[pg][lane];
+                float pr = scratch.ref[pg][lane];
+                float beta_p = (pl > 0.0f && new_ref > kQsaNaxNegCheck)
+                    ? qsa_nax_exp2_f(pr - new_ref)
+                    : 0.0f;
+                l_tot_r = fma(pl, beta_p, l_tot_r);
+                #pragma clang loop unroll(full)
+                for (ushort e = 0; e < o_tmp.get_capacity(); ++e) {
+                    if (o_tmp.is_valid_element(e)) o_tmp[e] = 0.0f;
+                }
+                auto p_t = TgBf16(P_s[pg], dextents<int, 2>{32, 32}, array<int, 2>{1, 32});
+                auto v_t = DevBf16(
+                    const_cast<device bfloat*>(vc_h + size_t(pg_t0) * 256u + d_sg),
+                    dextents<int, 2>{32, int(pg_cnt)},
+                    array<int, 2>{1, 256}
+                );
+                op_pv.run(p_t, v_t, o_tmp);
+                #pragma clang loop unroll(full)
+                for (ushort e = 0; e < o_acc.get_capacity(); ++e) {
+                    bool ve = o_acc.is_valid_element(e);
+                    float bp = simd_shuffle(beta_p, ushort(ve ? uint(o_acc.get_multidimensional_index(e)[1]) : 0u));
+                    if (ve) o_acc[e] = fma(o_tmp[e], bp, o_acc[e]);
+                }
+            }
+            m_ref_r = new_ref;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l_r = (l_tot_r > 0.0f) ? (1.0f / l_tot_r) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (ushort e = 0; e < o_acc.get_capacity(); ++e) {
+        bool ve = o_acc.is_valid_element(e);
+        auto idx = ve ? o_acc.get_multidimensional_index(e) : array<int, 2>{0, 0};
+        uint r = uint(idx[1]);
+        uint d = d_sg + uint(idx[0]);
+        float inv_l = simd_shuffle(inv_l_r, ushort(r));
+        if (ve && r < n_rows) {
+            uint qi = s0 + (r >> 3u);
+            uint qh = hk * 8u + (r & 7u);
+            float gv = float(proj_all[size_t(qi) * size_t(p.in_stride) + size_t(qh) * 512u + 256u + d]);
+            out[(size_t(qi) * size_t(p.HQ) + size_t(qh)) * 256u + d] =
+                bfloat((o_acc[e] * inv_l) * qsa_nax_sigmoid(gv));
+        }
+    }
+}
+
+// Sparse Indexed QSA NAX Prefill (`D = 256, GQA = 8, M_TILE = 16` padded from 8 heads, 11.3 KiB SMEM).
+// Grid (threadgroups): (1, HK, S), Threadgroup: (256, 1, 1).
+kernel void qsa_indexed_sdpa_prefill_nax(
+    const device bfloat* q_in [[buffer(0)]],
+    const device bfloat* k_cache [[buffer(1)]],
+    const device bfloat* v_cache [[buffer(2)]],
+    const device bfloat* proj_all [[buffer(3)]],
+    const device int* tok_indices [[buffer(4)]],
+    device bfloat* out [[buffer(5)]],
+    constant QsaSparseParams& sp [[buffer(6)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint3 tgp [[threadgroup_position_in_grid]]
+) {
+    using namespace mpp::tensor_ops;
+    constexpr uint M_TILE = 16u;
+    constant QsaParams& p = sp.base;
+    uint hk = tgp.y;
+    uint s = tgp.z;
+    if (hk >= p.HK || s >= p.S) {
+        return;
+    }
+
+    size_t kv_head_base = size_t(hk) * size_t(p.max_ctx) * 256u;
+    const device bfloat* kc_h = k_cache + kv_head_base;
+    const device bfloat* vc_h = v_cache + kv_head_base;
+    const device int* idx_row = tok_indices + size_t(s) * size_t(sp.sel_k);
+    const device bfloat* q_base = q_in + (size_t(s) * size_t(p.HQ) + size_t(hk) * 8u) * 256u;
+
+    alignas(16) threadgroup bfloat P_s[8][M_TILE * 32u]; //  8,192 B
+    alignas(16) threadgroup bfloat KV_s[8][32u * 32u];   // 16,384 B (per-SG coalesced bfloat4 staging)
+    alignas(16) threadgroup int pg_pos[8][32];           //  1,024 B
+    alignas(16) threadgroup QsaNaxChunkScratch scratch;  //  2,048 B
+
+    using DevBf16 = tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using TgBf16 = tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+
+    constexpr auto desc_qk = matmul2d_descriptor(
+        16, 32, 32, false, true, true, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    constexpr auto desc_pv = matmul2d_descriptor(
+        16, 32, 32, false, false, true, matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc_qk, execution_simdgroup> op_qk;
+    matmul2d<desc_pv, execution_simdgroup> op_pv;
+
+    auto o_acc = op_pv.template get_destination_cooperative_tensor<TgBf16, TgBf16, float>();
+    auto o_tmp = op_pv.template get_destination_cooperative_tensor<TgBf16, TgBf16, float>();
+    #pragma clang loop unroll(full)
+    for (ushort e = 0; e < o_acc.get_capacity(); ++e) {
+        if (o_acc.is_valid_element(e)) o_acc[e] = 0.0f;
+    }
+
+    threadgroup bfloat* my_kv = KV_s[sg];
+    auto kv_tg = TgBf16(my_kv, dextents<int, 2>{32, 32}, array<int, 2>{1, 32});
+    float m_ref_r = kQsaNaxNegSentinel;
+    float l_tot_r = 0.0f;
+    float q_scale = p.scale * kQsaNaxLog2E;
+    uint d_sg = sg * 32u;
+    uint kv_row0 = lane >> 3u;       // 0..3 (8 lanes per 32-bf16 row = 1 coalesced bfloat4/lane)
+    uint kv_col4 = (lane & 7u) * 4u; // 0, 4, ..., 28
+
+    for (uint step_t = 0u; step_t < sp.sel_k; step_t += 256u) {
+        uint sg_t0 = step_t + sg * 32u;
+        bool sg_act = (sg_t0 < sp.sel_k);
+        int pos_l = (sg_act && (sg_t0 + lane < sp.sel_k)) ? idx_row[sg_t0 + lane] : -1;
+        pg_pos[sg][lane] = pos_l;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto s_ct = op_qk.template get_destination_cooperative_tensor<DevBf16, TgBf16, float>();
+        if (sg_act) {
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < s_ct.get_capacity(); ++e) {
+                if (s_ct.is_valid_element(e)) s_ct[e] = 0.0f;
+            }
+            for (uint db = 0u; db < 8u; ++db) {
+                uint d_off = db * 32u;
+                #pragma clang loop unroll(full)
+                for (uint r_it = 0u; r_it < 8u; ++r_it) {
+                    uint r = r_it * 4u + kv_row0;
+                    int tp = pg_pos[sg][r];
+                    *reinterpret_cast<threadgroup bfloat4*>(my_kv + r * 32u + kv_col4) =
+                        (tp >= 0)
+                            ? *reinterpret_cast<const device bfloat4*>(kc_h + size_t(tp) * 256u + d_off + kv_col4)
+                            : bfloat4(bfloat(0.0f));
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                auto q_sub = DevBf16(
+                    const_cast<device bfloat*>(q_base + d_off),
+                    dextents<int, 2>{32, 8},
+                    array<int, 2>{1, 256}
+                );
+                op_qk.run(q_sub, kv_tg, s_ct);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+            }
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < s_ct.get_capacity(); ++e) {
+                if (!s_ct.is_valid_element(e)) continue;
+                auto idx = s_ct.get_multidimensional_index(e);
+                uint r = uint(idx[1]);
+                int tp = pg_pos[sg][uint(idx[0])];
+                s_ct[e] = (r < 8u && tp >= 0) ? (s_ct[e] * q_scale) : kQsaNaxNegSentinel;
+            }
+        }
+        qsa_nax_page_softmax<M_TILE, decltype(op_qk), DevBf16, TgBf16>(
+            op_qk, s_ct, m_ref_r, sg, lane, P_s[sg], scratch, sg_act
+        );
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        bool row_raised = false;
+        float new_ref = m_ref_r;
+        if (lane < 8u) {
+            #pragma clang loop unroll(full)
+            for (uint pg = 0u; pg < 8u; ++pg) {
+                float pl = scratch.lsum[pg][lane];
+                if (pl > 0.0f) {
+                    float pr = scratch.ref[pg][lane];
+                    if ((m_ref_r <= kQsaNaxNegCheck) || (pr != m_ref_r)) row_raised = true;
+                    new_ref = max(new_ref, pr);
+                }
+            }
+        }
+        bool any_raise = simd_any(row_raised);
+        if (!any_raise) {
+            #pragma clang loop unroll(full)
+            for (uint pg = 0u; pg < 8u; ++pg) {
+                if (step_t + pg * 32u >= sp.sel_k) break;
+                #pragma clang loop unroll(full)
+                for (uint r_it = 0u; r_it < 8u; ++r_it) {
+                    uint r = r_it * 4u + kv_row0;
+                    int tp = pg_pos[pg][r];
+                    *reinterpret_cast<threadgroup bfloat4*>(my_kv + r * 32u + kv_col4) =
+                        (tp >= 0)
+                            ? *reinterpret_cast<const device bfloat4*>(vc_h + size_t(tp) * 256u + d_sg + kv_col4)
+                            : bfloat4(bfloat(0.0f));
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                auto p_t = TgBf16(P_s[pg], dextents<int, 2>{32, 16}, array<int, 2>{1, 32});
+                op_pv.run(p_t, kv_tg, o_acc);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                if (lane < 8u) l_tot_r += scratch.lsum[pg][lane];
+            }
+        } else {
+            float alpha_old = (lane < 8u && m_ref_r > kQsaNaxNegCheck && new_ref > kQsaNaxNegCheck)
+                ? qsa_nax_exp2_f(m_ref_r - new_ref)
+                : 0.0f;
+            #pragma clang loop unroll(full)
+            for (ushort e = 0; e < o_acc.get_capacity(); ++e) {
+                bool ve = o_acc.is_valid_element(e);
+                float alp = simd_shuffle(alpha_old, ushort(ve ? uint(o_acc.get_multidimensional_index(e)[1]) : 0u));
+                if (ve) o_acc[e] *= alp;
+            }
+            if (lane < 8u) l_tot_r *= alpha_old;
+            #pragma clang loop unroll(full)
+            for (uint pg = 0u; pg < 8u; ++pg) {
+                if (step_t + pg * 32u >= sp.sel_k) break;
+                float pl = (lane < 8u) ? scratch.lsum[pg][lane] : 0.0f;
+                float pr = (lane < 8u) ? scratch.ref[pg][lane] : kQsaNaxNegSentinel;
+                float beta_p = (pl > 0.0f && new_ref > kQsaNaxNegCheck)
+                    ? qsa_nax_exp2_f(pr - new_ref)
+                    : 0.0f;
+                if (lane < 8u) l_tot_r = fma(pl, beta_p, l_tot_r);
+                #pragma clang loop unroll(full)
+                for (ushort e = 0; e < o_tmp.get_capacity(); ++e) {
+                    if (o_tmp.is_valid_element(e)) o_tmp[e] = 0.0f;
+                }
+                #pragma clang loop unroll(full)
+                for (uint r_it = 0u; r_it < 8u; ++r_it) {
+                    uint r = r_it * 4u + kv_row0;
+                    int tp = pg_pos[pg][r];
+                    *reinterpret_cast<threadgroup bfloat4*>(my_kv + r * 32u + kv_col4) =
+                        (tp >= 0)
+                            ? *reinterpret_cast<const device bfloat4*>(vc_h + size_t(tp) * 256u + d_sg + kv_col4)
+                            : bfloat4(bfloat(0.0f));
+                }
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                auto p_t = TgBf16(P_s[pg], dextents<int, 2>{32, 16}, array<int, 2>{1, 32});
+                op_pv.run(p_t, kv_tg, o_tmp);
+                simdgroup_barrier(mem_flags::mem_threadgroup);
+                #pragma clang loop unroll(full)
+                for (ushort e = 0; e < o_acc.get_capacity(); ++e) {
+                    bool ve = o_acc.is_valid_element(e);
+                    float bp = simd_shuffle(beta_p, ushort(ve ? uint(o_acc.get_multidimensional_index(e)[1]) : 0u));
+                    if (ve) o_acc[e] = fma(o_tmp[e], bp, o_acc[e]);
+                }
+            }
+            if (lane < 8u) m_ref_r = new_ref;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_l_r = (lane < 8u && l_tot_r > 0.0f) ? (1.0f / l_tot_r) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (ushort e = 0; e < o_acc.get_capacity(); ++e) {
+        bool ve = o_acc.is_valid_element(e);
+        auto idx = ve ? o_acc.get_multidimensional_index(e) : array<int, 2>{0, 0};
+        uint r = uint(idx[1]);
+        uint d = d_sg + uint(idx[0]);
+        float inv_l = simd_shuffle(inv_l_r, ushort(r));
+        if (ve && r < 8u) {
+            uint qh = hk * 8u + r;
+            float gv = float(proj_all[size_t(s) * size_t(p.in_stride) + size_t(qh) * 512u + 256u + d]);
+            out[(size_t(s) * size_t(p.HQ) + size_t(qh)) * 256u + d] =
+                bfloat((o_acc[e] * inv_l) * qsa_nax_sigmoid(gv));
+        }
+    }
+}
+
+#endif // __METAL_VERSION__ >= 400

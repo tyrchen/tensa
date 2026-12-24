@@ -63,6 +63,9 @@ struct P4AdvancedKernels<B: Backend> {
     moe_chained_nax: Option<B::Kernel>,
     moe_chained_sync: Option<B::Buffer>,
     use_chained_moe: bool,
+    qsa_dense_prefill_nax: Option<B::Kernel>,
+    qsa_indexed_prefill_nax: Option<B::Kernel>,
+    use_qsa_nax: bool,
 }
 
 impl<B: Backend> P4AdvancedKernels<B> {
@@ -115,6 +118,12 @@ impl<B: Backend> P4AdvancedKernels<B> {
             None
         };
 
+        let qsa_dense_prefill_nax = lib.kernel("qsa_dense_sdpa_prefill_nax").ok();
+        let qsa_indexed_prefill_nax = lib.kernel("qsa_indexed_sdpa_prefill_nax").ok();
+        let use_qsa_nax = !std::env::var("TENSA_QSA_NAX")
+            .ok()
+            .is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("false"));
+
         Ok(Self {
             gdn_wy_solve,
             gdn_wy_scan,
@@ -128,6 +137,9 @@ impl<B: Backend> P4AdvancedKernels<B> {
             moe_chained_nax,
             moe_chained_sync,
             use_chained_moe,
+            qsa_dense_prefill_nax,
+            qsa_indexed_prefill_nax,
+            use_qsa_nax,
         })
     }
 }
@@ -4609,9 +4621,26 @@ impl<B: Backend> Qwen4Kernels<B> {
         gated_out: B::View<'_>,
         params: QsaParams,
     ) -> Result<()> {
-        let use_gqa8 =
+        let is_gqa8 =
             params.s >= 8 && params.hk.checked_mul(8) == Some(params.hq) && params.d == 256;
-        if use_gqa8 {
+        if self.p4.use_qsa_nax
+            && is_gqa8
+            && params.offset.saturating_add(params.s) >= 64
+            && let Some(nax_k) = &self.p4.qsa_dense_prefill_nax
+        {
+            batch.set_kernel(nax_k)?;
+            batch.set_buffer(0, q_buf)?;
+            batch.set_buffer(1, k_cache)?;
+            batch.set_buffer(2, v_cache)?;
+            batch.set_buffer(3, proj_all)?;
+            batch.set_buffer(4, gated_out)?;
+            batch.set_bytes(5, &params)?;
+            return batch.dispatch_threadgroups(
+                (1, params.hk as usize, (params.s as usize).div_ceil(4)),
+                (256, 1, 1),
+            );
+        }
+        if is_gqa8 {
             batch.set_kernel(&self.qsa_dense_sdpa_prefill_gqa8)?;
         } else {
             batch.set_kernel(&self.qsa_dense_sdpa_gated)?;
@@ -4622,12 +4651,43 @@ impl<B: Backend> Qwen4Kernels<B> {
         batch.set_buffer(3, proj_all)?;
         batch.set_buffer(4, gated_out)?;
         batch.set_bytes(5, &params)?;
-        let grid_y = if use_gqa8 {
+        let grid_y = if is_gqa8 {
             params.hk as usize
         } else {
             params.hq as usize
         };
         batch.dispatch_threadgroups((1, grid_y, params.s as usize), (256, 1, 1))
+    }
+
+    /// Directly invokes baseline (non-NAX) dense QSA prefill for A/B parity tests.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    pub fn qsa_dense_sdpa_prefill_baseline(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        gated_out: B::View<'_>,
+        params: QsaParams,
+    ) -> Result<()> {
+        batch.set_kernel(&self.qsa_dense_sdpa_prefill_gqa8)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, gated_out)?;
+        batch.set_bytes(5, &params)?;
+        batch.dispatch_threadgroups((1, params.hk as usize, params.s as usize), (256, 1, 1))
+    }
+
+    /// Returns `true` when Metal 4.1 NAX FlashAttention QSA prefill kernels are loaded.
+    #[must_use]
+    pub const fn has_qsa_prefill_nax(&self) -> bool {
+        self.p4.qsa_dense_prefill_nax.is_some() && self.p4.qsa_indexed_prefill_nax.is_some()
     }
 
     /// Encodes zero-copy QSA Q/K RMSNorm + partial NeoX RoPE + direct KV-cache append, followed by
@@ -6342,7 +6402,13 @@ impl<B: Backend> Qwen4Kernels<B> {
         let use_gqa8 = qsa_params.s >= 8
             && qsa_params.hk.checked_mul(8) == Some(qsa_params.hq)
             && qsa_params.d == 256;
-        if use_gqa8 {
+        if self.p4.use_qsa_nax
+            && use_gqa8
+            && sel_k >= 64
+            && let Some(nax_k) = &self.p4.qsa_indexed_prefill_nax
+        {
+            batch.set_kernel(nax_k)?;
+        } else if use_gqa8 {
             batch.set_kernel(&self.qsa_indexed_sdpa_prefill_gqa8)?;
         } else {
             batch.set_kernel(&self.qsa_indexed_sdpa_gated)?;
@@ -6366,6 +6432,50 @@ impl<B: Backend> Qwen4Kernels<B> {
             qsa_params.hq as usize
         };
         batch.dispatch_threadgroups((1, grid_y, qsa_params.s as usize), (256, 1, 1))
+    }
+
+    /// Directly invokes baseline (non-NAX) indexed QSA prefill for A/B parity tests.
+    ///
+    /// # Errors
+    ///
+    /// Propagates encoder errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn qsa_indexed_sdpa_prefill_baseline(
+        &self,
+        batch: &mut B::Batch,
+        q_buf: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        proj_all: B::View<'_>,
+        tok_indices: B::View<'_>,
+        gated_out: B::View<'_>,
+        qsa_params: QsaParams,
+        sel_k: u32,
+    ) -> Result<()> {
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct QsaSparseParams {
+            base: QsaParams,
+            sel_k: u32,
+        }
+        batch.set_kernel(&self.qsa_indexed_sdpa_prefill_gqa8)?;
+        batch.set_buffer(0, q_buf)?;
+        batch.set_buffer(1, k_cache)?;
+        batch.set_buffer(2, v_cache)?;
+        batch.set_buffer(3, proj_all)?;
+        batch.set_buffer(4, tok_indices)?;
+        batch.set_buffer(5, gated_out)?;
+        batch.set_bytes(
+            6,
+            &QsaSparseParams {
+                base: qsa_params,
+                sel_k,
+            },
+        )?;
+        batch.dispatch_threadgroups(
+            (1, qsa_params.hk as usize, qsa_params.s as usize),
+            (256, 1, 1),
+        )
     }
 
     /// Encodes Stage 4 of indexed QSA: sparse GQA SDPA + fused `mul_sigmoid` gate.
