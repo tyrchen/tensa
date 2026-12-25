@@ -17,6 +17,7 @@ default = []
 cuda = ["tensa-ops/cuda"]
 
 [dependencies]
+ab_glyph.workspace = true
 half.workspace = true
 image.workspace = true
 safetensors.workspace = true
