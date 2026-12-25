@@ -7,6 +7,7 @@ pub mod config;
 pub mod dpm_solver;
 pub mod encoders;
 pub mod error;
+pub mod foundry;
 pub mod handwriting;
 pub mod pipeline;
 pub mod sr512;
@@ -18,6 +19,11 @@ pub use config::{FontDiffuserConfig, GenerateConfig};
 pub use dpm_solver::{NoiseScheduleVP, deterministic_randn};
 pub use encoders::{ContentEncoder, ContentFeatures, StyleEncoder};
 pub use error::{FontDiffuserError, Result};
+pub use foundry::{
+    SDF_PIXELS, SDF_RESOLUTION, infer_char_from_filename, pair_target_dir_with_font,
+    parse_charset_spec, quantize_sdf512_to_i8, read_sdf_shard_safetensors,
+    write_sdf_shard_safetensors,
+};
 pub use handwriting::{
     DEFAULT_CALIBRATION_CHARS, ExtractedGlyph, PixelBox, ScanOptions, ScannedHandwritingPage,
     generate_calibration_sheet, load_content_font, render_content_glyph_96, scan_handwriting_page,

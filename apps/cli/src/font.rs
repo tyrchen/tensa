@@ -20,8 +20,10 @@ use image::{GrayImage, Rgb, RgbImage, imageops::FilterType};
 #[cfg(feature = "font")]
 use tensa_fontdiffuser::{
     DEFAULT_CALIBRATION_CHARS, FontDiffuserConfig, FontDiffuserLoraTrainer, FontDiffuserPipeline,
-    GenerateConfig, GlyphPair, LoraTrainConfig, LoraTrainDataset, ScanOptions,
-    generate_calibration_sheet, load_content_font, render_content_glyph_96, scan_handwriting_page,
+    GenerateConfig, GlyphPair, LoraTrainConfig, LoraTrainDataset, SDF_PIXELS, ScanOptions,
+    generate_calibration_sheet, load_content_font, pair_target_dir_with_font, parse_charset_spec,
+    quantize_sdf512_to_i8, render_content_glyph_96, scan_handwriting_page,
+    write_sdf_shard_safetensors,
 };
 
 /// Top-level `tensa font` subcommand arguments.
@@ -50,6 +52,10 @@ pub enum FontMode {
     /// One-command single-page handwriting photo -> personal LoRA -> 512px glyph generation
     /// (zero Python, end-to-end on Apple Metal or NVIDIA CUDA).
     Personalize(FontPersonalizeArgs),
+    /// Zero-Python batch foundry: train Rank-`r` LoRA (or reuse existing) and generate resumable
+    /// `512x512` `i8` SDF `.safetensors` shards for an entire charset (`@charset.txt` or inline)
+    /// natively on Apple Metal or NVIDIA CUDA.
+    Foundry(FontFoundryArgs),
 }
 
 /// CLI options for `tensa font template`.
@@ -250,6 +256,74 @@ pub struct FontGenerateArgs {
     pub no_sr512: bool,
 }
 
+/// CLI options for `tensa font foundry`.
+#[derive(Debug, Args)]
+pub struct FontFoundryArgs {
+    /// Path to unified FP32 base checkpoint (`fontdiffuser_base_fp32.safetensors`).
+    #[arg(long)]
+    pub base: PathBuf,
+    /// Path to `.ttf`/`.otf` content font (e.g. Noto Serif CJK SemiBold).
+    #[arg(long)]
+    pub content_font: PathBuf,
+    /// Directory of master/handwriting target glyph images (filenames `<char>.png`,
+    /// `<idx>_<char>.png`, or `<HEX>.png`). Used for LoRA training and as default style reference
+    /// pool.
+    #[arg(long)]
+    pub target_dir: PathBuf,
+    /// Optional style reference directory (defaults to `--target-dir`).
+    #[arg(long)]
+    pub style_dir: Option<PathBuf>,
+    /// Optional pre-trained LoRA `.safetensors` path (skips training when provided).
+    #[arg(long)]
+    pub lora: Option<PathBuf>,
+    /// Optional anti-forgetting replay fonts root directory.
+    #[arg(long)]
+    pub replay_dir: Option<PathBuf>,
+    /// Target charset to generate (`@path/to/charset.txt` or inline string).
+    #[arg(long, default_value = DEFAULT_CALIBRATION_CHARS)]
+    pub chars: String,
+    /// Output directory (`lora.safetensors` and `chunks/chunk_XX.safetensors`).
+    #[arg(long)]
+    pub out: PathBuf,
+    /// LoRA rank (default `32`).
+    #[arg(long, default_value_t = 32)]
+    pub rank: usize,
+    /// Training optimizer steps (default `600`, ignored if `--lora` is given or
+    /// `<out>/lora.safetensors` exists).
+    #[arg(long, default_value_t = 600)]
+    pub steps: usize,
+    /// Training micro-batch size (default `4`).
+    #[arg(long, default_value_t = 4)]
+    pub train_batch: usize,
+    /// Training gradient accumulation steps (default `4`).
+    #[arg(long, default_value_t = 4)]
+    pub grad_accum: usize,
+    /// Peak AdamW learning rate (default `1.5e-4`).
+    #[arg(long, default_value_t = 1.5e-4)]
+    pub lr: f32,
+    /// LoRA blend scale during generation (default `0.65`).
+    #[arg(long, default_value_t = 0.65)]
+    pub lora_scale: f32,
+    /// Inference GPU batch size (default `16`).
+    #[arg(long, default_value_t = 16)]
+    pub infer_batch: usize,
+    /// Number of glyphs per resumable `.safetensors` shard (default `2000`).
+    #[arg(long, default_value_t = 2000)]
+    pub chunk_size: usize,
+    /// Number of `DPM-Solver++` denoising steps (default `12`).
+    #[arg(long, default_value_t = 12)]
+    pub infer_steps: usize,
+    /// Classifier-free guidance scale (default `7.5`).
+    #[arg(long, default_value_t = 7.5)]
+    pub cfg: f32,
+    /// Deterministic RNG seed (default `77`).
+    #[arg(long, default_value_t = 77)]
+    pub seed: u64,
+    /// Skip LoRA training and run pure Zero-Shot generation from `--style-dir`/`--target-dir`.
+    #[arg(long)]
+    pub zero_shot: bool,
+}
+
 /// Entry point invoked on a blocking worker thread from `main.rs`.
 pub fn run_font(args: FontArgs) -> Result<()> {
     match args.mode {
@@ -258,7 +332,13 @@ pub fn run_font(args: FontArgs) -> Result<()> {
         FontMode::Template(tpl_args) => run_font_template(tpl_args),
         FontMode::Scan(scan_args) => run_font_scan(scan_args),
         FontMode::Personalize(p_args) => run_font_personalize(p_args),
+        FontMode::Foundry(f_args) => run_font_foundry(f_args),
     }
+}
+
+#[cfg(not(feature = "font"))]
+fn run_font_foundry(_args: FontFoundryArgs) -> Result<()> {
+    bail!("`tensa` was built without the `font` feature; rebuild with `--features font`");
 }
 
 #[cfg(not(feature = "font"))]
@@ -519,11 +599,8 @@ fn run_font_personalize(args: FontPersonalizeArgs) -> Result<()> {
         let train_s = t_train.elapsed().as_secs_f64();
 
         // Step 3: Generate unseen sample characters at 512px with the newly trained personal LoRA
-        let sample_chars: Vec<char> = args
-            .sample_text
-            .chars()
-            .filter(|c| !c.is_whitespace())
-            .collect();
+        let sample_chars =
+            parse_charset_spec(&args.sample_text).context("failed to parse --sample-text")?;
         let mut pipe =
             FontDiffuserPipeline::load(dev, &args.base, Some(&lora_path), args.lora_scale, cfg)?;
         let n_refs = style_refs_u8.len().min(24);
@@ -543,6 +620,8 @@ fn run_font_personalize(args: FontPersonalizeArgs) -> Result<()> {
         };
 
         let mut gen_512_imgs = Vec::new();
+        let mut shard_cps = Vec::new();
+        let mut shard_sdfs_i8 = Vec::new();
         for chunk in sample_chars.chunks(args.batch.max(1)) {
             let mut valid_chars = Vec::new();
             let mut content_rgb = Vec::new();
@@ -563,7 +642,7 @@ fn run_font_personalize(args: FontPersonalizeArgs) -> Result<()> {
             }
             let raw96 = pipe.generate_raw96(&content_rgb, valid_chars.len(), gen_cfg, None)?;
             let sdfs = pipe.super_resolve_512(&raw96, valid_chars.len())?;
-            for (i, ch) in valid_chars.iter().enumerate() {
+            for (i, &ch) in valid_chars.iter().enumerate() {
                 let u8_512: Vec<u8> = sdfs[i]
                     .iter()
                     .map(|&v| ((v * 12.0 + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8)
@@ -574,8 +653,14 @@ fn run_font_personalize(args: FontPersonalizeArgs) -> Result<()> {
                     512,
                     512,
                 )?;
+                shard_cps.push(ch as u32);
+                shard_sdfs_i8.extend_from_slice(&quantize_sdf512_to_i8(&sdfs[i]));
                 gen_512_imgs.push(u8_512);
             }
+        }
+        if !shard_cps.is_empty() {
+            let shard_path = args.out.join("chunks").join("chunk_00.safetensors");
+            write_sdf_shard_safetensors(&shard_path, &shard_cps, &shard_sdfs_i8)?;
         }
 
         // Render side-by-side Personalization Proof Sheet: Row 0 = Scanned Handwriting | Row 1 =
@@ -624,6 +709,246 @@ fn run_font_personalize(args: FontPersonalizeArgs) -> Result<()> {
             t_all.elapsed().as_secs_f64(),
             lora_path.display(),
             args.out.join("personal_font_proof.png").display()
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "font")]
+#[allow(clippy::disallowed_methods)]
+fn run_font_foundry(args: FontFoundryArgs) -> Result<()> {
+    if args.infer_batch == 0 || args.chunk_size == 0 || args.infer_steps == 0 {
+        bail!("--infer-batch, --chunk-size, and --infer-steps must all be >= 1");
+    }
+    let t_all = Instant::now();
+    let cfg = FontDiffuserConfig::default();
+    let res = cfg.resolution;
+    let font = load_content_font(&args.content_font).context("failed to load --content-font")?;
+    let chars = parse_charset_spec(&args.chars).context("failed to parse --chars")?;
+
+    std::fs::create_dir_all(&args.out)?;
+    let chunks_dir = args.out.join("chunks");
+    std::fs::create_dir_all(&chunks_dir)?;
+
+    let (master_pairs, default_style_refs) =
+        pair_target_dir_with_font(&args.target_dir, &font, res)
+            .context("failed to load --target-dir")?;
+    let style_refs_u8 = if let Some(ref sdir) = args.style_dir {
+        let (_, refs) =
+            pair_target_dir_with_font(sdir, &font, res).context("failed to load --style-dir")?;
+        refs
+    } else {
+        default_style_refs
+    };
+    if style_refs_u8.is_empty() {
+        bail!(
+            "no style reference images found in {}",
+            args.style_dir
+                .as_deref()
+                .unwrap_or(&args.target_dir)
+                .display()
+        );
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    let dev = Arc::new(
+        tensa::metal::MetalContext::new().context("failed to initialize Metal GPU context")?,
+    );
+    #[cfg(feature = "cuda")]
+    let dev = Arc::new(
+        tensa::cuda::CudaContext::new(0).context("failed to initialize CUDA GPU context")?,
+    );
+    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+    bail!("no GPU backend compiled; enable Apple Metal (macOS) or `--features cuda`");
+
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
+    {
+        // Stage 1: Train Rank-r LoRA (unless --zero-shot, --lora given, or <out>/lora.safetensors
+        // already exists for seamless resume).
+        let active_lora: Option<PathBuf> = if args.zero_shot {
+            None
+        } else if let Some(ref p) = args.lora {
+            Some(p.clone())
+        } else {
+            let lora_path = args.out.join("lora.safetensors");
+            if lora_path.is_file() {
+                let mut out = io::stdout().lock();
+                writeln!(
+                    out,
+                    "[Foundry] Reusing existing LoRA {}",
+                    lora_path.display()
+                )?;
+                Some(lora_path)
+            } else {
+                if master_pairs.is_empty() {
+                    bail!(
+                        "no character-labeled target images found in {} for LoRA training",
+                        args.target_dir.display()
+                    );
+                }
+                let mut replay_fonts = Vec::new();
+                if let Some(ref replay_root) = args.replay_dir {
+                    for entry in std::fs::read_dir(replay_root)? {
+                        let sub = entry?.path();
+                        if sub.is_dir()
+                            && sub.join("content").is_dir()
+                            && sub.join("target").is_dir()
+                        {
+                            let pairs =
+                                load_glyph_pairs(&sub.join("content"), &sub.join("target"), res)?;
+                            if pairs.len() >= 2 {
+                                replay_fonts.push(pairs);
+                            }
+                        }
+                    }
+                }
+                let train_cfg = LoraTrainConfig {
+                    rank: args.rank,
+                    alpha: args.rank as f32,
+                    steps: args.steps,
+                    micro_batch: args.train_batch,
+                    grad_accum: args.grad_accum,
+                    lr: args.lr,
+                    seed: args.seed,
+                    export_fp16: true,
+                    ..LoraTrainConfig::default()
+                };
+                let mut out = io::stdout().lock();
+                writeln!(
+                    out,
+                    "[Foundry 1/2] Training Rank-{} LoRA ({} steps, {} pairs, {} replay fonts)...",
+                    args.rank,
+                    args.steps,
+                    master_pairs.len(),
+                    replay_fonts.len()
+                )?;
+                drop(out);
+
+                let dataset = LoraTrainDataset {
+                    master_pairs,
+                    style_refs_u8: style_refs_u8.clone(),
+                    replay_fonts,
+                };
+                let mut trainer = FontDiffuserLoraTrainer::load(
+                    Arc::clone(&dev),
+                    &args.base,
+                    cfg.clone(),
+                    train_cfg,
+                )?;
+                let log_every = (args.steps / 10).max(1);
+                let t_train = Instant::now();
+                trainer.train_and_export(&dataset, &lora_path, |rep| {
+                    if rep.step == 1 || rep.step % log_every == 0 || rep.step == args.steps {
+                        let mut out = io::stdout().lock();
+                        let _ = writeln!(
+                            out,
+                            "  [train {:3}/{}] loss={:.4} gnorm={:.3} lr={:.2e}",
+                            rep.step, args.steps, rep.loss, rep.grad_norm, rep.lr
+                        );
+                    }
+                })?;
+                drop(trainer);
+                let mut out = io::stdout().lock();
+                writeln!(
+                    out,
+                    "[Foundry 1/2] Saved LoRA ({:.1}s) -> {}",
+                    t_train.elapsed().as_secs_f64(),
+                    lora_path.display()
+                )?;
+                Some(lora_path)
+            }
+        };
+
+        // Stage 2: Resumable chunked 512px SDF generation -> chunks/chunk_XX.safetensors
+        let mut pipe = FontDiffuserPipeline::load(
+            dev,
+            &args.base,
+            active_lora.as_deref(),
+            args.lora_scale,
+            cfg,
+        )?;
+        let n_refs = style_refs_u8.len().min(24);
+        let mut flat_refs = Vec::with_capacity(n_refs * res * res);
+        for r in style_refs_u8.iter().take(n_refs) {
+            flat_refs.extend_from_slice(r);
+        }
+        pipe.set_style_bank_u8(&flat_refs, n_refs)?;
+
+        let gen_cfg = GenerateConfig {
+            num_steps: args.infer_steps,
+            guidance_scale: args.cfg,
+            seed: args.seed,
+            shared_noise: true,
+        };
+
+        let total_chunks = chars.len().div_ceil(args.chunk_size);
+        let mut written_glyphs = 0_usize;
+        for (chunk_idx, chunk_chars) in chars.chunks(args.chunk_size).enumerate() {
+            let shard_path = chunks_dir.join(format!("chunk_{chunk_idx:02}.safetensors"));
+            if shard_path.is_file() {
+                let mut out = io::stdout().lock();
+                writeln!(
+                    out,
+                    "[Foundry 2/2] Skipping completed shard {}/{}: {}",
+                    chunk_idx + 1,
+                    total_chunks,
+                    shard_path.display()
+                )?;
+                continue;
+            }
+            let t_chunk = Instant::now();
+            let mut shard_cps = Vec::with_capacity(chunk_chars.len());
+            let mut shard_sdfs = Vec::with_capacity(chunk_chars.len() * SDF_PIXELS);
+            for batch_chars in chunk_chars.chunks(args.infer_batch) {
+                let mut valid_chars = Vec::with_capacity(batch_chars.len());
+                let mut content_rgb = Vec::with_capacity(batch_chars.len() * 3 * res * res);
+                for &ch in batch_chars {
+                    if let Ok(c96) = render_content_glyph_96(&font, ch, res) {
+                        valid_chars.push(ch);
+                        let plane: Vec<f32> = c96
+                            .iter()
+                            .map(|&px| (f32::from(px) / 255.0) * 2.0 - 1.0)
+                            .collect();
+                        for _ in 0..3 {
+                            content_rgb.extend_from_slice(&plane);
+                        }
+                    }
+                }
+                if valid_chars.is_empty() {
+                    continue;
+                }
+                let raw96 = pipe.generate_raw96(&content_rgb, valid_chars.len(), gen_cfg, None)?;
+                let sdfs = pipe.super_resolve_512(&raw96, valid_chars.len())?;
+                for (i, &ch) in valid_chars.iter().enumerate() {
+                    shard_cps.push(ch as u32);
+                    shard_sdfs.extend_from_slice(&quantize_sdf512_to_i8(&sdfs[i]));
+                }
+            }
+            if !shard_cps.is_empty() {
+                write_sdf_shard_safetensors(&shard_path, &shard_cps, &shard_sdfs)?;
+                written_glyphs += shard_cps.len();
+                let mut out = io::stdout().lock();
+                writeln!(
+                    out,
+                    "[Foundry 2/2] Wrote shard {}/{} ({} glyphs, {:.1}s) -> {}",
+                    chunk_idx + 1,
+                    total_chunks,
+                    shard_cps.len(),
+                    t_chunk.elapsed().as_secs_f64(),
+                    shard_path.display()
+                )?;
+            }
+        }
+
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "Foundry complete! chars={} newly_generated={} chunks={} total={:.1}s -> {}",
+            chars.len(),
+            written_glyphs,
+            total_chunks,
+            t_all.elapsed().as_secs_f64(),
+            chunks_dir.display()
         )?;
         Ok(())
     }
