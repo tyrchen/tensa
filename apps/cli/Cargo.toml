@@ -18,7 +18,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train", "font"]
 gemma4 = [
     "dep:gemma4-rs",
     "tensa-server/gemma4",
@@ -71,10 +71,15 @@ decide = [
 train = [
     "tensa-server/train",
 ]
+font = [
+    "dep:image",
+    "dep:tensa-fontdiffuser",
+]
 cuda = [
     "tensa/cuda",
     "tensa-lm-train/cuda",
     "tensa-server/cuda",
+    "tensa-fontdiffuser?/cuda",
     "gemma4-rs?/cuda",
     "cohere-transcribe?/cuda",
     "voxcpm-rs-core?/cuda",
@@ -98,6 +103,7 @@ dirs.workspace = true
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
 gemma4-rs = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
 index-tts-rs-core = { workspace = true, optional = true }
 indicatif.workspace = true
 ltx-pipeline = { workspace = true, optional = true }
@@ -114,6 +120,7 @@ sha2.workspace = true
 strands-decider = { workspace = true, optional = true }
 tensa.workspace = true
 tensa-core.workspace = true
+tensa-fontdiffuser = { workspace = true, optional = true }
 tensa-lm-train.workspace = true
 tensa-runtime.workspace = true
 tensa-server = { workspace = true, default-features = false, features = ["hf_io"] }

@@ -13,6 +13,7 @@ members = [
     "models/fish-realtime/crates/*",
     "models/strands-decider/crates/*",
     "models/gemma4/crates/*",
+    "models/fontdiffuser/crates/*",
     "apps/*",
 ]
 # `apps/studio` is the pnpm project of the web UI; `apps/studio-native` is the
@@ -181,6 +182,9 @@ strands-decider = { version = "0.1.0", path = "models/strands-decider/crates/eng
 # gemma4 model crates (clade:DES-479, clade:RFC-137)
 gemma4-backbone = { version = "0.1.0", path = "models/gemma4/crates/backbone" }
 gemma4-rs = { version = "0.1.0", path = "models/gemma4/crates/engine" }
+
+# fontdiffuser calligraphy diffusion & SR512 model crate (clade:DES-491)
+tensa-fontdiffuser = { version = "0.1.0", path = "models/fontdiffuser/crates/core" }
 
 [profile.release]
 opt-level = 3

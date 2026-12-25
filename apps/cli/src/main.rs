@@ -10,6 +10,7 @@
 mod audio;
 mod chat;
 mod client;
+mod font;
 mod hf_hub_io;
 mod hub;
 mod plugins;
@@ -659,6 +660,8 @@ enum Command {
     /// Native zero-PyTorch single-GPU training (`auto`, `sft`, `dpo`, `grpo`, `asr`, `router`,
     /// `cartridge`, `merge`, `runs`, `decider`).
     Train(train::TrainArgs),
+    /// Native zero-PyTorch GPU calligraphy glyph generation (`FontDiffuser` + LoRA + `SR512`).
+    Font(font::FontArgs),
     /// Dataset tools: inspect & clean (`tensa data inspect`), synthesize (`tensa data synth`), or
     /// pre-tokenize into `mmap`-ready `*.tok.safetensors` (`tensa data pack`).
     Data(train::DataArgs),
@@ -1114,6 +1117,9 @@ async fn main() -> Result<()> {
         Command::Train(args) => tokio::task::spawn_blocking(move || train::run_train(args))
             .await
             .context("training worker panicked")?,
+        Command::Font(args) => tokio::task::spawn_blocking(move || font::run_font(args))
+            .await
+            .context("font generation worker panicked")?,
         Command::Data(args) => tokio::task::spawn_blocking(move || train::run_data(args))
             .await
             .context("data worker panicked")?,
