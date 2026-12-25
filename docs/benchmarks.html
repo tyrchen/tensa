@@ -148,10 +148,10 @@
             </div>
             <h1 data-i18n="b_title">
               Tensa vs PyTorch 2.16.<br />
-              <span class="hero-accent">9/9 Metal Wins, CPU Parity &amp; Wins (Up to 10.6×).</span>
+              <span class="hero-accent">9/9 Metal Wins, 6/6 CPU Training Wins (Up to 10.6×).</span>
             </h1>
             <p class="hero-lead" data-i18n="b_lead">
-              Identical FP32 model architectures, shapes, batch sizes, AdamW optimizers, and strict device synchronization (<code>dev.flush()</code> vs <code>torch.mps.synchronize()</code>) across 9 core training &amp; kernel workloads on Apple M5 Pro. Pure-Rust tensa sweeps 9/9 Metal workloads against PyTorch 2.16.0 MPS (1.06×–18.0× faster, 3.9×–10.6× over v0.9.0) AND achieves full CPU win/parity (0.95×–1.84×, beating PyTorch CPU on DiT 4L, Transformer S=128, PINN, and 8-Op JIT) with 43%–57% lower peak memory.
+              Identical FP32 model architectures, shapes, batch sizes, AdamW optimizers, and strict device synchronization (<code>dev.flush()</code> vs <code>torch.mps.synchronize()</code>) across 9 core training &amp; kernel workloads on Apple M5 Pro. Pure-Rust tensa sweeps 9/9 Metal workloads against PyTorch 2.16.0 MPS (1.09×–18.0× faster, up to <strong>7.31 TFLOP/s</strong> FP32 GEMM and <strong>10.6×</strong> faster than v0.9.0) AND wins 6/6 end-to-end CPU training &amp; JIT workloads (1.06×–1.84× faster across Transformer S=128/256, DiT 4L, Audio CTC, PINN, and 8-Op JIT, with AMX GEMM hardware parity) at 43%–57% lower peak memory.
             </p>
             <div class="hero-actions">
               <a class="btn-primary" href="#metal-table" data-i18n="b_cta1">Metal / MPS Comparison</a>
@@ -173,16 +173,16 @@
               <p class="kpi-sub" data-i18n="k1_s">32.2 ms native Rust binary vs 578.9 ms Python + PyTorch 2.16 import &amp; MPS init</p>
             </div>
             <div class="card">
-              <span class="badge badge-metal">METAL 4 NAX FP32 GEMM</span>
-              <p class="kpi-num">7.10 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">TFLOP/s</span></p>
+              <span class="badge badge-metal">METAL 4.1 NAX FP32 GEMM</span>
+              <p class="kpi-num">7.31 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">TFLOP/s</span></p>
               <p class="kpi-label" data-i18n="k2_l">Beats PyTorch MPS (2048³ &amp; 1024³)</p>
-              <p class="kpi-sub" data-i18n="k2_s">2.42 ms (7.10 TFLOP/s) vs PyTorch MPS 2.57 ms (6.69 TFLOP/s); 2.80× faster than v0.9.0</p>
+              <p class="kpi-sub" data-i18n="k2_s">2048³: 2.35 ms (7.31 TF) vs 2.57 ms (1.09×); 1024³: 0.346 ms (6.20 TF) vs 0.526 ms (1.52× faster)</p>
             </div>
             <div class="card">
               <span class="badge badge-cuda">END-TO-END GPU &amp; CPU TRAINING</span>
-              <p class="kpi-num">9 / 9</p>
-              <p class="kpi-label" data-i18n="k3_l">Metal Sweep + Full CPU Win/Parity</p>
-              <p class="kpi-sub" data-i18n="k3_s">Metal: Audio CTC 1.88× (1.15 ms), DiT 1.72× (3.10 ms), PINN 2.14×, LLM 1.21×–1.33×. CPU: DiT 1.06× (16.91 ms), LLM S=128 1.14× (18.08 ms)</p>
+              <p class="kpi-num">15 / 15</p>
+              <p class="kpi-label" data-i18n="k3_l">Metal 9/9 + CPU 6/6 Training Wins</p>
+              <p class="kpi-sub" data-i18n="k3_s">Metal: PINN 2.34×, Audio CTC 2.08× (1.04 ms), DiT 1.72×, LLM 1.24×–1.33×. CPU: Audio CTC 1.50× (3.22 ms), DiT 1.31× (13.68 ms), LLM 1.06×–1.35×</p>
             </div>
             <div class="card">
               <span class="badge badge-accent">ZERO-LEAK ALLOCATOR REUSE</span>
@@ -233,15 +233,15 @@
               </div>
               <div class="bench-bar-row">
                 <strong>tensa JIT (CPU)</strong>
-                <div class="bar-track"><div class="bar-fill-tensa" style="width: 25.8%"></div></div>
-                <span class="mono">29.0 GB/s</span>
+                <div class="bar-track"><div class="bar-fill-tensa" style="width: 26.2%"></div></div>
+                <span class="mono">29.4 GB/s</span>
               </div>
               <div class="bench-bar-row">
                 <span>PyTorch Eager (CPU)</span>
                 <div class="bar-track"><div class="bar-fill-pt" style="width: 15.4%"></div></div>
                 <span class="mono">17.3 GB/s</span>
               </div>
-              <p class="kpi-sub" data-i18n="bar2_sub">tensa-graph fuses all 8 ops into 1 parameterized Metal MSL / L1-tiled CPU kernel with zero dynamic-shape recompilation (3.27× faster on Metal, 1.67× on CPU).</p>
+              <p class="kpi-sub" data-i18n="bar2_sub">tensa-graph fuses all 8 ops into 1 parameterized Metal MSL / L1-tiled CPU kernel with zero dynamic-shape recompilation (3.27× faster on Metal, 1.70× on CPU).</p>
             </div>
           </div>
         </div>
@@ -286,19 +286,19 @@
                 </tr>
                 <tr>
                   <td><strong>2nd-Order PDE PINN (N=64, 2×32 tanh MLP)</strong></td>
-                  <td class="num mono">0.492</td>
+                  <td class="num mono">0.449</td>
                   <td class="num mono">1.054</td>
-                  <td class="num mono">2,032 steps/s</td>
+                  <td class="num mono">2,225 steps/s</td>
                   <td class="num mono">949 steps/s</td>
-                  <td class="num"><span class="win-pill">2.14× faster</span></td>
+                  <td class="num"><span class="win-pill">2.34× faster</span></td>
                 </tr>
                 <tr>
                   <td><strong>Audio CTC ASR (B=8, mel=80, T=128, D=256)</strong></td>
-                  <td class="num mono">1.15</td>
+                  <td class="num mono">1.04</td>
                   <td class="num mono">2.16</td>
-                  <td class="num mono">887,547 fr/s</td>
+                  <td class="num mono">984,533 fr/s</td>
                   <td class="num mono">473,022 fr/s</td>
-                  <td class="num"><span class="win-pill">1.88× faster</span></td>
+                  <td class="num"><span class="win-pill">2.08× faster</span></td>
                 </tr>
                 <tr>
                   <td><strong>2D DiT Flow Matching 4L (B=8, 3×32×32, D=256)</strong></td>
@@ -307,6 +307,14 @@
                   <td class="num mono">2,577 img/s</td>
                   <td class="num mono">1,497 img/s</td>
                   <td class="num"><span class="win-pill">1.72× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>FP32 GEMM (1024×1024×1024)</strong></td>
+                  <td class="num mono">0.346</td>
+                  <td class="num mono">0.526</td>
+                  <td class="num mono">6.20 TFLOP/s</td>
+                  <td class="num mono">4.08 TFLOP/s</td>
+                  <td class="num"><span class="win-pill">1.52× faster</span></td>
                 </tr>
                 <tr>
                   <td><strong>Causal Transformer 4L (B=4, S=128, D=256, AdamW)</strong></td>
@@ -318,33 +326,25 @@
                 </tr>
                 <tr>
                   <td><strong>Causal Transformer 4L (B=4, S=256, D=512, AdamW)</strong></td>
-                  <td class="num mono">17.16</td>
+                  <td class="num mono">16.74</td>
                   <td class="num mono">20.84</td>
-                  <td class="num mono">59,686 tok/s</td>
+                  <td class="num mono">61,189 tok/s</td>
                   <td class="num mono">49,148 tok/s</td>
-                  <td class="num"><span class="win-pill">1.21× faster</span></td>
-                </tr>
-                <tr>
-                  <td><strong>FP32 GEMM (1024×1024×1024)</strong></td>
-                  <td class="num mono">0.431</td>
-                  <td class="num mono">0.526</td>
-                  <td class="num mono">4.98 TFLOP/s</td>
-                  <td class="num mono">4.08 TFLOP/s</td>
-                  <td class="num"><span class="win-pill">1.22× faster</span></td>
+                  <td class="num"><span class="win-pill">1.24× faster</span></td>
                 </tr>
                 <tr>
                   <td><strong>FP32 GEMM (2048×2048×2048)</strong></td>
-                  <td class="num mono">2.421</td>
+                  <td class="num mono">2.352</td>
                   <td class="num mono">2.568</td>
-                  <td class="num mono">7.10 TFLOP/s</td>
+                  <td class="num mono">7.31 TFLOP/s</td>
                   <td class="num mono">6.69 TFLOP/s</td>
-                  <td class="num"><span class="win-pill">1.06× faster</span></td>
+                  <td class="num"><span class="win-pill">1.09× faster</span></td>
                 </tr>
               </tbody>
             </table>
           </div>
           <p class="kpi-sub" style="margin-top: 14px" data-i18n="mt_note">
-            All 9/9 generic dynamic-graph <code>tensa-nn</code> FP32 Metal workloads beat PyTorch 2.16.0 MPS (3.9×–10.6× faster than v0.9.0 baseline: DiT 33.03→3.10 ms, Transformer S=256 146.26→17.16 ms, Transformer S=128 28.56→3.69 ms, Audio CTC 5.97→1.15 ms, PINN 1.94→0.49 ms, GEMM 2048³ 6.79→2.42 ms) via Metal 4 NAX cooperative matmul (2D L2 swizzling, <code>cT.load/store</code> in-place <code>beta=1.0</code>, register-fused Bias+GeLU), long-context Metal 4 NAX FlashAttention-2 (1.62×–1.69× faster than strided BMM at S=512–1024 with O(S) VRAM), zero-barrier SIMD norms/softmax, and hazard-tracked Metal 4 concurrent batches.
+            All 9/9 generic dynamic-graph <code>tensa-nn</code> FP32 Metal workloads beat PyTorch 2.16.0 MPS (2.9×–10.6× faster than v0.9.0 baseline: DiT 33.03→3.10 ms, Transformer S=256 146.26→16.74 ms, Transformer S=128 28.56→3.69 ms, Audio CTC 5.97→1.04 ms, PINN 1.94→0.45 ms, GEMM 1024³ 1.25→0.346 ms, GEMM 2048³ 6.79→2.352 ms) via Metal 4.1 2-SG 32×64 dynamic-K direct-store NAX GEMM (6.20–7.31 TFLOP/s), 2D L2 swizzling, in-place <code>beta=1.0</code> accumulation, register-fused Bias+GeLU, long-context Metal 4 NAX FlashAttention-2 (1.62×–1.69× faster at S=512–1024 with O(S) VRAM), zero-barrier SIMD norms/softmax, and hazard-tracked concurrent batches.
           </p>
         </div>
       </section>
@@ -380,26 +380,42 @@
                 </tr>
                 <tr>
                   <td><strong>Fused 8-Op Chain (1M FP32)</strong></td>
-                  <td class="num mono">0.434</td>
+                  <td class="num mono">0.428</td>
                   <td class="num mono">0.727</td>
-                  <td class="num mono">29.0 GB/s</td>
+                  <td class="num mono">29.4 GB/s</td>
                   <td class="num mono">17.3 GB/s</td>
-                  <td class="num"><span class="win-pill">1.67× faster</span></td>
+                  <td class="num"><span class="win-pill">1.70× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Audio CTC ASR (B=8, mel=80, T=128, D=256)</strong></td>
+                  <td class="num mono">3.22</td>
+                  <td class="num mono">4.82</td>
+                  <td class="num mono">318,049 fr/s</td>
+                  <td class="num mono">212,233 fr/s</td>
+                  <td class="num"><span class="win-pill">1.50× faster</span></td>
                 </tr>
                 <tr>
                   <td><strong>Causal Transformer 4L (B=4, S=128, D=256, AdamW)</strong></td>
-                  <td class="num mono">18.08</td>
+                  <td class="num mono">15.23</td>
                   <td class="num mono">20.53</td>
-                  <td class="num mono">28,317 tok/s</td>
+                  <td class="num mono">33,614 tok/s</td>
                   <td class="num mono">24,937 tok/s</td>
-                  <td class="num"><span class="win-pill">1.14× faster</span></td>
+                  <td class="num"><span class="win-pill">1.35× faster</span></td>
                 </tr>
                 <tr>
                   <td><strong>2D DiT Flow Matching 4L (B=8, 3×32×32, D=256)</strong></td>
-                  <td class="num mono">16.91</td>
+                  <td class="num mono">13.68</td>
                   <td class="num mono">17.90</td>
-                  <td class="num mono">473.1 img/s</td>
+                  <td class="num mono">584.8 img/s</td>
                   <td class="num mono">446.8 img/s</td>
+                  <td class="num"><span class="win-pill">1.31× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Causal Transformer 4L (B=4, S=256, D=512, AdamW)</strong></td>
+                  <td class="num mono">74.63</td>
+                  <td class="num mono">78.98</td>
+                  <td class="num mono">13,721 tok/s</td>
+                  <td class="num mono">12,965 tok/s</td>
                   <td class="num"><span class="win-pill">1.06× faster</span></td>
                 </tr>
                 <tr>
@@ -418,22 +434,6 @@
                   <td class="num mono">1.882 TFLOP/s</td>
                   <td class="num"><span class="win-pill">0.99× parity</span></td>
                 </tr>
-                <tr>
-                  <td><strong>Causal Transformer 4L (B=4, S=256, D=512, AdamW)</strong></td>
-                  <td class="num mono">80.20</td>
-                  <td class="num mono">78.98</td>
-                  <td class="num mono">12,768 tok/s</td>
-                  <td class="num mono">12,965 tok/s</td>
-                  <td class="num"><span class="win-pill">0.98× parity</span></td>
-                </tr>
-                <tr>
-                  <td><strong>Audio CTC ASR (B=8, mel=80, T=128, D=256)</strong></td>
-                  <td class="num mono">5.05</td>
-                  <td class="num mono">4.82</td>
-                  <td class="num mono">202,634 fr/s</td>
-                  <td class="num mono">212,233 fr/s</td>
-                  <td class="num"><span class="win-pill">0.95× parity</span></td>
-                </tr>
               </tbody>
             </table>
           </div>
@@ -445,11 +445,11 @@
         <div class="wrap">
           <div class="grid-2">
             <div class="card">
-              <h3 data-i18n="an_h">First-Principles Engineering Breakthroughs (Phases 1–7)</h3>
+              <h3 data-i18n="an_h">First-Principles Engineering Breakthroughs (Phases 1–9)</h3>
               <ul>
-                <li data-i18n="an_1"><strong>9/9 Metal sweep (3.9×–10.6× over v0.9.0)</strong>: Metal 4 NAX hardware cooperative matmul (32×32 / 64×64 / 64×128 tiles, 2D L2 swizzling, <code>cT.load/store</code> in-place <code>beta=1.0</code>, register-fused Bias+GeLU, reaching <strong>7.10 TFLOP/s</strong> on 2048³ &amp; <strong>4.98 TFLOP/s</strong> on 1024³), long-context Metal 4 NAX FlashAttention-2 (<strong>1.62×–1.69× faster</strong> at S=512–1024 with O(S) VRAM), and RAW/WAW/WAR hazard-tracked concurrent batches.</li>
-                <li data-i18n="an_2"><strong>Fused Transformer/DiT super-ops &amp; zero-barrier SIMD</strong>: Single-node <code>mha_qkv_sdpa</code>, <code>swiglu_mlp</code>, and <code>gelu_mlp_bias</code> with in-place <code>beta=1.0</code> backward <code>dX</code> accumulation (eliminating 6–7 GradNodes, intermediate buffers, and backward <code>Add</code> dispatches per block), zero-barrier register-cached RMSNorm / LayerNorm / Softmax, <code>float4</code> SwiGLU / AdaLN-Zero, and fused AdamW.</li>
-                <li data-i18n="an_3"><strong>Full CPU win/parity (2.8×–7.1× over v0.9.0) &amp; -43% to -57% memory</strong>: P-core affinity Rayon pool (<code>hw.perflevel0.physicalcpu = 6</code>, eliminating E-core straggler stalls), zero-alloc inline <code>CpuCommandBatch</code>, L1-tiled 4-row SIMD BSHD FlashAttention-2, L1-hot Bias+GeLU, and single-<code>exp</code> triangular P-core CTC — driving DiT CPU <strong>120.36→16.91 ms (1.06× faster than PyTorch)</strong> and Transformer S=128 CPU <strong>97.45→18.08 ms (1.14× faster)</strong> while cutting peak memory to 386 MiB CPU / 648 MiB Metal.</li>
+                <li data-i18n="an_1"><strong>9/9 Metal sweep (2.9×–10.6× over v0.9.0)</strong>: Metal 4.1 2-SG 32×64 dynamic-K direct-store NAX GEMM (doubling GPU core occupancy to reach <strong>7.31 TFLOP/s</strong> on 2048³ &amp; <strong>6.20 TFLOP/s</strong> on 1024³, 1.52× faster than PyTorch MPS), 2D L2 swizzling, <code>cT.load/store</code> in-place <code>beta=1.0</code>, register-fused Bias+GeLU, long-context Metal 4 NAX FlashAttention-2 (<strong>1.62×–1.69× faster</strong> at S=512–1024 with O(S) VRAM), and hazard-tracked concurrent batches.</li>
+                <li data-i18n="an_2"><strong>Fused Transformer/DiT/Audio super-ops &amp; zero-barrier SIMD</strong>: Single-node <code>mha_qkv_sdpa</code>, <code>swiglu_mlp</code>, <code>gelu_mlp_bias</code>, <code>conv1d_gelu_btc</code>, and zero-roundtrip DiT PatchEmbed with in-place <code>beta=1.0</code> backward accumulation, zero-barrier register-cached RMSNorm / LayerNorm / Softmax, <code>float4</code> SwiGLU / AdaLN-Zero, and fused AdamW.</li>
+                <li data-i18n="an_3"><strong>6/6 CPU end-to-end training wins (3.0×–8.8× over v0.9.0) &amp; -43% to -57% memory</strong>: Strided Apple Accelerate AMX BSHD FlashAttention (<strong>2.67×–4.10× faster</strong> than 4-row NEON with 4-wide polynomial <code>exp</code> &amp; pooled buffers), 6-P-core affinity Rayon pool, zero-alloc inline <code>CpuCommandBatch</code>, and fused <code>conv1d_gelu_btc</code> — driving Audio CTC <strong>26.11→3.22 ms (1.50× vs PyTorch)</strong>, DiT <strong>120.36→13.68 ms (1.31×)</strong>, Transformer S=128 <strong>97.45→15.23 ms (1.35×)</strong>, and Transformer S=256 <strong>224.35→74.63 ms (1.06×)</strong> at 386 MiB CPU / 648 MiB Metal peak memory.</li>
               </ul>
             </div>
 
@@ -501,30 +501,30 @@ uv run --with torch --with numpy python3 benchmarks/tensa_vs_pytorch.py \
         nav_rel: "版本发布",
         copy: "复制",
         b_kicker: "Apple M5 Pro (64 GB) 实机测量 · Tensa (Metal 4 NAX + 全融合训练) vs PyTorch 2.16.0",
-        b_title: "Tensa vs PyTorch 2.16。<br /><span class=\"hero-accent\">Metal 9/9 全胜，CPU 全线追平反超（最高 10.6×）。</span>",
-        b_lead: "在同一台 Apple M5 Pro 上以完全相同的 FP32 模型结构、张量形状、Batch、AdamW 优化器与严格设备同步（<code>dev.flush()</code> 对比 <code>torch.mps.synchronize()</code>）对称实测：纯 Rust tensa 在 Apple Metal 上 9/9 全项目超越 PyTorch 2.16.0 MPS（快 1.06×–18.0×，较 v0.9.0 提速 3.9×–10.6×），同时 CPU 端实现全线反超/齐平（0.95×–1.84×，DiT 4L、Transformer S=128、PINN 与 8-Op JIT 均超越 PyTorch CPU），峰值显存/内存降低 43%–57%。",
+        b_title: "Tensa vs PyTorch 2.16。<br /><span class=\"hero-accent\">Metal 9/9 全胜，CPU 6/6 训练全反超（最高 10.6×）。</span>",
+        b_lead: "在同一台 Apple M5 Pro 上以完全相同的 FP32 模型结构、张量形状、Batch、AdamW 优化器与严格设备同步（<code>dev.flush()</code> 对比 <code>torch.mps.synchronize()</code>）对称实测：纯 Rust tensa 在 Apple Metal 上 9/9 全项目超越 PyTorch 2.16.0 MPS（快 1.09×–18.0×，FP32 GEMM 达 <strong>7.31 TFLOP/s</strong>，较 v0.9.0 提速最高 <strong>10.6×</strong>），同时 CPU 端 6/6 训练与 JIT 场景全面反超 PyTorch CPU（快 1.06×–1.84×，GEMM 与 Accelerate AMX 硬件上限齐平），峰值显存/内存降低 43%–57%。",
         b_cta1: "Metal / MPS 对比表",
         b_cta2: "CPU 对比表",
         b_cta3: "本地一键复现",
         k1_l: "冷启动到首步反向加速",
         k1_s: "原生 Rust 二进制 32.2 ms 对比 Python + PyTorch 2.16 启动与 MPS 初始化 578.9 ms",
         k2_l: "FP32 矩阵算力超越 PyTorch MPS",
-        k2_s: "2048³ GEMM：2.42 ms（7.10 TF）vs 2.57 ms；1024³：0.431 ms（4.98 TF）vs 0.526 ms（快 1.22×）",
-        k3_l: "Metal 9/9 全胜 + CPU 全线追平反超",
-        k3_s: "Metal：Audio CTC 1.88×（1.15 ms）、DiT 1.72×（3.10 ms）、PINN 2.14×；CPU：DiT 1.06×（16.91 ms）、LLM S=128 1.14×（18.08 ms）",
+        k2_s: "2048³ GEMM：2.35 ms（7.31 TF）vs 2.57 ms（1.09×）；1024³：0.346 ms（6.20 TF）vs 0.526 ms（快 1.52×）",
+        k3_l: "Metal 9/9 + CPU 6/6 训练全胜",
+        k3_s: "Metal：PINN 2.34×、Audio CTC 2.08×（1.04 ms）、DiT 1.72×、LLM 1.24×–1.33×；CPU：Audio CTC 1.50×（3.22 ms）、DiT 1.31×（13.68 ms）、LLM 1.06×–1.35×",
         k4_l: "零泄漏内存池复用率与峰值显存降幅",
         k4_s: "Metal 峰值显存 648 MiB（原 1,137 MiB，复用率 93.6%）；CPU 峰值 386 MiB（原 891 MiB，复用率 95.2%）",
         v_eyebrow: "核心优势亮点",
-        v_title: "零 Python 冷启动、参数化 JIT 算子融合与 Metal 4 NAX 协同计算",
+        v_title: "零 Python 冷启动、参数化 JIT 算子融合与 Metal 4.1 NAX 协同计算",
         v_desc: "冷启动延迟越低越好；算子带宽与每秒步数越高越好。",
         bar1_h: "进程冷启动 → 完成首步反向传播（ms，越低越好）",
         bar1_sub: "18.0× 冷启动优势——无解释器启动与动态库扫描风暴，天然适合本地 CLI、Studio 按需任务与无服务器训练。",
         bar2_h: "8 算子逐元素融合链有效带宽（1M FP32，GB/s，越高越好）",
-        bar2_sub: "tensa-graph 将 8 个算子融合为单个参数化 Metal MSL / CPU L1 分块核，动态形状零重编译（Metal 快 3.27×，CPU 快 1.67×）。",
+        bar2_sub: "tensa-graph 将 8 个算子融合为单个参数化 Metal MSL / CPU L1 分块核，动态形状零重编译（Metal 快 3.27×，CPU 快 1.70×）。",
         mt_title: "GPU 训练与算子全量实测对比（Apple M5 Pro Metal vs PyTorch MPS）",
         mt_desc: "全部场景均为 FP32 同构模型、相同 Warmup 与步数，并在每步末尾强制同步 GPU。",
         ct_title: "多核 CPU 训练与算子全量实测对比（Apple M5 Pro）",
-        ct_desc: "tensa-cpu 结合 Apple Accelerate AMX、6-P 核专属调度池、L1 分块 4 行 SIMD FlashAttention 与零分配派发，零 Python 依赖。",
+        ct_desc: "tensa-cpu 结合 Apple Accelerate AMX 注意力与 GEMM、6-P 核专属调度池、零拷贝卷积融合与零分配派发，零 Python 依赖。",
         th_bench: "测试场景",
         th_t_ms: "tensa Metal (ms)",
         th_p_ms: "PyTorch MPS (ms)",
@@ -533,11 +533,11 @@ uv run --with torch --with numpy python3 benchmarks/tensa_vs_pytorch.py \
         th_t_tp: "tensa 吞吐",
         th_p_tp: "PyTorch 吞吐",
         th_ratio: "相对性能",
-        mt_note: "通用动态图 <code>tensa-nn</code> FP32 Metal 全部 9/9 场景均超越 PyTorch 2.16.0 MPS（较 v0.9.0 提速 3.9×–10.6×：DiT 33.03→3.10 ms、Transformer S=256 146.26→17.16 ms、Transformer S=128 28.56→3.69 ms、Audio CTC 5.97→1.15 ms、PINN 1.94→0.49 ms、GEMM 2048³ 6.79→2.42 ms），核心来自 Metal 4 NAX 协同矩阵核（2D L2 Swizzling、<code>cT.load/store</code> 原地 <code>beta=1.0</code> 累加、寄存器融合 Bias+GeLU）、长序列 Metal 4 NAX FlashAttention-2（S=512–1024 较 Strided BMM 快 1.62×–1.69× 且显存 O(S)）、零屏障 SIMD 归一化与基于依赖追踪的并发批执行。",
-        an_h: "第一性原理优化突破总结（Phases 1–7）",
-        an_1: "<strong>Metal 9/9 全胜（较 v0.9.0 提速 3.9×–10.6×）</strong>：Apple Metal 4 NAX 硬件协同矩阵核（32×32/64×64/64×128 分块、2D L2 Swizzling、<code>cT.load/store</code> 原地 <code>beta=1.0</code>、寄存器融合 Bias+GeLU，2048³ 实测 <strong>7.10 TFLOP/s</strong>、1024³ 达 <strong>4.98 TFLOP/s</strong>），长序列 Metal 4 NAX FlashAttention-2（S=512–1024 快 <strong>1.62×–1.69×</strong> 且 O(S) 显存），配合 RAW/WAW/WAR 依赖追踪并发批执行。",
-        an_2: "<strong>Transformer/DiT 单节点块融合与零屏障 SIMD</strong>：推出 <code>mha_qkv_sdpa</code>、<code>swiglu_mlp</code>、<code>gelu_mlp_bias</code> 融合自动微分节点与反向原地 <code>beta=1.0</code> 梯度累加（每层消除 6–7 个 GradNode、2–3 份中间缓冲与全部反向 Add 核），配合零屏障寄存器缓存 RMSNorm / LayerNorm / Softmax、<code>float4</code> 向量化 SwiGLU / AdaLN-Zero 与单次就地融合 AdamW。",
-        an_3: "<strong>CPU 全线追平反超（较 v0.9.0 提速 2.8×–7.1×）与峰值内存骤降 43%–57%</strong>：6-P 核专属 Rayon 线程池（<code>hw.perflevel0.physicalcpu = 6</code>，消灭 12 颗 E 核拖尾停顿）、零堆分配内联 <code>CpuCommandBatch</code>、L1 分块 4 行寄存器复用 CPU FlashAttention-2、L1 热缓存 Bias+GeLU 与单 <code>exp</code> 三角剪枝 CTC，推动 DiT CPU 从 <strong>120.36→16.91 ms（超越 PyTorch 1.06×）</strong>、Transformer S=128 CPU 从 <strong>97.45→18.08 ms（超越 PyTorch 1.14×）</strong>，峰值内存压至 CPU 386 MiB / Metal 648 MiB。",
+        mt_note: "通用动态图 <code>tensa-nn</code> FP32 Metal 全部 9/9 场景均超越 PyTorch 2.16.0 MPS（较 v0.9.0 提速 2.9×–10.6×：DiT 33.03→3.10 ms、Transformer S=256 146.26→16.74 ms、Transformer S=128 28.56→3.69 ms、Audio CTC 5.97→1.04 ms、PINN 1.94→0.45 ms、GEMM 1024³ 1.25→0.346 ms、GEMM 2048³ 6.79→2.352 ms），核心来自 Metal 4.1 2-SG 32×64 动态 K 直写 NAX GEMM（6.20–7.31 TFLOP/s）、2D L2 Swizzling、原地 <code>beta=1.0</code> 累加、寄存器融合 Bias+GeLU、长序列 Metal 4 NAX FlashAttention-2 与依赖追踪并发批执行。",
+        an_h: "第一性原理优化突破总结（Phases 1–9）",
+        an_1: "<strong>Metal 9/9 全胜（较 v0.9.0 提速 2.9×–10.6×）</strong>：Metal 4.1 2-SG 32×64 动态 K 直写 NAX GEMM（GPU 核心占用率翻倍，2048³ 实测 <strong>7.31 TFLOP/s</strong>、1024³ 达 <strong>6.20 TFLOP/s</strong>，超越 PyTorch MPS 1.52×）、2D L2 Swizzling、<code>cT.load/store</code> 原地 <code>beta=1.0</code>、寄存器融合 Bias+GeLU、长序列 Metal 4 NAX FlashAttention-2（S=512–1024 快 <strong>1.62×–1.69×</strong> 且 O(S) 显存）与依赖追踪并发批执行。",
+        an_2: "<strong>Transformer/DiT/Audio 单节点融合与零屏障 SIMD</strong>：推出 <code>mha_qkv_sdpa</code>、<code>swiglu_mlp</code>、<code>gelu_mlp_bias</code>、<code>conv1d_gelu_btc</code> 与 DiT 零往返 PatchEmbed，配合零屏障寄存器缓存 RMSNorm / LayerNorm / Softmax、<code>float4</code> 向量化 SwiGLU / AdaLN-Zero 与单次就地融合 AdamW。",
+        an_3: "<strong>CPU 6/6 端到端训练全面反超（较 v0.9.0 提速 3.0×–8.8×）与峰值内存骤降 43%–57%</strong>：Strided Apple Accelerate AMX BSHD FlashAttention（较 4 行 NEON 提速 <strong>2.67×–4.10×</strong>）、6-P 核专属 Rayon 线程池、零堆分配内联 <code>CpuCommandBatch</code> 与融合 <code>conv1d_gelu_btc</code>，推动 Audio CTC <strong>26.11→3.22 ms（超越 PyTorch 1.50×）</strong>、DiT <strong>120.36→13.68 ms（1.31×）</strong>、Transformer S=128 <strong>97.45→15.23 ms（1.35×）</strong>、Transformer S=256 <strong>224.35→74.63 ms（1.06×）</strong>，峰值内存压至 CPU 386 MiB / Metal 648 MiB。",
         rep_h: "在本地一键复现完全相同的数据",
         rep_sub: "仅需 Rust stable 与 <code>uv</code>（不污染全局 Python 环境）。完整原始 JSON 已归档于 <code>benchmarks/results/m5_pro_tensa_vs_pytorch.json</code>。"
       });
