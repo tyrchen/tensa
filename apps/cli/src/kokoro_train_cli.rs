@@ -9,15 +9,15 @@
 
 use std::path::PathBuf;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 use anyhow::Context;
 use anyhow::Result;
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", feature = "cuda")))]
 use anyhow::bail;
 use clap::Args;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 use serde::Deserialize;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 use tensa_audio_train::{
     kokoro::{VoicepackBank, load_kokoro_default},
     kokoro_train::{KokoroTrainConfig, pack_kdat_from_wavs_default, run_kokoro_training_default},
@@ -131,27 +131,27 @@ pub struct KokoroTrainArgs {
     pub seed: u64,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[derive(Debug, Deserialize)]
 struct EvalItem {
     name: String,
     ids: Vec<i32>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 #[derive(Debug, Deserialize)]
 struct PackItem {
     ids: Vec<i32>,
     wav: PathBuf,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 fn default_path(rel: &str) -> Option<PathBuf> {
     let p = dirs::home_dir()?.join(rel);
     p.exists().then_some(p)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 fn parse_dataset_spec(s: &str) -> Result<(PathBuf, f32)> {
     if let Some((p, w)) = s.rsplit_once(':')
         && let Ok(wf) = w.parse::<f32>()
@@ -161,8 +161,8 @@ fn parse_dataset_spec(s: &str) -> Result<(PathBuf, f32)> {
     Ok((PathBuf::from(s), 1.0))
 }
 
-/// Runs pure-Rust Metal two-stage Kokoro fine-tuning (`tensa kokoro-train`).
-#[cfg(target_os = "macos")]
+/// Runs pure-Rust GPU two-stage Kokoro fine-tuning (`tensa kokoro-train`).
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn run_kokoro_train_cli(args: KokoroTrainArgs) -> Result<()> {
     let base_model = args
         .base_model
@@ -275,7 +275,7 @@ pub fn run_kokoro_train_cli(args: KokoroTrainArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", feature = "cuda")))]
 pub fn run_kokoro_train_cli(_args: KokoroTrainArgs) -> Result<()> {
-    bail!("kokoro-train CLI currently requires macOS Metal")
+    bail!("kokoro-train CLI requires Apple Metal or CUDA (--features cuda)")
 }

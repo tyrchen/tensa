@@ -1849,10 +1849,25 @@ pub fn run_kokoro_training<B: TrainBackend>(
         let f0_proj =
             TrainConv1d::load(dev.as_ref(), &st, "predictor.F0_proj", false, true, 1, 0, 1)?;
 
-        // Pre-cache base F0 predictions once so unvoiced consonants remain anchored to pristine 0
-        // Hz
+        // Pre-cache base F0 & duration predictions once so unvoiced consonants stay anchored to
+        // pristine 0 Hz and phoneme durations cannot be crushed below safe intelligibility bounds
         let mut f0_base_cache: Vec<Vec<f32>> = Vec::with_capacity(cached.len());
+        let mut dur_base_cache: Vec<Vec<f32>> = Vec::with_capacity(cached.len());
         for it in &cached {
+            let t_tok = it.dur_gt.len();
+            let x_dur_buf = dev.buffer_from_slice(&it.x_dur)?;
+            let d_logits_buf = dur_proj.forward(dev.as_ref(), &ops, &x_dur_buf, t_tok, true)?;
+            let d_logits: Vec<f32> = d_logits_buf.to_vec()?;
+            let mut base_d = Vec::with_capacity(t_tok);
+            for t in 0..t_tok {
+                let mut pred = 0.0f32;
+                for k in 0..50 {
+                    pred += 1.0 / (1.0 + (-d_logits[t * 50 + k]).exp());
+                }
+                base_d.push(pred);
+            }
+            dur_base_cache.push(base_d);
+
             let l = it.l_frames;
             let shared_buf = dev.buffer_from_slice(&it.shared)?;
             let (h0, _) = f0_blks[0].forward(dev.as_ref(), &ops, &shared_buf, l, &s_pr_buf)?;
@@ -1879,6 +1894,7 @@ pub fn run_kokoro_training<B: TrainBackend>(
             let idx = pick_idx(&mut rng);
             let it = &cached[idx];
             let f0_base = &f0_base_cache[idx];
+            let dur_base = &dur_base_cache[idx];
             let t_tok = it.dur_gt.len();
             let l = it.l_frames;
 
@@ -1891,7 +1907,11 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 enc.commit_and_wait()?;
             }
 
-            // 1a. Duration loss: sum_k sigmoid(logits[t, k]) vs dur_gt[t]
+            // 1a. Duration loss: sum_k sigmoid(logits[t, k]) vs bounded target duration.
+            // Anchor BOS/EOS (`t == 0`, `t + 1 == t_tok`) to pretrained durations so leading/
+            // trailing recording silence never crushes the first or last spoken word, and clamp
+            // interior phoneme targets to `[0.78, 1.25] * dur_base` so cadence adapts naturally
+            // without clipping syllables.
             let x_dur_buf = dev.buffer_from_slice(&it.x_dur)?;
             let logits_buf = dur_proj.forward(dev.as_ref(), &ops, &x_dur_buf, t_tok, true)?;
             let logits: Vec<f32> = logits_buf.to_vec()?;
@@ -1905,16 +1925,22 @@ pub fn run_kokoro_training<B: TrainBackend>(
                     sigs[k] = s;
                     pred += s;
                 }
-                let diff = pred - it.dur_gt[t];
+                let base_t = dur_base[t];
+                let tgt = if t == 0 || t + 1 == t_tok {
+                    base_t
+                } else {
+                    it.dur_gt[t].clamp(0.78 * base_t, 1.25 * base_t)
+                };
+                let diff = pred - tgt;
                 dur_loss += f64::from(diff.abs());
-                // Protect final sentence tokens against premature clipping when pred > gt
+                // Protect head & tail spoken tokens against premature clipping when pred > tgt
                 // (shrinking)
-                let tail_guard = if t + 4 >= t_tok && diff > 0.0 {
-                    0.10f32
+                let edge_guard = if (t < 4 || t + 4 >= t_tok) && diff > 0.0 {
+                    0.05f32
                 } else {
                     1.0f32
                 };
-                let g = tail_guard
+                let g = edge_guard
                     * (if diff.abs() < 0.5 {
                         diff / 0.5
                     } else {
@@ -1993,11 +2019,11 @@ pub fn run_kokoro_training<B: TrainBackend>(
             let _ =
                 f0_blks[0].backward(dev.as_ref(), &ops, &shared_buf, &s_pr_buf, &df0_h0, &fc0)?;
 
-            // AdamW step (dur_proj gets 6.0x LR for crisp cadence with tail_guard protecting
-            // endings)
+            // AdamW step (dur_proj gets 1.5x LR with bounded targets + head/tail guard so cadence
+            // adapts cleanly without swallowing opening/closing syllables)
             let lr_f0 = cfg.s1_lr * cosine_lr(step, cfg.s1_steps, cfg.s1_steps.min(40), 0.1);
             let lr_dur =
-                (cfg.s1_lr * 6.0) * cosine_lr(step, cfg.s1_steps, cfg.s1_steps.min(40), 0.1);
+                (cfg.s1_lr * 1.5) * cosine_lr(step, cfg.s1_steps, cfg.s1_steps.min(40), 0.1);
             {
                 let mut enc = dev.begin_batch()?;
                 opt_dur.encode_step(
@@ -3031,12 +3057,12 @@ pub fn run_kokoro_training<B: TrainBackend>(
 ///
 /// # Errors
 /// Propagates Metal initialization or training errors.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn run_kokoro_training_default(
     cfg: &KokoroTrainConfig,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<PathBuf> {
-    let dev = Arc::new(tensa_metal::MetalContext::new()?);
+    let dev = crate::default_audio_device()?;
     run_kokoro_training(dev, cfg, on_log)
 }
 
@@ -3275,7 +3301,7 @@ fn dtw_align_mel(
 ///
 /// # Errors
 /// Propagates file I/O, resampling, or GPU errors.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn pack_kdat_from_wavs_default(
     base_model: &Path,
     anchor_style_256: &[f32],
@@ -3284,7 +3310,7 @@ pub fn pack_kdat_from_wavs_default(
     min_dtw_sim: f32,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<usize> {
-    let dev = Arc::new(tensa_metal::MetalContext::new()?);
+    let dev = crate::default_audio_device()?;
     let ops = dev.load_audio_ops()?;
     let kokoro = KokoroModel::load(Arc::clone(&dev), base_model)?;
     let mel_ext = GpuMelExtractor::new(dev.as_ref())?;

@@ -828,9 +828,11 @@ fn run_lstm_dir(
 ///
 /// # Errors
 /// Propagates device initialization and weight loading errors.
-#[cfg(target_os = "macos")]
-pub fn load_utmos22_default(safetensors_path: &Path) -> Result<Utmos22<tensa_metal::MetalContext>> {
-    let dev = Arc::new(tensa_metal::MetalContext::new()?);
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub fn load_utmos22_default(
+    safetensors_path: &Path,
+) -> Result<Utmos22<crate::DefaultAudioBackend>> {
+    let dev = crate::default_audio_device()?;
     Utmos22::load(dev, safetensors_path)
 }
 

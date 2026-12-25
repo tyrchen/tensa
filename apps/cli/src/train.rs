@@ -4330,7 +4330,6 @@ fn run_train_asr(_args: TrainAsrArgs) -> Result<()> {
 #[cfg(any(target_os = "macos", feature = "cuda"))]
 #[allow(clippy::disallowed_methods, clippy::print_stdout, clippy::print_stderr)]
 fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
-    #[cfg(target_os = "macos")]
     if !args.pack_kokoro_mel_pairs.is_empty() {
         let home = dirs::home_dir().context("missing HOME dir")?;
         let kokoro_p = args
@@ -4366,7 +4365,6 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
         )?;
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
     if let Some(pairs_p) = &args.train_mel_adapter {
         let cfg = tensa_audio_train::mel_adapter::MelAdapterTrainConfig {
             pairs_data: pairs_p.clone(),
@@ -4385,7 +4383,6 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
         })?;
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
     if let Some(eval_json) = &args.eval_mel_adapter {
         #[derive(serde::Deserialize)]
         struct Ev {
@@ -4438,7 +4435,6 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
         )?;
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
     if !args.pack_kdat_mel256.is_empty() {
         let vocos_p = args
             .vocos24k
@@ -4465,7 +4461,6 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
         )?;
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
     if let Some(eval_json) = &args.v3_eval_json {
         #[derive(serde::Deserialize)]
         struct Ev {

@@ -63,4 +63,22 @@ pub use trainer_v2::{
     run_acoustic_cfm_mel256_training_default, run_acoustic_cfm_training_default,
     run_nsf_voc_training_default, synthesize_v2_wav_default,
 };
+#[cfg(feature = "cuda")]
+/// Default GPU backend for `tensa-audio-train` convenience entrypoints (`CudaContext` when
+/// `--features cuda` is enabled).
+pub type DefaultAudioBackend = tensa_cuda::CudaContext;
+
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+/// Default GPU backend for `tensa-audio-train` convenience entrypoints (`MetalContext` on macOS).
+pub type DefaultAudioBackend = tensa_metal::MetalContext;
+
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub(crate) fn default_audio_device() -> Result<std::sync::Arc<DefaultAudioBackend>> {
+    #[cfg(feature = "cuda")]
+    let dev = std::sync::Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?);
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    let dev = std::sync::Arc::new(tensa_metal::MetalContext::new()?);
+    Ok(dev)
+}
+
 pub use vocos::{VocosConfig, VocosMini, VocosWorkspace};

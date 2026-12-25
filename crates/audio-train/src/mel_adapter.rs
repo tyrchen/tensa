@@ -1369,7 +1369,7 @@ fn dtw_warp_mel_src_to_tgt(
 ///
 /// # Errors
 /// Propagates model loading, GPU execution, or file I/O errors.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn pack_kokoro_mel_pairs_default(
     kokoro_model: &Path,
     voices_path: &Path,
@@ -1380,7 +1380,7 @@ pub fn pack_kokoro_mel_pairs_default(
     min_pair_sim: f32,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<(usize, f32, f32)> {
-    let dev = Arc::new(tensa_metal::MetalContext::new()?);
+    let dev = crate::default_audio_device()?;
     let ops = dev.load_audio_ops()?;
     let kokoro = KokoroModel::load(Arc::clone(&dev), kokoro_model)?;
     let vocos = Vocos24k::load(Arc::clone(&dev), vocos_model)?;
@@ -1576,7 +1576,7 @@ fn df_sharp_100(mel: &[f32], t_len: usize, n_mel: usize) -> f32 {
 ///
 /// # Errors
 /// Propagates dataset, GPU, or checkpoint I/O errors.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn run_mel_adapter_training_default(
     cfg: &MelAdapterTrainConfig,
     on_log: &mut dyn FnMut(&str),
@@ -1625,7 +1625,7 @@ pub fn run_mel_adapter_training_default(
     let f0_sy = prep_f0(&tr_synth);
     let f0_val = prep_f0(&val_items);
 
-    let dev = Arc::new(tensa_metal::MetalContext::new()?);
+    let dev = crate::default_audio_device()?;
     let ops = dev.load_audio_ops()?;
     let mut adapter = MelVoiceAdapter::new(dev.as_ref(), MelAdapterConfig::default(), cfg.seed)?;
     let opt = DeviceAdamWWorkspace::new(dev.as_ref(), adapter.params().len())?;
@@ -1799,7 +1799,7 @@ pub fn run_mel_adapter_training_default(
 ///
 /// # Errors
 /// Propagates model loading, GPU execution, or WAV I/O errors.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn synthesize_kokoro_mel_adapter_batch_default(
     kokoro_model: &Path,
     voices_path: &Path,
@@ -1815,7 +1815,7 @@ pub fn synthesize_kokoro_mel_adapter_batch_default(
     out_dir: &Path,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let dev = Arc::new(tensa_metal::MetalContext::new()?);
+    let dev = crate::default_audio_device()?;
     let ops = dev.load_audio_ops()?;
     let kokoro = KokoroModel::load(Arc::clone(&dev), kokoro_model)?;
     let vocos = Vocos24k::load(Arc::clone(&dev), vocos_model)?;

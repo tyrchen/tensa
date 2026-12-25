@@ -2459,11 +2459,11 @@ impl LcgRng {
 ///
 /// # Errors
 /// Propagates device initialization and weight loading errors.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn load_kokoro_default(
     model_safetensors: &Path,
-) -> Result<KokoroModel<tensa_metal::MetalContext>> {
-    let dev = Arc::new(tensa_metal::MetalContext::new()?);
+) -> Result<KokoroModel<crate::DefaultAudioBackend>> {
+    let dev = crate::default_audio_device()?;
     KokoroModel::load(dev, model_safetensors)
 }
 

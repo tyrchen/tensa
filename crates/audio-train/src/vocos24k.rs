@@ -436,11 +436,11 @@ impl<B: TrainBackend> Vocos24k<B> {
 ///
 /// # Errors
 /// Propagates Metal or safetensors errors.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn load_vocos24k_default(
     safetensors_path: &Path,
-) -> Result<Vocos24k<tensa_metal::MetalContext>> {
-    let dev = Arc::new(tensa_metal::MetalContext::new()?);
+) -> Result<Vocos24k<crate::DefaultAudioBackend>> {
+    let dev = crate::default_audio_device()?;
     Vocos24k::load(dev, safetensors_path)
 }
 
@@ -522,7 +522,7 @@ fn resample_f0_exact(f0_old: &[f32], t_new: usize) -> Vec<f32> {
 ///
 /// # Errors
 /// Propagates file I/O, safetensors, or GPU execution errors.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn pack_kdat_to_mel256_default(
     vocos_model: &Path,
     inputs: &[(std::path::PathBuf, u32)],
@@ -632,7 +632,7 @@ pub fn pack_kdat_to_mel256_default(
 ///
 /// # Errors
 /// Propagates model loading, GPU execution, or WAV I/O errors.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 pub fn synthesize_cfm100_vocos24k_batch_default(
     ac_ckpt: &Path,
     vocos_model: &Path,
@@ -647,7 +647,7 @@ pub fn synthesize_cfm100_vocos24k_batch_default(
     out_dir: &Path,
     on_log: &mut dyn FnMut(&str),
 ) -> Result<()> {
-    let dev = Arc::new(tensa_metal::MetalContext::new()?);
+    let dev = crate::default_audio_device()?;
     let audio = dev.load_audio_ops()?;
     let mut ac_cfg = AcousticCfmConfig::default();
     ac_cfg.base.n_mel = VOCOS_NMEL;

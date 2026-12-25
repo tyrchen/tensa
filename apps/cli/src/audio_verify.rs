@@ -24,7 +24,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::Deserialize;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 use tensa_audio_train::utmos::load_utmos22_default;
 use tensa_audio_train::{
     load_tcdat,
@@ -238,7 +238,7 @@ fn collect_wavs(input: &Path) -> Result<Vec<PathBuf>> {
     Ok(wavs)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", feature = "cuda"))]
 fn default_utmos_path() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     let p = home.join(".cache/tensa/models/utmos22_strong.safetensors");
@@ -405,7 +405,7 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
     }
 
     // 1. Load UTMOS22 on GPU if enabled
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
     let utmos = if args.no_utmos {
         None
     } else {
@@ -564,12 +564,12 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
                 .get(stem.as_str())
                 .map(|&gd| pros.active_dur_s / gd);
 
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", feature = "cuda"))]
             let utmos_score = match &utmos {
                 Some(m) if wav_16k.len() >= 400 => Some(m.score_16k(&wav_16k)?),
                 _ => None,
             };
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(not(any(target_os = "macos", feature = "cuda")))]
             let utmos_score: Option<f32> = None;
 
             #[cfg(feature = "indextts")]
