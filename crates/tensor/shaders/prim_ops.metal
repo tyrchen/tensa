@@ -961,7 +961,7 @@ kernel void prim_col2im_2d_f32(
 /// Apple Silicon Metal 4 NAX Batched FP32 GEMM (`zero SMEM, zero K-loop barriers`).
 /// Uses 2D L2 cache tile swizzling, zero-predication interior `BK` loop, and hardware cooperative
 /// `cT.store(tC)` (including register-fused bias & alpha scaling).
-template <uint BM, uint BN, uint BK, bool TA, bool TB, bool HAS_BIAS, bool HAS_GELU = false>
+template <uint BM, uint BN, uint BK, bool TA, bool TB, bool HAS_BIAS, bool HAS_GELU = false, uint NSG = 4u>
 static inline void prim_bmm_nax_impl(
     device const float* a,
     device const float* b,
@@ -1002,18 +1002,21 @@ static inline void prim_bmm_nax_impl(
     device float* c_b = c + size_t(batch) * size_t(p.m) * size_t(p.n);
 
     using DevF32Tensor = metal::tensor<device float, dextents<int, 2>, tensor_inline>;
+    using StaticATensor = metal::tensor<device float, metal::extents<int, TA ? int(BM) : int(BK), TA ? int(BK) : int(BM)>, tensor_inline>;
+    using StaticBTensor = metal::tensor<device float, metal::extents<int, TB ? int(BK) : int(BN), TB ? int(BN) : int(BK)>, tensor_inline>;
+    using StaticCTensor = metal::tensor<device float, metal::extents<int, int(BN), int(BM)>, tensor_inline>;
     constexpr auto desc = matmul2d_descriptor(
         int(BM), int(BN), int(BK),
         TA, TB, false,
         matmul2d_descriptor::mode::multiply_accumulate
     );
-    matmul2d<desc, execution_simdgroups<4>> mm;
+    matmul2d<desc, execution_simdgroups<NSG>> mm;
     auto cT = mm.template get_destination_cooperative_tensor<DevF32Tensor, DevF32Tensor, float>();
     bool coop_accum = full_mn && !HAS_BIAS && !HAS_GELU && (p.alpha == 1.0f) && (p.beta == 1.0f);
     if (coop_accum) {
-        auto tC = DevF32Tensor(
+        auto tC = StaticCTensor(
             c_b + size_t(row0) * size_t(p.n) + size_t(col0),
-            dextents<int, 2>(int(BN), int(BM)),
+            metal::extents<int, int(BN), int(BM)>(),
             array<int, 2>{1, int(p.n)}
         );
         cT.load(tC);
@@ -1063,9 +1066,9 @@ static inline void prim_bmm_nax_impl(
                     }
                 }
             }
-            auto tC = DevF32Tensor(
+            auto tC = StaticCTensor(
                 c_b + size_t(row0) * size_t(p.n) + size_t(col0),
-                dextents<int, 2>(int(BN), int(BM)),
+                metal::extents<int, int(BN), int(BM)>(),
                 array<int, 2>{1, int(p.n)}
             );
             cT.store(tC);
@@ -1078,9 +1081,9 @@ static inline void prim_bmm_nax_impl(
                         cT[i] = 0.5f * v * (1.0f + tanh(inner));
                     }
                 }
-                auto tAct = DevF32Tensor(
+                auto tAct = StaticCTensor(
                     act_out + size_t(row0) * size_t(p.n) + size_t(col0),
-                    dextents<int, 2>(int(BN), int(BM)),
+                    metal::extents<int, int(BN), int(BM)>(),
                     array<int, 2>{1, int(p.n)}
                 );
                 cT.store(tAct);
@@ -1208,6 +1211,151 @@ kernel void prim_bmm_nax_64x128_tn_f32(
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) { prim_bmm_nax_impl<64u, 128u, 32u, true, false, false>(a, b, a, c, c, p, tgid); }
+
+template <uint BM, uint BN, bool TA, bool TB, uint NSG = 2u, uint GROUP_M = 8u, bool ACCUM = false>
+static inline void prim_bmm_nax_dynk_pure_impl(
+    device const float* a,
+    device const float* b,
+    device float* c,
+    constant BmmParams& p,
+    uint3 tgid
+) {
+    uint batch = tgid.z;
+    if (batch >= p.batch) return;
+    uint num_m = (p.m + BM - 1u) / BM;
+    uint num_n = (p.n + BN - 1u) / BN;
+    uint tile_m = tgid.y;
+    uint tile_n = tgid.x;
+    if constexpr (GROUP_M > 1u) {
+        if (num_m >= GROUP_M && num_n >= GROUP_M) {
+            uint tile_id = tgid.y * num_n + tgid.x;
+            uint tiles_in_group = GROUP_M * num_n;
+            uint group_id = tile_id / tiles_in_group;
+            uint first_m = group_id * GROUP_M;
+            uint gm_size = min(GROUP_M, num_m - first_m);
+            uint in_group = tile_id % tiles_in_group;
+            tile_m = first_m + (in_group % gm_size);
+            tile_n = in_group / gm_size;
+        }
+    }
+    uint row0 = tile_m * BM;
+    uint col0 = tile_n * BN;
+    if (row0 >= p.m || col0 >= p.n) return;
+
+    int m_rem = int(min(BM, p.m - row0));
+    int n_rem = int(min(BN, p.n - col0));
+
+    device float* a_b = const_cast<device float*>(a) + size_t(batch) * size_t(p.m) * size_t(p.k);
+    device float* b_b = const_cast<device float*>(b) + size_t(batch) * size_t(p.k) * size_t(p.n);
+    device float* c_b = c + size_t(batch) * size_t(p.m) * size_t(p.n);
+    device float* a_base = TA ? (a_b + size_t(row0)) : (a_b + size_t(row0) * size_t(p.k));
+    device float* b_base = TB ? (b_b + size_t(col0) * size_t(p.k)) : (b_b + size_t(col0));
+
+    using DevF32Tensor = metal::tensor<device float, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(metal::dynamic_extent),
+        TA, TB, false,
+        ACCUM ? matmul2d_descriptor::mode::multiply_accumulate
+              : matmul2d_descriptor::mode::multiply
+    );
+    matmul2d<desc, execution_simdgroups<NSG>> mm;
+
+    if (row0 + BM <= p.m && col0 + BN <= p.n) {
+        using StaticCT = metal::tensor<device float, metal::extents<int, int(BN), int(BM)>, tensor_inline>;
+        auto tC = StaticCT(
+            c_b + size_t(row0) * size_t(p.n) + size_t(col0),
+            metal::extents<int, int(BN), int(BM)>(),
+            array<int, 2>{1, int(p.n)}
+        );
+        if constexpr (TA && TB) {
+            using AT = metal::tensor<device float, metal::extents<int, int(BM), metal::dynamic_extent>, tensor_inline>;
+            using BT = metal::tensor<device float, metal::extents<int, metal::dynamic_extent, int(BN)>, tensor_inline>;
+            auto tA = AT(a_base, metal::extents<int, int(BM), metal::dynamic_extent>(int(p.k)), array<int, 2>{1, int(p.m)});
+            auto tB = BT(b_base, metal::extents<int, metal::dynamic_extent, int(BN)>(int(p.k)), array<int, 2>{1, int(p.k)});
+            mm.run(tA, tB, tC);
+        } else if constexpr (TA && !TB) {
+            using AT = metal::tensor<device float, metal::extents<int, int(BM), metal::dynamic_extent>, tensor_inline>;
+            using BT = metal::tensor<device float, metal::extents<int, int(BN), metal::dynamic_extent>, tensor_inline>;
+            auto tA = AT(a_base, metal::extents<int, int(BM), metal::dynamic_extent>(int(p.k)), array<int, 2>{1, int(p.m)});
+            auto tB = BT(b_base, metal::extents<int, int(BN), metal::dynamic_extent>(int(p.k)), array<int, 2>{1, int(p.n)});
+            mm.run(tA, tB, tC);
+        } else if constexpr (!TA && TB) {
+            using AT = metal::tensor<device float, metal::extents<int, metal::dynamic_extent, int(BM)>, tensor_inline>;
+            using BT = metal::tensor<device float, metal::extents<int, metal::dynamic_extent, int(BN)>, tensor_inline>;
+            auto tA = AT(a_base, metal::extents<int, metal::dynamic_extent, int(BM)>(int(p.k)), array<int, 2>{1, int(p.k)});
+            auto tB = BT(b_base, metal::extents<int, metal::dynamic_extent, int(BN)>(int(p.k)), array<int, 2>{1, int(p.k)});
+            mm.run(tA, tB, tC);
+        } else {
+            using AT = metal::tensor<device float, metal::extents<int, metal::dynamic_extent, int(BM)>, tensor_inline>;
+            using BT = metal::tensor<device float, metal::extents<int, int(BN), metal::dynamic_extent>, tensor_inline>;
+            auto tA = AT(a_base, metal::extents<int, metal::dynamic_extent, int(BM)>(int(p.k)), array<int, 2>{1, int(p.k)});
+            auto tB = BT(b_base, metal::extents<int, int(BN), metal::dynamic_extent>(int(p.k)), array<int, 2>{1, int(p.n)});
+            mm.run(tA, tB, tC);
+        }
+        return;
+    }
+
+    auto tA = TA
+        ? DevF32Tensor(a_base, dextents<int, 2>(m_rem, int(p.k)), array<int, 2>{1, int(p.m)})
+        : DevF32Tensor(a_base, dextents<int, 2>(int(p.k), m_rem), array<int, 2>{1, int(p.k)});
+    auto tB = TB
+        ? DevF32Tensor(b_base, dextents<int, 2>(int(p.k), n_rem), array<int, 2>{1, int(p.k)})
+        : DevF32Tensor(b_base, dextents<int, 2>(n_rem, int(p.k)), array<int, 2>{1, int(p.n)});
+    auto tC = DevF32Tensor(
+        c_b + size_t(row0) * size_t(p.n) + size_t(col0),
+        dextents<int, 2>(n_rem, m_rem),
+        array<int, 2>{1, int(p.n)}
+    );
+    mm.run(tA, tB, tC);
+}
+
+kernel void prim_bmm_nax_fast_nn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_dynk_pure_impl<32u, 64u, false, false, 2u, 8u, false>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax_fast_nt_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_dynk_pure_impl<32u, 64u, false, true, 2u, 8u, false>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax_fast_tn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_dynk_pure_impl<32u, 64u, true, false, 2u, 8u, false>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax_fast_acc_nn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_dynk_pure_impl<32u, 64u, false, false, 2u, 8u, true>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax_fast_acc_nt_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_dynk_pure_impl<32u, 64u, false, true, 2u, 8u, true>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax_fast_acc_tn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_dynk_pure_impl<32u, 64u, true, false, 2u, 8u, true>(a, b, c, p, tgid); }
 
 kernel void prim_bmm_nax_nt_bias_f32(
     device const float* a [[buffer(0)]],
