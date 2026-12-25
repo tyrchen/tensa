@@ -196,8 +196,12 @@ impl<B: Backend> VisionKernels<B> {
         batch.set_buffer(4, out)?;
         batch.set_bytes(5, &params)?;
         batch.dispatch_threadgroups(
-            (1, params.num_heads as usize, params.n as usize),
-            (256, 1, 1),
+            (
+                1,
+                params.num_heads as usize,
+                (params.n as usize).div_ceil(32),
+            ),
+            (32, 4, 1),
         )
     }
 

@@ -114,6 +114,29 @@ fn test_real_qwen4_vision_tower_only_fast() {
     );
     assert_eq!(nan_cnt, 0, "vision embeddings must be 100% finite");
     assert!(rms > 0.05 && rms < 50.0, "unexpected rms={rms}");
+
+    // High-resolution 1024x1024 (N=4096 patches -> 1024 visual tokens) benchmark
+    let png_hi = make_red_blue_split_png(1024, 1024);
+    let prep_hi =
+        prepare_qwen4_image_bytes(&png_hi, vcfg, ImageDetail::High, None).expect("prep hi");
+    let th1 = Instant::now();
+    let out_hi = tower
+        .encode_images(&ctx, &pipes, std::slice::from_ref(&prep_hi))
+        .expect("encode hi 1");
+    let hi_ms1 = th1.elapsed().as_secs_f64() * 1e3;
+    let th2 = Instant::now();
+    let _ = tower
+        .encode_images(&ctx, &pipes, std::slice::from_ref(&prep_hi))
+        .expect("encode hi 2");
+    let hi_ms2 = th2.elapsed().as_secs_f64() * 1e3;
+    let mut hi_vals = vec![half::bf16::ZERO; out_hi.len_bytes() / 2];
+    out_hi.read_into(&mut hi_vals).expect("read hi");
+    let hi_nan = hi_vals.iter().filter(|v| !v.to_f32().is_finite()).count();
+    eprintln!(
+        "[VisionOnly] 1024x1024({}tok): run1={hi_ms1:.1}ms, run2={hi_ms2:.1}ms, nan={hi_nan}",
+        prep_hi.num_vision_tokens
+    );
+    assert_eq!(hi_nan, 0, "1024x1024 vision embeddings must be finite");
 }
 
 #[test]
@@ -126,7 +149,7 @@ fn test_real_qwen4_vision_e2e_lazy_load_and_color_recognition() {
 
     let opts = ModelLoadOptions {
         dense_bits: DenseBits::Bits6,
-        include_mtp: false,
+        include_mtp: true,
         ple_resident: false,
         vision_policy: VisionLoadPolicy::Lazy,
         ..ModelLoadOptions::default()

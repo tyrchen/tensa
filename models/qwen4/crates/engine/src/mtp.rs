@@ -17,9 +17,10 @@ use crate::{
     error::Result,
     model::{
         GatedResidual, Layer, LinearWeight, Mixer, MoeRoutedWeights, PendingInject,
-        encode_hc_block, encode_moe_block, encode_qsa_block, encode_qsa_block_nvme, load_hc,
-        load_moe, load_qsa, load_quant_linear,
+        encode_hc_block, encode_moe_block, encode_qsa_block, encode_qsa_block_nvme,
+        encode_qsa_block_with_mrope, load_hc, load_moe, load_qsa, load_quant_linear,
     },
+    vision::MultimodalQsaView,
     vocab::VocabProjectionMap,
 };
 
@@ -846,6 +847,8 @@ impl<B: Backend> MtpHead<B> {
             out_h_last,
             out_draft,
             None,
+            0,
+            None,
         )
     }
 
@@ -932,6 +935,55 @@ impl<B: Backend> MtpHead<B> {
             out_h_last,
             out_draft,
             draft_vocab_limit,
+            0,
+            None,
+        )
+    }
+
+    /// Multimodal-aware variant of [`Self::encode_step_nvme_with_vocab`] supporting both 3D
+    /// Interleaved MRoPE prefill (`mm_qsa = Some(...)`) and decoupled 1D decode offset
+    /// (`rope_delta != 0`, `clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoder, NVMe IO, or buffer errors.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_step_nvme_with_mrope(
+        &self,
+        ctx: &B,
+        batch: &mut B::Batch,
+        pipes: &Qwen4Kernels<B>,
+        tc: &TextConfig,
+        embed: &QuantWeight<B>,
+        hidden_in: B::View<'_>,
+        next_token_ids: B::View<'_>,
+        s: u32,
+        mtp_cache: &mut LayerCache<B>,
+        scratch: &Scratch<B>,
+        host_tok_idx_buf: &mut Option<B::Buffer>,
+        q4_accum_buf: &mut Option<B::Buffer>,
+        out_h_last: Option<B::View<'_>>,
+        out_draft: Option<B::View<'_>>,
+        draft_vocab_limit: Option<u32>,
+        rope_delta: i32,
+        mm_qsa: Option<MultimodalQsaView<'_, B>>,
+    ) -> Result<()> {
+        self.encode_step_inner(
+            Some((ctx, host_tok_idx_buf, q4_accum_buf)),
+            batch,
+            pipes,
+            tc,
+            embed,
+            hidden_in,
+            next_token_ids,
+            s,
+            mtp_cache,
+            scratch,
+            out_h_last,
+            out_draft,
+            draft_vocab_limit,
+            rope_delta,
+            mm_qsa,
         )
     }
 
@@ -951,6 +1003,8 @@ impl<B: Backend> MtpHead<B> {
         out_h_last: Option<B::View<'_>>,
         out_draft: Option<B::View<'_>>,
         draft_vocab_limit: Option<u32>,
+        rope_delta: i32,
+        mm_qsa: Option<MultimodalQsaView<'_, B>>,
     ) -> Result<()> {
         let d = tc.hidden_size;
         let hc = tc.hc_count;
@@ -1052,7 +1106,11 @@ impl<B: Backend> MtpHead<B> {
             std::mem::swap(&mut h_view, &mut h_alt_view);
         }
         if let Mixer::Qsa(qsa) = &self.layer.mixer {
-            if let Some((ctx, host_tok_idx_buf, q4_accum_buf)) = nvme_ctx {
+            if mm_qsa.is_some() || rope_delta != 0 {
+                encode_qsa_block_with_mrope(
+                    batch, pipes, tc, qsa, mtp_cache, scratch, s, rope_delta, mm_qsa,
+                )?;
+            } else if let Some((ctx, host_tok_idx_buf, q4_accum_buf)) = nvme_ctx {
                 encode_qsa_block_nvme(
                     ctx,
                     batch,

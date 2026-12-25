@@ -304,15 +304,17 @@ fn test_should_match_cpu_for_vision_pos_rope2d_packed_bidir_attn_and_scatter() {
     out_buf.read_into(&mut got_out).expect("read out");
 
     // Verify packed segment isolation & exact bidirectional SDPA against CPU reference.
+    // Q/K/V are stored in head-contiguous BHSD `[H, N, HD]`; `out` is BSHD `[N, H, HD]`.
     let mut ref_out = vec![0.0_f32; n * heads * hd];
     for &(s0, s1) in &[(0_usize, 5_usize), (5_usize, 12_usize)] {
         for qi in s0..s1 {
             for h in 0..heads {
-                let q_off = (qi * heads + h) * hd;
+                let q_off = (h * n + qi) * hd;
+                let out_off = (qi * heads + h) * hd;
                 let mut scores = Vec::with_capacity(s1 - s0);
                 let mut max_s = f32::NEG_INFINITY;
                 for kj in s0..s1 {
-                    let k_off = (kj * heads + h) * hd;
+                    let k_off = (h * n + kj) * hd;
                     let dot: f32 = (0..hd)
                         .map(|dd| got_q[q_off + dd].to_f32() * got_k[k_off + dd].to_f32())
                         .sum();
@@ -325,10 +327,10 @@ fn test_should_match_cpu_for_vision_pos_rope2d_packed_bidir_attn_and_scatter() {
                 for dd in 0..hd {
                     let mut acc = 0.0_f32;
                     for (idx, kj) in (s0..s1).enumerate() {
-                        let v_off = (kj * heads + h) * hd;
+                        let v_off = (h * n + kj) * hd;
                         acc += (exps[idx] / sum_e) * got_v[v_off + dd].to_f32();
                     }
-                    ref_out[q_off + dd] = acc;
+                    ref_out[out_off + dd] = acc;
                 }
             }
         }

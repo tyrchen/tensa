@@ -16,7 +16,7 @@
 use std::{
     collections::VecDeque,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
     time::Instant,
 };
 
@@ -35,12 +35,18 @@ use crate::{
     model::{GenReport, Qwen4Model},
     mrope::{MropePositions, compute_mrope_positions, compute_vision_grid_metadata},
     mtp::SamplingConfig,
+    session::{StreamSession, StreamStepOutcome},
     vision_preprocess::PreparedQwen4Image,
 };
 
-/// Transient GPU activation scratch for one packed ViT forward pass (dropped immediately after
-/// encoding so it never stacks on top of LLM prefill peak memory, `clade:DES-508`).
+/// Upper bound of patch rows kept in the reusable per-tower [`VisionScratch`] (`4096` patches =
+/// `1024x1024` / `1024` merged visual tokens, ~120 MiB). Larger multi-image bursts use transient
+/// scratch and free immediately after encoding so idle VRAM never bloats.
+const MAX_CACHED_SCRATCH_PATCHES: usize = 4096;
+
+/// GPU activation scratch for one packed ViT forward pass (`clade:DES-508`).
 struct VisionScratch<B: Backend> {
+    capacity_patches: usize,
     hidden_a: B::Buffer,
     hidden_b: B::Buffer,
     norm: B::Buffer,
@@ -63,6 +69,7 @@ impl<B: Backend> VisionScratch<B> {
         let merged_n = total_patches.div_ceil(merge_sq).max(1);
 
         Ok(Self {
+            capacity_patches: total_patches,
             hidden_a: ctx.alloc_buffer(total_patches * d * 2, Placement::DeviceUntracked)?,
             hidden_b: ctx.alloc_buffer(total_patches * d * 2, Placement::DeviceUntracked)?,
             norm: ctx.alloc_buffer(total_patches * d * 2, Placement::DeviceUntracked)?,
@@ -115,6 +122,7 @@ pub struct Qwen4VisionTower<B: Backend> {
     blocks: Vec<VisionBlock<B>>,
     merger: VisionMerger<B>,
     memory_bytes: usize,
+    cached_scratch: Mutex<Option<VisionScratch<B>>>,
 }
 
 impl<B: Backend> std::fmt::Debug for Qwen4VisionTower<B> {
@@ -394,6 +402,7 @@ impl<B: Backend> Qwen4VisionTower<B> {
             blocks,
             merger,
             memory_bytes,
+            cached_scratch: Mutex::new(None),
         })
     }
 
@@ -463,18 +472,37 @@ impl<B: Backend> Qwen4VisionTower<B> {
             * self.config.temporal_patch_size
             * self.config.patch_size
             * self.config.patch_size) as usize;
-        let mut packed_patches = Vec::with_capacity(total_patches * patch_dim);
-        for im in images {
-            packed_patches.extend_from_slice(&im.patches_bf16);
-        }
-
-        let patches_buf = ctx.buffer_from_slice(&packed_patches)?;
+        let patches_buf = if images.len() == 1 {
+            // Single-image fast path: zero-copy upload straight from `PreparedQwen4Image`.
+            ctx.buffer_from_slice(&images[0].patches_bf16)?
+        } else {
+            let mut packed_patches = Vec::with_capacity(total_patches * patch_dim);
+            for im in images {
+                packed_patches.extend_from_slice(&im.patches_bf16);
+            }
+            ctx.buffer_from_slice(&packed_patches)?
+        };
         let idx_buf = ctx.buffer_from_slice(&meta.interp_indices)?;
         let w_buf = ctx.buffer_from_slice(&meta.interp_weights)?;
         let pos_hw_buf = ctx.buffer_from_slice(&meta.pos_hw)?;
         let cu_buf = ctx.buffer_from_slice(&meta.cu_seqlens)?;
 
-        let scratch = VisionScratch::allocate(ctx, &self.config, total_patches)?;
+        // Reuse cached GPU scratch up to `MAX_CACHED_SCRATCH_PATCHES` to eliminate per-request
+        // Metal buffer allocation/deallocation churn; fall back to transient scratch on huge
+        // multi-image bursts.
+        let mut pooled_scratch = if total_patches <= MAX_CACHED_SCRATCH_PATCHES {
+            self.cached_scratch
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .filter(|s| s.capacity_patches >= total_patches)
+        } else {
+            None
+        };
+        let scratch = match pooled_scratch.take() {
+            Some(s) => s,
+            None => VisionScratch::allocate(ctx, &self.config, total_patches)?,
+        };
         let out_dim = self.config.out_hidden_size as usize;
         let out_buf = ctx.alloc_buffer(total_merged * out_dim * 2, Placement::Host)?;
 
@@ -712,6 +740,11 @@ impl<B: Backend> Qwen4VisionTower<B> {
             },
         )?;
         batch.commit_and_wait()?;
+        if scratch.capacity_patches <= MAX_CACHED_SCRATCH_PATCHES
+            && let Ok(mut guard) = self.cached_scratch.lock()
+        {
+            *guard = Some(scratch);
+        }
         Ok(out_buf)
     }
 }
@@ -1078,6 +1111,56 @@ impl<B: Backend> Qwen4Model<B> {
         let samp_cfg = SamplingConfig::from_sampling_params(sampling);
         let step_seed = (samp_cfg.seed as u32) ^ 0xA5A5_1357;
         let r = tc.indexer_compress_ratio.max(1);
+        let hc_d = tc.hc_count * tc.hidden_size;
+
+        // Prime `cache.mtp_layer` & `cache.last_h` with exact shifted 3D Interleaved MRoPE when
+        // MTP is loaded so multimodal decode immediately unlocks K=2/3 speculative decoding
+        // (`clade:DES-508`).
+        let mut use_mtp = self.mtp.is_some();
+        let mut had_prev = false;
+        let mut mtp_pending_pos_0 = [0_i32; 3];
+        let mut prev_h: Option<B::Buffer> = None;
+        if use_mtp {
+            if cached_prefix == 0 {
+                if cache.mtp_layer.is_none() {
+                    cache.mtp_layer = Some(cache.new_mtp_layer(&*self.ctx, tc)?);
+                }
+                prev_h = Some(
+                    self.ctx
+                        .alloc_buffer((hc_d as usize) * 2, Placement::DeviceUntracked)?,
+                );
+            } else {
+                let mtp_aligned = cache
+                    .mtp_layer
+                    .as_ref()
+                    .and_then(crate::cache::LayerCache::qsa_offset)
+                    == Some(u32::try_from(cached_prefix - 1).unwrap_or(0));
+                if mtp_aligned && cache.last_h.is_some() {
+                    prev_h = cache.last_h.take();
+                    had_prev = true;
+                    let mtp_off = u32::try_from(cached_prefix - 1).unwrap_or(0);
+                    let group_start = ((mtp_off / r) * r) as usize;
+                    let sl = mrope.seq_len;
+                    mtp_pending_pos_0 = [
+                        mrope.positions_3d[group_start],
+                        mrope.positions_3d[sl + group_start],
+                        mrope.positions_3d[2 * sl + group_start],
+                    ];
+                } else {
+                    cache.mtp_layer = None;
+                    cache.last_h = None;
+                    use_mtp = false;
+                }
+            }
+        }
+        let prefill_h = if use_mtp {
+            Some(
+                self.ctx
+                    .alloc_buffer(chunk_cap * (hc_d as usize) * 2, Placement::DeviceUntracked)?,
+            )
+        } else {
+            None
+        };
 
         let mut offset_in_full = cached_prefix;
         while offset_in_full < full_token_ids.len() {
@@ -1133,6 +1216,51 @@ impl<B: Backend> Qwen4Model<B> {
                 ))
             };
 
+            // Pre-allocate MTP chunk MRoPE buffers before `batch` so they live past
+            // `commit_and_wait`.
+            let mtp_prev_bufs = if use_mtp && had_prev {
+                let prev_idx = offset_in_full - 1;
+                let mtp_off = cache
+                    .mtp_layer
+                    .as_ref()
+                    .and_then(crate::cache::LayerCache::qsa_offset)
+                    .unwrap_or(0);
+                let p3 = mrope.slice_chunk(prev_idx, prev_idx + 1)?;
+                let (bp0, next_p0) =
+                    compute_chunk_block_pos0(&mrope, prev_idx, 1, mtp_off, r, mtp_pending_pos_0);
+                mtp_pending_pos_0 = next_p0;
+                Some((
+                    self.ctx.buffer_from_slice(&p3)?,
+                    self.ctx.buffer_from_slice(&bp0)?,
+                ))
+            } else {
+                None
+            };
+            let mtp_shift_bufs = if use_mtp && s > 1 {
+                let mtp_off = cache
+                    .mtp_layer
+                    .as_ref()
+                    .and_then(crate::cache::LayerCache::qsa_offset)
+                    .unwrap_or(0)
+                    + u32::from(had_prev);
+                let p3 = mrope.slice_chunk(offset_in_full, end - 1)?;
+                let (bp0, next_p0) = compute_chunk_block_pos0(
+                    &mrope,
+                    offset_in_full,
+                    s - 1,
+                    mtp_off,
+                    r,
+                    mtp_pending_pos_0,
+                );
+                mtp_pending_pos_0 = next_p0;
+                Some((
+                    self.ctx.buffer_from_slice(&p3)?,
+                    self.ctx.buffer_from_slice(&bp0)?,
+                ))
+            } else {
+                None
+            };
+
             let mut batch = self.ctx.begin_batch()?;
             let mm = MultimodalChunkInput {
                 vis_scatter: vis_buf_opt
@@ -1149,7 +1277,7 @@ impl<B: Backend> Qwen4Model<B> {
                 s as u32,
                 cache,
                 &prefill_scratch,
-                None,
+                prefill_h.as_ref().map(B::Buffer::view),
                 out_tok_buf.view(),
                 None,
                 samp_cfg,
@@ -1161,11 +1289,80 @@ impl<B: Backend> Qwen4Model<B> {
                 None,
                 mm,
             )?;
+            if let (Some(mtp), Some(mtp_c), Some(ph), Some(ph_prev)) = (
+                self.mtp.as_ref(),
+                cache.mtp_layer.as_mut(),
+                prefill_h.as_ref(),
+                prev_h.as_ref(),
+            ) {
+                if let Some((ref p3b, ref bp0b)) = mtp_prev_bufs {
+                    let first_id_v = ids_buf.slice(0, 4)?;
+                    mtp.encode_step_nvme_with_mrope(
+                        &*self.ctx,
+                        &mut batch,
+                        &self.pipes,
+                        tc,
+                        &self.embed,
+                        ph_prev.view(),
+                        first_id_v,
+                        1,
+                        mtp_c,
+                        &prefill_scratch,
+                        &mut cache.host_tok_idx_buf,
+                        &mut cache.q4_accum_buf,
+                        None,
+                        None,
+                        None,
+                        0,
+                        Some(MultimodalQsaView {
+                            pos_ids_3d: p3b.view(),
+                            block_pos0: bp0b.view(),
+                        }),
+                    )?;
+                }
+                if let Some((ref p3b, ref bp0b)) = mtp_shift_bufs {
+                    let cs_m1 = (s - 1) as u32;
+                    let h_prefix = ph.slice(0, (s - 1) * (hc_d as usize) * 2)?;
+                    let ids_shift = ids_buf.slice(4, (s - 1) * 4)?;
+                    mtp.encode_step_nvme_with_mrope(
+                        &*self.ctx,
+                        &mut batch,
+                        &self.pipes,
+                        tc,
+                        &self.embed,
+                        h_prefix,
+                        ids_shift,
+                        cs_m1,
+                        mtp_c,
+                        &prefill_scratch,
+                        &mut cache.host_tok_idx_buf,
+                        &mut cache.q4_accum_buf,
+                        None,
+                        None,
+                        None,
+                        0,
+                        Some(MultimodalQsaView {
+                            pos_ids_3d: p3b.view(),
+                            block_pos0: bp0b.view(),
+                        }),
+                    )?;
+                }
+                self.pipes.copy_bf16_slice(
+                    &mut batch,
+                    ph.view(),
+                    ph_prev.view(),
+                    ((s - 1) as u32) * hc_d,
+                    0,
+                    hc_d,
+                )?;
+                had_prev = true;
+            }
             batch.commit_and_wait()?;
             cache.pending_pos_0 = next_pending_pos_0;
             offset_in_full = end;
         }
 
+        cache.last_h = prev_h.take();
         cache.rope_delta = mrope.rope_delta;
         let mut first_tok = [0_u32; 1];
         out_tok_buf.read_into(&mut first_tok)?;
@@ -1208,6 +1405,62 @@ impl<B: Backend> Qwen4Model<B> {
             256,
         )?;
         let ttft_secs = t_start.elapsed().as_secs_f64();
+
+        // When MTP is loaded and primed, drive `StreamSession` so multimodal decode runs at full
+        // K=3 speculative MTP speed with `cache.rope_delta` applied across all QSA + MTP layers!
+        if self.mtp.is_some() && cache.mtp_layer.is_some() && cache.last_h.is_some() {
+            let cancel = AtomicBool::new(false);
+            let mut emitted = Vec::with_capacity(max_new_tokens);
+            let (mut session, outcome) = StreamSession::from_batched_prefill(
+                self,
+                token_ids,
+                first_tok,
+                ttft_secs,
+                &sampling,
+                &eos_ids,
+                true,
+                3,
+                &cancel,
+                |tok| {
+                    emitted.push(tok);
+                    true
+                },
+            )?;
+            if let StreamStepOutcome::Finished(stats) = outcome {
+                return Ok(GenReport {
+                    token_ids: stats.generated_ids,
+                    prompt_tokens: token_ids.len(),
+                    ttft_secs,
+                    decode_secs: stats.decode_secs,
+                    mean_encode_us: 0.0,
+                });
+            }
+            loop {
+                match session.step(
+                    self,
+                    &mut cache,
+                    &cancel,
+                    max_new_tokens.max(1),
+                    Option::<&mut ()>::None,
+                    |_, _| {},
+                    |tok| {
+                        emitted.push(tok);
+                        true
+                    },
+                )? {
+                    StreamStepOutcome::Continue => {}
+                    StreamStepOutcome::Finished(stats) => {
+                        return Ok(GenReport {
+                            token_ids: stats.generated_ids,
+                            prompt_tokens: token_ids.len(),
+                            ttft_secs,
+                            decode_secs: stats.decode_secs,
+                            mean_encode_us: 0.0,
+                        });
+                    }
+                }
+            }
+        }
 
         let mut generated = Vec::with_capacity(max_new_tokens);
         if max_new_tokens == 0 {

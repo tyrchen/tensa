@@ -4127,6 +4127,10 @@ fn start_active_session(
         };
         let tx_clone = req.tx.clone();
         let cancel = Arc::clone(&req.cancel);
+        let use_mtp = cfg.mtp_draft_depth > 0
+            && model.has_mtp()
+            && cache.mtp_layer.is_some()
+            && cache.last_h.is_some();
         let (session, outcome) = match StreamSession::from_batched_prefill(
             model,
             &req.prompt_ids,
@@ -4134,8 +4138,8 @@ fn start_active_session(
             ttft_secs,
             &req.params,
             eos_ids,
-            false,
-            0,
+            use_mtp,
+            if use_mtp { cfg.mtp_draft_depth } else { 0 },
             &cancel,
             move |tok| tx_clone.send(TokenEvent::Token(tok)).is_ok(),
         ) {

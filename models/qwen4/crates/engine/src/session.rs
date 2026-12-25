@@ -1341,7 +1341,7 @@ impl<B: Backend> StreamSession<B> {
                             let h_slice = st
                                 .saved_verify_h
                                 .slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                            mtp.encode_step_nvme(
+                            mtp.encode_step_nvme_with_mrope(
                                 model.ctx(),
                                 &mut b,
                                 &model.pipes,
@@ -1355,6 +1355,9 @@ impl<B: Backend> StreamSession<B> {
                                 &mut cache.host_tok_idx_buf,
                                 &mut cache.q4_accum_buf,
                                 None,
+                                None,
+                                None,
+                                cache.rope_delta,
                                 None,
                             )?;
                             st.mtp_synced_offset += sync_len;
@@ -1479,7 +1482,7 @@ impl<B: Backend> StreamSession<B> {
                             let h_slice = st
                                 .saved_verify_h
                                 .slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                            mtp.encode_step_nvme(
+                            mtp.encode_step_nvme_with_mrope(
                                 model.ctx(),
                                 &mut batch,
                                 &model.pipes,
@@ -1494,6 +1497,9 @@ impl<B: Backend> StreamSession<B> {
                                 &mut cache.q4_accum_buf,
                                 None,
                                 None,
+                                None,
+                                cache.rope_delta,
+                                None,
                             )?;
                             st.mtp_synced_offset += sync_len;
                         }
@@ -1504,7 +1510,7 @@ impl<B: Backend> StreamSession<B> {
                         let h_slice = st
                             .saved_verify_h
                             .slice(0, (sync_len as usize) * (hc_d as usize) * 2)?;
-                        mtp.encode_step_nvme_with_vocab(
+                        mtp.encode_step_nvme_with_mrope(
                             model.ctx(),
                             &mut batch,
                             &model.pipes,
@@ -1520,6 +1526,8 @@ impl<B: Backend> StreamSession<B> {
                             Some(st.mtp_chain_h[0].view()),
                             Some(st.draft_tok_bufs[0].view()),
                             Some(active_draft_vocab),
+                            cache.rope_delta,
+                            None,
                         )?;
                         st.mtp_synced_offset += sync_len;
                         model.pipes.mtp_pack_token(
@@ -1532,7 +1540,7 @@ impl<B: Backend> StreamSession<B> {
                         for j in 1..cur_k {
                             let prev_h_slot = (j - 1) & 1;
                             let next_h_slot = j & 1;
-                            mtp.encode_step_nvme_with_vocab(
+                            mtp.encode_step_nvme_with_mrope(
                                 model.ctx(),
                                 &mut batch,
                                 &model.pipes,
@@ -1548,6 +1556,8 @@ impl<B: Backend> StreamSession<B> {
                                 Some(st.mtp_chain_h[next_h_slot].view()),
                                 Some(st.draft_tok_bufs[j].view()),
                                 Some(active_draft_vocab),
+                                cache.rope_delta,
+                                None,
                             )?;
                             model.pipes.mtp_pack_token(
                                 &mut batch,
@@ -2332,7 +2342,7 @@ impl<B: Backend> StreamSession<B> {
                 .saved_verify_h
                 .slice(0, (unsynced as usize) * (hc_d as usize) * 2)?;
             let ids_slice = st.verify_ids_buf.slice(4, (unsynced as usize) * 4)?;
-            mtp.encode_step_nvme(
+            mtp.encode_step_nvme_with_mrope(
                 model.ctx(),
                 &mut b_end,
                 &model.pipes,
@@ -2346,6 +2356,9 @@ impl<B: Backend> StreamSession<B> {
                 &mut cache.host_tok_idx_buf,
                 &mut cache.q4_accum_buf,
                 None,
+                None,
+                None,
+                cache.rope_delta,
                 None,
             )?;
             st.mtp_synced_offset += unsynced;

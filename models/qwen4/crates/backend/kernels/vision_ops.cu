@@ -305,7 +305,7 @@ extern "C" __global__ void vision_qkv_rope2d_split_bf16_native(
     const usize q_base = usize(n) * 3u * h_stride + usize(h) * usize(p.head_dim);
     const usize k_base = q_base + h_stride;
     const usize v_base = k_base + h_stride;
-    const usize dst_base = (usize(n) * usize(p.num_heads) + usize(h)) * usize(p.head_dim);
+    const usize dst_base = (usize(h) * usize(p.N) + usize(n)) * usize(p.head_dim);
 
     const float q0 = float(qkv[q_base + j]);
     const float q1 = float(qkv[q_base + j + half_d]);
@@ -321,7 +321,8 @@ extern "C" __global__ void vision_qkv_rope2d_split_bf16_native(
     v_out[dst_base + j + half_d] = qkv[v_base + j + half_d];
 }
 
-// 5. Packed `cu_seqlens` Bidirectional FlashAttention-2 (Grid: (1, num_heads, N), Block: (256,1,1))
+// 5. Packed `cu_seqlens` Q-Tiled Bidirectional FlashAttention-2
+//    Grid: (1, num_heads, ceil(N / 32)), Block: (32, 4, 1) -> 32x less K/V DRAM traffic.
 extern "C" __global__ void vision_bidir_flash_attn_bf16_native(
     const bfloat* __restrict__ q_in,
     const bfloat* __restrict__ k_in,
@@ -329,96 +330,138 @@ extern "C" __global__ void vision_bidir_flash_attn_bf16_native(
     const uint* __restrict__ cu_seqlens,
     bfloat* __restrict__ out,
     VisionAttnParams p) {
-    constexpr uint NSG = 8u;
+    constexpr uint BQ = 32u;
+    constexpr uint BK = 32u;
+    constexpr float NEG_INF = -1e30f;
+
     const uint h = blockIdx.y;
-    const uint qi = blockIdx.z;
-    if (h >= p.num_heads || qi >= p.N) return;
+    const uint q0 = blockIdx.z * BQ;
+    if (h >= p.num_heads || q0 >= p.N) return;
 
-    const uint lane = threadIdx.x & 31u;
-    const uint sg_id = threadIdx.x >> 5;
+    const uint lane = threadIdx.x;
+    const uint sg_id = threadIdx.y;
+    const uint q_cnt = min(BQ, p.N - q0);
+    const uint q_last = q0 + q_cnt - 1u;
 
-    uint seg_start = 0u;
-    uint seg_end = p.N;
+    uint tile_k_start = 0u;
+    uint tile_k_end = p.N;
     for (uint img = 0u; img < p.num_imgs; ++img) {
         const uint s0 = cu_seqlens[img];
         const uint s1 = cu_seqlens[img + 1u];
-        if (qi >= s0 && qi < s1) {
-            seg_start = s0;
-            seg_end = s1;
+        if (q0 >= s0 && q0 < s1) tile_k_start = s0;
+        if (q_last >= s0 && q_last < s1) {
+            tile_k_end = s1;
             break;
         }
     }
 
-    const usize tok_stride = usize(p.num_heads) * usize(p.head_dim);
-    const bfloat* q_ptr = q_in + usize(qi) * tok_stride + usize(h) * usize(p.head_dim);
-    float qv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    float o_acc[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    uint row_s0[8];
+    uint row_s1[8];
 #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        const uint d = lane + i * 32u;
-        if (d < p.head_dim) qv[i] = float(q_ptr[d]) * p.scale;
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint gq = q0 + sg_id * 8u + r;
+        uint rs0 = tile_k_start;
+        uint rs1 = tile_k_end;
+        if (gq < p.N && p.num_imgs > 1u) {
+            for (uint img = 0u; img < p.num_imgs; ++img) {
+                const uint s0 = cu_seqlens[img];
+                const uint s1 = cu_seqlens[img + 1u];
+                if (gq >= s0 && gq < s1) {
+                    rs0 = s0;
+                    rs1 = s1;
+                    break;
+                }
+            }
+        }
+        row_s0[r] = rs0;
+        row_s1[r] = rs1;
     }
 
-    float m_max = __uint_as_float(0xff800000u);
-    float l_sum = 0.0f;
+    const uint hd = p.head_dim;
+    const usize tok_stride = usize(p.num_heads) * usize(hd);
+    const usize h_off = usize(h) * usize(hd);
+    const usize qkv_head_off = usize(h) * usize(p.N) * usize(hd);
 
-    for (uint kj = seg_start + sg_id; kj < seg_end; kj += NSG) {
-        const usize kv_off = usize(kj) * tok_stride + usize(h) * usize(p.head_dim);
-        const bfloat* kp = k_in + kv_off;
-        const bfloat* vp = v_in + kv_off;
-        float dot = 0.0f;
+    __shared__ bfloat Ks[BK * 128u];
+    __shared__ bfloat Vs[BK * 128u];
+
+    float qv[8][4];
+    float o_acc[8][4];
+    float m_row[8];
+    float l_row[8];
+
+#pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint gq = q0 + sg_id * 8u + r;
+        m_row[r] = NEG_INF;
+        l_row[r] = 0.0f;
+        const bfloat* q_ptr = (gq < p.N) ? (q_in + qkv_head_off + usize(gq) * usize(hd)) : nullptr;
 #pragma unroll
         for (uint i = 0u; i < 4u; ++i) {
             const uint d = lane + i * 32u;
-            if (d < p.head_dim) dot = fmaf(qv[i], float(kp[d]), dot);
-        }
-        const float score = simd_sum(dot);
-        const float new_m = fmaxf(m_max, score);
-        const float alpha = (l_sum > 0.0f) ? expf(m_max - new_m) : 0.0f;
-        const float w = expf(score - new_m);
-        l_sum = fmaf(l_sum, alpha, w);
-        m_max = new_m;
-#pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            const uint d = lane + i * 32u;
-            if (d < p.head_dim) o_acc[i] = fmaf(o_acc[i], alpha, w * float(vp[d]));
+            qv[r][i] = (q_ptr != nullptr && d < hd) ? (float(q_ptr[d]) * p.scale) : 0.0f;
+            o_acc[r][i] = 0.0f;
         }
     }
 
-    __shared__ float tg_m[NSG];
-    __shared__ float tg_l[NSG];
-    __shared__ float tg_o[NSG][128];
-
-    if (lane == 0u) {
-        tg_m[sg_id] = m_max;
-        tg_l[sg_id] = l_sum;
-    }
+    for (uint k0 = tile_k_start; k0 < tile_k_end; k0 += BK) {
+        const uint k_rem = min(BK, tile_k_end - k0);
+        for (uint bk = sg_id; bk < k_rem; bk += 4u) {
+            const usize kv_off = qkv_head_off + usize(k0 + bk) * usize(hd);
+            const bfloat* kp = k_in + kv_off;
+            const bfloat* vp = v_in + kv_off;
 #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-        const uint d = lane + i * 32u;
-        if (d < p.head_dim) tg_o[sg_id][d] = o_acc[i];
-    }
-    __syncthreads();
-
-    if (sg_id == 0u) {
-        float g_max = __uint_as_float(0xff800000u);
-        for (uint s = 0u; s < NSG; ++s) g_max = fmaxf(g_max, tg_m[s]);
-        float g_l = 0.0f;
-        float scale_s[NSG];
-        for (uint s = 0u; s < NSG; ++s) {
-            const float sc = (tg_l[s] > 0.0f) ? expf(tg_m[s] - g_max) : 0.0f;
-            scale_s[s] = sc;
-            g_l = fmaf(tg_l[s], sc, g_l);
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint d = lane + i * 32u;
+                if (d < hd) {
+                    Ks[bk * 128u + d] = kp[d];
+                    Vs[bk * 128u + d] = vp[d];
+                }
+            }
         }
-        const float inv_l = (g_l > 0.0f) ? (1.0f / g_l) : 0.0f;
-        bfloat* out_ptr = out + usize(qi) * tok_stride + usize(h) * usize(p.head_dim);
+        __syncthreads();
+
+        for (uint bk = 0u; bk < k_rem; ++bk) {
+            const uint gk = k0 + bk;
+            float kv[4];
+            float vv[4];
 #pragma unroll
-        for (uint i = 0u; i < 4u; ++i) {
-            const uint d = lane + i * 32u;
-            if (d < p.head_dim) {
-                float acc = 0.0f;
-                for (uint s = 0u; s < NSG; ++s) acc = fmaf(tg_o[s][d], scale_s[s], acc);
-                out_ptr[d] = bfloat(acc * inv_l);
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint d = lane + i * 32u;
+                kv[i] = (d < hd) ? float(Ks[bk * 128u + d]) : 0.0f;
+                vv[i] = (d < hd) ? float(Vs[bk * 128u + d]) : 0.0f;
+            }
+#pragma unroll
+            for (uint r = 0u; r < 8u; ++r) {
+                const uint gq = q0 + sg_id * 8u + r;
+                if (gq < p.N && gk >= row_s0[r] && gk < row_s1[r]) {
+                    float dot = 0.0f;
+#pragma unroll
+                    for (uint i = 0u; i < 4u; ++i) dot = fmaf(qv[r][i], kv[i], dot);
+                    const float score = simd_sum(dot);
+                    const float new_m = fmaxf(m_row[r], score);
+                    const float alpha = (l_row[r] > 0.0f) ? expf(m_row[r] - new_m) : 0.0f;
+                    const float w = expf(score - new_m);
+                    l_row[r] = fmaf(l_row[r], alpha, w);
+                    m_row[r] = new_m;
+#pragma unroll
+                    for (uint i = 0u; i < 4u; ++i) o_acc[r][i] = fmaf(o_acc[r][i], alpha, w * vv[i]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (uint r = 0u; r < 8u; ++r) {
+        const uint gq = q0 + sg_id * 8u + r;
+        if (gq < p.N) {
+            const float inv_l = (l_row[r] > 0.0f) ? (1.0f / l_row[r]) : 0.0f;
+            bfloat* out_ptr = out + usize(gq) * tok_stride + h_off;
+#pragma unroll
+            for (uint i = 0u; i < 4u; ++i) {
+                const uint d = lane + i * 32u;
+                if (d < hd) out_ptr[d] = bfloat(o_acc[r][i] * inv_l);
             }
         }
     }
