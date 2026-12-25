@@ -124,6 +124,7 @@ tensa-nn = { version = "0.8.0", path = "crates/nn" }
 tensa-optim = { version = "0.8.0", path = "crates/optim" }
 tensa-server = { version = "0.8.0", path = "crates/server" }
 tensa-tensor = { version = "0.8.0", path = "crates/tensor" }
+tensa-vision-train = { version = "0.8.0", path = "crates/vision-train" }
 
 # qwen4 model crates (preserve crates.io package names & independent versions)
 qwen4-rs-backend = { version = "0.5.5", path = "models/qwen4/crates/backend" }

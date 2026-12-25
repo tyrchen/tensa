@@ -1098,6 +1098,16 @@ impl<B: PrimBackend> Variable<B> {
         Ok(Self::from_op(out, gnode))
     }
 
+    /// Differentiable `leaky_relu(x, negative_slope)` (`max(x, 0) + negative_slope * min(x, 0)`).
+    ///
+    /// # Errors
+    /// Propagates execution errors.
+    pub fn leaky_relu(&self, negative_slope: f32) -> Result<Self> {
+        let pos = self.relu()?;
+        let neg = self.neg()?.relu()?.mul_scalar(negative_slope)?;
+        pos.sub(&neg)
+    }
+
     /// Differentiable `softplus(x)` (arbitrary-order differentiable).
     ///
     /// # Errors

@@ -1,4 +1,5 @@
 #include <metal_stdlib>
+#include <metal_simdgroup_matrix>
 using namespace metal;
 
 typedef ushort bf16_t;
@@ -507,61 +508,97 @@ kernel void prim_gather_f32(
     }
 }
 
-/// Shared-memory 16x16 tiled Batched FP32 GEMM: `C[b, m, n] = beta*C + alpha*op(A[b]) @ op(B[b])`.
-/// Grid (threadgroups): (ceil(n/16), ceil(m/16), batch), TG: (16, 16, 1).
+/// Apple Silicon hardware `simdgroup_float8x8` 32x32x16 Batched FP32 GEMM:
+/// `C[b, m, n] = beta * C + alpha * op(A[b]) @ op(B[b])`.
+/// Grid (threadgroups): (ceil(n/32), ceil(m/32), batch), TG: (128, 1, 1) (4 simdgroups).
 kernel void prim_bmm_f32(
     device const float* a [[buffer(0)]],
     device const float* b [[buffer(1)]],
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]],
-    uint3 tid [[thread_position_in_threadgroup]]
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgid [[simdgroup_index_in_threadgroup]]
 ) {
     uint batch = tgid.z;
     if (batch >= p.batch) return;
-    uint row = tgid.y * 16u + tid.y;
-    uint col = tgid.x * 16u + tid.x;
+
+    uint bm = tgid.y * 32u;
+    uint bn = tgid.x * 32u;
+    uint sg_row = (sgid >> 1) * 16u;
+    uint sg_col = (sgid & 1u) * 16u;
 
     ulong a_batch = ulong(batch) * ulong(p.m) * ulong(p.k);
     ulong b_batch = ulong(batch) * ulong(p.k) * ulong(p.n);
     ulong c_batch = ulong(batch) * ulong(p.m) * ulong(p.n);
 
-    threadgroup float sA[16][17];
-    threadgroup float sB[16][17];
-    float acc = 0.0f;
+    threadgroup float sA[32][20];
+    threadgroup float sB[16][36];
+    threadgroup float sC[32][36];
+
+    simdgroup_float8x8 c00(0.0f), c01(0.0f), c10(0.0f), c11(0.0f);
 
     for (uint k0 = 0u; k0 < p.k; k0 += 16u) {
-        uint ka = k0 + tid.x;
-        if (row < p.m && ka < p.k) {
-            ulong a_idx = (p.trans_a != 0u)
-                ? (a_batch + ulong(ka) * ulong(p.m) + ulong(row))
-                : (a_batch + ulong(row) * ulong(p.k) + ulong(ka));
-            sA[tid.y][tid.x] = a[a_idx];
-        } else {
-            sA[tid.y][tid.x] = 0.0f;
+        for (uint e = tid; e < 32u * 16u; e += 128u) {
+            uint r = e >> 4;
+            uint ck = e & 15u;
+            uint gr = bm + r;
+            uint gk = k0 + ck;
+            float v = 0.0f;
+            if (gr < p.m && gk < p.k) {
+                ulong a_idx = (p.trans_a != 0u)
+                    ? (a_batch + ulong(gk) * ulong(p.m) + ulong(gr))
+                    : (a_batch + ulong(gr) * ulong(p.k) + ulong(gk));
+                v = a[a_idx];
+            }
+            sA[r][ck] = v;
         }
-
-        uint kb = k0 + tid.y;
-        if (kb < p.k && col < p.n) {
-            ulong b_idx = (p.trans_b != 0u)
-                ? (b_batch + ulong(col) * ulong(p.k) + ulong(kb))
-                : (b_batch + ulong(kb) * ulong(p.n) + ulong(col));
-            sB[tid.y][tid.x] = b[b_idx];
-        } else {
-            sB[tid.y][tid.x] = 0.0f;
+        for (uint e = tid; e < 16u * 32u; e += 128u) {
+            uint rk = e >> 5;
+            uint cl = e & 31u;
+            uint gk = k0 + rk;
+            uint gc = bn + cl;
+            float v = 0.0f;
+            if (gk < p.k && gc < p.n) {
+                ulong b_idx = (p.trans_b != 0u)
+                    ? (b_batch + ulong(gc) * ulong(p.k) + ulong(gk))
+                    : (b_batch + ulong(gk) * ulong(p.n) + ulong(gc));
+                v = b[b_idx];
+            }
+            sB[rk][cl] = v;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        for (uint t = 0u; t < 16u; ++t) {
-            acc = fma(sA[tid.y][t], sB[t][tid.x], acc);
+        for (uint kk = 0u; kk < 16u; kk += 8u) {
+            simdgroup_float8x8 a0, a1, b0, b1;
+            simdgroup_load(a0, &sA[sg_row][kk], 20);
+            simdgroup_load(a1, &sA[sg_row + 8u][kk], 20);
+            simdgroup_load(b0, &sB[kk][sg_col], 36);
+            simdgroup_load(b1, &sB[kk][sg_col + 8u], 36);
+            simdgroup_multiply_accumulate(c00, a0, b0, c00);
+            simdgroup_multiply_accumulate(c01, a0, b1, c01);
+            simdgroup_multiply_accumulate(c10, a1, b0, c10);
+            simdgroup_multiply_accumulate(c11, a1, b1, c11);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
-    if (row < p.m && col < p.n) {
-        ulong c_idx = c_batch + ulong(row) * ulong(p.n) + ulong(col);
-        float val = p.alpha * acc;
-        if (p.beta != 0.0f) val = fma(p.beta, c[c_idx], val);
-        c[c_idx] = val;
+    simdgroup_store(c00, &sC[sg_row][sg_col], 36);
+    simdgroup_store(c01, &sC[sg_row][sg_col + 8u], 36);
+    simdgroup_store(c10, &sC[sg_row + 8u][sg_col], 36);
+    simdgroup_store(c11, &sC[sg_row + 8u][sg_col + 8u], 36);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint e = tid; e < 32u * 32u; e += 128u) {
+        uint r = e >> 5;
+        uint cl = e & 31u;
+        uint gr = bm + r;
+        uint gc = bn + cl;
+        if (gr < p.m && gc < p.n) {
+            ulong c_idx = c_batch + ulong(gr) * ulong(p.n) + ulong(gc);
+            float val = p.alpha * sC[r][cl];
+            if (p.beta != 0.0f) val = fma(p.beta, c[c_idx], val);
+            c[c_idx] = val;
+        }
     }
 }

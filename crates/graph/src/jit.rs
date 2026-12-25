@@ -455,6 +455,7 @@ impl<B: JitBackend> CompiledGraph<B> {
             return Ok(out_tensor);
         }
 
+        self.device.flush()?;
         let mut batch = self.device.backend().begin_batch()?;
         batch.set_kernel(kernel)?;
         for (slot, t) in aligned.iter().enumerate() {

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use half::{bf16, f16};
 use rayon::prelude::*;
 use tensa_core::{
-    Backend, CommandList, DType, GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary,
-    PodElement,
+    Backend, CommandList, DType, DeviceKind, GemmDescriptor, GemmLayout, KernelEncoder,
+    KernelLibrary, PodElement,
 };
 use tensa_cpu::{
     CpuContext, CpuDispatchArgs, CpuLibrary, sgemm_f32,
@@ -16,6 +16,7 @@ use tensa_cpu::{
 };
 
 use crate::{
+    allocator::PooledBuffer,
     error::{Result, TensorError},
     layout::{Layout, MAX_RANK},
     rng::{
@@ -305,6 +306,111 @@ pub struct PrimOps<B: Backend> {
     bmm_f32: B::Kernel,
 }
 
+/// Owned queued GPU primitive command retaining `Arc<PooledBuffer<B>>` references until the
+/// enclosing [`CommandList`] is committed and completed (guaranteeing zero UAF / pool aliasing).
+pub(crate) enum QueuedPrim<B: Backend> {
+    StridedCopy {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        layout: Layout,
+    },
+    Unary {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        count: usize,
+        op: UnaryOp,
+        alpha: f32,
+        beta: f32,
+    },
+    Binary {
+        a: Arc<PooledBuffer<B>>,
+        a_layout: Layout,
+        b: Arc<PooledBuffer<B>>,
+        b_layout: Layout,
+        dst: Arc<PooledBuffer<B>>,
+        op: BinaryOp,
+    },
+    Reduce {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        outer: usize,
+        reduce_len: usize,
+        inner: usize,
+        op: ReduceOp,
+    },
+    Softmax {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        rows: usize,
+        cols: usize,
+        log_mode: bool,
+    },
+    Where {
+        cond: Arc<PooledBuffer<B>>,
+        c_layout: Layout,
+        a: Arc<PooledBuffer<B>>,
+        a_layout: Layout,
+        b: Arc<PooledBuffer<B>>,
+        b_layout: Layout,
+        dst: Arc<PooledBuffer<B>>,
+    },
+    Cast {
+        src: Arc<PooledBuffer<B>>,
+        src_dtype: DType,
+        dst: Arc<PooledBuffer<B>>,
+        dst_dtype: DType,
+        count: usize,
+    },
+    Philox {
+        dst: Arc<PooledBuffer<B>>,
+        count: usize,
+        mode: PhiloxMode,
+        state: PhiloxState,
+        p0: f32,
+        p1: f32,
+    },
+    IndexSelect {
+        src: Arc<PooledBuffer<B>>,
+        indices: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        outer: usize,
+        src_dim: usize,
+        idx_len: usize,
+        inner: usize,
+    },
+    ScatterAdd {
+        src: Arc<PooledBuffer<B>>,
+        indices: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        outer: usize,
+        dst_dim: usize,
+        idx_len: usize,
+        inner: usize,
+    },
+    Gather {
+        src: Arc<PooledBuffer<B>>,
+        indices: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        outer: usize,
+        src_dim: usize,
+        idx_dim: usize,
+        inner: usize,
+    },
+    Bmm {
+        a: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        c: Arc<PooledBuffer<B>>,
+        batch_size: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+        alpha: f32,
+        beta: f32,
+    },
+}
+
 impl<B: Backend> PrimOps<B> {
     /// Resolves all primitive tensor kernels from a loaded backend [`KernelLibrary`].
     ///
@@ -331,14 +437,192 @@ impl<B: Backend> PrimOps<B> {
         })
     }
 
-    /// Materializes a strided `f32` view into a dense contiguous destination buffer.
-    ///
-    /// # Errors
-    ///
-    /// Propagates rank/shape validation or command execution errors.
-    pub fn strided_copy_f32(
+    /// Encodes a [`QueuedPrim`] into an already-open command batch without committing.
+    pub(crate) fn encode_queued(
         &self,
         backend: &B,
+        cmd: &mut B::Batch,
+        op: &QueuedPrim<B>,
+    ) -> Result<()> {
+        match op {
+            QueuedPrim::StridedCopy { src, dst, layout } => {
+                self.encode_strided_copy_f32(cmd, src.view()?, dst.view()?, layout)
+            }
+            QueuedPrim::Unary {
+                src,
+                dst,
+                count,
+                op,
+                alpha,
+                beta,
+            } => self.encode_unary_f32(cmd, src.view()?, dst.view()?, *count, *op, *alpha, *beta),
+            QueuedPrim::Binary {
+                a,
+                a_layout,
+                b,
+                b_layout,
+                dst,
+                op,
+            } => self.encode_binary_f32(
+                cmd,
+                a.view()?,
+                a_layout,
+                b.view()?,
+                b_layout,
+                dst.view()?,
+                *op,
+            ),
+            QueuedPrim::Reduce {
+                src,
+                dst,
+                outer,
+                reduce_len,
+                inner,
+                op,
+            } => self.encode_reduce_f32(
+                backend,
+                cmd,
+                src.view()?,
+                dst.view()?,
+                *outer,
+                *reduce_len,
+                *inner,
+                *op,
+            ),
+            QueuedPrim::Softmax {
+                src,
+                dst,
+                rows,
+                cols,
+                log_mode,
+            } => self.encode_softmax_f32(cmd, src.view()?, dst.view()?, *rows, *cols, *log_mode),
+            QueuedPrim::Where {
+                cond,
+                c_layout,
+                a,
+                a_layout,
+                b,
+                b_layout,
+                dst,
+            } => self.encode_where_f32(
+                cmd,
+                cond.view()?,
+                c_layout,
+                a.view()?,
+                a_layout,
+                b.view()?,
+                b_layout,
+                dst.view()?,
+            ),
+            QueuedPrim::Cast {
+                src,
+                src_dtype,
+                dst,
+                dst_dtype,
+                count,
+            } => self.encode_cast(
+                cmd,
+                src.view()?,
+                *src_dtype,
+                dst.view()?,
+                *dst_dtype,
+                *count,
+            ),
+            QueuedPrim::Philox {
+                dst,
+                count,
+                mode,
+                state,
+                p0,
+                p1,
+            } => self.encode_philox_rng_f32(cmd, dst.view()?, *count, *mode, *state, *p0, *p1),
+            QueuedPrim::IndexSelect {
+                src,
+                indices,
+                dst,
+                outer,
+                src_dim,
+                idx_len,
+                inner,
+            } => self.encode_index_select_f32(
+                cmd,
+                src.view()?,
+                indices.view()?,
+                dst.view()?,
+                *outer,
+                *src_dim,
+                *idx_len,
+                *inner,
+            ),
+            QueuedPrim::ScatterAdd {
+                src,
+                indices,
+                dst,
+                outer,
+                dst_dim,
+                idx_len,
+                inner,
+            } => self.encode_scatter_add_f32(
+                cmd,
+                src.view()?,
+                indices.view()?,
+                dst.view()?,
+                *outer,
+                *dst_dim,
+                *idx_len,
+                *inner,
+            ),
+            QueuedPrim::Gather {
+                src,
+                indices,
+                dst,
+                outer,
+                src_dim,
+                idx_dim,
+                inner,
+            } => self.encode_gather_f32(
+                cmd,
+                src.view()?,
+                indices.view()?,
+                dst.view()?,
+                *outer,
+                *src_dim,
+                *idx_dim,
+                *inner,
+            ),
+            QueuedPrim::Bmm {
+                a,
+                b,
+                c,
+                batch_size,
+                m,
+                n,
+                k,
+                trans_a,
+                trans_b,
+                alpha,
+                beta,
+            } => self.encode_bmm_f32(
+                backend,
+                cmd,
+                a.view()?,
+                b.view()?,
+                c.view()?,
+                *batch_size,
+                *m,
+                *n,
+                *k,
+                *trans_a,
+                *trans_b,
+                *alpha,
+                *beta,
+            ),
+        }
+    }
+
+    fn encode_strided_copy_f32(
+        &self,
+        batch: &mut B::Batch,
         src: B::View<'_>,
         dst: B::View<'_>,
         layout: &Layout,
@@ -355,13 +639,60 @@ impl<B: Backend> PrimOps<B> {
             shape: pack_dims(layout.dims(), "shape")?,
             strides: pack_dims(layout.strides(), "strides")?,
         };
-        let mut batch = backend.begin_batch()?;
         batch.set_kernel(&self.strided_copy_f32)?;
         batch.set_buffer(0, src)?;
         batch.set_buffer(1, dst)?;
         batch.set_bytes(2, &params)?;
         batch.dispatch_threads((numel, 1, 1), (256.min(numel), 1, 1))?;
+        Ok(())
+    }
+
+    /// Materializes a strided `f32` view into a dense contiguous destination buffer.
+    ///
+    /// # Errors
+    ///
+    /// Propagates rank/shape validation or command execution errors.
+    pub fn strided_copy_f32(
+        &self,
+        backend: &B,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        layout: &Layout,
+    ) -> Result<()> {
+        if layout.numel() == 0 {
+            return Ok(());
+        }
+        let mut batch = backend.begin_batch()?;
+        self.encode_strided_copy_f32(&mut batch, src, dst, layout)?;
         batch.commit_and_wait()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_unary_f32(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        count: usize,
+        op: UnaryOp,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let params = UnaryParams {
+            count: to_u32(count, "count")?,
+            op: op as u32,
+            alpha,
+            beta,
+        };
+        batch.set_kernel(&self.unary_f32)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))?;
         Ok(())
     }
 
@@ -384,33 +715,16 @@ impl<B: Backend> PrimOps<B> {
         if count == 0 {
             return Ok(());
         }
-        let params = UnaryParams {
-            count: to_u32(count, "count")?,
-            op: op as u32,
-            alpha,
-            beta,
-        };
         let mut batch = backend.begin_batch()?;
-        batch.set_kernel(&self.unary_f32)?;
-        batch.set_buffer(0, src)?;
-        batch.set_buffer(1, dst)?;
-        batch.set_bytes(2, &params)?;
-        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))?;
+        self.encode_unary_f32(&mut batch, src, dst, count, op, alpha, beta)?;
         batch.commit_and_wait()?;
         Ok(())
     }
 
-    /// Executes a broadcasted elementwise binary/comparison op over `f32` inputs.
-    ///
-    /// Both `a_layout` and `b_layout` must already be broadcast-aligned to the same output shape.
-    ///
-    /// # Errors
-    ///
-    /// Propagates rank/shape validation or command execution errors.
     #[allow(clippy::too_many_arguments)]
-    pub fn binary_f32(
+    fn encode_binary_f32(
         &self,
-        backend: &B,
+        batch: &mut B::Batch,
         a: B::View<'_>,
         a_layout: &Layout,
         b: B::View<'_>,
@@ -436,26 +750,47 @@ impl<B: Backend> PrimOps<B> {
             a_strides: pack_dims(a_layout.strides(), "a_strides")?,
             b_strides: pack_dims(b_layout.strides(), "b_strides")?,
         };
-        let mut batch = backend.begin_batch()?;
         batch.set_kernel(&self.binary_f32)?;
         batch.set_buffer(0, a)?;
         batch.set_buffer(1, b)?;
         batch.set_buffer(2, dst)?;
         batch.set_bytes(3, &params)?;
         batch.dispatch_threads((numel, 1, 1), (256.min(numel), 1, 1))?;
+        Ok(())
+    }
+
+    /// Executes a broadcasted elementwise binary/comparison op over `f32` inputs.
+    ///
+    /// Both `a_layout` and `b_layout` must already be broadcast-aligned to the same output shape.
+    ///
+    /// # Errors
+    ///
+    /// Propagates rank/shape validation or command execution errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn binary_f32(
+        &self,
+        backend: &B,
+        a: B::View<'_>,
+        a_layout: &Layout,
+        b: B::View<'_>,
+        b_layout: &Layout,
+        dst: B::View<'_>,
+        op: BinaryOp,
+    ) -> Result<()> {
+        if a_layout.numel() == 0 {
+            return Ok(());
+        }
+        let mut batch = backend.begin_batch()?;
+        self.encode_binary_f32(&mut batch, a, a_layout, b, b_layout, dst, op)?;
         batch.commit_and_wait()?;
         Ok(())
     }
 
-    /// Reduces a contiguous `f32` tensor shaped `[outer, reduce_len, inner]` along the middle axis.
-    ///
-    /// # Errors
-    ///
-    /// Propagates execution errors.
     #[allow(clippy::too_many_arguments)]
-    pub fn reduce_f32(
+    fn encode_reduce_f32(
         &self,
         backend: &B,
+        batch: &mut B::Batch,
         src: B::View<'_>,
         dst: B::View<'_>,
         outer: usize,
@@ -478,13 +813,63 @@ impl<B: Backend> PrimOps<B> {
             inner: to_u32(inner, "inner")?,
             op: op as u32,
         };
-        let mut batch = backend.begin_batch()?;
         batch.set_kernel(&self.reduce_f32)?;
         batch.set_buffer(0, src)?;
         batch.set_buffer(1, dst)?;
         batch.set_bytes(2, &params)?;
+        let _ = backend;
         batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
+        Ok(())
+    }
+
+    /// Reduces a contiguous `f32` tensor shaped `[outer, reduce_len, inner]` along the middle axis.
+    ///
+    /// # Errors
+    ///
+    /// Propagates execution errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reduce_f32(
+        &self,
+        backend: &B,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        outer: usize,
+        reduce_len: usize,
+        inner: usize,
+        op: ReduceOp,
+    ) -> Result<()> {
+        if outer.saturating_mul(inner) == 0 {
+            return Ok(());
+        }
+        let mut batch = backend.begin_batch()?;
+        self.encode_reduce_f32(backend, &mut batch, src, dst, outer, reduce_len, inner, op)?;
         batch.commit_and_wait()?;
+        Ok(())
+    }
+
+    fn encode_softmax_f32(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        rows: usize,
+        cols: usize,
+        log_mode: bool,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let params = SoftmaxParams {
+            rows: to_u32(rows, "rows")?,
+            cols: to_u32(cols, "cols")?,
+            log_mode: u32::from(log_mode),
+            _pad: 0,
+        };
+        batch.set_kernel(&self.softmax_f32)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, dst)?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))?;
         Ok(())
     }
 
@@ -506,31 +891,16 @@ impl<B: Backend> PrimOps<B> {
         if rows == 0 || cols == 0 {
             return Ok(());
         }
-        let params = SoftmaxParams {
-            rows: to_u32(rows, "rows")?,
-            cols: to_u32(cols, "cols")?,
-            log_mode: u32::from(log_mode),
-            _pad: 0,
-        };
         let mut batch = backend.begin_batch()?;
-        batch.set_kernel(&self.softmax_f32)?;
-        batch.set_buffer(0, src)?;
-        batch.set_buffer(1, dst)?;
-        batch.set_bytes(2, &params)?;
-        batch.dispatch_threadgroups((rows, 1, 1), (256, 1, 1))?;
+        self.encode_softmax_f32(&mut batch, src, dst, rows, cols, log_mode)?;
         batch.commit_and_wait()?;
         Ok(())
     }
 
-    /// Broadcasted elementwise ternary `where(cond != 0, a, b)`.
-    ///
-    /// # Errors
-    ///
-    /// Propagates rank/shape validation or command execution errors.
     #[allow(clippy::too_many_arguments)]
-    pub fn where_f32(
+    fn encode_where_f32(
         &self,
-        backend: &B,
+        batch: &mut B::Batch,
         cond: B::View<'_>,
         c_layout: &Layout,
         a: B::View<'_>,
@@ -557,7 +927,6 @@ impl<B: Backend> PrimOps<B> {
             a_strides: pack_dims(a_layout.strides(), "a_strides")?,
             b_strides: pack_dims(b_layout.strides(), "b_strides")?,
         };
-        let mut batch = backend.begin_batch()?;
         batch.set_kernel(&self.where_f32)?;
         batch.set_buffer(0, cond)?;
         batch.set_buffer(1, a)?;
@@ -565,18 +934,38 @@ impl<B: Backend> PrimOps<B> {
         batch.set_buffer(3, dst)?;
         batch.set_bytes(4, &params)?;
         batch.dispatch_threads((numel, 1, 1), (256.min(numel), 1, 1))?;
+        Ok(())
+    }
+
+    /// Broadcasted elementwise ternary `where(cond != 0, a, b)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates rank/shape validation or command execution errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn where_f32(
+        &self,
+        backend: &B,
+        cond: B::View<'_>,
+        c_layout: &Layout,
+        a: B::View<'_>,
+        a_layout: &Layout,
+        b: B::View<'_>,
+        b_layout: &Layout,
+        dst: B::View<'_>,
+    ) -> Result<()> {
+        if c_layout.numel() == 0 {
+            return Ok(());
+        }
+        let mut batch = backend.begin_batch()?;
+        self.encode_where_f32(&mut batch, cond, c_layout, a, a_layout, b, b_layout, dst)?;
         batch.commit_and_wait()?;
         Ok(())
     }
 
-    /// Casts `count` contiguous elements between `F32`, `BF16`, and `F16`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TensorError::DType`] for unsupported cast pairs or propagates backend errors.
-    pub fn cast(
+    fn encode_cast(
         &self,
-        backend: &B,
+        batch: &mut B::Batch,
         src: B::View<'_>,
         src_dtype: DType,
         dst: B::View<'_>,
@@ -599,13 +988,66 @@ impl<B: Backend> PrimOps<B> {
             }
         };
         let count_u32 = to_u32(count, "count")?;
-        let mut batch = backend.begin_batch()?;
         batch.set_kernel(kernel)?;
         batch.set_buffer(0, src)?;
         batch.set_buffer(1, dst)?;
         batch.set_bytes(2, &count_u32)?;
         batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))?;
+        Ok(())
+    }
+
+    /// Casts `count` contiguous elements between `F32`, `BF16`, and `F16`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::DType`] for unsupported cast pairs or propagates backend errors.
+    pub fn cast(
+        &self,
+        backend: &B,
+        src: B::View<'_>,
+        src_dtype: DType,
+        dst: B::View<'_>,
+        dst_dtype: DType,
+        count: usize,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let mut batch = backend.begin_batch()?;
+        self.encode_cast(&mut batch, src, src_dtype, dst, dst_dtype, count)?;
         batch.commit_and_wait()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_philox_rng_f32(
+        &self,
+        batch: &mut B::Batch,
+        dst: B::View<'_>,
+        count: usize,
+        mode: PhiloxMode,
+        state: PhiloxState,
+        p0: f32,
+        p1: f32,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let blocks = count.div_ceil(4);
+        let params = PhiloxParams {
+            count: to_u32(count, "count")?,
+            mode: mode as u32,
+            seed_lo: state.seed as u32,
+            seed_hi: (state.seed >> 32) as u32,
+            off_lo: state.offset as u32,
+            off_hi: (state.offset >> 32) as u32,
+            p0,
+            p1,
+        };
+        batch.set_kernel(&self.philox_rng_f32)?;
+        batch.set_buffer(0, dst)?;
+        batch.set_bytes(1, &params)?;
+        batch.dispatch_threads((blocks, 1, 1), (256.min(blocks), 1, 1))?;
         Ok(())
     }
 
@@ -628,23 +1070,40 @@ impl<B: Backend> PrimOps<B> {
         if count == 0 {
             return Ok(());
         }
-        let blocks = count.div_ceil(4);
-        let params = PhiloxParams {
-            count: to_u32(count, "count")?,
-            mode: mode as u32,
-            seed_lo: state.seed as u32,
-            seed_hi: (state.seed >> 32) as u32,
-            off_lo: state.offset as u32,
-            off_hi: (state.offset >> 32) as u32,
-            p0,
-            p1,
-        };
         let mut batch = backend.begin_batch()?;
-        batch.set_kernel(&self.philox_rng_f32)?;
-        batch.set_buffer(0, dst)?;
-        batch.set_bytes(1, &params)?;
-        batch.dispatch_threads((blocks, 1, 1), (256.min(blocks), 1, 1))?;
+        self.encode_philox_rng_f32(&mut batch, dst, count, mode, state, p0, p1)?;
         batch.commit_and_wait()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_index_select_f32(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        indices: B::View<'_>,
+        dst: B::View<'_>,
+        outer: usize,
+        src_dim: usize,
+        idx_len: usize,
+        inner: usize,
+    ) -> Result<()> {
+        let total = outer.saturating_mul(idx_len).saturating_mul(inner);
+        if total == 0 {
+            return Ok(());
+        }
+        let params = IndexSelectParams {
+            outer: to_u32(outer, "outer")?,
+            src_dim: to_u32(src_dim, "src_dim")?,
+            idx_len: to_u32(idx_len, "idx_len")?,
+            inner: to_u32(inner, "inner")?,
+        };
+        batch.set_kernel(&self.index_select_f32)?;
+        batch.set_buffer(0, src)?;
+        batch.set_buffer(1, indices)?;
+        batch.set_buffer(2, dst)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
         Ok(())
     }
 
@@ -665,24 +1124,45 @@ impl<B: Backend> PrimOps<B> {
         idx_len: usize,
         inner: usize,
     ) -> Result<()> {
-        let total = outer.saturating_mul(idx_len).saturating_mul(inner);
-        if total == 0 {
+        if outer.saturating_mul(idx_len).saturating_mul(inner) == 0 {
+            return Ok(());
+        }
+        let mut batch = backend.begin_batch()?;
+        self.encode_index_select_f32(
+            &mut batch, src, indices, dst, outer, src_dim, idx_len, inner,
+        )?;
+        batch.commit_and_wait()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_scatter_add_f32(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        indices: B::View<'_>,
+        dst: B::View<'_>,
+        outer: usize,
+        dst_dim: usize,
+        idx_len: usize,
+        inner: usize,
+    ) -> Result<()> {
+        let total = outer.saturating_mul(inner);
+        if total == 0 || idx_len == 0 {
             return Ok(());
         }
         let params = IndexSelectParams {
             outer: to_u32(outer, "outer")?,
-            src_dim: to_u32(src_dim, "src_dim")?,
+            src_dim: to_u32(dst_dim, "dst_dim")?,
             idx_len: to_u32(idx_len, "idx_len")?,
             inner: to_u32(inner, "inner")?,
         };
-        let mut batch = backend.begin_batch()?;
-        batch.set_kernel(&self.index_select_f32)?;
+        batch.set_kernel(&self.scatter_add_f32)?;
         batch.set_buffer(0, src)?;
         batch.set_buffer(1, indices)?;
         batch.set_buffer(2, dst)?;
         batch.set_bytes(3, &params)?;
         batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
-        batch.commit_and_wait()?;
         Ok(())
     }
 
@@ -704,24 +1184,45 @@ impl<B: Backend> PrimOps<B> {
         idx_len: usize,
         inner: usize,
     ) -> Result<()> {
-        let total = outer.saturating_mul(inner);
-        if total == 0 || idx_len == 0 {
+        if outer.saturating_mul(inner) == 0 || idx_len == 0 {
             return Ok(());
         }
-        let params = IndexSelectParams {
+        let mut batch = backend.begin_batch()?;
+        self.encode_scatter_add_f32(
+            &mut batch, src, indices, dst, outer, dst_dim, idx_len, inner,
+        )?;
+        batch.commit_and_wait()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_gather_f32(
+        &self,
+        batch: &mut B::Batch,
+        src: B::View<'_>,
+        indices: B::View<'_>,
+        dst: B::View<'_>,
+        outer: usize,
+        src_dim: usize,
+        idx_dim: usize,
+        inner: usize,
+    ) -> Result<()> {
+        let total = outer.saturating_mul(idx_dim).saturating_mul(inner);
+        if total == 0 {
+            return Ok(());
+        }
+        let params = GatherParams {
             outer: to_u32(outer, "outer")?,
-            src_dim: to_u32(dst_dim, "dst_dim")?,
-            idx_len: to_u32(idx_len, "idx_len")?,
+            src_dim: to_u32(src_dim, "src_dim")?,
+            idx_dim: to_u32(idx_dim, "idx_dim")?,
             inner: to_u32(inner, "inner")?,
         };
-        let mut batch = backend.begin_batch()?;
-        batch.set_kernel(&self.scatter_add_f32)?;
+        batch.set_kernel(&self.gather_f32)?;
         batch.set_buffer(0, src)?;
         batch.set_buffer(1, indices)?;
         batch.set_buffer(2, dst)?;
         batch.set_bytes(3, &params)?;
         batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
-        batch.commit_and_wait()?;
         Ok(())
     }
 
@@ -743,40 +1244,22 @@ impl<B: Backend> PrimOps<B> {
         idx_dim: usize,
         inner: usize,
     ) -> Result<()> {
-        let total = outer.saturating_mul(idx_dim).saturating_mul(inner);
-        if total == 0 {
+        if outer.saturating_mul(idx_dim).saturating_mul(inner) == 0 {
             return Ok(());
         }
-        let params = GatherParams {
-            outer: to_u32(outer, "outer")?,
-            src_dim: to_u32(src_dim, "src_dim")?,
-            idx_dim: to_u32(idx_dim, "idx_dim")?,
-            inner: to_u32(inner, "inner")?,
-        };
         let mut batch = backend.begin_batch()?;
-        batch.set_kernel(&self.gather_f32)?;
-        batch.set_buffer(0, src)?;
-        batch.set_buffer(1, indices)?;
-        batch.set_buffer(2, dst)?;
-        batch.set_bytes(3, &params)?;
-        batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
+        self.encode_gather_f32(
+            &mut batch, src, indices, dst, outer, src_dim, idx_dim, inner,
+        )?;
         batch.commit_and_wait()?;
         Ok(())
     }
 
-    /// Batched FP32 matrix multiply: `C[b, m, n] = beta * C + alpha * op(A[b]) @ op(B[b])`.
-    ///
-    /// On CUDA (`batch == 1` with `NN`/`NT`/`TN`), transparently accelerates through
-    /// [`KernelEncoder::try_encode_gemm`] (`cuBLASLt` Tensor Cores / TF32); on CPU, dispatches
-    /// directly to `tensa_cpu::sgemm_f32` (Apple Accelerate AMX / `faer` 0.24).
-    ///
-    /// # Errors
-    ///
-    /// Propagates execution errors.
     #[allow(clippy::too_many_arguments)]
-    pub fn bmm_f32(
+    fn encode_bmm_f32(
         &self,
         backend: &B,
+        cmd: &mut B::Batch,
         a: B::View<'_>,
         b: B::View<'_>,
         c: B::View<'_>,
@@ -808,7 +1291,6 @@ impl<B: Backend> PrimOps<B> {
             (true, false) => Some(GemmLayout::Tn),
             (true, true) => None,
         };
-        let mut cmd = backend.begin_batch()?;
         let mut used_vendor = false;
         if batch_size == 1
             && let Some(layout) = gemm_layout
@@ -832,10 +1314,53 @@ impl<B: Backend> PrimOps<B> {
             cmd.set_buffer(1, b)?;
             cmd.set_buffer(2, c)?;
             cmd.set_bytes(3, &params)?;
-            let gx = n.div_ceil(16);
-            let gy = m.div_ceil(16);
-            cmd.dispatch_threadgroups((gx, gy, batch_size), (16, 16, 1))?;
+            if backend.caps().kind == DeviceKind::Metal {
+                // Apple Silicon hardware `simdgroup_float8x8` 32x32x16 tiled GEMM (4 simdgroups)
+                let gx = n.div_ceil(32);
+                let gy = m.div_ceil(32);
+                cmd.dispatch_threadgroups((gx, gy, batch_size), (128, 1, 1))?;
+            } else {
+                let gx = n.div_ceil(16);
+                let gy = m.div_ceil(16);
+                cmd.dispatch_threadgroups((gx, gy, batch_size), (16, 16, 1))?;
+            }
         }
+        Ok(())
+    }
+
+    /// Batched FP32 matrix multiply: `C[b, m, n] = beta * C + alpha * op(A[b]) @ op(B[b])`.
+    ///
+    /// On CUDA (`batch == 1` with `NN`/`NT`/`TN`), transparently accelerates through
+    /// [`KernelEncoder::try_encode_gemm`] (`cuBLASLt` Tensor Cores / TF32); on Apple Metal, runs
+    /// the hardware `simdgroup_float8x8` 32x32x16 matrix kernel; on CPU, dispatches directly to
+    /// `tensa_cpu::sgemm_f32` (Apple Accelerate AMX / `faer` 0.24).
+    ///
+    /// # Errors
+    ///
+    /// Propagates execution errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bmm_f32(
+        &self,
+        backend: &B,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        c: B::View<'_>,
+        batch_size: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if batch_size == 0 || m == 0 || n == 0 {
+            return Ok(());
+        }
+        let mut cmd = backend.begin_batch()?;
+        self.encode_bmm_f32(
+            backend, &mut cmd, a, b, c, batch_size, m, n, k, trans_a, trans_b, alpha, beta,
+        )?;
         cmd.commit_and_wait()?;
         Ok(())
     }
@@ -966,26 +1491,137 @@ fn eval_binary_cpu(a: f32, b: f32, op: u32) -> f32 {
     }
 }
 
+/// Minimum element count before waking the rayon thread pool on CPU elementwise kernels.
+const CPU_PAR_THRESHOLD: usize = 32_768;
+
+fn eval_unary_slice(src: &[f32], dst: &mut [f32], op: u32, alpha: f32, beta: f32) {
+    match op {
+        0 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = -s;
+            }
+        }
+        1 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s.abs();
+            }
+        }
+        2 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s.exp();
+            }
+        }
+        4 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s.sqrt();
+            }
+        }
+        5 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = 1.0 / s.sqrt();
+            }
+        }
+        10 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                let sig = if s >= -80.0 {
+                    1.0 / (1.0 + (-s).exp())
+                } else {
+                    0.0
+                };
+                *d = s * sig;
+            }
+        }
+        12 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s.max(0.0);
+            }
+        }
+        15 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s * s;
+            }
+        }
+        20 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = s.mul_add(alpha, beta);
+            }
+        }
+        21 => dst.fill(alpha),
+        _ => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = eval_unary_cpu(s, op, alpha, beta);
+            }
+        }
+    }
+}
+
+fn eval_binary_contig_slice(a: &[f32], b: &[f32], dst: &mut [f32], op: u32) {
+    match op {
+        0 => {
+            for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
+                *d = av + bv;
+            }
+        }
+        1 => {
+            for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
+                *d = av - bv;
+            }
+        }
+        2 => {
+            for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
+                *d = av * bv;
+            }
+        }
+        3 => {
+            for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
+                *d = av / bv;
+            }
+        }
+        5 => {
+            for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
+                *d = av.max(bv);
+            }
+        }
+        6 => {
+            for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
+                *d = av.min(bv);
+            }
+        }
+        _ => {
+            for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
+                *d = eval_binary_cpu(av, bv, op);
+            }
+        }
+    }
+}
+
 fn cpu_strided_copy_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let p: StridedCopyParams = args.bytes_as(2)?;
     let numel = p.numel as usize;
     let rank = p.rank as usize;
     let src = full_slice::<f32>(args, 0)?;
     let dst = args.buffer_mut_slice::<f32>(1, numel)?;
-    dst.par_iter_mut()
-        .enumerate()
-        .with_min_len(2048)
-        .for_each(|(gid, out)| {
-            let mut rem = gid;
-            let mut off = p.offset as usize;
-            for d in (0..rank).rev() {
-                let dim = p.shape[d] as usize;
-                let coord = rem % dim;
-                rem /= dim;
-                off += coord * (p.strides[d] as usize);
-            }
-            *out = src[off];
-        });
+    let map_idx = |gid: usize| -> f32 {
+        let mut rem = gid;
+        let mut off = p.offset as usize;
+        for d in (0..rank).rev() {
+            let dim = p.shape[d] as usize;
+            let coord = rem % dim;
+            rem /= dim;
+            off += coord * (p.strides[d] as usize);
+        }
+        src[off]
+    };
+    if numel < CPU_PAR_THRESHOLD {
+        for (gid, out) in dst.iter_mut().enumerate() {
+            *out = map_idx(gid);
+        }
+    } else {
+        dst.par_iter_mut()
+            .enumerate()
+            .with_min_len(8192)
+            .for_each(|(gid, out)| *out = map_idx(gid));
+    }
     Ok(())
 }
 
@@ -994,12 +1630,13 @@ fn cpu_unary_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let n = p.count as usize;
     let src = args.buffer_slice::<f32>(0, n)?;
     let dst = args.buffer_mut_slice::<f32>(1, n)?;
-    dst.par_iter_mut()
-        .zip(src.par_iter())
-        .with_min_len(4096)
-        .for_each(|(d, &s)| {
-            *d = eval_unary_cpu(s, p.op, p.alpha, p.beta);
-        });
+    if n < CPU_PAR_THRESHOLD {
+        eval_unary_slice(src, dst, p.op, p.alpha, p.beta);
+    } else {
+        dst.par_chunks_mut(16_384)
+            .zip(src.par_chunks(16_384))
+            .for_each(|(dc, sc)| eval_unary_slice(sc, dc, p.op, p.alpha, p.beta));
+    }
     Ok(())
 }
 
@@ -1015,29 +1652,37 @@ fn cpu_binary_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
         let b_off = p.b_offset as usize;
         let a_s = &a[a_off..a_off + numel];
         let b_s = &b[b_off..b_off + numel];
-        dst.par_iter_mut()
-            .zip(a_s.par_iter().zip(b_s.par_iter()))
-            .with_min_len(4096)
-            .for_each(|(d, (&av, &bv))| {
-                *d = eval_binary_cpu(av, bv, p.op);
-            });
+        if numel < CPU_PAR_THRESHOLD {
+            eval_binary_contig_slice(a_s, b_s, dst, p.op);
+        } else {
+            dst.par_chunks_mut(16_384)
+                .zip(a_s.par_chunks(16_384).zip(b_s.par_chunks(16_384)))
+                .for_each(|(dc, (ac, bc))| eval_binary_contig_slice(ac, bc, dc, p.op));
+        }
     } else {
-        dst.par_iter_mut()
-            .enumerate()
-            .with_min_len(2048)
-            .for_each(|(gid, d)| {
-                let mut rem = gid;
-                let mut oa = p.a_offset as usize;
-                let mut ob = p.b_offset as usize;
-                for d_ax in (0..rank).rev() {
-                    let dim = p.shape[d_ax] as usize;
-                    let coord = rem % dim;
-                    rem /= dim;
-                    oa += coord * (p.a_strides[d_ax] as usize);
-                    ob += coord * (p.b_strides[d_ax] as usize);
-                }
-                *d = eval_binary_cpu(a[oa], b[ob], p.op);
-            });
+        let eval_bcast = |gid: usize| -> f32 {
+            let mut rem = gid;
+            let mut oa = p.a_offset as usize;
+            let mut ob = p.b_offset as usize;
+            for d_ax in (0..rank).rev() {
+                let dim = p.shape[d_ax] as usize;
+                let coord = rem % dim;
+                rem /= dim;
+                oa += coord * (p.a_strides[d_ax] as usize);
+                ob += coord * (p.b_strides[d_ax] as usize);
+            }
+            eval_binary_cpu(a[oa], b[ob], p.op)
+        };
+        if numel < CPU_PAR_THRESHOLD {
+            for (gid, d) in dst.iter_mut().enumerate() {
+                *d = eval_bcast(gid);
+            }
+        } else {
+            dst.par_iter_mut()
+                .enumerate()
+                .with_min_len(8192)
+                .for_each(|(gid, d)| *d = eval_bcast(gid));
+        }
     }
     Ok(())
 }
@@ -1048,65 +1693,78 @@ fn cpu_reduce_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let rlen = p.reduce_len as usize;
     let inner = p.inner as usize;
     let total = outer * inner;
-    let src = args.buffer_slice::<f32>(0, outer * rlen * inner)?;
+    let work = total * rlen;
+    let src = args.buffer_slice::<f32>(0, work)?;
     let dst = args.buffer_mut_slice::<f32>(1, total)?;
-    dst.par_iter_mut()
-        .enumerate()
-        .with_min_len(256)
-        .for_each(|(gid, out)| {
-            let o = gid / inner;
-            let i = gid % inner;
-            let base = o * rlen * inner + i;
-            *out = match p.op {
-                0 | 1 => {
-                    let mut acc = 0.0_f64;
-                    for r in 0..rlen {
-                        acc += f64::from(src[base + r * inner]);
-                    }
-                    if p.op == 1 {
-                        (acc / (rlen as f64)) as f32
-                    } else {
-                        acc as f32
+    let eval_one = |gid: usize| -> f32 {
+        let o = gid / inner;
+        let i = gid % inner;
+        let base = o * rlen * inner + i;
+        if inner == 1 && (p.op == 0 || p.op == 1) {
+            let row = &src[base..base + rlen];
+            let acc: f32 = row.iter().copied().sum();
+            return if p.op == 1 { acc / (rlen as f32) } else { acc };
+        }
+        match p.op {
+            0 | 1 => {
+                let mut acc = 0.0_f64;
+                for r in 0..rlen {
+                    acc += f64::from(src[base + r * inner]);
+                }
+                if p.op == 1 {
+                    (acc / (rlen as f64)) as f32
+                } else {
+                    acc as f32
+                }
+            }
+            2 | 5 => {
+                let mut best = src[base];
+                let mut best_idx = 0_usize;
+                for r in 1..rlen {
+                    let v = src[base + r * inner];
+                    if v > best {
+                        best = v;
+                        best_idx = r;
                     }
                 }
-                2 | 5 => {
-                    let mut best = src[base];
-                    let mut best_idx = 0_usize;
-                    for r in 1..rlen {
-                        let v = src[base + r * inner];
-                        if v > best {
-                            best = v;
-                            best_idx = r;
-                        }
+                if p.op == 5 { best_idx as f32 } else { best }
+            }
+            3 | 6 => {
+                let mut best = src[base];
+                let mut best_idx = 0_usize;
+                for r in 1..rlen {
+                    let v = src[base + r * inner];
+                    if v < best {
+                        best = v;
+                        best_idx = r;
                     }
-                    if p.op == 5 { best_idx as f32 } else { best }
                 }
-                3 | 6 => {
-                    let mut best = src[base];
-                    let mut best_idx = 0_usize;
-                    for r in 1..rlen {
-                        let v = src[base + r * inner];
-                        if v < best {
-                            best = v;
-                            best_idx = r;
-                        }
-                    }
-                    if p.op == 6 { best_idx as f32 } else { best }
+                if p.op == 6 { best_idx as f32 } else { best }
+            }
+            4 => {
+                let mut m = src[base];
+                for r in 1..rlen {
+                    m = m.max(src[base + r * inner]);
                 }
-                4 => {
-                    let mut m = src[base];
-                    for r in 1..rlen {
-                        m = m.max(src[base + r * inner]);
-                    }
-                    let mut s = 0.0_f64;
-                    for r in 0..rlen {
-                        s += f64::from(src[base + r * inner] - m).exp();
-                    }
-                    (f64::from(m) + s.ln()) as f32
+                let mut s = 0.0_f64;
+                for r in 0..rlen {
+                    s += f64::from(src[base + r * inner] - m).exp();
                 }
-                _ => 0.0,
-            };
-        });
+                (f64::from(m) + s.ln()) as f32
+            }
+            _ => 0.0,
+        }
+    };
+    if work < CPU_PAR_THRESHOLD || total < 4 {
+        for (gid, out) in dst.iter_mut().enumerate() {
+            *out = eval_one(gid);
+        }
+    } else {
+        dst.par_iter_mut()
+            .enumerate()
+            .with_min_len(256)
+            .for_each(|(gid, out)| *out = eval_one(gid));
+    }
     Ok(())
 }
 
@@ -1119,29 +1777,35 @@ fn cpu_softmax_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let src = args.buffer_slice::<f32>(0, total)?;
     let dst = args.buffer_mut_slice::<f32>(1, total)?;
 
-    dst.par_chunks_mut(cols)
-        .zip(src.par_chunks(cols))
-        .for_each(|(out_row, in_row)| {
-            let mut rmax = f32::NEG_INFINITY;
-            for &v in in_row {
-                rmax = rmax.max(v);
+    let run_row = |(out_row, in_row): (&mut [f32], &[f32])| {
+        let mut rmax = f32::NEG_INFINITY;
+        for &v in in_row {
+            rmax = rmax.max(v);
+        }
+        let mut rsum = 0.0_f64;
+        for &v in in_row {
+            rsum += f64::from(v - rmax).exp();
+        }
+        let lse = f64::from(rmax) + rsum.ln();
+        let inv_sum = (1.0 / rsum) as f32;
+        if log_mode {
+            for (o, &v) in out_row.iter_mut().zip(in_row) {
+                *o = (f64::from(v) - lse) as f32;
             }
-            let mut rsum = 0.0_f64;
-            for &v in in_row {
-                rsum += f64::from(v - rmax).exp();
+        } else {
+            for (o, &v) in out_row.iter_mut().zip(in_row) {
+                *o = (v - rmax).exp() * inv_sum;
             }
-            let lse = f64::from(rmax) + rsum.ln();
-            let inv_sum = (1.0 / rsum) as f32;
-            if log_mode {
-                for (o, &v) in out_row.iter_mut().zip(in_row) {
-                    *o = (f64::from(v) - lse) as f32;
-                }
-            } else {
-                for (o, &v) in out_row.iter_mut().zip(in_row) {
-                    *o = (v - rmax).exp() * inv_sum;
-                }
-            }
-        });
+        }
+    };
+
+    if total < CPU_PAR_THRESHOLD {
+        dst.chunks_mut(cols).zip(src.chunks(cols)).for_each(run_row);
+    } else {
+        dst.par_chunks_mut(cols)
+            .zip(src.par_chunks(cols))
+            .for_each(run_row);
+    }
     Ok(())
 }
 

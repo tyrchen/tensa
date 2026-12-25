@@ -1,0 +1,38 @@
+[package]
+name = "tensa-vision-train"
+description = "Cross-modal single-device training recipes for 2D Diffusion (DiT/UNet Flow Matching & DDPM), VAE-GAN, CLIP/ResNet, VLM joint SFT, Audio CTC ASR & STFT Vocoder GAN, WGAN-GP, 2nd-order PINN, and MAML"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = [
+    "tensa-tensor/cuda",
+    "tensa-autograd/cuda",
+    "tensa-nn/cuda",
+    "tensa-optim/cuda",
+]
+
+[dependencies]
+serde.workspace = true
+tensa-autograd.workspace = true
+tensa-core.workspace = true
+tensa-nn.workspace = true
+tensa-optim.workspace = true
+tensa-tensor.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tensa-cpu.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tensa-metal.workspace = true
+
+[lints]
+workspace = true

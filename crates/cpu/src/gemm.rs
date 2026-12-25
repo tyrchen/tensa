@@ -12,7 +12,7 @@
 //! Override engine selection at runtime with `TENSA_CPU_GEMM=auto|faer|accelerate` for A/B
 //! benchmarking and hardware verification.
 
-use std::cell::RefCell;
+use std::{cell::RefCell, sync::OnceLock};
 
 use faer::{
     Accum, Par,
@@ -41,20 +41,23 @@ pub enum GemmEngine {
 }
 
 impl GemmEngine {
-    /// Resolves the active engine from `TENSA_CPU_GEMM` (`auto` by default).
+    /// Resolves the active engine from `TENSA_CPU_GEMM` (`auto` by default, cached process-wide).
     #[must_use]
     pub fn from_env() -> Self {
-        match std::env::var("TENSA_CPU_GEMM")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref()
-        {
-            Some("faer") => Self::Faer,
-            Some("accelerate" | "amx" | "blas") => Self::Accelerate,
-            _ => Self::Auto,
-        }
+        static CACHED: OnceLock<GemmEngine> = OnceLock::new();
+        *CACHED.get_or_init(|| {
+            match std::env::var("TENSA_CPU_GEMM")
+                .ok()
+                .as_deref()
+                .map(str::trim)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("faer") => Self::Faer,
+                Some("accelerate" | "amx" | "blas") => Self::Accelerate,
+                _ => Self::Auto,
+            }
+        })
     }
 }
 

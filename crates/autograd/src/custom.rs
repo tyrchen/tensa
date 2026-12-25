@@ -226,6 +226,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedRmsNormFn<B> {
         let w_bf16 = w_orig.to_dtype(DType::BF16)?.contiguous()?;
         let y_bf16 = alloc_tensor_buf(x_orig.device(), x_orig.dims(), DType::BF16)?;
 
+        x_orig.device().flush()?;
         let backend = x_orig.device().backend();
         let mut batch = backend.begin_batch()?;
         self.train_ops.rmsnorm_bf16(
@@ -269,6 +270,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedRmsNormFn<B> {
         let inv_rms = alloc_tensor_buf(dev, &[rows], DType::F32)?;
         let dw_f32 = alloc_tensor_buf(dev, &[d], DType::F32)?;
 
+        dev.flush()?;
         let mut batch = backend.begin_batch()?;
         self.train_ops.rmsnorm_bwd_bf16(
             &mut batch,
@@ -365,6 +367,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedSwiGluFn<B> {
         let u_bf16 = u_orig.to_dtype(DType::BF16)?.contiguous()?;
         let out_bf16 = alloc_tensor_buf(dev, g_orig.dims(), DType::BF16)?;
 
+        dev.flush()?;
         let mut batch = dev.backend().begin_batch()?;
         self.train_ops.swiglu_bf16(
             &mut batch,
@@ -397,6 +400,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedSwiGluFn<B> {
         let dg_bf16 = alloc_tensor_buf(dev, g_bf16.dims(), DType::BF16)?;
         let du_bf16 = alloc_tensor_buf(dev, u_bf16.dims(), DType::BF16)?;
 
+        dev.flush()?;
         let mut batch = dev.backend().begin_batch()?;
         self.train_ops.swiglu_bwd_bf16(
             &mut batch,
@@ -514,6 +518,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedAppleCceFn<B> {
             softcap: self.softcap,
             temperature: self.temperature,
         };
+        dev.flush()?;
         let mut batch = backend.begin_batch()?;
         self.train_ops.chunked_ce_bwd_bf16(
             &mut batch,
@@ -636,6 +641,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedCausalSdpaFn<B> {
             scale: self.scale,
             _pad: 0,
         };
+        dev.flush()?;
         let mut batch = dev.backend().begin_batch()?;
         self.train_ops.sdpa_fwd_causal_bf16(
             &mut batch,
@@ -695,6 +701,7 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for FusedCausalSdpaFn<B> {
             _pad1: 0,
             _pad2: 0,
         };
+        dev.flush()?;
         let mut batch = dev.backend().begin_batch()?;
         self.train_ops.sdpa_bwd_dq_lse_bf16(
             &mut batch,

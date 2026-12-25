@@ -23,6 +23,7 @@ pub use tensa_nn as nn;
 pub use tensa_ops as ops;
 pub use tensa_optim as optim;
 pub use tensa_tensor as tensor;
+pub use tensa_vision_train as vision_train;
 
 /// Default platform GPU backend: Apple Metal on macOS when `cuda` feature is not active.
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]

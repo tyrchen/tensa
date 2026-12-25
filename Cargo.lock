@@ -5620,6 +5620,7 @@ dependencies = [
  "tensa-ops",
  "tensa-optim",
  "tensa-tensor",
+ "tensa-vision-train",
 ]
 
 [[package]]
@@ -5776,11 +5777,16 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tensa-autograd",
  "tensa-core",
  "tensa-cpu",
  "tensa-cuda",
+ "tensa-graph",
  "tensa-metal",
+ "tensa-nn",
  "tensa-ops",
+ "tensa-optim",
+ "tensa-tensor",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
  "tracing",
@@ -5947,6 +5953,21 @@ dependencies = [
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tensa-vision-train"
+version = "0.8.0"
+dependencies = [
+ "serde",
+ "tensa-autograd",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-metal",
+ "tensa-nn",
+ "tensa-optim",
+ "tensa-tensor",
  "thiserror 2.0.21",
 ]
 
