@@ -241,7 +241,7 @@ impl<B: PrimBackend> DiTBlock<B> {
             .forward(x)?
             .mul(&scale_msa.add_scalar(1.0)?)?
             .add(&shift_msa)?;
-        let h = x.add(&gate_msa.mul(&self.attn.forward(&n1, None, false)?)?)?;
+        let h = x.add(&self.attn.forward(&n1, None, false)?.mul(&gate_msa)?)?;
 
         let n2 = self
             .norm2
@@ -249,7 +249,7 @@ impl<B: PrimBackend> DiTBlock<B> {
             .mul(&scale_mlp.add_scalar(1.0)?)?
             .add(&shift_mlp)?;
         let mlp = self.mlp_fc2.forward(&self.mlp_fc1.forward(&n2)?.gelu()?)?;
-        Ok(h.add(&gate_mlp.mul(&mlp)?)?)
+        Ok(h.add(&mlp.mul(&gate_mlp)?)?)
     }
 }
 

@@ -8,7 +8,6 @@
 
 use std::sync::Arc;
 
-use tensa_core::DType;
 use tensa_tensor::{PrimBackend, Tensor};
 
 use crate::{
@@ -89,7 +88,13 @@ impl Default for Conv3dConfig {
     }
 }
 
-fn conv_out_len(in_len: usize, k: usize, stride: usize, pad: usize, dil: usize) -> Result<usize> {
+pub(crate) fn conv_out_len(
+    in_len: usize,
+    k: usize,
+    stride: usize,
+    pad: usize,
+    dil: usize,
+) -> Result<usize> {
     if stride == 0 || dil == 0 || k == 0 {
         return Err(AutogradError::InvalidGrad(
             "conv kernel, stride, and dilation must be > 0".to_owned(),
@@ -287,7 +292,142 @@ fn conv_nd_impl<B: PrimBackend>(
     let out_vol: usize = out_spatial.iter().product();
     let dev = x.device();
 
-    // Forward via im2col + hardware batched GEMM over (batch, groups)
+    // Fast path 1: non-overlapping PatchEmbed (`groups == 1, pad == 0, dil == 1, stride == k`)
+    // via zero-sync reshape/permute + single 2D GEMM (DiT / ViT).
+    if nd == 2
+        && groups == 1
+        && pad[0] == 0
+        && pad[1] == 0
+        && dil[0] == 1
+        && dil[1] == 1
+        && stride[0] == k_spatial[0]
+        && stride[1] == k_spatial[1]
+        && in_spatial[0] == out_spatial[0] * k_spatial[0]
+        && in_spatial[1] == out_spatial[1] * k_spatial[1]
+    {
+        let (oh, ow) = (out_spatial[0], out_spatial[1]);
+        let (kh, kw) = (k_spatial[0], k_spatial[1]);
+        let patches = x
+            .reshape([batch, c_in, oh, kh, ow, kw])?
+            .permute(&[0, 2, 4, 1, 3, 5])?
+            .reshape([batch * oh * ow, c_in * kh * kw])?;
+        let w2d = weight.reshape([c_out, c_in * kh * kw])?;
+        let mut y = patches
+            .matmul_transposed(&w2d, false, true)?
+            .reshape([batch, oh, ow, c_out])?
+            .permute(&[0, 3, 1, 2])?;
+        if let Some(b) = bias {
+            y = y.add(&b.reshape([1, c_out, 1, 1])?)?;
+        }
+        return Ok(y);
+    }
+
+    // Fast path 2: device-native 1D & 2D Conv (`groups == 1`) via zero-sync GPU/CPU `im2col_2d` +
+    // single 2D GEMM (forward, dW, and dX all hit hardware 2D GEMM with zero host round-trip).
+    if (nd == 1 || nd == 2) && groups == 1 {
+        let (h_in, w_in) = if nd == 1 {
+            (1, in_spatial[0])
+        } else {
+            (in_spatial[0], in_spatial[1])
+        };
+        let (kh, kw) = if nd == 1 {
+            (1, k_spatial[0])
+        } else {
+            (k_spatial[0], k_spatial[1])
+        };
+        let (h_out, w_out) = if nd == 1 {
+            (1, out_spatial[0])
+        } else {
+            (out_spatial[0], out_spatial[1])
+        };
+        let (sh, sw) = if nd == 1 {
+            (1, stride[0])
+        } else {
+            (stride[0], stride[1])
+        };
+        let (ph, pw) = if nd == 1 {
+            (0, pad[0])
+        } else {
+            (pad[0], pad[1])
+        };
+        let (dh, dw) = if nd == 1 {
+            (1, dil[0])
+        } else {
+            (dil[0], dil[1])
+        };
+
+        let x4 = x.data().reshape([batch, c_in, h_in, w_in])?;
+        let col_t = x4.im2col_2d(kh, kw, h_out, w_out, sh, sw, ph, pw, dh, dw)?; // [C*K, N*out]
+        let w2d = weight.data().reshape([c_out, c_in * k_vol])?;
+        let y_cn = w2d.matmul(&col_t)?; // [C_out, N*out_vol]
+        let mut out_dims = Vec::with_capacity(nd + 2);
+        out_dims.push(batch);
+        out_dims.push(c_out);
+        out_dims.extend_from_slice(&out_spatial);
+        let mut y = y_cn
+            .reshape([c_out, batch, out_vol])?
+            .permute(&[1, 0, 2])?
+            .reshape(out_dims)?;
+        if let Some(b) = bias {
+            let mut b_shape = vec![1_usize; nd + 2];
+            b_shape[1] = c_out;
+            y = y.add(&b.data().reshape(b_shape)?)?;
+        }
+
+        let mut inputs_vec = vec![x.clone(), weight.clone()];
+        let has_bias = bias.is_some();
+        if let Some(b) = bias {
+            inputs_vec.push(b.clone());
+        }
+        let needs_grad = is_grad_enabled() && inputs_vec.iter().any(Variable::requires_grad);
+        let gnode = needs_grad.then(|| {
+            let x_req = x.requires_grad();
+            let w_req = weight.requires_grad();
+            let b_req = bias.is_some_and(Variable::requires_grad);
+            let x_dims = x.dims().to_vec();
+            let w_dims = weight.dims().to_vec();
+            Arc::new(GradNode::new(op_name, inputs_vec, move |g_out| {
+                let g_cn = g_out
+                    .data()
+                    .reshape([batch, c_out, out_vol])?
+                    .permute(&[1, 0, 2])?
+                    .reshape([c_out, batch * out_vol])?;
+                let gx = if x_req {
+                    let d_col = w2d.matmul_transposed(&g_cn, true, false)?;
+                    let dx = d_col
+                        .col2im_2d(
+                            batch, c_in, h_in, w_in, kh, kw, h_out, w_out, sh, sw, ph, pw, dh, dw,
+                        )?
+                        .reshape(x_dims.clone())?;
+                    Some(Variable::constant(dx))
+                } else {
+                    None
+                };
+                let gw = if w_req {
+                    let dw = g_cn
+                        .matmul_transposed(&col_t, false, true)?
+                        .reshape(w_dims.clone())?;
+                    Some(Variable::constant(dw))
+                } else {
+                    None
+                };
+                let mut out_grads = vec![gx, gw];
+                if has_bias {
+                    let gb = if b_req {
+                        Some(Variable::constant(g_cn.sum_dim(1, false)?))
+                    } else {
+                        None
+                    };
+                    out_grads.push(gb);
+                }
+                Ok(out_grads)
+            }))
+        });
+        return Ok(Variable::from_op(y, gnode));
+    }
+
+    // General fallback (3D conv and grouped conv): im2col + hardware batched GEMM over (batch,
+    // groups)
     let x_host = x.data().to_vec_f32()?;
     let col_vec = im2col_nd(
         &x_host,
@@ -641,411 +781,4 @@ pub fn conv_transpose2d<B: PrimBackend>(
     )
 }
 
-// ================================================================================================
-// Pooling (MaxPool2d, AvgPool2d, AdaptiveAvgPool2d) & Bilinear grid_sample_2d
-// ================================================================================================
-
-/// Differentiable 2D max pooling over `[N, C, H, W]`.
-///
-/// # Errors
-/// Propagates shape or execution errors.
-pub fn max_pool2d<B: PrimBackend>(
-    x: &Variable<B>,
-    kernel: (usize, usize),
-    stride: (usize, usize),
-    padding: (usize, usize),
-) -> Result<Variable<B>> {
-    if x.rank() != 4 {
-        return Err(AutogradError::InvalidGrad(
-            "max_pool2d expects 4D [N,C,H,W]".to_owned(),
-        ));
-    }
-    let (n, c, h, w) = (x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]);
-    let oh = conv_out_len(h, kernel.0, stride.0, padding.0, 1)?;
-    let ow = conv_out_len(w, kernel.1, stride.1, padding.1, 1)?;
-    let src = x.data().to_vec_f32()?;
-    let mut out = vec![0.0_f32; n * c * oh * ow];
-    let mut argmax_idx = vec![0_usize; n * c * oh * ow];
-
-    for b in 0..n {
-        for ch in 0..c {
-            let in_base = (b * c + ch) * h * w;
-            let out_base = (b * c + ch) * oh * ow;
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    let mut best = f32::NEG_INFINITY;
-                    let mut best_i = in_base;
-                    for ky in 0..kernel.0 {
-                        let iy = (oy * stride.0 + ky) as isize - (padding.0 as isize);
-                        if iy < 0 || (iy as usize) >= h {
-                            continue;
-                        }
-                        for kx in 0..kernel.1 {
-                            let ix = (ox * stride.1 + kx) as isize - (padding.1 as isize);
-                            if ix < 0 || (ix as usize) >= w {
-                                continue;
-                            }
-                            let idx = in_base + (iy as usize) * w + (ix as usize);
-                            if src[idx] > best {
-                                best = src[idx];
-                                best_i = idx;
-                            }
-                        }
-                    }
-                    let oidx = out_base + oy * ow + ox;
-                    out[oidx] = best;
-                    argmax_idx[oidx] = best_i;
-                }
-            }
-        }
-    }
-    let y = Tensor::from_slice_f32(x.device(), &out, [n, c, oh, ow])?;
-    let gnode = (is_grad_enabled() && x.requires_grad()).then(|| {
-        let in_numel = n * c * h * w;
-        let in_dims = x.dims().to_vec();
-        Arc::new(GradNode::new("max_pool2d", vec![x.clone()], move |g| {
-            let gv = g.data().to_vec_f32()?;
-            let mut dx = vec![0.0_f32; in_numel];
-            for (&src_i, &grad_v) in argmax_idx.iter().zip(&gv) {
-                dx[src_i] += grad_v;
-            }
-            Ok(vec![Some(Variable::constant(Tensor::from_slice_f32(
-                g.device(),
-                &dx,
-                in_dims.clone(),
-            )?))])
-        }))
-    });
-    Ok(Variable::from_op(y, gnode))
-}
-
-/// Differentiable 2D average pooling over `[N, C, H, W]`.
-///
-/// # Errors
-/// Propagates shape or execution errors.
-pub fn avg_pool2d<B: PrimBackend>(
-    x: &Variable<B>,
-    kernel: (usize, usize),
-    stride: (usize, usize),
-    padding: (usize, usize),
-) -> Result<Variable<B>> {
-    if x.rank() != 4 {
-        return Err(AutogradError::InvalidGrad(
-            "avg_pool2d expects 4D [N,C,H,W]".to_owned(),
-        ));
-    }
-    let (n, c, h, w) = (x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]);
-    let oh = conv_out_len(h, kernel.0, stride.0, padding.0, 1)?;
-    let ow = conv_out_len(w, kernel.1, stride.1, padding.1, 1)?;
-    let denom = (kernel.0 * kernel.1) as f32;
-    let src = x.data().to_vec_f32()?;
-    let mut out = vec![0.0_f32; n * c * oh * ow];
-    for b in 0..n {
-        for ch in 0..c {
-            let in_base = (b * c + ch) * h * w;
-            let out_base = (b * c + ch) * oh * ow;
-            for oy in 0..oh {
-                for ox in 0..ow {
-                    let mut sum = 0.0_f32;
-                    for ky in 0..kernel.0 {
-                        let iy = (oy * stride.0 + ky) as isize - (padding.0 as isize);
-                        if iy < 0 || (iy as usize) >= h {
-                            continue;
-                        }
-                        for kx in 0..kernel.1 {
-                            let ix = (ox * stride.1 + kx) as isize - (padding.1 as isize);
-                            if ix < 0 || (ix as usize) >= w {
-                                continue;
-                            }
-                            sum += src[in_base + (iy as usize) * w + (ix as usize)];
-                        }
-                    }
-                    out[out_base + oy * ow + ox] = sum / denom;
-                }
-            }
-        }
-    }
-    let y = Tensor::from_slice_f32(x.device(), &out, [n, c, oh, ow])?;
-    let gnode = (is_grad_enabled() && x.requires_grad()).then(|| {
-        let in_dims = x.dims().to_vec();
-        Arc::new(GradNode::new("avg_pool2d", vec![x.clone()], move |g| {
-            let gv = g.data().to_vec_f32()?;
-            let mut dx = vec![0.0_f32; n * c * h * w];
-            for b in 0..n {
-                for ch in 0..c {
-                    let in_base = (b * c + ch) * h * w;
-                    let out_base = (b * c + ch) * oh * ow;
-                    for oy in 0..oh {
-                        for ox in 0..ow {
-                            let share = gv[out_base + oy * ow + ox] / denom;
-                            for ky in 0..kernel.0 {
-                                let iy = (oy * stride.0 + ky) as isize - (padding.0 as isize);
-                                if iy < 0 || (iy as usize) >= h {
-                                    continue;
-                                }
-                                for kx in 0..kernel.1 {
-                                    let ix = (ox * stride.1 + kx) as isize - (padding.1 as isize);
-                                    if ix < 0 || (ix as usize) >= w {
-                                        continue;
-                                    }
-                                    dx[in_base + (iy as usize) * w + (ix as usize)] += share;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Ok(vec![Some(Variable::constant(Tensor::from_slice_f32(
-                g.device(),
-                &dx,
-                in_dims.clone(),
-            )?))])
-        }))
-    });
-    Ok(Variable::from_op(y, gnode))
-}
-
-/// Differentiable 2D adaptive average pooling (`[N, C, H, W] -> [N, C, out_h, out_w]`).
-///
-/// # Errors
-/// Propagates shape or execution errors.
-pub fn adaptive_avg_pool2d<B: PrimBackend>(
-    x: &Variable<B>,
-    out_size: (usize, usize),
-) -> Result<Variable<B>> {
-    if x.rank() != 4 || out_size.0 == 0 || out_size.1 == 0 {
-        return Err(AutogradError::InvalidGrad(
-            "adaptive_avg_pool2d expects 4D [N,C,H,W] and non-zero out_size".to_owned(),
-        ));
-    }
-    let (n, c, h, w) = (x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]);
-    let (oh, ow) = out_size;
-    let src = x.data().to_vec_f32()?;
-    let mut out = vec![0.0_f32; n * c * oh * ow];
-    for b in 0..n {
-        for ch in 0..c {
-            let in_base = (b * c + ch) * h * w;
-            let out_base = (b * c + ch) * oh * ow;
-            for oy in 0..oh {
-                let y0 = (oy * h) / oh;
-                let y1 = ((oy + 1) * h).div_ceil(oh);
-                for ox in 0..ow {
-                    let x0 = (ox * w) / ow;
-                    let x1 = ((ox + 1) * w).div_ceil(ow);
-                    let mut sum = 0.0_f32;
-                    for iy in y0..y1 {
-                        for ix in x0..x1 {
-                            sum += src[in_base + iy * w + ix];
-                        }
-                    }
-                    out[out_base + oy * ow + ox] = sum / (((y1 - y0) * (x1 - x0)) as f32);
-                }
-            }
-        }
-    }
-    let y = Tensor::from_slice_f32(x.device(), &out, [n, c, oh, ow])?;
-    let gnode = (is_grad_enabled() && x.requires_grad()).then(|| {
-        let in_dims = x.dims().to_vec();
-        Arc::new(GradNode::new(
-            "adaptive_avg_pool2d",
-            vec![x.clone()],
-            move |g| {
-                let gv = g.data().to_vec_f32()?;
-                let mut dx = vec![0.0_f32; n * c * h * w];
-                for b in 0..n {
-                    for ch in 0..c {
-                        let in_base = (b * c + ch) * h * w;
-                        let out_base = (b * c + ch) * oh * ow;
-                        for oy in 0..oh {
-                            let y0 = (oy * h) / oh;
-                            let y1 = ((oy + 1) * h).div_ceil(oh);
-                            for ox in 0..ow {
-                                let x0 = (ox * w) / ow;
-                                let x1 = ((ox + 1) * w).div_ceil(ow);
-                                let share =
-                                    gv[out_base + oy * ow + ox] / (((y1 - y0) * (x1 - x0)) as f32);
-                                for iy in y0..y1 {
-                                    for ix in x0..x1 {
-                                        dx[in_base + iy * w + ix] += share;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                Ok(vec![Some(Variable::constant(Tensor::from_slice_f32(
-                    g.device(),
-                    &dx,
-                    in_dims.clone(),
-                )?))])
-            },
-        ))
-    });
-    Ok(Variable::from_op(y, gnode))
-}
-
-/// Differentiable bilinear 2D `grid_sample` (`input: [N, C, H, W]`, `grid: [N, H_out, W_out, 2]`
-/// in `[-1, 1]`, zero-padding outside bounds) with exact gradients to BOTH `input` and `grid`.
-///
-/// # Errors
-/// Propagates shape or execution errors.
-pub fn grid_sample_2d<B: PrimBackend>(
-    input: &Variable<B>,
-    grid: &Variable<B>,
-    align_corners: bool,
-) -> Result<Variable<B>> {
-    if input.rank() != 4
-        || grid.rank() != 4
-        || grid.dims()[0] != input.dims()[0]
-        || grid.dims()[3] != 2
-    {
-        return Err(AutogradError::InvalidGrad(format!(
-            "grid_sample_2d expects input [N,C,H,W] and grid [N,Ho,Wo,2], got {:?} and {:?}",
-            input.dims(),
-            grid.dims()
-        )));
-    }
-    let (n, c, ih, iw) = (
-        input.dims()[0],
-        input.dims()[1],
-        input.dims()[2],
-        input.dims()[3],
-    );
-    let (oh, ow) = (grid.dims()[1], grid.dims()[2]);
-    let inp_h = input.data().to_vec_f32()?;
-    let grid_h = grid.data().to_vec_f32()?;
-
-    let unnorm = move |coord: f32, size: usize| -> (f32, f32) {
-        if align_corners {
-            let mult = 0.5 * ((size.saturating_sub(1)) as f32);
-            ((coord + 1.0) * mult, mult)
-        } else {
-            let mult = 0.5 * (size as f32);
-            ((coord + 1.0) * mult - 0.5, mult)
-        }
-    };
-
-    let mut out = vec![0.0_f32; n * c * oh * ow];
-    for b in 0..n {
-        for oy in 0..oh {
-            for ox in 0..ow {
-                let g_off = ((b * oh + oy) * ow + ox) * 2;
-                let (ix, _) = unnorm(grid_h[g_off], iw);
-                let (iy, _) = unnorm(grid_h[g_off + 1], ih);
-                let ix0 = ix.floor() as isize;
-                let iy0 = iy.floor() as isize;
-                let ix1 = ix0 + 1;
-                let iy1 = iy0 + 1;
-                let wx1 = ix - (ix0 as f32);
-                let wy1 = iy - (iy0 as f32);
-                let wx0 = 1.0 - wx1;
-                let wy0 = 1.0 - wy1;
-                let sample = |ch: usize, y: isize, x: isize| -> f32 {
-                    if y >= 0 && (y as usize) < ih && x >= 0 && (x as usize) < iw {
-                        inp_h[((b * c + ch) * ih + y as usize) * iw + x as usize]
-                    } else {
-                        0.0
-                    }
-                };
-                for ch in 0..c {
-                    let v = wy0 * wx0 * sample(ch, iy0, ix0)
-                        + wy0 * wx1 * sample(ch, iy0, ix1)
-                        + wy1 * wx0 * sample(ch, iy1, ix0)
-                        + wy1 * wx1 * sample(ch, iy1, ix1);
-                    out[((b * c + ch) * oh + oy) * ow + ox] = v;
-                }
-            }
-        }
-    }
-    let y = Tensor::from_slice_f32(input.device(), &out, [n, c, oh, ow])?;
-    let gnode = (is_grad_enabled() && (input.requires_grad() || grid.requires_grad())).then(|| {
-        let in_req = input.requires_grad();
-        let gr_req = grid.requires_grad();
-        let in_dims = input.dims().to_vec();
-        let gr_dims = grid.dims().to_vec();
-        Arc::new(GradNode::new(
-            "grid_sample_2d",
-            vec![input.clone(), grid.clone()],
-            move |g_out| {
-                let gv = g_out.data().to_vec_f32()?;
-                let mut d_inp = if in_req {
-                    vec![0.0_f32; n * c * ih * iw]
-                } else {
-                    Vec::new()
-                };
-                let mut d_grid = if gr_req {
-                    vec![0.0_f32; n * oh * ow * 2]
-                } else {
-                    Vec::new()
-                };
-                for b in 0..n {
-                    for oy in 0..oh {
-                        for ox in 0..ow {
-                            let g_off = ((b * oh + oy) * ow + ox) * 2;
-                            let (ix, d_ix_dgx) = unnorm(grid_h[g_off], iw);
-                            let (iy, d_iy_dgy) = unnorm(grid_h[g_off + 1], ih);
-                            let ix0 = ix.floor() as isize;
-                            let iy0 = iy.floor() as isize;
-                            let ix1 = ix0 + 1;
-                            let iy1 = iy0 + 1;
-                            let wx1 = ix - (ix0 as f32);
-                            let wy1 = iy - (iy0 as f32);
-                            let wx0 = 1.0 - wx1;
-                            let wy0 = 1.0 - wy1;
-                            let mut gx_acc = 0.0_f32;
-                            let mut gy_acc = 0.0_f32;
-                            for ch in 0..c {
-                                let go = gv[((b * c + ch) * oh + oy) * ow + ox];
-                                let in_base = (b * c + ch) * ih * iw;
-                                let mut get_v = |y: isize, x: isize, w_in: f32| -> f32 {
-                                    if y >= 0 && (y as usize) < ih && x >= 0 && (x as usize) < iw {
-                                        let idx = in_base + (y as usize) * iw + x as usize;
-                                        if in_req {
-                                            d_inp[idx] += go * w_in;
-                                        }
-                                        inp_h[idx]
-                                    } else {
-                                        0.0
-                                    }
-                                };
-                                let v00 = get_v(iy0, ix0, wy0 * wx0);
-                                let v01 = get_v(iy0, ix1, wy0 * wx1);
-                                let v10 = get_v(iy1, ix0, wy1 * wx0);
-                                let v11 = get_v(iy1, ix1, wy1 * wx1);
-                                if gr_req {
-                                    gx_acc += go * (wy0 * (v01 - v00) + wy1 * (v11 - v10));
-                                    gy_acc += go * (wx0 * (v10 - v00) + wx1 * (v11 - v01));
-                                }
-                            }
-                            if gr_req {
-                                d_grid[g_off] = gx_acc * d_ix_dgx;
-                                d_grid[g_off + 1] = gy_acc * d_iy_dgy;
-                            }
-                        }
-                    }
-                }
-                let gi = if in_req {
-                    Some(Variable::constant(Tensor::from_slice_f32(
-                        g_out.device(),
-                        &d_inp,
-                        in_dims.clone(),
-                    )?))
-                } else {
-                    None
-                };
-                let gg = if gr_req {
-                    Some(Variable::constant(Tensor::from_slice_f32(
-                        g_out.device(),
-                        &d_grid,
-                        gr_dims.clone(),
-                    )?))
-                } else {
-                    None
-                };
-                Ok(vec![gi, gg])
-            },
-        ))
-    });
-    let _ = DType::F32;
-    Ok(Variable::from_op(y, gnode))
-}
+pub use crate::pool_grid::{adaptive_avg_pool2d, avg_pool2d, grid_sample_2d, max_pool2d};

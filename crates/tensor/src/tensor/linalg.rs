@@ -54,6 +54,46 @@ impl<B: PrimBackend> Tensor<B> {
         }
         let batch_shape = Shape::broadcast(&self.dims()[..a_r - 2], &rhs.dims()[..b_r - 2])?;
         let batch_size = batch_shape.numel();
+        let orig_dtype = self.dtype;
+
+        // Zero-copy 2D flatten fast path: `[B1, ..., M, K] @ [K, N]` (or `[N, K]^T`) avoids
+        // physically broadcasting `rhs` `batch_size` times and routes directly to a single 2D
+        // hardware GEMM (Metal 4 NAX / CUDA cuBLASLt / CPU AMX).
+        if b_r == 2 && a_r >= 3 && !trans_a {
+            let a_c = if self.dtype == DType::F32 {
+                self.contiguous()?
+            } else {
+                self.to_dtype(DType::F32)?.contiguous()?
+            };
+            let b_c = if rhs.dtype == DType::F32 {
+                rhs.contiguous()?
+            } else {
+                rhs.to_dtype(DType::F32)?.contiguous()?
+            };
+            let m_flat = batch_size * m;
+            let mut out_dims = batch_shape.dims().to_vec();
+            out_dims.push(m);
+            out_dims.push(n);
+            let c = Self::alloc_uninit(&self.device, out_dims, DType::F32)?;
+            self.device.enqueue(QueuedPrim::Bmm {
+                a: Arc::clone(&a_c.storage),
+                b: Arc::clone(&b_c.storage),
+                c: Arc::clone(&c.storage),
+                batch_size: 1,
+                m: m_flat,
+                n,
+                k: ka,
+                trans_a: false,
+                trans_b,
+                alpha: 1.0,
+                beta: 0.0,
+            })?;
+            return if orig_dtype == DType::F32 {
+                Ok(c)
+            } else {
+                c.to_dtype(orig_dtype)
+            };
+        }
 
         let mut a_bcast_dims = batch_shape.dims().to_vec();
         a_bcast_dims.push(self.dims()[a_r - 2]);
@@ -62,7 +102,6 @@ impl<B: PrimBackend> Tensor<B> {
         b_bcast_dims.push(rhs.dims()[b_r - 2]);
         b_bcast_dims.push(rhs.dims()[b_r - 1]);
 
-        let orig_dtype = self.dtype;
         let a_c = if self.dtype == DType::F32 {
             self.broadcast_to(&a_bcast_dims)?.contiguous()?
         } else {
@@ -153,6 +192,127 @@ impl<B: PrimBackend> Tensor<B> {
             )));
         }
         self.matmul_transposed(rhs, false, false)
+    }
+
+    /// Device-native 2D (or 1D with `h=1, kh=1`) `im2col`:
+    /// `self: [N, C_in, H_in, W_in]` -> `[C_in * Kh * Kw, N * H_out * W_out]`.
+    ///
+    /// Executes entirely on the target device (Metal / CUDA / multithreaded CPU) with zero
+    /// GPU-to-CPU synchronization.
+    ///
+    /// # Errors
+    /// Returns [`TensorError::Shape`] if `self` is not 4D.
+    #[allow(clippy::too_many_arguments)]
+    pub fn im2col_2d(
+        &self,
+        kh: usize,
+        kw: usize,
+        h_out: usize,
+        w_out: usize,
+        sh: usize,
+        sw: usize,
+        ph: usize,
+        pw: usize,
+        dh: usize,
+        dw: usize,
+    ) -> Result<Self> {
+        if self.rank() != 4 {
+            return Err(TensorError::Shape(format!(
+                "im2col_2d expects 4D [N, C, H, W], got {:?}",
+                self.dims()
+            )));
+        }
+        let (batch, c_in, h_in, w_in) = (
+            self.dims()[0],
+            self.dims()[1],
+            self.dims()[2],
+            self.dims()[3],
+        );
+        let x_c = if self.dtype == DType::F32 {
+            self.contiguous()?
+        } else {
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        let col = Self::alloc_uninit(
+            &self.device,
+            [c_in * kh * kw, batch * h_out * w_out],
+            DType::F32,
+        )?;
+        self.device.enqueue(QueuedPrim::Im2Col2d {
+            x: Arc::clone(&x_c.storage),
+            col: Arc::clone(&col.storage),
+            batch,
+            c_in,
+            h_in,
+            w_in,
+            kh,
+            kw,
+            h_out,
+            w_out,
+            sh,
+            sw,
+            ph,
+            pw,
+            dh,
+            dw,
+        })?;
+        Ok(col)
+    }
+
+    /// Device-native zero-atomic gather `col2im`:
+    /// `self: [C_in * Kh * Kw, N * H_out * W_out]` -> `[N, C_in, H_in, W_in]`.
+    ///
+    /// # Errors
+    /// Returns [`TensorError::Shape`] if `self` is not 2D.
+    #[allow(clippy::too_many_arguments)]
+    pub fn col2im_2d(
+        &self,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        kh: usize,
+        kw: usize,
+        h_out: usize,
+        w_out: usize,
+        sh: usize,
+        sw: usize,
+        ph: usize,
+        pw: usize,
+        dh: usize,
+        dw: usize,
+    ) -> Result<Self> {
+        if self.rank() != 2 {
+            return Err(TensorError::Shape(format!(
+                "col2im_2d expects 2D [C*Kh*Kw, N*H_out*W_out], got {:?}",
+                self.dims()
+            )));
+        }
+        let col_c = if self.dtype == DType::F32 {
+            self.contiguous()?
+        } else {
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        let dx = Self::alloc_uninit(&self.device, [batch, c_in, h_in, w_in], DType::F32)?;
+        self.device.enqueue(QueuedPrim::Col2Im2d {
+            col: Arc::clone(&col_c.storage),
+            dx: Arc::clone(&dx.storage),
+            batch,
+            c_in,
+            h_in,
+            w_in,
+            kh,
+            kw,
+            h_out,
+            w_out,
+            sh,
+            sw,
+            ph,
+            pw,
+            dh,
+            dw,
+        })?;
+        Ok(dx)
     }
 
     /// General Einstein summation (`einsum`, e.g. `"bij,bjk->bik"`, `"bhqd,bhkd->bhqk"`,

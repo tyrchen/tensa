@@ -1,17 +1,14 @@
 //! Primitive kernel encoding and batch dispatch (`clade:DES-504`).
 #![forbid(unsafe_code)]
 
-use tensa_core::{
-    Backend, CommandList, DType, DeviceKind, GemmDescriptor, GemmLayout, KernelEncoder,
-    KernelLibrary,
-};
+use tensa_core::{Backend, CommandList, DType, DeviceKind, KernelEncoder, KernelLibrary};
 
 use super::{
     BinaryOp, PhiloxMode, PrimOps, QueuedPrim, ReduceOp, UnaryOp,
     params::{
-        BinaryBroadcastParams, BmmParams, GatherParams, IndexSelectParams, PhiloxParams,
-        ReduceParams, SoftmaxParams, StridedCopyParams, UnaryParams, WhereParams, pack_dims,
-        to_u32,
+        BinaryBroadcastParams, GatherParams, IndexSelectParams, PhiloxParams, ReduceParams,
+        SoftmaxParams, StridedCopyParams, UnaryParams, WhereParams, detect_binary_fast_mode,
+        pack_dims, to_u32,
     },
 };
 use crate::{
@@ -32,6 +29,7 @@ impl<B: Backend> PrimOps<B> {
             unary_f32: lib.kernel("prim_unary_f32")?,
             binary_f32: lib.kernel("prim_binary_f32")?,
             reduce_f32: lib.kernel("prim_reduce_f32")?,
+            reduce_inner1_f32: lib.kernel("prim_reduce_inner1_f32").ok(),
             softmax_f32: lib.kernel("prim_softmax_f32")?,
             where_f32: lib.kernel("prim_where_f32")?,
             cast_f32_to_bf16: lib.kernel("prim_cast_f32_to_bf16")?,
@@ -43,6 +41,12 @@ impl<B: Backend> PrimOps<B> {
             scatter_add_f32: lib.kernel("prim_scatter_add_f32")?,
             gather_f32: lib.kernel("prim_gather_f32")?,
             bmm_f32: lib.kernel("prim_bmm_f32")?,
+            bmm_nax_nn_f32: lib.kernel("prim_bmm_nax_nn_f32").ok(),
+            bmm_nax_nt_f32: lib.kernel("prim_bmm_nax_nt_f32").ok(),
+            bmm_nax_tn_f32: lib.kernel("prim_bmm_nax_tn_f32").ok(),
+            bmm_nax_tt_f32: lib.kernel("prim_bmm_nax_tt_f32").ok(),
+            im2col_2d_f32: lib.kernel("prim_im2col_2d_f32")?,
+            col2im_2d_f32: lib.kernel("prim_col2im_2d_f32")?,
         })
     }
 
@@ -226,6 +230,78 @@ impl<B: Backend> PrimOps<B> {
                 *alpha,
                 *beta,
             ),
+            QueuedPrim::Im2Col2d {
+                x,
+                col,
+                batch,
+                c_in,
+                h_in,
+                w_in,
+                kh,
+                kw,
+                h_out,
+                w_out,
+                sh,
+                sw,
+                ph,
+                pw,
+                dh,
+                dw,
+            } => self.encode_im2col_2d_f32(
+                cmd,
+                x.view()?,
+                col.view()?,
+                *batch,
+                *c_in,
+                *h_in,
+                *w_in,
+                *kh,
+                *kw,
+                *h_out,
+                *w_out,
+                *sh,
+                *sw,
+                *ph,
+                *pw,
+                *dh,
+                *dw,
+            ),
+            QueuedPrim::Col2Im2d {
+                col,
+                dx,
+                batch,
+                c_in,
+                h_in,
+                w_in,
+                kh,
+                kw,
+                h_out,
+                w_out,
+                sh,
+                sw,
+                ph,
+                pw,
+                dh,
+                dw,
+            } => self.encode_col2im_2d_f32(
+                cmd,
+                col.view()?,
+                dx.view()?,
+                *batch,
+                *c_in,
+                *h_in,
+                *w_in,
+                *kh,
+                *kw,
+                *h_out,
+                *w_out,
+                *sh,
+                *sw,
+                *ph,
+                *pw,
+                *dh,
+                *dw,
+            ),
         }
     }
 
@@ -345,19 +421,20 @@ impl<B: Backend> PrimOps<B> {
         if numel == 0 {
             return Ok(());
         }
-        let is_contig_same = u32::from(a_layout.is_contiguous() && b_layout.is_contiguous());
+        let mut b_strides = pack_dims(b_layout.strides(), "b_strides")?;
+        let (fast_mode, pad0, pad1) = detect_binary_fast_mode(a_layout, b_layout, &mut b_strides);
         let params = BinaryBroadcastParams {
             numel: to_u32(numel, "numel")?,
             rank: to_u32(a_layout.rank(), "rank")?,
             op: op as u32,
-            is_contig_same,
+            is_contig_same: fast_mode,
             a_offset: to_u32(a_layout.offset_elems(), "a_offset")?,
             b_offset: to_u32(b_layout.offset_elems(), "b_offset")?,
-            _pad0: 0,
-            _pad1: 0,
+            _pad0: pad0,
+            _pad1: pad1,
             shape: pack_dims(a_layout.dims(), "shape")?,
             a_strides: pack_dims(a_layout.strides(), "a_strides")?,
-            b_strides: pack_dims(b_layout.strides(), "b_strides")?,
+            b_strides,
         };
         batch.set_kernel(&self.binary_f32)?;
         batch.set_buffer(0, a)?;
@@ -422,11 +499,22 @@ impl<B: Backend> PrimOps<B> {
             inner: to_u32(inner, "inner")?,
             op: op as u32,
         };
+        if inner == 1
+            && reduce_len >= 32
+            && backend.caps().kind != DeviceKind::Cpu
+            && let Some(ref k_inner1) = self.reduce_inner1_f32
+        {
+            batch.set_kernel(k_inner1)?;
+            batch.set_buffer(0, src)?;
+            batch.set_buffer(1, dst)?;
+            batch.set_bytes(2, &params)?;
+            batch.dispatch_threadgroups((outer, 1, 1), (128, 1, 1))?;
+            return Ok(());
+        }
         batch.set_kernel(&self.reduce_f32)?;
         batch.set_buffer(0, src)?;
         batch.set_buffer(1, dst)?;
         batch.set_bytes(2, &params)?;
-        let _ = backend;
         batch.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
         Ok(())
     }
@@ -861,116 +949,6 @@ impl<B: Backend> PrimOps<B> {
             &mut batch, src, indices, dst, outer, src_dim, idx_dim, inner,
         )?;
         batch.commit_and_wait()?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn encode_bmm_f32(
-        &self,
-        backend: &B,
-        cmd: &mut B::Batch,
-        a: B::View<'_>,
-        b: B::View<'_>,
-        c: B::View<'_>,
-        batch_size: usize,
-        m: usize,
-        n: usize,
-        k: usize,
-        trans_a: bool,
-        trans_b: bool,
-        alpha: f32,
-        beta: f32,
-    ) -> Result<()> {
-        if batch_size == 0 || m == 0 || n == 0 {
-            return Ok(());
-        }
-        let params = BmmParams {
-            batch: to_u32(batch_size, "batch")?,
-            m: to_u32(m, "m")?,
-            n: to_u32(n, "n")?,
-            k: to_u32(k, "k")?,
-            trans_a: u32::from(trans_a),
-            trans_b: u32::from(trans_b),
-            alpha,
-            beta,
-        };
-        let gemm_layout = match (trans_a, trans_b) {
-            (false, true) => Some(GemmLayout::Nt),
-            (false, false) => Some(GemmLayout::Nn),
-            (true, false) => Some(GemmLayout::Tn),
-            (true, true) => None,
-        };
-        let mut used_vendor = false;
-        if batch_size == 1
-            && let Some(layout) = gemm_layout
-        {
-            let desc = GemmDescriptor {
-                layout,
-                in_dtype: DType::F32,
-                out_dtype: DType::F32,
-                m,
-                n,
-                k,
-                alpha,
-                beta,
-            };
-            used_vendor =
-                cmd.try_encode_gemm(B::reborrow(a), B::reborrow(b), None, B::reborrow(c), desc)?;
-        }
-        if !used_vendor {
-            cmd.set_kernel(&self.bmm_f32)?;
-            cmd.set_buffer(0, a)?;
-            cmd.set_buffer(1, b)?;
-            cmd.set_buffer(2, c)?;
-            cmd.set_bytes(3, &params)?;
-            if backend.caps().kind == DeviceKind::Metal {
-                // Apple Silicon hardware `simdgroup_float8x8` 32x32x16 tiled GEMM (4 simdgroups)
-                let gx = n.div_ceil(32);
-                let gy = m.div_ceil(32);
-                cmd.dispatch_threadgroups((gx, gy, batch_size), (128, 1, 1))?;
-            } else {
-                let gx = n.div_ceil(16);
-                let gy = m.div_ceil(16);
-                cmd.dispatch_threadgroups((gx, gy, batch_size), (16, 16, 1))?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Batched FP32 matrix multiply: `C[b, m, n] = beta * C + alpha * op(A[b]) @ op(B[b])`.
-    ///
-    /// On CUDA (`batch == 1` with `NN`/`NT`/`TN`), transparently accelerates through
-    /// [`KernelEncoder::try_encode_gemm`] (`cuBLASLt` Tensor Cores / TF32); on Apple Metal, runs
-    /// the hardware `simdgroup_float8x8` 32x32x16 matrix kernel; on CPU, dispatches directly to
-    /// `tensa_cpu::sgemm_f32` (Apple Accelerate AMX / `faer` 0.24).
-    ///
-    /// # Errors
-    ///
-    /// Propagates execution errors.
-    #[allow(clippy::too_many_arguments)]
-    pub fn bmm_f32(
-        &self,
-        backend: &B,
-        a: B::View<'_>,
-        b: B::View<'_>,
-        c: B::View<'_>,
-        batch_size: usize,
-        m: usize,
-        n: usize,
-        k: usize,
-        trans_a: bool,
-        trans_b: bool,
-        alpha: f32,
-        beta: f32,
-    ) -> Result<()> {
-        if batch_size == 0 || m == 0 || n == 0 {
-            return Ok(());
-        }
-        let mut cmd = backend.begin_batch()?;
-        self.encode_bmm_f32(
-            backend, &mut cmd, a, b, c, batch_size, m, n, k, trans_a, trans_b, alpha, beta,
-        )?;
-        cmd.commit_and_wait()?;
         Ok(())
     }
 }

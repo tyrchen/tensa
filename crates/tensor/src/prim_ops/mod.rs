@@ -4,6 +4,7 @@
 
 mod cpu_kernels;
 mod dispatch;
+mod matmul_conv;
 mod params;
 
 use std::sync::Arc;
@@ -149,6 +150,7 @@ pub struct PrimOps<B: Backend> {
     pub(crate) unary_f32: B::Kernel,
     pub(crate) binary_f32: B::Kernel,
     pub(crate) reduce_f32: B::Kernel,
+    pub(crate) reduce_inner1_f32: Option<B::Kernel>,
     pub(crate) softmax_f32: B::Kernel,
     pub(crate) where_f32: B::Kernel,
     pub(crate) cast_f32_to_bf16: B::Kernel,
@@ -160,6 +162,12 @@ pub struct PrimOps<B: Backend> {
     pub(crate) scatter_add_f32: B::Kernel,
     pub(crate) gather_f32: B::Kernel,
     pub(crate) bmm_f32: B::Kernel,
+    pub(crate) bmm_nax_nn_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_nt_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_tn_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_tt_f32: Option<B::Kernel>,
+    pub(crate) im2col_2d_f32: B::Kernel,
+    pub(crate) col2im_2d_f32: B::Kernel,
 }
 
 /// Owned queued GPU primitive command retaining `Arc<PooledBuffer<B>>` references until the
@@ -264,6 +272,42 @@ pub(crate) enum QueuedPrim<B: Backend> {
         trans_b: bool,
         alpha: f32,
         beta: f32,
+    },
+    Im2Col2d {
+        x: Arc<PooledBuffer<B>>,
+        col: Arc<PooledBuffer<B>>,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        kh: usize,
+        kw: usize,
+        h_out: usize,
+        w_out: usize,
+        sh: usize,
+        sw: usize,
+        ph: usize,
+        pw: usize,
+        dh: usize,
+        dw: usize,
+    },
+    Col2Im2d {
+        col: Arc<PooledBuffer<B>>,
+        dx: Arc<PooledBuffer<B>>,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        kh: usize,
+        kw: usize,
+        h_out: usize,
+        w_out: usize,
+        sh: usize,
+        sw: usize,
+        ph: usize,
+        pw: usize,
+        dh: usize,
+        dw: usize,
     },
 }
 

@@ -8,6 +8,7 @@ pub mod conv_pool;
 pub mod custom;
 pub mod error;
 pub mod norm_seq;
+pub mod pool_grid;
 pub mod variable;
 
 pub use context::{GradModeGuard, enable_grad, is_grad_enabled, no_grad, set_grad_enabled};

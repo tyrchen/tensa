@@ -4,7 +4,7 @@
 
 use crate::{
     error::{Result, TensorError},
-    layout::MAX_RANK,
+    layout::{Layout, MAX_RANK},
 };
 
 #[repr(C)]
@@ -122,6 +122,27 @@ pub(crate) struct BmmParams {
     pub(crate) beta: f32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Im2Col2dParams {
+    pub(crate) batch: u32,
+    pub(crate) c_in: u32,
+    pub(crate) h_in: u32,
+    pub(crate) w_in: u32,
+    pub(crate) kh: u32,
+    pub(crate) kw: u32,
+    pub(crate) h_out: u32,
+    pub(crate) w_out: u32,
+    pub(crate) sh: u32,
+    pub(crate) sw: u32,
+    pub(crate) ph: u32,
+    pub(crate) pw: u32,
+    pub(crate) dh: u32,
+    pub(crate) dw: u32,
+    pub(crate) _pad0: u32,
+    pub(crate) _pad1: u32,
+}
+
 pub(crate) fn to_u32(v: usize, name: &str) -> Result<u32> {
     u32::try_from(v)
         .map_err(|_| TensorError::Shape(format!("{name}={v} exceeds u32 GPU kernel limit")))
@@ -139,4 +160,104 @@ pub(crate) fn pack_dims(dims: &[usize], name: &str) -> Result<[u32; MAX_RANK]> {
         out[i] = to_u32(d, name)?;
     }
     Ok(out)
+}
+
+/// Detects zero-division broadcast fast paths when `a_layout` is contiguous:
+/// - `1`: both `a` and `b` are contiguous (`a[i] op b[i]`)
+/// - `2`: trailing contiguous broadcast (`a[outer, inner] op b[inner]`), `_pad0 = inner`
+/// - `3`: row-scalar broadcast (`a[outer, inner] op b[outer, 1]`), `_pad0 = inner`
+/// - `4`: middle-axis broadcast (`a[B, S, D] op b[B, 1, D]`, incl. strided narrow rows), `_pad0 =
+///   D`, `_pad1 = S`, `b_strides[0] = outer_b_stride`
+/// - `0`: general N-D strided broadcast
+pub(crate) fn detect_binary_fast_mode(
+    a_layout: &Layout,
+    b_layout: &Layout,
+    b_strides_out: &mut [u32; MAX_RANK],
+) -> (u32, u32, u32) {
+    if !a_layout.is_contiguous() {
+        return (0, 0, 0);
+    }
+    if b_layout.is_contiguous() {
+        return (1, 0, 0);
+    }
+    let dims = a_layout.dims();
+    let bs = b_layout.strides();
+    let rank = dims.len();
+    if rank == 0 {
+        return (0, 0, 0);
+    }
+
+    // Check Mode 2: leading zero strides (for dims > 1), contiguous suffix of size `inner`.
+    let mut expected_stride = 1_usize;
+    let mut suffix_start = rank;
+    for d in (0..rank).rev() {
+        if dims[d] == 1 {
+            suffix_start = d;
+            continue;
+        }
+        if bs[d] == expected_stride {
+            expected_stride *= dims[d];
+            suffix_start = d;
+        } else {
+            break;
+        }
+    }
+    if (0..suffix_start).all(|d| dims[d] == 1 || bs[d] == 0) {
+        let inner: usize = dims[suffix_start..].iter().product();
+        if let Ok(inner_u32) = u32::try_from(inner)
+            && inner_u32 > 0
+        {
+            return (2, inner_u32, 0);
+        }
+    }
+
+    // Check Mode 3: trailing zero strides (`inner`), contiguous leading axes (`outer`).
+    let mut zero_start = rank;
+    for d in (0..rank).rev() {
+        if dims[d] == 1 || bs[d] == 0 {
+            zero_start = d;
+        } else {
+            break;
+        }
+    }
+    if zero_start > 0 && zero_start < rank {
+        let mut exp_s = 1_usize;
+        let mut prefix_ok = true;
+        for d in (0..zero_start).rev() {
+            if dims[d] == 1 {
+                continue;
+            }
+            if bs[d] != exp_s {
+                prefix_ok = false;
+                break;
+            }
+            exp_s *= dims[d];
+        }
+        if prefix_ok {
+            let inner: usize = dims[zero_start..].iter().product();
+            if let Ok(inner_u32) = u32::try_from(inner)
+                && inner_u32 > 0
+            {
+                return (3, inner_u32, 0);
+            }
+        }
+    }
+
+    // Check Mode 4: `[B, S, D]` with `b_strides = [outer_stride, 0, 1]` (e.g. DiT adaLN narrow).
+    if rank == 3
+        && dims[0] > 1
+        && dims[1] > 1
+        && bs[1] == 0
+        && (dims[2] == 1 || bs[2] == 1)
+        && let (Ok(d_u32), Ok(s_u32), Ok(ostride_u32)) = (
+            u32::try_from(dims[2]),
+            u32::try_from(dims[1]),
+            u32::try_from(bs[0]),
+        )
+    {
+        b_strides_out[0] = ostride_u32;
+        return (4, d_u32, s_u32);
+    }
+
+    (0, 0, 0)
 }

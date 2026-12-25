@@ -96,6 +96,25 @@ struct BmmParams {
     float beta;
 };
 
+struct Im2Col2dParams {
+    uint batch;
+    uint c_in;
+    uint h_in;
+    uint w_in;
+    uint kh;
+    uint kw;
+    uint h_out;
+    uint w_out;
+    uint sh;
+    uint sw;
+    uint ph;
+    uint pw;
+    uint dh;
+    uint dw;
+    uint _pad0;
+    uint _pad1;
+};
+
 TENSA_KERNEL prim_strided_copy_f32(
     TENSA_GRID_PARAM,
     const float* src,
@@ -189,8 +208,35 @@ TENSA_KERNEL prim_binary_f32(
 ) {
     const uint gid = thread_position_in_grid().x;
     if (gid >= p.numel) return;
-    if (p.is_contig_same != 0u) {
+    if (p.is_contig_same == 1u) {
         dst[gid] = prim_eval_binary(__ldg(a + p.a_offset + gid), __ldg(b + p.b_offset + gid), p.op);
+        return;
+    }
+    if (p.is_contig_same == 2u) {
+        const uint inner = p._pad0;
+        dst[gid] = prim_eval_binary(
+            __ldg(a + p.a_offset + gid),
+            __ldg(b + p.b_offset + (gid % inner)),
+            p.op
+        );
+        return;
+    }
+    if (p.is_contig_same == 3u) {
+        const uint inner = p._pad0;
+        dst[gid] = prim_eval_binary(
+            __ldg(a + p.a_offset + gid),
+            __ldg(b + p.b_offset + (gid / inner)),
+            p.op
+        );
+        return;
+    }
+    if (p.is_contig_same == 4u) {
+        const uint inner = p._pad0;
+        const uint mid_s = p._pad1;
+        const uint d = gid % inner;
+        const uint o = (gid / inner) / mid_s;
+        const ulong ob = static_cast<ulong>(p.b_offset) + static_cast<ulong>(o) * p.b_strides[0] + d;
+        dst[gid] = prim_eval_binary(__ldg(a + p.a_offset + gid), __ldg(b + ob), p.op);
         return;
     }
     uint rem = gid;
@@ -584,4 +630,170 @@ TENSA_KERNEL prim_bmm_f32(
         if (p.beta != 0.0f) val = fmaf(p.beta, c[c_idx], val);
         c[c_idx] = val;
     }
+}
+
+TENSA_KERNEL prim_reduce_inner1_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* dst,
+    const ReduceParams p
+) {
+    const uint o = blockIdx.x;
+    if (o >= p.outer) return;
+    const uint tid = threadIdx.x;
+    const ulong base = static_cast<ulong>(o) * p.reduce_len;
+    __shared__ float s_val[128];
+    __shared__ uint s_idx[128];
+
+    if (p.op == 0u || p.op == 1u) {
+        float acc = 0.0f;
+        for (uint r = tid; r < p.reduce_len; r += 128u) acc += __ldg(src + base + r);
+        s_val[tid] = acc;
+        __syncthreads();
+        for (uint stride = 64u; stride > 0u; stride >>= 1) {
+            if (tid < stride) s_val[tid] += s_val[tid + stride];
+            __syncthreads();
+        }
+        if (tid == 0u) dst[o] = (p.op == 1u) ? (s_val[0] / static_cast<float>(p.reduce_len)) : s_val[0];
+    } else if (p.op == 2u || p.op == 5u) {
+        float best = -INFINITY;
+        uint bidx = 0u;
+        for (uint r = tid; r < p.reduce_len; r += 128u) {
+            const float v = __ldg(src + base + r);
+            if (v > best) { best = v; bidx = r; }
+        }
+        s_val[tid] = best;
+        s_idx[tid] = bidx;
+        __syncthreads();
+        for (uint stride = 64u; stride > 0u; stride >>= 1) {
+            if (tid < stride) {
+                const float ov = s_val[tid + stride];
+                const uint oi = s_idx[tid + stride];
+                if (ov > s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                    s_val[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) dst[o] = (p.op == 5u) ? static_cast<float>(s_idx[0]) : s_val[0];
+    } else if (p.op == 3u || p.op == 6u) {
+        float best = INFINITY;
+        uint bidx = 0u;
+        for (uint r = tid; r < p.reduce_len; r += 128u) {
+            const float v = __ldg(src + base + r);
+            if (v < best) { best = v; bidx = r; }
+        }
+        s_val[tid] = best;
+        s_idx[tid] = bidx;
+        __syncthreads();
+        for (uint stride = 64u; stride > 0u; stride >>= 1) {
+            if (tid < stride) {
+                const float ov = s_val[tid + stride];
+                const uint oi = s_idx[tid + stride];
+                if (ov < s_val[tid] || (ov == s_val[tid] && oi < s_idx[tid])) {
+                    s_val[tid] = ov;
+                    s_idx[tid] = oi;
+                }
+            }
+            __syncthreads();
+        }
+        if (tid == 0u) dst[o] = (p.op == 6u) ? static_cast<float>(s_idx[0]) : s_val[0];
+    } else if (p.op == 4u) {
+        float lmax = -INFINITY;
+        for (uint r = tid; r < p.reduce_len; r += 128u) lmax = fmaxf(lmax, __ldg(src + base + r));
+        s_val[tid] = lmax;
+        __syncthreads();
+        for (uint stride = 64u; stride > 0u; stride >>= 1) {
+            if (tid < stride) s_val[tid] = fmaxf(s_val[tid], s_val[tid + stride]);
+            __syncthreads();
+        }
+        const float rmax = s_val[0];
+        float lsum = 0.0f;
+        for (uint r = tid; r < p.reduce_len; r += 128u) lsum += expf(__ldg(src + base + r) - rmax);
+        s_val[tid] = lsum;
+        __syncthreads();
+        for (uint stride = 64u; stride > 0u; stride >>= 1) {
+            if (tid < stride) s_val[tid] += s_val[tid + stride];
+            __syncthreads();
+        }
+        if (tid == 0u) dst[o] = rmax + logf(s_val[0]);
+    }
+}
+
+TENSA_KERNEL prim_im2col_2d_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    float* col,
+    const Im2Col2dParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const uint col_rows = p.c_in * p.kh * p.kw;
+    const uint out_hw = p.h_out * p.w_out;
+    const uint col_cols = p.batch * out_hw;
+    const ulong total = static_cast<ulong>(col_rows) * col_cols;
+    if (static_cast<ulong>(gid) >= total) return;
+
+    const uint col_c = gid % col_cols;
+    const uint col_r = gid / col_cols;
+
+    const uint n = col_c / out_hw;
+    const uint rem_hw = col_c % out_hw;
+    const uint oh = rem_hw / p.w_out;
+    const uint ow = rem_hw % p.w_out;
+
+    const uint kw_i = col_r % p.kw;
+    const uint rem_ck = col_r / p.kw;
+    const uint kh_i = rem_ck % p.kh;
+    const uint c = rem_ck / p.kh;
+
+    const int ih = static_cast<int>(oh * p.sh + kh_i * p.dh) - static_cast<int>(p.ph);
+    const int iw = static_cast<int>(ow * p.sw + kw_i * p.dw) - static_cast<int>(p.pw);
+    if (ih >= 0 && ih < static_cast<int>(p.h_in) && iw >= 0 && iw < static_cast<int>(p.w_in)) {
+        const ulong x_idx = ((static_cast<ulong>(n) * p.c_in + c) * p.h_in + ih) * p.w_in + iw;
+        col[gid] = __ldg(x + x_idx);
+    } else {
+        col[gid] = 0.0f;
+    }
+}
+
+TENSA_KERNEL prim_col2im_2d_f32(
+    TENSA_GRID_PARAM,
+    const float* col,
+    float* dx,
+    const Im2Col2dParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * p.c_in * p.h_in * p.w_in;
+    if (static_cast<ulong>(gid) >= total) return;
+
+    const uint iw = gid % p.w_in;
+    uint tmp = gid / p.w_in;
+    const uint ih = tmp % p.h_in;
+    tmp /= p.h_in;
+    const uint c = tmp % p.c_in;
+    const uint n = tmp / p.c_in;
+
+    const uint out_hw = p.h_out * p.w_out;
+    const uint col_cols = p.batch * out_hw;
+    const uint n_base = n * out_hw;
+    const uint c_k_base = c * p.kh * p.kw;
+
+    float acc = 0.0f;
+    for (uint kh_i = 0u; kh_i < p.kh; ++kh_i) {
+        const int h_num = static_cast<int>(ih + p.ph) - static_cast<int>(kh_i * p.dh);
+        if (h_num < 0 || (static_cast<uint>(h_num) % p.sh) != 0u) continue;
+        const uint oh = static_cast<uint>(h_num) / p.sh;
+        if (oh >= p.h_out) continue;
+        for (uint kw_i = 0u; kw_i < p.kw; ++kw_i) {
+            const int w_num = static_cast<int>(iw + p.pw) - static_cast<int>(kw_i * p.dw);
+            if (w_num < 0 || (static_cast<uint>(w_num) % p.sw) != 0u) continue;
+            const uint ow = static_cast<uint>(w_num) / p.sw;
+            if (ow >= p.w_out) continue;
+            const uint col_r = c_k_base + kh_i * p.kw + kw_i;
+            const uint col_c = n_base + oh * p.w_out + ow;
+            acc += __ldg(col + static_cast<ulong>(col_r) * col_cols + col_c);
+        }
+    }
+    dx[gid] = acc;
 }

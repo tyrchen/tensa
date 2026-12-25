@@ -11,8 +11,8 @@ use tensa_cpu::{
 };
 
 use super::params::{
-    BinaryBroadcastParams, BmmParams, GatherParams, IndexSelectParams, PhiloxParams, ReduceParams,
-    SoftmaxParams, StridedCopyParams, UnaryParams, WhereParams,
+    BinaryBroadcastParams, BmmParams, GatherParams, Im2Col2dParams, IndexSelectParams,
+    PhiloxParams, ReduceParams, SoftmaxParams, StridedCopyParams, UnaryParams, WhereParams,
 };
 use crate::rng::{philox_normal4, philox_uniform4, philox4x32_10, u32_to_uniform_open0_closed1};
 
@@ -108,6 +108,33 @@ fn eval_binary_cpu(a: f32, b: f32, op: u32) -> f32 {
     }
 }
 
+/// Auto-vectorizable degree-5 Cody-Waite `exp(x)` (`< 2e-7` relative error over `[-87, 88]`).
+#[inline(always)]
+fn fast_exp_f32(x: f32) -> f32 {
+    const LOG2E: f32 = std::f32::consts::LOG2_E;
+    const LN2_HI: f32 = 0.693_145_75;
+    const LN2_LO: f32 = 1.428_606_8e-6;
+    let xc = x.clamp(-87.3, 88.3);
+    let kf = (xc * LOG2E).round();
+    let r = kf.mul_add(-LN2_LO, kf.mul_add(-LN2_HI, xc));
+    let p = 1.388_888_9e-3_f32.mul_add(r, 8.333_334e-3);
+    let p = p.mul_add(r, 4.166_666_8e-2);
+    let p = p.mul_add(r, 0.166_666_67);
+    let p = p.mul_add(r, 0.5);
+    let p = p.mul_add(r, 1.0);
+    let p = p.mul_add(r, 1.0);
+    let scale = f32::from_bits(((kf as i32 + 127) as u32) << 23);
+    p * scale
+}
+
+/// Auto-vectorizable `tanh(x)` built on [`fast_exp_f32`] (`< 3e-7` absolute error).
+#[inline(always)]
+fn fast_tanh_f32(x: f32) -> f32 {
+    let xc = x.clamp(-10.0, 10.0);
+    let e2 = fast_exp_f32(2.0 * xc);
+    (e2 - 1.0) / (e2 + 1.0)
+}
+
 /// Minimum element count before waking the rayon thread pool on CPU elementwise kernels.
 const CPU_PAR_THRESHOLD: usize = 32_768;
 
@@ -125,7 +152,7 @@ fn eval_unary_slice(src: &[f32], dst: &mut [f32], op: u32, alpha: f32, beta: f32
         }
         2 => {
             for (d, &s) in dst.iter_mut().zip(src) {
-                *d = s.exp();
+                *d = fast_exp_f32(s);
             }
         }
         4 => {
@@ -138,14 +165,26 @@ fn eval_unary_slice(src: &[f32], dst: &mut [f32], op: u32, alpha: f32, beta: f32
                 *d = 1.0 / s.sqrt();
             }
         }
+        8 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = fast_tanh_f32(s);
+            }
+        }
+        9 => {
+            for (d, &s) in dst.iter_mut().zip(src) {
+                *d = 1.0 / (1.0 + fast_exp_f32(-s));
+            }
+        }
         10 => {
             for (d, &s) in dst.iter_mut().zip(src) {
-                let sig = if s >= -80.0 {
-                    1.0 / (1.0 + (-s).exp())
-                } else {
-                    0.0
-                };
-                *d = s * sig;
+                *d = s / (1.0 + fast_exp_f32(-s));
+            }
+        }
+        11 => {
+            const C: f32 = 0.797_884_6;
+            for (d, &s) in dst.iter_mut().zip(src) {
+                let inner = C * 0.044_715_f32.mul_add(s * s * s, s);
+                *d = 0.5 * s * (1.0 + fast_tanh_f32(inner));
             }
         }
         12 => {
@@ -167,6 +206,37 @@ fn eval_unary_slice(src: &[f32], dst: &mut [f32], op: u32, alpha: f32, beta: f32
         _ => {
             for (d, &s) in dst.iter_mut().zip(src) {
                 *d = eval_unary_cpu(s, op, alpha, beta);
+            }
+        }
+    }
+}
+
+fn eval_binary_scalar_rhs(a: &[f32], bv: f32, dst: &mut [f32], op: u32) {
+    match op {
+        0 => {
+            for (d, &av) in dst.iter_mut().zip(a) {
+                *d = av + bv;
+            }
+        }
+        1 => {
+            for (d, &av) in dst.iter_mut().zip(a) {
+                *d = av - bv;
+            }
+        }
+        2 => {
+            for (d, &av) in dst.iter_mut().zip(a) {
+                *d = av * bv;
+            }
+        }
+        3 => {
+            let inv = 1.0 / bv;
+            for (d, &av) in dst.iter_mut().zip(a) {
+                *d = av * inv;
+            }
+        }
+        _ => {
+            for (d, &av) in dst.iter_mut().zip(a) {
+                *d = eval_binary_cpu(av, bv, op);
             }
         }
     }
@@ -264,7 +334,7 @@ fn cpu_binary_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let a = full_slice::<f32>(args, 0)?;
     let b = full_slice::<f32>(args, 1)?;
     let dst = args.buffer_mut_slice::<f32>(2, numel)?;
-    if p.is_contig_same != 0 {
+    if p.is_contig_same == 1 {
         let a_off = p.a_offset as usize;
         let b_off = p.b_offset as usize;
         let a_s = &a[a_off..a_off + numel];
@@ -275,6 +345,61 @@ fn cpu_binary_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
             dst.par_chunks_mut(16_384)
                 .zip(a_s.par_chunks(16_384).zip(b_s.par_chunks(16_384)))
                 .for_each(|(dc, (ac, bc))| eval_binary_contig_slice(ac, bc, dc, p.op));
+        }
+    } else if p.is_contig_same == 2 {
+        let a_off = p.a_offset as usize;
+        let b_off = p.b_offset as usize;
+        let inner = p._pad0 as usize;
+        let a_s = &a[a_off..a_off + numel];
+        let b_row = &b[b_off..b_off + inner];
+        if numel < CPU_PAR_THRESHOLD {
+            for (dc, ac) in dst.chunks_mut(inner).zip(a_s.chunks(inner)) {
+                eval_binary_contig_slice(ac, b_row, dc, p.op);
+            }
+        } else {
+            dst.par_chunks_mut(inner)
+                .zip(a_s.par_chunks(inner))
+                .for_each(|(dc, ac)| eval_binary_contig_slice(ac, b_row, dc, p.op));
+        }
+    } else if p.is_contig_same == 3 {
+        let a_off = p.a_offset as usize;
+        let b_off = p.b_offset as usize;
+        let inner = p._pad0 as usize;
+        let a_s = &a[a_off..a_off + numel];
+        if numel < CPU_PAR_THRESHOLD {
+            for (o, (dc, ac)) in dst.chunks_mut(inner).zip(a_s.chunks(inner)).enumerate() {
+                eval_binary_scalar_rhs(ac, b[b_off + o], dc, p.op);
+            }
+        } else {
+            dst.par_chunks_mut(inner)
+                .zip(a_s.par_chunks(inner))
+                .enumerate()
+                .for_each(|(o, (dc, ac))| eval_binary_scalar_rhs(ac, b[b_off + o], dc, p.op));
+        }
+    } else if p.is_contig_same == 4 {
+        let a_off = p.a_offset as usize;
+        let b_off = p.b_offset as usize;
+        let inner = p._pad0 as usize;
+        let mid_s = p._pad1 as usize;
+        let b_ostride = p.b_strides[0] as usize;
+        let batch_chunk = mid_s * inner;
+        let a_s = &a[a_off..a_off + numel];
+        let run_batch = |(o, (dc, ac)): (usize, (&mut [f32], &[f32]))| {
+            let b_row = &b[b_off + o * b_ostride..b_off + o * b_ostride + inner];
+            for (d_row, a_row) in dc.chunks_mut(inner).zip(ac.chunks(inner)) {
+                eval_binary_contig_slice(a_row, b_row, d_row, p.op);
+            }
+        };
+        if numel < CPU_PAR_THRESHOLD {
+            dst.chunks_mut(batch_chunk)
+                .zip(a_s.chunks(batch_chunk))
+                .enumerate()
+                .for_each(run_batch);
+        } else {
+            dst.par_chunks_mut(batch_chunk)
+                .zip(a_s.par_chunks(batch_chunk))
+                .enumerate()
+                .for_each(run_batch);
         }
     } else {
         let eval_bcast = |gid: usize| -> f32 {
@@ -645,12 +770,141 @@ fn cpu_bmm_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
         );
     };
 
-    if batch == 1 {
-        run_one(0, c);
+    if batch == 1 || m.saturating_mul(n).saturating_mul(k) >= 262_144 {
+        for (bi, c_slice) in c.chunks_mut(c_stride).enumerate() {
+            run_one(bi, c_slice);
+        }
     } else {
         c.par_chunks_mut(c_stride)
             .enumerate()
             .for_each(|(bi, c_slice)| run_one(bi, c_slice));
+    }
+    Ok(())
+}
+
+fn cpu_im2col_2d_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: Im2Col2dParams = args.bytes_as(2)?;
+    let (batch, c_in, h_in, w_in) = (
+        p.batch as usize,
+        p.c_in as usize,
+        p.h_in as usize,
+        p.w_in as usize,
+    );
+    let (kh, kw, h_out, w_out) = (
+        p.kh as usize,
+        p.kw as usize,
+        p.h_out as usize,
+        p.w_out as usize,
+    );
+    let (sh, sw, ph, pw, dh, dw) = (
+        p.sh as usize,
+        p.sw as usize,
+        p.ph as usize,
+        p.pw as usize,
+        p.dh as usize,
+        p.dw as usize,
+    );
+    let col_rows = c_in * kh * kw;
+    let out_hw = h_out * w_out;
+    let col_cols = batch * out_hw;
+    let x = args.buffer_slice::<f32>(0, batch * c_in * h_in * w_in)?;
+    let col = args.buffer_mut_slice::<f32>(1, col_rows * col_cols)?;
+
+    let fill_row = |(col_r, dst_row): (usize, &mut [f32])| {
+        let kw_i = col_r % kw;
+        let rem = col_r / kw;
+        let kh_i = rem % kh;
+        let c = rem / kh;
+        for n in 0..batch {
+            let x_nc = (n * c_in + c) * h_in * w_in;
+            let dst_n = &mut dst_row[n * out_hw..(n + 1) * out_hw];
+            for oh in 0..h_out {
+                let ih = (oh * sh + kh_i * dh) as isize - (ph as isize);
+                let dst_h = &mut dst_n[oh * w_out..(oh + 1) * w_out];
+                if ih < 0 || (ih as usize) >= h_in {
+                    dst_h.fill(0.0);
+                    continue;
+                }
+                let x_row = &x[x_nc + (ih as usize) * w_in..x_nc + ((ih as usize) + 1) * w_in];
+                for (ow, out_cell) in dst_h.iter_mut().enumerate() {
+                    let iw = (ow * sw + kw_i * dw) as isize - (pw as isize);
+                    *out_cell = if iw >= 0 && (iw as usize) < w_in {
+                        x_row[iw as usize]
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        }
+    };
+    if col_rows * col_cols < CPU_PAR_THRESHOLD {
+        col.chunks_mut(col_cols).enumerate().for_each(fill_row);
+    } else {
+        col.par_chunks_mut(col_cols).enumerate().for_each(fill_row);
+    }
+    Ok(())
+}
+
+fn cpu_col2im_2d_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: Im2Col2dParams = args.bytes_as(2)?;
+    let (batch, c_in, h_in, w_in) = (
+        p.batch as usize,
+        p.c_in as usize,
+        p.h_in as usize,
+        p.w_in as usize,
+    );
+    let (kh, kw, h_out, w_out) = (
+        p.kh as usize,
+        p.kw as usize,
+        p.h_out as usize,
+        p.w_out as usize,
+    );
+    let (sh, sw, ph, pw, dh, dw) = (
+        p.sh as usize,
+        p.sw as usize,
+        p.ph as usize,
+        p.pw as usize,
+        p.dh as usize,
+        p.dw as usize,
+    );
+    let col_rows = c_in * kh * kw;
+    let out_hw = h_out * w_out;
+    let col_cols = batch * out_hw;
+    let col = args.buffer_slice::<f32>(0, col_rows * col_cols)?;
+    let dx = args.buffer_mut_slice::<f32>(1, batch * c_in * h_in * w_in)?;
+
+    let plane = h_in * w_in;
+    let run_nc = |(nc, dst_plane): (usize, &mut [f32])| {
+        let n = nc / c_in;
+        let c = nc % c_in;
+        dst_plane.fill(0.0);
+        let n_base = n * out_hw;
+        let c_k_base = c * kh * kw;
+        for kh_i in 0..kh {
+            for kw_i in 0..kw {
+                let col_r = c_k_base + kh_i * kw + kw_i;
+                let col_slice = &col[col_r * col_cols + n_base..col_r * col_cols + n_base + out_hw];
+                for oh in 0..h_out {
+                    let ih = (oh * sh + kh_i * dh) as isize - (ph as isize);
+                    if ih < 0 || (ih as usize) >= h_in {
+                        continue;
+                    }
+                    let dst_row = &mut dst_plane[(ih as usize) * w_in..((ih as usize) + 1) * w_in];
+                    let col_h = &col_slice[oh * w_out..(oh + 1) * w_out];
+                    for (ow, &v) in col_h.iter().enumerate() {
+                        let iw = (ow * sw + kw_i * dw) as isize - (pw as isize);
+                        if iw >= 0 && (iw as usize) < w_in {
+                            dst_row[iw as usize] += v;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if batch * c_in * plane < CPU_PAR_THRESHOLD {
+        dx.chunks_mut(plane).enumerate().for_each(run_nc);
+    } else {
+        dx.par_chunks_mut(plane).enumerate().for_each(run_nc);
     }
     Ok(())
 }
@@ -673,6 +927,8 @@ pub fn build_cpu_prim_library() -> CpuLibrary {
         .register("prim_index_select_f32", cpu_index_select_f32)
         .register("prim_scatter_add_f32", cpu_scatter_add_f32)
         .register("prim_gather_f32", cpu_gather_f32)
-        .register("prim_bmm_f32", cpu_bmm_f32);
+        .register("prim_bmm_f32", cpu_bmm_f32)
+        .register("prim_im2col_2d_f32", cpu_im2col_2d_f32)
+        .register("prim_col2im_2d_f32", cpu_col2im_2d_f32);
     b.build()
 }

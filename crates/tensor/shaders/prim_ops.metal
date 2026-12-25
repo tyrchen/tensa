@@ -2,6 +2,11 @@
 #include <metal_simdgroup_matrix>
 using namespace metal;
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#endif
+
 typedef ushort bf16_t;
 
 static inline float bf16_to_f32(bf16_t v) {
@@ -111,6 +116,25 @@ struct BmmParams {
     float beta;
 };
 
+struct Im2Col2dParams {
+    uint batch;
+    uint c_in;
+    uint h_in;
+    uint w_in;
+    uint kh;
+    uint kw;
+    uint h_out;
+    uint w_out;
+    uint sh;
+    uint sw;
+    uint ph;
+    uint pw;
+    uint dh;
+    uint dw;
+    uint _pad0;
+    uint _pad1;
+};
+
 kernel void prim_strided_copy_f32(
     device const float* src [[buffer(0)]],
     device float* dst [[buffer(1)]],
@@ -201,8 +225,30 @@ kernel void prim_binary_f32(
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= p.numel) return;
-    if (p.is_contig_same != 0u) {
+    if (p.is_contig_same == 1u) {
         dst[gid] = eval_binary(a[ulong(p.a_offset) + gid], b[ulong(p.b_offset) + gid], p.op);
+        return;
+    }
+    if (p.is_contig_same == 2u) {
+        // Trailing-dim contiguous broadcast: a[outer, inner] op b[inner]
+        uint inner = p._pad0;
+        dst[gid] = eval_binary(a[ulong(p.a_offset) + gid], b[ulong(p.b_offset) + (gid % inner)], p.op);
+        return;
+    }
+    if (p.is_contig_same == 3u) {
+        // Row-scalar broadcast: a[outer, inner] op b[outer, 1]
+        uint inner = p._pad0;
+        dst[gid] = eval_binary(a[ulong(p.a_offset) + gid], b[ulong(p.b_offset) + (gid / inner)], p.op);
+        return;
+    }
+    if (p.is_contig_same == 4u) {
+        // Middle-axis broadcast (incl. strided narrow rows): a[B, S, D] op b[B, 1, D]
+        uint inner = p._pad0;
+        uint mid_s = p._pad1;
+        uint d = gid % inner;
+        uint o = (gid / inner) / mid_s;
+        ulong ob = ulong(p.b_offset) + ulong(o) * ulong(p.b_strides[0]) + ulong(d);
+        dst[gid] = eval_binary(a[ulong(p.a_offset) + gid], b[ob], p.op);
         return;
     }
     uint rem = gid;
@@ -264,6 +310,100 @@ kernel void prim_reduce_f32(
             s += precise::exp(src[base + ulong(r) * stride] - m);
         }
         dst[gid] = m + precise::log(s);
+    }
+}
+
+/// Coalesced threadgroup SIMD reduction for `inner == 1` (`[outer, reduce_len] -> [outer]`).
+/// Grid: `(outer, 1, 1)` threadgroups, TG: `(128, 1, 1)` (4 simdgroups).
+kernel void prim_reduce_inner1_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant ReduceParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint o [[threadgroup_position_in_grid]]
+) {
+    if (o >= p.outer) return;
+    ulong base = ulong(o) * ulong(p.reduce_len);
+    threadgroup float sg_val[4];
+    threadgroup uint sg_idx[4];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+
+    if (p.op == 0u || p.op == 1u) {
+        float acc = 0.0f;
+        for (uint r = tid; r < p.reduce_len; r += 128u) {
+            acc += src[base + r];
+        }
+        float s = simd_sum(acc);
+        if (lane == 0u) sg_val[sg] = s;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float tot = simd_sum((lane < 4u) ? sg_val[lane] : 0.0f);
+            if (lane == 0u) dst[o] = (p.op == 1u) ? (tot / float(p.reduce_len)) : tot;
+        }
+    } else if (p.op == 2u || p.op == 5u) {
+        float best = -INFINITY;
+        uint bidx = 0u;
+        for (uint r = tid; r < p.reduce_len; r += 128u) {
+            float v = src[base + r];
+            if (v > best) { best = v; bidx = r; }
+        }
+        float sm = simd_max(best);
+        uint cand = (best == sm) ? bidx : 0xFFFFFFFFu;
+        uint sidx = simd_min(cand);
+        if (lane == 0u) { sg_val[sg] = sm; sg_idx[sg] = sidx; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 4u) ? sg_val[lane] : -INFINITY;
+            uint ix = (lane < 4u) ? sg_idx[lane] : 0xFFFFFFFFu;
+            float gm = simd_max(v);
+            uint gi = simd_min((v == gm) ? ix : 0xFFFFFFFFu);
+            if (lane == 0u) dst[o] = (p.op == 5u) ? float(gi) : gm;
+        }
+    } else if (p.op == 3u || p.op == 6u) {
+        float best = INFINITY;
+        uint bidx = 0u;
+        for (uint r = tid; r < p.reduce_len; r += 128u) {
+            float v = src[base + r];
+            if (v < best) { best = v; bidx = r; }
+        }
+        float sm = simd_min(best);
+        uint cand = (best == sm) ? bidx : 0xFFFFFFFFu;
+        uint sidx = simd_min(cand);
+        if (lane == 0u) { sg_val[sg] = sm; sg_idx[sg] = sidx; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float v = (lane < 4u) ? sg_val[lane] : INFINITY;
+            uint ix = (lane < 4u) ? sg_idx[lane] : 0xFFFFFFFFu;
+            float gm = simd_min(v);
+            uint gi = simd_min((v == gm) ? ix : 0xFFFFFFFFu);
+            if (lane == 0u) dst[o] = (p.op == 6u) ? float(gi) : gm;
+        }
+    } else if (p.op == 4u) {
+        float lmax = -INFINITY;
+        for (uint r = tid; r < p.reduce_len; r += 128u) {
+            lmax = max(lmax, src[base + r]);
+        }
+        float sm = simd_max(lmax);
+        if (lane == 0u) sg_val[sg] = sm;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float gm = simd_max((lane < 4u) ? sg_val[lane] : -INFINITY);
+            if (lane == 0u) sg_val[0] = gm;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float rmax = sg_val[0];
+        float lsum = 0.0f;
+        for (uint r = tid; r < p.reduce_len; r += 128u) {
+            lsum += precise::exp(src[base + r] - rmax);
+        }
+        float ss = simd_sum(lsum);
+        if (lane == 0u) sg_val[sg] = ss;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0u) {
+            float tot = simd_sum((lane < 4u) ? sg_val[lane] : 0.0f);
+            if (lane == 0u) dst[o] = rmax + precise::log(tot);
+        }
     }
 }
 
@@ -602,3 +742,185 @@ kernel void prim_bmm_f32(
         }
     }
 }
+
+/// Device-native 2D/1D im2col: `x[N, C, H, W]` -> `col[C * Kh * Kw, N * H_out * W_out]`.
+kernel void prim_im2col_2d_f32(
+    device const float* x [[buffer(0)]],
+    device float* col [[buffer(1)]],
+    constant Im2Col2dParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint col_rows = p.c_in * p.kh * p.kw;
+    uint out_hw = p.h_out * p.w_out;
+    uint col_cols = p.batch * out_hw;
+    ulong total = ulong(col_rows) * ulong(col_cols);
+    if (ulong(gid) >= total) return;
+
+    uint col_c = gid % col_cols;
+    uint col_r = gid / col_cols;
+
+    uint n = col_c / out_hw;
+    uint rem_hw = col_c % out_hw;
+    uint oh = rem_hw / p.w_out;
+    uint ow = rem_hw % p.w_out;
+
+    uint kw_i = col_r % p.kw;
+    uint rem_ck = col_r / p.kw;
+    uint kh_i = rem_ck % p.kh;
+    uint c = rem_ck / p.kh;
+
+    int ih = int(oh * p.sh + kh_i * p.dh) - int(p.ph);
+    int iw = int(ow * p.sw + kw_i * p.dw) - int(p.pw);
+    if (ih >= 0 && ih < int(p.h_in) && iw >= 0 && iw < int(p.w_in)) {
+        ulong x_idx = ((ulong(n) * ulong(p.c_in) + ulong(c)) * ulong(p.h_in) + ulong(ih)) * ulong(p.w_in) + ulong(iw);
+        col[gid] = x[x_idx];
+    } else {
+        col[gid] = 0.0f;
+    }
+}
+
+/// Zero-atomic deterministic gather-based col2im: `col[C * Kh * Kw, N * H_out * W_out]` -> `dx[N, C, H, W]`.
+kernel void prim_col2im_2d_f32(
+    device const float* col [[buffer(0)]],
+    device float* dx [[buffer(1)]],
+    constant Im2Col2dParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.c_in) * ulong(p.h_in) * ulong(p.w_in);
+    if (ulong(gid) >= total) return;
+
+    uint iw = gid % p.w_in;
+    uint tmp = gid / p.w_in;
+    uint ih = tmp % p.h_in;
+    tmp /= p.h_in;
+    uint c = tmp % p.c_in;
+    uint n = tmp / p.c_in;
+
+    uint out_hw = p.h_out * p.w_out;
+    uint col_cols = p.batch * out_hw;
+    uint n_base = n * out_hw;
+    uint c_k_base = c * p.kh * p.kw;
+
+    float acc = 0.0f;
+    for (uint kh_i = 0u; kh_i < p.kh; ++kh_i) {
+        int h_num = int(ih + p.ph) - int(kh_i * p.dh);
+        if (h_num < 0) continue;
+        if (uint(h_num) % p.sh != 0u) continue;
+        uint oh = uint(h_num) / p.sh;
+        if (oh >= p.h_out) continue;
+        for (uint kw_i = 0u; kw_i < p.kw; ++kw_i) {
+            int w_num = int(iw + p.pw) - int(kw_i * p.dw);
+            if (w_num < 0) continue;
+            if (uint(w_num) % p.sw != 0u) continue;
+            uint ow = uint(w_num) / p.sw;
+            if (ow >= p.w_out) continue;
+            uint col_r = c_k_base + kh_i * p.kw + kw_i;
+            uint col_c = n_base + oh * p.w_out + ow;
+            acc += col[ulong(col_r) * ulong(col_cols) + ulong(col_c)];
+        }
+    }
+    dx[gid] = acc;
+}
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+/// Apple Silicon Metal 4 NAX 64x64x32 Batched FP32 GEMM (`zero SMEM, zero K-loop barriers`).
+/// Grid: `(ceil(n/64), ceil(m/64), batch)`, Threadgroup: `(128, 1, 1)` (4 simdgroups).
+template <bool TA, bool TB>
+static inline void prim_bmm_nax_impl(
+    device const float* a,
+    device const float* b,
+    device float* c,
+    constant BmmParams& p,
+    uint3 tgid
+) {
+    constexpr uint BM = 64u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 32u;
+
+    uint batch = tgid.z;
+    if (batch >= p.batch) return;
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= p.m || col0 >= p.n) return;
+
+    int m_rem = int(min(BM, p.m - row0));
+    int n_rem = int(min(BN, p.n - col0));
+
+    using DevF32Tensor = metal::tensor<device float, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        TA, TB, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<DevF32Tensor, DevF32Tensor, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    device float* a_b = const_cast<device float*>(a) + size_t(batch) * size_t(p.m) * size_t(p.k);
+    device float* b_b = const_cast<device float*>(b) + size_t(batch) * size_t(p.k) * size_t(p.n);
+    device float* c_b = c + size_t(batch) * size_t(p.m) * size_t(p.n);
+
+    device float* a_base = TA ? (a_b + size_t(row0)) : (a_b + size_t(row0) * size_t(p.k));
+    device float* b_base = TB ? (b_b + size_t(col0) * size_t(p.k)) : (b_b + size_t(col0));
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        int k_rem = int(min(BK, p.k - k0));
+        auto tA = TA
+            ? DevF32Tensor(a_base + size_t(k0) * size_t(p.m), dextents<int, 2>(m_rem, k_rem), array<int, 2>{1, int(p.m)})
+            : DevF32Tensor(a_base + k0, dextents<int, 2>(k_rem, m_rem), array<int, 2>{1, int(p.k)});
+        auto tB = TB
+            ? DevF32Tensor(b_base + k0, dextents<int, 2>(k_rem, n_rem), array<int, 2>{1, int(p.k)})
+            : DevF32Tensor(b_base + size_t(k0) * size_t(p.n), dextents<int, 2>(n_rem, k_rem), array<int, 2>{1, int(p.n)});
+        mm.run(tA, tB, cT);
+    }
+
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto coord = cT.get_multidimensional_index(i);
+            uint gm = row0 + uint(coord[1]);
+            uint gn = col0 + uint(coord[0]);
+            if (gm < p.m && gn < p.n) {
+                size_t off = size_t(gm) * size_t(p.n) + size_t(gn);
+                float v = p.alpha * cT[i];
+                c_b[off] = (p.beta == 0.0f) ? v : fma(p.beta, c_b[off], v);
+            }
+        }
+    }
+}
+
+kernel void prim_bmm_nax_nn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<false, false>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax_nt_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<false, true>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax_tn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<true, false>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax_tt_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<true, true>(a, b, c, p, tgid); }
+#endif

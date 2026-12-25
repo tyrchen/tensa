@@ -1,0 +1,244 @@
+//! Matrix multiply (`BMM` / Metal 4 NAX / CUDA cuBLASLt) and device-native `im2col`/`col2im`
+//! kernel encoders (`clade:DES-504`).
+#![forbid(unsafe_code)]
+
+use tensa_core::{
+    Backend, CommandList, DType, DeviceKind, GemmDescriptor, GemmLayout, KernelEncoder,
+};
+
+use super::{
+    PrimOps,
+    params::{BmmParams, Im2Col2dParams, to_u32},
+};
+use crate::error::Result;
+
+impl<B: Backend> PrimOps<B> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_bmm_f32(
+        &self,
+        backend: &B,
+        cmd: &mut B::Batch,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        c: B::View<'_>,
+        batch_size: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if batch_size == 0 || m == 0 || n == 0 {
+            return Ok(());
+        }
+        let params = BmmParams {
+            batch: to_u32(batch_size, "batch")?,
+            m: to_u32(m, "m")?,
+            n: to_u32(n, "n")?,
+            k: to_u32(k, "k")?,
+            trans_a: u32::from(trans_a),
+            trans_b: u32::from(trans_b),
+            alpha,
+            beta,
+        };
+        let gemm_layout = match (trans_a, trans_b) {
+            (false, true) => Some(GemmLayout::Nt),
+            (false, false) => Some(GemmLayout::Nn),
+            (true, false) => Some(GemmLayout::Tn),
+            (true, true) => None,
+        };
+        let mut used_vendor = false;
+        if batch_size == 1
+            && let Some(layout) = gemm_layout
+        {
+            let desc = GemmDescriptor {
+                layout,
+                in_dtype: DType::F32,
+                out_dtype: DType::F32,
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+            };
+            used_vendor =
+                cmd.try_encode_gemm(B::reborrow(a), B::reborrow(b), None, B::reborrow(c), desc)?;
+        }
+        if !used_vendor {
+            let nax_kernel = match (trans_a, trans_b) {
+                (false, false) => self.bmm_nax_nn_f32.as_ref(),
+                (false, true) => self.bmm_nax_nt_f32.as_ref(),
+                (true, false) => self.bmm_nax_tn_f32.as_ref(),
+                (true, true) => self.bmm_nax_tt_f32.as_ref(),
+            };
+            if let Some(nax) = nax_kernel {
+                cmd.set_kernel(nax)?;
+                cmd.set_buffer(0, a)?;
+                cmd.set_buffer(1, b)?;
+                cmd.set_buffer(2, c)?;
+                cmd.set_bytes(3, &params)?;
+                let gx = n.div_ceil(64);
+                let gy = m.div_ceil(64);
+                cmd.dispatch_threadgroups((gx, gy, batch_size), (128, 1, 1))?;
+            } else {
+                cmd.set_kernel(&self.bmm_f32)?;
+                cmd.set_buffer(0, a)?;
+                cmd.set_buffer(1, b)?;
+                cmd.set_buffer(2, c)?;
+                cmd.set_bytes(3, &params)?;
+                if backend.caps().kind == DeviceKind::Metal {
+                    let gx = n.div_ceil(32);
+                    let gy = m.div_ceil(32);
+                    cmd.dispatch_threadgroups((gx, gy, batch_size), (128, 1, 1))?;
+                } else {
+                    let gx = n.div_ceil(16);
+                    let gy = m.div_ceil(16);
+                    cmd.dispatch_threadgroups((gx, gy, batch_size), (16, 16, 1))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_im2col_2d_f32(
+        &self,
+        cmd: &mut B::Batch,
+        x: B::View<'_>,
+        col: B::View<'_>,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        kh: usize,
+        kw: usize,
+        h_out: usize,
+        w_out: usize,
+        sh: usize,
+        sw: usize,
+        ph: usize,
+        pw: usize,
+        dh: usize,
+        dw: usize,
+    ) -> Result<()> {
+        let total = c_in * kh * kw * batch * h_out * w_out;
+        if total == 0 {
+            return Ok(());
+        }
+        let params = Im2Col2dParams {
+            batch: to_u32(batch, "batch")?,
+            c_in: to_u32(c_in, "c_in")?,
+            h_in: to_u32(h_in, "h_in")?,
+            w_in: to_u32(w_in, "w_in")?,
+            kh: to_u32(kh, "kh")?,
+            kw: to_u32(kw, "kw")?,
+            h_out: to_u32(h_out, "h_out")?,
+            w_out: to_u32(w_out, "w_out")?,
+            sh: to_u32(sh, "sh")?,
+            sw: to_u32(sw, "sw")?,
+            ph: to_u32(ph, "ph")?,
+            pw: to_u32(pw, "pw")?,
+            dh: to_u32(dh, "dh")?,
+            dw: to_u32(dw, "dw")?,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        cmd.set_kernel(&self.im2col_2d_f32)?;
+        cmd.set_buffer(0, x)?;
+        cmd.set_buffer(1, col)?;
+        cmd.set_bytes(2, &params)?;
+        cmd.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_col2im_2d_f32(
+        &self,
+        cmd: &mut B::Batch,
+        col: B::View<'_>,
+        dx: B::View<'_>,
+        batch: usize,
+        c_in: usize,
+        h_in: usize,
+        w_in: usize,
+        kh: usize,
+        kw: usize,
+        h_out: usize,
+        w_out: usize,
+        sh: usize,
+        sw: usize,
+        ph: usize,
+        pw: usize,
+        dh: usize,
+        dw: usize,
+    ) -> Result<()> {
+        let total = batch * c_in * h_in * w_in;
+        if total == 0 {
+            return Ok(());
+        }
+        let params = Im2Col2dParams {
+            batch: to_u32(batch, "batch")?,
+            c_in: to_u32(c_in, "c_in")?,
+            h_in: to_u32(h_in, "h_in")?,
+            w_in: to_u32(w_in, "w_in")?,
+            kh: to_u32(kh, "kh")?,
+            kw: to_u32(kw, "kw")?,
+            h_out: to_u32(h_out, "h_out")?,
+            w_out: to_u32(w_out, "w_out")?,
+            sh: to_u32(sh, "sh")?,
+            sw: to_u32(sw, "sw")?,
+            ph: to_u32(ph, "ph")?,
+            pw: to_u32(pw, "pw")?,
+            dh: to_u32(dh, "dh")?,
+            dw: to_u32(dw, "dw")?,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        cmd.set_kernel(&self.col2im_2d_f32)?;
+        cmd.set_buffer(0, col)?;
+        cmd.set_buffer(1, dx)?;
+        cmd.set_bytes(2, &params)?;
+        cmd.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
+        Ok(())
+    }
+
+    /// Batched FP32 matrix multiply: `C[b, m, n] = beta * C + alpha * op(A[b]) @ op(B[b])`.
+    ///
+    /// On CUDA (`batch == 1` with `NN`/`NT`/`TN`), transparently accelerates through
+    /// [`KernelEncoder::try_encode_gemm`] (`cuBLASLt` Tensor Cores / TF32); on Apple Metal 4,
+    /// runs the hardware NAX `64x64x32` batched matrix kernel (falling back to `32x32x16`
+    /// `simdgroup_float8x8` on Metal 2/3); on CPU, dispatches directly to `tensa_cpu::sgemm_f32`
+    /// (Apple Accelerate AMX / `faer` 0.24).
+    ///
+    /// # Errors
+    ///
+    /// Propagates execution errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bmm_f32(
+        &self,
+        backend: &B,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        c: B::View<'_>,
+        batch_size: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+        alpha: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if batch_size == 0 || m == 0 || n == 0 {
+            return Ok(());
+        }
+        let mut cmd = backend.begin_batch()?;
+        self.encode_bmm_f32(
+            backend, &mut cmd, a, b, c, batch_size, m, n, k, trans_a, trans_b, alpha, beta,
+        )?;
+        cmd.commit_and_wait()?;
+        Ok(())
+    }
+}

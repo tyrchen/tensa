@@ -97,10 +97,27 @@ impl<B: PrimBackend> Variable<B> {
     /// Differentiable affine linear layer `self @ weight^T + bias` (`weight`: `[out_features,
     /// in_features]`).
     ///
+    /// Flattens leading batch/sequence axes into a single 2D GEMM `[M_flat, K] @ [N, K]^T` so
+    /// forward, `dX`, and `dW` execute as single hardware 2D GEMMs with zero weight broadcast
+    /// copies and zero post-backward `sum_dim(0)` reduction while staying arbitrary-order
+    /// differentiable.
+    ///
     /// # Errors
     /// Propagates shape/execution errors.
     pub fn linear(&self, weight: &Self, bias: Option<&Self>) -> Result<Self> {
-        let y = self.matmul_transposed(weight, false, true)?;
+        let rank = self.rank();
+        let y = if rank > 2 && weight.rank() == 2 {
+            let k = self.dims()[rank - 1];
+            let n = weight.dims()[0];
+            let m_flat = self.numel() / k.max(1);
+            let mut out_dims = self.dims()[..rank - 1].to_vec();
+            out_dims.push(n);
+            let x2d = self.reshape([m_flat, k])?;
+            let y2d = x2d.matmul_transposed(weight, false, true)?;
+            y2d.reshape(out_dims)?
+        } else {
+            self.matmul_transposed(weight, false, true)?
+        };
         match bias {
             Some(b) => y.add(b),
             None => Ok(y),
