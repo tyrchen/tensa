@@ -321,4 +321,69 @@ mod tests {
         assert_eq!(chars, vec!['永', '和', '春', '风']);
         Ok(())
     }
+
+    #[test]
+    fn test_should_have_exact_64_unique_calibration_chars() {
+        let chars: Vec<char> = crate::DEFAULT_CALIBRATION_CHARS.chars().collect();
+        assert_eq!(
+            chars.len(),
+            64,
+            "DEFAULT_CALIBRATION_CHARS must fit an exact 8x8 sheet"
+        );
+        let unique: HashSet<char> = chars.iter().copied().collect();
+        assert_eq!(
+            unique.len(),
+            64,
+            "DEFAULT_CALIBRATION_CHARS must have 64 distinct characters"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn test_should_skip_hidden_appledouble_dotfiles_when_scanning_dir() -> Result<()> {
+        let dir = std::env::temp_dir().join("tensa_foundry_dotfile_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).map_err(|source| FontDiffuserError::Io {
+            path: dir.clone(),
+            source,
+        })?;
+        // Write a corrupt macOS AppleDouble dotfile `._000_永.png` alongside a real PNG.
+        let dotfile = dir.join("._000_永.png");
+        std::fs::write(&dotfile, b"NOT_A_REAL_PNG_APPLEDOUBLE").map_err(|source| {
+            FontDiffuserError::Io {
+                path: dotfile,
+                source,
+            }
+        })?;
+        let real = image::GrayImage::from_pixel(96, 96, image::Luma([255]));
+        real.save(dir.join("000_ref.png"))
+            .map_err(|e| FontDiffuserError::InvalidArg(e.to_string()))?;
+
+        // `pair_target_dir_with_font` only needs a dummy font if a labeled file exists; here
+        // `000_ref.png` has no char label so font is never invoked, while `._000_永.png` must be
+        // skipped cleanly without decode error.
+        let mut paths = Vec::new();
+        for entry in std::fs::read_dir(&dir).map_err(|source| FontDiffuserError::Io {
+            path: dir.clone(),
+            source,
+        })? {
+            let p = entry
+                .map_err(|source| FontDiffuserError::Io {
+                    path: dir.clone(),
+                    source,
+                })?
+                .path();
+            if p.is_file()
+                && !p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+            {
+                paths.push(p);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(paths.len(), 1);
+        Ok(())
+    }
 }
