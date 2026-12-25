@@ -1312,8 +1312,20 @@ impl<B: Backend> CombinedDisc<B> {
                 audio.mean_reduce(enc, s.elem_loss.view(), ws_real.loss_d.view(), n, 1.0, beta)?;
             }
             encode_conv_chain_bwd(
-                enc, audio, &m.layers, &s.layers, s.x0.view(), None, 0.0, ws_real.batch, true, 0.0,
-                None, ws_real.splitk_buf.view(), ws_real.splitk_cap, self.f16_acc,
+                enc,
+                audio,
+                &m.layers,
+                &s.layers,
+                s.x0.view(),
+                None,
+                0.0,
+                ws_real.batch,
+                true,
+                0.0,
+                None,
+                ws_real.splitk_buf.view(),
+                ws_real.splitk_cap,
+                self.f16_acc,
             )?;
         }
         for (m, s) in self.mpd.iter().zip(ws_real.mpd.iter()) {
@@ -1332,8 +1344,20 @@ impl<B: Backend> CombinedDisc<B> {
                 audio.mean_reduce(enc, s.elem_loss.view(), ws_real.loss_d.view(), n, 1.0, 1.0)?;
             }
             encode_conv_chain_bwd(
-                enc, audio, &m.layers, &s.layers, s.x0.view(), None, 0.0, ws_real.batch, true, 0.0,
-                None, ws_real.splitk_buf.view(), ws_real.splitk_cap, self.f16_acc,
+                enc,
+                audio,
+                &m.layers,
+                &s.layers,
+                s.x0.view(),
+                None,
+                0.0,
+                ws_real.batch,
+                true,
+                0.0,
+                None,
+                ws_real.splitk_buf.view(),
+                ws_real.splitk_cap,
+                self.f16_acc,
             )?;
         }
         // 2. Fake pass (target = 0.0), accumulate grads onto real pass
@@ -1353,8 +1377,20 @@ impl<B: Backend> CombinedDisc<B> {
                 audio.mean_reduce(enc, s.elem_loss.view(), ws_real.loss_d.view(), n, 1.0, 1.0)?;
             }
             encode_conv_chain_bwd(
-                enc, audio, &m.layers, &s.layers, s.x0.view(), None, 0.0, ws_fake.batch, true, 1.0,
-                None, ws_fake.splitk_buf.view(), ws_fake.splitk_cap, self.f16_acc,
+                enc,
+                audio,
+                &m.layers,
+                &s.layers,
+                s.x0.view(),
+                None,
+                0.0,
+                ws_fake.batch,
+                true,
+                1.0,
+                None,
+                ws_fake.splitk_buf.view(),
+                ws_fake.splitk_cap,
+                self.f16_acc,
             )?;
         }
         for (m, s) in self.mpd.iter().zip(ws_fake.mpd.iter()) {
@@ -1373,15 +1409,28 @@ impl<B: Backend> CombinedDisc<B> {
                 audio.mean_reduce(enc, s.elem_loss.view(), ws_real.loss_d.view(), n, 1.0, 1.0)?;
             }
             encode_conv_chain_bwd(
-                enc, audio, &m.layers, &s.layers, s.x0.view(), None, 0.0, ws_fake.batch, true, 1.0,
-                None, ws_fake.splitk_buf.view(), ws_fake.splitk_cap, self.f16_acc,
+                enc,
+                audio,
+                &m.layers,
+                &s.layers,
+                s.x0.view(),
+                None,
+                0.0,
+                ws_fake.batch,
+                true,
+                1.0,
+                None,
+                ws_fake.splitk_buf.view(),
+                ws_fake.splitk_cap,
+                self.f16_acc,
             )?;
         }
         Ok(())
     }
 
     /// Encodes an un-diluted BigVGAN/HiFi-GAN **LSGAN** Generator step:
-    /// `adv_weight * sum_k mean((D_k(fake)-1)^2) + fm_weight * sum_{k,l} mean(|f_{k,l}(fake)-f_{k,l}(real)|)`.
+    /// `adv_weight * sum_k mean((D_k(fake)-1)^2) + fm_weight * sum_{k,l}
+    /// mean(|f_{k,l}(fake)-f_{k,l}(real)|)`.
     ///
     /// # Errors
     /// Propagates GPU dispatch errors.
@@ -1428,34 +1477,80 @@ impl<B: Backend> CombinedDisc<B> {
             if compute_scalars {
                 let ab = if first_adv { 0.0 } else { 1.0 };
                 first_adv = false;
-                audio.mean_reduce(enc, sf.elem_loss.view(), ws_fake.loss_adv.view(), n, 1.0, ab)?;
+                audio.mean_reduce(
+                    enc,
+                    sf.elem_loss.view(),
+                    ws_fake.loss_adv.view(),
+                    n,
+                    1.0,
+                    ab,
+                )?;
                 for i in 0..(m.layers.len() - 1) {
                     let f_n = sf.layers[i].out_elems(ws_fake.batch, m.layers[i].spec.c_out);
                     let fb = if first_fm { 0.0 } else { 1.0 };
                     first_fm = false;
                     audio.l1_mean_reduce(
-                        enc, sf.layers[i].act_nchw.view(), sr.layers[i].act_nchw.view(),
-                        ws_fake.loss_fm.view(), f_n, 1.0, fb,
+                        enc,
+                        sf.layers[i].act_nchw.view(),
+                        sr.layers[i].act_nchw.view(),
+                        ws_fake.loss_fm.view(),
+                        f_n,
+                        1.0,
+                        fb,
                     )?;
                 }
             }
             encode_conv_chain_bwd(
-                enc, audio, &m.layers, &sf.layers, sf.x0.view(), Some(&sr.layers), fm_weight,
-                ws_fake.batch, false, 0.0, Some(sf.d_x0.view()), ws_fake.splitk_buf.view(),
-                ws_fake.splitk_cap, self.f16_acc,
+                enc,
+                audio,
+                &m.layers,
+                &sf.layers,
+                sf.x0.view(),
+                Some(&sr.layers),
+                fm_weight,
+                ws_fake.batch,
+                false,
+                0.0,
+                Some(sf.d_x0.view()),
+                ws_fake.splitk_buf.view(),
+                ws_fake.splitk_cap,
+                self.f16_acc,
             )?;
             let pp = PowerSpecParams {
-                batch: ws_fake.batch as u32, n_frames: sf.n_frames as u32, n_freq: sf.n_freq as u32,
-                eps: 1e-5, scale: 0.25, _pad0: 0, _pad1: 0, _pad2: 0,
+                batch: ws_fake.batch as u32,
+                n_frames: sf.n_frames as u32,
+                n_freq: sf.n_freq as u32,
+                eps: 1e-5,
+                scale: 0.25,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             audio.power_log_spec_bwd(enc, sf.spec.view(), sf.d_x0.view(), sf.d_spec.view(), pp)?;
             let stft_p = SharedAudioOps::<B>::stft_params(
-                ws_fake.batch, ws_fake.wav_len, m.n_fft, m.hop, true,
+                ws_fake.batch,
+                ws_fake.wav_len,
+                m.n_fft,
+                m.hop,
+                true,
             )?;
             audio.stft_bwd(
-                enc, sf.d_spec.view(), m.win.view(), sf.bwd_frames.view(), sf.d_wav.view(), stft_p,
+                enc,
+                sf.d_spec.view(),
+                m.win.view(),
+                sf.bwd_frames.view(),
+                sf.d_wav.view(),
+                stft_p,
             )?;
-            audio.axpby(enc, d_wav_acc, sf.d_wav.view(), d_wav_acc, tot_wav, cur_acc_beta, 1.0)?;
+            audio.axpby(
+                enc,
+                d_wav_acc,
+                sf.d_wav.view(),
+                d_wav_acc,
+                tot_wav,
+                cur_acc_beta,
+                1.0,
+            )?;
             cur_acc_beta = 1.0;
         }
 
@@ -1477,25 +1572,59 @@ impl<B: Backend> CombinedDisc<B> {
                 1.0,
             )?;
             if compute_scalars {
-                audio.mean_reduce(enc, sf.elem_loss.view(), ws_fake.loss_adv.view(), n, 1.0, 1.0)?;
+                audio.mean_reduce(
+                    enc,
+                    sf.elem_loss.view(),
+                    ws_fake.loss_adv.view(),
+                    n,
+                    1.0,
+                    1.0,
+                )?;
                 for i in 0..(m.layers.len() - 1) {
                     let f_n = sf.layers[i].out_elems(ws_fake.batch, m.layers[i].spec.c_out);
                     audio.l1_mean_reduce(
-                        enc, sf.layers[i].act_nchw.view(), sr.layers[i].act_nchw.view(),
-                        ws_fake.loss_fm.view(), f_n, 1.0, 1.0,
+                        enc,
+                        sf.layers[i].act_nchw.view(),
+                        sr.layers[i].act_nchw.view(),
+                        ws_fake.loss_fm.view(),
+                        f_n,
+                        1.0,
+                        1.0,
                     )?;
                 }
             }
             encode_conv_chain_bwd(
-                enc, audio, &m.layers, &sf.layers, sf.x0.view(), Some(&sr.layers), fm_weight,
-                ws_fake.batch, false, 0.0, Some(sf.d_x0.view()), ws_fake.splitk_buf.view(),
-                ws_fake.splitk_cap, self.f16_acc,
+                enc,
+                audio,
+                &m.layers,
+                &sf.layers,
+                sf.x0.view(),
+                Some(&sr.layers),
+                fm_weight,
+                ws_fake.batch,
+                false,
+                0.0,
+                Some(sf.d_x0.view()),
+                ws_fake.splitk_buf.view(),
+                ws_fake.splitk_cap,
+                self.f16_acc,
             )?;
             let pp = Pad1dParams {
-                batch: ws_fake.batch as u32, wav_len: ws_fake.wav_len as u32, out_len: sf.out_len as u32, _pad0: 0,
+                batch: ws_fake.batch as u32,
+                wav_len: ws_fake.wav_len as u32,
+                out_len: sf.out_len as u32,
+                _pad0: 0,
             };
             audio.reflect_pad_1d_bwd(enc, sf.d_x0.view(), sf.d_wav.view(), pp)?;
-            audio.axpby(enc, d_wav_acc, sf.d_wav.view(), d_wav_acc, tot_wav, cur_acc_beta, 1.0)?;
+            audio.axpby(
+                enc,
+                d_wav_acc,
+                sf.d_wav.view(),
+                d_wav_acc,
+                tot_wav,
+                cur_acc_beta,
+                1.0,
+            )?;
             cur_acc_beta = 1.0;
         }
         Ok(())

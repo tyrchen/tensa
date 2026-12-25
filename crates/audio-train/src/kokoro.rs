@@ -12,7 +12,11 @@
 //! - Native `KDAT001` dataset loader & 45-speaker male `VoicepackBank` for manifold-constrained
 //!   voice cloning without accent or buzz degradation.
 #![forbid(unsafe_code)]
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, clippy::too_many_arguments)]
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::too_many_arguments
+)]
 
 use std::{
     collections::BTreeMap,
@@ -227,7 +231,11 @@ pub struct CachedProsody {
 
 fn alloc_f32<B: Backend>(dev: &B, n: usize, host: bool) -> Result<B::Buffer> {
     let bytes = n.max(1) * std::mem::size_of::<f32>();
-    let placement = if host { Placement::Host } else { Placement::Device };
+    let placement = if host {
+        Placement::Host
+    } else {
+        Placement::Device
+    };
     Ok(dev.alloc_zeroed_buffer(bytes, placement)?)
 }
 
@@ -533,7 +541,16 @@ fn load_adain_resblk<B: Backend>(
     let conv1 = load_conv1d(dev, st, &format!("{prefix}.conv1"), true, true, 1, 1, 1)?;
     let conv2 = load_conv1d(dev, st, &format!("{prefix}.conv2"), true, true, 1, 1, 1)?;
     let conv1x1 = if c_in != c_out {
-        Some(load_conv1d(dev, st, &format!("{prefix}.conv1x1"), true, false, 1, 0, 1)?)
+        Some(load_conv1d(
+            dev,
+            st,
+            &format!("{prefix}.conv1x1"),
+            true,
+            false,
+            1,
+            0,
+            1,
+        )?)
     } else {
         None
     };
@@ -579,8 +596,26 @@ fn load_adain_resblock1<B: Backend>(
         alpha2.push(dev.buffer_from_slice(&a2)?);
         let pad1 = (k * dil - dil) / 2;
         let pad2 = (k - 1) / 2;
-        convs1.push(load_conv1d(dev, st, &format!("{prefix}.convs1.{i}"), true, true, 1, pad1, dil)?);
-        convs2.push(load_conv1d(dev, st, &format!("{prefix}.convs2.{i}"), true, true, 1, pad2, 1)?);
+        convs1.push(load_conv1d(
+            dev,
+            st,
+            &format!("{prefix}.convs1.{i}"),
+            true,
+            true,
+            1,
+            pad1,
+            dil,
+        )?);
+        convs2.push(load_conv1d(
+            dev,
+            st,
+            &format!("{prefix}.convs2.{i}"),
+            true,
+            true,
+            1,
+            pad2,
+            1,
+        )?);
     }
     fn to_arr<T>(v: Vec<T>, label: &str) -> Result<[T; 3]> {
         v.try_into()
@@ -624,11 +659,41 @@ impl<B: TrainBackend> KokoroModel<B> {
                 "bert.embeddings.LayerNorm.bias",
                 BERT_EMB,
             )?,
-            map_in: load_linear(dev.as_ref(), &st, "bert.encoder.embedding_hidden_mapping_in", BERT_EMB, BERT_D)?,
-            q: load_linear(dev.as_ref(), &st, &format!("{lp}.attention.query"), BERT_D, BERT_D)?,
-            k: load_linear(dev.as_ref(), &st, &format!("{lp}.attention.key"), BERT_D, BERT_D)?,
-            v: load_linear(dev.as_ref(), &st, &format!("{lp}.attention.value"), BERT_D, BERT_D)?,
-            dense: load_linear(dev.as_ref(), &st, &format!("{lp}.attention.dense"), BERT_D, BERT_D)?,
+            map_in: load_linear(
+                dev.as_ref(),
+                &st,
+                "bert.encoder.embedding_hidden_mapping_in",
+                BERT_EMB,
+                BERT_D,
+            )?,
+            q: load_linear(
+                dev.as_ref(),
+                &st,
+                &format!("{lp}.attention.query"),
+                BERT_D,
+                BERT_D,
+            )?,
+            k: load_linear(
+                dev.as_ref(),
+                &st,
+                &format!("{lp}.attention.key"),
+                BERT_D,
+                BERT_D,
+            )?,
+            v: load_linear(
+                dev.as_ref(),
+                &st,
+                &format!("{lp}.attention.value"),
+                BERT_D,
+                BERT_D,
+            )?,
+            dense: load_linear(
+                dev.as_ref(),
+                &st,
+                &format!("{lp}.attention.dense"),
+                BERT_D,
+                BERT_D,
+            )?,
             attn_ln: load_ln(
                 dev.as_ref(),
                 &st,
@@ -637,7 +702,13 @@ impl<B: TrainBackend> KokoroModel<B> {
                 BERT_D,
             )?,
             ffn: load_linear(dev.as_ref(), &st, &format!("{lp}.ffn"), BERT_D, BERT_FFN)?,
-            ffn_out: load_linear(dev.as_ref(), &st, &format!("{lp}.ffn_output"), BERT_FFN, BERT_D)?,
+            ffn_out: load_linear(
+                dev.as_ref(),
+                &st,
+                &format!("{lp}.ffn_output"),
+                BERT_FFN,
+                BERT_D,
+            )?,
             full_ln: load_ln(
                 dev.as_ref(),
                 &st,
@@ -652,7 +723,16 @@ impl<B: TrainBackend> KokoroModel<B> {
         let te_emb = read_f32_tensor(&st, "text_encoder.embedding.weight")?.1;
         let mut te_cnns = Vec::with_capacity(3);
         for i in 0..3 {
-            let c = load_conv1d(dev.as_ref(), &st, &format!("text_encoder.cnn.{i}.0"), true, true, 1, 2, 1)?;
+            let c = load_conv1d(
+                dev.as_ref(),
+                &st,
+                &format!("text_encoder.cnn.{i}.0"),
+                true,
+                true,
+                1,
+                2,
+                1,
+            )?;
             let ln = load_ln(
                 dev.as_ref(),
                 &st,
@@ -689,7 +769,13 @@ impl<B: TrainBackend> KokoroModel<B> {
             dur_lstms,
             dur_adalns,
             lstm: load_bilstm(dev.as_ref(), &st, "predictor.lstm")?,
-            dur_proj: load_linear(dev.as_ref(), &st, "predictor.duration_proj.linear_layer", HIDDEN_D, 50)?,
+            dur_proj: load_linear(
+                dev.as_ref(),
+                &st,
+                "predictor.duration_proj.linear_layer",
+                HIDDEN_D,
+                50,
+            )?,
             shared: load_bilstm(dev.as_ref(), &st, "predictor.shared")?,
             f0_blocks: vec![
                 load_adain_resblk(dev.as_ref(), &st, "predictor.F0.0", 512, 512, false)?,
@@ -712,7 +798,10 @@ impl<B: TrainBackend> KokoroModel<B> {
         source_w.copy_from_slice(&sw_vec[..9]);
         let source_b = sb_vec[0];
 
-        let up_specs = [(512usize, 256usize, 20usize, 10usize, 5usize), (256, 128, 12, 6, 3)];
+        let up_specs = [
+            (512usize, 256usize, 20usize, 10usize, 5usize),
+            (256, 128, 12, 6, 3),
+        ];
         let mut ups_vec = Vec::with_capacity(2);
         for (i, &(ci, co, k, s, pad)) in up_specs.iter().enumerate() {
             let (_, uw) = fold_weight_norm_dim0(&st, &format!("decoder.generator.ups.{i}"))?;
@@ -729,8 +818,26 @@ impl<B: TrainBackend> KokoroModel<B> {
         }
 
         let noise_convs = [
-            load_conv1d(dev.as_ref(), &st, "decoder.generator.noise_convs.0", false, true, 6, 3, 1)?,
-            load_conv1d(dev.as_ref(), &st, "decoder.generator.noise_convs.1", false, true, 1, 0, 1)?,
+            load_conv1d(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_convs.0",
+                false,
+                true,
+                6,
+                3,
+                1,
+            )?,
+            load_conv1d(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_convs.1",
+                false,
+                true,
+                1,
+                0,
+                1,
+            )?,
         ];
         let noise_res = [
             load_adain_resblock1(dev.as_ref(), &st, "decoder.generator.noise_res.0", 256, 7)?,
@@ -739,7 +846,13 @@ impl<B: TrainBackend> KokoroModel<B> {
         let rb_specs = [(256, 3), (256, 7), (256, 11), (128, 3), (128, 7), (128, 11)];
         let mut rbs = Vec::with_capacity(6);
         for (i, &(c, k)) in rb_specs.iter().enumerate() {
-            rbs.push(load_adain_resblock1(dev.as_ref(), &st, &format!("decoder.generator.resblocks.{i}"), c, k)?);
+            rbs.push(load_adain_resblock1(
+                dev.as_ref(),
+                &st,
+                &format!("decoder.generator.resblocks.{i}"),
+                c,
+                k,
+            )?);
         }
 
         let mut win20 = [0.0f32; GEN_NFFT];
@@ -767,7 +880,16 @@ impl<B: TrainBackend> KokoroModel<B> {
             resblocks: rbs
                 .try_into()
                 .map_err(|_| AudioTrainError::InvalidArg("expected 6 resblocks".into()))?,
-            conv_post: load_conv1d(dev.as_ref(), &st, "decoder.generator.conv_post", true, true, 1, 3, 1)?,
+            conv_post: load_conv1d(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.conv_post",
+                true,
+                true,
+                1,
+                3,
+                1,
+            )?,
             win20,
             dft_cos,
             dft_sin,
@@ -801,7 +923,13 @@ impl<B: TrainBackend> KokoroModel<B> {
 
     // ---------------- Primitive Helpers ----------------
 
-    fn run_conv1d_gpu(&self, x: &B::Buffer, t_in: usize, conv: &Conv1dGpu<B>, out_host: bool) -> Result<(B::Buffer, usize)> {
+    fn run_conv1d_gpu(
+        &self,
+        x: &B::Buffer,
+        t_in: usize,
+        conv: &Conv1dGpu<B>,
+        out_host: bool,
+    ) -> Result<(B::Buffer, usize)> {
         let eff_k = (conv.k - 1) * conv.dilation + 1;
         let t_out = (t_in + 2 * conv.pad - eff_k) / conv.stride + 1;
         let col = alloc_f32(self.dev.as_ref(), t_out * conv.c_in * conv.k, false)?;
@@ -900,13 +1028,39 @@ impl<B: TrainBackend> KokoroModel<B> {
         let rstd = alloc_f32(self.dev.as_ref(), blk.c_in.max(blk.c_out), false)?;
         {
             let mut enc = self.dev.begin_batch()?;
-            self.ops.gemm_nt(&mut enc, s_buf.view(), blk.norm1.fc.w.view(), blk.norm1.fc.b.view(), gb1.view(), 1, STYLE_D, 2 * blk.c_in, true, 1.0, 0.0)?;
-            self.ops.adain1d_fwd(&mut enc, x_buf.view(), gb1.view(), n1.view(), mean.view(), rstd.view(), 1, t_in, blk.c_in, true, 1e-5)?;
-            self.ops.leaky_relu_fwd(&mut enc, n1.view(), a1.view(), t_in * blk.c_in, 0.2)?;
+            self.ops.gemm_nt(
+                &mut enc,
+                s_buf.view(),
+                blk.norm1.fc.w.view(),
+                blk.norm1.fc.b.view(),
+                gb1.view(),
+                1,
+                STYLE_D,
+                2 * blk.c_in,
+                true,
+                1.0,
+                0.0,
+            )?;
+            self.ops.adain1d_fwd(
+                &mut enc,
+                x_buf.view(),
+                gb1.view(),
+                n1.view(),
+                mean.view(),
+                rstd.view(),
+                1,
+                t_in,
+                blk.c_in,
+                true,
+                1e-5,
+            )?;
+            self.ops
+                .leaky_relu_fwd(&mut enc, n1.view(), a1.view(), t_in * blk.c_in, 0.2)?;
             enc.commit_and_wait()?;
         }
 
-        // 2. Optional depthwise ConvTranspose1d(k=3, s=2, pad=1, out_pad=1) + shortcut nearest 2x upsample
+        // 2. Optional depthwise ConvTranspose1d(k=3, s=2, pad=1, out_pad=1) + shortcut nearest 2x
+        //    upsample
         let (x_mid, sc_in, t_out) = if let Some((pw, pb)) = &blk.pool {
             let a1_h: Vec<f32> = a1.to_vec()?;
             let t_up = t_in * 2;
@@ -921,7 +1075,8 @@ impl<B: TrainBackend> KokoroModel<B> {
                 for k in 0..3 {
                     let to = (ti * 2 + k) as isize - 1;
                     if to >= 0 && (to as usize) < t_up {
-                        let dst = &mut pooled[(to as usize) * blk.c_in..(to as usize + 1) * blk.c_in];
+                        let dst =
+                            &mut pooled[(to as usize) * blk.c_in..(to as usize + 1) * blk.c_in];
                         for c in 0..blk.c_in {
                             dst[c] += row[c] * pw[c * 3 + k];
                         }
@@ -951,9 +1106,34 @@ impl<B: TrainBackend> KokoroModel<B> {
         let a2 = alloc_f32(self.dev.as_ref(), t_out * blk.c_out, false)?;
         {
             let mut enc = self.dev.begin_batch()?;
-            self.ops.gemm_nt(&mut enc, s_buf.view(), blk.norm2.fc.w.view(), blk.norm2.fc.b.view(), gb2.view(), 1, STYLE_D, 2 * blk.c_out, true, 1.0, 0.0)?;
-            self.ops.adain1d_fwd(&mut enc, c1.view(), gb2.view(), n2.view(), mean.view(), rstd.view(), 1, t_out, blk.c_out, true, 1e-5)?;
-            self.ops.leaky_relu_fwd(&mut enc, n2.view(), a2.view(), t_out * blk.c_out, 0.2)?;
+            self.ops.gemm_nt(
+                &mut enc,
+                s_buf.view(),
+                blk.norm2.fc.w.view(),
+                blk.norm2.fc.b.view(),
+                gb2.view(),
+                1,
+                STYLE_D,
+                2 * blk.c_out,
+                true,
+                1.0,
+                0.0,
+            )?;
+            self.ops.adain1d_fwd(
+                &mut enc,
+                c1.view(),
+                gb2.view(),
+                n2.view(),
+                mean.view(),
+                rstd.view(),
+                1,
+                t_out,
+                blk.c_out,
+                true,
+                1e-5,
+            )?;
+            self.ops
+                .leaky_relu_fwd(&mut enc, n2.view(), a2.view(), t_out * blk.c_out, 0.2)?;
             enc.commit_and_wait()?;
         }
         let (c2, _) = self.run_conv1d_gpu(&a2, t_out, &blk.conv2, false)?;
@@ -1000,30 +1180,156 @@ impl<B: TrainBackend> KokoroModel<B> {
         let out_c = alloc_f32(self.dev.as_ref(), t_len * blk.c, false)?;
         {
             let mut enc = self.dev.begin_batch()?;
-            self.ops.axpby(&mut enc, x_in.view(), x_in.view(), x.view(), t_len * blk.c, 1.0, 0.0)?;
+            self.ops.axpby(
+                &mut enc,
+                x_in.view(),
+                x_in.view(),
+                x.view(),
+                t_len * blk.c,
+                1.0,
+                0.0,
+            )?;
             for i in 0..3 {
                 // n1 -> snake1(linear alpha: clamp=0.0) -> conv1
-                self.ops.gemm_nt(&mut enc, s_buf.view(), blk.adain1[i].fc.w.view(), blk.adain1[i].fc.b.view(), gb.view(), 1, STYLE_D, 2 * blk.c, true, 1.0, 0.0)?;
-                self.ops.adain1d_fwd(&mut enc, x.view(), gb.view(), xt1.view(), mean.view(), rstd.view(), 1, t_len, blk.c, true, 1e-5)?;
-                self.ops.snake1d_fwd(&mut enc, xt1.view(), blk.alpha1[i].view(), xt2.view(), t_len, blk.c, 0.0)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    s_buf.view(),
+                    blk.adain1[i].fc.w.view(),
+                    blk.adain1[i].fc.b.view(),
+                    gb.view(),
+                    1,
+                    STYLE_D,
+                    2 * blk.c,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.adain1d_fwd(
+                    &mut enc,
+                    x.view(),
+                    gb.view(),
+                    xt1.view(),
+                    mean.view(),
+                    rstd.view(),
+                    1,
+                    t_len,
+                    blk.c,
+                    true,
+                    1e-5,
+                )?;
+                self.ops.snake1d_fwd(
+                    &mut enc,
+                    xt1.view(),
+                    blk.alpha1[i].view(),
+                    xt2.view(),
+                    t_len,
+                    blk.c,
+                    0.0,
+                )?;
                 let c1 = &blk.convs1[i];
-                self.ops.im2col_1d(&mut enc, xt2.view(), col.view(), Im2Col1dParams {
-                    batch: 1, t_in: t_len as u32, c_in: c1.c_in as u32, kernel_size: c1.k as u32,
-                    stride: 1, pad: c1.pad as u32, dilation: c1.dilation as u32, t_out: t_len as u32,
-                })?;
-                self.ops.gemm_nt(&mut enc, col.view(), c1.w.view(), c1.b.view(), out_c.view(), t_len, c1.c_in * c1.k, c1.c_out, true, 1.0, 0.0)?;
+                self.ops.im2col_1d(
+                    &mut enc,
+                    xt2.view(),
+                    col.view(),
+                    Im2Col1dParams {
+                        batch: 1,
+                        t_in: t_len as u32,
+                        c_in: c1.c_in as u32,
+                        kernel_size: c1.k as u32,
+                        stride: 1,
+                        pad: c1.pad as u32,
+                        dilation: c1.dilation as u32,
+                        t_out: t_len as u32,
+                    },
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    col.view(),
+                    c1.w.view(),
+                    c1.b.view(),
+                    out_c.view(),
+                    t_len,
+                    c1.c_in * c1.k,
+                    c1.c_out,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
 
                 // n2 -> snake2(linear alpha: clamp=0.0) -> conv2 -> residual add
-                self.ops.gemm_nt(&mut enc, s_buf.view(), blk.adain2[i].fc.w.view(), blk.adain2[i].fc.b.view(), gb.view(), 1, STYLE_D, 2 * blk.c, true, 1.0, 0.0)?;
-                self.ops.adain1d_fwd(&mut enc, out_c.view(), gb.view(), xt1.view(), mean.view(), rstd.view(), 1, t_len, blk.c, true, 1e-5)?;
-                self.ops.snake1d_fwd(&mut enc, xt1.view(), blk.alpha2[i].view(), xt2.view(), t_len, blk.c, 0.0)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    s_buf.view(),
+                    blk.adain2[i].fc.w.view(),
+                    blk.adain2[i].fc.b.view(),
+                    gb.view(),
+                    1,
+                    STYLE_D,
+                    2 * blk.c,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.adain1d_fwd(
+                    &mut enc,
+                    out_c.view(),
+                    gb.view(),
+                    xt1.view(),
+                    mean.view(),
+                    rstd.view(),
+                    1,
+                    t_len,
+                    blk.c,
+                    true,
+                    1e-5,
+                )?;
+                self.ops.snake1d_fwd(
+                    &mut enc,
+                    xt1.view(),
+                    blk.alpha2[i].view(),
+                    xt2.view(),
+                    t_len,
+                    blk.c,
+                    0.0,
+                )?;
                 let c2 = &blk.convs2[i];
-                self.ops.im2col_1d(&mut enc, xt2.view(), col.view(), Im2Col1dParams {
-                    batch: 1, t_in: t_len as u32, c_in: c2.c_in as u32, kernel_size: c2.k as u32,
-                    stride: 1, pad: c2.pad as u32, dilation: 1, t_out: t_len as u32,
-                })?;
-                self.ops.gemm_nt(&mut enc, col.view(), c2.w.view(), c2.b.view(), out_c.view(), t_len, c2.c_in * c2.k, c2.c_out, true, 1.0, 0.0)?;
-                self.ops.axpby(&mut enc, x.view(), out_c.view(), x.view(), t_len * blk.c, 1.0, 1.0)?;
+                self.ops.im2col_1d(
+                    &mut enc,
+                    xt2.view(),
+                    col.view(),
+                    Im2Col1dParams {
+                        batch: 1,
+                        t_in: t_len as u32,
+                        c_in: c2.c_in as u32,
+                        kernel_size: c2.k as u32,
+                        stride: 1,
+                        pad: c2.pad as u32,
+                        dilation: 1,
+                        t_out: t_len as u32,
+                    },
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    col.view(),
+                    c2.w.view(),
+                    c2.b.view(),
+                    out_c.view(),
+                    t_len,
+                    c2.c_in * c2.k,
+                    c2.c_out,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.axpby(
+                    &mut enc,
+                    x.view(),
+                    out_c.view(),
+                    x.view(),
+                    t_len * blk.c,
+                    1.0,
+                    1.0,
+                )?;
             }
             enc.commit_and_wait()?;
         }
@@ -1032,20 +1338,18 @@ impl<B: TrainBackend> KokoroModel<B> {
 
     // ---------------- High-Level Kokoro Forward Stages ----------------
 
-    /// Runs `ALBERT` + `bert_encoder` + `TextEncoder` + `ProsodyPredictor` for `ids` and `s_pr[128]`,
-    /// returning cached `(asr, f0, n, pred_dur)` so `decode_with_style` can be evaluated rapidly.
+    /// Runs `ALBERT` + `bert_encoder` + `TextEncoder` + `ProsodyPredictor` for `ids` and
+    /// `s_pr[128]`, returning cached `(asr, f0, n, pred_dur)` so `decode_with_style` can be
+    /// evaluated rapidly.
     ///
     /// # Errors
     /// Propagates GPU execution errors.
-    pub fn predict_prosody(
-        &self,
-        ids: &[i32],
-        s_pr: &[f32],
-        speed: f32,
-    ) -> Result<CachedProsody> {
+    pub fn predict_prosody(&self, ids: &[i32], s_pr: &[f32], speed: f32) -> Result<CachedProsody> {
         let t_tok = ids.len();
         if t_tok == 0 || t_tok > 512 {
-            return Err(AudioTrainError::InvalidArg(format!("invalid token len {t_tok}")));
+            return Err(AudioTrainError::InvalidArg(format!(
+                "invalid token len {t_tok}"
+            )));
         }
 
         // 1. ALBERT embeddings + 12 weight-shared Transformer iterations on GPU
@@ -1079,23 +1383,182 @@ impl<B: TrainBackend> KokoroModel<B> {
 
         {
             let mut enc = self.dev.begin_batch()?;
-            self.ops.layernorm_fwd(&mut enc, emb_buf.view(), self.bert.emb_ln.w.view(), self.bert.emb_ln.b.view(), emb_ln_out.view(), ln_m.view(), ln_r.view(), t_tok, BERT_EMB, 1e-12)?;
-            self.ops.gemm_nt(&mut enc, emb_ln_out.view(), self.bert.map_in.w.view(), self.bert.map_in.b.view(), x_buf.view(), t_tok, BERT_EMB, BERT_D, true, 1.0, 0.0)?;
+            self.ops.layernorm_fwd(
+                &mut enc,
+                emb_buf.view(),
+                self.bert.emb_ln.w.view(),
+                self.bert.emb_ln.b.view(),
+                emb_ln_out.view(),
+                ln_m.view(),
+                ln_r.view(),
+                t_tok,
+                BERT_EMB,
+                1e-12,
+            )?;
+            self.ops.gemm_nt(
+                &mut enc,
+                emb_ln_out.view(),
+                self.bert.map_in.w.view(),
+                self.bert.map_in.b.view(),
+                x_buf.view(),
+                t_tok,
+                BERT_EMB,
+                BERT_D,
+                true,
+                1.0,
+                0.0,
+            )?;
             for _ in 0..BERT_LAYERS {
-                self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert.q.w.view(), self.bert.q.b.view(), q.view(), t_tok, BERT_D, BERT_D, true, 1.0, 0.0)?;
-                self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert.k.w.view(), self.bert.k.b.view(), k.view(), t_tok, BERT_D, BERT_D, true, 1.0, 0.0)?;
-                self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert.v.w.view(), self.bert.v.b.view(), v.view(), t_tok, BERT_D, BERT_D, true, 1.0, 0.0)?;
-                self.ops.sdpa_fwd(&mut enc, q.view(), k.view(), v.view(), mask.view(), attn.view(), lse.view(), 1, t_tok, BERT_HEADS, BERT_HD, scale)?;
-                self.ops.gemm_nt(&mut enc, attn.view(), self.bert.dense.w.view(), self.bert.dense.b.view(), attn_out.view(), t_tok, BERT_D, BERT_D, true, 1.0, 0.0)?;
-                self.ops.axpby(&mut enc, x_buf.view(), attn_out.view(), res_buf.view(), t_tok * BERT_D, 1.0, 1.0)?;
-                self.ops.layernorm_fwd(&mut enc, res_buf.view(), self.bert.attn_ln.w.view(), self.bert.attn_ln.b.view(), x_buf.view(), ln_m.view(), ln_r.view(), t_tok, BERT_D, 1e-12)?;
-                self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert.ffn.w.view(), self.bert.ffn.b.view(), ffn_h.view(), t_tok, BERT_D, BERT_FFN, true, 1.0, 0.0)?;
-                self.ops.gelu_fwd(&mut enc, ffn_h.view(), ffn_a.view(), t_tok * BERT_FFN)?;
-                self.ops.gemm_nt(&mut enc, ffn_a.view(), self.bert.ffn_out.w.view(), self.bert.ffn_out.b.view(), ffn_out.view(), t_tok, BERT_FFN, BERT_D, true, 1.0, 0.0)?;
-                self.ops.axpby(&mut enc, x_buf.view(), ffn_out.view(), res_buf.view(), t_tok * BERT_D, 1.0, 1.0)?;
-                self.ops.layernorm_fwd(&mut enc, res_buf.view(), self.bert.full_ln.w.view(), self.bert.full_ln.b.view(), x_buf.view(), ln_m.view(), ln_r.view(), t_tok, BERT_D, 1e-12)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    self.bert.q.w.view(),
+                    self.bert.q.b.view(),
+                    q.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    self.bert.k.w.view(),
+                    self.bert.k.b.view(),
+                    k.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    self.bert.v.w.view(),
+                    self.bert.v.b.view(),
+                    v.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.sdpa_fwd(
+                    &mut enc,
+                    q.view(),
+                    k.view(),
+                    v.view(),
+                    mask.view(),
+                    attn.view(),
+                    lse.view(),
+                    1,
+                    t_tok,
+                    BERT_HEADS,
+                    BERT_HD,
+                    scale,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    attn.view(),
+                    self.bert.dense.w.view(),
+                    self.bert.dense.b.view(),
+                    attn_out.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.axpby(
+                    &mut enc,
+                    x_buf.view(),
+                    attn_out.view(),
+                    res_buf.view(),
+                    t_tok * BERT_D,
+                    1.0,
+                    1.0,
+                )?;
+                self.ops.layernorm_fwd(
+                    &mut enc,
+                    res_buf.view(),
+                    self.bert.attn_ln.w.view(),
+                    self.bert.attn_ln.b.view(),
+                    x_buf.view(),
+                    ln_m.view(),
+                    ln_r.view(),
+                    t_tok,
+                    BERT_D,
+                    1e-12,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    self.bert.ffn.w.view(),
+                    self.bert.ffn.b.view(),
+                    ffn_h.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_FFN,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops
+                    .gelu_fwd(&mut enc, ffn_h.view(), ffn_a.view(), t_tok * BERT_FFN)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    ffn_a.view(),
+                    self.bert.ffn_out.w.view(),
+                    self.bert.ffn_out.b.view(),
+                    ffn_out.view(),
+                    t_tok,
+                    BERT_FFN,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.axpby(
+                    &mut enc,
+                    x_buf.view(),
+                    ffn_out.view(),
+                    res_buf.view(),
+                    t_tok * BERT_D,
+                    1.0,
+                    1.0,
+                )?;
+                self.ops.layernorm_fwd(
+                    &mut enc,
+                    res_buf.view(),
+                    self.bert.full_ln.w.view(),
+                    self.bert.full_ln.b.view(),
+                    x_buf.view(),
+                    ln_m.view(),
+                    ln_r.view(),
+                    t_tok,
+                    BERT_D,
+                    1e-12,
+                )?;
             }
-            self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert_enc.w.view(), self.bert_enc.b.view(), d_en_buf.view(), t_tok, BERT_D, HIDDEN_D, true, 1.0, 0.0)?;
+            self.ops.gemm_nt(
+                &mut enc,
+                x_buf.view(),
+                self.bert_enc.w.view(),
+                self.bert_enc.b.view(),
+                d_en_buf.view(),
+                t_tok,
+                BERT_D,
+                HIDDEN_D,
+                true,
+                1.0,
+                0.0,
+            )?;
             enc.commit_and_wait()?;
         }
         let d_en: Vec<f32> = d_en_buf.to_vec()?;
@@ -1132,7 +1595,11 @@ impl<B: TrainBackend> KokoroModel<B> {
             for t in 0..t_tok {
                 let sl = &h[t * HIDDEN_D..(t + 1) * HIDDEN_D];
                 let mean = sl.iter().map(|&v| f64::from(v)).sum::<f64>() / HIDDEN_D as f64;
-                let var = sl.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / HIDDEN_D as f64;
+                let var = sl
+                    .iter()
+                    .map(|&v| (f64::from(v) - mean).powi(2))
+                    .sum::<f64>()
+                    / HIDDEN_D as f64;
                 let rstd = (var + 1e-5).sqrt().recip();
                 for c in 0..HIDDEN_D {
                     let xhat = (f64::from(sl[c]) - mean) * rstd;
@@ -1216,8 +1683,20 @@ impl<B: TrainBackend> KokoroModel<B> {
             let ln_o = alloc_f32(self.dev.as_ref(), t_tok * HIDDEN_D, false)?;
             let act_o = alloc_f32(self.dev.as_ref(), t_tok * HIDDEN_D, true)?;
             let mut enc = self.dev.begin_batch()?;
-            self.ops.layernorm_fwd(&mut enc, c_out.view(), ln.w.view(), ln.b.view(), ln_o.view(), ln_m.view(), ln_r.view(), t_tok, HIDDEN_D, 1e-5)?;
-            self.ops.leaky_relu_fwd(&mut enc, ln_o.view(), act_o.view(), t_tok * HIDDEN_D, 0.2)?;
+            self.ops.layernorm_fwd(
+                &mut enc,
+                c_out.view(),
+                ln.w.view(),
+                ln.b.view(),
+                ln_o.view(),
+                ln_m.view(),
+                ln_r.view(),
+                t_tok,
+                HIDDEN_D,
+                1e-5,
+            )?;
+            self.ops
+                .leaky_relu_fwd(&mut enc, ln_o.view(), act_o.view(), t_tok * HIDDEN_D, 0.2)?;
             enc.commit_and_wait()?;
             te_buf = act_o;
         }
@@ -1240,7 +1719,8 @@ impl<B: TrainBackend> KokoroModel<B> {
         })
     }
 
-    /// Runs `Decoder` + `ISTFTNet Generator` given cached `(asr, f0, n)` and acoustic style `s_ac[128]`.
+    /// Runs `Decoder` + `ISTFTNet Generator` given cached `(asr, f0, n)` and acoustic style
+    /// `s_ac[128]`.
     ///
     /// Pass `seed = Some(0)` for deterministic harmonic excitation (parity/search), or `None` for
     /// standard random-phase excitation.
@@ -1277,7 +1757,8 @@ impl<B: TrainBackend> KokoroModel<B> {
             enc_in.push(n_ds[t]);
         }
         let enc_in_buf = self.dev.buffer_from_slice(&enc_in)?;
-        let (mut x_buf, mut t_cur) = self.run_adain_resblk(&enc_in_buf, l, &s_buf, &self.decoder.encode)?;
+        let (mut x_buf, mut t_cur) =
+            self.run_adain_resblk(&enc_in_buf, l, &s_buf, &self.decoder.encode)?;
 
         // decode[0..4]: concat([x(1024), asr_res(64), f0_ds(1), n_ds(1)]) -> 1090
         for blk in &self.decoder.decode {
@@ -1312,7 +1793,8 @@ impl<B: TrainBackend> KokoroModel<B> {
             let up_out = alloc_f32(self.dev.as_ref(), t_up * co, i == 1)?;
             {
                 let mut enc = self.dev.begin_batch()?;
-                self.ops.leaky_relu_fwd(&mut enc, x.view(), lrelu.view(), t_x * c_x, 0.1)?;
+                self.ops
+                    .leaky_relu_fwd(&mut enc, x.view(), lrelu.view(), t_x * c_x, 0.1)?;
                 self.ops.conv_transpose_1d_fwd(
                     &mut enc,
                     lrelu.view(),
@@ -1342,25 +1824,74 @@ impl<B: TrainBackend> KokoroModel<B> {
                 (up_out, t_up)
             };
 
-            let (ns_conv, ns_t) = self.run_conv1d_gpu(&har_buf, har_frames, &self.decoder.generator.noise_convs[i], false)?;
+            let (ns_conv, ns_t) = self.run_conv1d_gpu(
+                &har_buf,
+                har_frames,
+                &self.decoder.generator.noise_convs[i],
+                false,
+            )?;
             debug_assert_eq!(ns_t, t_stage);
-            let ns_res = self.run_adain_resblock1(&ns_conv, t_stage, &s_buf, &self.decoder.generator.noise_res[i])?;
+            let ns_res = self.run_adain_resblock1(
+                &ns_conv,
+                t_stage,
+                &s_buf,
+                &self.decoder.generator.noise_res[i],
+            )?;
 
             let stage_in = alloc_f32(self.dev.as_ref(), t_stage * co, false)?;
             {
                 let mut enc = self.dev.begin_batch()?;
-                self.ops.axpby(&mut enc, up_ready.view(), ns_res.view(), stage_in.view(), t_stage * co, 1.0, 1.0)?;
+                self.ops.axpby(
+                    &mut enc,
+                    up_ready.view(),
+                    ns_res.view(),
+                    stage_in.view(),
+                    t_stage * co,
+                    1.0,
+                    1.0,
+                )?;
                 enc.commit_and_wait()?;
             }
 
-            let rb0 = self.run_adain_resblock1(&stage_in, t_stage, &s_buf, &self.decoder.generator.resblocks[i * 3])?;
-            let rb1 = self.run_adain_resblock1(&stage_in, t_stage, &s_buf, &self.decoder.generator.resblocks[i * 3 + 1])?;
-            let rb2 = self.run_adain_resblock1(&stage_in, t_stage, &s_buf, &self.decoder.generator.resblocks[i * 3 + 2])?;
+            let rb0 = self.run_adain_resblock1(
+                &stage_in,
+                t_stage,
+                &s_buf,
+                &self.decoder.generator.resblocks[i * 3],
+            )?;
+            let rb1 = self.run_adain_resblock1(
+                &stage_in,
+                t_stage,
+                &s_buf,
+                &self.decoder.generator.resblocks[i * 3 + 1],
+            )?;
+            let rb2 = self.run_adain_resblock1(
+                &stage_in,
+                t_stage,
+                &s_buf,
+                &self.decoder.generator.resblocks[i * 3 + 2],
+            )?;
             let stage_out = alloc_f32(self.dev.as_ref(), t_stage * co, false)?;
             {
                 let mut enc = self.dev.begin_batch()?;
-                self.ops.axpby(&mut enc, rb0.view(), rb1.view(), stage_out.view(), t_stage * co, 1.0 / 3.0, 1.0 / 3.0)?;
-                self.ops.axpby(&mut enc, stage_out.view(), rb2.view(), stage_out.view(), t_stage * co, 1.0, 1.0 / 3.0)?;
+                self.ops.axpby(
+                    &mut enc,
+                    rb0.view(),
+                    rb1.view(),
+                    stage_out.view(),
+                    t_stage * co,
+                    1.0 / 3.0,
+                    1.0 / 3.0,
+                )?;
+                self.ops.axpby(
+                    &mut enc,
+                    stage_out.view(),
+                    rb2.view(),
+                    stage_out.view(),
+                    t_stage * co,
+                    1.0,
+                    1.0 / 3.0,
+                )?;
                 enc.commit_and_wait()?;
             }
             x = stage_out;
@@ -1372,10 +1903,12 @@ impl<B: TrainBackend> KokoroModel<B> {
         let post_act = alloc_f32(self.dev.as_ref(), t_x * c_x, false)?;
         {
             let mut enc = self.dev.begin_batch()?;
-            self.ops.leaky_relu_fwd(&mut enc, x.view(), post_act.view(), t_x * c_x, 0.01)?;
+            self.ops
+                .leaky_relu_fwd(&mut enc, x.view(), post_act.view(), t_x * c_x, 0.01)?;
             enc.commit_and_wait()?;
         }
-        let (post_out, post_t) = self.run_conv1d_gpu(&post_act, t_x, &self.decoder.generator.conv_post, true)?;
+        let (post_out, post_t) =
+            self.run_conv1d_gpu(&post_act, t_x, &self.decoder.generator.conv_post, true)?;
         let spec_raw: Vec<f32> = post_out.to_vec()?;
         let wav = self.istft_20(&spec_raw, post_t);
         Ok(wav)
@@ -1450,23 +1983,182 @@ impl<B: TrainBackend> KokoroModel<B> {
 
         {
             let mut enc = self.dev.begin_batch()?;
-            self.ops.layernorm_fwd(&mut enc, emb_buf.view(), self.bert.emb_ln.w.view(), self.bert.emb_ln.b.view(), emb_ln_out.view(), ln_m.view(), ln_r.view(), t_tok, BERT_EMB, 1e-12)?;
-            self.ops.gemm_nt(&mut enc, emb_ln_out.view(), self.bert.map_in.w.view(), self.bert.map_in.b.view(), x_buf.view(), t_tok, BERT_EMB, BERT_D, true, 1.0, 0.0)?;
+            self.ops.layernorm_fwd(
+                &mut enc,
+                emb_buf.view(),
+                self.bert.emb_ln.w.view(),
+                self.bert.emb_ln.b.view(),
+                emb_ln_out.view(),
+                ln_m.view(),
+                ln_r.view(),
+                t_tok,
+                BERT_EMB,
+                1e-12,
+            )?;
+            self.ops.gemm_nt(
+                &mut enc,
+                emb_ln_out.view(),
+                self.bert.map_in.w.view(),
+                self.bert.map_in.b.view(),
+                x_buf.view(),
+                t_tok,
+                BERT_EMB,
+                BERT_D,
+                true,
+                1.0,
+                0.0,
+            )?;
             for _ in 0..BERT_LAYERS {
-                self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert.q.w.view(), self.bert.q.b.view(), q.view(), t_tok, BERT_D, BERT_D, true, 1.0, 0.0)?;
-                self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert.k.w.view(), self.bert.k.b.view(), k.view(), t_tok, BERT_D, BERT_D, true, 1.0, 0.0)?;
-                self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert.v.w.view(), self.bert.v.b.view(), v.view(), t_tok, BERT_D, BERT_D, true, 1.0, 0.0)?;
-                self.ops.sdpa_fwd(&mut enc, q.view(), k.view(), v.view(), mask.view(), attn.view(), lse.view(), 1, t_tok, BERT_HEADS, BERT_HD, scale)?;
-                self.ops.gemm_nt(&mut enc, attn.view(), self.bert.dense.w.view(), self.bert.dense.b.view(), attn_out.view(), t_tok, BERT_D, BERT_D, true, 1.0, 0.0)?;
-                self.ops.axpby(&mut enc, x_buf.view(), attn_out.view(), res_buf.view(), t_tok * BERT_D, 1.0, 1.0)?;
-                self.ops.layernorm_fwd(&mut enc, res_buf.view(), self.bert.attn_ln.w.view(), self.bert.attn_ln.b.view(), x_buf.view(), ln_m.view(), ln_r.view(), t_tok, BERT_D, 1e-12)?;
-                self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert.ffn.w.view(), self.bert.ffn.b.view(), ffn_h.view(), t_tok, BERT_D, BERT_FFN, true, 1.0, 0.0)?;
-                self.ops.gelu_fwd(&mut enc, ffn_h.view(), ffn_a.view(), t_tok * BERT_FFN)?;
-                self.ops.gemm_nt(&mut enc, ffn_a.view(), self.bert.ffn_out.w.view(), self.bert.ffn_out.b.view(), ffn_out.view(), t_tok, BERT_FFN, BERT_D, true, 1.0, 0.0)?;
-                self.ops.axpby(&mut enc, x_buf.view(), ffn_out.view(), res_buf.view(), t_tok * BERT_D, 1.0, 1.0)?;
-                self.ops.layernorm_fwd(&mut enc, res_buf.view(), self.bert.full_ln.w.view(), self.bert.full_ln.b.view(), x_buf.view(), ln_m.view(), ln_r.view(), t_tok, BERT_D, 1e-12)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    self.bert.q.w.view(),
+                    self.bert.q.b.view(),
+                    q.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    self.bert.k.w.view(),
+                    self.bert.k.b.view(),
+                    k.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    self.bert.v.w.view(),
+                    self.bert.v.b.view(),
+                    v.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.sdpa_fwd(
+                    &mut enc,
+                    q.view(),
+                    k.view(),
+                    v.view(),
+                    mask.view(),
+                    attn.view(),
+                    lse.view(),
+                    1,
+                    t_tok,
+                    BERT_HEADS,
+                    BERT_HD,
+                    scale,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    attn.view(),
+                    self.bert.dense.w.view(),
+                    self.bert.dense.b.view(),
+                    attn_out.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.axpby(
+                    &mut enc,
+                    x_buf.view(),
+                    attn_out.view(),
+                    res_buf.view(),
+                    t_tok * BERT_D,
+                    1.0,
+                    1.0,
+                )?;
+                self.ops.layernorm_fwd(
+                    &mut enc,
+                    res_buf.view(),
+                    self.bert.attn_ln.w.view(),
+                    self.bert.attn_ln.b.view(),
+                    x_buf.view(),
+                    ln_m.view(),
+                    ln_r.view(),
+                    t_tok,
+                    BERT_D,
+                    1e-12,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    self.bert.ffn.w.view(),
+                    self.bert.ffn.b.view(),
+                    ffn_h.view(),
+                    t_tok,
+                    BERT_D,
+                    BERT_FFN,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops
+                    .gelu_fwd(&mut enc, ffn_h.view(), ffn_a.view(), t_tok * BERT_FFN)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    ffn_a.view(),
+                    self.bert.ffn_out.w.view(),
+                    self.bert.ffn_out.b.view(),
+                    ffn_out.view(),
+                    t_tok,
+                    BERT_FFN,
+                    BERT_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.axpby(
+                    &mut enc,
+                    x_buf.view(),
+                    ffn_out.view(),
+                    res_buf.view(),
+                    t_tok * BERT_D,
+                    1.0,
+                    1.0,
+                )?;
+                self.ops.layernorm_fwd(
+                    &mut enc,
+                    res_buf.view(),
+                    self.bert.full_ln.w.view(),
+                    self.bert.full_ln.b.view(),
+                    x_buf.view(),
+                    ln_m.view(),
+                    ln_r.view(),
+                    t_tok,
+                    BERT_D,
+                    1e-12,
+                )?;
             }
-            self.ops.gemm_nt(&mut enc, x_buf.view(), self.bert_enc.w.view(), self.bert_enc.b.view(), d_en_buf.view(), t_tok, BERT_D, HIDDEN_D, true, 1.0, 0.0)?;
+            self.ops.gemm_nt(
+                &mut enc,
+                x_buf.view(),
+                self.bert_enc.w.view(),
+                self.bert_enc.b.view(),
+                d_en_buf.view(),
+                t_tok,
+                BERT_D,
+                HIDDEN_D,
+                true,
+                1.0,
+                0.0,
+            )?;
             enc.commit_and_wait()?;
         }
         let d_en: Vec<f32> = d_en_buf.to_vec()?;
@@ -1483,7 +2175,19 @@ impl<B: TrainBackend> KokoroModel<B> {
             let gb_buf = alloc_f32(self.dev.as_ref(), 2 * HIDDEN_D, true)?;
             {
                 let mut enc = self.dev.begin_batch()?;
-                self.ops.gemm_nt(&mut enc, s_pr_buf.view(), self.predictor.dur_adalns[i].w.view(), self.predictor.dur_adalns[i].b.view(), gb_buf.view(), 1, STYLE_D, 2 * HIDDEN_D, true, 1.0, 0.0)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    s_pr_buf.view(),
+                    self.predictor.dur_adalns[i].w.view(),
+                    self.predictor.dur_adalns[i].b.view(),
+                    gb_buf.view(),
+                    1,
+                    STYLE_D,
+                    2 * HIDDEN_D,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
                 enc.commit_and_wait()?;
             }
             let gb: Vec<f32> = gb_buf.to_vec()?;
@@ -1491,7 +2195,11 @@ impl<B: TrainBackend> KokoroModel<B> {
             for t in 0..t_tok {
                 let sl = &h[t * HIDDEN_D..(t + 1) * HIDDEN_D];
                 let mean = sl.iter().map(|&v| f64::from(v)).sum::<f64>() / HIDDEN_D as f64;
-                let var = sl.iter().map(|&v| (f64::from(v) - mean).powi(2)).sum::<f64>() / HIDDEN_D as f64;
+                let var = sl
+                    .iter()
+                    .map(|&v| (f64::from(v) - mean).powi(2))
+                    .sum::<f64>()
+                    / HIDDEN_D as f64;
                 let rstd = (var + 1e-5).sqrt().recip();
                 for c in 0..HIDDEN_D {
                     let xhat = (f64::from(sl[c]) - mean) * rstd;
@@ -1526,8 +2234,20 @@ impl<B: TrainBackend> KokoroModel<B> {
             let ln_o = alloc_f32(self.dev.as_ref(), t_tok * HIDDEN_D, false)?;
             let act_o = alloc_f32(self.dev.as_ref(), t_tok * HIDDEN_D, true)?;
             let mut enc = self.dev.begin_batch()?;
-            self.ops.layernorm_fwd(&mut enc, c_out.view(), ln.w.view(), ln.b.view(), ln_o.view(), ln_m.view(), ln_r.view(), t_tok, HIDDEN_D, 1e-5)?;
-            self.ops.leaky_relu_fwd(&mut enc, ln_o.view(), act_o.view(), t_tok * HIDDEN_D, 0.2)?;
+            self.ops.layernorm_fwd(
+                &mut enc,
+                c_out.view(),
+                ln.w.view(),
+                ln.b.view(),
+                ln_o.view(),
+                ln_m.view(),
+                ln_r.view(),
+                t_tok,
+                HIDDEN_D,
+                1e-5,
+            )?;
+            self.ops
+                .leaky_relu_fwd(&mut enc, ln_o.view(), act_o.view(), t_tok * HIDDEN_D, 0.2)?;
             enc.commit_and_wait()?;
             te_buf = act_o;
         }
@@ -1554,8 +2274,9 @@ impl<B: TrainBackend> KokoroModel<B> {
             }
         }
         // PyTorch SineGen:
-        // f0_up = nearest(f0, 300x), rad = (f0_up * h / 24000) % 1, downsample 300x -> cumsum -> upsample 300x
-        // Note: downsampling nearest-300x linear(align_corners=False) recovers exact frame values f0_80hz!
+        // f0_up = nearest(f0, 300x), rad = (f0_up * h / 24000) % 1, downsample 300x -> cumsum ->
+        // upsample 300x Note: downsampling nearest-300x linear(align_corners=False) recovers exact
+        // frame values f0_80hz!
         let mut phase_low = vec![0.0f64; t_f0 * 9];
         for h in 0..9 {
             let mult = (h + 1) as f64;
@@ -1570,7 +2291,8 @@ impl<B: TrainBackend> KokoroModel<B> {
             }
         }
 
-        // Upsample phase_low linearly (align_corners=False) and mix 9 harmonics via m_source.l_linear + tanh
+        // Upsample phase_low linearly (align_corners=False) and mix 9 harmonics via
+        // m_source.l_linear + tanh
         let mut har_wav = vec![0.0f32; n_wav];
         let scale_f = GEN_UPSAMPLE_TOTAL as f64;
         for (s, dst) in har_wav.iter_mut().enumerate() {
@@ -1586,7 +2308,11 @@ impl<B: TrainBackend> KokoroModel<B> {
             for h in 0..9 {
                 let p = phase_low[t0 * 9 + h] * (1.0 - frac) + phase_low[t1 * 9 + h] * frac;
                 let sine = (p.sin() as f32) * 0.1 * uv;
-                let n = if seed == Some(0) { 0.0 } else { rng.next_normal() * noise_std };
+                let n = if seed == Some(0) {
+                    0.0
+                } else {
+                    rng.next_normal() * noise_std
+                };
                 acc += self.decoder.generator.source_w[h] * (sine + n);
             }
             *dst = acc.tanh();
@@ -1649,9 +2375,12 @@ impl<B: TrainBackend> KokoroModel<B> {
             }
             let pos = t * GEN_HOP;
             for n in 0..GEN_NFFT {
-                let mut val = re[0] + re[GEN_NFREQ - 1] * self.decoder.generator.dft_cos[GEN_NFREQ - 1][n];
+                let mut val =
+                    re[0] + re[GEN_NFREQ - 1] * self.decoder.generator.dft_cos[GEN_NFREQ - 1][n];
                 for k in 1..(GEN_NFREQ - 1) {
-                    val += 2.0 * (re[k] * self.decoder.generator.dft_cos[k][n] - im[k] * self.decoder.generator.dft_sin[k][n]);
+                    val += 2.0
+                        * (re[k] * self.decoder.generator.dft_cos[k][n]
+                            - im[k] * self.decoder.generator.dft_sin[k][n]);
                 }
                 val *= inv_n;
                 let w = self.decoder.generator.win20[n];
@@ -1669,7 +2398,14 @@ impl<B: TrainBackend> KokoroModel<B> {
     }
 }
 
-fn lstm_dir_cpu(x_gates: &[f32], w_hh: &[f32], bias: &[f32], t_len: usize, h_dim: usize, reverse: bool) -> Vec<f32> {
+fn lstm_dir_cpu(
+    x_gates: &[f32],
+    w_hh: &[f32],
+    bias: &[f32],
+    t_len: usize,
+    h_dim: usize,
+    reverse: bool,
+) -> Vec<f32> {
     let g_dim = 4 * h_dim;
     let mut out = vec![0.0f32; t_len * h_dim];
     let mut h = vec![0.0f32; h_dim];
@@ -1706,7 +2442,10 @@ impl LcgRng {
         Self(seed | 1)
     }
     fn next_u01(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 40) as f32) / ((1u32 << 24) as f32)
     }
     fn next_normal(&mut self) -> f32 {
@@ -1721,7 +2460,9 @@ impl LcgRng {
 /// # Errors
 /// Propagates device initialization and weight loading errors.
 #[cfg(target_os = "macos")]
-pub fn load_kokoro_default(model_safetensors: &Path) -> Result<KokoroModel<tensa_metal::MetalContext>> {
+pub fn load_kokoro_default(
+    model_safetensors: &Path,
+) -> Result<KokoroModel<tensa_metal::MetalContext>> {
     let dev = Arc::new(tensa_metal::MetalContext::new()?);
     KokoroModel::load(dev, model_safetensors)
 }
@@ -1729,8 +2470,10 @@ pub fn load_kokoro_default(model_safetensors: &Path) -> Result<KokoroModel<tensa
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use crate::utmos::load_utmos22_default;
-    use crate::verify::{resample_to_16k, spectral_audit};
+    use crate::{
+        utmos::load_utmos22_default,
+        verify::{resample_to_16k, spectral_audit},
+    };
 
     #[test]
     fn kokoro_golden_parity_zm057() {
@@ -1766,10 +2509,15 @@ mod tests {
 
         let t0 = std::time::Instant::now();
         let model = load_kokoro_default(&model_path).expect("load kokoro");
-        eprintln!("Kokoro loaded on Metal in {:.2}s", t0.elapsed().as_secs_f32());
+        eprintln!(
+            "Kokoro loaded on Metal in {:.2}s",
+            t0.elapsed().as_secs_f32()
+        );
 
         let t1 = std::time::Instant::now();
-        let (wav, pros) = model.synthesize_tokens(&ids, &ref_s, 1.0, Some(0)).expect("synth");
+        let (wav, pros) = model
+            .synthesize_tokens(&ids, &ref_s, 1.0, Some(0))
+            .expect("synth");
         eprintln!(
             "Kokoro Metal synth {} samples ({:.2}s audio) in {:.1} ms!",
             wav.len(),
@@ -1778,9 +2526,25 @@ mod tests {
         );
 
         assert_eq!(pros.pred_dur, dur_ref, "pred_dur exact match");
-        let f0_mae: f32 = pros.f0.iter().zip(&f0_ref).map(|(a, b)| (a - b).abs()).sum::<f32>() / f0_ref.len() as f32;
-        let n_mae: f32 = pros.n.iter().zip(&n_ref).map(|(a, b)| (a - b).abs()).sum::<f32>() / n_ref.len() as f32;
-        eprintln!("Kokoro parity: pred_dur EXACT, f0_mae={f0_mae:.5}, n_mae={n_mae:.5}, wav_len={} vs {}", wav.len(), wav_ref.len());
+        let f0_mae: f32 = pros
+            .f0
+            .iter()
+            .zip(&f0_ref)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / f0_ref.len() as f32;
+        let n_mae: f32 = pros
+            .n
+            .iter()
+            .zip(&n_ref)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / n_ref.len() as f32;
+        eprintln!(
+            "Kokoro parity: pred_dur EXACT, f0_mae={f0_mae:.5}, n_mae={n_mae:.5}, wav_len={} vs {}",
+            wav.len(),
+            wav_ref.len()
+        );
         assert!(f0_mae < 0.5, "f0_mae too high: {f0_mae}");
         assert!(n_mae < 0.05, "n_mae too high: {n_mae}");
         assert_eq!(wav.len(), wav_ref.len(), "wav len match");
@@ -1788,18 +2552,36 @@ mod tests {
         let sp_rust = spectral_audit(&wav, 24_000);
         let sp_ref = spectral_audit(&wav_ref, 24_000);
         eprintln!(
-            "Spectral: rust(rms={:.3}, cent={:.0}Hz, spike={:.1}dB, df={:.3}) vs ref(rms={:.3}, cent={:.0}Hz, spike={:.1}dB, df={:.3})",
-            sp_rust.rms, sp_rust.cent_hz, sp_rust.max_spike_db, sp_rust.df_sharp,
-            sp_ref.rms, sp_ref.cent_hz, sp_ref.max_spike_db, sp_ref.df_sharp
+            "Spectral: rust(rms={:.3}, cent={:.0}Hz, spike={:.1}dB, df={:.3}) vs ref(rms={:.3}, \
+             cent={:.0}Hz, spike={:.1}dB, df={:.3})",
+            sp_rust.rms,
+            sp_rust.cent_hz,
+            sp_rust.max_spike_db,
+            sp_rust.df_sharp,
+            sp_ref.rms,
+            sp_ref.cent_hz,
+            sp_ref.max_spike_db,
+            sp_ref.df_sharp
         );
 
-        let utmos_p = std::path::PathBuf::from(&home).join(".cache/tensa/models/utmos22_strong.safetensors");
+        let utmos_p =
+            std::path::PathBuf::from(&home).join(".cache/tensa/models/utmos22_strong.safetensors");
         if utmos_p.exists() {
             let utmos = load_utmos22_default(&utmos_p).expect("load utmos");
-            let u_rust = utmos.score_16k(&resample_to_16k(&wav, 24_000).expect("res")).expect("u");
-            let u_ref = utmos.score_16k(&resample_to_16k(&wav_ref, 24_000).expect("res")).expect("u");
-            eprintln!("UTMOS22 parity: rust={u_rust:.4} vs ref={u_ref:.4} (diff={:.4})", (u_rust - u_ref).abs());
-            assert!((u_rust - u_ref).abs() < 0.15, "UTMOS mismatch: rust={u_rust} ref={u_ref}");
+            let u_rust = utmos
+                .score_16k(&resample_to_16k(&wav, 24_000).expect("res"))
+                .expect("u");
+            let u_ref = utmos
+                .score_16k(&resample_to_16k(&wav_ref, 24_000).expect("res"))
+                .expect("u");
+            eprintln!(
+                "UTMOS22 parity: rust={u_rust:.4} vs ref={u_ref:.4} (diff={:.4})",
+                (u_rust - u_ref).abs()
+            );
+            assert!(
+                (u_rust - u_ref).abs() < 0.15,
+                "UTMOS mismatch: rust={u_rust} ref={u_ref}"
+            );
         }
     }
 }

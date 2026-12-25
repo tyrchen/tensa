@@ -264,6 +264,118 @@ impl<B: PrimBackend> Tensor<B> {
         }
     }
 
+    /// In-place 2D FP32 GEMM accumulate: `out += op(self) @ op(rhs)` (`beta = 1.0`), avoiding
+    /// intermediate buffer allocations and elementwise `Add` kernels during multi-branch backward
+    /// passes (e.g., QKV projections and SwiGLU `gate + up` projections).
+    ///
+    /// # Errors
+    /// Returns [`TensorError::Shape`] if shapes/dtypes are incompatible or `out` is non-contiguous.
+    pub fn matmul_add_inplace(
+        &self,
+        rhs: &Self,
+        out: &Self,
+        trans_a: bool,
+        trans_b: bool,
+    ) -> Result<()> {
+        if self.rank() != 2 || rhs.rank() != 2 || out.rank() != 2 || !out.is_contiguous() {
+            return Err(TensorError::Shape(format!(
+                "matmul_add_inplace requires contiguous 2D tensors, got {:?}, {:?}, {:?}",
+                self.dims(),
+                rhs.dims(),
+                out.dims()
+            )));
+        }
+        let (m, ka) = if trans_a {
+            (self.dims()[1], self.dims()[0])
+        } else {
+            (self.dims()[0], self.dims()[1])
+        };
+        let (kb, n) = if trans_b {
+            (rhs.dims()[1], rhs.dims()[0])
+        } else {
+            (rhs.dims()[0], rhs.dims()[1])
+        };
+        if ka != kb || out.dims() != [m, n] || out.dtype != DType::F32 {
+            return Err(TensorError::Shape(format!(
+                "matmul_add_inplace dim/dtype mismatch: [{m},{ka}] @ [{kb},{n}] -> {:?} ({:?})",
+                out.dims(),
+                out.dtype
+            )));
+        }
+        let a_c = if self.dtype == DType::F32 {
+            self.contiguous()?
+        } else {
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        let b_c = if rhs.dtype == DType::F32 {
+            rhs.contiguous()?
+        } else {
+            rhs.to_dtype(DType::F32)?.contiguous()?
+        };
+        self.device.enqueue(QueuedPrim::Bmm {
+            a: Arc::clone(&a_c.storage),
+            b: Arc::clone(&b_c.storage),
+            c: Arc::clone(&out.storage),
+            batch_size: 1,
+            m,
+            n,
+            k: ka,
+            trans_a,
+            trans_b,
+            alpha: 1.0,
+            beta: 1.0,
+        })
+    }
+
+    /// Fused 2D linear + bias + tanh-GeLU forward returning `(pre_activation, gelu(pre))` in one
+    /// single Metal 4 NAX / CPU L1-hot pass (eliminating the separate GeLU DRAM read pass).
+    ///
+    /// # Errors
+    /// Propagates shape/execution errors.
+    pub fn linear_nt_bias_gelu(&self, weight: &Self, bias: &Self) -> Result<(Self, Self)> {
+        if self.rank() != 2 || weight.rank() != 2 || bias.rank() != 1 {
+            return Err(TensorError::Shape(format!(
+                "linear_nt_bias_gelu expects [M,K], [N,K], [N], got {:?}, {:?}, {:?}",
+                self.dims(),
+                weight.dims(),
+                bias.dims()
+            )));
+        }
+        let (m, k) = (self.dims()[0], self.dims()[1]);
+        let (n, wk) = (weight.dims()[0], weight.dims()[1]);
+        if k != wk || bias.dims()[0] != n {
+            return Err(TensorError::Shape(format!(
+                "linear_nt_bias_gelu dim mismatch: [{m},{k}] @ [{n},{wk}]^T + [{}]",
+                bias.dims()[0]
+            )));
+        }
+        if self.dtype != DType::F32
+            || weight.dtype != DType::F32
+            || bias.dtype != DType::F32
+            || !self.device.prim_ops().has_bmm_nt_bias_gelu()
+        {
+            let pre = self.linear_nt_bias(weight, bias)?;
+            let act = pre.gelu()?;
+            return Ok((pre, act));
+        }
+        let a_c = self.contiguous()?;
+        let b_c = weight.contiguous()?;
+        let bias_c = bias.contiguous()?;
+        let pre = Self::alloc_uninit(&self.device, [m, n], DType::F32)?;
+        let act = Self::alloc_uninit(&self.device, [m, n], DType::F32)?;
+        self.device.enqueue(QueuedPrim::BmmNtBiasGelu {
+            a: Arc::clone(&a_c.storage),
+            b: Arc::clone(&b_c.storage),
+            bias: Arc::clone(&bias_c.storage),
+            pre: Arc::clone(&pre.storage),
+            act: Arc::clone(&act.storage),
+            m,
+            n,
+            k,
+        })?;
+        Ok((pre, act))
+    }
+
     /// General strided-head batched FP32 GEMM (`C[b, h] = alpha * op(A[b, h]) @ op(B[b, h])`)
     /// operating directly on `[B, S, H, D]` and `[B, H, S_q, S_kv]` tensors with zero transpose
     /// copies across Metal 4 NAX, Metal 2/3, CUDA, and CPU Accelerate AMX.

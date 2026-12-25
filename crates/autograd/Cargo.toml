@@ -2,7 +2,7 @@
 name = "tensa-autograd"
 description = "Dynamic reverse-mode autograd with higher-order derivatives (create_graph) and fused CustomFunction super-ops across CPU, Metal, and CUDA"
 categories = ["science"]
-keywords = ["tensa", "autograd", "differentiation", "gpu", "metal", "cuda"]
+keywords = ["tensa", "autograd", "differentiation", "metal", "cuda"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

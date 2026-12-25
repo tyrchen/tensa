@@ -71,7 +71,8 @@ pub struct KokoroCloneArgs {
     #[arg(long, default_value_t = 180)]
     pub iters: usize,
 
-    /// Maximum L2 norm allowed for the off-simplex acoustic residual `delta_ac` (`0.0` = pure convex hull).
+    /// Maximum L2 norm allowed for the off-simplex acoustic residual `delta_ac` (`0.0` = pure
+    /// convex hull).
     #[arg(long, default_value_t = 1.15)]
     pub max_delta_norm: f32,
 
@@ -101,7 +102,10 @@ impl Rng {
         Self(seed | 1)
     }
     fn u01(&mut self) -> f32 {
-        self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((self.0 >> 40) as f32) / ((1u32 << 24) as f32)
     }
     fn normal(&mut self) -> f32 {
@@ -112,7 +116,10 @@ impl Rng {
 }
 
 fn l2_norm(v: &[f32]) -> f32 {
-    v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt() as f32
+    v.iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        .sqrt() as f32
 }
 
 fn l2_normalize(v: &[f32]) -> Vec<f32> {
@@ -212,11 +219,14 @@ pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
         .context("missing utmos22_strong.safetensors")?;
     let camp_path = args
         .campplus_model
-        .or_else(|| default_path("Library/Application Support/Sona/models/campplus_cn_en.safetensors"))
+        .or_else(|| {
+            default_path("Library/Application Support/Sona/models/campplus_cn_en.safetensors")
+        })
         .or_else(|| default_path(".cache/tensa/models/campplus_cn_en.safetensors"))
         .context("missing campplus_cn_en.safetensors")?;
 
-    let eval_items: Vec<EvalItem> = serde_json::from_str(&std::fs::read_to_string(&args.eval_json)?)?;
+    let eval_items: Vec<EvalItem> =
+        serde_json::from_str(&std::fs::read_to_string(&args.eval_json)?)?;
     if eval_items.len() < 3 {
         bail!("eval_json needs at least 3 sentences");
     }
@@ -254,7 +264,10 @@ pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
     } else {
         for ent in std::fs::read_dir(&args.ref_dir)? {
             let p = ent?.path();
-            if p.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav")) {
+            if p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+            {
                 let (w, sr) = load_wav_mono(&p)?;
                 let w16 = resample_to_16k(&w, sr)?;
                 if w16.len() < 3200 {
@@ -271,11 +284,19 @@ pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
     if ref_cnt == 0 {
         bail!("no valid reference clips in {}", args.ref_dir.display());
     }
-    let centroid_f32: Vec<f32> = centroid.iter().map(|&v| (v / ref_cnt as f64) as f32).collect();
+    let centroid_f32: Vec<f32> = centroid
+        .iter()
+        .map(|&v| (v / ref_cnt as f64) as f32)
+        .collect();
     let ref_centroid = l2_normalize(&centroid_f32);
-    eprintln!("[kokoro-clone] built reference speaker CAM++ centroid from {ref_cnt} clips; scanning {} voicepacks...", bank.names.len());
+    eprintln!(
+        "[kokoro-clone] built reference speaker CAM++ centroid from {ref_cnt} clips; scanning {} \
+         voicepacks...",
+        bank.names.len()
+    );
 
-    // Use 4 diverse probe sentences for generalization (zh+en mix, 3rd-tone sandhi, long zh, pure English)
+    // Use 4 diverse probe sentences for generalization (zh+en mix, 3rd-tone sandhi, long zh, pure
+    // English)
     let probe_indices = [
         0usize,
         1.min(eval_items.len() - 1),
@@ -340,37 +361,38 @@ pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
     }
 
     // Evaluate objective for any (w_ac, delta_ac) across all 4 diverse probes
-    let eval_candidate = |w_ac: &[f32], delta: &[f32; 128]| -> Result<(f32, f32, f32, f32, f32, f32)> {
-        let tbl = bank.blend_table(w_ac, &w_pr, delta);
-        let mut sim_s = 0.0f32;
-        let mut sim_min = 1.0f32;
-        let mut utm_s = 0.0f32;
-        let mut utm_min = 5.0f32;
-        let mut spk_s = 0.0f32;
-        for (pi, pros) in &cached_probes {
-            let s_row = VoicepackBank::slice_table(&tbl, eval_items[*pi].ids.len());
-            let wav = kokoro.decode_with_style(pros, &s_row[..128], Some(0))?;
-            let sp = spectral_audit(&wav, 24_000);
-            let w16 = resample_to_16k(&wav, 24_000)?;
-            let emb = extract_campplus(&camp, &rt, &w16)?;
-            let sim = cosine(&emb, &ref_centroid);
-            let u = utmos.score_16k(&w16)?;
-            sim_s += sim;
-            sim_min = sim_min.min(sim);
-            utm_s += u;
-            utm_min = utm_min.min(u);
-            spk_s += sp.max_spike_db;
-        }
-        let n = cached_probes.len() as f32;
-        let sim_m = sim_s / n;
-        let utm_m = utm_s / n;
-        let spk_m = spk_s / n;
-        let utm_pen = (args.utmos_floor - utm_m).max(0.0) * 2.0
-            + ((args.utmos_floor - 0.30) - utm_min).max(0.0) * 2.0;
-        let spk_pen = (spk_m - 8.3).max(0.0) * 0.12;
-        let obj = 0.75 * sim_m + 0.25 * sim_min + 0.06 * utm_m.min(4.15) - utm_pen - spk_pen;
-        Ok((obj, sim_m, sim_min, utm_m, utm_min, spk_m))
-    };
+    let eval_candidate =
+        |w_ac: &[f32], delta: &[f32; 128]| -> Result<(f32, f32, f32, f32, f32, f32)> {
+            let tbl = bank.blend_table(w_ac, &w_pr, delta);
+            let mut sim_s = 0.0f32;
+            let mut sim_min = 1.0f32;
+            let mut utm_s = 0.0f32;
+            let mut utm_min = 5.0f32;
+            let mut spk_s = 0.0f32;
+            for (pi, pros) in &cached_probes {
+                let s_row = VoicepackBank::slice_table(&tbl, eval_items[*pi].ids.len());
+                let wav = kokoro.decode_with_style(pros, &s_row[..128], Some(0))?;
+                let sp = spectral_audit(&wav, 24_000);
+                let w16 = resample_to_16k(&wav, 24_000)?;
+                let emb = extract_campplus(&camp, &rt, &w16)?;
+                let sim = cosine(&emb, &ref_centroid);
+                let u = utmos.score_16k(&w16)?;
+                sim_s += sim;
+                sim_min = sim_min.min(sim);
+                utm_s += u;
+                utm_min = utm_min.min(u);
+                spk_s += sp.max_spike_db;
+            }
+            let n = cached_probes.len() as f32;
+            let sim_m = sim_s / n;
+            let utm_m = utm_s / n;
+            let spk_m = spk_s / n;
+            let utm_pen = (args.utmos_floor - utm_m).max(0.0) * 2.0
+                + ((args.utmos_floor - 0.30) - utm_min).max(0.0) * 2.0;
+            let spk_pen = (spk_m - 8.3).max(0.0) * 0.12;
+            let obj = 0.75 * sim_m + 0.25 * sim_min + 0.06 * utm_m.min(4.15) - utm_pen - spk_pen;
+            Ok((obj, sim_m, sim_min, utm_m, utm_min, spk_m))
+        };
 
     // Initialize w_ac logits focused on top-5 CAM++ speakers (or warm-start from --resume)
     let n_spk = bank.names.len();
@@ -405,13 +427,25 @@ pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
                 best_delta[c] = (acc / 100.0) as f32;
             }
             clamp_ball(&mut best_delta, args.max_delta_norm);
-            eprintln!("[kokoro-clone] warm-started delta_ac from {} (|delta|={:.3})", res_path.display(), l2_norm(&best_delta));
+            eprintln!(
+                "[kokoro-clone] warm-started delta_ac from {} (|delta|={:.3})",
+                res_path.display(),
+                l2_norm(&best_delta)
+            );
         }
     }
-    let (mut best_obj, mut best_sim, mut best_sim_min, mut best_utm, mut best_utm_min, mut best_spk) =
-        eval_candidate(&best_w_ac, &best_delta)?;
+    let (
+        mut best_obj,
+        mut best_sim,
+        mut best_sim_min,
+        mut best_utm,
+        mut best_utm_min,
+        mut best_spk,
+    ) = eval_candidate(&best_w_ac, &best_delta)?;
     println!(
-        "\n[init] CAM++={best_sim:.4}(min={best_sim_min:.4}) UTMOS={best_utm:.3}(min={best_utm_min:.3}) Spike={best_spk:.1}dB obj={best_obj:.4} |delta|={:.3}",
+        "\n[init] CAM++={best_sim:.4}(min={best_sim_min:.4}) \
+         UTMOS={best_utm:.3}(min={best_utm_min:.3}) Spike={best_spk:.1}dB obj={best_obj:.4} \
+         |delta|={:.3}",
         l2_norm(&best_delta)
     );
 
@@ -461,8 +495,11 @@ pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
             accepts += 1;
             improved = true;
             println!(
-                "[iter {:3}/{}] ACCEPT(+) CAM++={best_sim:.4}(min={best_sim_min:.4}) UTMOS={best_utm:.3}(min={best_utm_min:.3}) Spike={best_spk:.1}dB |delta|={:.3}",
-                it, args.iters, l2_norm(&best_delta)
+                "[iter {:3}/{}] ACCEPT(+) CAM++={best_sim:.4}(min={best_sim_min:.4}) \
+                 UTMOS={best_utm:.3}(min={best_utm_min:.3}) Spike={best_spk:.1}dB |delta|={:.3}",
+                it,
+                args.iters,
+                l2_norm(&best_delta)
             );
         } else if use_delta {
             let mut neg_d = best_delta;
@@ -485,8 +522,12 @@ pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
                 accepts += 1;
                 improved = true;
                 println!(
-                    "[iter {:3}/{}] ACCEPT(-) CAM++={best_sim:.4}(min={best_sim_min:.4}) UTMOS={best_utm:.3}(min={best_utm_min:.3}) Spike={best_spk:.1}dB |delta|={:.3}",
-                    it, args.iters, l2_norm(&best_delta)
+                    "[iter {:3}/{}] ACCEPT(-) CAM++={best_sim:.4}(min={best_sim_min:.4}) \
+                     UTMOS={best_utm:.3}(min={best_utm_min:.3}) Spike={best_spk:.1}dB \
+                     |delta|={:.3}",
+                    it,
+                    args.iters,
+                    l2_norm(&best_delta)
                 );
             }
         }
@@ -500,7 +541,11 @@ pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
             sigma_d *= 0.92;
         }
     }
-    eprintln!("[kokoro-clone] optimization finished ({accepts} improvements); rendering all {} eval clips...", eval_items.len());
+    eprintln!(
+        "[kokoro-clone] optimization finished ({accepts} improvements); rendering all {} eval \
+         clips...",
+        eval_items.len()
+    );
 
     // 5. Save winning voicepack & render all eval sentences
     let final_table = bank.blend_table(&best_w_ac, &w_pr, &best_delta);

@@ -143,7 +143,7 @@ pub(crate) fn fast_exp_f32(x: f32) -> f32 {
 
 /// Auto-vectorizable `tanh(x)` built on [`fast_exp_f32`] (`< 3e-7` absolute error).
 #[inline(always)]
-fn fast_tanh_f32(x: f32) -> f32 {
+pub(crate) fn fast_tanh_f32(x: f32) -> f32 {
     let xc = x.clamp(-10.0, 10.0);
     let e2 = fast_exp_f32(2.0 * xc);
     (e2 - 1.0) / (e2 + 1.0)

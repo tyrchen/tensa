@@ -1109,7 +1109,8 @@ fn profile_tierc_breakdown() {
 fn test_nsf_istftnet_v2_golden_parity() {
     let _g = lock_gpu();
     let path = std::path::PathBuf::from(
-        "/Users/tchen/.gemini/antigravity-cli/brain/7c04e7ce-1ea7-40b3-87b5-0379aba9ac00/scratch/tierc/golden_v2_voc_spec.safetensors",
+        "/Users/tchen/.gemini/antigravity-cli/brain/7c04e7ce-1ea7-40b3-87b5-0379aba9ac00/scratch/\
+         tierc/golden_v2_voc_spec.safetensors",
     );
     if !path.exists() {
         eprintln!("Skipping v2 golden parity: {} not found", path.display());
@@ -1139,7 +1140,9 @@ fn test_nsf_istftnet_v2_golden_parity() {
     voc.load_safetensors(&st, "voc.w.").unwrap();
     let mut ws = voc.alloc_workspace(dev.as_ref(), b, t_len).unwrap();
     let spec_loss = GpuMultiResSpecLoss::new(dev.as_ref()).unwrap();
-    let spec_ws = spec_loss.alloc_workspace(dev.as_ref(), b, t_len * HOP).unwrap();
+    let spec_ws = spec_loss
+        .alloc_workspace(dev.as_ref(), b, t_len * HOP)
+        .unwrap();
 
     let mut rng = rand::rngs::StdRng::seed_from_u64(0);
     let har = compute_har_spec_host(
@@ -1180,7 +1183,10 @@ fn test_nsf_istftnet_v2_golden_parity() {
     let wav_rel = rel_l2(&wav_got, &wav_pred_ref);
     let wav_max = max_abs(&wav_got, &wav_pred_ref);
     println!("NSF-ISTFTNet-Mini forward: wav rel_l2={wav_rel:.3e}, max_abs={wav_max:.3e}");
-    assert!(wav_rel < 5e-4, "NSF wav mismatch: rel={wav_rel:.3e} max={wav_max:.3e}");
+    assert!(
+        wav_rel < 5e-4,
+        "NSF wav mismatch: rel={wav_rel:.3e} max={wav_max:.3e}"
+    );
 
     let mut errs: Vec<(f64, f32, f64, String)> = Vec::new();
     for p in voc.params() {
@@ -1188,7 +1194,11 @@ fn test_nsf_istftnet_v2_golden_parity() {
         let g_got = p.read_g().unwrap();
         let r = rel_l2(&g_got, &g_ref);
         let ma = max_abs(&g_got, &g_ref);
-        let nrm: f64 = g_ref.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+        let nrm: f64 = g_ref
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            .sqrt();
         errs.push((r, ma, nrm, p.name.clone()));
     }
     errs.sort_by(|a, b| b.0.total_cmp(&a.0));
@@ -1197,7 +1207,8 @@ fn test_nsf_istftnet_v2_golden_parity() {
     }
     let (worst_rel, worst_ma, _, worst_name) = errs[0].clone();
     println!(
-        "NSF-ISTFTNet-Mini ALL {} param grads worst rel_l2={worst_rel:.3e} max_abs={worst_ma:.3e} ({worst_name})",
+        "NSF-ISTFTNet-Mini ALL {} param grads worst rel_l2={worst_rel:.3e} max_abs={worst_ma:.3e} \
+         ({worst_name})",
         voc.params().len()
     );
     assert!(
@@ -1205,7 +1216,8 @@ fn test_nsf_istftnet_v2_golden_parity() {
         "NSF grad mismatch on {worst_name}: rel={worst_rel:.3e} max_abs={worst_ma:.3e}"
     );
 
-    // Quick throughput benchmark for Stage 1 NSF-ISTFTNet-Mini + CombinedDisc (LSGAN, BF16-Acc) @ batch=16, T=48
+    // Quick throughput benchmark for Stage 1 NSF-ISTFTNet-Mini + CombinedDisc (LSGAN, BF16-Acc) @
+    // batch=16, T=48
     let (bb, tt) = (16usize, 48usize);
     let wl = tt * HOP;
     let mut voc_b = NsfIstftNetMini::new(dev.as_ref(), 256, 7).unwrap();
@@ -1227,21 +1239,100 @@ fn test_nsf_istftnet_v2_golden_parity() {
     for s in 0..5 {
         let t0 = Instant::now();
         let mut enc = dev.begin_batch().unwrap();
-        mel_ext.encode_extract(&mut enc, &audio, b_real.view(), &mws_r).unwrap();
-        voc_b.encode_forward_from_mel(&mut enc, &audio, mws_r.log_mel.view(), &vws).unwrap();
-        disc.encode_d_step_lsgan(&mut enc, &audio, b_real.view(), vws.wav_out.view(), &dws_r, &dws_f, false).unwrap();
-        opt_d.encode_step(&mut enc, &audio, &disc.params(), (s + 1) as u64, 2e-4, 0.8, 0.99, 1e-8, 0.0, 10.0).unwrap();
-        disc.encode_g_step_lsgan(&mut enc, &audio, b_real.view(), vws.wav_out.view(), &dws_r, &dws_f, b_dwav.view(), 1.0, 2.0, 0.0, false).unwrap();
-        mel_ext.encode_extract(&mut enc, &audio, vws.wav_out.view(), &mws_f).unwrap();
-        mel_ext.encode_mel_l1_from_ws(&mut enc, &audio, &mws_f, &mws_r, b_dwav.view(), 45.0, 1.0).unwrap();
-        sl.encode_loss_and_grad(&mut enc, &audio, vws.wav_out.view(), b_real.view(), &sws, 15.0).unwrap();
-        audio.axpby(&mut enc, b_dwav.view(), sws.d_wav.view(), b_dwav.view(), bb * wl, 1.0, 1.0).unwrap();
-        voc_b.encode_backward(&mut enc, &audio, b_dwav.view(), &vws).unwrap();
-        opt_v.encode_step(&mut enc, &audio, &voc_b.params(), (s + 1) as u64, 2.5e-4, 0.8, 0.99, 1e-8, 1e-2, 10.0).unwrap();
+        mel_ext
+            .encode_extract(&mut enc, &audio, b_real.view(), &mws_r)
+            .unwrap();
+        voc_b
+            .encode_forward_from_mel(&mut enc, &audio, mws_r.log_mel.view(), &vws)
+            .unwrap();
+        disc.encode_d_step_lsgan(
+            &mut enc,
+            &audio,
+            b_real.view(),
+            vws.wav_out.view(),
+            &dws_r,
+            &dws_f,
+            false,
+        )
+        .unwrap();
+        opt_d
+            .encode_step(
+                &mut enc,
+                &audio,
+                &disc.params(),
+                (s + 1) as u64,
+                2e-4,
+                0.8,
+                0.99,
+                1e-8,
+                0.0,
+                10.0,
+            )
+            .unwrap();
+        disc.encode_g_step_lsgan(
+            &mut enc,
+            &audio,
+            b_real.view(),
+            vws.wav_out.view(),
+            &dws_r,
+            &dws_f,
+            b_dwav.view(),
+            1.0,
+            2.0,
+            0.0,
+            false,
+        )
+        .unwrap();
+        mel_ext
+            .encode_extract(&mut enc, &audio, vws.wav_out.view(), &mws_f)
+            .unwrap();
+        mel_ext
+            .encode_mel_l1_from_ws(&mut enc, &audio, &mws_f, &mws_r, b_dwav.view(), 45.0, 1.0)
+            .unwrap();
+        sl.encode_loss_and_grad(
+            &mut enc,
+            &audio,
+            vws.wav_out.view(),
+            b_real.view(),
+            &sws,
+            15.0,
+        )
+        .unwrap();
+        audio
+            .axpby(
+                &mut enc,
+                b_dwav.view(),
+                sws.d_wav.view(),
+                b_dwav.view(),
+                bb * wl,
+                1.0,
+                1.0,
+            )
+            .unwrap();
+        voc_b
+            .encode_backward(&mut enc, &audio, b_dwav.view(), &vws)
+            .unwrap();
+        opt_v
+            .encode_step(
+                &mut enc,
+                &audio,
+                &voc_b.params(),
+                (s + 1) as u64,
+                2.5e-4,
+                0.8,
+                0.99,
+                1e-8,
+                1e-2,
+                10.0,
+            )
+            .unwrap();
         enc.commit_and_wait().unwrap();
         if s >= 2 {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
-            println!("  NSF-ISTFTNet-Mini + LSGAN S1 full step [{s}]: {ms:.2} ms ({:.1} clips/s)", 16000.0 / ms);
+            println!(
+                "  NSF-ISTFTNet-Mini + LSGAN S1 full step [{s}]: {ms:.2} ms ({:.1} clips/s)",
+                16000.0 / ms
+            );
         }
     }
     let _ = (&mut voc_b, &train, &mut opt_v, &mut opt_d);
@@ -1251,10 +1342,14 @@ fn test_nsf_istftnet_v2_golden_parity() {
 fn test_acoustic_cfm_v2_golden_parity() {
     let _g = lock_gpu();
     let path = std::path::PathBuf::from(
-        "/Users/tchen/.gemini/antigravity-cli/brain/7c04e7ce-1ea7-40b3-87b5-0379aba9ac00/scratch/tierc/golden_v2_ac.safetensors",
+        "/Users/tchen/.gemini/antigravity-cli/brain/7c04e7ce-1ea7-40b3-87b5-0379aba9ac00/scratch/\
+         tierc/golden_v2_ac.safetensors",
     );
     if !path.exists() {
-        eprintln!("Skipping AcousticCFM golden parity: {} not found", path.display());
+        eprintln!(
+            "Skipping AcousticCFM golden parity: {} not found",
+            path.display()
+        );
         return;
     }
     let bytes = std::fs::read(&path).unwrap();
@@ -1331,16 +1426,31 @@ fn test_acoustic_cfm_v2_golden_parity() {
     for p in ac.params() {
         let (_, g_ref) = read_f32_tensor(&st, &format!("ac.g.{}", p.name)).unwrap();
         let g_got = p.read_g().unwrap();
-        errs.push((rel_l2(&g_got, &g_ref), max_abs(&g_got, &g_ref), p.name.clone()));
+        errs.push((
+            rel_l2(&g_got, &g_ref),
+            max_abs(&g_got, &g_ref),
+            p.name.clone(),
+        ));
     }
-    for (r, ma, name) in &errs { if name.contains("mu_head") || name.contains("cfm_out") || name.contains("cfm_blocks.5.pw2") || name.contains("cfm_blocks.0.pw2") || name.contains("cfm_in") || name.contains("t_mlp") { println!("  probe {name:36} rel_l2={r:.3e} max_abs={ma:.3e}"); } }
+    for (r, ma, name) in &errs {
+        if name.contains("mu_head")
+            || name.contains("cfm_out")
+            || name.contains("cfm_blocks.5.pw2")
+            || name.contains("cfm_blocks.0.pw2")
+            || name.contains("cfm_in")
+            || name.contains("t_mlp")
+        {
+            println!("  probe {name:36} rel_l2={r:.3e} max_abs={ma:.3e}");
+        }
+    }
     errs.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (r, ma, name) in errs.iter().take(12) {
         println!("  ac grad {name:36} rel_l2={r:.3e} max_abs={ma:.3e}");
     }
     let (worst_rel, worst_ma, worst_name) = errs[0].clone();
     println!(
-        "AcousticCFM ALL {} param grads worst rel_l2={worst_rel:.3e} max_abs={worst_ma:.3e} ({worst_name})",
+        "AcousticCFM ALL {} param grads worst rel_l2={worst_rel:.3e} max_abs={worst_ma:.3e} \
+         ({worst_name})",
         ac.params().len()
     );
     assert!(

@@ -67,6 +67,27 @@ impl<B: Backend> PrimOps<B> {
                 cmd.try_encode_gemm(B::reborrow(a), B::reborrow(b), None, B::reborrow(c), desc)?;
         }
         if !used_vendor {
+            let pure_mul = (alpha - 1.0).abs() == 0.0 && beta == 0.0;
+            let pure_acc = (alpha - 1.0).abs() == 0.0 && (beta - 1.0).abs() == 0.0;
+            let nax_fast = if (pure_mul || pure_acc) && m >= 64 && n >= 64 && k >= 32 {
+                if pure_mul {
+                    match (trans_a, trans_b) {
+                        (false, false) => self.bmm_nax_fast_nn_f32.as_ref(),
+                        (false, true) => self.bmm_nax_fast_nt_f32.as_ref(),
+                        (true, false) => self.bmm_nax_fast_tn_f32.as_ref(),
+                        (true, true) => None,
+                    }
+                } else {
+                    match (trans_a, trans_b) {
+                        (false, false) => self.bmm_nax_fast_acc_nn_f32.as_ref(),
+                        (false, true) => self.bmm_nax_fast_acc_nt_f32.as_ref(),
+                        (true, false) => self.bmm_nax_fast_acc_tn_f32.as_ref(),
+                        (true, true) => None,
+                    }
+                }
+            } else {
+                None
+            };
             let grid_64 = m
                 .div_ceil(64)
                 .saturating_mul(n.div_ceil(64))
@@ -100,7 +121,16 @@ impl<B: Backend> PrimOps<B> {
                 (true, false) => self.bmm_nax_tn_f32.as_ref(),
                 (true, true) => self.bmm_nax_tt_f32.as_ref(),
             };
-            if let Some(wide) = nax_wide {
+            if let Some(fast) = nax_fast {
+                cmd.set_kernel(fast)?;
+                cmd.set_buffer(0, a)?;
+                cmd.set_buffer(1, b)?;
+                cmd.set_buffer(2, c)?;
+                cmd.set_bytes(3, &params)?;
+                let gx = n.div_ceil(64);
+                let gy = m.div_ceil(32);
+                cmd.dispatch_threadgroups((gx, gy, batch_size), (64, 1, 1))?;
+            } else if let Some(wide) = nax_wide {
                 cmd.set_kernel(wide)?;
                 cmd.set_buffer(0, a)?;
                 cmd.set_buffer(1, b)?;
@@ -362,6 +392,77 @@ impl<B: Backend> PrimOps<B> {
             } else {
                 cmd.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(16), 1), (16, 16, 1))?;
             }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when this backend provides a fused `Linear + Bias + GeLU` kernel.
+    #[must_use]
+    pub const fn has_bmm_nt_bias_gelu(&self) -> bool {
+        self.bmm_nax_nt_bias_gelu_f32.is_some()
+            || self.bmm_nax32_nt_bias_gelu_f32.is_some()
+            || self.bmm_nt_bias_gelu_f32.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_bmm_nt_bias_gelu_f32(
+        &self,
+        cmd: &mut B::Batch,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        bias: B::View<'_>,
+        pre: B::View<'_>,
+        act: B::View<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let params = BmmParams {
+            batch: 1,
+            m: to_u32(m, "m")?,
+            n: to_u32(n, "n")?,
+            k: to_u32(k, "k")?,
+            trans_a: 0,
+            trans_b: 1,
+            alpha: 1.0,
+            beta: 0.0,
+        };
+        let grid_64 = m.div_ceil(64).saturating_mul(n.div_ceil(64));
+        let prefer_nax32 = m <= 128 || n <= 128 || grid_64 < 64;
+        if prefer_nax32 && let Some(ref k32) = self.bmm_nax32_nt_bias_gelu_f32 {
+            cmd.set_kernel(k32)?;
+            cmd.set_buffer(0, a)?;
+            cmd.set_buffer(1, b)?;
+            cmd.set_buffer(2, bias)?;
+            cmd.set_buffer(3, pre)?;
+            cmd.set_buffer(4, act)?;
+            cmd.set_bytes(5, &params)?;
+            cmd.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
+        } else if let Some(ref k64) = self.bmm_nax_nt_bias_gelu_f32 {
+            cmd.set_kernel(k64)?;
+            cmd.set_buffer(0, a)?;
+            cmd.set_buffer(1, b)?;
+            cmd.set_buffer(2, bias)?;
+            cmd.set_buffer(3, pre)?;
+            cmd.set_buffer(4, act)?;
+            cmd.set_bytes(5, &params)?;
+            cmd.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1))?;
+        } else if let Some(ref kcpu) = self.bmm_nt_bias_gelu_f32 {
+            cmd.set_kernel(kcpu)?;
+            cmd.set_buffer(0, a)?;
+            cmd.set_buffer(1, b)?;
+            cmd.set_buffer(2, bias)?;
+            cmd.set_buffer(3, pre)?;
+            cmd.set_buffer(4, act)?;
+            cmd.set_bytes(5, &params)?;
+            cmd.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(16), 1), (16, 16, 1))?;
+        } else {
+            return Err(crate::error::TensorError::InvalidArg(
+                "prim_bmm_nt_bias_gelu_f32 unavailable on this backend".to_owned(),
+            ));
         }
         Ok(())
     }

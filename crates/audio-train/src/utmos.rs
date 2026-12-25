@@ -2,25 +2,27 @@
 //!
 //! Runs the exact `SpeechMOS` (`tarepan/SpeechMOS:v1.2.0` `utmos22_strong`) architecture natively
 //! on Apple Metal and NVIDIA CUDA with zero Python:
-//! - 7-layer Wav2Vec2-Base Conv1d feature extractor (`k=[10,3,3,3,3,2,2], s=[5,2,2,2,2,2,2]`),
-//!   with per-channel `GroupNorm(512, 512)` (= `InstanceNorm1d`) after layer 0 and exact `GELU`
+//! - 7-layer Wav2Vec2-Base Conv1d feature extractor (`k=[10,3,3,3,3,2,2], s=[5,2,2,2,2,2,2]`), with
+//!   per-channel `GroupNorm(512, 512)` (= `InstanceNorm1d`) after layer 0 and exact `GELU`
 //! - `LayerNorm(512)` -> `Linear(512 -> 768)`
-//! - Grouped `pos_conv` (`Conv1d(768 -> 768, k=128, pad=64, groups=16)` + `SamePad` + `GELU`) + `LayerNorm(768)`
+//! - Grouped `pos_conv` (`Conv1d(768 -> 768, k=128, pad=64, groups=16)` + `SamePad` + `GELU`) +
+//!   `LayerNorm(768)`
 //! - 12 × Post-LN Transformer layers (`d=768, heads=12, head_dim=64, ffn=3072, exact GELU`)
 //! - Concat `[x (768), domain_emb (128), judge_emb (128)]` -> 1-layer `BiLSTM(1024 -> 512)`
 //! - `Linear(1024 -> 2048)` -> `ReLU` -> `Linear(2048 -> 1)` -> `mean(T) * 2.0 + 3.0`
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods)]
 
-use std::path::Path;
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use safetensors::SafeTensors;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_ops::{Im2Col1dParams, SharedAudioOps, TrainBackend};
 
-use crate::error::{AudioTrainError, Result};
-use crate::param::read_f32_tensor;
+use crate::{
+    error::{AudioTrainError, Result},
+    param::read_f32_tensor,
+};
 
 const CONV_SPECS: [(usize, usize, usize, usize); 7] = [
     (1, 512, 10, 5),
@@ -69,26 +71,27 @@ pub struct Utmos22<B: Backend> {
     dev: Arc<B>,
     ops: SharedAudioOps<B>,
     zero_bias_512: B::Buffer,
-    conv_w: Vec<B::Buffer>,       // 7 weights [C_out, C_in * K]
-    conv0_gn_w: Vec<f32>,         // [512]
-    conv0_gn_b: Vec<f32>,         // [512]
-    feat_ln: LnLayer<B>,          // 512
-    post_proj: LinearLayer<B>,    // 512 -> 768
-    pos_conv_w: Vec<f32>,         // [768, 48, 128] folded weight_norm
-    pos_conv_b: Vec<f32>,         // [768]
-    enc_ln: LnLayer<B>,           // 768
+    conv_w: Vec<B::Buffer>,    // 7 weights [C_out, C_in * K]
+    conv0_gn_w: Vec<f32>,      // [512]
+    conv0_gn_b: Vec<f32>,      // [512]
+    feat_ln: LnLayer<B>,       // 512
+    post_proj: LinearLayer<B>, // 512 -> 768
+    pos_conv_w: Vec<f32>,      // [768, 48, 128] folded weight_norm
+    pos_conv_b: Vec<f32>,      // [768]
+    enc_ln: LnLayer<B>,        // 768
     layers: Vec<TransformerLayer<B>>,
-    domain_emb: Vec<f32>,         // [128]
-    judge_emb: Vec<f32>,          // [128]
-    // 1-layer BiLSTM weights (W_ih on GPU for batched GEMM, W_hh on CPU for fast T-step recurrence)
-    lstm_w_ih_fwd: B::Buffer,     // [2048, 1024]
-    lstm_b_fwd: Vec<f32>,         // [2048] = b_ih + b_hh
-    lstm_w_hh_fwd: Vec<f32>,      // [2048, 512]
-    lstm_w_ih_rev: B::Buffer,     // [2048, 1024]
-    lstm_b_rev: Vec<f32>,         // [2048] = b_ih + b_hh
-    lstm_w_hh_rev: Vec<f32>,      // [2048, 512]
-    proj0: LinearLayer<B>,        // 1024 -> 2048
-    proj2: LinearLayer<B>,        // 2048 -> 1
+    domain_emb: Vec<f32>, // [128]
+    judge_emb: Vec<f32>,  // [128]
+    // 1-layer BiLSTM weights (W_ih on GPU for batched GEMM, W_hh on CPU for fast T-step
+    // recurrence)
+    lstm_w_ih_fwd: B::Buffer, // [2048, 1024]
+    lstm_b_fwd: Vec<f32>,     // [2048] = b_ih + b_hh
+    lstm_w_hh_fwd: Vec<f32>,  // [2048, 512]
+    lstm_w_ih_rev: B::Buffer, // [2048, 1024]
+    lstm_b_rev: Vec<f32>,     // [2048] = b_ih + b_hh
+    lstm_w_hh_rev: Vec<f32>,  // [2048, 512]
+    proj0: LinearLayer<B>,    // 1024 -> 2048
+    proj2: LinearLayer<B>,    // 2048 -> 1
 }
 
 impl<B: Backend> std::fmt::Debug for Utmos22<B> {
@@ -101,7 +104,11 @@ impl<B: Backend> std::fmt::Debug for Utmos22<B> {
 
 fn alloc_f32<B: Backend>(dev: &B, n: usize, host: bool) -> Result<B::Buffer> {
     let bytes = n.max(1) * std::mem::size_of::<f32>();
-    let placement = if host { Placement::Host } else { Placement::Device };
+    let placement = if host {
+        Placement::Host
+    } else {
+        Placement::Device
+    };
     Ok(dev.alloc_zeroed_buffer(bytes, placement)?)
 }
 
@@ -126,7 +133,8 @@ fn load_linear<B: Backend>(
     let (bs, bdata) = read_f32_tensor(st, &format!("{prefix}.bias"))?;
     if ws != [out_dim, in_dim] || bs != [out_dim] {
         return Err(AudioTrainError::InvalidArg(format!(
-            "UTMOS linear {prefix} shape mismatch: w={ws:?}, b={bs:?}, expected [{out_dim}, {in_dim}]"
+            "UTMOS linear {prefix} shape mismatch: w={ws:?}, b={bs:?}, expected [{out_dim}, \
+             {in_dim}]"
         )));
     }
     Ok(LinearLayer {
@@ -135,7 +143,12 @@ fn load_linear<B: Backend>(
     })
 }
 
-fn load_ln<B: Backend>(dev: &B, st: &SafeTensors<'_>, prefix: &str, dim: usize) -> Result<LnLayer<B>> {
+fn load_ln<B: Backend>(
+    dev: &B,
+    st: &SafeTensors<'_>,
+    prefix: &str,
+    dim: usize,
+) -> Result<LnLayer<B>> {
     let (ws, wdata) = read_f32_tensor(st, &format!("{prefix}.weight"))?;
     let (bs, bdata) = read_f32_tensor(st, &format!("{prefix}.bias"))?;
     if ws != [dim] || bs != [dim] {
@@ -172,9 +185,16 @@ impl<B: TrainBackend> Utmos22<B> {
         let conv0_gn_w = load_vec(&st, "wav2vec2.feature_extractor.conv_layers.0.2.weight")?;
         let conv0_gn_b = load_vec(&st, "wav2vec2.feature_extractor.conv_layers.0.2.bias")?;
         let feat_ln = load_ln(dev.as_ref(), &st, "wav2vec2.layer_norm", 512)?;
-        let post_proj = load_linear(dev.as_ref(), &st, "wav2vec2.post_extract_proj", 512, D_MODEL)?;
+        let post_proj = load_linear(
+            dev.as_ref(),
+            &st,
+            "wav2vec2.post_extract_proj",
+            512,
+            D_MODEL,
+        )?;
 
-        // Always fold weight_norm(dim=2) cleanly from weight_g [1, 1, 128] and weight_v [768, 48, 128]
+        // Always fold weight_norm(dim=2) cleanly from weight_g [1, 1, 128] and weight_v [768, 48,
+        // 128]
         let pos_conv_w = {
             let (_, g) = read_f32_tensor(&st, "wav2vec2.encoder.pos_conv.0.weight_g")?; // [1, 1, 128]
             let (_, v) = read_f32_tensor(&st, "wav2vec2.encoder.pos_conv.0.weight_v")?; // [768, 48, 128]
@@ -200,11 +220,40 @@ impl<B: TrainBackend> Utmos22<B> {
         for i in 0..N_LAYERS {
             let p = format!("wav2vec2.encoder.layers.{i}");
             layers.push(TransformerLayer {
-                q: load_linear(dev.as_ref(), &st, &format!("{p}.self_attn.q_proj"), D_MODEL, D_MODEL)?,
-                k: load_linear(dev.as_ref(), &st, &format!("{p}.self_attn.k_proj"), D_MODEL, D_MODEL)?,
-                v: load_linear(dev.as_ref(), &st, &format!("{p}.self_attn.v_proj"), D_MODEL, D_MODEL)?,
-                out_proj: load_linear(dev.as_ref(), &st, &format!("{p}.self_attn.out_proj"), D_MODEL, D_MODEL)?,
-                attn_ln: load_ln(dev.as_ref(), &st, &format!("{p}.self_attn_layer_norm"), D_MODEL)?,
+                q: load_linear(
+                    dev.as_ref(),
+                    &st,
+                    &format!("{p}.self_attn.q_proj"),
+                    D_MODEL,
+                    D_MODEL,
+                )?,
+                k: load_linear(
+                    dev.as_ref(),
+                    &st,
+                    &format!("{p}.self_attn.k_proj"),
+                    D_MODEL,
+                    D_MODEL,
+                )?,
+                v: load_linear(
+                    dev.as_ref(),
+                    &st,
+                    &format!("{p}.self_attn.v_proj"),
+                    D_MODEL,
+                    D_MODEL,
+                )?,
+                out_proj: load_linear(
+                    dev.as_ref(),
+                    &st,
+                    &format!("{p}.self_attn.out_proj"),
+                    D_MODEL,
+                    D_MODEL,
+                )?,
+                attn_ln: load_ln(
+                    dev.as_ref(),
+                    &st,
+                    &format!("{p}.self_attn_layer_norm"),
+                    D_MODEL,
+                )?,
                 fc1: load_linear(dev.as_ref(), &st, &format!("{p}.fc1"), D_MODEL, D_FFN)?,
                 fc2: load_linear(dev.as_ref(), &st, &format!("{p}.fc2"), D_FFN, D_MODEL)?,
                 final_ln: load_ln(dev.as_ref(), &st, &format!("{p}.final_layer_norm"), D_MODEL)?,
@@ -258,10 +307,13 @@ impl<B: TrainBackend> Utmos22<B> {
     /// Scores a mono 16 kHz FP32 waveform and returns the predicted UTMOS22 score in `[1.0, 5.0]`.
     ///
     /// # Errors
-    /// Propagates GPU execution errors or returns an error if the waveform is too short (`< 400` samples).
+    /// Propagates GPU execution errors or returns an error if the waveform is too short (`< 400`
+    /// samples).
     pub fn score_16k(&self, wav_16k: &[f32]) -> Result<f32> {
         if wav_16k.len() < 400 {
-            return Err(AudioTrainError::InvalidArg("wav_16k too short for UTMOS22 (< 400 samples)".into()));
+            return Err(AudioTrainError::InvalidArg(
+                "wav_16k too short for UTMOS22 (< 400 samples)".into(),
+            ));
         }
 
         // 1. Wav2Vec2 7-layer Conv1d feature extractor on GPU ([T, C])
@@ -327,7 +379,8 @@ impl<B: TrainBackend> Utmos22<B> {
                 cur_buf = self.dev.buffer_from_slice(&host)?;
             } else {
                 let act_buf = alloc_f32(self.dev.as_ref(), t_out * c_out, false)?;
-                self.ops.gelu_fwd(&mut enc, out_buf.view(), act_buf.view(), t_out * c_out)?;
+                self.ops
+                    .gelu_fwd(&mut enc, out_buf.view(), act_buf.view(), t_out * c_out)?;
                 enc.commit_and_wait()?;
                 cur_buf = act_buf;
             }
@@ -370,7 +423,8 @@ impl<B: TrainBackend> Utmos22<B> {
             enc.commit_and_wait()?;
         }
 
-        // 3. Grouped pos_conv(768 -> 768, k=128, pad=64, groups=16) + SamePad(:-1) + GELU + residual
+        // 3. Grouped pos_conv(768 -> 768, k=128, pad=64, groups=16) + SamePad(:-1) + GELU +
+        //    residual
         // Fast per-group GPU im2col + gemm_nt (16 tiny groups of 48 channels!)
         let x_host: Vec<f32> = proj_out.to_vec()?; // [t_len, 768]
         let c_per_g = D_MODEL / POS_GROUPS; // 48
@@ -378,9 +432,12 @@ impl<B: TrainBackend> Utmos22<B> {
         for g in 0..POS_GROUPS {
             let mut xg = Vec::with_capacity(t_len * c_per_g);
             for t in 0..t_len {
-                xg.extend_from_slice(&x_host[t * D_MODEL + g * c_per_g..t * D_MODEL + (g + 1) * c_per_g]);
+                xg.extend_from_slice(
+                    &x_host[t * D_MODEL + g * c_per_g..t * D_MODEL + (g + 1) * c_per_g],
+                );
             }
-            let wg = &self.pos_conv_w[g * c_per_g * c_per_g * POS_K..(g + 1) * c_per_g * c_per_g * POS_K];
+            let wg = &self.pos_conv_w
+                [g * c_per_g * c_per_g * POS_K..(g + 1) * c_per_g * c_per_g * POS_K];
             let bg = &self.pos_conv_b[g * c_per_g..(g + 1) * c_per_g];
             let xg_buf = self.dev.buffer_from_slice(&xg)?;
             let wg_buf = self.dev.buffer_from_slice(wg)?;
@@ -421,7 +478,8 @@ impl<B: TrainBackend> Utmos22<B> {
             let og_host: Vec<f32> = out_g.to_vec()?;
             for t in 0..t_len {
                 for c in 0..c_per_g {
-                    x_pos_sum[t * D_MODEL + g * c_per_g + c] += exact_gelu(og_host[t * c_per_g + c]);
+                    x_pos_sum[t * D_MODEL + g * c_per_g + c] +=
+                        exact_gelu(og_host[t * c_per_g + c]);
                 }
             }
         }
@@ -458,22 +516,147 @@ impl<B: TrainBackend> Utmos22<B> {
             std::mem::swap(&mut x_buf, &mut res_buf);
 
             for layer in &self.layers {
-                // Q, K, V projections: [1, T, 768] == [1, T, 12, 64] directly for audio_sdpa_fwd_f32
-                self.ops.gemm_nt(&mut enc, x_buf.view(), layer.q.w.view(), layer.q.b.view(), q_flat.view(), t_len, D_MODEL, D_MODEL, true, 1.0, 0.0)?;
-                self.ops.gemm_nt(&mut enc, x_buf.view(), layer.k.w.view(), layer.k.b.view(), k_flat.view(), t_len, D_MODEL, D_MODEL, true, 1.0, 0.0)?;
-                self.ops.gemm_nt(&mut enc, x_buf.view(), layer.v.w.view(), layer.v.b.view(), v_flat.view(), t_len, D_MODEL, D_MODEL, true, 1.0, 0.0)?;
+                // Q, K, V projections: [1, T, 768] == [1, T, 12, 64] directly for
+                // audio_sdpa_fwd_f32
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    layer.q.w.view(),
+                    layer.q.b.view(),
+                    q_flat.view(),
+                    t_len,
+                    D_MODEL,
+                    D_MODEL,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    layer.k.w.view(),
+                    layer.k.b.view(),
+                    k_flat.view(),
+                    t_len,
+                    D_MODEL,
+                    D_MODEL,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    layer.v.w.view(),
+                    layer.v.b.view(),
+                    v_flat.view(),
+                    t_len,
+                    D_MODEL,
+                    D_MODEL,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
                 // Full bidirectional SDPA on [1, T, H, D]
-                self.ops.sdpa_fwd(&mut enc, q_flat.view(), k_flat.view(), v_flat.view(), mask_buf.view(), attn_flat.view(), lse_buf.view(), 1, t_len, N_HEADS, HEAD_DIM, scale)?;
+                self.ops.sdpa_fwd(
+                    &mut enc,
+                    q_flat.view(),
+                    k_flat.view(),
+                    v_flat.view(),
+                    mask_buf.view(),
+                    attn_flat.view(),
+                    lse_buf.view(),
+                    1,
+                    t_len,
+                    N_HEADS,
+                    HEAD_DIM,
+                    scale,
+                )?;
                 // out_proj + residual + Post-LN
-                self.ops.gemm_nt(&mut enc, attn_flat.view(), layer.out_proj.w.view(), layer.out_proj.b.view(), attn_out.view(), t_len, D_MODEL, D_MODEL, true, 1.0, 0.0)?;
-                self.ops.axpby(&mut enc, x_buf.view(), attn_out.view(), res_buf.view(), t_len * D_MODEL, 1.0, 1.0)?;
-                self.ops.layernorm_fwd(&mut enc, res_buf.view(), layer.attn_ln.w.view(), layer.attn_ln.b.view(), x_buf.view(), ln_mean.view(), ln_rstd.view(), t_len, D_MODEL, 1e-5)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    attn_flat.view(),
+                    layer.out_proj.w.view(),
+                    layer.out_proj.b.view(),
+                    attn_out.view(),
+                    t_len,
+                    D_MODEL,
+                    D_MODEL,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.axpby(
+                    &mut enc,
+                    x_buf.view(),
+                    attn_out.view(),
+                    res_buf.view(),
+                    t_len * D_MODEL,
+                    1.0,
+                    1.0,
+                )?;
+                self.ops.layernorm_fwd(
+                    &mut enc,
+                    res_buf.view(),
+                    layer.attn_ln.w.view(),
+                    layer.attn_ln.b.view(),
+                    x_buf.view(),
+                    ln_mean.view(),
+                    ln_rstd.view(),
+                    t_len,
+                    D_MODEL,
+                    1e-5,
+                )?;
                 // FFN: fc1 -> GELU -> fc2 + residual + Post-LN
-                self.ops.gemm_nt(&mut enc, x_buf.view(), layer.fc1.w.view(), layer.fc1.b.view(), ffn_h.view(), t_len, D_MODEL, D_FFN, true, 1.0, 0.0)?;
-                self.ops.gelu_fwd(&mut enc, ffn_h.view(), ffn_act.view(), t_len * D_FFN)?;
-                self.ops.gemm_nt(&mut enc, ffn_act.view(), layer.fc2.w.view(), layer.fc2.b.view(), ffn_out.view(), t_len, D_FFN, D_MODEL, true, 1.0, 0.0)?;
-                self.ops.axpby(&mut enc, x_buf.view(), ffn_out.view(), res_buf.view(), t_len * D_MODEL, 1.0, 1.0)?;
-                self.ops.layernorm_fwd(&mut enc, res_buf.view(), layer.final_ln.w.view(), layer.final_ln.b.view(), x_buf.view(), ln_mean.view(), ln_rstd.view(), t_len, D_MODEL, 1e-5)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    x_buf.view(),
+                    layer.fc1.w.view(),
+                    layer.fc1.b.view(),
+                    ffn_h.view(),
+                    t_len,
+                    D_MODEL,
+                    D_FFN,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops
+                    .gelu_fwd(&mut enc, ffn_h.view(), ffn_act.view(), t_len * D_FFN)?;
+                self.ops.gemm_nt(
+                    &mut enc,
+                    ffn_act.view(),
+                    layer.fc2.w.view(),
+                    layer.fc2.b.view(),
+                    ffn_out.view(),
+                    t_len,
+                    D_FFN,
+                    D_MODEL,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                self.ops.axpby(
+                    &mut enc,
+                    x_buf.view(),
+                    ffn_out.view(),
+                    res_buf.view(),
+                    t_len * D_MODEL,
+                    1.0,
+                    1.0,
+                )?;
+                self.ops.layernorm_fwd(
+                    &mut enc,
+                    res_buf.view(),
+                    layer.final_ln.w.view(),
+                    layer.final_ln.b.view(),
+                    x_buf.view(),
+                    ln_mean.view(),
+                    ln_rstd.view(),
+                    t_len,
+                    D_MODEL,
+                    1e-5,
+                )?;
             }
             enc.commit_and_wait()?;
         }
@@ -492,8 +675,32 @@ impl<B: TrainBackend> Utmos22<B> {
         let zero_2048 = self.dev.buffer_from_slice(&vec![0.0f32; 4 * LSTM_H])?;
         {
             let mut enc = self.dev.begin_batch()?;
-            self.ops.gemm_nt(&mut enc, cat_buf.view(), self.lstm_w_ih_fwd.view(), zero_2048.view(), gates_fwd_buf.view(), t_len, LSTM_IN, 4 * LSTM_H, false, 1.0, 0.0)?;
-            self.ops.gemm_nt(&mut enc, cat_buf.view(), self.lstm_w_ih_rev.view(), zero_2048.view(), gates_rev_buf.view(), t_len, LSTM_IN, 4 * LSTM_H, false, 1.0, 0.0)?;
+            self.ops.gemm_nt(
+                &mut enc,
+                cat_buf.view(),
+                self.lstm_w_ih_fwd.view(),
+                zero_2048.view(),
+                gates_fwd_buf.view(),
+                t_len,
+                LSTM_IN,
+                4 * LSTM_H,
+                false,
+                1.0,
+                0.0,
+            )?;
+            self.ops.gemm_nt(
+                &mut enc,
+                cat_buf.view(),
+                self.lstm_w_ih_rev.view(),
+                zero_2048.view(),
+                gates_rev_buf.view(),
+                t_len,
+                LSTM_IN,
+                4 * LSTM_H,
+                false,
+                1.0,
+                0.0,
+            )?;
             enc.commit_and_wait()?;
         }
         let gf: Vec<f32> = gates_fwd_buf.to_vec()?;
@@ -514,10 +721,40 @@ impl<B: TrainBackend> Utmos22<B> {
         let score_buf = alloc_f32(self.dev.as_ref(), t_len, true)?;
         {
             let mut enc = self.dev.begin_batch()?;
-            self.ops.gemm_nt(&mut enc, bi_buf.view(), self.proj0.w.view(), self.proj0.b.view(), p0_buf.view(), t_len, LSTM_IN, PROJ_H, true, 1.0, 0.0)?;
+            self.ops.gemm_nt(
+                &mut enc,
+                bi_buf.view(),
+                self.proj0.w.view(),
+                self.proj0.b.view(),
+                p0_buf.view(),
+                t_len,
+                LSTM_IN,
+                PROJ_H,
+                true,
+                1.0,
+                0.0,
+            )?;
             // ReLU = leaky_relu with slope 0.0
-            self.ops.leaky_relu_fwd(&mut enc, p0_buf.view(), p0_relu.view(), t_len * PROJ_H, 0.0)?;
-            self.ops.gemm_nt(&mut enc, p0_relu.view(), self.proj2.w.view(), self.proj2.b.view(), score_buf.view(), t_len, PROJ_H, 1, true, 1.0, 0.0)?;
+            self.ops.leaky_relu_fwd(
+                &mut enc,
+                p0_buf.view(),
+                p0_relu.view(),
+                t_len * PROJ_H,
+                0.0,
+            )?;
+            self.ops.gemm_nt(
+                &mut enc,
+                p0_relu.view(),
+                self.proj2.w.view(),
+                self.proj2.b.view(),
+                score_buf.view(),
+                t_len,
+                PROJ_H,
+                1,
+                true,
+                1.0,
+                0.0,
+            )?;
             enc.commit_and_wait()?;
         }
         let scores: Vec<f32> = score_buf.to_vec()?;
@@ -546,7 +783,13 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
-fn run_lstm_dir(x_gates: &[f32], w_hh: &[f32], bias: &[f32], t_len: usize, reverse: bool) -> Vec<f32> {
+fn run_lstm_dir(
+    x_gates: &[f32],
+    w_hh: &[f32],
+    bias: &[f32],
+    t_len: usize,
+    reverse: bool,
+) -> Vec<f32> {
     let g_dim = 4 * LSTM_H;
     let mut out = vec![0.0f32; t_len * LSTM_H];
     let mut h = vec![0.0f32; LSTM_H];
@@ -599,7 +842,8 @@ mod tests {
     #[test]
     fn utmos22_golden_parity_anchors() {
         let home = std::env::var("HOME").unwrap_or_default();
-        let weights = std::path::PathBuf::from(&home).join(".cache/tensa/models/utmos22_strong.safetensors");
+        let weights =
+            std::path::PathBuf::from(&home).join(".cache/tensa/models/utmos22_strong.safetensors");
         if !weights.exists() {
             return;
         }
@@ -627,7 +871,10 @@ mod tests {
             let wav16 = resample_to_16k(&wav, sr).expect("resample 16k");
             let got = model.score_16k(&wav16).expect("utmos22 score");
             let diff = (got - expected).abs();
-            eprintln!("UTMOS22 anchor {}: got={got:.6} expected={expected:.6} diff={diff:.6}", p.display());
+            eprintln!(
+                "UTMOS22 anchor {}: got={got:.6} expected={expected:.6} diff={diff:.6}",
+                p.display()
+            );
             assert!(
                 diff < 0.03,
                 "UTMOS22 parity drift on {}: got={got:.6}, expected={expected:.6}, diff={diff:.6}",

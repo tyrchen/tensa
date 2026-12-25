@@ -2,7 +2,7 @@
 name = "tensa-graph"
 description = "Lazy IR DAG, elementwise + reduction operator fusion, and parameterized Metal MSL / CUDA NVRTC / CPU JIT compiler for single-device training"
 categories = ["science"]
-keywords = ["tensa", "jit", "fusion", "compiler", "metal", "cuda"]
+keywords = ["tensa", "jit", "fusion", "compiler", "metal"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

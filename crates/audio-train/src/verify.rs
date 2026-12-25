@@ -7,30 +7,29 @@
 //! verification gates.
 #![forbid(unsafe_code)]
 
-use std::f32::consts::PI;
-use std::path::Path;
+use std::{f32::consts::PI, path::Path};
 
 use realfft::RealFftPlanner;
 use rubato::{Fft, FixedSync, Resampler, audioadapter_buffers::direct::InterleavedSlice};
 use serde::{Deserialize, Serialize};
 
-use crate::error::{AudioTrainError, Result};
-use crate::spectral::{hann_window, make_mel_fb};
+use crate::{
+    error::{AudioTrainError, Result},
+    spectral::{hann_window, make_mel_fb},
+};
 
 /// Loads a mono FP32 waveform and its sample rate from a WAV file (`16/24/32-bit PCM` or `f32`).
 ///
 /// # Errors
 /// Returns an error if the file cannot be opened or decoded.
 pub fn load_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
-    let mut reader = hound::WavReader::open(path)
-        .map_err(|e| AudioTrainError::Io(std::io::Error::other(format!("{}: {e}", path.display()))))?;
+    let mut reader = hound::WavReader::open(path).map_err(|e| {
+        AudioTrainError::Io(std::io::Error::other(format!("{}: {e}", path.display())))
+    })?;
     let spec = reader.spec();
     let ch = spec.channels.max(1) as usize;
     let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader
-            .samples::<f32>()
-            .map(|s| s.unwrap_or(0.0))
-            .collect(),
+        hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
         hound::SampleFormat::Int => {
             let scale = 1.0 / (1u64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
             reader
@@ -49,26 +48,23 @@ pub fn load_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     Ok((mono, spec.sample_rate))
 }
 
-/// High-quality FFT resampling of a mono waveform to 16 kHz (matching UTMOS22 / CAM++ / Cohere-ASR).
+/// High-quality FFT resampling of a mono waveform to 16 kHz (matching UTMOS22 / CAM++ /
+/// Cohere-ASR).
 ///
 /// # Errors
 /// Returns an error if `src_sr == 0` or the resampler fails.
 pub fn resample_to_16k(samples: &[f32], src_sr: u32) -> Result<Vec<f32>> {
     if src_sr == 0 {
-        return Err(AudioTrainError::InvalidArg("sample rate must be > 0".into()));
+        return Err(AudioTrainError::InvalidArg(
+            "sample rate must be > 0".into(),
+        ));
     }
     if src_sr == 16_000 || samples.is_empty() {
         return Ok(samples.to_vec());
     }
     let chunk_size = 1024.min(samples.len().max(64));
-    let mut resampler = Fft::<f32>::new(
-        src_sr as usize,
-        16_000,
-        chunk_size,
-        1,
-        FixedSync::Input,
-    )
-    .map_err(|e| AudioTrainError::InvalidArg(format!("rubato init: {e}")))?;
+    let mut resampler = Fft::<f32>::new(src_sr as usize, 16_000, chunk_size, 1, FixedSync::Input)
+        .map_err(|e| AudioTrainError::InvalidArg(format!("rubato init: {e}")))?;
     let input_adapter = InterleavedSlice::new(samples, 1, samples.len())
         .map_err(|e| AudioTrainError::InvalidArg(format!("rubato input: {e}")))?;
     let out_buf = resampler
@@ -103,12 +99,21 @@ pub struct SpectralAudit {
 }
 
 fn welch_psd(signal: &[f32], sr: u32, nperseg: usize) -> (Vec<f32>, Vec<f64>) {
-    let n = nperseg.min(signal.len()).next_power_of_two() / if nperseg.min(signal.len()).is_power_of_two() { 1 } else { 2 };
+    let n = nperseg.min(signal.len()).next_power_of_two()
+        / if nperseg.min(signal.len()).is_power_of_two() {
+            1
+        } else {
+            2
+        };
     let n = n.max(256).min(signal.len());
     let hop = (n / 2).max(1);
     let n_bins = n / 2 + 1;
     let win = hann_window(n);
-    let win_norm: f64 = win.iter().map(|&w| (w as f64) * (w as f64)).sum::<f64>().max(1e-12);
+    let win_norm: f64 = win
+        .iter()
+        .map(|&w| (w as f64) * (w as f64))
+        .sum::<f64>()
+        .max(1e-12);
 
     let mut planner = RealFftPlanner::<f32>::new();
     let fft = planner.plan_fft_forward(n);
@@ -139,7 +144,9 @@ fn welch_psd(signal: &[f32], sr: u32, nperseg: usize) -> (Vec<f32>, Vec<f64>) {
             *v = (*v / count as f64).max(1e-18);
         }
     }
-    let freqs: Vec<f32> = (0..n_bins).map(|k| k as f32 * sr as f32 / n as f32).collect();
+    let freqs: Vec<f32> = (0..n_bins)
+        .map(|k| k as f32 * sr as f32 / n as f32)
+        .collect();
     (freqs, psd)
 }
 
@@ -158,7 +165,11 @@ fn median_slice(vals: &mut [f64]) -> f64 {
 /// Computes deterministic DSP spectral buzz, energy balance, and Mel harmonic sharpness metrics.
 #[must_use]
 pub fn spectral_audit(samples: &[f32], sr: u32) -> SpectralAudit {
-    let dur_s = if sr > 0 { samples.len() as f32 / sr as f32 } else { 0.0 };
+    let dur_s = if sr > 0 {
+        samples.len() as f32 / sr as f32
+    } else {
+        0.0
+    };
     if samples.len() < 1024 || sr == 0 {
         return SpectralAudit {
             dur_s,
@@ -173,13 +184,23 @@ pub fn spectral_audit(samples: &[f32], sr: u32) -> SpectralAudit {
             dt_sharp: 0.0,
         };
     }
-    let rms = (samples.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>() / samples.len() as f64).sqrt() as f32;
+    let rms = (samples
+        .iter()
+        .map(|&x| (x as f64) * (x as f64))
+        .sum::<f64>()
+        / samples.len() as f64)
+        .sqrt() as f32;
     let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
 
     // 1. Welch PSD for centroid, 4 bands, and narrowband metallic spike detection
     let (freqs, psd) = welch_psd(samples, sr, 4096);
     let tot: f64 = psd.iter().sum::<f64>().max(1e-18);
-    let cent_hz = (freqs.iter().zip(&psd).map(|(&f, &p)| f as f64 * p).sum::<f64>() / tot) as f32;
+    let cent_hz = (freqs
+        .iter()
+        .zip(&psd)
+        .map(|(&f, &p)| f as f64 * p)
+        .sum::<f64>()
+        / tot) as f32;
     let mut bands = [0.0f64; 4];
     for (&f, &p) in freqs.iter().zip(&psd) {
         if f < 1000.0 {
@@ -249,7 +270,13 @@ pub fn spectral_audit(samples: &[f32], sr: u32) -> SpectralAudit {
     let hop = 256usize;
     let n_mel = 80usize;
     let n_freq = n_fft / 2 + 1;
-    let fb = make_mel_fb(n_fft, n_mel, sr as usize, 40.0, (sr as f32 * 0.5).min(12_000.0));
+    let fb = make_mel_fb(
+        n_fft,
+        n_mel,
+        sr as usize,
+        40.0,
+        (sr as f32 * 0.5).min(12_000.0),
+    );
     let win = (0..n_fft)
         .map(|i| 0.5 - 0.5 * (2.0 * PI * i as f32 / n_fft as f32).cos())
         .collect::<Vec<_>>();
@@ -265,7 +292,10 @@ pub fn spectral_audit(samples: &[f32], sr: u32) -> SpectralAudit {
             frame[i] = samples[s + i] * win[i];
         }
         if fft.process(&mut frame, &mut spec).is_ok() {
-            let mags: Vec<f32> = spec.iter().map(|c| (c.re * c.re + c.im * c.im).sqrt()).collect();
+            let mags: Vec<f32> = spec
+                .iter()
+                .map(|c| (c.re * c.re + c.im * c.im).sqrt())
+                .collect();
             for m in 0..n_mel {
                 let mut acc = 0.0f32;
                 let row = &fb[m * n_freq..(m + 1) * n_freq];
@@ -293,8 +323,16 @@ pub fn spectral_audit(samples: &[f32], sr: u32) -> SpectralAudit {
             }
         }
     }
-    let df_sharp = if df_n > 0 { (df_sum / df_n as f64) as f32 } else { 0.0 };
-    let dt_sharp = if dt_n > 0 { (dt_sum / dt_n as f64) as f32 } else { 0.0 };
+    let df_sharp = if df_n > 0 {
+        (df_sum / df_n as f64) as f32
+    } else {
+        0.0
+    };
+    let dt_sharp = if dt_n > 0 {
+        (dt_sum / dt_n as f64) as f32
+    } else {
+        0.0
+    };
 
     SpectralAudit {
         dur_s,
@@ -404,7 +442,8 @@ fn yin_frame_16k(frame: &[f32]) -> Option<f32> {
     (refined > 1.0).then_some(16_000.0 / refined)
 }
 
-/// Computes pure-Rust YIN F0 prosody, intra-sentence silence/pause, and speaking-rate audit on 16 kHz audio.
+/// Computes pure-Rust YIN F0 prosody, intra-sentence silence/pause, and speaking-rate audit on 16
+/// kHz audio.
 #[must_use]
 pub fn prosody_audit_16k(wav_16k: &[f32], text_chars: Option<usize>) -> ProsodyAudit {
     let frame_len = 1024usize;
@@ -502,15 +541,18 @@ pub struct AudioVerifyGates {
     pub speaker_sim_mean_min: f32,
     /// Minimum allowed speaker cosine similarity on any single clip.
     pub speaker_sim_min_floor: f32,
-    /// Minimum required mean ABX impostor margin `S(target) - max(S(impostor))` (catches SV spoofing).
+    /// Minimum required mean ABX impostor margin `S(target) - max(S(impostor))` (catches SV
+    /// spoofing).
     pub abx_margin_mean_min: f32,
     /// Optional reference speaker median F0 (Hz) for register deviation gating.
     pub ref_f0_med_hz: Option<f32>,
     /// Maximum allowed absolute median F0 deviation from `ref_f0_med_hz` (Hz).
     pub f0_med_max_diff_hz: f32,
-    /// Maximum allowed mean voiced F0 IQR (Hz) (catches exaggerated roller-coaster foreign cadence).
+    /// Maximum allowed mean voiced F0 IQR (Hz) (catches exaggerated roller-coaster foreign
+    /// cadence).
     pub f0_iqr_max_hz: f32,
-    /// Maximum allowed mean intra-sentence silence ratio (`0.0..=1.0`, catches choppy word-by-word pacing).
+    /// Maximum allowed mean intra-sentence silence ratio (`0.0..=1.0`, catches choppy word-by-word
+    /// pacing).
     pub inner_sil_max: f32,
     /// Maximum allowed mean intra-sentence pause count (`>= 80 ms` runs).
     pub inner_pauses_max: f32,
@@ -611,23 +653,52 @@ pub struct DirVerifyReport {
 impl DirVerifyReport {
     /// Evaluates hard gates against collected clip metrics.
     #[must_use]
-    pub fn evaluate(label: impl Into<String>, clips: Vec<ClipVerifyReport>, gates: &AudioVerifyGates) -> Self {
+    pub fn evaluate(
+        label: impl Into<String>,
+        clips: Vec<ClipVerifyReport>,
+        gates: &AudioVerifyGates,
+    ) -> Self {
         let n = clips.len().max(1) as f32;
         let spike_db_mean = clips.iter().map(|c| c.spectral.max_spike_db).sum::<f32>() / n;
         let df_sharp_mean = clips.iter().map(|c| c.spectral.df_sharp).sum::<f32>() / n;
 
-        let f0_vals: Vec<f32> = clips.iter().map(|c| c.prosody.f0_med_hz).filter(|&v| v > 1.0).collect();
-        let f0_med_mean = if f0_vals.is_empty() { 0.0 } else { f0_vals.iter().sum::<f32>() / f0_vals.len() as f32 };
-        let iqr_vals: Vec<f32> = clips.iter().map(|c| c.prosody.f0_iqr_hz).filter(|&v| v > 0.0).collect();
-        let f0_iqr_mean = if iqr_vals.is_empty() { 0.0 } else { iqr_vals.iter().sum::<f32>() / iqr_vals.len() as f32 };
+        let f0_vals: Vec<f32> = clips
+            .iter()
+            .map(|c| c.prosody.f0_med_hz)
+            .filter(|&v| v > 1.0)
+            .collect();
+        let f0_med_mean = if f0_vals.is_empty() {
+            0.0
+        } else {
+            f0_vals.iter().sum::<f32>() / f0_vals.len() as f32
+        };
+        let iqr_vals: Vec<f32> = clips
+            .iter()
+            .map(|c| c.prosody.f0_iqr_hz)
+            .filter(|&v| v > 0.0)
+            .collect();
+        let f0_iqr_mean = if iqr_vals.is_empty() {
+            0.0
+        } else {
+            iqr_vals.iter().sum::<f32>() / iqr_vals.len() as f32
+        };
         let inner_sil_mean = clips.iter().map(|c| c.prosody.inner_sil_ratio).sum::<f32>() / n;
-        let inner_pauses_mean = clips.iter().map(|c| c.prosody.inner_pauses as f32).sum::<f32>() / n;
+        let inner_pauses_mean = clips
+            .iter()
+            .map(|c| c.prosody.inner_pauses as f32)
+            .sum::<f32>()
+            / n;
 
-        let rate_vals: Vec<f32> = clips.iter().filter_map(|c| c.prosody.speech_rate_cps).collect();
-        let speech_rate_mean = (!rate_vals.is_empty()).then(|| rate_vals.iter().sum::<f32>() / rate_vals.len() as f32);
+        let rate_vals: Vec<f32> = clips
+            .iter()
+            .filter_map(|c| c.prosody.speech_rate_cps)
+            .collect();
+        let speech_rate_mean =
+            (!rate_vals.is_empty()).then(|| rate_vals.iter().sum::<f32>() / rate_vals.len() as f32);
 
         let gold_vals: Vec<f32> = clips.iter().filter_map(|c| c.gold_dur_ratio).collect();
-        let gold_dur_ratio_mean = (!gold_vals.is_empty()).then(|| gold_vals.iter().sum::<f32>() / gold_vals.len() as f32);
+        let gold_dur_ratio_mean =
+            (!gold_vals.is_empty()).then(|| gold_vals.iter().sum::<f32>() / gold_vals.len() as f32);
 
         let utmos_vals: Vec<f32> = clips.iter().filter_map(|c| c.utmos).collect();
         let (utmos_mean, utmos_min) = if utmos_vals.is_empty() {
@@ -650,7 +721,8 @@ impl DirVerifyReport {
         };
 
         let abx_vals: Vec<f32> = clips.iter().filter_map(|c| c.abx_margin).collect();
-        let abx_margin_mean = (!abx_vals.is_empty()).then(|| abx_vals.iter().sum::<f32>() / abx_vals.len() as f32);
+        let abx_margin_mean =
+            (!abx_vals.is_empty()).then(|| abx_vals.iter().sum::<f32>() / abx_vals.len() as f32);
 
         let cer_vals: Vec<f32> = clips.iter().filter_map(|c| c.asr_cer).collect();
         let asr_cer_mean = if cer_vals.is_empty() {
@@ -673,17 +745,26 @@ impl DirVerifyReport {
         if let Some(m) = speaker_sim_mean
             && m < gates.speaker_sim_mean_min
         {
-            failed_gates.push(format!("SpkSim_mean {m:.3} < {:.3}", gates.speaker_sim_mean_min));
+            failed_gates.push(format!(
+                "SpkSim_mean {m:.3} < {:.3}",
+                gates.speaker_sim_mean_min
+            ));
         }
         if let Some(m) = speaker_sim_min
             && m < gates.speaker_sim_min_floor
         {
-            failed_gates.push(format!("SpkSim_min {m:.3} < {:.3}", gates.speaker_sim_min_floor));
+            failed_gates.push(format!(
+                "SpkSim_min {m:.3} < {:.3}",
+                gates.speaker_sim_min_floor
+            ));
         }
         if let Some(m) = abx_margin_mean
             && m < gates.abx_margin_mean_min
         {
-            failed_gates.push(format!("ABX_margin {m:+.3} < {:+.3}", gates.abx_margin_mean_min));
+            failed_gates.push(format!(
+                "ABX_margin {m:+.3} < {:+.3}",
+                gates.abx_margin_mean_min
+            ));
         }
         if let Some(ref_f0) = gates.ref_f0_med_hz
             && f0_med_mean > 1.0
@@ -695,7 +776,10 @@ impl DirVerifyReport {
             ));
         }
         if f0_iqr_mean > gates.f0_iqr_max_hz {
-            failed_gates.push(format!("F0_IQR {f0_iqr_mean:.1}Hz > {:.1}Hz", gates.f0_iqr_max_hz));
+            failed_gates.push(format!(
+                "F0_IQR {f0_iqr_mean:.1}Hz > {:.1}Hz",
+                gates.f0_iqr_max_hz
+            ));
         }
         if inner_sil_mean > gates.inner_sil_max {
             failed_gates.push(format!(
@@ -713,13 +797,23 @@ impl DirVerifyReport {
         if let Some(m) = asr_cer_mean
             && m > gates.asr_cer_mean_max
         {
-            failed_gates.push(format!("ASR_CER_mean {:.1}% > {:.1}%", m * 100.0, gates.asr_cer_mean_max * 100.0));
+            failed_gates.push(format!(
+                "ASR_CER_mean {:.1}% > {:.1}%",
+                m * 100.0,
+                gates.asr_cer_mean_max * 100.0
+            ));
         }
         if spike_db_mean > gates.spike_db_mean_max {
-            failed_gates.push(format!("Spike_mean {spike_db_mean:.1}dB > {:.1}dB", gates.spike_db_mean_max));
+            failed_gates.push(format!(
+                "Spike_mean {spike_db_mean:.1}dB > {:.1}dB",
+                gates.spike_db_mean_max
+            ));
         }
         if df_sharp_mean < gates.df_sharp_mean_min {
-            failed_gates.push(format!("df_sharp_mean {df_sharp_mean:.3} < {:.3}", gates.df_sharp_mean_min));
+            failed_gates.push(format!(
+                "df_sharp_mean {df_sharp_mean:.3} < {:.3}",
+                gates.df_sharp_mean_min
+            ));
         }
         let passed = failed_gates.is_empty();
         Self {
@@ -745,7 +839,8 @@ impl DirVerifyReport {
     }
 }
 
-/// Computes normalized character error rate (CER) for Chinese/English mixed text (ignoring punctuation/case/spaces).
+/// Computes normalized character error rate (CER) for Chinese/English mixed text (ignoring
+/// punctuation/case/spaces).
 #[must_use]
 pub fn normalized_cer(reference: &str, hypothesis: &str) -> f32 {
     let norm = |s: &str| -> Vec<char> {
@@ -790,9 +885,21 @@ mod tests {
             }
         }
         let p = prosody_audit_16k(&wav, Some(10));
-        assert!((p.f0_med_hz - 130.0).abs() < 2.0, "expected ~130 Hz, got {}", p.f0_med_hz);
-        assert!(p.f0_iqr_hz < 2.0, "constant pitch should have tiny IQR, got {}", p.f0_iqr_hz);
-        assert_eq!(p.inner_pauses, 1, "expected 1 pause gap, got {}", p.inner_pauses);
+        assert!(
+            (p.f0_med_hz - 130.0).abs() < 2.0,
+            "expected ~130 Hz, got {}",
+            p.f0_med_hz
+        );
+        assert!(
+            p.f0_iqr_hz < 2.0,
+            "constant pitch should have tiny IQR, got {}",
+            p.f0_iqr_hz
+        );
+        assert_eq!(
+            p.inner_pauses, 1,
+            "expected 1 pause gap, got {}",
+            p.inner_pauses
+        );
         assert!((p.inner_sil_ratio - 0.10).abs() < 0.05);
     }
 
@@ -813,14 +920,28 @@ mod tests {
         }
         let a_clean = spectral_audit(&clean, sr);
         let a_tonal = spectral_audit(&tonal, sr);
-        assert!(a_tonal.max_spike_db > 15.0, "expected tone spike > 15 dB, got {}", a_tonal.max_spike_db);
-        assert!(a_clean.max_spike_db < 10.0, "expected clean spike < 10 dB, got {}", a_clean.max_spike_db);
+        assert!(
+            a_tonal.max_spike_db > 15.0,
+            "expected tone spike > 15 dB, got {}",
+            a_tonal.max_spike_db
+        );
+        assert!(
+            a_clean.max_spike_db < 10.0,
+            "expected clean spike < 10 dB, got {}",
+            a_clean.max_spike_db
+        );
         assert!((a_tonal.spike_hz - 2400.0).abs() < 30.0);
     }
 
     #[test]
     fn normalized_cer_handles_zh_en() {
-        assert_eq!(normalized_cer("这台机器的 CPU 和 GPU 性能都非常强劲。", "这台机器的cpu和gpu性能都非常强劲"), 0.0);
+        assert_eq!(
+            normalized_cer(
+                "这台机器的 CPU 和 GPU 性能都非常强劲。",
+                "这台机器的cpu和gpu性能都非常强劲"
+            ),
+            0.0
+        );
         let c = normalized_cer("版本二点零", "版本二点五");
         assert!((c - 0.2).abs() < 1e-5);
     }

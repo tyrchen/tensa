@@ -190,9 +190,18 @@ pub struct PrimOps<B: Backend> {
     pub(crate) bmm_nax_64x128_nn_f32: Option<B::Kernel>,
     pub(crate) bmm_nax_64x128_nt_f32: Option<B::Kernel>,
     pub(crate) bmm_nax_64x128_tn_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_fast_nn_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_fast_nt_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_fast_tn_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_fast_acc_nn_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_fast_acc_nt_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_fast_acc_tn_f32: Option<B::Kernel>,
     pub(crate) bmm_nax_nt_bias_f32: Option<B::Kernel>,
     pub(crate) bmm_nax32_nt_bias_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_nt_bias_gelu_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax32_nt_bias_gelu_f32: Option<B::Kernel>,
     pub(crate) bmm_nt_bias_f32: B::Kernel,
+    pub(crate) bmm_nt_bias_gelu_f32: Option<B::Kernel>,
     pub(crate) bmm_strided_f32: B::Kernel,
     pub(crate) bmm_strided_nax_nn_f32: Option<B::Kernel>,
     pub(crate) bmm_strided_nax_nt_f32: Option<B::Kernel>,
@@ -313,6 +322,16 @@ pub(crate) enum QueuedPrim<B: Backend> {
         b: Arc<PooledBuffer<B>>,
         bias: Arc<PooledBuffer<B>>,
         c: Arc<PooledBuffer<B>>,
+        m: usize,
+        n: usize,
+        k: usize,
+    },
+    BmmNtBiasGelu {
+        a: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        bias: Arc<PooledBuffer<B>>,
+        pre: Arc<PooledBuffer<B>>,
+        act: Arc<PooledBuffer<B>>,
         m: usize,
         n: usize,
         k: usize,
@@ -623,6 +642,20 @@ impl<B: Backend> QueuedPrim<B> {
                 on_read(id(b));
                 on_read(id(bias));
                 on_write(id(c));
+            }
+            Self::BmmNtBiasGelu {
+                a,
+                b,
+                bias,
+                pre,
+                act,
+                ..
+            } => {
+                on_read(id(a));
+                on_read(id(b));
+                on_read(id(bias));
+                on_write(id(pre));
+                on_write(id(act));
             }
             Self::BmmStrided { a, b, c, params } => {
                 on_read(id(a));

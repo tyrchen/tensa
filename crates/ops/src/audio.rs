@@ -124,7 +124,8 @@ pub struct AdaIn1dParams {
     pub t_len: u32,
     /// Channel width `C`.
     pub channels: u32,
-    /// `1` for StyleTTS2/Kokoro `(1 + gamma) * norm(x) + beta`, `0` for standard `gamma * norm(x) + beta`.
+    /// `1` for StyleTTS2/Kokoro `(1 + gamma) * norm(x) + beta`, `0` for standard `gamma * norm(x)
+    /// + beta`.
     pub add_one: u32,
     /// Normalization variance epsilon (`1e-5`).
     pub eps: f32,
@@ -3340,7 +3341,8 @@ impl<B: Backend> SharedAudioOps<B> {
     }
 
     /// Encodes channel-last `ConvTranspose1d` forward: `x[B, T_in, C_in]` -> `y[B, T_out, C_out]`,
-    /// where `w` has PyTorch layout `[C_in, C_out * K]` and `col_scratch` has `[B * T_in, C_out * K]`.
+    /// where `w` has PyTorch layout `[C_in, C_out * K]` and `col_scratch` has `[B * T_in, C_out *
+    /// K]`.
     ///
     /// # Errors
     /// Propagates kernel dispatch errors.
@@ -3378,7 +3380,8 @@ impl<B: Backend> SharedAudioOps<B> {
         self.col2im_1d_bias(enc, col_scratch, bias, out, params)
     }
 
-    /// Encodes channel-last `ConvTranspose1d` backward (`dx`, `dw`, `db`) from `dy[B, T_out, C_out]`.
+    /// Encodes channel-last `ConvTranspose1d` backward (`dx`, `dw`, `db`) from `dy[B, T_out,
+    /// C_out]`.
     ///
     /// # Errors
     /// Propagates kernel dispatch errors.
@@ -3417,12 +3420,25 @@ impl<B: Backend> SharedAudioOps<B> {
             t_out: t_in as u32,
         };
         self.im2col_1d(enc, dy, dcol_scratch, params)?;
-        self.gemm_nt(enc, dcol_scratch, w, w, dx, rows, cols, c_in, false, 1.0, beta_dx)?;
+        self.gemm_nt(
+            enc,
+            dcol_scratch,
+            w,
+            w,
+            dx,
+            rows,
+            cols,
+            c_in,
+            false,
+            1.0,
+            beta_dx,
+        )?;
         self.gemm_tn(enc, x, dcol_scratch, dw, c_in, rows, cols, 1.0, beta_dw)?;
         self.bias_bwd(enc, dy, db, batch * t_out, c_out, beta_dw)
     }
 
-    /// Encodes BigVGAN `Snake1d` forward (`y = x + sin^2(a*x)/a`, `a = exp(clamp(log_alpha, -4, 4))`).
+    /// Encodes BigVGAN `Snake1d` forward (`y = x + sin^2(a*x)/a`, `a = exp(clamp(log_alpha, -4,
+    /// 4))`).
     ///
     /// # Errors
     /// Propagates kernel dispatch errors.
@@ -3551,7 +3567,10 @@ impl<B: Backend> SharedAudioOps<B> {
         enc.set_buffer(0, inp)?;
         enc.set_buffer(1, out)?;
         enc.set_bytes(2, &params)?;
-        enc.dispatch_threads((dim, t_len + 1, batch), (dim.min(32), (t_len + 1).min(8), 1))
+        enc.dispatch_threads(
+            (dim, t_len + 1, batch),
+            (dim.min(32), (t_len + 1).min(8), 1),
+        )
     }
 
     /// Encodes adjoint of `pad_last_frame_fwd`: `dout[B, T + 1, D]` -> `dinp[B, T, D]`.
@@ -3777,7 +3796,8 @@ impl<B: Backend> SharedAudioOps<B> {
         enc.dispatch_threadgroups((channels, batch, 1), (256, 1, 1))
     }
 
-    /// Encodes atomic-free `InstanceNorm1d` / `AdaIN1d` backward producing `dx[B, T, C]` and `dgb[B, 2*C]`.
+    /// Encodes atomic-free `InstanceNorm1d` / `AdaIN1d` backward producing `dx[B, T, C]` and
+    /// `dgb[B, 2*C]`.
     ///
     /// # Errors
     /// Propagates kernel dispatch errors.

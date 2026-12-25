@@ -31,7 +31,9 @@ pub use acoustic::{AcousticConfig, AcousticMini, build_length_reg_tables};
 pub use acoustic_cfm::{
     AcousticCfm, AcousticCfmConfig, AcousticCfmLosses, denorm_f0_host, interpolate_f0_host,
 };
-pub use data::{AudioExample, Mel256Dataset, Mel256Example, load_mel256, load_tcdat, write_wav_24k};
+pub use data::{
+    AudioExample, Mel256Dataset, Mel256Example, load_mel256, load_tcdat, write_wav_24k,
+};
 pub use disc::{CombinedDisc, DiscWorkspace};
 pub use error::{AudioTrainError, Result};
 pub use nsf_vocoder::{

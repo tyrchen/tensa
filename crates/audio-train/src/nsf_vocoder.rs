@@ -85,7 +85,8 @@ pub fn compute_har_spec_host(
         }
         let mut cum_phase = 0.0f64;
         for (l, hw) in har_wav.iter_mut().enumerate().take(wav_len) {
-            // Exact match to torch.nn.functional.interpolate(..., mode="linear", align_corners=False)
+            // Exact match to torch.nn.functional.interpolate(..., mode="linear",
+            // align_corners=False)
             let src = ((l as f64 + 0.5) * scale_ratio - 0.5).clamp(0.0, (t_len - 1) as f64);
             let i0 = src.floor() as usize;
             let i1 = (i0 + 1).min(t_len - 1);
@@ -399,8 +400,13 @@ impl<B: Backend> NsfIstftNetMini<B> {
             &kaiming_vec(&mut rng, har_ch * ch * 7, ch * 7),
             true,
         )?;
-        let conv_post_b =
-            GpuParam::new(dev, "conv_post.bias", vec![har_ch], &vec![0.0; har_ch], false)?;
+        let conv_post_b = GpuParam::new(
+            dev,
+            "conv_post.bias",
+            vec![har_ch],
+            &vec![0.0; har_ch],
+            false,
+        )?;
         let win = dev.buffer_from_slice(&hann_window(GEN_NFFT))?;
 
         Ok(Self {
@@ -544,7 +550,12 @@ impl<B: Backend> NsfIstftNetMini<B> {
     ///
     /// # Errors
     /// Propagates GPU allocation errors.
-    pub fn alloc_workspace(&self, dev: &B, batch: usize, t_len: usize) -> Result<NsfVocWorkspace<B>> {
+    pub fn alloc_workspace(
+        &self,
+        dev: &B,
+        batch: usize,
+        t_len: usize,
+    ) -> Result<NsfVocWorkspace<B>> {
         let har_ch = GEN_NFREQ * 2;
         let t60 = t_len * 60;
         let wav_len = t_len * HOP;
@@ -1007,7 +1018,14 @@ impl<B: Backend> NsfIstftNetMini<B> {
             1.0,
             1.0,
         )?;
-        audio.bias_bwd(enc, ws.d_post.view(), self.conv_post_b.g.view(), b * t60, har_ch, 1.0)?;
+        audio.bias_bwd(
+            enc,
+            ws.d_post.view(),
+            self.conv_post_b.g.view(),
+            b * t60,
+            har_ch,
+            1.0,
+        )?;
         audio.gemm_nn(
             enc,
             ws.d_post.view(),
@@ -1220,7 +1238,8 @@ impl<B: Backend> NsfIstftNetMini<B> {
                 1.0,
             )?;
 
-            // ups[si] ConvTranspose1d bwd -> d_lrelu (into ws.d_rb_cur) -> leaky_relu bwd -> d_out_view
+            // ups[si] ConvTranspose1d bwd -> d_lrelu (into ws.d_rb_cur) -> leaky_relu bwd ->
+            // d_out_view
             let (up_s, up_k, up_p) = UP_CFGS[si];
             audio.conv_transpose_1d_bwd(
                 enc,

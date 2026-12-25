@@ -8,6 +8,7 @@ pub mod context;
 pub mod conv_pool;
 pub mod custom;
 pub mod error;
+pub mod fused_blocks;
 pub mod norm_seq;
 pub mod pool_grid;
 pub mod variable;
@@ -16,13 +17,14 @@ pub use adaln::{adaln_modulate, gate_residual_add, sdpa_bshd};
 pub use context::{GradModeGuard, enable_grad, is_grad_enabled, no_grad, set_grad_enabled};
 pub use conv_pool::{
     Conv1dConfig, Conv2dConfig, Conv3dConfig, adaptive_avg_pool2d, avg_pool2d, conv_transpose1d,
-    conv_transpose2d, conv1d, conv2d, conv3d, grid_sample_2d, max_pool2d,
+    conv_transpose2d, conv1d, conv1d_gelu_btc, conv2d, conv3d, grid_sample_2d, max_pool2d,
 };
 pub use custom::{
     CustomFunction, FunctionCtx, FusedAppleCceFn, FusedCausalSdpaFn, FusedRmsNormFn, FusedSwiGluFn,
     apply_custom,
 };
 pub use error::{AutogradError, Result};
+pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
 pub use norm_seq::{
     MoeOutput, batch_norm, dora_linear, fake_quantize_ste, group_norm, gru_forward, layer_norm,
     lstm_forward, moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general,

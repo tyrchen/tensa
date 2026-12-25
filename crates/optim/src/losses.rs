@@ -257,7 +257,7 @@ where
 // Exact Log-Space Connectionist Temporal Classification (CTC) Loss + Exact Analytic Backward
 // ================================================================================================
 
-#[inline]
+#[inline(always)]
 fn log_add_exp(a: f64, b: f64) -> f64 {
     if a == f64::NEG_INFINITY {
         return b;
@@ -265,8 +265,8 @@ fn log_add_exp(a: f64, b: f64) -> f64 {
     if b == f64::NEG_INFINITY {
         return a;
     }
-    let m = a.max(b);
-    m + ((a - m).exp() + (b - m).exp()).ln()
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    hi + (lo - hi).exp().ln_1p()
 }
 
 /// Exact log-space Connectionist Temporal Classification (`CTC`) loss for Audio/ASR training
@@ -298,85 +298,102 @@ pub fn ctc_loss<B: PrimBackend>(
     let mut grad_logits = vec![0.0_f32; batch * t_len * vocab];
     let inv_b = 1.0 / (batch.max(1) as f64);
 
-    let total_loss: f64 = grad_logits
-        .par_chunks_mut(t_len * vocab)
-        .enumerate()
-        .map(|(b, grad_b)| {
-            let tgt = targets[b];
-            let s_len = 2 * tgt.len() + 1;
-            let mut ext = vec![blank_id; s_len];
-            for (i, &tok) in tgt.iter().enumerate() {
-                ext[2 * i + 1] = tok;
-            }
-            let lp_b = &lp_h[b * t_len * vocab..(b + 1) * t_len * vocab];
-            let lp_at = |t: usize, c: usize| -> f64 { f64::from(lp_b[t * vocab + c]) };
+    let total_loss: f64 = tensa_cpu::par_install(|| {
+        grad_logits
+            .par_chunks_mut(t_len * vocab)
+            .enumerate()
+            .map(|(b, grad_b)| {
+                let tgt = targets[b];
+                let s_len = 2 * tgt.len() + 1;
+                let mut ext = vec![blank_id; s_len];
+                for (i, &tok) in tgt.iter().enumerate() {
+                    ext[2 * i + 1] = tok;
+                }
+                let lp_b = &lp_h[b * t_len * vocab..(b + 1) * t_len * vocab];
 
-            // Flat contiguous DP arrays: alpha[t * s_len + s], beta[t * s_len + s]
-            let mut alpha = vec![f64::NEG_INFINITY; t_len * s_len];
-            alpha[0] = lp_at(0, ext[0]);
-            if s_len > 1 {
-                alpha[1] = lp_at(0, ext[1]);
-            }
-            for t in 1..t_len {
-                let prev = (t - 1) * s_len;
-                let cur = t * s_len;
-                for s in 0..s_len {
-                    let mut acc = alpha[prev + s];
-                    if s >= 1 {
-                        acc = log_add_exp(acc, alpha[prev + s - 1]);
-                    }
-                    if s >= 2 && ext[s] != blank_id && ext[s] != ext[s - 2] {
-                        acc = log_add_exp(acc, alpha[prev + s - 2]);
-                    }
-                    alpha[cur + s] = acc + lp_at(t, ext[s]);
+                // Flat contiguous DP arrays: alpha[t * s_len + s], beta[t * s_len + s]
+                let mut alpha = vec![f64::NEG_INFINITY; t_len * s_len];
+                alpha[0] = f64::from(lp_b[ext[0]]);
+                if s_len > 1 {
+                    alpha[1] = f64::from(lp_b[ext[1]]);
                 }
-            }
-            let last_row = (t_len - 1) * s_len;
-            let log_z = if s_len > 1 {
-                log_add_exp(alpha[last_row + s_len - 1], alpha[last_row + s_len - 2])
-            } else {
-                alpha[last_row]
-            };
+                for t in 1..t_len {
+                    let prev = (t - 1) * s_len;
+                    let cur = t * s_len;
+                    let lp_t = &lp_b[t * vocab..(t + 1) * vocab];
+                    let s_max = (2 * t + 1).min(s_len - 1);
+                    let rem_steps = 2 * (t_len - 1 - t) + 1;
+                    let s_min = (s_len - 1).saturating_sub(rem_steps);
+                    for s in s_min..=s_max {
+                        let mut acc = alpha[prev + s];
+                        if s >= 1 {
+                            acc = log_add_exp(acc, alpha[prev + s - 1]);
+                        }
+                        if s >= 2 && ext[s] != blank_id && ext[s] != ext[s - 2] {
+                            acc = log_add_exp(acc, alpha[prev + s - 2]);
+                        }
+                        alpha[cur + s] = acc + f64::from(lp_t[ext[s]]);
+                    }
+                }
+                let last_row = (t_len - 1) * s_len;
+                let log_z = if s_len > 1 {
+                    log_add_exp(alpha[last_row + s_len - 1], alpha[last_row + s_len - 2])
+                } else {
+                    alpha[last_row]
+                };
 
-            let mut beta = vec![f64::NEG_INFINITY; t_len * s_len];
-            beta[last_row + s_len - 1] = 0.0;
-            if s_len > 1 {
-                beta[last_row + s_len - 2] = 0.0;
-            }
-            for t in (0..t_len - 1).rev() {
-                let next = (t + 1) * s_len;
-                let cur = t * s_len;
-                for s in 0..s_len {
-                    let mut acc = beta[next + s] + lp_at(t + 1, ext[s]);
-                    if s + 1 < s_len {
-                        acc = log_add_exp(acc, beta[next + s + 1] + lp_at(t + 1, ext[s + 1]));
-                    }
-                    if s + 2 < s_len && ext[s] != blank_id && ext[s] != ext[s + 2] {
-                        acc = log_add_exp(acc, beta[next + s + 2] + lp_at(t + 1, ext[s + 2]));
-                    }
-                    beta[cur + s] = acc;
+                let mut beta = vec![f64::NEG_INFINITY; t_len * s_len];
+                beta[last_row + s_len - 1] = 0.0;
+                if s_len > 1 {
+                    beta[last_row + s_len - 2] = 0.0;
                 }
-            }
+                for t in (0..t_len - 1).rev() {
+                    let next = (t + 1) * s_len;
+                    let cur = t * s_len;
+                    let lp_next = &lp_b[(t + 1) * vocab..(t + 2) * vocab];
+                    let s_max = (2 * t + 1).min(s_len - 1);
+                    let rem_steps = 2 * (t_len - 1 - t) + 1;
+                    let s_min = (s_len - 1).saturating_sub(rem_steps);
+                    for s in s_min..=s_max {
+                        let mut acc = beta[next + s] + f64::from(lp_next[ext[s]]);
+                        if s + 1 < s_len {
+                            acc = log_add_exp(
+                                acc,
+                                beta[next + s + 1] + f64::from(lp_next[ext[s + 1]]),
+                            );
+                        }
+                        if s + 2 < s_len && ext[s] != blank_id && ext[s] != ext[s + 2] {
+                            acc = log_add_exp(
+                                acc,
+                                beta[next + s + 2] + f64::from(lp_next[ext[s + 2]]),
+                            );
+                        }
+                        beta[cur + s] = acc;
+                    }
+                }
 
-            let mut log_post = vec![f64::NEG_INFINITY; vocab];
-            for t in 0..t_len {
-                log_post.fill(f64::NEG_INFINITY);
-                let row = t * s_len;
-                for s in 0..s_len {
-                    let c = ext[s];
-                    let log_ab = alpha[row + s] + beta[row + s] - log_z;
-                    log_post[c] = log_add_exp(log_post[c], log_ab);
+                let inv_b_f32 = inv_b as f32;
+                for t in 0..t_len {
+                    let lp_t = &lp_b[t * vocab..(t + 1) * vocab];
+                    let out_t = &mut grad_b[t * vocab..(t + 1) * vocab];
+                    for (o, &lp_v) in out_t.iter_mut().zip(lp_t) {
+                        *o = lp_v.exp() * inv_b_f32;
+                    }
+                    let row = t * s_len;
+                    let s_max = (2 * t + 1).min(s_len - 1);
+                    let rem_steps = 2 * (t_len - 1 - t) + 1;
+                    let s_min = (s_len - 1).saturating_sub(rem_steps);
+                    for s in s_min..=s_max {
+                        let log_ab = alpha[row + s] + beta[row + s] - log_z;
+                        if log_ab > -80.0 {
+                            out_t[ext[s]] -= (log_ab.exp() * inv_b) as f32;
+                        }
+                    }
                 }
-                let out_t = &mut grad_b[t * vocab..(t + 1) * vocab];
-                for c in 0..vocab {
-                    let p = lp_at(t, c).exp();
-                    let post = log_post[c].exp();
-                    out_t[c] = ((p - post) * inv_b) as f32;
-                }
-            }
-            -log_z * inv_b
-        })
-        .sum();
+                -log_z * inv_b
+            })
+            .sum()
+    });
 
     let loss_t = Tensor::from_slice_f32(logits.device(), &[total_loss as f32], [])?;
     let g_tensor = Tensor::from_slice_f32(logits.device(), &grad_logits, [batch, t_len, vocab])?;

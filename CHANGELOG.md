@@ -2,6 +2,31 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.9.1] - 2026-12-25
+
+First-principles single-device training performance release across Apple Silicon Metal 4 NAX and Multi-Core CPU (Phases 1–7), achieving a **9/9 Metal GPU sweep** and **8/8 CPU win/parity** against PyTorch 2.16.0 in identical FP32 workloads, alongside **43%–57% lower peak memory** and automated `crates.io` publication for all 17 `tensa` platform crates.
+
+### Performance (Apple M5 Pro FP32 vs PyTorch 2.16.0)
+- **Apple Metal 4 NAX — 9/9 Full Sweep (3.9×–10.6× over v0.9.0, 1.06×–18.0× over PyTorch 2.16.0 MPS)**:
+  - Hardware cooperative Metal 4 NAX GEMMs (`32×32`, `64×64`, `64×128` tiles) with 2D L2 cache tile swizzling (`GROUP_M = 8`), 2× K-loop unroll, zero-predication interior loops, hardware `cT.load(tC)` / `cT.store(tC)` in-place `beta = 1.0` accumulation, and register-fused `Bias` & `Bias + GeLU` epilogues (**7.10 TFLOP/s** on `2048³`, **4.98 TFLOP/s** on `1024³`).
+  - Long-context Metal 4 NAX hardware-cooperative BSHD FlashAttention-2 (`D = 32, 64, 128`, compile-time `D_CHUNKS` register sizing, saved `lse` eliminating Pass-1 backward recomputation, causal tile skipping, atomic-free `dK`/`dV`): **1.62×–1.69× faster** than strided BMM at `S = 512–1024` with `O(S)` VRAM, with empirically calibrated `S > 256` L2-crossover routing.
+  - RAW/WAW/WAR storage-identity dependency-tracked concurrent Metal 4 batches, zero-barrier single-simdgroup register-cached RMSNorm / LayerNorm / CausalSoftmax / SoftmaxBwd, 2D coalesced column reductions, `float4` vectorized SwiGLU / AdaLN-Zero / Unary / Binary, and single-pass fused AdamW.
+  - Highlights: Cold start **32.2 ms** (**18.0×**), 8-Op JIT **0.112 ms / 112.2 GB/s** (**3.27×**), 2nd-Order PINN **0.492 ms** (**2.14×**), Audio CTC **1.154 ms** (**1.88×**), 2D DiT 4L **3.104 ms** (**1.72×**, **10.6× vs v0.9.0**), Transformer S=128 **3.693 ms** (**1.33×**), Transformer S=256 D=512 **17.156 ms** (**1.21×**).
+- **Multi-Core CPU — 8/8 Full Win/Parity (2.8×–7.1× over v0.9.0, 0.95×–1.84× vs PyTorch 2.16.0 CPU)**:
+  - Dedicated P-core affinity Rayon threadpool (`hw.perflevel0.physicalcpu = 6` on M5 Pro, overridable via `TENSA_CPU_THREADS`), eliminating 12 E-core straggler stalls.
+  - Stack-inline zero-heap-allocation `CpuCommandBatch` (128B inline params) and L1-tiled 4-row SIMD register-reused CPU BSHD FlashAttention-2 (`sdpa_bshd_{fwd,bwd}_f32`).
+  - L1-hot fused `cpu_bmm_nt_bias_gelu_f32` and P-core single-`exp` (`ln_1p`) triangular-pruned `ctc_loss`.
+  - Highlights: 2D DiT 4L **16.91 ms** (**1.06× faster than PyTorch CPU**, **7.12× vs v0.9.0**), Transformer S=128 **18.08 ms** (**1.14× faster**, **5.39× vs v0.9.0**), Audio CTC **5.05 ms** (**0.95× parity**, **5.17× vs v0.9.0**), PINN **0.136 ms** (**1.84×**), 8-Op JIT **0.434 ms** (**1.67×**).
+- **Fused Transformer/DiT Block Super-Ops & Memory Efficiency**:
+  - Zero-API-break `mha_qkv_sdpa`, `swiglu_mlp`, and `gelu_mlp_bias` autograd super-ops with in-place `beta = 1.0` backward `dX` accumulation (`Tensor::matmul_add_inplace`), eliminating 6–7 `GradNode`s and intermediate `dX` buffers/Add kernels per block.
+  - Peak live memory cut to **648.1 MiB Metal (-43%, 93.6% reuse)** and **386.2 MiB CPU (-57%, 95.2% reuse)** with verified zero-leak lifecycle closure (`make check-lifecycle`).
+
+### Added & Fixed
+- **Automated `crates.io` Publishing & Release Governance**:
+  - Added `publish-crates` job to `.github/workflows/release.yml` to publish all 17 public `tensa-*` / `tensa` platform crates in topological dependency order alongside multi-platform GitHub Releases on `v*` tags.
+  - Aligned `tensa-ops` to `version.workspace = true` and codified PR CI / lifecycle closure / release checklist discipline in `AGENTS.md`.
+  - Fixed Linux `--features cuda` compilation in `tensa-server` (`CudaContext::with_ordinal(0)`) and Linux Clippy `vec_init_then_push` in `tensa_vs_pytorch_bench`.
+
 ## [0.9.0] - 2026-12-25
 
 Major release evolving `tensa` into a **Pure-Rust Single-GPU & CPU Full-Spectrum Training Platform** matching single-device PyTorch training capabilities with zero Python/PyTorch runtime dependencies across CPU, Apple Metal 2/3/4, and NVIDIA CUDA.

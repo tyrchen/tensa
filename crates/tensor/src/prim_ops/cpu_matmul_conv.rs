@@ -6,7 +6,10 @@ use rayon::prelude::*;
 use tensa_core::PodElement;
 use tensa_cpu::{CpuDispatchArgs, CpuLibraryBuilder, par_install, sgemm_f32, sgemm_strided_f32};
 
-use super::params::{BmmParams, Im2Col2dParams, StridedBmmParams};
+use super::{
+    cpu_kernels::fast_tanh_f32,
+    params::{BmmParams, Im2Col2dParams, StridedBmmParams},
+};
 
 const CPU_PAR_THRESHOLD: usize = 32_768;
 
@@ -83,6 +86,37 @@ fn cpu_bmm_nt_bias_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
                         *o += bv;
                     }
                 });
+        });
+    }
+    Ok(())
+}
+
+fn cpu_bmm_nt_bias_gelu_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: BmmParams = args.bytes_as(5)?;
+    let (m, n, k) = (p.m as usize, p.n as usize, p.k as usize);
+    let a = args.buffer_slice::<f32>(0, m * k)?;
+    let b = args.buffer_slice::<f32>(1, n * k)?;
+    let bias = args.buffer_slice::<f32>(2, n)?;
+    let pre = args.buffer_mut_slice::<f32>(3, m * n)?;
+    let act = args.buffer_mut_slice::<f32>(4, m * n)?;
+    sgemm_f32(false, true, m, n, k, p.alpha, a, b, 0.0, pre);
+    let run_row = |(pre_row, act_row): (&mut [f32], &mut [f32])| {
+        const C: f32 = 0.797_884_6;
+        for ((pv, av), &bv) in pre_row.iter_mut().zip(act_row.iter_mut()).zip(bias) {
+            let v = *pv + bv;
+            *pv = v;
+            let inner = (C * 0.044_715_f32.mul_add(v * v * v, v)).clamp(-15.0, 15.0);
+            *av = 0.5 * v * (1.0 + fast_tanh_f32(inner));
+        }
+    };
+    if m * n < 65_536 {
+        pre.chunks_mut(n).zip(act.chunks_mut(n)).for_each(run_row);
+    } else {
+        par_install(|| {
+            pre.par_chunks_mut(n)
+                .with_min_len((16_384 / n.max(1)).max(8))
+                .zip(act.par_chunks_mut(n))
+                .for_each(run_row);
         });
     }
     Ok(())
@@ -329,6 +363,7 @@ fn cpu_col2im_2d_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
 pub(super) fn register_cpu_matmul_conv_kernels(b: &mut CpuLibraryBuilder) {
     b.register("prim_bmm_f32", cpu_bmm_f32)
         .register("prim_bmm_nt_bias_f32", cpu_bmm_nt_bias_f32)
+        .register("prim_bmm_nt_bias_gelu_f32", cpu_bmm_nt_bias_gelu_f32)
         .register("prim_bmm_strided_f32", cpu_bmm_strided_f32)
         .register("prim_im2col_2d_f32", cpu_im2col_2d_f32)
         .register("prim_col2im_2d_f32", cpu_col2im_2d_f32);

@@ -237,8 +237,7 @@ pub fn run_nsf_voc_training<B: Backend>(
             for step in 0..tot_s1 {
                 let prob_st = if step >= s1_mix { 1.0 } else { 0.45 };
                 let (wavs, f0s) = sample_voc_v2_batch(&mut rng, tr_sy, tr_st, prob_st, bs, seg_f);
-                let har =
-                    compute_har_spec_host(&f0s, bs, seg_f, &merge_w, merge_b, true, &mut rng);
+                let har = compute_har_spec_host(&f0s, bs, seg_f, &merge_w, merge_b, true, &mut rng);
                 if tx.send((wavs, har)).is_err() {
                     break;
                 }
@@ -375,7 +374,8 @@ pub fn run_nsf_voc_training<B: Backend>(
                 let l_d = dws_r.read_loss_d()?;
                 let tag = if in_ft { "S1-studio" } else { "S1-mix" };
                 on_log(&format!(
-                    "[{tag}] {step}/{tot_s1} [{dt:.3}s/it] mel={l_mel:.3} spec={l_spec:.3} adv={l_adv:.2} fm={l_fm:.2} D={l_d:.2}"
+                    "[{tag}] {step}/{tot_s1} [{dt:.3}s/it] mel={l_mel:.3} spec={l_spec:.3} \
+                     adv={l_adv:.2} fm={l_fm:.2} D={l_d:.2}"
                 ));
             }
             if is_eval {
@@ -396,7 +396,8 @@ pub fn run_nsf_voc_training<B: Backend>(
                 let ck_p = cfg.out_dir.join(format!("tierc_v2_voc_{tag}.safetensors"));
                 save_params_safetensors(&ck_p, &voc.all_checkpoint_params())?;
                 on_log(&format!(
-                    "  [GATE-1 ORACLE {tag}] mel_L1={l1:.4} df_sharp={df_rec:.3} (GT={df_gt:.3}) -> {} (ckpt saved)",
+                    "  [GATE-1 ORACLE {tag}] mel_L1={l1:.4} df_sharp={df_rec:.3} (GT={df_gt:.3}) \
+                     -> {} (ckpt saved)",
                     wav_p.display()
                 ));
             }
@@ -468,7 +469,9 @@ pub fn run_acoustic_cfm_training<B: Backend>(
     let mut synth = load_tcdat(&cfg.synth_data)?;
     let mut studio = load_tcdat(&cfg.studio_data)?;
     if synth.is_empty() || studio.is_empty() || synth[0].f0.is_empty() || studio[0].f0.is_empty() {
-        return Err(AudioTrainError::InvalidArg("expected non-empty TCDAT002 datasets with F0".into()));
+        return Err(AudioTrainError::InvalidArg(
+            "expected non-empty TCDAT002 datasets with F0".into(),
+        ));
     }
     let mut rng_s = StdRng::seed_from_u64(1);
     synth.shuffle(&mut rng_s);
@@ -611,7 +614,18 @@ pub fn run_acoustic_cfm_training<B: Backend>(
             drop_cond,
         )?;
         let mut ap = ac.params_mut();
-        let _ = opt.step(dev, train, &mut ap, (step + 1) as u64, lr, 0.9, 0.98, 1e-8, 1e-2, 3.0)?;
+        let _ = opt.step(
+            dev,
+            train,
+            &mut ap,
+            (step + 1) as u64,
+            lr,
+            0.9,
+            0.98,
+            1e-8,
+            1e-2,
+            3.0,
+        )?;
 
         let is_log = step % cfg.log_every == 0 || step + 1 == cfg.s2_steps;
         let is_eval = ((step + 1) % cfg.eval_every == 0) || step + 1 == cfg.s2_steps;
@@ -649,7 +663,11 @@ pub fn run_acoustic_cfm_training<B: Backend>(
                     f0_cnt += 1;
                 }
             }
-            let f0_mae = if f0_cnt > 0 { f0_err / f0_cnt as f64 } else { 0.0 };
+            let f0_mae = if f0_cnt > 0 {
+                f0_err / f0_cnt as f64
+            } else {
+                0.0
+            };
             let ck_p = cfg.out_dir.join(format!("tierc_v2_ac_{tag}.safetensors"));
             save_params_safetensors(&ck_p, &ac.params())?;
             if let Some(ref voc) = voc_opt {
@@ -657,12 +675,14 @@ pub fn run_acoustic_cfm_training<B: Backend>(
                 let wav_p = cfg.out_dir.join(format!("val_e2e_v2_{tag}.wav"));
                 write_wav_24k(&wav_p, &wav_e2e)?;
                 on_log(&format!(
-                    "  [GATE-2 AC+E2E {tag}] CFM_L1={l1_cfm:.3} df_sharp={df_cfm:.3} (GT={df_gt:.3}) F0_MAE={f0_mae:.1}Hz -> {}",
+                    "  [GATE-2 AC+E2E {tag}] CFM_L1={l1_cfm:.3} df_sharp={df_cfm:.3} \
+                     (GT={df_gt:.3}) F0_MAE={f0_mae:.1}Hz -> {}",
                     wav_p.display()
                 ));
             } else {
                 on_log(&format!(
-                    "  [GATE-2 AC {tag}] CFM_L1={l1_cfm:.3} df_sharp={df_cfm:.3} (GT={df_gt:.3}) F0_MAE={f0_mae:.1}Hz (ckpt saved)"
+                    "  [GATE-2 AC {tag}] CFM_L1={l1_cfm:.3} df_sharp={df_cfm:.3} (GT={df_gt:.3}) \
+                     F0_MAE={f0_mae:.1}Hz (ckpt saved)"
                 ));
             }
         }
@@ -670,8 +690,9 @@ pub fn run_acoustic_cfm_training<B: Backend>(
     Ok(())
 }
 
-/// Runs Stage 2 `AcousticCfm` training on precomputed `TCMEL256` (100-bin `charactr/vocos-mel-24khz`
-/// Mels at `hop=256`) with zero-mean unit-variance Mel normalization and Gate-2 sharpness telemetry.
+/// Runs Stage 2 `AcousticCfm` training on precomputed `TCMEL256` (100-bin
+/// `charactr/vocos-mel-24khz` Mels at `hop=256`) with zero-mean unit-variance Mel normalization and
+/// Gate-2 sharpness telemetry.
 ///
 /// # Errors
 /// Propagates dataset, GPU, or I/O errors.
@@ -706,10 +727,14 @@ pub fn run_acoustic_cfm_mel256_training<B: Backend>(
     let val_studio = studio_ds.items[..n_vs].to_vec();
     let mut tr_studio = studio_ds.items[n_vs..].to_vec();
     let mut tr_synth = synth_ds.items[n_vy..].to_vec();
-    // Sort training pools by frame length for unbiased quantile-bucketed batching (2-3x less padding!)
+    // Sort training pools by frame length for unbiased quantile-bucketed batching (2-3x less
+    // padding!)
     tr_studio.sort_by_key(|ex| ex.f0.len());
     tr_synth.sort_by_key(|ex| ex.f0.len());
-    let n_buckets: usize = 6.min(tr_studio.len().max(1)).min(tr_synth.len().max(1)).max(1);
+    let n_buckets: usize = 6
+        .min(tr_studio.len().max(1))
+        .min(tr_synth.len().max(1))
+        .max(1);
 
     let prep_f0 = |pool: &[Mel256Example]| -> Vec<(Vec<f32>, Vec<f32>)> {
         pool.iter().map(|ex| interpolate_f0_host(&ex.f0)).collect()
@@ -728,7 +753,8 @@ pub fn run_acoustic_cfm_mel256_training<B: Backend>(
         on_log(&format!("Resumed AcousticCfm-{n_mel} from {}", p.display()));
     }
     on_log(&format!(
-        "Tier-C v3 AcousticCfm-{n_mel} (Vocos-24kHz hop=256): params={:.2}M  tr_synth={} tr_studio={} steps={}  mel_norm=({mel_mean:.3}, {mel_std:.3})",
+        "Tier-C v3 AcousticCfm-{n_mel} (Vocos-24kHz hop=256): params={:.2}M  tr_synth={} \
+         tr_studio={} steps={}  mel_norm=({mel_mean:.3}, {mel_std:.3})",
         ac.num_params() as f64 / 1e6,
         tr_synth.len(),
         tr_studio.len(),
@@ -761,9 +787,13 @@ pub fn run_acoustic_cfm_mel256_training<B: Backend>(
         let mut picks: Vec<(&Mel256Example, &F0Pair)> = Vec::with_capacity(bs);
         let bkt = rng.random_range(0..n_buckets);
         let st_lo = bkt * tr_studio.len() / n_buckets;
-        let st_hi = ((bkt + 1) * tr_studio.len() / n_buckets).max(st_lo + 1).min(tr_studio.len());
+        let st_hi = ((bkt + 1) * tr_studio.len() / n_buckets)
+            .max(st_lo + 1)
+            .min(tr_studio.len());
         let sy_lo = bkt * tr_synth.len() / n_buckets;
-        let sy_hi = ((bkt + 1) * tr_synth.len() / n_buckets).max(sy_lo + 1).min(tr_synth.len());
+        let sy_hi = ((bkt + 1) * tr_synth.len() / n_buckets)
+            .max(sy_lo + 1)
+            .min(tr_synth.len());
         for _ in 0..bs {
             if rng.random_bool(0.45) {
                 let i = rng.random_range(st_lo..st_hi);
@@ -828,18 +858,45 @@ pub fn run_acoustic_cfm_mel256_training<B: Backend>(
         let drop_cond = rng.random_bool(0.15);
 
         let losses = ac.train_step(
-            dev, audio, &ids, &dur, &dom, &mel_gt, &log_f0_gt, &vuv_gt, &pmask, &fmask, &tail_m,
-            bs, p_max, &t_cfm, &eps, use_pred_f0, drop_cond,
+            dev,
+            audio,
+            &ids,
+            &dur,
+            &dom,
+            &mel_gt,
+            &log_f0_gt,
+            &vuv_gt,
+            &pmask,
+            &fmask,
+            &tail_m,
+            bs,
+            p_max,
+            &t_cfm,
+            &eps,
+            use_pred_f0,
+            drop_cond,
         )?;
         let mut ap = ac.params_mut();
-        let _ = opt.step(dev, train, &mut ap, (step + 1) as u64, lr, 0.9, 0.98, 1e-8, 1e-2, 3.0)?;
+        let _ = opt.step(
+            dev,
+            train,
+            &mut ap,
+            (step + 1) as u64,
+            lr,
+            0.9,
+            0.98,
+            1e-8,
+            1e-2,
+            3.0,
+        )?;
 
         let is_log = step % cfg.log_every == 0 || step + 1 == cfg.s2_steps;
         let is_eval = ((step + 1) % cfg.eval_every == 0) || step + 1 == cfg.s2_steps;
         if is_log {
             let dt = t0.elapsed().as_secs_f64() / (step + 1) as f64;
             on_log(&format!(
-                "[S2-cfm100] {step}/{} [{dt:.3}s/it] mu={:.3} cfm={:.3} f0={:.3} vuv={:.3} dur={:.3}",
+                "[S2-cfm100] {step}/{} [{dt:.3}s/it] mu={:.3} cfm={:.3} f0={:.3} vuv={:.3} \
+                 dur={:.3}",
                 cfg.s2_steps, losses.mu, losses.cfm, losses.f0, losses.vuv, losses.dur
             ));
         }
@@ -854,7 +911,10 @@ pub fn run_acoustic_cfm_mel256_training<B: Backend>(
             let mel_u_gt: Vec<f32> = u.mel_q.iter().map(|&q| f32::from(q) * 1e-3).collect();
             let (mel_cfm_norm, f0_pred, _) =
                 ac.infer_single(dev, audio, &u.ids, 1, Some(&u.dur), 8, 0.5, 0.7, 1.25, 7)?;
-            let mel_cfm: Vec<f32> = mel_cfm_norm.iter().map(|&v| v * mel_std + mel_mean).collect();
+            let mel_cfm: Vec<f32> = mel_cfm_norm
+                .iter()
+                .map(|&v| v * mel_std + mel_mean)
+                .collect();
             let l1_cfm = mel_cfm
                 .iter()
                 .zip(mel_u_gt.iter())
@@ -870,10 +930,17 @@ pub fn run_acoustic_cfm_mel256_training<B: Backend>(
                     f0_cnt += 1;
                 }
             }
-            let f0_mae = if f0_cnt > 0 { f0_err / f0_cnt as f64 } else { 0.0 };
-            let ck_p = cfg.out_dir.join(format!("tierc_v3_ac100_{tag}.safetensors"));
+            let f0_mae = if f0_cnt > 0 {
+                f0_err / f0_cnt as f64
+            } else {
+                0.0
+            };
+            let ck_p = cfg
+                .out_dir
+                .join(format!("tierc_v3_ac100_{tag}.safetensors"));
             save_params_safetensors(&ck_p, &ac.params())?;
-            // Save denormalized val Mel [T, 100] f32 for immediate Vocos-24kHz decode & spectral gate
+            // Save denormalized val Mel [T, 100] f32 for immediate Vocos-24kHz decode & spectral
+            // gate
             let mel_bin_p = cfg.out_dir.join(format!("val_mel100_{tag}.f32"));
             let mut raw = Vec::with_capacity(mel_cfm.len() * 4);
             for &v in &mel_cfm {
@@ -881,7 +948,8 @@ pub fn run_acoustic_cfm_mel256_training<B: Backend>(
             }
             std::fs::write(&mel_bin_p, raw)?;
             on_log(&format!(
-                "  [GATE-2 CFM100 {tag}] mel_L1={l1_cfm:.3} df_sharp={df_cfm:.3} (GT={df_gt:.3}) F0_MAE={f0_mae:.1}Hz -> {}",
+                "  [GATE-2 CFM100 {tag}] mel_L1={l1_cfm:.3} df_sharp={df_cfm:.3} (GT={df_gt:.3}) \
+                 F0_MAE={f0_mae:.1}Hz -> {}",
                 ck_p.display()
             ));
         }
@@ -927,7 +995,8 @@ pub fn run_acoustic_cfm_training_default(
     run_acoustic_cfm_training(dev.as_ref(), &audio, &train, cfg, on_log)
 }
 
-/// Synthesizes a 24 kHz WAV using trained Tier-C v2 (`AcousticCfm` + `NsfIstftNetMini`) checkpoints.
+/// Synthesizes a 24 kHz WAV using trained Tier-C v2 (`AcousticCfm` + `NsfIstftNetMini`)
+/// checkpoints.
 ///
 /// # Errors
 /// Propagates checkpoint loading, GPU, or WAV I/O errors.
@@ -959,7 +1028,18 @@ pub fn synthesize_v2_wav_default(
     voc.load_safetensors(&voc_st, "")?;
 
     let t0 = Instant::now();
-    let (mel_cfm, f0_hz, _) = ac.infer_single(dev.as_ref(), &audio, ids, domain, None, 8, 0.5, 0.7, 1.25, 7)?;
+    let (mel_cfm, f0_hz, _) = ac.infer_single(
+        dev.as_ref(),
+        &audio,
+        ids,
+        domain,
+        None,
+        8,
+        0.5,
+        0.7,
+        1.25,
+        7,
+    )?;
     let wav = voc.infer_single(dev.as_ref(), &audio, &mel_cfm, &f0_hz)?;
     let dt = t0.elapsed().as_secs_f64();
     write_wav_24k(out_wav, &wav)?;

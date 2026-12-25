@@ -1086,8 +1086,13 @@ fn test_v2_conv_transpose_snake_ada_lsgan_gradcheck() {
         let mut xm = x.clone();
         xp[i] += eps;
         xm[i] -= eps;
-        let fd = ((snake_loss(&xp, &log_a) - snake_loss(&xm, &log_a)) / f64::from(2.0 * eps)) as f32;
-        assert!((dx_gpu[i] - fd).abs() < 2e-3, "Snake dx[{i}]: gpu={} fd={fd}", dx_gpu[i]);
+        let fd =
+            ((snake_loss(&xp, &log_a) - snake_loss(&xm, &log_a)) / f64::from(2.0 * eps)) as f32;
+        assert!(
+            (dx_gpu[i] - fd).abs() < 2e-3,
+            "Snake dx[{i}]: gpu={} fd={fd}",
+            dx_gpu[i]
+        );
     }
     for c in 0..cols {
         let mut ap = log_a.clone();
@@ -1095,7 +1100,11 @@ fn test_v2_conv_transpose_snake_ada_lsgan_gradcheck() {
         ap[c] += eps;
         am[c] -= eps;
         let fd = ((snake_loss(&x, &ap) - snake_loss(&x, &am)) / f64::from(2.0 * eps)) as f32;
-        assert!((da_gpu[c] - fd).abs() < 3e-3, "Snake da[{c}]: gpu={} fd={fd}", da_gpu[c]);
+        assert!(
+            (da_gpu[c] - fd).abs() < 3e-3,
+            "Snake da[{c}]: gpu={} fd={fd}",
+            da_gpu[c]
+        );
     }
 
     // 3. AdaLN mod + gate_res + pad_last_frame + LSGAN + BCE
@@ -1187,7 +1196,10 @@ fn test_v2_conv_transpose_snake_ada_lsgan_gradcheck() {
     let pad_dx: Vec<f32> = bdin.to_vec().unwrap();
     assert!((dot(&pad_y, &dp) - dot(&h, &pad_dx)).abs() < 1e-5);
 
-    println!("PASS Tier-C v2 primitives: STFT(32,5) + ConvTranspose1d(5/4/3) + Snake1d + AdaLN + PadLastFrame + LSGAN + BCE");
+    println!(
+        "PASS Tier-C v2 primitives: STFT(32,5) + ConvTranspose1d(5/4/3) + Snake1d + AdaLN + \
+         PadLastFrame + LSGAN + BCE"
+    );
 }
 
 #[test]
@@ -1210,8 +1222,36 @@ fn test_adain1d_gradcheck() {
 
     for add_one in [true, false] {
         let mut enc = dev.begin_batch().unwrap();
-        ops.adain1d_fwd(&mut enc, bx.view(), bgb.view(), by.view(), bmean.view(), brstd.view(), b, t, c, add_one, eps).unwrap();
-        ops.adain1d_bwd(&mut enc, bx.view(), bgb.view(), bmean.view(), brstd.view(), bdy.view(), bdx.view(), bdgb.view(), b, t, c, add_one, eps).unwrap();
+        ops.adain1d_fwd(
+            &mut enc,
+            bx.view(),
+            bgb.view(),
+            by.view(),
+            bmean.view(),
+            brstd.view(),
+            b,
+            t,
+            c,
+            add_one,
+            eps,
+        )
+        .unwrap();
+        ops.adain1d_bwd(
+            &mut enc,
+            bx.view(),
+            bgb.view(),
+            bmean.view(),
+            brstd.view(),
+            bdy.view(),
+            bdx.view(),
+            bdgb.view(),
+            b,
+            t,
+            c,
+            add_one,
+            eps,
+        )
+        .unwrap();
         enc.commit_and_wait().unwrap();
 
         let dx_gpu: Vec<f32> = bdx.to_vec().unwrap();
@@ -1222,10 +1262,15 @@ fn test_adain1d_gradcheck() {
             for bi in 0..b {
                 for ci in 0..c {
                     let mut mu = 0.0f64;
-                    for ti in 0..t { mu += xv[(bi * t + ti) * c + ci] as f64; }
+                    for ti in 0..t {
+                        mu += xv[(bi * t + ti) * c + ci] as f64;
+                    }
                     mu /= t as f64;
                     let mut var = 0.0f64;
-                    for ti in 0..t { let d = xv[(bi * t + ti) * c + ci] as f64 - mu; var += d * d; }
+                    for ti in 0..t {
+                        let d = xv[(bi * t + ti) * c + ci] as f64 - mu;
+                        var += d * d;
+                    }
                     var /= t as f64;
                     let rstd = (var + eps as f64).sqrt().recip();
                     let sc = (if add_one { 1.0 } else { 0.0 }) + gbv[bi * 2 * c + ci] as f64;
@@ -1242,16 +1287,28 @@ fn test_adain1d_gradcheck() {
 
         let h = 1e-3f32;
         for i in (0..x.len()).step_by(7) {
-            let mut xp = x.clone(); xp[i] += h;
-            let mut xm = x.clone(); xm[i] -= h;
+            let mut xp = x.clone();
+            xp[i] += h;
+            let mut xm = x.clone();
+            xm[i] -= h;
             let num = ((eval_loss(&xp, &gb) - eval_loss(&xm, &gb)) / (2.0 * h as f64)) as f32;
-            assert!((dx_gpu[i] - num).abs() < 2e-3, "adain1d dx[{i}] add_one={add_one}: gpu={} num={num}", dx_gpu[i]);
+            assert!(
+                (dx_gpu[i] - num).abs() < 2e-3,
+                "adain1d dx[{i}] add_one={add_one}: gpu={} num={num}",
+                dx_gpu[i]
+            );
         }
         for i in 0..gb.len() {
-            let mut gp = gb.clone(); gp[i] += h;
-            let mut gm = gb.clone(); gm[i] -= h;
+            let mut gp = gb.clone();
+            gp[i] += h;
+            let mut gm = gb.clone();
+            gm[i] -= h;
             let num = ((eval_loss(&x, &gp) - eval_loss(&x, &gm)) / (2.0 * h as f64)) as f32;
-            assert!((dgb_gpu[i] - num).abs() < 2e-3, "adain1d dgb[{i}] add_one={add_one}: gpu={} num={num}", dgb_gpu[i]);
+            assert!(
+                (dgb_gpu[i] - num).abs() < 2e-3,
+                "adain1d dgb[{i}] add_one={add_one}: gpu={} num={num}",
+                dgb_gpu[i]
+            );
         }
     }
     println!("PASS AdaIN1d / InstanceNorm1d forward + backward gradcheck");

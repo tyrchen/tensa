@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use tensa_autograd::{Conv1dConfig, Variable, stft_diff};
+use tensa_autograd::{Conv1dConfig, Variable, conv1d_gelu_btc, stft_diff};
 use tensa_nn::{Conv1d, ConvTranspose1d, Linear, Module, Parameter, TransformerBlock, join_prefix};
 use tensa_optim::{Optimizer, ctc_loss, gan_hinge_d_loss, gan_hinge_g_loss, l1_loss};
 use tensa_tensor::{Device, PrimBackend, Tensor};
@@ -57,7 +57,13 @@ impl<B: PrimBackend> CtcAsrModel<B> {
     /// # Errors
     /// Propagates execution errors.
     pub fn forward(&self, mel: &Variable<B>) -> Result<Variable<B>> {
-        let h = self.conv_front.forward(mel)?.gelu()?.transpose(1, 2)?;
+        let b_var = self.conv_front.bias.as_ref().map(Parameter::var);
+        let h = conv1d_gelu_btc(
+            mel,
+            &self.conv_front.weight.var(),
+            b_var.as_ref(),
+            self.conv_front.cfg,
+        )?;
         let enc = self.encoder.forward(&h, false)?;
         Ok(self.ctc_head.forward(&enc)?)
     }
