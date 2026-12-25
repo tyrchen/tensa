@@ -12,7 +12,15 @@ readme.workspace = true
 
 [features]
 default = []
-cuda = ["tensa-ops/cuda", "dep:tensa-cuda"]
+cuda = [
+    "tensa-ops/cuda",
+    "tensa-tensor/cuda",
+    "tensa-autograd/cuda",
+    "tensa-graph/cuda",
+    "tensa-nn/cuda",
+    "tensa-optim/cuda",
+    "dep:tensa-cuda",
+]
 
 [dependencies]
 blake3.workspace = true
@@ -26,8 +34,13 @@ regex.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tensa-autograd.workspace = true
 tensa-core.workspace = true
+tensa-graph.workspace = true
+tensa-nn.workspace = true
 tensa-ops.workspace = true
+tensa-optim.workspace = true
+tensa-tensor.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true
 tracing.workspace = true

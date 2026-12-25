@@ -16,6 +16,7 @@
 //! `#![forbid(unsafe_code)]`.
 #![deny(unsafe_code)]
 
+pub mod alignment;
 pub mod checkpoint;
 pub mod config;
 pub mod data;
@@ -29,6 +30,7 @@ pub mod job;
 pub mod lora;
 pub mod merge;
 pub mod model;
+pub mod moe_recipes;
 pub mod plan;
 pub mod recipe_config;
 pub mod recipes;
@@ -39,6 +41,10 @@ pub mod telemetry;
 pub mod template;
 pub mod tok_cache;
 
+pub use alignment::{
+    DistillationConfig, PpoMetrics, RewardModel, bradley_terry_reward_loss, distillation_loss,
+    kto_loss, orpo_loss, ppo_actor_critic_loss, simpo_loss,
+};
 pub use checkpoint::{TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir};
 pub use config::{CausalLmConfig, CausalLmFamily};
 pub use data::{
@@ -74,6 +80,9 @@ pub use lora::{
 };
 pub use merge::{MergeReport, merge_peft_to_safetensors};
 pub use model::{BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight};
+pub use moe_recipes::{
+    DoraLinearLayer, MoeCausalLm, MoeLmConfig, MoeLmForwardOutput, MoeTransformerBlock,
+};
 pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
     estimate_training_plan,
