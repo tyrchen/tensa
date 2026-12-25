@@ -1,0 +1,464 @@
+//! Full parity & conformance test suite for `tensa-tensor` across CPU and Apple Metal
+//! (`clade:DES-497`, M1-PR1).
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use tensa_conformance::{ParityTolerance, assert_parity};
+use tensa_core::DType;
+use tensa_cpu::CpuContext;
+use tensa_tensor::{Device, PrimBackend, Tensor};
+
+fn run_full_suite<B: PrimBackend>(dev: &Device<B>, label: &str) -> Result<()> {
+    // 1. Creation & views
+    let a = Tensor::arange(dev, 0.0, 24.0, 1.0)?.reshape([2, 3, 4])?;
+    let a_t = a.transpose(1, 2)?;
+    assert!(!a_t.is_contiguous());
+    assert_eq!(a_t.dims(), &[2, 4, 3]);
+    let a_tc = a_t.contiguous()?;
+    let a_tc_v = a_tc.to_vec_f32()?;
+    assert_eq!(a_tc_v[0], 0.0);
+    assert_eq!(a_tc_v[1], 4.0);
+    assert_eq!(a_tc_v[2], 8.0);
+    assert_eq!(a_tc_v[3], 1.0);
+
+    let narrowed = a.narrow(2, 1, 2)?.contiguous()?;
+    assert_eq!(narrowed.dims(), &[2, 3, 2]);
+    assert_eq!(narrowed.to_vec_f32()?[..4], [1.0, 2.0, 5.0, 6.0]);
+
+    let ls = Tensor::linspace(dev, -1.0, 1.0, 5)?;
+    assert_parity(
+        &format!("{label}:linspace"),
+        &ls.to_vec_f32()?,
+        &[-1.0, -0.5, 0.0, 0.5, 1.0],
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    // 2. Structural ops: cat, stack, split, chunk, pad, tril, triu
+    let parts = a.split(2, 2)?;
+    assert_eq!(parts.len(), 2);
+    let recat = Tensor::cat(&[&parts[0], &parts[1]], 2)?;
+    assert_parity(
+        &format!("{label}:split_cat"),
+        &recat.to_vec_f32()?,
+        &a.to_vec_f32()?,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let stacked = Tensor::stack(&[&parts[0], &parts[1]], 0)?;
+    assert_eq!(stacked.dims(), &[2, 2, 3, 2]);
+
+    let eye3 = Tensor::eye(dev, 3)?;
+    let padded = eye3.pad(&[(1, 1), (0, 2)], -1.0)?;
+    assert_eq!(padded.dims(), &[5, 5]);
+    assert_eq!(padded.to_vec_f32()?[0], -1.0);
+    assert_eq!(padded.to_vec_f32()?[5], 1.0);
+
+    let ones3 = Tensor::ones(dev, [3, 3], DType::F32)?;
+    let lo = ones3.tril(0)?.to_vec_f32()?;
+    assert_eq!(lo, [1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0]);
+    let hi = ones3.triu(1)?.to_vec_f32()?;
+    assert_eq!(hi, [0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0]);
+
+    // 3. Unary ops vs FP64 reference
+    let xs_pos: Vec<f32> = (1..=16).map(|i| i as f32 * 0.25).collect();
+    let xs_signed: Vec<f32> = (-8..8).map(|i| i as f32 * 0.35).collect();
+    let t_pos = Tensor::from_slice_f32(dev, &xs_pos, [4, 4])?;
+    let t_sgn = Tensor::from_slice_f32(dev, &xs_signed, [4, 4])?;
+
+    let exp_ref: Vec<f32> = xs_signed
+        .iter()
+        .map(|&x| f64::from(x).exp() as f32)
+        .collect();
+    assert_parity(
+        &format!("{label}:exp"),
+        &t_sgn.exp()?.to_vec_f32()?,
+        &exp_ref,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let log_ref: Vec<f32> = xs_pos.iter().map(|&x| f64::from(x).ln() as f32).collect();
+    assert_parity(
+        &format!("{label}:log"),
+        &t_pos.log()?.to_vec_f32()?,
+        &log_ref,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let silu_ref: Vec<f32> = xs_signed
+        .iter()
+        .map(|&x| {
+            let xd = f64::from(x);
+            (xd / (1.0 + (-xd).exp())) as f32
+        })
+        .collect();
+    assert_parity(
+        &format!("{label}:silu"),
+        &t_sgn.silu()?.to_vec_f32()?,
+        &silu_ref,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let gelu_ref: Vec<f32> = xs_signed
+        .iter()
+        .map(|&x| {
+            let xd = f64::from(x);
+            let inner = 0.797_884_560_8_f64 * (xd + 0.044_715 * xd * xd * xd);
+            (0.5 * xd * (1.0 + inner.tanh())) as f32
+        })
+        .collect();
+    assert_parity(
+        &format!("{label}:gelu"),
+        &t_sgn.gelu()?.to_vec_f32()?,
+        &gelu_ref,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let clamp_ref: Vec<f32> = xs_signed.iter().map(|&x| x.clamp(-1.0, 1.0)).collect();
+    assert_parity(
+        &format!("{label}:clamp"),
+        &t_sgn.clamp(-1.0, 1.0)?.to_vec_f32()?,
+        &clamp_ref,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    // 4. 4D broadcasted binary & comparison ops + where_cond / masked_fill
+    let lhs_v: Vec<f32> = (0..24).map(|i| (i as f32) * 0.25 - 2.0).collect();
+    let rhs_v: Vec<f32> = (0..9).map(|i| (i as f32) * 0.5 + 1.0).collect();
+    let lhs = Tensor::from_slice_f32(dev, &lhs_v, [2, 1, 4, 3])?;
+    let rhs = Tensor::from_slice_f32(dev, &rhs_v, [1, 3, 1, 3])?;
+    let sum_t = lhs.add(&rhs)?;
+    assert_eq!(sum_t.dims(), &[2, 3, 4, 3]);
+    let mut sum_ref = Vec::with_capacity(72);
+    for b in 0..2 {
+        for c in 0..3 {
+            for h in 0..4 {
+                for w in 0..3 {
+                    sum_ref.push(lhs_v[(b * 4 + h) * 3 + w] + rhs_v[c * 3 + w]);
+                }
+            }
+        }
+    }
+    assert_parity(
+        &format!("{label}:broadcast_add_4d"),
+        &sum_t.to_vec_f32()?,
+        &sum_ref,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let mask = lhs.gt(&Tensor::zeros(dev, [1], DType::F32)?)?;
+    let mf = lhs.masked_fill(&mask, 99.0)?.to_vec_f32()?;
+    for (&orig, &out) in lhs_v.iter().zip(&mf) {
+        assert_eq!(out, if orig > 0.0 { 99.0 } else { orig });
+    }
+
+    // 5. Indexing: index_select, zero-atomic deterministic index_add (duplicate indices!), gather
+    let tbl = Tensor::arange(dev, 0.0, 12.0, 1.0)?.reshape([4, 3])?;
+    let idx = Tensor::from_slice_i32(dev, &[2, 0, 2], [3])?;
+    let sel = tbl.index_select(0, &idx)?;
+    assert_eq!(
+        sel.to_vec_f32()?,
+        [6.0, 7.0, 8.0, 0.0, 1.0, 2.0, 6.0, 7.0, 8.0]
+    );
+    let zeros_tbl = Tensor::zeros(dev, [4, 3], DType::F32)?;
+    let scattered = zeros_tbl.index_add(0, &idx, &sel)?;
+    // Row 0 gets [0,1,2]; row 2 gets 2 * [6,7,8] = [12,14,16]
+    assert_eq!(
+        scattered.to_vec_f32()?,
+        [
+            0.0, 1.0, 2.0, 0.0, 0.0, 0.0, 12.0, 14.0, 16.0, 0.0, 0.0, 0.0
+        ]
+    );
+
+    let g_idx = Tensor::from_slice_i32(dev, &[2, 0, 1, 2, 0, 1, 2, 0], [4, 2])?;
+    let gathered = tbl.gather(1, &g_idx)?;
+    assert_eq!(
+        gathered.to_vec_f32()?,
+        [2.0, 0.0, 4.0, 5.0, 6.0, 7.0, 11.0, 9.0]
+    );
+
+    // 6. Reductions, softmax, log_softmax, cumsum, topk
+    let mat_v: Vec<f32> = (0..20).map(|i| (i as f32) * 0.3 - 2.5).collect();
+    let mat = Tensor::from_slice_f32(dev, &mat_v, [4, 5])?;
+    let sm = mat.softmax(-1)?;
+    let lsm = mat.log_softmax(-1)?;
+    let sm_sum = sm.sum_dim(-1, false)?;
+    assert_parity(
+        &format!("{label}:softmax_row_sum"),
+        &sm_sum.to_vec_f32()?,
+        &[1.0, 1.0, 1.0, 1.0],
+        ParityTolerance::FP32_STRICT,
+    )?;
+    assert_parity(
+        &format!("{label}:log_softmax_exp"),
+        &lsm.exp()?.to_vec_f32()?,
+        &sm.to_vec_f32()?,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let lse = mat.logsumexp(-1, true)?;
+    let lsm_via_lse = mat.sub(&lse)?;
+    assert_parity(
+        &format!("{label}:logsumexp"),
+        &lsm_via_lse.to_vec_f32()?,
+        &lsm.to_vec_f32()?,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let cs = Tensor::from_slice_f32(dev, &[1.0, 2.0, 3.0, 4.0], [2, 2])?.cumsum(1)?;
+    assert_eq!(cs.to_vec_f32()?, [1.0, 3.0, 3.0, 7.0]);
+
+    let (top_v, top_i) =
+        Tensor::from_slice_f32(dev, &[1.0, 9.0, 3.0, 7.0, 5.0], [1, 5])?.topk(3, -1, true)?;
+    assert_eq!(top_v.to_vec_f32()?, [9.0, 7.0, 5.0]);
+    assert_eq!(top_i.to_vec_i32()?, [1, 3, 4]);
+
+    // 7. Linear algebra: matmul, bmm, matmul_transposed, einsum, cholesky, solve
+    let m_a_v: Vec<f32> = (0..24).map(|i| ((i as f32) * 0.17).sin()).collect();
+    let m_b_v: Vec<f32> = (0..30).map(|i| ((i as f32) * 0.23).cos()).collect();
+    let m_a = Tensor::from_slice_f32(dev, &m_a_v, [4, 6])?;
+    let m_b = Tensor::from_slice_f32(dev, &m_b_v, [6, 5])?;
+    let m_c = m_a.matmul(&m_b)?;
+    let mut ref_c = vec![0.0_f32; 20];
+    for i in 0..4 {
+        for j in 0..5 {
+            let mut s = 0.0_f64;
+            for k in 0..6 {
+                s += f64::from(m_a_v[i * 6 + k]) * f64::from(m_b_v[k * 5 + j]);
+            }
+            ref_c[i * 5 + j] = s as f32;
+        }
+    }
+    assert_parity(
+        &format!("{label}:matmul_2d"),
+        &m_c.to_vec_f32()?,
+        &ref_c,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    // Attention-style 4D einsum "bhqd,bhkd->bhqk"
+    let q = Tensor::from_slice_f32(
+        dev,
+        &(0..2 * 3 * 4 * 5)
+            .map(|i| (i as f32) * 0.03 - 0.5)
+            .collect::<Vec<_>>(),
+        [2, 3, 4, 5],
+    )?;
+    let k = Tensor::from_slice_f32(
+        dev,
+        &(0..2 * 3 * 6 * 5)
+            .map(|i| (i as f32) * 0.02 + 0.1)
+            .collect::<Vec<_>>(),
+        [2, 3, 6, 5],
+    )?;
+    let scores_einsum = Tensor::einsum("bhqd,bhkd->bhqk", &[&q, &k])?;
+    let scores_mm = q.matmul_transposed(&k, false, true)?;
+    assert_parity(
+        &format!("{label}:einsum_attn"),
+        &scores_einsum.to_vec_f32()?,
+        &scores_mm.to_vec_f32()?,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    // Cholesky & Solve on SPD matrix A = M @ M^T + 2*I
+    let m_sq = Tensor::from_slice_f32(
+        dev,
+        &[
+            1.0, 0.2, -0.3, 0.4, 0.5, 1.1, 0.2, -0.1, -0.2, 0.3, 0.9, 0.5, 0.1, -0.4, 0.2, 1.2,
+        ],
+        [4, 4],
+    )?;
+    let spd = m_sq
+        .matmul_transposed(&m_sq, false, true)?
+        .add(&Tensor::eye(dev, 4)?.mul_scalar(2.0)?)?;
+    let chol = spd.cholesky()?;
+    let recon = chol.matmul_transposed(&chol, false, true)?;
+    assert_parity(
+        &format!("{label}:cholesky"),
+        &recon.to_vec_f32()?,
+        &spd.to_vec_f32()?,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let rhs_b = Tensor::from_slice_f32(dev, &[1.0, -2.0, 3.0, 0.5, -1.0, 2.0, 0.0, 4.0], [4, 2])?;
+    let sol = spd.solve(&rhs_b)?;
+    let check_b = spd.matmul(&sol)?;
+    assert_parity(
+        &format!("{label}:solve"),
+        &check_b.to_vec_f32()?,
+        &rhs_b.to_vec_f32()?,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    // 8. Spectral ops: rfft/irfft & stft/istft roundtrip
+    let sig_v: Vec<f32> = (0..128)
+        .map(|i| {
+            let t = (i as f32) / 128.0;
+            (std::f32::consts::TAU * 5.0 * t).sin() + 0.4 * (std::f32::consts::TAU * 13.0 * t).cos()
+        })
+        .collect();
+    let sig = Tensor::from_slice_f32(dev, &sig_v, [128])?;
+    let spec = sig.rfft()?;
+    assert_eq!(spec.dims(), &[65, 2]);
+    let rec_fft = spec.irfft(Some(128))?;
+    assert_parity(
+        &format!("{label}:rfft_irfft"),
+        &rec_fft.to_vec_f32()?,
+        &sig_v,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    let stft = sig.stft(32, 8, None)?;
+    let rec_stft = stft.istft(32, 8, None, Some(128))?;
+    // Interior samples away from window edges reconstruct exactly (COLAs for Hann with hop=n/4)
+    let rec_s = rec_stft.to_vec_f32()?;
+    assert_parity(
+        &format!("{label}:stft_istft_interior"),
+        &rec_s[24..104],
+        &sig_v[24..104],
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    // 9. Dtype casts (F32 <-> BF16 and F32 <-> F16)
+    let bf = t_sgn.to_dtype(DType::BF16)?;
+    assert_eq!(bf.dtype(), DType::BF16);
+    assert_parity(
+        &format!("{label}:cast_bf16"),
+        &bf.to_dtype(DType::F32)?.to_vec_f32()?,
+        &xs_signed,
+        ParityTolerance::BF16_TRAIN,
+    )?;
+    let f16_t = t_sgn.to_dtype(DType::F16)?;
+    assert_eq!(f16_t.dtype(), DType::F16);
+    assert_parity(
+        &format!("{label}:cast_f16"),
+        &f16_t.to_dtype(DType::F32)?.to_vec_f32()?,
+        &xs_signed,
+        ParityTolerance::BF16_TRAIN,
+    )?;
+
+    // 10. Safetensors roundtrip
+    let tmp = std::env::temp_dir().join(format!("tensa_tensor_test_{label}.safetensors"));
+    Tensor::save_safetensors(&tmp, &[("w_f32", &m_a), ("w_bf16", &bf), ("idx", &idx)])?;
+    let loaded = Tensor::load_safetensors(dev, &tmp)?;
+    #[allow(clippy::disallowed_methods)]
+    let _ = std::fs::remove_file(&tmp);
+    assert_parity(
+        &format!("{label}:safetensors_f32"),
+        &loaded["w_f32"].to_vec_f32()?,
+        &m_a_v,
+        ParityTolerance::FP32_STRICT,
+    )?;
+    assert_eq!(loaded["w_bf16"].dtype(), DType::BF16);
+    assert_eq!(loaded["idx"].to_vec_i32()?, [2, 0, 2]);
+
+    Ok(())
+}
+
+#[test]
+fn test_should_pass_full_prim_ops_parity_on_cpu() -> Result<()> {
+    let ctx = Arc::new(CpuContext::new());
+    let dev = Device::new(ctx)?;
+    run_full_suite(&dev, "cpu")
+}
+
+#[test]
+fn test_should_reuse_buffers_with_zero_leak_in_caching_allocator() -> Result<()> {
+    let ctx = Arc::new(CpuContext::new());
+    let dev = Device::new(ctx)?;
+    for _ in 0..50 {
+        let a = Tensor::zeros(&dev, [32, 64], DType::F32)?;
+        let b = a.add_scalar(1.5)?;
+        let _ = b.sum_all()?.item_f32()?;
+    }
+    let stats = dev.allocator_stats();
+    assert_eq!(stats.live_bytes, 0, "all tensors dropped -> zero live leak");
+    assert!(
+        stats.cache_hits > stats.cache_misses * 5,
+        "expected high cache hit ratio, got {stats:?}"
+    );
+    dev.trim_cache();
+    assert_eq!(dev.allocator_stats().cached_bytes, 0);
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn test_should_pass_full_prim_ops_parity_on_metal_and_match_cpu_philox_bit_exact() -> Result<()> {
+    let cpu_dev = Device::new(Arc::new(CpuContext::new()))?;
+    let metal_dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+
+    run_full_suite(&metal_dev, "metal")?;
+
+    // Bit-exact Philox-4x32-10 RNG parity between CPU and Metal + checkpoint replay
+    cpu_dev.manual_seed(0xCAFE_BABE_1234_5678);
+    metal_dev.manual_seed(0xCAFE_BABE_1234_5678);
+
+    let u_cpu = Tensor::rand(&cpu_dev, [17, 19])?.to_vec_f32()?;
+    let u_mtl = Tensor::rand(&metal_dev, [17, 19])?.to_vec_f32()?;
+    assert_eq!(
+        u_cpu, u_mtl,
+        "Philox uniform stream must be bit-identical between CPU and Metal"
+    );
+
+    let (d_cpu, state_cpu) = Tensor::dropout_mask(&cpu_dev, [13, 29], 0.25)?;
+    let (d_mtl, state_mtl) = Tensor::dropout_mask(&metal_dev, [13, 29], 0.25)?;
+    assert_eq!(state_cpu, state_mtl);
+    assert_eq!(
+        d_cpu.to_vec_f32()?,
+        d_mtl.to_vec_f32()?,
+        "Philox dropout mask must be bit-identical between CPU and Metal"
+    );
+    let replay_mtl = Tensor::dropout_mask_with_state(&metal_dev, [13, 29], 0.25, state_mtl)?;
+    assert_eq!(
+        d_mtl.to_vec_f32()?,
+        replay_mtl.to_vec_f32()?,
+        "Philox dropout mask replay from 16-byte state must be bit-exact"
+    );
+
+    // Gaussian normal stream parity (allow 1 ULP for cos/sin/log transcendental differences)
+    let n_cpu = Tensor::randn(&cpu_dev, [128, 32])?.to_vec_f32()?;
+    let n_mtl = Tensor::randn(&metal_dev, [128, 32])?.to_vec_f32()?;
+    assert_parity(
+        "philox_randn_cpu_vs_metal",
+        &n_mtl,
+        &n_cpu,
+        ParityTolerance::FP32_STRICT,
+    )?;
+
+    Ok(())
+}
+
+#[test]
+fn test_should_keep_cuda_prim_ops_kernel_symbols_in_sync() {
+    let cu_src = include_str!("../cuda/prim_ops.cu");
+    let msl_src = include_str!("../shaders/prim_ops.metal");
+    let required = [
+        "prim_strided_copy_f32",
+        "prim_unary_f32",
+        "prim_binary_f32",
+        "prim_reduce_f32",
+        "prim_softmax_f32",
+        "prim_where_f32",
+        "prim_cast_f32_to_bf16",
+        "prim_cast_bf16_to_f32",
+        "prim_cast_f32_to_f16",
+        "prim_cast_f16_to_f32",
+        "prim_philox_rng_f32",
+        "prim_index_select_f32",
+        "prim_scatter_add_f32",
+        "prim_gather_f32",
+        "prim_bmm_f32",
+    ];
+    for sym in required {
+        assert!(
+            cu_src.contains(&format!("TENSA_KERNEL {sym}(")),
+            "missing CUDA kernel symbol {sym} in cuda/prim_ops.cu"
+        );
+        assert!(
+            msl_src.contains(&format!("kernel void {sym}(")),
+            "missing Metal kernel symbol {sym} in shaders/prim_ops.metal"
+        );
+    }
+}

@@ -1,0 +1,587 @@
+// CUDA PrimOps kernel bundle for `tensa-tensor` (`clade:DES-497`, M1-PR1).
+// ABI-identical to `shaders/prim_ops.metal`.
+
+struct StridedCopyParams {
+    uint numel;
+    uint rank;
+    uint offset;
+    uint _pad;
+    uint shape[8];
+    uint strides[8];
+};
+
+struct UnaryParams {
+    uint count;
+    uint op;
+    float alpha;
+    float beta;
+};
+
+struct BinaryBroadcastParams {
+    uint numel;
+    uint rank;
+    uint op;
+    uint is_contig_same;
+    uint a_offset;
+    uint b_offset;
+    uint _pad0;
+    uint _pad1;
+    uint shape[8];
+    uint a_strides[8];
+    uint b_strides[8];
+};
+
+struct ReduceParams {
+    uint outer;
+    uint reduce_len;
+    uint inner;
+    uint op;
+};
+
+struct SoftmaxParams {
+    uint rows;
+    uint cols;
+    uint log_mode;
+    uint _pad;
+};
+
+struct WhereParams {
+    uint numel;
+    uint rank;
+    uint c_offset;
+    uint a_offset;
+    uint b_offset;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+    uint shape[8];
+    uint c_strides[8];
+    uint a_strides[8];
+    uint b_strides[8];
+};
+
+struct PhiloxParams {
+    uint count;
+    uint mode;
+    uint seed_lo;
+    uint seed_hi;
+    uint off_lo;
+    uint off_hi;
+    float p0;
+    float p1;
+};
+
+struct IndexSelectParams {
+    uint outer;
+    uint src_dim;
+    uint idx_len;
+    uint inner;
+};
+
+struct GatherParams {
+    uint outer;
+    uint src_dim;
+    uint idx_dim;
+    uint inner;
+};
+
+struct BmmParams {
+    uint batch;
+    uint m;
+    uint n;
+    uint k;
+    uint trans_a;
+    uint trans_b;
+    float alpha;
+    float beta;
+};
+
+TENSA_KERNEL prim_strided_copy_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* dst,
+    const StridedCopyParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= p.numel) return;
+    uint rem = gid;
+    ulong off = p.offset;
+    for (int d = static_cast<int>(p.rank) - 1; d >= 0; --d) {
+        uint dim = p.shape[d];
+        uint coord = rem % dim;
+        rem /= dim;
+        off += static_cast<ulong>(coord) * p.strides[d];
+    }
+    dst[gid] = __ldg(src + off);
+}
+
+__device__ static inline float prim_eval_unary(float x, uint op, float alpha, float beta) {
+    switch (op) {
+        case 0u:  return -x;
+        case 1u:  return fabsf(x);
+        case 2u:  return expf(x);
+        case 3u:  return logf(x);
+        case 4u:  return sqrtf(x);
+        case 5u:  return rsqrtf(x);
+        case 6u:  return sinf(x);
+        case 7u:  return cosf(x);
+        case 8u:  return tanhf(fminf(fmaxf(x, -20.0f), 20.0f));
+        case 9u:  return (x >= -80.0f) ? (1.0f / (1.0f + expf(-x))) : 0.0f;
+        case 10u: {
+            float sig = (x >= -80.0f) ? (1.0f / (1.0f + expf(-x))) : 0.0f;
+            return x * sig;
+        }
+        case 11u: {
+            const float c = 0.7978845608f;
+            float inner = fminf(fmaxf(c * fmaf(0.044715f, x * x * x, x), -15.0f), 15.0f);
+            return 0.5f * x * (1.0f + tanhf(inner));
+        }
+        case 12u: return fmaxf(x, 0.0f);
+        case 13u: return (x > 20.0f) ? x : logf(1.0f + expf(x));
+        case 14u: return 1.0f / x;
+        case 15u: return x * x;
+        case 16u: return floorf(x);
+        case 17u: return ceilf(x);
+        case 18u: return (x > 0.0f) ? 1.0f : ((x < 0.0f) ? -1.0f : 0.0f);
+        case 19u: return fminf(fmaxf(x, alpha), beta);
+        case 20u: return fmaf(x, alpha, beta);
+        case 21u: return alpha;
+        default:  return x;
+    }
+}
+
+TENSA_KERNEL prim_unary_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* dst,
+    const UnaryParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= p.count) return;
+    dst[gid] = prim_eval_unary(__ldg(src + gid), p.op, p.alpha, p.beta);
+}
+
+__device__ static inline float prim_eval_binary(float a, float b, uint op) {
+    switch (op) {
+        case 0u:  return a + b;
+        case 1u:  return a - b;
+        case 2u:  return a * b;
+        case 3u:  return a / b;
+        case 4u:  return powf(a, b);
+        case 5u:  return fmaxf(a, b);
+        case 6u:  return fminf(a, b);
+        case 7u:  return (a == b) ? 1.0f : 0.0f;
+        case 8u:  return (a != b) ? 1.0f : 0.0f;
+        case 9u:  return (a < b) ? 1.0f : 0.0f;
+        case 10u: return (a <= b) ? 1.0f : 0.0f;
+        case 11u: return (a > b) ? 1.0f : 0.0f;
+        case 12u: return (a >= b) ? 1.0f : 0.0f;
+        default:  return a + b;
+    }
+}
+
+TENSA_KERNEL prim_binary_f32(
+    TENSA_GRID_PARAM,
+    const float* a,
+    const float* b,
+    float* dst,
+    const BinaryBroadcastParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= p.numel) return;
+    if (p.is_contig_same != 0u) {
+        dst[gid] = prim_eval_binary(__ldg(a + p.a_offset + gid), __ldg(b + p.b_offset + gid), p.op);
+        return;
+    }
+    uint rem = gid;
+    ulong oa = p.a_offset;
+    ulong ob = p.b_offset;
+    for (int d = static_cast<int>(p.rank) - 1; d >= 0; --d) {
+        uint dim = p.shape[d];
+        uint coord = rem % dim;
+        rem /= dim;
+        oa += static_cast<ulong>(coord) * p.a_strides[d];
+        ob += static_cast<ulong>(coord) * p.b_strides[d];
+    }
+    dst[gid] = prim_eval_binary(__ldg(a + oa), __ldg(b + ob), p.op);
+}
+
+TENSA_KERNEL prim_reduce_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* dst,
+    const ReduceParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const uint total = p.outer * p.inner;
+    if (gid >= total) return;
+    const uint o = gid / p.inner;
+    const uint i = gid % p.inner;
+    const ulong base = static_cast<ulong>(o) * p.reduce_len * p.inner + i;
+    const ulong stride = p.inner;
+
+    if (p.op == 0u || p.op == 1u) {
+        float acc = 0.0f;
+        for (uint r = 0u; r < p.reduce_len; ++r) {
+            acc += __ldg(src + base + static_cast<ulong>(r) * stride);
+        }
+        dst[gid] = (p.op == 1u) ? (acc / static_cast<float>(p.reduce_len)) : acc;
+    } else if (p.op == 2u || p.op == 5u) {
+        float best = __ldg(src + base);
+        uint best_idx = 0u;
+        for (uint r = 1u; r < p.reduce_len; ++r) {
+            float v = __ldg(src + base + static_cast<ulong>(r) * stride);
+            if (v > best) { best = v; best_idx = r; }
+        }
+        dst[gid] = (p.op == 5u) ? static_cast<float>(best_idx) : best;
+    } else if (p.op == 3u || p.op == 6u) {
+        float best = __ldg(src + base);
+        uint best_idx = 0u;
+        for (uint r = 1u; r < p.reduce_len; ++r) {
+            float v = __ldg(src + base + static_cast<ulong>(r) * stride);
+            if (v < best) { best = v; best_idx = r; }
+        }
+        dst[gid] = (p.op == 6u) ? static_cast<float>(best_idx) : best;
+    } else if (p.op == 4u) {
+        float m = __ldg(src + base);
+        for (uint r = 1u; r < p.reduce_len; ++r) {
+            m = fmaxf(m, __ldg(src + base + static_cast<ulong>(r) * stride));
+        }
+        float s = 0.0f;
+        for (uint r = 0u; r < p.reduce_len; ++r) {
+            s += expf(__ldg(src + base + static_cast<ulong>(r) * stride) - m);
+        }
+        dst[gid] = m + logf(s);
+    }
+}
+
+TENSA_KERNEL prim_softmax_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* dst,
+    const SoftmaxParams p
+) {
+    const uint r = threadgroup_position_in_grid().x;
+    if (r >= p.rows) return;
+    const uint tid = thread_index_in_threadgroup();
+    const ulong base = static_cast<ulong>(r) * p.cols;
+    __shared__ float sg_buf[8];
+    __shared__ float row_max_s;
+    __shared__ float row_sum_s;
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+
+    float lmax = -INFINITY;
+    for (uint j = tid; j < p.cols; j += 256u) {
+        lmax = fmaxf(lmax, __ldg(src + base + j));
+    }
+    float sm = simd_max(lmax);
+    if (lane == 0u) sg_buf[sg] = sm;
+    __syncthreads();
+    if (sg == 0u) {
+        float m = simd_max((lane < 8u) ? sg_buf[lane] : -INFINITY);
+        if (lane == 0u) row_max_s = m;
+    }
+    __syncthreads();
+    const float rmax = row_max_s;
+
+    float lsum = 0.0f;
+    for (uint j = tid; j < p.cols; j += 256u) {
+        lsum += expf(__ldg(src + base + j) - rmax);
+    }
+    float ss = simd_sum(lsum);
+    if (lane == 0u) sg_buf[sg] = ss;
+    __syncthreads();
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+        if (lane == 0u) row_sum_s = tot;
+    }
+    __syncthreads();
+    const float rsum = row_sum_s;
+    const float lse = rmax + logf(rsum);
+    const float inv_sum = 1.0f / rsum;
+
+    for (uint j = tid; j < p.cols; j += 256u) {
+        float v = __ldg(src + base + j);
+        dst[base + j] = (p.log_mode != 0u) ? (v - lse) : (expf(v - rmax) * inv_sum);
+    }
+}
+
+TENSA_KERNEL prim_where_f32(
+    TENSA_GRID_PARAM,
+    const float* cond,
+    const float* a,
+    const float* b,
+    float* dst,
+    const WhereParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= p.numel) return;
+    uint rem = gid;
+    ulong oc = p.c_offset;
+    ulong oa = p.a_offset;
+    ulong ob = p.b_offset;
+    for (int d = static_cast<int>(p.rank) - 1; d >= 0; --d) {
+        uint dim = p.shape[d];
+        uint coord = rem % dim;
+        rem /= dim;
+        oc += static_cast<ulong>(coord) * p.c_strides[d];
+        oa += static_cast<ulong>(coord) * p.a_strides[d];
+        ob += static_cast<ulong>(coord) * p.b_strides[d];
+    }
+    dst[gid] = (__ldg(cond + oc) != 0.0f) ? __ldg(a + oa) : __ldg(b + ob);
+}
+
+TENSA_KERNEL prim_cast_f32_to_bf16(
+    TENSA_GRID_PARAM,
+    const float* src,
+    bf16_t* dst,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    dst[gid] = f32_to_bf16(__ldg(src + gid));
+}
+
+TENSA_KERNEL prim_cast_bf16_to_f32(
+    TENSA_GRID_PARAM,
+    const bf16_t* src,
+    float* dst,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    dst[gid] = bf16_to_f32(__ldg(src + gid));
+}
+
+__device__ static inline ushort f32_to_f16_bits(float f) {
+    uint x = __float_as_uint(f);
+    uint sign = (x >> 16) & 0x8000u;
+    int exp = static_cast<int>((x >> 23) & 0xFFu) - 127 + 15;
+    uint mant = x & 0x007FFFFFu;
+    if (exp <= 0) return static_cast<ushort>(sign);
+    if (exp >= 31) return static_cast<ushort>(sign | 0x7C00u);
+    return static_cast<ushort>(sign | (static_cast<uint>(exp) << 10) | (mant >> 13));
+}
+
+__device__ static inline float f16_bits_to_f32(ushort h) {
+    uint sign = static_cast<uint>(h & 0x8000u) << 16;
+    uint exp = (h >> 10) & 0x1Fu;
+    uint mant = h & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) return __uint_as_float(sign);
+        float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
+        return (sign != 0u) ? -v : v;
+    }
+    if (exp == 31u) return __uint_as_float(sign | 0x7F800000u | (mant << 13));
+    return __uint_as_float(sign | ((exp + 112u) << 23) | (mant << 13));
+}
+
+TENSA_KERNEL prim_cast_f32_to_f16(
+    TENSA_GRID_PARAM,
+    const float* src,
+    ushort* dst,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    dst[gid] = f32_to_f16_bits(__ldg(src + gid));
+}
+
+TENSA_KERNEL prim_cast_f16_to_f32(
+    TENSA_GRID_PARAM,
+    const ushort* src,
+    float* dst,
+    uint count
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= count) return;
+    dst[gid] = f16_bits_to_f32(__ldg(src + gid));
+}
+
+__device__ static inline void philox4x32_10_cu(uint k0, uint k1, ulong counter, uint out[4]) {
+    uint c0 = static_cast<uint>(counter & 0xFFFFFFFFul);
+    uint c1 = static_cast<uint>(counter >> 32);
+    uint c2 = 0u;
+    uint c3 = 0u;
+    for (uint r = 0u; r < 10u; ++r) {
+        ulong p0 = static_cast<ulong>(0xD2511F53u) * c0;
+        ulong p1 = static_cast<ulong>(0xCD9E8D57u) * c2;
+        uint n0 = static_cast<uint>(p1 >> 32) ^ c1 ^ k0;
+        uint n1 = static_cast<uint>(p1 & 0xFFFFFFFFul);
+        uint n2 = static_cast<uint>(p0 >> 32) ^ c3 ^ k1;
+        uint n3 = static_cast<uint>(p0 & 0xFFFFFFFFul);
+        c0 = n0; c1 = n1; c2 = n2; c3 = n3;
+        k0 += 0x9E3779B9u;
+        k1 += 0xBB67AE85u;
+    }
+    out[0] = c0; out[1] = c1; out[2] = c2; out[3] = c3;
+}
+
+__device__ static inline float prim_u32_to_u01(uint x) {
+    return (static_cast<float>(x >> 8) + 0.5f) * (1.0f / 16777216.0f);
+}
+
+TENSA_KERNEL prim_philox_rng_f32(
+    TENSA_GRID_PARAM,
+    float* dst,
+    const PhiloxParams p
+) {
+    const uint block_id = thread_position_in_grid().x;
+    const uint base = block_id * 4u;
+    if (base >= p.count) return;
+    const ulong off = (static_cast<ulong>(p.off_hi) << 32) | p.off_lo;
+    uint w[4];
+    philox4x32_10_cu(p.seed_lo, p.seed_hi, off + block_id, w);
+    float vals[4];
+    if (p.mode == 0u) {
+        float span = p.p1 - p.p0;
+        vals[0] = p.p0 + prim_u32_to_u01(w[0]) * span;
+        vals[1] = p.p0 + prim_u32_to_u01(w[1]) * span;
+        vals[2] = p.p0 + prim_u32_to_u01(w[2]) * span;
+        vals[3] = p.p0 + prim_u32_to_u01(w[3]) * span;
+    } else if (p.mode == 1u) {
+        float u0 = prim_u32_to_u01(w[0]);
+        float u1 = prim_u32_to_u01(w[1]);
+        float u2 = prim_u32_to_u01(w[2]);
+        float u3 = prim_u32_to_u01(w[3]);
+        float r0 = sqrtf(-2.0f * logf(u0));
+        float t0 = 6.28318530718f * u1;
+        float r1 = sqrtf(-2.0f * logf(u2));
+        float t1 = 6.28318530718f * u3;
+        vals[0] = p.p0 + p.p1 * (r0 * cosf(t0));
+        vals[1] = p.p0 + p.p1 * (r0 * sinf(t0));
+        vals[2] = p.p0 + p.p1 * (r1 * cosf(t1));
+        vals[3] = p.p0 + p.p1 * (r1 * sinf(t1));
+    } else {
+        vals[0] = (prim_u32_to_u01(w[0]) < p.p0) ? p.p1 : 0.0f;
+        vals[1] = (prim_u32_to_u01(w[1]) < p.p0) ? p.p1 : 0.0f;
+        vals[2] = (prim_u32_to_u01(w[2]) < p.p0) ? p.p1 : 0.0f;
+        vals[3] = (prim_u32_to_u01(w[3]) < p.p0) ? p.p1 : 0.0f;
+    }
+    for (uint i = 0u; i < 4u; ++i) {
+        if (base + i < p.count) dst[base + i] = vals[i];
+    }
+}
+
+TENSA_KERNEL prim_index_select_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    const int* indices,
+    float* dst,
+    const IndexSelectParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.outer) * p.idx_len * p.inner;
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint inner_i = gid % p.inner;
+    const uint tmp = gid / p.inner;
+    const uint idx_pos = tmp % p.idx_len;
+    const uint o = tmp / p.idx_len;
+    const int s_idx = __ldg(indices + idx_pos);
+    if (s_idx >= 0 && static_cast<uint>(s_idx) < p.src_dim) {
+        const ulong src_off = (static_cast<ulong>(o) * p.src_dim + static_cast<uint>(s_idx)) * p.inner + inner_i;
+        dst[gid] = __ldg(src + src_off);
+    } else {
+        dst[gid] = 0.0f;
+    }
+}
+
+TENSA_KERNEL prim_scatter_add_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    const int* indices,
+    float* dst,
+    const IndexSelectParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const uint total = p.outer * p.inner;
+    if (gid >= total) return;
+    const uint o = gid / p.inner;
+    const uint inner_i = gid % p.inner;
+    for (uint k = 0u; k < p.idx_len; ++k) {
+        const int d_idx = __ldg(indices + k);
+        if (d_idx >= 0 && static_cast<uint>(d_idx) < p.src_dim) {
+            const ulong s_off = (static_cast<ulong>(o) * p.idx_len + k) * p.inner + inner_i;
+            const ulong d_off = (static_cast<ulong>(o) * p.src_dim + static_cast<uint>(d_idx)) * p.inner + inner_i;
+            dst[d_off] += __ldg(src + s_off);
+        }
+    }
+}
+
+TENSA_KERNEL prim_gather_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    const int* indices,
+    float* dst,
+    const GatherParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.outer) * p.idx_dim * p.inner;
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint inner_i = gid % p.inner;
+    const uint tmp = gid / p.inner;
+    const uint o = tmp / p.idx_dim;
+    const int s_idx = __ldg(indices + gid);
+    if (s_idx >= 0 && static_cast<uint>(s_idx) < p.src_dim) {
+        const ulong s_off = (static_cast<ulong>(o) * p.src_dim + static_cast<uint>(s_idx)) * p.inner + inner_i;
+        dst[gid] = __ldg(src + s_off);
+    } else {
+        dst[gid] = 0.0f;
+    }
+}
+
+TENSA_KERNEL prim_bmm_f32(
+    TENSA_GRID_PARAM,
+    const float* a,
+    const float* b,
+    float* c,
+    const BmmParams p
+) {
+    const uint batch = blockIdx.z;
+    if (batch >= p.batch) return;
+    const uint row = blockIdx.y * 16u + threadIdx.y;
+    const uint col = blockIdx.x * 16u + threadIdx.x;
+
+    const ulong a_batch = static_cast<ulong>(batch) * p.m * p.k;
+    const ulong b_batch = static_cast<ulong>(batch) * p.k * p.n;
+    const ulong c_batch = static_cast<ulong>(batch) * p.m * p.n;
+
+    __shared__ float sA[16][17];
+    __shared__ float sB[16][17];
+    float acc = 0.0f;
+
+    for (uint k0 = 0u; k0 < p.k; k0 += 16u) {
+        const uint ka = k0 + threadIdx.x;
+        if (row < p.m && ka < p.k) {
+            const ulong a_idx = (p.trans_a != 0u)
+                ? (a_batch + static_cast<ulong>(ka) * p.m + row)
+                : (a_batch + static_cast<ulong>(row) * p.k + ka);
+            sA[threadIdx.y][threadIdx.x] = __ldg(a + a_idx);
+        } else {
+            sA[threadIdx.y][threadIdx.x] = 0.0f;
+        }
+        const uint kb = k0 + threadIdx.y;
+        if (kb < p.k && col < p.n) {
+            const ulong b_idx = (p.trans_b != 0u)
+                ? (b_batch + static_cast<ulong>(col) * p.k + kb)
+                : (b_batch + static_cast<ulong>(kb) * p.n + col);
+            sB[threadIdx.y][threadIdx.x] = __ldg(b + b_idx);
+        } else {
+            sB[threadIdx.y][threadIdx.x] = 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint t = 0u; t < 16u; ++t) {
+            acc = fmaf(sA[threadIdx.y][t], sB[t][threadIdx.x], acc);
+        }
+        __syncthreads();
+    }
+
+    if (row < p.m && col < p.n) {
+        const ulong c_idx = c_batch + static_cast<ulong>(row) * p.n + col;
+        float val = p.alpha * acc;
+        if (p.beta != 0.0f) val = fmaf(p.beta, c[c_idx], val);
+        c[c_idx] = val;
+    }
+}

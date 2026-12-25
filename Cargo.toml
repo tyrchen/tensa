@@ -118,6 +118,7 @@ tensa-metal = { version = "0.8.0", path = "crates/metal" }
 tensa-metal-build = { version = "0.8.0", path = "crates/metal-build" }
 tensa-runtime = { version = "0.8.0", path = "crates/runtime" }
 tensa-server = { version = "0.8.0", path = "crates/server" }
+tensa-tensor = { version = "0.8.0", path = "crates/tensor" }
 
 # qwen4 model crates (preserve crates.io package names & independent versions)
 qwen4-rs-backend = { version = "0.5.5", path = "models/qwen4/crates/backend" }

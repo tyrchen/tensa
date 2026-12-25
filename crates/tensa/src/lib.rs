@@ -17,6 +17,7 @@ pub use tensa_cuda as cuda;
 #[cfg(target_os = "macos")]
 pub use tensa_metal as metal;
 pub use tensa_ops as ops;
+pub use tensa_tensor as tensor;
 
 /// Default platform GPU backend: Apple Metal on macOS when `cuda` feature is not active.
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]

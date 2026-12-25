@@ -5614,6 +5614,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-ops",
+ "tensa-tensor",
 ]
 
 [[package]]
@@ -5669,6 +5670,8 @@ name = "tensa-conformance"
 version = "0.8.0"
 dependencies = [
  "anyhow",
+ "serde",
+ "serde_json",
  "tensa-core",
 ]
 
@@ -5848,6 +5851,26 @@ dependencies = [
  "voxcpm-rs-core",
  "wan-core",
  "wan-pipeline",
+]
+
+[[package]]
+name = "tensa-tensor"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "rayon",
+ "realfft",
+ "rustfft",
+ "safetensors",
+ "tensa-conformance",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

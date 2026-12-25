@@ -1,0 +1,42 @@
+[package]
+name = "tensa-tensor"
+description = "Backend-neutral multi-dimensional Tensor, GPU/CPU CachingAllocator, deterministic Philox RNG, and 45+ PrimOps across CPU, Metal, and CUDA"
+categories = ["science"]
+keywords = ["tensa", "tensor", "gpu", "metal", "cuda", "cpu"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "dep:tensa-ops", "tensa-ops/cuda"]
+
+[dependencies]
+half.workspace = true
+rayon.workspace = true
+realfft.workspace = true
+rustfft.workspace = true
+safetensors.workspace = true
+tensa-core.workspace = true
+tensa-cpu.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+tensa-metal-build.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tensa-conformance.workspace = true
+
+[lints]
+workspace = true
