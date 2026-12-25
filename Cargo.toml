@@ -46,6 +46,7 @@ criterion = "0.8.2"
 dashmap = "6.2"
 dirs = "6.0.0"
 dispatch2 = "0.3.1"
+faer = { version = "0.24.4", default-features = false, features = ["std", "rayon"] }
 flume = "0.12.0"
 futures-util = "0.3.32"
 getrandom = "0.4.3"
@@ -68,7 +69,9 @@ objc2-metal = "0.3.2"
 parquet = { version = "60.2.0", default-features = false, features = ["snap", "brotli", "flate2-zlib-rs", "lz4", "zstd"] }
 pinyin = { version = "0.11.0", default-features = false, features = ["with_tone_num_end"] }
 proptest = "1.12"
+pulp = "0.22.3"
 rand = "0.9"
+rayon = "1.12.0"
 realfft = "3.5.1"
 regex = "1"
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "stream", "http2", "system-proxy"] }
@@ -109,6 +112,7 @@ tensa-lm-train = { version = "0.8.0", path = "crates/lm-train" }
 tensa-ops = { version = "0.8.1", path = "crates/ops" }
 tensa-conformance = { path = "crates/conformance" }
 tensa-core = { version = "0.8.0", path = "crates/core" }
+tensa-cpu = { version = "0.8.0", path = "crates/cpu" }
 tensa-cuda = { version = "0.8.0", path = "crates/cuda" }
 tensa-metal = { version = "0.8.0", path = "crates/metal" }
 tensa-metal-build = { version = "0.8.0", path = "crates/metal-build" }

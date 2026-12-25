@@ -41,6 +41,7 @@ optional = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tensa-cpu.workspace = true
 
 # Isolated read-only `memmap2::Mmap` wrapper in `src/tok_cache.rs`; every other module in
 # `tensa-lm-train` remains `#![forbid(unsafe_code)]`.

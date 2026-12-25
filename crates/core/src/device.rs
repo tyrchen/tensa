@@ -34,13 +34,15 @@ pub struct BatchOptions {
     pub caller_keeps_alive: bool,
 }
 
-/// Concrete GPU runtime family.
+/// Concrete compute runtime family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DeviceKind {
     /// Apple Silicon Metal runtime (`tensa-metal`).
     Metal,
     /// NVIDIA CUDA runtime (`tensa-cuda`).
     Cuda,
+    /// High-performance multi-core SIMD/AMX CPU runtime (`tensa-cpu`).
+    Cpu,
 }
 
 /// Apple Metal shader/runtime capability tier selected for the active device (`clade:RES-188`).

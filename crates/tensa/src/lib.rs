@@ -11,6 +11,7 @@ pub use tensa_core::{
     PendingWork, Placement, PodElement, QuantView, QuantWeight, ResidencySet, Result,
     SafetensorsRepo, ScratchArena, ShardTensorMeta, TieredMetallib,
 };
+pub use tensa_cpu as cpu;
 #[cfg(feature = "cuda")]
 pub use tensa_cuda as cuda;
 #[cfg(target_os = "macos")]

@@ -1,0 +1,47 @@
+[package]
+name = "tensa-cpu"
+description = "High-performance multi-core SIMD/AMX CPU compute runtime for tensa (faer, rayon, pulp, and macOS Accelerate AMX adaptive routing)"
+categories = ["science"]
+keywords = ["tensa", "cpu", "simd", "gemm", "training"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = ["accelerate"]
+# Enables Apple Accelerate (`cblas_sgemm` via hardware AMX) adaptive routing on macOS.
+accelerate = []
+
+[dependencies]
+faer.workspace = true
+half.workspace = true
+pulp.workspace = true
+rayon.workspace = true
+tensa-core.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tensa-conformance.workspace = true
+
+# Isolated low-level boundary crate for 256-byte aligned buffer allocation, typed view dispatch,
+# and optional macOS Accelerate AMX FFI (`clade:DES-497`).
+# All higher-level crates keep `[workspace.lints.rust] unsafe_code = "forbid"`.
+[lints.rust]
+unsafe_code = "warn"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+rust_2024_compatibility = { level = "warn", priority = -1 }
+
+[lints.clippy]
+dbg_macro = "warn"
+expect_used = "warn"
+print_stderr = "warn"
+print_stdout = "warn"
+todo = "warn"
+unimplemented = "warn"
+unwrap_used = "warn"

@@ -14,6 +14,7 @@
 #![forbid(unsafe_code)]
 
 pub mod autotune;
+pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 #[cfg(target_os = "macos")]
@@ -24,6 +25,7 @@ pub mod vision;
 pub mod vision_train;
 
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
+pub use cpu::{CpuOpsLibrary, build_cpu_train_library};
 #[cfg(feature = "cuda")]
 pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,

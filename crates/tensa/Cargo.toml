@@ -18,6 +18,7 @@ cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 
 [dependencies]
 tensa-core.workspace = true
+tensa-cpu.workspace = true
 tensa-ops.workspace = true
 tensa-cuda = { workspace = true, optional = true }
 
