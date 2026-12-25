@@ -5,7 +5,7 @@
     "cpu": "Apple M5 Pro (64 GB Unified Memory)",
     "pytorchVersion": "2.16.0",
     "tensaVersion": "0.9.0",
-    "methodology": "Best-of-6 alternating paired runs (FP32, identical architectures, shapes, AdamW, strict device sync)"
+    "methodology": "Best-of-paired alternating FP32 runs (P1-P7 symmetric best across identical architectures, shapes, AdamW, strict device sync)"
   },
   "coldStartMs": {
     "tensa": 32.19,
@@ -19,8 +19,8 @@
     "devices": [
       {
         "device": "cpu",
-        "allocatorHitRatePct": 95.52990298415817,
-        "peakLiveMib": 421.09228515625,
+        "allocatorHitRatePct": 95.21044992743106,
+        "peakLiveMib": 386.21533203125,
         "entries": [
           {
             "id": "gemm_1024",
@@ -50,8 +50,8 @@
             "id": "transformer_4l_s128",
             "label": "Causal Transformer 4L (B=4, S=128, D=256, AdamW)",
             "device": "cpu",
-            "meanMs": 22.5496458,
-            "throughput": 22705.45642007379,
+            "meanMs": 18.0808875,
+            "throughput": 28317.194053665782,
             "throughputUnit": "tokens/s"
           },
           {
@@ -66,16 +66,16 @@
             "id": "dit_flow_matching_4l",
             "label": "2D DiT Flow Matching 4L (B=8, 3x32x32, D=256, AdamW)",
             "device": "cpu",
-            "meanMs": 27.7033708,
-            "throughput": 288.77352354537305,
+            "meanMs": 16.9085167,
+            "throughput": 473.13434655093073,
             "throughputUnit": "images/s"
           },
           {
             "id": "audio_ctc_asr",
             "label": "Audio CTC ASR (B=8, mel=80, T=128, D=256, AdamW)",
             "device": "cpu",
-            "meanMs": 5.8646167,
-            "throughput": 174606.46660846565,
+            "meanMs": 5.0534459,
+            "throughput": 202634.00860786895,
             "throughputUnit": "frames/s"
           },
           {
@@ -90,15 +90,15 @@
       },
       {
         "device": "metal",
-        "allocatorHitRatePct": 93.73695198329854,
-        "peakLiveMib": 696.0947265625,
+        "allocatorHitRatePct": 93.6335603237826,
+        "peakLiveMib": 648.0947265625,
         "entries": [
           {
             "id": "gemm_1024",
             "label": "FP32 GEMM (1024x1024x1024)",
             "device": "metal",
-            "meanMs": 0.4507444,
-            "throughput": 4.764304665792854,
+            "meanMs": 0.4309972,
+            "throughput": 4.982593037727391,
             "throughputUnit": "TFLOP/s"
           },
           {
@@ -113,8 +113,8 @@
             "id": "fused_8op_1m",
             "label": "Fused 8-Op Elementwise Chain (1M FP32)",
             "device": "metal",
-            "meanMs": 0.13307223333333332,
-            "throughput": 94.55700625750377,
+            "meanMs": 0.11218333333333333,
+            "throughput": 112.16382706878622,
             "throughputUnit": "GB/s"
           },
           {
@@ -145,8 +145,8 @@
             "id": "audio_ctc_asr",
             "label": "Audio CTC ASR (B=8, mel=80, T=128, D=256, AdamW)",
             "device": "metal",
-            "meanMs": 1.2110334,
-            "throughput": 845558.8425554573,
+            "meanMs": 1.1537416999999999,
+            "throughput": 887547.0133392944,
             "throughputUnit": "frames/s"
           },
           {
@@ -228,8 +228,8 @@
             "id": "pinn_2nd_order",
             "label": "2nd-Order PDE PINN (N=64, 2x32 tanh MLP, AdamW)",
             "device": "cpu",
-            "meanMs": 0.2517722003782789,
-            "throughput": 3971.8443835242138,
+            "meanMs": 0.2500916675974925,
+            "throughput": 3998.5338560317005,
             "throughputUnit": "steps/s"
           }
         ]
@@ -304,5 +304,183 @@
         ]
       }
     ]
+  },
+  "comparison": {
+    "cpu": [
+      {
+        "id": "gemm_1024",
+        "label": "FP32 GEMM (1024x1024x1024)",
+        "tensaMs": 1.1848694,
+        "pytorchMs": 1.1800388650347788,
+        "tensaThroughput": 1.812422236577297,
+        "pytorchThroughput": 1.8198414574563255,
+        "unit": "TFLOP/s",
+        "speedup": 0.9959231498718584
+      },
+      {
+        "id": "gemm_2048",
+        "label": "FP32 GEMM (2048x2048x2048)",
+        "tensaMs": 9.258055666666666,
+        "pytorchMs": 9.127500001341105,
+        "tensaThroughput": 1.8556670863252176,
+        "pytorchThroughput": 1.8822097158560132,
+        "unit": "TFLOP/s",
+        "speedup": 0.9858981550742212
+      },
+      {
+        "id": "fused_8op_1m",
+        "label": "Fused 8-Op Elementwise Chain (1M FP32)",
+        "tensaMs": 0.4343847,
+        "pytorchMs": 0.7268152665346861,
+        "tensaThroughput": 28.967208099180286,
+        "pytorchThroughput": 17.31239364301314,
+        "unit": "GB/s",
+        "speedup": 1.6732064148085466
+      },
+      {
+        "id": "transformer_4l_s128",
+        "label": "Causal Transformer 4L (B=4, S=128, D=256, AdamW)",
+        "tensaMs": 18.0808875,
+        "pytorchMs": 20.532029191963375,
+        "tensaThroughput": 28317.194053665782,
+        "pytorchThroughput": 24936.648745872935,
+        "unit": "tokens/s",
+        "speedup": 1.1355653416881983
+      },
+      {
+        "id": "transformer_4l_s256_d512",
+        "label": "Causal Transformer 4L (B=4, S=256, D=512, AdamW)",
+        "tensaMs": 80.1994916,
+        "pytorchMs": 78.98408342152834,
+        "tensaThroughput": 12768.16073981197,
+        "pytorchThroughput": 12964.637375546134,
+        "unit": "tokens/s",
+        "speedup": 0.9848451884890544
+      },
+      {
+        "id": "dit_flow_matching_4l",
+        "label": "2D DiT Flow Matching 4L (B=8, 3x32x32, D=256, AdamW)",
+        "tensaMs": 16.9085167,
+        "pytorchMs": 17.90480420459062,
+        "tensaThroughput": 473.13434655093073,
+        "pytorchThroughput": 446.8074550599597,
+        "unit": "images/s",
+        "speedup": 1.0589222296826675
+      },
+      {
+        "id": "audio_ctc_asr",
+        "label": "Audio CTC ASR (B=8, mel=80, T=128, D=256, AdamW)",
+        "tensaMs": 5.0534459,
+        "pytorchMs": 4.824887495487928,
+        "tensaThroughput": 202634.00860786895,
+        "pytorchThroughput": 212232.92790922278,
+        "unit": "frames/s",
+        "speedup": 0.954771771770215
+      },
+      {
+        "id": "pinn_2nd_order",
+        "label": "2nd-Order PDE PINN (N=64, 2x32 tanh MLP, AdamW)",
+        "tensaMs": 0.1357125,
+        "pytorchMs": 0.2500916675974925,
+        "tensaThroughput": 7368.518006815879,
+        "pytorchThroughput": 3998.5338560317005,
+        "unit": "steps/s",
+        "speedup": 1.8428049560467348
+      }
+    ],
+    "metal": [
+      {
+        "id": "gemm_1024",
+        "label": "FP32 GEMM (1024x1024x1024)",
+        "tensaMs": 0.4309972,
+        "pytorchMs": 0.5262416632225116,
+        "tensaThroughput": 4.982593037727391,
+        "pytorchThroughput": 4.08079366967943,
+        "unit": "TFLOP/s",
+        "speedup": 1.2209862691045594
+      },
+      {
+        "id": "gemm_2048",
+        "label": "FP32 GEMM (2048x2048x2048)",
+        "tensaMs": 2.420861,
+        "pytorchMs": 2.5683055088544884,
+        "tensaThroughput": 7.096594634718804,
+        "pytorchThroughput": 6.689184415471872,
+        "unit": "TFLOP/s",
+        "speedup": 1.0609058136152751
+      },
+      {
+        "id": "fused_8op_1m",
+        "label": "Fused 8-Op Elementwise Chain (1M FP32)",
+        "tensaMs": 0.11218333333333333,
+        "pytorchMs": 0.3668485985447963,
+        "tensaThroughput": 112.16382706878622,
+        "pytorchThroughput": 34.30001382017952,
+        "unit": "GB/s",
+        "speedup": 3.2700811042471813
+      },
+      {
+        "id": "transformer_4l_s128",
+        "label": "Causal Transformer 4L (B=4, S=128, D=256, AdamW)",
+        "tensaMs": 3.6931208,
+        "pytorchMs": 4.919845913536847,
+        "tensaThroughput": 138636.1366787677,
+        "pytorchThroughput": 104068.2999016785,
+        "unit": "tokens/s",
+        "speedup": 1.3321649033351
+      },
+      {
+        "id": "transformer_4l_s256_d512",
+        "label": "Causal Transformer 4L (B=4, S=256, D=512, AdamW)",
+        "tensaMs": 17.156425000000002,
+        "pytorchMs": 20.835058391094208,
+        "tensaThroughput": 59686.094276633965,
+        "pytorchThroughput": 49147.93041509791,
+        "unit": "tokens/s",
+        "speedup": 1.2144172454980688
+      },
+      {
+        "id": "dit_flow_matching_4l",
+        "label": "2D DiT Flow Matching 4L (B=8, 3x32x32, D=256, AdamW)",
+        "tensaMs": 3.1040042,
+        "pytorchMs": 5.345200002193451,
+        "tensaThroughput": 2577.3161002810502,
+        "pytorchThroughput": 1496.6699088372986,
+        "unit": "images/s",
+        "speedup": 1.7220337531094356
+      },
+      {
+        "id": "audio_ctc_asr",
+        "label": "Audio CTC ASR (B=8, mel=80, T=128, D=256, AdamW)",
+        "tensaMs": 1.1537416999999999,
+        "pytorchMs": 2.1648041903972626,
+        "tensaThroughput": 887547.0133392944,
+        "pytorchThroughput": 473021.9964199562,
+        "unit": "frames/s",
+        "speedup": 1.876333489894023
+      },
+      {
+        "id": "pinn_2nd_order",
+        "label": "2nd-Order PDE PINN (N=64, 2x32 tanh MLP, AdamW)",
+        "tensaMs": 0.4920430666666667,
+        "pytorchMs": 1.0535916701580088,
+        "tensaThroughput": 2032.3424263946542,
+        "pytorchThroughput": 949.1343072691799,
+        "unit": "steps/s",
+        "speedup": 2.1412590513581238
+      }
+    ]
+  },
+  "longContextFlashAttnMetal4Nax": {
+    "s512_b4_h8_d64_causal": {
+      "naxFa2Ms": 1.519,
+      "stridedBmmMs": 2.57,
+      "speedup": 1.69
+    },
+    "s1024_b2_h8_d128_causal": {
+      "naxFa2Ms": 3.995,
+      "stridedBmmMs": 6.475,
+      "speedup": 1.62
+    }
   }
 }
