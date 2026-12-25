@@ -9,6 +9,7 @@ pub mod encoders;
 pub mod error;
 pub mod pipeline;
 pub mod sr512;
+pub mod train;
 pub mod unet;
 pub mod weights;
 
@@ -18,5 +19,8 @@ pub use encoders::{ContentEncoder, ContentFeatures, StyleEncoder};
 pub use error::{FontDiffuserError, Result};
 pub use pipeline::{CachedStyleBank, FontDiffuserPipeline, u8_gray_to_norm_rgb_nchw};
 pub use sr512::UniversalBladeSR512;
+pub use train::{
+    FontDiffuserLoraTrainer, GlyphPair, LoraTrainConfig, LoraTrainDataset, LoraTrainStepReport,
+};
 pub use unet::FontDiffuserUNet;
 pub use weights::{CpuTensor, GpuConv2d, GpuGroupNorm, GpuLayerNorm, GpuLinear, WeightStore};

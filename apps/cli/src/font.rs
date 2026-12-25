@@ -4,6 +4,8 @@
 //! `UniversalBladeSR512` natively on Apple Metal or NVIDIA CUDA with zero Python runtime.
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "font")]
+use std::collections::BTreeMap;
 use std::{
     io::{self, Write},
     path::{Path, PathBuf},
@@ -16,7 +18,10 @@ use clap::{Args, Subcommand};
 #[cfg(feature = "font")]
 use image::{GrayImage, imageops::FilterType};
 #[cfg(feature = "font")]
-use tensa_fontdiffuser::{FontDiffuserConfig, FontDiffuserPipeline, GenerateConfig};
+use tensa_fontdiffuser::{
+    FontDiffuserConfig, FontDiffuserLoraTrainer, FontDiffuserPipeline, GenerateConfig, GlyphPair,
+    LoraTrainConfig, LoraTrainDataset,
+};
 
 /// Top-level `tensa font` subcommand arguments.
 #[derive(Debug, Args)]
@@ -32,6 +37,60 @@ pub enum FontMode {
     /// Generate calligraphy glyphs (96px diffusion + optional 512px blade super-resolution)
     /// directly on the local GPU with zero Python.
     Generate(FontGenerateArgs),
+    /// Train a zero-Python Rank-`r` LoRA adapter (`unet` + `style_encoder`) natively on Apple
+    /// Metal or NVIDIA CUDA and export a Stage 9 compatible `.safetensors` file.
+    Train(FontTrainArgs),
+}
+
+/// CLI options for `tensa font train`.
+#[derive(Debug, Args)]
+pub struct FontTrainArgs {
+    /// Path to unified FP32 base checkpoint (`fontdiffuser_base_fp32.safetensors`).
+    #[arg(long)]
+    pub base: PathBuf,
+    /// Directory of content glyph images (paired by matching filename with `--target-dir`).
+    #[arg(long)]
+    pub content_dir: PathBuf,
+    /// Directory of target master / handwriting glyph images.
+    #[arg(long)]
+    pub target_dir: PathBuf,
+    /// Optional style reference directory (defaults to `--target-dir` when omitted).
+    #[arg(long)]
+    pub style_dir: Option<PathBuf>,
+    /// Optional root directory of anti-forgetting replay fonts (each subdirectory contains
+    /// `content/` and `target/` glyph images).
+    #[arg(long)]
+    pub replay_dir: Option<PathBuf>,
+    /// Output `.safetensors` path for the trained EMA LoRA adapter.
+    #[arg(long)]
+    pub out: PathBuf,
+    /// LoRA adapter rank (default `32`).
+    #[arg(long, default_value_t = 32)]
+    pub rank: usize,
+    /// LoRA alpha (`scale = alpha / rank`; default `32.0`).
+    #[arg(long, default_value_t = 32.0)]
+    pub alpha: f32,
+    /// Total optimizer steps (default `600`).
+    #[arg(long, default_value_t = 600)]
+    pub steps: usize,
+    /// Micro-batch size per GPU forward/backward pass (default `4`).
+    #[arg(long, default_value_t = 4)]
+    pub batch: usize,
+    /// Gradient accumulation micro-batches per optimizer step (default `4`, effective batch `16`).
+    #[arg(long, default_value_t = 4)]
+    pub grad_accum: usize,
+    /// Peak AdamW learning rate (default `1.5e-4`).
+    #[arg(long, default_value_t = 1.5e-4)]
+    pub lr: f32,
+    /// Deterministic RNG seed (default `77`).
+    #[arg(long, default_value_t = 77)]
+    pub seed: u64,
+    /// Log training telemetry every N steps (default `10`).
+    #[arg(long, default_value_t = 10)]
+    pub log_every: usize,
+    /// Export FP32 LoRA weights instead of compact FP16.
+    #[arg(long)]
+    pub fp32: bool,
 }
 
 /// CLI options for `tensa font generate`.
@@ -79,7 +138,177 @@ pub struct FontGenerateArgs {
 pub fn run_font(args: FontArgs) -> Result<()> {
     match args.mode {
         FontMode::Generate(gen_args) => run_font_generate(gen_args),
+        FontMode::Train(train_args) => run_font_train(train_args),
     }
+}
+
+#[cfg(not(feature = "font"))]
+fn run_font_train(_args: FontTrainArgs) -> Result<()> {
+    bail!("`tensa` was built without the `font` feature; rebuild with `--features font`");
+}
+
+#[cfg(feature = "font")]
+#[allow(clippy::disallowed_methods)]
+fn run_font_train(args: FontTrainArgs) -> Result<()> {
+    if args.batch == 0 || args.grad_accum == 0 || args.steps == 0 || args.rank == 0 {
+        bail!("--batch, --grad-accum, --steps, and --rank must all be >= 1");
+    }
+    let cfg = FontDiffuserConfig::default();
+    let res = cfg.resolution;
+
+    let master_pairs = load_glyph_pairs(&args.content_dir, &args.target_dir, res)?;
+    if master_pairs.is_empty() {
+        bail!(
+            "no matching content/target image pairs found between {} and {}",
+            args.content_dir.display(),
+            args.target_dir.display()
+        );
+    }
+
+    let style_dir = args.style_dir.as_deref().unwrap_or(&args.target_dir);
+    let style_paths = collect_image_paths(style_dir, None)?;
+    if style_paths.is_empty() {
+        bail!("no style images found in {}", style_dir.display());
+    }
+    let mut style_refs_u8 = Vec::with_capacity(style_paths.len());
+    for p in &style_paths {
+        style_refs_u8.push(load_gray_square_u8(p, res)?);
+    }
+
+    let mut replay_fonts = Vec::new();
+    if let Some(ref replay_root) = args.replay_dir {
+        for entry in std::fs::read_dir(replay_root)
+            .with_context(|| format!("failed to read replay root {}", replay_root.display()))?
+        {
+            let entry = entry?;
+            let sub = entry.path();
+            if sub.is_dir() {
+                let rc = sub.join("content");
+                let rt = sub.join("target");
+                if rc.is_dir() && rt.is_dir() {
+                    let pairs = load_glyph_pairs(&rc, &rt, res)?;
+                    if pairs.len() >= 2 {
+                        replay_fonts.push(pairs);
+                    }
+                }
+            }
+        }
+    }
+
+    let dataset = LoraTrainDataset {
+        master_pairs,
+        style_refs_u8,
+        replay_fonts,
+    };
+
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    let dev = Arc::new(
+        tensa::metal::MetalContext::new().context("failed to initialize Metal GPU context")?,
+    );
+    #[cfg(feature = "cuda")]
+    let dev = Arc::new(
+        tensa::cuda::CudaContext::new(0).context("failed to initialize CUDA GPU context")?,
+    );
+    #[cfg(not(any(target_os = "macos", feature = "cuda")))]
+    bail!("no GPU backend compiled; enable Apple Metal (macOS) or `--features cuda`");
+
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
+    {
+        let train_cfg = LoraTrainConfig {
+            rank: args.rank,
+            alpha: args.alpha,
+            steps: args.steps,
+            micro_batch: args.batch,
+            grad_accum: args.grad_accum,
+            lr: args.lr,
+            seed: args.seed,
+            export_fp16: !args.fp32,
+            ..LoraTrainConfig::default()
+        };
+
+        let t_load = Instant::now();
+        let mut trainer = FontDiffuserLoraTrainer::load(dev, &args.base, cfg, train_cfg)
+            .with_context(|| {
+                format!(
+                    "failed to initialize LoRA trainer from {}",
+                    args.base.display()
+                )
+            })?;
+        let load_ms = t_load.elapsed().as_millis();
+        let total_params = trainer.lora_bank().total_params();
+        let n_adapters = trainer.lora_bank().params.len();
+
+        let mut stdout = io::stdout().lock();
+        writeln!(
+            stdout,
+            "Loaded FontDiffuser LoRA trainer ({n_adapters} adapters, {:.2}M trainable params, \
+             pairs={}, refs={}, replay_fonts={}) in {load_ms}ms",
+            total_params as f64 / 1e6,
+            dataset.master_pairs.len(),
+            dataset.style_refs_u8.len(),
+            dataset.replay_fonts.len(),
+        )?;
+        let _ = stdout.flush();
+        drop(stdout);
+
+        let log_every = args.log_every.max(1);
+        let t_train = Instant::now();
+        let last = trainer
+            .train_and_export(&dataset, &args.out, |rep| {
+                if rep.step == 1 || rep.step % log_every == 0 || rep.step == args.steps {
+                    let sps = (rep.step as f64) / t_train.elapsed().as_secs_f64().max(1e-3);
+                    let mut out = io::stdout().lock();
+                    let _ = writeln!(
+                        out,
+                        "[step {:4}/{}] loss={:.4} (mse={:.4} off={:.4}) gnorm={:.3} lr={:.2e} | \
+                         {:.2} step/s",
+                        rep.step,
+                        args.steps,
+                        rep.loss,
+                        rep.mse_loss,
+                        rep.offset_loss,
+                        rep.grad_norm,
+                        rep.lr,
+                        sps
+                    );
+                }
+            })
+            .context("FontDiffuser LoRA training failed")?;
+
+        let total_s = t_train.elapsed().as_secs_f64();
+        let mut out = io::stdout().lock();
+        writeln!(
+            out,
+            "Exported EMA LoRA adapter -> {} (final_loss={:.4}, elapsed={total_s:.1}s)",
+            args.out.display(),
+            last.loss,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(feature = "font")]
+fn load_glyph_pairs(content_dir: &Path, target_dir: &Path, size: usize) -> Result<Vec<GlyphPair>> {
+    let c_paths = collect_image_paths(content_dir, None)?;
+    let t_paths = collect_image_paths(target_dir, None)?;
+    let mut t_map: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for p in t_paths {
+        if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+            t_map.insert(stem.to_owned(), p);
+        }
+    }
+    let mut pairs = Vec::new();
+    for cp in c_paths {
+        if let Some(stem) = cp.file_stem().and_then(|s| s.to_str())
+            && let Some(tp) = t_map.get(stem)
+        {
+            pairs.push(GlyphPair {
+                content_u8: load_gray_square_u8(&cp, size)?,
+                target_u8: load_gray_square_u8(tp, size)?,
+            });
+        }
+    }
+    Ok(pairs)
 }
 
 #[cfg(not(feature = "font"))]
