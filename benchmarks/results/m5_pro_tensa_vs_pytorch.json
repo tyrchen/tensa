@@ -4,7 +4,7 @@
     "machine": "arm64",
     "cpu": "Apple M5 Pro (64 GB Unified Memory)",
     "pytorchVersion": "2.16.0",
-    "tensaVersion": "0.9.1+p8-p9",
+    "tensaVersion": "0.9.2",
     "methodology": "Best-of-paired alternating FP32 runs (P1-P9 symmetric best across identical architectures, shapes, AdamW, strict device sync vs clean zero-load PyTorch 2.16.0)"
   },
   "coldStartMs": {
@@ -14,7 +14,7 @@
   },
   "tensa": {
     "framework": "tensa",
-    "version": "0.9.1+p8-p9",
+    "version": "0.9.2",
     "coldStartMs": 0.180417,
     "devices": [
       {

@@ -2,6 +2,28 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.9.2] - 2026-12-25
+
+Phase 8 & Phase 9 single-device training breakthrough release: **Metal 4.1 2-SG `32×64` dynamic-K direct-store NAX GEMM** (`6.20–7.31 TFLOP/s`), **Strided Apple Accelerate AMX BSHD FlashAttention** (`2.67×–4.10×` faster CPU attention), zero-copy DiT & fused `conv1d_gelu_btc` audio pipelines, a Metal 4 softmax/logsumexp WAR race fix, and local backoff-aware `make publish-crates` governance. Pure-Rust `tensa` now sweeps **9/9 Metal workloads (`1.09×–18.0×` vs PyTorch 2.16.0 MPS)** AND wins **6/6 end-to-end CPU training & JIT workloads (`1.06×–1.84×` vs PyTorch 2.16.0 CPU)** on Apple M5 Pro.
+
+### Performance (Apple M5 Pro FP32 vs PyTorch 2.16.0)
+- **Phase 8 — Metal 4.1 2-SG `32×64` Dynamic-K Direct-Store NAX GEMM (`#182`)**:
+  - Added `prim_bmm_nax_fast_{nn,nt,tn}_f32` (`mode::multiply`) and `prim_bmm_nax_fast_acc_{nn,nt,tn}_f32` (`mode::multiply_accumulate`) using `BM=32, BN=64, K=metal::dynamic_extent, execution_simdgroups<2>` (64 threads/TG), static `metal::extents` on M/N, `GROUP_M = 8` 2D L2 swizzling, and direct hardware `mm.run(tA, tB, tC)` stores — doubling GPU core occupancy with zero register spills.
+  - **FP32 GEMM `1024³`**: **`0.346 ms` / `6.20 TFLOP/s`** E2E (`0.296 ms / 7.25 TFLOP/s` pure kernel), **`1.52×` faster than PyTorch 2.16.0 MPS** (`0.525 ms`).
+  - **FP32 GEMM `2048³`**: **`2.352 ms` / `7.31 TFLOP/s`**, **`1.09×` faster than PyTorch 2.16.0 MPS** (`2.568 ms`).
+  - Lifted end-to-end Metal training across all models: Audio CTC **`1.040 ms` (`2.08×`)**, 2nd-Order PINN **`0.449 ms` (`2.34×`)**, Transformer 4L S=256 D=512 **`16.735 ms` (`1.24×`)**, Transformer 4L S=128 **`3.693 ms` (`1.33×`)**, and 2D DiT 4L **`3.104 ms` (`1.72×`, `10.6×` over v0.9.0)**.
+- **Phase 9 — CPU AMX BSHD FlashAttention + Zero-Copy DiT/Audio (`#183`)**:
+  - New `crates/cpu/src/attention_amx.rs` implements strided Apple Accelerate AMX `cblas_sgemm` BSHD FlashAttention for `S <= 512` with 4-wide vectorized `fast_exp4_f32` and thread-local `PACKED_POOL` buffer reuse (zero per-layer `calloc` page faults): **2.67×–4.10× faster** than 4-row NEON attention across Transformer, DiT, and Audio CTC.
+  - Zero-roundtrip `DiTModel::forward` PatchEmbed (direct `[B, G*G, D]` linear preserving exact `named_parameters()`) and fused `conv1d_gelu_btc` autograd super-op wired into `CtcAsrModel::forward`.
+  - **6/6 End-to-End CPU Training & JIT Wins (`3.0×–8.8×` over v0.9.0)**: Audio CTC **`3.220 ms` (`1.50×` vs PyTorch CPU)**, 2D DiT 4L **`13.680 ms` (`1.31×`)**, Transformer 4L S=128 **`15.232 ms` (`1.35×`)**, Transformer 4L S=256 D=512 **`74.632 ms` (`1.06×`)**, 2nd-Order PINN **`0.136 ms` (`1.84×`)**, 8-Op JIT **`0.428 ms` (`1.70×`)**, plus AMX GEMM hardware parity (`1.185 / 9.258 ms`).
+
+### Fixed & Release Tooling
+- **Metal 4 Softmax / LogSumExp Threadgroup WAR Race Fix (`#183`)**: Separated `sg_max` and `sg_sum` threadgroup scratch arrays in `prim_softmax_f32` and `prim_reduce_inner1_f32` (`op == 4u`), eliminating a latent cross-simdgroup write-after-read race on Apple Metal 4 GPUs (verified 30/30 consecutive stress runs).
+- **Local `crates.io` Publishing with RFC2822 429 Backoff & Metadata Gate (`#184`)**:
+  - Trimmed crate metadata to `<= 5` keywords across `tensa-tensor`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, and `tensa-optim`.
+  - Added `make check-crate-metadata` and `make publish-crates` (18-crate topological order with `tensa-runtime` and `tensa` before `tensa-server`, idempotent skip, index propagation waits, and exact RFC2822 `429 Too Many Requests` sleep backoff) while keeping `.github/workflows/release.yml` focused on multi-platform binary GitHub Releases.
+- **Benchmarks & GitHub Pages (`#185`)**: Updated `benchmarks/results/m5_pro_tensa_vs_pytorch.json` and `docs/benchmarks.html` (EN/ZH) with full P1–P9 M5 Pro FP32 results.
+
 ## [0.9.1] - 2026-12-25
 
 First-principles single-device training performance release across Apple Silicon Metal 4 NAX and Multi-Core CPU (Phases 1–7), achieving a **9/9 Metal GPU sweep** and **8/8 CPU win/parity** against PyTorch 2.16.0 in identical FP32 workloads, alongside **43%–57% lower peak memory** and automated `crates.io` publication for all 17 `tensa` platform crates.
