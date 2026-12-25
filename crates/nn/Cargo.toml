@@ -2,7 +2,7 @@
 name = "tensa-nn"
 description = "PyTorch-ergonomic neural network modules, Parameter/StateDict Safetensors mapping, initializers, and Transformer/ResNet/DiT/UNet blocks"
 categories = ["science"]
-keywords = ["tensa", "nn", "deep-learning", "transformer", "dit", "unet"]
+keywords = ["tensa", "nn", "deep-learning", "transformer", "dit"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

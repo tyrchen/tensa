@@ -2,7 +2,7 @@
 name = "tensa-tensor"
 description = "Backend-neutral multi-dimensional Tensor, GPU/CPU CachingAllocator, deterministic Philox RNG, and 45+ PrimOps across CPU, Metal, and CUDA"
 categories = ["science"]
-keywords = ["tensa", "tensor", "gpu", "metal", "cuda", "cpu"]
+keywords = ["tensa", "tensor", "gpu", "metal", "cuda"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

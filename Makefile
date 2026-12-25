@@ -252,6 +252,110 @@ check-boundaries-static:
 check-lifecycle: check-boundaries-static
 	@cargo test -p tensa --test lifecycle_closure -- --test-threads=1
 
+# Validate crates.io server-side metadata constraints (<= 5 keywords, <= 5 categories) before publish.
+check-crate-metadata:
+	@python3 -c 'import glob, sys, tomllib; \
+	bad = []; \
+	[bad.append((p, len(pkg.get("keywords", [])), len(pkg.get("categories", [])))) \
+	 for p in sorted(glob.glob("crates/*/Cargo.toml")) \
+	 for pkg in [tomllib.load(open(p, "rb")).get("package", {})] \
+	 if pkg.get("publish", True) is not False and (len(pkg.get("keywords", [])) > 5 or len(pkg.get("categories", [])) > 5)]; \
+	bad and (print("crates.io metadata limit violation (max 5 keywords/categories):", bad, file=sys.stderr) or sys.exit(1)); \
+	print("crates.io metadata gate OK: all publishable crates have <= 5 keywords/categories")'
+
+define PUBLISH_CRATES_PY
+import datetime
+import email.utils
+import os
+import re
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.request
+
+version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
+dry = os.environ.get("DRY_RUN", "") in ("1", "true", "yes")
+crates = [
+    "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
+    "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-tensor", "tensa-autograd",
+    "tensa-nn", "tensa-graph", "tensa-optim", "tensa-import", "tensa-vision-train",
+    "tensa-lm-train", "tensa", "tensa-server",
+]
+
+def is_published(crate: str) -> bool:
+    req = urllib.request.Request(
+        f"https://crates.io/api/v1/crates/{crate}/{version}",
+        headers={"User-Agent": "tensa-publish-crates"},
+    )
+    try:
+        return urllib.request.urlopen(req, timeout=15).status == 200
+    except Exception:
+        return False
+
+for crate in crates:
+    if not dry and is_published(crate):
+        print(f"SKIP {crate}@{version} (already on crates.io)", flush=True)
+        continue
+    attempt = 0
+    while True:
+        attempt += 1
+        ts = datetime.datetime.now().strftime("%H:%M:%S")
+        cmd = ["cargo", "publish", "-p", crate, "--locked"] + (
+            ["--dry-run"] if dry else ["--no-verify"]
+        )
+        print(f"[{ts}] Publishing {crate}@{version} (attempt {attempt})...", flush=True)
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        out = (p.stdout or "") + "\n" + (p.stderr or "")
+        if p.returncode == 0 or "already exists" in out:
+            print(f"OK {crate}@{version}", flush=True)
+            break
+        m = re.search(
+            r"try again after ([A-Za-z]{3}, [0-9]{2} [A-Za-z]{3} [0-9]{4} [0-9:]{8} GMT)",
+            out,
+        )
+        if m:
+            dt = email.utils.parsedate_to_datetime(m.group(1))
+            wait_s = max(
+                15,
+                int((dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()) + 10,
+            )
+            print(
+                f"429 rate-limited for {crate}; sleeping {wait_s}s until after {m.group(1)}...",
+                flush=True,
+            )
+            time.sleep(wait_s)
+        elif "429" in out or "Too Many Requests" in out:
+            wait_s = min(630, 60 * attempt)
+            print(f"429 rate-limited for {crate}; backoff sleeping {wait_s}s...", flush=True)
+            time.sleep(wait_s)
+        elif (
+            "failed to select a version" in out
+            or "no matching package" in out
+            or "failed to get" in out
+        ) and attempt <= 8:
+            wait_s = min(90, 20 * attempt)
+            print(f"Waiting {wait_s}s for crates.io index propagation before {crate}...", flush=True)
+            time.sleep(wait_s)
+        else:
+            print(out, file=sys.stderr, flush=True)
+            sys.exit(1)
+    if not dry:
+        for _ in range(18):
+            if is_published(crate):
+                break
+            time.sleep(5)
+
+print(f"All {len(crates)} tensa crates processed for v{version}.", flush=True)
+endef
+export PUBLISH_CRATES_PY
+
+# Publish all 18 public tensa-* / tensa crates locally in topological order with automatic
+# idempotency, sparse-index propagation waits, and RFC2822 429 rate-limit backoff.
+# Pass DRY_RUN=1 to verify packaging without uploading.
+publish-crates: check-crate-metadata
+	@DRY_RUN="$(DRY_RUN)" python3 -u -c "$$PUBLISH_CRATES_PY"
+
 release:
 	@cargo release tag --execute
 	@git cliff -o CHANGELOG.md
@@ -262,4 +366,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-boundaries-static check-lifecycle release update-submodule
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule

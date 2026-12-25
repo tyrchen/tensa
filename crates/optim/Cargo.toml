@@ -2,7 +2,7 @@
 name = "tensa-optim"
 description = "PyTorch-compatible Optimizers (AdamW FP32/Q8, SGD, Muon, Adafactor, Lion, RMSProp, L-BFGS, EMA), LR Schedulers, and 16+ Cross-Modal Loss Functions"
 categories = ["science"]
-keywords = ["tensa", "optimizer", "adamw", "muon", "lbfgs", "ctc"]
+keywords = ["tensa", "optimizer", "adamw", "muon", "lbfgs"]
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
