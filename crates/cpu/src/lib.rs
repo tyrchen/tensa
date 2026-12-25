@@ -7,6 +7,8 @@
 //! - Runtime-dispatched `pulp` SIMD kernels for reductions, norms, activations, and AdamW
 
 pub mod attention;
+#[cfg(all(target_os = "macos", feature = "accelerate"))]
+pub(crate) mod attention_amx;
 pub mod batch;
 pub mod buffer;
 pub mod context;

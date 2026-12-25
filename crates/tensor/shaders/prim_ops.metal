@@ -533,10 +533,11 @@ kernel void prim_reduce_inner1_f32(
             lsum += precise::exp(src[base + r] - rmax);
         }
         float ss = simd_sum(lsum);
-        if (lane == 0u) sg_val[sg] = ss;
+        threadgroup float sg_sum[4];
+        if (lane == 0u) sg_sum[sg] = ss;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (sg == 0u) {
-            float tot = simd_sum((lane < 4u) ? sg_val[lane] : 0.0f);
+            float tot = simd_sum((lane < 4u) ? sg_sum[lane] : 0.0f);
             if (lane == 0u) dst[o] = rmax + precise::log(tot);
         }
     }
@@ -551,7 +552,8 @@ kernel void prim_softmax_f32(
 ) {
     if (r >= p.rows) return;
     ulong base = ulong(r) * ulong(p.cols);
-    threadgroup float sg_buf[8];
+    threadgroup float sg_max[8];
+    threadgroup float sg_sum[8];
     uint lane = tid & 31u;
     uint sg = tid >> 5;
 
@@ -560,28 +562,28 @@ kernel void prim_softmax_f32(
         lmax = max(lmax, src[base + j]);
     }
     float sm = simd_max(lmax);
-    if (lane == 0u) sg_buf[sg] = sm;
+    if (lane == 0u) sg_max[sg] = sm;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float m = simd_max((lane < 8u) ? sg_buf[lane] : -INFINITY);
-        if (lane == 0u) sg_buf[0] = m;
+        float m = simd_max((lane < 8u) ? sg_max[lane] : -INFINITY);
+        if (lane == 0u) sg_max[0] = m;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rmax = sg_buf[0];
+    float rmax = sg_max[0];
 
     float lsum = 0.0f;
     for (uint j = tid; j < p.cols; j += 256u) {
         lsum += precise::exp(src[base + j] - rmax);
     }
     float ss = simd_sum(lsum);
-    if (lane == 0u) sg_buf[sg] = ss;
+    if (lane == 0u) sg_sum[sg] = ss;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0u) {
-        float tot = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = tot;
+        float tot = simd_sum((lane < 8u) ? sg_sum[lane] : 0.0f);
+        if (lane == 0u) sg_sum[0] = tot;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rsum = sg_buf[0];
+    float rsum = sg_sum[0];
     float lse = rmax + precise::log(rsum);
     float inv_sum = 1.0f / rsum;
 

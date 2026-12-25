@@ -561,6 +561,37 @@ pub fn sdpa_bshd_fwd_f32(
     if batch == 0 || h_q == 0 || s_q == 0 || s_kv == 0 || d == 0 {
         return;
     }
+    #[cfg(all(target_os = "macos", feature = "accelerate"))]
+    if s_q <= crate::attention_amx::AMX_MAX_SEQ
+        && s_kv <= crate::attention_amx::AMX_MAX_SEQ
+        && s_q.saturating_mul(s_kv).saturating_mul(d) >= crate::attention_amx::AMX_MIN_WORK
+    {
+        crate::attention_amx::sdpa_bshd_fwd_amx_f32(
+            q, k, v, o, lse, batch, h_q, h_kv, s_q, s_kv, d, is_causal, scale,
+        );
+        return;
+    }
+    sdpa_bshd_fwd_neon_f32(
+        q, k, v, o, lse, batch, h_q, h_kv, s_q, s_kv, d, is_causal, scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_bshd_fwd_neon_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    o: &mut [f32],
+    lse: &mut [f32],
+    batch: usize,
+    h_q: usize,
+    h_kv: usize,
+    s_q: usize,
+    s_kv: usize,
+    d: usize,
+    is_causal: bool,
+    scale: f32,
+) {
     let rep = h_q / h_kv;
     let q_row_stride = h_q * d;
     let kv_row_stride = h_kv * d;
@@ -731,6 +762,40 @@ pub fn sdpa_bshd_bwd_f32(
     if batch == 0 || heads == 0 || s_q == 0 || s_kv == 0 || d == 0 {
         return;
     }
+    #[cfg(all(target_os = "macos", feature = "accelerate"))]
+    if s_q <= crate::attention_amx::AMX_MAX_SEQ
+        && s_kv <= crate::attention_amx::AMX_MAX_SEQ
+        && s_q.saturating_mul(s_kv).saturating_mul(d) >= crate::attention_amx::AMX_MIN_WORK
+    {
+        crate::attention_amx::sdpa_bshd_bwd_amx_f32(
+            q, k, v, o, d_o, lse, dq, dk, dv, batch, heads, s_q, s_kv, d, is_causal, scale,
+        );
+        return;
+    }
+    sdpa_bshd_bwd_neon_f32(
+        q, k, v, o, d_o, lse, dq, dk, dv, batch, heads, s_q, s_kv, d, is_causal, scale,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sdpa_bshd_bwd_neon_f32(
+    q: &[f32],
+    k: &[f32],
+    v: &[f32],
+    o: &[f32],
+    d_o: &[f32],
+    lse: &[f32],
+    dq: &mut [f32],
+    dk: &mut [f32],
+    dv: &mut [f32],
+    batch: usize,
+    heads: usize,
+    s_q: usize,
+    s_kv: usize,
+    d: usize,
+    is_causal: bool,
+    scale: f32,
+) {
     let row_stride = heads * d;
     let q_batch_stride = s_q * row_stride;
     let kv_batch_stride = s_kv * row_stride;

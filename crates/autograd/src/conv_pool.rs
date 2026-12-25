@@ -546,6 +546,115 @@ pub fn conv1d<B: PrimBackend>(
     )
 }
 
+/// Fused 1D convolution (`groups == 1`) + optional Bias + GeLU directly returning `[N, L_out,
+/// C_out]` without intermediate `[N, C_out, L_out] <-> [N, L_out, C_out]` transpose copies.
+///
+/// # Errors
+/// Propagates shape or execution errors.
+pub fn conv1d_gelu_btc<B: PrimBackend>(
+    x: &Variable<B>,
+    weight: &Variable<B>,
+    bias: Option<&Variable<B>>,
+    cfg: Conv1dConfig,
+) -> Result<Variable<B>> {
+    if cfg.groups != 1 || x.rank() != 3 || weight.rank() != 3 {
+        return conv1d(x, weight, bias, cfg)?.gelu()?.transpose(1, 2);
+    }
+    let (batch, c_in, l_in) = (x.dims()[0], x.dims()[1], x.dims()[2]);
+    let (c_out, w_in, k) = (weight.dims()[0], weight.dims()[1], weight.dims()[2]);
+    if w_in != c_in {
+        return Err(AutogradError::InvalidGrad(format!(
+            "conv1d_gelu_btc invalid c_in={c_in} vs weight in={w_in}"
+        )));
+    }
+    let l_out = conv_out_len(l_in, k, cfg.stride, cfg.padding, cfg.dilation)?;
+    let x4 = x.data().contiguous()?.reshape([batch, c_in, 1, l_in])?;
+    let col_t = x4.im2col_2d(
+        1,
+        k,
+        1,
+        l_out,
+        1,
+        cfg.stride,
+        0,
+        cfg.padding,
+        1,
+        cfg.dilation,
+    )?;
+    let col_bt = col_t.transpose(0, 1)?.contiguous()?;
+    let w2d = weight.data().contiguous()?.reshape([c_out, c_in * k])?;
+    let (pre2d, act2d) = if let Some(b) = bias {
+        col_bt.linear_nt_bias_gelu(&w2d, &b.data().contiguous()?)?
+    } else {
+        let pre = col_bt.matmul_transposed(&w2d, false, true)?;
+        let act = pre.gelu()?;
+        (pre, act)
+    };
+    let out = act2d.reshape([batch, l_out, c_out])?;
+
+    let mut parents = vec![x.clone(), weight.clone()];
+    let has_bias = bias.is_some();
+    if let Some(b) = bias {
+        parents.push(b.clone());
+    }
+    let needs_grad = is_grad_enabled() && parents.iter().any(Variable::requires_grad);
+    let gnode = needs_grad.then(|| {
+        let x_req = x.requires_grad();
+        let w_req = weight.requires_grad();
+        let b_req = bias.is_some_and(Variable::requires_grad);
+        let x_dims = x.dims().to_vec();
+        let w_dims = weight.dims().to_vec();
+        Arc::new(GradNode::new("conv1d_gelu_btc", parents, move |g_out| {
+            let g2d = g_out.data().contiguous()?.reshape([batch * l_out, c_out])?;
+            let dpre = g2d.gelu_bwd(&pre2d)?;
+            let gx = if x_req {
+                let d_col_bt = dpre.matmul_transposed(&w2d, false, false)?;
+                let d_col = d_col_bt.transpose(0, 1)?.contiguous()?;
+                let dx = d_col
+                    .col2im_2d(
+                        batch,
+                        c_in,
+                        1,
+                        l_in,
+                        1,
+                        k,
+                        1,
+                        l_out,
+                        1,
+                        cfg.stride,
+                        0,
+                        cfg.padding,
+                        1,
+                        cfg.dilation,
+                    )?
+                    .reshape(x_dims.clone())?;
+                Some(Variable::constant(dx))
+            } else {
+                None
+            };
+            let gw = if w_req {
+                Some(Variable::constant(
+                    dpre.matmul_transposed(&col_bt, true, false)?
+                        .reshape(w_dims.clone())?,
+                ))
+            } else {
+                None
+            };
+            let mut out_grads = vec![gx, gw];
+            if has_bias {
+                let gb = if b_req {
+                    Some(Variable::constant(dpre.sum_dim(0, false)?))
+                } else {
+                    None
+                };
+                out_grads.push(gb);
+            }
+            Ok(out_grads)
+        }))
+    });
+    Ok(Variable::from_op(out, gnode))
+}
+
 /// Differentiable 2D convolution `[N, C_in, H, W]` with `[C_out, C_in/G, K_h, K_w]`.
 ///
 /// # Errors

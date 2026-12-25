@@ -743,6 +743,65 @@ fn run_core_autograd_suite<B: PrimBackend + TrainBackend>(
             &gw1r.grad().expect("dw1_r").to_vec_f32()?,
             tol,
         )?;
+
+        // 9g. Fused `conv1d_gelu_btc` vs unfused `conv1d().gelu().transpose(1, 2)`.
+        let (cb, ci, co, cl, ck) = (3_usize, 16_usize, 24_usize, 21_usize, 3_usize);
+        let cfg = tensa_autograd::Conv1dConfig {
+            stride: 2,
+            padding: 1,
+            dilation: 1,
+            groups: 1,
+        };
+        let cxv: Vec<f32> = (0..cb * ci * cl)
+            .map(|i| ((i as f32) * 0.041).sin() * 0.4)
+            .collect();
+        let cwv: Vec<f32> = (0..co * ci * ck)
+            .map(|i| ((i as f32) * 0.059).cos() * 0.2)
+            .collect();
+        let cbv: Vec<f32> = (0..co).map(|i| ((i as f32) * 0.09).sin() * 0.1).collect();
+        let cxf = Variable::param(Tensor::from_slice_f32(dev, &cxv, [cb, ci, cl])?);
+        let cwf = Variable::param(Tensor::from_slice_f32(dev, &cwv, [co, ci, ck])?);
+        let cbf = Variable::param(Tensor::from_slice_f32(dev, &cbv, [co])?);
+        let cyf = tensa_autograd::conv1d_gelu_btc(&cxf, &cwf, Some(&cbf), cfg)?;
+        let dout_v: Vec<f32> = (0..cyf.numel())
+            .map(|i| ((i as f32) * 0.029).cos() * 0.3)
+            .collect();
+        let dout_t = Tensor::from_slice_f32(dev, &dout_v, cyf.dims().to_vec())?;
+        cyf.backward_with_grad(dout_t.clone())?;
+
+        let cxr = Variable::param(Tensor::from_slice_f32(dev, &cxv, [cb, ci, cl])?);
+        let cwr = Variable::param(Tensor::from_slice_f32(dev, &cwv, [co, ci, ck])?);
+        let cbr = Variable::param(Tensor::from_slice_f32(dev, &cbv, [co])?);
+        let cyr = tensa_autograd::conv1d(&cxr, &cwr, Some(&cbr), cfg)?
+            .gelu()?
+            .transpose(1, 2)?
+            .contiguous()?;
+        cyr.backward_with_grad(dout_t)?;
+
+        assert_parity(
+            &format!("{label}:conv1d_gelu_btc_y"),
+            &cyf.data().to_vec_f32()?,
+            &cyr.data().to_vec_f32()?,
+            tol,
+        )?;
+        assert_parity(
+            &format!("{label}:conv1d_gelu_btc_dx"),
+            &cxf.grad().expect("dx").to_vec_f32()?,
+            &cxr.grad().expect("dx_r").to_vec_f32()?,
+            tol,
+        )?;
+        assert_parity(
+            &format!("{label}:conv1d_gelu_btc_dw"),
+            &cwf.grad().expect("dw").to_vec_f32()?,
+            &cwr.grad().expect("dw_r").to_vec_f32()?,
+            tol,
+        )?;
+        assert_parity(
+            &format!("{label}:conv1d_gelu_btc_db"),
+            &cbf.grad().expect("db").to_vec_f32()?,
+            &cbr.grad().expect("db_r").to_vec_f32()?,
+            tol,
+        )?;
     }
 
     Ok(())

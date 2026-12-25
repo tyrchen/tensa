@@ -205,13 +205,17 @@ impl<B: PrimBackend> DiTModel<B> {
         let p = self.cfg.patch_size;
         let d = self.cfg.hidden_size;
 
-        // [B, D, G, G] -> [B, D, G*G] -> [B, G*G, D]
-        let mut tok = self
-            .patch_embed
-            .forward(x)?
-            .reshape([b, d, g * g])?
-            .transpose(1, 2)?
-            .contiguous()?
+        // Direct zero-roundtrip PatchEmbed: `[B, C, H, W]` -> `[B, G*G, C*P*P] @ W^T + b` ->
+        // `[B, G*G, D]` (100% mathematically equivalent to stride-P Conv2d without `[B, D, G, G]`
+        // <-> `[B, G*G, D]` transpose copies).
+        let patches = x
+            .reshape([b, c, g, p, g, p])?
+            .permute(&[0, 2, 4, 1, 3, 5])?
+            .reshape([b, g * g, c * p * p])?;
+        let w2d = self.patch_embed.weight.var().reshape([d, c * p * p])?;
+        let bias_var = self.patch_embed.bias.as_ref().map(Parameter::var);
+        let mut tok = patches
+            .linear(&w2d, bias_var.as_ref())?
             .add(&self.pos_embed.var())?;
 
         let cond = self
