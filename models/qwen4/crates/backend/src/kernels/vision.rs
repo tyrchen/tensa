@@ -3,8 +3,9 @@
 use tensa_core::{Backend, BackendError, KernelEncoder, KernelLibrary, Result};
 
 use crate::params::{
-    IndexerMropeParams, QsaMropeParams, QsaRopeOffsetParams, VisionAttnParams, VisionGemmParams,
-    VisionNormParams, VisionPosInterpParams, VisionRope2dParams, VisionScatterParams,
+    IndexerMropeParams, IndexerRopeOffsetParams, QsaMropeParams, QsaRopeOffsetParams,
+    VisionAttnParams, VisionGemmParams, VisionNormParams, VisionPosInterpParams,
+    VisionRope2dParams, VisionScatterParams,
 };
 
 /// Compiled Metal / CUDA pipelines for Qwen4's Vision Tower and 3D Interleaved MRoPE.
@@ -20,6 +21,8 @@ pub(crate) struct VisionKernels<B: Backend> {
     qsa_qk_rope_offset_kv: B::Kernel,
     indexer_update_mrope: B::Kernel,
     indexer_prep_q_mrope: B::Kernel,
+    indexer_update_rope_offset: B::Kernel,
+    indexer_prep_q_rope_offset: B::Kernel,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -36,6 +39,9 @@ impl<B: Backend> VisionKernels<B> {
             qsa_qk_rope_offset_kv: lib.kernel("qsa_qk_norm_rope_offset_kv_write_native")?,
             indexer_update_mrope: lib.kernel("qsa_indexer_update_blocks_mrope_native")?,
             indexer_prep_q_mrope: lib.kernel("qsa_indexer_prep_q_mrope_native")?,
+            indexer_update_rope_offset: lib
+                .kernel("qsa_indexer_update_blocks_rope_offset_native")?,
+            indexer_prep_q_rope_offset: lib.kernel("qsa_indexer_prep_q_rope_offset_native")?,
         })
     }
 
@@ -347,6 +353,60 @@ impl<B: Backend> VisionKernels<B> {
         batch.set_buffer(2, pos_ids_3d)?;
         batch.set_buffer(3, q_idx_out)?;
         batch.set_bytes(4, &params)?;
+        let tg_y = (b.n_heads as usize).min(4);
+        batch.dispatch_threadgroups(
+            (1, (b.n_heads as usize).div_ceil(tg_y), b.s as usize),
+            (32, tg_y, 1),
+        )
+    }
+
+    pub(crate) fn indexer_update_blocks_rope_offset(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        pending_k: B::View<'_>,
+        block_keys: B::View<'_>,
+        params: IndexerRopeOffsetParams,
+    ) -> Result<()> {
+        let b = params.base;
+        if b.s == 0 || b.r == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexer_update_blocks_rope_offset_native",
+                reason: "zero s or r".to_owned(),
+            });
+        }
+        let prev_blocks = b.prev_offset / b.r;
+        let new_blocks = b.n_blocks.saturating_sub(prev_blocks);
+        batch.set_kernel(&self.indexer_update_rope_offset)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, k_norm_w)?;
+        batch.set_buffer(2, pending_k)?;
+        batch.set_buffer(3, block_keys)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups((1, (new_blocks.max(1)) as usize, 1), (32, 1, 1))
+    }
+
+    pub(crate) fn indexer_prep_q_rope_offset(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        q_idx_out: B::View<'_>,
+        params: IndexerRopeOffsetParams,
+    ) -> Result<()> {
+        let b = params.base;
+        if b.s == 0 || b.n_heads == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "qsa_indexer_prep_q_rope_offset_native",
+                reason: "zero s or n_heads".to_owned(),
+            });
+        }
+        batch.set_kernel(&self.indexer_prep_q_rope_offset)?;
+        batch.set_buffer(0, proj_all)?;
+        batch.set_buffer(1, q_norm_w)?;
+        batch.set_buffer(2, q_idx_out)?;
+        batch.set_bytes(3, &params)?;
         let tg_y = (b.n_heads as usize).min(4);
         batch.dispatch_threadgroups(
             (1, (b.n_heads as usize).div_ceil(tg_y), b.s as usize),

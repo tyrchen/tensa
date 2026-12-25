@@ -118,6 +118,17 @@ struct IndexerMropeParams {
     uint mrope_w;
 };
 
+struct IndexerRopeOffsetParams {
+    IndexerBaseParams base;
+    int rope_delta;
+    uint straddle_block;
+    int straddle_pos_t;
+    int straddle_pos_h;
+    int straddle_pos_w;
+    uint mrope_h;
+    uint mrope_w;
+};
+
 static inline float vision_gelu_tanh(float x) {
     // PyTorch `gelu(approximate="tanh")`: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
     // Clamp `inner` to [-15, 15] so Metal fast-math `tanh` never overflows `exp(2*inner) -> NaN`.
@@ -1285,6 +1296,147 @@ kernel void qsa_indexer_prep_q_mrope_native(
 
     uint ax = mrope_axis_for_pair(lane, pm.mrope_h, pm.mrope_w);
     float pos = float(pos_ids_3d[ax * p.S + s]);
+    float angle = pos * exp2(float(lane) * p.log_theta_inv);
+    float cv;
+    float sv = sincos(angle, cv);
+
+    device bfloat* dst =
+        q_idx_out + (size_t(s) * size_t(p.n_heads) + size_t(h)) * size_t(p.head_dim);
+    dst[lane]       = bfloat(n0 * cv - n1 * sv);
+    dst[lane + 32u] = bfloat(n0 * sv + n1 * cv);
+    dst[lane + 64u] = bfloat(n2);
+    dst[lane + 96u] = bfloat(n3);
+}
+
+// ---------------------------------------------------------------------------
+// 8c. QSA Indexer Block Update with Decoupled Logical Offset + Straddling 3D Anchor
+//     Preserves exact 3D `(T, H, W)` rotation for `straddle_block` (a block whose 0th token
+//     originated inside multimodal prefill) and applies 1D shifted logical position
+//     `int(block_idx * r) + rope_delta` for all subsequent post-image blocks.
+//     Grid: (32, max(new_blocks, 1), 1), Threadgroup: (32, 1, 1).
+// ---------------------------------------------------------------------------
+
+kernel void qsa_indexer_update_blocks_rope_offset_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* k_norm_w [[buffer(1)]],
+    device bfloat* pending_k [[buffer(2)]],
+    device bfloat* block_keys [[buffer(3)]],
+    constant IndexerRopeOffsetParams& po [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    IndexerBaseParams p = po.base;
+    uint prev_blocks = p.prev_offset / p.r;
+    uint new_blocks = p.n_blocks - prev_blocks;
+    uint k_col_off = p.idx_off + p.n_heads * p.head_dim;
+    uint elems = p.head_dim >> 5;
+
+    uint b_rel = gid.y;
+    if (b_rel < new_blocks) {
+        uint block_idx = prev_blocks + b_rel;
+        uint first_tok = block_idx * p.r;
+        float pooled[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        float inv_r = 1.0f / float(p.r);
+
+        for (uint j = 0u; j < p.r; ++j) {
+            uint global_t = first_tok + j;
+            const device bfloat* src_ptr;
+            if (global_t < p.prev_offset) {
+                uint pend_slot = global_t - prev_blocks * p.r;
+                src_ptr = pending_k + size_t(pend_slot) * size_t(p.head_dim);
+            } else {
+                uint local_s = global_t - p.prev_offset;
+                src_ptr = proj_all + size_t(local_s) * size_t(p.in_stride) + k_col_off;
+            }
+            for (uint i = 0u; i < elems; ++i) {
+                pooled[i] += float(src_ptr[lane + i * 32u]) * inv_r;
+            }
+        }
+
+        float sq = 0.0f;
+        for (uint i = 0u; i < elems; ++i) {
+            sq = fma(pooled[i], pooled[i], sq);
+        }
+        float inv_rms = rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps);
+
+        device bfloat* dst = block_keys + size_t(block_idx) * size_t(p.head_dim);
+        float n0 = pooled[0] * inv_rms * float(k_norm_w[lane]);
+        float n1 = pooled[1] * inv_rms * float(k_norm_w[lane + 32u]);
+        float n2 = pooled[2] * inv_rms * float(k_norm_w[lane + 64u]);
+        float n3 = pooled[3] * inv_rms * float(k_norm_w[lane + 96u]);
+
+        float pos;
+        if (block_idx == po.straddle_block) {
+            uint ax = mrope_axis_for_pair(lane, po.mrope_h, po.mrope_w);
+            int p3 = (ax == 0u) ? po.straddle_pos_t
+                   : ((ax == 1u) ? po.straddle_pos_h : po.straddle_pos_w);
+            pos = float(p3);
+        } else {
+            pos = float(int(first_tok) + po.rope_delta);
+        }
+        float angle = pos * exp2(float(lane) * p.log_theta_inv);
+        float cv;
+        float sv = sincos(angle, cv);
+        dst[lane]       = bfloat(n0 * cv - n1 * sv);
+        dst[lane + 32u] = bfloat(n0 * sv + n1 * cv);
+        dst[lane + 64u] = bfloat(n2);
+        dst[lane + 96u] = bfloat(n3);
+    }
+
+    if (b_rel == 0u) {
+        uint new_offset = p.prev_offset + p.S;
+        uint tail_start = p.n_blocks * p.r;
+        uint tail_len = new_offset - tail_start;
+        for (uint j = 0u; j < tail_len; ++j) {
+            uint global_t = tail_start + j;
+            if (global_t >= p.prev_offset) {
+                uint local_s = global_t - p.prev_offset;
+                const device bfloat* src_ptr =
+                    proj_all + size_t(local_s) * size_t(p.in_stride) + k_col_off;
+                device bfloat* dst_p = pending_k + size_t(j) * size_t(p.head_dim);
+                for (uint i = 0u; i < elems; ++i) {
+                    dst_p[lane + i * 32u] = src_ptr[lane + i * 32u];
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8d. QSA Indexer Query Prep with Decoupled 1D Logical Position (`prev_offset + s + rope_delta`)
+//     Grid: (32, n_heads, S), Threadgroup: (32, 4, 1).
+// ---------------------------------------------------------------------------
+
+kernel void qsa_indexer_prep_q_rope_offset_native(
+    const device bfloat* proj_all [[buffer(0)]],
+    const device bfloat* q_norm_w [[buffer(1)]],
+    device bfloat* q_idx_out [[buffer(2)]],
+    constant IndexerRopeOffsetParams& po [[buffer(3)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    IndexerBaseParams p = po.base;
+    uint h = gid.y;
+    uint s = gid.z;
+    if (h >= p.n_heads || s >= p.S) {
+        return;
+    }
+
+    const device bfloat* qh =
+        proj_all + size_t(s) * size_t(p.in_stride) + p.idx_off + size_t(h) * size_t(p.head_dim);
+    float x0 = float(qh[lane]);
+    float x1 = float(qh[lane + 32u]);
+    float x2 = float(qh[lane + 64u]);
+    float x3 = float(qh[lane + 96u]);
+    float sq = fma(x0, x0, fma(x1, x1, fma(x2, x2, x3 * x3)));
+    float inv_rms = rsqrt(simd_sum(sq) / float(p.head_dim) + p.eps);
+
+    float n0 = x0 * inv_rms * float(q_norm_w[lane]) * p.scale;
+    float n1 = x1 * inv_rms * float(q_norm_w[lane + 32u]) * p.scale;
+    float n2 = x2 * inv_rms * float(q_norm_w[lane + 64u]) * p.scale;
+    float n3 = x3 * inv_rms * float(q_norm_w[lane + 96u]) * p.scale;
+
+    float pos = float(int(p.prev_offset + s) + po.rope_delta);
     float angle = pos * exp2(float(lane) * p.log_theta_inv);
     float cv;
     float sv = sincos(angle, cv);

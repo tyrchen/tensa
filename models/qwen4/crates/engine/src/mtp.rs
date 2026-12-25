@@ -848,6 +848,7 @@ impl<B: Backend> MtpHead<B> {
             out_draft,
             None,
             0,
+            (None, [0, 0, 0]),
             None,
         )
     }
@@ -936,6 +937,7 @@ impl<B: Backend> MtpHead<B> {
             out_draft,
             draft_vocab_limit,
             0,
+            (None, [0, 0, 0]),
             None,
         )
     }
@@ -966,6 +968,7 @@ impl<B: Backend> MtpHead<B> {
         out_draft: Option<B::View<'_>>,
         draft_vocab_limit: Option<u32>,
         rope_delta: i32,
+        straddle_anchor: (Option<u32>, [i32; 3]),
         mm_qsa: Option<MultimodalQsaView<'_, B>>,
     ) -> Result<()> {
         self.encode_step_inner(
@@ -983,6 +986,7 @@ impl<B: Backend> MtpHead<B> {
             out_draft,
             draft_vocab_limit,
             rope_delta,
+            straddle_anchor,
             mm_qsa,
         )
     }
@@ -1004,6 +1008,7 @@ impl<B: Backend> MtpHead<B> {
         out_draft: Option<B::View<'_>>,
         draft_vocab_limit: Option<u32>,
         rope_delta: i32,
+        straddle_anchor: (Option<u32>, [i32; 3]),
         mm_qsa: Option<MultimodalQsaView<'_, B>>,
     ) -> Result<()> {
         let d = tc.hidden_size;
@@ -1108,7 +1113,16 @@ impl<B: Backend> MtpHead<B> {
         if let Mixer::Qsa(qsa) = &self.layer.mixer {
             if mm_qsa.is_some() || rope_delta != 0 {
                 encode_qsa_block_with_mrope(
-                    batch, pipes, tc, qsa, mtp_cache, scratch, s, rope_delta, mm_qsa,
+                    batch,
+                    pipes,
+                    tc,
+                    qsa,
+                    mtp_cache,
+                    scratch,
+                    s,
+                    rope_delta,
+                    straddle_anchor,
+                    mm_qsa,
                 )?;
             } else if let Some((ctx, host_tok_idx_buf, q4_accum_buf)) = nvme_ctx {
                 encode_qsa_block_nvme(

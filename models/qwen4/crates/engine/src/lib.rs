@@ -72,8 +72,8 @@ pub use snapshot::{
     list_cache_snapshots, load_cache_snapshot, save_cache_snapshot, validate_snapshot_name,
 };
 pub use vision::{
-    DEFAULT_VISION_EMBED_CACHE_BYTES, Qwen4VisionTower, VisionEmbedCache, VisionEmbedKey,
-    compute_chunk_block_pos0, detect_vision_prefix, normalize_patch_embed_weight,
+    DEFAULT_VISION_EMBED_CACHE_BYTES, MultimodalPrefillOutcome, Qwen4VisionTower, VisionEmbedCache,
+    VisionEmbedKey, compute_chunk_block_pos0, detect_vision_prefix, normalize_patch_embed_weight,
 };
 pub use vision_preprocess::{
     MAX_ASPECT_RATIO, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, PreparedQwen4Image,

@@ -22,11 +22,12 @@ use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
     CommandList, DFlashCaptureParams, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
     GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerMropeParams, IndexerParams,
-    KernelEncoder, MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork,
-    Placement, PleGateParams, PleHashParams, QsaDenseIdxParams, QsaMropeParams, QsaParams,
-    QsaRemapParams, QsaRopeOffsetParams, QuantWeight, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt,
-    Qwen4WeightsExt, RequantParams, ResidencySet, SafetensorsRepo, SpecTreeMetaW8,
-    SpecTreeSampleW8, TreeDeltaPenaltyParams, VisionScatterParams, should_requantize_shared_tensor,
+    IndexerRopeOffsetParams, KernelEncoder, MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat,
+    MxfpWeight, PendingWork, Placement, PleGateParams, PleHashParams, QsaDenseIdxParams,
+    QsaMropeParams, QsaParams, QsaRemapParams, QsaRopeOffsetParams, QuantWeight, Qwen4Backend,
+    Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, RequantParams, ResidencySet, SafetensorsRepo,
+    SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams, VisionScatterParams,
+    should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
@@ -2693,6 +2694,30 @@ impl<B: Backend> Qwen4Model<B> {
         )
     }
 
+    /// Resets a recycled [`ModelCache`] into a contiguous (non-paged) QSA layout for multimodal
+    /// sessions (`clade:DES-508`), reallocating if the recycled cache was paged.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU memset or allocation errors.
+    pub fn reset_contiguous_cache(
+        &self,
+        cache: &mut ModelCache<B>,
+        required_ctx: u32,
+    ) -> Result<()> {
+        if cache.is_paged() {
+            *cache = self.new_contiguous_cache(required_ctx)?;
+            return Ok(());
+        }
+        cache.reset_in_place(
+            &*self.ctx,
+            &self.pipes,
+            &self.config.text_config,
+            required_ctx,
+            self.eos_token_id,
+        )
+    }
+
     /// Resets a recycled [`ModelCache`] in place for [`Self::prefill_batched_sampled`], skipping
     /// all 60 GDN `cuMemsetD8Async` calls when varlen batched GDN prefill (`zero_init = 1`) is
     /// available (`clade:RFC-132`).
@@ -2972,6 +2997,22 @@ impl<B: Backend> Qwen4Model<B> {
                 self.gdn_state_dtype,
             );
         }
+        ModelCache::new_with_gdn_dtype(
+            &*self.ctx,
+            &self.config.text_config,
+            max_ctx,
+            self.eos_token_id,
+            self.gdn_state_dtype,
+        )
+    }
+
+    /// Allocates a fresh contiguous (non-paged) 40-layer GPU cache for up to `max_ctx` tokens,
+    /// bypassing [`Self::should_use_paged_kv`] for multimodal MRoPE sessions (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU allocation errors.
+    pub fn new_contiguous_cache(&self, max_ctx: u32) -> Result<ModelCache<B>> {
         ModelCache::new_with_gdn_dtype(
             &*self.ctx,
             &self.config.text_config,
@@ -11769,7 +11810,15 @@ impl<B: Backend> Qwen4Model<B> {
         // 2. All 40 Decoder Layers inside ONE concurrent command list (splitting only when a
         //    `PagedQ4Nvme` layer has spilled cold pages to NVMe)!
         let rope_delta = cache.rope_delta;
+        let straddle_anchor = (cache.pending_pos_0_block, cache.pending_pos_0);
         let mm_qsa = mm.map(|m| m.qsa);
+        if (mm_qsa.is_some() || rope_delta != 0) && cache.is_paged() {
+            return Err(EngineError::InvalidInput(
+                "multimodal MRoPE / rope_delta requires contiguous LayerCache::Qsa; paged KV \
+                 caches are not supported for vision sessions"
+                    .to_owned(),
+            ));
+        }
         let host_tok_idx_buf = &mut cache.host_tok_idx_buf;
         let q4_accum_buf = &mut cache.q4_accum_buf;
         for (li, (layer, lcache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
@@ -12203,6 +12252,7 @@ impl<B: Backend> Qwen4Model<B> {
                             scratch,
                             s,
                             rope_delta,
+                            straddle_anchor,
                             mm_qsa,
                         )?;
                     }
@@ -16098,7 +16148,18 @@ pub(crate) fn encode_qsa_block<B: Backend>(
     scratch: &Scratch<B>,
     s: u32,
 ) -> Result<()> {
-    encode_qsa_block_with_mrope(batch, pipes, tc, qsa, qcache, scratch, s, 0, None)
+    encode_qsa_block_with_mrope(
+        batch,
+        pipes,
+        tc,
+        qsa,
+        qcache,
+        scratch,
+        s,
+        0,
+        (None, [0, 0, 0]),
+        None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -16111,6 +16172,7 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
     scratch: &Scratch<B>,
     s: u32,
     rope_delta: i32,
+    straddle_anchor: (Option<u32>, [i32; 3]),
     mm_qsa: Option<MultimodalQsaView<'_, B>>,
 ) -> Result<()> {
     match qcache {
@@ -16255,17 +16317,30 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
                 }
             } else if rope_delta != 0 {
                 // 1D decode or post-image text continuation with shifted MRoPE position
-                // (`rope_pos_base = *offset as i32 + rope_delta`).
+                // (`rope_pos_base = *offset as i32 + rope_delta`) and logical-coordinate sparse
+                // indexer (preserving the exact 3D `(T, H, W)` anchor of a straddling prefill
+                // block, `clade:DES-508`).
                 let rope_pos_base = i32::try_from(*offset)
                     .unwrap_or(0)
                     .saturating_add(rope_delta);
-                pipes.qsa_indexer_update(
+                let sec = tc.rope_parameters.mrope_section;
+                let idx_op = IndexerRopeOffsetParams {
+                    base: idx_p,
+                    rope_delta,
+                    straddle_block: straddle_anchor.0.unwrap_or(u32::MAX),
+                    straddle_pos_t: straddle_anchor.1[0],
+                    straddle_pos_h: straddle_anchor.1[1],
+                    straddle_pos_w: straddle_anchor.1[2],
+                    mrope_h: sec[1],
+                    mrope_w: sec[2],
+                };
+                pipes.qsa_indexer_update_blocks_rope_offset(
                     batch,
                     in_proj_v,
                     qsa.idx_k_norm.view(),
                     pending_k.view(),
                     block_keys.view(),
-                    idx_p,
+                    idx_op,
                 )?;
                 pipes.qsa_qk_rope_offset_kv(
                     batch,
@@ -16286,12 +16361,12 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
                     let q_idx_v = a.view(scratch.k_buf)?;
                     let scores_v = a.view(scratch.idx_scores)?;
                     let tok_idx_v = a.view(scratch.idx_tok_ids)?;
-                    pipes.qsa_indexer_prep_q(
+                    pipes.qsa_indexer_prep_q_rope_offset(
                         batch,
                         in_proj_v,
                         qsa.idx_q_norm.view(),
                         q_idx_v,
-                        idx_p,
+                        idx_op,
                     )?;
                     batch.barrier()?;
                     pipes.qsa_indexer_score(batch, q_idx_v, block_keys.view(), scores_v, idx_p)?;
@@ -16385,6 +16460,13 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             page_table,
             offset,
         } => {
+            if mm_qsa.is_some() || rope_delta != 0 {
+                return Err(EngineError::InvalidInput(
+                    "multimodal MRoPE / rope_delta requires contiguous LayerCache::Qsa; paged \
+                     BF16 KV is not supported for vision sessions"
+                        .to_owned(),
+                ));
+            }
             if (s as usize) > MAX_PAGED_WRITE_SLOTS {
                 return Err(EngineError::InvalidInput(format!(
                     "paged QSA step width s={s} exceeds \
@@ -16592,6 +16674,13 @@ pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
             offset,
             ..
         } => {
+            if mm_qsa.is_some() || rope_delta != 0 {
+                return Err(EngineError::InvalidInput(
+                    "multimodal MRoPE / rope_delta requires contiguous LayerCache::Qsa; paged Q4 \
+                     KV is not supported for vision sessions"
+                        .to_owned(),
+                ));
+            }
             if (s as usize) > MAX_PAGED_WRITE_SLOTS {
                 return Err(EngineError::InvalidInput(format!(
                     "paged Q4 QSA step width s={s} exceeds \

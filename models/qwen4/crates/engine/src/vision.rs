@@ -14,9 +14,12 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, atomic::AtomicBool},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Instant,
 };
 
@@ -34,7 +37,7 @@ use crate::{
     error::{EngineError, Result},
     model::{GenReport, Qwen4Model},
     mrope::{MropePositions, compute_mrope_positions, compute_vision_grid_metadata},
-    mtp::SamplingConfig,
+    mtp::{GrammarDriver, MaskAction, SamplingConfig},
     session::{StreamSession, StreamStepOutcome},
     vision_preprocess::PreparedQwen4Image,
 };
@@ -441,19 +444,53 @@ impl<B: Backend> Qwen4VisionTower<B> {
     /// # Errors
     ///
     /// Propagates validation and GPU backend errors.
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
     pub fn encode_images_with_quantum<F: FnMut()>(
         &self,
         ctx: &B,
         pipes: &Qwen4Kernels<B>,
         images: &[PreparedQwen4Image],
         layers_per_quantum: usize,
-        mut on_quantum: F,
+        on_quantum: F,
     ) -> Result<B::Buffer> {
+        let Some(buf) = self.encode_images_with_quantum_cancellable(
+            ctx,
+            pipes,
+            images,
+            layers_per_quantum,
+            None,
+            on_quantum,
+        )?
+        else {
+            return Err(EngineError::InvalidInput(
+                "vision encoding cancelled unexpectedly".to_owned(),
+            ));
+        };
+        Ok(buf)
+    }
+
+    /// Cancellable variant of [`Self::encode_images_with_quantum`] checking `cancel` before start
+    /// and between layer quanta, returning `Ok(None)` immediately on cancellation.
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation and GPU backend errors.
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub fn encode_images_with_quantum_cancellable<F: FnMut()>(
+        &self,
+        ctx: &B,
+        pipes: &Qwen4Kernels<B>,
+        images: &[PreparedQwen4Image],
+        layers_per_quantum: usize,
+        cancel: Option<&AtomicBool>,
+        mut on_quantum: F,
+    ) -> Result<Option<B::Buffer>> {
         if images.is_empty() {
             return Err(EngineError::InvalidInput(
                 "encode_images requires at least one image".to_owned(),
             ));
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(None);
         }
 
         let grids_thw: Vec<[u32; 3]> = images
@@ -679,11 +716,27 @@ impl<B: Backend> Qwen4VisionTower<B> {
             )?;
             batch.barrier()?;
 
-            // Cooperative yield between layer quanta when requested.
+            // Cooperative yield and cancellation check between layer quanta when requested.
             let is_last = l_idx + 1 == self.blocks.len();
             if !is_last && (l_idx + 1).is_multiple_of(quantum) {
                 batch.commit_and_wait()?;
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    if scratch.capacity_patches <= MAX_CACHED_SCRATCH_PATCHES
+                        && let Ok(mut guard) = self.cached_scratch.lock()
+                    {
+                        *guard = Some(scratch);
+                    }
+                    return Ok(None);
+                }
                 on_quantum();
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    if scratch.capacity_patches <= MAX_CACHED_SCRATCH_PATCHES
+                        && let Ok(mut guard) = self.cached_scratch.lock()
+                    {
+                        *guard = Some(scratch);
+                    }
+                    return Ok(None);
+                }
                 batch = ctx.begin_batch()?;
             }
         }
@@ -745,7 +798,7 @@ impl<B: Backend> Qwen4VisionTower<B> {
         {
             *guard = Some(scratch);
         }
-        Ok(out_buf)
+        Ok(Some(out_buf))
     }
 }
 
@@ -1021,6 +1074,30 @@ impl<B: Backend> Qwen4Model<B> {
         )
     }
 
+    /// Cancellable variant of [`Self::encode_images_with_quantum`] returning `Ok(None)` if
+    /// `cancel` triggers before or between ViT layer quanta.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] if vision is unavailable or GPU encoding fails.
+    pub fn encode_images_with_quantum_cancellable<F: FnMut()>(
+        &self,
+        images: &[PreparedQwen4Image],
+        layers_per_quantum: usize,
+        cancel: Option<&AtomicBool>,
+        on_quantum: F,
+    ) -> Result<Option<B::Buffer>> {
+        let tower = self.vision.get_or_load(&self.ctx)?;
+        tower.encode_images_with_quantum_cancellable(
+            &self.ctx,
+            &self.pipes,
+            images,
+            layers_per_quantum,
+            cancel,
+            on_quantum,
+        )
+    }
+
     /// Encodes one or more preprocessed images and returns the merged BF16 visual embeddings on
     /// host (`[sum(num_vision_tokens) * hidden_size]`) for Vision Embedding LRU caching.
     ///
@@ -1057,7 +1134,96 @@ impl<B: Backend> Qwen4Model<B> {
         sampling: &SamplingParams,
         chunk_size: usize,
     ) -> Result<(u32, f64)> {
+        let (tok_opt, secs) = self.prefill_with_visual_embeds_with_grammar(
+            cache,
+            full_token_ids,
+            image_spans,
+            visual_embeds_bf16,
+            sampling,
+            chunk_size,
+            Option::<&mut ()>::None,
+        )?;
+        Ok((tok_opt.unwrap_or(0), secs))
+    }
+
+    /// Grammar-aware variant of [`Self::prefill_with_visual_embeds`] (`clade:DES-508`).
+    ///
+    /// Applies `grammar.next_mask()` before sampling the first token on the final prefill chunk
+    /// and commits the sampled first token into `grammar` (unless EOS, `max_tokens == 0`, or the
+    /// grammar already terminated with `MaskAction::Stop`, in which case `Ok((None, secs))` is
+    /// returned). Rejects paged KV caches with an explicit error instead of silently ignoring
+    /// 3D MRoPE coordinates.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] on paged KV cache, mismatched image spans, grammar errors,
+    /// capacity overflow, or GPU errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn prefill_with_visual_embeds_with_grammar<G: GrammarDriver>(
+        &self,
+        cache: &mut ModelCache<B>,
+        full_token_ids: &[u32],
+        image_spans: &[ImageSpanMeta],
+        visual_embeds_bf16: &[bf16],
+        sampling: &SamplingParams,
+        chunk_size: usize,
+        grammar: Option<&mut G>,
+    ) -> Result<(Option<u32>, f64)> {
+        let (outcome, secs) = self.prefill_with_visual_embeds_controlled(
+            cache,
+            full_token_ids,
+            image_spans,
+            visual_embeds_bf16,
+            sampling,
+            chunk_size,
+            grammar,
+            None,
+            || {},
+        )?;
+        match outcome {
+            MultimodalPrefillOutcome::FirstToken(tok) => Ok((Some(tok), secs)),
+            MultimodalPrefillOutcome::GrammarStopped | MultimodalPrefillOutcome::Cancelled => {
+                Ok((None, secs))
+            }
+        }
+    }
+
+    /// Full actor-controlled multimodal prefill (`clade:DES-508`): applies grammar masking +
+    /// first-token commit, seeds and applies prompt sampling penalty history, checks `cancel`
+    /// before every chunk, and invokes `on_chunk_yield` between chunks so concurrent decode
+    /// sessions are never starved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError`] on paged KV cache, mismatched image spans, grammar errors,
+    /// capacity overflow, or GPU errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn prefill_with_visual_embeds_controlled<G: GrammarDriver, F: FnMut()>(
+        &self,
+        cache: &mut ModelCache<B>,
+        full_token_ids: &[u32],
+        image_spans: &[ImageSpanMeta],
+        visual_embeds_bf16: &[bf16],
+        sampling: &SamplingParams,
+        chunk_size: usize,
+        mut grammar: Option<&mut G>,
+        cancel: Option<&AtomicBool>,
+        mut on_chunk_yield: F,
+    ) -> Result<(MultimodalPrefillOutcome, f64)> {
         let t0 = Instant::now();
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok((
+                MultimodalPrefillOutcome::Cancelled,
+                t0.elapsed().as_secs_f64(),
+            ));
+        }
+        if cache.is_paged() {
+            return Err(EngineError::InvalidInput(
+                "multimodal prefill requires a contiguous QSA cache; paged KV caches are not \
+                 supported for vision sessions"
+                    .to_owned(),
+            ));
+        }
         let tc = &self.config.text_config;
         let d = tc.hidden_size as usize;
         let merge = self.vision.config().map_or(2_u32, |c| c.spatial_merge_size);
@@ -1162,8 +1328,15 @@ impl<B: Backend> Qwen4Model<B> {
             None
         };
 
+        let mut grammar_stopped_at_zero = false;
         let mut offset_in_full = cached_prefix;
         while offset_in_full < full_token_ids.len() {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Ok((
+                    MultimodalPrefillOutcome::Cancelled,
+                    t0.elapsed().as_secs_f64(),
+                ));
+            }
             let end = (offset_in_full + chunk_cap).min(full_token_ids.len());
             let s = end - offset_in_full;
             let is_last = end == full_token_ids.len();
@@ -1261,6 +1434,37 @@ impl<B: Backend> Qwen4Model<B> {
                 None
             };
 
+            let gmask_buf = if is_last {
+                if let Some(drv) = grammar.as_deref_mut() {
+                    match drv.next_mask().map_err(EngineError::InvalidInput)? {
+                        MaskAction::Unconstrained => None,
+                        MaskAction::Bitmask(words) => {
+                            let mw = u32::try_from(words.len()).unwrap_or(0);
+                            Some((self.ctx.buffer_from_slice(&words)?, mw))
+                        }
+                        MaskAction::Stop => {
+                            grammar_stopped_at_zero = true;
+                            None
+                        }
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            let pen_bufs = if is_last && !grammar_stopped_at_zero && samp_cfg.has_penalties() {
+                let mut freq_map: HashMap<u32, u32> = HashMap::new();
+                for &id in full_token_ids {
+                    let entry = freq_map.entry(id).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+                self.build_penalty_bufs(&freq_map)?
+            } else {
+                None
+            };
+
             let mut batch = self.ctx.begin_batch()?;
             let mm = MultimodalChunkInput {
                 vis_scatter: vis_buf_opt
@@ -1282,10 +1486,12 @@ impl<B: Backend> Qwen4Model<B> {
                 None,
                 samp_cfg,
                 step_seed,
-                None,
-                None,
+                pen_bufs
+                    .as_ref()
+                    .map(|(ib, cb, n)| (ib.view(), cb.view(), *n)),
+                gmask_buf.as_ref().map(|(b, w)| (b.view(), *w)),
                 true,
-                is_last,
+                is_last && !grammar_stopped_at_zero,
                 None,
                 mm,
             )?;
@@ -1314,6 +1520,7 @@ impl<B: Backend> Qwen4Model<B> {
                         None,
                         None,
                         0,
+                        (None, [0, 0, 0]),
                         Some(MultimodalQsaView {
                             pos_ids_3d: p3b.view(),
                             block_pos0: bp0b.view(),
@@ -1341,6 +1548,7 @@ impl<B: Backend> Qwen4Model<B> {
                         None,
                         None,
                         0,
+                        (None, [0, 0, 0]),
                         Some(MultimodalQsaView {
                             pos_ids_3d: p3b.view(),
                             block_pos0: bp0b.view(),
@@ -1360,13 +1568,45 @@ impl<B: Backend> Qwen4Model<B> {
             batch.commit_and_wait()?;
             cache.pending_pos_0 = next_pending_pos_0;
             offset_in_full = end;
+            if !is_last {
+                on_chunk_yield();
+            }
         }
 
         cache.last_h = prev_h.take();
         cache.rope_delta = mrope.rope_delta;
+        cache.pending_pos_0_block = if !cache.processed_tokens.is_multiple_of(r) {
+            Some(cache.processed_tokens / r)
+        } else {
+            None
+        };
+        cache.mtp_pending_pos_0 = mtp_pending_pos_0;
+        cache.mtp_pending_pos_0_block = cache
+            .mtp_layer
+            .as_ref()
+            .and_then(crate::cache::LayerCache::qsa_offset)
+            .filter(|off| !off.is_multiple_of(r))
+            .map(|off| off / r);
+
+        if grammar_stopped_at_zero {
+            return Ok((
+                MultimodalPrefillOutcome::GrammarStopped,
+                t0.elapsed().as_secs_f64(),
+            ));
+        }
         let mut first_tok = [0_u32; 1];
         out_tok_buf.read_into(&mut first_tok)?;
-        Ok((first_tok[0], t0.elapsed().as_secs_f64()))
+        if sampling.max_tokens > 0
+            && let Some(drv) = grammar
+            && !self.config.all_eos_token_ids().contains(&first_tok[0])
+        {
+            drv.commit_token(first_tok[0])
+                .map_err(EngineError::InvalidInput)?;
+        }
+        Ok((
+            MultimodalPrefillOutcome::FirstToken(first_tok[0]),
+            t0.elapsed().as_secs_f64(),
+        ))
     }
 
     /// End-to-end greedy multimodal generation helper (`encode_images` ->
@@ -1392,7 +1632,7 @@ impl<B: Backend> Qwen4Model<B> {
         let eos_ids = self.config.all_eos_token_ids();
         let max_ctx = u32::try_from(token_ids.len() + max_new_tokens + 64)
             .map_err(|_| EngineError::InvalidInput("context length exceeds u32".to_owned()))?;
-        let mut cache = self.new_cache(max_ctx)?;
+        let mut cache = self.new_contiguous_cache(max_ctx)?;
         let mut sampling = SamplingParams::default();
         sampling.max_tokens = max_new_tokens.max(1);
 
@@ -1538,6 +1778,17 @@ impl<B: Backend> Qwen4Model<B> {
     }
 }
 
+/// Result of [`Qwen4Model::prefill_with_visual_embeds_controlled`] (`clade:DES-508`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MultimodalPrefillOutcome {
+    /// Prefill completed and sampled the first output token (already committed to grammar).
+    FirstToken(u32),
+    /// Grammar terminated before emitting any output token (`MaskAction::Stop`).
+    GrammarStopped,
+    /// Request cancellation flag fired before or between prefill chunks.
+    Cancelled,
+}
+
 /// Default memory budget (`128 MiB`) for [`VisionEmbedCache`] (holds ~32 1024x1024 images).
 pub const DEFAULT_VISION_EMBED_CACHE_BYTES: usize = 128 * 1024 * 1024;
 
@@ -1626,6 +1877,36 @@ impl VisionEmbedCache {
         images: &[PreparedQwen4Image],
         layers_per_quantum: usize,
     ) -> Result<Vec<bf16>> {
+        let Some(v) =
+            self.resolve_or_encode_with_yield(model, images, layers_per_quantum, None, || {})?
+        else {
+            return Err(EngineError::InvalidInput(
+                "vision embedding resolution cancelled unexpectedly".to_owned(),
+            ));
+        };
+        Ok(v)
+    }
+
+    /// Cancellable, cooperatively yielding variant of [`Self::resolve_or_encode`]
+    /// (`clade:DES-508`).
+    ///
+    /// Returns `Ok(None)` immediately if `cancel` fires before or between ViT layer quanta, and
+    /// invokes `on_quantum` between layer quanta so concurrent decode sessions keep streaming.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoding errors for uncached images.
+    pub fn resolve_or_encode_with_yield<B: Backend, F: FnMut()>(
+        &mut self,
+        model: &Qwen4Model<B>,
+        images: &[PreparedQwen4Image],
+        layers_per_quantum: usize,
+        cancel: Option<&AtomicBool>,
+        on_quantum: F,
+    ) -> Result<Option<Vec<bf16>>> {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Ok(None);
+        }
         let d = model.config().text_config.hidden_size as usize;
         let total_tokens: usize = images.iter().map(|im| im.num_vision_tokens).sum();
         let mut resolved: Vec<Option<Arc<Vec<bf16>>>> = Vec::with_capacity(images.len());
@@ -1648,7 +1929,15 @@ impl VisionEmbedCache {
         }
 
         if !miss_images.is_empty() {
-            let buf = model.encode_images_with_quantum(&miss_images, layers_per_quantum, || {})?;
+            let Some(buf) = model.encode_images_with_quantum_cancellable(
+                &miss_images,
+                layers_per_quantum,
+                cancel,
+                on_quantum,
+            )?
+            else {
+                return Ok(None);
+            };
             let mut packed = vec![bf16::ZERO; buf.len_bytes() / 2];
             buf.read_into(&mut packed)?;
 
@@ -1671,7 +1960,7 @@ impl VisionEmbedCache {
         for embs in resolved.into_iter().flatten() {
             out.extend_from_slice(&embs);
         }
-        Ok(out)
+        Ok(Some(out))
     }
 
     /// Current cached byte usage.

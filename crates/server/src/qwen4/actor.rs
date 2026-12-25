@@ -19,9 +19,9 @@ use std::{
 use qwen4_rs_core::{FinishReason, ImageSpanMeta, SamplingParams, ServerConfig, StateId};
 use qwen4_rs_engine::{
     BatchedDecodeWorkspace, BatchedSlotPrep, DEFAULT_VISION_EMBED_CACHE_BYTES, DefaultBackend,
-    GrammarDriver, MaskAction, ModelCache, ModelLoadOptions, PreparedQwen4Image, Qwen4Model,
-    SavedSnapshotInfo, StreamGenerationStats, StreamSession, StreamStepOutcome, VisionConfig,
-    VisionEmbedCache, slot_sampling_views,
+    GrammarDriver, MaskAction, ModelCache, ModelLoadOptions, MultimodalPrefillOutcome,
+    PreparedQwen4Image, Qwen4Model, SamplingConfig, SavedSnapshotInfo, StreamGenerationStats,
+    StreamSession, StreamStepOutcome, VisionConfig, VisionEmbedCache, slot_sampling_views,
 };
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
@@ -2489,6 +2489,7 @@ fn run_gpu_thread(
                 &mut state_pool,
                 &mut prefix_cache,
                 &mut vision_embed_cache,
+                &mut active_sessions,
                 &pending_gens,
                 req,
             ) {
@@ -3844,9 +3845,17 @@ fn resolve_initial_cache(
     prefix_cache: &mut PrefixCache,
     req: &GenerateCommand,
 ) -> Option<(EngineCache, usize, usize)> {
+    let is_multimodal = !req.image_spans.is_empty();
     if let Some(ref base_id) = req.base_state_id {
         match state_pool.fork_one(model, base_id) {
             Ok(Some((forked, base_tokens))) => {
+                if is_multimodal && forked.is_paged() {
+                    metrics.record_failure();
+                    let _ = req.tx.send(TokenEvent::Error(ActorError::bad_request(
+                        "cannot append multimodal images onto a paged KV state".to_owned(),
+                    )));
+                    return None;
+                }
                 let projected = base_tokens
                     .saturating_add(req.prompt_ids.len())
                     .saturating_add(req.params.max_tokens);
@@ -3881,17 +3890,27 @@ fn resolve_initial_cache(
                 .unwrap_or(4096)
                 .next_power_of_two()
                 .clamp(512, 1_048_576);
-        let want_paged = model.should_use_paged_kv(expected_ctx);
+        let want_paged = !is_multimodal && model.should_use_paged_kv(expected_ctx);
         match prefix_cache.match_longest_mm(model, &req.prompt_ids, &req.image_spans) {
-            Ok(Some((forked, hit_len))) if forked.is_paged() || !want_paged => {
+            Ok(Some((forked, hit_len)))
+                if (!is_multimodal && (forked.is_paged() || !want_paged))
+                    || (is_multimodal && !forked.is_paged()) =>
+            {
                 Some((forked, hit_len, hit_len))
             }
             Ok(Some(_) | None) => {
                 prefix_cache.make_room_for(req.prompt_ids.len());
                 let init_ctx = expected_ctx;
-                let cache_res = match prefix_cache.pop_recycled_live() {
-                    Some(mut c) => model.reset_cache(&mut c, init_ctx).map(|()| c),
-                    None => model.new_cache(init_ctx),
+                let cache_res = if is_multimodal {
+                    match prefix_cache.pop_recycled_live() {
+                        Some(mut c) => model.reset_contiguous_cache(&mut c, init_ctx).map(|()| c),
+                        None => model.new_contiguous_cache(init_ctx),
+                    }
+                } else {
+                    match prefix_cache.pop_recycled_live() {
+                        Some(mut c) => model.reset_cache(&mut c, init_ctx).map(|()| c),
+                        None => model.new_cache(init_ctx),
+                    }
                 };
                 match cache_res {
                     Ok(c) => Some((c, 0, 0)),
@@ -4058,17 +4077,66 @@ fn classify_checkpoints(
     }
 }
 
+/// Steps each currently-active decoding session by one quantum between ViT layer quanta or
+/// multimodal prefill chunks so concurrent text streamers are not starved (`clade:DES-508`).
+#[allow(clippy::too_many_arguments)]
+fn yield_to_active_decoders(
+    model: &EngineModel,
+    message_end_tokens: &[u32],
+    metrics: &Arc<ServerMetrics>,
+    peak_gpu_bytes: &mut usize,
+    state_pool: &mut StatePool,
+    prefix_cache: &mut PrefixCache,
+    active_sessions: &mut Vec<ActiveSession>,
+) {
+    let mut idx = 0;
+    while idx < active_sessions.len() {
+        let mut active = active_sessions.remove(idx);
+        let tx = active.req.tx.clone();
+        let cancel = Arc::clone(&active.req.cancel);
+        let step_res = active.session.step(
+            model,
+            &mut active.cache,
+            &cancel,
+            1,
+            active.grammar.as_mut(),
+            |_, _| {},
+            |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
+        );
+        match step_res {
+            Ok(StreamStepOutcome::Continue) => {
+                active_sessions.insert(idx, active);
+                idx += 1;
+            }
+            other => {
+                handle_session_outcome(
+                    model,
+                    message_end_tokens,
+                    metrics,
+                    peak_gpu_bytes,
+                    state_pool,
+                    prefix_cache,
+                    active_sessions,
+                    active,
+                    other,
+                );
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_active_session(
     model: &EngineModel,
     cfg: &ServerConfig,
     eos_ids: &[u32],
     message_end_tokens: &[u32],
-    metrics: &ServerMetrics,
+    metrics: &Arc<ServerMetrics>,
     peak_gpu_bytes: &mut usize,
     state_pool: &mut StatePool,
     prefix_cache: &mut PrefixCache,
     vision_embed_cache: &mut VisionEmbedCache,
+    active_sessions: &mut Vec<ActiveSession>,
     pending_gens: &VecDeque<GenerateCommand>,
     mut req: GenerateCommand,
 ) -> Option<ActiveSession> {
@@ -4082,7 +4150,7 @@ fn start_active_session(
 
     let (mut cache, cached_prefix_tokens, slice_start) =
         resolve_initial_cache(model, cfg, metrics, state_pool, prefix_cache, &req)?;
-    let grammar = req
+    let mut grammar = req
         .matcher
         .take()
         .map(|m| OwnedGrammarDriver::new(m, req.matcher_activate_after));
@@ -4096,11 +4164,31 @@ fn start_active_session(
         classify_checkpoints(req.prompt_ids.len(), raw_checkpoints);
 
     // Multimodal vision path (`clade:DES-508`): resolve/encode images through `VisionEmbedCache`,
-    // run 3D Interleaved MRoPE prefill, and transition seamlessly into solo `StreamSession`.
+    // run 3D Interleaved MRoPE prefill (with grammar masking + first-token commit, prompt penalty
+    // history, cancellation, and cooperative yielding to active decoders), then transition into
+    // solo `StreamSession`.
     if !req.image_spans.is_empty() {
-        let vis_embeds = match vision_embed_cache.resolve_or_encode(model, &req.images, 9) {
+        let cancel_ref = Arc::clone(&req.cancel);
+        let vis_embeds_opt = match vision_embed_cache.resolve_or_encode_with_yield(
+            model,
+            &req.images,
+            9,
+            Some(&cancel_ref),
+            || {
+                yield_to_active_decoders(
+                    model,
+                    message_end_tokens,
+                    metrics,
+                    peak_gpu_bytes,
+                    state_pool,
+                    prefix_cache,
+                    active_sessions,
+                );
+            },
+        ) {
             Ok(v) => v,
             Err(e) => {
+                prefix_cache.recycle_cache(cache);
                 metrics.record_failure();
                 let _ = req
                     .tx
@@ -4108,16 +4196,38 @@ fn start_active_session(
                 return None;
             }
         };
-        let (first_tok, ttft_secs) = match model.prefill_with_visual_embeds(
+        let Some(vis_embeds) = vis_embeds_opt else {
+            prefix_cache.recycle_cache(cache);
+            let _ = req.tx.send(TokenEvent::Done {
+                stats: StreamGenerationStats::cancelled(req.prompt_ids.len()),
+                saved_state_id: None,
+            });
+            return None;
+        };
+        let (prefill_outcome, ttft_secs) = match model.prefill_with_visual_embeds_controlled(
             &mut cache,
             &req.prompt_ids,
             &req.image_spans,
             &vis_embeds,
             &req.params,
             256,
+            grammar.as_mut(),
+            Some(&cancel_ref),
+            || {
+                yield_to_active_decoders(
+                    model,
+                    message_end_tokens,
+                    metrics,
+                    peak_gpu_bytes,
+                    state_pool,
+                    prefix_cache,
+                    active_sessions,
+                );
+            },
         ) {
             Ok(res) => res,
             Err(e) => {
+                prefix_cache.recycle_cache(cache);
                 metrics.record_failure();
                 let _ = req
                     .tx
@@ -4125,10 +4235,45 @@ fn start_active_session(
                 return None;
             }
         };
+        let first_tok = match prefill_outcome {
+            MultimodalPrefillOutcome::FirstToken(tok) => tok,
+            MultimodalPrefillOutcome::GrammarStopped => {
+                let mut stats = StreamGenerationStats::default();
+                stats.prompt_tokens = req.prompt_ids.len();
+                stats.cached_prefix_tokens = cached_prefix_tokens;
+                stats.ttft_secs = ttft_secs;
+                stats.finish_reason = FinishReason::Stop;
+                finalize_generation(
+                    model,
+                    message_end_tokens,
+                    metrics,
+                    peak_gpu_bytes,
+                    state_pool,
+                    prefix_cache,
+                    req,
+                    cache,
+                    pregen_checkpoint_len,
+                    stats,
+                );
+                return None;
+            }
+            MultimodalPrefillOutcome::Cancelled => {
+                prefix_cache.recycle_cache(cache);
+                let _ = req.tx.send(TokenEvent::Done {
+                    stats: StreamGenerationStats::cancelled(req.prompt_ids.len()),
+                    saved_state_id: None,
+                });
+                return None;
+            }
+        };
         let tx_clone = req.tx.clone();
         let cancel = Arc::clone(&req.cancel);
-        let use_mtp = cfg.mtp_draft_depth > 0
+        let has_penalties = SamplingConfig::from_sampling_params(&req.params).has_penalties();
+        let use_mtp = cfg.mtp_enabled
+            && cfg.mtp_draft_depth > 0
             && model.has_mtp()
+            && grammar.is_none()
+            && !has_penalties
             && cache.mtp_layer.is_some()
             && cache.last_h.is_some();
         let (session, outcome) = match StreamSession::from_batched_prefill(

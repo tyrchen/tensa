@@ -548,9 +548,17 @@ impl<B: Backend> StreamSession<B> {
         let total_prompt = prompt_ids.len();
         let max_new_tokens = params.max_tokens;
         let sampling = SamplingConfig::from_sampling_params(params);
-        let use_mtp = mtp_enabled && model.mtp.is_some() && mtp_draft_depth > 0;
+        let use_mtp =
+            mtp_enabled && model.mtp.is_some() && mtp_draft_depth > 0 && !sampling.has_penalties();
         let k_depth = mtp_draft_depth.clamp(1, 4);
         let m_verify = u32::try_from(k_depth + 1).unwrap_or(3);
+        let mut freq_map: HashMap<u32, u32> = HashMap::new();
+        if sampling.has_penalties() {
+            for &id in prompt_ids {
+                let entry = freq_map.entry(id).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
         // Advance the LCG once to match the first-token sampling step already performed by
         // `Qwen4Model::prefill_batched_sampled` (`clade:RFC-131` M0).
         let rng_counter: u64 = sampling
@@ -571,7 +579,7 @@ impl<B: Backend> StreamSession<B> {
             m_verify,
             tok_out_buf: None,
             prob_out_buf: None,
-            freq_map: HashMap::new(),
+            freq_map,
             rng_counter,
             generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
             cached_generated_ids: Vec::with_capacity(max_new_tokens.min(4096)),
@@ -589,6 +597,10 @@ impl<B: Backend> StreamSession<B> {
             return Ok((session, StreamStepOutcome::Finished(stats)));
         }
         session.generated_ids.push(first_tok);
+        if session.sampling.has_penalties() {
+            let entry = session.freq_map.entry(first_tok).or_insert(0);
+            *entry = entry.saturating_add(1);
+        }
         let _ = session.loop_detector.push(first_tok);
         if !on_token(first_tok) {
             let reason = if cancel.load(Ordering::Relaxed) {
@@ -1358,6 +1370,7 @@ impl<B: Backend> StreamSession<B> {
                                 None,
                                 None,
                                 cache.rope_delta,
+                                (cache.mtp_pending_pos_0_block, cache.mtp_pending_pos_0),
                                 None,
                             )?;
                             st.mtp_synced_offset += sync_len;
@@ -1499,6 +1512,7 @@ impl<B: Backend> StreamSession<B> {
                                 None,
                                 None,
                                 cache.rope_delta,
+                                (cache.mtp_pending_pos_0_block, cache.mtp_pending_pos_0),
                                 None,
                             )?;
                             st.mtp_synced_offset += sync_len;
@@ -1527,6 +1541,7 @@ impl<B: Backend> StreamSession<B> {
                             Some(st.draft_tok_bufs[0].view()),
                             Some(active_draft_vocab),
                             cache.rope_delta,
+                            (cache.mtp_pending_pos_0_block, cache.mtp_pending_pos_0),
                             None,
                         )?;
                         st.mtp_synced_offset += sync_len;
@@ -1557,6 +1572,7 @@ impl<B: Backend> StreamSession<B> {
                                 Some(st.draft_tok_bufs[j].view()),
                                 Some(active_draft_vocab),
                                 cache.rope_delta,
+                                (cache.mtp_pending_pos_0_block, cache.mtp_pending_pos_0),
                                 None,
                             )?;
                             model.pipes.mtp_pack_token(
@@ -2359,6 +2375,7 @@ impl<B: Backend> StreamSession<B> {
                 None,
                 None,
                 cache.rope_delta,
+                (cache.mtp_pending_pos_0_block, cache.mtp_pending_pos_0),
                 None,
             )?;
             st.mtp_synced_offset += unsynced;

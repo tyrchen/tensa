@@ -985,3 +985,33 @@ pub struct IndexerMropeParams {
 }
 
 const _: () = assert!(std::mem::size_of::<IndexerMropeParams>() == 64);
+
+/// Uniform parameters for `qsa_indexer_update_blocks_rope_offset_native` &
+/// `qsa_indexer_prep_q_rope_offset_native` (`clade:DES-508`).
+///
+/// Keeps post-image sparse indexer block keys and decode queries in the exact logical MRoPE
+/// coordinate space (`(idx) + rope_delta`) while preserving the 3D `(T, H, W)` coordinates of a
+/// trailing partial prefill block (`straddle_block`) that completes during decode.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IndexerRopeOffsetParams {
+    /// Base QSA sparse indexer parameters (`52` bytes).
+    pub base: IndexerParams,
+    /// Interleaved MRoPE position delta (`max_pos + 1 - seq_len`).
+    pub rope_delta: i32,
+    /// Block index (`prev_offset / r`) whose 0th token carries a 3D prefill coordinate, or
+    /// `u32::MAX` when no straddling prefill block is active.
+    pub straddle_block: u32,
+    /// 3D `T` coordinate of token 0 in `straddle_block`.
+    pub straddle_pos_t: i32,
+    /// 3D `H` coordinate of token 0 in `straddle_block`.
+    pub straddle_pos_h: i32,
+    /// 3D `W` coordinate of token 0 in `straddle_block`.
+    pub straddle_pos_w: i32,
+    /// Interleaved MRoPE H section length (`11`).
+    pub mrope_h: u32,
+    /// Interleaved MRoPE W section length (`10`).
+    pub mrope_w: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<IndexerRopeOffsetParams>() == 80);

@@ -22,12 +22,12 @@ pub use params::{
     DFlashConvParams, DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
     DFlashTopKEntry, DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, GdnSlotDesc,
     GdnVarlenPrefillSlotDesc, GdnVerify2SlotDesc, GdnVerify3SlotDesc, HcMixParams, HcNormParams,
-    IndexerMropeParams, IndexerParams, LoraParams, MTP_SPARSE_DIST_M, MoeParams, PleGateParams,
-    PleHashParams, PleSlotDesc, QsaDenseIdxParams, QsaKvQ8Params, QsaMropeParams, QsaParams,
-    QsaRemapParams, QsaRopeOffsetParams, QsaSlotDesc, QsaSplitKvParams, RequantParams,
-    SampleParams, SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams, VisionAttnParams,
-    VisionGemmEpilogue, VisionGemmParams, VisionNormParams, VisionPosInterpParams,
-    VisionRope2dParams, VisionScatterParams,
+    IndexerMropeParams, IndexerParams, IndexerRopeOffsetParams, LoraParams, MTP_SPARSE_DIST_M,
+    MoeParams, PleGateParams, PleHashParams, PleSlotDesc, QsaDenseIdxParams, QsaKvQ8Params,
+    QsaMropeParams, QsaParams, QsaRemapParams, QsaRopeOffsetParams, QsaSlotDesc, QsaSplitKvParams,
+    RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams,
+    VisionAttnParams, VisionGemmEpilogue, VisionGemmParams, VisionNormParams,
+    VisionPosInterpParams, VisionRope2dParams, VisionScatterParams,
 };
 pub use quant_ext::Qwen4QuantExt;
 pub use qwen4_backend::{LaunchTuning, Qwen4Backend, SimdgroupRows};

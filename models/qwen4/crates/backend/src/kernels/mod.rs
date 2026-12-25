@@ -31,11 +31,11 @@ use crate::{
         BatchedMtpSampleParams, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
         DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
         DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
-        IndexerMropeParams, IndexerParams, LoraParams, MoeParams, PleGateParams, PleHashParams,
-        QsaKvQ8Params, QsaMropeParams, QsaParams, QsaRemapParams, QsaRopeOffsetParams,
-        QsaSplitKvParams, RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
-        TreeDeltaPenaltyParams, VisionAttnParams, VisionGemmParams, VisionNormParams,
-        VisionPosInterpParams, VisionRope2dParams, VisionScatterParams,
+        IndexerMropeParams, IndexerParams, IndexerRopeOffsetParams, LoraParams, MoeParams,
+        PleGateParams, PleHashParams, QsaKvQ8Params, QsaMropeParams, QsaParams, QsaRemapParams,
+        QsaRopeOffsetParams, QsaSplitKvParams, RequantParams, SampleParams, SpecTreeMetaW8,
+        SpecTreeSampleW8, TreeDeltaPenaltyParams, VisionAttnParams, VisionGemmParams,
+        VisionNormParams, VisionPosInterpParams, VisionRope2dParams, VisionScatterParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -1186,6 +1186,44 @@ impl<B: Backend> Qwen4Kernels<B> {
     ) -> Result<()> {
         self.vision
             .indexer_prep_q_mrope(batch, proj_all, q_norm_w, pos_ids_3d, q_idx_out, params)
+    }
+
+    /// QSA sparse indexer block-key update for post-image 1D decode/continuation with
+    /// `rope_delta != 0` and exact straddling 3D block anchor (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn qsa_indexer_update_blocks_rope_offset(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        pending_k: B::View<'_>,
+        block_keys: B::View<'_>,
+        params: IndexerRopeOffsetParams,
+    ) -> Result<()> {
+        self.vision.indexer_update_blocks_rope_offset(
+            batch, proj_all, k_norm_w, pending_k, block_keys, params,
+        )
+    }
+
+    /// QSA sparse indexer query prep for post-image 1D decode/continuation using logical
+    /// position `prev_offset + s + rope_delta` (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn qsa_indexer_prep_q_rope_offset(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        q_idx_out: B::View<'_>,
+        params: IndexerRopeOffsetParams,
+    ) -> Result<()> {
+        self.vision
+            .indexer_prep_q_rope_offset(batch, proj_all, q_norm_w, q_idx_out, params)
     }
 
     /// Captures a target layer's BF16 hidden slice `[S, D]` into strided FP32 `[S, C * D]`.

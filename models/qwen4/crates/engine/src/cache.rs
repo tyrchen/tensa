@@ -837,6 +837,13 @@ pub struct ModelCache<B: Backend> {
     /// layer's `pending_k` partial block (used when `processed_tokens % r != 0` across multimodal
     /// chunk boundaries, `clade:DES-508`).
     pub pending_pos_0: [i32; 3],
+    /// Block index (`processed_tokens / r`) whose 0th token carries [`Self::pending_pos_0`], so
+    /// post-image decode preserves the exact 3D anchor even across MTP verify rollbacks.
+    pub pending_pos_0_block: Option<u32>,
+    /// Trailing partial block 3D `(T, H, W)` coordinates for `mtp_layer` (`clade:DES-508`).
+    pub mtp_pending_pos_0: [i32; 3],
+    /// Block index owning [`Self::mtp_pending_pos_0`] in `mtp_layer`.
+    pub mtp_pending_pos_0_block: Option<u32>,
     /// Maximum context capacity allocated.
     pub max_ctx: u32,
     /// Storage precision of every GDN layer's `recurrent_state`.
@@ -1312,6 +1319,9 @@ impl<B: Backend> ModelCache<B> {
             processed_tokens: 0,
             rope_delta: 0,
             pending_pos_0: [0, 0, 0],
+            pending_pos_0_block: None,
+            mtp_pending_pos_0: [0, 0, 0],
+            mtp_pending_pos_0_block: None,
             max_ctx,
             gdn_state_dtype,
             gdn_state_dirty: lazy_gdn_zero,
@@ -1432,6 +1442,9 @@ impl<B: Backend> ModelCache<B> {
         self.processed_tokens = 0;
         self.rope_delta = 0;
         self.pending_pos_0 = [0, 0, 0];
+        self.pending_pos_0_block = None;
+        self.mtp_pending_pos_0 = [0, 0, 0];
+        self.mtp_pending_pos_0_block = None;
         self.dflash2_tail = None;
         self.gdn_state_dirty = true;
         self.ensure_capacity(ctx, pipes, cfg, required_ctx)?;
@@ -1546,6 +1559,9 @@ impl<B: Backend> ModelCache<B> {
         self.processed_tokens = 0;
         self.rope_delta = 0;
         self.pending_pos_0 = [0, 0, 0];
+        self.pending_pos_0_block = None;
+        self.mtp_pending_pos_0 = [0, 0, 0];
+        self.mtp_pending_pos_0_block = None;
         self.dflash2_tail = None;
         self.gdn_state_dirty = false;
         self.ensure_capacity(ctx, pipes, cfg, required_ctx)?;
@@ -1869,6 +1885,9 @@ impl<B: Backend> ModelCache<B> {
         dst.processed_tokens = self.processed_tokens;
         dst.rope_delta = self.rope_delta;
         dst.pending_pos_0 = self.pending_pos_0;
+        dst.pending_pos_0_block = self.pending_pos_0_block;
+        dst.mtp_pending_pos_0 = self.mtp_pending_pos_0;
+        dst.mtp_pending_pos_0_block = self.mtp_pending_pos_0_block;
         let hk = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
         let r = cfg.indexer_compress_ratio.max(1);

@@ -5,8 +5,8 @@
 
 use half::bf16;
 use qwen4_rs_backend::{
-    Backend, CommandList, DeviceBuffer, IndexerMropeParams, IndexerParams, Placement,
-    QsaMropeParams, QsaParams, QsaRopeOffsetParams, Qwen4Kernels, VisionAttnParams,
+    Backend, CommandList, DeviceBuffer, IndexerMropeParams, IndexerParams, IndexerRopeOffsetParams,
+    Placement, QsaMropeParams, QsaParams, QsaRopeOffsetParams, Qwen4Kernels, VisionAttnParams,
     VisionGemmEpilogue, VisionGemmParams, VisionNormParams, VisionPosInterpParams,
     VisionRope2dParams, VisionScatterParams,
 };
@@ -585,4 +585,151 @@ fn test_should_match_1d_rope_when_mrope_axes_equal_and_verify_3d_mrope_indexer()
         .expect("idx mrope");
     batch.commit_and_wait().expect("commit");
     assert_eq!(read_bf16(&bk_ref, 16 * 128), read_bf16(&bk_mr, 16 * 128));
+}
+
+#[test]
+fn test_should_match_3d_mrope_indexer_for_straddling_block_and_post_image_rope_offset() {
+    let Ok(ctx) = MetalContext::open() else {
+        return;
+    };
+    let pipes = Qwen4Kernels::load(&ctx).expect("load kernels");
+
+    // Simulate post-image decode starting at `prev_offset = 6` (`r = 4`, so 2 tokens are buffered
+    // in `pending_k` from block 1 `[4..8)` whose token 0 had genuine 3D `(T=3, H=11, W=7)` MRoPE
+    // coordinates!), continuing `s = 6` post-image tokens `[6..12)` with `rope_delta = -5`:
+    //   - Block 1 (`tokens 4..8`) straddles prefill->decode -> must use `(3, 11, 7)`!
+    //   - Block 2 (`tokens 8..12`) is pure post-image -> must use 1D `8 + (-5) = 3`!
+    //   - Queries `0..6` -> must use 1D `(6 + i) + (-5) = 1..=6`!
+    let (s, n_heads, head_dim, rotary_dim, r, prev_offset, rope_delta) =
+        (6_usize, 4_u32, 128_u32, 64_u32, 4_u32, 6_u32, -5_i32);
+    let in_stride = 10_880_usize;
+    let idx_off = 9_216_u32;
+    let log_theta_inv = -2.0_f32 * 10_000_000.0_f32.log2() / (rotary_dim as f32);
+
+    let proj = det_vec(s * in_stride, 71, 0.3);
+    let k_norm_w = det_vec(head_dim as usize, 72, 1.0);
+    let q_norm_w = det_vec(head_dim as usize, 73, 1.0);
+    let pend_init = det_vec((r as usize) * (head_dim as usize), 74, 0.4);
+
+    let proj_buf = ctx.buffer_from_slice(&proj).expect("proj");
+    let kw_buf = ctx.buffer_from_slice(&k_norm_w).expect("kw");
+    let qw_buf = ctx.buffer_from_slice(&q_norm_w).expect("qw");
+    let pend_ref = ctx.buffer_from_slice(&pend_init).expect("pend_ref");
+    let pend_off = ctx.buffer_from_slice(&pend_init).expect("pend_off");
+    let bk_ref = ctx
+        .alloc_zeroed_buffer(16 * 128 * 2, Placement::Host)
+        .expect("bk_ref");
+    let bk_off = ctx
+        .alloc_zeroed_buffer(16 * 128 * 2, Placement::Host)
+        .expect("bk_off");
+    let q_ref = ctx
+        .alloc_zeroed_buffer(s * (n_heads as usize) * 128 * 2, Placement::Host)
+        .expect("q_ref");
+    let q_off = ctx
+        .alloc_zeroed_buffer(s * (n_heads as usize) * 128 * 2, Placement::Host)
+        .expect("q_off");
+
+    let straddle_3d = [3_i32, 11, 7];
+    // Reference `block_pos0` for the 2 newly completed blocks (block 1 = 3D anchor, block 2 = 3).
+    let block_pos0 = vec![straddle_3d[0], straddle_3d[1], straddle_3d[2], 3, 3, 3];
+    let bp0_buf = ctx.buffer_from_slice(&block_pos0).expect("bp0");
+    // Reference `pos_ids_3d` `[3, s]` for queries at logical positions `1..=6`.
+    let mut pos_3d = Vec::with_capacity(3 * s);
+    for _ in 0..3 {
+        for i in 0..s {
+            pos_3d.push((prev_offset as i32) + (i as i32) + rope_delta);
+        }
+    }
+    let pos3d_buf = ctx.buffer_from_slice(&pos_3d).expect("pos3d");
+
+    let idx_p = IndexerParams {
+        s: s as u32,
+        in_stride: in_stride as u32,
+        idx_off,
+        n_heads,
+        head_dim,
+        rotary_dim,
+        r,
+        prev_offset,
+        n_blocks: (prev_offset + s as u32) / r,
+        block_topk: 512,
+        eps: 1e-6,
+        log_theta_inv,
+        scale: 1.0 / (head_dim as f32).sqrt(),
+    };
+    let idx_mp = IndexerMropeParams {
+        base: idx_p,
+        mrope_t: 11,
+        mrope_h: 11,
+        mrope_w: 10,
+    };
+    let idx_op = IndexerRopeOffsetParams {
+        base: idx_p,
+        rope_delta,
+        straddle_block: prev_offset / r, // block 1
+        straddle_pos_t: straddle_3d[0],
+        straddle_pos_h: straddle_3d[1],
+        straddle_pos_w: straddle_3d[2],
+        mrope_h: 11,
+        mrope_w: 10,
+    };
+
+    let mut batch = ctx.begin_batch().expect("batch");
+    pipes
+        .qsa_indexer_update_blocks_mrope(
+            &mut batch,
+            proj_buf.view(),
+            kw_buf.view(),
+            bp0_buf.view(),
+            pend_ref.view(),
+            bk_ref.view(),
+            idx_mp,
+        )
+        .expect("ref update");
+    pipes
+        .qsa_indexer_update_blocks_rope_offset(
+            &mut batch,
+            proj_buf.view(),
+            kw_buf.view(),
+            pend_off.view(),
+            bk_off.view(),
+            idx_op,
+        )
+        .expect("off update");
+    pipes
+        .qsa_indexer_prep_q_mrope(
+            &mut batch,
+            proj_buf.view(),
+            qw_buf.view(),
+            pos3d_buf.view(),
+            q_ref.view(),
+            idx_mp,
+        )
+        .expect("ref prep_q");
+    pipes
+        .qsa_indexer_prep_q_rope_offset(
+            &mut batch,
+            proj_buf.view(),
+            qw_buf.view(),
+            q_off.view(),
+            idx_op,
+        )
+        .expect("off prep_q");
+    batch.commit_and_wait().expect("commit");
+
+    let read_bf16 = |buf: &tensa_metal::MetalBuffer, n: usize| -> Vec<u16> {
+        let mut v = vec![bf16::ZERO; n];
+        buf.read_into(&mut v).expect("read");
+        v.into_iter().map(bf16::to_bits).collect()
+    };
+    assert_eq!(
+        read_bf16(&bk_ref, 16 * 128),
+        read_bf16(&bk_off, 16 * 128),
+        "straddling 3D block and post-image offset block keys must match bit-for-bit"
+    );
+    assert_eq!(
+        read_bf16(&q_ref, s * (n_heads as usize) * 128),
+        read_bf16(&q_off, s * (n_heads as usize) * 128),
+        "post-image offset indexer queries must match 3D MRoPE queries bit-for-bit"
+    );
 }

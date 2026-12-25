@@ -155,6 +155,9 @@ mod metal_tests {
             }
         }
         cache.processed_tokens = offset_toks;
+        cache.rope_delta = -192;
+        cache.pending_pos_0 = [3, 11, 7];
+        cache.pending_pos_0_block = Some(offset_toks / tc.indexer_compress_ratio);
         let prompt_tokens: Vec<u32> = (100..100 + offset_toks).collect();
 
         // 1. Save snapshot atomically.
@@ -360,6 +363,9 @@ mod metal_tests {
             *offset = offset_toks;
         }
         cache.processed_tokens = offset_toks;
+        cache.rope_delta = -192;
+        cache.pending_pos_0 = [3, 11, 7];
+        cache.pending_pos_0_block = Some(offset_toks / tc.indexer_compress_ratio);
 
         let saved = save_cache_snapshot(
             &ctx,
@@ -378,6 +384,12 @@ mod metal_tests {
 
         let loaded = load_cache_snapshot(&ctx, &tc, &fp, &snap_root, "contig-snap", None, None)?;
         assert_eq!(loaded.cache.processed_tokens, offset_toks);
+        assert_eq!(loaded.cache.rope_delta, -192);
+        assert_eq!(loaded.cache.pending_pos_0, [3, 11, 7]);
+        assert_eq!(
+            loaded.cache.pending_pos_0_block,
+            Some(offset_toks / tc.indexer_compress_ratio)
+        );
         assert_eq!(loaded.token_ids, vec![1, 2, 3]);
         if let LayerCache::Qsa {
             k_cache, offset, ..
