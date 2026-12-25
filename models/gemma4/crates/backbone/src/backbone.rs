@@ -43,8 +43,7 @@ const INITIAL_ROPE_CACHE_POS: usize = 4096;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LoadOptions {
-    /// Requested storage precision for BF16 checkpoints (pre-quantized MLX Q4/Q8 checkpoints
-    /// always load in their native quantized form).
+    /// Requested storage precision for BF16 checkpoints (ignored for pre-quantized MLX weights).
     pub quant_mode: BaseQuantMode,
     /// Load `vision_tower` + `embed_vision` when present in `config.json`.
     pub load_vision: bool,

@@ -566,6 +566,8 @@ impl<B: Gemma4Backend> VisionTower<B> {
             dev,
             repo,
             &format!("{ev_pfx}.embedding_projection.weight"),
+            text_hidden_size,
+            vcfg.hidden_size,
         )?;
 
         let (std_bias, std_scale) = if vcfg.standardize {
@@ -1196,93 +1198,52 @@ fn load_bf16_vec(repo: &SafetensorsRepo, name: &str) -> Result<Vec<bf16>> {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn load_bf16_or_dequant_mlx_buf<B: Backend>(
+pub(super) fn load_bf16_or_dequant_mlx_buf<B: Backend>(
     dev: &B,
     repo: &SafetensorsRepo,
     name: &str,
+    rows: usize,
+    cols: usize,
 ) -> Result<B::Buffer> {
-    let meta = repo.meta(name).ok_or_else(|| Gemma4Error::Weight {
-        name: name.to_owned(),
-        reason: "tensor not found".to_owned(),
-    })?;
-    if meta.dtype != StDtype::U32 {
-        return load_bf16_buf(dev, repo, name);
-    }
     let stem = name.strip_suffix(".weight").unwrap_or(name);
-    let scales_key = format!("{stem}.scales");
-    let biases_key = format!("{stem}.biases");
-    if meta.shape.len() != 2 || !repo.contains(&scales_key) || !repo.contains(&biases_key) {
-        return Err(Gemma4Error::Weight {
-            name: name.to_owned(),
-            reason: "U32 vision projection missing MLX `.scales`/`.biases`".to_owned(),
-        });
-    }
-    let rows = meta.shape[0];
-    let packed_cols = meta.shape[1];
-    let s_meta = repo.meta(&scales_key).ok_or_else(|| Gemma4Error::Weight {
-        name: scales_key.clone(),
-        reason: "missing scales".to_owned(),
-    })?;
-    let n_groups = s_meta.shape.get(1).copied().unwrap_or(0);
-    if rows == 0 || packed_cols == 0 || n_groups == 0 {
-        return Err(Gemma4Error::Weight {
-            name: name.to_owned(),
-            reason: "invalid quantized vision projection shape".to_owned(),
-        });
-    }
-    let (_, raw_w) = repo.read_vec(name)?;
-    let scales = load_bf16_vec(repo, &scales_key)?;
-    let biases = load_bf16_vec(repo, &biases_key)?;
-    // Infer 4-bit vs 8-bit from packed U32 words vs group count (MLX default group_size = 64 or
-    // 32).
-    let (bits, vals_per_u32, group_size) = if (packed_cols * 8).is_multiple_of(n_groups)
-        && ((packed_cols * 8) / n_groups == 64 || (packed_cols * 8) / n_groups == 32)
-    {
-        (4_usize, 8_usize, (packed_cols * 8) / n_groups)
-    } else if (packed_cols * 4).is_multiple_of(n_groups) {
-        (8_usize, 4_usize, (packed_cols * 4) / n_groups)
-    } else {
-        return Err(Gemma4Error::Weight {
-            name: name.to_owned(),
-            reason: format!(
-                "cannot infer MLX bit-width for shape {:?} with {n_groups} groups",
-                meta.shape
-            ),
-        });
+    let group_hint = repo
+        .meta(&format!("{stem}.scales"))
+        .and_then(|meta| meta.shape.get(1))
+        .and_then(|&groups| cols.checked_div(groups))
+        .and_then(|size| u32::try_from(size).ok());
+    let Some((out_dim, in_dim, bits, group_size)) =
+        crate::weights::infer_mlx_quant_spec(repo, name, group_hint)?
+    else {
+        return load_bf16_buf(dev, repo, name);
     };
-    let in_dim = packed_cols * vals_per_u32;
-    if scales.len() < rows * n_groups || biases.len() < rows * n_groups {
+    if (out_dim, in_dim) != (rows, cols) {
         return Err(Gemma4Error::Weight {
             name: name.to_owned(),
-            reason: "MLX scales/biases shorter than rows * n_groups".to_owned(),
+            reason: "MLX projection shape does not match vision and text hidden sizes".to_owned(),
         });
     }
-    let mask = (1_u32 << bits) - 1;
-    let mut out = vec![0_u16; rows * in_dim];
-    let words = raw_w.as_chunks::<4>().0;
-    if words.len() < rows * packed_cols {
+    let scales = load_bf16_vec(repo, &format!("{stem}.scales"))?;
+    let biases = load_bf16_vec(repo, &format!("{stem}.biases"))?;
+    let len = rows.checked_mul(cols).ok_or_else(|| Gemma4Error::Weight {
+        name: name.to_owned(),
+        reason: "vision projection size overflow".to_owned(),
+    })?;
+    let group_size = group_size as usize;
+    if scales.len() != len / group_size || biases.len() != scales.len() {
         return Err(Gemma4Error::Weight {
             name: name.to_owned(),
-            reason: "MLX quantized weight buffer shorter than rows * packed_cols".to_owned(),
+            reason: "invalid MLX vision projection scales/biases".to_owned(),
         });
     }
-    for r in 0..rows {
-        let w_row = &words[r * packed_cols..(r + 1) * packed_cols];
-        let s_row = &scales[r * n_groups..(r + 1) * n_groups];
-        let b_row = &biases[r * n_groups..(r + 1) * n_groups];
-        let dst_row = &mut out[r * in_dim..(r + 1) * in_dim];
-        for (wp, &b4) in w_row.iter().enumerate() {
-            let packed = u32::from_le_bytes(b4);
-            let base_c = wp * vals_per_u32;
-            for k in 0..vals_per_u32 {
-                let c = base_c + k;
-                let g = c / group_size;
-                let q = ((packed >> (k * bits)) & mask) as f32;
-                let val = q * s_row[g].to_f32() + b_row[g].to_f32();
-                dst_row[c] = bf16::from_f32(val).to_bits();
-            }
-        }
+    let mut codes = vec![0_u8; len];
+    crate::weights::read_mlx_as_q8(repo, name, bits, &mut codes)?;
+    let mut out = Vec::with_capacity(len);
+    for ((group, scale), bias) in codes.chunks_exact(group_size).zip(scales).zip(biases) {
+        out.extend(
+            group
+                .iter()
+                .map(|&q| bf16::from_f32(f32::from(q) * scale.to_f32() + bias.to_f32()).to_bits()),
+        );
     }
     Ok(dev.buffer_from_slice(&out)?)
 }

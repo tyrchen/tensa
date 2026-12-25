@@ -64,7 +64,7 @@ impl Default for Gemma4RopeParameters {
 /// Optional MLX-compatible affine quantization metadata from `config.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuantizationConfig {
-    /// Bit width (`4` or `8`).
+    /// Bit width (`4`, `5`, `6`, or `8`).
     pub bits: u32,
     /// Group size along the input dimension (`32`, `64`, or `128`).
     pub group_size: u32,
@@ -523,11 +523,11 @@ impl Gemma4ModelConfig {
             )));
         }
         if let Some(q) = self.quantization
-            && (!matches!(q.bits, 4 | 8) || !matches!(q.group_size, 32 | 64 | 128))
+            && (!matches!(q.bits, 4..=6 | 8) || !matches!(q.group_size, 32 | 64 | 128))
         {
             return Err(Gemma4Error::Config(format!(
                 "unsupported checkpoint quantization bits={} group_size={} (expected bits in {{4, \
-                 8}}, group_size in {{32, 64, 128}})",
+                 5, 6, 8}}, group_size in {{32, 64, 128}})",
                 q.bits, q.group_size
             )));
         }
@@ -676,6 +676,28 @@ mod tests {
         let g12b = Gemma4ModelConfig::from_json_str(g12b_json)?;
         assert_eq!(g12b.text.effective_sliding_window(), 1024);
         assert!(g12b.text.attention_k_eq_v);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_mlx_checkpoint_widths() -> Result<()> {
+        let mut cfg = Gemma4ModelConfig::from_json_str(
+            r#"{
+            "model_type": "gemma4",
+            "text_config": {
+                "hidden_size": 2560, "intermediate_size": 10240, "num_hidden_layers": 2,
+                "num_attention_heads": 8, "num_key_value_heads": 2,
+                "layer_types": ["sliding_attention", "full_attention"]
+            }
+        }"#,
+        )?;
+        for bits in [4, 5, 6, 7, 8] {
+            cfg.quantization = Some(QuantizationConfig {
+                bits,
+                group_size: 64,
+            });
+            assert_eq!(cfg.validate().is_ok(), bits != 7);
+        }
         Ok(())
     }
 
