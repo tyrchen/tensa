@@ -1,17 +1,28 @@
 //! Dynamic reverse-mode automatic differentiation with arbitrary-order derivatives
-//! (`create_graph = true`) and fused `tensa-ops` [`CustomFunction`] super-ops (`clade:DES-497`,
-//! M1-PR2).
+//! (`create_graph = true`), fused `tensa-ops` [`CustomFunction`] super-ops, and full cross-modal
+//! differentiable operator suite (`clade:DES-497`, M1-PR2 & M3-PR1).
 #![forbid(unsafe_code)]
 
 pub mod context;
+pub mod conv_pool;
 pub mod custom;
 pub mod error;
+pub mod norm_seq;
 pub mod variable;
 
 pub use context::{GradModeGuard, enable_grad, is_grad_enabled, no_grad, set_grad_enabled};
+pub use conv_pool::{
+    Conv1dConfig, Conv2dConfig, Conv3dConfig, adaptive_avg_pool2d, avg_pool2d, conv_transpose1d,
+    conv_transpose2d, conv1d, conv2d, conv3d, grid_sample_2d, max_pool2d,
+};
 pub use custom::{
     CustomFunction, FunctionCtx, FusedAppleCceFn, FusedCausalSdpaFn, FusedRmsNormFn, FusedSwiGluFn,
     apply_custom,
 };
 pub use error::{AutogradError, Result};
+pub use norm_seq::{
+    MoeOutput, batch_norm, dora_linear, fake_quantize_ste, group_norm, gru_forward, layer_norm,
+    lstm_forward, moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general,
+    selective_scan_ssm, spectral_norm, stft_diff, weight_norm,
+};
 pub use variable::{GradHook, GradNode, VarId, Variable, grad, unbroadcast_var};
