@@ -170,9 +170,17 @@ pub fn sdpa_bshd<B: PrimBackend>(
     }
     let (b, s_q, h_q, d) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
     let (s_kv, h_kv) = (k.dims()[1], k.dims()[2]);
+    let ops = q.device().prim_ops();
+    let has_fused_cpu = ops.has_sdpa_bshd_fused();
+    // Empirically measured crossover on Apple M5 Pro Metal 4:
+    // - S <= 256 (s_q * s_kv <= 65_536): [B,H,S,S] fits in L2 cache, so strided NAX BMM (5 GEMMs,
+    //   zero backward QK recomputation) beats FlashAttention-2 (7 GEMMs) by 1.16x-1.53x.
+    // - S > 256 (s_q * s_kv > 65_536): [B,H,S,S] spills L2 to DRAM, where Metal 4 NAX
+    //   FlashAttention-2 beats strided BMM by 1.62x-1.69x+ with O(S) VRAM.
+    let use_fused_nax = s_q.saturating_mul(s_kv) > 65_536 && ops.has_sdpa_bshd_nax(d);
     if attn_bias.is_some()
         || h_q != h_kv
-        || s_q.saturating_mul(s_kv) > 1_048_576
+        || (!has_fused_cpu && !use_fused_nax && s_q.saturating_mul(s_kv) > 1_048_576)
         || q.dtype() != DType::F32
         || k.dtype() != DType::F32
         || v.dtype() != DType::F32
@@ -188,8 +196,12 @@ pub fn sdpa_bshd<B: PrimBackend>(
     let k_c = k.data().contiguous()?;
     let v_c = v.data().contiguous()?;
 
-    if q.device().prim_ops().has_sdpa_bshd_fused() {
-        let (out, lse) = Tensor::sdpa_bshd_fwd(&q_c, &k_c, &v_c, is_causal, sc)?;
+    if has_fused_cpu || use_fused_nax {
+        let (out, lse) = if has_fused_cpu {
+            Tensor::sdpa_bshd_fwd(&q_c, &k_c, &v_c, is_causal, sc)?
+        } else {
+            Tensor::sdpa_bshd_nax_fwd(&q_c, &k_c, &v_c, is_causal, sc)?
+        };
         let needs_grad =
             is_grad_enabled() && (q.requires_grad() || k.requires_grad() || v.requires_grad());
         let gnode = needs_grad.then(|| {
@@ -198,13 +210,23 @@ pub fn sdpa_bshd<B: PrimBackend>(
             let v_req = v.requires_grad();
             let o_saved = out.clone();
             Arc::new(GradNode::new(
-                "sdpa_bshd_fused",
+                if has_fused_cpu {
+                    "sdpa_bshd_fused"
+                } else {
+                    "sdpa_bshd_nax"
+                },
                 vec![q.clone(), k.clone(), v.clone()],
                 move |g_out| {
                     let g_c = g_out.data().contiguous()?;
-                    let (dq, dk, dv) = Tensor::sdpa_bshd_bwd(
-                        &q_c, &k_c, &v_c, &o_saved, &g_c, &lse, is_causal, sc,
-                    )?;
+                    let (dq, dk, dv) = if has_fused_cpu {
+                        Tensor::sdpa_bshd_bwd(
+                            &q_c, &k_c, &v_c, &o_saved, &g_c, &lse, is_causal, sc,
+                        )?
+                    } else {
+                        Tensor::sdpa_bshd_nax_bwd(
+                            &q_c, &k_c, &v_c, &o_saved, &g_c, &lse, is_causal, sc,
+                        )?
+                    };
                     Ok(vec![
                         q_req.then(|| Variable::constant(dq)),
                         k_req.then(|| Variable::constant(dk)),

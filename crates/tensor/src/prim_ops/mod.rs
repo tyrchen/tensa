@@ -7,6 +7,7 @@ mod cpu_kernels;
 mod cpu_matmul_conv;
 mod dispatch;
 mod fused;
+mod fused_sdpa;
 mod matmul_conv;
 mod params;
 
@@ -478,6 +479,36 @@ pub(crate) enum QueuedPrim<B: Backend> {
         dv: Arc<PooledBuffer<B>>,
         params: SdpaParams,
     },
+    SdpaBshdNaxFwd {
+        q: Arc<PooledBuffer<B>>,
+        k: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        o: Arc<PooledBuffer<B>>,
+        lse: Arc<PooledBuffer<B>>,
+        params: SdpaParams,
+    },
+    SdpaBshdNaxBwdDq {
+        q: Arc<PooledBuffer<B>>,
+        k: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        o: Arc<PooledBuffer<B>>,
+        d_o: Arc<PooledBuffer<B>>,
+        lse: Arc<PooledBuffer<B>>,
+        dq: Arc<PooledBuffer<B>>,
+        delta: Arc<PooledBuffer<B>>,
+        params: SdpaParams,
+    },
+    SdpaBshdNaxBwdDkv {
+        q: Arc<PooledBuffer<B>>,
+        k: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        d_o: Arc<PooledBuffer<B>>,
+        lse: Arc<PooledBuffer<B>>,
+        delta: Arc<PooledBuffer<B>>,
+        dk: Arc<PooledBuffer<B>>,
+        dv: Arc<PooledBuffer<B>>,
+        params: SdpaParams,
+    },
     CausalSoftmax {
         src: Arc<PooledBuffer<B>>,
         dst: Arc<PooledBuffer<B>>,
@@ -719,6 +750,9 @@ impl<B: Backend> QueuedPrim<B> {
             }
             | Self::SdpaBshdFwd {
                 q, k, v, o, lse, ..
+            }
+            | Self::SdpaBshdNaxFwd {
+                q, k, v, o, lse, ..
             } => {
                 on_read(id(q));
                 on_read(id(k));
@@ -758,6 +792,17 @@ impl<B: Backend> QueuedPrim<B> {
                 dq,
                 delta,
                 ..
+            }
+            | Self::SdpaBshdNaxBwdDq {
+                q,
+                k,
+                v,
+                o,
+                d_o,
+                lse,
+                dq,
+                delta,
+                ..
             } => {
                 on_read(id(q));
                 on_read(id(k));
@@ -769,6 +814,17 @@ impl<B: Backend> QueuedPrim<B> {
                 on_write(id(delta));
             }
             Self::SdpaBwdDkv {
+                q,
+                k,
+                v,
+                d_o,
+                lse,
+                delta,
+                dk,
+                dv,
+                ..
+            }
+            | Self::SdpaBshdNaxBwdDkv {
                 q,
                 k,
                 v,

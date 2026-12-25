@@ -609,8 +609,8 @@ fn main() -> Result<()> {
     let cpu = Device::new(Arc::new(tensa_cpu::CpuContext::new()))?;
     let cold_init_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
-    let mut devices = Vec::new();
-    devices.push(bench_device("cpu", &cpu)?);
+    #[allow(unused_mut)]
+    let mut devices = vec![bench_device("cpu", &cpu)?];
 
     #[cfg(target_os = "macos")]
     {

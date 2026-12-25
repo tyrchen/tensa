@@ -470,6 +470,109 @@ impl<B: PrimBackend> Tensor<B> {
         Ok((dq, dk, dv))
     }
 
+    /// Metal 4 NAX hardware-cooperative zero-transpose `[B, S, H, D]` FlashAttention-2 forward
+    /// returning `(output, lse)` with zero `O(S^2)` VRAM allocation.
+    ///
+    /// # Errors
+    /// Propagates shape/execution errors.
+    pub fn sdpa_bshd_nax_fwd(
+        q: &Self,
+        k: &Self,
+        v: &Self,
+        is_causal: bool,
+        scale: f32,
+    ) -> Result<(Self, Self)> {
+        let (b, s_q, h_q, d) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
+        let (s_kv, h_kv) = (k.dims()[1], k.dims()[2]);
+        let q_c = q.contiguous()?;
+        let k_c = k.contiguous()?;
+        let v_c = v.contiguous()?;
+        let o = Self::alloc_uninit(&q.device, [b, s_q, h_q, d], DType::F32)?;
+        let lse = Self::alloc_uninit(&q.device, [b, h_q, s_q], DType::F32)?;
+        let params = SdpaParams {
+            batch: to_u32(b, "batch")?,
+            h_q: to_u32(h_q, "h_q")?,
+            h_kv: to_u32(h_kv, "h_kv")?,
+            s_q: to_u32(s_q, "s_q")?,
+            s_kv: to_u32(s_kv, "s_kv")?,
+            d: to_u32(d, "d")?,
+            is_causal: u32::from(is_causal),
+            scale,
+        };
+        q.device.enqueue(QueuedPrim::SdpaBshdNaxFwd {
+            q: Arc::clone(&q_c.storage),
+            k: Arc::clone(&k_c.storage),
+            v: Arc::clone(&v_c.storage),
+            o: Arc::clone(&o.storage),
+            lse: Arc::clone(&lse.storage),
+            params,
+        })?;
+        Ok((o, lse))
+    }
+
+    /// Metal 4 NAX hardware-cooperative zero-transpose `[B, S, H, D]` FlashAttention-2 backward
+    /// returning `(dq, dk, dv)` with saved `lse` (zero Pass-1 LSE recomputation) and zero atomics.
+    ///
+    /// # Errors
+    /// Propagates shape/execution errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sdpa_bshd_nax_bwd(
+        q: &Self,
+        k: &Self,
+        v: &Self,
+        o: &Self,
+        d_o: &Self,
+        lse: &Self,
+        is_causal: bool,
+        scale: f32,
+    ) -> Result<(Self, Self, Self)> {
+        let (b, s_q, h_q, d) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
+        let (s_kv, h_kv) = (k.dims()[1], k.dims()[2]);
+        let q_c = q.contiguous()?;
+        let k_c = k.contiguous()?;
+        let v_c = v.contiguous()?;
+        let o_c = o.contiguous()?;
+        let do_c = d_o.contiguous()?;
+        let lse_c = lse.contiguous()?;
+        let dq = Self::alloc_uninit(&q.device, [b, s_q, h_q, d], DType::F32)?;
+        let delta = Self::alloc_uninit(&q.device, [b, h_q, s_q], DType::F32)?;
+        let dk = Self::alloc_uninit(&q.device, [b, s_kv, h_kv, d], DType::F32)?;
+        let dv = Self::alloc_uninit(&q.device, [b, s_kv, h_kv, d], DType::F32)?;
+        let params = SdpaParams {
+            batch: to_u32(b, "batch")?,
+            h_q: to_u32(h_q, "h_q")?,
+            h_kv: to_u32(h_kv, "h_kv")?,
+            s_q: to_u32(s_q, "s_q")?,
+            s_kv: to_u32(s_kv, "s_kv")?,
+            d: to_u32(d, "d")?,
+            is_causal: u32::from(is_causal),
+            scale,
+        };
+        q.device.enqueue(QueuedPrim::SdpaBshdNaxBwdDq {
+            q: Arc::clone(&q_c.storage),
+            k: Arc::clone(&k_c.storage),
+            v: Arc::clone(&v_c.storage),
+            o: Arc::clone(&o_c.storage),
+            d_o: Arc::clone(&do_c.storage),
+            lse: Arc::clone(&lse_c.storage),
+            dq: Arc::clone(&dq.storage),
+            delta: Arc::clone(&delta.storage),
+            params,
+        })?;
+        q.device.enqueue(QueuedPrim::SdpaBshdNaxBwdDkv {
+            q: Arc::clone(&q_c.storage),
+            k: Arc::clone(&k_c.storage),
+            v: Arc::clone(&v_c.storage),
+            d_o: Arc::clone(&do_c.storage),
+            lse: Arc::clone(&lse_c.storage),
+            delta: Arc::clone(&delta.storage),
+            dk: Arc::clone(&dk.storage),
+            dv: Arc::clone(&dv.storage),
+            params,
+        })?;
+        Ok((dq, dk, dv))
+    }
+
     /// Fused FlashAttention-2 forward (`q: [B, H_q, S_q, D]`, `k/v: [B, H_kv, S_kv, D]`, `D <=
     /// 256`) returning `(output, lse)`. Zero `O(S^2)` allocation, native GQA and causal skip.
     ///

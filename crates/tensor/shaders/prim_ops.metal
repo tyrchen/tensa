@@ -959,7 +959,8 @@ kernel void prim_col2im_2d_f32(
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 /// Apple Silicon Metal 4 NAX Batched FP32 GEMM (`zero SMEM, zero K-loop barriers`).
-/// Uses zero-predication interior K-loop + hardware cooperative `cT.store(tC)` on full tiles.
+/// Uses 2D L2 cache tile swizzling, zero-predication interior `BK` loop, and hardware cooperative
+/// `cT.store(tC)` (including register-fused bias & alpha scaling).
 template <uint BM, uint BN, uint BK, bool TA, bool TB, bool HAS_BIAS>
 static inline void prim_bmm_nax_impl(
     device const float* a,
@@ -971,8 +972,24 @@ static inline void prim_bmm_nax_impl(
 ) {
     uint batch = tgid.z;
     if (batch >= p.batch) return;
-    uint row0 = tgid.y * BM;
-    uint col0 = tgid.x * BN;
+    uint num_m = (p.m + BM - 1u) / BM;
+    uint num_n = (p.n + BN - 1u) / BN;
+    uint tile_m = tgid.y;
+    uint tile_n = tgid.x;
+    // 2D L2 Cache Tile Swizzling (GROUP_M = 8) on large matrices to maximize A/B L2 reuse.
+    if (num_m >= 8u && num_n >= 8u) {
+        constexpr uint GROUP_M = 8u;
+        uint tile_id = tgid.y * num_n + tgid.x;
+        uint tiles_in_group = GROUP_M * num_n;
+        uint group_id = tile_id / tiles_in_group;
+        uint first_m = group_id * GROUP_M;
+        uint gm_size = min(GROUP_M, num_m - first_m);
+        uint in_group = tile_id % tiles_in_group;
+        tile_m = first_m + (in_group % gm_size);
+        tile_n = in_group / gm_size;
+    }
+    uint row0 = tile_m * BM;
+    uint col0 = tile_n * BN;
     if (row0 >= p.m || col0 >= p.n) return;
 
     bool full_mn = (row0 + BM <= p.m) && (col0 + BN <= p.n);
@@ -1001,6 +1018,7 @@ static inline void prim_bmm_nax_impl(
 
     uint k_full = p.k & ~(BK - 1u);
     if (full_mn) {
+        #pragma clang loop unroll_count(2)
         for (uint k0 = 0u; k0 < k_full; k0 += BK) {
             auto tA = TA
                 ? DevF32Tensor(a_base + size_t(k0) * size_t(p.m), dextents<int, 2>(int(BM), int(BK)), array<int, 2>{1, int(p.m)})
@@ -1020,7 +1038,20 @@ static inline void prim_bmm_nax_impl(
                 : DevF32Tensor(b_base + size_t(k_full) * size_t(p.n), dextents<int, 2>(int(BN), k_rem), array<int, 2>{1, int(p.n)});
             mm.run(tA, tB, cT);
         }
-        if (!HAS_BIAS && p.alpha == 1.0f && p.beta == 0.0f) {
+        if (p.beta == 0.0f) {
+            if (HAS_BIAS || p.alpha != 1.0f) {
+                #pragma clang loop unroll(full)
+                for (ushort i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        float v = p.alpha * cT[i];
+                        if (HAS_BIAS) {
+                            uint gn = col0 + uint(cT.get_multidimensional_index(i)[0]);
+                            v += bias[gn];
+                        }
+                        cT[i] = v;
+                    }
+                }
+            }
             auto tC = DevF32Tensor(
                 c_b + size_t(row0) * size_t(p.n) + size_t(col0),
                 dextents<int, 2>(int(BN), int(BM)),

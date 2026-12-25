@@ -477,6 +477,347 @@ fn run_core_autograd_suite<B: PrimBackend + TrainBackend>(
         ParityTolerance::BF16_TRAIN,
     )?;
 
+    // 9e. Zero-transpose BSHD FlashAttention (CPU fused & Metal 4 NAX) across D=32/64/128,
+    // aligned & unaligned sequence lengths, causal & non-causal.
+    for &(b, s, h, d, is_causal) in &[
+        (2_usize, 37_usize, 2_usize, 32_usize, true),
+        (2, 64, 2, 32, false),
+        (2, 64, 2, 64, true),
+        (1, 37, 2, 128, false),
+    ] {
+        let n = b * s * h * d;
+        let qv: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.031).sin() * 0.4).collect();
+        let kv: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.047).cos() * 0.4).collect();
+        let vv: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.061).sin() * 0.4).collect();
+        let dov: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.019).cos() * 0.3).collect();
+
+        let qf = Variable::param(Tensor::from_slice_f32(dev, &qv, [b, s, h, d])?);
+        let kf = Variable::param(Tensor::from_slice_f32(dev, &kv, [b, s, h, d])?);
+        let vf = Variable::param(Tensor::from_slice_f32(dev, &vv, [b, s, h, d])?);
+        let of = tensa_autograd::sdpa_bshd(&qf, &kf, &vf, None, is_causal, None)?;
+        of.backward_with_grad(Tensor::from_slice_f32(dev, &dov, [b, s, h, d])?)?;
+
+        // Unfused reference in [B, H, S, D]
+        let qr = Variable::param(Tensor::from_slice_f32(dev, &qv, [b, s, h, d])?);
+        let kr = Variable::param(Tensor::from_slice_f32(dev, &kv, [b, s, h, d])?);
+        let vr = Variable::param(Tensor::from_slice_f32(dev, &vv, [b, s, h, d])?);
+        let qh = qr.transpose(1, 2)?;
+        let kh = kr.transpose(1, 2)?;
+        let vh = vr.transpose(1, 2)?;
+        let sc = 1.0 / (d as f32).sqrt();
+        let mut scores = qh.matmul_transposed(&kh, false, true)?.mul_scalar(sc)?;
+        if is_causal {
+            let mask = Tensor::ones(dev, [s, s], DType::F32)?.triu(1)?;
+            scores = scores.masked_fill(&mask, -1e9)?;
+        }
+        let or = scores.softmax(-1)?.matmul(&vh)?.transpose(1, 2)?;
+        or.backward_with_grad(Tensor::from_slice_f32(dev, &dov, [b, s, h, d])?)?;
+
+        let tag = format!("{label}:sdpa_bshd_s{s}_d{d}_c{is_causal}");
+        let sdpa_tol = ParityTolerance {
+            max_abs_err: 1e-4,
+            min_cosine_sim: 0.999_99,
+            max_relative_l2: Some(1e-4),
+        };
+        assert_parity(
+            &format!("{tag}_o"),
+            &of.data().to_vec_f32()?,
+            &or.data().to_vec_f32()?,
+            sdpa_tol,
+        )?;
+        assert_parity(
+            &format!("{tag}_dq"),
+            &qf.grad().expect("dq").to_vec_f32()?,
+            &qr.grad().expect("dq_r").to_vec_f32()?,
+            sdpa_tol,
+        )?;
+        assert_parity(
+            &format!("{tag}_dk"),
+            &kf.grad().expect("dk").to_vec_f32()?,
+            &kr.grad().expect("dk_r").to_vec_f32()?,
+            sdpa_tol,
+        )?;
+        assert_parity(
+            &format!("{tag}_dv"),
+            &vf.grad().expect("dv").to_vec_f32()?,
+            &vr.grad().expect("dv_r").to_vec_f32()?,
+            sdpa_tol,
+        )?;
+
+        if dev.prim_ops().has_sdpa_bshd_nax(d) {
+            let qt = Tensor::from_slice_f32(dev, &qv, [b, s, h, d])?;
+            let kt = Tensor::from_slice_f32(dev, &kv, [b, s, h, d])?;
+            let vt = Tensor::from_slice_f32(dev, &vv, [b, s, h, d])?;
+            let dot = Tensor::from_slice_f32(dev, &dov, [b, s, h, d])?;
+            let (onax, lse) = Tensor::sdpa_bshd_nax_fwd(&qt, &kt, &vt, is_causal, sc)?;
+            let (dqn, dkn, dvn) =
+                Tensor::sdpa_bshd_nax_bwd(&qt, &kt, &vt, &onax, &dot, &lse, is_causal, sc)?;
+            assert_parity(
+                &format!("{tag}_nax_o"),
+                &onax.to_vec_f32()?,
+                &or.data().to_vec_f32()?,
+                sdpa_tol,
+            )?;
+            assert_parity(
+                &format!("{tag}_nax_dq"),
+                &dqn.to_vec_f32()?,
+                &qr.grad().expect("dq_r").to_vec_f32()?,
+                sdpa_tol,
+            )?;
+            assert_parity(
+                &format!("{tag}_nax_dk"),
+                &dkn.to_vec_f32()?,
+                &kr.grad().expect("dk_r").to_vec_f32()?,
+                sdpa_tol,
+            )?;
+            assert_parity(
+                &format!("{tag}_nax_dv"),
+                &dvn.to_vec_f32()?,
+                &vr.grad().expect("dv_r").to_vec_f32()?,
+                sdpa_tol,
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+#[ignore = "paired A/B microbenchmark for Metal 4 NAX FlashAttention vs strided BMM"]
+fn test_bench_sdpa_bshd_nax_vs_bmm_strided_on_metal() -> Result<()> {
+    use std::time::Instant;
+    let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+    assert!(dev.prim_ops().has_sdpa_bshd_nax(32));
+    assert!(dev.prim_ops().has_sdpa_bshd_nax(64));
+    assert!(dev.prim_ops().has_sdpa_bshd_nax(128));
+    for &(b, s, h, d, is_causal) in &[
+        (8_usize, 64_usize, 8_usize, 32_usize, false),
+        (4, 128, 8, 32, true),
+        (4, 256, 8, 64, true),
+        (4, 512, 8, 64, true),
+        (2, 1024, 8, 128, true),
+    ] {
+        let q = Tensor::randn(&dev, [b, s, h, d])?;
+        let k = Tensor::randn(&dev, [b, s, h, d])?;
+        let v = Tensor::randn(&dev, [b, s, h, d])?;
+        let dout = Tensor::randn(&dev, [b, s, h, d])?;
+        let sc = 1.0 / (d as f32).sqrt();
+        let q_bhr = (s * h * d, d, h * d);
+        let s_bhr = (h * s * s, s * s, s);
+        let iters = if s <= 128 { 40 } else { 15 };
+
+        // Warmup both
+        for _ in 0..3 {
+            let (o, lse) = Tensor::sdpa_bshd_nax_fwd(&q, &k, &v, is_causal, sc)?;
+            let _ = Tensor::sdpa_bshd_nax_bwd(&q, &k, &v, &o, &dout, &lse, is_causal, sc)?;
+            let sc_t = q.bmm_strided(
+                &k,
+                [b, h, s, s],
+                b,
+                h,
+                s,
+                s,
+                d,
+                false,
+                true,
+                q_bhr,
+                q_bhr,
+                s_bhr,
+                sc,
+            )?;
+            let pr = sc_t.causal_softmax(is_causal)?;
+            let _ = pr.bmm_strided(
+                &v,
+                [b, s, h, d],
+                b,
+                h,
+                s,
+                d,
+                s,
+                false,
+                false,
+                s_bhr,
+                q_bhr,
+                q_bhr,
+                1.0,
+            )?;
+            let _ = pr.bmm_strided(
+                &dout,
+                [b, s, h, d],
+                b,
+                h,
+                s,
+                d,
+                s,
+                true,
+                false,
+                s_bhr,
+                q_bhr,
+                q_bhr,
+                1.0,
+            )?;
+            let dp = dout.bmm_strided(
+                &v,
+                [b, h, s, s],
+                b,
+                h,
+                s,
+                s,
+                d,
+                false,
+                true,
+                q_bhr,
+                q_bhr,
+                s_bhr,
+                1.0,
+            )?;
+            let ds = Tensor::softmax_bwd(&dp, &pr, sc)?;
+            let _ = ds.bmm_strided(
+                &k,
+                [b, s, h, d],
+                b,
+                h,
+                s,
+                d,
+                s,
+                false,
+                false,
+                s_bhr,
+                q_bhr,
+                q_bhr,
+                1.0,
+            )?;
+            let _ = ds.bmm_strided(
+                &q,
+                [b, s, h, d],
+                b,
+                h,
+                s,
+                d,
+                s,
+                true,
+                false,
+                s_bhr,
+                q_bhr,
+                q_bhr,
+                1.0,
+            )?;
+            dev.flush()?;
+        }
+
+        let t0 = Instant::now();
+        for _ in 0..iters {
+            let (o, lse) = Tensor::sdpa_bshd_nax_fwd(&q, &k, &v, is_causal, sc)?;
+            let _ = Tensor::sdpa_bshd_nax_bwd(&q, &k, &v, &o, &dout, &lse, is_causal, sc)?;
+            dev.flush()?;
+        }
+        let nax_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+        let t1 = Instant::now();
+        for _ in 0..iters {
+            let sc_t = q.bmm_strided(
+                &k,
+                [b, h, s, s],
+                b,
+                h,
+                s,
+                s,
+                d,
+                false,
+                true,
+                q_bhr,
+                q_bhr,
+                s_bhr,
+                sc,
+            )?;
+            let pr = sc_t.causal_softmax(is_causal)?;
+            let _ = pr.bmm_strided(
+                &v,
+                [b, s, h, d],
+                b,
+                h,
+                s,
+                d,
+                s,
+                false,
+                false,
+                s_bhr,
+                q_bhr,
+                q_bhr,
+                1.0,
+            )?;
+            let _ = pr.bmm_strided(
+                &dout,
+                [b, s, h, d],
+                b,
+                h,
+                s,
+                d,
+                s,
+                true,
+                false,
+                s_bhr,
+                q_bhr,
+                q_bhr,
+                1.0,
+            )?;
+            let dp = dout.bmm_strided(
+                &v,
+                [b, h, s, s],
+                b,
+                h,
+                s,
+                s,
+                d,
+                false,
+                true,
+                q_bhr,
+                q_bhr,
+                s_bhr,
+                1.0,
+            )?;
+            let ds = Tensor::softmax_bwd(&dp, &pr, sc)?;
+            let _ = ds.bmm_strided(
+                &k,
+                [b, s, h, d],
+                b,
+                h,
+                s,
+                d,
+                s,
+                false,
+                false,
+                s_bhr,
+                q_bhr,
+                q_bhr,
+                1.0,
+            )?;
+            let _ = ds.bmm_strided(
+                &q,
+                [b, s, h, d],
+                b,
+                h,
+                s,
+                d,
+                s,
+                true,
+                false,
+                s_bhr,
+                q_bhr,
+                q_bhr,
+                1.0,
+            )?;
+            dev.flush()?;
+        }
+        let bmm_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+        eprintln!(
+            "B={b} S={s:4} H={h} D={d:3} causal={is_causal:5} | NAX_FA2={nax_ms:6.3} ms | \
+             BMM_STRIDED={bmm_ms:6.3} ms | speedup={:.2}x",
+            bmm_ms / nax_ms
+        );
+    }
     Ok(())
 }
 
