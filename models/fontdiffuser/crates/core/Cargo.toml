@@ -1,0 +1,33 @@
+[package]
+name = "tensa-fontdiffuser"
+description = "Pure-Rust FontDiffuser + Rank-32 LoRA + 12-step DPM-Solver++ + UniversalBladeSR512 calligraphy engine on tensa-core + tensa-ops"
+categories = ["multimedia::images", "science"]
+keywords = ["fontdiffuser", "calligraphy", "diffusion", "lora", "tensa"]
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["tensa-ops/cuda"]
+
+[dependencies]
+half.workspace = true
+image.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+tensa-core.workspace = true
+tensa-ops.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tensa-metal.workspace = true
+
+[lints]
+workspace = true

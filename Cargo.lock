@@ -5112,6 +5112,7 @@ dependencies = [
  "flux-schnell-core",
  "futures-util",
  "gemma4-rs",
+ "image",
  "index-tts-rs-core",
  "indicatif",
  "ltx-pipeline",
@@ -5129,6 +5130,7 @@ dependencies = [
  "tempfile",
  "tensa",
  "tensa-core",
+ "tensa-fontdiffuser",
  "tensa-lm-train",
  "tensa-runtime",
  "tensa-server",
@@ -5172,6 +5174,21 @@ dependencies = [
  "cudarc",
  "tensa-conformance",
  "tensa-core",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-fontdiffuser"
+version = "0.1.0"
+dependencies = [
+ "half",
+ "image",
+ "safetensors",
+ "serde",
+ "tensa-core",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror",
  "tracing",
 ]
 
