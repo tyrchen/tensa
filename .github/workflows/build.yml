@@ -140,6 +140,7 @@ jobs:
           -p tensa-nn
           -p tensa-optim
           -p tensa-data
+          -p tensa-audio-train
           -p tensa-lm-train
           -p tensa-vision-train
           -p tensa-import
@@ -167,6 +168,7 @@ jobs:
           -p tensa-nn
           -p tensa-optim
           -p tensa-data
+          -p tensa-audio-train
           -p tensa-vision-train
           -p tensa-import
           -p tensa

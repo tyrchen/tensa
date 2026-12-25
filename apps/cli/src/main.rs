@@ -13,8 +13,6 @@ mod chat;
 mod client;
 mod hf_hub_io;
 mod hub;
-mod kokoro_clone;
-mod kokoro_train_cli;
 mod plugins;
 mod train;
 mod train_ops;
@@ -665,12 +663,6 @@ enum Command {
     /// Native zero-PyTorch GPU audio quality, speaker similarity & bilingual ASR verification
     /// (UTMOS22 + CAM++ + Cohere-ASR + Welch spectral buzz audit).
     AudioVerify(audio_verify::AudioVerifyArgs),
-    /// Native zero-PyTorch GPU Kokoro-82M-v1.1-zh manifold-constrained voice cloning directly
-    /// guided by Metal CAM++ + UTMOS22 + Welch spectral gates.
-    KokoroClone(kokoro_clone::KokoroCloneArgs),
-    /// Native zero-PyTorch GPU Kokoro-82M-v1.1-zh two-stage fine-tuning (ProsodyPredictor +
-    /// Decoder Mel/MultiRes-STFT/MPD+MRD LSGAN).
-    KokoroTrain(kokoro_train_cli::KokoroTrainArgs),
     /// Train a PyTorch `torch.export` (ATen Core IR JSON + Safetensors) model natively on CPU,
     /// Apple Metal, or NVIDIA CUDA with zero Python runtime.
     #[cfg(feature = "train")]
@@ -1159,16 +1151,6 @@ async fn main() -> Result<()> {
             tokio::task::spawn_blocking(move || audio_verify::run_audio_verify(args))
                 .await
                 .context("audio-verify worker panicked")?
-        }
-        Command::KokoroClone(args) => {
-            tokio::task::spawn_blocking(move || kokoro_clone::run_kokoro_clone(args))
-                .await
-                .context("kokoro-clone worker panicked")?
-        }
-        Command::KokoroTrain(args) => {
-            tokio::task::spawn_blocking(move || kokoro_train_cli::run_kokoro_train_cli(args))
-                .await
-                .context("kokoro-train worker panicked")?
         }
         #[cfg(feature = "train")]
         Command::ImportTrain {

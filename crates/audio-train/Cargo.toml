@@ -1,6 +1,6 @@
 [package]
 name = "tensa-audio-train"
-description = "Zero-PyTorch native GPU multimodal audio & edge neural TTS training engine (Vocos ConvNeXt + full-context BiTransformer, Metal & CUDA)"
+description = "Zero-PyTorch native GPU audio training building blocks (Mel/MultiRes-STFT losses, HiFi-GAN MPD+MRD discriminators, UTMOS22 neural MOS, and spectral/prosody verification) for Metal & CUDA"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

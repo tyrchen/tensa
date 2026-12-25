@@ -243,7 +243,7 @@ check-agent-sync:
 # boundaries (`clade:DES-504`).
 check-boundaries-static:
 	@python3 -c 'import pathlib, sys; \
-	roots = ["crates/core/src", "crates/cpu/src", "crates/tensor/src", "crates/autograd/src", "crates/graph/src", "crates/nn/src", "crates/optim/src", "crates/data/src", "crates/vision-train/src", "crates/import/src", "crates/tensa/src"]; \
+	roots = ["crates/core/src", "crates/cpu/src", "crates/tensor/src", "crates/autograd/src", "crates/graph/src", "crates/nn/src", "crates/optim/src", "crates/data/src", "crates/audio-train/src", "crates/vision-train/src", "crates/import/src", "crates/tensa/src"]; \
 	bad = []; \
 	[bad.append((str(p), len(p.read_text().splitlines()))) for r in roots for p in pathlib.Path(r).rglob("*.rs") if len(p.read_text().splitlines()) > 1100]; \
 	bad and (print("Boundary violation (>1100 lines):", bad, file=sys.stderr) or sys.exit(1)); \
