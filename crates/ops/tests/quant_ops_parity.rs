@@ -6,7 +6,9 @@ mod metal_parity {
     use std::sync::Arc;
 
     use half::bf16;
-    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, QuantWeight, Result};
+    use tensa_core::{
+        Backend, CommandList, DeviceBuffer, DeviceView, Placement, QuantWeight, Result,
+    };
     use tensa_metal::MetalContext;
     use tensa_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedOpsLibrary, SharedQuantOps};
 
@@ -164,6 +166,111 @@ mod metal_parity {
                     .reduce(|a, b| if reference[b] > reference[a] { b } else { a })
                     .unwrap_or(0);
                 assert_eq!(top.as_bytes()?, (expected as u32).to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_handle_unaligned_input_for_packed_q5_q6() -> Result<()> {
+        let (dev, ops) = load_ops()?;
+        let (k, n) = (384, 70);
+        let mut padded = vec![bf16::ZERO];
+        padded.extend(
+            (0..35 * k).map(|i| bf16::from_f32(((i * 13 + i / 9) % 17) as f32 / 16.0 - 0.5)),
+        );
+        let x_buf = dev.device_buffer_from_slice(&bf16_to_bytes(&padded))?;
+        let inputs = &padded[1..];
+        for bits in [5, 6] {
+            let (qw, dense) = packed_fixture(&dev, bits, 64, n, k)?;
+            let w = qw.as_view();
+            let mut reference = Vec::new();
+            for row in inputs.chunks_exact(k) {
+                for weight in dense.chunks_exact(k) {
+                    reference.push(bf16::from_f32(
+                        row.iter().zip(weight).map(|(a, b)| a.to_f32() * b).sum(),
+                    ));
+                }
+            }
+            for m in [1, 3, 35] {
+                let x_unaligned = x_buf.view().subslice(2, m * k * 2)?;
+                let y = dev.alloc_buffer(m * n * 2, Placement::Host)?;
+                let mut batch = dev.begin_batch()?;
+                ops.linear_affine_quantized(&mut batch, x_unaligned, w, y.view(), m as u32)?;
+                batch.commit_and_wait()?;
+                for (i, v) in bytes_to_bf16(y.as_bytes()?).iter().enumerate() {
+                    assert_eq!(*v, reference[i], "unaligned bits={bits}, m={m}, i={i}");
+                }
+            }
+            let x1 = x_buf.view().subslice(2, k * 2)?;
+            let gate = dev.alloc_buffer(n, Placement::Host)?;
+            let ple = dev.alloc_buffer(n * 2, Placement::Host)?;
+            let vals = dev.alloc_buffer(LM_HEAD_ARGMAX_MAX_TGS * 4, Placement::Host)?;
+            let idxs = dev.alloc_buffer(LM_HEAD_ARGMAX_MAX_TGS * 4, Placement::Host)?;
+            let top = dev.alloc_buffer(4, Placement::Host)?;
+            let mut batch = dev.begin_batch()?;
+            ops.qmv_geglu_quantized(&mut batch, x1, w, gate.view())?;
+            ops.qmv_geglu_mul_quantized(&mut batch, x1, w, x1, ple.view())?;
+            ops.lm_head_argmax_quantized(&mut batch, x1, w, vals.view(), idxs.view(), top.view())?;
+            batch.commit_and_wait()?;
+            for (out, mul) in [(&gate, &reference[n / 2..n]), (&ple, &inputs[..n])] {
+                for (i, v) in bytes_to_bf16(out.as_bytes()?).iter().enumerate() {
+                    let expected = gelu_tanh(reference[i].to_f32()) * mul[i].to_f32();
+                    assert!((v.to_f32() - expected).abs() <= 0.01 * expected.abs().max(1.0));
+                }
+            }
+            let expected = (0..n)
+                .reduce(|a, b| if reference[b] > reference[a] { b } else { a })
+                .unwrap_or(0);
+            assert_eq!(top.as_bytes()?, (expected as u32).to_le_bytes());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_match_cpu_for_strided_mixed_width_linear() -> Result<()> {
+        let (dev, ops) = load_ops()?;
+        let k = 256;
+        let parts_spec = [(4_usize, 13_usize), (5, 17), (6, 19), (8, 21)];
+        let total_n: usize = parts_spec.iter().map(|&(_, n)| n).sum();
+        let inputs: Vec<_> = (0..35 * k)
+            .map(|i| bf16::from_f32(((i * 7 + i / 5) % 15) as f32 / 16.0 - 0.5))
+            .collect();
+        let x = dev.device_buffer_from_slice(&bf16_to_bytes(&inputs))?;
+        let mut weights = Vec::new();
+        let mut dense_rows = Vec::new();
+        for &(bits, part_n) in &parts_spec {
+            let (qw, dense) = packed_fixture(&dev, bits, 64, part_n, k)?;
+            weights.push(qw);
+            dense_rows.extend_from_slice(&dense);
+        }
+        let mut reference = Vec::new();
+        for row in inputs.chunks_exact(k) {
+            for weight in dense_rows.chunks_exact(k) {
+                reference.push(bf16::from_f32(
+                    row.iter().zip(weight).map(|(a, b)| a.to_f32() * b).sum(),
+                ));
+            }
+        }
+        for m in [1_usize, 3, 35] {
+            let y = dev.alloc_buffer(m * total_n * 2, Placement::Host)?;
+            let mut batch = dev.begin_batch()?;
+            let mut col_offset = 0_u32;
+            for qw in &weights {
+                ops.linear_affine_quantized_strided(
+                    &mut batch,
+                    x.view(),
+                    qw.as_view(),
+                    y.view(),
+                    m as u32,
+                    total_n as u32,
+                    col_offset,
+                )?;
+                col_offset += qw.out_dim;
+            }
+            batch.commit_and_wait()?;
+            for (i, v) in bytes_to_bf16(y.as_bytes()?).iter().enumerate() {
+                assert_eq!(*v, reference[i], "strided mixed m={m}, i={i}");
             }
         }
         Ok(())

@@ -1435,6 +1435,7 @@ kernel void qmm_affine(
     constant uint& n_dim [[buffer(8)]],
     constant uint& group_size [[buffer(9)]],
     constant uint& has_bias [[buffer(10)]],
+    constant uint& out_stride [[buffer(11)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -1462,7 +1463,7 @@ kernel void qmm_affine(
     simdgroup_float8x8 acc11 = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
 
     bool x_aligned = ((k_dim & 3u) == 0u) && ((((ulong)x) & 7ul) == 0ul);
-    bool w_aligned = ((k_dim & 3u) == 0u) && ((((ulong)wq) & 3ul) == 0ul);
+    bool w_aligned = ((k_dim & 3u) == 0u) && (Bits != 8 || ((((ulong)wq) & 3ul) == 0ul));
 
     for (uint k0 = 0; k0 < k_dim; k0 += BK) {
         bool full_k = (k0 + BK <= k_dim);
@@ -1548,7 +1549,7 @@ kernel void qmm_affine(
         if (gr < m_dim && gc < n_dim) {
             float v = sA[idx];
             if (has_bias != 0) v += bf16_to_f32(bias[gc]);
-            y[ulong(gr) * ulong(n_dim) + ulong(gc)] = f32_to_bf16(v);
+            y[ulong(gr) * ulong(out_stride) + ulong(gc)] = f32_to_bf16(v);
         }
     }
 }
@@ -1558,7 +1559,7 @@ kernel void qmm_affine(
     template [[host_name("qmm_affine_" #B "b")]] kernel void qmm_affine<B>( \
         device const bf16_t*, device const uchar*, device const bf16_t*, device const bf16_t*, \
         device const bf16_t*, device bf16_t*, constant uint&, constant uint&, constant uint&, \
-        constant uint&, constant uint&, uint2, uint, uint);
+        constant uint&, constant uint&, constant uint&, uint2, uint, uint);
 TENSA_AFFINE_GEMM(5)
 TENSA_AFFINE_GEMM(6)
 TENSA_AFFINE_GEMM(8)
@@ -1579,6 +1580,7 @@ kernel void qmm_affine_4b(
     constant uint& n_dim [[buffer(8)]],
     constant uint& group_size [[buffer(9)]],
     constant uint& has_bias [[buffer(10)]],
+    constant uint& out_stride [[buffer(11)]],
     uint2 tgid [[threadgroup_position_in_grid]],
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -1698,7 +1700,7 @@ kernel void qmm_affine_4b(
         if (gr < m_dim && gc < n_dim) {
             float v = sA[idx];
             if (has_bias != 0) v += bf16_to_f32(bias[gc]);
-            y[ulong(gr) * ulong(n_dim) + ulong(gc)] = f32_to_bf16(v);
+            y[ulong(gr) * ulong(out_stride) + ulong(gc)] = f32_to_bf16(v);
         }
     }
 }
@@ -3384,15 +3386,25 @@ inline float tensa_packed_dot(
     float acc = 0.0f;
     ulong base = ulong(row) * k;
     uint shift = ctz(gs);
-    for (uint i = lane * 8; i < k; i += 256) {
-        float4 a = bf16x4_to_f32x4(x + i);
-        float4 b = bf16x4_to_f32x4(x + i + 4);
-        float4 qa = tensa_unpack4<Bits>(w, base + i);
-        float4 qb = tensa_unpack4<Bits>(w, base + i + 4);
-        float sum = (a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w);
-        ulong g = (base + i) >> shift;
-        acc = fma(dot(a, qa) + dot(b, qb), bf16_to_f32(scales[g]),
-                  fma(sum, bf16_to_f32(biases[g]), acc));
+    if ((((ulong)x) & 7ul) == 0ul) {
+        for (uint i = lane * 8; i < k; i += 256) {
+            float4 a = bf16x4_to_f32x4(x + i);
+            float4 b = bf16x4_to_f32x4(x + i + 4);
+            float4 qa = tensa_unpack4<Bits>(w, base + i);
+            float4 qb = tensa_unpack4<Bits>(w, base + i + 4);
+            float sum = (a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w);
+            ulong g = (base + i) >> shift;
+            acc = fma(dot(a, qa) + dot(b, qb), bf16_to_f32(scales[g]),
+                      fma(sum, bf16_to_f32(biases[g]), acc));
+        }
+    } else {
+        for (uint i = lane; i < k; i += 32) {
+            ulong idx = base + i;
+            ulong g = idx >> shift;
+            float q = float(tensa_affine_code(w, idx, Bits));
+            float weight = fma(q, bf16_to_f32(scales[g]), bf16_to_f32(biases[g]));
+            acc = fma(bf16_to_f32(x[i]), weight, acc);
+        }
     }
     return simd_sum(acc);
 }
@@ -3466,6 +3478,7 @@ kernel void qmv_lm_head_argmax_packed(
 ) {
     threadgroup float tg_vals[4];
     threadgroup uint tg_idxs[4];
+    if (tg >= count) return;
     float best = -INFINITY;
     uint idx = 0xffffffffu;
     for (uint row = 4 * tg + sg; row < n; row += 4 * count) {

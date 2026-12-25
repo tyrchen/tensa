@@ -1057,16 +1057,18 @@ mod tests {
         );
         assert_eq!(mixed.memory_bytes(), (4 + 5 + 6 + 8) * 4 + 4 * 4);
         let kernels = crate::kernels::Gemma4Kernels::load(&dev)?;
-        let x = dev.device_buffer_from_slice(&[bf16::ONE.to_bits(); 64])?;
-        let y = dev.alloc_buffer(16, Placement::Host)?;
-        let mut batch = dev.begin_batch()?;
-        kernels.linear_weight_fwd(&mut batch, x.view(), &mixed, y.view(), 2, 4, 32)?;
-        batch.commit_and_wait()?;
         let expected: Vec<_> = [15., 31., 63., 255.]
             .into_iter()
             .flat_map(|q| bf16::from_f32((q * 0.5 - 1.0) * 32.0).to_le_bytes())
             .collect();
-        assert_eq!(y.as_bytes()?, expected.repeat(2));
+        for m in [1_u32, 2, 35] {
+            let x = dev.device_buffer_from_slice(&vec![bf16::ONE.to_bits(); m as usize * 32])?;
+            let y = dev.alloc_buffer(m as usize * 8, Placement::Host)?;
+            let mut batch = dev.begin_batch()?;
+            kernels.linear_weight_fwd(&mut batch, x.view(), &mixed, y.view(), m, 4, 32)?;
+            batch.commit_and_wait()?;
+            assert_eq!(y.as_bytes()?, expected.repeat(m as usize));
+        }
         Ok(())
     }
 }

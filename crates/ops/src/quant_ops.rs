@@ -333,6 +333,125 @@ impl<B: Backend> SharedQuantOps<B> {
             };
         }
 
+        self.encode_qmm_affine(batch, x, w, out, m, w.out_dim)
+    }
+
+    /// Encodes affine-quantized linear projection writing `[m, w.out_dim]` into column slice
+    /// `col_offset..col_offset + w.out_dim` of a row-major `[m, out_stride]` BF16 matrix.
+    ///
+    /// Used by mixed-width fused projections so prefill (`m > 1`) executes one tiled GEMM per
+    /// width component instead of `m` single-token matvecs per component.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on unsupported bit width, geometry, column bounds, or
+    /// buffer size mismatches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_affine_quantized_strided(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        out: B::View<'_>,
+        m: u32,
+        out_stride: u32,
+        col_offset: u32,
+    ) -> Result<()> {
+        const KERNEL: &str = "SharedQuantOps::linear_affine_quantized_strided";
+        if m == 0 {
+            return Ok(());
+        }
+        Self::validate_quant_weight(KERNEL, w)?;
+        if col_offset
+            .checked_add(w.out_dim)
+            .is_none_or(|end| end > out_stride)
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: format!(
+                    "column slice {}..+{} exceeds out_stride {}",
+                    col_offset, w.out_dim, out_stride
+                ),
+            });
+        }
+        if out_stride == w.out_dim && col_offset == 0 {
+            return self.linear_affine_quantized(batch, x, w, out, m);
+        }
+        let m_s = m as usize;
+        let k_s = w.in_dim as usize;
+        let stride_s = out_stride as usize;
+        let x_need = m_s
+            .checked_mul(k_s)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: "input byte size overflow".to_owned(),
+            })?;
+        let y_need = m_s
+            .checked_mul(stride_s)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: "output byte size overflow".to_owned(),
+            })?;
+        if x.len_bytes() < x_need || out.len_bytes() < y_need {
+            return Err(BackendError::InvalidArgs {
+                kernel: KERNEL,
+                reason: "activation buffer smaller than required strided BF16 shape".to_owned(),
+            });
+        }
+        let col_byte_off =
+            (col_offset as usize)
+                .checked_mul(2)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: KERNEL,
+                    reason: "column byte offset overflow".to_owned(),
+                })?;
+        if m == 1 {
+            let row_bytes =
+                (w.out_dim as usize)
+                    .checked_mul(2)
+                    .ok_or_else(|| BackendError::InvalidArgs {
+                        kernel: KERNEL,
+                        reason: "output row byte size overflow".to_owned(),
+                    })?;
+            return self.linear_affine_quantized(
+                batch,
+                x,
+                w,
+                out.subslice(col_byte_off, row_bytes)?,
+                1,
+            );
+        }
+        let sub_len =
+            out.len_bytes()
+                .checked_sub(col_byte_off)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: KERNEL,
+                    reason: "column offset exceeds output buffer".to_owned(),
+                })?;
+        self.encode_qmm_affine(
+            batch,
+            x,
+            w,
+            out.subslice(col_byte_off, sub_len)?,
+            m,
+            out_stride,
+        )
+    }
+
+    fn encode_qmm_affine(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        out: B::View<'_>,
+        m: u32,
+        out_stride: u32,
+    ) -> Result<()> {
+        let m_s = m as usize;
+        let n_s = w.out_dim as usize;
+        let has_bias = 0_u32;
         let pso = match w.bits {
             5 => &self.qmm_affine_5b,
             6 => &self.qmm_affine_6b,
@@ -351,6 +470,7 @@ impl<B: Backend> SharedQuantOps<B> {
         batch.set_bytes(8, &w.out_dim)?;
         batch.set_bytes(9, &w.group_size)?;
         batch.set_bytes(10, &has_bias)?;
+        batch.set_bytes(11, &out_stride)?;
         let tile_n = if self.is_cuda { 64 } else { 32 };
         batch.dispatch_threadgroups((n_s.div_ceil(tile_n), m_s.div_ceil(32), 1), (128, 1, 1))
     }

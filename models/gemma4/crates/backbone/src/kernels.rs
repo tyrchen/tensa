@@ -7,8 +7,8 @@
 //! `gemma4.{metal,cu}`.
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
-    Placement, QuantView, Result as CoreResult,
+    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
+    QuantView, Result as CoreResult,
 };
 use tensa_ops::{SharedQuantOps, SharedTrainOps};
 
@@ -496,7 +496,8 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         match w {
             LinearWeight::Bf16(buf) => self.linear_bf16(batch, x, buf.view(), out, m, n, k),
             LinearWeight::Mixed(parts) => {
-                if parts.iter().any(|q| q.in_dim != k)
+                if parts.is_empty()
+                    || parts.iter().any(|q| q.in_dim != k)
                     || parts
                         .iter()
                         .try_fold(0u32, |sum, q| sum.checked_add(q.out_dim))
@@ -507,21 +508,28 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
                         reason: "mixed projection shape mismatch".into(),
                     });
                 }
-                // Each component writes its own columns in the interleaved output.
-                for row in 0..m as usize {
-                    let input = x.subslice(row * k as usize * 2, k as usize * 2)?;
-                    let mut offset = row * n as usize * 2;
-                    for part in parts {
-                        let len = part.out_dim as usize * 2;
-                        self.quant_ops.linear_affine_quantized(
-                            batch,
-                            input,
-                            part.as_view(),
-                            out.subslice(offset, len)?,
-                            1,
-                        )?;
-                        offset += len;
-                    }
+                if m == 0 {
+                    return Ok(());
+                }
+                // Each component writes its own columns in the row-major [m, n] output using a
+                // single QMV (m == 1) or strided tiled QMM (m > 1) dispatch per component.
+                let mut col_offset = 0u32;
+                for part in parts {
+                    self.quant_ops.linear_affine_quantized_strided(
+                        batch,
+                        B::reborrow(x),
+                        part.as_view(),
+                        B::reborrow(out),
+                        m,
+                        n,
+                        col_offset,
+                    )?;
+                    col_offset = col_offset.checked_add(part.out_dim).ok_or_else(|| {
+                        BackendError::InvalidArgs {
+                            kernel: "linear_weight_fwd",
+                            reason: "mixed projection column offset overflow".into(),
+                        }
+                    })?;
                 }
                 Ok(())
             }
