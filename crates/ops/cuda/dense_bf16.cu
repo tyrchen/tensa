@@ -2592,14 +2592,8 @@ TENSA_KERNEL_BOUNDS(128, 4) fp8_gemm_bf16(
 
 // ============================================================================
 // Fused Single-Token Quantized Gate+Up GeGLU (`clade:DES-479`)
+// Uses `tensa_gelu_tanh_f32` from `common.cuh`.
 // ============================================================================
-
-__device__ __forceinline__ float tensa_gelu_tanh_f32(float g) {
-    const float SQRT_2_OVER_PI = 0.7978845608028654f;
-    const float K = 0.044715f;
-    float inner = fminf(fmaxf(fmaf(K, g * g * g, g) * SQRT_2_OVER_PI, -15.0f), 15.0f);
-    return 0.5f * g * (1.0f + tanhf(inner));
-}
 
 TENSA_KERNEL_BOUNDS(128, 4) qmv_geglu_8b(
     TENSA_GRID_PARAM,
