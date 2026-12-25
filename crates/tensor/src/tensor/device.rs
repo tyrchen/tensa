@@ -1,0 +1,233 @@
+//! Device handle, lazy GPU command batching, and [`ResourceLifecycle`] (`clade:DES-504`).
+#![forbid(unsafe_code)]
+
+use std::{
+    fmt,
+    sync::{Arc, Mutex},
+};
+
+use tensa_core::{
+    Backend, ByteSize, CommandList, DeviceKind, LiveResourceSnapshot, Placement, ResourceLifecycle,
+};
+
+use crate::{
+    allocator::{AllocatorStats, CachingAllocator},
+    error::{Result, TensorError},
+    prim_ops::{PrimBackend, PrimOps, QueuedPrim},
+    rng::PhiloxState,
+};
+
+/// Maximum queued GPU primitive dispatches before automatic command-buffer commit.
+const MAX_QUEUED_GPU_OPS: usize = 128;
+
+/// [`CachingAllocator`], a deterministic [`PhiloxState`] RNG stream, and (on GPU backends) a
+/// zero-sync lazy command batch queue collapsing consecutive ops into single command buffers.
+pub struct Device<B: Backend> {
+    pub(crate) backend: Arc<B>,
+    pub(crate) ops: Arc<PrimOps<B>>,
+    pub(crate) allocator: CachingAllocator<B>,
+    rng: Arc<Mutex<PhiloxState>>,
+    queue: Arc<Mutex<Vec<QueuedPrim<B>>>>,
+    use_batching: bool,
+    pub(crate) placement: Placement,
+}
+
+impl<B: Backend> Clone for Device<B> {
+    fn clone(&self) -> Self {
+        Self {
+            backend: Arc::clone(&self.backend),
+            ops: Arc::clone(&self.ops),
+            allocator: self.allocator.clone(),
+            rng: Arc::clone(&self.rng),
+            queue: Arc::clone(&self.queue),
+            use_batching: self.use_batching,
+            placement: self.placement,
+        }
+    }
+}
+
+impl<B: Backend> fmt::Debug for Device<B> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Device")
+            .field("kind", &self.backend.caps().kind)
+            .field("placement", &self.placement)
+            .field("allocator", &self.allocator.stats())
+            .finish()
+    }
+}
+
+impl<B: PrimBackend> Device<B> {
+    /// Creates a [`Device`] bound to `backend` with a 512 MiB caching pool and seed `0`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader / kernel library loading errors.
+    pub fn new(backend: Arc<B>) -> Result<Self> {
+        let ops = Arc::new(backend.load_prim_ops()?);
+        let kind = backend.caps().kind;
+        let placement = match kind {
+            DeviceKind::Cuda => Placement::Device,
+            DeviceKind::Metal | DeviceKind::Cpu => Placement::Host,
+        };
+        let use_batching = matches!(kind, DeviceKind::Metal | DeviceKind::Cuda);
+        let allocator = CachingAllocator::new(Arc::clone(&backend));
+        Ok(Self {
+            backend,
+            ops,
+            allocator,
+            rng: Arc::new(Mutex::new(PhiloxState::new(0))),
+            queue: Arc::new(Mutex::new(Vec::with_capacity(MAX_QUEUED_GPU_OPS))),
+            use_batching,
+            placement,
+        })
+    }
+
+    /// Commits and waits for all queued GPU operations on this device, releasing pinned temporary
+    /// buffers back to the [`CachingAllocator`]. No-op on CPU or when the queue is empty.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU encoding or execution errors.
+    pub fn flush(&self) -> Result<()> {
+        if !self.use_batching {
+            return Ok(());
+        }
+        let ops = {
+            let mut guard = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.is_empty() {
+                return Ok(());
+            }
+            std::mem::take(&mut *guard)
+        };
+        let mut cmd = self.backend.begin_batch()?;
+        for (i, op) in ops.iter().enumerate() {
+            if i > 0 {
+                cmd.barrier()?;
+            }
+            self.ops.encode_queued(&self.backend, &mut cmd, op)?;
+        }
+        cmd.commit_and_wait()?;
+        drop(ops);
+        Ok(())
+    }
+
+    pub(crate) fn enqueue(&self, op: QueuedPrim<B>) -> Result<()> {
+        if !self.use_batching {
+            let mut cmd = self.backend.begin_batch()?;
+            self.ops.encode_queued(&self.backend, &mut cmd, &op)?;
+            cmd.commit_and_wait()?;
+            return Ok(());
+        }
+        let should_flush = {
+            let mut guard = self
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push(op);
+            guard.len() >= MAX_QUEUED_GPU_OPS
+        };
+        if should_flush {
+            self.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Underlying [`Backend`] handle.
+    #[must_use]
+    pub fn backend(&self) -> &Arc<B> {
+        &self.backend
+    }
+
+    /// Loaded [`PrimOps`] dispatcher.
+    #[must_use]
+    pub fn prim_ops(&self) -> &Arc<PrimOps<B>> {
+        &self.ops
+    }
+
+    /// Underlying [`CachingAllocator`].
+    #[must_use]
+    pub const fn allocator(&self) -> &CachingAllocator<B> {
+        &self.allocator
+    }
+
+    /// Live allocator statistics snapshot.
+    #[must_use]
+    pub fn allocator_stats(&self) -> AllocatorStats {
+        self.allocator.stats()
+    }
+
+    /// Releases all idle cached device buffers back to the OS / driver.
+    pub fn trim_cache(&self) {
+        let _ = self.flush();
+        self.allocator.trim();
+    }
+
+    /// Resets the device Philox-4x32-10 PRNG seed (offset resets to `0`).
+    pub fn manual_seed(&self, seed: u64) {
+        let mut guard = self
+            .rng
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = PhiloxState::new(seed);
+    }
+
+    /// Returns the current [`PhiloxState`] snapshot without advancing it.
+    #[must_use]
+    pub fn rng_state(&self) -> PhiloxState {
+        *self
+            .rng
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Restores a previously captured [`PhiloxState`] snapshot (e.g. for activation remat).
+    pub fn set_rng_state(&self, state: PhiloxState) {
+        let mut guard = self
+            .rng
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = state;
+    }
+
+    pub(crate) fn reserve_rng(&self, num_elements: usize) -> PhiloxState {
+        let mut guard = self
+            .rng
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.reserve(num_elements)
+    }
+
+    /// Default buffer [`Placement`] for tensors allocated on this device.
+    #[must_use]
+    pub const fn placement(&self) -> Placement {
+        self.placement
+    }
+}
+
+impl<B: PrimBackend> ResourceLifecycle for Device<B> {
+    type Error = TensorError;
+
+    fn flush_pending(&self) -> Result<()> {
+        self.flush()
+    }
+
+    fn reclaim_idle(&self) -> Result<()> {
+        self.flush()?;
+        self.allocator.trim();
+        Ok(())
+    }
+
+    fn resource_snapshot(&self) -> LiveResourceSnapshot {
+        let s = self.allocator.stats();
+        LiveResourceSnapshot {
+            live_bytes: ByteSize(s.live_bytes),
+            peak_live_bytes: ByteSize(s.peak_live_bytes),
+            cached_bytes: ByteSize(s.cached_bytes),
+            cache_hits: s.cache_hits,
+            cache_misses: s.cache_misses,
+        }
+    }
+}

@@ -1,0 +1,216 @@
+//! Decoupled Weight-Decay [`AdamW`] (FP32 and block-quantized 8-bit state) (`clade:DES-504`).
+#![forbid(unsafe_code)]
+
+use tensa_core::DType;
+use tensa_tensor::{PrimBackend, Tensor};
+
+use super::{Optimizer, ParamGroup};
+use crate::error::Result;
+
+// ================================================================================================
+// 1. AdamW (FP32 exact + 8-bit blockwise quantized state mode for 3.94x VRAM reduction)
+// ================================================================================================
+
+/// Blockwise 8-bit quantized moment buffer (`BLOCK_SIZE = 256`, ~3.94× smaller than FP32).
+#[derive(Debug, Clone)]
+struct Q8State {
+    q: Vec<i8>,
+    scales: Vec<f32>,
+}
+
+impl Q8State {
+    const BLOCK: usize = 256;
+
+    fn quantize(vals: &[f32]) -> Self {
+        let n_blocks = vals.len().div_ceil(Self::BLOCK);
+        let mut q = vec![0_i8; vals.len()];
+        let mut scales = vec![0.0_f32; n_blocks];
+        for (bi, chunk) in vals.chunks(Self::BLOCK).enumerate() {
+            let amax = chunk.iter().fold(0.0_f32, |acc, &v| acc.max(v.abs()));
+            let scale = if amax > 0.0 { amax / 127.0 } else { 1.0 };
+            scales[bi] = scale;
+            let inv = 1.0 / scale;
+            let base = bi * Self::BLOCK;
+            for (i, &v) in chunk.iter().enumerate() {
+                q[base + i] = (v * inv).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        Self { q, scales }
+    }
+
+    fn dequantize(&self) -> Vec<f32> {
+        let mut out = vec![0.0_f32; self.q.len()];
+        for (bi, chunk) in self.q.chunks(Self::BLOCK).enumerate() {
+            let scale = self.scales[bi];
+            let base = bi * Self::BLOCK;
+            for (i, &qv) in chunk.iter().enumerate() {
+                out[base + i] = f32::from(qv) * scale;
+            }
+        }
+        out
+    }
+}
+
+#[derive(Debug)]
+enum AdamMoment<B: PrimBackend> {
+    Fp32 { m: Tensor<B>, v: Tensor<B> },
+    Q8 { m: Q8State, v: Q8State },
+}
+
+/// Decoupled Weight Decay AdamW optimizer supporting both exact FP32 moments and 8-bit blockwise
+/// quantized moments (`quantized_8bit = true`).
+#[derive(Debug)]
+pub struct AdamW<B: PrimBackend> {
+    groups: Vec<ParamGroup<B>>,
+    beta1: f32,
+    beta2: f32,
+    eps: f32,
+    quantized_8bit: bool,
+    step_count: u64,
+    states: Vec<Vec<Option<AdamMoment<B>>>>,
+}
+
+impl<B: PrimBackend> AdamW<B> {
+    /// Creates an FP32 [`AdamW`] optimizer (`beta1 = 0.9, beta2 = 0.999, eps = 1e-8`).
+    #[must_use]
+    pub fn new(groups: Vec<ParamGroup<B>>) -> Self {
+        let states = groups
+            .iter()
+            .map(|g| (0..g.params.len()).map(|_| None).collect())
+            .collect();
+        Self {
+            groups,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            quantized_8bit: false,
+            step_count: 0,
+            states,
+        }
+    }
+
+    /// Configures `(beta1, beta2)` exponential decay rates.
+    #[must_use]
+    pub const fn with_betas(mut self, beta1: f32, beta2: f32) -> Self {
+        self.beta1 = beta1;
+        self.beta2 = beta2;
+        self
+    }
+
+    /// Configures numerical stability `eps`.
+    #[must_use]
+    pub const fn with_eps(mut self, eps: f32) -> Self {
+        self.eps = eps;
+        self
+    }
+
+    /// Enables 8-bit blockwise quantized optimizer states (`~3.94×` optimizer VRAM compression).
+    #[must_use]
+    pub const fn with_8bit_state(mut self, enabled: bool) -> Self {
+        self.quantized_8bit = enabled;
+        self
+    }
+}
+
+impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
+    fn step(&mut self) -> Result<()> {
+        self.step_count += 1;
+        let t = self.step_count as i32;
+        let bc1 = 1.0 - self.beta1.powi(t);
+        let bc2 = 1.0 - self.beta2.powi(t);
+
+        for (gi, group) in self.groups.iter().enumerate() {
+            let lr = group.lr;
+            let wd = group.weight_decay;
+            for (pi, param) in group.params.iter().enumerate() {
+                if !param.requires_grad() {
+                    continue;
+                }
+                let Some(grad) = param.grad() else {
+                    continue;
+                };
+                let p_data = param.data();
+                let orig_dtype = p_data.dtype();
+                let p_f32 = if orig_dtype == DType::F32 {
+                    p_data
+                } else {
+                    p_data.to_dtype(DType::F32)?
+                };
+                let g_f32 = if grad.dtype() == DType::F32 {
+                    grad
+                } else {
+                    grad.to_dtype(DType::F32)?
+                };
+
+                let updated = if self.quantized_8bit {
+                    let pv = p_f32.to_vec_f32()?;
+                    let gv = g_f32.to_vec_f32()?;
+                    let (mut mv, mut vv) = match &self.states[gi][pi] {
+                        Some(AdamMoment::Q8 { m, v }) => (m.dequantize(), v.dequantize()),
+                        _ => (vec![0.0_f32; pv.len()], vec![0.0_f32; pv.len()]),
+                    };
+                    let mut out_p = vec![0.0_f32; pv.len()];
+                    for i in 0..pv.len() {
+                        mv[i] = self.beta1 * mv[i] + (1.0 - self.beta1) * gv[i];
+                        vv[i] = self.beta2 * vv[i] + (1.0 - self.beta2) * gv[i] * gv[i];
+                        let m_hat = mv[i] / bc1;
+                        let v_hat = vv[i] / bc2;
+                        out_p[i] = pv[i] * (1.0 - lr * wd) - lr * m_hat / (v_hat.sqrt() + self.eps);
+                    }
+                    self.states[gi][pi] = Some(AdamMoment::Q8 {
+                        m: Q8State::quantize(&mv),
+                        v: Q8State::quantize(&vv),
+                    });
+                    Tensor::from_slice_f32(p_f32.device(), &out_p, p_f32.shape().clone())?
+                } else {
+                    let (m_prev, v_prev) = match &self.states[gi][pi] {
+                        Some(AdamMoment::Fp32 { m, v }) => (m.clone(), v.clone()),
+                        _ => (p_f32.zeros_like()?, p_f32.zeros_like()?),
+                    };
+                    let m_new = m_prev
+                        .mul_scalar(self.beta1)?
+                        .add(&g_f32.mul_scalar(1.0 - self.beta1)?)?;
+                    let v_new = v_prev
+                        .mul_scalar(self.beta2)?
+                        .add(&g_f32.square()?.mul_scalar(1.0 - self.beta2)?)?;
+                    let step_size = lr / bc1;
+                    let denom = v_new.div_scalar(bc2)?.sqrt()?.add_scalar(self.eps)?;
+                    let decayed = if wd != 0.0 {
+                        p_f32.mul_scalar(1.0 - lr * wd)?
+                    } else {
+                        p_f32
+                    };
+                    let p_new = decayed.sub(&m_new.div(&denom)?.mul_scalar(step_size)?)?;
+                    self.states[gi][pi] = Some(AdamMoment::Fp32 { m: m_new, v: v_new });
+                    p_new
+                };
+
+                let final_p = if orig_dtype == DType::F32 {
+                    updated
+                } else {
+                    updated.to_dtype(orig_dtype)?
+                };
+                param.set_data(final_p);
+            }
+        }
+        Ok(())
+    }
+
+    fn zero_grad(&self) {
+        for g in &self.groups {
+            for p in &g.params {
+                p.zero_grad();
+            }
+        }
+    }
+
+    fn set_lr(&mut self, lr: f32) {
+        for g in &mut self.groups {
+            g.lr = lr;
+        }
+    }
+
+    fn lr(&self) -> f32 {
+        self.groups.first().map_or(0.0, |g| g.lr)
+    }
+}

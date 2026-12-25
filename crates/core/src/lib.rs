@@ -11,9 +11,11 @@ pub mod arena;
 pub mod device;
 pub mod error;
 pub mod fp8;
+pub mod lifecycle;
 pub mod model_runtime;
 pub mod pod;
 pub mod quant;
+pub mod types;
 pub mod weights;
 
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
@@ -28,10 +30,15 @@ pub use fp8::{
     dequantize_f8e4m3_to_f32, f8e4m3_to_bf16, f8e4m3_to_f32, f32_to_f8e4m3,
     quantize_f32_to_f8e4m3_per_tensor,
 };
+pub use lifecycle::{LifecycleState, LiveResourceSnapshot, ResourceLifecycle};
 pub use model_runtime::{
     AtomicScratchArena, BufferSlice, ModelRuntime, ResidencyBuilder, ScopedBatch,
     ScopedInflightBatch, SharedBuffer,
 };
 pub use pod::PodElement;
 pub use quant::{QuantView, QuantWeight, dequantize_mlx_affine_f32, quantize_bf16_mlx_affine};
+pub use types::{
+    Axis, ByteSize, DomainValidationError, Epsilon, LearningRate, NonZeroDim, Probability, Seed,
+    StepCount, TrainPhase, WeightDecay,
+};
 pub use weights::{SafetensorsRepo, ShardTensorMeta};

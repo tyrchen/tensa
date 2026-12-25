@@ -1,0 +1,301 @@
+//! Backend-neutral primitive tensor kernels (`PrimOps`) across CPU (AMX / `faer` / `pulp` SIMD /
+//! `rayon`), Apple Metal 2/3/4, and NVIDIA CUDA (`clade:DES-497`, `clade:DES-504`).
+#![forbid(unsafe_code)]
+
+mod cpu_kernels;
+mod dispatch;
+mod params;
+
+use std::sync::Arc;
+
+pub use cpu_kernels::build_cpu_prim_library;
+use tensa_core::{Backend, DType};
+use tensa_cpu::CpuContext;
+
+use crate::{allocator::PooledBuffer, error::Result, layout::Layout, rng::PhiloxState};
+
+#[cfg(target_os = "macos")]
+include!(concat!(env!("OUT_DIR"), "/tensa_tensor_metallib.rs"));
+
+/// Embedded CUDA C++ source bundle for `tensa-tensor` PrimOps.
+#[cfg(feature = "cuda")]
+pub const TENSA_TENSOR_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaSourceBundle {
+    name: "tensa_tensor_prim_ops.cu",
+    prelude_name: "common.cuh",
+    prelude: tensa_ops::TENSA_CUDA_PRELUDE,
+    sources: &[("prim_ops.cu", include_str!("../../cuda/prim_ops.cu"))],
+};
+
+/// Elementwise unary opcodes matching `shaders/prim_ops.metal` and `cuda/prim_ops.cu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum UnaryOp {
+    /// `-x`
+    Neg = 0,
+    /// `|x|`
+    Abs = 1,
+    /// `exp(x)`
+    Exp = 2,
+    /// `ln(x)`
+    Log = 3,
+    /// `sqrt(x)`
+    Sqrt = 4,
+    /// `1 / sqrt(x)`
+    Rsqrt = 5,
+    /// `sin(x)`
+    Sin = 6,
+    /// `cos(x)`
+    Cos = 7,
+    /// `tanh(x)`
+    Tanh = 8,
+    /// `1 / (1 + exp(-x))`
+    Sigmoid = 9,
+    /// `x * sigmoid(x)`
+    Silu = 10,
+    /// Tanh-approximation GeLU matching PyTorch `gelu(approximate="tanh")`
+    Gelu = 11,
+    /// `max(x, 0)`
+    Relu = 12,
+    /// `ln(1 + exp(x))` with overflow guard
+    Softplus = 13,
+    /// `1 / x`
+    Recip = 14,
+    /// `x * x`
+    Square = 15,
+    /// `floor(x)`
+    Floor = 16,
+    /// `ceil(x)`
+    Ceil = 17,
+    /// `-1 / 0 / +1`
+    Sign = 18,
+    /// `clamp(x, alpha, beta)`
+    Clamp = 19,
+    /// `x * alpha + beta`
+    Affine = 20,
+    /// Constant `alpha`
+    Fill = 21,
+}
+
+/// Elementwise binary / comparison opcodes matching `shaders/prim_ops.metal` and
+/// `cuda/prim_ops.cu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BinaryOp {
+    /// `a + b`
+    Add = 0,
+    /// `a - b`
+    Sub = 1,
+    /// `a * b`
+    Mul = 2,
+    /// `a / b`
+    Div = 3,
+    /// `a.powf(b)`
+    Pow = 4,
+    /// `max(a, b)`
+    Max = 5,
+    /// `min(a, b)`
+    Min = 6,
+    /// `(a == b) as f32`
+    Eq = 7,
+    /// `(a != b) as f32`
+    Ne = 8,
+    /// `(a < b) as f32`
+    Lt = 9,
+    /// `(a <= b) as f32`
+    Le = 10,
+    /// `(a > b) as f32`
+    Gt = 11,
+    /// `(a >= b) as f32`
+    Ge = 12,
+}
+
+/// Axis reduction opcodes matching `shaders/prim_ops.metal` and `cuda/prim_ops.cu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ReduceOp {
+    /// Sum along axis.
+    Sum = 0,
+    /// Arithmetic mean along axis.
+    Mean = 1,
+    /// Maximum value along axis.
+    Max = 2,
+    /// Minimum value along axis.
+    Min = 3,
+    /// Numerically stable `log(sum(exp(x)))` along axis.
+    LogSumExp = 4,
+    /// First index of maximum value (returned as `f32`).
+    ArgMax = 5,
+    /// First index of minimum value (returned as `f32`).
+    ArgMin = 6,
+}
+
+/// Philox-4x32-10 GPU/CPU random sampling mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub enum PhiloxMode {
+    /// Uniform in `[p0, p1)`.
+    Uniform = 0,
+    /// Box-Muller Gaussian `N(p0, p1^2)`.
+    Normal = 1,
+    /// Bernoulli dropout mask: `(u < p0) ? p1 : 0.0`.
+    Bernoulli = 2,
+}
+
+/// Pre-compiled backend-neutral primitive tensor kernels cached in struct fields for zero-lock,
+/// zero-allocation dispatch across CPU, Metal, and CUDA.
+#[derive(Debug)]
+pub struct PrimOps<B: Backend> {
+    pub(crate) strided_copy_f32: B::Kernel,
+    pub(crate) unary_f32: B::Kernel,
+    pub(crate) binary_f32: B::Kernel,
+    pub(crate) reduce_f32: B::Kernel,
+    pub(crate) softmax_f32: B::Kernel,
+    pub(crate) where_f32: B::Kernel,
+    pub(crate) cast_f32_to_bf16: B::Kernel,
+    pub(crate) cast_bf16_to_f32: B::Kernel,
+    pub(crate) cast_f32_to_f16: B::Kernel,
+    pub(crate) cast_f16_to_f32: B::Kernel,
+    pub(crate) philox_rng_f32: B::Kernel,
+    pub(crate) index_select_f32: B::Kernel,
+    pub(crate) scatter_add_f32: B::Kernel,
+    pub(crate) gather_f32: B::Kernel,
+    pub(crate) bmm_f32: B::Kernel,
+}
+
+/// Owned queued GPU primitive command retaining `Arc<PooledBuffer<B>>` references until the
+/// enclosing [`CommandList`] is committed and completed (guaranteeing zero UAF / pool aliasing).
+pub(crate) enum QueuedPrim<B: Backend> {
+    StridedCopy {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        layout: Layout,
+    },
+    Unary {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        count: usize,
+        op: UnaryOp,
+        alpha: f32,
+        beta: f32,
+    },
+    Binary {
+        a: Arc<PooledBuffer<B>>,
+        a_layout: Layout,
+        b: Arc<PooledBuffer<B>>,
+        b_layout: Layout,
+        dst: Arc<PooledBuffer<B>>,
+        op: BinaryOp,
+    },
+    Reduce {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        outer: usize,
+        reduce_len: usize,
+        inner: usize,
+        op: ReduceOp,
+    },
+    Softmax {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        rows: usize,
+        cols: usize,
+        log_mode: bool,
+    },
+    Where {
+        cond: Arc<PooledBuffer<B>>,
+        c_layout: Layout,
+        a: Arc<PooledBuffer<B>>,
+        a_layout: Layout,
+        b: Arc<PooledBuffer<B>>,
+        b_layout: Layout,
+        dst: Arc<PooledBuffer<B>>,
+    },
+    Cast {
+        src: Arc<PooledBuffer<B>>,
+        src_dtype: DType,
+        dst: Arc<PooledBuffer<B>>,
+        dst_dtype: DType,
+        count: usize,
+    },
+    Philox {
+        dst: Arc<PooledBuffer<B>>,
+        count: usize,
+        mode: PhiloxMode,
+        state: PhiloxState,
+        p0: f32,
+        p1: f32,
+    },
+    IndexSelect {
+        src: Arc<PooledBuffer<B>>,
+        indices: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        outer: usize,
+        src_dim: usize,
+        idx_len: usize,
+        inner: usize,
+    },
+    ScatterAdd {
+        src: Arc<PooledBuffer<B>>,
+        indices: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        outer: usize,
+        dst_dim: usize,
+        idx_len: usize,
+        inner: usize,
+    },
+    Gather {
+        src: Arc<PooledBuffer<B>>,
+        indices: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        outer: usize,
+        src_dim: usize,
+        idx_dim: usize,
+        inner: usize,
+    },
+    Bmm {
+        a: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        c: Arc<PooledBuffer<B>>,
+        batch_size: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+        alpha: f32,
+        beta: f32,
+    },
+}
+
+/// Backend extension trait loading [`PrimOps`] generically across CPU, Apple Metal, and CUDA.
+pub trait PrimBackend: Backend {
+    /// Loads all primitive tensor kernels bound to this backend context.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader compilation or kernel lookup errors.
+    fn load_prim_ops(self: &Arc<Self>) -> Result<PrimOps<Self>>;
+}
+
+impl PrimBackend for CpuContext {
+    fn load_prim_ops(self: &Arc<Self>) -> Result<PrimOps<Self>> {
+        let lib = build_cpu_prim_library();
+        PrimOps::from_library(&lib)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl PrimBackend for tensa_metal::MetalContext {
+    fn load_prim_ops(self: &Arc<Self>) -> Result<PrimOps<Self>> {
+        let lib = self.load_tiered_library(&TENSA_TENSOR_METALLIB)?;
+        PrimOps::from_library(&lib)
+    }
+}
+
+#[cfg(feature = "cuda")]
+impl PrimBackend for tensa_cuda::CudaContext {
+    fn load_prim_ops(self: &Arc<Self>) -> Result<PrimOps<Self>> {
+        let lib = self.load_source_bundle(&TENSA_TENSOR_CUDA_BUNDLE)?;
+        PrimOps::from_library(&lib)
+    }
+}

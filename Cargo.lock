@@ -5609,6 +5609,7 @@ dependencies = [
 name = "tensa"
 version = "0.9.0"
 dependencies = [
+ "tempfile",
  "tensa-autograd",
  "tensa-core",
  "tensa-cpu",

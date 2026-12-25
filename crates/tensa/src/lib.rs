@@ -7,10 +7,12 @@
 pub use tensa_autograd as autograd;
 pub use tensa_core as core;
 pub use tensa_core::{
-    ARENA_ALIGN, ArenaSlot, Backend, BackendError, BatchOptions, CommandList, CudaSourceBundle,
-    DeviceBuffer, DeviceCaps, DeviceKind, DeviceView, KernelEncoder, KernelLibrary, MetalTier,
-    PendingWork, Placement, PodElement, QuantView, QuantWeight, ResidencySet, Result,
-    SafetensorsRepo, ScratchArena, ShardTensorMeta, TieredMetallib,
+    ARENA_ALIGN, ArenaSlot, Axis, Backend, BackendError, BatchOptions, ByteSize, CommandList,
+    CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind, DeviceView, DomainValidationError,
+    Epsilon, KernelEncoder, KernelLibrary, LearningRate, LifecycleState, LiveResourceSnapshot,
+    MetalTier, NonZeroDim, PendingWork, Placement, PodElement, Probability, QuantView, QuantWeight,
+    ResidencySet, ResourceLifecycle, Result, SafetensorsRepo, ScratchArena, Seed, ShardTensorMeta,
+    StepCount, TieredMetallib, TrainPhase, WeightDecay,
 };
 pub use tensa_cpu as cpu;
 #[cfg(feature = "cuda")]

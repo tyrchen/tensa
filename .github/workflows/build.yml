@@ -96,6 +96,8 @@ jobs:
         run: cargo +nightly fmt --all -- --check
       - name: Check dependencies (advisories, licenses, bans, sources)
         run: cargo deny check
+      - name: Enforce module size & boundary gates (clade:DES-504)
+        run: make check-boundaries-static
 
   build-linux-cuda:
     needs: changes
@@ -167,6 +169,7 @@ jobs:
           -p tensa-data
           -p tensa-vision-train
           -p tensa-import
+          -p tensa
           -p tensa-runtime
           -p tensa-lm-train
           -p tensa-server
