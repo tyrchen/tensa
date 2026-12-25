@@ -5613,9 +5613,12 @@ dependencies = [
  "tensa-core",
  "tensa-cpu",
  "tensa-cuda",
+ "tensa-data",
  "tensa-graph",
  "tensa-metal",
+ "tensa-nn",
  "tensa-ops",
+ "tensa-optim",
  "tensa-tensor",
 ]
 
@@ -5728,6 +5731,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-data"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "flume",
+ "hound",
+ "image",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tensa-graph"
 version = "0.8.0"
 dependencies = [
@@ -5790,6 +5806,19 @@ name = "tensa-metal-build"
 version = "0.8.0"
 
 [[package]]
+name = "tensa-nn"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "tensa-autograd",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-metal",
+ "tensa-tensor",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "tensa-ops"
 version = "0.8.1"
 dependencies = [
@@ -5802,6 +5831,21 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
+]
+
+[[package]]
+name = "tensa-optim"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "tensa-autograd",
+ "tensa-conformance",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-metal",
+ "tensa-nn",
+ "tensa-tensor",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

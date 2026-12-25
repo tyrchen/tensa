@@ -15,10 +15,13 @@ pub use tensa_core::{
 pub use tensa_cpu as cpu;
 #[cfg(feature = "cuda")]
 pub use tensa_cuda as cuda;
+pub use tensa_data as data;
 pub use tensa_graph as graph;
 #[cfg(target_os = "macos")]
 pub use tensa_metal as metal;
+pub use tensa_nn as nn;
 pub use tensa_ops as ops;
+pub use tensa_optim as optim;
 pub use tensa_tensor as tensor;
 
 /// Default platform GPU backend: Apple Metal on macOS when `cuda` feature is not active.

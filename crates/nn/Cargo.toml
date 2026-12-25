@@ -1,0 +1,33 @@
+[package]
+name = "tensa-nn"
+description = "PyTorch-ergonomic neural network modules, Parameter/StateDict Safetensors mapping, initializers, and Transformer/ResNet/DiT/UNet blocks"
+categories = ["science"]
+keywords = ["tensa", "nn", "deep-learning", "transformer", "dit", "unet"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["tensa-tensor/cuda", "tensa-autograd/cuda"]
+
+[dependencies]
+tensa-autograd.workspace = true
+tensa-core.workspace = true
+tensa-tensor.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tensa-cpu.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tensa-metal.workspace = true
+
+[lints]
+workspace = true

@@ -118,7 +118,10 @@ tensa-metal = { version = "0.8.0", path = "crates/metal" }
 tensa-metal-build = { version = "0.8.0", path = "crates/metal-build" }
 tensa-runtime = { version = "0.8.0", path = "crates/runtime" }
 tensa-autograd = { version = "0.8.0", path = "crates/autograd" }
+tensa-data = { version = "0.8.0", path = "crates/data" }
 tensa-graph = { version = "0.8.0", path = "crates/graph" }
+tensa-nn = { version = "0.8.0", path = "crates/nn" }
+tensa-optim = { version = "0.8.0", path = "crates/optim" }
 tensa-server = { version = "0.8.0", path = "crates/server" }
 tensa-tensor = { version = "0.8.0", path = "crates/tensor" }
 
