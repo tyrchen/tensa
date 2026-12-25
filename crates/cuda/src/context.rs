@@ -767,6 +767,30 @@ impl CudaContext {
             source_bytes: bundle.source_bytes(),
         })
     }
+
+    /// Compiles a dynamically generated CUDA C++ source string at runtime via NVRTC into a
+    /// [`CudaLibrary`] (symmetric with `MetalContext::compile_source`, powering `tensa-graph`
+    /// parameterized JIT fusion).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Pipeline`] if NVRTC compilation or module loading fails.
+    pub fn compile_source(&self, name: &str, source: &str) -> Result<CudaLibrary> {
+        let (major, minor) = self.compute_capability;
+        let ptx = library::compile_source(name, source, major, minor)?;
+        let module = self
+            .ctx
+            .load_module(ptx)
+            .map_err(|err| BackendError::Pipeline {
+                name: name.to_owned(),
+                reason: format!("cuModuleLoadData failed: {err}"),
+            })?;
+        Ok(CudaLibrary {
+            name: name.to_owned(),
+            module,
+            source_bytes: source.len(),
+        })
+    }
 }
 
 /// Bytes kept resident by [`CudaContext::wire_buffers`].

@@ -1,0 +1,36 @@
+[package]
+name = "tensa-graph"
+description = "Lazy IR DAG, elementwise + reduction operator fusion, and parameterized Metal MSL / CUDA NVRTC / CPU JIT compiler for single-device training"
+categories = ["science"]
+keywords = ["tensa", "jit", "fusion", "compiler", "metal", "cuda"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-tensor/cuda"]
+
+[dependencies]
+blake3.workspace = true
+rayon.workspace = true
+tensa-core.workspace = true
+tensa-cpu.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-tensor.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tensa-conformance.workspace = true
+
+[lints]
+workspace = true

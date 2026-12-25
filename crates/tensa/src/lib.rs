@@ -15,6 +15,7 @@ pub use tensa_core::{
 pub use tensa_cpu as cpu;
 #[cfg(feature = "cuda")]
 pub use tensa_cuda as cuda;
+pub use tensa_graph as graph;
 #[cfg(target_os = "macos")]
 pub use tensa_metal as metal;
 pub use tensa_ops as ops;

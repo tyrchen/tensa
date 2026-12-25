@@ -5613,6 +5613,7 @@ dependencies = [
  "tensa-core",
  "tensa-cpu",
  "tensa-cuda",
+ "tensa-graph",
  "tensa-metal",
  "tensa-ops",
  "tensa-tensor",
@@ -5724,6 +5725,22 @@ dependencies = [
  "tensa-conformance",
  "tensa-core",
  "tracing",
+]
+
+[[package]]
+name = "tensa-graph"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "rayon",
+ "tensa-conformance",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-tensor",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
