@@ -236,6 +236,9 @@ fn spawn_mock_actor(reply_tokens: Vec<u32>) -> ActorHandle {
             mtp_draft_depth: 2,
             num_layers: 40,
             vocab_size: 248_320,
+            supports_vision: false,
+            image_token_id: 248_056,
+            vision_config: None,
         },
     )
 }
@@ -740,6 +743,9 @@ async fn test_should_report_anthropic_stop_sequence_and_block_dns_rebinding_and_
             mtp_draft_depth: 2,
             num_layers: 40,
             vocab_size: 248_320,
+            supports_vision: false,
+            image_token_id: 248_056,
+            vision_config: None,
         },
     );
     let (tok, _) = build_test_tokenizer();
@@ -1143,6 +1149,9 @@ async fn test_should_enforce_rate_limit_and_cancel_gpu_on_client_disconnect() {
             mtp_draft_depth: 2,
             num_layers: 40,
             vocab_size: 248_320,
+            supports_vision: false,
+            image_token_id: 248_056,
+            vision_config: None,
         },
     );
     let (tok, _) = build_test_tokenizer();
@@ -1376,6 +1385,9 @@ async fn test_should_timeout_stalled_sse_streams_and_trip_actor_cancel() {
             mtp_draft_depth: 2,
             num_layers: 40,
             vocab_size: 248_320,
+            supports_vision: false,
+            image_token_id: 248_056,
+            vision_config: None,
         },
     );
 
@@ -1581,6 +1593,9 @@ async fn test_should_forward_share_to_prefix_cache_flag_on_snapshot() {
             mtp_draft_depth: 2,
             num_layers: 40,
             vocab_size: 248_320,
+            supports_vision: false,
+            image_token_id: 248_056,
+            vision_config: None,
         },
     );
     let cfg = ServerConfig::default();
@@ -1744,6 +1759,9 @@ async fn test_should_validate_and_serve_persistent_nvme_snapshot_routes() {
             mtp_draft_depth: 2,
             num_layers: 40,
             vocab_size: 248_320,
+            supports_vision: false,
+            image_token_id: 248_056,
+            vision_config: None,
         },
     );
     let mut cfg = ServerConfig::default();
@@ -1878,4 +1896,206 @@ async fn test_should_validate_and_serve_persistent_nvme_snapshot_routes() {
     assert_eq!(st, StatusCode::NOT_FOUND);
 
     let _ = tokio::fs::remove_dir_all(&tmp_snap_dir).await;
+}
+
+#[tokio::test]
+async fn test_should_route_multimodal_images_and_reject_remote_urls_when_vision_enabled() {
+    use std::io::Cursor;
+
+    use base64::Engine as _;
+    use image::{ImageFormat, Rgb, RgbImage};
+    use qwen4_rs_engine::VisionConfig;
+
+    // Build a minimal tokenizer containing Qwen4's `<|vision_start|>`, `<|image_pad|>`,
+    // `<|vision_end|>` special tokens so we can verify real image expansion over HTTP.
+    let vcfg: VisionConfig = serde_json::from_str("{}").expect("default vision config");
+    let (tx, rx) = flume::bounded::<ActorCommand>(16);
+    let captured = Arc::new(tokio::sync::Mutex::new(Vec::<(usize, usize, usize)>::new()));
+    let captured_bg = Arc::clone(&captured);
+    tokio::spawn(async move {
+        while let Ok(cmd) = rx.recv_async().await {
+            if let ActorCommand::Generate(req_cmd) = cmd {
+                let valid_spans = req_cmd
+                    .image_spans
+                    .iter()
+                    .filter(|s| {
+                        s.num_tokens > 0
+                            && req_cmd
+                                .prompt_ids
+                                .get(s.token_start..s.token_start + s.num_tokens)
+                                .is_some_and(|sl| sl.iter().all(|&id| id == 248_056))
+                    })
+                    .count();
+                captured_bg.lock().await.push((
+                    req_cmd.images.len(),
+                    req_cmd.image_spans.len(),
+                    valid_spans,
+                ));
+                let _ = req_cmd.tx.send(TokenEvent::Token(4));
+                let _ = req_cmd.tx.send(TokenEvent::Done {
+                    stats: StreamGenerationStats::cancelled(req_cmd.prompt_ids.len()),
+                    saved_state_id: None,
+                });
+            }
+        }
+    });
+
+    let actor = ActorHandle::from_parts(
+        tx,
+        EngineInfo {
+            chip_brand: "Apple M5 Pro (Vision Mock)".to_owned(),
+            nax_verified: true,
+            mtp_available: true,
+            mtp_draft_depth: 2,
+            num_layers: 40,
+            vocab_size: 248_320,
+            supports_vision: true,
+            image_token_id: 248_056,
+            vision_config: Some(vcfg),
+        },
+    );
+
+    // Build tokenizer with explicit vision special tokens matching Qwen4 IDs.
+    let mut vocab = serde_json::Map::new();
+    for (id, tok) in [
+        (0_u32, "<|im_start|>"),
+        (1, "<|im_end|>"),
+        (2, "<think>"),
+        (3, "</think>"),
+        (4, "ok"),
+        (5, "hello"),
+        (248_053, "<|vision_start|>"),
+        (248_054, "<|vision_end|>"),
+        (248_056, "<|image_pad|>"),
+    ] {
+        vocab.insert(tok.to_owned(), json!(id));
+    }
+    let tok_json = json!({
+        "version": "1.0",
+        "truncation": null,
+        "padding": null,
+        "added_tokens": [],
+        "normalizer": null,
+        "pre_tokenizer": { "type": "WhitespaceSplit" },
+        "post_processor": null,
+        "decoder": null,
+        "model": {
+            "type": "WordLevel",
+            "vocab": vocab,
+            "unk_token": "hello"
+        }
+    });
+    let hf_tok = Tokenizer::from_bytes(tok_json.to_string().as_bytes())
+        .expect("synthetic vision WordLevel tokenizer must parse");
+    let tmpl = r#"{%- for m in messages -%}<|im_start|> {{ m.role }} {% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}{% if p.type == 'image' %}<|vision_start|> <|image_pad|> <|vision_end|> {% elif p.type == 'text' %}{{ p.text }} {% endif %}{% endfor %}{% endif %}<|im_end|> {% endfor %}<|im_start|> assistant <think></think> "#;
+    let tok = Qwen4Tokenizer::from_parts(hf_tok, tmpl).expect("tok");
+    let cfg = ServerConfig::default();
+    let rate_limiter = Arc::new(ArcSwap::from_pointee(middleware::build_rate_limiter(&cfg)));
+    let state = AppState {
+        config: Arc::new(ArcSwap::from_pointee(cfg)),
+        backend: ChatBackend::Fixed(actor),
+        tokenizer: tok,
+        guidance: None,
+        metrics: Arc::new(ServerMetrics::new()),
+        concurrency: Arc::new(Semaphore::new(4)),
+        rate_limiter,
+        store: tensa_server::qwen4::store::ConversationStore::open_in_memory().ok(),
+    };
+    let app = build_router(state);
+
+    // Tiny valid 64x64 PNG encoded as base64 data URI.
+    let img = RgbImage::from_pixel(64, 64, Rgb([200, 10, 10]));
+    let mut png = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .expect("png");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
+    let data_uri = format!("data:image/png;base64,{b64}");
+
+    // 1. Remote http/https URL MUST be rejected with 400 (SSRF protection) when vision is active!
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "qwen4-instant",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": "http://169.254.169.254/latest" } },
+                    { "type": "text", "text": "hello" }
+                ]
+            }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "SSRF URL must 400: {body}");
+
+    // 2. Valid OpenAI base64 data URI -> expanded & dispatched with 1 prepared image + 1 span!
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/chat/completions",
+        Some(json!({
+            "model": "qwen4-instant",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image_url", "image_url": { "url": data_uri, "detail": "low" } },
+                    { "type": "text", "text": "hello" }
+                ]
+            }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "OpenAI vision failed: {body}");
+
+    // 3. Valid Anthropic base64 image block -> dispatched with 1 prepared image + 1 span!
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/messages",
+        Some(json!({
+            "model": "qwen4-instant",
+            "max_tokens": 8,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": b64 } },
+                    { "type": "text", "text": "hello" }
+                ]
+            }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "Anthropic vision failed: {body}");
+
+    // 4. Valid Responses API `input_image` -> dispatched with 1 prepared image + 1 span!
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/v1/responses",
+        Some(json!({
+            "model": "qwen4-instant",
+            "max_output_tokens": 8,
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    { "type": "input_image", "image_url": data_uri, "detail": "low" },
+                    { "type": "input_text", "text": "hello" }
+                ]
+            }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "Responses vision failed: {body}");
+
+    let seen = captured.lock().await;
+    assert_eq!(*seen, vec![(1, 1, 1), (1, 1, 1), (1, 1, 1)]);
 }

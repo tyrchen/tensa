@@ -5,14 +5,17 @@ pub mod error;
 pub mod types;
 
 pub use config::{
-    DEFAULT_PAGED_KV_THRESHOLD, DenseBits, LmHeadBits, PagedKvPolicy, PleBits, RuntimeProfile,
-    ServerConfig, VirtualModelAlias, VocabFilter, default_aliases,
+    DEFAULT_PAGED_KV_THRESHOLD, DenseBits, ImageDetail, LmHeadBits, PagedKvPolicy, PleBits,
+    RuntimeProfile, ServerConfig, VirtualModelAlias, VisionLoadPolicy, VocabFilter,
+    default_aliases,
 };
 pub use error::{CoreError, Result};
 pub use types::{
-    ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
-    MAX_GENERATION_TOKENS, MAX_STATE_ID_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES,
-    ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
+    ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, ImageAttachment,
+    ImageSpanMeta, MAX_CHAT_MESSAGES, MAX_GENERATION_TOKENS, MAX_IMAGE_BYTES,
+    MAX_IMAGES_PER_REQUEST, MAX_STATE_ID_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES,
+    MultimodalChatMessage, MultimodalPart, ReasoningEffort, ResponseConstraint, SamplingParams,
+    StateId, ToolCall, ToolDefinition,
 };
 
 /// Crate version, taken from `Cargo.toml` at compile time.

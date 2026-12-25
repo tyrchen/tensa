@@ -357,6 +357,105 @@ impl FromStr for RuntimeProfile {
     }
 }
 
+/// Loading policy for Qwen4's embedded 27-layer ViT (`vision_tower`, 851.77 MiB BF16)
+/// (`clade:DES-508`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VisionLoadPolicy {
+    /// Load `vision_tower` lazily on the first multimodal request (0 MiB GPU memory on text-only
+    /// workloads; default).
+    #[default]
+    Lazy,
+    /// Load `vision_tower` eagerly during model startup whenever weights exist in the checkpoint.
+    Eager,
+    /// Never load `vision_tower`; multimodal image requests return a clear `400` error.
+    Off,
+}
+
+impl fmt::Display for VisionLoadPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Lazy => f.write_str("lazy"),
+            Self::Eager => f.write_str("eager"),
+            Self::Off => f.write_str("off"),
+        }
+    }
+}
+
+impl FromStr for VisionLoadPolicy {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "lazy" | "auto" | "on-demand" | "default" => Ok(Self::Lazy),
+            "eager" | "always" | "on" => Ok(Self::Eager),
+            "off" | "none" | "disabled" => Ok(Self::Off),
+            other => Err(CoreError::Validation {
+                field: "vision_policy",
+                reason: format!("invalid value `{other}`: expected `lazy`, `eager`, or `off`"),
+            }),
+        }
+    }
+}
+
+/// Resolution governance tier for OpenAI-compatible `image_url.detail` (`clade:DES-508`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageDetail {
+    /// Balanced default (`max_pixels = 1280 * 32 * 32`, up to 1,280 vision tokens).
+    #[default]
+    Auto,
+    /// Low-latency tier (`max_pixels = 256 * 32 * 32`, up to 256 vision tokens, `< 60 ms` ViT).
+    Low,
+    /// High-resolution OCR/diagram tier (`max_pixels = 2560 * 32 * 32`, up to 2,560 vision tokens).
+    High,
+}
+
+impl ImageDetail {
+    /// Returns the `(min_pixels, max_pixels)` pixel budget for `Qwen4VLProcessor` smart resize.
+    #[must_use]
+    pub const fn pixel_budget(self, max_override: Option<usize>) -> (usize, usize) {
+        // Default minimum matches `preprocessor_config.json`: `shortest_edge = 65536` (64 tokens).
+        const MIN_PIXELS: usize = 65_536;
+        let default_max = match self {
+            Self::Low => 256 * 32 * 32,
+            Self::Auto => 1_280 * 32 * 32,
+            Self::High => 2_560 * 32 * 32,
+        };
+        let max_px = match max_override {
+            Some(ov) if ov >= MIN_PIXELS => ov,
+            _ => default_max,
+        };
+        (MIN_PIXELS, max_px)
+    }
+}
+
+impl fmt::Display for ImageDetail {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Low => f.write_str("low"),
+            Self::High => f.write_str("high"),
+        }
+    }
+}
+
+impl FromStr for ImageDetail {
+    type Err = CoreError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" | "" => Ok(Self::Auto),
+            "low" => Ok(Self::Low),
+            "high" => Ok(Self::High),
+            other => Err(CoreError::Validation {
+                field: "detail",
+                reason: format!("invalid value `{other}`: expected `auto`, `low`, or `high`"),
+            }),
+        }
+    }
+}
+
 /// Default token threshold above which [`PagedKvPolicy::Auto`] activates `PagedQ4Nvme`
 /// (`32,768` tokens = `32K`): contexts `<= 32K` stay on lossless contiguous BF16 with full
 /// continuous batching; contexts `> 32K` automatically switch to `< 1 GiB` paged Q4 + NVMe.

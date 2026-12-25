@@ -818,3 +818,170 @@ pub struct QsaSplitKvParams {
 }
 
 const _: () = assert!(std::mem::size_of::<QsaSplitKvParams>() == 64);
+
+/// Epilogue mode fused into [`VisionGemmParams`] (`vision_bf16_gemm_bias_native`, `clade:DES-508`).
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VisionGemmEpilogue {
+    /// Store `X @ W^T + bias` directly as BF16.
+    None = 0,
+    /// Apply `gelu_pytorch_tanh` (ViT MLP `linear_fc1`).
+    GeluTanh = 1,
+    /// Apply exact `erf` GELU (Spatial Merger `linear_fc1`).
+    GeluErf = 2,
+    /// Add `residual[m, n]` in-place (`X @ W^T + bias + residual`, ViT `attn.proj` & `mlp.fc2`).
+    ResidualAdd = 3,
+}
+
+/// Uniform parameters for `vision_bf16_gemm_bias_native` (`clade:DES-508`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VisionGemmParams {
+    /// Input rows `M` (patch count or merged token count).
+    pub m: u32,
+    /// Output columns `N`.
+    pub n: u32,
+    /// Inner contraction width `K`.
+    pub k: u32,
+    /// Fused epilogue mode (`VisionGemmEpilogue as u32`).
+    pub epilogue: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<VisionGemmParams>() == 16);
+
+/// Uniform parameters for `vision_pos_interp_add_bf16_native` (`clade:DES-508`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VisionPosInterpParams {
+    /// Total patches `N`.
+    pub n: u32,
+    /// ViT hidden size `D` (`1152`).
+    pub d: u32,
+    /// Number of entries in `pos_table` (`2304`).
+    pub table_len: u32,
+    /// Alignment padding.
+    pub _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<VisionPosInterpParams>() == 16);
+
+/// Uniform parameters for `vision_layernorm_bf16_native` (`clade:DES-508`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VisionNormParams {
+    /// Number of rows `N`.
+    pub n: u32,
+    /// Row width `D` (`1152`).
+    pub d: u32,
+    /// LayerNorm epsilon (`1e-6`).
+    pub eps: f32,
+    /// Alignment padding.
+    pub _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<VisionNormParams>() == 16);
+
+/// Uniform parameters for `vision_qkv_rope2d_split_bf16_native` (`clade:DES-508`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VisionRope2dParams {
+    /// Total patches `N`.
+    pub n: u32,
+    /// Attention head count `H` (`16`).
+    pub num_heads: u32,
+    /// Head dimension `HD` (`72`, divisible by 4).
+    pub head_dim: u32,
+    /// Alignment padding.
+    pub _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<VisionRope2dParams>() == 16);
+
+/// Uniform parameters for `vision_bidir_flash_attn_bf16_native` (`clade:DES-508`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VisionAttnParams {
+    /// Total packed patches `N`.
+    pub n: u32,
+    /// Number of packed image segments (`cu_seqlens.len() - 1`).
+    pub num_imgs: u32,
+    /// Attention head count `H` (`16`).
+    pub num_heads: u32,
+    /// Head dimension `HD` (`72`).
+    pub head_dim: u32,
+    /// Attention softmax scale (`1.0 / sqrt(head_dim)`).
+    pub scale: f32,
+    /// Alignment padding.
+    pub _pad0: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<VisionAttnParams>() == 24);
+
+/// Uniform parameters for `vision_scatter_hc_tile_bf16_native` (`clade:DES-508`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct VisionScatterParams {
+    /// Number of visual tokens to scatter into this chunk (`M <= S`).
+    pub num_vis: u32,
+    /// LLM hidden size `D` (`2048`).
+    pub d: u32,
+    /// Hyper-Connections stream count `HC` (`4`).
+    pub hc: u32,
+    /// Chunk sequence length `S` (bounds check).
+    pub s: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<VisionScatterParams>() == 16);
+
+/// Uniform parameters for `qsa_qk_norm_mrope_kv_write_native` (`clade:DES-508`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QsaMropeParams {
+    /// Base QSA attention & KV-write parameters (`52` bytes).
+    pub base: QsaParams,
+    /// Interleaved MRoPE T section length (`11`).
+    pub mrope_t: u32,
+    /// Interleaved MRoPE H section length (`11`).
+    pub mrope_h: u32,
+    /// Interleaved MRoPE W section length (`10`).
+    pub mrope_w: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<QsaMropeParams>() == 64);
+
+/// Uniform parameters for `qsa_qk_norm_rope_offset_kv_write_native` (`clade:DES-508`).
+///
+/// Decouples the 1D RoPE logical position (`rope_pos_base + s`) from the physical KV write slot
+/// (`base.offset + s`) so decode and post-image text chunks with `rope_delta != 0` stay bit-exact
+/// without modifying existing text-only kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct QsaRopeOffsetParams {
+    /// Base QSA attention & KV-write parameters (`52` bytes).
+    pub base: QsaParams,
+    /// Starting 1D RoPE position (`(base.offset as i32) + rope_delta`).
+    pub rope_pos_base: i32,
+    /// Alignment padding to 64 bytes.
+    pub _pad0: u32,
+    /// Alignment padding to 64 bytes.
+    pub _pad1: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<QsaRopeOffsetParams>() == 64);
+
+/// Uniform parameters for `qsa_indexer_update_blocks_mrope_native` &
+/// `qsa_indexer_prep_q_mrope_native` (`clade:DES-508`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct IndexerMropeParams {
+    /// Base QSA sparse indexer parameters (`52` bytes).
+    pub base: IndexerParams,
+    /// Interleaved MRoPE T section length (`11`).
+    pub mrope_t: u32,
+    /// Interleaved MRoPE H section length (`11`).
+    pub mrope_h: u32,
+    /// Interleaved MRoPE W section length (`10`).
+    pub mrope_w: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<IndexerMropeParams>() == 64);

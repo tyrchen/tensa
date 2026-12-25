@@ -22,6 +22,12 @@ pub const MAX_GENERATION_TOKENS: usize = 131_072;
 /// Maximum prompt messages accepted per request.
 pub const MAX_CHAT_MESSAGES: usize = 256;
 
+/// Maximum number of images accepted in a single multimodal request (`clade:DES-508`).
+pub const MAX_IMAGES_PER_REQUEST: usize = 16;
+
+/// Maximum raw encoded image payload size in bytes (`16 MiB`, matching Gemma 4 safety bounds).
+pub const MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+
 /// Validated opaque identifier for a resident hybrid-state snapshot / fork handle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -397,6 +403,145 @@ pub struct ChatToolFunction {
     pub name: String,
     /// Arguments object (Qwen4's Jinja template expects a mapping).
     pub arguments: serde_json::Value,
+}
+
+/// Validated image payload (base64 or `data:image/...;base64,...`) attached to a request
+/// (`clade:DES-508`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageAttachment {
+    /// Base64 payload or `data:image/<subtype>;base64,<payload>` URI.
+    pub data: String,
+    /// Resolution governance tier (`auto` | `low` | `high`).
+    #[serde(default)]
+    pub detail: crate::config::ImageDetail,
+}
+
+impl ImageAttachment {
+    /// Validates payload size bounds before decoding.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CoreError::Validation`] if the payload is empty or exceeds the base64 limit
+    /// corresponding to [`MAX_IMAGE_BYTES`].
+    pub fn validate(&self) -> Result<()> {
+        let trimmed = self.data.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Validation {
+                field: "image",
+                reason: "image payload must not be empty".to_owned(),
+            });
+        }
+        // Account for up to 64 bytes of `data:image/...;base64,` prefix plus base64 expansion.
+        let max_b64_bytes = MAX_IMAGE_BYTES.div_ceil(3) * 4 + 128;
+        if trimmed.len() > max_b64_bytes {
+            return Err(CoreError::Validation {
+                field: "image",
+                reason: format!("image payload exceeds {MAX_IMAGE_BYTES} byte decoded limit"),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// One ordered content part inside a [`MultimodalChatMessage`] (`clade:DES-508`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MultimodalPart {
+    /// Literal user/assistant/tool text segment (encoded via anti-injection `encode_literal`).
+    Text {
+        /// Text content.
+        text: String,
+    },
+    /// Positional image marker corresponding to one entry in the request's image list.
+    Image,
+}
+
+/// Multimodal chat message preserving exact interleaved text/image ordering for
+/// `chat_template.jinja` (`clade:DES-508`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MultimodalChatMessage {
+    /// Role: `system`, `developer`, `user`, `assistant`, or `tool`.
+    pub role: String,
+    /// Ordered text and image parts (empty when assistant message only holds tool calls).
+    #[serde(default)]
+    pub parts: Vec<MultimodalPart>,
+    /// Optional assistant reasoning / thinking trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
+    /// Optional tool calls invoked by an assistant message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<ChatToolCallMessage>,
+    /// Optional `tool_call_id` for `role == "tool"` messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+impl From<ChatMessage> for MultimodalChatMessage {
+    fn from(m: ChatMessage) -> Self {
+        let parts = if m.content.is_empty() {
+            Vec::new()
+        } else {
+            vec![MultimodalPart::Text { text: m.content }]
+        };
+        Self {
+            role: m.role,
+            parts,
+            reasoning_content: m.reasoning_content,
+            tool_calls: m.tool_calls,
+            tool_call_id: m.tool_call_id,
+        }
+    }
+}
+
+impl MultimodalChatMessage {
+    /// Returns `true` if this message contains at least one [`MultimodalPart::Image`].
+    #[must_use]
+    pub fn has_images(&self) -> bool {
+        self.parts
+            .iter()
+            .any(|p| matches!(p, MultimodalPart::Image))
+    }
+
+    /// Concatenates text-only parts into a plain [`ChatMessage`] (used for assistant-prefill
+    /// detection and text-only fast paths).
+    #[must_use]
+    pub fn to_plain_text_message(&self) -> ChatMessage {
+        let mut content = String::new();
+        for p in &self.parts {
+            if let MultimodalPart::Text { text } = p {
+                content.push_str(text);
+            }
+        }
+        ChatMessage {
+            role: self.role.clone(),
+            content,
+            reasoning_content: self.reasoning_content.clone(),
+            tool_calls: self.tool_calls.clone(),
+            tool_call_id: self.tool_call_id.clone(),
+        }
+    }
+}
+
+/// Exact token span and 3D grid metadata of one expanded image inside a prompt sequence
+/// (`clade:DES-508`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageSpanMeta {
+    /// First `<|image_pad|>` token index inside `token_ids`.
+    pub token_start: usize,
+    /// Number of consecutive `<|image_pad|>` tokens (`grid_t * (grid_h / merge) * (grid_w /
+    /// merge)`).
+    pub num_tokens: usize,
+    /// Temporal patch grid size (`1` for static images).
+    pub grid_t: u32,
+    /// Spatial patch grid height before spatial merge (`target_h / patch_size`).
+    pub grid_h: u32,
+    /// Spatial patch grid width before spatial merge (`target_w / patch_size`).
+    pub grid_w: u32,
+    /// BLAKE3 digest of the raw image payload for collision-free `PrefixCache` and Vision LRU
+    /// keys.
+    pub digest: [u8; 32],
 }
 
 /// Canonical OpenAI-style tool schema passed to `chat_template.jinja`.

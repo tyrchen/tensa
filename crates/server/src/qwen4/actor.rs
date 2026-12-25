@@ -16,11 +16,12 @@ use std::{
     time::{Duration, Instant},
 };
 
-use qwen4_rs_core::{FinishReason, SamplingParams, ServerConfig, StateId};
+use qwen4_rs_core::{FinishReason, ImageSpanMeta, SamplingParams, ServerConfig, StateId};
 use qwen4_rs_engine::{
-    BatchedDecodeWorkspace, BatchedSlotPrep, DefaultBackend, GrammarDriver, MaskAction, ModelCache,
-    ModelLoadOptions, Qwen4Model, SavedSnapshotInfo, StreamGenerationStats, StreamSession,
-    StreamStepOutcome, slot_sampling_views,
+    BatchedDecodeWorkspace, BatchedSlotPrep, DEFAULT_VISION_EMBED_CACHE_BYTES, DefaultBackend,
+    GrammarDriver, MaskAction, ModelCache, ModelLoadOptions, PreparedQwen4Image, Qwen4Model,
+    SavedSnapshotInfo, StreamGenerationStats, StreamSession, StreamStepOutcome, VisionConfig,
+    VisionEmbedCache, slot_sampling_views,
 };
 use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
@@ -315,6 +316,11 @@ pub struct GenerateCommand {
     /// should be cloned (e.g., `system+tools` and pre-generation message boundaries). Ignored
     /// when `base_state_id` is `Some`.
     pub checkpoint_offsets: Vec<usize>,
+    /// Ordered metadata of expanded `<|image_pad|>` spans inside `prompt_ids` (`clade:DES-508`).
+    /// Empty for text-only requests.
+    pub image_spans: Vec<ImageSpanMeta>,
+    /// Preprocessed images corresponding 1-to-1 to `image_spans` (`clade:DES-508`).
+    pub images: Vec<PreparedQwen4Image>,
     /// Optional explicit `/v1/state/*` handle to fork and continue from with zero re-prefill.
     pub base_state_id: Option<StateId>,
     /// When `true`, saves the post-generation `EngineCache` into the state pool.
@@ -468,6 +474,13 @@ pub struct EngineInfo {
     pub num_layers: usize,
     /// Model vocabulary size.
     pub vocab_size: i32,
+    /// Whether the loaded checkpoint exposes Qwen4's embedded Vision Tower (`clade:DES-508`).
+    pub supports_vision: bool,
+    /// `<|image_pad|>` special token ID (`248056`).
+    pub image_token_id: u32,
+    /// Parsed `vision_config` when `supports_vision` is `true` (omitted from `/health` JSON).
+    #[serde(skip)]
+    pub vision_config: Option<VisionConfig>,
 }
 
 /// Cloneable async client handle to the dedicated GPU inference actor.
@@ -617,6 +630,9 @@ impl EngineActor {
                     mtp_draft_depth: 0,
                     num_layers: 0,
                     vocab_size: 0,
+                    supports_vision: false,
+                    image_token_id: qwen4_rs_engine::DEFAULT_IMAGE_TOKEN_ID,
+                    vision_config: None,
                 },
             )
         })
@@ -901,9 +917,45 @@ impl PrefixKind {
     }
 }
 
+/// Verifies that a cached prefix of length `prefix_len` with `entry_spans` matches a new
+/// prompt's `prompt_spans` over `[0..prefix_len)` without ever splitting mid-image or confusing
+/// two distinct images that share identical `<|image_pad|>` token counts (`clade:DES-508`).
+fn spans_match_prefix(
+    entry_spans: &[ImageSpanMeta],
+    prompt_spans: &[ImageSpanMeta],
+    prefix_len: usize,
+) -> bool {
+    if entry_spans.is_empty() && prompt_spans.is_empty() {
+        return true;
+    }
+    if prompt_spans
+        .iter()
+        .any(|sp| sp.token_start < prefix_len && sp.token_start + sp.num_tokens > prefix_len)
+    {
+        return false;
+    }
+    let mut ei = 0_usize;
+    let mut pi = 0_usize;
+    loop {
+        let e = entry_spans.get(ei).filter(|sp| sp.token_start < prefix_len);
+        let p = prompt_spans
+            .get(pi)
+            .filter(|sp| sp.token_start < prefix_len);
+        match (e, p) {
+            (None, None) => return true,
+            (Some(es), Some(ps)) if es == ps => {
+                ei += 1;
+                pi += 1;
+            }
+            _ => return false,
+        }
+    }
+}
+
 struct PrefixEntry<V> {
     id: String,
     token_ids: Vec<u32>,
+    image_spans: Vec<ImageSpanMeta>,
     kind: PrefixKind,
     cache: V,
     pinned: bool,
@@ -1082,6 +1134,10 @@ impl<V> PrefixCache<V> {
     /// Finds the longest exact prefix entry strictly shorter than `prompt_ids.len()` (at least
     /// `MIN_AUTO_PREFIX_HIT` tokens), clones it with `clone_fn`, and promotes it to MRU position.
     fn longest_match_len(&self, prompt_ids: &[u32]) -> usize {
+        self.longest_match_len_mm(prompt_ids, &[])
+    }
+
+    fn longest_match_len_mm(&self, prompt_ids: &[u32], prompt_spans: &[ImageSpanMeta]) -> usize {
         if self.max_entries == 0 || prompt_ids.len() <= MIN_AUTO_PREFIX_HIT {
             return 0;
         }
@@ -1091,16 +1147,18 @@ impl<V> PrefixCache<V> {
                 let n = entry.token_ids.len();
                 (n >= MIN_AUTO_PREFIX_HIT
                     && n < prompt_ids.len()
-                    && prompt_ids.get(..n) == Some(entry.token_ids.as_slice()))
+                    && prompt_ids.get(..n) == Some(entry.token_ids.as_slice())
+                    && spans_match_prefix(&entry.image_spans, prompt_spans, n))
                 .then_some(n)
             })
             .max()
             .unwrap_or(0)
     }
 
-    fn match_longest_with<F, E>(
+    fn match_longest_with_mm<F, E>(
         &mut self,
         prompt_ids: &[u32],
+        prompt_spans: &[ImageSpanMeta],
         clone_fn: F,
     ) -> std::result::Result<Option<(V, usize)>, E>
     where
@@ -1115,6 +1173,7 @@ impl<V> PrefixCache<V> {
             if n >= MIN_AUTO_PREFIX_HIT
                 && n < prompt_ids.len()
                 && prompt_ids.get(..n) == Some(entry.token_ids.as_slice())
+                && spans_match_prefix(&entry.image_spans, prompt_spans, n)
                 && best.is_none_or(|(_, b_len)| n > b_len)
             {
                 best = Some((idx, n));
@@ -1184,7 +1243,19 @@ impl<V> PrefixCache<V> {
         kind: PrefixKind,
         keep_pregen_len: Option<usize>,
     ) {
-        let evicted = self.insert_collecting_evicted(token_ids, cache, kind, keep_pregen_len);
+        self.insert_mm(token_ids, Vec::new(), cache, kind, keep_pregen_len);
+    }
+
+    fn insert_mm(
+        &mut self,
+        token_ids: Vec<u32>,
+        image_spans: Vec<ImageSpanMeta>,
+        cache: V,
+        kind: PrefixKind,
+        keep_pregen_len: Option<usize>,
+    ) {
+        let evicted =
+            self.insert_collecting_evicted(token_ids, image_spans, cache, kind, keep_pregen_len);
         for old in evicted {
             self.recycle_cache(old.cache);
         }
@@ -1193,6 +1264,7 @@ impl<V> PrefixCache<V> {
     fn insert_collecting_evicted(
         &mut self,
         token_ids: Vec<u32>,
+        image_spans: Vec<ImageSpanMeta>,
         cache: V,
         kind: PrefixKind,
         keep_pregen_len: Option<usize>,
@@ -1206,23 +1278,21 @@ impl<V> PrefixCache<V> {
         let now = Instant::now();
         self.expire_pins(now);
 
-        // Preserve existing ID & pin state if replacing an identical token prefix.
         let mut preserved_id: Option<String> = None;
         let mut preserved_pin: Option<(bool, Option<Instant>)> = None;
 
-        // 1. Deduplicate identical prefixes & prune superseded same-session non-header unpinned
-        //    ancestors, recycling evicted GPU caches into the free-list.
         let mut idx = 0;
         while idx < self.entries.len() {
             let (is_exact, remove) = {
                 let e = &self.entries[idx];
-                if e.token_ids == token_ids {
+                if e.token_ids == token_ids && e.image_spans == image_spans {
                     (true, true)
                 } else if !e.pinned
                     && kind != PrefixKind::SystemHeader
                     && e.kind != PrefixKind::SystemHeader
                     && e.token_ids.len() < new_len
                     && token_ids.starts_with(&e.token_ids)
+                    && spans_match_prefix(&e.image_spans, &image_spans, e.token_ids.len())
                 {
                     let preserve_current_pregen = e.kind == PrefixKind::PreGen
                         && keep_pregen_len.is_some_and(|p| e.token_ids.len() == p);
@@ -1245,7 +1315,6 @@ impl<V> PrefixCache<V> {
             }
         }
 
-        // 2. Enforce entry-count and total-token ceilings, protecting pinned & SystemHeaders.
         while self.entries.len() >= self.max_entries
             || (self.total_tokens.saturating_add(new_len) > self.max_tokens
                 && !self.entries.is_empty())
@@ -1265,6 +1334,7 @@ impl<V> PrefixCache<V> {
             self.entries.push_back(PrefixEntry {
                 id,
                 token_ids,
+                image_spans,
                 kind,
                 cache,
                 pinned,
@@ -1340,7 +1410,7 @@ fn select_next_admissible_with_stats<V>(
             };
         }
         let hit_len = if req.base_state_id.is_none() {
-            prefix_cache.longest_match_len(&req.prompt_ids)
+            prefix_cache.longest_match_len_mm(&req.prompt_ids, &req.image_spans)
         } else {
             0
         };
@@ -1443,6 +1513,8 @@ pub fn benchmark_multi_agent_governance(
         GenerateCommand {
             prompt_ids,
             checkpoint_offsets: Vec::new(),
+            image_spans: Vec::new(),
+            images: Vec::new(),
             base_state_id: None,
             save_state: false,
             cache_drop: false,
@@ -1544,16 +1616,16 @@ pub fn benchmark_multi_agent_governance(
 }
 
 impl PrefixCache<EngineCache> {
-    fn match_longest(
+    fn match_longest_mm(
         &mut self,
         model: &EngineModel,
         prompt_ids: &[u32],
+        prompt_spans: &[ImageSpanMeta],
     ) -> std::result::Result<Option<(EngineCache, usize)>, String> {
-        let l1_len = self.longest_match_len(prompt_ids);
-        // Check L3 NVMe tier (`clade:DES-478` V5-P2) whenever it holds a strictly longer prefix
-        // than L1 GPU RAM, transparently reloading from disk and gracefully falling back on any
-        // fingerprint mismatch or missing snapshot.
-        if let Some((l3_name, l3_len)) = self.disk_l3.match_longest_beyond(prompt_ids, l1_len) {
+        let l1_len = self.longest_match_len_mm(prompt_ids, prompt_spans);
+        if prompt_spans.is_empty()
+            && let Some((l3_name, l3_len)) = self.disk_l3.match_longest_beyond(prompt_ids, l1_len)
+        {
             match model.load_cache_snapshot(&l3_name) {
                 Ok(loaded) if loaded.token_ids.len() == l3_len => {
                     if let Some(ref m) = self.metrics {
@@ -1585,13 +1657,13 @@ impl PrefixCache<EngineCache> {
                 }
             }
         }
-        self.match_longest_with(prompt_ids, |c| {
+        self.match_longest_with_mm(prompt_ids, prompt_spans, |c| {
             model.clone_cache(c).map_err(|e| e.to_string())
         })
     }
 
     fn spill_evicted_to_l3(&mut self, model: &EngineModel, mut evicted: PrefixEntry<EngineCache>) {
-        if self.disk_l3.should_spill(&evicted.token_ids) {
+        if evicted.image_spans.is_empty() && self.disk_l3.should_spill(&evicted.token_ids) {
             let name = l3_snapshot_name(&evicted.token_ids);
             let save_res = if evicted.cache.is_qsa_frozen_q8() {
                 model.clone_cache(&evicted.cache).and_then(|mut live| {
@@ -1634,6 +1706,18 @@ impl PrefixCache<EngineCache> {
         &mut self,
         model: &EngineModel,
         token_ids: Vec<u32>,
+        cache: EngineCache,
+        kind: PrefixKind,
+        keep_pregen_len: Option<usize>,
+    ) {
+        self.insert_compressed_mm(model, token_ids, Vec::new(), cache, kind, keep_pregen_len);
+    }
+
+    fn insert_compressed_mm(
+        &mut self,
+        model: &EngineModel,
+        token_ids: Vec<u32>,
+        image_spans: Vec<ImageSpanMeta>,
         mut cache: EngineCache,
         kind: PrefixKind,
         keep_pregen_len: Option<usize>,
@@ -1641,7 +1725,8 @@ impl PrefixCache<EngineCache> {
         if self.max_entries > 0 && token_ids.len() >= MIN_AUTO_PREFIX_HIT {
             let _ = model.compress_cache_for_prefix(&mut cache);
         }
-        let evicted = self.insert_collecting_evicted(token_ids, cache, kind, keep_pregen_len);
+        let evicted =
+            self.insert_collecting_evicted(token_ids, image_spans, cache, kind, keep_pregen_len);
         for old in evicted {
             self.spill_evicted_to_l3(model, old);
         }
@@ -1892,6 +1977,9 @@ fn run_gpu_thread(
         mtp_draft_depth: cfg.mtp_draft_depth,
         num_layers: model.config().text_config.num_hidden_layers,
         vocab_size: i32::try_from(model.config().text_config.vocab_size).unwrap_or(248_320),
+        supports_vision: model.supports_vision(),
+        image_token_id: model.config().image_token_id,
+        vision_config: model.vision_config().cloned(),
     };
     let wired_bytes = model
         .wired_bytes()
@@ -1903,6 +1991,7 @@ fn run_gpu_thread(
     let mut state_pool = StatePool::new(cfg.max_states, state_token_budget);
     let mut prefix_cache =
         PrefixCache::with_recycle_pool(max_prefix_cache, prefix_token_budget, max_active_sessions);
+    let mut vision_embed_cache = VisionEmbedCache::new(DEFAULT_VISION_EMBED_CACHE_BYTES);
     let prefix_l3_bytes = prefix_disk_budget_bytes_from_env();
     prefix_cache.configure_l3(prefix_l3_bytes, Arc::clone(&metrics));
     let mut pending_gens: VecDeque<GenerateCommand> = VecDeque::new();
@@ -2115,9 +2204,11 @@ fn run_gpu_thread(
                 // the entire burst is ~5–15x faster than N serial cache clones + 1-token prefills
                 // (`clade:RFC-131`, `clade:RFC-132`).
                 const MIN_PACK_SKIP_PREFIX_HIT: usize = 128;
-                let hit_len = pc.longest_match_len(&req.prompt_ids);
+                let hit_len = pc.longest_match_len_mm(&req.prompt_ids, &req.image_spans);
                 let major_cache_hit = hit_len >= MIN_PACK_SKIP_PREFIX_HIT;
                 !req.cancel.load(Ordering::Relaxed)
+                    && req.image_spans.is_empty()
+                    && req.images.is_empty()
                     && req.base_state_id.is_none()
                     && req.matcher.is_none()
                     && !req.prompt_ids.is_empty()
@@ -2392,9 +2483,12 @@ fn run_gpu_thread(
                 &model,
                 &cfg,
                 &eos_ids,
+                &message_end_tokens,
                 &metrics,
+                &mut peak_gpu_bytes,
                 &mut state_pool,
                 &mut prefix_cache,
+                &mut vision_embed_cache,
                 &pending_gens,
                 req,
             ) {
@@ -2484,11 +2578,12 @@ fn run_gpu_thread(
             .filter_map(|(i, s)| s.session.is_decode_ready().then_some(i))
             .collect();
 
-        // Paged Q4/NVMe sessions run through native solo `StreamSession::step` (full MTP +
-        // on-demand cold-page paging) rather than contiguous pointer-table batched kernels.
-        let has_paged_decode = decode_indices
-            .iter()
-            .any(|&i| active_sessions[i].cache.paged_kv_config().is_some());
+        // Paged Q4/NVMe sessions and multimodal sessions with non-zero MRoPE `rope_delta` run
+        // through native solo `StreamSession::step` rather than 1D batched pointer-table kernels.
+        let has_paged_decode = decode_indices.iter().any(|&i| {
+            active_sessions[i].cache.paged_kv_config().is_some()
+                || active_sessions[i].cache.rope_delta != 0
+        });
         if has_paged_decode && decode_indices.len() >= 2 {
             let idx = decode_indices[0];
             let mut active = active_sessions.remove(idx);
@@ -3787,7 +3882,7 @@ fn resolve_initial_cache(
                 .next_power_of_two()
                 .clamp(512, 1_048_576);
         let want_paged = model.should_use_paged_kv(expected_ctx);
-        match prefix_cache.match_longest(model, &req.prompt_ids) {
+        match prefix_cache.match_longest_mm(model, &req.prompt_ids, &req.image_spans) {
             Ok(Some((forked, hit_len))) if forked.is_paged() || !want_paged => {
                 Some((forked, hit_len, hit_len))
             }
@@ -3862,18 +3957,20 @@ fn finalize_generation(
         let can_save_state = req.save_state && stats.finish_reason != FinishReason::Cancelled;
         if can_save_state {
             if let Ok(cloned) = model.clone_cache(&cache) {
-                prefix_cache.insert_compressed(
+                prefix_cache.insert_compressed_mm(
                     model,
                     full_ids,
+                    req.image_spans.clone(),
                     cloned,
                     PrefixKind::Conversation,
                     pregen_checkpoint_len,
                 );
             }
         } else {
-            prefix_cache.insert_compressed(
+            prefix_cache.insert_compressed_mm(
                 model,
                 full_ids,
+                req.image_spans,
                 cache,
                 PrefixKind::Conversation,
                 pregen_checkpoint_len,
@@ -3966,9 +4063,12 @@ fn start_active_session(
     model: &EngineModel,
     cfg: &ServerConfig,
     eos_ids: &[u32],
+    message_end_tokens: &[u32],
     metrics: &ServerMetrics,
+    peak_gpu_bytes: &mut usize,
     state_pool: &mut StatePool,
     prefix_cache: &mut PrefixCache,
+    vision_embed_cache: &mut VisionEmbedCache,
     pending_gens: &VecDeque<GenerateCommand>,
     mut req: GenerateCommand,
 ) -> Option<ActiveSession> {
@@ -3994,6 +4094,84 @@ fn start_active_session(
     };
     let (header_checkpoint_len, pregen_checkpoint_len) =
         classify_checkpoints(req.prompt_ids.len(), raw_checkpoints);
+
+    // Multimodal vision path (`clade:DES-508`): resolve/encode images through `VisionEmbedCache`,
+    // run 3D Interleaved MRoPE prefill, and transition seamlessly into solo `StreamSession`.
+    if !req.image_spans.is_empty() {
+        let vis_embeds = match vision_embed_cache.resolve_or_encode(model, &req.images, 9) {
+            Ok(v) => v,
+            Err(e) => {
+                metrics.record_failure();
+                let _ = req
+                    .tx
+                    .send(TokenEvent::Error(ActorError::internal(e.to_string())));
+                return None;
+            }
+        };
+        let (first_tok, ttft_secs) = match model.prefill_with_visual_embeds(
+            &mut cache,
+            &req.prompt_ids,
+            &req.image_spans,
+            &vis_embeds,
+            &req.params,
+            256,
+        ) {
+            Ok(res) => res,
+            Err(e) => {
+                metrics.record_failure();
+                let _ = req
+                    .tx
+                    .send(TokenEvent::Error(ActorError::internal(e.to_string())));
+                return None;
+            }
+        };
+        let tx_clone = req.tx.clone();
+        let cancel = Arc::clone(&req.cancel);
+        let (session, outcome) = match StreamSession::from_batched_prefill(
+            model,
+            &req.prompt_ids,
+            first_tok,
+            ttft_secs,
+            &req.params,
+            eos_ids,
+            false,
+            0,
+            &cancel,
+            move |tok| tx_clone.send(TokenEvent::Token(tok)).is_ok(),
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                metrics.record_failure();
+                let _ = req
+                    .tx
+                    .send(TokenEvent::Error(ActorError::internal(e.to_string())));
+                return None;
+            }
+        };
+        if let StreamStepOutcome::Finished(stats) = outcome {
+            finalize_generation(
+                model,
+                message_end_tokens,
+                metrics,
+                peak_gpu_bytes,
+                state_pool,
+                prefix_cache,
+                req,
+                cache,
+                pregen_checkpoint_len,
+                stats,
+            );
+            return None;
+        }
+        return Some(ActiveSession {
+            req,
+            cache,
+            grammar,
+            session,
+            header_checkpoint_len,
+            pregen_checkpoint_len,
+        });
+    }
     // Avoid splitting short distinct prompts (`< 128` tokens) into two 40-layer prefill passes + a
     // synchronous mid-prefill `clone_cache`; `finalize_generation` still caches the completed
     // conversation zero-copy. Preserve `SystemHeader` (`>= 64`), longer `PreGen` (`>= 128`), and
@@ -4091,6 +4269,8 @@ mod tests {
         GenerateCommand {
             prompt_ids,
             checkpoint_offsets: Vec::new(),
+            image_spans: Vec::new(),
+            images: Vec::new(),
             base_state_id: None,
             save_state: false,
             cache_drop: false,
@@ -4154,7 +4334,7 @@ mod tests {
         let mut new_agent_prompt = sys.clone();
         new_agent_prompt.extend(9000..9010);
         let hit_sys = cache
-            .match_longest_with(&new_agent_prompt, |v| Ok::<_, ()>(*v))
+            .match_longest_with_mm(&new_agent_prompt, &[], |v| Ok::<_, ()>(*v))
             .ok()
             .flatten();
         assert_eq!(hit_sys, Some((100, 30)));
@@ -4172,7 +4352,7 @@ mod tests {
         let mut b2_prompt = b1_full.clone();
         b2_prompt.extend(6000..6010);
         let hit_b = cache
-            .match_longest_with(&b2_prompt, |v| Ok::<_, ()>(*v))
+            .match_longest_with_mm(&b2_prompt, &[], |v| Ok::<_, ()>(*v))
             .ok()
             .flatten();
         assert_eq!(hit_b, Some((4, b1_full.len())));
@@ -4204,6 +4384,9 @@ mod tests {
                     mtp_draft_depth: 0,
                     num_layers: 1,
                     vocab_size: 100,
+                    supports_vision: false,
+                    image_token_id: qwen4_rs_engine::DEFAULT_IMAGE_TOKEN_ID,
+                    vision_config: None,
                 }),
                 alive: Arc::clone(&alive),
             }),
@@ -4326,6 +4509,70 @@ mod tests {
         assert_eq!(
             select_next_admissible_index(&pending, &[], &cache, 8),
             Some((0, false))
+        );
+    }
+
+    #[test]
+    fn test_should_prevent_prefix_cache_collision_across_distinct_images_with_identical_tokens() {
+        use qwen4_rs_core::ImageSpanMeta;
+
+        let mut cache: PrefixCache<u32> = PrefixCache::new(8, 16_384);
+        // Two different 512x512 images produce the exact same token_ids (256 copies of 248056)
+        // but distinct BLAKE3 digests!
+        let mut prompt_a: Vec<u32> = (0..10).collect();
+        prompt_a.resize(10 + 32, 248_056);
+        prompt_a.extend(100..110);
+        let span_a = vec![ImageSpanMeta {
+            token_start: 10,
+            num_tokens: 32,
+            grid_t: 1,
+            grid_h: 8,
+            grid_w: 16,
+            digest: [0xAA; 32],
+        }];
+        let span_b = vec![ImageSpanMeta {
+            token_start: 10,
+            num_tokens: 32,
+            grid_t: 1,
+            grid_h: 8,
+            grid_w: 16,
+            digest: [0xBB; 32],
+        }];
+
+        cache.insert_mm(
+            prompt_a.clone(),
+            span_a.clone(),
+            1,
+            PrefixKind::Conversation,
+            None,
+        );
+
+        // Follow-up about the SAME image A -> MUST hit full prefix (52 tokens)!
+        let mut followup_a = prompt_a.clone();
+        followup_a.extend(200..210);
+        assert_eq!(
+            cache.longest_match_len_mm(&followup_a, &span_a),
+            prompt_a.len()
+        );
+        let hit_a = cache
+            .match_longest_with_mm(&followup_a, &span_a, |v| Ok::<_, ()>(*v))
+            .expect("match");
+        assert_eq!(hit_a, Some((1, prompt_a.len())));
+
+        // Follow-up with identical token_ids but DIFFERENT image B -> MUST MISS (0)!
+        assert_eq!(cache.longest_match_len_mm(&followup_a, &span_b), 0);
+        let hit_b = cache
+            .match_longest_with_mm(&followup_a, &span_b, |v| Ok::<_, ()>(*v))
+            .expect("match");
+        assert_eq!(hit_b, None);
+
+        // Mid-image split must also be rejected even for the same digest.
+        let short_mid_img = prompt_a[..20].to_vec();
+        cache.insert_mm(short_mid_img, Vec::new(), 2, PrefixKind::SystemHeader, None);
+        assert_eq!(
+            cache.longest_match_len_mm(&followup_a, &span_b),
+            0,
+            "mid-image prefix split must be rejected"
         );
     }
 }

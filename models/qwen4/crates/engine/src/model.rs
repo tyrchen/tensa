@@ -21,12 +21,12 @@ use std::{
 use qwen4_rs_backend::{
     Backend, BackendError, BatchOptions, BatchedMtpSampleParams, BatchedSampleSlotDesc,
     CommandList, DFlashCaptureParams, DeviceBuffer, DeviceCaps, DeviceView, EmbedParams, GdnParams,
-    GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerParams, KernelEncoder,
-    MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork, Placement,
-    PleGateParams, PleHashParams, QsaDenseIdxParams, QsaParams, QsaRemapParams, QuantWeight,
-    Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, RequantParams, ResidencySet,
-    SafetensorsRepo, SpecTreeMetaW8, SpecTreeSampleW8, TreeDeltaPenaltyParams,
-    should_requantize_shared_tensor,
+    GdnVarlenPrefillSlotDesc, HcMixParams, HcNormParams, IndexerMropeParams, IndexerParams,
+    KernelEncoder, MTP_SPARSE_DIST_M, MarlinWeight, MoeParams, MxfpFormat, MxfpWeight, PendingWork,
+    Placement, PleGateParams, PleHashParams, QsaDenseIdxParams, QsaMropeParams, QsaParams,
+    QsaRemapParams, QsaRopeOffsetParams, QuantWeight, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt,
+    Qwen4WeightsExt, RequantParams, ResidencySet, SafetensorsRepo, SpecTreeMetaW8,
+    SpecTreeSampleW8, TreeDeltaPenaltyParams, VisionScatterParams, should_requantize_shared_tensor,
 };
 use qwen4_rs_core::{DenseBits, PagedKvPolicy, PleBits, SamplingParams, VocabFilter};
 
@@ -91,6 +91,7 @@ use crate::{
         LoadedSnapshot, ModelFingerprint, SavedSnapshotInfo, default_snapshot_dir,
         delete_cache_snapshot, list_cache_snapshots, load_cache_snapshot, save_cache_snapshot,
     },
+    vision::{LazyVisionTower, MultimodalChunkInput, MultimodalQsaView},
     vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids},
 };
 
@@ -985,6 +986,7 @@ pub struct Qwen4Model<B: Backend> {
     pub(crate) vocab_map: Option<Arc<VocabProjectionMap<B>>>,
     pub(crate) mtp: Option<MtpHead<B>>,
     pub(crate) dflash2: Option<Arc<DFlash2Model<B>>>,
+    pub(crate) vision: LazyVisionTower<B>,
     eos_token_id: i32,
     gdn_state_dtype: GdnStateDtype,
     paged_kv_policy: PagedKvPolicy,
@@ -2065,6 +2067,13 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             "loaded 40-layer Qwen4Model"
         );
 
+        let vision = LazyVisionTower::init(
+            &*ctx,
+            model_dir,
+            &repo,
+            config.vision_config.as_ref(),
+            opts.vision_policy,
+        )?;
         let mut model = Self {
             ctx,
             pipes,
@@ -2076,6 +2085,7 @@ impl<B: Qwen4Backend> Qwen4Model<B> {
             vocab_map,
             mtp,
             dflash2,
+            vision,
             eos_token_id,
             gdn_state_dtype,
             paged_kv_policy,
@@ -11578,6 +11588,100 @@ impl<B: Backend> Qwen4Model<B> {
         dflash_tree_sample: Option<DFlashTreeSampleViews<'_, B>>,
         spec_tree: Option<SpecTreeMetaW8>,
     ) -> Result<()> {
+        self.encode_forward_with_verify_tree_mm(
+            batch,
+            token_ids,
+            s,
+            cache,
+            scratch,
+            trace,
+            save_h_out,
+            out_tok_ids,
+            out_probs,
+            sampling,
+            step_seed,
+            penalty_bufs,
+            grammar_mask,
+            last_only,
+            compute_logits,
+            dflash_capture,
+            dflash_leviathan,
+            dflash_tree_sample,
+            spec_tree,
+            None,
+        )
+    }
+
+    /// Multimodal chunk prefill forward pass (`clade:DES-508`): injects visual embeddings into
+    /// `h_stream` and drives QSA attention & sparse indexer with exact 3D Interleaved MRoPE.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_forward_multimodal_chunk(
+        &self,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
+        s: u32,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        save_h_out: Option<B::View<'_>>,
+        out_tok_ids: B::View<'_>,
+        out_probs: Option<B::View<'_>>,
+        sampling: SamplingConfig,
+        step_seed: u32,
+        penalty_bufs: Option<(B::View<'_>, B::View<'_>, u32)>,
+        grammar_mask: Option<(B::View<'_>, u32)>,
+        last_only: bool,
+        compute_logits: bool,
+        dflash_capture: Option<(&[usize], B::View<'_>)>,
+        mm: MultimodalChunkInput<'_, B>,
+    ) -> Result<()> {
+        self.encode_forward_with_verify_tree_mm(
+            batch,
+            token_ids,
+            s,
+            cache,
+            scratch,
+            None,
+            save_h_out,
+            out_tok_ids,
+            out_probs,
+            sampling,
+            step_seed,
+            penalty_bufs,
+            grammar_mask,
+            last_only,
+            compute_logits,
+            dflash_capture,
+            None,
+            None,
+            None,
+            Some(mm),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn encode_forward_with_verify_tree_mm(
+        &self,
+        batch: &mut B::Batch,
+        token_ids: B::View<'_>,
+        s: u32,
+        cache: &mut ModelCache<B>,
+        scratch: &Scratch<B>,
+        trace: Option<&VerifyTrace<B>>,
+        save_h_out: Option<B::View<'_>>,
+        out_tok_ids: B::View<'_>,
+        out_probs: Option<B::View<'_>>,
+        sampling: SamplingConfig,
+        step_seed: u32,
+        penalty_bufs: Option<(B::View<'_>, B::View<'_>, u32)>,
+        grammar_mask: Option<(B::View<'_>, u32)>,
+        last_only: bool,
+        compute_logits: bool,
+        dflash_capture: Option<(&[usize], B::View<'_>)>,
+        dflash_leviathan: Option<DFlashLeviathanViews<'_, B>>,
+        dflash_tree_sample: Option<DFlashTreeSampleViews<'_, B>>,
+        spec_tree: Option<SpecTreeMetaW8>,
+        mm: Option<MultimodalChunkInput<'_, B>>,
+    ) -> Result<()> {
         if s == 0 || s > scratch.max_s {
             return Err(EngineError::InvalidInput(format!(
                 "sequence length s={s} exceeds scratch.max_s={}",
@@ -11638,6 +11742,19 @@ impl<B: Backend> Qwen4Model<B> {
             },
         )?;
         batch.barrier()?;
+        if let Some(mm_in) = mm
+            && let Some((vis_embeds, vis_slots, num_vis)) = mm_in.vis_scatter
+            && num_vis > 0
+        {
+            self.pipes.vision_scatter_hc_tile(
+                batch,
+                vis_embeds,
+                vis_slots,
+                h_view,
+                VisionScatterParams { num_vis, d, hc, s },
+            )?;
+            batch.barrier()?;
+        }
 
         let norm_p = HcNormParams {
             s,
@@ -11651,6 +11768,8 @@ impl<B: Backend> Qwen4Model<B> {
 
         // 2. All 40 Decoder Layers inside ONE concurrent command list (splitting only when a
         //    `PagedQ4Nvme` layer has spilled cold pages to NVMe)!
+        let rope_delta = cache.rope_delta;
+        let mm_qsa = mm.map(|m| m.qsa);
         let host_tok_idx_buf = &mut cache.host_tok_idx_buf;
         let q4_accum_buf = &mut cache.q4_accum_buf;
         for (li, (layer, lcache)) in self.layers.iter().zip(cache.layers.iter_mut()).enumerate() {
@@ -12075,7 +12194,17 @@ impl<B: Backend> Qwen4Model<B> {
                             s,
                         )?;
                     } else {
-                        encode_qsa_block(batch, &self.pipes, tc, qsa, qcache, scratch, s)?;
+                        encode_qsa_block_with_mrope(
+                            batch,
+                            &self.pipes,
+                            tc,
+                            qsa,
+                            qcache,
+                            scratch,
+                            s,
+                            rope_delta,
+                            mm_qsa,
+                        )?;
                     }
                 }
                 _ => {
@@ -15969,6 +16098,21 @@ pub(crate) fn encode_qsa_block<B: Backend>(
     scratch: &Scratch<B>,
     s: u32,
 ) -> Result<()> {
+    encode_qsa_block_with_mrope(batch, pipes, tc, qsa, qcache, scratch, s, 0, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_qsa_block_with_mrope<B: Backend>(
+    batch: &mut B::Batch,
+    pipes: &Qwen4Kernels<B>,
+    tc: &TextConfig,
+    qsa: &Qsa<B>,
+    qcache: &mut LayerCache<B>,
+    scratch: &Scratch<B>,
+    s: u32,
+    rope_delta: i32,
+    mm_qsa: Option<MultimodalQsaView<'_, B>>,
+) -> Result<()> {
     match qcache {
         LayerCache::Qsa {
             k_cache,
@@ -16032,40 +16176,98 @@ pub(crate) fn encode_qsa_block<B: Backend>(
                 scale: (tc.indexer_head_dim as f32).sqrt().recip(),
             };
 
-            // Always maintain compact block keys (`~2 us`), so long contexts (> 2048) are ready
-            // immediately.
-            pipes.qsa_indexer_update(
-                batch,
-                in_proj_v,
-                qsa.idx_k_norm.view(),
-                pending_k.view(),
-                block_keys.view(),
-                idx_p,
-            )?;
-
-            if new_offset > tc.indexer_budget && n_blocks <= scratch.max_idx_blocks {
-                let q_idx_v = a.view(scratch.k_buf)?;
-                let scores_v = a.view(scratch.idx_scores)?;
-                let tok_idx_v = a.view(scratch.idx_tok_ids)?;
-                pipes.qsa_indexed_gated(
+            // Multimodal 3D Interleaved MRoPE or decoupled `rope_delta != 0` path
+            // (`clade:DES-508`). Text-only sessions (`mm_qsa.is_none() && rope_delta == 0`) bypass
+            // this branch completely with zero overhead!
+            if let Some(mm) = mm_qsa {
+                let sec = tc.rope_parameters.mrope_section;
+                let idx_mp = IndexerMropeParams {
+                    base: idx_p,
+                    mrope_t: sec[0],
+                    mrope_h: sec[1],
+                    mrope_w: sec[2],
+                };
+                let qsa_mp = QsaMropeParams {
+                    base: qsa_p,
+                    mrope_t: sec[0],
+                    mrope_h: sec[1],
+                    mrope_w: sec[2],
+                };
+                pipes.qsa_indexer_update_blocks_mrope(
+                    batch,
+                    in_proj_v,
+                    qsa.idx_k_norm.view(),
+                    mm.block_pos0,
+                    pending_k.view(),
+                    block_keys.view(),
+                    idx_mp,
+                )?;
+                pipes.qsa_qk_mrope_kv(
                     batch,
                     in_proj_v,
                     qsa.q_norm.view(),
                     qsa.k_norm.view(),
-                    qsa.idx_q_norm.view(),
+                    mm.pos_ids_3d,
                     q_v,
-                    q_idx_v,
                     k_cache.view(),
                     v_cache.view(),
+                    qsa_mp,
+                )?;
+                if new_offset > tc.indexer_budget && n_blocks <= scratch.max_idx_blocks {
+                    let q_idx_v = a.view(scratch.k_buf)?;
+                    let scores_v = a.view(scratch.idx_scores)?;
+                    let tok_idx_v = a.view(scratch.idx_tok_ids)?;
+                    pipes.qsa_indexer_prep_q_mrope(
+                        batch,
+                        in_proj_v,
+                        qsa.idx_q_norm.view(),
+                        mm.pos_ids_3d,
+                        q_idx_v,
+                        idx_mp,
+                    )?;
+                    batch.barrier()?;
+                    pipes.qsa_indexer_score(batch, q_idx_v, block_keys.view(), scores_v, idx_p)?;
+                    batch.barrier()?;
+                    pipes.qsa_indexer_topk(batch, scores_v, tok_idx_v, idx_p)?;
+                    batch.barrier()?;
+                    pipes.qsa_indexed_sdpa_only(
+                        batch,
+                        q_v,
+                        k_cache.view(),
+                        v_cache.view(),
+                        in_proj_v,
+                        tok_idx_v,
+                        attn_gated_v,
+                        qsa_p,
+                        idx_p,
+                    )?;
+                } else {
+                    batch.barrier()?;
+                    pipes.qsa_dense_sdpa_gated_only(
+                        batch,
+                        q_v,
+                        k_cache.view(),
+                        v_cache.view(),
+                        in_proj_v,
+                        attn_gated_v,
+                        qsa_p,
+                    )?;
+                }
+            } else if rope_delta != 0 {
+                // 1D decode or post-image text continuation with shifted MRoPE position
+                // (`rope_pos_base = *offset as i32 + rope_delta`).
+                let rope_pos_base = i32::try_from(*offset)
+                    .unwrap_or(0)
+                    .saturating_add(rope_delta);
+                pipes.qsa_indexer_update(
+                    batch,
+                    in_proj_v,
+                    qsa.idx_k_norm.view(),
+                    pending_k.view(),
                     block_keys.view(),
-                    scores_v,
-                    tok_idx_v,
-                    attn_gated_v,
-                    qsa_p,
                     idx_p,
                 )?;
-            } else {
-                pipes.qsa_dense_gated(
+                pipes.qsa_qk_rope_offset_kv(
                     batch,
                     in_proj_v,
                     qsa.q_norm.view(),
@@ -16073,9 +16275,98 @@ pub(crate) fn encode_qsa_block<B: Backend>(
                     q_v,
                     k_cache.view(),
                     v_cache.view(),
-                    attn_gated_v,
-                    qsa_p,
+                    QsaRopeOffsetParams {
+                        base: qsa_p,
+                        rope_pos_base,
+                        _pad0: 0,
+                        _pad1: 0,
+                    },
                 )?;
+                if new_offset > tc.indexer_budget && n_blocks <= scratch.max_idx_blocks {
+                    let q_idx_v = a.view(scratch.k_buf)?;
+                    let scores_v = a.view(scratch.idx_scores)?;
+                    let tok_idx_v = a.view(scratch.idx_tok_ids)?;
+                    pipes.qsa_indexer_prep_q(
+                        batch,
+                        in_proj_v,
+                        qsa.idx_q_norm.view(),
+                        q_idx_v,
+                        idx_p,
+                    )?;
+                    batch.barrier()?;
+                    pipes.qsa_indexer_score(batch, q_idx_v, block_keys.view(), scores_v, idx_p)?;
+                    batch.barrier()?;
+                    pipes.qsa_indexer_topk(batch, scores_v, tok_idx_v, idx_p)?;
+                    batch.barrier()?;
+                    pipes.qsa_indexed_sdpa_only(
+                        batch,
+                        q_v,
+                        k_cache.view(),
+                        v_cache.view(),
+                        in_proj_v,
+                        tok_idx_v,
+                        attn_gated_v,
+                        qsa_p,
+                        idx_p,
+                    )?;
+                } else {
+                    batch.barrier()?;
+                    pipes.qsa_dense_sdpa_gated_only(
+                        batch,
+                        q_v,
+                        k_cache.view(),
+                        v_cache.view(),
+                        in_proj_v,
+                        attn_gated_v,
+                        qsa_p,
+                    )?;
+                }
+            } else {
+                // Always maintain compact block keys (`~2 us`), so long contexts (> 2048) are
+                // ready immediately.
+                pipes.qsa_indexer_update(
+                    batch,
+                    in_proj_v,
+                    qsa.idx_k_norm.view(),
+                    pending_k.view(),
+                    block_keys.view(),
+                    idx_p,
+                )?;
+
+                if new_offset > tc.indexer_budget && n_blocks <= scratch.max_idx_blocks {
+                    let q_idx_v = a.view(scratch.k_buf)?;
+                    let scores_v = a.view(scratch.idx_scores)?;
+                    let tok_idx_v = a.view(scratch.idx_tok_ids)?;
+                    pipes.qsa_indexed_gated(
+                        batch,
+                        in_proj_v,
+                        qsa.q_norm.view(),
+                        qsa.k_norm.view(),
+                        qsa.idx_q_norm.view(),
+                        q_v,
+                        q_idx_v,
+                        k_cache.view(),
+                        v_cache.view(),
+                        block_keys.view(),
+                        scores_v,
+                        tok_idx_v,
+                        attn_gated_v,
+                        qsa_p,
+                        idx_p,
+                    )?;
+                } else {
+                    pipes.qsa_dense_gated(
+                        batch,
+                        in_proj_v,
+                        qsa.q_norm.view(),
+                        qsa.k_norm.view(),
+                        q_v,
+                        k_cache.view(),
+                        v_cache.view(),
+                        attn_gated_v,
+                        qsa_p,
+                    )?;
+                }
             }
 
             *offset = new_offset;

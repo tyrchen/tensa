@@ -7,7 +7,10 @@
 use std::{collections::HashMap, fmt, path::Path, sync::Arc};
 
 use minijinja::{Environment, Error as JinjaError, ErrorKind, Value, context, value::Serde};
-use qwen4_rs_core::{ChatMessage, ReasoningEffort, ToolDefinition};
+use qwen4_rs_core::{
+    ChatMessage, ImageSpanMeta, MultimodalChatMessage, MultimodalPart, ReasoningEffort,
+    ToolDefinition,
+};
 use tokenizers::{DecoderWrapper, Tokenizer};
 use uuid::Uuid;
 
@@ -34,6 +37,128 @@ pub struct EncodedChatPrompt {
     /// should be forked (e.g., `system+tools` boundary and pre-generation message boundary
     /// right before `<|im_start|>assistant\n<think>`).
     pub checkpoint_offsets: Vec<usize>,
+}
+
+/// Per-image expansion descriptor passed to [`expand_image_placeholders`] (`clade:DES-508`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImagePlaceholderSpec {
+    /// Number of merged `<|image_pad|>` tokens to expand (`grid_t * (grid_h/merge) *
+    /// (grid_w/merge)`).
+    pub num_tokens: usize,
+    /// Temporal patch grid size (`1` for static images).
+    pub grid_t: u32,
+    /// Spatial patch grid height before merge (`target_h / patch_size`).
+    pub grid_h: u32,
+    /// Spatial patch grid width before merge (`target_w / patch_size`).
+    pub grid_w: u32,
+    /// BLAKE3 digest of the raw image payload.
+    pub digest: [u8; 32],
+}
+
+/// Encoded multimodal chat prompt with expanded `<|image_pad|>` runs and exact image span
+/// metadata (`clade:DES-508`).
+#[derive(Debug, Clone)]
+pub struct EncodedMultimodalPrompt {
+    /// Expanded token IDs ready for multimodal prefill.
+    pub token_ids: Vec<u32>,
+    /// Prefix-cache checkpoint offsets adjusted for expansion (guaranteed never to fall inside an
+    /// image span).
+    pub checkpoint_offsets: Vec<usize>,
+    /// Ordered metadata of each expanded image span inside `token_ids`.
+    pub image_spans: Vec<ImageSpanMeta>,
+}
+
+/// Expands every single `image_token_id` placeholder inside `raw_ids` into the exact number of
+/// consecutive `image_token_id` tokens specified by `specs`, adjusting `checkpoint_offsets` and
+/// returning the resulting [`EncodedMultimodalPrompt`] (`clade:DES-508`).
+///
+/// # Errors
+///
+/// Returns [`TokenizerError::Tokenizer`] if the number of `image_token_id` placeholders in
+/// `raw_ids` does not match `specs.len()`, or if any spec has `num_tokens == 0`.
+pub fn expand_image_placeholders(
+    raw_ids: &[u32],
+    raw_checkpoints: &[usize],
+    image_token_id: u32,
+    specs: &[ImagePlaceholderSpec],
+) -> Result<EncodedMultimodalPrompt> {
+    let mut extra_tokens = 0_usize;
+    for spec in specs {
+        if spec.num_tokens == 0 {
+            return Err(TokenizerError::Tokenizer(
+                "image placeholder expansion requires num_tokens >= 1".to_owned(),
+            ));
+        }
+        extra_tokens = extra_tokens
+            .checked_add(spec.num_tokens - 1)
+            .ok_or_else(|| TokenizerError::Tokenizer("expanded token count overflow".to_owned()))?;
+    }
+
+    let total_cap = raw_ids
+        .len()
+        .checked_add(extra_tokens)
+        .ok_or_else(|| TokenizerError::Tokenizer("expanded token capacity overflow".to_owned()))?;
+    let mut expanded = Vec::with_capacity(total_cap);
+    let mut image_spans = Vec::with_capacity(specs.len());
+    // `old_to_new[i]` is the start offset in `expanded` corresponding to raw index `i`.
+    let mut old_to_new = Vec::with_capacity(raw_ids.len() + 1);
+    let mut img_idx = 0_usize;
+
+    for &tok in raw_ids {
+        old_to_new.push(expanded.len());
+        if tok == image_token_id {
+            let Some(spec) = specs.get(img_idx) else {
+                return Err(TokenizerError::Tokenizer(format!(
+                    "found more <|image_pad|> placeholders than image specs ({})",
+                    specs.len()
+                )));
+            };
+            let token_start = expanded.len();
+            expanded.resize(token_start + spec.num_tokens, image_token_id);
+            image_spans.push(ImageSpanMeta {
+                token_start,
+                num_tokens: spec.num_tokens,
+                grid_t: spec.grid_t,
+                grid_h: spec.grid_h,
+                grid_w: spec.grid_w,
+                digest: spec.digest,
+            });
+            img_idx += 1;
+        } else {
+            expanded.push(tok);
+        }
+    }
+    old_to_new.push(expanded.len());
+
+    if img_idx != specs.len() {
+        return Err(TokenizerError::Tokenizer(format!(
+            "image placeholder count mismatch: template emitted {img_idx}, expected {}",
+            specs.len()
+        )));
+    }
+
+    let mut checkpoint_offsets = Vec::with_capacity(raw_checkpoints.len());
+    for &cp in raw_checkpoints {
+        if let Some(&mapped) = old_to_new.get(cp)
+            && mapped > 0
+            && mapped < expanded.len()
+            && checkpoint_offsets.last().copied() != Some(mapped)
+        {
+            // Never place a prefix checkpoint strictly inside an expanded image span.
+            let inside_span = image_spans
+                .iter()
+                .any(|sp| mapped > sp.token_start && mapped < sp.token_start + sp.num_tokens);
+            if !inside_span {
+                checkpoint_offsets.push(mapped);
+            }
+        }
+    }
+
+    Ok(EncodedMultimodalPrompt {
+        token_ids: expanded,
+        checkpoint_offsets,
+        image_spans,
+    })
 }
 
 /// Thread-safe Qwen4 tokenizer + compiled Jinja chat template engine.
@@ -341,6 +466,101 @@ impl Qwen4Tokenizer {
         })
     }
 
+    /// Renders and encodes a multimodal chat conversation, keeping full `H4` anti-injection
+    /// sentinel isolation for every untrusted text segment while allowing `chat_template.jinja`
+    /// to emit trusted `<|vision_start|><|image_pad|><|vision_end|>` control spans, then expands
+    /// each `<|image_pad|>` according to `image_specs` (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates template/tokenizer errors or placeholder-count mismatches.
+    pub fn encode_multimodal_chat_with_checkpoints(
+        &self,
+        messages: &[MultimodalChatMessage],
+        tools: &[ToolDefinition],
+        effort: ReasoningEffort,
+        add_generation_prompt: bool,
+        image_token_id: u32,
+        image_specs: &[ImagePlaceholderSpec],
+    ) -> Result<EncodedMultimodalPrompt> {
+        let any_images =
+            !image_specs.is_empty() || messages.iter().any(MultimodalChatMessage::has_images);
+        if !any_images {
+            let plain: Vec<ChatMessage> = messages
+                .iter()
+                .map(MultimodalChatMessage::to_plain_text_message)
+                .collect();
+            let base =
+                self.encode_chat_with_checkpoints(&plain, tools, effort, add_generation_prompt)?;
+            return Ok(EncodedMultimodalPrompt {
+                token_ids: base.token_ids,
+                checkpoint_offsets: base.checkpoint_offsets,
+                image_spans: Vec::new(),
+            });
+        }
+
+        let (sanitized_json, prefix, payloads) =
+            build_multimodal_jinja_messages(messages, self.literal_inner.is_some());
+        let header_slice = if messages.first().is_some_and(|m| m.role == "system") {
+            &sanitized_json[..1]
+        } else {
+            &[]
+        };
+
+        let render_json = |msgs: &[serde_json::Value], add_gen: bool| -> Result<String> {
+            let tmpl = self.jinja.get_template("chat")?;
+            let tools_val = if tools.is_empty() {
+                Value::UNDEFINED
+            } else {
+                Value::from(Serde(tools))
+            };
+            let rendered = tmpl.render(context! {
+                messages => Value::from(Serde(msgs)),
+                tools => tools_val,
+                enable_thinking => effort.thinking_enabled(),
+                reasoning_effort => effort.as_template_str(),
+                preserve_thinking => true,
+                add_generation_prompt => add_gen,
+            })?;
+            Ok(rendered)
+        };
+
+        let header_str = render_json(header_slice, false)?;
+        let pre_gen_str = render_json(&sanitized_json, false)?;
+        let full_str = if add_generation_prompt {
+            render_json(&sanitized_json, true)?
+        } else {
+            pre_gen_str.clone()
+        };
+
+        let header_ids = self.encode_segmented(&header_str, &prefix, &payloads)?;
+        let pre_gen_ids = self.encode_segmented(&pre_gen_str, &prefix, &payloads)?;
+        let raw_ids = if add_generation_prompt {
+            self.encode_segmented(&full_str, &prefix, &payloads)?
+        } else {
+            pre_gen_ids.clone()
+        };
+
+        let mut raw_checkpoints = Vec::with_capacity(2);
+        if !header_ids.is_empty()
+            && header_ids.len() < raw_ids.len()
+            && raw_ids.get(..header_ids.len()) == Some(header_ids.as_slice())
+        {
+            raw_checkpoints.push(header_ids.len());
+        }
+        let keep_pre_gen = effort.thinking_enabled() || pre_gen_ids.len() < 16_384;
+        if keep_pre_gen
+            && !pre_gen_ids.is_empty()
+            && pre_gen_ids.len() < raw_ids.len()
+            && raw_ids.get(..pre_gen_ids.len()) == Some(pre_gen_ids.as_slice())
+            && raw_checkpoints.last().copied() != Some(pre_gen_ids.len())
+        {
+            raw_checkpoints.push(pre_gen_ids.len());
+        }
+
+        expand_image_placeholders(&raw_ids, &raw_checkpoints, image_token_id, image_specs)
+    }
+
     /// Renders and encodes ONLY the incremental messages for a `/v1/state/*` continuation
     /// without duplicating the leading system/tools header (`clade:REV-57` C3) while enforcing
     /// `H4` anti-injection.
@@ -623,6 +843,112 @@ fn substitute_message_sentinels(
     (sanitized, prefix, payloads)
 }
 
+fn build_multimodal_jinja_messages(
+    messages: &[MultimodalChatMessage],
+    use_sentinels: bool,
+) -> (Vec<serde_json::Value>, String, HashMap<String, String>) {
+    let prefix = if use_sentinels {
+        format!("«Q4L_{}_", Uuid::new_v4().simple())
+    } else {
+        String::new()
+    };
+    let mut payloads = HashMap::new();
+    let mut next_id = 0_usize;
+    let mut alloc = |text: String| -> String {
+        if !use_sentinels || text.is_empty() {
+            return text;
+        }
+        let key = format!("{prefix}{next_id}»");
+        next_id += 1;
+        payloads.insert(key.clone(), text);
+        key
+    };
+
+    let mut out = Vec::with_capacity(messages.len());
+    for m in messages {
+        let mut obj = serde_json::Map::new();
+        obj.insert("role".to_owned(), serde_json::Value::String(m.role.clone()));
+        if m.has_images() {
+            let mut items = Vec::with_capacity(m.parts.len());
+            for part in &m.parts {
+                match part {
+                    MultimodalPart::Image => {
+                        items.push(serde_json::json!({ "type": "image" }));
+                    }
+                    MultimodalPart::Text { text } => {
+                        if !text.is_empty() {
+                            items.push(serde_json::json!({
+                                "type": "text",
+                                "text": alloc(text.clone()),
+                            }));
+                        }
+                    }
+                }
+            }
+            obj.insert("content".to_owned(), serde_json::Value::Array(items));
+        } else {
+            let mut joined = String::new();
+            for part in &m.parts {
+                if let MultimodalPart::Text { text } = part {
+                    joined.push_str(text);
+                }
+            }
+            let content_val = if m.role == "assistant" {
+                let trimmed = joined.trim();
+                if trimmed.is_empty() {
+                    String::new()
+                } else {
+                    alloc(trimmed.to_owned())
+                }
+            } else {
+                alloc(joined)
+            };
+            obj.insert("content".to_owned(), serde_json::Value::String(content_val));
+        }
+        if let Some(ref r) = m.reasoning_content {
+            let r_trimmed = if m.role == "assistant" {
+                r.trim()
+            } else {
+                r.as_str()
+            };
+            if !r_trimmed.is_empty() {
+                obj.insert(
+                    "reasoning_content".to_owned(),
+                    serde_json::Value::String(alloc(r_trimmed.to_owned())),
+                );
+            }
+        }
+        if !m.tool_calls.is_empty() {
+            let mut tcs = m.tool_calls.clone();
+            if use_sentinels {
+                for tc in &mut tcs {
+                    if let Some(map) = tc.function.arguments.as_object_mut() {
+                        for val in map.values_mut() {
+                            if let serde_json::Value::String(s) = val
+                                && !s.is_empty()
+                            {
+                                *s = alloc(std::mem::take(s));
+                            }
+                        }
+                    }
+                }
+            }
+            if let Ok(v) = serde_json::to_value(tcs) {
+                obj.insert("tool_calls".to_owned(), v);
+            }
+        }
+        if let Some(ref tcid) = m.tool_call_id {
+            obj.insert(
+                "tool_call_id".to_owned(),
+                serde_json::Value::String(tcid.clone()),
+            );
+        }
+        out.push(serde_json::Value::Object(obj));
+    }
+
+    (out, prefix, payloads)
+}
+
 /// Strips HuggingFace `{%- generation -%}` / `{%- endgeneration -%}` assistant-mask markers that
 /// standard Jinja2 / `minijinja` do not execute during inference rendering.
 fn strip_hf_generation_tags(src: &str) -> String {
@@ -718,5 +1044,47 @@ mod tests {
         ];
         assert!(is_assistant_prefill(&mid_html));
         assert!(assistant_prefill_has_content(&mid_html));
+    }
+
+    #[test]
+    fn test_should_expand_image_placeholders_and_remap_checkpoints() {
+        use super::{ImagePlaceholderSpec, expand_image_placeholders};
+
+        const IMG_ID: u32 = 248_056;
+        // [sys0, sys1, <|vision_start|>, <|image_pad|>, <|vision_end|>, q0, <|image_pad|>, q1,
+        // gen0]
+        let raw = vec![10, 11, 248_053, IMG_ID, 248_054, 20, IMG_ID, 21, 99];
+        let raw_cps = vec![2, 8];
+        let specs = vec![
+            ImagePlaceholderSpec {
+                num_tokens: 4,
+                grid_t: 1,
+                grid_h: 4,
+                grid_w: 4,
+                digest: [1_u8; 32],
+            },
+            ImagePlaceholderSpec {
+                num_tokens: 2,
+                grid_t: 1,
+                grid_h: 2,
+                grid_w: 4,
+                digest: [2_u8; 32],
+            },
+        ];
+
+        let out = expand_image_placeholders(&raw, &raw_cps, IMG_ID, &specs)
+            .expect("expansion should succeed");
+        assert_eq!(out.token_ids.len(), raw.len() + 3 + 1);
+        assert_eq!(out.image_spans.len(), 2);
+        assert_eq!(out.image_spans[0].token_start, 3);
+        assert_eq!(out.image_spans[0].num_tokens, 4);
+        assert_eq!(out.image_spans[1].token_start, 9);
+        assert_eq!(out.image_spans[1].num_tokens, 2);
+        assert_eq!(out.checkpoint_offsets, vec![2, 12]);
+        assert!(out.token_ids[3..7].iter().all(|&id| id == IMG_ID));
+        assert!(out.token_ids[9..11].iter().all(|&id| id == IMG_ID));
+
+        // Mismatch must fail cleanly.
+        assert!(expand_image_placeholders(&raw, &raw_cps, IMG_ID, &specs[..1]).is_err());
     }
 }

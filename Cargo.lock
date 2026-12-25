@@ -4120,12 +4120,15 @@ name = "qwen4-rs-engine"
 version = "0.5.5"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "blake3",
  "half",
+ "image",
  "qwen4-rs-backend",
  "qwen4-rs-conformance",
  "qwen4-rs-core",
  "qwen4-rs-reference",
+ "qwen4-rs-tokenizer",
  "serde",
  "serde_json",
  "tensa-cuda",

@@ -102,11 +102,24 @@ enum OpenAiContent {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OpenAiImageUrlSpec {
+    Url(String),
+    Object {
+        url: String,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
 struct OpenAiContentPart {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    image_url: Option<OpenAiImageUrlSpec>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -311,16 +324,15 @@ pub(crate) async fn chat_completions(
             "tools length must be <= {MAX_TOOLS}"
         )));
     }
-    let mut tools = req.tools;
-    let mut chat_messages = convert_messages(req.messages)?;
-    apply_tool_choice(
-        &tool_choice,
-        &mut tools,
-        &mut chat_messages,
-        req.state_id.is_some(),
-    )?;
+    let has_raw_images = req.messages.iter().any(|m| {
+        matches!(
+            m.content,
+            Some(OpenAiContent::Parts(ref parts))
+                if parts.iter().any(|p| matches!(p.kind.as_str(), "image_url" | "image"))
+        )
+    });
 
-    // N2 (`clade:REV-57`): acquire concurrency permit BEFORE tokenization & grammar compilation so
+    // N2 (`clade:REV-57`): acquire concurrency permit BEFORE tokenization & image decoding so
     // burst traffic cannot exhaust CPU/RAM behind the semaphore gate.
     let permit = state
         .concurrency
@@ -330,41 +342,110 @@ pub(crate) async fn chat_completions(
     let cancel = Arc::new(AtomicBool::new(false));
     let mut guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
-    let tool_schemas = extract_tool_param_types(&tools);
-    let starts_in_thinking =
-        effort.thinking_enabled() && !assistant_prefill_has_content(&chat_messages);
-    let (encoded, matcher) = prepare_prompt_and_guidance(
-        &state.tokenizer,
-        state.guidance.as_ref(),
-        chat_messages,
-        tools,
-        effort,
-        true,
-        req.state_id.is_some(),
-        constraint,
-    )
-    .await?;
+    let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
+    let (actor, lease) = state.acquire_actor(keep_alive).await?;
+    guard.attach_lease(lease);
+
+    let mut tools = req.tools;
+    let use_native_vision =
+        has_raw_images && actor.info().supports_vision && req.state_id.is_none();
+    let (
+        prompt_ids,
+        checkpoint_offsets,
+        image_spans,
+        prepared_images,
+        matcher,
+        starts_in_thinking,
+        tool_schemas,
+    ) = if use_native_vision {
+        let (mut mm_messages, attachments) = convert_messages_multimodal(req.messages)?;
+        let mut plain_for_tc: Vec<ChatMessage> = mm_messages
+            .iter()
+            .map(qwen4_rs_core::MultimodalChatMessage::to_plain_text_message)
+            .collect();
+        apply_tool_choice(&tool_choice, &mut tools, &mut plain_for_tc, false)?;
+        // If `apply_tool_choice` injected a leading system instruction, mirror it.
+        if plain_for_tc.len() == mm_messages.len() + 1 {
+            mm_messages.insert(0, plain_for_tc[0].clone().into());
+        } else if !plain_for_tc.is_empty() && plain_for_tc[0].role == "system" {
+            mm_messages[0] = plain_for_tc[0].clone().into();
+        }
+        let tool_schemas = extract_tool_param_types(&tools);
+        let starts_in_thinking =
+            effort.thinking_enabled() && !assistant_prefill_has_content(&plain_for_tc);
+        let prep = super::multimodal::prepare_multimodal_prompt_and_guidance(
+            &state.tokenizer,
+            state.guidance.as_ref(),
+            actor.info().vision_config.as_ref(),
+            actor.info().image_token_id,
+            mm_messages,
+            attachments,
+            tools,
+            effort,
+            true,
+            constraint,
+        )
+        .await?;
+        (
+            prep.token_ids,
+            prep.checkpoint_offsets,
+            prep.image_spans,
+            prep.images,
+            prep.matcher,
+            starts_in_thinking,
+            tool_schemas,
+        )
+    } else {
+        let mut chat_messages = convert_messages(req.messages)?;
+        apply_tool_choice(
+            &tool_choice,
+            &mut tools,
+            &mut chat_messages,
+            req.state_id.is_some(),
+        )?;
+        let tool_schemas = extract_tool_param_types(&tools);
+        let starts_in_thinking =
+            effort.thinking_enabled() && !assistant_prefill_has_content(&chat_messages);
+        let (encoded, matcher) = prepare_prompt_and_guidance(
+            &state.tokenizer,
+            state.guidance.as_ref(),
+            chat_messages,
+            tools,
+            effort,
+            true,
+            req.state_id.is_some(),
+            constraint,
+        )
+        .await?;
+        (
+            encoded.token_ids,
+            encoded.checkpoint_offsets,
+            Vec::new(),
+            Vec::new(),
+            matcher,
+            starts_in_thinking,
+            tool_schemas,
+        )
+    };
 
     // P7 (`clade:REV-57`): reject requests whose prompt + max_tokens exceeds max_context_tokens.
-    let projected_tokens = encoded.token_ids.len().saturating_add(params.max_tokens);
+    let projected_tokens = prompt_ids.len().saturating_add(params.max_tokens);
     if projected_tokens > cfg.max_context_tokens {
         return Err(ApiError::bad_request(format!(
             "prompt ({}) + max_tokens ({}) exceeds max_context_tokens ({})",
-            encoded.token_ids.len(),
+            prompt_ids.len(),
             params.max_tokens,
             cfg.max_context_tokens
         )));
     }
 
-    let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
-    let (actor, lease) = state.acquire_actor(keep_alive).await?;
-    guard.attach_lease(lease);
-
     let (tx, rx) = mpsc::unbounded_channel();
     actor
         .send(ActorCommand::Generate(Box::new(GenerateCommand {
-            prompt_ids: encoded.token_ids,
-            checkpoint_offsets: encoded.checkpoint_offsets,
+            prompt_ids,
+            checkpoint_offsets,
+            image_spans,
+            images: prepared_images,
             base_state_id: req.state_id,
             save_state: req.save_state,
             cache_drop,
@@ -947,6 +1028,111 @@ fn parse_openai_tool_choice(
     }
 }
 
+fn convert_messages_multimodal(
+    raw: Vec<OpenAiMessage>,
+) -> Result<
+    (
+        Vec<qwen4_rs_core::MultimodalChatMessage>,
+        Vec<qwen4_rs_core::ImageAttachment>,
+    ),
+    ApiError,
+> {
+    use qwen4_rs_core::{ImageDetail, MultimodalChatMessage, MultimodalPart};
+    let mut out = Vec::with_capacity(raw.len());
+    let mut attachments = Vec::new();
+    for m in raw {
+        let role = validate_and_normalize_openai_role(&m.role)?;
+        let mut parts = Vec::new();
+        match m.content {
+            None => {}
+            Some(OpenAiContent::Text(s)) => {
+                if !s.is_empty() {
+                    parts.push(MultimodalPart::Text { text: s });
+                }
+            }
+            Some(OpenAiContent::Parts(raw_parts)) => {
+                if raw_parts.len() > MAX_CONTENT_PARTS {
+                    return Err(ApiError::bad_request(format!(
+                        "message content parts length must be <= {MAX_CONTENT_PARTS}"
+                    )));
+                }
+                for p in raw_parts {
+                    match p.kind.as_str() {
+                        "text" | "input_text" | "output_text" => {
+                            if let Some(t) = p.text
+                                && !t.is_empty()
+                            {
+                                parts.push(MultimodalPart::Text { text: t });
+                            }
+                        }
+                        "image_url" | "image" => {
+                            let spec = p.image_url.ok_or_else(|| {
+                                ApiError::bad_request(
+                                    "image_url content part requires an `image_url` field",
+                                )
+                            })?;
+                            let (url, detail) = match spec {
+                                OpenAiImageUrlSpec::Url(u) => (u, ImageDetail::Auto),
+                                OpenAiImageUrlSpec::Object { url, detail } => {
+                                    let d = match detail {
+                                        Some(ref s) => s
+                                            .parse::<ImageDetail>()
+                                            .map_err(|e| ApiError::bad_request(e.to_string()))?,
+                                        None => ImageDetail::Auto,
+                                    };
+                                    (url, d)
+                                }
+                            };
+                            let att = super::multimodal::validate_image_url_or_data(&url, detail)?;
+                            attachments.push(att);
+                            parts.push(MultimodalPart::Image);
+                        }
+                        "input_audio" => {
+                            parts.push(MultimodalPart::Text {
+                                text: "[audio omitted]\n".to_owned(),
+                            });
+                        }
+                        "file" | "document" => {
+                            parts.push(MultimodalPart::Text {
+                                text: "[file omitted]\n".to_owned(),
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut tool_calls = Vec::with_capacity(m.tool_calls.len());
+        for tc in m.tool_calls {
+            let arguments = match tc.function.arguments {
+                Value::String(s) => match serde_json::from_str::<Value>(&s) {
+                    Ok(Value::Object(map)) => Value::Object(map),
+                    Ok(other) => json!({ "value": other }),
+                    Err(_) if s.trim().is_empty() => json!({}),
+                    Err(_) => json!({ "raw": s }),
+                },
+                Value::Object(map) => Value::Object(map),
+                _ => json!({}),
+            };
+            tool_calls.push(ChatToolCallMessage {
+                id: tc.id,
+                function: ChatToolFunction {
+                    name: tc.function.name,
+                    arguments,
+                },
+            });
+        }
+        out.push(MultimodalChatMessage {
+            role,
+            parts,
+            reasoning_content: m.reasoning_content,
+            tool_calls,
+            tool_call_id: m.tool_call_id,
+        });
+    }
+    Ok((out, attachments))
+}
+
 fn convert_messages(raw: Vec<OpenAiMessage>) -> Result<Vec<ChatMessage>, ApiError> {
     let mut out = Vec::with_capacity(raw.len());
     for m in raw {
@@ -1173,6 +1359,8 @@ pub(crate) async fn completions(
         .send(ActorCommand::Generate(Box::new(GenerateCommand {
             prompt_ids: token_ids,
             checkpoint_offsets: Vec::new(),
+            image_spans: Vec::new(),
+            images: Vec::new(),
             base_state_id: req.state_id,
             save_state: req.save_state,
             cache_drop,

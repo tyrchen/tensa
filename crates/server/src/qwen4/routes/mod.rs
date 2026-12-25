@@ -3,6 +3,7 @@
 pub mod anthropic;
 pub mod contexts;
 pub mod conversations;
+pub(crate) mod multimodal;
 pub mod openai;
 pub mod responses;
 pub mod sandbox;

@@ -13,6 +13,7 @@ mod dflash2_ops;
 mod marlin;
 mod mxfp_ops;
 mod quant;
+mod vision;
 
 use dflash2_ops::DFlash2Kernels;
 use marlin::MarlinKernels;
@@ -23,15 +24,18 @@ use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
     QuantView, QuantWeight, Result,
 };
+use vision::VisionKernels;
 
 use crate::{
     params::{
         BatchedMtpSampleParams, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
         DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashSelectorParams,
         DFlashTopKParams, EmbedParams, ExpertPagedLayout, GdnParams, HcMixParams, HcNormParams,
-        IndexerParams, LoraParams, MoeParams, PleGateParams, PleHashParams, QsaKvQ8Params,
-        QsaParams, QsaRemapParams, QsaSplitKvParams, RequantParams, SampleParams, SpecTreeMetaW8,
-        SpecTreeSampleW8, TreeDeltaPenaltyParams,
+        IndexerMropeParams, IndexerParams, LoraParams, MoeParams, PleGateParams, PleHashParams,
+        QsaKvQ8Params, QsaMropeParams, QsaParams, QsaRemapParams, QsaRopeOffsetParams,
+        QsaSplitKvParams, RequantParams, SampleParams, SpecTreeMetaW8, SpecTreeSampleW8,
+        TreeDeltaPenaltyParams, VisionAttnParams, VisionGemmParams, VisionNormParams,
+        VisionPosInterpParams, VisionRope2dParams, VisionScatterParams,
     },
     qwen4_backend::{LaunchTuning, Qwen4Backend},
 };
@@ -296,6 +300,8 @@ pub struct Qwen4Kernels<B: Backend> {
     mxfp: Option<MxfpKernels<B>>,
     /// Optional DFlash2 parallel block speculative draft model kernels.
     dflash2: Option<DFlash2Kernels<B>>,
+    /// Vision Tower & 3D Interleaved MRoPE kernels (`clade:DES-508`).
+    vision: VisionKernels<B>,
     /// Quantized embedding lookup + HC 4-stream tiling.
     pub embed_tile: B::Kernel,
     /// Hyper-Connections grouped RMSNorm.
@@ -512,6 +518,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
         let quant = QuantKernels::load(dev, &lib, tuning)?;
         let mxfp = MxfpKernels::load(dev, &lib);
         let dflash2 = DFlash2Kernels::load(&lib);
+        let vision = VisionKernels::load(&lib)?;
         let spec_tree = SpecTreeKernels::load(&lib);
         let p4 = P4AdvancedKernels::load(dev, &lib)?;
         let (hc_inject_norm_down, hc_inject_norm_f32_down, hc_up_post_mix_presilu) =
@@ -813,6 +820,7 @@ impl<B: Qwen4Backend> Qwen4Kernels<B> {
             quant,
             mxfp,
             dflash2,
+            vision,
             embed_tile: lib.kernel("embedding_affine_tile")?,
             hc_norm: lib.kernel("hc_grouped_rms_norm_native")?,
             hc_inject_norm: lib.kernel("hc_inject_and_norm_native")?,
@@ -976,6 +984,208 @@ impl<B: Backend> Qwen4Kernels<B> {
     #[must_use]
     pub const fn has_dflash2(&self) -> bool {
         self.dflash2.is_some()
+    }
+
+    /// Tiled BF16 GEMM + bias + fused epilogue (`none | gelu_tanh | gelu_erf | residual_add`)
+    /// for Qwen4's Vision Tower (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors or invalid zero dimensions.
+    pub fn vision_bf16_gemm_bias(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        bias: B::View<'_>,
+        residual: B::View<'_>,
+        y: B::View<'_>,
+        params: VisionGemmParams,
+    ) -> Result<()> {
+        self.vision
+            .bf16_gemm_bias(batch, x, w, bias, residual, y, params)
+    }
+
+    /// 4-tap bilinear `pos_embed` gather + in-place add for Qwen4's Vision Tower
+    /// (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn vision_pos_interp_add(
+        &self,
+        batch: &mut B::Batch,
+        hidden: B::View<'_>,
+        pos_table: B::View<'_>,
+        interp_indices: B::View<'_>,
+        interp_weights: B::View<'_>,
+        params: VisionPosInterpParams,
+    ) -> Result<()> {
+        self.vision.pos_interp_add(
+            batch,
+            hidden,
+            pos_table,
+            interp_indices,
+            interp_weights,
+            params,
+        )
+    }
+
+    /// Standard FP32-reduced LayerNorm (`eps = 1e-6`) for Qwen4's Vision Tower (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn vision_layernorm(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        b: B::View<'_>,
+        y: B::View<'_>,
+        params: VisionNormParams,
+    ) -> Result<()> {
+        self.vision.layernorm(batch, x, w, b, y, params)
+    }
+
+    /// Fused QKV unpack + 2D Axial Vision RoPE (`head_dim = 72`) -> BSHD Q/K/V (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn vision_qkv_rope2d_split(
+        &self,
+        batch: &mut B::Batch,
+        qkv: B::View<'_>,
+        pos_hw: B::View<'_>,
+        inv_freq: B::View<'_>,
+        q_out: B::View<'_>,
+        k_out: B::View<'_>,
+        v_out: B::View<'_>,
+        params: VisionRope2dParams,
+    ) -> Result<()> {
+        self.vision
+            .qkv_rope2d_split(batch, qkv, pos_hw, inv_freq, q_out, k_out, v_out, params)
+    }
+
+    /// Packed `cu_seqlens` Bidirectional FlashAttention-2 for Qwen4's Vision Tower
+    /// (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn vision_bidir_flash_attn(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        cu_seqlens: B::View<'_>,
+        out: B::View<'_>,
+        params: VisionAttnParams,
+    ) -> Result<()> {
+        self.vision
+            .bidir_flash_attn(batch, q, k, v, cu_seqlens, out, params)
+    }
+
+    /// Scatters merged visual embeddings into 4-stream HC residual `h_stream[S, HC*D]`
+    /// (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn vision_scatter_hc_tile(
+        &self,
+        batch: &mut B::Batch,
+        vis_embeds: B::View<'_>,
+        vis_slots: B::View<'_>,
+        h_stream: B::View<'_>,
+        params: VisionScatterParams,
+    ) -> Result<()> {
+        self.vision
+            .scatter_hc_tile(batch, vis_embeds, vis_slots, h_stream, params)
+    }
+
+    /// QSA Q/K RMSNorm + 3D Interleaved MRoPE + direct contiguous KV-cache write (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn qsa_qk_mrope_kv(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_w: B::View<'_>,
+        k_w: B::View<'_>,
+        pos_ids_3d: B::View<'_>,
+        q_out: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        params: QsaMropeParams,
+    ) -> Result<()> {
+        self.vision.qsa_qk_mrope_kv(
+            batch, proj_all, q_w, k_w, pos_ids_3d, q_out, k_cache, v_cache, params,
+        )
+    }
+
+    /// QSA Q/K RMSNorm + decoupled 1D RoPE offset + direct contiguous KV-cache write
+    /// (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn qsa_qk_rope_offset_kv(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_w: B::View<'_>,
+        k_w: B::View<'_>,
+        q_out: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        params: QsaRopeOffsetParams,
+    ) -> Result<()> {
+        self.vision
+            .qsa_qk_rope_offset_kv(batch, proj_all, q_w, k_w, q_out, k_cache, v_cache, params)
+    }
+
+    /// QSA sparse indexer block update using exact group-start 3D Interleaved MRoPE
+    /// (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn qsa_indexer_update_blocks_mrope(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        k_norm_w: B::View<'_>,
+        block_pos0: B::View<'_>,
+        pending_k: B::View<'_>,
+        block_keys: B::View<'_>,
+        params: IndexerMropeParams,
+    ) -> Result<()> {
+        self.vision.indexer_update_blocks_mrope(
+            batch, proj_all, k_norm_w, block_pos0, pending_k, block_keys, params,
+        )
+    }
+
+    /// QSA sparse indexer query prep using 3D Interleaved MRoPE (`clade:DES-508`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates backend encoding errors.
+    pub fn qsa_indexer_prep_q_mrope(
+        &self,
+        batch: &mut B::Batch,
+        proj_all: B::View<'_>,
+        q_norm_w: B::View<'_>,
+        pos_ids_3d: B::View<'_>,
+        q_idx_out: B::View<'_>,
+        params: IndexerMropeParams,
+    ) -> Result<()> {
+        self.vision
+            .indexer_prep_q_mrope(batch, proj_all, q_norm_w, pos_ids_3d, q_idx_out, params)
     }
 
     /// Captures a target layer's BF16 hidden slice `[S, D]` into strided FP32 `[S, C * D]`.

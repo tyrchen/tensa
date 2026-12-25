@@ -168,6 +168,9 @@ impl ModelLoader for MockQwen4Loader {
                 mtp_draft_depth: 2,
                 num_layers: 40,
                 vocab_size: 16,
+                supports_vision: false,
+                image_token_id: 248_056,
+                vision_config: None,
             },
         );
         Ok(Box::new(LoadedQwen4Engine::from_mock_handle(handle, bytes)))

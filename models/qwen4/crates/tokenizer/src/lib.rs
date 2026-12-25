@@ -7,8 +7,8 @@ pub mod guidance;
 pub mod parser;
 
 pub use chat::{
-    EncodedChatPrompt, IncrementalDecoder, Qwen4Tokenizer, assistant_prefill_has_content,
-    is_assistant_prefill,
+    EncodedChatPrompt, EncodedMultimodalPrompt, ImagePlaceholderSpec, IncrementalDecoder,
+    Qwen4Tokenizer, assistant_prefill_has_content, expand_image_placeholders, is_assistant_prefill,
 };
 pub use error::{Result, TokenizerError};
 pub use guidance::{GuidanceFactory, GuidanceMatcher};

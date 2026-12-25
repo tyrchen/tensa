@@ -250,6 +250,7 @@ mod cuda_impl {
             ("qsa_ops.cu", include_str!("../kernels/qsa_ops.cu")),
             ("qsa_indexer.cu", include_str!("../kernels/qsa_indexer.cu")),
             ("dflash2_ops.cu", include_str!("../kernels/dflash2_ops.cu")),
+            ("vision_ops.cu", include_str!("../kernels/vision_ops.cu")),
             (
                 "ple_and_sample.cu",
                 include_str!("../kernels/ple_and_sample.cu"),
@@ -341,6 +342,16 @@ mod cuda_impl {
                 "qsa_dense_sdpa_splitkv_s1_native",
                 "qsa_indexed_sdpa_splitkv_s1_native",
                 "qsa_sdpa_splitkv_reduce_gated_native",
+                "vision_bf16_gemm_bias_native",
+                "vision_pos_interp_add_bf16_native",
+                "vision_layernorm_bf16_native",
+                "vision_qkv_rope2d_split_bf16_native",
+                "vision_bidir_flash_attn_bf16_native",
+                "vision_scatter_hc_tile_bf16_native",
+                "qsa_qk_norm_mrope_kv_write_native",
+                "qsa_qk_norm_rope_offset_kv_write_native",
+                "qsa_indexer_update_blocks_mrope_native",
+                "qsa_indexer_prep_q_mrope_native",
             ] {
                 assert!(
                     unit.contains(kernel_name),

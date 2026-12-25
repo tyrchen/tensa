@@ -235,6 +235,13 @@ pub struct SnapshotManifest {
     pub fingerprint: ModelFingerprint,
     /// Number of prefilled/decoded tokens represented by this snapshot.
     pub processed_tokens: u32,
+    /// Interleaved MRoPE position delta persisted for multimodal continuations (`0` for text-only
+    /// snapshots; defaults to `0` when loading legacy snapshots, `clade:DES-508`).
+    #[serde(default)]
+    pub rope_delta: i32,
+    /// 3D `(T, H, W)` coordinates of the trailing partial QSA indexer block (`clade:DES-508`).
+    #[serde(default)]
+    pub pending_pos_0: [i32; 3],
     /// Cache context capacity (`max_ctx`) at save time.
     pub max_ctx: u32,
     /// EOS token ID used for Layer-1 PLE n-gram tail padding.
@@ -923,6 +930,8 @@ pub fn save_cache_snapshot<B: Backend>(
             created_at_unix_secs,
             fingerprint: fingerprint.clone(),
             processed_tokens: cache.processed_tokens,
+            rope_delta: cache.rope_delta,
+            pending_pos_0: cache.pending_pos_0,
             max_ctx: cache.max_ctx,
             eos_token_id,
             gdn_state_dtype: gdn_dtype_to_str(cache.gdn_state_dtype).to_owned(),
@@ -1349,6 +1358,8 @@ pub fn load_cache_snapshot<B: Backend>(
     }
 
     cache.processed_tokens = manifest.processed_tokens;
+    cache.rope_delta = manifest.rope_delta;
+    cache.pending_pos_0 = manifest.pending_pos_0;
     cache.gdn_state_dirty = false;
 
     Ok(LoadedSnapshot {

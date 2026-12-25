@@ -13,7 +13,8 @@ use std::{
 
 use qwen4_rs_backend::Backend;
 use qwen4_rs_core::{
-    DEFAULT_PAGED_KV_THRESHOLD, DenseBits, LmHeadBits, PagedKvPolicy, PleBits, VocabFilter,
+    DEFAULT_PAGED_KV_THRESHOLD, DenseBits, LmHeadBits, PagedKvPolicy, PleBits, VisionLoadPolicy,
+    VocabFilter,
 };
 use serde_json::Value;
 
@@ -72,6 +73,9 @@ pub struct ModelLoadOptions {
     /// Optional PEFT / `tensa train` LoRA adapter directory to hot-mount after loading base
     /// weights (also honors `TENSA_LORA_DIR`, `clade:DES-478` V5-P4).
     pub lora_dir: Option<PathBuf>,
+    /// Loading policy for Qwen4's embedded 27-layer ViT (`vision_tower`, `clade:DES-508`).
+    /// Defaults to [`VisionLoadPolicy::Lazy`] (0 MiB GPU memory on text-only workloads).
+    pub vision_policy: VisionLoadPolicy,
 }
 
 impl Default for ModelLoadOptions {
@@ -96,6 +100,7 @@ impl Default for ModelLoadOptions {
             dflash2_dir: None,
             dflash2_format: DFlash2WeightFormat::from_env(),
             lora_dir: None,
+            vision_policy: VisionLoadPolicy::Lazy,
         }
     }
 }

@@ -829,6 +829,14 @@ pub struct ModelCache<B: Backend> {
     pub dflash2_tail: Option<DFlash2TailContext>,
     /// Total tokens processed so far.
     pub processed_tokens: u32,
+    /// Interleaved MRoPE position delta (`max_pos + 1 - seq_len`, `0` for text-only sessions,
+    /// typically negative after images, `clade:DES-508`). Subsequent 1D decode token at KV slot
+    /// `kv_pos` uses logical RoPE position `kv_pos as i32 + rope_delta`.
+    pub rope_delta: i32,
+    /// Exact 3D `(T, H, W)` MRoPE coordinates of the 0th token currently buffered in each QSA
+    /// layer's `pending_k` partial block (used when `processed_tokens % r != 0` across multimodal
+    /// chunk boundaries, `clade:DES-508`).
+    pub pending_pos_0: [i32; 3],
     /// Maximum context capacity allocated.
     pub max_ctx: u32,
     /// Storage precision of every GDN layer's `recurrent_state`.
@@ -1302,6 +1310,8 @@ impl<B: Backend> ModelCache<B> {
             last_h: None,
             dflash2_tail: None,
             processed_tokens: 0,
+            rope_delta: 0,
+            pending_pos_0: [0, 0, 0],
             max_ctx,
             gdn_state_dtype,
             gdn_state_dirty: lazy_gdn_zero,
@@ -1420,6 +1430,8 @@ impl<B: Backend> ModelCache<B> {
             _ => {}
         }
         self.processed_tokens = 0;
+        self.rope_delta = 0;
+        self.pending_pos_0 = [0, 0, 0];
         self.dflash2_tail = None;
         self.gdn_state_dirty = true;
         self.ensure_capacity(ctx, pipes, cfg, required_ctx)?;
@@ -1532,6 +1544,8 @@ impl<B: Backend> ModelCache<B> {
             _ => {}
         }
         self.processed_tokens = 0;
+        self.rope_delta = 0;
+        self.pending_pos_0 = [0, 0, 0];
         self.dflash2_tail = None;
         self.gdn_state_dirty = false;
         self.ensure_capacity(ctx, pipes, cfg, required_ctx)?;
@@ -1853,6 +1867,8 @@ impl<B: Backend> ModelCache<B> {
             Self::new_with_gdn_dtype(ctx, cfg, dst_max_ctx, eos_token_id, self.gdn_state_dtype)?
         };
         dst.processed_tokens = self.processed_tokens;
+        dst.rope_delta = self.rope_delta;
+        dst.pending_pos_0 = self.pending_pos_0;
         let hk = cfg.num_key_value_heads;
         let hd = cfg.head_dim;
         let r = cfg.indexer_compress_ratio.max(1);

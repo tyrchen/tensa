@@ -7,11 +7,24 @@ use serde::Deserialize;
 
 use crate::error::{EngineError, Result};
 
+/// Default Qwen4 `<|vision_start|>` special token ID.
+pub const DEFAULT_VISION_START_TOKEN_ID: u32 = 248_053;
+/// Default Qwen4 `<|vision_end|>` special token ID.
+pub const DEFAULT_VISION_END_TOKEN_ID: u32 = 248_054;
+/// Default Qwen4 `<|image_pad|>` special token ID.
+pub const DEFAULT_IMAGE_TOKEN_ID: u32 = 248_056;
+/// Default Qwen4 `<|video_pad|>` special token ID.
+pub const DEFAULT_VIDEO_TOKEN_ID: u32 = 248_057;
+
 /// Top-level `config.json` wrapper (handles both nested `text_config` and flat configs).
 #[derive(Debug, Clone, Deserialize)]
 pub struct Qwen4Config {
     /// Text decoder architecture parameters.
     pub text_config: TextConfig,
+    /// Optional embedded ViT vision encoder parameters (`vision_config` in `config.json`,
+    /// `clade:DES-508`).
+    #[serde(default)]
+    pub vision_config: Option<VisionConfig>,
     /// Quantization defaults & per-module overrides.
     #[serde(default)]
     pub quantization: Option<QuantConfig>,
@@ -19,6 +32,105 @@ pub struct Qwen4Config {
     /// `text_config.eos_token_id`).
     #[serde(default)]
     pub eos_token_id: Option<serde_json::Value>,
+    /// `<|vision_start|>` token ID (`248_053`).
+    #[serde(default = "default_vision_start_token_id")]
+    pub vision_start_token_id: u32,
+    /// `<|vision_end|>` token ID (`248_054`).
+    #[serde(default = "default_vision_end_token_id")]
+    pub vision_end_token_id: u32,
+    /// `<|image_pad|>` placeholder token ID (`248_056`).
+    #[serde(default = "default_image_token_id")]
+    pub image_token_id: u32,
+    /// `<|video_pad|>` placeholder token ID (`248_057`).
+    #[serde(default = "default_video_token_id")]
+    pub video_token_id: u32,
+}
+
+/// Embedded Qwen4 Vision Transformer configuration (`vision_config` in `config.json`,
+/// `clade:DES-508`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct VisionConfig {
+    /// Number of ViT encoder blocks (`27`).
+    #[serde(default = "default_vision_depth")]
+    pub depth: usize,
+    /// ViT hidden width (`1152`).
+    #[serde(default = "default_vision_hidden_size")]
+    pub hidden_size: u32,
+    /// ViT MLP intermediate size (`4304`).
+    #[serde(default = "default_vision_intermediate_size")]
+    pub intermediate_size: u32,
+    /// Number of ViT attention heads (`16`, `head_dim = 72`).
+    #[serde(default = "default_vision_num_heads")]
+    pub num_heads: u32,
+    /// Input RGB channels (`3`).
+    #[serde(default = "default_vision_in_channels")]
+    pub in_channels: u32,
+    /// Spatial patch size (`16`).
+    #[serde(default = "default_vision_patch_size")]
+    pub patch_size: u32,
+    /// Spatial merge factor (`2` -> `2x2` patches merged per visual token).
+    #[serde(default = "default_vision_spatial_merge_size")]
+    pub spatial_merge_size: u32,
+    /// Temporal patch size (`2` -> static images duplicated along T=2).
+    #[serde(default = "default_vision_temporal_patch_size")]
+    pub temporal_patch_size: u32,
+    /// Projected output hidden size matching LLM `hidden_size` (`2048`).
+    #[serde(default = "default_vision_out_hidden_size")]
+    pub out_hidden_size: u32,
+    /// Learned square position embedding table size (`2304 = 48 * 48`).
+    #[serde(default = "default_vision_num_pos_embed")]
+    pub num_position_embeddings: usize,
+    /// ViT MLP activation (`"gelu_pytorch_tanh"`).
+    #[serde(default = "default_vision_hidden_act")]
+    pub hidden_act: String,
+    /// Optional 2D axial RoPE theta override (defaults to `10_000.0`).
+    #[serde(default)]
+    pub rope_parameters: Option<VisionRopeParams>,
+    /// Optional deepstack visual layer injection indexes (empty for Qwen4-35B-A3B).
+    #[serde(default)]
+    pub deepstack_visual_indexes: Vec<usize>,
+}
+
+/// Optional RoPE override inside `vision_config`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct VisionRopeParams {
+    /// Axial 2D RoPE base frequency (`10_000.0`).
+    #[serde(default = "default_vision_rope_theta")]
+    pub rope_theta: f32,
+}
+
+impl VisionConfig {
+    /// Head dimension (`hidden_size / num_heads`, e.g. `72`).
+    #[must_use]
+    pub const fn head_dim(&self) -> u32 {
+        self.hidden_size / self.num_heads
+    }
+
+    /// Square side length of the learned 2D position embedding table (`48` for `2304`).
+    #[must_use]
+    pub const fn num_grid_per_side(&self) -> usize {
+        self.num_position_embeddings.isqrt()
+    }
+
+    /// Merger input width (`hidden_size * spatial_merge_size^2`, e.g. `4608`).
+    #[must_use]
+    pub const fn merger_hidden_size(&self) -> u32 {
+        self.hidden_size * self.spatial_merge_size * self.spatial_merge_size
+    }
+
+    /// Effective 2D axial RoPE base frequency (`10_000.0`).
+    #[must_use]
+    pub fn rope_theta(&self) -> f32 {
+        self.rope_parameters
+            .as_ref()
+            .map_or_else(default_vision_rope_theta, |r| r.rope_theta)
+    }
+
+    /// Resize alignment factor (`patch_size * spatial_merge_size`, e.g. `32`).
+    #[must_use]
+    pub const fn resize_factor(&self) -> usize {
+        (self.patch_size as usize) * (self.spatial_merge_size as usize)
+    }
 }
 
 /// Nested `text_config` fields for Qwen4-35B-A3B.
@@ -123,6 +235,13 @@ pub struct RopeParams {
     /// Fraction of `head_dim` rotated (`0.25` -> `64`).
     #[serde(default = "default_partial_rotary")]
     pub partial_rotary_factor: f32,
+    /// Multimodal 3D RoPE section split across `(T, H, W)` (`[11, 11, 10]`, summing to
+    /// `rotary_dim / 2 = 32`, `clade:DES-508`).
+    #[serde(default = "default_mrope_section")]
+    pub mrope_section: [u32; 3],
+    /// Whether `(T, H, W)` frequencies are interleaved (`true` for Qwen4).
+    #[serde(default = "default_mrope_interleaved")]
+    pub mrope_interleaved: bool,
 }
 
 impl Default for RopeParams {
@@ -130,6 +249,8 @@ impl Default for RopeParams {
         Self {
             rope_theta: default_rope_theta(),
             partial_rotary_factor: default_partial_rotary(),
+            mrope_section: default_mrope_section(),
+            mrope_interleaved: default_mrope_interleaved(),
         }
     }
 }
@@ -214,8 +335,32 @@ impl Qwen4Config {
                 .and_then(|q| serde_json::from_value(q).ok());
             Ok(Self {
                 text_config: tc,
+                vision_config: val
+                    .get("vision_config")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok()),
                 quantization,
                 eos_token_id: val.get("eos_token_id").cloned(),
+                vision_start_token_id: val
+                    .get("vision_start_token_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(DEFAULT_VISION_START_TOKEN_ID),
+                vision_end_token_id: val
+                    .get("vision_end_token_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(DEFAULT_VISION_END_TOKEN_ID),
+                image_token_id: val
+                    .get("image_token_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(DEFAULT_IMAGE_TOKEN_ID),
+                video_token_id: val
+                    .get("video_token_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|v| u32::try_from(v).ok())
+                    .unwrap_or(DEFAULT_VIDEO_TOKEN_ID),
             })
         }
     }
@@ -447,6 +592,60 @@ const fn default_idx_budget() -> u32 {
 }
 const fn default_idx_ratio() -> u32 {
     4
+}
+const fn default_mrope_section() -> [u32; 3] {
+    [11, 11, 10]
+}
+const fn default_mrope_interleaved() -> bool {
+    true
+}
+const fn default_vision_start_token_id() -> u32 {
+    DEFAULT_VISION_START_TOKEN_ID
+}
+const fn default_vision_end_token_id() -> u32 {
+    DEFAULT_VISION_END_TOKEN_ID
+}
+const fn default_image_token_id() -> u32 {
+    DEFAULT_IMAGE_TOKEN_ID
+}
+const fn default_video_token_id() -> u32 {
+    DEFAULT_VIDEO_TOKEN_ID
+}
+const fn default_vision_depth() -> usize {
+    27
+}
+const fn default_vision_hidden_size() -> u32 {
+    1152
+}
+const fn default_vision_intermediate_size() -> u32 {
+    4304
+}
+const fn default_vision_num_heads() -> u32 {
+    16
+}
+const fn default_vision_in_channels() -> u32 {
+    3
+}
+const fn default_vision_patch_size() -> u32 {
+    16
+}
+const fn default_vision_spatial_merge_size() -> u32 {
+    2
+}
+const fn default_vision_temporal_patch_size() -> u32 {
+    2
+}
+const fn default_vision_out_hidden_size() -> u32 {
+    2048
+}
+const fn default_vision_num_pos_embed() -> usize {
+    2304
+}
+fn default_vision_hidden_act() -> String {
+    "gelu_pytorch_tanh".to_owned()
+}
+const fn default_vision_rope_theta() -> f32 {
+    10_000.0
 }
 
 #[cfg(test)]

@@ -15,8 +15,10 @@ default = []
 cuda = ["qwen4-rs-backend/cuda", "dep:tensa-cuda"]
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 half.workspace = true
+image.workspace = true
 qwen4-rs-core.workspace = true
 qwen4-rs-backend.workspace = true
 serde.workspace = true
@@ -37,6 +39,7 @@ tensa-cuda.workspace = true
 anyhow.workspace = true
 qwen4-rs-conformance.workspace = true
 qwen4-rs-reference.workspace = true
+qwen4-rs-tokenizer.workspace = true
 tokenizers.workspace = true
 tracing-subscriber.workspace = true
 

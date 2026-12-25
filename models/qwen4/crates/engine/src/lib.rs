@@ -17,15 +17,22 @@ pub mod error;
 pub mod expert_cache;
 pub mod lora;
 pub mod model;
+pub mod mrope;
 pub mod mtp;
 pub mod nvme_store;
 pub mod paged_kv;
 pub mod session;
 pub mod snapshot;
+pub mod vision;
+pub mod vision_preprocess;
 pub mod vocab;
 
 pub use cache::{GdnStateDtype, LayerCache, ModelCache, Scratch, VerifyTrace};
-pub use config::{NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig};
+pub use config::{
+    DEFAULT_IMAGE_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID, DEFAULT_VISION_END_TOKEN_ID,
+    DEFAULT_VISION_START_TOKEN_ID, NgramLayout, QuantConfig, Qwen4Config, RopeParams, TextConfig,
+    VisionConfig, VisionRopeParams,
+};
 pub use dflash2::{
     AdaptiveDFlash2Controller, DFLASH2_MAX_BLOCK, DFlash2Config, DFlash2DepthModel, DFlash2Model,
     DFlash2Session, DFlash2Stats, DFlash2WeightFormat,
@@ -40,6 +47,10 @@ pub use lora::{
 pub use model::{
     BatchedDecodeWorkspace, BatchedMtpSlotOutcome, BatchedSlotSampling, BatchedTokenInput,
     GenReport, PendingBatchedDecode, Qwen4Model,
+};
+pub use mrope::{
+    MropePositions, VisionGridMetadata, compute_mrope_positions, compute_vision_grid_metadata,
+    interleaved_mrope_axis,
 };
 pub use mtp::{
     AdaptiveDraftVocab, AdaptiveMtpController, DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector,
@@ -59,6 +70,15 @@ pub use snapshot::{
     LoadedSnapshot, ModelFingerprint, QsaLayerSnapshotMeta, SNAPSHOT_SCHEMA_VERSION,
     SavedSnapshotInfo, SnapshotManifest, default_snapshot_dir, delete_cache_snapshot,
     list_cache_snapshots, load_cache_snapshot, save_cache_snapshot, validate_snapshot_name,
+};
+pub use vision::{
+    DEFAULT_VISION_EMBED_CACHE_BYTES, Qwen4VisionTower, VisionEmbedCache, VisionEmbedKey,
+    compute_chunk_block_pos0, detect_vision_prefix, normalize_patch_embed_weight,
+};
+pub use vision_preprocess::{
+    MAX_ASPECT_RATIO, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, PreparedQwen4Image,
+    decode_and_prepare_qwen4_image, prepare_qwen4_image_bytes, prepare_qwen4_rgb_image,
+    smart_resize,
 };
 pub use vocab::{ModelLoadOptions, VocabProjectionMap, build_zh_en_vocab_keep_ids};
 

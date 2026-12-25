@@ -64,11 +64,26 @@ enum ResponsesContent {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ResponsesImageUrlSpec {
+    Url(String),
+    Object {
+        url: String,
+        #[serde(default)]
+        detail: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize)]
 struct ResponsesContentPart {
     #[serde(rename = "type")]
     kind: String,
     #[serde(default)]
     text: Option<String>,
+    #[serde(default)]
+    image_url: Option<ResponsesImageUrlSpec>,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -286,18 +301,15 @@ pub(crate) async fn create_response(
 
     let mut tools = convert_responses_tools(req.tools)?;
     let tool_choice = parse_responses_tool_choice(req.tool_choice)?;
-    let mut chat_messages = convert_responses_input(req.instructions, req.input, is_continuation)?;
-    if chat_messages.is_empty() || chat_messages.len() > MAX_CHAT_MESSAGES {
-        return Err(ApiError::bad_request(format!(
-            "input must resolve to 1..={MAX_CHAT_MESSAGES} messages"
-        )));
-    }
-    apply_tool_choice(
-        &tool_choice,
-        &mut tools,
-        &mut chat_messages,
-        is_continuation,
-    )?;
+    let has_raw_images = matches!(
+        req.input,
+        ResponsesInput::Items(ref items)
+            if items.iter().any(|it| matches!(
+                it.content,
+                Some(ResponsesContent::Parts(ref parts))
+                    if parts.iter().any(|p| matches!(p.kind.as_str(), "input_image" | "image_url" | "image"))
+            ))
+    );
 
     let permit = state
         .concurrency
@@ -307,25 +319,105 @@ pub(crate) async fn create_response(
     let cancel = Arc::new(AtomicBool::new(false));
     let mut guard = RequestGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics), permit);
 
-    let tool_schemas = extract_tool_param_types(&tools);
-    let starts_in_thinking =
-        effort.thinking_enabled() && !assistant_prefill_has_content(&chat_messages);
-    let (encoded, matcher) = prepare_prompt_and_guidance(
-        &state.tokenizer,
-        state.guidance.as_ref(),
-        chat_messages,
-        tools,
-        effort,
-        true,
-        is_continuation,
-        constraint,
-    )
-    .await?;
+    let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
+    let (actor, lease) = state.acquire_actor(keep_alive).await?;
+    guard.attach_lease(lease);
 
-    if encoded.token_ids.len().saturating_add(params.max_tokens) > cfg.max_context_tokens {
+    let use_native_vision = has_raw_images && actor.info().supports_vision && !is_continuation;
+    let (
+        prompt_ids,
+        checkpoint_offsets,
+        image_spans,
+        prepared_images,
+        matcher,
+        starts_in_thinking,
+        tool_schemas,
+    ) = if use_native_vision {
+        let (mut mm_messages, attachments) =
+            convert_responses_input_multimodal(req.instructions, req.input)?;
+        if mm_messages.is_empty() || mm_messages.len() > MAX_CHAT_MESSAGES {
+            return Err(ApiError::bad_request(format!(
+                "input must resolve to 1..={MAX_CHAT_MESSAGES} messages"
+            )));
+        }
+        let mut plain_for_tc: Vec<ChatMessage> = mm_messages
+            .iter()
+            .map(qwen4_rs_core::MultimodalChatMessage::to_plain_text_message)
+            .collect();
+        apply_tool_choice(&tool_choice, &mut tools, &mut plain_for_tc, false)?;
+        if plain_for_tc.len() == mm_messages.len() + 1 {
+            mm_messages.insert(0, plain_for_tc[0].clone().into());
+        } else if !plain_for_tc.is_empty() && plain_for_tc[0].role == "system" {
+            mm_messages[0] = plain_for_tc[0].clone().into();
+        }
+        let tool_schemas = extract_tool_param_types(&tools);
+        let starts_in_thinking =
+            effort.thinking_enabled() && !assistant_prefill_has_content(&plain_for_tc);
+        let prep = super::multimodal::prepare_multimodal_prompt_and_guidance(
+            &state.tokenizer,
+            state.guidance.as_ref(),
+            actor.info().vision_config.as_ref(),
+            actor.info().image_token_id,
+            mm_messages,
+            attachments,
+            tools,
+            effort,
+            true,
+            constraint,
+        )
+        .await?;
+        (
+            prep.token_ids,
+            prep.checkpoint_offsets,
+            prep.image_spans,
+            prep.images,
+            prep.matcher,
+            starts_in_thinking,
+            tool_schemas,
+        )
+    } else {
+        let mut chat_messages =
+            convert_responses_input(req.instructions, req.input, is_continuation)?;
+        if chat_messages.is_empty() || chat_messages.len() > MAX_CHAT_MESSAGES {
+            return Err(ApiError::bad_request(format!(
+                "input must resolve to 1..={MAX_CHAT_MESSAGES} messages"
+            )));
+        }
+        apply_tool_choice(
+            &tool_choice,
+            &mut tools,
+            &mut chat_messages,
+            is_continuation,
+        )?;
+        let tool_schemas = extract_tool_param_types(&tools);
+        let starts_in_thinking =
+            effort.thinking_enabled() && !assistant_prefill_has_content(&chat_messages);
+        let (encoded, matcher) = prepare_prompt_and_guidance(
+            &state.tokenizer,
+            state.guidance.as_ref(),
+            chat_messages,
+            tools,
+            effort,
+            true,
+            is_continuation,
+            constraint,
+        )
+        .await?;
+        (
+            encoded.token_ids,
+            encoded.checkpoint_offsets,
+            Vec::new(),
+            Vec::new(),
+            matcher,
+            starts_in_thinking,
+            tool_schemas,
+        )
+    };
+
+    if prompt_ids.len().saturating_add(params.max_tokens) > cfg.max_context_tokens {
         return Err(ApiError::bad_request(format!(
             "prompt ({}) + max_output_tokens ({}) exceeds max_context_tokens ({})",
-            encoded.token_ids.len(),
+            prompt_ids.len(),
             params.max_tokens,
             cfg.max_context_tokens
         )));
@@ -339,15 +431,13 @@ pub(crate) async fn create_response(
         None
     };
 
-    let cache_drop = super::parse_cache_drop(req.cache.as_deref())?;
-    let (actor, lease) = state.acquire_actor(keep_alive).await?;
-    guard.attach_lease(lease);
-
     let (tx, rx) = mpsc::unbounded_channel();
     actor
         .send(ActorCommand::Generate(Box::new(GenerateCommand {
-            prompt_ids: encoded.token_ids,
-            checkpoint_offsets: encoded.checkpoint_offsets,
+            prompt_ids,
+            checkpoint_offsets,
+            image_spans,
+            images: prepared_images,
             base_state_id,
             save_state: should_save,
             cache_drop,
@@ -1256,6 +1346,179 @@ fn extract_responses_content(content: Option<ResponsesContent>) -> Result<String
             Ok(out)
         }
     }
+}
+
+fn convert_responses_input_multimodal(
+    instructions: Option<String>,
+    input: ResponsesInput,
+) -> Result<
+    (
+        Vec<qwen4_rs_core::MultimodalChatMessage>,
+        Vec<qwen4_rs_core::ImageAttachment>,
+    ),
+    ApiError,
+> {
+    use qwen4_rs_core::{ImageDetail, MultimodalChatMessage, MultimodalPart};
+    let mut out = Vec::new();
+    let mut attachments = Vec::new();
+    if let Some(inst) = instructions
+        && !inst.is_empty()
+    {
+        out.push(MultimodalChatMessage {
+            role: "system".to_owned(),
+            parts: vec![MultimodalPart::Text { text: inst }],
+            reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        });
+    }
+
+    match input {
+        ResponsesInput::Text(s) => {
+            if s.is_empty() {
+                return Err(ApiError::bad_request("input string must be non-empty"));
+            }
+            out.push(MultimodalChatMessage {
+                role: "user".to_owned(),
+                parts: vec![MultimodalPart::Text { text: s }],
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            });
+        }
+        ResponsesInput::Items(items) => {
+            if items.len() > MAX_CHAT_MESSAGES {
+                return Err(ApiError::bad_request(format!(
+                    "input items length must be <= {MAX_CHAT_MESSAGES}"
+                )));
+            }
+            for item in items {
+                let kind = item.kind.as_deref().unwrap_or("message");
+                match kind {
+                    "message" => {
+                        let raw_role = item.role.as_deref().unwrap_or("user");
+                        let role = validate_and_normalize_openai_role(raw_role)?;
+                        let mut parts = Vec::new();
+                        match item.content {
+                            None => {}
+                            Some(ResponsesContent::Text(s)) => {
+                                if !s.is_empty() {
+                                    parts.push(MultimodalPart::Text { text: s });
+                                }
+                            }
+                            Some(ResponsesContent::Parts(raw_parts)) => {
+                                if raw_parts.len() > MAX_CONTENT_PARTS {
+                                    return Err(ApiError::bad_request(format!(
+                                        "content parts length must be <= {MAX_CONTENT_PARTS}"
+                                    )));
+                                }
+                                for p in raw_parts {
+                                    match p.kind.as_str() {
+                                        "text" | "input_text" | "output_text" | "summary_text"
+                                        | "reasoning_text" => {
+                                            if let Some(t) = p.text
+                                                && !t.is_empty()
+                                            {
+                                                parts.push(MultimodalPart::Text { text: t });
+                                            }
+                                        }
+                                        "input_image" | "image_url" | "image" => {
+                                            let spec = p.image_url.ok_or_else(|| {
+                                                ApiError::bad_request(
+                                                    "input_image content part requires `image_url`",
+                                                )
+                                            })?;
+                                            let (url, detail_str) = match spec {
+                                                ResponsesImageUrlSpec::Url(u) => (u, p.detail),
+                                                ResponsesImageUrlSpec::Object { url, detail } => {
+                                                    (url, detail.or(p.detail))
+                                                }
+                                            };
+                                            let detail = match detail_str {
+                                                Some(ref s) => {
+                                                    s.parse::<ImageDetail>().map_err(|e| {
+                                                        ApiError::bad_request(e.to_string())
+                                                    })?
+                                                }
+                                                None => ImageDetail::Auto,
+                                            };
+                                            let att =
+                                                super::multimodal::validate_image_url_or_data(
+                                                    &url, detail,
+                                                )?;
+                                            attachments.push(att);
+                                            parts.push(MultimodalPart::Image);
+                                        }
+                                        "input_audio" => {
+                                            parts.push(MultimodalPart::Text {
+                                                text: "[audio omitted]\n".to_owned(),
+                                            });
+                                        }
+                                        "input_file" | "file" | "document" => {
+                                            parts.push(MultimodalPart::Text {
+                                                text: "[file omitted]\n".to_owned(),
+                                            });
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                        out.push(MultimodalChatMessage {
+                            role,
+                            parts,
+                            reasoning_content: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: None,
+                        });
+                    }
+                    "function_call" => {
+                        let name = item.name.filter(|n| !n.is_empty()).ok_or_else(|| {
+                            ApiError::bad_request("function_call item requires `name`")
+                        })?;
+                        let arguments = match item.arguments {
+                            Some(Value::String(s)) => {
+                                serde_json::from_str(&s).unwrap_or_else(|_| json!({}))
+                            }
+                            Some(Value::Object(map)) => Value::Object(map),
+                            _ => json!({}),
+                        };
+                        let tc = ChatToolCallMessage {
+                            id: item.call_id,
+                            function: ChatToolFunction { name, arguments },
+                        };
+                        if let Some(last) = out.last_mut().filter(|m| m.role == "assistant") {
+                            last.tool_calls.push(tc);
+                        } else {
+                            out.push(MultimodalChatMessage {
+                                role: "assistant".to_owned(),
+                                parts: Vec::new(),
+                                reasoning_content: None,
+                                tool_calls: vec![tc],
+                                tool_call_id: None,
+                            });
+                        }
+                    }
+                    "function_call_output" => {
+                        let text = extract_responses_content(item.output)?;
+                        out.push(MultimodalChatMessage {
+                            role: "tool".to_owned(),
+                            parts: if text.is_empty() {
+                                Vec::new()
+                            } else {
+                                vec![MultimodalPart::Text { text }]
+                            },
+                            reasoning_content: None,
+                            tool_calls: Vec::new(),
+                            tool_call_id: item.call_id,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok((out, attachments))
 }
 
 fn convert_responses_input(
