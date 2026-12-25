@@ -5,7 +5,13 @@
 //! exhaustion guards, residency set wiring, and GPU memory reclamation after drop.
 #![forbid(unsafe_code)]
 
+pub mod parity;
+
 use anyhow::{Result, bail, ensure};
+pub use parity::{
+    GoldenCase, GoldenSuite, GoldenTensor, ParityMetrics, ParityTolerance, assert_parity,
+    central_finite_diff, compute_parity_metrics,
+};
 pub use tensa_core::Backend as ConformanceBackend;
 use tensa_core::{
     Backend, BackendError, DeviceBuffer, DeviceView, Fp8ScaleGranularity, Fp8Weight, Placement,

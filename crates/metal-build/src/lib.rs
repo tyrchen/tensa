@@ -22,6 +22,11 @@ use std::{
     fmt, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    thread,
 };
 
 /// Which AOT Metal language tiers to compile for a shader directory.
@@ -413,24 +418,49 @@ fn discover_sources(shaders_dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), 
     Ok((shaders, headers))
 }
 
-fn tool_command(custom_env: Option<&str>, global_env: &str, xcrun_tool: &str) -> Command {
+#[derive(Debug, Clone)]
+enum ResolvedTool {
+    Direct(String),
+    Xcrun(&'static str),
+}
+
+impl ResolvedTool {
+    fn command(&self) -> Command {
+        match self {
+            Self::Direct(bin) => Command::new(bin),
+            Self::Xcrun(tool) => {
+                let mut cmd = Command::new("xcrun");
+                cmd.arg(tool);
+                cmd
+            }
+        }
+    }
+}
+
+fn resolve_tool(
+    custom_env: Option<&str>,
+    global_env: &str,
+    xcrun_tool: &'static str,
+) -> ResolvedTool {
     if let Some(env_var) = custom_env {
         println!("cargo:rerun-if-env-changed={env_var}");
         if let Ok(bin) = env::var(env_var)
             && !bin.trim().is_empty()
         {
-            return Command::new(bin.trim());
+            return ResolvedTool::Direct(bin.trim().to_owned());
         }
     }
     println!("cargo:rerun-if-env-changed={global_env}");
     if let Ok(bin) = env::var(global_env)
         && !bin.trim().is_empty()
     {
-        return Command::new(bin.trim());
+        return ResolvedTool::Direct(bin.trim().to_owned());
     }
-    let mut cmd = Command::new("xcrun");
-    cmd.arg(xcrun_tool);
-    cmd
+    ResolvedTool::Xcrun(xcrun_tool)
+}
+
+fn tool_command(custom_env: Option<&str>, global_env: &str, xcrun_tool: &'static str) -> Command {
+    resolve_tool(custom_env, global_env, xcrun_tool).command()
 }
 
 fn probe_metal_flags(
@@ -460,10 +490,12 @@ fn build_metallib(
     out_dir: &Path,
     std_flag: &str,
     min_os_flag: Option<&str>,
-    cache_flag: &str,
+    _cache_flag: &str,
     suffix: &str,
     metallib_path: &Path,
 ) -> Result<(), BuildError> {
+    let metal_tool = resolve_tool(config.metal_bin_env.as_deref(), "TENSA_METAL_BIN", "metal");
+    let mut jobs = Vec::with_capacity(shader_files.len());
     let mut air_files = Vec::with_capacity(shader_files.len());
     for shader in shader_files {
         println!("cargo:rerun-if-changed={}", shader.display());
@@ -472,16 +504,72 @@ fn build_metallib(
             .and_then(OsStr::to_str)
             .ok_or_else(|| BuildError(format!("invalid shader filename: {}", shader.display())))?;
         let air_path = out_dir.join(format!("{stem}_{suffix}.air"));
-        compile_metal_to_air(
-            config,
-            shader,
-            include_dirs,
-            &air_path,
-            std_flag,
-            min_os_flag,
-            cache_flag,
-        )?;
+        jobs.push((shader.as_path(), air_path.clone()));
         air_files.push(air_path);
+    }
+
+    let max_workers = thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(jobs.len().max(1));
+    let worker_cache_flags: Vec<String> = (0..max_workers)
+        .map(|worker_id| {
+            let dir = out_dir
+                .join("metal-module-cache")
+                .join(format!("w{worker_id}"));
+            fs::create_dir_all(&dir).map_err(|e| {
+                BuildError(format!(
+                    "failed to create worker module cache dir {}: {e}",
+                    dir.display()
+                ))
+            })?;
+            Ok(format!("-fmodules-cache-path={}", dir.display()))
+        })
+        .collect::<Result<Vec<_>, BuildError>>()?;
+
+    let next_idx = AtomicUsize::new(0);
+    let first_err: Mutex<Option<BuildError>> = Mutex::new(None);
+
+    thread::scope(|scope| {
+        for worker_cache in &worker_cache_flags {
+            let jobs_ref = &jobs;
+            let metal_tool_ref = &metal_tool;
+            let next_ref = &next_idx;
+            let err_ref = &first_err;
+            scope.spawn(move || {
+                loop {
+                    if err_ref.lock().is_ok_and(|g| g.is_some()) {
+                        break;
+                    }
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    let Some((shader, air_path)) = jobs_ref.get(idx) else {
+                        break;
+                    };
+                    if let Err(err) = compile_metal_to_air(
+                        metal_tool_ref,
+                        shader,
+                        include_dirs,
+                        air_path,
+                        std_flag,
+                        min_os_flag,
+                        worker_cache,
+                    ) {
+                        if let Ok(mut slot) = err_ref.lock()
+                            && slot.is_none()
+                        {
+                            *slot = Some(err);
+                        }
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    if let Ok(mut slot) = first_err.lock()
+        && let Some(err) = slot.take()
+    {
+        return Err(err);
     }
 
     let status = tool_command(
@@ -505,7 +593,7 @@ fn build_metallib(
 }
 
 fn compile_metal_to_air(
-    config: &MetalBuildConfig,
+    metal_tool: &ResolvedTool,
     shader: &Path,
     include_dirs: &[PathBuf],
     air_path: &Path,
@@ -513,7 +601,7 @@ fn compile_metal_to_air(
     min_os_flag: Option<&str>,
     cache_flag: &str,
 ) -> Result<(), BuildError> {
-    let mut cmd = tool_command(config.metal_bin_env.as_deref(), "TENSA_METAL_BIN", "metal");
+    let mut cmd = metal_tool.command();
     cmd.arg(std_flag);
     if let Some(os) = min_os_flag {
         cmd.arg(os);

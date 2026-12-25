@@ -50,6 +50,7 @@ fn cache_key(kind: DeviceKind, device_name: &str) -> String {
     let prefix = match kind {
         DeviceKind::Metal => "metal",
         DeviceKind::Cuda => "cuda",
+        DeviceKind::Cpu => "cpu",
     };
     format!("{prefix}:{}", device_name.trim())
 }

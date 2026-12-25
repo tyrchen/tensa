@@ -1,0 +1,39 @@
+[package]
+name = "tensa-import"
+description = "Zero-Python PyTorch torch.export (ATen Core IR) importer & trainable native Module<B> runtime for CPU, Apple Metal, and NVIDIA CUDA"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = [
+    "tensa-tensor/cuda",
+    "tensa-autograd/cuda",
+    "tensa-nn/cuda",
+]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tensa-autograd.workspace = true
+tensa-core.workspace = true
+tensa-nn.workspace = true
+tensa-tensor.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tensa-cpu.workspace = true
+tensa-optim.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tensa-metal.workspace = true
+
+[lints]
+workspace = true

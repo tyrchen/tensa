@@ -239,6 +239,19 @@ doc-backend:
 check-agent-sync:
 	@test -f AGENTS.md || { echo "Missing AGENTS.md"; exit 1; }
 
+# Enforce core training platform module granularity (<= 1100 lines/file) and `#![forbid(unsafe_code)]`
+# boundaries (`clade:DES-504`).
+check-boundaries-static:
+	@python3 -c 'import pathlib, sys; \
+	roots = ["crates/core/src", "crates/cpu/src", "crates/tensor/src", "crates/autograd/src", "crates/graph/src", "crates/nn/src", "crates/optim/src", "crates/data/src", "crates/vision-train/src", "crates/import/src", "crates/tensa/src"]; \
+	bad = []; \
+	[bad.append((str(p), len(p.read_text().splitlines()))) for r in roots for p in pathlib.Path(r).rglob("*.rs") if len(p.read_text().splitlines()) > 1100]; \
+	bad and (print("Boundary violation (>1100 lines):", bad, file=sys.stderr) or sys.exit(1)); \
+	print("Boundary gate OK: all core training modules <= 1100 lines")'
+
+check-lifecycle: check-boundaries-static
+	@cargo test -p tensa --test lifecycle_closure -- --test-threads=1
+
 release:
 	@cargo release tag --execute
 	@git cliff -o CHANGELOG.md
@@ -249,4 +262,4 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync release update-submodule
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-boundaries-static check-lifecycle release update-submodule

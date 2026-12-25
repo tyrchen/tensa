@@ -246,6 +246,40 @@ __device__ __forceinline__ ushort tensa_f32_to_tc_smem(float f) {
 #endif
 }
 
+#if __CUDA_ARCH__ < 800
+// Block-level exact power-of-2 exponent scaler for SM75 FP16 Tensor Core GEMMs/attention:
+// shifts small gradients into FP16 normal range (~[2^0, 2^10]) with zero mantissa rounding error.
+__device__ __forceinline__ void tensa_sm75_pow2_scale(
+    float tile_max,
+    float& scale,
+    float& inv_scale
+) {
+    if (tile_max <= 0.0f || !isfinite(tile_max)) {
+        scale = 1.0f;
+        inv_scale = 1.0f;
+        return;
+    }
+    int exp_v = static_cast<int>((__float_as_uint(tile_max) >> 23) & 0xffu) - 127;
+    int shift = 6 - exp_v;
+    shift = max(-60, min(60, shift));
+    scale = __uint_as_float(static_cast<uint>(shift + 127) << 23);
+    inv_scale = __uint_as_float(static_cast<uint>((-shift) + 127) << 23);
+}
+
+// 4-warp (128-thread) CTA max reduction using a 4-float shared scratch array.
+__device__ __forceinline__ float tensa_sm75_block_max4(
+    float local_max,
+    uint warp_id,
+    uint lane,
+    float* s_wmax
+) {
+    float wm = simd_max(local_max);
+    if (lane == 0u) s_wmax[warp_id] = wm;
+    __syncthreads();
+    return fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
+}
+#endif
+
 __device__ __forceinline__ void tensa_mma_m16n8k16_tc(
     float (&d)[4],
     const uint (&a)[4],
@@ -293,6 +327,26 @@ __device__ __forceinline__ void tensa_mma_m16n8k16_tc(
 #endif
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+// Hardware round-to-nearest-even float -> TF32 and TF32 Tensor Core MMA (SM80+).
+__device__ __forceinline__ unsigned int tensa_f32_to_tf32(float x) {
+    unsigned int r;
+    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
+    return r;
+}
+
+__device__ __forceinline__ void tensa_mma_m16n8k8_tf32(
+    float& d0, float& d1, float& d2, float& d3,
+    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
+    unsigned int b0, unsigned int b1
+) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
 // Hardware round-to-nearest-even float2 -> packed bf16x2 (SM80+ single instruction).
 __device__ __forceinline__ uint tensa_f32x2_to_bf16x2(float lo, float hi) {
     uint out;

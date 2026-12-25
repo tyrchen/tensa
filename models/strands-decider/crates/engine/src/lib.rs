@@ -1,26 +1,33 @@
 //! Native Metal 4 / CUDA Gemma 4 Strands Decider v2 System-1 structured decision engine
-//! (`E2B` / `E4B` / `12B` / `31B`) for `tensa` (`clade:RFC-135`).
+//! (`E2B` / `E4B` / `12B` / `31B`) built on `gemma4-backbone` (`clade:RFC-135`, `clade:DES-479`).
 #![forbid(unsafe_code)]
 
 pub mod codes;
 pub mod config;
 pub mod error;
 pub mod head_train;
-pub mod kernels;
 pub mod lora_train;
 pub mod model;
-pub mod params;
 pub mod prompt;
 pub mod readout;
 pub mod request;
 pub mod rl_train;
-pub mod vision;
+
+/// Re-exported shared Gemma 4 GPU kernels from [`gemma4_backbone::kernels`].
+pub mod kernels {
+    pub use gemma4_backbone::kernels::{
+        Gemma4Backend as StrandsDeciderBackend, Gemma4Kernels as Gemma4DeciderKernels,
+    };
+}
 
 pub use config::{
     DecisionConfig, Gemma4DeciderTextConfig, Gemma4VisionConfig, LayerAttentionType,
     StrandsDeciderConfig,
 };
 pub use error::{Result, StrandsDeciderError};
+pub use gemma4_backbone::{
+    PreparedImage, decode_and_prepare_image, params, resized_size, soft_tokens, vision,
+};
 pub use head_train::{
     EvalMetrics, HeadArch, HeadExample, HeadFitReport, HeadInit, HeadTarget, HeadTrainConfig,
     HeadWeights, QuestionFeatures, TrainedHead, compute_metrics, evaluate_zero_shot, fit_head,
@@ -40,4 +47,3 @@ pub use rl_train::{
     AdvantageMode, GrpoGradOutput, RlBatchStats, RlConfig, RlTrainer, RolloutGroup,
     exact_expected_reward_loss_and_grad, grpo_loss_and_grad,
 };
-pub use vision::{PreparedImage, decode_and_prepare_image, resized_size, soft_tokens};

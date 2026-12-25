@@ -11,6 +11,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 use tensa_server::PluginRegistry;
 #[cfg(any(
     feature = "qwen4",
+    feature = "gemma4",
     feature = "asr",
     feature = "tts",
     feature = "indextts",
@@ -24,7 +25,7 @@ use tensa_server::{CapabilityPlugin, PluginContext, PluginRegistration};
 #[cfg(feature = "qwen4")]
 use crate::hub::{HubOptions, resolve_or_download_model};
 
-#[cfg(any(feature = "qwen4", feature = "video"))]
+#[cfg(any(feature = "qwen4", feature = "gemma4", feature = "video"))]
 const GIB: u64 = 1024 * 1024 * 1024;
 
 /// Model discovery and override arguments parsed by `tensa serve`.
@@ -32,6 +33,7 @@ const GIB: u64 = 1024 * 1024 * 1024;
 #[cfg_attr(
     not(all(
         feature = "qwen4",
+        feature = "gemma4",
         feature = "asr",
         feature = "tts",
         feature = "indextts",
@@ -57,6 +59,10 @@ pub struct ModelServeOptions {
     pub dflash2_dir: Option<PathBuf>,
     pub dflash2_format: Option<String>,
     pub ple_disk: bool,
+    pub gemma4_model_dir: Option<PathBuf>,
+    pub gemma4_model_id: String,
+    pub gemma4_quant: String,
+    pub gemma4_no_vision: bool,
     pub asr_model_dir: Option<PathBuf>,
     pub asr_model_id: String,
     pub asr_lora: Option<PathBuf>,
@@ -110,6 +116,17 @@ pub async fn build_default_registry(
             dflash2_format: opts.dflash2_format,
             ple_disk: opts.ple_disk,
             resolved,
+        }));
+    }
+
+    #[cfg(feature = "gemma4")]
+    {
+        registry.push(Box::new(Gemma4Plugin {
+            backend: Arc::clone(&backend),
+            model_dir: opts.gemma4_model_dir,
+            model_id: opts.gemma4_model_id,
+            quant: opts.gemma4_quant,
+            no_vision: opts.gemma4_no_vision,
         }));
     }
 
@@ -417,7 +434,151 @@ async fn resolve_qwen4_paths(
 }
 
 /// The Qwen4 presets `serve` looks for offline, smallest first.
+#[cfg(any(feature = "qwen4", test))]
 const QWEN4_PRESET_ORDER: [&str; 3] = ["4bit", "oq4e-mtp", "oq6e-mtp"];
+
+// ---------------------------------------------------------------------------
+// 1b. Gemma 4 Dense (E2B / E4B / 12B / 31B) Chat & Multimodal plugin
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "gemma4")]
+const GEMMA4_DISCOVERY_REPOS: &[&str] = &[
+    "mlx-community/gemma-4-e4b-it-4bit",
+    "mlx-community/gemma-4-e4b-it-8bit",
+    "mlx-community/gemma-4-e2b-it-4bit",
+    "mlx-community/gemma-4-e2b-it-8bit",
+    "mlx-community/gemma-4-12b-it-4bit",
+    "mlx-community/gemma-4-12b-it-8bit",
+    "mlx-community/gemma-4-31b-it-4bit",
+    "mlx-community/gemma-4-31b-it-8bit",
+    "google/gemma-4-E4B-it",
+    "google/gemma-4-E2B-it",
+    "google/gemma-4-12B-it",
+    "google/gemma-4-31B-it",
+];
+
+#[cfg(feature = "gemma4")]
+#[derive(Debug)]
+struct Gemma4Plugin {
+    backend: Arc<tensa::DefaultBackend>,
+    model_dir: Option<PathBuf>,
+    model_id: String,
+    quant: String,
+    no_vision: bool,
+}
+
+#[cfg(feature = "gemma4")]
+fn parse_gemma4_quant(raw: &str) -> Result<gemma4_rs::BaseQuantMode, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bf16" | "native" => Ok(gemma4_rs::BaseQuantMode::Bf16),
+        "q8" | "int8" | "8" | "8bit" => Ok(gemma4_rs::BaseQuantMode::Q8 { group_size: 64 }),
+        "q4" | "int4" | "4" | "4bit" => Ok(gemma4_rs::BaseQuantMode::Q4 { group_size: 64 }),
+        other => Err(format!(
+            "invalid --gemma4-quant `{other}`: expected `bf16`, `q8`, or `q4`"
+        )),
+    }
+}
+
+#[cfg(feature = "gemma4")]
+fn estimate_gemma4_bytes(
+    cfg: &gemma4_rs::Gemma4ModelConfig,
+    quant: gemma4_rs::BaseQuantMode,
+) -> u64 {
+    let layers = cfg.text.num_hidden_layers as u64;
+    let hidden = cfg.text.hidden_size as u64;
+    let base_gib = match (layers, hidden) {
+        (0..=36, 0..=2048) => 9 * GIB,     // E2B BF16 (~8-9 GiB)
+        (0..=44, 2049..=3072) => 15 * GIB, // E4B BF16 (~14-15 GiB)
+        (0..=52, 3073..=4096) => 24 * GIB, // 12B BF16 (~23-24 GiB)
+        _ => 62 * GIB,                     // 31B BF16 (~60-62 GiB)
+    };
+    let effective = if let Some(ref preq) = cfg.quantization {
+        match preq.bits {
+            4 => base_gib / 3,
+            // Interpolate the existing Q4 and Q8 admission estimates. As with
+            // those widths, the global bit count approximates mixed checkpoints.
+            5 => (base_gib * 39) / 100,
+            6 => (base_gib * 44) / 100,
+            8 => (base_gib * 55) / 100,
+            _ => base_gib,
+        }
+    } else {
+        match quant {
+            gemma4_rs::BaseQuantMode::Bf16 => base_gib,
+            gemma4_rs::BaseQuantMode::Q8 { .. } => (base_gib * 55) / 100,
+            gemma4_rs::BaseQuantMode::Q4 { .. } => base_gib / 3,
+        }
+    };
+    effective.max(2 * GIB)
+}
+
+#[cfg(feature = "gemma4")]
+impl CapabilityPlugin for Gemma4Plugin {
+    fn name(&self) -> &'static str {
+        "gemma4"
+    }
+
+    fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
+        let Some(dir) = self.model_dir.clone().or_else(|| {
+            GEMMA4_DISCOVERY_REPOS
+                .iter()
+                .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
+        }) else {
+            return Ok(None);
+        };
+
+        let quant_mode = parse_gemma4_quant(&self.quant)?;
+        let cfg = gemma4_rs::Gemma4ModelConfig::load_from_dir(&dir)
+            .map_err(|err| format!("invalid Gemma 4 checkpoint `{}`: {err}", dir.display()))?;
+        let estimated_bytes = estimate_gemma4_bytes(&cfg, quant_mode);
+        let load_vision = !self.no_vision;
+        let metrics = Arc::new(tensa_server::gemma4::Gemma4Metrics::new());
+
+        let loader = Arc::new(tensa_server::gemma4::Gemma4ModelLoader::new(
+            Arc::clone(&self.backend),
+            dir.clone(),
+            quant_mode,
+            load_vision,
+            Arc::clone(&metrics),
+        ));
+        ctx.models.register_model(
+            tensa_runtime::ModelDescriptor {
+                id: self.model_id.clone(),
+                family: "gemma4".to_owned(),
+                capabilities: vec![tensa_runtime::ModelCapability::Chat],
+                estimated_bytes,
+                source_path: Some(dir.clone()),
+                default_keep_alive_s: Some(ctx.default_keep_alive_s),
+            },
+            loader,
+        );
+
+        let shutdown = ctx.server_state.shutdown_signal();
+        ctx.server_state.gemma_chat = Some(tensa_server::gemma4::Gemma4AppState::on_demand(
+            ctx.models.clone(),
+            self.model_id.clone(),
+            metrics,
+            tensa_server::gemma4::DEFAULT_GEMMA4_MAX_BODY_BYTES,
+            shutdown,
+        ));
+
+        tracing::info!(
+            model = %self.model_id,
+            dir = %dir.display(),
+            quant = ?quant_mode,
+            vision = load_vision,
+            estimated_gib = estimated_bytes / GIB,
+            "registered on-demand Gemma 4 chat & multimodal model"
+        );
+
+        Ok(Some(PluginRegistration {
+            registered_models: vec![self.model_id.clone()],
+            advertised_capabilities: vec!["chat".to_owned()],
+            preload_models: vec![self.model_id.clone()],
+            ..PluginRegistration::default()
+        }))
+    }
+}
 
 // ---------------------------------------------------------------------------
 // 2. Cohere Transcribe 2 ASR plugin
@@ -1080,6 +1241,33 @@ impl CapabilityPlugin for FluxPlugin {
 mod tests {
     use super::QWEN4_PRESET_ORDER;
     use crate::hub::{DEFAULT_MODEL_PRESET, find_preset};
+
+    #[cfg(feature = "gemma4")]
+    #[test]
+    fn gemma4_admission_uses_packed_checkpoint_width() -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = gemma4_rs::Gemma4ModelConfig::from_json_str(
+            r#"{
+                "model_type": "gemma4",
+                "quantization": {"bits": 4, "group_size": 64},
+                "text_config": {
+                    "hidden_size": 2560, "intermediate_size": 10240, "num_hidden_layers": 2,
+                    "num_attention_heads": 8, "num_key_value_heads": 2,
+                    "layer_types": ["sliding_attention", "full_attention"]
+                }
+            }"#,
+        )?;
+        let mut previous = 0;
+        for bits in [4, 5, 6, 8] {
+            cfg.quantization
+                .as_mut()
+                .ok_or("missing quantization")?
+                .bits = bits;
+            let estimate = super::estimate_gemma4_bytes(&cfg, gemma4_rs::BaseQuantMode::Bf16);
+            assert!(estimate > previous && estimate < 15 * super::GIB);
+            previous = estimate;
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_should_look_for_every_qwen4_preset_offline() {

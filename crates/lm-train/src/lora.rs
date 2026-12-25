@@ -322,7 +322,7 @@ pub struct LoraAdapterSnapshot {
     pub weights: BTreeMap<String, (Vec<f32>, Vec<f32>)>,
 }
 
-enum AdamState<B: Backend> {
+pub(crate) enum AdamState<B: Backend> {
     Fp32 {
         m: B::Buffer,
         v: B::Buffer,
@@ -336,7 +336,7 @@ enum AdamState<B: Backend> {
 }
 
 impl<B: Backend> AdamState<B> {
-    fn allocate(dev: &B, count: usize, q8: bool) -> Result<Self> {
+    pub(crate) fn allocate(dev: &B, count: usize, q8: bool) -> Result<Self> {
         if q8 {
             let blocks = count.div_ceil(ADAMW_Q8_BLOCK_SIZE);
             let q8_bytes = count.next_multiple_of(4);
@@ -354,7 +354,7 @@ impl<B: Backend> AdamState<B> {
         }
     }
 
-    fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         match self {
             Self::Fp32 { m, v } => m.len_bytes() + v.len_bytes(),
             Self::Q8 {
@@ -441,7 +441,7 @@ impl<B: Backend> LoraParam<B> {
         self.rank * self.in_dim + self.out_dim * self.rank
     }
 
-    fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         self.a_f32.len_bytes()
             + self.a_bf16.len_bytes()
             + self.a_grad.len_bytes()
@@ -705,7 +705,7 @@ impl<B: Backend> TrainScratch<B> {
         Ok(())
     }
 
-    fn memory_bytes(&self) -> usize {
+    pub(crate) fn memory_bytes(&self) -> usize {
         let li: usize = self.layer_inputs.iter().map(DeviceBuffer::len_bytes).sum();
         li + self.pre_final_hidden.len_bytes()
             + self.final_hidden.len_bytes()
@@ -2675,7 +2675,7 @@ impl<B: Backend> CausalLoraTrainer<B> {
     }
 }
 
-fn validate_causal_example(ex: &CausalExample) -> Result<()> {
+pub(crate) fn validate_causal_example(ex: &CausalExample) -> Result<()> {
     if ex.input_ids.len() < 2 {
         return Err(LmTrainError::InvalidInput(
             "CausalExample must have seq_len >= 2".to_owned(),

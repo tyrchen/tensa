@@ -35,3 +35,21 @@ pub enum StrandsDeciderError {
     #[error("invalid decision request: {0}")]
     InvalidRequest(String),
 }
+
+impl From<gemma4_backbone::Gemma4Error> for StrandsDeciderError {
+    fn from(err: gemma4_backbone::Gemma4Error) -> Self {
+        match err {
+            gemma4_backbone::Gemma4Error::Backend(e) => Self::Backend(e),
+            gemma4_backbone::Gemma4Error::Io(e) => Self::Io(e),
+            gemma4_backbone::Gemma4Error::Json(e) => Self::Json(e),
+            gemma4_backbone::Gemma4Error::Tokenizer(s) => Self::Tokenizer(s),
+            gemma4_backbone::Gemma4Error::Config(s)
+            | gemma4_backbone::Gemma4Error::UnsupportedArchitecture(s) => Self::Config(s),
+            gemma4_backbone::Gemma4Error::Weight { name, reason } => Self::Weight { name, reason },
+            gemma4_backbone::Gemma4Error::InvalidRequest(s) => Self::InvalidRequest(s),
+            gemma4_backbone::Gemma4Error::Cancelled => {
+                Self::InvalidRequest("request cancelled".to_owned())
+            }
+        }
+    }
+}

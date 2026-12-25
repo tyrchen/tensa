@@ -268,9 +268,17 @@ async fn send_json(
     (status, parsed)
 }
 
+/// Opens the local GPU backend or returns `None` on headless CI VMs without a Metal/CUDA GPU.
+fn open_gpu_backend_or_skip() -> Option<Arc<tensa::DefaultBackend>> {
+    tensa::DefaultBackend::open().ok().map(Arc::new)
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn test_should_execute_all_seven_interactive_trainer_primitives_and_security_guards() {
+    let Some(_gpu) = open_gpu_backend_or_skip() else {
+        return;
+    };
     let tmp = tempfile::tempdir().unwrap();
     let model_dir = tmp.path().join("model_qwen3");
     let out_root = tmp.path().join("outputs");
@@ -740,6 +748,9 @@ async fn test_should_execute_all_seven_interactive_trainer_primitives_and_securi
 async fn test_should_drive_external_rloo_loop_text_inputs_and_sse_events_over_http() {
     use futures_util::StreamExt;
 
+    let Some(_gpu) = open_gpu_backend_or_skip() else {
+        return;
+    };
     let tmp = tempfile::tempdir().unwrap();
     let model_dir = tmp.path().join("model_qwen3");
     let rt_dir = tmp.path().join("runtime");
@@ -984,7 +995,9 @@ async fn test_should_serve_trained_peft_cartridge_and_router_over_http_and_sse()
     write_synthetic_qwen3_checkpoint(&ckpt_dir, 909);
 
     // 1. Train & export PEFT adapter, Context Cartridge, and Model Router on real GPU
-    let backend = Arc::new(tensa::DefaultBackend::open().unwrap());
+    let Some(backend) = open_gpu_backend_or_skip() else {
+        return;
+    };
     let model = Arc::new(
         CausalLmModel::load_with_quant(Arc::clone(&backend), &ckpt_dir, BaseQuantMode::Bf16)
             .unwrap(),
@@ -1197,7 +1210,9 @@ async fn test_should_run_one_click_background_train_job_from_inline_csv_and_moun
     tokio::fs::create_dir_all(&model_dir).await.unwrap();
     write_synthetic_qwen3_checkpoint(&model_dir, 4242);
 
-    let backend = Arc::new(tensa::DefaultBackend::open().expect("open GPU backend"));
+    let Some(backend) = open_gpu_backend_or_skip() else {
+        return;
+    };
     let svc = CausalLmService::spawn(
         Arc::clone(&backend),
         CausalLmServiceConfig {

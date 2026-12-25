@@ -28,7 +28,7 @@ tracing.workspace = true
 [target.'cfg(target_os = "macos")'.dependencies]
 tensa-metal.workspace = true
 
-[build-dependencies]
+[target.'cfg(target_os = "macos")'.build-dependencies]
 tensa-metal-build.workspace = true
 
 [lints]

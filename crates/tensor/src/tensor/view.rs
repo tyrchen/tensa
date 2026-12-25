@@ -1,0 +1,464 @@
+//! Zero-copy strided views, contiguity/dtype casting, and structural ops (`clade:DES-504`).
+#![forbid(unsafe_code)]
+
+use std::sync::Arc;
+
+use tensa_core::{Backend, DType};
+
+use super::Tensor;
+use crate::{
+    error::{Result, TensorError},
+    layout::{Layout, Shape},
+    prim_ops::{PrimBackend, QueuedPrim},
+};
+
+impl<B: Backend> Tensor<B> {
+    // ---- Zero-copy view ops ----
+
+    /// Zero-copy view into `new_shape` (requires contiguous layout).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if non-contiguous or element count differs.
+    pub fn view(&self, new_shape: impl Into<Shape>) -> Result<Self> {
+        let layout = self.layout.view(new_shape)?;
+        Ok(Self {
+            device: self.device.clone(),
+            storage: Arc::clone(&self.storage),
+            layout,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Zero-copy swap of two dimensions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::DimOutOfRange`] on invalid axes.
+    pub fn transpose(&self, dim0: i32, dim1: i32) -> Result<Self> {
+        let layout = self.layout.transpose(dim0, dim1)?;
+        Ok(Self {
+            device: self.device.clone(),
+            storage: Arc::clone(&self.storage),
+            layout,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Shorthand 2D transpose (`transpose(0, 1)`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if rank is not 2.
+    pub fn t(&self) -> Result<Self> {
+        if self.rank() != 2 {
+            return Err(TensorError::Shape(format!(
+                "t() expects a 2D tensor, got rank {}",
+                self.rank()
+            )));
+        }
+        self.transpose(0, 1)
+    }
+
+    /// Zero-copy arbitrary axis permutation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if `order` is not a permutation of `0..rank`.
+    pub fn permute(&self, order: &[usize]) -> Result<Self> {
+        let layout = self.layout.permute(order)?;
+        Ok(Self {
+            device: self.device.clone(),
+            storage: Arc::clone(&self.storage),
+            layout,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Zero-copy insertion of a size-1 axis at `dim`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::DimOutOfRange`] if `dim` is out of bounds.
+    pub fn unsqueeze(&self, dim: i32) -> Result<Self> {
+        let layout = self.layout.unsqueeze(dim)?;
+        Ok(Self {
+            device: self.device.clone(),
+            storage: Arc::clone(&self.storage),
+            layout,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Zero-copy removal of size-1 dimension `dim` (or all size-1 axes if `None`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if the requested axis does not have size `1`.
+    pub fn squeeze(&self, dim: Option<i32>) -> Result<Self> {
+        let layout = self.layout.squeeze(dim)?;
+        Ok(Self {
+            device: self.device.clone(),
+            storage: Arc::clone(&self.storage),
+            layout,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Zero-copy slice `start..start + len` along `dim`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] or [`TensorError::DimOutOfRange`] on invalid bounds.
+    pub fn narrow(&self, dim: i32, start: usize, len: usize) -> Result<Self> {
+        let layout = self.layout.narrow(dim, start, len)?;
+        Ok(Self {
+            device: self.device.clone(),
+            storage: Arc::clone(&self.storage),
+            layout,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Zero-copy broadcast view onto `target`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if shapes are broadcast-incompatible.
+    pub fn broadcast_to(&self, target: &[usize]) -> Result<Self> {
+        let layout = self.layout.broadcast_to(target)?;
+        Ok(Self {
+            device: self.device.clone(),
+            storage: Arc::clone(&self.storage),
+            layout,
+            dtype: self.dtype,
+        })
+    }
+}
+
+impl<B: PrimBackend> Tensor<B> {
+    // ---- Contiguity, reshape, casting ----
+
+    /// Returns a zero-offset contiguous copy if strided/offset, or a zero-copy clone if already
+    /// zero-offset contiguous.
+    ///
+    /// # Errors
+    ///
+    /// Propagates allocation or strided-copy errors.
+    pub fn contiguous(&self) -> Result<Self> {
+        if self.layout.is_zero_offset_contiguous() {
+            return Ok(self.clone());
+        }
+        if self.dtype == DType::F32 {
+            let dst = Self::alloc_uninit(&self.device, self.shape().clone(), DType::F32)?;
+            self.device.enqueue(QueuedPrim::StridedCopy {
+                src: Arc::clone(&self.storage),
+                dst: Arc::clone(&dst.storage),
+                layout: self.layout.clone(),
+            })?;
+            return Ok(dst);
+        }
+        if self.dtype == DType::BF16 || self.dtype == DType::F16 {
+            let f32_full = Self {
+                device: self.device.clone(),
+                storage: Arc::clone(&self.storage),
+                layout: Layout::contiguous([self.storage.logical_len() / 2]),
+                dtype: self.dtype,
+            }
+            .to_dtype(DType::F32)?;
+            let strided = Self {
+                device: self.device.clone(),
+                storage: f32_full.storage,
+                layout: self.layout.clone(),
+                dtype: DType::F32,
+            };
+            return strided.contiguous()?.to_dtype(self.dtype);
+        }
+        if self.dtype == DType::I32 {
+            let host = self.to_vec_i32()?;
+            return Self::from_slice_i32(&self.device, &host, self.shape().clone());
+        }
+        Err(TensorError::DType {
+            expected: "F32, BF16, F16, or I32",
+            got: self.dtype,
+        })
+    }
+
+    /// Reshapes `self` to `new_shape`, avoiding copies whenever contiguous.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if `new_shape.numel() != self.numel()`.
+    pub fn reshape(&self, new_shape: impl Into<Shape>) -> Result<Self> {
+        let new_shape = new_shape.into();
+        if self.is_contiguous() {
+            self.view(new_shape)
+        } else {
+            self.contiguous()?.view(new_shape)
+        }
+    }
+
+    /// Flattens axes `start_dim..=end_dim` into a single axis.
+    ///
+    /// # Errors
+    ///
+    /// Propagates dimension validation errors.
+    pub fn flatten(&self, start_dim: i32, end_dim: i32) -> Result<Self> {
+        let s = self.shape().normalize_dim(start_dim)?;
+        let e = self.shape().normalize_dim(end_dim)?;
+        if s > e {
+            return Err(TensorError::Shape(format!(
+                "flatten start_dim {s} > end_dim {e}"
+            )));
+        }
+        let mut new_dims = Vec::with_capacity(self.rank() - (e - s));
+        new_dims.extend_from_slice(&self.dims()[..s]);
+        let flat: usize = self.dims()[s..=e].iter().product();
+        new_dims.push(flat);
+        new_dims.extend_from_slice(&self.dims()[e + 1..]);
+        self.reshape(new_dims)
+    }
+
+    /// Casts `self` to `target` dtype (`F32`, `BF16`, `F16`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::DType`] on unsupported cast pairs.
+    pub fn to_dtype(&self, target: DType) -> Result<Self> {
+        if self.dtype == target {
+            return Ok(self.clone());
+        }
+        let src = self.contiguous()?;
+        match (src.dtype, target) {
+            (DType::F32, DType::BF16 | DType::F16) | (DType::BF16 | DType::F16, DType::F32) => {
+                let dst = Self::alloc_uninit(&self.device, src.shape().clone(), target)?;
+                self.device.enqueue(QueuedPrim::Cast {
+                    src: Arc::clone(&src.storage),
+                    src_dtype: src.dtype,
+                    dst: Arc::clone(&dst.storage),
+                    dst_dtype: target,
+                    count: src.numel(),
+                })?;
+                Ok(dst)
+            }
+            (DType::BF16, DType::F16) | (DType::F16, DType::BF16) => {
+                src.to_dtype(DType::F32)?.to_dtype(target)
+            }
+            _ => Err(TensorError::DType {
+                expected: "F32, BF16, or F16",
+                got: target,
+            }),
+        }
+    }
+
+    // ---- Structural ops: cat, stack, split, chunk, pad, tril, triu ----
+
+    /// Concatenates `tensors` along `dim`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if `tensors` is empty or non-concat axes mismatch.
+    pub fn cat(tensors: &[&Self], dim: i32) -> Result<Self> {
+        let first = *tensors.first().ok_or_else(|| {
+            TensorError::InvalidArg("cat requires at least one tensor".to_owned())
+        })?;
+        let ax = first.shape().normalize_dim(dim)?;
+        let rank = first.rank();
+        let dtype = first.dtype;
+        let mut total_ax = 0_usize;
+        for t in tensors {
+            if t.rank() != rank {
+                return Err(TensorError::Shape(format!(
+                    "cat rank mismatch: {} vs {}",
+                    t.rank(),
+                    rank
+                )));
+            }
+            if t.dtype != dtype {
+                return Err(TensorError::DType {
+                    expected: "matching dtypes in cat",
+                    got: t.dtype,
+                });
+            }
+            for d in 0..rank {
+                if d != ax && t.dims()[d] != first.dims()[d] {
+                    return Err(TensorError::Shape(format!(
+                        "cat dim {d} mismatch: {} vs {}",
+                        t.dims()[d],
+                        first.dims()[d]
+                    )));
+                }
+            }
+            total_ax += t.dims()[ax];
+        }
+        let mut out_dims = first.dims().to_vec();
+        out_dims[ax] = total_ax;
+        let outer: usize = out_dims[..ax].iter().product();
+        let inner: usize = out_dims[ax + 1..].iter().product();
+        let mut out_data = vec![0.0_f32; outer * total_ax * inner];
+        let mut ax_cursor = 0_usize;
+        for t in tensors {
+            let t_data = t.to_vec_f32()?;
+            let t_ax = t.dims()[ax];
+            for o in 0..outer {
+                let src_base = o * t_ax * inner;
+                let dst_base = (o * total_ax + ax_cursor) * inner;
+                out_data[dst_base..dst_base + t_ax * inner]
+                    .copy_from_slice(&t_data[src_base..src_base + t_ax * inner]);
+            }
+            ax_cursor += t_ax;
+        }
+        let res = Self::from_slice_f32(&first.device, &out_data, out_dims)?;
+        if dtype == DType::F32 {
+            Ok(res)
+        } else {
+            res.to_dtype(dtype)
+        }
+    }
+
+    /// Stacks equal-shaped `tensors` along a newly inserted axis `dim`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shape or dimension errors.
+    pub fn stack(tensors: &[&Self], dim: i32) -> Result<Self> {
+        let mut unsqueezed = Vec::with_capacity(tensors.len());
+        for t in tensors {
+            unsqueezed.push(t.unsqueeze(dim)?);
+        }
+        let refs: Vec<&Self> = unsqueezed.iter().collect();
+        Self::cat(&refs, dim)
+    }
+
+    /// Splits `self` into zero-copy views of size `chunk_size` along `dim` (last chunk may be
+    /// smaller).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::InvalidArg`] if `chunk_size == 0`.
+    pub fn split(&self, chunk_size: usize, dim: i32) -> Result<Vec<Self>> {
+        if chunk_size == 0 {
+            return Err(TensorError::InvalidArg(
+                "split chunk_size must be > 0".to_owned(),
+            ));
+        }
+        let ax = self.shape().normalize_dim(dim)?;
+        let size = self.dims()[ax];
+        let mut out = Vec::new();
+        let mut start = 0;
+        while start < size {
+            let len = chunk_size.min(size - start);
+            out.push(self.narrow(dim, start, len)?);
+            start += len;
+        }
+        Ok(out)
+    }
+
+    /// Splits `self` into up to `chunks` roughly equal zero-copy views along `dim`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::InvalidArg`] if `chunks == 0`.
+    pub fn chunk(&self, chunks: usize, dim: i32) -> Result<Vec<Self>> {
+        if chunks == 0 {
+            return Err(TensorError::InvalidArg("chunks must be > 0".to_owned()));
+        }
+        let ax = self.shape().normalize_dim(dim)?;
+        let size = self.dims()[ax];
+        let chunk_size = size.div_ceil(chunks).max(1);
+        self.split(chunk_size, dim)
+    }
+
+    /// Constant N-D padding with `(before, after)` per axis (length must equal `self.rank()`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if `pads.len() != self.rank()`.
+    pub fn pad(&self, pads: &[(usize, usize)], value: f32) -> Result<Self> {
+        if pads.len() != self.rank() {
+            return Err(TensorError::Shape(format!(
+                "pad len {} != rank {}",
+                pads.len(),
+                self.rank()
+            )));
+        }
+        let rank = self.rank();
+        let mut out_dims = Vec::with_capacity(rank);
+        for (i, &(before, after)) in pads.iter().enumerate() {
+            out_dims.push(self.dims()[i] + before + after);
+        }
+        let out_shape = Shape::new(out_dims.clone());
+        let out_strides = out_shape.contiguous_strides();
+        let src_data = self.to_vec_f32()?;
+        let mut dst_data = vec![value; out_shape.numel()];
+        for (flat, &v) in src_data.iter().enumerate() {
+            let mut rem = flat;
+            let mut dst_off = 0_usize;
+            for d in (0..rank).rev() {
+                let dim = self.dims()[d];
+                let coord = rem % dim;
+                rem /= dim;
+                dst_off += (coord + pads[d].0) * out_strides[d];
+            }
+            dst_data[dst_off] = v;
+        }
+        let res = Self::from_slice_f32(&self.device, &dst_data, out_shape)?;
+        if self.dtype == DType::F32 {
+            Ok(res)
+        } else {
+            res.to_dtype(self.dtype)
+        }
+    }
+
+    /// Returns the lower triangular part of the last two matrix axes (`col <= row + diagonal`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if `rank < 2`.
+    pub fn tril(&self, diagonal: i32) -> Result<Self> {
+        self.triangular_mask(diagonal, true)
+    }
+
+    /// Returns the upper triangular part of the last two matrix axes (`col >= row + diagonal`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TensorError::Shape`] if `rank < 2`.
+    pub fn triu(&self, diagonal: i32) -> Result<Self> {
+        self.triangular_mask(diagonal, false)
+    }
+
+    fn triangular_mask(&self, diagonal: i32, lower: bool) -> Result<Self> {
+        if self.rank() < 2 {
+            return Err(TensorError::Shape(format!(
+                "tril/triu requires rank >= 2, got {}",
+                self.rank()
+            )));
+        }
+        let rows = self.dims()[self.rank() - 2];
+        let cols = self.dims()[self.rank() - 1];
+        let batches: usize = self.dims()[..self.rank() - 2].iter().product();
+        let mut data = self.to_vec_f32()?;
+        for b in 0..batches {
+            let base = b * rows * cols;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let keep = if lower {
+                        (c as i64) <= (r as i64) + i64::from(diagonal)
+                    } else {
+                        (c as i64) >= (r as i64) + i64::from(diagonal)
+                    };
+                    if !keep {
+                        data[base + r * cols + c] = 0.0;
+                    }
+                }
+            }
+        }
+        let res = Self::from_slice_f32(&self.device, &data, self.shape().clone())?;
+        if self.dtype == DType::F32 {
+            Ok(res)
+        } else {
+            res.to_dtype(self.dtype)
+        }
+    }
+}

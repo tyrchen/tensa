@@ -151,7 +151,7 @@ fn sidebar(rename_target: Signal<Option<String>>, sidebar_open: Signal<bool>) ->
                                 .flex_1()
                                 .min_w_0()
                                 .child(
-                                    text("Qwen4 Chat")
+                                    text("Tensa Chat")
                                         .text_size(px(15.0))
                                         .font_family(crate::ui::parts::SERIF)
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -291,7 +291,7 @@ fn sidebar_foot() -> impl IntoElement {
         if !online() {
             return "Server offline".to_owned();
         }
-        engine().map_or_else(|| "qwen4-rs".to_owned(), |engine| engine.chip_brand)
+        engine().map_or_else(|| "tensa".to_owned(), |engine| engine.chip_brand)
     };
     view()
         .flex_col()
@@ -835,6 +835,17 @@ fn empty_conversation() -> impl IntoElement {
                 .child(
                     text(move || {
                         let status = status();
+                        let active_model = chat().with(|chat| {
+                            chat.active
+                                .as_deref()
+                                .and_then(|id| chat.conversations.iter().find(|c| c.id == id))
+                                .map(|c| c.model.clone())
+                        });
+                        let model_label = active_model
+                            .or_else(|| {
+                                store::models().with(|m| m.first().map(|entry| entry.id.clone()))
+                            })
+                            .unwrap_or_else(|| "Tensa LLM".to_owned());
                         let device = status.as_ref().map_or_else(
                             || "Tensa GPU".to_owned(),
                             |status| status.device_name.clone(),
@@ -842,7 +853,7 @@ fn empty_conversation() -> impl IntoElement {
                         let backend = status
                             .as_ref()
                             .map_or_else(String::new, |status| format!(" ({})", status.backend));
-                        format!("Qwen4-35B-A3B running locally on {device}{backend}")
+                        format!("{model_label} running locally on {device}{backend}")
                     })
                     .text_sm()
                     .mt_2()
@@ -3029,8 +3040,8 @@ fn composer(active: Memo<Option<dto::Conversation>>) -> impl IntoElement {
             )
             .child(
                 text(
-                    "Qwen4 runs 100% locally via qwen4-rs · Enter to send, Shift+Enter for new \
-                     line",
+                    "100% local native GPU inference via Tensa · Enter to send, Shift+Enter for \
+                     new line",
                 )
                 .text_size(px(11.0))
                 .text_center()

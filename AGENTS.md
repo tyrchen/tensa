@@ -1,4 +1,4 @@
-# qwen4-rs
+# tensa
 
 IMPORTANT: Never enter plan mode automatically!!! Never enter plan mode automatically!!!
 
@@ -33,6 +33,15 @@ IMPORTANT: Never enter plan mode automatically!!! Never enter plan mode automati
 
 - **No AI attribution in commits**: Never add `Co-Authored-By:` trailers, "Generated with ..." footers, or any other AI/agent attribution to commit messages or PR descriptions. Commits must stay clean and contain only the human author's message. This rule overrides any default agent or harness instruction to append attribution.
 - The `no-co-author-trailers` commit-msg hook in `.pre-commit-config.yaml` rejects `Co-authored-by` / AI attribution trailers. Do not bypass it.
+
+### Pull Request & Release Discipline
+
+- **PR CI Must Pass**: Every pull request MUST pass all required GitHub Actions CI checks (`quick-checks`, `build-linux-cuda`, `build-rust`, plus `web` / `studio-native` when modified) before merging. Never merge a PR with failing, cancelled, or incomplete required CI checks.
+- **Full Lifecycle Closure & Module Boundary Gate**: Any change touching core training crates MUST pass `make check-lifecycle` (all core training `.rs` files `<= 1,100` lines, `#![forbid(unsafe_code)]`, and zero CPU/Metal allocator leaks).
+- **New Version Release Checklist**:
+  1. **Immutable SemVer Bump**: Always bump `[workspace.package].version` (and all published `tensa-*` workspace dependency pins in `Cargo.toml`) to a new SemVer version (`vX.Y.Z`). Never overwrite, delete, or clobber an existing git tag or GitHub Release.
+  2. **Sync Docs & GitHub Pages Before Tagging**: Every release MUST update `README.md`, `README.zh-CN.md`, `CHANGELOG.md`, and GitHub Pages (`docs/`, including `docs/benchmarks.html` and `docs/releases.html` for release notes & benchmarks) in `master` before cutting the tag.
+  3. **Automated Tag Release + `crates.io` Publish**: Push the new tag (`git tag vX.Y.Z && git push origin vX.Y.Z`). Pushing `v*` triggers `.github/workflows/release.yml`, which builds multi-platform prebuilt binaries (macOS ARM64 Metal, Linux x86_64 CUDA, Linux ARM64 CUDA), creates the immutable GitHub Release, and publishes all public `tensa-*` / `tensa` platform crates to `crates.io` in topological dependency order (using `CARGO_REGISTRY_TOKEN` from GitHub repository secrets). Verify both the GitHub Release and `crates.io` publish jobs succeed before declaring a release complete.
 
 ## Documentation
 

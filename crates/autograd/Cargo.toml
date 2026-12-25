@@ -1,0 +1,34 @@
+[package]
+name = "tensa-autograd"
+description = "Dynamic reverse-mode autograd with higher-order derivatives (create_graph) and fused CustomFunction super-ops across CPU, Metal, and CUDA"
+categories = ["science"]
+keywords = ["tensa", "autograd", "differentiation", "gpu", "metal", "cuda"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["tensa-ops/cuda", "tensa-tensor/cuda"]
+
+[dependencies]
+tensa-core.workspace = true
+tensa-ops.workspace = true
+tensa-tensor.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tensa-conformance.workspace = true
+tensa-cpu.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tensa-metal.workspace = true
+
+[lints]
+workspace = true

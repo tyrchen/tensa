@@ -688,6 +688,7 @@ impl SharedBf16Ops {
             batch.set_bytes(8, &n_u);
             batch.set_bytes(9, &gs_u);
             batch.set_bytes(10, &has_bias);
+            batch.set_bytes(11, &n_u);
             batch.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1));
         }
         Ok(())

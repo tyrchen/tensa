@@ -16,18 +16,21 @@
 //! `#![forbid(unsafe_code)]`.
 #![deny(unsafe_code)]
 
+pub mod alignment;
 pub mod checkpoint;
 pub mod config;
 pub mod data;
 mod decoder;
 pub mod error;
 pub mod eval;
+pub mod full;
 pub mod infer;
 pub mod inspect;
 pub mod job;
 pub mod lora;
 pub mod merge;
 pub mod model;
+pub mod moe_recipes;
 pub mod plan;
 pub mod recipe_config;
 pub mod recipes;
@@ -38,6 +41,10 @@ pub mod telemetry;
 pub mod template;
 pub mod tok_cache;
 
+pub use alignment::{
+    DistillationConfig, PpoMetrics, RewardModel, bradley_terry_reward_loss, distillation_loss,
+    kto_loss, orpo_loss, ppo_actor_critic_loss, simpo_loss,
+};
 pub use checkpoint::{TrainingResumeMeta, run_with_oom_backoff, write_atomic_dir};
 pub use config::{CausalLmConfig, CausalLmFamily};
 pub use data::{
@@ -54,6 +61,7 @@ pub use eval::{
     aggregate_judge_verdict, build_judge_prompt, parse_judge_response, run_eval_suite,
     run_eval_suite_with_baseline, summarize_judge_outcomes,
 };
+pub use full::{CausalFullConfig, CausalFullTrainer};
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{
     CleanDatasetSummary, DatasetInspectionReport, LeakageReport, analyze_tokenized_examples,
@@ -72,6 +80,9 @@ pub use lora::{
 };
 pub use merge::{MergeReport, merge_peft_to_safetensors};
 pub use model::{BaseQuantMode, CausalDecoderLayer, CausalLmModel, LinearWeight};
+pub use moe_recipes::{
+    DoraLinearLayer, MoeCausalLm, MoeLmConfig, MoeLmForwardOutput, MoeTransformerBlock,
+};
 pub use plan::{
     RecommendedTarget, TrainPlanMode, TrainPlanRequest, TrainingPlan, count_jsonl_examples,
     estimate_training_plan,

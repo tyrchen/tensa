@@ -5,6 +5,7 @@ import {
   ChevronRight,
   Copy,
   GitFork,
+  ImagePlus,
   MessageSquare,
   PanelLeft,
   Plus,
@@ -260,11 +261,15 @@ export function App({
     () => conversations[0]?.id ?? "",
   );
   const [draftsByConv, setDraftsByConv] = useState<Record<string, string>>({});
+  const [draftImagesByConv, setDraftImagesByConv] = useState<
+    Record<string, string[]>
+  >({});
   const [streamingByConv, setStreamingByConv] = useState<
     Record<string, string>
   >({});
   const [unreadDoneIds, setUnreadDoneIds] = useState<Record<string, true>>({});
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const abortByConvRef = useRef<Map<string, AbortController>>(new Map());
   const dirtyConvIdsRef = useRef<Set<string>>(new Set());
@@ -287,6 +292,7 @@ export function App({
   const isActiveGenerating = activeStreamingMsgId !== null;
   const activeStreamCount = Object.keys(streamingByConv).length;
   const input = activeConv ? (draftsByConv[activeConv.id] ?? "") : "";
+  const draftImages = activeConv ? (draftImagesByConv[activeConv.id] ?? []) : [];
 
   const setActiveInput = useCallback(
     (value: string) => {
@@ -295,6 +301,50 @@ export function App({
       setDraftsByConv((prev) =>
         value ? { ...prev, [targetId]: value } : omitKey(prev, targetId),
       );
+    },
+    [activeConv?.id],
+  );
+
+  const appendDraftImages = useCallback(
+    (files: FileList | File[]) => {
+      const targetId = activeConv?.id;
+      if (!targetId) return;
+      const list = Array.from(files).filter((f) =>
+        /^image\/(png|jpeg|webp|gif)$/i.test(f.type),
+      );
+      if (list.length === 0) return;
+      const maxImages = 4;
+      const maxBytes = 16 * 1024 * 1024;
+      for (const file of list) {
+        if (file.size > maxBytes) {
+          setBannerError("Each attached image must be <= 16 MiB.");
+          continue;
+        }
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = typeof reader.result === "string" ? reader.result : "";
+          if (!result) return;
+          setDraftImagesByConv((prev) => {
+            const cur = prev[targetId] ?? [];
+            if (cur.length >= maxImages) return prev;
+            return { ...prev, [targetId]: [...cur, result] };
+          });
+        };
+        reader.readAsDataURL(file);
+      }
+    },
+    [activeConv?.id],
+  );
+
+  const removeDraftImage = useCallback(
+    (index: number) => {
+      const targetId = activeConv?.id;
+      if (!targetId) return;
+      setDraftImagesByConv((prev) => {
+        const cur = prev[targetId] ?? [];
+        const next = cur.filter((_, idx) => idx !== index);
+        return next.length > 0 ? { ...prev, [targetId]: next } : omitKey(prev, targetId);
+      });
     },
     [activeConv?.id],
   );
@@ -480,6 +530,19 @@ export function App({
         setModels((prev) =>
           JSON.stringify(prev) === JSON.stringify(list) ? prev : list,
         );
+        const validIds = new Set(list.map((m) => m.id));
+        const fallbackId = list[0].id;
+        setConversations((prev) => {
+          let changed = false;
+          const next = prev.map((c) => {
+            if (c.messages.length === 0 && !validIds.has(c.model)) {
+              changed = true;
+              return { ...c, model: fallbackId };
+            }
+            return c;
+          });
+          return changed ? next : prev;
+        });
       }
     } catch {
       // keep fallback list
@@ -555,7 +618,7 @@ export function App({
       return;
     }
     const conv = createEmptyConversation(
-      activeConv?.model ?? "qwen4-instant",
+      activeConv?.model ?? models[0]?.id ?? "qwen4-instant",
       activeConv?.apiMode ?? "anthropic",
     );
     setConversations((prev) => [conv, ...prev]);
@@ -584,6 +647,7 @@ export function App({
     }
     setStreamingByConv((prev) => omitKey(prev, id));
     setDraftsByConv((prev) => omitKey(prev, id));
+    setDraftImagesByConv((prev) => omitKey(prev, id));
     setUnreadDoneIds((prev) => omitKey(prev, id));
     if (sqliteEnabled) {
       void deleteConversationFromDb(id, settings.apiKey, userId).then(() => {
@@ -593,7 +657,10 @@ export function App({
     const currentActiveId = activeConv?.id;
     const remaining = conversationsRef.current.filter((c) => c.id !== id);
     if (remaining.length === 0) {
-      const fresh = createEmptyConversation("qwen4-instant", "anthropic");
+      const fresh = createEmptyConversation(
+        models[0]?.id ?? "qwen4-instant",
+        "anthropic",
+      );
       setConversations([fresh]);
       activeIdRef.current = fresh.id;
       setActiveId(fresh.id);
@@ -603,7 +670,12 @@ export function App({
       const next = prev.filter((c) => c.id !== id);
       return next.length > 0
         ? next
-        : [createEmptyConversation("qwen4-instant", "anthropic")];
+        : [
+            createEmptyConversation(
+              models[0]?.id ?? "qwen4-instant",
+              "anthropic",
+            ),
+          ];
     });
     if (id === currentActiveId) {
       activeIdRef.current = remaining[0].id;
@@ -775,8 +847,12 @@ export function App({
             const updatedMsgs = c.messages.map((m) =>
               m.id === assistantId ? { ...m, stats: mergedStats } : m,
             );
+            const selectedModelInfo = models.find((m) => m.id === conv.model);
+            const isGemma4Model =
+              selectedModelInfo?.owned_by === "gemma4" ||
+              selectedModelInfo?.tensa?.descriptor?.family === "gemma4";
             const newHandle =
-              conv.apiMode === "responses"
+              conv.apiMode === "responses" && !isGemma4Model
                 ? (doneStats.stateId ?? doneStats.responseId)
                 : doneStats.stateId;
             return {
@@ -862,17 +938,24 @@ export function App({
 
   const handleSend = async (overrideText?: string) => {
     const text = (overrideText ?? input).trim();
-    if (!text || !activeConv || abortByConvRef.current.has(activeConv.id)) {
+    const attachedImages = overrideText === undefined ? draftImages : [];
+    if (
+      (!text && attachedImages.length === 0) ||
+      !activeConv ||
+      abortByConvRef.current.has(activeConv.id)
+    ) {
       return;
     }
     const targetConv = activeConv;
     if (overrideText === undefined) {
       setDraftsByConv((prev) => omitKey(prev, targetConv.id));
+      setDraftImagesByConv((prev) => omitKey(prev, targetConv.id));
     }
     const userMsg: ChatItem = {
       id: makeId("usr"),
       role: "user",
       content: text,
+      images: attachedImages.length > 0 ? attachedImages : undefined,
       createdAt: Date.now(),
     };
     const nextHistory = [...targetConv.messages, userMsg];
@@ -972,7 +1055,7 @@ export function App({
                 </span>
                 <div className="min-w-0">
                   <div className="truncate font-serif-editorial text-[15px] font-semibold leading-tight tracking-tight">
-                    Qwen4 Chat
+                    Tensa Chat
                   </div>
                   <div className="truncate text-[10px] text-[#6B685E] dark:text-[#A6A39A]">
                     {userName} · {conversations.length} chats
@@ -1085,7 +1168,9 @@ export function App({
               />
               <span className="truncate">
                 {online
-                  ? (health?.engine?.chipBrand ?? "qwen4-rs")
+                  ? (runtimeStatus?.deviceName ??
+                      health?.engine?.chipBrand ??
+                      "tensa")
                   : "Server offline"}
               </span>
             </div>
@@ -1217,7 +1302,7 @@ export function App({
                 {timeGreeting()}, {userName}
               </h1>
               <p className="mt-2 text-sm text-[#6B685E] dark:text-[#A6A39A]">
-                Qwen4-35B-A3B running locally on{" "}
+                {activeConv?.model ?? models[0]?.id ?? "Tensa LLM"} running locally on{" "}
                 {runtimeStatus?.deviceName ?? health?.engine?.chipBrand ?? "Tensa GPU"}{" "}
                 {runtimeStatus?.backend ? `(${runtimeStatus.backend})` : ""}
               </p>
@@ -1249,8 +1334,20 @@ export function App({
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="flex justify-end">
-                      <div className="max-w-[82%] rounded-2xl bg-[#EDEBE2] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-[#141413] dark:bg-[#353430] dark:text-[#F4F3EE]">
-                        {msg.content}
+                      <div className="max-w-[82%] space-y-2 rounded-2xl bg-[#EDEBE2] px-4 py-2.5 text-[15px] leading-relaxed whitespace-pre-wrap text-[#141413] dark:bg-[#353430] dark:text-[#F4F3EE]">
+                        {msg.images && msg.images.length > 0 && (
+                          <div className="flex flex-wrap gap-2">
+                            {msg.images.map((src, i) => (
+                              <img
+                                key={i}
+                                src={src}
+                                alt={`Attachment ${i + 1}`}
+                                className="max-h-48 max-w-[220px] rounded-xl border border-black/10 object-cover dark:border-white/10"
+                              />
+                            ))}
+                          </div>
+                        )}
+                        {msg.content && <div>{msg.content}</div>}
                       </div>
                     </div>
                   );
@@ -1397,11 +1494,51 @@ export function App({
         <div className="shrink-0 px-4 pt-2 pb-4">
           <div className="mx-auto max-w-3xl">
             <div className="rounded-2xl border border-[#DFDCD2] bg-white px-4 pt-3 pb-2.5 shadow-sm transition focus-within:border-[#D97757]/70 dark:border-[#3D3C38] dark:bg-[#30302E] dark:focus-within:border-[#D97757]/70">
+              {draftImages.length > 0 && (
+                <div className="mb-2.5 flex flex-wrap gap-2">
+                  {draftImages.map((src, idx) => (
+                    <div key={idx} className="group relative">
+                      <img
+                        src={src}
+                        alt={`Pending attachment ${idx + 1}`}
+                        className="h-14 w-14 rounded-lg border border-[#DFDCD2] object-cover dark:border-[#4A4944]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => removeDraftImage(idx)}
+                        aria-label={`Remove image ${idx + 1}`}
+                        className="absolute -top-1.5 -right-1.5 flex h-4 w-4 items-center justify-center rounded-full bg-[#141413] text-white shadow-xs transition hover:bg-[#D97757]"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              <input
+                ref={imageInputRef}
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  if (e.target.files) {
+                    appendDraftImages(e.target.files);
+                    e.target.value = "";
+                  }
+                }}
+              />
               <textarea
                 ref={textareaRef}
                 rows={1}
                 value={input}
                 onChange={(e) => setActiveInput(e.target.value)}
+                onPaste={(e) => {
+                  const files = e.clipboardData?.files;
+                  if (files && files.length > 0) {
+                    appendDraftImages(files);
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (
                     e.key === "Enter" &&
@@ -1419,6 +1556,16 @@ export function App({
               />
               <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isActiveGenerating || draftImages.length >= 4}
+                    onClick={() => imageInputRef.current?.click()}
+                    title="Attach image for vision models (up to 4 images, PNG/JPEG/WebP/GIF)"
+                    aria-label="Attach image"
+                    className="rounded-lg p-1.5 text-[#57544C] transition hover:bg-[#F0EEE6] disabled:opacity-40 dark:text-[#C4C1B8] dark:hover:bg-[#3A3935]"
+                  >
+                    <ImagePlus className="h-4 w-4" />
+                  </button>
                   {/* Model Alias Selector inside Composer (Claude.ai style) */}
                   <div className="relative">
                     <select
@@ -1503,7 +1650,7 @@ export function App({
                   <button
                     type="button"
                     onClick={() => void handleSend()}
-                    disabled={!input.trim()}
+                    disabled={!input.trim() && draftImages.length === 0}
                     title="Send message"
                     aria-label="Send message"
                     className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#D97757] text-white transition hover:bg-[#C66647] disabled:bg-[#D97757]/35"
@@ -1514,7 +1661,7 @@ export function App({
               </div>
             </div>
             <p className="mt-2 text-center text-[11px] text-[#8C887D] dark:text-[#7E7B72]">
-              Qwen4 runs 100% locally via qwen4-rs · Enter to send, Shift+Enter
+              100% local native GPU inference via Tensa · Enter to send, Shift+Enter
               for new line
             </p>
           </div>

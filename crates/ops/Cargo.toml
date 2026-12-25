@@ -15,9 +15,12 @@ default = []
 cuda = ["dep:tensa-cuda"]
 
 [dependencies]
+half.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
+tensa-cpu.workspace = true
 tensa-cuda = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

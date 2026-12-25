@@ -13,6 +13,7 @@ mod sealed {
     impl Sealed for u64 {}
     impl Sealed for i64 {}
     impl Sealed for f32 {}
+    impl Sealed for f64 {}
     impl Sealed for half::f16 {}
     impl Sealed for half::bf16 {}
 }
@@ -29,5 +30,6 @@ impl PodElement for i32 {}
 impl PodElement for u64 {}
 impl PodElement for i64 {}
 impl PodElement for f32 {}
+impl PodElement for f64 {}
 impl PodElement for f16 {}
 impl PodElement for bf16 {}

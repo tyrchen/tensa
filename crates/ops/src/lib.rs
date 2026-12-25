@@ -15,11 +15,15 @@
 
 pub mod audio;
 pub mod autotune;
+pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 #[cfg(target_os = "macos")]
 pub mod metal;
+pub mod quant_ops;
 pub mod train;
+pub mod vision;
+pub mod vision_train;
 
 pub use audio::{
     AudioAdamWParams, AudioGemmParams, AudioRopeParams, AudioSdpaParams, Conv1dDwParams,
@@ -29,6 +33,7 @@ pub use audio::{
     SplitKGemmParams, StftParams, VocosHeadParams, WeightNormParams,
 };
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
+pub use cpu::{CpuOpsLibrary, build_cpu_train_library};
 #[cfg(feature = "cuda")]
 pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,
@@ -38,12 +43,15 @@ pub use cuda::{
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
+pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use train::{
-    ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, CceTileParams,
-    CopyRowsParams, GatedSplitBwdParams, GemmTrainParams, QuantTrainParams, ReadoutCeBwdParams,
-    ReadoutLossMode, RmsNormBwdParams, RopeBwdParams, SdpaBwdParams, SdpaFwdParams, SdpaMaskMode,
-    SharedTrainOps,
+    ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,
+    CceTileParams, CopyRowsParams, EmbedBwdParams, GatedSplitBwdParams, GemmTrainParams,
+    QuantTrainParams, ReadoutCeBwdParams, ReadoutLossMode, RmsNormBwdParams, RopeBwdParams,
+    SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, SharedTrainOps,
 };
+pub use vision::{ChannelModMode, Conv2dSpec, SharedVisionOps, VisionActivation, VisionBackend};
+pub use vision_train::{SharedVisionTrainOps, VisionTrainBackend};
 
 /// Backend extension loading the shared `tensa-ops` training & forward library generically across
 /// Apple Metal and NVIDIA CUDA without per-backend `#[cfg]` branching in downstream trainers.

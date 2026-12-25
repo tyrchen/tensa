@@ -1,0 +1,134 @@
+//! Host-side static hygiene checks for embedded CUDA C++ kernel sources.
+//!
+//! Runs on every platform (including macOS without an NVIDIA GPU) to catch NVRTC compilation
+//! regressions such as duplicate `__device__` helper definitions across `common.cuh` and `*.cu`
+//! before code ever reaches Linux CUDA hardware.
+
+use std::{collections::HashMap, path::Path};
+
+const CUDA_FILES: &[&str] = &[
+    "cuda/common.cuh",
+    "cuda/dense_bf16.cu",
+    "cuda/dense_f32.cu",
+    "cuda/train_bf16.cu",
+    "cuda/vision_f32.cu",
+    "cuda/vision_train_f32.cu",
+];
+
+/// Extracts non-static top-level `__device__` / `__global__` / `TENSA_KERNEL_BOUNDS` function names
+/// from a CUDA source file, ignoring comments and preprocessor lines.
+fn extract_cuda_function_defs(src: &str) -> Vec<(String, usize)> {
+    let mut defs = Vec::new();
+    let mut in_block_comment = false;
+    let mut brace_depth: usize = 0;
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let mut line = String::with_capacity(raw_line.len());
+        let bytes = raw_line.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if in_block_comment {
+                if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                break;
+            } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                in_block_comment = true;
+                i += 2;
+            } else {
+                line.push(bytes[i] as char);
+                i += 1;
+            }
+        }
+
+        let trimmed = line.trim();
+        let starts_at_top = brace_depth == 0;
+        if starts_at_top
+            && !trimmed.is_empty()
+            && !trimmed.starts_with('#')
+            && !trimmed.ends_with(';')
+            && !trimmed.contains("static ")
+            && (trimmed.contains("__device__")
+                || trimmed.contains("__global__")
+                || trimmed.contains("TENSA_KERNEL_BOUNDS("))
+            && let Some(name) = parse_function_name(trimmed)
+        {
+            defs.push((name, idx + 1));
+        }
+
+        for ch in trimmed.chars() {
+            match ch {
+                '{' => brace_depth += 1,
+                '}' => brace_depth = brace_depth.saturating_sub(1),
+                _ => {}
+            }
+        }
+    }
+    defs
+}
+
+fn parse_function_name(sig: &str) -> Option<String> {
+    // Handle `TENSA_KERNEL_BOUNDS(128, 4) kernel_name(` -> slice after closing paren of macro
+    let search = if let Some(pos) = sig.find("TENSA_KERNEL_BOUNDS(") {
+        let rest = &sig[pos..];
+        let close = rest.find(')')?;
+        &rest[close + 1..]
+    } else if let Some(pos) = sig.find("__launch_bounds__(") {
+        let rest = &sig[pos..];
+        let close = rest.find(')')?;
+        &rest[close + 1..]
+    } else {
+        sig
+    };
+
+    let open_paren = search.find('(')?;
+    let before = search[..open_paren].trim();
+    let ident = before
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .rfind(|s| !s.is_empty())?;
+    // Ignore template/attribute keywords if any slipped through.
+    if matches!(ident, "if" | "for" | "while" | "switch" | "return") {
+        return None;
+    }
+    Some(ident.to_owned())
+}
+
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_should_have_no_duplicate_cuda_device_or_kernel_definitions() {
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut seen: HashMap<String, (String, usize)> = HashMap::new();
+    let mut duplicates = Vec::new();
+
+    for rel in CUDA_FILES {
+        let path = manifest_dir.join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (name, line) in extract_cuda_function_defs(&src) {
+            // Allow `namespace tensa_detail` or overloaded helpers only if not duplicated across
+            // the unified `tensa_ops_kernels.cu` NVRTC translation unit.
+            if let Some((prev_file, prev_line)) = seen.get(&name) {
+                duplicates.push(format!(
+                    "`{name}` defined in {rel}:{line} and {prev_file}:{prev_line}"
+                ));
+            } else {
+                seen.insert(name, ((*rel).to_owned(), line));
+            }
+        }
+    }
+
+    assert!(
+        duplicates.is_empty(),
+        "Duplicate CUDA definitions will fail NVRTC compilation:\n  {}",
+        duplicates.join("\n  ")
+    );
+    assert!(
+        seen.len() >= 40,
+        "sanity check: expected >= 40 CUDA kernels/helpers across bundle, found {}",
+        seen.len()
+    );
+}

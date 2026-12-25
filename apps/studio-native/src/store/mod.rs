@@ -629,7 +629,18 @@ pub async fn load_settings() {
 /// so the composer has something to offer.
 pub async fn load_models() {
     let list = match api::client::models().await {
-        Ok(list) if !list.is_empty() => list,
+        Ok(list) if !list.is_empty() => {
+            let chat_only: Vec<ModelAliasInfo> = list
+                .iter()
+                .filter(|model| model.is_chat_model())
+                .cloned()
+                .collect();
+            if chat_only.is_empty() {
+                list
+            } else {
+                chat_only
+            }
+        }
         Ok(_) => {
             log::warn!("models: the server names none; the Studio's own are offered");
             fallback_models()
@@ -639,6 +650,19 @@ pub async fn load_models() {
             return;
         }
     };
+    if let Some(first_id) = list.first().map(|model| model.id.clone()) {
+        let valid_ids: std::collections::HashSet<&str> =
+            list.iter().map(|model| model.id.as_str()).collect();
+        chat().update(|chat| {
+            for conversation in &mut chat.conversations {
+                if conversation.messages.is_empty()
+                    && !valid_ids.contains(conversation.model.as_str())
+                {
+                    conversation.model.clone_from(&first_id);
+                }
+            }
+        });
+    }
     models().set(list);
 }
 
@@ -648,7 +672,9 @@ fn fallback_models() -> Vec<ModelAliasInfo> {
         .iter()
         .map(|(id, description)| ModelAliasInfo {
             id: (*id).to_owned(),
+            owned_by: Some("qwen4".to_owned()),
             description: Some((*description).to_owned()),
+            tensa: None,
         })
         .collect()
 }

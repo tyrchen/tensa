@@ -1,0 +1,30 @@
+[package]
+name = "tensa-data"
+description = "High-throughput multi-threaded async prefetch DataLoader, deterministic resumable samplers, JSONL/Image/WAV datasets, and vision/audio augmentations"
+categories = ["science"]
+keywords = ["tensa", "dataloader", "dataset", "prefetch", "training"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+
+[dependencies]
+flume.workspace = true
+hound.workspace = true
+image.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+
+[lints]
+workspace = true

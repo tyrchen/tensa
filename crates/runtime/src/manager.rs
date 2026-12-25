@@ -427,6 +427,7 @@ impl ModelManager {
         let backend = match self.inner.driver.device_kind() {
             DeviceKind::Metal => "metal",
             DeviceKind::Cuda => "cuda",
+            DeviceKind::Cpu => "cpu",
         };
         RuntimeStatus {
             device_name: self.inner.driver.device_name(),

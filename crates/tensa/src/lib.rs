@@ -4,18 +4,29 @@
 //! the `cuda` feature is enabled.
 #![forbid(unsafe_code)]
 
+pub use tensa_autograd as autograd;
 pub use tensa_core as core;
 pub use tensa_core::{
-    ARENA_ALIGN, ArenaSlot, Backend, BackendError, BatchOptions, CommandList, CudaSourceBundle,
-    DeviceBuffer, DeviceCaps, DeviceKind, DeviceView, KernelEncoder, KernelLibrary, MetalTier,
-    PendingWork, Placement, PodElement, QuantView, QuantWeight, ResidencySet, Result,
-    SafetensorsRepo, ScratchArena, ShardTensorMeta, TieredMetallib,
+    ARENA_ALIGN, ArenaSlot, Axis, Backend, BackendError, BatchOptions, ByteSize, CommandList,
+    CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind, DeviceView, DomainValidationError,
+    Epsilon, KernelEncoder, KernelLibrary, LearningRate, LifecycleState, LiveResourceSnapshot,
+    MetalTier, NonZeroDim, PendingWork, Placement, PodElement, Probability, QuantView, QuantWeight,
+    ResidencySet, ResourceLifecycle, Result, SafetensorsRepo, ScratchArena, Seed, ShardTensorMeta,
+    StepCount, TieredMetallib, TrainPhase, WeightDecay,
 };
+pub use tensa_cpu as cpu;
 #[cfg(feature = "cuda")]
 pub use tensa_cuda as cuda;
+pub use tensa_data as data;
+pub use tensa_graph as graph;
+pub use tensa_import as import;
 #[cfg(target_os = "macos")]
 pub use tensa_metal as metal;
+pub use tensa_nn as nn;
 pub use tensa_ops as ops;
+pub use tensa_optim as optim;
+pub use tensa_tensor as tensor;
+pub use tensa_vision_train as vision_train;
 
 /// Default platform GPU backend: Apple Metal on macOS when `cuda` feature is not active.
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]

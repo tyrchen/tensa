@@ -178,19 +178,15 @@ fn map_runtime_err(err: RuntimeError) -> ApiError {
     }
 }
 
-/// Builds the Qwen4 `/v1/*` capability routes (OpenAI Chat/Completions/Responses, Anthropic
-/// Messages, `/v1/state/*`, `/v1/sandbox/run`, `/v1/conversations*`, `/v1/studio/settings`)
-/// without `/v1/models` (which is unified at the `tensa-server` layer).
-pub fn build_chat_v1_router(state: AppState) -> Router {
+/// Builds the Qwen4-only `/v1/*` proprietary routes (`/v1/state/*`, `/v1/contexts/*`,
+/// `/v1/sandbox/run`, `/v1/users*`, `/v1/conversations*`, `/v1/studio/settings`) wrapped with
+/// Qwen4 authentication and rate-limit middleware.
+///
+/// Unified OpenAI/Anthropic chat endpoints (`/v1/chat/completions`, `/v1/completions`,
+/// `/v1/responses`, `/v1/messages`, `/v1/messages/count_tokens`) are mounted by
+/// [`crate::chat_dispatch`] in `tensa-server`.
+pub fn build_proprietary_v1_router(state: AppState) -> Router {
     Router::new()
-        .route("/chat/completions", post(routes::openai::chat_completions))
-        .route("/completions", post(routes::openai::completions))
-        .route("/responses", post(routes::responses::create_response))
-        .route("/messages", post(routes::anthropic::create_message))
-        .route(
-            "/messages/count_tokens",
-            post(routes::anthropic::count_tokens),
-        )
         .route("/state/snapshot", post(routes::state::snapshot_state))
         .route("/state/fork", post(routes::state::fork_state))
         .route("/state/load", post(routes::state::load_state_snapshot))
@@ -245,6 +241,31 @@ pub fn build_chat_v1_router(state: AppState) -> Router {
             middleware::auth_middleware,
         ))
         .with_state(state)
+}
+
+/// Builds the Qwen4 `/v1/*` capability routes (OpenAI Chat/Completions/Responses, Anthropic
+/// Messages, `/v1/state/*`, `/v1/sandbox/run`, `/v1/conversations*`, `/v1/studio/settings`)
+/// without `/v1/models` (used by standalone [`build_router`]).
+pub fn build_chat_v1_router(state: AppState) -> Router {
+    Router::new()
+        .route("/chat/completions", post(routes::openai::chat_completions))
+        .route("/completions", post(routes::openai::completions))
+        .route("/responses", post(routes::responses::create_response))
+        .route("/messages", post(routes::anthropic::create_message))
+        .route(
+            "/messages/count_tokens",
+            post(routes::anthropic::count_tokens),
+        )
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::rate_limit_middleware,
+        ))
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            middleware::auth_middleware,
+        ))
+        .with_state(state.clone())
+        .merge(build_proprietary_v1_router(state))
 }
 
 /// Builds a standalone Qwen4 Axum router (compatible with existing Qwen4 HTTP integration tests).

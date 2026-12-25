@@ -464,6 +464,16 @@ impl CausalLmService {
         &self.model_id
     }
 
+    /// Returns `true` if `requested` targets this Causal LM model (either exact `model_id` or
+    /// `model_id:adapter`).
+    #[must_use]
+    pub fn matches_model(&self, requested: &str) -> bool {
+        requested == self.model_id
+            || requested
+                .strip_prefix(&self.model_id)
+                .is_some_and(|rest| rest.starts_with(':'))
+    }
+
     /// Hot-registers a PEFT LoRA adapter directory on this running service.
     pub(crate) async fn register_adapter_dir(
         &self,
@@ -582,7 +592,7 @@ struct OpenAiMessage {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct LmChatRequest {
+pub(crate) struct LmChatRequest {
     #[serde(default)]
     model: Option<String>,
     messages: Vec<OpenAiMessage>,
@@ -974,7 +984,7 @@ async fn route_query(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn chat_completions(
+pub(crate) async fn chat_completions(
     State(state): State<TensaServerState>,
     Json(req): Json<LmChatRequest>,
 ) -> Response {

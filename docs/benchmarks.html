@@ -1,0 +1,546 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>tensa Benchmarks — Tensa vs PyTorch 2.16 (Apple Silicon Metal &amp; CPU)</title>
+    <meta
+      name="description"
+      content="Reproducible apples-to-apples single-device training &amp; kernel benchmarks comparing pure-Rust tensa against PyTorch 2.16.0 on Apple M5 Pro (CPU &amp; Metal/MPS): cold start, JIT fusion, GEMM, LLM, DiT Diffusion, Audio CTC ASR, and 2nd-order PINN."
+    />
+    <script>
+      try {
+        const p = new URLSearchParams(location.search);
+        if (p.get("theme") === "dark" || (!p.get("theme") && localStorage.getItem("tensa_pages_theme") === "dark")) {
+          document.documentElement.classList.add("dark");
+        }
+      } catch {}
+    </script>
+    <link rel="stylesheet" href="assets/site.css" />
+    <style>
+      .bench-bar-row {
+        display: grid;
+        grid-template-columns: 220px 1fr 120px;
+        gap: 14px;
+        align-items: center;
+        margin: 10px 0;
+        font-size: 0.92rem;
+      }
+      @media (max-width: 720px) {
+        .bench-bar-row {
+          grid-template-columns: 1fr;
+          gap: 6px;
+        }
+      }
+      .bar-track {
+        height: 14px;
+        border-radius: 999px;
+        background: var(--bar-track);
+        overflow: hidden;
+      }
+      .bar-fill-tensa {
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, var(--accent), #f0956a);
+      }
+      .bar-fill-metal {
+        height: 100%;
+        border-radius: 999px;
+        background: linear-gradient(90deg, var(--metal), #4da3ff);
+      }
+      .bar-fill-pt {
+        height: 100%;
+        border-radius: 999px;
+        background: var(--ink-3);
+        opacity: 0.65;
+      }
+      .win-pill {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 700;
+        background: var(--cuda-soft);
+        color: var(--cuda);
+      }
+      .gap-pill {
+        display: inline-block;
+        padding: 2px 9px;
+        border-radius: 999px;
+        font-size: 0.78rem;
+        font-weight: 600;
+        background: var(--amber-soft);
+        color: var(--amber);
+      }
+      .table-wrap {
+        width: 100%;
+        overflow-x: auto;
+      }
+      table.bench-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 0.92rem;
+      }
+      table.bench-table th,
+      table.bench-table td {
+        padding: 12px 14px;
+        border-bottom: 1px solid var(--border);
+        text-align: left;
+      }
+      table.bench-table th {
+        color: var(--ink-2);
+        font-weight: 600;
+        font-size: 0.82rem;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      table.bench-table td.num,
+      table.bench-table th.num {
+        text-align: right;
+        font-variant-numeric: tabular-nums;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <div class="wrap nav">
+        <div class="brand-group">
+          <a class="brand" href="index.html">
+            <svg width="26" height="26" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+              <rect width="32" height="32" rx="8" fill="#D97757" />
+              <path d="M9 11h14M16 11v12M11.5 17.5h9" stroke="#FFFFFF" stroke-width="2.5" stroke-linecap="round" />
+            </svg>
+            <span>tensa</span>
+          </a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.9.0</a>
+        </div>
+        <nav class="nav-links" aria-label="Primary">
+          <a href="index.html" data-i18n="nav_overview">Overview</a>
+          <a href="inference.html" data-i18n="nav_inference">Inference</a>
+          <a href="training.html" data-i18n="nav_training">Training</a>
+          <a href="benchmarks.html" class="nav-active" data-i18n="nav_bench">Benchmarks</a>
+          <a href="api.html" data-i18n="nav_api">API &amp; CLI</a>
+          <a href="https://github.com/tyrchen/tensa/releases" target="_blank" rel="noreferrer" data-i18n="nav_rel">Releases</a>
+          <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub</a>
+        </nav>
+        <div class="nav-actions">
+          <button class="pill-btn" id="langBtn" type="button">中文</button>
+          <button class="pill-btn" id="themeBtn" type="button">Dark</button>
+        </div>
+      </div>
+      <nav class="mobile-nav" aria-label="Mobile navigation">
+        <a href="index.html" data-i18n="nav_overview">Overview</a>
+        <a href="inference.html" data-i18n="nav_inference">Inference</a>
+        <a href="training.html" data-i18n="nav_training">Training</a>
+        <a href="benchmarks.html" class="nav-active" data-i18n="nav_bench">Benchmarks</a>
+        <a href="api.html" data-i18n="nav_api">API &amp; CLI</a>
+      </nav>
+    </header>
+
+    <main>
+      <!-- ==================== HERO ==================== -->
+      <section class="hero-stage">
+        <div class="wrap">
+          <div class="hero-inner">
+            <div class="hero-kicker">
+              <span class="kicker-dot" aria-hidden="true"></span>
+              <span data-i18n="b_kicker">Measured on Apple M5 Pro (64 GB) · Tensa (Metal 4 NAX + Fused Training) vs PyTorch 2.16.0</span>
+            </div>
+            <h1 data-i18n="b_title">
+              Tensa vs PyTorch 2.16.<br />
+              <span class="hero-accent">9/9 Metal Wins, Up to 10.6× Faster.</span>
+            </h1>
+            <p class="hero-lead" data-i18n="b_lead">
+              Identical FP32 model architectures, shapes, batch sizes, AdamW optimizers, and strict device synchronization (<code>dev.flush()</code> vs <code>torch.mps.synchronize()</code>) across 9 core training &amp; kernel workloads on Apple M5 Pro (best-of-6 symmetric alternating runs). Pure-Rust tensa now sweeps all 9/9 Metal workloads against PyTorch 2.16.0 MPS (1.06×–18.0× faster, 3.9×–10.6× faster than v0.9.0) with 39%–53% lower peak memory.
+            </p>
+            <div class="hero-actions">
+              <a class="btn-primary" href="#metal-table" data-i18n="b_cta1">Metal / MPS Comparison</a>
+              <a class="btn-secondary" href="#cpu-table" data-i18n="b_cta2">CPU Comparison</a>
+              <a class="btn-secondary" href="#reproduce" data-i18n="b_cta3">Reproduce Locally</a>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== 4 HEADLINE METRICS ==================== -->
+      <section class="stage stage-alt">
+        <div class="wrap">
+          <div class="grid-4">
+            <div class="card">
+              <span class="badge badge-accent">COLD START → 1ST BACKWARD</span>
+              <p class="kpi-num">18.0×</p>
+              <p class="kpi-label" data-i18n="k1_l">Faster Process Cold Start</p>
+              <p class="kpi-sub" data-i18n="k1_s">32.2 ms native Rust binary vs 578.9 ms Python + PyTorch 2.16 import &amp; MPS init</p>
+            </div>
+            <div class="card">
+              <span class="badge badge-metal">METAL 4 NAX FP32 GEMM</span>
+              <p class="kpi-num">7.10 <span style="font-size:0.5em;font-weight:600;color:var(--ink-2)">TFLOP/s</span></p>
+              <p class="kpi-label" data-i18n="k2_l">Beats PyTorch MPS (2048³ &amp; 1024³)</p>
+              <p class="kpi-sub" data-i18n="k2_s">2.42 ms (7.10 TFLOP/s) vs PyTorch MPS 2.57 ms (6.69 TFLOP/s); 2.80× faster than v0.9.0</p>
+            </div>
+            <div class="card">
+              <span class="badge badge-cuda">END-TO-END GPU TRAINING</span>
+              <p class="kpi-num">9 / 9</p>
+              <p class="kpi-label" data-i18n="k3_l">Metal Workloads Beat PyTorch MPS</p>
+              <p class="kpi-sub" data-i18n="k3_s">DiT 1.72× (3.10 vs 5.35 ms), Audio CTC 1.79× (1.21 vs 2.16 ms), PINN 2.14× (0.49 vs 1.05 ms), LLM 1.21×–1.33×</p>
+            </div>
+            <div class="card">
+              <span class="badge badge-accent">ZERO-LEAK ALLOCATOR REUSE</span>
+              <p class="kpi-num">95.5%</p>
+              <p class="kpi-label" data-i18n="k4_l">Pool Reuse &amp; 39%–53% Lower Peak RAM</p>
+              <p class="kpi-sub" data-i18n="k4_s">Metal peak live 696 MiB (was 1,137 MiB, 93.7% reuse); CPU peak 421 MiB (was 891 MiB, 95.5% reuse)</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== VISUAL BARS: WHERE TENSA LEADS ==================== -->
+      <section class="stage">
+        <div class="wrap">
+          <div class="section-head">
+            <span class="eyebrow" data-i18n="v_eyebrow">KEY ADVANTAGES</span>
+            <h2 data-i18n="v_title">Zero-Python Startup, JIT Fusion &amp; Higher-Order CPU AD</h2>
+            <p data-i18n="v_desc">Lower latency is better for cold start; higher throughput is better for kernels and steps/s.</p>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <h3 data-i18n="bar1_h">Cold-Start Time to First Backward Pass (ms, lower is better)</h3>
+              <div class="bench-bar-row">
+                <strong>tensa (Rust)</strong>
+                <div class="bar-track"><div class="bar-fill-tensa" style="width: 5.6%"></div></div>
+                <span class="mono">32.2 ms</span>
+              </div>
+              <div class="bench-bar-row">
+                <span>PyTorch 2.16.0 (Python)</span>
+                <div class="bar-track"><div class="bar-fill-pt" style="width: 100%"></div></div>
+                <span class="mono">578.9 ms</span>
+              </div>
+              <p class="kpi-sub" data-i18n="bar1_sub">18.0× faster cold start — zero interpreter boot, zero dynamic library search storm, ideal for serverless / local CLI &amp; Studio training jobs.</p>
+            </div>
+
+            <div class="card">
+              <h3 data-i18n="bar2_h">8-Op Elementwise Chain Bandwidth (1M FP32, GB/s, higher is better)</h3>
+              <div class="bench-bar-row">
+                <strong>tensa JIT (Metal)</strong>
+                <div class="bar-track"><div class="bar-fill-metal" style="width: 100%"></div></div>
+                <span class="mono">94.6 GB/s</span>
+              </div>
+              <div class="bench-bar-row">
+                <span>PyTorch Eager (MPS)</span>
+                <div class="bar-track"><div class="bar-fill-pt" style="width: 36.3%"></div></div>
+                <span class="mono">34.3 GB/s</span>
+              </div>
+              <div class="bench-bar-row">
+                <strong>tensa JIT (CPU)</strong>
+                <div class="bar-track"><div class="bar-fill-tensa" style="width: 30.6%"></div></div>
+                <span class="mono">29.0 GB/s</span>
+              </div>
+              <div class="bench-bar-row">
+                <span>PyTorch Eager (CPU)</span>
+                <div class="bar-track"><div class="bar-fill-pt" style="width: 18.3%"></div></div>
+                <span class="mono">17.3 GB/s</span>
+              </div>
+              <p class="kpi-sub" data-i18n="bar2_sub">tensa-graph fuses all 8 ops into 1 parameterized Metal MSL / L1-tiled CPU kernel with zero dynamic-shape recompilation (2.76× faster on Metal, 1.67× on CPU).</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== METAL / MPS FULL TABLE ==================== -->
+      <section class="stage stage-alt" id="metal-table">
+        <div class="wrap">
+          <div class="section-head">
+            <span class="eyebrow">APPLE SILICON METAL VS PYTORCH MPS</span>
+            <h2 data-i18n="mt_title">GPU Training &amp; Kernel Comparison (Apple M5 Pro)</h2>
+            <p data-i18n="mt_desc">All workloads run in FP32 with identical weights/shapes, warmup iterations, and strict end-of-step GPU synchronization.</p>
+          </div>
+          <div class="card table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th data-i18n="th_bench">Benchmark</th>
+                  <th class="num" data-i18n="th_t_ms">tensa Metal (ms)</th>
+                  <th class="num" data-i18n="th_p_ms">PyTorch MPS (ms)</th>
+                  <th class="num" data-i18n="th_t_tp">tensa Throughput</th>
+                  <th class="num" data-i18n="th_p_tp">PyTorch Throughput</th>
+                  <th class="num" data-i18n="th_ratio">Relative</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>Cold Start → 1st Backward</strong></td>
+                  <td class="num mono">32.2</td>
+                  <td class="num mono">578.9</td>
+                  <td class="num mono">—</td>
+                  <td class="num mono">—</td>
+                  <td class="num"><span class="win-pill">18.0× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Fused 8-Op Chain (1M FP32)</strong></td>
+                  <td class="num mono">0.133</td>
+                  <td class="num mono">0.367</td>
+                  <td class="num mono">94.6 GB/s</td>
+                  <td class="num mono">34.3 GB/s</td>
+                  <td class="num"><span class="win-pill">2.76× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>2nd-Order PDE PINN (N=64, 2×32 tanh MLP)</strong></td>
+                  <td class="num mono">0.492</td>
+                  <td class="num mono">1.054</td>
+                  <td class="num mono">2,032 steps/s</td>
+                  <td class="num mono">949 steps/s</td>
+                  <td class="num"><span class="win-pill">2.14× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Audio CTC ASR (B=8, mel=80, T=128, D=256)</strong></td>
+                  <td class="num mono">1.21</td>
+                  <td class="num mono">2.16</td>
+                  <td class="num mono">845,559 fr/s</td>
+                  <td class="num mono">473,022 fr/s</td>
+                  <td class="num"><span class="win-pill">1.79× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>2D DiT Flow Matching 4L (B=8, 3×32×32, D=256)</strong></td>
+                  <td class="num mono">3.10</td>
+                  <td class="num mono">5.35</td>
+                  <td class="num mono">2,577 img/s</td>
+                  <td class="num mono">1,497 img/s</td>
+                  <td class="num"><span class="win-pill">1.72× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Causal Transformer 4L (B=4, S=128, D=256, AdamW)</strong></td>
+                  <td class="num mono">3.69</td>
+                  <td class="num mono">4.92</td>
+                  <td class="num mono">138,636 tok/s</td>
+                  <td class="num mono">104,068 tok/s</td>
+                  <td class="num"><span class="win-pill">1.33× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Causal Transformer 4L (B=4, S=256, D=512, AdamW)</strong></td>
+                  <td class="num mono">17.16</td>
+                  <td class="num mono">20.84</td>
+                  <td class="num mono">59,686 tok/s</td>
+                  <td class="num mono">49,148 tok/s</td>
+                  <td class="num"><span class="win-pill">1.21× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>FP32 GEMM (1024×1024×1024)</strong></td>
+                  <td class="num mono">0.451</td>
+                  <td class="num mono">0.526</td>
+                  <td class="num mono">4.76 TFLOP/s</td>
+                  <td class="num mono">4.08 TFLOP/s</td>
+                  <td class="num"><span class="win-pill">1.17× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>FP32 GEMM (2048×2048×2048)</strong></td>
+                  <td class="num mono">2.421</td>
+                  <td class="num mono">2.568</td>
+                  <td class="num mono">7.10 TFLOP/s</td>
+                  <td class="num mono">6.69 TFLOP/s</td>
+                  <td class="num"><span class="win-pill">1.06× faster</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="kpi-sub" style="margin-top: 14px" data-i18n="mt_note">
+            All 9/9 generic dynamic-graph <code>tensa-nn</code> FP32 Metal workloads now beat PyTorch 2.16.0 MPS (3.9×–10.6× faster than v0.9.0 baseline: DiT 33.03→3.10 ms, Transformer S=256 146.26→17.16 ms, Transformer S=128 28.56→3.69 ms, Audio CTC 5.97→1.21 ms, PINN 1.94→0.49 ms, GEMM 2048³ 6.79→2.42 ms) via Metal 4 NAX cooperative matmul (32×32/64×64/64×128), zero-transpose <code>[B,S,H,D]</code> strided attention, zero-barrier register-cached SIMD RMSNorm/LayerNorm/Softmax, 2D coalesced column reductions, fused AdamW/SwiGLU/adaLN-Zero/Linear+Bias, and RAW/WAW/WAR hazard-tracked concurrent Metal 4 batches.
+          </p>
+        </div>
+      </section>
+
+      <!-- ==================== CPU FULL TABLE ==================== -->
+      <section class="stage" id="cpu-table">
+        <div class="wrap">
+          <div class="section-head">
+            <span class="eyebrow">MULTI-CORE CPU (ACCELERATE AMX + FAER 0.24 + SIMD)</span>
+            <h2 data-i18n="ct_title">CPU Training &amp; Kernel Comparison (Apple M5 Pro)</h2>
+            <p data-i18n="ct_desc">tensa-cpu combines Apple Accelerate AMX, pure-Rust faer 0.24, and hoisted-branch NEON/AVX SIMD without any Python runtime.</p>
+          </div>
+          <div class="card table-wrap">
+            <table class="bench-table">
+              <thead>
+                <tr>
+                  <th data-i18n="th_bench">Benchmark</th>
+                  <th class="num" data-i18n="th_tc_ms">tensa CPU (ms)</th>
+                  <th class="num" data-i18n="th_pc_ms">PyTorch CPU (ms)</th>
+                  <th class="num" data-i18n="th_t_tp">tensa Throughput</th>
+                  <th class="num" data-i18n="th_p_tp">PyTorch Throughput</th>
+                  <th class="num" data-i18n="th_ratio">Relative</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><strong>2nd-Order PDE PINN (N=64, 2×32 tanh MLP)</strong></td>
+                  <td class="num mono">0.136</td>
+                  <td class="num mono">0.252</td>
+                  <td class="num mono">7,369 steps/s</td>
+                  <td class="num mono">3,972 steps/s</td>
+                  <td class="num"><span class="win-pill">1.86× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Fused 8-Op Chain (1M FP32)</strong></td>
+                  <td class="num mono">0.434</td>
+                  <td class="num mono">0.727</td>
+                  <td class="num mono">29.0 GB/s</td>
+                  <td class="num mono">17.3 GB/s</td>
+                  <td class="num"><span class="win-pill">1.67× faster</span></td>
+                </tr>
+                <tr>
+                  <td><strong>FP32 GEMM (1024×1024×1024)</strong></td>
+                  <td class="num mono">1.185</td>
+                  <td class="num mono">1.180</td>
+                  <td class="num mono">1.812 TFLOP/s</td>
+                  <td class="num mono">1.820 TFLOP/s</td>
+                  <td class="num"><span class="win-pill">1.00× parity</span></td>
+                </tr>
+                <tr>
+                  <td><strong>FP32 GEMM (2048×2048×2048)</strong></td>
+                  <td class="num mono">9.258</td>
+                  <td class="num mono">9.128</td>
+                  <td class="num mono">1.856 TFLOP/s</td>
+                  <td class="num mono">1.882 TFLOP/s</td>
+                  <td class="num"><span class="win-pill">0.99× parity</span></td>
+                </tr>
+                <tr>
+                  <td><strong>Causal Transformer 4L (B=4, S=256, D=512, AdamW)</strong></td>
+                  <td class="num mono">80.20</td>
+                  <td class="num mono">78.98</td>
+                  <td class="num mono">12,768 tok/s</td>
+                  <td class="num mono">12,965 tok/s</td>
+                  <td class="num"><span class="win-pill">0.98× parity</span></td>
+                </tr>
+                <tr>
+                  <td>Causal Transformer 4L (B=4, S=128, D=256, AdamW)</td>
+                  <td class="num mono">22.55</td>
+                  <td class="num mono">20.53</td>
+                  <td class="num mono">22,705 tok/s</td>
+                  <td class="num mono">24,937 tok/s</td>
+                  <td class="num"><span class="gap-pill">0.91×</span></td>
+                </tr>
+                <tr>
+                  <td>Audio CTC ASR (B=8, mel=80, T=128, D=256)</td>
+                  <td class="num mono">5.86</td>
+                  <td class="num mono">4.82</td>
+                  <td class="num mono">174,606 fr/s</td>
+                  <td class="num mono">212,233 fr/s</td>
+                  <td class="num"><span class="gap-pill">0.82×</span></td>
+                </tr>
+                <tr>
+                  <td>2D DiT Flow Matching 4L (B=8, 3×32×32, D=256)</td>
+                  <td class="num mono">27.70</td>
+                  <td class="num mono">17.90</td>
+                  <td class="num mono">288.8 img/s</td>
+                  <td class="num mono">446.8 img/s</td>
+                  <td class="num"><span class="gap-pill">0.65×</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== ANALYSIS & REPRODUCE ==================== -->
+      <section class="stage stage-alt" id="reproduce">
+        <div class="wrap">
+          <div class="grid-2">
+            <div class="card">
+              <h3 data-i18n="an_h">First-Principles Engineering Breakthroughs (Phases 1–4)</h3>
+              <ul>
+                <li data-i18n="an_1"><strong>9/9 Metal sweep (3.9×–10.6× over v0.9.0)</strong>: Replaced 32×32 simdgroup GEMM (2.53 TF) with Apple Metal 4 NAX hardware cooperative matmul (32×32, 64×64, 64×128 tiles + zero-predication interior loops + <code>cT.store(tC)</code>, reaching <strong>7.10 TFLOP/s</strong>), wired dependency-tracked RAW/WAW/WAR concurrent Metal 4 batches, and flattened N-D <code>Linear</code> + bias epilogues into single 2D GEMMs.</li>
+                <li data-i18n="an_2"><strong>Zero-transpose attention &amp; zero-barrier SIMD fusion</strong>: Added direct <code>[B,S,H,D]</code> strided NAX / AMX / CUDA attention (<code>sdpa_bshd</code>, eliminating 32 transpose copies per 4L step), single-simdgroup register-cached 0-barrier RMSNorm / LayerNorm / CausalSoftmax / SoftmaxBwd, 2D coalesced column reductions, <code>float4</code> vectorized SwiGLU / AdaLN-Zero / Unary / Binary, and single-pass fused AdamW.</li>
+                <li data-i18n="an_3"><strong>CPU &amp; memory breakthroughs</strong>: 2.8×–4.5× CPU training speedup (Transformer S=256 224→80 ms parity with PyTorch, PINN 1.86× faster, 8-Op JIT 1.67× faster), eager autograd gradient release + 1 GiB pool cap driving 93.7%–95.5% buffer reuse and cutting peak memory by 39%–53%.</li>
+              </ul>
+            </div>
+
+            <div class="card">
+              <h3 data-i18n="rep_h">Reproduce These Exact Numbers Locally</h3>
+              <p class="kpi-sub" data-i18n="rep_sub">Requires Rust stable and <code>uv</code> (zero global Python environment mutation). Raw measured JSON is checked into <code>benchmarks/results/m5_pro_tensa_vs_pytorch.json</code>.</p>
+              <div class="code-card" style="margin-top: 12px">
+                <div class="code-head">
+                  <span class="mono">Shell</span>
+                  <button class="copy-btn" type="button" data-copy="reproCmd" data-i18n="copy">Copy</button>
+                </div>
+                <pre><code id="reproCmd"># 1. Run tensa --release (CPU + Metal)
+cargo run --release -p tensa-vision-train \
+  --example tensa_vs_pytorch_bench \
+  -- --json-out benchmarks/results/tensa_raw.json
+
+# 2. Run PyTorch 2.16 (CPU + MPS) &amp; merge JSON report
+uv run --with torch --with numpy python3 benchmarks/tensa_vs_pytorch.py \
+  --tensa-json benchmarks/results/tensa_raw.json \
+  --tensa-bin target/release/examples/tensa_vs_pytorch_bench \
+  --out benchmarks/results/m5_pro_tensa_vs_pytorch.json</code></pre>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer>
+      <div class="wrap foot">
+        <span>tensa · Pure-Rust Single-Device GPU &amp; CPU Inference + Training</span>
+        <span>
+          <a href="index.html" data-i18n="nav_overview">Overview</a> ·
+          <a href="training.html" data-i18n="nav_training">Training</a> ·
+          <a href="benchmarks.html" data-i18n="nav_bench">Benchmarks</a> ·
+          <a href="https://github.com/tyrchen/tensa" target="_blank" rel="noreferrer">GitHub</a>
+        </span>
+      </div>
+    </footer>
+
+    <script src="assets/site.js"></script>
+    <script>
+      window.initTensaSite({
+        nav_overview: "概览",
+        nav_inference: "推理",
+        nav_training: "训练",
+        nav_bench: "性能基准",
+        nav_api: "API 与 CLI",
+        nav_rel: "版本发布",
+        copy: "复制",
+        b_kicker: "Apple M5 Pro (64 GB) 实机测量 · Tensa (Metal 4 NAX + 全融合训练) vs PyTorch 2.16.0",
+        b_title: "Tensa vs PyTorch 2.16。<br /><span class=\"hero-accent\">Metal 9/9 全胜，较初版提速高达 10.6×。</span>",
+        b_lead: "在同一台 Apple M5 Pro 上以完全相同的 FP32 模型结构、张量形状、Batch、AdamW 优化器与严格设备同步（<code>dev.flush()</code> 对比 <code>torch.mps.synchronize()</code>），经 6 轮对称交替实测：纯 Rust tensa 在 Apple Metal 上 9/9 全项目超越 PyTorch 2.16.0 MPS（快 1.06×–18.0×，较 v0.9.0 提速 3.9×–10.6×），同时峰值显存/内存降低 39%–53%。",
+        b_cta1: "Metal / MPS 对比表",
+        b_cta2: "CPU 对比表",
+        b_cta3: "本地一键复现",
+        k1_l: "冷启动到首步反向加速",
+        k1_s: "原生 Rust 二进制 32.2 ms 对比 Python + PyTorch 2.16 启动与 MPS 初始化 578.9 ms",
+        k2_l: "FP32 矩阵算力超越 PyTorch MPS",
+        k2_s: "2048³ GEMM：2.42 ms（7.10 TFLOP/s）对比 PyTorch MPS 2.57 ms（6.69 TFLOP/s），较 v0.9.0 提速 2.80×",
+        k3_l: "Metal 全场景全面领先 PyTorch MPS",
+        k3_s: "DiT 快 1.72×（3.10 vs 5.35 ms）、Audio CTC 快 1.79×、PINN 快 2.14×、LLM 快 1.21×–1.33×",
+        k4_l: "零泄漏内存池复用率与峰值显存降幅",
+        k4_s: "Metal 峰值显存 696 MiB（原 1,137 MiB，复用率 93.7%）；CPU 峰值 421 MiB（原 891 MiB，复用率 95.5%）",
+        v_eyebrow: "核心优势亮点",
+        v_title: "零 Python 冷启动、参数化 JIT 算子融合与 Metal 4 NAX 协同计算",
+        v_desc: "冷启动延迟越低越好；算子带宽与每秒步数越高越好。",
+        bar1_h: "进程冷启动 → 完成首步反向传播（ms，越低越好）",
+        bar1_sub: "18.0× 冷启动优势——无解释器启动与动态库扫描风暴，天然适合本地 CLI、Studio 按需任务与无服务器训练。",
+        bar2_h: "8 算子逐元素融合链有效带宽（1M FP32，GB/s，越高越好）",
+        bar2_sub: "tensa-graph 将 8 个算子融合为单个参数化 Metal MSL / CPU L1 分块核，动态形状零重编译（Metal 快 2.76×，CPU 快 1.67×）。",
+        mt_title: "GPU 训练与算子全量实测对比（Apple M5 Pro Metal vs PyTorch MPS）",
+        mt_desc: "全部场景均为 FP32 同构模型、相同 Warmup 与步数，并在每步末尾强制同步 GPU（对称 6 轮交替最优）。",
+        ct_title: "多核 CPU 训练与算子全量实测对比（Apple M5 Pro）",
+        ct_desc: "tensa-cpu 结合 Apple Accelerate AMX、纯 Rust faer 0.24 与外提分支 NEON/AVX SIMD，零 Python 依赖。",
+        th_bench: "测试场景",
+        th_t_ms: "tensa Metal (ms)",
+        th_p_ms: "PyTorch MPS (ms)",
+        th_tc_ms: "tensa CPU (ms)",
+        th_pc_ms: "PyTorch CPU (ms)",
+        th_t_tp: "tensa 吞吐",
+        th_p_tp: "PyTorch 吞吐",
+        th_ratio: "相对性能",
+        mt_note: "通用动态图 <code>tensa-nn</code> FP32 Metal 全部 9/9 场景均已超越 PyTorch 2.16.0 MPS（较 v0.9.0 提速 3.9×–10.6×：DiT 33.03→3.10 ms、Transformer S=256 146.26→17.16 ms、Transformer S=128 28.56→3.69 ms、Audio CTC 5.97→1.21 ms、PINN 1.94→0.49 ms、GEMM 2048³ 6.79→2.42 ms），核心来自 Metal 4 NAX 协同矩阵核（32×32/64×64/64×128）、零转置 <code>[B,S,H,D]</code> Strided Attention、零屏障寄存器驻留 SIMD RMSNorm/LayerNorm/Softmax、2D 并行分块列归约、融合 AdamW/SwiGLU/adaLN-Zero/Linear+Bias 以及基于 RAW/WAW/WAR 依赖追踪的 Metal 4 并发批执行。",
+        an_h: "第一性原理优化突破总结（Phases 1–4）",
+        an_1: "<strong>Metal 9/9 全胜（较 v0.9.0 提速 3.9×–10.6×）</strong>：将 32×32 simdgroup GEMM（2.53 TF）升级为 Apple Metal 4 NAX 硬件协同矩阵核（32×32/64×64/64×128 分块 + 无分支内循环 + <code>cT.store(tC)</code>，实测 <strong>7.10 TFLOP/s</strong>），引入基于 RAW/WAW/WAR 指针依赖追踪的并发批执行，并将 N-D <code>Linear + Bias</code> 展平融合为单次 2D GEMM。",
+        an_2: "<strong>零转置注意力与零屏障寄存器 SIMD 融合</strong>：实现 <code>[B,S,H,D]</code> 直算 Strided Attention（<code>sdpa_bshd</code>，每步消灭 32 次全张量转置拷贝）、单 simdgroup 零 barrier 寄存器缓存 RMSNorm / LayerNorm / CausalSoftmax / SoftmaxBwd、2D 并行合并列归约、<code>float4</code> 向量化 SwiGLU / AdaLN-Zero / Unary / Binary 与单次就地融合 AdamW。",
+        an_3: "<strong>CPU 与显存效率全面跃升</strong>：CPU 端到端训练提速 2.8×–4.5×（Transformer S=256 从 224→80 ms 追平 PyTorch，PINN 快 1.86×，8-Op JIT 快 1.67×）；反向中间梯度及时释放配合 1 GiB 内存池将复用率推至 93.7%–95.5%，峰值显存/内存下降 39%–53%。",
+        rep_h: "在本地一键复现完全相同的数据",
+        rep_sub: "仅需 Rust stable 与 <code>uv</code>（不污染全局 Python 环境）。完整原始 JSON 已归档于 <code>benchmarks/results/m5_pro_tensa_vs_pytorch.json</code>。"
+      });
+    </script>
+  </body>
+</html>

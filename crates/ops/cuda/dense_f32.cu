@@ -158,28 +158,11 @@ TENSA_KERNEL_BOUNDS(128, 4) f32_gemm(
     }
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ unsigned int tensa_f32_to_tf32(float x) {
-    unsigned int r;
-    asm("cvt.rna.tf32.f32 %0, %1;" : "=r"(r) : "f"(x));
-    return r;
-}
-
-__device__ __forceinline__ void tensa_mma_m16n8k8_tf32(
-    float& d0, float& d1, float& d2, float& d3,
-    unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
-    unsigned int b0, unsigned int b1
-) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
-        : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-    );
-}
-
-// High-throughput SM80+ TF32 Tensor Core FP32 GEMM (156 TFLOPS on A100 vs 19.5 TFLOPS scalar):
-// 64x64x16 double-buffered (4 warps = 2x2 warps, each computing 32x32 via 8x mma.m16n8k8.tf32).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
+// High-throughput Tensor Core FP32 GEMM:
+// - SM80+ (Ampere/Ada/Hopper): TF32 Tensor Core 64x64x16 double-buffered (156 TFLOPS on A100).
+// - SM75  (Turing, e.g. Tesla T4): native FP16 Tensor Core 64x64x32 with FP32 accumulation
+//         (65 TFLOPS on T4 vs 8.1 TFLOPS scalar).
 // Grid: (ceil(N / 64), ceil(M / 64), 1), Block: (128, 1, 1).
 TENSA_KERNEL_BOUNDS(128, 4) f32_gemm_nax(
     TENSA_GRID_PARAM,
@@ -192,6 +175,7 @@ TENSA_KERNEL_BOUNDS(128, 4) f32_gemm_nax(
     uint n_dim,
     uint has_bias
 ) {
+#if __CUDA_ARCH__ >= 800
     constexpr uint BM = 64u;
     constexpr uint BN = 64u;
     constexpr uint BK = 16u;
@@ -329,8 +313,118 @@ TENSA_KERNEL_BOUNDS(128, 4) f32_gemm_nax(
             }
         }
     }
+#else
+    constexpr uint BM = 64u;
+    constexpr uint BN = 64u;
+    constexpr uint BK = 32u;
+    constexpr uint K_PAD = 36u;
+
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint row0 = tgid.y * BM;
+    const uint col0 = tgid.x * BN;
+    if (row0 >= m_dim || col0 >= n_dim) return;
+
+    const uint tid = thread_index_in_threadgroup();
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint wm = warp_id >> 1;
+    const uint wn = warp_id & 1u;
+    const uint gid = lane >> 2;
+    const uint tid4 = lane & 3u;
+
+    __shared__ ushort sA[BM * K_PAD];
+    __shared__ ushort sB[BN * K_PAD];
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int r = 0; r < 4; ++r)
+                acc[mi][ni][r] = 0.f;
+
+    const uint r_load = tid >> 2;        // 0..31
+    const uint c_off = (tid & 3u) << 3;  // 0, 8, 16, 24
+
+    for (uint k0 = 0u; k0 < k_dim; k0 += BK) {
+#pragma unroll
+        for (uint s = 0u; s < 2u; ++s) {
+            const uint ra = r_load + s * 32u;
+            const uint gr = row0 + ra;
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint gk = k0 + c_off + i;
+                sA[ra * K_PAD + c_off + i] = (gr < m_dim && gk < k_dim)
+                    ? tensa_f32_to_tc_smem(__ldg(x + static_cast<ulong>(gr) * k_dim + gk))
+                    : 0u;
+            }
+            const uint gc = col0 + ra;
+#pragma unroll
+            for (uint i = 0u; i < 8u; ++i) {
+                const uint gk = k0 + c_off + i;
+                sB[ra * K_PAD + c_off + i] = (gc < n_dim && gk < k_dim)
+                    ? tensa_f32_to_tc_smem(__ldg(w + static_cast<ulong>(gc) * k_dim + gk))
+                    : 0u;
+            }
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (uint kk = 0u; kk < BK; kk += 16u) {
+            const uint c0 = kk + tid4 * 2u;
+            const uint c1 = c0 + 8u;
+            uint af[2][4];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const ushort* ap0 = sA + (wm * 32u + static_cast<uint>(mi) * 16u + gid) * K_PAD;
+                const ushort* ap1 = sA + (wm * 32u + static_cast<uint>(mi) * 16u + gid + 8u) * K_PAD;
+                af[mi][0] = tensa_pack_bf16x2(ap0[c0], ap0[c0 + 1u]);
+                af[mi][1] = tensa_pack_bf16x2(ap1[c0], ap1[c0 + 1u]);
+                af[mi][2] = tensa_pack_bf16x2(ap0[c1], ap0[c1 + 1u]);
+                af[mi][3] = tensa_pack_bf16x2(ap1[c1], ap1[c1 + 1u]);
+            }
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const ushort* bp = sB + (wn * 32u + static_cast<uint>(ni) * 8u + gid) * K_PAD;
+                const uint bf[2] = {
+                    tensa_pack_bf16x2(bp[c0], bp[c0 + 1u]),
+                    tensa_pack_bf16x2(bp[c1], bp[c1 + 1u]),
+                };
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    tensa_mma_m16n8k16_tc(acc[mi][ni], af[mi], bf, acc[mi][ni]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const uint gr_lo = row0 + wm * 32u + static_cast<uint>(mi) * 16u + gid;
+        const uint gr_hi = gr_lo + 8u;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const uint gc0_out = col0 + wn * 32u + static_cast<uint>(ni) * 8u + tid4 * 2u;
+            const uint gc1_out = gc0_out + 1u;
+            const float bv0 = (has_bias != 0u && gc0_out < n_dim) ? __ldg(bias + gc0_out) : 0.f;
+            const float bv1 = (has_bias != 0u && gc1_out < n_dim) ? __ldg(bias + gc1_out) : 0.f;
+            if (gr_lo < m_dim) {
+                float* dst = y + static_cast<ulong>(gr_lo) * static_cast<ulong>(n_dim);
+                if (gc0_out < n_dim) dst[gc0_out] = acc[mi][ni][0] + bv0;
+                if (gc1_out < n_dim) dst[gc1_out] = acc[mi][ni][1] + bv1;
+            }
+            if (gr_hi < m_dim) {
+                float* dst = y + static_cast<ulong>(gr_hi) * static_cast<ulong>(n_dim);
+                if (gc0_out < n_dim) dst[gc0_out] = acc[mi][ni][2] + bv0;
+                if (gc1_out < n_dim) dst[gc1_out] = acc[mi][ni][3] + bv1;
+            }
+        }
+    }
+#endif
 }
-#endif  // __CUDA_ARCH__ >= 800
+#endif  // __CUDA_ARCH__ >= 750
 
 // High-bandwidth Affine Q8 FP32 Matvec (M == 1): 2 rows/warp = 8 rows/block.
 // Parallel across K groups with uint2 (8B) weight loads + float4x2 x loads (100% active lanes).

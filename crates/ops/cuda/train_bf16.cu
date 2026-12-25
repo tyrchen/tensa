@@ -1110,42 +1110,6 @@ TENSA_KERNEL bf16_gemv_nn_smallk_vec4(
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
 
-#if __CUDA_ARCH__ < 800
-// Block-level exact power-of-2 exponent scaler for SM75 FP16 Tensor Core backward GEMMs:
-// shifts small BF16 gradients (e.g. 1e-5 in GRPO layer-0 backward, which would otherwise fall
-// into FP16 subnormals < 6.1e-5) into FP16 normal range (~[2^0, 2^10]) with zero mantissa
-// rounding error, giving Turing FP16 Tensor Cores full BF16 dynamic range + 10-bit precision.
-__device__ __forceinline__ void tensa_sm75_pow2_scale(
-    float tile_max,
-    float& scale,
-    float& inv_scale
-) {
-    if (tile_max <= 0.0f || !isfinite(tile_max)) {
-        scale = 1.0f;
-        inv_scale = 1.0f;
-        return;
-    }
-    int exp_v = static_cast<int>((__float_as_uint(tile_max) >> 23) & 0xffu) - 127;
-    int shift = 6 - exp_v;
-    shift = max(-60, min(60, shift));
-    scale = __uint_as_float(static_cast<uint>(shift + 127) << 23);
-    inv_scale = __uint_as_float(static_cast<uint>((-shift) + 127) << 23);
-}
-
-// 4-warp (128-thread) CTA max reduction using a 4-float shared scratch array.
-__device__ __forceinline__ float tensa_sm75_block_max4(
-    float local_max,
-    uint warp_id,
-    uint lane,
-    float* s_wmax
-) {
-    float wm = simd_max(local_max);
-    if (lane == 0u) s_wmax[warp_id] = wm;
-    __syncthreads();
-    return fmaxf(fmaxf(s_wmax[0], s_wmax[1]), fmaxf(s_wmax[2], s_wmax[3]));
-}
-#endif
-
 // Generic SM75+ Tensor Core MMA core for `sA[BM][BK_PAD]` and `sB_T[BN][BK_PAD]` (both row-major
 // in K, storing BF16 on SM80+ or clamped FP16 on SM75, padded to eliminate SMEM bank conflicts).
 // 4 warps = 2x2 warp layout, each warp computing `(M_TILES * 16) x 32` across `BK = 32`.
@@ -3345,4 +3309,126 @@ TENSA_KERNEL swiglu_bwd_bf16(
     const float dsilu = sig * (1.0f + g * (1.0f - sig));
     d_gate[gid] = f32_to_bf16(d * u * dsilu);
     d_up[gid] = f32_to_bf16(d * silu);
+}
+
+// ============================================================================
+// 12. Full-Parameter Weight Gradient Kernels (M0-PR2, `clade:DES-497`)
+//     Zero-atomic deterministic FP32 reductions for RMSNorm dW, Bias dB,
+//     and Embedding scatter-add dTable.
+// ============================================================================
+
+struct BiasBwdParams {
+    uint rows;
+    uint cols;
+    float beta;
+    uint _pad;
+};
+
+struct EmbedBwdParams {
+    uint seq_len;
+    uint embed_dim;
+    uint vocab_size;
+    float scale;
+};
+
+TENSA_KERNEL rmsnorm_inv_rms_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    float* inv_rms_out,
+    const RmsNormBwdParams p
+) {
+    const uint s = threadgroup_position_in_grid().y;
+    if (s >= p.s) return;
+    const uint tid = thread_index_in_threadgroup();
+    const ulong base = static_cast<ulong>(s) * p.d;
+    float sq = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float xv = bf16_to_f32(__ldg(x + base + i));
+        sq = fmaf(xv, xv, sq);
+    }
+    __shared__ float sg_buf[8];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    float ss = simd_sum(sq);
+    if (lane == 0u) sg_buf[sg] = ss;
+    __syncthreads();
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_rms_out[s] = rsqrtf(tot / static_cast<float>(p.d) + p.eps);
+        }
+    }
+}
+
+TENSA_KERNEL rmsnorm_bwd_dw_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const bf16_t* dy,
+    const float* inv_rms,
+    float* dw_f32,
+    const RmsNormBwdParams p
+) {
+    const uint j = threadgroup_position_in_grid().x;
+    if (j >= p.d) return;
+    const uint tid = thread_index_in_threadgroup();
+    float acc = 0.0f;
+    for (uint r = tid; r < p.s; r += 64u) {
+        const ulong idx = static_cast<ulong>(r) * p.d + j;
+        const float xv = bf16_to_f32(__ldg(x + idx));
+        const float dyv = bf16_to_f32(__ldg(dy + idx));
+        acc = fmaf(dyv * xv, __ldg(inv_rms + r), acc);
+    }
+    __shared__ float sg_buf[2];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    float ss = simd_sum(acc);
+    if (lane == 0u) sg_buf[sg] = ss;
+    __syncthreads();
+    if (tid == 0u) {
+        const float tot = sg_buf[0] + sg_buf[1];
+        dw_f32[j] = (p.beta == 0.0f) ? tot : fmaf(p.beta, dw_f32[j], tot);
+    }
+}
+
+TENSA_KERNEL bias_bwd_f32(
+    TENSA_GRID_PARAM,
+    const bf16_t* dy,
+    float* db_f32,
+    const BiasBwdParams p
+) {
+    const uint c = threadgroup_position_in_grid().x;
+    if (c >= p.cols) return;
+    const uint tid = thread_index_in_threadgroup();
+    float acc = 0.0f;
+    for (uint r = tid; r < p.rows; r += 64u) {
+        acc += bf16_to_f32(__ldg(dy + static_cast<ulong>(r) * p.cols + c));
+    }
+    __shared__ float sg_buf[2];
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    float ss = simd_sum(acc);
+    if (lane == 0u) sg_buf[sg] = ss;
+    __syncthreads();
+    if (tid == 0u) {
+        const float tot = sg_buf[0] + sg_buf[1];
+        db_f32[c] = (p.beta == 0.0f) ? tot : fmaf(p.beta, db_f32[c], tot);
+    }
+}
+
+TENSA_KERNEL embed_bwd_scatter_add_f32(
+    TENSA_GRID_PARAM,
+    const int* ids,
+    const bf16_t* dy,
+    float* d_table_f32,
+    const EmbedBwdParams p
+) {
+    const uint d = thread_position_in_grid().x;
+    if (d >= p.embed_dim) return;
+    for (uint s = 0u; s < p.seq_len; ++s) {
+        const int tid = __ldg(ids + s);
+        if (tid >= 0 && static_cast<uint>(tid) < p.vocab_size) {
+            const float g = bf16_to_f32(__ldg(dy + static_cast<ulong>(s) * p.embed_dim + d)) * p.scale;
+            d_table_f32[static_cast<ulong>(static_cast<uint>(tid)) * p.embed_dim + d] += g;
+        }
+    }
 }

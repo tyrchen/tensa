@@ -2903,3 +2903,135 @@ kernel void swiglu_bwd_bf16(
     d_gate[gid] = f32_to_bf16(d * u * dsilu);
     d_up[gid] = f32_to_bf16(d * silu);
 }
+
+// ============================================================================
+// 12. Full-Parameter Weight Gradient Kernels (M0-PR2, `clade:DES-497`)
+//     Zero-atomic deterministic FP32 reductions for RMSNorm dW, Bias dB,
+//     and Embedding scatter-add dTable.
+// ============================================================================
+
+struct BiasBwdParams {
+    uint rows;
+    uint cols;
+    float beta;
+    uint _pad;
+};
+
+struct EmbedBwdParams {
+    uint seq_len;
+    uint embed_dim;
+    uint vocab_size;
+    float scale;
+};
+
+/// Computes per-row inverse RMS `inv_rms[r] = rsqrt(mean(x[r]^2) + eps)` in FP32.
+/// Grid (threadgroups): (1, s, 1), Threadgroup: (256, 1, 1).
+kernel void rmsnorm_inv_rms_bf16(
+    device const bf16_t* x [[buffer(0)]],
+    device float* inv_rms_out [[buffer(1)]],
+    constant RmsNormBwdParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint s = tgid.y;
+    if (s >= p.s) return;
+    size_t base = size_t(s) * size_t(p.d);
+    float sq = 0.0f;
+    for (uint i = tid; i < p.d; i += 256u) {
+        float xv = bf16_to_f32(x[base + i]);
+        sq = fma(xv, xv, sq);
+    }
+    threadgroup float sg_buf[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ss = simd_sum(sq);
+    if (lane == 0u) sg_buf[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_buf[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_rms_out[s] = rsqrt(tot / float(p.d) + p.eps);
+        }
+    }
+}
+
+/// Zero-atomic deterministic RMSNorm weight gradient:
+/// `dw_f32[j] = beta * dw_f32[j] + sum_{r=0..s-1} dy[r, j] * x[r, j] * inv_rms[r]`.
+/// Grid (threadgroups): (d, 1, 1), Threadgroup: (64, 1, 1).
+kernel void rmsnorm_bwd_dw_bf16(
+    device const bf16_t* x [[buffer(0)]],
+    device const bf16_t* dy [[buffer(1)]],
+    device const float* inv_rms [[buffer(2)]],
+    device float* dw_f32 [[buffer(3)]],
+    constant RmsNormBwdParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]
+) {
+    uint j = tgid;
+    if (j >= p.d) return;
+    float acc = 0.0f;
+    for (uint r = tid; r < p.s; r += 64u) {
+        size_t idx = size_t(r) * size_t(p.d) + size_t(j);
+        float xv = bf16_to_f32(x[idx]);
+        float dyv = bf16_to_f32(dy[idx]);
+        acc = fma(dyv * xv, inv_rms[r], acc);
+    }
+    threadgroup float sg_buf[2];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ss = simd_sum(acc);
+    if (lane == 0u) sg_buf[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = sg_buf[0] + sg_buf[1];
+        dw_f32[j] = (p.beta == 0.0f) ? tot : fma(p.beta, dw_f32[j], tot);
+    }
+}
+
+/// Zero-atomic deterministic row-sum bias gradient:
+/// `db_f32[c] = beta * db_f32[c] + sum_{r=0..rows-1} dy[r, c]`.
+/// Grid (threadgroups): (cols, 1, 1), Threadgroup: (64, 1, 1).
+kernel void bias_bwd_f32(
+    device const bf16_t* dy [[buffer(0)]],
+    device float* db_f32 [[buffer(1)]],
+    constant BiasBwdParams& p [[buffer(2)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]]
+) {
+    uint c = tgid;
+    if (c >= p.cols) return;
+    float acc = 0.0f;
+    for (uint r = tid; r < p.rows; r += 64u) {
+        acc += bf16_to_f32(dy[size_t(r) * size_t(p.cols) + size_t(c)]);
+    }
+    threadgroup float sg_buf[2];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ss = simd_sum(acc);
+    if (lane == 0u) sg_buf[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tot = sg_buf[0] + sg_buf[1];
+        db_f32[c] = (p.beta == 0.0f) ? tot : fma(p.beta, db_f32[c], tot);
+    }
+}
+
+/// Zero-atomic deterministic embedding scatter-add backward (column-parallel, coalesced):
+/// `d_table_f32[ids[s], d] += scale * dy[s, d]` for `0 <= ids[s] < vocab_size`.
+/// Grid (threads): (embed_dim, 1, 1), Threadgroup: (min(embed_dim, 256), 1, 1).
+kernel void embed_bwd_scatter_add_f32(
+    device const int* ids [[buffer(0)]],
+    device const bf16_t* dy [[buffer(1)]],
+    device float* d_table_f32 [[buffer(2)]],
+    constant EmbedBwdParams& p [[buffer(3)]],
+    uint d [[thread_position_in_grid]]
+) {
+    if (d >= p.embed_dim) return;
+    for (uint s = 0u; s < p.seq_len; ++s) {
+        int tid = ids[s];
+        if (tid >= 0 && uint(tid) < p.vocab_size) {
+            float g = bf16_to_f32(dy[size_t(s) * size_t(p.embed_dim) + size_t(d)]) * p.scale;
+            d_table_f32[size_t(uint(tid)) * size_t(p.embed_dim) + size_t(d)] += g;
+        }
+    }
+}

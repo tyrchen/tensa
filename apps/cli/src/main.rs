@@ -140,6 +140,19 @@ struct ServeArgs {
     /// table (saves ~12.2 GiB VRAM & ~5 s cold load; default: off).
     #[arg(long, env = "TENSA_PLE_DISK")]
     ple_disk: bool,
+    /// Optional local Gemma 4 Dense (`E2B`/`E4B`/`12B`/`31B`) checkpoint directory (auto-detects
+    /// cached official HuggingFace Gemma 4 instruct snapshots when omitted).
+    #[arg(long, env = "GEMMA4_MODEL_DIR")]
+    gemma4_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/models` and `/v1/runtime/models` for Gemma 4.
+    #[arg(long, default_value = "gemma4")]
+    gemma4_model_id: String,
+    /// Weight quantization for Gemma 4 (`bf16`, `q8`, or `q4`; default: `bf16`).
+    #[arg(long, default_value = "bf16")]
+    gemma4_quant: String,
+    /// Disable Gemma 4 vision tower loading (text-only mode, saves vision VRAM).
+    #[arg(long)]
+    gemma4_no_vision: bool,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,
@@ -658,6 +671,35 @@ enum Command {
     /// Native zero-PyTorch GPU Kokoro-82M-v1.1-zh two-stage fine-tuning (ProsodyPredictor +
     /// Decoder Mel/MultiRes-STFT/MPD+MRD LSGAN).
     KokoroTrain(kokoro_train_cli::KokoroTrainArgs),
+    /// Train a PyTorch `torch.export` (ATen Core IR JSON + Safetensors) model natively on CPU,
+    /// Apple Metal, or NVIDIA CUDA with zero Python runtime.
+    #[cfg(feature = "train")]
+    ImportTrain {
+        /// Path to exported `.tensa_ir.json` graph file.
+        #[arg(long)]
+        ir: PathBuf,
+        /// Optional path to initial `.safetensors` weights (random init when omitted).
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        /// Optional path to write updated `.safetensors` weights after training.
+        #[arg(long)]
+        out_weights: Option<PathBuf>,
+        /// Target compute device (`auto`, `cpu`, `metal`, `cuda`).
+        #[arg(long, default_value = "auto")]
+        device: String,
+        /// Optimizer (`adamw`, `sgd`, `muon`, `lion`).
+        #[arg(long, default_value = "adamw")]
+        optimizer: String,
+        /// Number of optimization steps.
+        #[arg(long, default_value_t = 20)]
+        steps: usize,
+        /// Learning rate.
+        #[arg(long, default_value_t = 1e-2)]
+        lr: f32,
+        /// Deterministic Philox PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
     /// Dataset tools: inspect & clean (`tensa data inspect`), synthesize (`tensa data synth`), or
     /// pre-tokenize into `mmap`-ready `*.tok.safetensors` (`tensa data pack`).
     Data(train::DataArgs),
@@ -1128,6 +1170,53 @@ async fn main() -> Result<()> {
                 .await
                 .context("kokoro-train worker panicked")?
         }
+        #[cfg(feature = "train")]
+        Command::ImportTrain {
+            ir,
+            weights,
+            out_weights,
+            device,
+            optimizer,
+            steps,
+            lr,
+            seed,
+        } => {
+            use tensa_server::universal_train::{
+                ComputeDeviceKind, UniversalImportTrainRequest, UniversalOptimizerKind,
+                run_imported_training,
+            };
+            let dev_kind = match device.to_ascii_lowercase().as_str() {
+                "cpu" => ComputeDeviceKind::Cpu,
+                "metal" => ComputeDeviceKind::Metal,
+                "cuda" => ComputeDeviceKind::Cuda,
+                _ => ComputeDeviceKind::Auto,
+            };
+            let opt_kind = match optimizer.to_ascii_lowercase().as_str() {
+                "sgd" => UniversalOptimizerKind::Sgd,
+                "muon" => UniversalOptimizerKind::Muon,
+                "lion" => UniversalOptimizerKind::Lion,
+                _ => UniversalOptimizerKind::AdamW,
+            };
+            let req = UniversalImportTrainRequest {
+                program: None,
+                ir_path: Some(ir),
+                weights_path: weights,
+                out_weights_path: out_weights,
+                device: dev_kind,
+                optimizer: opt_kind,
+                steps,
+                lr,
+                weight_decay: 0.0,
+                seed,
+            };
+            let report = tokio::task::spawn_blocking(move || run_imported_training(&req))
+                .await
+                .context("import-train worker panicked")?
+                .map_err(anyhow::Error::msg)?;
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+            Ok(())
+        }
         Command::Data(args) => tokio::task::spawn_blocking(move || train::run_data(args))
             .await
             .context("data worker panicked")?,
@@ -1374,6 +1463,10 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             dflash2_dir: args.dflash2_dir,
             dflash2_format: args.dflash2_format,
             ple_disk: args.ple_disk,
+            gemma4_model_dir: args.gemma4_model_dir,
+            gemma4_model_id: args.gemma4_model_id,
+            gemma4_quant: args.gemma4_quant,
+            gemma4_no_vision: args.gemma4_no_vision,
             asr_model_dir: args.asr_model_dir,
             asr_model_id: args.asr_model_id,
             asr_lora: args.asr_lora,
@@ -1402,6 +1495,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
     )
     .await;
 
+    #[cfg(feature = "train")]
     if let Some(ref lm_spec) = args.lm_model {
         let lm_dir = train::resolve_causal_lm_dir(lm_spec)?;
         let lm_quant = train::parse_lm_quant(&args.lm_quant, 64)?;
@@ -1428,6 +1522,10 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             .map_err(anyhow::Error::msg)?;
         tracing::info!(model = %lm_svc.model_id(), "registered Causal LM inference & router service");
         server_state = server_state.with_causal_lm(lm_svc);
+    }
+    #[cfg(not(feature = "train"))]
+    if args.lm_model.is_some() {
+        anyhow::bail!("`--lm-model` requires building `tensa-cli` with the `train` feature");
     }
 
     let applied = {

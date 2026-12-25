@@ -289,6 +289,42 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
                       tools)",
     },
     ModelPreset {
+        name: "gemma4-e2b-4bit",
+        repo_id: "mlx-community/gemma-4-e2b-it-4bit",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: true,
+        approx_size: "~3.4 GB",
+        description: "Gemma 4 Dense E2B Instruct (4-bit MLX, multimodal vision + fast chat)",
+    },
+    ModelPreset {
+        name: "gemma4-e4b-4bit",
+        repo_id: "mlx-community/gemma-4-e4b-it-4bit",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: true,
+        approx_size: "~4.9 GB",
+        description: "Gemma 4 Dense E4B Instruct (4-bit MLX, multimodal vision + thinking chat)",
+    },
+    ModelPreset {
+        name: "gemma4-12b-4bit",
+        repo_id: "mlx-community/gemma-4-12b-it-4bit",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: true,
+        approx_size: "~7.8 GB",
+        description: "Gemma 4 Dense 12B Instruct (4-bit MLX, balanced quality & speed)",
+    },
+    ModelPreset {
+        name: "gemma4-31b-4bit",
+        repo_id: "mlx-community/gemma-4-31b-it-4bit",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: true,
+        approx_size: "~18.5 GB",
+        description: "Gemma 4 Dense 31B Instruct (4-bit MLX, flagship dense reasoning & vision)",
+    },
+    ModelPreset {
         name: "strands-decider-e2b",
         repo_id: "StrandsAgents/strands-decider-E2B-gemma4-v2-2611",
         companion_tokenizer_repo: None,
@@ -392,7 +428,7 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
 
 /// Offline lookup for a previously cached Hugging Face snapshot of `repo_id` in
 /// `~/.cache/huggingface/hub` containing `config.json`.
-#[cfg(any(feature = "asr", feature = "tts", feature = "svg"))]
+#[cfg(any(feature = "gemma4", feature = "asr", feature = "tts", feature = "svg"))]
 #[must_use]
 #[allow(clippy::disallowed_methods)]
 pub fn find_cached_hf_snapshot(repo_id: &str) -> Option<PathBuf> {

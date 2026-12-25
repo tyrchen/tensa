@@ -24,6 +24,11 @@ pub const TENSA_OPS_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
         ("dense_f32.cu", include_str!("../cuda/dense_f32.cu")),
         ("train_bf16.cu", include_str!("../cuda/train_bf16.cu")),
         ("audio_train.cu", include_str!("../cuda/audio_train.cu")),
+        ("vision_f32.cu", include_str!("../cuda/vision_f32.cu")),
+        (
+            "vision_train_f32.cu",
+            include_str!("../cuda/vision_train_f32.cu"),
+        ),
     ],
 };
 
@@ -699,6 +704,7 @@ impl SharedBf16Ops {
             batch.set_bytes(8, &n_u);
             batch.set_bytes(9, &gs_u);
             batch.set_bytes(10, &has_bias);
+            batch.set_bytes(11, &n_u);
             batch.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1));
         }
         Ok(())

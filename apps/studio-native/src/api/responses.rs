@@ -76,7 +76,9 @@ pub fn reduce(event: &SseEvent) -> Vec<StreamEvent> {
     };
     let frame: Value = frame;
     match kind(&frame, event) {
-        "response.reasoning_text.delta" => piece(true, frame["delta"].as_str()),
+        "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => {
+            piece(true, frame["delta"].as_str())
+        }
         "response.output_text.delta" => piece(false, frame["delta"].as_str()),
         "response.output_item.done" => match &frame["item"] {
             item if item["type"] == "function_call"
@@ -116,6 +118,7 @@ pub fn reduce(event: &SseEvent) -> Vec<StreamEvent> {
         "response.failed" => vec![StreamEvent::Failed(
             frame["response"]["error"]["message"]
                 .as_str()
+                .or_else(|| frame["error"]["message"].as_str())
                 .unwrap_or("Response failed")
                 .to_owned(),
         )],

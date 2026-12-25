@@ -24,12 +24,16 @@ pub const F8E4M3_MIN_SUBNORMAL: f32 = 1.0 / 512.0;
 pub enum DType {
     /// 32-bit IEEE floating point (`4` bytes).
     F32,
+    /// 64-bit IEEE floating point (`8` bytes).
+    F64,
     /// 16-bit Brain Float (`2` bytes).
     BF16,
     /// 16-bit IEEE half float (`2` bytes).
     F16,
     /// 8-bit OCP FP8 E4M3FN (`1` byte, matches `torch.float8_e4m3fn` & safetensors `F8_E4M3`).
     F8E4M3,
+    /// 8-bit OCP FP8 E5M2 (`1` byte, matches `torch.float8_e5m2` & safetensors `F8_E5M2`).
+    F8E5M2,
     /// 8-bit signed integer (`1` byte).
     I8,
     /// 8-bit unsigned integer (`1` byte).
@@ -38,6 +42,12 @@ pub enum DType {
     I32,
     /// 32-bit unsigned integer (`4` bytes).
     U32,
+    /// 64-bit signed integer (`8` bytes).
+    I64,
+    /// Boolean mask stored as `u8` (`0` = false, `1` = true).
+    Bool,
+    /// 64-bit interleaved complex (`[re: f32, im: f32]`, `8` bytes).
+    Complex64,
 }
 
 impl DType {
@@ -45,10 +55,20 @@ impl DType {
     #[must_use]
     pub const fn byte_size(self) -> usize {
         match self {
+            Self::F64 | Self::I64 | Self::Complex64 => 8,
             Self::F32 | Self::I32 | Self::U32 => 4,
             Self::BF16 | Self::F16 => 2,
-            Self::F8E4M3 | Self::I8 | Self::U8 => 1,
+            Self::F8E4M3 | Self::F8E5M2 | Self::I8 | Self::U8 | Self::Bool => 1,
         }
+    }
+
+    /// Returns `true` if this is a floating-point data type.
+    #[must_use]
+    pub const fn is_floating(self) -> bool {
+        matches!(
+            self,
+            Self::F32 | Self::F64 | Self::BF16 | Self::F16 | Self::F8E4M3 | Self::F8E5M2
+        )
     }
 
     /// Maps a `safetensors::Dtype` tag into [`DType`], returning `None` for unsupported tags.
@@ -56,14 +76,38 @@ impl DType {
     pub const fn from_safetensors(dt: StDtype) -> Option<Self> {
         match dt {
             StDtype::F32 => Some(Self::F32),
+            StDtype::F64 => Some(Self::F64),
             StDtype::BF16 => Some(Self::BF16),
             StDtype::F16 => Some(Self::F16),
             StDtype::F8_E4M3 => Some(Self::F8E4M3),
+            StDtype::F8_E5M2 => Some(Self::F8E5M2),
             StDtype::I8 => Some(Self::I8),
             StDtype::U8 => Some(Self::U8),
             StDtype::I32 => Some(Self::I32),
             StDtype::U32 => Some(Self::U32),
+            StDtype::I64 => Some(Self::I64),
+            StDtype::BOOL => Some(Self::Bool),
             _ => None,
+        }
+    }
+
+    /// Converts this [`DType`] into its matching `safetensors::Dtype`, if representable.
+    #[must_use]
+    pub const fn to_safetensors(self) -> Option<StDtype> {
+        match self {
+            Self::F32 => Some(StDtype::F32),
+            Self::F64 => Some(StDtype::F64),
+            Self::BF16 => Some(StDtype::BF16),
+            Self::F16 => Some(StDtype::F16),
+            Self::F8E4M3 => Some(StDtype::F8_E4M3),
+            Self::F8E5M2 => Some(StDtype::F8_E5M2),
+            Self::I8 => Some(StDtype::I8),
+            Self::U8 => Some(StDtype::U8),
+            Self::I32 => Some(StDtype::I32),
+            Self::U32 => Some(StDtype::U32),
+            Self::I64 => Some(StDtype::I64),
+            Self::Bool => Some(StDtype::BOOL),
+            Self::Complex64 => None,
         }
     }
 }

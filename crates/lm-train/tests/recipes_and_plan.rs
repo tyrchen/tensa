@@ -28,15 +28,25 @@ type TestBackend = tensa_cuda::CudaContext;
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 type TestBackend = tensa_metal::MetalContext;
 
-fn open_backend() -> Arc<TestBackend> {
+fn try_open_backend() -> Option<Arc<TestBackend>> {
     #[cfg(feature = "cuda")]
     {
-        Arc::new(tensa_cuda::CudaContext::with_ordinal(0).expect("CudaContext"))
+        tensa_cuda::CudaContext::with_ordinal(0).ok().map(Arc::new)
     }
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     {
-        Arc::new(tensa_metal::MetalContext::new().expect("MetalContext"))
+        tensa_metal::MetalContext::new().ok().map(Arc::new)
     }
+}
+
+/// Opens the local GPU backend or skips cleanly on headless CI VMs without a GPU.
+macro_rules! require_gpu {
+    () => {
+        match try_open_backend() {
+            Some(backend) => backend,
+            None => return,
+        }
+    };
 }
 
 fn build_tiny_qwen3(backend: &Arc<TestBackend>, seed: u64) -> Arc<CausalLmModel<TestBackend>> {
@@ -178,7 +188,7 @@ fn build_tiny_qwen3(backend: &Arc<TestBackend>, seed: u64) -> Arc<CausalLmModel<
 
 #[test]
 fn test_should_extract_truncated_gpu_hidden_and_train_calibrated_model_router() {
-    let backend = open_backend();
+    let backend = require_gpu!();
     let model = build_tiny_qwen3(&backend, 111);
 
     // Distinct prompt families: easy queries (low tokens) vs hard queries (high tokens)
@@ -267,7 +277,7 @@ fn test_should_extract_truncated_gpu_hidden_and_train_calibrated_model_router() 
 
 #[test]
 fn test_should_verify_cartridge_gradient_by_finite_diff_converge_sft_and_topk_kl_and_roundtrip() {
-    let backend = open_backend();
+    let backend = require_gpu!();
     let model = build_tiny_qwen3(&backend, 222);
 
     let mut trainer = CartridgeTrainer::new(
@@ -422,7 +432,7 @@ fn test_should_verify_cartridge_gradient_by_finite_diff_converge_sft_and_topk_kl
 
 #[test]
 fn test_should_match_inference_engine_hot_lora_and_cartridge_on_gpu() {
-    let backend = open_backend();
+    let backend = require_gpu!();
     let model = build_tiny_qwen3(&backend, 123);
 
     // 1. Train 4 steps of LoRA and export PEFT
@@ -542,7 +552,7 @@ fn test_should_load_prequantized_mlx_4bit_checkpoint_and_train_lora_on_gpu() {
     use tensa_core::{DeviceBuffer, QuantWeight};
     use tensa_lm_train::BaseQuantMode;
 
-    let backend = open_backend();
+    let backend = require_gpu!();
     let tmp = tempfile::tempdir().unwrap();
     let bf16_dir = tmp.path().join("bf16");
     let mlx_dir = tmp.path().join("mlx4");
@@ -737,7 +747,7 @@ fn test_should_load_train_merge_and_infer_gemma3_4norm_geglu_end_to_end() {
         BaseQuantMode, CausalLmInferenceEngine, SamplingParams, merge_peft_to_safetensors,
     };
 
-    let backend = open_backend();
+    let backend = require_gpu!();
     let dir = tempfile::tempdir().unwrap();
     let model_dir = dir.path().join("gemma3_tiny");
     let adapter_dir = dir.path().join("gemma3_lora");
@@ -962,7 +972,7 @@ fn test_should_load_train_merge_and_infer_gemma3_4norm_geglu_end_to_end() {
 fn test_should_match_fp64_reference_for_geglu_fwd_and_bwd_gpu_kernels() {
     use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 
-    let backend = open_backend();
+    let backend = require_gpu!();
     let ops = backend.load_train_ops().expect("load_train_ops");
     let n = 512_usize;
     let mut rng = SplitMix64::new(0x6E67_1001);
@@ -1047,7 +1057,7 @@ fn test_should_run_unified_sft_job_with_auto_val_split_best_snapshot_and_before_
 
     use tensa_lm_train::{SftJobConfig, TrainJobEvent, derive_auto_sft_config, run_sft_job};
 
-    let backend = open_backend();
+    let backend = require_gpu!();
     let model = build_tiny_qwen3(&backend, 0x70B1);
     let dir = tempfile::tempdir().unwrap();
     let out_dir = dir.path().join("auto_peft");
@@ -1122,7 +1132,7 @@ fn test_should_stream_mmap_tok_cache_and_evaluate_base_vs_tuned_on_gpu() {
         run_sft_job_dataset,
     };
 
-    let backend = open_backend();
+    let backend = require_gpu!();
     let model = build_tiny_qwen3(&backend, 0x99A1);
     let dir = tempfile::tempdir().unwrap();
     let tok_path = dir.path().join("stream.tok.safetensors");
