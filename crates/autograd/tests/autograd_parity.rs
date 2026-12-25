@@ -579,6 +579,172 @@ fn run_core_autograd_suite<B: PrimBackend + TrainBackend>(
         }
     }
 
+    // 9f. Fused P7 super-ops (`mha_qkv_sdpa`, `swiglu_mlp`, `gelu_mlp_bias`) vs unfused
+    // references, exercising `matmul_add_inplace` (beta=1.0) and `linear_nt_bias_gelu` on both
+    // aligned (64x64) and unaligned shapes.
+    {
+        let tol = ParityTolerance {
+            max_abs_err: 1e-4,
+            min_cosine_sim: 0.999_99,
+            max_relative_l2: Some(1e-4),
+        };
+        let (b, s, d, h, mlp) = (2_usize, 32_usize, 64_usize, 2_usize, 96_usize);
+        let xv: Vec<f32> = (0..b * s * d)
+            .map(|i| ((i as f32) * 0.037).sin() * 0.3)
+            .collect();
+        let wqv: Vec<f32> = (0..d * d)
+            .map(|i| ((i as f32) * 0.053).cos() * 0.15)
+            .collect();
+        let wkv: Vec<f32> = (0..d * d)
+            .map(|i| ((i as f32) * 0.067).sin() * 0.15)
+            .collect();
+        let wvv: Vec<f32> = (0..d * d)
+            .map(|i| ((i as f32) * 0.079).cos() * 0.15)
+            .collect();
+        let bqv: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.11).sin() * 0.1).collect();
+        let bkv: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.13).cos() * 0.1).collect();
+        let bvv: Vec<f32> = (0..d).map(|i| ((i as f32) * 0.17).sin() * 0.1).collect();
+        let dov: Vec<f32> = (0..b * s * d)
+            .map(|i| ((i as f32) * 0.029).cos() * 0.3)
+            .collect();
+
+        let xf = Variable::param(Tensor::from_slice_f32(dev, &xv, [b, s, d])?);
+        let wqf = Variable::param(Tensor::from_slice_f32(dev, &wqv, [d, d])?);
+        let wkf = Variable::param(Tensor::from_slice_f32(dev, &wkv, [d, d])?);
+        let wvf = Variable::param(Tensor::from_slice_f32(dev, &wvv, [d, d])?);
+        let bqf = Variable::param(Tensor::from_slice_f32(dev, &bqv, [d])?);
+        let bkf = Variable::param(Tensor::from_slice_f32(dev, &bkv, [d])?);
+        let bvf = Variable::param(Tensor::from_slice_f32(dev, &bvv, [d])?);
+        let yf = tensa_autograd::mha_qkv_sdpa(
+            &xf,
+            &wqf,
+            Some(&bqf),
+            &wkf,
+            Some(&bkf),
+            &wvf,
+            Some(&bvf),
+            h,
+            true,
+        )?;
+        yf.backward_with_grad(Tensor::from_slice_f32(dev, &dov, [b, s, d])?)?;
+
+        let xr = Variable::param(Tensor::from_slice_f32(dev, &xv, [b, s, d])?);
+        let wqr = Variable::param(Tensor::from_slice_f32(dev, &wqv, [d, d])?);
+        let wkr = Variable::param(Tensor::from_slice_f32(dev, &wkv, [d, d])?);
+        let wvr = Variable::param(Tensor::from_slice_f32(dev, &wvv, [d, d])?);
+        let bqr = Variable::param(Tensor::from_slice_f32(dev, &bqv, [d])?);
+        let bkr = Variable::param(Tensor::from_slice_f32(dev, &bkv, [d])?);
+        let bvr = Variable::param(Tensor::from_slice_f32(dev, &bvv, [d])?);
+        let qr = xr.linear(&wqr, Some(&bqr))?.reshape([b, s, h, d / h])?;
+        let kr = xr.linear(&wkr, Some(&bkr))?.reshape([b, s, h, d / h])?;
+        let vr = xr.linear(&wvr, Some(&bvr))?.reshape([b, s, h, d / h])?;
+        let yr = tensa_autograd::sdpa_bshd(&qr, &kr, &vr, None, true, None)?.reshape([b, s, d])?;
+        yr.backward_with_grad(Tensor::from_slice_f32(dev, &dov, [b, s, d])?)?;
+
+        assert_parity(
+            &format!("{label}:mha_qkv_y"),
+            &yf.data().to_vec_f32()?,
+            &yr.data().to_vec_f32()?,
+            tol,
+        )?;
+        assert_parity(
+            &format!("{label}:mha_qkv_dx"),
+            &xf.grad().expect("dx").to_vec_f32()?,
+            &xr.grad().expect("dx_r").to_vec_f32()?,
+            tol,
+        )?;
+        assert_parity(
+            &format!("{label}:mha_qkv_dwq"),
+            &wqf.grad().expect("dwq").to_vec_f32()?,
+            &wqr.grad().expect("dwq_r").to_vec_f32()?,
+            tol,
+        )?;
+        assert_parity(
+            &format!("{label}:mha_qkv_dbv"),
+            &bvf.grad().expect("dbv").to_vec_f32()?,
+            &bvr.grad().expect("dbv_r").to_vec_f32()?,
+            tol,
+        )?;
+
+        // SwiGLU MLP + GeLU Bias MLP
+        let w1v: Vec<f32> = (0..mlp * d)
+            .map(|i| ((i as f32) * 0.041).sin() * 0.15)
+            .collect();
+        let w2v: Vec<f32> = (0..mlp * d)
+            .map(|i| ((i as f32) * 0.059).cos() * 0.15)
+            .collect();
+        let wdv: Vec<f32> = (0..d * mlp)
+            .map(|i| ((i as f32) * 0.071).sin() * 0.15)
+            .collect();
+        let b1v: Vec<f32> = (0..mlp).map(|i| ((i as f32) * 0.19).cos() * 0.1).collect();
+
+        let sxf = Variable::param(Tensor::from_slice_f32(dev, &xv, [b, s, d])?);
+        let swg = Variable::param(Tensor::from_slice_f32(dev, &w1v, [mlp, d])?);
+        let swu = Variable::param(Tensor::from_slice_f32(dev, &w2v, [mlp, d])?);
+        let swd = Variable::param(Tensor::from_slice_f32(dev, &wdv, [d, mlp])?);
+        let syf = tensa_autograd::swiglu_mlp(&sxf, &swg, &swu, &swd)?;
+        syf.backward_with_grad(Tensor::from_slice_f32(dev, &dov, [b, s, d])?)?;
+
+        let sxr = Variable::param(Tensor::from_slice_f32(dev, &xv, [b, s, d])?);
+        let swgr = Variable::param(Tensor::from_slice_f32(dev, &w1v, [mlp, d])?);
+        let swur = Variable::param(Tensor::from_slice_f32(dev, &w2v, [mlp, d])?);
+        let swdr = Variable::param(Tensor::from_slice_f32(dev, &wdv, [d, mlp])?);
+        let syr = tensa_autograd::swiglu(&sxr.linear(&swgr, None)?, &sxr.linear(&swur, None)?)?
+            .linear(&swdr, None)?;
+        syr.backward_with_grad(Tensor::from_slice_f32(dev, &dov, [b, s, d])?)?;
+
+        assert_parity(
+            &format!("{label}:swiglu_mlp_dx"),
+            &sxf.grad().expect("dx").to_vec_f32()?,
+            &sxr.grad().expect("dx_r").to_vec_f32()?,
+            tol,
+        )?;
+        assert_parity(
+            &format!("{label}:swiglu_mlp_dwg"),
+            &swg.grad().expect("dwg").to_vec_f32()?,
+            &swgr.grad().expect("dwg_r").to_vec_f32()?,
+            tol,
+        )?;
+
+        let gxf = Variable::param(Tensor::from_slice_f32(dev, &xv, [b, s, d])?);
+        let gw1 = Variable::param(Tensor::from_slice_f32(dev, &w1v, [mlp, d])?);
+        let gb1 = Variable::param(Tensor::from_slice_f32(dev, &b1v, [mlp])?);
+        let gw2 = Variable::param(Tensor::from_slice_f32(dev, &wdv, [d, mlp])?);
+        let gb2 = Variable::param(Tensor::from_slice_f32(dev, &bqv, [d])?);
+        let gyf = tensa_autograd::gelu_mlp_bias(&gxf, &gw1, &gb1, &gw2, &gb2)?;
+        gyf.backward_with_grad(Tensor::from_slice_f32(dev, &dov, [b, s, d])?)?;
+
+        let gxr = Variable::param(Tensor::from_slice_f32(dev, &xv, [b, s, d])?);
+        let gw1r = Variable::param(Tensor::from_slice_f32(dev, &w1v, [mlp, d])?);
+        let gb1r = Variable::param(Tensor::from_slice_f32(dev, &b1v, [mlp])?);
+        let gw2r = Variable::param(Tensor::from_slice_f32(dev, &wdv, [d, mlp])?);
+        let gb2r = Variable::param(Tensor::from_slice_f32(dev, &bqv, [d])?);
+        let gyr = gxr
+            .linear(&gw1r, Some(&gb1r))?
+            .gelu()?
+            .linear(&gw2r, Some(&gb2r))?;
+        gyr.backward_with_grad(Tensor::from_slice_f32(dev, &dov, [b, s, d])?)?;
+
+        assert_parity(
+            &format!("{label}:gelu_mlp_y"),
+            &gyf.data().to_vec_f32()?,
+            &gyr.data().to_vec_f32()?,
+            tol,
+        )?;
+        assert_parity(
+            &format!("{label}:gelu_mlp_dx"),
+            &gxf.grad().expect("dx").to_vec_f32()?,
+            &gxr.grad().expect("dx_r").to_vec_f32()?,
+            tol,
+        )?;
+        assert_parity(
+            &format!("{label}:gelu_mlp_dw1"),
+            &gw1.grad().expect("dw1").to_vec_f32()?,
+            &gw1r.grad().expect("dw1_r").to_vec_f32()?,
+            tol,
+        )?;
+    }
+
     Ok(())
 }
 

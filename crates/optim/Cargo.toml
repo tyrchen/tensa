@@ -20,6 +20,7 @@ cuda = ["tensa-tensor/cuda", "tensa-autograd/cuda", "tensa-nn/cuda"]
 rayon.workspace = true
 tensa-autograd.workspace = true
 tensa-core.workspace = true
+tensa-cpu.workspace = true
 tensa-nn.workspace = true
 tensa-tensor.workspace = true
 thiserror.workspace = true
@@ -27,7 +28,6 @@ thiserror.workspace = true
 [dev-dependencies]
 anyhow.workspace = true
 tensa-conformance.workspace = true
-tensa-cpu.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tensa-metal.workspace = true

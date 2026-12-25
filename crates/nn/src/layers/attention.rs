@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use tensa_autograd::{Variable, sdpa_bshd};
+use tensa_autograd::{Variable, mha_qkv_sdpa, sdpa_bshd};
+use tensa_core::DType;
 use tensa_tensor::{Device, PrimBackend};
 
 use super::Linear;
@@ -76,6 +77,30 @@ impl<B: PrimBackend> MultiheadAttention<B> {
         is_causal: bool,
     ) -> Result<Variable<B>> {
         let (b, s, _) = (x.dims()[0], x.dims()[1], x.dims()[2]);
+        if attn_bias.is_none()
+            && self.num_heads == self.num_kv_heads
+            && x.rank() == 3
+            && x.dtype() == DType::F32
+        {
+            let wq = self.q_proj.weight.var();
+            let wk = self.k_proj.weight.var();
+            let wv = self.v_proj.weight.var();
+            let bq = self.q_proj.bias.as_ref().map(Parameter::var);
+            let bk = self.k_proj.bias.as_ref().map(Parameter::var);
+            let bv = self.v_proj.bias.as_ref().map(Parameter::var);
+            let ctx = mha_qkv_sdpa(
+                x,
+                &wq,
+                bq.as_ref(),
+                &wk,
+                bk.as_ref(),
+                &wv,
+                bv.as_ref(),
+                self.num_heads,
+                is_causal,
+            )?;
+            return self.o_proj.forward(&ctx);
+        }
         let q = self
             .q_proj
             .forward(x)?

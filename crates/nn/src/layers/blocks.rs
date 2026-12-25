@@ -4,7 +4,8 @@
 
 use std::collections::BTreeMap;
 
-use tensa_autograd::{Conv2dConfig, Variable};
+use tensa_autograd::{Conv2dConfig, Variable, gelu_mlp_bias, swiglu_mlp};
+use tensa_core::DType;
 use tensa_tensor::{Device, PrimBackend};
 
 use super::{Conv2d, GroupNorm, LayerNorm, Linear, MultiheadAttention, RmsNorm};
@@ -65,10 +66,23 @@ impl<B: PrimBackend> TransformerBlock<B> {
                 .forward(&self.attn_norm.forward(x)?, None, is_causal)?,
         )?;
         let n = self.mlp_norm.forward(&h)?;
-        let mlp = self.down_proj.forward(&tensa_autograd::swiglu(
-            &self.gate_proj.forward(&n)?,
-            &self.up_proj.forward(&n)?,
-        )?)?;
+        let mlp = if self.gate_proj.bias.is_none()
+            && self.up_proj.bias.is_none()
+            && self.down_proj.bias.is_none()
+            && n.dtype() == DType::F32
+        {
+            swiglu_mlp(
+                &n,
+                &self.gate_proj.weight.var(),
+                &self.up_proj.weight.var(),
+                &self.down_proj.weight.var(),
+            )?
+        } else {
+            self.down_proj.forward(&tensa_autograd::swiglu(
+                &self.gate_proj.forward(&n)?,
+                &self.up_proj.forward(&n)?,
+            )?)?
+        };
         Ok(h.add(&mlp)?)
     }
 }
@@ -236,7 +250,19 @@ impl<B: PrimBackend> DiTBlock<B> {
         )?;
 
         let n2 = tensa_autograd::adaln_modulate(&self.norm2.forward(&h)?, &mod_all, 3 * d, 4 * d)?;
-        let mlp = self.mlp_fc2.forward(&self.mlp_fc1.forward(&n2)?.gelu()?)?;
+        let mlp = if let (Some(b1), Some(b2)) = (&self.mlp_fc1.bias, &self.mlp_fc2.bias)
+            && n2.dtype() == DType::F32
+        {
+            gelu_mlp_bias(
+                &n2,
+                &self.mlp_fc1.weight.var(),
+                &b1.var(),
+                &self.mlp_fc2.weight.var(),
+                &b2.var(),
+            )?
+        } else {
+            self.mlp_fc2.forward(&self.mlp_fc1.forward(&n2)?.gelu()?)?
+        };
         Ok(tensa_autograd::gate_residual_add(
             &h,
             &mlp,

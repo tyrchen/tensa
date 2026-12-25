@@ -8,6 +8,7 @@ pub mod context;
 pub mod conv_pool;
 pub mod custom;
 pub mod error;
+pub mod fused_blocks;
 pub mod norm_seq;
 pub mod pool_grid;
 pub mod variable;
@@ -23,6 +24,7 @@ pub use custom::{
     apply_custom,
 };
 pub use error::{AutogradError, Result};
+pub use fused_blocks::{gelu_mlp_bias, mha_qkv_sdpa, swiglu_mlp};
 pub use norm_seq::{
     MoeOutput, batch_norm, dora_linear, fake_quantize_ste, group_norm, gru_forward, layer_norm,
     lstm_forward, moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general,

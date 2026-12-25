@@ -961,12 +961,13 @@ kernel void prim_col2im_2d_f32(
 /// Apple Silicon Metal 4 NAX Batched FP32 GEMM (`zero SMEM, zero K-loop barriers`).
 /// Uses 2D L2 cache tile swizzling, zero-predication interior `BK` loop, and hardware cooperative
 /// `cT.store(tC)` (including register-fused bias & alpha scaling).
-template <uint BM, uint BN, uint BK, bool TA, bool TB, bool HAS_BIAS>
+template <uint BM, uint BN, uint BK, bool TA, bool TB, bool HAS_BIAS, bool HAS_GELU = false>
 static inline void prim_bmm_nax_impl(
     device const float* a,
     device const float* b,
     device const float* bias,
     device float* c,
+    device float* act_out,
     constant BmmParams& p,
     uint3 tgid
 ) {
@@ -996,6 +997,10 @@ static inline void prim_bmm_nax_impl(
     int m_rem = full_mn ? int(BM) : int(min(BM, p.m - row0));
     int n_rem = full_mn ? int(BN) : int(min(BN, p.n - col0));
 
+    device float* a_b = const_cast<device float*>(a) + size_t(batch) * size_t(p.m) * size_t(p.k);
+    device float* b_b = const_cast<device float*>(b) + size_t(batch) * size_t(p.k) * size_t(p.n);
+    device float* c_b = c + size_t(batch) * size_t(p.m) * size_t(p.n);
+
     using DevF32Tensor = metal::tensor<device float, dextents<int, 2>, tensor_inline>;
     constexpr auto desc = matmul2d_descriptor(
         int(BM), int(BN), int(BK),
@@ -1004,14 +1009,20 @@ static inline void prim_bmm_nax_impl(
     );
     matmul2d<desc, execution_simdgroups<4>> mm;
     auto cT = mm.template get_destination_cooperative_tensor<DevF32Tensor, DevF32Tensor, float>();
-    #pragma clang loop unroll(full)
-    for (ushort i = 0; i < cT.get_capacity(); ++i) {
-        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    bool coop_accum = full_mn && !HAS_BIAS && !HAS_GELU && (p.alpha == 1.0f) && (p.beta == 1.0f);
+    if (coop_accum) {
+        auto tC = DevF32Tensor(
+            c_b + size_t(row0) * size_t(p.n) + size_t(col0),
+            dextents<int, 2>(int(BN), int(BM)),
+            array<int, 2>{1, int(p.n)}
+        );
+        cT.load(tC);
+    } else {
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) cT[i] = 0.0f;
+        }
     }
-
-    device float* a_b = const_cast<device float*>(a) + size_t(batch) * size_t(p.m) * size_t(p.k);
-    device float* b_b = const_cast<device float*>(b) + size_t(batch) * size_t(p.k) * size_t(p.n);
-    device float* c_b = c + size_t(batch) * size_t(p.m) * size_t(p.n);
 
     device float* a_base = TA ? (a_b + size_t(row0)) : (a_b + size_t(row0) * size_t(p.k));
     device float* b_base = TB ? (b_b + size_t(col0) * size_t(p.k)) : (b_b + size_t(col0));
@@ -1038,8 +1049,8 @@ static inline void prim_bmm_nax_impl(
                 : DevF32Tensor(b_base + size_t(k_full) * size_t(p.n), dextents<int, 2>(int(BN), k_rem), array<int, 2>{1, int(p.n)});
             mm.run(tA, tB, cT);
         }
-        if (p.beta == 0.0f) {
-            if (HAS_BIAS || p.alpha != 1.0f) {
+        if (p.beta == 0.0f || coop_accum) {
+            if (HAS_BIAS || (!coop_accum && p.alpha != 1.0f)) {
                 #pragma clang loop unroll(full)
                 for (ushort i = 0; i < cT.get_capacity(); ++i) {
                     if (cT.is_valid_element(i)) {
@@ -1058,6 +1069,22 @@ static inline void prim_bmm_nax_impl(
                 array<int, 2>{1, int(p.n)}
             );
             cT.store(tC);
+            if constexpr (HAS_GELU) {
+                #pragma clang loop unroll(full)
+                for (ushort i = 0; i < cT.get_capacity(); ++i) {
+                    if (cT.is_valid_element(i)) {
+                        float v = cT[i];
+                        float inner = clamp(0.7978845608f * fma(0.044715f * v * v, v, v), -15.0f, 15.0f);
+                        cT[i] = 0.5f * v * (1.0f + tanh(inner));
+                    }
+                }
+                auto tAct = DevF32Tensor(
+                    act_out + size_t(row0) * size_t(p.n) + size_t(col0),
+                    dextents<int, 2>(int(BN), int(BM)),
+                    array<int, 2>{1, int(p.n)}
+                );
+                cT.store(tAct);
+            }
             return;
         }
     } else {
@@ -1083,7 +1110,12 @@ static inline void prim_bmm_nax_impl(
                 size_t off = size_t(gm) * size_t(p.n) + size_t(gn);
                 float v = p.alpha * cT[i];
                 if (HAS_BIAS) v += bias[gn];
-                c_b[off] = (p.beta == 0.0f) ? v : fma(p.beta, c_b[off], v);
+                float res = (p.beta == 0.0f) ? v : fma(p.beta, c_b[off], v);
+                c_b[off] = res;
+                if constexpr (HAS_GELU) {
+                    float inner = clamp(0.7978845608f * fma(0.044715f * res * res, res, res), -15.0f, 15.0f);
+                    act_out[off] = 0.5f * res * (1.0f + tanh(inner));
+                }
             }
         }
     }
@@ -1095,7 +1127,7 @@ kernel void prim_bmm_nax_nn_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<64u, 64u, 32u, false, false, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 64u, 32u, false, false, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax_nt_f32(
     device const float* a [[buffer(0)]],
@@ -1103,7 +1135,7 @@ kernel void prim_bmm_nax_nt_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<64u, 64u, 32u, false, true, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 64u, 32u, false, true, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax_tn_f32(
     device const float* a [[buffer(0)]],
@@ -1111,7 +1143,7 @@ kernel void prim_bmm_nax_tn_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<64u, 64u, 32u, true, false, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 64u, 32u, true, false, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax_tt_f32(
     device const float* a [[buffer(0)]],
@@ -1119,7 +1151,7 @@ kernel void prim_bmm_nax_tt_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<64u, 64u, 32u, true, true, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 64u, 32u, true, true, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax32_nn_f32(
     device const float* a [[buffer(0)]],
@@ -1127,7 +1159,7 @@ kernel void prim_bmm_nax32_nn_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<32u, 32u, 32u, false, false, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<32u, 32u, 32u, false, false, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax32_nt_f32(
     device const float* a [[buffer(0)]],
@@ -1135,7 +1167,7 @@ kernel void prim_bmm_nax32_nt_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<32u, 32u, 32u, false, true, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<32u, 32u, 32u, false, true, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax32_tn_f32(
     device const float* a [[buffer(0)]],
@@ -1143,7 +1175,7 @@ kernel void prim_bmm_nax32_tn_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<32u, 32u, 32u, true, false, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<32u, 32u, 32u, true, false, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax32_tt_f32(
     device const float* a [[buffer(0)]],
@@ -1151,7 +1183,7 @@ kernel void prim_bmm_nax32_tt_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<32u, 32u, 32u, true, true, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<32u, 32u, 32u, true, true, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax_64x128_nn_f32(
     device const float* a [[buffer(0)]],
@@ -1159,7 +1191,7 @@ kernel void prim_bmm_nax_64x128_nn_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<64u, 128u, 32u, false, false, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 128u, 32u, false, false, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax_64x128_nt_f32(
     device const float* a [[buffer(0)]],
@@ -1167,7 +1199,7 @@ kernel void prim_bmm_nax_64x128_nt_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<64u, 128u, 32u, false, true, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 128u, 32u, false, true, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax_64x128_tn_f32(
     device const float* a [[buffer(0)]],
@@ -1175,7 +1207,7 @@ kernel void prim_bmm_nax_64x128_tn_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<64u, 128u, 32u, true, false, false>(a, b, a, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 128u, 32u, true, false, false>(a, b, a, c, c, p, tgid); }
 
 kernel void prim_bmm_nax_nt_bias_f32(
     device const float* a [[buffer(0)]],
@@ -1184,7 +1216,7 @@ kernel void prim_bmm_nax_nt_bias_f32(
     device float* c [[buffer(3)]],
     constant BmmParams& p [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<64u, 64u, 32u, false, true, true>(a, b, bias, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 64u, 32u, false, true, true>(a, b, bias, c, c, p, tgid); }
 
 kernel void prim_bmm_nax32_nt_bias_f32(
     device const float* a [[buffer(0)]],
@@ -1193,7 +1225,27 @@ kernel void prim_bmm_nax32_nt_bias_f32(
     device float* c [[buffer(3)]],
     constant BmmParams& p [[buffer(4)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<32u, 32u, 32u, false, true, true>(a, b, bias, c, p, tgid); }
+) { prim_bmm_nax_impl<32u, 32u, 32u, false, true, true>(a, b, bias, c, c, p, tgid); }
+
+kernel void prim_bmm_nax_nt_bias_gelu_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* pre [[buffer(3)]],
+    device float* act [[buffer(4)]],
+    constant BmmParams& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<64u, 64u, 32u, false, true, true, true>(a, b, bias, pre, act, p, tgid); }
+
+kernel void prim_bmm_nax32_nt_bias_gelu_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* pre [[buffer(3)]],
+    device float* act [[buffer(4)]],
+    constant BmmParams& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<32u, 32u, 32u, false, true, true, true>(a, b, bias, pre, act, p, tgid); }
 
 /// Direct `[B, S, H, D]` strided-head Metal 4 NAX GEMM (zero transpose copies!).
 template <uint BM, uint BN, uint BK, bool TA, bool TB>
