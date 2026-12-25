@@ -542,7 +542,8 @@ fn run_font_personalize(args: FontPersonalizeArgs) -> Result<()> {
     );
     #[cfg(feature = "cuda")]
     let dev = Arc::new(
-        tensa::cuda::CudaContext::new(0).context("failed to initialize CUDA GPU context")?,
+        tensa::cuda::CudaContext::with_ordinal(0)
+            .context("failed to initialize CUDA GPU context")?,
     );
     #[cfg(not(any(target_os = "macos", feature = "cuda")))]
     bail!("no GPU backend compiled; enable Apple Metal (macOS) or `--features cuda`");
@@ -756,7 +757,8 @@ fn run_font_foundry(args: FontFoundryArgs) -> Result<()> {
     );
     #[cfg(feature = "cuda")]
     let dev = Arc::new(
-        tensa::cuda::CudaContext::new(0).context("failed to initialize CUDA GPU context")?,
+        tensa::cuda::CudaContext::with_ordinal(0)
+            .context("failed to initialize CUDA GPU context")?,
     );
     #[cfg(not(any(target_os = "macos", feature = "cuda")))]
     bail!("no GPU backend compiled; enable Apple Metal (macOS) or `--features cuda`");
@@ -1019,7 +1021,8 @@ fn run_font_train(args: FontTrainArgs) -> Result<()> {
     );
     #[cfg(feature = "cuda")]
     let dev = Arc::new(
-        tensa::cuda::CudaContext::new(0).context("failed to initialize CUDA GPU context")?,
+        tensa::cuda::CudaContext::with_ordinal(0)
+            .context("failed to initialize CUDA GPU context")?,
     );
     #[cfg(not(any(target_os = "macos", feature = "cuda")))]
     bail!("no GPU backend compiled; enable Apple Metal (macOS) or `--features cuda`");
@@ -1177,7 +1180,8 @@ fn run_font_generate(args: FontGenerateArgs) -> Result<()> {
     );
     #[cfg(feature = "cuda")]
     let dev = Arc::new(
-        tensa::cuda::CudaContext::new(0).context("failed to initialize CUDA GPU context")?,
+        tensa::cuda::CudaContext::with_ordinal(0)
+            .context("failed to initialize CUDA GPU context")?,
     );
     #[cfg(not(any(target_os = "macos", feature = "cuda")))]
     bail!("no GPU backend compiled; enable Apple Metal (macOS) or `--features cuda`");
