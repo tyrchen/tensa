@@ -1,5 +1,5 @@
-//! Backend-generic dense BF16, MLX affine Q8/Q4, fused GeGLU, and fused LM-head argmax compute
-//! kernels over [`tensa_core::Backend`] (`clade:DES-479`).
+//! Backend-generic dense BF16, MLX affine Q4/Q5/Q6/Q8, fused GeGLU, and fused LM-head argmax
+//! compute kernels over [`tensa_core::Backend`] (`clade:DES-479`).
 //!
 //! Works uniformly across Apple Metal (Metal 2.4 / 3.1 / 4.0 / 4.1 NAX) and NVIDIA CUDA (SM80+
 //! Tensor Cores) without backend-specific `#[cfg]` branches in downstream model crates.
@@ -20,6 +20,12 @@ pub const LM_HEAD_ARGMAX_MAX_TGS: usize = 512;
 /// Compiled backend-generic `tensa-ops` forward quantized & fused readout kernels.
 pub struct SharedQuantOps<B: Backend> {
     is_cuda: bool,
+    qmv_affine_packed: B::Kernel,
+    qmm_affine_5b: B::Kernel,
+    qmm_affine_6b: B::Kernel,
+    qmv_geglu_packed: B::Kernel,
+    embed_lookup_packed: B::Kernel,
+    qmv_lm_head_argmax_packed: B::Kernel,
     qmv_affine_8b: B::Kernel,
     qmv_affine_4b: B::Kernel,
     qmv_affine_4b_nr2: Option<B::Kernel>,
@@ -66,6 +72,12 @@ impl<B: Backend> SharedQuantOps<B> {
         let has_matrix_units = caps.has_matrix_units;
         Ok(Self {
             is_cuda,
+            qmv_affine_packed: lib.kernel("qmv_affine_packed")?,
+            qmm_affine_5b: lib.kernel("qmm_affine_5b")?,
+            qmm_affine_6b: lib.kernel("qmm_affine_6b")?,
+            qmv_geglu_packed: lib.kernel("qmv_geglu_packed")?,
+            embed_lookup_packed: lib.kernel("embed_lookup_packed")?,
+            qmv_lm_head_argmax_packed: lib.kernel("qmv_lm_head_argmax_packed")?,
             qmv_affine_8b: lib.kernel("qmv_affine_8b")?,
             qmv_affine_4b: lib.kernel("qmv_affine_4b")?,
             qmv_affine_4b_nr2: lib.kernel("qmv_affine_4b_nr2").ok(),
@@ -94,12 +106,16 @@ impl<B: Backend> SharedQuantOps<B> {
         })
     }
 
-    /// Validates an affine Q8/Q4 weight view against input/output dimensions and buffer sizes.
+    /// Validates an affine Q4/Q5/Q6/Q8 weight view against input/output dimensions and buffer
+    /// sizes.
     fn validate_quant_weight(kernel: &'static str, w: QuantView<'_, B>) -> Result<()> {
-        if !matches!(w.bits, 4 | 8) {
+        if !matches!(w.bits, 4..=6 | 8) {
             return Err(BackendError::InvalidArgs {
                 kernel,
-                reason: format!("unsupported affine bit width {} (expected 4 or 8)", w.bits),
+                reason: format!(
+                    "unsupported affine bit width {} (expected 4, 5, 6 or 8)",
+                    w.bits
+                ),
             });
         }
         if !matches!(w.group_size, 32 | 64 | 128)
@@ -144,7 +160,7 @@ impl<B: Backend> SharedQuantOps<B> {
     }
 
     /// Encodes affine-quantized linear projection `out[m, N] = x[m, K] @ dequant(w[N, K])^T`
-    /// (`bits` in `{4, 8}`, `group_size` in `{32, 64, 128}`).
+    /// (`bits` in `{4, 5, 6, 8}`, `group_size` in `{32, 64, 128}`).
     ///
     /// Automatically dispatches `qmv_affine` (`m == 1`), `qmv_affine_smallm` (`2..=4`),
     /// `qmm_nax` (Metal 4 NAX / CUDA SM80+ Tensor Cores), or tiled `qmm_affine`.
@@ -189,6 +205,19 @@ impl<B: Backend> SharedQuantOps<B> {
             });
         }
 
+        if m <= 4 && matches!(w.bits, 5 | 6) {
+            batch.set_kernel(&self.qmv_affine_packed)?;
+            batch.set_buffer(0, x)?;
+            batch.set_buffer(1, w.w_q)?;
+            batch.set_buffer(2, w.scales)?;
+            batch.set_buffer(3, w.biases)?;
+            batch.set_buffer(4, out)?;
+            batch.set_bytes(5, &w.in_dim)?;
+            batch.set_bytes(6, &w.out_dim)?;
+            batch.set_bytes(7, &w.group_size)?;
+            batch.set_bytes(8, &w.bits)?;
+            return batch.dispatch_threadgroups((n_s.div_ceil(4), m_s, 1), (128, 1, 1));
+        }
         let has_bias = 0_u32;
         if m == 1 {
             if w.bits == 4
@@ -278,6 +307,7 @@ impl<B: Backend> SharedQuantOps<B> {
             m_s >= 4
         };
         if use_nax
+            && matches!(w.bits, 4 | 8)
             && let Some(nax) = if w.bits == 8 {
                 self.qmm_nax_8b.as_ref()
             } else {
@@ -303,10 +333,11 @@ impl<B: Backend> SharedQuantOps<B> {
             };
         }
 
-        let pso = if w.bits == 8 {
-            &self.qmm_affine_8b
-        } else {
-            &self.qmm_affine_4b
+        let pso = match w.bits {
+            5 => &self.qmm_affine_5b,
+            6 => &self.qmm_affine_6b,
+            8 => &self.qmm_affine_8b,
+            _ => &self.qmm_affine_4b,
         };
         batch.set_kernel(pso)?;
         batch.set_buffer(0, x)?;
@@ -322,6 +353,39 @@ impl<B: Backend> SharedQuantOps<B> {
         batch.set_bytes(10, &has_bias)?;
         let tile_n = if self.is_cuda { 64 } else { 32 };
         batch.dispatch_threadgroups((n_s.div_ceil(tile_n), m_s.div_ceil(32), 1), (128, 1, 1))
+    }
+
+    fn packed_geglu(
+        &self,
+        batch: &mut B::Batch,
+        x: B::View<'_>,
+        w: QuantView<'_, B>,
+        mul: Option<B::View<'_>>,
+        out: B::View<'_>,
+    ) -> Result<()> {
+        let n = if mul.is_some() {
+            w.out_dim
+        } else {
+            w.out_dim / 2
+        };
+        batch.set_kernel(&self.qmv_geglu_packed)?;
+        batch.set_buffer(0, x)?;
+        batch.set_buffer(1, w.w_q)?;
+        batch.set_buffer(2, w.scales)?;
+        batch.set_buffer(3, w.biases)?;
+        let external = u32::from(mul.is_some());
+        if let Some(input) = mul {
+            batch.set_buffer(4, input)?;
+        } else {
+            batch.set_buffer(4, self.dummy_buf.view())?;
+        }
+        batch.set_buffer(5, out)?;
+        batch.set_bytes(6, &w.in_dim)?;
+        batch.set_bytes(7, &n)?;
+        batch.set_bytes(8, &w.group_size)?;
+        batch.set_bytes(9, &w.bits)?;
+        batch.set_bytes(10, &external)?;
+        batch.dispatch_threadgroups(((n as usize).div_ceil(4), 1, 1), (128, 1, 1))
     }
 
     /// Encodes fused single-token (`M == 1`) affine-quantized gate+up projection + GeGLU:
@@ -355,6 +419,9 @@ impl<B: Backend> SharedQuantOps<B> {
             });
         }
 
+        if matches!(w.bits, 5 | 6) {
+            return self.packed_geglu(batch, x, w, None, out);
+        }
         let pso = if w.bits == 8 {
             &self.qmv_geglu_8b
         } else {
@@ -399,6 +466,9 @@ impl<B: Backend> SharedQuantOps<B> {
                 reason: "activation buffer smaller than required BF16 shape".to_owned(),
             });
         }
+        if matches!(w.bits, 5 | 6) {
+            return self.packed_geglu(batch, x, w, Some(mul_in), out);
+        }
         let pso = if w.bits == 8 {
             &self.qmv_geglu_mul_8b
         } else {
@@ -417,7 +487,8 @@ impl<B: Backend> SharedQuantOps<B> {
         batch.dispatch_threadgroups((n_s.div_ceil(4), 1, 1), (128, 1, 1))
     }
 
-    /// Encodes affine-quantized (`Q8`/`Q4`) embedding lookup `out[seq_len, D] = dequant(table[ids])
+    /// Encodes affine-quantized (`Q4`/`Q5`/`Q6`/`Q8`) embedding lookup `out[seq_len, D] =
+    /// dequant(table[ids])
     /// * scale`.
     ///
     /// # Errors
@@ -451,7 +522,10 @@ impl<B: Backend> SharedQuantOps<B> {
             });
         }
 
-        let pso = if w.bits == 8 {
+        let packed = matches!(w.bits, 5 | 6);
+        let pso = if packed {
+            &self.embed_lookup_packed
+        } else if w.bits == 8 {
             &self.embed_lookup_q8
         } else {
             &self.embed_lookup_q4
@@ -467,6 +541,9 @@ impl<B: Backend> SharedQuantOps<B> {
         batch.set_bytes(7, &w.out_dim)?;
         batch.set_bytes(8, &w.group_size)?;
         batch.set_bytes(9, &scale)?;
+        if packed {
+            batch.set_bytes(10, &w.bits)?;
+        }
         batch.dispatch_threads((w.in_dim as usize, seq_len as usize, 1), (256, 1, 1))
     }
 
@@ -535,8 +612,8 @@ impl<B: Backend> SharedQuantOps<B> {
         self.encode_argmax_reduce(batch, partial_vals, partial_idxs, out_idx, num_tgs_u32)
     }
 
-    /// Encodes 2-pass fused affine-quantized (`Q8`/`Q4`) LM-head matvec + argmax directly into
-    /// `out_idx[0]` (`u32`), avoiding materialization of `[vocab]` logits in VRAM.
+    /// Encodes 2-pass fused affine-quantized (`Q4`/`Q5`/`Q6`/`Q8`) LM-head matvec + argmax directly
+    /// into `out_idx[0]` (`u32`), avoiding materialization of `[vocab]` logits in VRAM.
     ///
     /// # Errors
     ///
@@ -571,7 +648,10 @@ impl<B: Backend> SharedQuantOps<B> {
             });
         }
 
-        let pso = if w.bits == 8 {
+        let packed = matches!(w.bits, 5 | 6);
+        let pso = if packed {
+            &self.qmv_lm_head_argmax_packed
+        } else if w.bits == 8 {
             &self.qmv_lm_head_argmax_8b
         } else {
             &self.qmv_lm_head_argmax_4b
@@ -587,6 +667,9 @@ impl<B: Backend> SharedQuantOps<B> {
         batch.set_bytes(7, &w.out_dim)?;
         batch.set_bytes(8, &w.group_size)?;
         batch.set_bytes(9, &num_tgs_u32)?;
+        if packed {
+            batch.set_bytes(10, &w.bits)?;
+        }
         batch.dispatch_threadgroups((num_tgs, 1, 1), (128, 1, 1))?;
 
         batch.barrier()?;

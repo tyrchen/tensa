@@ -1,14 +1,14 @@
 #include "common.cuh"
 
 // ============================================================================
-// Shared BF16 Dense, MLX Affine Q8/Q4, Embedding, Norm & Activation Kernels
+// Shared BF16 Dense, MLX Affine Q4/Q5/Q6/Q8, Embedding, Norm & Activation Kernels
 //
 // Ampere+ (SM80+) High-Throughput Implementation:
 // - bf16_gemm_nax: 128x64x32, 3-stage cp.async pipeline, XOR-swizzled SMEM,
 //                  ldmatrix.x4 + mma.sync.m16n8k16 (8 warps, 32x32/warp)
 // - bf16_gemm:     32x64x32, 2-stage cp.async pipeline, ldmatrix.x4 (small M)
 // - qmm_nax_{8b,4b}: 128x64x32 vectorized dequant + ldmatrix.x4 Tensor Core
-// - qmm_affine_{8b,4b}: 32x64x32 vectorized dequant + ldmatrix.x4 (small M)
+// - qmm_affine_{4b,5b,6b,8b}: 32x64x32 tile dequant + ldmatrix.x4 (small M)
 // - qmv_affine_{8b,4b}: parallel-across-groups uint4/uint2 loads (100% active lanes)
 // - rmsnorm_bf16: 128-bit uint4 vectorized loads/stores + hardware cvt.rn.bf16x2
 // ============================================================================
@@ -179,6 +179,15 @@ __device__ __forceinline__ void store_warp_mma_bf16(
 
 #endif  // __CUDA_ARCH__ >= 800
 
+// Little-endian MLX codes can cross a byte or a U32 boundary.
+__device__ __forceinline__ uint affine_code(const uchar* w, ulong index, uint bits) {
+    const ulong bit = index * bits;
+    const uint shift = uint(bit & 7u);
+    uint word = w[bit >> 3];
+    if (shift + bits > 8u) word |= uint(w[(bit >> 3) + 1u]) << 8;
+    return (word >> shift) & ((1u << bits) - 1u);
+}
+
 // Vectorized 8-element affine dequantization into a packed uint4 (8 BF16s).
 template <int BITS>
 __device__ __forceinline__ uint4 dequant_8_to_bf16_u4(
@@ -191,7 +200,7 @@ __device__ __forceinline__ uint4 dequant_8_to_bf16_u4(
     uint gs_shift,
     bool fast_group
 ) {
-    if (fast_group && (gk + 8u <= k_dim)) {
+    if ((BITS == 4 || BITS == 8) && fast_group && (gk + 8u <= k_dim)) {
         const uint g = gk >> gs_shift;
         const float sc = bf16_to_f32(__ldg(s_row + g));
         const float zr = bf16_to_f32(__ldg(z_row + g));
@@ -224,6 +233,8 @@ __device__ __forceinline__ uint4 dequant_8_to_bf16_u4(
             float zr = bf16_to_f32(__ldg(z_row + g));
             if constexpr (BITS == 8) {
                 out[i] = f32_to_bf16(fmaf(float(__ldg(w_row + idx)), sc, zr));
+            } else if constexpr (BITS == 5 || BITS == 6) {
+                out[i] = f32_to_bf16(fmaf(float(affine_code(w_row, idx, BITS)), sc, zr));
             } else {
                 uchar pv = __ldg(w_row + (idx >> 1));
                 uint q = ((idx & 1u) == 0u) ? (pv & 0xFu) : (pv >> 4);
@@ -1274,7 +1285,7 @@ __device__ __forceinline__ void qmm_small_impl(
     const uint sgitg = simdgroup_index_in_threadgroup();
     const uint lane = thread_index_in_simdgroup();
     const uint num_groups = k_dim / group_size;
-    const uint packed_cols = (BITS == 4) ? (k_dim >> 1) : k_dim;
+    const uint packed_cols = (k_dim >> 3) * BITS;
     const bool fast_group = (group_size >= 8u) && ((group_size & (group_size - 1u)) == 0u)
         && ((k_dim & 7u) == 0u)
         && ((reinterpret_cast<size_t>(wq) & ((BITS == 8) ? 7u : 3u)) == 0u);
@@ -1527,6 +1538,24 @@ __device__ __forceinline__ void qmm_nax_impl(
 #else
     qmm_small_impl<BITS>(x, wq, scales, zeros, bias, y, m_dim, k_dim, n_dim, group_size, has_bias, tgid);
 #endif
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_5b(
+    TENSA_GRID_PARAM,
+    const bf16_t* x, const uchar* wq, const bf16_t* scales, const bf16_t* zeros,
+    const bf16_t* bias, bf16_t* y,
+    uint m_dim, uint k_dim, uint n_dim, uint group_size, uint has_bias
+) {
+    qmm_small_impl<5>(x, wq, scales, zeros, bias, y, m_dim, k_dim, n_dim, group_size, has_bias, threadgroup_position_in_grid());
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_6b(
+    TENSA_GRID_PARAM,
+    const bf16_t* x, const uchar* wq, const bf16_t* scales, const bf16_t* zeros,
+    const bf16_t* bias, bf16_t* y,
+    uint m_dim, uint k_dim, uint n_dim, uint group_size, uint has_bias
+) {
+    qmm_small_impl<6>(x, wq, scales, zeros, bias, y, m_dim, k_dim, n_dim, group_size, has_bias, threadgroup_position_in_grid());
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) qmm_affine_8b(
@@ -3242,4 +3271,86 @@ TENSA_KERNEL_BOUNDS(128, 4) qmv_geglu_mul_8b(
         float m_val = bf16_to_f32(mul_in[row]);
         y[row] = f32_to_bf16(tensa_gelu_tanh_f32(g_val) * m_val);
     }
+}
+
+// Packed Q5/Q6 projections use one warp per output row.
+__device__ __forceinline__ float tensa_q56_dot(
+    const bf16_t* x, const uchar* w, const bf16_t* scales, const bf16_t* biases,
+    uint row, uint k, uint gs, uint lane, uint bits
+) {
+    const ulong base = ulong(row) * k;
+    float acc = 0.0f;
+    for (uint i = lane; i < k; i += 32u) {
+        const ulong g = (base + i) / gs;
+        const float q = float(tensa_bf16_detail::affine_code(w, base + i, bits));
+        const float weight = fmaf(q, bf16_to_f32(scales[g]), bf16_to_f32(biases[g]));
+        acc = fmaf(bf16_to_f32(x[i]), weight, acc);
+    }
+    return simd_sum(acc);
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_affine_packed(
+    TENSA_GRID_PARAM,
+    const bf16_t* x, const uchar* w, const bf16_t* scales, const bf16_t* biases,
+    bf16_t* out, uint k, uint n, uint gs, uint bits
+) {
+    const uint3 tg = threadgroup_position_in_grid();
+    const uint row = tg.x * 4u + simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    if (row >= n) return;
+    const float v = tensa_q56_dot(x + ulong(tg.y) * k, w, scales, biases, row, k, gs, lane, bits);
+    if (lane == 0u) out[ulong(tg.y) * n + row] = f32_to_bf16(v);
+}
+
+TENSA_KERNEL embed_lookup_packed(
+    TENSA_GRID_PARAM,
+    const int* ids, const uchar* w, const bf16_t* scales, const bf16_t* biases,
+    bf16_t* out, uint seq, uint dim, uint vocab, uint gs, float scale, uint bits
+) {
+    const uint3 pos = thread_position_in_grid();
+    if (pos.y >= seq || pos.x >= dim) return;
+    const uint id = uint(ids[pos.y]);
+    const ulong index = ulong(id < vocab ? id : 0u) * dim + pos.x;
+    const ulong g = index / gs;
+    const float q = float(tensa_bf16_detail::affine_code(w, index, bits));
+    out[ulong(pos.y) * dim + pos.x] = f32_to_bf16(
+        fmaf(q, bf16_to_f32(scales[g]), bf16_to_f32(biases[g])) * scale);
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_geglu_packed(
+    TENSA_GRID_PARAM,
+    const bf16_t* x, const uchar* w, const bf16_t* scales, const bf16_t* biases,
+    const bf16_t* mul, bf16_t* out, uint k, uint n, uint gs, uint bits, uint external
+) {
+    const uint row = threadgroup_position_in_grid().x * 4u + simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    if (row >= n) return;
+    const float gate = tensa_q56_dot(x, w, scales, biases, row, k, gs, lane, bits);
+    const bf16_t up = external ? mul[row]
+        : f32_to_bf16(tensa_q56_dot(x, w, scales, biases, row + n, k, gs, lane, bits));
+    if (lane == 0u) out[row] = f32_to_bf16(
+        tensa_gelu_tanh_f32(bf16_to_f32(f32_to_bf16(gate))) * bf16_to_f32(up));
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) qmv_lm_head_argmax_packed(
+    TENSA_GRID_PARAM,
+    const bf16_t* x, const uchar* w, const bf16_t* scales, const bf16_t* biases,
+    float* vals, uint* idxs, uint k, uint n, uint gs, uint count, uint bits
+) {
+    __shared__ float tg_vals[4];
+    __shared__ uint tg_idxs[4];
+    const uint tg = threadgroup_position_in_grid().x;
+    const uint sg = simdgroup_index_in_threadgroup();
+    const uint lane = thread_index_in_simdgroup();
+    float best = -INFINITY;
+    uint idx = 0xffffffffu;
+    for (uint row = 4u * tg + sg; row < n; row += 4u * count) {
+        const float score = bf16_to_f32(f32_to_bf16(
+            tensa_q56_dot(x, w, scales, biases, row, k, gs, lane, bits)));
+        if (score > best || (score == best && row < idx)) {
+            best = score;
+            idx = row;
+        }
+    }
+    tensa_tg_argmax_reduce_4(best, idx, sg, lane, tg, vals, idxs, tg_vals, tg_idxs);
 }

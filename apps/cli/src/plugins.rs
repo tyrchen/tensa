@@ -495,6 +495,10 @@ fn estimate_gemma4_bytes(
     let effective = if let Some(ref preq) = cfg.quantization {
         match preq.bits {
             4 => base_gib / 3,
+            // Interpolate the existing Q4 and Q8 admission estimates. As with
+            // those widths, the global bit count approximates mixed checkpoints.
+            5 => (base_gib * 39) / 100,
+            6 => (base_gib * 44) / 100,
             8 => (base_gib * 55) / 100,
             _ => base_gib,
         }
@@ -1237,6 +1241,33 @@ impl CapabilityPlugin for FluxPlugin {
 mod tests {
     use super::QWEN4_PRESET_ORDER;
     use crate::hub::{DEFAULT_MODEL_PRESET, find_preset};
+
+    #[cfg(feature = "gemma4")]
+    #[test]
+    fn gemma4_admission_uses_packed_checkpoint_width() -> Result<(), Box<dyn std::error::Error>> {
+        let mut cfg = gemma4_rs::Gemma4ModelConfig::from_json_str(
+            r#"{
+                "model_type": "gemma4",
+                "quantization": {"bits": 4, "group_size": 64},
+                "text_config": {
+                    "hidden_size": 2560, "intermediate_size": 10240, "num_hidden_layers": 2,
+                    "num_attention_heads": 8, "num_key_value_heads": 2,
+                    "layer_types": ["sliding_attention", "full_attention"]
+                }
+            }"#,
+        )?;
+        let mut previous = 0;
+        for bits in [4, 5, 6, 8] {
+            cfg.quantization
+                .as_mut()
+                .ok_or("missing quantization")?
+                .bits = bits;
+            let estimate = super::estimate_gemma4_bytes(&cfg, gemma4_rs::BaseQuantMode::Bf16);
+            assert!(estimate > previous && estimate < 15 * super::GIB);
+            previous = estimate;
+        }
+        Ok(())
+    }
 
     #[test]
     fn test_should_look_for_every_qwen4_preset_offline() {

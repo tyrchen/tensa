@@ -53,6 +53,122 @@ mod metal_parity {
         0.5 * g * (1.0 + clamped.tanh())
     }
 
+    // Pack one bit at a time, independently of the vectorized GPU extraction.
+    fn packed_fixture(
+        dev: &MetalContext,
+        bits: usize,
+        gs: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<(QuantWeight<MetalContext>, Vec<f32>)> {
+        let mut raw = vec![0u8; n * k * bits / 8];
+        let mut dense = Vec::new();
+        let mut scales = Vec::new();
+        let mut biases = Vec::new();
+        for i in 0..n * k {
+            let g = i / gs;
+            let scale = ((g % 3) + 1) as f32 / 128.0;
+            let bias = -((g % 7 + 1) as f32) / 16.0;
+            if i % gs == 0 {
+                scales.push(bf16::from_f32(scale));
+                biases.push(bf16::from_f32(bias));
+            }
+            let code = (i * 23 + i / 11 + (i / 7) * 13) % (1 << bits);
+            for j in 0..bits {
+                let b = i * bits + j;
+                raw[b / 8] |= (((code >> j) & 1) as u8) << (b % 8);
+            }
+            dense.push(code as f32 * scale + bias);
+        }
+        Ok((
+            QuantWeight {
+                w_q: dev.device_buffer_from_slice(&raw)?,
+                scales: dev.device_buffer_from_slice(&bf16_to_bytes(&scales))?,
+                biases: dev.device_buffer_from_slice(&bf16_to_bytes(&biases))?,
+                out_dim: n as u32,
+                in_dim: k as u32,
+                bits: bits as u32,
+                group_size: gs as u32,
+            },
+            dense,
+        ))
+    }
+
+    #[test]
+    fn packed_q5_q6_forward_matches_cpu() -> Result<()> {
+        let (dev, ops) = load_ops()?;
+        // Dyadic inputs keep the CPU dot product exact through the final BF16 round.
+        let (k, n) = (384, 70);
+        let inputs: Vec<_> = (0..35 * k)
+            .map(|i| bf16::from_f32(((i * 13 + i / 9) % 17) as f32 / 16.0 - 0.5))
+            .collect();
+        let x = dev.device_buffer_from_slice(&bf16_to_bytes(&inputs))?;
+        let ids = dev.device_buffer_from_slice(&[69_i32, 1, -1, 70])?;
+        for bits in [5, 6] {
+            for gs in [32, 64, 128] {
+                let (qw, dense) = packed_fixture(&dev, bits, gs, n, k)?;
+                let w = qw.as_view();
+                let mut reference = Vec::new();
+                for row in inputs.chunks_exact(k) {
+                    for weight in dense.chunks_exact(k) {
+                        reference.push(bf16::from_f32(
+                            row.iter().zip(weight).map(|(a, b)| a.to_f32() * b).sum(),
+                        ));
+                    }
+                }
+                for m in [1, 3, 35] {
+                    let y = dev.alloc_buffer(m * n * 2, Placement::Host)?;
+                    let mut batch = dev.begin_batch()?;
+                    ops.linear_affine_quantized(&mut batch, x.view(), w, y.view(), m as u32)?;
+                    batch.commit_and_wait()?;
+                    for (i, v) in bytes_to_bf16(y.as_bytes()?).iter().enumerate() {
+                        assert_eq!(*v, reference[i], "bits={bits}, gs={gs}, m={m}, i={i}");
+                    }
+                }
+
+                let alloc = |len| dev.alloc_buffer(len, Placement::Host);
+                let embed = alloc(4 * k * 2)?;
+                let gate = alloc(n)?;
+                let ple = alloc(n * 2)?;
+                let vals = alloc(LM_HEAD_ARGMAX_MAX_TGS * 4)?;
+                let idxs = alloc(LM_HEAD_ARGMAX_MAX_TGS * 4)?;
+                let top = alloc(4)?;
+                let mut batch = dev.begin_batch()?;
+                ops.embed_lookup_affine_quantized(&mut batch, ids.view(), w, embed.view(), 4, 0.5)?;
+                ops.qmv_geglu_quantized(&mut batch, x.view(), w, gate.view())?;
+                ops.qmv_geglu_mul_quantized(&mut batch, x.view(), w, x.view(), ple.view())?;
+                ops.lm_head_argmax_quantized(
+                    &mut batch,
+                    x.view(),
+                    w,
+                    vals.view(),
+                    idxs.view(),
+                    top.view(),
+                )?;
+                batch.commit_and_wait()?;
+                for (row, id) in bytes_to_bf16(embed.as_bytes()?)
+                    .chunks_exact(k)
+                    .zip([69, 1, 0, 0])
+                {
+                    for i in 0..k {
+                        assert_eq!(row[i], bf16::from_f32(dense[id * k + i] * 0.5));
+                    }
+                }
+                for (out, mul) in [(&gate, &reference[n / 2..n]), (&ple, &inputs[..n])] {
+                    for (i, v) in bytes_to_bf16(out.as_bytes()?).iter().enumerate() {
+                        let expected = gelu_tanh(reference[i].to_f32()) * mul[i].to_f32();
+                        assert!((v.to_f32() - expected).abs() <= 0.01 * expected.abs().max(1.0));
+                    }
+                }
+                let expected = (0..n)
+                    .reduce(|a, b| if reference[b] > reference[a] { b } else { a })
+                    .unwrap_or(0);
+                assert_eq!(top.as_bytes()?, (expected as u32).to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn test_should_match_unfused_qmv_geglu_for_q8_and_q4() -> Result<()> {
         let (dev, ops) = load_ops()?;

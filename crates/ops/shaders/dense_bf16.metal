@@ -715,7 +715,7 @@ kernel void bf16_gemm_nax_splitk_bm8(
 #endif
 
 // ============================================================================
-// MLX Affine Quantized QMV / QMM (4-bit and 8-bit, group_size in {32, 64, 128})
+// MLX Affine Quantized QMV / QMM (4-, 5-, 6- and 8-bit, group_size in {32, 64, 128})
 // ============================================================================
 
 /// M == 1 8-bit MLX affine quantized matvec: y[n] = dot(x, dequant(W[n])) + bias[n].
@@ -1400,9 +1400,30 @@ kernel void qmv_affine_4b_smallm(
         }
     }
 }
-/// tiling and Apple Silicon `simdgroup_float8x8` (works on M1–M5 across Metal 2.4 & 3.1).
+
+// MLX stores the low bit first. A group starts on a byte boundary even at
+// 5/6 bits. Read the second byte only when the code straddles a byte.
+inline uint tensa_affine_code(device const uchar* w, ulong index, uint bits) {
+    ulong bit = index * bits;
+    uint shift = uint(bit & 7);
+    uint word = w[bit >> 3];
+    if (shift + bits > 8) word |= uint(w[(bit >> 3) + 1]) << 8;
+    return (word >> shift) & ((1u << bits) - 1);
+}
+
+// Four aligned codes occupy at most three bytes (Q5 starts at bit 0 or 4).
+template <uint Bits>
+inline float4 tensa_unpack4(device const uchar* w, ulong index) {
+    ulong bit = index * Bits;
+    device const uchar* p = w + (bit >> 3);
+    uint word = (uint(p[0]) | (uint(p[1]) << 8) | (uint(p[2]) << 16)) >> uint(bit & 7);
+    return float4((uint4(word) >> uint4(0, Bits, 2 * Bits, 3 * Bits)) & ((1u << Bits) - 1));
+}
+
+/// Portable Q5/Q6/Q8 GEMM with 32x32x32 tiles and simdgroup_float8x8.
 /// Grid: (ceil(N / 32), ceil(M / 32), 1), Threadgroup: (128, 1, 1).
-kernel void qmm_affine_8b(
+template <uint Bits>
+kernel void qmm_affine(
     device const bf16_t* x [[buffer(0)]],
     device const uchar* wq [[buffer(1)]],
     device const bf16_t* scales [[buffer(2)]],
@@ -1473,10 +1494,11 @@ kernel void qmm_affine_8b(
                 if (full_k && w_aligned && group_size >= BK) {
                     float sc = bf16_to_f32(scales[ulong(gc) * ulong(num_groups) + ulong(g_tile)]);
                     float zr = bf16_to_f32(zeros[ulong(gc) * ulong(num_groups) + ulong(g_tile)]);
-                    uchar4 qv = *reinterpret_cast<device const uchar4*>(
-                        wq + ulong(gc) * ulong(k_dim) + ulong(k0 + c)
-                    );
-                    *reinterpret_cast<threadgroup float4*>(dst_b) = fma(float4(qv), sc, zr);
+                    ulong offset = ulong(gc) * k_dim + k0 + c;
+                    float4 qv = Bits == 8
+                        ? float4(*reinterpret_cast<device const uchar4*>(wq + offset))
+                        : tensa_unpack4<Bits>(wq, offset);
+                    *reinterpret_cast<threadgroup float4*>(dst_b) = fma(qv, sc, zr);
                 } else {
                     #pragma clang loop unroll(full)
                     for (uint i = 0; i < 4; ++i) {
@@ -1485,7 +1507,7 @@ kernel void qmm_affine_8b(
                             uint g = gk / group_size;
                             float sc = bf16_to_f32(scales[ulong(gc) * ulong(num_groups) + ulong(g)]);
                             float zr = bf16_to_f32(zeros[ulong(gc) * ulong(num_groups) + ulong(g)]);
-                            dst_b[i] = fma(float(wq[ulong(gc) * ulong(k_dim) + ulong(gk)]), sc, zr);
+                            dst_b[i] = fma(float(tensa_affine_code(wq, ulong(gc) * k_dim + gk, Bits)), sc, zr);
                         } else {
                             dst_b[i] = 0.0f;
                         }
@@ -1530,6 +1552,17 @@ kernel void qmm_affine_8b(
         }
     }
 }
+
+
+#define TENSA_AFFINE_GEMM(B) \
+    template [[host_name("qmm_affine_" #B "b")]] kernel void qmm_affine<B>( \
+        device const bf16_t*, device const uchar*, device const bf16_t*, device const bf16_t*, \
+        device const bf16_t*, device bf16_t*, constant uint&, constant uint&, constant uint&, \
+        constant uint&, constant uint&, uint2, uint, uint);
+TENSA_AFFINE_GEMM(5)
+TENSA_AFFINE_GEMM(6)
+TENSA_AFFINE_GEMM(8)
+#undef TENSA_AFFINE_GEMM
 
 /// Hardware-accelerated portable 4-bit MLX affine quantized GEMM using 32x32x32 threadgroup
 /// tiling and Apple Silicon `simdgroup_float8x8` (works on M1–M5 across Metal 2.4 & 3.1).
@@ -3339,4 +3372,108 @@ kernel void argmax_reduce_partials_f32(
     if (tid == 0u) {
         out_idx[0] = (s_idxs[0] == 0xffffffffu) ? 0u : s_idxs[0];
     }
+}
+
+// Packed Q5/Q6 forward kernels. One SIMD group reduces a row, consuming eight
+// codes per lane. The aligned blocks never span two affine groups.
+template <uint Bits>
+inline float tensa_packed_dot(
+    device const bf16_t* x, device const uchar* w, device const bf16_t* scales,
+    device const bf16_t* biases, uint row, uint k, uint gs, uint lane
+) {
+    float acc = 0.0f;
+    ulong base = ulong(row) * k;
+    uint shift = ctz(gs);
+    for (uint i = lane * 8; i < k; i += 256) {
+        float4 a = bf16x4_to_f32x4(x + i);
+        float4 b = bf16x4_to_f32x4(x + i + 4);
+        float4 qa = tensa_unpack4<Bits>(w, base + i);
+        float4 qb = tensa_unpack4<Bits>(w, base + i + 4);
+        float sum = (a.x + a.y + a.z + a.w) + (b.x + b.y + b.z + b.w);
+        ulong g = (base + i) >> shift;
+        acc = fma(dot(a, qa) + dot(b, qb), bf16_to_f32(scales[g]),
+                  fma(sum, bf16_to_f32(biases[g]), acc));
+    }
+    return simd_sum(acc);
+}
+
+inline float tensa_q56_dot(
+    device const bf16_t* x, device const uchar* w, device const bf16_t* scales,
+    device const bf16_t* biases, uint row, uint k, uint gs, uint lane, uint bits
+) {
+    return bits == 5 ? tensa_packed_dot<5>(x, w, scales, biases, row, k, gs, lane)
+                     : tensa_packed_dot<6>(x, w, scales, biases, row, k, gs, lane);
+}
+
+kernel void qmv_affine_packed(
+    device const bf16_t* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const bf16_t* scales [[buffer(2)]], device const bf16_t* biases [[buffer(3)]],
+    device bf16_t* out [[buffer(4)]], constant uint& k [[buffer(5)]],
+    constant uint& n [[buffer(6)]], constant uint& gs [[buffer(7)]],
+    constant uint& bits [[buffer(8)]], uint2 tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tg.x * 4 + sg;
+    if (row >= n) return;
+    float v = tensa_q56_dot(x + ulong(tg.y) * k, w, scales, biases, row, k, gs, lane, bits);
+    if (lane == 0) out[ulong(tg.y) * n + row] = f32_to_bf16(v);
+}
+
+kernel void embed_lookup_packed(
+    device const int* ids [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const bf16_t* scales [[buffer(2)]], device const bf16_t* biases [[buffer(3)]],
+    device bf16_t* out [[buffer(4)]], constant uint& seq [[buffer(5)]],
+    constant uint& dim [[buffer(6)]], constant uint& vocab [[buffer(7)]],
+    constant uint& gs [[buffer(8)]], constant float& scale [[buffer(9)]],
+    constant uint& bits [[buffer(10)]], uint2 pos [[thread_position_in_grid]]
+) {
+    if (pos.y >= seq || pos.x >= dim) return;
+    uint id = uint(ids[pos.y]);
+    ulong index = ulong(id < vocab ? id : 0u) * dim + pos.x;
+    ulong g = index >> ctz(gs);
+    float q = float(tensa_affine_code(w, index, bits));
+    out[ulong(pos.y) * dim + pos.x] = f32_to_bf16(
+        fma(q, bf16_to_f32(scales[g]), bf16_to_f32(biases[g])) * scale);
+}
+
+// gate+up uses stacked rows, whereas the PLE gate multiplies an external activation.
+kernel void qmv_geglu_packed(
+    device const bf16_t* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const bf16_t* scales [[buffer(2)]], device const bf16_t* biases [[buffer(3)]],
+    device const bf16_t* mul [[buffer(4)]], device bf16_t* out [[buffer(5)]],
+    constant uint& k [[buffer(6)]], constant uint& n [[buffer(7)]],
+    constant uint& gs [[buffer(8)]], constant uint& bits [[buffer(9)]],
+    constant uint& external [[buffer(10)]], uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tg * 4 + sg;
+    if (row >= n) return;
+    float gate = tensa_q56_dot(x, w, scales, biases, row, k, gs, lane, bits);
+    bf16_t up = external ? mul[row]
+        : f32_to_bf16(tensa_q56_dot(x, w, scales, biases, row + n, k, gs, lane, bits));
+    if (lane == 0) out[row] = f32_to_bf16(
+        tensa_gelu_tanh_f32(bf16_to_f32(f32_to_bf16(gate))) * bf16_to_f32(up));
+}
+
+kernel void qmv_lm_head_argmax_packed(
+    device const bf16_t* x [[buffer(0)]], device const uchar* w [[buffer(1)]],
+    device const bf16_t* scales [[buffer(2)]], device const bf16_t* biases [[buffer(3)]],
+    device float* vals [[buffer(4)]], device uint* idxs [[buffer(5)]],
+    constant uint& k [[buffer(6)]], constant uint& n [[buffer(7)]],
+    constant uint& gs [[buffer(8)]], constant uint& count [[buffer(9)]],
+    constant uint& bits [[buffer(10)]], uint tg [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float tg_vals[4];
+    threadgroup uint tg_idxs[4];
+    float best = -INFINITY;
+    uint idx = 0xffffffffu;
+    for (uint row = 4 * tg + sg; row < n; row += 4 * count) {
+        float score = bf16_to_f32(f32_to_bf16(tensa_q56_dot(x, w, scales, biases, row, k, gs, lane, bits)));
+        if (score > best || (score == best && row < idx)) {
+            best = score;
+            idx = row;
+        }
+    }
+    tensa_tg_argmax_reduce_4(best, idx, sg, lane, tg, vals, idxs, tg_vals, tg_idxs);
 }

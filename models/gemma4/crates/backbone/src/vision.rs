@@ -17,6 +17,7 @@ use crate::{
         RmsNormClampedParams, VisionGegluSplitParams, VisionPoolParams, VisionPosAddParams,
         VisionQkvSplitParams, VisionSdpaParams,
     },
+    weights::LinearWeight,
 };
 
 const CLAMP_LO_NONE: f32 = -1e30;
@@ -512,7 +513,7 @@ pub struct VisionTower<B: Backend> {
     layers: Vec<VisionLayer<B>>,
     std_bias: Option<B::Buffer>,
     std_scale: Option<B::Buffer>,
-    embed_vision_proj: B::Buffer,
+    embed_vision_proj: LinearWeight<B>,
     inv_freq: B::Buffer,
     memory_bytes: usize,
 }
@@ -562,7 +563,7 @@ impl<B: Gemma4Backend> VisionTower<B> {
             repo,
             &format!("{pfx}.patch_embedder.position_embedding_table"),
         )?;
-        let embed_vision_proj = load_bf16_or_dequant_mlx_buf(
+        let embed_vision_proj = load_vision_projection(
             dev,
             repo,
             &format!("{ev_pfx}.embedding_projection.weight"),
@@ -656,7 +657,7 @@ impl<B: Gemma4Backend> VisionTower<B> {
 
         let mut memory_bytes = input_proj.len_bytes()
             + position_embedding_table.len_bytes()
-            + embed_vision_proj.len_bytes()
+            + embed_vision_proj.memory_bytes()
             + inv_freq.len_bytes()
             + std_bias.as_ref().map_or(0, DeviceBuffer::len_bytes)
             + std_scale.as_ref().map_or(0, DeviceBuffer::len_bytes);
@@ -696,7 +697,7 @@ impl<B: Gemma4Backend> VisionTower<B> {
     pub fn collect_weight_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
         out.push(&self.input_proj);
         out.push(&self.position_embedding_table);
-        out.push(&self.embed_vision_proj);
+        self.embed_vision_proj.collect_buffers(out);
         out.push(&self.inv_freq);
         if let Some(b) = &self.std_bias {
             out.push(b);
@@ -1033,10 +1034,10 @@ impl<B: Gemma4Backend> VisionTower<B> {
             eps,
         )?;
         batch.barrier()?;
-        kernels.linear_bf16(
+        kernels.linear_weight_fwd(
             batch,
             scratch.pooled_norm.view(),
-            self.embed_vision_proj.view(),
+            &self.embed_vision_proj,
             out_text_embeds,
             num_soft,
             self.text_hidden_size as u32,
@@ -1170,41 +1171,13 @@ fn load_bf16_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Res
     }
 }
 
-fn load_bf16_vec(repo: &SafetensorsRepo, name: &str) -> Result<Vec<bf16>> {
-    let (meta, raw) = repo.read_vec(name)?;
-    match meta.dtype {
-        StDtype::BF16 => Ok(raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_le_bytes(b))
-            .collect()),
-        StDtype::F16 => Ok(raw
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_f32(half::f16::from_le_bytes(b).to_f32()))
-            .collect()),
-        StDtype::F32 => Ok(raw
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&b| bf16::from_f32(f32::from_le_bytes(b)))
-            .collect()),
-        other => Err(Gemma4Error::Weight {
-            name: name.to_owned(),
-            reason: format!("unsupported dtype {other:?} (expected BF16, F16, or F32)"),
-        }),
-    }
-}
-
-pub(super) fn load_bf16_or_dequant_mlx_buf<B: Backend>(
+pub(super) fn load_vision_projection<B: Backend>(
     dev: &B,
     repo: &SafetensorsRepo,
     name: &str,
     rows: usize,
     cols: usize,
-) -> Result<B::Buffer> {
+) -> Result<LinearWeight<B>> {
     let stem = name.strip_suffix(".weight").unwrap_or(name);
     let group_hint = repo
         .meta(&format!("{stem}.scales"))
@@ -1214,7 +1187,7 @@ pub(super) fn load_bf16_or_dequant_mlx_buf<B: Backend>(
     let Some((out_dim, in_dim, bits, group_size)) =
         crate::weights::infer_mlx_quant_spec(repo, name, group_hint)?
     else {
-        return load_bf16_buf(dev, repo, name);
+        return load_bf16_buf(dev, repo, name).map(LinearWeight::Bf16);
     };
     if (out_dim, in_dim) != (rows, cols) {
         return Err(Gemma4Error::Weight {
@@ -1222,30 +1195,8 @@ pub(super) fn load_bf16_or_dequant_mlx_buf<B: Backend>(
             reason: "MLX projection shape does not match vision and text hidden sizes".to_owned(),
         });
     }
-    let scales = load_bf16_vec(repo, &format!("{stem}.scales"))?;
-    let biases = load_bf16_vec(repo, &format!("{stem}.biases"))?;
-    let len = rows.checked_mul(cols).ok_or_else(|| Gemma4Error::Weight {
-        name: name.to_owned(),
-        reason: "vision projection size overflow".to_owned(),
-    })?;
-    let group_size = group_size as usize;
-    if scales.len() != len / group_size || biases.len() != scales.len() {
-        return Err(Gemma4Error::Weight {
-            name: name.to_owned(),
-            reason: "invalid MLX vision projection scales/biases".to_owned(),
-        });
-    }
-    let mut codes = vec![0_u8; len];
-    crate::weights::read_mlx_as_q8(repo, name, bits, &mut codes)?;
-    let mut out = Vec::with_capacity(len);
-    for ((group, scale), bias) in codes.chunks_exact(group_size).zip(scales).zip(biases) {
-        out.extend(
-            group
-                .iter()
-                .map(|&q| bf16::from_f32(f32::from(q) * scale.to_f32() + bias.to_f32()).to_bits()),
-        );
-    }
-    Ok(dev.buffer_from_slice(&out)?)
+    crate::weights::load_mlx_quant_single(dev, repo, name, rows, cols, bits, group_size)
+        .map(LinearWeight::Quant)
 }
 
 fn load_f32_buf<B: Backend>(dev: &B, repo: &SafetensorsRepo, name: &str) -> Result<B::Buffer> {

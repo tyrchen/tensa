@@ -23,7 +23,7 @@ pub struct QuantView<'a, B: Backend> {
     pub out_dim: u32,
     /// Input features `K` (must be a multiple of `group_size` and 8).
     pub in_dim: u32,
-    /// Bit width (`3`, `4`, `6`, or `8`).
+    /// Bit width (`3`, `4`, `5`, `6`, or `8`).
     pub bits: u32,
     /// Group size (`32`, `64`, or `128`).
     pub group_size: u32,
@@ -64,7 +64,7 @@ pub struct QuantWeight<B: Backend> {
     pub out_dim: u32,
     /// Input columns `K`.
     pub in_dim: u32,
-    /// Bit width (`3`, `4`, `6`, or `8`).
+    /// Bit width (`3`, `4`, `5`, `6`, or `8`).
     pub bits: u32,
     /// Group size (`32`, `64`, or `128`).
     pub group_size: u32,

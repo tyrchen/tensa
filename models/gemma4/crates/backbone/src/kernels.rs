@@ -1,14 +1,14 @@
 //! GPU kernel wrappers and [`Gemma4Backend`] trait for `gemma4-backbone`
 //! (`clade:DES-479`, `clade:RFC-135`, `clade:RFC-137`).
 //!
-//! Dense BF16 and MLX affine Q4/Q8 GEMM/GEMV/GeGLU/LM-head-argmax are delegated directly to
+//! Dense BF16 and MLX affine Q4/Q5/Q6/Q8 GEMM/GEMV/GeGLU/LM-head-argmax are delegated directly to
 //! `tensa-ops` (`TENSA_OPS_METALLIB` on Metal 3/4 NAX; `TENSA_OPS_CUDA_BUNDLE` on CUDA SM80+
 //! Tensor Cores), while Gemma 4's fused QKV/PLE/Ring-SDPA/Vision/Sampling kernels live in
 //! `gemma4.{metal,cu}`.
 
 use tensa_core::{
-    Backend, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, QuantView,
-    Result as CoreResult,
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
+    Placement, QuantView, Result as CoreResult,
 };
 use tensa_ops::{SharedQuantOps, SharedTrainOps};
 
@@ -481,7 +481,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
     }
 
     /// Encodes forward linear projection `out[m, n] = x[m, k] @ W[n, k]^T` for either a BF16
-    /// buffer or an MLX affine `Q4`/`Q8` quantized weight (`clade:DES-479`).
+    /// buffer or an MLX affine `Q4`/`Q5`/`Q6`/`Q8` quantized weight (`clade:DES-479`).
     #[allow(clippy::too_many_arguments)]
     pub fn linear_weight_fwd(
         &self,
@@ -495,6 +495,36 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
     ) -> CoreResult<()> {
         match w {
             LinearWeight::Bf16(buf) => self.linear_bf16(batch, x, buf.view(), out, m, n, k),
+            LinearWeight::Mixed(parts) => {
+                if parts.iter().any(|q| q.in_dim != k)
+                    || parts
+                        .iter()
+                        .try_fold(0u32, |sum, q| sum.checked_add(q.out_dim))
+                        != Some(n)
+                {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "linear_weight_fwd",
+                        reason: "mixed projection shape mismatch".into(),
+                    });
+                }
+                // Each component writes its own columns in the interleaved output.
+                for row in 0..m as usize {
+                    let input = x.subslice(row * k as usize * 2, k as usize * 2)?;
+                    let mut offset = row * n as usize * 2;
+                    for part in parts {
+                        let len = part.out_dim as usize * 2;
+                        self.quant_ops.linear_affine_quantized(
+                            batch,
+                            input,
+                            part.as_view(),
+                            out.subslice(offset, len)?,
+                            1,
+                        )?;
+                        offset += len;
+                    }
+                }
+                Ok(())
+            }
             LinearWeight::Quant(qw) => {
                 self.quant_ops
                     .linear_affine_quantized(batch, x, qw.as_view(), out, m)
@@ -519,6 +549,10 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         beta: f32,
     ) -> CoreResult<()> {
         match w {
+            LinearWeight::Mixed(_) => Err(BackendError::InvalidArgs {
+                kernel: "linear_weight_bwd",
+                reason: "mixed projections only support linear forward passes".into(),
+            }),
             LinearWeight::Bf16(buf) => {
                 self.train_ops
                     .bf16_gemm_nn(batch, dy, buf.view(), dx, m, n, k, alpha, beta, false)
@@ -531,7 +565,8 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         }
     }
 
-    /// Encodes scaled embedding lookup for either BF16 or MLX affine `Q4`/`Q8` embedding tables.
+    /// Encodes scaled embedding lookup for either BF16 or MLX affine `Q4`/`Q5`/`Q6`/`Q8` embedding
+    /// tables.
     #[allow(clippy::too_many_arguments)]
     pub fn embed_weight_scaled(
         &self,
@@ -545,6 +580,10 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         scale: f32,
     ) -> CoreResult<()> {
         match table {
+            LinearWeight::Mixed(_) => Err(BackendError::InvalidArgs {
+                kernel: "embed_weight_scaled",
+                reason: "mixed projections only support linear forward passes".into(),
+            }),
             LinearWeight::Bf16(buf) => {
                 self.embed_gather_scaled(batch, ids, buf.view(), out, s, d, vocab, scale)
             }
@@ -604,7 +643,8 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
     }
 
     /// Encodes fused LM-head matvec + argmax directly into `out_idx[0]` (`u32`) for BF16 or
-    /// affine `Q4`/`Q8` weights, avoiding `[vocab]` logits materialization on greedy decode.
+    /// affine `Q4`/`Q5`/`Q6`/`Q8` weights, avoiding `[vocab]` logits materialization on greedy
+    /// decode.
     #[allow(clippy::too_many_arguments)]
     pub fn lm_head_argmax(
         &self,
@@ -618,6 +658,10 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         k: u32,
     ) -> CoreResult<()> {
         match w {
+            LinearWeight::Mixed(_) => Err(BackendError::InvalidArgs {
+                kernel: "lm_head_argmax",
+                reason: "mixed projections only support linear forward passes".into(),
+            }),
             LinearWeight::Bf16(buf) => self.quant_ops.lm_head_argmax_bf16(
                 batch,
                 x,

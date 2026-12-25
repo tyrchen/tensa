@@ -3,7 +3,7 @@
 
 use half::bf16;
 use safetensors::Dtype as StDtype;
-use tensa_core::{Backend, DeviceBuffer, Placement, QuantWeight, SafetensorsRepo};
+use tensa_core::{Backend, DeviceBuffer, QuantWeight, SafetensorsRepo};
 
 use crate::{
     config::{Gemma4ModelConfig, LayerAttentionType, QuantizationConfig},
@@ -13,8 +13,8 @@ use crate::{
 /// Storage precision requested when loading a BF16 Gemma 4 checkpoint (`clade:RES-233`,
 /// `clade:DES-479`).
 ///
-/// Pre-quantized MLX checkpoints ignore this setting. Q5, Q6 and mixed-width fused projections
-/// use losslessly widened Q8 codes. Uniform Q4 and Q8 matrices retain their native packing.
+/// Pre-quantized MLX checkpoints ignore this setting. All affine weights retain their native
+/// packing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BaseQuantMode {
     /// Native BF16 dense weights (default).
@@ -33,13 +33,15 @@ pub enum BaseQuantMode {
 }
 
 /// A 2D projection or embedding matrix resident in GPU memory as either dense BF16 or MLX affine
-/// `Q4`/`Q8`.
+/// `Q4`/`Q5`/`Q6`/`Q8`.
 #[derive(Debug)]
 pub enum LinearWeight<B: Backend> {
     /// Row-major BF16 matrix `[out_dim, in_dim]`.
     Bf16(B::Buffer),
-    /// MLX affine quantized matrix (`bits` in `{4, 8}`, `group_size` in `{32, 64, 128}`).
+    /// MLX affine quantized matrix (`bits` in `{4, 5, 6, 8}`, `group_size` in `{32, 64, 128}`).
     Quant(QuantWeight<B>),
+    /// Row-concatenated projections with different native widths (inference only).
+    Mixed(Vec<QuantWeight<B>>),
 }
 
 impl<B: Backend> LinearWeight<B> {
@@ -49,6 +51,7 @@ impl<B: Backend> LinearWeight<B> {
         match self {
             Self::Bf16(b) => b.len_bytes(),
             Self::Quant(q) => q.memory_bytes(),
+            Self::Mixed(parts) => parts.iter().map(QuantWeight::memory_bytes).sum(),
         }
     }
 
@@ -56,10 +59,11 @@ impl<B: Backend> LinearWeight<B> {
     pub fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
         match self {
             Self::Bf16(b) => out.push(b),
-            Self::Quant(q) => {
-                out.push(&q.w_q);
-                out.push(&q.scales);
-                out.push(&q.biases);
+            Self::Quant(q) => out.extend([&q.w_q, &q.scales, &q.biases]),
+            Self::Mixed(parts) => {
+                for q in parts {
+                    out.extend([&q.w_q, &q.scales, &q.biases]);
+                }
             }
         }
     }
@@ -69,7 +73,7 @@ impl<B: Backend> LinearWeight<B> {
     pub const fn as_bf16(&self) -> Option<&B::Buffer> {
         match self {
             Self::Bf16(b) => Some(b),
-            Self::Quant(_) => None,
+            Self::Quant(_) | Self::Mixed(_) => None,
         }
     }
 }
@@ -595,44 +599,6 @@ fn infer_bits_group_from_ratio(
     })
 }
 
-/// Expand eight little-endian affine codes at a time, including codes crossing U32 boundaries.
-/// Walking backwards lets even the multi-GiB PLE table share its input and output allocation.
-fn widen_codes<const BITS: usize>(dst: &mut [u8]) {
-    for block in (0..dst.len() / 8).rev() {
-        let mut word = [0_u8; 8];
-        word[..BITS].copy_from_slice(&dst[block * BITS..(block + 1) * BITS]);
-        let mut packed = u64::from_le_bytes(word);
-        for code in &mut dst[block * 8..(block + 1) * 8] {
-            *code = packed.to_le_bytes()[0] & ((1 << BITS) - 1);
-            packed >>= BITS;
-        }
-    }
-}
-
-/// Widen integer codes only. Each group's original scale and bias remain unchanged.
-pub(crate) fn read_mlx_as_q8(
-    repo: &SafetensorsRepo,
-    name: &str,
-    bits: u32,
-    dst: &mut [u8],
-) -> Result<()> {
-    if !dst.len().is_multiple_of(8) || !matches!(bits, 4..=6 | 8) {
-        return Err(Gemma4Error::Weight {
-            name: name.to_owned(),
-            reason: "invalid affine code width or output length".to_owned(),
-        });
-    }
-    let packed_len = dst.len() / 8 * bits as usize;
-    repo.read_into(name, &mut dst[..packed_len])?;
-    match bits {
-        4 => widen_codes::<4>(dst),
-        5 => widen_codes::<5>(dst),
-        6 => widen_codes::<6>(dst),
-        _ => {}
-    }
-    Ok(())
-}
-
 fn read_bf16_matrix_bytes(repo: &SafetensorsRepo, name: &str) -> Result<(usize, usize, Vec<u8>)> {
     let (meta, raw) = repo.read_vec(name)?;
     if meta.shape.len() != 2 {
@@ -690,12 +656,13 @@ fn load_embed_weight<B: Backend>(
     if let Some((out_dim, in_dim, bits, group_size)) =
         infer_mlx_quant_spec(repo, name, ckpt_q.map(|q| q.group_size))?
     {
-        return load_mlx_quant_single(dev, repo, name, out_dim, in_dim, bits, group_size);
+        return load_mlx_quant_single(dev, repo, name, out_dim, in_dim, bits, group_size)
+            .map(LinearWeight::Quant);
     }
     Ok(LinearWeight::Bf16(load_bf16_buf(dev, repo, name)?))
 }
 
-fn load_mlx_quant_single<B: Backend>(
+pub(super) fn load_mlx_quant_single<B: Backend>(
     dev: &B,
     repo: &SafetensorsRepo,
     name: &str,
@@ -703,27 +670,15 @@ fn load_mlx_quant_single<B: Backend>(
     in_dim: usize,
     bits: u32,
     group_size: u32,
-) -> Result<LinearWeight<B>> {
+) -> Result<QuantWeight<B>> {
     let (s_name, b_name) = scales_and_biases_names(name).ok_or_else(|| Gemma4Error::Weight {
         name: name.to_owned(),
         reason: "missing `.weight` suffix".to_owned(),
     })?;
-    let (w_q, bits) = if matches!(bits, 5 | 6) {
-        let len = out_dim
-            .checked_mul(in_dim)
-            .ok_or_else(|| Gemma4Error::Weight {
-                name: name.to_owned(),
-                reason: "expanded MLX matrix size overflow".to_owned(),
-            })?;
-        let mut buf = dev.alloc_buffer(len, Placement::Host)?;
-        read_mlx_as_q8(repo, name, bits, buf.as_mut_bytes()?)?;
-        (buf, 8)
-    } else {
-        (repo.load_buffer(dev, name)?.1, bits)
-    };
+    let (_, w_q) = repo.load_buffer(dev, name)?;
     let scales = load_bf16_buf(dev, repo, &s_name)?;
     let biases = load_bf16_buf(dev, repo, &b_name)?;
-    Ok(LinearWeight::Quant(QuantWeight {
+    Ok(QuantWeight {
         w_q,
         scales,
         biases,
@@ -737,7 +692,7 @@ fn load_mlx_quant_single<B: Backend>(
         })?,
         bits,
         group_size,
-    }))
+    })
 }
 
 fn load_linear_weight<B: Backend>(
@@ -750,7 +705,8 @@ fn load_linear_weight<B: Backend>(
     if let Some((out_dim, in_dim, bits, group_size)) =
         infer_mlx_quant_spec(repo, name, ckpt_q.map(|q| q.group_size))?
     {
-        return load_mlx_quant_single(dev, repo, name, out_dim, in_dim, bits, group_size);
+        return load_mlx_quant_single(dev, repo, name, out_dim, in_dim, bits, group_size)
+            .map(LinearWeight::Quant);
     }
     match quant_mode {
         BaseQuantMode::Bf16 => Ok(LinearWeight::Bf16(load_bf16_buf(dev, repo, name)?)),
@@ -786,8 +742,6 @@ fn load_concat_linear_weight<B: Backend>(
     if let Some((_, in_dim0, bits0, gs0)) =
         infer_mlx_quant_spec(repo, first, ckpt_q.map(|q| q.group_size))?
     {
-        // Fused projections share one kernel width. Keep all-Q4 matrices packed.
-        let mut fused_bits = 4;
         let mut specs = Vec::with_capacity(names.len());
         let mut total_out = 0_usize;
         let mut w_all = Vec::new();
@@ -811,32 +765,26 @@ fn load_concat_linear_weight<B: Backend>(
                     ),
                 });
             }
-            if bits != 4 {
-                fused_bits = 8;
-            }
             specs.push((name, o, bits));
         }
-        for (name, o, bits) in specs {
+        // A single kernel can only interpret one packing. Keep heterogeneous
+        // projections separate rather than padding their codes to the widest one.
+        if specs.iter().any(|&(_, _, bits)| bits != bits0) {
+            let parts = specs
+                .into_iter()
+                .map(|(name, o, bits)| {
+                    load_mlx_quant_single(dev, repo, name, o, in_dim0, bits, gs0)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(LinearWeight::Mixed(parts));
+        }
+        for (name, o, _) in specs {
             let (s_name, b_name) =
                 scales_and_biases_names(name).ok_or_else(|| Gemma4Error::Weight {
                     name: name.to_owned(),
                     reason: "missing `.weight` suffix".to_owned(),
                 })?;
-            let start = w_all.len();
-            let end = o
-                .checked_mul(in_dim0)
-                .map(|n| if fused_bits == 4 { n / 2 } else { n })
-                .and_then(|n| start.checked_add(n))
-                .ok_or_else(|| Gemma4Error::Weight {
-                    name: name.to_owned(),
-                    reason: "fused MLX matrix size overflow".to_owned(),
-                })?;
-            w_all.resize(end, 0_u8);
-            if fused_bits == 4 {
-                repo.read_into(name, &mut w_all[start..])?;
-            } else {
-                read_mlx_as_q8(repo, name, bits, &mut w_all[start..])?;
-            }
+            w_all.extend(repo.read_vec(name)?.1);
             let (s_meta, s_raw) = repo.read_vec(&s_name)?;
             let (b_meta, b_raw) = repo.read_vec(&b_name)?;
             total_out += o;
@@ -855,7 +803,7 @@ fn load_concat_linear_weight<B: Backend>(
                 name: first.to_owned(),
                 reason: "concat in_dim exceeds u32".to_owned(),
             })?,
-            bits: fused_bits,
+            bits: bits0,
             group_size: gs0,
         }));
     }
@@ -1029,23 +977,12 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn widen_mlx_codes_across_word_boundaries() {
-        // Each fixture encodes the four smallest and four largest unsigned codes.
-        let mut q5 = [0; 32];
-        q5[..20].copy_from_slice(&[32, 136, 193, 187, 255].repeat(4));
-        widen_codes::<5>(&mut q5);
-        assert_eq!(q5.as_slice(), [0, 1, 2, 3, 28, 29, 30, 31].repeat(4));
-        let mut q6 = [0; 32];
-        q6[..24].copy_from_slice(&[64, 32, 12, 124, 239, 255].repeat(4));
-        widen_codes::<6>(&mut q6);
-        assert_eq!(q6.as_slice(), [0, 1, 2, 3, 60, 61, 62, 63].repeat(4));
-    }
-
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]
     #[test]
     fn load_mixed_mlx_embedding_and_fused_projections() -> Result<()> {
         use std::io::Write;
+
+        use tensa_core::{CommandList, Placement};
 
         let mut header = serde_json::Map::new();
         let mut data = Vec::new();
@@ -1085,34 +1022,51 @@ mod tests {
         else {
             return Err(Gemma4Error::Config("expected quantized embedding".into()));
         };
-        assert_eq!(embed.bits, 8);
-        assert_eq!(embed.w_q.as_bytes()?, &[63; 32]);
-        let vision = crate::vision::load_bf16_or_dequant_mlx_buf(&dev, &repo, "b.weight", 1, 32)?;
-        assert_eq!(
-            vision.as_bytes()?,
-            bf16::from_f32(14.5).to_le_bytes().repeat(32)
-        );
+        assert_eq!(embed.bits, 6);
+        assert_eq!(embed.w_q.as_bytes()?, &[255; 24]);
+        let vision = crate::vision::load_vision_projection(&dev, &repo, "b.weight", 1, 32)?;
+        assert!(matches!(vision, LinearWeight::Quant(q) if q.bits == 5 && q.w_q.len_bytes() == 20));
+        for (name, bits) in [("b.weight", 5), ("c.weight", 6)] {
+            let LinearWeight::Quant(q) =
+                load_concat_linear_weight(&dev, &repo, &[name, name], cfg, mode)?
+            else {
+                return Err(Gemma4Error::Config("expected fused projection".into()));
+            };
+            assert_eq!(
+                (q.out_dim, q.in_dim, q.bits, q.group_size),
+                (2, 32, bits, 32)
+            );
+            assert_eq!(q.w_q.as_bytes()?, vec![255; bits as usize * 8]);
+            assert_eq!(
+                q.scales.as_bytes()?,
+                bf16::from_f32(0.5).to_le_bytes().repeat(2)
+            );
+            assert_eq!(
+                q.biases.as_bytes()?,
+                bf16::from_f32(-1.0).to_le_bytes().repeat(2)
+            );
+        }
         let names = ["a.weight", "b.weight", "c.weight", "d.weight"];
-        let LinearWeight::Quant(fused) = load_concat_linear_weight(&dev, &repo, &names, cfg, mode)?
-        else {
-            return Err(Gemma4Error::Config("expected quantized projection".into()));
+        let mixed = load_concat_linear_weight(&dev, &repo, &names, cfg, mode)?;
+        let LinearWeight::Mixed(parts) = &mixed else {
+            return Err(Gemma4Error::Config("expected mixed projection".into()));
         };
         assert_eq!(
-            (fused.out_dim, fused.in_dim, fused.bits, fused.group_size),
-            (4, 32, 8, 32)
+            parts.iter().map(|q| q.bits).collect::<Vec<_>>(),
+            [4, 5, 6, 8]
         );
-        assert_eq!(
-            fused.w_q.as_bytes()?,
-            [[15; 32], [31; 32], [63; 32], [255; 32]].concat()
-        );
-        assert_eq!(
-            fused.scales.as_bytes()?,
-            bf16::from_f32(0.5).to_le_bytes().repeat(4)
-        );
-        assert_eq!(
-            fused.biases.as_bytes()?,
-            bf16::from_f32(-1.0).to_le_bytes().repeat(4)
-        );
+        assert_eq!(mixed.memory_bytes(), (4 + 5 + 6 + 8) * 4 + 4 * 4);
+        let kernels = crate::kernels::Gemma4Kernels::load(&dev)?;
+        let x = dev.device_buffer_from_slice(&[bf16::ONE.to_bits(); 64])?;
+        let y = dev.alloc_buffer(16, Placement::Host)?;
+        let mut batch = dev.begin_batch()?;
+        kernels.linear_weight_fwd(&mut batch, x.view(), &mixed, y.view(), 2, 4, 32)?;
+        batch.commit_and_wait()?;
+        let expected: Vec<_> = [15., 31., 63., 255.]
+            .into_iter()
+            .flat_map(|q| bf16::from_f32((q * 0.5 - 1.0) * 32.0).to_le_bytes())
+            .collect();
+        assert_eq!(y.as_bytes()?, expected.repeat(2));
         Ok(())
     }
 }
