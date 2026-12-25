@@ -7,11 +7,11 @@ use std::{
 };
 
 use cudarc::driver::{
-    CudaContext as DriverContext, CudaFunction, CudaModule, CudaStream, result, sys,
+    CudaContext as DriverContext, CudaEvent, CudaFunction, CudaModule, CudaStream, result, sys,
 };
 use tensa_core::{
     Backend, BackendError, BatchOptions, CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind,
-    DeviceView, KernelLibrary, Placement, ResidencySet, Result,
+    DeviceView, GemmDescriptor, KernelLibrary, Placement, ResidencySet, Result,
 };
 
 use crate::{
@@ -28,6 +28,41 @@ const WIDE_GPU_SM_COUNT: u32 = 64;
 const GRAPHS_ENV: &str = "TENSA_CUDA_GRAPHS";
 /// Legacy environment variable checked if `TENSA_CUDA_GRAPHS` is unset.
 const LEGACY_GRAPHS_ENV: &str = "QWEN4_CUDA_GRAPHS";
+/// Environment variable disabling `cuBLASLt` training GEMM routing when set to `0`.
+const CUBLASLT_ENV: &str = "TENSA_CUDA_CUBLASLT";
+/// Environment variable enabling TF32 Tensor Cores for FP32 `cuBLASLt` GEMM when set to `1`.
+const TF32_ENV: &str = "TENSA_CUDA_TF32";
+
+/// Lightweight synchronization event bridging compute and async H2D/D2H transfer streams
+/// (`clade:DES-497`, M0-PR3).
+pub struct CudaStreamEvent {
+    raw: CudaEvent,
+}
+
+impl fmt::Debug for CudaStreamEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CudaStreamEvent").finish_non_exhaustive()
+    }
+}
+
+impl CudaStreamEvent {
+    /// Blocks the host thread until all GPU operations preceding this event complete.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Execution`] on CUDA driver failure.
+    pub fn synchronize(&self) -> Result<()> {
+        self.raw
+            .synchronize()
+            .map_err(|err| BackendError::Execution(format!("cuEventSynchronize failed: {err}")))
+    }
+
+    /// Returns `true` if the event has already been signaled without blocking.
+    #[must_use]
+    pub fn is_complete(&self) -> bool {
+        self.raw.is_complete()
+    }
+}
 
 /// A loaded CUDA kernel entry point.
 #[derive(Clone)]
@@ -137,14 +172,18 @@ impl KernelLibrary<CudaContext> for CudaLibrary {
     }
 }
 
-/// Shared NVIDIA CUDA execution context: one device, one in-order stream, and CUDA graph cache.
+/// Shared NVIDIA CUDA execution context: compute stream, dedicated async transfer stream,
+/// `cuBLASLt` Tensor Core handle, and CUDA graph cache.
 pub struct CudaContext {
     // Dropped first: the cached graphs reference loaded modules' functions.
     graphs: Arc<Mutex<GraphCache>>,
     batch_pool: Arc<Mutex<Option<BatchStorage>>>,
-    cublaslt: Mutex<Option<CublasLtFp8>>,
+    cublaslt: Arc<Mutex<Option<CublasLtFp8>>>,
     ctx: Arc<DriverContext>,
     stream: Arc<CudaStream>,
+    transfer_stream: Arc<CudaStream>,
+    cublaslt_enabled: bool,
+    allow_tf32: bool,
     device_name: String,
     compute_capability: (i32, i32),
     sm_count: u32,
@@ -214,6 +253,9 @@ impl CudaContext {
             .map_err(creation("cuDeviceGetAttribute"))?;
         let total_mem = ctx.total_mem().map_err(creation("cuDeviceTotalMem"))?;
         let stream = ctx.new_stream().map_err(creation("cuStreamCreate"))?;
+        let transfer_stream = ctx
+            .new_stream()
+            .map_err(creation("cuStreamCreate(transfer)"))?;
         let async_mem_pool =
             attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED)
                 .is_ok_and(|v| v != 0);
@@ -247,15 +289,21 @@ impl CudaContext {
         let graphs_enabled = std::env::var(GRAPHS_ENV)
             .or_else(|_| std::env::var(LEGACY_GRAPHS_ENV))
             .map_or(true, |v| v != "0");
+        let cublaslt_enabled = std::env::var(CUBLASLT_ENV).map_or(true, |v| v != "0");
+        let allow_tf32 =
+            std::env::var(TF32_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
         Ok(Self {
             graphs: Arc::new(Mutex::new(GraphCache::new(
                 Arc::clone(&ctx),
                 graphs_enabled,
             ))),
             batch_pool: Arc::new(Mutex::new(None)),
-            cublaslt: Mutex::new(None),
+            cublaslt: Arc::new(Mutex::new(None)),
             ctx,
             stream,
+            transfer_stream,
+            cublaslt_enabled,
+            allow_tf32,
             device_name,
             compute_capability,
             sm_count,
@@ -486,6 +534,209 @@ impl CudaContext {
             k,
         )?;
         Ok(true)
+    }
+
+    /// Executes a general row-major `cuBLASLt` training/inference GEMM (`NT`, `NN`, or `TN`) on
+    /// the compute stream (`BF16`, `F16`, or `F32` inputs; `BF16`, `F16`, or `F32` output).
+    ///
+    /// Returns `Ok(true)` if executed via `cuBLASLt`, or `Ok(false)` when `libcublasLt.so` is
+    /// absent or `TENSA_CUDA_CUBLASLT=0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on invalid bounds or cuBLASLt execution failure.
+    pub fn try_cublaslt_gemm(
+        &self,
+        a: CudaView<'_>,
+        b: CudaView<'_>,
+        bias: Option<CudaView<'_>>,
+        c: CudaView<'_>,
+        desc: GemmDescriptor,
+    ) -> Result<bool> {
+        if !self.cublaslt_enabled || desc.m == 0 || desc.n == 0 || desc.k == 0 {
+            return Ok(false);
+        }
+        self.ctx
+            .bind_to_thread()
+            .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+        let mut guard = self
+            .cublaslt
+            .lock()
+            .map_err(|_| BackendError::Execution("cublasLt handle mutex poisoned".to_owned()))?;
+        if guard.is_none() {
+            match CublasLtFp8::try_new()? {
+                Some(h) => *guard = Some(h),
+                None => return Ok(false),
+            }
+        }
+        let Some(handle) = guard.as_mut() else {
+            return Ok(false);
+        };
+        handle.gemm_general(
+            &self.stream,
+            a.device_ptr(),
+            b.device_ptr(),
+            bias.map(|bv| bv.device_ptr()),
+            c.device_ptr(),
+            desc,
+            self.allow_tf32,
+        )?;
+        Ok(true)
+    }
+
+    /// Records a non-timing synchronization event on the primary compute stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Execution`] if CUDA fails to record the event.
+    pub fn record_compute_event(&self) -> Result<CudaStreamEvent> {
+        let raw = self
+            .stream
+            .record_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
+            .map_err(|e| BackendError::Execution(format!("cuEventRecord(compute) failed: {e}")))?;
+        Ok(CudaStreamEvent { raw })
+    }
+
+    /// Records a non-timing synchronization event on the dedicated async H2D/D2H transfer stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Execution`] if CUDA fails to record the event.
+    pub fn record_transfer_event(&self) -> Result<CudaStreamEvent> {
+        let raw = self
+            .transfer_stream
+            .record_event(Some(sys::CUevent_flags::CU_EVENT_DISABLE_TIMING))
+            .map_err(|e| BackendError::Execution(format!("cuEventRecord(transfer) failed: {e}")))?;
+        Ok(CudaStreamEvent { raw })
+    }
+
+    /// Enqueues a non-blocking GPU-side wait so subsequent work on the compute stream waits until
+    /// `event` is signaled (enabling overlap between compute and PCIe transfers / CPU offload).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Execution`] on CUDA driver failure.
+    pub fn wait_compute_on_event(&self, event: &CudaStreamEvent) -> Result<()> {
+        self.stream
+            .wait(&event.raw)
+            .map_err(|e| BackendError::Execution(format!("cuStreamWaitEvent(compute) failed: {e}")))
+    }
+
+    /// Enqueues a non-blocking GPU-side wait so subsequent transfers on the async transfer stream
+    /// wait until `event` (e.g. a compute stream barrier) is signaled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Execution`] on CUDA driver failure.
+    pub fn wait_transfer_on_event(&self, event: &CudaStreamEvent) -> Result<()> {
+        self.transfer_stream.wait(&event.raw).map_err(|e| {
+            BackendError::Execution(format!("cuStreamWaitEvent(transfer) failed: {e}"))
+        })
+    }
+
+    /// Issues an asynchronous H2D upload on the dedicated `transfer_stream` and returns a
+    /// [`CudaStreamEvent`] signaling completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on range overflow or a CUDA driver error.
+    pub fn write_device_bytes_async(
+        &self,
+        buf: &mut CudaBuffer,
+        byte_offset: usize,
+        data: &[u8],
+    ) -> Result<CudaStreamEvent> {
+        if !data.is_empty() {
+            let end =
+                byte_offset
+                    .checked_add(data.len())
+                    .ok_or_else(|| BackendError::InvalidArgs {
+                        kernel: "CudaContext::write_device_bytes_async",
+                        reason: "byte range overflow".to_owned(),
+                    })?;
+            if end > buf.len_bytes() {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "CudaContext::write_device_bytes_async",
+                    reason: format!("range {byte_offset}..{end} exceeds {}", buf.len_bytes()),
+                });
+            }
+            self.ctx
+                .bind_to_thread()
+                .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+            let dst_ptr = buf.slice(byte_offset, data.len())?.device_ptr();
+            // SAFETY: `dst_ptr` is bounds-checked within `buf`; `data` is valid for `data.len()`
+            // bytes; `transfer_stream` belongs to this bound CUDA context.
+            #[allow(unsafe_code)]
+            unsafe {
+                sys::cuMemcpyHtoDAsync_v2(
+                    dst_ptr,
+                    data.as_ptr().cast(),
+                    data.len(),
+                    self.transfer_stream.cu_stream(),
+                )
+            }
+            .result()
+            .map_err(|e| BackendError::Execution(format!("cuMemcpyHtoDAsync_v2 failed: {e}")))?;
+        }
+        self.record_transfer_event()
+    }
+
+    /// Issues an asynchronous D2H download on the dedicated `transfer_stream` and returns a
+    /// [`CudaStreamEvent`] that the caller must synchronize before reading `dst`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on range overflow or a CUDA driver error.
+    pub fn read_device_bytes_async(
+        &self,
+        buf: &CudaBuffer,
+        byte_offset: usize,
+        dst: &mut [u8],
+    ) -> Result<CudaStreamEvent> {
+        if !dst.is_empty() {
+            let end =
+                byte_offset
+                    .checked_add(dst.len())
+                    .ok_or_else(|| BackendError::InvalidArgs {
+                        kernel: "CudaContext::read_device_bytes_async",
+                        reason: "byte range overflow".to_owned(),
+                    })?;
+            if end > buf.len_bytes() {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "CudaContext::read_device_bytes_async",
+                    reason: format!("range {byte_offset}..{end} exceeds {}", buf.len_bytes()),
+                });
+            }
+            self.ctx
+                .bind_to_thread()
+                .map_err(|e| BackendError::Execution(format!("cuCtxSetCurrent failed: {e}")))?;
+            let src_ptr = buf.slice(byte_offset, dst.len())?.device_ptr();
+            // SAFETY: `src_ptr` is bounds-checked within `buf`; `dst` is valid for `dst.len()`
+            // writable bytes; `transfer_stream` belongs to this bound CUDA context.
+            #[allow(unsafe_code)]
+            unsafe {
+                sys::cuMemcpyDtoHAsync_v2(
+                    dst.as_mut_ptr().cast(),
+                    src_ptr,
+                    dst.len(),
+                    self.transfer_stream.cu_stream(),
+                )
+            }
+            .result()
+            .map_err(|e| BackendError::Execution(format!("cuMemcpyDtoHAsync_v2 failed: {e}")))?;
+        }
+        self.record_transfer_event()
+    }
+
+    /// Blocks until all in-flight asynchronous transfers on `transfer_stream` finish.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::Execution`] on CUDA driver failure.
+    pub fn sync_transfer_stream(&self) -> Result<()> {
+        self.transfer_stream.synchronize().map_err(|e| {
+            BackendError::Execution(format!("cuStreamSynchronize(transfer) failed: {e}"))
+        })
     }
 
     /// Compiles and loads a [`CudaSourceBundle`] via NVRTC into an isolated [`CudaLibrary`].
@@ -875,6 +1126,10 @@ impl Backend for CudaContext {
             Arc::clone(&self.stream),
             Arc::clone(&self.graphs),
             Arc::clone(&self.batch_pool),
+            Arc::clone(&self.cublaslt),
+            self.compute_capability,
+            self.cublaslt_enabled,
+            self.allow_tf32,
             opts,
         ))
     }

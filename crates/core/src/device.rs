@@ -6,7 +6,41 @@
 
 use std::fmt;
 
-use crate::{error::Result, pod::PodElement};
+use crate::{error::Result, fp8::DType, pod::PodElement};
+
+/// Row-major matrix multiplication transpose convention for hardware BLAS fast paths
+/// (`clade:DES-497`, M0-PR3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GemmLayout {
+    /// `C[M, N] = beta * C + alpha * A[M, K] @ B[N, K]^T` (linear forward).
+    Nt,
+    /// `C[M, N] = beta * C + alpha * A[M, K] @ B[K, N]` (input gradient `dX`).
+    Nn,
+    /// `C[M, N] = beta * C + alpha * A[K, M]^T @ B[K, N]` (weight gradient `dW`).
+    Tn,
+}
+
+/// Backend-neutral descriptor for a single row-major GEMM dispatch eligible for vendor BLAS /
+/// Tensor Core fast paths (e.g. CUDA `cuBLASLt`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GemmDescriptor {
+    /// Matrix transpose convention (`Nt`, `Nn`, or `Tn`).
+    pub layout: GemmLayout,
+    /// Input matrix element type (`DType::BF16`, `DType::F16`, or `DType::F32`).
+    pub in_dtype: DType,
+    /// Output/accumulator destination element type (`DType::BF16`, `DType::F16`, or `DType::F32`).
+    pub out_dtype: DType,
+    /// Output row count `M`.
+    pub m: usize,
+    /// Output column count `N`.
+    pub n: usize,
+    /// Reduction inner dimension `K`.
+    pub k: usize,
+    /// Multiplicative product scale `alpha`.
+    pub alpha: f32,
+    /// Destination accumulate scale `beta` (`0.0` = overwrite, `1.0` = accumulate).
+    pub beta: f32,
+}
 
 /// Intended use of a device allocation. Each backend maps it onto its own memory kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -700,6 +734,27 @@ pub trait KernelEncoder<B: Backend> {
         threadgroups: (usize, usize, usize),
         threadgroup: (usize, usize, usize),
     ) -> Result<()>;
+
+    /// Optional backend fast path for recording a vendor BLAS / Tensor Core GEMM (e.g. NVIDIA
+    /// `cuBLASLt`) directly into the active command list in strict stream order (`clade:DES-497`).
+    ///
+    /// Returns `Ok(true)` when the backend recorded the GEMM (caller skips its fallback kernel),
+    /// or `Ok(false)` when unsupported / below heuristic threshold (caller encodes its normal
+    /// compute kernel).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid buffer bounds or command encoding failure.
+    fn try_encode_gemm(
+        &mut self,
+        _a: B::View<'_>,
+        _b: B::View<'_>,
+        _bias: Option<B::View<'_>>,
+        _c: B::View<'_>,
+        _desc: GemmDescriptor,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Submitted GPU work that can be awaited.

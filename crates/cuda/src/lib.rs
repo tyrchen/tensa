@@ -22,7 +22,7 @@ pub mod model_runtime;
 
 pub use batch::{CommandBatch, CommittedBatch};
 pub use buffer::{CudaBuffer, CudaView};
-pub use context::{CudaContext, CudaKernel, CudaLibrary, CudaResidencySet};
+pub use context::{CudaContext, CudaKernel, CudaLibrary, CudaResidencySet, CudaStreamEvent};
 pub use model_runtime::{
     AtomicScratchArena, BufferSlice, ModelCudaRuntime, ResidencyBuilder, ScopedBatch,
     ScopedInflightBatch, SharedBuffer,

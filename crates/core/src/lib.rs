@@ -19,8 +19,8 @@ pub mod weights;
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
 pub use device::{
     Backend, BatchOptions, CommandList, CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind,
-    DeviceView, KernelEncoder, KernelLibrary, MetalTier, PendingWork, Placement, ResidencySet,
-    TieredMetallib,
+    DeviceView, GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary, MetalTier, PendingWork,
+    Placement, ResidencySet, TieredMetallib,
 };
 pub use error::{BackendError, Result};
 pub use fp8::{

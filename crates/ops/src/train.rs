@@ -19,8 +19,8 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DeviceBuffer, DeviceKind, KernelEncoder, KernelLibrary,
-    Placement, QuantView, Result,
+    Backend, BackendError, CommandList, DType, DeviceBuffer, DeviceKind, GemmDescriptor,
+    GemmLayout, KernelEncoder, KernelLibrary, Placement, QuantView, Result,
 };
 
 /// Block size (elements per FP32 absmax scale) for 8-bit quantized AdamW
@@ -694,6 +694,26 @@ impl<B: Backend> SharedTrainOps<B> {
         if m == 0 || k == 0 || n == 0 {
             return Ok(());
         }
+        if !force_portable
+            && enc.try_encode_gemm(
+                B::reborrow(a),
+                B::reborrow(b),
+                None,
+                B::reborrow(y),
+                GemmDescriptor {
+                    layout: GemmLayout::Nn,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::BF16,
+                    m,
+                    n,
+                    k,
+                    alpha,
+                    beta,
+                },
+            )?
+        {
+            return Ok(());
+        }
         let params = GemmTrainParams {
             m: m as u32,
             k: k as u32,
@@ -777,6 +797,26 @@ impl<B: Backend> SharedTrainOps<B> {
         force_portable: bool,
     ) -> Result<()> {
         if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        if !force_portable
+            && enc.try_encode_gemm(
+                B::reborrow(a),
+                B::reborrow(b),
+                None,
+                B::reborrow(c_f32),
+                GemmDescriptor {
+                    layout: GemmLayout::Tn,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::F32,
+                    m,
+                    n,
+                    k,
+                    alpha,
+                    beta,
+                },
+            )?
+        {
             return Ok(());
         }
         let params = GemmTrainParams {
@@ -1977,6 +2017,26 @@ impl<B: Backend> SharedTrainOps<B> {
         is_cuda: bool,
     ) -> Result<()> {
         if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if is_cuda
+            && enc.try_encode_gemm(
+                B::reborrow(x),
+                B::reborrow(w),
+                bias.map(B::reborrow),
+                B::reborrow(out),
+                GemmDescriptor {
+                    layout: GemmLayout::Nt,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::BF16,
+                    m,
+                    n,
+                    k,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            )?
+        {
             return Ok(());
         }
         let has_bias: u32 = u32::from(bias.is_some());

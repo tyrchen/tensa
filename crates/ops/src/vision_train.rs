@@ -8,7 +8,8 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, KernelEncoder, KernelLibrary, Placement, Result,
+    Backend, BackendError, DType, DeviceBuffer, GemmDescriptor, GemmLayout, KernelEncoder,
+    KernelLibrary, Placement, Result,
 };
 
 use crate::vision::{ChannelModMode, Conv2dSpec, SharedVisionOps, VisionActivation};
@@ -318,6 +319,24 @@ impl<B: Backend> SharedVisionTrainOps<B> {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
+        if enc.try_encode_gemm(
+            B::reborrow(a),
+            B::reborrow(b),
+            None,
+            B::reborrow(c),
+            GemmDescriptor {
+                layout: GemmLayout::Nn,
+                in_dtype: DType::F32,
+                out_dtype: DType::F32,
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+            },
+        )? {
+            return Ok(());
+        }
         self.dispatch_gemm(
             &self.f32_gemm_nn,
             self.f32_gemm_nn_nax.as_ref(),
@@ -351,6 +370,24 @@ impl<B: Backend> SharedVisionTrainOps<B> {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
+        if enc.try_encode_gemm(
+            B::reborrow(a),
+            B::reborrow(b),
+            None,
+            B::reborrow(c),
+            GemmDescriptor {
+                layout: GemmLayout::Tn,
+                in_dtype: DType::F32,
+                out_dtype: DType::F32,
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+            },
+        )? {
+            return Ok(());
+        }
         self.dispatch_gemm(
             &self.f32_gemm_tn,
             self.f32_gemm_tn_nax.as_ref(),
@@ -384,6 +421,24 @@ impl<B: Backend> SharedVisionTrainOps<B> {
         alpha: f32,
         beta: f32,
     ) -> Result<()> {
+        if enc.try_encode_gemm(
+            B::reborrow(a),
+            B::reborrow(b),
+            None,
+            B::reborrow(c),
+            GemmDescriptor {
+                layout: GemmLayout::Nt,
+                in_dtype: DType::F32,
+                out_dtype: DType::F32,
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+            },
+        )? {
+            return Ok(());
+        }
         self.dispatch_gemm(
             &self.f32_gemm_nt_acc,
             self.f32_gemm_nt_acc_nax.as_ref(),
