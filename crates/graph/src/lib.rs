@@ -1,13 +1,24 @@
-//! Shape-polymorphic Lazy IR, Elementwise + Reduction Fusion, and Parameterized JIT Compiler
-//! (Metal MSL, CUDA NVRTC, CPU L1-Tiled Single-Pass) (`clade:DES-497`, M2-PR1).
+//! Shape-polymorphic Lazy IR, Elementwise + Reduction Fusion, Parameterized JIT Compiler
+//! (Metal MSL, CUDA NVRTC, CPU L1-Tiled SIMD), Static Liveness Buffer Planning, Budget-Driven
+//! Activation Checkpointing, Single-GPU CPU Offload, and AMP (`clade:DES-497`, M2-PR1 & M2-PR2).
 #![forbid(unsafe_code)]
 
+pub mod amp;
+pub mod checkpoint;
 pub mod codegen;
 pub mod error;
 pub mod fusion;
 pub mod ir;
 pub mod jit;
+pub mod memory;
+pub mod offload;
+pub mod step_capture;
 
+pub use amp::{
+    AmpOpClass, AutocastGuard, AutocastPolicy, Fp8DelayedScaler, GradScaler, autocast,
+    current_autocast,
+};
+pub use checkpoint::{LayerCost, RematBudgetPlanner, RematPlan, checkpoint};
 pub use codegen::{CpuFusedProgram, FusedUniforms, emit_cuda_source, emit_metal_msl};
 pub use error::{GraphError, Result};
 pub use fusion::{
@@ -17,3 +28,6 @@ pub use ir::{
     Graph, GraphBinaryOp, GraphBuilder, GraphReduceOp, GraphUnaryOp, Node, NodeId, OpKind,
 };
 pub use jit::{CompiledGraph, JitBackend, JitCacheStats, JitCompiler};
+pub use memory::{BufferSlot, LivenessPlan, MemoryPlanner};
+pub use offload::{CpuOffloadManager, OffloadStats, OffloadedTensor};
+pub use step_capture::{StepRunner, StepTelemetry};

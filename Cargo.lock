@@ -5734,6 +5734,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "rayon",
+ "tensa-autograd",
  "tensa-conformance",
  "tensa-core",
  "tensa-cpu",

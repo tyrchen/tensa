@@ -14,11 +14,12 @@ readme.workspace = true
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "tensa-tensor/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-tensor/cuda", "tensa-autograd/cuda"]
 
 [dependencies]
 blake3.workspace = true
 rayon.workspace = true
+tensa-autograd.workspace = true
 tensa-core.workspace = true
 tensa-cpu.workspace = true
 tensa-cuda = { workspace = true, optional = true }
