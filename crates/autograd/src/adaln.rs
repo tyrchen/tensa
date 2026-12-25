@@ -144,3 +144,182 @@ pub fn gate_residual_add<B: PrimBackend>(
     });
     Ok(Variable::from_op(out, gnode))
 }
+
+/// Zero-transpose Scaled Dot-Product Attention operating directly on `[B, S, H, D]` layout (the
+/// contiguous output layout of `q_proj`/`k_proj`/`v_proj`), eliminating all 8
+/// `[B,S,H,D]<->[B,H,S,D]` transpose copies per layer across Metal 4 NAX, CUDA, and CPU Accelerate
+/// AMX.
+///
+/// Falls back cleanly to [`crate::sdpa_general`] when `attn_bias.is_some()`, `h_q != h_kv` (GQA),
+/// or `s_q * s_kv > 1024^2` (long-context O(S) FlashAttention-2).
+///
+/// # Errors
+/// Propagates shape/execution errors.
+pub fn sdpa_bshd<B: PrimBackend>(
+    q: &Variable<B>,
+    k: &Variable<B>,
+    v: &Variable<B>,
+    attn_bias: Option<&Variable<B>>,
+    is_causal: bool,
+    scale: Option<f32>,
+) -> Result<Variable<B>> {
+    if q.rank() != 4 || k.rank() != 4 || v.rank() != 4 {
+        return Err(AutogradError::InvalidGrad(
+            "sdpa_bshd expects 4D [B, S, H, D] tensors".to_owned(),
+        ));
+    }
+    let (b, s_q, h_q, d) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
+    let (s_kv, h_kv) = (k.dims()[1], k.dims()[2]);
+    if attn_bias.is_some()
+        || h_q != h_kv
+        || s_q.saturating_mul(s_kv) > 1_048_576
+        || q.dtype() != DType::F32
+        || k.dtype() != DType::F32
+        || v.dtype() != DType::F32
+    {
+        let qt = q.transpose(1, 2)?;
+        let kt = k.transpose(1, 2)?;
+        let vt = v.transpose(1, 2)?;
+        return crate::sdpa_general(&qt, &kt, &vt, attn_bias, is_causal, scale)?.transpose(1, 2);
+    }
+
+    let sc = scale.unwrap_or_else(|| 1.0 / (d as f32).sqrt());
+    let q_c = q.data().contiguous()?;
+    let k_c = k.data().contiguous()?;
+    let v_c = v.data().contiguous()?;
+
+    let q_bhr = (s_q * h_q * d, d, h_q * d);
+    let kv_bhr = (s_kv * h_q * d, d, h_q * d);
+    let s_bhr = (h_q * s_q * s_kv, s_q * s_kv, s_kv);
+
+    let scores = q_c.bmm_strided(
+        &k_c,
+        [b, h_q, s_q, s_kv],
+        b,
+        h_q,
+        s_q,
+        s_kv,
+        d,
+        false,
+        true,
+        q_bhr,
+        kv_bhr,
+        s_bhr,
+        sc,
+    )?;
+    let probs = scores.causal_softmax(is_causal)?;
+    let out = probs.bmm_strided(
+        &v_c,
+        [b, s_q, h_q, d],
+        b,
+        h_q,
+        s_q,
+        d,
+        s_kv,
+        false,
+        false,
+        s_bhr,
+        kv_bhr,
+        q_bhr,
+        1.0,
+    )?;
+
+    let needs_grad =
+        is_grad_enabled() && (q.requires_grad() || k.requires_grad() || v.requires_grad());
+    let gnode = needs_grad.then(|| {
+        let q_req = q.requires_grad();
+        let k_req = k.requires_grad();
+        let v_req = v.requires_grad();
+        Arc::new(GradNode::new(
+            "sdpa_bshd",
+            vec![q.clone(), k.clone(), v.clone()],
+            move |g_out| {
+                let g_c = g_out.data().contiguous()?;
+                let dv = if v_req {
+                    Some(probs.bmm_strided(
+                        &g_c,
+                        [b, s_kv, h_q, d],
+                        b,
+                        h_q,
+                        s_kv,
+                        d,
+                        s_q,
+                        true,
+                        false,
+                        s_bhr,
+                        q_bhr,
+                        kv_bhr,
+                        1.0,
+                    )?)
+                } else {
+                    None
+                };
+                let (dq, dk) = if q_req || k_req {
+                    let dp = g_c.bmm_strided(
+                        &v_c,
+                        [b, h_q, s_q, s_kv],
+                        b,
+                        h_q,
+                        s_q,
+                        s_kv,
+                        d,
+                        false,
+                        true,
+                        q_bhr,
+                        kv_bhr,
+                        s_bhr,
+                        1.0,
+                    )?;
+                    let ds = Tensor::softmax_bwd(&dp, &probs, sc)?;
+                    let dq_t = if q_req {
+                        Some(ds.bmm_strided(
+                            &k_c,
+                            [b, s_q, h_q, d],
+                            b,
+                            h_q,
+                            s_q,
+                            d,
+                            s_kv,
+                            false,
+                            false,
+                            s_bhr,
+                            kv_bhr,
+                            q_bhr,
+                            1.0,
+                        )?)
+                    } else {
+                        None
+                    };
+                    let dk_t = if k_req {
+                        Some(ds.bmm_strided(
+                            &q_c,
+                            [b, s_kv, h_q, d],
+                            b,
+                            h_q,
+                            s_kv,
+                            d,
+                            s_q,
+                            true,
+                            false,
+                            s_bhr,
+                            q_bhr,
+                            kv_bhr,
+                            1.0,
+                        )?)
+                    } else {
+                        None
+                    };
+                    (dq_t, dk_t)
+                } else {
+                    (None, None)
+                };
+                Ok(vec![
+                    dq.map(Variable::constant),
+                    dk.map(Variable::constant),
+                    dv.map(Variable::constant),
+                ])
+            },
+        ))
+    });
+    Ok(Variable::from_op(out, gnode))
+}

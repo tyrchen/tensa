@@ -106,18 +106,64 @@ impl<B: PrimBackend> Variable<B> {
     /// Propagates shape/execution errors.
     pub fn linear(&self, weight: &Self, bias: Option<&Self>) -> Result<Self> {
         let rank = self.rank();
-        let y = if rank > 2 && weight.rank() == 2 {
+        if rank >= 2 && weight.rank() == 2 {
             let k = self.dims()[rank - 1];
             let n = weight.dims()[0];
             let m_flat = self.numel() / k.max(1);
             let mut out_dims = self.dims()[..rank - 1].to_vec();
             out_dims.push(n);
-            let x2d = self.reshape([m_flat, k])?;
+            let x2d = if rank > 2 {
+                self.reshape([m_flat, k])?
+            } else {
+                self.clone()
+            };
+            if let Some(b) = bias
+                && b.rank() == 1
+                && b.dims()[0] == n
+            {
+                let out_t = x2d.data().linear_nt_bias(weight.data(), b.data())?;
+                let gnode = should_record(&[&x2d, weight, b]).then(|| {
+                    let xv = x2d.clone();
+                    let wv = weight.clone();
+                    let b_req = b.requires_grad();
+                    Arc::new(GradNode::new(
+                        "linear_bias",
+                        vec![x2d.clone(), weight.clone(), b.clone()],
+                        move |g| {
+                            let gx = if xv.requires_grad() {
+                                Some(g.matmul_transposed(&wv, false, false)?)
+                            } else {
+                                None
+                            };
+                            let gw = if wv.requires_grad() {
+                                Some(g.matmul_transposed(&xv, true, false)?)
+                            } else {
+                                None
+                            };
+                            let gb = if b_req {
+                                Some(g.sum_dim(0, false)?)
+                            } else {
+                                None
+                            };
+                            Ok(vec![gx, gw, gb])
+                        },
+                    ))
+                });
+                let y2d = Self::from_op(out_t, gnode);
+                return if rank > 2 {
+                    y2d.reshape(out_dims)
+                } else {
+                    Ok(y2d)
+                };
+            }
             let y2d = x2d.matmul_transposed(weight, false, true)?;
-            y2d.reshape(out_dims)?
-        } else {
-            self.matmul_transposed(weight, false, true)?
-        };
+            return if rank > 2 {
+                y2d.reshape(out_dims)
+            } else {
+                Ok(y2d)
+            };
+        }
+        let y = self.matmul_transposed(weight, false, true)?;
         match bias {
             Some(b) => y.add(b),
             None => Ok(y),

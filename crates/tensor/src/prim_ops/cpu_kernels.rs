@@ -6,13 +6,13 @@ use half::{bf16, f16};
 use rayon::prelude::*;
 use tensa_core::PodElement;
 use tensa_cpu::{
-    CpuDispatchArgs, CpuLibrary, sgemm_f32,
+    CpuDispatchArgs, CpuLibrary,
     simd::{bf16_to_f32_slice, f32_to_bf16_slice},
 };
 
 use super::params::{
-    BinaryBroadcastParams, BmmParams, GatherParams, Im2Col2dParams, IndexSelectParams,
-    PhiloxParams, ReduceParams, SoftmaxParams, StridedCopyParams, UnaryParams, WhereParams,
+    BinaryBroadcastParams, GatherParams, IndexSelectParams, PhiloxParams, ReduceParams,
+    SoftmaxParams, StridedCopyParams, UnaryParams, WhereParams,
 };
 use crate::rng::{philox_normal4, philox_uniform4, philox4x32_10, u32_to_uniform_open0_closed1};
 
@@ -809,168 +809,6 @@ fn cpu_gather_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     Ok(())
 }
 
-fn cpu_bmm_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
-    let p: BmmParams = args.bytes_as(3)?;
-    let batch = p.batch as usize;
-    let m = p.m as usize;
-    let n = p.n as usize;
-    let k = p.k as usize;
-    let trans_a = p.trans_a != 0;
-    let trans_b = p.trans_b != 0;
-    let a_stride = m * k;
-    let b_stride = k * n;
-    let c_stride = m * n;
-    let a = args.buffer_slice::<f32>(0, batch * a_stride)?;
-    let b = args.buffer_slice::<f32>(1, batch * b_stride)?;
-    let c = args.buffer_mut_slice::<f32>(2, batch * c_stride)?;
-
-    let run_one = |bi: usize, c_slice: &mut [f32]| {
-        let a_mat = &a[bi * a_stride..(bi + 1) * a_stride];
-        let b_mat = &b[bi * b_stride..(bi + 1) * b_stride];
-        sgemm_f32(
-            trans_a, trans_b, m, n, k, p.alpha, a_mat, b_mat, p.beta, c_slice,
-        );
-    };
-
-    if batch == 1 || m.saturating_mul(n).saturating_mul(k) >= 262_144 {
-        for (bi, c_slice) in c.chunks_mut(c_stride).enumerate() {
-            run_one(bi, c_slice);
-        }
-    } else {
-        c.par_chunks_mut(c_stride)
-            .enumerate()
-            .for_each(|(bi, c_slice)| run_one(bi, c_slice));
-    }
-    Ok(())
-}
-
-fn cpu_im2col_2d_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
-    let p: Im2Col2dParams = args.bytes_as(2)?;
-    let (batch, c_in, h_in, w_in) = (
-        p.batch as usize,
-        p.c_in as usize,
-        p.h_in as usize,
-        p.w_in as usize,
-    );
-    let (kh, kw, h_out, w_out) = (
-        p.kh as usize,
-        p.kw as usize,
-        p.h_out as usize,
-        p.w_out as usize,
-    );
-    let (sh, sw, ph, pw, dh, dw) = (
-        p.sh as usize,
-        p.sw as usize,
-        p.ph as usize,
-        p.pw as usize,
-        p.dh as usize,
-        p.dw as usize,
-    );
-    let col_rows = c_in * kh * kw;
-    let out_hw = h_out * w_out;
-    let col_cols = batch * out_hw;
-    let x = args.buffer_slice::<f32>(0, batch * c_in * h_in * w_in)?;
-    let col = args.buffer_mut_slice::<f32>(1, col_rows * col_cols)?;
-
-    let fill_row = |(col_r, dst_row): (usize, &mut [f32])| {
-        let kw_i = col_r % kw;
-        let rem = col_r / kw;
-        let kh_i = rem % kh;
-        let c = rem / kh;
-        for n in 0..batch {
-            let x_nc = (n * c_in + c) * h_in * w_in;
-            let dst_n = &mut dst_row[n * out_hw..(n + 1) * out_hw];
-            for oh in 0..h_out {
-                let ih = (oh * sh + kh_i * dh) as isize - (ph as isize);
-                let dst_h = &mut dst_n[oh * w_out..(oh + 1) * w_out];
-                if ih < 0 || (ih as usize) >= h_in {
-                    dst_h.fill(0.0);
-                    continue;
-                }
-                let x_row = &x[x_nc + (ih as usize) * w_in..x_nc + ((ih as usize) + 1) * w_in];
-                for (ow, out_cell) in dst_h.iter_mut().enumerate() {
-                    let iw = (ow * sw + kw_i * dw) as isize - (pw as isize);
-                    *out_cell = if iw >= 0 && (iw as usize) < w_in {
-                        x_row[iw as usize]
-                    } else {
-                        0.0
-                    };
-                }
-            }
-        }
-    };
-    if col_rows * col_cols < CPU_PAR_THRESHOLD {
-        col.chunks_mut(col_cols).enumerate().for_each(fill_row);
-    } else {
-        col.par_chunks_mut(col_cols).enumerate().for_each(fill_row);
-    }
-    Ok(())
-}
-
-fn cpu_col2im_2d_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
-    let p: Im2Col2dParams = args.bytes_as(2)?;
-    let (batch, c_in, h_in, w_in) = (
-        p.batch as usize,
-        p.c_in as usize,
-        p.h_in as usize,
-        p.w_in as usize,
-    );
-    let (kh, kw, h_out, w_out) = (
-        p.kh as usize,
-        p.kw as usize,
-        p.h_out as usize,
-        p.w_out as usize,
-    );
-    let (sh, sw, ph, pw, dh, dw) = (
-        p.sh as usize,
-        p.sw as usize,
-        p.ph as usize,
-        p.pw as usize,
-        p.dh as usize,
-        p.dw as usize,
-    );
-    let col_rows = c_in * kh * kw;
-    let out_hw = h_out * w_out;
-    let col_cols = batch * out_hw;
-    let col = args.buffer_slice::<f32>(0, col_rows * col_cols)?;
-    let dx = args.buffer_mut_slice::<f32>(1, batch * c_in * h_in * w_in)?;
-
-    let plane = h_in * w_in;
-    let run_nc = |(nc, dst_plane): (usize, &mut [f32])| {
-        let n = nc / c_in;
-        let c = nc % c_in;
-        dst_plane.fill(0.0);
-        let n_base = n * out_hw;
-        let c_k_base = c * kh * kw;
-        for kh_i in 0..kh {
-            for kw_i in 0..kw {
-                let col_r = c_k_base + kh_i * kw + kw_i;
-                let col_slice = &col[col_r * col_cols + n_base..col_r * col_cols + n_base + out_hw];
-                for oh in 0..h_out {
-                    let ih = (oh * sh + kh_i * dh) as isize - (ph as isize);
-                    if ih < 0 || (ih as usize) >= h_in {
-                        continue;
-                    }
-                    let dst_row = &mut dst_plane[(ih as usize) * w_in..((ih as usize) + 1) * w_in];
-                    let col_h = &col_slice[oh * w_out..(oh + 1) * w_out];
-                    for (ow, &v) in col_h.iter().enumerate() {
-                        let iw = (ow * sw + kw_i * dw) as isize - (pw as isize);
-                        if iw >= 0 && (iw as usize) < w_in {
-                            dst_row[iw as usize] += v;
-                        }
-                    }
-                }
-            }
-        }
-    };
-    if batch * c_in * plane < CPU_PAR_THRESHOLD {
-        dx.chunks_mut(plane).enumerate().for_each(run_nc);
-    } else {
-        dx.par_chunks_mut(plane).enumerate().for_each(run_nc);
-    }
-    Ok(())
-}
-
 /// Builds the complete `tensa-tensor` CPU PrimOps [`CpuLibrary`].
 #[must_use]
 pub fn build_cpu_prim_library() -> CpuLibrary {
@@ -988,10 +826,8 @@ pub fn build_cpu_prim_library() -> CpuLibrary {
         .register("prim_philox_rng_f32", cpu_philox_rng_f32)
         .register("prim_index_select_f32", cpu_index_select_f32)
         .register("prim_scatter_add_f32", cpu_scatter_add_f32)
-        .register("prim_gather_f32", cpu_gather_f32)
-        .register("prim_bmm_f32", cpu_bmm_f32)
-        .register("prim_im2col_2d_f32", cpu_im2col_2d_f32)
-        .register("prim_col2im_2d_f32", cpu_col2im_2d_f32);
+        .register("prim_gather_f32", cpu_gather_f32);
+    super::cpu_matmul_conv::register_cpu_matmul_conv_kernels(&mut b);
     super::cpu_fused::register_cpu_fused_kernels(&mut b);
     b.build()
 }

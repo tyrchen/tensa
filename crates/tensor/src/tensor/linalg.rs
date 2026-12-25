@@ -12,7 +12,7 @@ use super::Tensor;
 use crate::{
     error::{Result, TensorError},
     layout::Shape,
-    prim_ops::{PrimBackend, QueuedPrim},
+    prim_ops::{PrimBackend, QueuedPrim, StridedBmmParams, to_u32},
 };
 
 impl<B: PrimBackend> Tensor<B> {
@@ -207,6 +207,118 @@ impl<B: PrimBackend> Tensor<B> {
             )));
         }
         self.matmul_transposed(rhs, false, false)
+    }
+
+    /// Fused 2D linear forward `self[M, K] @ weight[N, K]^T + bias[N]` (single Metal 4 NAX /
+    /// cuBLASLt / AMX dispatch with bias epilogue, zero extra buffer allocation).
+    ///
+    /// # Errors
+    /// Propagates shape/execution errors.
+    pub fn linear_nt_bias(&self, weight: &Self, bias: &Self) -> Result<Self> {
+        if self.rank() != 2 || weight.rank() != 2 || bias.rank() != 1 {
+            return Err(TensorError::Shape(format!(
+                "linear_nt_bias expects [M,K], [N,K], [N], got {:?}, {:?}, {:?}",
+                self.dims(),
+                weight.dims(),
+                bias.dims()
+            )));
+        }
+        let (m, k) = (self.dims()[0], self.dims()[1]);
+        let (n, wk) = (weight.dims()[0], weight.dims()[1]);
+        if k != wk || bias.dims()[0] != n {
+            return Err(TensorError::Shape(format!(
+                "linear_nt_bias dim mismatch: [{m},{k}] @ [{n},{wk}]^T + [{}]",
+                bias.dims()[0]
+            )));
+        }
+        let orig_dtype = self.dtype;
+        let a_c = if self.dtype == DType::F32 {
+            self.contiguous()?
+        } else {
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        let b_c = if weight.dtype == DType::F32 {
+            weight.contiguous()?
+        } else {
+            weight.to_dtype(DType::F32)?.contiguous()?
+        };
+        let bias_c = if bias.dtype == DType::F32 {
+            bias.contiguous()?
+        } else {
+            bias.to_dtype(DType::F32)?.contiguous()?
+        };
+        let c = Self::alloc_uninit(&self.device, [m, n], DType::F32)?;
+        self.device.enqueue(QueuedPrim::BmmNtBias {
+            a: Arc::clone(&a_c.storage),
+            b: Arc::clone(&b_c.storage),
+            bias: Arc::clone(&bias_c.storage),
+            c: Arc::clone(&c.storage),
+            m,
+            n,
+            k,
+        })?;
+        if orig_dtype == DType::F32 {
+            Ok(c)
+        } else {
+            c.to_dtype(orig_dtype)
+        }
+    }
+
+    /// General strided-head batched FP32 GEMM (`C[b, h] = alpha * op(A[b, h]) @ op(B[b, h])`)
+    /// operating directly on `[B, S, H, D]` and `[B, H, S_q, S_kv]` tensors with zero transpose
+    /// copies across Metal 4 NAX, Metal 2/3, CUDA, and CPU Accelerate AMX.
+    ///
+    /// # Errors
+    /// Propagates shape/execution errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bmm_strided(
+        &self,
+        rhs: &Self,
+        out_dims: impl Into<Shape>,
+        batch: usize,
+        heads: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+        a_strides_bhr: (usize, usize, usize),
+        b_strides_bhr: (usize, usize, usize),
+        c_strides_bhr: (usize, usize, usize),
+        alpha: f32,
+    ) -> Result<Self> {
+        let a_c = self.contiguous()?;
+        let b_c = rhs.contiguous()?;
+        let c = Self::alloc_uninit(&self.device, out_dims, DType::F32)?;
+        let params = StridedBmmParams {
+            batch: to_u32(batch, "batch")?,
+            heads: to_u32(heads, "heads")?,
+            m: to_u32(m, "m")?,
+            n: to_u32(n, "n")?,
+            k: to_u32(k, "k")?,
+            trans_a: u32::from(trans_a),
+            trans_b: u32::from(trans_b),
+            _pad0: 0,
+            a_batch_stride: to_u32(a_strides_bhr.0, "a_bs")?,
+            a_head_stride: to_u32(a_strides_bhr.1, "a_hs")?,
+            a_row_stride: to_u32(a_strides_bhr.2, "a_rs")?,
+            b_batch_stride: to_u32(b_strides_bhr.0, "b_bs")?,
+            b_head_stride: to_u32(b_strides_bhr.1, "b_hs")?,
+            b_row_stride: to_u32(b_strides_bhr.2, "b_rs")?,
+            c_batch_stride: to_u32(c_strides_bhr.0, "c_bs")?,
+            c_head_stride: to_u32(c_strides_bhr.1, "c_hs")?,
+            c_row_stride: to_u32(c_strides_bhr.2, "c_rs")?,
+            alpha,
+            beta: 0.0,
+            _pad1: 0,
+        };
+        self.device.enqueue(QueuedPrim::BmmStrided {
+            a: Arc::clone(&a_c.storage),
+            b: Arc::clone(&b_c.storage),
+            c: Arc::clone(&c.storage),
+            params,
+        })?;
+        Ok(c)
     }
 
     /// Device-native 2D (or 1D with `h=1, kh=1`) `im2col`:

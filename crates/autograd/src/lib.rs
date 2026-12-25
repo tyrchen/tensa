@@ -12,7 +12,7 @@ pub mod norm_seq;
 pub mod pool_grid;
 pub mod variable;
 
-pub use adaln::{adaln_modulate, gate_residual_add};
+pub use adaln::{adaln_modulate, gate_residual_add, sdpa_bshd};
 pub use context::{GradModeGuard, enable_grad, is_grad_enabled, no_grad, set_grad_enabled};
 pub use conv_pool::{
     Conv1dConfig, Conv2dConfig, Conv3dConfig, adaptive_avg_pool2d, avg_pool2d, conv_transpose1d,

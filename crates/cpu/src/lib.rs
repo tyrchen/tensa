@@ -19,4 +19,5 @@ pub use context::{
 };
 pub use gemm::{
     GemmEngine, bf16_gemm_nn, bf16_gemm_nt, bf16_gemm_tn_f32, sgemm_f32, sgemm_f32_with_engine,
+    sgemm_strided_f32,
 };

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use tensa_autograd::{Variable, sdpa_general};
+use tensa_autograd::{Variable, sdpa_bshd};
 use tensa_tensor::{Device, PrimBackend};
 
 use super::Linear;
@@ -79,21 +79,20 @@ impl<B: PrimBackend> MultiheadAttention<B> {
         let q = self
             .q_proj
             .forward(x)?
-            .reshape([b, s, self.num_heads, self.head_dim])?
-            .transpose(1, 2)?;
+            .reshape([b, s, self.num_heads, self.head_dim])?;
         let k = self
             .k_proj
             .forward(x)?
-            .reshape([b, s, self.num_kv_heads, self.head_dim])?
-            .transpose(1, 2)?;
+            .reshape([b, s, self.num_kv_heads, self.head_dim])?;
         let v = self
             .v_proj
             .forward(x)?
-            .reshape([b, s, self.num_kv_heads, self.head_dim])?
-            .transpose(1, 2)?;
-        let ctx = sdpa_general(&q, &k, &v, attn_bias, is_causal, None)?
-            .transpose(1, 2)?
-            .reshape([b, s, self.num_heads * self.head_dim])?;
+            .reshape([b, s, self.num_kv_heads, self.head_dim])?;
+        let ctx = sdpa_bshd(&q, &k, &v, attn_bias, is_causal, None)?.reshape([
+            b,
+            s,
+            self.num_heads * self.head_dim,
+        ])?;
         self.o_proj.forward(&ctx)
     }
 }

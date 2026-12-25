@@ -143,6 +143,31 @@ pub(crate) struct Im2Col2dParams {
     pub(crate) _pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StridedBmmParams {
+    pub(crate) batch: u32,
+    pub(crate) heads: u32,
+    pub(crate) m: u32,
+    pub(crate) n: u32,
+    pub(crate) k: u32,
+    pub(crate) trans_a: u32,
+    pub(crate) trans_b: u32,
+    pub(crate) _pad0: u32,
+    pub(crate) a_batch_stride: u32,
+    pub(crate) a_head_stride: u32,
+    pub(crate) a_row_stride: u32,
+    pub(crate) b_batch_stride: u32,
+    pub(crate) b_head_stride: u32,
+    pub(crate) b_row_stride: u32,
+    pub(crate) c_batch_stride: u32,
+    pub(crate) c_head_stride: u32,
+    pub(crate) c_row_stride: u32,
+    pub(crate) alpha: f32,
+    pub(crate) beta: f32,
+    pub(crate) _pad1: u32,
+}
+
 pub(crate) fn to_u32(v: usize, name: &str) -> Result<u32> {
     u32::try_from(v)
         .map_err(|_| TensorError::Shape(format!("{name}={v} exceeds u32 GPU kernel limit")))

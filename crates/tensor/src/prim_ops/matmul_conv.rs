@@ -8,7 +8,7 @@ use tensa_core::{
 
 use super::{
     PrimOps,
-    params::{BmmParams, Im2Col2dParams, to_u32},
+    params::{BmmParams, Im2Col2dParams, StridedBmmParams, to_u32},
 };
 use crate::error::Result;
 
@@ -71,7 +71,19 @@ impl<B: Backend> PrimOps<B> {
                 .div_ceil(64)
                 .saturating_mul(n.div_ceil(64))
                 .saturating_mul(batch_size);
+            let prefer_wide =
+                m >= 256 && n >= 1024 && m.div_ceil(64) * n.div_ceil(128) * batch_size >= 64;
             let prefer_nax32 = m <= 128 || n <= 128 || grid_64 < 64;
+            let nax_wide = if prefer_wide {
+                match (trans_a, trans_b) {
+                    (false, false) => self.bmm_nax_64x128_nn_f32.as_ref(),
+                    (false, true) => self.bmm_nax_64x128_nt_f32.as_ref(),
+                    (true, false) => self.bmm_nax_64x128_tn_f32.as_ref(),
+                    (true, true) => None,
+                }
+            } else {
+                None
+            };
             let nax32_kernel = if prefer_nax32 {
                 match (trans_a, trans_b) {
                     (false, false) => self.bmm_nax32_nn_f32.as_ref(),
@@ -88,7 +100,16 @@ impl<B: Backend> PrimOps<B> {
                 (true, false) => self.bmm_nax_tn_f32.as_ref(),
                 (true, true) => self.bmm_nax_tt_f32.as_ref(),
             };
-            if let Some(nax32) = nax32_kernel {
+            if let Some(wide) = nax_wide {
+                cmd.set_kernel(wide)?;
+                cmd.set_buffer(0, a)?;
+                cmd.set_buffer(1, b)?;
+                cmd.set_buffer(2, c)?;
+                cmd.set_bytes(3, &params)?;
+                let gx = n.div_ceil(128);
+                let gy = m.div_ceil(64);
+                cmd.dispatch_threadgroups((gx, gy, batch_size), (128, 1, 1))?;
+            } else if let Some(nax32) = nax32_kernel {
                 cmd.set_kernel(nax32)?;
                 cmd.set_buffer(0, a)?;
                 cmd.set_buffer(1, b)?;
@@ -263,6 +284,128 @@ impl<B: Backend> PrimOps<B> {
             backend, &mut cmd, a, b, c, batch_size, m, n, k, trans_a, trans_b, alpha, beta,
         )?;
         cmd.commit_and_wait()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_bmm_nt_bias_f32(
+        &self,
+        backend: &B,
+        cmd: &mut B::Batch,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        bias: B::View<'_>,
+        c: B::View<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        if m == 0 || n == 0 {
+            return Ok(());
+        }
+        let desc = GemmDescriptor {
+            layout: GemmLayout::Nt,
+            in_dtype: DType::F32,
+            out_dtype: DType::F32,
+            m,
+            n,
+            k,
+            alpha: 1.0,
+            beta: 0.0,
+        };
+        if cmd.try_encode_gemm(
+            B::reborrow(a),
+            B::reborrow(b),
+            Some(B::reborrow(bias)),
+            B::reborrow(c),
+            desc,
+        )? {
+            return Ok(());
+        }
+        let params = BmmParams {
+            batch: 1,
+            m: to_u32(m, "m")?,
+            n: to_u32(n, "n")?,
+            k: to_u32(k, "k")?,
+            trans_a: 0,
+            trans_b: 1,
+            alpha: 1.0,
+            beta: 0.0,
+        };
+        let grid_64 = m.div_ceil(64).saturating_mul(n.div_ceil(64));
+        let prefer_nax32 = m <= 128 || n <= 128 || grid_64 < 64;
+        if prefer_nax32 && let Some(ref k32) = self.bmm_nax32_nt_bias_f32 {
+            cmd.set_kernel(k32)?;
+            cmd.set_buffer(0, a)?;
+            cmd.set_buffer(1, b)?;
+            cmd.set_buffer(2, bias)?;
+            cmd.set_buffer(3, c)?;
+            cmd.set_bytes(4, &params)?;
+            cmd.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
+        } else if let Some(ref k64) = self.bmm_nax_nt_bias_f32 {
+            cmd.set_kernel(k64)?;
+            cmd.set_buffer(0, a)?;
+            cmd.set_buffer(1, b)?;
+            cmd.set_buffer(2, bias)?;
+            cmd.set_buffer(3, c)?;
+            cmd.set_bytes(4, &params)?;
+            cmd.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1))?;
+        } else {
+            cmd.set_kernel(&self.bmm_nt_bias_f32)?;
+            cmd.set_buffer(0, a)?;
+            cmd.set_buffer(1, b)?;
+            cmd.set_buffer(2, bias)?;
+            cmd.set_buffer(3, c)?;
+            cmd.set_bytes(4, &params)?;
+            if backend.caps().kind == DeviceKind::Metal {
+                cmd.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))?;
+            } else {
+                cmd.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(16), 1), (16, 16, 1))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn encode_bmm_strided_f32(
+        &self,
+        backend: &B,
+        cmd: &mut B::Batch,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        c: B::View<'_>,
+        params: StridedBmmParams,
+    ) -> Result<()> {
+        let total_bh = (params.batch as usize) * (params.heads as usize);
+        let m = params.m as usize;
+        let n = params.n as usize;
+        if total_bh == 0 || m == 0 || n == 0 {
+            return Ok(());
+        }
+        let nax = match (params.trans_a != 0, params.trans_b != 0) {
+            (false, false) => self.bmm_strided_nax_nn_f32.as_ref(),
+            (false, true) => self.bmm_strided_nax_nt_f32.as_ref(),
+            (true, false) => self.bmm_strided_nax_tn_f32.as_ref(),
+            (true, true) => None,
+        };
+        if let Some(k_nax) = nax {
+            cmd.set_kernel(k_nax)?;
+            cmd.set_buffer(0, a)?;
+            cmd.set_buffer(1, b)?;
+            cmd.set_buffer(2, c)?;
+            cmd.set_bytes(3, &params)?;
+            cmd.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), total_bh), (128, 1, 1))?;
+        } else {
+            cmd.set_kernel(&self.bmm_strided_f32)?;
+            cmd.set_buffer(0, a)?;
+            cmd.set_buffer(1, b)?;
+            cmd.set_buffer(2, c)?;
+            cmd.set_bytes(3, &params)?;
+            if backend.caps().kind == DeviceKind::Metal {
+                cmd.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), total_bh), (128, 1, 1))?;
+            } else {
+                cmd.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(16), total_bh), (16, 16, 1))?;
+            }
+        }
         Ok(())
     }
 }

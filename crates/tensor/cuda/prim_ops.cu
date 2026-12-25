@@ -115,6 +115,29 @@ struct Im2Col2dParams {
     uint _pad1;
 };
 
+struct StridedBmmParams {
+    uint batch;
+    uint heads;
+    uint m;
+    uint n;
+    uint k;
+    uint trans_a;
+    uint trans_b;
+    uint _pad0;
+    uint a_batch_stride;
+    uint a_head_stride;
+    uint a_row_stride;
+    uint b_batch_stride;
+    uint b_head_stride;
+    uint b_row_stride;
+    uint c_batch_stride;
+    uint c_head_stride;
+    uint c_row_stride;
+    float alpha;
+    float beta;
+    uint _pad1;
+};
+
 TENSA_KERNEL prim_strided_copy_f32(
     TENSA_GRID_PARAM,
     const float* src,
@@ -824,4 +847,89 @@ TENSA_KERNEL prim_col2im_2d_f32(
         }
     }
     dx[gid] = acc;
+}
+
+TENSA_KERNEL prim_bmm_strided_f32(
+    TENSA_GRID_PARAM,
+    const float* a,
+    const float* b,
+    float* c,
+    const StridedBmmParams p
+) {
+    const uint bh = blockIdx.z;
+    if (bh >= p.batch * p.heads) return;
+    const uint bi = bh / p.heads;
+    const uint hi = bh % p.heads;
+    const uint row = blockIdx.y * 16u + threadIdx.y;
+    const uint col = blockIdx.x * 16u + threadIdx.x;
+
+    const ulong a_base = static_cast<ulong>(bi) * p.a_batch_stride + static_cast<ulong>(hi) * p.a_head_stride;
+    const ulong b_base = static_cast<ulong>(bi) * p.b_batch_stride + static_cast<ulong>(hi) * p.b_head_stride;
+    const ulong c_base = static_cast<ulong>(bi) * p.c_batch_stride + static_cast<ulong>(hi) * p.c_head_stride;
+
+    __shared__ float sA[16][17];
+    __shared__ float sB[16][17];
+    float acc = 0.0f;
+
+    for (uint k0 = 0u; k0 < p.k; k0 += 16u) {
+        const uint ka = k0 + threadIdx.x;
+        if (row < p.m && ka < p.k) {
+            const ulong a_idx = (p.trans_a != 0u)
+                ? (a_base + static_cast<ulong>(ka) * p.a_row_stride + row)
+                : (a_base + static_cast<ulong>(row) * p.a_row_stride + ka);
+            sA[threadIdx.y][threadIdx.x] = __ldg(a + a_idx);
+        } else {
+            sA[threadIdx.y][threadIdx.x] = 0.0f;
+        }
+        const uint kb = k0 + threadIdx.y;
+        if (kb < p.k && col < p.n) {
+            const ulong b_idx = (p.trans_b != 0u)
+                ? (b_base + static_cast<ulong>(col) * p.b_row_stride + kb)
+                : (b_base + static_cast<ulong>(kb) * p.b_row_stride + col);
+            sB[threadIdx.y][threadIdx.x] = __ldg(b + b_idx);
+        } else {
+            sB[threadIdx.y][threadIdx.x] = 0.0f;
+        }
+        __syncthreads();
+#pragma unroll
+        for (uint t = 0u; t < 16u; ++t) acc = fmaf(sA[threadIdx.y][t], sB[t][threadIdx.x], acc);
+        __syncthreads();
+    }
+
+    if (row < p.m && col < p.n) {
+        const ulong c_idx = c_base + static_cast<ulong>(row) * p.c_row_stride + col;
+        float val = p.alpha * acc;
+        if (p.beta != 0.0f) val = fmaf(p.beta, c[c_idx], val);
+        c[c_idx] = val;
+    }
+}
+
+TENSA_KERNEL prim_bmm_nt_bias_f32(
+    TENSA_GRID_PARAM,
+    const float* a,
+    const float* b,
+    const float* bias,
+    float* c,
+    const BmmParams p
+) {
+    const uint row = blockIdx.y * 16u + threadIdx.y;
+    const uint col = blockIdx.x * 16u + threadIdx.x;
+    __shared__ float sA[16][17];
+    __shared__ float sB[16][17];
+    float acc = 0.0f;
+    for (uint k0 = 0u; k0 < p.k; k0 += 16u) {
+        const uint ka = k0 + threadIdx.x;
+        sA[threadIdx.y][threadIdx.x] = (row < p.m && ka < p.k)
+            ? __ldg(a + static_cast<ulong>(row) * p.k + ka) : 0.0f;
+        const uint kb = k0 + threadIdx.y;
+        sB[threadIdx.y][threadIdx.x] = (kb < p.k && col < p.n)
+            ? __ldg(b + static_cast<ulong>(col) * p.k + kb) : 0.0f;
+        __syncthreads();
+#pragma unroll
+        for (uint t = 0u; t < 16u; ++t) acc = fmaf(sA[threadIdx.y][t], sB[t][threadIdx.x], acc);
+        __syncthreads();
+    }
+    if (row < p.m && col < p.n) {
+        c[static_cast<ulong>(row) * p.n + col] = p.alpha * acc + __ldg(bias + col);
+    }
 }

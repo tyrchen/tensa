@@ -4,6 +4,7 @@
 
 mod cpu_fused;
 mod cpu_kernels;
+mod cpu_matmul_conv;
 mod dispatch;
 mod fused;
 mod matmul_conv;
@@ -16,7 +17,7 @@ pub(crate) use fused::{
     AdaLnParams, AdamWParams, CausalSoftmaxParams, FusedOps, NormParams, SdpaParams,
     SoftmaxBwdParams, SwiGluParams,
 };
-pub(crate) use params::to_u32;
+pub(crate) use params::{StridedBmmParams, to_u32};
 use tensa_core::{Backend, DType};
 use tensa_cpu::CpuContext;
 
@@ -184,6 +185,16 @@ pub struct PrimOps<B: Backend> {
     pub(crate) bmm_nax32_nt_f32: Option<B::Kernel>,
     pub(crate) bmm_nax32_tn_f32: Option<B::Kernel>,
     pub(crate) bmm_nax32_tt_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_64x128_nn_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_64x128_nt_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_64x128_tn_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_nt_bias_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax32_nt_bias_f32: Option<B::Kernel>,
+    pub(crate) bmm_nt_bias_f32: B::Kernel,
+    pub(crate) bmm_strided_f32: B::Kernel,
+    pub(crate) bmm_strided_nax_nn_f32: Option<B::Kernel>,
+    pub(crate) bmm_strided_nax_nt_f32: Option<B::Kernel>,
+    pub(crate) bmm_strided_nax_tn_f32: Option<B::Kernel>,
     pub(crate) im2col_2d_f32: B::Kernel,
     pub(crate) col2im_2d_f32: B::Kernel,
     pub(crate) fused: FusedOps<B>,
@@ -291,6 +302,21 @@ pub(crate) enum QueuedPrim<B: Backend> {
         trans_b: bool,
         alpha: f32,
         beta: f32,
+    },
+    BmmNtBias {
+        a: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        bias: Arc<PooledBuffer<B>>,
+        c: Arc<PooledBuffer<B>>,
+        m: usize,
+        n: usize,
+        k: usize,
+    },
+    BmmStrided {
+        a: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        c: Arc<PooledBuffer<B>>,
+        params: StridedBmmParams,
     },
     Im2Col2d {
         x: Arc<PooledBuffer<B>>,
@@ -533,6 +559,20 @@ impl<B: Backend> QueuedPrim<B> {
                 on_read(id(a));
                 on_read(id(b));
                 if *beta != 0.0 {
+                    on_read(id(c));
+                }
+                on_write(id(c));
+            }
+            Self::BmmNtBias { a, b, bias, c, .. } => {
+                on_read(id(a));
+                on_read(id(b));
+                on_read(id(bias));
+                on_write(id(c));
+            }
+            Self::BmmStrided { a, b, c, params } => {
+                on_read(id(a));
+                on_read(id(b));
+                if params.beta != 0.0 {
                     on_read(id(c));
                 }
                 on_write(id(c));

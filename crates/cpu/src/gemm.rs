@@ -198,6 +198,114 @@ pub fn sgemm_f32(
     );
 }
 
+/// Computes row-major strided FP32 GEMM `C[m, n] = beta * C + alpha * op(A) @ op(B)` with
+/// arbitrary leading row strides `(lda, ldb, ldc)`, accelerating directly via Apple Accelerate
+/// `cblas_sgemm` (AMX) or `faer` 0.24 without intermediate transpose copies.
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_strided_f32(
+    trans_a: bool,
+    trans_b: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    alpha: f32,
+    a: &[f32],
+    lda: usize,
+    b: &[f32],
+    ldb: usize,
+    beta: f32,
+    c: &mut [f32],
+    ldc: usize,
+) {
+    if m == 0 || n == 0 || k == 0 {
+        return;
+    }
+    let (a_rows, a_cols) = if trans_a { (k, m) } else { (m, k) };
+    let (b_rows, b_cols) = if trans_b { (n, k) } else { (k, n) };
+    assert!(lda >= a_cols && ldb >= b_cols && ldc >= n);
+    let a_min = (a_rows - 1) * lda + a_cols;
+    let b_min = (b_rows - 1) * ldb + b_cols;
+    let c_min = (m - 1) * ldc + n;
+    assert!(a.len() >= a_min && b.len() >= b_min && c.len() >= c_min);
+
+    if lda == a_cols && ldb == b_cols && ldc == n {
+        sgemm_f32(trans_a, trans_b, m, n, k, alpha, a, b, beta, c);
+        return;
+    }
+
+    #[cfg(all(target_os = "macos", feature = "accelerate"))]
+    {
+        let engine = GemmEngine::from_env();
+        let macs = (m as u64).saturating_mul(n as u64).saturating_mul(k as u64);
+        let use_amx = match engine {
+            GemmEngine::Accelerate => true,
+            GemmEngine::Auto => macs >= AMX_MIN_MACS,
+            GemmEngine::Faer => false,
+        };
+        if use_amx
+            && accelerate_ffi::try_cblas_sgemm(
+                trans_a, trans_b, m, n, k, alpha, a, lda, b, ldb, beta, c, ldc,
+            )
+        {
+            return;
+        }
+    }
+
+    // Portable safe fallback (Linux / non-Accelerate / tiny matrices): pack into contiguous
+    // buffers only along strided operands and delegate to `sgemm_faer`.
+    let a_pack: Vec<f32>;
+    let a_dense: &[f32] = if lda == a_cols {
+        &a[..a_rows * a_cols]
+    } else {
+        a_pack = (0..a_rows)
+            .flat_map(|r| a[r * lda..r * lda + a_cols].iter().copied())
+            .collect();
+        &a_pack
+    };
+    let b_pack: Vec<f32>;
+    let b_dense: &[f32] = if ldb == b_cols {
+        &b[..b_rows * b_cols]
+    } else {
+        b_pack = (0..b_rows)
+            .flat_map(|r| b[r * ldb..r * ldb + b_cols].iter().copied())
+            .collect();
+        &b_pack
+    };
+    if ldc == n {
+        sgemm_faer(
+            trans_a, trans_b, m, n, k, alpha, a_dense, a_rows, a_cols, b_dense, b_rows, b_cols,
+            beta, c,
+        );
+    } else {
+        let mut c_dense = if beta == 0.0 {
+            vec![0.0_f32; m * n]
+        } else {
+            (0..m)
+                .flat_map(|r| c[r * ldc..r * ldc + n].iter().copied())
+                .collect()
+        };
+        sgemm_faer(
+            trans_a,
+            trans_b,
+            m,
+            n,
+            k,
+            alpha,
+            a_dense,
+            a_rows,
+            a_cols,
+            b_dense,
+            b_rows,
+            b_cols,
+            beta,
+            &mut c_dense,
+        );
+        for r in 0..m {
+            c[r * ldc..r * ldc + n].copy_from_slice(&c_dense[r * n..(r + 1) * n]);
+        }
+    }
+}
+
 /// Computes row-major FP32 GEMM `C[m, n] = beta * C + alpha * op(A) @ op(B)` with an explicit
 /// [`GemmEngine`] choice (useful for A/B micro-benchmarks and parity tests).
 #[allow(clippy::too_many_arguments)]
