@@ -4,6 +4,7 @@
 //! the `cuda` feature is enabled.
 #![forbid(unsafe_code)]
 
+pub use tensa_autograd as autograd;
 pub use tensa_core as core;
 pub use tensa_core::{
     ARENA_ALIGN, ArenaSlot, Backend, BackendError, BatchOptions, CommandList, CudaSourceBundle,

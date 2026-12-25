@@ -5609,12 +5609,27 @@ dependencies = [
 name = "tensa"
 version = "0.8.0"
 dependencies = [
+ "tensa-autograd",
  "tensa-core",
  "tensa-cpu",
  "tensa-cuda",
  "tensa-metal",
  "tensa-ops",
  "tensa-tensor",
+]
+
+[[package]]
+name = "tensa-autograd"
+version = "0.8.0"
+dependencies = [
+ "anyhow",
+ "tensa-conformance",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-metal",
+ "tensa-ops",
+ "tensa-tensor",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
