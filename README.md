@@ -1,10 +1,11 @@
 <p align="center">
-  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://tyrchen.github.io/tensa/">Docs &amp; Overview</a> · <a href="https://tyrchen.github.io/tensa/inference.html">Inference Hub</a> · <a href="https://tyrchen.github.io/tensa/training.html">Native Training</a> · <a href="https://tyrchen.github.io/tensa/api.html">API &amp; CLI</a> · <a href="https://github.com/tyrchen/tensa/releases">Releases</a>
+  <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a> · <a href="https://tyrchen.github.io/tensa/">Docs &amp; Overview</a> · <a href="https://tyrchen.github.io/tensa/inference.html">Inference Hub</a> · <a href="https://tyrchen.github.io/tensa/training.html">Native Training</a> · <a href="https://tyrchen.github.io/tensa/benchmarks.html">Benchmarks</a> · <a href="https://tyrchen.github.io/tensa/api.html">API &amp; CLI</a> · <a href="https://github.com/tyrchen/tensa/releases">Releases</a>
 </p>
 
 # tensa
 
 [![Release](https://img.shields.io/github/v/release/tyrchen/tensa?color=D97757&label=release)](https://github.com/tyrchen/tensa/releases)
+[![crates.io](https://img.shields.io/crates/v/tensa?color=orange)](https://crates.io/crates/tensa)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Apple Silicon](https://img.shields.io/badge/Apple%20Silicon-Metal%204%20NAX-141413)](https://tyrchen.github.io/tensa/)
 [![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA%20CUDA-SM75–SM90%2B-76B900)](https://tyrchen.github.io/tensa/)
@@ -21,7 +22,7 @@
 | Workload | What's Included | Measured Hardware Numbers | Guide |
 | :--- | :--- | :--- | :--- |
 | **Inference** | **12 model families**: LLMs (`Qwen4-35B-A3B` with **DFlash2 `W<=8` tree verify**, **Metal 4.1 NAX FlashAttention & W4A8/MXFP4/3-bit MoE**, **Split-KV FlashDecoding**, **3-tier L1→L3 NVMe Q8 PrefixCache**, **`--ple-disk`**, **dynamic LoRA hot-mount**, & **multi-agent governance**; **`Gemma 4` Dense `E2B`/`E4B`/`12B`/`31B` + Vision Tower** with BF16/Q8/Q4, true ring sliding-window KV, native thinking/tool-calling & multi-model chat routing), Full-Duplex Realtime Voice (`Fish Realtime1-Mini`), System-1 Vision/Text Routing (`Strands Decider v2`), ASR (`Cohere Transcribe 2.0` + word CTC scores), 48 kHz TTS (`VoxCPM2`, `IndexTTS-2.5`), Stereo Music (`ACE-Music`), Video (`LTX-2.5`, `Wan 2.2 FP8`), Image (`FLUX.1-schnell`), Image→SVG (`Unlimited-SVG`) | A100-80GB `Qwen4` HTTP/SSE **`265.9 tok/s`** solo (`2.10×` vLLM) & **`2,431.6 tok/s`** `B=32` Distinct (`1.23×` vLLM); M5 Pro **`159–162 tok/s`** sampled DFlash2 (`1.74×–2.08×`), W4A8 NAX **`36.0 TOPS`** (`-19%` TTFT), **`8.54 GiB`** wired RAM with `--ple-disk` + SLRU (`-73.2%`), **`Gemma 4` E2B** **`6,596.7 tok/s`** BF16 prefill & **`85.9 tok/s`** Q4 decode; **1M context** in **`456.2 MiB`** KV + **`291.7 ms`** cold reload (`9,268×`) | [Inference Guide](docs/guides/inference.md) · [Web Docs ↗](https://tyrchen.github.io/tensa/inference.html) |
-| **Training** | **Causal LM** (`qwen2` / `qwen3` / `llama` / `mistral` / `gemma` / `gemma2` / `gemma3`): **2-flag `train auto`**, **SFT**, **zero-copy DPO**, **generative GRPO / RLOO / Dr. GRPO**, **single-GPU `train sweep`**, **multi-stage `--init-adapter` with zero-VRAM SFT ref-snapshot KL anchoring**, **unified `--system`**, **NEFTune**, & **step-level `--eval-every-steps` / `--save-every-steps`**; **Zero-Python Data**: native **Parquet**, zero-copy `mmap` `.tok.safetensors`, **`hf:` pull & `tensa push`**, `data synth` / `inspect` (leakage + distribution shift + cleaner) / `pack`; **Offline `tensa eval`** (`--baseline-report` reuse, CI quality gates, position-swapped LLM-as-a-Judge, `--export-failures`); **Model Router**, **Context Cartridge**, **ASR LoRA**, **zero-flag `tensa chat --adapter`**, **4-step Guided Fine-Tuning Studio**, & **HTTP Training API** | **`1.00 MiB`** Apple CCE (151k/262k vocab, no full `[S, V]` logits); 1.5B Q4 QLoRA + 8-bit AdamW Packed SFT up to **`1,189 tok/s`** on M5 Pro & **`298 tok/s`** on T4 (**`2.06×`**) in **`1.84–2.04 GiB`** VRAM; **`0.9991–0.9999`** cosine parity vs PyTorch 2.11 FP64 autograd; real Text-to-SQL SFT+GRPO **`0% → 90%`** executable SQL (`62%` exact, **`4.28×`** faster); **`48 KiB`** 1.5B Context Cartridge | [Training Guide](docs/guides/training.md) · [Web Docs ↗](https://tyrchen.github.io/tensa/training.html) |
+| **Training** | **Universal Single-Device Training Stack (`cargo add tensa`)**: 8D strided `Tensor`, arbitrary-order `Variable` autograd (`create_graph = true`), shape-polymorphic `tensa-graph` JIT fusion, `tensa-nn` / `tensa-optim` (9 optimizers, 16+ losses incl. CTC & WGAN-GP), `tensa-vision-train` (2D DiT/UNet Flow Matching, VAE+GAN, Audio CTC ASR, PDE PINN, MAML), `tensa-import` (PyTorch `torch.export` ATen IR), plus **Causal LM Post-Training** (`tensa-lm-train`: 2-flag `train auto`, SFT, DPO, GRPO/RLOO, `train sweep`, `tensa eval`, 4-step Guided Studio, HTTP Training API) | **Apple M5 Pro FP32 vs PyTorch 2.16.0**: **9/9 Metal sweep** (`1.06×–18.0× faster`: Cold start **`32.2 ms`** `18.0×`, 8-Op JIT **`112.2 GB/s`** `3.27×`, PINN **`0.49 ms`** `2.14×`, Audio CTC **`1.15 ms`** `1.88×`, 2D DiT 4L **`3.10 ms`** `1.72×`, Transformer 4L **`3.69 / 17.16 ms`** `1.33×/1.21×`, GEMM 2048³ **`7.10 TFLOP/s`** `1.06×`, long-context NAX FA2 **`1.69×`**); **8/8 CPU win/parity** (DiT **`16.91 ms`** `1.06×`, LLM S=128 **`18.08 ms`** `1.14×`); **-43%–57% peak memory**; plus `1.00 MiB` Apple CCE QLoRA up to **`1,189 tok/s`** on M5 Pro | [Training Guide](docs/guides/training.md) · [Benchmarks ↗](https://tyrchen.github.io/tensa/benchmarks.html) |
 
 ---
 
@@ -79,7 +80,7 @@ Or launch `tensa serve --open` and open **Fine-Tune Studio** for the guided 4-st
 | **Inference (12 Model Families, CLI, Studio)** | [docs/guides/inference.md](docs/guides/inference.md) | [tyrchen.github.io/tensa/inference.html](https://tyrchen.github.io/tensa/inference.html) |
 | **Native GPU Training & HTTP Training API** | [docs/guides/training.md](docs/guides/training.md) | [tyrchen.github.io/tensa/training.html](https://tyrchen.github.io/tensa/training.html) |
 | **CLI & HTTP/SSE/WebSocket Reference** | [Inference](docs/guides/inference.md#http--sse--websocket-api-examples) · [Training](docs/guides/training.md#interactive-7-primitive-httpsse-trainer-api-v1trainsessions) | [tyrchen.github.io/tensa/api.html](https://tyrchen.github.io/tensa/api.html) |
-| **Hardware Benchmarks (Inference & Training)** | [docs/guides/benchmarks.md](docs/guides/benchmarks.md) · [benchmarks/](benchmarks/README.md) | [Inference Benchmarks](https://tyrchen.github.io/tensa/inference.html) · [Training Parity](https://tyrchen.github.io/tensa/training.html#verification) |
+| **Hardware Benchmarks (Inference & Training)** | [docs/guides/benchmarks.md](docs/guides/benchmarks.md) · [benchmarks/](benchmarks/README.md) | [Tensa vs PyTorch 2.16 Benchmarks](https://tyrchen.github.io/tensa/benchmarks.html) · [Inference Benchmarks](https://tyrchen.github.io/tensa/inference.html) |
 | **Architecture & Build from Source** | [docs/guides/architecture.md](docs/guides/architecture.md) | [Overview](https://tyrchen.github.io/tensa/) |
 
 ---
@@ -88,7 +89,7 @@ Or launch `tensa serve --open` and open **Fine-Tune Studio** for the guided 4-st
 
 ```text
 tensa/
-├── crates/   # core, metal, metal-build, cuda, ops (infer+train kernels), lm-train, runtime, server, tensa
+├── crates/   # core, cpu, metal, metal-build, cuda, ops, tensor, autograd, graph, nn, optim, data, lm-train, vision-train, import, runtime, server, tensa
 ├── models/   # qwen4, gemma4, fish-realtime, strands-decider, cohere-asr, voxcpm, index-tts, ace-music, ltx, wan, flux-schnell, unlimited-svg
 ├── apps/     # cli (single `tensa` binary), studio (embedded React 19 UI), studio-native (optional macOS NSH client)
 └── docs/     # Documentation guides and web docs
