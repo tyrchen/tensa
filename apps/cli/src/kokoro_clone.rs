@@ -3,7 +3,7 @@
 //! Zero-Python closed-loop voice cloning directly guided by native Metal `CAM++` speaker
 //! verification, `UTMOS22` neural MOS, and Welch PSD spectral buzz auditing:
 //! 1. Scans all 45 built-in Chinese male voicepacks (`zm_*.pt` packed in `voices_zm.safetensors`)
-//!    for CAM++ similarity against `--ref-dir` (Tyr studio recordings) and UTMOS22 quality.
+//!    for CAM++ similarity against `--ref-dir` (reference studio recordings) and UTMOS22 quality.
 //! 2. Locks `s_pros` (dims `128..256`) strictly inside the convex hull of the top Chinese male
 //!    voicepacks (preserving 100% native Mandarin tones, 3rd-tone sandhi, numbers, and English).
 //! 3. Runs closed-loop evolutionary optimization (NES + coordinate refinement) over the 45-speaker
@@ -200,8 +200,8 @@ fn save_voicepack_safetensors(path: &Path, table: &[f32]) -> Result<()> {
     Ok(())
 }
 
-/// Runs pure-Rust Metal Kokoro-82M-v1.1-zh manifold voice cloning.
-#[cfg(all(target_os = "macos", feature = "indextts"))]
+/// Runs pure-Rust GPU Kokoro-82M-v1.1-zh manifold voice cloning.
+#[cfg(all(any(target_os = "macos", feature = "cuda"), feature = "indextts"))]
 #[allow(clippy::too_many_lines)]
 pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
     std::fs::create_dir_all(&args.out_dir)?;
@@ -568,7 +568,7 @@ pub fn run_kokoro_clone(args: KokoroCloneArgs) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(all(target_os = "macos", feature = "indextts")))]
+#[cfg(not(all(any(target_os = "macos", feature = "cuda"), feature = "indextts")))]
 pub fn run_kokoro_clone(_args: KokoroCloneArgs) -> Result<()> {
-    bail!("kokoro-clone currently requires macOS Metal + indextts feature")
+    bail!("kokoro-clone requires Apple Metal or CUDA (--features cuda) + indextts feature")
 }
