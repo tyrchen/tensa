@@ -1767,6 +1767,21 @@ impl<B: Backend> SharedAudioOps<B> {
                 reason: format!("n_fft must be power-of-two in 16..=2048, got {n_fft}"),
             });
         }
+        if hop == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "audio_stft",
+                reason: "hop must be > 0".into(),
+            });
+        }
+        if center && wav_len <= n_fft / 2 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "audio_stft",
+                reason: format!(
+                    "centered reflect-padded STFT requires wav_len > n_fft / 2 (got \
+                     wav_len={wav_len}, n_fft={n_fft})"
+                ),
+            });
+        }
         let n_frames = if center {
             wav_len / hop + 1
         } else if wav_len >= n_fft {
@@ -3838,5 +3853,26 @@ impl<B: Backend> SharedAudioOps<B> {
         enc.set_buffer(6, dgb)?;
         enc.set_bytes(7, &params)?;
         enc.dispatch_threadgroups((channels, batch, 1), (256, 1, 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SharedAudioOps;
+
+    #[test]
+    fn test_should_reject_centered_stft_shorter_than_half_nfft() {
+        assert!(
+            SharedAudioOps::<tensa_cpu::CpuContext>::stft_params(1, 300, 1024, 300, true).is_err()
+        );
+        assert!(
+            SharedAudioOps::<tensa_cpu::CpuContext>::stft_params(1, 512, 1024, 300, true).is_err()
+        );
+        assert!(
+            SharedAudioOps::<tensa_cpu::CpuContext>::stft_params(1, 513, 1024, 300, true).is_ok()
+        );
+        assert!(
+            SharedAudioOps::<tensa_cpu::CpuContext>::stft_params(1, 1024, 1024, 0, true).is_err()
+        );
     }
 }
