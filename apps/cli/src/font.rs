@@ -1291,6 +1291,10 @@ fn collect_image_paths(path: &Path, max_count: Option<usize>) -> Result<Vec<Path
         let entry = entry?;
         let p = entry.path();
         if p.is_file()
+            && !p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
             && let Some(ext) = p.extension().and_then(|e| e.to_str())
         {
             let lower = ext.to_ascii_lowercase();

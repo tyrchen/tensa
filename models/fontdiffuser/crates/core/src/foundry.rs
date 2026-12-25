@@ -231,6 +231,10 @@ pub fn pair_target_dir_with_font(
         })?;
         let p = entry.path();
         if p.is_file()
+            && !p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'))
             && let Some(ext) = p.extension().and_then(|e| e.to_str())
             && matches!(
                 ext.to_ascii_lowercase().as_str(),
