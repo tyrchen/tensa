@@ -24,6 +24,10 @@ pub const TENSA_OPS_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
         ("dense_f32.cu", include_str!("../cuda/dense_f32.cu")),
         ("train_bf16.cu", include_str!("../cuda/train_bf16.cu")),
         ("vision_f32.cu", include_str!("../cuda/vision_f32.cu")),
+        (
+            "vision_train_f32.cu",
+            include_str!("../cuda/vision_train_f32.cu"),
+        ),
     ],
 };
 

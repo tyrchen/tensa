@@ -59,6 +59,12 @@ impl WeightStore {
         Ok(Self { tensors })
     }
 
+    /// Returns `true` if `key` is present in this store.
+    #[must_use]
+    pub fn contains(&self, key: &str) -> bool {
+        self.tensors.contains_key(key)
+    }
+
     /// Merges a Stage 9 Rank-32 LoRA `.safetensors` file in-place into matching `unet.*` and
     /// `style.*` weights (`delta = (B @ A) * (scale * lora_scale)`).
     ///
