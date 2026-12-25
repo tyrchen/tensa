@@ -596,6 +596,174 @@ TENSA_KERNEL layernorm_bwd_f32(
     }
 }
 
+TENSA_KERNEL group_norm_stats_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    float* mean_out,
+    float* inv_std_out,
+    GroupNormBwdParams p
+) {
+    const uint tgid = blockIdx.x;
+    const uint total_groups = p.batch * p.num_groups;
+    if (tgid >= total_groups) return;
+    const uint tid = threadIdx.x;
+    const uint sgitg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint b = tgid / p.num_groups;
+    const uint g = tgid % p.num_groups;
+    const uint c_per_g = p.channels / p.num_groups;
+    const ulong n_elems = static_cast<ulong>(c_per_g) * p.hw;
+    const ulong base_off = (static_cast<ulong>(b) * p.channels + g * c_per_g) * p.hw;
+    const float* xg = x + base_off;
+    __shared__ float s_red[4];
+
+    float lsum = 0.0f;
+    for (ulong i = tid; i < n_elems; i += 128ul) lsum += __ldg(xg + i);
+    lsum = simd_sum(lsum);
+    if (lane == 0u) s_red[sgitg] = lsum;
+    __syncthreads();
+    const float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(n_elems);
+
+    float lvar = 0.0f;
+    for (ulong i = tid; i < n_elems; i += 128ul) {
+        const float d = __ldg(xg + i) - mean;
+        lvar = fmaf(d, d, lvar);
+    }
+    lvar = simd_sum(lvar);
+    if (lane == 0u) s_red[sgitg] = lvar;
+    __syncthreads();
+    const float inv_std = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(n_elems) + p.eps);
+    if (tid == 0u) {
+        mean_out[tgid] = mean;
+        inv_std_out[tgid] = inv_std;
+    }
+}
+
+TENSA_KERNEL group_norm_bwd_dw_db_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* dy,
+    const float* mean_in,
+    const float* inv_std_in,
+    float* dw,
+    float* db,
+    GroupNormBwdParams p
+) {
+    const uint c = blockIdx.x;
+    if (c >= p.channels) return;
+    const uint tid = threadIdx.x;
+    const uint sgitg = tid >> 5;
+    const uint lane = tid & 31u;
+    const uint c_per_g = p.channels / p.num_groups;
+    const uint g = c / c_per_g;
+    const ulong total_bhw = static_cast<ulong>(p.batch) * p.hw;
+    float ldw = 0.0f;
+    float ldb = 0.0f;
+    for (ulong idx = tid; idx < total_bhw; idx += 128ul) {
+        const uint b = static_cast<uint>(idx / p.hw);
+        const ulong s_off = idx - static_cast<ulong>(b) * p.hw;
+        const ulong off = (static_cast<ulong>(b) * p.channels + c) * p.hw + s_off;
+        const uint bg = b * p.num_groups + g;
+        const float xhat = (__ldg(x + off) - __ldg(mean_in + bg)) * __ldg(inv_std_in + bg);
+        const float g_out = __ldg(dy + off);
+        ldw = fmaf(g_out, xhat, ldw);
+        ldb += g_out;
+    }
+    __shared__ float s_dw[4];
+    __shared__ float s_db[4];
+    ldw = simd_sum(ldw);
+    ldb = simd_sum(ldb);
+    if (lane == 0u) {
+        s_dw[sgitg] = ldw;
+        s_db[sgitg] = ldb;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        const float tdw = s_dw[0] + s_dw[1] + s_dw[2] + s_dw[3];
+        const float tdb = s_db[0] + s_db[1] + s_db[2] + s_db[3];
+        dw[c] = (p.beta == 0.0f) ? tdw : fmaf(p.beta, dw[c], tdw);
+        db[c] = (p.beta == 0.0f) ? tdb : fmaf(p.beta, db[c], tdb);
+    }
+}
+
+TENSA_KERNEL layernorm_stats_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    float* mean_out,
+    float* inv_std_out,
+    LayerNormBwdParams p
+) {
+    const uint tgid = blockIdx.x;
+    if (tgid >= p.rows) return;
+    const uint tid = threadIdx.x;
+    const uint sgitg = tid >> 5;
+    const uint lane = tid & 31u;
+    const float* xr = x + static_cast<ulong>(tgid) * p.cols;
+    __shared__ float s_red[4];
+
+    float lsum = 0.0f;
+    for (uint i = tid; i < p.cols; i += 128u) lsum += __ldg(xr + i);
+    lsum = simd_sum(lsum);
+    if (lane == 0u) s_red[sgitg] = lsum;
+    __syncthreads();
+    const float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(p.cols);
+
+    float lvar = 0.0f;
+    for (uint i = tid; i < p.cols; i += 128u) {
+        const float d = __ldg(xr + i) - mean;
+        lvar = fmaf(d, d, lvar);
+    }
+    lvar = simd_sum(lvar);
+    if (lane == 0u) s_red[sgitg] = lvar;
+    __syncthreads();
+    const float inv_std = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(p.cols) + p.eps);
+    if (tid == 0u) {
+        mean_out[tgid] = mean;
+        inv_std_out[tgid] = inv_std;
+    }
+}
+
+TENSA_KERNEL layernorm_bwd_dw_db_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* dy,
+    const float* mean_in,
+    const float* inv_std_in,
+    float* dw,
+    float* db,
+    LayerNormBwdParams p
+) {
+    const uint c = blockIdx.x;
+    if (c >= p.cols) return;
+    const uint tid = threadIdx.x;
+    const uint sgitg = tid >> 5;
+    const uint lane = tid & 31u;
+    float ldw = 0.0f;
+    float ldb = 0.0f;
+    for (uint r = tid; r < p.rows; r += 64u) {
+        const ulong off = static_cast<ulong>(r) * p.cols + c;
+        const float xhat = (__ldg(x + off) - __ldg(mean_in + r)) * __ldg(inv_std_in + r);
+        const float g_out = __ldg(dy + off);
+        ldw = fmaf(g_out, xhat, ldw);
+        ldb += g_out;
+    }
+    __shared__ float s_dw[2];
+    __shared__ float s_db[2];
+    ldw = simd_sum(ldw);
+    ldb = simd_sum(ldb);
+    if (lane == 0u) {
+        s_dw[sgitg] = ldw;
+        s_db[sgitg] = ldb;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        const float tdw = s_dw[0] + s_dw[1];
+        const float tdb = s_db[0] + s_db[1];
+        dw[c] = (p.beta == 0.0f) ? tdw : fmaf(p.beta, dw[c], tdw);
+        db[c] = (p.beta == 0.0f) ? tdb : fmaf(p.beta, db[c], tdb);
+    }
+}
+
 struct ActBwdParams {
     uint count;
     uint act_mode;

@@ -662,6 +662,178 @@ kernel void layernorm_bwd_f32(
     }
 }
 
+/// Computes per-group FP32 `(mean, inv_std)` for `GroupNorm` weight/bias backward (`[batch * num_groups]`).
+/// Grid: `(batch * num_groups, 1, 1)` threadgroups, Threadgroup: `(128, 1, 1)`.
+kernel void group_norm_stats_f32(
+    device const float* x [[buffer(0)]],
+    device float* mean_out [[buffer(1)]],
+    device float* inv_std_out [[buffer(2)]],
+    constant GroupNormBwdParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint total_groups = p.batch * p.num_groups;
+    if (tgid >= total_groups) return;
+    uint b = tgid / p.num_groups;
+    uint g = tgid % p.num_groups;
+    uint c_per_g = p.channels / p.num_groups;
+    ulong n_elems = ulong(c_per_g) * ulong(p.hw);
+    ulong base_off = (ulong(b) * ulong(p.channels) + ulong(g * c_per_g)) * ulong(p.hw);
+    device const float* xg = x + base_off;
+    threadgroup float s_red[4];
+
+    float lsum = 0.0f;
+    for (ulong i = ulong(tid); i < n_elems; i += 128ul) lsum += xg[i];
+    lsum = simd_sum(lsum);
+    if (lane == 0u) s_red[sgitg] = lsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(n_elems);
+
+    float lvar = 0.0f;
+    for (ulong i = ulong(tid); i < n_elems; i += 128ul) {
+        float d = xg[i] - mean;
+        lvar = fma(d, d, lvar);
+    }
+    lvar = simd_sum(lvar);
+    if (lane == 0u) s_red[sgitg] = lvar;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = precise::rsqrt((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(n_elems) + p.eps);
+    if (tid == 0u) {
+        mean_out[tgid] = mean;
+        inv_std_out[tgid] = inv_std;
+    }
+}
+
+/// Zero-atomic deterministic GroupNorm affine parameter gradients `dw[C]` & `db[C]`.
+/// Grid: `(channels, 1, 1)` threadgroups, Threadgroup: `(128, 1, 1)`.
+kernel void group_norm_bwd_dw_db_f32(
+    device const float* x [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device const float* mean_in [[buffer(2)]],
+    device const float* inv_std_in [[buffer(3)]],
+    device float* dw [[buffer(4)]],
+    device float* db [[buffer(5)]],
+    constant GroupNormBwdParams& p [[buffer(6)]],
+    uint c [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (c >= p.channels) return;
+    uint c_per_g = p.channels / p.num_groups;
+    uint g = c / c_per_g;
+    ulong total_bhw = ulong(p.batch) * ulong(p.hw);
+    float ldw = 0.0f;
+    float ldb = 0.0f;
+    for (ulong idx = ulong(tid); idx < total_bhw; idx += 128ul) {
+        uint b = uint(idx / ulong(p.hw));
+        ulong s_off = idx - ulong(b) * ulong(p.hw);
+        ulong off = (ulong(b) * ulong(p.channels) + ulong(c)) * ulong(p.hw) + s_off;
+        uint bg = b * p.num_groups + g;
+        float xhat = (x[off] - mean_in[bg]) * inv_std_in[bg];
+        float g_out = dy[off];
+        ldw = fma(g_out, xhat, ldw);
+        ldb += g_out;
+    }
+    threadgroup float s_dw[4];
+    threadgroup float s_db[4];
+    ldw = simd_sum(ldw);
+    ldb = simd_sum(ldb);
+    if (lane == 0u) {
+        s_dw[sgitg] = ldw;
+        s_db[sgitg] = ldb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tdw = s_dw[0] + s_dw[1] + s_dw[2] + s_dw[3];
+        float tdb = s_db[0] + s_db[1] + s_db[2] + s_db[3];
+        dw[c] = (p.beta == 0.0f) ? tdw : fma(p.beta, dw[c], tdw);
+        db[c] = (p.beta == 0.0f) ? tdb : fma(p.beta, db[c], tdb);
+    }
+}
+
+/// Computes per-row FP32 `(mean, inv_std)` for `LayerNorm` weight/bias backward (`[rows]`).
+/// Grid: `(rows, 1, 1)` threadgroups, Threadgroup: `(128, 1, 1)`.
+kernel void layernorm_stats_f32(
+    device const float* x [[buffer(0)]],
+    device float* mean_out [[buffer(1)]],
+    device float* inv_std_out [[buffer(2)]],
+    constant LayerNormBwdParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (tgid >= p.rows) return;
+    device const float* xr = x + ulong(tgid) * ulong(p.cols);
+    threadgroup float s_red[4];
+
+    float lsum = 0.0f;
+    for (uint i = tid; i < p.cols; i += 128u) lsum += xr[i];
+    lsum = simd_sum(lsum);
+    if (lane == 0u) s_red[sgitg] = lsum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(p.cols);
+
+    float lvar = 0.0f;
+    for (uint i = tid; i < p.cols; i += 128u) {
+        float d = xr[i] - mean;
+        lvar = fma(d, d, lvar);
+    }
+    lvar = simd_sum(lvar);
+    if (lane == 0u) s_red[sgitg] = lvar;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float inv_std = precise::rsqrt((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(p.cols) + p.eps);
+    if (tid == 0u) {
+        mean_out[tgid] = mean;
+        inv_std_out[tgid] = inv_std;
+    }
+}
+
+/// Zero-atomic deterministic LayerNorm affine parameter gradients `dw[cols]` & `db[cols]`.
+/// Grid: `(cols, 1, 1)` threadgroups, Threadgroup: `(64, 1, 1)`.
+kernel void layernorm_bwd_dw_db_f32(
+    device const float* x [[buffer(0)]],
+    device const float* dy [[buffer(1)]],
+    device const float* mean_in [[buffer(2)]],
+    device const float* inv_std_in [[buffer(3)]],
+    device float* dw [[buffer(4)]],
+    device float* db [[buffer(5)]],
+    constant LayerNormBwdParams& p [[buffer(6)]],
+    uint c [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (c >= p.cols) return;
+    float ldw = 0.0f;
+    float ldb = 0.0f;
+    for (uint r = tid; r < p.rows; r += 64u) {
+        ulong off = ulong(r) * ulong(p.cols) + ulong(c);
+        float xhat = (x[off] - mean_in[r]) * inv_std_in[r];
+        float g_out = dy[off];
+        ldw = fma(g_out, xhat, ldw);
+        ldb += g_out;
+    }
+    threadgroup float s_dw[2];
+    threadgroup float s_db[2];
+    ldw = simd_sum(ldw);
+    ldb = simd_sum(ldb);
+    if (lane == 0u) {
+        s_dw[sgitg] = ldw;
+        s_db[sgitg] = ldb;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+        float tdw = s_dw[0] + s_dw[1];
+        float tdb = s_db[0] + s_db[1];
+        dw[c] = (p.beta == 0.0f) ? tdw : fma(p.beta, dw[c], tdw);
+        db[c] = (p.beta == 0.0f) ? tdb : fma(p.beta, db[c], tdb);
+    }
+}
+
 struct ActBwdParams {
     uint count;
     uint act_mode;

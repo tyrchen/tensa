@@ -273,6 +273,34 @@ pub struct CopyRowsParams {
     pub dst_row_off: u32,
 }
 
+/// `#[repr(C)]` parameters for [`SharedTrainOps::bias_bwd_f32`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BiasBwdParams {
+    /// Number of rows `S` to sum across.
+    pub rows: u32,
+    /// Bias vector length `D`.
+    pub cols: u32,
+    /// Accumulate scale on existing `db_f32` (`0.0` = overwrite, `1.0` = `+=`).
+    pub beta: f32,
+    /// Alignment padding.
+    pub _pad: u32,
+}
+
+/// `#[repr(C)]` parameters for [`SharedTrainOps::embed_bwd_scatter_add_f32`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct EmbedBwdParams {
+    /// Number of token positions `S`.
+    pub seq_len: u32,
+    /// Embedding width `D`.
+    pub embed_dim: u32,
+    /// Vocabulary row count `V`.
+    pub vocab_size: u32,
+    /// Embedding scale multiplier (e.g. `1.0`, or `sqrt(D)` for Gemma).
+    pub scale: f32,
+}
+
 /// `#[repr(C)]` per-tile parameters for Apple Cut Cross-Entropy (CCE) chunked LM-Head loss helpers.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
@@ -430,6 +458,10 @@ pub struct SharedTrainOps<B: Backend> {
     cce_loss_finalize_f32: B::Kernel,
     cce_dlogits_tile_bf16: B::Kernel,
     rmsnorm_bwd_bf16: B::Kernel,
+    rmsnorm_inv_rms_bf16: B::Kernel,
+    rmsnorm_bwd_dw_bf16: B::Kernel,
+    bias_bwd_f32: B::Kernel,
+    embed_bwd_scatter_add_f32: B::Kernel,
     rope_bwd_bf16: B::Kernel,
     geglu_split_bwd_bf16: B::Kernel,
     swiglu_split_bwd_bf16: B::Kernel,
@@ -551,6 +583,10 @@ impl<B: Backend> SharedTrainOps<B> {
             cce_loss_finalize_f32: library.kernel("cce_loss_finalize_f32")?,
             cce_dlogits_tile_bf16: library.kernel("cce_dlogits_tile_bf16")?,
             rmsnorm_bwd_bf16: library.kernel("rmsnorm_bwd_bf16")?,
+            rmsnorm_inv_rms_bf16: library.kernel("rmsnorm_inv_rms_bf16")?,
+            rmsnorm_bwd_dw_bf16: library.kernel("rmsnorm_bwd_dw_bf16")?,
+            bias_bwd_f32: library.kernel("bias_bwd_f32")?,
+            embed_bwd_scatter_add_f32: library.kernel("embed_bwd_scatter_add_f32")?,
             rope_bwd_bf16: library.kernel("rope_bwd_bf16")?,
             geglu_split_bwd_bf16: library.kernel("geglu_split_bwd_bf16")?,
             swiglu_split_bwd_bf16: library.kernel("swiglu_split_bwd_bf16")?,
@@ -809,6 +845,153 @@ impl<B: Backend> SharedTrainOps<B> {
         enc.set_buffer(3, dx)?;
         enc.set_bytes(4, &params)?;
         enc.dispatch_threadgroups((1, s, 1), (256, 1, 1))
+    }
+
+    /// Computes per-row FP32 inverse RMS `inv_rms_out[s] = rsqrt(mean(x[s]^2) + eps)` for
+    /// zero-atomic [`Self::rmsnorm_bwd_dw_bf16`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on encoding failure.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn rmsnorm_inv_rms_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        inv_rms_out: B::View<'_>,
+        s: usize,
+        d: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if s == 0 || d == 0 {
+            return Ok(());
+        }
+        let params = RmsNormBwdParams {
+            s: s as u32,
+            d: d as u32,
+            has_weight: 0,
+            eps,
+            beta: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_kernel(&self.rmsnorm_inv_rms_bf16)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, inv_rms_out)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threadgroups((1, s, 1), (256, 1, 1))
+    }
+
+    /// Encodes zero-atomic deterministic RMSNorm weight gradient:
+    /// `dw_f32[j] = beta * dw_f32[j] + sum_{r=0..s-1} dy[r, j] * x[r, j] * inv_rms[r]`.
+    ///
+    /// Caller must run [`Self::rmsnorm_inv_rms_bf16`] (followed by a barrier in concurrent
+    /// batches) to populate `inv_rms`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on encoding failure.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn rmsnorm_bwd_dw_bf16<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        dy: B::View<'_>,
+        inv_rms: B::View<'_>,
+        dw_f32: B::View<'_>,
+        s: usize,
+        d: usize,
+        eps: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if s == 0 || d == 0 {
+            return Ok(());
+        }
+        let params = RmsNormBwdParams {
+            s: s as u32,
+            d: d as u32,
+            has_weight: 1,
+            eps,
+            beta,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_kernel(&self.rmsnorm_bwd_dw_bf16)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, dy)?;
+        enc.set_buffer(2, inv_rms)?;
+        enc.set_buffer(3, dw_f32)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threadgroups((d, 1, 1), (64, 1, 1))
+    }
+
+    /// Encodes zero-atomic deterministic row-sum bias gradient:
+    /// `db_f32[c] = beta * db_f32[c] + sum_{r=0..rows-1} dy[r, c]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on encoding failure.
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn bias_bwd_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dy: B::View<'_>,
+        db_f32: B::View<'_>,
+        rows: usize,
+        cols: usize,
+        beta: f32,
+    ) -> Result<()> {
+        if rows == 0 || cols == 0 {
+            return Ok(());
+        }
+        let params = BiasBwdParams {
+            rows: rows as u32,
+            cols: cols as u32,
+            beta,
+            _pad: 0,
+        };
+        enc.set_kernel(&self.bias_bwd_f32)?;
+        enc.set_buffer(0, dy)?;
+        enc.set_buffer(1, db_f32)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threadgroups((cols, 1, 1), (64, 1, 1))
+    }
+
+    /// Encodes zero-atomic deterministic embedding scatter-add backward:
+    /// `d_table_f32[ids[s], d] += scale * dy[s, d]` for `0 <= ids[s] < vocab_size`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError`] on encoding failure.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn embed_bwd_scatter_add_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        ids_i32: B::View<'_>,
+        dy: B::View<'_>,
+        d_table_f32: B::View<'_>,
+        seq_len: usize,
+        embed_dim: usize,
+        vocab_size: usize,
+        scale: f32,
+    ) -> Result<()> {
+        if seq_len == 0 || embed_dim == 0 || vocab_size == 0 {
+            return Ok(());
+        }
+        let params = EmbedBwdParams {
+            seq_len: seq_len as u32,
+            embed_dim: embed_dim as u32,
+            vocab_size: vocab_size as u32,
+            scale,
+        };
+        enc.set_kernel(&self.embed_bwd_scatter_add_f32)?;
+        enc.set_buffer(0, ids_i32)?;
+        enc.set_buffer(1, dy)?;
+        enc.set_buffer(2, d_table_f32)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threads((embed_dim, 1, 1), (embed_dim.min(256), 1, 1))
     }
 
     /// Encodes inverse half-split RoPE backward on `[S, H, head_dim]`.

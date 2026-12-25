@@ -21,9 +21,10 @@ use tensa_cpu::{
 use crate::{
     SharedTrainOps, TrainBackend,
     train::{
-        ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, CCE_IGNORE_INDEX, CceTileParams, CopyRowsParams,
-        GatedSplitBwdParams, GemmTrainParams, QuantTrainParams, ReadoutCeBwdParams,
-        ReadoutLossMode, RmsNormBwdParams, RopeBwdParams, SdpaBwdParams, SdpaFwdParams,
+        ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceTileParams,
+        CopyRowsParams, EmbedBwdParams, GatedSplitBwdParams, GemmTrainParams, QuantTrainParams,
+        ReadoutCeBwdParams, ReadoutLossMode, RmsNormBwdParams, RopeBwdParams, SdpaBwdParams,
+        SdpaFwdParams,
     },
 };
 
@@ -1371,6 +1372,89 @@ pub fn build_cpu_train_library() -> CpuLibrary {
         }
         partials.fill(0.0);
         partials[0] = sum_sq_f32(grad);
+        Ok(())
+    });
+
+    // 10. Full-parameter weight gradient kernels (M0-PR2)
+    b.register("rmsnorm_inv_rms_bf16", |args| {
+        let p: RmsNormBwdParams = args.bytes_as(2)?;
+        let (s, d) = (p.s as usize, p.d as usize);
+        let x = args.buffer_slice::<bf16>(0, s * d)?;
+        let inv_rms_out = args.buffer_mut_slice::<f32>(1, s)?;
+        let inv_d = 1.0_f32 / (d as f32);
+        inv_rms_out.par_iter_mut().enumerate().for_each(|(r, dst)| {
+            let row = &x[r * d..(r + 1) * d];
+            let mut sq = 0.0_f32;
+            for &xv in row {
+                let f = bf16_f32(xv);
+                sq = f.mul_add(f, sq);
+            }
+            *dst = 1.0_f32 / (sq * inv_d + p.eps).sqrt();
+        });
+        Ok(())
+    });
+
+    b.register("rmsnorm_bwd_dw_bf16", |args| {
+        let p: RmsNormBwdParams = args.bytes_as(4)?;
+        let (s, d) = (p.s as usize, p.d as usize);
+        let x = args.buffer_slice::<bf16>(0, s * d)?;
+        let dy = args.buffer_slice::<bf16>(1, s * d)?;
+        let inv_rms = args.buffer_slice::<f32>(2, s)?;
+        let dw = args.buffer_mut_slice::<f32>(3, d)?;
+        dw.par_iter_mut().enumerate().for_each(|(j, dst)| {
+            let mut acc = 0.0_f32;
+            for (r, &ir) in inv_rms.iter().enumerate() {
+                let idx = r * d + j;
+                acc = (bf16_f32(dy[idx]) * bf16_f32(x[idx])).mul_add(ir, acc);
+            }
+            *dst = if p.beta == 0.0 {
+                acc
+            } else {
+                p.beta.mul_add(*dst, acc)
+            };
+        });
+        Ok(())
+    });
+
+    b.register("bias_bwd_f32", |args| {
+        let p: BiasBwdParams = args.bytes_as(2)?;
+        let (rows, cols) = (p.rows as usize, p.cols as usize);
+        let dy = args.buffer_slice::<bf16>(0, rows * cols)?;
+        let db = args.buffer_mut_slice::<f32>(1, cols)?;
+        db.par_iter_mut().enumerate().for_each(|(c, dst)| {
+            let mut acc = 0.0_f32;
+            for r in 0..rows {
+                acc += bf16_f32(dy[r * cols + c]);
+            }
+            *dst = if p.beta == 0.0 {
+                acc
+            } else {
+                p.beta.mul_add(*dst, acc)
+            };
+        });
+        Ok(())
+    });
+
+    b.register("embed_bwd_scatter_add_f32", |args| {
+        let p: EmbedBwdParams = args.bytes_as(3)?;
+        let (s, d, v) = (
+            p.seq_len as usize,
+            p.embed_dim as usize,
+            p.vocab_size as usize,
+        );
+        let ids = args.buffer_slice::<i32>(0, s)?;
+        let dy = args.buffer_slice::<bf16>(1, s * d)?;
+        let d_table = args.buffer_mut_slice::<f32>(2, v * d)?;
+        for r in 0..s {
+            let tid = ids[r];
+            if tid >= 0 && (tid as usize) < v {
+                let src = &dy[r * d..(r + 1) * d];
+                let dst = &mut d_table[(tid as usize) * d..(tid as usize + 1) * d];
+                for j in 0..d {
+                    dst[j] += bf16_f32(src[j]) * p.scale;
+                }
+            }
+        }
         Ok(())
     });
 

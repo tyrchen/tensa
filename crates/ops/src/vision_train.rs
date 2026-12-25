@@ -207,7 +207,11 @@ pub struct SharedVisionTrainOps<B: Backend> {
     deform_col2im_3x3_offset_f32: B::Kernel,
     deform_col2im_3x3_dx_f32: B::Kernel,
     group_norm_bwd_f32: B::Kernel,
+    group_norm_stats_f32: B::Kernel,
+    group_norm_bwd_dw_db_f32: B::Kernel,
     layernorm_bwd_f32: B::Kernel,
+    layernorm_stats_f32: B::Kernel,
+    layernorm_bwd_dw_db_f32: B::Kernel,
     vision_act_bwd_f32: B::Kernel,
     vision_geglu_bwd_f32: B::Kernel,
     mha_sdpa_bwd_dq_f32: B::Kernel,
@@ -270,7 +274,11 @@ impl<B: Backend> SharedVisionTrainOps<B> {
             deform_col2im_3x3_offset_f32: lib.kernel("deform_col2im_3x3_offset_f32")?,
             deform_col2im_3x3_dx_f32: lib.kernel("deform_col2im_3x3_dx_f32")?,
             group_norm_bwd_f32: lib.kernel("group_norm_bwd_f32")?,
+            group_norm_stats_f32: lib.kernel("group_norm_stats_f32")?,
+            group_norm_bwd_dw_db_f32: lib.kernel("group_norm_bwd_dw_db_f32")?,
             layernorm_bwd_f32: lib.kernel("layernorm_bwd_f32")?,
+            layernorm_stats_f32: lib.kernel("layernorm_stats_f32")?,
+            layernorm_bwd_dw_db_f32: lib.kernel("layernorm_bwd_dw_db_f32")?,
             vision_act_bwd_f32: lib.kernel("vision_act_bwd_f32")?,
             vision_geglu_bwd_f32: lib.kernel("vision_geglu_bwd_f32")?,
             mha_sdpa_bwd_dq_f32: lib.kernel("mha_sdpa_bwd_dq_f32")?,
@@ -927,6 +935,178 @@ impl<B: Backend> SharedVisionTrainOps<B> {
         enc.set_buffer(3, dx)?;
         enc.set_bytes(4, &params)?;
         enc.dispatch_threadgroups((batch * num_groups, 1, 1), (128, 1, 1))
+    }
+
+    /// Computes per-group `(mean, inv_std)` (`[batch * num_groups]`) for zero-atomic
+    /// [`Self::group_norm_bwd_dw_db_f32`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid group geometry or command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn group_norm_stats_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        mean_out: B::View<'_>,
+        inv_std_out: B::View<'_>,
+        batch: usize,
+        channels: usize,
+        hw: usize,
+        num_groups: usize,
+        eps: f32,
+    ) -> Result<()> {
+        if num_groups == 0 || !channels.is_multiple_of(num_groups) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "group_norm_stats_f32",
+                reason: format!("channels={channels} not divisible by num_groups={num_groups}"),
+            });
+        }
+        let params = GroupNormBwdParams {
+            batch: batch as u32,
+            channels: channels as u32,
+            hw: hw as u32,
+            num_groups: num_groups as u32,
+            eps,
+            has_affine: 1,
+            beta: 0.0,
+            _pad: 0,
+        };
+        enc.set_kernel(&self.group_norm_stats_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, mean_out)?;
+        enc.set_buffer(2, inv_std_out)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threadgroups((batch * num_groups, 1, 1), (128, 1, 1))
+    }
+
+    /// Zero-atomic deterministic GroupNorm affine weight & bias gradients `dw[C]`, `db[C]`.
+    ///
+    /// Caller must run [`Self::group_norm_stats_f32`] (plus barrier in concurrent batches) first.
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid group geometry or command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn group_norm_bwd_dw_db_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        dy: B::View<'_>,
+        mean_in: B::View<'_>,
+        inv_std_in: B::View<'_>,
+        dw: B::View<'_>,
+        db: B::View<'_>,
+        batch: usize,
+        channels: usize,
+        hw: usize,
+        num_groups: usize,
+        eps: f32,
+        beta: f32,
+    ) -> Result<()> {
+        if num_groups == 0 || !channels.is_multiple_of(num_groups) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "group_norm_bwd_dw_db_f32",
+                reason: format!("channels={channels} not divisible by num_groups={num_groups}"),
+            });
+        }
+        let params = GroupNormBwdParams {
+            batch: batch as u32,
+            channels: channels as u32,
+            hw: hw as u32,
+            num_groups: num_groups as u32,
+            eps,
+            has_affine: 1,
+            beta,
+            _pad: 0,
+        };
+        enc.set_kernel(&self.group_norm_bwd_dw_db_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, dy)?;
+        enc.set_buffer(2, mean_in)?;
+        enc.set_buffer(3, inv_std_in)?;
+        enc.set_buffer(4, dw)?;
+        enc.set_buffer(5, db)?;
+        enc.set_bytes(6, &params)?;
+        enc.dispatch_threadgroups((channels, 1, 1), (128, 1, 1))
+    }
+
+    /// Computes per-row `(mean, inv_std)` (`[rows]`) for zero-atomic
+    /// [`Self::layernorm_bwd_dw_db_f32`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn layernorm_stats_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        mean_out: B::View<'_>,
+        inv_std_out: B::View<'_>,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let params = LayerNormBwdParams {
+            rows: rows as u32,
+            cols: cols as u32,
+            eps,
+            has_affine: 1,
+            beta: 0.0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_kernel(&self.layernorm_stats_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, mean_out)?;
+        enc.set_buffer(2, inv_std_out)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threadgroups((rows, 1, 1), (128, 1, 1))
+    }
+
+    /// Zero-atomic deterministic LayerNorm affine weight & bias gradients `dw[cols]`, `db[cols]`.
+    ///
+    /// Caller must run [`Self::layernorm_stats_f32`] (plus barrier in concurrent batches) first.
+    ///
+    /// # Errors
+    ///
+    /// Propagates command encoding errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn layernorm_bwd_dw_db_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        dy: B::View<'_>,
+        mean_in: B::View<'_>,
+        inv_std_in: B::View<'_>,
+        dw: B::View<'_>,
+        db: B::View<'_>,
+        rows: usize,
+        cols: usize,
+        eps: f32,
+        beta: f32,
+    ) -> Result<()> {
+        let params = LayerNormBwdParams {
+            rows: rows as u32,
+            cols: cols as u32,
+            eps,
+            has_affine: 1,
+            beta,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        enc.set_kernel(&self.layernorm_bwd_dw_db_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, dy)?;
+        enc.set_buffer(2, mean_in)?;
+        enc.set_buffer(3, inv_std_in)?;
+        enc.set_buffer(4, dw)?;
+        enc.set_buffer(5, db)?;
+        enc.set_bytes(6, &params)?;
+        enc.dispatch_threadgroups((cols, 1, 1), (64, 1, 1))
     }
 
     /// Exact FP32 LayerNorm backward (`d_x`, atomic-free per row).

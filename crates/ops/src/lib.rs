@@ -37,10 +37,10 @@ pub use metal::TENSA_OPS_METALLIB;
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use train::{
-    ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, CCE_IGNORE_INDEX, CceParams, CceScratch, CceTileParams,
-    CopyRowsParams, GatedSplitBwdParams, GemmTrainParams, QuantTrainParams, ReadoutCeBwdParams,
-    ReadoutLossMode, RmsNormBwdParams, RopeBwdParams, SdpaBwdParams, SdpaFwdParams, SdpaMaskMode,
-    SharedTrainOps,
+    ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,
+    CceTileParams, CopyRowsParams, EmbedBwdParams, GatedSplitBwdParams, GemmTrainParams,
+    QuantTrainParams, ReadoutCeBwdParams, ReadoutLossMode, RmsNormBwdParams, RopeBwdParams,
+    SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, SharedTrainOps,
 };
 pub use vision::{ChannelModMode, Conv2dSpec, SharedVisionOps, VisionActivation, VisionBackend};
 pub use vision_train::{SharedVisionTrainOps, VisionTrainBackend};

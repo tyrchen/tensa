@@ -22,6 +22,7 @@ pub mod data;
 mod decoder;
 pub mod error;
 pub mod eval;
+pub mod full;
 pub mod infer;
 pub mod inspect;
 pub mod job;
@@ -54,6 +55,7 @@ pub use eval::{
     aggregate_judge_verdict, build_judge_prompt, parse_judge_response, run_eval_suite,
     run_eval_suite_with_baseline, summarize_judge_outcomes,
 };
+pub use full::{CausalFullConfig, CausalFullTrainer};
 pub use infer::{AdapterInfo, CartridgeInfo, CausalLmInferenceEngine, validate_registry_name};
 pub use inspect::{
     CleanDatasetSummary, DatasetInspectionReport, LeakageReport, analyze_tokenized_examples,
