@@ -163,26 +163,19 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
                     });
                     Tensor::from_slice_f32(p_f32.device(), &out_p, p_f32.shape().clone())?
                 } else {
-                    let (m_prev, v_prev) = match &self.states[gi][pi] {
-                        Some(AdamMoment::Fp32 { m, v }) => (m.clone(), v.clone()),
-                        _ => (p_f32.zeros_like()?, p_f32.zeros_like()?),
-                    };
-                    let m_new = m_prev
-                        .mul_scalar(self.beta1)?
-                        .add(&g_f32.mul_scalar(1.0 - self.beta1)?)?;
-                    let v_new = v_prev
-                        .mul_scalar(self.beta2)?
-                        .add(&g_f32.square()?.mul_scalar(1.0 - self.beta2)?)?;
-                    let step_size = lr / bc1;
-                    let denom = v_new.div_scalar(bc2)?.sqrt()?.add_scalar(self.eps)?;
-                    let decayed = if wd != 0.0 {
-                        p_f32.mul_scalar(1.0 - lr * wd)?
-                    } else {
-                        p_f32
-                    };
-                    let p_new = decayed.sub(&m_new.div(&denom)?.mul_scalar(step_size)?)?;
-                    self.states[gi][pi] = Some(AdamMoment::Fp32 { m: m_new, v: v_new });
-                    p_new
+                    if self.states[gi][pi].is_none() {
+                        self.states[gi][pi] = Some(AdamMoment::Fp32 {
+                            m: p_f32.zeros_like()?,
+                            v: p_f32.zeros_like()?,
+                        });
+                    }
+                    let p_contig = p_f32.contiguous()?;
+                    if let Some(AdamMoment::Fp32 { m, v }) = &self.states[gi][pi] {
+                        p_contig.adamw_step_inplace(
+                            &g_f32, m, v, lr, self.beta1, self.beta2, self.eps, wd, bc1, bc2,
+                        )?;
+                    }
+                    p_contig
                 };
 
                 let final_p = if orig_dtype == DType::F32 {

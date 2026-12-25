@@ -24,6 +24,6 @@ pub use error::{AutogradError, Result};
 pub use norm_seq::{
     MoeOutput, batch_norm, dora_linear, fake_quantize_ste, group_norm, gru_forward, layer_norm,
     lstm_forward, moe_grouped_ffn, rms_norm, rope_1d, rope_2d, rope_3d, sdpa_general,
-    selective_scan_ssm, spectral_norm, stft_diff, weight_norm,
+    selective_scan_ssm, spectral_norm, stft_diff, swiglu, weight_norm,
 };
 pub use variable::{GradHook, GradNode, VarId, Variable, grad, unbroadcast_var};

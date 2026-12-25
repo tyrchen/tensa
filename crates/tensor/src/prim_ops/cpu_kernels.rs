@@ -104,13 +104,27 @@ fn eval_binary_cpu(a: f32, b: f32, op: u32) -> f32 {
         10 => f32::from(u8::from(a <= b)),
         11 => f32::from(u8::from(a > b)),
         12 => f32::from(u8::from(a >= b)),
+        13 => {
+            let sig = 1.0 / (1.0 + fast_exp_f32(-b));
+            a * sig * b.mul_add(1.0 - sig, 1.0)
+        }
+        14 => {
+            const C: f32 = 0.797_884_6;
+            const K: f32 = 0.044_715;
+            let x2 = b * b;
+            let inner = C * (K * x2).mul_add(b, b);
+            let t = fast_tanh_f32(inner);
+            let sech2 = (-t).mul_add(t, 1.0);
+            let d_inner = (3.0 * K * C).mul_add(x2, C);
+            a * (0.5 * (1.0 + t) + 0.5 * b * sech2 * d_inner)
+        }
         _ => a + b,
     }
 }
 
 /// Auto-vectorizable degree-5 Cody-Waite `exp(x)` (`< 2e-7` relative error over `[-87, 88]`).
 #[inline(always)]
-fn fast_exp_f32(x: f32) -> f32 {
+pub(crate) fn fast_exp_f32(x: f32) -> f32 {
     const LOG2E: f32 = std::f32::consts::LOG2_E;
     const LN2_HI: f32 = 0.693_145_75;
     const LN2_LO: f32 = 1.428_606_8e-6;
@@ -272,6 +286,24 @@ fn eval_binary_contig_slice(a: &[f32], b: &[f32], dst: &mut [f32], op: u32) {
         6 => {
             for ((d, &av), &bv) in dst.iter_mut().zip(a).zip(b) {
                 *d = av.min(bv);
+            }
+        }
+        13 => {
+            for ((d, &dy), &x) in dst.iter_mut().zip(a).zip(b) {
+                let sig = 1.0 / (1.0 + fast_exp_f32(-x));
+                *d = dy * sig * x.mul_add(1.0 - sig, 1.0);
+            }
+        }
+        14 => {
+            const C: f32 = 0.797_884_6;
+            const K: f32 = 0.044_715;
+            for ((d, &dy), &x) in dst.iter_mut().zip(a).zip(b) {
+                let x2 = x * x;
+                let inner = C * (K * x2).mul_add(x, x);
+                let t = fast_tanh_f32(inner);
+                let sech2 = (-t).mul_add(t, 1.0);
+                let d_inner = (3.0 * K * C).mul_add(x2, C);
+                *d = dy * (0.5 * (1.0 + t) + 0.5 * x * sech2 * d_inner);
             }
         }
         _ => {
@@ -930,5 +962,6 @@ pub fn build_cpu_prim_library() -> CpuLibrary {
         .register("prim_bmm_f32", cpu_bmm_f32)
         .register("prim_im2col_2d_f32", cpu_im2col_2d_f32)
         .register("prim_col2im_2d_f32", cpu_col2im_2d_f32);
+    super::cpu_fused::register_cpu_fused_kernels(&mut b);
     b.build()
 }

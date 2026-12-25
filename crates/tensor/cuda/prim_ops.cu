@@ -195,6 +195,20 @@ __device__ static inline float prim_eval_binary(float a, float b, uint op) {
         case 10u: return (a <= b) ? 1.0f : 0.0f;
         case 11u: return (a > b) ? 1.0f : 0.0f;
         case 12u: return (a >= b) ? 1.0f : 0.0f;
+        case 13u: {
+            const float sig = (b >= -80.0f) ? (1.0f / (1.0f + expf(-b))) : 0.0f;
+            return a * sig * fmaf(b, 1.0f - sig, 1.0f);
+        }
+        case 14u: {
+            const float c = 0.7978845608f;
+            const float k = 0.044715f;
+            const float x2 = b * b;
+            const float inner = fminf(fmaxf(c * fmaf(k * x2, b, b), -15.0f), 15.0f);
+            const float t = tanhf(inner);
+            const float sech2 = fmaf(-t, t, 1.0f);
+            const float d_inner = fmaf(3.0f * k * c, x2, c);
+            return a * (0.5f * (1.0f + t) + 0.5f * b * sech2 * d_inner);
+        }
         default:  return a + b;
     }
 }

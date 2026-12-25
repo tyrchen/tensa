@@ -213,6 +213,20 @@ static inline float eval_binary(float a, float b, uint op) {
         case 10u: return (a <= b) ? 1.0f : 0.0f;
         case 11u: return (a > b) ? 1.0f : 0.0f;
         case 12u: return (a >= b) ? 1.0f : 0.0f;
+        case 13u: { // SiluBwd: a = dy, b = x
+            float sig = (b >= -80.0f) ? (1.0f / (1.0f + precise::exp(-b))) : 0.0f;
+            return a * sig * fma(b, 1.0f - sig, 1.0f);
+        }
+        case 14u: { // GeluBwd: a = dy, b = x
+            const float c = 0.7978845608f;
+            const float k = 0.044715f;
+            float x2 = b * b;
+            float inner = clamp(c * fma(k * x2, b, b), -15.0f, 15.0f);
+            float t = precise::tanh(inner);
+            float sech2 = fma(-t, t, 1.0f);
+            float d_inner = fma(3.0f * k * c, x2, c);
+            return a * (0.5f * (1.0f + t) + 0.5f * b * sech2 * d_inner);
+        }
         default:  return a + b;
     }
 }

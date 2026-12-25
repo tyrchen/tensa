@@ -216,7 +216,7 @@ impl<B: PrimBackend> Tensor<B> {
 
     // ---- Broadcast binary & comparison ops ----
 
-    fn binary_op(&self, rhs: &Self, op: BinaryOp) -> Result<Self> {
+    pub(super) fn binary_op(&self, rhs: &Self, op: BinaryOp) -> Result<Self> {
         let out_shape = Shape::broadcast(self.dims(), rhs.dims())?;
         let orig_dtype = self.dtype;
         let a_f32 = if self.dtype == DType::F32 {

@@ -248,7 +248,7 @@ impl<B: PrimBackend> Variable<B> {
             let topo = build_topo(&[self]);
 
             for node_var in &topo {
-                let Some(mut g_out) = grad_map.get(&node_var.id()).cloned() else {
+                let Some(mut g_out) = grad_map.remove(&node_var.id()) else {
                     continue;
                 };
                 let hook_opt = node_var
@@ -260,7 +260,6 @@ impl<B: PrimBackend> Variable<B> {
                 if let Some(hook) = hook_opt {
                     let hooked = hook(g_out.data())?;
                     g_out = Variable::constant(hooked);
-                    grad_map.insert(node_var.id(), g_out.clone());
                 }
 
                 let store_here = (node_var.is_leaf() && node_var.requires_grad())

@@ -380,6 +380,144 @@ fn bench_device<B: PrimBackend + JitBackend>(
     })
 }
 
+fn run_profile<B: PrimBackend>(dev: &Device<B>) -> Result<()> {
+    let (b, s, d, h, mlp) = (4, 256, 512, 8, 1536);
+    let mut blocks = Vec::new();
+    let mut params = Vec::new();
+    for _ in 0..4 {
+        let blk = TransformerBlock::new(dev, d, h, h, mlp, 1e-5)?;
+        params.extend(blk.parameters());
+        blocks.push(blk);
+    }
+    let mut opt = AdamW::new(vec![ParamGroup::new(params, 1e-3, 0.01)]);
+    let x_in = Variable::constant(Tensor::randn(dev, [b, s, d])?);
+    let target = Variable::constant(Tensor::randn(dev, [b, s, d])?);
+
+    // Warmup
+    for _ in 0..3 {
+        opt.zero_grad();
+        let mut h_var = x_in.clone();
+        for blk in &blocks {
+            h_var = blk.forward(&h_var, true)?;
+        }
+        let loss = h_var.mse_loss(&target)?;
+        loss.backward()?;
+        opt.step()?;
+        dev.flush()?;
+    }
+
+    let s0 = dev.allocator_stats();
+    let t0 = Instant::now();
+    opt.zero_grad();
+    let mut h_var = x_in.clone();
+    for blk in &blocks {
+        h_var = blk.forward(&h_var, true)?;
+    }
+    let loss = h_var.mse_loss(&target)?;
+    dev.flush()?;
+    let t_fwd = t0.elapsed().as_secs_f64() * 1000.0;
+
+    let t1 = Instant::now();
+    loss.backward()?;
+    dev.flush()?;
+    let t_bwd = t1.elapsed().as_secs_f64() * 1000.0;
+
+    let t2 = Instant::now();
+    opt.step()?;
+    dev.flush()?;
+    let t_opt = t2.elapsed().as_secs_f64() * 1000.0;
+    let s1 = dev.allocator_stats();
+    println!(
+        "Total={:.2} ms (fwd={t_fwd:.2}, bwd={t_bwd:.2}, opt={t_opt:.2}) | step_hits={} \
+         step_misses={} live={:.1} MiB cached={:.1} MiB",
+        t_fwd + t_bwd + t_opt,
+        s1.cache_hits - s0.cache_hits,
+        s1.cache_misses - s0.cache_misses,
+        s1.live_bytes as f64 / 1048576.0,
+        s1.cached_bytes as f64 / 1048576.0,
+    );
+
+    // Per-op breakdown inside 1 TransformerBlock forward + backward
+    let blk = &blocks[0];
+    let x = Variable::param(Tensor::randn(dev, [b, s, d])?);
+    let dy = Tensor::randn(dev, [b, s, d])?;
+
+    let measure = |name: &str, f: &mut dyn FnMut() -> Result<()>| -> Result<()> {
+        f()?;
+        dev.flush()?;
+        let t = Instant::now();
+        for _ in 0..5 {
+            f()?;
+            dev.flush()?;
+        }
+        println!(
+            "  {name:24}: {:.3} ms",
+            t.elapsed().as_secs_f64() * 1000.0 / 5.0
+        );
+        Ok(())
+    };
+
+    measure("rms_norm_fwd", &mut || {
+        let _ = blk.attn_norm.forward(&x)?;
+        Ok(())
+    })?;
+    let xn = blk.attn_norm.forward(&x)?;
+    measure("q_proj_fwd (1024x512x512)", &mut || {
+        let _ = blk.attn.q_proj.forward(&xn)?;
+        Ok(())
+    })?;
+    let q_lin = blk.attn.q_proj.forward(&xn)?;
+    measure("reshape+transpose+contig", &mut || {
+        let _ = q_lin
+            .data()
+            .reshape([b, s, h, d / h])?
+            .transpose(1, 2)?
+            .contiguous()?;
+        Ok(())
+    })?;
+    let q4 = q_lin
+        .data()
+        .reshape([b, s, h, d / h])?
+        .transpose(1, 2)?
+        .contiguous()?;
+    let k4 = q4.clone();
+    let v4 = q4.clone();
+    measure("sdpa_fwd (causal S=256)", &mut || {
+        let _ = Tensor::sdpa_fwd(&q4, &k4, &v4, true, 1.0 / ((d / h) as f32).sqrt())?;
+        Ok(())
+    })?;
+    let (o4, lse) = Tensor::sdpa_fwd(&q4, &k4, &v4, true, 1.0 / ((d / h) as f32).sqrt())?;
+    measure("sdpa_bwd (causal S=256)", &mut || {
+        let _ = Tensor::sdpa_bwd(
+            &q4,
+            &k4,
+            &v4,
+            &o4,
+            &q4,
+            &lse,
+            true,
+            1.0 / ((d / h) as f32).sqrt(),
+        )?;
+        Ok(())
+    })?;
+    measure("gate_proj_fwd (1024x512x1536)", &mut || {
+        let _ = blk.gate_proj.forward(&xn)?;
+        Ok(())
+    })?;
+    let g = blk.gate_proj.forward(&xn)?;
+    let u = blk.up_proj.forward(&xn)?;
+    measure("swiglu_fwd", &mut || {
+        let _ = tensa_autograd::swiglu(&g, &u)?;
+        Ok(())
+    })?;
+    measure("1_block_fwd_bwd", &mut || {
+        let y = blk.forward(&x, true)?;
+        y.backward_with_grad(dy.clone())?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--cold-start-probe") {
@@ -395,6 +533,23 @@ fn main() -> Result<()> {
         loss.backward()?;
         dev.flush()?;
         println!("{:.3}", t0.elapsed().as_secs_f64() * 1000.0);
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--profile") {
+        let profile_dev = |tag: &str| -> Result<()> {
+            println!("\n=== PROFILE ({tag}) ===");
+            #[cfg(target_os = "macos")]
+            if tag == "metal" {
+                let dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+                return run_profile(&dev);
+            }
+            let dev = Device::new(Arc::new(tensa_cpu::CpuContext::new()))?;
+            run_profile(&dev)
+        };
+        profile_dev("cpu")?;
+        #[cfg(target_os = "macos")]
+        profile_dev("metal")?;
         return Ok(());
     }
 

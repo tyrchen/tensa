@@ -2,14 +2,21 @@
 //! `rayon`), Apple Metal 2/3/4, and NVIDIA CUDA (`clade:DES-497`, `clade:DES-504`).
 #![forbid(unsafe_code)]
 
+mod cpu_fused;
 mod cpu_kernels;
 mod dispatch;
+mod fused;
 mod matmul_conv;
 mod params;
 
 use std::sync::Arc;
 
 pub use cpu_kernels::build_cpu_prim_library;
+pub(crate) use fused::{
+    AdamWParams, CausalSoftmaxParams, FusedOps, NormParams, SdpaParams, SoftmaxBwdParams,
+    SwiGluParams,
+};
+pub(crate) use params::to_u32;
 use tensa_core::{Backend, DType};
 use tensa_cpu::CpuContext;
 
@@ -24,7 +31,10 @@ pub const TENSA_TENSOR_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::C
     name: "tensa_tensor_prim_ops.cu",
     prelude_name: "common.cuh",
     prelude: tensa_ops::TENSA_CUDA_PRELUDE,
-    sources: &[("prim_ops.cu", include_str!("../../cuda/prim_ops.cu"))],
+    sources: &[
+        ("prim_ops.cu", include_str!("../../cuda/prim_ops.cu")),
+        ("fused_ops.cu", include_str!("../../cuda/fused_ops.cu")),
+    ],
 };
 
 /// Elementwise unary opcodes matching `shaders/prim_ops.metal` and `cuda/prim_ops.cu`.
@@ -108,6 +118,10 @@ pub enum BinaryOp {
     Gt = 11,
     /// `(a >= b) as f32`
     Ge = 12,
+    /// Fused SiLU backward: `a * silu'(b)` (`a = dy, b = x`)
+    SiluBwd = 13,
+    /// Fused tanh-GeLU backward: `a * gelu'(b)` (`a = dy, b = x`)
+    GeluBwd = 14,
 }
 
 /// Axis reduction opcodes matching `shaders/prim_ops.metal` and `cuda/prim_ops.cu`.
@@ -168,6 +182,7 @@ pub struct PrimOps<B: Backend> {
     pub(crate) bmm_nax_tt_f32: Option<B::Kernel>,
     pub(crate) im2col_2d_f32: B::Kernel,
     pub(crate) col2im_2d_f32: B::Kernel,
+    pub(crate) fused: FusedOps<B>,
 }
 
 /// Owned queued GPU primitive command retaining `Arc<PooledBuffer<B>>` references until the
@@ -308,6 +323,117 @@ pub(crate) enum QueuedPrim<B: Backend> {
         pw: usize,
         dh: usize,
         dw: usize,
+    },
+    AdamW {
+        param: Arc<PooledBuffer<B>>,
+        grad: Arc<PooledBuffer<B>>,
+        m: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        params: AdamWParams,
+    },
+    RmsNormFwd {
+        x: Arc<PooledBuffer<B>>,
+        w: Arc<PooledBuffer<B>>,
+        y: Arc<PooledBuffer<B>>,
+        rstd: Arc<PooledBuffer<B>>,
+        params: NormParams,
+    },
+    RmsNormBwdDx {
+        dy: Arc<PooledBuffer<B>>,
+        x: Arc<PooledBuffer<B>>,
+        w: Arc<PooledBuffer<B>>,
+        rstd: Arc<PooledBuffer<B>>,
+        dx: Arc<PooledBuffer<B>>,
+        params: NormParams,
+    },
+    RmsNormBwdDw {
+        dy: Arc<PooledBuffer<B>>,
+        x: Arc<PooledBuffer<B>>,
+        rstd: Arc<PooledBuffer<B>>,
+        dw: Arc<PooledBuffer<B>>,
+        params: NormParams,
+    },
+    LayerNormFwd {
+        x: Arc<PooledBuffer<B>>,
+        w: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        y: Arc<PooledBuffer<B>>,
+        mean: Arc<PooledBuffer<B>>,
+        rstd: Arc<PooledBuffer<B>>,
+        params: NormParams,
+    },
+    LayerNormBwdDx {
+        dy: Arc<PooledBuffer<B>>,
+        x: Arc<PooledBuffer<B>>,
+        w: Arc<PooledBuffer<B>>,
+        mean: Arc<PooledBuffer<B>>,
+        rstd: Arc<PooledBuffer<B>>,
+        dx: Arc<PooledBuffer<B>>,
+        params: NormParams,
+    },
+    LayerNormBwdDwDb {
+        dy: Arc<PooledBuffer<B>>,
+        x: Arc<PooledBuffer<B>>,
+        mean: Arc<PooledBuffer<B>>,
+        rstd: Arc<PooledBuffer<B>>,
+        dw: Arc<PooledBuffer<B>>,
+        db: Arc<PooledBuffer<B>>,
+        params: NormParams,
+    },
+    SwiGluFwd {
+        gate: Arc<PooledBuffer<B>>,
+        up: Arc<PooledBuffer<B>>,
+        out: Arc<PooledBuffer<B>>,
+        params: SwiGluParams,
+    },
+    SwiGluBwd {
+        dy: Arc<PooledBuffer<B>>,
+        gate: Arc<PooledBuffer<B>>,
+        up: Arc<PooledBuffer<B>>,
+        dgate: Arc<PooledBuffer<B>>,
+        dup: Arc<PooledBuffer<B>>,
+        params: SwiGluParams,
+    },
+    SdpaFwd {
+        q: Arc<PooledBuffer<B>>,
+        k: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        o: Arc<PooledBuffer<B>>,
+        lse: Arc<PooledBuffer<B>>,
+        params: SdpaParams,
+    },
+    SdpaBwdDq {
+        q: Arc<PooledBuffer<B>>,
+        k: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        o: Arc<PooledBuffer<B>>,
+        d_o: Arc<PooledBuffer<B>>,
+        lse: Arc<PooledBuffer<B>>,
+        dq: Arc<PooledBuffer<B>>,
+        delta: Arc<PooledBuffer<B>>,
+        params: SdpaParams,
+    },
+    SdpaBwdDkv {
+        q: Arc<PooledBuffer<B>>,
+        k: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        d_o: Arc<PooledBuffer<B>>,
+        lse: Arc<PooledBuffer<B>>,
+        delta: Arc<PooledBuffer<B>>,
+        dk: Arc<PooledBuffer<B>>,
+        dv: Arc<PooledBuffer<B>>,
+        params: SdpaParams,
+    },
+    CausalSoftmax {
+        src: Arc<PooledBuffer<B>>,
+        dst: Arc<PooledBuffer<B>>,
+        params: CausalSoftmaxParams,
+    },
+    SoftmaxBwd {
+        dp: Arc<PooledBuffer<B>>,
+        probs: Arc<PooledBuffer<B>>,
+        ds: Arc<PooledBuffer<B>>,
+        params: SoftmaxBwdParams,
     },
 }
 

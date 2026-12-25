@@ -15,6 +15,7 @@
 
 mod creation;
 mod device;
+mod fused_ops;
 mod io;
 mod linalg;
 mod ops_elementwise;

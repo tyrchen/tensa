@@ -5,6 +5,7 @@ use tensa_core::{Backend, CommandList, DType, DeviceKind, KernelEncoder, KernelL
 
 use super::{
     BinaryOp, PhiloxMode, PrimOps, QueuedPrim, ReduceOp, UnaryOp,
+    fused::FusedOps,
     params::{
         BinaryBroadcastParams, GatherParams, IndexSelectParams, PhiloxParams, ReduceParams,
         SoftmaxParams, StridedCopyParams, UnaryParams, WhereParams, detect_binary_fast_mode,
@@ -47,6 +48,7 @@ impl<B: Backend> PrimOps<B> {
             bmm_nax_tt_f32: lib.kernel("prim_bmm_nax_tt_f32").ok(),
             im2col_2d_f32: lib.kernel("prim_im2col_2d_f32")?,
             col2im_2d_f32: lib.kernel("prim_col2im_2d_f32")?,
+            fused: FusedOps::from_library(lib)?,
         })
     }
 
@@ -302,6 +304,7 @@ impl<B: Backend> PrimOps<B> {
                 *dh,
                 *dw,
             ),
+            other => self.encode_fused_queued(cmd, other),
         }
     }
 

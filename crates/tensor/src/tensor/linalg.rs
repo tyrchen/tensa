@@ -25,6 +25,21 @@ impl<B: PrimBackend> Tensor<B> {
     /// # Errors
     /// Returns [`TensorError::Shape`] if ranks `< 2` or inner dimensions disagree.
     pub fn matmul_transposed(&self, rhs: &Self, trans_a: bool, trans_b: bool) -> Result<Self> {
+        self.matmul_transposed_scaled(rhs, trans_a, trans_b, 1.0)
+    }
+
+    /// Batched matrix multiply with optional transpose flags and fused output scale `alpha`
+    /// (`alpha * op(self) @ op(rhs)`).
+    ///
+    /// # Errors
+    /// Returns [`TensorError::Shape`] if ranks `< 2` or inner dimensions disagree.
+    pub fn matmul_transposed_scaled(
+        &self,
+        rhs: &Self,
+        trans_a: bool,
+        trans_b: bool,
+        alpha: f32,
+    ) -> Result<Self> {
         if self.rank() < 2 || rhs.rank() < 2 {
             return Err(TensorError::Shape(format!(
                 "matmul_transposed requires rank >= 2, got {:?} and {:?}",
@@ -85,7 +100,7 @@ impl<B: PrimBackend> Tensor<B> {
                 k: ka,
                 trans_a: false,
                 trans_b,
-                alpha: 1.0,
+                alpha,
                 beta: 0.0,
             })?;
             return if orig_dtype == DType::F32 {
@@ -131,7 +146,7 @@ impl<B: PrimBackend> Tensor<B> {
             k: ka,
             trans_a,
             trans_b,
-            alpha: 1.0,
+            alpha,
             beta: 0.0,
         })?;
         if orig_dtype == DType::F32 {

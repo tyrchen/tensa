@@ -1,0 +1,693 @@
+//! High-performance zero-`unsafe` CPU implementations of Phase 1B fused training super-ops
+//! (`AdamW`, `RMSNorm`, `LayerNorm`, `SwiGLU`, and tiled FlashAttention-2 `SDPA`)
+//! (`clade:DES-504`).
+#![forbid(unsafe_code)]
+
+use rayon::prelude::*;
+use tensa_cpu::{CpuDispatchArgs, CpuLibraryBuilder};
+
+use super::{
+    cpu_kernels::fast_exp_f32,
+    fused::{
+        AdamWParams, CausalSoftmaxParams, NormParams, SdpaParams, SoftmaxBwdParams, SwiGluParams,
+    },
+};
+
+const CPU_FUSED_PAR_ELEMS: usize = 16_384;
+
+#[inline(always)]
+fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = 0.0_f32;
+    for (&x, &y) in a.iter().zip(b) {
+        acc = x.mul_add(y, acc);
+    }
+    acc
+}
+
+fn cpu_adamw_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: AdamWParams = args.bytes_as(4)?;
+    let n = p.count as usize;
+    let grad = args.buffer_slice::<f32>(1, n)?;
+    let param = args.buffer_mut_slice::<f32>(0, n)?;
+    let m = args.buffer_mut_slice::<f32>(2, n)?;
+    let v = args.buffer_mut_slice::<f32>(3, n)?;
+
+    let run_chunk = |pc: &mut [f32], gc: &[f32], mc: &mut [f32], vc: &mut [f32]| {
+        for (((pv, &gv), mv), vv) in pc.iter_mut().zip(gc).zip(mc.iter_mut()).zip(vc.iter_mut()) {
+            let mi = p.beta1.mul_add(*mv, p.one_minus_beta1 * gv);
+            let vi = p.beta2.mul_add(*vv, p.one_minus_beta2 * gv * gv);
+            *mv = mi;
+            *vv = vi;
+            let denom = (vi * p.inv_bc2).sqrt() + p.eps;
+            *pv = (*pv).mul_add(p.decay_factor, -p.step_size * (mi / denom));
+        }
+    };
+
+    if n < CPU_FUSED_PAR_ELEMS {
+        run_chunk(param, grad, m, v);
+    } else {
+        param
+            .par_chunks_mut(16_384)
+            .zip(grad.par_chunks(16_384))
+            .zip(m.par_chunks_mut(16_384))
+            .zip(v.par_chunks_mut(16_384))
+            .for_each(|(((pc, gc), mc), vc)| run_chunk(pc, gc, mc, vc));
+    }
+    Ok(())
+}
+
+fn cpu_rms_norm_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: NormParams = args.bytes_as(4)?;
+    let rows = p.rows as usize;
+    let cols = p.cols as usize;
+    let has_w = (p.flags & 1) != 0;
+    let x = args.buffer_slice::<f32>(0, rows * cols)?;
+    let w = if has_w {
+        args.buffer_slice::<f32>(1, cols)?
+    } else {
+        &[]
+    };
+    let y = args.buffer_mut_slice::<f32>(2, rows * cols)?;
+    let rstd_out = args.buffer_mut_slice::<f32>(3, rows)?;
+    let inv_cols = 1.0_f32 / (cols as f32);
+
+    let run_row = |(yr, (xr, rstd_slot)): (&mut [f32], (&[f32], &mut f32))| {
+        let ss = dot_slice(xr, xr);
+        let rstd = 1.0 / (ss * inv_cols + p.eps).sqrt();
+        *rstd_slot = rstd;
+        if has_w {
+            for ((yo, &xi), &wi) in yr.iter_mut().zip(xr).zip(w) {
+                *yo = xi * rstd * wi;
+            }
+        } else {
+            for (yo, &xi) in yr.iter_mut().zip(xr) {
+                *yo = xi * rstd;
+            }
+        }
+    };
+
+    if rows * cols < CPU_FUSED_PAR_ELEMS {
+        y.chunks_mut(cols)
+            .zip(x.chunks(cols).zip(rstd_out.iter_mut()))
+            .for_each(run_row);
+    } else {
+        y.par_chunks_mut(cols)
+            .zip(x.par_chunks(cols).zip(rstd_out.par_iter_mut()))
+            .for_each(run_row);
+    }
+    Ok(())
+}
+
+fn cpu_rms_norm_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: NormParams = args.bytes_as(5)?;
+    let rows = p.rows as usize;
+    let cols = p.cols as usize;
+    let has_w = (p.flags & 1) != 0;
+    let dy = args.buffer_slice::<f32>(0, rows * cols)?;
+    let x = args.buffer_slice::<f32>(1, rows * cols)?;
+    let w = if has_w {
+        args.buffer_slice::<f32>(2, cols)?
+    } else {
+        &[]
+    };
+    let rstd_in = args.buffer_slice::<f32>(3, rows)?;
+    let dx = args.buffer_mut_slice::<f32>(4, rows * cols)?;
+    let inv_cols = 1.0_f32 / (cols as f32);
+
+    let run_row = |(r, dxr): (usize, &mut [f32])| {
+        let base = r * cols;
+        let dyr = &dy[base..base + cols];
+        let xr = &x[base..base + cols];
+        let rstd = rstd_in[r];
+        let mut dot = 0.0_f32;
+        if has_w {
+            for ((&g, &xi), &wi) in dyr.iter().zip(xr).zip(w) {
+                dot = (g * wi).mul_add(xi, dot);
+            }
+            let c = dot * inv_cols * rstd * rstd;
+            for (((dxi, &g), &xi), &wi) in dxr.iter_mut().zip(dyr).zip(xr).zip(w) {
+                *dxi = rstd * (-xi).mul_add(c, g * wi);
+            }
+        } else {
+            dot = dot_slice(dyr, xr);
+            let c = dot * inv_cols * rstd * rstd;
+            for ((dxi, &g), &xi) in dxr.iter_mut().zip(dyr).zip(xr) {
+                *dxi = rstd * (-xi).mul_add(c, g);
+            }
+        }
+    };
+
+    if rows * cols < CPU_FUSED_PAR_ELEMS {
+        dx.chunks_mut(cols).enumerate().for_each(run_row);
+    } else {
+        dx.par_chunks_mut(cols).enumerate().for_each(run_row);
+    }
+    Ok(())
+}
+
+fn cpu_rms_norm_bwd_dw_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: NormParams = args.bytes_as(4)?;
+    let rows = p.rows as usize;
+    let cols = p.cols as usize;
+    let dy = args.buffer_slice::<f32>(0, rows * cols)?;
+    let x = args.buffer_slice::<f32>(1, rows * cols)?;
+    let rstd_in = args.buffer_slice::<f32>(2, rows)?;
+    let dw = args.buffer_mut_slice::<f32>(3, cols)?;
+    dw.fill(0.0);
+
+    for (r, &rstd) in rstd_in.iter().enumerate() {
+        let base = r * cols;
+        let dyr = &dy[base..base + cols];
+        let xr = &x[base..base + cols];
+        for ((acc, &g), &xi) in dw.iter_mut().zip(dyr).zip(xr) {
+            *acc = (g * xi).mul_add(rstd, *acc);
+        }
+    }
+    Ok(())
+}
+
+fn cpu_layer_norm_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: NormParams = args.bytes_as(6)?;
+    let rows = p.rows as usize;
+    let cols = p.cols as usize;
+    let has_w = (p.flags & 1) != 0;
+    let has_b = (p.flags & 2) != 0;
+    let x = args.buffer_slice::<f32>(0, rows * cols)?;
+    let w = if has_w {
+        args.buffer_slice::<f32>(1, cols)?
+    } else {
+        &[]
+    };
+    let b = if has_b {
+        args.buffer_slice::<f32>(2, cols)?
+    } else {
+        &[]
+    };
+    let y = args.buffer_mut_slice::<f32>(3, rows * cols)?;
+    let mean_out = args.buffer_mut_slice::<f32>(4, rows)?;
+    let rstd_out = args.buffer_mut_slice::<f32>(5, rows)?;
+    let inv_cols = 1.0_f32 / (cols as f32);
+
+    let run_row = |(r, ((yr, m_slot), r_slot)): (usize, ((&mut [f32], &mut f32), &mut f32))| {
+        let xr = &x[r * cols..(r + 1) * cols];
+        let mean = xr.iter().copied().sum::<f32>() * inv_cols;
+        let var = xr.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>() * inv_cols;
+        let rstd = 1.0 / (var + p.eps).sqrt();
+        *m_slot = mean;
+        *r_slot = rstd;
+        match (has_w, has_b) {
+            (true, true) => {
+                for (((yo, &xi), &wi), &bi) in yr.iter_mut().zip(xr).zip(w).zip(b) {
+                    *yo = ((xi - mean) * rstd).mul_add(wi, bi);
+                }
+            }
+            (true, false) => {
+                for ((yo, &xi), &wi) in yr.iter_mut().zip(xr).zip(w) {
+                    *yo = (xi - mean) * rstd * wi;
+                }
+            }
+            (false, true) => {
+                for ((yo, &xi), &bi) in yr.iter_mut().zip(xr).zip(b) {
+                    *yo = (xi - mean).mul_add(rstd, bi);
+                }
+            }
+            (false, false) => {
+                for (yo, &xi) in yr.iter_mut().zip(xr) {
+                    *yo = (xi - mean) * rstd;
+                }
+            }
+        }
+    };
+
+    if rows * cols < CPU_FUSED_PAR_ELEMS {
+        y.chunks_mut(cols)
+            .zip(mean_out.iter_mut())
+            .zip(rstd_out.iter_mut())
+            .enumerate()
+            .for_each(run_row);
+    } else {
+        y.par_chunks_mut(cols)
+            .zip(mean_out.par_iter_mut())
+            .zip(rstd_out.par_iter_mut())
+            .enumerate()
+            .for_each(run_row);
+    }
+    Ok(())
+}
+
+fn cpu_layer_norm_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: NormParams = args.bytes_as(6)?;
+    let rows = p.rows as usize;
+    let cols = p.cols as usize;
+    let has_w = (p.flags & 1) != 0;
+    let dy = args.buffer_slice::<f32>(0, rows * cols)?;
+    let x = args.buffer_slice::<f32>(1, rows * cols)?;
+    let w = if has_w {
+        args.buffer_slice::<f32>(2, cols)?
+    } else {
+        &[]
+    };
+    let mean_in = args.buffer_slice::<f32>(3, rows)?;
+    let rstd_in = args.buffer_slice::<f32>(4, rows)?;
+    let dx = args.buffer_mut_slice::<f32>(5, rows * cols)?;
+    let inv_cols = 1.0_f32 / (cols as f32);
+
+    let run_row = |(r, dxr): (usize, &mut [f32])| {
+        let base = r * cols;
+        let dyr = &dy[base..base + cols];
+        let xr = &x[base..base + cols];
+        let mean = mean_in[r];
+        let rstd = rstd_in[r];
+        let mut a1 = 0.0_f32;
+        let mut a2 = 0.0_f32;
+        if has_w {
+            for ((&g, &xi), &wi) in dyr.iter().zip(xr).zip(w) {
+                let gw = g * wi;
+                let xh = (xi - mean) * rstd;
+                a1 += gw;
+                a2 = gw.mul_add(xh, a2);
+            }
+            let c1 = a1 * inv_cols;
+            let c2 = a2 * inv_cols;
+            for (((dxi, &g), &xi), &wi) in dxr.iter_mut().zip(dyr).zip(xr).zip(w) {
+                let xh = (xi - mean) * rstd;
+                *dxi = rstd * (g * wi - c1 - xh * c2);
+            }
+        } else {
+            for (&g, &xi) in dyr.iter().zip(xr) {
+                let xh = (xi - mean) * rstd;
+                a1 += g;
+                a2 = g.mul_add(xh, a2);
+            }
+            let c1 = a1 * inv_cols;
+            let c2 = a2 * inv_cols;
+            for ((dxi, &g), &xi) in dxr.iter_mut().zip(dyr).zip(xr) {
+                let xh = (xi - mean) * rstd;
+                *dxi = rstd * (g - c1 - xh * c2);
+            }
+        }
+    };
+
+    if rows * cols < CPU_FUSED_PAR_ELEMS {
+        dx.chunks_mut(cols).enumerate().for_each(run_row);
+    } else {
+        dx.par_chunks_mut(cols).enumerate().for_each(run_row);
+    }
+    Ok(())
+}
+
+fn cpu_layer_norm_bwd_dw_db_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: NormParams = args.bytes_as(6)?;
+    let rows = p.rows as usize;
+    let cols = p.cols as usize;
+    let has_w = (p.flags & 1) != 0;
+    let has_b = (p.flags & 2) != 0;
+    let dy = args.buffer_slice::<f32>(0, rows * cols)?;
+    let x = args.buffer_slice::<f32>(1, rows * cols)?;
+    let mean_in = args.buffer_slice::<f32>(2, rows)?;
+    let rstd_in = args.buffer_slice::<f32>(3, rows)?;
+    let dw = if has_w {
+        let s = args.buffer_mut_slice::<f32>(4, cols)?;
+        s.fill(0.0);
+        s
+    } else {
+        &mut []
+    };
+    let db = if has_b {
+        let s = args.buffer_mut_slice::<f32>(5, cols)?;
+        s.fill(0.0);
+        s
+    } else {
+        &mut []
+    };
+
+    for r in 0..rows {
+        let base = r * cols;
+        let dyr = &dy[base..base + cols];
+        let xr = &x[base..base + cols];
+        let mean = mean_in[r];
+        let rstd = rstd_in[r];
+        if has_w {
+            for ((acc, &g), &xi) in dw.iter_mut().zip(dyr).zip(xr) {
+                *acc = g.mul_add((xi - mean) * rstd, *acc);
+            }
+        }
+        if has_b {
+            for (acc, &g) in db.iter_mut().zip(dyr) {
+                *acc += g;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cpu_swiglu_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: SwiGluParams = args.bytes_as(3)?;
+    let n = p.count as usize;
+    let gate = args.buffer_slice::<f32>(0, n)?;
+    let up = args.buffer_slice::<f32>(1, n)?;
+    let out = args.buffer_mut_slice::<f32>(2, n)?;
+
+    let run = |oc: &mut [f32], gc: &[f32], uc: &[f32]| {
+        for ((o, &g), &u) in oc.iter_mut().zip(gc).zip(uc) {
+            let sig = 1.0 / (1.0 + fast_exp_f32(-g));
+            *o = (g * sig) * u;
+        }
+    };
+    if n < CPU_FUSED_PAR_ELEMS {
+        run(out, gate, up);
+    } else {
+        out.par_chunks_mut(16_384)
+            .zip(gate.par_chunks(16_384).zip(up.par_chunks(16_384)))
+            .for_each(|(oc, (gc, uc))| run(oc, gc, uc));
+    }
+    Ok(())
+}
+
+fn cpu_swiglu_bwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: SwiGluParams = args.bytes_as(5)?;
+    let n = p.count as usize;
+    let dy = args.buffer_slice::<f32>(0, n)?;
+    let gate = args.buffer_slice::<f32>(1, n)?;
+    let up = args.buffer_slice::<f32>(2, n)?;
+    let dgate = args.buffer_mut_slice::<f32>(3, n)?;
+    let dup = args.buffer_mut_slice::<f32>(4, n)?;
+
+    let run = |dgc: &mut [f32], duc: &mut [f32], dyc: &[f32], gc: &[f32], uc: &[f32]| {
+        for ((((dg, du), &d), &g), &u) in
+            dgc.iter_mut().zip(duc.iter_mut()).zip(dyc).zip(gc).zip(uc)
+        {
+            let sig = 1.0 / (1.0 + fast_exp_f32(-g));
+            let silu_g = g * sig;
+            *du = d * silu_g;
+            *dg = d * u * sig * g.mul_add(1.0 - sig, 1.0);
+        }
+    };
+    if n < CPU_FUSED_PAR_ELEMS {
+        run(dgate, dup, dy, gate, up);
+    } else {
+        dgate
+            .par_chunks_mut(16_384)
+            .zip(dup.par_chunks_mut(16_384))
+            .zip(dy.par_chunks(16_384))
+            .zip(gate.par_chunks(16_384))
+            .zip(up.par_chunks(16_384))
+            .for_each(|((((dgc, duc), dyc), gc), uc)| run(dgc, duc, dyc, gc, uc));
+    }
+    Ok(())
+}
+
+fn cpu_sdpa_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: SdpaParams = args.bytes_as(5)?;
+    let (b, h_q, h_kv, s_q, s_kv, d) = (
+        p.batch as usize,
+        p.h_q as usize,
+        p.h_kv as usize,
+        p.s_q as usize,
+        p.s_kv as usize,
+        p.d as usize,
+    );
+    let is_causal = p.is_causal != 0;
+    let rep = h_q / h_kv;
+    let q = args.buffer_slice::<f32>(0, b * h_q * s_q * d)?;
+    let k = args.buffer_slice::<f32>(1, b * h_kv * s_kv * d)?;
+    let v = args.buffer_slice::<f32>(2, b * h_kv * s_kv * d)?;
+    let o = args.buffer_mut_slice::<f32>(3, b * h_q * s_q * d)?;
+    let lse = args.buffer_mut_slice::<f32>(4, b * h_q * s_q)?;
+
+    o.par_chunks_mut(s_q * d)
+        .zip(lse.par_chunks_mut(s_q))
+        .enumerate()
+        .for_each(|(bh_q, (o_head, lse_head))| {
+            let bi = bh_q / h_q;
+            let hq = bh_q % h_q;
+            let bh_kv = bi * h_kv + (hq / rep);
+            let q_head = &q[bh_q * s_q * d..(bh_q + 1) * s_q * d];
+            let k_head = &k[bh_kv * s_kv * d..(bh_kv + 1) * s_kv * d];
+            let v_head = &v[bh_kv * s_kv * d..(bh_kv + 1) * s_kv * d];
+            let mut scores = vec![0.0_f32; s_kv];
+
+            for qi in 0..s_q {
+                let q_row = &q_head[qi * d..(qi + 1) * d];
+                let o_row = &mut o_head[qi * d..(qi + 1) * d];
+                let kv_len = if is_causal { (qi + 1).min(s_kv) } else { s_kv };
+                if kv_len == 0 {
+                    o_row.fill(0.0);
+                    lse_head[qi] = f32::NEG_INFINITY;
+                    continue;
+                }
+                let mut m_i = f32::NEG_INFINITY;
+                for kj in 0..kv_len {
+                    let k_row = &k_head[kj * d..(kj + 1) * d];
+                    let sc = dot_slice(q_row, k_row) * p.scale;
+                    scores[kj] = sc;
+                    if sc > m_i {
+                        m_i = sc;
+                    }
+                }
+                let mut l_i = 0.0_f32;
+                for sc in &mut scores[..kv_len] {
+                    let e = fast_exp_f32(*sc - m_i);
+                    *sc = e;
+                    l_i += e;
+                }
+                lse_head[qi] = m_i + l_i.ln();
+                let inv_l = 1.0 / l_i;
+                o_row.fill(0.0);
+                for (kj, &prob_raw) in scores[..kv_len].iter().enumerate() {
+                    let w = prob_raw * inv_l;
+                    let v_row = &v_head[kj * d..(kj + 1) * d];
+                    for (ov, &vv) in o_row.iter_mut().zip(v_row) {
+                        *ov = w.mul_add(vv, *ov);
+                    }
+                }
+            }
+        });
+    Ok(())
+}
+
+fn cpu_sdpa_bwd_dq_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: SdpaParams = args.bytes_as(8)?;
+    let (b, h_q, h_kv, s_q, s_kv, d) = (
+        p.batch as usize,
+        p.h_q as usize,
+        p.h_kv as usize,
+        p.s_q as usize,
+        p.s_kv as usize,
+        p.d as usize,
+    );
+    let is_causal = p.is_causal != 0;
+    let rep = h_q / h_kv;
+    let q = args.buffer_slice::<f32>(0, b * h_q * s_q * d)?;
+    let k = args.buffer_slice::<f32>(1, b * h_kv * s_kv * d)?;
+    let v = args.buffer_slice::<f32>(2, b * h_kv * s_kv * d)?;
+    let o = args.buffer_slice::<f32>(3, b * h_q * s_q * d)?;
+    let d_o = args.buffer_slice::<f32>(4, b * h_q * s_q * d)?;
+    let lse = args.buffer_slice::<f32>(5, b * h_q * s_q)?;
+    let dq = args.buffer_mut_slice::<f32>(6, b * h_q * s_q * d)?;
+    let delta_out = args.buffer_mut_slice::<f32>(7, b * h_q * s_q)?;
+
+    dq.par_chunks_mut(s_q * d)
+        .zip(delta_out.par_chunks_mut(s_q))
+        .enumerate()
+        .for_each(|(bh_q, (dq_head, delta_head))| {
+            let bi = bh_q / h_q;
+            let hq = bh_q % h_q;
+            let bh_kv = bi * h_kv + (hq / rep);
+            let q_head = &q[bh_q * s_q * d..(bh_q + 1) * s_q * d];
+            let o_head = &o[bh_q * s_q * d..(bh_q + 1) * s_q * d];
+            let do_head = &d_o[bh_q * s_q * d..(bh_q + 1) * s_q * d];
+            let lse_head = &lse[bh_q * s_q..(bh_q + 1) * s_q];
+            let k_head = &k[bh_kv * s_kv * d..(bh_kv + 1) * s_kv * d];
+            let v_head = &v[bh_kv * s_kv * d..(bh_kv + 1) * s_kv * d];
+
+            for qi in 0..s_q {
+                let q_row = &q_head[qi * d..(qi + 1) * d];
+                let o_row = &o_head[qi * d..(qi + 1) * d];
+                let do_row = &do_head[qi * d..(qi + 1) * d];
+                let dq_row = &mut dq_head[qi * d..(qi + 1) * d];
+                dq_row.fill(0.0);
+                let di = dot_slice(do_row, o_row);
+                delta_head[qi] = di;
+                let lse_i = lse_head[qi];
+                let kv_len = if is_causal { (qi + 1).min(s_kv) } else { s_kv };
+                for kj in 0..kv_len {
+                    let k_row = &k_head[kj * d..(kj + 1) * d];
+                    let v_row = &v_head[kj * d..(kj + 1) * d];
+                    let score = dot_slice(q_row, k_row) * p.scale;
+                    let p_ij = fast_exp_f32(score - lse_i);
+                    let dp_ij = dot_slice(do_row, v_row);
+                    let ds_ij = p_ij * (dp_ij - di) * p.scale;
+                    for (dqv, &kv) in dq_row.iter_mut().zip(k_row) {
+                        *dqv = ds_ij.mul_add(kv, *dqv);
+                    }
+                }
+            }
+        });
+    Ok(())
+}
+
+fn cpu_sdpa_bwd_dkv_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: SdpaParams = args.bytes_as(8)?;
+    let (b, h_q, h_kv, s_q, s_kv, d) = (
+        p.batch as usize,
+        p.h_q as usize,
+        p.h_kv as usize,
+        p.s_q as usize,
+        p.s_kv as usize,
+        p.d as usize,
+    );
+    let is_causal = p.is_causal != 0;
+    let rep = h_q / h_kv;
+    let q = args.buffer_slice::<f32>(0, b * h_q * s_q * d)?;
+    let k = args.buffer_slice::<f32>(1, b * h_kv * s_kv * d)?;
+    let v = args.buffer_slice::<f32>(2, b * h_kv * s_kv * d)?;
+    let d_o = args.buffer_slice::<f32>(3, b * h_q * s_q * d)?;
+    let lse = args.buffer_slice::<f32>(4, b * h_q * s_q)?;
+    let delta = args.buffer_slice::<f32>(5, b * h_q * s_q)?;
+    let dk = args.buffer_mut_slice::<f32>(6, b * h_kv * s_kv * d)?;
+    let dv = args.buffer_mut_slice::<f32>(7, b * h_kv * s_kv * d)?;
+
+    dk.par_chunks_mut(s_kv * d)
+        .zip(dv.par_chunks_mut(s_kv * d))
+        .enumerate()
+        .for_each(|(bh_kv, (dk_head, dv_head))| {
+            let bi = bh_kv / h_kv;
+            let hkv = bh_kv % h_kv;
+            let k_head = &k[bh_kv * s_kv * d..(bh_kv + 1) * s_kv * d];
+            let v_head = &v[bh_kv * s_kv * d..(bh_kv + 1) * s_kv * d];
+            dk_head.fill(0.0);
+            dv_head.fill(0.0);
+
+            for r in 0..rep {
+                let bh_q = bi * h_q + hkv * rep + r;
+                let q_head = &q[bh_q * s_q * d..(bh_q + 1) * s_q * d];
+                let do_head = &d_o[bh_q * s_q * d..(bh_q + 1) * s_q * d];
+                let lse_head = &lse[bh_q * s_q..(bh_q + 1) * s_q];
+                let delta_head = &delta[bh_q * s_q..(bh_q + 1) * s_q];
+
+                for qi in 0..s_q {
+                    let q_row = &q_head[qi * d..(qi + 1) * d];
+                    let do_row = &do_head[qi * d..(qi + 1) * d];
+                    let lse_i = lse_head[qi];
+                    let di = delta_head[qi];
+                    let kv_len = if is_causal { (qi + 1).min(s_kv) } else { s_kv };
+                    for kj in 0..kv_len {
+                        let k_row = &k_head[kj * d..(kj + 1) * d];
+                        let v_row = &v_head[kj * d..(kj + 1) * d];
+                        let score = dot_slice(q_row, k_row) * p.scale;
+                        let p_ij = fast_exp_f32(score - lse_i);
+                        let dp_ij = dot_slice(do_row, v_row);
+                        let ds_ij = p_ij * (dp_ij - di) * p.scale;
+                        let dk_row = &mut dk_head[kj * d..(kj + 1) * d];
+                        let dv_row = &mut dv_head[kj * d..(kj + 1) * d];
+                        for (dkv, &qv) in dk_row.iter_mut().zip(q_row) {
+                            *dkv = ds_ij.mul_add(qv, *dkv);
+                        }
+                        for (dvv, &dov) in dv_row.iter_mut().zip(do_row) {
+                            *dvv = p_ij.mul_add(dov, *dvv);
+                        }
+                    }
+                }
+            }
+        });
+    Ok(())
+}
+
+fn cpu_causal_softmax_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: CausalSoftmaxParams = args.bytes_as(2)?;
+    let (bh, s_q, s_kv) = (p.batch_heads as usize, p.s_q as usize, p.s_kv as usize);
+    let is_causal = p.is_causal != 0;
+    let total_rows = bh * s_q;
+    let src = args.buffer_slice::<f32>(0, total_rows * s_kv)?;
+    let dst = args.buffer_mut_slice::<f32>(1, total_rows * s_kv)?;
+
+    let run_row = |(row_idx, (drow, srow)): (usize, (&mut [f32], &[f32]))| {
+        let qi = row_idx % s_q;
+        let valid_len = if is_causal { (qi + 1).min(s_kv) } else { s_kv };
+        if valid_len == 0 {
+            drow.fill(0.0);
+            return;
+        }
+        let mut rmax = f32::NEG_INFINITY;
+        for &v in &srow[..valid_len] {
+            if v > rmax {
+                rmax = v;
+            }
+        }
+        let mut sum = 0.0_f32;
+        for (d, &s) in drow[..valid_len].iter_mut().zip(&srow[..valid_len]) {
+            let e = fast_exp_f32(s - rmax);
+            *d = e;
+            sum += e;
+        }
+        let inv = if sum > 0.0 { 1.0 / sum } else { 0.0 };
+        for d in &mut drow[..valid_len] {
+            *d *= inv;
+        }
+        if valid_len < s_kv {
+            drow[valid_len..].fill(0.0);
+        }
+    };
+
+    if total_rows * s_kv < CPU_FUSED_PAR_ELEMS {
+        dst.chunks_mut(s_kv)
+            .zip(src.chunks(s_kv))
+            .enumerate()
+            .for_each(run_row);
+    } else {
+        dst.par_chunks_mut(s_kv)
+            .zip(src.par_chunks(s_kv))
+            .enumerate()
+            .for_each(run_row);
+    }
+    Ok(())
+}
+
+fn cpu_softmax_bwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: SoftmaxBwdParams = args.bytes_as(3)?;
+    let (rows, cols) = (p.rows as usize, p.cols as usize);
+    let dp = args.buffer_slice::<f32>(0, rows * cols)?;
+    let probs = args.buffer_slice::<f32>(1, rows * cols)?;
+    let ds = args.buffer_mut_slice::<f32>(2, rows * cols)?;
+    let scale = p.scale;
+
+    let run_row = |(dsr, (dpr, pr)): (&mut [f32], (&[f32], &[f32]))| {
+        let dot = dot_slice(dpr, pr);
+        for ((o, &dpv), &pv) in dsr.iter_mut().zip(dpr).zip(pr) {
+            *o = pv * (dpv - dot) * scale;
+        }
+    };
+
+    if rows * cols < CPU_FUSED_PAR_ELEMS {
+        ds.chunks_mut(cols)
+            .zip(dp.chunks(cols).zip(probs.chunks(cols)))
+            .for_each(run_row);
+    } else {
+        ds.par_chunks_mut(cols)
+            .zip(dp.par_chunks(cols).zip(probs.par_chunks(cols)))
+            .for_each(run_row);
+    }
+    Ok(())
+}
+
+/// Registers all Phase 1B fused super-op CPU kernels onto a [`CpuLibraryBuilder`].
+pub(crate) fn register_cpu_fused_kernels(b: &mut CpuLibraryBuilder) {
+    b.register("prim_adamw_f32", cpu_adamw_f32)
+        .register("prim_rms_norm_fwd_f32", cpu_rms_norm_fwd_f32)
+        .register("prim_rms_norm_bwd_dx_f32", cpu_rms_norm_bwd_dx_f32)
+        .register("prim_rms_norm_bwd_dw_f32", cpu_rms_norm_bwd_dw_f32)
+        .register("prim_layer_norm_fwd_f32", cpu_layer_norm_fwd_f32)
+        .register("prim_layer_norm_bwd_dx_f32", cpu_layer_norm_bwd_dx_f32)
+        .register(
+            "prim_layer_norm_bwd_dw_db_f32",
+            cpu_layer_norm_bwd_dw_db_f32,
+        )
+        .register("prim_swiglu_fwd_f32", cpu_swiglu_fwd_f32)
+        .register("prim_swiglu_bwd_f32", cpu_swiglu_bwd_f32)
+        .register("prim_sdpa_fwd_f32", cpu_sdpa_fwd_f32)
+        .register("prim_sdpa_bwd_dq_f32", cpu_sdpa_bwd_dq_f32)
+        .register("prim_sdpa_bwd_dkv_f32", cpu_sdpa_bwd_dkv_f32)
+        .register("prim_causal_softmax_f32", cpu_causal_softmax_f32)
+        .register("prim_softmax_bwd_f32", cpu_softmax_bwd_f32);
+}

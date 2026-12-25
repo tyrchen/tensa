@@ -65,13 +65,10 @@ impl<B: PrimBackend> TransformerBlock<B> {
                 .forward(&self.attn_norm.forward(x)?, None, is_causal)?,
         )?;
         let n = self.mlp_norm.forward(&h)?;
-        let mlp = self.down_proj.forward(
-            &self
-                .gate_proj
-                .forward(&n)?
-                .silu()?
-                .mul(&self.up_proj.forward(&n)?)?,
-        )?;
+        let mlp = self.down_proj.forward(&tensa_autograd::swiglu(
+            &self.gate_proj.forward(&n)?,
+            &self.up_proj.forward(&n)?,
+        )?)?;
         Ok(h.add(&mlp)?)
     }
 }
