@@ -29,7 +29,9 @@ tensa-tensor.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+serde_json.workspace = true
 tensa-cpu.workspace = true
+tensa-graph.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 tensa-metal.workspace = true

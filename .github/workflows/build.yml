@@ -129,9 +129,19 @@ jobs:
         run: >-
           cargo clippy
           -p tensa-core
+          -p tensa-cpu
           -p tensa-cuda
           -p tensa-ops
+          -p tensa-tensor
+          -p tensa-autograd
+          -p tensa-graph
+          -p tensa-nn
+          -p tensa-optim
+          -p tensa-data
           -p tensa-lm-train
+          -p tensa-vision-train
+          -p tensa-import
+          -p tensa
           -p tensa-runtime
           -p tensa-server
           -p tensa-cli
@@ -148,6 +158,15 @@ jobs:
           cargo nextest run
           --features cuda
           -p tensa-core
+          -p tensa-cpu
+          -p tensa-tensor
+          -p tensa-autograd
+          -p tensa-graph
+          -p tensa-nn
+          -p tensa-optim
+          -p tensa-data
+          -p tensa-vision-train
+          -p tensa-import
           -p tensa-runtime
           -p tensa-lm-train
           -p tensa-server

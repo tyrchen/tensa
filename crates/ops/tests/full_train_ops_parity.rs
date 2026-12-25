@@ -8,7 +8,9 @@ use std::sync::Arc;
 use half::bf16;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
 use tensa_cpu::CpuContext;
-use tensa_ops::{TrainBackend, VisionTrainBackend};
+use tensa_ops::TrainBackend;
+#[cfg(target_os = "macos")]
+use tensa_ops::VisionTrainBackend;
 
 fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<f32> {
     let mut s = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
