@@ -8,7 +8,11 @@
 //!   mlp=1536, gamma)` + `final_layer_norm`) + `ISTFTHead(512->1026, n_fft=1024, hop=256)`
 //! - Pure-Rust `KDAT001 -> TCMEL256` dataset converter for `AcousticCfm` training with zero Python.
 #![forbid(unsafe_code)]
-#![allow(clippy::disallowed_methods, clippy::disallowed_types, clippy::too_many_arguments)]
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::too_many_arguments
+)]
 
 use std::{io::Write, path::Path, sync::Arc};
 
@@ -40,7 +44,11 @@ const VOCOS_LAYERS: usize = 8;
 
 fn alloc_f32<B: Backend>(dev: &B, n: usize, host: bool) -> Result<B::Buffer> {
     let bytes = n.max(1) * std::mem::size_of::<f32>();
-    let placement = if host { Placement::Host } else { Placement::Device };
+    let placement = if host {
+        Placement::Host
+    } else {
+        Placement::Device
+    };
     Ok(dev.alloc_zeroed_buffer(bytes, placement)?)
 }
 
@@ -60,19 +68,19 @@ struct ConvNeXtGpu<B: Backend> {
 pub struct Vocos24k<B: Backend> {
     dev: Arc<B>,
     ops: SharedAudioOps<B>,
-    win: B::Buffer,            // [1024]
-    mel_fb_t: B::Buffer,       // [100, 513] (transposed from [513, 100] for gemm_nt)
-    dummy_bias: B::Buffer,     // [100]
-    embed_w: B::Buffer,        // [512, 100 * 7]
-    embed_b: B::Buffer,        // [512]
-    norm_w: B::Buffer,         // [512]
-    norm_b: B::Buffer,         // [512]
+    win: B::Buffer,        // [1024]
+    mel_fb_t: B::Buffer,   // [100, 513] (transposed from [513, 100] for gemm_nt)
+    dummy_bias: B::Buffer, // [100]
+    embed_w: B::Buffer,    // [512, 100 * 7]
+    embed_b: B::Buffer,    // [512]
+    norm_w: B::Buffer,     // [512]
+    norm_b: B::Buffer,     // [512]
     blocks: Vec<ConvNeXtGpu<B>>,
-    final_ln_w: B::Buffer,     // [512]
-    final_ln_b: B::Buffer,     // [512]
-    head_w: B::Buffer,         // [1026, 512]
-    head_b: B::Buffer,         // [1026]
-    istft_win: B::Buffer,      // [1024]
+    final_ln_w: B::Buffer, // [512]
+    final_ln_b: B::Buffer, // [512]
+    head_w: B::Buffer,     // [1026, 512]
+    head_b: B::Buffer,     // [1026]
+    istft_win: B::Buffer,  // [1024]
 }
 
 impl<B: Backend> std::fmt::Debug for Vocos24k<B> {
@@ -170,7 +178,8 @@ impl<B: TrainBackend> Vocos24k<B> {
         if wav_24k.is_empty() {
             return Err(AudioTrainError::InvalidArg("empty waveform".into()));
         }
-        let stft_p = SharedAudioOps::<B>::stft_params(1, wav_24k.len(), VOCOS_NFFT, VOCOS_HOP, true)?;
+        let stft_p =
+            SharedAudioOps::<B>::stft_params(1, wav_24k.len(), VOCOS_NFFT, VOCOS_HOP, true)?;
         let n_frames = stft_p.n_frames as usize;
         let wav_buf = self.dev.buffer_from_slice(wav_24k)?;
         let spec = alloc_f32(self.dev.as_ref(), n_frames * VOCOS_NFREQ * 2, false)?;
@@ -178,8 +187,20 @@ impl<B: TrainBackend> Vocos24k<B> {
         let raw_mel = alloc_f32(self.dev.as_ref(), n_frames * VOCOS_NMEL, true)?;
         {
             let mut enc = self.dev.begin_batch()?;
-            self.ops.stft_fwd(&mut enc, wav_buf.view(), self.win.view(), spec.view(), stft_p)?;
-            self.ops.spec_mag_fwd(&mut enc, spec.view(), mag.view(), n_frames * VOCOS_NFREQ, 0.0)?;
+            self.ops.stft_fwd(
+                &mut enc,
+                wav_buf.view(),
+                self.win.view(),
+                spec.view(),
+                stft_p,
+            )?;
+            self.ops.spec_mag_fwd(
+                &mut enc,
+                spec.view(),
+                mag.view(),
+                n_frames * VOCOS_NFREQ,
+                0.0,
+            )?;
             self.ops.gemm_nt(
                 &mut enc,
                 mag.view(),
@@ -319,7 +340,8 @@ impl<B: TrainBackend> Vocos24k<B> {
                 1.0,
                 0.0,
             )?;
-            self.ops.gelu_fwd(&mut enc, pw1.view(), act.view(), t_frames * VOCOS_INTER)?;
+            self.ops
+                .gelu_fwd(&mut enc, pw1.view(), act.view(), t_frames * VOCOS_INTER)?;
             self.ops.gemm_nt(
                 &mut enc,
                 act.view(),
@@ -343,7 +365,8 @@ impl<B: TrainBackend> Vocos24k<B> {
             }
         }
 
-        // final_layer_norm -> Linear(512 -> 1026) -> exp(clamp(mag, max=1e2)) * exp(i * ph) -> iSTFT
+        // final_layer_norm -> Linear(512 -> 1026) -> exp(clamp(mag, max=1e2)) * exp(i * ph) ->
+        // iSTFT
         let xb = self.dev.buffer_from_slice(&cur_x)?;
         let raw_head = alloc_f32(self.dev.as_ref(), t_frames * (2 * VOCOS_NFREQ), false)?;
         let spec = alloc_f32(self.dev.as_ref(), t_frames * VOCOS_NFREQ * 2, false)?;
@@ -414,14 +437,20 @@ impl<B: TrainBackend> Vocos24k<B> {
 /// # Errors
 /// Propagates Metal or safetensors errors.
 #[cfg(target_os = "macos")]
-pub fn load_vocos24k_default(safetensors_path: &Path) -> Result<Vocos24k<tensa_metal::MetalContext>> {
+pub fn load_vocos24k_default(
+    safetensors_path: &Path,
+) -> Result<Vocos24k<tensa_metal::MetalContext>> {
     let dev = Arc::new(tensa_metal::MetalContext::new()?);
     Vocos24k::load(dev, safetensors_path)
 }
 
 fn rescale_dur_exact(dur_old: &[i32], t_new: usize) -> Vec<u32> {
     let p = dur_old.len();
-    let tot_old: f64 = dur_old.iter().map(|&d| f64::from(d.max(1))).sum::<f64>().max(1.0);
+    let tot_old: f64 = dur_old
+        .iter()
+        .map(|&d| f64::from(d.max(1)))
+        .sum::<f64>()
+        .max(1.0);
     let mut bounds = vec![0usize; p + 1];
     let mut acc = 0.0f64;
     for (i, &d) in dur_old.iter().enumerate() {
@@ -501,7 +530,8 @@ pub fn pack_kdat_to_mel256_default(
     on_log: &mut dyn FnMut(&str),
 ) -> Result<(usize, f32, f32)> {
     let vocos = load_vocos24k_default(vocos_model)?;
-    let mut rows: Vec<(u32, Vec<u32>, Vec<u32>, Vec<f32>, Vec<i16>)> = Vec::new();
+    type Mel256Row = (u32, Vec<u32>, Vec<u32>, Vec<f32>, Vec<i16>);
+    let mut rows: Vec<Mel256Row> = Vec::new();
     let mut sum = 0.0f64;
     let mut sum_sq = 0.0f64;
     let mut cnt = 0usize;
@@ -554,10 +584,14 @@ pub fn pack_kdat_to_mel256_default(
     }
 
     if rows.is_empty() || cnt == 0 {
-        return Err(AudioTrainError::InvalidArg("no valid items to pack into TCMEL256".into()));
+        return Err(AudioTrainError::InvalidArg(
+            "no valid items to pack into TCMEL256".into(),
+        ));
     }
     let mel_mean = (sum / cnt as f64) as f32;
-    let mel_std = ((sum_sq / cnt as f64 - f64::from(mel_mean).powi(2)).max(1e-6).sqrt()) as f32;
+    let mel_std = ((sum_sq / cnt as f64 - f64::from(mel_mean).powi(2))
+        .max(1e-6)
+        .sqrt()) as f32;
 
     if let Some(p) = out_mel256.parent() {
         std::fs::create_dir_all(p)?;
@@ -572,10 +606,18 @@ pub fn pack_kdat_to_mel256_default(
         f.write_all(&dom.to_le_bytes())?;
         f.write_all(&(ids.len() as u32).to_le_bytes())?;
         f.write_all(&(f0.len() as u32).to_le_bytes())?;
-        for &v in ids { f.write_all(&v.to_le_bytes())?; }
-        for &v in dur { f.write_all(&v.to_le_bytes())?; }
-        for &v in f0 { f.write_all(&v.to_le_bytes())?; }
-        for &v in mel_q { f.write_all(&v.to_le_bytes())?; }
+        for &v in ids {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        for &v in dur {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        for &v in f0 {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        for &v in mel_q {
+            f.write_all(&v.to_le_bytes())?;
+        }
     }
     on_log(&format!(
         "[vocos-pack] wrote {} items -> {} (mel_mean={mel_mean:.4}, mel_std={mel_std:.4})",
@@ -666,7 +708,8 @@ pub fn synthesize_cfm100_vocos24k_batch_default(
     }
     let dt = t0.elapsed().as_secs_f64();
     on_log(&format!(
-        "[cfm100+vocos24k] synthesized {} clips ({total_sec:.1}s audio) in {dt:.2}s ({:.1}x RT) -> {}",
+        "[cfm100+vocos24k] synthesized {} clips ({total_sec:.1}s audio) in {dt:.2}s ({:.1}x RT) \
+         -> {}",
         items.len(),
         total_sec / dt.max(1e-6),
         out_dir.display()
@@ -709,11 +752,20 @@ mod tests {
             .fold(0.0f32, f32::max);
         eprintln!("[vocos24k] mel parity: mae={mel_mae:.6} max={mel_max:.6}");
         for f in [0usize, 1, 2, 50, t_frames - 2, t_frames - 1] {
-            let fm = (0..100).map(|m| (mel_rust[f * 100 + m] - mel_ref[f * 100 + m]).abs()).sum::<f32>() / 100.0;
-            eprintln!("  frame {f}: mae={fm:.6} rust[0..3]={:.3?} ref[0..3]={:.3?}", &mel_rust[f * 100..f * 100 + 3], &mel_ref[f * 100..f * 100 + 3]);
+            let fm = (0..100)
+                .map(|m| (mel_rust[f * 100 + m] - mel_ref[f * 100 + m]).abs())
+                .sum::<f32>()
+                / 100.0;
+            eprintln!(
+                "  frame {f}: mae={fm:.6} rust[0..3]={:.3?} ref[0..3]={:.3?}",
+                &mel_rust[f * 100..f * 100 + 3],
+                &mel_ref[f * 100..f * 100 + 3]
+            );
         }
 
-        let wav_rust = vocos.decode_mel_100(&mel_ref, t_frames).expect("decode mel");
+        let wav_rust = vocos
+            .decode_mel_100(&mel_ref, t_frames)
+            .expect("decode mel");
         let n = wav_rust.len().min(wav_ref.len());
         let wav_mae = wav_rust[..n]
             .iter()
@@ -726,7 +778,11 @@ mod tests {
             .zip(&wav_ref[..n])
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        eprintln!("[vocos24k] decode parity: len={} vs {} mae={wav_mae:.6} max={wav_max:.6}", wav_rust.len(), wav_ref.len());
+        eprintln!(
+            "[vocos24k] decode parity: len={} vs {} mae={wav_mae:.6} max={wav_max:.6}",
+            wav_rust.len(),
+            wav_ref.len()
+        );
         assert!(mel_mae < 1e-3, "vocos mel_mae too high: {mel_mae}");
         assert!(wav_mae < 1e-3, "vocos decode mae too high: {wav_mae}");
     }

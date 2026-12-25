@@ -6,6 +6,8 @@
 pub mod augment;
 pub mod dataset;
 pub mod error;
+#[cfg(feature = "lance")]
+pub mod lance;
 pub mod loader;
 pub mod sampler;
 
@@ -14,5 +16,7 @@ pub use dataset::{
     AudioSample, Dataset, ImageDataset, ImageSample, InMemoryDataset, JsonlDataset, WavAudioDataset,
 };
 pub use error::{DataError, Result};
+#[cfg(feature = "lance")]
+pub use lance::{LanceAudioDataset, LanceWriteMode, MultimodalAudioRecord};
 pub use loader::{DataLoader, DataLoaderConfig};
 pub use sampler::{DeterministicShuffleSampler, Sampler, SamplerCheckpoint, SequentialSampler};

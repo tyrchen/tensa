@@ -1,5 +1,5 @@
-//! Native zero-PyTorch GPU audio quality, speaker identity (ABX anti-spoofing), prosody naturalness,
-//! and bilingual ASR verification (`tensa audio-verify`).
+//! Native zero-PyTorch GPU audio quality, speaker identity (ABX anti-spoofing), prosody
+//! naturalness, and bilingual ASR verification (`tensa audio-verify`).
 //!
 //! Combines five pure-Rust verification engines in one single-pass Metal/CUDA CLI:
 //! 1. **Spectral Buzz Audit** (`spectral_audit`): Welch PSD narrowband metallic spikes, 4-band
@@ -7,10 +7,11 @@
 //! 2. **Prosody & Native Cadence Audit** (`prosody_audit_16k`): YIN F0 median/IQR/range,
 //!    normalized-RMS intra-sentence silence ratio (`InSil%`), pause counts, and effective speaking
 //!    rate — catches exaggerated foreign-accent cadence & choppy word-by-word reading.
-//! 3. **UTMOS22 Neural MOS** (`Utmos22`): exact Wav2Vec2-Base + BiLSTM naturalness MOS (`1.0..=5.0`).
+//! 3. **UTMOS22 Neural MOS** (`Utmos22`): exact Wav2Vec2-Base + BiLSTM naturalness MOS
+//!    (`1.0..=5.0`).
 //! 4. **CAM++ Speaker Identity + ABX Impostor Margin** (`CampPlus`): bilingual zh+en 192-d cosine
-//!    similarity against `--ref-dir` AND anti-spoofing margin `S(target) - max(S(impostor))` against
-//!    `--impostor-dir`.
+//!    similarity against `--ref-dir` AND anti-spoofing margin `S(target) - max(S(impostor))`
+//!    against `--impostor-dir`.
 //! 5. **Cohere-ASR 2.0 Nano** (`TranscribeEngine`): bilingual zh+en transcription & normalized CER.
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::print_stdout, clippy::print_stderr)]
@@ -23,9 +24,10 @@ use std::{
 use anyhow::{Context, Result, bail};
 use clap::Args;
 use serde::Deserialize;
+#[cfg(target_os = "macos")]
+use tensa_audio_train::utmos::load_utmos22_default;
 use tensa_audio_train::{
     load_tcdat,
-    utmos::load_utmos22_default,
     verify::{
         AudioVerifyGates, ClipVerifyReport, DirVerifyReport, load_wav_mono, normalized_cer,
         prosody_audit_16k, resample_to_16k, spectral_audit,
@@ -48,7 +50,8 @@ pub struct AudioVerifyArgs {
     #[arg(long = "impostor-dir")]
     pub impostor_dirs: Vec<PathBuf>,
 
-    /// Optional gold native-prosody reference directory with matching clip stems for duration ratio.
+    /// Optional gold native-prosody reference directory with matching clip stems for duration
+    /// ratio.
     #[arg(long)]
     pub gold_dir: Option<PathBuf>,
 
@@ -57,7 +60,8 @@ pub struct AudioVerifyArgs {
     #[arg(long)]
     pub manifest: Option<PathBuf>,
 
-    /// Path to `utmos22_strong.safetensors` (defaults to `~/.cache/tensa/models/utmos22_strong.safetensors`).
+    /// Path to `utmos22_strong.safetensors` (defaults to
+    /// `~/.cache/tensa/models/utmos22_strong.safetensors`).
     #[arg(long)]
     pub utmos_model: Option<PathBuf>,
 
@@ -65,7 +69,8 @@ pub struct AudioVerifyArgs {
     #[arg(long)]
     pub campplus_model: Option<PathBuf>,
 
-    /// Local snapshot directory for Cohere Transcribe 2.0 Nano (auto-detected from HF cache if omitted).
+    /// Local snapshot directory for Cohere Transcribe 2.0 Nano (auto-detected from HF cache if
+    /// omitted).
     #[arg(long)]
     pub asr_model_dir: Option<PathBuf>,
 
@@ -101,7 +106,8 @@ pub struct AudioVerifyArgs {
     #[arg(long, default_value_t = 0.48)]
     pub min_spk_floor: f32,
 
-    /// Minimum mean ABX impostor margin `S(target) - max(S(impostor))` required when `--impostor-dir` is set.
+    /// Minimum mean ABX impostor margin `S(target) - max(S(impostor))` required when
+    /// `--impostor-dir` is set.
     #[arg(long, default_value_t = 0.38)]
     pub min_abx_margin: f32,
 
@@ -109,7 +115,8 @@ pub struct AudioVerifyArgs {
     #[arg(long, default_value_t = 8.0)]
     pub max_f0_diff_hz: f32,
 
-    /// Maximum allowed mean voiced F0 IQR (Hz) (catches exaggerated foreign/broadcast pitch swings).
+    /// Maximum allowed mean voiced F0 IQR (Hz) (catches exaggerated foreign/broadcast pitch
+    /// swings).
     #[arg(long, default_value_t = 45.0)]
     pub max_f0_iqr_hz: f32,
 
@@ -172,9 +179,11 @@ fn load_manifest(path: &Path) -> Result<BTreeMap<String, ManifestEntry>> {
     if val.is_array() {
         let rows: Vec<ManifestRow> = serde_json::from_value(val)?;
         for r in rows {
-            let is_en = r
-                .is_en
-                .unwrap_or_else(|| !r.text.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)));
+            let is_en = r.is_en.unwrap_or_else(|| {
+                !r.text
+                    .chars()
+                    .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+            });
             let n_chars = count_spoken_chars(&r.text);
             map.insert(
                 r.name,
@@ -229,12 +238,14 @@ fn collect_wavs(input: &Path) -> Result<Vec<PathBuf>> {
     Ok(wavs)
 }
 
+#[cfg(target_os = "macos")]
 fn default_utmos_path() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     let p = home.join(".cache/tensa/models/utmos22_strong.safetensors");
     p.exists().then_some(p)
 }
 
+#[cfg(feature = "indextts")]
 fn default_campplus_path() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
     let candidates = [
@@ -245,11 +256,11 @@ fn default_campplus_path() -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.exists())
 }
 
+#[cfg(feature = "asr")]
 fn default_asr_dir() -> Option<PathBuf> {
     let home = dirs::home_dir()?;
-    let snaps = home.join(
-        ".cache/huggingface/hub/models--CohereLabs--cohere-transcribe-2.0-nano/snapshots",
-    );
+    let snaps = home
+        .join(".cache/huggingface/hub/models--CohereLabs--cohere-transcribe-2.0-nano/snapshots");
     let mut dirs: Vec<PathBuf> = std::fs::read_dir(snaps)
         .ok()?
         .filter_map(std::result::Result::ok)
@@ -260,14 +271,20 @@ fn default_asr_dir() -> Option<PathBuf> {
     dirs.into_iter().last()
 }
 
+#[cfg(feature = "indextts")]
 fn l2_normalize(v: &[f32]) -> Vec<f32> {
-    let norm = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+    let norm = v
+        .iter()
+        .map(|&x| f64::from(x) * f64::from(x))
+        .sum::<f64>()
+        .sqrt();
     if norm < 1e-12 {
         return vec![0.0; v.len()];
     }
     v.iter().map(|&x| (f64::from(x) / norm) as f32).collect()
 }
 
+#[cfg(feature = "indextts")]
 fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
     let n = a.len().min(b.len());
     let mut dot = 0.0f64;
@@ -348,7 +365,10 @@ fn build_centroid_and_f0(
     if count == 0 {
         bail!("no valid >=0.2s clips in {}", src.display());
     }
-    let mean_vec: Vec<f32> = centroid.iter().map(|&v| (v / count as f64) as f32).collect();
+    let mean_vec: Vec<f32> = centroid
+        .iter()
+        .map(|&v| (v / count as f64) as f32)
+        .collect();
     let ref_f0 = if f0s.is_empty() {
         None
     } else {
@@ -370,7 +390,11 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
     let mut gold_durs: BTreeMap<String, f32> = BTreeMap::new();
     if let Some(gold_dir) = &args.gold_dir {
         for gw in collect_wavs(gold_dir)? {
-            let stem = gw.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_string();
+            let stem = gw
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_string();
             let (w, sr) = load_wav_mono(&gw)?;
             let w16 = resample_to_16k(&w, sr)?;
             let p = prosody_audit_16k(&w16, None);
@@ -388,7 +412,10 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
         let p = args.utmos_model.clone().or_else(default_utmos_path);
         match p {
             Some(path) => {
-                eprintln!("[audio-verify] loading UTMOS22 (Metal) from {}", path.display());
+                eprintln!(
+                    "[audio-verify] loading UTMOS22 (Metal) from {}",
+                    path.display()
+                );
                 Some(load_utmos22_default(&path).context("failed to load UTMOS22")?)
             }
             None => {
@@ -399,39 +426,49 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
     };
 
     // 2. Load CAM++, target centroid (+ ref F0), and optional impostor centroids
+    #[cfg_attr(not(feature = "indextts"), allow(unused_mut))]
     let mut ref_f0_med_hz: Option<f32> = None;
     #[cfg(feature = "indextts")]
-    let speaker_ctx = if args.no_speaker || args.ref_dir.is_none() {
-        None
-    } else {
-        let ref_dir = args.ref_dir.as_ref().expect("checked");
-        let camp_path = args.campplus_model.clone().or_else(default_campplus_path);
-        match camp_path {
-            Some(path) => {
-                eprintln!("[audio-verify] loading CAM++ (Metal) from {}", path.display());
-                let camp = index_tts_rs_core::models::CampPlus::load_from_path(&path)
-                    .map_err(|e| anyhow::anyhow!("failed to load CAM++: {e}"))?;
-                let rt = index_tts_rs_core::models::CoreMetal::shared()
-                    .map_err(|e| anyhow::anyhow!("CoreMetal::shared: {e}"))?;
-                let (centroid_norm, rf0, count) = build_centroid_and_f0(&camp, &rt, ref_dir)?;
-                ref_f0_med_hz = rf0;
-                eprintln!(
-                    "[audio-verify] target speaker centroid built from {count} clips (ref F0_med={:.1} Hz)",
-                    rf0.unwrap_or(0.0)
-                );
-                let mut impostors = Vec::with_capacity(args.impostor_dirs.len());
-                for imp in &args.impostor_dirs {
-                    let (ic, _, icnt) = build_centroid_and_f0(&camp, &rt, imp)?;
-                    eprintln!("[audio-verify] impostor centroid built from {icnt} clips in {}", imp.display());
-                    impostors.push(ic);
+    let speaker_ctx = match (&args.ref_dir, args.no_speaker) {
+        (Some(ref_dir), false) => {
+            let camp_path = args.campplus_model.clone().or_else(default_campplus_path);
+            match camp_path {
+                Some(path) => {
+                    eprintln!(
+                        "[audio-verify] loading CAM++ (Metal) from {}",
+                        path.display()
+                    );
+                    let camp = index_tts_rs_core::models::CampPlus::load_from_path(&path)
+                        .map_err(|e| anyhow::anyhow!("failed to load CAM++: {e}"))?;
+                    let rt = index_tts_rs_core::models::CoreMetal::shared()
+                        .map_err(|e| anyhow::anyhow!("CoreMetal::shared: {e}"))?;
+                    let (centroid_norm, rf0, count) = build_centroid_and_f0(&camp, &rt, ref_dir)?;
+                    ref_f0_med_hz = rf0;
+                    eprintln!(
+                        "[audio-verify] target speaker centroid built from {count} clips (ref \
+                         F0_med={:.1} Hz)",
+                        rf0.unwrap_or(0.0)
+                    );
+                    let mut impostors = Vec::with_capacity(args.impostor_dirs.len());
+                    for imp in &args.impostor_dirs {
+                        let (ic, _, icnt) = build_centroid_and_f0(&camp, &rt, imp)?;
+                        eprintln!(
+                            "[audio-verify] impostor centroid built from {icnt} clips in {}",
+                            imp.display()
+                        );
+                        impostors.push(ic);
+                    }
+                    Some((camp, rt, centroid_norm, impostors))
                 }
-                Some((camp, rt, centroid_norm, impostors))
-            }
-            None => {
-                eprintln!("[audio-verify] CAM++ weights not found; skipping speaker similarity");
-                None
+                None => {
+                    eprintln!(
+                        "[audio-verify] CAM++ weights not found; skipping speaker similarity"
+                    );
+                    None
+                }
             }
         }
+        _ => None,
     };
 
     // 3. Load Cohere-ASR 2.0 Nano if manifest is provided
@@ -442,7 +479,10 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
         let dir = args.asr_model_dir.clone().or_else(default_asr_dir);
         match dir {
             Some(path) => {
-                eprintln!("[audio-verify] loading Cohere-ASR (Metal) from {}", path.display());
+                eprintln!(
+                    "[audio-verify] loading Cohere-ASR (Metal) from {}",
+                    path.display()
+                );
                 let cfg = cohere_transcribe::EngineConfig::default();
                 let eng = cohere_transcribe::TranscribeEngine::from_local(&path, cfg)
                     .map_err(|e| anyhow::anyhow!("failed to load Cohere-ASR: {e}"))?;
@@ -547,8 +587,11 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
                 _ => (None, None, None),
             };
             #[cfg(not(feature = "indextts"))]
-            let (speaker_sim, impostor_sim, abx_margin): (Option<f32>, Option<f32>, Option<f32>) =
-                (None, None, None);
+            let (speaker_sim, impostor_sim, abx_margin): (
+                Option<f32>,
+                Option<f32>,
+                Option<f32>,
+            ) = (None, None, None);
 
             #[cfg(feature = "asr")]
             let (asr_text, asr_cer) = match (&mut asr_engine, &manifest) {
@@ -595,16 +638,27 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
         if show_clips {
             println!("\n=== {} ({} clips) ===", report.label, report.clips.len());
             println!(
-                "{:<16} {:>5} {:>5} {:>6} {:>6} {:>5} {:>5} {:>5} {:>3} {:>5} {:>6}  {}",
-                "Clip", "UTMOS", "CAM++", "ABX", "F0", "IQR", "InSil", "Pau", "Spk", "CER%", "Rate", "ASR"
+                "{:<16} {:>5} {:>5} {:>6} {:>6} {:>5} {:>5} {:>5} {:>3} {:>5} {:>6}  ASR",
+                "Clip", "UTMOS", "CAM++", "ABX", "F0", "IQR", "InSil", "Pau", "Spk", "CER%", "Rate"
             );
             println!("{}", "-".repeat(108));
             for c in &report.clips {
-                let u = c.utmos.map_or_else(|| "  -  ".into(), |v| format!("{v:5.2}"));
-                let s = c.speaker_sim.map_or_else(|| "  -  ".into(), |v| format!("{v:5.3}"));
-                let abx = c.abx_margin.map_or_else(|| "   -  ".into(), |v| format!("{v:+6.3}"));
-                let cer = c.asr_cer.map_or_else(|| "  -  ".into(), |v| format!("{:4.1}%", v * 100.0));
-                let rate = c.prosody.speech_rate_cps.map_or_else(|| "  -   ".into(), |v| format!("{v:4.1}/s"));
+                let u = c
+                    .utmos
+                    .map_or_else(|| "  -  ".into(), |v| format!("{v:5.2}"));
+                let s = c
+                    .speaker_sim
+                    .map_or_else(|| "  -  ".into(), |v| format!("{v:5.3}"));
+                let abx = c
+                    .abx_margin
+                    .map_or_else(|| "   -  ".into(), |v| format!("{v:+6.3}"));
+                let cer = c
+                    .asr_cer
+                    .map_or_else(|| "  -  ".into(), |v| format!("{:4.1}%", v * 100.0));
+                let rate = c
+                    .prosody
+                    .speech_rate_cps
+                    .map_or_else(|| "  -   ".into(), |v| format!("{v:4.1}/s"));
                 let txt = c.asr_text.as_deref().unwrap_or("");
                 println!(
                     "{:<16} {} {} {} {:>5.0} {:>5.1} {:>4.1}% {:>3} {:>5.1} {} {}  {}",
@@ -628,8 +682,8 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
 
     println!("\n==================== PURE-RUST AUDIO VERIFY v2 SUMMARY ====================");
     println!(
-        "{:<22} {:>2} {:>9} {:>11} {:>7} {:>5} {:>5} {:>5} {:>4} {:>5} {:>5}  {}",
-        "Target", "N", "UTMOS", "CAM++", "ABX", "F0", "IQR", "InSil", "Pau", "Spk", "CER%", "Verdict"
+        "{:<22} {:>2} {:>9} {:>11} {:>7} {:>5} {:>5} {:>5} {:>4} {:>5} {:>5}  Verdict",
+        "Target", "N", "UTMOS", "CAM++", "ABX", "F0", "IQR", "InSil", "Pau", "Spk", "CER%"
     );
     println!("{}", "-".repeat(126));
     let mut all_passed = true;
@@ -642,8 +696,12 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
             (Some(m), Some(mn)) => format!("{m:5.3}/{mn:5.3}"),
             _ => "     -     ".into(),
         };
-        let abx = r.abx_margin_mean.map_or_else(|| "   -   ".into(), |v| format!("{v:+7.3}"));
-        let cer = r.asr_cer_mean.map_or_else(|| "  -  ".into(), |v| format!("{:4.1}%", v * 100.0));
+        let abx = r
+            .abx_margin_mean
+            .map_or_else(|| "   -   ".into(), |v| format!("{v:+7.3}"));
+        let cer = r
+            .asr_cer_mean
+            .map_or_else(|| "  -  ".into(), |v| format!("{:4.1}%", v * 100.0));
         let verdict = if r.passed {
             "PASS".to_string()
         } else {
@@ -674,7 +732,10 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(json_path, serde_json::to_string_pretty(&reports)?)?;
-        eprintln!("[audio-verify] wrote JSON report to {}", json_path.display());
+        eprintln!(
+            "[audio-verify] wrote JSON report to {}",
+            json_path.display()
+        );
     }
 
     if !all_passed && !args.no_fail {

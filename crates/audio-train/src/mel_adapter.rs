@@ -5,7 +5,11 @@
 //! (`LayerNorm`-only, zero `InstanceNorm1d` slice drift) trained with multi-scale spectral
 //! envelope + harmonic frequency-derivative (`df`) + transient temporal-derivative (`dt`) losses.
 #![forbid(unsafe_code)]
-#![allow(clippy::disallowed_methods, clippy::too_many_arguments)]
+#![allow(
+    clippy::disallowed_methods,
+    clippy::disallowed_types,
+    clippy::too_many_arguments
+)]
 
 use std::{
     io::{Read, Write},
@@ -33,7 +37,11 @@ const MELPAIR_MAGIC: &[u8; 8] = b"MELPAIR1";
 
 fn alloc_f32<B: Backend>(dev: &B, n: usize, host: bool) -> Result<B::Buffer> {
     let bytes = n.max(1) * std::mem::size_of::<f32>();
-    let placement = if host { Placement::Host } else { Placement::Device };
+    let placement = if host {
+        Placement::Host
+    } else {
+        Placement::Device
+    };
     Ok(dev.alloc_zeroed_buffer(bytes, placement)?)
 }
 
@@ -78,7 +86,8 @@ impl Default for MelAdapterConfig {
     }
 }
 
-/// One length-invariant `ConvNeXt-1D` residual block (`dw k=7 -> LN -> pw1 GELU -> pw2 + residual`).
+/// One length-invariant `ConvNeXt-1D` residual block (`dw k=7 -> LN -> pw1 GELU -> pw2 +
+/// residual`).
 #[derive(Debug)]
 struct AdapterBlock<B: Backend> {
     dw_w: GpuParam<B>,
@@ -133,9 +142,21 @@ impl<B: Backend> MelVoiceAdapter<B> {
         let inter = cfg.inter;
 
         let stem_k = (1.0 / (in_ch * 5) as f32).sqrt();
-        let stem_w = GpuParam::new(dev, "stem.weight", vec![d, in_ch, 5], &rand_uniform(&mut rng, d * in_ch * 5, stem_k), false)?;
+        let stem_w = GpuParam::new(
+            dev,
+            "stem.weight",
+            vec![d, in_ch, 5],
+            &rand_uniform(&mut rng, d * in_ch * 5, stem_k),
+            false,
+        )?;
         let stem_b = GpuParam::new(dev, "stem.bias", vec![d], &vec![0.0; d], false)?;
-        let domain_emb = GpuParam::new(dev, "domain_emb.weight", vec![cfg.n_domains, d], &rand_uniform(&mut rng, cfg.n_domains * d, 0.02), false)?;
+        let domain_emb = GpuParam::new(
+            dev,
+            "domain_emb.weight",
+            vec![cfg.n_domains, d],
+            &rand_uniform(&mut rng, cfg.n_domains * d, 0.02),
+            false,
+        )?;
         let stem_ln_w = GpuParam::new(dev, "stem_ln.weight", vec![d], &vec![1.0; d], false)?;
         let stem_ln_b = GpuParam::new(dev, "stem_ln.bias", vec![d], &vec![0.0; d], false)?;
 
@@ -146,21 +167,57 @@ impl<B: Backend> MelVoiceAdapter<B> {
         for i in 0..cfg.n_blocks {
             let p = format!("blocks.{i}");
             blocks.push(AdapterBlock {
-                dw_w: GpuParam::new(dev, format!("{p}.dw.weight"), vec![d, 1, 7], &rand_uniform(&mut rng, d * 7, dw_k), false)?,
+                dw_w: GpuParam::new(
+                    dev,
+                    format!("{p}.dw.weight"),
+                    vec![d, 1, 7],
+                    &rand_uniform(&mut rng, d * 7, dw_k),
+                    false,
+                )?,
                 dw_b: GpuParam::new(dev, format!("{p}.dw.bias"), vec![d], &vec![0.0; d], false)?,
                 ln_w: GpuParam::new(dev, format!("{p}.ln.weight"), vec![d], &vec![1.0; d], false)?,
                 ln_b: GpuParam::new(dev, format!("{p}.ln.bias"), vec![d], &vec![0.0; d], false)?,
-                pw1_w: GpuParam::new(dev, format!("{p}.pw1.weight"), vec![inter, d], &rand_uniform(&mut rng, inter * d, pw1_k), false)?,
-                pw1_b: GpuParam::new(dev, format!("{p}.pw1.bias"), vec![inter], &vec![0.0; inter], false)?,
-                pw2_w: GpuParam::new(dev, format!("{p}.pw2.weight"), vec![d, inter], &rand_uniform(&mut rng, d * inter, pw2_k), false)?,
+                pw1_w: GpuParam::new(
+                    dev,
+                    format!("{p}.pw1.weight"),
+                    vec![inter, d],
+                    &rand_uniform(&mut rng, inter * d, pw1_k),
+                    false,
+                )?,
+                pw1_b: GpuParam::new(
+                    dev,
+                    format!("{p}.pw1.bias"),
+                    vec![inter],
+                    &vec![0.0; inter],
+                    false,
+                )?,
+                pw2_w: GpuParam::new(
+                    dev,
+                    format!("{p}.pw2.weight"),
+                    vec![d, inter],
+                    &rand_uniform(&mut rng, d * inter, pw2_k),
+                    false,
+                )?,
                 pw2_b: GpuParam::new(dev, format!("{p}.pw2.bias"), vec![d], &vec![0.0; d], false)?,
             });
         }
         let final_ln_w = GpuParam::new(dev, "final_ln.weight", vec![d], &vec![1.0; d], false)?;
         let final_ln_b = GpuParam::new(dev, "final_ln.bias", vec![d], &vec![0.0; d], false)?;
         // Zero-init residual head: at step 0, mel_out == mel_src identically!
-        let out_w = GpuParam::new(dev, "out.weight", vec![cfg.n_mel, d, 3], &vec![0.0; cfg.n_mel * d * 3], false)?;
-        let out_b = GpuParam::new(dev, "out.bias", vec![cfg.n_mel], &vec![0.0; cfg.n_mel], false)?;
+        let out_w = GpuParam::new(
+            dev,
+            "out.weight",
+            vec![cfg.n_mel, d, 3],
+            &vec![0.0; cfg.n_mel * d * 3],
+            false,
+        )?;
+        let out_b = GpuParam::new(
+            dev,
+            "out.bias",
+            vec![cfg.n_mel],
+            &vec![0.0; cfg.n_mel],
+            false,
+        )?;
 
         Ok(Self {
             cfg,
@@ -180,9 +237,17 @@ impl<B: Backend> MelVoiceAdapter<B> {
     /// Returns all trainable parameters in deterministic order.
     #[must_use]
     pub fn params(&self) -> Vec<&GpuParam<B>> {
-        let mut out = vec![&self.stem_w, &self.stem_b, &self.domain_emb, &self.stem_ln_w, &self.stem_ln_b];
+        let mut out = vec![
+            &self.stem_w,
+            &self.stem_b,
+            &self.domain_emb,
+            &self.stem_ln_w,
+            &self.stem_ln_b,
+        ];
         for b in &self.blocks {
-            out.extend([&b.dw_w, &b.dw_b, &b.ln_w, &b.ln_b, &b.pw1_w, &b.pw1_b, &b.pw2_w, &b.pw2_b]);
+            out.extend([
+                &b.dw_w, &b.dw_b, &b.ln_w, &b.ln_b, &b.pw1_w, &b.pw1_b, &b.pw2_w, &b.pw2_b,
+            ]);
         }
         out.extend([&self.final_ln_w, &self.final_ln_b, &self.out_w, &self.out_b]);
         out
@@ -199,17 +264,39 @@ impl<B: Backend> MelVoiceAdapter<B> {
     /// # Errors
     /// Propagates missing tensor or GPU write errors.
     pub fn load_safetensors(&mut self, st: &SafeTensors<'_>) -> Result<()> {
-        let mut all = vec![&mut self.stem_w, &mut self.stem_b, &mut self.domain_emb, &mut self.stem_ln_w, &mut self.stem_ln_b];
+        let mut all = vec![
+            &mut self.stem_w,
+            &mut self.stem_b,
+            &mut self.domain_emb,
+            &mut self.stem_ln_w,
+            &mut self.stem_ln_b,
+        ];
         for b in &mut self.blocks {
-            all.extend([&mut b.dw_w, &mut b.dw_b, &mut b.ln_w, &mut b.ln_b, &mut b.pw1_w, &mut b.pw1_b, &mut b.pw2_w, &mut b.pw2_b]);
+            all.extend([
+                &mut b.dw_w,
+                &mut b.dw_b,
+                &mut b.ln_w,
+                &mut b.ln_b,
+                &mut b.pw1_w,
+                &mut b.pw1_b,
+                &mut b.pw2_w,
+                &mut b.pw2_b,
+            ]);
         }
-        all.extend([&mut self.final_ln_w, &mut self.final_ln_b, &mut self.out_w, &mut self.out_b]);
+        all.extend([
+            &mut self.final_ln_w,
+            &mut self.final_ln_b,
+            &mut self.out_w,
+            &mut self.out_b,
+        ]);
         for p in all {
             let (_, vals) = read_f32_tensor(st, &p.name)?;
             if vals.len() != p.len {
                 return Err(AudioTrainError::InvalidArg(format!(
                     "mel_adapter tensor {} len mismatch: {} vs {}",
-                    p.name, vals.len(), p.len
+                    p.name,
+                    vals.len(),
+                    p.len
                 )));
             }
             p.w.write_slice(&vals)?;
@@ -291,32 +378,162 @@ impl<B: Backend> MelVoiceAdapter<B> {
         let b_out_col = alloc_f32(dev, rows * d * 3, false)?;
         let b_delta = alloc_f32(dev, rows * n_mel, true)?;
 
-        let p_stem = Im2Col1dParams { batch: batch as u32, t_in: t_len as u32, c_in: in_ch as u32, kernel_size: 5, stride: 1, pad: 2, dilation: 1, t_out: t_len as u32 };
-        let p_out = Im2Col1dParams { batch: batch as u32, t_in: t_len as u32, c_in: d as u32, kernel_size: 3, stride: 1, pad: 1, dilation: 1, t_out: t_len as u32 };
-        let p_dw = Conv1dDwParams { batch: batch as u32, t_len: t_len as u32, channels: d as u32, kernel_size: 7, pad: 3, has_bias: 1, beta: 0.0, _pad0: 0 };
+        let p_stem = Im2Col1dParams {
+            batch: batch as u32,
+            t_in: t_len as u32,
+            c_in: in_ch as u32,
+            kernel_size: 5,
+            stride: 1,
+            pad: 2,
+            dilation: 1,
+            t_out: t_len as u32,
+        };
+        let p_out = Im2Col1dParams {
+            batch: batch as u32,
+            t_in: t_len as u32,
+            c_in: d as u32,
+            kernel_size: 3,
+            stride: 1,
+            pad: 1,
+            dilation: 1,
+            t_out: t_len as u32,
+        };
+        let p_dw = Conv1dDwParams {
+            batch: batch as u32,
+            t_len: t_len as u32,
+            channels: d as u32,
+            kernel_size: 7,
+            pad: 3,
+            has_bias: 1,
+            beta: 0.0,
+            _pad0: 0,
+        };
 
         // Forward command buffer
         {
             let mut enc = dev.begin_batch()?;
             ops.im2col_1d(&mut enc, b_in.view(), b_stem_col.view(), p_stem)?;
-            ops.gemm_nt(&mut enc, b_stem_col.view(), self.stem_w.w.view(), self.stem_b.w.view(), b_stem_out.view(), rows, in_ch * 5, d, true, 1.0, 0.0)?;
-            ops.add_dom(&mut enc, self.domain_emb.w.view(), b_dom.view(), b_stem_out.view(), batch, t_len, d)?;
-            ops.layernorm_fwd(&mut enc, b_stem_out.view(), self.stem_ln_w.w.view(), self.stem_ln_b.w.view(), xs[0].view(), b_stem_m.view(), b_stem_r.view(), rows, d, 1e-6)?;
+            ops.gemm_nt(
+                &mut enc,
+                b_stem_col.view(),
+                self.stem_w.w.view(),
+                self.stem_b.w.view(),
+                b_stem_out.view(),
+                rows,
+                in_ch * 5,
+                d,
+                true,
+                1.0,
+                0.0,
+            )?;
+            ops.add_dom(
+                &mut enc,
+                self.domain_emb.w.view(),
+                b_dom.view(),
+                b_stem_out.view(),
+                batch,
+                t_len,
+                d,
+            )?;
+            ops.layernorm_fwd(
+                &mut enc,
+                b_stem_out.view(),
+                self.stem_ln_w.w.view(),
+                self.stem_ln_b.w.view(),
+                xs[0].view(),
+                b_stem_m.view(),
+                b_stem_r.view(),
+                rows,
+                d,
+                1e-6,
+            )?;
             for (i, blk) in self.blocks.iter().enumerate() {
-                ops.conv1d_dw_fwd(&mut enc, xs[i].view(), blk.dw_w.w.view(), blk.dw_b.w.view(), c_dw[i].view(), p_dw)?;
-                ops.layernorm_fwd(&mut enc, c_dw[i].view(), blk.ln_w.w.view(), blk.ln_b.w.view(), c_ln[i].view(), c_lnm[i].view(), c_lnr[i].view(), rows, d, 1e-6)?;
-                ops.gemm_nt_gelu(&mut enc, c_ln[i].view(), blk.pw1_w.w.view(), blk.pw1_b.w.view(), c_pw1[i].view(), c_gelu[i].view(), rows, d, inter)?;
-                ops.gemm_nt(&mut enc, c_gelu[i].view(), blk.pw2_w.w.view(), blk.pw2_b.w.view(), c_pw2[i].view(), rows, inter, d, true, 1.0, 0.0)?;
-                ops.axpby(&mut enc, xs[i].view(), c_pw2[i].view(), xs[i + 1].view(), rows * d, 1.0, 1.0)?;
+                ops.conv1d_dw_fwd(
+                    &mut enc,
+                    xs[i].view(),
+                    blk.dw_w.w.view(),
+                    blk.dw_b.w.view(),
+                    c_dw[i].view(),
+                    p_dw,
+                )?;
+                ops.layernorm_fwd(
+                    &mut enc,
+                    c_dw[i].view(),
+                    blk.ln_w.w.view(),
+                    blk.ln_b.w.view(),
+                    c_ln[i].view(),
+                    c_lnm[i].view(),
+                    c_lnr[i].view(),
+                    rows,
+                    d,
+                    1e-6,
+                )?;
+                ops.gemm_nt_gelu(
+                    &mut enc,
+                    c_ln[i].view(),
+                    blk.pw1_w.w.view(),
+                    blk.pw1_b.w.view(),
+                    c_pw1[i].view(),
+                    c_gelu[i].view(),
+                    rows,
+                    d,
+                    inter,
+                )?;
+                ops.gemm_nt(
+                    &mut enc,
+                    c_gelu[i].view(),
+                    blk.pw2_w.w.view(),
+                    blk.pw2_b.w.view(),
+                    c_pw2[i].view(),
+                    rows,
+                    inter,
+                    d,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
+                ops.axpby(
+                    &mut enc,
+                    xs[i].view(),
+                    c_pw2[i].view(),
+                    xs[i + 1].view(),
+                    rows * d,
+                    1.0,
+                    1.0,
+                )?;
             }
-            ops.layernorm_fwd(&mut enc, xs[self.cfg.n_blocks].view(), self.final_ln_w.w.view(), self.final_ln_b.w.view(), b_fln.view(), b_fln_m.view(), b_fln_r.view(), rows, d, 1e-6)?;
+            ops.layernorm_fwd(
+                &mut enc,
+                xs[self.cfg.n_blocks].view(),
+                self.final_ln_w.w.view(),
+                self.final_ln_b.w.view(),
+                b_fln.view(),
+                b_fln_m.view(),
+                b_fln_r.view(),
+                rows,
+                d,
+                1e-6,
+            )?;
             ops.im2col_1d(&mut enc, b_fln.view(), b_out_col.view(), p_out)?;
-            ops.gemm_nt(&mut enc, b_out_col.view(), self.out_w.w.view(), self.out_b.w.view(), b_delta.view(), rows, d * 3, n_mel, true, 1.0, 0.0)?;
+            ops.gemm_nt(
+                &mut enc,
+                b_out_col.view(),
+                self.out_w.w.view(),
+                self.out_b.w.view(),
+                b_delta.view(),
+                rows,
+                d * 3,
+                n_mel,
+                true,
+                1.0,
+                0.0,
+            )?;
             enc.commit_and_wait()?;
         }
 
         // Exact multi-term harmonic-preserving loss & gradient on host:
-        // L = 1.0 * L1(pred, tgt) + 1.5 * L1(box7(pred), box7(tgt)) + 1.0 * L1(df(pred), df(tgt)) + 0.5 * L1(dt(pred), dt(tgt))
+        // L = 1.0 * L1(pred, tgt) + 1.5 * L1(box7(pred), box7(tgt)) + 1.0 * L1(df(pred), df(tgt)) +
+        // 0.5 * L1(dt(pred), dt(tgt))
         let delta_h: Vec<f32> = b_delta.to_vec()?;
         let n_tot = (rows * n_mel) as f32;
         let mut pred = vec![0.0f32; rows * n_mel];
@@ -331,7 +548,11 @@ impl<B: Backend> MelVoiceAdapter<B> {
         for i in 0..pred.len() {
             let diff = pred[i] - mel_tgt[i];
             l_mel += f64::from(diff.abs());
-            if diff > 0.0 { d_pred[i] += s_mel; } else if diff < 0.0 { d_pred[i] -= s_mel; }
+            if diff > 0.0 {
+                d_pred[i] += s_mel;
+            } else if diff < 0.0 {
+                d_pred[i] -= s_mel;
+            }
         }
 
         // 2. Smooth 7-bin vocal-tract envelope L1 (weight 1.5, radius=3 -> window 7)
@@ -350,7 +571,13 @@ impl<B: Backend> MelVoiceAdapter<B> {
                     }
                     let diff_avg = diff_sum / 7.0;
                     l_env += f64::from(diff_avg.abs());
-                    let g = if diff_avg > 0.0 { s_env } else if diff_avg < 0.0 { -s_env } else { 0.0 };
+                    let g = if diff_avg > 0.0 {
+                        s_env
+                    } else if diff_avg < 0.0 {
+                        -s_env
+                    } else {
+                        0.0
+                    };
                     if g != 0.0 {
                         for k in 0..7 {
                             dr[m + k] += g;
@@ -409,9 +636,21 @@ impl<B: Backend> MelVoiceAdapter<B> {
 
         let losses = MelAdapterLosses {
             mel_l1: (l_mel / f64::from(n_tot)) as f32,
-            env_l1: if n_env_bins > 0 { (l_env / (rows * n_env_bins) as f64) as f32 } else { 0.0 },
-            df_l1: if n_mel > 1 { (l_df / (rows * (n_mel - 1)) as f64) as f32 } else { 0.0 },
-            dt_l1: if t_len > 1 { (l_dt / (batch * (t_len - 1) * n_mel) as f64) as f32 } else { 0.0 },
+            env_l1: if n_env_bins > 0 {
+                (l_env / (rows * n_env_bins) as f64) as f32
+            } else {
+                0.0
+            },
+            df_l1: if n_mel > 1 {
+                (l_df / (rows * (n_mel - 1)) as f64) as f32
+            } else {
+                0.0
+            },
+            dt_l1: if t_len > 1 {
+                (l_dt / (batch * (t_len - 1) * n_mel) as f64) as f32
+            } else {
+                0.0
+            },
         };
 
         // Backward command buffer
@@ -429,28 +668,173 @@ impl<B: Backend> MelVoiceAdapter<B> {
 
         {
             let mut enc = dev.begin_batch()?;
-            ops.gemm_tn(&mut enc, b_ddelta.view(), b_out_col.view(), self.out_w.g.view(), n_mel, rows, d * 3, 1.0, 1.0)?;
-            ops.bias_bwd(&mut enc, b_ddelta.view(), self.out_b.g.view(), rows, n_mel, 1.0)?;
-            ops.gemm_nn(&mut enc, b_ddelta.view(), self.out_w.w.view(), b_dout_col.view(), rows, n_mel, d * 3, 1.0, 0.0)?;
+            ops.gemm_tn(
+                &mut enc,
+                b_ddelta.view(),
+                b_out_col.view(),
+                self.out_w.g.view(),
+                n_mel,
+                rows,
+                d * 3,
+                1.0,
+                1.0,
+            )?;
+            ops.bias_bwd(
+                &mut enc,
+                b_ddelta.view(),
+                self.out_b.g.view(),
+                rows,
+                n_mel,
+                1.0,
+            )?;
+            ops.gemm_nn(
+                &mut enc,
+                b_ddelta.view(),
+                self.out_w.w.view(),
+                b_dout_col.view(),
+                rows,
+                n_mel,
+                d * 3,
+                1.0,
+                0.0,
+            )?;
             ops.col2im_1d(&mut enc, b_dout_col.view(), b_dfln.view(), p_out)?;
-            ops.layernorm_bwd(&mut enc, xs[self.cfg.n_blocks].view(), self.final_ln_w.w.view(), b_fln_m.view(), b_fln_r.view(), b_dfln.view(), b_dcur.view(), self.final_ln_w.g.view(), self.final_ln_b.g.view(), rows, d, 0.0, 1.0)?;
+            ops.layernorm_bwd(
+                &mut enc,
+                xs[self.cfg.n_blocks].view(),
+                self.final_ln_w.w.view(),
+                b_fln_m.view(),
+                b_fln_r.view(),
+                b_dfln.view(),
+                b_dcur.view(),
+                self.final_ln_w.g.view(),
+                self.final_ln_b.g.view(),
+                rows,
+                d,
+                0.0,
+                1.0,
+            )?;
 
             for (i, blk) in self.blocks.iter().enumerate().rev() {
-                ops.gemm_tn(&mut enc, b_dcur.view(), c_gelu[i].view(), blk.pw2_w.g.view(), d, rows, inter, 1.0, 1.0)?;
+                ops.gemm_tn(
+                    &mut enc,
+                    b_dcur.view(),
+                    c_gelu[i].view(),
+                    blk.pw2_w.g.view(),
+                    d,
+                    rows,
+                    inter,
+                    1.0,
+                    1.0,
+                )?;
                 ops.bias_bwd(&mut enc, b_dcur.view(), blk.pw2_b.g.view(), rows, d, 1.0)?;
-                ops.gemm_nn(&mut enc, b_dcur.view(), blk.pw2_w.w.view(), b_dgelu.view(), rows, d, inter, 1.0, 0.0)?;
-                ops.gelu_bwd(&mut enc, c_pw1[i].view(), b_dgelu.view(), b_dpw1.view(), rows * inter)?;
-                ops.gemm_tn(&mut enc, b_dpw1.view(), c_ln[i].view(), blk.pw1_w.g.view(), inter, rows, d, 1.0, 1.0)?;
-                ops.bias_bwd(&mut enc, b_dpw1.view(), blk.pw1_b.g.view(), rows, inter, 1.0)?;
-                ops.gemm_nn(&mut enc, b_dpw1.view(), blk.pw1_w.w.view(), b_dln.view(), rows, inter, d, 1.0, 0.0)?;
-                ops.layernorm_bwd(&mut enc, c_dw[i].view(), blk.ln_w.w.view(), c_lnm[i].view(), c_lnr[i].view(), b_dln.view(), b_ddw.view(), blk.ln_w.g.view(), blk.ln_b.g.view(), rows, d, 0.0, 1.0)?;
-                ops.conv1d_dw_bwd_dw(&mut enc, xs[i].view(), b_ddw.view(), blk.dw_w.g.view(), blk.dw_b.g.view(), p_dw_b)?;
+                ops.gemm_nn(
+                    &mut enc,
+                    b_dcur.view(),
+                    blk.pw2_w.w.view(),
+                    b_dgelu.view(),
+                    rows,
+                    d,
+                    inter,
+                    1.0,
+                    0.0,
+                )?;
+                ops.gelu_bwd(
+                    &mut enc,
+                    c_pw1[i].view(),
+                    b_dgelu.view(),
+                    b_dpw1.view(),
+                    rows * inter,
+                )?;
+                ops.gemm_tn(
+                    &mut enc,
+                    b_dpw1.view(),
+                    c_ln[i].view(),
+                    blk.pw1_w.g.view(),
+                    inter,
+                    rows,
+                    d,
+                    1.0,
+                    1.0,
+                )?;
+                ops.bias_bwd(
+                    &mut enc,
+                    b_dpw1.view(),
+                    blk.pw1_b.g.view(),
+                    rows,
+                    inter,
+                    1.0,
+                )?;
+                ops.gemm_nn(
+                    &mut enc,
+                    b_dpw1.view(),
+                    blk.pw1_w.w.view(),
+                    b_dln.view(),
+                    rows,
+                    inter,
+                    d,
+                    1.0,
+                    0.0,
+                )?;
+                ops.layernorm_bwd(
+                    &mut enc,
+                    c_dw[i].view(),
+                    blk.ln_w.w.view(),
+                    c_lnm[i].view(),
+                    c_lnr[i].view(),
+                    b_dln.view(),
+                    b_ddw.view(),
+                    blk.ln_w.g.view(),
+                    blk.ln_b.g.view(),
+                    rows,
+                    d,
+                    0.0,
+                    1.0,
+                )?;
+                ops.conv1d_dw_bwd_dw(
+                    &mut enc,
+                    xs[i].view(),
+                    b_ddw.view(),
+                    blk.dw_w.g.view(),
+                    blk.dw_b.g.view(),
+                    p_dw_b,
+                )?;
                 // Accumulate residual gradient onto b_dcur (beta = 1.0)
-                ops.conv1d_dw_bwd_dx(&mut enc, b_ddw.view(), blk.dw_w.w.view(), b_dcur.view(), p_dw_b)?;
+                ops.conv1d_dw_bwd_dx(
+                    &mut enc,
+                    b_ddw.view(),
+                    blk.dw_w.w.view(),
+                    b_dcur.view(),
+                    p_dw_b,
+                )?;
             }
 
-            ops.layernorm_bwd(&mut enc, b_stem_out.view(), self.stem_ln_w.w.view(), b_stem_m.view(), b_stem_r.view(), b_dcur.view(), b_dstem.view(), self.stem_ln_w.g.view(), self.stem_ln_b.g.view(), rows, d, 0.0, 1.0)?;
-            ops.gemm_tn(&mut enc, b_dstem.view(), b_stem_col.view(), self.stem_w.g.view(), d, rows, in_ch * 5, 1.0, 1.0)?;
+            ops.layernorm_bwd(
+                &mut enc,
+                b_stem_out.view(),
+                self.stem_ln_w.w.view(),
+                b_stem_m.view(),
+                b_stem_r.view(),
+                b_dcur.view(),
+                b_dstem.view(),
+                self.stem_ln_w.g.view(),
+                self.stem_ln_b.g.view(),
+                rows,
+                d,
+                0.0,
+                1.0,
+            )?;
+            ops.gemm_tn(
+                &mut enc,
+                b_dstem.view(),
+                b_stem_col.view(),
+                self.stem_w.g.view(),
+                d,
+                rows,
+                in_ch * 5,
+                1.0,
+                1.0,
+            )?;
             ops.bias_bwd(&mut enc, b_dstem.view(), self.stem_b.g.view(), rows, d, 1.0)?;
             enc.commit_and_wait()?;
         }
@@ -513,33 +897,166 @@ impl<B: Backend> MelVoiceAdapter<B> {
         let b_out_col = alloc_f32(dev, t_len * d * 3, false)?;
         let b_delta = alloc_f32(dev, t_len * n_mel, true)?;
 
-        let p_stem = Im2Col1dParams { batch: 1, t_in: t_len as u32, c_in: in_ch as u32, kernel_size: 5, stride: 1, pad: 2, dilation: 1, t_out: t_len as u32 };
-        let p_out = Im2Col1dParams { batch: 1, t_in: t_len as u32, c_in: d as u32, kernel_size: 3, stride: 1, pad: 1, dilation: 1, t_out: t_len as u32 };
-        let p_dw = Conv1dDwParams { batch: 1, t_len: t_len as u32, channels: d as u32, kernel_size: 7, pad: 3, has_bias: 1, beta: 0.0, _pad0: 0 };
+        let p_stem = Im2Col1dParams {
+            batch: 1,
+            t_in: t_len as u32,
+            c_in: in_ch as u32,
+            kernel_size: 5,
+            stride: 1,
+            pad: 2,
+            dilation: 1,
+            t_out: t_len as u32,
+        };
+        let p_out = Im2Col1dParams {
+            batch: 1,
+            t_in: t_len as u32,
+            c_in: d as u32,
+            kernel_size: 3,
+            stride: 1,
+            pad: 1,
+            dilation: 1,
+            t_out: t_len as u32,
+        };
+        let p_dw = Conv1dDwParams {
+            batch: 1,
+            t_len: t_len as u32,
+            channels: d as u32,
+            kernel_size: 7,
+            pad: 3,
+            has_bias: 1,
+            beta: 0.0,
+            _pad0: 0,
+        };
 
         {
             let mut enc = dev.begin_batch()?;
             ops.im2col_1d(&mut enc, b_in.view(), b_stem_col.view(), p_stem)?;
-            ops.gemm_nt(&mut enc, b_stem_col.view(), self.stem_w.w.view(), self.stem_b.w.view(), b_stem_out.view(), t_len, in_ch * 5, d, true, 1.0, 0.0)?;
-            ops.add_dom(&mut enc, self.domain_emb.w.view(), b_dom.view(), b_stem_out.view(), 1, t_len, d)?;
-            ops.layernorm_fwd(&mut enc, b_stem_out.view(), self.stem_ln_w.w.view(), self.stem_ln_b.w.view(), b_xa.view(), b_lnm.view(), b_lnr.view(), t_len, d, 1e-6)?;
+            ops.gemm_nt(
+                &mut enc,
+                b_stem_col.view(),
+                self.stem_w.w.view(),
+                self.stem_b.w.view(),
+                b_stem_out.view(),
+                t_len,
+                in_ch * 5,
+                d,
+                true,
+                1.0,
+                0.0,
+            )?;
+            ops.add_dom(
+                &mut enc,
+                self.domain_emb.w.view(),
+                b_dom.view(),
+                b_stem_out.view(),
+                1,
+                t_len,
+                d,
+            )?;
+            ops.layernorm_fwd(
+                &mut enc,
+                b_stem_out.view(),
+                self.stem_ln_w.w.view(),
+                self.stem_ln_b.w.view(),
+                b_xa.view(),
+                b_lnm.view(),
+                b_lnr.view(),
+                t_len,
+                d,
+                1e-6,
+            )?;
             for (i, blk) in self.blocks.iter().enumerate() {
-                let (xi, xo) = if i % 2 == 0 { (b_xa.view(), b_xb.view()) } else { (b_xb.view(), b_xa.view()) };
-                ops.conv1d_dw_fwd(&mut enc, xi, blk.dw_w.w.view(), blk.dw_b.w.view(), b_dw.view(), p_dw)?;
-                ops.layernorm_fwd(&mut enc, b_dw.view(), blk.ln_w.w.view(), blk.ln_b.w.view(), b_ln.view(), b_lnm.view(), b_lnr.view(), t_len, d, 1e-6)?;
-                ops.gemm_nt_gelu(&mut enc, b_ln.view(), blk.pw1_w.w.view(), blk.pw1_b.w.view(), b_pw1.view(), b_gelu.view(), t_len, d, inter)?;
-                ops.gemm_nt(&mut enc, b_gelu.view(), blk.pw2_w.w.view(), blk.pw2_b.w.view(), b_pw2.view(), t_len, inter, d, true, 1.0, 0.0)?;
+                let (xi, xo) = if i % 2 == 0 {
+                    (b_xa.view(), b_xb.view())
+                } else {
+                    (b_xb.view(), b_xa.view())
+                };
+                ops.conv1d_dw_fwd(
+                    &mut enc,
+                    xi,
+                    blk.dw_w.w.view(),
+                    blk.dw_b.w.view(),
+                    b_dw.view(),
+                    p_dw,
+                )?;
+                ops.layernorm_fwd(
+                    &mut enc,
+                    b_dw.view(),
+                    blk.ln_w.w.view(),
+                    blk.ln_b.w.view(),
+                    b_ln.view(),
+                    b_lnm.view(),
+                    b_lnr.view(),
+                    t_len,
+                    d,
+                    1e-6,
+                )?;
+                ops.gemm_nt_gelu(
+                    &mut enc,
+                    b_ln.view(),
+                    blk.pw1_w.w.view(),
+                    blk.pw1_b.w.view(),
+                    b_pw1.view(),
+                    b_gelu.view(),
+                    t_len,
+                    d,
+                    inter,
+                )?;
+                ops.gemm_nt(
+                    &mut enc,
+                    b_gelu.view(),
+                    blk.pw2_w.w.view(),
+                    blk.pw2_b.w.view(),
+                    b_pw2.view(),
+                    t_len,
+                    inter,
+                    d,
+                    true,
+                    1.0,
+                    0.0,
+                )?;
                 ops.axpby(&mut enc, xi, b_pw2.view(), xo, t_len * d, 1.0, 1.0)?;
             }
-            let last_x = if self.cfg.n_blocks.is_multiple_of(2) { b_xa.view() } else { b_xb.view() };
-            ops.layernorm_fwd(&mut enc, last_x, self.final_ln_w.w.view(), self.final_ln_b.w.view(), b_fln.view(), b_lnm.view(), b_lnr.view(), t_len, d, 1e-6)?;
+            let last_x = if self.cfg.n_blocks.is_multiple_of(2) {
+                b_xa.view()
+            } else {
+                b_xb.view()
+            };
+            ops.layernorm_fwd(
+                &mut enc,
+                last_x,
+                self.final_ln_w.w.view(),
+                self.final_ln_b.w.view(),
+                b_fln.view(),
+                b_lnm.view(),
+                b_lnr.view(),
+                t_len,
+                d,
+                1e-6,
+            )?;
             ops.im2col_1d(&mut enc, b_fln.view(), b_out_col.view(), p_out)?;
-            ops.gemm_nt(&mut enc, b_out_col.view(), self.out_w.w.view(), self.out_b.w.view(), b_delta.view(), t_len, d * 3, n_mel, true, 1.0, 0.0)?;
+            ops.gemm_nt(
+                &mut enc,
+                b_out_col.view(),
+                self.out_w.w.view(),
+                self.out_b.w.view(),
+                b_delta.view(),
+                t_len,
+                d * 3,
+                n_mel,
+                true,
+                1.0,
+                0.0,
+            )?;
             enc.commit_and_wait()?;
         }
 
         let delta: Vec<f32> = b_delta.to_vec()?;
-        Ok(mel_src_norm.iter().zip(delta.iter()).map(|(&s, &d)| s + alpha * d).collect())
+        Ok(mel_src_norm
+            .iter()
+            .zip(delta.iter())
+            .map(|(&s, &d)| s + alpha * d)
+            .collect())
     }
 }
 
@@ -591,16 +1108,16 @@ pub fn load_mel_pairs(path: &Path) -> Result<MelPairDataset> {
     }
     let mut hdr = [0u8; 16];
     f.read_exact(&mut hdr)?;
-    let n = u32::from_le_bytes(hdr[0..4].try_into().unwrap()) as usize;
-    let n_mel = u32::from_le_bytes(hdr[4..8].try_into().unwrap()) as usize;
-    let mel_mean = f32::from_le_bytes(hdr[8..12].try_into().unwrap());
-    let mel_std = f32::from_le_bytes(hdr[12..16].try_into().unwrap());
+    let n = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+    let n_mel = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]) as usize;
+    let mel_mean = f32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
+    let mel_std = f32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
     let mut items = Vec::with_capacity(n);
     for _ in 0..n {
         let mut ih = [0u8; 8];
         f.read_exact(&mut ih)?;
-        let domain = u32::from_le_bytes(ih[0..4].try_into().unwrap());
-        let t_len = u32::from_le_bytes(ih[4..8].try_into().unwrap()) as usize;
+        let domain = u32::from_le_bytes([ih[0], ih[1], ih[2], ih[3]]);
+        let t_len = u32::from_le_bytes([ih[4], ih[5], ih[6], ih[7]]) as usize;
         let mel_bytes = t_len * n_mel * 2;
         let mut raw_src = vec![0u8; mel_bytes];
         let mut raw_tgt = vec![0u8; mel_bytes];
@@ -608,12 +1125,38 @@ pub fn load_mel_pairs(path: &Path) -> Result<MelPairDataset> {
         f.read_exact(&mut raw_src)?;
         f.read_exact(&mut raw_tgt)?;
         f.read_exact(&mut raw_f0)?;
-        let mel_src_q: Vec<i16> = raw_src.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-        let mel_tgt_q: Vec<i16> = raw_tgt.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect();
-        let f0: Vec<f32> = raw_f0.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
-        items.push(MelPairExample { domain, t_len, mel_src_q, mel_tgt_q, f0 });
+        let mel_src_q: Vec<i16> = raw_src
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        let mel_tgt_q: Vec<i16> = raw_tgt
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| i16::from_le_bytes(c))
+            .collect();
+        let f0: Vec<f32> = raw_f0
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|&c| f32::from_le_bytes(c))
+            .collect();
+        items.push(MelPairExample {
+            domain,
+            t_len,
+            mel_src_q,
+            mel_tgt_q,
+            f0,
+        });
     }
-    Ok(MelPairDataset { n_mel, mel_mean, mel_std, items })
+    Ok(MelPairDataset {
+        n_mel,
+        mel_mean,
+        mel_std,
+        items,
+    })
 }
 
 fn normalize_wav_rms(mut wav: Vec<f32>, target_rms: f32) -> Option<Vec<f32>> {
@@ -674,7 +1217,11 @@ fn resample_f0_linear(f0_old: &[f32], t_new: usize) -> Vec<f32> {
             *dst = (f0 * (1.0 - frac) + f1 * frac).clamp(50.0, 450.0);
         } else {
             let nn = (pos.round() as usize).min(t_old - 1);
-            *dst = if f0_old[nn] >= 50.0 { f0_old[nn].clamp(50.0, 450.0) } else { 0.0 };
+            *dst = if f0_old[nn] >= 50.0 {
+                f0_old[nn].clamp(50.0, 450.0)
+            } else {
+                0.0
+            };
         }
     }
     out
@@ -682,7 +1229,14 @@ fn resample_f0_linear(f0_old: &[f32], t_new: usize) -> Vec<f32> {
 
 /// Sakoe-Chiba banded monotone DTW aligning `mel_src [T1, M]` onto `mel_tgt [T2, M]`'s exact
 /// frame grid (`10.7 ms`), returning `(warped_src [T2, M], mean_cosine_similarity)`.
-fn dtw_warp_mel_src_to_tgt(mel_src: &[f32], t1: usize, mel_tgt: &[f32], t2: usize, n_mel: usize, band: usize) -> (Vec<f32>, f32) {
+fn dtw_warp_mel_src_to_tgt(
+    mel_src: &[f32],
+    t1: usize,
+    mel_tgt: &[f32],
+    t2: usize,
+    n_mel: usize,
+    band: usize,
+) -> (Vec<f32>, f32) {
     let norm_rows = |m: &[f32], t: usize| -> Vec<f32> {
         let mut out = vec![0.0f32; t * n_mel];
         for i in 0..t {
@@ -736,15 +1290,24 @@ fn dtw_warp_mel_src_to_tgt(mel_src: &[f32], t1: usize, mel_tgt: &[f32], t2: usiz
             let mut dir = 0u8;
             if j > 0 && i > 0 {
                 let v = dp[(j - 1) * t1 + (i - 1)];
-                if v < best { best = v; dir = 0; }
+                if v < best {
+                    best = v;
+                    dir = 0;
+                }
             }
             if j > 0 {
                 let v = dp[(j - 1) * t1 + i] + 0.015;
-                if v < best { best = v; dir = 1; }
+                if v < best {
+                    best = v;
+                    dir = 1;
+                }
             }
             if i > 0 {
                 let v = dp[j * t1 + (i - 1)] + 0.015;
-                if v < best { best = v; dir = 2; }
+                if v < best {
+                    best = v;
+                    dir = 2;
+                }
             }
             if best < inf * 0.5 {
                 dp[j * t1 + i] = best + c;
@@ -772,11 +1335,22 @@ fn dtw_warp_mel_src_to_tgt(mel_src: &[f32], t1: usize, mel_tgt: &[f32], t2: usiz
             break;
         }
         match bt[j * t1 + i] {
-            0 if j > 0 && i > 0 => { j -= 1; i -= 1; }
-            1 if j > 0 => { j -= 1; }
-            2 if i > 0 => { i -= 1; }
-            _ if j > 0 => { j -= 1; }
-            _ => { i = i.saturating_sub(1); }
+            0 if j > 0 && i > 0 => {
+                j -= 1;
+                i -= 1;
+            }
+            1 if j > 0 => {
+                j -= 1;
+            }
+            2 if i > 0 => {
+                i -= 1;
+            }
+            _ if j > 0 => {
+                j -= 1;
+            }
+            _ => {
+                i = i.saturating_sub(1);
+            }
         }
     }
     for jj in 0..t2 {
@@ -816,12 +1390,15 @@ pub fn pack_kokoro_mel_pairs_default(
         .names
         .iter()
         .position(|n| n == anchor_voice)
-        .ok_or_else(|| AudioTrainError::InvalidArg(format!("anchor voice '{anchor_voice}' not found")))?;
+        .ok_or_else(|| {
+            AudioTrainError::InvalidArg(format!("anchor voice '{anchor_voice}' not found"))
+        })?;
     let style_256 = bank.style_for(spk_idx, 128).to_vec();
     let s_ac = &style_256[..128];
     let s_pr = &style_256[128..256];
 
-    let mut rows: Vec<(u32, usize, Vec<i16>, Vec<i16>, Vec<f32>)> = Vec::new();
+    type PairRow = (u32, usize, Vec<i16>, Vec<i16>, Vec<f32>);
+    let mut rows: Vec<PairRow> = Vec::new();
     let mut sum = 0.0f64;
     let mut sum_sq = 0.0f64;
     let mut cnt = 0usize;
@@ -872,7 +1449,8 @@ pub fn pack_kokoro_mel_pairs_default(
                 skipped += 1;
                 continue;
             }
-            let (mel_src_aligned, pair_sim) = dtw_warp_mel_src_to_tgt(&mel_src, t_src, &mel_tgt, t_tgt, VOCOS_NMEL, 14);
+            let (mel_src_aligned, pair_sim) =
+                dtw_warp_mel_src_to_tgt(&mel_src, t_src, &mel_tgt, t_tgt, VOCOS_NMEL, 14);
             if idx < 3 {
                 on_log(&format!(
                     "[mel-pair diag] {}[{idx}] t_src={t_src} t_tgt={t_tgt} pair_sim={pair_sim:.3}",
@@ -897,7 +1475,7 @@ pub fn pack_kokoro_mel_pairs_default(
             sim_sum += f64::from(pair_sim);
             rows.push((*dom, t_tgt, src_q, tgt_q, f0_r));
             kept += 1;
-            if kept % 50 == 0 {
+            if kept.is_multiple_of(50) {
                 on_log(&format!(
                     "[mel-pair] {} kept={kept}/{} mean_sim={:.3}",
                     path.file_name().unwrap_or_default().to_string_lossy(),
@@ -915,10 +1493,14 @@ pub fn pack_kokoro_mel_pairs_default(
     }
 
     if rows.is_empty() || cnt == 0 {
-        return Err(AudioTrainError::InvalidArg("no valid Mel pairs extracted".into()));
+        return Err(AudioTrainError::InvalidArg(
+            "no valid Mel pairs extracted".into(),
+        ));
     }
     let mel_mean = (sum / cnt as f64) as f32;
-    let mel_std = ((sum_sq / cnt as f64 - f64::from(mel_mean).powi(2)).max(1e-6).sqrt()) as f32;
+    let mel_std = ((sum_sq / cnt as f64 - f64::from(mel_mean).powi(2))
+        .max(1e-6)
+        .sqrt()) as f32;
 
     if let Some(p) = out_pairs.parent() {
         std::fs::create_dir_all(p)?;
@@ -932,12 +1514,19 @@ pub fn pack_kokoro_mel_pairs_default(
     for (dom, t_len, src_q, tgt_q, f0) in &rows {
         f.write_all(&dom.to_le_bytes())?;
         f.write_all(&(*t_len as u32).to_le_bytes())?;
-        for &v in src_q { f.write_all(&v.to_le_bytes())?; }
-        for &v in tgt_q { f.write_all(&v.to_le_bytes())?; }
-        for &v in f0 { f.write_all(&v.to_le_bytes())?; }
+        for &v in src_q {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        for &v in tgt_q {
+            f.write_all(&v.to_le_bytes())?;
+        }
+        for &v in f0 {
+            f.write_all(&v.to_le_bytes())?;
+        }
     }
     on_log(&format!(
-        "[mel-pair] wrote {} pairs (skipped={skipped}, mean_sim={:.3}) -> {} (mean={mel_mean:.4}, std={mel_std:.4})",
+        "[mel-pair] wrote {} pairs (skipped={skipped}, mean_sim={:.3}) -> {} (mean={mel_mean:.4}, \
+         std={mel_std:.4})",
         rows.len(),
         sim_sum / rows.len() as f64,
         out_pairs.display()
@@ -1006,19 +1595,27 @@ pub fn run_mel_adapter_training_default(
         format!("{{\"mel_mean\": {mel_mean}, \"mel_std\": {mel_std}, \"n_mel\": {n_mel}}}\n"),
     )?;
 
-    let mut studio: Vec<MelPairExample> = ds.items.iter().filter(|x| x.domain == 1).cloned().collect();
-    let mut synth: Vec<MelPairExample> = ds.items.iter().filter(|x| x.domain == 0).cloned().collect();
+    let mut studio: Vec<MelPairExample> =
+        ds.items.iter().filter(|x| x.domain == 1).cloned().collect();
+    let mut synth: Vec<MelPairExample> =
+        ds.items.iter().filter(|x| x.domain == 0).cloned().collect();
     let mut rng_sp = StdRng::seed_from_u64(1);
     studio.shuffle(&mut rng_sp);
     synth.shuffle(&mut rng_sp);
 
     let n_val_st = studio.len().min(8);
     let n_val_sy = synth.len().min(12);
-    let val_items: Vec<MelPairExample> = studio[..n_val_st].iter().chain(synth[..n_val_sy].iter()).cloned().collect();
+    let val_items: Vec<MelPairExample> = studio[..n_val_st]
+        .iter()
+        .chain(synth[..n_val_sy].iter())
+        .cloned()
+        .collect();
     let tr_studio = studio[n_val_st..].to_vec();
     let tr_synth = synth[n_val_sy..].to_vec();
     if tr_studio.is_empty() && tr_synth.is_empty() {
-        return Err(AudioTrainError::InvalidArg("no training items after val split".into()));
+        return Err(AudioTrainError::InvalidArg(
+            "no training items after val split".into(),
+        ));
     }
 
     let prep_f0 = |pool: &[MelPairExample]| -> Vec<(Vec<f32>, Vec<f32>)> {
@@ -1035,7 +1632,8 @@ pub fn run_mel_adapter_training_default(
     let mut rng = StdRng::seed_from_u64(cfg.seed + 505);
 
     on_log(&format!(
-        "[mel-adapter] params={:.2}M  tr_studio={} tr_synth={} val={} steps={} bs={} seg={} mel_norm=({mel_mean:.3}, {mel_std:.3})",
+        "[mel-adapter] params={:.2}M  tr_studio={} tr_synth={} val={} steps={} bs={} seg={} \
+         mel_norm=({mel_mean:.3}, {mel_std:.3})",
         adapter.num_params() as f64 / 1e6,
         tr_studio.len(),
         tr_synth.len(),
@@ -1055,8 +1653,9 @@ pub fn run_mel_adapter_training_default(
     let mut doms = vec![0u32; bs];
 
     for step in 0..cfg.steps {
-        for b in 0..bs {
-            let use_st = !tr_studio.is_empty() && (tr_synth.is_empty() || rng.random_bool(cfg.studio_prob));
+        for (b, dom_slot) in doms.iter_mut().enumerate().take(bs) {
+            let use_st =
+                !tr_studio.is_empty() && (tr_synth.is_empty() || rng.random_bool(cfg.studio_prob));
             let (ex, (lf0, vuv)) = if use_st {
                 let i = rng.random_range(0..tr_studio.len());
                 (&tr_studio[i], &f0_st[i])
@@ -1064,19 +1663,26 @@ pub fn run_mel_adapter_training_default(
                 let i = rng.random_range(0..tr_synth.len());
                 (&tr_synth[i], &f0_sy[i])
             };
-            doms[b] = ex.domain;
-            let st_t = if ex.t_len > seg { rng.random_range(0..=(ex.t_len - seg)) } else { 0 };
+            *dom_slot = ex.domain;
+            let st_t = if ex.t_len > seg {
+                rng.random_range(0..=(ex.t_len - seg))
+            } else {
+                0
+            };
             for t in 0..seg {
                 let src_t = (st_t + t).min(ex.t_len - 1);
                 let r = b * seg + t;
                 f0_cond[r * 2] = lf0[src_t];
                 f0_cond[r * 2 + 1] = vuv[src_t];
                 for m in 0..n_mel {
-                    let ms = (f32::from(ex.mel_src_q[src_t * n_mel + m]) * 1e-3 - mel_mean) * inv_std;
-                    let mt = (f32::from(ex.mel_tgt_q[src_t * n_mel + m]) * 1e-3 - mel_mean) * inv_std;
+                    let ms =
+                        (f32::from(ex.mel_src_q[src_t * n_mel + m]) * 1e-3 - mel_mean) * inv_std;
+                    let mt =
+                        (f32::from(ex.mel_tgt_q[src_t * n_mel + m]) * 1e-3 - mel_mean) * inv_std;
                     let u1: f32 = rng.random_range(1e-6f32..1.0f32);
                     let u2: f32 = rng.random_range(0.0f32..1.0f32);
-                    let noise = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos() * 0.04;
+                    let noise =
+                        (-2.0 * u1.ln()).sqrt() * (2.0 * std::f32::consts::PI * u2).cos() * 0.04;
                     mel_src_clean[r * n_mel + m] = ms;
                     mel_src_in[r * n_mel + m] = ms + noise;
                     mel_tgt[r * n_mel + m] = mt;
@@ -1099,12 +1705,24 @@ pub fn run_mel_adapter_training_default(
         let ap = adapter.params();
         {
             let mut enc = dev.begin_batch()?;
-            opt.encode_step(&mut enc, &ops, &ap, (step + 1) as u64, lr, 0.9, 0.98, 1e-8, 1e-2, 5.0)?;
+            opt.encode_step(
+                &mut enc,
+                &ops,
+                &ap,
+                (step + 1) as u64,
+                lr,
+                0.9,
+                0.98,
+                1e-8,
+                1e-2,
+                5.0,
+            )?;
             enc.commit_and_wait()?;
         }
 
         let is_log = step == 0 || (step + 1) % cfg.log_every == 0 || step + 1 == cfg.steps;
-        let is_save = (cfg.save_every > 0 && (step + 1) % cfg.save_every == 0) || step + 1 == cfg.steps;
+        let is_save =
+            (cfg.save_every > 0 && (step + 1) % cfg.save_every == 0) || step + 1 == cfg.steps;
         if is_log {
             let dt = t0.elapsed().as_secs_f64() / (step + 1) as f64;
             on_log(&format!(
@@ -1122,7 +1740,11 @@ pub fn run_mel_adapter_training_default(
             let (mut val_l1, mut val_df, mut gt_df, mut src_l1) = (0.0f64, 0.0f64, 0.0f64, 0.0f64);
             for (vi, ex) in val_items.iter().enumerate() {
                 let (lf0, vuv) = &f0_val[vi];
-                let ms: Vec<f32> = ex.mel_src_q.iter().map(|&q| (f32::from(q) * 1e-3 - mel_mean) * inv_std).collect();
+                let ms: Vec<f32> = ex
+                    .mel_src_q
+                    .iter()
+                    .map(|&q| (f32::from(q) * 1e-3 - mel_mean) * inv_std)
+                    .collect();
                 let mt_raw: Vec<f32> = ex.mel_tgt_q.iter().map(|&q| f32::from(q) * 1e-3).collect();
                 let ms_raw: Vec<f32> = ex.mel_src_q.iter().map(|&q| f32::from(q) * 1e-3).collect();
                 let mut fc = vec![0.0f32; ex.t_len * 2];
@@ -1130,10 +1752,21 @@ pub fn run_mel_adapter_training_default(
                     fc[t * 2] = lf0[t];
                     fc[t * 2 + 1] = vuv[t];
                 }
-                let pred_n = adapter.infer_single(dev.as_ref(), &ops, &ms, &fc, ex.domain, ex.t_len, 1.0)?;
+                let pred_n =
+                    adapter.infer_single(dev.as_ref(), &ops, &ms, &fc, ex.domain, ex.t_len, 1.0)?;
                 let pred_raw: Vec<f32> = pred_n.iter().map(|&v| v * mel_std + mel_mean).collect();
-                let l1: f32 = pred_raw.iter().zip(mt_raw.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>() / mt_raw.len() as f32;
-                let sl1: f32 = ms_raw.iter().zip(mt_raw.iter()).map(|(a, b)| (a - b).abs()).sum::<f32>() / mt_raw.len() as f32;
+                let l1: f32 = pred_raw
+                    .iter()
+                    .zip(mt_raw.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f32>()
+                    / mt_raw.len() as f32;
+                let sl1: f32 = ms_raw
+                    .iter()
+                    .zip(mt_raw.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f32>()
+                    / mt_raw.len() as f32;
                 val_l1 += f64::from(l1);
                 src_l1 += f64::from(sl1);
                 val_df += f64::from(df_sharp_100(&pred_raw, ex.t_len, n_mel));
@@ -1191,7 +1824,9 @@ pub fn synthesize_kokoro_mel_adapter_batch_default(
         .names
         .iter()
         .position(|n| n == anchor_voice)
-        .ok_or_else(|| AudioTrainError::InvalidArg(format!("anchor voice '{anchor_voice}' not found")))?;
+        .ok_or_else(|| {
+            AudioTrainError::InvalidArg(format!("anchor voice '{anchor_voice}' not found"))
+        })?;
     let mut adapter = MelVoiceAdapter::new(dev.as_ref(), MelAdapterConfig::default(), 0)?;
     let abytes = std::fs::read(adapter_ckpt)?;
     let ast = SafeTensors::deserialize(&abytes)
@@ -1205,9 +1840,11 @@ pub fn synthesize_kokoro_mel_adapter_batch_default(
 
     for (idx, (name, ids)) in items.iter().enumerate() {
         let style_256 = bank.style_for(spk_idx, ids.len());
-        let (wav_src_raw, pros) = kokoro.synthesize_tokens(ids, style_256, speed, Some(42 + idx as u64))?;
-        let wav_src = normalize_wav_rms(wav_src_raw, 0.085)
-            .ok_or_else(|| AudioTrainError::InvalidArg(format!("silent kokoro output for {name}")))?;
+        let (wav_src_raw, pros) =
+            kokoro.synthesize_tokens(ids, style_256, speed, Some(42 + idx as u64))?;
+        let wav_src = normalize_wav_rms(wav_src_raw, 0.085).ok_or_else(|| {
+            AudioTrainError::InvalidArg(format!("silent kokoro output for {name}"))
+        })?;
         let (mel_src, t_frames) = vocos.extract_mel_100(&wav_src)?;
         let f0_r = resample_f0_linear(&pros.f0, t_frames);
         let (lf0, vuv) = interpolate_f0_host(&f0_r);
@@ -1217,7 +1854,8 @@ pub fn synthesize_kokoro_mel_adapter_batch_default(
             fc[t * 2 + 1] = vuv[t];
         }
         let ms_norm: Vec<f32> = mel_src.iter().map(|&v| (v - mel_mean) * inv_std).collect();
-        let pred_norm = adapter.infer_single(dev.as_ref(), &ops, &ms_norm, &fc, domain, t_frames, alpha)?;
+        let pred_norm =
+            adapter.infer_single(dev.as_ref(), &ops, &ms_norm, &fc, domain, t_frames, alpha)?;
         let pred_mel: Vec<f32> = pred_norm.iter().map(|&v| v * mel_std + mel_mean).collect();
         let wav_out = vocos.decode_mel_100(&pred_mel, t_frames)?;
         tot_sec += wav_out.len() as f64 / VOCOS_SR as f64;
@@ -1226,7 +1864,8 @@ pub fn synthesize_kokoro_mel_adapter_batch_default(
 
     let dt = t0.elapsed().as_secs_f64();
     on_log(&format!(
-        "[kokoro+mel-adapter+vocos24k] synthesized {} clips ({tot_sec:.1}s audio) in {dt:.2}s ({:.1}x RT, dom={domain}, speed={speed:.2}, alpha={alpha:.2}) -> {}",
+        "[kokoro+mel-adapter+vocos24k] synthesized {} clips ({tot_sec:.1}s audio) in {dt:.2}s \
+         ({:.1}x RT, dom={domain}, speed={speed:.2}, alpha={alpha:.2}) -> {}",
         items.len(),
         tot_sec / dt.max(1e-6),
         out_dir.display()
@@ -1235,6 +1874,7 @@ pub fn synthesize_kokoro_mel_adapter_batch_default(
 }
 
 #[cfg(all(test, target_os = "macos"))]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
 
@@ -1248,7 +1888,9 @@ mod tests {
         dom: u32,
         t_len: usize,
     ) -> f32 {
-        let pred = ad.infer_single(dev, ops, mel_src, f0_cond, dom, t_len, 1.0).unwrap();
+        let pred = ad
+            .infer_single(dev, ops, mel_src, f0_cond, dom, t_len, 1.0)
+            .unwrap();
         let n_mel = ad.cfg.n_mel;
         let n_tot = (t_len * n_mel) as f32;
         let mut l = 0.0f32;
@@ -1288,17 +1930,39 @@ mod tests {
     fn test_mel_adapter_gradcheck() {
         let dev = Arc::new(tensa_metal::MetalContext::new().expect("metal"));
         let ops = dev.load_audio_ops().expect("ops");
-        let cfg = MelAdapterConfig { n_mel: 12, cond_ch: 2, dim: 16, inter: 32, n_blocks: 2, n_domains: 2 };
+        let cfg = MelAdapterConfig {
+            n_mel: 12,
+            cond_ch: 2,
+            dim: 16,
+            inter: 32,
+            n_blocks: 2,
+            n_domains: 2,
+        };
         let mut ad = MelVoiceAdapter::new(dev.as_ref(), cfg, 7).expect("init");
         // Perturb zero-init out_w slightly so gradients flow cleanly through all blocks
         let mut rng = StdRng::seed_from_u64(99);
-        ad.out_w.w.write_slice(&rand_uniform(&mut rng, ad.out_w.len, 0.1)).unwrap();
+        ad.out_w
+            .w
+            .write_slice(&rand_uniform(&mut rng, ad.out_w.len, 0.1))
+            .unwrap();
 
         let t_len = 16usize;
         let mel_src = rand_uniform(&mut rng, t_len * cfg.n_mel, 1.0);
         let mel_tgt = rand_uniform(&mut rng, t_len * cfg.n_mel, 1.0);
         let f0_cond = rand_uniform(&mut rng, t_len * cfg.cond_ch, 1.0);
-        let _ = ad.train_step(dev.as_ref(), &ops, &mel_src, &mel_src, &f0_cond, &mel_tgt, &[1], 1, t_len).unwrap();
+        let _ = ad
+            .train_step(
+                dev.as_ref(),
+                &ops,
+                &mel_src,
+                &mel_src,
+                &f0_cond,
+                &mel_tgt,
+                &[1],
+                1,
+                t_len,
+            )
+            .unwrap();
 
         let eps = 1e-3f32;
         let targets: Vec<(String, Vec<f32>, usize)> = [
@@ -1309,7 +1973,13 @@ mod tests {
             &ad.stem_w,
         ]
         .iter()
-        .map(|p| (p.name.clone(), p.g.to_vec().unwrap(), (p.len / 3).min(p.len - 1)))
+        .map(|p| {
+            (
+                p.name.clone(),
+                p.g.to_vec().unwrap(),
+                (p.len / 3).min(p.len - 1),
+            )
+        })
         .collect();
         for (name, g_ana, idx) in targets {
             let get_w = |ad: &MelVoiceAdapter<tensa_metal::MetalContext>| -> Vec<f32> {
@@ -1322,31 +1992,58 @@ mod tests {
                     _ => unreachable!(),
                 }
             };
-            let set_w = |ad: &mut MelVoiceAdapter<tensa_metal::MetalContext>, vals: &[f32]| {
-                match name.as_str() {
+            let set_w =
+                |ad: &mut MelVoiceAdapter<tensa_metal::MetalContext>, vals: &[f32]| match name
+                    .as_str()
+                {
                     "out.weight" => ad.out_w.w.write_slice(vals).unwrap(),
                     "blocks.1.pw2.weight" => ad.blocks[1].pw2_w.w.write_slice(vals).unwrap(),
                     "blocks.0.dw.weight" => ad.blocks[0].dw_w.w.write_slice(vals).unwrap(),
                     "domain_emb.weight" => ad.domain_emb.w.write_slice(vals).unwrap(),
                     "stem.weight" => ad.stem_w.w.write_slice(vals).unwrap(),
                     _ => unreachable!(),
-                }
-            };
+                };
             let mut w = get_w(&ad);
             let orig = w[idx];
             w[idx] = orig + eps;
             set_w(&mut ad, &w);
-            let lp = eval_loss_only(dev.as_ref(), &ops, &ad, &mel_src, &f0_cond, &mel_tgt, 1, t_len);
+            let lp = eval_loss_only(
+                dev.as_ref(),
+                &ops,
+                &ad,
+                &mel_src,
+                &f0_cond,
+                &mel_tgt,
+                1,
+                t_len,
+            );
             w[idx] = orig - eps;
             set_w(&mut ad, &w);
-            let lm = eval_loss_only(dev.as_ref(), &ops, &ad, &mel_src, &f0_cond, &mel_tgt, 1, t_len);
+            let lm = eval_loss_only(
+                dev.as_ref(),
+                &ops,
+                &ad,
+                &mel_src,
+                &f0_cond,
+                &mel_tgt,
+                1,
+                t_len,
+            );
             w[idx] = orig;
             set_w(&mut ad, &w);
             let g_num = (lp - lm) / (2.0 * eps);
             let err = (g_ana[idx] - g_num).abs();
             let tol = 3e-3 + 2e-2 * g_num.abs();
-            eprintln!("[mel-adapter gradcheck] {name}[{idx}]: ana={:.6} num={:.6} err={err:.6}", g_ana[idx], g_num);
-            assert!(err <= tol, "gradcheck failed on {name}[{idx}]: ana={} num={} err={err}", g_ana[idx], g_num);
+            eprintln!(
+                "[mel-adapter gradcheck] {name}[{idx}]: ana={:.6} num={:.6} err={err:.6}",
+                g_ana[idx], g_num
+            );
+            assert!(
+                err <= tol,
+                "gradcheck failed on {name}[{idx}]: ana={} num={} err={err}",
+                g_ana[idx],
+                g_num
+            );
         }
     }
 }

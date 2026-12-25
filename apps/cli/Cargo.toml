@@ -71,6 +71,9 @@ decide = [
 train = [
     "tensa-server/train",
 ]
+lance = [
+    "tensa/lance",
+]
 cuda = [
     "tensa/cuda",
     "tensa-audio-train/cuda",

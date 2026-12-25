@@ -1,14 +1,16 @@
 //! Pure-Rust GPU `Kokoro-82M-v1.1-zh` two-stage fine-tuning engine on `tensa-ops` (Metal & CUDA).
 //!
 //! Strictly avoids speaker-verification spoofing by training purely on ground-truth acoustic
-//! reconstruction while keeping the pretrained bilingual phoneme encoders (`ALBERT` + `TextEncoder`)
-//! and style vector `ref_s` fixed on-manifold:
-//! - **Stage 1 (`ProsodyPredictor` adaptation)**: caches frozen front-end features `(x_dur, shared)`
-//!   and fine-tunes `duration_proj`, `F0.0..2 + F0_proj`, and `N.0..2 + N_proj` to match target
-//!   speaker durations, F0 contour, and energy envelope (eliminating foreign cadence & choppy pauses).
+//! reconstruction while keeping the pretrained bilingual phoneme encoders (`ALBERT` +
+//! `TextEncoder`) and style vector `ref_s` fixed on-manifold:
+//! - **Stage 1 (`ProsodyPredictor` adaptation)**: caches frozen front-end features `(x_dur,
+//!   shared)` and fine-tunes `duration_proj`, `F0.0..2 + F0_proj`, and `N.0..2 + N_proj` to match
+//!   target speaker durations, F0 contour, and energy envelope (eliminating foreign cadence &
+//!   choppy pauses).
 //! - **Stage 2 (`Decoder` + `ISTFTNet` voice reconstruction)**: caches frozen `asr` features and
 //!   fine-tunes `decoder.encode`, `decoder.decode[0..3]`, and `generator` style/residual layers on
-//!   1.0 s 24 kHz slices with `45*Mel_L1 + 15*MultiRes_STFT + CombinedDisc(5-MPD + 3-MRD) LSGAN + FM`.
+//!   1.0 s 24 kHz slices with `45*Mel_L1 + 15*MultiRes_STFT + CombinedDisc(5-MPD + 3-MRD) LSGAN +
+//!   FM`.
 //! - **Exact WeightNorm export**: writes updated parameters back into a standard Kokoro
 //!   `model.safetensors` directly loadable by [`crate::kokoro::KokoroModel`].
 #![forbid(unsafe_code)]
@@ -52,7 +54,11 @@ const WIN_WAV: usize = WIN_L * 600; // 38,400 samples
 
 fn alloc_f32<B: Backend>(dev: &B, n: usize, host: bool) -> Result<B::Buffer> {
     let bytes = n.max(1) * std::mem::size_of::<f32>();
-    let placement = if host { Placement::Host } else { Placement::Device };
+    let placement = if host {
+        Placement::Host
+    } else {
+        Placement::Device
+    };
     Ok(dev.alloc_zeroed_buffer(bytes, placement)?)
 }
 
@@ -95,7 +101,13 @@ struct TrainLinear<B: Backend> {
 }
 
 impl<B: Backend> TrainLinear<B> {
-    fn load(dev: &B, st: &SafeTensors<'_>, prefix: &str, in_d: usize, out_d: usize) -> Result<Self> {
+    fn load(
+        dev: &B,
+        st: &SafeTensors<'_>,
+        prefix: &str,
+        in_d: usize,
+        out_d: usize,
+    ) -> Result<Self> {
         let (ws, w) = read_f32_tensor(st, &format!("{prefix}.weight"))?;
         let (bs, b) = read_f32_tensor(st, &format!("{prefix}.bias"))?;
         if ws != [out_d, in_d] || bs != [out_d] {
@@ -155,7 +167,19 @@ impl<B: Backend> TrainLinear<B> {
     ) -> Result<B::Buffer> {
         let y = alloc_f32(dev, rows * self.out_d, out_host)?;
         let mut enc = dev.begin_batch()?;
-        ops.gemm_nt(&mut enc, x.view(), self.w.w.view(), self.b.w.view(), y.view(), rows, self.in_d, self.out_d, true, 1.0, 0.0)?;
+        ops.gemm_nt(
+            &mut enc,
+            x.view(),
+            self.w.w.view(),
+            self.b.w.view(),
+            y.view(),
+            rows,
+            self.in_d,
+            self.out_d,
+            true,
+            1.0,
+            0.0,
+        )?;
         enc.commit_and_wait()?;
         Ok(y)
     }
@@ -169,12 +193,36 @@ impl<B: Backend> TrainLinear<B> {
         rows: usize,
         want_dx: bool,
     ) -> Result<Option<B::Buffer>> {
-        let dx = if want_dx { Some(alloc_f32(dev, rows * self.in_d, false)?) } else { None };
+        let dx = if want_dx {
+            Some(alloc_f32(dev, rows * self.in_d, false)?)
+        } else {
+            None
+        };
         let mut enc = dev.begin_batch()?;
         if let Some(ref dx_buf) = dx {
-            ops.gemm_nn(&mut enc, dy.view(), self.w.w.view(), dx_buf.view(), rows, self.out_d, self.in_d, 1.0, 0.0)?;
+            ops.gemm_nn(
+                &mut enc,
+                dy.view(),
+                self.w.w.view(),
+                dx_buf.view(),
+                rows,
+                self.out_d,
+                self.in_d,
+                1.0,
+                0.0,
+            )?;
         }
-        ops.gemm_tn(&mut enc, dy.view(), x.view(), self.w.g.view(), self.out_d, rows, self.in_d, 1.0, 1.0)?;
+        ops.gemm_tn(
+            &mut enc,
+            dy.view(),
+            x.view(),
+            self.w.g.view(),
+            self.out_d,
+            rows,
+            self.in_d,
+            1.0,
+            1.0,
+        )?;
         ops.bias_bwd(&mut enc, dy.view(), self.b.g.view(), rows, self.out_d, 1.0)?;
         enc.commit_and_wait()?;
         Ok(dx)
@@ -214,7 +262,13 @@ impl<B: Backend> TrainConv1d<B> {
         let (c_out, c_in, k) = (ws[0], ws[1], ws[2]);
         let b = if has_bias {
             let (bs, bv) = read_f32_tensor(st, &format!("{prefix}.bias"))?;
-            Some(GpuParam::new(dev, format!("{prefix}.bias"), bs, &bv, false)?)
+            Some(GpuParam::new(
+                dev,
+                format!("{prefix}.bias"),
+                bs,
+                &bv,
+                false,
+            )?)
         } else {
             None
         };
@@ -248,7 +302,10 @@ impl<B: Backend> TrainConv1d<B> {
             map.insert(format!("{}.weight", self.prefix), (self.w.shape.clone(), w));
         }
         if let Some(ref b) = self.b {
-            map.insert(format!("{}.bias", self.prefix), (b.shape.clone(), b.w.to_vec()?));
+            map.insert(
+                format!("{}.bias", self.prefix),
+                (b.shape.clone(), b.w.to_vec()?),
+            );
         }
         Ok(())
     }
@@ -265,7 +322,10 @@ impl<B: Backend> TrainConv1d<B> {
         let t_out = (t_in + 2 * self.pad - eff_k) / self.stride + 1;
         let col = alloc_f32(dev, t_out * self.c_in * self.k, false)?;
         let y = alloc_f32(dev, t_out * self.c_out, out_host)?;
-        let bias_v = self.b.as_ref().map_or_else(|| self.zero_b.view(), |b| b.w.view());
+        let bias_v = self
+            .b
+            .as_ref()
+            .map_or_else(|| self.zero_b.view(), |b| b.w.view());
         let mut enc = dev.begin_batch()?;
         ops.im2col_1d(
             &mut enc,
@@ -312,7 +372,17 @@ impl<B: Backend> TrainConv1d<B> {
         let dcol = alloc_f32(dev, t_out * self.c_in * self.k, false)?;
         let dx = alloc_f32(dev, t_in * self.c_in, false)?;
         let mut enc = dev.begin_batch()?;
-        ops.gemm_nn(&mut enc, dy.view(), self.w.w.view(), dcol.view(), t_out, self.c_out, self.c_in * self.k, 1.0, 0.0)?;
+        ops.gemm_nn(
+            &mut enc,
+            dy.view(),
+            self.w.w.view(),
+            dcol.view(),
+            t_out,
+            self.c_out,
+            self.c_in * self.k,
+            1.0,
+            0.0,
+        )?;
         ops.col2im_1d(
             &mut enc,
             dcol.view(),
@@ -329,7 +399,17 @@ impl<B: Backend> TrainConv1d<B> {
             },
         )?;
         if update_weights {
-            ops.gemm_tn(&mut enc, dy.view(), col.view(), self.w.g.view(), self.c_out, t_out, self.c_in * self.k, 1.0, 1.0)?;
+            ops.gemm_tn(
+                &mut enc,
+                dy.view(),
+                col.view(),
+                self.w.g.view(),
+                self.c_out,
+                t_out,
+                self.c_in * self.k,
+                1.0,
+                1.0,
+            )?;
             if let Some(ref b) = self.b {
                 ops.bias_bwd(&mut enc, dy.view(), b.g.view(), t_out, self.c_out, 1.0)?;
             }
@@ -377,12 +457,23 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
         c_out: usize,
         upsample: bool,
     ) -> Result<Self> {
-        let norm1_fc = TrainLinear::load(dev, st, &format!("{prefix}.norm1.fc"), STYLE_D, 2 * c_in)?;
-        let norm2_fc = TrainLinear::load(dev, st, &format!("{prefix}.norm2.fc"), STYLE_D, 2 * c_out)?;
+        let norm1_fc =
+            TrainLinear::load(dev, st, &format!("{prefix}.norm1.fc"), STYLE_D, 2 * c_in)?;
+        let norm2_fc =
+            TrainLinear::load(dev, st, &format!("{prefix}.norm2.fc"), STYLE_D, 2 * c_out)?;
         let conv1 = TrainConv1d::load(dev, st, &format!("{prefix}.conv1"), true, true, 1, 1, 1)?;
         let conv2 = TrainConv1d::load(dev, st, &format!("{prefix}.conv2"), true, true, 1, 1, 1)?;
         let conv1x1 = if c_in != c_out {
-            Some(TrainConv1d::load(dev, st, &format!("{prefix}.conv1x1"), true, false, 1, 0, 1)?)
+            Some(TrainConv1d::load(
+                dev,
+                st,
+                &format!("{prefix}.conv1x1"),
+                true,
+                false,
+                1,
+                0,
+                1,
+            )?)
         } else {
             None
         };
@@ -457,7 +548,19 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
         let a1 = alloc_f32(dev, t_in * self.c_in, self.pool.is_some())?;
         {
             let mut enc = dev.begin_batch()?;
-            ops.adain1d_fwd(&mut enc, x.view(), gb1.view(), n1.view(), m1.view(), r1.view(), 1, t_in, self.c_in, true, 1e-5)?;
+            ops.adain1d_fwd(
+                &mut enc,
+                x.view(),
+                gb1.view(),
+                n1.view(),
+                m1.view(),
+                r1.view(),
+                1,
+                t_in,
+                self.c_in,
+                true,
+                1e-5,
+            )?;
             ops.leaky_relu_fwd(&mut enc, n1.view(), a1.view(), t_in * self.c_in, 0.2)?;
             enc.commit_and_wait()?;
         }
@@ -474,7 +577,8 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
                 for k in 0..3 {
                     let to = (ti * 2 + k) as isize - 1;
                     if to >= 0 && (to as usize) < t_up {
-                        let dst = &mut pooled[(to as usize) * self.c_in..(to as usize + 1) * self.c_in];
+                        let dst =
+                            &mut pooled[(to as usize) * self.c_in..(to as usize + 1) * self.c_in];
                         for c in 0..self.c_in {
                             dst[c] += row[c] * pw[c * 3 + k];
                         }
@@ -488,7 +592,11 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
                 x_up.extend_from_slice(sl);
                 x_up.extend_from_slice(sl);
             }
-            (dev.buffer_from_slice(&pooled)?, Some(dev.buffer_from_slice(&x_up)?), t_up)
+            (
+                dev.buffer_from_slice(&pooled)?,
+                Some(dev.buffer_from_slice(&x_up)?),
+                t_up,
+            )
         } else {
             (a1, None, t_in)
         };
@@ -501,7 +609,19 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
         let a2 = alloc_f32(dev, t_out * self.c_out, false)?;
         {
             let mut enc = dev.begin_batch()?;
-            ops.adain1d_fwd(&mut enc, c1.view(), gb2.view(), n2.view(), m2.view(), r2.view(), 1, t_out, self.c_out, true, 1e-5)?;
+            ops.adain1d_fwd(
+                &mut enc,
+                c1.view(),
+                gb2.view(),
+                n2.view(),
+                m2.view(),
+                r2.view(),
+                1,
+                t_out,
+                self.c_out,
+                true,
+                1e-5,
+            )?;
             ops.leaky_relu_fwd(&mut enc, n2.view(), a2.view(), t_out * self.c_out, 0.2)?;
             enc.commit_and_wait()?;
         }
@@ -518,7 +638,15 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
         let out = alloc_f32(dev, t_out * self.c_out, true)?;
         {
             let mut enc = dev.begin_batch()?;
-            ops.axpby(&mut enc, c2.view(), sc_final.view(), out.view(), t_out * self.c_out, FRAC_1_SQRT_2, FRAC_1_SQRT_2)?;
+            ops.axpby(
+                &mut enc,
+                c2.view(),
+                sc_final.view(),
+                out.view(),
+                t_out * self.c_out,
+                FRAC_1_SQRT_2,
+                FRAC_1_SQRT_2,
+            )?;
             enc.commit_and_wait()?;
         }
         Ok((
@@ -557,36 +685,100 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
         let d_scaled = alloc_f32(dev, n_out, false)?;
         {
             let mut enc = dev.begin_batch()?;
-            ops.axpby(&mut enc, dout.view(), dout.view(), d_scaled.view(), n_out, FRAC_1_SQRT_2, 0.0)?;
+            ops.axpby(
+                &mut enc,
+                dout.view(),
+                dout.view(),
+                d_scaled.view(),
+                n_out,
+                FRAC_1_SQRT_2,
+                0.0,
+            )?;
             enc.commit_and_wait()?;
         }
 
-        // Main branch backward: conv2 -> lrelu(0.2) -> norm2 -> conv1 -> (pool_bwd) -> lrelu(0.2) -> norm1
-        let da2 = self.conv2.backward(dev, ops, &cache.col2, &d_scaled, cache.t_out, cache.t_out, update_convs)?;
+        // Main branch backward: conv2 -> lrelu(0.2) -> norm2 -> conv1 -> (pool_bwd) -> lrelu(0.2)
+        // -> norm1
+        let da2 = self.conv2.backward(
+            dev,
+            ops,
+            &cache.col2,
+            &d_scaled,
+            cache.t_out,
+            cache.t_out,
+            update_convs,
+        )?;
         let dn2 = alloc_f32(dev, n_out, false)?;
         let dc1 = alloc_f32(dev, n_out, false)?;
         let dgb2 = alloc_f32(dev, 2 * self.c_out, false)?;
         {
             let mut enc = dev.begin_batch()?;
-            ops.leaky_relu_bwd(&mut enc, cache.n2.view(), da2.view(), dn2.view(), n_out, 0.2)?;
-            ops.adain1d_bwd(&mut enc, cache.c1.view(), cache.gb2.view(), cache.m2.view(), cache.r2.view(), dn2.view(), dc1.view(), dgb2.view(), 1, cache.t_out, self.c_out, true, 1e-5)?;
+            ops.leaky_relu_bwd(
+                &mut enc,
+                cache.n2.view(),
+                da2.view(),
+                dn2.view(),
+                n_out,
+                0.2,
+            )?;
+            ops.adain1d_bwd(
+                &mut enc,
+                cache.c1.view(),
+                cache.gb2.view(),
+                cache.m2.view(),
+                cache.r2.view(),
+                dn2.view(),
+                dc1.view(),
+                dgb2.view(),
+                1,
+                cache.t_out,
+                self.c_out,
+                true,
+                1e-5,
+            )?;
             enc.commit_and_wait()?;
         }
-        if let Some(ds2) = self.norm2_fc.backward(dev, ops, s_buf, &dgb2, 1, ds_acc.is_some())?
+        if let Some(ds2) = self
+            .norm2_fc
+            .backward(dev, ops, s_buf, &dgb2, 1, ds_acc.is_some())?
             && let Some(acc) = ds_acc
         {
             let mut enc = dev.begin_batch()?;
-            ops.axpby(&mut enc, acc.view(), ds2.view(), acc.view(), STYLE_D, 1.0, 1.0)?;
+            ops.axpby(
+                &mut enc,
+                acc.view(),
+                ds2.view(),
+                acc.view(),
+                STYLE_D,
+                1.0,
+                1.0,
+            )?;
             enc.commit_and_wait()?;
         }
-        let dx_mid = self.conv1.backward(dev, ops, &cache.col1, &dc1, cache.t_out, cache.t_out, update_convs)?;
+        let dx_mid = self.conv1.backward(
+            dev,
+            ops,
+            &cache.col1,
+            &dc1,
+            cache.t_out,
+            cache.t_out,
+            update_convs,
+        )?;
 
         let da1 = if let Some((pw, _)) = &self.pool {
             // Exact adjoint of depthwise ConvTranspose1d(k=3, s=2, pad=1, out_pad=1)
             let dx_mid_host = alloc_f32(dev, cache.t_out * self.c_in, true)?;
             {
                 let mut enc = dev.begin_batch()?;
-                ops.axpby(&mut enc, dx_mid.view(), dx_mid.view(), dx_mid_host.view(), cache.t_out * self.c_in, 1.0, 0.0)?;
+                ops.axpby(
+                    &mut enc,
+                    dx_mid.view(),
+                    dx_mid.view(),
+                    dx_mid_host.view(),
+                    cache.t_out * self.c_in,
+                    1.0,
+                    0.0,
+                )?;
                 enc.commit_and_wait()?;
             }
             let dm: Vec<f32> = dx_mid_host.to_vec()?;
@@ -615,20 +807,52 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
         {
             let mut enc = dev.begin_batch()?;
             ops.leaky_relu_bwd(&mut enc, cache.n1.view(), da1.view(), dn1.view(), n_in, 0.2)?;
-            ops.adain1d_bwd(&mut enc, x.view(), cache.gb1.view(), cache.m1.view(), cache.r1.view(), dn1.view(), dx_main.view(), dgb1.view(), 1, cache.t_in, self.c_in, true, 1e-5)?;
+            ops.adain1d_bwd(
+                &mut enc,
+                x.view(),
+                cache.gb1.view(),
+                cache.m1.view(),
+                cache.r1.view(),
+                dn1.view(),
+                dx_main.view(),
+                dgb1.view(),
+                1,
+                cache.t_in,
+                self.c_in,
+                true,
+                1e-5,
+            )?;
             enc.commit_and_wait()?;
         }
-        if let Some(ds1) = self.norm1_fc.backward(dev, ops, s_buf, &dgb1, 1, ds_acc.is_some())?
+        if let Some(ds1) = self
+            .norm1_fc
+            .backward(dev, ops, s_buf, &dgb1, 1, ds_acc.is_some())?
             && let Some(acc) = ds_acc
         {
             let mut enc = dev.begin_batch()?;
-            ops.axpby(&mut enc, acc.view(), ds1.view(), acc.view(), STYLE_D, 1.0, 1.0)?;
+            ops.axpby(
+                &mut enc,
+                acc.view(),
+                ds1.view(),
+                acc.view(),
+                STYLE_D,
+                1.0,
+                1.0,
+            )?;
             enc.commit_and_wait()?;
         }
 
         // Shortcut branch backward
         let dsc_up = if let (Some(c1x1), Some(col_sc)) = (&self.conv1x1, &cache.col_sc) {
-            c1x1.backward(dev, ops, col_sc, &d_scaled, cache.t_out, cache.t_out, update_convs)?
+            c1x1.backward(
+                dev,
+                ops,
+                col_sc,
+                &d_scaled,
+                cache.t_out,
+                cache.t_out,
+                update_convs,
+            )?
         } else {
             d_scaled
         };
@@ -636,14 +860,23 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
             let dsc_host = alloc_f32(dev, cache.t_out * self.c_in, true)?;
             {
                 let mut enc = dev.begin_batch()?;
-                ops.axpby(&mut enc, dsc_up.view(), dsc_up.view(), dsc_host.view(), cache.t_out * self.c_in, 1.0, 0.0)?;
+                ops.axpby(
+                    &mut enc,
+                    dsc_up.view(),
+                    dsc_up.view(),
+                    dsc_host.view(),
+                    cache.t_out * self.c_in,
+                    1.0,
+                    0.0,
+                )?;
                 enc.commit_and_wait()?;
             }
             let dh: Vec<f32> = dsc_host.to_vec()?;
             let mut sum2 = vec![0.0f32; n_in];
             for ti in 0..cache.t_in {
                 for c in 0..self.c_in {
-                    sum2[ti * self.c_in + c] = dh[(ti * 2) * self.c_in + c] + dh[(ti * 2 + 1) * self.c_in + c];
+                    sum2[ti * self.c_in + c] =
+                        dh[(ti * 2) * self.c_in + c] + dh[(ti * 2 + 1) * self.c_in + c];
                 }
             }
             dev.buffer_from_slice(&sum2)?
@@ -654,7 +887,15 @@ impl<B: Backend> TrainAdainResBlk1d<B> {
         let dx = alloc_f32(dev, n_in, true)?;
         {
             let mut enc = dev.begin_batch()?;
-            ops.axpby(&mut enc, dx_main.view(), dx_sc.view(), dx.view(), n_in, 1.0, 1.0)?;
+            ops.axpby(
+                &mut enc,
+                dx_main.view(),
+                dx_sc.view(),
+                dx.view(),
+                n_in,
+                1.0,
+                1.0,
+            )?;
             enc.commit_and_wait()?;
         }
         Ok(dx)
@@ -716,16 +957,46 @@ impl<B: Backend> TrainAdaInResBlock1<B> {
         let mut convs1 = Vec::with_capacity(3);
         let mut convs2 = Vec::with_capacity(3);
         for (i, &dil) in dils.iter().enumerate() {
-            adain1.push(TrainLinear::load(dev, st, &format!("{prefix}.adain1.{i}.fc"), STYLE_D, 2 * c)?);
-            adain2.push(TrainLinear::load(dev, st, &format!("{prefix}.adain2.{i}.fc"), STYLE_D, 2 * c)?);
+            adain1.push(TrainLinear::load(
+                dev,
+                st,
+                &format!("{prefix}.adain1.{i}.fc"),
+                STYLE_D,
+                2 * c,
+            )?);
+            adain2.push(TrainLinear::load(
+                dev,
+                st,
+                &format!("{prefix}.adain2.{i}.fc"),
+                STYLE_D,
+                2 * c,
+            )?);
             let (_, a1) = read_f32_tensor(st, &format!("{prefix}.alpha1.{i}"))?;
             let (_, a2) = read_f32_tensor(st, &format!("{prefix}.alpha2.{i}"))?;
             alpha1.push(dev.buffer_from_slice(&a1)?);
             alpha2.push(dev.buffer_from_slice(&a2)?);
             let pad1 = (k * dil - dil) / 2;
             let pad2 = (k - 1) / 2;
-            convs1.push(TrainConv1d::load(dev, st, &format!("{prefix}.convs1.{i}"), true, true, 1, pad1, dil)?);
-            convs2.push(TrainConv1d::load(dev, st, &format!("{prefix}.convs2.{i}"), true, true, 1, pad2, 1)?);
+            convs1.push(TrainConv1d::load(
+                dev,
+                st,
+                &format!("{prefix}.convs1.{i}"),
+                true,
+                true,
+                1,
+                pad1,
+                dil,
+            )?);
+            convs2.push(TrainConv1d::load(
+                dev,
+                st,
+                &format!("{prefix}.convs2.{i}"),
+                true,
+                true,
+                1,
+                pad2,
+                1,
+            )?);
         }
         Ok(Self {
             adain1,
@@ -778,7 +1049,15 @@ impl<B: Backend> TrainAdaInResBlock1<B> {
         let mut x = alloc_f32(dev, n, false)?;
         {
             let mut enc = dev.begin_batch()?;
-            ops.axpby(&mut enc, x_init.view(), x_init.view(), x.view(), n, 1.0, 0.0)?;
+            ops.axpby(
+                &mut enc,
+                x_init.view(),
+                x_init.view(),
+                x.view(),
+                n,
+                1.0,
+                0.0,
+            )?;
             enc.commit_and_wait()?;
         }
         let mut caches = Vec::with_capacity(3);
@@ -792,8 +1071,28 @@ impl<B: Backend> TrainAdaInResBlock1<B> {
             {
                 let mut enc = dev.begin_batch()?;
                 ops.axpby(&mut enc, x.view(), x.view(), x_in.view(), n, 1.0, 0.0)?;
-                ops.adain1d_fwd(&mut enc, x_in.view(), gb1.view(), xt1.view(), m1.view(), r1.view(), 1, t_len, self.c, true, 1e-5)?;
-                ops.snake1d_fwd(&mut enc, xt1.view(), self.alpha1[i].view(), xt2.view(), t_len, self.c, 0.0)?;
+                ops.adain1d_fwd(
+                    &mut enc,
+                    x_in.view(),
+                    gb1.view(),
+                    xt1.view(),
+                    m1.view(),
+                    r1.view(),
+                    1,
+                    t_len,
+                    self.c,
+                    true,
+                    1e-5,
+                )?;
+                ops.snake1d_fwd(
+                    &mut enc,
+                    xt1.view(),
+                    self.alpha1[i].view(),
+                    xt2.view(),
+                    t_len,
+                    self.c,
+                    0.0,
+                )?;
                 enc.commit_and_wait()?;
             }
             let (col1, out_c1, _) = self.convs1[i].forward(dev, ops, &xt2, t_len, false)?;
@@ -805,15 +1104,43 @@ impl<B: Backend> TrainAdaInResBlock1<B> {
             let yt2 = alloc_f32(dev, n, false)?;
             {
                 let mut enc = dev.begin_batch()?;
-                ops.adain1d_fwd(&mut enc, out_c1.view(), gb2.view(), yt1.view(), m2.view(), r2.view(), 1, t_len, self.c, true, 1e-5)?;
-                ops.snake1d_fwd(&mut enc, yt1.view(), self.alpha2[i].view(), yt2.view(), t_len, self.c, 0.0)?;
+                ops.adain1d_fwd(
+                    &mut enc,
+                    out_c1.view(),
+                    gb2.view(),
+                    yt1.view(),
+                    m2.view(),
+                    r2.view(),
+                    1,
+                    t_len,
+                    self.c,
+                    true,
+                    1e-5,
+                )?;
+                ops.snake1d_fwd(
+                    &mut enc,
+                    yt1.view(),
+                    self.alpha2[i].view(),
+                    yt2.view(),
+                    t_len,
+                    self.c,
+                    0.0,
+                )?;
                 enc.commit_and_wait()?;
             }
             let (col2, out_c2, _) = self.convs2[i].forward(dev, ops, &yt2, t_len, false)?;
             let x_next = alloc_f32(dev, n, false)?;
             {
                 let mut enc = dev.begin_batch()?;
-                ops.axpby(&mut enc, x_in.view(), out_c2.view(), x_next.view(), n, 1.0, 1.0)?;
+                ops.axpby(
+                    &mut enc,
+                    x_in.view(),
+                    out_c2.view(),
+                    x_next.view(),
+                    n,
+                    1.0,
+                    1.0,
+                )?;
                 enc.commit_and_wait()?;
             }
             x = x_next;
@@ -855,40 +1182,127 @@ impl<B: Backend> TrainAdaInResBlock1<B> {
         let dummy_dalpha = alloc_f32(dev, self.c, false)?;
         for i in (0..3).rev() {
             let ca = &caches[i];
-            let dyt2 = self.convs2[i].backward(dev, ops, &ca.col2, &dx, t_len, t_len, self.train_convs)?;
+            let dyt2 =
+                self.convs2[i].backward(dev, ops, &ca.col2, &dx, t_len, t_len, self.train_convs)?;
             let dyt1 = alloc_f32(dev, n, false)?;
             let dout_c1 = alloc_f32(dev, n, false)?;
             let dgb2 = alloc_f32(dev, 2 * self.c, false)?;
             {
                 let mut enc = dev.begin_batch()?;
-                ops.snake1d_bwd(&mut enc, ca.yt1.view(), self.alpha2[i].view(), dyt2.view(), dyt1.view(), dummy_dalpha.view(), t_len, self.c, 0.0, 0.0, 0.0)?;
-                ops.adain1d_bwd(&mut enc, ca.out_c1.view(), ca.gb2.view(), ca.m2.view(), ca.r2.view(), dyt1.view(), dout_c1.view(), dgb2.view(), 1, t_len, self.c, true, 1e-5)?;
+                ops.snake1d_bwd(
+                    &mut enc,
+                    ca.yt1.view(),
+                    self.alpha2[i].view(),
+                    dyt2.view(),
+                    dyt1.view(),
+                    dummy_dalpha.view(),
+                    t_len,
+                    self.c,
+                    0.0,
+                    0.0,
+                    0.0,
+                )?;
+                ops.adain1d_bwd(
+                    &mut enc,
+                    ca.out_c1.view(),
+                    ca.gb2.view(),
+                    ca.m2.view(),
+                    ca.r2.view(),
+                    dyt1.view(),
+                    dout_c1.view(),
+                    dgb2.view(),
+                    1,
+                    t_len,
+                    self.c,
+                    true,
+                    1e-5,
+                )?;
                 enc.commit_and_wait()?;
             }
-            if let Some(ds2) = self.adain2[i].backward(dev, ops, s_buf, &dgb2, 1, ds_acc.is_some())?
+            if let Some(ds2) =
+                self.adain2[i].backward(dev, ops, s_buf, &dgb2, 1, ds_acc.is_some())?
                 && let Some(acc) = ds_acc
             {
                 let mut enc = dev.begin_batch()?;
-                ops.axpby(&mut enc, acc.view(), ds2.view(), acc.view(), STYLE_D, 1.0, 1.0)?;
+                ops.axpby(
+                    &mut enc,
+                    acc.view(),
+                    ds2.view(),
+                    acc.view(),
+                    STYLE_D,
+                    1.0,
+                    1.0,
+                )?;
                 enc.commit_and_wait()?;
             }
 
-            let dxt2 = self.convs1[i].backward(dev, ops, &ca.col1, &dout_c1, t_len, t_len, self.train_convs)?;
+            let dxt2 = self.convs1[i].backward(
+                dev,
+                ops,
+                &ca.col1,
+                &dout_c1,
+                t_len,
+                t_len,
+                self.train_convs,
+            )?;
             let dxt1 = alloc_f32(dev, n, false)?;
             let dx_branch = alloc_f32(dev, n, false)?;
             let dgb1 = alloc_f32(dev, 2 * self.c, false)?;
             {
                 let mut enc = dev.begin_batch()?;
-                ops.snake1d_bwd(&mut enc, ca.xt1.view(), self.alpha1[i].view(), dxt2.view(), dxt1.view(), dummy_dalpha.view(), t_len, self.c, 0.0, 0.0, 0.0)?;
-                ops.adain1d_bwd(&mut enc, ca.x_in.view(), ca.gb1.view(), ca.m1.view(), ca.r1.view(), dxt1.view(), dx_branch.view(), dgb1.view(), 1, t_len, self.c, true, 1e-5)?;
-                ops.axpby(&mut enc, dx.view(), dx_branch.view(), dx.view(), n, 1.0, 1.0)?;
+                ops.snake1d_bwd(
+                    &mut enc,
+                    ca.xt1.view(),
+                    self.alpha1[i].view(),
+                    dxt2.view(),
+                    dxt1.view(),
+                    dummy_dalpha.view(),
+                    t_len,
+                    self.c,
+                    0.0,
+                    0.0,
+                    0.0,
+                )?;
+                ops.adain1d_bwd(
+                    &mut enc,
+                    ca.x_in.view(),
+                    ca.gb1.view(),
+                    ca.m1.view(),
+                    ca.r1.view(),
+                    dxt1.view(),
+                    dx_branch.view(),
+                    dgb1.view(),
+                    1,
+                    t_len,
+                    self.c,
+                    true,
+                    1e-5,
+                )?;
+                ops.axpby(
+                    &mut enc,
+                    dx.view(),
+                    dx_branch.view(),
+                    dx.view(),
+                    n,
+                    1.0,
+                    1.0,
+                )?;
                 enc.commit_and_wait()?;
             }
-            if let Some(ds1) = self.adain1[i].backward(dev, ops, s_buf, &dgb1, 1, ds_acc.is_some())?
+            if let Some(ds1) =
+                self.adain1[i].backward(dev, ops, s_buf, &dgb1, 1, ds_acc.is_some())?
                 && let Some(acc) = ds_acc
             {
                 let mut enc = dev.begin_batch()?;
-                ops.axpby(&mut enc, acc.view(), ds1.view(), acc.view(), STYLE_D, 1.0, 1.0)?;
+                ops.axpby(
+                    &mut enc,
+                    acc.view(),
+                    ds1.view(),
+                    acc.view(),
+                    STYLE_D,
+                    1.0,
+                    1.0,
+                )?;
                 enc.commit_and_wait()?;
             }
         }
@@ -934,7 +1348,11 @@ impl Stft20 {
                 dft_sin[k][n] = ang.sin();
             }
         }
-        Self { win20, dft_cos, dft_sin }
+        Self {
+            win20,
+            dft_cos,
+            dft_sin,
+        }
     }
 
     fn stft_mag_phase(&self, wav: &[f32]) -> Vec<f32> {
@@ -1013,7 +1431,13 @@ impl Stft20 {
     }
 
     /// Exact adjoint backward `d_wav[out_len] -> d_spec_raw[n_frames, 22]`.
-    fn istft_bwd(&self, spec_raw: &[f32], win_acc: &[f32], d_wav: &[f32], n_frames: usize) -> Vec<f32> {
+    fn istft_bwd(
+        &self,
+        spec_raw: &[f32],
+        win_acc: &[f32],
+        d_wav: &[f32],
+        n_frames: usize,
+    ) -> Vec<f32> {
         let pad = GEN_NFFT / 2;
         let full_len = (n_frames - 1) * GEN_HOP + GEN_NFFT;
         let mut d_acc = vec![0.0f32; full_len];
@@ -1033,7 +1457,11 @@ impl Stft20 {
                 dw[n] = d_acc[pos + n] * self.win20[n] * inv_n;
             }
             for k in 0..GEN_NFREQ {
-                let mult = if k == 0 || k == GEN_NFREQ - 1 { 1.0 } else { 2.0 };
+                let mult = if k == 0 || k == GEN_NFREQ - 1 {
+                    1.0
+                } else {
+                    2.0
+                };
                 let mut d_re = 0.0f32;
                 let mut d_im = 0.0f32;
                 for n in 0..GEN_NFFT {
@@ -1075,7 +1503,9 @@ fn export_weight_norm_dim0(
         }
         g[o] = n2.sqrt().max(1e-12) as f32;
     }
-    let g_shape: Vec<usize> = std::iter::once(d0).chain(std::iter::repeat_n(1, shape.len() - 1)).collect();
+    let g_shape: Vec<usize> = std::iter::once(d0)
+        .chain(std::iter::repeat_n(1, shape.len() - 1))
+        .collect();
     map.insert(format!("{prefix}.weight_g"), (g_shape, g));
     map.insert(format!("{prefix}.weight_v"), (shape.to_vec(), w.to_vec()));
 }
@@ -1109,7 +1539,8 @@ fn bridge_f0_dropouts(f0: &mut [f32]) {
     for i in 1..n.saturating_sub(1) {
         if orig[i] <= 10.0 {
             // 1-frame gap
-            if orig[i - 1] > 50.0 && orig[i + 1] > 50.0 && (orig[i - 1] - orig[i + 1]).abs() < 55.0 {
+            if orig[i - 1] > 50.0 && orig[i + 1] > 50.0 && (orig[i - 1] - orig[i + 1]).abs() < 55.0
+            {
                 f0[i] = 0.5 * (orig[i - 1] + orig[i + 1]);
             } else if i + 2 < n
                 && orig[i - 1] > 50.0
@@ -1124,7 +1555,13 @@ fn bridge_f0_dropouts(f0: &mut [f32]) {
     }
 }
 
-fn compute_har_80hz(f0_80hz: &[f32], source_w: &[f32; 9], source_b: f32, stft: &Stft20, rng: &mut StdRng) -> Vec<f32> {
+fn compute_har_80hz(
+    f0_80hz: &[f32],
+    source_w: &[f32; 9],
+    source_b: f32,
+    stft: &Stft20,
+    rng: &mut StdRng,
+) -> Vec<f32> {
     let t_f0 = f0_80hz.len();
     let n_wav = t_f0 * GEN_UPSAMPLE_TOTAL;
     let mut rand_ini = [0.0f32; 9];
@@ -1249,7 +1686,9 @@ fn export_merged_model(
 
     let mut owned: BTreeMap<String, (Vec<usize>, Vec<u8>)> = BTreeMap::new();
     for name in base_st.names() {
-        let tv = base_st.tensor(name).map_err(|e| AudioTrainError::SafeTensors(format!("{e}")))?;
+        let tv = base_st
+            .tensor(name)
+            .map_err(|e| AudioTrainError::SafeTensors(format!("{e}")))?;
         owned.insert(name.to_string(), (tv.shape().to_vec(), tv.data().to_vec()));
     }
     for (k, (sh, vals)) in updates {
@@ -1285,7 +1724,9 @@ pub fn run_kokoro_training<B: TrainBackend>(
 ) -> Result<PathBuf> {
     std::fs::create_dir_all(&cfg.out_dir)?;
     if cfg.fixed_style_256.len() != 256 {
-        return Err(AudioTrainError::InvalidArg("fixed_style_256 must have length 256".into()));
+        return Err(AudioTrainError::InvalidArg(
+            "fixed_style_256 must have length 256".into(),
+        ));
     }
     let ops = dev.load_audio_ops()?;
     let base_bytes = std::fs::read(&cfg.base_model)?;
@@ -1327,9 +1768,14 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 }
                 // Loudness-match active waveform RMS to Kokoro's ~0.065 reference scale so all
                 // datasets align cleanly with frozen `predictor.N` without clipping.
-                let rms = (wav_gt.iter().map(|&x| x * x).sum::<f32>() / wav_gt.len().max(1) as f32).sqrt();
+                let rms = (wav_gt.iter().map(|&x| x * x).sum::<f32>() / wav_gt.len().max(1) as f32)
+                    .sqrt();
                 if rms > 1e-4 {
-                    let post_peak = wav_gt.iter().map(|x| x.abs()).fold(0.0f32, f32::max).max(1e-5);
+                    let post_peak = wav_gt
+                        .iter()
+                        .map(|x| x.abs())
+                        .fold(0.0f32, f32::max)
+                        .max(1e-5);
                     let gain = (0.065 / rms).clamp(0.35, 3.5).min(0.95 / post_peak);
                     for v in &mut wav_gt {
                         *v *= gain;
@@ -1358,7 +1804,9 @@ pub fn run_kokoro_training<B: TrainBackend>(
         }
     }
     if cached.is_empty() {
-        return Err(AudioTrainError::InvalidArg("no valid aligned examples for Kokoro training".into()));
+        return Err(AudioTrainError::InvalidArg(
+            "no valid aligned examples for Kokoro training".into(),
+        ));
     }
 
     // Build weighted sampling CDF
@@ -1381,19 +1829,28 @@ pub fn run_kokoro_training<B: TrainBackend>(
     // ========================================================================
     if cfg.s1_steps > 0 {
         on_log(&format!(
-            "[kokoro-train] Stage 1: ProsodyPredictor adaptation ({} steps, lr={:.1e}, voiced-F0 + frozen N)...",
+            "[kokoro-train] Stage 1: ProsodyPredictor adaptation ({} steps, lr={:.1e}, voiced-F0 \
+             + frozen N)...",
             cfg.s1_steps, cfg.s1_lr
         ));
         let s_pr_buf = dev.buffer_from_slice(&cfg.fixed_style_256[STYLE_D..2 * STYLE_D])?;
-        let dur_proj = TrainLinear::load(dev.as_ref(), &st, "predictor.duration_proj.linear_layer", 512, 50)?;
+        let dur_proj = TrainLinear::load(
+            dev.as_ref(),
+            &st,
+            "predictor.duration_proj.linear_layer",
+            512,
+            50,
+        )?;
         let f0_blks = [
             TrainAdainResBlk1d::load(dev.as_ref(), &st, "predictor.F0.0", 512, 512, false)?,
             TrainAdainResBlk1d::load(dev.as_ref(), &st, "predictor.F0.1", 512, 256, true)?,
             TrainAdainResBlk1d::load(dev.as_ref(), &st, "predictor.F0.2", 256, 256, false)?,
         ];
-        let f0_proj = TrainConv1d::load(dev.as_ref(), &st, "predictor.F0_proj", false, true, 1, 0, 1)?;
+        let f0_proj =
+            TrainConv1d::load(dev.as_ref(), &st, "predictor.F0_proj", false, true, 1, 0, 1)?;
 
-        // Pre-cache base F0 predictions once so unvoiced consonants remain anchored to pristine 0 Hz
+        // Pre-cache base F0 predictions once so unvoiced consonants remain anchored to pristine 0
+        // Hz
         let mut f0_base_cache: Vec<Vec<f32>> = Vec::with_capacity(cached.len());
         for it in &cached {
             let l = it.l_frames;
@@ -1408,7 +1865,9 @@ pub fn run_kokoro_training<B: TrainBackend>(
         let mut dur_refs: Vec<&GpuParam<B>> = Vec::new();
         dur_proj.collect_params(&mut dur_refs);
         let mut f0_refs: Vec<&GpuParam<B>> = Vec::new();
-        for b in &f0_blks { b.collect_params(&mut f0_refs); }
+        for b in &f0_blks {
+            b.collect_params(&mut f0_refs);
+        }
         f0_proj.collect_params(&mut f0_refs);
         let opt_dur = DeviceAdamWWorkspace::new(dev.as_ref(), dur_refs.len())?;
         let opt_f0 = DeviceAdamWWorkspace::new(dev.as_ref(), f0_refs.len())?;
@@ -1448,9 +1907,20 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 }
                 let diff = pred - it.dur_gt[t];
                 dur_loss += f64::from(diff.abs());
-                // Protect final sentence tokens against premature clipping when pred > gt (shrinking)
-                let tail_guard = if t + 4 >= t_tok && diff > 0.0 { 0.10f32 } else { 1.0f32 };
-                let g = tail_guard * (if diff.abs() < 0.5 { diff / 0.5 } else { diff.signum() }) / t_tok as f32;
+                // Protect final sentence tokens against premature clipping when pred > gt
+                // (shrinking)
+                let tail_guard = if t + 4 >= t_tok && diff > 0.0 {
+                    0.10f32
+                } else {
+                    1.0f32
+                };
+                let g = tail_guard
+                    * (if diff.abs() < 0.5 {
+                        diff / 0.5
+                    } else {
+                        diff.signum()
+                    })
+                    / t_tok as f32;
                 for k in 0..50 {
                     d_logits[t * 50 + k] = g * sigs[k] * (1.0 - sigs[k]);
                 }
@@ -1477,16 +1947,25 @@ pub fn run_kokoro_training<B: TrainBackend>(
                     let diff = f0_pred[i] - it.f0_gt[i];
                     f0_v_loss += f64::from(diff.abs());
                     f0_v_cnt += 1;
-                    let g = if diff.abs() < 8.0 { diff / 8.0 } else { diff.signum() };
+                    let g = if diff.abs() < 8.0 {
+                        diff / 8.0
+                    } else {
+                        diff.signum()
+                    };
                     d_f0[i] += 0.04 * g / (2 * l) as f32;
-                    // First-derivative pitch slope loss (df0, weight 2.0x) for natural sentence melody
+                    // First-derivative pitch slope loss (df0, weight 2.0x) for natural sentence
+                    // melody
                     if i > 0 && is_voiced_i(i - 1) {
                         let dpred = f0_pred[i] - f0_pred[i - 1];
                         let dgt = it.f0_gt[i] - it.f0_gt[i - 1];
                         let dd = dpred - dgt;
                         df0_loss += f64::from(dd.abs());
                         df0_cnt += 1;
-                        let gd = if dd.abs() < 4.0 { dd / 4.0 } else { dd.signum() };
+                        let gd = if dd.abs() < 4.0 {
+                            dd / 4.0
+                        } else {
+                            dd.signum()
+                        };
                         let s_df0 = 0.08 * gd / (2 * l) as f32;
                         d_f0[i] += s_df0;
                         d_f0[i - 1] -= s_df0;
@@ -1495,24 +1974,56 @@ pub fn run_kokoro_training<B: TrainBackend>(
                     let diff = f0_pred[i] - f0_base[i];
                     uv_loss += f64::from(diff.abs());
                     uv_cnt += 1;
-                    let g = if diff.abs() < 2.0 { diff / 2.0 } else { diff.signum() };
+                    let g = if diff.abs() < 2.0 {
+                        diff / 2.0
+                    } else {
+                        diff.signum()
+                    };
                     d_f0[i] += 0.04 * g / (2 * l) as f32;
                 }
             }
             let _ = (df0_loss, df0_cnt);
             let d_f0_buf = dev.buffer_from_slice(&d_f0)?;
-            let df0_h2 = f0_proj.backward(dev.as_ref(), &ops, &f0_col, &d_f0_buf, 2 * l, 2 * l, true)?;
-            let df0_h1 = f0_blks[2].backward(dev.as_ref(), &ops, &f0_h1, &s_pr_buf, &df0_h2, &fc2)?;
-            let df0_h0 = f0_blks[1].backward(dev.as_ref(), &ops, &f0_h0, &s_pr_buf, &df0_h1, &fc1)?;
-            let _ = f0_blks[0].backward(dev.as_ref(), &ops, &shared_buf, &s_pr_buf, &df0_h0, &fc0)?;
+            let df0_h2 =
+                f0_proj.backward(dev.as_ref(), &ops, &f0_col, &d_f0_buf, 2 * l, 2 * l, true)?;
+            let df0_h1 =
+                f0_blks[2].backward(dev.as_ref(), &ops, &f0_h1, &s_pr_buf, &df0_h2, &fc2)?;
+            let df0_h0 =
+                f0_blks[1].backward(dev.as_ref(), &ops, &f0_h0, &s_pr_buf, &df0_h1, &fc1)?;
+            let _ =
+                f0_blks[0].backward(dev.as_ref(), &ops, &shared_buf, &s_pr_buf, &df0_h0, &fc0)?;
 
-            // AdamW step (dur_proj gets 6.0x LR for crisp cadence with tail_guard protecting endings)
+            // AdamW step (dur_proj gets 6.0x LR for crisp cadence with tail_guard protecting
+            // endings)
             let lr_f0 = cfg.s1_lr * cosine_lr(step, cfg.s1_steps, cfg.s1_steps.min(40), 0.1);
-            let lr_dur = (cfg.s1_lr * 6.0) * cosine_lr(step, cfg.s1_steps, cfg.s1_steps.min(40), 0.1);
+            let lr_dur =
+                (cfg.s1_lr * 6.0) * cosine_lr(step, cfg.s1_steps, cfg.s1_steps.min(40), 0.1);
             {
                 let mut enc = dev.begin_batch()?;
-                opt_dur.encode_step(&mut enc, &ops, &dur_refs, (step + 1) as u64, lr_dur, 0.9, 0.99, 1e-8, 1e-4, 5.0)?;
-                opt_f0.encode_step(&mut enc, &ops, &f0_refs, (step + 1) as u64, lr_f0, 0.9, 0.99, 1e-8, 1e-4, 5.0)?;
+                opt_dur.encode_step(
+                    &mut enc,
+                    &ops,
+                    &dur_refs,
+                    (step + 1) as u64,
+                    lr_dur,
+                    0.9,
+                    0.99,
+                    1e-8,
+                    1e-4,
+                    5.0,
+                )?;
+                opt_f0.encode_step(
+                    &mut enc,
+                    &ops,
+                    &f0_refs,
+                    (step + 1) as u64,
+                    lr_f0,
+                    0.9,
+                    0.99,
+                    1e-8,
+                    1e-4,
+                    5.0,
+                )?;
                 enc.commit_and_wait()?;
             }
 
@@ -1522,7 +2033,8 @@ pub fn run_kokoro_training<B: TrainBackend>(
             log_cnt += 1;
             if (step + 1) % cfg.log_every == 0 || step + 1 == cfg.s1_steps {
                 on_log(&format!(
-                    "[S1 step {:4}/{}] dur_mae={:.3} voiced_f0_mae={:.2}Hz uv_anchor_mae={:.2}Hz lr={:.2e}",
+                    "[S1 step {:4}/{}] dur_mae={:.3} voiced_f0_mae={:.2}Hz uv_anchor_mae={:.2}Hz \
+                     lr={:.2e}",
                     step + 1,
                     cfg.s1_steps,
                     loss_dur_acc / log_cnt as f64,
@@ -1538,11 +2050,16 @@ pub fn run_kokoro_training<B: TrainBackend>(
         }
 
         dur_proj.export(&mut updates)?;
-        for b in &f0_blks { b.export(&mut updates)?; }
+        for b in &f0_blks {
+            b.export(&mut updates)?;
+        }
         f0_proj.export(&mut updates)?;
         let s1_path = cfg.out_dir.join("kokoro_s1.safetensors");
         export_merged_model(&cfg.base_model, &updates, &s1_path)?;
-        on_log(&format!("[kokoro-train] exported Stage 1 checkpoint -> {}", s1_path.display()));
+        on_log(&format!(
+            "[kokoro-train] exported Stage 1 checkpoint -> {}",
+            s1_path.display()
+        ));
     }
 
     // ========================================================================
@@ -1550,15 +2067,23 @@ pub fn run_kokoro_training<B: TrainBackend>(
     // ========================================================================
     if cfg.s2_steps > 0 {
         on_log(&format!(
-            "[kokoro-train] Stage 2: Decoder voice reconstruction ({} steps, lr={:.1e}, adain_only={}, gen_s0={}, gen_all={}, ema={:.3})...",
-            cfg.s2_steps, cfg.s2_lr, cfg.adain_only, cfg.train_gen_stage0, cfg.train_gen_convs, cfg.ema_decay
+            "[kokoro-train] Stage 2: Decoder voice reconstruction ({} steps, lr={:.1e}, \
+             adain_only={}, gen_s0={}, gen_all={}, ema={:.3})...",
+            cfg.s2_steps,
+            cfg.s2_lr,
+            cfg.adain_only,
+            cfg.train_gen_stage0,
+            cfg.train_gen_convs,
+            cfg.ema_decay
         ));
         let s_ac_init = cfg.fixed_style_256[..STYLE_D].to_vec();
         let s_ac_param = GpuParam::new(dev.as_ref(), "s_ac", vec![STYLE_D], &s_ac_init, false)?;
         let f0_conv = TrainConv1d::load(dev.as_ref(), &st, "decoder.F0_conv", true, true, 2, 1, 1)?;
         let n_conv = TrainConv1d::load(dev.as_ref(), &st, "decoder.N_conv", true, true, 2, 1, 1)?;
-        let asr_res_conv = TrainConv1d::load(dev.as_ref(), &st, "decoder.asr_res.0", true, true, 1, 0, 1)?;
-        let encode = TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.encode", 514, 1024, false)?;
+        let asr_res_conv =
+            TrainConv1d::load(dev.as_ref(), &st, "decoder.asr_res.0", true, true, 1, 0, 1)?;
+        let encode =
+            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.encode", 514, 1024, false)?;
         let decodes = [
             TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.0", 1090, 1024, false)?,
             TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.1", 1090, 1024, false)?,
@@ -1566,36 +2091,88 @@ pub fn run_kokoro_training<B: TrainBackend>(
             TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.3", 1090, 512, true)?,
         ];
 
-        // Generator (frozen ups/noise_convs/conv_post by default; AdaIN style layers always trainable!)
+        // Generator (frozen ups/noise_convs/conv_post by default; AdaIN style layers always
+        // trainable!)
         let (_, sw_vec) = read_f32_tensor(&st, "decoder.generator.m_source.l_linear.weight")?;
         let (_, sb_vec) = read_f32_tensor(&st, "decoder.generator.m_source.l_linear.bias")?;
         let mut source_w = [0.0f32; 9];
         source_w.copy_from_slice(&sw_vec[..9]);
         let source_b = sb_vec[0];
 
-        let up_specs = [(512usize, 256usize, 20usize, 10usize, 5usize), (256, 128, 12, 6, 3)];
+        let up_specs = [
+            (512usize, 256usize, 20usize, 10usize, 5usize),
+            (256, 128, 12, 6, 3),
+        ];
         let mut up_w = Vec::with_capacity(2);
         let mut up_b = Vec::with_capacity(2);
         for (i, &(ci, co, k, _, _)) in up_specs.iter().enumerate() {
             let (_, uw) = fold_weight_norm_dim0(&st, &format!("decoder.generator.ups.{i}"))?;
             let (_, ub) = read_f32_tensor(&st, &format!("decoder.generator.ups.{i}.bias"))?;
-            up_w.push(GpuParam::new(dev.as_ref(), format!("up{i}.w"), vec![ci, co, k], &uw, true)?);
-            up_b.push(GpuParam::new(dev.as_ref(), format!("up{i}.b"), vec![co], &ub, false)?);
+            up_w.push(GpuParam::new(
+                dev.as_ref(),
+                format!("up{i}.w"),
+                vec![ci, co, k],
+                &uw,
+                true,
+            )?);
+            up_b.push(GpuParam::new(
+                dev.as_ref(),
+                format!("up{i}.b"),
+                vec![co],
+                &ub,
+                false,
+            )?);
         }
         let noise_convs = [
-            TrainConv1d::load(dev.as_ref(), &st, "decoder.generator.noise_convs.0", false, true, 6, 3, 1)?,
-            TrainConv1d::load(dev.as_ref(), &st, "decoder.generator.noise_convs.1", false, true, 1, 0, 1)?,
+            TrainConv1d::load(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_convs.0",
+                false,
+                true,
+                6,
+                3,
+                1,
+            )?,
+            TrainConv1d::load(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_convs.1",
+                false,
+                true,
+                1,
+                0,
+                1,
+            )?,
         ];
         let train_s0_convs = (cfg.train_gen_stage0 || cfg.train_gen_convs) && !cfg.adain_only;
         let train_s1_convs = cfg.train_gen_convs && !cfg.adain_only;
         let noise_res = [
-            TrainAdaInResBlock1::load(dev.as_ref(), &st, "decoder.generator.noise_res.0", 256, 7, train_s0_convs)?,
-            TrainAdaInResBlock1::load(dev.as_ref(), &st, "decoder.generator.noise_res.1", 128, 11, train_s1_convs)?,
+            TrainAdaInResBlock1::load(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_res.0",
+                256,
+                7,
+                train_s0_convs,
+            )?,
+            TrainAdaInResBlock1::load(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_res.1",
+                128,
+                11,
+                train_s1_convs,
+            )?,
         ];
         let rb_specs = [(256, 3), (256, 7), (256, 11), (128, 3), (128, 7), (128, 11)];
         let mut resblocks = Vec::with_capacity(6);
         for (i, &(c, k)) in rb_specs.iter().enumerate() {
-            let train_c = if i < 3 { train_s0_convs } else { train_s1_convs };
+            let train_c = if i < 3 {
+                train_s0_convs
+            } else {
+                train_s1_convs
+            };
             resblocks.push(TrainAdaInResBlock1::load(
                 dev.as_ref(),
                 &st,
@@ -1605,23 +2182,40 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 train_c,
             )?);
         }
-        let conv_post = TrainConv1d::load(dev.as_ref(), &st, "decoder.generator.conv_post", true, true, 1, 3, 1)?;
+        let conv_post = TrainConv1d::load(
+            dev.as_ref(),
+            &st,
+            "decoder.generator.conv_post",
+            true,
+            true,
+            1,
+            3,
+            1,
+        )?;
         let stft20 = Stft20::new();
 
         // Collect trainable generator/decoder params.
         let mut g_params: Vec<&GpuParam<B>> = Vec::new();
         if cfg.adain_only {
             encode.collect_adain_params(&mut g_params);
-            for d in &decodes { d.collect_adain_params(&mut g_params); }
+            for d in &decodes {
+                d.collect_adain_params(&mut g_params);
+            }
         } else {
             f0_conv.collect_params(&mut g_params);
             n_conv.collect_params(&mut g_params);
             asr_res_conv.collect_params(&mut g_params);
             encode.collect_params(&mut g_params);
-            for d in &decodes { d.collect_params(&mut g_params); }
+            for d in &decodes {
+                d.collect_params(&mut g_params);
+            }
         }
-        for nr in &noise_res { nr.collect_params(&mut g_params); }
-        for rb in &resblocks { rb.collect_params(&mut g_params); }
+        for nr in &noise_res {
+            nr.collect_params(&mut g_params);
+        }
+        for rb in &resblocks {
+            rb.collect_params(&mut g_params);
+        }
         let opt_g = DeviceAdamWWorkspace::new(dev.as_ref(), g_params.len())?;
         let s_params: Vec<&GpuParam<B>> = vec![&s_ac_param];
         let opt_s = DeviceAdamWWorkspace::new(dev.as_ref(), 1)?;
@@ -1642,7 +2236,15 @@ pub fn run_kokoro_training<B: TrainBackend>(
             for (p, eb) in g_params.iter().zip(ema_g.iter()) {
                 ops.axpby(&mut enc, p.w.view(), p.w.view(), eb.view(), p.len, 1.0, 0.0)?;
             }
-            ops.axpby(&mut enc, s_ac_param.w.view(), s_ac_param.w.view(), es.view(), STYLE_D, 1.0, 0.0)?;
+            ops.axpby(
+                &mut enc,
+                s_ac_param.w.view(),
+                s_ac_param.w.view(),
+                es.view(),
+                STYLE_D,
+                1.0,
+                0.0,
+            )?;
             enc.commit_and_wait()?;
             Some(es)
         } else {
@@ -1663,7 +2265,8 @@ pub fn run_kokoro_training<B: TrainBackend>(
         let dws_f = disc.alloc_workspace(dev.as_ref(), 1, WIN_WAV)?;
         let d_wav_buf = alloc_f32(dev.as_ref(), WIN_WAV, true)?;
 
-        let (mut mel_acc, mut spec_acc, mut adv_acc, mut fm_acc, mut dl_acc) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+        let (mut mel_acc, mut spec_acc, mut adv_acc, mut fm_acc, mut dl_acc) =
+            (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
         let mut lcnt = 0usize;
         let grad_accum = cfg.grad_accum.max(1);
         let total_opt_steps = cfg.s2_steps.div_ceil(grad_accum).max(1);
@@ -1672,7 +2275,11 @@ pub fn run_kokoro_training<B: TrainBackend>(
         for step in 0..cfg.s2_steps {
             let it = &cached[pick_idx(&mut rng)];
             let max_s = it.l_frames - WIN_L;
-            let l0 = if max_s > 0 { rng.random_range(0..=max_s) } else { 0 };
+            let l0 = if max_s > 0 {
+                rng.random_range(0..=max_s)
+            } else {
+                0
+            };
 
             let asr_win = &it.asr[l0 * 512..(l0 + WIN_L) * 512];
             let f0_win = &it.f0_gt[l0 * 2..(l0 + WIN_L) * 2];
@@ -1694,9 +2301,11 @@ pub fn run_kokoro_training<B: TrainBackend>(
             let asr_buf = dev.buffer_from_slice(asr_win)?;
             let f0_buf = dev.buffer_from_slice(f0_win)?;
             let n_buf = dev.buffer_from_slice(n_win)?;
-            let (f0_col, f0_ds_b, _) = f0_conv.forward(dev.as_ref(), &ops, &f0_buf, 2 * WIN_L, true)?;
+            let (f0_col, f0_ds_b, _) =
+                f0_conv.forward(dev.as_ref(), &ops, &f0_buf, 2 * WIN_L, true)?;
             let (n_col, n_ds_b, _) = n_conv.forward(dev.as_ref(), &ops, &n_buf, 2 * WIN_L, true)?;
-            let (asr_res_col, asr_res_b, _) = asr_res_conv.forward(dev.as_ref(), &ops, &asr_buf, WIN_L, true)?;
+            let (asr_res_col, asr_res_b, _) =
+                asr_res_conv.forward(dev.as_ref(), &ops, &asr_buf, WIN_L, true)?;
             let f0_ds: Vec<f32> = f0_ds_b.to_vec()?;
             let n_ds: Vec<f32> = n_ds_b.to_vec()?;
             let asr_res: Vec<f32> = asr_res_b.to_vec()?;
@@ -1709,7 +2318,8 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 enc_in.push(n_ds[t]);
             }
             let enc_in_buf = dev.buffer_from_slice(&enc_in)?;
-            let (enc_out, enc_cache) = encode.forward(dev.as_ref(), &ops, &enc_in_buf, WIN_L, &s_ac_buf)?;
+            let (enc_out, enc_cache) =
+                encode.forward(dev.as_ref(), &ops, &enc_in_buf, WIN_L, s_ac_buf)?;
 
             // decode[0..4]
             let mut dec_ins = Vec::with_capacity(4);
@@ -1725,7 +2335,7 @@ pub fn run_kokoro_training<B: TrainBackend>(
                     dec_in.push(n_ds[t]);
                 }
                 let dib = dev.buffer_from_slice(&dec_in)?;
-                let (nx, dc) = d_blk.forward(dev.as_ref(), &ops, &dib, WIN_L, &s_ac_buf)?;
+                let (nx, dc) = d_blk.forward(dev.as_ref(), &ops, &dib, WIN_L, s_ac_buf)?;
                 dec_ins.push(dib);
                 dec_caches.push(dc);
                 cur_x = nx;
@@ -1758,7 +2368,21 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 {
                     let mut enc = dev.begin_batch()?;
                     ops.leaky_relu_fwd(&mut enc, gx.view(), lrelu.view(), t_gx * c_gx, 0.1)?;
-                    ops.conv_transpose_1d_fwd(&mut enc, lrelu.view(), up_w[i].w.view(), up_b[i].w.view(), col_scr.view(), up_out.view(), 1, t_gx, ci, co, up_k, up_s, up_pad)?;
+                    ops.conv_transpose_1d_fwd(
+                        &mut enc,
+                        lrelu.view(),
+                        up_w[i].w.view(),
+                        up_b[i].w.view(),
+                        col_scr.view(),
+                        up_out.view(),
+                        1,
+                        t_gx,
+                        ci,
+                        co,
+                        up_k,
+                        up_s,
+                        up_pad,
+                    )?;
                     enc.commit_and_wait()?;
                 }
                 let (up_ready, t_st) = if i == 1 {
@@ -1771,22 +2395,51 @@ pub fn run_kokoro_training<B: TrainBackend>(
                     (up_out, t_up)
                 };
                 gen_t_stage[i] = t_st;
-                let (nc_col, ns_c, _) = noise_convs[i].forward(dev.as_ref(), &ops, &har_buf, har_frames, false)?;
-                let (ns_r, nrc) = noise_res[i].forward(dev.as_ref(), &ops, &ns_c, t_st, &s_ac_buf)?;
+                let (nc_col, ns_c, _) =
+                    noise_convs[i].forward(dev.as_ref(), &ops, &har_buf, har_frames, false)?;
+                let (ns_r, nrc) =
+                    noise_res[i].forward(dev.as_ref(), &ops, &ns_c, t_st, s_ac_buf)?;
                 let stage_in = alloc_f32(dev.as_ref(), t_st * co, false)?;
                 {
                     let mut enc = dev.begin_batch()?;
-                    ops.axpby(&mut enc, up_ready.view(), ns_r.view(), stage_in.view(), t_st * co, 1.0, 1.0)?;
+                    ops.axpby(
+                        &mut enc,
+                        up_ready.view(),
+                        ns_r.view(),
+                        stage_in.view(),
+                        t_st * co,
+                        1.0,
+                        1.0,
+                    )?;
                     enc.commit_and_wait()?;
                 }
-                let (rb0, c0) = resblocks[i * 3].forward(dev.as_ref(), &ops, &stage_in, t_st, &s_ac_buf)?;
-                let (rb1, c1) = resblocks[i * 3 + 1].forward(dev.as_ref(), &ops, &stage_in, t_st, &s_ac_buf)?;
-                let (rb2, c2) = resblocks[i * 3 + 2].forward(dev.as_ref(), &ops, &stage_in, t_st, &s_ac_buf)?;
+                let (rb0, c0) =
+                    resblocks[i * 3].forward(dev.as_ref(), &ops, &stage_in, t_st, s_ac_buf)?;
+                let (rb1, c1) =
+                    resblocks[i * 3 + 1].forward(dev.as_ref(), &ops, &stage_in, t_st, s_ac_buf)?;
+                let (rb2, c2) =
+                    resblocks[i * 3 + 2].forward(dev.as_ref(), &ops, &stage_in, t_st, s_ac_buf)?;
                 let stage_out = alloc_f32(dev.as_ref(), t_st * co, false)?;
                 {
                     let mut enc = dev.begin_batch()?;
-                    ops.axpby(&mut enc, rb0.view(), rb1.view(), stage_out.view(), t_st * co, 1.0 / 3.0, 1.0 / 3.0)?;
-                    ops.axpby(&mut enc, stage_out.view(), rb2.view(), stage_out.view(), t_st * co, 1.0, 1.0 / 3.0)?;
+                    ops.axpby(
+                        &mut enc,
+                        rb0.view(),
+                        rb1.view(),
+                        stage_out.view(),
+                        t_st * co,
+                        1.0 / 3.0,
+                        1.0 / 3.0,
+                    )?;
+                    ops.axpby(
+                        &mut enc,
+                        stage_out.view(),
+                        rb2.view(),
+                        stage_out.view(),
+                        t_st * co,
+                        1.0,
+                        1.0 / 3.0,
+                    )?;
                     enc.commit_and_wait()?;
                 }
                 gen_stage_inputs.push(gx);
@@ -1807,7 +2460,8 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 ops.leaky_relu_fwd(&mut enc, gx.view(), post_act.view(), t_gx * c_gx, 0.01)?;
                 enc.commit_and_wait()?;
             }
-            let (post_col, post_out, post_t) = conv_post.forward(dev.as_ref(), &ops, &post_act, t_gx, true)?;
+            let (post_col, post_out, post_t) =
+                conv_post.forward(dev.as_ref(), &ops, &post_act, t_gx, true)?;
             let spec_raw: Vec<f32> = post_out.to_vec()?;
             let (wav_fake, win_acc) = stft20.istft_fwd(&spec_raw, post_t);
 
@@ -1826,39 +2480,107 @@ pub fn run_kokoro_training<B: TrainBackend>(
             {
                 let mut enc = dev.begin_batch()?;
                 if gan_w > 0.0 {
-                    disc.encode_d_step_lsgan(&mut enc, &ops, wav_real_buf.view(), wav_fake_buf.view(), &dws_r, &dws_f, is_log)?;
-                    opt_d.encode_step(&mut enc, &ops, &d_params, (step + 1) as u64, cfg.disc_lr * lr_scale, 0.8, 0.99, 1e-8, 0.0, 10.0)?;
-                    disc.encode_g_step_lsgan(&mut enc, &ops, wav_real_buf.view(), wav_fake_buf.view(), &dws_r, &dws_f, d_wav_buf.view(), gan_w * 1.0, gan_w * 2.0, 0.0, is_log)?;
+                    disc.encode_d_step_lsgan(
+                        &mut enc,
+                        &ops,
+                        wav_real_buf.view(),
+                        wav_fake_buf.view(),
+                        &dws_r,
+                        &dws_f,
+                        is_log,
+                    )?;
+                    opt_d.encode_step(
+                        &mut enc,
+                        &ops,
+                        &d_params,
+                        (step + 1) as u64,
+                        cfg.disc_lr * lr_scale,
+                        0.8,
+                        0.99,
+                        1e-8,
+                        0.0,
+                        10.0,
+                    )?;
+                    disc.encode_g_step_lsgan(
+                        &mut enc,
+                        &ops,
+                        wav_real_buf.view(),
+                        wav_fake_buf.view(),
+                        &dws_r,
+                        &dws_f,
+                        d_wav_buf.view(),
+                        gan_w * 1.0,
+                        gan_w * 2.0,
+                        0.0,
+                        is_log,
+                    )?;
                 } else {
                     ops.fill(&mut enc, d_wav_buf.view(), WIN_WAV, 0.0)?;
                 }
                 mel_ext.encode_extract(&mut enc, &ops, wav_real_buf.view(), &mws_r)?;
                 mel_ext.encode_extract(&mut enc, &ops, wav_fake_buf.view(), &mws_f)?;
-                mel_ext.encode_mel_l1_from_ws(&mut enc, &ops, &mws_f, &mws_r, d_wav_buf.view(), 45.0, 1.0)?;
-                spec_loss.encode_loss_and_grad(&mut enc, &ops, wav_fake_buf.view(), wav_real_buf.view(), &sws, 15.0)?;
-                ops.axpby(&mut enc, d_wav_buf.view(), sws.d_wav.view(), d_wav_buf.view(), WIN_WAV, inv_acc, inv_acc)?;
+                mel_ext.encode_mel_l1_from_ws(
+                    &mut enc,
+                    &ops,
+                    &mws_f,
+                    &mws_r,
+                    d_wav_buf.view(),
+                    45.0,
+                    1.0,
+                )?;
+                spec_loss.encode_loss_and_grad(
+                    &mut enc,
+                    &ops,
+                    wav_fake_buf.view(),
+                    wav_real_buf.view(),
+                    &sws,
+                    15.0,
+                )?;
+                ops.axpby(
+                    &mut enc,
+                    d_wav_buf.view(),
+                    sws.d_wav.view(),
+                    d_wav_buf.view(),
+                    WIN_WAV,
+                    inv_acc,
+                    inv_acc,
+                )?;
                 enc.commit_and_wait()?;
             }
 
             if step == 0 || is_log {
                 let ml: f32 = mws_f.loss_buf.to_vec()?[0];
                 let sl = sws.read_loss()?;
-                let (adv, fm) = if gan_w > 0.0 { dws_f.read_loss_g()? } else { (0.0, 0.0) };
-                let dl = if gan_w > 0.0 { dws_r.read_loss_d()? } else { 0.0 };
+                let (adv, fm) = if gan_w > 0.0 {
+                    dws_f.read_loss_g()?
+                } else {
+                    (0.0, 0.0)
+                };
+                let dl = if gan_w > 0.0 {
+                    dws_r.read_loss_d()?
+                } else {
+                    0.0
+                };
                 if !ml.is_finite() || !sl.is_finite() || !adv.is_finite() || !fm.is_finite() {
                     return Err(AudioTrainError::InvalidArg(format!(
-                        "Stage 2 non-finite loss at step {step}: mel={ml} spec={sl} adv={adv} fm={fm}"
+                        "Stage 2 non-finite loss at step {step}: mel={ml} spec={sl} adv={adv} \
+                         fm={fm}"
                     )));
                 }
                 if step == 0 {
-                    let rms_r = (wav_win.iter().map(|&x| x * x).sum::<f32>() / wav_win.len() as f32).sqrt();
-                    let rms_f = (wav_fake[..WIN_WAV].iter().map(|&x| x * x).sum::<f32>() / WIN_WAV as f32).sqrt();
+                    let rms_r =
+                        (wav_win.iter().map(|&x| x * x).sum::<f32>() / wav_win.len() as f32).sqrt();
+                    let rms_f = (wav_fake[..WIN_WAV].iter().map(|&x| x * x).sum::<f32>()
+                        / WIN_WAV as f32)
+                        .sqrt();
                     let f0_max = f0_win.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let n_min = n_win.iter().copied().fold(f32::INFINITY, f32::min);
                     let n_max = n_win.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     let spec_max = spec_raw.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                     on_log(&format!(
-                        "[S2 step    0 sanity] mel={ml:.4} spec={sl:.4} rms_r={rms_r:.4} rms_f={rms_f:.4} f0_max={f0_max:.1} n=[{n_min:.2},{n_max:.2}] spec_max={spec_max:.2} (gate: mel < 3.5)"
+                        "[S2 step    0 sanity] mel={ml:.4} spec={sl:.4} rms_r={rms_r:.4} \
+                         rms_f={rms_f:.4} f0_max={f0_max:.1} n=[{n_min:.2},{n_max:.2}] \
+                         spec_max={spec_max:.2} (gate: mel < 3.5)"
                     ));
                     if ml > 3.5 {
                         return Err(AudioTrainError::InvalidArg(format!(
@@ -1876,15 +2598,31 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 }
             }
 
-            // Backward through iSTFT -> conv_post -> LeakyReLU(0.01) -> Generator stages -> decode[3..0] -> encode!
+            // Backward through iSTFT -> conv_post -> LeakyReLU(0.01) -> Generator stages ->
+            // decode[3..0] -> encode!
             let d_wav: Vec<f32> = d_wav_buf.to_vec()?;
             let d_spec = stft20.istft_bwd(&spec_raw, &win_acc, &d_wav, post_t);
             let d_spec_buf = dev.buffer_from_slice(&d_spec)?;
-            let d_post_act = conv_post.backward(dev.as_ref(), &ops, &post_col, &d_spec_buf, t_gx, post_t, false)?;
+            let d_post_act = conv_post.backward(
+                dev.as_ref(),
+                &ops,
+                &post_col,
+                &d_spec_buf,
+                t_gx,
+                post_t,
+                false,
+            )?;
             let mut dgx = alloc_f32(dev.as_ref(), t_gx * c_gx, false)?;
             {
                 let mut enc = dev.begin_batch()?;
-                ops.leaky_relu_bwd(&mut enc, gx.view(), d_post_act.view(), dgx.view(), t_gx * c_gx, 0.01)?;
+                ops.leaky_relu_bwd(
+                    &mut enc,
+                    gx.view(),
+                    d_post_act.view(),
+                    dgx.view(),
+                    t_gx * c_gx,
+                    0.01,
+                )?;
                 enc.commit_and_wait()?;
             }
 
@@ -1895,22 +2633,79 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 let d_rb_scaled = alloc_f32(dev.as_ref(), t_st * co, false)?;
                 {
                     let mut enc = dev.begin_batch()?;
-                    ops.axpby(&mut enc, dgx.view(), dgx.view(), d_rb_scaled.view(), t_st * co, 1.0 / 3.0, 0.0)?;
+                    ops.axpby(
+                        &mut enc,
+                        dgx.view(),
+                        dgx.view(),
+                        d_rb_scaled.view(),
+                        t_st * co,
+                        1.0 / 3.0,
+                        0.0,
+                    )?;
                     enc.commit_and_wait()?;
                 }
                 let ds_opt = Some(&s_ac_param.g);
-                let d0 = resblocks[i * 3].backward_with_style(dev.as_ref(), &ops, s_ac_buf, &d_rb_scaled, t_st, &gen_rb_caches[i * 3], ds_opt)?;
-                let d1 = resblocks[i * 3 + 1].backward_with_style(dev.as_ref(), &ops, s_ac_buf, &d_rb_scaled, t_st, &gen_rb_caches[i * 3 + 1], ds_opt)?;
-                let d2 = resblocks[i * 3 + 2].backward_with_style(dev.as_ref(), &ops, s_ac_buf, &d_rb_scaled, t_st, &gen_rb_caches[i * 3 + 2], ds_opt)?;
+                let d0 = resblocks[i * 3].backward_with_style(
+                    dev.as_ref(),
+                    &ops,
+                    s_ac_buf,
+                    &d_rb_scaled,
+                    t_st,
+                    &gen_rb_caches[i * 3],
+                    ds_opt,
+                )?;
+                let d1 = resblocks[i * 3 + 1].backward_with_style(
+                    dev.as_ref(),
+                    &ops,
+                    s_ac_buf,
+                    &d_rb_scaled,
+                    t_st,
+                    &gen_rb_caches[i * 3 + 1],
+                    ds_opt,
+                )?;
+                let d2 = resblocks[i * 3 + 2].backward_with_style(
+                    dev.as_ref(),
+                    &ops,
+                    s_ac_buf,
+                    &d_rb_scaled,
+                    t_st,
+                    &gen_rb_caches[i * 3 + 2],
+                    ds_opt,
+                )?;
                 let d_stage_in = alloc_f32(dev.as_ref(), t_st * co, i == 1)?;
                 {
                     let mut enc = dev.begin_batch()?;
-                    ops.axpby(&mut enc, d0.view(), d1.view(), d_stage_in.view(), t_st * co, 1.0, 1.0)?;
-                    ops.axpby(&mut enc, d_stage_in.view(), d2.view(), d_stage_in.view(), t_st * co, 1.0, 1.0)?;
+                    ops.axpby(
+                        &mut enc,
+                        d0.view(),
+                        d1.view(),
+                        d_stage_in.view(),
+                        t_st * co,
+                        1.0,
+                        1.0,
+                    )?;
+                    ops.axpby(
+                        &mut enc,
+                        d_stage_in.view(),
+                        d2.view(),
+                        d_stage_in.view(),
+                        t_st * co,
+                        1.0,
+                        1.0,
+                    )?;
                     enc.commit_and_wait()?;
                 }
-                // Noise res branch backward (updates noise_res[i] AdaIN + s_ac; noise_convs stays frozen)
-                let _ = noise_res[i].backward_with_style(dev.as_ref(), &ops, s_ac_buf, &d_stage_in, t_st, &gen_nr_caches[i], ds_opt)?;
+                // Noise res branch backward (updates noise_res[i] AdaIN + s_ac; noise_convs stays
+                // frozen)
+                let _ = noise_res[i].backward_with_style(
+                    dev.as_ref(),
+                    &ops,
+                    s_ac_buf,
+                    &d_stage_in,
+                    t_st,
+                    &gen_nr_caches[i],
+                    ds_opt,
+                )?;
                 let _ = &gen_nc_cols[i];
 
                 // Unpad ReflectionPad1d((1, 0)) if i == 1
@@ -1952,7 +2747,14 @@ pub fn run_kokoro_training<B: TrainBackend>(
                         0.0,
                         0.0,
                     )?;
-                    ops.leaky_relu_bwd(&mut enc, gen_stage_inputs[i].view(), d_lrelu.view(), next_dgx.view(), t_in * ci, 0.1)?;
+                    ops.leaky_relu_bwd(
+                        &mut enc,
+                        gen_stage_inputs[i].view(),
+                        d_lrelu.view(),
+                        next_dgx.view(),
+                        t_in * ci,
+                        0.1,
+                    )?;
                     enc.commit_and_wait()?;
                 }
                 dgx = next_dgx;
@@ -1966,7 +2768,16 @@ pub fn run_kokoro_training<B: TrainBackend>(
             let mut d_f0_ds = vec![0.0f32; WIN_L];
             let mut d_n_ds = vec![0.0f32; WIN_L];
             for di in (0..4).rev() {
-                let d_in_full = decodes[di].backward_with_style(dev.as_ref(), &ops, &dec_ins[di], s_ac_buf, &d_dec, &dec_caches[di], update_dec_convs, ds_opt)?;
+                let d_in_full = decodes[di].backward_with_style(
+                    dev.as_ref(),
+                    &ops,
+                    &dec_ins[di],
+                    s_ac_buf,
+                    &d_dec,
+                    &dec_caches[di],
+                    update_dec_convs,
+                    ds_opt,
+                )?;
                 let df_h: Vec<f32> = d_in_full.to_vec()?;
                 // Split [WIN_L, 1090] = [x(1024), asr_res(64), f0_ds(1), n_ds(1)]
                 let mut dx_1024 = Vec::with_capacity(WIN_L * 1024);
@@ -1983,7 +2794,16 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 }
                 d_dec = dev.buffer_from_slice(&dx_1024)?;
             }
-            let d_enc_in = encode.backward_with_style(dev.as_ref(), &ops, &enc_in_buf, s_ac_buf, &d_dec, &enc_cache, update_dec_convs, ds_opt)?;
+            let d_enc_in = encode.backward_with_style(
+                dev.as_ref(),
+                &ops,
+                &enc_in_buf,
+                s_ac_buf,
+                &d_dec,
+                &enc_cache,
+                update_dec_convs,
+                ds_opt,
+            )?;
             if update_dec_convs {
                 let de_h: Vec<f32> = d_enc_in.to_vec()?;
                 for t in 0..WIN_L {
@@ -1993,30 +2813,98 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 let d_asr_res_buf = dev.buffer_from_slice(&d_asr_res)?;
                 let d_f0_ds_buf = dev.buffer_from_slice(&d_f0_ds)?;
                 let d_n_ds_buf = dev.buffer_from_slice(&d_n_ds)?;
-                let _ = asr_res_conv.backward(dev.as_ref(), &ops, &asr_res_col, &d_asr_res_buf, WIN_L, WIN_L, true)?;
-                let _ = f0_conv.backward(dev.as_ref(), &ops, &f0_col, &d_f0_ds_buf, 2 * WIN_L, WIN_L, true)?;
-                let _ = n_conv.backward(dev.as_ref(), &ops, &n_col, &d_n_ds_buf, 2 * WIN_L, WIN_L, true)?;
+                let _ = asr_res_conv.backward(
+                    dev.as_ref(),
+                    &ops,
+                    &asr_res_col,
+                    &d_asr_res_buf,
+                    WIN_L,
+                    WIN_L,
+                    true,
+                )?;
+                let _ = f0_conv.backward(
+                    dev.as_ref(),
+                    &ops,
+                    &f0_col,
+                    &d_f0_ds_buf,
+                    2 * WIN_L,
+                    WIN_L,
+                    true,
+                )?;
+                let _ = n_conv.backward(
+                    dev.as_ref(),
+                    &ops,
+                    &n_col,
+                    &d_n_ds_buf,
+                    2 * WIN_L,
+                    WIN_L,
+                    true,
+                )?;
             }
 
             // AdamW step for Decoder/AdaIN + shared s_ac[128] at end of each accumulation window
             if (step + 1) % grad_accum == 0 || step + 1 == cfg.s2_steps {
                 opt_step += 1;
                 let mut enc = dev.begin_batch()?;
-                opt_g.encode_step(&mut enc, &ops, &g_params, opt_step as u64, cfg.s2_lr * lr_scale, 0.8, 0.99, 1e-8, 1e-4, 5.0)?;
-                opt_s.encode_step(&mut enc, &ops, &s_params, opt_step as u64, (cfg.s2_lr * 20.0) * lr_scale, 0.8, 0.99, 1e-8, 1e-3, 5.0)?;
+                opt_g.encode_step(
+                    &mut enc,
+                    &ops,
+                    &g_params,
+                    opt_step as u64,
+                    cfg.s2_lr * lr_scale,
+                    0.8,
+                    0.99,
+                    1e-8,
+                    1e-4,
+                    5.0,
+                )?;
+                opt_s.encode_step(
+                    &mut enc,
+                    &ops,
+                    &s_params,
+                    opt_step as u64,
+                    (cfg.s2_lr * 20.0) * lr_scale,
+                    0.8,
+                    0.99,
+                    1e-8,
+                    1e-3,
+                    5.0,
+                )?;
                 if let Some(ref es) = ema_s {
-                    let dec = cfg.ema_decay.min(opt_step as f32 / (opt_step as f32 + 20.0));
+                    let dec = cfg
+                        .ema_decay
+                        .min(opt_step as f32 / (opt_step as f32 + 20.0));
                     for (p, eb) in g_params.iter().zip(ema_g.iter()) {
-                        ops.axpby(&mut enc, eb.view(), p.w.view(), eb.view(), p.len, dec, 1.0 - dec)?;
+                        ops.axpby(
+                            &mut enc,
+                            eb.view(),
+                            p.w.view(),
+                            eb.view(),
+                            p.len,
+                            dec,
+                            1.0 - dec,
+                        )?;
                     }
-                    ops.axpby(&mut enc, es.view(), s_ac_param.w.view(), es.view(), STYLE_D, dec, 1.0 - dec)?;
+                    ops.axpby(
+                        &mut enc,
+                        es.view(),
+                        s_ac_param.w.view(),
+                        es.view(),
+                        STYLE_D,
+                        dec,
+                        1.0 - dec,
+                    )?;
                 }
                 enc.commit_and_wait()?;
             }
 
             let compute_delta_s = |use_ema_s: bool| -> Result<(Vec<f32>, f32)> {
                 let cur: Vec<f32> = if use_ema_s {
-                    if let Some(ref es) = ema_s { es.to_vec()? } else { s_ac_param.w.to_vec()? }
+                    if let Some(ref es) = ema_s {
+                        es.to_vec()?
+                    } else {
+                        s_ac_param.w.to_vec()?
+                    }
                 } else {
                     s_ac_param.w.to_vec()?
                 };
@@ -2034,7 +2922,8 @@ pub fn run_kokoro_training<B: TrainBackend>(
                 let lc = lcnt.max(1) as f64;
                 let (_, ds_norm) = compute_delta_s(false)?;
                 on_log(&format!(
-                    "[S2 step {:4}/{}] mel={:.4} spec={:.4} adv={:.3} fm={:.3} d={:.3} |ds|={:.3} gan_w={:.2} lr={:.2e}",
+                    "[S2 step {:4}/{}] mel={:.4} spec={:.4} adv={:.3} fm={:.3} d={:.3} |ds|={:.3} \
+                     gan_w={:.2} lr={:.2e}",
                     step + 1,
                     cfg.s2_steps,
                     mel_acc / lc,
@@ -2046,10 +2935,16 @@ pub fn run_kokoro_training<B: TrainBackend>(
                     gan_w,
                     cfg.s2_lr * lr_scale
                 ));
-                mel_acc = 0.0; spec_acc = 0.0; adv_acc = 0.0; fm_acc = 0.0; dl_acc = 0.0; lcnt = 0;
+                mel_acc = 0.0;
+                spec_acc = 0.0;
+                adv_acc = 0.0;
+                fm_acc = 0.0;
+                dl_acc = 0.0;
+                lcnt = 0;
             }
 
-            if cfg.save_every > 0 && ((step + 1) % cfg.save_every == 0 || step + 1 == cfg.s2_steps) {
+            if cfg.save_every > 0 && ((step + 1) % cfg.save_every == 0 || step + 1 == cfg.s2_steps)
+            {
                 let (ds, _) = compute_delta_s(use_ema)?;
                 if use_ema {
                     let mut enc = dev.begin_batch()?;
@@ -2066,9 +2961,15 @@ pub fn run_kokoro_training<B: TrainBackend>(
                     asr_res_conv.export(&mut ckpt_updates)?;
                 }
                 encode.export_mode(cfg.adain_only, Some(&ds), &mut ckpt_updates)?;
-                for d in &decodes { d.export_mode(cfg.adain_only, Some(&ds), &mut ckpt_updates)?; }
-                for nr in &noise_res { nr.export_with_style_delta(Some(&ds), &mut ckpt_updates)?; }
-                for rb in &resblocks { rb.export_with_style_delta(Some(&ds), &mut ckpt_updates)?; }
+                for d in &decodes {
+                    d.export_mode(cfg.adain_only, Some(&ds), &mut ckpt_updates)?;
+                }
+                for nr in &noise_res {
+                    nr.export_with_style_delta(Some(&ds), &mut ckpt_updates)?;
+                }
+                for rb in &resblocks {
+                    rb.export_with_style_delta(Some(&ds), &mut ckpt_updates)?;
+                }
                 if use_ema {
                     let mut enc = dev.begin_batch()?;
                     for (p, lb) in g_params.iter().zip(live_g.iter()) {
@@ -2076,13 +2977,22 @@ pub fn run_kokoro_training<B: TrainBackend>(
                     }
                     enc.commit_and_wait()?;
                 }
-                let p = cfg.out_dir.join(format!("kokoro_s2_step{:04}.safetensors", step + 1));
+                let p = cfg
+                    .out_dir
+                    .join(format!("kokoro_s2_step{:04}.safetensors", step + 1));
                 export_merged_model(&cfg.base_model, &ckpt_updates, &p)?;
-                on_log(&format!("[kokoro-train] exported checkpoint -> {}", p.display()));
+                on_log(&format!(
+                    "[kokoro-train] exported checkpoint -> {}",
+                    p.display()
+                ));
             }
         }
 
-        let cur_s: Vec<f32> = if let Some(ref es) = ema_s { es.to_vec()? } else { s_ac_param.w.to_vec()? };
+        let cur_s: Vec<f32> = if let Some(ref es) = ema_s {
+            es.to_vec()?
+        } else {
+            s_ac_param.w.to_vec()?
+        };
         if use_ema {
             let mut enc = dev.begin_batch()?;
             for (p, eb) in g_params.iter().zip(ema_g.iter()) {
@@ -2097,14 +3007,23 @@ pub fn run_kokoro_training<B: TrainBackend>(
             asr_res_conv.export(&mut updates)?;
         }
         encode.export_mode(cfg.adain_only, Some(&ds_final), &mut updates)?;
-        for d in &decodes { d.export_mode(cfg.adain_only, Some(&ds_final), &mut updates)?; }
-        for nr in &noise_res { nr.export_with_style_delta(Some(&ds_final), &mut updates)?; }
-        for rb in &resblocks { rb.export_with_style_delta(Some(&ds_final), &mut updates)?; }
+        for d in &decodes {
+            d.export_mode(cfg.adain_only, Some(&ds_final), &mut updates)?;
+        }
+        for nr in &noise_res {
+            nr.export_with_style_delta(Some(&ds_final), &mut updates)?;
+        }
+        for rb in &resblocks {
+            rb.export_with_style_delta(Some(&ds_final), &mut updates)?;
+        }
     }
 
     let final_path = cfg.out_dir.join("model_finetuned.safetensors");
     export_merged_model(&cfg.base_model, &updates, &final_path)?;
-    on_log(&format!("[kokoro-train] finished! saved final model -> {}", final_path.display()));
+    on_log(&format!(
+        "[kokoro-train] finished! saved final model -> {}",
+        final_path.display()
+    ));
     Ok(final_path)
 }
 
@@ -2161,7 +3080,11 @@ fn yin_f0_80hz_24k(wav_24k: &[f32], n_frames: usize) -> Vec<f32> {
     }
     let mut rs = rms_all.clone();
     rs.sort_by(f32::total_cmp);
-    let p95 = rs.get((rs.len() * 95) / 100).copied().unwrap_or(0.01).max(1e-6);
+    let p95 = rs
+        .get((rs.len() * 95) / 100)
+        .copied()
+        .unwrap_or(0.01)
+        .max(1e-6);
 
     for (fi, dst) in out.iter_mut().enumerate() {
         let center = fi * 300;
@@ -2199,9 +3122,9 @@ fn yin_f0_80hz_24k(wav_24k: &[f32], n_frames: usize) -> Vec<f32> {
         }
         if best.is_none() {
             let mut min_v = 0.50f32;
-            for tau in min_tau..=max_tau {
-                if cmndf[tau] < min_v {
-                    min_v = cmndf[tau];
+            for (tau, &val) in cmndf.iter().enumerate().take(max_tau + 1).skip(min_tau) {
+                if val < min_v {
+                    min_v = val;
                     best = Some(tau);
                 }
             }
@@ -2226,7 +3149,14 @@ fn yin_f0_80hz_24k(wav_24k: &[f32], n_frames: usize) -> Vec<f32> {
     out
 }
 
-fn dtw_align_mel(mel_r: &[f32], t1: usize, mel_t: &[f32], t2: usize, ref_dur: &[usize], l_tgt: usize) -> (Vec<i32>, f32) {
+fn dtw_align_mel(
+    mel_r: &[f32],
+    t1: usize,
+    mel_t: &[f32],
+    t2: usize,
+    ref_dur: &[usize],
+    l_tgt: usize,
+) -> (Vec<i32>, f32) {
     let norm_rows = |m: &[f32], t: usize| -> Vec<f32> {
         let mut out = vec![0.0f32; t * 80];
         for i in 0..t {
@@ -2296,9 +3226,16 @@ fn dtw_align_mel(mel_r: &[f32], t1: usize, mel_t: &[f32], t2: usize, ref_dur: &[
             break;
         }
         match bt[i * t2 + j] {
-            0 => { i -= 1; j -= 1; }
-            1 => { i -= 1; }
-            _ => { j -= 1; }
+            0 => {
+                i -= 1;
+                j -= 1;
+            }
+            1 => {
+                i -= 1;
+            }
+            _ => {
+                j -= 1;
+            }
         }
     }
     let mean_sim = (1.0 - dp[t1 * t2 - 1] / path_len.max(1) as f64) as f32;
@@ -2406,13 +3343,21 @@ pub fn pack_kdat_from_wavs_default(
     f.write_all(&(packed.len() as u32).to_le_bytes())?;
     for ex in &packed {
         f.write_all(&(ex.ids.len() as u32).to_le_bytes())?;
-        for &v in &ex.ids { f.write_all(&v.to_le_bytes())?; }
+        for &v in &ex.ids {
+            f.write_all(&v.to_le_bytes())?;
+        }
         f.write_all(&(ex.wav.len() as u32).to_le_bytes())?;
-        for &v in &ex.wav { f.write_all(&v.to_le_bytes())?; }
+        for &v in &ex.wav {
+            f.write_all(&v.to_le_bytes())?;
+        }
         f.write_all(&(ex.f0.len() as u32).to_le_bytes())?;
-        for &v in &ex.f0 { f.write_all(&v.to_le_bytes())?; }
+        for &v in &ex.f0 {
+            f.write_all(&v.to_le_bytes())?;
+        }
         f.write_all(&(ex.dur.len() as u32).to_le_bytes())?;
-        for &v in &ex.dur { f.write_all(&v.to_le_bytes())?; }
+        for &v in &ex.dur {
+            f.write_all(&v.to_le_bytes())?;
+        }
     }
     on_log(&format!(
         "[kokoro-pack] wrote {} aligned examples -> {}",
@@ -2431,24 +3376,36 @@ mod tests {
         let stft = Stft20::new();
         let n_frames = 15usize;
         let mut rng = StdRng::seed_from_u64(42);
-        let spec: Vec<f32> = (0..n_frames * 22).map(|_| rng.random_range(-0.8..0.8)).collect();
+        let spec: Vec<f32> = (0..n_frames * 22)
+            .map(|_| rng.random_range(-0.8..0.8))
+            .collect();
         let (wav, win_acc) = stft.istft_fwd(&spec, n_frames);
-        let d_wav: Vec<f32> = (0..wav.len()).map(|_| rng.random_range(-0.5..0.5)).collect();
+        let d_wav: Vec<f32> = (0..wav.len())
+            .map(|_| rng.random_range(-0.5..0.5))
+            .collect();
         let d_spec = stft.istft_bwd(&spec, &win_acc, &d_wav, n_frames);
 
         let eval = |s: &[f32]| -> f64 {
             let (w, _) = stft.istft_fwd(s, n_frames);
-            w.iter().zip(&d_wav).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum()
+            w.iter()
+                .zip(&d_wav)
+                .map(|(&a, &b)| f64::from(a) * f64::from(b))
+                .sum()
         };
         let eps = 1e-3f32;
         let mut max_err = 0.0f32;
         for i in (0..spec.len()).step_by(7) {
-            let mut sp = spec.clone(); sp[i] += eps;
-            let mut sm = spec.clone(); sm[i] -= eps;
+            let mut sp = spec.clone();
+            sp[i] += eps;
+            let mut sm = spec.clone();
+            sm[i] -= eps;
             let num = ((eval(&sp) - eval(&sm)) / (2.0 * f64::from(eps))) as f32;
             max_err = max_err.max((d_spec[i] - num).abs());
         }
-        assert!(max_err < 2e-3, "istft20 gradcheck failed: max_err={max_err}");
+        assert!(
+            max_err < 2e-3,
+            "istft20 gradcheck failed: max_err={max_err}"
+        );
     }
 
     #[test]
@@ -2457,45 +3414,129 @@ mod tests {
         let ops = dev.load_audio_ops().expect("ops");
         let (t_in, c_in, c_out) = (6usize, 8usize, 6usize);
         let mut rng = StdRng::seed_from_u64(99);
-        let rv = |n: usize, r: &mut StdRng| -> Vec<f32> { (0..n).map(|_| r.random_range(-0.4..0.4)).collect() };
+        let rv = |n: usize, r: &mut StdRng| -> Vec<f32> {
+            (0..n).map(|_| r.random_range(-0.4..0.4)).collect()
+        };
         let blk = TrainAdainResBlk1d {
             norm1_fc: TrainLinear {
                 prefix: "n1".into(),
-                w: GpuParam::new(dev.as_ref(), "n1.w", vec![2 * c_in, STYLE_D], &rv(2 * c_in * STYLE_D, &mut rng), true).unwrap(),
-                b: GpuParam::new(dev.as_ref(), "n1.b", vec![2 * c_in], &rv(2 * c_in, &mut rng), false).unwrap(),
+                w: GpuParam::new(
+                    dev.as_ref(),
+                    "n1.w",
+                    vec![2 * c_in, STYLE_D],
+                    &rv(2 * c_in * STYLE_D, &mut rng),
+                    true,
+                )
+                .unwrap(),
+                b: GpuParam::new(
+                    dev.as_ref(),
+                    "n1.b",
+                    vec![2 * c_in],
+                    &rv(2 * c_in, &mut rng),
+                    false,
+                )
+                .unwrap(),
                 in_d: STYLE_D,
                 out_d: 2 * c_in,
             },
             norm2_fc: TrainLinear {
                 prefix: "n2".into(),
-                w: GpuParam::new(dev.as_ref(), "n2.w", vec![2 * c_out, STYLE_D], &rv(2 * c_out * STYLE_D, &mut rng), true).unwrap(),
-                b: GpuParam::new(dev.as_ref(), "n2.b", vec![2 * c_out], &rv(2 * c_out, &mut rng), false).unwrap(),
+                w: GpuParam::new(
+                    dev.as_ref(),
+                    "n2.w",
+                    vec![2 * c_out, STYLE_D],
+                    &rv(2 * c_out * STYLE_D, &mut rng),
+                    true,
+                )
+                .unwrap(),
+                b: GpuParam::new(
+                    dev.as_ref(),
+                    "n2.b",
+                    vec![2 * c_out],
+                    &rv(2 * c_out, &mut rng),
+                    false,
+                )
+                .unwrap(),
                 in_d: STYLE_D,
                 out_d: 2 * c_out,
             },
             conv1: TrainConv1d {
                 prefix: "c1".into(),
                 weight_normed: false,
-                w: GpuParam::new(dev.as_ref(), "c1.w", vec![c_out, c_in, 3], &rv(c_out * c_in * 3, &mut rng), true).unwrap(),
-                b: Some(GpuParam::new(dev.as_ref(), "c1.b", vec![c_out], &rv(c_out, &mut rng), false).unwrap()),
+                w: GpuParam::new(
+                    dev.as_ref(),
+                    "c1.w",
+                    vec![c_out, c_in, 3],
+                    &rv(c_out * c_in * 3, &mut rng),
+                    true,
+                )
+                .unwrap(),
+                b: Some(
+                    GpuParam::new(
+                        dev.as_ref(),
+                        "c1.b",
+                        vec![c_out],
+                        &rv(c_out, &mut rng),
+                        false,
+                    )
+                    .unwrap(),
+                ),
                 zero_b: dev.buffer_from_slice(&vec![0.0f32; c_out]).unwrap(),
-                c_in, c_out, k: 3, stride: 1, pad: 1, dilation: 1,
+                c_in,
+                c_out,
+                k: 3,
+                stride: 1,
+                pad: 1,
+                dilation: 1,
             },
             conv2: TrainConv1d {
                 prefix: "c2".into(),
                 weight_normed: false,
-                w: GpuParam::new(dev.as_ref(), "c2.w", vec![c_out, c_out, 3], &rv(c_out * c_out * 3, &mut rng), true).unwrap(),
-                b: Some(GpuParam::new(dev.as_ref(), "c2.b", vec![c_out], &rv(c_out, &mut rng), false).unwrap()),
+                w: GpuParam::new(
+                    dev.as_ref(),
+                    "c2.w",
+                    vec![c_out, c_out, 3],
+                    &rv(c_out * c_out * 3, &mut rng),
+                    true,
+                )
+                .unwrap(),
+                b: Some(
+                    GpuParam::new(
+                        dev.as_ref(),
+                        "c2.b",
+                        vec![c_out],
+                        &rv(c_out, &mut rng),
+                        false,
+                    )
+                    .unwrap(),
+                ),
                 zero_b: dev.buffer_from_slice(&vec![0.0f32; c_out]).unwrap(),
-                c_in: c_out, c_out, k: 3, stride: 1, pad: 1, dilation: 1,
+                c_in: c_out,
+                c_out,
+                k: 3,
+                stride: 1,
+                pad: 1,
+                dilation: 1,
             },
             conv1x1: Some(TrainConv1d {
                 prefix: "sc".into(),
                 weight_normed: false,
-                w: GpuParam::new(dev.as_ref(), "sc.w", vec![c_out, c_in, 1], &rv(c_out * c_in, &mut rng), true).unwrap(),
+                w: GpuParam::new(
+                    dev.as_ref(),
+                    "sc.w",
+                    vec![c_out, c_in, 1],
+                    &rv(c_out * c_in, &mut rng),
+                    true,
+                )
+                .unwrap(),
                 b: None,
                 zero_b: dev.buffer_from_slice(&vec![0.0f32; c_out]).unwrap(),
-                c_in, c_out, k: 1, stride: 1, pad: 0, dilation: 1,
+                c_in,
+                c_out,
+                k: 1,
+                stride: 1,
+                pad: 0,
+                dilation: 1,
             }),
             pool: Some((rv(c_in * 3, &mut rng), rv(c_in, &mut rng))),
             c_in,
@@ -2509,24 +3550,34 @@ mod tests {
         let db = dev.buffer_from_slice(&dout).unwrap();
 
         let (_, cache) = blk.forward(dev.as_ref(), &ops, &xb, t_in, &sb).unwrap();
-        let dx_buf = blk.backward(dev.as_ref(), &ops, &xb, &sb, &db, &cache).unwrap();
+        let dx_buf = blk
+            .backward(dev.as_ref(), &ops, &xb, &sb, &db, &cache)
+            .unwrap();
         let dx_gpu: Vec<f32> = dx_buf.to_vec().unwrap();
 
         let eval = |xv: &[f32]| -> f64 {
             let b = dev.buffer_from_slice(xv).unwrap();
             let (out, _) = blk.forward(dev.as_ref(), &ops, &b, t_in, &sb).unwrap();
             let ov: Vec<f32> = out.to_vec().unwrap();
-            ov.iter().zip(&dout).map(|(&a, &d)| f64::from(a) * f64::from(d)).sum()
+            ov.iter()
+                .zip(&dout)
+                .map(|(&a, &d)| f64::from(a) * f64::from(d))
+                .sum()
         };
         let eps = 1e-3f32;
         let mut max_err = 0.0f32;
         for i in (0..x.len()).step_by(5) {
-            let mut xp = x.clone(); xp[i] += eps;
-            let mut xm = x.clone(); xm[i] -= eps;
+            let mut xp = x.clone();
+            xp[i] += eps;
+            let mut xm = x.clone();
+            xm[i] -= eps;
             let num = ((eval(&xp) - eval(&xm)) / (2.0 * f64::from(eps))) as f32;
             max_err = max_err.max((dx_gpu[i] - num).abs());
         }
-        assert!(max_err < 3e-3, "AdainResBlk1d gradcheck failed: max_err={max_err}");
+        assert!(
+            max_err < 3e-3,
+            "AdainResBlk1d gradcheck failed: max_err={max_err}"
+        );
     }
 
     #[test]
@@ -2535,7 +3586,9 @@ mod tests {
         let ops = dev.load_audio_ops().expect("ops");
         let (t_len, c, k) = (12usize, 8usize, 3usize);
         let mut rng = StdRng::seed_from_u64(123);
-        let rv = |n: usize, r: &mut StdRng| -> Vec<f32> { (0..n).map(|_| r.random_range(-0.35..0.35)).collect() };
+        let rv = |n: usize, r: &mut StdRng| -> Vec<f32> {
+            (0..n).map(|_| r.random_range(-0.35..0.35)).collect()
+        };
         let dils = [1usize, 3, 5];
         let mut adain1 = Vec::new();
         let mut adain2 = Vec::new();
@@ -2546,15 +3599,43 @@ mod tests {
         for (i, &dil) in dils.iter().enumerate() {
             adain1.push(TrainLinear {
                 prefix: format!("a1.{i}"),
-                w: GpuParam::new(dev.as_ref(), format!("a1.{i}.w"), vec![2 * c, STYLE_D], &rv(2 * c * STYLE_D, &mut rng), true).unwrap(),
-                b: GpuParam::new(dev.as_ref(), format!("a1.{i}.b"), vec![2 * c], &rv(2 * c, &mut rng), false).unwrap(),
+                w: GpuParam::new(
+                    dev.as_ref(),
+                    format!("a1.{i}.w"),
+                    vec![2 * c, STYLE_D],
+                    &rv(2 * c * STYLE_D, &mut rng),
+                    true,
+                )
+                .unwrap(),
+                b: GpuParam::new(
+                    dev.as_ref(),
+                    format!("a1.{i}.b"),
+                    vec![2 * c],
+                    &rv(2 * c, &mut rng),
+                    false,
+                )
+                .unwrap(),
                 in_d: STYLE_D,
                 out_d: 2 * c,
             });
             adain2.push(TrainLinear {
                 prefix: format!("a2.{i}"),
-                w: GpuParam::new(dev.as_ref(), format!("a2.{i}.w"), vec![2 * c, STYLE_D], &rv(2 * c * STYLE_D, &mut rng), true).unwrap(),
-                b: GpuParam::new(dev.as_ref(), format!("a2.{i}.b"), vec![2 * c], &rv(2 * c, &mut rng), false).unwrap(),
+                w: GpuParam::new(
+                    dev.as_ref(),
+                    format!("a2.{i}.w"),
+                    vec![2 * c, STYLE_D],
+                    &rv(2 * c * STYLE_D, &mut rng),
+                    true,
+                )
+                .unwrap(),
+                b: GpuParam::new(
+                    dev.as_ref(),
+                    format!("a2.{i}.b"),
+                    vec![2 * c],
+                    &rv(2 * c, &mut rng),
+                    false,
+                )
+                .unwrap(),
                 in_d: STYLE_D,
                 out_d: 2 * c,
             });
@@ -2566,18 +3647,60 @@ mod tests {
             convs1.push(TrainConv1d {
                 prefix: format!("c1.{i}"),
                 weight_normed: false,
-                w: GpuParam::new(dev.as_ref(), format!("c1.{i}.w"), vec![c, c, k], &rv(c * c * k, &mut rng), true).unwrap(),
-                b: Some(GpuParam::new(dev.as_ref(), format!("c1.{i}.b"), vec![c], &rv(c, &mut rng), false).unwrap()),
+                w: GpuParam::new(
+                    dev.as_ref(),
+                    format!("c1.{i}.w"),
+                    vec![c, c, k],
+                    &rv(c * c * k, &mut rng),
+                    true,
+                )
+                .unwrap(),
+                b: Some(
+                    GpuParam::new(
+                        dev.as_ref(),
+                        format!("c1.{i}.b"),
+                        vec![c],
+                        &rv(c, &mut rng),
+                        false,
+                    )
+                    .unwrap(),
+                ),
                 zero_b: dev.buffer_from_slice(&vec![0.0f32; c]).unwrap(),
-                c_in: c, c_out: c, k, stride: 1, pad: pad1, dilation: dil,
+                c_in: c,
+                c_out: c,
+                k,
+                stride: 1,
+                pad: pad1,
+                dilation: dil,
             });
             convs2.push(TrainConv1d {
                 prefix: format!("c2.{i}"),
                 weight_normed: false,
-                w: GpuParam::new(dev.as_ref(), format!("c2.{i}.w"), vec![c, c, k], &rv(c * c * k, &mut rng), true).unwrap(),
-                b: Some(GpuParam::new(dev.as_ref(), format!("c2.{i}.b"), vec![c], &rv(c, &mut rng), false).unwrap()),
+                w: GpuParam::new(
+                    dev.as_ref(),
+                    format!("c2.{i}.w"),
+                    vec![c, c, k],
+                    &rv(c * c * k, &mut rng),
+                    true,
+                )
+                .unwrap(),
+                b: Some(
+                    GpuParam::new(
+                        dev.as_ref(),
+                        format!("c2.{i}.b"),
+                        vec![c],
+                        &rv(c, &mut rng),
+                        false,
+                    )
+                    .unwrap(),
+                ),
                 zero_b: dev.buffer_from_slice(&vec![0.0f32; c]).unwrap(),
-                c_in: c, c_out: c, k, stride: 1, pad: pad2, dilation: 1,
+                c_in: c,
+                c_out: c,
+                k,
+                stride: 1,
+                pad: pad2,
+                dilation: 1,
             });
         }
         let blk = TrainAdaInResBlock1 {
@@ -2597,11 +3720,22 @@ mod tests {
         let sb = dev.buffer_from_slice(&s).unwrap();
         let db = dev.buffer_from_slice(&dout).unwrap();
         let (_, caches) = blk.forward(dev.as_ref(), &ops, &xb, t_len, &sb).unwrap();
-        let dx_buf = blk.backward(dev.as_ref(), &ops, &sb, &db, t_len, &caches).unwrap();
+        let dx_buf = blk
+            .backward(dev.as_ref(), &ops, &sb, &db, t_len, &caches)
+            .unwrap();
         let dx_host = alloc_f32(dev.as_ref(), t_len * c, true).unwrap();
         {
             let mut enc = dev.begin_batch().unwrap();
-            ops.axpby(&mut enc, dx_buf.view(), dx_buf.view(), dx_host.view(), t_len * c, 1.0, 0.0).unwrap();
+            ops.axpby(
+                &mut enc,
+                dx_buf.view(),
+                dx_buf.view(),
+                dx_host.view(),
+                t_len * c,
+                1.0,
+                0.0,
+            )
+            .unwrap();
             enc.commit_and_wait().unwrap();
         }
         let dx_gpu: Vec<f32> = dx_host.to_vec().unwrap();
@@ -2610,20 +3744,37 @@ mod tests {
             let (out, _) = blk.forward(dev.as_ref(), &ops, &b, t_len, &sb).unwrap();
             let oh = alloc_f32(dev.as_ref(), t_len * c, true).unwrap();
             let mut enc = dev.begin_batch().unwrap();
-            ops.axpby(&mut enc, out.view(), out.view(), oh.view(), t_len * c, 1.0, 0.0).unwrap();
+            ops.axpby(
+                &mut enc,
+                out.view(),
+                out.view(),
+                oh.view(),
+                t_len * c,
+                1.0,
+                0.0,
+            )
+            .unwrap();
             enc.commit_and_wait().unwrap();
             let ov: Vec<f32> = oh.to_vec().unwrap();
-            ov.iter().zip(&dout).map(|(&a, &d)| f64::from(a) * f64::from(d)).sum()
+            ov.iter()
+                .zip(&dout)
+                .map(|(&a, &d)| f64::from(a) * f64::from(d))
+                .sum()
         };
         let eps = 1e-3f32;
         let mut max_err = 0.0f32;
         for i in (0..x.len()).step_by(5) {
-            let mut xp = x.clone(); xp[i] += eps;
-            let mut xm = x.clone(); xm[i] -= eps;
+            let mut xp = x.clone();
+            xp[i] += eps;
+            let mut xm = x.clone();
+            xm[i] -= eps;
             let num = ((eval(&xp) - eval(&xm)) / (2.0 * f64::from(eps))) as f32;
             max_err = max_err.max((dx_gpu[i] - num).abs());
         }
-        assert!(max_err < 5e-3, "AdaInResBlock1 gradcheck failed: max_err={max_err}");
+        assert!(
+            max_err < 5e-3,
+            "AdaInResBlock1 gradcheck failed: max_err={max_err}"
+        );
     }
 
     #[test]
@@ -2659,32 +3810,52 @@ mod tests {
             let p10 = s[s.len() / 10];
             let p50 = s[s.len() / 2];
             let p90 = s[s.len() * 9 / 10];
-            eprintln!("[DIAG] {name}: len={} min={min:.3} p10={p10:.3} p50={p50:.3} p90={p90:.3} max={max:.3} mean={mean:.3}", v.len());
+            eprintln!(
+                "[DIAG] {name}: len={} min={min:.3} p10={p10:.3} p50={p50:.3} p90={p90:.3} \
+                 max={max:.3} mean={mean:.3}",
+                v.len()
+            );
         };
         let f0_yin = yin_f0_80hz_24k(&wav_ref, f0_ref.len());
         stats("golden f0_pred", &f0_ref);
         stats("yin_f0(golden)", &f0_yin);
         stats("golden n_pred", &n_ref);
-        let f0_yin_vfrac = f0_yin.iter().filter(|&&x| x > 10.0).count() as f32 / f0_yin.len() as f32;
+        let f0_yin_vfrac =
+            f0_yin.iter().filter(|&&x| x > 10.0).count() as f32 / f0_yin.len() as f32;
         eprintln!("[DIAG] yin_f0 voiced_frac={f0_yin_vfrac:.2}");
-        assert!(f0_yin_vfrac > 0.40 && f0_yin_vfrac < 0.80, "yin_f0 voiced_frac out of range: {f0_yin_vfrac}");
+        assert!(
+            f0_yin_vfrac > 0.40 && f0_yin_vfrac < 0.80,
+            "yin_f0 voiced_frac out of range: {f0_yin_vfrac}"
+        );
 
         // Compare our calibrated compute_kokoro_n_from_mel against golden n_pred!
         let dev = Arc::new(tensa_metal::MetalContext::new().unwrap());
         let ops = dev.load_audio_ops().unwrap();
         let mel_ext = GpuMelExtractor::new(dev.as_ref()).unwrap();
         let wb = dev.buffer_from_slice(&wav_ref).unwrap();
-        let mel = mel_ext.extract_host(dev.as_ref(), &ops, &wb, 1, wav_ref.len()).unwrap();
+        let mel = mel_ext
+            .extract_host(dev.as_ref(), &ops, &wb, 1, wav_ref.len())
+            .unwrap();
         let n_cal = compute_kokoro_n_from_mel(&mel, n_ref.len());
         stats("calibrated n_gt", &n_cal);
-        let n_cal_mae = n_cal.iter().zip(&n_ref).map(|(a, b)| (a - b).abs()).sum::<f32>() / n_ref.len() as f32;
+        let n_cal_mae = n_cal
+            .iter()
+            .zip(&n_ref)
+            .map(|(a, b)| (a - b).abs())
+            .sum::<f32>()
+            / n_ref.len() as f32;
         eprintln!("[DIAG] calibrated n_gt vs golden n_pred MAE = {n_cal_mae:.4}");
-        assert!(n_cal_mae < 0.85, "calibrated n_gt MAE too high: {n_cal_mae}");
+        assert!(
+            n_cal_mae < 0.85,
+            "calibrated n_gt MAE too high: {n_cal_mae}"
+        );
 
         // Check step-0 export round-trip AND Stage 2 step-0 forward on golden_zm057!
         let base_bytes = std::fs::read(&model_path).unwrap();
         let st = SafeTensors::deserialize(&base_bytes).unwrap();
-        let encode = TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.encode", 514, 1024, false).unwrap();
+        let encode =
+            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.encode", 514, 1024, false)
+                .unwrap();
         let mut updates = BTreeMap::new();
         encode.export(&mut updates).unwrap();
         let tmp_p = std::env::temp_dir().join("kokoro_rt_test.safetensors");
@@ -2692,86 +3863,205 @@ mod tests {
         // Compare folded weights of every updated prefix directly!
         let rt_bytes = std::fs::read(&tmp_p).unwrap();
         let rt_st = SafeTensors::deserialize(&rt_bytes).unwrap();
-        for pfx in ["decoder.encode.conv1", "decoder.encode.conv2", "decoder.encode.conv1x1"] {
+        for pfx in [
+            "decoder.encode.conv1",
+            "decoder.encode.conv2",
+            "decoder.encode.conv1x1",
+        ] {
             let (s0, w0) = fold_weight_norm_dim0(&st, pfx).unwrap();
             let (s1, w1) = fold_weight_norm_dim0(&rt_st, pfx).unwrap();
-            let md = w0.iter().zip(&w1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let md = w0
+                .iter()
+                .zip(&w1)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
             eprintln!("[DIAG] folded {pfx}: s0={s0:?} s1={s1:?} max_diff={md:.8}");
         }
         for k in [
-            "decoder.encode.norm1.fc.weight", "decoder.encode.norm1.fc.bias",
-            "decoder.encode.norm2.fc.weight", "decoder.encode.norm2.fc.bias",
-            "decoder.encode.conv1.bias", "decoder.encode.conv2.bias",
+            "decoder.encode.norm1.fc.weight",
+            "decoder.encode.norm1.fc.bias",
+            "decoder.encode.norm2.fc.weight",
+            "decoder.encode.norm2.fc.bias",
+            "decoder.encode.conv1.bias",
+            "decoder.encode.conv2.bias",
         ] {
             let (_, v0) = read_f32_tensor(&st, k).unwrap();
             let (_, v1) = read_f32_tensor(&rt_st, k).unwrap();
-            let md = v0.iter().zip(&v1).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            eprintln!("[DIAG] tensor {k}: len={} vs {} max_diff={md:.8}", v0.len(), v1.len());
+            let md = v0
+                .iter()
+                .zip(&v1)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            eprintln!(
+                "[DIAG] tensor {k}: len={} vs {} max_diff={md:.8}",
+                v0.len(),
+                v1.len()
+            );
         }
         let m_orig = KokoroModel::load(Arc::clone(&dev), &model_path).unwrap();
         let m_rt = KokoroModel::load(Arc::clone(&dev), &tmp_p).unwrap();
-        let (w_orig, pros) = m_orig.synthesize_tokens(&ids, &ref_s, 1.0, Some(0)).unwrap();
-        let (w_orig2, _) = m_orig.synthesize_tokens(&ids, &ref_s, 1.0, Some(0)).unwrap();
+        let (w_orig, pros) = m_orig
+            .synthesize_tokens(&ids, &ref_s, 1.0, Some(0))
+            .unwrap();
+        let (w_orig2, _) = m_orig
+            .synthesize_tokens(&ids, &ref_s, 1.0, Some(0))
+            .unwrap();
         let (w_rt, pros_rt) = m_rt.synthesize_tokens(&ids, &ref_s, 1.0, Some(0)).unwrap();
-        let self_diff = w_orig.iter().zip(&w_orig2).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        let f0_rt_diff = pros.f0.iter().zip(&pros_rt.f0).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        let max_rt_diff = w_orig.iter().zip(&w_rt).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        eprintln!("[DIAG] self_diff={self_diff:.8} f0_rt_diff={f0_rt_diff:.8} export round-trip max_diff={max_rt_diff:.8}");
+        let self_diff = w_orig
+            .iter()
+            .zip(&w_orig2)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let f0_rt_diff = pros
+            .f0
+            .iter()
+            .zip(&pros_rt.f0)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_rt_diff = w_orig
+            .iter()
+            .zip(&w_rt)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        eprintln!(
+            "[DIAG] self_diff={self_diff:.8} f0_rt_diff={f0_rt_diff:.8} export round-trip \
+             max_diff={max_rt_diff:.8}"
+        );
         let _ = std::fs::remove_file(&tmp_p);
 
-        // Check Stage 2 forward on WIN_L slice of golden_zm057 using GT pros.asr / pros.f0 / pros.n!
+        // Check Stage 2 forward on WIN_L slice of golden_zm057 using GT pros.asr / pros.f0 /
+        // pros.n!
         let l0 = 10usize;
         let asr_win = &pros.asr[l0 * 512..(l0 + WIN_L) * 512];
         let f0_win = &pros.f0[l0 * 2..(l0 + WIN_L) * 2];
         let n_win = &pros.n[l0 * 2..(l0 + WIN_L) * 2];
         let wav_win = &w_orig[l0 * 600..(l0 + WIN_L) * 600];
         let s_ac_buf = dev.buffer_from_slice(&ref_s[..STYLE_D]).unwrap();
-        let f0_conv = TrainConv1d::load(dev.as_ref(), &st, "decoder.F0_conv", true, true, 2, 1, 1).unwrap();
-        let n_conv = TrainConv1d::load(dev.as_ref(), &st, "decoder.N_conv", true, true, 2, 1, 1).unwrap();
-        let asr_res_conv = TrainConv1d::load(dev.as_ref(), &st, "decoder.asr_res.0", true, true, 1, 0, 1).unwrap();
+        let f0_conv =
+            TrainConv1d::load(dev.as_ref(), &st, "decoder.F0_conv", true, true, 2, 1, 1).unwrap();
+        let n_conv =
+            TrainConv1d::load(dev.as_ref(), &st, "decoder.N_conv", true, true, 2, 1, 1).unwrap();
+        let asr_res_conv =
+            TrainConv1d::load(dev.as_ref(), &st, "decoder.asr_res.0", true, true, 1, 0, 1).unwrap();
         let decodes = [
-            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.0", 1090, 1024, false).unwrap(),
-            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.1", 1090, 1024, false).unwrap(),
-            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.2", 1090, 1024, false).unwrap(),
-            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.3", 1090, 512, true).unwrap(),
+            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.0", 1090, 1024, false)
+                .unwrap(),
+            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.1", 1090, 1024, false)
+                .unwrap(),
+            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.2", 1090, 1024, false)
+                .unwrap(),
+            TrainAdainResBlk1d::load(dev.as_ref(), &st, "decoder.decode.3", 1090, 512, true)
+                .unwrap(),
         ];
-        let (_, sw_vec) = read_f32_tensor(&st, "decoder.generator.m_source.l_linear.weight").unwrap();
+        let (_, sw_vec) =
+            read_f32_tensor(&st, "decoder.generator.m_source.l_linear.weight").unwrap();
         let (_, sb_vec) = read_f32_tensor(&st, "decoder.generator.m_source.l_linear.bias").unwrap();
         let mut source_w = [0.0f32; 9];
         source_w.copy_from_slice(&sw_vec[..9]);
         let source_b = sb_vec[0];
-        let up_specs = [(512usize, 256usize, 20usize, 10usize, 5usize), (256, 128, 12, 6, 3)];
+        let up_specs = [
+            (512usize, 256usize, 20usize, 10usize, 5usize),
+            (256, 128, 12, 6, 3),
+        ];
         let mut up_w = Vec::new();
         let mut up_b = Vec::new();
         for (i, &(ci, co, k, _, _)) in up_specs.iter().enumerate() {
-            let (_, uw) = fold_weight_norm_dim0(&st, &format!("decoder.generator.ups.{i}")).unwrap();
+            let (_, uw) =
+                fold_weight_norm_dim0(&st, &format!("decoder.generator.ups.{i}")).unwrap();
             let (_, ub) = read_f32_tensor(&st, &format!("decoder.generator.ups.{i}.bias")).unwrap();
-            up_w.push(GpuParam::new(dev.as_ref(), format!("up{i}.w"), vec![ci, co, k], &uw, true).unwrap());
-            up_b.push(GpuParam::new(dev.as_ref(), format!("up{i}.b"), vec![co], &ub, false).unwrap());
+            up_w.push(
+                GpuParam::new(dev.as_ref(), format!("up{i}.w"), vec![ci, co, k], &uw, true)
+                    .unwrap(),
+            );
+            up_b.push(
+                GpuParam::new(dev.as_ref(), format!("up{i}.b"), vec![co], &ub, false).unwrap(),
+            );
         }
         let noise_convs = [
-            TrainConv1d::load(dev.as_ref(), &st, "decoder.generator.noise_convs.0", false, true, 6, 3, 1).unwrap(),
-            TrainConv1d::load(dev.as_ref(), &st, "decoder.generator.noise_convs.1", false, true, 1, 0, 1).unwrap(),
+            TrainConv1d::load(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_convs.0",
+                false,
+                true,
+                6,
+                3,
+                1,
+            )
+            .unwrap(),
+            TrainConv1d::load(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_convs.1",
+                false,
+                true,
+                1,
+                0,
+                1,
+            )
+            .unwrap(),
         ];
         let noise_res = [
-            TrainAdaInResBlock1::load(dev.as_ref(), &st, "decoder.generator.noise_res.0", 256, 7, false).unwrap(),
-            TrainAdaInResBlock1::load(dev.as_ref(), &st, "decoder.generator.noise_res.1", 128, 11, false).unwrap(),
+            TrainAdaInResBlock1::load(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_res.0",
+                256,
+                7,
+                false,
+            )
+            .unwrap(),
+            TrainAdaInResBlock1::load(
+                dev.as_ref(),
+                &st,
+                "decoder.generator.noise_res.1",
+                128,
+                11,
+                false,
+            )
+            .unwrap(),
         ];
         let rb_specs = [(256, 3), (256, 7), (256, 11), (128, 3), (128, 7), (128, 11)];
         let mut resblocks = Vec::new();
         for (i, &(c, k)) in rb_specs.iter().enumerate() {
-            resblocks.push(TrainAdaInResBlock1::load(dev.as_ref(), &st, &format!("decoder.generator.resblocks.{i}"), c, k, false).unwrap());
+            resblocks.push(
+                TrainAdaInResBlock1::load(
+                    dev.as_ref(),
+                    &st,
+                    &format!("decoder.generator.resblocks.{i}"),
+                    c,
+                    k,
+                    false,
+                )
+                .unwrap(),
+            );
         }
-        let conv_post = TrainConv1d::load(dev.as_ref(), &st, "decoder.generator.conv_post", true, true, 1, 3, 1).unwrap();
+        let conv_post = TrainConv1d::load(
+            dev.as_ref(),
+            &st,
+            "decoder.generator.conv_post",
+            true,
+            true,
+            1,
+            3,
+            1,
+        )
+        .unwrap();
         let stft20 = Stft20::new();
         let mut rng = StdRng::seed_from_u64(42);
 
         let asr_buf = dev.buffer_from_slice(asr_win).unwrap();
         let f0_buf = dev.buffer_from_slice(f0_win).unwrap();
         let n_buf = dev.buffer_from_slice(n_win).unwrap();
-        let (_, f0_ds_b, _) = f0_conv.forward(dev.as_ref(), &ops, &f0_buf, 2 * WIN_L, true).unwrap();
-        let (_, n_ds_b, _) = n_conv.forward(dev.as_ref(), &ops, &n_buf, 2 * WIN_L, true).unwrap();
-        let (_, asr_res_b, _) = asr_res_conv.forward(dev.as_ref(), &ops, &asr_buf, WIN_L, true).unwrap();
+        let (_, f0_ds_b, _) = f0_conv
+            .forward(dev.as_ref(), &ops, &f0_buf, 2 * WIN_L, true)
+            .unwrap();
+        let (_, n_ds_b, _) = n_conv
+            .forward(dev.as_ref(), &ops, &n_buf, 2 * WIN_L, true)
+            .unwrap();
+        let (_, asr_res_b, _) = asr_res_conv
+            .forward(dev.as_ref(), &ops, &asr_buf, WIN_L, true)
+            .unwrap();
         let f0_ds: Vec<f32> = f0_ds_b.to_vec().unwrap();
         let n_ds: Vec<f32> = n_ds_b.to_vec().unwrap();
         let asr_res: Vec<f32> = asr_res_b.to_vec().unwrap();
@@ -2782,7 +4072,9 @@ mod tests {
             enc_in.push(n_ds[t]);
         }
         let enc_in_buf = dev.buffer_from_slice(&enc_in).unwrap();
-        let (mut cur_x, _) = encode.forward(dev.as_ref(), &ops, &enc_in_buf, WIN_L, &s_ac_buf).unwrap();
+        let (mut cur_x, _) = encode
+            .forward(dev.as_ref(), &ops, &enc_in_buf, WIN_L, &s_ac_buf)
+            .unwrap();
         for d_blk in &decodes {
             let x_h: Vec<f32> = cur_x.to_vec().unwrap();
             let mut dec_in = Vec::with_capacity(WIN_L * 1090);
@@ -2793,7 +4085,10 @@ mod tests {
                 dec_in.push(n_ds[t]);
             }
             let dib = dev.buffer_from_slice(&dec_in).unwrap();
-            cur_x = d_blk.forward(dev.as_ref(), &ops, &dib, WIN_L, &s_ac_buf).unwrap().0;
+            cur_x = d_blk
+                .forward(dev.as_ref(), &ops, &dib, WIN_L, &s_ac_buf)
+                .unwrap()
+                .0;
         }
         let har = compute_har_80hz(f0_win, &source_w, source_b, &stft20, &mut rng);
         let har_frames = har.len() / 22;
@@ -2809,8 +4104,24 @@ mod tests {
             let up_out = alloc_f32(dev.as_ref(), t_up * co, i == 1).unwrap();
             {
                 let mut enc = dev.begin_batch().unwrap();
-                ops.leaky_relu_fwd(&mut enc, gx.view(), lrelu.view(), t_gx * c_gx, 0.1).unwrap();
-                ops.conv_transpose_1d_fwd(&mut enc, lrelu.view(), up_w[i].w.view(), up_b[i].w.view(), col_scr.view(), up_out.view(), 1, t_gx, ci, co, up_k, up_s, up_pad).unwrap();
+                ops.leaky_relu_fwd(&mut enc, gx.view(), lrelu.view(), t_gx * c_gx, 0.1)
+                    .unwrap();
+                ops.conv_transpose_1d_fwd(
+                    &mut enc,
+                    lrelu.view(),
+                    up_w[i].w.view(),
+                    up_b[i].w.view(),
+                    col_scr.view(),
+                    up_out.view(),
+                    1,
+                    t_gx,
+                    ci,
+                    co,
+                    up_k,
+                    up_s,
+                    up_pad,
+                )
+                .unwrap();
                 enc.commit_and_wait().unwrap();
             }
             let (up_ready, t_st) = if i == 1 {
@@ -2822,22 +4133,59 @@ mod tests {
             } else {
                 (up_out, t_up)
             };
-            let (_, ns_c, _) = noise_convs[i].forward(dev.as_ref(), &ops, &har_buf, har_frames, false).unwrap();
-            let (ns_r, _) = noise_res[i].forward(dev.as_ref(), &ops, &ns_c, t_st, &s_ac_buf).unwrap();
+            let (_, ns_c, _) = noise_convs[i]
+                .forward(dev.as_ref(), &ops, &har_buf, har_frames, false)
+                .unwrap();
+            let (ns_r, _) = noise_res[i]
+                .forward(dev.as_ref(), &ops, &ns_c, t_st, &s_ac_buf)
+                .unwrap();
             let stage_in = alloc_f32(dev.as_ref(), t_st * co, false).unwrap();
             {
                 let mut enc = dev.begin_batch().unwrap();
-                ops.axpby(&mut enc, up_ready.view(), ns_r.view(), stage_in.view(), t_st * co, 1.0, 1.0).unwrap();
+                ops.axpby(
+                    &mut enc,
+                    up_ready.view(),
+                    ns_r.view(),
+                    stage_in.view(),
+                    t_st * co,
+                    1.0,
+                    1.0,
+                )
+                .unwrap();
                 enc.commit_and_wait().unwrap();
             }
-            let (rb0, _) = resblocks[i * 3].forward(dev.as_ref(), &ops, &stage_in, t_st, &s_ac_buf).unwrap();
-            let (rb1, _) = resblocks[i * 3 + 1].forward(dev.as_ref(), &ops, &stage_in, t_st, &s_ac_buf).unwrap();
-            let (rb2, _) = resblocks[i * 3 + 2].forward(dev.as_ref(), &ops, &stage_in, t_st, &s_ac_buf).unwrap();
+            let (rb0, _) = resblocks[i * 3]
+                .forward(dev.as_ref(), &ops, &stage_in, t_st, &s_ac_buf)
+                .unwrap();
+            let (rb1, _) = resblocks[i * 3 + 1]
+                .forward(dev.as_ref(), &ops, &stage_in, t_st, &s_ac_buf)
+                .unwrap();
+            let (rb2, _) = resblocks[i * 3 + 2]
+                .forward(dev.as_ref(), &ops, &stage_in, t_st, &s_ac_buf)
+                .unwrap();
             let stage_out = alloc_f32(dev.as_ref(), t_st * co, false).unwrap();
             {
                 let mut enc = dev.begin_batch().unwrap();
-                ops.axpby(&mut enc, rb0.view(), rb1.view(), stage_out.view(), t_st * co, 1.0 / 3.0, 1.0 / 3.0).unwrap();
-                ops.axpby(&mut enc, stage_out.view(), rb2.view(), stage_out.view(), t_st * co, 1.0, 1.0 / 3.0).unwrap();
+                ops.axpby(
+                    &mut enc,
+                    rb0.view(),
+                    rb1.view(),
+                    stage_out.view(),
+                    t_st * co,
+                    1.0 / 3.0,
+                    1.0 / 3.0,
+                )
+                .unwrap();
+                ops.axpby(
+                    &mut enc,
+                    stage_out.view(),
+                    rb2.view(),
+                    stage_out.view(),
+                    t_st * co,
+                    1.0,
+                    1.0 / 3.0,
+                )
+                .unwrap();
                 enc.commit_and_wait().unwrap();
             }
             gx = stage_out;
@@ -2847,10 +4195,13 @@ mod tests {
         let post_act = alloc_f32(dev.as_ref(), t_gx * c_gx, false).unwrap();
         {
             let mut enc = dev.begin_batch().unwrap();
-            ops.leaky_relu_fwd(&mut enc, gx.view(), post_act.view(), t_gx * c_gx, 0.01).unwrap();
+            ops.leaky_relu_fwd(&mut enc, gx.view(), post_act.view(), t_gx * c_gx, 0.01)
+                .unwrap();
             enc.commit_and_wait().unwrap();
         }
-        let (_, post_out, post_t) = conv_post.forward(dev.as_ref(), &ops, &post_act, t_gx, true).unwrap();
+        let (_, post_out, post_t) = conv_post
+            .forward(dev.as_ref(), &ops, &post_act, t_gx, true)
+            .unwrap();
         let spec_raw: Vec<f32> = post_out.to_vec().unwrap();
         let (wav_fake, _) = stft20.istft_fwd(&spec_raw, post_t);
 
@@ -2861,14 +4212,21 @@ mod tests {
         let dw_b = alloc_f32(dev.as_ref(), WIN_WAV, true).unwrap();
         {
             let mut enc = dev.begin_batch().unwrap();
-            mel_ext.encode_extract(&mut enc, &ops, wr_b.view(), &mws_r).unwrap();
-            mel_ext.encode_extract(&mut enc, &ops, wf_b.view(), &mws_f).unwrap();
-            mel_ext.encode_mel_l1_from_ws(&mut enc, &ops, &mws_f, &mws_r, dw_b.view(), 45.0, 0.0).unwrap();
+            mel_ext
+                .encode_extract(&mut enc, &ops, wr_b.view(), &mws_r)
+                .unwrap();
+            mel_ext
+                .encode_extract(&mut enc, &ops, wf_b.view(), &mws_f)
+                .unwrap();
+            mel_ext
+                .encode_mel_l1_from_ws(&mut enc, &ops, &mws_f, &mws_r, dw_b.view(), 45.0, 0.0)
+                .unwrap();
             enc.commit_and_wait().unwrap();
         }
         let mel_l1 = mws_f.loss_buf.to_vec::<f32>().unwrap()[0];
         let rms_r = (wav_win.iter().map(|&x| x * x).sum::<f32>() / wav_win.len() as f32).sqrt();
-        let rms_f = (wav_fake[..WIN_WAV].iter().map(|&x| x * x).sum::<f32>() / WIN_WAV as f32).sqrt();
+        let rms_f =
+            (wav_fake[..WIN_WAV].iter().map(|&x| x * x).sum::<f32>() / WIN_WAV as f32).sqrt();
         // Compare against KokoroModel::decode_with_style on the EXACT same 40-frame slice!
         let sub_pros = crate::kokoro::CachedProsody {
             asr: asr_win.to_vec(),
@@ -2877,26 +4235,42 @@ mod tests {
             l_frames: WIN_L,
             pred_dur: vec![1; WIN_L],
         };
-        let wav_kokoro_slice = m_orig.decode_with_style(&sub_pros, &ref_s[..STYLE_D], Some(0)).unwrap();
-        let rms_ks = (wav_kokoro_slice[..WIN_WAV].iter().map(|&x| x * x).sum::<f32>() / WIN_WAV as f32).sqrt();
+        let wav_kokoro_slice = m_orig
+            .decode_with_style(&sub_pros, &ref_s[..STYLE_D], Some(0))
+            .unwrap();
+        let rms_ks = (wav_kokoro_slice[..WIN_WAV]
+            .iter()
+            .map(|&x| x * x)
+            .sum::<f32>()
+            / WIN_WAV as f32)
+            .sqrt();
         let slice_diff = wav_fake[..WIN_WAV]
             .iter()
             .zip(&wav_kokoro_slice[..WIN_WAV])
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         eprintln!(
-            "[DIAG] Stage2 step0 on golden slice: mel_l1={mel_l1:.4} rms_full_slice={rms_r:.4} rms_train_slice={rms_f:.4} rms_kokoro_slice={rms_ks:.4} train_vs_kokoro_slice_maxdiff={slice_diff:.5}"
+            "[DIAG] Stage2 step0 on golden slice: mel_l1={mel_l1:.4} rms_full_slice={rms_r:.4} \
+             rms_train_slice={rms_f:.4} rms_kokoro_slice={rms_ks:.4} \
+             train_vs_kokoro_slice_maxdiff={slice_diff:.5}"
         );
         // Also check Mel L1 between wav_kokoro_slice and wav_win (full-utterance audio)
         let wk_b = dev.buffer_from_slice(&wav_kokoro_slice[..WIN_WAV]).unwrap();
         {
             let mut enc = dev.begin_batch().unwrap();
-            mel_ext.encode_extract(&mut enc, &ops, wk_b.view(), &mws_f).unwrap();
-            mel_ext.encode_mel_l1_from_ws(&mut enc, &ops, &mws_f, &mws_r, dw_b.view(), 45.0, 0.0).unwrap();
+            mel_ext
+                .encode_extract(&mut enc, &ops, wk_b.view(), &mws_f)
+                .unwrap();
+            mel_ext
+                .encode_mel_l1_from_ws(&mut enc, &ops, &mws_f, &mws_r, dw_b.view(), 45.0, 0.0)
+                .unwrap();
             enc.commit_and_wait().unwrap();
         }
         let mel_ks = mws_f.loss_buf.to_vec::<f32>().unwrap()[0];
-        eprintln!("[DIAG] KokoroModel::decode_with_style(40-frame slice) vs full-utterance mel_l1={mel_ks:.4}");
+        eprintln!(
+            "[DIAG] KokoroModel::decode_with_style(40-frame slice) vs full-utterance \
+             mel_l1={mel_ks:.4}"
+        );
 
         // Check CombinedDisc LSGAN step-0 losses on wav_win vs wav_fake
         let disc = CombinedDisc::new(dev.as_ref(), 32, 32, 42 + 77).unwrap();
@@ -2904,8 +4278,30 @@ mod tests {
         let dws_f = disc.alloc_workspace(dev.as_ref(), 1, WIN_WAV).unwrap();
         {
             let mut enc = dev.begin_batch().unwrap();
-            disc.encode_d_step_lsgan(&mut enc, &ops, wr_b.view(), wf_b.view(), &dws_r, &dws_f, true).unwrap();
-            disc.encode_g_step_lsgan(&mut enc, &ops, wr_b.view(), wf_b.view(), &dws_r, &dws_f, dw_b.view(), 1.0, 2.0, 0.0, true).unwrap();
+            disc.encode_d_step_lsgan(
+                &mut enc,
+                &ops,
+                wr_b.view(),
+                wf_b.view(),
+                &dws_r,
+                &dws_f,
+                true,
+            )
+            .unwrap();
+            disc.encode_g_step_lsgan(
+                &mut enc,
+                &ops,
+                wr_b.view(),
+                wf_b.view(),
+                &dws_r,
+                &dws_f,
+                dw_b.view(),
+                1.0,
+                2.0,
+                0.0,
+                true,
+            )
+            .unwrap();
             enc.commit_and_wait().unwrap();
         }
         let dl = dws_r.read_loss_d().unwrap();

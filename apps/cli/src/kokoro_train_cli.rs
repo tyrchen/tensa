@@ -9,9 +9,15 @@
 
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+#[cfg(target_os = "macos")]
+use anyhow::Context;
+use anyhow::Result;
+#[cfg(not(target_os = "macos"))]
+use anyhow::bail;
 use clap::Args;
+#[cfg(target_os = "macos")]
 use serde::Deserialize;
+#[cfg(target_os = "macos")]
 use tensa_audio_train::{
     kokoro::{VoicepackBank, load_kokoro_default},
     kokoro_train::{KokoroTrainConfig, pack_kdat_from_wavs_default, run_kokoro_training_default},
@@ -35,7 +41,8 @@ pub struct KokoroTrainArgs {
     #[arg(long)]
     pub pack_out: Option<PathBuf>,
 
-    /// Minimum speaker-invariant Mel-DTW cosine similarity to retain an aligned clip (`0.0..=1.0`).
+    /// Minimum speaker-invariant Mel-DTW cosine similarity to retain an aligned clip
+    /// (`0.0..=1.0`).
     #[arg(long, default_value_t = 0.45)]
     pub min_dtw_sim: f32,
 
@@ -102,7 +109,8 @@ pub struct KokoroTrainArgs {
     #[arg(long)]
     pub train_gen_stage0: bool,
 
-    /// Also fine-tune ALL `generator` resblock conv weights (off by default to protect harmonic purity).
+    /// Also fine-tune ALL `generator` resblock conv weights (off by default to protect harmonic
+    /// purity).
     #[arg(long)]
     pub train_gen_convs: bool,
 
@@ -123,23 +131,27 @@ pub struct KokoroTrainArgs {
     pub seed: u64,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Deserialize)]
 struct EvalItem {
     name: String,
     ids: Vec<i32>,
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, Deserialize)]
 struct PackItem {
     ids: Vec<i32>,
     wav: PathBuf,
 }
 
+#[cfg(target_os = "macos")]
 fn default_path(rel: &str) -> Option<PathBuf> {
     let p = dirs::home_dir()?.join(rel);
     p.exists().then_some(p)
 }
 
+#[cfg(target_os = "macos")]
 fn parse_dataset_spec(s: &str) -> Result<(PathBuf, f32)> {
     if let Some((p, w)) = s.rsplit_once(':')
         && let Ok(wf) = w.parse::<f32>()
@@ -181,7 +193,8 @@ pub fn run_kokoro_train_cli(args: KokoroTrainArgs) -> Result<()> {
             .as_ref()
             .context("--pack-out is required when --pack-json is provided")?;
         let items: Vec<PackItem> = serde_json::from_str(&std::fs::read_to_string(pack_json)?)?;
-        let pairs: Vec<(Vec<i32>, PathBuf)> = items.into_iter().map(|it| (it.ids, it.wav)).collect();
+        let pairs: Vec<(Vec<i32>, PathBuf)> =
+            items.into_iter().map(|it| (it.ids, it.wav)).collect();
         pack_kdat_from_wavs_default(
             &base_model,
             &fixed_style_256,
@@ -235,7 +248,9 @@ pub fn run_kokoro_train_cli(args: KokoroTrainArgs) -> Result<()> {
         if args.save_every > 0 {
             let mut step = args.save_every;
             while step < args.s2_steps {
-                let p = args.out_dir.join(format!("kokoro_s2_step{step:04}.safetensors"));
+                let p = args
+                    .out_dir
+                    .join(format!("kokoro_s2_step{step:04}.safetensors"));
                 if p.exists() {
                     to_render.push((format!("step{step:04}"), p));
                 }
@@ -250,7 +265,11 @@ pub fn run_kokoro_train_cli(args: KokoroTrainArgs) -> Result<()> {
                 let (wav, _) = model.synthesize_tokens(&it.ids, &fixed_style_256, 1.0, Some(0))?;
                 write_wav_24k(&out_s.join(format!("{}.wav", it.name)), &wav)?;
             }
-            println!("[kokoro-train] rendered {} eval clips -> {}", items.len(), out_s.display());
+            println!(
+                "[kokoro-train] rendered {} eval clips -> {}",
+                items.len(),
+                out_s.display()
+            );
         }
     }
     Ok(())

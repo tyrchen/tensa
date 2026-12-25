@@ -1193,7 +1193,8 @@ pub struct TrainTtsArgs {
     /// Train Tier-C v2 `NSF-ISTFTNet-Mini` harmonic-source vocoder (Stage 1 + Gate-1 Oracle WAVs).
     #[arg(long)]
     pub v2_voc: bool,
-    /// Train Tier-C v2 `AcousticCfm` (Stage 2: F0/VUV + Flow Matching + Gate-2 sharpness telemetry).
+    /// Train Tier-C v2 `AcousticCfm` (Stage 2: F0/VUV + Flow Matching + Gate-2 sharpness
+    /// telemetry).
     #[arg(long)]
     pub v2_ac: bool,
     /// Optional `NSF-ISTFTNet-Mini` checkpoint for Gate-2 E2E WAVs or `--v2-infer`.
@@ -1224,8 +1225,8 @@ pub struct TrainTtsArgs {
     /// Pretrained `charactr/vocos-mel-24khz/model.safetensors` path (auto-detected if omitted).
     #[arg(long)]
     pub vocos24k: Option<PathBuf>,
-    /// Render an evaluation JSON manifest (`[{"name","ids"}]`) with `AcousticCfm-100 + Vocos-24kHz`
-    /// (`--ac-ckpt`, `--mel-stats`, `--out` dir).
+    /// Render an evaluation JSON manifest (`[{"name","ids"}]`) with `AcousticCfm-100 +
+    /// Vocos-24kHz` (`--ac-ckpt`, `--mel-stats`, `--out` dir).
     #[arg(long)]
     pub v3_eval_json: Option<PathBuf>,
     /// Path to `mel_stats.json` saved during `AcousticCfm-100` training.
@@ -1256,16 +1257,19 @@ pub struct TrainTtsArgs {
     /// Fixed anchor voice name inside `--voices` (`zm_056` default).
     #[arg(long, default_value = "zm_056")]
     pub anchor_voice: String,
-    /// Train pure-Rust `MelVoiceAdapter` on a `MELPAIR1` dataset (`--out`, `--s2-steps`, `--bs-ac`).
+    /// Train pure-Rust `MelVoiceAdapter` on a `MELPAIR1` dataset (`--out`, `--s2-steps`,
+    /// `--bs-ac`).
     #[arg(long)]
     pub train_mel_adapter: Option<PathBuf>,
     /// Peak learning rate for `--train-mel-adapter`.
     #[arg(long, default_value_t = 3.0e-4)]
     pub adapter_lr: f32,
-    /// Render an evaluation JSON manifest (`[{"name","ids"}]`) with `Kokoro -> MelVoiceAdapter -> Vocos24k`.
+    /// Render an evaluation JSON manifest (`[{"name","ids"}]`) with `Kokoro -> MelVoiceAdapter ->
+    /// Vocos24k`.
     #[arg(long)]
     pub eval_mel_adapter: Option<PathBuf>,
-    /// Residual blending strength `alpha` for `--eval-mel-adapter` (`0.0 = raw Kokoro->Vocos`, `1.0 = full adapter`).
+    /// Residual blending strength `alpha` for `--eval-mel-adapter` (`0.0 = raw Kokoro->Vocos`,
+    /// `1.0 = full adapter`).
     #[arg(long, default_value_t = 1.0)]
     pub adapter_alpha: f32,
 }
@@ -4324,7 +4328,7 @@ fn run_train_asr(_args: TrainAsrArgs) -> Result<()> {
 }
 
 #[cfg(any(target_os = "macos", feature = "cuda"))]
-#[allow(clippy::print_stdout, clippy::print_stderr)]
+#[allow(clippy::disallowed_methods, clippy::print_stdout, clippy::print_stderr)]
 fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
     #[cfg(target_os = "macos")]
     if !args.pack_kokoro_mel_pairs.is_empty() {
@@ -4333,10 +4337,9 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
             .kokoro_model
             .clone()
             .unwrap_or_else(|| home.join(".cache/tensa/models/kokoro-v1_1-zh/model.safetensors"));
-        let voices_p = args
-            .voices
-            .clone()
-            .unwrap_or_else(|| home.join(".cache/tensa/models/kokoro-v1_1-zh/voices_zm.safetensors"));
+        let voices_p = args.voices.clone().unwrap_or_else(|| {
+            home.join(".cache/tensa/models/kokoro-v1_1-zh/voices_zm.safetensors")
+        });
         let vocos_p = args
             .vocos24k
             .clone()
@@ -4377,27 +4380,31 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
             save_every: args.eval_every,
             seed: args.seed,
         };
-        tensa_audio_train::mel_adapter::run_mel_adapter_training_default(
-            &cfg,
-            &mut |line| eprintln!("{line}"),
-        )?;
+        tensa_audio_train::mel_adapter::run_mel_adapter_training_default(&cfg, &mut |line| {
+            eprintln!("{line}")
+        })?;
         return Ok(());
     }
     #[cfg(target_os = "macos")]
     if let Some(eval_json) = &args.eval_mel_adapter {
         #[derive(serde::Deserialize)]
-        struct Ev { name: String, ids: Vec<i32> }
+        struct Ev {
+            name: String,
+            ids: Vec<i32>,
+        }
         #[derive(serde::Deserialize)]
-        struct Ms { mel_mean: f32, mel_std: f32 }
+        struct Ms {
+            mel_mean: f32,
+            mel_std: f32,
+        }
         let home = dirs::home_dir().context("missing HOME dir")?;
         let kokoro_p = args
             .kokoro_model
             .clone()
             .unwrap_or_else(|| home.join(".cache/tensa/models/kokoro-v1_1-zh/model.safetensors"));
-        let voices_p = args
-            .voices
-            .clone()
-            .unwrap_or_else(|| home.join(".cache/tensa/models/kokoro-v1_1-zh/voices_zm.safetensors"));
+        let voices_p = args.voices.clone().unwrap_or_else(|| {
+            home.join(".cache/tensa/models/kokoro-v1_1-zh/voices_zm.safetensors")
+        });
         let vocos_p = args
             .vocos24k
             .clone()
@@ -4406,10 +4413,11 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
             .ac_ckpt
             .as_ref()
             .context("--ac-ckpt (adapter checkpoint) is required for --eval-mel-adapter")?;
-        let ms_p = args
-            .mel_stats
-            .clone()
-            .unwrap_or_else(|| ad_p.parent().unwrap_or_else(|| Path::new(".")).join("mel_stats.json"));
+        let ms_p = args.mel_stats.clone().unwrap_or_else(|| {
+            ad_p.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("mel_stats.json")
+        });
         let ms: Ms = serde_json::from_str(&std::fs::read_to_string(&ms_p)?)?;
         let evs: Vec<Ev> = serde_json::from_str(&std::fs::read_to_string(eval_json)?)?;
         let pairs: Vec<(String, Vec<i32>)> = evs.into_iter().map(|e| (e.name, e.ids)).collect();
@@ -4434,7 +4442,10 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
     if !args.pack_kdat_mel256.is_empty() {
         let vocos_p = args
             .vocos24k
-            .or_else(|| dirs::home_dir().map(|h| h.join(".cache/tensa/models/vocos-mel-24khz/model.safetensors")))
+            .or_else(|| {
+                dirs::home_dir()
+                    .map(|h| h.join(".cache/tensa/models/vocos-mel-24khz/model.safetensors"))
+            })
             .context("missing vocos-mel-24khz/model.safetensors")?;
         let mut inputs = Vec::with_capacity(args.pack_kdat_mel256.len());
         for spec in &args.pack_kdat_mel256 {
@@ -4457,21 +4468,31 @@ fn run_train_tts(args: TrainTtsArgs) -> Result<()> {
     #[cfg(target_os = "macos")]
     if let Some(eval_json) = &args.v3_eval_json {
         #[derive(serde::Deserialize)]
-        struct Ev { name: String, ids: Vec<u32> }
+        struct Ev {
+            name: String,
+            ids: Vec<u32>,
+        }
         #[derive(serde::Deserialize)]
-        struct Ms { mel_mean: f32, mel_std: f32 }
+        struct Ms {
+            mel_mean: f32,
+            mel_std: f32,
+        }
         let vocos_p = args
             .vocos24k
-            .or_else(|| dirs::home_dir().map(|h| h.join(".cache/tensa/models/vocos-mel-24khz/model.safetensors")))
+            .or_else(|| {
+                dirs::home_dir()
+                    .map(|h| h.join(".cache/tensa/models/vocos-mel-24khz/model.safetensors"))
+            })
             .context("missing vocos-mel-24khz/model.safetensors")?;
         let ac_p = args
             .ac_ckpt
             .as_ref()
             .context("--ac-ckpt is required for --v3-eval-json")?;
-        let ms_p = args
-            .mel_stats
-            .clone()
-            .unwrap_or_else(|| ac_p.parent().unwrap_or_else(|| Path::new(".")).join("mel_stats.json"));
+        let ms_p = args.mel_stats.clone().unwrap_or_else(|| {
+            ac_p.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join("mel_stats.json")
+        });
         let ms: Ms = serde_json::from_str(&std::fs::read_to_string(&ms_p)?)?;
         let evs: Vec<Ev> = serde_json::from_str(&std::fs::read_to_string(eval_json)?)?;
         let pairs: Vec<(String, Vec<u32>)> = evs.into_iter().map(|e| (e.name, e.ids)).collect();

@@ -28,4 +28,9 @@ pub enum DataError {
     /// Index out of bounds or invalid dataset configuration.
     #[error("data error: {0}")]
     InvalidData(String),
+
+    /// Lance columnar storage or Arrow conversion failure.
+    #[cfg(feature = "lance")]
+    #[error("lance error: {0}")]
+    Lance(String),
 }
