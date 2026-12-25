@@ -73,6 +73,19 @@ pub(crate) struct SoftmaxBwdParams {
     pub(crate) _pad: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AdaLnParams {
+    pub(crate) batch: u32,
+    pub(crate) seq: u32,
+    pub(crate) dim: u32,
+    pub(crate) mod_stride: u32,
+    pub(crate) shift_off: u32,
+    pub(crate) scale_off: u32,
+    pub(crate) _pad0: u32,
+    pub(crate) _pad1: u32,
+}
+
 /// Cached fused super-op kernels loaded alongside [`PrimOps`].
 #[derive(Debug)]
 pub(crate) struct FusedOps<B: Backend> {
@@ -90,6 +103,12 @@ pub(crate) struct FusedOps<B: Backend> {
     pub(crate) sdpa_bwd_dkv_f32: B::Kernel,
     pub(crate) causal_softmax_f32: B::Kernel,
     pub(crate) softmax_bwd_f32: B::Kernel,
+    pub(crate) adaln_mod_fwd_f32: B::Kernel,
+    pub(crate) adaln_mod_bwd_dx_f32: B::Kernel,
+    pub(crate) adaln_mod_bwd_dmod_f32: B::Kernel,
+    pub(crate) gate_add_fwd_f32: B::Kernel,
+    pub(crate) gate_add_bwd_dx_f32: B::Kernel,
+    pub(crate) gate_add_bwd_dmod_f32: B::Kernel,
 }
 
 impl<B: Backend> FusedOps<B> {
@@ -109,6 +128,12 @@ impl<B: Backend> FusedOps<B> {
             sdpa_bwd_dkv_f32: lib.kernel("prim_sdpa_bwd_dkv_f32")?,
             causal_softmax_f32: lib.kernel("prim_causal_softmax_f32")?,
             softmax_bwd_f32: lib.kernel("prim_softmax_bwd_f32")?,
+            adaln_mod_fwd_f32: lib.kernel("prim_adaln_mod_fwd_f32")?,
+            adaln_mod_bwd_dx_f32: lib.kernel("prim_adaln_mod_bwd_dx_f32")?,
+            adaln_mod_bwd_dmod_f32: lib.kernel("prim_adaln_mod_bwd_dmod_f32")?,
+            gate_add_fwd_f32: lib.kernel("prim_gate_add_fwd_f32")?,
+            gate_add_bwd_dx_f32: lib.kernel("prim_gate_add_bwd_dx_f32")?,
+            gate_add_bwd_dmod_f32: lib.kernel("prim_gate_add_bwd_dmod_f32")?,
         })
     }
 }
@@ -319,6 +344,96 @@ impl<B: Backend> PrimOps<B> {
                 ds,
                 params,
             } => self.encode_softmax_bwd_f32(cmd, dp.view()?, probs.view()?, ds.view()?, *params),
+            QueuedPrim::AdaLnModFwd {
+                x,
+                mod_all,
+                y,
+                params,
+            } => self.encode_adaln_3buf(
+                cmd,
+                &self.fused.adaln_mod_fwd_f32,
+                x.view()?,
+                mod_all.view()?,
+                y.view()?,
+                *params,
+                (params.batch as usize) * (params.seq as usize) * (params.dim as usize),
+            ),
+            QueuedPrim::AdaLnModBwdDx {
+                dy,
+                mod_all,
+                dx,
+                params,
+            } => self.encode_adaln_3buf(
+                cmd,
+                &self.fused.adaln_mod_bwd_dx_f32,
+                dy.view()?,
+                mod_all.view()?,
+                dx.view()?,
+                *params,
+                (params.batch as usize) * (params.seq as usize) * (params.dim as usize),
+            ),
+            QueuedPrim::AdaLnModBwdDmod {
+                dy,
+                x,
+                d_mod_all,
+                params,
+            } => self.encode_adaln_3buf(
+                cmd,
+                &self.fused.adaln_mod_bwd_dmod_f32,
+                dy.view()?,
+                x.view()?,
+                d_mod_all.view()?,
+                *params,
+                (params.batch as usize) * (params.dim as usize),
+            ),
+            QueuedPrim::GateAddFwd {
+                res,
+                x,
+                mod_all,
+                out,
+                params,
+            } => {
+                let total = (params.batch as usize) * (params.seq as usize) * (params.dim as usize);
+                if total == 0 {
+                    return Ok(());
+                }
+                cmd.set_kernel(&self.fused.gate_add_fwd_f32)?;
+                cmd.set_buffer(0, res.view()?)?;
+                cmd.set_buffer(1, x.view()?)?;
+                cmd.set_buffer(2, mod_all.view()?)?;
+                cmd.set_buffer(3, out.view()?)?;
+                cmd.set_bytes(4, params)?;
+                cmd.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
+                Ok(())
+            }
+            QueuedPrim::GateAddBwdDx {
+                dy,
+                mod_all,
+                dx,
+                params,
+            } => self.encode_adaln_3buf(
+                cmd,
+                &self.fused.gate_add_bwd_dx_f32,
+                dy.view()?,
+                mod_all.view()?,
+                dx.view()?,
+                *params,
+                (params.batch as usize) * (params.seq as usize) * (params.dim as usize),
+            ),
+            QueuedPrim::GateAddBwdDmod {
+                dy,
+                x,
+                d_mod_all,
+                params,
+            } => self.encode_adaln_3buf(
+                cmd,
+                &self.fused.gate_add_bwd_dmod_f32,
+                dy.view()?,
+                x.view()?,
+                d_mod_all.view()?,
+                *params,
+                (params.batch as usize) * (params.dim as usize),
+            ),
             _ => unreachable!("non-fused op dispatched to encode_fused_queued"),
         }
     }
@@ -343,7 +458,8 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(2, m)?;
         cmd.set_buffer(3, v)?;
         cmd.set_bytes(4, &params)?;
-        cmd.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))?;
+        let n_threads = count.div_ceil(4);
+        cmd.dispatch_threads((n_threads, 1, 1), (256.min(n_threads), 1, 1))?;
         Ok(())
     }
 
@@ -681,6 +797,29 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(2, ds)?;
         cmd.set_bytes(3, &params)?;
         cmd.dispatch_threadgroups((params.rows as usize, 1, 1), (128, 1, 1))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_adaln_3buf(
+        &self,
+        cmd: &mut B::Batch,
+        kernel: &B::Kernel,
+        b0: B::View<'_>,
+        b1: B::View<'_>,
+        b2: B::View<'_>,
+        params: AdaLnParams,
+        total: usize,
+    ) -> Result<()> {
+        if total == 0 {
+            return Ok(());
+        }
+        cmd.set_kernel(kernel)?;
+        cmd.set_buffer(0, b0)?;
+        cmd.set_buffer(1, b1)?;
+        cmd.set_buffer(2, b2)?;
+        cmd.set_bytes(3, &params)?;
+        cmd.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
         Ok(())
     }
 }

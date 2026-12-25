@@ -71,6 +71,17 @@ struct SoftmaxBwdParams {
     uint _pad;
 };
 
+struct AdaLnParams {
+    uint batch;
+    uint seq;
+    uint dim;
+    uint mod_stride; // e.g. 6 * dim
+    uint shift_off;  // e.g. 0 * dim (or gate_off for gate_add)
+    uint scale_off;  // e.g. 1 * dim
+    uint _pad0;
+    uint _pad1;
+};
+
 // ----------------------------------------------------------------------------
 // 1. Fused In-Place AdamW
 // ----------------------------------------------------------------------------
@@ -83,14 +94,28 @@ kernel void prim_adamw_f32(
     constant AdamWParams& p [[buffer(4)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid >= p.count) return;
-    float gi = grad[gid];
-    float mi = fma(p.beta1, m[gid], p.one_minus_beta1 * gi);
-    float vi = fma(p.beta2, v[gid], p.one_minus_beta2 * gi * gi);
-    m[gid] = mi;
-    v[gid] = vi;
-    float denom = precise::sqrt(vi * p.inv_bc2) + p.eps;
-    param[gid] = fma(param[gid], p.decay_factor, -p.step_size * (mi / denom));
+    uint base = gid * 4u;
+    if (base >= p.count) return;
+    if (base + 4u <= p.count) {
+        float4 g4 = *(device const float4*)(grad + base);
+        float4 m4 = fma(p.beta1, *(device float4*)(m + base), p.one_minus_beta1 * g4);
+        float4 v4 = fma(p.beta2, *(device float4*)(v + base), p.one_minus_beta2 * g4 * g4);
+        *(device float4*)(m + base) = m4;
+        *(device float4*)(v + base) = v4;
+        float4 denom = precise::sqrt(v4 * p.inv_bc2) + p.eps;
+        float4 p4 = *(device float4*)(param + base);
+        *(device float4*)(param + base) = fma(p4, p.decay_factor, -p.step_size * (m4 / denom));
+        return;
+    }
+    for (uint i = base; i < p.count; ++i) {
+        float gi = grad[i];
+        float mi = fma(p.beta1, m[i], p.one_minus_beta1 * gi);
+        float vi = fma(p.beta2, v[i], p.one_minus_beta2 * gi * gi);
+        m[i] = mi;
+        v[i] = vi;
+        float denom = precise::sqrt(vi * p.inv_bc2) + p.eps;
+        param[i] = fma(param[i], p.decay_factor, -p.step_size * (mi / denom));
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -779,4 +804,123 @@ kernel void prim_softmax_bwd_f32(
     for (uint j = tid; j < p.cols; j += 128u) {
         ds[base + j] = probs[base + j] * (dp[base + j] - dot) * p.scale;
     }
+}
+
+// ----------------------------------------------------------------------------
+// 7. Fused DiT adaLN-Zero Modulation & Gate-Residual-Add (Zero Narrow Copies)
+// ----------------------------------------------------------------------------
+
+/// `y[b, s, d] = x[b, s, d] * (1.0 + mod_all[b, scale_off + d]) + mod_all[b, shift_off + d]`.
+kernel void prim_adaln_mod_fwd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* mod_all [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant AdaLnParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.seq) * ulong(p.dim);
+    if (ulong(gid) >= total) return;
+    uint d = gid % p.dim;
+    uint b = (gid / p.dim) / p.seq;
+    ulong mb = ulong(b) * ulong(p.mod_stride);
+    float shift = mod_all[mb + ulong(p.shift_off) + ulong(d)];
+    float scale = mod_all[mb + ulong(p.scale_off) + ulong(d)];
+    y[gid] = fma(x[gid], 1.0f + scale, shift);
+}
+
+/// `dx[b, s, d] = dy[b, s, d] * (1.0 + mod_all[b, scale_off + d])`.
+kernel void prim_adaln_mod_bwd_dx_f32(
+    device const float* dy [[buffer(0)]],
+    device const float* mod_all [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant AdaLnParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.seq) * ulong(p.dim);
+    if (ulong(gid) >= total) return;
+    uint d = gid % p.dim;
+    uint b = (gid / p.dim) / p.seq;
+    ulong mb = ulong(b) * ulong(p.mod_stride);
+    float scale = mod_all[mb + ulong(p.scale_off) + ulong(d)];
+    dx[gid] = dy[gid] * (1.0f + scale);
+}
+
+/// Coalesced reduction over `seq`: writes `d_shift` and `d_scale` directly into zeroed `d_mod_all[B, mod_stride]`.
+kernel void prim_adaln_mod_bwd_dmod_f32(
+    device const float* dy [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* d_mod_all [[buffer(2)]],
+    constant AdaLnParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.batch * p.dim;
+    if (gid >= total) return;
+    uint b = gid / p.dim;
+    uint d = gid % p.dim;
+    ulong base = ulong(b) * ulong(p.seq) * ulong(p.dim) + ulong(d);
+    float a_shift = 0.0f;
+    float a_scale = 0.0f;
+    for (uint s = 0u; s < p.seq; ++s) {
+        ulong off = base + ulong(s) * ulong(p.dim);
+        float g = dy[off];
+        a_shift += g;
+        a_scale = fma(g, x[off], a_scale);
+    }
+    ulong mb = ulong(b) * ulong(p.mod_stride);
+    d_mod_all[mb + ulong(p.shift_off) + ulong(d)] = a_shift;
+    d_mod_all[mb + ulong(p.scale_off) + ulong(d)] = a_scale;
+}
+
+/// `out[b, s, d] = res[b, s, d] + x[b, s, d] * mod_all[b, shift_off + d]` (`shift_off` holds `gate_off`).
+kernel void prim_gate_add_fwd_f32(
+    device const float* res [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device const float* mod_all [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant AdaLnParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.seq) * ulong(p.dim);
+    if (ulong(gid) >= total) return;
+    uint d = gid % p.dim;
+    uint b = (gid / p.dim) / p.seq;
+    float gate = mod_all[ulong(b) * ulong(p.mod_stride) + ulong(p.shift_off) + ulong(d)];
+    out[gid] = fma(x[gid], gate, res[gid]);
+}
+
+/// `dx[b, s, d] = dy[b, s, d] * mod_all[b, shift_off + d]`.
+kernel void prim_gate_add_bwd_dx_f32(
+    device const float* dy [[buffer(0)]],
+    device const float* mod_all [[buffer(1)]],
+    device float* dx [[buffer(2)]],
+    constant AdaLnParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.seq) * ulong(p.dim);
+    if (ulong(gid) >= total) return;
+    uint d = gid % p.dim;
+    uint b = (gid / p.dim) / p.seq;
+    float gate = mod_all[ulong(b) * ulong(p.mod_stride) + ulong(p.shift_off) + ulong(d)];
+    dx[gid] = dy[gid] * gate;
+}
+
+/// Coalesced reduction over `seq`: writes `d_gate` into zeroed `d_mod_all[B, mod_stride]`.
+kernel void prim_gate_add_bwd_dmod_f32(
+    device const float* dy [[buffer(0)]],
+    device const float* x [[buffer(1)]],
+    device float* d_mod_all [[buffer(2)]],
+    constant AdaLnParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.batch * p.dim;
+    if (gid >= total) return;
+    uint b = gid / p.dim;
+    uint d = gid % p.dim;
+    ulong base = ulong(b) * ulong(p.seq) * ulong(p.dim) + ulong(d);
+    float acc = 0.0f;
+    for (uint s = 0u; s < p.seq; ++s) {
+        ulong off = base + ulong(s) * ulong(p.dim);
+        acc = fma(dy[off], x[off], acc);
+    }
+    d_mod_all[ulong(b) * ulong(p.mod_stride) + ulong(p.shift_off) + ulong(d)] = acc;
 }

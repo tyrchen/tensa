@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Maximum queued GPU primitive dispatches before automatic command-buffer commit.
-const MAX_QUEUED_GPU_OPS: usize = 128;
+const MAX_QUEUED_GPU_OPS: usize = 256;
 
 /// [`CachingAllocator`], a deterministic [`PhiloxState`] RNG stream, and (on GPU backends) a
 /// zero-sync lazy command batch queue collapsing consecutive ops into single command buffers.
@@ -102,12 +102,31 @@ impl<B: PrimBackend> Device<B> {
             }
             std::mem::take(&mut *guard)
         };
-        let mut cmd = self.backend.begin_batch()?;
-        for (i, op) in ops.iter().enumerate() {
-            if i > 0 {
+        let mut cmd = self.backend.begin_concurrent_batch(true)?;
+        let mut written: Vec<usize> = Vec::with_capacity(32);
+        let mut read: Vec<usize> = Vec::with_capacity(64);
+        for op in &ops {
+            let mut read_haz = false;
+            let mut write_haz = false;
+            op.visit_hazards(
+                |r| {
+                    if written.contains(&r) {
+                        read_haz = true;
+                    }
+                },
+                |w| {
+                    if written.contains(&w) || read.contains(&w) {
+                        write_haz = true;
+                    }
+                },
+            );
+            if read_haz || write_haz {
                 cmd.barrier()?;
+                written.clear();
+                read.clear();
             }
             self.ops.encode_queued(&self.backend, &mut cmd, op)?;
+            op.visit_hazards(|r| read.push(r), |w| written.push(w));
         }
         cmd.commit_and_wait()?;
         drop(ops);

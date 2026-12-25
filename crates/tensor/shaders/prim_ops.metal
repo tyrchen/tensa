@@ -142,6 +142,20 @@ kernel void prim_strided_copy_f32(
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= p.numel) return;
+    uint inner = p._pad;
+    if (inner > 1u) {
+        uint inner_i = gid % inner;
+        uint rem = gid / inner;
+        ulong off = ulong(p.offset) + ulong(inner_i);
+        for (int d = int(p.rank) - 1; d >= 0; --d) {
+            uint dim = p.shape[d];
+            uint coord = rem % dim;
+            rem /= dim;
+            off += ulong(coord) * ulong(p.strides[d]);
+        }
+        dst[gid] = src[off];
+        return;
+    }
     uint rem = gid;
     ulong off = ulong(p.offset);
     for (int d = int(p.rank) - 1; d >= 0; --d) {
@@ -837,9 +851,9 @@ kernel void prim_col2im_2d_f32(
 }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
-/// Apple Silicon Metal 4 NAX 64x64x32 Batched FP32 GEMM (`zero SMEM, zero K-loop barriers`).
-/// Grid: `(ceil(n/64), ceil(m/64), batch)`, Threadgroup: `(128, 1, 1)` (4 simdgroups).
-template <bool TA, bool TB>
+/// Apple Silicon Metal 4 NAX Batched FP32 GEMM (`zero SMEM, zero K-loop barriers`).
+/// Instantiated at `64x64x32` (large GEMMs) and `32x32x32` (small/medium GEMMs & Attention BMMs).
+template <uint BM, uint BN, uint BK, bool TA, bool TB>
 static inline void prim_bmm_nax_impl(
     device const float* a,
     device const float* b,
@@ -847,10 +861,6 @@ static inline void prim_bmm_nax_impl(
     constant BmmParams& p,
     uint3 tgid
 ) {
-    constexpr uint BM = 64u;
-    constexpr uint BN = 64u;
-    constexpr uint BK = 32u;
-
     uint batch = tgid.z;
     if (batch >= p.batch) return;
     uint row0 = tgid.y * BM;
@@ -912,7 +922,7 @@ kernel void prim_bmm_nax_nn_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<false, false>(a, b, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 64u, 32u, false, false>(a, b, c, p, tgid); }
 
 kernel void prim_bmm_nax_nt_f32(
     device const float* a [[buffer(0)]],
@@ -920,7 +930,7 @@ kernel void prim_bmm_nax_nt_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<false, true>(a, b, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 64u, 32u, false, true>(a, b, c, p, tgid); }
 
 kernel void prim_bmm_nax_tn_f32(
     device const float* a [[buffer(0)]],
@@ -928,7 +938,7 @@ kernel void prim_bmm_nax_tn_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<true, false>(a, b, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 64u, 32u, true, false>(a, b, c, p, tgid); }
 
 kernel void prim_bmm_nax_tt_f32(
     device const float* a [[buffer(0)]],
@@ -936,5 +946,37 @@ kernel void prim_bmm_nax_tt_f32(
     device float* c [[buffer(2)]],
     constant BmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
-) { prim_bmm_nax_impl<true, true>(a, b, c, p, tgid); }
+) { prim_bmm_nax_impl<64u, 64u, 32u, true, true>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax32_nn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<32u, 32u, 32u, false, false>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax32_nt_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<32u, 32u, 32u, false, true>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax32_tn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<32u, 32u, 32u, true, false>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_nax32_tt_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant BmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_impl<32u, 32u, 32u, true, true>(a, b, c, p, tgid); }
 #endif

@@ -3,6 +3,7 @@
 //! differentiable operator suite (`clade:DES-497`, M1-PR2 & M3-PR1).
 #![forbid(unsafe_code)]
 
+pub mod adaln;
 pub mod context;
 pub mod conv_pool;
 pub mod custom;
@@ -11,6 +12,7 @@ pub mod norm_seq;
 pub mod pool_grid;
 pub mod variable;
 
+pub use adaln::{adaln_modulate, gate_residual_add};
 pub use context::{GradModeGuard, enable_grad, is_grad_enabled, no_grad, set_grad_enabled};
 pub use conv_pool::{
     Conv1dConfig, Conv2dConfig, Conv3dConfig, adaptive_avg_pool2d, avg_pool2d, conv_transpose1d,

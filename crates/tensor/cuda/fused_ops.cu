@@ -54,6 +54,17 @@ struct SoftmaxBwdParams {
     uint _pad;
 };
 
+struct AdaLnParams {
+    uint batch;
+    uint seq;
+    uint dim;
+    uint mod_stride;
+    uint shift_off;
+    uint scale_off;
+    uint _pad0;
+    uint _pad1;
+};
+
 __device__ __forceinline__ float tensa_warp_sum_f32(float v) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
@@ -69,15 +80,17 @@ TENSA_KERNEL prim_adamw_f32(
     float* v,
     const AdamWParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= p.count) return;
-    const float gi = __ldg(grad + gid);
-    const float mi = fmaf(p.beta1, m[gid], p.one_minus_beta1 * gi);
-    const float vi = fmaf(p.beta2, v[gid], p.one_minus_beta2 * gi * gi);
-    m[gid] = mi;
-    v[gid] = vi;
-    const float denom = sqrtf(vi * p.inv_bc2) + p.eps;
-    param[gid] = fmaf(param[gid], p.decay_factor, -p.step_size * (mi / denom));
+    const uint base = thread_position_in_grid().x * 4u;
+    if (base >= p.count) return;
+    for (uint i = base; i < min(base + 4u, p.count); ++i) {
+        const float gi = __ldg(grad + i);
+        const float mi = fmaf(p.beta1, m[i], p.one_minus_beta1 * gi);
+        const float vi = fmaf(p.beta2, v[i], p.one_minus_beta2 * gi * gi);
+        m[i] = mi;
+        v[i] = vi;
+        const float denom = sqrtf(vi * p.inv_bc2) + p.eps;
+        param[i] = fmaf(param[i], p.decay_factor, -p.step_size * (mi / denom));
+    }
 }
 
 TENSA_KERNEL prim_rms_norm_fwd_f32(
@@ -741,4 +754,119 @@ TENSA_KERNEL prim_softmax_bwd_f32(
     for (uint j = tid; j < p.cols; j += 128u) {
         ds[base + j] = __ldg(probs + base + j) * (__ldg(dp + base + j) - dot) * p.scale;
     }
+}
+
+TENSA_KERNEL prim_adaln_mod_fwd_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* mod_all,
+    float* y,
+    const AdaLnParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * p.seq * p.dim;
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint d = gid % p.dim;
+    const uint b = (gid / p.dim) / p.seq;
+    const ulong mb = static_cast<ulong>(b) * p.mod_stride;
+    const float shift = __ldg(mod_all + mb + p.shift_off + d);
+    const float scale = __ldg(mod_all + mb + p.scale_off + d);
+    y[gid] = fmaf(__ldg(x + gid), 1.0f + scale, shift);
+}
+
+TENSA_KERNEL prim_adaln_mod_bwd_dx_f32(
+    TENSA_GRID_PARAM,
+    const float* dy,
+    const float* mod_all,
+    float* dx,
+    const AdaLnParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * p.seq * p.dim;
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint d = gid % p.dim;
+    const uint b = (gid / p.dim) / p.seq;
+    const ulong mb = static_cast<ulong>(b) * p.mod_stride;
+    const float scale = __ldg(mod_all + mb + p.scale_off + d);
+    dx[gid] = __ldg(dy + gid) * (1.0f + scale);
+}
+
+TENSA_KERNEL prim_adaln_mod_bwd_dmod_f32(
+    TENSA_GRID_PARAM,
+    const float* dy,
+    const float* x,
+    float* d_mod_all,
+    const AdaLnParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const uint total = p.batch * p.dim;
+    if (gid >= total) return;
+    const uint b = gid / p.dim;
+    const uint d = gid % p.dim;
+    const ulong base = static_cast<ulong>(b) * p.seq * p.dim + d;
+    float a_shift = 0.0f;
+    float a_scale = 0.0f;
+    for (uint s = 0u; s < p.seq; ++s) {
+        const ulong off = base + static_cast<ulong>(s) * p.dim;
+        const float g = __ldg(dy + off);
+        a_shift += g;
+        a_scale = fmaf(g, __ldg(x + off), a_scale);
+    }
+    const ulong mb = static_cast<ulong>(b) * p.mod_stride;
+    d_mod_all[mb + p.shift_off + d] = a_shift;
+    d_mod_all[mb + p.scale_off + d] = a_scale;
+}
+
+TENSA_KERNEL prim_gate_add_fwd_f32(
+    TENSA_GRID_PARAM,
+    const float* res,
+    const float* x,
+    const float* mod_all,
+    float* out,
+    const AdaLnParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * p.seq * p.dim;
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint d = gid % p.dim;
+    const uint b = (gid / p.dim) / p.seq;
+    const float gate = __ldg(mod_all + static_cast<ulong>(b) * p.mod_stride + p.shift_off + d);
+    out[gid] = fmaf(__ldg(x + gid), gate, __ldg(res + gid));
+}
+
+TENSA_KERNEL prim_gate_add_bwd_dx_f32(
+    TENSA_GRID_PARAM,
+    const float* dy,
+    const float* mod_all,
+    float* dx,
+    const AdaLnParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * p.seq * p.dim;
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint d = gid % p.dim;
+    const uint b = (gid / p.dim) / p.seq;
+    const float gate = __ldg(mod_all + static_cast<ulong>(b) * p.mod_stride + p.shift_off + d);
+    dx[gid] = __ldg(dy + gid) * gate;
+}
+
+TENSA_KERNEL prim_gate_add_bwd_dmod_f32(
+    TENSA_GRID_PARAM,
+    const float* dy,
+    const float* x,
+    float* d_mod_all,
+    const AdaLnParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const uint total = p.batch * p.dim;
+    if (gid >= total) return;
+    const uint b = gid / p.dim;
+    const uint d = gid % p.dim;
+    const ulong base = static_cast<ulong>(b) * p.seq * p.dim + d;
+    float acc = 0.0f;
+    for (uint s = 0u; s < p.seq; ++s) {
+        const ulong off = base + static_cast<ulong>(s) * p.dim;
+        acc = fmaf(__ldg(dy + off), __ldg(x + off), acc);
+    }
+    d_mod_all[static_cast<ulong>(b) * p.mod_stride + p.shift_off + d] = acc;
 }

@@ -318,8 +318,38 @@ fn cpu_strided_copy_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let p: StridedCopyParams = args.bytes_as(2)?;
     let numel = p.numel as usize;
     let rank = p.rank as usize;
+    let inner = (p._pad as usize).max(1);
     let src = full_slice::<f32>(args, 0)?;
     let dst = args.buffer_mut_slice::<f32>(1, numel)?;
+
+    if inner > 1 {
+        let map_row = |row_id: usize| -> usize {
+            let mut rem = row_id;
+            let mut off = p.offset as usize;
+            for d in (0..rank).rev() {
+                let dim = p.shape[d] as usize;
+                let coord = rem % dim;
+                rem /= dim;
+                off += coord * (p.strides[d] as usize);
+            }
+            off
+        };
+        if numel < CPU_PAR_THRESHOLD {
+            for (row_id, dst_row) in dst.chunks_mut(inner).enumerate() {
+                let off = map_row(row_id);
+                dst_row.copy_from_slice(&src[off..off + inner]);
+            }
+        } else {
+            dst.par_chunks_mut(inner)
+                .enumerate()
+                .for_each(|(row_id, dst_row)| {
+                    let off = map_row(row_id);
+                    dst_row.copy_from_slice(&src[off..off + inner]);
+                });
+        }
+        return Ok(());
+    }
+
     let map_idx = |gid: usize| -> f32 {
         let mut rem = gid;
         let mut off = p.offset as usize;

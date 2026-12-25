@@ -12,8 +12,8 @@ use tensa_core::{ARENA_ALIGN, Backend, DeviceBuffer, Placement};
 
 use crate::error::Result;
 
-/// Default maximum cached idle bytes retained in free lists (`512 MiB`).
-const DEFAULT_MAX_CACHED_BYTES: usize = 512 * 1024 * 1024;
+/// Default maximum cached idle bytes retained in free lists (`1 GiB`).
+const DEFAULT_MAX_CACHED_BYTES: usize = 1024 * 1024 * 1024;
 
 /// Live allocation & cache hit telemetry for [`CachingAllocator`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

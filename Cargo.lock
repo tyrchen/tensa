@@ -5863,6 +5863,7 @@ name = "tensa-optim"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "rayon",
  "tensa-autograd",
  "tensa-conformance",
  "tensa-core",

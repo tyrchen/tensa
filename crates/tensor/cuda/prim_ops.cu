@@ -123,6 +123,20 @@ TENSA_KERNEL prim_strided_copy_f32(
 ) {
     const uint gid = thread_position_in_grid().x;
     if (gid >= p.numel) return;
+    const uint inner = p._pad;
+    if (inner > 1u) {
+        const uint inner_i = gid % inner;
+        uint rem = gid / inner;
+        ulong off = static_cast<ulong>(p.offset) + inner_i;
+        for (int d = static_cast<int>(p.rank) - 1; d >= 0; --d) {
+            const uint dim = p.shape[d];
+            const uint coord = rem % dim;
+            rem /= dim;
+            off += static_cast<ulong>(coord) * p.strides[d];
+        }
+        dst[gid] = __ldg(src + off);
+        return;
+    }
     uint rem = gid;
     ulong off = p.offset;
     for (int d = static_cast<int>(p.rank) - 1; d >= 0; --d) {

@@ -10,8 +10,8 @@ use super::Tensor;
 use crate::{
     error::{Result, TensorError},
     prim_ops::{
-        AdamWParams, BinaryOp, CausalSoftmaxParams, NormParams, PrimBackend, QueuedPrim,
-        SdpaParams, SoftmaxBwdParams, SwiGluParams, to_u32,
+        AdaLnParams, AdamWParams, BinaryOp, CausalSoftmaxParams, NormParams, PrimBackend,
+        QueuedPrim, SdpaParams, SoftmaxBwdParams, SwiGluParams, to_u32,
     },
 };
 
@@ -552,5 +552,182 @@ impl<B: PrimBackend> Tensor<B> {
             params,
         })?;
         Ok(ds)
+    }
+
+    /// Fused DiT adaLN modulation: `y[b, s, d] = x[b, s, d] * (1 + mod_all[b, scale_off + d]) +
+    /// mod_all[b, shift_off + d]`.
+    ///
+    /// # Errors
+    /// Propagates shape/execution errors.
+    pub fn adaln_mod_fwd(
+        &self,
+        mod_all: &Self,
+        shift_off: usize,
+        scale_off: usize,
+    ) -> Result<Self> {
+        let (b, s, d) = (self.dims()[0], self.dims()[1], self.dims()[2]);
+        let ms = mod_all.dims()[1];
+        let x_c = self.contiguous()?;
+        let m_c = mod_all.contiguous()?;
+        let y = Self::alloc_uninit(&self.device, [b, s, d], DType::F32)?;
+        let params = AdaLnParams {
+            batch: to_u32(b, "batch")?,
+            seq: to_u32(s, "seq")?,
+            dim: to_u32(d, "dim")?,
+            mod_stride: to_u32(ms, "mod_stride")?,
+            shift_off: to_u32(shift_off, "shift_off")?,
+            scale_off: to_u32(scale_off, "scale_off")?,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        self.device.enqueue(QueuedPrim::AdaLnModFwd {
+            x: Arc::clone(&x_c.storage),
+            mod_all: Arc::clone(&m_c.storage),
+            y: Arc::clone(&y.storage),
+            params,
+        })?;
+        Ok(y)
+    }
+
+    /// Fused DiT adaLN modulation backward returning `(dx, d_mod_all)`.
+    ///
+    /// # Errors
+    /// Propagates shape/execution errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn adaln_mod_bwd(
+        dy: &Self,
+        x: &Self,
+        mod_all: &Self,
+        shift_off: usize,
+        scale_off: usize,
+        need_dx: bool,
+        need_dmod: bool,
+    ) -> Result<(Option<Self>, Option<Self>)> {
+        let (b, s, d) = (x.dims()[0], x.dims()[1], x.dims()[2]);
+        let ms = mod_all.dims()[1];
+        let dy_c = dy.contiguous()?;
+        let x_c = x.contiguous()?;
+        let m_c = mod_all.contiguous()?;
+        let params = AdaLnParams {
+            batch: to_u32(b, "batch")?,
+            seq: to_u32(s, "seq")?,
+            dim: to_u32(d, "dim")?,
+            mod_stride: to_u32(ms, "mod_stride")?,
+            shift_off: to_u32(shift_off, "shift_off")?,
+            scale_off: to_u32(scale_off, "scale_off")?,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let dx = if need_dx {
+            let t = Self::alloc_uninit(&x.device, [b, s, d], DType::F32)?;
+            x.device.enqueue(QueuedPrim::AdaLnModBwdDx {
+                dy: Arc::clone(&dy_c.storage),
+                mod_all: Arc::clone(&m_c.storage),
+                dx: Arc::clone(&t.storage),
+                params,
+            })?;
+            Some(t)
+        } else {
+            None
+        };
+        let dmod = if need_dmod {
+            let t = Self::zeros(&x.device, [b, ms], DType::F32)?;
+            x.device.enqueue(QueuedPrim::AdaLnModBwdDmod {
+                dy: Arc::clone(&dy_c.storage),
+                x: Arc::clone(&x_c.storage),
+                d_mod_all: Arc::clone(&t.storage),
+                params,
+            })?;
+            Some(t)
+        } else {
+            None
+        };
+        Ok((dx, dmod))
+    }
+
+    /// Fused DiT gated residual add: `out[b, s, d] = res[b, s, d] + x[b, s, d] * mod_all[b,
+    /// gate_off + d]`.
+    ///
+    /// # Errors
+    /// Propagates shape/execution errors.
+    pub fn gate_add_fwd(&self, x: &Self, mod_all: &Self, gate_off: usize) -> Result<Self> {
+        let (b, s, d) = (self.dims()[0], self.dims()[1], self.dims()[2]);
+        let ms = mod_all.dims()[1];
+        let r_c = self.contiguous()?;
+        let x_c = x.contiguous()?;
+        let m_c = mod_all.contiguous()?;
+        let out = Self::alloc_uninit(&self.device, [b, s, d], DType::F32)?;
+        let params = AdaLnParams {
+            batch: to_u32(b, "batch")?,
+            seq: to_u32(s, "seq")?,
+            dim: to_u32(d, "dim")?,
+            mod_stride: to_u32(ms, "mod_stride")?,
+            shift_off: to_u32(gate_off, "gate_off")?,
+            scale_off: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        self.device.enqueue(QueuedPrim::GateAddFwd {
+            res: Arc::clone(&r_c.storage),
+            x: Arc::clone(&x_c.storage),
+            mod_all: Arc::clone(&m_c.storage),
+            out: Arc::clone(&out.storage),
+            params,
+        })?;
+        Ok(out)
+    }
+
+    /// Fused DiT gated residual add backward returning `(dx, d_mod_all)` (`d_res = dy` zero-copy).
+    ///
+    /// # Errors
+    /// Propagates shape/execution errors.
+    pub fn gate_add_bwd(
+        dy: &Self,
+        x: &Self,
+        mod_all: &Self,
+        gate_off: usize,
+        need_dx: bool,
+        need_dmod: bool,
+    ) -> Result<(Option<Self>, Option<Self>)> {
+        let (b, s, d) = (x.dims()[0], x.dims()[1], x.dims()[2]);
+        let ms = mod_all.dims()[1];
+        let dy_c = dy.contiguous()?;
+        let x_c = x.contiguous()?;
+        let m_c = mod_all.contiguous()?;
+        let params = AdaLnParams {
+            batch: to_u32(b, "batch")?,
+            seq: to_u32(s, "seq")?,
+            dim: to_u32(d, "dim")?,
+            mod_stride: to_u32(ms, "mod_stride")?,
+            shift_off: to_u32(gate_off, "gate_off")?,
+            scale_off: 0,
+            _pad0: 0,
+            _pad1: 0,
+        };
+        let dx = if need_dx {
+            let t = Self::alloc_uninit(&x.device, [b, s, d], DType::F32)?;
+            x.device.enqueue(QueuedPrim::GateAddBwdDx {
+                dy: Arc::clone(&dy_c.storage),
+                mod_all: Arc::clone(&m_c.storage),
+                dx: Arc::clone(&t.storage),
+                params,
+            })?;
+            Some(t)
+        } else {
+            None
+        };
+        let dmod = if need_dmod {
+            let t = Self::zeros(&x.device, [b, ms], DType::F32)?;
+            x.device.enqueue(QueuedPrim::GateAddBwdDmod {
+                dy: Arc::clone(&dy_c.storage),
+                x: Arc::clone(&x_c.storage),
+                d_mod_all: Arc::clone(&t.storage),
+                params,
+            })?;
+            Some(t)
+        } else {
+            None
+        };
+        Ok((dx, dmod))
     }
 }

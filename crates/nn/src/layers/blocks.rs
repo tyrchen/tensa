@@ -225,28 +225,24 @@ impl<B: PrimBackend> DiTBlock<B> {
     /// Propagates shape/execution errors.
     pub fn forward(&self, x: &Variable<B>, cond: &Variable<B>) -> Result<Variable<B>> {
         let d = self.embed_dim;
-        let mod_all = self.adaln.forward(&cond.silu()?)?.unsqueeze(1)?; // [B, 1, 6*D]
-        let shift_msa = mod_all.narrow(-1, 0, d)?;
-        let scale_msa = mod_all.narrow(-1, d, d)?;
-        let gate_msa = mod_all.narrow(-1, 2 * d, d)?;
-        let shift_mlp = mod_all.narrow(-1, 3 * d, d)?;
-        let scale_mlp = mod_all.narrow(-1, 4 * d, d)?;
-        let gate_mlp = mod_all.narrow(-1, 5 * d, d)?;
+        let mod_all = self.adaln.forward(&cond.silu()?)?; // [B, 6*D]
 
-        let n1 = self
-            .norm1
-            .forward(x)?
-            .mul(&scale_msa.add_scalar(1.0)?)?
-            .add(&shift_msa)?;
-        let h = x.add(&self.attn.forward(&n1, None, false)?.mul(&gate_msa)?)?;
+        let n1 = tensa_autograd::adaln_modulate(&self.norm1.forward(x)?, &mod_all, 0, d)?;
+        let h = tensa_autograd::gate_residual_add(
+            x,
+            &self.attn.forward(&n1, None, false)?,
+            &mod_all,
+            2 * d,
+        )?;
 
-        let n2 = self
-            .norm2
-            .forward(&h)?
-            .mul(&scale_mlp.add_scalar(1.0)?)?
-            .add(&shift_mlp)?;
+        let n2 = tensa_autograd::adaln_modulate(&self.norm2.forward(&h)?, &mod_all, 3 * d, 4 * d)?;
         let mlp = self.mlp_fc2.forward(&self.mlp_fc1.forward(&n2)?.gelu()?)?;
-        Ok(h.add(&mlp.mul(&gate_mlp)?)?)
+        Ok(tensa_autograd::gate_residual_add(
+            &h,
+            &mlp,
+            &mod_all,
+            5 * d,
+        )?)
     }
 }
 

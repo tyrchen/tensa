@@ -46,6 +46,10 @@ impl<B: Backend> PrimOps<B> {
             bmm_nax_nt_f32: lib.kernel("prim_bmm_nax_nt_f32").ok(),
             bmm_nax_tn_f32: lib.kernel("prim_bmm_nax_tn_f32").ok(),
             bmm_nax_tt_f32: lib.kernel("prim_bmm_nax_tt_f32").ok(),
+            bmm_nax32_nn_f32: lib.kernel("prim_bmm_nax32_nn_f32").ok(),
+            bmm_nax32_nt_f32: lib.kernel("prim_bmm_nax32_nt_f32").ok(),
+            bmm_nax32_tn_f32: lib.kernel("prim_bmm_nax32_tn_f32").ok(),
+            bmm_nax32_tt_f32: lib.kernel("prim_bmm_nax32_tt_f32").ok(),
             im2col_2d_f32: lib.kernel("prim_im2col_2d_f32")?,
             col2im_2d_f32: lib.kernel("prim_col2im_2d_f32")?,
             fused: FusedOps::from_library(lib)?,
@@ -319,13 +323,40 @@ impl<B: Backend> PrimOps<B> {
         if numel == 0 {
             return Ok(());
         }
-        let params = StridedCopyParams {
-            numel: to_u32(numel, "numel")?,
-            rank: to_u32(layout.rank(), "rank")?,
-            offset: to_u32(layout.offset_elems(), "offset")?,
-            _pad: 0,
-            shape: pack_dims(layout.dims(), "shape")?,
-            strides: pack_dims(layout.strides(), "strides")?,
+        let dims = layout.dims();
+        let strides = layout.strides();
+        let mut inner_contig = 1_usize;
+        let mut outer_rank = dims.len();
+        for d in (0..dims.len()).rev() {
+            if dims[d] == 1 {
+                outer_rank = d;
+                continue;
+            }
+            if strides[d] == inner_contig {
+                inner_contig *= dims[d];
+                outer_rank = d;
+            } else {
+                break;
+            }
+        }
+        let params = if inner_contig > 1 {
+            StridedCopyParams {
+                numel: to_u32(numel, "numel")?,
+                rank: to_u32(outer_rank, "rank")?,
+                offset: to_u32(layout.offset_elems(), "offset")?,
+                _pad: to_u32(inner_contig, "inner_contig")?,
+                shape: pack_dims(&dims[..outer_rank], "shape")?,
+                strides: pack_dims(&strides[..outer_rank], "strides")?,
+            }
+        } else {
+            StridedCopyParams {
+                numel: to_u32(numel, "numel")?,
+                rank: to_u32(layout.rank(), "rank")?,
+                offset: to_u32(layout.offset_elems(), "offset")?,
+                _pad: 1,
+                shape: pack_dims(dims, "shape")?,
+                strides: pack_dims(strides, "strides")?,
+            }
         };
         batch.set_kernel(&self.strided_copy_f32)?;
         batch.set_buffer(0, src)?;

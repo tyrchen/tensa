@@ -67,13 +67,37 @@ impl<B: Backend> PrimOps<B> {
                 cmd.try_encode_gemm(B::reborrow(a), B::reborrow(b), None, B::reborrow(c), desc)?;
         }
         if !used_vendor {
-            let nax_kernel = match (trans_a, trans_b) {
+            let grid_64 = m
+                .div_ceil(64)
+                .saturating_mul(n.div_ceil(64))
+                .saturating_mul(batch_size);
+            let prefer_nax32 = m <= 128 || n <= 128 || grid_64 < 64;
+            let nax32_kernel = if prefer_nax32 {
+                match (trans_a, trans_b) {
+                    (false, false) => self.bmm_nax32_nn_f32.as_ref(),
+                    (false, true) => self.bmm_nax32_nt_f32.as_ref(),
+                    (true, false) => self.bmm_nax32_tn_f32.as_ref(),
+                    (true, true) => self.bmm_nax32_tt_f32.as_ref(),
+                }
+            } else {
+                None
+            };
+            let nax64_kernel = match (trans_a, trans_b) {
                 (false, false) => self.bmm_nax_nn_f32.as_ref(),
                 (false, true) => self.bmm_nax_nt_f32.as_ref(),
                 (true, false) => self.bmm_nax_tn_f32.as_ref(),
                 (true, true) => self.bmm_nax_tt_f32.as_ref(),
             };
-            if let Some(nax) = nax_kernel {
+            if let Some(nax32) = nax32_kernel {
+                cmd.set_kernel(nax32)?;
+                cmd.set_buffer(0, a)?;
+                cmd.set_buffer(1, b)?;
+                cmd.set_buffer(2, c)?;
+                cmd.set_bytes(3, &params)?;
+                let gx = n.div_ceil(32);
+                let gy = m.div_ceil(32);
+                cmd.dispatch_threadgroups((gx, gy, batch_size), (128, 1, 1))?;
+            } else if let Some(nax) = nax64_kernel {
                 cmd.set_kernel(nax)?;
                 cmd.set_buffer(0, a)?;
                 cmd.set_buffer(1, b)?;

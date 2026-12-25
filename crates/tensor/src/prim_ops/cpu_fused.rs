@@ -9,7 +9,8 @@ use tensa_cpu::{CpuDispatchArgs, CpuLibraryBuilder};
 use super::{
     cpu_kernels::fast_exp_f32,
     fused::{
-        AdamWParams, CausalSoftmaxParams, NormParams, SdpaParams, SoftmaxBwdParams, SwiGluParams,
+        AdaLnParams, AdamWParams, CausalSoftmaxParams, NormParams, SdpaParams, SoftmaxBwdParams,
+        SwiGluParams,
     },
 };
 
@@ -153,15 +154,43 @@ fn cpu_rms_norm_bwd_dw_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()>
     let x = args.buffer_slice::<f32>(1, rows * cols)?;
     let rstd_in = args.buffer_slice::<f32>(2, rows)?;
     let dw = args.buffer_mut_slice::<f32>(3, cols)?;
-    dw.fill(0.0);
 
-    for (r, &rstd) in rstd_in.iter().enumerate() {
-        let base = r * cols;
-        let dyr = &dy[base..base + cols];
-        let xr = &x[base..base + cols];
-        for ((acc, &g), &xi) in dw.iter_mut().zip(dyr).zip(xr) {
-            *acc = (g * xi).mul_add(rstd, *acc);
+    if rows * cols < 65_536 {
+        dw.fill(0.0);
+        for (r, &rstd) in rstd_in.iter().enumerate() {
+            let base = r * cols;
+            let dyr = &dy[base..base + cols];
+            let xr = &x[base..base + cols];
+            for ((acc, &g), &xi) in dw.iter_mut().zip(dyr).zip(xr) {
+                *acc = (g * xi).mul_add(rstd, *acc);
+            }
         }
+    } else {
+        let reduced = (0..rows)
+            .into_par_iter()
+            .fold(
+                || vec![0.0_f32; cols],
+                |mut acc, r| {
+                    let rstd = rstd_in[r];
+                    let base = r * cols;
+                    let dyr = &dy[base..base + cols];
+                    let xr = &x[base..base + cols];
+                    for ((a, &g), &xi) in acc.iter_mut().zip(dyr).zip(xr) {
+                        *a = (g * xi).mul_add(rstd, *a);
+                    }
+                    acc
+                },
+            )
+            .reduce(
+                || vec![0.0_f32; cols],
+                |mut a, b| {
+                    for (av, bv) in a.iter_mut().zip(b) {
+                        *av += bv;
+                    }
+                    a
+                },
+            );
+        dw.copy_from_slice(&reduced);
     }
     Ok(())
 }
@@ -672,6 +701,170 @@ fn cpu_softmax_bwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
 }
 
 /// Registers all Phase 1B fused super-op CPU kernels onto a [`CpuLibraryBuilder`].
+fn cpu_adaln_mod_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: AdaLnParams = args.bytes_as(3)?;
+    let (b, s, d, ms, sh_off, sc_off) = (
+        p.batch as usize,
+        p.seq as usize,
+        p.dim as usize,
+        p.mod_stride as usize,
+        p.shift_off as usize,
+        p.scale_off as usize,
+    );
+    let x = args.buffer_slice::<f32>(0, b * s * d)?;
+    let mod_all = args.buffer_slice::<f32>(1, b * ms)?;
+    let y = args.buffer_mut_slice::<f32>(2, b * s * d)?;
+
+    y.par_chunks_mut(s * d).enumerate().for_each(|(bi, y_b)| {
+        let x_b = &x[bi * s * d..(bi + 1) * s * d];
+        let shift = &mod_all[bi * ms + sh_off..bi * ms + sh_off + d];
+        let scale = &mod_all[bi * ms + sc_off..bi * ms + sc_off + d];
+        for (yr, xr) in y_b.chunks_mut(d).zip(x_b.chunks(d)) {
+            for (((yo, &xi), &sc), &sh) in yr.iter_mut().zip(xr).zip(scale).zip(shift) {
+                *yo = xi.mul_add(1.0 + sc, sh);
+            }
+        }
+    });
+    Ok(())
+}
+
+fn cpu_adaln_mod_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: AdaLnParams = args.bytes_as(3)?;
+    let (b, s, d, ms, sc_off) = (
+        p.batch as usize,
+        p.seq as usize,
+        p.dim as usize,
+        p.mod_stride as usize,
+        p.scale_off as usize,
+    );
+    let dy = args.buffer_slice::<f32>(0, b * s * d)?;
+    let mod_all = args.buffer_slice::<f32>(1, b * ms)?;
+    let dx = args.buffer_mut_slice::<f32>(2, b * s * d)?;
+
+    dx.par_chunks_mut(s * d).enumerate().for_each(|(bi, dx_b)| {
+        let dy_b = &dy[bi * s * d..(bi + 1) * s * d];
+        let scale = &mod_all[bi * ms + sc_off..bi * ms + sc_off + d];
+        for (dxr, dyr) in dx_b.chunks_mut(d).zip(dy_b.chunks(d)) {
+            for ((dxo, &g), &sc) in dxr.iter_mut().zip(dyr).zip(scale) {
+                *dxo = g * (1.0 + sc);
+            }
+        }
+    });
+    Ok(())
+}
+
+fn cpu_adaln_mod_bwd_dmod_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: AdaLnParams = args.bytes_as(3)?;
+    let (b, s, d, ms, sh_off, sc_off) = (
+        p.batch as usize,
+        p.seq as usize,
+        p.dim as usize,
+        p.mod_stride as usize,
+        p.shift_off as usize,
+        p.scale_off as usize,
+    );
+    let dy = args.buffer_slice::<f32>(0, b * s * d)?;
+    let x = args.buffer_slice::<f32>(1, b * s * d)?;
+    let d_mod = args.buffer_mut_slice::<f32>(2, b * ms)?;
+
+    d_mod.par_chunks_mut(ms).enumerate().for_each(|(bi, dm_b)| {
+        let dy_b = &dy[bi * s * d..(bi + 1) * s * d];
+        let x_b = &x[bi * s * d..(bi + 1) * s * d];
+        let mut sh_acc = vec![0.0_f32; d];
+        let mut sc_acc = vec![0.0_f32; d];
+        for (dyr, xr) in dy_b.chunks(d).zip(x_b.chunks(d)) {
+            for (((sa, ca), &g), &xi) in sh_acc.iter_mut().zip(sc_acc.iter_mut()).zip(dyr).zip(xr) {
+                *sa += g;
+                *ca = g.mul_add(xi, *ca);
+            }
+        }
+        dm_b[sh_off..sh_off + d].copy_from_slice(&sh_acc);
+        dm_b[sc_off..sc_off + d].copy_from_slice(&sc_acc);
+    });
+    Ok(())
+}
+
+fn cpu_gate_add_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: AdaLnParams = args.bytes_as(4)?;
+    let (b, s, d, ms, g_off) = (
+        p.batch as usize,
+        p.seq as usize,
+        p.dim as usize,
+        p.mod_stride as usize,
+        p.shift_off as usize,
+    );
+    let res = args.buffer_slice::<f32>(0, b * s * d)?;
+    let x = args.buffer_slice::<f32>(1, b * s * d)?;
+    let mod_all = args.buffer_slice::<f32>(2, b * ms)?;
+    let out = args.buffer_mut_slice::<f32>(3, b * s * d)?;
+
+    out.par_chunks_mut(s * d)
+        .enumerate()
+        .for_each(|(bi, out_b)| {
+            let res_b = &res[bi * s * d..(bi + 1) * s * d];
+            let x_b = &x[bi * s * d..(bi + 1) * s * d];
+            let gate = &mod_all[bi * ms + g_off..bi * ms + g_off + d];
+            for ((or, rr), xr) in out_b.chunks_mut(d).zip(res_b.chunks(d)).zip(x_b.chunks(d)) {
+                for (((o, &rv), &xv), &gv) in or.iter_mut().zip(rr).zip(xr).zip(gate) {
+                    *o = xv.mul_add(gv, rv);
+                }
+            }
+        });
+    Ok(())
+}
+
+fn cpu_gate_add_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: AdaLnParams = args.bytes_as(3)?;
+    let (b, s, d, ms, g_off) = (
+        p.batch as usize,
+        p.seq as usize,
+        p.dim as usize,
+        p.mod_stride as usize,
+        p.shift_off as usize,
+    );
+    let dy = args.buffer_slice::<f32>(0, b * s * d)?;
+    let mod_all = args.buffer_slice::<f32>(1, b * ms)?;
+    let dx = args.buffer_mut_slice::<f32>(2, b * s * d)?;
+
+    dx.par_chunks_mut(s * d).enumerate().for_each(|(bi, dx_b)| {
+        let dy_b = &dy[bi * s * d..(bi + 1) * s * d];
+        let gate = &mod_all[bi * ms + g_off..bi * ms + g_off + d];
+        for (dxr, dyr) in dx_b.chunks_mut(d).zip(dy_b.chunks(d)) {
+            for ((dxo, &g), &gv) in dxr.iter_mut().zip(dyr).zip(gate) {
+                *dxo = g * gv;
+            }
+        }
+    });
+    Ok(())
+}
+
+fn cpu_gate_add_bwd_dmod_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: AdaLnParams = args.bytes_as(3)?;
+    let (b, s, d, ms, g_off) = (
+        p.batch as usize,
+        p.seq as usize,
+        p.dim as usize,
+        p.mod_stride as usize,
+        p.shift_off as usize,
+    );
+    let dy = args.buffer_slice::<f32>(0, b * s * d)?;
+    let x = args.buffer_slice::<f32>(1, b * s * d)?;
+    let d_mod = args.buffer_mut_slice::<f32>(2, b * ms)?;
+
+    d_mod.par_chunks_mut(ms).enumerate().for_each(|(bi, dm_b)| {
+        let dy_b = &dy[bi * s * d..(bi + 1) * s * d];
+        let x_b = &x[bi * s * d..(bi + 1) * s * d];
+        let dst = &mut dm_b[g_off..g_off + d];
+        dst.fill(0.0);
+        for (dyr, xr) in dy_b.chunks(d).zip(x_b.chunks(d)) {
+            for ((a, &g), &xi) in dst.iter_mut().zip(dyr).zip(xr) {
+                *a = g.mul_add(xi, *a);
+            }
+        }
+    });
+    Ok(())
+}
+
 pub(crate) fn register_cpu_fused_kernels(b: &mut CpuLibraryBuilder) {
     b.register("prim_adamw_f32", cpu_adamw_f32)
         .register("prim_rms_norm_fwd_f32", cpu_rms_norm_fwd_f32)
@@ -689,5 +882,11 @@ pub(crate) fn register_cpu_fused_kernels(b: &mut CpuLibraryBuilder) {
         .register("prim_sdpa_bwd_dq_f32", cpu_sdpa_bwd_dq_f32)
         .register("prim_sdpa_bwd_dkv_f32", cpu_sdpa_bwd_dkv_f32)
         .register("prim_causal_softmax_f32", cpu_causal_softmax_f32)
-        .register("prim_softmax_bwd_f32", cpu_softmax_bwd_f32);
+        .register("prim_softmax_bwd_f32", cpu_softmax_bwd_f32)
+        .register("prim_adaln_mod_fwd_f32", cpu_adaln_mod_fwd_f32)
+        .register("prim_adaln_mod_bwd_dx_f32", cpu_adaln_mod_bwd_dx_f32)
+        .register("prim_adaln_mod_bwd_dmod_f32", cpu_adaln_mod_bwd_dmod_f32)
+        .register("prim_gate_add_fwd_f32", cpu_gate_add_fwd_f32)
+        .register("prim_gate_add_bwd_dx_f32", cpu_gate_add_bwd_dx_f32)
+        .register("prim_gate_add_bwd_dmod_f32", cpu_gate_add_bwd_dmod_f32);
 }

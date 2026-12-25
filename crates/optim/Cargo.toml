@@ -17,6 +17,7 @@ default = []
 cuda = ["tensa-tensor/cuda", "tensa-autograd/cuda", "tensa-nn/cuda"]
 
 [dependencies]
+rayon.workspace = true
 tensa-autograd.workspace = true
 tensa-core.workspace = true
 tensa-nn.workspace = true
