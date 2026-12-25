@@ -1,19 +1,26 @@
 //! Numerical parity tests for [`tensa_ops::SharedQuantOps`] (`clade:DES-479` Phase 1).
 #![forbid(unsafe_code)]
 
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
-mod metal_parity {
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+mod gpu_parity {
     use std::sync::Arc;
 
     use half::bf16;
     use tensa_core::{
         Backend, CommandList, DeviceBuffer, DeviceView, Placement, QuantWeight, Result,
     };
-    use tensa_metal::MetalContext;
     use tensa_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedOpsLibrary, SharedQuantOps};
 
-    fn load_ops() -> Result<(Arc<MetalContext>, SharedQuantOps<MetalContext>)> {
-        let dev = Arc::new(MetalContext::new()?);
+    #[cfg(feature = "cuda")]
+    type TestBackend = tensa_cuda::CudaContext;
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    type TestBackend = tensa_metal::MetalContext;
+
+    fn load_ops() -> Result<(Arc<TestBackend>, SharedQuantOps<TestBackend>)> {
+        #[cfg(feature = "cuda")]
+        let dev = Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?);
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+        let dev = Arc::new(tensa_metal::MetalContext::new()?);
         let lib = SharedOpsLibrary::load(Arc::clone(&dev))?;
         let ops = SharedQuantOps::from_library(dev.as_ref(), lib.library())?;
         Ok((dev, ops))
@@ -57,12 +64,12 @@ mod metal_parity {
 
     // Pack one bit at a time, independently of the vectorized GPU extraction.
     fn packed_fixture(
-        dev: &MetalContext,
+        dev: &TestBackend,
         bits: usize,
         gs: usize,
         n: usize,
         k: usize,
-    ) -> Result<(QuantWeight<MetalContext>, Vec<f32>)> {
+    ) -> Result<(QuantWeight<TestBackend>, Vec<f32>)> {
         let mut raw = vec![0u8; n * k * bits / 8];
         let mut dense = Vec::new();
         let mut scales = Vec::new();
@@ -244,11 +251,18 @@ mod metal_parity {
             weights.push(qw);
             dense_rows.extend_from_slice(&dense);
         }
-        let mut reference = Vec::new();
+        let mut ref_f32 = Vec::new();
+        let mut ref_bf16_w = Vec::new();
         for row in inputs.chunks_exact(k) {
             for weight in dense_rows.chunks_exact(k) {
-                reference.push(bf16::from_f32(
+                ref_f32.push(bf16::from_f32(
                     row.iter().zip(weight).map(|(a, b)| a.to_f32() * b).sum(),
+                ));
+                ref_bf16_w.push(bf16::from_f32(
+                    row.iter()
+                        .zip(weight)
+                        .map(|(a, b)| a.to_f32() * bf16::from_f32(*b).to_f32())
+                        .sum(),
                 ));
             }
         }
@@ -269,8 +283,14 @@ mod metal_parity {
                 col_offset += qw.out_dim;
             }
             batch.commit_and_wait()?;
+            // CUDA `qmm_affine_*` dequantizes weights into BF16 SMEM before MMA; Metal keeps FP32.
+            let expected = if cfg!(feature = "cuda") && m > 1 {
+                &ref_bf16_w
+            } else {
+                &ref_f32
+            };
             for (i, v) in bytes_to_bf16(y.as_bytes()?).iter().enumerate() {
-                assert_eq!(*v, reference[i], "strided mixed m={m}, i={i}");
+                assert_eq!(*v, expected[i], "strided mixed m={m}, i={i}");
             }
         }
         Ok(())

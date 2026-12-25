@@ -536,7 +536,7 @@ TENSA_KERNEL_BOUNDS(128, 4) bf16_gemm(
     }
 
     tensa_bf16_detail::store_warp_mma_bf16<1>(
-        y, bias, row0, col0, warp_m_row, warp_n_row, m_dim, n_dim, has_bias, lane, c, out_stride
+        y, bias, row0, col0, warp_m_row, warp_n_row, m_dim, n_dim, has_bias, lane, c
     );
 #elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 750
     // Turing SM75 native FP16 Tensor Core path (`mma.sync.m16n8k8.f32.f16.f16.f32`, 65 TFLOPS on T4):

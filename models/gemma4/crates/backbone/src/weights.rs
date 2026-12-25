@@ -977,7 +977,7 @@ mod tests {
         Ok(())
     }
 
-    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
     #[test]
     fn load_mixed_mlx_embedding_and_fused_projections() -> Result<()> {
         use std::io::Write;
@@ -1012,7 +1012,15 @@ mod tests {
         tmp.write_all(&header)?;
         tmp.write_all(&data)?;
         let repo = SafetensorsRepo::open_file(tmp.path())?;
+        #[cfg(feature = "cuda")]
+        let dev = tensa_cuda::CudaContext::with_ordinal(0)?;
+        #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         let dev = tensa_metal::MetalContext::new()?;
+        let read_bytes = |buf: &_| -> Result<Vec<u8>> {
+            let mut out = vec![0_u8; DeviceBuffer::len_bytes(buf)];
+            dev.read_device_bytes_at(buf, 0, &mut out)?;
+            Ok(out)
+        };
         let cfg = Some(QuantizationConfig {
             bits: 4,
             group_size: 32,
@@ -1023,7 +1031,7 @@ mod tests {
             return Err(Gemma4Error::Config("expected quantized embedding".into()));
         };
         assert_eq!(embed.bits, 6);
-        assert_eq!(embed.w_q.as_bytes()?, &[255; 24]);
+        assert_eq!(read_bytes(&embed.w_q)?, &[255; 24]);
         let vision = crate::vision::load_vision_projection(&dev, &repo, "b.weight", 1, 32)?;
         assert!(matches!(vision, LinearWeight::Quant(q) if q.bits == 5 && q.w_q.len_bytes() == 20));
         for (name, bits) in [("b.weight", 5), ("c.weight", 6)] {
@@ -1036,13 +1044,13 @@ mod tests {
                 (q.out_dim, q.in_dim, q.bits, q.group_size),
                 (2, 32, bits, 32)
             );
-            assert_eq!(q.w_q.as_bytes()?, vec![255; bits as usize * 8]);
+            assert_eq!(read_bytes(&q.w_q)?, vec![255; bits as usize * 8]);
             assert_eq!(
-                q.scales.as_bytes()?,
+                read_bytes(&q.scales)?,
                 bf16::from_f32(0.5).to_le_bytes().repeat(2)
             );
             assert_eq!(
-                q.biases.as_bytes()?,
+                read_bytes(&q.biases)?,
                 bf16::from_f32(-1.0).to_le_bytes().repeat(2)
             );
         }
