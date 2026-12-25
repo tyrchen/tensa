@@ -547,8 +547,7 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
             out
         };
         if loaded_clips.is_empty() {
-            eprintln!("[audio-verify] WARNING: no clips in {}", input.display());
-            continue;
+            bail!("no audio clips found in {}", input.display());
         }
 
         let mut clip_reports = Vec::with_capacity(loaded_clips.len());

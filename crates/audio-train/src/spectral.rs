@@ -1,16 +1,15 @@
 //! GPU Mel filterbank extractor and zero-sync Multi-Resolution STFT + Log-Mel loss
 //! (`clade:DES-481`).
 //!
-//! 100% mathematically matched to `train_tierc.py` (`MelExtractor` & `MultiResSpecLoss`),
-//! executed entirely on GPU with pre-allocated workspaces and zero mid-step host readbacks.
+//! Executed entirely on GPU with pre-allocated workspaces and zero mid-step host readbacks.
 #![forbid(unsafe_code)]
 
 use tensa_core::{Backend, CommandList, DeviceBuffer, KernelEncoder, Placement};
 use tensa_ops::{MelCropParams, SharedAudioOps, SpecLossParams};
 
-use crate::error::Result;
+use crate::error::{AudioTrainError, Result};
 
-/// Sample rate for Tier-C audio (24 kHz).
+/// Default audio sample rate (24 kHz).
 pub const SR: usize = 24_000;
 /// Frame hop in samples (80 Hz frame rate).
 pub const HOP: usize = 300;
@@ -75,7 +74,7 @@ pub struct MelWorkspace<B: Backend> {
     d_mag: B::Buffer,
     d_spec: B::Buffer,
     bwd_frames: B::Buffer,
-    /// Output `d_wav[B, wav_len]` from [`GpuMelExtractor::encode_mel_l1_bwd`].
+    /// Output `d_wav[B, wav_len]` from [`GpuMelExtractor::encode_mel_l1_from_ws`].
     pub d_wav: B::Buffer,
     /// Single-element GPU loss scalar buffer.
     pub loss_buf: B::Buffer,
@@ -90,7 +89,7 @@ impl<B: Backend> std::fmt::Debug for MelWorkspace<B> {
     }
 }
 
-/// GPU 80-bin 24 kHz log-Mel extractor (matches `train_tierc.py::MelExtractor`).
+/// GPU 80-bin 24 kHz log-Mel extractor.
 pub struct GpuMelExtractor<B: Backend> {
     win: B::Buffer,
     mel_fb: B::Buffer,
@@ -200,60 +199,13 @@ impl<B: Backend> GpuMelExtractor<B> {
         Ok(())
     }
 
-    /// Encodes differentiable Mel L1 loss `loss_weight * L1(mel(wav_pred), mel_gt)` and adds its
-    /// waveform gradient into `d_wav_acc` on GPU (zero host sync).
-    ///
-    /// Prerequisite: `self.encode_extract(enc, audio, wav_pred, ws)` was just encoded so `ws.spec`,
-    /// `ws.mag`, `ws.raw_mel`, and `ws.log_mel` hold the forward activations of `wav_pred`.
-    ///
-    /// # Errors
-    /// Propagates GPU dispatch errors.
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_mel_l1_bwd<E: KernelEncoder<B>>(
-        &self,
-        enc: &mut E,
-        audio: &SharedAudioOps<B>,
-        mel_gt: B::View<'_>,
-        ws: &MelWorkspace<B>,
-        d_wav_acc: B::View<'_>,
-        loss_weight: f32,
-        acc_beta: f32,
-    ) -> Result<()> {
-        let p = SharedAudioOps::<B>::stft_params(ws.batch, ws.wav_len, MEL_NFFT, HOP, true)?;
-        let rows = ws.batch * ws.n_frames;
-        let n_freq = p.n_freq as usize;
-        let t_mel_len = ws.batch * ws.t_out * N_MEL;
-
-        // Compute mean L1 scalar into ws.loss_buf[0]
-        audio.l1_mean_reduce(
-            enc,
-            ws.log_mel.view(),
-            mel_gt,
-            ws.loss_buf.view(),
-            t_mel_len,
-            1.0,
-            0.0,
-        )?;
-
-        // Zero d_raw_mel (since n_frames may exceed t_out by 1 frame)
-        audio.fill(enc, ws.d_raw_mel.view(), rows * N_MEL, 0.0)?;
-        // Note: when wav_len = T * HOP, n_frames = T + 1; for t < t_out, spec_grad_mel on exact
-        // cropped length only works if batch == 1 or stride matches. Instead, we handle exact
-        // `raw_mel` gradient using `mel_gt` when `n_frames == t_out`, or simpler: compute d_mel
-        // directly from `raw_mel` vs `raw_mel_gt` if passed, OR note that `mel_gt` has shape
-        // [B, t_out, 80] and `ws.raw_mel` has [B, n_frames, 80]. To avoid stride mismatch for
-        // batch > 1, we use a clean exact rule: `ws.d_raw_mel` is filled via `spec_grad_mel` on
-        // `ws.raw_mel` against `raw_mel_gt` (see `encode_mel_l1_with_raw_gt`).
-        let _ = (loss_weight, acc_beta, d_wav_acc, n_freq);
-        Ok(())
-    }
-
     /// Encodes exact differentiable log-Mel L1 loss & gradient between `wav_pred` (`ws_pred`) and
-    /// `raw_mel_gt` (`ws_gt`), matching `F.l1_loss(mel_fn(w_fake), mel_gt)` when `t_out` frames are
-    /// compared, with zero host sync.
+    /// `raw_mel_gt` (`ws_gt`), matching `F.l1_loss(mel_fn(w_fake), mel_gt)` over the cropped
+    /// `[B, t_out, 80]` frames (excluding trailing centered-STFT frames `>= t_out`), with zero
+    /// host sync.
     ///
     /// # Errors
-    /// Propagates GPU dispatch errors.
+    /// Propagates workspace shape mismatches or GPU dispatch errors.
     #[allow(clippy::too_many_arguments)]
     pub fn encode_mel_l1_from_ws<E: KernelEncoder<B>>(
         &self,
@@ -265,12 +217,33 @@ impl<B: Backend> GpuMelExtractor<B> {
         loss_weight: f32,
         acc_beta: f32,
     ) -> Result<()> {
+        if ws_pred.batch != ws_gt.batch
+            || ws_pred.wav_len != ws_gt.wav_len
+            || ws_pred.t_out != ws_gt.t_out
+            || ws_pred.n_frames != ws_gt.n_frames
+        {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "MelWorkspace mismatch: pred=({}, {}, {}) vs gt=({}, {}, {})",
+                ws_pred.batch,
+                ws_pred.wav_len,
+                ws_pred.t_out,
+                ws_gt.batch,
+                ws_gt.wav_len,
+                ws_gt.t_out
+            )));
+        }
+        if ws_pred.batch == 0 || ws_pred.t_out == 0 {
+            return Err(AudioTrainError::InvalidArg(
+                "MelWorkspace batch and t_out must be > 0".into(),
+            ));
+        }
         let p =
             SharedAudioOps::<B>::stft_params(ws_pred.batch, ws_pred.wav_len, MEL_NFFT, HOP, true)?;
         let rows = ws_pred.batch * ws_pred.n_frames;
         let n_freq = p.n_freq as usize;
-        let raw_len = rows * N_MEL;
-        let t_mel_len = ws_pred.batch * ws_pred.t_out * N_MEL;
+        let per_batch_out = ws_pred.t_out * N_MEL;
+        let per_batch_raw = ws_pred.n_frames * N_MEL;
+        let t_mel_len = ws_pred.batch * per_batch_out;
 
         audio.l1_mean_reduce(
             enc,
@@ -281,19 +254,29 @@ impl<B: Backend> GpuMelExtractor<B> {
             1.0,
             0.0,
         )?;
+        // Zero trailing excluded centered-STFT frames (`t_out..n_frames`) so gradients match the
+        // cropped `[B, t_out, N_MEL]` forward loss identically.
+        if ws_pred.n_frames > ws_pred.t_out {
+            audio.fill(enc, ws_pred.d_raw_mel.view(), rows * N_MEL, 0.0)?;
+        }
         let sp = SpecLossParams {
-            mag_len: (rows * n_freq) as u32,
-            mel_len: raw_len as u32,
+            mag_len: (ws_pred.n_frames * n_freq) as u32,
+            mel_len: per_batch_out as u32,
             loss_weight,
-            n_res: 1.0,
+            n_res: ws_pred.batch as f32,
         };
-        audio.spec_grad_mel(
-            enc,
-            ws_pred.raw_mel.view(),
-            ws_gt.raw_mel.view(),
-            ws_pred.d_raw_mel.view(),
-            sp,
-        )?;
+        let slice_bytes = per_batch_out * std::mem::size_of::<f32>();
+        let stride_bytes = per_batch_raw * std::mem::size_of::<f32>();
+        for b in 0..ws_pred.batch {
+            let off = b * stride_bytes;
+            audio.spec_grad_mel(
+                enc,
+                ws_pred.raw_mel.slice(off, slice_bytes)?,
+                ws_gt.raw_mel.slice(off, slice_bytes)?,
+                ws_pred.d_raw_mel.slice(off, slice_bytes)?,
+                sp,
+            )?;
+        }
         // d_mag = d_raw_mel @ mel_fb
         audio.gemm_nn(
             enc,

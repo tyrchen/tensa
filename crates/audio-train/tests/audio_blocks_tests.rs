@@ -7,9 +7,62 @@
 use std::f32::consts::PI;
 
 use tensa_audio_train::{
+    load_mel256, load_tcdat,
     verify::{load_wav_mono, normalized_cer, prosody_audit_16k, resample_to_16k, spectral_audit},
     write_wav_24k,
 };
+
+#[test]
+fn test_should_reject_unbounded_or_truncated_binary_datasets() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // Malformed TCDAT002 claiming t_len = u32::MAX with zero payload must fail before allocating
+    let bad_tcdat = dir.path().join("bad.tcdat");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"TCDAT002");
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+    bytes.extend_from_slice(&0u32.to_le_bytes()); // domain
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // p_len = 1
+    bytes.extend_from_slice(&u32::MAX.to_le_bytes()); // t_len = u32::MAX
+    bytes.extend_from_slice(&1u32.to_le_bytes()); // wav_len = 1
+    std::fs::write(&bad_tcdat, &bytes).unwrap();
+    assert!(
+        load_tcdat(&bad_tcdat).is_err(),
+        "must reject oversized TCDAT002 header without allocating"
+    );
+
+    // Malformed TCMEL256 claiming t_len = u32::MAX must fail before allocating
+    let bad_mel = dir.path().join("bad.mel256");
+    let mut mbytes = Vec::new();
+    mbytes.extend_from_slice(b"TCMEL256");
+    mbytes.extend_from_slice(&1u32.to_le_bytes()); // count = 1
+    mbytes.extend_from_slice(&100u32.to_le_bytes()); // n_mel = 100
+    mbytes.extend_from_slice(&0.0f32.to_le_bytes()); // mel_mean
+    mbytes.extend_from_slice(&1.0f32.to_le_bytes()); // mel_std
+    mbytes.extend_from_slice(&0u32.to_le_bytes()); // domain
+    mbytes.extend_from_slice(&1u32.to_le_bytes()); // p_len = 1
+    mbytes.extend_from_slice(&u32::MAX.to_le_bytes()); // t_len = u32::MAX
+    std::fs::write(&bad_mel, &mbytes).unwrap();
+    assert!(
+        load_mel256(&bad_mel).is_err(),
+        "must reject oversized TCMEL256 header without allocating"
+    );
+}
+
+#[test]
+fn test_should_reject_truncated_wav_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let wav_path = dir.path().join("trunc.wav");
+    write_wav_24k(&wav_path, &vec![0.1f32; 240]).unwrap();
+    // Truncate payload mid-sample while keeping valid RIFF/WAV header
+    let mut raw = std::fs::read(&wav_path).unwrap();
+    raw.truncate(raw.len() - 51);
+    std::fs::write(&wav_path, &raw).unwrap();
+    assert!(
+        load_wav_mono(&wav_path).is_err(),
+        "load_wav_mono must propagate truncated WAV decode errors"
+    );
+}
 
 #[test]
 fn test_should_roundtrip_wav_and_audit_clean_sine() {
@@ -146,4 +199,97 @@ fn test_should_run_spectral_and_combined_disc_steps_on_metal() {
     }
     let (ladv, lfm) = ws_f.read_loss_g().unwrap();
     assert!(ladv.is_finite() && lfm.is_finite());
+
+    // 3. Finite-difference gradient check for GpuMelExtractor::encode_mel_l1_from_ws with batch=2
+    //    (verifies excluded centered-STFT trailing frame `t_out..n_frames` is zeroed per batch item
+    //    and normalization matches `batch * t_out * N_MEL`).
+    let b2 = 2usize;
+    let wlen = 2_400usize; // 8 * HOP (n_frames = 9, t_out = 8)
+    // Broadband deterministic waveforms so all 80 Mel bins stay well above the 1e-5 clamp kink
+    let mk_broadband = |seed: u64, amp: f32| -> Vec<f32> {
+        let mut s = seed;
+        (0..b2 * wlen)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let u = ((s >> 33) as f32) / (u32::MAX as f32) * 2.0 - 1.0;
+                amp * u
+            })
+            .collect()
+    };
+    let mut pred2 = mk_broadband(11, 0.25);
+    let gt2 = mk_broadband(29, 0.30);
+    let ws_p2 = mel_ext.alloc_workspace(dev.as_ref(), b2, wlen).unwrap();
+    let ws_g2 = mel_ext.alloc_workspace(dev.as_ref(), b2, wlen).unwrap();
+    let b_gt2 = dev.buffer_from_slice(&gt2).unwrap();
+    {
+        let mut enc = dev.begin_batch().unwrap();
+        mel_ext
+            .encode_extract(&mut enc, &audio, b_gt2.view(), &ws_g2)
+            .unwrap();
+        enc.commit_and_wait().unwrap();
+    }
+    let b_pred2 = dev.buffer_from_slice(&pred2).unwrap();
+    let b_dwav2 = dev.buffer_from_slice(&vec![0.0f32; b2 * wlen]).unwrap();
+    let loss_weight = 2.5f32;
+    {
+        let mut enc = dev.begin_batch().unwrap();
+        mel_ext
+            .encode_extract(&mut enc, &audio, b_pred2.view(), &ws_p2)
+            .unwrap();
+        mel_ext
+            .encode_mel_l1_from_ws(
+                &mut enc,
+                &audio,
+                &ws_p2,
+                &ws_g2,
+                b_dwav2.view(),
+                loss_weight,
+                0.0,
+            )
+            .unwrap();
+        enc.commit_and_wait().unwrap();
+    }
+    let dwav2: Vec<f32> = b_dwav2.to_vec().unwrap();
+    let eval_loss = |wav: &[f32]| -> f32 {
+        let bp = dev.buffer_from_slice(wav).unwrap();
+        let bd = dev.buffer_from_slice(&vec![0.0f32; wav.len()]).unwrap();
+        let mut enc = dev.begin_batch().unwrap();
+        mel_ext
+            .encode_extract(&mut enc, &audio, bp.view(), &ws_p2)
+            .unwrap();
+        mel_ext
+            .encode_mel_l1_from_ws(
+                &mut enc,
+                &audio,
+                &ws_p2,
+                &ws_g2,
+                bd.view(),
+                loss_weight,
+                0.0,
+            )
+            .unwrap();
+        enc.commit_and_wait().unwrap();
+        ws_p2.loss_buf.to_vec::<f32>().unwrap()[0] * loss_weight
+    };
+    let eps = 1e-3f32;
+    // Probe interior sample in batch 0, batch 1, and tail sample near the cropped boundary
+    for idx in [300usize, wlen + 300, wlen - 10, 2 * wlen - 10] {
+        let orig = pred2[idx];
+        pred2[idx] = orig + eps;
+        let lp = eval_loss(&pred2);
+        pred2[idx] = orig - eps;
+        let lm = eval_loss(&pred2);
+        pred2[idx] = orig;
+        let fd = (lp - lm) / (2.0 * eps);
+        let ana = dwav2[idx];
+        let diff = (fd - ana).abs();
+        let tol = 5e-4 + 0.05 * fd.abs().max(ana.abs());
+        assert!(
+            diff <= tol,
+            "encode_mel_l1_from_ws grad mismatch at idx={idx}: ana={ana:.6e} fd={fd:.6e} \
+             diff={diff:.6e} (tol={tol:.6e})"
+        );
+    }
 }

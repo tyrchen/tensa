@@ -29,13 +29,27 @@ pub fn load_wav_mono(path: &Path) -> Result<(Vec<f32>, u32)> {
     let spec = reader.spec();
     let ch = spec.channels.max(1) as usize;
     let raw: Vec<f32> = match spec.sample_format {
-        hound::SampleFormat::Float => reader.samples::<f32>().map(|s| s.unwrap_or(0.0)).collect(),
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .collect::<std::result::Result<Vec<f32>, _>>()
+            .map_err(|e| {
+                AudioTrainError::Io(std::io::Error::other(format!(
+                    "{}: failed to decode f32 WAV sample: {e}",
+                    path.display()
+                )))
+            })?,
         hound::SampleFormat::Int => {
             let scale = 1.0 / (1u64 << (spec.bits_per_sample.saturating_sub(1))) as f32;
             reader
                 .samples::<i32>()
-                .map(|s| s.unwrap_or(0) as f32 * scale)
-                .collect()
+                .map(|res| res.map(|s| s as f32 * scale))
+                .collect::<std::result::Result<Vec<f32>, _>>()
+                .map_err(|e| {
+                    AudioTrainError::Io(std::io::Error::other(format!(
+                        "{}: failed to decode PCM WAV sample: {e}",
+                        path.display()
+                    )))
+                })?
         }
     };
     let mono = if ch == 1 {

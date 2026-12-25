@@ -60,6 +60,39 @@ pub struct AudioExample {
     pub wav: Vec<f32>,
 }
 
+const MAX_RECORDS: usize = 1_000_000;
+const MAX_TOKENS_PER_RECORD: usize = 65_536;
+const MAX_FRAMES_PER_RECORD: usize = 1_000_000;
+const MAX_WAV_SAMPLES_PER_RECORD: usize = 48_000_000;
+const MAX_MEL_BINS: usize = 1_024;
+
+fn check_bounded_len(
+    field: &str,
+    len: usize,
+    max_cap: usize,
+    elem_bytes: usize,
+    remaining_bytes: u64,
+    path: &Path,
+) -> Result<usize> {
+    if len > max_cap {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "{}: declared {field}={len} exceeds cap {max_cap}",
+            path.display()
+        )));
+    }
+    let bytes = len.checked_mul(elem_bytes).ok_or_else(|| {
+        AudioTrainError::InvalidArg(format!("{}: {field} byte length overflow", path.display()))
+    })?;
+    if (bytes as u64) > remaining_bytes {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "{}: declared {field}={len} requires {bytes} bytes, but only {remaining_bytes} bytes \
+             remain",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
     let mut b = [0u8; 4];
     r.read_exact(&mut b)?;
@@ -69,9 +102,12 @@ fn read_u32<R: Read>(r: &mut R) -> Result<u32> {
 /// Loads all aligned examples from a `.tcdat` file (`TCDAT001` or `TCDAT002` with F0).
 ///
 /// # Errors
-/// Returns [`AudioTrainError`] on magic mismatch or truncated file.
+/// Returns [`AudioTrainError`] on magic mismatch, out-of-bounds declared lengths, or truncated
+/// payload.
 pub fn load_tcdat(path: &Path) -> Result<Vec<AudioExample>> {
-    let mut r = BufReader::new(File::open(path)?);
+    let file = File::open(path)?;
+    let total_len = file.metadata()?.len();
+    let mut r = BufReader::new(file);
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     let is_v2 = if &magic == MAGIC_V1 {
@@ -85,12 +121,57 @@ pub fn load_tcdat(path: &Path) -> Result<Vec<AudioExample>> {
         )));
     };
     let count = read_u32(&mut r)? as usize;
+    let mut pos: u64 = 12;
+    let min_rec_bytes = if is_v2 { 16usize } else { 12usize };
+    check_bounded_len(
+        "count",
+        count,
+        MAX_RECORDS,
+        min_rec_bytes,
+        total_len.saturating_sub(pos),
+        path,
+    )?;
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         let domain = read_u32(&mut r)?;
         let p_len = read_u32(&mut r)? as usize;
         let t_len = if is_v2 { read_u32(&mut r)? as usize } else { 0 };
         let wav_len = read_u32(&mut r)? as usize;
+        pos = pos.saturating_add(min_rec_bytes as u64);
+
+        let ids_dur_bytes = check_bounded_len(
+            "p_len",
+            p_len,
+            MAX_TOKENS_PER_RECORD,
+            8,
+            total_len.saturating_sub(pos),
+            path,
+        )?;
+        let f0_bytes = if is_v2 {
+            check_bounded_len(
+                "t_len",
+                t_len,
+                MAX_FRAMES_PER_RECORD,
+                4,
+                total_len
+                    .saturating_sub(pos)
+                    .saturating_sub(ids_dur_bytes as u64),
+                path,
+            )?
+        } else {
+            0
+        };
+        let wav_bytes = check_bounded_len(
+            "wav_len",
+            wav_len,
+            MAX_WAV_SAMPLES_PER_RECORD,
+            2,
+            total_len
+                .saturating_sub(pos)
+                .saturating_sub((ids_dur_bytes + f0_bytes) as u64),
+            path,
+        )?;
+
         let mut ids = Vec::with_capacity(p_len);
         for _ in 0..p_len {
             ids.push(read_u32(&mut r)?);
@@ -100,7 +181,7 @@ pub fn load_tcdat(path: &Path) -> Result<Vec<AudioExample>> {
             dur.push(read_u32(&mut r)?);
         }
         let f0 = if is_v2 {
-            let mut raw_f0 = vec![0u8; t_len * 4];
+            let mut raw_f0 = vec![0u8; f0_bytes];
             r.read_exact(&mut raw_f0)?;
             raw_f0
                 .as_chunks::<4>()
@@ -111,8 +192,9 @@ pub fn load_tcdat(path: &Path) -> Result<Vec<AudioExample>> {
         } else {
             Vec::new()
         };
-        let mut raw = vec![0u8; wav_len * 2];
+        let mut raw = vec![0u8; wav_bytes];
         r.read_exact(&mut raw)?;
+        pos = pos.saturating_add((ids_dur_bytes + f0_bytes + wav_bytes) as u64);
         let wav: Vec<f32> = raw
             .as_chunks::<2>()
             .0
@@ -136,12 +218,15 @@ fn read_f32<R: Read>(r: &mut R) -> Result<f32> {
     Ok(f32::from_le_bytes(b))
 }
 
-/// Loads a precomputed `TCMEL256` dataset (`hop=256`, 100-bin `charactr/vocos-mel-24khz` Mels).
+/// Loads a precomputed `TCMEL256` dataset (`hop=256`, 100-bin Mel spectrograms).
 ///
 /// # Errors
-/// Returns [`AudioTrainError`] on magic mismatch or truncated file.
+/// Returns [`AudioTrainError`] on magic mismatch, out-of-bounds declared lengths, or truncated
+/// payload.
 pub fn load_mel256(path: &Path) -> Result<Mel256Dataset> {
-    let mut r = BufReader::new(File::open(path)?);
+    let file = File::open(path)?;
+    let total_len = file.metadata()?.len();
+    let mut r = BufReader::new(file);
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic)?;
     if &magic != MAGIC_MEL256 {
@@ -154,11 +239,60 @@ pub fn load_mel256(path: &Path) -> Result<Mel256Dataset> {
     let n_mel = read_u32(&mut r)? as usize;
     let mel_mean = read_f32(&mut r)?;
     let mel_std = read_f32(&mut r)?;
+    let mut pos: u64 = 24;
+    if n_mel == 0 || n_mel > MAX_MEL_BINS {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "{}: declared n_mel={n_mel} outside 1..={MAX_MEL_BINS}",
+            path.display()
+        )));
+    }
+    check_bounded_len(
+        "count",
+        count,
+        MAX_RECORDS,
+        12,
+        total_len.saturating_sub(pos),
+        path,
+    )?;
     let mut items = Vec::with_capacity(count);
     for _ in 0..count {
         let domain = read_u32(&mut r)?;
         let p_len = read_u32(&mut r)? as usize;
         let t_len = read_u32(&mut r)? as usize;
+        pos = pos.saturating_add(12);
+
+        let ids_dur_bytes = check_bounded_len(
+            "p_len",
+            p_len,
+            MAX_TOKENS_PER_RECORD,
+            8,
+            total_len.saturating_sub(pos),
+            path,
+        )?;
+        let f0_bytes = check_bounded_len(
+            "t_len",
+            t_len,
+            MAX_FRAMES_PER_RECORD,
+            4,
+            total_len
+                .saturating_sub(pos)
+                .saturating_sub(ids_dur_bytes as u64),
+            path,
+        )?;
+        let mel_elem_bytes = n_mel.checked_mul(2).ok_or_else(|| {
+            AudioTrainError::InvalidArg(format!("{}: n_mel byte overflow", path.display()))
+        })?;
+        let mel_bytes = check_bounded_len(
+            "mel_frames",
+            t_len,
+            MAX_FRAMES_PER_RECORD,
+            mel_elem_bytes,
+            total_len
+                .saturating_sub(pos)
+                .saturating_sub((ids_dur_bytes + f0_bytes) as u64),
+            path,
+        )?;
+
         let mut ids = Vec::with_capacity(p_len);
         for _ in 0..p_len {
             ids.push(read_u32(&mut r)?);
@@ -167,7 +301,7 @@ pub fn load_mel256(path: &Path) -> Result<Mel256Dataset> {
         for _ in 0..p_len {
             dur.push(read_u32(&mut r)?);
         }
-        let mut raw_f0 = vec![0u8; t_len * 4];
+        let mut raw_f0 = vec![0u8; f0_bytes];
         r.read_exact(&mut raw_f0)?;
         let f0: Vec<f32> = raw_f0
             .as_chunks::<4>()
@@ -175,8 +309,9 @@ pub fn load_mel256(path: &Path) -> Result<Mel256Dataset> {
             .iter()
             .map(|c| f32::from_le_bytes(*c))
             .collect();
-        let mut raw_mel = vec![0u8; t_len * n_mel * 2];
+        let mut raw_mel = vec![0u8; mel_bytes];
         r.read_exact(&mut raw_mel)?;
+        pos = pos.saturating_add((ids_dur_bytes + f0_bytes + mel_bytes) as u64);
         let mel_q: Vec<i16> = raw_mel
             .as_chunks::<2>()
             .0
