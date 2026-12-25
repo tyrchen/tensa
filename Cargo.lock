@@ -5615,6 +5615,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-data",
  "tensa-graph",
+ "tensa-import",
  "tensa-metal",
  "tensa-nn",
  "tensa-ops",
@@ -5757,6 +5758,23 @@ dependencies = [
  "tensa-cpu",
  "tensa-cuda",
  "tensa-metal",
+ "tensa-tensor",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tensa-import"
+version = "0.8.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-autograd",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-metal",
+ "tensa-nn",
+ "tensa-optim",
  "tensa-tensor",
  "thiserror 2.0.21",
 ]

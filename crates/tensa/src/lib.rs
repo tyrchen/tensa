@@ -17,6 +17,7 @@ pub use tensa_cpu as cpu;
 pub use tensa_cuda as cuda;
 pub use tensa_data as data;
 pub use tensa_graph as graph;
+pub use tensa_import as import;
 #[cfg(target_os = "macos")]
 pub use tensa_metal as metal;
 pub use tensa_nn as nn;

@@ -84,13 +84,16 @@ impl<B: Backend> Parameter<B> {
             .clone()
     }
 
-    /// Replaces the parameter's data tensor (called by optimizers and `load_state_dict`).
+    /// Replaces the parameter's data tensor (called by optimizers, `Ema::copy_to`, and
+    /// `load_state_dict`), invalidating any cached leaf variable so subsequent forwards always
+    /// observe the updated weights immediately even before `zero_grad()`.
     pub fn set_data(&self, new_data: Tensor<B>) {
         let mut g = self
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         g.data = new_data;
+        g.active_var = None;
     }
 
     /// Parameter shape.

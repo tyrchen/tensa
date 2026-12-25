@@ -39,6 +39,8 @@ pub mod svg;
 pub mod train;
 #[cfg(feature = "tts")]
 pub mod tts;
+#[cfg(feature = "train")]
+pub mod universal_train;
 #[cfg(feature = "video")]
 pub mod video;
 

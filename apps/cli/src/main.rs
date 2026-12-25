@@ -659,6 +659,35 @@ enum Command {
     /// Native zero-PyTorch single-GPU training (`auto`, `sft`, `dpo`, `grpo`, `asr`, `router`,
     /// `cartridge`, `merge`, `runs`, `decider`).
     Train(train::TrainArgs),
+    /// Train a PyTorch `torch.export` (ATen Core IR JSON + Safetensors) model natively on CPU,
+    /// Apple Metal, or NVIDIA CUDA with zero Python runtime.
+    #[cfg(feature = "train")]
+    ImportTrain {
+        /// Path to exported `.tensa_ir.json` graph file.
+        #[arg(long)]
+        ir: PathBuf,
+        /// Optional path to initial `.safetensors` weights (random init when omitted).
+        #[arg(long)]
+        weights: Option<PathBuf>,
+        /// Optional path to write updated `.safetensors` weights after training.
+        #[arg(long)]
+        out_weights: Option<PathBuf>,
+        /// Target compute device (`auto`, `cpu`, `metal`, `cuda`).
+        #[arg(long, default_value = "auto")]
+        device: String,
+        /// Optimizer (`adamw`, `sgd`, `muon`, `lion`).
+        #[arg(long, default_value = "adamw")]
+        optimizer: String,
+        /// Number of optimization steps.
+        #[arg(long, default_value_t = 20)]
+        steps: usize,
+        /// Learning rate.
+        #[arg(long, default_value_t = 1e-2)]
+        lr: f32,
+        /// Deterministic Philox PRNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
     /// Dataset tools: inspect & clean (`tensa data inspect`), synthesize (`tensa data synth`), or
     /// pre-tokenize into `mmap`-ready `*.tok.safetensors` (`tensa data pack`).
     Data(train::DataArgs),
@@ -1114,6 +1143,53 @@ async fn main() -> Result<()> {
         Command::Train(args) => tokio::task::spawn_blocking(move || train::run_train(args))
             .await
             .context("training worker panicked")?,
+        #[cfg(feature = "train")]
+        Command::ImportTrain {
+            ir,
+            weights,
+            out_weights,
+            device,
+            optimizer,
+            steps,
+            lr,
+            seed,
+        } => {
+            use tensa_server::universal_train::{
+                ComputeDeviceKind, UniversalImportTrainRequest, UniversalOptimizerKind,
+                run_imported_training,
+            };
+            let dev_kind = match device.to_ascii_lowercase().as_str() {
+                "cpu" => ComputeDeviceKind::Cpu,
+                "metal" => ComputeDeviceKind::Metal,
+                "cuda" => ComputeDeviceKind::Cuda,
+                _ => ComputeDeviceKind::Auto,
+            };
+            let opt_kind = match optimizer.to_ascii_lowercase().as_str() {
+                "sgd" => UniversalOptimizerKind::Sgd,
+                "muon" => UniversalOptimizerKind::Muon,
+                "lion" => UniversalOptimizerKind::Lion,
+                _ => UniversalOptimizerKind::AdamW,
+            };
+            let req = UniversalImportTrainRequest {
+                program: None,
+                ir_path: Some(ir),
+                weights_path: weights,
+                out_weights_path: out_weights,
+                device: dev_kind,
+                optimizer: opt_kind,
+                steps,
+                lr,
+                weight_decay: 0.0,
+                seed,
+            };
+            let report = tokio::task::spawn_blocking(move || run_imported_training(&req))
+                .await
+                .context("import-train worker panicked")?
+                .map_err(anyhow::Error::msg)?;
+            let mut out = io::stdout().lock();
+            writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
+            Ok(())
+        }
         Command::Data(args) => tokio::task::spawn_blocking(move || train::run_data(args))
             .await
             .context("data worker panicked")?,

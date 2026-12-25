@@ -20,6 +20,7 @@ cuda = [
     "tensa-tensor/cuda",
     "tensa-autograd/cuda",
     "tensa-graph/cuda",
+    "tensa-import/cuda",
     "tensa-nn/cuda",
     "tensa-optim/cuda",
     "tensa-vision-train/cuda",
@@ -31,6 +32,7 @@ tensa-core.workspace = true
 tensa-cpu.workspace = true
 tensa-data.workspace = true
 tensa-graph.workspace = true
+tensa-import.workspace = true
 tensa-nn.workspace = true
 tensa-ops.workspace = true
 tensa-optim.workspace = true

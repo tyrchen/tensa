@@ -1962,6 +1962,14 @@ impl<B: Backend> SessionActorState<B> {
 pub fn build_train_v1_router(state: TensaServerState) -> Router {
     Router::new()
         .route("/train/presets", get(list_train_presets))
+        .route(
+            "/train/universal/capabilities",
+            get(crate::universal_train::get_universal_capabilities),
+        )
+        .route(
+            "/train/universal/import/run",
+            post(crate::universal_train::post_universal_import_run),
+        )
         .route("/train/preview", post(preview_train_dataset))
         .route("/train/clean", post(clean_train_dataset))
         .route("/train/synth", post(synth_train_dataset))
