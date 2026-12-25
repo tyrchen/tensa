@@ -2,6 +2,36 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.9.0] - 2026-12-25
+
+Major release evolving `tensa` into a **Pure-Rust Single-GPU & CPU Full-Spectrum Training Platform** matching single-device PyTorch training capabilities with zero Python/PyTorch runtime dependencies across CPU, Apple Metal 2/3/4, and NVIDIA CUDA.
+
+### Added
+- **High-Performance CPU Training Backend (`tensa-cpu`, `tensa-ops`)**:
+  - 256-byte aligned allocator, adaptive `faer` 0.24 + Apple Accelerate AMX (`1.63 TFLOP/s` on M5 Pro), `pulp` SIMD BF16 GEMV (`105.2 GB/s`), fused AdamW (`175.8 GB/s`), and zero-`unsafe` `TrainBackend` covering all 39 `SharedTrainOps`.
+  - Full-parameter deterministic weight gradient kernels (`rmsnorm_bwd_dw`, `bias_bwd`, `embed_bwd_scatter_add`, `group_norm_bwd_dw_db`, `layernorm_bwd_dw_db`) and `CausalFullTrainer<B>`.
+  - CUDA `cuBLASLt` general training GEMMs (`NT`/`NN`/`TN`), async CUDA transfer stream, and PyTorch parity oracle (`crates/conformance`).
+- **General Multi-Dimensional Tensor & Arbitrary-Order Autograd (`tensa-tensor`, `tensa-autograd`)**:
+  - 8D strided views/broadcasting, 256B bucketed `CachingAllocator<B>` (`97%+` pool reuse), bit-exact CPU/Metal Philox-4x32-10 RNG, 45+ `PrimOps`, `einsum`, `cholesky`, `solve`, `rfft`/`irfft`/`stft`/`istft`, and Safetensors I/O.
+  - Dynamic reverse-mode `Variable<B>` with arbitrary-order differentiation (`create_graph = true`), `no_grad`, `retain_grad`, `register_hook`, and `CustomFunction<B>` fused super-ops.
+  - Complete cross-modal differentiable op suite: 1D/2D/3D Conv & ConvTranspose, Pooling, bilinear `grid_sample_2d`, Batch/Layer/Group/RMS/Spectral/WeightNorm, GQA SDPA, 1D/2D/3D RoPE, LSTM/GRU, Mamba Selective Scan, Sparse Top-K MoE FFN, QAT STE, DoRA, and differentiable STFT.
+- **Shape-Polymorphic JIT Fusion & Single-GPU Memory/AMP Engine (`tensa-graph`)**:
+  - Lazy IR DAG (`blake3` structural hash, zero dynamic-shape recompilation), DCE + maximal elementwise/reduction fusion, parameterized Metal MSL & CUDA NVRTC JIT (`3.29×` faster than PyTorch MPS on 8-op chains), and L1-tiled CPU vectorized evaluator (`2.09×` faster than PyTorch CPU).
+  - Static liveness `MemoryPlanner` (`>= 4×` activation compression), 16-byte `PhiloxState` activation `checkpoint()` + `--vram-budget` rematerialization planner, `CpuOffloadManager`, and AMP (`autocast`, `GradScaler`, `Fp8DelayedScaler`).
+- **Complete PyTorch-Compatible Training Stack (`tensa-nn`, `tensa-optim`, `tensa-data`)**:
+  - `Module<B>`, `Parameter<B>`, 1:1 Safetensors `StateDict`, and blocks (`Linear`, `Embedding`, `Conv1d/2d/3d`, `ConvTranspose1d/2d`, `MultiheadAttention`, `TransformerBlock`, `ResNetBlock`, `DiTBlock`, `UNetBlock`).
+  - 9 optimizers (`AdamW` FP32/8-bit, `Sgd`, `Muon`, `Adafactor`, `Lion`, `RmsProp`, `Lbfgs`, `Ema`), 6 schedulers (`Constant`, `Linear`, `Cosine`, `WSD`, `OneCycle`, `ReduceLROnPlateau`), and 16+ losses including exact log-space `ctc_loss`, `info_nce_loss`, `focal_loss`, GAN Hinge/Non-Saturating, and 2nd-order `wgan_gp_penalty`.
+  - Multimodal `Dataset` / `DataLoader` (`flume` prefetch, mid-epoch deterministic resume, JSONL/Image/WAV + augmentations).
+- **Cross-Modal & Higher-Order Training Recipes (`tensa-lm-train`, `tensa-vision-train`)**:
+  - Sparse Top-K MoE Causal LM with activation checkpointing, DoRA, SimPO/ORPO/KTO, Reward Model + PPO, and Knowledge Distillation.
+  - 2D DiT/UNet Flow Matching & DDPM + EMA, Conv VAE + PatchGAN alternating G/D, ResNet/CLIP, Joint VLM SFT, Audio CTC ASR & Multi-Resolution STFT Vocoder GAN, WGAN-GP, 2nd-order Helmholtz PDE PINN (AdamW + L-BFGS), and MAML meta-learning.
+- **PyTorch `torch.export` Importer & Universal Control Plane (`tensa-import`, `tensa-server`, `tensa-cli`)**:
+  - Zero-Python execution & training of 44 PyTorch ATen Core IR operators (`ImportedModule<B>` + `benchmarks/export_pytorch_to_tensa.py`), `/v1/train/universal/{capabilities,import/run}` endpoints, and `tensa import-train` CLI.
+  - Published reproducible **Tensa v0.9.0 vs PyTorch 2.16.0** benchmarks (`docs/benchmarks.html`, `benchmarks/results/m5_pro_tensa_vs_pytorch.json`).
+
+### Performance
+- **GPU Zero-Sync Lazy Command Batching (128-op window)** + **Apple Silicon Hardware `simdgroup_float8x8` 32×32×16 GEMM** + **CPU Hoisted-Branch NEON/AVX SIMD**: 6.29× DiT speedup, 2.8×–4.8× Transformer speedup, 22.1× faster cold start vs PyTorch 2.16 (32.3 ms vs 713.5 ms), 3.29× faster Metal JIT fusion, and faster CPU 2048³ GEMM (`1.63 TFLOP/s` vs `1.51 TFLOP/s`).
+
 ## [0.8.0] - 2026-12-24
 
 Major release introducing **native Gemma 4 Dense (`E2B` / `E4B` / `12B` / `31B`) multimodal chat & reasoning**, unified multi-model chat serving across Web & Native Studio, and Metal 4.1 / CUDA bandwidth-roofline optimizations reaching **~90% of Apple Silicon memory bandwidth** on 4-bit decode.
