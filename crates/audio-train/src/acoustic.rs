@@ -72,20 +72,20 @@ pub struct BiTransformerBlock<B: Backend> {
 }
 
 /// Reusable GPU scratch buffers for a Transformer stack (grown lazily by `max_rows` / `max_seq`).
-struct TfStackPool<B: Backend> {
-    cap_rows: usize,
-    cap_bht: usize,
-    cap_seq: usize,
-    rope_cos: B::Buffer,
-    rope_sin: B::Buffer,
-    x_bufs: Vec<B::Buffer>,
-    scratch_qkv: B::Buffer,
-    scratch_qraw: B::Buffer,
-    scratch_kraw: B::Buffer,
-    scratch_ffnout: B::Buffer,
+pub(crate) struct TfStackPool<B: Backend> {
+    pub(crate) cap_rows: usize,
+    pub(crate) cap_bht: usize,
+    pub(crate) cap_seq: usize,
+    pub(crate) rope_cos: B::Buffer,
+    pub(crate) rope_sin: B::Buffer,
+    pub(crate) x_bufs: Vec<B::Buffer>,
+    pub(crate) scratch_qkv: B::Buffer,
+    pub(crate) scratch_qraw: B::Buffer,
+    pub(crate) scratch_kraw: B::Buffer,
+    pub(crate) scratch_ffnout: B::Buffer,
     caches: Vec<TfCache<B>>,
     // Backward scratch (reused across all layers)
-    b_dcur: B::Buffer,
+    pub(crate) b_dcur: B::Buffer,
     b_dswig: B::Buffer,
     b_dgate: B::Buffer,
     b_dup: B::Buffer,
@@ -103,7 +103,7 @@ struct TfStackPool<B: Backend> {
 
 impl<B: Backend> TfStackPool<B> {
     #[allow(clippy::too_many_arguments)]
-    fn alloc(
+    pub(crate) fn alloc(
         dev: &B,
         n_blocks: usize,
         cap_rows: usize,
@@ -557,7 +557,7 @@ impl<B: Backend> AcousticMini<B> {
         Ok(())
     }
 
-    fn ensure_tf_pool(
+    pub(crate) fn ensure_tf_pool(
         dev: &B,
         cfg: AcousticConfig,
         n_blocks: usize,
@@ -587,7 +587,7 @@ impl<B: Backend> AcousticMini<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_tf_stack_fwd<E: KernelEncoder<B>>(
+    pub(crate) fn encode_tf_stack_fwd<E: KernelEncoder<B>>(
         enc: &mut E,
         audio: &SharedAudioOps<B>,
         cfg: AcousticConfig,
@@ -769,7 +769,7 @@ impl<B: Backend> AcousticMini<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_tf_stack_bwd<E: KernelEncoder<B>>(
+    pub(crate) fn encode_tf_stack_bwd<E: KernelEncoder<B>>(
         enc: &mut E,
         audio: &SharedAudioOps<B>,
         cfg: AcousticConfig,

@@ -16,10 +16,12 @@ fn lock_gpu() -> MutexGuard<'static, ()> {
     GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+use rand::SeedableRng;
 use safetensors::SafeTensors;
 use tensa_audio_train::{
-    AcousticConfig, AcousticMini, AdamWWorkspace, CombinedDisc, DeviceAdamWWorkspace,
-    GpuMelExtractor, GpuMultiResSpecLoss, HOP, N_MEL, VocosConfig, VocosMini, read_f32_tensor,
+    AcousticCfm, AcousticCfmConfig, AcousticConfig, AcousticMini, AdamWWorkspace, CombinedDisc,
+    DeviceAdamWWorkspace, GpuMelExtractor, GpuMultiResSpecLoss, HOP, N_MEL, NsfIstftNetMini,
+    VocosConfig, VocosMini, compute_har_spec_host, read_f32_tensor,
 };
 use tensa_core::{Backend, CommandList, DeviceBuffer, PendingWork, Placement};
 use tensa_ops::{SharedAudioOps, SharedTrainOps, TrainBackend};
@@ -1100,5 +1102,249 @@ fn profile_tierc_breakdown() {
     println!(
         "  AcousticMini full step          : {ms_s2:7.2} ms ({:.1} clips/s)",
         16000.0 / ms_s2
+    );
+}
+
+#[test]
+fn test_nsf_istftnet_v2_golden_parity() {
+    let _g = lock_gpu();
+    let path = std::path::PathBuf::from(
+        "/Users/tchen/.gemini/antigravity-cli/brain/7c04e7ce-1ea7-40b3-87b5-0379aba9ac00/scratch/tierc/golden_v2_voc_spec.safetensors",
+    );
+    if !path.exists() {
+        eprintln!("Skipping v2 golden parity: {} not found", path.display());
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let st = SafeTensors::deserialize(&bytes).unwrap();
+    let (dev, audio, train) = setup();
+
+    let (mel_shape, mel_gt_cf) = read_f32_tensor(&st, "mel_gt").unwrap();
+    let (b, n_mel, t_len) = (mel_shape[0], mel_shape[1], mel_shape[2]);
+    assert_eq!(n_mel, N_MEL);
+    let (_, f0_gt) = read_f32_tensor(&st, "f0_gt").unwrap();
+    let (_, wav_gt) = read_f32_tensor(&st, "wav_gt").unwrap();
+    let (_, wav_pred_ref) = read_f32_tensor(&st, "wav_pred").unwrap();
+
+    let mut mel_cl = vec![0.0f32; b * t_len * N_MEL];
+    for bi in 0..b {
+        for m in 0..N_MEL {
+            for ti in 0..t_len {
+                mel_cl[(bi * t_len + ti) * N_MEL + m] = mel_gt_cf[(bi * N_MEL + m) * t_len + ti];
+            }
+        }
+    }
+
+    let mut voc = NsfIstftNetMini::new(dev.as_ref(), 256, 42).unwrap();
+    voc.load_safetensors(&st, "voc.w.").unwrap();
+    let mut ws = voc.alloc_workspace(dev.as_ref(), b, t_len).unwrap();
+    let spec_loss = GpuMultiResSpecLoss::new(dev.as_ref()).unwrap();
+    let spec_ws = spec_loss.alloc_workspace(dev.as_ref(), b, t_len * HOP).unwrap();
+
+    let mut rng = rand::rngs::StdRng::seed_from_u64(0);
+    let har = compute_har_spec_host(
+        &f0_gt,
+        b,
+        t_len,
+        &voc.host_merge_w,
+        voc.host_merge_b,
+        false,
+        &mut rng,
+    );
+    ws.har_spec.write_slice(&har).unwrap();
+    let b_mel_gt = dev.buffer_from_slice(&mel_cl).unwrap();
+    let b_wav_gt = dev.buffer_from_slice(&wav_gt).unwrap();
+
+    for p in voc.params_mut() {
+        p.zero_grad(dev.as_ref()).unwrap();
+    }
+
+    let mut enc = dev.begin_batch().unwrap();
+    voc.encode_forward_from_mel(&mut enc, &audio, b_mel_gt.view(), &ws)
+        .unwrap();
+    spec_loss
+        .encode_loss_and_grad(
+            &mut enc,
+            &audio,
+            ws.wav_out.view(),
+            b_wav_gt.view(),
+            &spec_ws,
+            1.0,
+        )
+        .unwrap();
+    voc.encode_backward(&mut enc, &audio, spec_ws.d_wav.view(), &ws)
+        .unwrap();
+    enc.commit_and_wait().unwrap();
+
+    let wav_got: Vec<f32> = ws.wav_out.to_vec().unwrap();
+    let wav_rel = rel_l2(&wav_got, &wav_pred_ref);
+    let wav_max = max_abs(&wav_got, &wav_pred_ref);
+    println!("NSF-ISTFTNet-Mini forward: wav rel_l2={wav_rel:.3e}, max_abs={wav_max:.3e}");
+    assert!(wav_rel < 5e-4, "NSF wav mismatch: rel={wav_rel:.3e} max={wav_max:.3e}");
+
+    let mut errs: Vec<(f64, f32, f64, String)> = Vec::new();
+    for p in voc.params() {
+        let (_, g_ref) = read_f32_tensor(&st, &format!("voc.g.{}", p.name)).unwrap();
+        let g_got = p.read_g().unwrap();
+        let r = rel_l2(&g_got, &g_ref);
+        let ma = max_abs(&g_got, &g_ref);
+        let nrm: f64 = g_ref.iter().map(|&x| f64::from(x) * f64::from(x)).sum::<f64>().sqrt();
+        errs.push((r, ma, nrm, p.name.clone()));
+    }
+    errs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (r, ma, nrm, name) in errs.iter().take(5) {
+        println!("  grad {name:42} rel_l2={r:.3e} max_abs={ma:.3e} ref_l2={nrm:.3e}");
+    }
+    let (worst_rel, worst_ma, _, worst_name) = errs[0].clone();
+    println!(
+        "NSF-ISTFTNet-Mini ALL {} param grads worst rel_l2={worst_rel:.3e} max_abs={worst_ma:.3e} ({worst_name})",
+        voc.params().len()
+    );
+    assert!(
+        worst_rel < 2e-3,
+        "NSF grad mismatch on {worst_name}: rel={worst_rel:.3e} max_abs={worst_ma:.3e}"
+    );
+
+    // Quick throughput benchmark for Stage 1 NSF-ISTFTNet-Mini + CombinedDisc (LSGAN, BF16-Acc) @ batch=16, T=48
+    let (bb, tt) = (16usize, 48usize);
+    let wl = tt * HOP;
+    let mut voc_b = NsfIstftNetMini::new(dev.as_ref(), 256, 7).unwrap();
+    let mut disc = CombinedDisc::new(dev.as_ref(), 24, 24, 9).unwrap();
+    disc.set_f16_acc(true);
+    let vws = voc_b.alloc_workspace(dev.as_ref(), bb, tt).unwrap();
+    let dws_r = disc.alloc_workspace(dev.as_ref(), bb, wl).unwrap();
+    let dws_f = disc.alloc_workspace(dev.as_ref(), bb, wl).unwrap();
+    let mel_ext = GpuMelExtractor::new(dev.as_ref()).unwrap();
+    let mws_r = mel_ext.alloc_workspace(dev.as_ref(), bb, wl).unwrap();
+    let mws_f = mel_ext.alloc_workspace(dev.as_ref(), bb, wl).unwrap();
+    let sl = GpuMultiResSpecLoss::new(dev.as_ref()).unwrap();
+    let sws = sl.alloc_workspace(dev.as_ref(), bb, wl).unwrap();
+    let b_real = dev.buffer_from_slice(&vec![0.1f32; bb * wl]).unwrap();
+    let b_dwav = dev.buffer_from_slice(&vec![0.0f32; bb * wl]).unwrap();
+    let mut opt_v = DeviceAdamWWorkspace::new(dev.as_ref(), voc_b.params().len()).unwrap();
+    let mut opt_d = DeviceAdamWWorkspace::new(dev.as_ref(), disc.params().len()).unwrap();
+
+    for s in 0..5 {
+        let t0 = Instant::now();
+        let mut enc = dev.begin_batch().unwrap();
+        mel_ext.encode_extract(&mut enc, &audio, b_real.view(), &mws_r).unwrap();
+        voc_b.encode_forward_from_mel(&mut enc, &audio, mws_r.log_mel.view(), &vws).unwrap();
+        disc.encode_d_step_lsgan(&mut enc, &audio, b_real.view(), vws.wav_out.view(), &dws_r, &dws_f, false).unwrap();
+        opt_d.encode_step(&mut enc, &audio, &disc.params(), (s + 1) as u64, 2e-4, 0.8, 0.99, 1e-8, 0.0, 10.0).unwrap();
+        disc.encode_g_step_lsgan(&mut enc, &audio, b_real.view(), vws.wav_out.view(), &dws_r, &dws_f, b_dwav.view(), 1.0, 2.0, 0.0, false).unwrap();
+        mel_ext.encode_extract(&mut enc, &audio, vws.wav_out.view(), &mws_f).unwrap();
+        mel_ext.encode_mel_l1_from_ws(&mut enc, &audio, &mws_f, &mws_r, b_dwav.view(), 45.0, 1.0).unwrap();
+        sl.encode_loss_and_grad(&mut enc, &audio, vws.wav_out.view(), b_real.view(), &sws, 15.0).unwrap();
+        audio.axpby(&mut enc, b_dwav.view(), sws.d_wav.view(), b_dwav.view(), bb * wl, 1.0, 1.0).unwrap();
+        voc_b.encode_backward(&mut enc, &audio, b_dwav.view(), &vws).unwrap();
+        opt_v.encode_step(&mut enc, &audio, &voc_b.params(), (s + 1) as u64, 2.5e-4, 0.8, 0.99, 1e-8, 1e-2, 10.0).unwrap();
+        enc.commit_and_wait().unwrap();
+        if s >= 2 {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            println!("  NSF-ISTFTNet-Mini + LSGAN S1 full step [{s}]: {ms:.2} ms ({:.1} clips/s)", 16000.0 / ms);
+        }
+    }
+    let _ = (&mut voc_b, &train, &mut opt_v, &mut opt_d);
+}
+
+#[test]
+fn test_acoustic_cfm_v2_golden_parity() {
+    let _g = lock_gpu();
+    let path = std::path::PathBuf::from(
+        "/Users/tchen/.gemini/antigravity-cli/brain/7c04e7ce-1ea7-40b3-87b5-0379aba9ac00/scratch/tierc/golden_v2_ac.safetensors",
+    );
+    if !path.exists() {
+        eprintln!("Skipping AcousticCFM golden parity: {} not found", path.display());
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap();
+    let st = SafeTensors::deserialize(&bytes).unwrap();
+    let (dev, audio, _train) = setup();
+
+    let read_u32 = |name: &str| -> Vec<u32> {
+        let tv = st.tensor(name).unwrap();
+        tv.data()
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c) as u32)
+            .collect()
+    };
+    let ids = read_u32("ids");
+    let dur = read_u32("dur");
+    let dom = read_u32("domain");
+    let (mel_shape, mel_gt_cf) = read_f32_tensor(&st, "mel_gt").unwrap();
+    let (b, n_mel, t_len) = (mel_shape[0], mel_shape[1], mel_shape[2]);
+    let (_, log_f0_gt) = read_f32_tensor(&st, "log_f0_gt").unwrap();
+    let (_, vuv_gt) = read_f32_tensor(&st, "vuv_gt").unwrap();
+    let (_, t_cfm) = read_f32_tensor(&st, "t_cfm").unwrap();
+    let (_, eps_cf) = read_f32_tensor(&st, "eps").unwrap();
+
+    let mut mel_cl = vec![0.0f32; b * t_len * n_mel];
+    let mut eps_cl = vec![0.0f32; b * t_len * n_mel];
+    for bi in 0..b {
+        for m in 0..n_mel {
+            for ti in 0..t_len {
+                let src = (bi * n_mel + m) * t_len + ti;
+                let dst = (bi * t_len + ti) * n_mel + m;
+                mel_cl[dst] = mel_gt_cf[src];
+                eps_cl[dst] = eps_cf[src];
+            }
+        }
+    }
+    let p_len = ids.len() / b;
+    let pmask = vec![1.0f32; b * p_len];
+    let fmask = vec![1.0f32; b * t_len];
+    let mut tail_m = vec![0.0f32; b * t_len];
+    let tail_st = t_len.saturating_sub(25);
+    tail_m[tail_st..t_len].fill(1.0);
+
+    let mut ac = AcousticCfm::new(dev.as_ref(), AcousticCfmConfig::default(), 42).unwrap();
+    ac.load_safetensors(&st, "ac.w.").unwrap();
+    let losses = ac
+        .train_step(
+            dev.as_ref(),
+            &audio,
+            &ids,
+            &dur,
+            &dom,
+            &mel_cl,
+            &log_f0_gt,
+            &vuv_gt,
+            &pmask,
+            &fmask,
+            &tail_m,
+            b,
+            p_len,
+            &t_cfm,
+            &eps_cl,
+            false,
+            false,
+        )
+        .unwrap();
+    println!(
+        "AcousticCFM losses: mu={:.4} cfm={:.4} f0={:.4} vuv={:.4} dur={:.4}",
+        losses.mu, losses.cfm, losses.f0, losses.vuv, losses.dur
+    );
+
+    let mut errs: Vec<(f64, f32, String)> = Vec::new();
+    for p in ac.params() {
+        let (_, g_ref) = read_f32_tensor(&st, &format!("ac.g.{}", p.name)).unwrap();
+        let g_got = p.read_g().unwrap();
+        errs.push((rel_l2(&g_got, &g_ref), max_abs(&g_got, &g_ref), p.name.clone()));
+    }
+    for (r, ma, name) in &errs { if name.contains("mu_head") || name.contains("cfm_out") || name.contains("cfm_blocks.5.pw2") || name.contains("cfm_blocks.0.pw2") || name.contains("cfm_in") || name.contains("t_mlp") { println!("  probe {name:36} rel_l2={r:.3e} max_abs={ma:.3e}"); } }
+    errs.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (r, ma, name) in errs.iter().take(12) {
+        println!("  ac grad {name:36} rel_l2={r:.3e} max_abs={ma:.3e}");
+    }
+    let (worst_rel, worst_ma, worst_name) = errs[0].clone();
+    println!(
+        "AcousticCFM ALL {} param grads worst rel_l2={worst_rel:.3e} max_abs={worst_ma:.3e} ({worst_name})",
+        ac.params().len()
+    );
+    assert!(
+        worst_rel < 5e-3 || worst_ma < 1e-4,
+        "AcousticCFM grad mismatch on {worst_name}: rel={worst_rel:.3e} max_abs={worst_ma:.3e}"
     );
 }

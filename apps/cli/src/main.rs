@@ -8,10 +8,13 @@
 #![forbid(unsafe_code)]
 
 mod audio;
+mod audio_verify;
 mod chat;
 mod client;
 mod hf_hub_io;
 mod hub;
+mod kokoro_clone;
+mod kokoro_train_cli;
 mod plugins;
 mod train;
 mod train_ops;
@@ -646,6 +649,15 @@ enum Command {
     /// Native zero-PyTorch single-GPU training (`auto`, `sft`, `dpo`, `grpo`, `asr`, `router`,
     /// `cartridge`, `merge`, `runs`, `decider`).
     Train(train::TrainArgs),
+    /// Native zero-PyTorch GPU audio quality, speaker similarity & bilingual ASR verification
+    /// (UTMOS22 + CAM++ + Cohere-ASR + Welch spectral buzz audit).
+    AudioVerify(audio_verify::AudioVerifyArgs),
+    /// Native zero-PyTorch GPU Kokoro-82M-v1.1-zh manifold-constrained voice cloning directly
+    /// guided by Metal CAM++ + UTMOS22 + Welch spectral gates.
+    KokoroClone(kokoro_clone::KokoroCloneArgs),
+    /// Native zero-PyTorch GPU Kokoro-82M-v1.1-zh two-stage fine-tuning (ProsodyPredictor +
+    /// Decoder Mel/MultiRes-STFT/MPD+MRD LSGAN).
+    KokoroTrain(kokoro_train_cli::KokoroTrainArgs),
     /// Dataset tools: inspect & clean (`tensa data inspect`), synthesize (`tensa data synth`), or
     /// pre-tokenize into `mmap`-ready `*.tok.safetensors` (`tensa data pack`).
     Data(train::DataArgs),
@@ -1101,6 +1113,21 @@ async fn main() -> Result<()> {
         Command::Train(args) => tokio::task::spawn_blocking(move || train::run_train(args))
             .await
             .context("training worker panicked")?,
+        Command::AudioVerify(args) => {
+            tokio::task::spawn_blocking(move || audio_verify::run_audio_verify(args))
+                .await
+                .context("audio-verify worker panicked")?
+        }
+        Command::KokoroClone(args) => {
+            tokio::task::spawn_blocking(move || kokoro_clone::run_kokoro_clone(args))
+                .await
+                .context("kokoro-clone worker panicked")?
+        }
+        Command::KokoroTrain(args) => {
+            tokio::task::spawn_blocking(move || kokoro_train_cli::run_kokoro_train_cli(args))
+                .await
+                .context("kokoro-train worker panicked")?
+        }
         Command::Data(args) => tokio::task::spawn_blocking(move || train::run_data(args))
             .await
             .context("data worker panicked")?,

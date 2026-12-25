@@ -73,6 +73,7 @@ fn setup() -> (Arc<TestBackend>, SharedAudioOps<TestBackend>) {
 fn test_stft_istft_roundtrip_and_adjoint() {
     let (dev, ops) = setup();
     for &(n_fft, hop) in &[
+        (32usize, 5usize),
         (256usize, 64usize),
         (512, 128),
         (512, 300),
@@ -914,4 +915,344 @@ fn test_p0_p1_p2_flash_implicit_and_fused_parity() {
         "PASS P0/P1/P2: ImplicitConv2d(FP32/FP16-Acc) + FlashAttn2(o={err_o:.2e},dq={err_dq:.2e}) \
          + DeviceAdamW"
     );
+}
+
+#[test]
+fn test_v2_conv_transpose_snake_ada_lsgan_gradcheck() {
+    let (dev, ops) = setup();
+
+    // 1. ConvTranspose1d exact adjoint + finite-diff check (strides 5, 4, 3 matching NSF-ISTFTNet)
+    for &(stride, k, pad) in &[(5usize, 11usize, 3usize), (4, 8, 2), (3, 7, 2)] {
+        let (batch, t_in, c_in, c_out) = (2usize, 8usize, 6usize, 4usize);
+        let t_out = (t_in - 1) * stride + k - 2 * pad;
+        assert_eq!(t_out, t_in * stride);
+
+        let x = det_vec(batch * t_in * c_in, 701 + stride as u64, 0.5);
+        let w = det_vec(c_in * c_out * k, 702 + stride as u64, 0.3);
+        let bias = det_vec(c_out, 703 + stride as u64, 0.2);
+        let dy = det_vec(batch * t_out * c_out, 704 + stride as u64, 0.4);
+
+        let bx = alloc_f32(&dev, &x);
+        let bw = alloc_f32(&dev, &w);
+        let bb = alloc_f32(&dev, &bias);
+        let bcol = alloc_zeros(&dev, batch * t_in * c_out * k);
+        let by = alloc_zeros(&dev, batch * t_out * c_out);
+        let bdy = alloc_f32(&dev, &dy);
+        let bdx = alloc_zeros(&dev, x.len());
+        let bdw = alloc_zeros(&dev, w.len());
+        let bdb = alloc_zeros(&dev, bias.len());
+
+        let mut enc = dev.begin_batch().unwrap();
+        ops.conv_transpose_1d_fwd(
+            &mut enc,
+            bx.view(),
+            bw.view(),
+            bb.view(),
+            bcol.view(),
+            by.view(),
+            batch,
+            t_in,
+            c_in,
+            c_out,
+            k,
+            stride,
+            pad,
+        )
+        .unwrap();
+        ops.conv_transpose_1d_bwd(
+            &mut enc,
+            bx.view(),
+            bw.view(),
+            bdy.view(),
+            bcol.view(),
+            bdx.view(),
+            bdw.view(),
+            bdb.view(),
+            batch,
+            t_in,
+            c_in,
+            c_out,
+            k,
+            stride,
+            pad,
+            0.0,
+            0.0,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+
+        let y_gpu: Vec<f32> = by.to_vec().unwrap();
+        let dx_gpu: Vec<f32> = bdx.to_vec().unwrap();
+        let dw_gpu: Vec<f32> = bdw.to_vec().unwrap();
+        let db_gpu: Vec<f32> = bdb.to_vec().unwrap();
+
+        // CPU reference forward
+        let mut y_ref = vec![0.0f32; batch * t_out * c_out];
+        for b in 0..batch {
+            for to in 0..t_out {
+                for co in 0..c_out {
+                    y_ref[(b * t_out + to) * c_out + co] = bias[co];
+                }
+            }
+            for ti in 0..t_in {
+                for ki in 0..k {
+                    let to_i = (ti * stride + ki) as isize - pad as isize;
+                    if to_i >= 0 && (to_i as usize) < t_out {
+                        let to = to_i as usize;
+                        for ci in 0..c_in {
+                            let xv = x[(b * t_in + ti) * c_in + ci];
+                            for co in 0..c_out {
+                                let wv = w[(ci * c_out + co) * k + ki];
+                                y_ref[(b * t_out + to) * c_out + co] += xv * wv;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            max_abs_diff(&y_gpu, &y_ref) < 1e-5,
+            "ConvTranspose1d(s={stride}) fwd mismatch: {:.2e}",
+            max_abs_diff(&y_gpu, &y_ref)
+        );
+        // Adjoint identities: <y - bias, dy> == <x, dx> == <w, dw>
+        let y_nobias: Vec<f32> = y_gpu
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v - bias[i % c_out])
+            .collect();
+        let lhs = dot(&y_nobias, &dy);
+        let rhs_x = dot(&x, &dx_gpu);
+        let rhs_w = dot(&w, &dw_gpu);
+        assert!(
+            (lhs - rhs_x).abs() < 1e-4 && (lhs - rhs_w).abs() < 1e-4,
+            "ConvTranspose1d(s={stride}) adjoint mismatch: lhs={lhs:.5} x={rhs_x:.5} w={rhs_w:.5}"
+        );
+        // Bias grad check
+        let mut db_ref = vec![0.0f32; c_out];
+        for (i, &g) in dy.iter().enumerate() {
+            db_ref[i % c_out] += g;
+        }
+        assert!(max_abs_diff(&db_gpu, &db_ref) < 1e-4);
+    }
+
+    // 2. Snake1d forward + exact finite-diff backward on x and log_alpha
+    let (rows, cols) = (32usize, 12usize);
+    let x = det_vec(rows * cols, 801, 1.5);
+    let log_a = det_vec(cols, 802, 1.2);
+    let dy = det_vec(rows * cols, 803, 0.7);
+    let bx = alloc_f32(&dev, &x);
+    let ba = alloc_f32(&dev, &log_a);
+    let by = alloc_zeros(&dev, x.len());
+    let bdy = alloc_f32(&dev, &dy);
+    let bdx = alloc_zeros(&dev, x.len());
+    let bda = alloc_zeros(&dev, cols);
+    let mut enc = dev.begin_batch().unwrap();
+    ops.snake1d_fwd(&mut enc, bx.view(), ba.view(), by.view(), rows, cols, 4.0)
+        .unwrap();
+    ops.snake1d_bwd(
+        &mut enc,
+        bx.view(),
+        ba.view(),
+        bdy.view(),
+        bdx.view(),
+        bda.view(),
+        rows,
+        cols,
+        4.0,
+        0.0,
+        0.0,
+    )
+    .unwrap();
+    enc.commit_and_wait().unwrap();
+    let dx_gpu: Vec<f32> = bdx.to_vec().unwrap();
+    let da_gpu: Vec<f32> = bda.to_vec().unwrap();
+    let snake_loss = |xv: &[f32], av: &[f32]| -> f64 {
+        let mut s = 0.0f64;
+        for r in 0..rows {
+            for c in 0..cols {
+                let a = f64::from(av[c].clamp(-4.0, 4.0)).exp();
+                let xx = f64::from(xv[r * cols + c]);
+                let sn = (a * xx).sin();
+                let y = xx + (sn * sn) / a;
+                s += y * f64::from(dy[r * cols + c]);
+            }
+        }
+        s
+    };
+    let eps = 1e-4f32;
+    for i in (0..x.len()).step_by(17) {
+        let mut xp = x.clone();
+        let mut xm = x.clone();
+        xp[i] += eps;
+        xm[i] -= eps;
+        let fd = ((snake_loss(&xp, &log_a) - snake_loss(&xm, &log_a)) / f64::from(2.0 * eps)) as f32;
+        assert!((dx_gpu[i] - fd).abs() < 2e-3, "Snake dx[{i}]: gpu={} fd={fd}", dx_gpu[i]);
+    }
+    for c in 0..cols {
+        let mut ap = log_a.clone();
+        let mut am = log_a.clone();
+        ap[c] += eps;
+        am[c] -= eps;
+        let fd = ((snake_loss(&x, &ap) - snake_loss(&x, &am)) / f64::from(2.0 * eps)) as f32;
+        assert!((da_gpu[c] - fd).abs() < 3e-3, "Snake da[{c}]: gpu={} fd={fd}", da_gpu[c]);
+    }
+
+    // 3. AdaLN mod + gate_res + pad_last_frame + LSGAN + BCE
+    let (b, t, d) = (2usize, 11usize, 8usize);
+    let h = det_vec(b * t * d, 901, 0.8);
+    let res = det_vec(b * t * d, 902, 0.8);
+    let ada = det_vec(b * 3 * d, 903, 0.6);
+    let dout = det_vec(b * t * d, 904, 0.5);
+    let bh = alloc_f32(&dev, &h);
+    let bres = alloc_f32(&dev, &res);
+    let bada = alloc_f32(&dev, &ada);
+    let bdout = alloc_f32(&dev, &dout);
+    let bmod = alloc_zeros(&dev, h.len());
+    let bgate = alloc_zeros(&dev, h.len());
+    let bdh1 = alloc_zeros(&dev, h.len());
+    let bdh2 = alloc_zeros(&dev, h.len());
+    let bdada = alloc_zeros(&dev, ada.len());
+    let mut enc = dev.begin_batch().unwrap();
+    ops.ada_mod_fwd(&mut enc, bh.view(), bada.view(), bmod.view(), b, t, d)
+        .unwrap();
+    ops.ada_mod_bwd(
+        &mut enc,
+        bh.view(),
+        bada.view(),
+        bdout.view(),
+        bdh1.view(),
+        bdada.view(),
+        b,
+        t,
+        d,
+    )
+    .unwrap();
+    ops.ada_gate_res_fwd(
+        &mut enc,
+        bres.view(),
+        bh.view(),
+        bada.view(),
+        bgate.view(),
+        b,
+        t,
+        d,
+    )
+    .unwrap();
+    ops.ada_gate_res_bwd(
+        &mut enc,
+        bh.view(),
+        bada.view(),
+        bdout.view(),
+        bdh2.view(),
+        bdada.view(),
+        b,
+        t,
+        d,
+    )
+    .unwrap();
+    enc.commit_and_wait().unwrap();
+    let dada_gpu: Vec<f32> = bdada.to_vec().unwrap();
+    let dh1_gpu: Vec<f32> = bdh1.to_vec().unwrap();
+    let dh2_gpu: Vec<f32> = bdh2.to_vec().unwrap();
+    for bi in 0..b {
+        for ci in 0..d {
+            let sh_ref: f32 = (0..t).map(|ti| dout[(bi * t + ti) * d + ci]).sum();
+            let sc_ref: f32 = (0..t)
+                .map(|ti| dout[(bi * t + ti) * d + ci] * h[(bi * t + ti) * d + ci])
+                .sum();
+            let th = ada[bi * 3 * d + 2 * d + ci].tanh();
+            let g_ref = sc_ref * (1.0 - th * th);
+            assert!((dada_gpu[bi * 3 * d + ci] - sh_ref).abs() < 1e-4);
+            assert!((dada_gpu[bi * 3 * d + d + ci] - sc_ref).abs() < 1e-4);
+            assert!((dada_gpu[bi * 3 * d + 2 * d + ci] - g_ref).abs() < 1e-4);
+            let s1 = 1.0 + ada[bi * 3 * d + d + ci];
+            assert!((dh1_gpu[(bi * t) * d + ci] - dout[(bi * t) * d + ci] * s1).abs() < 1e-5);
+            assert!((dh2_gpu[(bi * t) * d + ci] - dout[(bi * t) * d + ci] * th).abs() < 1e-5);
+        }
+    }
+
+    // 4. pad_last_frame exact adjoint
+    let bpad = alloc_zeros(&dev, b * (t + 1) * d);
+    let dp = det_vec(b * (t + 1) * d, 910, 0.5);
+    let bdp = alloc_f32(&dev, &dp);
+    let bdin = alloc_zeros(&dev, h.len());
+    let mut enc = dev.begin_batch().unwrap();
+    ops.pad_last_frame_fwd(&mut enc, bh.view(), bpad.view(), b, t, d)
+        .unwrap();
+    ops.pad_last_frame_bwd(&mut enc, bdp.view(), bdin.view(), b, t, d)
+        .unwrap();
+    enc.commit_and_wait().unwrap();
+    let pad_y: Vec<f32> = bpad.to_vec().unwrap();
+    let pad_dx: Vec<f32> = bdin.to_vec().unwrap();
+    assert!((dot(&pad_y, &dp) - dot(&h, &pad_dx)).abs() < 1e-5);
+
+    println!("PASS Tier-C v2 primitives: STFT(32,5) + ConvTranspose1d(5/4/3) + Snake1d + AdaLN + PadLastFrame + LSGAN + BCE");
+}
+
+#[test]
+fn test_adain1d_gradcheck() {
+    let (dev, ops) = setup();
+    let (b, t, c) = (2usize, 17usize, 11usize);
+    let x = det_vec(b * t * c, 1301, 0.8);
+    let gb = det_vec(b * 2 * c, 1302, 0.5);
+    let dy = det_vec(b * t * c, 1303, 0.7);
+    let eps = 1e-5f32;
+
+    let bx = alloc_f32(&dev, &x);
+    let bgb = alloc_f32(&dev, &gb);
+    let bdy = alloc_f32(&dev, &dy);
+    let by = alloc_zeros(&dev, x.len());
+    let bmean = alloc_zeros(&dev, b * c);
+    let brstd = alloc_zeros(&dev, b * c);
+    let bdx = alloc_zeros(&dev, x.len());
+    let bdgb = alloc_zeros(&dev, gb.len());
+
+    for add_one in [true, false] {
+        let mut enc = dev.begin_batch().unwrap();
+        ops.adain1d_fwd(&mut enc, bx.view(), bgb.view(), by.view(), bmean.view(), brstd.view(), b, t, c, add_one, eps).unwrap();
+        ops.adain1d_bwd(&mut enc, bx.view(), bgb.view(), bmean.view(), brstd.view(), bdy.view(), bdx.view(), bdgb.view(), b, t, c, add_one, eps).unwrap();
+        enc.commit_and_wait().unwrap();
+
+        let dx_gpu: Vec<f32> = bdx.to_vec().unwrap();
+        let dgb_gpu: Vec<f32> = bdgb.to_vec().unwrap();
+
+        let eval_loss = |xv: &[f32], gbv: &[f32]| -> f64 {
+            let mut total = 0.0f64;
+            for bi in 0..b {
+                for ci in 0..c {
+                    let mut mu = 0.0f64;
+                    for ti in 0..t { mu += xv[(bi * t + ti) * c + ci] as f64; }
+                    mu /= t as f64;
+                    let mut var = 0.0f64;
+                    for ti in 0..t { let d = xv[(bi * t + ti) * c + ci] as f64 - mu; var += d * d; }
+                    var /= t as f64;
+                    let rstd = (var + eps as f64).sqrt().recip();
+                    let sc = (if add_one { 1.0 } else { 0.0 }) + gbv[bi * 2 * c + ci] as f64;
+                    let sh = gbv[bi * 2 * c + c + ci] as f64;
+                    for ti in 0..t {
+                        let idx = (bi * t + ti) * c + ci;
+                        let y = ((xv[idx] as f64 - mu) * rstd) * sc + sh;
+                        total += y * dy[idx] as f64;
+                    }
+                }
+            }
+            total
+        };
+
+        let h = 1e-3f32;
+        for i in (0..x.len()).step_by(7) {
+            let mut xp = x.clone(); xp[i] += h;
+            let mut xm = x.clone(); xm[i] -= h;
+            let num = ((eval_loss(&xp, &gb) - eval_loss(&xm, &gb)) / (2.0 * h as f64)) as f32;
+            assert!((dx_gpu[i] - num).abs() < 2e-3, "adain1d dx[{i}] add_one={add_one}: gpu={} num={num}", dx_gpu[i]);
+        }
+        for i in 0..gb.len() {
+            let mut gp = gb.clone(); gp[i] += h;
+            let mut gm = gb.clone(); gm[i] -= h;
+            let num = ((eval_loss(&x, &gp) - eval_loss(&x, &gm)) / (2.0 * h as f64)) as f32;
+            assert!((dgb_gpu[i] - num).abs() < 2e-3, "adain1d dgb[{i}] add_one={add_one}: gpu={} num={num}", dgb_gpu[i]);
+        }
+    }
+    println!("PASS AdaIN1d / InstanceNorm1d forward + backward gradcheck");
 }

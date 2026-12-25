@@ -10,18 +10,34 @@
 #![forbid(unsafe_code)]
 
 pub mod acoustic;
+pub mod acoustic_cfm;
 pub mod data;
 pub mod disc;
 pub mod error;
+pub mod kokoro;
+pub mod kokoro_train;
+pub mod mel_adapter;
+pub mod nsf_vocoder;
 pub mod param;
 pub mod spectral;
 pub mod trainer;
+pub mod trainer_v2;
+pub mod utmos;
+pub mod verify;
 pub mod vocos;
+pub mod vocos24k;
 
 pub use acoustic::{AcousticConfig, AcousticMini, build_length_reg_tables};
-pub use data::{AudioExample, load_tcdat, write_wav_24k};
+pub use acoustic_cfm::{
+    AcousticCfm, AcousticCfmConfig, AcousticCfmLosses, denorm_f0_host, interpolate_f0_host,
+};
+pub use data::{AudioExample, Mel256Dataset, Mel256Example, load_mel256, load_tcdat, write_wav_24k};
 pub use disc::{CombinedDisc, DiscWorkspace};
 pub use error::{AudioTrainError, Result};
+pub use nsf_vocoder::{
+    GEN_HOP, GEN_NFFT, GEN_NFREQ, N_HARMONICS, NsfIstftNetMini, NsfVocWorkspace,
+    compute_har_spec_host,
+};
 pub use param::{
     AdamWWorkspace, DeviceAdamWWorkspace, GpuParam, adamw_clip_step, read_f32_tensor,
     save_params_safetensors,
@@ -36,4 +52,13 @@ pub use trainer::{
 };
 #[cfg(any(target_os = "macos", feature = "cuda"))]
 pub use trainer::{run_tierc_training_default, synthesize_tierc_wav_default};
+pub use trainer_v2::{
+    AcousticCfmTrainConfig, NsfVocTrainConfig, run_acoustic_cfm_mel256_training,
+    run_acoustic_cfm_training, run_nsf_voc_training,
+};
+#[cfg(any(target_os = "macos", feature = "cuda"))]
+pub use trainer_v2::{
+    run_acoustic_cfm_mel256_training_default, run_acoustic_cfm_training_default,
+    run_nsf_voc_training_default, synthesize_v2_wav_default,
+};
 pub use vocos::{VocosConfig, VocosMini, VocosWorkspace};

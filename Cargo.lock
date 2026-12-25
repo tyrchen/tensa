@@ -5063,6 +5063,8 @@ version = "0.7.0"
 dependencies = [
  "hound",
  "rand 0.9.5",
+ "realfft",
+ "rubato",
  "safetensors",
  "serde",
  "serde_json",
@@ -5099,6 +5101,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rust-embed",
+ "safetensors",
  "secrecy",
  "serde",
  "serde_json",

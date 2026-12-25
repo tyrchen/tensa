@@ -4280,3 +4280,437 @@ kernel void audio_add_dom_f32(
     uint dm = domains[b];
     x[((ulong)b * p.seq_len + s) * p.dim + d] += dom_emb[(ulong)dm * p.dim + d];
 }
+
+// ---------------------------------------------------------------------------
+// 9. Tier-C v2 Primitives: ConvTranspose1d (col2im+bias), Snake1d, LSGAN,
+//    Last-Frame Replicate Pad, AdaLN Mod/GateRes, Masked BCE
+// ---------------------------------------------------------------------------
+
+// col[B * T_out, C_in * K] -> out[B, T_in, C_in] + bias[C_in] (exact ConvTranspose1d fwd)
+kernel void audio_col2im_1d_bias_f32(
+    device const float* col [[buffer(0)]],
+    device const float* bias [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant Im2Col1dParams& p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint ti = gid.y;
+    uint b = gid.z;
+    if (c >= p.c_in || ti >= p.t_in || b >= p.batch) return;
+
+    uint cols = p.c_in * p.kernel_size;
+    float acc = bias[c];
+    for (uint k = 0; k < p.kernel_size; ++k) {
+        int num = int(ti) + int(p.pad) - int(k * p.dilation);
+        if (num >= 0 && (num % int(p.stride)) == 0) {
+            uint to = uint(num / int(p.stride));
+            if (to < p.t_out) {
+                ulong row = (ulong)b * p.t_out + to;
+                acc += col[row * cols + c * p.kernel_size + k];
+            }
+        }
+    }
+    out[((ulong)b * p.t_in + ti) * p.c_in + c] = acc;
+}
+
+// BigVGAN Snake1d forward: y = x + sin^2(a * x) / a, a = exp(clamp(log_alpha, -eps, eps))
+// x[rows, cols], log_alpha[cols], y[rows, cols]
+kernel void audio_snake1d_fwd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* log_alpha [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    constant NormParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    if (c >= p.cols || r >= p.rows) return;
+    float a = (p.eps > 0.0f) ? exp(clamp(log_alpha[c], -p.eps, p.eps)) : log_alpha[c];
+    ulong idx = (ulong)r * p.cols + c;
+    float xv = x[idx];
+    float s = sin(a * xv);
+    y[idx] = (fabs(a) > 1e-7f) ? (xv + (s * s) / a) : xv;
+}
+
+// Snake1d backward dx: dx = beta * dx + dy * (1 + sin(2 * a * x))
+kernel void audio_snake1d_bwd_dx_f32(
+    device const float* x [[buffer(0)]],
+    device const float* log_alpha [[buffer(1)]],
+    device const float* dy [[buffer(2)]],
+    device float* dx [[buffer(3)]],
+    constant NormParams& p [[buffer(4)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint r = gid.y;
+    if (c >= p.cols || r >= p.rows) return;
+    float a = (p.eps > 0.0f) ? exp(clamp(log_alpha[c], -p.eps, p.eps)) : log_alpha[c];
+    ulong idx = (ulong)r * p.cols + c;
+    float xv = x[idx];
+    float g = dy[idx] * (1.0f + sin(2.0f * a * xv));
+    dx[idx] = (p.beta != 0.0f) ? fma(p.beta, dx[idx], g) : g;
+}
+
+// Snake1d backward d(log_alpha) per channel c (atomic-free 256-thread TG reduction)
+// Grid: (cols, 1, 1), TG: (256, 1, 1)
+kernel void audio_snake1d_bwd_dalpha_f32(
+    device const float* x [[buffer(0)]],
+    device const float* log_alpha [[buffer(1)]],
+    device const float* dy [[buffer(2)]],
+    device float* dlog_alpha [[buffer(3)]],
+    constant NormParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint c = tgid;
+    if (c >= p.cols) return;
+    float raw_u = log_alpha[c];
+    bool is_log = p.eps > 0.0f;
+    bool clamped = is_log && ((raw_u <= -p.eps) || (raw_u >= p.eps));
+    float a = is_log ? exp(clamp(raw_u, -p.eps, p.eps)) : raw_u;
+    float inv_a = (fabs(a) > 1e-7f) ? (1.0f / a) : 0.0f;
+
+    float acc = 0.0f;
+    if (!clamped && fabs(a) > 1e-7f) {
+        for (uint r = tid; r < p.rows; r += 256) {
+            ulong idx = (ulong)r * p.cols + c;
+            float xv = x[idx];
+            float s = sin(a * xv);
+            float deriv = xv * sin(2.0f * a * xv) - (s * s) * inv_a;
+            if (!is_log) deriv *= inv_a;
+            acc = fma(dy[idx], deriv, acc);
+        }
+    }
+    threadgroup float sdata[256];
+    sdata[tid] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sdata[tid] += sdata[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        dlog_alpha[c] = (p.beta != 0.0f) ? fma(p.beta, dlog_alpha[c], sdata[0]) : sdata[0];
+    }
+}
+
+// LSGAN loss & grad: elem_loss = (v - target)^2, dlogits = 2 * scale * (v - target)
+// param = scale (e.g. w / n), beta = target (1.0 or 0.0)
+kernel void audio_lsgan_f32(
+    device const float* logits [[buffer(0)]],
+    device float* dlogits [[buffer(1)]],
+    device float* elem_loss [[buffer(2)]],
+    constant ElemParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n) return;
+    float diff = logits[gid] - p.beta;
+    elem_loss[gid] = diff * diff;
+    dlogits[gid] = 2.0f * p.param * diff;
+}
+
+// Replicate-pad last frame: in[B, T, D] -> out[B, T + 1, D] (seq_len = T)
+kernel void audio_pad_last_frame_f32(
+    device const float* inp [[buffer(0)]],
+    device float* out [[buffer(1)]],
+    constant EmbedDomParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    uint b = gid.z;
+    if (d >= p.dim || t > p.seq_len || b >= p.batch) return;
+    uint src_t = (t < p.seq_len) ? t : (p.seq_len - 1);
+    out[((ulong)b * (p.seq_len + 1) + t) * p.dim + d] =
+        inp[((ulong)b * p.seq_len + src_t) * p.dim + d];
+}
+
+// Adjoint of pad_last_frame: dout[B, T + 1, D] -> dinp[B, T, D]
+kernel void audio_pad_last_frame_bwd_f32(
+    device const float* dout [[buffer(0)]],
+    device float* dinp [[buffer(1)]],
+    constant EmbedDomParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint d = gid.x;
+    uint t = gid.y;
+    uint b = gid.z;
+    if (d >= p.dim || t >= p.seq_len || b >= p.batch) return;
+    ulong base_out = (ulong)b * (p.seq_len + 1);
+    float v = dout[(base_out + t) * p.dim + d];
+    if (t + 1 == p.seq_len) {
+        v += dout[(base_out + p.seq_len) * p.dim + d];
+    }
+    dinp[((ulong)b * p.seq_len + t) * p.dim + d] = v;
+}
+
+// AdaLN modulation forward: out[b, t, c] = h[b, t, c] * (1 + scale[b, c]) + shift[b, c]
+// ada[b, 3*c]: [shift (0..c), scale (c..2c), gate (2c..3c)]
+kernel void audio_ada_mod_fwd_f32(
+    device const float* h [[buffer(0)]],
+    device const float* ada [[buffer(1)]],
+    device float* out [[buffer(2)]],
+    constant EmbedDomParams& p [[buffer(3)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint t = gid.y;
+    uint b = gid.z;
+    if (c >= p.dim || t >= p.seq_len || b >= p.batch) return;
+    ulong ab = (ulong)b * (p.dim * 3);
+    float shift = ada[ab + c];
+    float scale = ada[ab + p.dim + c];
+    ulong idx = ((ulong)b * p.seq_len + t) * p.dim + c;
+    out[idx] = fma(h[idx], 1.0f + scale, shift);
+}
+
+// AdaLN modulation backward dh + per-(b, c) reduction into dada[b, 3*c] (shift & scale slots)
+// Grid: (dim, batch, 1), TG: (256, 1, 1)
+kernel void audio_ada_mod_bwd_f32(
+    device const float* h [[buffer(0)]],
+    device const float* ada [[buffer(1)]],
+    device const float* dout [[buffer(2)]],
+    device float* dh [[buffer(3)]],
+    device float* dada [[buffer(4)]],
+    constant EmbedDomParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint c = tgid.x;
+    uint b = tgid.y;
+    if (c >= p.dim || b >= p.batch) return;
+    ulong ab = (ulong)b * (p.dim * 3);
+    float s1 = 1.0f + ada[ab + p.dim + c];
+    float acc_shift = 0.0f;
+    float acc_scale = 0.0f;
+    for (uint t = tid; t < p.seq_len; t += 256) {
+        ulong idx = ((ulong)b * p.seq_len + t) * p.dim + c;
+        float dy = dout[idx];
+        dh[idx] = dy * s1;
+        acc_shift += dy;
+        acc_scale = fma(dy, h[idx], acc_scale);
+    }
+    threadgroup float s_sh[256];
+    threadgroup float s_sc[256];
+    s_sh[tid] = acc_shift;
+    s_sc[tid] = acc_scale;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            s_sh[tid] += s_sh[tid + s];
+            s_sc[tid] += s_sc[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        dada[ab + c] = s_sh[0];
+        dada[ab + p.dim + c] = s_sc[0];
+    }
+}
+
+// AdaLN gated residual forward: out[b, t, c] = res[b, t, c] + h[b, t, c] * tanh(gate[b, c])
+kernel void audio_ada_gate_res_fwd_f32(
+    device const float* res [[buffer(0)]],
+    device const float* h [[buffer(1)]],
+    device const float* ada [[buffer(2)]],
+    device float* out [[buffer(3)]],
+    constant EmbedDomParams& p [[buffer(4)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint c = gid.x;
+    uint t = gid.y;
+    uint b = gid.z;
+    if (c >= p.dim || t >= p.seq_len || b >= p.batch) return;
+    float g = tanh(ada[(ulong)b * (p.dim * 3) + p.dim * 2 + c]);
+    ulong idx = ((ulong)b * p.seq_len + t) * p.dim + c;
+    out[idx] = fma(h[idx], g, res[idx]);
+}
+
+// AdaLN gated residual backward dh + gate slot of dada[b, 3*c] (dres == dout directly)
+// Grid: (dim, batch, 1), TG: (256, 1, 1)
+kernel void audio_ada_gate_res_bwd_f32(
+    device const float* h [[buffer(0)]],
+    device const float* ada [[buffer(1)]],
+    device const float* dout [[buffer(2)]],
+    device float* dh [[buffer(3)]],
+    device float* dada [[buffer(4)]],
+    constant EmbedDomParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint c = tgid.x;
+    uint b = tgid.y;
+    if (c >= p.dim || b >= p.batch) return;
+    ulong ab = (ulong)b * (p.dim * 3);
+    float th = tanh(ada[ab + p.dim * 2 + c]);
+    float dth = 1.0f - th * th;
+    float acc_g = 0.0f;
+    for (uint t = tid; t < p.seq_len; t += 256) {
+        ulong idx = ((ulong)b * p.seq_len + t) * p.dim + c;
+        float dy = dout[idx];
+        dh[idx] = dy * th;
+        acc_g = fma(dy, h[idx], acc_g);
+    }
+    threadgroup float sg[256];
+    sg[tid] = acc_g;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sg[tid] += sg[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        dada[ab + p.dim * 2 + c] = sg[0] * dth;
+    }
+}
+
+// Masked BCEWithLogits: loss = mask * (max(z,0) - z*y + log(1 + exp(-|z|))), dz = mask * scale * (sig(z) - y)
+kernel void audio_bce_logits_f32(
+    device const float* logits [[buffer(0)]],
+    device const float* target [[buffer(1)]],
+    device const float* mask [[buffer(2)]],
+    device float* dlogits [[buffer(3)]],
+    device float* elem_loss [[buffer(4)]],
+    constant ElemParams& p [[buffer(5)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.n) return;
+    float m = mask[gid];
+    float z = logits[gid];
+    float y = target[gid];
+    float abs_z = fabs(z);
+    float loss = max(z, 0.0f) - z * y + log(1.0f + exp(-abs_z));
+    float sig = (z >= 0.0f) ? (1.0f / (1.0f + exp(-z))) : (exp(z) / (1.0f + exp(z)));
+    elem_loss[gid] = m * loss;
+    dlogits[gid] = m * p.param * (sig - y);
+}
+
+// Per-channel InstanceNorm1d / AdaIN1d over time T on [B, T, C] (channel-last):
+// y[b, t, c] = (add_one + gb[b, c]) * (x[b, t, c] - mean[b, c]) * rstd[b, c] + gb[b, C + c]
+// Grid: (C, B, 1), TG: (256, 1, 1)
+struct AdaIn1dParams {
+    uint batch;
+    uint t_len;
+    uint channels;
+    uint add_one;
+    float eps;
+    float _pad0;
+    float _pad1;
+    float _pad2;
+};
+
+kernel void audio_adain1d_fwd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* gb [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    device float* mean_out [[buffer(3)]],
+    device float* rstd_out [[buffer(4)]],
+    constant AdaIn1dParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint c = tgid.x;
+    uint b = tgid.y;
+    if (c >= p.channels || b >= p.batch || p.t_len == 0) return;
+
+    float s_sum = 0.0f;
+    for (uint t = tid; t < p.t_len; t += 256) {
+        s_sum += x[((ulong)b * p.t_len + t) * p.channels + c];
+    }
+    threadgroup float sh[256];
+    sh[tid] = s_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float mu = sh[0] / float(p.t_len);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float v_sum = 0.0f;
+    for (uint t = tid; t < p.t_len; t += 256) {
+        float d = x[((ulong)b * p.t_len + t) * p.channels + c] - mu;
+        v_sum = fma(d, d, v_sum);
+    }
+    sh[tid] = v_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float rstd = rsqrt(sh[0] / float(p.t_len) + p.eps);
+
+    if (tid == 0) {
+        ulong bc = (ulong)b * p.channels + c;
+        mean_out[bc] = mu;
+        rstd_out[bc] = rstd;
+    }
+
+    ulong gb_base = (ulong)b * (p.channels * 2);
+    float scale = (p.add_one ? 1.0f : 0.0f) + gb[gb_base + c];
+    float shift = gb[gb_base + p.channels + c];
+    for (uint t = tid; t < p.t_len; t += 256) {
+        ulong idx = ((ulong)b * p.t_len + t) * p.channels + c;
+        float xhat = (x[idx] - mu) * rstd;
+        y[idx] = fma(xhat, scale, shift);
+    }
+}
+
+// Atomic-free exact AdaIN1d / InstanceNorm1d backward: dx [B, T, C] and dgb [B, 2*C].
+// Grid: (C, B, 1), TG: (256, 1, 1)
+kernel void audio_adain1d_bwd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* gb [[buffer(1)]],
+    device const float* mean_in [[buffer(2)]],
+    device const float* rstd_in [[buffer(3)]],
+    device const float* dy [[buffer(4)]],
+    device float* dx [[buffer(5)]],
+    device float* dgb [[buffer(6)]],
+    constant AdaIn1dParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint c = tgid.x;
+    uint b = tgid.y;
+    if (c >= p.channels || b >= p.batch || p.t_len == 0) return;
+
+    ulong bc = (ulong)b * p.channels + c;
+    float mu = mean_in[bc];
+    float rstd = rstd_in[bc];
+    ulong gb_base = (ulong)b * (p.channels * 2);
+    float scale = (p.add_one ? 1.0f : 0.0f) + gb[gb_base + c];
+
+    float dg = 0.0f;
+    float db = 0.0f;
+    for (uint t = tid; t < p.t_len; t += 256) {
+        ulong idx = ((ulong)b * p.t_len + t) * p.channels + c;
+        float xhat = (x[idx] - mu) * rstd;
+        float g = dy[idx];
+        dg = fma(g, xhat, dg);
+        db += g;
+    }
+    threadgroup float sh_g[256];
+    threadgroup float sh_b[256];
+    sh_g[tid] = dg;
+    sh_b[tid] = db;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) {
+            sh_g[tid] += sh_g[tid + s];
+            sh_b[tid] += sh_b[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    float sum_dg = sh_g[0];
+    float sum_db = sh_b[0];
+    if (tid == 0) {
+        dgb[gb_base + c] = sum_dg;
+        dgb[gb_base + p.channels + c] = sum_db;
+    }
+    float inv_t = 1.0f / float(p.t_len);
+    float coeff = rstd * scale;
+    for (uint t = tid; t < p.t_len; t += 256) {
+        ulong idx = ((ulong)b * p.t_len + t) * p.channels + c;
+        float xhat = (x[idx] - mu) * rstd;
+        dx[idx] = coeff * (dy[idx] - (sum_db + xhat * sum_dg) * inv_t);
+    }
+}

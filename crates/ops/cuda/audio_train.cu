@@ -2153,3 +2153,225 @@ extern "C" __global__ void audio_add_dom_f32(
     if (d >= p.dim || s >= p.seq_len || b >= p.batch) return;
     x[((unsigned long long)b * p.seq_len + s) * p.dim + d] += dom_emb[(unsigned long long)domains[b] * p.dim + d];
 }
+
+// 9. Tier-C v2 Primitives: ConvTranspose1d (col2im+bias), Snake1d, LSGAN, PadLastFrame, AdaLN, Masked BCE
+extern "C" __global__ void audio_col2im_1d_bias_f32(const float* col, const float* bias, float* out, Im2Col1dParams p) {
+    uint c = blockIdx.x * blockDim.x + threadIdx.x;
+    uint ti = blockIdx.y * blockDim.y + threadIdx.y;
+    uint b = blockIdx.z;
+    if (c >= p.c_in || ti >= p.t_in || b >= p.batch) return;
+    uint cols = p.c_in * p.kernel_size;
+    float acc = bias[c];
+    for (uint k = 0; k < p.kernel_size; ++k) {
+        int num = (int)ti + (int)p.pad - (int)(k * p.dilation);
+        if (num >= 0 && (num % (int)p.stride) == 0) {
+            uint to = (uint)(num / (int)p.stride);
+            if (to < p.t_out) acc += col[((unsigned long long)b * p.t_out + to) * cols + c * p.kernel_size + k];
+        }
+    }
+    out[((unsigned long long)b * p.t_in + ti) * p.c_in + c] = acc;
+}
+
+extern "C" __global__ void audio_snake1d_fwd_f32(const float* x, const float* log_alpha, float* y, NormParams p) {
+    uint c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;
+    if (c >= p.cols || r >= p.rows) return;
+    float a = (p.eps > 0.0f) ? expf(fminf(fmaxf(log_alpha[c], -p.eps), p.eps)) : log_alpha[c];
+    unsigned long long idx = (unsigned long long)r * p.cols + c;
+    float xv = x[idx], s = sinf(a * xv);
+    y[idx] = (fabsf(a) > 1e-7f) ? (xv + (s * s) / a) : xv;
+}
+
+extern "C" __global__ void audio_snake1d_bwd_dx_f32(
+    const float* x, const float* log_alpha, const float* dy, float* dx, NormParams p
+) {
+    uint c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;
+    if (c >= p.cols || r >= p.rows) return;
+    float a = (p.eps > 0.0f) ? expf(fminf(fmaxf(log_alpha[c], -p.eps), p.eps)) : log_alpha[c];
+    unsigned long long idx = (unsigned long long)r * p.cols + c;
+    float g = dy[idx] * (1.0f + sinf(2.0f * a * x[idx]));
+    dx[idx] = (p.beta != 0.0f) ? fmaf(p.beta, dx[idx], g) : g;
+}
+
+extern "C" __global__ void audio_snake1d_bwd_dalpha_f32(
+    const float* x, const float* log_alpha, const float* dy, float* dlog_alpha, NormParams p
+) {
+    uint c = blockIdx.x, tid = threadIdx.x;
+    if (c >= p.cols) return;
+    float raw_u = log_alpha[c];
+    bool clamped = (raw_u <= -p.eps) || (raw_u >= p.eps);
+    float u = fminf(fmaxf(raw_u, -p.eps), p.eps);
+    float a = expf(u), inv_a = 1.0f / a;
+    float acc = 0.0f;
+    if (!clamped) {
+        for (uint r = tid; r < p.rows; r += 256) {
+            unsigned long long idx = (unsigned long long)r * p.cols + c;
+            float xv = x[idx], s = sinf(a * xv);
+            acc = fmaf(dy[idx], xv * sinf(2.0f * a * xv) - (s * s) * inv_a, acc);
+        }
+    }
+    __shared__ float sdata[256];
+    sdata[tid] = acc; __syncthreads();
+    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) sdata[tid] += sdata[tid + s]; __syncthreads(); }
+    if (tid == 0) dlog_alpha[c] = (p.beta != 0.0f) ? fmaf(p.beta, dlog_alpha[c], sdata[0]) : sdata[0];
+}
+
+extern "C" __global__ void audio_lsgan_f32(const float* logits, float* dlogits, float* elem_loss, ElemParams p) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
+    float diff = logits[i] - p.beta;
+    elem_loss[i] = diff * diff;
+    dlogits[i] = 2.0f * p.param * diff;
+}
+
+extern "C" __global__ void audio_pad_last_frame_f32(const float* inp, float* out, EmbedDomParams p) {
+    uint d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
+    if (d >= p.dim || t > p.seq_len || b >= p.batch) return;
+    uint src_t = (t < p.seq_len) ? t : (p.seq_len - 1);
+    out[((unsigned long long)b * (p.seq_len + 1) + t) * p.dim + d] = inp[((unsigned long long)b * p.seq_len + src_t) * p.dim + d];
+}
+
+extern "C" __global__ void audio_pad_last_frame_bwd_f32(const float* dout, float* dinp, EmbedDomParams p) {
+    uint d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
+    if (d >= p.dim || t >= p.seq_len || b >= p.batch) return;
+    unsigned long long bo = (unsigned long long)b * (p.seq_len + 1);
+    float v = dout[(bo + t) * p.dim + d];
+    if (t + 1 == p.seq_len) v += dout[(bo + p.seq_len) * p.dim + d];
+    dinp[((unsigned long long)b * p.seq_len + t) * p.dim + d] = v;
+}
+
+extern "C" __global__ void audio_ada_mod_fwd_f32(const float* h, const float* ada, float* out, EmbedDomParams p) {
+    uint c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
+    if (c >= p.dim || t >= p.seq_len || b >= p.batch) return;
+    unsigned long long ab = (unsigned long long)b * (p.dim * 3), idx = ((unsigned long long)b * p.seq_len + t) * p.dim + c;
+    out[idx] = fmaf(h[idx], 1.0f + ada[ab + p.dim + c], ada[ab + c]);
+}
+
+extern "C" __global__ void audio_ada_mod_bwd_f32(
+    const float* h, const float* ada, const float* dout, float* dh, float* dada, EmbedDomParams p
+) {
+    uint c = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    if (c >= p.dim || b >= p.batch) return;
+    unsigned long long ab = (unsigned long long)b * (p.dim * 3);
+    float s1 = 1.0f + ada[ab + p.dim + c], ash = 0.0f, asc = 0.0f;
+    for (uint t = tid; t < p.seq_len; t += 256) {
+        unsigned long long idx = ((unsigned long long)b * p.seq_len + t) * p.dim + c;
+        float dy = dout[idx]; dh[idx] = dy * s1; ash += dy; asc = fmaf(dy, h[idx], asc);
+    }
+    __shared__ float ssh[256], ssc[256];
+    ssh[tid] = ash; ssc[tid] = asc; __syncthreads();
+    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) { ssh[tid] += ssh[tid + s]; ssc[tid] += ssc[tid + s]; } __syncthreads(); }
+    if (tid == 0) { dada[ab + c] = ssh[0]; dada[ab + p.dim + c] = ssc[0]; }
+}
+
+extern "C" __global__ void audio_ada_gate_res_fwd_f32(
+    const float* res, const float* h, const float* ada, float* out, EmbedDomParams p
+) {
+    uint c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
+    if (c >= p.dim || t >= p.seq_len || b >= p.batch) return;
+    float g = tanhf(ada[(unsigned long long)b * (p.dim * 3) + p.dim * 2 + c]);
+    unsigned long long idx = ((unsigned long long)b * p.seq_len + t) * p.dim + c;
+    out[idx] = fmaf(h[idx], g, res[idx]);
+}
+
+extern "C" __global__ void audio_ada_gate_res_bwd_f32(
+    const float* h, const float* ada, const float* dout, float* dh, float* dada, EmbedDomParams p
+) {
+    uint c = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    if (c >= p.dim || b >= p.batch) return;
+    unsigned long long ab = (unsigned long long)b * (p.dim * 3);
+    float th = tanhf(ada[ab + p.dim * 2 + c]), dth = 1.0f - th * th, ag = 0.0f;
+    for (uint t = tid; t < p.seq_len; t += 256) {
+        unsigned long long idx = ((unsigned long long)b * p.seq_len + t) * p.dim + c;
+        float dy = dout[idx]; dh[idx] = dy * th; ag = fmaf(dy, h[idx], ag);
+    }
+    __shared__ float sg[256];
+    sg[tid] = ag; __syncthreads();
+    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) sg[tid] += sg[tid + s]; __syncthreads(); }
+    if (tid == 0) dada[ab + p.dim * 2 + c] = sg[0] * dth;
+}
+
+extern "C" __global__ void audio_bce_logits_f32(
+    const float* logits, const float* target, const float* mask, float* dlogits, float* elem_loss, ElemParams p
+) {
+    uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
+    float m = mask[i], z = logits[i], y = target[i], az = fabsf(z);
+    float loss = fmaxf(z, 0.0f) - z * y + logf(1.0f + expf(-az));
+    float sig = (z >= 0.0f) ? (1.0f / (1.0f + expf(-z))) : (expf(z) / (1.0f + expf(z)));
+    elem_loss[i] = m * loss;
+    dlogits[i] = m * p.param * (sig - y);
+}
+
+struct AdaIn1dParams {
+    uint batch;
+    uint t_len;
+    uint channels;
+    uint add_one;
+    float eps;
+    float _pad0;
+    float _pad1;
+    float _pad2;
+};
+
+extern "C" __global__ void audio_adain1d_fwd_f32(
+    const float* x, const float* gb, float* y, float* mean_out, float* rstd_out, AdaIn1dParams p
+) {
+    uint c = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    if (c >= p.channels || b >= p.batch || p.t_len == 0) return;
+    __shared__ float sh[256];
+    float s_sum = 0.0f;
+    for (uint t = tid; t < p.t_len; t += 256) s_sum += x[((unsigned long long)b * p.t_len + t) * p.channels + c];
+    sh[tid] = s_sum; __syncthreads();
+    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) sh[tid] += sh[tid + s]; __syncthreads(); }
+    float mu = sh[0] / float(p.t_len);
+    __syncthreads();
+    float v_sum = 0.0f;
+    for (uint t = tid; t < p.t_len; t += 256) {
+        float d = x[((unsigned long long)b * p.t_len + t) * p.channels + c] - mu;
+        v_sum = fmaf(d, d, v_sum);
+    }
+    sh[tid] = v_sum; __syncthreads();
+    for (uint s = 128; s > 0; s >>= 1) { if (tid < s) sh[tid] += sh[tid + s]; __syncthreads(); }
+    float rstd = rsqrtf(sh[0] / float(p.t_len) + p.eps);
+    if (tid == 0) {
+        unsigned long long bc = (unsigned long long)b * p.channels + c;
+        mean_out[bc] = mu; rstd_out[bc] = rstd;
+    }
+    unsigned long long gb_base = (unsigned long long)b * (p.channels * 2);
+    float scale = (p.add_one ? 1.0f : 0.0f) + gb[gb_base + c];
+    float shift = gb[gb_base + p.channels + c];
+    for (uint t = tid; t < p.t_len; t += 256) {
+        unsigned long long idx = ((unsigned long long)b * p.t_len + t) * p.channels + c;
+        y[idx] = fmaf((x[idx] - mu) * rstd, scale, shift);
+    }
+}
+
+extern "C" __global__ void audio_adain1d_bwd_f32(
+    const float* x, const float* gb, const float* mean_in, const float* rstd_in,
+    const float* dy, float* dx, float* dgb, AdaIn1dParams p
+) {
+    uint c = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
+    if (c >= p.channels || b >= p.batch || p.t_len == 0) return;
+    unsigned long long bc = (unsigned long long)b * p.channels + c;
+    float mu = mean_in[bc], rstd = rstd_in[bc];
+    unsigned long long gb_base = (unsigned long long)b * (p.channels * 2);
+    float scale = (p.add_one ? 1.0f : 0.0f) + gb[gb_base + c];
+    float dg = 0.0f, db = 0.0f;
+    for (uint t = tid; t < p.t_len; t += 256) {
+        unsigned long long idx = ((unsigned long long)b * p.t_len + t) * p.channels + c;
+        float xhat = (x[idx] - mu) * rstd, g = dy[idx];
+        dg = fmaf(g, xhat, dg); db += g;
+    }
+    __shared__ float sh_g[256], sh_b[256];
+    sh_g[tid] = dg; sh_b[tid] = db; __syncthreads();
+    for (uint s = 128; s > 0; s >>= 1) {
+        if (tid < s) { sh_g[tid] += sh_g[tid + s]; sh_b[tid] += sh_b[tid + s]; }
+        __syncthreads();
+    }
+    float sum_dg = sh_g[0], sum_db = sh_b[0];
+    if (tid == 0) { dgb[gb_base + c] = sum_dg; dgb[gb_base + p.channels + c] = sum_db; }
+    float inv_t = 1.0f / float(p.t_len), coeff = rstd * scale;
+    for (uint t = tid; t < p.t_len; t += 256) {
+        unsigned long long idx = ((unsigned long long)b * p.t_len + t) * p.channels + c;
+        float xhat = (x[idx] - mu) * rstd;
+        dx[idx] = coeff * (dy[idx] - (sum_db + xhat * sum_dg) * inv_t);
+    }
+}
