@@ -7,8 +7,57 @@ use half::bf16;
 use pulp::{Arch, Simd, WithSimd};
 use rayon::prelude::*;
 
+use crate::pool::par_install;
+
 /// Element threshold above which elementwise SIMD routines fan out across `rayon` worker threads.
-const PAR_ELEM_THRESHOLD: usize = 32_768;
+const PAR_ELEM_THRESHOLD: usize = 65_536;
+
+/// Computes 4 simultaneous FP32 dot products `[dot(a0, b), dot(a1, b), dot(a2, b), dot(a3, b)]`
+/// loading each SIMD vector of `b` only once (4× higher arithmetic intensity).
+#[must_use]
+pub fn dot4_f32(a0: &[f32], a1: &[f32], a2: &[f32], a3: &[f32], b: &[f32]) -> [f32; 4] {
+    debug_assert_eq!(a0.len(), b.len());
+    debug_assert_eq!(a1.len(), b.len());
+    debug_assert_eq!(a2.len(), b.len());
+    debug_assert_eq!(a3.len(), b.len());
+    struct Dot4<'a>(&'a [f32], &'a [f32], &'a [f32], &'a [f32], &'a [f32]);
+    impl WithSimd for Dot4<'_> {
+        type Output = [f32; 4];
+
+        #[inline(always)]
+        fn with_simd<S: Simd>(self, simd: S) -> [f32; 4] {
+            let (c0, t0) = S::as_simd_f32s(self.0);
+            let (c1, t1) = S::as_simd_f32s(self.1);
+            let (c2, t2) = S::as_simd_f32s(self.2);
+            let (c3, t3) = S::as_simd_f32s(self.3);
+            let (cb, tb) = S::as_simd_f32s(self.4);
+            let mut acc0 = simd.splat_f32s(0.0);
+            let mut acc1 = simd.splat_f32s(0.0);
+            let mut acc2 = simd.splat_f32s(0.0);
+            let mut acc3 = simd.splat_f32s(0.0);
+            for i in 0..cb.len() {
+                let bv = cb[i];
+                acc0 = simd.mul_add_f32s(c0[i], bv, acc0);
+                acc1 = simd.mul_add_f32s(c1[i], bv, acc1);
+                acc2 = simd.mul_add_f32s(c2[i], bv, acc2);
+                acc3 = simd.mul_add_f32s(c3[i], bv, acc3);
+            }
+            let mut r0 = simd.reduce_sum_f32s(acc0);
+            let mut r1 = simd.reduce_sum_f32s(acc1);
+            let mut r2 = simd.reduce_sum_f32s(acc2);
+            let mut r3 = simd.reduce_sum_f32s(acc3);
+            for i in 0..tb.len() {
+                let bv = tb[i];
+                r0 = t0[i].mul_add(bv, r0);
+                r1 = t1[i].mul_add(bv, r1);
+                r2 = t2[i].mul_add(bv, r2);
+                r3 = t3[i].mul_add(bv, r3);
+            }
+            [r0, r1, r2, r3]
+        }
+    }
+    Arch::new().dispatch(Dot4(a0, a1, a2, a3, b))
+}
 
 /// Computes exact FP32 dot product `sum_i a[i] * b[i]` using hardware SIMD FMA.
 #[must_use]
@@ -82,9 +131,11 @@ pub fn sum_sq_f32(x: &[f32]) -> f32 {
         }
     }
     if x.len() >= PAR_ELEM_THRESHOLD {
-        x.par_chunks(16_384)
-            .map(|c| f64::from(Arch::new().dispatch(SumSq(c))))
-            .sum::<f64>() as f32
+        par_install(|| {
+            x.par_chunks(16_384)
+                .map(|c| f64::from(Arch::new().dispatch(SumSq(c))))
+                .sum::<f64>() as f32
+        })
     } else {
         Arch::new().dispatch(SumSq(x))
     }
@@ -124,9 +175,11 @@ pub fn bf16_to_f32_slice(src: &[bf16], dst: &mut [f32]) {
         }
     }
     if src.len() >= PAR_ELEM_THRESHOLD {
-        src.par_chunks(16_384)
-            .zip(dst.par_chunks_mut(16_384))
-            .for_each(|(s, d)| convert_chunk(s, d));
+        par_install(|| {
+            src.par_chunks(16_384)
+                .zip(dst.par_chunks_mut(16_384))
+                .for_each(|(s, d)| convert_chunk(s, d));
+        });
     } else {
         convert_chunk(src, dst);
     }
@@ -143,9 +196,11 @@ pub fn f32_to_bf16_slice(src: &[f32], dst: &mut [bf16]) {
         }
     }
     if src.len() >= PAR_ELEM_THRESHOLD {
-        src.par_chunks(16_384)
-            .zip(dst.par_chunks_mut(16_384))
-            .for_each(|(s, d)| convert_chunk(s, d));
+        par_install(|| {
+            src.par_chunks(16_384)
+                .zip(dst.par_chunks_mut(16_384))
+                .for_each(|(s, d)| convert_chunk(s, d));
+        });
     } else {
         convert_chunk(src, dst);
     }
@@ -205,23 +260,25 @@ pub fn adamw_step_f32_slice(
         };
 
     if n >= PAR_ELEM_THRESHOLD {
-        const CHUNK: usize = 8192;
-        if let Some(bf) = param_bf16.as_deref_mut() {
-            param_f32
-                .par_chunks_mut(CHUNK)
-                .zip(grad_f32.par_chunks_mut(CHUNK))
-                .zip(m_f32.par_chunks_mut(CHUNK))
-                .zip(v_f32.par_chunks_mut(CHUNK))
-                .zip(bf.par_chunks_mut(CHUNK))
-                .for_each(|((((p, g), m), v), pb)| run_chunk(p, g, m, v, Some(pb)));
-        } else {
-            param_f32
-                .par_chunks_mut(CHUNK)
-                .zip(grad_f32.par_chunks_mut(CHUNK))
-                .zip(m_f32.par_chunks_mut(CHUNK))
-                .zip(v_f32.par_chunks_mut(CHUNK))
-                .for_each(|(((p, g), m), v)| run_chunk(p, g, m, v, None));
-        }
+        const CHUNK: usize = 16_384;
+        par_install(|| {
+            if let Some(bf) = param_bf16.as_deref_mut() {
+                param_f32
+                    .par_chunks_mut(CHUNK)
+                    .zip(grad_f32.par_chunks_mut(CHUNK))
+                    .zip(m_f32.par_chunks_mut(CHUNK))
+                    .zip(v_f32.par_chunks_mut(CHUNK))
+                    .zip(bf.par_chunks_mut(CHUNK))
+                    .for_each(|((((p, g), m), v), pb)| run_chunk(p, g, m, v, Some(pb)));
+            } else {
+                param_f32
+                    .par_chunks_mut(CHUNK)
+                    .zip(grad_f32.par_chunks_mut(CHUNK))
+                    .zip(m_f32.par_chunks_mut(CHUNK))
+                    .zip(v_f32.par_chunks_mut(CHUNK))
+                    .for_each(|(((p, g), m), v)| run_chunk(p, g, m, v, None));
+            }
+        });
     } else {
         run_chunk(param_f32, grad_f32, m_f32, v_f32, param_bf16);
     }

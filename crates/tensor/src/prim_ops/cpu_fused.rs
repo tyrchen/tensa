@@ -4,7 +4,9 @@
 #![forbid(unsafe_code)]
 
 use rayon::prelude::*;
-use tensa_cpu::{CpuDispatchArgs, CpuLibraryBuilder};
+use tensa_cpu::{
+    CpuDispatchArgs, CpuLibraryBuilder, par_install, sdpa_bshd_bwd_f32, sdpa_bshd_fwd_f32,
+};
 
 use super::{
     cpu_kernels::fast_exp_f32,
@@ -47,12 +49,14 @@ fn cpu_adamw_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     if n < CPU_FUSED_PAR_ELEMS {
         run_chunk(param, grad, m, v);
     } else {
-        param
-            .par_chunks_mut(16_384)
-            .zip(grad.par_chunks(16_384))
-            .zip(m.par_chunks_mut(16_384))
-            .zip(v.par_chunks_mut(16_384))
-            .for_each(|(((pc, gc), mc), vc)| run_chunk(pc, gc, mc, vc));
+        par_install(|| {
+            param
+                .par_chunks_mut(16_384)
+                .zip(grad.par_chunks(16_384))
+                .zip(m.par_chunks_mut(16_384))
+                .zip(v.par_chunks_mut(16_384))
+                .for_each(|(((pc, gc), mc), vc)| run_chunk(pc, gc, mc, vc));
+        });
     }
     Ok(())
 }
@@ -92,10 +96,12 @@ fn cpu_rms_norm_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
             .zip(x.chunks(cols).zip(rstd_out.iter_mut()))
             .for_each(run_row);
     } else {
-        y.par_chunks_mut(cols)
-            .with_min_len((16_384 / cols.max(1)).max(8))
-            .zip(x.par_chunks(cols).zip(rstd_out.par_iter_mut()))
-            .for_each(run_row);
+        par_install(|| {
+            y.par_chunks_mut(cols)
+                .with_min_len((16_384 / cols.max(1)).max(8))
+                .zip(x.par_chunks(cols).zip(rstd_out.par_iter_mut()))
+                .for_each(run_row);
+        });
     }
     Ok(())
 }
@@ -142,10 +148,12 @@ fn cpu_rms_norm_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()>
     if rows * cols < CPU_FUSED_PAR_ELEMS {
         dx.chunks_mut(cols).enumerate().for_each(run_row);
     } else {
-        dx.par_chunks_mut(cols)
-            .with_min_len((16_384 / cols.max(1)).max(8))
-            .enumerate()
-            .for_each(run_row);
+        par_install(|| {
+            dx.par_chunks_mut(cols)
+                .with_min_len((16_384 / cols.max(1)).max(8))
+                .enumerate()
+                .for_each(run_row);
+        });
     }
     Ok(())
 }
@@ -170,30 +178,32 @@ fn cpu_rms_norm_bwd_dw_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()>
             }
         }
     } else {
-        let reduced = (0..rows)
-            .into_par_iter()
-            .fold(
-                || vec![0.0_f32; cols],
-                |mut acc, r| {
-                    let rstd = rstd_in[r];
-                    let base = r * cols;
-                    let dyr = &dy[base..base + cols];
-                    let xr = &x[base..base + cols];
-                    for ((a, &g), &xi) in acc.iter_mut().zip(dyr).zip(xr) {
-                        *a = (g * xi).mul_add(rstd, *a);
-                    }
-                    acc
-                },
-            )
-            .reduce(
-                || vec![0.0_f32; cols],
-                |mut a, b| {
-                    for (av, bv) in a.iter_mut().zip(b) {
-                        *av += bv;
-                    }
-                    a
-                },
-            );
+        let reduced = par_install(|| {
+            (0..rows)
+                .into_par_iter()
+                .fold(
+                    || vec![0.0_f32; cols],
+                    |mut acc, r| {
+                        let rstd = rstd_in[r];
+                        let base = r * cols;
+                        let dyr = &dy[base..base + cols];
+                        let xr = &x[base..base + cols];
+                        for ((a, &g), &xi) in acc.iter_mut().zip(dyr).zip(xr) {
+                            *a = (g * xi).mul_add(rstd, *a);
+                        }
+                        acc
+                    },
+                )
+                .reduce(
+                    || vec![0.0_f32; cols],
+                    |mut a, b| {
+                        for (av, bv) in a.iter_mut().zip(b) {
+                            *av += bv;
+                        }
+                        a
+                    },
+                )
+        });
         dw.copy_from_slice(&reduced);
     }
     Ok(())
@@ -259,12 +269,14 @@ fn cpu_layer_norm_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> 
             .enumerate()
             .for_each(run_row);
     } else {
-        y.par_chunks_mut(cols)
-            .with_min_len((16_384 / cols.max(1)).max(8))
-            .zip(mean_out.par_iter_mut())
-            .zip(rstd_out.par_iter_mut())
-            .enumerate()
-            .for_each(run_row);
+        par_install(|| {
+            y.par_chunks_mut(cols)
+                .with_min_len((16_384 / cols.max(1)).max(8))
+                .zip(mean_out.par_iter_mut())
+                .zip(rstd_out.par_iter_mut())
+                .enumerate()
+                .for_each(run_row);
+        });
     }
     Ok(())
 }
@@ -325,10 +337,12 @@ fn cpu_layer_norm_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<(
     if rows * cols < CPU_FUSED_PAR_ELEMS {
         dx.chunks_mut(cols).enumerate().for_each(run_row);
     } else {
-        dx.par_chunks_mut(cols)
-            .with_min_len((16_384 / cols.max(1)).max(8))
-            .enumerate()
-            .for_each(run_row);
+        par_install(|| {
+            dx.par_chunks_mut(cols)
+                .with_min_len((16_384 / cols.max(1)).max(8))
+                .enumerate()
+                .for_each(run_row);
+        });
     }
     Ok(())
 }
@@ -377,67 +391,69 @@ fn cpu_layer_norm_bwd_dw_db_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Resul
             }
         }
     } else {
-        let (rw_vec, rb_vec) = (0..rows)
-            .into_par_iter()
-            .fold(
-                || {
-                    (
+        let (rw_vec, rb_vec) = par_install(|| {
+            (0..rows)
+                .into_par_iter()
+                .fold(
+                    || {
+                        (
+                            if has_w {
+                                vec![0.0_f32; cols]
+                            } else {
+                                Vec::new()
+                            },
+                            if has_b {
+                                vec![0.0_f32; cols]
+                            } else {
+                                Vec::new()
+                            },
+                        )
+                    },
+                    |(mut aw, mut ab), r| {
+                        let base = r * cols;
+                        let dyr = &dy[base..base + cols];
+                        let xr = &x[base..base + cols];
+                        let mean = mean_in[r];
+                        let rstd = rstd_in[r];
                         if has_w {
-                            vec![0.0_f32; cols]
-                        } else {
-                            Vec::new()
-                        },
-                        if has_b {
-                            vec![0.0_f32; cols]
-                        } else {
-                            Vec::new()
-                        },
-                    )
-                },
-                |(mut aw, mut ab), r| {
-                    let base = r * cols;
-                    let dyr = &dy[base..base + cols];
-                    let xr = &x[base..base + cols];
-                    let mean = mean_in[r];
-                    let rstd = rstd_in[r];
-                    if has_w {
-                        for ((acc, &g), &xi) in aw.iter_mut().zip(dyr).zip(xr) {
-                            *acc = g.mul_add((xi - mean) * rstd, *acc);
+                            for ((acc, &g), &xi) in aw.iter_mut().zip(dyr).zip(xr) {
+                                *acc = g.mul_add((xi - mean) * rstd, *acc);
+                            }
                         }
-                    }
-                    if has_b {
-                        for (acc, &g) in ab.iter_mut().zip(dyr) {
-                            *acc += g;
-                        }
-                    }
-                    (aw, ab)
-                },
-            )
-            .reduce(
-                || {
-                    (
-                        if has_w {
-                            vec![0.0_f32; cols]
-                        } else {
-                            Vec::new()
-                        },
                         if has_b {
-                            vec![0.0_f32; cols]
-                        } else {
-                            Vec::new()
-                        },
-                    )
-                },
-                |(mut aw1, mut ab1), (aw2, ab2)| {
-                    for (a, b) in aw1.iter_mut().zip(aw2) {
-                        *a += b;
-                    }
-                    for (a, b) in ab1.iter_mut().zip(ab2) {
-                        *a += b;
-                    }
-                    (aw1, ab1)
-                },
-            );
+                            for (acc, &g) in ab.iter_mut().zip(dyr) {
+                                *acc += g;
+                            }
+                        }
+                        (aw, ab)
+                    },
+                )
+                .reduce(
+                    || {
+                        (
+                            if has_w {
+                                vec![0.0_f32; cols]
+                            } else {
+                                Vec::new()
+                            },
+                            if has_b {
+                                vec![0.0_f32; cols]
+                            } else {
+                                Vec::new()
+                            },
+                        )
+                    },
+                    |(mut aw1, mut ab1), (aw2, ab2)| {
+                        for (a, b) in aw1.iter_mut().zip(aw2) {
+                            *a += b;
+                        }
+                        for (a, b) in ab1.iter_mut().zip(ab2) {
+                            *a += b;
+                        }
+                        (aw1, ab1)
+                    },
+                )
+        });
         if has_w {
             dw.copy_from_slice(&rw_vec);
         }
@@ -464,9 +480,11 @@ fn cpu_swiglu_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     if n < CPU_FUSED_PAR_ELEMS {
         run(out, gate, up);
     } else {
-        out.par_chunks_mut(16_384)
-            .zip(gate.par_chunks(16_384).zip(up.par_chunks(16_384)))
-            .for_each(|(oc, (gc, uc))| run(oc, gc, uc));
+        par_install(|| {
+            out.par_chunks_mut(16_384)
+                .zip(gate.par_chunks(16_384).zip(up.par_chunks(16_384)))
+                .for_each(|(oc, (gc, uc))| run(oc, gc, uc));
+        });
     }
     Ok(())
 }
@@ -493,13 +511,15 @@ fn cpu_swiglu_bwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     if n < CPU_FUSED_PAR_ELEMS {
         run(dgate, dup, dy, gate, up);
     } else {
-        dgate
-            .par_chunks_mut(16_384)
-            .zip(dup.par_chunks_mut(16_384))
-            .zip(dy.par_chunks(16_384))
-            .zip(gate.par_chunks(16_384))
-            .zip(up.par_chunks(16_384))
-            .for_each(|((((dgc, duc), dyc), gc), uc)| run(dgc, duc, dyc, gc, uc));
+        par_install(|| {
+            dgate
+                .par_chunks_mut(16_384)
+                .zip(dup.par_chunks_mut(16_384))
+                .zip(dy.par_chunks(16_384))
+                .zip(gate.par_chunks(16_384))
+                .zip(up.par_chunks(16_384))
+                .for_each(|((((dgc, duc), dyc), gc), uc)| run(dgc, duc, dyc, gc, uc));
+        });
     }
     Ok(())
 }
@@ -743,11 +763,13 @@ fn cpu_causal_softmax_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> 
             .enumerate()
             .for_each(run_row);
     } else {
-        dst.par_chunks_mut(s_kv)
-            .with_min_len((16_384 / s_kv.max(1)).max(16))
-            .zip(src.par_chunks(s_kv))
-            .enumerate()
-            .for_each(run_row);
+        par_install(|| {
+            dst.par_chunks_mut(s_kv)
+                .with_min_len((16_384 / s_kv.max(1)).max(16))
+                .zip(src.par_chunks(s_kv))
+                .enumerate()
+                .for_each(run_row);
+        });
     }
     Ok(())
 }
@@ -772,10 +794,12 @@ fn cpu_softmax_bwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
             .zip(dp.chunks(cols).zip(probs.chunks(cols)))
             .for_each(run_row);
     } else {
-        ds.par_chunks_mut(cols)
-            .with_min_len((16_384 / cols.max(1)).max(16))
-            .zip(dp.par_chunks(cols).zip(probs.par_chunks(cols)))
-            .for_each(run_row);
+        par_install(|| {
+            ds.par_chunks_mut(cols)
+                .with_min_len((16_384 / cols.max(1)).max(16))
+                .zip(dp.par_chunks(cols).zip(probs.par_chunks(cols)))
+                .for_each(run_row);
+        });
     }
     Ok(())
 }
@@ -795,7 +819,7 @@ fn cpu_adaln_mod_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let mod_all = args.buffer_slice::<f32>(1, b * ms)?;
     let y = args.buffer_mut_slice::<f32>(2, b * s * d)?;
 
-    y.par_chunks_mut(s * d).enumerate().for_each(|(bi, y_b)| {
+    let run = |(bi, y_b): (usize, &mut [f32])| {
         let x_b = &x[bi * s * d..(bi + 1) * s * d];
         let shift = &mod_all[bi * ms + sh_off..bi * ms + sh_off + d];
         let scale = &mod_all[bi * ms + sc_off..bi * ms + sc_off + d];
@@ -804,7 +828,12 @@ fn cpu_adaln_mod_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
                 *yo = xi.mul_add(1.0 + sc, sh);
             }
         }
-    });
+    };
+    if b * s * d < CPU_FUSED_PAR_ELEMS {
+        y.chunks_mut(s * d).enumerate().for_each(run);
+    } else {
+        par_install(|| y.par_chunks_mut(s * d).enumerate().for_each(run));
+    }
     Ok(())
 }
 
@@ -821,7 +850,7 @@ fn cpu_adaln_mod_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()
     let mod_all = args.buffer_slice::<f32>(1, b * ms)?;
     let dx = args.buffer_mut_slice::<f32>(2, b * s * d)?;
 
-    dx.par_chunks_mut(s * d).enumerate().for_each(|(bi, dx_b)| {
+    let run = |(bi, dx_b): (usize, &mut [f32])| {
         let dy_b = &dy[bi * s * d..(bi + 1) * s * d];
         let scale = &mod_all[bi * ms + sc_off..bi * ms + sc_off + d];
         for (dxr, dyr) in dx_b.chunks_mut(d).zip(dy_b.chunks(d)) {
@@ -829,7 +858,12 @@ fn cpu_adaln_mod_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()
                 *dxo = g * (1.0 + sc);
             }
         }
-    });
+    };
+    if b * s * d < CPU_FUSED_PAR_ELEMS {
+        dx.chunks_mut(s * d).enumerate().for_each(run);
+    } else {
+        par_install(|| dx.par_chunks_mut(s * d).enumerate().for_each(run));
+    }
     Ok(())
 }
 
@@ -847,7 +881,7 @@ fn cpu_adaln_mod_bwd_dmod_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<
     let x = args.buffer_slice::<f32>(1, b * s * d)?;
     let d_mod = args.buffer_mut_slice::<f32>(2, b * ms)?;
 
-    d_mod.par_chunks_mut(ms).enumerate().for_each(|(bi, dm_b)| {
+    let run = |(bi, dm_b): (usize, &mut [f32])| {
         let dy_b = &dy[bi * s * d..(bi + 1) * s * d];
         let x_b = &x[bi * s * d..(bi + 1) * s * d];
         let mut sh_acc = vec![0.0_f32; d];
@@ -860,7 +894,12 @@ fn cpu_adaln_mod_bwd_dmod_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<
         }
         dm_b[sh_off..sh_off + d].copy_from_slice(&sh_acc);
         dm_b[sc_off..sc_off + d].copy_from_slice(&sc_acc);
-    });
+    };
+    if b * s * d < CPU_FUSED_PAR_ELEMS {
+        d_mod.chunks_mut(ms).enumerate().for_each(run);
+    } else {
+        par_install(|| d_mod.par_chunks_mut(ms).enumerate().for_each(run));
+    }
     Ok(())
 }
 
@@ -878,18 +917,21 @@ fn cpu_gate_add_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let mod_all = args.buffer_slice::<f32>(2, b * ms)?;
     let out = args.buffer_mut_slice::<f32>(3, b * s * d)?;
 
-    out.par_chunks_mut(s * d)
-        .enumerate()
-        .for_each(|(bi, out_b)| {
-            let res_b = &res[bi * s * d..(bi + 1) * s * d];
-            let x_b = &x[bi * s * d..(bi + 1) * s * d];
-            let gate = &mod_all[bi * ms + g_off..bi * ms + g_off + d];
-            for ((or, rr), xr) in out_b.chunks_mut(d).zip(res_b.chunks(d)).zip(x_b.chunks(d)) {
-                for (((o, &rv), &xv), &gv) in or.iter_mut().zip(rr).zip(xr).zip(gate) {
-                    *o = xv.mul_add(gv, rv);
-                }
+    let run = |(bi, out_b): (usize, &mut [f32])| {
+        let res_b = &res[bi * s * d..(bi + 1) * s * d];
+        let x_b = &x[bi * s * d..(bi + 1) * s * d];
+        let gate = &mod_all[bi * ms + g_off..bi * ms + g_off + d];
+        for ((or, rr), xr) in out_b.chunks_mut(d).zip(res_b.chunks(d)).zip(x_b.chunks(d)) {
+            for (((o, &rv), &xv), &gv) in or.iter_mut().zip(rr).zip(xr).zip(gate) {
+                *o = xv.mul_add(gv, rv);
             }
-        });
+        }
+    };
+    if b * s * d < CPU_FUSED_PAR_ELEMS {
+        out.chunks_mut(s * d).enumerate().for_each(run);
+    } else {
+        par_install(|| out.par_chunks_mut(s * d).enumerate().for_each(run));
+    }
     Ok(())
 }
 
@@ -906,7 +948,7 @@ fn cpu_gate_add_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()>
     let mod_all = args.buffer_slice::<f32>(1, b * ms)?;
     let dx = args.buffer_mut_slice::<f32>(2, b * s * d)?;
 
-    dx.par_chunks_mut(s * d).enumerate().for_each(|(bi, dx_b)| {
+    let run = |(bi, dx_b): (usize, &mut [f32])| {
         let dy_b = &dy[bi * s * d..(bi + 1) * s * d];
         let gate = &mod_all[bi * ms + g_off..bi * ms + g_off + d];
         for (dxr, dyr) in dx_b.chunks_mut(d).zip(dy_b.chunks(d)) {
@@ -914,7 +956,12 @@ fn cpu_gate_add_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()>
                 *dxo = g * gv;
             }
         }
-    });
+    };
+    if b * s * d < CPU_FUSED_PAR_ELEMS {
+        dx.chunks_mut(s * d).enumerate().for_each(run);
+    } else {
+        par_install(|| dx.par_chunks_mut(s * d).enumerate().for_each(run));
+    }
     Ok(())
 }
 
@@ -931,7 +978,7 @@ fn cpu_gate_add_bwd_dmod_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<(
     let x = args.buffer_slice::<f32>(1, b * s * d)?;
     let d_mod = args.buffer_mut_slice::<f32>(2, b * ms)?;
 
-    d_mod.par_chunks_mut(ms).enumerate().for_each(|(bi, dm_b)| {
+    let run = |(bi, dm_b): (usize, &mut [f32])| {
         let dy_b = &dy[bi * s * d..(bi + 1) * s * d];
         let x_b = &x[bi * s * d..(bi + 1) * s * d];
         let dst = &mut dm_b[g_off..g_off + d];
@@ -941,7 +988,84 @@ fn cpu_gate_add_bwd_dmod_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<(
                 *a = g.mul_add(xi, *a);
             }
         }
-    });
+    };
+    if b * s * d < CPU_FUSED_PAR_ELEMS {
+        d_mod.chunks_mut(ms).enumerate().for_each(run);
+    } else {
+        par_install(|| d_mod.par_chunks_mut(ms).enumerate().for_each(run));
+    }
+    Ok(())
+}
+
+fn cpu_sdpa_bshd_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: SdpaParams = args.bytes_as(5)?;
+    let (b, h_q, h_kv, s_q, s_kv, d) = (
+        p.batch as usize,
+        p.h_q as usize,
+        p.h_kv as usize,
+        p.s_q as usize,
+        p.s_kv as usize,
+        p.d as usize,
+    );
+    let q = args.buffer_slice::<f32>(0, b * s_q * h_q * d)?;
+    let k = args.buffer_slice::<f32>(1, b * s_kv * h_kv * d)?;
+    let v = args.buffer_slice::<f32>(2, b * s_kv * h_kv * d)?;
+    let o = args.buffer_mut_slice::<f32>(3, b * s_q * h_q * d)?;
+    let lse = args.buffer_mut_slice::<f32>(4, b * h_q * s_q)?;
+    sdpa_bshd_fwd_f32(
+        q,
+        k,
+        v,
+        o,
+        lse,
+        b,
+        h_q,
+        h_kv,
+        s_q,
+        s_kv,
+        d,
+        p.is_causal != 0,
+        p.scale,
+    );
+    Ok(())
+}
+
+fn cpu_sdpa_bshd_bwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
+    let p: SdpaParams = args.bytes_as(9)?;
+    let (b, h, s_q, s_kv, d) = (
+        p.batch as usize,
+        p.h_q as usize,
+        p.s_q as usize,
+        p.s_kv as usize,
+        p.d as usize,
+    );
+    let q = args.buffer_slice::<f32>(0, b * s_q * h * d)?;
+    let k = args.buffer_slice::<f32>(1, b * s_kv * h * d)?;
+    let v = args.buffer_slice::<f32>(2, b * s_kv * h * d)?;
+    let o = args.buffer_slice::<f32>(3, b * s_q * h * d)?;
+    let d_o = args.buffer_slice::<f32>(4, b * s_q * h * d)?;
+    let lse = args.buffer_slice::<f32>(5, b * h * s_q)?;
+    let dq = args.buffer_mut_slice::<f32>(6, b * s_q * h * d)?;
+    let dk = args.buffer_mut_slice::<f32>(7, b * s_kv * h * d)?;
+    let dv = args.buffer_mut_slice::<f32>(8, b * s_kv * h * d)?;
+    sdpa_bshd_bwd_f32(
+        q,
+        k,
+        v,
+        o,
+        d_o,
+        lse,
+        dq,
+        dk,
+        dv,
+        b,
+        h,
+        s_q,
+        s_kv,
+        d,
+        p.is_causal != 0,
+        p.scale,
+    );
     Ok(())
 }
 
@@ -961,6 +1085,8 @@ pub(crate) fn register_cpu_fused_kernels(b: &mut CpuLibraryBuilder) {
         .register("prim_sdpa_fwd_f32", cpu_sdpa_fwd_f32)
         .register("prim_sdpa_bwd_dq_f32", cpu_sdpa_bwd_dq_f32)
         .register("prim_sdpa_bwd_dkv_f32", cpu_sdpa_bwd_dkv_f32)
+        .register("prim_sdpa_bshd_fwd_f32", cpu_sdpa_bshd_fwd_f32)
+        .register("prim_sdpa_bshd_bwd_f32", cpu_sdpa_bshd_bwd_f32)
         .register("prim_causal_softmax_f32", cpu_causal_softmax_f32)
         .register("prim_softmax_bwd_f32", cpu_softmax_bwd_f32)
         .register("prim_adaln_mod_fwd_f32", cpu_adaln_mod_fwd_f32)

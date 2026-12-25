@@ -188,6 +188,34 @@ pub fn sdpa_bshd<B: PrimBackend>(
     let k_c = k.data().contiguous()?;
     let v_c = v.data().contiguous()?;
 
+    if q.device().prim_ops().has_sdpa_bshd_fused() {
+        let (out, lse) = Tensor::sdpa_bshd_fwd(&q_c, &k_c, &v_c, is_causal, sc)?;
+        let needs_grad =
+            is_grad_enabled() && (q.requires_grad() || k.requires_grad() || v.requires_grad());
+        let gnode = needs_grad.then(|| {
+            let q_req = q.requires_grad();
+            let k_req = k.requires_grad();
+            let v_req = v.requires_grad();
+            let o_saved = out.clone();
+            Arc::new(GradNode::new(
+                "sdpa_bshd_fused",
+                vec![q.clone(), k.clone(), v.clone()],
+                move |g_out| {
+                    let g_c = g_out.data().contiguous()?;
+                    let (dq, dk, dv) = Tensor::sdpa_bshd_bwd(
+                        &q_c, &k_c, &v_c, &o_saved, &g_c, &lse, is_causal, sc,
+                    )?;
+                    Ok(vec![
+                        q_req.then(|| Variable::constant(dq)),
+                        k_req.then(|| Variable::constant(dk)),
+                        v_req.then(|| Variable::constant(dv)),
+                    ])
+                },
+            ))
+        });
+        return Ok(Variable::from_op(out, gnode));
+    }
+
     let q_bhr = (s_q * h_q * d, d, h_q * d);
     let kv_bhr = (s_kv * h_q * d, d, h_q * d);
     let s_bhr = (h_q * s_q * s_kv, s_q * s_kv, s_kv);

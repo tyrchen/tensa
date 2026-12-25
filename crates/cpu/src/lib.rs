@@ -6,12 +6,15 @@
 //! - Adaptive Apple Accelerate `cblas_sgemm` routing on macOS Apple Silicon (hardware AMX)
 //! - Runtime-dispatched `pulp` SIMD kernels for reductions, norms, activations, and AdamW
 
+pub mod attention;
 pub mod batch;
 pub mod buffer;
 pub mod context;
 pub mod gemm;
+pub mod pool;
 pub mod simd;
 
+pub use attention::{sdpa_bshd_bwd_f32, sdpa_bshd_fwd_f32};
 pub use batch::{CpuCommandBatch, CpuPendingWork};
 pub use buffer::{CpuBuffer, CpuView};
 pub use context::{
@@ -21,3 +24,4 @@ pub use gemm::{
     GemmEngine, bf16_gemm_nn, bf16_gemm_nt, bf16_gemm_tn_f32, sgemm_f32, sgemm_f32_with_engine,
     sgemm_strided_f32,
 };
+pub use pool::{par_install, pcore_pool, pcore_thread_count};

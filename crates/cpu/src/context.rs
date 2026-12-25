@@ -25,11 +25,24 @@ pub(crate) const MAX_BINDING_SLOTS: usize = 32;
 /// Maximum inline uniform payload size in bytes (4 KiB, matching Metal `setBytes`).
 pub(crate) const MAX_INLINE_BYTES: usize = 4096;
 
+/// Maximum inline uniform payload stored directly on the stack inside [`BoundArg`] (covers
+/// `BinaryBroadcastParams`, `BmmParams`, `StridedBmmParams`, `AdamWParams`, `SdpaParams`,
+/// `NormParams`, and `AdaLnParams` without heap allocation).
+pub(crate) const STACK_INLINE_BYTES: usize = 128;
+
 /// One bound argument captured for a CPU kernel dispatch.
 #[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum BoundArg {
-    Buffer { ptr: *mut u8, len_bytes: usize },
-    Bytes(Vec<u8>),
+    Buffer {
+        ptr: *mut u8,
+        len_bytes: usize,
+    },
+    InlineBytes {
+        buf: [u8; STACK_INLINE_BYTES],
+        len: u16,
+    },
+    HeapBytes(Vec<u8>),
 }
 
 // SAFETY: `BoundArg::Buffer` pointers originate from `CpuBuffer`/`AlignedStorage` owned by the
@@ -103,13 +116,15 @@ impl<'a> CpuDispatchArgs<'a> {
     fn raw_buffer(&self, index: usize) -> Result<(*mut u8, usize)> {
         match self.args.get(index).and_then(Option::as_ref) {
             Some(BoundArg::Buffer { ptr, len_bytes }) => Ok((*ptr, *len_bytes)),
-            Some(BoundArg::Bytes(_)) => Err(BackendError::InvalidArgs {
-                kernel: "CpuDispatchArgs::buffer",
-                reason: format!(
-                    "kernel `{}` slot {index} holds inline bytes, expected buffer",
-                    self.kernel_name
-                ),
-            }),
+            Some(BoundArg::InlineBytes { .. } | BoundArg::HeapBytes(_)) => {
+                Err(BackendError::InvalidArgs {
+                    kernel: "CpuDispatchArgs::buffer",
+                    reason: format!(
+                        "kernel `{}` slot {index} holds inline bytes, expected buffer",
+                        self.kernel_name
+                    ),
+                })
+            }
             None => Err(BackendError::InvalidArgs {
                 kernel: "CpuDispatchArgs::buffer",
                 reason: format!(
@@ -243,8 +258,9 @@ impl<'a> CpuDispatchArgs<'a> {
     /// Returns [`BackendError::InvalidArgs`] if slot `index` is missing or has mismatched byte
     /// size.
     pub fn bytes_as<T: Copy>(&self, index: usize) -> Result<T> {
-        let raw = match self.args.get(index).and_then(Option::as_ref) {
-            Some(BoundArg::Bytes(b)) => b,
+        let raw: &[u8] = match self.args.get(index).and_then(Option::as_ref) {
+            Some(BoundArg::InlineBytes { buf, len }) => &buf[..usize::from(*len)],
+            Some(BoundArg::HeapBytes(b)) => b.as_slice(),
             Some(BoundArg::Buffer { .. }) => {
                 return Err(BackendError::InvalidArgs {
                     kernel: "CpuDispatchArgs::bytes_as",
@@ -715,6 +731,23 @@ mod macos_sysctl {
         (!s.is_empty()).then_some(s)
     }
 
+    pub(super) fn read_u32(name: &CStr) -> Option<u32> {
+        let mut val: u32 = 0;
+        let mut len = std::mem::size_of::<u32>();
+        // SAFETY: `val` is a valid 4-byte aligned destination for a u32 sysctl value.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            sysctlbyname(
+                name.as_ptr(),
+                (&raw mut val).cast::<c_void>(),
+                &raw mut len,
+                std::ptr::null(),
+                0,
+            )
+        };
+        (rc == 0 && len == std::mem::size_of::<u32>()).then_some(val)
+    }
+
     pub(super) fn read_u64(name: &CStr) -> Option<u64> {
         let mut val: u64 = 0;
         let mut len = std::mem::size_of::<u64>();
@@ -731,6 +764,11 @@ mod macos_sysctl {
         };
         (rc == 0 && len == std::mem::size_of::<u64>()).then_some(val)
     }
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn detect_macos_pcore_count() -> Option<usize> {
+    macos_sysctl::read_u32(c"hw.perflevel0.physicalcpu").map(|v| v as usize)
 }
 
 fn detect_cpu_brand_name() -> String {

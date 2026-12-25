@@ -458,6 +458,26 @@ pub(crate) enum QueuedPrim<B: Backend> {
         dv: Arc<PooledBuffer<B>>,
         params: SdpaParams,
     },
+    SdpaBshdFwd {
+        q: Arc<PooledBuffer<B>>,
+        k: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        o: Arc<PooledBuffer<B>>,
+        lse: Arc<PooledBuffer<B>>,
+        params: SdpaParams,
+    },
+    SdpaBshdBwd {
+        q: Arc<PooledBuffer<B>>,
+        k: Arc<PooledBuffer<B>>,
+        v: Arc<PooledBuffer<B>>,
+        o: Arc<PooledBuffer<B>>,
+        d_o: Arc<PooledBuffer<B>>,
+        lse: Arc<PooledBuffer<B>>,
+        dq: Arc<PooledBuffer<B>>,
+        dk: Arc<PooledBuffer<B>>,
+        dv: Arc<PooledBuffer<B>>,
+        params: SdpaParams,
+    },
     CausalSoftmax {
         src: Arc<PooledBuffer<B>>,
         dst: Arc<PooledBuffer<B>>,
@@ -696,12 +716,37 @@ impl<B: Backend> QueuedPrim<B> {
             }
             Self::SdpaFwd {
                 q, k, v, o, lse, ..
+            }
+            | Self::SdpaBshdFwd {
+                q, k, v, o, lse, ..
             } => {
                 on_read(id(q));
                 on_read(id(k));
                 on_read(id(v));
                 on_write(id(o));
                 on_write(id(lse));
+            }
+            Self::SdpaBshdBwd {
+                q,
+                k,
+                v,
+                o,
+                d_o,
+                lse,
+                dq,
+                dk,
+                dv,
+                ..
+            } => {
+                on_read(id(q));
+                on_read(id(k));
+                on_read(id(v));
+                on_read(id(o));
+                on_read(id(d_o));
+                on_read(id(lse));
+                on_write(id(dq));
+                on_write(id(dk));
+                on_write(id(dv));
             }
             Self::SdpaBwdDq {
                 q,

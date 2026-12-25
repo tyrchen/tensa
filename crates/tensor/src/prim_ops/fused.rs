@@ -101,6 +101,8 @@ pub(crate) struct FusedOps<B: Backend> {
     pub(crate) sdpa_fwd_f32: B::Kernel,
     pub(crate) sdpa_bwd_dq_f32: B::Kernel,
     pub(crate) sdpa_bwd_dkv_f32: B::Kernel,
+    pub(crate) sdpa_bshd_fwd_f32: Option<B::Kernel>,
+    pub(crate) sdpa_bshd_bwd_f32: Option<B::Kernel>,
     pub(crate) causal_softmax_f32: B::Kernel,
     pub(crate) softmax_bwd_f32: B::Kernel,
     pub(crate) adaln_mod_fwd_f32: B::Kernel,
@@ -126,6 +128,8 @@ impl<B: Backend> FusedOps<B> {
             sdpa_fwd_f32: lib.kernel("prim_sdpa_fwd_f32")?,
             sdpa_bwd_dq_f32: lib.kernel("prim_sdpa_bwd_dq_f32")?,
             sdpa_bwd_dkv_f32: lib.kernel("prim_sdpa_bwd_dkv_f32")?,
+            sdpa_bshd_fwd_f32: lib.kernel("prim_sdpa_bshd_fwd_f32").ok(),
+            sdpa_bshd_bwd_f32: lib.kernel("prim_sdpa_bshd_bwd_f32").ok(),
             causal_softmax_f32: lib.kernel("prim_causal_softmax_f32")?,
             softmax_bwd_f32: lib.kernel("prim_softmax_bwd_f32")?,
             adaln_mod_fwd_f32: lib.kernel("prim_adaln_mod_fwd_f32")?,
@@ -331,6 +335,46 @@ impl<B: Backend> PrimOps<B> {
                 d_o.view()?,
                 lse.view()?,
                 delta.view()?,
+                dk.view()?,
+                dv.view()?,
+                *params,
+            ),
+            QueuedPrim::SdpaBshdFwd {
+                q,
+                k,
+                v,
+                o,
+                lse,
+                params,
+            } => self.encode_sdpa_bshd_fwd_f32(
+                cmd,
+                q.view()?,
+                k.view()?,
+                v.view()?,
+                o.view()?,
+                lse.view()?,
+                *params,
+            ),
+            QueuedPrim::SdpaBshdBwd {
+                q,
+                k,
+                v,
+                o,
+                d_o,
+                lse,
+                dq,
+                dk,
+                dv,
+                params,
+            } => self.encode_sdpa_bshd_bwd_f32(
+                cmd,
+                q.view()?,
+                k.view()?,
+                v.view()?,
+                o.view()?,
+                d_o.view()?,
+                lse.view()?,
+                dq.view()?,
                 dk.view()?,
                 dv.view()?,
                 *params,
@@ -757,6 +801,85 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(6, dk)?;
         cmd.set_buffer(7, dv)?;
         cmd.set_bytes(8, &params)?;
+        cmd.dispatch_threadgroups((gx, gy, 1), (128, 1, 1))?;
+        Ok(())
+    }
+
+    /// Returns `true` when this backend provides native fused `[B, S, H, D]` FlashAttention
+    /// kernels (`prim_sdpa_bshd_{fwd,bwd}_f32`).
+    #[must_use]
+    pub const fn has_sdpa_bshd_fused(&self) -> bool {
+        self.fused.sdpa_bshd_fwd_f32.is_some() && self.fused.sdpa_bshd_bwd_f32.is_some()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_sdpa_bshd_fwd_f32(
+        &self,
+        cmd: &mut B::Batch,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        o: B::View<'_>,
+        lse: B::View<'_>,
+        params: SdpaParams,
+    ) -> Result<()> {
+        let Some(ref kernel) = self.fused.sdpa_bshd_fwd_f32 else {
+            return Err(crate::error::TensorError::InvalidArg(
+                "prim_sdpa_bshd_fwd_f32 unavailable on this backend".to_owned(),
+            ));
+        };
+        let gx = (params.s_q as usize).div_ceil(32);
+        let gy = (params.batch as usize) * (params.h_q as usize);
+        if gx == 0 || gy == 0 {
+            return Ok(());
+        }
+        cmd.set_kernel(kernel)?;
+        cmd.set_buffer(0, q)?;
+        cmd.set_buffer(1, k)?;
+        cmd.set_buffer(2, v)?;
+        cmd.set_buffer(3, o)?;
+        cmd.set_buffer(4, lse)?;
+        cmd.set_bytes(5, &params)?;
+        cmd.dispatch_threadgroups((gx, gy, 1), (128, 1, 1))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn encode_sdpa_bshd_bwd_f32(
+        &self,
+        cmd: &mut B::Batch,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        o: B::View<'_>,
+        d_o: B::View<'_>,
+        lse: B::View<'_>,
+        dq: B::View<'_>,
+        dk: B::View<'_>,
+        dv: B::View<'_>,
+        params: SdpaParams,
+    ) -> Result<()> {
+        let Some(ref kernel) = self.fused.sdpa_bshd_bwd_f32 else {
+            return Err(crate::error::TensorError::InvalidArg(
+                "prim_sdpa_bshd_bwd_f32 unavailable on this backend".to_owned(),
+            ));
+        };
+        let gx = (params.s_q as usize).div_ceil(32);
+        let gy = (params.batch as usize) * (params.h_q as usize);
+        if gx == 0 || gy == 0 {
+            return Ok(());
+        }
+        cmd.set_kernel(kernel)?;
+        cmd.set_buffer(0, q)?;
+        cmd.set_buffer(1, k)?;
+        cmd.set_buffer(2, v)?;
+        cmd.set_buffer(3, o)?;
+        cmd.set_buffer(4, d_o)?;
+        cmd.set_buffer(5, lse)?;
+        cmd.set_buffer(6, dq)?;
+        cmd.set_buffer(7, dk)?;
+        cmd.set_buffer(8, dv)?;
+        cmd.set_bytes(9, &params)?;
         cmd.dispatch_threadgroups((gx, gy, 1), (128, 1, 1))?;
         Ok(())
     }

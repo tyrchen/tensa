@@ -21,7 +21,10 @@ use faer::{
 use half::bf16;
 use rayon::prelude::*;
 
-use crate::simd::{bf16_to_f32_slice, dot_f32};
+use crate::{
+    pool::par_install,
+    simd::{bf16_to_f32_slice, dot_f32},
+};
 
 /// Minimum `M * N * K` multiply-accumulate operations above which macOS Accelerate AMX
 /// `cblas_sgemm` beats pure-Rust `faer` (empirically AMX wins by 3.1x even at `32x16x1536`).
@@ -392,7 +395,7 @@ fn sgemm_faer(
         Par::Seq
     };
 
-    match (trans_a, trans_b) {
+    let run = || match (trans_a, trans_b) {
         (false, false) => faer::linalg::matmul::matmul(c_mat, accum, a_mat, b_mat, alpha, par),
         (false, true) => {
             faer::linalg::matmul::matmul(c_mat, accum, a_mat, b_mat.transpose(), alpha, par)
@@ -408,6 +411,11 @@ fn sgemm_faer(
             alpha,
             par,
         ),
+    };
+    if matches!(par, Par::Seq) {
+        run();
+    } else {
+        par_install(run);
     }
 }
 

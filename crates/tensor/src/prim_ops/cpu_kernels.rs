@@ -6,7 +6,7 @@ use half::{bf16, f16};
 use rayon::prelude::*;
 use tensa_core::PodElement;
 use tensa_cpu::{
-    CpuDispatchArgs, CpuLibrary,
+    CpuDispatchArgs, CpuLibrary, par_install,
     simd::{bf16_to_f32_slice, f32_to_bf16_slice},
 };
 
@@ -340,12 +340,14 @@ fn cpu_strided_copy_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
                 dst_row.copy_from_slice(&src[off..off + inner]);
             }
         } else {
-            dst.par_chunks_mut(inner)
-                .enumerate()
-                .for_each(|(row_id, dst_row)| {
-                    let off = map_row(row_id);
-                    dst_row.copy_from_slice(&src[off..off + inner]);
-                });
+            par_install(|| {
+                dst.par_chunks_mut(inner)
+                    .enumerate()
+                    .for_each(|(row_id, dst_row)| {
+                        let off = map_row(row_id);
+                        dst_row.copy_from_slice(&src[off..off + inner]);
+                    });
+            });
         }
         return Ok(());
     }
@@ -366,10 +368,12 @@ fn cpu_strided_copy_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
             *out = map_idx(gid);
         }
     } else {
-        dst.par_iter_mut()
-            .enumerate()
-            .with_min_len(8192)
-            .for_each(|(gid, out)| *out = map_idx(gid));
+        par_install(|| {
+            dst.par_iter_mut()
+                .enumerate()
+                .with_min_len(8192)
+                .for_each(|(gid, out)| *out = map_idx(gid));
+        });
     }
     Ok(())
 }
@@ -382,9 +386,11 @@ fn cpu_unary_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     if n < CPU_PAR_THRESHOLD {
         eval_unary_slice(src, dst, p.op, p.alpha, p.beta);
     } else {
-        dst.par_chunks_mut(16_384)
-            .zip(src.par_chunks(16_384))
-            .for_each(|(dc, sc)| eval_unary_slice(sc, dc, p.op, p.alpha, p.beta));
+        par_install(|| {
+            dst.par_chunks_mut(16_384)
+                .zip(src.par_chunks(16_384))
+                .for_each(|(dc, sc)| eval_unary_slice(sc, dc, p.op, p.alpha, p.beta));
+        });
     }
     Ok(())
 }
@@ -404,9 +410,11 @@ fn cpu_binary_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
         if numel < CPU_PAR_THRESHOLD {
             eval_binary_contig_slice(a_s, b_s, dst, p.op);
         } else {
-            dst.par_chunks_mut(16_384)
-                .zip(a_s.par_chunks(16_384).zip(b_s.par_chunks(16_384)))
-                .for_each(|(dc, (ac, bc))| eval_binary_contig_slice(ac, bc, dc, p.op));
+            par_install(|| {
+                dst.par_chunks_mut(16_384)
+                    .zip(a_s.par_chunks(16_384).zip(b_s.par_chunks(16_384)))
+                    .for_each(|(dc, (ac, bc))| eval_binary_contig_slice(ac, bc, dc, p.op));
+            });
         }
     } else if p.is_contig_same == 2 {
         let a_off = p.a_offset as usize;
@@ -419,9 +427,12 @@ fn cpu_binary_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
                 eval_binary_contig_slice(ac, b_row, dc, p.op);
             }
         } else {
-            dst.par_chunks_mut(inner)
-                .zip(a_s.par_chunks(inner))
-                .for_each(|(dc, ac)| eval_binary_contig_slice(ac, b_row, dc, p.op));
+            par_install(|| {
+                dst.par_chunks_mut(inner)
+                    .with_min_len((16_384 / inner.max(1)).max(16))
+                    .zip(a_s.par_chunks(inner))
+                    .for_each(|(dc, ac)| eval_binary_contig_slice(ac, b_row, dc, p.op));
+            });
         }
     } else if p.is_contig_same == 3 {
         let a_off = p.a_offset as usize;
@@ -517,26 +528,27 @@ fn cpu_reduce_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
                     }
                 }
             } else {
-                let reduced = src
-                    .par_chunks_exact(inner)
-                    .fold(
-                        || vec![0.0_f32; inner],
-                        |mut acc, row| {
-                            for (a, &v) in acc.iter_mut().zip(row) {
-                                *a += v;
-                            }
-                            acc
-                        },
-                    )
-                    .reduce(
-                        || vec![0.0_f32; inner],
-                        |mut a, b| {
-                            for (av, bv) in a.iter_mut().zip(b) {
-                                *av += bv;
-                            }
-                            a
-                        },
-                    );
+                let reduced = par_install(|| {
+                    src.par_chunks_exact(inner)
+                        .fold(
+                            || vec![0.0_f32; inner],
+                            |mut acc, row| {
+                                for (a, &v) in acc.iter_mut().zip(row) {
+                                    *a += v;
+                                }
+                                acc
+                            },
+                        )
+                        .reduce(
+                            || vec![0.0_f32; inner],
+                            |mut a, b| {
+                                for (av, bv) in a.iter_mut().zip(b) {
+                                    *av += bv;
+                                }
+                                a
+                            },
+                        )
+                });
                 dst.copy_from_slice(&reduced);
             }
             if p.op == 1 {
@@ -679,9 +691,12 @@ fn cpu_softmax_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     if total < CPU_PAR_THRESHOLD {
         dst.chunks_mut(cols).zip(src.chunks(cols)).for_each(run_row);
     } else {
-        dst.par_chunks_mut(cols)
-            .zip(src.par_chunks(cols))
-            .for_each(run_row);
+        par_install(|| {
+            dst.par_chunks_mut(cols)
+                .with_min_len((16_384 / cols.max(1)).max(16))
+                .zip(src.par_chunks(cols))
+                .for_each(run_row);
+        });
     }
     Ok(())
 }

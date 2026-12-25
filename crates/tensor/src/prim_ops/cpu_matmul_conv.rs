@@ -4,7 +4,7 @@
 
 use rayon::prelude::*;
 use tensa_core::PodElement;
-use tensa_cpu::{CpuDispatchArgs, CpuLibraryBuilder, sgemm_f32, sgemm_strided_f32};
+use tensa_cpu::{CpuDispatchArgs, CpuLibraryBuilder, par_install, sgemm_f32, sgemm_strided_f32};
 
 use super::params::{BmmParams, Im2Col2dParams, StridedBmmParams};
 
@@ -51,9 +51,11 @@ fn cpu_bmm_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
             run_one(bi, c_slice);
         }
     } else {
-        c.par_chunks_mut(c_stride)
-            .enumerate()
-            .for_each(|(bi, c_slice)| run_one(bi, c_slice));
+        par_install(|| {
+            c.par_chunks_mut(c_stride)
+                .enumerate()
+                .for_each(|(bi, c_slice)| run_one(bi, c_slice));
+        });
     }
     Ok(())
 }
@@ -73,13 +75,15 @@ fn cpu_bmm_nt_bias_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
             }
         }
     } else {
-        c.par_chunks_mut(n)
-            .with_min_len((16_384 / n.max(1)).max(16))
-            .for_each(|row| {
-                for (o, &bv) in row.iter_mut().zip(bias) {
-                    *o += bv;
-                }
-            });
+        par_install(|| {
+            c.par_chunks_mut(n)
+                .with_min_len((16_384 / n.max(1)).max(16))
+                .for_each(|row| {
+                    for (o, &bv) in row.iter_mut().zip(bias) {
+                        *o += bv;
+                    }
+                });
+        });
     }
     Ok(())
 }
@@ -146,10 +150,12 @@ fn cpu_bmm_strided_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
                 .enumerate()
                 .for_each(run_bh);
         } else {
-            c[..batch * heads * c_hs]
-                .par_chunks_mut(c_hs)
-                .enumerate()
-                .for_each(run_bh);
+            par_install(|| {
+                c[..batch * heads * c_hs]
+                    .par_chunks_mut(c_hs)
+                    .enumerate()
+                    .for_each(run_bh);
+            });
         }
     } else {
         // Output is interleaved across heads (e.g. `[B, S, H, D]`) — batches are disjoint!
@@ -181,10 +187,12 @@ fn cpu_bmm_strided_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
                 .enumerate()
                 .for_each(run_b);
         } else {
-            c[..batch * c_bs]
-                .par_chunks_mut(c_bs)
-                .enumerate()
-                .for_each(run_b);
+            par_install(|| {
+                c[..batch * c_bs]
+                    .par_chunks_mut(c_bs)
+                    .enumerate()
+                    .for_each(run_b);
+            });
         }
     }
     Ok(())
@@ -248,7 +256,7 @@ fn cpu_im2col_2d_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     if col_rows * col_cols < CPU_PAR_THRESHOLD {
         col.chunks_mut(col_cols).enumerate().for_each(fill_row);
     } else {
-        col.par_chunks_mut(col_cols).enumerate().for_each(fill_row);
+        par_install(|| col.par_chunks_mut(col_cols).enumerate().for_each(fill_row));
     }
     Ok(())
 }
@@ -312,7 +320,7 @@ fn cpu_col2im_2d_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     if batch * c_in * plane < CPU_PAR_THRESHOLD {
         dx.chunks_mut(plane).enumerate().for_each(run_nc);
     } else {
-        dx.par_chunks_mut(plane).enumerate().for_each(run_nc);
+        par_install(|| dx.par_chunks_mut(plane).enumerate().for_each(run_nc));
     }
     Ok(())
 }
