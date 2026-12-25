@@ -349,42 +349,39 @@ impl<B: Backend> PrimOps<B> {
                 mod_all,
                 y,
                 params,
-            } => self.encode_adaln_3buf(
+            } => self.encode_adaln_elem_3buf(
                 cmd,
                 &self.fused.adaln_mod_fwd_f32,
                 x.view()?,
                 mod_all.view()?,
                 y.view()?,
                 *params,
-                (params.batch as usize) * (params.seq as usize) * (params.dim as usize),
             ),
             QueuedPrim::AdaLnModBwdDx {
                 dy,
                 mod_all,
                 dx,
                 params,
-            } => self.encode_adaln_3buf(
+            } => self.encode_adaln_elem_3buf(
                 cmd,
                 &self.fused.adaln_mod_bwd_dx_f32,
                 dy.view()?,
                 mod_all.view()?,
                 dx.view()?,
                 *params,
-                (params.batch as usize) * (params.seq as usize) * (params.dim as usize),
             ),
             QueuedPrim::AdaLnModBwdDmod {
                 dy,
                 x,
                 d_mod_all,
                 params,
-            } => self.encode_adaln_3buf(
+            } => self.encode_adaln_reduce_3buf(
                 cmd,
                 &self.fused.adaln_mod_bwd_dmod_f32,
                 dy.view()?,
                 x.view()?,
                 d_mod_all.view()?,
                 *params,
-                (params.batch as usize) * (params.dim as usize),
             ),
             QueuedPrim::GateAddFwd {
                 res,
@@ -397,13 +394,18 @@ impl<B: Backend> PrimOps<B> {
                 if total == 0 {
                     return Ok(());
                 }
+                let mut p = *params;
+                let use_vec4 =
+                    (p.dim & 3) == 0 && (p.shift_off & 3) == 0 && (p.mod_stride & 3) == 0;
+                p._pad0 = u32::from(use_vec4);
+                let n_threads = if use_vec4 { total >> 2 } else { total };
                 cmd.set_kernel(&self.fused.gate_add_fwd_f32)?;
                 cmd.set_buffer(0, res.view()?)?;
                 cmd.set_buffer(1, x.view()?)?;
                 cmd.set_buffer(2, mod_all.view()?)?;
                 cmd.set_buffer(3, out.view()?)?;
-                cmd.set_bytes(4, params)?;
-                cmd.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
+                cmd.set_bytes(4, &p)?;
+                cmd.dispatch_threads((n_threads, 1, 1), (256.min(n_threads), 1, 1))?;
                 Ok(())
             }
             QueuedPrim::GateAddBwdDx {
@@ -411,28 +413,26 @@ impl<B: Backend> PrimOps<B> {
                 mod_all,
                 dx,
                 params,
-            } => self.encode_adaln_3buf(
+            } => self.encode_adaln_elem_3buf(
                 cmd,
                 &self.fused.gate_add_bwd_dx_f32,
                 dy.view()?,
                 mod_all.view()?,
                 dx.view()?,
                 *params,
-                (params.batch as usize) * (params.seq as usize) * (params.dim as usize),
             ),
             QueuedPrim::GateAddBwdDmod {
                 dy,
                 x,
                 d_mod_all,
                 params,
-            } => self.encode_adaln_3buf(
+            } => self.encode_adaln_reduce_3buf(
                 cmd,
                 &self.fused.gate_add_bwd_dmod_f32,
                 dy.view()?,
                 x.view()?,
                 d_mod_all.view()?,
                 *params,
-                (params.batch as usize) * (params.dim as usize),
             ),
             _ => unreachable!("non-fused op dispatched to encode_fused_queued"),
         }
@@ -482,7 +482,7 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(2, y)?;
         cmd.set_buffer(3, rstd)?;
         cmd.set_bytes(4, &params)?;
-        cmd.dispatch_threadgroups((rows, 1, 1), (128, 1, 1))?;
+        cmd.dispatch_threadgroups((rows.div_ceil(4), 1, 1), (128, 1, 1))?;
         Ok(())
     }
 
@@ -508,7 +508,7 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(3, rstd)?;
         cmd.set_buffer(4, dx)?;
         cmd.set_bytes(5, &params)?;
-        cmd.dispatch_threadgroups((rows, 1, 1), (128, 1, 1))?;
+        cmd.dispatch_threadgroups((rows.div_ceil(4), 1, 1), (128, 1, 1))?;
         Ok(())
     }
 
@@ -531,7 +531,7 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(2, rstd)?;
         cmd.set_buffer(3, dw)?;
         cmd.set_bytes(4, &params)?;
-        cmd.dispatch_threads((cols, 1, 1), (256.min(cols), 1, 1))?;
+        cmd.dispatch_threadgroups((cols.div_ceil(16), 1, 1), (128, 1, 1))?;
         Ok(())
     }
 
@@ -559,7 +559,7 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(4, mean)?;
         cmd.set_buffer(5, rstd)?;
         cmd.set_bytes(6, &params)?;
-        cmd.dispatch_threadgroups((rows, 1, 1), (128, 1, 1))?;
+        cmd.dispatch_threadgroups((rows.div_ceil(4), 1, 1), (128, 1, 1))?;
         Ok(())
     }
 
@@ -587,7 +587,7 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(4, rstd)?;
         cmd.set_buffer(5, dx)?;
         cmd.set_bytes(6, &params)?;
-        cmd.dispatch_threadgroups((rows, 1, 1), (128, 1, 1))?;
+        cmd.dispatch_threadgroups((rows.div_ceil(4), 1, 1), (128, 1, 1))?;
         Ok(())
     }
 
@@ -615,7 +615,7 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(4, dw)?;
         cmd.set_buffer(5, db)?;
         cmd.set_bytes(6, &params)?;
-        cmd.dispatch_threads((cols, 1, 1), (256.min(cols), 1, 1))?;
+        cmd.dispatch_threadgroups((cols.div_ceil(16), 1, 1), (128, 1, 1))?;
         Ok(())
     }
 
@@ -636,7 +636,8 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(1, up)?;
         cmd.set_buffer(2, out)?;
         cmd.set_bytes(3, &params)?;
-        cmd.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))?;
+        let n_threads = count.div_ceil(4);
+        cmd.dispatch_threads((n_threads, 1, 1), (256.min(n_threads), 1, 1))?;
         Ok(())
     }
 
@@ -662,7 +663,8 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(3, dgate)?;
         cmd.set_buffer(4, dup)?;
         cmd.set_bytes(5, &params)?;
-        cmd.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))?;
+        let n_threads = count.div_ceil(4);
+        cmd.dispatch_threads((n_threads, 1, 1), (256.min(n_threads), 1, 1))?;
         Ok(())
     }
 
@@ -774,7 +776,11 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(1, dst)?;
         cmd.set_bytes(2, &params)?;
         cmd.dispatch_threadgroups(
-            (params.s_q as usize, params.batch_heads as usize, 1),
+            (
+                (params.s_q as usize).div_ceil(4),
+                params.batch_heads as usize,
+                1,
+            ),
             (128, 1, 1),
         )?;
         Ok(())
@@ -796,12 +802,41 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(1, probs)?;
         cmd.set_buffer(2, ds)?;
         cmd.set_bytes(3, &params)?;
-        cmd.dispatch_threadgroups((params.rows as usize, 1, 1), (128, 1, 1))?;
+        cmd.dispatch_threadgroups(((params.rows as usize).div_ceil(4), 1, 1), (128, 1, 1))?;
         Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn encode_adaln_3buf(
+    fn encode_adaln_elem_3buf(
+        &self,
+        cmd: &mut B::Batch,
+        kernel: &B::Kernel,
+        b0: B::View<'_>,
+        b1: B::View<'_>,
+        b2: B::View<'_>,
+        mut params: AdaLnParams,
+    ) -> Result<()> {
+        let total = (params.batch as usize) * (params.seq as usize) * (params.dim as usize);
+        if total == 0 {
+            return Ok(());
+        }
+        let use_vec4 = (params.dim & 3) == 0
+            && (params.shift_off & 3) == 0
+            && (params.scale_off & 3) == 0
+            && (params.mod_stride & 3) == 0;
+        params._pad0 = u32::from(use_vec4);
+        let n_threads = if use_vec4 { total >> 2 } else { total };
+        cmd.set_kernel(kernel)?;
+        cmd.set_buffer(0, b0)?;
+        cmd.set_buffer(1, b1)?;
+        cmd.set_buffer(2, b2)?;
+        cmd.set_bytes(3, &params)?;
+        cmd.dispatch_threads((n_threads, 1, 1), (256.min(n_threads), 1, 1))?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_adaln_reduce_3buf(
         &self,
         cmd: &mut B::Batch,
         kernel: &B::Kernel,
@@ -809,9 +844,10 @@ impl<B: Backend> PrimOps<B> {
         b1: B::View<'_>,
         b2: B::View<'_>,
         params: AdaLnParams,
-        total: usize,
     ) -> Result<()> {
-        if total == 0 {
+        let dim = params.dim as usize;
+        let batch = params.batch as usize;
+        if dim == 0 || batch == 0 {
             return Ok(());
         }
         cmd.set_kernel(kernel)?;
@@ -819,7 +855,7 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(1, b1)?;
         cmd.set_buffer(2, b2)?;
         cmd.set_bytes(3, &params)?;
-        cmd.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
+        cmd.dispatch_threadgroups((dim.div_ceil(16), batch, 1), (128, 1, 1))?;
         Ok(())
     }
 }

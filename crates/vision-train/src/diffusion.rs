@@ -211,6 +211,7 @@ impl<B: PrimBackend> DiTModel<B> {
             .forward(x)?
             .reshape([b, d, g * g])?
             .transpose(1, 2)?
+            .contiguous()?
             .add(&self.pos_embed.var())?;
 
         let cond = self

@@ -119,48 +119,69 @@ kernel void prim_adamw_f32(
 }
 
 // ----------------------------------------------------------------------------
-// 2. Fused RMSNorm Forward & Backward
+// 2. Fused RMSNorm Forward & Backward (1 simdgroup/row, 0 barriers, float4 reg cache)
 // ----------------------------------------------------------------------------
 
+/// Grid: `(ceil(rows / 4), 1, 1)` threadgroups, TG: `(128, 1, 1)` (4 simdgroups = 4 rows).
 kernel void prim_rms_norm_fwd_f32(
     device const float* x [[buffer(0)]],
     device const float* w [[buffer(1)]],
     device float* y [[buffer(2)]],
     device float* rstd_out [[buffer(3)]],
     constant NormParams& p [[buffer(4)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint row [[threadgroup_position_in_grid]]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
+    uint row = tgid * 4u + sg;
     if (row >= p.rows) return;
     ulong base = ulong(row) * ulong(p.cols);
-    threadgroup float sg_buf[4];
-    uint lane = tid & 31u;
-    uint sg = tid >> 5;
+    bool has_w = (p.flags & 1u) != 0u;
+
+    if (p.cols <= 1024u && (p.cols & 3u) == 0u) {
+        uint vecs = p.cols >> 2;
+        device const float4* x4 = (device const float4*)(x + base);
+        device const float4* w4 = (device const float4*)w;
+        device float4* y4 = (device float4*)(y + base);
+        float4 xv[8];
+        float ss = 0.0f;
+        uint n_it = 0u;
+        for (uint j = lane; j < vecs; j += 32u) {
+            float4 v = x4[j];
+            xv[n_it++] = v;
+            ss = fma(v.x, v.x, ss);
+            ss = fma(v.y, v.y, ss);
+            ss = fma(v.z, v.z, ss);
+            ss = fma(v.w, v.w, ss);
+        }
+        float tot = simd_sum(ss);
+        float rstd = precise::rsqrt(tot / float(p.cols) + p.eps);
+        if (lane == 0u) rstd_out[row] = rstd;
+        uint idx = 0u;
+        for (uint j = lane; j < vecs; j += 32u) {
+            float4 val = xv[idx++] * rstd;
+            if (has_w) val *= w4[j];
+            y4[j] = val;
+        }
+        return;
+    }
 
     float ss = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         float v = x[base + j];
         ss = fma(v, v, ss);
     }
-    float s = simd_sum(ss);
-    if (lane == 0u) sg_buf[sg] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float tot = simd_sum((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = precise::rsqrt(tot / float(p.cols) + p.eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rstd = sg_buf[0];
-    if (tid == 0u) rstd_out[row] = rstd;
-
-    bool has_w = (p.flags & 1u) != 0u;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    float tot = simd_sum(ss);
+    float rstd = precise::rsqrt(tot / float(p.cols) + p.eps);
+    if (lane == 0u) rstd_out[row] = rstd;
+    for (uint j = lane; j < p.cols; j += 32u) {
         float val = x[base + j] * rstd;
         if (has_w) val *= w[j];
         y[base + j] = val;
     }
 }
 
+/// Grid: `(ceil(rows / 4), 1, 1)` threadgroups, TG: `(128, 1, 1)` (4 simdgroups = 4 rows).
 kernel void prim_rms_norm_bwd_dx_f32(
     device const float* dy [[buffer(0)]],
     device const float* x [[buffer(1)]],
@@ -168,59 +189,95 @@ kernel void prim_rms_norm_bwd_dx_f32(
     device const float* rstd_in [[buffer(3)]],
     device float* dx [[buffer(4)]],
     constant NormParams& p [[buffer(5)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint row [[threadgroup_position_in_grid]]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
+    uint row = tgid * 4u + sg;
     if (row >= p.rows) return;
     ulong base = ulong(row) * ulong(p.cols);
-    threadgroup float sg_buf[4];
-    uint lane = tid & 31u;
-    uint sg = tid >> 5;
     float rstd = rstd_in[row];
     bool has_w = (p.flags & 1u) != 0u;
 
+    if (p.cols <= 1024u && (p.cols & 3u) == 0u) {
+        uint vecs = p.cols >> 2;
+        device const float4* dy4 = (device const float4*)(dy + base);
+        device const float4* x4 = (device const float4*)(x + base);
+        device const float4* w4 = (device const float4*)w;
+        device float4* dx4 = (device float4*)(dx + base);
+        float4 gv[8];
+        float4 xv[8];
+        float acc = 0.0f;
+        uint n_it = 0u;
+        for (uint j = lane; j < vecs; j += 32u) {
+            float4 g = dy4[j];
+            if (has_w) g *= w4[j];
+            float4 xi = x4[j];
+            gv[n_it] = g;
+            xv[n_it++] = xi;
+            acc = fma(g.x, xi.x, acc);
+            acc = fma(g.y, xi.y, acc);
+            acc = fma(g.z, xi.z, acc);
+            acc = fma(g.w, xi.w, acc);
+        }
+        float tot = simd_sum(acc);
+        float c = (tot / float(p.cols)) * rstd * rstd;
+        uint idx = 0u;
+        for (uint j = lane; j < vecs; j += 32u) {
+            dx4[j] = rstd * fma(-xv[idx], c, gv[idx]);
+            ++idx;
+        }
+        return;
+    }
+
     float acc = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         float g = dy[base + j] * (has_w ? w[j] : 1.0f);
         acc = fma(g, x[base + j], acc);
     }
-    float s = simd_sum(acc);
-    if (lane == 0u) sg_buf[sg] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float tot = simd_sum((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = (tot / float(p.cols)) * rstd * rstd;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float c = sg_buf[0];
-
-    for (uint j = tid; j < p.cols; j += 128u) {
+    float tot = simd_sum(acc);
+    float c = (tot / float(p.cols)) * rstd * rstd;
+    for (uint j = lane; j < p.cols; j += 32u) {
         float g = dy[base + j] * (has_w ? w[j] : 1.0f);
         dx[base + j] = rstd * fma(-x[base + j], c, g);
     }
 }
 
+/// 2D coalesced column reduction: Grid `(ceil(cols / 16), 1, 1)`, TG `(128, 1, 1)` (8 row-workers x 16 cols).
 kernel void prim_rms_norm_bwd_dw_f32(
     device const float* dy [[buffer(0)]],
     device const float* x [[buffer(1)]],
     device const float* rstd_in [[buffer(2)]],
     device float* dw [[buffer(3)]],
     constant NormParams& p [[buffer(4)]],
-    uint j [[thread_position_in_grid]]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
 ) {
-    if (j >= p.cols) return;
+    uint cl = tid & 15u;
+    uint rw = tid >> 4;
+    uint j = tgid * 16u + cl;
     float acc = 0.0f;
-    for (uint r = 0u; r < p.rows; ++r) {
-        ulong off = ulong(r) * ulong(p.cols) + ulong(j);
-        acc = fma(dy[off] * x[off], rstd_in[r], acc);
+    if (j < p.cols) {
+        for (uint r = rw; r < p.rows; r += 8u) {
+            ulong off = ulong(r) * ulong(p.cols) + ulong(j);
+            acc = fma(dy[off] * x[off], rstd_in[r], acc);
+        }
     }
-    dw[j] = acc;
+    threadgroup float smem[8][16];
+    smem[rw][cl] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (rw == 0u && j < p.cols) {
+        float sum = smem[0][cl] + smem[1][cl] + smem[2][cl] + smem[3][cl]
+                  + smem[4][cl] + smem[5][cl] + smem[6][cl] + smem[7][cl];
+        dw[j] = sum;
+    }
 }
 
 // ----------------------------------------------------------------------------
-// 3. Fused LayerNorm Forward & Backward
+// 3. Fused LayerNorm Forward & Backward (1 simdgroup/row, 0 barriers, float4 reg cache)
 // ----------------------------------------------------------------------------
 
+/// Grid: `(ceil(rows / 4), 1, 1)` threadgroups, TG: `(128, 1, 1)` (4 simdgroups = 4 rows).
 kernel void prim_layer_norm_fwd_f32(
     device const float* x [[buffer(0)]],
     device const float* w [[buffer(1)]],
@@ -229,50 +286,70 @@ kernel void prim_layer_norm_fwd_f32(
     device float* mean_out [[buffer(4)]],
     device float* rstd_out [[buffer(5)]],
     constant NormParams& p [[buffer(6)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint row [[threadgroup_position_in_grid]]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
+    uint row = tgid * 4u + sg;
     if (row >= p.rows) return;
     ulong base = ulong(row) * ulong(p.cols);
-    threadgroup float sg_buf[4];
-    uint lane = tid & 31u;
-    uint sg = tid >> 5;
+    bool has_w = (p.flags & 1u) != 0u;
+    bool has_b = (p.flags & 2u) != 0u;
+    float inv_cols = 1.0f / float(p.cols);
+
+    if (p.cols <= 1024u && (p.cols & 3u) == 0u) {
+        uint vecs = p.cols >> 2;
+        device const float4* x4 = (device const float4*)(x + base);
+        device const float4* w4 = (device const float4*)w;
+        device const float4* b4 = (device const float4*)b;
+        device float4* y4 = (device float4*)(y + base);
+        float4 xv[8];
+        float sum = 0.0f;
+        uint n_it = 0u;
+        for (uint j = lane; j < vecs; j += 32u) {
+            float4 v = x4[j];
+            xv[n_it++] = v;
+            sum += v.x + v.y + v.z + v.w;
+        }
+        float mean = simd_sum(sum) * inv_cols;
+        float var_acc = 0.0f;
+        for (uint k = 0u; k < n_it; ++k) {
+            float4 d = xv[k] - mean;
+            var_acc = fma(d.x, d.x, var_acc);
+            var_acc = fma(d.y, d.y, var_acc);
+            var_acc = fma(d.z, d.z, var_acc);
+            var_acc = fma(d.w, d.w, var_acc);
+        }
+        float rstd = precise::rsqrt(simd_sum(var_acc) * inv_cols + p.eps);
+        if (lane == 0u) {
+            mean_out[row] = mean;
+            rstd_out[row] = rstd;
+        }
+        uint idx = 0u;
+        for (uint j = lane; j < vecs; j += 32u) {
+            float4 val = (xv[idx++] - mean) * rstd;
+            if (has_w) val *= w4[j];
+            if (has_b) val += b4[j];
+            y4[j] = val;
+        }
+        return;
+    }
 
     float sum = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) sum += x[base + j];
-    float s = simd_sum(sum);
-    if (lane == 0u) sg_buf[sg] = s;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float tot = simd_sum((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = tot / float(p.cols);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float mean = sg_buf[0];
+    for (uint j = lane; j < p.cols; j += 32u) sum += x[base + j];
+    float mean = simd_sum(sum) * inv_cols;
 
     float var_acc = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         float d = x[base + j] - mean;
         var_acc = fma(d, d, var_acc);
     }
-    float vs = simd_sum(var_acc);
-    if (lane == 0u) sg_buf[sg] = vs;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float tot = simd_sum((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = precise::rsqrt(tot / float(p.cols) + p.eps);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rstd = sg_buf[0];
-
-    if (tid == 0u) {
+    float rstd = precise::rsqrt(simd_sum(var_acc) * inv_cols + p.eps);
+    if (lane == 0u) {
         mean_out[row] = mean;
         rstd_out[row] = rstd;
     }
-
-    bool has_w = (p.flags & 1u) != 0u;
-    bool has_b = (p.flags & 2u) != 0u;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         float val = (x[base + j] - mean) * rstd;
         if (has_w) val *= w[j];
         if (has_b) val += b[j];
@@ -280,6 +357,7 @@ kernel void prim_layer_norm_fwd_f32(
     }
 }
 
+/// Grid: `(ceil(rows / 4), 1, 1)` threadgroups, TG: `(128, 1, 1)` (4 simdgroups = 4 rows).
 kernel void prim_layer_norm_bwd_dx_f32(
     device const float* dy [[buffer(0)]],
     device const float* x [[buffer(1)]],
@@ -288,51 +366,69 @@ kernel void prim_layer_norm_bwd_dx_f32(
     device const float* rstd_in [[buffer(4)]],
     device float* dx [[buffer(5)]],
     constant NormParams& p [[buffer(6)]],
-    uint tid [[thread_index_in_threadgroup]],
-    uint row [[threadgroup_position_in_grid]]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
 ) {
+    uint row = tgid * 4u + sg;
     if (row >= p.rows) return;
     ulong base = ulong(row) * ulong(p.cols);
-    threadgroup float sg1[4];
-    threadgroup float sg2[4];
-    uint lane = tid & 31u;
-    uint sg = tid >> 5;
     float mean = mean_in[row];
     float rstd = rstd_in[row];
     bool has_w = (p.flags & 1u) != 0u;
+    float inv_cols = 1.0f / float(p.cols);
+
+    if (p.cols <= 1024u && (p.cols & 3u) == 0u) {
+        uint vecs = p.cols >> 2;
+        device const float4* dy4 = (device const float4*)(dy + base);
+        device const float4* x4 = (device const float4*)(x + base);
+        device const float4* w4 = (device const float4*)w;
+        device float4* dx4 = (device float4*)(dx + base);
+        float4 gv[8];
+        float4 xhv[8];
+        float a1 = 0.0f;
+        float a2 = 0.0f;
+        uint n_it = 0u;
+        for (uint j = lane; j < vecs; j += 32u) {
+            float4 g = dy4[j];
+            if (has_w) g *= w4[j];
+            float4 xh = (x4[j] - mean) * rstd;
+            gv[n_it] = g;
+            xhv[n_it++] = xh;
+            a1 += g.x + g.y + g.z + g.w;
+            a2 = fma(g.x, xh.x, a2);
+            a2 = fma(g.y, xh.y, a2);
+            a2 = fma(g.z, xh.z, a2);
+            a2 = fma(g.w, xh.w, a2);
+        }
+        float c1 = simd_sum(a1) * inv_cols;
+        float c2 = simd_sum(a2) * inv_cols;
+        uint idx = 0u;
+        for (uint j = lane; j < vecs; j += 32u) {
+            dx4[j] = rstd * (gv[idx] - c1 - xhv[idx] * c2);
+            ++idx;
+        }
+        return;
+    }
 
     float a1 = 0.0f;
     float a2 = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         float g = dy[base + j] * (has_w ? w[j] : 1.0f);
         float xh = (x[base + j] - mean) * rstd;
         a1 += g;
         a2 = fma(g, xh, a2);
     }
-    float s1 = simd_sum(a1);
-    float s2 = simd_sum(a2);
-    if (lane == 0u) { sg1[sg] = s1; sg2[sg] = s2; }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float t1 = simd_sum((lane < 4u) ? sg1[lane] : 0.0f);
-        float t2 = simd_sum((lane < 4u) ? sg2[lane] : 0.0f);
-        if (lane == 0u) {
-            float inv_n = 1.0f / float(p.cols);
-            sg1[0] = t1 * inv_n;
-            sg2[0] = t2 * inv_n;
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float c1 = sg1[0];
-    float c2 = sg2[0];
-
-    for (uint j = tid; j < p.cols; j += 128u) {
+    float c1 = simd_sum(a1) * inv_cols;
+    float c2 = simd_sum(a2) * inv_cols;
+    for (uint j = lane; j < p.cols; j += 32u) {
         float g = dy[base + j] * (has_w ? w[j] : 1.0f);
         float xh = (x[base + j] - mean) * rstd;
         dx[base + j] = rstd * (g - c1 - xh * c2);
     }
 }
 
+/// 2D coalesced column reduction: Grid `(ceil(cols / 16), 1, 1)`, TG `(128, 1, 1)` (8 row-workers x 16 cols).
 kernel void prim_layer_norm_bwd_dw_db_f32(
     device const float* dy [[buffer(0)]],
     device const float* x [[buffer(1)]],
@@ -341,25 +437,43 @@ kernel void prim_layer_norm_bwd_dw_db_f32(
     device float* dw [[buffer(4)]],
     device float* db [[buffer(5)]],
     constant NormParams& p [[buffer(6)]],
-    uint j [[thread_position_in_grid]]
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
 ) {
-    if (j >= p.cols) return;
+    uint cl = tid & 15u;
+    uint rw = tid >> 4;
+    uint j = tgid * 16u + cl;
     bool has_w = (p.flags & 1u) != 0u;
     bool has_b = (p.flags & 2u) != 0u;
     float aw = 0.0f;
     float ab = 0.0f;
-    for (uint r = 0u; r < p.rows; ++r) {
-        ulong off = ulong(r) * ulong(p.cols) + ulong(j);
-        float g = dy[off];
-        if (has_w) aw = fma(g, (x[off] - mean_in[r]) * rstd_in[r], aw);
-        if (has_b) ab += g;
+    if (j < p.cols) {
+        for (uint r = rw; r < p.rows; r += 8u) {
+            ulong off = ulong(r) * ulong(p.cols) + ulong(j);
+            float g = dy[off];
+            if (has_w) aw = fma(g, (x[off] - mean_in[r]) * rstd_in[r], aw);
+            if (has_b) ab += g;
+        }
     }
-    if (has_w) dw[j] = aw;
-    if (has_b) db[j] = ab;
+    threadgroup float smem_w[8][16];
+    threadgroup float smem_b[8][16];
+    smem_w[rw][cl] = aw;
+    smem_b[rw][cl] = ab;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (rw == 0u && j < p.cols) {
+        if (has_w) {
+            dw[j] = smem_w[0][cl] + smem_w[1][cl] + smem_w[2][cl] + smem_w[3][cl]
+                  + smem_w[4][cl] + smem_w[5][cl] + smem_w[6][cl] + smem_w[7][cl];
+        }
+        if (has_b) {
+            db[j] = smem_b[0][cl] + smem_b[1][cl] + smem_b[2][cl] + smem_b[3][cl]
+                  + smem_b[4][cl] + smem_b[5][cl] + smem_b[6][cl] + smem_b[7][cl];
+        }
+    }
 }
 
 // ----------------------------------------------------------------------------
-// 4. Fused SwiGLU Forward & Backward
+// 4. Fused SwiGLU Forward & Backward (float4 vectorized)
 // ----------------------------------------------------------------------------
 
 kernel void prim_swiglu_fwd_f32(
@@ -369,10 +483,20 @@ kernel void prim_swiglu_fwd_f32(
     constant SwiGluParams& p [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid >= p.count) return;
-    float g = gate[gid];
-    float sig = (g >= -80.0f) ? (1.0f / (1.0f + precise::exp(-g))) : 0.0f;
-    out[gid] = (g * sig) * up[gid];
+    uint base = gid * 4u;
+    if (base >= p.count) return;
+    if (base + 4u <= p.count) {
+        float4 g = *(device const float4*)(gate + base);
+        float4 u = *(device const float4*)(up + base);
+        float4 sig = select(float4(0.0f), 1.0f / (1.0f + precise::exp(-g)), g >= -80.0f);
+        *(device float4*)(out + base) = (g * sig) * u;
+        return;
+    }
+    for (uint i = base; i < p.count; ++i) {
+        float g = gate[i];
+        float sig = (g >= -80.0f) ? (1.0f / (1.0f + precise::exp(-g))) : 0.0f;
+        out[i] = (g * sig) * up[i];
+    }
 }
 
 kernel void prim_swiglu_bwd_f32(
@@ -384,14 +508,25 @@ kernel void prim_swiglu_bwd_f32(
     constant SwiGluParams& p [[buffer(5)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid >= p.count) return;
-    float d = dy[gid];
-    float g = gate[gid];
-    float u = up[gid];
-    float sig = (g >= -80.0f) ? (1.0f / (1.0f + precise::exp(-g))) : 0.0f;
-    float silu_g = g * sig;
-    dup[gid] = d * silu_g;
-    dgate[gid] = d * u * sig * fma(g, 1.0f - sig, 1.0f);
+    uint base = gid * 4u;
+    if (base >= p.count) return;
+    if (base + 4u <= p.count) {
+        float4 d = *(device const float4*)(dy + base);
+        float4 g = *(device const float4*)(gate + base);
+        float4 u = *(device const float4*)(up + base);
+        float4 sig = select(float4(0.0f), 1.0f / (1.0f + precise::exp(-g)), g >= -80.0f);
+        *(device float4*)(dup + base) = d * (g * sig);
+        *(device float4*)(dgate + base) = d * u * sig * fma(g, 1.0f - sig, 1.0f);
+        return;
+    }
+    for (uint i = base; i < p.count; ++i) {
+        float d = dy[i];
+        float g = gate[i];
+        float u = up[i];
+        float sig = (g >= -80.0f) ? (1.0f / (1.0f + precise::exp(-g))) : 0.0f;
+        dup[i] = d * (g * sig);
+        dgate[i] = d * u * sig * fma(g, 1.0f - sig, 1.0f);
+    }
 }
 
 // ----------------------------------------------------------------------------
@@ -715,99 +850,117 @@ kernel void prim_sdpa_bwd_dkv_f32(
 }
 
 // ----------------------------------------------------------------------------
-// 6. Fused Causal-Mask Softmax & Softmax Backward (for Hardware-GEMM Attention)
+// 6. Fused Causal-Mask Softmax & Softmax Backward (1 simdgroup/row, 0 barriers, single-read reg cache)
 // ----------------------------------------------------------------------------
 
-/// Grid: `(s_q, batch_heads, 1)` threadgroups, TG: `(128, 1, 1)` (4 simdgroups).
+/// Grid: `(ceil(s_q / 4), batch_heads, 1)` threadgroups, TG: `(128, 1, 1)` (4 simdgroups = 4 rows).
 kernel void prim_causal_softmax_f32(
     device const float* src [[buffer(0)]],
     device float* dst [[buffer(1)]],
     constant CausalSoftmaxParams& p [[buffer(2)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint qi = tgid.x;
+    uint qi = tgid.x * 4u + sg;
     uint bh = tgid.y;
     if (qi >= p.s_q || bh >= p.batch_heads) return;
     ulong base = (ulong(bh) * ulong(p.s_q) + ulong(qi)) * ulong(p.s_kv);
     uint valid_len = (p.is_causal != 0u) ? min(p.s_kv, qi + 1u) : p.s_kv;
-    threadgroup float sg_buf[4];
+
+    if (p.s_kv <= 512u) {
+        float vals[16];
+        float lmax = -INFINITY;
+        uint n_it = 0u;
+        for (uint j = lane; j < valid_len; j += 32u) {
+            float v = src[base + j];
+            vals[n_it++] = v;
+            lmax = max(lmax, v);
+        }
+        float rmax = simd_max(lmax);
+        float lsum = 0.0f;
+        for (uint k = 0u; k < n_it; ++k) {
+            float e = exp(vals[k] - rmax);
+            vals[k] = e;
+            lsum += e;
+        }
+        float tot = simd_sum(lsum);
+        float inv_sum = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
+        uint idx = 0u;
+        for (uint j = lane; j < valid_len; j += 32u) {
+            dst[base + j] = vals[idx++] * inv_sum;
+        }
+        for (uint j = valid_len + lane; j < p.s_kv; j += 32u) {
+            dst[base + j] = 0.0f;
+        }
+        return;
+    }
 
     float lmax = -INFINITY;
-    for (uint j = tid; j < valid_len; j += 128u) {
-        lmax = max(lmax, src[base + j]);
-    }
-    float sm = simd_max(lmax);
-    if (lane == 0u) sg_buf[sg] = sm;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float gm = simd_max((lane < 4u) ? sg_buf[lane] : -INFINITY);
-        if (lane == 0u) sg_buf[0] = gm;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float rmax = sg_buf[0];
+    for (uint j = lane; j < valid_len; j += 32u) lmax = max(lmax, src[base + j]);
+    float rmax = simd_max(lmax);
 
     float lsum = 0.0f;
-    for (uint j = tid; j < valid_len; j += 128u) {
-        lsum += exp(src[base + j] - rmax);
-    }
-    float ss = simd_sum(lsum);
-    if (lane == 0u) sg_buf[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float tot = simd_sum((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float inv_sum = sg_buf[0];
+    for (uint j = lane; j < valid_len; j += 32u) lsum += exp(src[base + j] - rmax);
+    float tot = simd_sum(lsum);
+    float inv_sum = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
 
-    for (uint j = tid; j < valid_len; j += 128u) {
+    for (uint j = lane; j < valid_len; j += 32u) {
         dst[base + j] = exp(src[base + j] - rmax) * inv_sum;
     }
-    for (uint j = valid_len + tid; j < p.s_kv; j += 128u) {
+    for (uint j = valid_len + lane; j < p.s_kv; j += 32u) {
         dst[base + j] = 0.0f;
     }
 }
 
-/// Grid: `(rows, 1, 1)` threadgroups, TG: `(128, 1, 1)`.
+/// Grid: `(ceil(rows / 4), 1, 1)` threadgroups, TG: `(128, 1, 1)` (4 simdgroups = 4 rows).
 /// Computes `ds[r, j] = probs[r, j] * (dp[r, j] - sum_k(dp[r, k] * probs[r, k])) * scale`.
 kernel void prim_softmax_bwd_f32(
     device const float* dp [[buffer(0)]],
     device const float* probs [[buffer(1)]],
     device float* ds [[buffer(2)]],
     constant SoftmaxBwdParams& p [[buffer(3)]],
-    uint row [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]],
+    uint tgid [[threadgroup_position_in_grid]],
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
+    uint row = tgid * 4u + sg;
     if (row >= p.rows) return;
     ulong base = ulong(row) * ulong(p.cols);
-    threadgroup float sg_buf[4];
+
+    if (p.cols <= 512u) {
+        float dpv[16];
+        float pv[16];
+        float acc = 0.0f;
+        uint n_it = 0u;
+        for (uint j = lane; j < p.cols; j += 32u) {
+            float d = dp[base + j];
+            float pr = probs[base + j];
+            dpv[n_it] = d;
+            pv[n_it++] = pr;
+            acc = fma(d, pr, acc);
+        }
+        float dot = simd_sum(acc);
+        uint idx = 0u;
+        for (uint j = lane; j < p.cols; j += 32u) {
+            ds[base + j] = pv[idx] * (dpv[idx] - dot) * p.scale;
+            ++idx;
+        }
+        return;
+    }
 
     float acc = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         acc = fma(dp[base + j], probs[base + j], acc);
     }
-    float ss = simd_sum(acc);
-    if (lane == 0u) sg_buf[sg] = ss;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (sg == 0u) {
-        float tot = simd_sum((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = tot;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float dot = sg_buf[0];
-
-    for (uint j = tid; j < p.cols; j += 128u) {
+    float dot = simd_sum(acc);
+    for (uint j = lane; j < p.cols; j += 32u) {
         ds[base + j] = probs[base + j] * (dp[base + j] - dot) * p.scale;
     }
 }
 
 // ----------------------------------------------------------------------------
-// 7. Fused DiT adaLN-Zero Modulation & Gate-Residual-Add (Zero Narrow Copies)
+// 7. Fused DiT adaLN-Zero Modulation & Gate-Residual-Add (float4 + 2D Coalesced Reduce)
 // ----------------------------------------------------------------------------
 
 /// `y[b, s, d] = x[b, s, d] * (1.0 + mod_all[b, scale_off + d]) + mod_all[b, shift_off + d]`.
@@ -818,6 +971,19 @@ kernel void prim_adaln_mod_fwd_f32(
     constant AdaLnParams& p [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
+    if (p._pad0 != 0u) {
+        uint dim4 = p.dim >> 2;
+        ulong total4 = ulong(p.batch) * ulong(p.seq) * ulong(dim4);
+        if (ulong(gid) >= total4) return;
+        uint d4 = gid % dim4;
+        uint b = (gid / dim4) / p.seq;
+        ulong mb = ulong(b) * ulong(p.mod_stride);
+        float4 shift = *(device const float4*)(mod_all + mb + ulong(p.shift_off) + ulong(d4 << 2));
+        float4 scale = *(device const float4*)(mod_all + mb + ulong(p.scale_off) + ulong(d4 << 2));
+        float4 xv = ((device const float4*)x)[gid];
+        ((device float4*)y)[gid] = fma(xv, 1.0f + scale, shift);
+        return;
+    }
     ulong total = ulong(p.batch) * ulong(p.seq) * ulong(p.dim);
     if (ulong(gid) >= total) return;
     uint d = gid % p.dim;
@@ -836,6 +1002,17 @@ kernel void prim_adaln_mod_bwd_dx_f32(
     constant AdaLnParams& p [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
+    if (p._pad0 != 0u) {
+        uint dim4 = p.dim >> 2;
+        ulong total4 = ulong(p.batch) * ulong(p.seq) * ulong(dim4);
+        if (ulong(gid) >= total4) return;
+        uint d4 = gid % dim4;
+        uint b = (gid / dim4) / p.seq;
+        ulong mb = ulong(b) * ulong(p.mod_stride);
+        float4 scale = *(device const float4*)(mod_all + mb + ulong(p.scale_off) + ulong(d4 << 2));
+        ((device float4*)dx)[gid] = ((device const float4*)dy)[gid] * (1.0f + scale);
+        return;
+    }
     ulong total = ulong(p.batch) * ulong(p.seq) * ulong(p.dim);
     if (ulong(gid) >= total) return;
     uint d = gid % p.dim;
@@ -845,30 +1022,44 @@ kernel void prim_adaln_mod_bwd_dx_f32(
     dx[gid] = dy[gid] * (1.0f + scale);
 }
 
-/// Coalesced reduction over `seq`: writes `d_shift` and `d_scale` directly into zeroed `d_mod_all[B, mod_stride]`.
+/// 2D coalesced seq reduction: Grid `(ceil(dim / 16), batch, 1)`, TG `(128, 1, 1)` (8 seq-workers x 16 cols).
 kernel void prim_adaln_mod_bwd_dmod_f32(
     device const float* dy [[buffer(0)]],
     device const float* x [[buffer(1)]],
     device float* d_mod_all [[buffer(2)]],
     constant AdaLnParams& p [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
 ) {
-    uint total = p.batch * p.dim;
-    if (gid >= total) return;
-    uint b = gid / p.dim;
-    uint d = gid % p.dim;
-    ulong base = ulong(b) * ulong(p.seq) * ulong(p.dim) + ulong(d);
+    uint cl = tid & 15u;
+    uint sw = tid >> 4;
+    uint d = tgid.x * 16u + cl;
+    uint b = tgid.y;
     float a_shift = 0.0f;
     float a_scale = 0.0f;
-    for (uint s = 0u; s < p.seq; ++s) {
-        ulong off = base + ulong(s) * ulong(p.dim);
-        float g = dy[off];
-        a_shift += g;
-        a_scale = fma(g, x[off], a_scale);
+    if (b < p.batch && d < p.dim) {
+        ulong base = ulong(b) * ulong(p.seq) * ulong(p.dim) + ulong(d);
+        for (uint s = sw; s < p.seq; s += 8u) {
+            ulong off = base + ulong(s) * ulong(p.dim);
+            float g = dy[off];
+            a_shift += g;
+            a_scale = fma(g, x[off], a_scale);
+        }
     }
-    ulong mb = ulong(b) * ulong(p.mod_stride);
-    d_mod_all[mb + ulong(p.shift_off) + ulong(d)] = a_shift;
-    d_mod_all[mb + ulong(p.scale_off) + ulong(d)] = a_scale;
+    threadgroup float sm_sh[8][16];
+    threadgroup float sm_sc[8][16];
+    sm_sh[sw][cl] = a_shift;
+    sm_sc[sw][cl] = a_scale;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sw == 0u && b < p.batch && d < p.dim) {
+        ulong mb = ulong(b) * ulong(p.mod_stride);
+        d_mod_all[mb + ulong(p.shift_off) + ulong(d)] =
+            sm_sh[0][cl] + sm_sh[1][cl] + sm_sh[2][cl] + sm_sh[3][cl]
+          + sm_sh[4][cl] + sm_sh[5][cl] + sm_sh[6][cl] + sm_sh[7][cl];
+        d_mod_all[mb + ulong(p.scale_off) + ulong(d)] =
+            sm_sc[0][cl] + sm_sc[1][cl] + sm_sc[2][cl] + sm_sc[3][cl]
+          + sm_sc[4][cl] + sm_sc[5][cl] + sm_sc[6][cl] + sm_sc[7][cl];
+    }
 }
 
 /// `out[b, s, d] = res[b, s, d] + x[b, s, d] * mod_all[b, shift_off + d]` (`shift_off` holds `gate_off`).
@@ -880,6 +1071,16 @@ kernel void prim_gate_add_fwd_f32(
     constant AdaLnParams& p [[buffer(4)]],
     uint gid [[thread_position_in_grid]]
 ) {
+    if (p._pad0 != 0u) {
+        uint dim4 = p.dim >> 2;
+        ulong total4 = ulong(p.batch) * ulong(p.seq) * ulong(dim4);
+        if (ulong(gid) >= total4) return;
+        uint d4 = gid % dim4;
+        uint b = (gid / dim4) / p.seq;
+        float4 gate = *(device const float4*)(mod_all + ulong(b) * ulong(p.mod_stride) + ulong(p.shift_off) + ulong(d4 << 2));
+        ((device float4*)out)[gid] = fma(((device const float4*)x)[gid], gate, ((device const float4*)res)[gid]);
+        return;
+    }
     ulong total = ulong(p.batch) * ulong(p.seq) * ulong(p.dim);
     if (ulong(gid) >= total) return;
     uint d = gid % p.dim;
@@ -896,6 +1097,16 @@ kernel void prim_gate_add_bwd_dx_f32(
     constant AdaLnParams& p [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
+    if (p._pad0 != 0u) {
+        uint dim4 = p.dim >> 2;
+        ulong total4 = ulong(p.batch) * ulong(p.seq) * ulong(dim4);
+        if (ulong(gid) >= total4) return;
+        uint d4 = gid % dim4;
+        uint b = (gid / dim4) / p.seq;
+        float4 gate = *(device const float4*)(mod_all + ulong(b) * ulong(p.mod_stride) + ulong(p.shift_off) + ulong(d4 << 2));
+        ((device float4*)dx)[gid] = ((device const float4*)dy)[gid] * gate;
+        return;
+    }
     ulong total = ulong(p.batch) * ulong(p.seq) * ulong(p.dim);
     if (ulong(gid) >= total) return;
     uint d = gid % p.dim;
@@ -904,23 +1115,33 @@ kernel void prim_gate_add_bwd_dx_f32(
     dx[gid] = dy[gid] * gate;
 }
 
-/// Coalesced reduction over `seq`: writes `d_gate` into zeroed `d_mod_all[B, mod_stride]`.
+/// 2D coalesced seq reduction: Grid `(ceil(dim / 16), batch, 1)`, TG `(128, 1, 1)` (8 seq-workers x 16 cols).
 kernel void prim_gate_add_bwd_dmod_f32(
     device const float* dy [[buffer(0)]],
     device const float* x [[buffer(1)]],
     device float* d_mod_all [[buffer(2)]],
     constant AdaLnParams& p [[buffer(3)]],
-    uint gid [[thread_position_in_grid]]
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
 ) {
-    uint total = p.batch * p.dim;
-    if (gid >= total) return;
-    uint b = gid / p.dim;
-    uint d = gid % p.dim;
-    ulong base = ulong(b) * ulong(p.seq) * ulong(p.dim) + ulong(d);
+    uint cl = tid & 15u;
+    uint sw = tid >> 4;
+    uint d = tgid.x * 16u + cl;
+    uint b = tgid.y;
     float acc = 0.0f;
-    for (uint s = 0u; s < p.seq; ++s) {
-        ulong off = base + ulong(s) * ulong(p.dim);
-        acc = fma(dy[off], x[off], acc);
+    if (b < p.batch && d < p.dim) {
+        ulong base = ulong(b) * ulong(p.seq) * ulong(p.dim) + ulong(d);
+        for (uint s = sw; s < p.seq; s += 8u) {
+            ulong off = base + ulong(s) * ulong(p.dim);
+            acc = fma(dy[off], x[off], acc);
+        }
     }
-    d_mod_all[ulong(b) * ulong(p.mod_stride) + ulong(p.shift_off) + ulong(d)] = acc;
+    threadgroup float sm[8][16];
+    sm[sw][cl] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sw == 0u && b < p.batch && d < p.dim) {
+        d_mod_all[ulong(b) * ulong(p.mod_stride) + ulong(p.shift_off) + ulong(d)] =
+            sm[0][cl] + sm[1][cl] + sm[2][cl] + sm[3][cl]
+          + sm[4][cl] + sm[5][cl] + sm[6][cl] + sm[7][cl];
+    }
 }

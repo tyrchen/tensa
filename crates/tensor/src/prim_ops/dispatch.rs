@@ -31,6 +31,7 @@ impl<B: Backend> PrimOps<B> {
             binary_f32: lib.kernel("prim_binary_f32")?,
             reduce_f32: lib.kernel("prim_reduce_f32")?,
             reduce_inner1_f32: lib.kernel("prim_reduce_inner1_f32").ok(),
+            reduce_col_f32: lib.kernel("prim_reduce_col_f32").ok(),
             softmax_f32: lib.kernel("prim_softmax_f32")?,
             where_f32: lib.kernel("prim_where_f32")?,
             cast_f32_to_bf16: lib.kernel("prim_cast_f32_to_bf16")?,
@@ -60,6 +61,9 @@ impl<B: Backend> PrimOps<B> {
             bmm_strided_nax_nn_f32: lib.kernel("prim_bmm_strided_nax_nn_f32").ok(),
             bmm_strided_nax_nt_f32: lib.kernel("prim_bmm_strided_nax_nt_f32").ok(),
             bmm_strided_nax_tn_f32: lib.kernel("prim_bmm_strided_nax_tn_f32").ok(),
+            bmm_strided_nax64_nn_f32: lib.kernel("prim_bmm_strided_nax64_nn_f32").ok(),
+            bmm_strided_nax64_nt_f32: lib.kernel("prim_bmm_strided_nax64_nt_f32").ok(),
+            bmm_strided_nax64_tn_f32: lib.kernel("prim_bmm_strided_nax64_tn_f32").ok(),
             im2col_2d_f32: lib.kernel("prim_im2col_2d_f32")?,
             col2im_2d_f32: lib.kernel("prim_col2im_2d_f32")?,
             fused: FusedOps::from_library(lib)?,
@@ -443,7 +447,8 @@ impl<B: Backend> PrimOps<B> {
         batch.set_buffer(0, src)?;
         batch.set_buffer(1, dst)?;
         batch.set_bytes(2, &params)?;
-        batch.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))?;
+        let n_threads = count.div_ceil(4);
+        batch.dispatch_threads((n_threads, 1, 1), (256.min(n_threads), 1, 1))?;
         Ok(())
     }
 
@@ -488,14 +493,21 @@ impl<B: Backend> PrimOps<B> {
             return Ok(());
         }
         let mut b_strides = pack_dims(b_layout.strides(), "b_strides")?;
-        let (fast_mode, pad0, pad1) = detect_binary_fast_mode(a_layout, b_layout, &mut b_strides);
+        let (mut fast_mode, pad0, pad1) =
+            detect_binary_fast_mode(a_layout, b_layout, &mut b_strides);
+        let a_off = a_layout.offset_elems();
+        let b_off = b_layout.offset_elems();
+        let use_vec4 = fast_mode == 1 && (a_off & 3) == 0 && (b_off & 3) == 0;
+        if use_vec4 {
+            fast_mode = 5;
+        }
         let params = BinaryBroadcastParams {
             numel: to_u32(numel, "numel")?,
             rank: to_u32(a_layout.rank(), "rank")?,
             op: op as u32,
             is_contig_same: fast_mode,
-            a_offset: to_u32(a_layout.offset_elems(), "a_offset")?,
-            b_offset: to_u32(b_layout.offset_elems(), "b_offset")?,
+            a_offset: to_u32(a_off, "a_offset")?,
+            b_offset: to_u32(b_off, "b_offset")?,
             _pad0: pad0,
             _pad1: pad1,
             shape: pack_dims(a_layout.dims(), "shape")?,
@@ -507,7 +519,8 @@ impl<B: Backend> PrimOps<B> {
         batch.set_buffer(1, b)?;
         batch.set_buffer(2, dst)?;
         batch.set_bytes(3, &params)?;
-        batch.dispatch_threads((numel, 1, 1), (256.min(numel), 1, 1))?;
+        let n_threads = if use_vec4 { numel.div_ceil(4) } else { numel };
+        batch.dispatch_threads((n_threads, 1, 1), (256.min(n_threads), 1, 1))?;
         Ok(())
     }
 
@@ -575,6 +588,20 @@ impl<B: Backend> PrimOps<B> {
             batch.set_buffer(1, dst)?;
             batch.set_bytes(2, &params)?;
             batch.dispatch_threadgroups((outer, 1, 1), (128, 1, 1))?;
+            return Ok(());
+        }
+        if outer == 1
+            && inner >= 16
+            && reduce_len >= 32
+            && matches!(op, ReduceOp::Sum | ReduceOp::Mean)
+            && backend.caps().kind != DeviceKind::Cpu
+            && let Some(ref k_col) = self.reduce_col_f32
+        {
+            batch.set_kernel(k_col)?;
+            batch.set_buffer(0, src)?;
+            batch.set_buffer(1, dst)?;
+            batch.set_bytes(2, &params)?;
+            batch.dispatch_threadgroups((inner.div_ceil(16), 1, 1), (128, 1, 1))?;
             return Ok(());
         }
         batch.set_kernel(&self.reduce_f32)?;

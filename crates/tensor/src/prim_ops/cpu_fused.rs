@@ -14,7 +14,7 @@ use super::{
     },
 };
 
-const CPU_FUSED_PAR_ELEMS: usize = 16_384;
+const CPU_FUSED_PAR_ELEMS: usize = 65_536;
 
 #[inline(always)]
 fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
@@ -93,6 +93,7 @@ fn cpu_rms_norm_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
             .for_each(run_row);
     } else {
         y.par_chunks_mut(cols)
+            .with_min_len((16_384 / cols.max(1)).max(8))
             .zip(x.par_chunks(cols).zip(rstd_out.par_iter_mut()))
             .for_each(run_row);
     }
@@ -141,7 +142,10 @@ fn cpu_rms_norm_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()>
     if rows * cols < CPU_FUSED_PAR_ELEMS {
         dx.chunks_mut(cols).enumerate().for_each(run_row);
     } else {
-        dx.par_chunks_mut(cols).enumerate().for_each(run_row);
+        dx.par_chunks_mut(cols)
+            .with_min_len((16_384 / cols.max(1)).max(8))
+            .enumerate()
+            .for_each(run_row);
     }
     Ok(())
 }
@@ -256,6 +260,7 @@ fn cpu_layer_norm_fwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> 
             .for_each(run_row);
     } else {
         y.par_chunks_mut(cols)
+            .with_min_len((16_384 / cols.max(1)).max(8))
             .zip(mean_out.par_iter_mut())
             .zip(rstd_out.par_iter_mut())
             .enumerate()
@@ -320,7 +325,10 @@ fn cpu_layer_norm_bwd_dx_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<(
     if rows * cols < CPU_FUSED_PAR_ELEMS {
         dx.chunks_mut(cols).enumerate().for_each(run_row);
     } else {
-        dx.par_chunks_mut(cols).enumerate().for_each(run_row);
+        dx.par_chunks_mut(cols)
+            .with_min_len((16_384 / cols.max(1)).max(8))
+            .enumerate()
+            .for_each(run_row);
     }
     Ok(())
 }
@@ -350,21 +358,91 @@ fn cpu_layer_norm_bwd_dw_db_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Resul
         &mut []
     };
 
-    for r in 0..rows {
-        let base = r * cols;
-        let dyr = &dy[base..base + cols];
-        let xr = &x[base..base + cols];
-        let mean = mean_in[r];
-        let rstd = rstd_in[r];
-        if has_w {
-            for ((acc, &g), &xi) in dw.iter_mut().zip(dyr).zip(xr) {
-                *acc = g.mul_add((xi - mean) * rstd, *acc);
+    if rows * cols < 65_536 {
+        for r in 0..rows {
+            let base = r * cols;
+            let dyr = &dy[base..base + cols];
+            let xr = &x[base..base + cols];
+            let mean = mean_in[r];
+            let rstd = rstd_in[r];
+            if has_w {
+                for ((acc, &g), &xi) in dw.iter_mut().zip(dyr).zip(xr) {
+                    *acc = g.mul_add((xi - mean) * rstd, *acc);
+                }
+            }
+            if has_b {
+                for (acc, &g) in db.iter_mut().zip(dyr) {
+                    *acc += g;
+                }
             }
         }
+    } else {
+        let (rw_vec, rb_vec) = (0..rows)
+            .into_par_iter()
+            .fold(
+                || {
+                    (
+                        if has_w {
+                            vec![0.0_f32; cols]
+                        } else {
+                            Vec::new()
+                        },
+                        if has_b {
+                            vec![0.0_f32; cols]
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                },
+                |(mut aw, mut ab), r| {
+                    let base = r * cols;
+                    let dyr = &dy[base..base + cols];
+                    let xr = &x[base..base + cols];
+                    let mean = mean_in[r];
+                    let rstd = rstd_in[r];
+                    if has_w {
+                        for ((acc, &g), &xi) in aw.iter_mut().zip(dyr).zip(xr) {
+                            *acc = g.mul_add((xi - mean) * rstd, *acc);
+                        }
+                    }
+                    if has_b {
+                        for (acc, &g) in ab.iter_mut().zip(dyr) {
+                            *acc += g;
+                        }
+                    }
+                    (aw, ab)
+                },
+            )
+            .reduce(
+                || {
+                    (
+                        if has_w {
+                            vec![0.0_f32; cols]
+                        } else {
+                            Vec::new()
+                        },
+                        if has_b {
+                            vec![0.0_f32; cols]
+                        } else {
+                            Vec::new()
+                        },
+                    )
+                },
+                |(mut aw1, mut ab1), (aw2, ab2)| {
+                    for (a, b) in aw1.iter_mut().zip(aw2) {
+                        *a += b;
+                    }
+                    for (a, b) in ab1.iter_mut().zip(ab2) {
+                        *a += b;
+                    }
+                    (aw1, ab1)
+                },
+            );
+        if has_w {
+            dw.copy_from_slice(&rw_vec);
+        }
         if has_b {
-            for (acc, &g) in db.iter_mut().zip(dyr) {
-                *acc += g;
-            }
+            db.copy_from_slice(&rb_vec);
         }
     }
     Ok(())
@@ -666,6 +744,7 @@ fn cpu_causal_softmax_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> 
             .for_each(run_row);
     } else {
         dst.par_chunks_mut(s_kv)
+            .with_min_len((16_384 / s_kv.max(1)).max(16))
             .zip(src.par_chunks(s_kv))
             .enumerate()
             .for_each(run_row);
@@ -694,6 +773,7 @@ fn cpu_softmax_bwd_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
             .for_each(run_row);
     } else {
         ds.par_chunks_mut(cols)
+            .with_min_len((16_384 / cols.max(1)).max(16))
             .zip(dp.par_chunks(cols).zip(probs.par_chunks(cols)))
             .for_each(run_row);
     }

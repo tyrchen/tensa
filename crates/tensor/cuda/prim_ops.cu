@@ -212,9 +212,11 @@ TENSA_KERNEL prim_unary_f32(
     float* dst,
     const UnaryParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= p.count) return;
-    dst[gid] = prim_eval_unary(__ldg(src + gid), p.op, p.alpha, p.beta);
+    const uint base = thread_position_in_grid().x * 4u;
+    if (base >= p.count) return;
+    for (uint i = base; i < min(base + 4u, p.count); ++i) {
+        dst[i] = prim_eval_unary(__ldg(src + i), p.op, p.alpha, p.beta);
+    }
 }
 
 __device__ static inline float prim_eval_binary(float a, float b, uint op) {
@@ -258,6 +260,14 @@ TENSA_KERNEL prim_binary_f32(
     const BinaryBroadcastParams p
 ) {
     const uint gid = thread_position_in_grid().x;
+    if (p.is_contig_same == 5u) {
+        const uint base = gid * 4u;
+        if (base >= p.numel) return;
+        for (uint i = base; i < min(base + 4u, p.numel); ++i) {
+            dst[i] = prim_eval_binary(__ldg(a + p.a_offset + i), __ldg(b + p.b_offset + i), p.op);
+        }
+        return;
+    }
     if (gid >= p.numel) return;
     if (p.is_contig_same == 1u) {
         dst[gid] = prim_eval_binary(__ldg(a + p.a_offset + gid), __ldg(b + p.b_offset + gid), p.op);
@@ -301,6 +311,31 @@ TENSA_KERNEL prim_binary_f32(
         ob += static_cast<ulong>(coord) * p.b_strides[d];
     }
     dst[gid] = prim_eval_binary(__ldg(a + oa), __ldg(b + ob), p.op);
+}
+
+TENSA_KERNEL prim_reduce_col_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* dst,
+    const ReduceParams p
+) {
+    const uint cl = threadIdx.x & 15u;
+    const uint rw = threadIdx.x >> 4;
+    const uint col = blockIdx.x * 16u + cl;
+    float acc = 0.0f;
+    if (col < p.inner) {
+        for (uint r = rw; r < p.reduce_len; r += 8u) {
+            acc += __ldg(src + static_cast<ulong>(r) * p.inner + col);
+        }
+    }
+    __shared__ float smem[8][16];
+    smem[rw][cl] = acc;
+    __syncthreads();
+    if (rw == 0u && col < p.inner) {
+        const float sum = smem[0][cl] + smem[1][cl] + smem[2][cl] + smem[3][cl]
+                        + smem[4][cl] + smem[5][cl] + smem[6][cl] + smem[7][cl];
+        dst[col] = (p.op == 1u) ? (sum / static_cast<float>(p.reduce_len)) : sum;
+    }
 }
 
 TENSA_KERNEL prim_reduce_f32(

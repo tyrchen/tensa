@@ -515,6 +515,53 @@ fn run_profile<B: PrimBackend>(dev: &Device<B>) -> Result<()> {
         y.backward_with_grad(dy.clone())?;
         Ok(())
     })?;
+
+    // DiT 4L breakdown
+    {
+        let b = 8;
+        let dit = DiTModel::new(
+            dev,
+            DiTConfig {
+                in_channels: 3,
+                image_size: 32,
+                patch_size: 4,
+                hidden_size: 256,
+                depth: 4,
+                num_heads: 4,
+                mlp_dim: 512,
+            },
+        )?;
+        let mut opt = AdamW::new(vec![ParamGroup::new(dit.parameters(), 1e-3, 0.01)]);
+        let x_clean = Tensor::randn(dev, [b, 3, 32, 32])?;
+        let noise = Tensor::randn(dev, [b, 3, 32, 32])?;
+        let t_vals: Vec<f32> = (0..b).map(|i| (i as f32 + 0.5) / b as f32).collect();
+        let t_b = Tensor::from_slice_f32(dev, &t_vals, [b, 1, 1, 1])?;
+        let t_emb = Variable::constant(sinusoidal_timestep_embedding(dev, &t_vals, 256)?);
+        for _ in 0..2 {
+            opt.zero_grad();
+            let loss = flow_matching_loss(&x_clean, &noise, &t_b, |xt| dit.forward(xt, &t_emb))?;
+            loss.backward()?;
+            opt.step()?;
+            dev.flush()?;
+        }
+        let t0 = Instant::now();
+        opt.zero_grad();
+        let loss = flow_matching_loss(&x_clean, &noise, &t_b, |xt| dit.forward(xt, &t_emb))?;
+        dev.flush()?;
+        let tf = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        loss.backward()?;
+        dev.flush()?;
+        let tb = t1.elapsed().as_secs_f64() * 1000.0;
+        let t2 = Instant::now();
+        opt.step()?;
+        dev.flush()?;
+        let to = t2.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "  DiT 4L total={:.2} ms (fwd={tf:.2}, bwd={tb:.2}, opt={to:.2})",
+            tf + tb + to
+        );
+    }
     Ok(())
 }
 

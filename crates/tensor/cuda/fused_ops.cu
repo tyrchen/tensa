@@ -101,32 +101,22 @@ TENSA_KERNEL prim_rms_norm_fwd_f32(
     float* rstd_out,
     const NormParams p
 ) {
-    const uint row = blockIdx.x;
+    const uint sg = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31u;
+    const uint row = blockIdx.x * 4u + sg;
     if (row >= p.rows) return;
-    const uint tid = threadIdx.x;
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5;
     const ulong base = static_cast<ulong>(row) * p.cols;
-    __shared__ float sg_buf[4];
+    const bool has_w = (p.flags & 1u) != 0u;
 
     float ss = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         const float v = __ldg(x + base + j);
         ss = fmaf(v, v, ss);
     }
-    const float s = tensa_warp_sum_f32(ss);
-    if (lane == 0u) sg_buf[sg] = s;
-    __syncthreads();
-    if (sg == 0u) {
-        const float tot = tensa_warp_sum_f32((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = rsqrtf(tot / static_cast<float>(p.cols) + p.eps);
-    }
-    __syncthreads();
-    const float rstd = sg_buf[0];
-    if (tid == 0u) rstd_out[row] = rstd;
+    const float rstd = rsqrtf(tensa_warp_sum_f32(ss) / static_cast<float>(p.cols) + p.eps);
+    if (lane == 0u) rstd_out[row] = rstd;
 
-    const bool has_w = (p.flags & 1u) != 0u;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         float val = __ldg(x + base + j) * rstd;
         if (has_w) val *= __ldg(w + j);
         y[base + j] = val;
@@ -142,32 +132,22 @@ TENSA_KERNEL prim_rms_norm_bwd_dx_f32(
     float* dx,
     const NormParams p
 ) {
-    const uint row = blockIdx.x;
+    const uint sg = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31u;
+    const uint row = blockIdx.x * 4u + sg;
     if (row >= p.rows) return;
-    const uint tid = threadIdx.x;
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5;
     const ulong base = static_cast<ulong>(row) * p.cols;
     const float rstd = rstd_in[row];
     const bool has_w = (p.flags & 1u) != 0u;
-    __shared__ float sg_buf[4];
 
     float acc = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         const float g = __ldg(dy + base + j) * (has_w ? __ldg(w + j) : 1.0f);
         acc = fmaf(g, __ldg(x + base + j), acc);
     }
-    const float s = tensa_warp_sum_f32(acc);
-    if (lane == 0u) sg_buf[sg] = s;
-    __syncthreads();
-    if (sg == 0u) {
-        const float tot = tensa_warp_sum_f32((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = (tot / static_cast<float>(p.cols)) * rstd * rstd;
-    }
-    __syncthreads();
-    const float c = sg_buf[0];
+    const float c = (tensa_warp_sum_f32(acc) / static_cast<float>(p.cols)) * rstd * rstd;
 
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         const float g = __ldg(dy + base + j) * (has_w ? __ldg(w + j) : 1.0f);
         dx[base + j] = rstd * fmaf(-__ldg(x + base + j), c, g);
     }
@@ -181,14 +161,23 @@ TENSA_KERNEL prim_rms_norm_bwd_dw_f32(
     float* dw,
     const NormParams p
 ) {
-    const uint j = thread_position_in_grid().x;
-    if (j >= p.cols) return;
+    const uint cl = threadIdx.x & 15u;
+    const uint rw = threadIdx.x >> 4;
+    const uint j = blockIdx.x * 16u + cl;
     float acc = 0.0f;
-    for (uint r = 0u; r < p.rows; ++r) {
-        const ulong off = static_cast<ulong>(r) * p.cols + j;
-        acc = fmaf(__ldg(dy + off) * __ldg(x + off), rstd_in[r], acc);
+    if (j < p.cols) {
+        for (uint r = rw; r < p.rows; r += 8u) {
+            const ulong off = static_cast<ulong>(r) * p.cols + j;
+            acc = fmaf(__ldg(dy + off) * __ldg(x + off), rstd_in[r], acc);
+        }
     }
-    dw[j] = acc;
+    __shared__ float smem[8][16];
+    smem[rw][cl] = acc;
+    __syncthreads();
+    if (rw == 0u && j < p.cols) {
+        dw[j] = smem[0][cl] + smem[1][cl] + smem[2][cl] + smem[3][cl]
+              + smem[4][cl] + smem[5][cl] + smem[6][cl] + smem[7][cl];
+    }
 }
 
 TENSA_KERNEL prim_layer_norm_fwd_f32(
@@ -201,48 +190,31 @@ TENSA_KERNEL prim_layer_norm_fwd_f32(
     float* rstd_out,
     const NormParams p
 ) {
-    const uint row = blockIdx.x;
+    const uint sg = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31u;
+    const uint row = blockIdx.x * 4u + sg;
     if (row >= p.rows) return;
-    const uint tid = threadIdx.x;
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5;
     const ulong base = static_cast<ulong>(row) * p.cols;
-    __shared__ float sg_buf[4];
+    const float inv_cols = 1.0f / static_cast<float>(p.cols);
 
     float sum = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) sum += __ldg(x + base + j);
-    const float s = tensa_warp_sum_f32(sum);
-    if (lane == 0u) sg_buf[sg] = s;
-    __syncthreads();
-    if (sg == 0u) {
-        const float tot = tensa_warp_sum_f32((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = tot / static_cast<float>(p.cols);
-    }
-    __syncthreads();
-    const float mean = sg_buf[0];
+    for (uint j = lane; j < p.cols; j += 32u) sum += __ldg(x + base + j);
+    const float mean = tensa_warp_sum_f32(sum) * inv_cols;
 
     float var_acc = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         const float d = __ldg(x + base + j) - mean;
         var_acc = fmaf(d, d, var_acc);
     }
-    const float vs = tensa_warp_sum_f32(var_acc);
-    if (lane == 0u) sg_buf[sg] = vs;
-    __syncthreads();
-    if (sg == 0u) {
-        const float tot = tensa_warp_sum_f32((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = rsqrtf(tot / static_cast<float>(p.cols) + p.eps);
-    }
-    __syncthreads();
-    const float rstd = sg_buf[0];
-    if (tid == 0u) {
+    const float rstd = rsqrtf(tensa_warp_sum_f32(var_acc) * inv_cols + p.eps);
+    if (lane == 0u) {
         mean_out[row] = mean;
         rstd_out[row] = rstd;
     }
 
     const bool has_w = (p.flags & 1u) != 0u;
     const bool has_b = (p.flags & 2u) != 0u;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         float val = (__ldg(x + base + j) - mean) * rstd;
         if (has_w) val *= __ldg(w + j);
         if (has_b) val += __ldg(b + j);
@@ -260,44 +232,28 @@ TENSA_KERNEL prim_layer_norm_bwd_dx_f32(
     float* dx,
     const NormParams p
 ) {
-    const uint row = blockIdx.x;
+    const uint sg = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31u;
+    const uint row = blockIdx.x * 4u + sg;
     if (row >= p.rows) return;
-    const uint tid = threadIdx.x;
-    const uint lane = tid & 31u;
-    const uint sg = tid >> 5;
     const ulong base = static_cast<ulong>(row) * p.cols;
     const float mean = mean_in[row];
     const float rstd = rstd_in[row];
     const bool has_w = (p.flags & 1u) != 0u;
-    __shared__ float sg1[4];
-    __shared__ float sg2[4];
+    const float inv_cols = 1.0f / static_cast<float>(p.cols);
 
     float a1 = 0.0f;
     float a2 = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         const float g = __ldg(dy + base + j) * (has_w ? __ldg(w + j) : 1.0f);
         const float xh = (__ldg(x + base + j) - mean) * rstd;
         a1 += g;
         a2 = fmaf(g, xh, a2);
     }
-    const float s1 = tensa_warp_sum_f32(a1);
-    const float s2 = tensa_warp_sum_f32(a2);
-    if (lane == 0u) { sg1[sg] = s1; sg2[sg] = s2; }
-    __syncthreads();
-    if (sg == 0u) {
-        const float t1 = tensa_warp_sum_f32((lane < 4u) ? sg1[lane] : 0.0f);
-        const float t2 = tensa_warp_sum_f32((lane < 4u) ? sg2[lane] : 0.0f);
-        if (lane == 0u) {
-            const float inv_n = 1.0f / static_cast<float>(p.cols);
-            sg1[0] = t1 * inv_n;
-            sg2[0] = t2 * inv_n;
-        }
-    }
-    __syncthreads();
-    const float c1 = sg1[0];
-    const float c2 = sg2[0];
+    const float c1 = tensa_warp_sum_f32(a1) * inv_cols;
+    const float c2 = tensa_warp_sum_f32(a2) * inv_cols;
 
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         const float g = __ldg(dy + base + j) * (has_w ? __ldg(w + j) : 1.0f);
         const float xh = (__ldg(x + base + j) - mean) * rstd;
         dx[base + j] = rstd * (g - c1 - xh * c2);
@@ -314,20 +270,36 @@ TENSA_KERNEL prim_layer_norm_bwd_dw_db_f32(
     float* db,
     const NormParams p
 ) {
-    const uint j = thread_position_in_grid().x;
-    if (j >= p.cols) return;
+    const uint cl = threadIdx.x & 15u;
+    const uint rw = threadIdx.x >> 4;
+    const uint j = blockIdx.x * 16u + cl;
     const bool has_w = (p.flags & 1u) != 0u;
     const bool has_b = (p.flags & 2u) != 0u;
     float aw = 0.0f;
     float ab = 0.0f;
-    for (uint r = 0u; r < p.rows; ++r) {
-        const ulong off = static_cast<ulong>(r) * p.cols + j;
-        const float g = __ldg(dy + off);
-        if (has_w) aw = fmaf(g, (__ldg(x + off) - mean_in[r]) * rstd_in[r], aw);
-        if (has_b) ab += g;
+    if (j < p.cols) {
+        for (uint r = rw; r < p.rows; r += 8u) {
+            const ulong off = static_cast<ulong>(r) * p.cols + j;
+            const float g = __ldg(dy + off);
+            if (has_w) aw = fmaf(g, (__ldg(x + off) - mean_in[r]) * rstd_in[r], aw);
+            if (has_b) ab += g;
+        }
     }
-    if (has_w) dw[j] = aw;
-    if (has_b) db[j] = ab;
+    __shared__ float smem_w[8][16];
+    __shared__ float smem_b[8][16];
+    smem_w[rw][cl] = aw;
+    smem_b[rw][cl] = ab;
+    __syncthreads();
+    if (rw == 0u && j < p.cols) {
+        if (has_w) {
+            dw[j] = smem_w[0][cl] + smem_w[1][cl] + smem_w[2][cl] + smem_w[3][cl]
+                  + smem_w[4][cl] + smem_w[5][cl] + smem_w[6][cl] + smem_w[7][cl];
+        }
+        if (has_b) {
+            db[j] = smem_b[0][cl] + smem_b[1][cl] + smem_b[2][cl] + smem_b[3][cl]
+                  + smem_b[4][cl] + smem_b[5][cl] + smem_b[6][cl] + smem_b[7][cl];
+        }
+    }
 }
 
 TENSA_KERNEL prim_swiglu_fwd_f32(
@@ -337,11 +309,13 @@ TENSA_KERNEL prim_swiglu_fwd_f32(
     float* out,
     const SwiGluParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= p.count) return;
-    const float g = __ldg(gate + gid);
-    const float sig = (g >= -80.0f) ? (1.0f / (1.0f + expf(-g))) : 0.0f;
-    out[gid] = (g * sig) * __ldg(up + gid);
+    const uint base = thread_position_in_grid().x * 4u;
+    if (base >= p.count) return;
+    for (uint i = base; i < min(base + 4u, p.count); ++i) {
+        const float g = __ldg(gate + i);
+        const float sig = (g >= -80.0f) ? (1.0f / (1.0f + expf(-g))) : 0.0f;
+        out[i] = (g * sig) * __ldg(up + i);
+    }
 }
 
 TENSA_KERNEL prim_swiglu_bwd_f32(
@@ -353,15 +327,16 @@ TENSA_KERNEL prim_swiglu_bwd_f32(
     float* dup,
     const SwiGluParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    if (gid >= p.count) return;
-    const float d = __ldg(dy + gid);
-    const float g = __ldg(gate + gid);
-    const float u = __ldg(up + gid);
-    const float sig = (g >= -80.0f) ? (1.0f / (1.0f + expf(-g))) : 0.0f;
-    const float silu_g = g * sig;
-    dup[gid] = d * silu_g;
-    dgate[gid] = d * u * sig * fmaf(g, 1.0f - sig, 1.0f);
+    const uint base = thread_position_in_grid().x * 4u;
+    if (base >= p.count) return;
+    for (uint i = base; i < min(base + 4u, p.count); ++i) {
+        const float d = __ldg(dy + i);
+        const float g = __ldg(gate + i);
+        const float u = __ldg(up + i);
+        const float sig = (g >= -80.0f) ? (1.0f / (1.0f + expf(-g))) : 0.0f;
+        dup[i] = d * (g * sig);
+        dgate[i] = d * u * sig * fmaf(g, 1.0f - sig, 1.0f);
+    }
 }
 
 TENSA_KERNEL prim_sdpa_fwd_f32(
@@ -681,45 +656,28 @@ TENSA_KERNEL prim_causal_softmax_f32(
     float* dst,
     const CausalSoftmaxParams p
 ) {
-    const uint qi = blockIdx.x;
+    const uint sg = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31u;
+    const uint qi = blockIdx.x * 4u + sg;
     const uint bh = blockIdx.y;
     if (qi >= p.s_q || bh >= p.batch_heads) return;
-    const uint tid = threadIdx.x;
-    const uint sg = tid >> 5;
-    const uint lane = tid & 31u;
     const ulong base = (static_cast<ulong>(bh) * p.s_q + qi) * p.s_kv;
     const uint valid_len = (p.is_causal != 0u) ? min(p.s_kv, qi + 1u) : p.s_kv;
-    __shared__ float sg_buf[4];
 
     float lmax = -INFINITY;
-    for (uint j = tid; j < valid_len; j += 128u) lmax = fmaxf(lmax, __ldg(src + base + j));
+    for (uint j = lane; j < valid_len; j += 32u) lmax = fmaxf(lmax, __ldg(src + base + j));
     for (int off = 16; off > 0; off >>= 1) lmax = fmaxf(lmax, __shfl_xor_sync(0xFFFFFFFFu, lmax, off));
-    if (lane == 0u) sg_buf[sg] = lmax;
-    __syncthreads();
-    if (sg == 0u) {
-        float gm = (lane < 4u) ? sg_buf[lane] : -INFINITY;
-        for (int off = 2; off > 0; off >>= 1) gm = fmaxf(gm, __shfl_xor_sync(0xFFFFFFFFu, gm, off));
-        if (lane == 0u) sg_buf[0] = gm;
-    }
-    __syncthreads();
-    const float rmax = sg_buf[0];
+    const float rmax = lmax;
 
     float lsum = 0.0f;
-    for (uint j = tid; j < valid_len; j += 128u) lsum += expf(__ldg(src + base + j) - rmax);
-    const float ss = tensa_warp_sum_f32(lsum);
-    if (lane == 0u) sg_buf[sg] = ss;
-    __syncthreads();
-    if (sg == 0u) {
-        const float tot = tensa_warp_sum_f32((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
-    }
-    __syncthreads();
-    const float inv_sum = sg_buf[0];
+    for (uint j = lane; j < valid_len; j += 32u) lsum += expf(__ldg(src + base + j) - rmax);
+    const float tot = tensa_warp_sum_f32(lsum);
+    const float inv_sum = (tot > 0.0f) ? (1.0f / tot) : 0.0f;
 
-    for (uint j = tid; j < valid_len; j += 128u) {
+    for (uint j = lane; j < valid_len; j += 32u) {
         dst[base + j] = expf(__ldg(src + base + j) - rmax) * inv_sum;
     }
-    for (uint j = valid_len + tid; j < p.s_kv; j += 128u) {
+    for (uint j = valid_len + lane; j < p.s_kv; j += 32u) {
         dst[base + j] = 0.0f;
     }
 }
@@ -731,27 +689,17 @@ TENSA_KERNEL prim_softmax_bwd_f32(
     float* ds,
     const SoftmaxBwdParams p
 ) {
-    const uint row = blockIdx.x;
+    const uint sg = threadIdx.x >> 5;
+    const uint lane = threadIdx.x & 31u;
+    const uint row = blockIdx.x * 4u + sg;
     if (row >= p.rows) return;
-    const uint tid = threadIdx.x;
-    const uint sg = tid >> 5;
-    const uint lane = tid & 31u;
     const ulong base = static_cast<ulong>(row) * p.cols;
-    __shared__ float sg_buf[4];
 
     float acc = 0.0f;
-    for (uint j = tid; j < p.cols; j += 128u) acc = fmaf(__ldg(dp + base + j), __ldg(probs + base + j), acc);
-    const float ss = tensa_warp_sum_f32(acc);
-    if (lane == 0u) sg_buf[sg] = ss;
-    __syncthreads();
-    if (sg == 0u) {
-        const float tot = tensa_warp_sum_f32((lane < 4u) ? sg_buf[lane] : 0.0f);
-        if (lane == 0u) sg_buf[0] = tot;
-    }
-    __syncthreads();
-    const float dot = sg_buf[0];
+    for (uint j = lane; j < p.cols; j += 32u) acc = fmaf(__ldg(dp + base + j), __ldg(probs + base + j), acc);
+    const float dot = tensa_warp_sum_f32(acc);
 
-    for (uint j = tid; j < p.cols; j += 128u) {
+    for (uint j = lane; j < p.cols; j += 32u) {
         ds[base + j] = __ldg(probs + base + j) * (__ldg(dp + base + j) - dot) * p.scale;
     }
 }
@@ -764,6 +712,22 @@ TENSA_KERNEL prim_adaln_mod_fwd_f32(
     const AdaLnParams p
 ) {
     const uint gid = thread_position_in_grid().x;
+    if (p._pad0 != 0u) {
+        const uint dim4 = p.dim >> 2;
+        const ulong total4 = static_cast<ulong>(p.batch) * p.seq * dim4;
+        if (static_cast<ulong>(gid) >= total4) return;
+        const uint d4 = gid % dim4;
+        const uint b = (gid / dim4) / p.seq;
+        const ulong mb = static_cast<ulong>(b) * p.mod_stride;
+        const uint d_base = d4 << 2;
+        const ulong g_base = static_cast<ulong>(gid) << 2;
+        for (uint i = 0u; i < 4u; ++i) {
+            const float shift = __ldg(mod_all + mb + p.shift_off + d_base + i);
+            const float scale = __ldg(mod_all + mb + p.scale_off + d_base + i);
+            y[g_base + i] = fmaf(__ldg(x + g_base + i), 1.0f + scale, shift);
+        }
+        return;
+    }
     const ulong total = static_cast<ulong>(p.batch) * p.seq * p.dim;
     if (static_cast<ulong>(gid) >= total) return;
     const uint d = gid % p.dim;
@@ -782,6 +746,21 @@ TENSA_KERNEL prim_adaln_mod_bwd_dx_f32(
     const AdaLnParams p
 ) {
     const uint gid = thread_position_in_grid().x;
+    if (p._pad0 != 0u) {
+        const uint dim4 = p.dim >> 2;
+        const ulong total4 = static_cast<ulong>(p.batch) * p.seq * dim4;
+        if (static_cast<ulong>(gid) >= total4) return;
+        const uint d4 = gid % dim4;
+        const uint b = (gid / dim4) / p.seq;
+        const ulong mb = static_cast<ulong>(b) * p.mod_stride;
+        const uint d_base = d4 << 2;
+        const ulong g_base = static_cast<ulong>(gid) << 2;
+        for (uint i = 0u; i < 4u; ++i) {
+            const float scale = __ldg(mod_all + mb + p.scale_off + d_base + i);
+            dx[g_base + i] = __ldg(dy + g_base + i) * (1.0f + scale);
+        }
+        return;
+    }
     const ulong total = static_cast<ulong>(p.batch) * p.seq * p.dim;
     if (static_cast<ulong>(gid) >= total) return;
     const uint d = gid % p.dim;
@@ -798,23 +777,35 @@ TENSA_KERNEL prim_adaln_mod_bwd_dmod_f32(
     float* d_mod_all,
     const AdaLnParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    const uint total = p.batch * p.dim;
-    if (gid >= total) return;
-    const uint b = gid / p.dim;
-    const uint d = gid % p.dim;
-    const ulong base = static_cast<ulong>(b) * p.seq * p.dim + d;
+    const uint cl = threadIdx.x & 15u;
+    const uint sw = threadIdx.x >> 4;
+    const uint d = blockIdx.x * 16u + cl;
+    const uint b = blockIdx.y;
     float a_shift = 0.0f;
     float a_scale = 0.0f;
-    for (uint s = 0u; s < p.seq; ++s) {
-        const ulong off = base + static_cast<ulong>(s) * p.dim;
-        const float g = __ldg(dy + off);
-        a_shift += g;
-        a_scale = fmaf(g, __ldg(x + off), a_scale);
+    if (b < p.batch && d < p.dim) {
+        const ulong base = static_cast<ulong>(b) * p.seq * p.dim + d;
+        for (uint s = sw; s < p.seq; s += 8u) {
+            const ulong off = base + static_cast<ulong>(s) * p.dim;
+            const float g = __ldg(dy + off);
+            a_shift += g;
+            a_scale = fmaf(g, __ldg(x + off), a_scale);
+        }
     }
-    const ulong mb = static_cast<ulong>(b) * p.mod_stride;
-    d_mod_all[mb + p.shift_off + d] = a_shift;
-    d_mod_all[mb + p.scale_off + d] = a_scale;
+    __shared__ float sm_sh[8][16];
+    __shared__ float sm_sc[8][16];
+    sm_sh[sw][cl] = a_shift;
+    sm_sc[sw][cl] = a_scale;
+    __syncthreads();
+    if (sw == 0u && b < p.batch && d < p.dim) {
+        const ulong mb = static_cast<ulong>(b) * p.mod_stride;
+        d_mod_all[mb + p.shift_off + d] =
+            sm_sh[0][cl] + sm_sh[1][cl] + sm_sh[2][cl] + sm_sh[3][cl]
+          + sm_sh[4][cl] + sm_sh[5][cl] + sm_sh[6][cl] + sm_sh[7][cl];
+        d_mod_all[mb + p.scale_off + d] =
+            sm_sc[0][cl] + sm_sc[1][cl] + sm_sc[2][cl] + sm_sc[3][cl]
+          + sm_sc[4][cl] + sm_sc[5][cl] + sm_sc[6][cl] + sm_sc[7][cl];
+    }
 }
 
 TENSA_KERNEL prim_gate_add_fwd_f32(
@@ -826,6 +817,20 @@ TENSA_KERNEL prim_gate_add_fwd_f32(
     const AdaLnParams p
 ) {
     const uint gid = thread_position_in_grid().x;
+    if (p._pad0 != 0u) {
+        const uint dim4 = p.dim >> 2;
+        const ulong total4 = static_cast<ulong>(p.batch) * p.seq * dim4;
+        if (static_cast<ulong>(gid) >= total4) return;
+        const uint d4 = gid % dim4;
+        const uint b = (gid / dim4) / p.seq;
+        const ulong mb = static_cast<ulong>(b) * p.mod_stride + p.shift_off + (d4 << 2);
+        const ulong g_base = static_cast<ulong>(gid) << 2;
+        for (uint i = 0u; i < 4u; ++i) {
+            const float gate = __ldg(mod_all + mb + i);
+            out[g_base + i] = fmaf(__ldg(x + g_base + i), gate, __ldg(res + g_base + i));
+        }
+        return;
+    }
     const ulong total = static_cast<ulong>(p.batch) * p.seq * p.dim;
     if (static_cast<ulong>(gid) >= total) return;
     const uint d = gid % p.dim;
@@ -842,6 +847,20 @@ TENSA_KERNEL prim_gate_add_bwd_dx_f32(
     const AdaLnParams p
 ) {
     const uint gid = thread_position_in_grid().x;
+    if (p._pad0 != 0u) {
+        const uint dim4 = p.dim >> 2;
+        const ulong total4 = static_cast<ulong>(p.batch) * p.seq * dim4;
+        if (static_cast<ulong>(gid) >= total4) return;
+        const uint d4 = gid % dim4;
+        const uint b = (gid / dim4) / p.seq;
+        const ulong mb = static_cast<ulong>(b) * p.mod_stride + p.shift_off + (d4 << 2);
+        const ulong g_base = static_cast<ulong>(gid) << 2;
+        for (uint i = 0u; i < 4u; ++i) {
+            const float gate = __ldg(mod_all + mb + i);
+            dx[g_base + i] = __ldg(dy + g_base + i) * gate;
+        }
+        return;
+    }
     const ulong total = static_cast<ulong>(p.batch) * p.seq * p.dim;
     if (static_cast<ulong>(gid) >= total) return;
     const uint d = gid % p.dim;
@@ -857,16 +876,24 @@ TENSA_KERNEL prim_gate_add_bwd_dmod_f32(
     float* d_mod_all,
     const AdaLnParams p
 ) {
-    const uint gid = thread_position_in_grid().x;
-    const uint total = p.batch * p.dim;
-    if (gid >= total) return;
-    const uint b = gid / p.dim;
-    const uint d = gid % p.dim;
-    const ulong base = static_cast<ulong>(b) * p.seq * p.dim + d;
+    const uint cl = threadIdx.x & 15u;
+    const uint sw = threadIdx.x >> 4;
+    const uint d = blockIdx.x * 16u + cl;
+    const uint b = blockIdx.y;
     float acc = 0.0f;
-    for (uint s = 0u; s < p.seq; ++s) {
-        const ulong off = base + static_cast<ulong>(s) * p.dim;
-        acc = fmaf(__ldg(dy + off), __ldg(x + off), acc);
+    if (b < p.batch && d < p.dim) {
+        const ulong base = static_cast<ulong>(b) * p.seq * p.dim + d;
+        for (uint s = sw; s < p.seq; s += 8u) {
+            const ulong off = base + static_cast<ulong>(s) * p.dim;
+            acc = fmaf(__ldg(dy + off), __ldg(x + off), acc);
+        }
     }
-    d_mod_all[static_cast<ulong>(b) * p.mod_stride + p.shift_off + d] = acc;
+    __shared__ float sm[8][16];
+    sm[sw][cl] = acc;
+    __syncthreads();
+    if (sw == 0u && b < p.batch && d < p.dim) {
+        d_mod_all[static_cast<ulong>(b) * p.mod_stride + p.shift_off + d] =
+            sm[0][cl] + sm[1][cl] + sm[2][cl] + sm[3][cl]
+          + sm[4][cl] + sm[5][cl] + sm[6][cl] + sm[7][cl];
+    }
 }

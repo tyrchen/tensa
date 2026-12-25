@@ -231,8 +231,33 @@ kernel void prim_unary_f32(
     constant UnaryParams& p [[buffer(2)]],
     uint gid [[thread_position_in_grid]]
 ) {
-    if (gid >= p.count) return;
-    dst[gid] = eval_unary(src[gid], p.op, p.alpha, p.beta);
+    uint base = gid * 4u;
+    if (base >= p.count) return;
+    if (base + 4u <= p.count) {
+        float4 v = *(device const float4*)(src + base);
+        float4 o;
+        switch (p.op) {
+            case 0u:  o = -v; break;
+            case 1u:  o = fabs(v); break;
+            case 12u: o = max(v, float4(0.0f)); break;
+            case 15u: o = v * v; break;
+            case 20u: o = fma(v, p.alpha, p.beta); break;
+            case 21u: o = float4(p.alpha); break;
+            default:
+                o = float4(
+                    eval_unary(v.x, p.op, p.alpha, p.beta),
+                    eval_unary(v.y, p.op, p.alpha, p.beta),
+                    eval_unary(v.z, p.op, p.alpha, p.beta),
+                    eval_unary(v.w, p.op, p.alpha, p.beta)
+                );
+                break;
+        }
+        *(device float4*)(dst + base) = o;
+        return;
+    }
+    for (uint i = base; i < p.count; ++i) {
+        dst[i] = eval_unary(src[i], p.op, p.alpha, p.beta);
+    }
 }
 
 static inline float eval_binary(float a, float b, uint op) {
@@ -275,6 +300,37 @@ kernel void prim_binary_f32(
     constant BinaryBroadcastParams& p [[buffer(3)]],
     uint gid [[thread_position_in_grid]]
 ) {
+    if (p.is_contig_same == 5u) {
+        uint base = gid * 4u;
+        if (base >= p.numel) return;
+        if (base + 4u <= p.numel) {
+            float4 av = *(device const float4*)(a + ulong(p.a_offset) + base);
+            float4 bv = *(device const float4*)(b + ulong(p.b_offset) + base);
+            float4 ov;
+            switch (p.op) {
+                case 0u: ov = av + bv; break;
+                case 1u: ov = av - bv; break;
+                case 2u: ov = av * bv; break;
+                case 3u: ov = av / bv; break;
+                case 5u: ov = max(av, bv); break;
+                case 6u: ov = min(av, bv); break;
+                default:
+                    ov = float4(
+                        eval_binary(av.x, bv.x, p.op),
+                        eval_binary(av.y, bv.y, p.op),
+                        eval_binary(av.z, bv.z, p.op),
+                        eval_binary(av.w, bv.w, p.op)
+                    );
+                    break;
+            }
+            *(device float4*)(dst + base) = ov;
+            return;
+        }
+        for (uint i = base; i < p.numel; ++i) {
+            dst[i] = eval_binary(a[ulong(p.a_offset) + i], b[ulong(p.b_offset) + i], p.op);
+        }
+        return;
+    }
     if (gid >= p.numel) return;
     if (p.is_contig_same == 1u) {
         dst[gid] = eval_binary(a[ulong(p.a_offset) + gid], b[ulong(p.b_offset) + gid], p.op);
@@ -313,6 +369,34 @@ kernel void prim_binary_f32(
         ob += ulong(coord) * ulong(p.b_strides[d]);
     }
     dst[gid] = eval_binary(a[oa], b[ob], p.op);
+}
+
+/// 2D coalesced column Sum/Mean reduction for `outer == 1, inner > 1` (e.g. Linear `d_bias`):
+/// Grid `(ceil(inner / 16), 1, 1)`, TG `(128, 1, 1)` (8 row-workers x 16 cols).
+kernel void prim_reduce_col_f32(
+    device const float* src [[buffer(0)]],
+    device float* dst [[buffer(1)]],
+    constant ReduceParams& p [[buffer(2)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint cl = tid & 15u;
+    uint rw = tid >> 4;
+    uint col = tgid * 16u + cl;
+    float acc = 0.0f;
+    if (col < p.inner) {
+        for (uint r = rw; r < p.reduce_len; r += 8u) {
+            acc += src[ulong(r) * ulong(p.inner) + ulong(col)];
+        }
+    }
+    threadgroup float smem[8][16];
+    smem[rw][cl] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (rw == 0u && col < p.inner) {
+        float sum = smem[0][cl] + smem[1][cl] + smem[2][cl] + smem[3][cl]
+                  + smem[4][cl] + smem[5][cl] + smem[6][cl] + smem[7][cl];
+        dst[col] = (p.op == 1u) ? (sum / float(p.reduce_len)) : sum;
+    }
 }
 
 /// Op: 0=Sum, 1=Mean, 2=Max, 3=Min, 4=LogSumExp, 5=ArgMax (as f32), 6=ArgMin (as f32)
@@ -1134,7 +1218,13 @@ static inline void prim_bmm_strided_nax_impl(
         mm.run(tA, tB, cT);
     }
 
-    if (row0 + BM <= p.m && col0 + BN <= p.n && p.alpha == 1.0f && p.beta == 0.0f) {
+    if (row0 + BM <= p.m && col0 + BN <= p.n && p.beta == 0.0f) {
+        if (p.alpha != 1.0f) {
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) cT[i] *= p.alpha;
+            }
+        }
         auto tC = DevF32Tensor(
             c_h + size_t(row0) * size_t(p.c_row_stride) + size_t(col0),
             dextents<int, 2>(int(BN), int(BM)),
@@ -1182,6 +1272,30 @@ kernel void prim_bmm_strided_nax_tn_f32(
     constant StridedBmmParams& p [[buffer(3)]],
     uint3 tgid [[threadgroup_position_in_grid]]
 ) { prim_bmm_strided_nax_impl<32u, 32u, 32u, true, false>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_strided_nax64_nn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant StridedBmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_strided_nax_impl<64u, 64u, 32u, false, false>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_strided_nax64_nt_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant StridedBmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_strided_nax_impl<64u, 64u, 32u, false, true>(a, b, c, p, tgid); }
+
+kernel void prim_bmm_strided_nax64_tn_f32(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant StridedBmmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_strided_nax_impl<64u, 64u, 32u, true, false>(a, b, c, p, tgid); }
 #endif
 
 /// Portable Metal 2/3 strided-head Batched GEMM (`simdgroup_float8x8` 32x32x16).

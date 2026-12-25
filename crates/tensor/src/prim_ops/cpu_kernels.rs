@@ -150,7 +150,7 @@ fn fast_tanh_f32(x: f32) -> f32 {
 }
 
 /// Minimum element count before waking the rayon thread pool on CPU elementwise kernels.
-const CPU_PAR_THRESHOLD: usize = 32_768;
+const CPU_PAR_THRESHOLD: usize = 65_536;
 
 fn eval_unary_slice(src: &[f32], dst: &mut [f32], op: u32, alpha: f32, beta: f32) {
     match op {
@@ -396,7 +396,7 @@ fn cpu_binary_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let a = full_slice::<f32>(args, 0)?;
     let b = full_slice::<f32>(args, 1)?;
     let dst = args.buffer_mut_slice::<f32>(2, numel)?;
-    if p.is_contig_same == 1 {
+    if p.is_contig_same == 1 || p.is_contig_same == 5 {
         let a_off = p.a_offset as usize;
         let b_off = p.b_offset as usize;
         let a_s = &a[a_off..a_off + numel];
@@ -500,6 +500,73 @@ fn cpu_reduce_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let work = total * rlen;
     let src = args.buffer_slice::<f32>(0, work)?;
     let dst = args.buffer_mut_slice::<f32>(1, total)?;
+    // Row-major SIMD-friendly fast path for Sum/Mean with inner > 1 (e.g. Linear d_bias
+    // sum_dim(0)).
+    if inner > 1 && (p.op == 0 || p.op == 1) {
+        let scale = if p.op == 1 {
+            1.0_f32 / (rlen as f32)
+        } else {
+            1.0_f32
+        };
+        if outer == 1 {
+            if work < 65_536 {
+                dst.fill(0.0);
+                for row in src.chunks_exact(inner) {
+                    for (acc, &v) in dst.iter_mut().zip(row) {
+                        *acc += v;
+                    }
+                }
+            } else {
+                let reduced = src
+                    .par_chunks_exact(inner)
+                    .fold(
+                        || vec![0.0_f32; inner],
+                        |mut acc, row| {
+                            for (a, &v) in acc.iter_mut().zip(row) {
+                                *a += v;
+                            }
+                            acc
+                        },
+                    )
+                    .reduce(
+                        || vec![0.0_f32; inner],
+                        |mut a, b| {
+                            for (av, bv) in a.iter_mut().zip(b) {
+                                *av += bv;
+                            }
+                            a
+                        },
+                    );
+                dst.copy_from_slice(&reduced);
+            }
+            if p.op == 1 {
+                for v in dst.iter_mut() {
+                    *v *= scale;
+                }
+            }
+            return Ok(());
+        }
+        let reduce_outer = |(o, dst_o): (usize, &mut [f32])| {
+            dst_o.fill(0.0);
+            let src_o = &src[o * rlen * inner..(o + 1) * rlen * inner];
+            for row in src_o.chunks_exact(inner) {
+                for (acc, &v) in dst_o.iter_mut().zip(row) {
+                    *acc += v;
+                }
+            }
+            if p.op == 1 {
+                for v in dst_o.iter_mut() {
+                    *v *= scale;
+                }
+            }
+        };
+        if work < CPU_PAR_THRESHOLD {
+            dst.chunks_mut(inner).enumerate().for_each(reduce_outer);
+        } else {
+            dst.par_chunks_mut(inner).enumerate().for_each(reduce_outer);
+        }
+        return Ok(());
+    }
     let eval_one = |gid: usize| -> f32 {
         let o = gid / inner;
         let i = gid % inner;
@@ -586,19 +653,25 @@ fn cpu_softmax_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
         for &v in in_row {
             rmax = rmax.max(v);
         }
-        let mut rsum = 0.0_f64;
-        for &v in in_row {
-            rsum += f64::from(v - rmax).exp();
-        }
-        let lse = f64::from(rmax) + rsum.ln();
-        let inv_sum = (1.0 / rsum) as f32;
         if log_mode {
+            let mut rsum = 0.0_f32;
+            for &v in in_row {
+                rsum += fast_exp_f32(v - rmax);
+            }
+            let lse = rmax + rsum.ln();
             for (o, &v) in out_row.iter_mut().zip(in_row) {
-                *o = (f64::from(v) - lse) as f32;
+                *o = v - lse;
             }
         } else {
+            let mut rsum = 0.0_f32;
             for (o, &v) in out_row.iter_mut().zip(in_row) {
-                *o = (v - rmax).exp() * inv_sum;
+                let e = fast_exp_f32(v - rmax);
+                *o = e;
+                rsum += e;
+            }
+            let inv_sum = 1.0_f32 / rsum;
+            for o in out_row.iter_mut() {
+                *o *= inv_sum;
             }
         }
     };

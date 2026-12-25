@@ -381,13 +381,30 @@ impl<B: Backend> PrimOps<B> {
         if total_bh == 0 || m == 0 || n == 0 {
             return Ok(());
         }
+        let nax64 = if m >= 128 && n >= 128 {
+            match (params.trans_a != 0, params.trans_b != 0) {
+                (false, false) => self.bmm_strided_nax64_nn_f32.as_ref(),
+                (false, true) => self.bmm_strided_nax64_nt_f32.as_ref(),
+                (true, false) => self.bmm_strided_nax64_tn_f32.as_ref(),
+                (true, true) => None,
+            }
+        } else {
+            None
+        };
         let nax = match (params.trans_a != 0, params.trans_b != 0) {
             (false, false) => self.bmm_strided_nax_nn_f32.as_ref(),
             (false, true) => self.bmm_strided_nax_nt_f32.as_ref(),
             (true, false) => self.bmm_strided_nax_tn_f32.as_ref(),
             (true, true) => None,
         };
-        if let Some(k_nax) = nax {
+        if let Some(k64) = nax64 {
+            cmd.set_kernel(k64)?;
+            cmd.set_buffer(0, a)?;
+            cmd.set_buffer(1, b)?;
+            cmd.set_buffer(2, c)?;
+            cmd.set_bytes(3, &params)?;
+            cmd.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), total_bh), (128, 1, 1))?;
+        } else if let Some(k_nax) = nax {
             cmd.set_kernel(k_nax)?;
             cmd.set_buffer(0, a)?;
             cmd.set_buffer(1, b)?;

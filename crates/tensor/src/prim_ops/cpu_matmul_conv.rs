@@ -41,7 +41,12 @@ fn cpu_bmm_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
         );
     };
 
-    if batch == 1 || m.saturating_mul(n).saturating_mul(k) >= 262_144 {
+    // On macOS Apple Accelerate, `cblas_sgemm` drives the shared AMX matrix coprocessor and
+    // GCD threadpool internally; nesting it inside `rayon::par_chunks_mut` causes severe AMX
+    // contention. Only fan out across Rayon when using pure-Rust `faer` or tiny sub-AMX shapes.
+    let single_macs = m.saturating_mul(n).saturating_mul(k);
+    let serial_blas = cfg!(target_os = "macos") && single_macs >= 2_048;
+    if batch == 1 || serial_blas || single_macs >= 262_144 {
         for (bi, c_slice) in c.chunks_mut(c_stride).enumerate() {
             run_one(bi, c_slice);
         }
@@ -61,18 +66,20 @@ fn cpu_bmm_nt_bias_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let bias = args.buffer_slice::<f32>(2, n)?;
     let c = args.buffer_mut_slice::<f32>(3, m * n)?;
     sgemm_f32(false, true, m, n, k, p.alpha, a, b, 0.0, c);
-    if m * n < CPU_PAR_THRESHOLD {
+    if m * n < 131_072 {
         for row in c.chunks_mut(n) {
             for (o, &bv) in row.iter_mut().zip(bias) {
                 *o += bv;
             }
         }
     } else {
-        c.par_chunks_mut(n).for_each(|row| {
-            for (o, &bv) in row.iter_mut().zip(bias) {
-                *o += bv;
-            }
-        });
+        c.par_chunks_mut(n)
+            .with_min_len((16_384 / n.max(1)).max(16))
+            .for_each(|row| {
+                for (o, &bv) in row.iter_mut().zip(bias) {
+                    *o += bv;
+                }
+            });
     }
     Ok(())
 }
@@ -109,6 +116,7 @@ fn cpu_bmm_strided_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
     let c = args.buffer_mut_slice::<f32>(2, c_len)?;
 
     let per_head_macs = m.saturating_mul(n).saturating_mul(k);
+    let serial_blas = cfg!(target_os = "macos") && per_head_macs >= 524_288;
     if c_hs == m * n && c_rs == n && c_bs == heads * c_hs {
         // Output is `[B, H, M, N]` — every `(b, h)` slice is disjoint!
         let run_bh = |(bh, c_slice): (usize, &mut [f32])| {
@@ -132,7 +140,7 @@ fn cpu_bmm_strided_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
                 c_rs,
             );
         };
-        if per_head_macs >= 262_144 {
+        if serial_blas || per_head_macs >= 262_144 {
             c[..batch * heads * c_hs]
                 .chunks_mut(c_hs)
                 .enumerate()
@@ -167,7 +175,7 @@ fn cpu_bmm_strided_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
                 );
             }
         };
-        if batch == 1 || per_head_macs >= 262_144 {
+        if batch == 1 || serial_blas || per_head_macs >= 262_144 {
             c[..batch * c_bs]
                 .chunks_mut(c_bs)
                 .enumerate()
