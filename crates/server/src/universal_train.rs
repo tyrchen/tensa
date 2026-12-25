@@ -235,7 +235,7 @@ pub fn run_imported_training(
         ComputeDeviceKind::Cuda => {
             #[cfg(feature = "cuda")]
             {
-                let ctx = tensa::cuda::CudaContext::new(0).map_err(|e| e.to_string())?;
+                let ctx = tensa::cuda::CudaContext::with_ordinal(0).map_err(|e| e.to_string())?;
                 let dev = Device::new(Arc::new(ctx)).map_err(|e| e.to_string())?;
                 execute_on_device(&dev, "cuda", program, req)
             }
@@ -246,7 +246,7 @@ pub fn run_imported_training(
         }
         ComputeDeviceKind::Auto => {
             #[cfg(feature = "cuda")]
-            if let Ok(ctx) = tensa::cuda::CudaContext::new(0)
+            if let Ok(ctx) = tensa::cuda::CudaContext::with_ordinal(0)
                 && let Ok(dev) = Device::new(Arc::new(ctx))
             {
                 return execute_on_device(&dev, "cuda", program, req);
