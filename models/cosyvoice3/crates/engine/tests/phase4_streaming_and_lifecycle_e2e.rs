@@ -819,4 +819,76 @@ fn bistream_session_lifecycle_interleaving_and_cross_session_isolation() {
             "cross-session drift detected: {x} vs {y}"
         );
     }
+
+    // 4. Incremental callback forwarding (`push_text_with` / `finish_with`) aborts immediately
+    // on slow consumer without synthesizing the remainder of the utterance.
+    let prof_d = make_profile(&cfg, "voice_d", 0.1);
+    let mut sess_d = BiStreamSession::open(&engine, prof_d, None, None, None, 123).expect("open d");
+    let mut seen_during_push = 0usize;
+    sess_d
+        .push_text_with(
+            &engine,
+            "hello world fast stream hello world fast stream",
+            &cancel,
+            |chunk| {
+                assert_eq!(chunk.chunk_index, seen_during_push);
+                seen_during_push += 1;
+                std::ops::ControlFlow::Break(CloseReason::SlowConsumer)
+            },
+        )
+        .expect("push_text_with break");
+    if seen_during_push > 0 {
+        assert_eq!(
+            sess_d.phase(),
+            SessionPhase::Closed(CloseReason::SlowConsumer)
+        );
+        assert!(matches!(
+            sess_d.finish(&engine, &cancel),
+            Err(CosyVoice3Error::SessionState(_))
+        ));
+    } else {
+        // If no chunk emitted during push_text, abort on the very first chunk during finish_with.
+        let mut seen_during_finish = 0usize;
+        let _ = sess_d
+            .finish_with(&engine, &cancel, |_chunk| {
+                seen_during_finish += 1;
+                std::ops::ControlFlow::Break(CloseReason::SlowConsumer)
+            })
+            .expect("finish_with break");
+        assert_eq!(seen_during_finish, 1);
+        assert_eq!(
+            sess_d.phase(),
+            SessionPhase::Closed(CloseReason::SlowConsumer)
+        );
+    }
+
+    // 5. CPU HiFT streaming same-interval overlap-add conserves exact sample count across chunks.
+    let mel = det_vec(4242, 6 * 80, 0.2);
+    let offline = engine
+        .hift_synthesize(&mel, 6, true, None)
+        .expect("offline hift");
+    for splits in [&[3usize, 3][..], &[2, 2, 2][..], &[1, 5][..]] {
+        let mut st = tensa_cosyvoice3::HiFtStreamState::new(cfg.hifigan.nb_harmonics + 1);
+        let mut total_streamed = 0usize;
+        let mut cursor = 0usize;
+        for (i, &n) in splits.iter().enumerate() {
+            let finalize = i + 1 == splits.len();
+            let pcm = engine
+                .hift_synthesize(
+                    &mel[cursor * 80..(cursor + n) * 80],
+                    n,
+                    finalize,
+                    Some(&mut st),
+                )
+                .expect("stream hift");
+            total_streamed += pcm.len();
+            cursor += n;
+        }
+        assert_eq!(
+            total_streamed,
+            offline.len(),
+            "CPU HiFT streaming lost or added samples for splits {splits:?}"
+        );
+        assert!(st.overlap_tail.is_empty() && st.overlap_mel.is_empty());
+    }
 }

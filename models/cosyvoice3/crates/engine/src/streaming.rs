@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    ops::ControlFlow,
     sync::atomic::{AtomicBool, Ordering},
     time::Instant,
 };
@@ -19,7 +20,7 @@ use crate::{
         ENDOFPROMPT_MARKER, PromptTemplate, ValidatedInstruct, ValidatedText, normalize_text,
     },
     hift::HiFtStreamState,
-    lm::{HARD_MAX_SPEECH_TOKENS, LmKvCache, ras_sampling},
+    lm::{HARD_MAX_SPEECH_TOKENS, LmKvCache, compute_speech_token_bounds, ras_sampling},
     voice_cache::VoiceProfile,
 };
 
@@ -261,8 +262,13 @@ impl BiStreamSession {
         }
     }
 
-    /// Feeds an incremental text delta into the bi-streaming session and returns any ready 24 kHz
-    /// [`AudioChunk`]s (respecting `mix_ratio = [5, 15]` and `pre_lookahead_len = 3`).
+    /// Feeds an incremental text delta into the bi-streaming session and invokes `on_chunk`
+    /// immediately as each 24 kHz [`AudioChunk`] is synthesized (respecting `mix_ratio = [5, 15]`
+    /// and `pre_lookahead_len = 3`).
+    ///
+    /// Returning [`ControlFlow::Break(reason)`] from `on_chunk` aborts synthesis immediately,
+    /// releases all KV/HiFT buffers, and transitions the session to
+    /// [`SessionPhase::Closed(reason)`].
     ///
     /// Rejects `<|endofprompt|>` injection without corrupting an active session.
     ///
@@ -271,12 +277,16 @@ impl BiStreamSession {
     /// Returns [`CosyVoice3Error::SessionState`] if the session is draining or closed,
     /// [`CosyVoice3Error::Validation`] on forbidden control injection, or
     /// [`CosyVoice3Error::Cancelled`] if `cancel` fires.
-    pub fn push_text(
+    pub fn push_text_with<F>(
         &mut self,
         engine: &CosyVoice3Engine,
         delta: &str,
         cancel: &AtomicBool,
-    ) -> Result<Vec<AudioChunk>> {
+        mut on_chunk: F,
+    ) -> Result<()>
+    where
+        F: FnMut(AudioChunk) -> ControlFlow<CloseReason>,
+    {
         if delta.contains(ENDOFPROMPT_MARKER) || delta.contains('\0') {
             return Err(CosyVoice3Error::validation(
                 "text_delta",
@@ -301,11 +311,16 @@ impl BiStreamSession {
             }
         };
 
-        let result = self.step_text_delta(engine, &mut active, delta, cancel);
+        let result = self.step_text_delta(engine, &mut active, delta, cancel, &mut on_chunk);
         match result {
-            Ok(chunks) => {
+            Ok(ControlFlow::Continue(())) => {
                 self.state = InnerState::Streaming(active);
-                Ok(chunks)
+                Ok(())
+            }
+            Ok(ControlFlow::Break(reason)) => {
+                active.clear_buffers();
+                self.state = InnerState::Closed(reason);
+                Ok(())
             }
             Err(CosyVoice3Error::Cancelled) => {
                 active.clear_buffers();
@@ -320,16 +335,45 @@ impl BiStreamSession {
         }
     }
 
-    fn step_text_delta(
+    /// Feeds an incremental text delta into the bi-streaming session and collects any ready
+    /// 24 kHz [`AudioChunk`]s.
+    ///
+    /// For real-time low-latency forwarding while synthesis is still running, prefer
+    /// [`Self::push_text_with`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error::SessionState`] if the session is draining or closed,
+    /// [`CosyVoice3Error::Validation`] on forbidden control injection, or
+    /// [`CosyVoice3Error::Cancelled`] if `cancel` fires.
+    pub fn push_text(
+        &mut self,
+        engine: &CosyVoice3Engine,
+        delta: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<AudioChunk>> {
+        let mut chunks = Vec::new();
+        self.push_text_with(engine, delta, cancel, |chunk| {
+            chunks.push(chunk);
+            ControlFlow::Continue(())
+        })?;
+        Ok(chunks)
+    }
+
+    fn step_text_delta<F>(
         &self,
         engine: &CosyVoice3Engine,
         st: &mut ActiveState,
         delta: &str,
         cancel: &AtomicBool,
-    ) -> Result<Vec<AudioChunk>> {
+        on_chunk: &mut F,
+    ) -> Result<ControlFlow<CloseReason>>
+    where
+        F: FnMut(AudioChunk) -> ControlFlow<CloseReason>,
+    {
         let trimmed = delta.trim();
         if trimmed.is_empty() {
-            return Ok(Vec::new());
+            return Ok(ControlFlow::Continue(()));
         }
         let new_bytes = st.total_text_bytes.saturating_add(delta.len());
         if new_bytes > crate::frontend::MAX_TEXT_BYTES {
@@ -368,7 +412,6 @@ impl BiStreamSession {
             }
         }
 
-        let mut chunks = Vec::new();
         while st.prompt_speech_rem.is_empty() && st.speech_tokens.len() < HARD_MAX_SPEECH_TOKENS {
             if st.awaiting_text {
                 if st.text_cache.len() < mix_t * d {
@@ -416,21 +459,19 @@ impl BiStreamSession {
                     hit_terminal = true;
                     break;
                 }
-                if let Some(chunk) = Self::maybe_emit_chunk(engine, st, false)? {
-                    chunks.push(chunk);
+                if let Some(chunk) = Self::maybe_emit_chunk(engine, st, false)?
+                    && let ControlFlow::Break(reason) = on_chunk(chunk)
+                {
+                    return Ok(ControlFlow::Break(reason));
                 }
             }
             if hit_terminal {
                 break;
             }
         }
-        Ok(chunks)
+        Ok(ControlFlow::Continue(()))
     }
 
-    /// Signals end-of-text, flushes residual tokens + `task_id`, decodes until EOS, emits final
-    /// audio chunks, and closes the session releasing all buffers.
-    ///
-    /// # Errors
     /// Explicitly transitions the session into [`SessionPhase::Draining`] upon end-of-text,
     /// rejecting any further [`Self::push_text`] deltas while allowing [`Self::finish`] to flush.
     ///
@@ -454,18 +495,26 @@ impl BiStreamSession {
         }
     }
 
-    /// Signals end-of-text, flushes residual tokens + `task_id`, decodes until EOS, emits final
-    /// audio chunks, and closes the session releasing all buffers.
+    /// Signals end-of-text, flushes residual tokens + `task_id`, decodes until EOS, invokes
+    /// `on_chunk` immediately for each drained audio chunk, and closes the session releasing all
+    /// buffers.
+    ///
+    /// Returning [`ControlFlow::Break(reason)`] from `on_chunk` aborts drain immediately and
+    /// closes the session with `reason`.
     ///
     /// # Errors
     ///
     /// Returns [`CosyVoice3Error::SessionState`] if already closed or
     /// [`CosyVoice3Error::Cancelled`].
-    pub fn finish(
+    pub fn finish_with<F>(
         &mut self,
         engine: &CosyVoice3Engine,
         cancel: &AtomicBool,
-    ) -> Result<(Vec<AudioChunk>, SynthesisStats)> {
+        mut on_chunk: F,
+    ) -> Result<SynthesisStats>
+    where
+        F: FnMut(AudioChunk) -> ControlFlow<CloseReason>,
+    {
         let taken = std::mem::replace(&mut self.state, InnerState::Closed(CloseReason::Error));
         let mut st = match taken {
             InnerState::Ready(st) | InnerState::Streaming(st) | InnerState::Draining(st) => st,
@@ -489,24 +538,11 @@ impl BiStreamSession {
             st.lm_input.extend_from_slice(lm.speech_embed(sid)?);
         }
 
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )]
-        let max_total = (((st.total_text_tokens.max(1) as f32) * st.sampling.max_token_text_ratio)
-            .ceil() as usize)
-            .clamp(1, HARD_MAX_SPEECH_TOKENS);
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )]
-        let min_total =
-            ((st.total_text_tokens as f32) * st.sampling.min_token_text_ratio).max(0.0) as usize;
+        let (min_total, max_total) =
+            compute_speech_token_bounds(st.total_text_tokens, &st.sampling);
 
-        let mut chunks = Vec::new();
         let mut hit_eos = false;
+        let mut abort_reason: Option<CloseReason> = None;
         while st.speech_tokens.len() < max_total {
             if cancel.load(Ordering::Acquire) {
                 st.clear_buffers();
@@ -530,16 +566,21 @@ impl BiStreamSession {
             }
             st.speech_tokens.push(top_id);
             st.lm_input = lm.speech_embed(top_id)?.to_vec();
-            if let Some(chunk) = Self::maybe_emit_chunk(engine, &mut st, false)? {
-                chunks.push(chunk);
+            if let Some(chunk) = Self::maybe_emit_chunk(engine, &mut st, false)?
+                && let ControlFlow::Break(reason) = on_chunk(chunk)
+            {
+                abort_reason = Some(reason);
+                break;
             }
         }
         st.truncated = !hit_eos;
 
-        if !st.speech_tokens.is_empty()
+        if abort_reason.is_none()
+            && !st.speech_tokens.is_empty()
             && let Some(final_chunk) = Self::maybe_emit_chunk(engine, &mut st, true)?
+            && let ControlFlow::Break(reason) = on_chunk(final_chunk)
         {
-            chunks.push(final_chunk);
+            abort_reason = Some(reason);
         }
 
         let elapsed_ms = st.started_at.elapsed().as_secs_f64() * 1_000.0;
@@ -561,7 +602,29 @@ impl BiStreamSession {
         };
 
         st.clear_buffers();
-        self.state = InnerState::Closed(CloseReason::Completed);
+        self.state = InnerState::Closed(abort_reason.unwrap_or(CloseReason::Completed));
+        Ok(stats)
+    }
+
+    /// Signals end-of-text, flushes residual tokens + `task_id`, decodes until EOS, collects
+    /// drained audio chunks, and closes the session releasing all buffers.
+    ///
+    /// For real-time low-latency forwarding during drain, prefer [`Self::finish_with`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error::SessionState`] if already closed or
+    /// [`CosyVoice3Error::Cancelled`].
+    pub fn finish(
+        &mut self,
+        engine: &CosyVoice3Engine,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<AudioChunk>, SynthesisStats)> {
+        let mut chunks = Vec::new();
+        let stats = self.finish_with(engine, cancel, |chunk| {
+            chunks.push(chunk);
+            ControlFlow::Continue(())
+        })?;
         Ok((chunks, stats))
     }
 
@@ -617,6 +680,7 @@ impl BiStreamSession {
                 Some(&mut st.hift_state),
             )?
         } else {
+            st.hift_state.overlap_mel.clear();
             std::mem::take(&mut st.hift_state.overlap_tail)
         };
 

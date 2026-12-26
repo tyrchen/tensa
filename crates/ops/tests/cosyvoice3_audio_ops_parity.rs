@@ -4,10 +4,7 @@
 
 use std::collections::HashMap;
 
-use tensa_ops::{
-    AudioInferAdaLnZeroParams, AudioInferCausalConv1dParams, AudioInferChunkCausalSdpaParams,
-    AudioInferNsfSineParams, CAMP_EMB_DIM, CAMP_FEAT_DIM, CampPlus, CampTensor, campplus_fbank,
-};
+use tensa_ops::{CAMP_EMB_DIM, CAMP_FEAT_DIM, CampPlus, CampTensor, campplus_fbank};
 
 struct DualCampMaps {
     pt: HashMap<String, CampTensor>,
@@ -396,9 +393,11 @@ mod metal_parity {
 
     use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, Result};
     use tensa_metal::MetalContext;
-    use tensa_ops::{ActivationDType, SharedAudioInferOps, SharedOpsLibrary};
-
-    use super::*;
+    use tensa_ops::{
+        ActivationDType, AudioInferAdaLnZeroParams, AudioInferCausalConv1dParams,
+        AudioInferChunkCausalSdpaParams, AudioInferNsfSineParams, SharedAudioInferOps,
+        SharedOpsLibrary,
+    };
 
     fn make_ops() -> Result<(Arc<MetalContext>, SharedAudioInferOps<MetalContext>)> {
         let ctx = Arc::new(MetalContext::new()?);

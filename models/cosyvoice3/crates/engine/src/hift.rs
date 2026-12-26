@@ -39,11 +39,15 @@ struct F0PredictorWeights {
 /// Persistent streaming phase & overlap state across causal HiFT chunks (`clade:DES-526` §6.2).
 #[derive(Debug, Clone)]
 pub struct HiFtStreamState {
-    /// Accumulated per-harmonic phase (in cycles `[0, 1)`) for seamless cross-chunk continuity.
+    /// Accumulated per-harmonic phase (in cycles `[0, 1)`) at the start of the next uncommitted
+    /// frame for seamless cross-chunk continuity.
     pub phase_cycles: Vec<f64>,
-    /// Trailing PCM tail samples from the previous chunk for Hann cross-fade (`~4 ms = 96`
-    /// samples).
+    /// Trailing 1-frame PCM waveform (`upsample_scale` samples) from the previous nonfinal chunk,
+    /// cross-faded against the re-synthesized same time interval at the start of the next chunk.
     pub overlap_tail: Vec<f32>,
+    /// Trailing 1 mel frame (`in_channels` floats) from the previous nonfinal chunk prepended to
+    /// the next chunk so cross-fading blends identical time intervals with real lookahead context.
+    pub overlap_mel: Vec<f32>,
     /// Persistent PRNG state for NSF excitation noise across streaming chunks.
     pub prng_state: u64,
     /// Per-layer causal `Conv1d` history buffers (`layer_key -> [C_in, cache_len]`) for seamless
@@ -60,6 +64,7 @@ impl HiFtStreamState {
         Self {
             phase_cycles: vec![0.0_f64; n_harmonics],
             overlap_tail: Vec::new(),
+            overlap_mel: Vec::new(),
             prng_state: Self::INITIAL_PRNG_SEED,
             conv_caches: std::collections::HashMap::new(),
         }
@@ -70,6 +75,7 @@ impl HiFtStreamState {
     pub fn reset(&mut self) {
         self.phase_cycles.fill(0.0);
         self.overlap_tail.clear();
+        self.overlap_mel.clear();
         self.prng_state = Self::INITIAL_PRNG_SEED;
         self.conv_caches.clear();
     }
@@ -262,39 +268,57 @@ impl CausalHiFTGenerator {
         finalize: bool,
         mut stream_state: Option<&mut HiFtStreamState>,
     ) -> Result<Vec<f32>> {
-        if n_frames == 0 || mel_t80.len() != n_frames.saturating_mul(self.cfg.in_channels) {
+        let in_ch = self.cfg.in_channels;
+        if n_frames == 0 || mel_t80.len() != n_frames.saturating_mul(in_ch) {
             return Err(CosyVoice3Error::validation(
                 "mel",
-                format!(
-                    "expected [{}, {}], got len={}",
-                    n_frames,
-                    self.cfg.in_channels,
-                    mel_t80.len()
-                ),
+                format!("expected [{n_frames}, {in_ch}], got len={}", mel_t80.len()),
             ));
         }
-        // Transpose [T, 80] -> channel-major [80, T]
-        let mut mel_ct = vec![0.0_f32; self.cfg.in_channels * n_frames];
+
+        let ups_prod: usize = self.cfg.upsample_rates.iter().product();
+        let upsample_scale = ups_prod * self.cfg.istft_hop_len;
+        let has_prev_overlap = stream_state.as_ref().is_some_and(|st| {
+            st.overlap_mel.len() == in_ch && st.overlap_tail.len() == upsample_scale
+        });
+        let total_frames = n_frames + usize::from(has_prev_overlap);
+        let commit_frames = if stream_state.is_some() && !finalize {
+            total_frames.saturating_sub(1)
+        } else {
+            total_frames
+        };
+
+        // Transpose [total_frames, in_ch] -> channel-major [in_ch, total_frames]
+        let mut mel_ct = vec![0.0_f32; in_ch * total_frames];
+        if has_prev_overlap && let Some(st) = stream_state.as_ref() {
+            for c in 0..in_ch {
+                mel_ct[c * total_frames] = st.overlap_mel[c];
+            }
+        }
+        let dst_offset = usize::from(has_prev_overlap);
         for t in 0..n_frames {
-            for c in 0..self.cfg.in_channels {
-                mel_ct[c * n_frames + t] = mel_t80[t * self.cfg.in_channels + c];
+            for c in 0..in_ch {
+                mel_ct[c * total_frames + dst_offset + t] = mel_t80[t * in_ch + c];
             }
         }
 
         // 1. FP64 F0 prediction (upstream explicitly notes FP64 prevents phase drift!)
-        let f0 = self.predict_f0_fp64(&mel_ct, n_frames);
+        let f0 = self.predict_f0_fp64(&mel_ct, total_frames);
 
         // 2. SourceModuleHnNSF (SineGen2) -> 24 kHz excitation waveform
-        let ups_prod: usize = self.cfg.upsample_rates.iter().product();
-        let upsample_scale = ups_prod * self.cfg.istft_hop_len;
-        let source = self.generate_nsf_source(&f0, upsample_scale, stream_state.as_deref_mut());
+        let source = self.generate_nsf_source(
+            &f0,
+            upsample_scale,
+            commit_frames,
+            stream_state.as_deref_mut(),
+        );
 
         // 3. STFT(source, n_fft=16, hop=4) -> [18, T_stft]
         let (s_stft, s_frames) = self.stft_1d(&source);
 
         // 4. Causal conv_pre (right-pad lookahead)
-        let mut x = causal_conv1d_ct(&mel_ct, n_frames, &self.conv_pre, 1, true);
-        let mut cur_t = n_frames;
+        let mut x = causal_conv1d_ct(&mel_ct, total_frames, &self.conv_pre, 1, true);
+        let mut cur_t = total_frames;
         let mut cur_ch = self.cfg.base_channels;
 
         // 5. Upsample stages + source fusion + MRF Snake ResBlocks
@@ -368,22 +392,26 @@ impl CausalHiFTGenerator {
             *s = s.clamp(-self.cfg.audio_limit, self.cfg.audio_limit);
         }
 
-        // Optional 4 ms Hann cross-fade across streaming chunk boundaries to prevent clicks
+        // Genuine same-time-interval 4 ms Hann cross-fade over the 1-frame overlap region so
+        // chunk boundaries remain seamless without dropping or time-compressing samples.
         if let Some(st) = stream_state {
             const FADE_SAMPLES: usize = 96; // 4 ms @ 24 kHz
-            if !st.overlap_tail.is_empty() && wav.len() >= st.overlap_tail.len() {
-                let n = st.overlap_tail.len();
-                for (i, &prev) in st.overlap_tail.iter().enumerate() {
+            if has_prev_overlap {
+                let prev_tail = std::mem::take(&mut st.overlap_tail);
+                let fade = FADE_SAMPLES.min(prev_tail.len()).min(wav.len());
+                for (i, &prev) in prev_tail.iter().enumerate().take(fade) {
                     #[allow(clippy::cast_precision_loss)]
                     let alpha = 0.5_f32
-                        * (1.0_f32 - (std::f32::consts::PI * (i as f32) / (n as f32)).cos());
+                        * (1.0_f32 - (std::f32::consts::PI * (i as f32) / (fade as f32)).cos());
                     wav[i] = prev * (1.0 - alpha) + wav[i] * alpha;
                 }
             }
             if finalize {
                 st.overlap_tail.clear();
-            } else if wav.len() > FADE_SAMPLES {
-                let split = wav.len() - FADE_SAMPLES;
+                st.overlap_mel.clear();
+            } else {
+                st.overlap_mel = mel_t80[(n_frames - 1) * in_ch..n_frames * in_ch].to_vec();
+                let split = wav.len().saturating_sub(upsample_scale);
                 st.overlap_tail = wav.split_off(split);
             }
         }
@@ -420,6 +448,7 @@ impl CausalHiFTGenerator {
         &self,
         f0_frames: &[f64],
         upsample_scale: usize,
+        commit_frames: usize,
         stream_state: Option<&mut HiFtStreamState>,
     ) -> Vec<f32> {
         let n_frames = f0_frames.len();
@@ -438,22 +467,15 @@ impl CausalHiFTGenerator {
             .as_ref()
             .map_or(HiFtStreamState::INITIAL_PRNG_SEED, |st| st.prng_state);
 
-        let mut next_gauss = || -> f64 {
-            let mut next_u = || -> f64 {
-                prng ^= prng >> 12;
-                prng ^= prng << 25;
-                prng ^= prng >> 27;
-                let bits = (prng.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 40;
-                ((bits as f64) + 1.0) / (f64::from(1u32 << 24) + 2.0)
-            };
-            let u1 = next_u().max(1e-12);
-            let u2 = next_u();
-            (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
-        };
-
+        let mut saved_phase = phase.clone();
+        let mut saved_prng = prng;
         let mut source = vec![0.0_f32; total];
         let inv_up = 1.0_f64 / (upsample_scale as f64);
         for (fr, &f0_cur) in f0_frames.iter().enumerate() {
+            if fr == commit_frames {
+                saved_phase.clone_from(&phase);
+                saved_prng = prng;
+            }
             let f0_next = f0_frames[(fr + 1).min(n_frames.saturating_sub(1))];
             for sub in 0..upsample_scale {
                 let frac = (sub as f64) * inv_up;
@@ -466,15 +488,20 @@ impl CausalHiFTGenerator {
                     let freq = f0 * ((h + 1) as f64);
                     phase[h] = (phase[h] + freq / sr) % 1.0;
                     let sine = (2.0 * PI * phase[h]).sin() * alpha;
-                    let val = sine * uv + noise_amp * next_gauss();
+                    let g = next_gauss_f64(&mut prng);
+                    let val = sine * uv + noise_amp * g;
                     lin += val * f64::from(self.source_linear_w[h]);
                 }
                 source[s_idx] = lin.tanh() as f32;
             }
         }
+        if commit_frames >= n_frames {
+            saved_phase = phase;
+            saved_prng = prng;
+        }
         if let Some(st) = stream_state {
-            st.phase_cycles = phase;
-            st.prng_state = prng;
+            st.phase_cycles = saved_phase;
+            st.prng_state = saved_prng;
         }
         source
     }
@@ -553,6 +580,20 @@ impl CausalHiFTGenerator {
         }
         wav
     }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn next_gauss_f64(prng: &mut u64) -> f64 {
+    let mut next_u = || -> f64 {
+        *prng ^= *prng >> 12;
+        *prng ^= *prng << 25;
+        *prng ^= *prng >> 27;
+        let bits = prng.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
+        ((bits as f64) + 1.0) / (f64::from(1u32 << 24) + 2.0)
+    };
+    let u1 = next_u().max(1e-12);
+    let u2 = next_u();
+    (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
 }
 
 fn forward_resblock(x: &[f32], ch: usize, t: usize, rb: &ResBlockWeights) -> Vec<f32> {

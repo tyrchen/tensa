@@ -240,28 +240,57 @@ impl<B: Backend> GpuCausalHiFT<B> {
             ));
         }
 
-        let mut mel_ct = vec![0.0_f32; in_ch * n_frames];
+        let upsample_prod: usize = self.cfg.upsample_rates.iter().product();
+        let upsample_scale = upsample_prod * self.cfg.istft_hop_len;
+        let has_prev_overlap = stream_state.as_ref().is_some_and(|st| {
+            st.overlap_mel.len() == in_ch && st.overlap_tail.len() == upsample_scale
+        });
+        let total_frames = n_frames + usize::from(has_prev_overlap);
+        let commit_frames = if stream_state.is_some() && !finalize {
+            total_frames.saturating_sub(1)
+        } else {
+            total_frames
+        };
+
+        let mut mel_ct = vec![0.0_f32; in_ch * total_frames];
+        if has_prev_overlap && let Some(st) = stream_state.as_ref() {
+            for c in 0..in_ch {
+                mel_ct[c * total_frames] = st.overlap_mel[c];
+            }
+        }
+        let dst_offset = usize::from(has_prev_overlap);
         for t in 0..n_frames {
             for c in 0..in_ch {
-                mel_ct[c * n_frames + t] = mel_tc[t * in_ch + c];
+                mel_ct[c * total_frames + dst_offset + t] = mel_tc[t * in_ch + c];
             }
         }
 
         // 1. FP64 F0 predictor (exact pitch precision)
-        let f0_frames = self.predict_f0_fp64(&mel_ct, n_frames);
+        let f0_frames = self.predict_f0_fp64(&mel_ct, total_frames);
 
         // 2. GPU NSF harmonic excitation (`audio_infer_nsf_sine_source_f32`)
-        let upsample_prod: usize = self.cfg.upsample_rates.iter().product();
-        let upsample_scale = upsample_prod * self.cfg.istft_hop_len;
-        let source_wav =
-            self.generate_nsf_source_gpu(&f0_frames, upsample_scale, stream_state.as_deref_mut())?;
+        let source_wav = self.generate_nsf_source_gpu(
+            &f0_frames,
+            upsample_scale,
+            commit_frames,
+            stream_state.as_deref_mut(),
+        )?;
 
         // 3. Centered STFT(n_fft=16, hop=4) -> [n_fft + 2, n_stft_frames]
         let (s_stft, n_stft) = self.stft_1d(&source_wav);
 
         // 4. GPU `conv_pre` (right-pad lookahead)
-        let mut x = self.run_gpu_conv1d(&self.conv_pre, &mel_ct, n_frames, 1, true, None)?;
-        let mut cur_t = n_frames;
+        let mut x = self.run_gpu_conv1d(
+            &self.conv_pre,
+            &mel_ct,
+            total_frames,
+            commit_frames,
+            1,
+            true,
+            None,
+        )?;
+        let mut cur_t = total_frames;
+        let mut cur_commit_t = commit_frames;
         let num_kernels = self.cfg.resblock_kernel_sizes.len();
 
         // 5. Upsample stages (`NearestUpsample + GPU CausalConv1d + source fusion + GPU MRF`)
@@ -273,6 +302,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
             }
             let cur_ch = self.cfg.base_channels >> i;
             let up_t = cur_t * rate;
+            let up_commit_t = cur_commit_t * rate;
             let mut up_x = vec![0.0_f32; cur_ch * up_t];
             for c in 0..cur_ch {
                 let src = &x[c * cur_t..(c + 1) * cur_t];
@@ -289,21 +319,25 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 &self.ups[i],
                 &up_x,
                 up_t,
+                up_commit_t,
                 1,
                 false,
                 stream_state.as_deref_mut().map(|s| (s, up_key.as_str())),
             )?;
             cur_t = up_t;
+            cur_commit_t = up_commit_t;
 
             // Source branch fusion
             let (ref s_down, d_stride) = self.source_downs[i];
             let s_d = causal_conv1d_downsample_ct(&s_stft, n_stft, s_down, d_stride);
             let s_t = s_d.len() / next_ch;
+            let s_commit_t = cur_commit_t.min(s_t);
             let s_rb = self.run_gpu_resblock(
                 &self.source_resblocks[i],
                 &s_d,
                 next_ch,
                 s_t,
+                s_commit_t,
                 &format!("srb.{i}"),
                 stream_state.as_deref_mut(),
             )?;
@@ -323,6 +357,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
                     &x,
                     next_ch,
                     cur_t,
+                    cur_commit_t,
                     &format!("rb.{rb_idx}"),
                     stream_state.as_deref_mut(),
                 )?;
@@ -338,7 +373,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
             x = acc;
         }
 
-        // 6. Final LeakyReLU(0.01) -> GPU `conv_post` -> iSTFT -> clamp + 4 ms Hann cross-fade
+        // 6. Final LeakyReLU(0.01) -> GPU `conv_post` -> iSTFT -> clamp + same-interval cross-fade
         for v in &mut x {
             if *v < 0.0 {
                 *v *= 0.01;
@@ -348,6 +383,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
             &self.conv_post,
             &x,
             cur_t,
+            cur_commit_t,
             1,
             false,
             stream_state.as_deref_mut().map(|s| (s, "conv_post")),
@@ -371,19 +407,22 @@ impl<B: Backend> GpuCausalHiFT<B> {
 
         if let Some(st) = stream_state {
             const FADE_SAMPLES: usize = 96; // 4 ms @ 24 kHz
-            if !st.overlap_tail.is_empty() && wav.len() >= st.overlap_tail.len() {
-                let n = st.overlap_tail.len();
-                for (i, &prev) in st.overlap_tail.iter().enumerate() {
+            if has_prev_overlap {
+                let prev_tail = std::mem::take(&mut st.overlap_tail);
+                let fade = FADE_SAMPLES.min(prev_tail.len()).min(wav.len());
+                for (i, &prev) in prev_tail.iter().enumerate().take(fade) {
                     #[allow(clippy::cast_precision_loss)]
                     let alpha = 0.5_f32
-                        * (1.0_f32 - (std::f32::consts::PI * (i as f32) / (n as f32)).cos());
+                        * (1.0_f32 - (std::f32::consts::PI * (i as f32) / (fade as f32)).cos());
                     wav[i] = prev * (1.0 - alpha) + wav[i] * alpha;
                 }
             }
             if finalize {
                 st.overlap_tail.clear();
-            } else if wav.len() > FADE_SAMPLES {
-                let split = wav.len() - FADE_SAMPLES;
+                st.overlap_mel.clear();
+            } else {
+                st.overlap_mel = mel_tc[(n_frames - 1) * in_ch..n_frames * in_ch].to_vec();
+                let split = wav.len().saturating_sub(upsample_scale);
                 st.overlap_tail = wav.split_off(split);
             }
         }
@@ -391,11 +430,13 @@ impl<B: Backend> GpuCausalHiFT<B> {
         Ok(wav)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_gpu_conv1d(
         &self,
         conv: &GpuConv1d<B>,
         x_ct: &[f32],
         seq_len: usize,
+        commit_len: usize,
         dilation: usize,
         right_pad: bool,
         stream_cache: Option<(&mut HiFtStreamState, &str)>,
@@ -431,30 +472,34 @@ impl<B: Backend> GpuCausalHiFT<B> {
         )?;
         batch.commit_and_wait()?;
 
-        // Persist trailing `need_cache` input samples per channel into `HiFtStreamState`.
+        // Persist trailing `need_cache` input samples ending at `commit_len` per channel into
+        // `HiFtStreamState` so the next chunk resumes exactly at the start of the overlap frame.
+        let commit_len = commit_len.min(seq_len);
         if need_cache > 0
+            && commit_len > 0
             && let Some((st, key)) = stream_cache
         {
             let cin = conv.c_in();
             let mut next_cache = vec![0.0_f32; cin * need_cache];
-            if seq_len >= need_cache {
-                let start = seq_len - need_cache;
+            if commit_len >= need_cache {
+                let start = commit_len - need_cache;
                 for c in 0..cin {
                     next_cache[c * need_cache..(c + 1) * need_cache]
-                        .copy_from_slice(&x_ct[c * seq_len + start..c * seq_len + seq_len]);
+                        .copy_from_slice(&x_ct[c * seq_len + start..c * seq_len + commit_len]);
                 }
             } else {
-                let keep = need_cache - seq_len;
+                let keep = need_cache - commit_len;
                 let prev_opt = st.conv_caches.get(key).cloned();
                 for c in 0..cin {
                     if let Some(ref prev) = prev_opt
                         && prev.len() == cin * need_cache
                     {
-                        next_cache[c * need_cache..c * need_cache + keep]
-                            .copy_from_slice(&prev[c * need_cache + seq_len..(c + 1) * need_cache]);
+                        next_cache[c * need_cache..c * need_cache + keep].copy_from_slice(
+                            &prev[c * need_cache + commit_len..(c + 1) * need_cache],
+                        );
                     }
                     next_cache[c * need_cache + keep..(c + 1) * need_cache]
-                        .copy_from_slice(&x_ct[c * seq_len..(c + 1) * seq_len]);
+                        .copy_from_slice(&x_ct[c * seq_len..c * seq_len + commit_len]);
                 }
             }
             st.conv_caches.insert(key.to_owned(), next_cache);
@@ -463,12 +508,14 @@ impl<B: Backend> GpuCausalHiFT<B> {
         self.gpu.read_f32(&by, conv.c_out() * seq_len)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_gpu_resblock(
         &self,
         rb: &GpuResBlock<B>,
         x_in: &[f32],
         ch: usize,
         t: usize,
+        commit_t: usize,
         key_prefix: &str,
         mut stream_state: Option<&mut HiFtStreamState>,
     ) -> Result<Vec<f32>> {
@@ -481,6 +528,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 c1,
                 &xt,
                 t,
+                commit_t,
                 dil,
                 false,
                 stream_state.as_deref_mut().map(|s| (s, k1.as_str())),
@@ -491,6 +539,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 &rb.convs2[idx],
                 &xt,
                 t,
+                commit_t,
                 1,
                 false,
                 stream_state.as_deref_mut().map(|s| (s, k2.as_str())),
@@ -530,6 +579,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
         &self,
         f0_frames: &[f64],
         upsample_scale: usize,
+        commit_frames: usize,
         stream_state: Option<&mut HiFtStreamState>,
     ) -> Result<Vec<f32>> {
         let n_frames = f0_frames.len();
@@ -546,34 +596,50 @@ impl<B: Backend> GpuCausalHiFT<B> {
             .map_or(0x5EED_CAFE_BABE_1234_u64, |st| st.prng_state);
 
         // Compute per-frame starting phase in radians [n_frames, n_harm] in FP64 so long streams
-        // never drift in FP32 phase precision.
+        // never drift in FP32 phase precision. Snapshot state at `commit_frames` so the next
+        // chunk re-synthesizes the 1-frame overlap interval with identical harmonic phase.
+        let mut saved_phase = phase.clone();
         let mut phase_rad = vec![0.0_f32; n_frames * n_harm];
         let f0_f32: Vec<f32> = f0_frames.iter().map(|&v| v as f32).collect();
         for (fr, &f0) in f0_frames.iter().enumerate() {
+            if fr == commit_frames {
+                saved_phase.clone_from(&phase);
+            }
             for h in 0..n_harm {
                 phase_rad[fr * n_harm + h] = (2.0 * PI * phase[h]) as f32;
                 let df = f0 * ((h + 1) as f64) * (upsample_scale as f64) / sr;
                 phase[h] = (phase[h] + df).rem_euclid(1.0);
             }
         }
+        if commit_frames >= n_frames {
+            saved_phase = phase;
+        }
 
         // Box-Muller Gaussian N(0, 1) excitation noise
+        let commit_noise_elems = commit_frames.min(n_frames) * upsample_scale * n_harm;
+        let mut saved_prng = prng;
         let mut noise = vec![0.0_f32; total * n_harm];
-        let mut next_u = || -> f64 {
-            prng ^= prng >> 12;
-            prng ^= prng << 25;
-            prng ^= prng >> 27;
-            let bits = (prng.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 40;
+        let next_u = |state: &mut u64| -> f64 {
+            *state ^= *state >> 12;
+            *state ^= *state << 25;
+            *state ^= *state >> 27;
+            let bits = state.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40;
             ((bits as f64) + 1.0) / (f64::from(1u32 << 24) + 2.0)
         };
-        for slot in &mut noise {
-            let u1 = next_u().max(1e-12);
-            let u2 = next_u();
+        for (idx, slot) in noise.iter_mut().enumerate() {
+            if idx == commit_noise_elems {
+                saved_prng = prng;
+            }
+            let u1 = next_u(&mut prng).max(1e-12);
+            let u2 = next_u(&mut prng);
             *slot = ((-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()) as f32;
         }
+        if commit_noise_elems >= noise.len() {
+            saved_prng = prng;
+        }
         if let Some(st) = stream_state {
-            st.phase_cycles = phase;
-            st.prng_state = prng;
+            st.phase_cycles = saved_phase;
+            st.prng_state = saved_prng;
         }
 
         let bf0 = self.gpu.upload_f32(&f0_f32)?;

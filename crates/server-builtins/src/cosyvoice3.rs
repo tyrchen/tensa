@@ -417,29 +417,31 @@ fn run_streaming_command(
         return;
     }
 
-    match sess.push_text(engine, &request.text, cancel) {
-        Ok(chunks) => {
-            for chunk in chunks {
-                if !send_stream_event_bounded(
-                    stream_tx,
-                    StreamEvent::Chunk(chunk),
-                    cancel,
-                    shutdown,
-                ) {
-                    sess.abort(tensa_cosyvoice3::CloseReason::SlowConsumer);
-                    return;
-                }
-            }
+    let mut consumer_alive = true;
+    let push_res = sess.push_text_with(engine, &request.text, cancel, |chunk| {
+        if send_stream_event_bounded(stream_tx, StreamEvent::Chunk(chunk), cancel, shutdown) {
+            std::ops::ControlFlow::Continue(())
+        } else {
+            consumer_alive = false;
+            let reason = if shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                tensa_cosyvoice3::CloseReason::Cancelled
+            } else {
+                tensa_cosyvoice3::CloseReason::SlowConsumer
+            };
+            std::ops::ControlFlow::Break(reason)
         }
-        Err(err) => {
-            let _ = send_stream_event_bounded(
-                stream_tx,
-                StreamEvent::Error(err.to_string()),
-                cancel,
-                shutdown,
-            );
-            return;
-        }
+    });
+    if let Err(err) = push_res {
+        let _ = send_stream_event_bounded(
+            stream_tx,
+            StreamEvent::Error(err.to_string()),
+            cancel,
+            shutdown,
+        );
+        return;
+    }
+    if !consumer_alive {
+        return;
     }
 
     if let Err(err) = sess.begin_drain() {
@@ -451,20 +453,29 @@ fn run_streaming_command(
         );
         return;
     }
-    match sess.finish(engine, cancel) {
-        Ok((chunks, stats)) => {
-            for chunk in chunks {
-                if !send_stream_event_bounded(
+    let finish_res = sess.finish_with(engine, cancel, |chunk| {
+        if send_stream_event_bounded(stream_tx, StreamEvent::Chunk(chunk), cancel, shutdown) {
+            std::ops::ControlFlow::Continue(())
+        } else {
+            consumer_alive = false;
+            let reason = if shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+                tensa_cosyvoice3::CloseReason::Cancelled
+            } else {
+                tensa_cosyvoice3::CloseReason::SlowConsumer
+            };
+            std::ops::ControlFlow::Break(reason)
+        }
+    });
+    match finish_res {
+        Ok(stats) => {
+            if consumer_alive {
+                let _ = send_stream_event_bounded(
                     stream_tx,
-                    StreamEvent::Chunk(chunk),
+                    StreamEvent::Done(stats),
                     cancel,
                     shutdown,
-                ) {
-                    return;
-                }
+                );
             }
-            let _ =
-                send_stream_event_bounded(stream_tx, StreamEvent::Done(stats), cancel, shutdown);
         }
         Err(err) => {
             let _ = send_stream_event_bounded(

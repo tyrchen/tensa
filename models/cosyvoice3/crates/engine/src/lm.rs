@@ -17,6 +17,37 @@ use crate::{
 /// Hard ceiling on generated speech tokens per utterance (~100 s @ 25 Hz) to prevent runaway loops.
 pub const HARD_MAX_SPEECH_TOKENS: usize = 2_500;
 
+/// Computes `(min_len, max_len)` speech-token bounds capped safely by [`HARD_MAX_SPEECH_TOKENS`]
+/// so oversized text inputs (`> 1,250` tokens at default `min_token_text_ratio = 2.0`) or
+/// non-finite ratios can never invert `clamp` bounds and panic.
+#[must_use]
+#[allow(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+pub(crate) fn compute_speech_token_bounds(
+    text_token_len: usize,
+    sampling: &SamplingConfig,
+) -> (usize, usize) {
+    let hard_max_f = HARD_MAX_SPEECH_TOKENS as f32;
+    let raw_min = (text_token_len as f32) * sampling.min_token_text_ratio;
+    let min_len = if raw_min.is_finite() {
+        raw_min.clamp(0.0, hard_max_f) as usize
+    } else {
+        0
+    };
+    let raw_max = (text_token_len.max(1) as f32) * sampling.max_token_text_ratio;
+    let max_unclamped = if raw_max.is_finite() {
+        raw_max.ceil().clamp(1.0, hard_max_f) as usize
+    } else {
+        HARD_MAX_SPEECH_TOKENS
+    };
+    let lower = min_len.clamp(1, HARD_MAX_SPEECH_TOKENS);
+    let max_len = max_unclamped.clamp(lower, HARD_MAX_SPEECH_TOKENS);
+    (min_len, max_len)
+}
+
 /// Per-layer key/value cache for autoregressive Qwen2 decoding.
 #[derive(Debug, Clone)]
 pub struct LayerKvCache {
@@ -487,20 +518,7 @@ impl CosyVoice3Lm {
             lm_input.extend_from_slice(self.speech_embed(sid)?);
         }
 
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )]
-        let min_len = ((text_ids.len() as f32) * sampling.min_token_text_ratio).max(0.0) as usize;
-        #[allow(
-            clippy::cast_precision_loss,
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss
-        )]
-        let max_len = (((text_ids.len().max(1) as f32) * sampling.max_token_text_ratio).ceil()
-            as usize)
-            .clamp(min_len.max(1), HARD_MAX_SPEECH_TOKENS);
+        let (min_len, max_len) = compute_speech_token_bounds(text_ids.len(), sampling);
 
         let mut kv = LmKvCache::new(&self.cfg.qwen2);
         let mut rng = StdRng::seed_from_u64(seed);
@@ -763,4 +781,45 @@ fn load_2d_any(store: &WeightStore, keys: &[&str], rows: usize, cols: usize) -> 
         keys.join(" | "),
         "missing 2D tensor",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compute_speech_token_bounds_never_panics_on_oversized_or_non_finite_inputs() {
+        let default_sampling = SamplingConfig::default();
+
+        // > 1,250 tokens makes raw min_len > HARD_MAX_SPEECH_TOKENS (2,500) at ratio 2.0.
+        for tokens in [0usize, 1, 50, 1_250, 1_251, 2_000, 10_000, usize::MAX] {
+            let (min_len, max_len) = compute_speech_token_bounds(tokens, &default_sampling);
+            assert!(min_len <= HARD_MAX_SPEECH_TOKENS);
+            assert!((1..=HARD_MAX_SPEECH_TOKENS).contains(&max_len));
+            assert!(min_len <= max_len);
+        }
+        assert_eq!(
+            compute_speech_token_bounds(1_500, &default_sampling),
+            (HARD_MAX_SPEECH_TOKENS, HARD_MAX_SPEECH_TOKENS)
+        );
+
+        let inverted = SamplingConfig {
+            min_token_text_ratio: 50.0,
+            max_token_text_ratio: 1.0,
+            ..SamplingConfig::default()
+        };
+        let (min_inv, max_inv) = compute_speech_token_bounds(100, &inverted);
+        assert_eq!(
+            (min_inv, max_inv),
+            (HARD_MAX_SPEECH_TOKENS, HARD_MAX_SPEECH_TOKENS)
+        );
+
+        let non_finite = SamplingConfig {
+            min_token_text_ratio: f32::INFINITY,
+            max_token_text_ratio: f32::NAN,
+            ..SamplingConfig::default()
+        };
+        let (min_nf, max_nf) = compute_speech_token_bounds(100, &non_finite);
+        assert_eq!((min_nf, max_nf), (0, HARD_MAX_SPEECH_TOKENS));
+    }
 }

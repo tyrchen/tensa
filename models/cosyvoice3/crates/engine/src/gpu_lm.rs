@@ -67,6 +67,7 @@ pub struct GpuCosyVoice3Lm<B: Backend> {
     layers: Vec<GpuQwen2Layer<B>>,
     final_norm_w: B::Buffer,
     llm_decoder: GpuLinear<B>,
+    initial_kv_cap: usize,
 }
 
 impl<B: Backend> fmt::Debug for GpuCosyVoice3Lm<B> {
@@ -188,7 +189,16 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             layers,
             final_norm_w,
             llm_decoder,
+            initial_kv_cap: GPU_KV_MAX_SEQ,
         })
+    }
+
+    /// Overrides the initial GPU KV pool sequence capacity (the pool grows transparently on GPU
+    /// up to `qwen2.max_position_embeddings` when a session exceeds this initial capacity).
+    #[must_use]
+    pub fn with_initial_kv_capacity(mut self, capacity: usize) -> Self {
+        self.initial_kv_cap = capacity.max(1);
+        self
     }
 
     /// Projects a hidden state `[hidden_size]` through the GPU-resident `llm_decoder`.
@@ -227,10 +237,25 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
         }
         let m = embeds.len() / d;
         let hd = d / q.num_attention_heads;
-        let max_seq = q.max_position_embeddings.clamp(256, GPU_KV_MAX_SEQ);
+        let hard_max_seq = q.max_position_embeddings.max(1);
+        let required_seq = kv
+            .seq_len
+            .checked_add(m)
+            .ok_or_else(|| CosyVoice3Error::validation("embeds", "KV sequence length overflow"))?;
+        if required_seq > hard_max_seq {
+            return Err(CosyVoice3Error::validation(
+                "embeds",
+                format!(
+                    "KV sequence length {required_seq} exceeds max_position_embeddings \
+                     ({hard_max_seq})"
+                ),
+            ));
+        }
 
-        if hd >= 64 && hd.is_multiple_of(64) && kv.seq_len + m <= max_seq {
-            self.forward_single_batch_gpu(kv, embeds, m, max_seq)
+        // Dispatch strictly on static head geometry so a live session never switches between
+        // GPU-resident KV pools and CPU `kv.layers`.
+        if hd >= 64 && hd.is_multiple_of(64) {
+            self.forward_single_batch_gpu(kv, embeds, m, required_seq, hard_max_seq)
         } else {
             self.forward_small_head_dim_gpu(kv, embeds, m)
         }
@@ -242,7 +267,8 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
         kv: &mut LmKvCache,
         embeds: &[f32],
         m: usize,
-        max_seq: usize,
+        required_seq: usize,
+        hard_max_seq: usize,
     ) -> Result<(Vec<f32>, Vec<f32>)> {
         let q = &self.cfg.qwen2;
         let d = q.hidden_size;
@@ -255,7 +281,7 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
         let speech_rows = self.cfg.speech_token_size + self.cfg.extended_vocab_size;
 
         let start_pos = kv.seq_len;
-        let pool = self.ensure_gpu_kv_pool(kv, max_seq, kv_dim)?;
+        let pool = self.ensure_gpu_kv_pool(kv, required_seq, hard_max_seq, kv_dim)?;
 
         let x_buf = self.gpu.upload_bf16_from_f32(embeds)?;
         let norm_buf = self.gpu.alloc_device_bf16(m * d)?;
@@ -605,7 +631,8 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
     fn ensure_gpu_kv_pool<'a>(
         &self,
         kv: &'a mut LmKvCache,
-        max_seq: usize,
+        required_seq: usize,
+        hard_max_seq: usize,
         kv_dim: usize,
     ) -> Result<&'a mut GpuLmKvPool<B>> {
         let needs_init = kv
@@ -613,22 +640,68 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             .and_then(|s| s.as_any_mut().downcast_mut::<GpuLmKvPool<B>>())
             .is_none();
         if needs_init {
+            let cap = self.initial_kv_cap.min(hard_max_seq).max(required_seq);
             let mut k_pools = Vec::with_capacity(self.layers.len());
             let mut v_pools = Vec::with_capacity(self.layers.len());
             for _ in 0..self.layers.len() {
-                k_pools.push(self.gpu.alloc_device_bf16(max_seq * kv_dim)?);
-                v_pools.push(self.gpu.alloc_device_bf16(max_seq * kv_dim)?);
+                k_pools.push(self.gpu.alloc_device_bf16(cap * kv_dim)?);
+                v_pools.push(self.gpu.alloc_device_bf16(cap * kv_dim)?);
             }
             kv.set_gpu_kv(Box::new(GpuLmKvPool::<B> {
                 k_pools,
                 v_pools,
-                max_seq,
+                max_seq: cap,
                 seq_len: kv.seq_len,
             }));
         }
-        kv.gpu_kv_mut()
+
+        let pool = kv
+            .gpu_kv_mut()
             .and_then(|s| s.as_any_mut().downcast_mut::<GpuLmKvPool<B>>())
-            .ok_or_else(|| CosyVoice3Error::Audio("failed to initialize GPU KV pool".to_owned()))
+            .ok_or_else(|| CosyVoice3Error::Audio("failed to initialize GPU KV pool".to_owned()))?;
+
+        if pool.max_seq < required_seq {
+            let new_cap = pool
+                .max_seq
+                .saturating_mul(2)
+                .max(required_seq)
+                .min(hard_max_seq);
+            let mut new_k_pools = Vec::with_capacity(self.layers.len());
+            let mut new_v_pools = Vec::with_capacity(self.layers.len());
+            for _ in 0..self.layers.len() {
+                new_k_pools.push(self.gpu.alloc_device_bf16(new_cap * kv_dim)?);
+                new_v_pools.push(self.gpu.alloc_device_bf16(new_cap * kv_dim)?);
+            }
+            if pool.seq_len > 0 {
+                let used_elems = pool
+                    .seq_len
+                    .checked_mul(kv_dim)
+                    .and_then(|n| u32::try_from(n).ok())
+                    .ok_or_else(|| {
+                        CosyVoice3Error::validation("embeds", "GPU KV pool element count overflow")
+                    })?;
+                let mut batch = self.gpu.backend().begin_batch()?;
+                for li in 0..self.layers.len() {
+                    self.gpu.infer().copy(
+                        &mut batch,
+                        pool.k_pools[li].view(),
+                        new_k_pools[li].view(),
+                        used_elems,
+                    )?;
+                    self.gpu.infer().copy(
+                        &mut batch,
+                        pool.v_pools[li].view(),
+                        new_v_pools[li].view(),
+                        used_elems,
+                    )?;
+                }
+                batch.commit_and_wait()?;
+            }
+            pool.k_pools = new_k_pools;
+            pool.v_pools = new_v_pools;
+            pool.max_seq = new_cap;
+        }
+        Ok(pool)
     }
 }
 

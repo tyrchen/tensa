@@ -1136,6 +1136,54 @@ mod metal_e2e {
                     "decode step {step} logits drift (quant={quantized}): {dl}"
                 );
             }
+
+            // Exercise GPU KV pool growth past initial capacity (3 -> 6 -> 12) while preserving
+            // 100% of KV history on GPU, plus controlled validation error past
+            // max_position_embeddings.
+            let gpu_lm_small = GpuCosyVoice3Lm::from_weights(Arc::clone(&gpu), &store, &cfg)
+                .expect("gpu lm small")
+                .with_initial_kv_capacity(3);
+            let mut cpu_grow_kv = LmKvCache::new(&cfg.llm.qwen2);
+            let mut gpu_grow_kv = LmKvCache::new(&cfg.llm.qwen2);
+            for (batch_idx, batch_len) in [2usize, 2, 3, 2].into_iter().enumerate() {
+                let emb = det_vec(9500 + batch_idx as u64, batch_len * d, 0.2);
+                let hc = cpu_lm
+                    .forward_embeddings(&mut cpu_grow_kv, &emb)
+                    .expect("cpu grow");
+                let lc = cpu_lm.project_speech_logits(&hc);
+                let (hg, lg) = gpu_lm_small
+                    .forward_and_logits(&mut gpu_grow_kv, &emb)
+                    .expect("gpu grow");
+                assert_eq!(gpu_grow_kv.seq_len, cpu_grow_kv.seq_len);
+                let dh = hc
+                    .iter()
+                    .zip(&hg)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                let dl = lc
+                    .iter()
+                    .zip(&lg)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    dh < 3e-2,
+                    "KV growth step {batch_idx} hidden drift (quant={quantized}): {dh}"
+                );
+                assert!(
+                    dl < 3e-2,
+                    "KV growth step {batch_idx} logits drift (quant={quantized}): {dl}"
+                );
+            }
+            let overflow_len = cfg.llm.qwen2.max_position_embeddings - gpu_grow_kv.seq_len + 1;
+            let overflow_emb = vec![0.0_f32; overflow_len * d];
+            let err = gpu_lm_small.forward_and_logits(&mut gpu_grow_kv, &overflow_emb);
+            assert!(
+                matches!(
+                    err,
+                    Err(tensa_cosyvoice3::CosyVoice3Error::Validation { .. })
+                ),
+                "exceeding max_position_embeddings must return controlled validation error"
+            );
         }
     }
 
@@ -1197,6 +1245,37 @@ mod metal_e2e {
             .synthesize(&mel[3 * 80..], 3, true, Some(&mut st))
             .expect("gpu hift chunk 2");
         assert!(!c1.is_empty() && !c2.is_empty());
+        assert_eq!(
+            c1.len() + c2.len(),
+            wg.len(),
+            "GPU HiFT 2-chunk streaming must conserve exact sample count"
+        );
+        assert!(st.overlap_tail.is_empty() && st.overlap_mel.is_empty());
+
+        for splits in [&[2usize, 2, 2][..], &[1, 5][..]] {
+            let mut st_split = HiFtStreamState::new(cfg.hifigan.nb_harmonics + 1);
+            let mut streamed = 0usize;
+            let mut cursor = 0usize;
+            for (i, &n) in splits.iter().enumerate() {
+                let finalize = i + 1 == splits.len();
+                let chunk = gpu_hift
+                    .synthesize(
+                        &mel[cursor * 80..(cursor + n) * 80],
+                        n,
+                        finalize,
+                        Some(&mut st_split),
+                    )
+                    .expect("gpu hift split");
+                streamed += chunk.len();
+                cursor += n;
+            }
+            assert_eq!(
+                streamed,
+                wg.len(),
+                "GPU HiFT streaming must conserve exact sample count for splits {splits:?}"
+            );
+            assert!(st_split.overlap_tail.is_empty() && st_split.overlap_mel.is_empty());
+        }
 
         backend.with_autoreleasepool(|| {
             drop(gpu_dit);
