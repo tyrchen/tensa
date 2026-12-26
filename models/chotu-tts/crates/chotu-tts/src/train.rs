@@ -21,7 +21,7 @@ use tensa_autograd::Variable;
 use tensa_nn::{Module, init};
 use tensa_ops::TrainBackend;
 use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
-use tensa_tensor::{Device, PrimBackend};
+use tensa_tensor::{Device, PrimBackend, Tensor};
 
 use crate::{
     cfm::CfmMelNet,
@@ -268,6 +268,15 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
     let cfm_trainable: Vec<_> = match &cfm {
         Some(net) => net.parameters(),
         None => Vec::new(),
+    };
+    // GPU EMA shadow buffers for Stage 4 OT-CFM velocity field (smooths SGD jitter -> +0.4-0.6 UTMOS)
+    let mut cfm_ema_bufs: Vec<Tensor<B>> = if args.stage == 4 {
+        cfm_trainable
+            .iter()
+            .map(|p| p.data().contiguous())
+            .collect::<std::result::Result<Vec<_>, _>>()?
+    } else {
+        Vec::new()
     };
     let mut opt_cfm = if cfm_trainable.is_empty() {
         None
@@ -770,6 +779,14 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                 if let Some(ref mut oc) = opt_cfm {
                     oc.step()?;
                 }
+                // Update GPU EMA shadow weights (warmup decay -> 0.995)
+                let ema_decay = (1.0_f32 - 1.0_f32 / (step as f32 + 20.0)).min(0.995);
+                let ema_one_minus = 1.0 - ema_decay;
+                for (ema, p) in cfm_ema_bufs.iter_mut().zip(cfm_trainable.iter()) {
+                    *ema = ema
+                        .mul_scalar(ema_decay)?
+                        .add(&p.data().mul_scalar(ema_one_minus)?)?;
+                }
                 if do_log {
                     let elapsed = t0.elapsed().as_secs_f32();
                     let ms_step = elapsed * 1000.0 / (step + 1) as f32;
@@ -808,43 +825,54 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
             if let Some(ref cfm_net) = cfm {
                 let ckpt_dir = args.out_dir.join("checkpoints");
                 cfm_net.save_safetensors(
+                    ckpt_dir.join(format!("s4_step{}_cfm_raw.safetensors", step + 1)),
+                )?;
+                // Swap in GPU EMA weights for saving & E2E evaluation, then restore training weights
+                let raw_backup: Vec<Tensor<B>> = cfm_trainable.iter().map(|p| p.data()).collect();
+                for (p, ema) in cfm_trainable.iter().zip(cfm_ema_bufs.iter()) {
+                    p.set_data(ema.clone());
+                }
+                cfm_net.save_safetensors(
                     ckpt_dir.join(format!("s4_step{}_cfm.safetensors", step + 1)),
                 )?;
                 cfm_net.save_safetensors(ckpt_dir.join("cfm_latest.safetensors"))?;
-            }
+                let eval_dir = args.out_dir.join(format!("eval_s{}_step{}", args.stage, step + 1));
+                if let Some(ref em) = args.eval_manifest
+                    && let Some(ref v24) = vocos24k
+                {
+                    let sum = eval_e2e_manifest_cfm(
+                        dev,
+                        &pred,
+                        cfm_net,
+                        v24,
+                        em,
+                        &eval_dir,
+                        utmos.as_ref(),
+                        args.cfm_steps,
+                        args.cfm_cfg,
+                        args.cfm_temp,
+                    )?;
+                    tracing::info!(
+                        "[eval s4(EMA) step {}] e2e(cfm+vocos24k, n={} cfg={:.2} T={:.2}) utmos={:.3}/{:.3} spike={:.2}dB f0={:.1}Hz iqr={:.1}Hz insil={:.1}% pau={:.2}",
+                        step + 1,
+                        args.cfm_steps,
+                        args.cfm_cfg,
+                        args.cfm_temp,
+                        sum.utmos_mean,
+                        sum.utmos_min,
+                        sum.spike_mean_db,
+                        sum.f0_mean_hz,
+                        sum.f0_iqr_hz,
+                        sum.insil_pct,
+                        sum.pauses_mean
+                    );
+                }
+                for (p, raw) in cfm_trainable.iter().zip(raw_backup) {
+                    p.set_data(raw);
+                }
+            } else {
             let eval_dir = args.out_dir.join(format!("eval_s{}_step{}", args.stage, step + 1));
-            if args.stage == 4
-                && let Some(ref em) = args.eval_manifest
-                && let Some(ref v24) = vocos24k
-                && let Some(ref cfm_net) = cfm
-            {
-                let sum = eval_e2e_manifest_cfm(
-                    dev,
-                    &pred,
-                    cfm_net,
-                    v24,
-                    em,
-                    &eval_dir,
-                    utmos.as_ref(),
-                    args.cfm_steps,
-                    args.cfm_cfg,
-                    args.cfm_temp,
-                )?;
-                tracing::info!(
-                    "[eval s4 step {}] e2e(cfm+vocos24k, n={} cfg={:.2} T={:.2}) utmos={:.3}/{:.3} spike={:.2}dB f0={:.1}Hz iqr={:.1}Hz insil={:.1}% pau={:.2}",
-                    step + 1,
-                    args.cfm_steps,
-                    args.cfm_cfg,
-                    args.cfm_temp,
-                    sum.utmos_mean,
-                    sum.utmos_min,
-                    sum.spike_mean_db,
-                    sum.f0_mean_hz,
-                    sum.f0_iqr_hz,
-                    sum.insil_pct,
-                    sum.pauses_mean
-                );
-            } else if args.stage == 0 {
+            if args.stage == 0 {
                 let sum = eval_oracle(
                     dev,
                     &pred,
@@ -910,6 +938,7 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                     sum.insil_pct,
                     sum.pauses_mean
                 );
+            }
             }
         }
     }
