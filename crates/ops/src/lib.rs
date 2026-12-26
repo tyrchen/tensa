@@ -26,6 +26,7 @@ pub mod quant_ops;
 pub mod train;
 pub mod vision;
 mod vision_bf16;
+pub mod vision_implicit;
 pub mod vision_train;
 
 pub use audio::{
@@ -65,6 +66,7 @@ pub use train::{
     SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, SharedTrainOps,
 };
 pub use vision::{ChannelModMode, Conv2dSpec, SharedVisionOps, VisionActivation, VisionBackend};
+pub use vision_implicit::quantize_conv2d_weights_per_channel_i8;
 pub use vision_train::{SharedVisionTrainOps, VisionTrainBackend};
 
 /// Backend extension loading the shared `tensa-ops` training & forward library generically across

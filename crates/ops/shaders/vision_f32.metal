@@ -1365,3 +1365,544 @@ kernel void mha_sdpa_fa2_nax_f32(
     }
 }
 #endif
+
+// ============================================================================
+// P1 + P2 Vision Accelerators:
+// - NHWC-BF16 resident layout/norm/modulation primitives
+// - Fused ChannelModulate + Residual + Activation (eliminates 3 memory sweeps)
+// - Per-channel INT8 weight dequantization fallback + Metal 4 NAX W8A16 & BF16
+//   zero-im2col Implicit-GEMM Conv2d (0 bytes intermediate im2col/gemm scratch!)
+// ============================================================================
+
+/// Permutes NCHW FP32 `[B, C, H*W]` -> NHWC BF16 `[B, H*W, C]` in one coalesced pass.
+kernel void nchw_f32_to_nhwc_bf16(
+    device const float* x [[buffer(0)]],
+    device bf16_t* y [[buffer(1)]],
+    constant LayoutPermuteParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.channels) * ulong(p.hw);
+    if (ulong(gid) >= total) return;
+    uint c = uint(ulong(gid) % ulong(p.channels));
+    ulong tmp = ulong(gid) / ulong(p.channels);
+    uint pos = uint(tmp % ulong(p.hw));
+    uint b = uint(tmp / ulong(p.hw));
+    ulong src = (ulong(b) * ulong(p.channels) + ulong(c)) * ulong(p.hw) + ulong(pos);
+    y[gid] = f32_to_bf16(x[src]);
+}
+
+/// GroupNorm operating directly on NHWC BF16 `[B, H*W, C]` with FP32 reduction, optional FP32
+/// affine `(weight, bias)`, and fused `VisionActivation`. One threadgroup (256 threads) per
+/// `(batch, group)`.
+kernel void group_norm_nhwc_bf16(
+    device const bf16_t* x [[buffer(0)]],
+    device const float* weight [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device bf16_t* y [[buffer(3)]],
+    constant GroupNormParams& p [[buffer(4)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    uint total_groups = p.batch * p.num_groups;
+    if (tgid >= total_groups) return;
+    uint b = tgid / p.num_groups;
+    uint g = tgid % p.num_groups;
+    uint c_per_g = p.channels / p.num_groups;
+    uint c_start = g * c_per_g;
+    ulong group_elems = ulong(c_per_g) * ulong(p.hw);
+    ulong batch_base = ulong(b) * ulong(p.hw) * ulong(p.channels);
+
+    threadgroup float s_sum[256];
+    threadgroup float s_sq[256];
+
+    float l_sum = 0.0f;
+    float l_sq = 0.0f;
+    for (ulong i = ulong(tid); i < group_elems; i += 256ul) {
+        uint lc = uint(i % ulong(c_per_g));
+        uint pos = uint(i / ulong(c_per_g));
+        float v = bf16_to_f32(x[batch_base + ulong(pos) * ulong(p.channels) + ulong(c_start + lc)]);
+        l_sum += v;
+        l_sq += v * v;
+    }
+    s_sum[tid] = l_sum;
+    s_sq[tid] = l_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sum[tid] += s_sum[tid + s];
+            s_sq[tid] += s_sq[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float inv_n = 1.0f / float(group_elems);
+    float mean = s_sum[0] * inv_n;
+    float var = max(s_sq[0] * inv_n - mean * mean, 0.0f);
+    float inv_std = rsqrt(var + p.eps);
+
+    for (ulong i = ulong(tid); i < group_elems; i += 256ul) {
+        uint lc = uint(i % ulong(c_per_g));
+        uint pos = uint(i / ulong(c_per_g));
+        uint c = c_start + lc;
+        ulong idx = batch_base + ulong(pos) * ulong(p.channels) + ulong(c);
+        float v = (bf16_to_f32(x[idx]) - mean) * inv_std;
+        if (p.has_affine != 0u) {
+            v = v * weight[c] + bias[c];
+        }
+        y[idx] = f32_to_bf16(vision_apply_act(v, p.act_mode));
+    }
+}
+
+struct ChannelModResParams {
+    uint batch;
+    uint channels;
+    uint hw;
+    uint mode;         // 0=AddBias, 1=MulScale, 2=FiLM
+    uint has_residual;
+    uint act_mode;
+};
+
+/// Fused NCHW FP32 `y = act(modulate(x, param, mode) + residual)` collapsing 3 full-tensor
+/// memory passes (`channel_modulate` + `add_scaled` + `activation`) into 1 dispatch.
+kernel void channel_modulate_residual_f32(
+    device const float* x [[buffer(0)]],
+    device const float* param [[buffer(1)]],
+    device const float* residual [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant ChannelModResParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.channels) * ulong(p.hw);
+    if (ulong(gid) >= total) return;
+    ulong bc = ulong(gid) / ulong(p.hw);
+    uint c = uint(bc % ulong(p.channels));
+    uint b = uint(bc / ulong(p.channels));
+
+    float v = x[gid];
+    if (p.mode == 0u) {
+        v = v + param[ulong(b) * ulong(p.channels) + ulong(c)];
+    } else if (p.mode == 1u) {
+        v = v * param[ulong(b) * ulong(p.channels) + ulong(c)];
+    } else {
+        ulong base = ulong(b) * ulong(2u * p.channels);
+        float scale = param[base + ulong(c)];
+        float shift = param[base + ulong(p.channels) + ulong(c)];
+        v = v * (1.0f + scale) + shift;
+    }
+    if (p.has_residual != 0u) {
+        v += residual[gid];
+    }
+    y[gid] = vision_apply_act(v, p.act_mode);
+}
+
+/// Fused NHWC BF16 `y = act(modulate(x, param, mode) + residual)` operating directly in NHWC BF16.
+kernel void channel_modulate_residual_nhwc_bf16(
+    device const bf16_t* x [[buffer(0)]],
+    device const float* param [[buffer(1)]],
+    device const bf16_t* residual [[buffer(2)]],
+    device bf16_t* y [[buffer(3)]],
+    constant ChannelModResParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.channels) * ulong(p.hw);
+    if (ulong(gid) >= total) return;
+    uint c = uint(ulong(gid) % ulong(p.channels));
+    ulong tmp = ulong(gid) / ulong(p.channels);
+    uint b = uint(tmp / ulong(p.hw));
+
+    float v = bf16_to_f32(x[gid]);
+    if (p.mode == 0u) {
+        v = v + param[ulong(b) * ulong(p.channels) + ulong(c)];
+    } else if (p.mode == 1u) {
+        v = v * param[ulong(b) * ulong(p.channels) + ulong(c)];
+    } else {
+        ulong base = ulong(b) * ulong(2u * p.channels);
+        float scale = param[base + ulong(c)];
+        float shift = param[base + ulong(p.channels) + ulong(c)];
+        v = v * (1.0f + scale) + shift;
+    }
+    if (p.has_residual != 0u) {
+        v += bf16_to_f32(residual[gid]);
+    }
+    y[gid] = f32_to_bf16(vision_apply_act(v, p.act_mode));
+}
+
+struct DequantConvW8Params {
+    uint c_out;
+    uint k_dim;
+};
+
+/// Dequantizes per-output-channel symmetric INT8 conv weights `[Cout, K]` + `scale[Cout]` to BF16
+/// for portable Metal 2/3 & CUDA fallback paths.
+kernel void dequant_conv_w8_to_bf16(
+    device const char* w_i8 [[buffer(0)]],
+    device const float* w_scale [[buffer(1)]],
+    device bf16_t* w_bf16 [[buffer(2)]],
+    constant DequantConvW8Params& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.c_out) * ulong(p.k_dim);
+    if (ulong(gid) >= total) return;
+    uint n = uint(ulong(gid) / ulong(p.k_dim));
+    w_bf16[gid] = f32_to_bf16(float(int(w_i8[gid])) * w_scale[n]);
+}
+
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+struct ImplicitConvParams {
+    uint batch;
+    uint c_in;
+    uint c_out;
+    uint h_in;
+    uint w_in;
+    uint h_out;
+    uint w_out;
+    uint kh;
+    uint kw;
+    uint sh;
+    uint sw;
+    uint ph;
+    uint pw;
+    uint has_bias;
+    uint has_residual;
+    uint act_mode;
+};
+
+/// Zero-im2col Metal 4 NAX Implicit-GEMM 2D Convolution (`BM x BN x BK` tile, 128 threads = 4
+/// simdgroups, `BK = 64` native M5 NAX K-tile).
+/// - Eliminates the 9x global `im2col` buffer write+read AND the `nhwc_to_nchw` transpose pass.
+/// - Consumes standard `[Cout, Cin, kh, kw]` weights without offline repacking:
+///   * For BF16 weights (`!IS_W8`): streams `w_bf16` DIRECTLY from device memory via
+///     `DevBf16Tensor` (zero `sB` threadgroup staging, 100% coalesced hardware NAX prefetch!).
+///   * For W8A16 (`IS_W8`): coalesced contiguous `int8` loads into `sB` with exact FP32 per-channel
+///     `w_scale[c_out]` multiplication in the register epilogue.
+/// - Fuses `bias`, optional `residual`, and `VisionActivation` directly in registers.
+template <uint BM, uint BN, uint BK, bool IS_NHWC, bool IS_W8>
+static inline void conv2d_implicit_nax_impl(
+    device const float* x_nchw,
+    device const bfloat* x_nhwc,
+    device const bfloat* w_bf16,
+    device const char* w_i8,
+    device const float* w_scale,
+    device const bfloat* bias,
+    device const float* res_nchw,
+    device const bfloat* res_nhwc,
+    device float* y_nchw,
+    device bfloat* y_nhwc,
+    constant ImplicitConvParams& p,
+    uint2 tgid,
+    uint tid,
+    threadgroup uint* s_b,
+    threadgroup uint* s_oh,
+    threadgroup uint* s_ow,
+    threadgroup uint* s_c,
+    threadgroup uint* s_kh,
+    threadgroup uint* s_kw,
+    threadgroup bfloat* sA,
+    threadgroup bfloat* sB
+) {
+    uint hw_out = p.h_out * p.w_out;
+    uint m_dim = p.batch * hw_out;
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= m_dim || col0 >= p.c_out) return;
+
+    uint m_rem = min(BM, m_dim - row0);
+    uint n_rem = min(BN, p.c_out - col0);
+    uint khw = p.kh * p.kw;
+    uint k_dim = p.c_in * khw;
+    ulong hw_in = ulong(p.h_in) * ulong(p.w_in);
+    ulong hw_out_ul = ulong(hw_out);
+    bool is_1x1 = (p.kh == 1u && p.kw == 1u);
+
+    // Precompute spatial (b, oh, ow) once per threadgroup to avoid integer div inside K-loop.
+    if (tid < BM) {
+        uint gm = row0 + tid;
+        if (gm < m_dim) {
+            uint b = gm / hw_out;
+            uint rem = gm - b * hw_out;
+            uint oh = rem / p.w_out;
+            uint ow = rem - oh * p.w_out;
+            s_b[tid] = b;
+            s_oh[tid] = oh;
+            s_ow[tid] = ow;
+        } else {
+            s_b[tid] = 0u;
+            s_oh[tid] = 0u;
+            s_ow[tid] = 0u;
+        }
+    }
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
+    using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        false, // transpose_left
+        true,  // transpose_right: W / sB is [N, K] row-major
+        true,  // relaxed_precision for full-rate M5 NAX throughput
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<TgBf16Tensor, DevBf16Tensor, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            cT[i] = 0.0f;
+        }
+    }
+
+    constexpr uint A_ELEMS = BM * BK;
+    constexpr uint B_ELEMS = BN * BK;
+    device bfloat* w_base = IS_W8 ? nullptr : (const_cast<device bfloat*>(w_bf16) + size_t(col0) * size_t(k_dim));
+
+    for (uint k0 = 0u; k0 < k_dim; k0 += BK) {
+        uint k_rem = min(BK, k_dim - k0);
+
+        // Precompute (c, kh_i, kw_i) ONCE per k_loc (only BK threads, zero div inside load loop!)
+        if (tid < BK) {
+            uint k_idx = k0 + tid;
+            if (tid < k_rem) {
+                if (is_1x1) {
+                    s_c[tid] = k_idx;
+                    s_kh[tid] = 0u;
+                    s_kw[tid] = 0u;
+                } else {
+                    uint c = k_idx / khw;
+                    uint rem_k = k_idx - c * khw;
+                    uint kh_i = rem_k / p.kw;
+                    uint kw_i = rem_k - kh_i * p.kw;
+                    s_c[tid] = c;
+                    s_kh[tid] = kh_i;
+                    s_kw[tid] = kw_i;
+                }
+            } else {
+                s_c[tid] = 0u;
+                s_kh[tid] = 0u;
+                s_kw[tid] = 0u;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Cooperative tile load into sA[BM, BK] — ZERO integer division inside loop!
+        for (uint idx = tid; idx < A_ELEMS; idx += 128u) {
+            uint m_loc;
+            uint k_loc;
+            if (IS_NHWC && is_1x1) {
+                k_loc = idx & (BK - 1u);
+                m_loc = idx / BK;
+            } else {
+                // Contiguous threads along m_loc (ow) give coalesced 128B cache-line loads in NCHW!
+                m_loc = idx & (BM - 1u);
+                k_loc = idx / BM;
+            }
+            bfloat v = bfloat(0.0f);
+            if (m_loc < m_rem && k_loc < k_rem) {
+                uint c = s_c[k_loc];
+                int ih = int(s_oh[m_loc] * p.sh + s_kh[k_loc]) - int(p.ph);
+                int iw = int(s_ow[m_loc] * p.sw + s_kw[k_loc]) - int(p.pw);
+                if (ih >= 0 && ih < int(p.h_in) && iw >= 0 && iw < int(p.w_in)) {
+                    uint b = s_b[m_loc];
+                    if (IS_NHWC) {
+                        ulong x_idx = ((ulong(b) * hw_in + ulong(ih) * ulong(p.w_in) + ulong(iw))
+                            * ulong(p.c_in) + ulong(c));
+                        v = x_nhwc[x_idx];
+                    } else {
+                        ulong x_idx = ((ulong(b) * ulong(p.c_in) + ulong(c)) * hw_in
+                            + ulong(ih) * ulong(p.w_in) + ulong(iw));
+                        v = bfloat(x_nchw[x_idx]);
+                    }
+                }
+            }
+            sA[m_loc * BK + k_loc] = v;
+        }
+
+        if (IS_W8) {
+            // Contiguous 1-byte INT8 coalesced loads along k_loc into sB[BN, BK]
+            for (uint idx = tid; idx < B_ELEMS; idx += 128u) {
+                uint k_loc = idx & (BK - 1u);
+                uint n_loc = idx / BK;
+                bfloat v = bfloat(0.0f);
+                if (n_loc < n_rem && k_loc < k_rem) {
+                    uint gn = col0 + n_loc;
+                    v = bfloat(int(w_i8[ulong(gn) * ulong(k_dim) + ulong(k0 + k_loc)]));
+                }
+                sB[n_loc * BK + k_loc] = v;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            auto tA = TgBf16Tensor(sA, dextents<int, 2>(int(BK), int(BM)), array<int, 2>{1, int(BK)});
+            auto tB = TgBf16Tensor(sB, dextents<int, 2>(int(BK), int(BN)), array<int, 2>{1, int(BK)});
+            mm.run(tA, tB, cT);
+        } else {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            // Direct device tensor weight streaming: ZERO sB staging!
+            auto tA = TgBf16Tensor(sA, dextents<int, 2>(int(k_rem), int(m_rem)), array<int, 2>{1, int(BK)});
+            auto tB = DevBf16Tensor(w_base + k0, dextents<int, 2>(int(k_rem), int(n_rem)), array<int, 2>{1, int(k_dim)});
+            mm.run(tA, tB, cT);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Register epilogue: optional per-channel INT8 scale, bias, residual add, activation -> store.
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto coord = cT.get_multidimensional_index(i);
+            uint m_loc = uint(coord[1]);
+            uint n_loc = uint(coord[0]);
+            if (m_loc < m_rem && n_loc < n_rem) {
+                uint gn = col0 + n_loc;
+                float v = cT[i];
+                if (IS_W8) {
+                    v *= w_scale[gn];
+                }
+                if (p.has_bias != 0u) {
+                    v += float(bias[gn]);
+                }
+                if (IS_NHWC) {
+                    ulong y_idx = ulong(row0 + m_loc) * ulong(p.c_out) + ulong(gn);
+                    if (p.has_residual != 0u) {
+                        v += float(res_nhwc[y_idx]);
+                    }
+                    y_nhwc[y_idx] = bfloat(vision_apply_act(v, p.act_mode));
+                } else {
+                    uint b = s_b[m_loc];
+                    uint oh = s_oh[m_loc];
+                    uint ow = s_ow[m_loc];
+                    ulong y_idx = ((ulong(b) * ulong(p.c_out) + ulong(gn)) * hw_out_ul
+                        + ulong(oh) * ulong(p.w_out) + ulong(ow));
+                    if (p.has_residual != 0u) {
+                        v += res_nchw[y_idx];
+                    }
+                    y_nchw[y_idx] = vision_apply_act(v, p.act_mode);
+                }
+            }
+        }
+    }
+}
+
+/// Zero-im2col Metal 4 NAX BF16-weight Conv2d (`NCHW FP32` in/out, `64x64x64`, direct device W).
+kernel void conv2d_implicit_nax_bf16(
+    device const float* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const bfloat* bias [[buffer(2)]],
+    device const float* residual [[buffer(3)]],
+    device float* y [[buffer(4)]],
+    constant ImplicitConvParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint s_b[64];
+    threadgroup uint s_oh[64];
+    threadgroup uint s_ow[64];
+    threadgroup uint s_c[64];
+    threadgroup uint s_kh[64];
+    threadgroup uint s_kw[64];
+    threadgroup bfloat sA[64 * 64];
+    conv2d_implicit_nax_impl<64u, 64u, 64u, false, false>(
+        x, nullptr, w, nullptr, nullptr, bias, residual, nullptr, y, nullptr, p, tgid, tid,
+        s_b, s_oh, s_ow, s_c, s_kh, s_kw, sA, nullptr
+    );
+}
+
+/// Narrow-channel Zero-im2col Metal 4 NAX BF16-weight Conv2d (`NCHW FP32`, `64x32x64`, direct W).
+kernel void conv2d_implicit_nax_bf16_bn32(
+    device const float* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const bfloat* bias [[buffer(2)]],
+    device const float* residual [[buffer(3)]],
+    device float* y [[buffer(4)]],
+    constant ImplicitConvParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint s_b[64];
+    threadgroup uint s_oh[64];
+    threadgroup uint s_ow[64];
+    threadgroup uint s_c[64];
+    threadgroup uint s_kh[64];
+    threadgroup uint s_kw[64];
+    threadgroup bfloat sA[64 * 64];
+    conv2d_implicit_nax_impl<64u, 32u, 64u, false, false>(
+        x, nullptr, w, nullptr, nullptr, bias, residual, nullptr, y, nullptr, p, tgid, tid,
+        s_b, s_oh, s_ow, s_c, s_kh, s_kw, sA, nullptr
+    );
+}
+
+/// Zero-im2col Metal 4 NAX BF16-resident Conv2d (`NHWC BF16`, `64x64x64`, direct W).
+kernel void conv2d_implicit_nhwc_nax_bf16(
+    device const bfloat* x [[buffer(0)]],
+    device const bfloat* w [[buffer(1)]],
+    device const bfloat* bias [[buffer(2)]],
+    device const bfloat* residual [[buffer(3)]],
+    device bfloat* y [[buffer(4)]],
+    constant ImplicitConvParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint s_b[64];
+    threadgroup uint s_oh[64];
+    threadgroup uint s_ow[64];
+    threadgroup uint s_c[64];
+    threadgroup uint s_kh[64];
+    threadgroup uint s_kw[64];
+    threadgroup bfloat sA[64 * 64];
+    conv2d_implicit_nax_impl<64u, 64u, 64u, true, false>(
+        nullptr, x, w, nullptr, nullptr, bias, nullptr, residual, nullptr, y, p, tgid, tid,
+        s_b, s_oh, s_ow, s_c, s_kh, s_kw, sA, nullptr
+    );
+}
+
+/// Zero-im2col Metal 4 NAX W8A16 per-channel INT8-weight Conv2d (`NCHW FP32`, `64x64x32`, 8 KiB).
+kernel void conv2d_implicit_nax_w8a16(
+    device const float* x [[buffer(0)]],
+    device const char* w_i8 [[buffer(1)]],
+    device const float* w_scale [[buffer(2)]],
+    device const bfloat* bias [[buffer(3)]],
+    device const float* residual [[buffer(4)]],
+    device float* y [[buffer(5)]],
+    constant ImplicitConvParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint s_b[64];
+    threadgroup uint s_oh[64];
+    threadgroup uint s_ow[64];
+    threadgroup uint s_c[32];
+    threadgroup uint s_kh[32];
+    threadgroup uint s_kw[32];
+    threadgroup bfloat sA[64 * 32];
+    threadgroup bfloat sB[64 * 32];
+    conv2d_implicit_nax_impl<64u, 64u, 32u, false, true>(
+        x, nullptr, nullptr, w_i8, w_scale, bias, residual, nullptr, y, nullptr, p, tgid, tid,
+        s_b, s_oh, s_ow, s_c, s_kh, s_kw, sA, sB
+    );
+}
+
+/// Narrow-channel Zero-im2col Metal 4 NAX W8A16 Conv2d (`NCHW FP32`, `64x32x32`, 6 KiB).
+kernel void conv2d_implicit_nax_w8a16_bn32(
+    device const float* x [[buffer(0)]],
+    device const char* w_i8 [[buffer(1)]],
+    device const float* w_scale [[buffer(2)]],
+    device const bfloat* bias [[buffer(3)]],
+    device const float* residual [[buffer(4)]],
+    device float* y [[buffer(5)]],
+    constant ImplicitConvParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup uint s_b[64];
+    threadgroup uint s_oh[64];
+    threadgroup uint s_ow[64];
+    threadgroup uint s_c[32];
+    threadgroup uint s_kh[32];
+    threadgroup uint s_kw[32];
+    threadgroup bfloat sA[64 * 32];
+    threadgroup bfloat sB[32 * 32];
+    conv2d_implicit_nax_impl<64u, 32u, 32u, false, true>(
+        x, nullptr, nullptr, w_i8, w_scale, bias, residual, nullptr, y, nullptr, p, tgid, tid,
+        s_b, s_oh, s_ow, s_c, s_kh, s_kw, sA, sB
+    );
+}
+#endif

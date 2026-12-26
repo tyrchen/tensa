@@ -26,7 +26,7 @@ exclude = ["vendors", "apps/studio", "apps/studio-native"]
 resolver = "3"
 
 [workspace.package]
-version = "0.13.0"
+version = "0.14.0"
 authors = ["Tyr Chen <tyr.chen@gmail.com>"]
 edition = "2024"
 rust-version = "1.100"
@@ -115,79 +115,79 @@ validator = { version = "0.21.0", features = ["derive"] }
 winnow = "1.0.4"
 
 # tensa foundation crates
-tensa = { version = "0.13.0", path = "crates/tensa" }
-tensa-audio-train = { version = "0.13.0", path = "crates/audio-train" }
-tensa-lm-train = { version = "0.13.0", path = "crates/lm-train" }
-tensa-ops = { version = "0.13.0", path = "crates/ops" }
+tensa = { version = "0.14.0", path = "crates/tensa" }
+tensa-audio-train = { version = "0.14.0", path = "crates/audio-train" }
+tensa-lm-train = { version = "0.14.0", path = "crates/lm-train" }
+tensa-ops = { version = "0.14.0", path = "crates/ops" }
 tensa-conformance = { path = "crates/conformance" }
-tensa-core = { version = "0.13.0", path = "crates/core" }
-tensa-cpu = { version = "0.13.0", path = "crates/cpu" }
-tensa-cuda = { version = "0.13.0", path = "crates/cuda" }
-tensa-metal = { version = "0.13.0", path = "crates/metal" }
-tensa-metal-build = { version = "0.13.0", path = "crates/metal-build" }
-tensa-runtime = { version = "0.13.0", path = "crates/runtime" }
-tensa-autograd = { version = "0.13.0", path = "crates/autograd" }
-tensa-data = { version = "0.13.0", path = "crates/data" }
-tensa-graph = { version = "0.13.0", path = "crates/graph" }
-tensa-import = { version = "0.13.0", path = "crates/import" }
-tensa-nn = { version = "0.13.0", path = "crates/nn" }
-tensa-optim = { version = "0.13.0", path = "crates/optim" }
-tensa-server = { version = "0.13.0", path = "crates/server", default-features = false }
+tensa-core = { version = "0.14.0", path = "crates/core" }
+tensa-cpu = { version = "0.14.0", path = "crates/cpu" }
+tensa-cuda = { version = "0.14.0", path = "crates/cuda" }
+tensa-metal = { version = "0.14.0", path = "crates/metal" }
+tensa-metal-build = { version = "0.14.0", path = "crates/metal-build" }
+tensa-runtime = { version = "0.14.0", path = "crates/runtime" }
+tensa-autograd = { version = "0.14.0", path = "crates/autograd" }
+tensa-data = { version = "0.14.0", path = "crates/data" }
+tensa-graph = { version = "0.14.0", path = "crates/graph" }
+tensa-import = { version = "0.14.0", path = "crates/import" }
+tensa-nn = { version = "0.14.0", path = "crates/nn" }
+tensa-optim = { version = "0.14.0", path = "crates/optim" }
+tensa-server = { version = "0.14.0", path = "crates/server", default-features = false }
 tensa-server-builtins = { path = "crates/server-builtins", default-features = false }
-tensa-tensor = { version = "0.13.0", path = "crates/tensor" }
-tensa-vision-train = { version = "0.13.0", path = "crates/vision-train" }
+tensa-tensor = { version = "0.14.0", path = "crates/tensor" }
+tensa-vision-train = { version = "0.14.0", path = "crates/vision-train" }
 
 # qwen4 model crates
-tensa-qwen4-backend = { version = "0.13.0", path = "models/qwen4/crates/backend" }
-tensa-qwen4 = { version = "0.13.0", path = "models/qwen4/crates/engine" }
+tensa-qwen4-backend = { version = "0.14.0", path = "models/qwen4/crates/backend" }
+tensa-qwen4 = { version = "0.14.0", path = "models/qwen4/crates/engine" }
 
 # Path-only test helpers stay out of published Qwen4 manifests.
 qwen4-rs-conformance = { path = "models/qwen4/crates/conformance" }
 qwen4-rs-reference = { path = "models/qwen4/crates/reference" }
 
 # cohere-asr model crate
-tensa-cohere-asr = { version = "0.13.0", path = "models/cohere-asr/crates/engine" }
+tensa-cohere-asr = { version = "0.14.0", path = "models/cohere-asr/crates/engine" }
 
 # voxcpm model crates
-tensa-voxcpm-au-timepitch = { version = "0.13.0", path = "models/voxcpm/crates/au-timepitch" }
-tensa-voxcpm = { version = "0.13.0", path = "models/voxcpm/crates/engine" }
+tensa-voxcpm-au-timepitch = { version = "0.14.0", path = "models/voxcpm/crates/au-timepitch" }
+tensa-voxcpm = { version = "0.14.0", path = "models/voxcpm/crates/engine" }
 
 # index-tts model crate
-tensa-index-tts = { version = "0.13.0", path = "models/index-tts/crates/engine" }
+tensa-index-tts = { version = "0.14.0", path = "models/index-tts/crates/engine" }
 
 # cosyvoice3 model crate (clade:DES-526)
 tensa-cosyvoice3 = { version = "0.13.0", path = "models/cosyvoice3/crates/engine" }
 
 # ace-music model crate
-tensa-ace-music = { version = "0.13.0", path = "models/ace-music/crates/engine" }
+tensa-ace-music = { version = "0.14.0", path = "models/ace-music/crates/engine" }
 
 # ltx video model crate
-tensa-ltx = { version = "0.13.0", path = "models/ltx/crates/engine" }
+tensa-ltx = { version = "0.14.0", path = "models/ltx/crates/engine" }
 
 # wan 2.2 fp8 video model crate
-tensa-wan = { version = "0.13.0", path = "models/wan/crates/engine" }
+tensa-wan = { version = "0.14.0", path = "models/wan/crates/engine" }
 
 # unlimited-svg model crate
-tensa-unlimited-svg = { version = "0.13.0", path = "models/unlimited-svg/crates/engine" }
+tensa-unlimited-svg = { version = "0.14.0", path = "models/unlimited-svg/crates/engine" }
 
 # flux-schnell image + LoRA model crate
-tensa-flux-schnell = { version = "0.13.0", path = "models/flux-schnell/crates/core" }
+tensa-flux-schnell = { version = "0.14.0", path = "models/flux-schnell/crates/core" }
 
 # fish-realtime model crate (clade:RFC-134)
-tensa-fish-realtime = { version = "0.13.0", path = "models/fish-realtime/crates/engine" }
+tensa-fish-realtime = { version = "0.14.0", path = "models/fish-realtime/crates/engine" }
 
 # strands-decider model crate (clade:RFC-135)
-tensa-strands-decider = { version = "0.13.0", path = "models/strands-decider/crates/engine" }
+tensa-strands-decider = { version = "0.14.0", path = "models/strands-decider/crates/engine" }
 
 # gemma4 model crates (clade:DES-479, clade:RFC-137)
-tensa-gemma4-backbone = { version = "0.13.0", path = "models/gemma4/crates/backbone" }
-tensa-gemma4 = { version = "0.13.0", path = "models/gemma4/crates/engine" }
+tensa-gemma4-backbone = { version = "0.14.0", path = "models/gemma4/crates/backbone" }
+tensa-gemma4 = { version = "0.14.0", path = "models/gemma4/crates/engine" }
 
 # qwen3 quantized inference engines (clade:DES-509)
-tensa-qwen3 = { version = "0.13.0", path = "models/qwen3/crates/engine" }
+tensa-qwen3 = { version = "0.14.0", path = "models/qwen3/crates/engine" }
 
 # embedding-gemma2 model crate (clade:DES-512)
-tensa-embedding-gemma2 = { version = "0.13.0", path = "models/embedding-gemma2/crates/engine" }
+tensa-embedding-gemma2 = { version = "0.14.0", path = "models/embedding-gemma2/crates/engine" }
 
 [profile.release]
 opt-level = 3
