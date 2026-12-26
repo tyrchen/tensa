@@ -476,6 +476,12 @@ fn test_cli_pull_list_prints_builtin_presets_offline() {
 // Group 2: Hardware & Local Train Scaffolding (4 tests)
 // ===========================================================================
 
+fn is_gpuless_host_err(err: &str) -> bool {
+    !cfg!(target_os = "macos")
+        && (err.contains("no GPU device available")
+            || err.contains("failed to open default GPU backend"))
+}
+
 #[test]
 fn test_cli_hardware_reports_backend_device_and_budget() {
     let tmp = TempDir::new().unwrap();
@@ -483,9 +489,7 @@ fn test_cli_hardware_reports_backend_device_and_budget() {
     if !out.status.success() {
         let err = stderr_str(&out);
         assert!(
-            !cfg!(target_os = "macos")
-                && (err.contains("no GPU device available")
-                    || err.contains("failed to open default GPU backend")),
+            is_gpuless_host_err(&err),
             "tensa hardware failed unexpectedly: {err}"
         );
         return;
@@ -1807,7 +1811,11 @@ fn test_cli_serve_fast_fail_rejects_invalid_decider_adapter_and_lm_specs() {
         ],
     );
     assert!(!bad_data_dir.status.success());
-    assert!(stderr_str(&bad_data_dir).contains("artifact store"));
+    let err_data = stderr_str(&bad_data_dir);
+    assert!(
+        err_data.contains("artifact store") || is_gpuless_host_err(&err_data),
+        "unexpected stderr: {err_data}"
+    );
 
     // 3. Unknown --lm-model preset fails in resolve_causal_lm_dir before binding TCP.
     let bad_lm = run_tensa(
@@ -1823,7 +1831,11 @@ fn test_cli_serve_fast_fail_rejects_invalid_decider_adapter_and_lm_specs() {
         ],
     );
     assert!(!bad_lm.status.success());
-    assert!(stderr_str(&bad_lm).contains("nonexistent-local-preset-xyz"));
+    let err_lm = stderr_str(&bad_lm);
+    assert!(
+        err_lm.contains("nonexistent-local-preset-xyz") || is_gpuless_host_err(&err_lm),
+        "unexpected stderr: {err_lm}"
+    );
 }
 
 #[test]
@@ -1848,7 +1860,11 @@ fn test_cli_serve_rejects_bad_qwen4_config_or_dense_bits_without_binding() {
         ],
     );
     assert!(!bad_bits.status.success());
-    assert!(stderr_str(&bad_bits).contains("dense-bits"));
+    let err_bits = stderr_str(&bad_bits);
+    assert!(
+        err_bits.contains("dense-bits") || is_gpuless_host_err(&err_bits),
+        "unexpected stderr: {err_bits}"
+    );
 
     // 2. Missing --config YAML file fails inside Qwen4Plugin::register before binding TCP.
     let bad_cfg = run_tensa(
@@ -1868,5 +1884,9 @@ fn test_cli_serve_rejects_bad_qwen4_config_or_dense_bits_without_binding() {
         ],
     );
     assert!(!bad_cfg.status.success());
-    assert!(stderr_str(&bad_cfg).contains("failed to load config"));
+    let err_cfg = stderr_str(&bad_cfg);
+    assert!(
+        err_cfg.contains("failed to load config") || is_gpuless_host_err(&err_cfg),
+        "unexpected stderr: {err_cfg}"
+    );
 }
