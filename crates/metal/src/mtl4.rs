@@ -30,8 +30,8 @@ use objc2_foundation::NSObjectProtocol;
 use objc2_metal::{
     MTL4ArgumentTable, MTL4ArgumentTableDescriptor, MTL4CommandAllocator, MTL4CommandBuffer,
     MTL4CommandEncoder, MTL4CommandQueue, MTL4ComputeCommandEncoder, MTL4VisibilityOptions,
-    MTLAllocation, MTLBuffer, MTLDevice, MTLEvent, MTLResidencySet, MTLResidencySetDescriptor,
-    MTLResourceOptions, MTLSharedEvent, MTLSize, MTLStages,
+    MTLAllocation, MTLBuffer, MTLCommandBuffer, MTLDevice, MTLEvent, MTLResidencySet,
+    MTLResidencySetDescriptor, MTLResourceOptions, MTLSharedEvent, MTLSize, MTLStages,
 };
 use tensa_core::{BackendError, Result};
 
@@ -331,6 +331,17 @@ impl Mtl4Runtime {
 
     pub(crate) fn queue_retained(&self) -> Retained<ProtocolObject<dyn MTL4CommandQueue>> {
         self.q4.clone()
+    }
+
+    pub(crate) fn encode_wait_on_cmd_buf(
+        &self,
+        cmd_buf: &ProtocolObject<dyn objc2_metal::MTLCommandBuffer>,
+    ) {
+        let latest = self.ev_val.load(Ordering::Acquire);
+        if latest > 0 && self.ev.signaledValue() < latest {
+            let ev_base: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.ev);
+            cmd_buf.encodeWaitForEvent_value(ev_base, latest);
+        }
     }
 
     pub(crate) fn tracker(&self) -> &Arc<Mtl4ResidencyTracker> {
@@ -736,6 +747,11 @@ impl Mtl4Batch {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             self.rt.tracker.flush_if_dirty();
+            let ev_base: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.rt.ev);
+            let prev = self.rt.ev_val.load(Ordering::Acquire);
+            if prev > 0 {
+                self.rt.q4.waitForEvent_value(ev_base, prev);
+            }
             let cb_ptr = NonNull::from(&*slot.cb);
             let arr: [NonNull<ProtocolObject<dyn MTL4CommandBuffer>>; 1] = [cb_ptr];
             // SAFETY: `arr` points to one valid, ended `MTL4CommandBuffer` owned by `slot`.
@@ -746,7 +762,6 @@ impl Mtl4Batch {
                     .commit_count(NonNull::new_unchecked(arr.as_ptr().cast_mut()), 1);
             }
             let val = self.rt.ev_val.fetch_add(1, Ordering::AcqRel) + 1;
-            let ev_base: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.rt.ev);
             self.rt.q4.signalEvent_value(ev_base, val);
             self.rt.tracker.note_submitted(val);
             val

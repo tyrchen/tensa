@@ -245,9 +245,20 @@ pub fn quantize_f32_to_f8e4m3_per_tensor(src: &[f32]) -> (Vec<u8>, f32) {
     if amax == 0.0 {
         return (vec![0_u8; src.len()], 1.0);
     }
-    let scale = amax / F8E4M3_MAX;
-    let inv_scale = 1.0 / scale;
-    let out = src.iter().map(|&v| f32_to_f8e4m3(v * inv_scale)).collect();
+    let scale_f64 = f64::from(amax) / f64::from(F8E4M3_MAX);
+    let scale = (scale_f64 as f32).max(f32::MIN_POSITIVE);
+    let inv_scale = 1.0_f64 / f64::from(scale);
+    let out = src
+        .iter()
+        .map(|&v| {
+            let scaled = if v == 0.0 {
+                v
+            } else {
+                (f64::from(v) * inv_scale) as f32
+            };
+            f32_to_f8e4m3(scaled)
+        })
+        .collect();
     (out, scale)
 }
 

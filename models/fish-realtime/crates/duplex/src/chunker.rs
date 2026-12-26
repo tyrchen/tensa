@@ -64,8 +64,16 @@ impl SentenceChunker {
             char_count += 1;
             let end_idx = byte_idx + ch.len_utf8();
             if is_strong_boundary(ch) {
-                // Avoid splitting decimal numbers like `3.5` or abbreviations like `v0.1`.
-                if ch == '.' && end_idx < bytes.len() && bytes[end_idx].is_ascii_alphanumeric() {
+                // Avoid splitting decimal numbers like `3.5` or version numbers like `v3.14`.
+                // When `.` follows an ASCII digit at the very end of the streaming buffer, wait
+                // for one lookahead byte (or `flush()`) while normal sentence-ending `.` after
+                // words still flushes immediately for low-latency TTS.
+                if ch == '.'
+                    && ((end_idx < bytes.len() && bytes[end_idx].is_ascii_alphanumeric())
+                        || (end_idx == bytes.len()
+                            && byte_idx > 0
+                            && bytes[byte_idx - 1].is_ascii_digit()))
+                {
                     continue;
                 }
                 return Some(end_idx);

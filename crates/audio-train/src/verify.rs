@@ -747,17 +747,17 @@ impl DirVerifyReport {
 
         let mut failed_gates = Vec::new();
         if let Some(m) = utmos_mean
-            && m < gates.utmos_mean_min
+            && (!m.is_finite() || m < gates.utmos_mean_min)
         {
             failed_gates.push(format!("UTMOS_mean {m:.2} < {:.2}", gates.utmos_mean_min));
         }
         if let Some(m) = utmos_min
-            && m < gates.utmos_min_floor
+            && (!m.is_finite() || m < gates.utmos_min_floor)
         {
             failed_gates.push(format!("UTMOS_min {m:.2} < {:.2}", gates.utmos_min_floor));
         }
         if let Some(m) = speaker_sim_mean
-            && m < gates.speaker_sim_mean_min
+            && (!m.is_finite() || m < gates.speaker_sim_mean_min)
         {
             failed_gates.push(format!(
                 "SpkSim_mean {m:.3} < {:.3}",
@@ -765,7 +765,7 @@ impl DirVerifyReport {
             ));
         }
         if let Some(m) = speaker_sim_min
-            && m < gates.speaker_sim_min_floor
+            && (!m.is_finite() || m < gates.speaker_sim_min_floor)
         {
             failed_gates.push(format!(
                 "SpkSim_min {m:.3} < {:.3}",
@@ -773,7 +773,7 @@ impl DirVerifyReport {
             ));
         }
         if let Some(m) = abx_margin_mean
-            && m < gates.abx_margin_mean_min
+            && (!m.is_finite() || m < gates.abx_margin_mean_min)
         {
             failed_gates.push(format!(
                 "ABX_margin {m:+.3} < {:+.3}",
@@ -781,35 +781,35 @@ impl DirVerifyReport {
             ));
         }
         if let Some(ref_f0) = gates.ref_f0_med_hz
-            && f0_med_mean > 1.0
-            && (f0_med_mean - ref_f0).abs() > gates.f0_med_max_diff_hz
+            && (!f0_med_mean.is_finite()
+                || (f0_med_mean > 1.0 && (f0_med_mean - ref_f0).abs() > gates.f0_med_max_diff_hz))
         {
             failed_gates.push(format!(
                 "F0_med {f0_med_mean:.1}Hz vs ref {ref_f0:.1}Hz (|diff|>{:.0}Hz)",
                 gates.f0_med_max_diff_hz
             ));
         }
-        if f0_iqr_mean > gates.f0_iqr_max_hz {
+        if !f0_iqr_mean.is_finite() || f0_iqr_mean > gates.f0_iqr_max_hz {
             failed_gates.push(format!(
                 "F0_IQR {f0_iqr_mean:.1}Hz > {:.1}Hz",
                 gates.f0_iqr_max_hz
             ));
         }
-        if inner_sil_mean > gates.inner_sil_max {
+        if !inner_sil_mean.is_finite() || inner_sil_mean > gates.inner_sil_max {
             failed_gates.push(format!(
                 "InSil {:.1}% > {:.1}%",
                 inner_sil_mean * 100.0,
                 gates.inner_sil_max * 100.0
             ));
         }
-        if inner_pauses_mean > gates.inner_pauses_max {
+        if !inner_pauses_mean.is_finite() || inner_pauses_mean > gates.inner_pauses_max {
             failed_gates.push(format!(
                 "Pauses {inner_pauses_mean:.1} > {:.1}",
                 gates.inner_pauses_max
             ));
         }
         if let Some(m) = asr_cer_mean
-            && m > gates.asr_cer_mean_max
+            && (!m.is_finite() || m > gates.asr_cer_mean_max)
         {
             failed_gates.push(format!(
                 "ASR_CER_mean {:.1}% > {:.1}%",
@@ -817,13 +817,13 @@ impl DirVerifyReport {
                 gates.asr_cer_mean_max * 100.0
             ));
         }
-        if spike_db_mean > gates.spike_db_mean_max {
+        if !spike_db_mean.is_finite() || spike_db_mean > gates.spike_db_mean_max {
             failed_gates.push(format!(
                 "Spike_mean {spike_db_mean:.1}dB > {:.1}dB",
                 gates.spike_db_mean_max
             ));
         }
-        if df_sharp_mean < gates.df_sharp_mean_min {
+        if !df_sharp_mean.is_finite() || df_sharp_mean < gates.df_sharp_mean_min {
             failed_gates.push(format!(
                 "df_sharp_mean {df_sharp_mean:.3} < {:.3}",
                 gates.df_sharp_mean_min

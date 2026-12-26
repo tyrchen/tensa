@@ -146,6 +146,14 @@ impl SafetensorsRepo {
                     reason: format!("no safetensors files found in {}", model_dir.display()),
                 });
             }
+            let canonical_dir = std::fs::canonicalize(model_dir)?;
+            let canonical_single = std::fs::canonicalize(&single)?;
+            if !canonical_single.starts_with(&canonical_dir) {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "SafetensorsRepo::open",
+                    reason: "model.safetensors symlink resolves outside model_dir".to_owned(),
+                });
+            }
             vec![single]
         };
         Self::open_shards(&shard_paths, model_dir)

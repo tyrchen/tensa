@@ -148,9 +148,12 @@ pub fn control_ranges(script: &str) -> Result<Vec<Range<usize>>> {
         input = input
             .get(position.saturating_add(2)..)
             .ok_or_else(|| invalid("invalid control boundary"))?;
-        take_until::<_, _, ContextError>(1..=256, "]]")
+        let body = take_until::<_, _, ContextError>(1..=256, "]]")
             .parse_next(&mut input)
             .map_err(|_| invalid("control must end with ]] and fit within 256 bytes"))?;
+        if body.len() > 256 {
+            return Err(invalid("control must end with ]] and fit within 256 bytes"));
+        }
         input = input
             .strip_prefix("]]")
             .ok_or_else(|| invalid("unterminated control"))?;

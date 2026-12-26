@@ -61,7 +61,10 @@ fn validate_identifier(id: &str, label: &str) -> Result<(), ApiError> {
 }
 
 fn resolve_user_id(headers: &HeaderMap, query: &UserQuery) -> Result<String, ApiError> {
-    if let Some(raw) = headers.get(USER_ID_HEADER).and_then(|v| v.to_str().ok()) {
+    if let Some(val) = headers.get(USER_ID_HEADER) {
+        let raw = val.to_str().map_err(|_| {
+            ApiError::bad_request("user id header must contain valid ASCII characters")
+        })?;
         let trimmed = raw.trim();
         if !trimmed.is_empty() {
             validate_identifier(trimmed, "user id")?;

@@ -978,6 +978,15 @@ impl LtxDitModel {
         }
         let run_audio = ws.run_audio && audio_latents.is_some() && audio_ctx.is_some();
         let a_tokens = ws.audio_shape.map_or(0, |s| s.num_tokens());
+        if run_audio && let Some(a_lat) = audio_latents {
+            let expected_a = a_tokens * self.config.audio_out_channels;
+            if a_lat.len() != expected_a {
+                return Err(DitError::Config(format!(
+                    "audio_latents len {} != expected {expected_a}",
+                    a_lat.len()
+                )));
+            }
+        }
 
         // 1. Evaluate AdaLN MLPs on CPU (FP32, < 0.2 ms) and pack ALL 48 blocks + final norm into
         //    ONE contiguous BF16 host buffer -> single write_slice into `ws.mod_pack`.

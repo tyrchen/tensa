@@ -213,8 +213,11 @@ impl VoiceStore {
             if !meta_path.is_file() {
                 continue;
             }
-            let raw = std::fs::read_to_string(&meta_path)
-                .map_err(|e| VoxCpmError::io_path(&meta_path, e))?;
+            let raw = match std::fs::read_to_string(&meta_path) {
+                Ok(r) => r,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(VoxCpmError::io_path(&meta_path, e)),
+            };
             if let Ok(meta) = serde_json::from_str::<VoiceProfileMeta>(&raw) {
                 profiles.push(meta);
             }

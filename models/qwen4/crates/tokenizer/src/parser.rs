@@ -169,18 +169,34 @@ impl StreamEventParser {
 
     fn drain(&mut self, step: &mut ParseStep, eof: bool) {
         loop {
-            // Check caller stop sequences first when outside tool call XML.
+            // Check caller stop sequences first when outside tool call XML, unless a `<tool_call>`
+            // tag (or `</think>` in Thinking mode) begins earlier in `self.buf` so single-chunk
+            // and 1-char streaming parse identically when a stop string appears inside tool args.
             if self.mode != ParserMode::ToolCall
                 && let Some((stop_pos, stop_seq)) = self.find_earliest_stop()
             {
-                let before = self.buf[..stop_pos].to_owned();
-                self.buf.clear();
-                self.emit_plain(&before, step);
-                self.stopped = true;
-                self.matched_stop = Some(stop_seq.clone());
-                step.hit_stop_sequence = true;
-                step.matched_stop_sequence = Some(stop_seq);
-                return;
+                let earlier_tool = match self.mode {
+                    ParserMode::Text => self.buf[..stop_pos].contains(TOOL_OPEN),
+                    ParserMode::Thinking => {
+                        matches!(
+                            find_unclosed_think_tool_call(&self.buf, eof),
+                            ToolCallScan::Found(tp) if tp < stop_pos
+                        )
+                    }
+                    ParserMode::ToolCall => false,
+                };
+                let earlier_think_close =
+                    self.mode == ParserMode::Thinking && self.buf[..stop_pos].contains(THINK_CLOSE);
+                if !earlier_tool && !earlier_think_close {
+                    let before = self.buf[..stop_pos].to_owned();
+                    self.buf.clear();
+                    self.emit_plain(&before, step);
+                    self.stopped = true;
+                    self.matched_stop = Some(stop_seq.clone());
+                    step.hit_stop_sequence = true;
+                    step.matched_stop_sequence = Some(stop_seq);
+                    return;
+                }
             }
 
             match self.mode {
