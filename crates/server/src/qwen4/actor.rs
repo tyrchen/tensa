@@ -4092,17 +4092,7 @@ fn yield_to_active_decoders(
     let mut idx = 0;
     while idx < active_sessions.len() {
         let mut active = active_sessions.remove(idx);
-        let tx = active.req.tx.clone();
-        let cancel = Arc::clone(&active.req.cancel);
-        let step_res = active.session.step(
-            model,
-            &mut active.cache,
-            &cancel,
-            1,
-            active.grammar.as_mut(),
-            |_, _| {},
-            |tok| tx.send(TokenEvent::Token(tok)).is_ok(),
-        );
+        let step_res = step_solo_session(model, &mut active, 1, prefix_cache);
         match step_res {
             Ok(StreamStepOutcome::Continue) => {
                 active_sessions.insert(idx, active);
