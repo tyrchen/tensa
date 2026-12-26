@@ -75,7 +75,7 @@ Core & compute
                          └─► tensa-graph ─► tensa-autograd ─► tensa-tensor ─► tensa-ops
 
   tensa-lm-train ─► tensa-graph + tensa-optim
-  tensa-audio-train ─► tensa-ops
+  tensa-audio-train ─► tensa-nn + tensa-autograd + tensa-tensor + tensa-ops
   tensa-ops ─┬─► tensa-cpu / tensa-metal / tensa-cuda ─► tensa-core
              └─► tensa-metal-build (Apple build dependency)
 ```
