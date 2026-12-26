@@ -241,7 +241,9 @@ pub fn emit_metal_msl(spec: &FusedKernelSpec) -> String {
                 }
                 GraphReduceOp::LogSumExp => {
                     // Online numerically stable 2-pass fused LogSumExp (reads from L1 cache on pass
-                    // 2)
+                    // 2). Keep `row_max` separate from `sg_buf` so warp 0 cannot overwrite it with
+                    // `s_sg` before other warps read `rmax`.
+                    s.push_str("    threadgroup float row_max;\n");
                     s.push_str("    float lmax = -INFINITY;\n");
                     s.push_str("    for (uint j = tid; j < u.cols; j += 256u) {\n");
                     s.push_str("        ulong idx = row_base + ulong(j);\n");
@@ -255,10 +257,10 @@ pub fn emit_metal_msl(spec: &FusedKernelSpec) -> String {
                     s.push_str(
                         "        float m = simd_max((lane < 8u) ? sg_buf[lane] : -INFINITY);\n",
                     );
-                    s.push_str("        if (lane == 0u) sg_buf[0] = m;\n");
+                    s.push_str("        if (lane == 0u) row_max = m;\n");
                     s.push_str("    }\n");
                     s.push_str("    threadgroup_barrier(mem_flags::mem_threadgroup);\n");
-                    s.push_str("    float rmax = sg_buf[0];\n");
+                    s.push_str("    float rmax = row_max;\n");
                     s.push_str("    float lsum = 0.0f;\n");
                     s.push_str("    for (uint j = tid; j < u.cols; j += 256u) {\n");
                     s.push_str("        ulong idx = row_base + ulong(j);\n");
@@ -367,6 +369,9 @@ pub fn emit_cuda_source(spec: &FusedKernelSpec) -> String {
                     s.push_str("    }\n}");
                 }
                 GraphReduceOp::LogSumExp => {
+                    // Keep `row_max` separate from `sg_buf` so warp 0 cannot overwrite `sg_buf[0]`
+                    // with its pass-2 sum before other warps read `rmax`.
+                    s.push_str("    __shared__ float row_max;\n");
                     s.push_str("    float lmax = -INFINITY;\n");
                     s.push_str("    for (uint j = tid; j < u.cols; j += 256u) {\n");
                     s.push_str("        ulong idx = row_base + j;\n");
@@ -380,9 +385,9 @@ pub fn emit_cuda_source(spec: &FusedKernelSpec) -> String {
                         "        float m = warp_max((lane < 8u) ? sg_buf[lane] : -INFINITY);\n",
                     );
                     s.push_str(
-                        "        if (lane == 0u) sg_buf[0] = m;\n    }\n    __syncthreads();\n",
+                        "        if (lane == 0u) row_max = m;\n    }\n    __syncthreads();\n",
                     );
-                    s.push_str("    float rmax = sg_buf[0];\n    float lsum = 0.0f;\n");
+                    s.push_str("    float rmax = row_max;\n    float lsum = 0.0f;\n");
                     s.push_str("    for (uint j = tid; j < u.cols; j += 256u) {\n");
                     s.push_str("        ulong idx = row_base + j;\n");
                     let root2 = emit_body_exprs(spec, "idx", true, &mut s);

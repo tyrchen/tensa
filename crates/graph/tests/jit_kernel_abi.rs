@@ -153,6 +153,29 @@ fn test_should_keep_uniform_layout_identical_in_rust_and_cuda() {
     );
 }
 
+#[test]
+fn test_should_keep_logsumexp_row_max_disjoint_from_sg_buf_in_cuda_and_metal() {
+    for keepdim in [false, true] {
+        let spec = single_fused_spec(&weighted_sum_graph(
+            2,
+            Some((GraphReduceOp::LogSumExp, keepdim)),
+        ));
+        let cuda = emit_cuda_source(&spec);
+        assert!(cuda.contains("__shared__ float row_max;"));
+        assert!(cuda.contains("row_max = m;"));
+        assert!(cuda.contains("float rmax = row_max;"));
+        assert!(!cuda.contains("sg_buf[0] = m;"));
+        assert!(!cuda.contains("float rmax = sg_buf[0];"));
+
+        let msl = emit_metal_msl(&spec);
+        assert!(msl.contains("threadgroup float row_max;"));
+        assert!(msl.contains("row_max = m;"));
+        assert!(msl.contains("float rmax = row_max;"));
+        assert!(!msl.contains("sg_buf[0] = m;"));
+        assert!(!msl.contains("float rmax = sg_buf[0];"));
+    }
+}
+
 /// Positive, input-dependent values, so that sums do not cancel.
 fn input_values(len: usize, input: usize) -> Vec<f32> {
     let step = 0.013 * (input as f32 + 1.0);

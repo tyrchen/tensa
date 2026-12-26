@@ -613,6 +613,14 @@ fn e2e_jit_manual_layernorm_and_rmsnorm_graph_parity_metal() -> Result<()> {
     run_manual_layernorm_rmsnorm(&dev, "metal")
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU with CUDA driver"]
+fn e2e_jit_manual_layernorm_and_rmsnorm_graph_parity_cuda() -> Result<()> {
+    let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+    run_manual_layernorm_rmsnorm(&dev, "cuda")
+}
+
 fn run_fused_reduce_broadcast_keepdim<B: JitBackend>(dev: &Device<B>, label: &str) -> Result<()> {
     let compiler = JitCompiler::new(dev.clone());
     for &op in &[
