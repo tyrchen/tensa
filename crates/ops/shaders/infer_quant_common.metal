@@ -144,12 +144,16 @@ inline void infer_embed_lookup_impl(
         infer_embed_lookup_impl<ACT_T, BITS>(token_ids, w_q, scales, biases, out, p, gid); \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_EMBED(4, f16, half)
 DEFINE_INFER_EMBED(6, f16, half)
 DEFINE_INFER_EMBED(8, f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_EMBED(4, bf16, bf16_t)
 DEFINE_INFER_EMBED(6, bf16, bf16_t)
 DEFINE_INFER_EMBED(8, bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 2. M == 1 High-Bandwidth Affine QMV (NR = 4 or 2 rows/simdgroup)
@@ -286,6 +290,7 @@ inline void infer_qmv_affine_impl(
         infer_qmv_affine_impl<ACT_T, BITS, NR, FUSED>(x, w_q, scales, biases, y, p, lane, gid.y); \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_QMV(infer_qmv_affine_3b, 3, 4, false, f16, half)
 DEFINE_INFER_QMV(infer_qmv_affine_4b, 4, 4, false, f16, half)
 DEFINE_INFER_QMV(infer_qmv_affine_6b, 6, 4, false, f16, half)
@@ -293,7 +298,9 @@ DEFINE_INFER_QMV(infer_qmv_affine_8b, 8, 4, false, f16, half)
 DEFINE_INFER_QMV(infer_qmv_narrow_4b, 4, 2, false, f16, half)
 DEFINE_INFER_QMV(infer_qmv_gate_up_swiglu_3b, 3, 4, true, f16, half)
 DEFINE_INFER_QMV(infer_qmv_gate_up_swiglu_4b, 4, 4, true, f16, half)
+#endif
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_QMV(infer_qmv_affine_3b, 3, 4, false, bf16, bf16_t)
 DEFINE_INFER_QMV(infer_qmv_affine_4b, 4, 4, false, bf16, bf16_t)
 DEFINE_INFER_QMV(infer_qmv_affine_6b, 6, 4, false, bf16, bf16_t)
@@ -301,6 +308,7 @@ DEFINE_INFER_QMV(infer_qmv_affine_8b, 8, 4, false, bf16, bf16_t)
 DEFINE_INFER_QMV(infer_qmv_narrow_4b, 4, 2, false, bf16, bf16_t)
 DEFINE_INFER_QMV(infer_qmv_gate_up_swiglu_3b, 3, 4, true, bf16, bf16_t)
 DEFINE_INFER_QMV(infer_qmv_gate_up_swiglu_4b, 4, 4, true, bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 3. Zero-Spill Multi-Row Affine QMM (`M_FIXED in 2..=8`)
@@ -469,19 +477,23 @@ inline void infer_qmm_fixed_impl(
     DEFINE_INFER_QMM_GATE_UP(7, BITS, SUFFIX, ACT_T)                           \
     DEFINE_INFER_QMM_GATE_UP(8, BITS, SUFFIX, ACT_T)
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_QMM_M_FAMILY(3, f16, half)
 DEFINE_INFER_QMM_M_FAMILY(4, f16, half)
 DEFINE_INFER_QMM_M_FAMILY(6, f16, half)
 DEFINE_INFER_QMM_M_FAMILY(8, f16, half)
 DEFINE_INFER_QMM_GATE_UP_FAMILY(3, f16, half)
 DEFINE_INFER_QMM_GATE_UP_FAMILY(4, f16, half)
+#endif
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_QMM_M_FAMILY(3, bf16, bf16_t)
 DEFINE_INFER_QMM_M_FAMILY(4, bf16, bf16_t)
 DEFINE_INFER_QMM_M_FAMILY(6, bf16, bf16_t)
 DEFINE_INFER_QMM_M_FAMILY(8, bf16, bf16_t)
 DEFINE_INFER_QMM_GATE_UP_FAMILY(3, bf16, bf16_t)
 DEFINE_INFER_QMM_GATE_UP_FAMILY(4, bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 4. Hardware `simdgroup_matrix` Tiled QMM (`BM=32, BN=32`)
@@ -787,11 +799,15 @@ inline void infer_qmm_tiled_bf16_impl(
         );                                                                     \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_QMM_TILED_F16(3)
 DEFINE_INFER_QMM_TILED_F16(4)
 DEFINE_INFER_QMM_TILED_F16(6)
 DEFINE_INFER_QMM_TILED_F16(8)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_QMM_TILED_BF16(3)
 DEFINE_INFER_QMM_TILED_BF16(4)
 DEFINE_INFER_QMM_TILED_BF16(6)
 DEFINE_INFER_QMM_TILED_BF16(8)
+#endif

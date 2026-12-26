@@ -110,8 +110,12 @@ inline void audio_infer_im2col_3x3_s2_p1_impl(
         audio_infer_im2col_3x3_s2_p1_impl<ACT_T>(inp, out, p, gid);            \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_AUDIO_INFER_IM2COL(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_AUDIO_INFER_IM2COL(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 2. Dense Tiled GEMM (`y = x @ W^T [+ bias] [-> gelu] [+ res]`, `BM=32, BN=32, BK=32`)
@@ -119,6 +123,7 @@ DEFINE_AUDIO_INFER_IM2COL(bf16, bf16_t)
 //    - BF16: `simdgroup_float8x8` (full BF16 range, Metal 2.4+ compatible)
 // ---------------------------------------------------------------------------
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 kernel void audio_infer_gemm_tiled_f16(
     const device half* x [[buffer(0)]],
     const device half* w [[buffer(1)]],
@@ -210,7 +215,9 @@ kernel void audio_infer_gemm_tiled_f16(
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+#endif
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 kernel void audio_infer_gemm_tiled_bf16(
     const device bf16_t* x [[buffer(0)]],
     const device bf16_t* w [[buffer(1)]],
@@ -302,6 +309,7 @@ kernel void audio_infer_gemm_tiled_bf16(
         simdgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
+#endif
 
 // ---------------------------------------------------------------------------
 // 3. Conv Reorder (`[B, F, T, C]` -> `[B, T, C * F]`) & Chunk PosEmb Compaction
@@ -345,8 +353,12 @@ kernel void audio_infer_gemm_tiled_bf16(
         );                                                                     \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_AUDIO_INFER_REORDER_AND_POSEMB(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_AUDIO_INFER_REORDER_AND_POSEMB(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 4. Zero-Barrier 1-SG LayerNorm & Bias/Activation Fusion
@@ -442,8 +454,12 @@ inline void audio_infer_layer_norm_impl(
         }                                                                      \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_AUDIO_INFER_NORM_AND_BIAS(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_AUDIO_INFER_NORM_AND_BIAS(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 5. Block-Diagonal Bidirectional Windowed Multi-Head Self-Attention
@@ -523,5 +539,9 @@ inline void audio_infer_windowed_mha_impl(
         audio_infer_windowed_mha_impl<ACT_T>(qkv, out, p, tg_id, lane);        \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_AUDIO_INFER_WINDOWED_MHA(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_AUDIO_INFER_WINDOWED_MHA(bf16, bf16_t)
+#endif
