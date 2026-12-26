@@ -574,6 +574,54 @@ fn run_smoke_test(bench_seq: Option<usize>) -> Result<()> {
     Ok(())
 }
 
+const MAX_PROMPT_ID_BYTES: usize = 128;
+
+fn validate_prompt_id(id: &str) -> Result<()> {
+    if id.is_empty() || id.len() > MAX_PROMPT_ID_BYTES {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "eval prompt id must be 1..={MAX_PROMPT_ID_BYTES} ASCII bytes, got len {}",
+            id.len()
+        )));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "eval prompt id contains disallowed characters (allowed: [A-Za-z0-9_-]): {id:?}"
+        )));
+    }
+    Ok(())
+}
+
+fn safe_eval_wav_path(out_dir: &Path, id: &str) -> Result<PathBuf> {
+    validate_prompt_id(id)?;
+    let canon_dir = fs::canonicalize(out_dir)?;
+    let target = canon_dir.join(format!("{id}.wav"));
+    if target.parent() != Some(canon_dir.as_path()) {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "eval output path escapes target directory: {}",
+            target.display()
+        )));
+    }
+    if let Ok(meta) = fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "refusing to write eval audio through symlink: {}",
+                target.display()
+            )));
+        }
+        let canon_target = fs::canonicalize(&target)?;
+        if !canon_target.starts_with(&canon_dir) {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "eval output path escapes target directory: {}",
+                canon_target.display()
+            )));
+        }
+    }
+    Ok(target)
+}
+
 fn load_prompts(text: Option<String>, eval_json: Option<PathBuf>) -> Result<Vec<EvalPrompt>> {
     if let Some(t) = text {
         return Ok(vec![EvalPrompt {
@@ -587,6 +635,9 @@ fn load_prompts(text: Option<String>, eval_json: Option<PathBuf>) -> Result<Vec<
     let raw = fs::read_to_string(&path)?;
     let prompts: Vec<EvalPrompt> = serde_json::from_str(&raw)
         .map_err(|e| AudioTrainError::InvalidArg(format!("parse {}: {e}", path.display())))?;
+    for p in &prompts {
+        validate_prompt_id(&p.id)?;
+    }
     Ok(prompts)
 }
 
@@ -688,7 +739,7 @@ fn run_infer(
         let gen_s = wav.len() as f32 / TARGET_SR as f32;
         total_gen_s += gen_s;
         total_wall_s += wall_s;
-        let wav_path = out_dir.join(format!("{}.wav", p.id));
+        let wav_path = safe_eval_wav_path(out_dir, &p.id)?;
         write_wav_24k(&wav_path, &wav)?;
         let spec = verify::spectral_audit(&wav, TARGET_SR);
         let w16 = verify::resample_to_16k(&wav, TARGET_SR)?;
@@ -1044,7 +1095,10 @@ fn run_train_lora(
             );
         }
 
-        if eval_every > 0 && (step % eval_every == 0 || step == steps) {
+        let is_final = step == steps;
+        let run_periodic = eval_every > 0 && step.is_multiple_of(eval_every);
+        let run_eval = eval_every > 0 && (run_periodic || is_final);
+        if run_periodic || is_final {
             // Temporarily swap in EMA shadow weights for checkpointing + eval
             let backup: Vec<Tensor<DefaultAudioBackend>> = if !ema_shadow.is_empty() {
                 let prev = trainable.iter().map(|p| p.data().clone()).collect();
@@ -1059,10 +1113,10 @@ fn run_train_lora(
             let ckpt_path = out_dir.join(format!("lora_step_{step:05}.safetensors"));
             model.save_lora(&ckpt_path)?;
             let latest_path = out_dir.join("lora_latest.safetensors");
-            let _ = fs::copy(&ckpt_path, &latest_path);
+            fs::copy(&ckpt_path, &latest_path)?;
 
-            if let Some((ref rmel, ref rtxt, ref prompts)) = eval_ctx {
-                model.prepare_for_inference(true)?;
+            if run_eval && let Some((ref rmel, ref rtxt, ref prompts)) = eval_ctx {
+                model.prepare_for_eval(true)?;
                 let eval_dir = out_dir.join(format!("eval_step_{step:05}"));
                 fs::create_dir_all(&eval_dir)?;
                 let mut us = Vec::new();
@@ -1082,7 +1136,8 @@ fn run_train_lora(
                         1.0,
                         42 + pi as u64,
                     )?;
-                    write_wav_24k(&eval_dir.join(format!("{}.wav", pr.id)), &wav)?;
+                    let wav_path = safe_eval_wav_path(&eval_dir, &pr.id)?;
+                    write_wav_24k(&wav_path, &wav)?;
                     if let Some(ref m) = utmos {
                         let w16 = verify::resample_to_16k(&wav, TARGET_SR)?;
                         us.push(m.score_16k(&w16)?);
@@ -1225,5 +1280,51 @@ fn main() -> Result<()> {
             resume_lora.as_deref(),
             seed,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_prompt_id_and_safe_eval_wav_path() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let ok = safe_eval_wav_path(dir.path(), "01_cpu_en-zh")?;
+        assert!(ok.ends_with("01_cpu_en-zh.wav"));
+
+        for bad in [
+            "",
+            "../escape",
+            "..\\escape",
+            "/etc/passwd",
+            "sub/clip",
+            "clip.wav",
+            "bad\0id",
+            &"a".repeat(MAX_PROMPT_ID_BYTES + 1),
+        ] {
+            assert!(
+                validate_prompt_id(bad).is_err(),
+                "expected invalid prompt id to be rejected: {bad:?}"
+            );
+            assert!(
+                safe_eval_wav_path(dir.path(), bad).is_err(),
+                "expected invalid path to be rejected: {bad:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir()?;
+            let target = outside.path().join("outside.wav");
+            fs::write(&target, b"keep")?;
+            let link = dir.path().join("linked.wav");
+            std::os::unix::fs::symlink(&target, &link)?;
+            assert!(
+                safe_eval_wav_path(dir.path(), "linked").is_err(),
+                "symlink target inside out_dir must be rejected"
+            );
+        }
+        Ok(())
     }
 }

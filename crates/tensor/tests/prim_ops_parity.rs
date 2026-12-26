@@ -600,6 +600,10 @@ fn test_rope_interleaved_grouped_conv1d_and_bf16_linear_parity() -> anyhow::Resu
     let cpu_y = cpu_x.rope_interleaved_bshd(&cpu_cos, &cpu_sin, false)?;
     let cpu_back = cpu_y.rope_interleaved_bshd(&cpu_cos, &cpu_sin, true)?;
     let cpu_y_v = cpu_y.to_vec_f32()?;
+    assert!(
+        cpu_y_v.iter().all(|v| v.is_finite()),
+        "CPU rope_interleaved_bshd produced non-finite output"
+    );
     for (a, bv) in x_v.iter().zip(cpu_back.to_vec_f32()?.iter()) {
         assert!((a - bv).abs() < 1e-5, "RoPE inverse mismatch: {a} vs {bv}");
     }
@@ -624,6 +628,41 @@ fn test_rope_interleaved_grouped_conv1d_and_bf16_linear_parity() -> anyhow::Resu
     assert!(
         cpu_conv_v.iter().all(|v| v.is_finite()),
         "CPU grouped_conv1d_btc produced non-finite output"
+    );
+
+    // BF16 inputs must safely upcast to F32 (never read half-width buffers as float*) and
+    // integer inputs must be rejected explicitly.
+    let cpu_x_bf16 = cpu_x.to_dtype(DType::BF16)?;
+    let cpu_y_from_bf16 = cpu_x_bf16
+        .rope_interleaved_bshd(&cpu_cos.to_dtype(DType::BF16)?, &cpu_sin, false)?
+        .to_vec_f32()?;
+    for (a, bv) in cpu_y_v.iter().zip(cpu_y_from_bf16.iter()) {
+        assert!((a - bv).abs() < 2e-2, "BF16 RoPE mismatch: {a} vs {bv}");
+    }
+    let cpu_conv_from_bf16 = cpu_cx
+        .to_dtype(DType::BF16)?
+        .grouped_conv1d_btc(
+            &cpu_cw.to_dtype(DType::BF16)?,
+            &cpu_cb,
+            groups,
+            ks / 2,
+            true,
+        )?
+        .to_vec_f32()?;
+    assert!(cpu_conv_from_bf16.iter().all(|v| v.is_finite()));
+    let cpu_i32 = Tensor::from_slice_i32(&cpu_dev, &vec![0i32; b * s * h * d], [b, s, h, d])?;
+    assert!(
+        cpu_i32
+            .rope_interleaved_bshd(&cpu_cos, &cpu_sin, false)
+            .is_err(),
+        "rope_interleaved_bshd must reject non-floating dtypes"
+    );
+    let cpu_ci32 = Tensor::from_slice_i32(&cpu_dev, &vec![0i32; cb * cs * cd], [cb, cs, cd])?;
+    assert!(
+        cpu_ci32
+            .grouped_conv1d_btc(&cpu_cw, &cpu_cb, groups, ks / 2, false)
+            .is_err(),
+        "grouped_conv1d_btc must reject non-floating dtypes"
     );
 
     #[cfg(target_os = "macos")]

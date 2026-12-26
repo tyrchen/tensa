@@ -12,14 +12,26 @@ use crate::{
     prim_ops::{GroupedConv1dParams, PrimBackend, QueuedPrim, RopeBshdParams, to_u32},
 };
 
+fn ensure_f32_contiguous<B: PrimBackend>(t: &Tensor<B>) -> Result<Tensor<B>> {
+    match t.dtype() {
+        DType::F32 => t.contiguous(),
+        DType::F16 | DType::BF16 => t.to_dtype(DType::F32)?.contiguous(),
+        got => Err(TensorError::DType {
+            expected: "F32, F16, or BF16",
+            got,
+        }),
+    }
+}
+
 impl<B: PrimBackend> Tensor<B> {
     /// Fused zero-transpose Interleaved Rotary Position Embedding operating directly on
     /// `[B, S, H, D]` layout (`cos/sin: [S, D/2]`), rotating consecutive pairs `(x[2k], x[2k+1])`
     /// in a single Metal/CUDA/CPU kernel (`backward = true` applies the exact inverse rotation).
+    /// `F16`/`BF16` inputs are upcast to `F32` before dispatch; non-floating dtypes are rejected.
     ///
     /// # Errors
     /// Returns [`TensorError::Shape`] if `self` is not 4D with even last dim or `cos/sin` shapes
-    /// disagree.
+    /// disagree, or [`TensorError::DType`] if any operand has a non-floating dtype.
     pub fn rope_interleaved_bshd(&self, cos: &Self, sin: &Self, backward: bool) -> Result<Self> {
         if self.rank() != 4 || cos.rank() != 2 || sin.rank() != 2 {
             return Err(TensorError::Shape(format!(
@@ -44,9 +56,9 @@ impl<B: PrimBackend> Tensor<B> {
                 sin.dims()
             )));
         }
-        let x_c = self.contiguous()?;
-        let cos_c = cos.contiguous()?;
-        let sin_c = sin.contiguous()?;
+        let x_c = ensure_f32_contiguous(self)?;
+        let cos_c = ensure_f32_contiguous(cos)?;
+        let sin_c = ensure_f32_contiguous(sin)?;
         let y = Self::alloc_uninit(&self.device, [b, s, h, d], DType::F32)?;
         let params = RopeBshdParams {
             batch: to_u32(b, "batch")?,
@@ -71,9 +83,11 @@ impl<B: PrimBackend> Tensor<B> {
     /// Fused channel-last Grouped 1D Convolution (`x: [B, T, D]`, `weight_dkg: [D, K, D/groups]`,
     /// `bias: [D]`) with optional fused Mish activation, executing in a single Metal/CUDA/CPU
     /// pass without materializing an `im2col` matrix.
+    /// `F16`/`BF16` inputs are upcast to `F32` before dispatch; non-floating dtypes are rejected.
     ///
     /// # Errors
-    /// Returns [`TensorError::Shape`] if tensor ranks or channel/group dimensions disagree.
+    /// Returns [`TensorError::Shape`] if tensor ranks or channel/group dimensions disagree, or
+    /// [`TensorError::DType`] if any operand has a non-floating dtype.
     pub fn grouped_conv1d_btc(
         &self,
         weight_dkg: &Self,
@@ -110,9 +124,9 @@ impl<B: PrimBackend> Tensor<B> {
                 bias.dims()
             )));
         }
-        let x_c = self.contiguous()?;
-        let w_c = weight_dkg.contiguous()?;
-        let b_c = bias.contiguous()?;
+        let x_c = ensure_f32_contiguous(self)?;
+        let w_c = ensure_f32_contiguous(weight_dkg)?;
+        let b_c = ensure_f32_contiguous(bias)?;
         let y = Self::alloc_uninit(&self.device, [b, s, d], DType::F32)?;
         let params = GroupedConv1dParams {
             batch: to_u32(b, "batch")?,

@@ -17,7 +17,7 @@ use std::{collections::BTreeMap, f32::consts::PI, fs, path::Path, time::Instant}
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
-use tensa_audio_train::{Result, VOCOS_NMELS, Vocos24k, read_f32_tensor};
+use tensa_audio_train::{AudioTrainError, Result, VOCOS_NMELS, Vocos24k, read_f32_tensor};
 use tensa_autograd::{
     Variable, adaln_modulate, gate_residual_add, gelu_mlp_bias, is_grad_enabled, layer_norm, mish,
     no_grad, rope_interleaved_bshd, sdpa_bshd,
@@ -205,12 +205,17 @@ impl<B: PrimBackend> GroupedConv1d31<B> {
     }
 }
 
-/// Optional fused 3-in-1 QKV inference cache (`[3*D, D]` + `[3*D]`) built when LoRA weights are
-/// folded into base projections, turning 3 separate projections into 1 wide NAX GEMM.
+/// Optional inference cache built when LoRA weights are folded into base projections:
+/// always holds the fused 3-in-1 QKV weight/bias (`[3*D, D]` + `[3*D]`), and when preserving
+/// lossless FP32 base weights for reversible training-time evaluation, holds separate BF16 copies
+/// of `to_out`, `ff0`, and `ff2` so `base.weight` is never rounded to BF16.
 #[derive(Debug, Clone)]
-struct FusedQkvCache<B: PrimBackend> {
-    weight: Tensor<B>, // [3 * dim, dim]
-    bias: Tensor<B>,   // [3 * dim]
+struct BlockInferenceCache<B: PrimBackend> {
+    qkv_weight: Tensor<B>, // [3 * dim, dim]
+    qkv_bias: Tensor<B>,   // [3 * dim]
+    out_weight: Option<Tensor<B>>,
+    ff0_weight: Option<Tensor<B>>,
+    ff2_weight: Option<Tensor<B>>,
 }
 
 /// One `F5-TTS` DiT block built entirely on fused `tensa-autograd` super-ops:
@@ -225,7 +230,8 @@ struct DiTBlock<B: PrimBackend> {
     to_out: LoraLinear<B>,
     ff0: LoraLinear<B>,
     ff2: LoraLinear<B>,
-    qkv_cache: Option<FusedQkvCache<B>>,
+    infer_cache: Option<BlockInferenceCache<B>>,
+    fp32_base_dropped: bool,
     dim: usize,
     heads: usize,
     head_dim: usize,
@@ -250,7 +256,8 @@ impl<B: PrimBackend> DiTBlock<B> {
             to_out: LoraLinear::new(dev, inner, dim, true, lora)?,
             ff0: LoraLinear::new(dev, dim, ff_dim, true, lora)?,
             ff2: LoraLinear::new(dev, ff_dim, dim, true, lora)?,
-            qkv_cache: None,
+            infer_cache: None,
+            fp32_base_dropped: false,
             dim,
             heads,
             head_dim,
@@ -258,10 +265,20 @@ impl<B: PrimBackend> DiTBlock<B> {
     }
 
     /// Merges LoRA adapters into base weights and builds the 3-in-1 fused QKV weight matrix for
-    /// maximum inference throughput. When `use_bf16` is `true`, casts frozen linear weights to
-    /// `DType::BF16` to halve memory footprint and route through Metal 4 NAX BF16 Tensor Cores
-    /// (with FP32 accumulation).
-    fn prepare_fused_inference(&mut self, use_bf16: bool) -> Result<()> {
+    /// maximum inference throughput.
+    ///
+    /// When `use_bf16` is `true`:
+    /// - `keep_fp32_base = true` (training-time eval): keeps all `base.weight` tensors lossless in
+    ///   `DType::F32` and caches separate BF16 copies in [`BlockInferenceCache`] so
+    ///   [`Self::unmerge_inference`] restores exact FP32 base weights without BF16 rounding drift.
+    /// - `keep_fp32_base = false` (standalone inference): replaces `to_out`/`ff0`/`ff2` base
+    ///   weights in place with BF16 to halve VRAM (`~680 MB`) and marks the block non-unmergeable.
+    fn prepare_fused_inference(&mut self, use_bf16: bool, keep_fp32_base: bool) -> Result<()> {
+        if self.fp32_base_dropped {
+            return Err(AudioTrainError::InvalidArg(
+                "DiTBlock FP32 base weights were already converted in-place to BF16".into(),
+            ));
+        }
         self.to_q.merge_into_base()?;
         self.to_k.merge_into_base()?;
         self.to_v.merge_into_base()?;
@@ -273,39 +290,63 @@ impl<B: PrimBackend> DiTBlock<B> {
         let wk = self.to_k.base.weight.data();
         let wv = self.to_v.base.weight.data();
         let weight_f32 = Tensor::cat(&[&wq, &wk, &wv], 0)?;
-        let weight = if use_bf16 {
+        let qkv_weight = if use_bf16 {
             weight_f32.to_dtype(DType::BF16)?
         } else {
             weight_f32
+        };
+        let (out_weight, ff0_weight, ff2_weight) = if use_bf16 && keep_fp32_base {
+            (
+                Some(self.to_out.base.weight.data().to_dtype(DType::BF16)?),
+                Some(self.ff0.base.weight.data().to_dtype(DType::BF16)?),
+                Some(self.ff2.base.weight.data().to_dtype(DType::BF16)?),
+            )
+        } else {
+            if use_bf16 {
+                self.to_out
+                    .base
+                    .weight
+                    .set_data(self.to_out.base.weight.data().to_dtype(DType::BF16)?);
+                self.ff0
+                    .base
+                    .weight
+                    .set_data(self.ff0.base.weight.data().to_dtype(DType::BF16)?);
+                self.ff2
+                    .base
+                    .weight
+                    .set_data(self.ff2.base.weight.data().to_dtype(DType::BF16)?);
+                self.fp32_base_dropped = true;
+            }
+            (None, None, None)
         };
         if let (Some(bq), Some(bk), Some(bv)) = (
             self.to_q.base.bias.as_ref(),
             self.to_k.base.bias.as_ref(),
             self.to_v.base.bias.as_ref(),
         ) {
-            let bias = Tensor::cat(&[&bq.data(), &bk.data(), &bv.data()], 0)?;
-            self.qkv_cache = Some(FusedQkvCache { weight, bias });
-        }
-        if use_bf16 {
-            self.to_out
-                .base
-                .weight
-                .set_data(self.to_out.base.weight.data().to_dtype(DType::BF16)?);
-            self.ff0
-                .base
-                .weight
-                .set_data(self.ff0.base.weight.data().to_dtype(DType::BF16)?);
-            self.ff2
-                .base
-                .weight
-                .set_data(self.ff2.base.weight.data().to_dtype(DType::BF16)?);
+            let qkv_bias = Tensor::cat(&[&bq.data(), &bk.data(), &bv.data()], 0)?;
+            self.infer_cache = Some(BlockInferenceCache {
+                qkv_weight,
+                qkv_bias,
+                out_weight,
+                ff0_weight,
+                ff2_weight,
+            });
         }
         Ok(())
     }
 
-    /// Reverses [`Self::prepare_fused_inference`] so LoRA training or adapter swapping can resume.
+    /// Reverses [`Self::prepare_fused_inference`] so LoRA training or adapter swapping can resume
+    /// with exact FP32 base weights.
     fn unmerge_inference(&mut self) -> Result<()> {
-        self.qkv_cache = None;
+        if self.fp32_base_dropped {
+            return Err(AudioTrainError::InvalidArg(
+                "cannot unmerge after in-place BF16 inference conversion; call \
+                 prepare_for_eval(true) during training to preserve FP32 base weights"
+                    .into(),
+            ));
+        }
+        self.infer_cache = None;
         for lin in [
             &mut self.to_q,
             &mut self.to_k,
@@ -314,11 +355,6 @@ impl<B: PrimBackend> DiTBlock<B> {
             &mut self.ff0,
             &mut self.ff2,
         ] {
-            if lin.base.weight.data().dtype() != DType::F32 {
-                lin.base
-                    .weight
-                    .set_data(lin.base.weight.data().to_dtype(DType::F32)?);
-            }
             lin.unmerge_from_base()?;
         }
         Ok(())
@@ -343,13 +379,12 @@ impl<B: PrimBackend> DiTBlock<B> {
         let norm = adaln_modulate(&norm_x, &mod_all, 0, d)?;
 
         // 2. QKV projections -> [B, S, H, Dh] zero-transpose layout
-        let (q4, k4, v4) = if let Some(ref qkv) = self.qkv_cache {
+        let (q4, k4, v4) = if let Some(ref cache) = self.infer_cache {
             let m = bsz * seq_len;
             let norm2d = norm.data().contiguous()?.reshape([m, d])?;
-            let qkv_out =
-                norm2d
-                    .linear_nt_bias(&qkv.weight, &qkv.bias)?
-                    .reshape([bsz, seq_len, 3 * d])?;
+            let qkv_out = norm2d
+                .linear_nt_bias(&cache.qkv_weight, &cache.qkv_bias)?
+                .reshape([bsz, seq_len, 3 * d])?;
             let qv = Variable::constant(qkv_out);
             let q = qv
                 .narrow(-1, 0, d)?
@@ -383,12 +418,17 @@ impl<B: PrimBackend> DiTBlock<B> {
         let y4 = sdpa_bshd(&q, &k, &v4, attn_bias, false, None)?;
         let y = y4.reshape([bsz, seq_len, d])?;
 
-        let mut attn_out = if self.qkv_cache.is_some()
+        let mut attn_out = if let Some(ref cache) = self.infer_cache
             && let Some(b_out) = self.to_out.base.bias.as_ref()
         {
             let y2d = y.data().contiguous()?.reshape([bsz * seq_len, d])?;
+            let w_out = cache
+                .out_weight
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| self.to_out.base.weight.data());
             Variable::constant(
-                y2d.linear_nt_bias(&self.to_out.base.weight.data(), &b_out.data())?
+                y2d.linear_nt_bias(&w_out, &b_out.data())?
                     .reshape([bsz, seq_len, d])?,
             )
         } else {
@@ -409,13 +449,19 @@ impl<B: PrimBackend> DiTBlock<B> {
         let ff_out = if use_fused_mlp
             && let (Some(b1), Some(b2)) = (self.ff0.base.bias.as_ref(), self.ff2.base.bias.as_ref())
         {
-            gelu_mlp_bias(
-                &norm_ff,
-                &self.ff0.base.weight.var(),
-                &b1.var(),
-                &self.ff2.base.weight.var(),
-                &b2.var(),
-            )?
+            let w1 = self
+                .infer_cache
+                .as_ref()
+                .and_then(|c| c.ff0_weight.as_ref())
+                .map(|w| Variable::constant(w.clone()))
+                .unwrap_or_else(|| self.ff0.base.weight.var());
+            let w2 = self
+                .infer_cache
+                .as_ref()
+                .and_then(|c| c.ff2_weight.as_ref())
+                .map(|w| Variable::constant(w.clone()))
+                .unwrap_or_else(|| self.ff2.base.weight.var());
+            gelu_mlp_bias(&norm_ff, &w1, &b1.var(), &w2, &b2.var())?
         } else {
             self.ff2.forward(&self.ff0.forward(&norm_ff)?.gelu()?)?
         };
@@ -643,24 +689,40 @@ impl<B: PrimBackend> F5DiT<B> {
     }
 
     /// Folds LoRA weights into base matrices and caches fused 3-in-1 QKV matrices across all 22
-    /// DiT blocks for peak inference throughput (zero LoRA overhead + fused `gelu_mlp_bias`).
-    /// Pass `use_bf16 = true` to store frozen linear weights in `DType::BF16` (halving VRAM and
-    /// enabling Metal 4 NAX BF16 Tensor Core GEMMs with FP32 accumulation).
+    /// DiT blocks for peak standalone inference throughput (zero LoRA overhead + fused
+    /// `gelu_mlp_bias`). Pass `use_bf16 = true` to convert frozen linear weights in-place to
+    /// `DType::BF16` (halving VRAM and enabling Metal 4 NAX BF16 Tensor Core GEMMs with FP32
+    /// accumulation). Because in-place BF16 conversion drops FP32 base precision, use
+    /// [`Self::prepare_for_eval`] when training will resume via [`Self::unmerge_for_training`].
     ///
     /// # Errors
     /// Propagates GPU tensor errors.
     pub fn prepare_for_inference(&mut self, use_bf16: bool) -> Result<()> {
         for blk in &mut self.blocks {
-            blk.prepare_fused_inference(use_bf16)?;
+            blk.prepare_fused_inference(use_bf16, false)?;
         }
         Ok(())
     }
 
-    /// Reverses [`Self::prepare_for_inference`], restoring separate LoRA branches for continued
-    /// fine-tuning or adapter hot-swapping.
+    /// Reversible inference preparation for periodic evaluation during LoRA training.
+    /// When `use_bf16 = true`, caches BF16 inference copies alongside lossless FP32 base weights
+    /// so [`Self::unmerge_for_training`] restores bit-exact FP32 base weights.
     ///
     /// # Errors
     /// Propagates GPU tensor errors.
+    pub fn prepare_for_eval(&mut self, use_bf16: bool) -> Result<()> {
+        for blk in &mut self.blocks {
+            blk.prepare_fused_inference(use_bf16, true)?;
+        }
+        Ok(())
+    }
+
+    /// Reverses [`Self::prepare_for_eval`] (or FP32 [`Self::prepare_for_inference`]), restoring
+    /// separate LoRA branches and exact FP32 base weights for continued fine-tuning.
+    ///
+    /// # Errors
+    /// Returns an error if called after destructive BF16 [`Self::prepare_for_inference`], or
+    /// propagates GPU tensor errors.
     pub fn unmerge_for_training(&mut self) -> Result<()> {
         for blk in &mut self.blocks {
             blk.unmerge_inference()?;
@@ -911,13 +973,11 @@ impl<B: PrimBackend> F5DiT<B> {
                 adaln_ms += ta.elapsed().as_secs_f32() * 1000.0;
 
                 let tq = Instant::now();
-                let (q4, k4, v4) = if let Some(ref qkv) = blk.qkv_cache {
+                let (q4, k4, v4) = if let Some(ref cache) = blk.infer_cache {
                     let norm2d = norm.data().contiguous()?.reshape([bsz * seq_len, d])?;
-                    let qkv_out = norm2d.linear_nt_bias(&qkv.weight, &qkv.bias)?.reshape([
-                        bsz,
-                        seq_len,
-                        3 * d,
-                    ])?;
+                    let qkv_out = norm2d
+                        .linear_nt_bias(&cache.qkv_weight, &cache.qkv_bias)?
+                        .reshape([bsz, seq_len, 3 * d])?;
                     let qv = Variable::constant(qkv_out);
                     (
                         qv.narrow(-1, 0, d)?
@@ -969,12 +1029,17 @@ impl<B: PrimBackend> F5DiT<B> {
 
                 let to = Instant::now();
                 let y = y4.reshape([bsz, seq_len, d])?;
-                let attn_out = if blk.qkv_cache.is_some()
+                let attn_out = if let Some(ref cache) = blk.infer_cache
                     && let Some(b_out) = blk.to_out.base.bias.as_ref()
                 {
                     let y2d = y.data().contiguous()?.reshape([bsz * seq_len, d])?;
+                    let w_out = cache
+                        .out_weight
+                        .as_ref()
+                        .cloned()
+                        .unwrap_or_else(|| blk.to_out.base.weight.data());
                     Variable::constant(
-                        y2d.linear_nt_bias(&blk.to_out.base.weight.data(), &b_out.data())?
+                        y2d.linear_nt_bias(&w_out, &b_out.data())?
                             .reshape([bsz, seq_len, d])?,
                     )
                 } else {
@@ -990,13 +1055,19 @@ impl<B: PrimBackend> F5DiT<B> {
                 let ff_out = if let (Some(b1), Some(b2)) =
                     (blk.ff0.base.bias.as_ref(), blk.ff2.base.bias.as_ref())
                 {
-                    gelu_mlp_bias(
-                        &norm_ff,
-                        &blk.ff0.base.weight.var(),
-                        &b1.var(),
-                        &blk.ff2.base.weight.var(),
-                        &b2.var(),
-                    )?
+                    let w1 = blk
+                        .infer_cache
+                        .as_ref()
+                        .and_then(|c| c.ff0_weight.as_ref())
+                        .map(|w| Variable::constant(w.clone()))
+                        .unwrap_or_else(|| blk.ff0.base.weight.var());
+                    let w2 = blk
+                        .infer_cache
+                        .as_ref()
+                        .and_then(|c| c.ff2_weight.as_ref())
+                        .map(|w| Variable::constant(w.clone()))
+                        .unwrap_or_else(|| blk.ff2.base.weight.var());
+                    gelu_mlp_bias(&norm_ff, &w1, &b1.var(), &w2, &b2.var())?
                 } else {
                     blk.ff2.forward(&blk.ff0.forward(&norm_ff)?.gelu()?)?
                 };
@@ -1311,5 +1382,101 @@ impl<B: PrimBackend> Module<B> for F5DiT<B> {
             .named_parameters(&join_prefix(prefix, "norm_out"), out);
         self.proj_out
             .named_parameters(&join_prefix(prefix, "proj_out"), out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tensa_cpu::CpuContext;
+
+    use super::*;
+
+    #[test]
+    fn test_prepare_for_eval_bf16_preserves_exact_fp32_base_weights() -> Result<()> {
+        let dev = Device::new(Arc::new(CpuContext::new()))?;
+        let cfg = F5Config {
+            dim: 32,
+            depth: 1,
+            heads: 2,
+            dim_head: 16,
+            ff_mult: 2,
+            text_dim: 16,
+            conv_layers: 1,
+            text_num_embeds: 64,
+            mel_dim: 8,
+        };
+        let lora = LoraConfig {
+            rank: 4,
+            alpha: 8.0,
+        };
+        let mut model = F5DiT::new(&dev, cfg, lora)?;
+
+        // Seed non-zero LoRA B weights so merge/unmerge adds/subtracts a real delta.
+        for (name, p) in model.lora_named_parameters() {
+            if name.ends_with(".lora_b") {
+                let n = p.data().numel();
+                let vals: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.13).sin() * 0.1).collect();
+                p.set_data(Tensor::from_slice_f32(
+                    &dev,
+                    &vals,
+                    p.data().dims().to_vec(),
+                )?);
+            }
+        }
+
+        let before_out = model.blocks[0].to_out.base.weight.data().to_vec_f32()?;
+        let before_ff0 = model.blocks[0].ff0.base.weight.data().to_vec_f32()?;
+        let before_ff2 = model.blocks[0].ff2.base.weight.data().to_vec_f32()?;
+
+        // Reversible BF16 eval must NOT round FP32 base weights.
+        model.prepare_for_eval(true)?;
+        assert_eq!(
+            model.blocks[0].to_out.base.weight.data().dtype(),
+            DType::F32
+        );
+        assert_eq!(
+            model.blocks[0]
+                .infer_cache
+                .as_ref()
+                .and_then(|c| c.out_weight.as_ref())
+                .map(Tensor::dtype),
+            Some(DType::BF16)
+        );
+        model.unmerge_for_training()?;
+
+        for (label, before, after) in [
+            (
+                "to_out",
+                before_out,
+                model.blocks[0].to_out.base.weight.data().to_vec_f32()?,
+            ),
+            (
+                "ff0",
+                before_ff0,
+                model.blocks[0].ff0.base.weight.data().to_vec_f32()?,
+            ),
+            (
+                "ff2",
+                before_ff2,
+                model.blocks[0].ff2.base.weight.data().to_vec_f32()?,
+            ),
+        ] {
+            let max_err = before
+                .iter()
+                .zip(after.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_err < 1e-6,
+                "{label} FP32 base drifted across BF16 eval/unmerge: max_err={max_err}"
+            );
+        }
+
+        // Standalone destructive BF16 inference must fail closed if unmerge is attempted.
+        model.prepare_for_inference(true)?;
+        assert!(model.unmerge_for_training().is_err());
+        Ok(())
     }
 }
