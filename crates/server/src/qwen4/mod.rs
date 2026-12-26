@@ -283,11 +283,12 @@ pub fn build_router_with_web(state: AppState, embedded_web_fallback: Option<Rout
         .filter_map(|origin| HeaderValue::from_str(origin).ok())
         .collect();
 
-    let api_v1 = Router::new()
+    // Apply auth & rate-limit once per route group (`build_chat_v1_router` and
+    // `build_proprietary_v1_router` already attach them to their own routes, so avoid double/triple
+    // GCRA token consumption on `/v1/chat/completions` and `/v1/conversations`).
+    let models_v1 = Router::new()
         .route("/models", get(routes::openai::list_models))
         .route("/models/{id}", get(routes::openai::get_model))
-        .with_state(state.clone())
-        .merge(build_chat_v1_router(state.clone()))
         .fallback(|| async { ApiError::not_found("unknown API endpoint") })
         .layer(axum_mw::from_fn_with_state(
             state.clone(),
@@ -296,7 +297,10 @@ pub fn build_router_with_web(state: AppState, embedded_web_fallback: Option<Rout
         .layer(axum_mw::from_fn_with_state(
             state.clone(),
             middleware::auth_middleware,
-        ));
+        ))
+        .with_state(state.clone());
+
+    let api_v1 = models_v1.merge(build_chat_v1_router(state.clone()));
 
     let mut router = Router::new()
         .route("/health", get(routes::health))

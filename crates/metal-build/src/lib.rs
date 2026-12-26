@@ -516,6 +516,12 @@ fn discover_sources(
     headers.sort();
 
     if let Some(allowlist) = include_files {
+        let canonical_shaders_dir = fs::canonicalize(shaders_dir).map_err(|e| {
+            BuildError(format!(
+                "failed to canonicalize shaders directory {}: {e}",
+                shaders_dir.display()
+            ))
+        })?;
         let mut selected = Vec::with_capacity(allowlist.len());
         let mut seen = std::collections::BTreeSet::new();
         for name in allowlist {
@@ -541,6 +547,17 @@ fn discover_sources(
             if !candidate.is_file() {
                 return Err(BuildError(format!(
                     "allowlisted shader `{name}` not found in {}",
+                    shaders_dir.display()
+                )));
+            }
+            let canonical_candidate = fs::canonicalize(&candidate).map_err(|e| {
+                BuildError(format!(
+                    "failed to canonicalize allowlisted shader `{name}`: {e}"
+                ))
+            })?;
+            if !canonical_candidate.starts_with(&canonical_shaders_dir) {
+                return Err(BuildError(format!(
+                    "allowlisted shader `{name}` resolves outside {}",
                     shaders_dir.display()
                 )));
             }

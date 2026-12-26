@@ -179,6 +179,11 @@ impl LtxDitConfig {
             raw.clone()
         };
         let tr = root.get("transformer").unwrap_or(&root);
+        if !tr.is_object() {
+            return Err(DitError::Config(
+                "DiT config JSON must be an object".to_owned(),
+            ));
+        }
         serde_json::from_value(tr.clone())
             .map_err(|e| DitError::Config(format!("failed to parse LtxDitConfig: {e}")))
     }

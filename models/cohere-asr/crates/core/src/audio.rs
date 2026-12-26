@@ -348,7 +348,10 @@ pub fn split_audio_chunks_energy(waveform: &[f32], cfg: &MelConfig) -> Vec<Audio
             });
             break;
         }
-        let search_start = (idx + chunk_size).saturating_sub(boundary_ctx).max(idx);
+        let effective_boundary_ctx = boundary_ctx.min(chunk_size / 2);
+        let search_start = (idx + chunk_size)
+            .saturating_sub(effective_boundary_ctx)
+            .max(idx);
         let search_end = (idx + chunk_size).min(total);
         let split_point = if search_end <= search_start {
             idx + chunk_size

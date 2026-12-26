@@ -305,7 +305,12 @@ impl ExportedProgram {
 pub(crate) fn normalize_aten_op(op: &str) -> String {
     let trimmed = op.trim();
     if let Some(rest) = trimmed.strip_prefix("aten.") {
-        let base = rest.split('.').next().unwrap_or(rest);
+        let mut parts = rest.split('.');
+        let base = parts.next().unwrap_or(rest);
+        let _overload = parts.next();
+        if parts.next().is_some() || base.is_empty() {
+            return trimmed.to_owned();
+        }
         format!("aten.{base}")
     } else {
         trimmed.to_owned()

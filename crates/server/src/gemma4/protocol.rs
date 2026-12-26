@@ -92,16 +92,16 @@ fn validate_inline_image(raw: &str, image_count: &mut usize) -> Result<String, G
             "image payload must be non-empty and within 16 MiB base64 limit",
         ));
     }
-    let is_http = trimmed
-        .get(..7)
-        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
-        || trimmed
-            .get(..8)
-            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
-    if is_http {
+    let lower_prefix = trimmed.get(..16).unwrap_or(trimmed).to_ascii_lowercase();
+    if lower_prefix.starts_with("http://")
+        || lower_prefix.starts_with("https://")
+        || lower_prefix.starts_with("file://")
+        || lower_prefix.starts_with("ftp://")
+        || (lower_prefix.starts_with("data:") && !lower_prefix.starts_with("data:image/"))
+    {
         return Err(Gemma4ApiError::bad_request(
-            "remote HTTP(S) image URLs are not fetched by tensa-server; pass inline base64 \
-             `data:image/...;base64,...` data instead",
+            "remote HTTP(S), file://, ftp://, or non-image URLs are not fetched by tensa-server; \
+             pass inline base64 `data:image/...;base64,...` data instead",
         ));
     }
     *image_count = image_count.saturating_add(1);

@@ -1005,7 +1005,15 @@ pub fn build_cpu_train_library() -> CpuLibrary {
             .enumerate()
             .for_each(|(r, (((d_row, l_out), lp_out), ent_out))| {
                 let row = &logits_raw[r * vocab..(r + 1) * vocab];
-                let target = targets[r] as usize;
+                let target_u32 = targets[r];
+                if target_u32 == crate::CCE_IGNORE_INDEX || (target_u32 as usize) >= vocab {
+                    d_row.fill(bf16::from_f32(0.0));
+                    *l_out = 0.0;
+                    *lp_out = 0.0;
+                    *ent_out = 0.0;
+                    return;
+                }
+                let target = target_u32 as usize;
                 let rw = row_weights[r];
 
                 let mut rmax = f32::NEG_INFINITY;

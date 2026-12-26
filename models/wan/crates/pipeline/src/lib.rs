@@ -111,7 +111,7 @@ impl WanModelRegistry {
         let find_matching = |needles: &[&str], ext: &str| -> Option<PathBuf> {
             files.iter().find_map(|p| {
                 let name = p.file_name()?.to_string_lossy().to_ascii_lowercase();
-                if !name.ends_with(ext) {
+                if !name.ends_with(ext) || (!needles.contains(&"lora") && name.contains("lora")) {
                     return None;
                 }
                 needles.iter().all(|n| name.contains(n)).then(|| p.clone())

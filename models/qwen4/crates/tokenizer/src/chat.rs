@@ -713,8 +713,24 @@ impl IncrementalDecoder {
 
         if self.tokenizer.is_byte_level {
             let decoded = self.tokenizer.decode(&self.pending, false)?;
-            if decoded.ends_with('\u{FFFD}') && self.pending.len() < MAX_PENDING_UTF8_TOKENS {
-                return Ok(String::new());
+            if decoded.ends_with('\u{FFFD}') {
+                // Emit the longest completed valid UTF-8 prefix (scanning back at most 3 trailing
+                // tokens) and keep only the incomplete trailing codepoint tokens in `pending`.
+                let len = self.pending.len();
+                let min_split = len.saturating_sub(3);
+                for split in (min_split..len).rev() {
+                    if split == 0 {
+                        break;
+                    }
+                    let prefix = self.tokenizer.decode(&self.pending[..split], false)?;
+                    if !prefix.ends_with('\u{FFFD}') {
+                        self.pending.drain(..split);
+                        return Ok(prefix);
+                    }
+                }
+                if self.pending.len() < MAX_PENDING_UTF8_TOKENS {
+                    return Ok(String::new());
+                }
             }
             self.pending.clear();
             return Ok(decoded);
@@ -727,8 +743,34 @@ impl IncrementalDecoder {
         self.scratch.extend_from_slice(&self.pending);
 
         let decoded = self.tokenizer.decode(&self.scratch, false)?;
-        if decoded.ends_with('\u{FFFD}') && self.pending.len() < MAX_PENDING_UTF8_TOKENS {
-            return Ok(String::new());
+        if decoded.ends_with('\u{FFFD}') {
+            let len = self.pending.len();
+            let min_split = len.saturating_sub(3);
+            for split in (min_split..len).rev() {
+                if split == 0 {
+                    break;
+                }
+                self.scratch.clear();
+                if let Some(a) = self.anchor {
+                    self.scratch.push(a);
+                }
+                self.scratch.extend_from_slice(&self.pending[..split]);
+                let prefix = self.tokenizer.decode(&self.scratch, false)?;
+                if !prefix.ends_with('\u{FFFD}') {
+                    let delta = prefix
+                        .get(self.anchor_bytes..)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let last = self.pending[split - 1];
+                    self.anchor = Some(last);
+                    self.anchor_bytes = self.tokenizer.decode(&[last], false)?.len();
+                    self.pending.drain(..split);
+                    return Ok(delta);
+                }
+            }
+            if self.pending.len() < MAX_PENDING_UTF8_TOKENS {
+                return Ok(String::new());
+            }
         }
         let delta = decoded
             .get(self.anchor_bytes..)

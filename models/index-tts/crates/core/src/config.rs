@@ -1694,14 +1694,13 @@ pub fn validate_safe_file_path(path: &Path, field: &'static str) -> Result<()> {
             "path must not contain NUL bytes",
         ));
     }
-    if !path.is_absolute()
-        && path
-            .components()
-            .any(|comp| matches!(comp, Component::ParentDir))
+    if path
+        .components()
+        .any(|comp| matches!(comp, Component::ParentDir))
     {
         return Err(IndexTtsError::validation(
             field,
-            "relative path must not contain `..` traversal segments",
+            "path must not contain `..` traversal segments",
         ));
     }
     Ok(())

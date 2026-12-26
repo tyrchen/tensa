@@ -231,6 +231,11 @@ where
             if v_mid.len() != n {
                 return Err(DitError::Shape("midpoint velocity len mismatch".to_owned()));
             }
+            if v_mid.iter().any(|v| !v.is_finite()) {
+                return Err(DitError::NumericalInstability(
+                    "non-finite midpoint velocity in AB3 step 0".to_owned(),
+                ));
+            }
             #[allow(clippy::cast_possible_truncation)]
             let h_f32 = h as f32;
             for (xi, &vm) in x.iter_mut().zip(v_mid.iter()) {

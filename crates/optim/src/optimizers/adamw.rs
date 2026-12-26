@@ -222,7 +222,15 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
                             v: p_f32.zeros_like()?,
                         });
                     }
-                    let p_contig = p_f32.contiguous()?;
+                    // Copy-on-write when another handle (e.g., EMA shadow, state_dict snapshot, or
+                    // another model) shares the backing storage so in-place AdamW never corrupts
+                    // aliased tensors. When unshared (`strong_count <= 2`: Parameter + p_f32),
+                    // updates in place with zero allocation overhead.
+                    let p_contig = if p_f32.storage_strong_count() > 2 {
+                        p_f32.deep_copy()?
+                    } else {
+                        p_f32.contiguous()?
+                    };
                     if let Some(AdamMoment::Fp32 { m, v }) = &self.states[gi][pi] {
                         p_contig.adamw_step_inplace(
                             &g_f32, m, v, lr, self.beta1, self.beta2, self.eps, wd, bc1, bc2,

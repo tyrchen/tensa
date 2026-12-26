@@ -2000,6 +2000,7 @@ impl<B: StrandsDeciderBackend> LoraTrainer<B> {
         }
 
         batch.commit_and_wait()?;
+        self.model.clear_state_kv_cache();
         Ok(merged)
     }
 
@@ -4725,6 +4726,7 @@ impl<B: StrandsDeciderBackend> StrandsDeciderModel<B> {
             )?;
         }
         batch.commit_and_wait()?;
+        self.clear_state_kv_cache();
         Ok(ops.len())
     }
 

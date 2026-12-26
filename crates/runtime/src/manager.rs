@@ -676,6 +676,39 @@ impl ModelManager {
                     started_at,
                     started_at_unix_ms,
                 } => {
+                    struct LoadCancelGuard<'a> {
+                        manager: &'a ModelManager,
+                        model_id: &'a str,
+                        notify: Arc<Notify>,
+                        active: bool,
+                    }
+                    impl Drop for LoadCancelGuard<'_> {
+                        fn drop(&mut self) {
+                            if !self.active {
+                                return;
+                            }
+                            {
+                                let mut guard = lock_or_recover(&self.manager.inner.slots);
+                                if let Some(slot) = guard.get_mut(self.model_id)
+                                    && slot.state == ModelState::Loading
+                                {
+                                    slot.state = ModelState::Unloaded;
+                                    slot.loading_started_at = None;
+                                    slot.loading_started_at_unix_ms = None;
+                                    slot.last_error = Some("model load cancelled".to_owned());
+                                }
+                            }
+                            self.notify.notify_waiters();
+                        }
+                    }
+
+                    let mut cancel_guard = LoadCancelGuard {
+                        manager: self,
+                        model_id,
+                        notify: Arc::clone(&notify),
+                        active: true,
+                    };
+
                     let _ = self.inner.events.send(RuntimeEvent::ModelLoading {
                         model_id: descriptor.id.clone(),
                         estimated_bytes: descriptor.estimated_bytes,
@@ -686,6 +719,7 @@ impl ModelManager {
                     let desc_for_task = descriptor.clone();
                     let load_res =
                         tokio::task::spawn_blocking(move || loader.load(&desc_for_task)).await;
+                    cancel_guard.active = false;
                     let elapsed_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(0);
 
                     match load_res {
@@ -988,7 +1022,38 @@ impl ModelManager {
             }
         };
 
+        struct UnloadCancelGuard<'a> {
+            manager: &'a ModelManager,
+            model_id: &'a str,
+            notify: Arc<Notify>,
+            active: bool,
+        }
+        impl Drop for UnloadCancelGuard<'_> {
+            fn drop(&mut self) {
+                if !self.active {
+                    return;
+                }
+                {
+                    let mut guard = lock_or_recover(&self.manager.inner.slots);
+                    if let Some(slot) = guard.get_mut(self.model_id)
+                        && slot.state == ModelState::Unloading
+                    {
+                        slot.state = ModelState::Unloaded;
+                        slot.allocated_bytes = 0;
+                        slot.loaded_at_unix_s = None;
+                    }
+                }
+                self.notify.notify_waiters();
+            }
+        }
+
         let (instance, notify) = extracted;
+        let mut cancel_guard = UnloadCancelGuard {
+            manager: self,
+            model_id,
+            notify: Arc::clone(&notify),
+            active: true,
+        };
         if let Some(model) = instance {
             let driver = Arc::clone(&self.inner.driver);
             let _ = tokio::task::spawn_blocking(move || {
@@ -998,6 +1063,7 @@ impl ModelManager {
             })
             .await;
         }
+        cancel_guard.active = false;
 
         {
             let mut guard = lock_or_recover(&self.inner.slots);

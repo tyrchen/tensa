@@ -111,7 +111,7 @@ pub fn clip_grad_norm<B: PrimBackend>(params: &[Parameter<B>], max_norm: f32) ->
         }
     }
     let total_norm = norm_sq.sqrt() as f32;
-    if total_norm > max_norm && total_norm > 0.0 {
+    if total_norm.is_finite() && total_norm > max_norm && total_norm > 0.0 {
         let scale = max_norm / (total_norm + 1e-6);
         for p in params {
             if let Some(g) = p.grad() {

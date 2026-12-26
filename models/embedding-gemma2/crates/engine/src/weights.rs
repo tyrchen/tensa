@@ -109,6 +109,7 @@ pub struct EmbeddingGemma2Weights<B: Backend> {
     pub embedding_projection: B::Buffer,
     /// Optional Gemma 4 Vision Tower (`vision_tower` + `embed_vision`).
     pub vision: Option<VisionTower<B>>,
+    _residency: Option<B::Residency>,
     memory_bytes: usize,
 }
 
@@ -246,7 +247,7 @@ impl<B: Gemma4Backend> EmbeddingGemma2Weights<B> {
             memory_bytes += vbufs.iter().map(|b| b.len_bytes()).sum::<usize>();
         }
 
-        let weights = Self {
+        let mut weights = Self {
             embed_tokens,
             ple_model_projection,
             ple_projection_norm,
@@ -254,13 +255,17 @@ impl<B: Gemma4Backend> EmbeddingGemma2Weights<B> {
             final_norm,
             embedding_projection,
             vision,
+            _residency: None,
             memory_bytes,
         };
 
         let mut bufs = Vec::new();
         weights.collect_buffers(&mut bufs);
-        if let Err(err) = dev.wire_buffers(&bufs) {
-            tracing::debug!(error = %err, "non-fatal residency wire warning for embedding-gemma2");
+        match dev.wire_buffers(&bufs) {
+            Ok(res) => weights._residency = Some(res),
+            Err(err) => {
+                tracing::debug!(error = %err, "non-fatal residency wire warning for embedding-gemma2");
+            }
         }
         Ok(weights)
     }
