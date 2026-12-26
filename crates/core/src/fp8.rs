@@ -289,8 +289,9 @@ pub const fn fp4_e2m1_to_f32(nibble: u8) -> f32 {
     FP4_E2M1_TO_F32_LUT[(nibble & 0x0F) as usize]
 }
 
-/// Quantizes an `f32` scalar to its nearest 4-bit OCP FP4 E2M1 nibble (`0..16`), clamping finite
-/// overflows to `±6.0` (`0x7` / `0xF`).
+/// Quantizes an `f32` scalar to its nearest 4-bit OCP FP4 E2M1 nibble (`0..16`) using
+/// round-to-nearest-even (RNE) per OCP MX v1.0, clamping finite overflows and infinities to
+/// `±6.0` (`0x7` / `0xF`).
 #[inline]
 #[must_use]
 pub fn f32_to_fp4_e2m1(val: f32) -> u8 {
@@ -299,19 +300,21 @@ pub fn f32_to_fp4_e2m1(val: f32) -> u8 {
     if !a.is_finite() {
         return if val.is_nan() { 0 } else { sign | 0x07 };
     }
-    let mag = if a < 0.25 {
+    // Midpoints between [0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]:
+    // Even codes (0, 2, 4, 6) win exact ties (`<=`); odd codes (1, 3, 5, 7) use strict `<`.
+    let mag = if a <= 0.25 {
         0
     } else if a < 0.75 {
         1
-    } else if a < 1.25 {
+    } else if a <= 1.25 {
         2
     } else if a < 1.75 {
         3
-    } else if a < 2.50 {
+    } else if a <= 2.50 {
         4
     } else if a < 3.50 {
         5
-    } else if a < 5.00 {
+    } else if a <= 5.00 {
         6
     } else {
         7
@@ -335,12 +338,15 @@ pub const fn ue8m0_to_f32(e: u8) -> f32 {
 }
 
 /// Encodes a positive `f32` scale into the smallest `UE8M0` power-of-two scale `>= s` (ceil
-/// quantization, clamped to `[1, 254]`).
+/// quantization, clamped to `[1, 254]`; `+Inf` saturates to `254`, `NaN` / `<= 0` map to `1`).
 #[inline]
 #[must_use]
 pub fn f32_to_ue8m0_ceil(s: f32) -> u8 {
-    if !s.is_finite() || s <= 0.0 {
+    if s.is_nan() || s <= 0.0 {
         return 1;
+    }
+    if s.is_infinite() {
+        return 254;
     }
     let bits = s.to_bits();
     let mut exp = ((bits >> 23) & 0xFF) as i32;
@@ -397,20 +403,18 @@ pub fn dequantize_nvfp4_block16_to_f32(
         });
     }
 
-    let blocks_per_row = cols / 16;
     let mut out = vec![0.0_f32; total_elems];
-    for r in 0..rows {
-        let row_out = &mut out[r * cols..(r + 1) * cols];
-        let row_pk = &packed[r * (cols / 2)..(r + 1) * (cols / 2)];
-        let row_sc = &scales_f8e4m3[r * blocks_per_row..(r + 1) * blocks_per_row];
-        for (blk, &sc_byte) in row_sc.iter().enumerate() {
-            let eff_scale = f8e4m3_to_f32(sc_byte) * outer_scale;
-            let pk_blk = &row_pk[blk * 8..(blk + 1) * 8];
-            let dst_blk = &mut row_out[blk * 16..(blk + 1) * 16];
-            for (j, &byte) in pk_blk.iter().enumerate() {
-                dst_blk[j * 2] = fp4_e2m1_to_f32(byte & 0x0F) * eff_scale;
-                dst_blk[j * 2 + 1] = fp4_e2m1_to_f32((byte >> 4) & 0x0F) * eff_scale;
-            }
+    for ((dst_blk, pk_blk), &sc_byte) in out
+        .as_chunks_mut::<16>()
+        .0
+        .iter_mut()
+        .zip(packed.as_chunks::<8>().0.iter())
+        .zip(scales_f8e4m3.iter())
+    {
+        let eff_scale = f8e4m3_to_f32(sc_byte) * outer_scale;
+        for ([d0, d1], &byte) in dst_blk.as_chunks_mut::<2>().0.iter_mut().zip(pk_blk.iter()) {
+            *d0 = fp4_e2m1_to_f32(byte & 0x0F) * eff_scale;
+            *d1 = fp4_e2m1_to_f32((byte >> 4) & 0x0F) * eff_scale;
         }
     }
     Ok(out)
@@ -455,19 +459,17 @@ pub fn dequantize_mxfp8_block32_to_f32(
         });
     }
 
-    let blocks_per_row = cols / 32;
     let mut out = vec![0.0_f32; total_elems];
-    for r in 0..rows {
-        let row_out = &mut out[r * cols..(r + 1) * cols];
-        let row_w = &weights_f8e4m3[r * cols..(r + 1) * cols];
-        let row_sc = &scales_ue8m0[r * blocks_per_row..(r + 1) * blocks_per_row];
-        for (blk, &sc_byte) in row_sc.iter().enumerate() {
-            let scale = ue8m0_to_f32(sc_byte);
-            let w_blk = &row_w[blk * 32..(blk + 1) * 32];
-            let dst_blk = &mut row_out[blk * 32..(blk + 1) * 32];
-            for (dst, &wb) in dst_blk.iter_mut().zip(w_blk.iter()) {
-                *dst = f8e4m3_to_f32(wb) * scale;
-            }
+    for ((dst_blk, w_blk), &sc_byte) in out
+        .as_chunks_mut::<32>()
+        .0
+        .iter_mut()
+        .zip(weights_f8e4m3.as_chunks::<32>().0.iter())
+        .zip(scales_ue8m0.iter())
+    {
+        let scale = ue8m0_to_f32(sc_byte);
+        for (dst, &wb) in dst_blk.iter_mut().zip(w_blk.iter()) {
+            *dst = f8e4m3_to_f32(wb) * scale;
         }
     }
     Ok(out)
@@ -607,6 +609,14 @@ mod tests {
         }
         assert_eq!(f32_to_fp4_e2m1(100.0), 0x07);
         assert_eq!(f32_to_fp4_e2m1(-100.0), 0x0F);
+        // RNE ties-to-even at every midpoint
+        assert_eq!(f32_to_fp4_e2m1(0.25), 0x00); // tie 0.0 (even) vs 0.5 (odd) -> 0.0
+        assert_eq!(f32_to_fp4_e2m1(0.75), 0x02); // tie 0.5 (odd) vs 1.0 (even) -> 1.0
+        assert_eq!(f32_to_fp4_e2m1(1.25), 0x02); // tie 1.0 (even) vs 1.5 (odd) -> 1.0
+        assert_eq!(f32_to_fp4_e2m1(1.75), 0x04); // tie 1.5 (odd) vs 2.0 (even) -> 2.0
+        assert_eq!(f32_to_fp4_e2m1(2.50), 0x04); // tie 2.0 (even) vs 3.0 (odd) -> 2.0
+        assert_eq!(f32_to_fp4_e2m1(3.50), 0x06); // tie 3.0 (odd) vs 4.0 (even) -> 4.0
+        assert_eq!(f32_to_fp4_e2m1(5.00), 0x06); // tie 4.0 (even) vs 6.0 (odd) -> 4.0
         assert_eq!(ue8m0_to_f32(127), 1.0);
         assert_eq!(ue8m0_to_f32(128), 2.0);
         assert_eq!(ue8m0_to_f32(126), 0.5);
@@ -614,6 +624,8 @@ mod tests {
         assert_eq!(f32_to_ue8m0_ceil(1.0), 127);
         assert_eq!(f32_to_ue8m0_ceil(1.5), 128);
         assert_eq!(f32_to_ue8m0_ceil(0.0), 1);
+        assert_eq!(f32_to_ue8m0_ceil(f32::INFINITY), 254);
+        assert_eq!(f32_to_ue8m0_ceil(f32::NAN), 1);
     }
 
     #[test]

@@ -403,7 +403,7 @@ fn test_should_match_cpu_reference_for_fused_nvfp4_and_mxfp8_moe() {
         gate_softcap: 4.0,
         up_softcap: 25.0,
         outer_denom: denom,
-        pad: 0,
+        num_experts: n_exp as u32,
     };
     let mut batch = dev.begin_batch().expect("batch");
     ops.nvfp4_moe_gate_up_situ_bf16(
@@ -599,4 +599,252 @@ fn test_should_match_cpu_reference_for_fused_nvfp4_and_mxfp8_moe() {
         )
         .is_err()
     );
+    // MoE buffer bounds & num_experts == 0 rejection
+    let tiny = dev.alloc_zeroed_buffer(16, Placement::Host).expect("tiny");
+    assert!(
+        ops.nvfp4_moe_gate_up_situ_bf16(
+            &mut err_batch,
+            x_buf.view(),
+            tiny.view(),
+            ws13_buf.view(),
+            a13_buf.view(),
+            idx_buf.view(),
+            inter_buf.view(),
+            moe_p,
+        )
+        .is_err()
+    );
+    assert!(
+        ops.nvfp4_moe_down_combine_f32(
+            &mut err_batch,
+            inter_buf.view(),
+            w2_buf.view(),
+            ws2_buf.view(),
+            tiny.view(),
+            idx_buf.view(),
+            rw_buf.view(),
+            out_buf.view(),
+            NvfpMoeParams {
+                num_experts: 0,
+                ..moe_p
+            },
+        )
+        .is_err()
+    );
+
+    // Out-of-range expert index GPU guard must safely zero-skip without crashing or NaN
+    let oob_idx = [99u32, 3u32, 0u32, 777u32];
+    let oob_idx_buf = dev.buffer_from_slice(&oob_idx).expect("oob_idx");
+    let oob_out = dev
+        .alloc_zeroed_buffer(nt * d * 4, Placement::Host)
+        .expect("oob_out");
+    let mut b_oob = dev.begin_batch().expect("b_oob");
+    ops.nvfp4_moe_gate_up_situ_bf16(
+        &mut b_oob,
+        x_buf.view(),
+        w13_buf.view(),
+        ws13_buf.view(),
+        a13_buf.view(),
+        oob_idx_buf.view(),
+        inter_buf.view(),
+        moe_p,
+    )
+    .expect("oob gate_up");
+    b_oob.barrier().expect("barrier");
+    ops.nvfp4_moe_down_combine_f32(
+        &mut b_oob,
+        inter_buf.view(),
+        w2_buf.view(),
+        ws2_buf.view(),
+        a2_buf.view(),
+        oob_idx_buf.view(),
+        rw_buf.view(),
+        oob_out.view(),
+        moe_p,
+    )
+    .expect("oob down");
+    b_oob.commit_and_wait().expect("wait");
+    let oob_got: Vec<f32> = oob_out.to_vec().expect("to_vec");
+    assert!(oob_got.iter().all(|v| v.is_finite()));
+}
+
+#[test]
+fn test_should_cover_bf16_outputs_partial_nax_tiles_small_head_dim_and_extreme_fast_math() {
+    let Ok(dev) = MetalContext::new() else {
+        return;
+    };
+    let dev = Arc::new(dev);
+    let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
+    let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
+
+    let mut seed = 888u64;
+
+    // 1. Non-multiple-of-64 NAX boundary tile (M=70, N=70, K=64) with BF16 output
+    let (m, n, k) = (70usize, 70usize, 64usize);
+    let a: Vec<bf16> = (0..m * k)
+        .map(|_| bf16::from_f32(lcg(&mut seed) * 0.4))
+        .collect();
+    let mut w_pk = vec![0u8; n * (k / 2)];
+    for b in &mut w_pk {
+        let lo = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        let hi = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        *b = lo | (hi << 4);
+    }
+    let mut w_sc = vec![0u8; n * (k / 16)];
+    for s in &mut w_sc {
+        *s = 0x28 + (((lcg(&mut seed) + 1.0) * 16.0) as u8).min(30);
+    }
+    let outer = 1.2_f32 / (448.0 * 6.0);
+    let w_deq = dequantize_nvfp4_block16_to_f32(&w_pk, &w_sc, outer, n, k).expect("deq");
+    let a_buf = dev.buffer_from_slice(&a).expect("a");
+    let w_buf = dev.buffer_from_slice(&w_pk).expect("w");
+    let ws_buf = dev.buffer_from_slice(&w_sc).expect("ws");
+    let c_bf16 = dev
+        .alloc_zeroed_buffer(m * n * 2, Placement::Host)
+        .expect("c_bf16");
+    let mut b = dev.begin_batch().expect("b");
+    ops.linear_nvfp4(
+        &mut b,
+        a_buf.view(),
+        Nvfp4View {
+            packed: w_buf.view(),
+            scales: ws_buf.view(),
+            outer_scale: outer,
+            out_dim: n,
+            in_dim: k,
+        },
+        c_bf16.view(),
+        m,
+        false,
+    )
+    .expect("linear_nvfp4 bf16 partial tile");
+    b.commit_and_wait().expect("wait");
+    let got_bf16: Vec<bf16> = c_bf16.to_vec().expect("to_vec");
+    for mi in 0..m {
+        for ni in 0..n {
+            let exp: f32 = (0..k)
+                .map(|ki| a[mi * k + ki].to_f32() * w_deq[ni * k + ki])
+                .sum();
+            let diff = (got_bf16[mi * n + ni].to_f32() - exp).abs();
+            assert!(
+                diff <= exp.abs() * 0.02 + 1e-3,
+                "mi={mi} ni={ni} diff={diff}"
+            );
+        }
+    }
+
+    // 2. SIMT fallback for NVFP4 when M >= 8 but K % 32 != 0 (K = 48)
+    let (m_fb, n_fb, k_fb) = (16usize, 32usize, 48usize);
+    let a_fb: Vec<bf16> = (0..m_fb * k_fb)
+        .map(|_| bf16::from_f32(lcg(&mut seed) * 0.3))
+        .collect();
+    let w_fb = vec![0x21u8; n_fb * (k_fb / 2)];
+    let ws_fb = vec![0x38u8; n_fb * (k_fb / 16)];
+    let a_fb_b = dev.buffer_from_slice(&a_fb).expect("a_fb");
+    let w_fb_b = dev.buffer_from_slice(&w_fb).expect("w_fb");
+    let ws_fb_b = dev.buffer_from_slice(&ws_fb).expect("ws_fb");
+    let c_fb = dev
+        .alloc_zeroed_buffer(m_fb * n_fb * 4, Placement::Host)
+        .expect("c_fb");
+    let mut b = dev.begin_batch().expect("b");
+    ops.linear_nvfp4(
+        &mut b,
+        a_fb_b.view(),
+        Nvfp4View {
+            packed: w_fb_b.view(),
+            scales: ws_fb_b.view(),
+            outer_scale: 0.5,
+            out_dim: n_fb,
+            in_dim: k_fb,
+        },
+        c_fb.view(),
+        m_fb,
+        true,
+    )
+    .expect("nvfp4 simt fallback");
+    b.commit_and_wait().expect("wait");
+    let fb_got: Vec<f32> = c_fb.to_vec().expect("to_vec");
+    assert!(fb_got.iter().all(|v| v.is_finite()));
+
+    // 3. Extreme fast-math inputs for SiTU-GLU and Softcap (must never produce NaN!)
+    let extreme_gu = [
+        -250.0_f32, -100.0, 0.0, 250.0, // gate
+        -250.0_f32, 250.0, 100.0, 250.0, // up
+    ];
+    let ex_in = dev.buffer_from_slice(&extreme_gu).expect("ex_in");
+    let ex_out = dev
+        .alloc_zeroed_buffer(4 * 4, Placement::Host)
+        .expect("ex_out");
+    let mut b = dev.begin_batch().expect("b");
+    ops.situ_glu(
+        &mut b,
+        ex_in.view(),
+        ex_out.view(),
+        SituGluParams {
+            num_rows: 1,
+            inter_dim: 4,
+            gate_beta: 4.0,
+            up_beta: 25.0,
+        },
+        true,
+    )
+    .expect("extreme situ_glu");
+    b.commit_and_wait().expect("wait");
+    let ex_got: Vec<f32> = ex_out.to_vec().expect("to_vec");
+    assert!(
+        ex_got.iter().all(|v| v.is_finite()),
+        "got non-finite: {ex_got:?}"
+    );
+    assert!(ex_got[0].abs() < 1e-6); // x=-250 -> sigmoid=0
+    assert!(ex_got[1].abs() < 1e-6); // x=-100 -> sigmoid=0
+    assert!((ex_got[3] - 100.0).abs() < 1e-4); // gate=250 -> 4.0, up=250 -> 25.0, prod=100.0
+
+    // 4. qk_l2_clip_log_scale for d_rel=16 (< 32 warp size) with scale=None & pos=None (BF16)
+    let (nt, nh, hd) = (2usize, 4usize, 16usize);
+    let x16: Vec<bf16> = (0..nt * nh * hd)
+        .map(|_| bf16::from_f32(lcg(&mut seed) * 4.0))
+        .collect();
+    let x16_b = dev.buffer_from_slice(&x16).expect("x16");
+    let y16_b = dev
+        .alloc_zeroed_buffer(nt * nh * hd * 2, Placement::Host)
+        .expect("y16");
+    let mut b = dev.begin_batch().expect("b");
+    ops.qk_l2_clip_log_scale(
+        &mut b,
+        x16_b.view(),
+        None,
+        None,
+        y16_b.view(),
+        QkL2ClipLogScaleParams {
+            num_tokens: nt as u32,
+            n_heads: nh as u32,
+            head_dim: hd as u32,
+            has_scale: 0,
+            has_log_scale: 0,
+            threshold: 8.0,
+            eps: 1e-6,
+            log_floor: 8192.0,
+            log_alpha: 0.1,
+            pad: 0,
+        },
+        false,
+    )
+    .expect("qk_l2_clip d_rel=16 bf16");
+    b.commit_and_wait().expect("wait");
+    let y16_got: Vec<bf16> = y16_b.to_vec().expect("to_vec");
+    for t in 0..nt {
+        for h in 0..nh {
+            let base = (t * nh + h) * hd;
+            let norm = (0..hd)
+                .map(|d| x16[base + d].to_f32().powi(2))
+                .sum::<f32>()
+                .sqrt();
+            let mult = (8.0_f32 / (norm + 1e-6)).min(1.0);
+            for d in 0..hd {
+                let exp = x16[base + d].to_f32() * mult;
+                let diff = (y16_got[base + d].to_f32() - exp).abs();
+                assert!(diff <= exp.abs() * 0.01 + 1e-2, "d_rel=16 diff={diff}");
+            }
+        }
+    }
 }

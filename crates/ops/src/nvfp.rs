@@ -63,8 +63,8 @@ pub struct NvfpMoeParams {
     pub up_softcap: f32,
     /// Shared NVFP4 `outer_scale_denominator` (ignored by MXFP8 kernels).
     pub outer_denom: f32,
-    /// Alignment padding (`0`).
-    pub pad: u32,
+    /// Total number of experts `E` (bounds-checked on GPU and host against weight/amax buffers).
+    pub num_experts: u32,
 }
 
 /// Uniform parameters for standalone `SiTU-GLU` (`SiTU(gate; gate_beta) * Softcap(up; up_beta)`).
@@ -260,6 +260,10 @@ impl<B: Backend> SharedNvfpOps<B> {
     /// Automatically dispatches SIMT QMV for `M < 8` and Metal 4.0+ TG-dequant NAX for `M >= 8`
     /// when `K` is a multiple of `32` (`clade:RES-290`).
     ///
+    /// Note: the Metal 4.0+ NAX fast path converts BF16 activations into FP16 inside threadgroup
+    /// SRAM (`|a| <= 65504.0`). Callers with out-of-FP16-range activations should clamp or scale
+    /// inputs before dispatch.
+    ///
     /// # Errors
     ///
     /// Returns [`BackendError::InvalidArgs`] on mismatched dimensions, alignment, or buffer sizes.
@@ -338,6 +342,9 @@ impl<B: Backend> SharedNvfpOps<B> {
     ///
     /// Automatically dispatches SIMT QMV for `M < 8` and Metal 4.1 hardware multi-plane NAX for
     /// `M >= 8` when `K` is a multiple of `64` (`clade:RES-290`).
+    ///
+    /// Note: the Metal 4.1 NAX fast path converts BF16 activations into FP16 inside threadgroup
+    /// SRAM (`|a| <= 65504.0`).
     ///
     /// # Errors
     ///
@@ -428,6 +435,27 @@ impl<B: Backend> SharedNvfpOps<B> {
         const K_NAME: &str = "SharedNvfpOps::nvfp4_moe_gate_up_situ_bf16";
         validate_moe_params(K_NAME, &params, 16, true)?;
         let pairs = checked_mul2(K_NAME, params.num_tokens as usize, params.top_k as usize)?;
+        let _ = to_u32(K_NAME, pairs)?;
+        let e = params.num_experts as usize;
+        let rows_w13 = checked_mul3(K_NAME, e, 2, params.inter_dim as usize)?;
+        check_len(
+            K_NAME,
+            "w13",
+            w13.len_bytes(),
+            checked_mul2(K_NAME, rows_w13, (params.hidden_dim as usize) / 2)?,
+        )?;
+        check_len(
+            K_NAME,
+            "ws13",
+            ws13.len_bytes(),
+            checked_mul2(K_NAME, rows_w13, (params.hidden_dim as usize) / 16)?,
+        )?;
+        check_len(
+            K_NAME,
+            "amax",
+            amax.len_bytes(),
+            checked_mul2(K_NAME, e, 4)?,
+        )?;
         check_len(
             K_NAME,
             "x_bf16",
@@ -486,6 +514,27 @@ impl<B: Backend> SharedNvfpOps<B> {
         const K_NAME: &str = "SharedNvfpOps::nvfp4_moe_down_combine_f32";
         validate_moe_params(K_NAME, &params, 16, true)?;
         let pairs = checked_mul2(K_NAME, params.num_tokens as usize, params.top_k as usize)?;
+        let _ = to_u32(K_NAME, pairs)?;
+        let e = params.num_experts as usize;
+        let rows_w2 = checked_mul2(K_NAME, e, params.hidden_dim as usize)?;
+        check_len(
+            K_NAME,
+            "w2",
+            w2.len_bytes(),
+            checked_mul2(K_NAME, rows_w2, (params.inter_dim as usize) / 2)?,
+        )?;
+        check_len(
+            K_NAME,
+            "ws2",
+            ws2.len_bytes(),
+            checked_mul2(K_NAME, rows_w2, (params.inter_dim as usize) / 16)?,
+        )?;
+        check_len(
+            K_NAME,
+            "amax",
+            amax.len_bytes(),
+            checked_mul2(K_NAME, e, 4)?,
+        )?;
         check_len(
             K_NAME,
             "inter_bf16",
@@ -553,6 +602,21 @@ impl<B: Backend> SharedNvfpOps<B> {
         const K_NAME: &str = "SharedNvfpOps::mxfp8_moe_gate_up_situ_bf16";
         validate_moe_params(K_NAME, &params, 32, false)?;
         let pairs = checked_mul2(K_NAME, params.num_tokens as usize, params.top_k as usize)?;
+        let _ = to_u32(K_NAME, pairs)?;
+        let e = params.num_experts as usize;
+        let rows_w13 = checked_mul3(K_NAME, e, 2, params.inter_dim as usize)?;
+        check_len(
+            K_NAME,
+            "w13",
+            w13.len_bytes(),
+            checked_mul2(K_NAME, rows_w13, params.hidden_dim as usize)?,
+        )?;
+        check_len(
+            K_NAME,
+            "ws13",
+            ws13.len_bytes(),
+            checked_mul2(K_NAME, rows_w13, (params.hidden_dim as usize) / 32)?,
+        )?;
         check_len(
             K_NAME,
             "x_bf16",
@@ -610,6 +674,21 @@ impl<B: Backend> SharedNvfpOps<B> {
         const K_NAME: &str = "SharedNvfpOps::mxfp8_moe_down_combine_f32";
         validate_moe_params(K_NAME, &params, 32, false)?;
         let pairs = checked_mul2(K_NAME, params.num_tokens as usize, params.top_k as usize)?;
+        let _ = to_u32(K_NAME, pairs)?;
+        let e = params.num_experts as usize;
+        let rows_w2 = checked_mul2(K_NAME, e, params.hidden_dim as usize)?;
+        check_len(
+            K_NAME,
+            "w2",
+            w2.len_bytes(),
+            checked_mul2(K_NAME, rows_w2, params.inter_dim as usize)?,
+        )?;
+        check_len(
+            K_NAME,
+            "ws2",
+            ws2.len_bytes(),
+            checked_mul2(K_NAME, rows_w2, (params.inter_dim as usize) / 32)?,
+        )?;
         check_len(
             K_NAME,
             "inter_bf16",
@@ -866,6 +945,7 @@ fn validate_moe_params(
 ) -> Result<()> {
     if p.num_tokens == 0
         || p.top_k == 0
+        || p.num_experts == 0
         || p.hidden_dim == 0
         || p.inter_dim == 0
         || !p.hidden_dim.is_multiple_of(k_align)
@@ -920,4 +1000,40 @@ fn to_u32(kernel: &'static str, v: usize) -> Result<u32> {
         kernel,
         reason: format!("dimension {v} exceeds u32::MAX"),
     })
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn test_should_pin_repr_c_uniform_struct_abi_layouts() {
+        assert_eq!(size_of::<Nvfp4MatParams>(), 16);
+        assert_eq!(align_of::<Nvfp4MatParams>(), 4);
+        assert_eq!(offset_of!(Nvfp4MatParams, outer_scale), 12);
+
+        assert_eq!(size_of::<Mxfp8MatParams>(), 16);
+        assert_eq!(align_of::<Mxfp8MatParams>(), 4);
+        assert_eq!(offset_of!(Mxfp8MatParams, pad), 12);
+
+        assert_eq!(size_of::<NvfpMoeParams>(), 32);
+        assert_eq!(align_of::<NvfpMoeParams>(), 4);
+        assert_eq!(offset_of!(NvfpMoeParams, outer_denom), 24);
+        assert_eq!(offset_of!(NvfpMoeParams, num_experts), 28);
+
+        assert_eq!(size_of::<SituGluParams>(), 16);
+        assert_eq!(align_of::<SituGluParams>(), 4);
+        assert_eq!(offset_of!(SituGluParams, up_beta), 12);
+
+        assert_eq!(size_of::<SoftcapParams>(), 16);
+        assert_eq!(align_of::<SoftcapParams>(), 4);
+        assert_eq!(offset_of!(SoftcapParams, beta), 4);
+
+        assert_eq!(size_of::<QkL2ClipLogScaleParams>(), 40);
+        assert_eq!(align_of::<QkL2ClipLogScaleParams>(), 4);
+        assert_eq!(offset_of!(QkL2ClipLogScaleParams, log_alpha), 32);
+        assert_eq!(offset_of!(QkL2ClipLogScaleParams, pad), 36);
+    }
 }

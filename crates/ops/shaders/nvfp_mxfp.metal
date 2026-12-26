@@ -36,7 +36,7 @@ constant half kNvfpE4M3Lut[256] = {
     half(32.0f), half(36.0f), half(40.0f), half(44.0f), half(48.0f), half(52.0f), half(56.0f), half(60.0f),
     half(64.0f), half(72.0f), half(80.0f), half(88.0f), half(96.0f), half(104.0f), half(112.0f), half(120.0f),
     half(128.0f), half(144.0f), half(160.0f), half(176.0f), half(192.0f), half(208.0f), half(224.0f), half(240.0f),
-    half(256.0f), half(288.0f), half(320.0f), half(352.0f), half(384.0f), half(416.0f), half(448.0f), half(448.0f),
+    half(256.0f), half(288.0f), half(320.0f), half(352.0f), half(384.0f), half(416.0f), half(448.0f), half(NAN),
     half(-0.0f), half(-0.001953125f), half(-0.00390625f), half(-0.005859375f), half(-0.0078125f), half(-0.009765625f), half(-0.01171875f), half(-0.013671875f),
     half(-0.015625f), half(-0.017578125f), half(-0.01953125f), half(-0.021484375f), half(-0.0234375f), half(-0.025390625f), half(-0.02734375f), half(-0.029296875f),
     half(-0.03125f), half(-0.03515625f), half(-0.0390625f), half(-0.04296875f), half(-0.046875f), half(-0.05078125f), half(-0.0546875f), half(-0.05859375f),
@@ -52,7 +52,7 @@ constant half kNvfpE4M3Lut[256] = {
     half(-32.0f), half(-36.0f), half(-40.0f), half(-44.0f), half(-48.0f), half(-52.0f), half(-56.0f), half(-60.0f),
     half(-64.0f), half(-72.0f), half(-80.0f), half(-88.0f), half(-96.0f), half(-104.0f), half(-112.0f), half(-120.0f),
     half(-128.0f), half(-144.0f), half(-160.0f), half(-176.0f), half(-192.0f), half(-208.0f), half(-224.0f), half(-240.0f),
-    half(-256.0f), half(-288.0f), half(-320.0f), half(-352.0f), half(-384.0f), half(-416.0f), half(-448.0f), half(-448.0f)
+    half(-256.0f), half(-288.0f), half(-320.0f), half(-352.0f), half(-384.0f), half(-416.0f), half(-448.0f), half(-NAN)
 };
 
 inline half4 nvfp_decode_fp4_u16(ushort pk) {
@@ -70,16 +70,21 @@ inline half4 nvfp_decode_fp8_u32(uint pk) {
 }
 
 inline float nvfp_ue8m0_to_float(uchar e) {
-    return e == 0u ? 5.87747175e-39f : as_type<float>(uint(e) << 23);
+    if (e == 0u) return as_type<float>(0x00400000u);
+    if (e == 255u) return as_type<float>(0x7FC00000u);
+    return as_type<float>(uint(e) << 23);
 }
 
 inline float nvfp_softcap_f32(float x, float beta) {
-    return beta * tanh(x / beta);
+    float z = x / beta;
+    if (z > 20.0f) return beta;
+    if (z < -20.0f) return -beta;
+    return beta * tanh(z);
 }
 
 inline float nvfp_situ_f32(float x, float beta) {
-    float sig = 1.0f / (1.0f + exp(-x));
-    return beta * tanh(x / beta) * sig;
+    float sig = (x >= -80.0f) ? (1.0f / (1.0f + precise::exp(-x))) : 0.0f;
+    return nvfp_softcap_f32(x, beta) * sig;
 }
 
 struct Nvfp4MatParams {
@@ -104,7 +109,7 @@ struct NvfpMoeParams {
     float gate_softcap;
     float up_softcap;
     float outer_denom;
-    uint pad;
+    uint num_experts;
 };
 
 struct SituGluParams {
@@ -326,6 +331,12 @@ kernel void nvfp4_moe_gate_up_situ_bf16(
 
     uint tok = pair_idx / p.top_k;
     uint exp_id = TopKIdx[pair_idx];
+    if (exp_id >= p.num_experts) {
+        if (lane == 0u) {
+            Inter[ulong(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(0.0f);
+        }
+        return;
+    }
     float outer_scale = Amax[exp_id] / p.outer_denom;
 
     ulong row_w_bytes = ulong(p.hidden_dim >> 1);
@@ -379,6 +390,7 @@ kernel void nvfp4_moe_down_combine_f32(
     for (uint k = 0u; k < p.top_k; ++k) {
         uint pair_idx = tok * p.top_k + k;
         uint exp_id = TopKIdx[pair_idx];
+        if (exp_id >= p.num_experts) continue;
         float rw = TopKW[pair_idx];
         float outer_scale = Amax[exp_id] / p.outer_denom;
         ulong w_row_idx = ulong(exp_id) * ulong(p.hidden_dim) + ulong(out_row);
@@ -414,6 +426,12 @@ kernel void mxfp8_moe_gate_up_situ_bf16(
 
     uint tok = pair_idx / p.top_k;
     uint exp_id = TopKIdx[pair_idx];
+    if (exp_id >= p.num_experts) {
+        if (lane == 0u) {
+            Inter[ulong(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(0.0f);
+        }
+        return;
+    }
 
     ulong row_w_bytes = ulong(p.hidden_dim);
     ulong row_s_bytes = ulong(p.hidden_dim >> 5);
@@ -465,6 +483,7 @@ kernel void mxfp8_moe_down_combine_f32(
     for (uint k = 0u; k < p.top_k; ++k) {
         uint pair_idx = tok * p.top_k + k;
         uint exp_id = TopKIdx[pair_idx];
+        if (exp_id >= p.num_experts) continue;
         float rw = TopKW[pair_idx];
         ulong w_row_idx = ulong(exp_id) * ulong(p.hidden_dim) + ulong(out_row);
         float d = mxfp8_simt_dot_row(
@@ -782,7 +801,7 @@ kernel void qk_l2_clip_log_scale_bf16(
     float clip_mult = min(1.0f, p.threshold / (norm + p.eps));
     float tau = 1.0f;
     if (p.has_log_scale != 0u) {
-        float ratio = max(1.0f, float(PosIds[t] + 1u) / p.log_floor);
+        float ratio = max(1.0f, (float(PosIds[t]) + 1.0f) / p.log_floor);
         tau = 1.0f + p.log_alpha * log(ratio);
     }
     float total_mult = clip_mult * tau;
@@ -822,7 +841,7 @@ kernel void qk_l2_clip_log_scale_f32(
     float clip_mult = min(1.0f, p.threshold / (norm + p.eps));
     float tau = 1.0f;
     if (p.has_log_scale != 0u) {
-        float ratio = max(1.0f, float(PosIds[t] + 1u) / p.log_floor);
+        float ratio = max(1.0f, (float(PosIds[t]) + 1.0f) / p.log_floor);
         tau = 1.0f + p.log_alpha * log(ratio);
     }
     float total_mult = clip_mult * tau;

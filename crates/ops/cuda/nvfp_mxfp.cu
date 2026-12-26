@@ -27,7 +27,7 @@ struct NvfpMoeParams {
     float gate_softcap;
     float up_softcap;
     float outer_denom;
-    uint pad;
+    uint num_experts;
 };
 
 struct SituGluParams {
@@ -57,12 +57,13 @@ struct QkL2ClipLogScaleParams {
     uint pad;
 };
 
+__device__ __constant__ float kNvfpFp4Lut[16] = {
+    0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
+    -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
+};
+
 __device__ __forceinline__ float nvfp_decode_fp4_nibble(uint nib) {
-    constexpr float kLut[16] = {
-        0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f,
-        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f
-    };
-    return kLut[nib & 15u];
+    return kNvfpFp4Lut[nib & 15u];
 }
 
 __device__ __forceinline__ float4 nvfp_decode_fp4_u16(ushort pk) {
@@ -79,7 +80,7 @@ __device__ __forceinline__ float nvfp_decode_f8e4m3(uchar bits) {
     uint exp = (bits >> 3) & 0x0Fu;
     uint mant = bits & 0x07u;
     if (exp == 0x0Fu && mant == 0x07u) {
-        return __uint_as_float(sign | 0x43E00000u); // saturate NaN slot safely to +/-448.0
+        return __uint_as_float(sign | 0x7FC00000u); // OCP quiet NaN
     }
     if (exp == 0u) {
         if (mant == 0u) return __uint_as_float(sign);
@@ -101,15 +102,21 @@ __device__ __forceinline__ float4 nvfp_decode_fp8_u32(uint pk) {
 }
 
 __device__ __forceinline__ float nvfp_ue8m0_to_float(uchar e) {
-    return (e == 0u) ? 5.87747175e-39f : __uint_as_float(static_cast<uint>(e) << 23);
+    if (e == 0u) return __uint_as_float(0x00400000u);
+    if (e == 255u) return __uint_as_float(0x7FC00000u);
+    return __uint_as_float(static_cast<uint>(e) << 23);
 }
 
 __device__ __forceinline__ float nvfp_softcap_f32(float x, float beta) {
-    return beta * tanhf(x / beta);
+    float z = x / beta;
+    if (z > 20.0f) return beta;
+    if (z < -20.0f) return -beta;
+    return beta * tanhf(z);
 }
 
 __device__ __forceinline__ float nvfp_situ_f32(float x, float beta) {
-    return beta * tanhf(x / beta) * tensa_sigmoid_f32(x);
+    float sig = (x >= -80.0f) ? tensa_sigmoid_f32(x) : 0.0f;
+    return nvfp_softcap_f32(x, beta) * sig;
 }
 
 __device__ __forceinline__ float nvfp4_simt_dot_row(
@@ -293,6 +300,12 @@ TENSA_KERNEL nvfp4_moe_gate_up_situ_bf16(
 
     uint tok = pair_idx / p.top_k;
     uint exp_id = TopKIdx[pair_idx];
+    if (exp_id >= p.num_experts) {
+        if (lane == 0u) {
+            Inter[static_cast<ulong>(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(0.0f);
+        }
+        return;
+    }
     float outer_scale = Amax[exp_id] / p.outer_denom;
 
     ulong row_w_bytes = static_cast<ulong>(p.hidden_dim >> 1);
@@ -347,6 +360,7 @@ TENSA_KERNEL nvfp4_moe_down_combine_f32(
     for (uint k = 0u; k < p.top_k; ++k) {
         uint pair_idx = tok * p.top_k + k;
         uint exp_id = TopKIdx[pair_idx];
+        if (exp_id >= p.num_experts) continue;
         float rw = TopKW[pair_idx];
         float outer_scale = Amax[exp_id] / p.outer_denom;
         ulong w_row_idx = static_cast<ulong>(exp_id) * p.hidden_dim + out_row;
@@ -382,6 +396,12 @@ TENSA_KERNEL mxfp8_moe_gate_up_situ_bf16(
 
     uint tok = pair_idx / p.top_k;
     uint exp_id = TopKIdx[pair_idx];
+    if (exp_id >= p.num_experts) {
+        if (lane == 0u) {
+            Inter[static_cast<ulong>(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(0.0f);
+        }
+        return;
+    }
 
     ulong row_w_bytes = static_cast<ulong>(p.hidden_dim);
     ulong row_s_bytes = static_cast<ulong>(p.hidden_dim >> 5);
@@ -434,6 +454,7 @@ TENSA_KERNEL mxfp8_moe_down_combine_f32(
     for (uint k = 0u; k < p.top_k; ++k) {
         uint pair_idx = tok * p.top_k + k;
         uint exp_id = TopKIdx[pair_idx];
+        if (exp_id >= p.num_experts) continue;
         float rw = TopKW[pair_idx];
         ulong w_row_idx = static_cast<ulong>(exp_id) * p.hidden_dim + out_row;
         float d = mxfp8_simt_dot_row(
@@ -534,7 +555,7 @@ TENSA_KERNEL qk_l2_clip_log_scale_bf16(
     float clip_mult = fminf(1.0f, p.threshold / (norm + p.eps));
     float tau = 1.0f;
     if (p.has_log_scale != 0u) {
-        float ratio = fmaxf(1.0f, static_cast<float>(PosIds[t] + 1u) / p.log_floor);
+        float ratio = fmaxf(1.0f, (static_cast<float>(PosIds[t]) + 1.0f) / p.log_floor);
         tau = 1.0f + p.log_alpha * logf(ratio);
     }
     float total_mult = clip_mult * tau;
@@ -575,7 +596,7 @@ TENSA_KERNEL qk_l2_clip_log_scale_f32(
     float clip_mult = fminf(1.0f, p.threshold / (norm + p.eps));
     float tau = 1.0f;
     if (p.has_log_scale != 0u) {
-        float ratio = fmaxf(1.0f, static_cast<float>(PosIds[t] + 1u) / p.log_floor);
+        float ratio = fmaxf(1.0f, (static_cast<float>(PosIds[t]) + 1.0f) / p.log_floor);
         tau = 1.0f + p.log_alpha * logf(ratio);
     }
     float total_mult = clip_mult * tau;
