@@ -81,15 +81,15 @@ pub(crate) struct LayoutPermuteParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct GroupNormParams {
-    batch: u32,
-    channels: u32,
-    hw: u32,
-    num_groups: u32,
-    eps: f32,
-    has_affine: u32,
-    act_mode: u32,
-    _pad: u32,
+pub(crate) struct GroupNormParams {
+    pub(crate) batch: u32,
+    pub(crate) channels: u32,
+    pub(crate) hw: u32,
+    pub(crate) num_groups: u32,
+    pub(crate) eps: f32,
+    pub(crate) has_affine: u32,
+    pub(crate) act_mode: u32,
+    pub(crate) _pad: u32,
 }
 
 #[repr(C)]
@@ -274,7 +274,9 @@ pub struct SharedVisionOps<B: Backend> {
     nhwc_to_nchw_f32: B::Kernel,
     pub(crate) nhwc_bf16_to_nchw_f32: B::Kernel,
     nchw_to_nhwc_f32: B::Kernel,
+    pub(crate) nchw_f32_to_nhwc_bf16: B::Kernel,
     group_norm_f32: B::Kernel,
+    pub(crate) group_norm_nhwc_bf16: B::Kernel,
     vision_act_f32: B::Kernel,
     vision_geglu_f32: B::Kernel,
     avg_pool2d_2x2_f32: B::Kernel,
@@ -284,12 +286,20 @@ pub struct SharedVisionOps<B: Backend> {
     upsample_bicubic_f32: B::Kernel,
     pixel_shuffle_2x_f32: B::Kernel,
     channel_modulate_f32: B::Kernel,
+    pub(crate) channel_modulate_residual_f32: B::Kernel,
+    pub(crate) channel_modulate_residual_nhwc_bf16: B::Kernel,
+    pub(crate) dequant_conv_w8_to_bf16: B::Kernel,
     concat_channels_f32: B::Kernel,
     add_scaled_f32: B::Kernel,
     mha_sdpa_f32: B::Kernel,
     mha_sdpa_fa2_f32: B::Kernel,
     mha_sdpa_fa2_d256_f32: B::Kernel,
     mha_sdpa_fa2_nax_f32: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nax_bf16: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nax_bf16_bn32: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nhwc_nax_bf16: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nax_w8a16: Option<B::Kernel>,
+    pub(crate) conv2d_implicit_nax_w8a16_bn32: Option<B::Kernel>,
     pub(crate) dummy_buf: B::Buffer,
 }
 
@@ -320,6 +330,21 @@ impl<B: Backend> SharedVisionOps<B> {
         let mha_sdpa_fa2_nax_f32 = has_nax
             .then(|| lib.kernel("mha_sdpa_fa2_nax_f32").ok())
             .flatten();
+        let conv2d_implicit_nax_bf16 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nax_bf16").ok())
+            .flatten();
+        let conv2d_implicit_nax_bf16_bn32 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nax_bf16_bn32").ok())
+            .flatten();
+        let conv2d_implicit_nhwc_nax_bf16 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nhwc_nax_bf16").ok())
+            .flatten();
+        let conv2d_implicit_nax_w8a16 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nax_w8a16").ok())
+            .flatten();
+        let conv2d_implicit_nax_w8a16_bn32 = has_nax
+            .then(|| lib.kernel("conv2d_implicit_nax_w8a16_bn32").ok())
+            .flatten();
         Ok(Self {
             f32_gemv: lib.kernel("f32_gemv")?,
             f32_gemm: lib.kernel("f32_gemm")?,
@@ -340,7 +365,9 @@ impl<B: Backend> SharedVisionOps<B> {
             nhwc_to_nchw_f32: lib.kernel("nhwc_to_nchw_f32")?,
             nhwc_bf16_to_nchw_f32: lib.kernel("nhwc_bf16_to_nchw_f32")?,
             nchw_to_nhwc_f32: lib.kernel("nchw_to_nhwc_f32")?,
+            nchw_f32_to_nhwc_bf16: lib.kernel("nchw_f32_to_nhwc_bf16")?,
             group_norm_f32: lib.kernel("group_norm_f32")?,
+            group_norm_nhwc_bf16: lib.kernel("group_norm_nhwc_bf16")?,
             vision_act_f32: lib.kernel("vision_act_f32")?,
             vision_geglu_f32: lib.kernel("vision_geglu_f32")?,
             avg_pool2d_2x2_f32: lib.kernel("avg_pool2d_2x2_f32")?,
@@ -350,12 +377,21 @@ impl<B: Backend> SharedVisionOps<B> {
             upsample_bicubic_f32: lib.kernel("upsample_bicubic_f32")?,
             pixel_shuffle_2x_f32: lib.kernel("pixel_shuffle_2x_f32")?,
             channel_modulate_f32: lib.kernel("channel_modulate_f32")?,
+            channel_modulate_residual_f32: lib.kernel("channel_modulate_residual_f32")?,
+            channel_modulate_residual_nhwc_bf16: lib
+                .kernel("channel_modulate_residual_nhwc_bf16")?,
+            dequant_conv_w8_to_bf16: lib.kernel("dequant_conv_w8_to_bf16")?,
             concat_channels_f32: lib.kernel("concat_channels_f32")?,
             add_scaled_f32: lib.kernel("add_scaled_f32")?,
             mha_sdpa_f32: lib.kernel("mha_sdpa_f32")?,
             mha_sdpa_fa2_f32: lib.kernel("mha_sdpa_fa2_f32")?,
             mha_sdpa_fa2_d256_f32: lib.kernel("mha_sdpa_fa2_d256_f32")?,
             mha_sdpa_fa2_nax_f32,
+            conv2d_implicit_nax_bf16,
+            conv2d_implicit_nax_bf16_bn32,
+            conv2d_implicit_nhwc_nax_bf16,
+            conv2d_implicit_nax_w8a16,
+            conv2d_implicit_nax_w8a16_bn32,
             dummy_buf: dev.alloc_buffer(64, Placement::Device)?,
         })
     }
