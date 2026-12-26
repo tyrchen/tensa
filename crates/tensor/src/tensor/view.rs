@@ -484,7 +484,10 @@ impl<B: PrimBackend> Tensor<B> {
             next_dims[ax] = dst_dim;
             let outer: usize = next_dims[..ax].iter().product();
             let inner: usize = next_dims[ax + 1..].iter().product();
-            if !value.is_finite() {
+            if value != 0.0 {
+                // Concatenate constant padding slabs via zero-sync GPU `cat` so interior
+                // elements are copied bit-exact without floating-point `(x - v) + v` rounding
+                // or overflow when `value` is large or non-finite.
                 let mut pieces = Vec::with_capacity(3);
                 if before > 0 {
                     let mut b_dims = cur.dims().to_vec();
@@ -503,21 +506,12 @@ impl<B: PrimBackend> Tensor<B> {
                 cur = Self::cat(&refs, ax as i32)?;
                 continue;
             }
-            let dst = if value == 0.0 {
-                Self::zeros(&self.device, next_dims, DType::F32)?
-            } else {
-                Self::full(&self.device, next_dims, value)?
-            };
+            let dst = Self::zeros(&self.device, next_dims, DType::F32)?;
             if cur_len > 0 && outer > 0 && inner > 0 {
-                let src = if value == 0.0 {
-                    cur
-                } else {
-                    cur.add_scalar(-value)?
-                };
                 let idx_v: Vec<i32> = (before..before + cur_len).map(|i| i as i32).collect();
                 let idx = Self::from_slice_i32(&self.device, &idx_v, [cur_len])?;
                 self.device.enqueue(QueuedPrim::ScatterAdd {
-                    src: Arc::clone(&src.storage),
+                    src: Arc::clone(&cur.storage),
                     indices: Arc::clone(&idx.storage),
                     dst: Arc::clone(&dst.storage),
                     outer,

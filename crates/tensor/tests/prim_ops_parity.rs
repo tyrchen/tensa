@@ -533,6 +533,12 @@ fn test_should_cat_and_pad_zero_sync_across_axes_and_special_values() -> Result<
             vec![-2.5, 7.0, 8.0, -2.5, 9.0, 10.0, -2.5, -2.5, -2.5]
         );
 
+        // Large finite padding constant must preserve interior values bit-exact (no `(x - v) + v`
+        // rounding)
+        let small = Tensor::from_slice_f32(dev, &[1.0, -0.25], [1, 2])?;
+        let plarge = small.pad(&[(0, 0), (1, 1)], 1e8_f32)?;
+        assert_eq!(plarge.to_vec_f32()?, vec![1e8_f32, 1.0, -0.25, 1e8_f32]);
+
         let pinf = b.pad(&[(0, 0), (1, 1)], f32::NEG_INFINITY)?;
         assert_eq!(pinf.dims(), &[2, 4]);
         let pv = pinf.to_vec_f32()?;

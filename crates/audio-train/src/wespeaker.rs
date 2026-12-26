@@ -242,9 +242,28 @@ fn fold_conv_bn<B: PrimBackend + TrainBackend>(
             w_raw.len()
         )));
     }
+    for (suffix, vals) in [
+        ("weight", &gamma),
+        ("bias", &beta),
+        ("running_mean", &mean),
+        ("running_var", &var),
+    ] {
+        if vals.len() != c_out {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "{bn_prefix}.{suffix}: expected {c_out} elems, got {}",
+                vals.len()
+            )));
+        }
+    }
     let mut w_folded = vec![0.0_f32; c_out * fan_in];
     let mut b_folded = vec![0.0_f32; c_out];
     for o in 0..c_out {
+        if !var[o].is_finite() || var[o] < 0.0 {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "{bn_prefix}.running_var[{o}] invalid variance {}",
+                var[o]
+            )));
+        }
         let scale = gamma[o] / (var[o] + 1e-5_f32).sqrt();
         b_folded[o] = beta[o] - mean[o] * scale;
         let base = o * fan_in;
@@ -390,7 +409,13 @@ impl<B: PrimBackend + TrainBackend> WeSpeakerResNet34<B> {
         let (_, seg_w_v) = read_f32_tensor(&st, "seg_1.weight")?;
         let (_, seg_b_v) = read_f32_tensor(&st, "seg_1.bias")?;
         let embed_dim = seg_b_v.len();
-        let in_dim = seg_w_v.len() / embed_dim.max(1);
+        if embed_dim == 0 || !seg_w_v.len().is_multiple_of(embed_dim) {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "seg_1 shape mismatch: weight len {} not divisible by bias len {embed_dim}",
+                seg_w_v.len()
+            )));
+        }
+        let in_dim = seg_w_v.len() / embed_dim;
         let seg_w = Tensor::from_slice_f32(dev, &seg_w_v, [embed_dim, in_dim])?;
         let seg_b = Tensor::from_slice_f32(dev, &seg_b_v, [embed_dim])?;
 
@@ -519,5 +544,54 @@ mod tests {
         let g = wav.grad().expect("wav grad").to_vec_f32().unwrap();
         assert_eq!(g.len(), 6);
         assert!(g.iter().all(|x| x.is_finite() && *x > 0.0));
+    }
+
+    #[test]
+    fn test_should_reject_short_batchnorm_tensors_during_fold() {
+        use safetensors::{Dtype, tensor::TensorView};
+
+        let w_bytes: Vec<u8> = vec![0.0_f32; 32 * 9]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let empty_f32: Vec<u8> = Vec::new();
+        let full_bn: Vec<u8> = vec![1.0_f32; 32]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let tensors = vec![
+            (
+                "conv1.weight",
+                TensorView::new(Dtype::F32, vec![32, 1, 3, 3], &w_bytes).unwrap(),
+            ),
+            (
+                "bn1.weight",
+                TensorView::new(Dtype::F32, vec![0], &empty_f32).unwrap(),
+            ),
+            (
+                "bn1.bias",
+                TensorView::new(Dtype::F32, vec![32], &full_bn).unwrap(),
+            ),
+            (
+                "bn1.running_mean",
+                TensorView::new(Dtype::F32, vec![32], &full_bn).unwrap(),
+            ),
+            (
+                "bn1.running_var",
+                TensorView::new(Dtype::F32, vec![32], &full_bn).unwrap(),
+            ),
+        ];
+        let raw = safetensors::serialize(tensors, None).unwrap();
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        fs::write(tmp.path(), raw).unwrap();
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(ctx) = tensa_metal::MetalContext::new() {
+                let dev = Device::new(Arc::new(ctx)).unwrap();
+                let res = WeSpeakerResNet34::load(&dev, tmp.path());
+                assert!(matches!(res, Err(AudioTrainError::InvalidArg(_))));
+            }
+        }
     }
 }

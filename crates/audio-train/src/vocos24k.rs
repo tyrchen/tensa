@@ -320,9 +320,21 @@ impl<B: PrimBackend> Vocos24k<B> {
         *self.mel_fb.lock().unwrap_or_else(PoisonError::into_inner) =
             load_t("feature_extractor.mel_spec.mel_scale.fb")?;
         let (mw, _) = read_vec("feature_extractor.mel_spec.spectrogram.window")?;
+        if mw.len() != VOCOS_NFFT {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "unexpected spectrogram.window len {} (expected {VOCOS_NFFT})",
+                mw.len()
+            )));
+        }
         *self.mel_win.lock().unwrap_or_else(PoisonError::into_inner) =
             Tensor::from_slice_f32(dev, &mw, [1, 1, VOCOS_NFFT])?;
         let (iw, _) = read_vec("head.istft.window")?;
+        if iw.len() != VOCOS_NFFT {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "unexpected head.istft.window len {} (expected {VOCOS_NFFT})",
+                iw.len()
+            )));
+        }
         *self
             .istft_win_host
             .lock()
@@ -564,11 +576,55 @@ impl<B: PrimBackend> Module<B> for Vocos24k<B> {
     }
 }
 
+fn compare_golden_slices(label: &str, got: &[f32], reference: &[f32]) -> Result<(f32, f32, usize)> {
+    if got.len() != reference.len() {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "{label} len mismatch: got {} vs ref {}",
+            got.len(),
+            reference.len()
+        )));
+    }
+    if got.is_empty() {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "{label} tensor is empty"
+        )));
+    }
+    let mut max_diff = 0.0_f32;
+    let mut max_idx = 0usize;
+    let mut abs_sum = 0.0_f64;
+    for (i, (&a, &b)) in got.iter().zip(reference.iter()).enumerate() {
+        if !a.is_finite() || !b.is_finite() {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "{label} non-finite value at index {i}: got={a}, ref={b}"
+            )));
+        }
+        let d = (a - b).abs();
+        if !d.is_finite() {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "{label} non-finite diff at index {i}: got={a}, ref={b}"
+            )));
+        }
+        abs_sum += f64::from(d);
+        if d > max_diff {
+            max_diff = d;
+            max_idx = i;
+        }
+    }
+    let mae = (abs_sum / reference.len() as f64) as f32;
+    if !max_diff.is_finite() || !mae.is_finite() {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "{label} produced non-finite error summary: max={max_diff}, mae={mae}"
+        )));
+    }
+    Ok((max_diff, mae, max_idx))
+}
+
 /// Verifies pure-Rust GPU [`Vocos24k`] Mel extraction and waveform synthesis against PyTorch
 /// `golden.safetensors` (`wav_in`, `mel_ref`, `wav_rec`).
 ///
 /// # Errors
-/// Returns an error if max absolute error exceeds `5e-3` (Mel) or `2e-2` (waveform peak).
+/// Returns an error if any sample is non-finite or error exceeds `1e-3` (Mel / waveform MAE)
+/// or `2e-2` (waveform peak).
 pub fn verify_vocos_golden<B: PrimBackend>(
     dev: &Device<B>,
     vocos_ckpt: &Path,
@@ -580,51 +636,23 @@ pub fn verify_vocos_golden<B: PrimBackend>(
     let (_, wav_in_v) = read_f32_tensor(&g, "wav_in")?;
     let (mel_shape, mel_ref_v) = read_f32_tensor(&g, "mel_ref")?;
     let (_, wav_ref_v) = read_f32_tensor(&g, "wav_rec")?;
+    if mel_shape.len() != 2 {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "golden mel_ref must be 2D [T, 100], got {mel_shape:?}"
+        )));
+    }
 
     let wav_b = Tensor::from_slice_f32(dev, &wav_in_v, [1, wav_in_v.len()])?;
     let mel_got = vocos.extract_mel(&wav_b)?;
     let mel_got_v = mel_got.to_vec_f32()?;
-    if mel_got_v.len() != mel_ref_v.len() {
-        return Err(AudioTrainError::InvalidArg(format!(
-            "mel len mismatch: got {} vs ref {}",
-            mel_got_v.len(),
-            mel_ref_v.len()
-        )));
-    }
-    let mel_max_diff = mel_got_v
-        .iter()
-        .zip(mel_ref_v.iter())
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0_f32, f32::max);
-    let mel_mae = mel_got_v
-        .iter()
-        .zip(mel_ref_v.iter())
-        .map(|(a, b)| (a - b).abs())
-        .sum::<f32>()
-        / mel_ref_v.len() as f32;
+    let (mel_max_diff, mel_mae, _) = compare_golden_slices("mel", &mel_got_v, &mel_ref_v)?;
 
     let mel_in_b = Tensor::from_slice_f32(dev, &mel_ref_v, [1, mel_shape[0], mel_shape[1]])?;
     let wav_got = no_grad(|| vocos.forward(&Variable::constant(mel_in_b)))?;
     let wav_got_v = wav_got.data().to_vec_f32()?;
-    if wav_got_v.len() != wav_ref_v.len() {
-        return Err(AudioTrainError::InvalidArg(format!(
-            "wav len mismatch: got {} vs ref {}",
-            wav_got_v.len(),
-            wav_ref_v.len()
-        )));
-    }
-    let mut wav_max_diff = 0.0_f32;
-    let mut wav_max_idx = 0usize;
-    let mut wav_sum = 0.0_f64;
-    for (i, (&a, &b)) in wav_got_v.iter().zip(wav_ref_v.iter()).enumerate() {
-        let d = (a - b).abs();
-        wav_sum += f64::from(d);
-        if d > wav_max_diff {
-            wav_max_diff = d;
-            wav_max_idx = i;
-        }
-    }
-    let wav_mae = (wav_sum / wav_ref_v.len() as f64) as f32;
+    let (wav_max_diff, wav_mae, wav_max_idx) =
+        compare_golden_slices("wav", &wav_got_v, &wav_ref_v)?;
+
     tracing::info!(
         "vocos golden: mel_max={mel_max_diff:.6e} mel_mae={mel_mae:.6e} \
          wav_max={wav_max_diff:.6e} (at {wav_max_idx}) wav_mae={wav_mae:.6e}"
@@ -711,5 +739,25 @@ mod tests {
             .unwrap();
         assert!(head_grad.iter().all(|v| v.is_finite()));
         assert!(head_grad.iter().any(|v| v.abs() > 0.0));
+    }
+
+    #[test]
+    fn test_should_reject_non_finite_golden_slices() {
+        assert!(matches!(
+            compare_golden_slices("wav", &[f32::NAN, 0.0], &[0.0, 0.0]),
+            Err(AudioTrainError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            compare_golden_slices("mel", &[0.0, f32::INFINITY], &[0.0, 0.0]),
+            Err(AudioTrainError::InvalidArg(_))
+        ));
+        assert!(matches!(
+            compare_golden_slices("wav", &[0.0, 0.0], &[0.0, f32::NEG_INFINITY]),
+            Err(AudioTrainError::InvalidArg(_))
+        ));
+        let (max_d, mae, idx) = compare_golden_slices("wav", &[1.0, 1.0005], &[1.0, 1.0]).unwrap();
+        assert!((max_d - 0.0005).abs() < 1e-6);
+        assert!((mae - 0.00025).abs() < 1e-6);
+        assert_eq!(idx, 1);
     }
 }
