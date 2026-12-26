@@ -3669,6 +3669,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "inkling2-conformance"
+version = "0.13.0"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-inkling2",
+ "tensa-metal",
+]
+
+[[package]]
 name = "interpol"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8256,6 +8270,25 @@ dependencies = [
  "typed-builder",
  "validator",
  "winnow",
+]
+
+[[package]]
+name = "tensa-inkling2"
+version = "0.13.0"
+dependencies = [
+ "half",
+ "proptest",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]

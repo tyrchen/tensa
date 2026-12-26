@@ -16,6 +16,7 @@ members = [
     "models/strands-decider/crates/*",
     "models/gemma4/crates/*",
     "models/embedding-gemma2/crates/*",
+    "models/inkling2/crates/*",
     "apps/*",
 ]
 # `apps/studio` is the pnpm project of the web UI; `apps/studio-native` is the
@@ -184,6 +185,9 @@ tensa-qwen3 = { version = "0.13.0", path = "models/qwen3/crates/engine" }
 
 # embedding-gemma2 model crate (clade:DES-512)
 tensa-embedding-gemma2 = { version = "0.13.0", path = "models/embedding-gemma2/crates/engine" }
+
+# inkling2 looped MoE model crate (clade:DES-525, clade:PLAN-121)
+tensa-inkling2 = { version = "0.13.0", path = "models/inkling2/crates/engine" }
 
 [profile.release]
 opt-level = 3

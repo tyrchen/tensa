@@ -132,6 +132,11 @@ exceptions = [
 # BEGIN MITNC-1.0 WORKSPACE CLARIFY
 
 [[licenses.clarify]]
+crate = "inkling2-conformance"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
 crate = "qwen4-rs-conformance"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
@@ -233,6 +238,11 @@ license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
 crate = "tensa-index-tts"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-inkling2"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
