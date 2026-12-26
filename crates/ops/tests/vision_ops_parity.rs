@@ -801,4 +801,259 @@ mod gpu_vision_parity {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_should_match_fp32_conv2d_and_linear_with_bf16_weights() -> Result<()> {
+        let (dev, ops) = load_ops()?;
+
+        let f32_to_bf16_bytes = |xs: &[f32]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(xs.len() * 2);
+            for &v in xs {
+                let bits = half::bf16::from_f32(v).to_bits();
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            out
+        };
+
+        // 1. Conv2d 3x3 parity + speed check at realistic UNet dimensions (B=8, Cin=128, Cout=256,
+        //    48x48)
+        let spec = Conv2dSpec {
+            batch: 8,
+            c_in: 128,
+            c_out: 256,
+            h_in: 48,
+            w_in: 48,
+            kh: 3,
+            kw: 3,
+            sh: 1,
+            sw: 1,
+            ph: 1,
+            pw: 1,
+        };
+        let (h_out, w_out) = spec.output_hw()?;
+        let (col_elems, gemm_elems) = spec.scratch_f32_lens()?;
+        let x_len = spec.batch * spec.c_in * spec.h_in * spec.w_in;
+        let w_len = spec.c_out * spec.c_in * spec.kh * spec.kw;
+        let y_len = spec.batch * spec.c_out * h_out * w_out;
+
+        let x_host = pseudo_f32(x_len, 101, 0.5);
+        let w_host = pseudo_f32(w_len, 202, 0.08);
+        let b_host = pseudo_f32(spec.c_out, 303, 0.1);
+
+        let x_buf = upload_f32(&dev, &x_host)?;
+        let w_f32_buf = upload_f32(&dev, &w_host)?;
+        let b_f32_buf = upload_f32(&dev, &b_host)?;
+        let w_bf16_buf = dev.device_buffer_from_slice(&f32_to_bf16_bytes(&w_host))?;
+        let b_bf16_buf = dev.device_buffer_from_slice(&f32_to_bf16_bytes(&b_host))?;
+
+        let col_f32 = dev.alloc_buffer(col_elems * 4, Placement::Device)?;
+        let gemm_f32 = dev.alloc_buffer(gemm_elems * 4, Placement::Device)?;
+        let y_f32_buf = dev.alloc_buffer(y_len * 4, Placement::Host)?;
+
+        let col_bf16 = dev.alloc_buffer(col_elems * 2, Placement::Device)?;
+        let gemm_bf16 = dev.alloc_buffer(gemm_elems * 2, Placement::Device)?;
+        let y_bf16_buf = dev.alloc_buffer(y_len * 4, Placement::Host)?;
+
+        // Warmup + FP32 reference
+        let mut cmd = dev.begin_batch()?;
+        ops.conv2d_nchw_f32(
+            &mut cmd,
+            x_buf.view(),
+            w_f32_buf.view(),
+            Some(b_f32_buf.view()),
+            y_f32_buf.view(),
+            col_f32.view(),
+            gemm_f32.view(),
+            spec,
+            VisionActivation::Silu,
+        )?;
+        cmd.commit_and_wait()?;
+
+        let mut cmd = dev.begin_batch()?;
+        ops.conv2d_nchw_bf16_w(
+            &mut cmd,
+            x_buf.view(),
+            w_bf16_buf.view(),
+            Some(b_bf16_buf.view()),
+            y_bf16_buf.view(),
+            col_bf16.view(),
+            gemm_bf16.view(),
+            spec,
+            VisionActivation::Silu,
+        )?;
+        cmd.commit_and_wait()?;
+
+        let y_ref = download_f32(&y_f32_buf, y_len)?;
+        let y_got = download_f32(&y_bf16_buf, y_len)?;
+        let mut dot = 0.0_f64;
+        let mut na = 0.0_f64;
+        let mut nb = 0.0_f64;
+        for (&a, &b) in y_ref.iter().zip(y_got.iter()) {
+            dot += f64::from(a) * f64::from(b);
+            na += f64::from(a) * f64::from(a);
+            nb += f64::from(b) * f64::from(b);
+        }
+        let cos = dot / (na.sqrt() * nb.sqrt());
+        assert!(cos > 0.9995, "BF16 conv2d cosine too low: {cos:.6}");
+
+        // Timing comparison (10 iterations)
+        let t_f32 = std::time::Instant::now();
+        let mut cmd = dev.begin_batch()?;
+        for _ in 0..10 {
+            ops.conv2d_nchw_f32(
+                &mut cmd,
+                x_buf.view(),
+                w_f32_buf.view(),
+                Some(b_f32_buf.view()),
+                y_f32_buf.view(),
+                col_f32.view(),
+                gemm_f32.view(),
+                spec,
+                VisionActivation::Silu,
+            )?;
+        }
+        cmd.commit_and_wait()?;
+        let ms_f32 = t_f32.elapsed().as_secs_f64() * 100.0;
+
+        let t_bf16 = std::time::Instant::now();
+        let mut cmd = dev.begin_batch()?;
+        for _ in 0..10 {
+            ops.conv2d_nchw_bf16_w(
+                &mut cmd,
+                x_buf.view(),
+                w_bf16_buf.view(),
+                Some(b_bf16_buf.view()),
+                y_bf16_buf.view(),
+                col_bf16.view(),
+                gemm_bf16.view(),
+                spec,
+                VisionActivation::Silu,
+            )?;
+        }
+        cmd.commit_and_wait()?;
+        let ms_bf16 = t_bf16.elapsed().as_secs_f64() * 100.0;
+        eprintln!(
+            "conv2d_nchw 3x3 (B=8, 128->256, 48x48, has_bf16_nax={}): FP32={ms_f32:.2} ms vs \
+             BF16={ms_bf16:.2} ms ({:.2}x speedup, cos={cos:.6})",
+            ops.has_bf16_gemm_nax(),
+            ms_f32 / ms_bf16.max(1e-6),
+        );
+
+        // 2. Linear FP32-in/out with BF16 weights parity
+        let (m, k, n) = (128, 256, 256);
+        let lx = pseudo_f32(m * k, 404, 0.5);
+        let lw = pseudo_f32(n * k, 505, 0.1);
+        let lb = pseudo_f32(n, 606, 0.1);
+        let lx_buf = upload_f32(&dev, &lx)?;
+        let lw_f32 = upload_f32(&dev, &lw)?;
+        let lb_f32 = upload_f32(&dev, &lb)?;
+        let lw_bf16 = dev.device_buffer_from_slice(&f32_to_bf16_bytes(&lw))?;
+        let lb_bf16 = dev.device_buffer_from_slice(&f32_to_bf16_bytes(&lb))?;
+        let ly_ref_buf = dev.alloc_buffer(m * n * 4, Placement::Host)?;
+        let ly_bf16_out = dev.alloc_buffer(m * n * 4, Placement::Host)?;
+        let lx_scr = dev.alloc_buffer(m * k * 2, Placement::Device)?;
+        let ly_scr = dev.alloc_buffer(m * n * 2, Placement::Device)?;
+        let mut cmd = dev.begin_batch()?;
+        ops.linear_f32(
+            &mut cmd,
+            lx_buf.view(),
+            lw_f32.view(),
+            Some(lb_f32.view()),
+            ly_ref_buf.view(),
+            m,
+            k,
+            n,
+        )?;
+        ops.linear_f32_bf16_w(
+            &mut cmd,
+            lx_buf.view(),
+            lw_bf16.view(),
+            Some(lb_bf16.view()),
+            ly_bf16_out.view(),
+            lx_scr.view(),
+            ly_scr.view(),
+            m,
+            k,
+            n,
+        )?;
+        cmd.commit_and_wait()?;
+        let ly_ref = download_f32(&ly_ref_buf, m * n)?;
+        let ly_got = download_f32(&ly_bf16_out, m * n)?;
+        let mut ldot = 0.0_f64;
+        let mut lna = 0.0_f64;
+        let mut lnb = 0.0_f64;
+        for (&a, &b) in ly_ref.iter().zip(ly_got.iter()) {
+            ldot += f64::from(a) * f64::from(b);
+            lna += f64::from(a) * f64::from(a);
+            lnb += f64::from(b) * f64::from(b);
+        }
+        let lcos = ldot / (lna.sqrt() * lnb.sqrt());
+        assert!(lcos > 0.9995, "BF16 linear cosine too low: {lcos:.6}");
+
+        // 3. DeformConv2d 3x3 FP32-in/out with BF16 weights parity
+        let (db, dcin, dcout, dh, dw) = (2, 32, 64, 16, 16);
+        let dx = pseudo_f32(db * dcin * dh * dw, 707, 0.5);
+        let doff = pseudo_f32(db * 18 * dh * dw, 808, 0.8);
+        let dw_h = pseudo_f32(dcout * dcin * 9, 909, 0.1);
+        let db_h = pseudo_f32(dcout, 1010, 0.1);
+        let dx_buf = upload_f32(&dev, &dx)?;
+        let doff_buf = upload_f32(&dev, &doff)?;
+        let dw_f32 = upload_f32(&dev, &dw_h)?;
+        let db_f32 = upload_f32(&dev, &db_h)?;
+        let dw_bf16 = dev.device_buffer_from_slice(&f32_to_bf16_bytes(&dw_h))?;
+        let db_bf16 = dev.device_buffer_from_slice(&f32_to_bf16_bytes(&db_h))?;
+        let dcol_f32 = dev.alloc_buffer(db * dh * dw * dcin * 9 * 4, Placement::Device)?;
+        let dgemm_f32 = dev.alloc_buffer(db * dh * dw * dcout * 4, Placement::Device)?;
+        let dcol_bf16 = dev.alloc_buffer(db * dh * dw * dcin * 9 * 2, Placement::Device)?;
+        let dgemm_bf16 = dev.alloc_buffer(db * dh * dw * dcout * 2, Placement::Device)?;
+        let dy_ref_buf = dev.alloc_buffer(db * dcout * dh * dw * 4, Placement::Host)?;
+        let dy_got_buf = dev.alloc_buffer(db * dcout * dh * dw * 4, Placement::Host)?;
+        let mut cmd = dev.begin_batch()?;
+        ops.deform_conv2d_3x3_nchw_f32(
+            &mut cmd,
+            dx_buf.view(),
+            doff_buf.view(),
+            dw_f32.view(),
+            Some(db_f32.view()),
+            dy_ref_buf.view(),
+            dcol_f32.view(),
+            dgemm_f32.view(),
+            db,
+            dcin,
+            dcout,
+            dh,
+            dw,
+        )?;
+        ops.deform_conv2d_3x3_nchw_bf16_w(
+            &mut cmd,
+            dx_buf.view(),
+            doff_buf.view(),
+            dw_bf16.view(),
+            Some(db_bf16.view()),
+            dy_got_buf.view(),
+            dcol_bf16.view(),
+            dgemm_bf16.view(),
+            db,
+            dcin,
+            dcout,
+            dh,
+            dw,
+            VisionActivation::None,
+        )?;
+        cmd.commit_and_wait()?;
+        let dy_ref = download_f32(&dy_ref_buf, db * dcout * dh * dw)?;
+        let dy_got = download_f32(&dy_got_buf, db * dcout * dh * dw)?;
+        let (mut ddot, mut dna, mut dnb) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for (&a, &b) in dy_ref.iter().zip(dy_got.iter()) {
+            ddot += f64::from(a) * f64::from(b);
+            dna += f64::from(a) * f64::from(a);
+            dnb += f64::from(b) * f64::from(b);
+        }
+        let dcos = ddot / (dna.sqrt() * dnb.sqrt());
+        assert!(
+            dcos > 0.9995,
+            "BF16 deform_conv2d cosine too low: {dcos:.6}"
+        );
+        Ok(())
+    }
 }

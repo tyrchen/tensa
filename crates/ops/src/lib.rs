@@ -23,6 +23,7 @@ pub mod metal;
 pub mod quant_ops;
 pub mod train;
 pub mod vision;
+mod vision_bf16;
 pub mod vision_train;
 
 pub use audio::{
