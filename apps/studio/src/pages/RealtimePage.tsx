@@ -95,7 +95,13 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
 
   const atdModel = models.find((m) => m.descriptor.family === "fish-atd");
   const thinkerModel = models.find((m) => m.descriptor.family === "fish-thinker");
-  const ttsModel = models.find((m) => m.descriptor.family === "voxcpm");
+  const ttsModel =
+    models.find(
+      (m) =>
+        (m.descriptor.family === "cosyvoice3" || m.descriptor.family === "voxcpm") &&
+        m.state === "ready",
+    ) ??
+    models.find((m) => m.descriptor.family === "cosyvoice3" || m.descriptor.family === "voxcpm");
 
   const appendEvent = useCallback(
     (kind: TimelineItem["kind"], label: string, detail: string) => {
@@ -369,7 +375,14 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
           {[
             { label: "Turn Detection (ATD)", snap: atdModel, fallback: "fish-atd" },
             { label: "Speech Brain (Thinker)", snap: thinkerModel, fallback: "fish-thinker" },
-            { label: "Streaming Voice (Talker)", snap: ttsModel, fallback: "voxcpm2" },
+            {
+              label:
+                ttsModel?.descriptor.family === "cosyvoice3"
+                  ? "Streaming Voice (CosyVoice3 · 24 kHz)"
+                  : "Streaming Voice (Talker)",
+              snap: ttsModel,
+              fallback: "cosyvoice3 / voxcpm2",
+            },
           ].map(({ label, snap, fallback }) => (
             <div
               key={label}

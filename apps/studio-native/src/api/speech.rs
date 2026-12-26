@@ -23,37 +23,48 @@ pub enum TtsEngine {
     /// `VoxCPM2`: fast, a voice from a preset or a reference clip.
     #[default]
     VoxCpm,
+    /// `Fun-CosyVoice 3.0`: native 24 kHz bi-streaming, zero-shot / cross-lingual / instruct.
+    CosyVoice3,
     /// `IndexTTS` 2.5: expressive, a voice from a reference clip.
     IndexTts,
 }
 
 impl TtsEngine {
     /// Every engine, as the settings list them.
-    pub const ALL: [TtsEngine; 2] = [TtsEngine::VoxCpm, TtsEngine::IndexTts];
+    pub const ALL: [TtsEngine; 3] = [
+        TtsEngine::VoxCpm,
+        TtsEngine::CosyVoice3,
+        TtsEngine::IndexTts,
+    ];
 
     /// The model id a request names: the first model the server lists with
-    /// the `tts` capability for this engine (`VoxCPM`'s is the one whose id does
-    /// not say `IndexTTS`, `IndexTTS`'s the one that does, as the web Studio finds
-    /// them), or the usual id when it lists none.
+    /// the `tts` capability matching this engine's family or id, or the usual
+    /// id when it lists none.
     #[must_use]
     pub fn id(self) -> String {
-        let wants_index = self == TtsEngine::IndexTts;
         crate::store::runtime().with(|runtime| {
             runtime
                 .models
                 .iter()
                 .find(|model| {
-                    model
+                    if !model
                         .descriptor
                         .capabilities
                         .iter()
                         .any(|capability| capability == "tts")
-                        && model
-                            .descriptor
-                            .id
-                            .to_ascii_lowercase()
-                            .contains("indextts")
-                            == wants_index
+                    {
+                        return false;
+                    }
+                    let id_lc = model.descriptor.id.to_ascii_lowercase();
+                    let is_index =
+                        model.descriptor.family == "index-tts" || id_lc.contains("indextts");
+                    let is_cv3 =
+                        model.descriptor.family == "cosyvoice3" || id_lc.contains("cosyvoice");
+                    match self {
+                        TtsEngine::IndexTts => is_index,
+                        TtsEngine::CosyVoice3 => is_cv3,
+                        TtsEngine::VoxCpm => !is_index && !is_cv3,
+                    }
                 })
                 .map_or_else(
                     || self.default_id().to_owned(),
@@ -67,6 +78,7 @@ impl TtsEngine {
     pub fn default_id(self) -> &'static str {
         match self {
             TtsEngine::VoxCpm => "voxcpm2-8bit",
+            TtsEngine::CosyVoice3 => "cosyvoice3-8bit",
             TtsEngine::IndexTts => "indextts-2.5",
         }
     }
@@ -76,6 +88,7 @@ impl TtsEngine {
     pub fn label(self) -> &'static str {
         match self {
             TtsEngine::VoxCpm => "VoxCPM2",
+            TtsEngine::CosyVoice3 => "CosyVoice3",
             TtsEngine::IndexTts => "IndexTTS-2.5",
         }
     }

@@ -810,6 +810,7 @@ async fn handle_audio_speech(
                     return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err);
                 }
             };
+        let peak_mb = loaded_cv3.memory_bytes() / (1024 * 1024);
         drop(lease);
 
         let artifact_id = if outcome.ext == "wav" && req.save_artifact.unwrap_or(true) {
@@ -821,6 +822,8 @@ async fn handle_audio_speech(
                 "sampleRate": outcome.sample_rate,
                 "durationMs": outcome.duration_ms,
                 "elapsedMs": outcome.elapsed_ms,
+                "rtf": outcome.rtf,
+                "speechTokens": outcome.speech_tokens,
             });
             state
                 .artifacts
@@ -853,6 +856,25 @@ async fn handle_audio_speech(
         }
         if let Ok(elapsed) = HeaderValue::from_str(&outcome.elapsed_ms.to_string()) {
             resp.headers_mut().insert("x-tensa-elapsed-ms", elapsed);
+        }
+        if let Ok(rtf) = HeaderValue::from_str(&format!("{:.3}", outcome.rtf)) {
+            resp.headers_mut().insert("x-cosyvoice3-rtf", rtf);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        if let Ok(dur_s) =
+            HeaderValue::from_str(&format!("{:.2}", outcome.duration_ms as f64 / 1000.0))
+        {
+            resp.headers_mut()
+                .insert("x-cosyvoice3-duration-secs", dur_s);
+        }
+        if let Ok(toks) = HeaderValue::from_str(&outcome.speech_tokens.to_string()) {
+            resp.headers_mut().insert("x-cosyvoice3-tokens", toks);
+        }
+        if peak_mb > 0
+            && let Ok(peak) = HeaderValue::from_str(&peak_mb.to_string())
+        {
+            resp.headers_mut()
+                .insert("x-cosyvoice3-peak-memory-mb", peak);
         }
         if let Some(id) = artifact_id
             && let Ok(val) = HeaderValue::from_str(&id)

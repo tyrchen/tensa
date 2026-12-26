@@ -83,9 +83,19 @@ pub fn speech_page() -> impl IntoElement {
                         )),
                 )
                 .child(
-                    text("48 kHz Native Streaming · Apple AUNewTimePitch · CFG-Zero*")
-                        .text_xs()
-                        .text_color(palette::text_muted()),
+                    text(move || {
+                        SharedString::from(match speech::speech().with(|state| state.engine) {
+                            TtsEngine::CosyVoice3 => {
+                                "24 kHz Native Bi-Streaming · RL Post-Trained LM · Zero-Shot & \
+                                 Instruct"
+                            }
+                            TtsEngine::VoxCpm | TtsEngine::IndexTts => {
+                                "48 kHz Native Streaming · Apple AUNewTimePitch · CFG-Zero*"
+                            }
+                        })
+                    })
+                    .text_xs()
+                    .text_color(palette::text_muted()),
                 ),
         )
         .child(when(
@@ -694,14 +704,19 @@ fn header() -> impl IntoElement {
                         .child(
                             text(move || {
                                 SharedString::from(
-                                    if speech::speech().with(|state| state.engine)
-                                        == TtsEngine::IndexTts
-                                    {
-                                        "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek \
-                                         pacing & live streaming audition"
-                                    } else {
-                                        "VoxCPM2 · 48 kHz streaming TTS, 3-step voice cloning & \
-                                         LoRA recording studio"
+                                    match speech::speech().with(|state| state.engine) {
+                                        TtsEngine::IndexTts => {
+                                            "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek \
+                                             pacing & live streaming audition"
+                                        }
+                                        TtsEngine::CosyVoice3 => {
+                                            "Fun-CosyVoice 3.0 · Native 24 kHz bi-streaming, \
+                                             dialect/instruct control & zero-shot cloning"
+                                        }
+                                        TtsEngine::VoxCpm => {
+                                            "VoxCPM2 · 48 kHz streaming TTS, 3-step voice cloning \
+                                             & LoRA recording studio"
+                                        }
                                     },
                                 )
                             })
@@ -742,7 +757,7 @@ fn engine_switch() -> impl IntoElement {
                 .child(
                     icon()
                         .name(match engine {
-                            TtsEngine::VoxCpm => IconName::AudioLines,
+                            TtsEngine::VoxCpm | TtsEngine::CosyVoice3 => IconName::AudioLines,
                             TtsEngine::IndexTts => IconName::Sparkles,
                         })
                         .size(14.0)
