@@ -29,9 +29,10 @@ pub use device::{
 };
 pub use error::{BackendError, Result};
 pub use fp8::{
-    DType, F8E4M3_MAX, F8E4M3_MIN_SUBNORMAL, Fp8ScaleGranularity, Fp8Weight,
-    dequantize_f8e4m3_to_f32, f8e4m3_to_bf16, f8e4m3_to_f32, f32_to_f8e4m3,
-    quantize_f32_to_f8e4m3_per_tensor,
+    DType, F8E4M3_MAX, F8E4M3_MIN_SUBNORMAL, FP4_E2M1_MAX, FP4_E2M1_TO_F32_LUT,
+    Fp8ScaleGranularity, Fp8Weight, dequantize_f8e4m3_to_f32, dequantize_mxfp8_block32_to_f32,
+    dequantize_nvfp4_block16_to_f32, f8e4m3_to_bf16, f8e4m3_to_f32, f32_to_f8e4m3, f32_to_fp4_e2m1,
+    f32_to_ue8m0_ceil, fp4_e2m1_to_f32, quantize_f32_to_f8e4m3_per_tensor, ue8m0_to_f32,
 };
 pub use lifecycle::{LifecycleState, LiveResourceSnapshot, ResourceLifecycle};
 pub use model_runtime::{

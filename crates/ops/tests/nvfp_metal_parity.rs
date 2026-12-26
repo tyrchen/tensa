@@ -1,0 +1,602 @@
+//! Apple Metal GPU parity tests for `SharedNvfpOps` (`NVFP4 [1,16]`, `MXFP8 [1,32]`, fused sparse
+//! MoE with `SiTU-GLU`, `Softcap`, and per-head `QK L2-Clip + Log-Scale`) (`clade:DES-525`,
+//! `clade:RES-290`).
+
+#![cfg(all(any(target_os = "macos", target_os = "ios"), feature = "infer-bf16"))]
+
+use std::sync::Arc;
+
+use half::bf16;
+use tensa_core::{
+    Backend, CommandList, DeviceBuffer, Placement, dequantize_mxfp8_block32_to_f32,
+    dequantize_nvfp4_block16_to_f32,
+};
+use tensa_metal::MetalContext;
+use tensa_ops::{
+    Mxfp8View, Nvfp4View, NvfpMoeParams, QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams,
+    metal::SharedOpsLibrary,
+};
+
+fn lcg(state: &mut u64) -> f32 {
+    *state = state
+        .wrapping_mul(6_364_136_223_846_793_005)
+        .wrapping_add(1_442_695_040_888_963_407);
+    let u = ((*state >> 40) as u32) as f32 / (1u32 << 24) as f32;
+    u * 2.0 - 1.0
+}
+
+fn cpu_situ(x: f32, beta: f32) -> f32 {
+    beta * (x / beta).tanh() / (1.0 + (-x).exp())
+}
+
+fn cpu_softcap(x: f32, beta: f32) -> f32 {
+    beta * (x / beta).tanh()
+}
+
+#[test]
+fn test_should_match_cpu_reference_for_nvfp4_and_mxfp8_simt_and_nax() {
+    let Ok(dev) = MetalContext::new() else {
+        return;
+    };
+    let dev = Arc::new(dev);
+    let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
+    let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
+
+    let mut seed = 77u64;
+    let (n, k) = (128usize, 128usize);
+
+    // --- NVFP4: test both M=1 (SIMT) and M=16 (NAX on Metal 4+) ---
+    let mut w_pk = vec![0u8; n * (k / 2)];
+    for b in &mut w_pk {
+        let lo = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        let hi = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        *b = lo | (hi << 4);
+    }
+    let mut w_sc = vec![0u8; n * (k / 16)];
+    for s in &mut w_sc {
+        *s = 0x24 + (((lcg(&mut seed) + 1.0) * 20.0) as u8).min(38);
+    }
+    let outer = 1.5_f32 / (448.0 * 6.0);
+    let w_deq = dequantize_nvfp4_block16_to_f32(&w_pk, &w_sc, outer, n, k).expect("deq nvfp4");
+    let w_buf = dev.buffer_from_slice(&w_pk).expect("w_buf");
+    let ws_buf = dev.buffer_from_slice(&w_sc).expect("ws_buf");
+
+    for &m in &[1usize, 16usize] {
+        let a: Vec<bf16> = (0..m * k)
+            .map(|_| bf16::from_f32(lcg(&mut seed) * 0.5))
+            .collect();
+        let mut expected = vec![0.0_f32; m * n];
+        for mi in 0..m {
+            for ni in 0..n {
+                let mut acc = 0.0_f32;
+                for ki in 0..k {
+                    acc += a[mi * k + ki].to_f32() * w_deq[ni * k + ki];
+                }
+                expected[mi * n + ni] = acc;
+            }
+        }
+        let a_buf = dev.buffer_from_slice(&a).expect("a_buf");
+        let out_buf = dev
+            .alloc_zeroed_buffer(m * n * 4, Placement::Host)
+            .expect("out");
+        let mut batch = dev.begin_batch().expect("batch");
+        ops.linear_nvfp4(
+            &mut batch,
+            a_buf.view(),
+            Nvfp4View {
+                packed: w_buf.view(),
+                scales: ws_buf.view(),
+                outer_scale: outer,
+                out_dim: n,
+                in_dim: k,
+            },
+            out_buf.view(),
+            m,
+            true,
+        )
+        .expect("linear_nvfp4");
+        batch.commit_and_wait().expect("wait");
+        let got: Vec<f32> = out_buf.to_vec().expect("to_vec");
+        let max_diff = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(g, e)| (g - e).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-3, "NVFP4 M={m} max_diff={max_diff}");
+    }
+
+    // --- MXFP8: test both M=1 (SIMT) and M=16 (HW-NAX on Metal 4.1+) ---
+    let mut w8 = vec![0u8; n * k];
+    for b in &mut w8 {
+        let sign = if lcg(&mut seed) < 0.0 { 0x80u8 } else { 0 };
+        *b = sign | (((lcg(&mut seed) + 1.0) * 48.0) as u8).min(0x54);
+    }
+    let mut s8 = vec![0u8; n * (k / 32)];
+    for s in &mut s8 {
+        *s = 122 + (((lcg(&mut seed) + 1.0) * 3.0) as u8).min(5);
+    }
+    let w8_deq = dequantize_mxfp8_block32_to_f32(&w8, &s8, n, k).expect("deq mxfp8");
+    let w8_buf = dev.buffer_from_slice(&w8).expect("w8_buf");
+    let s8_buf = dev.buffer_from_slice(&s8).expect("s8_buf");
+
+    for &m in &[1usize, 16usize] {
+        let a: Vec<bf16> = (0..m * k)
+            .map(|_| bf16::from_f32(lcg(&mut seed) * 0.5))
+            .collect();
+        let mut expected = vec![0.0_f32; m * n];
+        for mi in 0..m {
+            for ni in 0..n {
+                let mut acc = 0.0_f32;
+                for ki in 0..k {
+                    acc += a[mi * k + ki].to_f32() * w8_deq[ni * k + ki];
+                }
+                expected[mi * n + ni] = acc;
+            }
+        }
+        let a_buf = dev.buffer_from_slice(&a).expect("a_buf");
+        let out_buf = dev
+            .alloc_zeroed_buffer(m * n * 4, Placement::Host)
+            .expect("out");
+        let mut batch = dev.begin_batch().expect("batch");
+        ops.linear_mxfp8(
+            &mut batch,
+            a_buf.view(),
+            Mxfp8View {
+                weights: w8_buf.view(),
+                scales: s8_buf.view(),
+                out_dim: n,
+                in_dim: k,
+            },
+            out_buf.view(),
+            m,
+            true,
+        )
+        .expect("linear_mxfp8");
+        batch.commit_and_wait().expect("wait");
+        let got: Vec<f32> = out_buf.to_vec().expect("to_vec");
+        let max_diff = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(g, e)| (g - e).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(max_diff < 1e-3, "MXFP8 M={m} max_diff={max_diff}");
+    }
+}
+
+#[test]
+fn test_should_match_cpu_reference_for_situ_softcap_and_qk_l2_clip_log_scale() {
+    let Ok(dev) = MetalContext::new() else {
+        return;
+    };
+    let dev = Arc::new(dev);
+    let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
+    let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
+
+    let mut seed = 314u64;
+    // 1. SiTU-GLU
+    let (rows, inter) = (4usize, 64usize);
+    let gu: Vec<f32> = (0..rows * 2 * inter)
+        .map(|_| lcg(&mut seed) * 12.0)
+        .collect();
+    let gu_buf = dev.buffer_from_slice(&gu).expect("gu");
+    let out_buf = dev
+        .alloc_zeroed_buffer(rows * inter * 4, Placement::Host)
+        .expect("out");
+    let mut batch = dev.begin_batch().expect("batch");
+    ops.situ_glu(
+        &mut batch,
+        gu_buf.view(),
+        out_buf.view(),
+        SituGluParams {
+            num_rows: rows as u32,
+            inter_dim: inter as u32,
+            gate_beta: 4.0,
+            up_beta: 25.0,
+        },
+        true,
+    )
+    .expect("situ_glu");
+    batch.commit_and_wait().expect("wait");
+    let got: Vec<f32> = out_buf.to_vec().expect("to_vec");
+    for r in 0..rows {
+        for c in 0..inter {
+            let g = gu[r * 2 * inter + c];
+            let u = gu[r * 2 * inter + inter + c];
+            let exp = cpu_situ(g, 4.0) * cpu_softcap(u, 25.0);
+            let tol = 1e-5 * exp.abs().max(1.0);
+            assert!(
+                (got[r * inter + c] - exp).abs() <= tol,
+                "situ_glu r={r} c={c}: got={} exp={exp} tol={tol}",
+                got[r * inter + c]
+            );
+        }
+    }
+
+    // 2. Softcap
+    let sc_in: Vec<f32> = (0..128).map(|_| lcg(&mut seed) * 60.0).collect();
+    let sc_in_buf = dev.buffer_from_slice(&sc_in).expect("sc_in");
+    let sc_out_buf = dev
+        .alloc_zeroed_buffer(128 * 4, Placement::Host)
+        .expect("sc_out");
+    let mut batch = dev.begin_batch().expect("batch");
+    ops.softcap(
+        &mut batch,
+        sc_in_buf.view(),
+        sc_out_buf.view(),
+        128,
+        30.0,
+        true,
+    )
+    .expect("softcap");
+    batch.commit_and_wait().expect("wait");
+    let sc_got: Vec<f32> = sc_out_buf.to_vec().expect("to_vec");
+    for (&a, &b) in sc_got.iter().zip(sc_in.iter()) {
+        let exp = cpu_softcap(b, 30.0);
+        let tol = 1e-5 * exp.abs().max(1.0);
+        assert!((a - exp).abs() <= tol, "softcap got={a} exp={exp}");
+    }
+
+    // 3. QK L2-Clip + Log-Scale
+    let (nt, nh, hd) = (3usize, 4usize, 64usize);
+    let x: Vec<f32> = (0..nt * nh * hd).map(|_| lcg(&mut seed) * 5.0).collect();
+    let scale: Vec<f32> = (0..nh * hd).map(|_| 1.0 + 0.2 * lcg(&mut seed)).collect();
+    let pos_ids = [100u32, 8192u32, 32768u32];
+    let x_buf = dev.buffer_from_slice(&x).expect("x");
+    let s_buf = dev.buffer_from_slice(&scale).expect("scale");
+    let p_buf = dev.buffer_from_slice(&pos_ids).expect("pos");
+    let y_buf = dev
+        .alloc_zeroed_buffer(nt * nh * hd * 4, Placement::Host)
+        .expect("y");
+    let params = QkL2ClipLogScaleParams {
+        num_tokens: nt as u32,
+        n_heads: nh as u32,
+        head_dim: hd as u32,
+        has_scale: 1,
+        has_log_scale: 1,
+        threshold: 22.627_417,
+        eps: 1e-6,
+        log_floor: 8192.0,
+        log_alpha: 0.1,
+        pad: 0,
+    };
+    let mut batch = dev.begin_batch().expect("batch");
+    ops.qk_l2_clip_log_scale(
+        &mut batch,
+        x_buf.view(),
+        Some(s_buf.view()),
+        Some(p_buf.view()),
+        y_buf.view(),
+        params,
+        true,
+    )
+    .expect("qk_l2_clip_log_scale");
+    batch.commit_and_wait().expect("wait");
+    let y_got: Vec<f32> = y_buf.to_vec().expect("to_vec");
+    for (t, &pos) in pos_ids.iter().enumerate() {
+        let ratio = ((pos + 1) as f32 / 8192.0).max(1.0);
+        let tau = 1.0 + 0.1 * ratio.ln();
+        for h in 0..nh {
+            let base = (t * nh + h) * hd;
+            let sbase = h * hd;
+            let norm = (0..hd)
+                .map(|d| (x[base + d] * scale[sbase + d]).powi(2))
+                .sum::<f32>()
+                .sqrt();
+            let mult = (22.627_417_f32 / (norm + 1e-6)).min(1.0) * tau;
+            for d in 0..hd {
+                let exp = x[base + d] * scale[sbase + d] * mult;
+                let tol = 1e-5 * exp.abs().max(1.0);
+                assert!(
+                    (y_got[base + d] - exp).abs() <= tol,
+                    "mismatch t={t} h={h} d={d}: got={} exp={exp}",
+                    y_got[base + d]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_should_match_cpu_reference_for_fused_nvfp4_and_mxfp8_moe() {
+    let Ok(dev) = MetalContext::new() else {
+        return;
+    };
+    let dev = Arc::new(dev);
+    let lib = SharedOpsLibrary::load(Arc::clone(&dev)).expect("load ops lib");
+    let ops = SharedNvfpOps::from_library(dev.as_ref(), lib.library()).expect("load nvfp ops");
+
+    let mut seed = 555u64;
+    let (nt, top_k, n_exp, d, inter) = (2usize, 2usize, 4usize, 64usize, 32usize);
+    let x: Vec<bf16> = (0..nt * d)
+        .map(|_| bf16::from_f32(lcg(&mut seed) * 0.5))
+        .collect();
+    let topk_idx = [1u32, 3u32, 0u32, 2u32];
+    let topk_w = [4.5f32, 3.5f32, 2.0f32, 6.0f32];
+    let denom = 448.0f32 * 6.0f32;
+    let amax13 = [1.2f32, 0.9, 1.5, 0.8];
+    let amax2 = [1.0f32, 1.4, 0.7, 1.1];
+
+    let mut w13_pk = vec![0u8; n_exp * (2 * inter) * (d / 2)];
+    for b in &mut w13_pk {
+        let lo = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        let hi = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        *b = lo | (hi << 4);
+    }
+    let mut ws13 = vec![0u8; n_exp * (2 * inter) * (d / 16)];
+    for s in &mut ws13 {
+        *s = 0x24 + (((lcg(&mut seed) + 1.0) * 20.0) as u8).min(38);
+    }
+    let mut w2_pk = vec![0u8; n_exp * d * (inter / 2)];
+    for b in &mut w2_pk {
+        let lo = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        let hi = ((lcg(&mut seed) + 1.0) * 8.0) as u8 & 15;
+        *b = lo | (hi << 4);
+    }
+    let mut ws2 = vec![0u8; n_exp * d * (inter / 16)];
+    for s in &mut ws2 {
+        *s = 0x24 + (((lcg(&mut seed) + 1.0) * 20.0) as u8).min(38);
+    }
+
+    let mut expected = vec![0.0_f32; nt * d];
+    for t in 0..nt {
+        for k_i in 0..top_k {
+            let e = topk_idx[t * top_k + k_i] as usize;
+            let rw = topk_w[t * top_k + k_i];
+            let w13_e = dequantize_nvfp4_block16_to_f32(
+                &w13_pk[e * 2 * inter * (d / 2)..(e + 1) * 2 * inter * (d / 2)],
+                &ws13[e * 2 * inter * (d / 16)..(e + 1) * 2 * inter * (d / 16)],
+                amax13[e] / denom,
+                2 * inter,
+                d,
+            )
+            .expect("deq w13");
+            let w2_e = dequantize_nvfp4_block16_to_f32(
+                &w2_pk[e * d * (inter / 2)..(e + 1) * d * (inter / 2)],
+                &ws2[e * d * (inter / 16)..(e + 1) * d * (inter / 16)],
+                amax2[e] / denom,
+                d,
+                inter,
+            )
+            .expect("deq w2");
+            let mut mid = vec![bf16::ZERO; inter];
+            for i in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for j in 0..d {
+                    let xv = x[t * d + j].to_f32();
+                    g += xv * w13_e[i * d + j];
+                    u += xv * w13_e[(inter + i) * d + j];
+                }
+                mid[i] = bf16::from_f32(cpu_situ(g, 4.0) * cpu_softcap(u, 25.0));
+            }
+            for o in 0..d {
+                let mut acc = 0.0f32;
+                for i in 0..inter {
+                    acc += mid[i].to_f32() * w2_e[o * inter + i];
+                }
+                expected[t * d + o] += acc * rw;
+            }
+        }
+    }
+
+    let x_buf = dev.buffer_from_slice(&x).expect("x");
+    let w13_buf = dev.buffer_from_slice(&w13_pk).expect("w13");
+    let ws13_buf = dev.buffer_from_slice(&ws13).expect("ws13");
+    let a13_buf = dev.buffer_from_slice(&amax13).expect("a13");
+    let w2_buf = dev.buffer_from_slice(&w2_pk).expect("w2");
+    let ws2_buf = dev.buffer_from_slice(&ws2).expect("ws2");
+    let a2_buf = dev.buffer_from_slice(&amax2).expect("a2");
+    let idx_buf = dev.buffer_from_slice(&topk_idx).expect("idx");
+    let rw_buf = dev.buffer_from_slice(&topk_w).expect("rw");
+    let inter_buf = dev
+        .alloc_zeroed_buffer(nt * top_k * inter * 2, Placement::Host)
+        .expect("inter");
+    let out_buf = dev
+        .alloc_zeroed_buffer(nt * d * 4, Placement::Host)
+        .expect("out");
+
+    let moe_p = NvfpMoeParams {
+        num_tokens: nt as u32,
+        top_k: top_k as u32,
+        hidden_dim: d as u32,
+        inter_dim: inter as u32,
+        gate_softcap: 4.0,
+        up_softcap: 25.0,
+        outer_denom: denom,
+        pad: 0,
+    };
+    let mut batch = dev.begin_batch().expect("batch");
+    ops.nvfp4_moe_gate_up_situ_bf16(
+        &mut batch,
+        x_buf.view(),
+        w13_buf.view(),
+        ws13_buf.view(),
+        a13_buf.view(),
+        idx_buf.view(),
+        inter_buf.view(),
+        moe_p,
+    )
+    .expect("gate_up");
+    batch.barrier().expect("barrier");
+    ops.nvfp4_moe_down_combine_f32(
+        &mut batch,
+        inter_buf.view(),
+        w2_buf.view(),
+        ws2_buf.view(),
+        a2_buf.view(),
+        idx_buf.view(),
+        rw_buf.view(),
+        out_buf.view(),
+        moe_p,
+    )
+    .expect("down_combine");
+    batch.commit_and_wait().expect("wait");
+
+    let got: Vec<f32> = out_buf.to_vec().expect("to_vec");
+    let max_diff = got
+        .iter()
+        .zip(expected.iter())
+        .map(|(g, e)| (g - e).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_diff < 1e-4, "fused NVFP4 MoE max_diff={max_diff}");
+
+    // Fused MXFP8 MoE
+    let mut w13_8 = vec![0u8; n_exp * (2 * inter) * d];
+    for b in &mut w13_8 {
+        let sign = if lcg(&mut seed) < 0.0 { 0x80u8 } else { 0 };
+        *b = sign | (((lcg(&mut seed) + 1.0) * 40.0) as u8).min(0x48);
+    }
+    let mut ws13_8 = vec![0u8; n_exp * (2 * inter) * (d / 32)];
+    for s in &mut ws13_8 {
+        *s = 123 + (((lcg(&mut seed) + 1.0) * 2.0) as u8).min(3);
+    }
+    let mut w2_8 = vec![0u8; n_exp * d * inter];
+    for b in &mut w2_8 {
+        let sign = if lcg(&mut seed) < 0.0 { 0x80u8 } else { 0 };
+        *b = sign | (((lcg(&mut seed) + 1.0) * 40.0) as u8).min(0x48);
+    }
+    let mut ws2_8 = vec![0u8; n_exp * d * (inter / 32)];
+    for s in &mut ws2_8 {
+        *s = 123 + (((lcg(&mut seed) + 1.0) * 2.0) as u8).min(3);
+    }
+    let mut exp8 = vec![0.0_f32; nt * d];
+    for t in 0..nt {
+        for k_i in 0..top_k {
+            let e = topk_idx[t * top_k + k_i] as usize;
+            let rw = topk_w[t * top_k + k_i];
+            let w13_e = dequantize_mxfp8_block32_to_f32(
+                &w13_8[e * 2 * inter * d..(e + 1) * 2 * inter * d],
+                &ws13_8[e * 2 * inter * (d / 32)..(e + 1) * 2 * inter * (d / 32)],
+                2 * inter,
+                d,
+            )
+            .expect("deq mxfp8 w13");
+            let w2_e = dequantize_mxfp8_block32_to_f32(
+                &w2_8[e * d * inter..(e + 1) * d * inter],
+                &ws2_8[e * d * (inter / 32)..(e + 1) * d * (inter / 32)],
+                d,
+                inter,
+            )
+            .expect("deq mxfp8 w2");
+            let mut mid = vec![bf16::ZERO; inter];
+            for i in 0..inter {
+                let mut g = 0.0f32;
+                let mut u = 0.0f32;
+                for j in 0..d {
+                    let xv = x[t * d + j].to_f32();
+                    g += xv * w13_e[i * d + j];
+                    u += xv * w13_e[(inter + i) * d + j];
+                }
+                mid[i] = bf16::from_f32(cpu_situ(g, 4.0) * cpu_softcap(u, 25.0));
+            }
+            for o in 0..d {
+                let mut acc = 0.0f32;
+                for i in 0..inter {
+                    acc += mid[i].to_f32() * w2_e[o * inter + i];
+                }
+                exp8[t * d + o] += acc * rw;
+            }
+        }
+    }
+    let w13_8b = dev.buffer_from_slice(&w13_8).expect("w13_8");
+    let ws13_8b = dev.buffer_from_slice(&ws13_8).expect("ws13_8");
+    let w2_8b = dev.buffer_from_slice(&w2_8).expect("w2_8");
+    let ws2_8b = dev.buffer_from_slice(&ws2_8).expect("ws2_8");
+    let out8_buf = dev
+        .alloc_zeroed_buffer(nt * d * 4, Placement::Host)
+        .expect("out8");
+    let mut batch = dev.begin_batch().expect("batch");
+    ops.mxfp8_moe_gate_up_situ_bf16(
+        &mut batch,
+        x_buf.view(),
+        w13_8b.view(),
+        ws13_8b.view(),
+        idx_buf.view(),
+        inter_buf.view(),
+        moe_p,
+    )
+    .expect("mxfp8 gate_up");
+    batch.barrier().expect("barrier");
+    ops.mxfp8_moe_down_combine_f32(
+        &mut batch,
+        inter_buf.view(),
+        w2_8b.view(),
+        ws2_8b.view(),
+        idx_buf.view(),
+        rw_buf.view(),
+        out8_buf.view(),
+        moe_p,
+    )
+    .expect("mxfp8 down");
+    batch.commit_and_wait().expect("wait");
+    let got8: Vec<f32> = out8_buf.to_vec().expect("to_vec");
+    let max_diff8 = got8
+        .iter()
+        .zip(exp8.iter())
+        .map(|(g, e)| (g - e).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(max_diff8 < 1e-3, "fused MXFP8 MoE max_diff={max_diff8}");
+
+    // Error-path validation checks
+    let mut err_batch = dev.begin_batch().expect("err_batch");
+    assert!(
+        ops.softcap(
+            &mut err_batch,
+            out8_buf.view(),
+            out8_buf.view(),
+            0,
+            30.0,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        ops.softcap(
+            &mut err_batch,
+            out8_buf.view(),
+            out8_buf.view(),
+            4,
+            -1.0,
+            true
+        )
+        .is_err()
+    );
+    assert!(
+        ops.situ_glu(
+            &mut err_batch,
+            out8_buf.view(),
+            out8_buf.view(),
+            SituGluParams {
+                num_rows: 1,
+                inter_dim: 0,
+                gate_beta: 4.0,
+                up_beta: 25.0,
+            },
+            true,
+        )
+        .is_err()
+    );
+    assert!(
+        ops.qk_l2_clip_log_scale(
+            &mut err_batch,
+            out8_buf.view(),
+            None,
+            None,
+            out8_buf.view(),
+            QkL2ClipLogScaleParams {
+                num_tokens: 1,
+                n_heads: 1,
+                head_dim: 4,
+                has_scale: 1,
+                has_log_scale: 0,
+                threshold: 8.0,
+                eps: 1e-6,
+                log_floor: 8192.0,
+                log_alpha: 0.1,
+                pad: 0,
+            },
+            true,
+        )
+        .is_err()
+    );
+}

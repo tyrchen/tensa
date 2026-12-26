@@ -11,7 +11,10 @@
 use half::bf16;
 use safetensors::Dtype as StDtype;
 
-use crate::device::{Backend, DeviceBuffer};
+use crate::{
+    device::{Backend, DeviceBuffer},
+    error::{BackendError, Result},
+};
 
 /// Maximum finite representable magnitude of `float8_e4m3fn` (`(1 + 6/8) * 2^(15 - 7) = 448.0`).
 pub const F8E4M3_MAX: f32 = 448.0;
@@ -268,6 +271,208 @@ pub fn dequantize_f8e4m3_to_f32(src: &[u8], scale: f32) -> Vec<f32> {
     src.iter().map(|&b| f8e4m3_to_f32(b) * scale).collect()
 }
 
+/// OCP FP4 E2M1 lookup table mapping every 4-bit code (`0..16`) to its exact `f32` value.
+///
+/// Layout: 1 sign bit (`bit 3`), 2 exponent bits (`bits 2..1`, bias = `1`), 1 mantissa bit
+/// (`bit 0`). Magnitudes are `[0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0]`.
+pub const FP4_E2M1_TO_F32_LUT: [f32; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
+/// Maximum finite representable magnitude of OCP FP4 E2M1 (`6.0`).
+pub const FP4_E2M1_MAX: f32 = 6.0;
+
+/// Decodes a single 4-bit OCP FP4 E2M1 nibble (`code & 0x0F`) into its exact `f32` value.
+#[inline]
+#[must_use]
+pub const fn fp4_e2m1_to_f32(nibble: u8) -> f32 {
+    FP4_E2M1_TO_F32_LUT[(nibble & 0x0F) as usize]
+}
+
+/// Quantizes an `f32` scalar to its nearest 4-bit OCP FP4 E2M1 nibble (`0..16`), clamping finite
+/// overflows to `±6.0` (`0x7` / `0xF`).
+#[inline]
+#[must_use]
+pub fn f32_to_fp4_e2m1(val: f32) -> u8 {
+    let sign = if val.is_sign_negative() { 0x08_u8 } else { 0 };
+    let a = val.abs();
+    if !a.is_finite() {
+        return if val.is_nan() { 0 } else { sign | 0x07 };
+    }
+    let mag = if a < 0.25 {
+        0
+    } else if a < 0.75 {
+        1
+    } else if a < 1.25 {
+        2
+    } else if a < 1.75 {
+        3
+    } else if a < 2.50 {
+        4
+    } else if a < 3.50 {
+        5
+    } else if a < 5.00 {
+        6
+    } else {
+        7
+    };
+    sign | mag
+}
+
+/// Decodes an OCP MX `UE8M0` exponent-only scale byte (`2^(e - 127)`) into `f32`.
+///
+/// Byte `0` maps to `2^-127` (`5.87747175e-39`) and `255` maps to `NaN` per OCP MX v1.0.
+#[inline]
+#[must_use]
+pub const fn ue8m0_to_f32(e: u8) -> f32 {
+    if e == 0 {
+        f32::from_bits(0x0040_0000) // exact 2^-127 subnormal
+    } else if e == 255 {
+        f32::NAN
+    } else {
+        f32::from_bits((e as u32) << 23)
+    }
+}
+
+/// Encodes a positive `f32` scale into the smallest `UE8M0` power-of-two scale `>= s` (ceil
+/// quantization, clamped to `[1, 254]`).
+#[inline]
+#[must_use]
+pub fn f32_to_ue8m0_ceil(s: f32) -> u8 {
+    if !s.is_finite() || s <= 0.0 {
+        return 1;
+    }
+    let bits = s.to_bits();
+    let mut exp = ((bits >> 23) & 0xFF) as i32;
+    if (bits & 0x007F_FFFF) != 0 {
+        exp += 1;
+    }
+    exp.clamp(1, 254) as u8
+}
+
+/// Dequantizes an NVIDIA ModelOpt NVFP4 `[1, 16]` matrix into row-major `f32` (`[rows, cols]`).
+///
+/// Formula (`clade:RES-289`, `clade:DES-525`):
+/// `value = (fp4_e2m1(nibble) * f8e4m3_to_f32(block_scale)) * outer_scale`,
+/// where `outer_scale = amax / outer_scale_denominator`.
+///
+/// # Errors
+///
+/// Returns [`BackendError::InvalidArgs`] if `cols` is not a positive multiple of `16`,
+/// `outer_scale` is non-finite, or `packed` / `scales_f8e4m3` slice lengths do not match `rows *
+/// cols`.
+pub fn dequantize_nvfp4_block16_to_f32(
+    packed: &[u8],
+    scales_f8e4m3: &[u8],
+    outer_scale: f32,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(16) || !outer_scale.is_finite() {
+        return Err(BackendError::InvalidArgs {
+            kernel: "dequantize_nvfp4_block16_to_f32",
+            reason: format!(
+                "invalid shape or outer_scale: rows={rows}, cols={cols}, outer_scale={outer_scale}"
+            ),
+        });
+    }
+    let total_elems = rows
+        .checked_mul(cols)
+        .ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "dequantize_nvfp4_block16_to_f32",
+            reason: "rows * cols overflow".to_owned(),
+        })?;
+    let expected_packed = total_elems / 2;
+    let expected_scales = total_elems / 16;
+    if packed.len() != expected_packed || scales_f8e4m3.len() != expected_scales {
+        return Err(BackendError::InvalidArgs {
+            kernel: "dequantize_nvfp4_block16_to_f32",
+            reason: format!(
+                "length mismatch: packed={} (expected {}), scales={} (expected {})",
+                packed.len(),
+                expected_packed,
+                scales_f8e4m3.len(),
+                expected_scales
+            ),
+        });
+    }
+
+    let blocks_per_row = cols / 16;
+    let mut out = vec![0.0_f32; total_elems];
+    for r in 0..rows {
+        let row_out = &mut out[r * cols..(r + 1) * cols];
+        let row_pk = &packed[r * (cols / 2)..(r + 1) * (cols / 2)];
+        let row_sc = &scales_f8e4m3[r * blocks_per_row..(r + 1) * blocks_per_row];
+        for (blk, &sc_byte) in row_sc.iter().enumerate() {
+            let eff_scale = f8e4m3_to_f32(sc_byte) * outer_scale;
+            let pk_blk = &row_pk[blk * 8..(blk + 1) * 8];
+            let dst_blk = &mut row_out[blk * 16..(blk + 1) * 16];
+            for (j, &byte) in pk_blk.iter().enumerate() {
+                dst_blk[j * 2] = fp4_e2m1_to_f32(byte & 0x0F) * eff_scale;
+                dst_blk[j * 2 + 1] = fp4_e2m1_to_f32((byte >> 4) & 0x0F) * eff_scale;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Dequantizes an OCP MXFP8 `[1, 32]` matrix (`F8_E4M3` weights + `UE8M0` per-32-element scales)
+/// into row-major `f32` (`[rows, cols]`).
+///
+/// # Errors
+///
+/// Returns [`BackendError::InvalidArgs`] if `cols` is not a positive multiple of `32` or slice
+/// lengths do not match `rows * cols`.
+pub fn dequantize_mxfp8_block32_to_f32(
+    weights_f8e4m3: &[u8],
+    scales_ue8m0: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(32) {
+        return Err(BackendError::InvalidArgs {
+            kernel: "dequantize_mxfp8_block32_to_f32",
+            reason: format!("invalid shape: rows={rows}, cols={cols}"),
+        });
+    }
+    let total_elems = rows
+        .checked_mul(cols)
+        .ok_or_else(|| BackendError::InvalidArgs {
+            kernel: "dequantize_mxfp8_block32_to_f32",
+            reason: "rows * cols overflow".to_owned(),
+        })?;
+    let expected_scales = total_elems / 32;
+    if weights_f8e4m3.len() != total_elems || scales_ue8m0.len() != expected_scales {
+        return Err(BackendError::InvalidArgs {
+            kernel: "dequantize_mxfp8_block32_to_f32",
+            reason: format!(
+                "length mismatch: weights={} (expected {}), scales={} (expected {})",
+                weights_f8e4m3.len(),
+                total_elems,
+                scales_ue8m0.len(),
+                expected_scales
+            ),
+        });
+    }
+
+    let blocks_per_row = cols / 32;
+    let mut out = vec![0.0_f32; total_elems];
+    for r in 0..rows {
+        let row_out = &mut out[r * cols..(r + 1) * cols];
+        let row_w = &weights_f8e4m3[r * cols..(r + 1) * cols];
+        let row_sc = &scales_ue8m0[r * blocks_per_row..(r + 1) * blocks_per_row];
+        for (blk, &sc_byte) in row_sc.iter().enumerate() {
+            let scale = ue8m0_to_f32(sc_byte);
+            let w_blk = &row_w[blk * 32..(blk + 1) * 32];
+            let dst_blk = &mut row_out[blk * 32..(blk + 1) * 32];
+            for (dst, &wb) in dst_blk.iter_mut().zip(w_blk.iter()) {
+                *dst = f8e4m3_to_f32(wb) * scale;
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Granularity of an FP8 tensor's `f32` dequantization scale (`weight_scale` / `scale_weight`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Fp8ScaleGranularity {
@@ -392,5 +597,46 @@ mod tests {
             DType::from_safetensors(StDtype::F8_E4M3),
             Some(DType::F8E4M3)
         );
+    }
+
+    #[test]
+    fn test_should_roundtrip_all_fp4_e2m1_codes_and_ue8m0_scales() {
+        for code in 0u8..16 {
+            let val = fp4_e2m1_to_f32(code);
+            assert_eq!(f32_to_fp4_e2m1(val), code, "mismatch for code {code}");
+        }
+        assert_eq!(f32_to_fp4_e2m1(100.0), 0x07);
+        assert_eq!(f32_to_fp4_e2m1(-100.0), 0x0F);
+        assert_eq!(ue8m0_to_f32(127), 1.0);
+        assert_eq!(ue8m0_to_f32(128), 2.0);
+        assert_eq!(ue8m0_to_f32(126), 0.5);
+        assert!(ue8m0_to_f32(255).is_nan());
+        assert_eq!(f32_to_ue8m0_ceil(1.0), 127);
+        assert_eq!(f32_to_ue8m0_ceil(1.5), 128);
+        assert_eq!(f32_to_ue8m0_ceil(0.0), 1);
+    }
+
+    #[test]
+    fn test_should_dequantize_nvfp4_and_mxfp8_and_reject_bad_shapes() {
+        // NVFP4: 1 row x 16 cols -> 8 packed bytes, 1 f8e4m3 scale (0x40 = 2.0), outer = 0.5
+        // eff_scale = 2.0 * 0.5 = 1.0
+        let packed = [0x21_u8, 0x43, 0x65, 0x70, 0xA9, 0xCB, 0xED, 0xF8];
+        let deq = dequantize_nvfp4_block16_to_f32(&packed, &[0x40], 0.5, 1, 16)
+            .expect("valid nvfp4 shape");
+        let expected = [
+            0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 0.0, 6.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -0.0, -6.0,
+        ];
+        for (a, b) in deq.iter().zip(expected.iter()) {
+            assert!((a - b).abs() < 1e-6, "a={a}, b={b}");
+        }
+        assert!(dequantize_nvfp4_block16_to_f32(&packed, &[0x40], 0.5, 1, 12).is_err());
+        assert!(dequantize_nvfp4_block16_to_f32(&packed, &[0x40], f32::NAN, 1, 16).is_err());
+
+        // MXFP8: 1 row x 32 cols -> 32 fp8 bytes (0x38 = 1.0), 1 ue8m0 scale (128 = 2.0)
+        let w = [0x38_u8; 32];
+        let deq8 = dequantize_mxfp8_block32_to_f32(&w, &[128], 1, 32).expect("valid mxfp8 shape");
+        assert!(deq8.iter().all(|&v| (v - 2.0).abs() < 1e-6));
+        assert!(dequantize_mxfp8_block32_to_f32(&w, &[128], 1, 16).is_err());
+        assert!(dequantize_mxfp8_block32_to_f32(&w[..16], &[128], 1, 32).is_err());
     }
 }

@@ -22,6 +22,7 @@ pub mod cuda;
 pub mod infer;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
+pub mod nvfp;
 pub mod quant_ops;
 pub mod train;
 pub mod vision;
@@ -55,6 +56,10 @@ pub use infer::{
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
+pub use nvfp::{
+    Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, NvfpMoeParams,
+    QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams, SoftcapParams,
+};
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,

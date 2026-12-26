@@ -19,6 +19,7 @@ fn main() {
     let mut include_files: Vec<String> = Vec::new();
     if infer_bf16 {
         include_files.push("dense_bf16.metal".to_owned());
+        include_files.push("nvfp_mxfp.metal".to_owned());
     }
     if infer_f32 {
         include_files.push("dense_f32.metal".to_owned());
