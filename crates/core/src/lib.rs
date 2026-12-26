@@ -8,6 +8,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arena;
+pub mod cuda_abi;
 pub mod device;
 pub mod error;
 pub mod fp8;
@@ -20,6 +21,7 @@ pub mod weight_arena;
 pub mod weights;
 
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
+pub use cuda_abi::{CUDA_LAUNCH_PARAMS, cuda_launch_args};
 pub use device::{
     Backend, BatchOptions, CommandList, CudaSourceBundle, DeviceBuffer, DeviceCaps, DeviceKind,
     DeviceView, GemmDescriptor, GemmLayout, KernelEncoder, KernelLibrary, MetalTier, PendingWork,

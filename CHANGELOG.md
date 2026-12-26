@@ -2,6 +2,12 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [Unreleased]
+
+### Fixed — CUDA JIT Fused Kernels
+- **Launch ABI**: JIT-fused CUDA kernels declared one leading `uint3` parameter while the runtime passes two, so every buffer and uniform was read from the wrong slot. The emitter and the runtime now share one definition (`tensa_core::CUDA_LAUNCH_PARAMS` / `cuda_launch_args`).
+- **`INFINITY` under NVRTC**: fused `Max` and `LogSumExp` reductions used `INFINITY`, which NVRTC does not define; the generated source now defines it.
+
 ## [0.12.0] - 2026-12-26
 
 Feature release adding two standalone, backend-generic (`Metal 2/3/4 + iOS Metal 3.1 + CUDA`), `#![forbid(unsafe_code)]`, zero-`tensa-cpu` / zero-`libc++` inference model crates (`tensa-qwen3` and `tensa-qwen3-asr`, `clade:DES-509`).

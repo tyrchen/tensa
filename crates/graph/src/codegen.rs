@@ -8,6 +8,7 @@
 use std::{collections::HashMap, fmt::Write};
 
 use rayon::prelude::*;
+use tensa_core::CUDA_LAUNCH_PARAMS;
 
 use crate::{
     fusion::{FusedKernelKind, FusedKernelSpec},
@@ -281,11 +282,14 @@ pub fn emit_metal_msl(spec: &FusedKernelSpec) -> String {
 }
 
 /// Emits parameterized CUDA C++ source for NVRTC compilation with entry point `tensa_jit_kernel`
-/// matching `tensa-cuda`'s ABI (`uint3 _tensa_grid` first parameter + buffers + `FusedUniforms`).
+/// matching `tensa-cuda`'s launch ABI ([`CUDA_LAUNCH_PARAMS`], then buffers, then
+/// `FusedUniforms`).
 #[must_use]
 pub fn emit_cuda_source(spec: &FusedKernelSpec) -> String {
     let mut s = String::with_capacity(2048);
     s.push_str("typedef unsigned int uint;\ntypedef unsigned long long ulong;\n");
+    // NVRTC compiles without host headers, so `<cmath>`'s INFINITY is not available.
+    s.push_str("#ifndef INFINITY\n#define INFINITY __int_as_float(0x7f800000)\n#endif\n");
     s.push_str("struct FusedUniforms { uint count; uint rows; uint cols; uint _pad; };\n\n");
     s.push_str("__device__ static inline float warp_sum(float v) {\n");
     s.push_str(
@@ -299,12 +303,16 @@ pub fn emit_cuda_source(spec: &FusedKernelSpec) -> String {
     );
     s.push_str("    return v;\n}\n\n");
 
-    s.push_str("extern \"C\" __global__ void tensa_jit_kernel(\n    uint3 _tensa_grid,\n");
+    s.push_str("extern \"C\" __global__ void tensa_jit_kernel(\n");
+    // The dispatch is one-dimensional and the runtime only splits y and z, so the block offset is
+    // always zero here and neither leading parameter is read.
+    for param in CUDA_LAUNCH_PARAMS {
+        let _ = writeln!(s, "    {param},");
+    }
     for i in 0..spec.external_inputs.len() {
         let _ = writeln!(s, "    const float* __restrict__ in{i},");
     }
     s.push_str("    float* __restrict__ out,\n    const FusedUniforms u\n) {\n");
-    s.push_str("    (void)_tensa_grid;\n");
 
     match spec.kind {
         FusedKernelKind::Elementwise => {
