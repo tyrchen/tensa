@@ -6,6 +6,7 @@
 #![forbid(unsafe_code)]
 
 pub mod campplus;
+mod campplus_ops;
 mod conv2d_optim;
 mod conv_norm;
 pub mod fbank;
