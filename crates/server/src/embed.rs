@@ -28,6 +28,7 @@ use tensa_runtime::{
 };
 
 use crate::{
+    host::{HostError, RegistrationMode},
     plugin::{CapabilityPlugin, PluginContext, PluginRegistration},
     routes::{api_error, parse_keep_alive_header},
 };
@@ -503,6 +504,7 @@ fn embed_v1_router(state: EmbedRouterState) -> Router {
 }
 
 async fn post_embeddings(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<EmbedRouterState>,
     headers: HeaderMap,
     Json(req): Json<EmbeddingsRequest>,
@@ -512,9 +514,7 @@ async fn post_embeddings(
         Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
     };
 
-    let requested_id = match req
-        .model
-        .as_deref()
+    let requested_id = match crate::chat_catalog::requested_id(&catalog, req.model.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned)
@@ -539,8 +539,12 @@ async fn post_embeddings(
         );
     };
 
-    let keep_alive = parse_keep_alive_header(&headers)
-        .or_else(|| Some(std::time::Duration::from_secs(state.default_keep_alive_s)));
+    // Hosted checkpoints carry their own TTL in the runtime descriptor.
+    let keep_alive = parse_keep_alive_header(&headers).or_else(|| {
+        catalog
+            .is_none()
+            .then(|| std::time::Duration::from_secs(state.default_keep_alive_s))
+    });
     let lease = match state
         .models
         .acquire(
@@ -663,7 +667,7 @@ fn find_cached_embed_snapshot(repo_id: &str) -> Option<PathBuf> {
     dirs.pop()
 }
 
-fn is_complete_embed_dir(dir: &Path) -> bool {
+pub(crate) fn is_complete_embed_dir(dir: &Path) -> bool {
     dir.is_dir()
         && dir.join("config.json").is_file()
         && dir.join("tokenizer.json").is_file()
@@ -705,6 +709,18 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
     }
 
     fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
+        self.register_with(ctx, RegistrationMode::Serve)
+            .map(Some)
+            .map_err(|err| err.to_string())
+    }
+}
+
+impl EmbeddingGemma2Plugin {
+    pub(crate) fn register_with(
+        &self,
+        ctx: &mut PluginContext<'_>,
+        mode: RegistrationMode,
+    ) -> Result<PluginRegistration, HostError> {
         let resolved_dir = self
             .model_dir
             .clone()
@@ -722,7 +738,8 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
                 dir.clone(),
                 self.load_vision,
             ));
-            ctx.models.register_model(
+            mode.insert(
+                ctx.models,
                 ModelDescriptor {
                     id: self.model_id.clone(),
                     family: "embedding-gemma2".to_owned(),
@@ -732,7 +749,7 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
                     default_keep_alive_s: Some(ctx.default_keep_alive_s),
                 },
                 loader,
-            );
+            )?;
             tracing::info!(
                 model = %self.model_id,
                 dir = %dir.display(),
@@ -753,21 +770,23 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
 
         // Always mount `POST /v1/embeddings` so callers receive a structured JSON 503 with
         // installation instructions when no embedding model is cached locally yet.
-        Ok(Some(PluginRegistration {
+        Ok(PluginRegistration {
             registered_models: registered,
             advertised_capabilities,
             preload_models: Vec::new(),
-            v1_router: Some(embed_v1_router(EmbedRouterState {
-                models: ctx.models.clone(),
-                default_model_id,
-                default_keep_alive_s: ctx.default_keep_alive_s,
-                worker_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                    MAX_CONCURRENT_EMBED_REQUESTS,
-                )),
-            })),
+            v1_router: (mode != RegistrationMode::Additional).then(|| {
+                embed_v1_router(EmbedRouterState {
+                    models: ctx.models.clone(),
+                    default_model_id,
+                    default_keep_alive_s: ctx.default_keep_alive_s,
+                    worker_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                        MAX_CONCURRENT_EMBED_REQUESTS,
+                    )),
+                })
+            }),
             root_router: None,
             max_body_bytes: None,
-        }))
+        })
     }
 }
 

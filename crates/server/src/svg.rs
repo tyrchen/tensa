@@ -501,6 +501,7 @@ fn resolve_svg_model_id(
 /// `POST /v1/svg/vectorize` — submit an async image-to-SVG vectorization job (supports both
 /// `multipart/form-data` and `application/json`).
 async fn handle_vectorize_svg(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     request: Request,
@@ -510,7 +511,10 @@ async fn handle_vectorize_svg(
         Err(resp) => return resp,
     };
 
-    let model_id = match resolve_svg_model_id(&state, parsed.model.as_deref()) {
+    let model_id = match resolve_svg_model_id(
+        &state,
+        crate::chat_catalog::requested_id(&catalog, parsed.model.as_deref()),
+    ) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -523,8 +527,13 @@ async fn handle_vectorize_svg(
     let bg_job_id = job_id.clone();
     let bg_model_id = model_id.clone();
     let title: String = parsed.title.chars().take(120).collect();
+    let _work_guard = state.track_background_work();
 
     tokio::spawn(async move {
+        let _work_guard = _work_guard;
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
+            return;
+        }
         let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
         let _ = bg_state.jobs.update_progress(
             &bg_job_id,
@@ -543,6 +552,10 @@ async fn handle_vectorize_svg(
                 return;
             }
         };
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
+            drop(lease);
+            return;
+        }
         let Some(engine_arc) = lease
             .downcast_ref::<LoadedUnlimitedSvg>()
             .and_then(LoadedUnlimitedSvg::engine)
@@ -686,6 +699,7 @@ impl Drop for CancelOnDrop {
 /// progressive vector rendering in Tensa Studio, with immediate GPU decode cancellation on client
 /// disconnect or server shutdown.
 async fn handle_trace_svg_stream(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     request: Request,
@@ -694,7 +708,10 @@ async fn handle_trace_svg_stream(
         Ok(p) => p,
         Err(resp) => return resp,
     };
-    let model_id = match resolve_svg_model_id(&state, parsed.model.as_deref()) {
+    let model_id = match resolve_svg_model_id(
+        &state,
+        crate::chat_catalog::requested_id(&catalog, parsed.model.as_deref()),
+    ) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -710,7 +727,12 @@ async fn handle_trace_svg_stream(
 
     let bg_state = state.clone();
     let bg_model_id = model_id.clone();
+    let _work_guard = state.track_background_work();
     tokio::spawn(async move {
+        let _work_guard = _work_guard;
+        if cancel_worker.load(Ordering::Relaxed) || bg_state.shutdown.is_triggered() {
+            return;
+        }
         let source_data_url = make_source_data_url(&parsed.image_bytes, &parsed.image_mime);
         let _ = tx
             .send(

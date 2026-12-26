@@ -22,7 +22,6 @@ use std::{
     io::{self, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
-    sync::Arc,
     time::Duration,
 };
 
@@ -30,8 +29,7 @@ use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
 use secrecy::SecretString;
 use tensa_core::Backend;
-use tensa_runtime::{ArtifactStore, BackendMemoryDriver, JobManager, ModelManager, RuntimeConfig};
-use tensa_server::{PluginContext, TensaServerState, build_unified_router_with_extensions};
+use tensa_server::host::{Preload, RuntimeConfig, TensaHost};
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
@@ -1477,149 +1475,53 @@ async fn cmd_pull(
 }
 
 async fn cmd_serve(args: ServeArgs) -> Result<()> {
-    #[cfg(feature = "decide")]
-    for raw in &args.decider_adapters {
-        tensa_server::decide::parse_decider_adapter_spec(raw).map_err(anyhow::Error::msg)?;
-    }
-
-    let backend =
-        Arc::new(tensa::DefaultBackend::open().context("failed to initialize shared GPU backend")?);
-    let driver = Arc::new(BackendMemoryDriver::new(Arc::clone(&backend)));
-    let models = ModelManager::new(
-        driver,
-        RuntimeConfig {
+    let models = plugins::resolve_serve_models(&args).await?;
+    let studio = studio_router(args.studio_dir).await;
+    let host = TensaHost::builder()
+        .data_dir(args.data_dir.unwrap_or_else(default_data_dir))
+        .runtime(RuntimeConfig {
             memory_budget_bytes: args.memory_budget_gib.map(|g| g.saturating_mul(GIB)),
             default_keep_alive: Duration::from_secs(args.keep_alive_s),
             ..RuntimeConfig::default()
-        },
-    );
+        })
+        .register_all(models)
+        .preload(if args.preload {
+            Preload::Recommended
+        } else {
+            Preload::None
+        })
+        .optional_fallback(studio)
+        .serve_compatibility()
+        .build()
+        .await?;
 
-    let resolved_data_dir = args.data_dir.unwrap_or_else(default_data_dir);
-    let jobs = JobManager::new();
-    let artifacts = ArtifactStore::open(&resolved_data_dir).with_context(|| {
-        format!(
-            "failed to open artifact store at {}",
-            resolved_data_dir.display()
-        )
-    })?;
-
-    let mut server_state = TensaServerState::new(models.clone(), jobs, artifacts, VERSION);
-    let registry = plugins::build_default_registry(
-        Arc::clone(&backend),
-        plugins::ModelServeOptions {
-            bind: args.bind,
-            config: args.config,
-            qwen4_model_dir: args.qwen4_model_dir,
-            tokenizer: args.tokenizer,
-            qwen4_model_id: args.qwen4_model_id,
-            dense_bits: args.dense_bits,
-            qwen4_paged_kv: args.qwen4_paged_kv,
-            qwen4_paged_kv_threshold: args.qwen4_paged_kv_threshold,
-            qwen4_kv_hot_tokens: args.qwen4_kv_hot_tokens,
-            qwen4_kv_spill_dir: args.qwen4_kv_spill_dir,
-            qwen4_kv_snapshot_dir: args.qwen4_kv_snapshot_dir,
-            dflash2_dir: args.dflash2_dir,
-            dflash2_format: args.dflash2_format,
-            ple_disk: args.ple_disk,
-            gemma4_model_dir: args.gemma4_model_dir,
-            gemma4_model_id: args.gemma4_model_id,
-            gemma4_quant: args.gemma4_quant,
-            gemma4_no_vision: args.gemma4_no_vision,
-            asr_model_dir: args.asr_model_dir,
-            asr_model_id: args.asr_model_id,
-            asr_lora: args.asr_lora,
-            tts_model: args.tts_model,
-            tts_model_id: args.tts_model_id,
-            tts_lora: args.tts_lora,
-            indextts_model_dir: args.indextts_model_dir,
-            indextts_model_id: args.indextts_model_id,
-            music_model_dir: args.music_model_dir,
-            music_model_id: args.music_model_id,
-            video_model_dir: args.video_model_dir,
-            video_model_id: args.video_model_id,
-            wan_model_dir: args.wan_model_dir,
-            wan_model_id: args.wan_model_id,
-            image_model_dir: args.image_model_dir,
-            image_model_id: args.image_model_id,
-            svg_model_dir: args.svg_model_dir,
-            svg_model_id: args.svg_model_id,
-            svg_precision: args.svg_precision,
-            fish_atd_model_dir: args.fish_atd_model_dir,
-            fish_thinker_model_dir: args.fish_thinker_model_dir,
-            decider_model_dir: args.decider_model_dir,
-            decider_model_id: args.decider_model_id,
-            decider_adapters: args.decider_adapters,
-            embed_model_dir: args.embed_model_dir,
-            embed_model_id: args.embed_model_id,
-            embed_no_vision: args.embed_no_vision,
-        },
+    let model_summary = host
+        .control()
+        .models()
+        .into_iter()
+        .map(|m| m.descriptor.id)
+        .collect::<Vec<_>>()
+        .join(",");
+    let browser = args.open.then(|| spawn_open_browser_when_ready(args.bind));
+    let result = tensa_server::serve_with_shutdown(
+        host.router(),
+        args.bind,
+        args.uds,
+        host.capabilities().to_vec(),
+        model_summary,
+        host.shutdown_signal(),
     )
     .await;
-
-    #[cfg(feature = "train")]
-    if let Some(ref lm_spec) = args.lm_model {
-        let lm_dir = train::resolve_causal_lm_dir(lm_spec)?;
-        let lm_quant = train::parse_lm_quant(&args.lm_quant, 64)?;
-        let parse_named_dirs = |specs: &[String], flag: &str| -> Result<Vec<(String, PathBuf)>> {
-            let mut out = Vec::with_capacity(specs.len());
-            for raw in specs {
-                let (name, path) = raw
-                    .split_once('=')
-                    .with_context(|| format!("invalid {flag} `{raw}`: expected `NAME=PATH`"))?;
-                out.push((name.trim().to_owned(), PathBuf::from(path.trim())));
-            }
-            Ok(out)
-        };
-        let lm_cfg = tensa_server::causal_lm::CausalLmServiceConfig {
-            model_id: args.lm_model_id.clone().unwrap_or_else(|| lm_spec.clone()),
-            model_dir: lm_dir,
-            quant: lm_quant,
-            adapters: parse_named_dirs(&args.lm_adapters, "--lm-adapter")?,
-            cartridges: parse_named_dirs(&args.lm_cartridges, "--lm-cartridge")?,
-            routers: parse_named_dirs(&args.lm_routers, "--lm-router")?,
-            allowed_artifact_root: None,
-        };
-        let lm_svc = tensa_server::causal_lm::CausalLmService::spawn(Arc::clone(&backend), lm_cfg)
-            .map_err(anyhow::Error::msg)?;
-        tracing::info!(model = %lm_svc.model_id(), "registered Causal LM inference & router service");
-        server_state = server_state.with_causal_lm(lm_svc);
+    if let Some(task) = browser {
+        task.abort();
     }
-    #[cfg(not(feature = "train"))]
-    if args.lm_model.is_some() {
-        anyhow::bail!("`--lm-model` requires building `tensa-cli` with the `train` feature");
-    }
+    let cleanup = host.shutdown().await;
+    result.context("tensa server exited with error")?;
+    cleanup.context("failed to shut down tensa host")
+}
 
-    let applied = {
-        let mut ctx = PluginContext {
-            models: &models,
-            server_state: &mut server_state,
-            data_dir: &resolved_data_dir,
-            default_keep_alive_s: args.keep_alive_s,
-        };
-        registry
-            .register_all(&mut ctx)
-            .map_err(anyhow::Error::msg)?
-    };
-
-    if args.preload {
-        for model_id in &applied.preload_models {
-            tracing::info!(model = %model_id, "pre-loading model on startup");
-            models
-                .preload(
-                    model_id,
-                    tensa_runtime::AcquireOptions {
-                        keep_alive: Some(Duration::from_secs(args.keep_alive_s)),
-                        pin: false,
-                    },
-                )
-                .await
-                .with_context(|| format!("failed to pre-load model `{model_id}`"))?;
-        }
-    }
-
-    let watchdog = models.spawn_watchdog();
-
-    let studio_fallback = if let Some(dir) = args.studio_dir {
+async fn studio_router(studio_dir: Option<PathBuf>) -> Option<axum::Router> {
+    if let Some(dir) = studio_dir {
         if tokio::fs::try_exists(dir.join("index.html"))
             .await
             .unwrap_or(false)
@@ -1649,40 +1551,7 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
         )
     } else {
         None
-    };
-
-    let shutdown = server_state.shutdown_signal();
-    let router =
-        build_unified_router_with_extensions(server_state, applied.extensions, studio_fallback);
-
-    let model_summary = models
-        .list_models()
-        .into_iter()
-        .map(|m| m.descriptor.id)
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let open_browser_task = if args.open {
-        Some(spawn_open_browser_when_ready(args.bind))
-    } else {
-        None
-    };
-
-    let result = tensa_server::serve_with_shutdown(
-        router,
-        args.bind,
-        args.uds,
-        applied.advertised_capabilities,
-        model_summary,
-        shutdown,
-    )
-    .await;
-    if let Some(task) = open_browser_task {
-        task.abort();
     }
-    let _ = tokio::time::timeout(Duration::from_secs(2), watchdog.stop()).await;
-    let _ = tokio::time::timeout(Duration::from_secs(3), models.unload_all_idle()).await;
-    result.context("tensa server exited with error")
 }
 
 async fn cmd_ps(url: &str) -> Result<()> {

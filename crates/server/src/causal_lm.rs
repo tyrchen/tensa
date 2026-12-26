@@ -19,7 +19,10 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     path::{Component, Path as FsPath, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -41,7 +44,7 @@ use tensa_lm_train::{
     ModelRouter, RouterPrediction, SamplingParams, extract_truncated_hidden,
     validate_registry_name,
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use uuid::Uuid;
 
 use crate::{TensaServerState, routes::api_error};
@@ -151,6 +154,7 @@ enum ActorCmd {
         lambda: f32,
         reply: oneshot::Sender<Result<RouteResponse, String>>,
     },
+    Shutdown,
 }
 
 #[derive(Debug)]
@@ -180,6 +184,8 @@ pub struct CausalLmService {
     model_id: String,
     allowed_artifact_root: Option<PathBuf>,
     tx: mpsc::Sender<ActorCmd>,
+    stopped: Arc<AtomicBool>,
+    done: watch::Receiver<bool>,
 }
 
 impl CausalLmService {
@@ -248,12 +254,26 @@ impl CausalLmService {
         routers: BTreeMap<String, ModelRouter>,
     ) -> Result<Self, String> {
         let (tx, mut rx) = mpsc::channel::<ActorCmd>(ACTOR_QUEUE_CAP);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopped_worker = Arc::clone(&stopped);
+        let (done_tx, done) = watch::channel(false);
         let mid_for_thread = model_id.clone();
+
+        struct DoneOnDrop(watch::Sender<bool>);
+        impl Drop for DoneOnDrop {
+            fn drop(&mut self) {
+                self.0.send_replace(true);
+            }
+        }
 
         thread::Builder::new()
             .name(format!("tensa-lm-infer-{mid_for_thread}"))
             .spawn(move || {
+                let _done = DoneOnDrop(done_tx);
                 while let Some(cmd) = rx.blocking_recv() {
+                    if stopped_worker.load(Ordering::Acquire) {
+                        break;
+                    }
                     match cmd {
                         ActorCmd::Status { reply } => {
                             let status = CausalLmStatus {
@@ -351,6 +371,9 @@ impl CausalLmService {
                                         cartridge.as_deref(),
                                         seed,
                                         |_tid, delta| {
+                                            if stopped_worker.load(Ordering::Acquire) {
+                                                return false;
+                                            }
                                             if let Some(ref tx) = stream_tx {
                                                 if delta.is_empty() {
                                                     return !tx.is_closed();
@@ -446,8 +469,11 @@ impl CausalLmService {
                             })();
                             let _ = reply.send(res);
                         }
+                        ActorCmd::Shutdown => break,
                     }
                 }
+                drop(routers);
+                drop(engine);
             })
             .map_err(|e| format!("failed to spawn Causal LM inference thread: {e}"))?;
 
@@ -455,7 +481,32 @@ impl CausalLmService {
             model_id,
             allowed_artifact_root,
             tx,
+            stopped,
+            done,
         })
+    }
+
+    /// Signals the dedicated worker thread to stop, interrupts any in-flight generation at the
+    /// next token boundary, and awaits full worker exit and GPU weight deallocation — even if
+    /// cloned router handles remain alive.
+    pub async fn shutdown(&self) {
+        self.stopped.store(true, Ordering::Release);
+        let mut done = self.done.clone();
+        if *done.borrow() {
+            return;
+        }
+        // Try non-blocking enqueue first; fall back to awaiting space if the queue is saturated
+        // while an in-flight generation winds down.
+        if self.tx.try_send(ActorCmd::Shutdown).is_err() {
+            let _ = self.tx.send(ActorCmd::Shutdown).await;
+        }
+        crate::wait_shutdown_rx(&mut done).await;
+    }
+
+    /// Returns `true` once the dedicated worker thread has exited and released its model.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        *self.done.borrow()
     }
 
     /// Configured model ID.
@@ -983,8 +1034,7 @@ async fn route_query(
     }
 }
 
-#[allow(clippy::too_many_lines)]
-pub(crate) async fn chat_completions(
+async fn chat_completions(
     State(state): State<TensaServerState>,
     Json(req): Json<LmChatRequest>,
 ) -> Response {
@@ -992,6 +1042,11 @@ pub(crate) async fn chat_completions(
         Ok(s) => s,
         Err(resp) => return resp,
     };
+    chat_for_service(svc, req).await
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) async fn chat_for_service(svc: &CausalLmService, req: LmChatRequest) -> Response {
     if req.messages.is_empty() || req.messages.len() > MAX_MESSAGES {
         return api_error(
             StatusCode::BAD_REQUEST,
@@ -1036,7 +1091,17 @@ pub(crate) async fn chat_completions(
     let adapter = if let Some(a) = req.adapter {
         Some(a)
     } else if let Some(ref m) = req.model {
-        m.split_once(':').map(|(_, a)| a.to_owned())
+        if m == svc.model_id() {
+            None
+        } else if let Some(suffix) = m
+            .strip_prefix(svc.model_id())
+            .and_then(|s| s.strip_prefix(':'))
+        {
+            Some(suffix.to_owned())
+        } else {
+            // Retain the legacy single-service endpoint's permissive base name.
+            m.split_once(':').map(|(_, a)| a.to_owned())
+        }
     } else {
         None
     };

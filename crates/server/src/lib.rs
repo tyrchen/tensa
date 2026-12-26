@@ -13,7 +13,10 @@
 pub mod asr;
 #[cfg(feature = "train")]
 pub mod causal_lm;
+mod chat_catalog;
 pub mod chat_dispatch;
+#[cfg(any(feature = "qwen4", feature = "gemma4"))]
+mod chat_metrics;
 #[cfg(feature = "decide")]
 pub mod decide;
 #[cfg(feature = "embed")]
@@ -22,6 +25,7 @@ pub mod embed;
 pub mod gemma4;
 #[cfg(feature = "hf_io")]
 pub mod hf_hub;
+pub mod host;
 #[cfg(feature = "image")]
 pub mod image;
 #[cfg(feature = "indextts")]
@@ -97,7 +101,7 @@ impl ShutdownSignal {
 
     /// Signals all subscribers that the server is shutting down.
     pub fn trigger(&self) {
-        let _ = self.tx.send(true);
+        self.tx.send_replace(true);
     }
 
     /// Returns `true` once shutdown has been triggered.
@@ -144,6 +148,8 @@ pub struct TensaServerState {
     pub version: &'static str,
     /// Broadcast shutdown signal used to cleanly close SSE streams during server drain.
     pub shutdown: ShutdownSignal,
+    /// Tracks active background inference jobs so host shutdown drains them before unloading.
+    pub(crate) active_work: watch::Sender<()>,
     /// Optional Qwen4 chat/state/conversation capability state backed by `models`.
     #[cfg(feature = "qwen4")]
     pub chat: Option<qwen4::AppState>,
@@ -173,6 +179,7 @@ impl TensaServerState {
             artifacts,
             version,
             shutdown: ShutdownSignal::new(),
+            active_work: watch::channel(()).0,
             #[cfg(feature = "qwen4")]
             chat: None,
             #[cfg(feature = "gemma4")]
@@ -222,6 +229,19 @@ impl TensaServerState {
     pub fn shutdown_signal(&self) -> ShutdownSignal {
         self.shutdown.clone()
     }
+
+    /// Acquires a lifetime guard for a detached background inference task so host shutdown waits
+    /// for its model lease to drop before stopping the watchdog and unloading models.
+    #[cfg(any(
+        feature = "image",
+        feature = "video",
+        feature = "music",
+        feature = "svg"
+    ))]
+    #[must_use]
+    pub(crate) fn track_background_work(&self) -> watch::Receiver<()> {
+        self.active_work.subscribe()
+    }
 }
 
 /// Builds the platform router exposing `/health`, `/v1/models`, `/v1/runtime/*`, `/v1/jobs/*`,
@@ -245,8 +265,8 @@ pub fn build_unified_router_with_extensions(
     studio_fallback: Option<Router>,
 ) -> Router {
     let mut v1 = Router::new()
-        .route("/models", get(routes::list_models))
-        .route("/models/{id}", get(routes::get_model))
+        .route("/models", get(routes::catalog_models))
+        .route("/models/{id}", get(routes::catalog_model))
         .route("/runtime/status", get(routes::runtime_status))
         .route("/runtime/events", get(routes::runtime_events))
         .route("/runtime/models", get(routes::runtime_models))
@@ -332,13 +352,13 @@ pub fn build_unified_router_with_extensions(
     let metrics_state = state.clone();
 
     let mut router = Router::new()
-        .route("/health", get(routes::health))
+        .route("/health", get(routes::catalog_health))
         .with_state(state)
         .nest("/v1", v1);
 
     if mount_metrics {
         let metrics_router = Router::new()
-            .route("/metrics", get(chat_dispatch::unified_metrics))
+            .route("/metrics", get(chat_dispatch::catalog_metrics))
             .with_state(metrics_state);
         router = router.merge(metrics_router);
     }

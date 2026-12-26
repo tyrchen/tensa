@@ -330,6 +330,31 @@ impl JobManager {
         Ok(entry.record.clone())
     }
 
+    /// Requests cooperative cancellation of all non-terminal jobs, returning how many were
+    /// transitioned to [`JobState::Cancelled`].
+    #[must_use]
+    pub fn cancel_all_active(&self) -> usize {
+        let mut guard = self
+            .jobs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let now = unix_now_s();
+        let mut cancelled = 0;
+        for entry in guard.values_mut() {
+            entry.cancel_flag.store(true, Ordering::Release);
+            if !entry.record.state.is_terminal() {
+                entry.record.state = JobState::Cancelled;
+                entry.record.stage = "cancelled".to_owned();
+                entry.record.updated_at_unix_s = now;
+                let _ = entry.tx.send(JobEvent {
+                    job: entry.record.clone(),
+                });
+                cancelled += 1;
+            }
+        }
+        cancelled
+    }
+
     /// Returns the latest snapshot of `job_id`.
     ///
     /// # Errors
@@ -423,6 +448,27 @@ mod tests {
         // Subsequent progress updates after cancellation are ignored (terminal state).
         let after = mgr.complete(&rec.id, Some("art-1".to_owned()))?;
         assert_eq!(after.state, JobState::Cancelled);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_cancel_all_active_jobs_without_touching_completed() -> anyhow::Result<()> {
+        let mgr = JobManager::new();
+        let (done_rec, done_tok) = mgr.create(ModelCapability::Image, "flux");
+        mgr.complete(&done_rec.id, Some("art-done".to_owned()))?;
+        let (run_rec, run_tok) = mgr.create(ModelCapability::Music, "ace-music");
+        mgr.update_progress(&run_rec.id, JobState::Running, 0.3, "sampling")?;
+        let (queued_rec, queued_tok) = mgr.create(ModelCapability::Video, "ltx");
+
+        let count = mgr.cancel_all_active();
+        assert_eq!(count, 2);
+        assert!(run_tok.is_cancelled());
+        assert!(queued_tok.is_cancelled());
+        assert!(done_tok.is_cancelled());
+        assert_eq!(mgr.get(&done_rec.id)?.state, JobState::Completed);
+        assert_eq!(mgr.get(&run_rec.id)?.state, JobState::Cancelled);
+        assert_eq!(mgr.get(&queued_rec.id)?.state, JobState::Cancelled);
+        assert_eq!(mgr.cancel_all_active(), 0);
         Ok(())
     }
 }

@@ -46,6 +46,7 @@ use uuid::Uuid;
 use voxcpm_rs_core::{StreamEvent, SynthesisRequest};
 
 use crate::{
+    host::UpgradeGuard,
     plugin::{CapabilityPlugin, PluginContext, PluginRegistration},
     tts::{LoadedVoxCpm, TtsActorHandle},
 };
@@ -258,10 +259,10 @@ impl TalkerStream for VoxCpmTalker {
 /// Shared state mounted on `/v1/realtime`, `/v1/atd/session`, and `/v1/realtime/chat`.
 #[derive(Debug, Clone)]
 pub struct RealtimeRouterState {
-    models: ModelManager,
-    atd_model_id: String,
-    thinker_model_id: String,
-    tts_model_id: String,
+    pub(crate) models: ModelManager,
+    pub(crate) atd_model_id: String,
+    pub(crate) thinker_model_id: String,
+    pub(crate) tts_model_id: String,
 }
 
 /// Builds the `/v1` sub-router exposing `WS /v1/realtime`, `WS /v1/atd/session`, and
@@ -277,15 +278,17 @@ pub fn realtime_v1_router(state: RealtimeRouterState) -> Router {
 async fn ws_realtime_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<RealtimeRouterState>,
+    guard: Option<axum::Extension<UpgradeGuard>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_realtime_ws(socket, state))
+    ws.on_upgrade(move |socket| handle_realtime_ws(socket, state, guard))
 }
 
 async fn ws_atd_upgrade(
     ws: WebSocketUpgrade,
     State(state): State<RealtimeRouterState>,
+    guard: Option<axum::Extension<UpgradeGuard>>,
 ) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_atd_ws(socket, state))
+    ws.on_upgrade(move |socket| handle_atd_ws(socket, state, guard))
 }
 
 async fn send_server_event(
@@ -304,7 +307,15 @@ struct GenerationOutcome {
     tool_calls: Vec<ParsedToolCall>,
 }
 
-async fn handle_realtime_ws(socket: WebSocket, state: RealtimeRouterState) {
+async fn handle_realtime_ws(
+    socket: WebSocket,
+    state: RealtimeRouterState,
+    guard: Option<axum::Extension<UpgradeGuard>>,
+) {
+    let shutdown = guard.as_ref().map(|g| g.signal.clone()).unwrap_or_default();
+    if shutdown.is_triggered() {
+        return;
+    }
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     // Acquire ATD + Thinker + VoxCPM2 atomically as a co-resident composite lease.
@@ -371,8 +382,10 @@ async fn handle_realtime_ws(socket: WebSocket, state: RealtimeRouterState) {
     let (talker_tx, mut talker_rx) = mpsc::channel::<TalkerAudioChunk>(32);
     let (gen_done_tx, mut gen_done_rx) = mpsc::channel::<GenerationOutcome>(8);
 
+    let mut closing = std::pin::pin!(shutdown.wait());
     loop {
         tokio::select! {
+            () = &mut closing => break,
             Some(chunk) = talker_rx.recv() => {
                 for action in duplex.on_talker_chunk(chunk) {
                     if let DuplexAction::SendEvent(ev) = action {
@@ -1018,8 +1031,16 @@ struct AtdWsChunkMsg {
     playing: bool,
 }
 
-async fn handle_atd_ws(socket: WebSocket, state: RealtimeRouterState) {
-    let (mut ws_tx, mut ws_rx) = socket.split();
+async fn handle_atd_ws(
+    socket: WebSocket,
+    state: RealtimeRouterState,
+    guard: Option<axum::Extension<UpgradeGuard>>,
+) {
+    let shutdown = guard.as_ref().map(|g| g.signal.clone()).unwrap_or_default();
+    if shutdown.is_triggered() {
+        return;
+    }
+    let (mut ws_tx, ws_rx) = socket.split();
     let lease = match state
         .models
         .acquire(&state.atd_model_id, AcquireOptions::default())
@@ -1045,6 +1066,7 @@ async fn handle_atd_ws(socket: WebSocket, state: RealtimeRouterState) {
         return;
     };
 
+    let mut ws_rx = std::pin::pin!(ws_rx.take_until(shutdown.wait()));
     while let Some(Ok(msg)) = ws_rx.next().await {
         let Message::Text(text) = msg else {
             if matches!(msg, Message::Close(_)) {
@@ -1143,7 +1165,6 @@ impl CapabilityPlugin for FishRealtimePlugin {
     }
 
     fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
-        const GIB: u64 = 1024 * 1024 * 1024;
         let atd_dir = self
             .atd_model_dir
             .clone()
@@ -1161,48 +1182,28 @@ impl CapabilityPlugin for FishRealtimePlugin {
             });
 
         let mut reg = PluginRegistration::default();
-        let mut any_registered = false;
-
-        if let Some(dir) = atd_dir
-            && dir.join("config.json").is_file()
-        {
-            ctx.models.register_model(
-                ModelDescriptor {
-                    id: self.atd_model_id.clone(),
-                    family: "fish-atd".to_owned(),
-                    capabilities: vec![ModelCapability::TurnDetection],
-                    estimated_bytes: 10 * GIB,
-                    source_path: Some(dir.clone()),
-                    default_keep_alive_s: Some(ctx.default_keep_alive_s),
-                },
-                Arc::new(FishAtdLoader::new(Arc::clone(&self.backend), dir)),
-            );
-            reg.registered_models.push(self.atd_model_id.clone());
-            reg.advertised_capabilities
-                .push("turn-detection".to_owned());
-            any_registered = true;
+        let backend = crate::host::Backend::from(self.backend.clone());
+        let atd = atd_dir
+            .filter(|dir| dir.join("config.json").is_file())
+            .map(|dir| {
+                crate::host::ModelSpec::from(crate::host::FishAtd::new(&self.atd_model_id, dir))
+            });
+        let thinker = thinker_dir
+            .filter(|dir| dir.join("config.json").is_file())
+            .map(|dir| {
+                crate::host::ModelSpec::from(crate::host::FishThinker::new(
+                    &self.thinker_model_id,
+                    dir,
+                ))
+            });
+        for spec in [atd, thinker].into_iter().flatten() {
+            if let Some(component) = spec.register_for_serve(&backend, ctx)? {
+                reg.registered_models.extend(component.registered_models);
+                reg.advertised_capabilities
+                    .extend(component.advertised_capabilities);
+            }
         }
-
-        if let Some(dir) = thinker_dir
-            && dir.join("config.json").is_file()
-        {
-            ctx.models.register_model(
-                ModelDescriptor {
-                    id: self.thinker_model_id.clone(),
-                    family: "fish-thinker".to_owned(),
-                    capabilities: vec![ModelCapability::Chat, ModelCapability::Realtime],
-                    estimated_bytes: 21 * GIB,
-                    source_path: Some(dir.clone()),
-                    default_keep_alive_s: Some(ctx.default_keep_alive_s),
-                },
-                Arc::new(FishThinkerLoader::new(Arc::clone(&self.backend), dir)),
-            );
-            reg.registered_models.push(self.thinker_model_id.clone());
-            reg.advertised_capabilities.push("realtime".to_owned());
-            any_registered = true;
-        }
-
-        if !any_registered {
+        if reg.registered_models.is_empty() {
             return Ok(None);
         }
 

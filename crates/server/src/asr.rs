@@ -535,6 +535,7 @@ async fn save_asr_history(state: &TensaServerState, input: AsrHistoryInput<'_>) 
 
 /// `POST /v1/audio/transcriptions` — OpenAI-compatible multipart speech-to-text endpoint.
 async fn handle_openai_transcriptions(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     mut multipart: Multipart,
@@ -619,7 +620,13 @@ async fn handle_openai_transcriptions(
         timestamps = true;
     }
 
-    let (handle, _lease) = match acquire_asr(&state, &headers, model.as_deref()).await {
+    let (handle, _lease) = match acquire_asr(
+        &state,
+        &headers,
+        crate::chat_catalog::requested_id(&catalog, model.as_deref()),
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -726,6 +733,7 @@ const fn default_true() -> bool {
 
 /// `POST /v1/audio/transcribe/dual` — single-encode verbatim + clean filler diff endpoint.
 async fn handle_transcribe_dual(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     request: axum::extract::Request,
@@ -805,7 +813,13 @@ async fn handle_transcribe_dual(
         Err(resp) => return resp,
     };
 
-    let (handle, _lease) = match acquire_asr(&state, &headers, model.as_deref()).await {
+    let (handle, _lease) = match acquire_asr(
+        &state,
+        &headers,
+        crate::chat_catalog::requested_id(&catalog, model.as_deref()),
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -859,6 +873,7 @@ struct AlignJsonRequest {
 
 /// `POST /v1/audio/align` — 10 ms decoder-free forced alignment endpoint.
 async fn handle_align(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     request: axum::extract::Request,
@@ -939,7 +954,13 @@ async fn handle_align(
         Err(resp) => return resp,
     };
 
-    let (handle, _lease) = match acquire_asr(&state, &headers, model.as_deref()).await {
+    let (handle, _lease) = match acquire_asr(
+        &state,
+        &headers,
+        crate::chat_catalog::requested_id(&catalog, model.as_deref()),
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };

@@ -555,6 +555,7 @@ fn f32_pcm_to_s16le(samples: &[f32]) -> Vec<u8> {
 
 /// `POST /v1/audio/speech` — OpenAI-compatible TTS + voice cloning endpoint.
 async fn handle_audio_speech(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     Json(req): Json<SpeechRequest>,
@@ -604,7 +605,13 @@ async fn handle_audio_speech(
         Err(resp) => return resp,
     };
 
-    let (model_id, lease) = match acquire_tts_lease(&state, &headers, req.model.as_deref()).await {
+    let (model_id, lease) = match acquire_tts_lease(
+        &state,
+        &headers,
+        crate::chat_catalog::requested_id(&catalog, req.model.as_deref()),
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
@@ -1526,6 +1533,7 @@ async fn handle_indextts_annotate(
 /// `POST /v1/audio/indextts/stream` — NDJSON per-utterance streaming synthesis for IndexTTS-2.5.
 #[cfg(feature = "indextts")]
 async fn handle_indextts_stream(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     Json(req): Json<SpeechRequest>,
@@ -1553,7 +1561,13 @@ async fn handle_indextts_stream(
         Ok(b) => b,
         Err(resp) => return resp,
     };
-    let (model_id, lease) = match acquire_tts_lease(&state, &headers, req.model.as_deref()).await {
+    let (model_id, lease) = match acquire_tts_lease(
+        &state,
+        &headers,
+        crate::chat_catalog::requested_id(&catalog, req.model.as_deref()),
+    )
+    .await
+    {
         Ok(pair) => pair,
         Err(resp) => return resp,
     };

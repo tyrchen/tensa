@@ -2,18 +2,15 @@
 //! memory-budget LRU eviction, idle TTL watchdog, and backend memory reclamation (`clade:RFC-109`).
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     fmt,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, DeviceKind, MetalTier};
-use tokio::sync::{Notify, broadcast};
+use tokio::sync::{Notify, broadcast, oneshot};
 
 use crate::{
     error::{Result, RuntimeError},
@@ -322,19 +319,27 @@ impl Drop for ModelLease {
     }
 }
 
-/// Handle controlling the background idle-TTL watchdog task.
+/// Handle controlling the background idle-TTL watchdog task. Dropping it requests
+/// cancellation after the current sweep, without interrupting a model unload.
 #[derive(Debug)]
 pub struct WatchdogHandle {
-    shutdown: Arc<AtomicBool>,
+    shutdown: oneshot::Sender<()>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl WatchdogHandle {
     /// Signals the watchdog loop to exit and awaits completion.
     pub async fn stop(self) {
-        self.shutdown.store(true, Ordering::Relaxed);
-        self.task.abort();
-        let _ = self.task.await;
+        let _ = self.try_stop().await;
+    }
+
+    /// Requests cancellation and reports task failure to the runtime owner.
+    ///
+    /// # Errors
+    /// Returns the join error if the task panicked or was aborted.
+    pub async fn try_stop(self) -> std::result::Result<(), tokio::task::JoinError> {
+        let _ = self.shutdown.send(());
+        self.task.await
     }
 }
 
@@ -364,6 +369,35 @@ impl ModelManager {
 
     /// Registers a loadable model descriptor and its loader plugin in the catalog.
     pub fn register_model(&self, descriptor: ModelDescriptor, loader: Arc<dyn ModelLoader>) {
+        let slot = self.new_slot(descriptor, loader);
+        lock_or_recover(&self.inner.slots).insert(slot.descriptor.id.clone(), slot);
+    }
+
+    /// Registers a model only if its ID is vacant. The check and insertion are atomic.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::InvalidArgument`] for an existing ID, leaving its
+    /// loader, leases, and lifecycle state intact.
+    pub fn try_register_model(
+        &self,
+        descriptor: ModelDescriptor,
+        loader: Arc<dyn ModelLoader>,
+    ) -> Result<()> {
+        let slot = self.new_slot(descriptor, loader);
+        let mut slots = lock_or_recover(&self.inner.slots);
+        match slots.entry(slot.descriptor.id.clone()) {
+            Entry::Vacant(entry) => {
+                entry.insert(slot);
+                Ok(())
+            }
+            Entry::Occupied(entry) => Err(RuntimeError::InvalidArgument(format!(
+                "duplicate model ID '{}'",
+                entry.key()
+            ))),
+        }
+    }
+
+    fn new_slot(&self, descriptor: ModelDescriptor, loader: Arc<dyn ModelLoader>) -> ModelSlot {
         let keep_alive = descriptor
             .default_keep_alive_s
             .map(|s| {
@@ -374,8 +408,7 @@ impl ModelManager {
                 }
             })
             .or(Some(self.inner.default_keep_alive));
-        let id = descriptor.id.clone();
-        let slot = ModelSlot {
+        ModelSlot {
             descriptor,
             loader,
             state: ModelState::Unloaded,
@@ -391,9 +424,7 @@ impl ModelManager {
             loading_started_at_unix_ms: None,
             state_notify: Arc::new(Notify::new()),
             last_error: None,
-        };
-        let mut guard = lock_or_recover(&self.inner.slots);
-        guard.insert(id, slot);
+        }
     }
 
     /// Subscribes to live [`RuntimeEvent`] updates.
@@ -911,15 +942,15 @@ impl ModelManager {
     pub fn spawn_watchdog(&self) -> WatchdogHandle {
         let manager = self.clone();
         let interval = self.inner.watchdog_interval;
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_flag = Arc::clone(&shutdown);
+        let (shutdown, mut stop) = oneshot::channel();
         let task = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                ticker.tick().await;
-                if shutdown_flag.load(Ordering::Relaxed) {
-                    break;
+                tokio::select! {
+                    biased;
+                    _ = &mut stop => break,
+                    _ = ticker.tick() => {}
                 }
                 let _ = manager.sweep_expired().await;
             }
@@ -1125,6 +1156,31 @@ mod tests {
             source_path: None,
             default_keep_alive_s: None,
         }
+    }
+
+    #[test]
+    fn test_should_reject_duplicate_ids_without_replacing_the_original_slot() -> Result<()> {
+        let driver = Arc::new(MockDriver::new());
+        let manager = ModelManager::new(driver.clone(), RuntimeConfig::default());
+        let loader = Arc::new(FakeLoader {
+            allocated: Arc::clone(&driver.allocated),
+            load_calls: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::ZERO,
+        });
+        manager.try_register_model(desc("original", 123), loader.clone())?;
+        assert!(matches!(
+            manager.try_register_model(desc("original", 456), loader.clone()),
+            Err(RuntimeError::InvalidArgument(reason)) if reason.contains("original")
+        ));
+        assert!(
+            matches!(manager.list_models().as_slice(), [model] if model.descriptor.estimated_bytes == 123)
+        );
+
+        manager.register_model(desc("original", 456), loader);
+        assert!(
+            matches!(manager.list_models().as_slice(), [model] if model.descriptor.estimated_bytes == 456)
+        );
+        Ok(())
     }
 
     #[tokio::test]

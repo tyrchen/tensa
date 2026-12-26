@@ -444,6 +444,7 @@ fn is_wan_video_model(state: &TensaServerState, model_id: &str) -> bool {
 
 /// `POST /v1/videos/generations` — submit an async LTX-2.5 or Wan 2.2 video generation job.
 async fn handle_create_video_job(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     Json(req): Json<VideoGenerationApiRequest>,
@@ -464,7 +465,10 @@ async fn handle_create_video_job(
         );
     }
 
-    let model_id = match resolve_video_model_id(&state, req.model.as_deref()) {
+    let model_id = match resolve_video_model_id(
+        &state,
+        crate::chat_catalog::requested_id(&catalog, req.model.as_deref()),
+    ) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -568,9 +572,11 @@ async fn handle_create_video_job(
     let bg_state = state.clone();
     let bg_job_id = job_id.clone();
     let bg_model_id = model_id.clone();
+    let _work_guard = state.track_background_work();
 
     tokio::spawn(async move {
-        if cancel_token.is_cancelled() {
+        let _work_guard = _work_guard;
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
             return;
         }
         let _ = bg_state.jobs.update_progress_with_meta(
@@ -603,7 +609,7 @@ async fn handle_create_video_job(
                 return;
             }
         };
-        if cancel_token.is_cancelled() {
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
             drop(lease);
             return;
         }
@@ -830,9 +836,11 @@ fn handle_create_wan_video_job(
     let bg_state = state.clone();
     let bg_job_id = job_id.clone();
     let bg_model_id = model_id.clone();
+    let _work_guard = state.track_background_work();
 
     tokio::spawn(async move {
-        if cancel_token.is_cancelled() {
+        let _work_guard = _work_guard;
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
             return;
         }
         let started = Instant::now();
@@ -865,7 +873,7 @@ fn handle_create_wan_video_job(
                 return;
             }
         };
-        if cancel_token.is_cancelled() {
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
             drop(lease);
             return;
         }

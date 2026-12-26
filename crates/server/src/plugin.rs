@@ -11,7 +11,7 @@
 //! new [`CapabilityPlugin`] into [`PluginRegistry`].
 #![forbid(unsafe_code)]
 
-use std::{collections::BTreeSet, fmt, path::Path};
+use std::{fmt, path::Path};
 
 use axum::Router;
 use tensa_runtime::ModelManager;
@@ -134,7 +134,6 @@ impl PluginRegistry {
     /// Propagates the first fatal plugin initialization error with the plugin name attached.
     pub fn register_all(&self, ctx: &mut PluginContext<'_>) -> Result<AppliedPlugins, String> {
         let mut applied = AppliedPlugins::default();
-        let mut cap_set = BTreeSet::new();
 
         for plugin in &self.plugins {
             let Some(reg) = plugin
@@ -143,30 +142,35 @@ impl PluginRegistry {
             else {
                 continue;
             };
-            for cap in reg.advertised_capabilities {
-                if cap_set.insert(cap.clone()) {
-                    applied.advertised_capabilities.push(cap);
-                }
-            }
-            applied.registered_models.extend(reg.registered_models);
-            applied.preload_models.extend(reg.preload_models);
-            if let Some(v1) = reg.v1_router {
-                applied.extensions.v1_routers.push(v1);
-            }
-            if let Some(root) = reg.root_router {
-                applied.extensions.root_routers.push(root);
-            }
-            if let Some(limit) = reg.max_body_bytes {
-                applied.extensions.max_body_bytes = Some(
-                    applied
-                        .extensions
-                        .max_body_bytes
-                        .map_or(limit, |cur| cur.max(limit)),
-                );
-            }
+            applied.include(reg);
         }
 
         Ok(applied)
+    }
+}
+
+impl AppliedPlugins {
+    pub(crate) fn include(&mut self, reg: PluginRegistration) {
+        for cap in reg.advertised_capabilities {
+            if !self.advertised_capabilities.contains(&cap) {
+                self.advertised_capabilities.push(cap);
+            }
+        }
+        self.registered_models.extend(reg.registered_models);
+        self.preload_models.extend(reg.preload_models);
+        if let Some(v1) = reg.v1_router {
+            self.extensions.v1_routers.push(v1);
+        }
+        if let Some(root) = reg.root_router {
+            self.extensions.root_routers.push(root);
+        }
+        if let Some(limit) = reg.max_body_bytes {
+            self.extensions.max_body_bytes = Some(
+                self.extensions
+                    .max_body_bytes
+                    .map_or(limit, |cur| cur.max(limit)),
+            );
+        }
     }
 }
 

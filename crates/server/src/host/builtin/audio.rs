@@ -1,0 +1,181 @@
+//! Speech recognition and synthesis adapters.
+
+use tensa_runtime::ModelCapability;
+
+use super::*;
+
+#[cfg(feature = "asr")]
+/// Cohere recognition weight precision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum AsrPrecision {
+    /// Native BF16.
+    #[default]
+    Bf16,
+    /// Eight-bit affine quantization.
+    Q8,
+    /// Four-bit affine quantization.
+    Q4,
+}
+
+#[cfg(feature = "asr")]
+checkpoint! {
+    /// Cohere Transcribe 2 recognition.
+    CohereAsr { precision: AsrPrecision = AsrPrecision::Bf16, lora: Option<PathBuf> = None }
+}
+
+#[cfg(feature = "asr")]
+impl CohereAsr {
+    /// Chooses the recognition weight precision.
+    pub fn precision(mut self, precision: AsrPrecision) -> Self {
+        self.precision = precision;
+        self
+    }
+    /// Attaches a local recognition adapter.
+    pub fn lora(mut self, path: impl Into<PathBuf>) -> Self {
+        self.lora = Some(path.into());
+        self
+    }
+
+    fn check(&self) -> Result<(), HostError> {
+        self.source
+            .validate_weights(&["config.json", "tokenizer.json"])?;
+        if self.lora.as_ref().is_some_and(|p| !p.is_dir()) {
+            return Err(self.source.invalid("missing LoRA directory"));
+        }
+        Ok(())
+    }
+
+    fn install(
+        &self,
+        backend: &Backend,
+        ctx: &mut PluginContext<'_>,
+        mode: RegistrationMode,
+    ) -> Result<PluginRegistration, HostError> {
+        let precision = match self.precision {
+            AsrPrecision::Bf16 => cohere_transcribe::Precision::Bf16,
+            AsrPrecision::Q8 => cohere_transcribe::Precision::Q8,
+            AsrPrecision::Q4 => cohere_transcribe::Precision::Q4,
+        };
+        let mib = if self
+            .source
+            .dir
+            .to_string_lossy()
+            .contains("cohere-transcribe-2.0-nano")
+        {
+            1200
+        } else {
+            4200
+        };
+        let loader = crate::asr::CohereAsrLoader::new(backend.inner.clone(), precision)
+            .with_lora_dir(self.lora.clone());
+        self.source.register(
+            ctx,
+            mode,
+            "cohere-asr",
+            ModelCapability::Asr,
+            mib << 20,
+            loader,
+        )
+    }
+}
+
+#[cfg(feature = "tts")]
+checkpoint! {
+    /// VoxCPM2 speech synthesis and voice cloning.
+    VoxCpm { lora: Option<PathBuf> = None, repo: Option<String> = None }
+}
+
+#[cfg(feature = "tts")]
+impl VoxCpm {
+    /// Attaches a local LoRA file or directory.
+    pub fn lora(mut self, path: impl Into<PathBuf>) -> Self {
+        self.lora = Some(path.into());
+        self
+    }
+
+    /// Preserves the daemon's shorthand and optional cache resolution.
+    #[doc(hidden)]
+    pub fn for_serve(id: impl Into<String>, spec: String, cached: Option<PathBuf>) -> Self {
+        let mut model = Self::new(id, cached.unwrap_or_default());
+        model.repo = Some(spec);
+        model
+    }
+
+    fn check(&self) -> Result<(), HostError> {
+        self.source
+            .validate_weights(&["config.json", "tokenizer.json"])?;
+        if self.lora.as_ref().is_some_and(|p| !p.exists()) {
+            return Err(self.source.invalid("missing LoRA path"));
+        }
+        Ok(())
+    }
+
+    fn install(
+        &self,
+        backend: &Backend,
+        ctx: &mut PluginContext<'_>,
+        mode: RegistrationMode,
+    ) -> Result<PluginRegistration, HostError> {
+        let mut source = self.source.clone();
+        // An absolute local path cannot be interpreted as a precision shorthand or repo ID.
+        if mode == RegistrationMode::Explicit {
+            source.dir = source.dir.canonicalize().map_err(|e| source.invalid(e))?;
+            if source.dir.to_str().is_none() {
+                return Err(source.invalid("VoxCPM requires a UTF-8 path"));
+            }
+        }
+        let spec = self
+            .repo
+            .clone()
+            .unwrap_or_else(|| source.dir.display().to_string());
+        let mib = if spec.contains("4bit") {
+            900
+        } else if spec.contains("bf16") {
+            2400
+        } else {
+            1400
+        };
+        let loader = crate::tts::VoxCpmLoader::new(backend.inner.clone(), spec, self.lora.clone());
+        source.register(ctx, mode, "voxcpm", ModelCapability::Tts, mib << 20, loader)
+    }
+}
+
+#[cfg(feature = "indextts")]
+checkpoint! {
+    /// IndexTTS-2.5 expressive speech synthesis.
+    IndexTts { voices_dir: Option<PathBuf> = None }
+}
+
+#[cfg(feature = "indextts")]
+impl IndexTts {
+    /// Sets the local voice library.
+    pub fn voices_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.voices_dir = Some(dir.into());
+        self
+    }
+    fn check(&self) -> Result<(), HostError> {
+        self.source
+            .validate(&index_tts_rs_core::models::REQUIRED_MODEL_FILES)
+    }
+    fn install(
+        &self,
+        backend: &Backend,
+        ctx: &mut PluginContext<'_>,
+        mode: RegistrationMode,
+    ) -> Result<PluginRegistration, HostError> {
+        let loader = crate::indextts::IndexTtsLoader::new(
+            backend.inner.clone(),
+            self.source.dir.clone(),
+            self.voices_dir.clone(),
+        );
+        self.source.register(
+            ctx,
+            mode,
+            "index-tts",
+            ModelCapability::Tts,
+            2200 << 20,
+            loader,
+        )
+    }
+}

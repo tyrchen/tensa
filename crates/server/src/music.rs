@@ -413,11 +413,15 @@ async fn handle_list_music_presets() -> impl IntoResponse {
 /// via `POST /v1/jobs/{id}/cancel`, and download the mastered 24-bit 48 kHz WAV via
 /// `GET /v1/artifacts/{artifactId}`.
 async fn handle_create_music_job(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<TensaServerState>,
     headers: HeaderMap,
     Json(req): Json<MusicGenerationApiRequest>,
 ) -> Response {
-    let model_id = match resolve_music_model_id(&state, req.model.as_deref()) {
+    let model_id = match resolve_music_model_id(
+        &state,
+        crate::chat_catalog::requested_id(&catalog, req.model.as_deref()),
+    ) {
         Ok(id) => id,
         Err(resp) => return resp,
     };
@@ -525,8 +529,13 @@ async fn handle_create_music_job(
     let bg_state = state.clone();
     let bg_job_id = job_id.clone();
     let bg_model_id = model_id.clone();
+    let _work_guard = state.track_background_work();
 
     tokio::spawn(async move {
+        let _work_guard = _work_guard;
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
+            return;
+        }
         let _ = bg_state.jobs.update_progress_with_meta(
             &bg_job_id,
             JobState::LoadingModel,
@@ -551,6 +560,10 @@ async fn handle_create_music_job(
                 return;
             }
         };
+        if cancel_token.is_cancelled() || bg_state.shutdown.is_triggered() {
+            drop(lease);
+            return;
+        }
         let Some(engine) = lease
             .downcast_ref::<LoadedAceMusic>()
             .and_then(LoadedAceMusic::engine)

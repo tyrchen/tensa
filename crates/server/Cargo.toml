@@ -16,7 +16,6 @@ readme.workspace = true
 default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
     "dep:gemma4-rs",
-    "dep:tensa",
     "dep:uuid",
 ]
 qwen4 = [
@@ -37,11 +36,9 @@ asr = [
     "dep:base64",
     "dep:cohere-transcribe",
     "dep:cohere-transcribe-core",
-    "dep:tensa",
 ]
 tts = [
     "dep:base64",
-    "dep:tensa",
     "dep:voxcpm-rs-core",
 ]
 indextts = [
@@ -55,7 +52,6 @@ music = [
     "dep:ace-music-metal-runtime",
     "dep:ace-music-pipeline",
     "dep:ace-music-rs-core",
-    "dep:tensa",
 ]
 video = [
     "dep:base64",
@@ -64,18 +60,15 @@ video = [
     "dep:ltx-metal-runtime",
     "dep:ltx-pipeline",
     "dep:tempfile",
-    "dep:tensa",
     "dep:wan-core",
     "dep:wan-pipeline",
 ]
 image = [
     "dep:base64",
     "dep:flux-schnell-core",
-    "dep:tensa",
 ]
 svg = [
     "dep:base64",
-    "dep:tensa",
     "dep:unlimited-svg",
     "dep:unlimited-svg-core",
 ]
@@ -85,17 +78,14 @@ realtime = [
     "dep:fish-audio-encoder",
     "dep:fish-duplex",
     "dep:fish-thinker",
-    "dep:tensa",
     "dep:uuid",
 ]
 decide = [
     "dep:strands-decider",
-    "dep:tensa",
 ]
 embed = [
     "dep:base64",
     "dep:embedding-gemma2",
-    "dep:tensa",
 ]
 hf_io = [
     "dep:anyhow",
@@ -111,13 +101,12 @@ train = [
     "dep:dashmap",
     "dep:dirs",
     "dep:rusqlite",
-    "dep:tensa",
     "dep:tensa-lm-train",
     "dep:tensa-ops",
     "dep:uuid",
 ]
 cuda = [
-    "tensa?/cuda",
+    "tensa/cuda",
     "tensa-lm-train?/cuda",
     "tensa-ops?/cuda",
     "qwen4-rs-engine?/cuda",
@@ -181,7 +170,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 strands-decider = { workspace = true, optional = true }
-tensa = { workspace = true, optional = true }
+tensa.workspace = true
 tensa-core.workspace = true
 tensa-lm-train = { workspace = true, optional = true }
 tensa-ops = { workspace = true, optional = true }
@@ -230,3 +219,11 @@ required-features = ["train"]
 [[example]]
 name = "multi_agent_bench"
 required-features = ["qwen4"]
+
+[[example]]
+name = "host_minimal_gemma4"
+required-features = ["gemma4"]
+
+[[example]]
+name = "host_multi_model_auth"
+required-features = ["qwen4", "gemma4"]

@@ -17,7 +17,10 @@ use serde::{Deserialize, Serialize};
 use tensa_runtime::{AcquireOptions, ModelCapability, ModelSnapshot, RuntimeError};
 use tokio::io::AsyncReadExt;
 
-use crate::TensaServerState;
+use crate::{
+    TensaServerState,
+    chat_catalog::{Catalog, ChatCatalog},
+};
 
 /// Structured JSON error envelope returned by platform endpoints.
 #[derive(Debug, Serialize)]
@@ -119,6 +122,10 @@ pub(crate) fn error_response(err: RuntimeError) -> Response {
 
 /// `GET /health`
 pub async fn health(State(state): State<TensaServerState>) -> impl IntoResponse {
+    health_body(&state)
+}
+
+fn health_body(state: &TensaServerState) -> Json<serde_json::Value> {
     let status = state.models.status();
     #[cfg(feature = "qwen4")]
     if let Some(ref chat) = state.chat {
@@ -161,6 +168,100 @@ struct OpenAiModelCard {
     reasoning_effort: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tensa: Option<ModelSnapshot>,
+}
+
+pub(crate) async fn catalog_health(state: State<TensaServerState>, catalog: Catalog) -> Response {
+    let Some(catalog) = catalog else {
+        return health(state).await.into_response();
+    };
+    let Json(mut body) = health_body(&state);
+    let models = state.models.list_models();
+    body["models"] = serde_json::json!(catalog.names(&models));
+    Json(body).into_response()
+}
+
+pub(crate) async fn catalog_models(state: State<TensaServerState>, catalog: Catalog) -> Response {
+    let Some(catalog) = catalog else {
+        return list_models(state).await.into_response();
+    };
+    let models = state.models.list_models();
+    let data: Vec<_> = catalog
+        .names(&models)
+        .into_iter()
+        .filter_map(|id| catalog.card(id, &models))
+        .collect();
+    Json(serde_json::json!({"object": "list", "data": data})).into_response()
+}
+
+pub(crate) async fn catalog_model(
+    state: State<TensaServerState>,
+    Path(id): Path<String>,
+    catalog: Catalog,
+) -> Response {
+    let Some(catalog) = catalog else {
+        return get_model(state, Path(id)).await;
+    };
+    match catalog.card(&id, &state.models.list_models()) {
+        Some(card) => Json(card).into_response(),
+        None => error_response(RuntimeError::ModelNotFound(id)),
+    }
+}
+
+impl ChatCatalog {
+    fn names<'a>(&'a self, models: &'a [ModelSnapshot]) -> std::collections::BTreeSet<&'a str> {
+        models
+            .iter()
+            .map(|m| m.descriptor.id.as_str())
+            .chain(self.entries.keys().map(String::as_str))
+            .chain(self.aliases.keys().map(String::as_str))
+            .collect()
+    }
+
+    fn card(&self, name: &str, models: &[ModelSnapshot]) -> Option<OpenAiModelCard> {
+        let find = |id: &str| {
+            models
+                .binary_search_by(|m| m.descriptor.id.as_str().cmp(id))
+                .ok()
+                .and_then(|index| models.get(index))
+        };
+        let canonical = self.canonical(name);
+        let snapshot = find(canonical);
+        #[cfg(any(feature = "qwen4", feature = "train"))]
+        let entry = self.lookup(name);
+        #[cfg(feature = "qwen4")]
+        if let Some((id, crate::chat_catalog::ChatEntry::Qwen4(qwen))) = entry {
+            let cfg = qwen.config.load();
+            let alias = cfg.resolve_alias(name)?;
+            return Some(OpenAiModelCard {
+                id: name.to_owned(),
+                object: "model",
+                owned_by: "qwen4".into(),
+                description: Some(alias.description.clone()),
+                reasoning_effort: serde_json::to_value(alias.reasoning_effort).ok(),
+                tensa: find(id).cloned(),
+            });
+        }
+        let family = match snapshot {
+            Some(m) => m.descriptor.family.clone(),
+            #[cfg(feature = "train")]
+            None if matches!(
+                entry,
+                Some((_, crate::chat_catalog::ChatEntry::CausalLm(_)))
+            ) =>
+            {
+                "causal_lm".into()
+            }
+            None => return None,
+        };
+        Some(OpenAiModelCard {
+            id: name.to_owned(),
+            object: "model",
+            owned_by: family,
+            description: None,
+            reasoning_effort: None,
+            tensa: snapshot.cloned(),
+        })
+    }
 }
 
 /// `GET /v1/models` — OpenAI-compatible model listing combining registered runtime models and

@@ -25,6 +25,7 @@ use tensa_runtime::{
 };
 
 use crate::{
+    host::{HostError, RegistrationMode},
     plugin::{CapabilityPlugin, PluginContext, PluginRegistration},
     routes::{api_error, parse_keep_alive_header},
 };
@@ -76,7 +77,7 @@ pub fn parse_decider_adapter_spec(raw: &str) -> Result<DeciderAdapterSpec, Strin
     })
 }
 
-fn validate_adapter_id(raw: &str) -> Result<String, String> {
+pub(crate) fn validate_adapter_id(raw: &str) -> Result<String, String> {
     let id = raw.trim();
     if id.is_empty() || id.len() > MAX_ADAPTER_ID_BYTES {
         return Err(format!(
@@ -98,7 +99,7 @@ fn validate_adapter_id(raw: &str) -> Result<String, String> {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn validate_adapter_dir(raw: &Path) -> Result<PathBuf, String> {
+pub(crate) fn validate_adapter_dir(raw: &Path) -> Result<PathBuf, String> {
     let raw_str = raw.to_string_lossy();
     if raw_str.is_empty() || raw_str.len() > MAX_ADAPTER_PATH_BYTES {
         return Err(format!(
@@ -329,6 +330,7 @@ pub fn decide_v1_router(state: DecideRouterState) -> Router {
 }
 
 async fn post_register_adapter(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<DecideRouterState>,
     Json(req): Json<RegisterAdapterRequest>,
 ) -> Response {
@@ -348,7 +350,7 @@ async fn post_register_adapter(
         );
     };
 
-    let base_id = match req.base_model_id.as_deref() {
+    let base_id = match crate::chat_catalog::requested_id(&catalog, req.base_model_id.as_deref()) {
         Some(raw) => match validate_adapter_id(raw) {
             Ok(id) => id,
             Err(msg) => return api_error(StatusCode::BAD_REQUEST, "invalid_request_error", msg),
@@ -366,7 +368,11 @@ async fn post_register_adapter(
     };
 
     let existing = state.models.list_models();
-    if existing.iter().any(|m| m.descriptor.id == adapter_id) {
+    if existing.iter().any(|m| m.descriptor.id == adapter_id)
+        || catalog.as_ref().is_some_and(|c| {
+            c.aliases.contains_key(&adapter_id) || c.entries.contains_key(&adapter_id)
+        })
+    {
         return api_error(
             StatusCode::CONFLICT,
             "model_already_exists",
@@ -433,14 +439,13 @@ const NO_DECIDER_MODEL_HINT: &str = "no Strands Decider v2 model is cached local
                                      `strands-decider-12b`) and restart `tensa serve`";
 
 async fn post_decide(
+    catalog: crate::chat_catalog::Catalog,
     State(state): State<DecideRouterState>,
     headers: HeaderMap,
     Json(req): Json<DecideRequest>,
 ) -> Response {
     let keep_alive = parse_keep_alive_header(&headers);
-    let requested_id = match req
-        .model
-        .as_deref()
+    let requested_id = match crate::chat_catalog::requested_id(&catalog, req.model.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty() && *s != "strands-decider-latest")
     {
@@ -596,6 +601,18 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
     }
 
     fn register(&self, ctx: &mut PluginContext<'_>) -> Result<Option<PluginRegistration>, String> {
+        self.register_with(ctx, RegistrationMode::Serve)
+            .map(Some)
+            .map_err(|err| err.to_string())
+    }
+}
+
+impl StrandsDeciderPlugin {
+    pub(crate) fn register_with(
+        &self,
+        ctx: &mut PluginContext<'_>,
+        mode: RegistrationMode,
+    ) -> Result<PluginRegistration, HostError> {
         let mut registered: Vec<String> = Vec::new();
         let mut base_sources: Vec<(String, PathBuf, u64)> = Vec::new();
 
@@ -605,7 +622,8 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
                 model_dir: explicit_dir.clone(),
                 adapter_dir: None,
             });
-            ctx.models.register_model(
+            mode.insert(
+                ctx.models,
                 ModelDescriptor {
                     id: self.model_id.clone(),
                     family: "strands-decider".to_owned(),
@@ -615,7 +633,7 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
                     default_keep_alive_s: Some(ctx.default_keep_alive_s),
                 },
                 loader,
-            );
+            )?;
             registered.push(self.model_id.clone());
             base_sources.push((self.model_id.clone(), explicit_dir.clone(), 9 * GIB));
         } else {
@@ -626,7 +644,8 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
                         model_dir: dir.clone(),
                         adapter_dir: None,
                     });
-                    ctx.models.register_model(
+                    mode.insert(
+                        ctx.models,
                         ModelDescriptor {
                             id: id.to_owned(),
                             family: "strands-decider".to_owned(),
@@ -636,7 +655,7 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
                             default_keep_alive_s: Some(ctx.default_keep_alive_s),
                         },
                         loader,
-                    );
+                    )?;
                     registered.push(id.to_owned());
                     base_sources.push((id.to_owned(), dir, est_gib * GIB));
                 }
@@ -646,13 +665,15 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
         let default_model_id = registered.first().cloned();
 
         for spec in &self.adapters {
-            let adapter_id = validate_adapter_id(&spec.id)?;
+            let adapter_id =
+                validate_adapter_id(&spec.id).map_err(HostError::InvalidConfiguration)?;
             if registered.iter().any(|existing| existing == &adapter_id) {
-                return Err(format!(
+                return Err(HostError::InvalidConfiguration(format!(
                     "duplicate Strands Decider adapter model id `{adapter_id}`"
-                ));
+                )));
             }
-            let canonical_adapter = validate_adapter_dir(&spec.adapter_dir)?;
+            let canonical_adapter =
+                validate_adapter_dir(&spec.adapter_dir).map_err(HostError::InvalidConfiguration)?;
             let target_base = spec
                 .base_model_id
                 .as_deref()
@@ -662,19 +683,22 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
                         "cannot register adapter `{adapter_id}`: no base Strands Decider model is \
                          cached locally"
                     )
-                })?;
+                })
+                .map_err(HostError::InvalidConfiguration)?;
             let (_, base_dir, est_bytes) = base_sources
                 .iter()
                 .find(|(id, _, _)| id == target_base)
                 .ok_or_else(|| {
                     format!("adapter `{adapter_id}` references unknown base model `{target_base}`")
-                })?;
+                })
+                .map_err(HostError::InvalidConfiguration)?;
             let loader = Arc::new(StrandsDeciderLoader {
                 backend: Arc::clone(&self.backend),
                 model_dir: base_dir.clone(),
                 adapter_dir: Some(canonical_adapter.clone()),
             });
-            ctx.models.register_model(
+            mode.insert(
+                ctx.models,
                 ModelDescriptor {
                     id: adapter_id.clone(),
                     family: "strands-decider".to_owned(),
@@ -684,7 +708,7 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
                     default_keep_alive_s: Some(ctx.default_keep_alive_s),
                 },
                 loader,
-            );
+            )?;
             tracing::info!(
                 adapter_id = %adapter_id,
                 base_model_id = %target_base,
@@ -712,19 +736,21 @@ impl CapabilityPlugin for StrandsDeciderPlugin {
         // Always mount `POST /v1/decide` so callers receive a structured JSON 503 error instead of
         // falling through to the Studio SPA fallback (405 Method Not Allowed with an empty body)
         // when no Strands Decider checkpoint is cached locally yet.
-        Ok(Some(PluginRegistration {
+        Ok(PluginRegistration {
             registered_models: registered,
             advertised_capabilities,
             preload_models: Vec::new(),
-            v1_router: Some(decide_v1_router(DecideRouterState {
-                models: ctx.models.clone(),
-                default_model_id,
-                default_keep_alive_s: ctx.default_keep_alive_s,
-                loader_factory: Some(loader_factory),
-            })),
+            v1_router: (mode != RegistrationMode::Additional).then(|| {
+                decide_v1_router(DecideRouterState {
+                    models: ctx.models.clone(),
+                    default_model_id,
+                    default_keep_alive_s: ctx.default_keep_alive_s,
+                    loader_factory: Some(loader_factory),
+                })
+            }),
             root_router: None,
             max_body_bytes: None,
-        }))
+        })
     }
 }
 
