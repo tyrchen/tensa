@@ -3,6 +3,7 @@
 //! breaking, and cooperative cancellation (`clade:PLAN-121` Phase 3.3, `clade:DES-525` §4.4).
 
 use std::{
+    collections::HashSet,
     path::Path,
     sync::{
         Arc,
@@ -21,8 +22,8 @@ use crate::{
     model::Inkling2Model,
     protocol::{
         CTRL_IM_END, CTRL_TEXT, ChannelParser, ChatMessage, FinishReason, GenerationOptions,
-        GenerationResult, NgramLoopBreaker, ParserChannel, ReasoningEffort, StreamDelta,
-        ToolCallRecord, ToolDefinition, render_chat_prompt,
+        GenerationResult, NgramLoopBreaker, ParserChannel, ReasoningEffort, StopSequenceFilter,
+        StreamDelta, ToolCallRecord, ToolDefinition, render_chat_prompt,
     },
 };
 
@@ -75,7 +76,7 @@ fn compute_prefix_hash(tokens: &[u32], effort: ReasoningEffort, canonical_tools:
 #[derive(Debug)]
 pub struct Inkling2ChatModel<B: Backend> {
     model: Inkling2Model<B>,
-    tokenizer: Tokenizer,
+    tokenizer: Arc<Tokenizer>,
     cache: LoopedStateCache<B>,
     prefix_cache: Option<PrefixCacheState>,
     eos_token_ids: Vec<u32>,
@@ -136,7 +137,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
 
         Ok(Self {
             model,
-            tokenizer,
+            tokenizer: Arc::new(tokenizer),
             cache,
             prefix_cache: None,
             eos_token_ids,
@@ -149,6 +150,13 @@ impl<B: Backend> Inkling2ChatModel<B> {
     #[must_use]
     pub const fn model(&self) -> &Inkling2Model<B> {
         &self.model
+    }
+
+    /// Returns a lock-free shared handle to the immutable [`Tokenizer`] (used for concurrent
+    /// `/v1/messages/count_tokens` without blocking on GPU inference).
+    #[must_use]
+    pub fn tokenizer(&self) -> Arc<Tokenizer> {
+        Arc::clone(&self.tokenizer)
     }
 
     /// Total GPU-resident bytes (weights + active KV/SConv pools).
@@ -170,12 +178,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
         tools: &[ToolDefinition],
         effort: ReasoningEffort,
     ) -> Result<usize> {
-        let (prompt, _) = render_chat_prompt(messages, tools, effort)?;
-        let enc = self
-            .tokenizer
-            .encode(prompt, false)
-            .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
-        Ok(enc.get_ids().len())
+        count_chat_tokens_with_tokenizer(&self.tokenizer, messages, tools, effort)
     }
 
     /// Generates a chat reply with streaming [`StreamDelta`] callbacks, `thinking_budget`,
@@ -198,8 +201,13 @@ impl<B: Backend> Inkling2ChatModel<B> {
         F: FnMut(StreamDelta),
     {
         opts.validate()?;
-        let (prompt, canonical_tools) = render_chat_prompt(messages, tools, opts.reasoning_effort)?;
-        let initial_channel = if opts.reasoning_effort == ReasoningEffort::None {
+        let effective_effort = if opts.effective_thinking_budget() == Some(0) {
+            ReasoningEffort::None
+        } else {
+            opts.reasoning_effort
+        };
+        let (prompt, canonical_tools) = render_chat_prompt(messages, tools, effective_effort)?;
+        let initial_channel = if effective_effort == ReasoningEffort::None {
             ParserChannel::Text
         } else {
             ParserChannel::Thinking
@@ -208,6 +216,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
             session_id,
             &prompt,
             &canonical_tools,
+            effective_effort,
             initial_channel,
             opts,
             cancel,
@@ -241,6 +250,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
             session_id,
             prompt,
             "",
+            ReasoningEffort::None,
             ParserChannel::Text,
             opts,
             cancel,
@@ -254,6 +264,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
         session_id: SessionId,
         prompt: &str,
         canonical_tools: &str,
+        effective_effort: ReasoningEffort,
         initial_channel: ParserChannel,
         opts: &GenerationOptions,
         cancel: &AtomicBool,
@@ -284,7 +295,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
         }
 
         // Prefix cache check: ONLY reuse when same SessionId, exact prefix token + metadata hash,
-        // AND the SConv snapshot is valid! Otherwise reset cleanly.
+        // AND the SConv + SWA-ring-safe snapshot rollback succeeds! Otherwise reset cleanly.
         let mut prefix_cache_hit = false;
         let mut prefill_start = 0usize;
         if let Some(ref entry) = self.prefix_cache {
@@ -295,11 +306,8 @@ impl<B: Backend> Inkling2ChatModel<B> {
                 && cached_len < prompt_len
                 && prompt_ids.get(..cached_len) == Some(entry.prefix_tokens.as_slice())
             {
-                let req_hash = compute_prefix_hash(
-                    &entry.prefix_tokens,
-                    opts.reasoning_effort,
-                    canonical_tools,
-                );
+                let req_hash =
+                    compute_prefix_hash(&entry.prefix_tokens, effective_effort, canonical_tools);
                 if req_hash == entry.key_hash
                     && self
                         .cache
@@ -330,9 +338,16 @@ impl<B: Backend> Inkling2ChatModel<B> {
             let Some(chunk) = prompt_ids.get(pos..chunk_end) else {
                 break;
             };
-            let out = self
+            let out = match self
                 .model
-                .forward_tokens_last_logits(chunk, &mut self.cache, false)?;
+                .forward_tokens_last_logits(chunk, &mut self.cache, false)
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    self.prefix_cache = None;
+                    return Err(err);
+                }
+            };
             last_logits = out.logits;
             pos = chunk_end;
         }
@@ -345,14 +360,18 @@ impl<B: Backend> Inkling2ChatModel<B> {
         {
             self.prefix_cache = Some(PrefixCacheState {
                 session_id,
-                key_hash: compute_prefix_hash(&prompt_ids, opts.reasoning_effort, canonical_tools),
+                key_hash: compute_prefix_hash(&prompt_ids, effective_effort, canonical_tools),
                 prefix_tokens: prompt_ids.clone(),
                 has_sconv_snapshot: true,
             });
+        } else {
+            self.prefix_cache = None;
         }
 
         // Autoregressive decode loop
         let mut parser = ChannelParser::new(initial_channel);
+        let mut stop_filter = StopSequenceFilter::new(opts.stop_sequences.clone());
+        let mut decoder = IncrementalDecoder::new();
         let mut loop_breaker = opts.loop_breaker.map(|(n, r)| NgramLoopBreaker::new(n, r));
         let thinking_budget = opts.effective_thinking_budget();
         let mut thinking_tokens = 0usize;
@@ -371,6 +390,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
 
         for _step in 0..max_gen {
             if cancel.load(Ordering::Acquire) {
+                self.prefix_cache = None;
                 return Err(Inkling2Error::Cancelled);
             }
 
@@ -389,31 +409,26 @@ impl<B: Backend> Inkling2ChatModel<B> {
                 break;
             }
 
-            let piece = self
-                .tokenizer
-                .decode(&[next_id], false)
-                .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
-
-            let deltas = parser.push(&piece);
+            let piece = decoder.push(&self.tokenizer, next_id)?;
             if parser.channel() == ParserChannel::Thinking {
                 thinking_tokens += 1;
             }
-            for d in deltas {
-                record_delta(&d, &mut full_text, &mut full_thinking, &mut tool_calls);
-                on_delta(d);
+            if !piece.is_empty() {
+                let deltas = parser.push(&piece);
+                if emit_filtered_deltas(
+                    deltas,
+                    &mut stop_filter,
+                    &mut full_text,
+                    &mut full_thinking,
+                    &mut tool_calls,
+                    &mut on_delta,
+                ) {
+                    finish_reason = FinishReason::Stop;
+                    break;
+                }
             }
 
             if parser.turn_ended() {
-                finish_reason = FinishReason::Stop;
-                break;
-            }
-
-            if !opts.stop_sequences.is_empty()
-                && opts
-                    .stop_sequences
-                    .iter()
-                    .any(|s| full_text.ends_with(s.as_str()))
-            {
                 finish_reason = FinishReason::Stop;
                 break;
             }
@@ -432,13 +447,42 @@ impl<B: Backend> Inkling2ChatModel<B> {
                 let mut feed = Vec::with_capacity(1 + self.ctrl_text_token_ids.len());
                 feed.push(next_id);
                 feed.extend_from_slice(&self.ctrl_text_token_ids);
-                let out = self
+                let out = match self
                     .model
-                    .forward_tokens_last_logits(&feed, &mut self.cache, false)?;
+                    .forward_tokens_last_logits(&feed, &mut self.cache, false)
+                {
+                    Ok(out) => out,
+                    Err(err) => {
+                        self.prefix_cache = None;
+                        return Err(err);
+                    }
+                };
                 last_logits = out.logits;
-                for d in parser.push(CTRL_TEXT) {
-                    record_delta(&d, &mut full_text, &mut full_thinking, &mut tool_calls);
-                    on_delta(d);
+                let tail = decoder.flush_pending(&self.tokenizer)?;
+                if !tail.is_empty() {
+                    let deltas = parser.push(&tail);
+                    if emit_filtered_deltas(
+                        deltas,
+                        &mut stop_filter,
+                        &mut full_text,
+                        &mut full_thinking,
+                        &mut tool_calls,
+                        &mut on_delta,
+                    ) {
+                        finish_reason = FinishReason::Stop;
+                        break;
+                    }
+                }
+                if emit_filtered_deltas(
+                    parser.push(CTRL_TEXT),
+                    &mut stop_filter,
+                    &mut full_text,
+                    &mut full_thinking,
+                    &mut tool_calls,
+                    &mut on_delta,
+                ) {
+                    finish_reason = FinishReason::Stop;
+                    break;
                 }
                 continue;
             }
@@ -447,15 +491,48 @@ impl<B: Backend> Inkling2ChatModel<B> {
                 finish_reason = FinishReason::Length;
                 break;
             }
-            let out = self
-                .model
-                .forward_tokens_last_logits(&[next_id], &mut self.cache, false)?;
+            let out =
+                match self
+                    .model
+                    .forward_tokens_last_logits(&[next_id], &mut self.cache, false)
+                {
+                    Ok(out) => out,
+                    Err(err) => {
+                        self.prefix_cache = None;
+                        return Err(err);
+                    }
+                };
             last_logits = out.logits;
         }
 
-        for d in parser.finish() {
-            record_delta(&d, &mut full_text, &mut full_thinking, &mut tool_calls);
-            on_delta(d);
+        if !stop_filter.is_matched() {
+            let tail = decoder.flush_pending(&self.tokenizer)?;
+            if !tail.is_empty() {
+                let _ = emit_filtered_deltas(
+                    parser.push(&tail),
+                    &mut stop_filter,
+                    &mut full_text,
+                    &mut full_thinking,
+                    &mut tool_calls,
+                    &mut on_delta,
+                );
+            }
+            if !stop_filter.is_matched() {
+                let _ = emit_filtered_deltas(
+                    parser.finish(),
+                    &mut stop_filter,
+                    &mut full_text,
+                    &mut full_thinking,
+                    &mut tool_calls,
+                    &mut on_delta,
+                );
+            }
+            let remaining = stop_filter.finish();
+            if !remaining.is_empty() {
+                let d = StreamDelta::Text(remaining);
+                record_delta(&d, &mut full_text, &mut full_thinking, &mut tool_calls);
+                on_delta(d);
+            }
         }
         if !tool_calls.is_empty() && finish_reason == FinishReason::Stop {
             finish_reason = FinishReason::ToolCalls;
@@ -471,6 +548,123 @@ impl<B: Backend> Inkling2ChatModel<B> {
             finish_reason,
         })
     }
+}
+
+/// Counts tokens for a rendered chat conversation using an immutable shared [`Tokenizer`] without
+/// locking GPU model state.
+///
+/// # Errors
+///
+/// Propagates template validation or tokenizer errors.
+pub fn count_chat_tokens_with_tokenizer(
+    tokenizer: &Tokenizer,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    effort: ReasoningEffort,
+) -> Result<usize> {
+    let (prompt, _) = render_chat_prompt(messages, tools, effort)?;
+    let enc = tokenizer
+        .encode(prompt, false)
+        .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
+    Ok(enc.get_ids().len())
+}
+
+/// Incremental UTF-8-safe BPE stream decoder that reassembles multi-byte CJK/emoji characters
+/// split across adjacent token IDs without emitting `\u{FFFD}` corruption.
+#[derive(Debug, Default)]
+struct IncrementalDecoder {
+    token_ids: Vec<u32>,
+    anchor_tok: usize,
+    emitted_from_anchor: usize,
+}
+
+impl IncrementalDecoder {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&mut self, tokenizer: &Tokenizer, token_id: u32) -> Result<String> {
+        self.token_ids.push(token_id);
+        let slice = self.token_ids.get(self.anchor_tok..).unwrap_or(&[]);
+        let decoded = tokenizer
+            .decode(slice, false)
+            .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
+        let trimmed = decoded.trim_end_matches('\u{FFFD}');
+        if trimmed.len() <= self.emitted_from_anchor {
+            return Ok(String::new());
+        }
+        let delta = trimmed
+            .get(self.emitted_from_anchor..)
+            .unwrap_or("")
+            .to_owned();
+        self.emitted_from_anchor = trimmed.len();
+
+        // Compact the rolling decode window periodically once completely clean (no trailing FFFD)
+        // while keeping the last 2 tokens as BPE context anchor so space/merge prefixes match.
+        if trimmed.len() == decoded.len() && slice.len() >= 64 {
+            let new_anchor = self.token_ids.len().saturating_sub(2);
+            let ctx_slice = self.token_ids.get(new_anchor..).unwrap_or(&[]);
+            if let Ok(ctx_text) = tokenizer.decode(ctx_slice, false)
+                && !ctx_text.ends_with('\u{FFFD}')
+            {
+                self.anchor_tok = new_anchor;
+                self.emitted_from_anchor = ctx_text.len();
+            }
+        }
+        Ok(delta)
+    }
+
+    fn flush_pending(&mut self, tokenizer: &Tokenizer) -> Result<String> {
+        let slice = self.token_ids.get(self.anchor_tok..).unwrap_or(&[]);
+        if slice.is_empty() {
+            return Ok(String::new());
+        }
+        let decoded = tokenizer
+            .decode(slice, false)
+            .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
+        if decoded.len() <= self.emitted_from_anchor {
+            return Ok(String::new());
+        }
+        let delta = decoded
+            .get(self.emitted_from_anchor..)
+            .unwrap_or("")
+            .to_owned();
+        self.emitted_from_anchor = decoded.len();
+        Ok(delta)
+    }
+}
+
+fn emit_filtered_deltas<F>(
+    deltas: Vec<StreamDelta>,
+    stop_filter: &mut StopSequenceFilter,
+    text: &mut String,
+    thinking: &mut String,
+    tool_calls: &mut Vec<ToolCallRecord>,
+    on_delta: &mut F,
+) -> bool
+where
+    F: FnMut(StreamDelta),
+{
+    for d in deltas {
+        match d {
+            StreamDelta::Text(chunk) => {
+                let (safe, matched) = stop_filter.push(&chunk);
+                if !safe.is_empty() {
+                    let out = StreamDelta::Text(safe);
+                    record_delta(&out, text, thinking, tool_calls);
+                    on_delta(out);
+                }
+                if matched {
+                    return true;
+                }
+            }
+            other => {
+                record_delta(&other, text, thinking, tool_calls);
+                on_delta(other);
+            }
+        }
+    }
+    false
 }
 
 fn record_delta(
@@ -495,8 +689,11 @@ fn sample_next_token(
     if (opts.repetition_penalty - 1.0).abs() > 1e-6 {
         let window_start = recent_tokens.len().saturating_sub(64);
         if let Some(recent) = recent_tokens.get(window_start..) {
+            let mut seen: HashSet<u32> = HashSet::with_capacity(recent.len());
             for &tok in recent {
-                if let Some(v) = logits.get_mut(tok as usize) {
+                if seen.insert(tok)
+                    && let Some(v) = logits.get_mut(tok as usize)
+                {
                     if *v > 0.0 {
                         *v /= opts.repetition_penalty;
                     } else {
@@ -511,6 +708,7 @@ fn sample_next_token(
         return logits
             .iter()
             .enumerate()
+            .filter(|(_, v)| v.is_finite())
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .map_or(0, |(idx, _)| idx as u32);
     }
@@ -571,4 +769,81 @@ fn sample_next_token(
         }
     }
     probs.last().map_or(0, |p| p.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_should_reassemble_split_multibyte_utf8_cjk_and_emoji_in_incremental_decoder() {
+        // Construct a minimal byte-level BPE tokenizer whose vocab has raw UTF-8 byte pieces for
+        // "中" (E4 B8 AD) and "🎉" (F0 9F 8E 89) using GPT-2 byte-level alphabet.
+        let tok_json = r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": {"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": true, "use_regex": true},
+            "post_processor": null,
+            "decoder": {"type": "ByteLevel", "add_prefix_space": true, "trim_offsets": true, "use_regex": true},
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": null,
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "vocab": {
+                    "ä": 0,
+                    "¸": 1,
+                    "Ń": 2,
+                    "ð": 3,
+                    "Ł": 4,
+                    "İ": 5,
+                    "ī": 6
+                },
+                "merges": []
+            }
+        }"#;
+        let tok = Tokenizer::from_bytes(tok_json.as_bytes()).expect("byte-level tokenizer");
+        let enc = tok.encode("中🎉", false).expect("encode");
+        assert!(
+            enc.get_ids().len() >= 7,
+            "expected multi-token UTF-8 byte split, got {:?}",
+            enc.get_ids()
+        );
+
+        let mut dec = IncrementalDecoder::new();
+        let mut assembled = String::new();
+        for &id in enc.get_ids() {
+            let chunk = dec.push(&tok, id).expect("push");
+            assert!(
+                !chunk.contains('\u{FFFD}'),
+                "incremental decoder must never emit U+FFFD for partial UTF-8 bytes"
+            );
+            assembled.push_str(&chunk);
+        }
+        assembled.push_str(&dec.flush_pending(&tok).expect("flush"));
+        assert_eq!(assembled, "中🎉");
+    }
+
+    #[test]
+    fn test_should_dedup_repetition_penalty_and_ignore_nan_in_greedy_sampling() {
+        let opts = GenerationOptions {
+            temperature: 0.0,
+            repetition_penalty: 2.0,
+            ..Default::default()
+        };
+
+        let mut logits = [10.0_f32, 6.0_f32, f32::NAN, f32::INFINITY];
+        let mut rng = 1_u64;
+        // Token 0 appears 5 times; deduped penalty divides 10.0 once -> 5.0 < 6.0, so token 1 wins
+        // (while NaN and +Inf are ignored).
+        let picked = sample_next_token(&mut logits, &[0, 0, 0, 0, 0], &opts, &mut rng);
+        assert_eq!(picked, 1);
+        assert!((logits[0] - 5.0).abs() < 1e-6);
+    }
 }

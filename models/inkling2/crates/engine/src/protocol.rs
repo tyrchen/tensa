@@ -736,9 +736,115 @@ impl NgramLoopBreaker {
     }
 }
 
+/// Streaming UTF-8-safe stop-sequence filter holding back trailing bytes that could complete a
+/// client stop sequence so matched stop strings are never emitted to callers or retained in final
+/// output (`clade:PLAN-121` Phase 3.3).
+#[derive(Debug, Clone)]
+pub struct StopSequenceFilter {
+    stops: Vec<String>,
+    max_holdback: usize,
+    pending: String,
+    matched: bool,
+}
+
+impl StopSequenceFilter {
+    /// Creates a new filter for `stops` (empty `stops` passes all text straight through).
+    #[must_use]
+    pub fn new(stops: Vec<String>) -> Self {
+        let max_holdback = stops
+            .iter()
+            .map(String::len)
+            .max()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        Self {
+            stops,
+            max_holdback,
+            pending: String::new(),
+            matched: false,
+        }
+    }
+
+    /// Returns `true` once any stop sequence has matched.
+    #[must_use]
+    pub const fn is_matched(&self) -> bool {
+        self.matched
+    }
+
+    /// Feeds `chunk` and returns `(safe_prefix_to_emit, matched_now)`.
+    pub fn push(&mut self, chunk: &str) -> (String, bool) {
+        if self.matched || chunk.is_empty() {
+            return (String::new(), self.matched);
+        }
+        if self.stops.is_empty() {
+            return (chunk.to_owned(), false);
+        }
+        self.pending.push_str(chunk);
+
+        let mut earliest: Option<usize> = None;
+        for s in &self.stops {
+            if let Some(idx) = self.pending.find(s.as_str()) {
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(idx),
+                    None => idx,
+                });
+            }
+        }
+        if let Some(idx) = earliest {
+            self.matched = true;
+            let emit = self.pending.get(..idx).unwrap_or("").to_owned();
+            self.pending.clear();
+            return (emit, true);
+        }
+
+        if self.pending.len() <= self.max_holdback {
+            return (String::new(), false);
+        }
+        let mut cut = self.pending.len() - self.max_holdback;
+        while cut > 0 && !self.pending.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        let emit = self.pending.get(..cut).unwrap_or("").to_owned();
+        self.pending.drain(..cut);
+        (emit, false)
+    }
+
+    /// Flushes any held-back bytes at normal EOF (returns empty string if already stopped).
+    pub fn finish(&mut self) -> String {
+        if self.matched {
+            self.pending.clear();
+            return String::new();
+        }
+        std::mem::take(&mut self.pending)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_should_filter_mid_token_and_cross_token_stop_sequences() {
+        let mut f = StopSequenceFilter::new(vec!["\n\n".to_owned(), "STOP".to_owned()]);
+        let (e1, m1) = f.push("你好ST");
+        assert!(!m1);
+        let (e2, m2) = f.push("OP trailing");
+        assert!(m2);
+        assert_eq!(format!("{e1}{e2}"), "你好");
+        assert_eq!(f.finish(), "");
+
+        let mut f2 = StopSequenceFilter::new(vec!["\n\n".to_owned()]);
+        let (a, ma) = f2.push("done\n\nNext");
+        assert!(ma);
+        assert_eq!(a, "done");
+        assert_eq!(f2.finish(), "");
+
+        let mut f3 = StopSequenceFilter::new(vec!["END".to_owned()]);
+        let (p1, mp1) = f3.push("hello世界");
+        assert!(!mp1);
+        let tail = f3.finish();
+        assert_eq!(format!("{p1}{tail}"), "hello世界");
+    }
 
     #[test]
     fn test_should_demux_split_markers_emoji_thinking_text_and_tool_calls() {

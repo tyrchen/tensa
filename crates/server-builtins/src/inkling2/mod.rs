@@ -9,6 +9,7 @@
 
 pub mod protocol;
 pub mod protocol_anthropic;
+pub mod protocol_responses;
 
 use std::{
     any::Any,
@@ -32,7 +33,8 @@ use serde_json::json;
 use tensa_core::Backend;
 use tensa_inkling2::{
     ChatMessage, GenerationOptions, GenerationResult, Inkling2ChatModel, Inkling2Error,
-    KvPrecision, ReasoningEffort, SessionId, StreamDelta, ToolDefinition,
+    Inkling2Tokenizer, KvPrecision, ReasoningEffort, SessionId, StreamDelta, ToolDefinition,
+    count_chat_tokens_with_tokenizer,
 };
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
@@ -48,6 +50,7 @@ pub const DEFAULT_INKLING2_MAX_CONTEXT: usize = 32_768;
 
 const STREAM_CHANNEL_CAP: usize = 64;
 const MAX_QUEUED_REQUESTS: usize = 16;
+const MAX_CONCURRENT_TOKEN_COUNTS: usize = 16;
 
 /// Boxed `Send` future returned by object-safe [`Inkling2Executor`] methods.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -256,7 +259,10 @@ impl Inkling2Metrics {
 pub struct LoadedInkling2Model {
     /// Serialized access strictly inside `spawn_blocking` (never locked across `.await`).
     model: Option<Arc<Mutex<Inkling2ChatModel<tensa::DefaultBackend>>>>,
+    /// Immutable shared tokenizer enabling lock-free `/v1/messages/count_tokens`.
+    tokenizer: Arc<Inkling2Tokenizer>,
     backend: Arc<tensa::DefaultBackend>,
+    metrics: Arc<Inkling2Metrics>,
     model_id: String,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
@@ -276,6 +282,11 @@ impl LoadedInkling2Model {
     fn model(&self) -> Option<Arc<Mutex<Inkling2ChatModel<tensa::DefaultBackend>>>> {
         self.model.as_ref().map(Arc::clone)
     }
+
+    #[must_use]
+    fn tokenizer(&self) -> Arc<Inkling2Tokenizer> {
+        Arc::clone(&self.tokenizer)
+    }
 }
 
 impl Drop for LoadedInkling2Model {
@@ -283,6 +294,7 @@ impl Drop for LoadedInkling2Model {
         self.backend.with_autoreleasepool(|| {
             let _ = self.model.take();
         });
+        self.metrics.set_active_gpu_bytes(0);
     }
 }
 
@@ -352,10 +364,13 @@ impl ModelLoader for Inkling2ModelLoader {
                 reason: e.to_string(),
             })?;
         let memory_bytes = chat_model.resident_bytes();
+        let tokenizer = chat_model.tokenizer();
         self.metrics.set_active_gpu_bytes(memory_bytes);
         Ok(Box::new(LoadedInkling2Model {
             model: Some(Arc::new(Mutex::new(chat_model))),
+            tokenizer,
             backend: Arc::clone(&self.backend),
+            metrics: Arc::clone(&self.metrics),
             model_id,
             memory_bytes,
             capabilities: vec![ModelCapability::Chat],
@@ -448,6 +463,7 @@ struct OnDemandInkling2Executor {
     models: ModelManager,
     model_id: String,
     gpu_sem: Arc<Semaphore>,
+    count_sem: Arc<Semaphore>,
     queued: Arc<AtomicUsize>,
     metrics: Arc<Inkling2Metrics>,
 }
@@ -492,6 +508,26 @@ impl OnDemandInkling2Executor {
             .model()
             .ok_or_else(|| Inkling2ApiError::internal("Inkling-2 model already unloaded"))?;
         Ok((lease, model))
+    }
+
+    async fn acquire_tokenizer(
+        &self,
+        keep_alive: Option<Duration>,
+    ) -> Result<(tensa_runtime::ModelLease, Arc<Inkling2Tokenizer>), Inkling2ApiError> {
+        let opts = AcquireOptions {
+            keep_alive,
+            pin: false,
+        };
+        let lease = self
+            .models
+            .acquire(&self.model_id, opts)
+            .await
+            .map_err(map_runtime_err)?;
+        let loaded = lease
+            .downcast_ref::<LoadedInkling2Model>()
+            .ok_or_else(|| Inkling2ApiError::internal("unexpected loaded model type"))?;
+        let tok = loaded.tokenizer();
+        Ok((lease, tok))
     }
 }
 
@@ -583,9 +619,6 @@ impl Inkling2Executor for OnDemandInkling2Executor {
                         let _ = tx.blocking_send(Inkling2StreamEvent::Done(done));
                     }
                     Err(err) => {
-                        if !cancel.load(Ordering::Acquire) {
-                            metrics.record_failure();
-                        }
                         let _ = tx.blocking_send(Inkling2StreamEvent::Error(err));
                     }
                 }
@@ -669,9 +702,6 @@ impl Inkling2Executor for OnDemandInkling2Executor {
                         let _ = tx.blocking_send(Inkling2StreamEvent::Done(done));
                     }
                     Err(err) => {
-                        if !cancel.load(Ordering::Acquire) {
-                            metrics.record_failure();
-                        }
                         let _ = tx.blocking_send(Inkling2StreamEvent::Error(err));
                     }
                 }
@@ -688,13 +718,13 @@ impl Inkling2Executor for OnDemandInkling2Executor {
         keep_alive: Option<Duration>,
     ) -> BoxFuture<'_, Result<usize, Inkling2ApiError>> {
         Box::pin(async move {
-            let (_lease, model) = self.acquire_model(keep_alive).await?;
+            let _permit = self
+                .count_sem
+                .try_acquire()
+                .map_err(|_| Inkling2ApiError::overloaded("token counter busy; retry shortly"))?;
+            let (_lease, tokenizer) = self.acquire_tokenizer(keep_alive).await?;
             tokio::task::spawn_blocking(move || {
-                let guard = model
-                    .lock()
-                    .map_err(|_| Inkling2ApiError::internal("Inkling-2 mutex poisoned"))?;
-                guard
-                    .count_chat_tokens(&messages, &tools, effort)
+                count_chat_tokens_with_tokenizer(&tokenizer, &messages, &tools, effort)
                     .map_err(map_inkling2_err)
             })
             .await
@@ -732,6 +762,7 @@ impl Inkling2AppState {
             models,
             model_id: model_id.clone(),
             gpu_sem: Arc::new(Semaphore::new(1)),
+            count_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_TOKEN_COUNTS)),
             queued: Arc::new(AtomicUsize::new(0)),
             metrics: Arc::clone(&metrics),
         });
@@ -809,7 +840,10 @@ impl Inkling2RequestGuard {
     }
 
     pub(crate) fn mark_failed(&mut self) {
-        self.outcome = GuardOutcome::Failed;
+        if self.outcome == GuardOutcome::Active {
+            self.outcome = GuardOutcome::Failed;
+            self.metrics.record_failure();
+        }
     }
 }
 

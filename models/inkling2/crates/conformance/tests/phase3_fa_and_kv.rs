@@ -432,5 +432,26 @@ mod phase3_metal_tests {
                 assert_eq!(slot.mapped_pages(), 1);
             }
         }
+
+        // P0-2 regression: writing beyond SWA_RING_SLACK after snapshot() MUST invalidate rollback
+        // so callers never silently attend over wrapped SWA ring garbage.
+        cache_q4.reset(dev.as_ref()).expect("reset");
+        let _ = model
+            .forward_tokens_last_logits(&prompt, &mut cache_q4, false)
+            .expect("prefill for wrap check");
+        cache_q4
+            .snapshot(dev.as_ref(), model.kernels())
+            .expect("snapshot");
+        let wrap_tokens: Vec<u32> = (0..(tensa_inkling2::SWA_RING_SLACK + 8))
+            .map(|i| ((i * 7 + 1) % 115) as u32)
+            .collect();
+        let _ = model
+            .forward_tokens_last_logits(&wrap_tokens, &mut cache_q4, false)
+            .expect("advance past SWA ring slack");
+        let rb = cache_q4.rollback_to_snapshot(dev.as_ref(), model.kernels());
+        assert!(
+            rb.is_err(),
+            "rollback_to_snapshot MUST fail once SWA ring wrapped past SWA_RING_SLACK"
+        );
     }
 }

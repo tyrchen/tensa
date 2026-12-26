@@ -5,7 +5,10 @@
 use std::{
     collections::VecDeque,
     convert::Infallible,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -26,22 +29,25 @@ use tensa_inkling2::{
     ToolDefinition, is_valid_tool_name,
 };
 use tensa_server::routes::parse_keep_alive_header;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
-pub use super::protocol_anthropic::{
-    AnthropicMessagesRequest, handle_anthropic_count_tokens, handle_anthropic_messages,
-};
 use super::{
     Inkling2ApiError, Inkling2AppState, Inkling2ChatInput, Inkling2CompletionInput,
     Inkling2RequestGuard, Inkling2StreamEvent,
+};
+pub use super::{
+    protocol_anthropic::{
+        AnthropicMessagesRequest, handle_anthropic_count_tokens, handle_anthropic_messages,
+    },
+    protocol_responses::{OpenAiResponsesRequest, handle_responses},
 };
 
 const MAX_COMPLETION_PROMPT_BYTES: usize = 2 * 1024 * 1024;
 pub(super) const DEFAULT_CHAT_MAX_TOKENS: usize = 2048;
 const DEFAULT_COMPLETION_MAX_TOKENS: usize = 512;
 
-fn unix_timestamp() -> u64 {
+pub(super) fn unix_timestamp() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -397,29 +403,48 @@ pub async fn handle_chat_completions(
         keep_alive,
     };
     let cancel = Arc::new(AtomicBool::new(false));
+    let mut shutdown_rx = state.shutdown.subscribe();
     let mut guard = Inkling2RequestGuard::new(Arc::clone(&state.metrics), Arc::clone(&cancel));
 
     if req.stream {
-        match state.executor.generate_chat_stream(input, cancel).await {
-            Ok(rx) => {
-                let resp_id = new_id("chatcmpl");
-                let created = unix_timestamp();
-                return Ok(build_openai_chat_sse(
-                    rx, resp_id, model_name, created, guard,
-                ));
+        let rx = tokio::select! {
+            biased;
+            () = tensa_server::wait_shutdown_rx(&mut shutdown_rx) => {
+                cancel.store(true, Ordering::Release);
+                return Err(Inkling2ApiError::service_unavailable("server shutting down", 1));
             }
+            res = state.executor.generate_chat_stream(input, Arc::clone(&cancel)) => match res {
+                Ok(rx) => rx,
+                Err(err) => {
+                    guard.mark_failed();
+                    return Err(err);
+                }
+            }
+        };
+        let resp_id = new_id("chatcmpl");
+        let created = unix_timestamp();
+        return Ok(build_openai_chat_sse(
+            rx,
+            shutdown_rx,
+            resp_id,
+            model_name,
+            created,
+            guard,
+        ));
+    }
+
+    let res = tokio::select! {
+        biased;
+        () = tensa_server::wait_shutdown_rx(&mut shutdown_rx) => {
+            cancel.store(true, Ordering::Release);
+            return Err(Inkling2ApiError::service_unavailable("server shutting down", 1));
+        }
+        res = state.executor.generate_chat(input, Arc::clone(&cancel)) => match res {
+            Ok(res) => res,
             Err(err) => {
                 guard.mark_failed();
                 return Err(err);
             }
-        }
-    }
-
-    let res = match state.executor.generate_chat(input, cancel).await {
-        Ok(res) => res,
-        Err(err) => {
-            guard.mark_failed();
-            return Err(err);
         }
     };
     guard.mark_completed();
@@ -461,6 +486,7 @@ pub async fn handle_chat_completions(
 
 fn build_openai_chat_sse(
     rx: mpsc::Receiver<Inkling2StreamEvent>,
+    shutdown_rx: watch::Receiver<bool>,
     resp_id: String,
     model_name: String,
     created: u64,
@@ -468,6 +494,7 @@ fn build_openai_chat_sse(
 ) -> Response {
     struct State {
         rx: mpsc::Receiver<Inkling2StreamEvent>,
+        shutdown_rx: watch::Receiver<bool>,
         resp_id: String,
         model_name: String,
         created: u64,
@@ -480,6 +507,7 @@ fn build_openai_chat_sse(
 
     let st = State {
         rx,
+        shutdown_rx,
         resp_id,
         model_name,
         created,
@@ -512,7 +540,14 @@ fn build_openai_chat_sse(
             });
             return Some((Ok(Event::default().data(chunk.to_string())), st));
         }
-        match st.rx.recv().await {
+        let next_ev = tokio::select! {
+            biased;
+            () = tensa_server::wait_shutdown_rx(&mut st.shutdown_rx) => {
+                return None;
+            }
+            ev = st.rx.recv() => ev,
+        };
+        match next_ev {
             Some(Inkling2StreamEvent::Delta(delta)) => {
                 let delta_json = match delta {
                     StreamDelta::Thinking(t) => json!({ "reasoning_content": t }),
@@ -652,33 +687,44 @@ pub async fn handle_completions(
         keep_alive,
     };
     let cancel = Arc::new(AtomicBool::new(false));
+    let mut shutdown_rx = state.shutdown.subscribe();
     let mut guard = Inkling2RequestGuard::new(Arc::clone(&state.metrics), Arc::clone(&cancel));
     if req.stream {
-        match state
-            .executor
-            .generate_completion_stream(input, cancel)
-            .await
-        {
-            Ok(rx) => {
-                return Ok(build_openai_completion_sse(
-                    rx,
-                    new_id("cmpl"),
-                    model_name,
-                    unix_timestamp(),
-                    guard,
-                ));
+        let rx = tokio::select! {
+            biased;
+            () = tensa_server::wait_shutdown_rx(&mut shutdown_rx) => {
+                cancel.store(true, Ordering::Release);
+                return Err(Inkling2ApiError::service_unavailable("server shutting down", 1));
             }
+            res = state.executor.generate_completion_stream(input, Arc::clone(&cancel)) => match res {
+                Ok(rx) => rx,
+                Err(err) => {
+                    guard.mark_failed();
+                    return Err(err);
+                }
+            }
+        };
+        return Ok(build_openai_completion_sse(
+            rx,
+            shutdown_rx,
+            new_id("cmpl"),
+            model_name,
+            unix_timestamp(),
+            guard,
+        ));
+    }
+    let res = tokio::select! {
+        biased;
+        () = tensa_server::wait_shutdown_rx(&mut shutdown_rx) => {
+            cancel.store(true, Ordering::Release);
+            return Err(Inkling2ApiError::service_unavailable("server shutting down", 1));
+        }
+        res = state.executor.generate_completion(input, Arc::clone(&cancel)) => match res {
+            Ok(res) => res,
             Err(err) => {
                 guard.mark_failed();
                 return Err(err);
             }
-        }
-    }
-    let res = match state.executor.generate_completion(input, cancel).await {
-        Ok(res) => res,
-        Err(err) => {
-            guard.mark_failed();
-            return Err(err);
         }
     };
     guard.mark_completed();
@@ -703,6 +749,7 @@ pub async fn handle_completions(
 
 fn build_openai_completion_sse(
     rx: mpsc::Receiver<Inkling2StreamEvent>,
+    shutdown_rx: watch::Receiver<bool>,
     resp_id: String,
     model_name: String,
     created: u64,
@@ -710,6 +757,7 @@ fn build_openai_completion_sse(
 ) -> Response {
     struct State {
         rx: mpsc::Receiver<Inkling2StreamEvent>,
+        shutdown_rx: watch::Receiver<bool>,
         resp_id: String,
         model_name: String,
         created: u64,
@@ -720,6 +768,7 @@ fn build_openai_completion_sse(
 
     let st = State {
         rx,
+        shutdown_rx,
         resp_id,
         model_name,
         created,
@@ -735,7 +784,14 @@ fn build_openai_completion_sse(
         if st.done {
             return None;
         }
-        match st.rx.recv().await {
+        let next_ev = tokio::select! {
+            biased;
+            () = tensa_server::wait_shutdown_rx(&mut st.shutdown_rx) => {
+                return None;
+            }
+            ev = st.rx.recv() => ev,
+        };
+        match next_ev {
             Some(Inkling2StreamEvent::Delta(StreamDelta::Text(text))) => {
                 let chunk = json!({
                     "id": st.resp_id,
@@ -780,297 +836,6 @@ fn build_openai_completion_sse(
                 st.guard.mark_failed();
                 st.done = true;
                 Some((Ok(Event::default().data("[DONE]")), st))
-            }
-        }
-    });
-    Sse::new(s)
-        .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
-        .into_response()
-}
-
-/// OpenAI `/v1/responses` request subset.
-#[derive(Debug, Deserialize)]
-pub struct OpenAiResponsesRequest {
-    /// Target model ID.
-    #[serde(default)]
-    pub model: Option<String>,
-    /// String or message array input.
-    pub input: Value,
-    /// Optional system instructions.
-    #[serde(default)]
-    pub instructions: Option<String>,
-    /// Max output tokens.
-    #[serde(default)]
-    pub max_output_tokens: Option<usize>,
-    /// Temperature.
-    #[serde(default)]
-    pub temperature: Option<f32>,
-    /// Top-P.
-    #[serde(default)]
-    pub top_p: Option<f32>,
-    /// Stream flag.
-    #[serde(default)]
-    pub stream: bool,
-}
-
-/// Handles `POST /v1/responses` for Inkling-2.
-pub async fn handle_responses(
-    state: Inkling2AppState,
-    headers: HeaderMap,
-    req: OpenAiResponsesRequest,
-) -> Result<Response, Inkling2ApiError> {
-    let keep_alive = keep_alive_from_headers(&headers);
-    let session_id = session_from_headers(&headers);
-    let mut messages = Vec::new();
-    if let Some(ref sys) = req.instructions
-        && !sys.is_empty()
-    {
-        messages.push(ChatMessage::text(ChatRole::System, sys.clone()));
-    }
-    messages.push(ChatMessage::text(
-        ChatRole::User,
-        extract_text_content(&req.input),
-    ));
-    let options = build_options(
-        req.max_output_tokens,
-        DEFAULT_CHAT_MAX_TOKENS,
-        req.temperature,
-        req.top_p,
-        None,
-        ReasoningEffort::Medium,
-        None,
-        Vec::new(),
-    )?;
-    let model_name = state.resolve_model_id(req.model.as_deref())?;
-    let input = Inkling2ChatInput {
-        session_id,
-        messages,
-        tools: Vec::new(),
-        options,
-        keep_alive,
-    };
-    let cancel = Arc::new(AtomicBool::new(false));
-    let mut guard = Inkling2RequestGuard::new(Arc::clone(&state.metrics), Arc::clone(&cancel));
-    if req.stream {
-        match state.executor.generate_chat_stream(input, cancel).await {
-            Ok(rx) => {
-                return Ok(build_openai_responses_sse(
-                    rx,
-                    new_id("resp"),
-                    model_name,
-                    unix_timestamp(),
-                    guard,
-                ));
-            }
-            Err(err) => {
-                guard.mark_failed();
-                return Err(err);
-            }
-        }
-    }
-    let res = match state.executor.generate_chat(input, cancel).await {
-        Ok(res) => res,
-        Err(err) => {
-            guard.mark_failed();
-            return Err(err);
-        }
-    };
-    guard.mark_completed();
-    let mut output = Vec::new();
-    if !res.text.is_empty() || res.tool_calls.is_empty() {
-        output.push(json!({
-            "id": new_id("msg"),
-            "type": "message",
-            "role": "assistant",
-            "content": [{ "type": "output_text", "text": res.text }],
-        }));
-    }
-    for tc in &res.tool_calls {
-        output.push(json!({
-            "id": tc.id,
-            "call_id": tc.id,
-            "type": "function_call",
-            "name": tc.name,
-            "arguments": tc.arguments,
-        }));
-    }
-    Ok(Json(json!({
-        "id": new_id("resp"),
-        "object": "response",
-        "created_at": unix_timestamp(),
-        "status": "completed",
-        "model": model_name,
-        "output": output,
-        "output_text": res.text,
-        "usage": {
-            "input_tokens": res.prompt_tokens,
-            "output_tokens": res.completion_tokens,
-            "total_tokens": res.prompt_tokens + res.completion_tokens,
-        }
-    }))
-    .into_response())
-}
-
-fn build_openai_responses_sse(
-    rx: mpsc::Receiver<Inkling2StreamEvent>,
-    resp_id: String,
-    model_name: String,
-    created: u64,
-    guard: Inkling2RequestGuard,
-) -> Response {
-    struct State {
-        rx: mpsc::Receiver<Inkling2StreamEvent>,
-        resp_id: String,
-        model_name: String,
-        created: u64,
-        guard: Inkling2RequestGuard,
-        started: bool,
-        pending: VecDeque<Event>,
-        done: bool,
-    }
-
-    let st = State {
-        rx,
-        resp_id,
-        model_name,
-        created,
-        guard,
-        started: false,
-        pending: VecDeque::new(),
-        done: false,
-    };
-
-    let s = stream::unfold(st, |mut st| async move {
-        if let Some(ev) = st.pending.pop_front() {
-            return Some((Ok::<Event, Infallible>(ev), st));
-        }
-        if st.done {
-            return None;
-        }
-        if !st.started {
-            st.started = true;
-            let payload = json!({
-                "type": "response.created",
-                "response": {
-                    "id": st.resp_id,
-                    "object": "response",
-                    "created_at": st.created,
-                    "status": "in_progress",
-                    "model": st.model_name,
-                    "output": [],
-                }
-            });
-            return Some((
-                Ok(Event::default()
-                    .event("response.created")
-                    .data(payload.to_string())),
-                st,
-            ));
-        }
-        match st.rx.recv().await {
-            Some(Inkling2StreamEvent::Delta(StreamDelta::Thinking(t))) => {
-                let payload = json!({
-                    "type": "response.reasoning_summary_text.delta",
-                    "delta": t,
-                });
-                Some((
-                    Ok(Event::default()
-                        .event("response.reasoning_summary_text.delta")
-                        .data(payload.to_string())),
-                    st,
-                ))
-            }
-            Some(Inkling2StreamEvent::Delta(StreamDelta::Text(t))) => {
-                let payload = json!({
-                    "type": "response.output_text.delta",
-                    "delta": t,
-                });
-                Some((
-                    Ok(Event::default()
-                        .event("response.output_text.delta")
-                        .data(payload.to_string())),
-                    st,
-                ))
-            }
-            Some(Inkling2StreamEvent::Delta(StreamDelta::ToolCall(tc))) => {
-                let payload = json!({
-                    "type": "response.output_item.done",
-                    "item": {
-                        "id": tc.id,
-                        "call_id": tc.id,
-                        "type": "function_call",
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                    }
-                });
-                Some((
-                    Ok(Event::default()
-                        .event("response.output_item.done")
-                        .data(payload.to_string())),
-                    st,
-                ))
-            }
-            Some(Inkling2StreamEvent::Delta(_)) => Some((Ok(Event::default().comment("skip")), st)),
-            Some(Inkling2StreamEvent::Done(res)) => {
-                st.guard.mark_completed();
-                st.done = true;
-                let mut output = Vec::new();
-                if !res.text.is_empty() || res.tool_calls.is_empty() {
-                    output.push(json!({
-                        "id": new_id("msg"),
-                        "type": "message",
-                        "role": "assistant",
-                        "content": [{ "type": "output_text", "text": res.text }],
-                    }));
-                }
-                for tc in &res.tool_calls {
-                    output.push(json!({
-                        "id": tc.id,
-                        "call_id": tc.id,
-                        "type": "function_call",
-                        "name": tc.name,
-                        "arguments": tc.arguments,
-                    }));
-                }
-                let payload = json!({
-                    "type": "response.completed",
-                    "response": {
-                        "id": st.resp_id,
-                        "object": "response",
-                        "created_at": st.created,
-                        "status": "completed",
-                        "model": st.model_name,
-                        "output": output,
-                        "output_text": res.text,
-                        "usage": {
-                            "input_tokens": res.prompt_tokens,
-                            "output_tokens": res.completion_tokens,
-                            "total_tokens": res.prompt_tokens + res.completion_tokens,
-                        }
-                    }
-                });
-                Some((
-                    Ok(Event::default()
-                        .event("response.completed")
-                        .data(payload.to_string())),
-                    st,
-                ))
-            }
-            Some(Inkling2StreamEvent::Error(err)) => {
-                st.guard.mark_failed();
-                st.done = true;
-                let payload = json!({
-                    "type": "error",
-                    "error": { "type": err.kind, "message": err.message },
-                });
-                Some((
-                    Ok(Event::default().event("error").data(payload.to_string())),
-                    st,
-                ))
-            }
-            None => {
-                st.guard.mark_failed();
-                None
             }
         }
     });

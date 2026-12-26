@@ -5,7 +5,10 @@
 use std::{
     collections::VecDeque,
     convert::Infallible,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -22,9 +25,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tensa_inkling2::{
     ChatMessage, ChatRole, FinishReason, GenerationResult, MAX_CHAT_MESSAGES, MAX_TOOLS,
-    ReasoningEffort, StreamDelta, ToolDefinition, is_valid_tool_name,
+    ReasoningEffort, StreamDelta, ToolCallRecord, ToolDefinition, is_valid_tool_name,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use super::{
     Inkling2ApiError, Inkling2AppState, Inkling2ChatInput, Inkling2RequestGuard,
@@ -138,16 +141,15 @@ fn convert_anthropic_input(
         }
     }
     for m in messages {
-        let role = match m.role.as_str() {
-            "user" => ChatRole::User,
-            "assistant" => ChatRole::Assistant,
+        match m.role.as_str() {
+            "user" => push_anthropic_user_message(&m.content, &mut out_msgs)?,
+            "assistant" => push_anthropic_assistant_message(&m.content, &mut out_msgs)?,
             other => {
                 return Err(Inkling2ApiError::bad_request(format!(
                     "unsupported Anthropic role `{other}`"
                 )));
             }
-        };
-        out_msgs.push(ChatMessage::text(role, extract_text_content(&m.content)));
+        }
     }
     let mut out_tools = Vec::with_capacity(tools.len());
     for t in tools {
@@ -168,13 +170,137 @@ fn convert_anthropic_input(
     Ok((out_msgs, out_tools))
 }
 
+fn push_anthropic_user_message(
+    content: &Value,
+    out: &mut Vec<ChatMessage>,
+) -> Result<(), Inkling2ApiError> {
+    let Some(blocks) = content.as_array() else {
+        out.push(ChatMessage::text(
+            ChatRole::User,
+            extract_text_content(content),
+        ));
+        return Ok(());
+    };
+    let mut text_buf = String::new();
+    for block in blocks {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("text");
+        match kind {
+            "text" => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    text_buf.push_str(t);
+                }
+            }
+            "tool_result" => {
+                if !text_buf.is_empty() {
+                    out.push(ChatMessage::text(
+                        ChatRole::User,
+                        std::mem::take(&mut text_buf),
+                    ));
+                }
+                let call_id = block
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let result_text = block
+                    .get("content")
+                    .map(extract_text_content)
+                    .unwrap_or_default();
+                let mut tool_msg = ChatMessage::text(ChatRole::Tool, result_text);
+                tool_msg.tool_call_id = call_id;
+                out.push(tool_msg);
+            }
+            other => {
+                return Err(Inkling2ApiError::bad_request(format!(
+                    "unsupported Anthropic user content block type `{other}`"
+                )));
+            }
+        }
+    }
+    if !text_buf.is_empty() || blocks.is_empty() {
+        out.push(ChatMessage::text(ChatRole::User, text_buf));
+    }
+    Ok(())
+}
+
+fn push_anthropic_assistant_message(
+    content: &Value,
+    out: &mut Vec<ChatMessage>,
+) -> Result<(), Inkling2ApiError> {
+    let Some(blocks) = content.as_array() else {
+        out.push(ChatMessage::text(
+            ChatRole::Assistant,
+            extract_text_content(content),
+        ));
+        return Ok(());
+    };
+    let mut text_buf = String::new();
+    let mut thinking_buf = String::new();
+    let mut tool_calls = Vec::new();
+    for block in blocks {
+        let kind = block.get("type").and_then(Value::as_str).unwrap_or("text");
+        match kind {
+            "text" => {
+                if let Some(t) = block.get("text").and_then(Value::as_str) {
+                    text_buf.push_str(t);
+                }
+            }
+            "thinking" => {
+                if let Some(t) = block.get("thinking").and_then(Value::as_str) {
+                    thinking_buf.push_str(t);
+                }
+            }
+            "tool_use" => {
+                let name = block.get("name").and_then(Value::as_str).ok_or_else(|| {
+                    Inkling2ApiError::bad_request("tool_use block missing `name`")
+                })?;
+                if !is_valid_tool_name(name) {
+                    return Err(Inkling2ApiError::bad_request(format!(
+                        "invalid tool_use name {name:?}"
+                    )));
+                }
+                let args = block
+                    .get("input")
+                    .map_or_else(|| "{}".to_owned(), Value::to_string);
+                let mut rec = ToolCallRecord::new(name.to_owned(), args);
+                if let Some(id) = block.get("id").and_then(Value::as_str) {
+                    rec.id = id.to_owned();
+                }
+                tool_calls.push(rec);
+            }
+            other => {
+                return Err(Inkling2ApiError::bad_request(format!(
+                    "unsupported Anthropic assistant content block type `{other}`"
+                )));
+            }
+        }
+    }
+    let mut msg = ChatMessage::text(ChatRole::Assistant, text_buf);
+    if !thinking_buf.is_empty() {
+        msg.thinking = Some(thinking_buf);
+    }
+    msg.tool_calls = tool_calls;
+    out.push(msg);
+    Ok(())
+}
+
 fn parse_anthropic_thinking(
     cfg: Option<&AnthropicThinkingConfig>,
-) -> (ReasoningEffort, Option<usize>) {
+) -> Result<(ReasoningEffort, Option<usize>), Inkling2ApiError> {
     match cfg {
-        None => (ReasoningEffort::Medium, None),
-        Some(c) if c.kind.eq_ignore_ascii_case("disabled") => (ReasoningEffort::None, Some(0)),
-        Some(c) => (ReasoningEffort::High, c.budget_tokens),
+        None => Ok((ReasoningEffort::Medium, None)),
+        Some(c) if c.kind.eq_ignore_ascii_case("disabled") => Ok((ReasoningEffort::None, Some(0))),
+        Some(c) if c.kind.eq_ignore_ascii_case("enabled") => {
+            let effort = if c.budget_tokens == Some(0) {
+                ReasoningEffort::None
+            } else {
+                ReasoningEffort::High
+            };
+            Ok((effort, c.budget_tokens))
+        }
+        Some(c) => Err(Inkling2ApiError::bad_request(format!(
+            "invalid Anthropic thinking.type {:?} (expected `enabled` or `disabled`)",
+            c.kind
+        ))),
     }
 }
 
@@ -188,7 +314,7 @@ pub async fn handle_anthropic_messages(
     let session_id = session_from_headers(&headers);
     let (messages, tools) =
         convert_anthropic_input(req.system.as_ref(), &req.messages, &req.tools)?;
-    let (effort, budget) = parse_anthropic_thinking(req.thinking.as_ref());
+    let (effort, budget) = parse_anthropic_thinking(req.thinking.as_ref())?;
     let stops = parse_stop_spec(if req.stop_sequences.is_empty() {
         None
     } else {
@@ -213,33 +339,54 @@ pub async fn handle_anthropic_messages(
         keep_alive,
     };
     let cancel = Arc::new(AtomicBool::new(false));
+    let mut shutdown_rx = state.shutdown.subscribe();
     let mut guard = Inkling2RequestGuard::new(Arc::clone(&state.metrics), Arc::clone(&cancel));
 
     if req.stream {
-        match state.executor.generate_chat_stream(input, cancel).await {
-            Ok(rx) => return Ok(build_anthropic_sse(rx, new_id("msg"), model_name, guard)),
+        let rx = tokio::select! {
+            biased;
+            () = tensa_server::wait_shutdown_rx(&mut shutdown_rx) => {
+                cancel.store(true, Ordering::Release);
+                return Err(Inkling2ApiError::service_unavailable("server shutting down", 1));
+            }
+            res = state.executor.generate_chat_stream(input, Arc::clone(&cancel)) => match res {
+                Ok(rx) => rx,
+                Err(err) => {
+                    guard.mark_failed();
+                    return Err(err);
+                }
+            }
+        };
+        return Ok(build_anthropic_sse(
+            rx,
+            shutdown_rx,
+            new_id("msg"),
+            model_name,
+            guard,
+        ));
+    }
+
+    let res = tokio::select! {
+        biased;
+        () = tensa_server::wait_shutdown_rx(&mut shutdown_rx) => {
+            cancel.store(true, Ordering::Release);
+            return Err(Inkling2ApiError::service_unavailable("server shutting down", 1));
+        }
+        res = state.executor.generate_chat(input, Arc::clone(&cancel)) => match res {
+            Ok(res) => res,
             Err(err) => {
                 guard.mark_failed();
                 return Err(err);
             }
         }
-    }
-
-    match state.executor.generate_chat(input, cancel).await {
-        Ok(res) => {
-            guard.mark_completed();
-            Ok(Json(build_anthropic_json_response(
-                new_id("msg"),
-                &model_name,
-                &res,
-            ))
-            .into_response())
-        }
-        Err(err) => {
-            guard.mark_failed();
-            Err(err)
-        }
-    }
+    };
+    guard.mark_completed();
+    Ok(Json(build_anthropic_json_response(
+        new_id("msg"),
+        &model_name,
+        &res,
+    ))
+    .into_response())
 }
 
 fn build_anthropic_json_response(
@@ -255,8 +402,10 @@ fn build_anthropic_json_response(
         content.push(json!({ "type": "text", "text": res.text }));
     }
     for tc in &res.tool_calls {
-        let input_val: Value = serde_json::from_str(&tc.arguments)
-            .unwrap_or_else(|_| Value::String(tc.arguments.clone()));
+        let input_val: Value = match serde_json::from_str::<Value>(&tc.arguments) {
+            Ok(val @ Value::Object(_)) => val,
+            _ => json!({ "raw": tc.arguments }),
+        };
         content.push(json!({
             "type": "tool_use",
             "id": tc.id,
@@ -281,6 +430,7 @@ fn build_anthropic_json_response(
 
 fn build_anthropic_sse(
     rx: mpsc::Receiver<Inkling2StreamEvent>,
+    shutdown_rx: watch::Receiver<bool>,
     msg_id: String,
     model_name: String,
     guard: Inkling2RequestGuard,
@@ -294,6 +444,7 @@ fn build_anthropic_sse(
 
     struct State {
         rx: mpsc::Receiver<Inkling2StreamEvent>,
+        shutdown_rx: watch::Receiver<bool>,
         msg_id: String,
         model_name: String,
         guard: Inkling2RequestGuard,
@@ -306,6 +457,7 @@ fn build_anthropic_sse(
 
     let st = State {
         rx,
+        shutdown_rx,
         msg_id,
         model_name,
         guard,
@@ -357,7 +509,14 @@ fn build_anthropic_sse(
             ));
         }
 
-        match st.rx.recv().await {
+        let next_ev = tokio::select! {
+            biased;
+            () = tensa_server::wait_shutdown_rx(&mut st.shutdown_rx) => {
+                return None;
+            }
+            ev = st.rx.recv() => ev,
+        };
+        match next_ev {
             Some(Inkling2StreamEvent::Delta(StreamDelta::Thinking(chunk))) => {
                 let idx = match st.open {
                     OpenBlock::Thinking(i) => i,
@@ -479,7 +638,10 @@ fn build_anthropic_sse(
                                 "stop_reason": anthropic_stop_reason(res.finish_reason),
                                 "stop_sequence": Value::Null,
                             },
-                            "usage": { "output_tokens": res.completion_tokens },
+                            "usage": {
+                                "input_tokens": res.prompt_tokens,
+                                "output_tokens": res.completion_tokens,
+                            },
                         })
                         .to_string(),
                     ),
@@ -528,7 +690,7 @@ pub async fn handle_anthropic_count_tokens(
     let keep_alive = keep_alive_from_headers(&headers);
     let (messages, tools) =
         convert_anthropic_input(req.system.as_ref(), &req.messages, &req.tools)?;
-    let (effort, _) = parse_anthropic_thinking(req.thinking.as_ref());
+    let (effort, _) = parse_anthropic_thinking(req.thinking.as_ref())?;
     let count = state
         .executor
         .count_chat_tokens(messages, tools, effort, keep_alive)

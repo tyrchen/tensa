@@ -200,11 +200,25 @@ impl<B: Backend> Inkling2FaKernels<B> {
                 ),
             });
         }
+        let end_pos = (params.start_pos as usize).checked_add(t).ok_or_else(|| {
+            BackendError::InvalidArgs {
+                kernel: K,
+                reason: "start_pos + num_tokens overflow".to_owned(),
+            }
+        })?;
         if let Some(ref pt) = page_table {
-            if np == 0 {
+            let paged_cap = np
+                .checked_mul(ps)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "num_pages * page_size overflow".to_owned(),
+                })?;
+            if np == 0 || end_pos > paged_cap {
                 return Err(BackendError::InvalidArgs {
                     kernel: K,
-                    reason: "num_pages must be > 0 in paged mode".to_owned(),
+                    reason: format!(
+                        "paged append end_pos={end_pos} exceeds mapped capacity {paged_cap}"
+                    ),
                 });
             }
             check_len(K, "page_table", pt, checked_bytes(K, &[np], 4)?)?;
@@ -479,7 +493,11 @@ impl<B: Backend> Inkling2FaKernels<B> {
             params.kv_capacity as usize,
             params.group_size as usize,
         );
-        if !tensa_ops::is_valid_kv_rot_head_dim(hd) || gs == 0 || !hd.is_multiple_of(gs) {
+        if !tensa_ops::is_valid_kv_rot_head_dim(hd)
+            || gs < 2
+            || !gs.is_multiple_of(2)
+            || !hd.is_multiple_of(gs)
+        {
             return Err(BackendError::InvalidArgs {
                 kernel: K,
                 reason: format!("invalid Q4 head_dim={hd} / group_size={gs}"),
@@ -558,7 +576,11 @@ impl<B: Backend> Inkling2FaKernels<B> {
             params.num_splits as usize,
             params.group_size as usize,
         );
-        if !tensa_ops::is_valid_kv_rot_head_dim(hd) || gs == 0 || !hd.is_multiple_of(gs) {
+        if !tensa_ops::is_valid_kv_rot_head_dim(hd)
+            || gs < 2
+            || !gs.is_multiple_of(2)
+            || !hd.is_multiple_of(gs)
+        {
             return Err(BackendError::InvalidArgs {
                 kernel: K,
                 reason: format!("invalid Q4 head_dim={hd} / group_size={gs}"),

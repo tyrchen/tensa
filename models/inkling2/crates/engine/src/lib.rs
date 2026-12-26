@@ -25,7 +25,9 @@ pub use cache::{
     KV_PAGE_SIZE, KvPrecision, KvSlot, LoopedStateCache, SWA_RING_SLACK, SlotConvOffsets,
     estimate_cache_memory_bytes,
 };
-pub use chat::{Inkling2ChatModel, PREFILL_CHUNK_SIZE, SessionId};
+pub use chat::{
+    Inkling2ChatModel, PREFILL_CHUNK_SIZE, SessionId, count_chat_tokens_with_tokenizer,
+};
 pub use config::{Inkling2Config, Inkling2MtpConfig, Inkling2TextConfig, LoopConfig};
 pub use error::{Inkling2Error, Result};
 pub use fa_kernels::{
@@ -43,12 +45,13 @@ pub use protocol::{
     CTRL_IM_END, CTRL_IM_START, CTRL_TEXT, CTRL_THINKING, CTRL_TOOL_CALL, CTRL_TOOL_RESULT,
     ChannelParser, ChatMessage, ChatRole, FinishReason, GenerationOptions, GenerationResult,
     MAX_CHAT_MESSAGES, MAX_STOP_BYTES, MAX_STOP_SEQUENCES, MAX_TOOLS, NgramLoopBreaker,
-    ParserChannel, ReasoningEffort, StreamDelta, ToolCallRecord, ToolDefinition,
-    is_valid_tool_name, render_chat_prompt, sanitize_control_tokens,
+    ParserChannel, ReasoningEffort, StopSequenceFilter, StreamDelta, ToolCallRecord,
+    ToolDefinition, is_valid_tool_name, render_chat_prompt, sanitize_control_tokens,
 };
 pub use schedule::{
     CacheSlotIdx, LayerAttentionKind, LogicalStep, LoopedSchedule, PhysLayerIdx, VisitStepIdx,
 };
+pub use tokenizers::Tokenizer as Inkling2Tokenizer;
 pub use weights::{
     Inkling2SideWeights, Inkling2WeightBackend, LayerAttnNorms, LayerKvSConv, LayerSideWeights,
     LinearTag, OfficialMixedWeights,

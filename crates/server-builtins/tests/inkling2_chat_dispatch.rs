@@ -18,8 +18,8 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tensa_inkling2::{
-    ChatMessage, FinishReason, GenerationResult, ReasoningEffort, StreamDelta, ToolCallRecord,
-    ToolDefinition,
+    ChatMessage, ChatRole, FinishReason, GenerationResult, ReasoningEffort, StreamDelta,
+    ToolCallRecord, ToolDefinition,
 };
 use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
 use tensa_server::TensaServerState;
@@ -71,6 +71,7 @@ struct RecordedCall {
     effort: ReasoningEffort,
     tool_count: usize,
     message_count: usize,
+    messages: Vec<ChatMessage>,
 }
 
 #[derive(Debug)]
@@ -142,6 +143,7 @@ impl Inkling2Executor for MockInkling2Executor {
                 effort: input.options.reasoning_effort,
                 tool_count: input.tools.len(),
                 message_count: input.messages.len(),
+                messages: input.messages.clone(),
             });
         }
         let mode = self.mode;
@@ -169,6 +171,7 @@ impl Inkling2Executor for MockInkling2Executor {
                 effort: input.options.reasoning_effort,
                 tool_count: input.tools.len(),
                 message_count: input.messages.len(),
+                messages: input.messages.clone(),
             });
         }
         let mode = self.mode;
@@ -598,9 +601,10 @@ async fn test_should_propagate_429_overload_loop_detected_and_validation() -> Re
             .and_then(|v| v.to_str().ok()),
         Some("1")
     );
-    // 429 failure must NOT be miscounted as client disconnect cancellation.
+    // 429 failure must record failure (NOT client disconnect cancellation).
     let prom = metrics.render_prometheus();
     assert!(prom.contains("inkling2_requests_cancelled_total 0\n"));
+    assert!(prom.contains("inkling2_requests_failed_total 1\n"));
 
     // LoopDetected cleanly maps to "stop" / "end_turn"
     let (loop_router, _exec, _m, _d2) = build_router(MockMode::LoopDetected)?;
@@ -656,6 +660,160 @@ async fn test_should_propagate_429_overload_loop_detected_and_validation() -> Re
     )
     .await?;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Invalid Anthropic thinking.type -> 400
+    let (status, _) = send_json(
+        &loop_router,
+        "/v1/messages",
+        json!({
+            "model": "inkling2",
+            "max_tokens": 64,
+            "thinking": { "type": "bogus_mode" },
+            "messages": [{"role": "user", "content": "hi"}]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_preserve_anthropic_multiturn_blocks_and_responses_array_and_shutdown()
+-> Result<()> {
+    let dir = tempfile::tempdir().context("tempdir")?;
+    let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
+    let jobs = JobManager::new();
+    let artifacts = ArtifactStore::open(dir.path()).context("artifact store")?;
+    let state = TensaServerState::new(models, jobs, artifacts, "0.7.0-test");
+    let shutdown = state.shutdown_signal();
+    let metrics = Arc::new(Inkling2Metrics::new());
+    let exec = Arc::new(MockInkling2Executor::new(
+        Arc::clone(&metrics),
+        MockMode::Normal,
+    ));
+    let mut app = Inkling2AppState::with_executor(
+        "inkling2",
+        Arc::clone(&exec) as Arc<dyn Inkling2Executor>,
+        shutdown.clone(),
+    );
+    app.metrics = Arc::clone(&metrics);
+    let router = build_platform_router(state.with_inkling2_chat(app));
+
+    // P1-2: Anthropic multi-turn thinking + tool_use + tool_result preserved accurately
+    let (status, bytes) = send_json(
+        &router,
+        "/v1/messages",
+        json!({
+            "model": "inkling2",
+            "max_tokens": 128,
+            "stream": true,
+            "messages": [
+                {"role": "user", "content": "Weather in Tokyo?"},
+                {"role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "need weather tool"},
+                    {"type": "tool_use", "id": "toolu_1", "name": "get_weather", "input": {"city": "Tokyo"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_1", "content": "22C sunny"},
+                    {"type": "text", "text": "Summarize it"}
+                ]}
+            ]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let sse = String::from_utf8(bytes)?;
+    assert!(sse.contains("\"input_tokens\":30"));
+
+    // P2-4: OpenAI /v1/responses structured message array input
+    let (status, _) = send_json(
+        &router,
+        "/v1/responses",
+        json!({
+            "model": "inkling2",
+            "instructions": "Be terse",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "Hello array"}]}
+            ]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    {
+        let calls = exec.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        assert_eq!(calls.len(), 2);
+        // Anthropic call: user + assistant(thinking + tool_call) + tool(tool_result) + user(text)
+        let anth_msgs = &calls[0].messages;
+        assert_eq!(anth_msgs.len(), 4);
+        assert_eq!(anth_msgs[1].role, ChatRole::Assistant);
+        assert_eq!(anth_msgs[1].thinking.as_deref(), Some("need weather tool"));
+        assert_eq!(anth_msgs[1].tool_calls.len(), 1);
+        assert_eq!(anth_msgs[1].tool_calls[0].id, "toolu_1");
+        assert_eq!(anth_msgs[2].role, ChatRole::Tool);
+        assert_eq!(anth_msgs[2].tool_call_id.as_deref(), Some("toolu_1"));
+        assert_eq!(anth_msgs[2].content, "22C sunny");
+        assert_eq!(anth_msgs[3].role, ChatRole::User);
+        assert_eq!(anth_msgs[3].content, "Summarize it");
+
+        // Responses call: system + user("Hello array")
+        let resp_msgs = &calls[1].messages;
+        assert_eq!(resp_msgs.len(), 2);
+        assert_eq!(resp_msgs[0].role, ChatRole::System);
+        assert_eq!(resp_msgs[1].role, ChatRole::User);
+        assert_eq!(resp_msgs[1].content, "Hello array");
+    }
+
+    // P1-4: Host shutdown terminates in-flight SSE stream and trips cooperative cancellation
+    let dir2 = tempfile::tempdir().context("tempdir2")?;
+    let models2 = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
+    let state2 = TensaServerState::new(
+        models2,
+        JobManager::new(),
+        ArtifactStore::open(dir2.path()).context("artifact store 2")?,
+        "0.7.0-test",
+    );
+    let shutdown2 = state2.shutdown_signal();
+    let metrics2 = Arc::new(Inkling2Metrics::new());
+    let slow_exec = Arc::new(MockInkling2Executor::new(
+        Arc::clone(&metrics2),
+        MockMode::SlowStream,
+    ));
+    let mut app2 = Inkling2AppState::with_executor(
+        "inkling2",
+        Arc::clone(&slow_exec) as Arc<dyn Inkling2Executor>,
+        shutdown2.clone(),
+    );
+    app2.metrics = Arc::clone(&metrics2);
+    let slow_router = build_platform_router(state2.with_inkling2_chat(app2));
+
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "inkling2",
+                "messages": [{"role": "user", "content": "wait"}],
+                "stream": true
+            })
+            .to_string(),
+        ))?;
+    let resp = slow_router.clone().oneshot(req).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    shutdown2.trigger();
+    // Draining the body must terminate cleanly instead of hanging!
+    let _ = to_bytes(resp.into_body(), 1024 * 1024).await?;
+    let cancel = slow_exec
+        .last_cancel
+        .lock()
+        .map_err(|_| anyhow::anyhow!("poisoned"))?
+        .clone()
+        .context("cancel captured")?;
+    assert!(
+        cancel.load(Ordering::Acquire),
+        "host shutdown must cancel active SSE stream"
+    );
     Ok(())
 }
 

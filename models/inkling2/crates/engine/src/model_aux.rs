@@ -45,12 +45,13 @@ impl ForwardOutput {
             .unwrap_or(&[])
     }
 
-    /// Computes greedy argmax token ID over the last token's logits.
+    /// Computes greedy argmax token ID over the last token's finite logits.
     #[must_use]
     pub fn greedy_next_token(&self) -> Option<u32> {
         self.last_logits()
             .iter()
             .enumerate()
+            .filter(|(_, v)| v.is_finite())
             .max_by(|(_, a), (_, b)| a.total_cmp(b))
             .map(|(idx, _)| idx as u32)
     }

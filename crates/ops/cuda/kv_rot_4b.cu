@@ -96,7 +96,7 @@ TENSA_KERNEL tensa_kv_rot_quant_4b_bf16(
     const bf16_t* In,
     const uint* PageTable,
     unsigned char* PackedOut,
-    __half* MetaOut,
+    ushort* MetaOut,
     KvRotQuant4bParams p
 ) {
     __shared__ float tg[256];
@@ -107,7 +107,7 @@ TENSA_KERNEL tensa_kv_rot_quant_4b_bf16(
     uint D = p.head_dim;
     uint gs = p.group_size;
     if (kv_h >= p.n_kv_heads || t >= p.num_tokens || D < 16u || D > 256u || (D & (D - 1u)) != 0u
-        || gs == 0u || (D % gs) != 0u || p.capacity == 0u) {
+        || gs < 2u || (gs & 1u) != 0u || (D % gs) != 0u || p.capacity == 0u) {
         return;
     }
 
@@ -146,10 +146,10 @@ TENSA_KERNEL tensa_kv_rot_quant_4b_bf16(
         }
         float min_v = warp_min_f32(lo_v);
         float max_v = warp_max_f32(hi_v);
-        __half h_scale = __float2half((max_v - min_v) * (1.0f / 15.0f));
-        __half h_min = __float2half(min_v);
-        float q_scale = __half2float(h_scale);
-        float q_min = __half2float(h_min);
+        ushort h_scale = f32_to_f16((max_v - min_v) * (1.0f / 15.0f));
+        ushort h_min = f32_to_f16(min_v);
+        float q_scale = f16_to_f32(h_scale);
+        float q_min = f16_to_f32(h_min);
         float inv_scale = (q_scale > 1e-12f) ? (1.0f / q_scale) : 0.0f;
 
         if (lane == 0u) {
@@ -171,7 +171,7 @@ TENSA_KERNEL tensa_kv_rot_quant_4b_bf16(
 TENSA_KERNEL tensa_kv_rot_dequant_4b_bf16(
     TENSA_GRID_PARAM,
     const unsigned char* Packed,
-    const __half* Meta,
+    const ushort* Meta,
     bf16_t* Out,
     KvRotDequant4bParams p
 ) {
@@ -181,17 +181,17 @@ TENSA_KERNEL tensa_kv_rot_dequant_4b_bf16(
     uint D = p.head_dim;
     uint gs = p.group_size;
     if (row >= p.num_rows || D < 16u || D > 256u || (D & (D - 1u)) != 0u
-        || gs == 0u || (D % gs) != 0u) {
+        || gs < 2u || (gs & 1u) != 0u || (D % gs) != 0u) {
         return;
     }
 
     uint num_groups = D / gs;
     const unsigned char* pk = Packed + static_cast<ulong>(row) * (D >> 1u);
-    const __half* mt = Meta + static_cast<ulong>(row) * (num_groups * 2u);
+    const ushort* mt = Meta + static_cast<ulong>(row) * (num_groups * 2u);
     for (uint d = lane; d < D; d += 32u) {
         uint g = d / gs;
-        float sc = __half2float(mt[g * 2u]);
-        float mn = __half2float(mt[g * 2u + 1u]);
+        float sc = f16_to_f32(mt[g * 2u]);
+        float mn = f16_to_f32(mt[g * 2u + 1u]);
         unsigned char byte = pk[d >> 1u];
         uint q = ((d & 1u) == 0u) ? (byte & 0x0Fu) : ((byte >> 4u) & 0x0Fu);
         tg[d] = fmaf(static_cast<float>(q), sc, mn);

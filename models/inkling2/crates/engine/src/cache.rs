@@ -278,8 +278,10 @@ pub struct LoopedStateCache<B: Backend> {
     precision: KvPrecision,
     max_seq_len: usize,
     max_pages: usize,
+    swa_ring_cap: usize,
     committed_len: usize,
     checkpoint_len: Option<usize>,
+    checkpoint_swa_valid: bool,
 }
 
 impl<B: Backend> LoopedStateCache<B> {
@@ -424,8 +426,10 @@ impl<B: Backend> LoopedStateCache<B> {
             precision,
             max_seq_len,
             max_pages,
+            swa_ring_cap: ring_cap,
             committed_len: 0,
             checkpoint_len: None,
+            checkpoint_swa_valid: false,
         })
     }
 
@@ -474,6 +478,7 @@ impl<B: Backend> LoopedStateCache<B> {
         kernels: &Inkling2Kernels<B>,
         end_pos: usize,
     ) -> Result<()> {
+        self.check_swa_snapshot_wrap(end_pos);
         let needed_pages = end_pos.div_ceil(KV_PAGE_SIZE);
         if needed_pages > self.max_pages {
             return Err(Inkling2Error::InvalidArgs(format!(
@@ -683,6 +688,21 @@ impl<B: Backend> LoopedStateCache<B> {
         )
     }
 
+    /// Invalidates the SWA ring snapshot integrity flag whenever a write up to `new_end` wraps
+    /// over any token still inside the snapshot's live SWA window `[earliest_live, cp)`.
+    fn check_swa_snapshot_wrap(&mut self, new_end: usize) {
+        if let Some(cp) = self.checkpoint_len
+            && self.checkpoint_swa_valid
+            && self.swa_ring_cap < self.max_seq_len
+            && cp > 0
+        {
+            let earliest_live = cp.saturating_sub(self.geometry.swa_window);
+            if new_end > earliest_live.saturating_add(self.swa_ring_cap) {
+                self.checkpoint_swa_valid = false;
+            }
+        }
+    }
+
     pub(crate) fn commit_staging_and_advance(&mut self, delta: usize) -> Result<()> {
         let next = self
             .committed_len
@@ -694,6 +714,7 @@ impl<B: Backend> LoopedStateCache<B> {
                 self.max_seq_len
             )));
         }
+        self.check_swa_snapshot_wrap(next);
         std::mem::swap(&mut self.conv_active, &mut self.conv_staging);
         self.committed_len = next;
         Ok(())
@@ -715,6 +736,7 @@ impl<B: Backend> LoopedStateCache<B> {
                 self.max_seq_len
             )));
         }
+        self.check_swa_snapshot_wrap(next);
         self.committed_len = next;
         Ok(())
     }
@@ -739,6 +761,7 @@ impl<B: Backend> LoopedStateCache<B> {
             && cp > new_len
         {
             self.checkpoint_len = None;
+            self.checkpoint_swa_valid = false;
         }
         self.reclaim_pages_above(new_len)
     }
@@ -751,6 +774,7 @@ impl<B: Backend> LoopedStateCache<B> {
     /// Propagates GPU copy errors.
     pub fn snapshot(&mut self, dev: &B, kernels: &Inkling2Kernels<B>) -> Result<()> {
         self.checkpoint_len = None;
+        self.checkpoint_swa_valid = false;
         let total_floats = self.total_conv_bytes / 4;
         let mut batch = dev.begin_batch()?;
         kernels.copy_f32(
@@ -761,6 +785,7 @@ impl<B: Backend> LoopedStateCache<B> {
         )?;
         batch.commit_and_wait()?;
         self.checkpoint_len = Some(self.committed_len);
+        self.checkpoint_swa_valid = true;
         Ok(())
     }
 
@@ -769,11 +794,18 @@ impl<B: Backend> LoopedStateCache<B> {
     ///
     /// # Errors
     ///
-    /// Returns [`Inkling2Error::InvalidArgs`] when no snapshot exists, or propagates GPU errors.
+    /// Returns [`Inkling2Error::InvalidArgs`] when no snapshot exists or subsequent writes wrapped
+    /// past the SWA ring slack window (`SWA_RING_SLACK`), or propagates GPU errors.
     pub fn rollback_to_snapshot(&mut self, dev: &B, kernels: &Inkling2Kernels<B>) -> Result<()> {
         let saved_len = self.checkpoint_len.ok_or_else(|| {
             Inkling2Error::InvalidArgs("cannot rollback: no active cache snapshot".to_owned())
         })?;
+        if !self.checkpoint_swa_valid {
+            self.checkpoint_len = None;
+            return Err(Inkling2Error::InvalidArgs(
+                "cannot rollback: SWA ring buffer wrapped past snapshot slack".to_owned(),
+            ));
+        }
         let total_floats = self.total_conv_bytes / 4;
         let mut batch = dev.begin_batch()?;
         kernels.copy_f32(
@@ -797,6 +829,7 @@ impl<B: Backend> LoopedStateCache<B> {
     pub fn reset(&mut self, dev: &B) -> Result<()> {
         self.committed_len = 0;
         self.checkpoint_len = None;
+        self.checkpoint_swa_valid = false;
         self.reclaim_pages_above(0)?;
         dev.zero_buffer(&mut self.conv_active)?;
         dev.zero_buffer(&mut self.conv_staging)?;

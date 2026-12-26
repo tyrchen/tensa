@@ -327,9 +327,9 @@ TENSA_KERNEL inkling2_relbias_fa_q4_prefill(
     TENSA_GRID_PARAM,
     const bf16_t* QRot,
     const unsigned char* KPacked,
-    const __half* KMeta,
+    const ushort* KMeta,
     const unsigned char* VPacked,
-    const __half* VMeta,
+    const ushort* VMeta,
     const uint* PageTable,
     const bf16_t* R,
     const bf16_t* PRelT,
@@ -344,8 +344,9 @@ TENSA_KERNEL inkling2_relbias_fa_q4_prefill(
     uint qi = tgid.y * 4u + sgitg;
     uint D = p.head_dim;
     uint gs = p.group_size;
-    if (h >= p.n_heads || qi >= p.q_len || D < 16u || D > 256u || gs == 0u || (D % gs) != 0u
-        || p.n_kv_heads == 0u || p.n_heads < p.n_kv_heads || p.kv_capacity == 0u) {
+    if (h >= p.n_heads || qi >= p.q_len || D < 16u || D > 256u || gs < 2u || (gs & 1u) != 0u
+        || (D % gs) != 0u || p.n_kv_heads == 0u || p.n_heads < p.n_kv_heads
+        || p.kv_capacity == 0u) {
         return;
     }
 
@@ -374,14 +375,14 @@ TENSA_KERNEL inkling2_relbias_fa_q4_prefill(
         if (phys >= p.kv_capacity) continue;
         ulong row = static_cast<ulong>(phys) * p.n_kv_heads + kv_h;
         const unsigned char* kp = KPacked + row * half_d;
-        const __half* km = KMeta + row * meta_stride;
+        const ushort* km = KMeta + row * meta_stride;
 
         float qk = 0.0f;
         uint s = 0u;
         for (uint d = lane; d < D; d += 32u) {
             uint g = d / gs;
-            float sc = __half2float(km[g * 2u]);
-            float mn = __half2float(km[g * 2u + 1u]);
+            float sc = f16_to_f32(km[g * 2u]);
+            float mn = f16_to_f32(km[g * 2u + 1u]);
             unsigned char byte = kp[d >> 1u];
             uint qv = ((d & 1u) == 0u) ? (byte & 0x0Fu) : ((byte >> 4u) & 0x0Fu);
             qk = fmaf(q_reg[s++], fmaf(static_cast<float>(qv), sc, mn), qk);
@@ -405,12 +406,12 @@ TENSA_KERNEL inkling2_relbias_fa_q4_prefill(
         float beta = expf(score - m_new);
 
         const unsigned char* vp = VPacked + row * half_d;
-        const __half* vm = VMeta + row * meta_stride;
+        const ushort* vm = VMeta + row * meta_stride;
         uint vs = 0u;
         for (uint d = lane; d < D; d += 32u) {
             uint g = d / gs;
-            float sc = __half2float(vm[g * 2u]);
-            float mn = __half2float(vm[g * 2u + 1u]);
+            float sc = f16_to_f32(vm[g * 2u]);
+            float mn = f16_to_f32(vm[g * 2u + 1u]);
             unsigned char byte = vp[d >> 1u];
             uint qv = ((d & 1u) == 0u) ? (byte & 0x0Fu) : ((byte >> 4u) & 0x0Fu);
             o_acc[vs] = o_acc[vs] * alpha + fmaf(static_cast<float>(qv), sc, mn) * beta;
@@ -430,9 +431,9 @@ TENSA_KERNEL inkling2_relbias_fa_q4_decode_split(
     TENSA_GRID_PARAM,
     const bf16_t* QRot,
     const unsigned char* KPacked,
-    const __half* KMeta,
+    const ushort* KMeta,
     const unsigned char* VPacked,
-    const __half* VMeta,
+    const ushort* VMeta,
     const uint* PageTable,
     const bf16_t* R,
     const bf16_t* PRelT,
@@ -448,9 +449,9 @@ TENSA_KERNEL inkling2_relbias_fa_q4_decode_split(
     uint sp = tgid.y;
     uint D = p.head_dim;
     uint gs = p.group_size;
-    if (h >= p.n_heads || sp >= p.num_splits || D < 16u || D > 256u || gs == 0u || (D % gs) != 0u
-        || p.n_kv_heads == 0u || p.n_heads < p.n_kv_heads || p.kv_capacity == 0u
-        || p.num_splits == 0u) {
+    if (h >= p.n_heads || sp >= p.num_splits || D < 16u || D > 256u || gs < 2u || (gs & 1u) != 0u
+        || (D % gs) != 0u || p.n_kv_heads == 0u || p.n_heads < p.n_kv_heads
+        || p.kv_capacity == 0u || p.num_splits == 0u) {
         return;
     }
 
@@ -492,14 +493,14 @@ TENSA_KERNEL inkling2_relbias_fa_q4_decode_split(
         if (phys >= p.kv_capacity) continue;
         ulong row = static_cast<ulong>(phys) * p.n_kv_heads + kv_h;
         const unsigned char* kp = KPacked + row * half_d;
-        const __half* km = KMeta + row * meta_stride;
+        const ushort* km = KMeta + row * meta_stride;
 
         float qk = 0.0f;
         uint s = 0u;
         for (uint d = lane; d < D; d += 32u) {
             uint g = d / gs;
-            float sc = __half2float(km[g * 2u]);
-            float mn = __half2float(km[g * 2u + 1u]);
+            float sc = f16_to_f32(km[g * 2u]);
+            float mn = f16_to_f32(km[g * 2u + 1u]);
             unsigned char byte = kp[d >> 1u];
             uint qv = ((d & 1u) == 0u) ? (byte & 0x0Fu) : ((byte >> 4u) & 0x0Fu);
             qk = fmaf(q_reg[s++], fmaf(static_cast<float>(qv), sc, mn), qk);
@@ -523,12 +524,12 @@ TENSA_KERNEL inkling2_relbias_fa_q4_decode_split(
         float beta = expf(score - m_new);
 
         const unsigned char* vp = VPacked + row * half_d;
-        const __half* vm = VMeta + row * meta_stride;
+        const ushort* vm = VMeta + row * meta_stride;
         uint vs = 0u;
         for (uint d = lane; d < D; d += 32u) {
             uint g = d / gs;
-            float sc = __half2float(vm[g * 2u]);
-            float mn = __half2float(vm[g * 2u + 1u]);
+            float sc = f16_to_f32(vm[g * 2u]);
+            float mn = f16_to_f32(vm[g * 2u + 1u]);
             unsigned char byte = vp[d >> 1u];
             uint qv = ((d & 1u) == 0u) ? (byte & 0x0Fu) : ((byte >> 4u) & 0x0Fu);
             o_acc[vs] = o_acc[vs] * alpha + fmaf(static_cast<float>(qv), sc, mn) * beta;

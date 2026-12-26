@@ -192,7 +192,8 @@ impl<B: Backend> SharedKvRotOps<B> {
         if t == 0
             || nkv == 0
             || !is_valid_kv_rot_head_dim(hd)
-            || gs == 0
+            || gs < 2
+            || !gs.is_multiple_of(2)
             || !hd.is_multiple_of(gs)
             || cap == 0
         {
@@ -203,6 +204,12 @@ impl<B: Backend> SharedKvRotOps<B> {
                 ),
             });
         }
+        let end_pos = (params.start_pos as usize).checked_add(t).ok_or_else(|| {
+            BackendError::InvalidArgs {
+                kernel: K,
+                reason: "start_pos + num_tokens overflow".to_owned(),
+            }
+        })?;
         if (ps > 0) != page_table_u32.is_some() {
             return Err(BackendError::InvalidArgs {
                 kernel: K,
@@ -213,10 +220,18 @@ impl<B: Backend> SharedKvRotOps<B> {
             });
         }
         if let Some(ref pt) = page_table_u32 {
-            if np == 0 {
+            let paged_cap = np
+                .checked_mul(ps)
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: K,
+                    reason: "num_pages * page_size overflow".to_owned(),
+                })?;
+            if np == 0 || end_pos > paged_cap {
                 return Err(BackendError::InvalidArgs {
                     kernel: K,
-                    reason: "num_pages must be > 0 in paged mode".to_owned(),
+                    reason: format!(
+                        "paged write end_pos={end_pos} exceeds mapped capacity {paged_cap}"
+                    ),
                 });
             }
             check_len(K, "page_table_u32", pt, checked_bytes(K, &[np], 4)?)?;
@@ -265,7 +280,12 @@ impl<B: Backend> SharedKvRotOps<B> {
         let rows = params.num_rows as usize;
         let hd = params.head_dim as usize;
         let gs = params.group_size as usize;
-        if rows == 0 || !is_valid_kv_rot_head_dim(hd) || gs == 0 || !hd.is_multiple_of(gs) {
+        if rows == 0
+            || !is_valid_kv_rot_head_dim(hd)
+            || gs < 2
+            || !gs.is_multiple_of(2)
+            || !hd.is_multiple_of(gs)
+        {
             return Err(BackendError::InvalidArgs {
                 kernel: K,
                 reason: format!("invalid rot_dequant_4b params: rows={rows}, hd={hd}, gs={gs}"),
