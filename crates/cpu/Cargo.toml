@@ -26,6 +26,7 @@ tensa-core.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+safetensors.workspace = true
 tensa-conformance.workspace = true
 
 # Isolated low-level boundary crate for 256-byte aligned buffer allocation, typed view dispatch,

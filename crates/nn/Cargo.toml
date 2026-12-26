@@ -24,6 +24,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
+tempfile.workspace = true
 tensa-cpu.workspace = true
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]

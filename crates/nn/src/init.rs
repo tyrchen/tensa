@@ -150,17 +150,19 @@ pub fn orthogonal<B: PrimBackend>(
             .sqrt()
             .max(1e-12);
         for v in &mut cols_mat[j] {
-            *v = (*v / norm) * f64::from(gain);
+            *v /= norm;
         }
     }
+    let gain_f64 = f64::from(gain);
     let mut out = vec![0.0_f32; rows * cols];
     for r in 0..rows {
         for c in 0..cols {
-            out[r * cols + c] = if transposed {
-                cols_mat[r][c] as f32
+            let val = if transposed {
+                cols_mat[r][c]
             } else {
-                cols_mat[c][r] as f32
+                cols_mat[c][r]
             };
+            out[r * cols + c] = (val * gain_f64) as f32;
         }
     }
     Ok(Tensor::from_slice_f32(dev, &out, shape)?)

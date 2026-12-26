@@ -29,7 +29,11 @@ tracing.workspace = true
 tensa-metal.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+half.workspace = true
+image.workspace = true
 proptest.workspace = true
+tempfile.workspace = true
 
 [lints]
 workspace = true

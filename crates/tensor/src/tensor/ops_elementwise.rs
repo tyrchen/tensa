@@ -391,6 +391,11 @@ impl<B: PrimBackend> Tensor<B> {
     /// Propagates broadcast or device execution errors.
     pub fn masked_fill(&self, mask: &Self, value: f32) -> Result<Self> {
         let val_t = Self::from_slice_f32(&self.device, &[value], [1])?;
+        let val_t = if self.dtype == DType::F32 {
+            val_t
+        } else {
+            val_t.to_dtype(self.dtype)?
+        };
         val_t.where_cond(mask, self)
     }
 }

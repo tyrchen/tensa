@@ -53,7 +53,7 @@ pub fn size_class_bytes(len_bytes: usize) -> usize {
         return min.next_multiple_of(ARENA_ALIGN);
     }
     let pow = min.next_power_of_two();
-    let step = (pow >> 2).max(ARENA_ALIGN);
+    let step = (pow >> 3).max(ARENA_ALIGN);
     min.next_multiple_of(step)
 }
 

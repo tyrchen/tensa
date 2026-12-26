@@ -20,5 +20,17 @@ tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+fish-thinker.workspace = true
+half.workspace = true
+qwen4-rs-backend.workspace = true
+safetensors.workspace = true
+tempfile.workspace = true
+tensa-core.workspace = true
+tokenizers.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tensa-metal.workspace = true
+
 [lints]
 workspace = true

@@ -307,7 +307,7 @@ impl DuplexSession {
         if self.phase == DuplexPhase::AssistantSpeaking {
             self.announce_response_if_needed(&mut actions);
             // Emit first burst promptly when playout starts.
-            if self.playout.total_played_samples_24k() == 0 {
+            if self.playout.turn_played_samples_24k() == 0 {
                 self.flush_playout(1920, &mut actions);
             }
         }

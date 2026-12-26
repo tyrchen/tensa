@@ -232,13 +232,30 @@ impl<B: PrimBackend> Module<B> for BatchNorm<B> {
     }
 
     fn load_buffers(&self, prefix: &str, state: &StateDict<B>) -> Result<()> {
-        if let Some(rm) = state.get(&join_prefix(prefix, "running_mean")) {
+        let expected = self.weight.shape();
+        let rm_key = join_prefix(prefix, "running_mean");
+        if let Some(rm) = state.get(&rm_key) {
+            if rm.dims() != expected.dims() {
+                return Err(crate::NnError::InvalidModule(format!(
+                    "state_dict buffer shape mismatch for '{rm_key}': expected {:?}, got {:?}",
+                    expected.dims(),
+                    rm.dims()
+                )));
+            }
             *self
                 .running_mean
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = rm.clone();
         }
-        if let Some(rv) = state.get(&join_prefix(prefix, "running_var")) {
+        let rv_key = join_prefix(prefix, "running_var");
+        if let Some(rv) = state.get(&rv_key) {
+            if rv.dims() != expected.dims() {
+                return Err(crate::NnError::InvalidModule(format!(
+                    "state_dict buffer shape mismatch for '{rv_key}': expected {:?}, got {:?}",
+                    expected.dims(),
+                    rv.dims()
+                )));
+            }
             *self
                 .running_var
                 .lock()

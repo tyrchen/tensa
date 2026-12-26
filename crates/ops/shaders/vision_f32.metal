@@ -39,7 +39,7 @@ inline float vision_apply_act(float v, uint act_mode) {
     if (act_mode == 1u) return vision_silu_f32(v);
     if (act_mode == 2u) return max(v, 0.0f);
     if (act_mode == 3u) return vision_sigmoid_f32(v);
-    if (act_mode == 4u) return tanh(v);
+    if (act_mode == 4u) return tanh(clamp(v, -15.0f, 15.0f));
     return v;
 }
 

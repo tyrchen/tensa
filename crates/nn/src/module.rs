@@ -234,6 +234,17 @@ pub trait Module<B: PrimBackend>: fmt::Debug {
     fn load_state_dict(&self, state: &StateDict<B>, strict: bool) -> Result<()> {
         let mut params = BTreeMap::new();
         self.named_parameters("", &mut params);
+        if strict {
+            let mut bufs = BTreeMap::new();
+            self.named_buffers("", &mut bufs);
+            for key in state.keys() {
+                if !params.contains_key(key) && !bufs.contains_key(key) {
+                    return Err(NnError::InvalidModule(format!(
+                        "unexpected key '{key}' in state_dict"
+                    )));
+                }
+            }
+        }
         for (name, param) in params {
             match state.get(&name) {
                 Some(src) => {

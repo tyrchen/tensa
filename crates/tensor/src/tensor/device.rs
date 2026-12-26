@@ -28,6 +28,7 @@ pub struct Device<B: Backend> {
     pub(crate) allocator: CachingAllocator<B>,
     rng: Arc<Mutex<PhiloxState>>,
     queue: Arc<Mutex<Vec<QueuedPrim<B>>>>,
+    flush_lock: Arc<Mutex<()>>,
     use_batching: bool,
     pub(crate) placement: Placement,
 }
@@ -40,6 +41,7 @@ impl<B: Backend> Clone for Device<B> {
             allocator: self.allocator.clone(),
             rng: Arc::clone(&self.rng),
             queue: Arc::clone(&self.queue),
+            flush_lock: Arc::clone(&self.flush_lock),
             use_batching: self.use_batching,
             placement: self.placement,
         }
@@ -77,6 +79,7 @@ impl<B: PrimBackend> Device<B> {
             allocator,
             rng: Arc::new(Mutex::new(PhiloxState::new(0))),
             queue: Arc::new(Mutex::new(Vec::with_capacity(MAX_QUEUED_GPU_OPS))),
+            flush_lock: Arc::new(Mutex::new(())),
             use_batching,
             placement,
         })
@@ -92,6 +95,12 @@ impl<B: PrimBackend> Device<B> {
         if !self.use_batching {
             return Ok(());
         }
+        // Serialize flush execution so a thread observing an empty queue never returns
+        // before another thread's already-drained GPU batch completes `commit_and_wait()`.
+        let _flush_guard = self
+            .flush_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ops = {
             let mut guard = self
                 .queue

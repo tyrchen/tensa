@@ -118,6 +118,41 @@ pub fn decode_audio_file(path: &Path) -> Result<Vec<f32>, CoreError> {
 /// # Errors
 /// Returns [`CoreError::AudioDecode`] on unsupported or corrupt audio streams.
 pub fn decode_audio_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<Vec<f32>, CoreError> {
+    // Reject RIFF/WAVE inputs with `sample_rate == 0` up front before symphonia panics
+    // constructing a zero-denominator `TimeBase`.
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+        let mut pos = 12_usize;
+        while pos + 8 <= bytes.len() {
+            let chunk_id = &bytes[pos..pos + 4];
+            let chunk_size = u32::from_le_bytes([
+                bytes[pos + 4],
+                bytes[pos + 5],
+                bytes[pos + 6],
+                bytes[pos + 7],
+            ]) as usize;
+            let data_start = pos + 8;
+            if chunk_id == b"fmt " && data_start + 8 <= bytes.len() {
+                let sr = u32::from_le_bytes([
+                    bytes[data_start + 4],
+                    bytes[data_start + 5],
+                    bytes[data_start + 6],
+                    bytes[data_start + 7],
+                ]);
+                if sr == 0 {
+                    return Err(CoreError::AudioDecode(
+                        "invalid WAV header: sample_rate must be non-zero".to_owned(),
+                    ));
+                }
+                break;
+            }
+            let padded = chunk_size.saturating_add(chunk_size & 1);
+            let Some(next) = data_start.checked_add(padded) else {
+                break;
+            };
+            pos = next;
+        }
+    }
+
     let owned = bytes.to_vec();
     let cursor = Cursor::new(owned);
     let mss = MediaSourceStream::new(Box::new(cursor), Default::default());
@@ -145,6 +180,11 @@ pub fn decode_audio_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<Vec<f3
     let src_rate = codec_params
         .sample_rate
         .ok_or_else(|| CoreError::AudioDecode("missing sample rate in audio stream".to_owned()))?;
+    if src_rate == 0 {
+        return Err(CoreError::AudioDecode(
+            "invalid audio stream: sample_rate must be non-zero".to_owned(),
+        ));
+    }
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&codec_params, &DecoderOptions::default())
@@ -224,6 +264,9 @@ pub fn decode_audio_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<Vec<f3
 /// filter (Lanczos-16 kernel) to avoid high-frequency aliasing into Mel bins.
 #[must_use]
 pub fn resample_to_16k(samples: &[f32], src_rate: u32) -> Vec<f32> {
+    if src_rate == 0 {
+        return Vec::new();
+    }
     if src_rate == SAMPLE_RATE || samples.is_empty() {
         return samples.to_vec();
     }

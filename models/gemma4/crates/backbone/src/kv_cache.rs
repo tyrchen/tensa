@@ -282,6 +282,9 @@ impl<B: Backend> KvCache<B> {
         } else {
             None
         };
+        // Keep replaced buffers alive until after `commit_and_wait()` so uncommitted
+        // `scatter_rows` commands never read freed/unresident GPU memory (Metal 4 & CUDA).
+        let mut old_keepalive = Vec::new();
 
         for l in 0..self.k.len() {
             if self.layer_types[l] != LayerAttentionType::FullAttention {
@@ -314,12 +317,15 @@ impl<B: Backend> KvCache<B> {
                     0,
                 )?;
             }
-            self.k[l] = new_k;
-            self.v[l] = new_v;
+            let old_k = std::mem::replace(&mut self.k[l], new_k);
+            let old_v = std::mem::replace(&mut self.v[l], new_v);
+            old_keepalive.push(old_k);
+            old_keepalive.push(old_v);
         }
         if let Some(b) = batch {
             b.commit_and_wait()?;
         }
+        drop(old_keepalive);
         self.full_capacity = next_cap;
         Ok(())
     }

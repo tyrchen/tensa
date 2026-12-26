@@ -140,7 +140,7 @@ pub fn layer_norm<B: PrimBackend>(
         let x_req = x.requires_grad();
         let w_req = weight.is_some_and(Variable::requires_grad);
         Arc::new(GradNode::new("layer_norm", inputs, move |g_out| {
-            if g_out.requires_grad() {
+            if is_grad_enabled() {
                 // Exact higher-order fallback
                 let m = x_v.mean_dim(-1, true)?;
                 let centered = x_v.sub(&m)?;
@@ -278,7 +278,7 @@ pub fn rms_norm<B: PrimBackend>(
         let x_req = x.requires_grad();
         let w_req = weight.is_some_and(Variable::requires_grad);
         Arc::new(GradNode::new("rms_norm", inputs, move |g_out| {
-            if g_out.requires_grad() {
+            if is_grad_enabled() {
                 let inv = x_v.square()?.mean_dim(-1, true)?.add_scalar(eps)?.rsqrt()?;
                 let g_hat = match &w_v {
                     Some(w) => g_out.mul(w)?,
@@ -340,7 +340,7 @@ pub fn swiglu<B: PrimBackend>(gate: &Variable<B>, up: &Variable<B>) -> Result<Va
             "swiglu",
             vec![gate.clone(), up.clone()],
             move |dy| {
-                if dy.requires_grad() {
+                if is_grad_enabled() {
                     let s = g_v.sigmoid()?;
                     let silu_g = g_v.mul(&s)?;
                     let dg = g_req

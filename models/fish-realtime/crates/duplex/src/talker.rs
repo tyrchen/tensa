@@ -54,6 +54,7 @@ pub struct PlayoutSynchronizer {
     queue: VecDeque<QueuedUtterance>,
     heard_sentences: Vec<String>,
     total_played_samples_24k: u64,
+    turn_played_samples_24k: u64,
 }
 
 impl PlayoutSynchronizer {
@@ -106,6 +107,7 @@ impl PlayoutSynchronizer {
             }
             front.played_samples += take;
             self.total_played_samples_24k += take as u64;
+            self.turn_played_samples_24k += take as u64;
             remaining -= take;
 
             if front.samples_24k.is_empty()
@@ -133,6 +135,7 @@ impl PlayoutSynchronizer {
             parts.push(prefix);
         }
         self.queue.clear();
+        self.turn_played_samples_24k = 0;
         parts.join(" ")
     }
 
@@ -144,6 +147,7 @@ impl PlayoutSynchronizer {
                 parts.push(u.text);
             }
         }
+        self.turn_played_samples_24k = 0;
         parts.join(" ")
     }
 
@@ -152,12 +156,19 @@ impl PlayoutSynchronizer {
     pub fn discard_all(&mut self) {
         self.queue.clear();
         self.heard_sentences.clear();
+        self.turn_played_samples_24k = 0;
     }
 
     /// Total 24 kHz samples played to the caller across this session.
     #[must_use]
     pub const fn total_played_samples_24k(&self) -> u64 {
         self.total_played_samples_24k
+    }
+
+    /// 24 kHz samples played during the current assistant turn (resets per turn).
+    #[must_use]
+    pub const fn turn_played_samples_24k(&self) -> u64 {
+        self.turn_played_samples_24k
     }
 }
 

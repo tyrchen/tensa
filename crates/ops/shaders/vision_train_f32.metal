@@ -35,7 +35,7 @@ inline float vt_act_deriv_f32(float x, uint act_mode) {
         return s * (1.0f - s);
     }
     if (act_mode == 4u) {
-        float t = tanh(x);
+        float t = tanh(clamp(x, -15.0f, 15.0f));
         return 1.0f - t * t;
     }
     return 1.0f;

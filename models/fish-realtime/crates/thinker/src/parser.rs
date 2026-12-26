@@ -45,6 +45,7 @@ pub struct ThinkerStreamParser {
     buf: String,
     tool_buf: String,
     tool_closed_by_function_tag: bool,
+    strip_leading_newlines: bool,
 }
 
 impl Default for ThinkerStreamParser {
@@ -80,6 +81,7 @@ impl ThinkerStreamParser {
             buf: String::new(),
             tool_buf: String::new(),
             tool_closed_by_function_tag: false,
+            strip_leading_newlines: false,
         }
     }
 
@@ -99,6 +101,20 @@ impl ThinkerStreamParser {
         loop {
             match self.mode {
                 ParserMode::Speak => {
+                    if self.strip_leading_newlines {
+                        let trimmed = self
+                            .buf
+                            .find(|c: char| c != '\n' && c != '\r')
+                            .unwrap_or(self.buf.len());
+                        if trimmed > 0 {
+                            self.buf.drain(..trimmed);
+                        }
+                        if !self.buf.is_empty() || eof {
+                            self.strip_leading_newlines = false;
+                        } else {
+                            break;
+                        }
+                    }
                     if let Some((pos, tag, next_mode, keep_tag)) = find_earliest_open(&self.buf) {
                         if pos > 0 {
                             events.push(ThinkerStreamEvent::SpeakDelta(self.buf[..pos].to_owned()));
@@ -136,14 +152,9 @@ impl ThinkerStreamParser {
                             ));
                         }
                         self.buf.drain(..pos + CLOSE_THINK.len());
-                        // Trim leading newlines immediately after `</think>` (matches rawtext.py).
-                        let trimmed_start = self
-                            .buf
-                            .find(|c: char| c != '\n' && c != '\r')
-                            .unwrap_or(self.buf.len());
-                        if trimmed_start > 0 && (trimmed_start < self.buf.len() || eof) {
-                            self.buf.drain(..trimmed_start);
-                        }
+                        // Trim leading newlines immediately after `</think>` across chunk
+                        // boundaries so 1-char streaming matches batch parsing identically.
+                        self.strip_leading_newlines = true;
                         self.mode = ParserMode::Speak;
                         continue;
                     }

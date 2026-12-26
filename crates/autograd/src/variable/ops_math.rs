@@ -183,7 +183,7 @@ impl<B: PrimBackend> Variable<B> {
         let x = self.clone();
         let gnode = should_record(&[self]).then(|| {
             Arc::new(GradNode::new("silu", vec![self.clone()], move |g| {
-                if !g.requires_grad() {
+                if !crate::is_grad_enabled() {
                     return Ok(vec![Some(Self::constant(g.data().silu_bwd(x.data())?))]);
                 }
                 let s = x.sigmoid()?;
@@ -204,7 +204,7 @@ impl<B: PrimBackend> Variable<B> {
         let x = self.clone();
         let gnode = should_record(&[self]).then(|| {
             Arc::new(GradNode::new("gelu", vec![self.clone()], move |g| {
-                if !g.requires_grad() {
+                if !crate::is_grad_enabled() {
                     return Ok(vec![Some(Self::constant(g.data().gelu_bwd(x.data())?))]);
                 }
                 const C: f32 = 0.797_884_6;

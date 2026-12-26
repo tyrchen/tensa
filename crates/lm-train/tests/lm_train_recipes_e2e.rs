@@ -30,7 +30,6 @@
 )]
 
 use std::{
-    collections::BTreeMap,
     fs,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
@@ -2402,8 +2401,10 @@ fn e2e_30_lora_sft_cpu_vs_metal_numerical_parity() {
             st_c.mean_nll,
             st_g.mean_nll
         );
-        let grads_c: BTreeMap<String, Vec<f32>> = tr_cpu.read_lora_grads().unwrap();
-        let grads_g: BTreeMap<String, Vec<f32>> = tr_gpu.read_lora_grads().unwrap();
+        let grads_c: std::collections::BTreeMap<String, Vec<f32>> =
+            tr_cpu.read_lora_grads().unwrap();
+        let grads_g: std::collections::BTreeMap<String, Vec<f32>> =
+            tr_gpu.read_lora_grads().unwrap();
         assert_eq!(grads_c.len(), grads_g.len());
         for (k, gc) in &grads_c {
             let gg = &grads_g[k];

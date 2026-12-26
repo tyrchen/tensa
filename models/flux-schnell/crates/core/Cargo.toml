@@ -28,6 +28,10 @@ tracing.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tensa-cpu.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tensa-metal.workspace = true
 
 [lints]
 workspace = true

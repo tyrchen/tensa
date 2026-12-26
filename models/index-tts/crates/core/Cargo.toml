@@ -46,8 +46,10 @@ tensa-metal.workspace = true
 [dev-dependencies]
 approx.workspace = true
 criterion.workspace = true
+index-tts-rs-director.workspace = true
 proptest.workspace = true
 rstest.workspace = true
+secrecy.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
 
