@@ -317,6 +317,14 @@ pub struct SpecLossParams {
     pub loss_weight: f32,
     /// Number of STFT resolutions.
     pub n_res: f32,
+    /// Minimum linear Mel clamp before `ln` (`<= 0.0` defaults to `1e-5`).
+    pub mel_min: f32,
+    /// Reserved alignment padding.
+    pub _pad0: u32,
+    /// Reserved alignment padding.
+    pub _pad1: u32,
+    /// Reserved alignment padding.
+    pub _pad2: u32,
 }
 
 /// `#[repr(C)]` parameters for 4D NHWC <-> NCHW layout transpose.

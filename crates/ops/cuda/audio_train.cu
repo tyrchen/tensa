@@ -1072,7 +1072,7 @@ extern "C" __global__ void audio_spec_mag_bwd_f32(
 
 // 8. Zero-Sync Fused Training, Layout & Discriminator Kernels
 struct MelCropParams { uint batch, n_frames, t_out, n_mel; float min_val; uint _p0, _p1, _p2; };
-struct SpecLossParams { uint mag_len, mel_len; float loss_weight, n_res; };
+struct SpecLossParams { uint mag_len, mel_len; float loss_weight, n_res, mel_min; uint _pad0, _pad1, _pad2; };
 struct Layout4dParams { uint batch, c, h, w; };
 struct PowerSpecParams { uint batch, n_frames, n_freq; float eps, scale; uint _p0, _p1, _p2; };
 struct Pad1dParams { uint batch, wav_len, out_len, _p0; };
@@ -1125,9 +1125,10 @@ extern "C" __global__ void audio_spec_stats_f32(
         float la = fabsf(logf(fmaxf(mp, 1e-4f)) - logf(fmaxf(mg, 1e-4f)));
         float y3 = la - lmag_c; float t3 = lmag + y3; lmag_c = (t3 - lmag) - y3; lmag = t3;
     }
+    float mel_min = (p.mel_min > 0.0f) ? p.mel_min : 1e-5f;
     float lmel = 0.0f, lmel_c = 0.0f;
     for (uint i = tid; i < p.mel_len; i += 256) {
-        float la = fabsf(logf(fmaxf(ml_p[i], 1e-5f)) - logf(fmaxf(ml_g[i], 1e-5f)));
+        float la = fabsf(logf(fmaxf(ml_p[i], mel_min)) - logf(fmaxf(ml_g[i], mel_min)));
         float y4 = la - lmel_c; float t4 = lmel + y4; lmel_c = (t4 - lmel) - y4; lmel = t4;
     }
     lmag = audio_warp_sum(lmag); dsq = audio_warp_sum(dsq); gsq = audio_warp_sum(gsq); lmel = audio_warp_sum(lmel);
@@ -1169,9 +1170,10 @@ extern "C" __global__ void audio_spec_grad_mel_f32(
     const float* ml_p, const float* ml_g, float* d_ml, SpecLossParams p
 ) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.mel_len) return;
+    float mel_min = (p.mel_min > 0.0f) ? p.mel_min : 1e-5f;
     float mp = ml_p[i];
-    if (mp >= 1e-5f) {
-        float diff = logf(mp) - logf(fmaxf(ml_g[i], 1e-5f));
+    if (mp >= mel_min) {
+        float diff = logf(mp) - logf(fmaxf(ml_g[i], mel_min));
         float sgn = (diff > 0.0f) ? 1.0f : ((diff < 0.0f) ? -1.0f : 0.0f);
         d_ml[i] = (p.loss_weight / (p.n_res * (float)p.mel_len)) * sgn / mp;
     } else {
@@ -1348,8 +1350,9 @@ extern "C" __global__ void audio_spec_stats_p1_f32(
         dsq = fmaf(d, d, dsq); gsq = fmaf(mg, mg, gsq);
         lmag += fabsf(logf(fmaxf(mp, 1e-4f)) - logf(fmaxf(mg, 1e-4f)));
     }
+    float mel_min = (p.mel_min > 0.0f) ? p.mel_min : 1e-5f;
     for (uint i = idx0; i < p.mel_len; i += stride) {
-        lmel += fabsf(logf(fmaxf(ml_p[i], 1e-5f)) - logf(fmaxf(ml_g[i], 1e-5f)));
+        lmel += fabsf(logf(fmaxf(ml_p[i], mel_min)) - logf(fmaxf(ml_g[i], mel_min)));
     }
     lmag = audio_warp_sum(lmag); dsq = audio_warp_sum(dsq); gsq = audio_warp_sum(gsq); lmel = audio_warp_sum(lmel);
     __shared__ float s0[8], s1[8], s2[8], s3[8];
@@ -2484,15 +2487,18 @@ extern "C" __global__ void audio_snake1d_bwd_dalpha_f32(
     uint c = blockIdx.x, tid = threadIdx.x;
     if (c >= p.cols) return;
     float raw_u = log_alpha[c];
-    bool clamped = (raw_u <= -p.eps) || (raw_u >= p.eps);
-    float u = fminf(fmaxf(raw_u, -p.eps), p.eps);
-    float a = expf(u), inv_a = 1.0f / a;
+    bool is_log = p.eps > 0.0f;
+    bool clamped = is_log && ((raw_u <= -p.eps) || (raw_u >= p.eps));
+    float a = is_log ? expf(fminf(fmaxf(raw_u, -p.eps), p.eps)) : raw_u;
+    float inv_a = (fabsf(a) > 1e-7f) ? (1.0f / a) : 0.0f;
     float acc = 0.0f;
-    if (!clamped) {
+    if (!clamped && fabsf(a) > 1e-7f) {
         for (uint r = tid; r < p.rows; r += 256) {
             unsigned long long idx = (unsigned long long)r * p.cols + c;
             float xv = x[idx], s = sinf(a * xv);
-            acc = fmaf(dy[idx], xv * sinf(2.0f * a * xv) - (s * s) * inv_a, acc);
+            float deriv = xv * sinf(2.0f * a * xv) - (s * s) * inv_a;
+            if (!is_log) deriv *= inv_a;
+            acc = fmaf(dy[idx], deriv, acc);
         }
     }
     __shared__ float sdata[256];

@@ -1896,6 +1896,10 @@ struct SpecLossParams {
     uint mel_len;
     float loss_weight;
     float n_res;
+    float mel_min;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
 };
 
 struct Layout4dParams {
@@ -2016,9 +2020,10 @@ kernel void audio_spec_stats_f32(
         float la = fabs(log(max(mp, 1e-4f)) - log(max(mg, 1e-4f)));
         float y3 = la - lmag_c; float t3 = lmag + y3; lmag_c = (t3 - lmag) - y3; lmag = t3;
     }
+    float mel_min = (p.mel_min > 0.0f) ? p.mel_min : 1e-5f;
     float lmel = 0.0f, lmel_c = 0.0f;
     for (uint i = tid; i < p.mel_len; i += 256) {
-        float la = fabs(log(max(ml_p[i], 1e-5f)) - log(max(ml_g[i], 1e-5f)));
+        float la = fabs(log(max(ml_p[i], mel_min)) - log(max(ml_g[i], mel_min)));
         float y4 = la - lmel_c; float t4 = lmel + y4; lmel_c = (t4 - lmel) - y4; lmel = t4;
     }
     lmag = simd_sum(lmag);
@@ -2087,9 +2092,10 @@ kernel void audio_spec_grad_mel_f32(
     uint gid [[thread_position_in_grid]]
 ) {
     if (gid >= p.mel_len) return;
+    float mel_min = (p.mel_min > 0.0f) ? p.mel_min : 1e-5f;
     float mp = ml_p[gid];
-    if (mp >= 1e-5f) {
-        float diff = log(mp) - log(max(ml_g[gid], 1e-5f));
+    if (mp >= mel_min) {
+        float diff = log(mp) - log(max(ml_g[gid], mel_min));
         float sgn = (diff > 0.0f) ? 1.0f : ((diff < 0.0f) ? -1.0f : 0.0f);
         d_ml[gid] = (p.loss_weight / (p.n_res * float(p.mel_len))) * sgn / mp;
     } else {
@@ -2448,8 +2454,9 @@ kernel void audio_spec_stats_p1_f32(
         gsq = fma(mg, mg, gsq);
         lmag += fabs(log(max(mp, 1e-4f)) - log(max(mg, 1e-4f)));
     }
+    float mel_min = (p.mel_min > 0.0f) ? p.mel_min : 1e-5f;
     for (uint i = idx0; i < p.mel_len; i += stride) {
-        lmel += fabs(log(max(ml_p[i], 1e-5f)) - log(max(ml_g[i], 1e-5f)));
+        lmel += fabs(log(max(ml_p[i], mel_min)) - log(max(ml_g[i], mel_min)));
     }
     lmag = simd_sum(lmag);
     dsq = simd_sum(dsq);

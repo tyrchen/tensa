@@ -313,4 +313,47 @@ fn test_should_run_spectral_and_combined_disc_steps_on_metal() {
              diff={diff:.6e} (tol={tol:.6e})"
         );
     }
+
+    // 4. Custom MelConfig.min_val must match in both forward clamp and backward gradient: with a
+    //    large clamp (min_val = 100.0) and small waveforms, forward loss is 0.0 and backward
+    //    gradient must also be identically 0.0.
+    let mut high_clamp = tensa_audio_train::MelConfig::speech_24k();
+    high_clamp.min_val = 100.0;
+    let mel_hc = GpuMelExtractor::with_config(dev.as_ref(), high_clamp).unwrap();
+    let ws_hc_p = mel_hc.alloc_workspace(dev.as_ref(), 1, wlen).unwrap();
+    let ws_hc_g = mel_hc.alloc_workspace(dev.as_ref(), 1, wlen).unwrap();
+    let quiet_p = dev.buffer_from_slice(&vec![0.001f32; wlen]).unwrap();
+    let quiet_g = dev.buffer_from_slice(&vec![0.002f32; wlen]).unwrap();
+    let dwav_hc = dev.buffer_from_slice(&vec![1.0f32; wlen]).unwrap();
+    {
+        let mut enc = dev.begin_batch().unwrap();
+        mel_hc
+            .encode_extract(&mut enc, &audio, quiet_p.view(), &ws_hc_p)
+            .unwrap();
+        mel_hc
+            .encode_extract(&mut enc, &audio, quiet_g.view(), &ws_hc_g)
+            .unwrap();
+        mel_hc
+            .encode_mel_l1_from_ws(
+                &mut enc,
+                &audio,
+                &ws_hc_p,
+                &ws_hc_g,
+                dwav_hc.view(),
+                1.0,
+                0.0,
+            )
+            .unwrap();
+        enc.commit_and_wait().unwrap();
+    }
+    let loss_hc = ws_hc_p.loss_buf.to_vec::<f32>().unwrap()[0];
+    let grad_hc: Vec<f32> = dwav_hc.to_vec().unwrap();
+    assert!(
+        loss_hc.abs() < 1e-6,
+        "expected zero clamped Mel loss, got {loss_hc}"
+    );
+    assert!(
+        grad_hc.iter().all(|&g| g.abs() < 1e-6),
+        "expected zero backward gradient under custom MelConfig.min_val clamp"
+    );
 }

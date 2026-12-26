@@ -652,6 +652,10 @@ impl<B: Backend> GpuMelExtractor<B> {
             mel_len: per_batch_out as u32,
             loss_weight,
             n_res: ws_pred.batch as f32,
+            mel_min: self.cfg.min_val,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         let slice_bytes = per_batch_out * std::mem::size_of::<f32>();
         let stride_bytes = per_batch_raw * std::mem::size_of::<f32>();
@@ -951,6 +955,10 @@ impl<B: Backend> GpuMultiResSpecLoss<B> {
                 mel_len: mel_len as u32,
                 loss_weight,
                 n_res,
+                mel_min: 1e-5,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
             audio.spec_stats_parallel(
                 enc,
