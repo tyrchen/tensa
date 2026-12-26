@@ -530,6 +530,166 @@ impl LanceAudioDataset {
         let arr = downcast_col::<Float32Array>(&batch, col_name)?;
         Ok(arr.values().to_vec())
     }
+
+    /// Zero-rewrite incremental merge of a scalar `UInt32` column (e.g. `sample_weight`,
+    /// `spk_id`) joined by `id`, returning the new Lance version number.
+    ///
+    /// # Errors
+    /// Returns [`DataError::InvalidData`] on empty or length-mismatched inputs, or
+    /// [`DataError::Lance`] on merge failure.
+    pub fn merge_u32_column(
+        &mut self,
+        col_name: &str,
+        ids: &[String],
+        values: &[u32],
+    ) -> Result<u64> {
+        if col_name.trim().is_empty() || ids.is_empty() || ids.len() != values.len() {
+            return Err(DataError::InvalidData(format!(
+                "invalid merge_u32_column '{col_name}': ids={} values={}",
+                ids.len(),
+                values.len()
+            )));
+        }
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(col_name, DataType::UInt32, false),
+        ]));
+        let id_arr = StringArray::from_iter_values(ids.iter().map(String::as_str));
+        let val_arr = UInt32Array::from(values.to_vec());
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(id_arr) as ArrayRef, Arc::new(val_arr)],
+        )
+        .map_err(|e| DataError::Lance(format!("merge_u32 batch build failed: {e}")))?;
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        self.rt.block_on(async {
+            self.dataset
+                .merge(reader, "id", "id")
+                .await
+                .map_err(|e| DataError::Lance(format!("merge column '{col_name}' failed: {e}")))
+        })?;
+        Ok(self.version())
+    }
+
+    /// Reads a scalar `UInt32` column for the requested row indices.
+    ///
+    /// # Errors
+    /// Propagates index bounds or Lance/Arrow type errors.
+    pub fn read_u32_column(&self, col_name: &str, indices: &[usize]) -> Result<Vec<u32>> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut row_idx = Vec::with_capacity(indices.len());
+        for &i in indices {
+            if i >= self.num_rows {
+                return Err(DataError::InvalidData(format!(
+                    "lance index {i} out of range (len={})",
+                    self.num_rows
+                )));
+            }
+            row_idx.push(i as u64);
+        }
+        let proj = ProjectionRequest::from_columns([col_name], self.dataset.schema());
+        let batch = self.rt.block_on(async {
+            self.dataset
+                .take(&row_idx, proj)
+                .await
+                .map_err(|e| DataError::Lance(format!("take column '{col_name}' failed: {e}")))
+        })?;
+        let arr = downcast_col::<UInt32Array>(&batch, col_name)?;
+        Ok(arr.values().to_vec())
+    }
+
+    /// Zero-rewrite incremental merge of a variable-length `List<Float32>` feature column
+    /// (e.g. flattened per-frame `mcep`, `bap`, `log_f0`, `voicing`, `energy`) joined by `id`,
+    /// returning the new Lance version number.
+    ///
+    /// # Errors
+    /// Returns [`DataError::InvalidData`] on empty or length-mismatched inputs, or
+    /// [`DataError::Lance`] on merge failure.
+    pub fn merge_f32_list_column(
+        &mut self,
+        col_name: &str,
+        ids: &[String],
+        lists: &[Vec<f32>],
+    ) -> Result<u64> {
+        if col_name.trim().is_empty() || ids.is_empty() || ids.len() != lists.len() {
+            return Err(DataError::InvalidData(format!(
+                "invalid merge_f32_list_column '{col_name}': ids={} lists={}",
+                ids.len(),
+                lists.len()
+            )));
+        }
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Utf8, false),
+            Field::new(
+                col_name,
+                DataType::List(Arc::new(Field::new("item", DataType::Float32, true))),
+                false,
+            ),
+        ]));
+        let id_arr = StringArray::from_iter_values(ids.iter().map(String::as_str));
+        let mut lb = ListBuilder::new(Float32Builder::new());
+        for vals in lists {
+            for &v in vals {
+                lb.values().append_value(v);
+            }
+            lb.append(true);
+        }
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(id_arr) as ArrayRef, Arc::new(lb.finish())],
+        )
+        .map_err(|e| DataError::Lance(format!("merge_f32_list batch build failed: {e}")))?;
+        let reader = RecordBatchIterator::new(vec![Ok(batch)], schema);
+        self.rt.block_on(async {
+            self.dataset
+                .merge(reader, "id", "id")
+                .await
+                .map_err(|e| DataError::Lance(format!("merge column '{col_name}' failed: {e}")))
+        })?;
+        Ok(self.version())
+    }
+
+    /// Reads a variable-length `List<Float32>` feature column for the requested row indices.
+    ///
+    /// # Errors
+    /// Propagates index bounds or Lance/Arrow type errors.
+    pub fn read_f32_list_column(&self, col_name: &str, indices: &[usize]) -> Result<Vec<Vec<f32>>> {
+        if indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut row_idx = Vec::with_capacity(indices.len());
+        for &i in indices {
+            if i >= self.num_rows {
+                return Err(DataError::InvalidData(format!(
+                    "lance index {i} out of range (len={})",
+                    self.num_rows
+                )));
+            }
+            row_idx.push(i as u64);
+        }
+        let proj = ProjectionRequest::from_columns([col_name], self.dataset.schema());
+        let batch = self.rt.block_on(async {
+            self.dataset
+                .take(&row_idx, proj)
+                .await
+                .map_err(|e| DataError::Lance(format!("take column '{col_name}' failed: {e}")))
+        })?;
+        let list_arr = downcast_col::<ListArray>(&batch, col_name)?;
+        let mut out = Vec::with_capacity(list_arr.len());
+        for row in 0..list_arr.len() {
+            let vals = list_arr.value(row);
+            let f32s = vals
+                .as_any()
+                .downcast_ref::<Float32Array>()
+                .ok_or_else(|| {
+                    DataError::Lance(format!("column '{col_name}' element type is not Float32"))
+                })?;
+            out.push(f32s.values().to_vec());
+        }
+        Ok(out)
+    }
 }
 
 impl Dataset for LanceAudioDataset {

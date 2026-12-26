@@ -1,0 +1,61 @@
+[package]
+name = "tensa-chotu-tts"
+description = "Pure-Rust native GPU Chotu-TTS v0.3/Pro 80 Hz streaming TTS architecture, 3-stage GAN+perceptual trainer, and evaluator on tensa (Metal & CUDA)"
+categories = ["multimedia::audio", "science"]
+keywords = ["tensa", "tts", "audio", "gpu", "vocoder"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = [
+    "tensa-audio-train/cuda",
+    "tensa-ops/cuda",
+    "tensa-tensor/cuda",
+    "dep:tensa-cuda",
+]
+
+[[bin]]
+name = "chotu-tts"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+hound.workspace = true
+rand.workspace = true
+rayon.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-audio-train.workspace = true
+tensa-autograd.workspace = true
+tensa-core.workspace = true
+tensa-cpu.workspace = true
+tensa-data = { workspace = true, features = ["lance"] }
+tensa-nn.workspace = true
+tensa-ops.workspace = true
+tensa-optim.workspace = true
+tensa-tensor.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[dependencies.tensa-cuda]
+workspace = true
+optional = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

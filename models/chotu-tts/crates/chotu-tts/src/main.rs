@@ -1,0 +1,448 @@
+//! CLI entrypoint for pure-Rust `tensa` Chotu-TTS dataset packing, Gate-3 smoke tests, 4-stage
+//! Metal/CUDA training, and evaluation.
+#![forbid(unsafe_code)]
+#![allow(clippy::print_stdout, clippy::disallowed_methods)]
+
+use std::{path::PathBuf, sync::Arc};
+
+use clap::{Parser, Subcommand};
+use tensa_autograd::Variable;
+use tensa_chotu_tts::{
+    ChotuDataset, ChotuV03Predictor, ChotuV03Vocoder, PredictorConfig, VocoderConfig,
+    data::{ChotuClip, build_batch},
+    eval::{eval_e2e_manifest, eval_oracle, maybe_load_utmos},
+    losses::{GpuVocoderLossEngine, predictor_loss},
+    pack_manifest_to_lance,
+    train::{StageRunArgs, run_stage},
+};
+use tensa_nn::{Module, init};
+use tensa_ops::TrainBackend;
+use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
+use tensa_tensor::{Device, PrimBackend};
+
+#[derive(Debug, Parser)]
+#[command(name = "chotu-tts", about = "Pure-Rust tensa Chotu-TTS v0.3/Pro trainer & evaluator")]
+struct Cli {
+    /// Target compute backend (`auto`, `metal`, `cuda`, `cpu`).
+    #[arg(long, default_value = "auto", global = true)]
+    device: String,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Debug, Subcommand)]
+enum Cmd {
+    /// Pack a JSONL manifest of uncompressed `.npz` features + 24 kHz WAVs into a Lance dataset.
+    Pack {
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        out: String,
+    },
+    /// Run Gate-3 local smoke test: forward + backward + GPU disc/spec grad + safetensors round-trip.
+    Smoke,
+    /// Train Stage 0 (vocoder oracle), Stage 1 (duration), Stage 2 (decoder), or Stage 3 (joint E2E).
+    Train {
+        #[arg(long)]
+        stage: u8,
+        #[arg(long)]
+        dataset: String,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long)]
+        pred_cfg: Option<PathBuf>,
+        #[arg(long)]
+        voc_cfg: Option<PathBuf>,
+        #[arg(long)]
+        init_predictor: Option<PathBuf>,
+        #[arg(long)]
+        init_vocoder: Option<PathBuf>,
+        #[arg(long)]
+        wespeaker_ckpt: Option<PathBuf>,
+        #[arg(long)]
+        utmos_ckpt: Option<PathBuf>,
+        #[arg(long)]
+        eval_manifest: Option<PathBuf>,
+        #[arg(long, default_value_t = 3000)]
+        steps: usize,
+        #[arg(long, default_value_t = 16)]
+        batch_size: usize,
+        #[arg(long, default_value_t = 96)]
+        crop_frames: usize,
+        #[arg(long, default_value_t = 2e-4)]
+        lr_g: f32,
+        #[arg(long, default_value_t = 0.3)]
+        lr_voc_mult: f32,
+        #[arg(long, default_value_t = 2e-4)]
+        lr_d: f32,
+        #[arg(long, default_value_t = 200)]
+        warmup_steps: usize,
+        #[arg(long, default_value_t = 0.1)]
+        min_lr_ratio: f32,
+        #[arg(long, default_value_t = 0.01)]
+        weight_decay: f32,
+        #[arg(long, default_value_t = 15.0)]
+        w_spec: f32,
+        #[arg(long, default_value_t = 1.0)]
+        w_adv: f32,
+        #[arg(long, default_value_t = 2.0)]
+        w_fm: f32,
+        #[arg(long, default_value_t = 1.0)]
+        w_pred: f32,
+        #[arg(long, default_value_t = 2.5)]
+        w_wss: f32,
+        #[arg(long, default_value_t = 2)]
+        wss_every: usize,
+        #[arg(long, default_value_t = 0)]
+        disc_start_step: usize,
+        #[arg(long, default_value_t = 0.05)]
+        val_fraction: f32,
+        #[arg(long, default_value_t = 25)]
+        log_every: usize,
+        #[arg(long, default_value_t = 1000)]
+        save_every: usize,
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+    /// Evaluate oracle vocoder or end-to-end TTS synthesis + built-in UTMOS/Spike/F0 audit.
+    Eval {
+        #[arg(long, default_value = "e2e")]
+        mode: String,
+        #[arg(long)]
+        pred_ckpt: PathBuf,
+        #[arg(long)]
+        voc_ckpt: PathBuf,
+        #[arg(long)]
+        pred_cfg: Option<PathBuf>,
+        #[arg(long)]
+        voc_cfg: Option<PathBuf>,
+        #[arg(long)]
+        dataset: Option<String>,
+        #[arg(long)]
+        eval_manifest: Option<PathBuf>,
+        #[arg(long)]
+        utmos_ckpt: Option<PathBuf>,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value_t = 12)]
+        max_clips: usize,
+    },
+}
+
+fn run_smoke_on<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> anyhow::Result<()> {
+    let pred_cfg = PredictorConfig {
+        vocab_size: 32,
+        pad_id: 31,
+        num_speakers: 1,
+        voice_dim: 64,
+        enc_dim: 32,
+        enc_heads: 4,
+        enc_loops: 2,
+        dec_dim: 48,
+        dec_heads: 4,
+        dec_loops: 2,
+        film_hidden: 16,
+        n_mcep: 48,
+        n_bap: 5,
+        n_latent: 16,
+        ..PredictorConfig::default()
+    };
+    let voc_cfg = VocoderConfig {
+        dim: 48,
+        mid_dim: 96,
+        head_mid: 32,
+        spk_dim: 32,
+        film_hidden: 16,
+        latent_dim: 16,
+        noise_frames: 32,
+        dilations: vec![1, 2],
+        ..VocoderConfig::default()
+    };
+
+    let pred = ChotuV03Predictor::new(dev, pred_cfg.clone())?;
+    let voc = ChotuV03Vocoder::new(dev, voc_cfg.clone())?;
+
+    // Synthetic 2-clip dataset
+    let make_clip = |id: &str| ChotuClip {
+        id: id.to_owned(),
+        text: String::new(),
+        weight: 1,
+        spk_id: 0,
+        ids: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        durs: vec![4; 8],
+        frames: 32,
+        mcep: vec![-2.0; 32 * 48],
+        bap: vec![0.2; 32 * 5],
+        log_f0: vec![4.9; 32],
+        voicing: vec![1.0; 32],
+        energy: vec![0.1; 32],
+        wav_i16: (0..32 * 300)
+            .map(|i| ((i as f32 * 0.03).sin() * 8000.0) as i16)
+            .collect(),
+    };
+    let ds = ChotuDataset {
+        n_mcep: 48,
+        n_bap: 5,
+        clips: vec![make_clip("c0"), make_clip("c1")],
+    };
+    let mut rng = rand::SeedableRng::seed_from_u64(0);
+    let batch = build_batch(dev, &ds, &[0, 1], 16, 31, true, &mut rng)?;
+    let wav_gt = batch.wav.as_ref().ok_or_else(|| anyhow::anyhow!("no wav"))?;
+
+    let mut engine = GpuVocoderLossEngine::new(dev, 16, 16, 0)?;
+    let gen_params: Vec<_> = pred
+        .parameters()
+        .into_iter()
+        .chain(voc.parameters())
+        .collect();
+    let mut opt = AdamW::new(vec![ParamGroup::new(gen_params.clone(), 1e-3, 0.01)]);
+
+    let out = pred.forward_batch(&batch)?;
+    let (p_loss, p_parts) = predictor_loss(&out, &batch, &pred.mcep_std_tensor(), 0.0)?;
+    let wav_fake = voc.forward(
+        &out.lf0,
+        &out.voi,
+        &out.mcep,
+        &out.bap,
+        &out.latent,
+        &out.energy,
+        &out.dec_spk,
+    )?;
+    let (d_wav, sc) = engine.step_and_grad(wav_gt, wav_fake.data(), 1e-4, 15.0, 1.0, 2.0, true, true)?;
+    anyhow::ensure!(sc.spec_loss.is_finite() && sc.d_loss.is_finite(), "non-finite GPU loss");
+
+    wav_fake.backward_with_grad(d_wav)?;
+    p_loss.backward()?;
+    let grad_count = gen_params.iter().filter(|p| p.grad().is_some()).count();
+    anyhow::ensure!(
+        grad_count == gen_params.len(),
+        "missing grads: {grad_count}/{}",
+        gen_params.len()
+    );
+    let norm = clip_grad_norm(&gen_params, 1.0)?;
+    anyhow::ensure!(norm.is_finite() && norm > 0.0, "invalid grad norm {norm}");
+    opt.step()?;
+
+    // Verify safetensors export -> strict reload round-trip
+    let tmp = std::env::temp_dir().join("chotu_tts_smoke_rt");
+    std::fs::create_dir_all(&tmp)?;
+    let p_path = tmp.join("pred.safetensors");
+    let v_path = tmp.join("voc.safetensors");
+    pred.save_safetensors(&p_path)?;
+    voc.save_safetensors(&v_path)?;
+    let pred2 = ChotuV03Predictor::new(dev, pred_cfg)?;
+    let voc2 = ChotuV03Vocoder::new(dev, voc_cfg)?;
+    pred2.load_safetensors(dev, &p_path, true)?;
+    voc2.load_safetensors(dev, &v_path, true)?;
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Also verify single-utterance inference
+    let (durs, inf_wav_len) = tensa_autograd::no_grad(|| -> anyhow::Result<(Vec<u32>, usize)> {
+        let (durs, inf_out) = pred2.infer_single(dev, &[1, 2, 3, 4], 0)?;
+        let inf_wav = voc2.forward(
+            &inf_out.lf0,
+            &inf_out.voi,
+            &inf_out.mcep,
+            &inf_out.bap,
+            &inf_out.latent,
+            &inf_out.energy,
+            &inf_out.dec_spk,
+        )?;
+        Ok((durs, inf_wav.dims()[1]))
+    })?;
+    let _ = Variable::constant(init::zeros(dev, [1])?);
+    println!(
+        "[SMOKE PASS] pred_loss={:.4} spec={:.4} d={:.4} adv={:.4} fm={:.4} grad_norm={:.4} grads={}/{} inf_durs={:?} inf_wav_len={}",
+        p_parts.total,
+        sc.spec_loss,
+        sc.d_loss,
+        sc.adv_loss,
+        sc.fm_loss,
+        norm,
+        grad_count,
+        gen_params.len(),
+        durs,
+        inf_wav_len
+    );
+    Ok(())
+}
+
+fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyhow::Result<()> {
+    match cmd {
+        Cmd::Pack { manifest, out } => {
+            let t0 = std::time::Instant::now();
+            let (ds, ver) = pack_manifest_to_lance(&manifest, &out)?;
+            let total_w: u64 = ds.clips.iter().map(|c| u64::from(c.weight)).sum();
+            println!(
+                "[PACK LANCE DONE] unique_clips={} weighted_rows={} version={} out={} elapsed={:.2}s",
+                ds.clips.len(),
+                total_w,
+                ver,
+                out,
+                t0.elapsed().as_secs_f32()
+            );
+            Ok(())
+        }
+        Cmd::Smoke => run_smoke_on(dev),
+        Cmd::Train {
+            stage,
+            dataset,
+            out_dir,
+            pred_cfg,
+            voc_cfg,
+            init_predictor,
+            init_vocoder,
+            wespeaker_ckpt,
+            utmos_ckpt,
+            eval_manifest,
+            steps,
+            batch_size,
+            crop_frames,
+            lr_g,
+            lr_voc_mult,
+            lr_d,
+            warmup_steps,
+            min_lr_ratio,
+            weight_decay,
+            w_spec,
+            w_adv,
+            w_fm,
+            w_pred,
+            w_wss,
+            wss_every,
+            disc_start_step,
+            val_fraction,
+            log_every,
+            save_every,
+            seed,
+        } => {
+            let p_cfg = match pred_cfg {
+                Some(p) => PredictorConfig::from_json_file(&p)?,
+                None => PredictorConfig::default(),
+            };
+            let v_cfg = match voc_cfg {
+                Some(p) => VocoderConfig::from_json_file(&p)?,
+                None => VocoderConfig::default(),
+            };
+            run_stage(
+                dev,
+                &StageRunArgs {
+                    stage,
+                    dataset,
+                    out_dir,
+                    pred_cfg: p_cfg,
+                    voc_cfg: v_cfg,
+                    init_predictor,
+                    init_vocoder,
+                    wespeaker_ckpt,
+                    utmos_ckpt,
+                    eval_manifest,
+                    steps,
+                    batch_size,
+                    crop_frames,
+                    lr_g,
+                    lr_voc_mult,
+                    lr_d,
+                    warmup_steps,
+                    min_lr_ratio,
+                    weight_decay,
+                    w_spec,
+                    w_adv,
+                    w_fm,
+                    w_pred,
+                    w_wss,
+                    wss_every,
+                    disc_start_step,
+                    val_fraction,
+                    log_every,
+                    save_every,
+                    seed,
+                },
+            )?;
+            Ok(())
+        }
+        Cmd::Eval {
+            mode,
+            pred_ckpt,
+            voc_ckpt,
+            pred_cfg,
+            voc_cfg,
+            dataset,
+            eval_manifest,
+            utmos_ckpt,
+            out_dir,
+            max_clips,
+        } => {
+            let p_cfg = match pred_cfg {
+                Some(p) => PredictorConfig::from_json_file(&p)?,
+                None => PredictorConfig::default(),
+            };
+            let v_cfg = match voc_cfg {
+                Some(p) => VocoderConfig::from_json_file(&p)?,
+                None => VocoderConfig::default(),
+            };
+            let pred = ChotuV03Predictor::new(dev, p_cfg)?;
+            let voc = ChotuV03Vocoder::new(dev, v_cfg)?;
+            pred.load_safetensors(dev, &pred_ckpt, true)?;
+            voc.load_safetensors(dev, &voc_ckpt, true)?;
+            let utmos = maybe_load_utmos(dev, utmos_ckpt.as_deref())?;
+            let sum = if mode == "oracle" {
+                let ds_uri = dataset
+                    .ok_or_else(|| anyhow::anyhow!("--dataset required for oracle eval"))?;
+                let ds = ChotuDataset::load_lance(&ds_uri)?;
+                let (_tr, val) = ds.split_by_id(0.05, 42);
+                eval_oracle(dev, &pred, &voc, &ds, &val, max_clips, &out_dir, utmos.as_ref())?
+            } else {
+                let em = eval_manifest
+                    .ok_or_else(|| anyhow::anyhow!("--eval-manifest required for e2e eval"))?;
+                eval_e2e_manifest(dev, &pred, &voc, &em, &out_dir, utmos.as_ref())?
+            };
+            println!("{}", serde_json::to_string_pretty(&sum)?);
+            Ok(())
+        }
+    }
+}
+
+fn main() -> anyhow::Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    let cli = Cli::parse();
+
+    if let Cmd::Pack { manifest, out } = &cli.cmd {
+        let t0 = std::time::Instant::now();
+        let (ds, ver) = pack_manifest_to_lance(manifest, out)?;
+        let total_w: u64 = ds.clips.iter().map(|c| u64::from(c.weight)).sum();
+        println!(
+            "[PACK LANCE DONE] unique_clips={} weighted_rows={} version={} out={} elapsed={:.2}s",
+            ds.clips.len(),
+            total_w,
+            ver,
+            out,
+            t0.elapsed().as_secs_f32()
+        );
+        return Ok(());
+    }
+
+    #[cfg(feature = "cuda")]
+    if cli.device == "auto" || cli.device == "cuda" {
+        let ctx = Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?);
+        let dev = Device::new(ctx)?;
+        return dispatch_on(&dev, cli.cmd);
+    }
+
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    if cli.device == "auto" || cli.device == "metal" {
+        let ctx = Arc::new(tensa_metal::MetalContext::new()?);
+        let dev = Device::new(ctx)?;
+        return dispatch_on(&dev, cli.cmd);
+    }
+
+    anyhow::bail!(
+        "unsupported device '{}' for current build features (enable --features cuda on Linux/NVIDIA or run on macOS Metal)",
+        cli.device
+    );
+}

@@ -14,6 +14,7 @@ members = [
     "models/strands-decider/crates/*",
     "models/gemma4/crates/*",
     "models/embedding-gemma2/crates/*",
+    "models/chotu-tts/crates/*",
     "apps/*",
 ]
 # `apps/studio` is the pnpm project of the web UI; `apps/studio-native` is the
