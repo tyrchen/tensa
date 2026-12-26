@@ -175,6 +175,15 @@ impl<B: Backend> SharedVisionOps<B> {
         spec: Conv2dSpec,
     ) -> Result<()> {
         let (h_out, w_out) = spec.output_hw()?;
+        if spec.batch == 0 || spec.c_in == 0 || h_out == 0 || w_out == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "im2col_nchw_f32_to_bf16",
+                reason: format!(
+                    "dimensions must be non-zero (batch={}, c_in={}, h_out={h_out}, w_out={w_out})",
+                    spec.batch, spec.c_in
+                ),
+            });
+        }
         let k_dim = spec.c_in * spec.kh * spec.kw;
         let params = Im2ColParams {
             batch: spec.batch as u32,
@@ -215,6 +224,14 @@ impl<B: Backend> SharedVisionOps<B> {
         h: usize,
         w: usize,
     ) -> Result<()> {
+        if batch == 0 || c_in == 0 || h == 0 || w == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "deform_im2col_3x3_f32_to_bf16",
+                reason: format!(
+                    "dimensions must be non-zero (batch={batch}, c_in={c_in}, h={h}, w={w})"
+                ),
+            });
+        }
         let total = batch * h * w * c_in * 9;
         let params = DeformIm2ColParams {
             batch: batch as u32,
@@ -246,6 +263,14 @@ impl<B: Backend> SharedVisionOps<B> {
         hw: usize,
         act: VisionActivation,
     ) -> Result<()> {
+        if batch == 0 || channels == 0 || hw == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "nhwc_bf16_to_nchw_f32",
+                reason: format!(
+                    "dimensions must be non-zero (batch={batch}, channels={channels}, hw={hw})"
+                ),
+            });
+        }
         let total = batch * channels * hw;
         let params = LayoutPermuteParams {
             batch: batch as u32,

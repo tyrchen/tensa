@@ -22,5 +22,8 @@ tokenizers.workspace = true
 tracing.workspace = true
 wan-core.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -99,11 +99,45 @@ impl SafetensorsRepo {
                     kernel: "SafetensorsRepo::open",
                     reason: format!("invalid index JSON: {e}"),
                 })?;
+            let canonical_dir = std::fs::canonicalize(model_dir)?;
             let unique: BTreeSet<String> = idx.weight_map.into_values().collect();
-            unique
-                .into_iter()
-                .map(|name| model_dir.join(name))
-                .collect()
+            let mut paths = Vec::with_capacity(unique.len());
+            for name in unique {
+                if name.is_empty()
+                    || name.contains('\0')
+                    || name.contains('/')
+                    || name.contains('\\')
+                {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "SafetensorsRepo::open",
+                        reason: format!("invalid shard filename in index weight_map: `{name}`"),
+                    });
+                }
+                let mut comps = Path::new(&name).components();
+                match (comps.next(), comps.next()) {
+                    (Some(std::path::Component::Normal(_)), None) => {}
+                    _ => {
+                        return Err(BackendError::InvalidArgs {
+                            kernel: "SafetensorsRepo::open",
+                            reason: format!(
+                                "shard filename must be a plain filename inside model_dir: \
+                                 `{name}`"
+                            ),
+                        });
+                    }
+                }
+                let joined = model_dir.join(&name);
+                if let Ok(canon) = std::fs::canonicalize(&joined)
+                    && !canon.starts_with(&canonical_dir)
+                {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "SafetensorsRepo::open",
+                        reason: format!("shard `{name}` resolves outside model_dir"),
+                    });
+                }
+                paths.push(joined);
+            }
+            paths
         } else {
             let single = model_dir.join("model.safetensors");
             if !single.exists() {

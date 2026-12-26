@@ -384,7 +384,7 @@ pub fn encode_conv2d_direct_f16(
 
     // High-throughput Implicit-GEMM / NAX / Tensor Core fast path when channel dims are large
     // enough
-    if params.c_in >= 32 && params.c_out >= 32 {
+    if params.c_in >= 32 && params.c_out >= 32 && params.c_in.is_multiple_of(4) {
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]
         {
             if ctx.supports_nax() {
@@ -613,7 +613,7 @@ pub fn encode_conv_transpose2d_phase_f16(
     let sc_slice = shortcut.unwrap_or(input);
 
     // Phase-grouped Implicit-GEMM on Metal 4 NAX / Metal 3 simdgroup / CUDA SM80 FP16 TC
-    if params.c_in >= 32 && params.c_out >= 32 {
+    if params.c_in >= 32 && params.c_out >= 32 && params.c_in.is_multiple_of(4) {
         let in_spatial = params.in_t.saturating_mul(params.in_f);
         let num_phases = params.stride_t.saturating_mul(params.stride_f);
         #[cfg(all(target_os = "macos", not(feature = "cuda")))]

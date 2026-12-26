@@ -89,9 +89,17 @@ pub fn ancestral_euler_step_f32(
             out.len()
         )));
     }
-    if sigma < 0.0 || sigma_next < 0.0 || sigma_next > sigma + 1e-6 {
+    if !sigma.is_finite()
+        || !sigma_next.is_finite()
+        || !eta.is_finite()
+        || !s_noise.is_finite()
+        || sigma < 0.0
+        || sigma_next < 0.0
+        || sigma_next > sigma + 1e-6
+    {
         return Err(LtfxError::InvalidConfig(format!(
-            "invalid sigma transition: {sigma} -> {sigma_next}"
+            "invalid sigma/eta transition: sigma={sigma}, sigma_next={sigma_next}, eta={eta}, \
+             s_noise={s_noise}"
         )));
     }
 
@@ -118,11 +126,15 @@ pub fn ancestral_euler_step_f32(
     let (alpha_ratio, noise_coeff) = if eta > 0.0 {
         let alpha_next = 1.0 - sn;
         let alpha_down = 1.0 - sigma_down;
-        let ar = alpha_next / alpha_down;
-        let rc = (sn * sn - sigma_down * sigma_down * ar * ar)
-            .max(0.0)
-            .sqrt();
-        (ar, rc * f64::from(s_noise))
+        if alpha_down.abs() < 1e-12 {
+            (1.0, 0.0)
+        } else {
+            let ar = alpha_next / alpha_down;
+            let rc = (sn * sn - sigma_down * sigma_down * ar * ar)
+                .max(0.0)
+                .sqrt();
+            (ar, rc * f64::from(s_noise))
+        }
     } else {
         (1.0, 0.0)
     };

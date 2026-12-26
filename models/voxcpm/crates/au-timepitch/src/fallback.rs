@@ -87,15 +87,20 @@ impl AuTimePitch {
             return Ok(Vec::new());
         }
         let input = std::mem::take(&mut self.buf);
+        let pitch_ratio = 2.0_f64.powf(f64::from(self.pitch_semitones) / 12.0);
+        if !self.preserve_pitch {
+            let combined_rate = f64::from(self.speed) * pitch_ratio;
+            let varispeed_len = ((input.len() as f64) / combined_rate).round() as usize;
+            if varispeed_len == 0 {
+                return Ok(Vec::new());
+            }
+            return Ok(resample_linear(&input, varispeed_len));
+        }
+
         let target_len = ((input.len() as f64) / f64::from(self.speed)).round() as usize;
         if target_len == 0 {
             return Ok(Vec::new());
         }
-        if !self.preserve_pitch {
-            return Ok(resample_linear(&input, target_len));
-        }
-
-        let pitch_ratio = 2.0_f64.powf(f64::from(self.pitch_semitones) / 12.0);
         // First time-stretch by `speed / pitch_ratio` using WSOLA (preserving pitch), then
         // resample by `pitch_ratio` to land at exact `target_len` with shifted pitch.
         let stretched_len = ((target_len as f64) * pitch_ratio).round().max(1.0) as usize;

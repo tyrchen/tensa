@@ -522,6 +522,21 @@ fn discover_sources(
             if !seen.insert(name.as_str()) {
                 continue;
             }
+            if name.is_empty() || name.contains('\0') || name.contains('/') || name.contains('\\') {
+                return Err(BuildError(format!(
+                    "allowlisted shader `{name}` must be a plain filename without path separators"
+                )));
+            }
+            let mut comps = Path::new(name).components();
+            match (comps.next(), comps.next()) {
+                (Some(std::path::Component::Normal(_)), None) => {}
+                _ => {
+                    return Err(BuildError(format!(
+                        "allowlisted shader `{name}` must be a plain filename inside {}",
+                        shaders_dir.display()
+                    )));
+                }
+            }
             let candidate = shaders_dir.join(name);
             if !candidate.is_file() {
                 return Err(BuildError(format!(

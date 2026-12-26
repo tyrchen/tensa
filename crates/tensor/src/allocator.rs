@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use tensa_core::{ARENA_ALIGN, Backend, DeviceBuffer, Placement};
+use tensa_core::{ARENA_ALIGN, Backend, BackendError, DeviceBuffer, Placement};
 
 use crate::error::Result;
 
@@ -268,6 +268,22 @@ impl<B: Backend> PooledBuffer<B> {
     ///
     /// Propagates bounds errors.
     pub fn slice(&self, offset: usize, len_bytes: usize) -> Result<B::View<'_>> {
+        let end = offset
+            .checked_add(len_bytes)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "PooledBuffer::slice",
+                reason: "slice offset + len_bytes overflowed usize".to_owned(),
+            })?;
+        if end > self.logical_len {
+            return Err(BackendError::InvalidArgs {
+                kernel: "PooledBuffer::slice",
+                reason: format!(
+                    "slice {offset}..{end} exceeds logical_len {}",
+                    self.logical_len
+                ),
+            }
+            .into());
+        }
         self.buffer().slice(offset, len_bytes).map_err(Into::into)
     }
 }

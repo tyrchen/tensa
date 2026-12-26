@@ -30,6 +30,8 @@ tracing.workspace = true
 tensa-metal.workspace = true
 
 [dev-dependencies]
+base64.workspace = true
+image.workspace = true
 tempfile.workspace = true
 
 [lints]

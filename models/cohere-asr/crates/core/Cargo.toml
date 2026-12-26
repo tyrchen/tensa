@@ -18,5 +18,9 @@ symphonia.workspace = true
 thiserror.workspace = true
 unicode-normalization.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -214,6 +214,50 @@ kernel void topp_sample_bf16(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Refine threshold via binary search when > 256 tokens pass the loose cutoff so top-ranked
+    // tokens at IDs >= 256 are never evicted by low-probability small-ID tokens.
+    uint initial_count = atomic_load_explicit(&s_count, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (initial_count > 256u) {
+        float lo = threshold;
+        float hi = max_l;
+        for (uint iter = 0u; iter < 10u; ++iter) {
+            float mid = 0.5f * (lo + hi);
+            if (tid == 0u) {
+                atomic_store_explicit(&s_count, 0u, memory_order_relaxed);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint i = tid; i < p.vocab_size; i += 256u) {
+                if (float(logits[i]) >= mid) {
+                    atomic_fetch_add_explicit(&s_count, 1u, memory_order_relaxed);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint cnt = atomic_load_explicit(&s_count, memory_order_relaxed);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (cnt > 256u) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if (tid == 0u) {
+            atomic_store_explicit(&s_count, 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < p.vocab_size; i += 256u) {
+            float lv = float(logits[i]);
+            if (lv >= hi) {
+                uint slot = atomic_fetch_add_explicit(&s_count, 1u, memory_order_relaxed);
+                if (slot < 256u) {
+                    s_cand_p[slot] = exp((lv - max_l) * inv_t);
+                    s_cand_id[slot] = i;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
     // 3. Thread 0 sorts <= 256 candidates descending, computes nucleus cutoff, and samples
     if (tid == 0) {
         uint n = min(atomic_load_explicit(&s_count, memory_order_relaxed), 256u);

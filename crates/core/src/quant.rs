@@ -212,9 +212,35 @@ impl<B: Backend> QuantWeight<B> {
                     ),
                 });
             }
-            total_out += p.out_dim;
-            total_w_bytes += p.w_q.len_bytes();
-            total_sb_bytes += p.scales.len_bytes();
+            if p.biases.len_bytes() != p.scales.len_bytes() {
+                return Err(BackendError::InvalidArgs {
+                    kernel: "QuantWeight::concat_rows",
+                    reason: format!(
+                        "mismatched scales/biases byte lengths: {} vs {}",
+                        p.scales.len_bytes(),
+                        p.biases.len_bytes()
+                    ),
+                });
+            }
+            total_out =
+                total_out
+                    .checked_add(p.out_dim)
+                    .ok_or_else(|| BackendError::InvalidArgs {
+                        kernel: "QuantWeight::concat_rows",
+                        reason: "total out_dim overflowed u32".to_owned(),
+                    })?;
+            total_w_bytes = total_w_bytes
+                .checked_add(p.w_q.len_bytes())
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "QuantWeight::concat_rows",
+                    reason: "total w_q byte length overflowed usize".to_owned(),
+                })?;
+            total_sb_bytes = total_sb_bytes
+                .checked_add(p.scales.len_bytes())
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "QuantWeight::concat_rows",
+                    reason: "total scales/biases byte length overflowed usize".to_owned(),
+                })?;
         }
 
         let mut w_buf = dev.alloc_buffer(total_w_bytes, Placement::Host)?;

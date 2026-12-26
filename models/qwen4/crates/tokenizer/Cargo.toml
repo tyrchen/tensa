@@ -22,5 +22,8 @@ toktrie.workspace = true
 toktrie_hf_tokenizers.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -233,10 +233,28 @@ pub fn parse_judge_response(raw: &str) -> (JudgeChoice, String) {
     }
 
     let upper = trimmed.to_ascii_uppercase();
-    let choice = if upper.contains("[[A]]") || upper.contains("WINNER: A") || upper == "A" {
+    let winner_token_choice = upper.find("WINNER:").and_then(|pos| {
+        let after = upper[pos + "WINNER:".len()..].trim_start();
+        let after = after
+            .strip_prefix("RESPONSE")
+            .map_or(after, str::trim_start);
+        let tok: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        match tok.as_str() {
+            "A" => Some(JudgeChoice::A),
+            "B" => Some(JudgeChoice::B),
+            "TIE" => Some(JudgeChoice::Tie),
+            _ => None,
+        }
+    });
+    let choice = if upper.contains("[[A]]") || upper == "A" {
         JudgeChoice::A
-    } else if upper.contains("[[B]]") || upper.contains("WINNER: B") || upper == "B" {
+    } else if upper.contains("[[B]]") || upper == "B" {
         JudgeChoice::B
+    } else if let Some(c) = winner_token_choice {
+        c
     } else {
         JudgeChoice::Tie
     };

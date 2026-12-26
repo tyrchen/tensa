@@ -17,5 +17,12 @@ half.workspace = true
 qwen4-rs-backend.workspace = true
 qwen4-rs-reference.workspace = true
 
+[dev-dependencies]
+tempfile.workspace = true
+tensa-cpu.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+tensa-metal.workspace = true
+
 [lints]
 workspace = true

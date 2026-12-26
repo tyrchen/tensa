@@ -323,19 +323,42 @@ impl TrainRecipeConfig {
     /// # Errors
     ///
     /// Returns [`LmTrainError::InvalidInput`] on parse failure or invalid hyperparameters.
+    #[allow(clippy::disallowed_methods)]
     pub fn from_file(path: &Path) -> Result<Self> {
-        let cfg = config::Config::builder()
-            .add_source(config::File::from(path))
-            .build()
-            .map_err(|e| {
+        let parsed: Self = if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        {
+            let raw = std::fs::read_to_string(path).map_err(|e| {
                 LmTrainError::InvalidInput(format!(
                     "failed to load training config `{}`: {e}",
                     path.display()
                 ))
             })?;
-        let parsed: Self = cfg.try_deserialize().map_err(|e| {
-            LmTrainError::InvalidInput(format!("invalid training config `{}`: {e}", path.display()))
-        })?;
+            serde_json::from_str(&raw).map_err(|e| {
+                LmTrainError::InvalidInput(format!(
+                    "invalid training config `{}`: {e}",
+                    path.display()
+                ))
+            })?
+        } else {
+            let cfg = config::Config::builder()
+                .add_source(config::File::from(path))
+                .build()
+                .map_err(|e| {
+                    LmTrainError::InvalidInput(format!(
+                        "failed to load training config `{}`: {e}",
+                        path.display()
+                    ))
+                })?;
+            cfg.try_deserialize().map_err(|e| {
+                LmTrainError::InvalidInput(format!(
+                    "invalid training config `{}`: {e}",
+                    path.display()
+                ))
+            })?
+        };
         parsed.validate()?;
         Ok(parsed)
     }

@@ -11,6 +11,8 @@ dependencies = [
  "half",
  "proptest",
  "realfft",
+ "serde_json",
+ "tempfile",
  "tensa-core",
  "thiserror 2.0.21",
  "tracing",
@@ -23,6 +25,8 @@ dependencies = [
  "ace-music-metal-runtime",
  "ace-music-rs-core",
  "half",
+ "serde_json",
+ "tempfile",
  "tensa-core",
  "thiserror 2.0.21",
  "tracing",
@@ -38,6 +42,8 @@ dependencies = [
  "proptest",
  "rstest",
  "serde",
+ "serde_json",
+ "tempfile",
  "tensa-core",
  "thiserror 2.0.21",
  "tracing",
@@ -1204,7 +1210,9 @@ version = "0.1.0"
 dependencies = [
  "rustfft",
  "serde",
+ "serde_json",
  "symphonia 0.5.5",
+ "tempfile",
  "thiserror 2.0.21",
  "unicode-normalization",
 ]
@@ -1215,6 +1223,8 @@ version = "0.1.0"
 dependencies = [
  "cohere-transcribe-core",
  "half",
+ "serde_json",
+ "tempfile",
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
@@ -2541,8 +2551,10 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 name = "embedding-gemma2"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "gemma4-backbone",
  "half",
+ "image",
  "safetensors",
  "serde",
  "serde_json",
@@ -2838,6 +2850,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "tempfile",
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
@@ -3949,6 +3962,8 @@ name = "index-tts-metal-runtime"
 version = "0.8.0"
 dependencies = [
  "half",
+ "safetensors",
+ "tempfile",
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
@@ -4006,6 +4021,7 @@ dependencies = [
  "secrecy",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "winnow",
@@ -5108,6 +5124,7 @@ name = "ltx-core"
 version = "0.11.1"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -6658,6 +6675,9 @@ dependencies = [
  "half",
  "qwen4-rs-backend",
  "qwen4-rs-reference",
+ "tempfile",
+ "tensa-cpu",
+ "tensa-metal",
 ]
 
 [[package]]
@@ -6669,6 +6689,7 @@ dependencies = [
  "serde",
  "serde_json",
  "subtle",
+ "tempfile",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -6717,6 +6738,7 @@ dependencies = [
  "qwen4-rs-core",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
  "toktrie",
@@ -8541,6 +8563,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -8671,6 +8694,9 @@ dependencies = [
 [[package]]
 name = "tensa-metal-build"
 version = "0.11.1"
+dependencies = [
+ "tempfile",
+]
 
 [[package]]
 name = "tensa-nn"
@@ -9539,6 +9565,8 @@ dependencies = [
  "image",
  "roxmltree",
  "serde",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -9547,6 +9575,8 @@ name = "unlimited-svg-metal-runtime"
 version = "0.1.1"
 dependencies = [
  "half",
+ "safetensors",
+ "tempfile",
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
@@ -9691,6 +9721,7 @@ name = "voxcpm-metal-runtime"
 version = "0.1.0"
 dependencies = [
  "half",
+ "tempfile",
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
@@ -9752,6 +9783,7 @@ dependencies = [
  "safetensors",
  "serde",
  "serde_json",
+ "tempfile",
  "tensa-core",
  "tensa-cuda",
  "tensa-metal",
@@ -9766,6 +9798,8 @@ name = "wan-dit"
 version = "0.11.1"
 dependencies = [
  "half",
+ "safetensors",
+ "tempfile",
  "tensa-core",
  "tracing",
  "wan-core",
@@ -9792,6 +9826,7 @@ version = "0.11.1"
 dependencies = [
  "half",
  "safetensors",
+ "tempfile",
  "tensa-core",
  "tokenizers 0.23.2",
  "tracing",
@@ -9803,6 +9838,8 @@ name = "wan-vae"
 version = "0.11.1"
 dependencies = [
  "half",
+ "safetensors",
+ "tempfile",
  "tensa-core",
  "tracing",
  "wan-core",
