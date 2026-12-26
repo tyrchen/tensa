@@ -344,6 +344,101 @@ impl<B: PrimBackend> Module<B> for LoopedXsaSwaBlock<B> {
     }
 }
 
+/// Symmetric 3-layer Conv1d Mel PostNet (`k=5, pad=2`) for residual Log-Mel sharpening.
+#[derive(Debug, Clone)]
+pub struct MelPostNet<B: PrimBackend> {
+    c0_taps: Vec<Parameter<B>>,
+    c0_bias: Parameter<B>,
+    n0: LayerNorm<B>,
+    c1_taps: Vec<Parameter<B>>,
+    c1_bias: Parameter<B>,
+    n1: LayerNorm<B>,
+    c2_taps: Vec<Parameter<B>>,
+    c2_bias: Parameter<B>,
+}
+
+impl<B: PrimBackend> MelPostNet<B> {
+    fn make_taps(dev: &Device<B>, in_c: usize, out_c: usize, scale: f32) -> Result<Vec<Parameter<B>>> {
+        let bound = scale * (1.0 / (in_c * 5) as f32).sqrt();
+        let mut taps = Vec::with_capacity(5);
+        for _ in 0..5 {
+            taps.push(Parameter::new(Tensor::rand_range(
+                dev,
+                [out_c, in_c],
+                -bound,
+                bound,
+            )?));
+        }
+        Ok(taps)
+    }
+
+    fn apply_conv1d_k5(
+        x: &Variable<B>,
+        taps: &[Parameter<B>],
+        bias: &Parameter<B>,
+    ) -> Result<Variable<B>> {
+        let t_len = x.dims()[1];
+        let x_pad = x.pad(&[(0, 0), (2, 2), (0, 0)], 0.0)?;
+        let b_v = bias.var();
+        let mut acc: Option<Variable<B>> = None;
+        for (j, tap) in taps.iter().enumerate() {
+            let sl = x_pad.narrow(1, j, t_len)?;
+            let term = sl.linear(&tap.var(), if j == 0 { Some(&b_v) } else { None })?;
+            acc = Some(match acc {
+                Some(a) => a.add(&term)?,
+                None => term,
+            });
+        }
+        Ok(acc.unwrap_or_else(|| x.clone()))
+    }
+
+    /// Creates a 3-layer Conv1d residual Mel PostNet (`n_mel -> hidden -> hidden -> n_mel`).
+    pub fn new(dev: &Device<B>, n_mel: usize, hidden: usize) -> Result<Self> {
+        Ok(Self {
+            c0_taps: Self::make_taps(dev, n_mel, hidden, 1.0)?,
+            c0_bias: Parameter::new(init::zeros(dev, [hidden])?),
+            n0: LayerNorm::new(dev, hidden, 1e-5)?,
+            c1_taps: Self::make_taps(dev, hidden, hidden, 1.0)?,
+            c1_bias: Parameter::new(init::zeros(dev, [hidden])?),
+            n1: LayerNorm::new(dev, hidden, 1e-5)?,
+            c2_taps: Self::make_taps(dev, hidden, n_mel, 0.1)?,
+            c2_bias: Parameter::new(init::zeros(dev, [n_mel])?),
+        })
+    }
+
+    /// Forward pass returning residual `[B, T, n_mel]`.
+    pub fn forward(&self, mel: &Variable<B>) -> Result<Variable<B>> {
+        let h0 = self
+            .n0
+            .forward(&Self::apply_conv1d_k5(mel, &self.c0_taps, &self.c0_bias)?)?
+            .gelu()?;
+        let h1 = self
+            .n1
+            .forward(&Self::apply_conv1d_k5(&h0, &self.c1_taps, &self.c1_bias)?)?
+            .gelu()?;
+        Self::apply_conv1d_k5(&h1, &self.c2_taps, &self.c2_bias)
+    }
+}
+
+impl<B: PrimBackend> Module<B> for MelPostNet<B> {
+    fn named_parameters(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
+        for (j, t) in self.c0_taps.iter().enumerate() {
+            out.insert(join_prefix(prefix, &format!("c0.{j}")), t.clone());
+        }
+        out.insert(join_prefix(prefix, "c0.bias"), self.c0_bias.clone());
+        self.n0.named_parameters(&join_prefix(prefix, "n0"), out);
+        for (j, t) in self.c1_taps.iter().enumerate() {
+            out.insert(join_prefix(prefix, &format!("c1.{j}")), t.clone());
+        }
+        out.insert(join_prefix(prefix, "c1.bias"), self.c1_bias.clone());
+        self.n1.named_parameters(&join_prefix(prefix, "n1"), out);
+        for (j, t) in self.c2_taps.iter().enumerate() {
+            out.insert(join_prefix(prefix, &format!("c2.{j}")), t.clone());
+        }
+        out.insert(join_prefix(prefix, "c2.bias"), self.c2_bias.clone());
+    }
+}
+
 /// Frame-level outputs produced by [`ChotuV03Predictor`].
 #[derive(Debug)]
 pub struct PredictorOutput<B: PrimBackend> {
@@ -363,7 +458,9 @@ pub struct PredictorOutput<B: PrimBackend> {
     pub latent: Variable<B>,
     /// Predicted energy `[B, T]`.
     pub energy: Variable<B>,
-    /// Optional predicted 100-bin Vocos-24k Log-Mel `[B, T, n_mel]` (`Some` when `cfg.n_mel > 0`).
+    /// Optional coarse pre-PostNet 100-bin Log-Mel `[B, T, n_mel]`.
+    pub mel100_coarse: Option<Variable<B>>,
+    /// Optional refined 100-bin Vocos-24k Log-Mel `[B, T, n_mel]` (`Some` when `cfg.n_mel > 0`).
     pub mel100: Option<Variable<B>>,
     /// Decoder speaker conditioning vector `[B, dec_spk_dim]`.
     pub dec_spk: Variable<B>,
@@ -396,8 +493,15 @@ pub struct ChotuV03Predictor<B: PrimBackend> {
     pub decoder: LoopedXsaSwaBlock<B>,
     /// Output projection (`dec_dim -> out_dim`).
     pub out_head: Linear<B>,
+    /// FastSpeech2 Variance Adaptor projection (`11 -> dec_dim`) injecting explicit F0/Voicing/Energy
+    /// into the Mel decoder to eliminate one-to-many harmonic smearing.
+    pub var_proj: Option<Linear<B>>,
+    /// Optional untied bidirectional Mel decoder layers (`mel_dec_layers`).
+    pub mel_blocks: Vec<LoopedXsaSwaBlock<B>>,
     /// Optional 100-bin Vocos-24k Log-Mel projection (`dec_dim -> n_mel`).
     pub mel_head: Option<Linear<B>>,
+    /// Optional 3-layer Conv1d Mel PostNet residual refiner.
+    pub postnet: Option<MelPostNet<B>>,
     lf0_mean: Arc<Mutex<Tensor<B>>>,
     lf0_std: Arc<Mutex<Tensor<B>>>,
     mcep_mean: Arc<Mutex<Tensor<B>>>,
@@ -452,8 +556,34 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
                 2,
             )?,
             out_head: Linear::new(dev, cfg.dec_dim, cfg.out_dim(), true)?,
+            var_proj: if cfg.n_mel > 0 {
+                Some(Linear::new(dev, 11, cfg.dec_dim, true)?)
+            } else {
+                None
+            },
+            mel_blocks: {
+                let mut v = Vec::with_capacity(cfg.mel_dec_layers);
+                for _ in 0..cfg.mel_dec_layers {
+                    v.push(LoopedXsaSwaBlock::new(
+                        dev,
+                        cfg.dec_dim,
+                        cfg.dec_heads,
+                        1,
+                        256,
+                        256,
+                        cfg.dec_sinks,
+                        2,
+                    )?);
+                }
+                v
+            },
             mel_head: if cfg.n_mel > 0 {
                 Some(Linear::new(dev, cfg.dec_dim, cfg.n_mel, true)?)
+            } else {
+                None
+            },
+            postnet: if cfg.n_mel > 0 && cfg.postnet_dim > 0 {
+                Some(MelPostNet::new(dev, cfg.n_mel, cfg.postnet_dim)?)
             } else {
                 None
             },
@@ -531,7 +661,10 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
                         || name.starts_with("dec_film.")
                         || name.starts_with("decoder.")
                         || name.starts_with("out_head.")
+                        || name.starts_with("var_proj.")
+                        || name.starts_with("mel_blocks.")
                         || name.starts_with("mel_head.")
+                        || name.starts_with("postnet.")
                 }
                 _ => true,
             };
@@ -592,6 +725,24 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
         f_mask: Option<&Variable<B>>,
         f_mask_host: Option<&[f32]>,
     ) -> Result<PredictorOutput<B>> {
+        self.decode_frames_with_prosody(exp_enc, pos, dec_spk, f_mask, f_mask_host, None)
+    }
+
+    /// Runs the frame decoder with optional FastSpeech2 Variance Adaptor teacher-forced prosody
+    /// `(gt_lf0, gt_voi, gt_energy)` during Stage 2 training (or predicted prosody when `None`).
+    ///
+    /// # Errors
+    /// Propagates tensor/autograd errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_frames_with_prosody(
+        &self,
+        exp_enc: &Variable<B>,
+        pos: &Variable<B>,
+        dec_spk: &Variable<B>,
+        f_mask: Option<&Variable<B>>,
+        f_mask_host: Option<&[f32]>,
+        gt_prosody: Option<(&Tensor<B>, &Tensor<B>, &Tensor<B>)>,
+    ) -> Result<PredictorOutput<B>> {
         let bsz = exp_enc.dims()[0];
         let cat = Variable::cat(&[exp_enc, pos], -1)?;
         let mut h = self
@@ -610,21 +761,88 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
         ])?;
         let dec = self.decoder.forward(&h, f_mask, f_mask_host, Some(&film))?;
         let out = self.out_head.forward(&dec)?;
-        let mel100 = match &self.mel_head {
-            Some(mh) => Some(mh.forward(&dec)?),
-            None => None,
-        };
-        self.split_outputs(
+        let mut pred_out = self.split_outputs(
             &out,
-            mel100,
+            None,
+            None,
             Variable::constant(Tensor::from_slice_f32(exp_enc.device(), &[0.0], [1])?),
             dec_spk.clone(),
-        )
+        )?;
+
+        if let Some(ref mh) = self.mel_head {
+            let mut h_mel = dec;
+            if let Some(ref vp) = self.var_proj {
+                let lf0_mean = Variable::constant(
+                    self.lf0_mean
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                );
+                let lf0_std = Variable::constant(
+                    self.lf0_std
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .clone(),
+                )
+                .clamp(0.05, f32::MAX)?;
+                let (cond_lf0, cond_voi, cond_eng) = match gt_prosody {
+                    Some((gl, gv, ge)) => (
+                        Variable::constant(gl.clone()),
+                        Variable::constant(gv.clone()),
+                        Variable::constant(ge.clone()),
+                    ),
+                    None => (
+                        pred_out.lf0.clone(),
+                        pred_out.voi.clone(),
+                        pred_out.energy.clone(),
+                    ),
+                };
+                // 11-dim explicit pitch+harmonic Fourier+voicing+energy conditioning
+                let lf0_n = cond_lf0.sub(&lf0_mean)?.div(&lf0_std)?.unsqueeze(-1)?;
+                let f1 = lf0_n.clone();
+                let f2 = lf0_n.mul_scalar(2.0)?;
+                let f4 = lf0_n.mul_scalar(4.0)?;
+                let f8 = lf0_n.mul_scalar(8.0)?;
+                let var_feat = Variable::cat(
+                    &[
+                        &lf0_n,
+                        &f1.sin()?,
+                        &f1.cos()?,
+                        &f2.sin()?,
+                        &f2.cos()?,
+                        &f4.sin()?,
+                        &f4.cos()?,
+                        &f8.sin()?,
+                        &f8.cos()?,
+                        &cond_voi.unsqueeze(-1)?,
+                        &cond_eng.unsqueeze(-1)?,
+                    ],
+                    -1,
+                )?;
+                h_mel = h_mel.add(&vp.forward(&var_feat)?)?;
+                if let Some(m) = f_mask {
+                    h_mel = h_mel.mul(&m.unsqueeze(-1)?)?;
+                }
+            }
+            for blk in &self.mel_blocks {
+                h_mel = blk.forward(&h_mel, f_mask, f_mask_host, None)?;
+            }
+            let coarse = mh.forward(&h_mel)?;
+            let refined = match &self.postnet {
+                Some(pn) => coarse.add(&pn.forward(&coarse)?)?,
+                None => coarse.clone(),
+            };
+            pred_out.mel100_coarse = Some(coarse);
+            pred_out.mel100 = Some(refined);
+        }
+
+        Ok(pred_out)
     }
 
     fn split_outputs(
         &self,
         out: &Variable<B>,
+        mel100_coarse: Option<Variable<B>>,
         mel100: Option<Variable<B>>,
         log_dur: Variable<B>,
         dec_spk: Variable<B>,
@@ -685,6 +903,7 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
             bap,
             latent,
             energy,
+            mel100_coarse,
             mel100,
             dec_spk,
         })
@@ -695,6 +914,18 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
     /// # Errors
     /// Propagates tensor/autograd errors.
     pub fn forward_batch(&self, batch: &TrainingBatch<B>) -> Result<PredictorOutput<B>> {
+        self.forward_batch_with_prosody(batch, false)
+    }
+
+    /// Full training forward pass with optional Variance Adaptor teacher-forced prosody (`use_gt_prosody`).
+    ///
+    /// # Errors
+    /// Propagates tensor/autograd errors.
+    pub fn forward_batch_with_prosody(
+        &self,
+        batch: &TrainingBatch<B>,
+        use_gt_prosody: bool,
+    ) -> Result<PredictorOutput<B>> {
         let p_mask_host = batch.p_mask.to_vec_f32()?;
         let p_mask_v = Variable::constant(batch.p_mask.clone());
         let (enc, log_dur) = self.encode_phonemes(
@@ -711,12 +942,18 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
         let pos_v = Variable::constant(batch.pos.clone());
         let f_mask_host = batch.f_mask.to_vec_f32()?;
         let f_mask_v = Variable::constant(batch.f_mask.clone());
-        let mut out = self.decode_frames(
+        let gt_p = if use_gt_prosody {
+            Some((&batch.lf0, &batch.voi, &batch.energy))
+        } else {
+            None
+        };
+        let mut out = self.decode_frames_with_prosody(
             &exp_enc,
             &pos_v,
             &dec_spk,
             Some(&f_mask_v),
             Some(&f_mask_host),
+            gt_p,
         )?;
         out.log_dur = log_dur;
         Ok(out)
@@ -786,8 +1023,17 @@ impl<B: PrimBackend> Module<B> for ChotuV03Predictor<B> {
             .named_parameters(&join_prefix(prefix, "decoder"), out);
         self.out_head
             .named_parameters(&join_prefix(prefix, "out_head"), out);
+        if let Some(ref vp) = self.var_proj {
+            vp.named_parameters(&join_prefix(prefix, "var_proj"), out);
+        }
+        for (i, blk) in self.mel_blocks.iter().enumerate() {
+            blk.named_parameters(&join_prefix(prefix, &format!("mel_blocks.{i}")), out);
+        }
         if let Some(ref mh) = self.mel_head {
             mh.named_parameters(&join_prefix(prefix, "mel_head"), out);
+        }
+        if let Some(ref pn) = self.postnet {
+            pn.named_parameters(&join_prefix(prefix, "postnet"), out);
         }
     }
 

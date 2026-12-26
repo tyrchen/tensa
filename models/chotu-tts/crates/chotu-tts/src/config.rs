@@ -67,6 +67,10 @@ pub struct PredictorConfig {
     pub n_latent: usize,
     /// Optional Vocos-24k Log-Mel output channels (`0` = disabled, `100` = Vocos-mel-24khz).
     pub n_mel: usize,
+    /// Number of untied bidirectional Mel decoder layers after Variance Adaptor (`0` = disabled).
+    pub mel_dec_layers: usize,
+    /// Hidden dimension of 3-layer Conv1d Mel PostNet (`0` = disabled, e.g. `256`).
+    pub postnet_dim: usize,
 }
 
 impl Default for PredictorConfig {
@@ -93,6 +97,8 @@ impl Default for PredictorConfig {
             n_bap: 5,
             n_latent: 64,
             n_mel: 0,
+            mel_dec_layers: 0,
+            postnet_dim: 0,
         }
     }
 }

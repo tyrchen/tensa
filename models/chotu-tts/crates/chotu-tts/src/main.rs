@@ -245,7 +245,7 @@ fn run_smoke_on<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> anyhow::Resul
     let v_path = tmp.join("voc.safetensors");
     pred.save_safetensors(&p_path)?;
     voc.save_safetensors(&v_path)?;
-    let pred2 = ChotuV03Predictor::new(dev, pred_cfg)?;
+    let pred2 = ChotuV03Predictor::new(dev, pred_cfg.clone())?;
     let voc2 = ChotuV03Vocoder::new(dev, voc_cfg)?;
     pred2.load_safetensors(dev, &p_path, true)?;
     voc2.load_safetensors(dev, &v_path, true)?;
@@ -279,6 +279,34 @@ fn run_smoke_on<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> anyhow::Resul
         durs,
         inf_wav_len
     );
+
+    // Also smoke-test FastSpeech2 Variance Adaptor + untied bidirectional Mel decoder + PostNet
+    let fs2_cfg = PredictorConfig {
+        n_mel: 100,
+        mel_dec_layers: 2,
+        postnet_dim: 32,
+        ..pred_cfg
+    };
+    let fs2 = ChotuV03Predictor::new(dev, fs2_cfg)?;
+    let fs2_out = fs2.forward_batch_with_prosody(&batch, true)?;
+    let mel = fs2_out.mel100.as_ref().ok_or_else(|| anyhow::anyhow!("missing mel100"))?;
+    let coarse = fs2_out
+        .mel100_coarse
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing mel100_coarse"))?;
+    let (fs2_pl, _) = predictor_loss(&fs2_out, &batch, &fs2.mcep_std_tensor(), 0.0, false)?;
+    let fs2_loss = fs2_pl
+        .add(&mel.square()?.mean_all()?)?
+        .add(&coarse.square()?.mean_all()?)?;
+    fs2_loss.backward()?;
+    let fs2_params = fs2.parameters();
+    let fs2_gc = fs2_params.iter().filter(|p| p.grad().is_some()).count();
+    anyhow::ensure!(
+        fs2_gc == fs2_params.len(),
+        "FS2 missing grads: {fs2_gc}/{}",
+        fs2_params.len()
+    );
+    println!("[FS2 SMOKE PASS] grads={fs2_gc}/{} mel_dims={:?}", fs2_params.len(), mel.dims());
     Ok(())
 }
 
@@ -406,6 +434,12 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
             let sum = if let Some(ref v24_path) = vocos24k_ckpt {
                 if p_cfg.n_mel == 0 {
                     p_cfg.n_mel = VOCOS_NMELS;
+                }
+                if p_cfg.mel_dec_layers == 0 {
+                    p_cfg.mel_dec_layers = 4;
+                }
+                if p_cfg.postnet_dim == 0 {
+                    p_cfg.postnet_dim = 256;
                 }
                 let v24 = Vocos24k::load_auto(dev, v24_path)?;
                 if mode == "oracle" {
