@@ -8,7 +8,7 @@ use tensa_core::{Backend, SafetensorsRepo, UnifiedArenaBuilder};
 
 use crate::{
     error::{Qwen3Error, Result},
-    weights::WeightSpan,
+    weights::{Qwen3Config, WeightSpan},
 };
 
 /// One low-rank `(A [rank, in_dim], B [out_dim, rank])` FP16 projection inside an adapter arena.
@@ -81,6 +81,56 @@ impl<B: Backend> LoraAdapter<B> {
     #[must_use]
     pub fn has_any_gate_or_up(&self) -> bool {
         self.layers.iter().any(LoraLayer::has_gate_or_up)
+    }
+
+    /// Validates that every layer's projection pairs match the target model configuration's
+    /// `(in_dim, out_dim)` dimensions and layer count.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Qwen3Error::Weights`] if the layer count or any `(in_dim, out_dim)` mismatches
+    /// `cfg`.
+    pub fn validate_against_config(&self, cfg: &Qwen3Config) -> Result<()> {
+        if self.layers.len() != cfg.num_hidden_layers {
+            return Err(Qwen3Error::Weights(format!(
+                "LoRA adapter `{}` has {} layers, expected {}",
+                self.id,
+                self.layers.len(),
+                cfg.num_hidden_layers
+            )));
+        }
+        let head_dim = cfg.effective_head_dim();
+        let h = u32::try_from(cfg.hidden_size)
+            .map_err(|_| Qwen3Error::Weights("hidden_size overflow".to_owned()))?;
+        let inter = u32::try_from(cfg.intermediate_size)
+            .map_err(|_| Qwen3Error::Weights("intermediate_size overflow".to_owned()))?;
+        let q_dim = u32::try_from(cfg.num_attention_heads * head_dim)
+            .map_err(|_| Qwen3Error::Weights("q_dim overflow".to_owned()))?;
+        let kv_dim = u32::try_from(cfg.num_key_value_heads * head_dim)
+            .map_err(|_| Qwen3Error::Weights("kv_dim overflow".to_owned()))?;
+
+        for (idx, layer) in self.layers.iter().enumerate() {
+            for (proj, pair, exp_in, exp_out) in [
+                ("self_attn.q_proj", layer.q, h, q_dim),
+                ("self_attn.k_proj", layer.k, h, kv_dim),
+                ("self_attn.v_proj", layer.v, h, kv_dim),
+                ("self_attn.o_proj", layer.o, q_dim, h),
+                ("mlp.gate_proj", layer.gate, h, inter),
+                ("mlp.up_proj", layer.up, h, inter),
+                ("mlp.down_proj", layer.down, inter, h),
+            ] {
+                if let Some(p) = pair
+                    && (p.in_dim != exp_in || p.out_dim != exp_out)
+                {
+                    return Err(Qwen3Error::Weights(format!(
+                        "LoRA adapter `{}` layer {idx} `{proj}` dimension mismatch: got ({}x{}), \
+                         expected ({exp_in}x{exp_out})",
+                        self.id, p.in_dim, p.out_dim
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

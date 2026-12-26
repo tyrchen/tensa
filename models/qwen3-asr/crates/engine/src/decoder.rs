@@ -42,7 +42,15 @@ impl<B: Backend> Qwen3Asr<B> {
         biases: &[(u32, f32)],
         collect_logprobs: bool,
     ) -> Result<(u32, f32, usize)> {
-        let total = prefix_ids.len() + audio_len + suffix_ids.len() + forced_prefix_ids.len();
+        let total = prefix_ids
+            .len()
+            .checked_add(audio_len)
+            .and_then(|n| n.checked_add(suffix_ids.len()))
+            .and_then(|n| n.checked_add(forced_prefix_ids.len()))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "Qwen3Asr::prefill_prompt_and_audio",
+                reason: "total prefill length overflowed usize".to_owned(),
+            })?;
         if total == 0 || total > self.max_kv_slots {
             return Err(BackendError::InvalidArgs {
                 kernel: "Qwen3Asr::prefill_prompt_and_audio",
@@ -296,12 +304,21 @@ impl<B: Backend> Qwen3Asr<B> {
         if tokens.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
-        if start_pos + tokens.len() > self.max_kv_slots {
+        let end_pos =
+            start_pos
+                .checked_add(tokens.len())
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "Qwen3Asr::verify_batch_with_biases",
+                    reason: format!(
+                        "start_pos ({start_pos}) + tokens.len() ({}) overflowed usize",
+                        tokens.len()
+                    ),
+                })?;
+        if end_pos > self.max_kv_slots {
             return Err(BackendError::InvalidArgs {
                 kernel: "Qwen3Asr::verify_batch_with_biases",
                 reason: format!(
-                    "verify end {} exceeds max_kv_slots {}",
-                    start_pos + tokens.len(),
+                    "verify end {end_pos} exceeds max_kv_slots {}",
                     self.max_kv_slots
                 ),
             }

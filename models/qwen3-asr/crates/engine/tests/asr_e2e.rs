@@ -490,7 +490,7 @@ fn qwen3_asr_metal_e2e_audio_cache_prefill_bias_lse_verify_and_trim() {
     assert_eq!(batch_lps.len(), 2);
     assert!(batch_lps.iter().all(|v| v.is_finite() && *v <= 0.0));
 
-    // 4. Undersized mel and audio feature slices must return Err instead of panicking
+    // 4. Undersized mel/audio slices and overflowing start_pos must return Err instead of panicking
     assert!(
         asr.encode_audio_f32(&[0.0_f32; 10], 50, 1.0, None).is_err(),
         "undersized mel slice must return error"
@@ -507,6 +507,11 @@ fn qwen3_asr_metal_e2e_audio_cache_prefill_bias_lse_verify_and_trim() {
         )
         .is_err(),
         "undersized audio_feats slice must return error"
+    );
+    assert!(
+        asr.verify_batch_with_biases(&[tok0], usize::MAX, None, false)
+            .is_err(),
+        "overflowing start_pos must return error"
     );
 
     // 5. trim_memory and clean text-only prefill recovery

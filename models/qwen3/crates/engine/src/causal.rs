@@ -112,6 +112,7 @@ impl<B: Backend> CausalQwen3<B> {
             path,
             self.weights.config.num_hidden_layers,
         )?;
+        adapter.validate_against_config(&self.weights.config)?;
         let adapter_rank = adapter.max_rank();
         if adapter_rank > self.max_lora_rank {
             self.max_lora_rank = adapter_rank;
@@ -257,12 +258,21 @@ impl<B: Backend> CausalQwen3<B> {
             }
             .into());
         }
-        if start_pos + tokens.len() > self.max_kv_slots {
+        let end_pos =
+            start_pos
+                .checked_add(tokens.len())
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "CausalQwen3::forward_last_logits",
+                    reason: format!(
+                        "start_pos ({start_pos}) + tokens.len() ({}) overflowed usize",
+                        tokens.len()
+                    ),
+                })?;
+        if end_pos > self.max_kv_slots {
             return Err(BackendError::InvalidArgs {
                 kernel: "CausalQwen3::forward_last_logits",
                 reason: format!(
-                    "sequence end {} exceeds max_kv_slots {}",
-                    start_pos + tokens.len(),
+                    "sequence end {end_pos} exceeds max_kv_slots {}",
                     self.max_kv_slots
                 ),
             }
@@ -306,12 +316,21 @@ impl<B: Backend> CausalQwen3<B> {
         if tokens.is_empty() {
             return Ok(Vec::new());
         }
-        if start_pos + tokens.len() > self.max_kv_slots {
+        let end_pos =
+            start_pos
+                .checked_add(tokens.len())
+                .ok_or_else(|| BackendError::InvalidArgs {
+                    kernel: "CausalQwen3::forward_argmax_seq",
+                    reason: format!(
+                        "start_pos ({start_pos}) + tokens.len() ({}) overflowed usize",
+                        tokens.len()
+                    ),
+                })?;
+        if end_pos > self.max_kv_slots {
             return Err(BackendError::InvalidArgs {
                 kernel: "CausalQwen3::forward_argmax_seq",
                 reason: format!(
-                    "sequence end {} exceeds max_kv_slots {}",
-                    start_pos + tokens.len(),
+                    "sequence end {end_pos} exceeds max_kv_slots {}",
                     self.max_kv_slots
                 ),
             }

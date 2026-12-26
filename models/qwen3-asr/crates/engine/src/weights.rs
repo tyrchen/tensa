@@ -281,6 +281,28 @@ pub(crate) fn load_asr_loras<B: Backend>(
     Ok((Some(arena), acc.pairs, acc.names, acc.max_rank))
 }
 
+fn validate_asr_lora_pairs(
+    pairs: &[AsrLoraPair],
+    expected_in: usize,
+    expected_out: usize,
+    target: &str,
+) -> Result<()> {
+    let exp_in = u32::try_from(expected_in)
+        .map_err(|_| AsrError::Weights(format!("{target} expected_in overflow")))?;
+    let exp_out = u32::try_from(expected_out)
+        .map_err(|_| AsrError::Weights(format!("{target} expected_out overflow")))?;
+    for pair in pairs {
+        if pair.in_dim != exp_in || pair.out_dim != exp_out {
+            return Err(AsrError::Weights(format!(
+                "LoRA projection `{target}` dimension mismatch: adapter has ({}x{}), expected \
+                 ({exp_in}x{exp_out})",
+                pair.in_dim, pair.out_dim
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn plan_audio_layers(
     builder: &mut UnifiedArenaBuilder,
     repo: &SafetensorsRepo,
@@ -288,6 +310,7 @@ pub(crate) fn plan_audio_layers(
     lora_map: &mut HashMap<String, Vec<AsrLoraPair>>,
 ) -> Result<Vec<AudioLayerWeights>> {
     let q = cfg.quantization;
+    let d_model = cfg.audio.d_model;
     let mut audio_layers = Vec::with_capacity(cfg.audio.encoder_layers);
     for i in 0..cfg.audio.encoder_layers {
         let p = format!("audio_tower.layers.{i}");
@@ -339,6 +362,14 @@ pub(crate) fn plan_audio_layers(
             q.group_size,
         )?;
         let fc2_bias = plan_f16_norm(builder, repo, &format!("{p}.fc2.bias"))?;
+        let q_loras = lora_map.remove(&qp).unwrap_or_default();
+        let k_loras = lora_map.remove(&kp).unwrap_or_default();
+        let v_loras = lora_map.remove(&vp).unwrap_or_default();
+        let out_loras = lora_map.remove(&op).unwrap_or_default();
+        validate_asr_lora_pairs(&q_loras, d_model, d_model, &qp)?;
+        validate_asr_lora_pairs(&k_loras, d_model, d_model, &kp)?;
+        validate_asr_lora_pairs(&v_loras, d_model, d_model, &vp)?;
+        validate_asr_lora_pairs(&out_loras, d_model, d_model, &op)?;
         audio_layers.push(AudioLayerWeights {
             attn_ln_w,
             attn_ln_b,
@@ -352,10 +383,10 @@ pub(crate) fn plan_audio_layers(
             fc1_bias,
             fc2,
             fc2_bias,
-            q_loras: lora_map.remove(&qp).unwrap_or_default(),
-            k_loras: lora_map.remove(&kp).unwrap_or_default(),
-            v_loras: lora_map.remove(&vp).unwrap_or_default(),
-            out_loras: lora_map.remove(&op).unwrap_or_default(),
+            q_loras,
+            k_loras,
+            v_loras,
+            out_loras,
         });
     }
     Ok(audio_layers)
@@ -368,6 +399,10 @@ pub(crate) fn plan_decoder_layers(
     lora_map: &mut HashMap<String, Vec<AsrLoraPair>>,
 ) -> Result<(Vec<Qwen3LayerWeights>, Vec<DecoderLoraSlot>)> {
     let q = cfg.quantization;
+    let h = cfg.text.hidden_size;
+    let inter = cfg.text.intermediate_size;
+    let q_dim = cfg.text.num_attention_heads * cfg.text.head_dim;
+    let kv_dim = cfg.text.num_key_value_heads * cfg.text.head_dim;
     let mut decoder_layers = Vec::with_capacity(cfg.text.num_hidden_layers);
     let mut decoder_loras = Vec::with_capacity(cfg.text.num_hidden_layers);
     for i in 0..cfg.text.num_hidden_layers {
@@ -421,14 +456,28 @@ pub(crate) fn plan_decoder_layers(
             gate_up_proj,
             down_proj,
         });
+        let q_l = lora_map.remove(&qp).unwrap_or_default();
+        let k_l = lora_map.remove(&kp).unwrap_or_default();
+        let v_l = lora_map.remove(&vp).unwrap_or_default();
+        let o_l = lora_map.remove(&op).unwrap_or_default();
+        let g_l = lora_map.remove(&gp).unwrap_or_default();
+        let u_l = lora_map.remove(&up).unwrap_or_default();
+        let d_l = lora_map.remove(&dp).unwrap_or_default();
+        validate_asr_lora_pairs(&q_l, h, q_dim, &qp)?;
+        validate_asr_lora_pairs(&k_l, h, kv_dim, &kp)?;
+        validate_asr_lora_pairs(&v_l, h, kv_dim, &vp)?;
+        validate_asr_lora_pairs(&o_l, q_dim, h, &op)?;
+        validate_asr_lora_pairs(&g_l, h, inter, &gp)?;
+        validate_asr_lora_pairs(&u_l, h, inter, &up)?;
+        validate_asr_lora_pairs(&d_l, inter, h, &dp)?;
         decoder_loras.push(DecoderLoraSlot {
-            q: lora_map.remove(&qp).unwrap_or_default(),
-            k: lora_map.remove(&kp).unwrap_or_default(),
-            v: lora_map.remove(&vp).unwrap_or_default(),
-            o: lora_map.remove(&op).unwrap_or_default(),
-            gate: lora_map.remove(&gp).unwrap_or_default(),
-            up: lora_map.remove(&up).unwrap_or_default(),
-            down: lora_map.remove(&dp).unwrap_or_default(),
+            q: q_l,
+            k: k_l,
+            v: v_l,
+            o: o_l,
+            gate: g_l,
+            up: u_l,
+            down: d_l,
         });
     }
     Ok((decoder_layers, decoder_loras))

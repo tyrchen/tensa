@@ -456,4 +456,33 @@ fn bidir_and_causal_qwen3_metal_e2e_prefix_pld_lora_and_lifecycle() {
     let l8_multi = causal8.forward_last_logits(&[4, 5, 6], 0).unwrap();
     assert!(l8_single.iter().all(|v| v.is_finite()));
     assert!(l8_multi.iter().all(|v| v.is_finite()));
+
+    // 9. Overflowing start_pos must return Err without panicking or corrupting cached KV
+    let _ = causal.ensure_prefix_with_logits(&prefix_a).unwrap();
+    assert!(causal.forward_last_logits(&[1], usize::MAX).is_err());
+    assert!(causal.forward_argmax_seq(&[1], usize::MAX).is_err());
+    assert_eq!(causal.checkout_prefix_lcp(&seq, 1), prefix_a.len());
+
+    // 10. Mounting a LoRA with mismatched projection dimensions must be rejected cleanly
+    let bad_lora_path = dir.path().join("bad_lora.safetensors");
+    let bad_a: Vec<u8> = vec![0u8; 4 * 256 * 2];
+    let bad_b: Vec<u8> = vec![0u8; 128 * 4 * 2];
+    let mut bad_views = HashMap::new();
+    bad_views.insert(
+        "model.layers.0.self_attn.q_proj.lora_A.weight",
+        TensorView::new(Dtype::F16, vec![4, 256], &bad_a).unwrap(),
+    );
+    bad_views.insert(
+        "model.layers.0.self_attn.q_proj.lora_B.weight",
+        TensorView::new(Dtype::F16, vec![128, 4], &bad_b).unwrap(),
+    );
+    fs::write(
+        &bad_lora_path,
+        safetensors::serialize(&bad_views, None).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        causal.mount_lora("bad-lora", &bad_lora_path, 1.0).is_err(),
+        "mismatched LoRA dimensions must fail validation before mounting"
+    );
 }
