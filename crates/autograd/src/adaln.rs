@@ -373,3 +373,124 @@ pub fn sdpa_bshd<B: PrimBackend>(
     });
     Ok(Variable::from_op(out, gnode))
 }
+
+/// Differentiable zero-transpose fused Interleaved Rotary Position Embedding operating directly on
+/// `[B, S, H, D]` layout (`cos/sin: [S, D/2]`), rotating consecutive pairs `(x[2k], x[2k+1])` in a
+/// single Metal/CUDA/CPU kernel to feed [`sdpa_bshd`] without transposes or `cat` copies.
+///
+/// # Errors
+/// Propagates shape or execution errors.
+pub fn rope_interleaved_bshd<B: PrimBackend>(
+    x: &Variable<B>,
+    cos: &Tensor<B>,
+    sin: &Tensor<B>,
+) -> Result<Variable<B>> {
+    let y = x.data().rope_interleaved_bshd(cos, sin, false)?;
+    let needs_grad = is_grad_enabled() && x.requires_grad();
+    let gnode = needs_grad.then(|| {
+        let cos_s = cos.clone();
+        let sin_s = sin.clone();
+        Arc::new(GradNode::new(
+            "rope_interleaved_bshd",
+            vec![x.clone()],
+            move |dy| {
+                let dx = dy.data().rope_interleaved_bshd(&cos_s, &sin_s, true)?;
+                Ok(vec![Some(Variable::constant(dx))])
+            },
+        ))
+    });
+    Ok(Variable::from_op(y, gnode))
+}
+
+/// Differentiable Mish activation `x * tanh(softplus(x))` using the overflow-safe softplus form
+/// `min(relu(x) + ln(1 + exp(-|x|)), 20.0)` so `tanh` never overflows to `NaN` on Metal/CUDA.
+///
+/// # Errors
+/// Propagates autograd execution errors.
+pub fn mish<B: PrimBackend>(x: &Variable<B>) -> Result<Variable<B>> {
+    let sp = x
+        .relu()?
+        .add(&x.abs()?.neg()?.exp()?.add_scalar(1.0)?.log()?)?
+        .clamp(0.0, 20.0)?;
+    x.mul(&sp.tanh()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use tensa_cpu::CpuContext;
+    use tensa_tensor::Device;
+
+    use super::*;
+
+    #[test]
+    fn test_rope_interleaved_bshd_fwd_bwd_exact() -> Result<()> {
+        let dev = Device::new(Arc::new(CpuContext::new()))?;
+        let (b, s, h, d) = (2, 5, 3, 8);
+        let half = d / 2;
+        let x_vals: Vec<f32> = (0..(b * s * h * d))
+            .map(|i| ((i as f32) * 0.13).sin())
+            .collect();
+        let mut cos_v = Vec::with_capacity(s * half);
+        let mut sin_v = Vec::with_capacity(s * half);
+        for p in 0..s {
+            for k in 0..half {
+                let ang = (p as f32) * (k as f32 + 1.0) * 0.25;
+                cos_v.push(ang.cos());
+                sin_v.push(ang.sin());
+            }
+        }
+        let cos_t = Tensor::from_slice_f32(&dev, &cos_v, [s, half])?;
+        let sin_t = Tensor::from_slice_f32(&dev, &sin_v, [s, half])?;
+        let x = Variable::new(Tensor::from_slice_f32(&dev, &x_vals, [b, s, h, d])?, true);
+        let y = rope_interleaved_bshd(&x, &cos_t, &sin_t)?;
+        let y_vals = y.data().to_vec_f32()?;
+
+        for bi in 0..b {
+            for si in 0..s {
+                for hi in 0..h {
+                    for k in 0..half {
+                        let idx = ((bi * s + si) * h + hi) * d + 2 * k;
+                        let c = cos_v[si * half + k];
+                        let sv = sin_v[si * half + k];
+                        let exp0 = x_vals[idx] * c - x_vals[idx + 1] * sv;
+                        let exp1 = x_vals[idx + 1] * c + x_vals[idx] * sv;
+                        assert!((y_vals[idx] - exp0).abs() < 1e-5);
+                        assert!((y_vals[idx + 1] - exp1).abs() < 1e-5);
+                    }
+                }
+            }
+        }
+
+        let w_vals: Vec<f32> = (0..(b * s * h * d))
+            .map(|i| ((i as f32) * 0.27).cos())
+            .collect();
+        let w = Variable::constant(Tensor::from_slice_f32(&dev, &w_vals, [b, s, h, d])?);
+        let loss = y.mul(&w)?.sum_all()?;
+        loss.backward()?;
+        let grad = x.grad().expect("x grad").to_vec_f32()?;
+        let eps = 1e-3_f32;
+        for probe in [0usize, 7, 31, b * s * h * d - 1] {
+            let mut xp = x_vals.clone();
+            let mut xm = x_vals.clone();
+            xp[probe] += eps;
+            xm[probe] -= eps;
+            let yp = Tensor::from_slice_f32(&dev, &xp, [b, s, h, d])?
+                .rope_interleaved_bshd(&cos_t, &sin_t, false)?
+                .to_vec_f32()?;
+            let ym = Tensor::from_slice_f32(&dev, &xm, [b, s, h, d])?
+                .rope_interleaved_bshd(&cos_t, &sin_t, false)?
+                .to_vec_f32()?;
+            let lp: f32 = yp.iter().zip(&w_vals).map(|(a, b)| a * b).sum();
+            let lm: f32 = ym.iter().zip(&w_vals).map(|(a, b)| a * b).sum();
+            let fd = (lp - lm) / (2.0 * eps);
+            assert!(
+                (grad[probe] - fd).abs() < 1e-3,
+                "grad mismatch at {probe}: analytic={} fd={fd}",
+                grad[probe]
+            );
+        }
+        Ok(())
+    }
+}

@@ -87,6 +87,28 @@ struct AdaLnParams {
     uint _pad1;
 };
 
+struct RopeBshdParams {
+    uint batch;
+    uint seq;
+    uint heads;
+    uint half_dim;
+    float sin_sign; // +1.0 for forward, -1.0 for backward (orthogonal inverse)
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct GroupedConv1dParams {
+    uint batch;
+    uint seq;
+    uint dim;
+    uint groups;
+    uint g_dim;
+    uint kernel_size;
+    uint pad;
+    uint act_mish;
+};
+
 // ----------------------------------------------------------------------------
 // 1. Fused In-Place AdamW
 // ----------------------------------------------------------------------------
@@ -1149,6 +1171,78 @@ kernel void prim_gate_add_bwd_dmod_f32(
             sm[0][cl] + sm[1][cl] + sm[2][cl] + sm[3][cl]
           + sm[4][cl] + sm[5][cl] + sm[6][cl] + sm[7][cl];
     }
+}
+
+kernel void prim_rope_interleaved_bshd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* cos_tbl [[buffer(1)]],
+    device const float* sin_tbl [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant RopeBshdParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total_pairs = ulong(p.batch) * ulong(p.seq) * ulong(p.heads) * ulong(p.half_dim);
+    if (ulong(gid) >= total_pairs) return;
+    uint k = gid % p.half_dim;
+    uint t = gid / p.half_dim;
+    uint s = (t / p.heads) % p.seq;
+    ulong cs_off = ulong(s) * ulong(p.half_dim) + ulong(k);
+    float c = cos_tbl[cs_off];
+    float sv = sin_tbl[cs_off] * p.sin_sign;
+    float2 v = ((device const float2*)x)[gid];
+    float2 out;
+    out.x = fma(-v.y, sv, v.x * c);
+    out.y = fma(v.x, sv, v.y * c);
+    ((device float2*)y)[gid] = out;
+}
+
+/// Fused channel-last Grouped Conv1d (`[B, T, D]` with weight `[D, K, g_dim]` + `bias[D]` + optional
+/// fused Mish activation). Zero im2col allocation, vectorized float4 inner dot product.
+kernel void prim_grouped_conv1d_f32(
+    device const float* x [[buffer(0)]],
+    device const float* w [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant GroupedConv1dParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.seq) * ulong(p.dim);
+    if (ulong(gid) >= total) return;
+    uint out_c = gid % p.dim;
+    uint bt = gid / p.dim;
+    uint t = bt % p.seq;
+    uint b = bt / p.seq;
+    uint grp = out_c / p.g_dim;
+    uint c_base = grp * p.g_dim;
+
+    device const float* x_batch = x + ulong(b) * ulong(p.seq) * ulong(p.dim) + c_base;
+    device const float* w_out = w + ulong(out_c) * ulong(p.kernel_size) * ulong(p.g_dim);
+
+    float acc = bias[out_c];
+    bool vec4_ok = ((p.g_dim & 3u) == 0u) && ((c_base & 3u) == 0u);
+    uint g4 = p.g_dim >> 2;
+    for (uint k = 0u; k < p.kernel_size; ++k) {
+        int tin = int(t) + int(k) - int(p.pad);
+        if (tin < 0 || uint(tin) >= p.seq) continue;
+        device const float* xk = x_batch + ulong(tin) * ulong(p.dim);
+        device const float* wk = w_out + ulong(k) * ulong(p.g_dim);
+        if (vec4_ok) {
+            device const float4* x4 = (device const float4*)xk;
+            device const float4* w4 = (device const float4*)wk;
+            for (uint i = 0u; i < g4; ++i) {
+                acc += dot(x4[i], w4[i]);
+            }
+        } else {
+            for (uint i = 0u; i < p.g_dim; ++i) {
+                acc = fma(xk[i], wk[i], acc);
+            }
+        }
+    }
+    if (p.act_mish != 0u) {
+        float sp = min(max(acc, 0.0f) + log(1.0f + exp(-fabs(acc))), 20.0f);
+        acc = acc * tanh(sp);
+    }
+    y[gid] = acc;
 }
 
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
