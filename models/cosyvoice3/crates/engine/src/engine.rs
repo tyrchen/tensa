@@ -387,17 +387,37 @@ impl CosyVoice3Engine {
         &mut self.voice_cache
     }
 
-    /// Encodes `text` with the loaded Qwen2 tokenizer (keeping `<|endofprompt|>` intact).
+    /// Encodes `text` with the loaded Qwen2 tokenizer, always mapping `<|endofprompt|>` to
+    /// `cfg.llm.endofprompt_token_id` (`151646`) even when community `tokenizer.json` files omit
+    /// CosyVoice3's extra special-token table.
     ///
     /// # Errors
     ///
     /// Returns [`CosyVoice3Error::Tokenizer`] if tokenization fails.
     pub fn encode_text_ids(&self, text: &str) -> Result<Vec<u32>> {
-        let enc = self
-            .tokenizer
-            .encode(text, false)
-            .map_err(|e| CosyVoice3Error::Tokenizer(format!("encode failed: {e}")))?;
-        Ok(enc.get_ids().to_vec())
+        let eop = crate::frontend::ENDOFPROMPT_MARKER;
+        if !text.contains(eop) {
+            let enc = self
+                .tokenizer
+                .encode(text, false)
+                .map_err(|e| CosyVoice3Error::Tokenizer(format!("encode failed: {e}")))?;
+            return Ok(enc.get_ids().to_vec());
+        }
+        let mut out = Vec::new();
+        let parts: Vec<&str> = text.split(eop).collect();
+        for (idx, part) in parts.iter().enumerate() {
+            if !part.is_empty() {
+                let enc = self
+                    .tokenizer
+                    .encode(*part, false)
+                    .map_err(|e| CosyVoice3Error::Tokenizer(format!("encode failed: {e}")))?;
+                out.extend_from_slice(enc.get_ids());
+            }
+            if idx + 1 < parts.len() {
+                out.push(self.cfg.llm.endofprompt_token_id);
+            }
+        }
+        Ok(out)
     }
 
     /// Encodes a reference audio clip into a reusable [`VoiceProfile`] and persists it in cache.

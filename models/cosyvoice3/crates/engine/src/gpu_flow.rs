@@ -143,10 +143,22 @@ impl<B: Backend> GpuCausalDiT<B> {
         )?;
 
         let est = format!("{pfx}decoder.estimator");
-        let time_mlp0 =
-            load_gpu_linear(&gpu, store, &format!("{est}.time_embed.time_mlp.0"), d, 256)?;
-        let time_mlp2 =
-            load_gpu_linear(&gpu, store, &format!("{est}.time_embed.time_mlp.2"), d, d)?;
+        let tm0_p = pick_prefix(
+            store,
+            &[
+                format!("{est}.time_embed.time_mlp.0"),
+                format!("{est}.time_embed.time_mlp_0"),
+            ],
+        );
+        let tm2_p = pick_prefix(
+            store,
+            &[
+                format!("{est}.time_embed.time_mlp.2"),
+                format!("{est}.time_embed.time_mlp_2"),
+            ],
+        );
+        let time_mlp0 = load_gpu_linear(&gpu, store, &tm0_p, d, 256)?;
+        let time_mlp2 = load_gpu_linear(&gpu, store, &tm2_p, d, d)?;
         let input_proj =
             load_gpu_linear(&gpu, store, &format!("{est}.input_embed.proj"), d, in_cat)?;
 
@@ -188,9 +200,15 @@ impl<B: Backend> GpuCausalDiT<B> {
             qkv_b.extend_from_slice(&k_b);
             qkv_b.extend_from_slice(&v_b);
             let to_qkv = GpuLinear::upload_dense(&gpu, &qkv_w, 3 * inner, d, Some(&qkv_b))?;
-            let to_out = load_gpu_linear(&gpu, store, &format!("{b}.attn.to_out.0"), d, inner)?;
-            let ff0 = load_gpu_linear(&gpu, store, &format!("{b}.ff.ff.0.0"), ff_dim, d)?;
-            let ff2 = load_gpu_linear(&gpu, store, &format!("{b}.ff.ff.2"), d, ff_dim)?;
+            let out_p = pick_prefix(
+                store,
+                &[format!("{b}.attn.to_out.0"), format!("{b}.attn.to_out_0")],
+            );
+            let ff0_p = pick_prefix(store, &[format!("{b}.ff.ff.0.0"), format!("{b}.ff.ff_0_0")]);
+            let ff2_p = pick_prefix(store, &[format!("{b}.ff.ff.2"), format!("{b}.ff.ff_2")]);
+            let to_out = load_gpu_linear(&gpu, store, &out_p, d, inner)?;
+            let ff0 = load_gpu_linear(&gpu, store, &ff0_p, ff_dim, d)?;
+            let ff2 = load_gpu_linear(&gpu, store, &ff2_p, d, ff_dim)?;
             blocks.push(GpuDiTBlock {
                 adaln,
                 to_qkv,
@@ -859,6 +877,15 @@ fn host_linear(x: &[f32], w: &[f32], b: &[f32], rows: usize, k: usize, n: usize)
         }
     }
     out
+}
+
+fn pick_prefix(store: &WeightStore, candidates: &[String]) -> String {
+    for c in candidates {
+        if store.contains(&format!("{c}.weight")) {
+            return c.clone();
+        }
+    }
+    candidates[0].clone()
 }
 
 fn load_gpu_linear<B: Backend>(

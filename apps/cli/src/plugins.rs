@@ -320,7 +320,7 @@ fn resolve_cosyvoice3() -> Option<PathBuf> {
     [
         "mlx-community/Fun-CosyVoice3-0.5B-2512-8bit",
         "mlx-community/Fun-CosyVoice3-0.5B-2512-4bit",
-        "mlx-community/Fun-CosyVoice3-0.5B-2512-bf16",
+        "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
     ]
     .into_iter()
     .find_map(crate::hub::find_cached_hf_snapshot)

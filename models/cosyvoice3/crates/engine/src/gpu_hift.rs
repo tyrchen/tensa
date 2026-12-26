@@ -77,7 +77,9 @@ impl<B: Backend> GpuCausalHiFT<B> {
         root_cfg: &CosyVoice3Config,
     ) -> Result<Self> {
         let cfg = &root_cfg.hifigan;
-        let pfx = if store.contains("hifigan.conv_pre.weight") {
+        let pfx = if store.contains("hifigan.conv_pre.weight")
+            || store.contains("hifigan.conv_pre.conv.weight")
+        {
             "hifigan."
         } else {
             ""
@@ -87,13 +89,9 @@ impl<B: Backend> GpuCausalHiFT<B> {
         for i in 0..5 {
             let cin = if i == 0 { cfg.in_channels } else { cond_ch };
             let k = if i == 0 { 4 } else { 3 };
-            f0_layers.push(load_host_conv1d(
-                store,
-                &format!("{pfx}f0_predictor.condnet.{}", i * 2),
-                cond_ch,
-                cin,
-                k,
-            )?);
+            let pt = format!("{pfx}f0_predictor.condnet.{}", i * 2);
+            let mlx = format!("{pfx}f0_predictor.condnet_{}", i * 2);
+            f0_layers.push(load_host_conv1d_any(store, &[&pt, &mlx], cond_ch, cin, k)?);
         }
         let f0_classifier_w = get_2d(
             store,
@@ -778,6 +776,40 @@ fn causal_conv1d_downsample_ct(
     out
 }
 
+fn load_host_conv1d_any(
+    store: &WeightStore,
+    prefixes: &[&str],
+    c_out: usize,
+    c_in: usize,
+    k: usize,
+) -> Result<HostConv1d> {
+    for &prefix in prefixes {
+        for suffix in ["", ".conv"] {
+            let wk = format!("{prefix}{suffix}.weight");
+            let bk = format!("{prefix}{suffix}.bias");
+            if store.contains(&wk) {
+                let weight = store.get_conv1d_oik(&wk, c_out, c_in, k)?;
+                let bias = if store.contains(&bk) {
+                    get_1d(store, &bk, c_out)?
+                } else {
+                    vec![0.0; c_out]
+                };
+                return Ok(HostConv1d {
+                    weight,
+                    bias,
+                    c_out,
+                    c_in,
+                    kernel_size: k,
+                });
+            }
+        }
+    }
+    Err(CosyVoice3Error::weight(
+        prefixes.join(" | "),
+        format!("missing Conv1d [{c_out}, {c_in}, {k}]"),
+    ))
+}
+
 fn load_host_conv1d(
     store: &WeightStore,
     prefix: &str,
@@ -785,15 +817,7 @@ fn load_host_conv1d(
     c_in: usize,
     k: usize,
 ) -> Result<HostConv1d> {
-    let weight = store.get_conv1d_oik(&format!("{prefix}.weight"), c_out, c_in, k)?;
-    let bias = get_1d(store, &format!("{prefix}.bias"), c_out)?;
-    Ok(HostConv1d {
-        weight,
-        bias,
-        c_out,
-        c_in,
-        kernel_size: k,
-    })
+    load_host_conv1d_any(store, &[prefix], c_out, c_in, k)
 }
 
 fn load_gpu_conv1d<B: Backend>(
@@ -804,9 +828,8 @@ fn load_gpu_conv1d<B: Backend>(
     c_in: usize,
     k: usize,
 ) -> Result<GpuConv1d<B>> {
-    let weight = store.get_conv1d_oik(&format!("{prefix}.weight"), c_out, c_in, k)?;
-    let bias = get_1d(store, &format!("{prefix}.bias"), c_out)?;
-    GpuConv1d::upload(gpu, &weight, &bias, c_out, c_in, k, 1)
+    let host = load_host_conv1d_any(store, &[prefix], c_out, c_in, k)?;
+    GpuConv1d::upload(gpu, &host.weight, &host.bias, c_out, c_in, k, 1)
 }
 
 fn load_gpu_resblock<B: Backend>(

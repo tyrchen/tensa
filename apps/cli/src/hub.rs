@@ -247,13 +247,13 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         description: "TTS compact 4-bit quantized Fun-CosyVoice 3.0 weights",
     },
     ModelPreset {
-        name: "cosyvoice3-bf16",
-        repo_id: "mlx-community/Fun-CosyVoice3-0.5B-2512-bf16",
+        name: "cosyvoice3-fp16",
+        repo_id: "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
         companion_tokenizer_repo: None,
         required_files: None,
         requires_root_tokenizer: false,
-        approx_size: "~1.8 GB",
-        description: "TTS full BF16 precision Fun-CosyVoice 3.0 weights",
+        approx_size: "~2.0 GB",
+        description: "TTS full FP16 precision Fun-CosyVoice 3.0 weights",
     },
     ModelPreset {
         name: "ace-music",

@@ -1251,4 +1251,127 @@ mod metal_e2e {
             "GPU VRAM leak after dropping CosyVoice3Engine: after={after_drop}, peak={peak_bytes}"
         );
     }
+
+    #[test]
+    #[ignore = "requires local mlx-community/Fun-CosyVoice3-0.5B-2512-8bit snapshot (`tensa pull \
+                cosyvoice3`)"]
+    #[allow(clippy::disallowed_methods)]
+    fn real_checkpoint_metal_synthesis_and_streaming_bench() {
+        let model_dir = std::env::var_os("COSYVOICE3_REAL_MODEL_DIR")
+            .map(std::path::PathBuf::from)
+            .expect("set COSYVOICE3_REAL_MODEL_DIR to a cached Fun-CosyVoice3 snapshot");
+        let ref_wav_path = std::env::var_os("COSYVOICE3_REF_WAV")
+            .map(std::path::PathBuf::from)
+            .expect("set COSYVOICE3_REF_WAV to a reference WAV file");
+        let out_wav_path = std::env::var_os("COSYVOICE3_OUT_WAV").map(std::path::PathBuf::from);
+
+        let backend = Arc::new(tensa_metal::MetalContext::new().expect("metal"));
+        let baseline = backend.current_allocated_bytes();
+        let t_load = std::time::Instant::now();
+        let dir = tempdir().expect("tmp voices");
+        let mut engine = CosyVoice3Engine::from_pretrained_metal(
+            Arc::clone(&backend),
+            &model_dir,
+            Some(dir.path().to_path_buf()),
+        )
+        .expect("load real Fun-CosyVoice3-0.5B-2512-8bit on Metal");
+        let load_ms = t_load.elapsed().as_secs_f64() * 1_000.0;
+        let loaded_mib = backend.current_allocated_bytes() / (1024 * 1024);
+        println!(
+            "[REAL-CV3] loaded on {} in {:.1} ms | GPU VRAM={} MiB (baseline={} MiB)",
+            engine.backend_name(),
+            load_ms,
+            loaded_mib,
+            baseline / (1024 * 1024)
+        );
+
+        let ref_bytes = std::fs::read(&ref_wav_path).expect("read ref wav");
+        let cancel = AtomicBool::new(false);
+        let text = "你好，欢迎使用 Tensa 原生语音引擎，当前距离 5.5 米，测试正常！";
+        let req = SynthesisRequest::builder()
+            .text(text)
+            .voice_id("real_ref")
+            .ref_audio_bytes(ref_bytes)
+            .seed(1986)
+            .build();
+
+        let (pcm, stats) = engine
+            .synthesize(&req, &cancel)
+            .expect("real offline synth");
+        let dur_s = (pcm.len() as f64) / f64::from(COSYVOICE3_SAMPLE_RATE);
+        let rms = (pcm
+            .iter()
+            .map(|&s| f64::from(s) * f64::from(s))
+            .sum::<f64>()
+            / (pcm.len().max(1) as f64))
+            .sqrt();
+        println!(
+            "[REAL-CV3] offline: tokens={} mel={} samples={} dur={:.2}s elapsed={:.1}ms RTF={:.3} \
+             rms={:.4} truncated={}",
+            stats.speech_tokens,
+            stats.mel_frames,
+            stats.audio_samples,
+            dur_s,
+            stats.elapsed_ms,
+            stats.rtf,
+            rms,
+            stats.truncated
+        );
+        assert!(
+            pcm.len() >= 12_000,
+            "real synthesis audio unexpectedly short"
+        );
+        assert!(rms > 1e-3, "real synthesis audio is silent (rms={rms})");
+        assert!(pcm.iter().all(|s| s.is_finite()));
+
+        if let Some(ref out_path) = out_wav_path {
+            let wav = encode_wav_pcm16_bytes(&pcm, COSYVOICE3_SAMPLE_RATE).expect("wav");
+            std::fs::write(out_path, wav).expect("write out wav");
+            println!("[REAL-CV3] wrote {}", out_path.display());
+        }
+
+        let profile = engine.resolve_voice_profile(&req).expect("cached voice");
+        let t_stream = std::time::Instant::now();
+        let mut sess = BiStreamSession::open(&engine, profile, None, None, None, 1986)
+            .expect("open real stream");
+        let mut chunks = Vec::new();
+        let mut ttfa_ms: Option<f64> = None;
+        for delta in ["你好，欢迎使用 Tensa，", "当前距离 5.5 米，测试正常！"] {
+            let emitted = sess.push_text(&engine, delta, &cancel).expect("push delta");
+            if ttfa_ms.is_none() && !emitted.is_empty() {
+                ttfa_ms = Some(t_stream.elapsed().as_secs_f64() * 1_000.0);
+            }
+            chunks.extend(emitted);
+        }
+        sess.begin_drain().expect("drain");
+        let (tail_chunks, stream_stats) = sess.finish(&engine, &cancel).expect("finish stream");
+        if ttfa_ms.is_none() && !tail_chunks.is_empty() {
+            ttfa_ms = Some(t_stream.elapsed().as_secs_f64() * 1_000.0);
+        }
+        chunks.extend(tail_chunks);
+        let stream_dur_s = (stream_stats.audio_samples as f64) / f64::from(COSYVOICE3_SAMPLE_RATE);
+        println!(
+            "[REAL-CV3] stream: chunks={} tokens={} dur={:.2}s TTFA={:.1}ms elapsed={:.1}ms \
+             RTF={:.3}",
+            chunks.len(),
+            stream_stats.speech_tokens,
+            stream_dur_s,
+            ttfa_ms.unwrap_or(-1.0),
+            stream_stats.elapsed_ms,
+            stream_stats.rtf
+        );
+        assert!(!chunks.is_empty() && stream_stats.audio_samples > 0);
+        drop(sess);
+
+        let peak_mib = backend.current_allocated_bytes() / (1024 * 1024);
+        backend.with_autoreleasepool(|| {
+            drop(engine);
+        });
+        let after_mib = backend.current_allocated_bytes() / (1024 * 1024);
+        println!(
+            "[REAL-CV3] VRAM lifecycle: peak={} MiB -> after_drop={} MiB",
+            peak_mib, after_mib
+        );
+        assert!(after_mib < peak_mib);
+    }
 }

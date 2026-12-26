@@ -114,6 +114,12 @@ impl CausalMaskedDiffWithDiT {
         let mut blocks = Vec::with_capacity(dit.depth);
         for i in 0..dit.depth {
             let b = format!("{est}.transformer_blocks.{i}");
+            let out_p = pick_prefix(
+                store,
+                &[format!("{b}.attn.to_out.0"), format!("{b}.attn.to_out_0")],
+            );
+            let ff0_p = pick_prefix(store, &[format!("{b}.ff.ff.0.0"), format!("{b}.ff.ff_0_0")]);
+            let ff2_p = pick_prefix(store, &[format!("{b}.ff.ff.2"), format!("{b}.ff.ff_2")]);
             blocks.push(DitBlockWeights {
                 adaln_w: get_2d(store, &format!("{b}.attn_norm.linear.weight"), 6 * d, d)?,
                 adaln_b: get_1d(store, &format!("{b}.attn_norm.linear.bias"), 6 * d)?,
@@ -123,12 +129,12 @@ impl CausalMaskedDiffWithDiT {
                 to_k_b: get_1d(store, &format!("{b}.attn.to_k.bias"), inner)?,
                 to_v_w: get_2d(store, &format!("{b}.attn.to_v.weight"), inner, d)?,
                 to_v_b: get_1d(store, &format!("{b}.attn.to_v.bias"), inner)?,
-                to_out_w: get_2d(store, &format!("{b}.attn.to_out.0.weight"), d, inner)?,
-                to_out_b: get_1d(store, &format!("{b}.attn.to_out.0.bias"), d)?,
-                ff0_w: get_2d(store, &format!("{b}.ff.ff.0.0.weight"), ff_inner, d)?,
-                ff0_b: get_1d(store, &format!("{b}.ff.ff.0.0.bias"), ff_inner)?,
-                ff2_w: get_2d(store, &format!("{b}.ff.ff.2.weight"), d, ff_inner)?,
-                ff2_b: get_1d(store, &format!("{b}.ff.ff.2.bias"), d)?,
+                to_out_w: get_2d(store, &format!("{out_p}.weight"), d, inner)?,
+                to_out_b: get_1d(store, &format!("{out_p}.bias"), d)?,
+                ff0_w: get_2d(store, &format!("{ff0_p}.weight"), ff_inner, d)?,
+                ff0_b: get_1d(store, &format!("{ff0_p}.bias"), ff_inner)?,
+                ff2_w: get_2d(store, &format!("{ff2_p}.weight"), d, ff_inner)?,
+                ff2_b: get_1d(store, &format!("{ff2_p}.bias"), d)?,
             });
         }
 
@@ -144,6 +150,21 @@ impl CausalMaskedDiffWithDiT {
             } else {
                 format!("{est}.input_embed.conv_pos_embed.conv2.0")
             };
+
+        let tm0_p = pick_prefix(
+            store,
+            &[
+                format!("{est}.time_embed.time_mlp.0"),
+                format!("{est}.time_embed.time_mlp_0"),
+            ],
+        );
+        let tm2_p = pick_prefix(
+            store,
+            &[
+                format!("{est}.time_embed.time_mlp.2"),
+                format!("{est}.time_embed.time_mlp_2"),
+            ],
+        );
 
         let rand_noise_frames = 50 * 60; // 60 s deterministic noise bank (extends on demand)
         let rand_noise = deterministic_normal(0, dit.mel_dim * rand_noise_frames);
@@ -168,15 +189,10 @@ impl CausalMaskedDiffWithDiT {
                 cfg.output_size,
             )?,
             pre_lookahead,
-            time_mlp0_w: get_2d(
-                store,
-                &format!("{est}.time_embed.time_mlp.0.weight"),
-                d,
-                256,
-            )?,
-            time_mlp0_b: get_1d(store, &format!("{est}.time_embed.time_mlp.0.bias"), d)?,
-            time_mlp2_w: get_2d(store, &format!("{est}.time_embed.time_mlp.2.weight"), d, d)?,
-            time_mlp2_b: get_1d(store, &format!("{est}.time_embed.time_mlp.2.bias"), d)?,
+            time_mlp0_w: get_2d(store, &format!("{tm0_p}.weight"), d, 256)?,
+            time_mlp0_b: get_1d(store, &format!("{tm0_p}.bias"), d)?,
+            time_mlp2_w: get_2d(store, &format!("{tm2_p}.weight"), d, d)?,
+            time_mlp2_b: get_1d(store, &format!("{tm2_p}.bias"), d)?,
             input_proj_w: get_2d(store, &format!("{est}.input_embed.proj.weight"), d, in_cat)?,
             input_proj_b: get_1d(store, &format!("{est}.input_embed.proj.bias"), d)?,
             pos_conv1_w: store.get_conv1d_oik(
@@ -791,6 +807,15 @@ fn linear(x: &[f32], w: &[f32], b: Option<&[f32]>, rows: usize, k: usize, n: usi
         }
     }
     out
+}
+
+fn pick_prefix(store: &WeightStore, candidates: &[String]) -> String {
+    for c in candidates {
+        if store.contains(&format!("{c}.weight")) {
+            return c.clone();
+        }
+    }
+    candidates[0].clone()
 }
 
 fn get_1d(store: &WeightStore, key: &str, len: usize) -> Result<Vec<f32>> {
