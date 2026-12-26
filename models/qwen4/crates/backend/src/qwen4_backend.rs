@@ -224,6 +224,10 @@ mod metal_impl {
     }
 }
 
+/// Shared NVRTC prelude for Qwen4 and downstream kernels such as Fish Audio.
+#[cfg(feature = "cuda")]
+pub const CUDA_PRELUDE: &str = include_str!("../kernels/common.cuh");
+
 #[cfg(feature = "cuda")]
 mod cuda_impl {
     use tensa_core::{CudaSourceBundle, Result};
@@ -238,7 +242,7 @@ mod cuda_impl {
     pub const QWEN4_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
         name: "qwen4_kernels.cu",
         prelude_name: "common.cuh",
-        prelude: include_str!("../kernels/common.cuh"),
+        prelude: super::CUDA_PRELUDE,
         sources: &[
             ("qmv_affine.cu", include_str!("../kernels/qmv_affine.cu")),
             ("marlin_ops.cu", include_str!("../kernels/marlin_ops.cu")),

@@ -46,6 +46,7 @@ jobs:
             rust:
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'Makefile'
               - 'rust-toolchain.toml'
               - 'deny.toml'
               - 'crates/**'
@@ -96,6 +97,8 @@ jobs:
         run: cargo +nightly fmt --all -- --check
       - name: Check dependencies (advisories, licenses, bans, sources)
         run: cargo deny check
+      - name: Check crates.io metadata and publish order
+        run: make check-crate-metadata
       - name: Enforce module size & boundary gates (clade:DES-504)
         run: make check-boundaries-static
 
