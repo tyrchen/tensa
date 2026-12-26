@@ -51,10 +51,63 @@ impl Q8State {
     }
 }
 
+/// Blockwise 8-bit quantized second-moment buffer (`BLOCK_SIZE = 256`, ~3.94× smaller than FP32).
+///
+/// Stores `sqrt(v)` in unsigned `u8` (`0..=255`) rather than quantizing `v = g^2` linearly in `i8`:
+/// linear `v` quantization underflows small entries (`|g_i| < |g_max| / 16`) to exact zero while
+/// `m_i` remains non-zero, triggering `m_hat / eps` weight explosions. Storing `sqrt(v)` preserves
+/// linear dynamic range matching `m` at identical 1 byte/element memory cost.
+#[derive(Debug, Clone)]
+struct Q8SqrtState {
+    q: Vec<u8>,
+    scales: Vec<f32>,
+}
+
+impl Q8SqrtState {
+    const BLOCK: usize = 256;
+
+    fn quantize(vals: &[f32]) -> Self {
+        let n_blocks = vals.len().div_ceil(Self::BLOCK);
+        let mut q = vec![0_u8; vals.len()];
+        let mut scales = vec![0.0_f32; n_blocks];
+        for (bi, chunk) in vals.chunks(Self::BLOCK).enumerate() {
+            let amax_sqrt = chunk
+                .iter()
+                .fold(0.0_f32, |acc, &v| acc.max(v.max(0.0).sqrt()));
+            let scale = if amax_sqrt > 0.0 {
+                amax_sqrt / 255.0
+            } else {
+                1.0
+            };
+            scales[bi] = scale;
+            let inv = 1.0 / scale;
+            let base = bi * Self::BLOCK;
+            for (i, &v) in chunk.iter().enumerate() {
+                let s = v.max(0.0).sqrt();
+                q[base + i] = (s * inv).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+        Self { q, scales }
+    }
+
+    fn dequantize(&self) -> Vec<f32> {
+        let mut out = vec![0.0_f32; self.q.len()];
+        for (bi, chunk) in self.q.chunks(Self::BLOCK).enumerate() {
+            let scale = self.scales[bi];
+            let base = bi * Self::BLOCK;
+            for (i, &qv) in chunk.iter().enumerate() {
+                let s = f32::from(qv) * scale;
+                out[base + i] = s * s;
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug)]
 enum AdamMoment<B: PrimBackend> {
     Fp32 { m: Tensor<B>, v: Tensor<B> },
-    Q8 { m: Q8State, v: Q8State },
+    Q8 { m: Q8State, v: Q8SqrtState },
 }
 
 /// Decoupled Weight Decay AdamW optimizer supporting both exact FP32 moments and 8-bit blockwise
@@ -159,7 +212,7 @@ impl<B: PrimBackend> Optimizer<B> for AdamW<B> {
                     }
                     self.states[gi][pi] = Some(AdamMoment::Q8 {
                         m: Q8State::quantize(&mv),
-                        v: Q8State::quantize(&vv),
+                        v: Q8SqrtState::quantize(&vv),
                     });
                     Tensor::from_slice_f32(p_f32.device(), &out_p, p_f32.shape().clone())?
                 } else {

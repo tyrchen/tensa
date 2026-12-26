@@ -2077,7 +2077,7 @@ kernel void audio_spec_grad_mag_f32(
     float lmag_scale = (0.5f * p.loss_weight) / (p.n_res * float(p.mag_len));
     float g = sc_scale * (mp - mg);
     if (mp >= 1e-4f) {
-        float diff = log(mp) - log(max(mg, 1e-4f));
+        float diff = mp - max(mg, 1e-4f);
         float sgn = (diff > 0.0f) ? 1.0f : ((diff < 0.0f) ? -1.0f : 0.0f);
         g += lmag_scale * sgn / mp;
     }
@@ -2095,7 +2095,7 @@ kernel void audio_spec_grad_mel_f32(
     float mel_min = (p.mel_min > 0.0f) ? p.mel_min : 1e-5f;
     float mp = ml_p[gid];
     if (mp >= mel_min) {
-        float diff = log(mp) - log(max(ml_g[gid], mel_min));
+        float diff = mp - max(ml_g[gid], mel_min);
         float sgn = (diff > 0.0f) ? 1.0f : ((diff < 0.0f) ? -1.0f : 0.0f);
         d_ml[gid] = (p.loss_weight / (p.n_res * float(p.mel_len))) * sgn / mp;
     } else {

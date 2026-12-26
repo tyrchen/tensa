@@ -6,7 +6,7 @@ use std::{
     fmt,
     path::PathBuf,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
@@ -17,7 +17,7 @@ use objc2::{
     runtime::ProtocolObject,
     sel,
 };
-use objc2_foundation::{NSArray, NSObjectProtocol, NSString, NSURL};
+use objc2_foundation::{NSArray, NSObjectProtocol, NSRange, NSString, NSURL};
 use objc2_metal::{
     MTL4CommandQueue, MTLAllocation, MTLBinaryArchive, MTLBinaryArchiveDescriptor,
     MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
@@ -212,6 +212,10 @@ impl GpuProfile {
 }
 
 static ARCHIVE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+// Apple's `MTLBinaryArchive` (`addComputePipelineFunctionsWithDescriptor` / `serializeToURL` ->
+// `-[MTLCompiler generateMachOWithID:...]`) is not safe under concurrent in-process serialization
+// and can dereference NULL when multiple threads flush archives simultaneously.
+static ARCHIVE_IO_LOCK: Mutex<()> = Mutex::new(());
 
 fn metal_archive_enabled() -> bool {
     std::env::var("TENSA_METAL_ARCHIVE")
@@ -326,6 +330,9 @@ impl PersistentArchive {
         );
         let path = dir.join(filename);
 
+        let _io_guard = ARCHIVE_IO_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let desc = MTLBinaryArchiveDescriptor::new();
         let mut loaded_from_disk = false;
         let raw = if path.is_file() {
@@ -371,6 +378,9 @@ impl PersistentArchive {
         if !self.dirty.swap(false, Ordering::AcqRel) {
             return;
         }
+        let _io_guard = ARCHIVE_IO_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let seq = ARCHIVE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_name = format!(
             "{}.tmp.{}.{}",
@@ -382,13 +392,18 @@ impl PersistentArchive {
             seq
         );
         let tmp_path = self.path.with_file_name(tmp_name);
-        let ns_tmp = NSString::from_str(&tmp_path.to_string_lossy());
-        let tmp_url = NSURL::fileURLWithPath(&ns_tmp);
-        if let Err(err) = self.raw.serializeToURL_error(&tmp_url) {
+        let serialize_res = with_autoreleasepool(|| {
+            let ns_tmp = NSString::from_str(&tmp_path.to_string_lossy());
+            let tmp_url = NSURL::fileURLWithPath(&ns_tmp);
+            self.raw
+                .serializeToURL_error(&tmp_url)
+                .map_err(|err| err.localizedDescription().to_string())
+        });
+        if let Err(err) = serialize_res {
             let _ = std::fs::remove_file(&tmp_path);
             tracing::debug!(
                 path = %self.path.display(),
-                error = %err.localizedDescription(),
+                error = %err,
                 "failed to serialize Metal binary archive"
             );
             return;
@@ -523,11 +538,15 @@ impl MetalLibrary {
                     name: format!("{}::{fn_name}", self.name),
                     reason: err.localizedDescription().to_string(),
                 })?;
-            if arch
-                .raw
-                .addComputePipelineFunctionsWithDescriptor_error(&desc)
-                .is_ok()
-            {
+            let added = {
+                let _io_guard = ARCHIVE_IO_LOCK
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                arch.raw
+                    .addComputePipelineFunctionsWithDescriptor_error(&desc)
+                    .is_ok()
+            };
+            if added {
                 arch.dirty.store(true, Ordering::Release);
             }
             compiled
@@ -1059,6 +1078,83 @@ impl Backend for MetalContext {
         })?;
         dst.copy_from_slice(stage.as_bytes()?);
         Ok(())
+    }
+
+    fn zero_buffer(&self, buf: &mut MetalBuffer) -> Result<()> {
+        if buf.len_bytes() == 0 {
+            return Ok(());
+        }
+        if buf.placement() == Placement::Host {
+            buf.as_mut_bytes()?.fill(0);
+            return Ok(());
+        }
+        let range = NSRange::new(buf.base_offset(), buf.len_bytes());
+        with_autoreleasepool(|| -> Result<()> {
+            let cmd_buf = self.queue.commandBuffer().ok_or_else(|| {
+                BackendError::Execution("MTLCommandQueue::commandBuffer returned nil".to_owned())
+            })?;
+            let blit = cmd_buf.blitCommandEncoder().ok_or_else(|| {
+                BackendError::Execution(
+                    "MTLCommandBuffer::blitCommandEncoder returned nil".to_owned(),
+                )
+            })?;
+            blit.fillBuffer_range_value(buf.raw(), range, 0);
+            blit.endEncoding();
+            cmd_buf.commit();
+            cmd_buf.waitUntilCompleted();
+            if cmd_buf.status() == MTLCommandBufferStatus::Error {
+                return Err(BackendError::Execution(
+                    "Metal blit zero_buffer failed".to_owned(),
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn fill_u32_buffer(&self, buf: &mut MetalBuffer, value: u32) -> Result<()> {
+        let byte_len = (buf.len_bytes() / 4) * 4;
+        if byte_len == 0 {
+            return Ok(());
+        }
+        let pattern = value.to_ne_bytes();
+        if buf.placement() == Placement::Host {
+            let bytes = buf.as_mut_bytes()?;
+            for chunk in bytes.as_chunks_mut::<4>().0 {
+                chunk.copy_from_slice(&pattern);
+            }
+            return Ok(());
+        }
+        if pattern[0] == pattern[1] && pattern[1] == pattern[2] && pattern[2] == pattern[3] {
+            let range = NSRange::new(buf.base_offset(), byte_len);
+            let fill_byte = pattern[0];
+            return with_autoreleasepool(|| -> Result<()> {
+                let cmd_buf = self.queue.commandBuffer().ok_or_else(|| {
+                    BackendError::Execution(
+                        "MTLCommandQueue::commandBuffer returned nil".to_owned(),
+                    )
+                })?;
+                let blit = cmd_buf.blitCommandEncoder().ok_or_else(|| {
+                    BackendError::Execution(
+                        "MTLCommandBuffer::blitCommandEncoder returned nil".to_owned(),
+                    )
+                })?;
+                blit.fillBuffer_range_value(buf.raw(), range, fill_byte);
+                blit.endEncoding();
+                cmd_buf.commit();
+                cmd_buf.waitUntilCompleted();
+                if cmd_buf.status() == MTLCommandBufferStatus::Error {
+                    return Err(BackendError::Execution(
+                        "Metal blit fill_u32_buffer failed".to_owned(),
+                    ));
+                }
+                Ok(())
+            });
+        }
+        let mut staging = vec![0_u8; byte_len];
+        for chunk in staging.as_chunks_mut::<4>().0 {
+            chunk.copy_from_slice(&pattern);
+        }
+        self.write_device_bytes_at(buf, 0, &staging)
     }
 
     fn begin(&self, opts: BatchOptions) -> Result<CommandBatch> {

@@ -1159,7 +1159,7 @@ extern "C" __global__ void audio_spec_grad_mag_f32(
     float lmag_scale = (0.5f * p.loss_weight) / (p.n_res * (float)p.mag_len);
     float g = sc_scale * (mp - mg);
     if (mp >= 1e-4f) {
-        float diff = logf(mp) - logf(fmaxf(mg, 1e-4f));
+        float diff = mp - fmaxf(mg, 1e-4f);
         float sgn = (diff > 0.0f) ? 1.0f : ((diff < 0.0f) ? -1.0f : 0.0f);
         g += lmag_scale * sgn / mp;
     }
@@ -1173,7 +1173,7 @@ extern "C" __global__ void audio_spec_grad_mel_f32(
     float mel_min = (p.mel_min > 0.0f) ? p.mel_min : 1e-5f;
     float mp = ml_p[i];
     if (mp >= mel_min) {
-        float diff = logf(mp) - logf(fmaxf(ml_g[i], mel_min));
+        float diff = mp - fmaxf(ml_g[i], mel_min);
         float sgn = (diff > 0.0f) ? 1.0f : ((diff < 0.0f) ? -1.0f : 0.0f);
         d_ml[i] = (p.loss_weight / (p.n_res * (float)p.mel_len)) * sgn / mp;
     } else {

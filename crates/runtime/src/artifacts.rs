@@ -348,11 +348,16 @@ fn sanitize_extension(ext: &str) -> Result<String> {
 fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactMeta> {
     let cap_str: String = row.get(1)?;
     let capability = match cap_str.as_str() {
+        "chat" => ModelCapability::Chat,
         "tts" => ModelCapability::Tts,
         "asr" => ModelCapability::Asr,
         "music" => ModelCapability::Music,
         "video" => ModelCapability::Video,
+        "image" => ModelCapability::Image,
         "svg" => ModelCapability::Svg,
+        "turn-detection" => ModelCapability::TurnDetection,
+        "realtime" => ModelCapability::Realtime,
+        "decide" => ModelCapability::Decide,
         _ => ModelCapability::Chat,
     };
     let size_i64: i64 = row.get(5)?;
