@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use gemma4_backbone::{Gemma4RopeParameters, Gemma4VisionConfig, LayerAttentionType};
+use gemma4_backbone::{Gemma4RopeParameters, Gemma4VisionConfig, LayerAttentionType, RopeParams};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{EmbeddingGemma2Error, Result};
@@ -71,7 +71,7 @@ pub struct EmbeddingGemma2TextConfig {
     #[serde(default)]
     pub per_layer_config: BTreeMap<String, PerLayerAttentionOverride>,
     /// RoPE parameters for sliding and full attention layers.
-    #[serde(default)]
+    #[serde(default = "default_rope_parameters")]
     pub rope_parameters: Gemma4RopeParameters,
 }
 
@@ -152,9 +152,17 @@ impl EmbeddingGemma2TextConfig {
             LayerAttentionType::FullAttention => &self.rope_parameters.full_attention,
         };
         let half = head_dim / 2;
-        let inv_freq: Vec<f64> = (0..half)
-            .map(|i| 1.0_f64 / rp.rope_theta.powf((2 * i) as f64 / (head_dim as f64)))
-            .collect();
+        let rope_angles = if rp.rope_type == "proportional" {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let rotated = (rp.partial_rotary_factor.clamp(0.0, 1.0) * (head_dim as f64)) as usize;
+            (rotated / 2).min(half)
+        } else {
+            half
+        };
+        let mut inv_freq = vec![0.0_f64; half];
+        for (i, slot) in inv_freq.iter_mut().enumerate().take(rope_angles) {
+            *slot = 1.0_f64 / rp.rope_theta.powf((2 * i) as f64 / (head_dim as f64));
+        }
 
         let mut cos = Vec::with_capacity(capacity * half);
         let mut sin = Vec::with_capacity(capacity * half);
@@ -407,6 +415,20 @@ const fn default_eoi() -> u32 {
 const fn default_vision_soft_tokens() -> usize {
     280
 }
+fn default_rope_parameters() -> Gemma4RopeParameters {
+    Gemma4RopeParameters {
+        sliding_attention: RopeParams {
+            rope_theta: 10_000.0,
+            partial_rotary_factor: 1.0,
+            rope_type: "default".to_owned(),
+        },
+        full_attention: RopeParams {
+            rope_theta: 1_000_000.0,
+            partial_rotary_factor: 1.0,
+            rope_type: "default".to_owned(),
+        },
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -472,6 +494,71 @@ mod tests {
         assert!(
             cfg.format_prompt("x", Some("nonexistent_task"), None)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn test_should_honor_proportional_and_default_rope_tables() {
+        let json = r#"{
+            "model_type": "embedding_gemma2",
+            "text_config": {
+                "hidden_size": 512,
+                "embedding_dim": 768,
+                "intermediate_size": 2048,
+                "num_hidden_layers": 6,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "rope_parameters": {
+                    "sliding_attention": {"rope_theta": 10000.0, "rope_type": "default"},
+                    "full_attention": {"rope_theta": 1000000.0, "rope_type": "proportional", "partial_rotary_factor": 0.25}
+                }
+            }
+        }"#;
+        let cfg: EmbeddingGemma2Config = serde_json::from_str(json).expect("parse");
+        let (fl_cos, fl_sin) =
+            cfg.text_config
+                .build_rope_tables(LayerAttentionType::FullAttention, 512, 4);
+        // 0.25 * 512 = 128 rotated dims -> 64 frequency pairs; indices 64..256 must be identity.
+        let pos3 = 3 * 256;
+        assert!(
+            fl_sin[pos3 + 1].abs() > 0.0,
+            "rotated prefix must be non-zero"
+        );
+        for i in 64..256 {
+            assert!(
+                (fl_cos[pos3 + i] - 1.0).abs() < 1e-6,
+                "cos[{i}]={}",
+                fl_cos[pos3 + i]
+            );
+            assert!(
+                fl_sin[pos3 + i].abs() < 1e-6,
+                "sin[{i}]={}",
+                fl_sin[pos3 + i]
+            );
+        }
+
+        // Default full attention rotates all 256 pairs when `rope_parameters` is omitted.
+        let default_json = r#"{
+            "model_type": "embedding_gemma2",
+            "text_config": {
+                "hidden_size": 512,
+                "embedding_dim": 768,
+                "intermediate_size": 2048,
+                "num_hidden_layers": 6,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 256
+            }
+        }"#;
+        let def_cfg: EmbeddingGemma2Config = serde_json::from_str(default_json).expect("parse");
+        let (_, def_sin) =
+            def_cfg
+                .text_config
+                .build_rope_tables(LayerAttentionType::FullAttention, 512, 4);
+        assert!(
+            def_sin[pos3 + 100].abs() > 0.0,
+            "default embeddinggemma-2 full attention must rotate all pairs"
         );
     }
 }

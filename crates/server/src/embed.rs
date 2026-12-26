@@ -48,6 +48,9 @@ const MAX_TITLE_BYTES: usize = 1024;
 const MAX_USER_BYTES: usize = 256;
 const MAX_MODEL_ID_BYTES: usize = 128;
 const MAX_IMAGE_URI_BYTES: usize = 24 * 1024 * 1024;
+/// Maximum concurrent in-flight embedding requests allowed into the blocking GPU worker pool
+/// (`AGENTS.md` concurrency cap).
+const MAX_CONCURRENT_EMBED_REQUESTS: usize = 4;
 
 /// Supported OpenAI embedding response formats.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -478,6 +481,7 @@ struct EmbedRouterState {
     models: ModelManager,
     default_model_id: Option<String>,
     default_keep_alive_s: u64,
+    worker_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 fn embed_v1_router(state: EmbedRouterState) -> Router {
@@ -515,6 +519,14 @@ async fn post_embeddings(
         }
     };
 
+    let Ok(permit) = state.worker_semaphore.clone().acquire_owned().await else {
+        return api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "service_unavailable",
+            "embedding worker pool is shutting down",
+        );
+    };
+
     let keep_alive = parse_keep_alive_header(&headers)
         .or_else(|| Some(std::time::Duration::from_secs(state.default_keep_alive_s)));
     let lease = match state
@@ -549,8 +561,14 @@ async fn post_embeddings(
 
     let encoding_format = req.encoding_format;
     let model_id_for_resp = requested_id.clone();
-    let result = tokio::task::spawn_blocking(move || model.embed_batch(&inputs, &opts)).await;
-    drop(lease);
+    // Move both `permit` and `lease` into the blocking worker so client cancellation cannot drop
+    // the model lease or concurrency slot while GPU inference is still in flight.
+    let result = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let _lease = lease;
+        model.embed_batch(&inputs, &opts)
+    })
+    .await;
 
     match result {
         Ok(Ok(batch)) => {
@@ -596,13 +614,31 @@ async fn post_embeddings(
     }
 }
 
+/// Resolves the Hugging Face hub cache root using the same precedence as `tensa pull`:
+/// `HF_HUB_CACHE` > `$HF_HOME/hub` > `$HOME/.cache/huggingface/hub`.
+fn resolve_hf_hub_cache_dir(
+    hf_hub_cache: Option<std::ffi::OsString>,
+    hf_home: Option<std::ffi::OsString>,
+    home: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    if let Some(hub) = hf_hub_cache.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(hub));
+    }
+    if let Some(hf) = hf_home.filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(hf).join("hub"));
+    }
+    home.filter(|v| !v.is_empty())
+        .map(|h| PathBuf::from(h).join(".cache/huggingface/hub"))
+}
+
 /// Resolves the newest cached Hugging Face snapshot for `google/embeddinggemma-2`.
 #[allow(clippy::disallowed_methods)]
 fn find_cached_embed_snapshot(repo_id: &str) -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").map(PathBuf::from)?;
-    let hub = std::env::var_os("HF_HUB_CACHE")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".cache/huggingface/hub"));
+    let hub = resolve_hf_hub_cache_dir(
+        std::env::var_os("HF_HUB_CACHE"),
+        std::env::var_os("HF_HOME"),
+        std::env::var_os("HOME"),
+    )?;
     let folder = format!("models--{}", repo_id.replace('/', "--"));
     let snapshots = hub.join(folder).join("snapshots");
     let entries = std::fs::read_dir(&snapshots).ok()?;
@@ -713,6 +749,9 @@ impl CapabilityPlugin for EmbeddingGemma2Plugin {
                 models: ctx.models.clone(),
                 default_model_id,
                 default_keep_alive_s: ctx.default_keep_alive_s,
+                worker_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                    MAX_CONCURRENT_EMBED_REQUESTS,
+                )),
             })),
             root_router: None,
             max_body_bytes: None,
@@ -843,6 +882,7 @@ mod tests {
             models,
             default_model_id: None,
             default_keep_alive_s: 300,
+            worker_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_EMBED_REQUESTS)),
         });
         let resp = router
             .oneshot(
@@ -859,5 +899,32 @@ mod tests {
         let body = to_bytes(resp.into_body(), 64 * 1024).await.expect("body");
         let text = String::from_utf8_lossy(&body);
         assert!(text.contains("embeddinggemma-2"), "body={text}");
+    }
+
+    #[test]
+    fn test_should_resolve_hf_hub_cache_with_hf_hub_cache_and_hf_home_precedence() {
+        use std::ffi::OsString;
+
+        assert_eq!(
+            resolve_hf_hub_cache_dir(
+                Some(OsString::from("/custom/hub")),
+                Some(OsString::from("/hf_home")),
+                Some(OsString::from("/home/u")),
+            ),
+            Some(PathBuf::from("/custom/hub"))
+        );
+        assert_eq!(
+            resolve_hf_hub_cache_dir(
+                None,
+                Some(OsString::from("/hf_home")),
+                Some(OsString::from("/home/u")),
+            ),
+            Some(PathBuf::from("/hf_home/hub"))
+        );
+        assert_eq!(
+            resolve_hf_hub_cache_dir(None, None, Some(OsString::from("/home/u"))),
+            Some(PathBuf::from("/home/u/.cache/huggingface/hub"))
+        );
+        assert_eq!(resolve_hf_hub_cache_dir(None, None, None), None);
     }
 }
