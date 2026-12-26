@@ -29,6 +29,7 @@ infer-audio = []
 train = ["infer-bf16"]
 train-vision = ["infer-f32"]
 train-audio = []
+metal3-only = []
 cuda = ["dep:tensa-cuda"]
 
 [dependencies]
