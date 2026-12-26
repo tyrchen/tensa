@@ -11,14 +11,18 @@ use tensa_ops::{
     AudioInferGemmParams, InferLoraDownParams, InferLoraUpAddParams, InferQuantParams,
     InferSparseBiasEntry, SharedAudioInferOps, SharedInferOps,
 };
-use tensa_qwen3::{QuantLinear, Qwen3LayerWeights, WeightSpan, plan_f16_norm, plan_quant_linear};
+use tensa_qwen3::{
+    QuantLinear, Qwen3LayerWeights, WeightSpan, plan_f16_norm_exact, plan_quant_linear,
+    require_quant_dims,
+};
 
 use crate::{
     config::{AsrVoiceConfig, asr_feat_out_len, build_sinusoidal_pos_emb_f16, validate_asr_quant},
     error::{AsrError, Result},
     weights::{
         AsrLoraPair, AudioLayerWeights, DecoderLoraSlot, DenseLinear, load_asr_loras,
-        plan_audio_layers, plan_decoder_layers, plan_dense_linear,
+        plan_audio_layers, plan_decoder_layers, plan_dense_linear, require_dense_dims,
+        validate_asr_config,
     },
 };
 
@@ -220,6 +224,7 @@ impl<B: Backend> Qwen3Asr<B> {
         let cfg: AsrVoiceConfig = serde_json::from_str(&cfg_raw)
             .map_err(|e| AsrError::Weights(format!("invalid voice_config.json: {e}")))?;
         validate_asr_quant(cfg.quantization)?;
+        validate_asr_config(&cfg)?;
 
         let q = cfg.quantization;
         let base_quant_parity = format!(
@@ -233,12 +238,19 @@ impl<B: Backend> Qwen3Asr<B> {
         let repo = SafetensorsRepo::open_file(&st_path)
             .map_err(|e| AsrError::Weights(format!("invalid {}: {e}", st_path.display())))?;
 
+        let dh = cfg.audio.downsample_hidden_size;
+        let d_model = cfg.audio.d_model;
+        let f3 = cfg.audio.num_mel_bins.div_ceil(2).div_ceil(2).div_ceil(2);
+
         let mut builder = UnifiedArenaBuilder::new();
         let conv = [
             plan_dense_linear(&mut builder, &repo, "audio_tower.conv2d1")?,
             plan_dense_linear(&mut builder, &repo, "audio_tower.conv2d2")?,
             plan_dense_linear(&mut builder, &repo, "audio_tower.conv2d3")?,
         ];
+        require_dense_dims("audio_tower.conv2d1", conv[0], dh, 9)?;
+        require_dense_dims("audio_tower.conv2d2", conv[1], dh, dh * 9)?;
+        require_dense_dims("audio_tower.conv2d3", conv[2], dh, dh * 9)?;
         let conv_out = plan_quant_linear(
             &mut builder,
             &repo,
@@ -246,12 +258,17 @@ impl<B: Backend> Qwen3Asr<B> {
             q.audio_bits,
             q.group_size,
         )?;
+        require_quant_dims("audio_tower.conv_out", &conv_out, d_model, dh * f3)?;
 
         let audio_layers = plan_audio_layers(&mut builder, &repo, &cfg, &mut lora_map)?;
-        let ln_post_w = plan_f16_norm(&mut builder, &repo, "audio_tower.ln_post.weight")?;
-        let ln_post_b = plan_f16_norm(&mut builder, &repo, "audio_tower.ln_post.bias")?;
+        let ln_post_w =
+            plan_f16_norm_exact(&mut builder, &repo, "audio_tower.ln_post.weight", d_model)?;
+        let ln_post_b =
+            plan_f16_norm_exact(&mut builder, &repo, "audio_tower.ln_post.bias", d_model)?;
         let proj1 = plan_dense_linear(&mut builder, &repo, "audio_tower.proj1")?;
+        require_dense_dims("audio_tower.proj1", proj1, d_model, d_model)?;
         let proj2 = plan_dense_linear(&mut builder, &repo, "audio_tower.proj2")?;
+        require_dense_dims("audio_tower.proj2", proj2, cfg.text.hidden_size, d_model)?;
 
         let embed_tokens = plan_quant_linear(
             &mut builder,
@@ -260,9 +277,20 @@ impl<B: Backend> Qwen3Asr<B> {
             q.embed_bits,
             q.group_size,
         )?;
+        require_quant_dims(
+            "model.embed_tokens",
+            &embed_tokens,
+            cfg.text.vocab_size,
+            cfg.text.hidden_size,
+        )?;
         let (decoder_layers, decoder_loras) =
             plan_decoder_layers(&mut builder, &repo, &cfg, &mut lora_map)?;
-        let final_norm = plan_f16_norm(&mut builder, &repo, "model.norm.weight")?;
+        let final_norm = plan_f16_norm_exact(
+            &mut builder,
+            &repo,
+            "model.norm.weight",
+            cfg.text.hidden_size,
+        )?;
         let (weight_arena, _) = builder.build(ctx.as_ref(), Some(&repo))?;
 
         let pos_emb_f16 =

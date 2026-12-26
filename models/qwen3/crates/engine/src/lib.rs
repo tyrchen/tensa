@@ -24,8 +24,8 @@ pub use error::{Qwen3Error, Result};
 pub use lora::{LoraAdapter, LoraLayer, LoraPair, load_lora_adapter};
 pub use weights::{
     LoadedQwen3Weights, QuantConfig, QuantLinear, Qwen3Config, Qwen3LayerWeights, WeightSpan,
-    convert_bytes_to_f16, load_qwen3_weights, plan_f16_norm, plan_interleaved_gate_up,
-    plan_quant_linear,
+    convert_bytes_to_f16, load_qwen3_weights, plan_f16_norm, plan_f16_norm_exact,
+    plan_interleaved_gate_up, plan_quant_linear, require_quant_dims,
 };
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]

@@ -10,7 +10,7 @@ use serde::Deserialize;
 use tensa_core::{Backend, SafetensorsRepo, UnifiedArenaBuilder};
 use tensa_qwen3::{
     QuantLinear, Qwen3LayerWeights, WeightSpan, convert_bytes_to_f16, plan_f16_norm,
-    plan_interleaved_gate_up, plan_quant_linear,
+    plan_f16_norm_exact, plan_interleaved_gate_up, plan_quant_linear, require_quant_dims,
 };
 
 use crate::{
@@ -281,6 +281,79 @@ pub(crate) fn load_asr_loras<B: Backend>(
     Ok((Some(arena), acc.pairs, acc.names, acc.max_rank))
 }
 
+pub(crate) fn validate_asr_config(cfg: &AsrVoiceConfig) -> Result<()> {
+    let a = &cfg.audio;
+    let t = &cfg.text;
+    if a.num_mel_bins == 0
+        || a.d_model == 0
+        || a.encoder_layers == 0
+        || a.encoder_attention_heads == 0
+        || !a.d_model.is_multiple_of(a.encoder_attention_heads)
+        || a.encoder_ffn_dim == 0
+        || a.downsample_hidden_size == 0
+        || a.output_dim == 0
+        || a.max_source_positions == 0
+    {
+        return Err(AsrError::Weights(format!(
+            "invalid audio config dimensions: {a:?}"
+        )));
+    }
+    if t.vocab_size == 0
+        || t.hidden_size == 0
+        || t.intermediate_size == 0
+        || t.num_hidden_layers == 0
+        || t.num_attention_heads == 0
+        || t.num_key_value_heads == 0
+        || t.head_dim == 0
+        || !t.num_attention_heads.is_multiple_of(t.num_key_value_heads)
+    {
+        return Err(AsrError::Weights(format!(
+            "invalid text config dimensions: {t:?}"
+        )));
+    }
+    if a.output_dim != t.hidden_size {
+        return Err(AsrError::Weights(format!(
+            "audio.output_dim ({}) != text.hidden_size ({})",
+            a.output_dim, t.hidden_size
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn require_dense_dims(
+    name: &str,
+    lin: DenseLinear,
+    expected_out: usize,
+    expected_in: usize,
+) -> Result<()> {
+    let exp_out = u32::try_from(expected_out)
+        .map_err(|_| AsrError::Weights(format!("expected out_dim overflow for `{name}`")))?;
+    let exp_in = u32::try_from(expected_in)
+        .map_err(|_| AsrError::Weights(format!("expected in_dim overflow for `{name}`")))?;
+    if lin.out_dim != exp_out || lin.in_dim != exp_in {
+        return Err(AsrError::Weights(format!(
+            "dense projection `{name}` dimension mismatch: got ({}x{}), expected \
+             ({exp_out}x{exp_in})",
+            lin.out_dim, lin.in_dim
+        )));
+    }
+    Ok(())
+}
+
+fn require_quant_rows(repo: &SafetensorsRepo, prefix: &str, expected_rows: usize) -> Result<()> {
+    let name = format!("{prefix}.weight");
+    let meta = repo
+        .meta(&name)
+        .ok_or_else(|| AsrError::Weights(format!("missing tensor `{name}`")))?;
+    if meta.shape.len() != 2 || meta.shape[0] != expected_rows {
+        return Err(AsrError::Weights(format!(
+            "projection `{prefix}` row mismatch: got {:?}, expected {expected_rows} rows",
+            meta.shape
+        )));
+    }
+    Ok(())
+}
+
 fn validate_asr_lora_pairs(
     pairs: &[AsrLoraPair],
     expected_in: usize,
@@ -311,15 +384,29 @@ pub(crate) fn plan_audio_layers(
 ) -> Result<Vec<AudioLayerWeights>> {
     let q = cfg.quantization;
     let d_model = cfg.audio.d_model;
+    let ffn_dim = cfg.audio.encoder_ffn_dim;
     let mut audio_layers = Vec::with_capacity(cfg.audio.encoder_layers);
     for i in 0..cfg.audio.encoder_layers {
         let p = format!("audio_tower.layers.{i}");
-        let attn_ln_w = plan_f16_norm(builder, repo, &format!("{p}.self_attn_layer_norm.weight"))?;
-        let attn_ln_b = plan_f16_norm(builder, repo, &format!("{p}.self_attn_layer_norm.bias"))?;
+        let attn_ln_w = plan_f16_norm_exact(
+            builder,
+            repo,
+            &format!("{p}.self_attn_layer_norm.weight"),
+            d_model,
+        )?;
+        let attn_ln_b = plan_f16_norm_exact(
+            builder,
+            repo,
+            &format!("{p}.self_attn_layer_norm.bias"),
+            d_model,
+        )?;
         let qp = format!("{p}.self_attn.q_proj");
         let kp = format!("{p}.self_attn.k_proj");
         let vp = format!("{p}.self_attn.v_proj");
         let op = format!("{p}.self_attn.out_proj");
+        require_quant_rows(repo, &qp, d_model)?;
+        require_quant_rows(repo, &kp, d_model)?;
+        require_quant_rows(repo, &vp, d_model)?;
         let qkv_proj = plan_quant_linear(
             builder,
             repo,
@@ -327,7 +414,13 @@ pub(crate) fn plan_audio_layers(
             q.audio_bits,
             q.group_size,
         )?;
-        let qkv_bias = plan_concat_f16(
+        require_quant_dims(
+            &format!("{p}.self_attn.qkv_proj"),
+            &qkv_proj,
+            d_model * 3,
+            d_model,
+        )?;
+        let qkv_bias = plan_concat_f16_exact(
             builder,
             repo,
             &[
@@ -335,6 +428,7 @@ pub(crate) fn plan_audio_layers(
                 format!("{kp}.bias"),
                 format!("{vp}.bias"),
             ],
+            d_model,
         )?;
         let out_proj = plan_quant_linear(
             builder,
@@ -343,25 +437,40 @@ pub(crate) fn plan_audio_layers(
             q.audio_bits,
             q.group_size,
         )?;
-        let out_bias = plan_f16_norm(builder, repo, &format!("{op}.bias"))?;
-        let final_ln_w = plan_f16_norm(builder, repo, &format!("{p}.final_layer_norm.weight"))?;
-        let final_ln_b = plan_f16_norm(builder, repo, &format!("{p}.final_layer_norm.bias"))?;
+        require_quant_dims(&op, &out_proj, d_model, d_model)?;
+        let out_bias = plan_f16_norm_exact(builder, repo, &format!("{op}.bias"), d_model)?;
+        let final_ln_w = plan_f16_norm_exact(
+            builder,
+            repo,
+            &format!("{p}.final_layer_norm.weight"),
+            d_model,
+        )?;
+        let final_ln_b = plan_f16_norm_exact(
+            builder,
+            repo,
+            &format!("{p}.final_layer_norm.bias"),
+            d_model,
+        )?;
+        let fc1_name = format!("{p}.fc1");
         let fc1 = plan_quant_linear(
             builder,
             repo,
-            &[format!("{p}.fc1")],
+            std::slice::from_ref(&fc1_name),
             q.audio_bits,
             q.group_size,
         )?;
-        let fc1_bias = plan_f16_norm(builder, repo, &format!("{p}.fc1.bias"))?;
+        require_quant_dims(&fc1_name, &fc1, ffn_dim, d_model)?;
+        let fc1_bias = plan_f16_norm_exact(builder, repo, &format!("{p}.fc1.bias"), ffn_dim)?;
+        let fc2_name = format!("{p}.fc2");
         let fc2 = plan_quant_linear(
             builder,
             repo,
-            &[format!("{p}.fc2")],
+            std::slice::from_ref(&fc2_name),
             q.audio_bits,
             q.group_size,
         )?;
-        let fc2_bias = plan_f16_norm(builder, repo, &format!("{p}.fc2.bias"))?;
+        require_quant_dims(&fc2_name, &fc2, d_model, ffn_dim)?;
+        let fc2_bias = plan_f16_norm_exact(builder, repo, &format!("{p}.fc2.bias"), d_model)?;
         let q_loras = lora_map.remove(&qp).unwrap_or_default();
         let k_loras = lora_map.remove(&kp).unwrap_or_default();
         let v_loras = lora_map.remove(&vp).unwrap_or_default();
@@ -401,13 +510,15 @@ pub(crate) fn plan_decoder_layers(
     let q = cfg.quantization;
     let h = cfg.text.hidden_size;
     let inter = cfg.text.intermediate_size;
-    let q_dim = cfg.text.num_attention_heads * cfg.text.head_dim;
-    let kv_dim = cfg.text.num_key_value_heads * cfg.text.head_dim;
+    let hd = cfg.text.head_dim;
+    let q_dim = cfg.text.num_attention_heads * hd;
+    let kv_dim = cfg.text.num_key_value_heads * hd;
     let mut decoder_layers = Vec::with_capacity(cfg.text.num_hidden_layers);
     let mut decoder_loras = Vec::with_capacity(cfg.text.num_hidden_layers);
     for i in 0..cfg.text.num_hidden_layers {
         let p = format!("model.layers.{i}");
-        let input_norm = plan_f16_norm(builder, repo, &format!("{p}.input_layernorm.weight"))?;
+        let input_norm =
+            plan_f16_norm_exact(builder, repo, &format!("{p}.input_layernorm.weight"), h)?;
         let qp = format!("{p}.self_attn.q_proj");
         let kp = format!("{p}.self_attn.k_proj");
         let vp = format!("{p}.self_attn.v_proj");
@@ -415,6 +526,9 @@ pub(crate) fn plan_decoder_layers(
         let gp = format!("{p}.mlp.gate_proj");
         let up = format!("{p}.mlp.up_proj");
         let dp = format!("{p}.mlp.down_proj");
+        require_quant_rows(repo, &qp, q_dim)?;
+        require_quant_rows(repo, &kp, kv_dim)?;
+        require_quant_rows(repo, &vp, kv_dim)?;
         let qkv_proj = plan_quant_linear(
             builder,
             repo,
@@ -422,8 +536,16 @@ pub(crate) fn plan_decoder_layers(
             q.decoder_bits,
             q.group_size,
         )?;
-        let q_norm = plan_f16_norm(builder, repo, &format!("{p}.self_attn.q_norm.weight"))?;
-        let k_norm = plan_f16_norm(builder, repo, &format!("{p}.self_attn.k_norm.weight"))?;
+        require_quant_dims(
+            &format!("{p}.self_attn.qkv_proj"),
+            &qkv_proj,
+            q_dim + 2 * kv_dim,
+            h,
+        )?;
+        let q_norm =
+            plan_f16_norm_exact(builder, repo, &format!("{p}.self_attn.q_norm.weight"), hd)?;
+        let k_norm =
+            plan_f16_norm_exact(builder, repo, &format!("{p}.self_attn.k_norm.weight"), hd)?;
         let o_proj = plan_quant_linear(
             builder,
             repo,
@@ -431,13 +553,21 @@ pub(crate) fn plan_decoder_layers(
             q.decoder_bits,
             q.group_size,
         )?;
-        let post_attn_norm = plan_f16_norm(
+        require_quant_dims(&op, &o_proj, h, q_dim)?;
+        let post_attn_norm = plan_f16_norm_exact(
             builder,
             repo,
             &format!("{p}.post_attention_layernorm.weight"),
+            h,
         )?;
         let gate_up_proj =
             plan_interleaved_gate_up(builder, repo, &gp, &up, q.decoder_bits, q.group_size)?;
+        require_quant_dims(
+            &format!("{p}.mlp.gate_up_proj"),
+            &gate_up_proj,
+            inter * 2,
+            h,
+        )?;
         let down_proj = plan_quant_linear(
             builder,
             repo,
@@ -445,6 +575,7 @@ pub(crate) fn plan_decoder_layers(
             q.decoder_bits,
             q.group_size,
         )?;
+        require_quant_dims(&dp, &down_proj, h, inter)?;
         decoder_layers.push(Qwen3LayerWeights {
             input_norm,
             qkv_proj,
@@ -527,11 +658,23 @@ pub(crate) fn plan_dense_linear(
     })
 }
 
-pub(crate) fn plan_concat_f16(
+pub(crate) fn plan_concat_f16_exact(
     builder: &mut UnifiedArenaBuilder,
     repo: &SafetensorsRepo,
     names: &[String],
+    expected_len: usize,
 ) -> Result<WeightSpan> {
+    for name in names {
+        let meta = repo
+            .meta(name)
+            .ok_or_else(|| AsrError::Weights(format!("missing tensor `{name}`")))?;
+        if meta.shape != [expected_len] {
+            return Err(AsrError::Weights(format!(
+                "tensor `{name}` shape mismatch: got {:?}, expected [{expected_len}]",
+                meta.shape
+            )));
+        }
+    }
     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
     Ok(builder.push_tensors_as_f16(repo, &refs)?.into())
 }

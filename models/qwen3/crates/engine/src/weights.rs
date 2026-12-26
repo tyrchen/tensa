@@ -523,6 +523,30 @@ pub fn plan_interleaved_gate_up(
     })
 }
 
+/// Verifies that a planned [`QuantLinear`] projection matches expected `(out_dim, in_dim)`.
+///
+/// # Errors
+///
+/// Returns [`Qwen3Error::Weights`] if either dimension mismatches.
+pub fn require_quant_dims(
+    name: &str,
+    proj: &QuantLinear,
+    expected_out: usize,
+    expected_in: usize,
+) -> Result<()> {
+    let exp_out = u32::try_from(expected_out)
+        .map_err(|_| Qwen3Error::Weights(format!("expected out_dim overflow for `{name}`")))?;
+    let exp_in = u32::try_from(expected_in)
+        .map_err(|_| Qwen3Error::Weights(format!("expected in_dim overflow for `{name}`")))?;
+    if proj.out_dim != exp_out || proj.in_dim != exp_in {
+        return Err(Qwen3Error::Weights(format!(
+            "projection `{name}` dimension mismatch: got ({}x{}), expected ({exp_out}x{exp_in})",
+            proj.out_dim, proj.in_dim
+        )));
+    }
+    Ok(())
+}
+
 /// Plans a float norm or bias tensor converted to FP16 into `builder`.
 ///
 /// # Errors
@@ -537,9 +561,88 @@ pub fn plan_f16_norm(
     Ok(builder.push_tensors_as_f16(repo, &[name])?.into())
 }
 
+/// Plans a 1D float norm/bias tensor of exact length `expected_len`, converted to FP16.
+///
+/// # Errors
+///
+/// Returns [`Qwen3Error`] if the tensor is missing, not float-typed, or has shape `!=
+/// [expected_len]`.
+pub fn plan_f16_norm_exact(
+    builder: &mut UnifiedArenaBuilder,
+    repo: &SafetensorsRepo,
+    name: &str,
+    expected_len: usize,
+) -> Result<WeightSpan> {
+    let shape = require_float_meta(repo, name)?;
+    if shape != [expected_len] {
+        return Err(Qwen3Error::Weights(format!(
+            "tensor `{name}` shape mismatch: got {shape:?}, expected [{expected_len}]"
+        )));
+    }
+    Ok(builder.push_tensors_as_f16(repo, &[name])?.into())
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ValidatedQwen3Dims {
+    head_dim: usize,
+    q_dim: usize,
+    kv_dim: usize,
+}
+
+fn validate_qwen3_config(cfg: &Qwen3Config) -> Result<ValidatedQwen3Dims> {
+    let head_dim = cfg.effective_head_dim();
+    if cfg.vocab_size == 0
+        || cfg.hidden_size == 0
+        || cfg.intermediate_size == 0
+        || cfg.num_hidden_layers == 0
+        || cfg.num_attention_heads == 0
+        || cfg.num_key_value_heads == 0
+        || head_dim == 0
+        || !cfg
+            .num_attention_heads
+            .is_multiple_of(cfg.num_key_value_heads)
+    {
+        return Err(Qwen3Error::Weights(format!(
+            "invalid Qwen3Config dimensions: vocab={}, hidden={}, inter={}, layers={}, \
+             heads={}/{}, head_dim={head_dim}",
+            cfg.vocab_size,
+            cfg.hidden_size,
+            cfg.intermediate_size,
+            cfg.num_hidden_layers,
+            cfg.num_attention_heads,
+            cfg.num_key_value_heads
+        )));
+    }
+    let q_dim = cfg
+        .num_attention_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| Qwen3Error::Weights("q_dim overflow".to_owned()))?;
+    let kv_dim = cfg
+        .num_key_value_heads
+        .checked_mul(head_dim)
+        .ok_or_else(|| Qwen3Error::Weights("kv_dim overflow".to_owned()))?;
+    Ok(ValidatedQwen3Dims {
+        head_dim,
+        q_dim,
+        kv_dim,
+    })
+}
+
+fn require_quant_rows(repo: &SafetensorsRepo, prefix: &str, expected_rows: usize) -> Result<()> {
+    let w_shape = require_u32_meta(repo, &format!("{prefix}.weight"))?;
+    if w_shape.len() != 2 || w_shape[0] != expected_rows {
+        return Err(Qwen3Error::Weights(format!(
+            "projection `{prefix}` row mismatch: got {w_shape:?}, expected {expected_rows} rows"
+        )));
+    }
+    Ok(())
+}
+
 fn plan_qwen3_layer(
     builder: &mut UnifiedArenaBuilder,
     repo: &SafetensorsRepo,
+    cfg: &Qwen3Config,
+    dims: ValidatedQwen3Dims,
     idx: usize,
     linear_bits: u32,
     group_size: u32,
@@ -553,40 +656,50 @@ fn plan_qwen3_layer(
             "layer {idx} has attention biases (unsupported by Qwen3 path)"
         )));
     }
-    let input_norm = plan_f16_norm(builder, repo, &format!("{p}.input_layernorm.weight"))?;
-    let qkv_proj = plan_quant_linear(
+    let input_norm = plan_f16_norm_exact(
         builder,
         repo,
-        &[
-            format!("{p}.self_attn.q_proj"),
-            format!("{p}.self_attn.k_proj"),
-            format!("{p}.self_attn.v_proj"),
-        ],
-        linear_bits,
-        group_size,
+        &format!("{p}.input_layernorm.weight"),
+        cfg.hidden_size,
+    )?;
+    let qp = format!("{p}.self_attn.q_proj");
+    let kp = format!("{p}.self_attn.k_proj");
+    let vp = format!("{p}.self_attn.v_proj");
+    require_quant_rows(repo, &qp, dims.q_dim)?;
+    require_quant_rows(repo, &kp, dims.kv_dim)?;
+    require_quant_rows(repo, &vp, dims.kv_dim)?;
+    let qkv_proj = plan_quant_linear(builder, repo, &[qp, kp, vp], linear_bits, group_size)?;
+    require_quant_dims(
+        &format!("{p}.self_attn.qkv_proj"),
+        &qkv_proj,
+        dims.q_dim + 2 * dims.kv_dim,
+        cfg.hidden_size,
     )?;
     let qn_name = format!("{p}.self_attn.q_norm.weight");
     let kn_name = format!("{p}.self_attn.k_norm.weight");
     let (q_norm, k_norm, has_qk_norm) = if repo.contains(&qn_name) && repo.contains(&kn_name) {
         (
-            plan_f16_norm(builder, repo, &qn_name)?,
-            plan_f16_norm(builder, repo, &kn_name)?,
+            plan_f16_norm_exact(builder, repo, &qn_name, dims.head_dim)?,
+            plan_f16_norm_exact(builder, repo, &kn_name, dims.head_dim)?,
             true,
         )
     } else {
         (input_norm, input_norm, false)
     };
+    let o_name = format!("{p}.self_attn.o_proj");
     let o_proj = plan_quant_linear(
         builder,
         repo,
-        &[format!("{p}.self_attn.o_proj")],
+        std::slice::from_ref(&o_name),
         linear_bits,
         group_size,
     )?;
-    let post_attn_norm = plan_f16_norm(
+    require_quant_dims(&o_name, &o_proj, cfg.hidden_size, dims.q_dim)?;
+    let post_attn_norm = plan_f16_norm_exact(
         builder,
         repo,
         &format!("{p}.post_attention_layernorm.weight"),
+        cfg.hidden_size,
     )?;
     let gate_up_proj = plan_interleaved_gate_up(
         builder,
@@ -596,12 +709,25 @@ fn plan_qwen3_layer(
         linear_bits,
         group_size,
     )?;
+    require_quant_dims(
+        &format!("{p}.mlp.gate_up_proj"),
+        &gate_up_proj,
+        cfg.intermediate_size * 2,
+        cfg.hidden_size,
+    )?;
+    let down_name = format!("{p}.mlp.down_proj");
     let down_proj = plan_quant_linear(
         builder,
         repo,
-        &[format!("{p}.mlp.down_proj")],
+        std::slice::from_ref(&down_name),
         linear_bits,
         group_size,
+    )?;
+    require_quant_dims(
+        &down_name,
+        &down_proj,
+        cfg.hidden_size,
+        cfg.intermediate_size,
     )?;
     Ok(Qwen3LayerWeights {
         input_norm,
@@ -658,6 +784,7 @@ pub fn load_qwen3_weights<B: Backend>(
     let cfg_raw = fs::read_to_string(&cfg_path)?;
     let config: Qwen3Config = serde_json::from_str(&cfg_raw)
         .map_err(|e| Qwen3Error::Weights(format!("invalid {}: {e}", cfg_path.display())))?;
+    let dims = validate_qwen3_config(&config)?;
 
     let repo = if let Some(st_file) = explicit_st_file {
         SafetensorsRepo::open_file(st_file)?
@@ -680,28 +807,39 @@ pub fn load_qwen3_weights<B: Backend>(
         embed_bits,
         embed_group,
     )?;
+    require_quant_dims(
+        "model.embed_tokens",
+        &embed_tokens,
+        config.vocab_size,
+        config.hidden_size,
+    )?;
 
     let mut layers = Vec::with_capacity(config.num_hidden_layers);
     for idx in 0..config.num_hidden_layers {
         layers.push(plan_qwen3_layer(
             &mut builder,
             &repo,
+            &config,
+            dims,
             idx,
             linear_bits,
             qcfg.group_size,
         )?);
     }
 
-    let final_norm = plan_f16_norm(&mut builder, &repo, "model.norm.weight")?;
+    let final_norm =
+        plan_f16_norm_exact(&mut builder, &repo, "model.norm.weight", config.hidden_size)?;
     let lm_head = if repo.contains("lm_head.weight") && repo.contains("lm_head.scales") {
         let lm_bits = infer_quant_bits(&repo, "lm_head", embed_group).unwrap_or(embed_bits);
-        Some(plan_quant_linear(
+        let proj = plan_quant_linear(
             &mut builder,
             &repo,
             &["lm_head".to_owned()],
             lm_bits,
             embed_group,
-        )?)
+        )?;
+        require_quant_dims("lm_head", &proj, config.vocab_size, config.hidden_size)?;
+        Some(proj)
     } else {
         None
     };

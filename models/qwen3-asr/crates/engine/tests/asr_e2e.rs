@@ -519,4 +519,16 @@ fn qwen3_asr_metal_e2e_audio_cache_prefill_bias_lse_verify_and_trim() {
     let (text_tok, _, text_kv) = asr.prefill_text_only(&[1, 2, 3, 4]).unwrap();
     assert!(text_tok < 64);
     assert_eq!(text_kv, 4);
+
+    // 6. Config-vs-safetensors architecture mismatch must be rejected on load
+    let bad_dir = tempfile::tempdir().unwrap();
+    build_synthetic_asr_dir(bad_dir.path());
+    let orig = fs::read_to_string(bad_dir.path().join("voice_config.json")).unwrap();
+    let bad_cfg = orig.replace("\"encoder_ffn_dim\": 256", "\"encoder_ffn_dim\": 512");
+    assert_ne!(orig, bad_cfg);
+    fs::write(bad_dir.path().join("voice_config.json"), bad_cfg).unwrap();
+    assert!(
+        Qwen3Asr::load_metal(bad_dir.path(), 256).is_err(),
+        "voice_config.json architecture mismatch must be rejected on load"
+    );
 }

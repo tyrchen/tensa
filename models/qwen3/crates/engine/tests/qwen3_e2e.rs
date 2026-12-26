@@ -510,4 +510,15 @@ fn bidir_and_causal_qwen3_metal_e2e_prefix_pld_lora_and_lifecycle() {
         causal.mount_lora("bad-lora", &bad_lora_path, 1.0).is_err(),
         "mismatched LoRA dimensions must fail validation before mounting"
     );
+
+    // 11. Config-vs-safetensors architecture mismatch must be rejected on load
+    let bad_cfg_dir = tempfile::tempdir().unwrap();
+    build_synthetic_qwen3_dir(bad_cfg_dir.path());
+    let orig_cfg = fs::read_to_string(bad_cfg_dir.path().join("config.json")).unwrap();
+    let mismatch_cfg = orig_cfg.replace("\"hidden_size\": 128", "\"hidden_size\": 256");
+    fs::write(bad_cfg_dir.path().join("config.json"), mismatch_cfg).unwrap();
+    assert!(
+        CausalQwen3::load_metal(bad_cfg_dir.path(), 64).is_err(),
+        "config.json hidden_size mismatch must be rejected on load"
+    );
 }
