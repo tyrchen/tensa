@@ -25,12 +25,16 @@ use tensa_tensor::{Device, PrimBackend};
 
 use crate::{
     config::{PredictorConfig, VocoderConfig, lr_scale},
-    data::{ChotuDataset, build_batch},
+    data::{ChotuDataset, build_batch, build_batch_vocos24k},
     error::{ChotuError, Result},
-    eval::{eval_duration_alignment, eval_e2e_manifest, eval_oracle, maybe_load_utmos},
-    losses::{GpuVocoderLossEngine, duration_loss, predictor_loss},
+    eval::{
+        eval_duration_alignment, eval_e2e_manifest, eval_e2e_manifest_vocos24k, eval_oracle,
+        eval_oracle_vocos24k, maybe_load_utmos,
+    },
+    losses::{GpuVocoderLossEngine, duration_loss, mel100_loss, predictor_loss},
     predictor::ChotuV03Predictor,
     vocoder::ChotuV03Vocoder,
+    vocos24k::{VOCOS_HOP, VOCOS_NMELS, Vocos24k},
     wespeaker::WeSpeakerResNet34,
 };
 
@@ -51,6 +55,8 @@ pub struct StageRunArgs {
     pub init_predictor: Option<PathBuf>,
     /// Optional initial vocoder safetensors checkpoint.
     pub init_vocoder: Option<PathBuf>,
+    /// Optional pretrained `Vocos-mel-24khz` safetensors path (switches pipeline to 93.75 Hz 100-bin Mel + Vocos24k).
+    pub vocos24k_ckpt: Option<PathBuf>,
     /// Optional `WeSpeakerResNet34` safetensors path (Stage 3 WSS loss).
     pub wespeaker_ckpt: Option<PathBuf>,
     /// Optional `Utmos22` safetensors path for periodic GPU MOS validation.
@@ -113,12 +119,20 @@ fn save_checkpoint<B: PrimBackend>(
     step: usize,
     pred: &ChotuV03Predictor<B>,
     voc: &ChotuV03Vocoder<B>,
+    vocos24k: Option<&Vocos24k<B>>,
 ) -> Result<()> {
     let ckpt_dir = out_dir.join("checkpoints");
     std::fs::create_dir_all(&ckpt_dir)?;
     pred.save_safetensors(ckpt_dir.join(format!("s{stage}_step{step}_pred.safetensors")))?;
     pred.save_safetensors(ckpt_dir.join("pred_latest.safetensors"))?;
-    if stage == 0 || stage == 3 {
+    if let Some(v24) = vocos24k {
+        if stage == 3 {
+            v24.save_with_buffers(
+                ckpt_dir.join(format!("s{stage}_step{step}_vocos24k.safetensors")),
+            )?;
+            v24.save_with_buffers(ckpt_dir.join("vocos24k_latest.safetensors"))?;
+        }
+    } else if stage == 0 || stage == 3 {
         voc.save_safetensors(ckpt_dir.join(format!("s{stage}_step{step}_voc.safetensors")))?;
         voc.save_safetensors(ckpt_dir.join("voc_latest.safetensors"))?;
     }
@@ -150,8 +164,22 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
         return Err(ChotuError::Invalid("empty training pool".to_owned()));
     }
 
-    // Filter eligible clips for vocoder/E2E crops (>= crop_frames aligned with WAV)
-    let active_pool: Vec<usize> = if args.stage == 0 || args.stage == 3 {
+    let use_vocos24k = args.vocos24k_ckpt.is_some();
+
+    // Filter eligible clips for vocoder/E2E crops
+    let active_pool: Vec<usize> = if use_vocos24k && (args.stage == 2 || args.stage == 3) {
+        let min_wav = (args.crop_frames.saturating_sub(1)) * VOCOS_HOP + 1024;
+        let filtered: Vec<usize> = train_pool
+            .iter()
+            .copied()
+            .filter(|&i| ds.clips[i].wav_i16.len() >= min_wav)
+            .collect();
+        if filtered.is_empty() {
+            train_pool.clone()
+        } else {
+            filtered
+        }
+    } else if !use_vocos24k && (args.stage == 0 || args.stage == 3) {
         let filtered: Vec<usize> = train_pool
             .iter()
             .copied()
@@ -169,11 +197,23 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
         train_pool.clone()
     };
 
-    let pred = ChotuV03Predictor::new(dev, args.pred_cfg.clone())?;
+    let mut pred_cfg = args.pred_cfg.clone();
+    if use_vocos24k && pred_cfg.n_mel == 0 {
+        pred_cfg.n_mel = VOCOS_NMELS;
+    }
+    let pred = ChotuV03Predictor::new(dev, pred_cfg)?;
     let voc = ChotuV03Vocoder::new(dev, args.voc_cfg.clone())?;
+    let vocos24k = match &args.vocos24k_ckpt {
+        Some(p) => {
+            let v24 = Vocos24k::load_auto(dev, p)?;
+            tracing::info!("loaded pretrained Vocos24k from {}", p.display());
+            Some(v24)
+        }
+        None => None,
+    };
 
     if let Some(ref p) = args.init_predictor {
-        pred.load_safetensors(dev, p, true)?;
+        pred.load_safetensors(dev, p, !use_vocos24k)?;
         tracing::info!("loaded predictor checkpoint from {}", p.display());
     } else {
         let stats = ds.compute_stats(&train_pool);
@@ -191,37 +231,63 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
 
     pred.set_stage_trainable(args.stage);
     for p in voc.parameters() {
-        p.set_requires_grad(args.stage == 0 || args.stage == 3);
+        p.set_requires_grad(!use_vocos24k && (args.stage == 0 || args.stage == 3));
+    }
+    if let Some(ref v24) = vocos24k {
+        for p in v24.parameters() {
+            p.set_requires_grad(args.stage == 3);
+        }
     }
 
-    let mut groups = Vec::new();
     let pred_trainable: Vec<_> = pred
         .parameters()
         .into_iter()
         .filter(tensa_nn::Parameter::requires_grad)
         .collect();
-    if !pred_trainable.is_empty() {
-        groups.push(ParamGroup::new(pred_trainable, args.lr_g, args.weight_decay));
-    }
-    let voc_trainable: Vec<_> = voc
-        .parameters()
-        .into_iter()
-        .filter(tensa_nn::Parameter::requires_grad)
-        .collect();
+    let voc_trainable: Vec<_> = if let Some(ref v24) = vocos24k {
+        v24.parameters()
+            .into_iter()
+            .filter(tensa_nn::Parameter::requires_grad)
+            .collect()
+    } else {
+        voc.parameters()
+            .into_iter()
+            .filter(tensa_nn::Parameter::requires_grad)
+            .collect()
+    };
     let voc_lr_base = if args.stage == 3 {
         args.lr_g * args.lr_voc_mult
     } else {
         args.lr_g
     };
-    if !voc_trainable.is_empty() {
-        groups.push(ParamGroup::new(voc_trainable, voc_lr_base, args.weight_decay));
-    }
-    let mut opt_g = AdamW::new(groups).with_betas(0.8, 0.99);
-    let all_gen_params: Vec<_> = pred
-        .parameters()
-        .into_iter()
-        .chain(voc.parameters())
-        .filter(tensa_nn::Parameter::requires_grad)
+    let mut opt_pred = if pred_trainable.is_empty() {
+        None
+    } else {
+        Some(
+            AdamW::new(vec![ParamGroup::new(
+                pred_trainable.clone(),
+                args.lr_g,
+                args.weight_decay,
+            )])
+            .with_betas(0.8, 0.99),
+        )
+    };
+    let mut opt_voc = if voc_trainable.is_empty() {
+        None
+    } else {
+        Some(
+            AdamW::new(vec![ParamGroup::new(
+                voc_trainable.clone(),
+                voc_lr_base,
+                args.weight_decay,
+            )])
+            .with_betas(0.8, 0.99),
+        )
+    };
+    let all_gen_params: Vec<_> = pred_trainable
+        .iter()
+        .chain(voc_trainable.iter())
+        .cloned()
         .collect();
     let n_trainable: usize = all_gen_params.iter().map(tensa_nn::Parameter::numel).sum();
 
@@ -247,9 +313,26 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
     };
     let utmos = maybe_load_utmos(dev, args.utmos_ckpt.as_deref())?;
 
+    if let Some(ref v24) = vocos24k
+        && args.stage == 2
+    {
+        let o_dir = args.out_dir.join("eval_vocos24k_oracle_step0");
+        let sum = eval_oracle_vocos24k(dev, v24, &ds, &val_indices, 12, &o_dir, utmos.as_ref())?;
+        tracing::info!(
+            "[oracle vocos24k step 0] n={} utmos={:.3}/{:.3} spike={:.2}dB f0={:.1}Hz iqr={:.1}Hz",
+            sum.count,
+            sum.utmos_mean,
+            sum.utmos_min,
+            sum.spike_mean_db,
+            sum.f0_mean_hz,
+            sum.f0_iqr_hz
+        );
+    }
+
     tracing::info!(
-        "[stage {}] clips={} train_pool={} val={} trainable_params={} steps={} bs={} crop={}",
+        "[stage {}] mode={} clips={} train_pool={} val={} trainable_params={} steps={} bs={} crop={}",
         args.stage,
+        if use_vocos24k { "vocos24k" } else { "chotu80" },
         ds.clips.len(),
         active_pool.len(),
         val_indices.len(),
@@ -265,29 +348,45 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
 
     for step in 0..args.steps {
         let scale = lr_scale(step, args.steps, args.warmup_steps, args.min_lr_ratio);
-        opt_g.set_lr(args.lr_g * scale);
-        // Preserve distinct vocoder LR multiplier in Stage 3 by scaling via primary LR ratio
-        // (note: Stage 3 creates [pred_group, voc_group]; keep base_lr scaling accurate).
-        if args.stage == 0 {
-            opt_g.set_lr(voc_lr_base * scale);
+        if let Some(ref mut op) = opt_pred {
+            op.set_lr(args.lr_g * scale);
+            op.zero_grad();
+        }
+        if let Some(ref mut ov) = opt_voc {
+            ov.set_lr(voc_lr_base * scale);
+            ov.zero_grad();
         }
 
         let batch_indices: Vec<usize> = (0..args.batch_size)
             .map(|_| active_pool[rng.random_range(0..active_pool.len())])
             .collect();
-        let need_wav = args.stage == 0 || args.stage == 3;
-        let batch = build_batch(
-            dev,
-            &ds,
-            &batch_indices,
-            args.crop_frames,
-            pred.cfg.pad_id as u32,
-            need_wav,
-            &mut rng,
-        )?;
+        let need_wav = if use_vocos24k {
+            args.stage == 2 || args.stage == 3
+        } else {
+            args.stage == 0 || args.stage == 3
+        };
+        let batch = if use_vocos24k {
+            build_batch_vocos24k(
+                dev,
+                &ds,
+                &batch_indices,
+                args.crop_frames,
+                pred.cfg.pad_id as u32,
+                need_wav,
+                &mut rng,
+            )?
+        } else {
+            build_batch(
+                dev,
+                &ds,
+                &batch_indices,
+                args.crop_frames,
+                pred.cfg.pad_id as u32,
+                need_wav,
+                &mut rng,
+            )?
+        };
         let do_log = (step + 1) % args.log_every == 0 || step == 0 || step + 1 == args.steps;
-
-        opt_g.zero_grad();
 
         match args.stage {
             0 => {
@@ -324,7 +423,12 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                 )?;
                 wav_fake.backward_with_grad(d_wav)?;
                 let _ = clip_grad_norm(&all_gen_params, 1.0)?;
-                opt_g.step()?;
+                if let Some(ref mut op) = opt_pred {
+                    op.step()?;
+                }
+                if let Some(ref mut ov) = opt_voc {
+                    ov.step()?;
+                }
                 if do_log {
                     let elapsed = t0.elapsed().as_secs_f32();
                     let ms_step = elapsed * 1000.0 / (step + 1) as f32;
@@ -364,7 +468,9 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                 let val_dur = l_dur.data().to_vec_f32()?.first().copied().unwrap_or(0.0);
                 l_dur.backward()?;
                 let _ = clip_grad_norm(&all_gen_params, 1.0)?;
-                opt_g.step()?;
+                if let Some(ref mut op) = opt_pred {
+                    op.step()?;
+                }
                 if do_log {
                     let elapsed = t0.elapsed().as_secs_f32();
                     let ms_step = elapsed * 1000.0 / (step + 1) as f32;
@@ -388,17 +494,36 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                 // Stage 2: Predictor acoustic decoder path
                 let out = pred.forward_batch(&batch)?;
                 let mcep_std = pred.mcep_std_tensor();
-                let (loss, parts) = predictor_loss(&out, &batch, &mcep_std, 0.01)?;
+                let (p_loss, parts) = predictor_loss(&out, &batch, &mcep_std, 0.01)?;
+                let (loss, mel_val) = if let Some(ref v24) = vocos24k {
+                    let wav_gt = batch.wav.as_ref().ok_or_else(|| {
+                        ChotuError::Invalid("missing wav in stage 2 vocos24k batch".to_owned())
+                    })?;
+                    let target_mel = v24.extract_mel(wav_gt)?;
+                    let pred_mel = out.mel100.as_ref().ok_or_else(|| {
+                        ChotuError::Invalid("predictor missing mel_head".to_owned())
+                    })?;
+                    let f_mask = Variable::constant(batch.f_mask.clone());
+                    let l_mel = mel100_loss(pred_mel, &Variable::constant(target_mel), &f_mask)?;
+                    let mv = l_mel.data().to_vec_f32()?.first().copied().unwrap_or(0.0);
+                    let tot = l_mel.mul_scalar(2.5)?.add(&p_loss.mul_scalar(0.5)?)?;
+                    (tot, mv)
+                } else {
+                    (p_loss, 0.0)
+                };
                 loss.backward()?;
                 let _ = clip_grad_norm(&all_gen_params, 1.0)?;
-                opt_g.step()?;
+                if let Some(ref mut op) = opt_pred {
+                    op.step()?;
+                }
                 if do_log {
                     let elapsed = t0.elapsed().as_secs_f32();
                     let ms_step = elapsed * 1000.0 / (step + 1) as f32;
                     let line = format!(
-                        "{{\"step\":{},\"stage\":2,\"loss\":{:.4},\"dur\":{:.4},\"mcep\":{:.4},\"lf0\":{:.4},\"eng\":{:.4},\"bap\":{:.4},\"voi\":{:.4},\"ms_step\":{:.1}}}",
+                        "{{\"step\":{},\"stage\":2,\"loss\":{:.4},\"mel100\":{:.4},\"dur\":{:.4},\"mcep\":{:.4},\"lf0\":{:.4},\"eng\":{:.4},\"bap\":{:.4},\"voi\":{:.4},\"ms_step\":{:.1}}}",
                         step + 1,
                         parts.total,
+                        mel_val,
                         parts.dur,
                         parts.mcep,
                         parts.lf0,
@@ -409,35 +534,48 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                     );
                     append_line(&log_path, &line)?;
                     tracing::info!(
-                        "[s2 step {:5}] loss={:.4} mcep={:.4} lf0={:.4} eng={:.4} bap={:.4} voi={:.4} ({:.1} ms/step)",
+                        "[s2 step {:5}] mel100={:.4} lf0={:.4} eng={:.4} mcep={:.4} voi={:.4} ({:.1} ms/step)",
                         step + 1,
-                        parts.total,
-                        parts.mcep,
+                        mel_val,
                         parts.lf0,
                         parts.energy,
-                        parts.bap,
+                        parts.mcep,
                         parts.voi,
                         ms_step
                     );
                 }
             }
             3 => {
-                // Stage 3: End-to-End joint Predictor + Vocoder + CombinedDisc + MultiResSpec + WeSpeaker WSS
+                // Stage 3: End-to-End joint Predictor + Vocoder/Vocos24k + CombinedDisc + MultiResSpec + WeSpeaker WSS
                 let wav_gt = batch.wav.as_ref().ok_or_else(|| {
                     ChotuError::Invalid("missing wav in stage 3 batch".to_owned())
                 })?;
                 let out = pred.forward_batch(&batch)?;
                 let mcep_std = pred.mcep_std_tensor();
                 let (p_loss, p_parts) = predictor_loss(&out, &batch, &mcep_std, 0.0)?;
-                let wav_fake = voc.forward(
-                    &out.lf0,
-                    &out.voi,
-                    &out.mcep,
-                    &out.bap,
-                    &out.latent,
-                    &out.energy,
-                    &out.dec_spk,
-                )?;
+                let (wav_fake, pred_aux, mel_val) = if let Some(ref v24) = vocos24k {
+                    let target_mel = v24.extract_mel(wav_gt)?;
+                    let pred_mel = out.mel100.as_ref().ok_or_else(|| {
+                        ChotuError::Invalid("predictor missing mel_head".to_owned())
+                    })?;
+                    let f_mask = Variable::constant(batch.f_mask.clone());
+                    let l_mel = mel100_loss(pred_mel, &Variable::constant(target_mel), &f_mask)?;
+                    let mv = l_mel.data().to_vec_f32()?.first().copied().unwrap_or(0.0);
+                    let w = v24.forward(pred_mel)?;
+                    let aux = l_mel.mul_scalar(2.5)?.add(&p_loss.mul_scalar(0.5)?)?;
+                    (w, aux, mv)
+                } else {
+                    let w = voc.forward(
+                        &out.lf0,
+                        &out.voi,
+                        &out.mcep,
+                        &out.bap,
+                        &out.latent,
+                        &out.energy,
+                        &out.dec_spk,
+                    )?;
+                    (w, p_loss, 0.0)
+                };
                 let use_disc = step >= args.disc_start_step;
                 let engine = loss_engine.as_mut().ok_or_else(|| {
                     ChotuError::Invalid("loss_engine missing in stage 3".to_owned())
@@ -454,7 +592,7 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                 )?;
 
                 // Combine differentiable scalar losses (predictor + optional WeSpeaker WSS)
-                let mut aux_loss = p_loss.mul_scalar(args.w_pred)?;
+                let mut aux_loss = pred_aux.mul_scalar(args.w_pred)?;
                 let mut wss_val = 0.0_f32;
                 if let Some(ref ws) = wespeaker
                     && (step + 1) % args.wss_every.max(1) == 0
@@ -467,18 +605,24 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                 wav_fake.backward_with_grad(d_wav)?;
                 aux_loss.backward()?;
                 let _ = clip_grad_norm(&all_gen_params, 1.0)?;
-                opt_g.step()?;
+                if let Some(ref mut op) = opt_pred {
+                    op.step()?;
+                }
+                if let Some(ref mut ov) = opt_voc {
+                    ov.step()?;
+                }
 
                 if do_log {
                     let elapsed = t0.elapsed().as_secs_f32();
                     let ms_step = elapsed * 1000.0 / (step + 1) as f32;
                     let line = format!(
-                        "{{\"step\":{},\"stage\":3,\"spec\":{:.4},\"d\":{:.4},\"adv\":{:.4},\"fm\":{:.4},\"pred\":{:.4},\"lf0\":{:.4},\"wss\":{:.4},\"ms_step\":{:.1},\"elapsed_s\":{:.1}}}",
+                        "{{\"step\":{},\"stage\":3,\"spec\":{:.4},\"d\":{:.4},\"adv\":{:.4},\"fm\":{:.4},\"mel100\":{:.4},\"pred\":{:.4},\"lf0\":{:.4},\"wss\":{:.4},\"ms_step\":{:.1},\"elapsed_s\":{:.1}}}",
                         step + 1,
                         sc.spec_loss,
                         sc.d_loss,
                         sc.adv_loss,
                         sc.fm_loss,
+                        mel_val,
                         p_parts.total,
                         p_parts.lf0,
                         wss_val,
@@ -487,13 +631,13 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                     );
                     append_line(&log_path, &line)?;
                     tracing::info!(
-                        "[s3 step {:5}] spec={:.4} d={:.4} adv={:.4} fm={:.4} pred={:.4} lf0={:.4} wss={:.4} ({:.1} ms/step)",
+                        "[s3 step {:5}] spec={:.4} d={:.4} adv={:.4} fm={:.4} mel100={:.4} lf0={:.4} wss={:.4} ({:.1} ms/step)",
                         step + 1,
                         sc.spec_loss,
                         sc.d_loss,
                         sc.adv_loss,
                         sc.fm_loss,
-                        p_parts.total,
+                        mel_val,
                         p_parts.lf0,
                         wss_val,
                         ms_step
@@ -508,7 +652,14 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
         }
 
         if (step + 1) % args.save_every == 0 || step + 1 == args.steps {
-            save_checkpoint(&args.out_dir, args.stage, step + 1, &pred, &voc)?;
+            save_checkpoint(
+                &args.out_dir,
+                args.stage,
+                step + 1,
+                &pred,
+                &voc,
+                vocos24k.as_ref(),
+            )?;
             let eval_dir = args.out_dir.join(format!("eval_s{}_step{}", args.stage, step + 1));
             if args.stage == 0 {
                 let sum = eval_oracle(
@@ -532,13 +683,32 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                     sum.f0_iqr_hz
                 );
             } else if args.stage == 1 {
-                let (mae, r, ratio) = eval_duration_alignment(dev, &pred, &ds, &val_indices, 64)?;
+                let (mae, r, ratio) =
+                    eval_duration_alignment(dev, &pred, &ds, &val_indices, 64, use_vocos24k)?;
                 tracing::info!(
                     "[eval s1 step {}] dur_mae={:.3} dur_r={:.4} dur_ratio={:.4}",
                     step + 1,
                     mae,
                     r,
                     ratio
+                );
+            } else if let Some(ref em) = args.eval_manifest
+                && let Some(ref v24) = vocos24k
+            {
+                let sum =
+                    eval_e2e_manifest_vocos24k(dev, &pred, v24, em, &eval_dir, utmos.as_ref())?;
+                tracing::info!(
+                    "[eval s{} step {}] e2e(vocos24k) n={} utmos={:.3}/{:.3} spike={:.2}dB f0={:.1}Hz iqr={:.1}Hz insil={:.1}% pau={:.2}",
+                    args.stage,
+                    step + 1,
+                    sum.count,
+                    sum.utmos_mean,
+                    sum.utmos_min,
+                    sum.spike_mean_db,
+                    sum.f0_mean_hz,
+                    sum.f0_iqr_hz,
+                    sum.insil_pct,
+                    sum.pauses_mean
                 );
             } else if let Some(ref em) = args.eval_manifest
                 && (args.stage == 3 || args.init_vocoder.is_some())

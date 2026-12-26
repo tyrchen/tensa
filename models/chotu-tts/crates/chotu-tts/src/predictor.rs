@@ -363,6 +363,8 @@ pub struct PredictorOutput<B: PrimBackend> {
     pub latent: Variable<B>,
     /// Predicted energy `[B, T]`.
     pub energy: Variable<B>,
+    /// Optional predicted 100-bin Vocos-24k Log-Mel `[B, T, n_mel]` (`Some` when `cfg.n_mel > 0`).
+    pub mel100: Option<Variable<B>>,
     /// Decoder speaker conditioning vector `[B, dec_spk_dim]`.
     pub dec_spk: Variable<B>,
 }
@@ -394,6 +396,8 @@ pub struct ChotuV03Predictor<B: PrimBackend> {
     pub decoder: LoopedXsaSwaBlock<B>,
     /// Output projection (`dec_dim -> out_dim`).
     pub out_head: Linear<B>,
+    /// Optional 100-bin Vocos-24k Log-Mel projection (`dec_dim -> n_mel`).
+    pub mel_head: Option<Linear<B>>,
     lf0_mean: Arc<Mutex<Tensor<B>>>,
     lf0_std: Arc<Mutex<Tensor<B>>>,
     mcep_mean: Arc<Mutex<Tensor<B>>>,
@@ -448,6 +452,11 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
                 2,
             )?,
             out_head: Linear::new(dev, cfg.dec_dim, cfg.out_dim(), true)?,
+            mel_head: if cfg.n_mel > 0 {
+                Some(Linear::new(dev, cfg.dec_dim, cfg.n_mel, true)?)
+            } else {
+                None
+            },
             lf0_mean: Arc::new(Mutex::new(Tensor::from_slice_f32(dev, &[5.0], [1])?)),
             lf0_std: Arc::new(Mutex::new(Tensor::from_slice_f32(dev, &[0.35], [1])?)),
             mcep_mean: Arc::new(Mutex::new(init::zeros(dev, [cfg.n_mcep])?)),
@@ -522,6 +531,7 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
                         || name.starts_with("dec_film.")
                         || name.starts_with("decoder.")
                         || name.starts_with("out_head.")
+                        || name.starts_with("mel_head.")
                 }
                 _ => true,
             };
@@ -600,12 +610,22 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
         ])?;
         let dec = self.decoder.forward(&h, f_mask, f_mask_host, Some(&film))?;
         let out = self.out_head.forward(&dec)?;
-        self.split_outputs(&out, Variable::constant(Tensor::from_slice_f32(exp_enc.device(), &[0.0], [1])?), dec_spk.clone())
+        let mel100 = match &self.mel_head {
+            Some(mh) => Some(mh.forward(&dec)?),
+            None => None,
+        };
+        self.split_outputs(
+            &out,
+            mel100,
+            Variable::constant(Tensor::from_slice_f32(exp_enc.device(), &[0.0], [1])?),
+            dec_spk.clone(),
+        )
     }
 
     fn split_outputs(
         &self,
         out: &Variable<B>,
+        mel100: Option<Variable<B>>,
         log_dur: Variable<B>,
         dec_spk: Variable<B>,
     ) -> Result<PredictorOutput<B>> {
@@ -665,6 +685,7 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
             bap,
             latent,
             energy,
+            mel100,
             dec_spk,
         })
     }
@@ -765,6 +786,9 @@ impl<B: PrimBackend> Module<B> for ChotuV03Predictor<B> {
             .named_parameters(&join_prefix(prefix, "decoder"), out);
         self.out_head
             .named_parameters(&join_prefix(prefix, "out_head"), out);
+        if let Some(ref mh) = self.mel_head {
+            mh.named_parameters(&join_prefix(prefix, "mel_head"), out);
+        }
     }
 
     fn named_buffers(&self, prefix: &str, out: &mut BTreeMap<String, Tensor<B>>) {

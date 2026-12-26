@@ -20,10 +20,11 @@ use tensa_tensor::{Device, PrimBackend, Tensor};
 
 use crate::{
     config::{FS, HOP_80HZ},
-    data::ChotuDataset,
-    error::Result,
+    data::{ChotuDataset, rescale_durs_to_hop256},
+    error::{ChotuError, Result},
     predictor::ChotuV03Predictor,
     vocoder::ChotuV03Vocoder,
+    vocos24k::Vocos24k,
 };
 
 /// One evaluation sentence in `eval_kokoro_v11zh.json`.
@@ -155,6 +156,78 @@ pub fn eval_e2e_manifest<B: PrimBackend + TrainBackend>(
     audit_rendered(out_dir, &rendered, utmos)
 }
 
+/// Renders held-out oracle WAVs using ground-truth 24 kHz audio -> `Vocos24k::extract_mel` -> `Vocos24k::forward`.
+///
+/// # Errors
+/// Propagates inference, WAV I/O, or audit errors.
+pub fn eval_oracle_vocos24k<B: PrimBackend + TrainBackend>(
+    dev: &Device<B>,
+    vocos: &Vocos24k<B>,
+    ds: &ChotuDataset,
+    val_indices: &[usize],
+    max_clips: usize,
+    out_dir: &Path,
+    utmos: Option<&Utmos22<B>>,
+) -> Result<EvalSummary> {
+    std::fs::create_dir_all(out_dir)?;
+    let rendered = tensa_autograd::no_grad(|| -> Result<Vec<(PathBuf, Vec<f32>)>> {
+        let mut rendered = Vec::new();
+        for &idx in val_indices.iter().take(max_clips) {
+            let c = &ds.clips[idx];
+            let max_s = c.wav_i16.len().min(120_000);
+            if max_s < 2048 {
+                continue;
+            }
+            let wav_f32: Vec<f32> = c.wav_i16[..max_s]
+                .iter()
+                .map(|&s| f32::from(s) / 32768.0)
+                .collect();
+            let wav_t = Tensor::from_slice_f32(dev, &wav_f32, [1, max_s])?;
+            let mel = vocos.extract_mel(&wav_t)?;
+            let wav_rec = vocos.forward(&Variable::constant(mel))?;
+            let wav_vec = wav_rec.data().to_vec_f32()?;
+            let p = out_dir.join(format!("oracle_vocos_{}.wav", c.id));
+            write_wav_24k(&p, &wav_vec)?;
+            rendered.push((p, wav_vec));
+        }
+        Ok(rendered)
+    })?;
+    audit_rendered(out_dir, &rendered, utmos)
+}
+
+/// Renders end-to-end TTS WAVs on an evaluation manifest using `ChotuV03Predictor` (`mel100`) + `Vocos24k`.
+///
+/// # Errors
+/// Propagates JSON, inference, WAV I/O, or audit errors.
+pub fn eval_e2e_manifest_vocos24k<B: PrimBackend + TrainBackend>(
+    dev: &Device<B>,
+    predictor: &ChotuV03Predictor<B>,
+    vocos: &Vocos24k<B>,
+    manifest_path: &Path,
+    out_dir: &Path,
+    utmos: Option<&Utmos22<B>>,
+) -> Result<EvalSummary> {
+    std::fs::create_dir_all(out_dir)?;
+    let txt = std::fs::read_to_string(manifest_path)?;
+    let items: Vec<EvalSentence> = serde_json::from_str(&txt)?;
+    let rendered = tensa_autograd::no_grad(|| -> Result<Vec<(PathBuf, Vec<f32>)>> {
+        let mut rendered = Vec::new();
+        for item in &items {
+            let (_durs, pred_out) = predictor.infer_single(dev, &item.ids, 0)?;
+            let mel100 = pred_out.mel100.as_ref().ok_or_else(|| {
+                ChotuError::Invalid("predictor missing mel_head (set n_mel=100)".to_owned())
+            })?;
+            let wav = vocos.forward(mel100)?;
+            let wav_vec = wav.data().to_vec_f32()?;
+            let p = out_dir.join(format!("{}.wav", item.id));
+            write_wav_24k(&p, &wav_vec)?;
+            rendered.push((p, wav_vec));
+        }
+        Ok(rendered)
+    })?;
+    audit_rendered(out_dir, &rendered, utmos)
+}
+
 /// Computes held-out duration alignment metrics (`mae`, `pearson_r`, `total_ratio`).
 ///
 /// # Errors
@@ -165,6 +238,7 @@ pub fn eval_duration_alignment<B: PrimBackend>(
     ds: &ChotuDataset,
     val_indices: &[usize],
     max_clips: usize,
+    hop_256: bool,
 ) -> Result<(f32, f32, f32)> {
     let (pred_all, gt_all) = tensa_autograd::no_grad(|| -> Result<(Vec<f32>, Vec<f32>)> {
         let mut pred_all = Vec::new();
@@ -176,7 +250,12 @@ pub fn eval_duration_alignment<B: PrimBackend>(
             let spk_t = Tensor::from_slice_i32(dev, &[c.spk_id as i32], [1])?;
             let (_enc, log_dur) = predictor.encode_phonemes(&ids_t, &spk_t, None, None)?;
             let ld = log_dur.data().to_vec_f32()?;
-            for (&p_ld, &gt_d) in ld.iter().zip(c.durs.iter()) {
+            let gt_durs = if hop_256 {
+                rescale_durs_to_hop256(&c.durs, c.wav_i16.len())
+            } else {
+                c.durs.clone()
+            };
+            for (&p_ld, &gt_d) in ld.iter().zip(gt_durs.iter()) {
                 pred_all.push(p_ld.clamp(-2.0, 5.0).exp());
                 gt_all.push(gt_d.max(1) as f32);
             }

@@ -832,3 +832,198 @@ pub fn build_batch<B: PrimBackend>(
         wav,
     })
 }
+
+/// Proportionally rescales 80 Hz (`hop=300`) phoneme durations to exact 93.75 Hz (`hop=256`)
+/// Vocos-24k frame counts (`T_93 = wav_len / 256 + 1`), preserving exact total frame sum.
+#[must_use]
+pub fn rescale_durs_to_hop256(durs_80: &[u32], wav_len: usize) -> Vec<u32> {
+    let target_total = (wav_len / 256 + 1).max(durs_80.len());
+    let src_total: usize = durs_80.iter().map(|&d| d.max(1) as usize).sum();
+    if src_total == 0 || durs_80.is_empty() {
+        return vec![1; durs_80.len()];
+    }
+    let scale = target_total as f64 / src_total as f64;
+    let mut out = Vec::with_capacity(durs_80.len());
+    let mut cum_src = 0.0_f64;
+    let mut cum_dst = 0usize;
+    let n = durs_80.len();
+    for (i, &d) in durs_80.iter().enumerate() {
+        cum_src += (d.max(1) as f64) * scale;
+        let rem = n - 1 - i;
+        let target_end = if i + 1 == n {
+            target_total
+        } else {
+            (cum_src.round() as usize)
+                .max(cum_dst + 1)
+                .min(target_total.saturating_sub(rem))
+        };
+        let dur = target_end.saturating_sub(cum_dst).max(1);
+        out.push(dur as u32);
+        cum_dst += dur;
+    }
+    out
+}
+
+/// Builds a 93.75 Hz (`hop=256`) training batch aligned sample-exact with `Vocos-mel-24khz`.
+/// When `include_wav` is true, `wav` has exact length `(t_use - 1) * 256` so
+/// `Vocos24k::extract_mel(&wav)` has exact shape `[B, t_use, 100]` and
+/// `Vocos24k::forward(&mel)` reconstructs exact `[B, (t_use - 1) * 256]`.
+///
+/// # Errors
+/// Propagates device upload or shape errors.
+pub fn build_batch_vocos24k<B: PrimBackend>(
+    dev: &Device<B>,
+    ds: &ChotuDataset,
+    clip_indices: &[usize],
+    crop_frames: usize,
+    pad_id: u32,
+    include_wav: bool,
+    rng: &mut StdRng,
+) -> Result<TrainingBatch<B>> {
+    const HOP_256: usize = 256;
+    let bsz = clip_indices.len();
+    if bsz == 0 {
+        return Err(ChotuError::Invalid("empty batch".to_owned()));
+    }
+    let max_p = clip_indices
+        .iter()
+        .map(|&i| ds.clips[i].ids.len())
+        .max()
+        .unwrap_or(1)
+        .max(1);
+
+    let mut durs93_all = Vec::with_capacity(bsz);
+    let mut starts = Vec::with_capacity(bsz);
+    let mut avails = Vec::with_capacity(bsz);
+    for &idx in clip_indices {
+        let c = &ds.clips[idx];
+        let d93 = rescale_durs_to_hop256(&c.durs, c.wav_i16.len());
+        let max_t = if include_wav {
+            (c.wav_i16.len() / HOP_256 + 1).min(d93.iter().map(|&d| d as usize).sum())
+        } else {
+            d93.iter().map(|&d| d as usize).sum()
+        };
+        let start = if max_t > crop_frames {
+            rng.random_range(0..=(max_t - crop_frames))
+        } else {
+            0
+        };
+        let avail = crop_frames.min(max_t.saturating_sub(start));
+        durs93_all.push(d93);
+        starts.push(start);
+        avails.push(avail);
+    }
+
+    let t_use = if include_wav {
+        avails.iter().copied().min().unwrap_or(0).clamp(8, crop_frames)
+    } else {
+        crop_frames
+    };
+    let wav_len = (t_use - 1) * HOP_256;
+
+    let mut ids_v = vec![pad_id as i32; bsz * max_p];
+    let mut p_mask_v = vec![0.0_f32; bsz * max_p];
+    let mut durs_v = vec![1.0_f32; bsz * max_p];
+    let mut spk_v = vec![0_i32; bsz];
+    let mut p2f_flat_v = vec![0_i32; bsz * t_use];
+    let mut pos_v = vec![0.0_f32; bsz * t_use * N_POS_FEAT];
+    let mut f_mask_v = vec![0.0_f32; bsz * t_use];
+    let mut mcep_v = vec![0.0_f32; bsz * t_use * ds.n_mcep];
+    let mut bap_v = vec![1.0_f32; bsz * t_use * ds.n_bap];
+    let mut lf0_v = vec![5.0_f32; bsz * t_use];
+    let mut voi_v = vec![0.0_f32; bsz * t_use];
+    let mut energy_v = vec![0.0_f32; bsz * t_use];
+    let mut wav_v = if include_wav {
+        vec![0.0_f32; bsz * wav_len]
+    } else {
+        Vec::new()
+    };
+
+    for (bi, &idx) in clip_indices.iter().enumerate() {
+        let c = &ds.clips[idx];
+        let d93 = &durs93_all[bi];
+        let p_len = c.ids.len();
+        for p in 0..p_len {
+            ids_v[bi * max_p + p] = c.ids[p] as i32;
+            p_mask_v[bi * max_p + p] = 1.0;
+            durs_v[bi * max_p + p] = d93[p].max(1) as f32;
+        }
+        spk_v[bi] = c.spk_id as i32;
+
+        let start = starts[bi];
+        let avail = avails[bi].min(t_use);
+        let (phon, pos_f) = frame_positions(d93, start, avail);
+        let base_p = (bi * max_p) as i32;
+        for t in 0..t_use {
+            p2f_flat_v[bi * t_use + t] = if t < avail {
+                base_p + phon[t]
+            } else {
+                base_p
+            };
+        }
+        let max_f80 = c.frames.saturating_sub(1);
+        for t in 0..avail {
+            f_mask_v[bi * t_use + t] = 1.0;
+            // Exact time-aligned linear interpolation from 80 Hz (hop=300) to 93.75 Hz (hop=256)
+            let f80_pos = ((start + t) as f32 * (HOP_256 as f32 / HOP_80HZ as f32))
+                .clamp(0.0, max_f80 as f32);
+            let i0 = (f80_pos.floor() as usize).min(max_f80);
+            let i1 = (i0 + 1).min(max_f80);
+            let w1 = f80_pos - i0 as f32;
+            let w0 = 1.0 - w1;
+            lf0_v[bi * t_use + t] = c.log_f0[i0] * w0 + c.log_f0[i1] * w1;
+            voi_v[bi * t_use + t] = if (c.voicing[i0] * w0 + c.voicing[i1] * w1) >= 0.5 {
+                1.0
+            } else {
+                0.0
+            };
+            energy_v[bi * t_use + t] = c.energy[i0] * w0 + c.energy[i1] * w1;
+            let p_dst = (bi * t_use + t) * N_POS_FEAT;
+            let p_src = t * N_POS_FEAT;
+            pos_v[p_dst..p_dst + N_POS_FEAT].copy_from_slice(&pos_f[p_src..p_src + N_POS_FEAT]);
+            let m_dst = (bi * t_use + t) * ds.n_mcep;
+            for k in 0..ds.n_mcep {
+                mcep_v[m_dst + k] =
+                    c.mcep[i0 * ds.n_mcep + k] * w0 + c.mcep[i1 * ds.n_mcep + k] * w1;
+            }
+            let b_dst = (bi * t_use + t) * ds.n_bap;
+            for k in 0..ds.n_bap {
+                bap_v[b_dst + k] =
+                    c.bap[i0 * ds.n_bap + k] * w0 + c.bap[i1 * ds.n_bap + k] * w1;
+            }
+        }
+        if include_wav {
+            let s0 = start * HOP_256;
+            let dst = &mut wav_v[bi * wav_len..(bi + 1) * wav_len];
+            let copy_n = wav_len.min(c.wav_i16.len().saturating_sub(s0));
+            for i in 0..copy_n {
+                dst[i] = f32::from(c.wav_i16[s0 + i]) / 32768.0;
+            }
+        }
+    }
+
+    let wav = if include_wav {
+        Some(Tensor::from_slice_f32(dev, &wav_v, [bsz, wav_len])?)
+    } else {
+        None
+    };
+
+    Ok(TrainingBatch {
+        batch_size: bsz,
+        max_p,
+        t_use,
+        ids: Tensor::from_slice_i32(dev, &ids_v, [bsz, max_p])?,
+        p_mask: Tensor::from_slice_f32(dev, &p_mask_v, [bsz, max_p])?,
+        durs: Tensor::from_slice_f32(dev, &durs_v, [bsz, max_p])?,
+        spk: Tensor::from_slice_i32(dev, &spk_v, [bsz])?,
+        p2f_flat: Tensor::from_slice_i32(dev, &p2f_flat_v, [bsz * t_use])?,
+        pos: Tensor::from_slice_f32(dev, &pos_v, [bsz, t_use, N_POS_FEAT])?,
+        f_mask: Tensor::from_slice_f32(dev, &f_mask_v, [bsz, t_use])?,
+        mcep: Tensor::from_slice_f32(dev, &mcep_v, [bsz, t_use, ds.n_mcep])?,
+        bap: Tensor::from_slice_f32(dev, &bap_v, [bsz, t_use, ds.n_bap])?,
+        lf0: Tensor::from_slice_f32(dev, &lf0_v, [bsz, t_use])?,
+        voi: Tensor::from_slice_f32(dev, &voi_v, [bsz, t_use])?,
+        energy: Tensor::from_slice_f32(dev, &energy_v, [bsz, t_use])?,
+        wav,
+    })
+}

@@ -123,6 +123,32 @@ pub fn delta_std_loss<B: PrimBackend>(
     Ok(l1.add(&l_delta.mul_scalar(0.5)?)?.add(&l_std.mul_scalar(0.5)?)?)
 }
 
+/// Masked 100-bin Log-Mel L1 + 0.5 * first-order temporal delta L1 loss (prevents Mel oversmoothing).
+///
+/// # Errors
+/// Propagates tensor/autograd errors.
+pub fn mel100_loss<B: PrimBackend>(
+    pred: &Variable<B>,
+    target: &Variable<B>,
+    mask: &Variable<B>,
+) -> Result<Variable<B>> {
+    let l1 = masked_l1(pred, target, mask)?;
+    let t = pred.dims()[1];
+    if t <= 1 {
+        return Ok(l1);
+    }
+    let p_diff = pred.narrow(1, 1, t - 1)?.sub(&pred.narrow(1, 0, t - 1)?)?;
+    let g_diff = target
+        .narrow(1, 1, t - 1)?
+        .sub(&target.narrow(1, 0, t - 1)?)?;
+    let dm = mask
+        .clamp(0.0, f32::MAX)?
+        .narrow(1, 1, t - 1)?
+        .mul(&mask.clamp(0.0, f32::MAX)?.narrow(1, 0, t - 1)?)?;
+    let l_delta = masked_l1(&p_diff, &g_diff, &dm)?;
+    Ok(l1.add(&l_delta.mul_scalar(0.5)?)?)
+}
+
 /// Duration MSE loss on `log(durs.clamp(min=1))`.
 ///
 /// # Errors

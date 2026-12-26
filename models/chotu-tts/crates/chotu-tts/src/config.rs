@@ -65,6 +65,8 @@ pub struct PredictorConfig {
     pub n_bap: usize,
     /// Learned acoustic latent dimension.
     pub n_latent: usize,
+    /// Optional Vocos-24k Log-Mel output channels (`0` = disabled, `100` = Vocos-mel-24khz).
+    pub n_mel: usize,
 }
 
 impl Default for PredictorConfig {
@@ -90,6 +92,7 @@ impl Default for PredictorConfig {
             n_mcep: 48,
             n_bap: 5,
             n_latent: 64,
+            n_mel: 0,
         }
     }
 }

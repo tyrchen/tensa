@@ -8,12 +8,16 @@ use std::{path::PathBuf, sync::Arc};
 use clap::{Parser, Subcommand};
 use tensa_autograd::Variable;
 use tensa_chotu_tts::{
-    ChotuDataset, ChotuV03Predictor, ChotuV03Vocoder, PredictorConfig, VocoderConfig,
+    ChotuDataset, ChotuV03Predictor, ChotuV03Vocoder, PredictorConfig, VocoderConfig, Vocos24k,
     data::{ChotuClip, build_batch},
-    eval::{eval_e2e_manifest, eval_oracle, maybe_load_utmos},
+    eval::{
+        eval_e2e_manifest, eval_e2e_manifest_vocos24k, eval_oracle, eval_oracle_vocos24k,
+        maybe_load_utmos,
+    },
     losses::{GpuVocoderLossEngine, predictor_loss},
     pack_manifest_to_lance,
     train::{StageRunArgs, run_stage},
+    vocos24k::{VOCOS_NMELS, verify_vocos_golden},
 };
 use tensa_nn::{Module, init};
 use tensa_ops::TrainBackend;
@@ -41,6 +45,13 @@ enum Cmd {
     },
     /// Run Gate-3 local smoke test: forward + backward + GPU disc/spec grad + safetensors round-trip.
     Smoke,
+    /// Verify pure-Rust GPU Vocos24k Mel extraction and iSTFT synthesis against PyTorch golden.safetensors.
+    VerifyVocos {
+        #[arg(long)]
+        vocos_ckpt: PathBuf,
+        #[arg(long)]
+        golden: PathBuf,
+    },
     /// Train Stage 0 (vocoder oracle), Stage 1 (duration), Stage 2 (decoder), or Stage 3 (joint E2E).
     Train {
         #[arg(long)]
@@ -57,6 +68,8 @@ enum Cmd {
         init_predictor: Option<PathBuf>,
         #[arg(long)]
         init_vocoder: Option<PathBuf>,
+        #[arg(long)]
+        vocos24k_ckpt: Option<PathBuf>,
         #[arg(long)]
         wespeaker_ckpt: Option<PathBuf>,
         #[arg(long)]
@@ -111,7 +124,9 @@ enum Cmd {
         #[arg(long)]
         pred_ckpt: PathBuf,
         #[arg(long)]
-        voc_ckpt: PathBuf,
+        voc_ckpt: Option<PathBuf>,
+        #[arg(long)]
+        vocos24k_ckpt: Option<PathBuf>,
         #[arg(long)]
         pred_cfg: Option<PathBuf>,
         #[arg(long)]
@@ -284,6 +299,13 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
             Ok(())
         }
         Cmd::Smoke => run_smoke_on(dev),
+        Cmd::VerifyVocos { vocos_ckpt, golden } => {
+            let (mel_diff, wav_diff) = verify_vocos_golden(dev, &vocos_ckpt, &golden)?;
+            println!(
+                "[VOCOS24K GOLDEN PASS] mel_max_diff={mel_diff:.6e} wav_max_diff={wav_diff:.6e}"
+            );
+            Ok(())
+        }
         Cmd::Train {
             stage,
             dataset,
@@ -292,6 +314,7 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
             voc_cfg,
             init_predictor,
             init_vocoder,
+            vocos24k_ckpt,
             wespeaker_ckpt,
             utmos_ckpt,
             eval_manifest,
@@ -334,6 +357,7 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
                     voc_cfg: v_cfg,
                     init_predictor,
                     init_vocoder,
+                    vocos24k_ckpt,
                     wespeaker_ckpt,
                     utmos_ckpt,
                     eval_manifest,
@@ -365,6 +389,7 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
             mode,
             pred_ckpt,
             voc_ckpt,
+            vocos24k_ckpt,
             pred_cfg,
             voc_cfg,
             dataset,
@@ -373,29 +398,51 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
             out_dir,
             max_clips,
         } => {
-            let p_cfg = match pred_cfg {
+            let mut p_cfg = match pred_cfg {
                 Some(p) => PredictorConfig::from_json_file(&p)?,
                 None => PredictorConfig::default(),
             };
-            let v_cfg = match voc_cfg {
-                Some(p) => VocoderConfig::from_json_file(&p)?,
-                None => VocoderConfig::default(),
-            };
-            let pred = ChotuV03Predictor::new(dev, p_cfg)?;
-            let voc = ChotuV03Vocoder::new(dev, v_cfg)?;
-            pred.load_safetensors(dev, &pred_ckpt, true)?;
-            voc.load_safetensors(dev, &voc_ckpt, true)?;
             let utmos = maybe_load_utmos(dev, utmos_ckpt.as_deref())?;
-            let sum = if mode == "oracle" {
-                let ds_uri = dataset
-                    .ok_or_else(|| anyhow::anyhow!("--dataset required for oracle eval"))?;
-                let ds = ChotuDataset::load_lance(&ds_uri)?;
-                let (_tr, val) = ds.split_by_id(0.05, 42);
-                eval_oracle(dev, &pred, &voc, &ds, &val, max_clips, &out_dir, utmos.as_ref())?
+            let sum = if let Some(ref v24_path) = vocos24k_ckpt {
+                if p_cfg.n_mel == 0 {
+                    p_cfg.n_mel = VOCOS_NMELS;
+                }
+                let v24 = Vocos24k::load_auto(dev, v24_path)?;
+                if mode == "oracle" {
+                    let ds_uri = dataset
+                        .ok_or_else(|| anyhow::anyhow!("--dataset required for oracle eval"))?;
+                    let ds = ChotuDataset::load_lance(&ds_uri)?;
+                    let (_tr, val) = ds.split_by_id(0.05, 42);
+                    eval_oracle_vocos24k(dev, &v24, &ds, &val, max_clips, &out_dir, utmos.as_ref())?
+                } else {
+                    let pred = ChotuV03Predictor::new(dev, p_cfg)?;
+                    pred.load_safetensors(dev, &pred_ckpt, true)?;
+                    let em = eval_manifest
+                        .ok_or_else(|| anyhow::anyhow!("--eval-manifest required for e2e eval"))?;
+                    eval_e2e_manifest_vocos24k(dev, &pred, &v24, &em, &out_dir, utmos.as_ref())?
+                }
             } else {
-                let em = eval_manifest
-                    .ok_or_else(|| anyhow::anyhow!("--eval-manifest required for e2e eval"))?;
-                eval_e2e_manifest(dev, &pred, &voc, &em, &out_dir, utmos.as_ref())?
+                let v_cfg = match voc_cfg {
+                    Some(p) => VocoderConfig::from_json_file(&p)?,
+                    None => VocoderConfig::default(),
+                };
+                let pred = ChotuV03Predictor::new(dev, p_cfg)?;
+                let voc = ChotuV03Vocoder::new(dev, v_cfg)?;
+                pred.load_safetensors(dev, &pred_ckpt, true)?;
+                let vc = voc_ckpt
+                    .ok_or_else(|| anyhow::anyhow!("--voc-ckpt or --vocos24k-ckpt required"))?;
+                voc.load_safetensors(dev, &vc, true)?;
+                if mode == "oracle" {
+                    let ds_uri = dataset
+                        .ok_or_else(|| anyhow::anyhow!("--dataset required for oracle eval"))?;
+                    let ds = ChotuDataset::load_lance(&ds_uri)?;
+                    let (_tr, val) = ds.split_by_id(0.05, 42);
+                    eval_oracle(dev, &pred, &voc, &ds, &val, max_clips, &out_dir, utmos.as_ref())?
+                } else {
+                    let em = eval_manifest
+                        .ok_or_else(|| anyhow::anyhow!("--eval-manifest required for e2e eval"))?;
+                    eval_e2e_manifest(dev, &pred, &voc, &em, &out_dir, utmos.as_ref())?
+                }
             };
             println!("{}", serde_json::to_string_pretty(&sum)?);
             Ok(())

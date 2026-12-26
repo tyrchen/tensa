@@ -10,6 +10,7 @@ pub mod losses;
 pub mod predictor;
 pub mod train;
 pub mod vocoder;
+pub mod vocos24k;
 pub mod wespeaker;
 
 pub use config::{PredictorConfig, VocoderConfig};
@@ -17,4 +18,5 @@ pub use data::{ChotuClip, ChotuDataset, pack_manifest_to_lance};
 pub use error::{ChotuError, Result};
 pub use predictor::ChotuV03Predictor;
 pub use vocoder::ChotuV03Vocoder;
+pub use vocos24k::Vocos24k;
 pub use wespeaker::WeSpeakerResNet34;
