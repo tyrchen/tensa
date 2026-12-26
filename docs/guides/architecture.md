@@ -69,10 +69,10 @@ Runtime & hosting
                 └─► tensa-lm-train + tensa-ops (train)
 
 Core & compute
-  tensa ─┬─► tensa-data
-         ├─► tensa-vision-train ─► tensa-optim ─► tensa-nn
-         ├─► tensa-import ─► tensa-nn ─► tensa-autograd
-         └─► tensa-graph ─► tensa-autograd ─► tensa-tensor ─► tensa-ops
+  crates/tensa (facade) ─┬─► tensa-data
+                         ├─► tensa-vision-train ─► tensa-optim ─► tensa-nn
+                         ├─► tensa-import ─► tensa-nn ─► tensa-autograd
+                         └─► tensa-graph ─► tensa-autograd ─► tensa-tensor ─► tensa-ops
 
   tensa-lm-train ─► tensa-graph + tensa-optim
   tensa-audio-train ─► tensa-ops
