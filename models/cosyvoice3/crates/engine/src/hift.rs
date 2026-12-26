@@ -46,6 +46,9 @@ pub struct HiFtStreamState {
     pub overlap_tail: Vec<f32>,
     /// Persistent PRNG state for NSF excitation noise across streaming chunks.
     pub prng_state: u64,
+    /// Per-layer causal `Conv1d` history buffers (`layer_key -> [C_in, cache_len]`) for seamless
+    /// receptive-field continuity across streaming chunks (`clade:REV-64`).
+    pub conv_caches: std::collections::HashMap<String, Vec<f32>>,
 }
 
 impl HiFtStreamState {
@@ -58,14 +61,17 @@ impl HiFtStreamState {
             phase_cycles: vec![0.0_f64; n_harmonics],
             overlap_tail: Vec::new(),
             prng_state: Self::INITIAL_PRNG_SEED,
+            conv_caches: std::collections::HashMap::new(),
         }
     }
 
-    /// Resets all phase, PRNG, and tail overlap state cleanly between utterances.
+    /// Resets all phase, PRNG, causal conv cache, and tail overlap state cleanly between
+    /// utterances.
     pub fn reset(&mut self) {
         self.phase_cycles.fill(0.0);
         self.overlap_tail.clear();
         self.prng_state = Self::INITIAL_PRNG_SEED;
+        self.conv_caches.clear();
     }
 }
 

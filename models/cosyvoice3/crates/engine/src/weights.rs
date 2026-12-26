@@ -36,6 +36,27 @@ pub struct F32Tensor {
     pub data: Vec<f32>,
 }
 
+/// Decoded 2D linear weight matrix preserved in its native dense or packed affine-quantized
+/// representation so GPU backends upload quantized weights directly without host dequantization.
+#[derive(Debug, Clone)]
+pub enum RawLinear {
+    /// Dense FP32 `[out_features, in_features]` weights.
+    Dense(Vec<f32>),
+    /// Packed MLX affine quantized weights (`4` or `8` bits) ready for GPU `SharedInferOps`.
+    Quantized(QuantizedMatrix),
+}
+
+impl RawLinear {
+    /// Materializes a dense FP32 `[out_features, in_features]` matrix (for CPU reference paths).
+    #[must_use]
+    pub fn into_f32(self) -> Vec<f32> {
+        match self {
+            Self::Dense(v) => v,
+            Self::Quantized(qm) => qm.dequantize_f32(),
+        }
+    }
+}
+
 /// Decoded MLX-compatible affine quantized linear layer (`weight` u32 + `scales` + `biases`).
 #[derive(Debug, Clone)]
 pub struct QuantizedMatrix {
@@ -341,20 +362,19 @@ impl WeightStore {
         Ok((entry.shape.clone(), data))
     }
 
-    /// Loads a 2D linear matrix that may be dense FP32/FP16/BF16 or MLX affine quantized
-    /// (`{prefix}.weight` + `{prefix}.scales` + `{prefix}.biases`), returning dense FP32 `[out,
-    /// in]`.
+    /// Loads a 2D linear matrix in its native dense or packed quantized representation without
+    /// forced host dequantization.
     ///
     /// # Errors
     ///
     /// Returns [`CosyVoice3Error::Weight`] on missing keys or shape mismatch.
-    pub fn get_linear_f32(
+    pub fn get_linear_raw(
         &self,
         prefix: &str,
         out_features: usize,
         in_features: usize,
         cfg: &CosyVoice3Config,
-    ) -> Result<Vec<f32>> {
+    ) -> Result<RawLinear> {
         let w_key = format!("{prefix}.weight");
         let s_key = format!("{prefix}.scales");
         let b_key = format!("{prefix}.biases");
@@ -413,7 +433,7 @@ impl WeightStore {
                     ),
                 ));
             }
-            let qm = QuantizedMatrix {
+            return Ok(RawLinear::Quantized(QuantizedMatrix {
                 packed,
                 scales: scales.data,
                 biases: biases.data,
@@ -421,8 +441,7 @@ impl WeightStore {
                 in_features,
                 bits: quant.bits,
                 group_size: quant.group_size,
-            };
-            return Ok(qm.dequantize_f32());
+            }));
         }
         let t = self.get_f32(&w_key)?;
         if t.shape != [out_features, in_features] {
@@ -434,7 +453,25 @@ impl WeightStore {
                 ),
             ));
         }
-        Ok(t.data)
+        Ok(RawLinear::Dense(t.data))
+    }
+
+    /// Loads a 2D linear matrix that may be dense FP32/FP16/BF16 or MLX affine quantized
+    /// (`{prefix}.weight` + `{prefix}.scales` + `{prefix}.biases`), returning dense FP32 `[out,
+    /// in]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error::Weight`] on missing keys or shape mismatch.
+    pub fn get_linear_f32(
+        &self,
+        prefix: &str,
+        out_features: usize,
+        in_features: usize,
+        cfg: &CosyVoice3Config,
+    ) -> Result<Vec<f32>> {
+        self.get_linear_raw(prefix, out_features, in_features, cfg)
+            .map(RawLinear::into_f32)
     }
 
     /// Loads a Conv1d tensor and normalizes to PyTorch `[C_out, C_in, K]` layout, automatically

@@ -10,6 +10,7 @@ use rand::{SeedableRng as _, rngs::StdRng};
 use crate::{
     config::{CosyVoice3Config, LlmConfig, Qwen2Config, SamplingConfig},
     error::{CosyVoice3Error, Result},
+    gpu::{GpuEngineOps, GpuKvState},
     weights::WeightStore,
 };
 
@@ -26,13 +27,14 @@ pub struct LayerKvCache {
 }
 
 /// Complete multi-layer KV cache owned by one synthesis session (strictly isolated per request).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LmKvCache {
-    /// Per-layer KV storage.
+    /// Per-layer CPU KV storage (used by CPU reference path and tiny `head_dim < 64` tests).
     pub layers: Vec<LayerKvCache>,
     /// Current cached sequence length in tokens.
     pub seq_len: usize,
     kv_dim: usize,
+    gpu_kv: Option<Box<dyn GpuKvState>>,
 }
 
 impl LmKvCache {
@@ -51,6 +53,7 @@ impl LmKvCache {
             layers,
             seq_len: 0,
             kv_dim,
+            gpu_kv: None,
         }
     }
 
@@ -61,6 +64,19 @@ impl LmKvCache {
             layer.k.clear();
             layer.v.clear();
         }
+        if let Some(gpu) = &mut self.gpu_kv {
+            gpu.reset();
+        }
+    }
+
+    /// Borrows the opaque GPU KV pool mutably (if initialized).
+    pub fn gpu_kv_mut(&mut self) -> Option<&mut (dyn GpuKvState + 'static)> {
+        self.gpu_kv.as_deref_mut()
+    }
+
+    /// Attaches an opaque device-resident GPU KV pool owned by this session cache.
+    pub fn set_gpu_kv(&mut self, state: Box<dyn GpuKvState>) {
+        self.gpu_kv = Some(state);
     }
 
     /// Returns the KV feature width (`num_key_value_heads * head_dim`).
@@ -107,6 +123,42 @@ pub struct CosyVoice3Lm {
 }
 
 impl CosyVoice3Lm {
+    /// Loads only the text & speech embedding tables on host when the 24 Qwen2 layers and
+    /// `llm_decoder` live in GPU VRAM (eliminates duplicate CPU layer weight residency).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error::Weight`] if embedding tensors are missing or malformed.
+    pub fn from_embeddings_only(store: &WeightStore, root_cfg: &CosyVoice3Config) -> Result<Self> {
+        let cfg = &root_cfg.llm;
+        let q = &cfg.qwen2;
+        let d = q.hidden_size;
+        let speech_rows = cfg.speech_token_size + cfg.extended_vocab_size;
+        let embed_tokens = load_2d_any(
+            store,
+            &[
+                "qwen2.model.embed_tokens.weight",
+                "llm.model.model.embed_tokens.weight",
+            ],
+            q.vocab_size,
+            d,
+        )?;
+        let speech_embedding = load_2d_any(
+            store,
+            &["llm.speech_embedding.weight", "speech_embedding.weight"],
+            speech_rows,
+            d,
+        )?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            embed_tokens,
+            speech_embedding,
+            llm_decoder: Vec::new(),
+            layers: Vec::new(),
+            final_norm_w: Vec::new(),
+        })
+    }
+
     /// Loads `CosyVoice3LM` weights from a [`WeightStore`].
     ///
     /// # Errors
@@ -397,12 +449,17 @@ impl CosyVoice3Lm {
 
     /// Runs non-streaming autoregressive decoding (`[sos, text_emb, task_id, prompt_speech_emb]`).
     ///
+    /// Offline autoregressive decoding backed by an optional GPU accelerator (`None` runs the CPU
+    /// reference layers).
+    ///
     /// # Errors
     ///
     /// Returns [`CosyVoice3Error::Validation`] if `<|endofprompt|>` (`151646`) is missing from
     /// `prompt_text_ids`/`text_ids`, or [`CosyVoice3Error::Cancelled`] if `cancel` is triggered.
-    pub fn generate_offline(
+    #[allow(clippy::too_many_arguments)]
+    pub fn generate_offline_with_gpu(
         &self,
+        gpu: Option<&dyn GpuEngineOps>,
         prompt_text_ids: &[u32],
         text_ids: &[u32],
         prompt_speech_tokens: &[u32],
@@ -419,9 +476,8 @@ impl CosyVoice3Lm {
         }
 
         let d = self.cfg.qwen2.hidden_size;
-        let total_prefill =
-            1 + prompt_text_ids.len() + text_ids.len() + 1 + prompt_speech_tokens.len();
-        let mut lm_input = Vec::with_capacity(total_prefill * d);
+        let prefill_len = 2 + prompt_text_ids.len() + text_ids.len() + prompt_speech_tokens.len();
+        let mut lm_input = Vec::with_capacity(prefill_len * d);
         lm_input.extend_from_slice(self.speech_embed(self.cfg.sos_token_id)?);
         for &tid in prompt_text_ids.iter().chain(text_ids.iter()) {
             lm_input.extend_from_slice(self.text_embed(tid)?);
@@ -457,8 +513,13 @@ impl CosyVoice3Lm {
                 kv.reset();
                 return Err(CosyVoice3Error::Cancelled);
             }
-            let h = self.forward_embeddings(&mut kv, &next_input)?;
-            let mut logits = self.project_speech_logits(&h);
+            let mut logits = if let Some(gpu_ops) = gpu {
+                let (_, l) = gpu_ops.lm_forward_and_logits(&mut kv, &next_input)?;
+                l
+            } else {
+                let h = self.forward_embeddings(&mut kv, &next_input)?;
+                self.project_speech_logits(&h)
+            };
             let token = ras_sampling(
                 &mut logits,
                 &out_tokens,
@@ -479,6 +540,31 @@ impl CosyVoice3Lm {
             speech_tokens: out_tokens,
             truncated,
         })
+    }
+
+    /// Runs offline autoregressive decoding on CPU reference layers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on invalid prompt boundaries or cancellation.
+    pub fn generate_offline(
+        &self,
+        prompt_text_ids: &[u32],
+        text_ids: &[u32],
+        prompt_speech_tokens: &[u32],
+        sampling: &SamplingConfig,
+        seed: u64,
+        cancel: &AtomicBool,
+    ) -> Result<LmGenerationOutput> {
+        self.generate_offline_with_gpu(
+            None,
+            prompt_text_ids,
+            text_ids,
+            prompt_speech_tokens,
+            sampling,
+            seed,
+            cancel,
+        )
     }
 }
 

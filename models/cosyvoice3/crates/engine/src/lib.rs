@@ -15,6 +15,10 @@ pub mod engine;
 pub mod error;
 pub mod flow;
 pub mod frontend;
+pub mod gpu;
+pub mod gpu_flow;
+pub mod gpu_hift;
+pub mod gpu_lm;
 pub mod hift;
 pub mod lm;
 pub mod speech_tokenizer;
@@ -34,6 +38,7 @@ pub use frontend::{
     ENDOFPROMPT_MARKER, MAX_INSTRUCT_BYTES, MAX_TEXT_BYTES, PromptTemplate, ValidatedInstruct,
     ValidatedText, normalize_text, split_sentences,
 };
+pub use gpu::{CosyGpuAccelerator, CosyGpuRuntime, GpuEngineOps};
 pub use hift::{CausalHiFTGenerator, HiFtStreamState};
 pub use lm::{CosyVoice3Lm, HARD_MAX_SPEECH_TOKENS, LmGenerationOutput, LmKvCache, ras_sampling};
 pub use speech_tokenizer::{FsqQuantizer, SpeechTokenizerV3};
@@ -41,4 +46,4 @@ pub use streaming::{
     AudioChunk, BiStreamSession, CloseReason, SessionId, SessionPhase, StreamEvent,
 };
 pub use voice_cache::{VoiceProfile, VoiceProfileCache, audio_sha256_hex, validate_voice_id};
-pub use weights::{F32Tensor, QuantizedMatrix, WeightStore};
+pub use weights::{F32Tensor, QuantizedMatrix, RawLinear, WeightStore};

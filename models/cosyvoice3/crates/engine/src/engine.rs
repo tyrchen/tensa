@@ -5,10 +5,11 @@
 
 use std::{
     path::{Path, PathBuf},
-    sync::atomic::AtomicBool,
+    sync::{Arc, atomic::AtomicBool},
     time::Instant,
 };
 
+use tensa_core::Backend;
 use tensa_ops::CampPlus;
 use tokenizers::Tokenizer;
 use typed_builder::TypedBuilder;
@@ -19,8 +20,9 @@ use crate::{
     error::{CosyVoice3Error, Result},
     flow::CausalMaskedDiffWithDiT,
     frontend::{PromptTemplate, ValidatedInstruct, ValidatedText, normalize_text},
-    hift::CausalHiFTGenerator,
-    lm::CosyVoice3Lm,
+    gpu::{CosyGpuAccelerator, CosyGpuRuntime, GpuEngineOps},
+    hift::{CausalHiFTGenerator, HiFtStreamState},
+    lm::{CosyVoice3Lm, LmKvCache},
     speech_tokenizer::SpeechTokenizerV3,
     voice_cache::{
         VOICE_PROFILE_SCHEMA_VERSION, VoiceProfile, VoiceProfileCache, audio_sha256_hex,
@@ -81,15 +83,16 @@ pub struct CosyVoice3Engine {
     campplus: CampPlus,
     speech_tokenizer: Option<SpeechTokenizerV3>,
     lm: CosyVoice3Lm,
-    flow: CausalMaskedDiffWithDiT,
-    hift: CausalHiFTGenerator,
+    flow: Option<CausalMaskedDiffWithDiT>,
+    hift: Option<CausalHiFTGenerator>,
+    gpu: Option<Arc<dyn GpuEngineOps>>,
     voice_cache: VoiceProfileCache,
     residency_bytes: u64,
     model_fingerprint: String,
 }
 
 impl CosyVoice3Engine {
-    /// Loads a complete Fun-CosyVoice 3.0 checkpoint directory from disk.
+    /// Loads a complete Fun-CosyVoice 3.0 checkpoint directory onto CPU reference layers.
     ///
     /// # Errors
     ///
@@ -136,15 +139,103 @@ impl CosyVoice3Engine {
             campplus,
             speech_tokenizer,
             lm,
-            flow,
-            hift,
+            flow: Some(flow),
+            hift: Some(hift),
+            gpu: None,
             voice_cache,
             residency_bytes,
             model_fingerprint,
         })
     }
 
-    /// Constructs an engine directly from pre-built components (used by synthetic E2E tests).
+    /// Loads a complete Fun-CosyVoice 3.0 checkpoint directly onto a [`tensa_core::Backend`] GPU
+    /// (keeping packed Q4/Q8 and BF16 weights resident in GPU VRAM without duplicate CPU layers).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on config, tokenizer, weight, or GPU upload failure.
+    pub fn from_pretrained_on<B: Backend + 'static>(
+        gpu_runtime: Arc<CosyGpuRuntime<B>>,
+        model_dir: impl AsRef<Path>,
+        voices_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let dir = model_dir.as_ref();
+        let cfg = CosyVoice3Config::from_file(dir.join("config.json"))?;
+        let tok_path = dir.join("tokenizer.json");
+        let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| {
+            CosyVoice3Error::Tokenizer(format!("failed to load {}: {e}", tok_path.display()))
+        })?;
+        let store = WeightStore::open(dir)?;
+        let model_fingerprint = format!(
+            "{}:{}:{}",
+            cfg.architecture,
+            cfg.llm_variant,
+            audio_sha256_hex(dir.to_string_lossy().as_bytes())
+                .get(..16)
+                .unwrap_or("local")
+        );
+
+        let camp_tensors = store.export_campplus_tensors()?;
+        let campplus = CampPlus::from_tensors(&camp_tensors)?;
+        let speech_tokenizer = if store.contains("encoder.conv1.weight") {
+            Some(SpeechTokenizerV3::from_weights(
+                &store,
+                &cfg.speech_tokenizer,
+            )?)
+        } else {
+            None
+        };
+        let lm = CosyVoice3Lm::from_embeddings_only(&store, &cfg)?;
+        let gpu_accel = CosyGpuAccelerator::from_weights(gpu_runtime, &store, &cfg)?;
+        let residency_bytes = gpu_accel.residency_bytes().max(store.total_bytes());
+        let voice_cache = VoiceProfileCache::new(32, &model_fingerprint, voices_dir);
+
+        Ok(Self {
+            cfg,
+            tokenizer,
+            campplus,
+            speech_tokenizer,
+            lm,
+            flow: None,
+            hift: None,
+            gpu: Some(Arc::new(gpu_accel)),
+            voice_cache,
+            residency_bytes,
+            model_fingerprint,
+        })
+    }
+
+    /// Loads Fun-CosyVoice 3.0 onto an Apple Metal context (`tensa-metal` + `tensa-ops` BF16).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on Metal pipeline or weight loading failure.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    pub fn from_pretrained_metal(
+        backend: Arc<tensa_metal::MetalContext>,
+        model_dir: impl AsRef<Path>,
+        voices_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let runtime = Arc::new(CosyGpuRuntime::on_metal(backend)?);
+        Self::from_pretrained_on(runtime, model_dir, voices_dir)
+    }
+
+    /// Loads Fun-CosyVoice 3.0 onto an NVIDIA CUDA context (`tensa-cuda` + `tensa-ops` BF16).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on CUDA NVRTC or weight loading failure.
+    #[cfg(feature = "cuda")]
+    pub fn from_pretrained_cuda(
+        backend: Arc<tensa_cuda::CudaContext>,
+        model_dir: impl AsRef<Path>,
+        voices_dir: Option<PathBuf>,
+    ) -> Result<Self> {
+        let runtime = Arc::new(CosyGpuRuntime::on_cuda(backend)?);
+        Self::from_pretrained_on(runtime, model_dir, voices_dir)
+    }
+
+    /// Constructs an engine directly from pre-built CPU components (used by synthetic E2E tests).
     #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn from_parts(
@@ -166,8 +257,9 @@ impl CosyVoice3Engine {
             campplus,
             speech_tokenizer,
             lm,
-            flow,
-            hift,
+            flow: Some(flow),
+            hift: Some(hift),
+            gpu: None,
             voice_cache,
             residency_bytes,
             model_fingerprint,
@@ -180,10 +272,20 @@ impl CosyVoice3Engine {
         self.cfg.sample_rate
     }
 
-    /// Estimated weight residency in bytes (reported to `tensa-runtime::ModelManager`).
+    /// Active compute backend name (`"metal"`, `"cuda"`, or `"cpu"`).
     #[must_use]
-    pub const fn residency_bytes(&self) -> u64 {
-        self.residency_bytes
+    pub fn backend_name(&self) -> &'static str {
+        self.gpu
+            .as_deref()
+            .map_or("cpu", GpuEngineOps::backend_name)
+    }
+
+    /// Live GPU or weight residency in bytes (reported to `tensa-runtime::ModelManager`).
+    #[must_use]
+    pub fn residency_bytes(&self) -> u64 {
+        self.gpu.as_deref().map_or(self.residency_bytes, |g| {
+            g.residency_bytes().max(self.residency_bytes)
+        })
     }
 
     /// Borrows the loaded model configuration.
@@ -192,22 +294,92 @@ impl CosyVoice3Engine {
         &self.cfg
     }
 
-    /// Borrows the LM component (used by bi-streaming session orchestrator).
+    /// Borrows the LM component (embeddings + config; also CPU layers when running on CPU).
     #[must_use]
     pub const fn lm(&self) -> &CosyVoice3Lm {
         &self.lm
     }
 
-    /// Borrows the DiT Flow component.
-    #[must_use]
-    pub const fn flow(&self) -> &CausalMaskedDiffWithDiT {
-        &self.flow
+    /// Advances the LM over `embeds` (`[M, hidden]`) on GPU (if attached) or CPU and returns the
+    /// next-step speech vocabulary logits `[speech_vocab + ext]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on invalid shape or backend failure.
+    pub fn lm_step_logits(&self, kv: &mut LmKvCache, embeds: &[f32]) -> Result<Vec<f32>> {
+        if let Some(gpu) = &self.gpu {
+            let (_, logits) = gpu.lm_forward_and_logits(kv, embeds)?;
+            Ok(logits)
+        } else {
+            let hidden = self.lm.forward_embeddings(kv, embeds)?;
+            Ok(self.lm.project_speech_logits(&hidden))
+        }
     }
 
-    /// Borrows the HiFT vocoder component.
-    #[must_use]
-    pub const fn hift(&self) -> &CausalHiFTGenerator {
-        &self.hift
+    /// Runs `CausalMaskedDiffWithDiT` flow-matching mel synthesis on GPU (if attached) or CPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on validation or backend failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_infer_mel(
+        &self,
+        tokens: &[u32],
+        prompt_tokens: &[u32],
+        prompt_mel: &[f32],
+        prompt_mel_frames: usize,
+        speaker_emb: &[f32],
+        streaming: bool,
+        finalize: bool,
+    ) -> Result<(Vec<f32>, usize)> {
+        if let Some(gpu) = &self.gpu {
+            gpu.flow_infer_mel(
+                tokens,
+                prompt_tokens,
+                prompt_mel,
+                prompt_mel_frames,
+                speaker_emb,
+                streaming,
+                finalize,
+            )
+        } else if let Some(flow) = &self.flow {
+            flow.infer_mel(
+                tokens,
+                prompt_tokens,
+                prompt_mel,
+                prompt_mel_frames,
+                speaker_emb,
+                streaming,
+                finalize,
+            )
+        } else {
+            Err(CosyVoice3Error::Audio(
+                "Flow DiT engine missing both GPU and CPU weights".to_owned(),
+            ))
+        }
+    }
+
+    /// Runs `CausalHiFTGenerator` 24 kHz waveform synthesis on GPU (if attached) or CPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on validation or backend failure.
+    pub fn hift_synthesize(
+        &self,
+        mel: &[f32],
+        n_frames: usize,
+        finalize: bool,
+        stream_state: Option<&mut HiFtStreamState>,
+    ) -> Result<Vec<f32>> {
+        if let Some(gpu) = &self.gpu {
+            gpu.hift_synthesize(mel, n_frames, finalize, stream_state)
+        } else if let Some(hift) = &self.hift {
+            hift.synthesize(mel, n_frames, finalize, stream_state)
+        } else {
+            Err(CosyVoice3Error::Audio(
+                "HiFT vocoder missing both GPU and CPU weights".to_owned(),
+            ))
+        }
     }
 
     /// Borrows the mutable voice profile cache.
@@ -378,7 +550,8 @@ impl CosyVoice3Engine {
         };
 
         let sampling = req.sampling.as_ref().unwrap_or(&self.cfg.llm.sampling);
-        let lm_out = self.lm.generate_offline(
+        let lm_out = self.lm.generate_offline_with_gpu(
+            self.gpu.as_deref(),
             &prompt_ids,
             &text_ids,
             lm_prompt_speech,
@@ -392,7 +565,7 @@ impl CosyVoice3Engine {
             ));
         }
 
-        let (mel, mel_frames) = self.flow.infer_mel(
+        let (mel, mel_frames) = self.flow_infer_mel(
             &lm_out.speech_tokens,
             &profile.prompt_speech_tokens,
             &profile.prompt_mel,
@@ -401,7 +574,7 @@ impl CosyVoice3Engine {
             false,
             true,
         )?;
-        let pcm = self.hift.synthesize(&mel, mel_frames, true, None)?;
+        let pcm = self.hift_synthesize(&mel, mel_frames, true, None)?;
 
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
         let audio_secs = (pcm.len() as f64) / f64::from(self.cfg.sample_rate);

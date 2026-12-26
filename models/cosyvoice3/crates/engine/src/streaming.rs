@@ -384,8 +384,7 @@ impl BiStreamSession {
                 if cancel.load(Ordering::Acquire) {
                     return Err(CosyVoice3Error::Cancelled);
                 }
-                let hidden = lm.forward_embeddings(&mut st.kv, &st.lm_input)?;
-                let mut logits = lm.project_speech_logits(&hidden);
+                let mut logits = engine.lm_step_logits(&mut st.kv, &st.lm_input)?;
                 let top_id = if st.raw_out_tokens.len() == st.next_fill_index {
                     st.next_fill_index += mix_s + 1;
                     cfg.fill_token_id
@@ -514,8 +513,7 @@ impl BiStreamSession {
                 self.state = InnerState::Closed(CloseReason::Cancelled);
                 return Err(CosyVoice3Error::Cancelled);
             }
-            let hidden = lm.forward_embeddings(&mut st.kv, &st.lm_input)?;
-            let mut logits = lm.project_speech_logits(&hidden);
+            let mut logits = engine.lm_step_logits(&mut st.kv, &st.lm_input)?;
             let ignore_eos = st.speech_tokens.len() < min_total;
             let top_id = ras_sampling(
                 &mut logits,
@@ -599,7 +597,7 @@ impl BiStreamSession {
         } else {
             st.emitted_tokens + chunk_toks + look
         };
-        let (mel, mel_frames) = engine.flow().infer_mel(
+        let (mel, mel_frames) = engine.flow_infer_mel(
             &st.speech_tokens[..target_end],
             &st.profile.prompt_speech_tokens,
             &st.profile.prompt_mel,
@@ -612,7 +610,7 @@ impl BiStreamSession {
         let skip_frames = (st.emitted_tokens * engine.config().token_mel_ratio).min(mel_frames);
         let new_frames = mel_frames.saturating_sub(skip_frames);
         let pcm = if new_frames > 0 {
-            engine.hift().synthesize(
+            engine.hift_synthesize(
                 &mel[skip_frames * mel_dim..],
                 new_frames,
                 finalize,

@@ -207,10 +207,30 @@ impl LoadedCosyVoice3 {
         let join = thread::Builder::new()
             .name("cosyvoice3-gpu".to_owned())
             .spawn(move || {
-                let mut engine = match CosyVoice3Engine::from_pretrained(&model_dir, voices_dir) {
+                #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+                let engine_res = CosyVoice3Engine::from_pretrained_metal(
+                    Arc::clone(&backend),
+                    &model_dir,
+                    voices_dir,
+                );
+                #[cfg(feature = "cuda")]
+                let engine_res = CosyVoice3Engine::from_pretrained_cuda(
+                    Arc::clone(&backend),
+                    &model_dir,
+                    voices_dir,
+                );
+                #[cfg(not(any(target_os = "macos", target_os = "ios", feature = "cuda")))]
+                let engine_res = CosyVoice3Engine::from_pretrained(&model_dir, voices_dir);
+
+                let mut engine = match engine_res {
                     Ok(e) => {
                         let mem = e.residency_bytes().max(estimated_floor_bytes);
                         let sr = e.sample_rate();
+                        tracing::info!(
+                            backend = e.backend_name(),
+                            residency_mib = mem / (1024 * 1024),
+                            "cosyvoice3-gpu actor loaded checkpoint onto GPU"
+                        );
                         if ready_tx.send(Ok((mem, sr))).is_err() {
                             backend.with_autoreleasepool(|| drop(e));
                             return;
