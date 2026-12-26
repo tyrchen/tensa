@@ -1313,3 +1313,251 @@ fn test_adain1d_gradcheck() {
     }
     println!("PASS AdaIN1d / InstanceNorm1d forward + backward gradcheck");
 }
+
+#[test]
+fn test_metal4_nax_audio_gemm_and_fused_adain_leaky_relu_parity() {
+    let (dev, ops) = setup();
+
+    // 1. NAX vs portable simdgroup GEMM parity across aligned fast-store, odd tail, and 2D L2
+    //    swizzle
+    let cases = [
+        // (m, k, n, has_bias, alpha, beta)
+        (128usize, 96usize, 128usize, false, 1.0f32, 0.0f32),
+        (73, 53, 97, true, 0.75, 0.4),
+        (512, 64, 512, true, 1.0, 0.0),
+    ];
+    for &(m, k, n, has_bias, alpha, beta) in &cases {
+        let a_nt = det_vec(m * k, 2101 + m as u64, 0.4);
+        let b_nt = det_vec(n * k, 2102 + n as u64, 0.4);
+        let b_nn = det_vec(k * n, 2103 + k as u64, 0.4);
+        let a_tn = det_vec(k * m, 2104 + m as u64, 0.4);
+        let bias = det_vec(n, 2105, 0.3);
+        let c_init = det_vec(m * n, 2106, 0.5);
+
+        let ba_nt = alloc_f32(&dev, &a_nt);
+        let bb_nt = alloc_f32(&dev, &b_nt);
+        let bb_nn = alloc_f32(&dev, &b_nn);
+        let ba_tn = alloc_f32(&dev, &a_tn);
+        let bbias = alloc_f32(&dev, &bias);
+
+        // NT
+        let c_auto = alloc_f32(&dev, &c_init);
+        let c_ref = alloc_f32(&dev, &c_init);
+        let mut enc = dev.begin_batch().unwrap();
+        ops.gemm_nt(
+            &mut enc,
+            ba_nt.view(),
+            bb_nt.view(),
+            bbias.view(),
+            c_auto.view(),
+            m,
+            k,
+            n,
+            has_bias,
+            alpha,
+            beta,
+        )
+        .unwrap();
+        ops.gemm_nt_simdgroup(
+            &mut enc,
+            ba_nt.view(),
+            bb_nt.view(),
+            bbias.view(),
+            c_ref.view(),
+            m,
+            k,
+            n,
+            has_bias,
+            alpha,
+            beta,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        let d_nt = max_abs_diff(&c_auto.to_vec().unwrap(), &c_ref.to_vec().unwrap());
+        assert!(
+            d_nt < 1e-3,
+            "NAX GEMM NT mismatch ({m}x{k}x{n}, bias={has_bias}, alpha={alpha}, beta={beta}): \
+             {d_nt:.2e}"
+        );
+
+        // NN
+        let c_auto = alloc_f32(&dev, &c_init);
+        let c_ref = alloc_f32(&dev, &c_init);
+        let mut enc = dev.begin_batch().unwrap();
+        ops.gemm_nn(
+            &mut enc,
+            ba_nt.view(),
+            bb_nn.view(),
+            c_auto.view(),
+            m,
+            k,
+            n,
+            alpha,
+            beta,
+        )
+        .unwrap();
+        ops.gemm_nn_simdgroup(
+            &mut enc,
+            ba_nt.view(),
+            bb_nn.view(),
+            c_ref.view(),
+            m,
+            k,
+            n,
+            alpha,
+            beta,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        let d_nn = max_abs_diff(&c_auto.to_vec().unwrap(), &c_ref.to_vec().unwrap());
+        assert!(
+            d_nn < 1e-3,
+            "NAX GEMM NN mismatch ({m}x{k}x{n}, alpha={alpha}, beta={beta}): {d_nn:.2e}"
+        );
+
+        // TN
+        let c_auto = alloc_f32(&dev, &c_init);
+        let c_ref = alloc_f32(&dev, &c_init);
+        let mut enc = dev.begin_batch().unwrap();
+        ops.gemm_tn(
+            &mut enc,
+            ba_tn.view(),
+            bb_nn.view(),
+            c_auto.view(),
+            m,
+            k,
+            n,
+            alpha,
+            beta,
+        )
+        .unwrap();
+        ops.gemm_tn_simdgroup(
+            &mut enc,
+            ba_tn.view(),
+            bb_nn.view(),
+            c_ref.view(),
+            m,
+            k,
+            n,
+            alpha,
+            beta,
+        )
+        .unwrap();
+        enc.commit_and_wait().unwrap();
+        let d_tn = max_abs_diff(&c_auto.to_vec().unwrap(), &c_ref.to_vec().unwrap());
+        assert!(
+            d_tn < 1e-3,
+            "NAX GEMM TN mismatch ({m}x{k}x{n}, alpha={alpha}, beta={beta}): {d_tn:.2e}"
+        );
+    }
+
+    // 2. Fused AdaIN1d + LeakyReLU fwd & bwd vs unfused AdaIN1d -> LeakyReLU
+    let (b, t, c) = (3usize, 29usize, 17usize);
+    let x = det_vec(b * t * c, 2201, 0.9);
+    let gb = det_vec(b * 2 * c, 2202, 0.5);
+    let dy = det_vec(b * t * c, 2203, 0.7);
+    let eps = 1e-5f32;
+    let slope = 0.2f32;
+
+    let bx = alloc_f32(&dev, &x);
+    let bgb = alloc_f32(&dev, &gb);
+    let bdy = alloc_f32(&dev, &dy);
+
+    let y_fused = alloc_zeros(&dev, x.len());
+    let mean_f = alloc_zeros(&dev, b * c);
+    let rstd_f = alloc_zeros(&dev, b * c);
+    let dx_fused = alloc_zeros(&dev, x.len());
+    let dgb_fused = alloc_zeros(&dev, gb.len());
+
+    let y_mid = alloc_zeros(&dev, x.len());
+    let y_ref = alloc_zeros(&dev, x.len());
+    let mean_r = alloc_zeros(&dev, b * c);
+    let rstd_r = alloc_zeros(&dev, b * c);
+    let dy_mid = alloc_zeros(&dev, x.len());
+    let dx_ref = alloc_zeros(&dev, x.len());
+    let dgb_ref = alloc_zeros(&dev, gb.len());
+
+    let mut enc = dev.begin_batch().unwrap();
+    ops.adain1d_leaky_relu_fwd(
+        &mut enc,
+        bx.view(),
+        bgb.view(),
+        y_fused.view(),
+        mean_f.view(),
+        rstd_f.view(),
+        b,
+        t,
+        c,
+        true,
+        eps,
+        slope,
+    )
+    .unwrap();
+    ops.adain1d_leaky_relu_bwd(
+        &mut enc,
+        bx.view(),
+        bgb.view(),
+        mean_f.view(),
+        rstd_f.view(),
+        bdy.view(),
+        dx_fused.view(),
+        dgb_fused.view(),
+        b,
+        t,
+        c,
+        true,
+        eps,
+        slope,
+    )
+    .unwrap();
+    ops.adain1d_fwd(
+        &mut enc,
+        bx.view(),
+        bgb.view(),
+        y_mid.view(),
+        mean_r.view(),
+        rstd_r.view(),
+        b,
+        t,
+        c,
+        true,
+        eps,
+    )
+    .unwrap();
+    ops.leaky_relu_fwd(&mut enc, y_mid.view(), y_ref.view(), x.len(), slope)
+        .unwrap();
+    ops.leaky_relu_bwd(
+        &mut enc,
+        y_mid.view(),
+        bdy.view(),
+        dy_mid.view(),
+        x.len(),
+        slope,
+    )
+    .unwrap();
+    ops.adain1d_bwd(
+        &mut enc,
+        bx.view(),
+        bgb.view(),
+        mean_r.view(),
+        rstd_r.view(),
+        dy_mid.view(),
+        dx_ref.view(),
+        dgb_ref.view(),
+        b,
+        t,
+        c,
+        true,
+        eps,
+    )
+    .unwrap();
+    enc.commit_and_wait().unwrap();
+
+    assert!(max_abs_diff(&y_fused.to_vec().unwrap(), &y_ref.to_vec().unwrap()) < 1e-5);
+    assert!(max_abs_diff(&dx_fused.to_vec().unwrap(), &dx_ref.to_vec().unwrap()) < 1e-4);
+    assert!(max_abs_diff(&dgb_fused.to_vec().unwrap(), &dgb_ref.to_vec().unwrap()) < 1e-4);
+    println!(
+        "PASS Metal 4 NAX audio GEMM (nax_active={}) + Fused AdaIN1d+LeakyReLU parity",
+        ops.has_nax_gemm()
+    );
+}

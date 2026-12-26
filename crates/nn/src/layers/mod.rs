@@ -3,12 +3,14 @@
 #![forbid(unsafe_code)]
 
 mod attention;
+mod audio;
 mod blocks;
 mod conv;
 mod linear;
 mod norm;
 
 pub use attention::MultiheadAttention;
+pub use audio::{AdaIn1d, MelSpectrogram, MultiResStftLoss, Snake1d};
 pub use blocks::{DiTBlock, ResNetBlock, TransformerBlock, UNetBlock};
 pub use conv::{Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d};
 pub use linear::{Embedding, Linear};

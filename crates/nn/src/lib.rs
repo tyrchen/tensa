@@ -10,8 +10,9 @@ pub mod module;
 
 pub use error::{NnError, Result};
 pub use layers::{
-    BatchNorm, Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d, DiTBlock, Dropout,
-    Embedding, GroupNorm, LayerNorm, Linear, MultiheadAttention, ResNetBlock, RmsNorm,
-    TransformerBlock, UNetBlock,
+    AdaIn1d, BatchNorm, Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d, DiTBlock,
+    Dropout, Embedding, GroupNorm, LayerNorm, Linear, MelSpectrogram, MultiResStftLoss,
+    MultiheadAttention, ResNetBlock, RmsNorm, Snake1d, TransformerBlock, UNetBlock,
 };
 pub use module::{Module, Parameter, StateDict, join_prefix};
+pub use tensa_autograd::MelSpecConfig;

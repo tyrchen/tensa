@@ -13,6 +13,11 @@
 #include <metal_stdlib>
 using namespace metal;
 
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
+#endif
+
 // ---------------------------------------------------------------------------
 // Parameter structs (16-byte aligned, byte-identical to Rust & CUDA)
 // ---------------------------------------------------------------------------
@@ -4598,6 +4603,8 @@ struct AdaIn1dParams {
     float _pad2;
 };
 
+// Coalesced 32-channel tiled InstanceNorm1d / AdaIN1d over time T on [B, T, C] (channel-last):
+// Grid: (ceil(C/32), B, 1), TG: (32, 8, 1) -> 128B coalesced loads/stores along C!
 kernel void audio_adain1d_fwd_f32(
     device const float* x [[buffer(0)]],
     device const float* gb [[buffer(1)]],
@@ -4606,57 +4613,72 @@ kernel void audio_adain1d_fwd_f32(
     device float* rstd_out [[buffer(4)]],
     constant AdaIn1dParams& p [[buffer(5)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
+    uint2 ltid [[thread_position_in_threadgroup]]
 ) {
-    uint c = tgid.x;
+    uint lane = ltid.x;
+    uint ty = ltid.y;
+    uint c = tgid.x * 32u + lane;
     uint b = tgid.y;
-    if (c >= p.channels || b >= p.batch || p.t_len == 0) return;
+    if (b >= p.batch || p.t_len == 0u) return;
+    bool valid = (c < p.channels);
 
     float s_sum = 0.0f;
-    for (uint t = tid; t < p.t_len; t += 256) {
-        s_sum += x[((ulong)b * p.t_len + t) * p.channels + c];
+    if (valid) {
+        ulong base = (ulong)b * p.t_len * p.channels + c;
+        for (uint t = ty; t < p.t_len; t += 8u) {
+            s_sum += x[base + (ulong)t * p.channels];
+        }
     }
-    threadgroup float sh[256];
-    sh[tid] = s_sum;
+    threadgroup float sh[8][33];
+    sh[ty][lane] = s_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) sh[tid] += sh[tid + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float mu = sh[0] / float(p.t_len);
+    if (ty < 4u) sh[ty][lane] += sh[ty + 4u][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 2u) sh[ty][lane] += sh[ty + 2u][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty == 0u) sh[0][lane] += sh[1][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mu = sh[0][lane] / float(p.t_len);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float v_sum = 0.0f;
-    for (uint t = tid; t < p.t_len; t += 256) {
-        float d = x[((ulong)b * p.t_len + t) * p.channels + c] - mu;
-        v_sum = fma(d, d, v_sum);
+    if (valid) {
+        ulong base = (ulong)b * p.t_len * p.channels + c;
+        for (uint t = ty; t < p.t_len; t += 8u) {
+            float d = x[base + (ulong)t * p.channels] - mu;
+            v_sum = fma(d, d, v_sum);
+        }
     }
-    sh[tid] = v_sum;
+    sh[ty][lane] = v_sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) sh[tid] += sh[tid + s];
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-    }
-    float rstd = rsqrt(sh[0] / float(p.t_len) + p.eps);
+    if (ty < 4u) sh[ty][lane] += sh[ty + 4u][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 2u) sh[ty][lane] += sh[ty + 2u][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty == 0u) sh[0][lane] += sh[1][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rstd = rsqrt(sh[0][lane] / float(p.t_len) + p.eps);
 
-    if (tid == 0) {
+    if (!valid) return;
+    if (ty == 0u) {
         ulong bc = (ulong)b * p.channels + c;
         mean_out[bc] = mu;
         rstd_out[bc] = rstd;
     }
 
-    ulong gb_base = (ulong)b * (p.channels * 2);
+    ulong gb_base = (ulong)b * (p.channels * 2u);
     float scale = (p.add_one ? 1.0f : 0.0f) + gb[gb_base + c];
     float shift = gb[gb_base + p.channels + c];
-    for (uint t = tid; t < p.t_len; t += 256) {
-        ulong idx = ((ulong)b * p.t_len + t) * p.channels + c;
+    ulong base = (ulong)b * p.t_len * p.channels + c;
+    for (uint t = ty; t < p.t_len; t += 8u) {
+        ulong idx = base + (ulong)t * p.channels;
         float xhat = (x[idx] - mu) * rstd;
         y[idx] = fma(xhat, scale, shift);
     }
 }
 
-// Atomic-free exact AdaIN1d / InstanceNorm1d backward: dx [B, T, C] and dgb [B, 2*C].
-// Grid: (C, B, 1), TG: (256, 1, 1)
+// Coalesced atomic-free exact AdaIN1d / InstanceNorm1d backward: dx [B, T, C] and dgb [B, 2*C].
+// Grid: (ceil(C/32), B, 1), TG: (32, 8, 1)
 kernel void audio_adain1d_bwd_f32(
     device const float* x [[buffer(0)]],
     device const float* gb [[buffer(1)]],
@@ -4667,50 +4689,326 @@ kernel void audio_adain1d_bwd_f32(
     device float* dgb [[buffer(6)]],
     constant AdaIn1dParams& p [[buffer(7)]],
     uint2 tgid [[threadgroup_position_in_grid]],
-    uint tid [[thread_index_in_threadgroup]]
+    uint2 ltid [[thread_position_in_threadgroup]]
 ) {
-    uint c = tgid.x;
+    uint lane = ltid.x;
+    uint ty = ltid.y;
+    uint c = tgid.x * 32u + lane;
     uint b = tgid.y;
-    if (c >= p.channels || b >= p.batch || p.t_len == 0) return;
+    if (b >= p.batch || p.t_len == 0u) return;
+    bool valid = (c < p.channels);
 
-    ulong bc = (ulong)b * p.channels + c;
-    float mu = mean_in[bc];
-    float rstd = rstd_in[bc];
-    ulong gb_base = (ulong)b * (p.channels * 2);
-    float scale = (p.add_one ? 1.0f : 0.0f) + gb[gb_base + c];
-
-    float dg = 0.0f;
-    float db = 0.0f;
-    for (uint t = tid; t < p.t_len; t += 256) {
-        ulong idx = ((ulong)b * p.t_len + t) * p.channels + c;
-        float xhat = (x[idx] - mu) * rstd;
-        float g = dy[idx];
-        dg = fma(g, xhat, dg);
-        db += g;
-    }
-    threadgroup float sh_g[256];
-    threadgroup float sh_b[256];
-    sh_g[tid] = dg;
-    sh_b[tid] = db;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint s = 128; s > 0; s >>= 1) {
-        if (tid < s) {
-            sh_g[tid] += sh_g[tid + s];
-            sh_b[tid] += sh_b[tid + s];
+    float mu = 0.0f, rstd = 0.0f, scale = 0.0f;
+    ulong gb_base = (ulong)b * (p.channels * 2u);
+    float dg = 0.0f, db = 0.0f;
+    if (valid) {
+        ulong bc = (ulong)b * p.channels + c;
+        mu = mean_in[bc];
+        rstd = rstd_in[bc];
+        scale = (p.add_one ? 1.0f : 0.0f) + gb[gb_base + c];
+        ulong base = (ulong)b * p.t_len * p.channels + c;
+        for (uint t = ty; t < p.t_len; t += 8u) {
+            ulong idx = base + (ulong)t * p.channels;
+            float xhat = (x[idx] - mu) * rstd;
+            float g = dy[idx];
+            dg = fma(g, xhat, dg);
+            db += g;
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float sum_dg = sh_g[0];
-    float sum_db = sh_b[0];
-    if (tid == 0) {
+    threadgroup float sh_g[8][33];
+    threadgroup float sh_b[8][33];
+    sh_g[ty][lane] = dg;
+    sh_b[ty][lane] = db;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 4u) { sh_g[ty][lane] += sh_g[ty + 4u][lane]; sh_b[ty][lane] += sh_b[ty + 4u][lane]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 2u) { sh_g[ty][lane] += sh_g[ty + 2u][lane]; sh_b[ty][lane] += sh_b[ty + 2u][lane]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty == 0u) { sh_g[0][lane] += sh_g[1][lane]; sh_b[0][lane] += sh_b[1][lane]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!valid) return;
+    float sum_dg = sh_g[0][lane];
+    float sum_db = sh_b[0][lane];
+    if (ty == 0u) {
         dgb[gb_base + c] = sum_dg;
         dgb[gb_base + p.channels + c] = sum_db;
     }
     float inv_t = 1.0f / float(p.t_len);
     float coeff = rstd * scale;
-    for (uint t = tid; t < p.t_len; t += 256) {
-        ulong idx = ((ulong)b * p.t_len + t) * p.channels + c;
+    ulong base = (ulong)b * p.t_len * p.channels + c;
+    for (uint t = ty; t < p.t_len; t += 8u) {
+        ulong idx = base + (ulong)t * p.channels;
         float xhat = (x[idx] - mu) * rstd;
         dx[idx] = coeff * (dy[idx] - (sum_db + xhat * sum_dg) * inv_t);
     }
 }
+
+// ---------------------------------------------------------------------------
+// Coalesced Fused AdaIN1d + LeakyReLU Forward & Backward (eliminates intermediate HBM trip)
+// Reuses AdaIn1dParams with `_pad0` carrying `neg_slope`.
+// Grid: (ceil(C/32), B, 1), TG: (32, 8, 1)
+// ---------------------------------------------------------------------------
+
+kernel void audio_adain1d_leaky_relu_fwd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* gb [[buffer(1)]],
+    device float* y [[buffer(2)]],
+    device float* mean_out [[buffer(3)]],
+    device float* rstd_out [[buffer(4)]],
+    constant AdaIn1dParams& p [[buffer(5)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]]
+) {
+    uint lane = ltid.x;
+    uint ty = ltid.y;
+    uint c = tgid.x * 32u + lane;
+    uint b = tgid.y;
+    if (b >= p.batch || p.t_len == 0u) return;
+    bool valid = (c < p.channels);
+
+    float sum = 0.0f;
+    if (valid) {
+        ulong base = (ulong)b * p.t_len * p.channels + c;
+        for (uint t = ty; t < p.t_len; t += 8u) {
+            sum += x[base + (ulong)t * p.channels];
+        }
+    }
+    threadgroup float sh[8][33];
+    sh[ty][lane] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 4u) sh[ty][lane] += sh[ty + 4u][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 2u) sh[ty][lane] += sh[ty + 2u][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty == 0u) sh[0][lane] += sh[1][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float mu = sh[0][lane] / float(p.t_len);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float var_sum = 0.0f;
+    if (valid) {
+        ulong base = (ulong)b * p.t_len * p.channels + c;
+        for (uint t = ty; t < p.t_len; t += 8u) {
+            float d = x[base + (ulong)t * p.channels] - mu;
+            var_sum = fma(d, d, var_sum);
+        }
+    }
+    sh[ty][lane] = var_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 4u) sh[ty][lane] += sh[ty + 4u][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 2u) sh[ty][lane] += sh[ty + 2u][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty == 0u) sh[0][lane] += sh[1][lane];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float rstd = rsqrt(sh[0][lane] / float(p.t_len) + p.eps);
+
+    if (!valid) return;
+    if (ty == 0u) {
+        ulong bc = (ulong)b * p.channels + c;
+        mean_out[bc] = mu;
+        rstd_out[bc] = rstd;
+    }
+
+    ulong gb_base = (ulong)b * (p.channels * 2u);
+    float scale = (p.add_one ? 1.0f : 0.0f) + gb[gb_base + c];
+    float shift = gb[gb_base + p.channels + c];
+    float slope = p._pad0;
+    ulong base = (ulong)b * p.t_len * p.channels + c;
+    for (uint t = ty; t < p.t_len; t += 8u) {
+        ulong idx = base + (ulong)t * p.channels;
+        float pre = fma((x[idx] - mu) * rstd, scale, shift);
+        y[idx] = (pre >= 0.0f) ? pre : (pre * slope);
+    }
+}
+
+kernel void audio_adain1d_leaky_relu_bwd_f32(
+    device const float* x [[buffer(0)]],
+    device const float* gb [[buffer(1)]],
+    device const float* mean_in [[buffer(2)]],
+    device const float* rstd_in [[buffer(3)]],
+    device const float* dy [[buffer(4)]],
+    device float* dx [[buffer(5)]],
+    device float* dgb [[buffer(6)]],
+    constant AdaIn1dParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint2 ltid [[thread_position_in_threadgroup]]
+) {
+    uint lane = ltid.x;
+    uint ty = ltid.y;
+    uint c = tgid.x * 32u + lane;
+    uint b = tgid.y;
+    if (b >= p.batch || p.t_len == 0u) return;
+    bool valid = (c < p.channels);
+
+    float mu = 0.0f, rstd = 0.0f, scale = 0.0f, shift = 0.0f;
+    float slope = p._pad0;
+    ulong gb_base = (ulong)b * (p.channels * 2u);
+    float dg = 0.0f, db = 0.0f;
+    if (valid) {
+        ulong bc = (ulong)b * p.channels + c;
+        mu = mean_in[bc];
+        rstd = rstd_in[bc];
+        scale = (p.add_one ? 1.0f : 0.0f) + gb[gb_base + c];
+        shift = gb[gb_base + p.channels + c];
+        ulong base = (ulong)b * p.t_len * p.channels + c;
+        for (uint t = ty; t < p.t_len; t += 8u) {
+            ulong idx = base + (ulong)t * p.channels;
+            float xhat = (x[idx] - mu) * rstd;
+            float pre = fma(xhat, scale, shift);
+            float g = dy[idx] * ((pre >= 0.0f) ? 1.0f : slope);
+            dg = fma(g, xhat, dg);
+            db += g;
+        }
+    }
+    threadgroup float sh_g[8][33];
+    threadgroup float sh_b[8][33];
+    sh_g[ty][lane] = dg;
+    sh_b[ty][lane] = db;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 4u) { sh_g[ty][lane] += sh_g[ty + 4u][lane]; sh_b[ty][lane] += sh_b[ty + 4u][lane]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty < 2u) { sh_g[ty][lane] += sh_g[ty + 2u][lane]; sh_b[ty][lane] += sh_b[ty + 2u][lane]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (ty == 0u) { sh_g[0][lane] += sh_g[1][lane]; sh_b[0][lane] += sh_b[1][lane]; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (!valid) return;
+    float sum_dg = sh_g[0][lane];
+    float sum_db = sh_b[0][lane];
+    if (ty == 0u) {
+        dgb[gb_base + c] = sum_dg;
+        dgb[gb_base + p.channels + c] = sum_db;
+    }
+    float inv_t = 1.0f / float(p.t_len);
+    float coeff = rstd * scale;
+    ulong base = (ulong)b * p.t_len * p.channels + c;
+    for (uint t = ty; t < p.t_len; t += 8u) {
+        ulong idx = base + (ulong)t * p.channels;
+        float xhat = (x[idx] - mu) * rstd;
+        float pre = fma(xhat, scale, shift);
+        float g = dy[idx] * ((pre >= 0.0f) ? 1.0f : slope);
+        dx[idx] = coeff * (g - (sum_db + xhat * sum_dg) * inv_t);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Apple Silicon Metal 4.0 NAX Direct-Device FP32 Audio GEMMs (NT / NN / TN)
+// Zero threadgroup memory, zero K-loop barriers, 2D L2 cache tile swizzle,
+// BM=64, BN=64, dynamic-K, 4 simdgroups (128 threads).
+// ---------------------------------------------------------------------------
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
+template <bool TA, bool TB, bool WITH_BIAS>
+static inline void audio_f32_gemm_nax_impl(
+    device const float* a,
+    device const float* b,
+    device const float* bias,
+    device float* c,
+    constant AudioGemmParams& p,
+    uint2 tgid
+) {
+    constexpr uint BM = 64u;
+    constexpr uint BN = 64u;
+    constexpr uint GROUP_M = 8u;
+
+    uint num_m = (p.m + BM - 1u) / BM;
+    uint num_n = (p.n + BN - 1u) / BN;
+    uint tile_m = tgid.y;
+    uint tile_n = tgid.x;
+    if (num_m >= GROUP_M && num_n >= GROUP_M) {
+        uint tile_id = tgid.y * num_n + tgid.x;
+        uint tiles_in_group = GROUP_M * num_n;
+        uint group_id = tile_id / tiles_in_group;
+        uint first_m = group_id * GROUP_M;
+        uint gm_size = min(GROUP_M, num_m - first_m);
+        uint in_group = tile_id % tiles_in_group;
+        tile_m = first_m + (in_group % gm_size);
+        tile_n = in_group / gm_size;
+    }
+
+    uint row0 = tile_m * BM;
+    uint col0 = tile_n * BN;
+    if (row0 >= p.m || col0 >= p.n) return;
+
+    int m_rem = int(min(BM, p.m - row0));
+    int n_rem = int(min(BN, p.n - col0));
+
+    using DevF32Tensor = metal::tensor<device float, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(metal::dynamic_extent),
+        TA, TB, false,
+        matmul2d_descriptor::mode::multiply
+    );
+    matmul2d<desc, execution_simdgroups<4>> mm;
+
+    device float* a_base = const_cast<device float*>(a)
+        + (TA ? size_t(row0) : size_t(row0) * size_t(p.k));
+    device float* b_base = const_cast<device float*>(b)
+        + (TB ? size_t(col0) * size_t(p.k) : size_t(col0));
+
+    auto tA = TA
+        ? DevF32Tensor(a_base, dextents<int, 2>(m_rem, int(p.k)), array<int, 2>{1, int(p.m)})
+        : DevF32Tensor(a_base, dextents<int, 2>(int(p.k), m_rem), array<int, 2>{1, int(p.k)});
+    auto tB = TB
+        ? DevF32Tensor(b_base, dextents<int, 2>(int(p.k), n_rem), array<int, 2>{1, int(p.k)})
+        : DevF32Tensor(b_base, dextents<int, 2>(n_rem, int(p.k)), array<int, 2>{1, int(p.n)});
+
+    auto cT = mm.template get_destination_cooperative_tensor<DevF32Tensor, DevF32Tensor, float>();
+    mm.run(tA, tB, cT);
+
+    bool fast_store = (p.alpha == 1.0f) && (p.beta == 0.0f) && (!WITH_BIAS || p.has_bias == 0u);
+    if (fast_store && m_rem == int(BM) && n_rem == int(BN)) {
+        using StaticCTensor = metal::tensor<device float, metal::extents<int, int(BN), int(BM)>, tensor_inline>;
+        auto tC = StaticCTensor(
+            c + size_t(row0) * size_t(p.n) + size_t(col0),
+            metal::extents<int, int(BN), int(BM)>(),
+            array<int, 2>{1, int(p.n)}
+        );
+        cT.store(tC);
+        return;
+    }
+
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto coord = cT.get_multidimensional_index(i);
+            uint gm = row0 + uint(coord[1]);
+            uint gn = col0 + uint(coord[0]);
+            if (gm < p.m && gn < p.n) {
+                float v = cT[i] * p.alpha;
+                if constexpr (WITH_BIAS) {
+                    if (p.has_bias != 0u) v += bias[gn];
+                }
+                ulong idx = (ulong)gm * p.n + gn;
+                c[idx] = (p.beta != 0.0f) ? fma(p.beta, c[idx], v) : v;
+            }
+        }
+    }
+}
+
+kernel void audio_f32_gemm_nt_nax(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* c [[buffer(3)]],
+    constant AudioGemmParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) { audio_f32_gemm_nax_impl<false, true, true>(a, b, bias, c, p, tgid); }
+
+kernel void audio_f32_gemm_nn_nax(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant AudioGemmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) { audio_f32_gemm_nax_impl<false, false, false>(a, b, a, c, p, tgid); }
+
+kernel void audio_f32_gemm_tn_nax(
+    device const float* a [[buffer(0)]],
+    device const float* b [[buffer(1)]],
+    device float* c [[buffer(2)]],
+    constant AudioGemmParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]]
+) { audio_f32_gemm_nax_impl<true, false, false>(a, b, a, c, p, tgid); }
+#endif

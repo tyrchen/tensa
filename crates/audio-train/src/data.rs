@@ -15,35 +15,6 @@ use crate::{
 
 const MAGIC_V1: &[u8; 8] = b"TCDAT001";
 const MAGIC_V2: &[u8; 8] = b"TCDAT002";
-const MAGIC_MEL256: &[u8; 8] = b"TCMEL256";
-
-/// One precomputed `hop=256` 100-bin Vocos-24kHz Mel utterance loaded from `.mel256`.
-#[derive(Debug, Clone)]
-pub struct Mel256Example {
-    /// Domain ID (`0 = synth_teacher`, `1 = studio_real`).
-    pub domain: u32,
-    /// Phoneme token IDs `[P]`.
-    pub ids: Vec<u32>,
-    /// Per-phoneme frame durations `[P]` at `hop=256`.
-    pub dur: Vec<u32>,
-    /// Per-frame fundamental frequency `F0` in Hz `[T]` (`0.0` = unvoiced).
-    pub f0: Vec<f32>,
-    /// Precomputed quantized `mel * 1000` `[T * n_mel]` in channel-last order.
-    pub mel_q: Vec<i16>,
-}
-
-/// Complete `.mel256` dataset with global normalization statistics.
-#[derive(Debug, Clone)]
-pub struct Mel256Dataset {
-    /// Mel channel count (`100`).
-    pub n_mel: usize,
-    /// Global log-Mel mean.
-    pub mel_mean: f32,
-    /// Global log-Mel standard deviation.
-    pub mel_std: f32,
-    /// Aligned utterance entries.
-    pub items: Vec<Mel256Example>,
-}
 
 /// One aligned utterance entry loaded from `.tcdat`.
 #[derive(Debug, Clone)]
@@ -64,7 +35,6 @@ const MAX_RECORDS: usize = 1_000_000;
 const MAX_TOKENS_PER_RECORD: usize = 65_536;
 const MAX_FRAMES_PER_RECORD: usize = 1_000_000;
 const MAX_WAV_SAMPLES_PER_RECORD: usize = 48_000_000;
-const MAX_MEL_BINS: usize = 1_024;
 
 fn check_bounded_len(
     field: &str,
@@ -212,139 +182,22 @@ pub fn load_tcdat(path: &Path) -> Result<Vec<AudioExample>> {
     Ok(out)
 }
 
-fn read_f32<R: Read>(r: &mut R) -> Result<f32> {
-    let mut b = [0u8; 4];
-    r.read_exact(&mut b)?;
-    Ok(f32::from_le_bytes(b))
-}
-
-/// Loads a precomputed `TCMEL256` dataset (`hop=256`, 100-bin Mel spectrograms).
-///
-/// # Errors
-/// Returns [`AudioTrainError`] on magic mismatch, out-of-bounds declared lengths, or truncated
-/// payload.
-pub fn load_mel256(path: &Path) -> Result<Mel256Dataset> {
-    let file = File::open(path)?;
-    let total_len = file.metadata()?.len();
-    let mut r = BufReader::new(file);
-    let mut magic = [0u8; 8];
-    r.read_exact(&mut magic)?;
-    if &magic != MAGIC_MEL256 {
-        return Err(AudioTrainError::InvalidArg(format!(
-            "invalid mel256 magic in {}",
-            path.display()
-        )));
-    }
-    let count = read_u32(&mut r)? as usize;
-    let n_mel = read_u32(&mut r)? as usize;
-    let mel_mean = read_f32(&mut r)?;
-    let mel_std = read_f32(&mut r)?;
-    let mut pos: u64 = 24;
-    if n_mel == 0 || n_mel > MAX_MEL_BINS {
-        return Err(AudioTrainError::InvalidArg(format!(
-            "{}: declared n_mel={n_mel} outside 1..={MAX_MEL_BINS}",
-            path.display()
-        )));
-    }
-    check_bounded_len(
-        "count",
-        count,
-        MAX_RECORDS,
-        12,
-        total_len.saturating_sub(pos),
-        path,
-    )?;
-    let mut items = Vec::with_capacity(count);
-    for _ in 0..count {
-        let domain = read_u32(&mut r)?;
-        let p_len = read_u32(&mut r)? as usize;
-        let t_len = read_u32(&mut r)? as usize;
-        pos = pos.saturating_add(12);
-
-        let ids_dur_bytes = check_bounded_len(
-            "p_len",
-            p_len,
-            MAX_TOKENS_PER_RECORD,
-            8,
-            total_len.saturating_sub(pos),
-            path,
-        )?;
-        let f0_bytes = check_bounded_len(
-            "t_len",
-            t_len,
-            MAX_FRAMES_PER_RECORD,
-            4,
-            total_len
-                .saturating_sub(pos)
-                .saturating_sub(ids_dur_bytes as u64),
-            path,
-        )?;
-        let mel_elem_bytes = n_mel.checked_mul(2).ok_or_else(|| {
-            AudioTrainError::InvalidArg(format!("{}: n_mel byte overflow", path.display()))
-        })?;
-        let mel_bytes = check_bounded_len(
-            "mel_frames",
-            t_len,
-            MAX_FRAMES_PER_RECORD,
-            mel_elem_bytes,
-            total_len
-                .saturating_sub(pos)
-                .saturating_sub((ids_dur_bytes + f0_bytes) as u64),
-            path,
-        )?;
-
-        let mut ids = Vec::with_capacity(p_len);
-        for _ in 0..p_len {
-            ids.push(read_u32(&mut r)?);
-        }
-        let mut dur = Vec::with_capacity(p_len);
-        for _ in 0..p_len {
-            dur.push(read_u32(&mut r)?);
-        }
-        let mut raw_f0 = vec![0u8; f0_bytes];
-        r.read_exact(&mut raw_f0)?;
-        let f0: Vec<f32> = raw_f0
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|c| f32::from_le_bytes(*c))
-            .collect();
-        let mut raw_mel = vec![0u8; mel_bytes];
-        r.read_exact(&mut raw_mel)?;
-        pos = pos.saturating_add((ids_dur_bytes + f0_bytes + mel_bytes) as u64);
-        let mel_q: Vec<i16> = raw_mel
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| i16::from_le_bytes(*c))
-            .collect();
-        items.push(Mel256Example {
-            domain,
-            ids,
-            dur,
-            f0,
-            mel_q,
-        });
-    }
-    Ok(Mel256Dataset {
-        n_mel,
-        mel_mean,
-        mel_std,
-        items,
-    })
-}
-
-/// Writes a mono 24 kHz 16-bit PCM WAV file.
+/// Writes a mono 16-bit PCM WAV file at `sample_rate` Hz.
 ///
 /// # Errors
 /// Propagates WAV encoding or I/O errors.
-pub fn write_wav_24k(path: &Path, samples: &[f32]) -> Result<()> {
+pub fn write_wav_mono(path: &Path, samples: &[f32], sample_rate: u32) -> Result<()> {
+    if sample_rate == 0 {
+        return Err(AudioTrainError::InvalidArg(
+            "WAV sample_rate must be > 0".into(),
+        ));
+    }
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     let spec = hound::WavSpec {
         channels: 1,
-        sample_rate: SR as u32,
+        sample_rate,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
     };
@@ -358,4 +211,12 @@ pub fn write_wav_24k(path: &Path, samples: &[f32]) -> Result<()> {
     w.finalize()
         .map_err(|e| AudioTrainError::Wav(e.to_string()))?;
     Ok(())
+}
+
+/// Writes a mono 24 kHz 16-bit PCM WAV file.
+///
+/// # Errors
+/// Propagates WAV encoding or I/O errors.
+pub fn write_wav_24k(path: &Path, samples: &[f32]) -> Result<()> {
+    write_wav_mono(path, samples, SR as u32)
 }

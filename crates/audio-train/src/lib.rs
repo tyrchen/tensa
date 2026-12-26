@@ -19,9 +19,7 @@ pub mod spectral;
 pub mod utmos;
 pub mod verify;
 
-pub use data::{
-    AudioExample, Mel256Dataset, Mel256Example, load_mel256, load_tcdat, write_wav_24k,
-};
+pub use data::{AudioExample, load_tcdat, write_wav_24k, write_wav_mono};
 pub use disc::{CombinedDisc, DiscWorkspace};
 pub use error::{AudioTrainError, Result};
 pub use param::{
@@ -29,8 +27,8 @@ pub use param::{
     save_params_safetensors,
 };
 pub use spectral::{
-    GpuMelExtractor, GpuMultiResSpecLoss, HOP, MEL_NFFT, MelWorkspace, N_MEL, SR,
-    SpecLossWorkspace, hann_window, make_mel_fb,
+    GpuMelExtractor, GpuMultiResSpecLoss, HOP, MEL_NFFT, MelConfig, MelWorkspace,
+    MultiResSpecConfig, N_MEL, SR, SpecLossWorkspace, StftResConfig, hann_window, make_mel_fb,
 };
 
 #[cfg(feature = "cuda")]
@@ -42,8 +40,13 @@ pub type DefaultAudioBackend = tensa_cuda::CudaContext;
 /// Default GPU backend for `tensa-audio-train` convenience entrypoints (`MetalContext` on macOS).
 pub type DefaultAudioBackend = tensa_metal::MetalContext;
 
+/// Creates the default GPU backend device (`CudaContext` with `--features cuda`, `MetalContext` on
+/// macOS).
+///
+/// # Errors
+/// Propagates GPU context initialization errors.
 #[cfg(any(target_os = "macos", feature = "cuda"))]
-pub(crate) fn default_audio_device() -> Result<std::sync::Arc<DefaultAudioBackend>> {
+pub fn default_audio_device() -> Result<std::sync::Arc<DefaultAudioBackend>> {
     #[cfg(feature = "cuda")]
     let dev = std::sync::Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?);
     #[cfg(all(target_os = "macos", not(feature = "cuda")))]

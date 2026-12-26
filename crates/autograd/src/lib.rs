@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod adaln;
+pub mod audio;
 pub mod context;
 pub mod conv_pool;
 pub mod custom;
@@ -14,6 +15,10 @@ pub mod pool_grid;
 pub mod variable;
 
 pub use adaln::{adaln_modulate, gate_residual_add, sdpa_bshd};
+pub use audio::{
+    FusedAdaIn1dFn, FusedAdaIn1dLeakyReluFn, FusedSnake1dFn, FusedStftFn, MelSpecConfig, adain1d,
+    mel_spectrogram, multi_res_stft_loss, snake1d,
+};
 pub use context::{GradModeGuard, enable_grad, is_grad_enabled, no_grad, set_grad_enabled};
 pub use conv_pool::{
     Conv1dConfig, Conv2dConfig, Conv3dConfig, adaptive_avg_pool2d, avg_pool2d, conv_transpose1d,

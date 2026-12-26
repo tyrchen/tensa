@@ -112,13 +112,23 @@ fn alloc_f32<B: Backend>(dev: &B, n: usize, host: bool) -> Result<B::Buffer> {
     Ok(dev.alloc_zeroed_buffer(bytes, placement)?)
 }
 
-fn load_buf<B: Backend>(dev: &B, st: &SafeTensors<'_>, key: &str) -> Result<B::Buffer> {
-    let (_, data) = read_f32_tensor(st, key)?;
+fn load_buf_shaped<B: Backend>(
+    dev: &B,
+    st: &SafeTensors<'_>,
+    key: &str,
+    expected: &[usize],
+) -> Result<B::Buffer> {
+    let data = load_vec_shaped(st, key, expected)?;
     Ok(dev.buffer_from_slice(&data)?)
 }
 
-fn load_vec(st: &SafeTensors<'_>, key: &str) -> Result<Vec<f32>> {
-    let (_, data) = read_f32_tensor(st, key)?;
+fn load_vec_shaped(st: &SafeTensors<'_>, key: &str, expected: &[usize]) -> Result<Vec<f32>> {
+    let (shape, data) = read_f32_tensor(st, key)?;
+    if shape.as_slice() != expected {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "UTMOS tensor `{key}` shape mismatch: got {shape:?}, expected {expected:?}"
+        )));
+    }
     Ok(data)
 }
 
@@ -175,15 +185,24 @@ impl<B: TrainBackend> Utmos22<B> {
         let zero_bias_512 = dev.buffer_from_slice(&[0.0f32; 512])?;
 
         let mut conv_w = Vec::with_capacity(7);
-        for i in 0..7 {
-            conv_w.push(load_buf(
+        for (i, &(c_in, c_out, k, _)) in CONV_SPECS.iter().enumerate() {
+            conv_w.push(load_buf_shaped(
                 dev.as_ref(),
                 &st,
                 &format!("wav2vec2.feature_extractor.conv_layers.{i}.0.weight"),
+                &[c_out, c_in, k],
             )?);
         }
-        let conv0_gn_w = load_vec(&st, "wav2vec2.feature_extractor.conv_layers.0.2.weight")?;
-        let conv0_gn_b = load_vec(&st, "wav2vec2.feature_extractor.conv_layers.0.2.bias")?;
+        let conv0_gn_w = load_vec_shaped(
+            &st,
+            "wav2vec2.feature_extractor.conv_layers.0.2.weight",
+            &[512],
+        )?;
+        let conv0_gn_b = load_vec_shaped(
+            &st,
+            "wav2vec2.feature_extractor.conv_layers.0.2.bias",
+            &[512],
+        )?;
         let feat_ln = load_ln(dev.as_ref(), &st, "wav2vec2.layer_norm", 512)?;
         let post_proj = load_linear(
             dev.as_ref(),
@@ -196,8 +215,12 @@ impl<B: TrainBackend> Utmos22<B> {
         // Always fold weight_norm(dim=2) cleanly from weight_g [1, 1, 128] and weight_v [768, 48,
         // 128]
         let pos_conv_w = {
-            let (_, g) = read_f32_tensor(&st, "wav2vec2.encoder.pos_conv.0.weight_g")?; // [1, 1, 128]
-            let (_, v) = read_f32_tensor(&st, "wav2vec2.encoder.pos_conv.0.weight_v")?; // [768, 48, 128]
+            let g = load_vec_shaped(&st, "wav2vec2.encoder.pos_conv.0.weight_g", &[1, 1, POS_K])?;
+            let v = load_vec_shaped(
+                &st,
+                "wav2vec2.encoder.pos_conv.0.weight_v",
+                &[D_MODEL, D_MODEL / POS_GROUPS, POS_K],
+            )?;
             let mut w = vec![0.0f32; v.len()];
             let stride_k = POS_K;
             for k in 0..POS_K {
@@ -213,7 +236,7 @@ impl<B: TrainBackend> Utmos22<B> {
             }
             w
         };
-        let pos_conv_b = load_vec(&st, "wav2vec2.encoder.pos_conv.0.bias")?;
+        let pos_conv_b = load_vec_shaped(&st, "wav2vec2.encoder.pos_conv.0.bias", &[D_MODEL])?;
         let enc_ln = load_ln(dev.as_ref(), &st, "wav2vec2.encoder.layer_norm", D_MODEL)?;
 
         let mut layers = Vec::with_capacity(N_LAYERS);
@@ -260,20 +283,41 @@ impl<B: TrainBackend> Utmos22<B> {
             });
         }
 
-        let domain_emb = load_vec(&st, "domain_emb")?;
-        let judge_emb = load_vec(&st, "judge_emb")?;
+        let (ds, domain_emb) = read_f32_tensor(&st, "domain_emb")?;
+        if ds != [128] && ds != [1, 128] {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "UTMOS tensor `domain_emb` shape mismatch: got {ds:?}, expected [128] or [1, 128]"
+            )));
+        }
+        let (js, judge_emb) = read_f32_tensor(&st, "judge_emb")?;
+        if js != [128] && js != [1, 128] {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "UTMOS tensor `judge_emb` shape mismatch: got {js:?}, expected [128] or [1, 128]"
+            )));
+        }
 
-        let lstm_w_ih_fwd = load_buf(dev.as_ref(), &st, "blstm.weight_ih_l0")?;
-        let b_ih_f = load_vec(&st, "blstm.bias_ih_l0")?;
-        let b_hh_f = load_vec(&st, "blstm.bias_hh_l0")?;
+        let lstm_w_ih_fwd = load_buf_shaped(
+            dev.as_ref(),
+            &st,
+            "blstm.weight_ih_l0",
+            &[4 * LSTM_H, LSTM_IN],
+        )?;
+        let b_ih_f = load_vec_shaped(&st, "blstm.bias_ih_l0", &[4 * LSTM_H])?;
+        let b_hh_f = load_vec_shaped(&st, "blstm.bias_hh_l0", &[4 * LSTM_H])?;
         let lstm_b_fwd: Vec<f32> = b_ih_f.iter().zip(&b_hh_f).map(|(a, b)| a + b).collect();
-        let lstm_w_hh_fwd = load_vec(&st, "blstm.weight_hh_l0")?;
+        let lstm_w_hh_fwd = load_vec_shaped(&st, "blstm.weight_hh_l0", &[4 * LSTM_H, LSTM_H])?;
 
-        let lstm_w_ih_rev = load_buf(dev.as_ref(), &st, "blstm.weight_ih_l0_reverse")?;
-        let b_ih_r = load_vec(&st, "blstm.bias_ih_l0_reverse")?;
-        let b_hh_r = load_vec(&st, "blstm.bias_hh_l0_reverse")?;
+        let lstm_w_ih_rev = load_buf_shaped(
+            dev.as_ref(),
+            &st,
+            "blstm.weight_ih_l0_reverse",
+            &[4 * LSTM_H, LSTM_IN],
+        )?;
+        let b_ih_r = load_vec_shaped(&st, "blstm.bias_ih_l0_reverse", &[4 * LSTM_H])?;
+        let b_hh_r = load_vec_shaped(&st, "blstm.bias_hh_l0_reverse", &[4 * LSTM_H])?;
         let lstm_b_rev: Vec<f32> = b_ih_r.iter().zip(&b_hh_r).map(|(a, b)| a + b).collect();
-        let lstm_w_hh_rev = load_vec(&st, "blstm.weight_hh_l0_reverse")?;
+        let lstm_w_hh_rev =
+            load_vec_shaped(&st, "blstm.weight_hh_l0_reverse", &[4 * LSTM_H, LSTM_H])?;
 
         let proj0 = load_linear(dev.as_ref(), &st, "projection.0", LSTM_IN, PROJ_H)?;
         let proj2 = load_linear(dev.as_ref(), &st, "projection.2", PROJ_H, 1)?;

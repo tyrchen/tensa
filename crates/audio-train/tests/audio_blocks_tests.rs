@@ -7,7 +7,7 @@
 use std::f32::consts::PI;
 
 use tensa_audio_train::{
-    load_mel256, load_tcdat,
+    load_tcdat,
     verify::{load_wav_mono, normalized_cer, prosody_audit_16k, resample_to_16k, spectral_audit},
     write_wav_24k,
 };
@@ -30,23 +30,44 @@ fn test_should_reject_unbounded_or_truncated_binary_datasets() {
         load_tcdat(&bad_tcdat).is_err(),
         "must reject oversized TCDAT002 header without allocating"
     );
+}
 
-    // Malformed TCMEL256 claiming t_len = u32::MAX must fail before allocating
-    let bad_mel = dir.path().join("bad.mel256");
-    let mut mbytes = Vec::new();
-    mbytes.extend_from_slice(b"TCMEL256");
-    mbytes.extend_from_slice(&1u32.to_le_bytes()); // count = 1
-    mbytes.extend_from_slice(&100u32.to_le_bytes()); // n_mel = 100
-    mbytes.extend_from_slice(&0.0f32.to_le_bytes()); // mel_mean
-    mbytes.extend_from_slice(&1.0f32.to_le_bytes()); // mel_std
-    mbytes.extend_from_slice(&0u32.to_le_bytes()); // domain
-    mbytes.extend_from_slice(&1u32.to_le_bytes()); // p_len = 1
-    mbytes.extend_from_slice(&u32::MAX.to_le_bytes()); // t_len = u32::MAX
-    std::fs::write(&bad_mel, &mbytes).unwrap();
+#[test]
+fn test_should_track_subbin_yin_f0_accurately() {
+    // 299 Hz falls right between integer lags at 16 kHz (53.51 samples), catching any sign error
+    // in parabolic vertex interpolation (wrong sign biases down to ~293.6 Hz).
+    let sr = 16_000.0f32;
+    let tone: Vec<f32> = (0..4_096)
+        .map(|i| 0.3 * (2.0 * PI * 299.0 * (i as f32) / sr).sin())
+        .collect();
+    let pros = prosody_audit_16k(&tone, None);
     assert!(
-        load_mel256(&bad_mel).is_err(),
-        "must reject oversized TCMEL256 header without allocating"
+        (pros.f0_med_hz - 299.0).abs() < 0.25,
+        "expected sub-bin YIN F0 ~299.0 Hz, got {:.3} Hz",
+        pros.f0_med_hz
     );
+}
+
+#[test]
+fn test_should_validate_mel_and_multires_configs() {
+    use tensa_audio_train::{MelConfig, MultiResSpecConfig};
+
+    assert!(MelConfig::speech_16k().validate().is_ok());
+    assert!(MelConfig::speech_24k().validate().is_ok());
+    assert!(MelConfig::vocos_24k().validate().is_ok());
+    assert!(MelConfig::audio_44k().validate().is_ok());
+    assert!(MelConfig::audio_48k().validate().is_ok());
+    let mut bad = MelConfig::speech_16k();
+    bad.fmax = 10_000.0; // > Nyquist 8000 Hz
+    assert!(bad.validate().is_err());
+
+    assert!(MultiResSpecConfig::speech_16k().validate().is_ok());
+    assert!(MultiResSpecConfig::speech_24k().validate().is_ok());
+    assert!(MultiResSpecConfig::audio_44k().validate().is_ok());
+    assert!(MultiResSpecConfig::audio_48k().validate().is_ok());
+    let mut empty = MultiResSpecConfig::speech_16k();
+    empty.resolutions.clear();
+    assert!(empty.validate().is_err());
 }
 
 #[test]

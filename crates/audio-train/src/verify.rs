@@ -439,12 +439,12 @@ fn yin_frame_16k(frame: &[f32]) -> Option<f32> {
             .min_by(|a, b| a.1.total_cmp(b.1))?;
         (val < 0.35).then_some(min_tau + idx)
     })?;
-    // Parabolic interpolation around `tau`
+    // Parabolic interpolation around `tau` (vertex of parabola through (-1, s0), (0, s1), (+1, s2))
     let refined = if tau > min_tau && tau < max_tau {
         let s0 = cmndf[tau - 1];
         let s1 = cmndf[tau];
         let s2 = cmndf[tau + 1];
-        let denom = 2.0 * (2.0 * s1 - s2 - s0);
+        let denom = 2.0 * (s0 - 2.0 * s1 + s2);
         if denom.abs() > 1e-12 {
             tau as f32 + (s0 - s2) / denom
         } else {

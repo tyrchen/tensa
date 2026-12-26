@@ -11,12 +11,356 @@ use crate::error::{AudioTrainError, Result};
 
 /// Default audio sample rate (24 kHz).
 pub const SR: usize = 24_000;
-/// Frame hop in samples (80 Hz frame rate).
+/// Default frame hop in samples (80 Hz frame rate at 24 kHz).
 pub const HOP: usize = 300;
-/// Mel extraction FFT size.
+/// Default Mel extraction FFT size.
 pub const MEL_NFFT: usize = 1024;
-/// Number of Mel filterbank channels.
+/// Default number of Mel filterbank channels.
 pub const N_MEL: usize = 80;
+
+/// Configurable parameters for [`GpuMelExtractor`] supporting arbitrary sample rates, FFT sizes,
+/// hop lengths, Mel channel counts, and frequency ranges.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MelConfig {
+    /// Audio sample rate in Hz (e.g., `16_000`, `24_000`, `44_100`, `48_000`).
+    pub sample_rate: usize,
+    /// Power-of-two FFT window size in `16..=2048`.
+    pub n_fft: usize,
+    /// Frame hop in samples (`> 0`).
+    pub hop: usize,
+    /// Number of Mel filterbank bins (`> 0`).
+    pub n_mel: usize,
+    /// Lower Mel filterbank frequency bound in Hz (`>= 0.0`).
+    pub fmin: f32,
+    /// Upper Mel filterbank frequency bound in Hz (`<= sample_rate / 2`).
+    pub fmax: f32,
+    /// Minimum linear amplitude clamp before `ln` (default `1e-5`).
+    pub min_val: f32,
+}
+
+impl Default for MelConfig {
+    fn default() -> Self {
+        Self::speech_24k()
+    }
+}
+
+impl MelConfig {
+    /// Standard 24 kHz speech Mel configuration (`n_fft=1024, hop=300, n_mel=80`).
+    #[must_use]
+    pub const fn speech_24k() -> Self {
+        Self {
+            sample_rate: SR,
+            n_fft: MEL_NFFT,
+            hop: HOP,
+            n_mel: N_MEL,
+            fmin: 0.0,
+            fmax: 12_000.0,
+            min_val: 1e-5,
+        }
+    }
+
+    /// Standard 16 kHz speech/ASR Mel configuration (`n_fft=512, hop=160, n_mel=80`).
+    #[must_use]
+    pub const fn speech_16k() -> Self {
+        Self {
+            sample_rate: 16_000,
+            n_fft: 512,
+            hop: 160,
+            n_mel: 80,
+            fmin: 0.0,
+            fmax: 8_000.0,
+            min_val: 1e-5,
+        }
+    }
+
+    /// 24 kHz Vocos-style Mel configuration (`n_fft=1024, hop=256, n_mel=100`).
+    #[must_use]
+    pub const fn vocos_24k() -> Self {
+        Self {
+            sample_rate: 24_000,
+            n_fft: 1024,
+            hop: 256,
+            n_mel: 100,
+            fmin: 0.0,
+            fmax: 12_000.0,
+            min_val: 1e-5,
+        }
+    }
+
+    /// 44.1 kHz studio/music Mel configuration (`n_fft=2048, hop=512, n_mel=128`).
+    #[must_use]
+    pub const fn audio_44k() -> Self {
+        Self {
+            sample_rate: 44_100,
+            n_fft: 2048,
+            hop: 512,
+            n_mel: 128,
+            fmin: 0.0,
+            fmax: 22_050.0,
+            min_val: 1e-5,
+        }
+    }
+
+    /// 48 kHz studio/music Mel configuration (`n_fft=2048, hop=480, n_mel=128`).
+    #[must_use]
+    pub const fn audio_48k() -> Self {
+        Self {
+            sample_rate: 48_000,
+            n_fft: 2048,
+            hop: 480,
+            n_mel: 128,
+            fmin: 0.0,
+            fmax: 24_000.0,
+            min_val: 1e-5,
+        }
+    }
+
+    /// Validates all configuration bounds before GPU allocation.
+    ///
+    /// # Errors
+    /// Returns [`AudioTrainError::InvalidArg`] on out-of-range parameters.
+    pub fn validate(&self) -> Result<()> {
+        if self.sample_rate == 0 {
+            return Err(AudioTrainError::InvalidArg(
+                "MelConfig.sample_rate must be > 0".into(),
+            ));
+        }
+        if !self.n_fft.is_power_of_two() || !(16..=2048).contains(&self.n_fft) {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "MelConfig.n_fft must be power-of-two in 16..=2048, got {}",
+                self.n_fft
+            )));
+        }
+        if self.hop == 0 {
+            return Err(AudioTrainError::InvalidArg(
+                "MelConfig.hop must be > 0".into(),
+            ));
+        }
+        if self.n_mel == 0 || self.n_mel > 1024 {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "MelConfig.n_mel must be in 1..=1024, got {}",
+                self.n_mel
+            )));
+        }
+        let nyq = self.sample_rate as f32 * 0.5;
+        if !self.fmin.is_finite()
+            || !self.fmax.is_finite()
+            || self.fmin < 0.0
+            || self.fmax <= self.fmin
+            || self.fmax > nyq + 1e-3
+        {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "MelConfig invalid frequency bounds: fmin={}, fmax={}, nyquist={nyq}",
+                self.fmin, self.fmax
+            )));
+        }
+        if !self.min_val.is_finite() || self.min_val <= 0.0 {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "MelConfig.min_val must be finite and > 0, got {}",
+                self.min_val
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One STFT resolution entry for [`MultiResSpecConfig`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StftResConfig {
+    /// Power-of-two FFT size in `16..=2048`.
+    pub n_fft: usize,
+    /// Frame hop in samples (`> 0`).
+    pub hop: usize,
+    /// Number of Mel bins for this resolution (`> 0`).
+    pub n_mels: usize,
+}
+
+/// Configurable multi-resolution STFT + Log-Mel + Spectral-Convergence loss specification.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MultiResSpecConfig {
+    /// Audio sample rate in Hz.
+    pub sample_rate: usize,
+    /// Lower Mel frequency bound in Hz.
+    pub fmin: f32,
+    /// Upper Mel frequency bound in Hz (`<= sample_rate / 2`).
+    pub fmax: f32,
+    /// STFT resolution entries (`n_fft`, `hop`, `n_mels`).
+    pub resolutions: Vec<StftResConfig>,
+}
+
+impl Default for MultiResSpecConfig {
+    fn default() -> Self {
+        Self::speech_24k()
+    }
+}
+
+impl MultiResSpecConfig {
+    /// Default 4-resolution 24 kHz speech specification (`256/512/1024/2048`).
+    #[must_use]
+    pub fn speech_24k() -> Self {
+        Self {
+            sample_rate: SR,
+            fmin: 0.0,
+            fmax: 12_000.0,
+            resolutions: vec![
+                StftResConfig {
+                    n_fft: 256,
+                    hop: 64,
+                    n_mels: 32,
+                },
+                StftResConfig {
+                    n_fft: 512,
+                    hop: 128,
+                    n_mels: 64,
+                },
+                StftResConfig {
+                    n_fft: 1024,
+                    hop: 256,
+                    n_mels: 80,
+                },
+                StftResConfig {
+                    n_fft: 2048,
+                    hop: 512,
+                    n_mels: 120,
+                },
+            ],
+        }
+    }
+
+    /// 16 kHz speech/ASR multi-resolution specification (`256/512/1024`).
+    #[must_use]
+    pub fn speech_16k() -> Self {
+        Self {
+            sample_rate: 16_000,
+            fmin: 0.0,
+            fmax: 8_000.0,
+            resolutions: vec![
+                StftResConfig {
+                    n_fft: 256,
+                    hop: 64,
+                    n_mels: 32,
+                },
+                StftResConfig {
+                    n_fft: 512,
+                    hop: 128,
+                    n_mels: 64,
+                },
+                StftResConfig {
+                    n_fft: 1024,
+                    hop: 256,
+                    n_mels: 80,
+                },
+            ],
+        }
+    }
+
+    /// 44.1 kHz studio/music multi-resolution specification (`256/512/1024/2048`).
+    #[must_use]
+    pub fn audio_44k() -> Self {
+        Self {
+            sample_rate: 44_100,
+            fmin: 0.0,
+            fmax: 22_050.0,
+            resolutions: vec![
+                StftResConfig {
+                    n_fft: 256,
+                    hop: 64,
+                    n_mels: 32,
+                },
+                StftResConfig {
+                    n_fft: 512,
+                    hop: 128,
+                    n_mels: 64,
+                },
+                StftResConfig {
+                    n_fft: 1024,
+                    hop: 256,
+                    n_mels: 96,
+                },
+                StftResConfig {
+                    n_fft: 2048,
+                    hop: 512,
+                    n_mels: 128,
+                },
+            ],
+        }
+    }
+
+    /// 48 kHz studio/music multi-resolution specification (`256/512/1024/2048`).
+    #[must_use]
+    pub fn audio_48k() -> Self {
+        Self {
+            sample_rate: 48_000,
+            fmin: 0.0,
+            fmax: 24_000.0,
+            resolutions: vec![
+                StftResConfig {
+                    n_fft: 256,
+                    hop: 64,
+                    n_mels: 32,
+                },
+                StftResConfig {
+                    n_fft: 512,
+                    hop: 128,
+                    n_mels: 64,
+                },
+                StftResConfig {
+                    n_fft: 1024,
+                    hop: 256,
+                    n_mels: 96,
+                },
+                StftResConfig {
+                    n_fft: 2048,
+                    hop: 512,
+                    n_mels: 128,
+                },
+            ],
+        }
+    }
+
+    /// Validates all resolution entries and sample-rate bounds.
+    ///
+    /// # Errors
+    /// Returns [`AudioTrainError::InvalidArg`] on empty or invalid configuration.
+    pub fn validate(&self) -> Result<()> {
+        if self.sample_rate == 0 {
+            return Err(AudioTrainError::InvalidArg(
+                "MultiResSpecConfig.sample_rate must be > 0".into(),
+            ));
+        }
+        if self.resolutions.is_empty() {
+            return Err(AudioTrainError::InvalidArg(
+                "MultiResSpecConfig.resolutions must not be empty".into(),
+            ));
+        }
+        let nyq = self.sample_rate as f32 * 0.5;
+        if !self.fmin.is_finite()
+            || !self.fmax.is_finite()
+            || self.fmin < 0.0
+            || self.fmax <= self.fmin
+            || self.fmax > nyq + 1e-3
+        {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "MultiResSpecConfig invalid frequency bounds: fmin={}, fmax={}, nyquist={nyq}",
+                self.fmin, self.fmax
+            )));
+        }
+        for r in &self.resolutions {
+            if !r.n_fft.is_power_of_two() || !(16..=2048).contains(&r.n_fft) {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "MultiResSpecConfig n_fft must be power-of-two in 16..=2048, got {}",
+                    r.n_fft
+                )));
+            }
+            if r.hop == 0 || r.n_mels == 0 || r.n_mels > 1024 {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "MultiResSpecConfig invalid resolution: {r:?}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
 
 /// Periodic Hann window matching `torch.hann_window(n)`.
 #[must_use]
@@ -61,13 +405,15 @@ pub struct MelWorkspace<B: Backend> {
     pub batch: usize,
     /// Waveform sample length.
     pub wav_len: usize,
-    /// Cropped output frame count `wav_len / HOP`.
+    /// Cropped output frame count `wav_len / cfg.hop`.
     pub t_out: usize,
+    /// Number of Mel channels `cfg.n_mel`.
+    pub n_mel: usize,
     n_frames: usize,
     spec: B::Buffer,
     mag: B::Buffer,
     raw_mel: B::Buffer,
-    /// Output `[B, t_out, 80]` channel-last log-Mel spectrogram on GPU.
+    /// Output `[B, t_out, n_mel]` channel-last log-Mel spectrogram on GPU.
     pub log_mel: B::Buffer,
     /// Scratch buffer for differentiable Mel-L1 backward.
     d_raw_mel: B::Buffer,
@@ -85,12 +431,15 @@ impl<B: Backend> std::fmt::Debug for MelWorkspace<B> {
         f.debug_struct("MelWorkspace")
             .field("batch", &self.batch)
             .field("t_out", &self.t_out)
+            .field("n_mel", &self.n_mel)
             .finish_non_exhaustive()
     }
 }
 
-/// GPU 80-bin 24 kHz log-Mel extractor.
+/// Configurable GPU log-Mel spectrogram extractor (supports any sample rate, FFT size, hop, and
+/// Mel channel count).
 pub struct GpuMelExtractor<B: Backend> {
+    cfg: MelConfig,
     win: B::Buffer,
     mel_fb: B::Buffer,
     dummy_bias: B::Buffer,
@@ -98,25 +447,44 @@ pub struct GpuMelExtractor<B: Backend> {
 
 impl<B: Backend> std::fmt::Debug for GpuMelExtractor<B> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GpuMelExtractor").finish_non_exhaustive()
+        f.debug_struct("GpuMelExtractor")
+            .field("cfg", &self.cfg)
+            .finish_non_exhaustive()
     }
 }
 
 impl<B: Backend> GpuMelExtractor<B> {
-    /// Creates a new GPU Mel extractor bound to `dev`.
+    /// Creates a new GPU Mel extractor with the default 24 kHz speech configuration
+    /// ([`MelConfig::speech_24k`]).
     ///
     /// # Errors
     /// Propagates GPU buffer allocation errors.
     pub fn new(dev: &B) -> Result<Self> {
-        let win = dev.buffer_from_slice(&hann_window(MEL_NFFT))?;
-        let fb = make_mel_fb(MEL_NFFT, N_MEL, SR, 0.0, SR as f32 / 2.0);
+        Self::with_config(dev, MelConfig::speech_24k())
+    }
+
+    /// Creates a new GPU Mel extractor with an explicit [`MelConfig`].
+    ///
+    /// # Errors
+    /// Returns [`AudioTrainError::InvalidArg`] for invalid configs or propagates GPU errors.
+    pub fn with_config(dev: &B, cfg: MelConfig) -> Result<Self> {
+        cfg.validate()?;
+        let win = dev.buffer_from_slice(&hann_window(cfg.n_fft))?;
+        let fb = make_mel_fb(cfg.n_fft, cfg.n_mel, cfg.sample_rate, cfg.fmin, cfg.fmax);
         let mel_fb = dev.buffer_from_slice(&fb)?;
-        let dummy_bias = dev.buffer_from_slice(&[0.0f32; N_MEL])?;
+        let dummy_bias = dev.buffer_from_slice(&vec![0.0f32; cfg.n_mel])?;
         Ok(Self {
+            cfg,
             win,
             mel_fb,
             dummy_bias,
         })
+    }
+
+    /// Returns the active [`MelConfig`].
+    #[must_use]
+    pub const fn config(&self) -> MelConfig {
+        self.cfg
     }
 
     /// Allocates a reusable GPU workspace for `(batch, wav_len)`.
@@ -129,10 +497,12 @@ impl<B: Backend> GpuMelExtractor<B> {
         batch: usize,
         wav_len: usize,
     ) -> Result<MelWorkspace<B>> {
-        let p = SharedAudioOps::<B>::stft_params(batch, wav_len, MEL_NFFT, HOP, true)?;
+        let p =
+            SharedAudioOps::<B>::stft_params(batch, wav_len, self.cfg.n_fft, self.cfg.hop, true)?;
         let nf = p.n_frames as usize;
         let n_freq = p.n_freq as usize;
-        let t_out = wav_len / HOP;
+        let t_out = wav_len / self.cfg.hop;
+        let n_mel = self.cfg.n_mel;
         let dev_f32 =
             |n: usize| dev.alloc_buffer(n.max(1) * std::mem::size_of::<f32>(), Placement::Device);
         let host_f32 = |n: usize| {
@@ -142,21 +512,22 @@ impl<B: Backend> GpuMelExtractor<B> {
             batch,
             wav_len,
             t_out,
+            n_mel,
             n_frames: nf,
             spec: dev_f32(batch * nf * n_freq * 2)?,
             mag: dev_f32(batch * nf * n_freq)?,
-            raw_mel: dev_f32(batch * nf * N_MEL)?,
-            log_mel: host_f32(batch * t_out * N_MEL)?,
-            d_raw_mel: dev_f32(batch * nf * N_MEL)?,
+            raw_mel: dev_f32(batch * nf * n_mel)?,
+            log_mel: host_f32(batch * t_out * n_mel)?,
+            d_raw_mel: dev_f32(batch * nf * n_mel)?,
             d_mag: dev_f32(batch * nf * n_freq)?,
             d_spec: dev_f32(batch * nf * n_freq * 2)?,
-            bwd_frames: dev_f32(batch * nf * MEL_NFFT)?,
+            bwd_frames: dev_f32(batch * nf * self.cfg.n_fft)?,
             d_wav: dev_f32(batch * wav_len)?,
             loss_buf: host_f32(1)?,
         })
     }
 
-    /// Encodes zero-sync GPU extraction `wav[B, L] -> ws.log_mel[B, t_out, 80]`.
+    /// Encodes zero-sync GPU extraction `wav[B, L] -> ws.log_mel[B, t_out, n_mel]`.
     ///
     /// # Errors
     /// Propagates GPU dispatch errors.
@@ -167,9 +538,16 @@ impl<B: Backend> GpuMelExtractor<B> {
         wav: B::View<'_>,
         ws: &MelWorkspace<B>,
     ) -> Result<()> {
-        let p = SharedAudioOps::<B>::stft_params(ws.batch, ws.wav_len, MEL_NFFT, HOP, true)?;
+        let p = SharedAudioOps::<B>::stft_params(
+            ws.batch,
+            ws.wav_len,
+            self.cfg.n_fft,
+            self.cfg.hop,
+            true,
+        )?;
         let nf = ws.n_frames;
         let n_freq = p.n_freq as usize;
+        let n_mel = self.cfg.n_mel;
         let rows = ws.batch * nf;
         audio.stft_fwd_mag(enc, wav, self.win.view(), ws.spec.view(), ws.mag.view(), p)?;
         audio.gemm_nt(
@@ -180,7 +558,7 @@ impl<B: Backend> GpuMelExtractor<B> {
             ws.raw_mel.view(),
             rows,
             n_freq,
-            N_MEL,
+            n_mel,
             false,
             1.0,
             0.0,
@@ -189,8 +567,8 @@ impl<B: Backend> GpuMelExtractor<B> {
             batch: ws.batch as u32,
             n_frames: nf as u32,
             t_out: ws.t_out as u32,
-            n_mel: N_MEL as u32,
-            min_val: 1e-5,
+            n_mel: n_mel as u32,
+            min_val: self.cfg.min_val,
             _pad0: 0,
             _pad1: 0,
             _pad2: 0,
@@ -221,15 +599,19 @@ impl<B: Backend> GpuMelExtractor<B> {
             || ws_pred.wav_len != ws_gt.wav_len
             || ws_pred.t_out != ws_gt.t_out
             || ws_pred.n_frames != ws_gt.n_frames
+            || ws_pred.n_mel != self.cfg.n_mel
+            || ws_gt.n_mel != self.cfg.n_mel
         {
             return Err(AudioTrainError::InvalidArg(format!(
-                "MelWorkspace mismatch: pred=({}, {}, {}) vs gt=({}, {}, {})",
+                "MelWorkspace mismatch: pred=({}, {}, {}, {}) vs gt=({}, {}, {}, {})",
                 ws_pred.batch,
                 ws_pred.wav_len,
                 ws_pred.t_out,
+                ws_pred.n_mel,
                 ws_gt.batch,
                 ws_gt.wav_len,
-                ws_gt.t_out
+                ws_gt.t_out,
+                ws_gt.n_mel
             )));
         }
         if ws_pred.batch == 0 || ws_pred.t_out == 0 {
@@ -237,12 +619,18 @@ impl<B: Backend> GpuMelExtractor<B> {
                 "MelWorkspace batch and t_out must be > 0".into(),
             ));
         }
-        let p =
-            SharedAudioOps::<B>::stft_params(ws_pred.batch, ws_pred.wav_len, MEL_NFFT, HOP, true)?;
+        let p = SharedAudioOps::<B>::stft_params(
+            ws_pred.batch,
+            ws_pred.wav_len,
+            self.cfg.n_fft,
+            self.cfg.hop,
+            true,
+        )?;
         let rows = ws_pred.batch * ws_pred.n_frames;
         let n_freq = p.n_freq as usize;
-        let per_batch_out = ws_pred.t_out * N_MEL;
-        let per_batch_raw = ws_pred.n_frames * N_MEL;
+        let n_mel = self.cfg.n_mel;
+        let per_batch_out = ws_pred.t_out * n_mel;
+        let per_batch_raw = ws_pred.n_frames * n_mel;
         let t_mel_len = ws_pred.batch * per_batch_out;
 
         audio.l1_mean_reduce(
@@ -255,9 +643,9 @@ impl<B: Backend> GpuMelExtractor<B> {
             0.0,
         )?;
         // Zero trailing excluded centered-STFT frames (`t_out..n_frames`) so gradients match the
-        // cropped `[B, t_out, N_MEL]` forward loss identically.
+        // cropped `[B, t_out, n_mel]` forward loss identically.
         if ws_pred.n_frames > ws_pred.t_out {
-            audio.fill(enc, ws_pred.d_raw_mel.view(), rows * N_MEL, 0.0)?;
+            audio.fill(enc, ws_pred.d_raw_mel.view(), rows * n_mel, 0.0)?;
         }
         let sp = SpecLossParams {
             mag_len: (ws_pred.n_frames * n_freq) as u32,
@@ -284,7 +672,7 @@ impl<B: Backend> GpuMelExtractor<B> {
             self.mel_fb.view(),
             ws_pred.d_mag.view(),
             rows,
-            N_MEL,
+            n_mel,
             n_freq,
             1.0,
             0.0,
@@ -419,31 +807,37 @@ impl<B: Backend> std::fmt::Debug for GpuMultiResSpecLoss<B> {
 }
 
 impl<B: Backend> GpuMultiResSpecLoss<B> {
-    /// Initializes the 4 STFT resolutions `(256,64,32)`, `(512,128,64)`, `(1024,256,80)`,
-    /// `(2048,512,120)`.
+    /// Initializes the default 4-resolution 24 kHz speech STFT loss
+    /// ([`MultiResSpecConfig::speech_24k`]).
     ///
     /// # Errors
     /// Propagates GPU allocation errors.
     pub fn new(dev: &B) -> Result<Self> {
-        let cfgs = [
-            (256usize, 64usize, 32usize),
-            (512, 128, 64),
-            (1024, 256, 80),
-            (2048, 512, 120),
-        ];
-        let mut entries = Vec::with_capacity(cfgs.len());
-        for (n_fft, hop, n_mels) in cfgs {
-            let fb = make_mel_fb(n_fft, n_mels, SR, 0.0, SR as f32 / 2.0);
+        Self::with_config(dev, &MultiResSpecConfig::speech_24k())
+    }
+
+    /// Initializes a configurable multi-resolution STFT + Log-Mel + Spectral-Convergence loss
+    /// for any sample rate and resolution list.
+    ///
+    /// # Errors
+    /// Returns [`AudioTrainError::InvalidArg`] for invalid configs or propagates GPU errors.
+    pub fn with_config(dev: &B, cfg: &MultiResSpecConfig) -> Result<Self> {
+        cfg.validate()?;
+        let mut max_mels = 1usize;
+        let mut entries = Vec::with_capacity(cfg.resolutions.len());
+        for r in &cfg.resolutions {
+            max_mels = max_mels.max(r.n_mels);
+            let fb = make_mel_fb(r.n_fft, r.n_mels, cfg.sample_rate, cfg.fmin, cfg.fmax);
             entries.push(ResEntry {
-                n_fft,
-                hop,
-                n_mels,
-                n_freq: n_fft / 2 + 1,
-                win: dev.buffer_from_slice(&hann_window(n_fft))?,
+                n_fft: r.n_fft,
+                hop: r.hop,
+                n_mels: r.n_mels,
+                n_freq: r.n_fft / 2 + 1,
+                win: dev.buffer_from_slice(&hann_window(r.n_fft))?,
                 mel_fb: dev.buffer_from_slice(&fb)?,
             });
         }
-        let dummy_bias = dev.buffer_from_slice(&[0.0f32; 128])?;
+        let dummy_bias = dev.buffer_from_slice(&vec![0.0f32; max_mels])?;
         Ok(Self {
             entries,
             dummy_bias,
