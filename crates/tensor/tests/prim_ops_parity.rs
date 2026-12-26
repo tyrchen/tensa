@@ -462,3 +462,115 @@ fn test_should_keep_cuda_prim_ops_kernel_symbols_in_sync() {
         );
     }
 }
+
+#[test]
+fn test_should_keep_cuda_audio_train_kernels_with_grid_param_abi() {
+    let cu_src = include_str!("../../ops/cuda/audio_train.cu");
+    let marker = "extern \"C\" __global__ void ";
+    let mut kernel_count = 0usize;
+    let mut offset = 0usize;
+    while let Some(rel) = cu_src[offset..].find(marker) {
+        let start = offset + rel;
+        let sig_end = cu_src[start..]
+            .find(')')
+            .map_or(cu_src.len(), |idx| start + idx + 1);
+        let sig = &cu_src[start..sig_end];
+        kernel_count += 1;
+        assert!(
+            sig.contains("TENSA_GRID_PARAM"),
+            "CUDA kernel missing required TENSA_GRID_PARAM ABI prefix: {sig}"
+        );
+        offset = sig_end;
+    }
+    assert_eq!(
+        kernel_count, 106,
+        "expected all 106 CUDA audio_train kernels to carry TENSA_GRID_PARAM"
+    );
+}
+
+#[test]
+fn test_should_cat_and_pad_zero_sync_across_axes_and_special_values() -> Result<()> {
+    fn check_on<B: tensa_tensor::PrimBackend>(dev: &Device<B>) -> Result<()> {
+        let a = Tensor::from_slice_f32(dev, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], [2, 3])?;
+        let b = Tensor::from_slice_f32(dev, &[7.0, 8.0, 9.0, 10.0], [2, 2])?;
+        let c = Tensor::cat(&[&a, &b], 1)?;
+        assert_eq!(c.dims(), &[2, 5]);
+        assert_eq!(
+            c.to_vec_f32()?,
+            vec![1.0, 2.0, 3.0, 7.0, 8.0, 4.0, 5.0, 6.0, 9.0, 10.0]
+        );
+
+        // Non-contiguous transposed inputs
+        let at = a.transpose(0, 1)?;
+        let bt = Tensor::from_slice_f32(dev, &[11.0, 12.0, 13.0], [3, 1])?;
+        let ct = Tensor::cat(&[&at, &bt], 1)?;
+        assert_eq!(ct.dims(), &[3, 3]);
+        assert_eq!(
+            ct.to_vec_f32()?,
+            vec![1.0, 4.0, 11.0, 2.0, 5.0, 12.0, 3.0, 6.0, 13.0]
+        );
+
+        // I32 cat path
+        let ia = Tensor::from_slice_i32(dev, &[10, 20], [1, 2])?;
+        let ib = Tensor::from_slice_i32(dev, &[30, 40, 50], [1, 3])?;
+        assert_eq!(
+            Tensor::cat(&[&ia, &ib], 1)?.to_vec_i32()?,
+            vec![10, 20, 30, 40, 50]
+        );
+
+        // Zero, finite constant, and -inf padding across multiple axes
+        let p0 = a.pad(&[(1, 0), (0, 1)], 0.0)?;
+        assert_eq!(p0.dims(), &[3, 4]);
+        assert_eq!(
+            p0.to_vec_f32()?,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 0.0, 4.0, 5.0, 6.0, 0.0]
+        );
+
+        let pval = b.pad(&[(0, 1), (1, 0)], -2.5)?;
+        assert_eq!(pval.dims(), &[3, 3]);
+        assert_eq!(
+            pval.to_vec_f32()?,
+            vec![-2.5, 7.0, 8.0, -2.5, 9.0, 10.0, -2.5, -2.5, -2.5]
+        );
+
+        // Large finite padding constant must preserve interior values bit-exact (no `(x - v) + v`
+        // rounding)
+        let small = Tensor::from_slice_f32(dev, &[1.0, -0.25], [1, 2])?;
+        let plarge = small.pad(&[(0, 0), (1, 1)], 1e8_f32)?;
+        assert_eq!(plarge.to_vec_f32()?, vec![1e8_f32, 1.0, -0.25, 1e8_f32]);
+
+        let pinf = b.pad(&[(0, 0), (1, 1)], f32::NEG_INFINITY)?;
+        assert_eq!(pinf.dims(), &[2, 4]);
+        let pv = pinf.to_vec_f32()?;
+        assert!(pv[0].is_infinite() && pv[0].is_sign_negative());
+        assert_eq!(pv[1], 7.0);
+        assert_eq!(pv[2], 8.0);
+        assert!(pv[3].is_infinite() && pv[3].is_sign_negative());
+        assert!(pv[4].is_infinite() && pv[4].is_sign_negative());
+        assert_eq!(pv[5], 9.0);
+        assert_eq!(pv[6], 10.0);
+        assert!(pv[7].is_infinite() && pv[7].is_sign_negative());
+        Ok(())
+    }
+
+    let cpu_dev = Device::new(Arc::new(CpuContext::new()))?;
+    check_on(&cpu_dev)?;
+
+    #[cfg(target_os = "macos")]
+    {
+        let metal_ctx = Arc::new(tensa_metal::MetalContext::new()?);
+        let metal_dev = Device::new(Arc::clone(&metal_ctx))?;
+        check_on(&metal_dev)?;
+
+        // Cross-queue cat on the same Metal backend must flush the second device's lazy queue.
+        let metal_dev2 = Device::new(Arc::clone(&metal_ctx))?;
+        let t1 = Tensor::full(&metal_dev, [2, 3], 1.5)?;
+        let t2 = Tensor::full(&metal_dev2, [2, 2], 4.25)?;
+        let merged = Tensor::cat(&[&t1, &t2], 1)?;
+        assert_eq!(
+            merged.to_vec_f32()?,
+            vec![1.5, 1.5, 1.5, 4.25, 4.25, 1.5, 1.5, 1.5, 4.25, 4.25]
+        );
+    }
+    Ok(())
+}

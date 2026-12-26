@@ -14,7 +14,13 @@ readme.workspace = true
 
 [features]
 default = []
-cuda = ["tensa-ops/cuda", "dep:tensa-cuda"]
+cuda = [
+    "tensa-ops/cuda",
+    "tensa-tensor/cuda",
+    "tensa-autograd/cuda",
+    "tensa-nn/cuda",
+    "dep:tensa-cuda",
+]
 
 [dependencies]
 hound.workspace = true
@@ -24,8 +30,11 @@ rubato.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tensa-autograd.workspace = true
 tensa-core.workspace = true
+tensa-nn.workspace = true
 tensa-ops.workspace = true
+tensa-tensor.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
@@ -38,6 +47,7 @@ optional = true
 
 [dev-dependencies]
 tempfile.workspace = true
+tensa-cpu.workspace = true
 
 [lints]
 workspace = true
