@@ -87,6 +87,9 @@ pub struct ModelServeOptions {
     pub decider_model_dir: Option<PathBuf>,
     pub decider_model_id: String,
     pub decider_adapters: Vec<String>,
+    pub embed_model_dir: Option<PathBuf>,
+    pub embed_model_id: String,
+    pub embed_no_vision: bool,
 }
 
 /// Builds the default [`PluginRegistry`] containing every model family enabled at compile time.
@@ -224,12 +227,22 @@ pub async fn build_default_registry(
         }
         registry.push(Box::new(
             tensa_server::decide::StrandsDeciderPlugin::new(
-                backend,
+                Arc::clone(&backend),
                 opts.decider_model_dir,
                 opts.decider_model_id,
             )
             .with_adapters(parsed_adapters),
         ));
+    }
+
+    #[cfg(feature = "embed")]
+    {
+        registry.push(Box::new(tensa_server::embed::EmbeddingGemma2Plugin::new(
+            backend,
+            opts.embed_model_dir,
+            opts.embed_model_id,
+            !opts.embed_no_vision,
+        )));
     }
 
     registry

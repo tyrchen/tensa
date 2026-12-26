@@ -18,7 +18,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
     "dep:gemma4-rs",
     "tensa-server/gemma4",
@@ -68,6 +68,10 @@ decide = [
     "dep:strands-decider",
     "tensa-server/decide",
 ]
+embed = [
+    "dep:embedding-gemma2",
+    "tensa-server/embed",
+]
 train = [
     "tensa-server/train",
 ]
@@ -85,6 +89,7 @@ cuda = [
     "index-tts-rs-core?/cuda",
     "ltx-pipeline?/cuda",
     "strands-decider?/cuda",
+    "embedding-gemma2?/cuda",
     "wan-core?/cuda",
     "wan-pipeline?/cuda",
 ]
@@ -99,6 +104,7 @@ blake3.workspace = true
 clap.workspace = true
 cohere-transcribe = { workspace = true, optional = true }
 dirs.workspace = true
+embedding-gemma2 = { workspace = true, optional = true }
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
 gemma4-rs = { workspace = true, optional = true }

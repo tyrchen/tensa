@@ -74,6 +74,17 @@ struct PrefixBidirSdpaParams {
     uint _pad;
 };
 
+struct BidirWindowSdpaParams {
+    uint q_len;
+    uint kv_len;
+    uint n_heads;
+    uint kv_heads;
+    uint head_dim;
+    uint sliding_window;
+    float scale;
+    uint _pad;
+};
+
 struct SharedPrefixSdpaParams {
     uint total_q_tokens;
     uint state_len;
@@ -414,6 +425,51 @@ TENSA_KERNEL ple_combine_bf16(
     }
 }
 
+// Projection-only PLE (`clade:DES-512`, EmbeddingGemma 2): scales ctx_ple by ctx_scale,
+// applies RMSNorm(norm_w), and transposes `[S, L, P]` -> `[L, S, P]`.
+TENSA_KERNEL ple_proj_only_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ ctx_ple,
+    const bf16_t* __restrict__ norm_w,
+    bf16_t* __restrict__ out_layer_major,
+    PleCombineParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint l = tgid.y;
+    uint s = tgid.z;
+    uint tid = thread_index_in_threadgroup();
+    if (l >= p.num_layers || s >= p.s) return;
+
+    ulong in_base = (static_cast<ulong>(s) * static_cast<ulong>(p.num_layers) + l) * static_cast<ulong>(p.ple_dim);
+    ulong out_base = (static_cast<ulong>(l) * static_cast<ulong>(p.s) + s) * static_cast<ulong>(p.ple_dim);
+
+    float sq = 0.0f;
+    for (uint i = tid; i < p.ple_dim; i += 256u) {
+        float c = bf16_to_f32(f32_to_bf16(bf16_to_f32(__ldg(ctx_ple + in_base + i)) * p.ctx_scale));
+        sq = fmaf(c, c, sq);
+    }
+
+    __shared__ float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ssum = simd_sum(sq);
+    if (lane == 0u) sg_sums[sg] = ssum;
+    __syncthreads();
+
+    __shared__ float inv_rms;
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) inv_rms = rsqrtf(tot / float(p.ple_dim) + p.eps);
+    }
+    __syncthreads();
+
+    float ir = inv_rms;
+    for (uint i = tid; i < p.ple_dim; i += 256u) {
+        float c = bf16_to_f32(f32_to_bf16(bf16_to_f32(__ldg(ctx_ple + in_base + i)) * p.ctx_scale));
+        out_layer_major[out_base + i] = f32_to_bf16(c * ir * bf16_to_f32(__ldg(norm_w + i)));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. In-Place Half-Rotated RoPE on [S, H, D]
 // ---------------------------------------------------------------------------
@@ -688,6 +744,86 @@ TENSA_KERNEL prefix_bidir_sdpa_bf16(
 
         float m_new = (ki == 0u) ? score : fmaxf(m_max, score);
         float alpha = (ki == 0u) ? 0.0f : expf(m_max - m_new);
+        float w = expf(score - m_new);
+        l_sum = fmaf(l_sum, alpha, w);
+        m_max = m_new;
+
+        for (uint j = 0u; j < v4_per_lane; ++j) {
+            float4 vv = bf16x4_to_f32x4(v_ptr + (lane + j * 32u) * 4u);
+            acc[j].x = fmaf(acc[j].x, alpha, w * vv.x);
+            acc[j].y = fmaf(acc[j].y, alpha, w * vv.y);
+            acc[j].z = fmaf(acc[j].z, alpha, w * vv.z);
+            acc[j].w = fmaf(acc[j].w, alpha, w * vv.w);
+        }
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    uint2* o_ptr = reinterpret_cast<uint2*>(
+        out + (static_cast<ulong>(q_idx) * p.n_heads + h) * p.head_dim
+    );
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        float4 r = make_float4(acc[j].x * inv_l, acc[j].y * inv_l, acc[j].z * inv_l, acc[j].w * inv_l);
+        o_ptr[lane + j * 32u] = f32x4_to_bf16x4(r);
+    }
+}
+
+// Bidirectional sliding-window or full SDPA (`clade:DES-512`, EmbeddingGemma 2).
+// Block: (32, 4, 1), Grid: (1, ceil(q_len / 4), n_heads).
+TENSA_KERNEL bidir_window_sdpa_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* __restrict__ q,
+    const bf16_t* __restrict__ k,
+    const bf16_t* __restrict__ v,
+    bf16_t* __restrict__ out,
+    BidirWindowSdpaParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint lane = threadIdx.x;
+    uint sg_id = threadIdx.y;
+    uint q_idx = tgid.y * 4u + sg_id;
+    uint h = tgid.z;
+    if (q_idx >= p.q_len || h >= p.n_heads) return;
+
+    uint gqa_ratio = p.n_heads / p.kv_heads;
+    uint kvh = h / gqa_ratio;
+    uint d4 = p.head_dim >> 2;
+    uint v4_per_lane = d4 >> 5;
+
+    const bf16_t* q_ptr = q + (static_cast<ulong>(q_idx) * p.n_heads + h) * p.head_dim;
+    float4 q_reg[4];
+    float4 acc[4];
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        q_reg[j] = bf16x4_to_f32x4(q_ptr + (lane + j * 32u) * 4u);
+        acc[j] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+
+    uint k_start = (p.sliding_window > 0u && q_idx > p.sliding_window)
+        ? (q_idx - p.sliding_window)
+        : 0u;
+    uint k_end = (p.sliding_window > 0u)
+        ? min(p.kv_len, q_idx + p.sliding_window + 1u)
+        : p.kv_len;
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    for (uint ki = k_start; ki < k_end; ++ki) {
+        ulong kv_off = (static_cast<ulong>(ki) * p.kv_heads + kvh) * p.head_dim;
+        const bf16_t* k_ptr = k + kv_off;
+        const bf16_t* v_ptr = v + kv_off;
+
+        float dot_val = 0.0f;
+        for (uint j = 0u; j < v4_per_lane; ++j) {
+            float4 kv = bf16x4_to_f32x4(k_ptr + (lane + j * 32u) * 4u);
+            dot_val = fmaf(q_reg[j].x, kv.x, dot_val);
+            dot_val = fmaf(q_reg[j].y, kv.y, dot_val);
+            dot_val = fmaf(q_reg[j].z, kv.z, dot_val);
+            dot_val = fmaf(q_reg[j].w, kv.w, dot_val);
+        }
+        float score = simd_sum(dot_val) * p.scale;
+
+        bool first = (ki == k_start);
+        float m_new = first ? score : fmaxf(m_max, score);
+        float alpha = first ? 0.0f : expf(m_max - m_new);
         float w = expf(score - m_new);
         l_sum = fmaf(l_sum, alpha, w);
         m_max = m_new;

@@ -2,6 +2,24 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.11.0] - 2026-12-25
+
+Feature release adding **iOS Metal 3.1 AOT shader builds & feature-driven `.metallib` trimming**, **generic FP16/BF16 inference & audio-encoder ops (`SharedInferOps`, `SharedAudioInferOps`) with 1:1 Metal/CUDA parity**, **symmetric Metal/CUDA BF16 2D vision ops**, a zero-`unsafe` **`UnifiedArenaBuilder` single-buffer weight arena**, and **native `EmbeddingGemma 2` multimodal embeddings (`POST /v1/embeddings`)**.
+
+### Added — iOS Metal 3.1 AOT, Shader Trimming & Zero-Unsafe Weight Arena (`#190`)
+- **`tensa-metal-build` iOS Device/Simulator AOT & Allowlist Filtering**: Added `target_os = "ios"` support (`iphoneos` `-mios-version-min=17.0` and `iphonesimulator` `-miphonesimulator-version-min=17.0` with portable `-std=metal3.1`) plus `MetalBuildConfig::include_files(...)` so multi-feature crates compile only enabled shaders.
+- **`tensa-metal` iOS Parity**: Enabled `F_NOCACHE` (`set_file_nocache`) on `target_os = "ios"` alongside macOS.
+- **`tensa-core::UnifiedArenaBuilder`**: `#![forbid(unsafe_code)]` 256-byte aligned single-buffer safetensors arena builder with direct `pread`, F16/BF16 conversion, and FP16 overflow/NaN validation.
+
+### Added — Generic FP16/BF16 Inference & Audio Frontend Ops (`#194`)
+- **`tensa-ops` Cargo Feature Shader Trimming & iOS Support**: Added `infer-bf16`, `infer-f32`, `infer-f16`, `infer-audio`, `train`, `train-vision`, and `train-audio` features (`default` enables all for 100% workspace compatibility; `--no-default-features --features infer-f16,infer-audio` trims iOS `.metallib` from 10.0 MB full 4-tier bundle down to **1.0 MB** with zero training kernels).
+- **`SharedInferOps<B>` (`ActivationDType::F16` & `Bf16`, Metal 2.4/3.1/4.0 + iOS 3.1 + CUDA 1:1 Mirror)**: MLX-affine Q4/Q6/Q8 embedding lookup, Q3/Q4/Q6/Q8 QMV, narrow 4-bit QMV, fused interleaved Gate+Up SwiGLU QMV/QMM, zero-spill fixed-`M` (`M = 2..=8`) QMM, hardware-tiled QMM (`simdgroup_half8x8` / `simdgroup_float8x8`), zero-barrier RMSNorm, fused QK-Norm + Neox RoPE + KV pool scatter, tree-paged / bidirectional GQA attention, 4-simdgroup split-KV causal FlashDecoding, split/interleaved SwiGLU, strided low-rank LoRA down/up-add, race-free sparse logit biasing, and two-stage GPU argmax / argmax+LogSumExp.
+- **`SharedAudioInferOps<B>` (`F16` & `Bf16`, Metal + CUDA 1:1 Mirror)**: NHWC 3×3 stride-2 pad-1 `im2col`, dense tiled GEMM (optional bias, exact erf GELU, residual add), `[B, F, T, C] -> [B, T, C*F]` reorder, chunked sinusoidal positional embedding compaction, LayerNorm, fused bias+activation, and block-diagonal windowed MHA.
+
+### Added — Native `EmbeddingGemma 2` Multimodal Engine & Symmetric BF16 2D Vision Ops (`#191`, `#193`)
+- **`embedding-gemma2` + `POST /v1/embeddings` (`#191`)**: Native pure-Rust `EmbeddingGemma 2` multimodal text+vision embedding engine integrated into `tensa-server` and `tensa` CLI.
+- **Symmetric Metal/CUDA BF16 2D Vision Ops (`#193`)**: Added symmetric Metal and CUDA BF16 2D `Conv2d`, `DeformConv2d`, and `Linear` kernels in `tensa-ops`.
+
 ## [0.10.0] - 2026-12-25
 
 Major feature release introducing **native Qwen4-35B-A3B multimodal vision inference** (Metal 4 NAX vision acceleration + multimodal MTP speculative decoding across OpenAI, Anthropic, and Responses APIs) alongside a **native GPU audio training stack** (`tensa-audio-train`, `tensa audio-verify`, and optional `lance` dataset backend in `tensa-data`) beating PyTorch 2.16.0 MPS across all 5 audio training benchmarks (`1.05×–5.74×`).

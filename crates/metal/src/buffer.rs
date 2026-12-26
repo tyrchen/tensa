@@ -628,4 +628,28 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn test_should_build_unified_weight_arena_on_metal() -> Result<()> {
+        use tensa_core::{ARENA_ALIGN, UnifiedArenaBuilder};
+
+        let ctx = MetalContext::new()?;
+        let mut builder = UnifiedArenaBuilder::new();
+        let s0 = builder.push_owned_bytes(vec![0x11_u8; 7])?;
+        let s1 = builder.push_owned_bytes(vec![0x22_u8; 30])?;
+        assert_eq!(s0.offset, 0);
+        assert_eq!(s1.offset, ARENA_ALIGN);
+
+        let (buf, total) = builder.build(&ctx, None)?;
+        assert_eq!(total, ARENA_ALIGN + 30);
+
+        let v1 = s1.view::<MetalContext>(&buf)?;
+        assert_eq!(v1.offset(), ARENA_ALIGN);
+        assert_eq!(v1.len_bytes(), 30);
+
+        let host = buf.as_bytes()?;
+        assert_eq!(&host[0..7], &[0x11_u8; 7]);
+        assert_eq!(&host[ARENA_ALIGN..ARENA_ALIGN + 30], &[0x22_u8; 30]);
+        Ok(())
+    }
 }

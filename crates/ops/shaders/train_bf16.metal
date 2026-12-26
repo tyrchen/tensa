@@ -2184,6 +2184,7 @@ static inline void qmm_nt_nax_impl(
     size_t row_bytes = (size_t(p.k) * size_t(BITS)) >> 3;
 
     int m_rem = int(min(BM, p.m - row0));
+    int n_rem = int(min(BN, p.n - col0));
     using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
     using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
     constexpr auto desc = matmul2d_descriptor(
@@ -2200,10 +2201,10 @@ static inline void qmm_nt_nax_impl(
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
     }
 
-    auto tW = TgBf16Tensor(sW, dextents<int, 2>(int(BK), int(BN)), array<int, 2>{1, int(BK)});
     device bfloat* x_base = const_cast<device bfloat*>(x) + size_t(row0) * size_t(p.k);
 
     for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        int k_rem = int(min(BK, p.k - k0));
         uint g_idx = k0 >> g_shift;
         uint ln = tid >> 1;
         uint k_half = (tid & 1u) * 16u;
@@ -2230,8 +2231,13 @@ static inline void qmm_nt_nax_impl(
 
         auto tX = DevBf16Tensor(
             x_base + k0,
-            dextents<int, 2>(int(min(BK, p.k - k0)), m_rem),
+            dextents<int, 2>(k_rem, m_rem),
             array<int, 2>{1, int(p.k)}
+        );
+        auto tW = TgBf16Tensor(
+            sW,
+            dextents<int, 2>(k_rem, n_rem),
+            array<int, 2>{1, int(BK)}
         );
         mm.run(tX, tW, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2406,6 +2412,7 @@ static inline void qmm_nn_nax_impl(
     size_t row_bytes = (size_t(p.k) * size_t(BITS)) >> 3;
 
     int m_rem = int(min(BM, p.m - row0));
+    int k_out_rem = int(min(BK_OUT, p.k - col0));
     using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
     using TgBf16Tensor = metal::tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline>;
     constexpr auto desc = matmul2d_descriptor(
@@ -2422,10 +2429,10 @@ static inline void qmm_nn_nax_impl(
         if (cT.is_valid_element(i)) cT[i] = 0.0f;
     }
 
-    auto tW = TgBf16Tensor(sW, dextents<int, 2>(int(BK_OUT), int(BN_RED)), array<int, 2>{1, int(BK_OUT)});
     device bfloat* dy_base = const_cast<device bfloat*>(dy) + size_t(row0) * size_t(p.n);
 
     for (uint n0 = 0u; n0 < p.n; n0 += BN_RED) {
+        int n_rem = int(min(BN_RED, p.n - n0));
         uint ln = tid >> 2;
         uint k_off = (tid & 3u) * 16u;
         uint gn = n0 + ln;
@@ -2453,8 +2460,13 @@ static inline void qmm_nn_nax_impl(
 
         auto tDY = DevBf16Tensor(
             dy_base + n0,
-            dextents<int, 2>(int(min(BN_RED, p.n - n0)), m_rem),
+            dextents<int, 2>(n_rem, m_rem),
             array<int, 2>{1, int(p.n)}
+        );
+        auto tW = TgBf16Tensor(
+            sW,
+            dextents<int, 2>(k_out_rem, n_rem),
+            array<int, 2>{1, int(BK_OUT)}
         );
         mm.run(tDY, tW, cT);
         threadgroup_barrier(mem_flags::mem_threadgroup);

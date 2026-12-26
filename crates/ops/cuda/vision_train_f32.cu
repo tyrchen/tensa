@@ -479,6 +479,7 @@ TENSA_KERNEL group_norm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lsum;
     __syncthreads();
     const float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(n_elems);
+    __syncthreads();
 
     float lvar = 0.0f;
     for (ulong i = tid; i < n_elems; i += 128ul) {
@@ -489,6 +490,7 @@ TENSA_KERNEL group_norm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lvar;
     __syncthreads();
     const float inv_std = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(n_elems) + p.eps);
+    __syncthreads();
 
     float lc1 = 0.0f;
     float lc2 = 0.0f;
@@ -504,6 +506,7 @@ TENSA_KERNEL group_norm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lc1;
     __syncthreads();
     const float c1 = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(n_elems);
+    __syncthreads();
 
     lc2 = simd_sum(lc2);
     if (lane == 0u) s_red[sgitg] = lc2;
@@ -557,6 +560,7 @@ TENSA_KERNEL layernorm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lsum;
     __syncthreads();
     const float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(p.cols);
+    __syncthreads();
 
     float lvar = 0.0f;
     for (uint i = tid; i < p.cols; i += 128u) {
@@ -567,6 +571,7 @@ TENSA_KERNEL layernorm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lvar;
     __syncthreads();
     const float inv_std = rsqrtf((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(p.cols) + p.eps);
+    __syncthreads();
 
     float lc1 = 0.0f;
     float lc2 = 0.0f;
@@ -581,6 +586,7 @@ TENSA_KERNEL layernorm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lc1;
     __syncthreads();
     const float c1 = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(p.cols);
+    __syncthreads();
 
     lc2 = simd_sum(lc2);
     if (lane == 0u) s_red[sgitg] = lc2;
@@ -623,6 +629,7 @@ TENSA_KERNEL group_norm_stats_f32(
     if (lane == 0u) s_red[sgitg] = lsum;
     __syncthreads();
     const float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(n_elems);
+    __syncthreads();
 
     float lvar = 0.0f;
     for (ulong i = tid; i < n_elems; i += 128ul) {
@@ -707,6 +714,7 @@ TENSA_KERNEL layernorm_stats_f32(
     if (lane == 0u) s_red[sgitg] = lsum;
     __syncthreads();
     const float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / static_cast<float>(p.cols);
+    __syncthreads();
 
     float lvar = 0.0f;
     for (uint i = tid; i < p.cols; i += 128u) {

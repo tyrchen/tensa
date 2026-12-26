@@ -1085,3 +1085,182 @@ pub async fn run_decide(opts: DecideCliOptions) -> Result<()> {
     }
     Ok(())
 }
+
+/// Options for `tensa embed` (`POST /v1/embeddings`, `clade:DES-512`).
+#[derive(Debug)]
+pub struct EmbedCliOptions {
+    pub url: String,
+    pub inputs: Vec<String>,
+    pub images: Vec<PathBuf>,
+    pub model: Option<String>,
+    pub dimensions: Option<usize>,
+    pub task: Option<String>,
+    pub title: Option<String>,
+    pub encoding_format: String,
+    pub no_normalize: bool,
+    pub cosine: bool,
+    pub keep_alive: Option<String>,
+    pub raw: bool,
+}
+
+/// Runs `tensa embed` against `POST /v1/embeddings` (`clade:DES-512`).
+pub async fn run_embed(opts: EmbedCliOptions) -> Result<()> {
+    if opts.inputs.is_empty() && opts.images.is_empty() {
+        bail!("provide at least one text input or `--image <PATH>`");
+    }
+
+    let input_val: serde_json::Value = if opts.images.is_empty() {
+        if opts.inputs.len() == 1 {
+            serde_json::Value::String(opts.inputs[0].clone())
+        } else {
+            serde_json::Value::Array(
+                opts.inputs
+                    .iter()
+                    .cloned()
+                    .map(serde_json::Value::String)
+                    .collect(),
+            )
+        }
+    } else {
+        let mut parts: Vec<serde_json::Value> = Vec::new();
+        for text in &opts.inputs {
+            parts.push(serde_json::json!({ "type": "text", "text": text }));
+        }
+        for img_path in &opts.images {
+            let bytes = tokio::fs::read(img_path)
+                .await
+                .with_context(|| format!("failed to read image {}", img_path.display()))?;
+            let mime = mime_guess::from_path(img_path)
+                .first_raw()
+                .unwrap_or("image/png");
+            let data_uri = format!(
+                "data:{mime};base64,{}",
+                base64::engine::general_purpose::STANDARD.encode(&bytes)
+            );
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": data_uri },
+            }));
+        }
+        serde_json::Value::Array(parts)
+    };
+
+    let mut payload = serde_json::Map::new();
+    payload.insert("input".to_owned(), input_val);
+    if let Some(ref model) = opts.model {
+        payload.insert("model".to_owned(), serde_json::Value::String(model.clone()));
+    }
+    if let Some(dim) = opts.dimensions {
+        payload.insert("dimensions".to_owned(), serde_json::json!(dim));
+    }
+    if let Some(ref task) = opts.task {
+        payload.insert("task".to_owned(), serde_json::Value::String(task.clone()));
+    }
+    if let Some(ref title) = opts.title {
+        payload.insert("title".to_owned(), serde_json::Value::String(title.clone()));
+    }
+    if opts.encoding_format != "float" {
+        payload.insert(
+            "encoding_format".to_owned(),
+            serde_json::Value::String(opts.encoding_format.clone()),
+        );
+    }
+    if opts.no_normalize {
+        payload.insert("normalize".to_owned(), serde_json::Value::Bool(false));
+    }
+
+    let endpoint = format!("{}/v1/embeddings", opts.url.trim_end_matches('/'));
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(&endpoint)
+        .json(&serde_json::Value::Object(payload));
+    if let Some(ref ka) = opts.keep_alive {
+        req = req.header("x-tensa-keep-alive", ka);
+    }
+    let resp = req
+        .send()
+        .await
+        .with_context(|| format!("failed to connect to tensa daemon at {}", opts.url))?;
+    let status = resp.status();
+    let body: serde_json::Value = resp.json().await.context("invalid JSON response")?;
+    if !status.is_success() {
+        let msg = body
+            .get("error")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown error");
+        bail!("embedding request failed (HTTP {status}): {msg}");
+    }
+
+    let mut out = std::io::stdout().lock();
+    if opts.raw {
+        writeln!(out, "{}", serde_json::to_string_pretty(&body)?)?;
+        return Ok(());
+    }
+
+    let model = body
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("embeddinggemma-2");
+    let tokens = body
+        .get("usage")
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let data = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+
+    let mut float_vecs: Vec<Vec<f32>> = Vec::new();
+    for item in data {
+        let idx = item.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
+        if let Some(arr) = item.get("embedding").and_then(|v| v.as_array()) {
+            #[allow(clippy::cast_possible_truncation)]
+            let vec: Vec<f32> = arr
+                .iter()
+                .filter_map(|x| x.as_f64().map(|f| f as f32))
+                .collect();
+            let norm: f32 = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+            let preview: Vec<String> = vec.iter().take(6).map(|x| format!("{x:+.4}")).collect();
+            writeln!(
+                out,
+                "[{idx}] dim={} norm={norm:.4} [{} ...]",
+                vec.len(),
+                preview.join(", ")
+            )?;
+            float_vecs.push(vec);
+        } else if let Some(b64) = item.get("embedding").and_then(|v| v.as_str()) {
+            let preview: String = b64.chars().take(48).collect();
+            writeln!(out, "[{idx}] base64 ({} chars): {preview}...", b64.len())?;
+        }
+    }
+
+    if opts.cosine && float_vecs.len() >= 2 {
+        writeln!(out, "\nCosine similarity matrix:")?;
+        for i in 0..float_vecs.len() {
+            let mut row = Vec::with_capacity(float_vecs.len());
+            for j in 0..float_vecs.len() {
+                let mut dot = 0.0_f64;
+                let mut na = 0.0_f64;
+                let mut nb = 0.0_f64;
+                for (&a, &b) in float_vecs[i].iter().zip(float_vecs[j].iter()) {
+                    dot += f64::from(a) * f64::from(b);
+                    na += f64::from(a) * f64::from(a);
+                    nb += f64::from(b) * f64::from(b);
+                }
+                let denom = (na * nb).sqrt();
+                let sim = if denom > 1e-12 { dot / denom } else { 0.0 };
+                row.push(format!("{sim:+.4}"));
+            }
+            writeln!(out, "  [{i}] {}", row.join("  "))?;
+        }
+    }
+
+    writeln!(
+        out,
+        "\n[{model}] {} item(s), {tokens} prompt tokens",
+        data.len()
+    )?;
+    Ok(())
+}

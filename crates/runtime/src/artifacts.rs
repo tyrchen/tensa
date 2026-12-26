@@ -358,6 +358,7 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactMeta> {
         "turn-detection" => ModelCapability::TurnDetection,
         "realtime" => ModelCapability::Realtime,
         "decide" => ModelCapability::Decide,
+        "embed" => ModelCapability::Embed,
         _ => ModelCapability::Chat,
     };
     let size_i64: i64 = row.get(5)?;

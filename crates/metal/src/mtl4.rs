@@ -234,6 +234,9 @@ pub(crate) struct Mtl4Runtime {
     tracker: Arc<Mtl4ResidencyTracker>,
     ev: Retained<ProtocolObject<dyn MTLSharedEvent>>,
     ev_val: AtomicU64,
+    // Serializes `(flush_if_dirty, commit_count, ev_val++, signalEvent_value)` so concurrent
+    // threads never invert signal values on `q4` and prematurely wake another thread's wait.
+    submit_lock: Mutex<()>,
     // Boxed so checking out/returning a slot moves an 8-byte pointer instead of the 2.9 KiB
     // shadow-cache/inline-dedup state, keeping `Mtl4Batch` tiny inside `BatchInner`.
     #[allow(clippy::vec_box)]
@@ -319,6 +322,7 @@ impl Mtl4Runtime {
             tracker,
             ev,
             ev_val: AtomicU64::new(0),
+            submit_lock: Mutex::new(()),
             slots: Mutex::new(slots),
             poll_enabled,
             vis_opt,
@@ -725,20 +729,28 @@ impl Mtl4Batch {
             };
         };
         slot.cb.endCommandBuffer();
-        self.rt.tracker.flush_if_dirty();
-        let cb_ptr = NonNull::from(&*slot.cb);
-        let arr: [NonNull<ProtocolObject<dyn MTL4CommandBuffer>>; 1] = [cb_ptr];
-        // SAFETY: `arr` points to one valid, ended `MTL4CommandBuffer` owned by `slot`.
-        #[allow(unsafe_code)]
-        unsafe {
-            self.rt
-                .q4
-                .commit_count(NonNull::new_unchecked(arr.as_ptr().cast_mut()), 1);
-        }
-        let val = self.rt.ev_val.fetch_add(1, Ordering::AcqRel) + 1;
-        let ev_base: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.rt.ev);
-        self.rt.q4.signalEvent_value(ev_base, val);
-        self.rt.tracker.note_submitted(val);
+        let val = {
+            let _submit_guard = self
+                .rt
+                .submit_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            self.rt.tracker.flush_if_dirty();
+            let cb_ptr = NonNull::from(&*slot.cb);
+            let arr: [NonNull<ProtocolObject<dyn MTL4CommandBuffer>>; 1] = [cb_ptr];
+            // SAFETY: `arr` points to one valid, ended `MTL4CommandBuffer` owned by `slot`.
+            #[allow(unsafe_code)]
+            unsafe {
+                self.rt
+                    .q4
+                    .commit_count(NonNull::new_unchecked(arr.as_ptr().cast_mut()), 1);
+            }
+            let val = self.rt.ev_val.fetch_add(1, Ordering::AcqRel) + 1;
+            let ev_base: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*self.rt.ev);
+            self.rt.q4.signalEvent_value(ev_base, val);
+            self.rt.tracker.note_submitted(val);
+            val
+        };
         slot.last_ev_val = val;
         Mtl4Pending {
             rt: Arc::clone(&self.rt),

@@ -30,6 +30,8 @@ pub enum ModelCapability {
     Realtime,
     /// Structured System-1 decision / routing / guardrail scoring (`POST /v1/decide`).
     Decide,
+    /// Dense vector embeddings (`POST /v1/embeddings`, `clade:DES-512`).
+    Embed,
 }
 
 impl ModelCapability {
@@ -47,6 +49,7 @@ impl ModelCapability {
             Self::TurnDetection => "turn-detection",
             Self::Realtime => "realtime",
             Self::Decide => "decide",
+            Self::Embed => "embed",
         }
     }
 }

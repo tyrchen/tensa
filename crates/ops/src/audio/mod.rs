@@ -8,11 +8,17 @@
 mod conv2d_optim;
 mod conv_norm;
 mod fused_audio;
+pub mod infer;
 mod params;
 mod stft_attn;
 
 use std::fmt;
 
+pub use infer::{
+    AudioInferBiasActParams, AudioInferConvReorderParams, AudioInferGemmParams,
+    AudioInferIm2ColParams, AudioInferNormParams, AudioInferPosEmbChunkParams,
+    AudioInferWindowedMhaParams, SharedAudioInferOps,
+};
 pub use params::*;
 use tensa_core::{Backend, KernelLibrary, Result};
 

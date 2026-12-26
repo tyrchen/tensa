@@ -11,7 +11,22 @@ description = "Shared cross-model Metal 2/3/4 and CUDA compute kernels (BF16/FP3
 workspace = true
 
 [features]
-default = []
+default = [
+    "infer-bf16",
+    "infer-f32",
+    "infer-f16",
+    "infer-audio",
+    "train",
+    "train-vision",
+    "train-audio",
+]
+infer-bf16 = []
+infer-f32 = []
+infer-f16 = []
+infer-audio = []
+train = ["infer-bf16"]
+train-vision = ["infer-f32"]
+train-audio = []
 cuda = ["dep:tensa-cuda"]
 
 [dependencies]
@@ -23,10 +38,10 @@ tensa-core.workspace = true
 tensa-cpu.workspace = true
 tensa-cuda = { workspace = true, optional = true }
 
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 tensa-metal.workspace = true
 
-[target.'cfg(target_os = "macos")'.build-dependencies]
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.build-dependencies]
 tensa-metal-build.workspace = true
 
 [dev-dependencies]

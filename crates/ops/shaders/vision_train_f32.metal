@@ -544,6 +544,7 @@ kernel void group_norm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(n_elems);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float lvar = 0.0f;
     for (ulong i = ulong(tid); i < n_elems; i += 128ul) {
@@ -554,6 +555,7 @@ kernel void group_norm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lvar;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_std = precise::rsqrt((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(n_elems) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float lc1 = 0.0f;
     float lc2 = 0.0f;
@@ -569,6 +571,7 @@ kernel void group_norm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lc1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float c1 = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(n_elems);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     lc2 = simd_sum(lc2);
     if (lane == 0u) s_red[sgitg] = lc2;
@@ -623,6 +626,7 @@ kernel void layernorm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(p.cols);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float lvar = 0.0f;
     for (uint i = tid; i < p.cols; i += 128u) {
@@ -633,6 +637,7 @@ kernel void layernorm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lvar;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float inv_std = precise::rsqrt((s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(p.cols) + p.eps);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float lc1 = 0.0f;
     float lc2 = 0.0f;
@@ -647,6 +652,7 @@ kernel void layernorm_bwd_f32(
     if (lane == 0u) s_red[sgitg] = lc1;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float c1 = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(p.cols);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     lc2 = simd_sum(lc2);
     if (lane == 0u) s_red[sgitg] = lc2;
@@ -690,6 +696,7 @@ kernel void group_norm_stats_f32(
     if (lane == 0u) s_red[sgitg] = lsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(n_elems);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float lvar = 0.0f;
     for (ulong i = ulong(tid); i < n_elems; i += 128ul) {
@@ -776,6 +783,7 @@ kernel void layernorm_stats_f32(
     if (lane == 0u) s_red[sgitg] = lsum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float mean = (s_red[0] + s_red[1] + s_red[2] + s_red[3]) / float(p.cols);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float lvar = 0.0f;
     for (uint i = tid; i < p.cols; i += 128u) {

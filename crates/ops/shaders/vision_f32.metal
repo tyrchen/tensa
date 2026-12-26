@@ -1,5 +1,4 @@
-#include <metal_stdlib>
-using namespace metal;
+#include "tensa_bf16_compat.h"
 #if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 400
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -94,6 +93,42 @@ kernel void im2col_nchw_f32(
     col[row * ulong(k_dim) + ulong(k_idx)] = val;
 }
 
+/// Unfolds NCHW FP32 `[B, Cin, Hin, Win]` directly into BF16 row-major
+/// `[B * Hout * Wout, Cin * kh * kw]` for Tensor Core / Metal 4 NAX BF16 GEMM.
+kernel void im2col_nchw_f32_to_bf16(
+    device const float* x [[buffer(0)]],
+    device bf16_t* col [[buffer(1)]],
+    constant Im2ColParams& p [[buffer(2)]],
+    uint3 gid [[thread_position_in_grid]]
+) {
+    uint k_dim = p.c_in * p.kh * p.kw;
+    uint bh = p.batch * p.h_out;
+    uint k_idx = gid.x;
+    uint ow = gid.y;
+    uint boh = gid.z;
+    if (k_idx >= k_dim || ow >= p.w_out || boh >= bh) return;
+
+    uint kw_i = k_idx % p.kw;
+    uint tmp_k = k_idx / p.kw;
+    uint kh_i = tmp_k % p.kh;
+    uint c = tmp_k / p.kh;
+
+    uint oh = boh % p.h_out;
+    uint b = boh / p.h_out;
+
+    int ih = int(oh * p.sh + kh_i) - int(p.ph);
+    int iw = int(ow * p.sw + kw_i) - int(p.pw);
+
+    float val = 0.0f;
+    if (ih >= 0 && ih < int(p.h_in) && iw >= 0 && iw < int(p.w_in)) {
+        ulong x_idx = ((ulong(b) * ulong(p.c_in) + ulong(c)) * ulong(p.h_in) + ulong(ih))
+            * ulong(p.w_in) + ulong(iw);
+        val = x[x_idx];
+    }
+    ulong row = ulong(boh) * ulong(p.w_out) + ulong(ow);
+    col[row * ulong(k_dim) + ulong(k_idx)] = f32_to_bf16(val);
+}
+
 struct DeformIm2ColParams {
     uint batch;
     uint c_in;
@@ -166,6 +201,44 @@ kernel void deform_im2col_3x3_f32(
     col[gid] = bilinear_sample_nchw(x_plane, p.h, p.w, fy, fx);
 }
 
+/// Unfolds NCHW FP32 `[B, Cin, H, W]` with `offset[B, 18, H, W]` directly into BF16
+/// `[B * H * W, Cin * 9]` for Tensor Core / Metal 4 NAX BF16 deformable convolution.
+kernel void deform_im2col_3x3_f32_to_bf16(
+    device const float* x [[buffer(0)]],
+    device const float* offset [[buffer(1)]],
+    device bf16_t* col [[buffer(2)]],
+    constant DeformIm2ColParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong k_dim = ulong(p.c_in) * 9ul;
+    ulong hw = ulong(p.h) * ulong(p.w);
+    ulong total = ulong(p.batch) * hw * k_dim;
+    if (ulong(gid) >= total) return;
+
+    ulong row = ulong(gid) / k_dim;
+    ulong k_idx = ulong(gid) - row * k_dim;
+
+    uint k_pos = uint(k_idx % 9ul);
+    uint c = uint(k_idx / 9ul);
+    uint kh_i = k_pos / 3u;
+    uint kw_i = k_pos % 3u;
+
+    uint ow = uint(row % ulong(p.w));
+    ulong tmp = row / ulong(p.w);
+    uint oh = uint(tmp % ulong(p.h));
+    uint b = uint(tmp / ulong(p.h));
+
+    ulong off_base = ulong(b) * 18ul * hw + ulong(oh) * ulong(p.w) + ulong(ow);
+    float dy = offset[off_base + ulong(2u * k_pos) * hw];
+    float dx = offset[off_base + ulong(2u * k_pos + 1u) * hw];
+
+    float fy = float(int(oh) + int(kh_i) - 1) + dy;
+    float fx = float(int(ow) + int(kw_i) - 1) + dx;
+
+    device const float* x_plane = x + (ulong(b) * ulong(p.c_in) + ulong(c)) * hw;
+    col[gid] = f32_to_bf16(bilinear_sample_nchw(x_plane, p.h, p.w, fy, fx));
+}
+
 struct LayoutPermuteParams {
     uint batch;
     uint channels;
@@ -189,6 +262,24 @@ kernel void nhwc_to_nchw_f32(
 
     ulong src = (ulong(b) * ulong(p.hw) + ulong(pos)) * ulong(p.channels) + ulong(c);
     y[gid] = vision_apply_act(x[src], p.act_mode);
+}
+
+/// Permutes BF16 `[B, H*W, C]` -> FP32 `[B, C, H*W]` with optional fused activation (`act_mode`).
+kernel void nhwc_bf16_to_nchw_f32(
+    device const bf16_t* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    constant LayoutPermuteParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    ulong total = ulong(p.batch) * ulong(p.channels) * ulong(p.hw);
+    if (ulong(gid) >= total) return;
+    uint pos = uint(ulong(gid) % ulong(p.hw));
+    ulong tmp = ulong(gid) / ulong(p.hw);
+    uint c = uint(tmp % ulong(p.channels));
+    uint b = uint(tmp / ulong(p.channels));
+
+    ulong src = (ulong(b) * ulong(p.hw) + ulong(pos)) * ulong(p.channels) + ulong(c);
+    y[gid] = vision_apply_act(bf16_to_f32(x[src]), p.act_mode);
 }
 
 /// Permutes `[B, C, H*W]` -> `[B, H*W, C]`.

@@ -13,7 +13,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "train"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
     "dep:gemma4-rs",
     "dep:tensa",
@@ -92,6 +92,11 @@ decide = [
     "dep:strands-decider",
     "dep:tensa",
 ]
+embed = [
+    "dep:base64",
+    "dep:embedding-gemma2",
+    "dep:tensa",
+]
 hf_io = [
     "dep:anyhow",
     "dep:base64",
@@ -131,6 +136,7 @@ cuda = [
     "fish-atd?/cuda",
     "fish-thinker?/cuda",
     "strands-decider?/cuda",
+    "embedding-gemma2?/cuda",
     "wan-core?/cuda",
     "wan-pipeline?/cuda",
 ]
@@ -148,6 +154,7 @@ cohere-transcribe = { workspace = true, optional = true }
 cohere-transcribe-core = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
 dirs = { workspace = true, optional = true }
+embedding-gemma2 = { workspace = true, optional = true }
 fish-atd = { workspace = true, optional = true }
 fish-audio-encoder = { workspace = true, optional = true }
 fish-duplex = { workspace = true, optional = true }

@@ -64,6 +64,42 @@ TENSA_KERNEL im2col_nchw_f32(
     col[row * static_cast<ulong>(k_dim) + static_cast<ulong>(k_idx)] = val;
 }
 
+TENSA_KERNEL im2col_nchw_f32_to_bf16(
+    TENSA_GRID_PARAM,
+    const float* x,
+    bf16_t* col,
+    Im2ColParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint k_dim = p.c_in * p.kh * p.kw;
+    const uint bh = p.batch * p.h_out;
+    const uint k_idx = gid.x;
+    const uint ow = gid.y;
+    const uint boh = gid.z;
+    if (k_idx >= k_dim || ow >= p.w_out || boh >= bh) return;
+
+    const uint kw_i = k_idx % p.kw;
+    const uint tmp_k = k_idx / p.kw;
+    const uint kh_i = tmp_k % p.kh;
+    const uint c = tmp_k / p.kh;
+
+    const uint oh = boh % p.h_out;
+    const uint b = boh / p.h_out;
+
+    const int ih = static_cast<int>(oh * p.sh + kh_i) - static_cast<int>(p.ph);
+    const int iw = static_cast<int>(ow * p.sw + kw_i) - static_cast<int>(p.pw);
+
+    float val = 0.0f;
+    if (ih >= 0 && ih < static_cast<int>(p.h_in) && iw >= 0 && iw < static_cast<int>(p.w_in)) {
+        const ulong x_idx = ((static_cast<ulong>(b) * static_cast<ulong>(p.c_in) + static_cast<ulong>(c))
+            * static_cast<ulong>(p.h_in) + static_cast<ulong>(ih))
+            * static_cast<ulong>(p.w_in) + static_cast<ulong>(iw);
+        val = __ldg(x + x_idx);
+    }
+    const ulong row = static_cast<ulong>(boh) * static_cast<ulong>(p.w_out) + static_cast<ulong>(ow);
+    col[row * static_cast<ulong>(k_dim) + static_cast<ulong>(k_idx)] = f32_to_bf16(val);
+}
+
 struct DeformIm2ColParams {
     uint batch;
     uint c_in;
@@ -135,6 +171,43 @@ TENSA_KERNEL deform_im2col_3x3_f32(
     col[gid] = bilinear_sample_nchw(x_plane, p.h, p.w, fy, fx);
 }
 
+TENSA_KERNEL deform_im2col_3x3_f32_to_bf16(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* offset,
+    bf16_t* col,
+    DeformIm2ColParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong k_dim = static_cast<ulong>(p.c_in) * 9ull;
+    const ulong hw = static_cast<ulong>(p.h) * static_cast<ulong>(p.w);
+    const ulong total = static_cast<ulong>(p.batch) * hw * k_dim;
+    if (static_cast<ulong>(gid) >= total) return;
+
+    const ulong row = static_cast<ulong>(gid) / k_dim;
+    const ulong k_idx = static_cast<ulong>(gid) - row * k_dim;
+
+    const uint k_pos = static_cast<uint>(k_idx % 9ull);
+    const uint c = static_cast<uint>(k_idx / 9ull);
+    const uint kh_i = k_pos / 3u;
+    const uint kw_i = k_pos % 3u;
+
+    const uint ow = static_cast<uint>(row % static_cast<ulong>(p.w));
+    const ulong tmp = row / static_cast<ulong>(p.w);
+    const uint oh = static_cast<uint>(tmp % static_cast<ulong>(p.h));
+    const uint b = static_cast<uint>(tmp / static_cast<ulong>(p.h));
+
+    const ulong off_base = static_cast<ulong>(b) * 18ull * hw + static_cast<ulong>(oh) * p.w + ow;
+    const float dy = __ldg(offset + off_base + static_cast<ulong>(2u * k_pos) * hw);
+    const float dx = __ldg(offset + off_base + static_cast<ulong>(2u * k_pos + 1u) * hw);
+
+    const float fy = static_cast<float>(static_cast<int>(oh) + static_cast<int>(kh_i) - 1) + dy;
+    const float fx = static_cast<float>(static_cast<int>(ow) + static_cast<int>(kw_i) - 1) + dx;
+
+    const float* x_plane = x + (static_cast<ulong>(b) * p.c_in + c) * hw;
+    col[gid] = f32_to_bf16(bilinear_sample_nchw(x_plane, p.h, p.w, fy, fx));
+}
+
 struct LayoutPermuteParams {
     uint batch;
     uint channels;
@@ -158,6 +231,24 @@ TENSA_KERNEL nhwc_to_nchw_f32(
 
     const ulong src = (static_cast<ulong>(b) * p.hw + pos) * p.channels + c;
     y[gid] = vision_apply_act(__ldg(x + src), p.act_mode);
+}
+
+TENSA_KERNEL nhwc_bf16_to_nchw_f32(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    float* y,
+    LayoutPermuteParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * p.channels * p.hw;
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint pos = static_cast<uint>(static_cast<ulong>(gid) % p.hw);
+    const ulong tmp = static_cast<ulong>(gid) / p.hw;
+    const uint c = static_cast<uint>(tmp % p.channels);
+    const uint b = static_cast<uint>(tmp / p.channels);
+
+    const ulong src = (static_cast<ulong>(b) * p.hw + pos) * p.channels + c;
+    y[gid] = vision_apply_act(bf16_to_f32(__ldg(x + src)), p.act_mode);
 }
 
 TENSA_KERNEL nchw_to_nhwc_f32(

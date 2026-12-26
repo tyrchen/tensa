@@ -447,4 +447,139 @@ mod metal_tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn test_should_match_cpu_for_bidir_window_sdpa_and_ple_proj_only() -> Result<()> {
+        use gemma4_backbone::params::BidirWindowSdpaParams;
+
+        let dev = Arc::new(MetalContext::new()?);
+        let kernels = Gemma4Kernels::load(dev.as_ref())?;
+
+        // 1. Bidirectional sliding-window SDPA (`|q - k| <= sliding_window`, GQA 4:2, head_dim=256)
+        let seq = 20_usize;
+        let n_heads = 4_usize;
+        let kv_heads = 2_usize;
+        let hd = 256_usize;
+        let window = 5_usize;
+        let q_h = pseudo_bf16(seq * n_heads * hd, 101, 0.25);
+        let k_h = pseudo_bf16(seq * kv_heads * hd, 202, 0.25);
+        let v_h = pseudo_bf16(seq * kv_heads * hd, 303, 0.5);
+
+        let q_buf = dev.device_buffer_from_slice(&bf16_bytes(&q_h))?;
+        let k_buf = dev.device_buffer_from_slice(&bf16_bytes(&k_h))?;
+        let v_buf = dev.device_buffer_from_slice(&bf16_bytes(&v_h))?;
+        let out_buf = dev.alloc_buffer(seq * n_heads * hd * 2, Placement::Host)?;
+
+        let mut batch = dev.begin_batch()?;
+        kernels.bidir_window_sdpa(
+            &mut batch,
+            q_buf.view(),
+            k_buf.view(),
+            v_buf.view(),
+            out_buf.view(),
+            BidirWindowSdpaParams {
+                q_len: seq as u32,
+                kv_len: seq as u32,
+                n_heads: n_heads as u32,
+                kv_heads: kv_heads as u32,
+                head_dim: hd as u32,
+                sliding_window: window as u32,
+                scale: 1.0,
+                _pad: 0,
+            },
+        )?;
+        batch.commit_and_wait()?;
+        let gpu_out = bytes_to_bf16(&out_buf.as_bytes()?[..seq * n_heads * hd * 2]);
+
+        let gqa = n_heads / kv_heads;
+        let mut max_sdpa_diff = 0.0_f32;
+        for qi in 0..seq {
+            let k_start = qi.saturating_sub(window);
+            let k_end = (qi + window + 1).min(seq);
+            for h in 0..n_heads {
+                let kvh = h / gqa;
+                let q_off = (qi * n_heads + h) * hd;
+                let mut scores = Vec::with_capacity(k_end - k_start);
+                let mut m = f32::NEG_INFINITY;
+                for ki in k_start..k_end {
+                    let k_off = (ki * kv_heads + kvh) * hd;
+                    let mut dot = 0.0_f32;
+                    for d in 0..hd {
+                        dot += q_h[q_off + d].to_f32() * k_h[k_off + d].to_f32();
+                    }
+                    m = m.max(dot);
+                    scores.push((ki, dot));
+                }
+                let mut l_sum = 0.0_f32;
+                let mut acc = vec![0.0_f32; hd];
+                for (ki, s) in scores {
+                    let w = (s - m).exp();
+                    l_sum += w;
+                    let v_off = (ki * kv_heads + kvh) * hd;
+                    for d in 0..hd {
+                        acc[d] += w * v_h[v_off + d].to_f32();
+                    }
+                }
+                for d in 0..hd {
+                    let expected = acc[d] / l_sum;
+                    let got = gpu_out[q_off + d].to_f32();
+                    max_sdpa_diff = max_sdpa_diff.max((expected - got).abs());
+                }
+            }
+        }
+        assert!(
+            max_sdpa_diff <= 1e-2,
+            "bidir_window_sdpa max_diff={max_sdpa_diff}"
+        );
+
+        // 2. Projection-only PLE (`scale -> RMSNorm -> transpose [S, L, P] -> [L, S, P]`)
+        let s = 7_usize;
+        let layers = 4_usize;
+        let p_dim = 512_usize;
+        let ctx_scale = (512.0_f32).powf(-0.5);
+        let eps = 1e-6_f32;
+        let ctx_h = pseudo_bf16(s * layers * p_dim, 404, 1.5);
+        let norm_w_h = pseudo_bf16(p_dim, 505, 1.0);
+        let ctx_buf = dev.device_buffer_from_slice(&bf16_bytes(&ctx_h))?;
+        let nw_buf = dev.device_buffer_from_slice(&bf16_bytes(&norm_w_h))?;
+        let ple_out_buf = dev.alloc_buffer(layers * s * p_dim * 2, Placement::Host)?;
+
+        let mut batch = dev.begin_batch()?;
+        kernels.ple_proj_only(
+            &mut batch,
+            ctx_buf.view(),
+            nw_buf.view(),
+            ple_out_buf.view(),
+            s as u32,
+            layers as u32,
+            p_dim as u32,
+            eps,
+            ctx_scale,
+        )?;
+        batch.commit_and_wait()?;
+        let gpu_ple = bytes_to_bf16(&ple_out_buf.as_bytes()?[..layers * s * p_dim * 2]);
+
+        let mut max_ple_diff = 0.0_f32;
+        for l in 0..layers {
+            for si in 0..s {
+                let in_base = (si * layers + l) * p_dim;
+                let out_base = (l * s + si) * p_dim;
+                let scaled: Vec<f32> = (0..p_dim)
+                    .map(|i| bf16::from_f32(ctx_h[in_base + i].to_f32() * ctx_scale).to_f32())
+                    .collect();
+                let ms = scaled.iter().map(|v| v * v).sum::<f32>() / (p_dim as f32);
+                let inv_rms = (ms + eps).powf(-0.5);
+                for i in 0..p_dim {
+                    let expected = scaled[i] * inv_rms * norm_w_h[i].to_f32();
+                    let got = gpu_ple[out_base + i].to_f32();
+                    max_ple_diff = max_ple_diff.max((expected - got).abs());
+                }
+            }
+        }
+        assert!(
+            max_ple_diff <= 2e-2,
+            "ple_proj_only max_diff={max_ple_diff}"
+        );
+        Ok(())
+    }
 }
