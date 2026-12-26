@@ -31,7 +31,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use strands_decider::{
+use tensa_strands_decider::{
     DecideRequest, OrderedMap, QuestionSpec, StrandsDeciderModel, render_request,
 };
 

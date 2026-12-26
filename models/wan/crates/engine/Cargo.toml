@@ -1,0 +1,41 @@
+[package]
+name = "tensa-wan"
+description = "Wan 2.2 FP8 / TI2V-5B native Metal/CUDA video generation engine (scheduler & kernels, UMT5-XXL text encoder, 3D MoE DiT, Causal 3D VAE, and T2V/I2V pipeline)"
+categories = ["multimedia::video", "science"]
+keywords = ["tensa", "video", "wan", "metal", "cuda"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+
+[dependencies]
+half.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+tensa-metal-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

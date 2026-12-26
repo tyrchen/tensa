@@ -9,12 +9,14 @@
 use std::{io::Cursor, path::PathBuf, time::Instant};
 
 use image::{ImageFormat, Rgb, RgbImage};
-use qwen4_rs_core::{
-    DenseBits, ImageDetail, MultimodalChatMessage, MultimodalPart, ReasoningEffort,
-    VisionLoadPolicy,
+use tensa_qwen4::{
+    core::{
+        DenseBits, ImageDetail, MultimodalChatMessage, MultimodalPart, ReasoningEffort,
+        VisionLoadPolicy,
+    },
+    engine::{DefaultBackend, ModelLoadOptions, Qwen4Model, prepare_qwen4_image_bytes},
+    tokenizer::{ImagePlaceholderSpec, Qwen4Tokenizer},
 };
-use qwen4_rs_engine::{DefaultBackend, ModelLoadOptions, Qwen4Model, prepare_qwen4_image_bytes};
-use qwen4_rs_tokenizer::{ImagePlaceholderSpec, Qwen4Tokenizer};
 
 fn find_local_oq4e_checkpoint() -> Option<(PathBuf, PathBuf)> {
     let home = std::env::var("HOME").ok()?;
@@ -61,8 +63,8 @@ fn make_red_blue_split_png(width: u32, height: u32) -> Vec<u8> {
 #[test]
 #[ignore = "loads only 852 MiB vision_tower from local Qwen4-35B-A3B-oQ4e-mtp checkpoint"]
 fn test_real_qwen4_vision_tower_only_fast() {
-    use qwen4_rs_backend::{Backend, DeviceBuffer, Qwen4Kernels, SafetensorsRepo};
-    use qwen4_rs_engine::{Qwen4Config, Qwen4VisionTower};
+    use tensa_qwen4::engine::{Qwen4Config, Qwen4VisionTower};
+    use tensa_qwen4_backend::{Backend, DeviceBuffer, Qwen4Kernels, SafetensorsRepo};
 
     let Some((model_dir, _)) = find_local_oq4e_checkpoint() else {
         eprintln!("skipping: local checkpoint not found");

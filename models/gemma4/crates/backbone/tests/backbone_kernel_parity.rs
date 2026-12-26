@@ -9,13 +9,13 @@
 mod metal_tests {
     use std::sync::Arc;
 
-    use gemma4_backbone::{
+    use half::bf16;
+    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, Result};
+    use tensa_gemma4_backbone::{
         Gemma4Kernels, HISTOGRAM_BYTES,
         params::{CausalRingSdpaParams, GemmaSampleParams},
         sdpa_split_partial_bytes,
     };
-    use half::bf16;
-    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, Result};
     use tensa_metal::MetalContext;
 
     fn pseudo_bf16(len: usize, seed: u64, scale: f32) -> Vec<bf16> {
@@ -350,7 +350,7 @@ mod metal_tests {
 
     #[test]
     fn test_should_match_token_by_token_when_chunked_write_crosses_sliding_window() -> Result<()> {
-        use gemma4_backbone::params::QkvWriteKvParams;
+        use tensa_gemma4_backbone::params::QkvWriteKvParams;
 
         let dev = Arc::new(MetalContext::new()?);
         let kernels = Gemma4Kernels::load(dev.as_ref())?;
@@ -450,7 +450,7 @@ mod metal_tests {
 
     #[test]
     fn test_should_match_cpu_for_bidir_window_sdpa_and_ple_proj_only() -> Result<()> {
-        use gemma4_backbone::params::BidirWindowSdpaParams;
+        use tensa_gemma4_backbone::params::BidirWindowSdpaParams;
 
         let dev = Arc::new(MetalContext::new()?);
         let kernels = Gemma4Kernels::load(dev.as_ref())?;

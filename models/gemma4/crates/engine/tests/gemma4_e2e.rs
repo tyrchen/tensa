@@ -45,18 +45,18 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use gemma4_backbone::{
-    CacheToken, Gemma4Error, Gemma4ModelConfig, LayerAttentionType, QuantizationConfig,
-    SingleOrVecU32, decode_and_prepare_image, resized_size, soft_tokens,
-};
-use gemma4_rs::{
+use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use serde_json::json;
+use tensa_gemma4::{
     ChannelDecoder, ChatContent, ChatMessage, ContentPart, Error, GEMMA_QUOTE, GenerationOptions,
     MAX_CONTEXT_TOKENS, MAX_IMAGES, MAX_TOOLS, StopMatcher, StreamDelta, ToolDefinition,
     append_plain_tokens, is_valid_tool_name, prepare_chat_prompt, prepare_completion_prompt,
     push_native_value, special_token_id,
 };
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
-use serde_json::json;
+use tensa_gemma4_backbone::{
+    CacheToken, Gemma4Error, Gemma4ModelConfig, LayerAttentionType, QuantizationConfig,
+    SingleOrVecU32, decode_and_prepare_image, resized_size, soft_tokens,
+};
 use tokenizers::Tokenizer;
 
 // ---------------------------------------------------------------------------
@@ -921,16 +921,16 @@ mod metal_e2e {
         },
     };
 
-    use gemma4_backbone::{
+    use half::bf16;
+    use serde_json::json;
+    use tensa_core::{Backend, CommandList, DeviceBuffer, PendingWork, Placement, QuantWeight};
+    use tensa_gemma4::{ChatContent, ChatMessage, Error, Gemma4ChatModel, GenerationOptions};
+    use tensa_gemma4_backbone::{
         BaseQuantMode, CacheToken, Gemma4Backbone, Gemma4Error, Gemma4Kernels, Gemma4ModelConfig,
         HISTOGRAM_BYTES, LayerAttentionType, LoadOptions, RopeCache, SamplingParams,
         TruncateOutcome,
         params::{GemmaSampleParams, QNormRopeParams},
     };
-    use gemma4_rs::{ChatContent, ChatMessage, Error, Gemma4ChatModel, GenerationOptions};
-    use half::bf16;
-    use serde_json::json;
-    use tensa_core::{Backend, CommandList, DeviceBuffer, PendingWork, Placement, QuantWeight};
     use tensa_metal::MetalContext;
 
     use super::{TOK_BOS, TOK_EOS, TOK_TURN_CLOSE, build_gemma4_tokenizer_bytes};

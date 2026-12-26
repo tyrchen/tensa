@@ -5,8 +5,8 @@
 #![cfg(feature = "cuda")]
 
 use half::bf16;
-use qwen4_rs_backend::{CommandList, DeviceBuffer, MoeParams, Placement, Qwen4Kernels};
 use tensa_core::Backend;
+use tensa_qwen4_backend::{CommandList, DeviceBuffer, MoeParams, Placement, Qwen4Kernels};
 
 fn lcg_f32(state: &mut u64) -> f32 {
     *state = state

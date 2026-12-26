@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, path::Path};
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
 use safetensors::{Dtype, tensor::TensorView};
 use serde_json::json;
-use strands_decider::{
+use tensa_strands_decider::{
     AdvantageMode, CriteriaValue, DecideRequest, HeadArch, HeadExample, HeadTarget,
     HeadTrainConfig, HeadWeights, OrderedMap, QuestionKind, QuestionSpec, StrandsDeciderConfig,
     StrandsDeciderError, TrainedHead, code_probabilities,
@@ -1374,16 +1374,16 @@ mod metal_e2e {
     use half::bf16;
     use safetensors::{Dtype, tensor::TensorView};
     use serde_json::json;
-    use strands_decider::{
+    use tempfile::TempDir;
+    use tensa_core::Backend;
+    use tensa_metal::MetalContext;
+    use tensa_strands_decider::{
         AdvantageMode, BaseQuantMode, DecideRequest, DecisionAnswer, HeadArch, HeadExample,
         HeadTarget, HeadTrainConfig, LoraConfig, LoraExample, LoraTarget, LoraTrainer, OrderedMap,
         QuestionKind, QuestionSpec, RlConfig, RlTrainer, StrandsDeciderError, StrandsDeciderModel,
         codes::{CODE_TOKEN_IDS, CODES, MAX_CODES},
         fit_head,
     };
-    use tempfile::TempDir;
-    use tensa_core::Backend;
-    use tensa_metal::MetalContext;
 
     use super::TestResult;
 
@@ -2110,7 +2110,7 @@ mod metal_e2e {
             &[&ex.question_ids],
             &[ex.num_options],
         )?;
-        let lora_probs = strands_decider::code_probabilities(
+        let lora_probs = tensa_strands_decider::code_probabilities(
             &trained_out.raw_logits,
             model.config().decision.final_logit_softcapping,
             model.config().decision.temperature,

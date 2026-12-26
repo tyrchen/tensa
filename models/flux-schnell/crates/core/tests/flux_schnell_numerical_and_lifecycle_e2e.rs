@@ -20,18 +20,18 @@
 
 use std::{fs, sync::Arc};
 
-use flux_schnell_core::{
+use half::bf16;
+use safetensors::{Dtype, tensor::TensorView};
+use tempfile::tempdir;
+use tensa_core::Backend as _;
+use tensa_cpu::CpuContext;
+use tensa_flux_schnell::{
     FLUX_VAE_SCALING_FACTOR, FLUX_VAE_SHIFT_FACTOR, FluxCheckpointPaths, FluxError, FluxPipeline,
     GeneratedImage, ImageGenConfig, LoraAdapter, LoraSpec, SCHNELL_4STEP_SIGMAS,
     flux_euler_step_f32, group_norm_silu_chw, inspect_flux_vae, merge_loras_into_bf16,
     parse_size_str, precompute_flux_rope, unpatchify_and_unscale_latent, upsample_nearest_2x_chw,
     vae::decode_vae_tensor_f32,
 };
-use half::bf16;
-use safetensors::{Dtype, tensor::TensorView};
-use tempfile::tempdir;
-use tensa_core::Backend as _;
-use tensa_cpu::CpuContext;
 
 type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -849,13 +849,13 @@ mod metal_e2e {
         sync::{Arc, OnceLock, RwLock},
     };
 
-    use flux_schnell_core::{
-        FluxError, FluxPipeline, ImageGenConfig, LoraSpec, precompute_flux_rope,
-        unpatchify_and_unscale_latent,
-    };
     use tempfile::{TempDir, tempdir};
     use tensa_core::{Backend as _, Placement};
     use tensa_cpu::CpuContext;
+    use tensa_flux_schnell::{
+        FluxError, FluxPipeline, ImageGenConfig, LoraSpec, precompute_flux_rope,
+        unpatchify_and_unscale_latent,
+    };
     use tensa_metal::MetalContext;
 
     use super::{TestResult, make_lora_bytes};

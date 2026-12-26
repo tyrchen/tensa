@@ -2,8 +2,8 @@
 //! oracle.
 
 use anyhow::Result;
-use qwen4_rs_backend::{CommandList, DeviceBuffer, Placement, Qwen4Backend, Qwen4Kernels};
 use qwen4_rs_reference::{AffineQuant, Rng, bf16, ops};
+use tensa_qwen4_backend::{CommandList, DeviceBuffer, Placement, Qwen4Backend, Qwen4Kernels};
 
 use crate::support;
 

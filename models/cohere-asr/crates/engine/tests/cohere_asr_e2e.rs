@@ -15,22 +15,24 @@
 
 use std::{f64::consts::PI, io::Cursor, str::FromStr};
 
-use cohere_transcribe::{
-    AsrLoraConfig, AsrLoraTrainer, AsrTrainingSample, CoreError, DiffKind, EngineConfig,
-    EngineError, FULL_MODEL, Language, MelConfig, ModelConfig, NANO_MODEL, Precision, SAMPLE_RATE,
-    TranscribeEngine, TranscribeOptions, TranscriptMode, WordTimestamp, format_srt, format_vtt,
-    load_asr_lora_adapter,
-};
-use cohere_transcribe_core::{
-    AlignmentParams,
-    align::{log_softmax_rows, normalize_for_alignment},
-    align_words_single_chunk, ctc_forced_align, decode_audio_bytes, decode_audio_file,
-    diff_verbatim_clean, extract_filler_spans, extract_log_mel, is_cjk_or_kana_char,
-    is_cjk_or_kana_script, merge_ctc_tokens, place_word_boundaries, resample_to_16k,
-    slaney_mel_filter_bank, split_audio_chunks_energy,
-};
 use hound::{SampleFormat, WavSpec, WavWriter};
 use tempfile::tempdir;
+use tensa_cohere_asr::{
+    core::{
+        AlignmentParams,
+        align::{log_softmax_rows, normalize_for_alignment},
+        align_words_single_chunk, ctc_forced_align, decode_audio_bytes, decode_audio_file,
+        diff_verbatim_clean, extract_filler_spans, extract_log_mel, is_cjk_or_kana_char,
+        is_cjk_or_kana_script, merge_ctc_tokens, place_word_boundaries, resample_to_16k,
+        slaney_mel_filter_bank, split_audio_chunks_energy,
+    },
+    engine::{
+        AsrLoraConfig, AsrLoraTrainer, AsrTrainingSample, CoreError, DiffKind, EngineConfig,
+        EngineError, FULL_MODEL, Language, MelConfig, ModelConfig, NANO_MODEL, Precision,
+        SAMPLE_RATE, TranscribeEngine, TranscribeOptions, TranscriptMode, WordTimestamp,
+        format_srt, format_vtt, load_asr_lora_adapter,
+    },
+};
 
 // ---------------------------------------------------------------------------
 // Cross-platform helpers
@@ -1018,16 +1020,18 @@ fn e2e_asr_lora_export_load_roundtrip_and_blake3_tamper_detection() {
 mod metal_e2e {
     use std::{collections::BTreeMap, sync::Arc};
 
-    use cohere_transcribe::{
-        AsrLoraConfig, AsrLoraTrainer, AsrTrainingSample, EngineConfig, EngineError, Language,
-        MelConfig, ModelConfig, Precision, TranscribeEngine, TranscribeOptions, TranscriptMode,
-        model::CohereAsrModel,
-    };
-    use cohere_transcribe_core::{MelSpectrogram, extract_log_mel};
-    use cohere_transcribe_metal_runtime::{MetalContext, MetalError, MetalOps};
     use half::bf16;
     use safetensors::{Dtype, tensor::TensorView};
     use tempfile::{TempDir, tempdir};
+    use tensa_cohere_asr::{
+        core::{MelSpectrogram, extract_log_mel},
+        engine::{
+            AsrLoraConfig, AsrLoraTrainer, AsrTrainingSample, EngineConfig, EngineError, Language,
+            MelConfig, ModelConfig, Precision, TranscribeEngine, TranscribeOptions, TranscriptMode,
+            model::CohereAsrModel,
+        },
+        metal_runtime::{MetalContext, MetalError, MetalOps},
+    };
 
     use super::{build_minimal_word_tokenizer_json, encode_wav_pcm16, sine_wave};
 

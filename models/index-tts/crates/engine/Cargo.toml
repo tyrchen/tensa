@@ -1,0 +1,67 @@
+[package]
+name = "tensa-index-tts"
+description = "IndexTTS-2.5 native Metal/CUDA speech synthesis, voice cloning, and speech director engine"
+categories = ["multimedia::audio", "science"]
+keywords = ["tensa", "tts", "speech-synthesis", "metal", "cuda"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+exclude = ["fixtures/golden_ref.safetensors"]
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+
+[dependencies]
+base64.workspace = true
+blake3.workspace = true
+config.workspace = true
+dashmap.workspace = true
+flume.workspace = true
+half.workspace = true
+hound.workspace = true
+pinyin.workspace = true
+realfft.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustfft.workspace = true
+safetensors.workspace = true
+schemars.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+symphonia = { version = "0.6.1", default-features = false, features = ["wav", "mp3", "flac", "pcm", "isomp4", "opt-simd"] }
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+typed-builder.workspace = true
+validator.workspace = true
+winnow.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+tensa-metal-build.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+criterion.workspace = true
+proptest.workspace = true
+rstest.workspace = true
+tempfile.workspace = true
+
+[[bench]]
+name = "core_benchmarks"
+harness = false
+
+[lints]
+workspace = true

@@ -2,8 +2,10 @@
 
 use std::{collections::BTreeMap, path::Path};
 
-use gemma4_backbone::{Gemma4RopeParameters, Gemma4VisionConfig, LayerAttentionType, RopeParams};
 use serde::{Deserialize, Serialize};
+use tensa_gemma4_backbone::{
+    Gemma4RopeParameters, Gemma4VisionConfig, LayerAttentionType, RopeParams,
+};
 
 use crate::error::{EmbeddingGemma2Error, Result};
 

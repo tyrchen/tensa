@@ -10,7 +10,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     /// Underlying Gemma 4 GPU backbone failure.
     #[error("Gemma 4 backbone error: {0}")]
-    Backbone(#[from] gemma4_backbone::Gemma4Error),
+    Backbone(#[from] tensa_gemma4_backbone::Gemma4Error),
     /// Generation was cancelled by the caller or client disconnect.
     #[error("generation cancelled")]
     Cancelled,

@@ -30,7 +30,7 @@ pub enum EmbeddingGemma2Error {
 
     /// Shared Gemma 4 backbone / vision tower error.
     #[error("gemma4 backbone error: {0}")]
-    Backbone(#[from] gemma4_backbone::Gemma4Error),
+    Backbone(#[from] tensa_gemma4_backbone::Gemma4Error),
 
     /// Invalid or unsupported checkpoint configuration.
     #[error("invalid model config: {0}")]

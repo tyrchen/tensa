@@ -42,18 +42,18 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use gemma4_backbone::{
-    Gemma4ModelConfig, LayerAttentionType, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
-    decode_and_prepare_image, resized_size, soft_tokens,
-};
-use gemma4_rs::{
+use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use serde_json::json;
+use tensa_gemma4::{
     ChannelDecoder, ChatContent, ChatMessage, ContentPart, Error, GEMMA_QUOTE, GenerationOptions,
     MAX_CONTEXT_TOKENS, MAX_IMAGE_CHARS, MAX_IMAGES, MAX_TOOLS, StopMatcher, StreamDelta,
     ToolDefinition, append_plain_tokens, is_valid_tool_name, prepare_chat_prompt,
     prepare_completion_prompt, push_native_value, special_token_id,
 };
-use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
-use serde_json::json;
+use tensa_gemma4_backbone::{
+    Gemma4ModelConfig, LayerAttentionType, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
+    decode_and_prepare_image, resized_size, soft_tokens,
+};
 use tokenizers::Tokenizer;
 
 // ---------------------------------------------------------------------------
@@ -1266,17 +1266,17 @@ mod metal_e2e {
         },
     };
 
-    use gemma4_backbone::{
-        BaseQuantMode, CacheToken, Gemma4Backbone, LoadOptions, PREFILL_CHUNK_SIZE, SamplingParams,
-        TruncateOutcome,
-    };
-    use gemma4_rs::{
-        ChatContent, ChatMessage, ContentPart, Error, Gemma4ChatModel, GenerationOptions,
-    };
     use half::bf16;
     use image::{ImageFormat, Rgb, RgbImage};
     use serde_json::json;
     use tensa_core::{Backend, DeviceBuffer, QuantWeight};
+    use tensa_gemma4::{
+        ChatContent, ChatMessage, ContentPart, Error, Gemma4ChatModel, GenerationOptions,
+    };
+    use tensa_gemma4_backbone::{
+        BaseQuantMode, CacheToken, Gemma4Backbone, LoadOptions, PREFILL_CHUNK_SIZE, SamplingParams,
+        TruncateOutcome,
+    };
     use tensa_metal::MetalContext;
 
     use super::{
@@ -2733,9 +2733,10 @@ mod metal_e2e {
             &RgbImage::from_pixel(64, 64, Rgb([0, 0, 255])),
             ImageFormat::Png,
         );
-        let mut p_red = gemma4_backbone::decode_and_prepare_image(&red_b64, 16, 2, 16).expect("r");
+        let mut p_red =
+            tensa_gemma4_backbone::decode_and_prepare_image(&red_b64, 16, 2, 16).expect("r");
         let mut p_blue =
-            gemma4_backbone::decode_and_prepare_image(&blue_b64, 16, 2, 16).expect("b");
+            tensa_gemma4_backbone::decode_and_prepare_image(&blue_b64, 16, 2, 16).expect("b");
         p_red.span_start = 2;
         p_blue.span_start = 2;
 
@@ -2880,8 +2881,8 @@ mod metal_e2e {
             &RgbImage::from_pixel(32, 32, Rgb([10, 10, 200])),
             ImageFormat::Png,
         );
-        let mut im1 = gemma4_backbone::decode_and_prepare_image(&b1, 16, 2, 16).expect("im1");
-        let mut im2 = gemma4_backbone::decode_and_prepare_image(&b2, 16, 2, 16).expect("im2");
+        let mut im1 = tensa_gemma4_backbone::decode_and_prepare_image(&b1, 16, 2, 16).expect("im1");
+        let mut im2 = tensa_gemma4_backbone::decode_and_prepare_image(&b2, 16, 2, 16).expect("im2");
 
         // Layout: [BOS, BOI, <im1>, EOI, 15, 16, BOI, <im2>, EOI, 17, 18]
         let mut ids = vec![TOK_BOS, TOK_BOI];

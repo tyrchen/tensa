@@ -3,6 +3,7 @@ name = "tensa-cli"
 description = "Unified `tensa` CLI and local multi-model inference daemon (on-demand load/unload, OpenAI/Anthropic/ASR/TTS API, and embedded Tensa Studio UI)"
 categories = ["command-line-utilities", "science"]
 keywords = ["tensa", "cli", "llm", "tts", "asr"]
+publish = false
 version.workspace = true
 authors.workspace = true
 edition.workspace = true
@@ -20,48 +21,48 @@ path = "src/main.rs"
 [features]
 default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
-    "tensa-server/gemma4",
+    "tensa-server-builtins/gemma4",
 ]
 qwen4 = [
-    "tensa-server/qwen4",
+    "tensa-server-builtins/qwen4",
 ]
 asr = [
-    "dep:cohere-transcribe",
-    "tensa-server/asr",
+    "dep:tensa-cohere-asr",
+    "tensa-server-builtins/asr",
 ]
 tts = [
-    "tensa-server/tts",
+    "tensa-server-builtins/tts",
 ]
 indextts = [
     "tts",
-    "dep:index-tts-rs-core",
-    "tensa-server/indextts",
+    "dep:tensa-index-tts",
+    "tensa-server-builtins/indextts",
 ]
 music = [
-    "tensa-server/music",
+    "tensa-server-builtins/music",
 ]
 video = [
-    "tensa-server/video",
+    "tensa-server-builtins/video",
 ]
 image = [
-    "tensa-server/image",
+    "tensa-server-builtins/image",
 ]
 svg = [
-    "tensa-server/svg",
+    "tensa-server-builtins/svg",
 ]
 realtime = [
     "tts",
-    "tensa-server/realtime",
+    "tensa-server-builtins/realtime",
 ]
 decide = [
-    "dep:strands-decider",
-    "tensa-server/decide",
+    "dep:tensa-strands-decider",
+    "tensa-server-builtins/decide",
 ]
 embed = [
-    "tensa-server/embed",
+    "tensa-server-builtins/embed",
 ]
 train = [
-    "tensa-server/train",
+    "tensa-server-builtins/train",
 ]
 lance = [
     "tensa/lance",
@@ -71,9 +72,10 @@ cuda = [
     "tensa-audio-train/cuda",
     "tensa-lm-train/cuda",
     "tensa-server/cuda",
-    "cohere-transcribe?/cuda",
-    "index-tts-rs-core?/cuda",
-    "strands-decider?/cuda",
+    "tensa-server-builtins/cuda",
+    "tensa-cohere-asr?/cuda",
+    "tensa-index-tts?/cuda",
+    "tensa-strands-decider?/cuda",
 ]
 
 [dependencies]
@@ -82,10 +84,8 @@ axum.workspace = true
 base64.workspace = true
 blake3.workspace = true
 clap.workspace = true
-cohere-transcribe = { workspace = true, optional = true }
 dirs.workspace = true
 futures-util.workspace = true
-index-tts-rs-core = { workspace = true, optional = true }
 indicatif.workspace = true
 mime_guess.workspace = true
 reqwest = { workspace = true, features = ["multipart"] }
@@ -96,13 +96,16 @@ secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-strands-decider = { workspace = true, optional = true }
 tensa.workspace = true
 tensa-audio-train.workspace = true
+tensa-cohere-asr = { workspace = true, optional = true }
 tensa-core.workspace = true
+tensa-index-tts = { workspace = true, optional = true }
 tensa-lm-train.workspace = true
 tensa-runtime.workspace = true
-tensa-server = { workspace = true, default-features = false, features = ["hf_io"] }
+tensa-server = { workspace = true, default-features = false }
+tensa-server-builtins = { workspace = true, default-features = false, features = ["hf_io"] }
+tensa-strands-decider = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "signal"] }
 tower-http.workspace = true
 tracing.workspace = true

@@ -4,11 +4,11 @@
 #![cfg(target_os = "macos")]
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_metal::MetalContext;
+use tensa_qwen4_backend::{
     Backend, BatchedSampleSlotDesc, CommandList, DeviceBuffer, Placement, Qwen4Kernels,
     SpecTreeSampleW8,
 };
-use tensa_metal::MetalContext;
 
 fn exact_softmax_probs(logits: &[f32], inv_temp: f32) -> Vec<f64> {
     let max_v = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max);

@@ -20,6 +20,7 @@ use tokio::io::AsyncReadExt;
 use crate::{
     TensaServerState,
     chat_catalog::{Catalog, ChatCatalog},
+    host::OpenAiModelCard,
 };
 
 /// Structured JSON error envelope returned by platform endpoints.
@@ -64,7 +65,8 @@ pub fn api_error(status: StatusCode, code: &'static str, msg: impl Into<String>)
         .into_response()
 }
 
-pub(crate) fn error_response(err: RuntimeError) -> Response {
+/// Converts a [`RuntimeError`] into a structured JSON HTTP error response.
+pub fn error_response(err: RuntimeError) -> Response {
     match err {
         RuntimeError::ModelNotFound(_)
         | RuntimeError::JobNotFound(_)
@@ -127,47 +129,21 @@ pub async fn health(State(state): State<TensaServerState>) -> impl IntoResponse 
 
 fn health_body(state: &TensaServerState) -> Json<serde_json::Value> {
     let status = state.models.status();
-    #[cfg(feature = "qwen4")]
-    if let Some(ref chat) = state.chat {
-        let cfg = chat.config.load();
-        let mut aliases: Vec<&str> = cfg.aliases.keys().map(String::as_str).collect();
-        aliases.sort_unstable();
-        let engine_info = chat
-            .try_actor_if_loaded()
-            .map(|(handle, _lease)| handle.info().clone());
-        return Json(serde_json::json!({
-            "status": "ok",
-            "service": "tensa",
-            "version": state.version,
-            "device": status.device_name,
-            "backend": status.backend,
-            "loadedModels": status.loaded_models,
-            "loaded": engine_info.is_some(),
-            "engine": engine_info,
-            "models": aliases,
-        }));
-    }
-    Json(serde_json::json!({
+    let mut obj = match serde_json::json!({
         "status": "ok",
         "service": "tensa",
         "version": state.version,
         "device": status.device_name,
         "backend": status.backend,
         "loadedModels": status.loaded_models,
-    }))
-}
-
-#[derive(Debug, Serialize)]
-struct OpenAiModelCard {
-    id: String,
-    object: &'static str,
-    owned_by: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tensa: Option<ModelSnapshot>,
+    }) {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    for contributor in &state.health_contributors {
+        contributor.enrich_health(&mut obj);
+    }
+    Json(serde_json::Value::Object(obj))
 }
 
 pub(crate) async fn catalog_health(state: State<TensaServerState>, catalog: Catalog) -> Response {
@@ -226,40 +202,29 @@ impl ChatCatalog {
         };
         let canonical = self.canonical(name);
         let snapshot = find(canonical);
-        #[cfg(any(feature = "qwen4", feature = "train"))]
         let entry = self.lookup(name);
-        #[cfg(feature = "qwen4")]
-        if let Some((id, crate::chat_catalog::ChatEntry::Qwen4(qwen))) = entry {
-            let cfg = qwen.config.load();
-            let alias = cfg.resolve_alias(name)?;
+        if let Some((id, backend)) = entry {
+            let backing = find(id);
+            if let Some(card) = backend.model_card(name, id, backing) {
+                return Some(card);
+            }
             return Some(OpenAiModelCard {
                 id: name.to_owned(),
                 object: "model",
-                owned_by: "qwen4".into(),
-                description: Some(alias.description.clone()),
-                reasoning_effort: serde_json::to_value(alias.reasoning_effort).ok(),
-                tensa: find(id).cloned(),
+                owned_by: backend.family().to_owned(),
+                description: None,
+                reasoning_effort: None,
+                tensa: backing.cloned(),
             });
         }
-        let family = match snapshot {
-            Some(m) => m.descriptor.family.clone(),
-            #[cfg(feature = "train")]
-            None if matches!(
-                entry,
-                Some((_, crate::chat_catalog::ChatEntry::CausalLm(_)))
-            ) =>
-            {
-                "causal_lm".into()
-            }
-            None => return None,
-        };
+        let m = snapshot?;
         Some(OpenAiModelCard {
             id: name.to_owned(),
             object: "model",
-            owned_by: family,
+            owned_by: m.descriptor.family.clone(),
             description: None,
             reasoning_effort: None,
-            tensa: snapshot.cloned(),
+            tensa: Some(m.clone()),
         })
     }
 }
@@ -271,29 +236,10 @@ pub async fn list_models(State(state): State<TensaServerState>) -> impl IntoResp
     let mut data: Vec<OpenAiModelCard> = Vec::new();
     let mut seen = std::collections::HashSet::new();
 
-    #[cfg(feature = "qwen4")]
-    if let Some(ref chat) = state.chat {
-        let cfg = chat.config.load();
-        let backing_snap = match &chat.backend {
-            crate::qwen4::ChatBackend::OnDemand { model_id, .. } => runtime_models
-                .iter()
-                .find(|m| m.descriptor.id == *model_id)
-                .cloned(),
-            crate::qwen4::ChatBackend::Fixed(_) => None,
-        };
-        let mut names: Vec<&String> = cfg.aliases.keys().collect();
-        names.sort();
-        for name in names {
-            if let Some(alias) = cfg.aliases.get(name) {
-                seen.insert(name.clone());
-                data.push(OpenAiModelCard {
-                    id: name.clone(),
-                    object: "model",
-                    owned_by: "qwen4".to_owned(),
-                    description: Some(alias.description.clone()),
-                    reasoning_effort: serde_json::to_value(alias.reasoning_effort).ok(),
-                    tensa: backing_snap.clone(),
-                });
+    for backend in &state.chat_backends {
+        for card in backend.legacy_model_cards(&runtime_models) {
+            if seen.insert(card.id.clone()) {
+                data.push(card);
             }
         }
     }
@@ -320,26 +266,13 @@ pub async fn list_models(State(state): State<TensaServerState>) -> impl IntoResp
 /// `GET /v1/models/{id}`
 pub async fn get_model(State(state): State<TensaServerState>, Path(id): Path<String>) -> Response {
     let runtime_models = state.models.list_models();
-    #[cfg(feature = "qwen4")]
-    if let Some(ref chat) = state.chat {
-        let cfg = chat.config.load();
-        if let Some(alias) = cfg.resolve_alias(&id) {
-            let backing_snap = match &chat.backend {
-                crate::qwen4::ChatBackend::OnDemand { model_id, .. } => runtime_models
-                    .iter()
-                    .find(|m| m.descriptor.id == *model_id)
-                    .cloned(),
-                crate::qwen4::ChatBackend::Fixed(_) => None,
-            };
-            return Json(OpenAiModelCard {
-                id,
-                object: "model",
-                owned_by: "qwen4".to_owned(),
-                description: Some(alias.description.clone()),
-                reasoning_effort: serde_json::to_value(alias.reasoning_effort).ok(),
-                tensa: backing_snap,
-            })
-            .into_response();
+    for backend in &state.chat_backends {
+        if let Some(card) = backend
+            .legacy_model_cards(&runtime_models)
+            .into_iter()
+            .find(|c| c.id == id)
+        {
+            return Json(card).into_response();
         }
     }
 

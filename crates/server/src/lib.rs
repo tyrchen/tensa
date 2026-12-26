@@ -9,48 +9,22 @@
 //!    `/v1/runtime/models`, `/v1/runtime/models/{load,unload}`).
 #![forbid(unsafe_code)]
 
-#[cfg(feature = "asr")]
-pub mod asr;
-#[cfg(feature = "train")]
-pub mod causal_lm;
-mod chat_catalog;
+pub mod chat_catalog;
 pub mod chat_dispatch;
-#[cfg(any(feature = "qwen4", feature = "gemma4"))]
-mod chat_metrics;
-#[cfg(feature = "decide")]
-pub mod decide;
-#[cfg(feature = "embed")]
-pub mod embed;
-#[cfg(feature = "gemma4")]
-pub mod gemma4;
-#[cfg(feature = "hf_io")]
-pub mod hf_hub;
+pub mod chat_metrics;
 pub mod host;
-#[cfg(feature = "image")]
-pub mod image;
-#[cfg(feature = "indextts")]
-pub mod indextts;
-#[cfg(feature = "music")]
-pub mod music;
 pub mod plugin;
-#[cfg(feature = "qwen4")]
-pub mod qwen4;
-#[cfg(feature = "realtime")]
-pub mod realtime;
 pub mod registry;
 pub mod routes;
-#[cfg(feature = "svg")]
-pub mod svg;
-#[cfg(feature = "train")]
-pub mod train;
-#[cfg(feature = "tts")]
-pub mod tts;
-#[cfg(feature = "train")]
-pub mod universal_train;
-#[cfg(feature = "video")]
-pub mod video;
 
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{
+    any::{Any, TypeId},
+    collections::HashMap,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, RwLock},
+    time::Duration,
+};
 
 use axum::{
     Router,
@@ -62,6 +36,7 @@ pub use plugin::{
     RouterExtensions,
 };
 pub use registry::{EndpointRecord, EndpointRegistryGuard};
+pub use routes::error_response;
 use tensa_runtime::{ArtifactStore, JobManager, ModelManager};
 use tokio::{
     net::{TcpListener, UnixListener},
@@ -124,7 +99,7 @@ impl ShutdownSignal {
 }
 
 /// Awaits until `rx` observes `true` (or its sender is dropped).
-pub(crate) async fn wait_shutdown_rx(rx: &mut watch::Receiver<bool>) {
+pub async fn wait_shutdown_rx(rx: &mut watch::Receiver<bool>) {
     if *rx.borrow() {
         return;
     }
@@ -136,7 +111,7 @@ pub(crate) async fn wait_shutdown_rx(rx: &mut watch::Receiver<bool>) {
 }
 
 /// Shared state injected into all `tensa-server` control-plane, job, and artifact handlers.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TensaServerState {
     /// On-demand model lifecycle manager.
     pub models: ModelManager,
@@ -150,22 +125,40 @@ pub struct TensaServerState {
     pub shutdown: ShutdownSignal,
     /// Tracks active background inference jobs so host shutdown drains them before unloading.
     pub(crate) active_work: watch::Sender<()>,
-    /// Optional Qwen4 chat/state/conversation capability state backed by `models`.
-    #[cfg(feature = "qwen4")]
-    pub chat: Option<qwen4::AppState>,
-    /// Optional Gemma 4 Dense chat/multimodal capability state backed by `models`.
-    #[cfg(feature = "gemma4")]
-    pub gemma_chat: Option<gemma4::Gemma4AppState>,
-    /// Interactive 7-primitive Causal LM training session manager (`/v1/train/sessions/*`).
-    #[cfg(feature = "train")]
-    pub train: train::TrainSessionManager,
-    /// Optional dense Causal LM inference, hot LoRA/Cartridge, and Model Router service.
-    #[cfg(feature = "train")]
-    pub causal_lm: Option<causal_lm::CausalLmService>,
+    /// Open-ended chat backends registered via [`host::ModelAdapter`].
+    pub chat_backends: Vec<Arc<dyn host::ChatBackend>>,
+    /// Open-ended speech synthesis backends registered for `POST /v1/audio/speech`.
+    pub speech_backends: Vec<Arc<dyn host::SpeechBackend>>,
+    /// Pre-body HTTP request guards (auth / rate limiting) applied to unified chat routes.
+    pub request_guards: Vec<Arc<dyn host::RequestGuard>>,
+    /// Extra `/health` JSON contributors registered by adapters.
+    pub health_contributors: Vec<Arc<dyn host::HealthContributor>>,
+    /// Lightweight telemetry sources registered by adapters.
+    pub metrics_sources: Vec<Arc<dyn host::MetricsSource>>,
+    /// Type-erased extension bag allowing adapters to attach shared domain state without coupling
+    /// the pure host kernel to concrete model types.
+    extensions: Arc<RwLock<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>,
+}
+
+impl std::fmt::Debug for TensaServerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TensaServerState")
+            .field("models", &self.models)
+            .field("jobs", &self.jobs)
+            .field("artifacts", &self.artifacts)
+            .field("version", &self.version)
+            .field("shutdown", &self.shutdown)
+            .field("chat_backends", &self.chat_backends.len())
+            .field("speech_backends", &self.speech_backends.len())
+            .field("request_guards", &self.request_guards.len())
+            .field("health_contributors", &self.health_contributors.len())
+            .field("metrics_sources", &self.metrics_sources.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl TensaServerState {
-    /// Creates a new platform server state bundle (without chat routes attached).
+    /// Creates a new platform server state bundle (without model adapters attached).
     #[must_use]
     pub fn new(
         models: ModelManager,
@@ -180,48 +173,37 @@ impl TensaServerState {
             version,
             shutdown: ShutdownSignal::new(),
             active_work: watch::channel(()).0,
-            #[cfg(feature = "qwen4")]
-            chat: None,
-            #[cfg(feature = "gemma4")]
-            gemma_chat: None,
-            #[cfg(feature = "train")]
-            train: train::TrainSessionManager::default(),
-            #[cfg(feature = "train")]
-            causal_lm: None,
+            chat_backends: Vec::new(),
+            speech_backends: Vec::new(),
+            request_guards: Vec::new(),
+            health_contributors: Vec::new(),
+            metrics_sources: Vec::new(),
+            extensions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
-    /// Overrides the interactive training session manager configuration (e.g., output root
-    /// sandboxing and concurrency caps).
-    #[cfg(feature = "train")]
-    #[must_use]
-    pub fn with_train(mut self, train: train::TrainSessionManager) -> Self {
-        self.train = train;
-        self
+    /// Inserts or replaces a typed extension value shared across cloned [`TensaServerState`]
+    /// handles.
+    pub fn insert_extension<T: Send + Sync + 'static>(&self, value: T) {
+        if let Ok(mut guard) = self.extensions.write() {
+            guard.insert(TypeId::of::<T>(), Arc::new(value));
+        }
     }
 
-    /// Attaches a dense Causal LM inference, hot LoRA/Cartridge, and Model Router service.
-    #[cfg(feature = "train")]
-    #[must_use]
-    pub fn with_causal_lm(mut self, causal_lm: causal_lm::CausalLmService) -> Self {
-        self.causal_lm = Some(causal_lm);
-        self
+    /// Inserts an already-`Arc`-wrapped typed extension value.
+    pub fn insert_extension_arc<T: Send + Sync + 'static>(&self, value: Arc<T>) {
+        if let Ok(mut guard) = self.extensions.write() {
+            guard.insert(TypeId::of::<T>(), value);
+        }
     }
 
-    /// Attaches Qwen4 chat / responses / Anthropic / state / conversation capability state.
-    #[cfg(feature = "qwen4")]
+    /// Looks up a previously inserted typed extension value.
     #[must_use]
-    pub fn with_chat(mut self, chat: qwen4::AppState) -> Self {
-        self.chat = Some(chat);
-        self
-    }
-
-    /// Attaches native Gemma 4 chat and multimodal capability state.
-    #[cfg(feature = "gemma4")]
-    #[must_use]
-    pub fn with_gemma_chat(mut self, gemma_chat: gemma4::Gemma4AppState) -> Self {
-        self.gemma_chat = Some(gemma_chat);
-        self
+    pub fn extension<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        let guard = self.extensions.read().ok()?;
+        guard
+            .get(&TypeId::of::<T>())
+            .and_then(|val| Arc::clone(val).downcast::<T>().ok())
     }
 
     /// Returns a cloned handle to the server's broadcast shutdown signal.
@@ -230,17 +212,11 @@ impl TensaServerState {
         self.shutdown.clone()
     }
 
-    /// Acquires a lifetime guard for a detached background inference task so host shutdown waits
-    /// for its model lease to drop before stopping the watchdog and unloading models.
-    #[cfg(any(
-        feature = "image",
-        feature = "video",
-        feature = "music",
-        feature = "svg"
-    ))]
+    /// Returns a [`host::BackgroundWorkTracker`] that external adapters can use to hold a drain
+    /// guard for detached background tasks.
     #[must_use]
-    pub(crate) fn track_background_work(&self) -> watch::Receiver<()> {
-        self.active_work.subscribe()
+    pub fn work_tracker(&self) -> host::BackgroundWorkTracker {
+        host::BackgroundWorkTracker::new(self.active_work.clone())
     }
 }
 
@@ -284,64 +260,22 @@ pub fn build_unified_router_with_extensions(
         .route("/history", get(routes::list_history))
         .with_state(state.clone());
 
-    #[cfg_attr(not(any(feature = "qwen4", feature = "gemma4")), allow(unused_mut))]
-    let mut max_body_bytes = extensions
+    let max_body_bytes = extensions
         .max_body_bytes
         .map_or(DEFAULT_MAX_BODY_BYTES, |limit| {
             DEFAULT_MAX_BODY_BYTES.max(limit)
         });
 
-    #[cfg(feature = "qwen4")]
-    if let Some(ref chat_state) = state.chat {
-        max_body_bytes = max_body_bytes.max(chat_state.config.load().max_body_bytes);
-        v1 = v1.merge(qwen4::build_proprietary_v1_router(chat_state.clone()));
-    }
-
-    #[cfg(feature = "gemma4")]
-    if let Some(ref gemma_state) = state.gemma_chat {
-        max_body_bytes = max_body_bytes.max(gemma_state.max_body_bytes);
-    }
-
     if chat_dispatch::has_any_chat_backend(&state) {
         v1 = v1.merge(chat_dispatch::build_unified_chat_v1_router(state.clone()));
     }
 
-    #[cfg(feature = "asr")]
-    {
-        v1 = v1.merge(asr::build_asr_v1_router(state.clone()));
-    }
-
-    #[cfg(feature = "tts")]
-    {
-        v1 = v1.merge(tts::build_tts_v1_router(state.clone()));
-    }
-
-    #[cfg(feature = "music")]
-    {
-        v1 = v1.merge(music::build_music_v1_router(state.clone()));
-    }
-
-    #[cfg(feature = "video")]
-    {
-        v1 = v1.merge(video::build_video_v1_router(state.clone()));
-    }
-
-    #[cfg(feature = "image")]
-    {
-        v1 = v1.merge(image::build_image_v1_router(state.clone()));
-    }
-
-    #[cfg(feature = "svg")]
-    {
-        v1 = v1.merge(svg::build_svg_v1_router(state.clone()));
-    }
-
-    #[cfg(feature = "train")]
-    {
-        v1 = v1.merge(train::build_train_v1_router(state.clone()));
-        if state.causal_lm.is_some() {
-            v1 = v1.merge(causal_lm::build_causal_lm_v1_router(state.clone(), false));
-        }
+    if !state.speech_backends.is_empty() {
+        v1 = v1.merge(
+            Router::new()
+                .route("/audio/speech", post(dispatch_speech_backends))
+                .with_state(state.clone()),
+        );
     }
 
     for extra_v1 in extensions.v1_routers {
@@ -374,6 +308,32 @@ pub fn build_unified_router_with_extensions(
     router
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(TraceLayer::new_for_http())
+}
+
+async fn dispatch_speech_backends(
+    axum::extract::State(state): axum::extract::State<TensaServerState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    let model = body.get("model").and_then(serde_json::Value::as_str);
+    let voice = body.get("voice").and_then(serde_json::Value::as_str);
+    let mut best: Option<&Arc<dyn host::SpeechBackend>> = None;
+    for backend in &state.speech_backends {
+        if backend.matches(model, voice)
+            && best.is_none_or(|cur| backend.priority() > cur.priority())
+        {
+            best = Some(backend);
+        }
+    }
+    if let Some(backend) = best {
+        backend.synthesize(headers, body).await
+    } else {
+        routes::api_error(
+            axum::http::StatusCode::NOT_FOUND,
+            "not_found_error",
+            "no speech synthesis backend matched this request",
+        )
+    }
 }
 
 /// Waits for an OS termination signal (`SIGINT` / Ctrl+C, or `SIGTERM` on Unix).

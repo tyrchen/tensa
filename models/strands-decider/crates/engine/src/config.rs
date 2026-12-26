@@ -1,13 +1,13 @@
 //! Strands Decider v2 checkpoint configuration (`config.json` + `decision_config.json`)
-//! built over shared [`gemma4_backbone::config`] (`clade:RFC-135`, `clade:DES-479`).
+//! built over shared [`tensa_gemma4_backbone::config`] (`clade:RFC-135`, `clade:DES-479`).
 
 use std::path::Path;
 
-pub use gemma4_backbone::config::{
+use serde::{Deserialize, Serialize};
+pub use tensa_gemma4_backbone::config::{
     Gemma4RopeParameters, Gemma4TextConfig as Gemma4DeciderTextConfig, Gemma4VisionConfig,
     LayerAttentionType, RopeParams,
 };
-use serde::{Deserialize, Serialize};
 
 use crate::{
     codes::MAX_CODES,

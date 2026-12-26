@@ -2,7 +2,7 @@
 //! (`clade:RFC-129` M1).
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_qwen4_backend::{
     CommandList, DeviceBuffer, HcNormParams, Placement, Qwen4Backend, Qwen4Kernels,
 };
 
@@ -70,8 +70,8 @@ fn run_parallel_branch_smoke<B: Qwen4Backend>(ctx: B) -> Result<(), Box<dyn std:
 
 #[cfg(feature = "cuda")]
 fn run_hc_marlin_fusion_cuda() -> Result<(), Box<dyn std::error::Error>> {
-    use qwen4_rs_backend::QuantWeight;
     use tensa_core::Backend;
+    use tensa_qwen4_backend::QuantWeight;
     let ctx = tensa_cuda::CudaContext::open()?;
     let pipes = Qwen4Kernels::load(&ctx)?;
     if !pipes.has_marlin() {
@@ -209,8 +209,8 @@ fn test_should_execute_parallel_branch_smoke_metal() -> Result<(), Box<dyn std::
 #[test]
 fn test_should_match_metal_2launch_hc_and_fused_lm_head_argmax()
 -> Result<(), Box<dyn std::error::Error>> {
-    use qwen4_rs_backend::{HcMixParams, QuantWeight};
     use tensa_core::Backend;
+    use tensa_qwen4_backend::{HcMixParams, QuantWeight};
 
     let ctx = tensa_metal::MetalContext::open()?;
     let pipes = Qwen4Kernels::load(&ctx)?;

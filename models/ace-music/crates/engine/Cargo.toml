@@ -1,0 +1,51 @@
+[package]
+name = "tensa-ace-music"
+description = "ACE-Music-V1-Flash native Metal/CUDA music generation engine (domain core, Metal/CUDA runtime, Looped Qwen3.5 LM, Flow-Matching DiT, EAR-VAE2 decoder, and streaming pipeline)"
+categories = ["multimedia::audio", "science"]
+keywords = ["tensa", "music", "audio", "metal", "cuda"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
+
+[dependencies]
+arc-swap.workspace = true
+config.workspace = true
+dashmap.workspace = true
+dirs.workspace = true
+half.workspace = true
+realfft.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops.workspace = true
+thiserror.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+typed-builder.workspace = true
+validator.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+tensa-metal-build.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+rstest.workspace = true
+safetensors.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

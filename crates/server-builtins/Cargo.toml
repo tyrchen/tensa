@@ -1,0 +1,199 @@
+[package]
+name = "tensa-server-builtins"
+description = "Internal built-in model family adapters, HTTP routers, and offline discovery detectors for tensa-cli (workspace-only)"
+publish = false
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+gemma4 = [
+    "dep:tensa-gemma4",
+    "dep:uuid",
+]
+qwen4 = [
+    "dep:anyhow",
+    "dep:arc-swap",
+    "dep:blake3",
+    "dep:flume",
+    "dep:governor",
+    "dep:rusqlite",
+    "dep:secrecy",
+    "dep:tensa-qwen4",
+    "dep:tracing-subscriber",
+    "dep:uuid",
+]
+asr = [
+    "dep:base64",
+    "dep:tensa-cohere-asr",
+]
+tts = [
+    "dep:base64",
+    "dep:tensa-voxcpm",
+]
+indextts = [
+    "tts",
+    "dep:secrecy",
+    "dep:tempfile",
+    "dep:tensa-index-tts",
+]
+music = [
+    "dep:tensa-ace-music",
+]
+video = [
+    "dep:base64",
+    "dep:image",
+    "dep:tempfile",
+    "dep:tensa-ltx",
+    "dep:tensa-wan",
+]
+image = [
+    "dep:base64",
+    "dep:tensa-flux-schnell",
+]
+svg = [
+    "dep:base64",
+    "dep:tensa-unlimited-svg",
+]
+realtime = [
+    "tts",
+    "dep:tensa-fish-realtime",
+    "dep:uuid",
+]
+decide = [
+    "dep:tensa-strands-decider",
+]
+embed = [
+    "dep:base64",
+    "dep:tensa-embedding-gemma2",
+]
+hf_io = [
+    "dep:anyhow",
+    "dep:base64",
+    "dep:reqwest",
+    "dep:secrecy",
+    "dep:sha2",
+    "dep:url",
+]
+train = [
+    "hf_io",
+    "dep:blake3",
+    "dep:dashmap",
+    "dep:dirs",
+    "dep:rusqlite",
+    "dep:tensa-lm-train",
+    "dep:tensa-ops",
+    "dep:uuid",
+]
+cuda = [
+    "tensa/cuda",
+    "tensa-server/cuda",
+    "tensa-lm-train?/cuda",
+    "tensa-ops?/cuda",
+    "tensa-qwen4?/cuda",
+    "tensa-gemma4?/cuda",
+    "tensa-cohere-asr?/cuda",
+    "tensa-voxcpm?/cuda",
+    "tensa-index-tts?/cuda",
+    "tensa-ace-music?/cuda",
+    "tensa-ltx?/cuda",
+    "tensa-flux-schnell?/cuda",
+    "tensa-unlimited-svg?/cuda",
+    "tensa-fish-realtime?/cuda",
+    "tensa-strands-decider?/cuda",
+    "tensa-embedding-gemma2?/cuda",
+    "tensa-wan?/cuda",
+]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+arc-swap = { workspace = true, optional = true }
+async-trait.workspace = true
+axum.workspace = true
+base64 = { workspace = true, optional = true }
+blake3 = { workspace = true, optional = true }
+dashmap = { workspace = true, optional = true }
+dirs = { workspace = true, optional = true }
+flume = { workspace = true, optional = true }
+futures-util.workspace = true
+governor = { workspace = true, optional = true }
+image = { workspace = true, optional = true }
+mime_guess.workspace = true
+reqwest = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+secrecy = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = { workspace = true, optional = true }
+tensa.workspace = true
+tensa-ace-music = { workspace = true, optional = true }
+tensa-cohere-asr = { workspace = true, optional = true }
+tensa-core.workspace = true
+tensa-embedding-gemma2 = { workspace = true, optional = true }
+tensa-fish-realtime = { workspace = true, optional = true }
+tensa-flux-schnell = { workspace = true, optional = true }
+tensa-gemma4 = { workspace = true, optional = true }
+tensa-index-tts = { workspace = true, optional = true }
+tensa-lm-train = { workspace = true, optional = true }
+tensa-ltx = { workspace = true, optional = true }
+tensa-ops = { workspace = true, optional = true }
+tensa-qwen4 = { workspace = true, optional = true }
+tensa-runtime.workspace = true
+tensa-server.workspace = true
+tensa-strands-decider = { workspace = true, optional = true }
+tensa-unlimited-svg = { workspace = true, optional = true }
+tensa-voxcpm = { workspace = true, optional = true }
+tensa-wan = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+url = { workspace = true, optional = true }
+uuid = { workspace = true, optional = true }
+
+[dev-dependencies]
+anyhow.workspace = true
+half.workspace = true
+safetensors.workspace = true
+tempfile = "3.27.0"
+tokenizers.workspace = true
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true
+
+[[test]]
+name = "qwen4_api_integration"
+required-features = ["qwen4"]
+
+[[test]]
+name = "gemma4_chat_dispatch"
+required-features = ["gemma4"]
+
+[[test]]
+name = "on_demand_chat"
+required-features = ["qwen4"]
+
+[[test]]
+name = "train_api_integration"
+required-features = ["train"]
+
+[[example]]
+name = "multi_agent_bench"
+required-features = ["qwen4"]
+
+[[example]]
+name = "host_minimal_gemma4"
+required-features = ["gemma4"]
+
+[[example]]
+name = "host_multi_model_auth"
+required-features = ["qwen4", "gemma4"]

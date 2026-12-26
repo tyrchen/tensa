@@ -20,7 +20,7 @@ use tokio::{
 
 use super::{
     AcquireOptions, HostBuilder, HostError, MetricsSnapshot, ModelSnapshot, RuntimeEvent,
-    RuntimeStatus, ShutdownSignal, metrics::Registry,
+    RuntimeStatus, ShutdownHook, ShutdownSignal, metrics::Registry,
 };
 use crate::GRACEFUL_DRAIN_TIMEOUT;
 
@@ -96,19 +96,27 @@ impl HostControl {
     }
 }
 
-// Upgraded WebSockets outlive their HTTP request and Axum's graceful drain.
-#[cfg(feature = "realtime")]
+/// Lifecycle guard injected into upgraded HTTP / WebSocket request extensions so
+/// [`TensaHost::shutdown`] waits for long-lived upgraded sessions to terminate cleanly.
 #[derive(Debug, Clone)]
-pub(crate) struct UpgradeGuard {
-    pub(crate) signal: ShutdownSignal,
+pub struct UpgradeGuard {
+    /// Broadcast shutdown signal notified when the host starts shutting down.
+    pub signal: ShutdownSignal,
     _active: watch::Receiver<()>,
+}
+
+impl UpgradeGuard {
+    /// Returns the shared shutdown signal for this upgraded session.
+    #[must_use]
+    pub fn shutdown_signal(&self) -> &ShutdownSignal {
+        &self.signal
+    }
 }
 
 async fn guard_request(State(control): State<HostControl>, req: Request, next: Next) -> Response {
     let Ok(guard) = control.begin() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    #[cfg(feature = "realtime")]
     let req = {
         let mut req = req;
         if req.headers().contains_key(header::UPGRADE)
@@ -155,10 +163,7 @@ pub(super) struct HostParts {
     pub signal: ShutdownSignal,
     pub capabilities: Vec<String>,
     pub metrics: Registry,
-    #[cfg(feature = "train")]
-    pub train: crate::train::TrainSessionManager,
-    #[cfg(feature = "train")]
-    pub causal_lms: Vec<crate::causal_lm::CausalLmService>,
+    pub shutdown_hooks: Vec<Box<dyn ShutdownHook>>,
 }
 
 /// Owns the shared runtime, router and idle watchdog. Drop requests cancellation
@@ -170,10 +175,7 @@ pub struct TensaHost {
     jobs: JobManager,
     capabilities: Vec<String>,
     watchdog: Option<WatchdogHandle>,
-    #[cfg(feature = "train")]
-    train: crate::train::TrainSessionManager,
-    #[cfg(feature = "train")]
-    causal_lms: Vec<crate::causal_lm::CausalLmService>,
+    shutdown_hooks: Vec<Box<dyn ShutdownHook>>,
 }
 
 impl TensaHost {
@@ -200,10 +202,7 @@ impl TensaHost {
             jobs: parts.jobs,
             capabilities: parts.capabilities,
             watchdog,
-            #[cfg(feature = "train")]
-            train: parts.train,
-            #[cfg(feature = "train")]
-            causal_lms: parts.causal_lms,
+            shutdown_hooks: parts.shutdown_hooks,
         }
     }
 
@@ -286,21 +285,16 @@ impl TensaHost {
         let drain = timeout(GRACEFUL_DRAIN_TIMEOUT, self.control.active.closed())
             .await
             .map_err(|_| HostError::ShutdownTimeout("active connections and requests"));
-        #[cfg(feature = "train")]
-        let standalone = {
-            let train = self.train.clone();
-            let causal_lms = std::mem::take(&mut self.causal_lms);
-            timeout(Duration::from_secs(3), async move {
-                train.shutdown_all().await;
-                for lm in causal_lms {
-                    lm.shutdown().await;
-                }
-            })
-            .await
-            .map_err(|_| HostError::ShutdownTimeout("standalone services"))
-        };
-        #[cfg(not(feature = "train"))]
-        let standalone: Result<(), HostError> = Ok(());
+        let hooks = std::mem::take(&mut self.shutdown_hooks);
+        let standalone = timeout(Duration::from_secs(3), async move {
+            // Run adapter shutdown hooks in LIFO (reverse registration) order.
+            for hook in hooks.into_iter().rev() {
+                tracing::debug!(hook = hook.name(), "running adapter shutdown hook");
+                hook.shutdown().await;
+            }
+        })
+        .await
+        .map_err(|_| HostError::ShutdownTimeout("standalone services"));
         let stop = if let Some(watchdog) = self.watchdog.take() {
             timeout(Duration::from_secs(2), watchdog.try_stop())
                 .await
@@ -332,7 +326,7 @@ impl Drop for TensaHost {
     }
 }
 
-#[cfg(all(test, feature = "realtime", target_os = "macos"))]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use std::sync::Arc;
 

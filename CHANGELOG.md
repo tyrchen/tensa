@@ -2,9 +2,33 @@
 
 All notable changes to `tensa` are documented in this file.
 
-## [Unreleased]
+## [0.13.0] - 2026-12-26
 
-### Fixed — JIT Fused Kernels
+Major architectural release inverting `tensa-server` into a zero-model-dependency pure plugin host kernel (publishing `tensa-server` as the 21st public platform crate on crates.io), consolidating all fragmented model families into unified `tensa-*` crates (reducing the workspace from **67 → 42 crates**), and unifying all workspace crates onto `version.workspace = true` (`clade:RFC-157`, `clade:DES-522`), together with CUDA JIT ABI & LogSumExp race fixes (`#206`) and expanded native audio training primitives (`#207`).
+
+### Changed — Pure-Host `tensa-server` Kernel & `tensa-server-builtins`
+- **Zero-Model `tensa-server` (`crates/server`)**:
+  - Removed all `models/*` dependencies from `tensa-server`; `tensa-server` now depends solely on the published core platform crates (`tensa`, `tensa-core`, `tensa-runtime`) and exposes `default = []` + `cuda = ["tensa/cuda"]`.
+  - Added strongly-typed host extension & adapter contracts (`crates/server/src/host/adapter.rs`, `crates/server/src/host/security.rs`): `ModelAdapter`, `CapabilityGroup`, `HostRegistrationContext`, `AdapterRegistration`, `ChatBackend`, `ChatBackendRegistration`, `SpeechBackend`, `RequestGuard`, `MetricsSource`, `HealthContributor`, `ShutdownHook` (LIFO drain + rollback on registration failure), `CheckpointDetector` (pluggable `HfCache` discovery), `HostAuthPolicy`, and `HostRateLimitPolicy`.
+  - Added `tensa-server` to `make publish-crates` and `make check-crate-metadata` (**21 published platform crates**), verified with standalone `cargo package -p tensa-server --locked`.
+- **Workspace-Only Built-In Adapters (`crates/server-builtins`, `publish = false`)**:
+  - Relocated all 11 built-in model adapters, HTTP/SSE/WebSocket routers, offline discovery detectors, `/v1/train/sessions/*` training routes, and model integration tests into `tensa-server-builtins` consumed by `tensa-cli`.
+
+### Changed — Model Family Consolidation & Unified `tensa-*` Naming (67 → 42 Crates)
+- **Consolidated 9 Multi-Crate Model Families into Unified `tensa-*` Crates**:
+  - `tensa-ace-music` (6 → 1), `tensa-ltx` (6 → 1), `tensa-wan` (5 → 1), `tensa-fish-realtime` (4 → 1).
+  - `tensa-cohere-asr` (3 → 1), `tensa-index-tts` (3 → 1, eliminating the reverse `director` dev-dependency), `tensa-unlimited-svg` (3 → 1).
+  - `tensa-voxcpm` (`metal-runtime` + `core` → 1) + isolated `#![allow(unsafe_code)]` macOS AudioToolbox FFI crate `tensa-voxcpm-au-timepitch` (preserving root `#![forbid(unsafe_code)]` on `tensa-voxcpm`).
+  - `tensa-qwen4` (`core` + `tokenizer` + `engine` → 1) + shared `tensa-qwen4-backend` (reused by `tensa-fish-realtime`); workspace-only `qwen4-rs-conformance` & `qwen4-rs-reference` marked `publish = false`.
+- **Unified Remaining Model Crates to `tensa-*` & Workspace Versioning**:
+  - Renamed `gemma4-backbone` → `tensa-gemma4-backbone`, `gemma4-rs` → `tensa-gemma4`, `strands-decider` → `tensa-strands-decider`, `embedding-gemma2` → `tensa-embedding-gemma2`, and `flux-schnell-core` → `tensa-flux-schnell`.
+  - Unified all 42 workspace member crates onto `version.workspace = true`, marked internal crates (`tensa-cli`, `tensa-conformance`, `tensa-server-builtins`, `qwen4-rs-conformance`, `qwen4-rs-reference`) with `publish = false`, and synchronized `deny.toml`, `Makefile`, CI workflows, and `docs/guides/architecture.md`.
+
+### Added — Native Audio Training Primitives & Zero-Sync GPU Ops (`#207`)
+- **`tensa-audio-train`**: Added `Vocos24k` vocoder, optimal-transport CFM (`cfm.rs`), and `WeSpeaker` speaker encoder modules (now depending on `tensa-nn`, `tensa-autograd`, `tensa-tensor`, and `tensa-ops`).
+- **`tensa-tensor`, `tensa-data`, `tensa-ops`**: Added zero-sync GPU `cat`/`pad`, expanded Lance column decoding, and fixed CUDA audio kernel ABI.
+
+### Fixed — JIT Fused Kernels (`#206`)
 - **CUDA launch ABI**: JIT-fused CUDA kernels declared one leading `uint3` parameter while the runtime passes two, so every buffer and uniform was read from the wrong slot. The emitter and the runtime now share one definition (`tensa_core::CUDA_LAUNCH_PARAMS` / `cuda_launch_args`).
 - **`INFINITY` under NVRTC**: fused `Max` and `LogSumExp` reductions used `INFINITY`, which NVRTC does not define; the generated source now defines it.
 - **`LogSumExp` shared-memory race**: fused CUDA and Metal `LogSumExp` kernels reused `sg_buf[0]` to broadcast `row_max` before pass 2 overwrote `sg_buf[sg]` without an intervening barrier; `row_max` now uses its own shared/threadgroup scalar.

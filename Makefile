@@ -2,19 +2,19 @@ build:
 	@cargo build --workspace
 
 bench-quant:
-	@cargo run --release -p qwen4-rs-backend --example m0_quant_bench
+	@cargo run --release -p tensa-qwen4-backend --example m0_quant_bench
 
 bench-ops:
-	@cargo run --release -p qwen4-rs-backend --example m1_ops_bench
+	@cargo run --release -p tensa-qwen4-backend --example m1_ops_bench
 
 bench-kernels:
-	@cargo run --release -p qwen4-rs-engine --example m4_decode_kernels_bench
+	@cargo run --release -p tensa-qwen4 --example m4_decode_kernels_bench
 
 bench-decode:
-	@cargo run --release -p qwen4-rs-engine --example m2_greedy_decode -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(MAX_TOKENS),256)
+	@cargo run --release -p tensa-qwen4 --example m2_greedy_decode -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(MAX_TOKENS),256)
 
 bench-mtp:
-	@cargo run --release -p qwen4-rs-engine --example m3_mtp_shootout -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(K),2)
+	@cargo run --release -p tensa-qwen4 --example m3_mtp_shootout -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(K),2)
 
 bench-metal-shootout:
 	@python3 benchmarks/run_metal_shootout.py
@@ -23,11 +23,11 @@ bench-cuda-shootout:
 	@python3 benchmarks/run_cuda_shootout.py $(CUDA_BENCH_ARGS)
 
 golden-check:
-	@QWEN4_MODEL_DIR=$(MODEL_DIR) cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1
+	@QWEN4_MODEL_DIR=$(MODEL_DIR) cargo test --release -p tensa-qwen4 --test golden_greedy -- --ignored --test-threads=1
 
 golden-record:
 	@QWEN4_MODEL_DIR=$(MODEL_DIR) QWEN4_TOKENIZER_JSON=$(TOKENIZER_JSON) QWEN4_GOLDEN_RECORD=1 \
-		cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1
+		cargo test --release -p tensa-qwen4 --test golden_greedy -- --ignored --test-threads=1
 
 web-install:
 	@cd apps/studio && pnpm install
@@ -194,17 +194,17 @@ cuda-sync:
 	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "mkdir -p $(CUDA_SRC_DIR) && cd $(CUDA_SRC_DIR) && find . -path ./target -prune -o -type f -print0 | xargs -0 rm -f && tar -xzf $(CUDA_SRC_DIR).tgz && echo CUDA_SYNC_OK"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 600
 
 cuda-test: cuda-sync
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-backend --features cuda -- --include-ignored --test-threads=1 $(CUDA_TEST_ARGS) 2>&1 | grep -v Compiling | tail -150"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo test --release -p tensa-qwen4-backend --features cuda -- --include-ignored --test-threads=1 $(CUDA_TEST_ARGS) 2>&1 | grep -v Compiling | tail -150"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
 
 cuda-bench-kernels: cuda-sync
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo run --release -p qwen4-rs-engine --example m4_decode_kernels_bench 2>&1 | grep -v Compiling | tail -40"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && $$HOME/.cargo/bin/cargo run --release -p tensa-qwen4 --example m4_decode_kernels_bench 2>&1 | grep -v Compiling | tail -40"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
 
 cuda-golden-record: cuda-sync
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && QWEN4_MODEL_DIR=$(CUDA_MODEL_DIR) QWEN4_TOKENIZER_JSON=$(CUDA_TOKENIZER_JSON) QWEN4_GOLDEN_RECORD=1 $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1 2>&1 | grep -v Compiling | tail -30"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && QWEN4_MODEL_DIR=$(CUDA_MODEL_DIR) QWEN4_TOKENIZER_JSON=$(CUDA_TOKENIZER_JSON) QWEN4_GOLDEN_RECORD=1 $$HOME/.cargo/bin/cargo test --release -p tensa-qwen4 --test golden_greedy -- --ignored --test-threads=1 2>&1 | grep -v Compiling | tail -30"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
 	@colab download -s $(CUDA_SESSION) $(CUDA_SRC_DIR)/crates/engine/tests/fixtures/golden_greedy_oq4e_mtp_cuda.json crates/engine/tests/fixtures/golden_greedy_oq4e_mtp_cuda.json
 
 cuda-golden-check: cuda-sync
-	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && QWEN4_MODEL_DIR=$(CUDA_MODEL_DIR) RUST_LOG=info $$HOME/.cargo/bin/cargo test --release -p qwen4-rs-engine --test golden_greedy -- --ignored --test-threads=1 --nocapture 2>&1 | grep -v Compiling | tail -60"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
+	@printf 'import subprocess\nr = subprocess.run(["bash", "-c", "cd $(CUDA_SRC_DIR) && QWEN4_MODEL_DIR=$(CUDA_MODEL_DIR) RUST_LOG=info $$HOME/.cargo/bin/cargo test --release -p tensa-qwen4 --test golden_greedy -- --ignored --test-threads=1 --nocapture 2>&1 | grep -v Compiling | tail -60"], capture_output=True, text=True)\nprint(r.stdout + r.stderr)\n' | colab exec -s $(CUDA_SESSION) --timeout 3600
 
 check:
 	@cargo check --workspace --all-targets --all-features
@@ -264,15 +264,15 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Publish the 20 core platform crates in strict topological order.
-# `tensa-server` and model family crates are kept out of bulk crates.io publishing
-# until the pure-host plugin split and model-family consolidation land.
+# Publish the 21 core platform crates (including the pure-host `tensa-server` kernel)
+# in strict topological order (`clade:RFC-157`). Consolidated `tensa-*` model family crates
+# can be added selectively on demand without coupling `tensa-server` to any model engine.
 crates = [
     "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
     "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-qwen3", "tensa-qwen3-asr",
     "tensa-tensor", "tensa-autograd", "tensa-nn", "tensa-graph",
     "tensa-optim", "tensa-import", "tensa-audio-train", "tensa-vision-train",
-    "tensa-lm-train", "tensa",
+    "tensa-lm-train", "tensa", "tensa-server",
 ]
 
 metadata = json.loads(subprocess.check_output(

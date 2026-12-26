@@ -12,13 +12,13 @@ pub use engine::{
     Gemma4ChatModel, GenerationOptions, GenerationProgress, GenerationResult, ToolCallRecord,
 };
 pub use error::{Error, Result};
-pub use gemma4_backbone::{
-    BaseQuantMode, Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, LoadOptions,
-};
 pub use prompt::{
     ChatContent, ChatMessage, ContentPart, MAX_CONTEXT_TOKENS, MAX_IMAGE_CHARS, MAX_IMAGES,
     MAX_TOOLS, PreparedPrompt, ToolDefinition, append_plain_tokens, prepare_chat_prompt,
     prepare_completion_prompt, push_native_value, special_token_id,
+};
+pub use tensa_gemma4_backbone::{
+    BaseQuantMode, Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, LoadOptions,
 };
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]

@@ -1,0 +1,238 @@
+//! Built-in model family adapters, HTTP routers, and offline checkpoint detectors for
+//! `tensa-server` (`clade:RFC-157`, `clade:DES-522`).
+//!
+//! This workspace-only (`publish = false`) crate aggregates all 11 built-in model families for
+//! `tensa-cli` and integration tests, keeping `tensa-server` itself a zero-model-dependency host
+//! kernel.
+#![forbid(unsafe_code)]
+
+#[cfg(feature = "asr")]
+pub mod asr;
+#[cfg(feature = "train")]
+pub mod causal_lm;
+#[cfg(any(feature = "qwen4", feature = "gemma4", feature = "train"))]
+pub mod chat_bridges;
+#[cfg(feature = "decide")]
+pub mod decide;
+pub mod detectors;
+#[cfg(feature = "embed")]
+pub mod embed;
+#[cfg(feature = "gemma4")]
+pub mod gemma4;
+#[cfg(feature = "hf_io")]
+pub mod hf_hub;
+#[cfg(feature = "image")]
+pub mod image;
+#[cfg(feature = "indextts")]
+pub mod indextts;
+#[cfg(feature = "music")]
+pub mod music;
+#[cfg(feature = "qwen4")]
+pub mod qwen4;
+#[cfg(feature = "realtime")]
+pub mod realtime;
+#[doc(hidden)]
+pub mod serve;
+#[cfg(feature = "svg")]
+pub mod svg;
+#[cfg(feature = "train")]
+pub mod train;
+#[cfg(feature = "tts")]
+pub mod tts;
+#[cfg(feature = "train")]
+pub mod universal_train;
+#[cfg(feature = "video")]
+pub mod video;
+
+pub mod adapters;
+
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "asr",
+    feature = "tts",
+    feature = "music",
+    feature = "video",
+    feature = "image",
+    feature = "svg",
+    feature = "train"
+))]
+use std::sync::Arc;
+
+pub use adapters::*;
+use axum::Router;
+pub use detectors::{ACE_MUSIC_REQUIRED_FILES, all_detectors, hf_cache};
+use tensa_server::{RouterExtensions, TensaServerState, build_unified_router_with_extensions};
+
+/// Extension helpers attaching built-in model states onto a pure [`TensaServerState`].
+pub trait TensaServerStateExt: Sized {
+    /// Attaches Qwen4 chat, health, metrics, and request-guard state.
+    #[cfg(feature = "qwen4")]
+    #[must_use]
+    fn with_chat(self, chat: qwen4::AppState) -> Self;
+
+    /// Attaches native Gemma 4 chat and metrics state.
+    #[cfg(feature = "gemma4")]
+    #[must_use]
+    fn with_gemma_chat(self, gemma_chat: gemma4::Gemma4AppState) -> Self;
+
+    /// Attaches a custom interactive training session manager configuration.
+    #[cfg(feature = "train")]
+    #[must_use]
+    fn with_train(self, train: train::TrainSessionManager) -> Self;
+
+    /// Attaches a standalone dense Causal LM service.
+    #[cfg(feature = "train")]
+    #[must_use]
+    fn with_causal_lm(self, causal_lm: causal_lm::CausalLmService) -> Self;
+}
+
+impl TensaServerStateExt for TensaServerState {
+    #[cfg(feature = "qwen4")]
+    fn with_chat(mut self, chat: qwen4::AppState) -> Self {
+        let app = Arc::new(chat);
+        self.insert_extension_arc(Arc::clone(&app));
+        let backend = Arc::new(chat_bridges::Qwen4ChatBackend::new(Arc::clone(&app)));
+        self.chat_backends.push(backend);
+        self.health_contributors
+            .push(Arc::new(chat_bridges::Qwen4HealthContributor::new(
+                Arc::clone(&app),
+            )));
+        self.request_guards
+            .push(Arc::new(chat_bridges::Qwen4RequestGuard::new(app)));
+        self
+    }
+
+    #[cfg(feature = "gemma4")]
+    fn with_gemma_chat(mut self, gemma_chat: gemma4::Gemma4AppState) -> Self {
+        let app = Arc::new(gemma_chat);
+        self.insert_extension_arc(Arc::clone(&app));
+        self.chat_backends
+            .push(Arc::new(chat_bridges::Gemma4ChatBackend::new(app)));
+        self
+    }
+
+    #[cfg(feature = "train")]
+    fn with_train(self, train: train::TrainSessionManager) -> Self {
+        self.insert_extension(train);
+        self
+    }
+
+    #[cfg(feature = "train")]
+    fn with_causal_lm(mut self, causal_lm: causal_lm::CausalLmService) -> Self {
+        let svc = Arc::new(causal_lm);
+        self.insert_extension_arc(Arc::clone(&svc));
+        self.chat_backends
+            .push(Arc::new(chat_bridges::CausalLmChatBackend::new(svc)));
+        self
+    }
+}
+
+/// Returns the [`train::TrainSessionManager`] attached to `state`, lazily inserting a default
+/// instance on first use so standalone router tests behave identically to before.
+#[cfg(feature = "train")]
+#[must_use]
+pub fn train_manager(state: &TensaServerState) -> Arc<train::TrainSessionManager> {
+    if let Some(mgr) = state.extension::<train::TrainSessionManager>() {
+        return mgr;
+    }
+    let mgr = Arc::new(train::TrainSessionManager::default());
+    state.insert_extension_arc(Arc::clone(&mgr));
+    mgr
+}
+
+/// Returns the attached [`causal_lm::CausalLmService`] if present on `state`.
+#[cfg(feature = "train")]
+#[must_use]
+pub fn causal_lm_service(state: &TensaServerState) -> Option<Arc<causal_lm::CausalLmService>> {
+    state.extension::<causal_lm::CausalLmService>()
+}
+
+/// Builds a full platform router with all compiled built-in capability sub-routers mounted.
+///
+/// Mirrors the pre-split `tensa_server::build_unified_router_with_extensions` convenience for
+/// direct router construction in tests and daemon compatibility mode.
+pub fn build_full_platform_router(
+    state: TensaServerState,
+    mut extensions: RouterExtensions,
+    studio_fallback: Option<Router>,
+) -> Router {
+    #[cfg(feature = "qwen4")]
+    if let Some(chat_state) = state.extension::<qwen4::AppState>() {
+        let limit = chat_state.config.load().max_body_bytes;
+        extensions.max_body_bytes = Some(
+            extensions
+                .max_body_bytes
+                .map_or(limit, |cur| cur.max(limit)),
+        );
+        extensions
+            .v1_routers
+            .push(qwen4::build_proprietary_v1_router(
+                chat_state.as_ref().clone(),
+            ));
+    }
+
+    #[cfg(feature = "gemma4")]
+    if let Some(gemma_state) = state.extension::<gemma4::Gemma4AppState>() {
+        let limit = gemma_state.max_body_bytes;
+        extensions.max_body_bytes = Some(
+            extensions
+                .max_body_bytes
+                .map_or(limit, |cur| cur.max(limit)),
+        );
+    }
+
+    #[cfg(feature = "asr")]
+    extensions
+        .v1_routers
+        .push(asr::build_asr_v1_router(state.clone()));
+
+    #[cfg(feature = "tts")]
+    extensions
+        .v1_routers
+        .push(tts::build_tts_v1_router(state.clone()));
+
+    #[cfg(feature = "music")]
+    extensions
+        .v1_routers
+        .push(music::build_music_v1_router(state.clone()));
+
+    #[cfg(feature = "video")]
+    extensions
+        .v1_routers
+        .push(video::build_video_v1_router(state.clone()));
+
+    #[cfg(feature = "image")]
+    extensions
+        .v1_routers
+        .push(image::build_image_v1_router(state.clone()));
+
+    #[cfg(feature = "svg")]
+    extensions
+        .v1_routers
+        .push(svg::build_svg_v1_router(state.clone()));
+
+    #[cfg(feature = "train")]
+    {
+        extensions
+            .v1_routers
+            .push(train::build_train_v1_router(state.clone()));
+        if causal_lm_service(&state).is_some() {
+            extensions
+                .v1_routers
+                .push(causal_lm::build_causal_lm_v1_router(state.clone(), false));
+        }
+    }
+
+    build_unified_router_with_extensions(state, extensions, studio_fallback)
+}
+
+/// Convenience alias mirroring the pre-split `build_platform_router` for direct router tests.
+pub fn build_platform_router(state: TensaServerState) -> Router {
+    build_full_platform_router(state, RouterExtensions::default(), None)
+}
+
+/// Convenience alias mirroring the pre-split `build_unified_router` for direct router tests.
+pub fn build_unified_router(state: TensaServerState, studio_fallback: Option<Router>) -> Router {
+    build_full_platform_router(state, RouterExtensions::default(), studio_fallback)
+}

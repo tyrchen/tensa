@@ -1,15 +1,14 @@
 //! Structured snapshots independent of HTTP and the lifetime of the router.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-use super::{ModelSnapshot, RouteGroup};
-use crate::TensaServerState;
+use super::{MetricsSource, ModelSnapshot};
 
 /// Live readings keyed by canonical checkpoint ID. Aliases never add rows.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct MetricsSnapshot {
-    /// Managed checkpoints, including custom loaders, and standalone Causal LM services.
+    /// Managed checkpoints, including custom loaders, and standalone services.
     pub checkpoints: BTreeMap<String, CheckpointMetrics>,
 }
 
@@ -21,7 +20,7 @@ pub struct CheckpointMetrics {
     pub family: String,
     /// Residency, allocated bytes, load count and active leases. Absent for standalone services.
     pub runtime: Option<ModelSnapshot>,
-    /// Inference counters for built-in Qwen 4 and Gemma 4 checkpoints.
+    /// Optional inference counters reported by the checkpoint's [`MetricsSource`].
     pub chat: Option<ChatMetrics>,
 }
 
@@ -53,44 +52,24 @@ pub struct ChatMetrics {
     pub decode_tokens_per_second: f64,
 }
 
-// Retain just the counters. Keeping the routing catalog here would keep standalone
-// workers, conversation stores and tokenizer state alive after host shutdown.
+// Retain only lightweight MetricsSource handles. Keeping routers or engines here would keep
+// standalone workers, conversation stores, and tokenizer state alive after host shutdown.
 #[derive(Debug, Default)]
 pub(super) struct Registry {
-    #[cfg(any(feature = "qwen4", feature = "gemma4"))]
-    chat: BTreeMap<String, std::sync::Arc<crate::chat_metrics::ChatCounters>>,
-    standalone: Vec<String>,
+    sources: BTreeMap<String, Arc<dyn MetricsSource>>,
 }
 
 impl Registry {
-    pub fn record(&mut self, id: &str, group: Option<RouteGroup>, state: &TensaServerState) {
-        let _ = state;
-        match group {
-            #[cfg(feature = "qwen4")]
-            Some(RouteGroup::Qwen4) => {
-                if let Some(qwen) = &state.chat {
-                    self.chat.insert(id.into(), qwen.metrics.counters.clone());
-                }
-            }
-            #[cfg(feature = "gemma4")]
-            Some(RouteGroup::Gemma4) => {
-                if let Some(gemma) = &state.gemma_chat {
-                    self.chat.insert(id.into(), gemma.metrics.counters.clone());
-                }
-            }
-            Some(RouteGroup::CausalLm) => self.standalone.push(id.into()),
-            _ => {}
-        }
+    pub fn record_source(&mut self, source: Arc<dyn MetricsSource>) {
+        self.sources
+            .insert(source.checkpoint_id().to_owned(), source);
     }
 
     pub fn snapshot(&self, models: Vec<ModelSnapshot>) -> MetricsSnapshot {
         let mut checkpoints = BTreeMap::new();
         for model in models {
             let id = &model.descriptor.id;
-            #[cfg(any(feature = "qwen4", feature = "gemma4"))]
-            let chat = self.chat.get(id).map(|c| c.snapshot());
-            #[cfg(not(any(feature = "qwen4", feature = "gemma4")))]
-            let chat = None;
+            let chat = self.sources.get(id).and_then(|src| src.chat_metrics());
             checkpoints.insert(
                 id.clone(),
                 CheckpointMetrics {
@@ -100,15 +79,16 @@ impl Registry {
                 },
             );
         }
-        for id in &self.standalone {
-            checkpoints.insert(
-                id.clone(),
-                CheckpointMetrics {
-                    family: "causal_lm".into(),
-                    runtime: None,
-                    chat: None,
-                },
-            );
+        for (id, source) in &self.sources {
+            if source.is_standalone() {
+                checkpoints
+                    .entry(id.clone())
+                    .or_insert_with(|| CheckpointMetrics {
+                        family: source.family().to_owned(),
+                        runtime: None,
+                        chat: source.chat_metrics(),
+                    });
+            }
         }
         MetricsSnapshot { checkpoints }
     }

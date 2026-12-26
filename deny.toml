@@ -130,163 +130,9 @@ exceptions = [
 #]
 
 # BEGIN MITNC-1.0 WORKSPACE CLARIFY
-[[licenses.clarify]]
-crate = "ace-music-decoder"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ace-music-dit"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ace-music-lm"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ace-music-metal-runtime"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ace-music-pipeline"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ace-music-rs-core"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "cohere-transcribe"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "cohere-transcribe-core"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "cohere-transcribe-metal-runtime"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "fish-atd"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "fish-audio-encoder"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "fish-duplex"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "fish-thinker"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "embedding-gemma2"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "tensa-qwen3"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "tensa-qwen3-asr"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "flux-schnell-core"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "gemma4-backbone"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "gemma4-rs"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "index-tts-metal-runtime"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "index-tts-rs-core"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "index-tts-rs-director"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ltx-core"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ltx-dit"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ltx-gemma"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ltx-metal-runtime"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ltx-pipeline"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "ltx-vae"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "qwen4-rs-backend"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
 crate = "qwen4-rs-conformance"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "qwen4-rs-core"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "qwen4-rs-engine"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
@@ -296,34 +142,14 @@ expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
-crate = "qwen4-rs-tokenizer"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "strands-decider"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
 crate = "tensa"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
-crate = "tensa-cli"
+crate = "tensa-ace-music"
 expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "tensa-conformance"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "tensa-core"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
 crate = "tensa-audio-train"
@@ -336,27 +162,22 @@ expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
-crate = "tensa-data"
+crate = "tensa-cli"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
-crate = "tensa-graph"
+crate = "tensa-cohere-asr"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-conformance"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
-crate = "tensa-nn"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "tensa-optim"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "tensa-tensor"
+crate = "tensa-core"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
@@ -371,7 +192,37 @@ expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
-crate = "tensa-lm-train"
+crate = "tensa-data"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-embedding-gemma2"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-fish-realtime"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-flux-schnell"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-gemma4"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-gemma4-backbone"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-graph"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
@@ -379,6 +230,21 @@ license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 crate = "tensa-import"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-index-tts"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-lm-train"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-ltx"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
 crate = "tensa-metal"
@@ -391,9 +257,39 @@ expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
+crate = "tensa-nn"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
 crate = "tensa-ops"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-optim"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-qwen3"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-qwen3-asr"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-qwen4"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-qwen4-backend"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
 crate = "tensa-runtime"
@@ -406,62 +302,42 @@ expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
+crate = "tensa-server-builtins"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-strands-decider"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-tensor"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
+crate = "tensa-unlimited-svg"
+expression = "LicenseRef-MITNC-1.0"
+license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
+
+[[licenses.clarify]]
 crate = "tensa-vision-train"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
-crate = "unlimited-svg"
+crate = "tensa-voxcpm"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
-crate = "unlimited-svg-core"
+crate = "tensa-voxcpm-au-timepitch"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 
 [[licenses.clarify]]
-crate = "unlimited-svg-metal-runtime"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "voxcpm-au-timepitch"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "voxcpm-metal-runtime"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "voxcpm-rs-core"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "wan-core"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "wan-dit"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "wan-pipeline"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "wan-umt5"
-expression = "LicenseRef-MITNC-1.0"
-license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
-
-[[licenses.clarify]]
-crate = "wan-vae"
+crate = "tensa-wan"
 expression = "LicenseRef-MITNC-1.0"
 license-files = [{ path = "../../../../LICENSE", hash = 0x82b5cd93 }]
 

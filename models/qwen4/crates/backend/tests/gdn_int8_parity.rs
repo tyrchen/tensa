@@ -8,7 +8,7 @@
 //! 3. Batched K=1 MTP verify2 dual-path (`gdn_step_norm_gated_verify2_batched_typed`).
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_qwen4_backend::{
     Backend, CommandList, DeviceBuffer, DeviceView, GdnParams, GdnSlotDesc, GdnVerify2SlotDesc,
     Placement, Qwen4Backend, Qwen4Kernels,
 };

@@ -1,5 +1,5 @@
 [package]
-name = "flux-schnell-core"
+name = "tensa-flux-schnell"
 description = "Pure-Rust FLUX.1-schnell (Apache 2.0) text-to-image & runtime safetensors LoRA adapter engine on tensa-core + tensa-ops"
 categories = ["multimedia::images", "science"]
 keywords = ["flux", "image-generation", "lora", "tensa", "diffusion"]

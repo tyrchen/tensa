@@ -1,7 +1,7 @@
 [package]
 name = "qwen4-rs-reference"
 description = "Backend-agnostic pure Rust f32 CPU reference oracle (MLX-compatible affine quantization, matmul, softmax, top-k, RMSNorm) for validating qwen4-rs GPU kernels"
-version = "0.5.5"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -9,6 +9,7 @@ documentation.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
+publish = false
 
 [dependencies]
 half.workspace = true

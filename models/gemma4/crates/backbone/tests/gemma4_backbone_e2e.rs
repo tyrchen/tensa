@@ -39,18 +39,18 @@ use std::{
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use gemma4_backbone::{
+use half::{bf16, f16};
+use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use serde_json::json;
+use tempfile::tempdir;
+use tensa_core::SafetensorsRepo;
+use tensa_gemma4_backbone::{
     BaseQuantMode, CacheToken, Gemma4Error, Gemma4ModelConfig, Gemma4RopeParameters,
     Gemma4VisionConfig, HISTOGRAM_BYTES, LayerAttentionType, LoadOptions, MAX_IMAGE_BYTES,
     MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, MAX_SDPA_SPLITS, PREFILL_CHUNK_SIZE, RopeParams,
     SamplingParams, SingleOrVecU32, TruncateOutcome, decode_and_prepare_image, detect_text_prefix,
     load_bf16_vec, resized_size, sdpa_split_partial_bytes, soft_tokens,
 };
-use half::{bf16, f16};
-use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
-use serde_json::json;
-use tempfile::tempdir;
-use tensa_core::SafetensorsRepo;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -867,7 +867,11 @@ fn test_cache_token_equality_hashing_and_variants() {
 mod metal_e2e {
     use std::sync::Arc;
 
-    use gemma4_backbone::{
+    use half::{bf16, f16};
+    use serde_json::json;
+    use tempfile::tempdir;
+    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, QuantWeight, SafetensorsRepo};
+    use tensa_gemma4_backbone::{
         AttnProj, BaseQuantMode, CacheToken, Gemma4Backbone, Gemma4Error, Gemma4Kernels,
         Gemma4ModelConfig, Gemma4Weights, HISTOGRAM_BYTES, KvCache, LayerAttentionType,
         LinearWeight, LoadOptions, PREFILL_CHUNK_SIZE, QuantizationConfig, RopeCache,
@@ -880,10 +884,6 @@ mod metal_e2e {
         },
         sdpa_split_partial_bytes,
     };
-    use half::{bf16, f16};
-    use serde_json::json;
-    use tempfile::tempdir;
-    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, QuantWeight, SafetensorsRepo};
     use tensa_metal::MetalContext;
 
     use super::{TestResult, write_safetensors_file};

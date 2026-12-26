@@ -8,11 +8,11 @@
 #![cfg(target_os = "macos")]
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_metal::MetalContext;
+use tensa_qwen4_backend::{
     Backend, BatchedSampleSlotDesc, CommandList, DeviceBuffer, Placement, Qwen4Kernels,
     SpecTreeSampleW8, TreeDeltaPenaltyParams,
 };
-use tensa_metal::MetalContext;
 
 fn make_mask_words(vocab: usize, allowed: &[usize]) -> Vec<u32> {
     let words = vocab.div_ceil(32);

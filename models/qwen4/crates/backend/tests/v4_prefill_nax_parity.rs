@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use half::bf16;
-use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement, QsaParams, Qwen4Kernels};
+use tensa_qwen4_backend::{Backend, CommandList, DeviceBuffer, Placement, QsaParams, Qwen4Kernels};
 
 #[cfg(feature = "cuda")]
 type TestBackend = tensa_cuda::CudaContext;

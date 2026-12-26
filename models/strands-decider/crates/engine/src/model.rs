@@ -42,10 +42,10 @@ const DEFAULT_STATE_KV_CACHE_BYTES: usize = 256 * 1024 * 1024;
 /// Maximum number of cached state prefix KV entries kept in LRU order.
 const DEFAULT_STATE_KV_CACHE_MAX_ENTRIES: usize = 32;
 
-pub use gemma4_backbone::{
+pub use tensa_gemma4_backbone::{
     AttnProj, BaseQuantMode, Gemma4Layer as DeciderLayer, LayerPleWeights, LinearWeight, RopeCache,
 };
-use gemma4_backbone::{load_bf16_buf, load_bf16_vec};
+use tensa_gemma4_backbone::{load_bf16_buf, load_bf16_vec};
 
 pub(crate) struct PleWeights<B: Backend> {
     pub(crate) embed_tokens_per_layer: B::Buffer,

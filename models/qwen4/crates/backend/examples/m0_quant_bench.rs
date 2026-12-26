@@ -9,9 +9,9 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement, QuantView, Qwen4Kernels};
 use qwen4_rs_reference::{AffineQuant, Rng, bf16, ops};
 use tensa_metal::MetalContext;
+use tensa_qwen4_backend::{Backend, CommandList, DeviceBuffer, Placement, QuantView, Qwen4Kernels};
 
 /// Output features checked against the CPU reference per geometry.
 const PARITY_ROWS: usize = 64;

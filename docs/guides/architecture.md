@@ -8,7 +8,7 @@
 
 1. **One GPU Substrate for Both Inference and Training**: `tensa-core`, `tensa-metal`, `tensa-cuda`, and `tensa-ops` provide a single backend-neutral `Backend` + `TrainBackend` + `SharedTrainOps<B>` layer. Every forward and backward kernel has symmetric Metal (Metal 2.4 / 3.1 / 4.0 NAX) and CUDA (NVRTC runtime-compiled `sm_75 / 80 / 89 / 90`) implementations with `#![forbid(unsafe_code)]` across every model, training, runtime, server, and CLI crate.
 2. **Zero-Idle On-Demand Model Lifecycle**: `tensa-runtime` boots at `0.00 GiB`, coalesces concurrent cold loads (`singleflight`), tracks RAII leases, and reclaims GPU memory back to `0.00 GiB` via configurable TTL (`--keep-alive-s`) or LRU eviction.
-3. **Open-Closed Capability Plugins**: Every inference modality implements `CapabilityPlugin` (`crates/server/src/plugin.rs`), and interactive training mounts cleanly at `/v1/train/sessions/*` (`crates/server/src/train.rs`) using dedicated per-session GPU worker actors isolated from the Tokio runtime.
+3. **Pure-Host Plugin Kernel & Built-In Adapters**: `tensa-server` (`crates/server`) is a zero-model-dependency HTTP/SSE/WebSocket host kernel exposing `TensaHost`, `ModelAdapter`, `CapabilityPlugin`, `ChatBackend`, `SpeechBackend`, `CheckpointDetector`, `HostAuthPolicy`, and `HostRateLimitPolicy`. All 11 built-in model adapters and interactive training routes (`/v1/train/sessions/*`) live in workspace-only `crates/server-builtins` (`tensa-server-builtins`, `publish = false`).
 4. **Zero-PyTorch Native Training**: `crates/lm-train` shares frozen base weights directly across SFT, DPO, KV-cached generative GRPO rollouts, Model Router hidden extraction, and Context Cartridge prefix distillation — avoiding dual-engine (vLLM + PyTorch) memory duplication.
 
 ---
@@ -24,25 +24,26 @@ tensa/
 │   ├── cuda/          # NVIDIA CUDA backend (cudarc driver API, NVRTC JIT, stream-ordered MemPool, GraphCache)
 │   ├── ops/           # Shared BF16/FP32/Q8/Q4 inference + training kernels (Apple CCE, QLoRA, SDPA bwd, 8-bit AdamW)
 │   ├── lm-train/      # Zero-PyTorch dense Causal LM trainer (SFT, DPO, GRPO, Planner, Model Router, Context Cartridge)
-│   ├── runtime/       # On-demand ModelManager (singleflight load, TTL/LRU eviction, leases, Jobs, Artifacts)
-│   ├── server/        # Unified Axum HTTP/SSE server + OCP CapabilityPlugin + /v1/train/sessions/* 7-primitive API
-│   └── tensa/         # Unified facade crate & DefaultBackend selector (Metal on macOS, CUDA with --features cuda)
+│   ├── runtime/         # On-demand ModelManager (singleflight load, TTL/LRU eviction, leases, Jobs, Artifacts)
+│   ├── server/          # Zero-model pure-host kernel (TensaHost, ModelAdapter, CapabilityPlugin, auth/rate-limit, lifecycle)
+│   ├── server-builtins/ # Workspace-only built-in adapters, routers & discovery detectors for all 11 model families + /v1/train/sessions/*
+│   └── tensa/           # Unified facade crate & DefaultBackend selector (Metal on macOS, CUDA with --features cuda)
 ├── models/
-│   ├── qwen4/           # Qwen4-35B-A3B LLM (GDN + QSA + HC + PLE + 256-expert MoE + Lightning MTP + 1M PagedQ4Nvme)
-│   ├── qwen3/           # Standalone quantized Qwen3 inference
-│   ├── qwen3-asr/       # Qwen3 speech recognition on the shared decoder
-│   ├── embedding-gemma2/ # EmbeddingGemma2 on the shared Gemma4 backbone
-│   ├── gemma4/          # Shared gemma4-backbone (E2B/E4B/12B/31B + Vision + ring KV) & gemma4-rs multimodal chat engine
-│   ├── fish-realtime/   # Fish Audio Realtime1-Mini (0.6B AudioEncoder + ATD + 35B-A3B Thinker + Duplex)
-│   ├── strands-decider/ # Strands Decider v2 (Gemma 4 E2B/E4B/12B/31B on shared gemma4-backbone + LoRA/Head/RL training)
-│   ├── cohere-asr/      # Cohere Transcribe 2.0 Nano ASR (Conformer + alignment + dual-track diff)
-│   ├── voxcpm/          # VoxCPM2 48 kHz TTS (LM + DiT + AudioVAE + cross-platform WSOLA time-pitch)
-│   ├── index-tts/       # IndexTTS-2.5 expressive TTS (GPT + CFM DiT + BigVGANv2 + director DSL)
-│   ├── ace-music/       # ACE-Music-V1-Flash stereo music generation (LM + DiT + Audio VAE)
-│   ├── ltx/             # LTX-2.5 joint audio-video generation (Gemma + INT8-ConvRot DiT + 3D VAE)
-│   ├── wan/             # Wan 2.2 FP8 image-to-video generation
-│   ├── flux-schnell/    # FLUX.1-schnell 4-step text-to-image + runtime LoRA
-│   └── unlimited-svg/   # Unlimited-SVG image-to-SVG (SAM-ViT-B + CLIP-L-14 + 64-expert MoE LLM)
+│   ├── qwen4/           # tensa-qwen4 (core + tokenizer + engine) on shared tensa-qwen4-backend (GDN + QSA + HC + PLE + MoE + MTP)
+│   ├── qwen3/           # tensa-qwen3 standalone quantized Qwen3 inference
+│   ├── qwen3-asr/       # tensa-qwen3-asr speech recognition on tensa-qwen3
+│   ├── embedding-gemma2/ # tensa-embedding-gemma2 on shared tensa-gemma4-backbone
+│   ├── gemma4/          # Shared tensa-gemma4-backbone (E2B/E4B/12B/31B + Vision + ring KV) & tensa-gemma4 multimodal chat engine
+│   ├── fish-realtime/   # tensa-fish-realtime (AudioEncoder + ATD + 35B-A3B Thinker + Duplex on tensa-qwen4-backend)
+│   ├── strands-decider/ # tensa-strands-decider (Gemma 4 E2B/E4B/12B/31B on tensa-gemma4-backbone + LoRA/Head/RL training)
+│   ├── cohere-asr/      # tensa-cohere-asr (Conformer + alignment + dual-track diff)
+│   ├── voxcpm/          # tensa-voxcpm 48 kHz TTS + isolated tensa-voxcpm-au-timepitch safe AudioToolbox FFI crate
+│   ├── index-tts/       # tensa-index-tts expressive TTS (GPT + CFM DiT + BigVGANv2 + director DSL)
+│   ├── ace-music/       # tensa-ace-music stereo music generation (LM + DiT + Audio VAE)
+│   ├── ltx/             # tensa-ltx joint audio-video generation (Gemma + INT8-ConvRot DiT + 3D VAE)
+│   ├── wan/             # tensa-wan Wan 2.2 FP8 image-to-video generation
+│   ├── flux-schnell/    # tensa-flux-schnell 4-step text-to-image + runtime LoRA
+│   └── unlimited-svg/   # tensa-unlimited-svg image-to-SVG (SAM-ViT-B + CLIP-L-14 + 64-expert MoE LLM)
 ├── apps/
 │   ├── cli/             # Single `tensa` binary (serve, ps, models, chat, realtime, decide, tts, asr, music, video, image, svg, train)
 │   ├── studio/          # Unified 10-tab React 19 + Tailwind CSS v4 Tensa Studio UI (embedded via rust-embed, vision chat enabled)
@@ -54,19 +55,21 @@ tensa/
 
 ## Crate Dependency Graph
 
-The graph follows `cargo metadata --no-deps --format-version 1` at **v0.12.1**. Solid arrows point from a consumer to a Cargo dependency. The dotted arrow is a network connection. The diagram groups related crates and shows selected paths, including optional, target-specific and build dependencies.
+The graph follows `cargo metadata --no-deps --format-version 1` at **v0.13.0**. Solid arrows point from a consumer to a Cargo dependency. The dotted arrow is a network connection. The diagram groups related crates and shows selected paths, including optional, target-specific and build dependencies.
 
 ```text
 Applications & embedders
-  apps/cli (tensa-cli) ───────────────► tensa-server
-  External Rust applications ─────────► tensa-server (TensaHost)
+  apps/cli (tensa-cli) ───────────────► tensa-server-builtins ──► tensa-server + models/*
+  External Rust applications ─────────► tensa-server (TensaHost + custom ModelAdapter)
   Studio / Studio Native ·· HTTP ·····► tensa-server (REST, SSE, WebSocket)
 
 Runtime & hosting
-  tensa-server ─┬─► tensa-runtime ─► tensa-core
-                ├─► tensa + tensa-core
-                ├─► models/* (by feature) ─► shared backends and kernels
-                └─► tensa-lm-train + tensa-ops (train)
+  tensa-server (pure host, 0 models) ─┬─► tensa-runtime ─► tensa-core
+                                      └─► tensa + tensa-core
+
+  tensa-server-builtins (workspace) ──┬─► tensa-server
+                                      ├─► models/* (consolidated tensa-* crates, by feature)
+                                      └─► tensa-lm-train + tensa-ops (train)
 
 Core & compute
   crates/tensa (facade) ─┬─► tensa-data
@@ -80,37 +83,37 @@ Core & compute
              └─► tensa-metal-build (Apple build dependency)
 ```
 
-**Embedding.** An external Rust application needs only `tensa-server` to build a [`tensa_server::host::TensaHost`](../../crates/server/src/host/mod.rs). The host shares one runtime between a mountable router and in-process controls. The CLI also uses the facade, runtime, training and selected model crates directly. [Studio](../../apps/studio/) and [Studio Native](../../apps/studio-native/) are network clients with no Rust dependency on Tensa.
+**Embedding.** An external Rust application needs only `tensa-server` (zero `models/*` dependencies) to build a [`tensa_server::host::TensaHost`](../../crates/server/src/host/mod.rs) and register custom [`ModelAdapter`](../../crates/server/src/host/adapter.rs) implementations (chat, speech, custom routes, request guards, health/metrics contributors, and LIFO shutdown hooks). `tensa-cli` uses the workspace-only [`tensa-server-builtins`](../../crates/server-builtins/Cargo.toml) crate to wire all 11 built-in model families and interactive training. [Studio](../../apps/studio/) and [Studio Native](../../apps/studio-native/) are network clients with no Rust dependency on Tensa.
 
-### Model Families & Server Features
+### Consolidated Model Families & Built-In Server Features
 
-The [server manifest](../../crates/server/Cargo.toml) enables the adapters below by default. With `default-features = false`, the host, discovery, router and plugin API remain available. Model crates use the lower-level compute crates directly. The server selects the platform backend through the `tensa` facade.
+Each model family is consolidated into a single `tensa-*` crate (preserving only the two cross-family shared backbones `tensa-qwen4-backend` and `tensa-gemma4-backbone`, plus the isolated macOS AudioToolbox FFI wrapper `tensa-voxcpm-au-timepitch`). The workspace-only [`tensa-server-builtins`](../../crates/server-builtins/Cargo.toml) manifest enables the built-in adapters below by default while `tensa-server` stays completely model-agnostic.
 
-| Server feature | Family under `models/` | Selected dependency path |
+| Built-in feature | Family under `models/` | Consolidated crate dependency path |
 | --- | --- | --- |
-| `qwen4` | Qwen4 | `qwen4-rs-engine` → `qwen4-rs-backend` → `tensa-core` |
-| `gemma4` | Gemma4 | `gemma4-rs` → `gemma4-backbone` → `tensa-ops` |
-| `decide`, `embed` | Strands Decider, EmbeddingGemma2 | `strands-decider` and `embedding-gemma2` share `gemma4-backbone` |
-| `asr` | Cohere ASR | `cohere-transcribe` → `cohere-transcribe-metal-runtime` → `tensa-ops` |
-| `tts`, `indextts` | VoxCPM, IndexTTS | Each engine uses its own Metal runtime over `tensa-ops`. `indextts` also enables `tts`. |
-| `realtime` | Fish Realtime | `fish-duplex` → `fish-atd` → `fish-audio-encoder` → `qwen4-rs-backend`. Also enables `tts`. |
-| `music` | ACE-Music | `ace-music-pipeline` → `ace-music-metal-runtime` → `tensa-ops` |
-| `video` | LTX, Wan | `ltx-pipeline` → `ltx-metal-runtime` and `wan-pipeline` → `wan-core` both reach `tensa-ops` |
-| `image` | FLUX.1 Schnell | `flux-schnell-core` → `tensa-core` |
-| `svg` | Unlimited-SVG | `unlimited-svg` → `unlimited-svg-metal-runtime` → `tensa-ops` |
-| Standalone | Qwen3, Qwen3-ASR | `tensa-qwen3-asr` → `tensa-qwen3` → `tensa-ops`. Neither is a server adapter in v0.12.1. |
+| `qwen4` | Qwen4 | `tensa-qwen4` → `tensa-qwen4-backend` → `tensa-core` |
+| `gemma4` | Gemma4 | `tensa-gemma4` → `tensa-gemma4-backbone` → `tensa-ops` |
+| `decide`, `embed` | Strands Decider, EmbeddingGemma2 | `tensa-strands-decider` and `tensa-embedding-gemma2` share `tensa-gemma4-backbone` |
+| `asr` | Cohere ASR | `tensa-cohere-asr` → `tensa-ops` |
+| `tts`, `indextts` | VoxCPM, IndexTTS | `tensa-voxcpm` (→ `tensa-voxcpm-au-timepitch` + `tensa-ops`), `tensa-index-tts` → `tensa-ops`. `indextts` also enables `tts`. |
+| `realtime` | Fish Realtime | `tensa-fish-realtime` → `tensa-qwen4-backend`. Also enables `tts`. |
+| `music` | ACE-Music | `tensa-ace-music` → `tensa-ops` |
+| `video` | LTX, Wan | `tensa-ltx` → `tensa-ops`, `tensa-wan` → `tensa-ops` |
+| `image` | FLUX.1 Schnell | `tensa-flux-schnell` → `tensa-core` |
+| `svg` | Unlimited-SVG | `tensa-unlimited-svg` → `tensa-ops` |
+| Standalone | Qwen3, Qwen3-ASR | `tensa-qwen3-asr` → `tensa-qwen3` → `tensa-ops`. Neither is a server adapter in v0.13.0. |
 
 `train` enables `hf_io` for Hugging Face transfers. `cuda` forwards CUDA support to the facade and enabled adapters. It does not enable every model.
 
 ### Published Platform Crates & Topological Publish Order
 
-Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes the **20 core platform crates** to crates.io in strict topological order. `tensa-server` and internal `models/*` crates are intentionally held back from bulk crates.io publishing while `tensa-server` is decoupled into a pure plugin host and fragmented model families are consolidated (embedders can depend on `tensa-server` via a git tag in the meantime).
+Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes the **21 core platform crates** (including the zero-model pure-host `tensa-server` kernel) to crates.io in strict topological order. Consolidated `tensa-*` model crates are ready for selective publishing on demand without coupling `tensa-server` to any model engine.
 
 | Tier | Crates in publish order |
 | --- | --- |
 | Foundation | `tensa-core`, `tensa-metal-build`, `tensa-data`, `tensa-cpu`, `tensa-cuda`, `tensa-metal`, `tensa-runtime`, `tensa-ops` |
-| Standalone engines | `tensa-qwen3`, `tensa-qwen3-asr`, `tensa-audio-train` |
-| Tensor, training & facade | `tensa-tensor`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-import`, `tensa-vision-train`, `tensa-lm-train`, `tensa` |
+| Standalone engines | `tensa-qwen3`, `tensa-qwen3-asr` |
+| Tensor, training, facade & host | `tensa-tensor`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-import`, `tensa-audio-train`, `tensa-vision-train`, `tensa-lm-train`, `tensa`, `tensa-server` |
 
 Run `make check-crate-metadata` to validate the publish order and crate manifests, then `DRY_RUN=1 make publish-crates` to package the platform graph locally and check archive sizes.
 

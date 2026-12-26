@@ -1,8 +1,8 @@
 //! Helpers bridging the `qwen4-rs-reference` CPU oracle to backend buffers.
 
 use anyhow::Result;
-use qwen4_rs_backend::{Backend, DeviceBuffer, QuantWeight};
 use qwen4_rs_reference::AffineQuant;
+use tensa_qwen4_backend::{Backend, DeviceBuffer, QuantWeight};
 
 /// Uploads bf16-representable f32 values as a bf16 buffer.
 ///

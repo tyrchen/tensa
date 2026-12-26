@@ -34,28 +34,31 @@
 
 use std::{collections::HashMap, net::SocketAddr, path::PathBuf, str::FromStr};
 
-use qwen4_rs_core::{
-    ChatMessage, ChatToolCallMessage, ChatToolFunction, DEFAULT_PAGED_KV_THRESHOLD, DenseBits,
-    FinishReason, LmHeadBits, MAX_GENERATION_TOKENS, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES,
-    PagedKvPolicy, PleBits, ReasoningEffort, ResponseConstraint, RuntimeProfile, SamplingParams,
-    ServerConfig, StateId, ToolDefinition, VirtualModelAlias, VocabFilter,
-};
-use qwen4_rs_engine::{
-    AdaptiveDraftVocab, AdaptiveMtpController, DFLASH2_MAX_BLOCK, DFlash2Config,
-    DFlash2WeightFormat, DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector, DinkelbachDepthModel,
-    GdnStateDtype, LoraConfig, LoraTargetModule, ModelFingerprint, NgramLayout, NvmeColdStore,
-    PAGE_SHIFT, PAGE_TOKENS, PageAllocOutcome, PageTable, PagedKvConfig, PromptLookupDrafter,
-    QsaKvMode, QuantConfig, Qwen4Config, RopeParams, SamplingConfig, TextConfig,
-    build_zh_en_vocab_keep_ids, parse_lora_tensor_name, partition_indices_by_hot_pages,
-    q4_page_bytes, validate_snapshot_name,
-};
 use qwen4_rs_reference::{AffineQuant, Rng, bf16 as ref_bf16, ops as ref_ops};
-use qwen4_rs_tokenizer::{
-    GuidanceFactory, IncrementalDecoder, Qwen4Tokenizer, StreamDelta, StreamEventParser,
-    assistant_prefill_has_content, extract_tool_param_types, is_assistant_prefill,
-};
 use secrecy::SecretString;
 use serde_json::json;
+use tensa_qwen4::{
+    core::{
+        ChatMessage, ChatToolCallMessage, ChatToolFunction, DEFAULT_PAGED_KV_THRESHOLD, DenseBits,
+        FinishReason, LmHeadBits, MAX_GENERATION_TOKENS, MAX_STOP_SEQUENCE_BYTES,
+        MAX_STOP_SEQUENCES, PagedKvPolicy, PleBits, ReasoningEffort, ResponseConstraint,
+        RuntimeProfile, SamplingParams, ServerConfig, StateId, ToolDefinition, VirtualModelAlias,
+        VocabFilter,
+    },
+    engine::{
+        AdaptiveDraftVocab, AdaptiveMtpController, DFLASH2_MAX_BLOCK, DFlash2Config,
+        DFlash2WeightFormat, DRAFT_SHORTLIST_VOCAB, DegenerateLoopDetector, DinkelbachDepthModel,
+        GdnStateDtype, LoraConfig, LoraTargetModule, ModelFingerprint, NgramLayout, NvmeColdStore,
+        PAGE_SHIFT, PAGE_TOKENS, PageAllocOutcome, PageTable, PagedKvConfig, PromptLookupDrafter,
+        QsaKvMode, QuantConfig, Qwen4Config, RopeParams, SamplingConfig, TextConfig,
+        build_zh_en_vocab_keep_ids, parse_lora_tensor_name, partition_indices_by_hot_pages,
+        q4_page_bytes, validate_snapshot_name,
+    },
+    tokenizer::{
+        GuidanceFactory, IncrementalDecoder, Qwen4Tokenizer, StreamDelta, StreamEventParser,
+        assistant_prefill_has_content, extract_tool_param_types, is_assistant_prefill,
+    },
+};
 
 // ---------------------------------------------------------------------------
 // Cross-platform deterministic synthetic helpers
@@ -1960,20 +1963,22 @@ mod metal_e2e {
     use std::{collections::HashSet, path::Path, sync::Arc};
 
     use half::bf16;
-    use qwen4_rs_backend::{
+    use qwen4_rs_reference::{AffineQuant, Rng, ops as ref_ops};
+    use serde_json::json;
+    use tensa_metal::MetalContext;
+    use tensa_qwen4::{
+        core::ResponseConstraint,
+        engine::{
+            GdnStateDtype, LayerCache, LoraAdapter, LoraTargetModule, ModelCache, ModelFingerprint,
+            ModelLoadOptions, Qwen4Model, SamplingConfig, TextConfig, VocabProjectionMap,
+            load_cache_snapshot, save_cache_snapshot,
+        },
+        tokenizer::GuidanceFactory,
+    };
+    use tensa_qwen4_backend::{
         Backend, CommandList, DeviceBuffer, GdnParams, HcMixParams, HcNormParams, LoraParams,
         MoeParams, Placement, QuantWeight, Qwen4Kernels, SampleParams,
     };
-    use qwen4_rs_core::ResponseConstraint;
-    use qwen4_rs_engine::{
-        GdnStateDtype, LayerCache, LoraAdapter, LoraTargetModule, ModelCache, ModelFingerprint,
-        ModelLoadOptions, Qwen4Model, SamplingConfig, TextConfig, VocabProjectionMap,
-        load_cache_snapshot, save_cache_snapshot,
-    };
-    use qwen4_rs_reference::{AffineQuant, Rng, ops as ref_ops};
-    use qwen4_rs_tokenizer::GuidanceFactory;
-    use serde_json::json;
-    use tensa_metal::MetalContext;
 
     use super::{TOK_EOS, build_deep_tokenizer, build_synthetic_tokenizer_json, mask_allows_token};
 

@@ -7,7 +7,7 @@ mod metal {
 
     #[test]
     fn test_should_match_fused_moe_topk8_bucket_sort() -> Result<(), Box<dyn std::error::Error>> {
-        use qwen4_rs_backend::{
+        use tensa_qwen4_backend::{
             Backend, CommandList, DeviceBuffer, KernelEncoder, MoeParams, Placement, Qwen4Kernels,
         };
         let ctx = tensa_metal::MetalContext::open()?;
@@ -121,7 +121,7 @@ mod metal {
     #[test]
     fn test_should_match_mxfp4_mxfp8_w4a8_and_swiglu_across_metal41_and_metal3_tiers()
     -> Result<(), Box<dyn std::error::Error>> {
-        use qwen4_rs_backend::{
+        use tensa_qwen4_backend::{
             Backend, CommandList, DeviceBuffer, MetalTier, MxfpFormat, Placement, QuantWeight,
             Qwen4Kernels,
         };
@@ -300,18 +300,19 @@ mod metal {
 
                 // Exact CPU MXFP4 reference verifies BOTH GPU requantizer AND matmul/SwiGLU
                 // kernels!
-                let (mx4_w_host, mx4_s_host) = qwen4_rs_backend::quantize_mxfp4_cpu(&w_f32, n, k)?;
+                let (mx4_w_host, mx4_s_host) =
+                    tensa_qwen4_backend::quantize_mxfp4_cpu(&w_f32, n, k)?;
                 let mut exact_mx4_y = vec![0.0_f32; m * n];
                 for r in 0..m {
                     for col in 0..n {
                         let mut acc = 0.0_f32;
                         for c in 0..k {
-                            let sc = qwen4_rs_backend::ue8m0_to_f32(
+                            let sc = tensa_qwen4_backend::ue8m0_to_f32(
                                 mx4_s_host[col * (k / 32) + (c / 32)],
                             );
                             let byte = mx4_w_host[col * (k / 2) + (c / 2)];
                             let nib = if (c & 1) == 0 { byte & 0xF } else { byte >> 4 };
-                            let wv = qwen4_rs_backend::FP4_E2M1_LUT[nib as usize] * sc;
+                            let wv = tensa_qwen4_backend::FP4_E2M1_LUT[nib as usize] * sc;
                             acc += x_f32[r * k + c] * wv;
                         }
                         exact_mx4_y[r * n + col] = acc;
@@ -341,7 +342,7 @@ mod metal {
     #[test]
     fn test_should_match_paged_gpu_pointer_moe_bit_for_bit_and_signal_miss()
     -> Result<(), Box<dyn std::error::Error>> {
-        use qwen4_rs_backend::{
+        use tensa_qwen4_backend::{
             Backend, CommandList, DeviceBuffer, DeviceView, ExpertPagedLayout, MoeParams,
             Placement, Qwen4Kernels,
         };
@@ -598,7 +599,7 @@ mod metal {
     fn test_should_match_dflash2_kernels_against_cpu_reference()
     -> Result<(), Box<dyn std::error::Error>> {
         use half::bf16;
-        use qwen4_rs_backend::{
+        use tensa_qwen4_backend::{
             Backend, CommandList, DFlashAttnParams, DFlashCaptureParams, DFlashConvParams,
             DFlashGemmParams, DFlashNormParams, DFlashRopeParams, DFlashTopKEntry,
             DFlashTopKParams, DeviceBuffer, Placement, Qwen4Kernels,
@@ -1489,7 +1490,7 @@ mod metal {
     #[test]
     fn test_should_match_mxfp4_routed_moe_decode_compact_and_nax()
     -> Result<(), Box<dyn std::error::Error>> {
-        use qwen4_rs_backend::{
+        use tensa_qwen4_backend::{
             Backend, CommandList, DeviceBuffer, MoeParams, Placement, Qwen4Kernels,
         };
         #[inline]

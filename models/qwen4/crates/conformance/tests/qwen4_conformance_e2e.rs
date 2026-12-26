@@ -18,13 +18,6 @@
 
 use anyhow::Result;
 use half::bf16 as HalfBf16;
-use qwen4_rs_backend::{
-    ARENA_ALIGN, Backend, BackendError, BatchOptions, CommandList, DeviceBuffer, DeviceCaps,
-    DeviceView, FP4_E2M1_LUT, KernelEncoder, KernelLibrary, LaunchTuning, MxfpFormat, PendingWork,
-    Placement, PodElement, QuantWeight, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, RequantParams,
-    ResidencySet, SafetensorsRepo, ScratchArena, SimdgroupRows, compute_full_vocab_kld,
-    quantize_mxfp4_cpu, should_requantize_shared_tensor, ue8m0_to_f32,
-};
 use qwen4_rs_conformance::{kernels, quant, support, weights};
 use qwen4_rs_reference::{
     AffineQuant, Rng, bf16 as ref_bf16,
@@ -33,6 +26,13 @@ use qwen4_rs_reference::{
 use tensa_cpu::{
     CpuBuffer, CpuCommandBatch, CpuContext, CpuDispatchArgs, CpuKernel, CpuPendingWork,
     CpuResidencySet, CpuView,
+};
+use tensa_qwen4_backend::{
+    ARENA_ALIGN, Backend, BackendError, BatchOptions, CommandList, DeviceBuffer, DeviceCaps,
+    DeviceView, FP4_E2M1_LUT, KernelEncoder, KernelLibrary, LaunchTuning, MxfpFormat, PendingWork,
+    Placement, PodElement, QuantWeight, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, RequantParams,
+    ResidencySet, SafetensorsRepo, ScratchArena, SimdgroupRows, compute_full_vocab_kld,
+    quantize_mxfp4_cpu, should_requantize_shared_tensor, ue8m0_to_f32,
 };
 
 // ---------------------------------------------------------------------------
@@ -172,7 +172,7 @@ fn cpu_requantize_g64_kernel() -> CpuKernel {
 }
 
 impl KernelLibrary<CpuQwen4Backend> for CpuQwen4Lib {
-    fn kernel(&self, name: &str) -> qwen4_rs_backend::Result<CpuKernel> {
+    fn kernel(&self, name: &str) -> tensa_qwen4_backend::Result<CpuKernel> {
         if name.starts_with("qmv_") || name.starts_with("qmm_") {
             if name.ends_with("_8b") {
                 return Ok(cpu_affine_qmm_kernel(8));
@@ -203,7 +203,7 @@ impl DeviceView for CpuQwen4View<'_> {
         self.0.len_bytes()
     }
 
-    fn subslice(&self, rel_offset: usize, len_bytes: usize) -> qwen4_rs_backend::Result<Self> {
+    fn subslice(&self, rel_offset: usize, len_bytes: usize) -> tensa_qwen4_backend::Result<Self> {
         Ok(Self(self.0.subslice(rel_offset, len_bytes)?))
     }
 
@@ -225,45 +225,49 @@ impl DeviceBuffer<CpuQwen4Backend> for CpuQwen4Buf {
         CpuQwen4View(self.0.view())
     }
 
-    fn slice(&self, offset: usize, len_bytes: usize) -> qwen4_rs_backend::Result<CpuQwen4View<'_>> {
+    fn slice(
+        &self,
+        offset: usize,
+        len_bytes: usize,
+    ) -> tensa_qwen4_backend::Result<CpuQwen4View<'_>> {
         Ok(CpuQwen4View(self.0.slice(offset, len_bytes)?))
     }
 
-    fn slice_owned(&self, offset: usize, len_bytes: usize) -> qwen4_rs_backend::Result<Self> {
+    fn slice_owned(&self, offset: usize, len_bytes: usize) -> tensa_qwen4_backend::Result<Self> {
         Ok(Self(self.0.slice_owned(offset, len_bytes)?))
     }
 
-    fn as_bytes(&self) -> qwen4_rs_backend::Result<&[u8]> {
+    fn as_bytes(&self) -> tensa_qwen4_backend::Result<&[u8]> {
         self.0.as_bytes()
     }
 
-    fn as_mut_bytes(&mut self) -> qwen4_rs_backend::Result<&mut [u8]> {
+    fn as_mut_bytes(&mut self) -> tensa_qwen4_backend::Result<&mut [u8]> {
         self.0.as_mut_bytes()
     }
 
-    fn to_vec<T: Copy + Default>(&self) -> qwen4_rs_backend::Result<Vec<T>> {
+    fn to_vec<T: Copy + Default>(&self) -> tensa_qwen4_backend::Result<Vec<T>> {
         self.0.to_vec()
     }
 
-    fn write_slice<T: Copy>(&mut self, data: &[T]) -> qwen4_rs_backend::Result<()> {
+    fn write_slice<T: Copy>(&mut self, data: &[T]) -> tensa_qwen4_backend::Result<()> {
         self.0.write_slice(data)
     }
 
-    fn read_scalar<T: Copy + Default>(&self, index: usize) -> qwen4_rs_backend::Result<T> {
+    fn read_scalar<T: Copy + Default>(&self, index: usize) -> tensa_qwen4_backend::Result<T> {
         self.0.read_scalar(index)
     }
 
-    fn as_typed_slice<T: PodElement>(&self, count: usize) -> qwen4_rs_backend::Result<&[T]> {
+    fn as_typed_slice<T: PodElement>(&self, count: usize) -> tensa_qwen4_backend::Result<&[T]> {
         self.0.as_typed_slice(count)
     }
 
-    fn read_into<T: Copy>(&self, dst: &mut [T]) -> qwen4_rs_backend::Result<()> {
+    fn read_into<T: Copy>(&self, dst: &mut [T]) -> tensa_qwen4_backend::Result<()> {
         self.0.read_into(dst)
     }
 }
 
 impl PendingWork for CpuQwen4Pending {
-    fn wait(self) -> qwen4_rs_backend::Result<()> {
+    fn wait(self) -> tensa_qwen4_backend::Result<()> {
         self.0.wait()
     }
 }
@@ -271,7 +275,7 @@ impl PendingWork for CpuQwen4Pending {
 impl CommandList for CpuQwen4Batch {
     type Pending = CpuQwen4Pending;
 
-    fn barrier(&mut self) -> qwen4_rs_backend::Result<()> {
+    fn barrier(&mut self) -> tensa_qwen4_backend::Result<()> {
         self.0.barrier()
     }
 
@@ -283,21 +287,25 @@ impl CommandList for CpuQwen4Batch {
         CpuQwen4Pending(self.0.commit_async())
     }
 
-    fn commit_and_wait(self) -> qwen4_rs_backend::Result<()> {
+    fn commit_and_wait(self) -> tensa_qwen4_backend::Result<()> {
         self.0.commit_and_wait()
     }
 }
 
 impl KernelEncoder<CpuQwen4Backend> for CpuQwen4Batch {
-    fn set_kernel(&mut self, kernel: &CpuKernel) -> qwen4_rs_backend::Result<()> {
+    fn set_kernel(&mut self, kernel: &CpuKernel) -> tensa_qwen4_backend::Result<()> {
         self.0.set_kernel(kernel)
     }
 
-    fn set_buffer(&mut self, index: usize, view: CpuQwen4View<'_>) -> qwen4_rs_backend::Result<()> {
+    fn set_buffer(
+        &mut self,
+        index: usize,
+        view: CpuQwen4View<'_>,
+    ) -> tensa_qwen4_backend::Result<()> {
         self.0.set_buffer(index, view.0)
     }
 
-    fn set_bytes<T: Copy>(&mut self, index: usize, value: &T) -> qwen4_rs_backend::Result<()> {
+    fn set_bytes<T: Copy>(&mut self, index: usize, value: &T) -> tensa_qwen4_backend::Result<()> {
         self.0.set_bytes(index, value)
     }
 
@@ -305,7 +313,7 @@ impl KernelEncoder<CpuQwen4Backend> for CpuQwen4Batch {
         &mut self,
         grid: (usize, usize, usize),
         threadgroup: (usize, usize, usize),
-    ) -> qwen4_rs_backend::Result<()> {
+    ) -> tensa_qwen4_backend::Result<()> {
         self.0.dispatch_threads(grid, threadgroup)
     }
 
@@ -313,7 +321,7 @@ impl KernelEncoder<CpuQwen4Backend> for CpuQwen4Batch {
         &mut self,
         threadgroups: (usize, usize, usize),
         threadgroup: (usize, usize, usize),
-    ) -> qwen4_rs_backend::Result<()> {
+    ) -> tensa_qwen4_backend::Result<()> {
         self.0.dispatch_threadgroups(threadgroups, threadgroup)
     }
 }
@@ -338,7 +346,7 @@ impl Backend for CpuQwen4Backend {
 
     const NAME: &'static str = "CpuQwen4Test";
 
-    fn open() -> qwen4_rs_backend::Result<Self> {
+    fn open() -> tensa_qwen4_backend::Result<Self> {
         Ok(Self(CpuContext::open()?))
     }
 
@@ -362,7 +370,7 @@ impl Backend for CpuQwen4Backend {
         &self,
         len_bytes: usize,
         placement: Placement,
-    ) -> qwen4_rs_backend::Result<Self::Buffer> {
+    ) -> tensa_qwen4_backend::Result<Self::Buffer> {
         Ok(CpuQwen4Buf(self.0.alloc_buffer(len_bytes, placement)?))
     }
 
@@ -370,21 +378,24 @@ impl Backend for CpuQwen4Backend {
         &self,
         len_bytes: usize,
         placement: Placement,
-    ) -> qwen4_rs_backend::Result<Self::Buffer> {
+    ) -> tensa_qwen4_backend::Result<Self::Buffer> {
         Ok(CpuQwen4Buf(
             self.0.alloc_zeroed_buffer(len_bytes, placement)?,
         ))
     }
 
-    fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> qwen4_rs_backend::Result<Self::Buffer> {
+    fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> tensa_qwen4_backend::Result<Self::Buffer> {
         Ok(CpuQwen4Buf(self.0.buffer_from_slice(data)?))
     }
 
-    fn begin(&self, opts: BatchOptions) -> qwen4_rs_backend::Result<Self::Batch> {
+    fn begin(&self, opts: BatchOptions) -> tensa_qwen4_backend::Result<Self::Batch> {
         Ok(CpuQwen4Batch(self.0.begin(opts)?))
     }
 
-    fn wire_buffers(&self, buffers: &[&Self::Buffer]) -> qwen4_rs_backend::Result<Self::Residency> {
+    fn wire_buffers(
+        &self,
+        buffers: &[&Self::Buffer],
+    ) -> tensa_qwen4_backend::Result<Self::Residency> {
         let inner: Vec<&CpuBuffer> = buffers.iter().map(|b| &b.0).collect();
         Ok(CpuQwen4Res(self.0.wire_buffers(&inner)?))
     }
@@ -430,7 +441,7 @@ fn cpu_test_launch_tuning() -> LaunchTuning {
 }
 
 impl Qwen4Backend for CpuQwen4Backend {
-    fn load_qwen4_library(&self) -> qwen4_rs_backend::Result<Self::Library> {
+    fn load_qwen4_library(&self) -> tensa_qwen4_backend::Result<Self::Library> {
         Ok(CpuQwen4Lib)
     }
 
@@ -940,10 +951,10 @@ fn test_conf_cpu_safetensors_repo_empty_invalid_and_missing_dir() -> Result<()> 
 #[cfg(target_os = "macos")]
 mod metal_e2e {
     use anyhow::Result;
-    use qwen4_rs_backend::Backend;
     use qwen4_rs_conformance::{kernels, quant, support, weights};
     use qwen4_rs_reference::{AffineQuant, Rng};
     use tensa_metal::MetalContext;
+    use tensa_qwen4_backend::Backend;
 
     #[test]
     fn test_conf_metal_support_bf16_and_upload_quant_roundtrip() -> Result<()> {

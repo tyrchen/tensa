@@ -1,5 +1,5 @@
 [package]
-name = "voxcpm-au-timepitch"
+name = "tensa-voxcpm-au-timepitch"
 version.workspace = true
 authors.workspace = true
 edition.workspace = true

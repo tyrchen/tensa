@@ -9,15 +9,15 @@
 use std::{collections::BTreeMap, io::Cursor, path::Path};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
-use embedding_gemma2::{
+use half::bf16;
+use image::{ImageBuffer, ImageFormat, Rgb, Rgba};
+use serde_json::json;
+use tensa_embedding_gemma2::{
     EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Config,
     EmbeddingGemma2Error, PerLayerAttentionOverride, SentenceTransformersConfig, builtin_prompts,
     cosine_similarity, l2_normalize_inplace, mean_pool_truncate_normalize,
 };
-use gemma4_backbone::{LayerAttentionType, decode_and_prepare_image};
-use half::bf16;
-use image::{ImageBuffer, ImageFormat, Rgb, Rgba};
-use serde_json::json;
+use tensa_gemma4_backbone::{LayerAttentionType, decode_and_prepare_image};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -720,16 +720,16 @@ mod metal_e2e {
         sync::{Arc, OnceLock},
     };
 
-    use embedding_gemma2::{
-        EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Error,
-        EmbeddingGemma2Model, MAX_SEQ_LEN, cosine_similarity,
-    };
     use half::bf16;
     use image::ImageFormat;
     use safetensors::{Dtype, tensor::TensorView};
     use serde_json::json;
     use tempfile::TempDir;
     use tensa_core::Backend;
+    use tensa_embedding_gemma2::{
+        EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Error,
+        EmbeddingGemma2Model, MAX_SEQ_LEN, cosine_similarity,
+    };
     use tensa_metal::MetalContext;
 
     use super::{TestResult, encode_rgb, encode_rgba_png};

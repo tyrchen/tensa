@@ -5,9 +5,11 @@
 use std::{path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
-use qwen4_rs_backend::Backend;
-use qwen4_rs_core::DenseBits;
-use qwen4_rs_engine::{DefaultBackend, Qwen4Model};
+use tensa_qwen4::{
+    core::DenseBits,
+    engine::{DefaultBackend, Qwen4Model},
+};
+use tensa_qwen4_backend::Backend;
 use tokenizers::Tokenizer;
 
 const DEFAULT_PROMPT: &str = "<|im_start|>user\nWrite a complete, idiomatic Rust implementation \

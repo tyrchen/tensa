@@ -10,11 +10,11 @@
 use std::{ops::ControlFlow, path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
-use qwen4_rs_backend::Backend;
-use qwen4_rs_engine::{
+use tensa_qwen4::engine::{
     DefaultBackend, LayerCache, ModelCache, ModelLoadOptions, PAGE_TOKENS, PagedKvConfig,
     QsaKvMode, Qwen4Model, SamplingConfig,
 };
+use tensa_qwen4_backend::Backend;
 use tokenizers::Tokenizer;
 
 #[allow(clippy::print_stdout)]

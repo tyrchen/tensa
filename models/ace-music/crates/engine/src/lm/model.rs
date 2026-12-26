@@ -1,0 +1,1541 @@
+//! Looped Qwen3.5-2B language model on native Apple Metal 3/4 (`clade:DES-438`, `clade:RES-186`).
+//!
+//! Expands 24 physical layers (`18 GDN + 6 Full Attention`) into `16 + 8 * loop_depth` logical
+//! visits with orthogonal boundary injection (`orthoinj`), strict-FP32 GDN recurrent state per
+//! logical visit, and 32,770-row sliced LM head in the `music` stage.
+
+use std::sync::Arc;
+
+use half::bf16;
+
+use crate::{
+    core::{LoopDepth, Stage, WeightPrecision},
+    lm::{
+        error::{LmError, LmResult},
+        sampler::VocabLayout,
+    },
+    metal_runtime::{
+        LinearWeight, MetalBuffer, MetalContext, MetalResidencySet, SafetensorsReader,
+        ScratchArena,
+        gdn_attn::{
+            CausalConv1dParams, GdnScanParams, SdpaParams, encode_causal_conv1d_silu_bf16,
+            encode_gdn_chunkwise_wy_f32, encode_kv_cache_write_bf16, encode_partial_rope_bf16,
+            encode_sdpa_gqa_gated_bf16, encode_split_q_gate_bf16, gdn_wy_scratch_bytes,
+        },
+        ops::{
+            encode_add_bf16, encode_add_rmsnorm_offset_bf16, encode_bf16_to_f32,
+            encode_embed_lookup_bf16, encode_linear, encode_linear_bf16,
+            encode_loop_ortho_inject_bf16, encode_rmsnorm_gated_bf16, encode_rmsnorm_offset_bf16,
+            encode_scale_rows_bf16_by_f32, encode_swiglu_split_bf16,
+        },
+    },
+};
+
+/// Architectural hyperparameters for Looped Qwen3.5 (`ACE-Music-V1-Flash`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LoopedQwen35Config {
+    /// Model hidden size (`2048`).
+    pub hidden_size: usize,
+    /// `SwiGLU` intermediate size (`6144`).
+    pub intermediate_size: usize,
+    /// Number of physical layers (`24`).
+    pub num_physical_layers: usize,
+    /// Index of prelude end / recurrent core start (`8`).
+    pub core_start: usize,
+    /// Index of recurrent core end / coda start (`16`).
+    pub core_end: usize,
+    /// Interval for full attention layers (`4`: physical layers 3, 7, 11, 15, 19, 23).
+    pub full_attention_interval: usize,
+    /// Full attention query heads (`8`).
+    pub num_q_heads: usize,
+    /// Full attention key/value heads (`2`).
+    pub num_kv_heads: usize,
+    /// Full attention head dimension (`256`).
+    pub head_dim: usize,
+    /// Partial `NeoX` `RoPE` dimension (`64`).
+    pub rotary_dim: usize,
+    /// `RoPE` base frequency (`10_000_000.0`).
+    pub rope_theta: f32,
+    /// GDN key/query heads (`16`).
+    pub gdn_num_k_heads: usize,
+    /// GDN value heads (`16`).
+    pub gdn_num_v_heads: usize,
+    /// GDN key/query head dim (`128`).
+    pub gdn_head_k_dim: usize,
+    /// GDN value head dim (`128`).
+    pub gdn_head_v_dim: usize,
+    /// GDN causal depthwise conv kernel size (`4`).
+    pub gdn_conv_kernel: usize,
+    /// Tied vocabulary size (`280_845`).
+    pub vocab_size: usize,
+    /// `RMSNorm` epsilon (`1e-6`).
+    pub rms_norm_eps: f32,
+    /// Maximum KV cache sequence capacity (`24_576`).
+    pub max_seq_len: usize,
+    /// Number of passes through the recurrent core (`1`, `2`, or `3`).
+    pub loop_depth: LoopDepth,
+}
+
+impl LoopedQwen35Config {
+    /// Exact upstream `ACE-Music-V1-Flash` 2B configuration (`clade:RES-186`).
+    #[must_use]
+    pub const fn flash_2b(loop_depth: LoopDepth) -> Self {
+        Self {
+            hidden_size: 2_048,
+            intermediate_size: 6_144,
+            num_physical_layers: 24,
+            core_start: 8,
+            core_end: 16,
+            full_attention_interval: 4,
+            num_q_heads: 8,
+            num_kv_heads: 2,
+            head_dim: 256,
+            rotary_dim: 64,
+            rope_theta: 10_000_000.0,
+            gdn_num_k_heads: 16,
+            gdn_num_v_heads: 16,
+            gdn_head_k_dim: 128,
+            gdn_head_v_dim: 128,
+            gdn_conv_kernel: 4,
+            vocab_size: 280_845,
+            rms_norm_eps: 1e-6,
+            max_seq_len: 24_576,
+            loop_depth,
+        }
+    }
+
+    /// Whether physical layer `phys_idx` is a full-attention layer (`(i + 1) % interval == 0`).
+    #[must_use]
+    pub const fn is_full_attention(&self, phys_idx: usize) -> bool {
+        self.full_attention_interval > 0
+            && (phys_idx + 1).is_multiple_of(self.full_attention_interval)
+    }
+
+    /// Total GDN conv channels (`2 * H_k * D_k + H_v * D_v`).
+    #[must_use]
+    pub const fn gdn_conv_dim(&self) -> usize {
+        self.gdn_num_k_heads * self.gdn_head_k_dim * 2 + self.gdn_num_v_heads * self.gdn_head_v_dim
+    }
+
+    /// Ordered physical layer indices across prelude, repeated core, and coda.
+    #[must_use]
+    pub fn logical_layer_map(&self) -> Vec<usize> {
+        let mut map = Vec::new();
+        map.extend(0..self.core_start);
+        for _ in 0..(self.loop_depth as usize) {
+            map.extend(self.core_start..self.core_end);
+        }
+        map.extend(self.core_end..self.num_physical_layers);
+        map
+    }
+}
+
+/// GPU weights for one GDN (`linear_attn`) physical layer.
+#[derive(Debug)]
+pub struct GdnLayerWeights {
+    /// Zero-centered `input_layernorm` (`1 + w`).
+    pub input_layernorm: MetalBuffer,
+    /// `in_proj_qkv` `[conv_dim, H]`.
+    pub in_proj_qkv: LinearWeight,
+    /// `in_proj_z` `[value_dim, H]`.
+    pub in_proj_z: LinearWeight,
+    /// `in_proj_b` `[num_v_heads, H]`.
+    pub in_proj_b: LinearWeight,
+    /// `in_proj_a` `[num_v_heads, H]`.
+    pub in_proj_a: LinearWeight,
+    /// Causal depthwise Conv1d weight `[conv_dim, K]` (BF16).
+    pub conv1d_weight: MetalBuffer,
+    /// `A_log` `[num_v_heads]` (FP32).
+    pub a_log_f32: MetalBuffer,
+    /// `dt_bias` `[num_v_heads]` (FP32).
+    pub dt_bias_f32: MetalBuffer,
+    /// Plain (NO `+1`) `linear_attn.norm` `[head_v_dim]` (BF16).
+    pub norm_weight: MetalBuffer,
+    /// `out_proj` `[H, value_dim]`.
+    pub out_proj: LinearWeight,
+    /// Zero-centered `post_attention_layernorm` (`1 + w`).
+    pub post_layernorm: MetalBuffer,
+    /// Stacked `mlp.gate_proj` + `mlp.up_proj` `[2 * intermediate, H]`.
+    pub mlp_gate_up: LinearWeight,
+    /// `mlp.down_proj` `[H, intermediate]`.
+    pub mlp_down: LinearWeight,
+}
+
+/// GPU weights for one Full Attention (`self_attn`) physical layer.
+#[derive(Debug)]
+pub struct FullAttnLayerWeights {
+    /// Zero-centered `input_layernorm` (`1 + w`).
+    pub input_layernorm: MetalBuffer,
+    /// Output-gated `q_proj` `[2 * num_q_heads * head_dim, H]`.
+    pub q_proj: LinearWeight,
+    /// `k_proj` `[num_kv_heads * head_dim, H]`.
+    pub k_proj: LinearWeight,
+    /// `v_proj` `[num_kv_heads * head_dim, H]`.
+    pub v_proj: LinearWeight,
+    /// Zero-centered `q_norm` (`1 + w`) `[head_dim]`.
+    pub q_norm: MetalBuffer,
+    /// Zero-centered `k_norm` (`1 + w`) `[head_dim]`.
+    pub k_norm: MetalBuffer,
+    /// `o_proj` `[H, num_q_heads * head_dim]`.
+    pub o_proj: LinearWeight,
+    /// Zero-centered `post_attention_layernorm` (`1 + w`).
+    pub post_layernorm: MetalBuffer,
+    /// Stacked `mlp.gate_proj` + `mlp.up_proj` `[2 * intermediate, H]`.
+    pub mlp_gate_up: LinearWeight,
+    /// `mlp.down_proj` `[H, intermediate]`.
+    pub mlp_down: LinearWeight,
+}
+
+/// Physical decoder layer weights.
+#[derive(Debug)]
+#[allow(
+    clippy::large_enum_variant,
+    reason = "fixed 24-layer Vec kept inline for cache locality"
+)]
+pub enum PhysicalLayerWeights {
+    /// Gated Delta Net (linear attention) layer.
+    Gdn(GdnLayerWeights),
+    /// GQA full attention layer with sigmoid output gate.
+    FullAttn(FullAttnLayerWeights),
+}
+
+/// Precomputed loop boundary weights (`lm/loop/weights.safetensors`).
+#[derive(Debug)]
+pub struct LoopBoundaryWeights {
+    /// `projection.weight` `[H, H]`.
+    pub projection: LinearWeight,
+    /// Precomputed FP32 `scale = softplus(dt_bias)` `[H]`.
+    pub scale_f32: MetalBuffer,
+    /// Precomputed FP32 `decay = exp(-scale * exp(log_a))` `[H]`.
+    pub decay_f32: MetalBuffer,
+    /// Initial loop state `[max_seq_len, H]` (BF16).
+    pub initial_state: MetalBuffer,
+    /// Orthogonal projection epsilon (`Some(1e-6)` for `orthoinj`, `None` for additive).
+    pub ortho_eps: Option<f32>,
+}
+
+/// Per-logical-visit mutable recurrent / KV cache state.
+#[derive(Debug)]
+enum VisitState {
+    Gdn {
+        conv_state: MetalBuffer,
+        recurrent_state_f32: MetalBuffer,
+        has_conv_state: bool,
+    },
+    FullAttn {
+        k_cache: MetalBuffer,
+        v_cache: MetalBuffer,
+    },
+}
+
+/// Mutable sequence state for one active Looped Qwen3.5 generation session.
+#[derive(Debug)]
+pub struct LmState {
+    visits: Vec<VisitState>,
+    arena: ScratchArena,
+    tok_buf: MetalBuffer,
+    pos: usize,
+    max_seq_len: usize,
+}
+
+impl LmState {
+    const PREFILL_CHUNK: usize = 256;
+
+    /// Allocates independent per-logical-visit KV caches, strict-FP32 GDN states, and a reusable
+    /// scratch arena for zero-allocation decoding.
+    ///
+    /// # Errors
+    /// Returns [`LmError::Metal`] if buffer allocation fails.
+    pub fn new(ctx: &MetalContext, cfg: &LoopedQwen35Config) -> LmResult<Self> {
+        let map = cfg.logical_layer_map();
+        let mut visits = Vec::with_capacity(map.len());
+        let conv_dim = cfg.gdn_conv_dim();
+        let conv_state_bytes = (cfg.gdn_conv_kernel - 1)
+            .saturating_mul(conv_dim)
+            .saturating_mul(2);
+        let rec_state_bytes = cfg
+            .gdn_num_v_heads
+            .saturating_mul(cfg.gdn_head_k_dim)
+            .saturating_mul(cfg.gdn_head_v_dim)
+            .saturating_mul(4);
+        let kv_cache_bytes = cfg
+            .max_seq_len
+            .saturating_mul(cfg.num_kv_heads)
+            .saturating_mul(cfg.head_dim)
+            .saturating_mul(2);
+
+        for phys in map {
+            if cfg.is_full_attention(phys) {
+                visits.push(VisitState::FullAttn {
+                    k_cache: ctx.alloc_buffer(kv_cache_bytes)?,
+                    v_cache: ctx.alloc_buffer(kv_cache_bytes)?,
+                });
+            } else {
+                visits.push(VisitState::Gdn {
+                    conv_state: ctx.buffer_from_bytes(&vec![0u8; conv_state_bytes])?,
+                    recurrent_state_f32: ctx.buffer_from_bytes(&vec![0u8; rec_state_bytes])?,
+                    has_conv_state: false,
+                });
+            }
+        }
+
+        // Scratch arena sized cleanly for prefill chunks (including Chunkwise WY GDN scratch)
+        // and single-step decode.
+        let wy_bytes = gdn_wy_scratch_bytes(
+            Self::PREFILL_CHUNK,
+            cfg.gdn_num_v_heads,
+            cfg.gdn_head_k_dim,
+            cfg.gdn_head_v_dim,
+        );
+        let arena_bytes = (64 * 1024 * 1024usize).max(wy_bytes.saturating_add(48 * 1024 * 1024));
+        let arena = ScratchArena::new(ctx, arena_bytes)?;
+        let tok_buf = ctx.alloc_buffer(Self::PREFILL_CHUNK * 4)?;
+        Ok(Self {
+            visits,
+            arena,
+            tok_buf,
+            pos: 0,
+            max_seq_len: cfg.max_seq_len,
+        })
+    }
+
+    /// Current cached sequence length in tokens.
+    #[must_use]
+    pub const fn position(&self) -> usize {
+        self.pos
+    }
+
+    /// Resets position and zeroes all GDN recurrent and conv states for a fresh generation.
+    ///
+    /// # Errors
+    /// Returns [`LmError::Metal`] if zeroing fails.
+    pub fn reset(&mut self) -> LmResult<()> {
+        self.pos = 0;
+        self.arena.reset();
+        for v in &mut self.visits {
+            if let VisitState::Gdn {
+                conv_state,
+                recurrent_state_f32,
+                has_conv_state,
+            } = v
+            {
+                let conv_zeros = vec![0u8; conv_state.byte_len()];
+                conv_state.write_bytes(0, &conv_zeros)?;
+                let rec_zeros = vec![0u8; recurrent_state_f32.byte_len()];
+                recurrent_state_f32.write_bytes(0, &rec_zeros)?;
+                *has_conv_state = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Complete Looped Qwen3.5 language model resident on native Apple Metal.
+#[derive(Debug)]
+pub struct LoopedQwen35Model {
+    ctx: Arc<MetalContext>,
+    cfg: LoopedQwen35Config,
+    embed_tokens: MetalBuffer,
+    layers: Vec<PhysicalLayerWeights>,
+    loop_boundary: LoopBoundaryWeights,
+    final_norm: MetalBuffer,
+    _residency: MetalResidencySet,
+}
+
+impl LoopedQwen35Model {
+    /// Assembles a resident [`LoopedQwen35Model`] from loaded GPU buffers and pins them into a
+    /// [`MetalResidencySet`].
+    ///
+    /// # Errors
+    /// Returns [`LmError::Config`] if layer count mismatches config or residency creation fails.
+    pub fn from_parts(
+        ctx: Arc<MetalContext>,
+        cfg: LoopedQwen35Config,
+        embed_tokens: MetalBuffer,
+        layers: Vec<PhysicalLayerWeights>,
+        loop_boundary: LoopBoundaryWeights,
+        final_norm: MetalBuffer,
+    ) -> LmResult<Self> {
+        if layers.len() != cfg.num_physical_layers {
+            return Err(LmError::Config(format!(
+                "expected {} physical layers, got {}",
+                cfg.num_physical_layers,
+                layers.len()
+            )));
+        }
+        let mut residency = ctx.new_residency_set(512)?;
+        residency.add_buffer(&embed_tokens);
+        residency.add_buffer(&final_norm);
+        loop_boundary.projection.add_to_residency(&mut residency);
+        residency.add_buffer(&loop_boundary.scale_f32);
+        residency.add_buffer(&loop_boundary.decay_f32);
+        residency.add_buffer(&loop_boundary.initial_state);
+        for layer in &layers {
+            match layer {
+                PhysicalLayerWeights::Gdn(g) => {
+                    residency.add_buffer(&g.input_layernorm);
+                    g.in_proj_qkv.add_to_residency(&mut residency);
+                    g.in_proj_z.add_to_residency(&mut residency);
+                    g.in_proj_b.add_to_residency(&mut residency);
+                    g.in_proj_a.add_to_residency(&mut residency);
+                    residency.add_buffer(&g.conv1d_weight);
+                    residency.add_buffer(&g.a_log_f32);
+                    residency.add_buffer(&g.dt_bias_f32);
+                    residency.add_buffer(&g.norm_weight);
+                    g.out_proj.add_to_residency(&mut residency);
+                    residency.add_buffer(&g.post_layernorm);
+                    g.mlp_gate_up.add_to_residency(&mut residency);
+                    g.mlp_down.add_to_residency(&mut residency);
+                }
+                PhysicalLayerWeights::FullAttn(a) => {
+                    residency.add_buffer(&a.input_layernorm);
+                    a.q_proj.add_to_residency(&mut residency);
+                    a.k_proj.add_to_residency(&mut residency);
+                    a.v_proj.add_to_residency(&mut residency);
+                    residency.add_buffer(&a.q_norm);
+                    residency.add_buffer(&a.k_norm);
+                    a.o_proj.add_to_residency(&mut residency);
+                    residency.add_buffer(&a.post_layernorm);
+                    a.mlp_gate_up.add_to_residency(&mut residency);
+                    a.mlp_down.add_to_residency(&mut residency);
+                }
+            }
+        }
+        residency.commit_and_request();
+        ctx.attach_residency_set(&residency);
+
+        Ok(Self {
+            ctx,
+            cfg,
+            embed_tokens,
+            layers,
+            loop_boundary,
+            final_norm,
+            _residency: residency,
+        })
+    }
+
+    /// Loads a `LoopedQwen35Model` directly from safetensors shards (`lm/*.safetensors`) and the
+    /// loop boundary checkpoint (`lm/loop/weights.safetensors`), optionally quantizing 2D linear
+    /// projections on-load into group-32 INT8/INT4 (`clade:DES-438`).
+    ///
+    /// # Errors
+    /// Returns [`LmError`] on missing/non-finite weights, shape mismatch, or Metal failure.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_safetensors(
+        ctx: Arc<MetalContext>,
+        lm_reader: &SafetensorsReader,
+        loop_reader: &SafetensorsReader,
+        loop_initial_state: Option<&SafetensorsReader>,
+        cfg: LoopedQwen35Config,
+        precision: WeightPrecision,
+        ortho_eps: Option<f32>,
+    ) -> LmResult<Self> {
+        let root = if lm_reader.contains("model.language_model.embed_tokens.weight") {
+            "model.language_model"
+        } else {
+            "model"
+        };
+
+        let embed_tokens =
+            lm_reader.load_bf16_buffer(&ctx, &format!("{root}.embed_tokens.weight"))?;
+        let final_norm = lm_reader.load_bf16_buffer(&ctx, &format!("{root}.norm.weight"))?;
+
+        let mut layers = Vec::with_capacity(cfg.num_physical_layers);
+        for i in 0..cfg.num_physical_layers {
+            let lp = format!("{root}.layers.{i}");
+            let input_layernorm =
+                lm_reader.load_bf16_buffer(&ctx, &format!("{lp}.input_layernorm.weight"))?;
+            let post_layernorm = lm_reader
+                .load_bf16_buffer(&ctx, &format!("{lp}.post_attention_layernorm.weight"))?;
+            let mlp_gate_up = lm_reader.load_stacked_linear_flex(
+                &ctx,
+                &format!("{lp}.mlp.gate_proj.weight"),
+                &format!("{lp}.mlp.up_proj.weight"),
+                precision,
+            )?;
+            let mlp_down = lm_reader.load_linear_flex(
+                &ctx,
+                &format!("{lp}.mlp.down_proj.weight"),
+                None,
+                false,
+                precision,
+            )?;
+
+            if cfg.is_full_attention(i) {
+                let q_proj = lm_reader.load_linear_flex(
+                    &ctx,
+                    &format!("{lp}.self_attn.q_proj.weight"),
+                    None,
+                    false,
+                    precision,
+                )?;
+                let k_proj = lm_reader.load_linear_flex(
+                    &ctx,
+                    &format!("{lp}.self_attn.k_proj.weight"),
+                    None,
+                    false,
+                    precision,
+                )?;
+                let v_proj = lm_reader.load_linear_flex(
+                    &ctx,
+                    &format!("{lp}.self_attn.v_proj.weight"),
+                    None,
+                    false,
+                    precision,
+                )?;
+                let o_proj = lm_reader.load_linear_flex(
+                    &ctx,
+                    &format!("{lp}.self_attn.o_proj.weight"),
+                    None,
+                    false,
+                    precision,
+                )?;
+                let q_norm =
+                    lm_reader.load_bf16_buffer(&ctx, &format!("{lp}.self_attn.q_norm.weight"))?;
+                let k_norm =
+                    lm_reader.load_bf16_buffer(&ctx, &format!("{lp}.self_attn.k_norm.weight"))?;
+                layers.push(PhysicalLayerWeights::FullAttn(FullAttnLayerWeights {
+                    input_layernorm,
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    q_norm,
+                    k_norm,
+                    o_proj,
+                    post_layernorm,
+                    mlp_gate_up,
+                    mlp_down,
+                }));
+            } else {
+                let in_proj_qkv = lm_reader.load_linear_flex(
+                    &ctx,
+                    &format!("{lp}.linear_attn.in_proj_qkv.weight"),
+                    None,
+                    false,
+                    precision,
+                )?;
+                let in_proj_z = lm_reader.load_linear_flex(
+                    &ctx,
+                    &format!("{lp}.linear_attn.in_proj_z.weight"),
+                    None,
+                    false,
+                    precision,
+                )?;
+                let in_proj_b = lm_reader.load_linear_flex(
+                    &ctx,
+                    &format!("{lp}.linear_attn.in_proj_b.weight"),
+                    None,
+                    false,
+                    WeightPrecision::Bf16,
+                )?;
+                let in_proj_a = lm_reader.load_linear_flex(
+                    &ctx,
+                    &format!("{lp}.linear_attn.in_proj_a.weight"),
+                    None,
+                    false,
+                    WeightPrecision::Bf16,
+                )?;
+                let conv1d_weight =
+                    lm_reader.load_bf16_buffer(&ctx, &format!("{lp}.linear_attn.conv1d.weight"))?;
+                let a_log_f32 =
+                    lm_reader.load_f32_buffer(&ctx, &format!("{lp}.linear_attn.A_log"))?;
+                let dt_bias_f32 =
+                    lm_reader.load_f32_buffer(&ctx, &format!("{lp}.linear_attn.dt_bias"))?;
+                let norm_weight =
+                    lm_reader.load_bf16_buffer(&ctx, &format!("{lp}.linear_attn.norm.weight"))?;
+                let out_proj = lm_reader.load_linear_flex(
+                    &ctx,
+                    &format!("{lp}.linear_attn.out_proj.weight"),
+                    None,
+                    false,
+                    precision,
+                )?;
+                layers.push(PhysicalLayerWeights::Gdn(GdnLayerWeights {
+                    input_layernorm,
+                    in_proj_qkv,
+                    in_proj_z,
+                    in_proj_b,
+                    in_proj_a,
+                    conv1d_weight,
+                    a_log_f32,
+                    dt_bias_f32,
+                    norm_weight,
+                    out_proj,
+                    post_layernorm,
+                    mlp_gate_up,
+                    mlp_down,
+                }));
+            }
+        }
+
+        // Loop boundary weights (`lm/loop/weights.safetensors`)
+        let projection = loop_reader.load_linear_flex(
+            &ctx,
+            "projection.weight",
+            None,
+            false,
+            WeightPrecision::Bf16,
+        )?;
+        let log_a = loop_reader.load_f32_vec("log_a")?;
+        let dt_bias = loop_reader.load_f32_vec("dt_bias")?;
+        if log_a.len() != cfg.hidden_size || dt_bias.len() != cfg.hidden_size {
+            return Err(LmError::Config(format!(
+                "loop boundary log_a ({}) / dt_bias ({}) != hidden_size ({})",
+                log_a.len(),
+                dt_bias.len(),
+                cfg.hidden_size
+            )));
+        }
+        if log_a.iter().any(|v| !v.is_finite()) || dt_bias.iter().any(|v| !v.is_finite()) {
+            return Err(LmError::Config(
+                "loop boundary contains non-finite log_a or dt_bias".to_owned(),
+            ));
+        }
+
+        let mut scale_vec = Vec::with_capacity(cfg.hidden_size);
+        let mut decay_vec = Vec::with_capacity(cfg.hidden_size);
+        for (&la, &db) in log_a.iter().zip(dt_bias.iter()) {
+            // Numerically stable softplus(db)
+            #[allow(clippy::cast_possible_truncation)]
+            let sp = if db > 20.0 {
+                db
+            } else {
+                f64::from(db).exp().ln_1p() as f32
+            };
+            #[allow(clippy::cast_possible_truncation)]
+            let dec = (-f64::from(sp) * f64::from(la).exp()).exp() as f32;
+            scale_vec.push(sp);
+            decay_vec.push(dec);
+        }
+        let scale_f32 = ctx.buffer_from_slice(&scale_vec)?;
+        let decay_f32 = ctx.buffer_from_slice(&decay_vec)?;
+
+        let initial_state = if let Some(init_reader) = loop_initial_state
+            && init_reader.contains("initial_state")
+        {
+            init_reader.load_bf16_buffer(&ctx, "initial_state")?
+        } else {
+            // Deterministic seeded initial loop state `[max_seq_len, hidden_size]` ~ N(0,
+            // 1/sqrt(H))
+            let total_init = cfg.max_seq_len.saturating_mul(cfg.hidden_size);
+            #[allow(clippy::cast_precision_loss)]
+            let inv_sqrt_h = 1.0f64 / (cfg.hidden_size as f64).sqrt();
+            let mut init_vals = Vec::with_capacity(total_init);
+            let mut rng_state: u64 = 42;
+            let next_u01 = |st: &mut u64| -> f64 {
+                *st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = *st;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                #[allow(clippy::cast_precision_loss)]
+                let u = ((z >> 11) as f64 + 0.5) * (1.0 / ((1u64 << 53) as f64));
+                u
+            };
+            let mut idx = 0usize;
+            while idx < total_init {
+                let u1 = next_u01(&mut rng_state).max(1e-12);
+                let u2 = next_u01(&mut rng_state);
+                let r = (-2.0 * u1.ln()).sqrt() * inv_sqrt_h;
+                let theta = 2.0 * std::f64::consts::PI * u2;
+                #[allow(clippy::cast_possible_truncation)]
+                init_vals.push(bf16::from_f32((r * theta.cos()) as f32));
+                idx += 1;
+                if idx < total_init {
+                    #[allow(clippy::cast_possible_truncation)]
+                    init_vals.push(bf16::from_f32((r * theta.sin()) as f32));
+                    idx += 1;
+                }
+            }
+            ctx.buffer_from_slice(&init_vals)?
+        };
+
+        let loop_boundary = LoopBoundaryWeights {
+            projection,
+            scale_f32,
+            decay_f32,
+            initial_state,
+            ortho_eps,
+        };
+        Self::from_parts(ctx, cfg, embed_tokens, layers, loop_boundary, final_norm)
+    }
+
+    /// Returns the active model configuration.
+    #[must_use]
+    pub const fn config(&self) -> &LoopedQwen35Config {
+        &self.cfg
+    }
+
+    /// Runs one forward step (single-token decode or chunked multi-token prefill) through all
+    /// `16 + 8 * loop_depth` logical layers, returning FP32 logits for the final token of
+    /// `token_ids`.
+    ///
+    /// Long prefills (`> 256` tokens, e.g. `<abc>` scores) are automatically chunked at `256`
+    /// tokens per command batch so scratch memory stays comfortably within the 64 MiB
+    /// `ScratchArena`, and only the final token row is projected through the LM head.
+    ///
+    /// # Errors
+    /// Returns [`LmError`] on context overflow, empty input, or GPU execution error.
+    pub fn forward_logits(
+        &self,
+        lm_state: &mut LmState,
+        token_ids: &[u32],
+        active_stage: Stage,
+        vocab: &VocabLayout,
+    ) -> LmResult<Vec<f32>> {
+        const PREFILL_CHUNK: usize = 256;
+        if token_ids.is_empty() {
+            return Err(LmError::Config("token_ids must not be empty".to_owned()));
+        }
+        let next_pos = lm_state.pos.saturating_add(token_ids.len());
+        if next_pos > lm_state.max_seq_len {
+            return Err(LmError::ContextOverflow {
+                current: next_pos,
+                limit: lm_state.max_seq_len,
+            });
+        }
+
+        let mut offset = 0usize;
+        while offset < token_ids.len() {
+            let end = (offset + PREFILL_CHUNK).min(token_ids.len());
+            let is_last_chunk = end == token_ids.len();
+            let chunk = token_ids
+                .get(offset..end)
+                .ok_or_else(|| LmError::Config("invalid prefill chunk bounds".to_owned()))?;
+            let maybe_logits =
+                self.forward_chunk(lm_state, chunk, active_stage, vocab, is_last_chunk)?;
+            if let Some(logits) = maybe_logits {
+                return Ok(logits);
+            }
+            offset = end;
+        }
+        Err(LmError::Config(
+            "prefill loop exited without logits".to_owned(),
+        ))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn forward_chunk(
+        &self,
+        lm_state: &mut LmState,
+        token_ids: &[u32],
+        active_stage: Stage,
+        vocab: &VocabLayout,
+        compute_logits: bool,
+    ) -> LmResult<Option<Vec<f32>>> {
+        let seq_len = token_ids.len();
+        let pos_offset = lm_state.pos;
+        let next_pos = pos_offset.saturating_add(seq_len);
+        tracing::trace!(
+            stage = %active_stage,
+            seq_len,
+            pos_offset,
+            compute_logits,
+            logical_layers = self.cfg.loop_depth.logical_layers(),
+            "dispatching Looped Qwen3.5 forward batch"
+        );
+
+        let state = lm_state;
+
+        state.arena.reset();
+        let h_dim = self.cfg.hidden_size;
+        let inter_dim = self.cfg.intermediate_size;
+        let conv_dim = self.cfg.gdn_conv_dim();
+        let gdn_val_dim = self.cfg.gdn_num_v_heads * self.cfg.gdn_head_v_dim;
+        let q_total = self.cfg.num_q_heads * self.cfg.head_dim;
+        let kv_total = self.cfg.num_kv_heads * self.cfg.head_dim;
+
+        state.tok_buf.write_slice(0, token_ids)?;
+        let tok_slice = state.tok_buf.subslice(0, seq_len * 4)?;
+        let hidden = state.arena.alloc_elems::<bf16>(seq_len * h_dim)?;
+        let norm_buf = state.arena.alloc_elems::<bf16>(seq_len * h_dim)?;
+        let mixer_out = state.arena.alloc_elems::<bf16>(seq_len * h_dim)?;
+        let loop_write = state.arena.alloc_elems::<bf16>(seq_len * h_dim)?;
+
+        // Shared GDN scratch
+        let qkv_buf = state.arena.alloc_elems::<bf16>(seq_len * conv_dim)?;
+        let mixed_buf = state.arena.alloc_elems::<bf16>(seq_len * conv_dim)?;
+        let z_buf = state.arena.alloc_elems::<bf16>(seq_len * gdn_val_dim)?;
+        let b_buf = state
+            .arena
+            .alloc_elems::<bf16>(seq_len * self.cfg.gdn_num_v_heads)?;
+        let a_buf = state
+            .arena
+            .alloc_elems::<bf16>(seq_len * self.cfg.gdn_num_v_heads)?;
+        let gdn_y_f32 = state.arena.alloc_elems::<f32>(seq_len * gdn_val_dim)?;
+        let gdn_normed = state.arena.alloc_elems::<bf16>(seq_len * gdn_val_dim)?;
+        let wy_scratch = if seq_len >= 32 {
+            let need = gdn_wy_scratch_bytes(
+                seq_len,
+                self.cfg.gdn_num_v_heads,
+                self.cfg.gdn_head_k_dim,
+                self.cfg.gdn_head_v_dim,
+            );
+            state.arena.alloc(need).ok()
+        } else {
+            None
+        };
+
+        // Shared FullAttn scratch
+        let q_gate_buf = state.arena.alloc_elems::<bf16>(seq_len * 2 * q_total)?;
+        let q_buf = state.arena.alloc_elems::<bf16>(seq_len * q_total)?;
+        let gate_buf = state.arena.alloc_elems::<bf16>(seq_len * q_total)?;
+        let k_buf = state.arena.alloc_elems::<bf16>(seq_len * kv_total)?;
+        let v_buf = state.arena.alloc_elems::<bf16>(seq_len * kv_total)?;
+        let attn_out = state.arena.alloc_elems::<bf16>(seq_len * q_total)?;
+
+        // Shared MLP scratch (fused gate+up -> swiglu_split)
+        let mlp_gate_up = state.arena.alloc_elems::<bf16>(seq_len * 2 * inter_dim)?;
+        let mlp_act = state.arena.alloc_elems::<bf16>(seq_len * inter_dim)?;
+
+        let batch = self.ctx.begin_unretained_batch()?;
+
+        encode_embed_lookup_bf16(
+            &self.ctx,
+            &batch,
+            self.embed_tokens.as_slice(),
+            tok_slice,
+            hidden,
+            seq_len,
+            h_dim,
+            self.cfg.vocab_size,
+        )?;
+
+        let layer_map = self.cfg.logical_layer_map();
+        let mut core_visit_idx = 0usize;
+
+        for (logical_idx, &phys_idx) in layer_map.iter().enumerate() {
+            // Loop boundary injection before every entry to physical layer `core_start`.
+            if phys_idx == self.cfg.core_start {
+                if core_visit_idx == 0 {
+                    encode_linear(
+                        &self.ctx,
+                        &batch,
+                        hidden,
+                        &self.loop_boundary.projection,
+                        loop_write,
+                        seq_len,
+                    )?;
+                    encode_scale_rows_bf16_by_f32(
+                        &self.ctx,
+                        &batch,
+                        loop_write,
+                        self.loop_boundary.scale_f32.as_slice(),
+                        loop_write,
+                        seq_len,
+                        h_dim,
+                    )?;
+                    let init_slice = self
+                        .loop_boundary
+                        .initial_state
+                        .subslice(pos_offset * h_dim * 2, seq_len * h_dim * 2)?;
+                    encode_loop_ortho_inject_bf16(
+                        &self.ctx,
+                        &batch,
+                        init_slice,
+                        loop_write,
+                        self.loop_boundary.decay_f32.as_slice(),
+                        hidden,
+                        seq_len,
+                        h_dim,
+                        self.loop_boundary.ortho_eps,
+                    )?;
+                } else {
+                    encode_loop_ortho_inject_bf16(
+                        &self.ctx,
+                        &batch,
+                        hidden,
+                        loop_write,
+                        self.loop_boundary.decay_f32.as_slice(),
+                        hidden,
+                        seq_len,
+                        h_dim,
+                        self.loop_boundary.ortho_eps,
+                    )?;
+                }
+                core_visit_idx += 1;
+            }
+
+            let Some(layer) = self.layers.get(phys_idx) else {
+                return Err(LmError::Config(format!(
+                    "physical layer index {phys_idx} out of bounds"
+                )));
+            };
+            let Some(vstate) = state.visits.get_mut(logical_idx) else {
+                return Err(LmError::Config(format!(
+                    "logical visit index {logical_idx} out of bounds"
+                )));
+            };
+
+            match (layer, vstate) {
+                (
+                    PhysicalLayerWeights::Gdn(g),
+                    VisitState::Gdn {
+                        conv_state,
+                        recurrent_state_f32,
+                        has_conv_state,
+                    },
+                ) => {
+                    encode_rmsnorm_offset_bf16(
+                        &self.ctx,
+                        &batch,
+                        hidden,
+                        g.input_layernorm.as_slice(),
+                        norm_buf,
+                        seq_len,
+                        h_dim,
+                        self.cfg.rms_norm_eps,
+                    )?;
+
+                    encode_linear(
+                        &self.ctx,
+                        &batch,
+                        norm_buf,
+                        &g.in_proj_qkv,
+                        qkv_buf,
+                        seq_len,
+                    )?;
+                    encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_z, z_buf, seq_len)?;
+                    encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_b, b_buf, seq_len)?;
+                    encode_linear(&self.ctx, &batch, norm_buf, &g.in_proj_a, a_buf, seq_len)?;
+
+                    encode_causal_conv1d_silu_bf16(
+                        &self.ctx,
+                        &batch,
+                        qkv_buf,
+                        g.conv1d_weight.as_slice(),
+                        conv_state.as_slice(),
+                        mixed_buf,
+                        CausalConv1dParams {
+                            seq_len,
+                            channels: conv_dim,
+                            kernel_size: self.cfg.gdn_conv_kernel,
+                            has_state: *has_conv_state,
+                            update_state: true,
+                            reverse: false,
+                        },
+                    )?;
+                    *has_conv_state = true;
+
+                    encode_gdn_chunkwise_wy_f32(
+                        &self.ctx,
+                        &batch,
+                        mixed_buf,
+                        b_buf,
+                        a_buf,
+                        g.a_log_f32.as_slice(),
+                        g.dt_bias_f32.as_slice(),
+                        recurrent_state_f32.as_slice(),
+                        gdn_y_f32,
+                        wy_scratch,
+                        GdnScanParams {
+                            seq_len,
+                            commit_len: seq_len,
+                            num_k_heads: self.cfg.gdn_num_k_heads,
+                            num_v_heads: self.cfg.gdn_num_v_heads,
+                            head_k_dim: self.cfg.gdn_head_k_dim,
+                            head_v_dim: self.cfg.gdn_head_v_dim,
+                        },
+                    )?;
+
+                    encode_rmsnorm_gated_bf16(
+                        &self.ctx,
+                        &batch,
+                        gdn_y_f32,
+                        z_buf,
+                        g.norm_weight.as_slice(),
+                        gdn_normed,
+                        seq_len * self.cfg.gdn_num_v_heads,
+                        self.cfg.gdn_head_v_dim,
+                        self.cfg.rms_norm_eps,
+                    )?;
+
+                    encode_linear(
+                        &self.ctx,
+                        &batch,
+                        gdn_normed,
+                        &g.out_proj,
+                        mixer_out,
+                        seq_len,
+                    )?;
+
+                    // Fused residual add + post-attention RMSNorm + fused gate_up MLP
+                    encode_add_rmsnorm_offset_bf16(
+                        &self.ctx,
+                        &batch,
+                        hidden,
+                        mixer_out,
+                        g.post_layernorm.as_slice(),
+                        hidden,
+                        norm_buf,
+                        seq_len,
+                        h_dim,
+                        self.cfg.rms_norm_eps,
+                    )?;
+                    encode_linear(
+                        &self.ctx,
+                        &batch,
+                        norm_buf,
+                        &g.mlp_gate_up,
+                        mlp_gate_up,
+                        seq_len,
+                    )?;
+                    encode_swiglu_split_bf16(
+                        &self.ctx,
+                        &batch,
+                        mlp_gate_up,
+                        mlp_act,
+                        seq_len,
+                        inter_dim,
+                    )?;
+                    encode_linear(&self.ctx, &batch, mlp_act, &g.mlp_down, mixer_out, seq_len)?;
+                    encode_add_bf16(
+                        &self.ctx,
+                        &batch,
+                        hidden,
+                        mixer_out,
+                        hidden,
+                        seq_len * h_dim,
+                    )?;
+                }
+                (PhysicalLayerWeights::FullAttn(a), VisitState::FullAttn { k_cache, v_cache }) => {
+                    encode_rmsnorm_offset_bf16(
+                        &self.ctx,
+                        &batch,
+                        hidden,
+                        a.input_layernorm.as_slice(),
+                        norm_buf,
+                        seq_len,
+                        h_dim,
+                        self.cfg.rms_norm_eps,
+                    )?;
+
+                    encode_linear(&self.ctx, &batch, norm_buf, &a.q_proj, q_gate_buf, seq_len)?;
+                    encode_linear(&self.ctx, &batch, norm_buf, &a.k_proj, k_buf, seq_len)?;
+                    encode_linear(&self.ctx, &batch, norm_buf, &a.v_proj, v_buf, seq_len)?;
+
+                    encode_split_q_gate_bf16(
+                        &self.ctx,
+                        &batch,
+                        q_gate_buf,
+                        q_buf,
+                        gate_buf,
+                        seq_len,
+                        self.cfg.num_q_heads,
+                        self.cfg.head_dim,
+                    )?;
+
+                    encode_rmsnorm_offset_bf16(
+                        &self.ctx,
+                        &batch,
+                        q_buf,
+                        a.q_norm.as_slice(),
+                        q_buf,
+                        seq_len * self.cfg.num_q_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rms_norm_eps,
+                    )?;
+                    encode_rmsnorm_offset_bf16(
+                        &self.ctx,
+                        &batch,
+                        k_buf,
+                        a.k_norm.as_slice(),
+                        k_buf,
+                        seq_len * self.cfg.num_kv_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rms_norm_eps,
+                    )?;
+
+                    encode_partial_rope_bf16(
+                        &self.ctx,
+                        &batch,
+                        q_buf,
+                        seq_len,
+                        self.cfg.num_q_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rotary_dim,
+                        pos_offset,
+                        self.cfg.rope_theta,
+                    )?;
+                    encode_partial_rope_bf16(
+                        &self.ctx,
+                        &batch,
+                        k_buf,
+                        seq_len,
+                        self.cfg.num_kv_heads,
+                        self.cfg.head_dim,
+                        self.cfg.rotary_dim,
+                        pos_offset,
+                        self.cfg.rope_theta,
+                    )?;
+
+                    encode_kv_cache_write_bf16(
+                        &self.ctx,
+                        &batch,
+                        k_buf,
+                        k_cache.as_slice(),
+                        seq_len,
+                        kv_total,
+                        pos_offset,
+                        self.cfg.max_seq_len,
+                    )?;
+                    encode_kv_cache_write_bf16(
+                        &self.ctx,
+                        &batch,
+                        v_buf,
+                        v_cache.as_slice(),
+                        seq_len,
+                        kv_total,
+                        pos_offset,
+                        self.cfg.max_seq_len,
+                    )?;
+
+                    #[allow(clippy::cast_precision_loss)]
+                    let scale = 1.0f32 / (self.cfg.head_dim as f32).sqrt();
+                    encode_sdpa_gqa_gated_bf16(
+                        &self.ctx,
+                        &batch,
+                        q_buf,
+                        k_cache.as_slice(),
+                        v_cache.as_slice(),
+                        Some(gate_buf),
+                        attn_out,
+                        SdpaParams {
+                            l_q: seq_len,
+                            l_k: next_pos,
+                            num_q_heads: self.cfg.num_q_heads,
+                            num_kv_heads: self.cfg.num_kv_heads,
+                            head_dim: self.cfg.head_dim,
+                            scale,
+                            is_causal: true,
+                            q_offset: pos_offset,
+                        },
+                    )?;
+
+                    encode_linear(&self.ctx, &batch, attn_out, &a.o_proj, mixer_out, seq_len)?;
+
+                    // Fused residual add + post-attention RMSNorm + fused gate_up MLP
+                    encode_add_rmsnorm_offset_bf16(
+                        &self.ctx,
+                        &batch,
+                        hidden,
+                        mixer_out,
+                        a.post_layernorm.as_slice(),
+                        hidden,
+                        norm_buf,
+                        seq_len,
+                        h_dim,
+                        self.cfg.rms_norm_eps,
+                    )?;
+                    encode_linear(
+                        &self.ctx,
+                        &batch,
+                        norm_buf,
+                        &a.mlp_gate_up,
+                        mlp_gate_up,
+                        seq_len,
+                    )?;
+                    encode_swiglu_split_bf16(
+                        &self.ctx,
+                        &batch,
+                        mlp_gate_up,
+                        mlp_act,
+                        seq_len,
+                        inter_dim,
+                    )?;
+                    encode_linear(&self.ctx, &batch, mlp_act, &a.mlp_down, mixer_out, seq_len)?;
+                    encode_add_bf16(
+                        &self.ctx,
+                        &batch,
+                        hidden,
+                        mixer_out,
+                        hidden,
+                        seq_len * h_dim,
+                    )?;
+                }
+                _ => {
+                    return Err(LmError::Config(
+                        "visit state type mismatched physical layer type".to_owned(),
+                    ));
+                }
+            }
+        }
+
+        if !compute_logits {
+            batch.commit_and_wait()?;
+            state.pos = next_pos;
+            return Ok(None);
+        }
+
+        // Final zero-centered RMSNorm (`1 + w`) on the last token row only, then project a single
+        // row through the stage-sliced LM head.
+        let last_hidden = hidden.subslice((seq_len - 1) * h_dim * 2, h_dim * 2)?;
+        let last_norm = norm_buf.subslice(0, h_dim * 2)?;
+        encode_rmsnorm_offset_bf16(
+            &self.ctx,
+            &batch,
+            last_hidden,
+            self.final_norm.as_slice(),
+            last_norm,
+            1,
+            h_dim,
+            self.cfg.rms_norm_eps,
+        )?;
+
+        match active_stage {
+            Stage::Music => {
+                // Project only `[first_music_id..=last_music_id]` plus the 2 stop tokens (~88%
+                // bandwidth cut).
+                let music_count =
+                    (vocab.last_music_id.saturating_sub(vocab.first_music_id) as usize) + 1;
+                let music_head = self.embed_tokens.subslice(
+                    (vocab.first_music_id as usize) * h_dim * 2,
+                    music_count * h_dim * 2,
+                )?;
+                let eos_row = self
+                    .embed_tokens
+                    .subslice((vocab.eos_token_id as usize) * h_dim * 2, h_dim * 2)?;
+                let im_end_row = self
+                    .embed_tokens
+                    .subslice((vocab.im_end_token_id as usize) * h_dim * 2, h_dim * 2)?;
+
+                let logits_bf16 = state.arena.alloc_elems::<bf16>(music_count)?;
+                let logits_f32 = state.arena.alloc_elems::<f32>(music_count)?;
+                let eos_out = state.arena.alloc_elems::<bf16>(1)?;
+                let im_end_out = state.arena.alloc_elems::<bf16>(1)?;
+
+                encode_linear_bf16(
+                    &self.ctx,
+                    &batch,
+                    last_norm,
+                    music_head,
+                    None,
+                    logits_bf16,
+                    1,
+                    h_dim,
+                    music_count,
+                )?;
+                encode_linear_bf16(
+                    &self.ctx, &batch, last_norm, eos_row, None, eos_out, 1, h_dim, 1,
+                )?;
+                encode_linear_bf16(
+                    &self.ctx, &batch, last_norm, im_end_row, None, im_end_out, 1, h_dim, 1,
+                )?;
+                encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, music_count)?;
+                batch.commit_and_wait()?;
+
+                state.pos = next_pos;
+                let music_vals = logits_f32.read_vec::<f32>(music_count)?;
+                let eos_vals = eos_out.read_vec::<bf16>(1)?;
+                let im_end_vals = im_end_out.read_vec::<bf16>(1)?;
+
+                let mut full = vec![f32::NEG_INFINITY; self.cfg.vocab_size];
+                if let Some(dst) = full.get_mut(
+                    (vocab.first_music_id as usize)..(vocab.first_music_id as usize) + music_count,
+                ) {
+                    dst.copy_from_slice(&music_vals);
+                }
+                if let (Some(slot), Some(val)) =
+                    (full.get_mut(vocab.eos_token_id as usize), eos_vals.first())
+                {
+                    *slot = val.to_f32();
+                }
+                if let (Some(slot), Some(val)) = (
+                    full.get_mut(vocab.im_end_token_id as usize),
+                    im_end_vals.first(),
+                ) {
+                    *slot = val.to_f32();
+                }
+                Ok(Some(full))
+            }
+            Stage::Plan => {
+                // Skip the 32,768 masked-out music rows `[first_music_id..=last_music_id]` (~134
+                // MB/tok).
+                let v_sz = self.cfg.vocab_size;
+                let prefix_rows = (vocab.first_music_id as usize).min(v_sz);
+                let tail_start = (vocab.last_music_id as usize).saturating_add(1).min(v_sz);
+                let tail_rows = v_sz.saturating_sub(tail_start);
+
+                let pref_bf16 = state.arena.alloc_elems::<bf16>(prefix_rows)?;
+                let pref_f32 = state.arena.alloc_elems::<f32>(prefix_rows)?;
+                if prefix_rows > 0 {
+                    let pref_head = self.embed_tokens.subslice(0, prefix_rows * h_dim * 2)?;
+                    encode_linear_bf16(
+                        &self.ctx,
+                        &batch,
+                        last_norm,
+                        pref_head,
+                        None,
+                        pref_bf16,
+                        1,
+                        h_dim,
+                        prefix_rows,
+                    )?;
+                    encode_bf16_to_f32(&self.ctx, &batch, pref_bf16, pref_f32, prefix_rows)?;
+                }
+                let tail_f32 = if tail_rows > 0 {
+                    let tb = state.arena.alloc_elems::<bf16>(tail_rows)?;
+                    let tf = state.arena.alloc_elems::<f32>(tail_rows)?;
+                    let tail_head = self
+                        .embed_tokens
+                        .subslice(tail_start * h_dim * 2, tail_rows * h_dim * 2)?;
+                    encode_linear_bf16(
+                        &self.ctx, &batch, last_norm, tail_head, None, tb, 1, h_dim, tail_rows,
+                    )?;
+                    encode_bf16_to_f32(&self.ctx, &batch, tb, tf, tail_rows)?;
+                    Some(tf)
+                } else {
+                    None
+                };
+                batch.commit_and_wait()?;
+
+                state.pos = next_pos;
+                let mut full = vec![f32::NEG_INFINITY; v_sz];
+                if prefix_rows > 0 {
+                    let p_vals = pref_f32.read_vec::<f32>(prefix_rows)?;
+                    if let Some(dst) = full.get_mut(..prefix_rows) {
+                        dst.copy_from_slice(&p_vals);
+                    }
+                }
+                if let Some(tf) = tail_f32 {
+                    let t_vals = tf.read_vec::<f32>(tail_rows)?;
+                    if let Some(dst) = full.get_mut(tail_start..tail_start + tail_rows) {
+                        dst.copy_from_slice(&t_vals);
+                    }
+                }
+                Ok(Some(full))
+            }
+            Stage::Abc => {
+                // Skip all rows >= text_limit (`apply_stage_vocab_mask` masks them to -inf).
+                let v_sz = self.cfg.vocab_size;
+                let text_rows = (vocab.text_limit as usize).min(v_sz);
+                let logits_bf16 = state.arena.alloc_elems::<bf16>(text_rows)?;
+                let logits_f32 = state.arena.alloc_elems::<f32>(text_rows)?;
+                if text_rows > 0 {
+                    let head = self.embed_tokens.subslice(0, text_rows * h_dim * 2)?;
+                    encode_linear_bf16(
+                        &self.ctx,
+                        &batch,
+                        last_norm,
+                        head,
+                        None,
+                        logits_bf16,
+                        1,
+                        h_dim,
+                        text_rows,
+                    )?;
+                    encode_bf16_to_f32(&self.ctx, &batch, logits_bf16, logits_f32, text_rows)?;
+                }
+                batch.commit_and_wait()?;
+
+                state.pos = next_pos;
+                let mut full = vec![f32::NEG_INFINITY; v_sz];
+                if text_rows > 0 {
+                    let vals = logits_f32.read_vec::<f32>(text_rows)?;
+                    if let Some(dst) = full.get_mut(..text_rows) {
+                        dst.copy_from_slice(&vals);
+                    }
+                }
+                Ok(Some(full))
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+mod tests {
+    use super::*;
+    use crate::{
+        lm::sampler::{
+            DeterministicRng, apply_stage_vocab_mask, apply_window_repetition_penalty,
+            sample_from_logits,
+        },
+        metal_runtime::quantize_bf16_to_int4_g32,
+    };
+
+    fn make_bf16_buf(ctx: &MetalContext, len: usize, scale: f32) -> MetalBuffer {
+        let vals: Vec<bf16> = (0..len)
+            .map(|i| bf16::from_f32((((i * 13) % 29) as f32 - 14.0) * scale))
+            .collect();
+        ctx.buffer_from_slice(&vals)
+            .unwrap_or_else(|_| unreachable!())
+    }
+
+    fn make_linear(ctx: &MetalContext, out_f: usize, in_f: usize, quant4: bool) -> LinearWeight {
+        let vals: Vec<bf16> = (0..out_f * in_f)
+            .map(|i| bf16::from_f32((((i * 7) % 19) as f32 - 9.0) * 0.02))
+            .collect();
+        if quant4 && in_f.is_multiple_of(32) {
+            quantize_bf16_to_int4_g32(ctx, &vals, out_f, in_f, None)
+                .unwrap_or_else(|_| unreachable!())
+        } else {
+            LinearWeight::Bf16 {
+                weight: ctx
+                    .buffer_from_slice(&vals)
+                    .unwrap_or_else(|_| unreachable!()),
+                bias: None,
+                in_features: in_f,
+                out_features: out_f,
+            }
+        }
+    }
+
+    #[test]
+    fn test_should_run_synthetic_looped_qwen35_prefill_and_music_decode_on_metal() {
+        let ctx = Arc::new(MetalContext::new().unwrap_or_else(|_| unreachable!()));
+        // Mini 12-physical-layer looped Qwen3.5 (4 prelude + 4 core x 2 + 4 coda = 16 logical
+        // layers)
+        let cfg = LoopedQwen35Config {
+            hidden_size: 64,
+            intermediate_size: 128,
+            num_physical_layers: 12,
+            core_start: 4,
+            core_end: 8,
+            full_attention_interval: 4,
+            num_q_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 32,
+            rotary_dim: 16,
+            rope_theta: 10_000_000.0,
+            gdn_num_k_heads: 2,
+            gdn_num_v_heads: 2,
+            gdn_head_k_dim: 32,
+            gdn_head_v_dim: 32,
+            gdn_conv_kernel: 4,
+            vocab_size: 128,
+            rms_norm_eps: 1e-6,
+            max_seq_len: 64,
+            loop_depth: LoopDepth::Two,
+        };
+        let vocab = VocabLayout {
+            vocab_size: 128,
+            text_limit: 80,
+            first_music_id: 88,
+            last_music_id: 119,
+            eos_token_id: 126,
+            im_end_token_id: 127,
+            think_end_token_id: 82,
+        };
+
+        let conv_dim = cfg.gdn_conv_dim();
+        let val_dim = cfg.gdn_num_v_heads * cfg.gdn_head_v_dim;
+        let q_tot = cfg.num_q_heads * cfg.head_dim;
+        let kv_tot = cfg.num_kv_heads * cfg.head_dim;
+
+        let mut layers = Vec::with_capacity(cfg.num_physical_layers);
+        for i in 0..cfg.num_physical_layers {
+            if cfg.is_full_attention(i) {
+                layers.push(PhysicalLayerWeights::FullAttn(FullAttnLayerWeights {
+                    input_layernorm: make_bf16_buf(&ctx, cfg.hidden_size, 0.01),
+                    q_proj: make_linear(&ctx, 2 * q_tot, cfg.hidden_size, true),
+                    k_proj: make_linear(&ctx, kv_tot, cfg.hidden_size, true),
+                    v_proj: make_linear(&ctx, kv_tot, cfg.hidden_size, true),
+                    q_norm: make_bf16_buf(&ctx, cfg.head_dim, 0.01),
+                    k_norm: make_bf16_buf(&ctx, cfg.head_dim, 0.01),
+                    o_proj: make_linear(&ctx, cfg.hidden_size, q_tot, true),
+                    post_layernorm: make_bf16_buf(&ctx, cfg.hidden_size, 0.01),
+                    mlp_gate_up: make_linear(
+                        &ctx,
+                        2 * cfg.intermediate_size,
+                        cfg.hidden_size,
+                        true,
+                    ),
+                    mlp_down: make_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, true),
+                }));
+            } else {
+                layers.push(PhysicalLayerWeights::Gdn(GdnLayerWeights {
+                    input_layernorm: make_bf16_buf(&ctx, cfg.hidden_size, 0.01),
+                    in_proj_qkv: make_linear(&ctx, conv_dim, cfg.hidden_size, true),
+                    in_proj_z: make_linear(&ctx, val_dim, cfg.hidden_size, true),
+                    in_proj_b: make_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, false),
+                    in_proj_a: make_linear(&ctx, cfg.gdn_num_v_heads, cfg.hidden_size, false),
+                    conv1d_weight: make_bf16_buf(&ctx, conv_dim * cfg.gdn_conv_kernel, 0.05),
+                    a_log_f32: ctx
+                        .buffer_from_slice(&vec![-1.0f32; cfg.gdn_num_v_heads])
+                        .unwrap_or_else(|_| unreachable!()),
+                    dt_bias_f32: ctx
+                        .buffer_from_slice(&vec![0.2f32; cfg.gdn_num_v_heads])
+                        .unwrap_or_else(|_| unreachable!()),
+                    norm_weight: ctx
+                        .buffer_from_slice(&vec![bf16::ONE; cfg.gdn_head_v_dim])
+                        .unwrap_or_else(|_| unreachable!()),
+                    out_proj: make_linear(&ctx, cfg.hidden_size, val_dim, true),
+                    post_layernorm: make_bf16_buf(&ctx, cfg.hidden_size, 0.01),
+                    mlp_gate_up: make_linear(
+                        &ctx,
+                        2 * cfg.intermediate_size,
+                        cfg.hidden_size,
+                        true,
+                    ),
+                    mlp_down: make_linear(&ctx, cfg.hidden_size, cfg.intermediate_size, true),
+                }));
+            }
+        }
+
+        let loop_boundary = LoopBoundaryWeights {
+            projection: make_linear(&ctx, cfg.hidden_size, cfg.hidden_size, false),
+            scale_f32: ctx
+                .buffer_from_slice(&vec![0.5f32; cfg.hidden_size])
+                .unwrap_or_else(|_| unreachable!()),
+            decay_f32: ctx
+                .buffer_from_slice(&vec![0.7f32; cfg.hidden_size])
+                .unwrap_or_else(|_| unreachable!()),
+            initial_state: make_bf16_buf(&ctx, cfg.max_seq_len * cfg.hidden_size, 0.01),
+            ortho_eps: Some(1e-6),
+        };
+
+        let model = LoopedQwen35Model::from_parts(
+            Arc::clone(&ctx),
+            cfg,
+            make_bf16_buf(&ctx, cfg.vocab_size * cfg.hidden_size, 0.03),
+            layers,
+            loop_boundary,
+            make_bf16_buf(&ctx, cfg.hidden_size, 0.01),
+        );
+        assert!(model.is_ok());
+
+        if let Ok(model) = model {
+            let state = LmState::new(&ctx, &cfg);
+            assert!(state.is_ok());
+            if let Ok(mut state) = state {
+                // 1) Prefill 4 tokens in Plan stage
+                let plan_logits =
+                    model.forward_logits(&mut state, &[1, 2, 3, 4], Stage::Plan, &vocab);
+                assert!(plan_logits.is_ok());
+                assert_eq!(state.position(), 4);
+
+                // 2) Generate 5 music tokens using sliced 34-row music head + exact f32 sampler
+                let mut rng = DeterministicRng::new(42);
+                let mut history = Vec::new();
+                let mut cur = 88u32;
+                let params = crate::core::SamplingParams::music_default();
+                for _ in 0..5 {
+                    let logits = model.forward_logits(&mut state, &[cur], Stage::Music, &vocab);
+                    assert!(logits.is_ok());
+                    if let Ok(mut logits) = logits {
+                        apply_stage_vocab_mask(&mut logits, Stage::Music, &vocab);
+                        apply_window_repetition_penalty(
+                            &mut logits,
+                            &history,
+                            params.penalty,
+                            params.window,
+                        );
+                        let tok = sample_from_logits(&logits, &params, &mut rng);
+                        assert!(tok.is_ok());
+                        if let Ok(tok) = tok {
+                            assert!(
+                                (tok >= vocab.first_music_id && tok <= vocab.last_music_id)
+                                    || vocab.is_stop_token(Stage::Music, tok)
+                            );
+                            history.push(tok);
+                            cur = tok;
+                        }
+                    }
+                }
+                assert_eq!(state.position(), 9);
+            }
+        }
+    }
+}

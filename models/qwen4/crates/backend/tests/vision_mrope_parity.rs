@@ -4,13 +4,13 @@
 #![allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_metal::MetalContext;
+use tensa_qwen4_backend::{
     Backend, CommandList, DeviceBuffer, IndexerMropeParams, IndexerParams, IndexerRopeOffsetParams,
     Placement, QsaMropeParams, QsaParams, QsaRopeOffsetParams, Qwen4Kernels, VisionAttnParams,
     VisionGemmEpilogue, VisionGemmParams, VisionNormParams, VisionPosInterpParams,
     VisionRope2dParams, VisionScatterParams,
 };
-use tensa_metal::MetalContext;
 
 fn det_vec(len: usize, seed: u64, scale: f32) -> Vec<bf16> {
     let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;

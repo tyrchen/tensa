@@ -7,13 +7,11 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::{
-    chat_catalog::{ChatCatalog, ChatEntry},
-    host::ChatMetrics,
-};
+use crate::{chat_catalog::ChatCatalog, host::ChatMetrics};
 
+/// Atomic chat telemetry counters retained independently of model leases and routers.
 #[derive(Debug, Default)]
-pub(crate) struct ChatCounters {
+pub struct ChatCounters {
     requests_total: AtomicU64,
     requests_failed: AtomicU64,
     requests_cancelled: AtomicU64,
@@ -27,24 +25,29 @@ pub(crate) struct ChatCounters {
 }
 
 impl ChatCounters {
+    /// Increments the active in-flight HTTP inference request count.
     pub fn inc_in_flight(&self) {
         self.in_flight_requests.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Decrements the active in-flight HTTP inference request count.
     pub fn dec_in_flight(&self) {
         self.in_flight_requests.fetch_sub(1, Ordering::Relaxed);
     }
 
+    /// Records a failed inference request.
     pub fn record_failure(&self) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         self.requests_failed.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records a cancelled inference request.
     pub fn record_cancelled(&self) {
         self.requests_total.fetch_add(1, Ordering::Relaxed);
         self.requests_cancelled.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// Records completed or cancelled generation token and latency counters.
     pub fn record_generation(
         &self,
         prompt: usize,
@@ -76,6 +79,8 @@ impl ChatCounters {
             .fetch_add(micros(decode_secs), Ordering::Relaxed);
     }
 
+    /// Captures a point-in-time [`ChatMetrics`] snapshot.
+    #[must_use]
     pub fn snapshot(&self) -> ChatMetrics {
         let load = |value: &AtomicU64| value.load(Ordering::Relaxed);
         let generated = load(&self.generated_tokens_total);
@@ -99,6 +104,8 @@ impl ChatCounters {
         }
     }
 
+    /// Converts the current counters into Prometheus [`Samples`].
+    #[must_use]
     pub fn samples(&self) -> Samples {
         use Sample::*;
         let chat = self.snapshot();
@@ -133,12 +140,19 @@ impl ChatCounters {
     }
 }
 
-pub(crate) enum Sample {
+/// Single typed Prometheus metric sample used for family-level composition.
+#[derive(Debug, Clone)]
+pub enum Sample {
+    /// Monotonically increasing integer counter (summed across checkpoints).
     Counter(u64),
+    /// Cumulative duration in microseconds, formatted as fractional seconds (summed across
+    /// checkpoints).
     Micros(u64),
+    /// Disjoint resource gauge (summed across checkpoints).
     Gauge(u64),
+    /// Non-additive per-checkpoint observation (e.g. throughput or ratio).
     Observation(String),
-    #[cfg(feature = "qwen4")]
+    /// Process-wide counter emitted once without per-checkpoint labels.
     ProcessCounter(u64),
 }
 
@@ -154,9 +168,7 @@ impl Sample {
         match self {
             Self::Observation(value) => value.clone(),
             Self::Micros(n) => seconds(u128::from(*n)),
-            Self::Gauge(n) | Self::Counter(n) => n.to_string(),
-            #[cfg(feature = "qwen4")]
-            Self::ProcessCounter(n) => n.to_string(),
+            Self::Gauge(n) | Self::Counter(n) | Self::ProcessCounter(n) => n.to_string(),
         }
     }
 }
@@ -165,9 +177,12 @@ fn seconds(us: u128) -> String {
     format!("{}.{:06}", us / 1_000_000, us % 1_000_000)
 }
 
-pub(crate) type Samples = Vec<(&'static str, Sample)>;
+/// Ordered list of `(metric_suffix, Sample)` entries for one checkpoint.
+pub type Samples = Vec<(&'static str, Sample)>;
 
-pub(crate) fn single(family: &str, samples: Samples) -> String {
+/// Formats a single checkpoint's Prometheus samples with `family` prefix.
+#[must_use]
+pub fn single(family: &str, samples: Samples) -> String {
     let mut out = String::new();
     for (key, sample) in samples {
         let _ = writeln!(out, "# TYPE {family}_{key} {}", sample.kind());
@@ -184,20 +199,13 @@ fn escape(value: &str) -> String {
 }
 
 pub(crate) fn multiple(catalog: &ChatCatalog) -> String {
-    render(catalog.entries.iter().filter_map(|(id, entry)| {
-        let (family, samples) = match entry {
-            #[cfg(feature = "qwen4")]
-            ChatEntry::Qwen4(qwen) => ("qwen4", qwen.metrics.samples()),
-            #[cfg(feature = "gemma4")]
-            ChatEntry::Gemma4(gemma) => ("gemma4", gemma.metrics.samples()),
-            #[cfg(feature = "train")]
-            ChatEntry::CausalLm(_) => return None,
-        };
-        Some((id.as_str(), family, samples))
+    render(catalog.entries.iter().filter_map(|(id, backend)| {
+        Some((id.as_str(), backend.family(), backend.prometheus_samples()?))
     }))
 }
 
-fn render<'a>(checkpoints: impl Iterator<Item = (&'a str, &'static str, Samples)>) -> String {
+/// Renders multi-checkpoint Prometheus samples with `model` / `family` labels and additive totals.
+pub fn render<'a>(checkpoints: impl Iterator<Item = (&'a str, &'static str, Samples)>) -> String {
     let mut groups = BTreeMap::<_, Vec<_>>::new();
     for (id, family, samples) in checkpoints {
         let labels = format!("model=\"{}\",family=\"{}\"", escape(id), escape(family));
@@ -215,9 +223,8 @@ fn render<'a>(checkpoints: impl Iterator<Item = (&'a str, &'static str, Samples)
         };
         let kind = first.kind();
         let _ = writeln!(out, "# TYPE {family}_{key} {kind}");
-        #[cfg(feature = "qwen4")]
         if let Sample::ProcessCounter(value) = first {
-            // The NVMe counter is process-wide, even with several engines.
+            // Process-wide counters are emitted once even with several checkpoints.
             let _ = writeln!(out, "{family}_{key} {value}");
             continue;
         }

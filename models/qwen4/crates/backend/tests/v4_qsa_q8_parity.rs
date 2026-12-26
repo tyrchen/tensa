@@ -3,10 +3,10 @@
 #![cfg(target_os = "macos")]
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_metal::MetalContext;
+use tensa_qwen4_backend::{
     Backend, CommandList, DeviceBuffer, Placement, QsaKvQ8Params, Qwen4Kernels,
 };
-use tensa_metal::MetalContext;
 
 #[test]
 fn test_should_roundtrip_qsa_kv_q8_with_sub_1e2_error_and_half_footprint() {

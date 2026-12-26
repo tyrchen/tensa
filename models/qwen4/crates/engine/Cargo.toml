@@ -1,7 +1,9 @@
 [package]
-name = "qwen4-rs-engine"
-description = "Backend-generic, forbid(unsafe_code) 40-layer Qwen4-35B-A3B inference engine (Apple Metal and NVIDIA CUDA)"
-version = "0.5.5"
+name = "tensa-qwen4"
+description = "Qwen4-35B-A3B native Metal/CUDA inference engine, domain configuration, and tokenizer/grammar pipeline"
+categories = ["science", "command-line-utilities"]
+keywords = ["tensa", "qwen4", "llm", "metal", "cuda"]
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -19,37 +21,43 @@ exclude = [
 
 [features]
 default = []
-cuda = ["qwen4-rs-backend/cuda", "dep:tensa-cuda"]
+cuda = ["tensa-qwen4-backend/cuda", "dep:tensa-cuda"]
 
 [dependencies]
 base64.workspace = true
 blake3.workspace = true
+config.workspace = true
 half.workspace = true
 image.workspace = true
-qwen4-rs-core.workspace = true
-qwen4-rs-backend.workspace = true
+llguidance.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-qwen4-backend.workspace = true
 thiserror.workspace = true
+tokenizers.workspace = true
+toktrie.workspace = true
+toktrie_hf_tokenizers.workspace = true
 tracing.workspace = true
+uuid.workspace = true
 
 # The platform's default GPU backend (`DefaultBackend`): Metal on macOS, CUDA elsewhere.
 [target.'cfg(target_os = "macos")'.dependencies]
 tensa-metal.workspace = true
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-qwen4-rs-backend = { workspace = true, features = ["cuda"] }
+tensa-qwen4-backend = { workspace = true, features = ["cuda"] }
 tensa-cuda.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true
 qwen4-rs-conformance.workspace = true
 qwen4-rs-reference.workspace = true
-qwen4-rs-tokenizer.workspace = true
-secrecy.workspace = true
 tempfile.workspace = true
-tokenizers.workspace = true
 tracing-subscriber.workspace = true
 
 [lints]

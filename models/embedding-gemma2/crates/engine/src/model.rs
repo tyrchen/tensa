@@ -6,13 +6,13 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use gemma4_backbone::{
+use half::bf16;
+use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
+use tensa_gemma4_backbone::{
     Gemma4Backend, Gemma4Kernels, LayerAttentionType, PreparedImage, VisionScratch,
     decode_and_prepare_image,
     params::{BidirWindowSdpaParams, QkvNormRopeSplitParams},
 };
-use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
 use tokenizers::Tokenizer;
 
 use crate::{

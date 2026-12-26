@@ -1,0 +1,47 @@
+[package]
+name = "tensa-fish-realtime"
+description = "Fish Audio Realtime1-Mini full-duplex voice agent engine (streaming audio encoder, ATD turn detection, 35B-A3B Thinker, and Realtime GA duplex orchestrator)"
+categories = ["multimedia::audio", "science"]
+keywords = ["tensa", "realtime", "voice", "metal", "cuda"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-qwen4-backend/cuda"]
+
+[dependencies]
+base64.workspace = true
+half.workspace = true
+tensa-qwen4-backend.workspace = true
+realfft.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+thiserror.workspace = true
+tokenizers.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[build-dependencies]
+tensa-metal-build.workspace = true
+
+[dev-dependencies]
+approx.workspace = true
+hound.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

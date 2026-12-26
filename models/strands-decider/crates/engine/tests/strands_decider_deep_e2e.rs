@@ -18,7 +18,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use half::bf16;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde_json::json;
-use strands_decider::{
+use tensa_strands_decider::{
     AdvantageMode, CriteriaValue, DecideRequest, DecideResponse, DecideUsage, DecisionAnswer,
     HeadArch, HeadExample, HeadInit, HeadTarget, HeadTrainConfig, HeadWeights, LoraConfig,
     LoraTarget, OrderedMap, QuestionKind, QuestionSpec, RlConfig, StrandsDeciderConfig,
@@ -1327,16 +1327,16 @@ mod metal_e2e {
     use half::bf16;
     use safetensors::{Dtype, tensor::TensorView};
     use serde_json::json;
-    use strands_decider::{
+    use tempfile::TempDir;
+    use tensa_metal::MetalContext;
+    use tensa_ops::ReadoutLossMode;
+    use tensa_strands_decider::{
         AdvantageMode, BaseQuantMode, DecideRequest, DecisionAnswer, HeadArch, HeadExample,
         HeadTarget, HeadTrainConfig, LoraConfig, LoraExample, LoraTarget, LoraTrainer, OrderedMap,
         QuestionKind, QuestionSpec, RlConfig, RlTrainer, StrandsDeciderModel,
         codes::{CODE_TOKEN_IDS, CODES, MAX_CODES},
         fit_head,
     };
-    use tempfile::TempDir;
-    use tensa_metal::MetalContext;
-    use tensa_ops::ReadoutLossMode;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

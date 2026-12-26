@@ -4,10 +4,10 @@
 //! `gate_up_proj`), projection-only PLE weights, final RMSNorm, `embedding_projection`
 //! (`512 -> 768`), and optional Gemma 4 Vision Tower (`vision_tower` + `embed_vision`).
 
-use gemma4_backbone::{
+use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
+use tensa_gemma4_backbone::{
     Gemma4Backend, LayerAttentionType, VisionTower, load_bf16_buf, load_bf16_vec,
 };
-use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
 
 use crate::{
     config::EmbeddingGemma2Config,

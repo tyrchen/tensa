@@ -13,9 +13,9 @@ pub mod readout;
 pub mod request;
 pub mod rl_train;
 
-/// Re-exported shared Gemma 4 GPU kernels from [`gemma4_backbone::kernels`].
+/// Re-exported shared Gemma 4 GPU kernels from [`tensa_gemma4_backbone::kernels`].
 pub mod kernels {
-    pub use gemma4_backbone::kernels::{
+    pub use tensa_gemma4_backbone::kernels::{
         Gemma4Backend as StrandsDeciderBackend, Gemma4Kernels as Gemma4DeciderKernels,
     };
 }
@@ -25,9 +25,6 @@ pub use config::{
     StrandsDeciderConfig,
 };
 pub use error::{Result, StrandsDeciderError};
-pub use gemma4_backbone::{
-    PreparedImage, decode_and_prepare_image, params, resized_size, soft_tokens, vision,
-};
 pub use head_train::{
     EvalMetrics, HeadArch, HeadExample, HeadFitReport, HeadInit, HeadTarget, HeadTrainConfig,
     HeadWeights, QuestionFeatures, TrainedHead, compute_metrics, evaluate_zero_shot, fit_head,
@@ -46,4 +43,7 @@ pub use request::{
 pub use rl_train::{
     AdvantageMode, GrpoGradOutput, RlBatchStats, RlConfig, RlTrainer, RolloutGroup,
     exact_expected_reward_loss_and_grad, grpo_loss_and_grad,
+};
+pub use tensa_gemma4_backbone::{
+    PreparedImage, decode_and_prepare_image, params, resized_size, soft_tokens, vision,
 };

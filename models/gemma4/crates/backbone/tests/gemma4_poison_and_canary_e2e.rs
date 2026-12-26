@@ -30,15 +30,15 @@
 use std::io::Cursor;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use gemma4_backbone::{
-    Gemma4ModelConfig, LayerAttentionType, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
-    RopeParams, decode_and_prepare_image, load_bf16_vec, resized_size, soft_tokens,
-};
 use half::bf16;
 use image::{ImageFormat, Rgb, RgbImage};
 use serde_json::json;
 use tempfile::tempdir;
 use tensa_core::SafetensorsRepo;
+use tensa_gemma4_backbone::{
+    Gemma4ModelConfig, LayerAttentionType, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
+    RopeParams, decode_and_prepare_image, load_bf16_vec, resized_size, soft_tokens,
+};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -676,7 +676,11 @@ mod metal_e2e {
         sync::{Arc, OnceLock},
     };
 
-    use gemma4_backbone::{
+    use half::bf16;
+    use serde_json::json;
+    use tempfile::tempdir;
+    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, QuantWeight};
+    use tensa_gemma4_backbone::{
         CacheToken, Gemma4Backbone, Gemma4Kernels, Gemma4ModelConfig, HISTOGRAM_BYTES,
         LinearWeight, LoadOptions, SamplingParams, TruncateOutcome,
         params::{
@@ -687,10 +691,6 @@ mod metal_e2e {
         },
         sdpa_split_partial_bytes,
     };
-    use half::bf16;
-    use serde_json::json;
-    use tempfile::tempdir;
-    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, QuantWeight};
     use tensa_metal::{MetalBuffer, MetalContext};
 
     use super::TestResult;

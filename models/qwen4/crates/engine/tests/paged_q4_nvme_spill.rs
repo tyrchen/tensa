@@ -7,18 +7,18 @@
 mod metal_tests {
     use anyhow::Result;
     use half::bf16;
-    use qwen4_rs_backend::{
-        Backend, CommandList, DeviceBuffer, IndexerParams, Placement, QsaParams, QsaRemapParams,
-        Qwen4Kernels,
-    };
     use qwen4_rs_conformance::support::bf16_buffer;
-    use qwen4_rs_engine::{
+    use qwen4_rs_reference::Rng;
+    use tensa_metal::MetalContext;
+    use tensa_qwen4::engine::{
         DEFAULT_MAX_SPILL_BYTES, GdnStateDtype, LayerCache, ModelCache, NvmeColdStore, PAGE_MASK,
         PAGE_SHIFT, PAGE_TOKENS, PageTable, PagedKvConfig, QsaKvMode, TextConfig,
         default_spill_dir, partition_indices_by_hot_pages, q4_page_bytes,
     };
-    use qwen4_rs_reference::Rng;
-    use tensa_metal::MetalContext;
+    use tensa_qwen4_backend::{
+        Backend, CommandList, DeviceBuffer, IndexerParams, Placement, QsaParams, QsaRemapParams,
+        Qwen4Kernels,
+    };
 
     fn qwen4_35b_text_config() -> Result<TextConfig> {
         let mut layer_types = Vec::with_capacity(40);

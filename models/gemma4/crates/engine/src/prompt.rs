@@ -3,11 +3,11 @@
 
 use std::sync::{Arc, atomic::AtomicBool};
 
-use gemma4_backbone::{
-    CacheToken, Gemma4ModelConfig, MAX_IMAGE_BYTES, PreparedImage, decode_and_prepare_image,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use tensa_gemma4_backbone::{
+    CacheToken, Gemma4ModelConfig, MAX_IMAGE_BYTES, PreparedImage, decode_and_prepare_image,
+};
 use tokenizers::Tokenizer;
 
 use crate::{

@@ -22,14 +22,14 @@
 
 use std::path::Path;
 
-use cohere_transcribe::{
+use tempfile::tempdir;
+use tensa_cohere_asr::engine::{
     AlignResult, AsrLoraConfig, AsrLoraTrainer, AsrTrainingSample, CoreError, DiffKind,
     DiffSegment, DualTranscribeResult, EngineConfig, EngineError, FULL_MODEL, FillerSpan, Language,
     ModelConfig, NANO_MODEL, Precision, StreamEvent, TranscribeEngine, TranscribeMetrics,
     TranscribeOptions, TranscribeResult, TranscriptMode, WordTimestamp, format_srt, format_vtt,
     hub, load_asr_lora_adapter,
 };
-use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -689,16 +689,18 @@ mod metal_e2e {
         sync::{Arc, OnceLock},
     };
 
-    use cohere_transcribe::{
-        EngineConfig, EngineError, Language, ModelConfig, Precision, SAMPLE_RATE, TranscribeEngine,
-        TranscribeOptions, TranscriptMode, model::CohereAsrModel,
-    };
-    use cohere_transcribe_core::MelSpectrogram;
-    use cohere_transcribe_metal_runtime::{DeviceContext, MetalError};
     use half::bf16;
     use hound::{SampleFormat, WavSpec, WavWriter};
     use safetensors::{Dtype, tensor::TensorView};
     use tempfile::{TempDir, tempdir};
+    use tensa_cohere_asr::{
+        core::MelSpectrogram,
+        engine::{
+            EngineConfig, EngineError, Language, ModelConfig, Precision, SAMPLE_RATE,
+            TranscribeEngine, TranscribeOptions, TranscriptMode, model::CohereAsrModel,
+        },
+        metal_runtime::{DeviceContext, MetalError},
+    };
 
     use super::{TestResult, minimal_word_tokenizer_json};
 
@@ -1933,16 +1935,16 @@ mod metal_e2e {
 
         // Validly trained LoRA with WRONG dimensions (hidden=16, vocab=32 instead of 128, 64) ->
         // Err.
-        let mut wrong_trainer = cohere_transcribe::AsrLoraTrainer::new(
+        let mut wrong_trainer = tensa_cohere_asr::engine::AsrLoraTrainer::new(
             16,
             32,
-            cohere_transcribe::AsrLoraConfig {
+            tensa_cohere_asr::engine::AsrLoraConfig {
                 rank: 2,
                 epochs: 1,
-                ..cohere_transcribe::AsrLoraConfig::default()
+                ..tensa_cohere_asr::engine::AsrLoraConfig::default()
             },
         )?;
-        let _ = wrong_trainer.fit(&[cohere_transcribe::AsrTrainingSample {
+        let _ = wrong_trainer.fit(&[tensa_cohere_asr::engine::AsrTrainingSample {
             hidden_states: vec![0.1; 16],
             base_logits: vec![0.0; 32],
             target_ids: vec![1],

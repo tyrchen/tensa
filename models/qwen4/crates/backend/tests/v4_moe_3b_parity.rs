@@ -6,10 +6,10 @@
 use std::time::Instant;
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_metal::MetalContext;
+use tensa_qwen4_backend::{
     Backend, CommandList, DeviceBuffer, MoeParams, Placement, Qwen4Kernels, RequantParams,
 };
-use tensa_metal::MetalContext;
 
 fn dequant_3b_row(w: &[u8], s: &[u16], b: &[u16], row: usize, k: usize, g: usize) -> Vec<f32> {
     let row_bytes = (k * 3) / 8;

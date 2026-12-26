@@ -1,0 +1,47 @@
+[package]
+name = "tensa-unlimited-svg"
+description = "Unlimited-SVG native Metal/CUDA image-to-SVG vectorization engine"
+categories = ["graphics", "multimedia::images", "science"]
+keywords = ["tensa", "svg", "vectorization", "metal", "cuda"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+homepage.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "dep:tensa-ops", "tensa-ops/cuda"]
+
+[dependencies]
+futures-util.workspace = true
+half.workspace = true
+image.workspace = true
+indicatif.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+roxmltree.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops = { workspace = true, optional = true }
+thiserror.workspace = true
+tokenizers.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+tensa-metal-build.workspace = true
+
+[dev-dependencies]
+safetensors.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

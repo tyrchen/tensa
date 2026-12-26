@@ -1,14 +1,21 @@
-//! Explicit initialization and validation of a host.
+//! Explicit initialization and validation of a pure [`TensaHost`].
 
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    any::Any,
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{Extension, Router};
 use tensa_runtime::ModelManager;
 
 use super::{
-    AcquireOptions, ArtifactStore, Backend, CapabilityPlugin, HostError, JobManager, ModelSpec,
-    PluginContext, RouteGroup, RuntimeConfig, ShutdownSignal, TensaHost, config::RegistrationMode,
-    lifecycle::HostParts, metrics::Registry,
+    AcquireOptions, ArtifactStore, Backend, CapabilityGroup, CapabilityPlugin, HostAuthPolicy,
+    HostError, HostRateLimitPolicy, HostRegistrationContext, JobManager, ModelAdapter, ModelSpec,
+    PluginContext, RegistrationMode, RequestGuard, RuntimeConfig, ShutdownHook, ShutdownSignal,
+    TensaHost, lifecycle::HostParts, metrics::Registry,
 };
 use crate::{
     AppliedPlugins, TensaServerState, build_unified_router_with_extensions,
@@ -22,7 +29,7 @@ pub enum Preload {
     /// Load only on first use.
     #[default]
     None,
-    /// Load checkpoints recommended by their registration plugins.
+    /// Load checkpoints recommended by their registration adapters.
     Recommended,
     /// Load these canonical IDs in order.
     Models(Vec<String>),
@@ -30,11 +37,11 @@ pub enum Preload {
     All,
 }
 
-/// Qwen conversation and Studio settings storage, opened only when Qwen is registered.
+/// Conversation and settings storage preference passed to adapters during registration.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub enum Conversations {
-    /// Use conversations.sqlite3 under the data directory.
+    /// Use `conversations.sqlite3` under the data directory.
     #[default]
     Default,
     /// Open an explicit SQLite database.
@@ -58,16 +65,17 @@ pub struct HostBuilder {
     signal: ShutdownSignal,
     specs: Vec<ModelSpec>,
     plugins: Vec<Box<dyn CapabilityPlugin>>,
+    request_guards: Vec<Arc<dyn RequestGuard>>,
+    shutdown_hooks: Vec<Box<dyn ShutdownHook>>,
     default_chat_model: Option<String>,
-    primary_qwen: Option<String>,
-    primary_causal_lm: Option<String>,
+    primaries: HashMap<String, String>,
     preload: Preload,
     fallback: Option<Router>,
     compatibility: bool,
 }
 
 impl HostBuilder {
-    /// Sets the local store directory (default ./tensa-data).
+    /// Sets the local store directory (default `./tensa-data`).
     pub fn data_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.data_dir = Some(dir.into());
         self
@@ -121,9 +129,15 @@ impl HostBuilder {
         self
     }
 
-    /// Appends a local model or service. Register components before compositions.
+    /// Appends a local model or service adapter. Register components before compositions.
     pub fn register(mut self, model: impl Into<ModelSpec>) -> Self {
         self.specs.push(model.into());
+        self
+    }
+
+    /// Appends any [`ModelAdapter`] implementation directly.
+    pub fn register_adapter(mut self, adapter: impl ModelAdapter) -> Self {
+        self.specs.push(ModelSpec::from_adapter(adapter));
         self
     }
 
@@ -133,31 +147,62 @@ impl HostBuilder {
         self
     }
 
-    /// Applies a custom capability after built-in registrations.
+    /// Applies a custom [`CapabilityPlugin`] after adapter registrations.
     pub fn plugin(mut self, plugin: Box<dyn CapabilityPlugin>) -> Self {
         self.plugins.push(plugin);
         self
     }
 
-    /// Sets the canonical chat checkpoint for requests without a model. Required
-    /// for multiple chat checkpoints outside daemon compatibility mode. A Causal LM
-    /// default only applies to chat completions. Other endpoints require an explicit
-    /// model when more than one eligible checkpoint remains.
+    /// Attaches a host-level constant-time API key authentication guard on unified chat routes.
+    pub fn auth(mut self, policy: HostAuthPolicy) -> Self {
+        self.request_guards.push(Arc::new(policy));
+        self
+    }
+
+    /// Attaches a host-level GCRA rate limiter on unified chat routes.
+    pub fn rate_limit(mut self, policy: HostRateLimitPolicy) -> Self {
+        self.request_guards.push(Arc::new(policy));
+        self
+    }
+
+    /// Attaches a custom pre-body [`RequestGuard`] on unified chat routes.
+    pub fn request_guard(mut self, guard: Arc<dyn RequestGuard>) -> Self {
+        self.request_guards.push(guard);
+        self
+    }
+
+    /// Registers a deterministic [`ShutdownHook`] executed in LIFO order on host shutdown or build
+    /// rollback.
+    pub fn shutdown_hook(mut self, hook: Box<dyn ShutdownHook>) -> Self {
+        self.shutdown_hooks.push(hook);
+        self
+    }
+
+    /// Sets the canonical chat checkpoint for requests without a model. Required for multiple chat
+    /// checkpoints outside daemon compatibility mode.
     pub fn default_chat_model(mut self, id: impl Into<String>) -> Self {
         self.default_chat_model = Some(id.into());
         self
     }
 
-    /// Selects the Qwen checkpoint for proprietary routes and implicit virtual aliases.
-    /// Defaults to the first registered Qwen checkpoint.
-    pub fn primary_qwen(mut self, id: impl Into<String>) -> Self {
-        self.primary_qwen = Some(id.into());
+    /// Designates the primary checkpoint for a specific [`CapabilityGroup`] (e.g.
+    /// [`CapabilityGroup::QWEN4`] or [`CapabilityGroup::CAUSAL_LM`]).
+    pub fn primary_for(mut self, group: CapabilityGroup, id: impl Into<String>) -> Self {
+        self.primaries.insert(group.as_str().to_owned(), id.into());
         self
     }
 
-    /// Selects the service for /v1/lm administration. Defaults to the first Causal LM.
+    /// Selects the primary Qwen checkpoint for proprietary routes and implicit virtual aliases.
+    pub fn primary_qwen(mut self, id: impl Into<String>) -> Self {
+        self.primaries
+            .insert(CapabilityGroup::QWEN4.to_owned(), id.into());
+        self
+    }
+
+    /// Selects the primary Causal LM service for `/v1/lm/*` administration.
     pub fn primary_causal_lm(mut self, id: impl Into<String>) -> Self {
-        self.primary_causal_lm = Some(id.into());
+        self.primaries
+            .insert(CapabilityGroup::CAUSAL_LM.to_owned(), id.into());
         self
     }
 
@@ -200,14 +245,18 @@ impl HostBuilder {
                 return Err(HostError::DuplicateModelId(id.into()));
             }
         }
-        let mut route_groups = std::collections::HashMap::new();
+        let mut groups = HashMap::new();
         for spec in &self.specs {
-            if let Some(kind) = spec.0.route_group()
-                && let Some(previous) = route_groups.insert(kind, spec.id())
-                && (self.compatibility || previous.is_none() || spec.id().is_none())
+            if let Some(group) = spec.capability_group()
+                && let Some(previous) = groups.insert(group.clone(), spec.id())
+                && (!spec.supports_multiple_checkpoints()
+                    || self.compatibility
+                    || previous.is_none()
+                    || spec.id().is_none())
             {
                 return Err(HostError::InvalidConfiguration(format!(
-                    "only one {kind:?} registration is supported"
+                    "only one `{}` registration is supported",
+                    group.as_str()
                 )));
             }
             for alias in spec.aliases() {
@@ -216,22 +265,23 @@ impl HostBuilder {
                 }
             }
         }
-        let chat = |spec: &&ModelSpec| {
-            spec.0
-                .route_group()
-                .is_some_and(|group| RouteGroup::CHAT.contains(&group))
-        };
-        for (id, group) in [
-            (&self.default_chat_model, None),
-            (&self.primary_qwen, Some(RouteGroup::Qwen4)),
-            (&self.primary_causal_lm, Some(RouteGroup::CausalLm)),
-        ] {
-            if let Some(id) = id
-                && !self.specs.iter().filter(chat).any(|spec| {
-                    spec.id() == Some(id.as_str())
-                        && (group.is_none() || spec.0.route_group() == group)
-                })
-            {
+        let chat = |spec: &&ModelSpec| spec.is_chat();
+        if let Some(id) = &self.default_chat_model
+            && !self
+                .specs
+                .iter()
+                .filter(chat)
+                .any(|spec| spec.id() == Some(id.as_str()))
+        {
+            return Err(HostError::UnknownModel(id.clone()));
+        }
+        for (group_slug, id) in &self.primaries {
+            if !self.specs.iter().any(|spec| {
+                spec.id() == Some(id.as_str())
+                    && spec
+                        .capability_group()
+                        .is_some_and(|g| g.as_str() == group_slug)
+            }) {
                 return Err(HostError::UnknownModel(id.clone()));
             }
         }
@@ -257,22 +307,25 @@ impl HostBuilder {
         if self.signal.is_triggered() {
             return Err(HostError::ShuttingDown);
         }
-        let built = tokio::task::spawn_blocking(move || self.build_sync()).await??;
+        let built = match tokio::task::spawn_blocking(move || self.build_sync()).await? {
+            Ok(built) => built,
+            Err(BuildSyncFailure { err, hooks }) => {
+                for hook in hooks.into_iter().rev() {
+                    hook.shutdown().await;
+                }
+                return Err(err);
+            }
+        };
         let BuiltHost {
             mut parts,
             targets,
             options,
         } = built;
 
-        let cleanup_standalone = async |parts: &mut HostParts| {
-            #[cfg(feature = "train")]
-            {
-                parts.train.shutdown_all().await;
-                for lm in &parts.causal_lms {
-                    lm.shutdown().await;
-                }
+        let cleanup_hooks = async |parts: &mut HostParts| {
+            for hook in std::mem::take(&mut parts.shutdown_hooks).into_iter().rev() {
+                hook.shutdown().await;
             }
-            let _ = parts;
         };
 
         for id in targets {
@@ -282,53 +335,67 @@ impl HostBuilder {
             tracing::info!(model = %id, "pre-loading model on startup");
             if let Err(err) = parts.models.preload(&id, options.clone()).await {
                 parts.models.unload_all_idle().await;
-                cleanup_standalone(&mut parts).await;
+                cleanup_hooks(&mut parts).await;
                 return Err(err.into());
             }
         }
         if parts.signal.is_triggered() {
             parts.models.unload_all_idle().await;
-            cleanup_standalone(&mut parts).await;
+            cleanup_hooks(&mut parts).await;
             return Err(HostError::ShuttingDown);
         }
         Ok(TensaHost::new(parts))
     }
 
-    fn build_sync(self) -> Result<BuiltHost, HostError> {
-        self.validate()?;
+    fn build_sync(mut self) -> Result<BuiltHost, BuildSyncFailure> {
+        let mut shutdown_hooks = std::mem::take(&mut self.shutdown_hooks);
+        let fail =
+            |err: HostError, hooks: Vec<Box<dyn ShutdownHook>>| BuildSyncFailure { err, hooks };
+        if let Err(err) = self.validate() {
+            return Err(fail(err, shutdown_hooks));
+        }
         let backend = match self.backend {
             Some(backend) => backend,
-            None => Backend::open()?,
+            None => match Backend::open() {
+                Ok(b) => b,
+                Err(err) => return Err(fail(err, shutdown_hooks)),
+            },
         };
         let ttl = self.runtime.default_keep_alive;
-        let models = ModelManager::new(backend.driver()?, self.runtime);
+        let driver = match backend.driver() {
+            Ok(d) => d,
+            Err(err) => return Err(fail(err, shutdown_hooks)),
+        };
+        let models = ModelManager::new(driver, self.runtime);
         let dir = self
             .data_dir
             .unwrap_or_else(|| PathBuf::from("./tensa-data"));
         let artifacts = match self.artifacts {
             Some(store) => store,
-            None => ArtifactStore::open(&dir).map_err(|source| HostError::ArtifactStore {
-                path: dir.clone(),
-                source,
-            })?,
+            None => match ArtifactStore::open(&dir) {
+                Ok(store) => store,
+                Err(source) => {
+                    return Err(fail(
+                        HostError::ArtifactStore {
+                            path: dir.clone(),
+                            source,
+                        },
+                        shutdown_hooks,
+                    ));
+                }
+            },
         };
         let jobs = self.jobs.unwrap_or_default();
         let mut state = TensaServerState::new(
             models.clone(),
             jobs.clone(),
-            artifacts,
+            artifacts.clone(),
             env!("CARGO_PKG_VERSION"),
         );
         state.shutdown = self.signal.clone();
+        state.request_guards.extend(self.request_guards);
         let active_work = state.active_work.clone();
-        let mut ctx = PluginContext {
-            models: &models,
-            server_state: &mut state,
-            data_dir: &dir,
-            default_keep_alive_s: ttl
-                .as_secs()
-                .saturating_add(u64::from(ttl.subsec_nanos() != 0)),
-        };
+        let work_tracker = state.work_tracker();
         let mode = if self.compatibility {
             RegistrationMode::Serve
         } else {
@@ -338,72 +405,121 @@ impl HostBuilder {
         let use_catalog = !self.compatibility && !self.specs.is_empty();
         let mut catalog = ChatCatalog::default();
         let mut metrics = Registry::default();
-        let mut mounted = HashSet::new();
+        let mut mounted_groups = HashSet::new();
+        let mut family_state: HashMap<String, Arc<dyn Any + Send + Sync>> = HashMap::new();
+
         for spec in self.specs {
-            let group = spec.0.route_group();
-            let registration = if let Some(group) = group
-                && RouteGroup::EXTENSIONS.contains(&group)
-                && !mounted.insert(group)
-            {
+            let group = spec.capability_group();
+            let is_first = group
+                .as_ref()
+                .is_none_or(|g| mounted_groups.insert(g.clone()));
+            let registration_mode = if !is_first && spec.mounts_shared_extension_router() {
                 RegistrationMode::Additional
             } else {
                 mode
             };
-            let reg = spec
-                .0
-                .apply(&backend, &mut ctx, registration, &self.conversations)?;
-            if let Some(id) = spec.id() {
-                metrics.record(id, group, ctx.server_state);
+            let explicit_primary = group
+                .as_ref()
+                .and_then(|g| self.primaries.get(g.as_str()))
+                .map(String::as_str);
+            let is_primary = match explicit_primary {
+                Some(primary_id) => spec.id() == Some(primary_id),
+                None => is_first,
+            };
+            let mut reg_ctx = HostRegistrationContext {
+                backend: &backend,
+                server_state: &state,
+                models: &models,
+                jobs: &jobs,
+                artifacts: &artifacts,
+                data_dir: &dir,
+                default_keep_alive: ttl,
+                shutdown: &self.signal,
+                work_tracker: &work_tracker,
+                mode: registration_mode,
+                conversations: &self.conversations,
+                is_primary,
+                family_state: &mut family_state,
+            };
+            let reg = match spec.register_with(&mut reg_ctx) {
+                Ok(r) => r,
+                Err(err) => return Err(fail(err, shutdown_hooks)),
+            };
+            if let Some(hook) = reg.shutdown_hook {
+                shutdown_hooks.push(hook);
+            }
+            if let Some(source) = reg.metrics_source {
+                state.metrics_sources.push(source.clone());
+                metrics.record_source(source);
+            }
+            if let Some(contributor) = reg.health_contributor {
+                state.health_contributors.push(contributor);
+            }
+            if let Some(guard) = reg.request_guard {
+                state.request_guards.push(guard);
+            }
+            if let Some(speech) = reg.speech_backend {
+                state.speech_backends.push(speech);
+            }
+            if let Some(chat_reg) = reg.chat_backend {
+                state.chat_backends.push(chat_reg.backend.clone());
                 if !self.compatibility {
-                    catalog.record(
-                        id,
-                        group,
-                        spec.aliases(),
-                        ctx.server_state,
-                        self.primary_qwen.as_deref(),
-                        self.primary_causal_lm.as_deref(),
-                    )?;
+                    catalog.record_backend(chat_reg, spec.aliases());
+                }
+            } else if let Some(id) = spec.id()
+                && !self.compatibility
+            {
+                catalog.record_aliases(id, spec.aliases());
+            }
+            applied.include(crate::PluginRegistration {
+                registered_models: reg.registered_models,
+                advertised_capabilities: reg.advertised_capabilities,
+                preload_models: reg.preload_models,
+                v1_router: reg.v1_router,
+                root_router: reg.root_router,
+                max_body_bytes: reg.max_body_bytes,
+            });
+        }
+
+        {
+            let mut ctx = PluginContext {
+                models: &models,
+                server_state: &mut state,
+                data_dir: &dir,
+                default_keep_alive_s: ttl
+                    .as_secs()
+                    .saturating_add(u64::from(ttl.subsec_nanos() != 0)),
+            };
+            for plugin in self.plugins {
+                let reg = match plugin.register(&mut ctx) {
+                    Ok(reg) => reg,
+                    Err(reason) => {
+                        return Err(fail(
+                            HostError::Plugin {
+                                name: plugin.name().into(),
+                                reason,
+                            },
+                            shutdown_hooks,
+                        ));
+                    }
+                };
+                if let Some(reg) = reg {
+                    applied.include(reg);
                 }
             }
-            applied.include(reg);
         }
-        for plugin in self.plugins {
-            if let Some(reg) = plugin
-                .register(&mut ctx)
-                .map_err(|reason| HostError::Plugin {
-                    name: plugin.name().into(),
-                    reason,
-                })?
-            {
-                applied.include(reg);
-            }
-        }
+
         let mut ids = HashSet::new();
         for id in &applied.registered_models {
             if !ids.insert(id.as_str()) {
-                return Err(HostError::DuplicateModelId(id.clone()));
+                return Err(fail(
+                    HostError::DuplicateModelId(id.clone()),
+                    shutdown_hooks,
+                ));
             }
         }
-        #[cfg(feature = "train")]
-        if let Some(lm) = &state.causal_lm
-            && ids.contains(lm.model_id())
-        {
-            return Err(HostError::DuplicateModelId(lm.model_id().into()));
-        }
-        if use_catalog {
-            catalog.finish(&mut state)?;
-        }
-        #[cfg(feature = "train")]
-        let train = state.train.clone();
-        #[cfg(feature = "train")]
-        let mut causal_lms = catalog.causal_lm_services();
-        #[cfg(feature = "train")]
-        if let Some(lm) = &state.causal_lm
-            && !causal_lms
-                .iter()
-                .any(|existing| existing.model_id() == lm.model_id())
-        {
-            causal_lms.push(lm.clone());
+        if use_catalog && let Err(err) = catalog.finish(&state) {
+            return Err(fail(err, shutdown_hooks));
         }
         let mut router =
             build_unified_router_with_extensions(state, applied.extensions, self.fallback);
@@ -436,15 +552,17 @@ impl HostBuilder {
                 signal: self.signal,
                 capabilities: applied.advertised_capabilities,
                 metrics,
-                #[cfg(feature = "train")]
-                train,
-                #[cfg(feature = "train")]
-                causal_lms,
+                shutdown_hooks,
             },
             targets,
             options,
         })
     }
+}
+
+struct BuildSyncFailure {
+    err: HostError,
+    hooks: Vec<Box<dyn ShutdownHook>>,
 }
 
 struct BuiltHost {

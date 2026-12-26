@@ -20,20 +20,22 @@ use std::{collections::HashMap, io::Cursor, str::FromStr, sync::Arc};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use half::bf16;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
-use qwen4_rs_core::{
-    ImageAttachment, ImageDetail, ImageSpanMeta, MAX_IMAGE_BYTES, MultimodalChatMessage,
-    MultimodalPart, ReasoningEffort, VisionLoadPolicy,
+use tensa_qwen4::{
+    core::{
+        ImageAttachment, ImageDetail, ImageSpanMeta, MAX_IMAGE_BYTES, MultimodalChatMessage,
+        MultimodalPart, ReasoningEffort, VisionLoadPolicy,
+    },
+    engine::{
+        DEFAULT_IMAGE_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID, DEFAULT_VISION_END_TOKEN_ID,
+        DEFAULT_VISION_START_TOKEN_ID, MAX_ASPECT_RATIO, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
+        PreparedQwen4Image, Qwen4Config, SnapshotManifest, VisionConfig, VisionEmbedCache,
+        VisionEmbedKey, compute_chunk_block_pos0, compute_mrope_positions,
+        compute_vision_grid_metadata, decode_and_prepare_qwen4_image, interleaved_mrope_axis,
+        normalize_patch_embed_weight, prepare_qwen4_image_bytes, prepare_qwen4_rgb_image,
+        smart_resize, validate_snapshot_name,
+    },
+    tokenizer::{ImagePlaceholderSpec, Qwen4Tokenizer},
 };
-use qwen4_rs_engine::{
-    DEFAULT_IMAGE_TOKEN_ID, DEFAULT_VIDEO_TOKEN_ID, DEFAULT_VISION_END_TOKEN_ID,
-    DEFAULT_VISION_START_TOKEN_ID, MAX_ASPECT_RATIO, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE,
-    PreparedQwen4Image, Qwen4Config, SnapshotManifest, VisionConfig, VisionEmbedCache,
-    VisionEmbedKey, compute_chunk_block_pos0, compute_mrope_positions,
-    compute_vision_grid_metadata, decode_and_prepare_qwen4_image, interleaved_mrope_axis,
-    normalize_patch_embed_weight, prepare_qwen4_image_bytes, prepare_qwen4_rgb_image, smart_resize,
-    validate_snapshot_name,
-};
-use qwen4_rs_tokenizer::{ImagePlaceholderSpec, Qwen4Tokenizer};
 
 // ---------------------------------------------------------------------------
 // Deterministic synthetic helpers (zero network, zero checkpoint files)
@@ -1836,10 +1838,10 @@ fn test_e2e_snapshot_manifest_legacy_multimodal_defaults_and_name_validation() {
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 mod metal_cache_lifecycle_tests {
-    use qwen4_rs_backend::{Backend, Qwen4Kernels};
-    use qwen4_rs_engine::{
+    use tensa_qwen4::engine::{
         DefaultBackend, GdnStateDtype, ModelCache, PagedKvConfig, QsaKvMode, TextConfig,
     };
+    use tensa_qwen4_backend::{Backend, Qwen4Kernels};
 
     fn tiny_text_config() -> TextConfig {
         serde_json::from_value(serde_json::json!({
