@@ -24,6 +24,8 @@ pub const MAX_REF_TEXT_BYTES: usize = 4096;
 pub const MAX_REF_WAV_BYTES: usize = 20 * 1024 * 1024;
 /// Maximum LoRA safetensors upload size (128 MiB; standard `r=16` adapter is ~19 MiB).
 pub const MAX_LORA_BYTES: usize = 128 * 1024 * 1024;
+/// Maximum supported LoRA rank for saved voice adapters (guards against adversarial rank OOM).
+pub const MAX_LORA_RANK: usize = 128;
 
 /// Strongly typed validated F5-TTS voice profile name (`[A-Za-z0-9_-]{1,64}`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -204,6 +206,13 @@ impl F5VoiceStore {
             .map_err(|e| AudioTrainError::InvalidArg(format!("corrupt voice metadata: {e}")))?;
         let lora_candidate = dir.join("lora.safetensors");
         let lora_path = if meta.has_lora {
+            if meta.lora_rank == 0 || meta.lora_rank > MAX_LORA_RANK {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "F5-TTS voice {:?} has unsupported lora_rank={} (expected 1..={MAX_LORA_RANK})",
+                    name.as_str(),
+                    meta.lora_rank
+                )));
+            }
             if !lora_candidate.is_file() {
                 return Err(AudioTrainError::InvalidArg(format!(
                     "F5-TTS voice {:?} is missing lora.safetensors",
@@ -260,16 +269,43 @@ impl F5VoiceStore {
                     "LoRA safetensors must be 1..={MAX_LORA_BYTES} bytes"
                 )));
             }
-            if input.lora_rank == 0 || !input.lora_alpha.is_finite() || input.lora_alpha <= 0.0 {
+            if input.lora_rank == 0
+                || input.lora_rank > MAX_LORA_RANK
+                || !input.lora_alpha.is_finite()
+                || input.lora_alpha <= 0.0
+            {
                 return Err(AudioTrainError::InvalidArg(format!(
-                    "invalid LoRA config: rank={}, alpha={}",
+                    "invalid LoRA config: rank={} (expected 1..={MAX_LORA_RANK}), alpha={}",
                     input.lora_rank, input.lora_alpha
                 )));
             }
             let st = SafeTensors::deserialize(lora_bytes).map_err(|e| {
                 AudioTrainError::InvalidArg(format!("invalid LoRA safetensors payload: {e}"))
             })?;
-            if !st.names().iter().any(|n| n.ends_with(".lora_a")) {
+            let mut lora_a_count = 0usize;
+            for tensor_name in st.names() {
+                let view = st.tensor(tensor_name).map_err(|e| {
+                    AudioTrainError::InvalidArg(format!("corrupt tensor {tensor_name}: {e}"))
+                })?;
+                let sh = view.shape();
+                if tensor_name.ends_with(".lora_a") {
+                    lora_a_count += 1;
+                    if sh.len() != 2 || sh[0] != input.lora_rank {
+                        return Err(AudioTrainError::InvalidArg(format!(
+                            "LoRA tensor {tensor_name} shape {sh:?} does not match lora_rank={}",
+                            input.lora_rank
+                        )));
+                    }
+                } else if tensor_name.ends_with(".lora_b")
+                    && (sh.len() != 2 || sh[1] != input.lora_rank)
+                {
+                    return Err(AudioTrainError::InvalidArg(format!(
+                        "LoRA tensor {tensor_name} shape {sh:?} does not match lora_rank={}",
+                        input.lora_rank
+                    )));
+                }
+            }
+            if lora_a_count == 0 {
                 return Err(AudioTrainError::InvalidArg(
                     "safetensors file does not contain F5-TTS LoRA tensors (*.lora_a)".into(),
                 ));
@@ -356,12 +392,47 @@ mod tests {
     }
 
     fn minimal_lora_bytes() -> Result<Vec<u8>> {
-        let zeros = vec![0u8; 4 * 4 * 4];
-        let tv = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![4, 4], &zeros)?;
+        let zeros = vec![0u8; 16 * 4 * 4];
+        let tv =
+            safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![16, 4], &zeros)?;
         Ok(safetensors::serialize(
             [("blocks.0.attn.to_q.lora_a", tv)],
             None,
         )?)
+    }
+
+    #[test]
+    fn test_voice_store_rejects_excessive_or_mismatched_lora_rank() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = F5VoiceStore::open(tmp.path())?;
+        let name = F5VoiceName::parse("bad_rank")?;
+        assert!(
+            store
+                .save(SaveF5VoiceInput {
+                    name: name.clone(),
+                    description: None,
+                    ref_text: "Hello.".into(),
+                    ref_wav_bytes: sample_wav_bytes()?,
+                    lora_bytes: Some(minimal_lora_bytes()?),
+                    lora_rank: 1_000_000,
+                    lora_alpha: 32.0,
+                })
+                .is_err()
+        );
+        assert!(
+            store
+                .save(SaveF5VoiceInput {
+                    name,
+                    description: None,
+                    ref_text: "Hello.".into(),
+                    ref_wav_bytes: sample_wav_bytes()?,
+                    lora_bytes: Some(minimal_lora_bytes()?),
+                    lora_rank: 8,
+                    lora_alpha: 16.0,
+                })
+                .is_err()
+        );
+        Ok(())
     }
 
     #[test]

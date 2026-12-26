@@ -32,6 +32,10 @@ pub const MAX_REF_DURATION_SECS: usize = 60;
 /// Maximum resampled mono sample count at [`TARGET_SR`].
 pub const MAX_REF_OUTPUT_SAMPLES: usize = (TARGET_SR as usize) * MAX_REF_DURATION_SECS;
 
+/// Maximum total Log-Mel frames (`ref + gen`) permitted per F5-TTS synthesis request
+/// (`4096` frames ~= `43.7 s` at 24 kHz / hop 256), preventing OOM from adversarial prompt ratios.
+pub const MAX_SYNTHESIS_FRAMES: usize = 4096;
+
 /// Linearly resamples mono audio from `src_sr` to `dst_sr`.
 #[must_use]
 pub fn linear_resample(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
@@ -262,6 +266,15 @@ pub fn synthesize_f5_clip<B: PrimBackend>(
     let full_text = format!("{ref_text_clean}{}", gen_text.trim());
     let full_ids = tok.encode(&full_text);
     let total_dur = compute_total_duration(ref_frames, ref_text_clean, gen_text, speed);
+    let effective_dur = total_dur
+        .max(ref_frames.saturating_add(16))
+        .max(full_ids.len().saturating_add(2));
+    if effective_dur > MAX_SYNTHESIS_FRAMES {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "estimated synthesis length ({effective_dur} frames) exceeds maximum allowed \
+             ({MAX_SYNTHESIS_FRAMES} frames, ~43s); shorten the input text or reference audio"
+        )));
+    }
     let (gen_mel, prof) = model.sample_mel_profiled(
         ref_mel, &full_ids, total_dur, steps, cfg, sway, use_epss, seed,
     )?;

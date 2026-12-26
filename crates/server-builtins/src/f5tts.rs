@@ -183,10 +183,7 @@ pub fn resolve_vocos_file(explicit: Option<&Path>) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    find_hf_snapshot_file(
-        VOCOS_24K_HF_REPO,
-        &["model.safetensors", "pytorch_model.bin"],
-    )
+    find_hf_snapshot_file(VOCOS_24K_HF_REPO, &["model.safetensors"])
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -989,8 +986,8 @@ mod tests {
             .map(|i| ((i as f32) * 0.04).sin() * 0.25)
             .collect();
         let wav_bytes = encode_wav_pcm16_24k_bytes(&samples).expect("wav");
-        let zeros = vec![0u8; 4 * 4 * 4];
-        let tv = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![4, 4], &zeros)
+        let zeros = vec![0u8; 16 * 4 * 4];
+        let tv = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![16, 4], &zeros)
             .expect("tv");
         let lora_bytes =
             safetensors::serialize([("blocks.0.attn.to_q.lora_a", tv)], None).expect("st");
