@@ -726,11 +726,23 @@ async fn handle_audio_speech(
             s.top_k = (k as usize).clamp(1, 256);
             s
         });
+        let mut ref_audio_bytes = ref_wav.or(prompt_wav);
+        let mut prompt_text = req.prompt_text.clone();
+        if ref_audio_bytes.is_none()
+            && let Some(ref vid) = voice_id
+            && let Some((wav, saved_prompt)) =
+                crate::cosyvoice3::load_voice_store_fallback(vid).await
+        {
+            ref_audio_bytes = Some(wav);
+            if prompt_text.is_none() {
+                prompt_text = saved_prompt;
+            }
+        }
         let cv3_req = tensa_cosyvoice3::SynthesisRequest {
             text: text.to_owned(),
             voice_id,
-            ref_audio_bytes: ref_wav.or(prompt_wav),
-            prompt_text: req.prompt_text.clone(),
+            ref_audio_bytes,
+            prompt_text,
             instruct: instruct.clone(),
             sampling,
             seed: req.seed.unwrap_or(1986),
@@ -785,10 +797,18 @@ async fn handle_audio_speech(
         }
 
         let format = req.response_format.trim().to_ascii_lowercase();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
         let outcome =
-            match crate::cosyvoice3::synthesize_cosyvoice3(&handle, cv3_req, &format).await {
+            match crate::cosyvoice3::synthesize_cosyvoice3(&handle, cv3_req, &format, cancel).await
+            {
                 Ok(out) => out,
-                Err(err) => return api_error(StatusCode::BAD_REQUEST, "tts_failed", err),
+                Err(crate::cosyvoice3::CosyVoice3HttpError::BadRequest(err)) => {
+                    return api_error(StatusCode::BAD_REQUEST, "tts_failed", err);
+                }
+                Err(crate::cosyvoice3::CosyVoice3HttpError::Internal(err)) => {
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err);
+                }
             };
         drop(lease);
 
@@ -1981,7 +2001,17 @@ async fn handle_delete_voice(AxumPath(raw_name): AxumPath<String>) -> Response {
         })?;
         store
             .delete(&name)
-            .map_err(|err| (StatusCode::NOT_FOUND, "voice_not_found", err.to_string()))
+            .map_err(|err| (StatusCode::NOT_FOUND, "voice_not_found", err.to_string()))?;
+        #[cfg(feature = "cosyvoice3")]
+        {
+            let cv3_file = crate::cosyvoice3::default_voices_dir()
+                .join(format!("{}.cv3_voice", name.as_str()));
+            if cv3_file.is_file() {
+                #[allow(clippy::disallowed_methods)]
+                let _ = std::fs::remove_file(cv3_file);
+            }
+        }
+        Ok(())
     })
     .await
     {

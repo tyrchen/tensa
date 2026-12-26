@@ -226,7 +226,7 @@ def fuse_weight_norm_state_dict(state_dict: Dict[str, Any]) -> Dict[str, Any]:
             if v_key in state_dict:
                 g = state_dict[key].float()
                 v = state_dict[v_key].float()
-                dims = tuple(range(1, v.ndim))
+                dims = tuple(i for i in range(v.ndim) if g.shape[i] == 1) or tuple(range(1, v.ndim))
                 norm = torch.linalg.vector_norm(v, dim=dims, keepdim=True).clamp(min=1e-12)
                 out[f"{prefix}.weight"] = (v * (g / norm)).to(state_dict[v_key].dtype)
                 consumed.add(key)
@@ -238,7 +238,7 @@ def fuse_weight_norm_state_dict(state_dict: Dict[str, Any]) -> Dict[str, Any]:
             if v_key in state_dict:
                 g = state_dict[key].float()
                 v = state_dict[v_key].float()
-                dims = tuple(range(1, v.ndim))
+                dims = tuple(i for i in range(v.ndim) if g.shape[i] == 1) or tuple(range(1, v.ndim))
                 norm = torch.linalg.vector_norm(v, dim=dims, keepdim=True).clamp(min=1e-12)
                 out[f"{prefix}.weight"] = (v * (g / norm)).to(state_dict[v_key].dtype)
                 consumed.add(key)
@@ -407,7 +407,8 @@ def extract_speech_tokenizer_v3_onnx(onnx_path: Path) -> Dict[str, Any]:
 
     for init_name in init_map:
         if "fsmn_block.weight" in init_name:
-            weights[f"encoder.{init_name}"] = get_tensor(init_name)
+            norm_key = init_name if init_name.startswith("encoder.") else f"encoder.{init_name}"
+            weights[norm_key] = get_tensor(init_name)
         if "quantizer.project_in.bias" in init_name:
             weights["quantizer._codebook.project_down.bias"] = get_tensor(init_name)
 
@@ -417,7 +418,18 @@ def extract_speech_tokenizer_v3_onnx(onnx_path: Path) -> Dict[str, Any]:
                 node.input[1], transpose=True
             )
 
-    return {k: v.contiguous() for k, v in weights.items() if v is not None}
+    cleaned = {k: v.contiguous() for k, v in weights.items() if v is not None}
+    required_s3 = (
+        "encoder.conv1.weight",
+        "encoder.conv2.weight",
+        "quantizer._codebook.project_down.weight",
+    )
+    missing_s3 = [k for k in required_s3 if k not in cleaned]
+    if missing_s3:
+        raise RuntimeError(
+            f"speech_tokenizer_v3.onnx extraction incomplete; missing {missing_s3} (extracted {len(cleaned)} tensors)"
+        )
+    return cleaned
 
 
 def extract_campplus_onnx(onnx_path: Path) -> Dict[str, Any]:
@@ -436,6 +448,10 @@ def extract_campplus_onnx(onnx_path: Path) -> Dict[str, Any]:
         if t.is_floating_point():
             t = t.float()
         weights[init.name] = t.contiguous()
+    if len(weights) < 10:
+        raise RuntimeError(
+            f"campplus.onnx extraction incomplete; only {len(weights)} tensors extracted"
+        )
     return weights
 
 
@@ -459,7 +475,7 @@ def cast_and_quantize_llm(
             norm_key = "qwen2.model." + key[len("llm.model.model.") :]
         elif key.startswith("llm.model."):
             norm_key = "qwen2." + key[len("llm.model.") :]
-        elif key in ("llm_decoder.weight", "speech_embedding.weight"):
+        elif key in ("llm_decoder.weight", "llm_decoder.bias", "speech_embedding.weight"):
             norm_key = f"llm.{key}"
         else:
             norm_key = key

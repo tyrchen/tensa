@@ -110,6 +110,10 @@ struct ActiveState {
     emitted_tokens: usize,
     /// Next step index that forces a `fill_token` when text streaming is active.
     next_fill_index: usize,
+    /// Whether the streaming LM is currently waiting for the next `mix_ratio[0]` text block.
+    awaiting_text: bool,
+    /// Total UTF-8 bytes pushed across all deltas (bounded by `MAX_TEXT_BYTES`).
+    total_text_bytes: usize,
     /// Total text tokens received from caller deltas (for min/max ratio bounds).
     total_text_tokens: usize,
     /// Output chunk counter.
@@ -226,6 +230,8 @@ impl BiStreamSession {
             speech_tokens: Vec::new(),
             emitted_tokens: 0,
             next_fill_index,
+            awaiting_text: true,
+            total_text_bytes: 0,
             total_text_tokens: 0,
             chunk_index: 0,
             total_samples: 0,
@@ -325,6 +331,17 @@ impl BiStreamSession {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+        let new_bytes = st.total_text_bytes.saturating_add(delta.len());
+        if new_bytes > crate::frontend::MAX_TEXT_BYTES {
+            return Err(CosyVoice3Error::validation(
+                "text_delta",
+                format!(
+                    "cumulative streaming text exceeds {} bytes",
+                    crate::frontend::MAX_TEXT_BYTES
+                ),
+            ));
+        }
+        st.total_text_bytes = new_bytes;
         let norm = normalize_text(trimmed);
         let ids = engine.encode_text_ids(&norm)?;
         st.total_text_tokens = st.total_text_tokens.saturating_add(ids.len());
@@ -352,23 +369,17 @@ impl BiStreamSession {
         }
 
         let mut chunks = Vec::new();
-        if st.prompt_speech_rem.is_empty() {
-            let need_text = st.raw_out_tokens.last().copied() == Some(cfg.fill_token_id)
-                || (st.raw_out_tokens.is_empty() && st.lm_input.len() == d);
-            if need_text {
-                if st.text_cache.len() >= mix_t * d {
-                    let next_text: Vec<f32> = st.text_cache.drain(..mix_t * d).collect();
-                    if st.raw_out_tokens.last().copied() == Some(cfg.fill_token_id) {
-                        st.lm_input = next_text;
-                    } else {
-                        st.lm_input.extend_from_slice(&next_text);
-                    }
-                } else {
-                    return Ok(chunks);
+        while st.prompt_speech_rem.is_empty() && st.speech_tokens.len() < HARD_MAX_SPEECH_TOKENS {
+            if st.awaiting_text {
+                if st.text_cache.len() < mix_t * d {
+                    break;
                 }
+                st.lm_input.extend(st.text_cache.drain(..mix_t * d));
+                st.awaiting_text = false;
             }
 
             // Decode speech tokens until `fill_token` or circuit breaker.
+            let mut hit_terminal = false;
             while st.speech_tokens.len() < HARD_MAX_SPEECH_TOKENS {
                 if cancel.load(Ordering::Acquire) {
                     return Err(CosyVoice3Error::Cancelled);
@@ -391,6 +402,10 @@ impl BiStreamSession {
                 if top_id == cfg.fill_token_id {
                     st.next_fill_index = st.raw_out_tokens.len() + mix_s + 1;
                     st.raw_out_tokens.push(top_id);
+                    // Clear `lm_input` so the last speech token is never re-fed into KV on the
+                    // next text block or on `finish()`.
+                    st.lm_input.clear();
+                    st.awaiting_text = true;
                     break;
                 }
                 st.raw_out_tokens.push(top_id);
@@ -398,11 +413,16 @@ impl BiStreamSession {
                     st.speech_tokens.push(top_id);
                     st.lm_input = lm.speech_embed(top_id)?.to_vec();
                 } else {
+                    st.lm_input.clear();
+                    hit_terminal = true;
                     break;
                 }
                 if let Some(chunk) = Self::maybe_emit_chunk(engine, st, false)? {
                     chunks.push(chunk);
                 }
+            }
+            if hit_terminal {
+                break;
             }
         }
         Ok(chunks)
@@ -461,13 +481,14 @@ impl BiStreamSession {
 
         let lm = engine.lm();
         let cfg = lm.config();
-        // Flush any remaining queued text and prompt speech, then append task_id.
+        // Flush any remaining queued text, then append task_id, then remaining prompt speech
+        // (matching upstream `[text_cache, task_id, prompt_speech_rem]` ordering).
         st.lm_input.append(&mut st.text_cache);
+        st.lm_input
+            .extend_from_slice(lm.speech_embed(cfg.task_id_token_id)?);
         for sid in st.prompt_speech_rem.drain(..) {
             st.lm_input.extend_from_slice(lm.speech_embed(sid)?);
         }
-        st.lm_input
-            .extend_from_slice(lm.speech_embed(cfg.task_id_token_id)?);
 
         #[allow(
             clippy::cast_precision_loss,

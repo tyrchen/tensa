@@ -189,12 +189,17 @@ impl CosyVoice3 {
         let has_canonical = self.source.dir.join("llm.safetensors").is_file()
             && self.source.dir.join("flow.safetensors").is_file()
             && self.source.dir.join("hift.safetensors").is_file()
-            && self.source.dir.join("campplus.safetensors").is_file();
+            && self.source.dir.join("campplus.safetensors").is_file()
+            && self
+                .source
+                .dir
+                .join("speech_tokenizer_v3.safetensors")
+                .is_file();
         let has_mlx = self.source.dir.join("model.safetensors").is_file();
         if !has_canonical && !has_mlx {
             return Err(self.source.invalid(
-                "CosyVoice3 directory must contain either canonical llm/flow/hift/campplus \
-                 safetensors or model.safetensors",
+                "CosyVoice3 directory must contain either canonical \
+                 llm/flow/hift/campplus/speech_tokenizer_v3 safetensors or model.safetensors",
             ));
         }
         Ok(())

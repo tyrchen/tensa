@@ -292,15 +292,24 @@ impl TalkerStream for CosyVoice3Talker {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
+            let voice_id = voice
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            let (ref_audio_bytes, prompt_text) = if let Some(ref vid) = voice_id {
+                match crate::cosyvoice3::load_voice_store_fallback(vid).await {
+                    Some((wav, pt)) => (Some(wav), pt),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
             let req = tensa_cosyvoice3::SynthesisRequest {
                 text: sentence.clone(),
-                voice_id: voice
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned),
-                ref_audio_bytes: None,
-                prompt_text: None,
+                voice_id,
+                ref_audio_bytes,
+                prompt_text,
                 instruct: None,
                 sampling: None,
                 seed: 1986,

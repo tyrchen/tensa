@@ -86,7 +86,12 @@ pub fn decode_audio_bytes(bytes: &[u8]) -> Result<DecodedAudio> {
         .codec_params
         .sample_rate
         .ok_or_else(|| CosyVoice3Error::Audio("missing sample_rate metadata".to_owned()))?;
-    let channels = track.codec_params.channels.map_or(1, |c| c.count());
+    if !(8_000..=192_000).contains(&sample_rate) {
+        return Err(CosyVoice3Error::validation(
+            "ref_audio",
+            format!("unsupported audio sample_rate {sample_rate} Hz (expected 8000..=192000)"),
+        ));
+    }
 
     let mut decoder = symphonia::default::get_codecs()
         .make(&track.codec_params, &DecoderOptions::default())
@@ -104,14 +109,16 @@ pub fn decode_audio_bytes(bytes: &[u8]) -> Result<DecodedAudio> {
             Err(e) => return Err(CosyVoice3Error::Audio(format!("decode failed: {e}"))),
         };
         let spec = *decoded.spec();
+        let pkt_channels = spec.channels.count().max(1);
         let mut sbuf = SampleBuffer::<f32>::new(decoded.capacity() as u64, spec);
         sbuf.copy_interleaved_ref(decoded);
         let interleaved = sbuf.samples();
-        if channels <= 1 {
+        if pkt_channels <= 1 {
             mono.extend_from_slice(interleaved);
         } else {
-            let inv = 1.0_f32 / (channels as f32);
-            for frame in interleaved.chunks(channels) {
+            #[allow(clippy::cast_precision_loss)]
+            let inv = 1.0_f32 / (pkt_channels as f32);
+            for frame in interleaved.chunks(pkt_channels) {
                 let sum: f32 = frame.iter().copied().sum();
                 mono.push(sum * inv);
             }

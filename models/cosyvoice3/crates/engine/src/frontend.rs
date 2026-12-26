@@ -10,7 +10,6 @@
 use unicode_normalization::UnicodeNormalization as _;
 use winnow::{
     Parser,
-    combinator::repeat,
     error::ContextError,
     token::{literal, take_till, take_while},
 };
@@ -264,31 +263,28 @@ pub fn split_sentences(normalized: &str, max_chars: usize) -> Vec<String> {
     let max_chars = max_chars.max(16);
     let mut chunks = Vec::new();
     let mut cur = String::new();
-    let mut in_bracket = false;
-    let mut in_tag = false;
 
-    for ch in normalized.chars() {
-        cur.push(ch);
-        match ch {
-            '[' => in_bracket = true,
-            ']' => in_bracket = false,
-            '<' => in_tag = true,
-            '>' => in_tag = false,
-            _ => {}
-        }
-        let is_hard_break = matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n')
-            || (ch == '.' && !cur.ends_with(".."));
-        let is_soft_break =
-            matches!(ch, '，' | '；' | ';' | ',') && cur.chars().count() >= max_chars / 2;
-        if !in_bracket
-            && !in_tag
-            && (is_hard_break || is_soft_break || cur.chars().count() >= max_chars)
-        {
-            let trimmed = cur.trim();
-            if !trimmed.is_empty() {
-                chunks.push(trimmed.to_owned());
+    for seg in lex_segments(normalized) {
+        match seg {
+            Segment::Protected(tag) => {
+                cur.push_str(tag);
             }
-            cur.clear();
+            Segment::Plain(text) => {
+                for ch in text.chars() {
+                    cur.push(ch);
+                    let is_hard_break = matches!(ch, '。' | '！' | '？' | '!' | '?' | '\n')
+                        || (ch == '.' && !cur.ends_with(".."));
+                    let is_soft_break = matches!(ch, '，' | '；' | ';' | ',')
+                        && cur.chars().count() >= max_chars / 2;
+                    if is_hard_break || is_soft_break || cur.chars().count() >= max_chars {
+                        let trimmed = cur.trim();
+                        if !trimmed.is_empty() {
+                            chunks.push(trimmed.to_owned());
+                        }
+                        cur.clear();
+                    }
+                }
+            }
         }
     }
     let tail = cur.trim();
@@ -512,9 +508,6 @@ fn zh_u64(n: u64) -> String {
 
 fn zh_number(negative: bool, int_part: &str, frac_part: Option<&str>, is_percent: bool) -> String {
     let mut core = String::new();
-    if negative {
-        core.push('负');
-    }
     if let Ok(v) = int_part.parse::<u64>() {
         core.push_str(&zh_u64(v));
     } else {
@@ -524,10 +517,11 @@ fn zh_number(negative: bool, int_part: &str, frac_part: Option<&str>, is_percent
         core.push('点');
         core.push_str(&zh_digits_literal(frac));
     }
+    let prefix = if negative { "负" } else { "" };
     if is_percent {
-        format!("百分之{core}")
+        format!("{prefix}百分之{core}")
     } else {
-        core
+        format!("{prefix}{core}")
     }
 }
 
@@ -599,7 +593,15 @@ fn en_u64(mut n: u64) -> String {
     if n == 0 {
         return "zero".to_owned();
     }
-    let scales = ["", "thousand", "million", "billion"];
+    let scales = [
+        "",
+        "thousand",
+        "million",
+        "billion",
+        "trillion",
+        "quadrillion",
+        "quintillion",
+    ];
     let mut groups = Vec::new();
     let mut idx = 0usize;
     while n > 0 && idx < scales.len() {
@@ -659,10 +661,4 @@ fn en_number(negative: bool, int_part: &str, frac_part: Option<&str>, is_percent
         parts.push("percent".to_owned());
     }
     parts.join(" ")
-}
-
-/// Ensures `repeat` combinator import is used by tokenizing consecutive protected tags cleanly.
-#[allow(dead_code)]
-fn _parse_leading_tags<'a>(input: &mut &'a str) -> winnow::Result<Vec<&'a str>, ContextError> {
-    repeat(0.., parse_bracket_tag).parse_next(input)
 }

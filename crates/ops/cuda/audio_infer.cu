@@ -533,12 +533,15 @@ TENSA_KERNEL audio_infer_nsf_sine_source_f32(
     if (h >= p.n_harmonics || s >= total_samples) return;
 
     const uint frame = s / p.upsample_scale;
+    const uint sub = s - frame * p.upsample_scale;
     const float f0 = f0_frames[frame];
     const float uv = (f0 > p.voiced_threshold) ? 1.0f : 0.0f;
     if (h == 0u) {
         uv_out[s] = uv;
     }
-    const float phase = phase_cum[static_cast<ulong>(frame) * p.n_harmonics + h];
+    const float base_phase = phase_cum[static_cast<ulong>(frame) * p.n_harmonics + h];
+    const float two_pi = 6.2831853071795864769f;
+    const float phase = base_phase + two_pi * f0 * static_cast<float>(h + 1u) * (static_cast<float>(sub) / p.sample_rate);
     const float sine_val = sinf(phase) * p.sine_amp;
     const float noise_amp = uv * p.noise_std + (1.0f - uv) * (p.sine_amp / 3.0f);
     const ulong idx = static_cast<ulong>(s) * p.n_harmonics + h;

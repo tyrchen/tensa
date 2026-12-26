@@ -638,15 +638,24 @@ mod metal_parity {
         let got_uv = bytes_to_f32(buv.as_bytes()?);
         for s in 0..total {
             let fr = s / upsample_scale;
+            let sub = s - fr * upsample_scale;
             let uv = if f0[fr] > 10.0 { 1.0_f32 } else { 0.0_f32 };
             assert!((got_uv[s] - uv).abs() < 1e-6);
             let n_amp = uv * 0.003 + (1.0 - uv) * (0.1 / 3.0);
             for h in 0..n_harmonics {
-                let want = phase[fr * n_harmonics + h].sin() * 0.1 * uv
-                    + n_amp * noise[s * n_harmonics + h];
-                assert!((got_sine[s * n_harmonics + h] - want).abs() < 1e-5);
+                let inst_phase = phase[fr * n_harmonics + h]
+                    + std::f32::consts::TAU * f0[fr] * ((h + 1) as f32) * (sub as f32 / 24_000.0);
+                let want = inst_phase.sin() * 0.1 * uv + n_amp * noise[s * n_harmonics + h];
+                assert!((got_sine[s * n_harmonics + h] - want).abs() < 1e-4);
             }
         }
+        // Confirm voiced frame oscillates across samples (not a flat frame staircase).
+        let voiced_s0 = got_sine[upsample_scale * n_harmonics];
+        let voiced_s1 = got_sine[(upsample_scale + 1) * n_harmonics];
+        assert!(
+            (voiced_s0 - voiced_s1).abs() > 1e-3,
+            "NSF harmonic sine must advance phase per sample within a voiced frame"
+        );
 
         // Chunk-causal SDPA (streaming chunk_size=4, seq_len=10, B=2, H=4, D=64)
         let (b, h, t, d) = (2usize, 4usize, 10usize, 64usize);

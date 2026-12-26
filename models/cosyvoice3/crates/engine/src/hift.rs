@@ -44,22 +44,28 @@ pub struct HiFtStreamState {
     /// Trailing PCM tail samples from the previous chunk for Hann cross-fade (`~4 ms = 96`
     /// samples).
     pub overlap_tail: Vec<f32>,
+    /// Persistent PRNG state for NSF excitation noise across streaming chunks.
+    pub prng_state: u64,
 }
 
 impl HiFtStreamState {
+    const INITIAL_PRNG_SEED: u64 = 0x5EED_CAFE_BABE_1234;
+
     /// Creates a fresh zero-initialized streaming state for `n_harmonics` (`nb_harmonics + 1`).
     #[must_use]
     pub fn new(n_harmonics: usize) -> Self {
         Self {
             phase_cycles: vec![0.0_f64; n_harmonics],
             overlap_tail: Vec::new(),
+            prng_state: Self::INITIAL_PRNG_SEED,
         }
     }
 
-    /// Resets all phase and tail overlap state cleanly between utterances.
+    /// Resets all phase, PRNG, and tail overlap state cleanly between utterances.
     pub fn reset(&mut self) {
         self.phase_cycles.fill(0.0);
         self.overlap_tail.clear();
+        self.prng_state = Self::INITIAL_PRNG_SEED;
     }
 }
 
@@ -352,9 +358,6 @@ impl CausalHiFTGenerator {
             }
         }
         let mut wav = self.istft_1d(&real, &imag, cur_t);
-        if !finalize && wav.len() > upsample_scale {
-            wav.truncate(wav.len() - upsample_scale);
-        }
         for s in &mut wav {
             *s = s.clamp(-self.cfg.audio_limit, self.cfg.audio_limit);
         }
@@ -425,25 +428,39 @@ impl CausalHiFTGenerator {
             Some(st) if st.phase_cycles.len() == n_harm => st.phase_cycles.clone(),
             _ => self.rand_ini.clone(),
         };
+        let mut prng = stream_state
+            .as_ref()
+            .map_or(HiFtStreamState::INITIAL_PRNG_SEED, |st| st.prng_state);
+
+        let mut next_gauss = || -> f64 {
+            let mut next_u = || -> f64 {
+                prng ^= prng >> 12;
+                prng ^= prng << 25;
+                prng ^= prng >> 27;
+                let bits = (prng.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 40;
+                ((bits as f64) + 1.0) / (f64::from(1u32 << 24) + 2.0)
+            };
+            let u1 = next_u().max(1e-12);
+            let u2 = next_u();
+            (-2.0 * u1.ln()).sqrt() * (2.0 * PI * u2).cos()
+        };
 
         let mut source = vec![0.0_f32; total];
-        let mut prng = 0x5EED_CAFE_BABE_1234_u64;
-        for (fr, &f0) in f0_frames.iter().enumerate() {
-            let uv = if f0 > thresh { 1.0_f64 } else { 0.0_f64 };
-            let noise_amp = uv * sigma + (1.0 - uv) * (alpha / 3.0);
+        let inv_up = 1.0_f64 / (upsample_scale as f64);
+        for (fr, &f0_cur) in f0_frames.iter().enumerate() {
+            let f0_next = f0_frames[(fr + 1).min(n_frames.saturating_sub(1))];
             for sub in 0..upsample_scale {
+                let frac = (sub as f64) * inv_up;
+                let f0 = f0_cur + (f0_next - f0_cur) * frac;
+                let uv = if f0 > thresh { 1.0_f64 } else { 0.0_f64 };
+                let noise_amp = uv * sigma + (1.0 - uv) * (alpha / 3.0);
                 let s_idx = fr * upsample_scale + sub;
                 let mut lin = f64::from(self.source_linear_b);
                 for h in 0..n_harm {
                     let freq = f0 * ((h + 1) as f64);
                     phase[h] = (phase[h] + freq / sr) % 1.0;
-                    prng ^= prng >> 12;
-                    prng ^= prng << 25;
-                    prng ^= prng >> 27;
-                    let u = (((prng.wrapping_mul(0x2545_F491_4F6C_DD1D)) >> 40) as f64)
-                        / f64::from(1u32 << 24);
                     let sine = (2.0 * PI * phase[h]).sin() * alpha;
-                    let val = sine * uv + noise_amp * (u * 2.0 - 1.0);
+                    let val = sine * uv + noise_amp * next_gauss();
                     lin += val * f64::from(self.source_linear_w[h]);
                 }
                 source[s_idx] = lin.tanh() as f32;
@@ -451,6 +468,7 @@ impl CausalHiFTGenerator {
         }
         if let Some(st) = stream_state {
             st.phase_cycles = phase;
+            st.prng_state = prng;
         }
         source
     }
@@ -657,7 +675,7 @@ fn causal_conv1d_downsample_ct(
     if stride == 1 {
         return causal_conv1d_ct(x, t_in, conv, 1, false);
     }
-    let left_pad = stride - 1;
+    let left_pad = conv.kernel_size.saturating_sub(stride);
     let t_padded = t_in + left_pad;
     let t_out = if t_padded >= conv.kernel_size {
         (t_padded - conv.kernel_size) / stride + 1

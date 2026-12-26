@@ -294,6 +294,15 @@ impl CosyVoice3Engine {
         Ok(profile)
     }
 
+    /// Deletes a voice profile symmetrically from memory and `.cv3_voice` disk storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error::Validation`] on invalid `voice_id` or I/O failure.
+    pub fn delete_voice_profile(&mut self, voice_id: &str) -> Result<bool> {
+        self.voice_cache.delete(voice_id)
+    }
+
     /// Resolves voice conditioning from `voice_id` cache or ad-hoc `ref_audio_bytes`.
     ///
     /// # Errors
@@ -355,6 +364,13 @@ impl CosyVoice3Engine {
         let text_ids = self.encode_text_ids(&norm_text)?;
 
         let use_prompt_speech = matches!(template, PromptTemplate::ZeroShot { .. });
+        if use_prompt_speech && profile.prompt_speech_tokens.is_empty() {
+            return Err(CosyVoice3Error::validation(
+                "prompt_text",
+                "ZeroShot voice cloning requires speech_tokenizer_v3.safetensors or cached \
+                 prompt_speech_tokens",
+            ));
+        }
         let lm_prompt_speech: &[u32] = if use_prompt_speech {
             &profile.prompt_speech_tokens
         } else {

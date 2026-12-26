@@ -222,6 +222,9 @@ impl SpeechTokenizerV3 {
                     .copy_from_slice(&mel_128_t[m * n_frames + start..m * n_frames + end]);
             }
             segments.push(self.encode_segment(&seg, seg_len)?);
+            if end == n_frames {
+                break;
+            }
             start += stride;
         }
         Ok(merge_tokenized_segments(&segments))

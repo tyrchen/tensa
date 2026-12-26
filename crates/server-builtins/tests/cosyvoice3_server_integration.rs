@@ -908,6 +908,7 @@ async fn make_hf_snapshot(root: &Path, repo: &str, rev: &str, canonical: bool) -
             "flow.safetensors",
             "hift.safetensors",
             "campplus.safetensors",
+            "speech_tokenizer_v3.safetensors",
         ] {
             fs::write(dir.join(name), b"weights").await?;
         }

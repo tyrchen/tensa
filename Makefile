@@ -280,7 +280,7 @@ crates = [
     # Consolidated tensa-* model family engines
     "tensa-qwen4", "tensa-gemma4", "tensa-strands-decider", "tensa-embedding-gemma2",
     "tensa-fish-realtime", "tensa-cohere-asr", "tensa-voxcpm", "tensa-index-tts",
-    "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
+    "tensa-cosyvoice3", "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
     "tensa-unlimited-svg",
 ]
 

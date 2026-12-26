@@ -201,7 +201,8 @@ fn family_complete(family: Family, dir: &Path) -> bool {
                     || (has("llm.safetensors")
                         && has("flow.safetensors")
                         && has("hift.safetensors")
-                        && has("campplus.safetensors")))
+                        && has("campplus.safetensors")
+                        && has("speech_tokenizer_v3.safetensors")))
         }
         #[cfg(feature = "video")]
         Family::Ltx => {

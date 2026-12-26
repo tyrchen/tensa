@@ -7,33 +7,76 @@ use std::{
     any::Any,
     path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use tensa_core::Backend;
 use tensa_cosyvoice3::{
-    BiStreamSession, CosyVoice3Engine, StreamEvent, SynthesisRequest, SynthesisStats,
-    audio::encode_wav_pcm16_bytes,
+    BiStreamSession, CosyVoice3Engine, CosyVoice3Error, StreamEvent, SynthesisRequest,
+    SynthesisStats, audio::encode_wav_pcm16_bytes,
 };
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
     RuntimeError,
 };
+use tensa_voxcpm::core::{VoiceAudioKind, VoiceName, VoiceStore};
 use tokio::sync::{mpsc, oneshot};
+
+/// Slow-consumer backpressure ceiling before aborting a stalled stream (`clade:DES-526` §8 #6).
+const STREAM_BACKPRESSURE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default persistent directory for `.cv3_voice` speaker profiles.
+#[must_use]
+pub fn default_voices_dir() -> PathBuf {
+    VoiceStore::default_dir().join("cosyvoice3")
+}
+
+/// Resolves a saved voice's reference WAV bytes + optional transcript from the shared
+/// [`VoiceStore`] when not yet cached in `.cv3_voice`.
+pub async fn load_voice_store_fallback(voice_id: &str) -> Option<(Vec<u8>, Option<String>)> {
+    let vname = VoiceName::parse(voice_id).ok()?;
+    tokio::task::spawn_blocking(move || {
+        let store = VoiceStore::open(VoiceStore::default_dir()).ok()?;
+        let audio = store
+            .read_audio_bytes(&vname, VoiceAudioKind::Reference)
+            .or_else(|_| store.read_audio_bytes(&vname, VoiceAudioKind::Prompt))
+            .ok()?;
+        let prompt_text = store.get(&vname).ok().and_then(|m| m.prompt_text);
+        Some((audio, prompt_text))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Typed HTTP error separating client validation failures (`400`) from worker/runtime failures
+/// (`500`).
+#[derive(Debug, Clone)]
+pub enum CosyVoice3HttpError {
+    /// Invalid request parameter or unsupported format (`400 Bad Request`).
+    BadRequest(String),
+    /// Internal synthesis or actor worker error (`500 Internal Server Error`).
+    Internal(String),
+}
 
 enum CosyCommand {
     Synthesize {
         request: Box<SynthesisRequest>,
         cancel: Arc<AtomicBool>,
-        reply: oneshot::Sender<Result<(Vec<f32>, SynthesisStats), String>>,
+        reply: oneshot::Sender<Result<(Vec<f32>, SynthesisStats), CosyVoice3HttpError>>,
     },
     SynthesizeStream {
         request: Box<SynthesisRequest>,
         cancel: Arc<AtomicBool>,
         stream_tx: mpsc::Sender<StreamEvent>,
+    },
+    DeleteVoice {
+        voice_id: String,
+        reply: oneshot::Sender<Result<bool, String>>,
     },
     Shutdown,
 }
@@ -63,17 +106,38 @@ impl CosyVoice3ActorHandle {
     ///
     /// # Errors
     ///
-    /// Returns an error string if the worker stopped or synthesis fails.
+    /// Returns [`CosyVoice3HttpError`] if the worker stopped, validation fails, or synthesis fails.
     pub async fn synthesize(
         &self,
         request: SynthesisRequest,
         cancel: Arc<AtomicBool>,
-    ) -> Result<(Vec<f32>, SynthesisStats), String> {
+    ) -> Result<(Vec<f32>, SynthesisStats), CosyVoice3HttpError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(CosyCommand::Synthesize {
                 request: Box::new(request),
                 cancel,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| {
+                CosyVoice3HttpError::Internal("CosyVoice3 GPU worker stopped".to_owned())
+            })?;
+        reply_rx.await.map_err(|_| {
+            CosyVoice3HttpError::Internal("CosyVoice3 GPU worker dropped reply".to_owned())
+        })?
+    }
+
+    /// Symmetrically deletes a cached `.cv3_voice` profile from the actor's memory and disk cache.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the worker stopped or deletion fails.
+    pub async fn delete_voice(&self, voice_id: String) -> Result<bool, String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(CosyCommand::DeleteVoice {
+                voice_id,
                 reply: reply_tx,
             })
             .await
@@ -114,6 +178,7 @@ impl CosyVoice3ActorHandle {
 pub struct LoadedCosyVoice3 {
     handle: CosyVoice3ActorHandle,
     shutdown: Arc<AtomicBool>,
+    active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     join: Option<JoinHandle<()>>,
     memory_bytes: u64,
     capabilities: Vec<ModelCapability>,
@@ -136,6 +201,8 @@ impl LoadedCosyVoice3 {
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u64, u32), String>>(1);
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_bg = Arc::clone(&shutdown);
+        let active_cancel: Arc<Mutex<Option<Arc<AtomicBool>>>> = Arc::new(Mutex::new(None));
+        let active_cancel_bg = Arc::clone(&active_cancel);
 
         let join = thread::Builder::new()
             .name("cosyvoice3-gpu".to_owned())
@@ -167,9 +234,21 @@ impl LoadedCosyVoice3 {
                             cancel,
                             reply,
                         } => {
-                            let res = engine
-                                .synthesize(&request, &cancel)
-                                .map_err(|e| e.to_string());
+                            if let Ok(mut slot) = active_cancel_bg.lock() {
+                                *slot = Some(Arc::clone(&cancel));
+                            }
+                            if shutdown_bg.load(Ordering::Acquire) {
+                                cancel.store(true, Ordering::Release);
+                            }
+                            let res = engine.synthesize(&request, &cancel).map_err(|e| match e {
+                                CosyVoice3Error::Validation { .. } | CosyVoice3Error::Audio(_) => {
+                                    CosyVoice3HttpError::BadRequest(e.to_string())
+                                }
+                                other => CosyVoice3HttpError::Internal(other.to_string()),
+                            });
+                            if let Ok(mut slot) = active_cancel_bg.lock() {
+                                *slot = None;
+                            }
                             let _ = reply.send(res);
                         }
                         CosyCommand::SynthesizeStream {
@@ -177,6 +256,12 @@ impl LoadedCosyVoice3 {
                             cancel,
                             stream_tx,
                         } => {
+                            if let Ok(mut slot) = active_cancel_bg.lock() {
+                                *slot = Some(Arc::clone(&cancel));
+                            }
+                            if shutdown_bg.load(Ordering::Acquire) {
+                                cancel.store(true, Ordering::Release);
+                            }
                             run_streaming_command(
                                 &mut engine,
                                 &request,
@@ -184,6 +269,15 @@ impl LoadedCosyVoice3 {
                                 &shutdown_bg,
                                 &stream_tx,
                             );
+                            if let Ok(mut slot) = active_cancel_bg.lock() {
+                                *slot = None;
+                            }
+                        }
+                        CosyCommand::DeleteVoice { voice_id, reply } => {
+                            let res = engine
+                                .delete_voice_profile(&voice_id)
+                                .map_err(|e| e.to_string());
+                            let _ = reply.send(res);
                         }
                     }
                 }
@@ -219,6 +313,7 @@ impl LoadedCosyVoice3 {
                 model_id,
             },
             shutdown,
+            active_cancel,
             join: Some(join),
             memory_bytes,
             capabilities: vec![ModelCapability::Tts],
@@ -232,6 +327,32 @@ impl LoadedCosyVoice3 {
     }
 }
 
+fn send_stream_event_bounded(
+    stream_tx: &mpsc::Sender<StreamEvent>,
+    mut event: StreamEvent,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+) -> bool {
+    let deadline = Instant::now() + STREAM_BACKPRESSURE_TIMEOUT;
+    loop {
+        if shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+            return false;
+        }
+        match stream_tx.try_send(event) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(returned)) => {
+                if Instant::now() >= deadline {
+                    tracing::warn!("cosyvoice3-gpu stream consumer exceeded 10 s backpressure cap");
+                    return false;
+                }
+                event = returned;
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+}
+
 fn run_streaming_command(
     engine: &mut CosyVoice3Engine,
     request: &SynthesisRequest,
@@ -242,7 +363,12 @@ fn run_streaming_command(
     let profile = match engine.resolve_voice_profile(request) {
         Ok(p) => p,
         Err(err) => {
-            let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+            let _ = send_stream_event_bounded(
+                stream_tx,
+                StreamEvent::Error(err.to_string()),
+                cancel,
+                shutdown,
+            );
             return;
         }
     };
@@ -256,7 +382,12 @@ fn run_streaming_command(
     ) {
         Ok(s) => s,
         Err(err) => {
-            let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+            let _ = send_stream_event_bounded(
+                stream_tx,
+                StreamEvent::Error(err.to_string()),
+                cancel,
+                shutdown,
+            );
             return;
         }
     };
@@ -269,36 +400,59 @@ fn run_streaming_command(
     match sess.push_text(engine, &request.text, cancel) {
         Ok(chunks) => {
             for chunk in chunks {
-                if shutdown.load(Ordering::Acquire)
-                    || cancel.load(Ordering::Acquire)
-                    || stream_tx.blocking_send(StreamEvent::Chunk(chunk)).is_err()
-                {
+                if !send_stream_event_bounded(
+                    stream_tx,
+                    StreamEvent::Chunk(chunk),
+                    cancel,
+                    shutdown,
+                ) {
                     sess.abort(tensa_cosyvoice3::CloseReason::SlowConsumer);
                     return;
                 }
             }
         }
         Err(err) => {
-            let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+            let _ = send_stream_event_bounded(
+                stream_tx,
+                StreamEvent::Error(err.to_string()),
+                cancel,
+                shutdown,
+            );
             return;
         }
     }
 
     if let Err(err) = sess.begin_drain() {
-        let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+        let _ = send_stream_event_bounded(
+            stream_tx,
+            StreamEvent::Error(err.to_string()),
+            cancel,
+            shutdown,
+        );
         return;
     }
     match sess.finish(engine, cancel) {
         Ok((chunks, stats)) => {
             for chunk in chunks {
-                if stream_tx.blocking_send(StreamEvent::Chunk(chunk)).is_err() {
+                if !send_stream_event_bounded(
+                    stream_tx,
+                    StreamEvent::Chunk(chunk),
+                    cancel,
+                    shutdown,
+                ) {
                     return;
                 }
             }
-            let _ = stream_tx.blocking_send(StreamEvent::Done(stats));
+            let _ =
+                send_stream_event_bounded(stream_tx, StreamEvent::Done(stats), cancel, shutdown);
         }
         Err(err) => {
-            let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+            let _ = send_stream_event_bounded(
+                stream_tx,
+                StreamEvent::Error(err.to_string()),
+                cancel,
+                shutdown,
+            );
         }
     }
 }
@@ -306,6 +460,11 @@ fn run_streaming_command(
 impl Drop for LoadedCosyVoice3 {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        if let Ok(slot) = self.active_cancel.lock()
+            && let Some(active) = slot.as_ref()
+        {
+            active.store(true, Ordering::Release);
+        }
         let _ = self.handle.tx.try_send(CosyCommand::Shutdown);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -357,11 +516,12 @@ impl ModelLoader for CosyVoice3Loader {
             .source_path
             .clone()
             .unwrap_or_else(|| self.model_dir.clone());
+        let voices_dir = self.voices_dir.clone().unwrap_or_else(default_voices_dir);
         let loaded = LoadedCosyVoice3::spawn_on(
             Arc::clone(&self.backend),
             desc.id.clone(),
             dir,
-            self.voices_dir.clone(),
+            Some(voices_dir),
             desc.estimated_bytes,
         )?;
         Ok(Box::new(loaded))
@@ -395,8 +555,13 @@ pub async fn synthesize_cosyvoice3(
     handle: &CosyVoice3ActorHandle,
     request: SynthesisRequest,
     format: &str,
-) -> Result<CosyVoice3HttpOutcome, String> {
-    let cancel = Arc::new(AtomicBool::new(false));
+    cancel: Arc<AtomicBool>,
+) -> Result<CosyVoice3HttpOutcome, CosyVoice3HttpError> {
+    if format != "wav" && format != "pcm" {
+        return Err(CosyVoice3HttpError::BadRequest(format!(
+            "unsupported response_format `{format}` for CosyVoice3 (supported: wav, pcm)"
+        )));
+    }
     let (pcm, stats) = handle.synthesize(request, cancel).await?;
     let duration_ms =
         ((pcm.len() as u64).saturating_mul(1_000)) / u64::from(stats.sample_rate.max(1));
@@ -413,7 +578,7 @@ pub async fn synthesize_cosyvoice3(
         }
         _ => {
             let wav = encode_wav_pcm16_bytes(&pcm, stats.sample_rate)
-                .map_err(|e| format!("wav encode failed: {e}"))?;
+                .map_err(|e| CosyVoice3HttpError::Internal(format!("wav encode failed: {e}")))?;
             (wav, "audio/wav", "wav")
         }
     };

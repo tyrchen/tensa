@@ -68,12 +68,24 @@ impl VoiceProfile {
                 format!("expected {CAMP_EMB_DIM} finite floats"),
             ));
         }
+        if self.prompt_mel_frames > 1_500 {
+            return Err(CosyVoice3Error::validation(
+                "voice_profile.prompt_mel_frames",
+                "prompt_mel_frames exceeds 30 s maximum (1500 frames)",
+            ));
+        }
         if self.prompt_mel.len() != self.prompt_mel_frames.saturating_mul(80)
             || self.prompt_mel.iter().any(|v| !v.is_finite())
         {
             return Err(CosyVoice3Error::validation(
                 "voice_profile.prompt_mel",
                 "prompt_mel length mismatch or non-finite values",
+            ));
+        }
+        if self.prompt_speech_tokens.len() > 750 {
+            return Err(CosyVoice3Error::validation(
+                "voice_profile.prompt_speech_tokens",
+                "prompt_speech_tokens exceeds 30 s maximum (750 tokens)",
             ));
         }
         if self.prompt_speech_tokens.iter().any(|&id| id >= 6_561) {
@@ -168,7 +180,8 @@ impl VoiceProfileCache {
     pub fn get(&mut self, voice_id: &str) -> Result<Option<VoiceProfile>> {
         validate_voice_id(voice_id)?;
         if let Some(profile) = self.entries.get(voice_id).cloned() {
-            if profile.model_fingerprint == self.model_fingerprint {
+            let disk_still_present = self.profile_path(voice_id).is_none_or(|p| p.is_file());
+            if profile.model_fingerprint == self.model_fingerprint && disk_still_present {
                 self.touch(voice_id);
                 return Ok(Some(profile));
             }
@@ -178,6 +191,24 @@ impl VoiceProfileCache {
         if let Some(path) = self.profile_path(voice_id)
             && path.is_file()
         {
+            const MAX_PROFILE_FILE_BYTES: u64 = 4 * 1024 * 1024;
+            if let Some(root) = &self.disk_dir
+                && let (Ok(canon_root), Ok(canon_file)) = (root.canonicalize(), path.canonicalize())
+                && !canon_file.starts_with(&canon_root)
+            {
+                return Err(CosyVoice3Error::validation(
+                    "voice_id",
+                    "voice profile path escapes configured cache directory",
+                ));
+            }
+            let meta = fs::metadata(&path).map_err(|e| CosyVoice3Error::io(&path, e))?;
+            if meta.len() > MAX_PROFILE_FILE_BYTES {
+                return Err(CosyVoice3Error::VoiceCache(format!(
+                    "{} exceeds 4 MiB profile cap ({} bytes)",
+                    path.display(),
+                    meta.len()
+                )));
+            }
             let raw = fs::read(&path).map_err(|e| CosyVoice3Error::io(&path, e))?;
             let profile: VoiceProfile = serde_json::from_slice(&raw).map_err(|e| {
                 CosyVoice3Error::VoiceCache(format!("corrupt {}: {e}", path.display()))

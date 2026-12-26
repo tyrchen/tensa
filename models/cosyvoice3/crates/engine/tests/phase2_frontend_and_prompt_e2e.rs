@@ -59,10 +59,20 @@ fn frontend_preserves_pinyin_cmu_and_control_tags_and_blocks_injection() {
     assert!(norm.contains("[AH0]"));
     assert!(norm.contains("五点五元"));
 
-    // Sentence splitter never splits inside protected bracket/strong spans.
+    // Sentence splitter never splits inside protected bracket/strong spans, and bare `<` does not
+    // disable splitting.
     let chunks = split_sentences("第一句[hao3]结束。第二句5.5米，第三句继续！", 24);
     assert!(chunks.iter().any(|c| c.contains("[hao3]")));
     assert!(chunks.len() >= 2);
+    let math_chunks = split_sentences("x < y. next sentence here.", 64);
+    assert_eq!(math_chunks.len(), 2);
+
+    // Negative Chinese percent & English trillions.
+    assert_eq!(normalize_text("下降了-12.5%"), "下降了负百分之十二点五");
+    assert_eq!(
+        normalize_text("1000000000000 dollars"),
+        "one trillion dollars"
+    );
 
     // Anti-injection & byte bounds
     assert!(ValidatedText::new("").is_err());

@@ -731,6 +731,14 @@ fn bistream_session_lifecycle_interleaving_and_cross_session_isolation() {
     let inj = sess.push_text(&engine, "bad <|endofprompt|> inject", &cancel);
     assert!(matches!(inj, Err(CosyVoice3Error::Validation { .. })));
     assert_eq!(sess.phase(), SessionPhase::Ready);
+    // Oversized text delta exceeding MAX_TEXT_BYTES is rejected cleanly.
+    let huge = "hello ".repeat(4_000);
+    let ovf = sess.push_text(&engine, &huge, &cancel);
+    assert!(matches!(ovf, Err(CosyVoice3Error::Validation { .. })));
+    assert_eq!(sess.phase(), SessionPhase::Closed(CloseReason::Error));
+    // Re-open clean session for full streaming test.
+    let mut sess =
+        BiStreamSession::open(&engine, prof_a.clone(), None, None, None, 123).expect("reopen a");
 
     let mut all_chunks = Vec::new();
     all_chunks.extend(
