@@ -1157,8 +1157,22 @@ impl<B: PrimBackend> F5DiT<B> {
         t_vals: &[f32],
         mask: Option<&Variable<B>>,
     ) -> Result<Variable<B>> {
+        let dims = x.dims();
+        if dims.len() != 3 || dims[0] == 0 || dims[1] == 0 || dims[2] != self.cfg.mel_dim {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "forward_with_text_embed expects x [B, T, {}] with B,T > 0, got {dims:?}",
+                self.cfg.mel_dim
+            )));
+        }
+        if t_vals.len() != dims[0] {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "t_vals length ({}) must match batch size ({})",
+                t_vals.len(),
+                dims[0]
+            )));
+        }
         let dev = x.device();
-        let seq_len = x.dims()[1];
+        let seq_len = dims[1];
         let t_emb = self.time_embed.forward_scalars(dev, t_vals)?;
         let (rope_cos, rope_sin) = self.rope_cos_sin(dev, seq_len)?;
         self.forward_core(x, cond, text_embed, &t_emb, &rope_cos, &rope_sin, mask)
@@ -1209,8 +1223,20 @@ impl<B: PrimBackend> F5DiT<B> {
     ) -> Result<(Variable<B>, SampleProfile)> {
         no_grad(|| {
             let t_prep = Instant::now();
+            let ref_dims = ref_mel.dims();
+            if ref_dims.len() != 3 || ref_dims[0] != 1 || ref_dims[2] != self.cfg.mel_dim {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "sample_mel expects ref_mel [1, T_ref, {}], got {ref_dims:?}",
+                    self.cfg.mel_dim
+                )));
+            }
+            if n_steps == 0 {
+                return Err(AudioTrainError::InvalidArg(
+                    "sample_mel requires n_steps >= 1".into(),
+                ));
+            }
             let dev = ref_mel.device();
-            let ref_len = ref_mel.dims()[1];
+            let ref_len = ref_dims[1];
             let duration = total_duration
                 .max(ref_len + 16)
                 .max(full_text_ids.len() + 2);
@@ -1306,13 +1332,37 @@ impl<B: PrimBackend> F5DiT<B> {
     ) -> Result<Variable<B>> {
         let dev = target_mel.device();
         let dims = target_mel.dims();
+        if dims.len() != 3 || dims[0] == 0 || dims[1] == 0 || dims[2] != self.cfg.mel_dim {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "cfm_infill_loss expects target_mel [B, T, {}] with B,T > 0, got {dims:?}",
+                self.cfg.mel_dim
+            )));
+        }
         let (bsz, seq_len) = (dims[0], dims[1]);
+        if raw_text_ids.len() != bsz {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "raw_text_ids length ({}) must match batch size ({bsz})",
+                raw_text_ids.len()
+            )));
+        }
+        if valid_lens.len() != bsz {
+            return Err(AudioTrainError::InvalidArg(format!(
+                "valid_lens length ({}) must match batch size ({bsz})",
+                valid_lens.len()
+            )));
+        }
+        for (bi, &vlen) in valid_lens.iter().enumerate() {
+            if vlen == 0 || vlen > seq_len {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "valid_lens[{bi}]={vlen} must be in 1..={seq_len}"
+                )));
+            }
+        }
 
         let mut valid_mask_v = vec![0.0_f32; bsz * seq_len];
         let mut span_mask_v = vec![0.0_f32; bsz * seq_len];
         let mut keep_cond_v = vec![0.0_f32; bsz * seq_len];
-        for (bi, &vlen) in valid_lens.iter().enumerate() {
-            let vl = vlen.min(seq_len).max(4);
+        for (bi, &vl) in valid_lens.iter().enumerate() {
             let frac: f32 = rng.random_range(0.7_f32..=1.0_f32);
             let span_len = ((vl as f32 * frac) as usize).clamp(1, vl);
             let start = if vl > span_len {
@@ -1589,6 +1639,47 @@ mod tests {
         assert!(
             err.to_string().contains("shape mismatch"),
             "unexpected error: {err}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_cfm_infill_loss_validates_short_sequences_and_mismatched_lens() -> Result<()> {
+        let dev = Device::new(Arc::new(CpuContext::new()))?;
+        let cfg = F5Config {
+            dim: 32,
+            depth: 1,
+            heads: 2,
+            dim_head: 16,
+            ff_mult: 2,
+            text_dim: 16,
+            conv_layers: 1,
+            text_num_embeds: 64,
+            mel_dim: 8,
+        };
+        let model = F5DiT::new(&dev, cfg, LoraConfig::default())?;
+        let mut rng = StdRng::seed_from_u64(7);
+
+        // Short sequence (seq_len=3 < 4) must succeed cleanly without panicking.
+        let short_mel = Tensor::zeros(&dev, [1, 3, 8], DType::F32)?;
+        let loss = model.cfm_infill_loss(&short_mel, &[vec![1, 2]], &[3], &mut rng)?;
+        assert!(loss.data().item_f32()?.is_finite());
+
+        // Mismatched batch/length arrays or out-of-range valid_lens must return Err.
+        assert!(
+            model
+                .cfm_infill_loss(&short_mel, &[vec![1]], &[3, 3], &mut rng)
+                .is_err()
+        );
+        assert!(
+            model
+                .cfm_infill_loss(&short_mel, &[vec![1]], &[0], &mut rng)
+                .is_err()
+        );
+        assert!(
+            model
+                .cfm_infill_loss(&short_mel, &[vec![1]], &[4], &mut rng)
+                .is_err()
         );
         Ok(())
     }
