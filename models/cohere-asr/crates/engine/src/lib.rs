@@ -1,39 +1,13 @@
-//! Zero-MLX native Apple Metal 4 speech-to-text, dual-track verbatim/clean filler detection, and
-//! 10 ms word-level forced alignment engine for `CohereLabs/cohere-transcribe-2.0`
-//! (`clade:DES-405`).
-//!
-//! # Quick Example
-//!
-//! ```no_run
-//! use cohere_transcribe::{EngineConfig, Language, TranscribeEngine, TranscribeOptions};
-//!
-//! # async fn run() -> Result<(), Box<dyn std::error::Error>> {
-//! let mut engine = TranscribeEngine::from_pretrained(EngineConfig::default()).await?;
-//! let mut opts = TranscribeOptions::default();
-//! opts.language = Language::En;
-//! let res = engine.transcribe_file("speech.wav", &opts)?;
-//! println!("{} ({:.1}x realtime)", res.text, res.metrics.realtime_factor);
-//! # Ok(())
-//! # }
-//! ```
 #![forbid(unsafe_code)]
+//! Cohere Transcribe 2.0 native Metal/CUDA speech-to-text, verbatim/clean filler diffing,
+//! and word-level forced alignment engine (`clade:RFC-157`).
 
-pub mod config;
+/// Audio frontend, Viterbi CTC + boundary DP alignment, filler diffing, and subtitle export.
+pub mod core;
+/// End-to-end Cohere Transcribe 2.0 speech-to-text and alignment engine.
 pub mod engine;
-pub mod hub;
-pub mod lora_train;
-pub mod model;
+/// Native Metal/CUDA runtime, static arena allocator, safetensors loader, and fused compute
+/// kernels.
+pub mod metal_runtime;
 
-pub use cohere_transcribe_core::{
-    AlignResult, AlignmentParams, CoreError, DiffKind, DiffSegment, DualTranscribeResult,
-    FillerSpan, Language, MelConfig, Precision, SAMPLE_RATE, StreamEvent, TranscribeMetrics,
-    TranscribeOptions, TranscribeResult, TranscriptMode, WordTimestamp, format_srt, format_vtt,
-};
-pub use config::ModelConfig;
-pub use engine::{
-    DEFAULT_MODEL, EngineConfig, EngineError, FULL_MODEL, NANO_MODEL, TranscribeEngine,
-};
-pub use lora_train::{
-    AsrLoraConfig, AsrLoraInfo, AsrLoraMetrics, AsrLoraTrainer, AsrTrainingSample,
-    load_asr_lora_adapter,
-};
+pub use engine::*;

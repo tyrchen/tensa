@@ -1,40 +1,46 @@
 [package]
-name = "cohere-transcribe"
-description = "Zero-MLX native Apple Metal 4 speech-to-text, dual verbatim/clean filler detection, and word-level forced alignment engine for CohereLabs/cohere-transcribe-2.0"
+name = "tensa-cohere-asr"
+description = "Cohere Transcribe 2.0 native Metal/CUDA speech-to-text, verbatim/clean filler diffing, and word-level forced alignment engine"
 categories = ["multimedia::audio", "science", "text-processing"]
-keywords = ["asr", "speech-to-text", "metal", "apple-silicon", "cohere"]
-version = "0.1.0"
+keywords = ["tensa", "asr", "speech-to-text", "metal", "cuda"]
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
+documentation.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "cohere-transcribe-metal-runtime/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 
 [dependencies]
 blake3.workspace = true
-cohere-transcribe-core.workspace = true
-cohere-transcribe-metal-runtime.workspace = true
 futures-util.workspace = true
 half.workspace = true
 indicatif.workspace = true
 rand.workspace = true
 reqwest.workspace = true
+rustfft.workspace = true
 safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+symphonia.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-ops.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tensa-metal.workspace = true
+
+[target.'cfg(target_os = "macos")'.build-dependencies]
+tensa-metal-build.workspace = true
 
 [dev-dependencies]
 hound.workspace = true

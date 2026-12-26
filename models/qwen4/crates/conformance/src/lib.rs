@@ -17,7 +17,7 @@ pub mod quant;
 pub mod support;
 pub mod weights;
 
-pub use qwen4_rs_backend::{Backend, Qwen4Backend};
+pub use tensa_qwen4_backend::{Backend, Qwen4Backend};
 
 /// Expands to one `#[test]` per conformance check, each opening `$backend` on the default device.
 ///

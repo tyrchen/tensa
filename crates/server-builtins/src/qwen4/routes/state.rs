@@ -17,12 +17,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
-use qwen4_rs_core::{ChatMessage, MAX_CHAT_MESSAGES, ReasoningEffort, StateId, ToolDefinition};
-use qwen4_rs_engine::{
-    default_snapshot_dir, delete_cache_snapshot, list_cache_snapshots, validate_snapshot_name,
-};
 use serde::Deserialize;
 use serde_json::json;
+use tensa_qwen4::{
+    core::{ChatMessage, MAX_CHAT_MESSAGES, ReasoningEffort, StateId, ToolDefinition},
+    engine::{
+        default_snapshot_dir, delete_cache_snapshot, list_cache_snapshots, validate_snapshot_name,
+    },
+};
 use tokio::{sync::oneshot, task};
 
 use crate::qwen4::{

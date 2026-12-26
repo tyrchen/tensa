@@ -1075,60 +1075,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cohere-transcribe"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "cohere-transcribe-core",
- "cohere-transcribe-metal-runtime",
- "futures-util",
- "half",
- "hound",
- "indicatif",
- "rand 0.9.5",
- "reqwest 0.13.5",
- "safetensors",
- "serde",
- "serde_json",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "thiserror 2.0.21",
- "tokenizers 0.23.2",
- "tracing",
-]
-
-[[package]]
-name = "cohere-transcribe-core"
-version = "0.1.0"
-dependencies = [
- "rustfft",
- "serde",
- "serde_json",
- "symphonia 0.5.5",
- "tempfile",
- "thiserror 2.0.21",
- "unicode-normalization",
-]
-
-[[package]]
-name = "cohere-transcribe-metal-runtime"
-version = "0.1.0"
-dependencies = [
- "cohere-transcribe-core",
- "half",
- "serde_json",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "tensa-metal-build",
- "tensa-ops",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "color_quant"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2443,27 +2389,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
-name = "embedding-gemma2"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "gemma4-backbone",
- "half",
- "image",
- "safetensors",
- "serde",
- "serde_json",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "tensa-ops",
- "thiserror 2.0.21",
- "tokenizers 0.23.2",
- "tracing",
-]
-
-[[package]]
 name = "encode_unicode"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2765,23 +2690,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "flux-schnell-core"
-version = "0.12.1"
-dependencies = [
- "half",
- "image",
- "safetensors",
- "serde",
- "serde_json",
- "tempfile",
- "tensa-core",
- "tensa-cpu",
- "tensa-metal",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
 name = "fnv"
 version = "1.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3062,51 +2970,6 @@ dependencies = [
  "paste",
  "raw-cpuid",
  "seq-macro",
-]
-
-[[package]]
-name = "gemma4-backbone"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "half",
- "image",
- "proptest",
- "safetensors",
- "serde",
- "serde_json",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "tensa-metal-build",
- "tensa-ops",
- "thiserror 2.0.21",
- "tokenizers 0.23.2",
- "tracing",
-]
-
-[[package]]
-name = "gemma4-rs"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "gemma4-backbone",
- "half",
- "image",
- "proptest",
- "rand 0.9.5",
- "serde",
- "serde_json",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "thiserror 2.0.21",
- "tokenizers 0.23.2",
- "tracing",
 ]
 
 [[package]]
@@ -3767,76 +3630,6 @@ checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
 dependencies = [
  "byteorder-lite",
  "quick-error 2.0.1",
-]
-
-[[package]]
-name = "index-tts-metal-runtime"
-version = "0.8.0"
-dependencies = [
- "half",
- "safetensors",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "tensa-metal-build",
- "tensa-ops",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "index-tts-rs-core"
-version = "0.8.0"
-dependencies = [
- "approx",
- "base64 0.22.1",
- "blake3",
- "config",
- "criterion",
- "dashmap",
- "flume",
- "hound",
- "index-tts-metal-runtime",
- "index-tts-rs-director",
- "pinyin",
- "proptest",
- "realfft",
- "regex",
- "rstest",
- "rustfft",
- "safetensors",
- "secrecy",
- "serde",
- "serde_json",
- "symphonia 0.6.1",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "typed-builder",
- "validator",
- "winnow",
-]
-
-[[package]]
-name = "index-tts-rs-director"
-version = "0.8.0"
-dependencies = [
- "config",
- "index-tts-rs-core",
- "reqwest 0.13.5",
- "rstest",
- "schemars 1.2.3",
- "secrecy",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "winnow",
 ]
 
 [[package]]
@@ -6370,101 +6163,24 @@ dependencies = [
 ]
 
 [[package]]
-name = "qwen4-rs-backend"
-version = "0.5.5"
-dependencies = [
- "anyhow",
- "half",
- "qwen4-rs-conformance",
- "qwen4-rs-reference",
- "safetensors",
- "serde",
- "serde_json",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "tensa-metal-build",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
 name = "qwen4-rs-conformance"
-version = "0.5.5"
+version = "0.12.1"
 dependencies = [
  "anyhow",
  "half",
- "qwen4-rs-backend",
  "qwen4-rs-reference",
  "tempfile",
  "tensa-cpu",
  "tensa-metal",
-]
-
-[[package]]
-name = "qwen4-rs-core"
-version = "0.5.5"
-dependencies = [
- "config",
- "secrecy",
- "serde",
- "serde_json",
- "subtle",
- "tempfile",
- "thiserror 2.0.21",
- "uuid",
-]
-
-[[package]]
-name = "qwen4-rs-engine"
-version = "0.5.5"
-dependencies = [
- "anyhow",
- "base64 0.22.1",
- "blake3",
- "half",
- "image",
- "qwen4-rs-backend",
- "qwen4-rs-conformance",
- "qwen4-rs-core",
- "qwen4-rs-reference",
- "qwen4-rs-tokenizer",
- "secrecy",
- "serde",
- "serde_json",
- "tempfile",
- "tensa-cuda",
- "tensa-metal",
- "thiserror 2.0.21",
- "tokenizers 0.23.2",
- "tracing",
- "tracing-subscriber",
+ "tensa-qwen4-backend",
 ]
 
 [[package]]
 name = "qwen4-rs-reference"
-version = "0.5.5"
+version = "0.12.1"
 dependencies = [
  "half",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "qwen4-rs-tokenizer"
-version = "0.5.5"
-dependencies = [
- "llguidance",
- "minijinja",
- "minijinja-contrib",
- "qwen4-rs-core",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokenizers 0.23.2",
- "toktrie",
- "toktrie_hf_tokenizers",
- "uuid",
 ]
 
 [[package]]
@@ -7672,28 +7388,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "strands-decider"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "blake3",
- "gemma4-backbone",
- "half",
- "image",
- "safetensors",
- "serde",
- "serde_json",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "tensa-ops",
- "thiserror 2.0.21",
- "tokenizers 0.23.2",
- "tracing",
-]
-
-[[package]]
 name = "strength_reduce"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8253,10 +7947,8 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "clap",
- "cohere-transcribe",
  "dirs",
  "futures-util",
- "index-tts-rs-core",
  "indicatif",
  "mime_guess",
  "reqwest 0.13.5",
@@ -8267,21 +7959,51 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "strands-decider",
  "tempfile",
  "tensa",
  "tensa-audio-train",
+ "tensa-cohere-asr",
  "tensa-core",
+ "tensa-index-tts",
  "tensa-lm-train",
  "tensa-runtime",
  "tensa-server",
  "tensa-server-builtins",
+ "tensa-strands-decider",
  "tokio",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
  "url",
  "uuid",
+]
+
+[[package]]
+name = "tensa-cohere-asr"
+version = "0.12.1"
+dependencies = [
+ "blake3",
+ "futures-util",
+ "half",
+ "hound",
+ "indicatif",
+ "rand 0.9.5",
+ "reqwest 0.13.5",
+ "rustfft",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "symphonia 0.5.5",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+ "unicode-normalization",
 ]
 
 [[package]]
@@ -8351,6 +8073,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-embedding-gemma2"
+version = "0.12.1"
+dependencies = [
+ "base64 0.22.1",
+ "half",
+ "image",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-gemma4-backbone",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-fish-realtime"
 version = "0.12.1"
 dependencies = [
@@ -8358,7 +8101,6 @@ dependencies = [
  "base64 0.22.1",
  "half",
  "hound",
- "qwen4-rs-backend",
  "realfft",
  "safetensors",
  "serde",
@@ -8368,11 +8110,74 @@ dependencies = [
  "tensa-cuda",
  "tensa-metal",
  "tensa-metal-build",
+ "tensa-qwen4-backend",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
  "tokio",
  "tracing",
  "uuid",
+]
+
+[[package]]
+name = "tensa-flux-schnell"
+version = "0.12.1"
+dependencies = [
+ "half",
+ "image",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-metal",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-gemma4"
+version = "0.12.1"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "half",
+ "image",
+ "proptest",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-gemma4-backbone",
+ "tensa-metal",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-gemma4-backbone"
+version = "0.12.1"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "half",
+ "image",
+ "proptest",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
 ]
 
 [[package]]
@@ -8407,6 +8212,46 @@ dependencies = [
  "tensa-optim",
  "tensa-tensor",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tensa-index-tts"
+version = "0.12.1"
+dependencies = [
+ "approx",
+ "base64 0.22.1",
+ "blake3",
+ "config",
+ "criterion",
+ "dashmap",
+ "flume",
+ "half",
+ "hound",
+ "pinyin",
+ "proptest",
+ "realfft",
+ "regex",
+ "reqwest 0.13.5",
+ "rstest",
+ "rustfft",
+ "safetensors",
+ "schemars 1.2.3",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "symphonia 0.6.1",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "typed-builder",
+ "validator",
+ "winnow",
 ]
 
 [[package]]
@@ -8564,6 +8409,57 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-qwen4"
+version = "0.12.1"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "blake3",
+ "config",
+ "half",
+ "image",
+ "llguidance",
+ "minijinja",
+ "minijinja-contrib",
+ "qwen4-rs-conformance",
+ "qwen4-rs-reference",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-qwen4-backend",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "toktrie",
+ "toktrie_hf_tokenizers",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "tensa-qwen4-backend"
+version = "0.12.1"
+dependencies = [
+ "anyhow",
+ "half",
+ "qwen4-rs-conformance",
+ "qwen4-rs-reference",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "thiserror 2.0.21",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-runtime"
 version = "0.12.1"
 dependencies = [
@@ -8614,24 +8510,14 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "blake3",
- "cohere-transcribe",
- "cohere-transcribe-core",
  "dashmap",
  "dirs",
- "embedding-gemma2",
  "flume",
- "flux-schnell-core",
  "futures-util",
- "gemma4-rs",
  "governor",
  "half",
  "image",
- "index-tts-rs-core",
- "index-tts-rs-director",
  "mime_guess",
- "qwen4-rs-core",
- "qwen4-rs-engine",
- "qwen4-rs-tokenizer",
  "reqwest 0.13.5",
  "rusqlite",
  "safetensors",
@@ -8639,17 +8525,25 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
- "strands-decider",
  "tempfile",
  "tensa",
  "tensa-ace-music",
+ "tensa-cohere-asr",
  "tensa-core",
+ "tensa-embedding-gemma2",
  "tensa-fish-realtime",
+ "tensa-flux-schnell",
+ "tensa-gemma4",
+ "tensa-index-tts",
  "tensa-lm-train",
  "tensa-ltx",
  "tensa-ops",
+ "tensa-qwen4",
  "tensa-runtime",
  "tensa-server",
+ "tensa-strands-decider",
+ "tensa-unlimited-svg",
+ "tensa-voxcpm",
  "tensa-wan",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
@@ -8658,11 +8552,30 @@ dependencies = [
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
- "unlimited-svg",
- "unlimited-svg-core",
  "url",
  "uuid",
- "voxcpm-rs-core",
+]
+
+[[package]]
+name = "tensa-strands-decider"
+version = "0.12.1"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "half",
+ "image",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-gemma4-backbone",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
 ]
 
 [[package]]
@@ -8686,6 +8599,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-unlimited-svg"
+version = "0.12.1"
+dependencies = [
+ "futures-util",
+ "half",
+ "image",
+ "indicatif",
+ "rand 0.9.5",
+ "reqwest 0.13.5",
+ "roxmltree",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
 name = "tensa-vision-train"
 version = "0.12.1"
 dependencies = [
@@ -8699,6 +8637,42 @@ dependencies = [
  "tensa-nn",
  "tensa-optim",
  "tensa-tensor",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "tensa-voxcpm"
+version = "0.12.1"
+dependencies = [
+ "dirs",
+ "getrandom 0.4.3",
+ "half",
+ "hf-hub",
+ "hound",
+ "rstest",
+ "rubato",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "tensa-voxcpm-au-timepitch",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tokio",
+ "tracing",
+ "typed-builder",
+]
+
+[[package]]
+name = "tensa-voxcpm-au-timepitch"
+version = "0.12.1"
+dependencies = [
+ "objc2-audio-toolbox",
+ "objc2-core-audio-types",
  "thiserror 2.0.21",
 ]
 
@@ -9393,59 +9367,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "81e544489bf3d8ef66c953931f56617f423cd4b5494be343d9b9d3dda037b9a3"
 
 [[package]]
-name = "unlimited-svg"
-version = "0.12.1"
-dependencies = [
- "futures-util",
- "half",
- "image",
- "indicatif",
- "rand 0.9.5",
- "reqwest 0.13.5",
- "roxmltree",
- "serde",
- "serde_json",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "thiserror 2.0.21",
- "tokenizers 0.23.2",
- "tracing",
- "unlimited-svg-core",
- "unlimited-svg-metal-runtime",
-]
-
-[[package]]
-name = "unlimited-svg-core"
-version = "0.12.1"
-dependencies = [
- "image",
- "roxmltree",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "unlimited-svg-metal-runtime"
-version = "0.1.1"
-dependencies = [
- "half",
- "safetensors",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "tensa-metal-build",
- "tensa-ops",
- "thiserror 2.0.21",
- "tracing",
- "unlimited-svg-core",
-]
-
-[[package]]
 name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9563,55 +9484,6 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
-]
-
-[[package]]
-name = "voxcpm-au-timepitch"
-version = "0.12.1"
-dependencies = [
- "objc2-audio-toolbox",
- "objc2-core-audio-types",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "voxcpm-metal-runtime"
-version = "0.1.0"
-dependencies = [
- "half",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "tensa-metal-build",
- "tensa-ops",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "voxcpm-rs-core"
-version = "0.3.1"
-dependencies = [
- "dirs",
- "getrandom 0.4.3",
- "half",
- "hf-hub",
- "hound",
- "rstest",
- "rubato",
- "serde",
- "serde_json",
- "tempfile",
- "tensa-core",
- "tensa-cuda",
- "tensa-metal",
- "thiserror 2.0.21",
- "tokenizers 0.23.2",
- "tokio",
- "tracing",
- "typed-builder",
- "voxcpm-au-timepitch",
- "voxcpm-metal-runtime",
 ]
 
 [[package]]

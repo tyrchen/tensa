@@ -2,12 +2,14 @@
 //! preprocessing, and tokenizer placeholder expansion for OpenAI, Anthropic, and Responses routes
 //! (`clade:DES-508`).
 
-use qwen4_rs_core::{
-    ImageAttachment, ImageDetail, ImageSpanMeta, MAX_IMAGES_PER_REQUEST, MultimodalChatMessage,
-    ReasoningEffort, ResponseConstraint, ToolDefinition,
+use tensa_qwen4::{
+    core::{
+        ImageAttachment, ImageDetail, ImageSpanMeta, MAX_IMAGES_PER_REQUEST, MultimodalChatMessage,
+        ReasoningEffort, ResponseConstraint, ToolDefinition,
+    },
+    engine::{PreparedQwen4Image, VisionConfig, decode_and_prepare_qwen4_image},
+    tokenizer::{GuidanceFactory, GuidanceMatcher, ImagePlaceholderSpec, Qwen4Tokenizer},
 };
-use qwen4_rs_engine::{PreparedQwen4Image, VisionConfig, decode_and_prepare_qwen4_image};
-use qwen4_rs_tokenizer::{GuidanceFactory, GuidanceMatcher, ImagePlaceholderSpec, Qwen4Tokenizer};
 use tokio::task;
 
 use super::super::middleware::ApiError;

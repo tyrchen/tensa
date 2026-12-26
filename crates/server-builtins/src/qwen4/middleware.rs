@@ -14,8 +14,8 @@ use governor::{
     clock::{Clock, DefaultClock},
     state::{InMemoryState, NotKeyed},
 };
-use qwen4_rs_core::ServerConfig;
 use serde_json::json;
+use tensa_qwen4::core::ServerConfig;
 
 use super::{
     AppState,

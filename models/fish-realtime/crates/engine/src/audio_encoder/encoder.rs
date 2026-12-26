@@ -2,8 +2,8 @@
 //! and Realtime1-Mini Thinker (`clade:RFC-134`).
 
 use half::bf16;
-use qwen4_rs_backend::Qwen4Kernels;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
+use tensa_qwen4_backend::Qwen4Kernels;
 
 use crate::audio_encoder::{
     config::{FishAudioEncoderConfig, feat_extract_output_len},

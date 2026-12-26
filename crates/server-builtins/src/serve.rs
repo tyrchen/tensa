@@ -1,31 +1,31 @@
 //! Internal bridge for the CLI's existing discovery conventions. No discovery is
 //! performed by the explicit host profile.
 
-#[cfg(feature = "asr")]
-pub use cohere_transcribe::{FULL_MODEL, NANO_MODEL};
-#[cfg(feature = "image")]
-pub use flux_schnell_core::DEFAULT_MODEL_REPO as FLUX_REPO;
 #[cfg(feature = "music")]
 pub use tensa_ace_music::core::{
     DEFAULT_MODEL_REPO as MUSIC_REPO, default_models_dir as music_dir,
 };
+#[cfg(feature = "asr")]
+pub use tensa_cohere_asr::engine::{FULL_MODEL, NANO_MODEL};
+#[cfg(feature = "image")]
+pub use tensa_flux_schnell::DEFAULT_MODEL_REPO as FLUX_REPO;
 #[cfg(feature = "video")]
 pub use tensa_ltx::pipeline::{
     default_models_dir as ltx_dir,
     models::{DIT_DISTILLED_REL, GEMMA_REL, HF_REPO_ID as LTX_REPO, VIDEO_VAE_CONV_REL},
 };
 #[cfg(feature = "svg")]
-pub use unlimited_svg_core::DEFAULT_MODEL_REPO as SVG_REPO;
+pub use tensa_unlimited_svg::core::DEFAULT_MODEL_REPO as SVG_REPO;
 #[cfg(feature = "tts")]
-pub use voxcpm_rs_core::expand_model_shorthand;
+pub use tensa_voxcpm::core::expand_model_shorthand;
 
 /// Find the default IndexTTS model using the original daemon resolver.
 #[cfg(feature = "indextts")]
 #[must_use]
 pub fn index_tts_dir() -> Option<std::path::PathBuf> {
-    index_tts_rs_core::models::resolve_model_dir(
+    tensa_index_tts::core::models::resolve_model_dir(
         None,
-        index_tts_rs_core::config::DEFAULT_MODEL_REPO,
+        tensa_index_tts::core::config::DEFAULT_MODEL_REPO,
     )
     .ok()
 }

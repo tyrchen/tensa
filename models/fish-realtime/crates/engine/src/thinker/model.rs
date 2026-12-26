@@ -11,9 +11,9 @@ use std::{
 };
 
 use half::bf16;
-use qwen4_rs_backend::{EmbedParams, GdnParams, MoeParams, QsaParams, Qwen4Kernels};
 use safetensors::Dtype as StDtype;
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
+use tensa_qwen4_backend::{EmbedParams, GdnParams, MoeParams, QsaParams, Qwen4Kernels};
 use tokenizers::Tokenizer;
 
 use crate::{

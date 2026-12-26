@@ -26,7 +26,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use strands_decider::{
+use tensa_strands_decider::{
     AdvantageMode, CriteriaValue, DecideRequest, LoraConfig, LoraExample, LoraTarget, LoraTrainer,
     OrderedMap, QuestionKind, QuestionSpec, RlConfig, RlTrainer, StrandsDeciderModel,
     rl_train::policy_log_probs_f64,
@@ -196,7 +196,7 @@ fn cosine_lr(step: usize, total_steps: usize, warmup_steps: usize, peak_lr: f32)
     min_lr + (peak_lr - min_lr) * (cos as f32)
 }
 
-fn eval_utility<B: strands_decider::StrandsDeciderBackend>(
+fn eval_utility<B: tensa_strands_decider::StrandsDeciderBackend>(
     trainer: &mut LoraTrainer<B>,
     examples: &[LoraExample],
     ref_log_probs: Option<&[Vec<f32>]>,

@@ -14,7 +14,7 @@ readme.workspace = true
 [features]
 default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
-    "dep:gemma4-rs",
+    "dep:tensa-gemma4",
     "dep:uuid",
 ]
 qwen4 = [
@@ -23,29 +23,25 @@ qwen4 = [
     "dep:blake3",
     "dep:flume",
     "dep:governor",
-    "dep:qwen4-rs-core",
-    "dep:qwen4-rs-engine",
-    "dep:qwen4-rs-tokenizer",
     "dep:rusqlite",
     "dep:secrecy",
+    "dep:tensa-qwen4",
     "dep:tracing-subscriber",
     "dep:uuid",
 ]
 asr = [
     "dep:base64",
-    "dep:cohere-transcribe",
-    "dep:cohere-transcribe-core",
+    "dep:tensa-cohere-asr",
 ]
 tts = [
     "dep:base64",
-    "dep:voxcpm-rs-core",
+    "dep:tensa-voxcpm",
 ]
 indextts = [
     "tts",
-    "dep:index-tts-rs-core",
-    "dep:index-tts-rs-director",
     "dep:secrecy",
     "dep:tempfile",
+    "dep:tensa-index-tts",
 ]
 music = [
     "dep:tensa-ace-music",
@@ -59,12 +55,11 @@ video = [
 ]
 image = [
     "dep:base64",
-    "dep:flux-schnell-core",
+    "dep:tensa-flux-schnell",
 ]
 svg = [
     "dep:base64",
-    "dep:unlimited-svg",
-    "dep:unlimited-svg-core",
+    "dep:tensa-unlimited-svg",
 ]
 realtime = [
     "tts",
@@ -72,11 +67,11 @@ realtime = [
     "dep:uuid",
 ]
 decide = [
-    "dep:strands-decider",
+    "dep:tensa-strands-decider",
 ]
 embed = [
     "dep:base64",
-    "dep:embedding-gemma2",
+    "dep:tensa-embedding-gemma2",
 ]
 hf_io = [
     "dep:anyhow",
@@ -101,19 +96,18 @@ cuda = [
     "tensa-server/cuda",
     "tensa-lm-train?/cuda",
     "tensa-ops?/cuda",
-    "qwen4-rs-engine?/cuda",
-    "gemma4-rs?/cuda",
-    "cohere-transcribe?/cuda",
-    "voxcpm-rs-core?/cuda",
-    "index-tts-rs-core?/cuda",
-    "index-tts-rs-director?/cuda",
+    "tensa-qwen4?/cuda",
+    "tensa-gemma4?/cuda",
+    "tensa-cohere-asr?/cuda",
+    "tensa-voxcpm?/cuda",
+    "tensa-index-tts?/cuda",
     "tensa-ace-music?/cuda",
     "tensa-ltx?/cuda",
-    "flux-schnell-core?/cuda",
-    "unlimited-svg?/cuda",
+    "tensa-flux-schnell?/cuda",
+    "tensa-unlimited-svg?/cuda",
     "tensa-fish-realtime?/cuda",
-    "strands-decider?/cuda",
-    "embedding-gemma2?/cuda",
+    "tensa-strands-decider?/cuda",
+    "tensa-embedding-gemma2?/cuda",
     "tensa-wan?/cuda",
 ]
 
@@ -124,39 +118,37 @@ async-trait.workspace = true
 axum.workspace = true
 base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
-cohere-transcribe = { workspace = true, optional = true }
-cohere-transcribe-core = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
 dirs = { workspace = true, optional = true }
-embedding-gemma2 = { workspace = true, optional = true }
 flume = { workspace = true, optional = true }
-flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
-gemma4-rs = { workspace = true, optional = true }
 governor = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
-index-tts-rs-core = { workspace = true, optional = true }
-index-tts-rs-director = { workspace = true, optional = true }
 mime_guess.workspace = true
-qwen4-rs-core = { workspace = true, optional = true }
-qwen4-rs-engine = { workspace = true, optional = true }
-qwen4-rs-tokenizer = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
-strands-decider = { workspace = true, optional = true }
-tensa = { workspace = true }
+tensa.workspace = true
 tensa-ace-music = { workspace = true, optional = true }
+tensa-cohere-asr = { workspace = true, optional = true }
 tensa-core.workspace = true
+tensa-embedding-gemma2 = { workspace = true, optional = true }
 tensa-fish-realtime = { workspace = true, optional = true }
+tensa-flux-schnell = { workspace = true, optional = true }
+tensa-gemma4 = { workspace = true, optional = true }
+tensa-index-tts = { workspace = true, optional = true }
 tensa-lm-train = { workspace = true, optional = true }
 tensa-ltx = { workspace = true, optional = true }
 tensa-ops = { workspace = true, optional = true }
+tensa-qwen4 = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 tensa-server.workspace = true
+tensa-strands-decider = { workspace = true, optional = true }
+tensa-unlimited-svg = { workspace = true, optional = true }
+tensa-voxcpm = { workspace = true, optional = true }
 tensa-wan = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
@@ -164,11 +156,8 @@ tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "sign
 tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
-unlimited-svg = { workspace = true, optional = true }
-unlimited-svg-core = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
-voxcpm-rs-core = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true

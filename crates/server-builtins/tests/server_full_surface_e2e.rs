@@ -58,9 +58,6 @@ use axum::{
 };
 use base64::Engine as _;
 use image::{ImageFormat, Rgb, RgbImage};
-use qwen4_rs_core::{FinishReason, ServerConfig};
-use qwen4_rs_engine::StreamGenerationStats;
-use qwen4_rs_tokenizer::Qwen4Tokenizer;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tensa_core::{Backend, DeviceKind, MetalTier};
@@ -70,6 +67,11 @@ use tensa_fish_realtime::{
         ClientEvent, DuplexAction, DuplexSession, ServerEvent, SessionUpdatePayload,
         TalkerAudioChunk, WireAudioFormat, decode_wire_audio, encode_wire_audio_from_24k,
     },
+};
+use tensa_qwen4::{
+    core::{FinishReason, ServerConfig},
+    engine::StreamGenerationStats,
+    tokenizer::Qwen4Tokenizer,
 };
 use tensa_runtime::{
     ArtifactStore, JobManager, JobState, LoadedModel, MemoryDriver, ModelCapability,

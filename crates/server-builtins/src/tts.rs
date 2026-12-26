@@ -32,8 +32,7 @@ use tensa_server::{
     TensaServerState,
     routes::{api_error, error_response, parse_keep_alive_header},
 };
-use tokio::sync::{mpsc, oneshot};
-use voxcpm_rs_core::{
+use tensa_voxcpm::core::{
     BUILTIN_PRESETS, ClipId, DatasetName, DatasetStore, GenerationStats, RecordingStyle,
     SaveVoiceInput, StreamEvent, SynthesisRequest, VoiceAudioKind, VoiceName, VoicePrompt,
     VoiceStore, VoxCpm2Model,
@@ -42,6 +41,7 @@ use voxcpm_rs_core::{
     presets::find_preset,
     text::chunk_text,
 };
+use tokio::sync::{mpsc, oneshot};
 
 /// Maximum single base64 voice prompt payload (20 MiB raw audio).
 const MAX_VOICE_PROMPT_BYTES: usize = 20 * 1024 * 1024;

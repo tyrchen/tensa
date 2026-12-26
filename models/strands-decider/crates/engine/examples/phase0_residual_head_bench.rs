@@ -31,7 +31,7 @@ use std::{
     time::Instant,
 };
 
-use strands_decider::{
+use tensa_strands_decider::{
     CriteriaValue, DecideRequest, EvalMetrics, HeadArch, HeadExample, HeadInit, HeadTarget,
     HeadTrainConfig, OrderedMap, QuestionKind, QuestionSpec, StrandsDeciderModel, compute_metrics,
     evaluate_zero_shot, fit_head,
@@ -262,7 +262,7 @@ fn per_class_recall(probs_list: &[Vec<f64>], targets: &[HeadTarget]) -> Vec<(usi
     stats
 }
 
-fn run_regime<B: strands_decider::StrandsDeciderBackend>(
+fn run_regime<B: tensa_strands_decider::StrandsDeciderBackend>(
     model: &StrandsDeciderModel<B>,
     label: &str,
     items: &[IdeaItem],

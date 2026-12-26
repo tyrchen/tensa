@@ -18,11 +18,13 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode, header},
 };
-use qwen4_rs_core::{FinishReason, ServerConfig, StateId};
-use qwen4_rs_engine::StreamGenerationStats;
-use qwen4_rs_tokenizer::Qwen4Tokenizer;
 use secrecy::SecretString;
 use serde_json::{Value, json};
+use tensa_qwen4::{
+    core::{FinishReason, ServerConfig, StateId},
+    engine::StreamGenerationStats,
+    tokenizer::Qwen4Tokenizer,
+};
 use tensa_server_builtins::qwen4::{
     AppState, ChatBackend,
     actor::{
@@ -1649,7 +1651,7 @@ async fn test_should_forward_share_to_prefix_cache_flag_on_snapshot() {
 
 #[tokio::test]
 async fn test_should_validate_and_serve_persistent_nvme_snapshot_routes() {
-    let make_info = |name: String, tokens: usize| qwen4_rs_engine::SavedSnapshotInfo {
+    let make_info = |name: String, tokens: usize| tensa_qwen4::engine::SavedSnapshotInfo {
         name,
         created_at_unix_secs: 1_700_000_001,
         processed_tokens: tokens as u32,
@@ -1908,7 +1910,7 @@ async fn test_should_route_multimodal_images_and_reject_remote_urls_when_vision_
 
     use base64::Engine as _;
     use image::{ImageFormat, Rgb, RgbImage};
-    use qwen4_rs_engine::VisionConfig;
+    use tensa_qwen4::engine::VisionConfig;
 
     // Build a minimal tokenizer containing Qwen4's `<|vision_start|>`, `<|image_pad|>`,
     // `<|vision_end|>` special tokens so we can verify real image expansion over HTTP.

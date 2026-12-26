@@ -14,18 +14,18 @@
 
 use std::{fs, sync::Arc};
 
-use flux_schnell_core::{
+use half::{bf16, f16};
+use safetensors::{Dtype, tensor::TensorView};
+use tempfile::tempdir;
+use tensa_core::Backend as _;
+use tensa_cpu::CpuContext;
+use tensa_flux_schnell::{
     DEFAULT_MODEL_REPO, FLUX_VAE_SCALING_FACTOR, FLUX_VAE_SHIFT_FACTOR, FluxCheckpointPaths,
     FluxConfig, FluxError, FluxPipeline, GeneratedImage, ImageGenConfig, LoraAdapter, LoraSpec,
     SCHNELL_4STEP_SIGMAS, flux_euler_step_f32, group_norm_silu_chw, inspect_flux_vae,
     merge_loras_into_bf16, parse_size_str, precompute_flux_rope, unpatchify_and_unscale_latent,
     upsample_nearest_2x_chw, vae::decode_vae_tensor_f32,
 };
-use half::{bf16, f16};
-use safetensors::{Dtype, tensor::TensorView};
-use tempfile::tempdir;
-use tensa_core::Backend as _;
-use tensa_cpu::CpuContext;
 
 fn f32_bytes(vals: &[f32]) -> Vec<u8> {
     vals.iter().flat_map(|v| v.to_le_bytes()).collect()
@@ -987,10 +987,10 @@ fn e2e_vae_decode_tensor_dtypes_and_unsupported_rejection() {
 mod metal_parity {
     use std::{fs, sync::Arc};
 
-    use flux_schnell_core::{FluxPipeline, ImageGenConfig, LoraSpec};
     use tempfile::tempdir;
     use tensa_core::Backend as _;
     use tensa_cpu::CpuContext;
+    use tensa_flux_schnell::{FluxPipeline, ImageGenConfig, LoraSpec};
     use tensa_metal::MetalContext;
 
     use super::make_diffusers_lora_bytes;

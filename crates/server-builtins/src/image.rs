@@ -13,9 +13,9 @@ use axum::{
     routing::post,
 };
 use base64::Engine as _;
-use flux_schnell_core::{FluxPipeline, ImageGenConfig, LoraSpec, parse_size_str};
 use serde::Deserialize;
 use tensa_core::Backend;
+use tensa_flux_schnell::{FluxPipeline, ImageGenConfig, LoraSpec, parse_size_str};
 use tensa_runtime::{
     AcquireOptions, JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
     Result as RuntimeResult, RuntimeError,
@@ -357,7 +357,7 @@ async fn handle_create_image(
     let generated = tokio::task::spawn_blocking(move || {
         let img = pipeline.generate(&prompt, &cfg)?;
         let png = img.to_png_bytes()?;
-        Ok::<_, flux_schnell_core::FluxError>((png, img.active_loras))
+        Ok::<_, tensa_flux_schnell::FluxError>((png, img.active_loras))
     })
     .await;
     drop(lease);

@@ -1,7 +1,7 @@
 [package]
-name = "gemma4-backbone"
+name = "tensa-gemma4-backbone"
 description = "Shared native Metal 4 / CUDA Gemma 4 Dense text + vision backbone with zero-copy ring KV cache (`clade:DES-479`, `clade:RFC-137`)"
-version = "0.1.0"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true

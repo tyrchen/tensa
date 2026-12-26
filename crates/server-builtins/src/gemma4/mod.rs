@@ -27,12 +27,12 @@ use axum::{
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use gemma4_rs::{
+use serde_json::json;
+use tensa_core::Backend;
+use tensa_gemma4::{
     BaseQuantMode, ChatMessage, Error as Gemma4Error, Gemma4ChatModel, GenerationOptions,
     GenerationProgress, GenerationResult, LoadOptions, StreamDelta, ToolDefinition,
 };
-use serde_json::json;
-use tensa_core::Backend;
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
     Result as RuntimeResult, RuntimeError,

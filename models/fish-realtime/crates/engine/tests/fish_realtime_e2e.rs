@@ -1753,7 +1753,6 @@ mod metal_e2e {
     };
 
     use half::bf16;
-    use qwen4_rs_backend::Qwen4Kernels;
     use safetensors::{Dtype, tensor::TensorView};
     use tempfile::{TempDir, tempdir};
     use tensa_core::{Backend, SafetensorsRepo};
@@ -1771,6 +1770,7 @@ mod metal_e2e {
         thinker::{FishThinkerError, FishThinkerModel, GenerateOptions, ThinkerStreamEvent},
     };
     use tensa_metal::MetalContext;
+    use tensa_qwen4_backend::Qwen4Kernels;
 
     use super::{
         build_thinker_tokenizer_json, multi_tone_16k, valid_tiny_atd_config,

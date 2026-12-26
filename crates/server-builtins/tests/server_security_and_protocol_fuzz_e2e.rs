@@ -46,13 +46,15 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use gemma4_rs::{ChatMessage, GenerationResult, StreamDelta, ToolDefinition};
-use qwen4_rs_core::{FinishReason, ServerConfig, StateId};
-use qwen4_rs_engine::{StreamGenerationStats, VisionConfig};
-use qwen4_rs_tokenizer::Qwen4Tokenizer;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tensa_core::{DeviceKind, MetalTier};
+use tensa_gemma4::{ChatMessage, GenerationResult, StreamDelta, ToolDefinition};
+use tensa_qwen4::{
+    core::{FinishReason, ServerConfig, StateId},
+    engine::{StreamGenerationStats, VisionConfig},
+    tokenizer::Qwen4Tokenizer,
+};
 use tensa_runtime::{
     ArtifactStore, JobManager, LoadedModel, MemoryDriver, ModelCapability, ModelDescriptor,
     ModelLoader, ModelManager, Result as RuntimeResult, RuntimeConfig, RuntimeError,

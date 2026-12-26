@@ -17,7 +17,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STD};
 use half::bf16;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use serde_json::json;
-use strands_decider::{
+use tensa_strands_decider::{
     AdvantageMode, CriteriaValue, DecideRequest, DecideResponse, DecideUsage, DecisionAnswer,
     HeadArch, HeadExample, HeadInit, HeadTarget, HeadTrainConfig, LoraConfig, LoraTarget,
     OrderedMap, QuestionKind, QuestionSpec, StrandsDeciderConfig, TrainedHead,

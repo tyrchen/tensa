@@ -7,7 +7,7 @@
 
 use std::time::Instant;
 
-use qwen4_rs_engine::{
+use tensa_qwen4::engine::{
     DEFAULT_MAX_SPILL_BYTES, NvmeColdStore, nvme_async_inflight_hits, q4_page_bytes,
 };
 use tensa_server_builtins::qwen4::{

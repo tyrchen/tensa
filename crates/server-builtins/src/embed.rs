@@ -17,11 +17,11 @@ use axum::{
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use embedding_gemma2::{
-    EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Model,
-};
 use serde::{Deserialize, Serialize};
 use tensa_core::Backend;
+use tensa_embedding_gemma2::{
+    EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Model,
+};
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
     Result as RuntimeResult, RuntimeError,
@@ -340,10 +340,10 @@ fn validate_and_convert_request(
             out
         }
         EmbeddingInputField::SingleTokens(ids) => {
-            if ids.is_empty() || ids.len() > embedding_gemma2::MAX_SEQ_LEN {
+            if ids.is_empty() || ids.len() > tensa_embedding_gemma2::MAX_SEQ_LEN {
                 return Err(format!(
                     "token input length must be in 1..={}, got {}",
-                    embedding_gemma2::MAX_SEQ_LEN,
+                    tensa_embedding_gemma2::MAX_SEQ_LEN,
                     ids.len()
                 ));
             }
@@ -358,10 +358,10 @@ fn validate_and_convert_request(
             }
             let mut out = Vec::with_capacity(lists.len());
             for ids in lists {
-                if ids.is_empty() || ids.len() > embedding_gemma2::MAX_SEQ_LEN {
+                if ids.is_empty() || ids.len() > tensa_embedding_gemma2::MAX_SEQ_LEN {
                     return Err(format!(
                         "token input length must be in 1..={}, got {}",
-                        embedding_gemma2::MAX_SEQ_LEN,
+                        tensa_embedding_gemma2::MAX_SEQ_LEN,
                         ids.len()
                     ));
                 }
@@ -901,7 +901,7 @@ mod tests {
         assert!(validate_and_convert_request(&bad_parts).is_err());
 
         // 8. Reject oversized token sequence at HTTP boundary
-        let too_many_tokens = vec![2_u32; embedding_gemma2::MAX_SEQ_LEN + 1];
+        let too_many_tokens = vec![2_u32; tensa_embedding_gemma2::MAX_SEQ_LEN + 1];
         let bad_tokens: EmbeddingsRequest = serde_json::from_value(serde_json::json!({
             "input": too_many_tokens
         }))

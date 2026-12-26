@@ -45,16 +45,18 @@ use axum::{
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use embedding_gemma2::cosine_similarity;
-use gemma4_rs::{ChatMessage, GenerationResult, StreamDelta, ToolCallRecord, ToolDefinition};
 use half::bf16;
 use image::{ImageFormat, Rgb, RgbImage};
-use qwen4_rs_core::{FinishReason, ServerConfig, StateId};
-use qwen4_rs_engine::StreamGenerationStats;
-use qwen4_rs_tokenizer::Qwen4Tokenizer;
 use safetensors::{Dtype, tensor::TensorView};
 use serde_json::{Value, json};
 use tensa_core::{Backend, DeviceKind, MetalTier};
+use tensa_embedding_gemma2::cosine_similarity;
+use tensa_gemma4::{ChatMessage, GenerationResult, StreamDelta, ToolCallRecord, ToolDefinition};
+use tensa_qwen4::{
+    core::{FinishReason, ServerConfig, StateId},
+    engine::StreamGenerationStats,
+    tokenizer::Qwen4Tokenizer,
+};
 use tensa_runtime::{
     AcquireOptions, ArtifactStore, JobManager, LoadedModel, MemoryDriver, ModelCapability,
     ModelDescriptor, ModelLoader, ModelManager, Result as RuntimeResult, RuntimeConfig,

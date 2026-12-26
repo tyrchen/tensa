@@ -12,11 +12,11 @@
 mod real_metal {
     use std::{path::PathBuf, sync::Arc, time::Instant};
 
-    use gemma4_rs::{
+    use tensa_core::Backend;
+    use tensa_gemma4::{
         BaseQuantMode, ChatContent, ChatMessage, DefaultBackend, Gemma4ChatModel,
         GenerationOptions, LoadOptions, Result,
     };
-    use tensa_core::Backend;
 
     #[allow(clippy::disallowed_methods)]
     fn resolve_model_dir() -> Option<PathBuf> {
@@ -49,7 +49,8 @@ mod real_metal {
         let Some(model_dir) = resolve_model_dir() else {
             return Ok(());
         };
-        let backend = Arc::new(DefaultBackend::new().map_err(gemma4_backbone::Gemma4Error::from)?);
+        let backend =
+            Arc::new(DefaultBackend::new().map_err(tensa_gemma4_backbone::Gemma4Error::from)?);
         let modes = [
             ("Q4", BaseQuantMode::Q4 { group_size: 64 }),
             ("Q8", BaseQuantMode::Q8 { group_size: 64 }),

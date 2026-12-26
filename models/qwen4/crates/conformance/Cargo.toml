@@ -1,7 +1,7 @@
 [package]
 name = "qwen4-rs-conformance"
 description = "Backend conformance suite for qwen4-rs: every GPU kernel checked against the pure Rust CPU oracle"
-version = "0.5.5"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true
@@ -14,7 +14,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 half.workspace = true
-qwen4-rs-backend.workspace = true
+tensa-qwen4-backend.workspace = true
 qwen4-rs-reference.workspace = true
 
 [dev-dependencies]

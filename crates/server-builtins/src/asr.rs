@@ -22,12 +22,14 @@ use axum::{
     routing::post,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use cohere_transcribe::{
-    AlignResult, DualTranscribeResult, EngineConfig, Language, Precision, TranscribeEngine,
-    TranscribeOptions, TranscribeResult, TranscriptMode, format_srt, format_vtt,
-};
-use cohere_transcribe_core::is_cjk_or_kana_script;
 use serde::Deserialize;
+use tensa_cohere_asr::{
+    core::is_cjk_or_kana_script,
+    engine::{
+        AlignResult, DualTranscribeResult, EngineConfig, Language, Precision, TranscribeEngine,
+        TranscribeOptions, TranscribeResult, TranscriptMode, format_srt, format_vtt,
+    },
+};
 use tensa_core::Backend;
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,

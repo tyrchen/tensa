@@ -1973,7 +1973,6 @@ mod metal_e2e {
     };
 
     use half::bf16;
-    use qwen4_rs_backend::Qwen4Kernels;
     use safetensors::{Dtype, tensor::TensorView};
     use tempfile::{TempDir, tempdir};
     use tensa_core::{Backend, SafetensorsRepo};
@@ -1993,6 +1992,7 @@ mod metal_e2e {
         },
     };
     use tensa_metal::MetalContext;
+    use tensa_qwen4_backend::Qwen4Kernels;
 
     use super::{
         TestResult, multi_tone_16k, thinker_tokenizer_json, tiny_atd_config, tiny_thinker_config,

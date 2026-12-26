@@ -21,16 +21,18 @@ use axum::{
     },
 };
 use futures_util::stream;
-use qwen4_rs_core::{
-    ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
-    ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
-};
-use qwen4_rs_tokenizer::{
-    IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas,
-    assistant_prefill_has_content, extract_tool_param_types,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tensa_qwen4::{
+    core::{
+        ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
+        ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
+    },
+    tokenizer::{
+        IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas,
+        assistant_prefill_has_content, extract_tool_param_types,
+    },
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -340,7 +342,7 @@ pub(crate) async fn create_message(
             convert_anthropic_messages_multimodal(req.system, req.messages)?;
         let mut plain_for_tc: Vec<ChatMessage> = mm_messages
             .iter()
-            .map(qwen4_rs_core::MultimodalChatMessage::to_plain_text_message)
+            .map(tensa_qwen4::core::MultimodalChatMessage::to_plain_text_message)
             .collect();
         apply_tool_choice(&tool_choice, &mut tools, &mut plain_for_tc, false)?;
         if plain_for_tc.len() == mm_messages.len() + 1 {
@@ -517,7 +519,7 @@ struct AnthropicTextDeltaBody<'a> {
 fn build_anthropic_sse(
     rx: mpsc::UnboundedReceiver<TokenEvent>,
     guard: RequestGuard,
-    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    tokenizer: tensa_qwen4::tokenizer::Qwen4Tokenizer,
     msg_id: String,
     model_name: String,
     input_tokens_est: usize,
@@ -884,7 +886,7 @@ fn push_anthropic_deltas(
 async fn collect_anthropic_json(
     mut rx: mpsc::UnboundedReceiver<TokenEvent>,
     guard: RequestGuard,
-    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    tokenizer: tensa_qwen4::tokenizer::Qwen4Tokenizer,
     msg_id: String,
     model_name: String,
     starts_in_thinking: bool,
@@ -1005,7 +1007,7 @@ async fn collect_anthropic_json(
 }
 
 fn resolve_anthropic_effort(
-    alias: &qwen4_rs_core::VirtualModelAlias,
+    alias: &tensa_qwen4::core::VirtualModelAlias,
     thinking: Option<&AnthropicThinkingConfig>,
 ) -> Result<ReasoningEffort, ApiError> {
     let Some(cfg) = thinking else {
@@ -1306,12 +1308,12 @@ fn convert_anthropic_messages_multimodal(
     messages: Vec<AnthropicMessage>,
 ) -> Result<
     (
-        Vec<qwen4_rs_core::MultimodalChatMessage>,
-        Vec<qwen4_rs_core::ImageAttachment>,
+        Vec<tensa_qwen4::core::MultimodalChatMessage>,
+        Vec<tensa_qwen4::core::ImageAttachment>,
     ),
     ApiError,
 > {
-    use qwen4_rs_core::{MultimodalChatMessage, MultimodalPart};
+    use tensa_qwen4::core::{MultimodalChatMessage, MultimodalPart};
     let mut out = Vec::new();
     let mut attachments = Vec::new();
 

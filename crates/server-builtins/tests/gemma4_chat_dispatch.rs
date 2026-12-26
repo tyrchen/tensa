@@ -13,8 +13,8 @@ use axum::{
     body::{Body, to_bytes},
     http::{Request, StatusCode, header},
 };
-use gemma4_rs::{ChatMessage, GenerationResult, StreamDelta, ToolCallRecord, ToolDefinition};
 use serde_json::{Value, json};
+use tensa_gemma4::{ChatMessage, GenerationResult, StreamDelta, ToolCallRecord, ToolDefinition};
 use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
 use tensa_server::TensaServerState;
 use tensa_server_builtins::{
@@ -564,8 +564,8 @@ async fn test_should_enforce_input_validation_and_ssrf_guard() -> Result<()> {
 #[tokio::test]
 async fn test_should_coexist_with_qwen4_and_enforce_auth_and_metrics() -> Result<()> {
     use arc_swap::ArcSwap;
-    use qwen4_rs_core::ServerConfig;
     use secrecy::SecretString;
+    use tensa_qwen4::core::ServerConfig;
     use tensa_server_builtins::qwen4::{AppState, ChatBackend, metrics::ServerMetrics};
 
     let dir = tempfile::tempdir().context("tempdir")?;
@@ -588,7 +588,7 @@ async fn test_should_coexist_with_qwen4_and_enforce_auth_and_metrics() -> Result
         "model": {"type": "WordLevel", "vocab": {"<unk>": 0, "hi": 1}, "unk_token": "<unk>"}
     }"#;
     tokio::fs::write(&tok_path, tok_json).await?;
-    let tokenizer = qwen4_rs_tokenizer::Qwen4Tokenizer::from_files(&tok_path, None)?;
+    let tokenizer = tensa_qwen4::tokenizer::Qwen4Tokenizer::from_files(&tok_path, None)?;
 
     let mut qwen_cfg = ServerConfig::default();
     qwen_cfg.api_key = Some(SecretString::from("test-secret-key".to_owned()));

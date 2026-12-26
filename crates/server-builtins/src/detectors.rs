@@ -176,7 +176,7 @@ fn family_complete(family: Family, dir: &Path) -> bool {
             has("config.json") && has("tokenizer.json") && has("model-00001-of-000001.safetensors")
         }
         #[cfg(feature = "indextts")]
-        Family::IndexTts => index_tts_rs_core::models::REQUIRED_MODEL_FILES
+        Family::IndexTts => tensa_index_tts::core::models::REQUIRED_MODEL_FILES
             .into_iter()
             .chain([
                 "raw/bigvgan.safetensors",

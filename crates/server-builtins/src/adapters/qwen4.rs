@@ -3,9 +3,11 @@
 use std::{net::SocketAddr, str::FromStr};
 
 use arc_swap::ArcSwap;
-use qwen4_rs_core::{DenseBits as CoreBits, PagedKvPolicy, ServerConfig};
-use qwen4_rs_tokenizer::{GuidanceFactory, Qwen4Tokenizer};
 use secrecy::ExposeSecret;
+use tensa_qwen4::{
+    core::{DenseBits as CoreBits, PagedKvPolicy, ServerConfig},
+    tokenizer::{GuidanceFactory, Qwen4Tokenizer},
+};
 use tensa_runtime::ModelCapability;
 use tensa_server::host::ChatBackendRegistration;
 use tokio::sync::Semaphore;

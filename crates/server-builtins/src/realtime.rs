@@ -46,10 +46,10 @@ use tensa_server::{
     host::UpgradeGuard,
     plugin::{CapabilityPlugin, PluginContext, PluginRegistration},
 };
+use tensa_voxcpm::core::{StreamEvent, SynthesisRequest};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
 use uuid::Uuid;
-use voxcpm_rs_core::{StreamEvent, SynthesisRequest};
 
 use crate::tts::{LoadedVoxCpm, TtsActorHandle};
 

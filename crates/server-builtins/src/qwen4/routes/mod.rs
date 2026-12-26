@@ -23,9 +23,11 @@ use axum::{
     http::{StatusCode, header},
     response::IntoResponse,
 };
-use qwen4_rs_core::{ChatMessage, ReasoningEffort, ResponseConstraint, ToolDefinition, VERSION};
-use qwen4_rs_tokenizer::{EncodedChatPrompt, GuidanceFactory, GuidanceMatcher, Qwen4Tokenizer};
 use serde_json::json;
+use tensa_qwen4::{
+    core::{ChatMessage, ReasoningEffort, ResponseConstraint, ToolDefinition, VERSION},
+    tokenizer::{EncodedChatPrompt, GuidanceFactory, GuidanceMatcher, Qwen4Tokenizer},
+};
 use tensa_runtime::ModelLease;
 use tokio::{sync::OwnedSemaphorePermit, task};
 

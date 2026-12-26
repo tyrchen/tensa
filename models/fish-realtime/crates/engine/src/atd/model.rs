@@ -4,8 +4,8 @@
 use std::{path::Path, sync::Arc};
 
 use half::bf16;
-use qwen4_rs_backend::{EmbedParams, GdnParams, QsaParams, Qwen4Kernels};
 use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
+use tensa_qwen4_backend::{EmbedParams, GdnParams, QsaParams, Qwen4Kernels};
 
 use crate::{
     atd::{

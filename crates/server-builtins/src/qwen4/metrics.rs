@@ -5,7 +5,7 @@ use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use qwen4_rs_engine::StreamGenerationStats;
+use tensa_qwen4::engine::StreamGenerationStats;
 use tensa_server::chat_metrics::ChatCounters;
 
 /// Atomic counters and gauges rendered on `GET /metrics` in Prometheus text format.
@@ -57,7 +57,7 @@ impl ServerMetrics {
             stats.generated_tokens,
             stats.ttft_secs,
             stats.decode_secs,
-            stats.finish_reason == qwen4_rs_core::FinishReason::Cancelled,
+            stats.finish_reason == tensa_qwen4::core::FinishReason::Cancelled,
         );
         self.mtp_drafts_total
             .fetch_add(stats.mtp_total_drafts as u64, Ordering::Relaxed);
@@ -174,7 +174,7 @@ impl ServerMetrics {
             ),
             (
                 "nvme_async_inflight_hits_total",
-                ProcessCounter(qwen4_rs_engine::nvme_async_inflight_hits()),
+                ProcessCounter(tensa_qwen4::engine::nvme_async_inflight_hits()),
             ),
             (
                 "prefix_l3_spills_total",

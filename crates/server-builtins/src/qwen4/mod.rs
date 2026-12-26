@@ -22,8 +22,10 @@ use axum::{
     middleware as axum_mw,
     routing::{delete, get, patch, post, put},
 };
-use qwen4_rs_core::ServerConfig;
-use qwen4_rs_tokenizer::{GuidanceFactory, Qwen4Tokenizer};
+use tensa_qwen4::{
+    core::ServerConfig,
+    tokenizer::{GuidanceFactory, Qwen4Tokenizer},
+};
 use tensa_runtime::{AcquireOptions, ModelLease, ModelManager, RuntimeError};
 use tokio::sync::Semaphore;
 use tower_http::{

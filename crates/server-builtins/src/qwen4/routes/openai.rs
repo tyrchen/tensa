@@ -18,16 +18,18 @@ use axum::{
     },
 };
 use futures_util::stream;
-use qwen4_rs_core::{
-    ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
-    ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
-};
-use qwen4_rs_tokenizer::{
-    IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas,
-    assistant_prefill_has_content, extract_tool_param_types,
-};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tensa_qwen4::{
+    core::{
+        ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
+        ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
+    },
+    tokenizer::{
+        IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas,
+        assistant_prefill_has_content, extract_tool_param_types,
+    },
+};
 use tokio::{sync::mpsc, task};
 use uuid::Uuid;
 
@@ -76,7 +78,11 @@ pub async fn get_model(
     Ok(Json(model_object_json(&model_id, alias, unix_timestamp())))
 }
 
-fn model_object_json(id: &str, alias: &qwen4_rs_core::VirtualModelAlias, created: u64) -> Value {
+fn model_object_json(
+    id: &str,
+    alias: &tensa_qwen4::core::VirtualModelAlias,
+    created: u64,
+) -> Value {
     json!({
         "id": id,
         "object": "model",
@@ -361,7 +367,7 @@ pub(crate) async fn chat_completions(
         let (mut mm_messages, attachments) = convert_messages_multimodal(req.messages)?;
         let mut plain_for_tc: Vec<ChatMessage> = mm_messages
             .iter()
-            .map(qwen4_rs_core::MultimodalChatMessage::to_plain_text_message)
+            .map(tensa_qwen4::core::MultimodalChatMessage::to_plain_text_message)
             .collect();
         apply_tool_choice(&tool_choice, &mut tools, &mut plain_for_tc, false)?;
         // If `apply_tool_choice` injected a leading system instruction, mirror it.
@@ -521,7 +527,7 @@ struct OpenAiReasoningDelta<'a> {
 fn build_openai_sse(
     rx: mpsc::UnboundedReceiver<TokenEvent>,
     guard: RequestGuard,
-    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    tokenizer: tensa_qwen4::tokenizer::Qwen4Tokenizer,
     completion_id: String,
     created: u64,
     model_name: String,
@@ -794,7 +800,7 @@ fn push_openai_deltas(
 async fn collect_openai_json(
     mut rx: mpsc::UnboundedReceiver<TokenEvent>,
     guard: RequestGuard,
-    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    tokenizer: tensa_qwen4::tokenizer::Qwen4Tokenizer,
     completion_id: String,
     created: u64,
     model_name: String,
@@ -932,7 +938,7 @@ async fn collect_openai_json(
 }
 
 fn resolve_effort(
-    alias: &qwen4_rs_core::VirtualModelAlias,
+    alias: &tensa_qwen4::core::VirtualModelAlias,
     requested_effort: Option<ReasoningEffort>,
     requested_thinking: Option<bool>,
 ) -> Result<ReasoningEffort, ApiError> {
@@ -1032,12 +1038,12 @@ fn convert_messages_multimodal(
     raw: Vec<OpenAiMessage>,
 ) -> Result<
     (
-        Vec<qwen4_rs_core::MultimodalChatMessage>,
-        Vec<qwen4_rs_core::ImageAttachment>,
+        Vec<tensa_qwen4::core::MultimodalChatMessage>,
+        Vec<tensa_qwen4::core::ImageAttachment>,
     ),
     ApiError,
 > {
-    use qwen4_rs_core::{ImageDetail, MultimodalChatMessage, MultimodalPart};
+    use tensa_qwen4::core::{ImageDetail, MultimodalChatMessage, MultimodalPart};
     let mut out = Vec::with_capacity(raw.len());
     let mut attachments = Vec::new();
     for m in raw {
@@ -1422,7 +1428,7 @@ pub(crate) async fn completions(
 fn build_completion_sse(
     rx: mpsc::UnboundedReceiver<TokenEvent>,
     guard: RequestGuard,
-    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    tokenizer: tensa_qwen4::tokenizer::Qwen4Tokenizer,
     completion_id: String,
     created: u64,
     model_name: String,
@@ -1642,7 +1648,7 @@ fn build_completion_sse(
 async fn collect_completion_json(
     mut rx: mpsc::UnboundedReceiver<TokenEvent>,
     guard: RequestGuard,
-    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    tokenizer: tensa_qwen4::tokenizer::Qwen4Tokenizer,
     completion_id: String,
     created: u64,
     model_name: String,

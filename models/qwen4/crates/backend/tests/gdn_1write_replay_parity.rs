@@ -5,7 +5,7 @@
 #![cfg(feature = "cuda")]
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_qwen4_backend::{
     Backend, CommandList, DeviceBuffer, DeviceView, GdnParams, GdnSlotDesc,
     GdnVarlenPrefillSlotDesc, GdnVerify2SlotDesc, Placement, Qwen4Kernels,
 };

@@ -9,12 +9,12 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use qwen4_rs_backend::{
+use qwen4_rs_reference::{AffineQuant, Rng, bf16};
+use tensa_metal::{MetalBuffer, MetalContext};
+use tensa_qwen4_backend::{
     Backend, CommandList, DeviceBuffer, GdnParams, IndexerParams, MoeParams, Placement, QsaParams,
     Qwen4Kernels,
 };
-use qwen4_rs_reference::{AffineQuant, Rng, bf16};
-use tensa_metal::{MetalBuffer, MetalContext};
 
 fn bf16_buffer(ctx: &MetalContext, values: &[f32]) -> Result<MetalBuffer> {
     Ok(ctx.buffer_from_slice(&bf16::to_bits(values))?)

@@ -51,9 +51,9 @@ impl CohereAsr {
         ctx: &mut HostRegistrationContext<'_>,
     ) -> Result<AdapterRegistration, HostError> {
         let precision = match self.precision {
-            AsrPrecision::Bf16 => cohere_transcribe::Precision::Bf16,
-            AsrPrecision::Q8 => cohere_transcribe::Precision::Q8,
-            AsrPrecision::Q4 => cohere_transcribe::Precision::Q4,
+            AsrPrecision::Bf16 => tensa_cohere_asr::engine::Precision::Bf16,
+            AsrPrecision::Q8 => tensa_cohere_asr::engine::Precision::Q8,
+            AsrPrecision::Q4 => tensa_cohere_asr::engine::Precision::Q4,
         };
         let mib = if self
             .source
@@ -151,7 +151,7 @@ impl IndexTts {
     }
     fn check(&self) -> Result<(), HostError> {
         self.source
-            .validate(&index_tts_rs_core::models::REQUIRED_MODEL_FILES)
+            .validate(&tensa_index_tts::core::models::REQUIRED_MODEL_FILES)
     }
     fn install(
         &self,

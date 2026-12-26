@@ -4,9 +4,11 @@
 use std::{path::PathBuf, time::Instant};
 
 use anyhow::{Context, Result, bail};
-use qwen4_rs_backend::Backend;
-use qwen4_rs_core::{DenseBits, LmHeadBits, PleBits, VocabFilter};
-use qwen4_rs_engine::{DefaultBackend, ModelLoadOptions, Qwen4Model, SamplingConfig};
+use tensa_qwen4::{
+    core::{DenseBits, LmHeadBits, PleBits, VocabFilter},
+    engine::{DefaultBackend, ModelLoadOptions, Qwen4Model, SamplingConfig},
+};
+use tensa_qwen4_backend::Backend;
 use tokenizers::Tokenizer;
 
 const PROMPT_ZH: &str = "<|im_start|>user\n请用简明清晰的中文解释 Rust \

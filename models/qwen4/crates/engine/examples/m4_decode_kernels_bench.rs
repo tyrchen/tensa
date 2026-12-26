@@ -14,12 +14,12 @@
 use std::time::Instant;
 
 use anyhow::Result;
-use qwen4_rs_backend::{
+use qwen4_rs_conformance::support::{bf16_buffer, upload_quant};
+use qwen4_rs_reference::{AffineQuant, Rng};
+use tensa_qwen4::engine::DefaultBackend;
+use tensa_qwen4_backend::{
     Backend, CommandList, DeviceBuffer, MoeParams, MxfpFormat, Placement, QuantWeight, Qwen4Kernels,
 };
-use qwen4_rs_conformance::support::{bf16_buffer, upload_quant};
-use qwen4_rs_engine::DefaultBackend;
-use qwen4_rs_reference::{AffineQuant, Rng};
 
 const WARMUP: usize = 3;
 const ITERS: usize = 20;

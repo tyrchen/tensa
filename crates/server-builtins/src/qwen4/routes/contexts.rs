@@ -12,9 +12,9 @@ use axum::{
     extract::{Path, State},
     response::IntoResponse,
 };
-use qwen4_rs_engine::validate_snapshot_name;
 use serde::Deserialize;
 use serde_json::json;
+use tensa_qwen4::engine::validate_snapshot_name;
 use tokio::sync::oneshot;
 
 use crate::qwen4::{

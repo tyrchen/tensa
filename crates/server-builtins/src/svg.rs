@@ -37,8 +37,10 @@ use tensa_server::{
     TensaServerState,
     routes::{api_error, parse_keep_alive_header},
 };
-use unlimited_svg::{EngineConfig, SvgEngine};
-use unlimited_svg_core::{Precision, StreamEvent, TraceOptions};
+use tensa_unlimited_svg::{
+    core::{Precision, StreamEvent, TraceOptions},
+    engine::{EngineConfig, SvgEngine},
+};
 
 /// Maximum accepted image payload size for SVG vectorization (32 MiB).
 const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
@@ -465,7 +467,7 @@ async fn parse_vectorize_request(
 
 fn build_svg_artifact_metadata(
     title: &str,
-    trace_result: &unlimited_svg_core::TraceResult,
+    trace_result: &tensa_unlimited_svg::core::TraceResult,
     source_data_url: Option<String>,
 ) -> serde_json::Value {
     let mut obj = serde_json::json!({

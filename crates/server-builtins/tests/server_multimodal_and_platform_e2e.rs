@@ -30,16 +30,18 @@ use axum::{
 };
 use base64::Engine as _;
 use image::{ImageFormat, Rgb, RgbImage};
-use qwen4_rs_core::{
-    FinishReason, ImageSpanMeta, MAX_IMAGE_BYTES, MAX_IMAGES_PER_REQUEST, MAX_STOP_SEQUENCES,
-    ServerConfig, StateId, VirtualModelAlias,
-};
-use qwen4_rs_engine::{SavedSnapshotInfo, StreamGenerationStats, VisionConfig};
-use qwen4_rs_tokenizer::Qwen4Tokenizer;
 use secrecy::SecretString;
 use serde_json::{Value, json};
 use tensa::import::{ExportedInput, ExportedNode, ExportedParam, ExportedProgram, NodeArg};
 use tensa_core::{DeviceKind, MetalTier};
+use tensa_qwen4::{
+    core::{
+        FinishReason, ImageSpanMeta, MAX_IMAGE_BYTES, MAX_IMAGES_PER_REQUEST, MAX_STOP_SEQUENCES,
+        ServerConfig, StateId, VirtualModelAlias,
+    },
+    engine::{SavedSnapshotInfo, StreamGenerationStats, VisionConfig},
+    tokenizer::Qwen4Tokenizer,
+};
 use tensa_runtime::{
     ArtifactStore, JobManager, LoadedModel, MemoryDriver, ModelCapability, ModelDescriptor,
     ModelLoader, ModelManager, Result as RuntimeResult, RuntimeConfig,

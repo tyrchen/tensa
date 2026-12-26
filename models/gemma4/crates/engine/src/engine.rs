@@ -9,13 +9,13 @@ use std::{
     time::Instant,
 };
 
-use gemma4_backbone::{
-    CacheToken, Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, KvCache, LoadOptions,
-    SamplingParams, TruncateOutcome,
-};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use serde::{Deserialize, Serialize};
 use tensa_core::{Backend, CommandList, PendingWork};
+use tensa_gemma4_backbone::{
+    CacheToken, Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, KvCache, LoadOptions,
+    SamplingParams, TruncateOutcome,
+};
 use tokenizers::Tokenizer;
 
 use crate::{
@@ -357,7 +357,7 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
                 Some(&cancel),
             )
             .map_err(|err| match err {
-                gemma4_backbone::Gemma4Error::Cancelled => Error::Cancelled,
+                tensa_gemma4_backbone::Gemma4Error::Cancelled => Error::Cancelled,
                 other => Error::Backbone(other),
             })?;
 
@@ -562,7 +562,7 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
             {
                 if let Err(err) = pending.wait() {
                     drain_pipeline(&mut inflight_cur, &mut inflight_next);
-                    return Err(gemma4_backbone::Gemma4Error::Backend(err).into());
+                    return Err(tensa_gemma4_backbone::Gemma4Error::Backend(err).into());
                 }
                 kv.commit_single_token(CacheToken::Text(next_tok));
                 cur_slot = out_slot;

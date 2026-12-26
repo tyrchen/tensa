@@ -26,7 +26,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use strands_decider::{
+use tensa_strands_decider::{
     CriteriaValue, DecideRequest, EvalMetrics, HeadArch, HeadExample, HeadInit, HeadTarget,
     HeadTrainConfig, OrderedMap, QuestionKind, QuestionSpec, StrandsDeciderModel,
     evaluate_zero_shot, fit_head,

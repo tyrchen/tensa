@@ -1,9 +1,9 @@
 [package]
-name = "qwen4-rs-backend"
+name = "tensa-qwen4-backend"
 description = "Qwen4-35B-A3B GPU kernel library, launch heuristics, and weight transforms built on tensa-core / tensa-metal / tensa-cuda"
 categories = ["science"]
 keywords = ["qwen4", "llm", "gpu", "metal", "cuda"]
-version = "0.5.5"
+version.workspace = true
 authors.workspace = true
 edition.workspace = true
 license-file.workspace = true

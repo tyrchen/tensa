@@ -3,14 +3,14 @@
 
 use anyhow::Result;
 use half::bf16;
-use qwen4_rs_backend::{
-    BackendError, CommandList, DeviceBuffer, GdnParams, HcMixParams, HcNormParams, IndexerParams,
-    KernelEncoder, MoeParams, Placement, PleGateParams, PleHashParams, QsaDenseIdxParams,
-    QsaParams, QsaRemapParams, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, SampleParams,
-};
 use qwen4_rs_reference::{
     self as reference, AffineQuant, Rng,
     ops::{sigmoid, silu},
+};
+use tensa_qwen4_backend::{
+    BackendError, CommandList, DeviceBuffer, GdnParams, HcMixParams, HcNormParams, IndexerParams,
+    KernelEncoder, MoeParams, Placement, PleGateParams, PleHashParams, QsaDenseIdxParams,
+    QsaParams, QsaRemapParams, Qwen4Backend, Qwen4Kernels, Qwen4QuantExt, SampleParams,
 };
 
 use crate::support::{bf16_buffer, read_bf16, upload_quant};

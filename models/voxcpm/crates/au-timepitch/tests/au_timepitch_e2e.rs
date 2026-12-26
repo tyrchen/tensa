@@ -9,7 +9,7 @@
 
 use std::thread;
 
-use voxcpm_au_timepitch::{
+use tensa_voxcpm_au_timepitch::{
     AuTimePitch, AuTimePitchError, MAX_PITCH_SEMITONES, MAX_SPEED, MIN_PITCH_SEMITONES, MIN_SPEED,
 };
 
@@ -653,7 +653,7 @@ fn e2e_macos_varispeed_combined_speed_and_pitch_rate() -> TestResult {
 #[cfg(target_os = "macos")]
 #[test]
 fn e2e_macos_default_output_rejects_zero_sample_rate() {
-    use voxcpm_au_timepitch::AuDefaultOutput;
+    use tensa_voxcpm_au_timepitch::AuDefaultOutput;
 
     assert!(matches!(
         AuDefaultOutput::open(0),

@@ -135,9 +135,9 @@ impl UnlimitedSvg {
         ctx: &mut HostRegistrationContext<'_>,
     ) -> Result<AdapterRegistration, HostError> {
         let (precision, mib) = match self.precision {
-            SvgPrecision::Bf16 => (unlimited_svg_core::Precision::Bf16, 7200_u64),
-            SvgPrecision::Q8 => (unlimited_svg_core::Precision::Q8, 4000),
-            SvgPrecision::Q4 => (unlimited_svg_core::Precision::Q4, 2500),
+            SvgPrecision::Bf16 => (tensa_unlimited_svg::core::Precision::Bf16, 7200_u64),
+            SvgPrecision::Q8 => (tensa_unlimited_svg::core::Precision::Q8, 4000),
+            SvgPrecision::Q4 => (tensa_unlimited_svg::core::Precision::Q4, 2500),
         };
         let loader = crate::svg::UnlimitedSvgLoader::new(
             ctx.backend.device(),

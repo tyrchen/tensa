@@ -8,7 +8,7 @@
 //!    draft distribution (exercising acceptance, rejection, and Gumbel-Max residual resampling).
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_qwen4_backend::{
     BatchedMtpSampleParams, BatchedSampleSlotDesc, CommandList, DeviceBuffer, MTP_SPARSE_DIST_M,
     Placement, Qwen4Backend, Qwen4Kernels,
 };

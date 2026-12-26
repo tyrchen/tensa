@@ -18,13 +18,13 @@ use axum::{
     },
 };
 use futures_util::stream;
-use gemma4_rs::{
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tensa_gemma4::{
     ChatContent, ChatMessage, ContentPart, GenerationOptions, GenerationResult, MAX_IMAGE_CHARS,
     MAX_IMAGES, MAX_TOOLS, StreamDelta, ToolCallRecord, ToolDefinition, is_valid_tool_name,
     push_native_value,
 };
-use serde::Deserialize;
-use serde_json::{Value, json};
 use tensa_server::routes::parse_keep_alive_header;
 use tokio::sync::{mpsc, watch};
 use uuid::Uuid;

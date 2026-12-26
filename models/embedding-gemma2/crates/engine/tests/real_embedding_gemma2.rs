@@ -8,7 +8,7 @@
 mod metal_real_tests {
     use std::{path::PathBuf, sync::Arc};
 
-    use embedding_gemma2::{
+    use tensa_embedding_gemma2::{
         EmbedInput, EmbedLoadOptions, EmbedOptions, EmbeddingGemma2Model, cosine_similarity,
     };
     use tensa_metal::MetalContext;

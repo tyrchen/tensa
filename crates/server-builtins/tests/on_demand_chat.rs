@@ -18,11 +18,13 @@ use axum::{
     body::{Body, to_bytes},
     http::{Method, Request, StatusCode},
 };
-use qwen4_rs_core::{FinishReason, ServerConfig};
-use qwen4_rs_engine::StreamGenerationStats;
-use qwen4_rs_tokenizer::Qwen4Tokenizer;
 use serde_json::{Value, json};
 use tensa_core::{DeviceKind, MetalTier};
+use tensa_qwen4::{
+    core::{FinishReason, ServerConfig},
+    engine::StreamGenerationStats,
+    tokenizer::Qwen4Tokenizer,
+};
 use tensa_runtime::{
     ArtifactStore, JobManager, LoadedModel, MemoryDriver, ModelCapability, ModelDescriptor,
     ModelLoader, ModelManager, Result as RuntimeResult, RuntimeConfig,

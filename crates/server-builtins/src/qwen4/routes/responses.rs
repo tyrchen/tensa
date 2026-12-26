@@ -23,16 +23,18 @@ use axum::{
     },
 };
 use futures_util::stream;
-use qwen4_rs_core::{
-    ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
-    ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
-};
-use qwen4_rs_tokenizer::{
-    IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas,
-    assistant_prefill_has_content, extract_tool_param_types,
-};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use tensa_qwen4::{
+    core::{
+        ChatMessage, ChatToolCallMessage, ChatToolFunction, FinishReason, MAX_CHAT_MESSAGES,
+        ReasoningEffort, ResponseConstraint, SamplingParams, StateId, ToolCall, ToolDefinition,
+    },
+    tokenizer::{
+        IncrementalDecoder, StreamDelta, StreamEventParser, ToolParamSchemas,
+        assistant_prefill_has_content, extract_tool_param_types,
+    },
+};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
@@ -342,7 +344,7 @@ pub(crate) async fn create_response(
         }
         let mut plain_for_tc: Vec<ChatMessage> = mm_messages
             .iter()
-            .map(qwen4_rs_core::MultimodalChatMessage::to_plain_text_message)
+            .map(tensa_qwen4::core::MultimodalChatMessage::to_plain_text_message)
             .collect();
         apply_tool_choice(&tool_choice, &mut tools, &mut plain_for_tc, false)?;
         if plain_for_tc.len() == mm_messages.len() + 1 {
@@ -512,7 +514,7 @@ enum ActiveOutputItem {
 fn build_responses_sse(
     rx: mpsc::UnboundedReceiver<TokenEvent>,
     guard: RequestGuard,
-    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    tokenizer: tensa_qwen4::tokenizer::Qwen4Tokenizer,
     response_id: String,
     created_at: u64,
     model_name: String,
@@ -1110,7 +1112,7 @@ fn push_responses_deltas(
 async fn collect_responses_json(
     mut rx: mpsc::UnboundedReceiver<TokenEvent>,
     guard: RequestGuard,
-    tokenizer: qwen4_rs_tokenizer::Qwen4Tokenizer,
+    tokenizer: tensa_qwen4::tokenizer::Qwen4Tokenizer,
     response_id: String,
     created_at: u64,
     model_name: String,
@@ -1353,12 +1355,12 @@ fn convert_responses_input_multimodal(
     input: ResponsesInput,
 ) -> Result<
     (
-        Vec<qwen4_rs_core::MultimodalChatMessage>,
-        Vec<qwen4_rs_core::ImageAttachment>,
+        Vec<tensa_qwen4::core::MultimodalChatMessage>,
+        Vec<tensa_qwen4::core::ImageAttachment>,
     ),
     ApiError,
 > {
-    use qwen4_rs_core::{ImageDetail, MultimodalChatMessage, MultimodalPart};
+    use tensa_qwen4::core::{ImageDetail, MultimodalChatMessage, MultimodalPart};
     let mut out = Vec::new();
     let mut attachments = Vec::new();
     if let Some(inst) = instructions

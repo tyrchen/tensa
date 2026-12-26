@@ -137,7 +137,7 @@ mod qwen4_bridge {
         }
 
         fn extra_aliases(&self, canonical_id: &str, is_primary: bool) -> Vec<(String, bool)> {
-            let defaults = qwen4_rs_core::ServerConfig::default().aliases;
+            let defaults = tensa_qwen4::core::ServerConfig::default().aliases;
             let cfg = self.app.config.load();
             let mut names: Vec<_> = cfg.aliases.keys().cloned().collect();
             names.sort_unstable();

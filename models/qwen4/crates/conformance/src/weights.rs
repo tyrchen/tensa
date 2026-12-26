@@ -5,11 +5,11 @@
 )]
 
 use anyhow::Result;
-use qwen4_rs_backend::{
+use qwen4_rs_reference::{AffineQuant, Rng, ops};
+use tensa_qwen4_backend::{
     ARENA_ALIGN, BackendError, CommandList, DeviceBuffer, Placement, QuantWeight, Qwen4Backend,
     Qwen4Kernels, Qwen4QuantExt, Qwen4WeightsExt, SafetensorsRepo, ScratchArena,
 };
-use qwen4_rs_reference::{AffineQuant, Rng, ops};
 
 use crate::support;
 

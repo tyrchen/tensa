@@ -16,16 +16,18 @@ use std::{
     time::{Duration, Instant},
 };
 
-use qwen4_rs_core::{FinishReason, ImageSpanMeta, SamplingParams, ServerConfig, StateId};
-use qwen4_rs_engine::{
-    BatchedDecodeWorkspace, BatchedSlotPrep, DEFAULT_VISION_EMBED_CACHE_BYTES, DefaultBackend,
-    GrammarDriver, MaskAction, ModelCache, ModelLoadOptions, MultimodalPrefillOutcome,
-    PreparedQwen4Image, Qwen4Model, SamplingConfig, SavedSnapshotInfo, StreamGenerationStats,
-    StreamSession, StreamStepOutcome, VisionConfig, VisionEmbedCache, slot_sampling_views,
-};
-use qwen4_rs_tokenizer::GuidanceMatcher;
 use serde::Serialize;
 use tensa_core::Backend;
+use tensa_qwen4::{
+    core::{FinishReason, ImageSpanMeta, SamplingParams, ServerConfig, StateId},
+    engine::{
+        BatchedDecodeWorkspace, BatchedSlotPrep, DEFAULT_VISION_EMBED_CACHE_BYTES, DefaultBackend,
+        GrammarDriver, MaskAction, ModelCache, ModelLoadOptions, MultimodalPrefillOutcome,
+        PreparedQwen4Image, Qwen4Model, SamplingConfig, SavedSnapshotInfo, StreamGenerationStats,
+        StreamSession, StreamStepOutcome, VisionConfig, VisionEmbedCache, slot_sampling_views,
+    },
+    tokenizer::GuidanceMatcher,
+};
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
     RuntimeError,
@@ -631,7 +633,7 @@ impl EngineActor {
                     num_layers: 0,
                     vocab_size: 0,
                     supports_vision: false,
-                    image_token_id: qwen4_rs_engine::DEFAULT_IMAGE_TOKEN_ID,
+                    image_token_id: tensa_qwen4::engine::DEFAULT_IMAGE_TOKEN_ID,
                     vision_config: None,
                 },
             )
@@ -1872,8 +1874,8 @@ fn run_gpu_thread(
     let dflash2_format = cfg
         .dflash2_format
         .as_deref()
-        .and_then(qwen4_rs_engine::DFlash2WeightFormat::parse)
-        .unwrap_or_else(qwen4_rs_engine::DFlash2WeightFormat::from_env);
+        .and_then(tensa_qwen4::engine::DFlash2WeightFormat::parse)
+        .unwrap_or_else(tensa_qwen4::engine::DFlash2WeightFormat::from_env);
     let load_opts = ModelLoadOptions {
         dense_bits: cfg.dense_bits,
         vocab_filter: cfg.vocab_filter,
@@ -1922,7 +1924,7 @@ fn run_gpu_thread(
     let base_active_sessions = if caps.is_wide_gpu {
         const GIB: u64 = 1024 * 1024 * 1024;
         let wide_floor = if (model.gdn_state_dtype().is_compact()
-            || cfg.dense_bits != qwen4_rs_core::DenseBits::Native
+            || cfg.dense_bits != tensa_qwen4::core::DenseBits::Native
             || working_set_bytes >= 60 * GIB)
             && working_set_bytes >= 36 * GIB
         {
@@ -2011,8 +2013,8 @@ fn run_gpu_thread(
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&k| k <= 3);
-    let mut adaptive_mtp = qwen4_rs_engine::AdaptiveMtpController::new(batched_mtp_k_override);
-    let mut adaptive_dflash2 = qwen4_rs_engine::AdaptiveDFlash2Controller::from_env();
+    let mut adaptive_mtp = tensa_qwen4::engine::AdaptiveMtpController::new(batched_mtp_k_override);
+    let mut adaptive_dflash2 = tensa_qwen4::engine::AdaptiveDFlash2Controller::from_env();
 
     while !shutdown.load(Ordering::Acquire) {
         if active_sessions.is_empty() && pending_gens.is_empty() {
@@ -2214,7 +2216,7 @@ fn run_gpu_thread(
                     && !req.prompt_ids.is_empty()
                     && req.prompt_ids.len() <= PACKED_PREFILL_MAX_TOKENS
                     && !major_cache_hit
-                    && !qwen4_rs_engine::SamplingConfig::from_sampling_params(&req.params)
+                    && !tensa_qwen4::engine::SamplingConfig::from_sampling_params(&req.params)
                         .has_penalties()
             };
             let shares_prefix_with_other = |idx: usize,
@@ -2309,13 +2311,14 @@ fn run_gpu_thread(
                             let prompt_slices: Vec<&[i32]> =
                                 batch_prompts_i32.iter().map(Vec::as_slice).collect();
                             let slot_views: Vec<
-                                qwen4_rs_engine::BatchedSlotSampling<'static, EngineBackend>,
+                                tensa_qwen4::engine::BatchedSlotSampling<'static, EngineBackend>,
                             > = batch_reqs
                                 .iter()
                                 .map(|req| {
-                                    let sc = qwen4_rs_engine::SamplingConfig::from_sampling_params(
-                                        &req.params,
-                                    );
+                                    let sc =
+                                        tensa_qwen4::engine::SamplingConfig::from_sampling_params(
+                                            &req.params,
+                                        );
                                     let init_seed =
                                         (sc.seed
                                             .wrapping_mul(0x9E37_79B9_7F4A_7C15)
@@ -2323,7 +2326,7 @@ fn run_gpu_thread(
                                             .wrapping_mul(6_364_136_223_846_793_005)
                                             .wrapping_add(1_442_695_040_888_963_407)
                                             >> 32) as u32;
-                                    qwen4_rs_engine::BatchedSlotSampling {
+                                    tensa_qwen4::engine::BatchedSlotSampling {
                                         sampling: sc,
                                         step_seed: init_seed,
                                         penalty_bufs: None,
@@ -2878,7 +2881,7 @@ fn run_gpu_thread(
                                     let mut cache_refs: Vec<&mut EngineCache> =
                                         Vec::with_capacity(real_b);
                                     let mut df_refs: Vec<
-                                        &mut qwen4_rs_engine::DFlash2Session<EngineBackend>,
+                                        &mut tensa_qwen4::engine::DFlash2Session<EngineBackend>,
                                     > = Vec::with_capacity(real_b);
                                     for s in &mut cur_sessions {
                                         cache_refs.push(&mut s.cache);
@@ -2911,8 +2914,8 @@ fn run_gpu_thread(
                                         v.extend_from_slice(&cur_inputs);
                                         for _ in 0..pad_count {
                                             v.push(cur_inputs.first().copied().unwrap_or(0));
-                                            slot_views.push(qwen4_rs_engine::BatchedSlotSampling {
-                                                sampling: qwen4_rs_engine::SamplingConfig::default(
+                                            slot_views.push(tensa_qwen4::engine::BatchedSlotSampling {
+                                                sampling: tensa_qwen4::engine::SamplingConfig::default(
                                                 ),
                                                 step_seed: 1,
                                                 penalty_bufs: None,
@@ -3120,7 +3123,7 @@ fn run_gpu_thread(
                                         cur_sessions.iter_mut().map(|s| &mut s.cache).collect();
                                     let slot_views = slot_sampling_views(&cur_preps);
                                     model.submit_batched_decode_async(
-                                        qwen4_rs_engine::BatchedTokenInput::Host(&cur_inputs),
+                                        tensa_qwen4::engine::BatchedTokenInput::Host(&cur_inputs),
                                         &mut cache_refs,
                                         &slot_views,
                                         ws,
@@ -3149,7 +3152,7 @@ fn run_gpu_thread(
 
                                             let next_pending_opt = if can_launch_ahead {
                                                 let next_slots: Vec<
-                                                    qwen4_rs_engine::BatchedSlotSampling<
+                                                    tensa_qwen4::engine::BatchedSlotSampling<
                                                         'static,
                                                         EngineBackend,
                                                     >,
@@ -3163,7 +3166,7 @@ fn run_gpu_thread(
                                                         .map(|s| &mut s.cache)
                                                         .collect();
                                                 match model.submit_batched_decode_async(
-                                                    qwen4_rs_engine::BatchedTokenInput::DeviceRing(
+                                                    tensa_qwen4::engine::BatchedTokenInput::DeviceRing(
                                                         pending_cur.ring_idx(),
                                                     ),
                                                     &mut cache_refs,
@@ -3474,7 +3477,7 @@ fn step_solo_session(
     active: &mut ActiveSession,
     decode_quantum: usize,
     prefix_cache: &mut PrefixCache,
-) -> qwen4_rs_engine::Result<StreamStepOutcome> {
+) -> tensa_qwen4::engine::Result<StreamStepOutcome> {
     let prompt_for_cp = active.req.prompt_ids.clone();
     let header_cp = active.header_checkpoint_len;
     let cache_drop = active.req.cache_drop;
@@ -3515,7 +3518,7 @@ fn handle_session_outcome(
     prefix_cache: &mut PrefixCache,
     active_sessions: &mut Vec<ActiveSession>,
     active: ActiveSession,
-    outcome: qwen4_rs_engine::Result<StreamStepOutcome>,
+    outcome: tensa_qwen4::engine::Result<StreamStepOutcome>,
 ) {
     match outcome {
         Ok(StreamStepOutcome::Continue) => {
@@ -4394,7 +4397,7 @@ mod tests {
         time::{Duration, Instant},
     };
 
-    use qwen4_rs_core::SamplingParams;
+    use tensa_qwen4::core::SamplingParams;
     use tokio::sync::mpsc;
 
     use super::{
@@ -4524,7 +4527,7 @@ mod tests {
                     num_layers: 1,
                     vocab_size: 100,
                     supports_vision: false,
-                    image_token_id: qwen4_rs_engine::DEFAULT_IMAGE_TOKEN_ID,
+                    image_token_id: tensa_qwen4::engine::DEFAULT_IMAGE_TOKEN_ID,
                     vision_config: None,
                 }),
                 alive: Arc::clone(&alive),
@@ -4653,7 +4656,7 @@ mod tests {
 
     #[test]
     fn test_should_prevent_prefix_cache_collision_across_distinct_images_with_identical_tokens() {
-        use qwen4_rs_core::ImageSpanMeta;
+        use tensa_qwen4::core::ImageSpanMeta;
 
         let mut cache: PrefixCache<u32> = PrefixCache::new(8, 16_384);
         // Two different 512x512 images produce the exact same token_ids (256 copies of 248056)

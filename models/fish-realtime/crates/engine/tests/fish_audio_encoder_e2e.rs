@@ -663,7 +663,6 @@ mod metal_e2e {
     use std::collections::BTreeMap;
 
     use half::bf16;
-    use qwen4_rs_backend::Qwen4Kernels;
     use safetensors::{Dtype, tensor::TensorView};
     use tempfile::TempDir;
     use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
@@ -672,6 +671,7 @@ mod metal_e2e {
         LogMelSpectrogram, MelCalibration, N_MELS, feat_extract_output_len,
     };
     use tensa_metal::MetalContext;
+    use tensa_qwen4_backend::Qwen4Kernels;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 

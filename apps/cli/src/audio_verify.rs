@@ -305,11 +305,11 @@ fn cosine_sim(a: &[f32], b: &[f32]) -> f32 {
 
 #[cfg(feature = "indextts")]
 fn extract_campplus_emb(
-    camp: &index_tts_rs_core::models::CampPlus,
-    rt: &std::sync::Arc<index_tts_rs_core::models::CoreMetal>,
+    camp: &tensa_index_tts::core::models::CampPlus,
+    rt: &std::sync::Arc<tensa_index_tts::core::models::CoreMetal>,
     wav_16k: &[f32],
 ) -> Result<Vec<f32>> {
-    use index_tts_rs_core::{dsp::fbank::campplus_fbank, models::Tensor};
+    use tensa_index_tts::core::{dsp::fbank::campplus_fbank, models::Tensor};
     let fbank = campplus_fbank(wav_16k).map_err(|e| anyhow::anyhow!("campplus fbank: {e}"))?;
     let fbank_arr = Tensor::from_f32_slice(rt, &fbank.data, &[1, fbank.num_frames, 80])
         .map_err(|e| anyhow::anyhow!("campplus tensor: {e}"))?;
@@ -324,8 +324,8 @@ fn extract_campplus_emb(
 
 #[cfg(feature = "indextts")]
 fn build_centroid_and_f0(
-    camp: &index_tts_rs_core::models::CampPlus,
-    rt: &std::sync::Arc<index_tts_rs_core::models::CoreMetal>,
+    camp: &tensa_index_tts::core::models::CampPlus,
+    rt: &std::sync::Arc<tensa_index_tts::core::models::CoreMetal>,
     src: &Path,
 ) -> Result<(Vec<f32>, Option<f32>, usize)> {
     let mut centroid = vec![0.0f64; 192];
@@ -438,9 +438,9 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
                         "[audio-verify] loading CAM++ (Metal) from {}",
                         path.display()
                     );
-                    let camp = index_tts_rs_core::models::CampPlus::load_from_path(&path)
+                    let camp = tensa_index_tts::core::models::CampPlus::load_from_path(&path)
                         .map_err(|e| anyhow::anyhow!("failed to load CAM++: {e}"))?;
-                    let rt = index_tts_rs_core::models::CoreMetal::shared()
+                    let rt = tensa_index_tts::core::models::CoreMetal::shared()
                         .map_err(|e| anyhow::anyhow!("CoreMetal::shared: {e}"))?;
                     let (centroid_norm, rf0, count) = build_centroid_and_f0(&camp, &rt, ref_dir)?;
                     ref_f0_med_hz = rf0;
@@ -483,8 +483,8 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
                     "[audio-verify] loading Cohere-ASR (Metal) from {}",
                     path.display()
                 );
-                let cfg = cohere_transcribe::EngineConfig::default();
-                let eng = cohere_transcribe::TranscribeEngine::from_local(&path, cfg)
+                let cfg = tensa_cohere_asr::engine::EngineConfig::default();
+                let eng = tensa_cohere_asr::engine::TranscribeEngine::from_local(&path, cfg)
                     .map_err(|e| anyhow::anyhow!("failed to load Cohere-ASR: {e}"))?;
                 Some(eng)
             }
@@ -596,11 +596,11 @@ pub fn run_audio_verify(args: AudioVerifyArgs) -> Result<()> {
             let (asr_text, asr_cer) = match (&mut asr_engine, &manifest) {
                 (Some(eng), Some(mf)) => {
                     if let Some(entry) = mf.get(stem.as_str()) {
-                        let mut opts = cohere_transcribe::TranscribeOptions::default();
+                        let mut opts = tensa_cohere_asr::engine::TranscribeOptions::default();
                         opts.language = if entry.is_en {
-                            cohere_transcribe::Language::En
+                            tensa_cohere_asr::engine::Language::En
                         } else {
-                            cohere_transcribe::Language::Zh
+                            tensa_cohere_asr::engine::Language::Zh
                         };
                         opts.timestamps = false;
                         opts.dither = 0.0;

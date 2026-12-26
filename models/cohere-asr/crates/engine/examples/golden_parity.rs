@@ -9,11 +9,13 @@
 
 use std::path::PathBuf;
 
-use cohere_transcribe::{
-    EngineConfig, Language, MelConfig, Precision, TranscribeEngine, TranscribeOptions,
-    TranscriptMode,
+use tensa_cohere_asr::{
+    core::{decode_audio_file, extract_log_mel},
+    engine::{
+        EngineConfig, Language, MelConfig, Precision, TranscribeEngine, TranscribeOptions,
+        TranscriptMode,
+    },
 };
-use cohere_transcribe_core::{decode_audio_file, extract_log_mel};
 
 fn read_npy_f32_2d(path: &std::path::Path, rows: usize, cols: usize) -> Vec<f32> {
     let bytes = std::fs::read(path).expect("read npy");

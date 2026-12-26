@@ -29,18 +29,18 @@
 use std::io::Cursor;
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use embedding_gemma2::{
+use half::bf16;
+use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+use serde_json::json;
+use tensa_embedding_gemma2::{
     EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Config,
     EmbeddingGemma2Error, MAX_SEQ_LEN, builtin_prompts, cosine_similarity, l2_normalize_inplace,
     mean_pool_truncate_normalize,
 };
-use gemma4_backbone::{
+use tensa_gemma4_backbone::{
     Gemma4Error, LayerAttentionType, MAX_IMAGE_BYTES, decode_and_prepare_image, resized_size,
     soft_tokens,
 };
-use half::bf16;
-use image::{ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
-use serde_json::json;
 
 // ---------------------------------------------------------------------------
 // Shared cross-platform helpers
@@ -1027,14 +1027,14 @@ fn crc32_ieee(data: &[u8]) -> u32 {
 mod metal_e2e {
     use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-    use embedding_gemma2::{
-        EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Error,
-        EmbeddingGemma2Model, MAX_SEQ_LEN, cosine_similarity,
-    };
     use half::bf16;
     use image::ImageFormat;
     use safetensors::{Dtype, tensor::TensorView};
     use serde_json::json;
+    use tensa_embedding_gemma2::{
+        EmbedInput, EmbedLoadOptions, EmbedOptions, EmbedPart, EmbeddingGemma2Error,
+        EmbeddingGemma2Model, MAX_SEQ_LEN, cosine_similarity,
+    };
     use tensa_metal::MetalContext;
 
     use super::{encode_solid_rgb_image, encode_solid_rgba_png};

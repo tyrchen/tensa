@@ -17,7 +17,6 @@ use axum::{
     routing::post,
 };
 use serde::{Deserialize, Serialize};
-use strands_decider::{DecideRequest, StrandsDeciderModel};
 use tensa_core::Backend;
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
@@ -28,6 +27,7 @@ use tensa_server::{
     plugin::{CapabilityPlugin, PluginContext, PluginRegistration},
     routes::{api_error, parse_keep_alive_header},
 };
+use tensa_strands_decider::{DecideRequest, StrandsDeciderModel};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const MAX_ADAPTER_ID_BYTES: usize = 64;

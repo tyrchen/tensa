@@ -6,16 +6,18 @@
 use std::{any::Any, path::PathBuf, str::FromStr, sync::Arc, time::Instant};
 
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use index_tts_rs_core::{
-    CfmParams, DurationFactor, EmoAlpha, EngineConfig, IndexTtsEngine, Language, SampleRate,
-    SamplingParams, SpeakerSource, SynthesisRequest, SynthesisText, Temperature, TopK, VoiceId,
-    VoiceStore, config::EmotionVector, dsp::encode_wav_i16_bytes, models::CoreMetal,
-    voice::default_voices_dir,
-};
-use index_tts_rs_director::{Director, DirectorConfig, plan_utterances, prepend_silence};
 use secrecy::SecretString;
 use serde::Serialize;
 use tensa_core::Backend;
+use tensa_index_tts::{
+    core::{
+        CfmParams, DurationFactor, EmoAlpha, EngineConfig, IndexTtsEngine, Language, SampleRate,
+        SamplingParams, SpeakerSource, SynthesisRequest, SynthesisText, Temperature, TopK, VoiceId,
+        VoiceStore, config::EmotionVector, dsp::encode_wav_i16_bytes, models::CoreMetal,
+        voice::default_voices_dir,
+    },
+    director::{Director, DirectorConfig, plan_utterances, prepend_silence},
+};
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
     RuntimeError,

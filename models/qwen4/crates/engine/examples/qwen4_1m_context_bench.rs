@@ -29,12 +29,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
-use qwen4_rs_backend::Backend;
-use qwen4_rs_engine::{
+use serde::Serialize;
+use tensa_qwen4::engine::{
     DefaultBackend, LayerCache, ModelCache, ModelLoadOptions, PAGE_TOKENS, PagedKvConfig,
     QsaKvMode, Qwen4Model, SamplingConfig,
 };
-use serde::Serialize;
+use tensa_qwen4_backend::Backend;
 use tokenizers::Tokenizer;
 
 const MAX_CTX_1M: u32 = 1_048_576;

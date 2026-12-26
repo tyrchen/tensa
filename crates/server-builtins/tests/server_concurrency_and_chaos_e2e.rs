@@ -49,12 +49,14 @@ use axum::{
     extract::DefaultBodyLimit,
     http::{HeaderMap, Method, Request, StatusCode, header},
 };
-use gemma4_rs::{ChatMessage, GenerationResult, StreamDelta, ToolDefinition};
-use qwen4_rs_core::{FinishReason, ServerConfig, StateId};
-use qwen4_rs_engine::StreamGenerationStats;
-use qwen4_rs_tokenizer::Qwen4Tokenizer;
 use serde_json::{Value, json};
 use tensa_core::{DeviceKind, MetalTier};
+use tensa_gemma4::{ChatMessage, GenerationResult, StreamDelta, ToolDefinition};
+use tensa_qwen4::{
+    core::{FinishReason, ServerConfig, StateId},
+    engine::StreamGenerationStats,
+    tokenizer::Qwen4Tokenizer,
+};
 use tensa_runtime::{
     AcquireOptions, ArtifactStore, JobManager, JobState, LoadedModel, MemoryDriver,
     ModelCapability, ModelDescriptor, ModelLoader, ModelManager, Result as RuntimeResult,

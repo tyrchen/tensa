@@ -9,8 +9,10 @@
 #![allow(clippy::expect_used)]
 
 use half::bf16;
-use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, LoraParams, Placement, Qwen4Kernels};
 use tensa_metal::MetalContext;
+use tensa_qwen4_backend::{
+    Backend, CommandList, DeviceBuffer, LoraParams, Placement, Qwen4Kernels,
+};
 
 fn det_bf16(len: usize, seed: u64, scale: f32) -> Vec<bf16> {
     let mut state = seed;

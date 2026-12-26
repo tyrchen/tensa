@@ -14,12 +14,12 @@ readme.workspace = true
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda", "qwen4-rs-backend/cuda"]
+cuda = ["dep:tensa-cuda", "tensa-qwen4-backend/cuda"]
 
 [dependencies]
 base64.workspace = true
 half.workspace = true
-qwen4-rs-backend.workspace = true
+tensa-qwen4-backend.workspace = true
 realfft.workspace = true
 safetensors.workspace = true
 serde.workspace = true

@@ -21,7 +21,7 @@ use std::{
 };
 
 use serde::Deserialize;
-use strands_decider::{
+use tensa_strands_decider::{
     BaseQuantMode, CriteriaValue, DecideRequest, EvalMetrics, HeadArch, HeadExample, HeadTarget,
     HeadTrainConfig, LoraConfig, LoraExample, LoraTarget, LoraTrainer, OrderedMap, QuestionKind,
     QuestionSpec, StrandsDeciderModel, compute_metrics, fit_head,
@@ -135,7 +135,7 @@ fn shuffle_indices(indices: &mut [usize], seed: u64) {
     }
 }
 
-fn eval_split_with_logits<B: strands_decider::StrandsDeciderBackend>(
+fn eval_split_with_logits<B: tensa_strands_decider::StrandsDeciderBackend>(
     trainer: &mut LoraTrainer<B>,
     examples: &[LoraExample],
     softcap: f32,
@@ -188,7 +188,7 @@ fn calibrate_temp_on_select(
     )
 }
 
-fn eval_split<B: strands_decider::StrandsDeciderBackend>(
+fn eval_split<B: tensa_strands_decider::StrandsDeciderBackend>(
     trainer: &mut LoraTrainer<B>,
     examples: &[LoraExample],
 ) -> (EvalMetrics, f64) {

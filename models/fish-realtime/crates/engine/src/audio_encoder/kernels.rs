@@ -1,15 +1,15 @@
 //! GPU kernel wrappers and [`FishAudioBackend`] trait for `fish-audio-encoder` (`clade:RFC-134`).
 //!
 //! Works identically on Apple Metal (`tensa-metal`) and NVIDIA CUDA (`tensa-cuda`) via
-//! [`tensa_core::Backend`] and [`qwen4_rs_backend::Qwen4Backend`].
+//! [`tensa_core::Backend`] and [`tensa_qwen4_backend::Qwen4Backend`].
 
 use half::bf16;
-use qwen4_rs_backend::{Qwen4Backend, Qwen4Kernels};
 use safetensors::Dtype as StDtype;
 use tensa_core::{
     Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
     QuantWeight, Result as CoreResult, SafetensorsRepo,
 };
+use tensa_qwen4_backend::{Qwen4Backend, Qwen4Kernels};
 
 use crate::audio_encoder::{
     error::{FishAudioError, Result},
@@ -47,9 +47,9 @@ mod metal_impl {
 
 #[cfg(feature = "cuda")]
 mod cuda_impl {
-    use qwen4_rs_backend::qwen4_backend::CUDA_PRELUDE;
     use tensa_core::{CudaSourceBundle, Result};
     use tensa_cuda::{CudaContext, CudaLibrary};
+    use tensa_qwen4_backend::qwen4_backend::CUDA_PRELUDE;
 
     use super::FishAudioBackend;
 

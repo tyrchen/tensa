@@ -12,12 +12,12 @@ mod metal_tests {
     use std::path::PathBuf;
 
     use anyhow::{Context, Result, bail};
-    use qwen4_rs_backend::{Backend, DeviceBuffer};
-    use qwen4_rs_engine::{
+    use tensa_qwen4::engine::{
         GdnStateDtype, LayerCache, ModelCache, ModelFingerprint, PAGE_TOKENS, PagedKvConfig,
         QsaKvMode, TextConfig, delete_cache_snapshot, list_cache_snapshots, load_cache_snapshot,
         save_cache_snapshot,
     };
+    use tensa_qwen4_backend::{Backend, DeviceBuffer};
 
     fn tiny_qwen4_text_config() -> TextConfig {
         serde_json::from_value(serde_json::json!({

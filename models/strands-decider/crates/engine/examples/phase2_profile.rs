@@ -10,12 +10,12 @@
 
 use std::time::Instant;
 
-use strands_decider::{
+use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+use tensa_ops::{SdpaBwdParams, SdpaMaskMode};
+use tensa_strands_decider::{
     Gemma4DeciderKernels,
     params::{PrefixBidirSdpaParams, QkvNormRopeSplitParams},
 };
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
-use tensa_ops::{SdpaBwdParams, SdpaMaskMode};
 
 #[cfg(feature = "cuda")]
 type ProfileBackend = tensa_cuda::CudaContext;

@@ -37,26 +37,28 @@ use std::{collections::HashMap, io::Cursor, str::FromStr, sync::Arc};
 
 use half::bf16;
 use image::{ImageFormat, Rgb, RgbImage};
-use qwen4_rs_core::{
-    ChatMessage, ChatToolCallMessage, ChatToolFunction, ImageDetail, ImageSpanMeta,
-    MAX_IMAGE_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES, MultimodalChatMessage,
-    MultimodalPart, ReasoningEffort, ResponseConstraint, RuntimeProfile, SamplingParams,
-    ServerConfig, StateId, ToolDefinition, VirtualModelAlias,
-};
-use qwen4_rs_engine::{
-    AdaptiveDFlash2Controller, DFlash2DepthModel, DFlash2WeightFormat, DegenerateLoopDetector,
-    MAX_ASPECT_RATIO, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, NvmeColdStore, PageAllocOutcome, PageTable,
-    PromptLookupDrafter, Qwen4Config, SamplingConfig, VisionConfig, VisionEmbedCache,
-    VisionEmbedKey, build_zh_en_vocab_keep_ids, compute_chunk_block_pos0, compute_mrope_positions,
-    compute_vision_grid_metadata, decode_and_prepare_qwen4_image, parse_lora_tensor_name,
-    prepare_qwen4_image_bytes, smart_resize, validate_snapshot_name,
-};
 use qwen4_rs_reference::{Rng, bf16 as ref_bf16, ops as ref_ops};
-use qwen4_rs_tokenizer::{
-    GuidanceFactory, IncrementalDecoder, Qwen4Tokenizer, StreamDelta, StreamEventParser,
-    extract_tool_param_types,
-};
 use serde_json::json;
+use tensa_qwen4::{
+    core::{
+        ChatMessage, ChatToolCallMessage, ChatToolFunction, ImageDetail, ImageSpanMeta,
+        MAX_IMAGE_BYTES, MAX_STOP_SEQUENCE_BYTES, MAX_STOP_SEQUENCES, MultimodalChatMessage,
+        MultimodalPart, ReasoningEffort, ResponseConstraint, RuntimeProfile, SamplingParams,
+        ServerConfig, StateId, ToolDefinition, VirtualModelAlias,
+    },
+    engine::{
+        AdaptiveDFlash2Controller, DFlash2DepthModel, DFlash2WeightFormat, DegenerateLoopDetector,
+        MAX_ASPECT_RATIO, MAX_IMAGE_PIXELS, MAX_IMAGE_SIDE, NvmeColdStore, PageAllocOutcome,
+        PageTable, PromptLookupDrafter, Qwen4Config, SamplingConfig, VisionConfig,
+        VisionEmbedCache, VisionEmbedKey, build_zh_en_vocab_keep_ids, compute_chunk_block_pos0,
+        compute_mrope_positions, compute_vision_grid_metadata, decode_and_prepare_qwen4_image,
+        parse_lora_tensor_name, prepare_qwen4_image_bytes, smart_resize, validate_snapshot_name,
+    },
+    tokenizer::{
+        GuidanceFactory, IncrementalDecoder, Qwen4Tokenizer, StreamDelta, StreamEventParser,
+        extract_tool_param_types,
+    },
+};
 
 // ---------------------------------------------------------------------------
 // Cross-platform deterministic helpers
@@ -816,14 +818,14 @@ fn test_qwen4_multimodal_mismatched_placeholder_counts_and_ordering_rejected() {
         tool_call_id: None,
     }];
     let two_specs = vec![
-        qwen4_rs_tokenizer::ImagePlaceholderSpec {
+        tensa_qwen4::tokenizer::ImagePlaceholderSpec {
             num_tokens: 4,
             grid_t: 1,
             grid_h: 4,
             grid_w: 4,
             digest: [1; 32],
         },
-        qwen4_rs_tokenizer::ImagePlaceholderSpec {
+        tensa_qwen4::tokenizer::ImagePlaceholderSpec {
             num_tokens: 4,
             grid_t: 1,
             grid_h: 4,
@@ -1468,18 +1470,21 @@ mod metal_e2e {
 
     use half::bf16;
     use image::{Rgb, RgbImage};
-    use qwen4_rs_backend::{Backend, CommandList, DeviceBuffer, Placement, Qwen4Kernels};
-    use qwen4_rs_core::{
-        DenseBits, ImageDetail, ImageSpanMeta, LmHeadBits, SamplingParams, VisionLoadPolicy,
-    };
-    use qwen4_rs_engine::{
-        BatchedSlotSampling, GdnStateDtype, ModelCache, ModelLoadOptions, MultimodalPrefillOutcome,
-        PagedKvConfig, QsaKvMode, Qwen4Model, SamplingConfig, StreamStepOutcome, TextConfig,
-        VisionEmbedCache, VisionEmbedKey, prepare_qwen4_rgb_image,
-    };
     use qwen4_rs_reference::{AffineQuant, Rng};
     use serde_json::json;
     use tensa_metal::MetalContext;
+    use tensa_qwen4::{
+        core::{
+            DenseBits, ImageDetail, ImageSpanMeta, LmHeadBits, SamplingParams, VisionLoadPolicy,
+        },
+        engine::{
+            BatchedSlotSampling, GdnStateDtype, ModelCache, ModelLoadOptions,
+            MultimodalPrefillOutcome, PagedKvConfig, QsaKvMode, Qwen4Model, SamplingConfig,
+            StreamStepOutcome, TextConfig, VisionEmbedCache, VisionEmbedKey,
+            prepare_qwen4_rgb_image,
+        },
+    };
+    use tensa_qwen4_backend::{Backend, CommandList, DeviceBuffer, Placement, Qwen4Kernels};
 
     struct SafetensorsBuilder {
         entries: Vec<String>,
@@ -2230,8 +2235,8 @@ mod metal_e2e {
     fn prep_rgb(
         img: &RgbImage,
         seed_byte: u8,
-        vcfg: &qwen4_rs_engine::VisionConfig,
-    ) -> qwen4_rs_engine::PreparedQwen4Image {
+        vcfg: &tensa_qwen4::engine::VisionConfig,
+    ) -> tensa_qwen4::engine::PreparedQwen4Image {
         prepare_qwen4_rgb_image(img, [seed_byte; 32], vcfg, ImageDetail::Low, None)
             .expect("prepare_qwen4_rgb_image")
     }

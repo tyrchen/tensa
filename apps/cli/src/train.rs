@@ -14,13 +14,6 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Subcommand};
 #[cfg(feature = "decide")]
 use serde::Deserialize;
-#[cfg(feature = "decide")]
-use strands_decider::{
-    AdvantageMode, BaseQuantMode, CriteriaValue, DecideRequest, EvalMetrics, HeadExample,
-    HeadTarget, HeadTrainConfig, LoraConfig, LoraExample, LoraTarget, LoraTrainer, OrderedMap,
-    QuestionKind, QuestionSpec, RlConfig, RlTrainer, StrandsDeciderModel, compute_metrics,
-    fit_head,
-};
 use tensa_core::Backend;
 use tensa_lm_train::{
     AdvantageMode as LmAdvantageMode, BaseQuantMode as LmQuantMode, CartridgeConfig,
@@ -41,6 +34,13 @@ use tensa_lm_train::{
     pack_sft_dataset_from_model_dir, parse_judge_response, read_peft_adapter_metadata,
     run_eval_suite_with_baseline, run_sft_job_dataset, run_with_oom_backoff,
     summarize_judge_outcomes, write_model_card,
+};
+#[cfg(feature = "decide")]
+use tensa_strands_decider::{
+    AdvantageMode, BaseQuantMode, CriteriaValue, DecideRequest, EvalMetrics, HeadExample,
+    HeadTarget, HeadTrainConfig, LoraConfig, LoraExample, LoraTarget, LoraTrainer, OrderedMap,
+    QuestionKind, QuestionSpec, RlConfig, RlTrainer, StrandsDeciderModel, compute_metrics,
+    fit_head,
 };
 
 use crate::{
@@ -1467,7 +1467,7 @@ fn shuffle_indices(indices: &mut [usize], seed: u64) {
 }
 
 #[cfg(feature = "decide")]
-fn eval_lora_split<B: strands_decider::StrandsDeciderBackend>(
+fn eval_lora_split<B: tensa_strands_decider::StrandsDeciderBackend>(
     trainer: &mut LoraTrainer<B>,
     examples: &[LoraExample],
     num_classes: usize,
@@ -4041,7 +4041,7 @@ struct AsrPairRecord {
 fn run_train_asr(args: TrainAsrArgs) -> Result<()> {
     use std::str::FromStr as _;
 
-    use cohere_transcribe::{
+    use tensa_cohere_asr::engine::{
         AsrLoraConfig, AsrLoraTrainer, EngineConfig, Language, Precision, TranscribeEngine,
         TranscriptMode,
     };

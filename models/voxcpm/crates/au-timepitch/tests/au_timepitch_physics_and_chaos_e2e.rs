@@ -8,7 +8,7 @@
 
 use std::{f64::consts::PI, thread};
 
-use voxcpm_au_timepitch::{
+use tensa_voxcpm_au_timepitch::{
     AuTimePitch, AuTimePitchError, MAX_PITCH_SEMITONES, MAX_SPEED, MIN_PITCH_SEMITONES, MIN_SPEED,
 };
 

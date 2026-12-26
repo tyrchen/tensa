@@ -1,6 +1,6 @@
 //! Gemma 4 dense and packed checkpoint admission.
 
-use gemma4_rs::{BaseQuantMode, Gemma4ModelConfig};
+use tensa_gemma4::{BaseQuantMode, Gemma4ModelConfig};
 use tensa_runtime::ModelCapability;
 use tensa_server::host::ChatBackendRegistration;
 
@@ -99,8 +99,8 @@ impl std::str::FromStr for GemmaQuant {
 }
 
 fn estimate_gemma4_bytes(
-    cfg: &gemma4_rs::Gemma4ModelConfig,
-    quant: gemma4_rs::BaseQuantMode,
+    cfg: &tensa_gemma4::Gemma4ModelConfig,
+    quant: tensa_gemma4::BaseQuantMode,
 ) -> u64 {
     let layers = cfg.text.num_hidden_layers as u64;
     let hidden = cfg.text.hidden_size as u64;
@@ -120,9 +120,9 @@ fn estimate_gemma4_bytes(
         }
     } else {
         match quant {
-            gemma4_rs::BaseQuantMode::Bf16 => base_gib,
-            gemma4_rs::BaseQuantMode::Q8 { .. } => (base_gib * 55) / 100,
-            gemma4_rs::BaseQuantMode::Q4 { .. } => base_gib / 3,
+            tensa_gemma4::BaseQuantMode::Bf16 => base_gib,
+            tensa_gemma4::BaseQuantMode::Q8 { .. } => (base_gib * 55) / 100,
+            tensa_gemma4::BaseQuantMode::Q4 { .. } => base_gib / 3,
         }
     };
     effective.max(2 * GIB)

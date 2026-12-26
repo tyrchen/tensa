@@ -20,7 +20,7 @@
 )]
 
 use half::bf16;
-use qwen4_rs_backend::{
+use tensa_qwen4_backend::{
     Backend, CommandList, DeviceBuffer, GdnParams, IndexerParams, Placement, PleGateParams,
     PleHashParams, QsaParams, Qwen4Kernels, SpecTreeMetaW8,
 };
