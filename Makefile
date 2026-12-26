@@ -257,7 +257,7 @@ check-crate-metadata:
 	@python3 -c 'import glob, sys, tomllib; \
 	bad = []; \
 	[bad.append((p, len(pkg.get("keywords", [])), len(pkg.get("categories", [])))) \
-	 for p in sorted(glob.glob("crates/*/Cargo.toml")) \
+	 for p in sorted(glob.glob("crates/*/Cargo.toml") + glob.glob("models/qwen3*/crates/*/Cargo.toml")) \
 	 for pkg in [tomllib.load(open(p, "rb")).get("package", {})] \
 	 if pkg.get("publish", True) is not False and (len(pkg.get("keywords", [])) > 5 or len(pkg.get("categories", [])) > 5)]; \
 	bad and (print("crates.io metadata limit violation (max 5 keywords/categories):", bad, file=sys.stderr) or sys.exit(1)); \
@@ -278,9 +278,9 @@ version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["versio
 dry = os.environ.get("DRY_RUN", "") in ("1", "true", "yes")
 crates = [
     "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
-    "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-audio-train", "tensa-tensor",
-    "tensa-autograd", "tensa-nn", "tensa-graph", "tensa-optim", "tensa-import",
-    "tensa-vision-train", "tensa-lm-train", "tensa",
+    "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-qwen3", "tensa-qwen3-asr",
+    "tensa-audio-train", "tensa-tensor", "tensa-autograd", "tensa-nn", "tensa-graph",
+    "tensa-optim", "tensa-import", "tensa-vision-train", "tensa-lm-train", "tensa",
 ]
 
 def is_published(crate: str) -> bool:

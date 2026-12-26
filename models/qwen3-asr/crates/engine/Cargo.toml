@@ -1,0 +1,36 @@
+[package]
+name = "tensa-qwen3-asr"
+description = "Backend-generic Metal / iOS / CUDA Qwen3-ASR engine (AuT Conv2d + Windowed AudioTower + Qwen3 Decoder + Dual-Path LoRA + L1/L2 Audio & KV Prefix Cache)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+keywords = ["qwen3-asr", "asr", "audio", "metal", "cuda"]
+categories = ["science", "multimedia::audio"]
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda", "tensa-qwen3/cuda"]
+
+[dependencies]
+half.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops = { workspace = true, default-features = false, features = ["infer-f16", "infer-audio"] }
+tensa-qwen3.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+tensa-metal.workspace = true
+
+[dev-dependencies]
+safetensors.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

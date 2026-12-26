@@ -2,6 +2,19 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.12.0] - 2026-12-26
+
+Feature release adding two standalone, backend-generic (`Metal 2/3/4 + iOS Metal 3.1 + CUDA`), `#![forbid(unsafe_code)]`, zero-`tensa-cpu` / zero-`libc++` inference model crates (`tensa-qwen3` and `tensa-qwen3-asr`, `clade:DES-509`).
+
+### Added — `tensa-qwen3` & `tensa-qwen3-asr` Model Crates
+- **`tensa-qwen3` (`models/qwen3/crates/engine`)**:
+  - Backend-generic `BidirQwen3<B>` (unmasked bidirectional encoder backbone) and `CausalQwen3<B>` (causal decoder with hot-mounted `LoraAdapter<B>`, O(1) linear KV prefix caching, chunked prefill, batch 2-stage GPU `argmax` for `k=8` PLD speculative verification, candidate log-prob scoring, and idle `trim_memory()`).
+  - Zero tokenizer coupling (`&[u32]` token IDs), single-buffer `UnifiedArenaBuilder` `pread` weight loader (`Q3`/`Q4`/`Q6`/`Q8` MLX-affine quantized weights), and zero transitive `tensa-cpu`/`faer`/`libc++` dependencies.
+- **`tensa-qwen3-asr` (`models/qwen3-asr/crates/engine`)**:
+  - Backend-generic `Qwen3Asr<B>` executing the complete `Qwen3-ASR` stack (`AuT` 3-layer Conv2d + Windowed `AudioTower` + Qwen3 Text Decoder + Dual-Path Audio/Decoder `LoRA` + L1 1.0 s CNN / L2 8.0 s Window `AsrAudioCache` + exact causal KV prefix reuse + GPU sparse logit biasing + fused `argmax + LogSumExp` + parallel speculative verification + `trim_memory()`).
+  - Reuses `tensa-qwen3` weight planners and `tensa-ops` (`default-features = false, features = ["infer-f16", "infer-audio"]`) for clean iOS/macOS/CUDA builds.
+- **Release Tooling**: Added `tensa-qwen3` and `tensa-qwen3-asr` to `make publish-crates` and `make check-crate-metadata` (20 public crates).
+
 ## [0.11.1] - 2026-12-26
 
 Patch release making `tensa-cpu` and `rayon` optional behind the `cpu` feature in `tensa-ops` (enabled by default for 100% backward compatibility) and shipping the 1,150-test orthogonal E2E coverage & 19 bug fixes (`#192`).

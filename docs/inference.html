@@ -1102,7 +1102,7 @@
             </svg>
             <span>tensa</span>
           </a>
-          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.11.1</a>
+          <a class="ver-chip" href="https://github.com/tyrchen/tensa/releases/latest" target="_blank" rel="noreferrer">v0.12.0</a>
         </div>
         <nav class="nav-links" aria-label="Primary">
           <a href="index.html" data-i18n="nav_overview">Overview</a>
@@ -3257,7 +3257,7 @@ tensa chat --model gemma4 "Compare Rust lifetimes and borrowing concisely."
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="3"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
               </div>
               <h3 data-i18n="p2_t">Shared <code>tensa-ops</code> Kernels</h3>
-              <p data-i18n="p2_d">260+ CUDA kernels (SM80 <code>cp.async</code>, Marlin, FlashAttention-2, SM89+ FP8 TC) and feature-trimmable AOT Metal 2/3/4 NAX &amp; iOS Metal 3.1 kernels (1.0 MB iOS bundle, optional <code>cpu</code> backend) reused across all 13 model families and external edge apps.</p>
+              <p data-i18n="p2_d">260+ CUDA kernels (SM80 <code>cp.async</code>, Marlin, FlashAttention-2, SM89+ FP8 TC) and feature-trimmable AOT Metal 2/3/4 NAX &amp; iOS Metal 3.1 kernels (1.0 MB iOS bundle, optional <code>cpu</code> backend) reused across all 15 model families (including standalone <code>tensa-qwen3</code> &amp; <code>tensa-qwen3-asr</code>) and external edge apps.</p>
             </div>
             <div class="pillar-card">
               <div class="pillar-icon" aria-hidden="true">
@@ -3340,7 +3340,7 @@ tensa chat --model gemma4 "Compare Rust lifetimes and borrowing concisely."
 curl -fsSL https://tyrchen.github.io/tensa/install.sh | sh
 
 # Or pin a specific version / custom install directory
-curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.11.1 sh
+curl -fsSL https://tyrchen.github.io/tensa/install.sh | TENSA_VERSION=v0.12.0 sh
 
 # Verify Apple Metal / NVIDIA CUDA GPU backend
 tensa hardware
@@ -3595,7 +3595,7 @@ curl -s -X POST http://127.0.0.1:8420/v1/runtime/models/unload \\
         p1_t: "零泄漏 GPU 显存治理",
         p1_d: "冷启动 0.00 GiB，并发首请求 singleflight 合并，支持 TTL/LRU 驱逐，并通过 <code>cuMemPoolTrimTo(0)</code> 与 Metal 常驻集严格归零。",
         p2_t: "全仓复用 <code>tensa-ops</code> 内核",
-        p2_d: "260+ CUDA 内核（SM80 <code>cp.async</code>、Marlin、FlashAttention-2、SM89+ FP8 TC）与按 feature 裁剪的 AOT Metal 2/3/4 NAX 与 iOS Metal 3.1 算子（1.0 MB iOS 包、可选 <code>cpu</code> 后端）在全部 13 大模型家族与外部端侧应用复用。",
+        p2_d: "260+ CUDA 内核（SM80 <code>cp.async</code>、Marlin、FlashAttention-2、SM89+ FP8 TC）与按 feature 裁剪的 AOT Metal 2/3/4 NAX 与 iOS Metal 3.1 算子（1.0 MB iOS 包、可选 <code>cpu</code> 后端）在全部 15 大模型家族（含独立 <code>tensa-qwen3</code> 与 <code>tensa-qwen3-asr</code> 引擎）与外部端侧应用复用。",
         p3_t: "热路径零分配与恒定图",
         p3_d: "槽表间接寻址使动态连续批处理下的 CUDA Graph 保持 100% 恒定；异步文件流保持 Tokio 零阻塞。",
         p4_t: "单二进制内嵌 10 标签页 Studio",
