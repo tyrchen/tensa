@@ -280,7 +280,7 @@ crates = [
     # Consolidated tensa-* model family engines
     "tensa-qwen4", "tensa-gemma4", "tensa-strands-decider", "tensa-embedding-gemma2",
     "tensa-fish-realtime", "tensa-cohere-asr", "tensa-voxcpm", "tensa-index-tts",
-    "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
+    "tensa-cosyvoice3", "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
     "tensa-unlimited-svg",
 ]
 
@@ -417,4 +417,17 @@ release:
 update-submodule:
 	@git submodule update --init --recursive --remote
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule
+cosyvoice3-convert:
+	@python3 models/cosyvoice3/scripts/convert_weights.py \
+		--src "$(COSYVOICE3_SRC)" \
+		--out "$(COSYVOICE3_OUT)" \
+		--variant "$(or $(COSYVOICE3_VARIANT),rl)" \
+		--dtype "$(or $(COSYVOICE3_DTYPE),bfloat16)" \
+		--quant "$(or $(COSYVOICE3_QUANT),none)"
+
+cosyvoice3-golden-synthetic:
+	@python3 models/cosyvoice3/scripts/convert_weights.py --verify-schema && \
+	python3 models/cosyvoice3/scripts/convert_weights.py \
+		--export-synthetic-golden "$(or $(COSYVOICE3_GOLDEN_OUT),target/cosyvoice3-golden)"
+
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic

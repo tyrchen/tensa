@@ -109,7 +109,7 @@ fn header() -> impl IntoElement {
                             .child(
                                 text(
                                     "Fish Realtime1-Mini ATD (320 ms) + Thinker (35B-A3B \
-                                     Speech-In) + VoxCPM2 Streaming TTS",
+                                     Speech-In) + CosyVoice3 / VoxCPM2 Streaming TTS",
                                 )
                                 .text_size(px(12.0))
                                 .text_color(palette::text_muted()),
@@ -161,20 +161,30 @@ fn state_color(state: CallState) -> AdaptiveColor {
 /// sit side by side and stack on a narrow window (the web's
 /// `grid-cols-1 sm:grid-cols-3`).
 fn model_cards() -> impl IntoElement {
-    view().flex_row().flex_wrap().gap_3().children(
-        [
-            ("Turn Detection (ATD)", "fish-atd"),
-            ("Speech Brain (Thinker)", "fish-thinker"),
-            ("Streaming Voice (Talker)", "voxcpm"),
-        ]
-        .into_iter()
-        .map(|(label, family)| model_card(label, family)),
-    )
+    view()
+        .flex_row()
+        .flex_wrap()
+        .gap_3()
+        .child(model_card("Turn Detection (ATD)", "fish-atd", || {
+            realtime::model_of("fish-atd")
+        }))
+        .child(model_card("Speech Brain (Thinker)", "fish-thinker", || {
+            realtime::model_of("fish-thinker")
+        }))
+        .child(model_card(
+            "Streaming Voice (Talker)",
+            "cosyvoice3 / voxcpm2",
+            realtime::talker_model,
+        ))
 }
 
 /// One model: its name and whether it is ready.
-fn model_card(label: &'static str, family: &'static str) -> impl IntoElement {
-    let model = move || realtime::model_of(family);
+fn model_card(
+    label: &'static str,
+    fallback: &'static str,
+    lookup: fn() -> Option<crate::api::dto::ModelSnapshot>,
+) -> impl IntoElement {
+    let model = move || lookup();
     view()
         .flex_col()
         .gap_1()
@@ -200,7 +210,7 @@ fn model_card(label: &'static str, family: &'static str) -> impl IntoElement {
                 .w_full()
                 .child(
                     text(move || {
-                        model().map_or_else(|| family.to_owned(), |model| model.descriptor.id)
+                        model().map_or_else(|| fallback.to_owned(), |model| model.descriptor.id)
                     })
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)

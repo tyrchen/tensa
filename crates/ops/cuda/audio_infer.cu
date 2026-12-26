@@ -378,3 +378,749 @@ static __device__ __forceinline__ void windowed_mha_impl(
 
 DEFINE_CUDA_AUDIO_INFER_FAMILY(f16, half)
 DEFINE_CUDA_AUDIO_INFER_FAMILY(bf16, bfloat)
+
+// ---------------------------------------------------------------------------
+// 8. CosyVoice3 / DiT / HiFT FP32 Audio Inference Primitives (clade:DES-526)
+// ---------------------------------------------------------------------------
+
+struct AudioInferAdaLnZeroParams {
+    uint rows;
+    uint dim;
+    float eps;
+    uint mode;
+};
+
+struct AudioInferCausalConv1dParams {
+    uint c_in;
+    uint c_out;
+    uint seq_len;
+    uint kernel_size;
+    uint dilation;
+    uint groups;
+    uint cache_len;
+    uint right_pad;
+    uint has_bias;
+};
+
+struct AudioInferNsfSineParams {
+    uint n_frames;
+    uint upsample_scale;
+    uint n_harmonics;
+    float sample_rate;
+    float sine_amp;
+    float noise_std;
+    float voiced_threshold;
+    uint _pad;
+};
+
+struct AudioInferChunkCausalSdpaParams {
+    uint batch;
+    uint seq_len;
+    uint n_heads;
+    uint head_dim;
+    uint chunk_size;
+    int num_left_chunks;
+    float scale;
+    uint _pad;
+};
+
+TENSA_KERNEL audio_infer_adaln_zero_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* scale_or_gate,
+    const float* shift_or_res,
+    float* y,
+    AudioInferAdaLnZeroParams p
+) {
+    const uint tg_id = threadgroup_position_in_grid().x;
+    const uint lane = thread_index_in_simdgroup();
+    if (tg_id >= p.rows) return;
+    const ulong base = static_cast<ulong>(tg_id) * p.dim;
+    if (p.mode == 1u) {
+        for (uint d = lane; d < p.dim; d += 32u) {
+            y[base + d] = shift_or_res[base + d] + scale_or_gate[d] * x[base + d];
+        }
+        return;
+    }
+
+    float sum = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        sum += x[base + d];
+    }
+    float mean = simd_sum(sum) / static_cast<float>(p.dim);
+
+    float var_sum = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float diff = x[base + d] - mean;
+        var_sum += diff * diff;
+    }
+    float inv_std = rsqrtf(simd_sum(var_sum) / static_cast<float>(p.dim) + p.eps);
+
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float norm = (x[base + d] - mean) * inv_std;
+        y[base + d] = norm * (1.0f + scale_or_gate[d]) + shift_or_res[d];
+    }
+}
+
+TENSA_KERNEL audio_infer_causal_conv1d_step_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* cache,
+    const float* weight,
+    const float* bias,
+    float* y,
+    AudioInferCausalConv1dParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint t = gid.x;
+    const uint oc = gid.y;
+    if (t >= p.seq_len || oc >= p.c_out) return;
+
+    const uint c_in_per_group = p.c_in / p.groups;
+    const uint c_out_per_group = p.c_out / p.groups;
+    const uint g = oc / c_out_per_group;
+    const uint ic_start = g * c_in_per_group;
+    const int pad_span = static_cast<int>((p.kernel_size - 1u) * p.dilation);
+
+    float acc = (p.has_bias != 0u) ? bias[oc] : 0.0f;
+    for (uint ic_rel = 0u; ic_rel < c_in_per_group; ++ic_rel) {
+        const uint ic = ic_start + ic_rel;
+        const ulong x_row = static_cast<ulong>(ic) * p.seq_len;
+        const ulong c_row = static_cast<ulong>(ic) * p.cache_len;
+        const ulong w_row = (static_cast<ulong>(oc) * c_in_per_group + ic_rel) * p.kernel_size;
+        for (uint k = 0u; k < p.kernel_size; ++k) {
+            float sample = 0.0f;
+            if (p.right_pad == 0u) {
+                int pos = static_cast<int>(t) + static_cast<int>(k * p.dilation) - pad_span;
+                if (pos >= 0 && pos < static_cast<int>(p.seq_len)) {
+                    sample = x[x_row + pos];
+                } else if (pos < 0 && p.cache_len > 0u) {
+                    int c_idx = static_cast<int>(p.cache_len) + pos;
+                    if (c_idx >= 0 && c_idx < static_cast<int>(p.cache_len)) {
+                        sample = cache[c_row + c_idx];
+                    }
+                }
+            } else {
+                int pos = static_cast<int>(t) + static_cast<int>(k * p.dilation);
+                if (pos >= 0 && pos < static_cast<int>(p.seq_len)) {
+                    sample = x[x_row + pos];
+                } else if (pos >= static_cast<int>(p.seq_len) && p.cache_len > 0u) {
+                    int c_idx = pos - static_cast<int>(p.seq_len);
+                    if (c_idx >= 0 && c_idx < static_cast<int>(p.cache_len)) {
+                        sample = cache[c_row + c_idx];
+                    }
+                }
+            }
+            acc = fmaf(sample, weight[w_row + k], acc);
+        }
+    }
+    y[static_cast<ulong>(oc) * p.seq_len + t] = acc;
+}
+
+TENSA_KERNEL audio_infer_nsf_sine_source_f32(
+    TENSA_GRID_PARAM,
+    const float* f0_frames,
+    const float* phase_cum,
+    const float* noise_in,
+    float* sine_out,
+    float* uv_out,
+    AudioInferNsfSineParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint h = gid.x;
+    const uint s = gid.y;
+    const uint total_samples = p.n_frames * p.upsample_scale;
+    if (h >= p.n_harmonics || s >= total_samples) return;
+
+    const uint frame = s / p.upsample_scale;
+    const uint sub = s - frame * p.upsample_scale;
+    const float f0 = f0_frames[frame];
+    const float uv = (f0 > p.voiced_threshold) ? 1.0f : 0.0f;
+    if (h == 0u) {
+        uv_out[s] = uv;
+    }
+    const float base_phase = phase_cum[static_cast<ulong>(frame) * p.n_harmonics + h];
+    const float two_pi = 6.2831853071795864769f;
+    const float phase = base_phase + two_pi * f0 * static_cast<float>(h + 1u) * (static_cast<float>(sub) / p.sample_rate);
+    const float sine_val = sinf(phase) * p.sine_amp;
+    const float noise_amp = uv * p.noise_std + (1.0f - uv) * (p.sine_amp / 3.0f);
+    const ulong idx = static_cast<ulong>(s) * p.n_harmonics + h;
+    sine_out[idx] = sine_val * uv + noise_amp * noise_in[idx];
+}
+
+TENSA_KERNEL audio_infer_chunk_causal_sdpa_f32(
+    TENSA_GRID_PARAM,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    AudioInferChunkCausalSdpaParams p
+) {
+    const uint3 tg_id = threadgroup_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint h = tg_id.x;
+    const uint t = tg_id.y;
+    const uint b = tg_id.z;
+    if (b >= p.batch || h >= p.n_heads || t >= p.seq_len) return;
+
+    const uint hd = p.head_dim;
+    const uint per_lane = (hd + 31u) / 32u;
+    const ulong head_base = (static_cast<ulong>(b) * p.n_heads + h) * p.seq_len * hd;
+    const ulong q_base = head_base + static_cast<ulong>(t) * hd;
+
+    float q_reg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float o_reg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint i = 0u; i < per_lane; ++i) {
+        uint d = lane + i * 32u;
+        if (d < hd) q_reg[i] = q[q_base + d];
+    }
+
+    uint min_k = 0u;
+    uint max_k = p.seq_len;
+    if (p.chunk_size > 0u) {
+        uint chunk_id = t / p.chunk_size;
+        uint end_k = (chunk_id + 1u) * p.chunk_size;
+        max_k = (end_k < p.seq_len) ? end_k : p.seq_len;
+        if (p.num_left_chunks >= 0) {
+            uint left = static_cast<uint>(p.num_left_chunks);
+            uint start_chunk = (chunk_id > left) ? (chunk_id - left) : 0u;
+            min_k = start_chunk * p.chunk_size;
+        }
+    }
+
+    float max_score = -INFINITY;
+    float sum_exp = 0.0f;
+    for (uint j = min_k; j < max_k; ++j) {
+        const ulong kv_base = head_base + static_cast<ulong>(j) * hd;
+        float dot = 0.0f;
+        for (uint i = 0u; i < per_lane; ++i) {
+            uint d = lane + i * 32u;
+            if (d < hd) dot = fmaf(q_reg[i], k[kv_base + d], dot);
+        }
+        float score = simd_sum(dot) * p.scale;
+        float new_max = (score > max_score) ? score : max_score;
+        float alpha = (max_score == -INFINITY) ? 0.0f : expf(max_score - new_max);
+        float weight = expf(score - new_max);
+        sum_exp = sum_exp * alpha + weight;
+        for (uint i = 0u; i < per_lane; ++i) {
+            uint d = lane + i * 32u;
+            if (d < hd) o_reg[i] = o_reg[i] * alpha + weight * v[kv_base + d];
+        }
+        max_score = new_max;
+    }
+
+    const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (uint i = 0u; i < per_lane; ++i) {
+        uint d = lane + i * 32u;
+        if (d < hd) out[q_base + d] = o_reg[i] * inv_sum;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Fused DiT / HiFT Single-Batch GPU Audio Primitives (clade:DES-526)
+// ---------------------------------------------------------------------------
+
+struct AudioInferDitQkvRopeParams {
+    uint batch;
+    uint seq_len;
+    uint n_heads;
+    uint head_dim;
+    float rope_theta;
+    uint _pad;
+};
+
+struct AudioInferDitPackParams {
+    uint seq_len;
+    uint mel_dim;
+    uint mu_dim;
+    uint spk_dim;
+};
+
+struct AudioInferCfgEulerParams {
+    uint n;
+    float dt;
+    float cfg_rate;
+    uint _pad;
+};
+
+struct AudioInferBtdBctParams {
+    uint batch;
+    uint seq_len;
+    uint channels;
+    uint _pad;
+};
+
+struct AudioInferElemActParams {
+    uint count;
+    uint mode;
+    float alpha;
+    uint _pad;
+};
+
+struct AudioInferSnakeParams {
+    uint channels;
+    uint seq_len;
+};
+
+struct AudioInferUpsampleParams {
+    uint channels;
+    uint in_len;
+    uint stride;
+    uint _pad;
+};
+
+struct AudioInferAddCtParams {
+    uint channels;
+    uint dst_t;
+    uint src_t;
+    uint copy_t;
+};
+
+struct AudioInferCacheExtractParams {
+    uint c_in;
+    uint seq_len;
+    uint commit_len;
+    uint cache_len;
+    uint has_prev;
+    uint _pad;
+};
+
+namespace tensa_audio_dit_detail {
+
+template <typename ActT>
+static __device__ __forceinline__ void adaln_mod_f32_to_act_impl(
+    const float* x,
+    const ActT* scale,
+    const ActT* shift,
+    ActT* y,
+    const AudioInferAdaLnZeroParams p,
+    const uint tg_id,
+    const uint lane
+) {
+    if (tg_id >= p.rows) return;
+    const ulong base = static_cast<ulong>(tg_id) * p.dim;
+    float sum = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) sum += x[base + d];
+    float mean = simd_sum(sum) / static_cast<float>(p.dim);
+    float var_sum = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float diff = x[base + d] - mean;
+        var_sum += diff * diff;
+    }
+    float inv_std = rsqrtf(simd_sum(var_sum) / static_cast<float>(p.dim) + p.eps);
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float norm = (x[base + d] - mean) * inv_std;
+        float sc = static_cast<float>(scale[d]);
+        float sh = static_cast<float>(shift[d]);
+        y[base + d] = ActT(norm * (1.0f + sc) + sh);
+    }
+}
+
+template <typename ActT>
+static __device__ __forceinline__ void adaln_gate_act_to_f32_impl(
+    const ActT* delta,
+    const ActT* gate,
+    const float* residual,
+    float* y,
+    const AudioInferAdaLnZeroParams p,
+    const uint tg_id,
+    const uint lane
+) {
+    if (tg_id >= p.rows) return;
+    const ulong base = static_cast<ulong>(tg_id) * p.dim;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        y[base + d] = residual[base + d] + static_cast<float>(gate[d]) * static_cast<float>(delta[base + d]);
+    }
+}
+
+template <typename ActT>
+static __device__ __forceinline__ void dit_qkv_rope_act_to_f32_impl(
+    const ActT* qkv,
+    float* q_out,
+    float* k_out,
+    float* v_out,
+    const AudioInferDitQkvRopeParams p,
+    const uint3 gid
+) {
+    const uint pair = gid.x;
+    const uint t = gid.y;
+    const uint bh = gid.z;
+    const uint half_d = p.head_dim >> 1u;
+    if (pair >= half_d || t >= p.seq_len || bh >= p.batch * p.n_heads) return;
+
+    const uint b = bh / p.n_heads;
+    const uint h = bh - b * p.n_heads;
+    const uint inner = p.n_heads * p.head_dim;
+    const ulong row = static_cast<ulong>(b * p.seq_len + t) * (3u * inner);
+    const ulong dst = (static_cast<ulong>(bh) * p.seq_len + t) * p.head_dim + 2u * pair;
+    const ulong h_off = static_cast<ulong>(h) * p.head_dim + 2u * pair;
+
+    const float freq = powf(p.rope_theta, -static_cast<float>(2u * pair) / static_cast<float>(p.head_dim));
+    const float angle = static_cast<float>(t) * freq;
+    const float c = cosf(angle);
+    const float s = sinf(angle);
+
+    const float q0 = static_cast<float>(qkv[row + h_off]);
+    const float q1 = static_cast<float>(qkv[row + h_off + 1u]);
+    q_out[dst] = q0 * c - q1 * s;
+    q_out[dst + 1u] = q1 * c + q0 * s;
+
+    const float k0 = static_cast<float>(qkv[row + inner + h_off]);
+    const float k1 = static_cast<float>(qkv[row + inner + h_off + 1u]);
+    k_out[dst] = k0 * c - k1 * s;
+    k_out[dst + 1u] = k1 * c + k0 * s;
+
+    v_out[dst] = static_cast<float>(qkv[row + 2u * inner + h_off]);
+    v_out[dst + 1u] = static_cast<float>(qkv[row + 2u * inner + h_off + 1u]);
+}
+
+template <typename ActT>
+static __device__ __forceinline__ void bhtd_to_btd_f32_to_act_impl(
+    const float* src,
+    ActT* dst,
+    const AudioInferDitQkvRopeParams p,
+    const uint3 gid
+) {
+    const uint d = gid.x;
+    const uint t = gid.y;
+    const uint bh = gid.z;
+    if (d >= p.head_dim || t >= p.seq_len || bh >= p.batch * p.n_heads) return;
+
+    const uint b = bh / p.n_heads;
+    const uint h = bh - b * p.n_heads;
+    const uint inner = p.n_heads * p.head_dim;
+    const ulong src_idx = (static_cast<ulong>(bh) * p.seq_len + t) * p.head_dim + d;
+    const ulong dst_idx = static_cast<ulong>(b * p.seq_len + t) * inner + h * p.head_dim + d;
+    dst[dst_idx] = ActT(src[src_idx]);
+}
+
+template <typename ActT>
+static __device__ __forceinline__ void dit_pack_input_act_impl(
+    const float* x_mel,
+    const float* cond,
+    const float* mu,
+    const float* spks,
+    ActT* cat_out,
+    const AudioInferDitPackParams p,
+    const uint3 gid
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint b = gid.z;
+    const uint in_cat = 2u * p.mel_dim + p.mu_dim + p.spk_dim;
+    if (c >= in_cat || t >= p.seq_len || b >= 2u) return;
+
+    float val = 0.0f;
+    if (c < p.mel_dim) {
+        val = x_mel[static_cast<ulong>(t) * p.mel_dim + c];
+    } else if (b == 0u) {
+        if (c < 2u * p.mel_dim) {
+            val = cond[static_cast<ulong>(t) * p.mel_dim + (c - p.mel_dim)];
+        } else if (c < 2u * p.mel_dim + p.mu_dim) {
+            val = mu[static_cast<ulong>(t) * p.mu_dim + (c - 2u * p.mel_dim)];
+        } else {
+            val = spks[c - (2u * p.mel_dim + p.mu_dim)];
+        }
+    }
+    cat_out[static_cast<ulong>(b * p.seq_len + t) * in_cat + c] = ActT(val);
+}
+
+template <typename ActT>
+static __device__ __forceinline__ void cfg_euler_step_act_impl(
+    const ActT* v_both,
+    float* x_mel,
+    const AudioInferCfgEulerParams p,
+    const uint gid
+) {
+    if (gid >= p.n) return;
+    const float vc = static_cast<float>(v_both[gid]);
+    const float vu = static_cast<float>(v_both[static_cast<ulong>(p.n) + gid]);
+    const float vel = (1.0f + p.cfg_rate) * vc - p.cfg_rate * vu;
+    x_mel[gid] += p.dt * vel;
+}
+
+template <typename ActT>
+static __device__ __forceinline__ void silu_act_impl(
+    ActT* x,
+    const uint count,
+    const uint gid
+) {
+    if (gid >= count) return;
+    const float v = static_cast<float>(x[gid]);
+    const float out_v = (v < -80.0f) ? 0.0f : ((v > 80.0f) ? v : (v / (1.0f + expf(-v))));
+    x[gid] = ActT(out_v);
+}
+
+template <typename ActT>
+static __device__ __forceinline__ void btd_act_to_f32_bct_impl(
+    const ActT* src,
+    float* dst_btd,
+    float* dst_bct,
+    const AudioInferBtdBctParams p,
+    const uint3 gid
+) {
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint b = gid.z;
+    if (c >= p.channels || t >= p.seq_len || b >= p.batch) return;
+    const ulong btd_idx = (static_cast<ulong>(b) * p.seq_len + t) * p.channels + c;
+    const ulong bct_idx = (static_cast<ulong>(b) * p.channels + c) * p.seq_len + t;
+    const float v = static_cast<float>(src[btd_idx]);
+    dst_btd[btd_idx] = v;
+    dst_bct[bct_idx] = v;
+}
+
+} // namespace tensa_audio_dit_detail
+
+#define DEFINE_CUDA_AUDIO_DIT_FUSED(SUFFIX, ACT_T)                             \
+    TENSA_KERNEL audio_infer_adaln_mod_f32_to_act_##SUFFIX(                    \
+        TENSA_GRID_PARAM,                                                      \
+        const float* x,                                                        \
+        const ACT_T* scale,                                                    \
+        const ACT_T* shift,                                                    \
+        ACT_T* y,                                                              \
+        AudioInferAdaLnZeroParams p                                            \
+    ) {                                                                        \
+        tensa_audio_dit_detail::adaln_mod_f32_to_act_impl<ACT_T>(              \
+            x, scale, shift, y, p, threadgroup_position_in_grid().x,           \
+            thread_index_in_simdgroup()                                        \
+        );                                                                     \
+    }                                                                          \
+    TENSA_KERNEL audio_infer_adaln_gate_act_to_f32_##SUFFIX(                   \
+        TENSA_GRID_PARAM,                                                      \
+        const ACT_T* delta,                                                    \
+        const ACT_T* gate,                                                     \
+        const float* residual,                                                 \
+        float* y,                                                              \
+        AudioInferAdaLnZeroParams p                                            \
+    ) {                                                                        \
+        tensa_audio_dit_detail::adaln_gate_act_to_f32_impl<ACT_T>(             \
+            delta, gate, residual, y, p, threadgroup_position_in_grid().x,     \
+            thread_index_in_simdgroup()                                        \
+        );                                                                     \
+    }                                                                          \
+    TENSA_KERNEL audio_infer_dit_qkv_rope_act_to_f32_##SUFFIX(                 \
+        TENSA_GRID_PARAM,                                                      \
+        const ACT_T* qkv,                                                      \
+        float* q_out,                                                          \
+        float* k_out,                                                          \
+        float* v_out,                                                          \
+        AudioInferDitQkvRopeParams p                                           \
+    ) {                                                                        \
+        tensa_audio_dit_detail::dit_qkv_rope_act_to_f32_impl<ACT_T>(           \
+            qkv, q_out, k_out, v_out, p, thread_position_in_grid()             \
+        );                                                                     \
+    }                                                                          \
+    TENSA_KERNEL audio_infer_bhtd_to_btd_f32_to_act_##SUFFIX(                  \
+        TENSA_GRID_PARAM,                                                      \
+        const float* src,                                                      \
+        ACT_T* dst,                                                            \
+        AudioInferDitQkvRopeParams p                                           \
+    ) {                                                                        \
+        tensa_audio_dit_detail::bhtd_to_btd_f32_to_act_impl<ACT_T>(            \
+            src, dst, p, thread_position_in_grid()                             \
+        );                                                                     \
+    }                                                                          \
+    TENSA_KERNEL audio_infer_dit_pack_input_act_##SUFFIX(                      \
+        TENSA_GRID_PARAM,                                                      \
+        const float* x_mel,                                                    \
+        const float* cond,                                                     \
+        const float* mu,                                                       \
+        const float* spks,                                                     \
+        ACT_T* cat_out,                                                        \
+        AudioInferDitPackParams p                                              \
+    ) {                                                                        \
+        tensa_audio_dit_detail::dit_pack_input_act_impl<ACT_T>(                \
+            x_mel, cond, mu, spks, cat_out, p, thread_position_in_grid()       \
+        );                                                                     \
+    }                                                                          \
+    TENSA_KERNEL audio_infer_cfg_euler_step_act_##SUFFIX(                      \
+        TENSA_GRID_PARAM,                                                      \
+        const ACT_T* v_both,                                                   \
+        float* x_mel,                                                          \
+        AudioInferCfgEulerParams p                                             \
+    ) {                                                                        \
+        tensa_audio_dit_detail::cfg_euler_step_act_impl<ACT_T>(                \
+            v_both, x_mel, p, thread_position_in_grid().x                      \
+        );                                                                     \
+    }                                                                          \
+    TENSA_KERNEL audio_infer_silu_act_##SUFFIX(                                \
+        TENSA_GRID_PARAM,                                                      \
+        ACT_T* x,                                                              \
+        uint count                                                             \
+    ) {                                                                        \
+        tensa_audio_dit_detail::silu_act_impl<ACT_T>(                          \
+            x, count, thread_position_in_grid().x                              \
+        );                                                                     \
+    }                                                                          \
+    TENSA_KERNEL audio_infer_btd_act_to_f32_bct_##SUFFIX(                      \
+        TENSA_GRID_PARAM,                                                      \
+        const ACT_T* src,                                                      \
+        float* dst_btd,                                                        \
+        float* dst_bct,                                                        \
+        AudioInferBtdBctParams p                                               \
+    ) {                                                                        \
+        tensa_audio_dit_detail::btd_act_to_f32_bct_impl<ACT_T>(                \
+            src, dst_btd, dst_bct, p, thread_position_in_grid()                \
+        );                                                                     \
+    }
+
+DEFINE_CUDA_AUDIO_DIT_FUSED(f16, half)
+DEFINE_CUDA_AUDIO_DIT_FUSED(bf16, bfloat)
+
+TENSA_KERNEL audio_infer_bct_add_to_btd_f32(
+    TENSA_GRID_PARAM,
+    const float* src_bct,
+    float* dst_btd,
+    AudioInferBtdBctParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint c = gid.x;
+    const uint t = gid.y;
+    const uint b = gid.z;
+    if (c >= p.channels || t >= p.seq_len || b >= p.batch) return;
+    const ulong btd_idx = (static_cast<ulong>(b) * p.seq_len + t) * p.channels + c;
+    const ulong bct_idx = (static_cast<ulong>(b) * p.channels + c) * p.seq_len + t;
+    dst_btd[btd_idx] += src_bct[bct_idx];
+}
+
+TENSA_KERNEL audio_infer_elem_act_f32(
+    TENSA_GRID_PARAM,
+    const float* src,
+    float* dst,
+    AudioInferElemActParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    if (gid >= p.count) return;
+    if (p.mode == 4u) {
+        dst[gid] = 0.0f;
+        return;
+    }
+    const float v = src[gid];
+    if (p.mode == 0u) {
+        dst[gid] = (v < -80.0f) ? 0.0f : ((v > 80.0f) ? v : (v / (1.0f + expf(-v))));
+    } else if (p.mode == 1u) {
+        const float sp = (v > 20.0f) ? v : ((v < -80.0f) ? 0.0f : logf(1.0f + expf(v)));
+        const float t = (sp > 20.0f) ? 1.0f : tanhf(sp);
+        dst[gid] = v * t;
+    } else if (p.mode == 2u) {
+        dst[gid] = (v < 0.0f) ? (v * p.alpha) : v;
+    } else if (p.mode == 3u) {
+        dst[gid] += p.alpha * v;
+    } else if (p.mode == 5u) {
+        dst[gid] = (v < 0.0f) ? (expf((v > -80.0f) ? v : -80.0f) - 1.0f) : v;
+    }
+}
+
+TENSA_KERNEL audio_infer_snake_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* alpha,
+    float* y,
+    AudioInferSnakeParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint t = gid.x;
+    const uint c = gid.y;
+    if (t >= p.seq_len || c >= p.channels) return;
+    const ulong idx = static_cast<ulong>(c) * p.seq_len + t;
+    const float a = (alpha[c] > 1e-6f) ? alpha[c] : 1e-6f;
+    const float v = x[idx];
+    const float s = sinf(a * v);
+    y[idx] = v + (s * s) / a;
+}
+
+TENSA_KERNEL audio_infer_nearest_upsample_ct_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    float* y,
+    AudioInferUpsampleParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint t_out = gid.x;
+    const uint c = gid.y;
+    const uint out_len = p.in_len * p.stride;
+    if (t_out >= out_len || c >= p.channels) return;
+    y[static_cast<ulong>(c) * out_len + t_out] = x[static_cast<ulong>(c) * p.in_len + (t_out / p.stride)];
+}
+
+TENSA_KERNEL audio_infer_add_ct_f32(
+    TENSA_GRID_PARAM,
+    float* dst,
+    const float* src,
+    AudioInferAddCtParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint t = gid.x;
+    const uint c = gid.y;
+    if (t >= p.copy_t || c >= p.channels) return;
+    dst[static_cast<ulong>(c) * p.dst_t + t] += src[static_cast<ulong>(c) * p.src_t + t];
+}
+
+TENSA_KERNEL audio_infer_extract_conv_cache_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* prev_cache,
+    float* next_cache,
+    AudioInferCacheExtractParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint k = gid.x;
+    const uint c = gid.y;
+    if (k >= p.cache_len || c >= p.c_in) return;
+    float val = 0.0f;
+    if (p.commit_len >= p.cache_len) {
+        const uint src_t = p.commit_len - p.cache_len + k;
+        val = x[static_cast<ulong>(c) * p.seq_len + src_t];
+    } else {
+        const uint keep = p.cache_len - p.commit_len;
+        if (k < keep) {
+            if (p.has_prev != 0u) {
+                val = prev_cache[static_cast<ulong>(c) * p.cache_len + (p.commit_len + k)];
+            }
+        } else {
+            val = x[static_cast<ulong>(c) * p.seq_len + (k - keep)];
+        }
+    }
+    next_cache[static_cast<ulong>(c) * p.cache_len + k] = val;
+}
+
+struct AudioInferStridedConv1dParams {
+    uint c_in;
+    uint c_out;
+    uint t_in;
+    uint t_out;
+    uint kernel_size;
+    uint stride;
+    uint left_pad;
+};
+
+TENSA_KERNEL audio_infer_strided_conv1d_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* weight,
+    const float* bias,
+    float* y,
+    AudioInferStridedConv1dParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint to = gid.x;
+    const uint oc = gid.y;
+    if (to >= p.t_out || oc >= p.c_out) return;
+    float acc = bias[oc];
+    const ulong w_oc = static_cast<ulong>(oc) * p.c_in * p.kernel_size;
+    for (uint ic = 0u; ic < p.c_in; ++ic) {
+        const ulong x_row = static_cast<ulong>(ic) * p.t_in;
+        const ulong w_row = w_oc + static_cast<ulong>(ic) * p.kernel_size;
+        for (uint k = 0u; k < p.kernel_size; ++k) {
+            const uint p_idx = to * p.stride + k;
+            if (p_idx >= p.left_pad) {
+                const uint src_t = p_idx - p.left_pad;
+                if (src_t < p.t_in) {
+                    acc = fmaf(x[x_row + src_t], weight[w_row + k], acc);
+                }
+            }
+        }
+    }
+    y[static_cast<ulong>(oc) * p.t_out + to] = acc;
+}

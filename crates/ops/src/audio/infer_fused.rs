@@ -1,0 +1,628 @@
+//! Fused single-batch DiT & HiFT GPU audio inference dispatch primitives (`clade:DES-526`).
+//!
+//! Eliminates per-block host synchronization and BF16↔FP32 host roundtrips across 22-layer DiT
+//! flow matching ODEs and multi-stage `CausalHiFTGenerator` vocoders on both Apple Metal and
+//! NVIDIA CUDA.
+#![forbid(unsafe_code)]
+
+use std::mem::{align_of, size_of};
+
+use tensa_core::{Backend, BackendError, KernelEncoder, Result};
+
+use super::infer::{AudioInferAdaLnZeroParams, SharedAudioInferOps};
+
+/// Parameters for `audio_infer_dit_qkv_rope_act_to_f32_*` and
+/// `audio_infer_bhtd_to_btd_f32_to_act_*`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioInferDitQkvRopeParams {
+    /// Batch size (`B`, e.g. `2` for CFG).
+    pub batch: u32,
+    /// Sequence length (`T`).
+    pub seq_len: u32,
+    /// Number of attention heads (`H`).
+    pub n_heads: u32,
+    /// Per-head dimension (`D`, even).
+    pub head_dim: u32,
+    /// Rotary positional embedding base (`10_000.0`).
+    pub rope_theta: f32,
+    /// Alignment padding (must be `0`).
+    pub pad: u32,
+}
+
+/// Parameters for `audio_infer_dit_pack_input_act_*`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferDitPackParams {
+    /// Sequence length (`T`).
+    pub seq_len: u32,
+    /// Mel channel width (`80`).
+    pub mel_dim: u32,
+    /// Semantic token projection width (`80`).
+    pub mu_dim: u32,
+    /// Speaker conditioning width (`80`).
+    pub spk_dim: u32,
+}
+
+/// Parameters for `audio_infer_cfg_euler_step_act_*`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioInferCfgEulerParams {
+    /// Total mel elements (`seq_len * mel_dim`).
+    pub n: u32,
+    /// Euler step size `dt`.
+    pub dt: f32,
+    /// Classifier-free guidance rate (`0.7`).
+    pub cfg_rate: f32,
+    /// Alignment padding (must be `0`).
+    pub pad: u32,
+}
+
+/// Parameters for `audio_infer_btd_act_to_f32_bct_*` and `audio_infer_bct_add_to_btd_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferBtdBctParams {
+    /// Batch size (`B`).
+    pub batch: u32,
+    /// Sequence length (`T`).
+    pub seq_len: u32,
+    /// Channel width (`C`).
+    pub channels: u32,
+    /// Alignment padding (must be `0`).
+    pub pad: u32,
+}
+
+/// Parameters for `audio_infer_elem_act_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioInferElemActParams {
+    /// Element count.
+    pub count: u32,
+    /// `0`: SiLU, `1`: Mish, `2`: LeakyReLU(`alpha`), `3`: `dst += alpha * src`, `4`: zero-fill.
+    pub mode: u32,
+    /// Slope (`mode=2`) or scale (`mode=3`).
+    pub alpha: f32,
+    /// Alignment padding (must be `0`).
+    pub pad: u32,
+}
+
+/// Parameters for `audio_infer_snake_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferSnakeParams {
+    /// Channel count (`C`).
+    pub channels: u32,
+    /// Sequence length (`T`).
+    pub seq_len: u32,
+}
+
+/// Parameters for `audio_infer_nearest_upsample_ct_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferUpsampleParams {
+    /// Channel count (`C`).
+    pub channels: u32,
+    /// Input temporal length (`T_in`).
+    pub in_len: u32,
+    /// Integer nearest-neighbor repeat factor (`stride`).
+    pub stride: u32,
+    /// Alignment padding (must be `0`).
+    pub pad: u32,
+}
+
+/// Parameters for `audio_infer_add_ct_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferAddCtParams {
+    /// Channel count (`C`).
+    pub channels: u32,
+    /// Destination stride `T_dst`.
+    pub dst_t: u32,
+    /// Source stride `T_src`.
+    pub src_t: u32,
+    /// Number of valid frames to accumulate (`min(dst_t, src_t)`).
+    pub copy_t: u32,
+}
+
+/// Parameters for `audio_infer_extract_conv_cache_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferCacheExtractParams {
+    /// Channel count (`C_in`).
+    pub c_in: u32,
+    /// Total input sequence length (`seq_len`).
+    pub seq_len: u32,
+    /// Committed frame prefix ending position (`<= seq_len`).
+    pub commit_len: u32,
+    /// Cache length (`dilation * (kernel_size - 1)`).
+    pub cache_len: u32,
+    /// `1` if `prev_cache` contains valid prior state when `commit_len < cache_len`.
+    pub has_prev: u32,
+    /// Alignment padding (must be `0`).
+    pub pad: u32,
+}
+
+/// Parameters for `audio_infer_strided_conv1d_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferStridedConv1dParams {
+    /// Input channel count (`C_in`).
+    pub c_in: u32,
+    /// Output channel count (`C_out`).
+    pub c_out: u32,
+    /// Input temporal length (`T_in`).
+    pub t_in: u32,
+    /// Output temporal length (`T_out`).
+    pub t_out: u32,
+    /// Kernel size (`K`).
+    pub kernel_size: u32,
+    /// Temporal downsample stride (`S`).
+    pub stride: u32,
+    /// Left causal padding (`left_pad`).
+    pub left_pad: u32,
+}
+
+const _: () = {
+    assert!(
+        size_of::<AudioInferStridedConv1dParams>() == 28
+            && align_of::<AudioInferStridedConv1dParams>() == 4
+    );
+    assert!(
+        size_of::<AudioInferDitQkvRopeParams>() == 24
+            && align_of::<AudioInferDitQkvRopeParams>() == 4
+    );
+    assert!(
+        size_of::<AudioInferDitPackParams>() == 16 && align_of::<AudioInferDitPackParams>() == 4
+    );
+    assert!(
+        size_of::<AudioInferCfgEulerParams>() == 16 && align_of::<AudioInferCfgEulerParams>() == 4
+    );
+    assert!(size_of::<AudioInferBtdBctParams>() == 16 && align_of::<AudioInferBtdBctParams>() == 4);
+    assert!(
+        size_of::<AudioInferElemActParams>() == 16 && align_of::<AudioInferElemActParams>() == 4
+    );
+    assert!(size_of::<AudioInferSnakeParams>() == 8 && align_of::<AudioInferSnakeParams>() == 4);
+    assert!(
+        size_of::<AudioInferUpsampleParams>() == 16 && align_of::<AudioInferUpsampleParams>() == 4
+    );
+    assert!(size_of::<AudioInferAddCtParams>() == 16 && align_of::<AudioInferAddCtParams>() == 4);
+    assert!(
+        size_of::<AudioInferCacheExtractParams>() == 24
+            && align_of::<AudioInferCacheExtractParams>() == 4
+    );
+};
+
+impl<B: Backend> SharedAudioInferOps<B> {
+    /// Encodes FP32 LayerNorm + AdaLN modulation writing directly to `ActT` (`BF16`/`F16`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn adaln_mod_f32_to_act<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x_f32: B::View<'_>,
+        scale_act: B::View<'_>,
+        shift_act: B::View<'_>,
+        y_act: B::View<'_>,
+        params: AudioInferAdaLnZeroParams,
+    ) -> Result<()> {
+        if params.rows == 0 || params.dim == 0 {
+            return Ok(());
+        }
+        enc.set_kernel(&self.adaln_mod_f32_to_act)?;
+        enc.set_buffer(0, x_f32)?;
+        enc.set_buffer(1, scale_act)?;
+        enc.set_buffer(2, shift_act)?;
+        enc.set_buffer(3, y_act)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threadgroups((params.rows as usize, 1, 1), (32, 1, 1))
+    }
+
+    /// Encodes gated residual add reading `delta` and `gate` in `ActT` and accumulating into FP32.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn adaln_gate_act_to_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        delta_act: B::View<'_>,
+        gate_act: B::View<'_>,
+        residual_f32: B::View<'_>,
+        y_f32: B::View<'_>,
+        params: AudioInferAdaLnZeroParams,
+    ) -> Result<()> {
+        if params.rows == 0 || params.dim == 0 {
+            return Ok(());
+        }
+        enc.set_kernel(&self.adaln_gate_act_to_f32)?;
+        enc.set_buffer(0, delta_act)?;
+        enc.set_buffer(1, gate_act)?;
+        enc.set_buffer(2, residual_f32)?;
+        enc.set_buffer(3, y_f32)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threadgroups((params.rows as usize, 1, 1), (32, 1, 1))
+    }
+
+    /// Unpacks `qkv_act [B*T, 3*H*D]` to `[B, H, T, D]` FP32 `q, k, v` with interleaved RoPE.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `head_dim == 0` or odd.
+    pub fn dit_qkv_rope_act_to_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        qkv_act: B::View<'_>,
+        q_out: B::View<'_>,
+        k_out: B::View<'_>,
+        v_out: B::View<'_>,
+        params: AudioInferDitQkvRopeParams,
+    ) -> Result<()> {
+        if params.batch == 0 || params.seq_len == 0 || params.n_heads == 0 {
+            return Ok(());
+        }
+        if params.head_dim == 0 || !params.head_dim.is_multiple_of(2) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::dit_qkv_rope_act_to_f32",
+                reason: format!(
+                    "head_dim must be positive and even, got {}",
+                    params.head_dim
+                ),
+            });
+        }
+        let half_d = (params.head_dim / 2) as usize;
+        let t = params.seq_len as usize;
+        let bh = (params.batch as usize).saturating_mul(params.n_heads as usize);
+        enc.set_kernel(&self.dit_qkv_rope_act_to_f32)?;
+        enc.set_buffer(0, qkv_act)?;
+        enc.set_buffer(1, q_out)?;
+        enc.set_buffer(2, k_out)?;
+        enc.set_buffer(3, v_out)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threads((half_d, t, bh), (half_d.min(32), t.min(8), 1))
+    }
+
+    /// Transposes `[B, H, T, D]` FP32 SDPA output into `[B*T, H*D]` `ActT` (`BF16`/`F16`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn bhtd_to_btd_f32_to_act<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src_f32: B::View<'_>,
+        dst_act: B::View<'_>,
+        params: AudioInferDitQkvRopeParams,
+    ) -> Result<()> {
+        if params.batch == 0 || params.seq_len == 0 || params.n_heads == 0 || params.head_dim == 0 {
+            return Ok(());
+        }
+        let d = params.head_dim as usize;
+        let t = params.seq_len as usize;
+        let bh = (params.batch as usize).saturating_mul(params.n_heads as usize);
+        enc.set_kernel(&self.bhtd_to_btd_f32_to_act)?;
+        enc.set_buffer(0, src_f32)?;
+        enc.set_buffer(1, dst_act)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((d, t, bh), (d.min(32), t.min(8), 1))
+    }
+
+    /// Packs `[x_mel, cond, mu, spks]` (batch 0) and `[x_mel, 0, 0, 0]` (batch 1) into `ActT`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dit_pack_input_act<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x_mel: B::View<'_>,
+        cond: B::View<'_>,
+        mu: B::View<'_>,
+        spks: B::View<'_>,
+        cat_out: B::View<'_>,
+        params: AudioInferDitPackParams,
+    ) -> Result<()> {
+        let in_cat = (2 * params.mel_dim + params.mu_dim + params.spk_dim) as usize;
+        if params.seq_len == 0 || in_cat == 0 {
+            return Ok(());
+        }
+        let t = params.seq_len as usize;
+        enc.set_kernel(&self.dit_pack_input_act)?;
+        enc.set_buffer(0, x_mel)?;
+        enc.set_buffer(1, cond)?;
+        enc.set_buffer(2, mu)?;
+        enc.set_buffer(3, spks)?;
+        enc.set_buffer(4, cat_out)?;
+        enc.set_bytes(5, &params)?;
+        enc.dispatch_threads((in_cat, t, 2), (in_cat.min(64), t.min(4), 1))
+    }
+
+    /// Applies one classifier-free guidance Euler ODE update `x += dt * ((1+cfg)*vc - cfg*vu)`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn cfg_euler_step_act<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        v_both_act: B::View<'_>,
+        x_mel_f32: B::View<'_>,
+        params: AudioInferCfgEulerParams,
+    ) -> Result<()> {
+        if params.n == 0 {
+            return Ok(());
+        }
+        let n = params.n as usize;
+        enc.set_kernel(&self.cfg_euler_step_act)?;
+        enc.set_buffer(0, v_both_act)?;
+        enc.set_buffer(1, x_mel_f32)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+    }
+
+    /// Applies in-place SiLU activation on `count` `ActT` elements.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn silu_act<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x_act: B::View<'_>,
+        count: u32,
+    ) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let n = count as usize;
+        enc.set_kernel(&self.silu_act)?;
+        enc.set_buffer(0, x_act)?;
+        enc.set_bytes(1, &count)?;
+        enc.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+    }
+
+    /// Widens `src_act [B, T, C]` to both `dst_btd_f32 [B, T, C]` and `dst_bct_f32 [B, C, T]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn btd_act_to_f32_bct<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src_act: B::View<'_>,
+        dst_btd_f32: B::View<'_>,
+        dst_bct_f32: B::View<'_>,
+        params: AudioInferBtdBctParams,
+    ) -> Result<()> {
+        if params.batch == 0 || params.seq_len == 0 || params.channels == 0 {
+            return Ok(());
+        }
+        let c = params.channels as usize;
+        let t = params.seq_len as usize;
+        let b = params.batch as usize;
+        enc.set_kernel(&self.btd_act_to_f32_bct)?;
+        enc.set_buffer(0, src_act)?;
+        enc.set_buffer(1, dst_btd_f32)?;
+        enc.set_buffer(2, dst_bct_f32)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threads((c, t, b), (c.min(64), t.min(4), 1))
+    }
+
+    /// Transposes `src_bct [B, C, T]` and accumulates it into `dst_btd [B, T, C]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn bct_add_to_btd_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src_bct_f32: B::View<'_>,
+        dst_btd_f32: B::View<'_>,
+        params: AudioInferBtdBctParams,
+    ) -> Result<()> {
+        if params.batch == 0 || params.seq_len == 0 || params.channels == 0 {
+            return Ok(());
+        }
+        let c = params.channels as usize;
+        let t = params.seq_len as usize;
+        let b = params.batch as usize;
+        enc.set_kernel(&self.bct_add_to_btd_f32)?;
+        enc.set_buffer(0, src_bct_f32)?;
+        enc.set_buffer(1, dst_btd_f32)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((c, t, b), (c.min(64), t.min(4), 1))
+    }
+
+    /// Encodes FP32 elementwise activation / accumulation (`0=SiLU, 1=Mish, 2=LeakyReLU,
+    /// 3=dst+=alpha*src, 4=zero`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `mode > 4`.
+    pub fn elem_act_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        src: B::View<'_>,
+        dst: B::View<'_>,
+        params: AudioInferElemActParams,
+    ) -> Result<()> {
+        if params.count == 0 {
+            return Ok(());
+        }
+        if params.mode > 5 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::elem_act_f32",
+                reason: format!("invalid mode {}, expected 0..=5", params.mode),
+            });
+        }
+        let n = params.count as usize;
+        enc.set_kernel(&self.elem_act_f32)?;
+        enc.set_buffer(0, src)?;
+        enc.set_buffer(1, dst)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((n, 1, 1), (n.min(256), 1, 1))
+    }
+
+    /// Encodes FP32 channel-major Snake activation `y = x + sin^2(a*x)/a` over `[C, T]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn snake_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        alpha: B::View<'_>,
+        y: B::View<'_>,
+        params: AudioInferSnakeParams,
+    ) -> Result<()> {
+        if params.channels == 0 || params.seq_len == 0 {
+            return Ok(());
+        }
+        let t = params.seq_len as usize;
+        let c = params.channels as usize;
+        enc.set_kernel(&self.snake_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, alpha)?;
+        enc.set_buffer(2, y)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threads((t, c, 1), (t.min(64), c.min(4), 1))
+    }
+
+    /// Encodes FP32 nearest-neighbor temporal upsampling `[C, T_in] -> [C, T_in * stride]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `stride == 0`.
+    pub fn nearest_upsample_ct_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        params: AudioInferUpsampleParams,
+    ) -> Result<()> {
+        if params.channels == 0 || params.in_len == 0 {
+            return Ok(());
+        }
+        if params.stride == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::nearest_upsample_ct_f32",
+                reason: "stride must be >= 1".to_owned(),
+            });
+        }
+        let out_len = (params.in_len as usize).saturating_mul(params.stride as usize);
+        let c = params.channels as usize;
+        enc.set_kernel(&self.nearest_upsample_ct_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, y)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((out_len, c, 1), (out_len.min(64), c.min(4), 1))
+    }
+
+    /// Encodes channel-major accumulation `dst[c, t] += src[c, t]` for `t < copy_t`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn add_ct_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        dst: B::View<'_>,
+        src: B::View<'_>,
+        params: AudioInferAddCtParams,
+    ) -> Result<()> {
+        if params.channels == 0 || params.copy_t == 0 {
+            return Ok(());
+        }
+        let t = params.copy_t as usize;
+        let c = params.channels as usize;
+        enc.set_kernel(&self.add_ct_f32)?;
+        enc.set_buffer(0, dst)?;
+        enc.set_buffer(1, src)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((t, c, 1), (t.min(64), c.min(4), 1))
+    }
+
+    /// Extracts trailing `cache_len` samples ending at `commit_len` per channel for streaming conv.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn extract_conv_cache_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        prev_cache: B::View<'_>,
+        next_cache: B::View<'_>,
+        params: AudioInferCacheExtractParams,
+    ) -> Result<()> {
+        if params.c_in == 0 || params.cache_len == 0 || params.commit_len == 0 {
+            return Ok(());
+        }
+        let k = params.cache_len as usize;
+        let c = params.c_in as usize;
+        enc.set_kernel(&self.extract_conv_cache_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, prev_cache)?;
+        enc.set_buffer(2, next_cache)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threads((k, c, 1), (k.min(32), c.min(8), 1))
+    }
+
+    /// Encodes FP32 strided causal 1D convolution (`[C_in, T_in] -> [C_out, T_out]`) for HiFT
+    /// source-branch downsampling.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `stride == 0` or `kernel_size == 0`.
+    pub fn strided_conv1d_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        weight: B::View<'_>,
+        bias: B::View<'_>,
+        y: B::View<'_>,
+        params: AudioInferStridedConv1dParams,
+    ) -> Result<()> {
+        if params.t_out == 0 || params.c_out == 0 {
+            return Ok(());
+        }
+        if params.stride == 0 || params.kernel_size == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::strided_conv1d_f32",
+                reason: "stride and kernel_size must be >= 1".to_owned(),
+            });
+        }
+        let t = params.t_out as usize;
+        let co = params.c_out as usize;
+        enc.set_kernel(&self.strided_conv1d_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, weight)?;
+        enc.set_buffer(2, bias)?;
+        enc.set_buffer(3, y)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threads((t, co, 1), (t.min(64), co.min(4), 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::mem::offset_of;
+
+    use super::*;
+
+    #[test]
+    fn fused_audio_infer_param_offsets_match_shader_abi() {
+        assert_eq!(offset_of!(AudioInferDitQkvRopeParams, rope_theta), 16);
+        assert_eq!(offset_of!(AudioInferDitPackParams, spk_dim), 12);
+        assert_eq!(offset_of!(AudioInferCfgEulerParams, cfg_rate), 8);
+        assert_eq!(offset_of!(AudioInferBtdBctParams, channels), 8);
+        assert_eq!(offset_of!(AudioInferElemActParams, alpha), 8);
+        assert_eq!(offset_of!(AudioInferSnakeParams, seq_len), 4);
+        assert_eq!(offset_of!(AudioInferUpsampleParams, stride), 8);
+        assert_eq!(offset_of!(AudioInferAddCtParams, copy_t), 12);
+        assert_eq!(offset_of!(AudioInferCacheExtractParams, has_prev), 16);
+    }
+}

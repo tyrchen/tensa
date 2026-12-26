@@ -5,19 +5,32 @@
 //! through [`KernelEncoder`] with zero host-side fallbacks.
 #![forbid(unsafe_code)]
 
+pub mod campplus;
+mod campplus_ops;
 mod conv2d_optim;
 mod conv_norm;
+pub mod fbank;
 mod fused_audio;
 pub mod infer;
+pub mod infer_fused;
 mod params;
 mod stft_attn;
 
 use std::fmt;
 
+pub use campplus::{CAMP_EMB_DIM, CAMP_FEAT_DIM, CampPlus, CampTensor};
+pub use fbank::{CampPlusFbank, campplus_fbank};
 pub use infer::{
-    AudioInferBiasActParams, AudioInferConvReorderParams, AudioInferGemmParams,
-    AudioInferIm2ColParams, AudioInferNormParams, AudioInferPosEmbChunkParams,
-    AudioInferWindowedMhaParams, SharedAudioInferOps,
+    AudioInferAdaLnZeroParams, AudioInferBiasActParams, AudioInferCausalConv1dParams,
+    AudioInferChunkCausalSdpaParams, AudioInferConvReorderParams, AudioInferGemmParams,
+    AudioInferIm2ColParams, AudioInferNormParams, AudioInferNsfSineParams,
+    AudioInferPosEmbChunkParams, AudioInferWindowedMhaParams, SharedAudioInferOps,
+};
+pub use infer_fused::{
+    AudioInferAddCtParams, AudioInferBtdBctParams, AudioInferCacheExtractParams,
+    AudioInferCfgEulerParams, AudioInferDitPackParams, AudioInferDitQkvRopeParams,
+    AudioInferElemActParams, AudioInferSnakeParams, AudioInferStridedConv1dParams,
+    AudioInferUpsampleParams,
 };
 pub use params::*;
 use tensa_core::{Backend, KernelLibrary, Result};

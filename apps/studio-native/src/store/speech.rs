@@ -218,8 +218,11 @@ impl Clip {
 /// The engine a model id names, as the server's history notes it.
 #[must_use]
 pub fn engine_of(model_id: &str) -> String {
-    if model_id.to_ascii_lowercase().contains("indextts") {
+    let lc = model_id.to_ascii_lowercase();
+    if lc.contains("indextts") {
         "indextts".to_owned()
+    } else if lc.contains("cosyvoice") {
+        "cosyvoice3".to_owned()
     } else {
         "voxcpm2".to_owned()
     }
@@ -245,28 +248,34 @@ impl From<HistoryEntry> for Clip {
 }
 
 /// How many of the server's clips a page of history shows, as the web Studio
-/// does: 12 for `IndexTTS`, 15 for `VoxCPM`.
+/// does: 12 for `IndexTTS`, 15 for `VoxCPM` and `CosyVoice3`.
 #[must_use]
 pub fn history_shown(engine: TtsEngine) -> usize {
     match engine {
         TtsEngine::IndexTts => 12,
-        TtsEngine::VoxCpm => 15,
+        TtsEngine::VoxCpm | TtsEngine::CosyVoice3 => 15,
     }
 }
 
 /// Whether `clip` is listed under `engine`, as the web Studio filters the
-/// history: `IndexTTS` lists what its engine or model made; `VoxCPM` what
-/// carries no engine note or its own.
+/// history: `IndexTTS` and `CosyVoice3` list what their engine or model made;
+/// `VoxCPM` lists what carries no engine note or its own.
 #[must_use]
 pub fn clip_belongs(clip: &Clip, engine: TtsEngine) -> bool {
-    let by_index = clip.engine.as_deref() == Some("indextts")
-        || clip.model_id.to_ascii_lowercase().contains("indextts");
+    let model_lc = clip.model_id.to_ascii_lowercase();
+    let by_index = clip.engine.as_deref() == Some("indextts") || model_lc.contains("indextts");
+    let by_cv3 = clip.engine.as_deref() == Some("cosyvoice3") || model_lc.contains("cosyvoice");
     match engine {
         TtsEngine::IndexTts => by_index,
-        TtsEngine::VoxCpm => clip
-            .engine
-            .as_deref()
-            .is_none_or(|engine| engine == "voxcpm2"),
+        TtsEngine::CosyVoice3 => by_cv3,
+        TtsEngine::VoxCpm => {
+            !by_index
+                && !by_cv3
+                && clip
+                    .engine
+                    .as_deref()
+                    .is_none_or(|engine| engine == "voxcpm2")
+        }
     }
 }
 
@@ -692,15 +701,29 @@ pub fn cli_command() -> String {
     use std::fmt::Write as _;
     speech().with(|state| {
         let text: String = state.text.trim().chars().take(80).collect();
-        let mut command = format!(
-            "voxcpm speak {}",
-            serde_json::to_string(&if text.is_empty() {
-                "Hello".to_owned()
-            } else {
-                text
-            })
-            .unwrap_or_else(|_| "\"Hello\"".to_owned())
-        );
+        let mut command = if state.engine == TtsEngine::CosyVoice3 {
+            let payload = serde_json::json!({
+                "model": state.engine.id(),
+                "input": if text.is_empty() { "Hello" } else { text.as_str() },
+                "stream": state.stream,
+                "response_format": if state.stream { "pcm" } else { "wav" },
+            });
+            return format!(
+                "curl -X POST http://127.0.0.1:8080/v1/audio/speech -H \"Content-Type: \
+                 application/json\" -d '{payload}' -o out.{}",
+                if state.stream { "pcm" } else { "wav" }
+            );
+        } else {
+            format!(
+                "voxcpm speak {}",
+                serde_json::to_string(&if text.is_empty() {
+                    "Hello".to_owned()
+                } else {
+                    text
+                })
+                .unwrap_or_else(|_| "\"Hello\"".to_owned())
+            )
+        };
         match &state.voice {
             VoiceChoice::Saved(name) => {
                 let _ = write!(command, " --voice {name}");
@@ -1169,7 +1192,11 @@ fn request_of(state: &SpeechState) -> Option<(SpeechRequest, StreamMeta)> {
         greedy: Some(state.greedy),
         seed: number::<u64>(&state.seed),
         stream: state.stream,
-        response_format: "wav".to_owned(),
+        response_format: if state.engine == TtsEngine::CosyVoice3 && state.stream {
+            "pcm".to_owned()
+        } else {
+            "wav".to_owned()
+        },
         save_artifact: true,
     };
     let meta = StreamMeta {
@@ -1330,6 +1357,14 @@ impl From<StreamItem> for Done {
     }
 }
 
+fn default_stream_rate(model: &str) -> u32 {
+    if model.to_ascii_lowercase().contains("cosyvoice") {
+        24_000
+    } else {
+        48_000
+    }
+}
+
 /// Plays a synthesis's stream as the live audition: each piece of PCM sounds
 /// as it arrives (unless muted), the status follows it, and what arrived
 /// becomes the latest clip, a WAV this device keeps. The `done` of an
@@ -1343,7 +1378,7 @@ pub fn audition(mut items: tokio::sync::mpsc::Receiver<StreamItem>, meta: &Strea
     let meta = meta.clone();
     runner::root_spawn(async move {
         let mut bytes: Vec<u8> = Vec::new();
-        let mut sample_rate = 48_000_u32;
+        let mut sample_rate = default_stream_rate(&meta.model);
         let mut failure: Option<String> = None;
         let mut done: Option<Done> = None;
         while let Some(item) = items.recv().await {
@@ -1739,14 +1774,21 @@ mod tests {
         let index_untagged = Clip::from(entry("b", "IndexTTS-2.5", None, 1));
         let vox = Clip::from(entry("c", "voxcpm2-8bit", Some("voxcpm2"), 1));
         let untagged = Clip::from(entry("d", "voxcpm2-8bit", None, 1));
+        let cv3 = Clip::from(entry("e", "cosyvoice3-8bit", Some("cosyvoice3"), 1));
         assert!(clip_belongs(&index, TtsEngine::IndexTts));
         assert!(clip_belongs(&index_untagged, TtsEngine::IndexTts));
         assert!(!clip_belongs(&vox, TtsEngine::IndexTts));
+        assert!(!clip_belongs(&cv3, TtsEngine::IndexTts));
         assert!(clip_belongs(&vox, TtsEngine::VoxCpm));
         assert!(clip_belongs(&untagged, TtsEngine::VoxCpm));
         assert!(!clip_belongs(&index, TtsEngine::VoxCpm));
+        assert!(!clip_belongs(&cv3, TtsEngine::VoxCpm));
+        assert!(clip_belongs(&cv3, TtsEngine::CosyVoice3));
+        assert!(!clip_belongs(&vox, TtsEngine::CosyVoice3));
+        assert_eq!(engine_of("cosyvoice3-8bit"), "cosyvoice3");
         assert_eq!(history_shown(TtsEngine::IndexTts), 12);
         assert_eq!(history_shown(TtsEngine::VoxCpm), 15);
+        assert_eq!(history_shown(TtsEngine::CosyVoice3), 15);
     }
 
     #[test]

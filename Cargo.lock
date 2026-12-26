@@ -8034,6 +8034,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-cosyvoice3"
+version = "0.14.0"
+dependencies = [
+ "half",
+ "hound",
+ "rand 0.9.5",
+ "realfft",
+ "rubato",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "symphonia 0.5.5",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+ "typed-builder",
+ "unicode-normalization",
+ "uuid",
+ "winnow",
+]
+
+[[package]]
 name = "tensa-cpu"
 version = "0.14.0"
 dependencies = [
@@ -8561,6 +8589,7 @@ dependencies = [
  "tensa-ace-music",
  "tensa-cohere-asr",
  "tensa-core",
+ "tensa-cosyvoice3",
  "tensa-embedding-gemma2",
  "tensa-fish-realtime",
  "tensa-flux-schnell",

@@ -699,6 +699,191 @@ async fn handle_audio_speech(
         return resp;
     }
 
+    #[cfg(feature = "cosyvoice3")]
+    if let Some(loaded_cv3) = lease.downcast_ref::<crate::cosyvoice3::LoadedCosyVoice3>() {
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let handle = loaded_cv3.handle();
+        let voice_id = req
+            .voice
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let instruct = req
+            .instruct
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let sampling = req.top_k.map(|k| {
+            let mut s = tensa_cosyvoice3::config::SamplingConfig::default();
+            s.top_k = (k as usize).clamp(1, 256);
+            s
+        });
+        let mut ref_audio_bytes = ref_wav.or(prompt_wav);
+        let mut prompt_text = req.prompt_text.clone();
+        if ref_audio_bytes.is_none()
+            && let Some(ref vid) = voice_id
+            && let Some((wav, saved_prompt)) =
+                crate::cosyvoice3::load_voice_store_fallback(vid).await
+        {
+            ref_audio_bytes = Some(wav);
+            if prompt_text.is_none() {
+                prompt_text = saved_prompt;
+            }
+        }
+        let cv3_req = tensa_cosyvoice3::SynthesisRequest {
+            text: text.to_owned(),
+            voice_id,
+            ref_audio_bytes,
+            prompt_text,
+            instruct: instruct.clone(),
+            sampling,
+            seed: req.seed.unwrap_or(1986),
+        };
+        let sample_rate = handle.sample_rate();
+
+        if req.stream {
+            let cancel = Arc::new(AtomicBool::new(false));
+            let stream_rx = match handle.synthesize_stream(cv3_req, Arc::clone(&cancel)).await {
+                Ok(rx) => rx,
+                Err(err) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err),
+            };
+            let cancel_guard = CancelOnDrop(cancel);
+            let byte_stream = futures_util::stream::unfold(
+                (stream_rx, Some(lease), cancel_guard),
+                |(mut rx, lease_guard, cancel_guard)| async move {
+                    match rx.recv().await {
+                        Some(tensa_cosyvoice3::StreamEvent::Chunk(chunk)) => {
+                            let bytes = f32_pcm_to_s16le(&chunk.samples);
+                            Some((
+                                Ok::<_, std::io::Error>(bytes),
+                                (rx, lease_guard, cancel_guard),
+                            ))
+                        }
+                        Some(tensa_cosyvoice3::StreamEvent::Error(err)) => {
+                            drop(lease_guard);
+                            Some((Err(std::io::Error::other(err)), (rx, None, cancel_guard)))
+                        }
+                        Some(tensa_cosyvoice3::StreamEvent::Done(_)) | None => {
+                            drop(lease_guard);
+                            None
+                        }
+                        Some(_) => Some((
+                            Ok::<_, std::io::Error>(Vec::new()),
+                            (rx, lease_guard, cancel_guard),
+                        )),
+                    }
+                },
+            )
+            .boxed();
+
+            let mut resp = Response::new(Body::from_stream(byte_stream));
+            if let Ok(ct) = HeaderValue::from_str(&format!(
+                "audio/pcm; rate={sample_rate}; channels=1; format=s16le"
+            )) {
+                resp.headers_mut().insert(header::CONTENT_TYPE, ct);
+            }
+            if let Ok(sr) = HeaderValue::from_str(&sample_rate.to_string()) {
+                resp.headers_mut().insert("x-audio-sample-rate", sr);
+            }
+            return resp;
+        }
+
+        let format = req.response_format.trim().to_ascii_lowercase();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+        let outcome =
+            match crate::cosyvoice3::synthesize_cosyvoice3(&handle, cv3_req, &format, cancel).await
+            {
+                Ok(out) => out,
+                Err(crate::cosyvoice3::CosyVoice3HttpError::BadRequest(err)) => {
+                    return api_error(StatusCode::BAD_REQUEST, "tts_failed", err);
+                }
+                Err(crate::cosyvoice3::CosyVoice3HttpError::Internal(err)) => {
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err);
+                }
+            };
+        let peak_mb = loaded_cv3.memory_bytes() / (1024 * 1024);
+        drop(lease);
+
+        let artifact_id = if outcome.ext == "wav" && req.save_artifact.unwrap_or(true) {
+            let preview: String = text.chars().take(120).collect();
+            let meta_json = serde_json::json!({
+                "engine": "cosyvoice3",
+                "voice": req.voice,
+                "instruct": instruct,
+                "sampleRate": outcome.sample_rate,
+                "durationMs": outcome.duration_ms,
+                "elapsedMs": outcome.elapsed_ms,
+                "rtf": outcome.rtf,
+                "speechTokens": outcome.speech_tokens,
+            });
+            state
+                .artifacts
+                .put_bytes_with_metadata(
+                    ModelCapability::Tts,
+                    &model_id,
+                    outcome.content_type,
+                    outcome.ext,
+                    &preview,
+                    &outcome.payload,
+                    Some(meta_json),
+                )
+                .await
+                .ok()
+                .map(|meta| meta.id)
+        } else {
+            None
+        };
+
+        let mut resp = (
+            [(header::CONTENT_TYPE, outcome.content_type)],
+            outcome.payload,
+        )
+            .into_response();
+        if let Ok(sr) = HeaderValue::from_str(&outcome.sample_rate.to_string()) {
+            resp.headers_mut().insert("x-audio-sample-rate", sr);
+        }
+        if let Ok(dur) = HeaderValue::from_str(&outcome.duration_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-duration-ms", dur);
+        }
+        if let Ok(elapsed) = HeaderValue::from_str(&outcome.elapsed_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-elapsed-ms", elapsed);
+        }
+        if let Ok(rtf) = HeaderValue::from_str(&format!("{:.3}", outcome.rtf)) {
+            resp.headers_mut().insert("x-cosyvoice3-rtf", rtf);
+        }
+        #[allow(clippy::cast_precision_loss)]
+        if let Ok(dur_s) =
+            HeaderValue::from_str(&format!("{:.2}", outcome.duration_ms as f64 / 1000.0))
+        {
+            resp.headers_mut()
+                .insert("x-cosyvoice3-duration-secs", dur_s);
+        }
+        if let Ok(toks) = HeaderValue::from_str(&outcome.speech_tokens.to_string()) {
+            resp.headers_mut().insert("x-cosyvoice3-tokens", toks);
+        }
+        if peak_mb > 0
+            && let Ok(peak) = HeaderValue::from_str(&peak_mb.to_string())
+        {
+            resp.headers_mut()
+                .insert("x-cosyvoice3-peak-memory-mb", peak);
+        }
+        if let Some(id) = artifact_id
+            && let Ok(val) = HeaderValue::from_str(&id)
+        {
+            resp.headers_mut().insert("x-tensa-artifact-id", val);
+        }
+        return resp;
+    }
+
     let _ = emo_wav;
     if !(0.5..=2.0).contains(&req.speed) {
         return api_error(
@@ -1838,7 +2023,17 @@ async fn handle_delete_voice(AxumPath(raw_name): AxumPath<String>) -> Response {
         })?;
         store
             .delete(&name)
-            .map_err(|err| (StatusCode::NOT_FOUND, "voice_not_found", err.to_string()))
+            .map_err(|err| (StatusCode::NOT_FOUND, "voice_not_found", err.to_string()))?;
+        #[cfg(feature = "cosyvoice3")]
+        {
+            let cv3_file = crate::cosyvoice3::default_voices_dir()
+                .join(format!("{}.cv3_voice", name.as_str()));
+            if cv3_file.is_file() {
+                #[allow(clippy::disallowed_methods)]
+                let _ = std::fs::remove_file(cv3_file);
+            }
+        }
+        Ok(())
     })
     .await
     {

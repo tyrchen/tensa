@@ -169,3 +169,63 @@ impl IndexTts {
         Ok(reg)
     }
 }
+
+#[cfg(feature = "cosyvoice3")]
+checkpoint! {
+    /// Fun-CosyVoice 3.0 low-latency 24 kHz TTS and bi-streaming synthesis (`clade:DES-526`).
+    CosyVoice3 { voices_dir: Option<PathBuf> = None }
+}
+
+#[cfg(feature = "cosyvoice3")]
+impl CosyVoice3 {
+    /// Sets the local `.cv3_voice` voice profile cache directory.
+    pub fn voices_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.voices_dir = Some(dir.into());
+        self
+    }
+
+    fn check(&self) -> Result<(), HostError> {
+        self.source.validate(&["config.json", "tokenizer.json"])?;
+        let has_canonical = self.source.dir.join("llm.safetensors").is_file()
+            && self.source.dir.join("flow.safetensors").is_file()
+            && self.source.dir.join("hift.safetensors").is_file()
+            && self.source.dir.join("campplus.safetensors").is_file()
+            && self
+                .source
+                .dir
+                .join("speech_tokenizer_v3.safetensors")
+                .is_file();
+        let has_mlx = self.source.dir.join("model.safetensors").is_file();
+        if !has_canonical && !has_mlx {
+            return Err(self.source.invalid(
+                "CosyVoice3 directory must contain either canonical \
+                 llm/flow/hift/campplus/speech_tokenizer_v3 safetensors or model.safetensors",
+            ));
+        }
+        Ok(())
+    }
+
+    fn install(
+        &self,
+        ctx: &mut HostRegistrationContext<'_>,
+    ) -> Result<AdapterRegistration, HostError> {
+        let dir_str = self.source.dir.to_string_lossy();
+        let mib = if dir_str.contains("4bit") {
+            850
+        } else if dir_str.contains("8bit") {
+            1200
+        } else {
+            1800
+        };
+        let loader = crate::cosyvoice3::CosyVoice3Loader::new(
+            ctx.backend.device(),
+            self.source.dir.clone(),
+            self.voices_dir.clone(),
+        );
+        let mut reg =
+            self.source
+                .register(ctx, "cosyvoice3", ModelCapability::Tts, mib << 20, loader)?;
+        reg.v1_router = managed::mount_once(ctx, "tts", crate::tts::build_tts_v1_router);
+        Ok(reg)
+    }
+}

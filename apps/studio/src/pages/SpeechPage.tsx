@@ -1,6 +1,7 @@
-import { AudioLines, Sparkles } from "lucide-react";
+import { AudioLines, Sparkles, Waves } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ModelSnapshot } from "../runtimeApi";
+import { CosyVoice3Workbench } from "./speech/CosyVoice3Workbench";
 import { IndexTtsWorkbench, type IndexTtsVoiceDto } from "./speech/IndexTtsWorkbench";
 import {
   type SavedVoxVoice,
@@ -13,7 +14,7 @@ interface SpeechPageProps {
   onModelActivity: () => void;
 }
 
-type SpeechEngine = "voxcpm2" | "indextts";
+type SpeechEngine = "voxcpm2" | "cosyvoice3" | "indextts";
 
 export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
   const [engine, setEngine] = useState<SpeechEngine>("voxcpm2");
@@ -25,18 +26,41 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
     () => models.filter((m) => m.descriptor.capabilities.includes("tts")),
     [models],
   );
-  const voxModel = useMemo(
+  const cv3Model = useMemo(
     () =>
-      ttsModels.find((m) => !m.descriptor.id.toLowerCase().includes("indextts"))
-        ?.descriptor.id,
+      ttsModels.find(
+        (m) =>
+          m.descriptor.family === "cosyvoice3" ||
+          m.descriptor.id.toLowerCase().includes("cosyvoice"),
+      )?.descriptor.id,
     [ttsModels],
   );
   const ittsModel = useMemo(
     () =>
-      ttsModels.find((m) => m.descriptor.id.toLowerCase().includes("indextts"))
-        ?.descriptor.id,
+      ttsModels.find(
+        (m) =>
+          m.descriptor.family === "index-tts" ||
+          m.descriptor.id.toLowerCase().includes("indextts"),
+      )?.descriptor.id,
     [ttsModels],
   );
+  const voxModel = useMemo(
+    () =>
+      ttsModels.find(
+        (m) =>
+          m.descriptor.family !== "cosyvoice3" &&
+          m.descriptor.family !== "index-tts" &&
+          !m.descriptor.id.toLowerCase().includes("cosyvoice") &&
+          !m.descriptor.id.toLowerCase().includes("indextts"),
+      )?.descriptor.id,
+    [ttsModels],
+  );
+
+  useEffect(() => {
+    if (!voxModel && cv3Model && engine === "voxcpm2") {
+      setEngine("cosyvoice3");
+    }
+  }, [voxModel, cv3Model, engine]);
 
   const refreshVoices = useCallback(async () => {
     try {
@@ -74,7 +98,9 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
             <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
               {engine === "voxcpm2"
                 ? "VoxCPM2 · 48 kHz streaming TTS, 3-step voice cloning & LoRA recording studio"
-                : "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek pacing & live streaming audition"}
+                : engine === "cosyvoice3"
+                  ? "Fun-CosyVoice 3.0 · Native 24 kHz bi-streaming, dialect/instruct control & RL post-trained LM"
+                  : "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek pacing & live streaming audition"}
             </p>
           </div>
         </div>
@@ -99,6 +125,23 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
           </button>
           <button
             type="button"
+            onClick={() => setEngine("cosyvoice3")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+              engine === "cosyvoice3"
+                ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                : "text-[#6B6A64] dark:text-[#9E9C94]"
+            }`}
+          >
+            <Waves className="h-3.5 w-3.5" />
+            CosyVoice3
+            {cv3Model && (
+              <span className="hidden font-mono text-[10px] opacity-65 sm:inline">
+                ({cv3Model})
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             onClick={() => setEngine("indextts")}
             className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
               engine === "indextts"
@@ -117,11 +160,19 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
         </div>
       </div>
 
-      {/* Keep both speech engines mounted once visited so switching doesn't drop drafts */}
+      {/* Keep speech engines mounted once visited so switching doesn't drop drafts */}
       <div className={engine === "voxcpm2" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
         <VoxCpmWorkbench
           modelId={voxModel}
           presets={presets}
+          savedVoices={savedVoices}
+          onRefreshVoices={refreshVoices}
+          onModelActivity={onModelActivity}
+        />
+      </div>
+      <div className={engine === "cosyvoice3" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
+        <CosyVoice3Workbench
+          modelId={cv3Model}
           savedVoices={savedVoices}
           onRefreshVoices={refreshVoices}
           onModelActivity={onModelActivity}

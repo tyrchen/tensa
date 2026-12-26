@@ -12,6 +12,8 @@ pub mod asr;
 pub mod causal_lm;
 #[cfg(any(feature = "qwen4", feature = "gemma4", feature = "train"))]
 pub mod chat_bridges;
+#[cfg(feature = "cosyvoice3")]
+pub mod cosyvoice3;
 #[cfg(feature = "decide")]
 pub mod decide;
 pub mod detectors;

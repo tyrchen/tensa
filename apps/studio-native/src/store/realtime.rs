@@ -283,10 +283,17 @@ pub fn start_call() {
         state.call = CallState::Connecting;
         state.live_transcript.clear();
     });
+    let talker_label = talker_model().map_or("CosyVoice3 / VoxCPM2", |model| {
+        if model.descriptor.family == "cosyvoice3" {
+            "CosyVoice3"
+        } else {
+            "VoxCPM2"
+        }
+    });
     note(
         EventKind::System,
         "Connecting",
-        "Opening WS /v1/realtime (ATD + Thinker + VoxCPM2)...",
+        format!("Opening WS /v1/realtime (ATD + Thinker + {talker_label})..."),
     );
     let (tx, rx) = mpsc::channel::<Command>(8);
     if let Ok(mut commands) = COMMANDS.lock() {
@@ -413,6 +420,27 @@ pub fn model_of(family: &str) -> Option<store::ModelSnapshot> {
             .models
             .iter()
             .find(|model| model.descriptor.family == family)
+            .cloned()
+    })
+}
+
+/// Returns the active streaming Talker model (`cosyvoice3` or `voxcpm`), preferring one that is
+/// already ready.
+#[must_use]
+pub fn talker_model() -> Option<store::ModelSnapshot> {
+    store::runtime().with(|state| {
+        state
+            .models
+            .iter()
+            .find(|model| {
+                matches!(model.descriptor.family.as_str(), "cosyvoice3" | "voxcpm")
+                    && model.state == crate::api::dto::ModelState::Ready
+            })
+            .or_else(|| {
+                state.models.iter().find(|model| {
+                    matches!(model.descriptor.family.as_str(), "cosyvoice3" | "voxcpm")
+                })
+            })
             .cloned()
     })
 }

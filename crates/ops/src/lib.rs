@@ -30,13 +30,19 @@ pub mod vision_implicit;
 pub mod vision_train;
 
 pub use audio::{
-    AudioAdamWParams, AudioGemmParams, AudioInferBiasActParams, AudioInferConvReorderParams,
-    AudioInferGemmParams, AudioInferIm2ColParams, AudioInferNormParams,
-    AudioInferPosEmbChunkParams, AudioInferWindowedMhaParams, AudioRopeParams, AudioSdpaParams,
-    Conv1dDwParams, ElemParams, EmbedDomParams, GradScaleParams, Im2Col1dParams, Im2Col2dParams,
-    ImplicitConv2dParams, Layout4dParams, LengthRegParams, MelCropParams, NormParams, Pad1dParams,
-    ParamNormParams, PowerSpecParams, ResScaleParams, SharedAudioInferOps, SharedAudioOps,
-    SpecLossParams, SplitKGemmParams, StftParams, VocosHeadParams, WeightNormParams,
+    AudioAdamWParams, AudioGemmParams, AudioInferAdaLnZeroParams, AudioInferAddCtParams,
+    AudioInferBiasActParams, AudioInferBtdBctParams, AudioInferCacheExtractParams,
+    AudioInferCausalConv1dParams, AudioInferCfgEulerParams, AudioInferChunkCausalSdpaParams,
+    AudioInferConvReorderParams, AudioInferDitPackParams, AudioInferDitQkvRopeParams,
+    AudioInferElemActParams, AudioInferGemmParams, AudioInferIm2ColParams, AudioInferNormParams,
+    AudioInferNsfSineParams, AudioInferPosEmbChunkParams, AudioInferSnakeParams,
+    AudioInferStridedConv1dParams, AudioInferUpsampleParams, AudioInferWindowedMhaParams,
+    AudioRopeParams, AudioSdpaParams, CAMP_EMB_DIM, CAMP_FEAT_DIM, CampPlus, CampPlusFbank,
+    CampTensor, Conv1dDwParams, ElemParams, EmbedDomParams, GradScaleParams, Im2Col1dParams,
+    Im2Col2dParams, ImplicitConv2dParams, Layout4dParams, LengthRegParams, MelCropParams,
+    NormParams, Pad1dParams, ParamNormParams, PowerSpecParams, ResScaleParams, SharedAudioInferOps,
+    SharedAudioOps, SpecLossParams, SplitKGemmParams, StftParams, VocosHeadParams,
+    WeightNormParams, campplus_fbank,
 };
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
 #[cfg(feature = "cpu")]

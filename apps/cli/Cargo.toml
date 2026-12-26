@@ -19,7 +19,7 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "cosyvoice3", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
     "tensa-server-builtins/gemma4",
 ]
@@ -37,6 +37,10 @@ indextts = [
     "tts",
     "dep:tensa-index-tts",
     "tensa-server-builtins/indextts",
+]
+cosyvoice3 = [
+    "tts",
+    "tensa-server-builtins/cosyvoice3",
 ]
 music = [
     "tensa-server-builtins/music",
