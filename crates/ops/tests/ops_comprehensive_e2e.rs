@@ -544,6 +544,7 @@ fn test_gemm_bf16_nn_prime_dims_portable_and_nax_cpu_metal() -> Result<()> {
         )?;
         batch.commit_and_wait()?;
         let cpu_y = bf16_to_f32(&by.to_vec::<bf16>()?);
+        assert_all_finite(&format!("cpu_nn_{m}x{k}x{n}"), &cpu_y);
 
         #[cfg(target_os = "macos")]
         {
@@ -607,6 +608,7 @@ fn test_gemm_bf16_tn_f32_prime_dims_cpu_metal() -> Result<()> {
         )?;
         batch.commit_and_wait()?;
         let cpu_c = bc.to_vec::<f32>()?;
+        assert_all_finite(&format!("cpu_tn_{m}x{k}x{n}"), &cpu_c);
 
         #[cfg(target_os = "macos")]
         {
@@ -995,6 +997,7 @@ fn test_rmsnorm_bf16_fwd_prime_widths_cpu_metal() -> Result<()> {
         cpu_ops.rmsnorm_bf16(&mut batch, bx.view(), bw.view(), by.view(), rows, d, eps)?;
         batch.commit_and_wait()?;
         let cpu_y = bf16_to_f32(&by.to_vec::<bf16>()?);
+        assert_all_finite(&format!("cpu_rmsnorm_fwd_{rows}x{d}"), &cpu_y);
 
         #[cfg(target_os = "macos")]
         {
@@ -1074,6 +1077,8 @@ fn test_rmsnorm_bf16_bwd_dx_and_dw_prime_widths_cpu_metal() -> Result<()> {
                 Ok((bf16_to_f32(&bdx.to_vec::<bf16>()?), bdw.to_vec::<f32>()?))
             };
         let (cpu_dx, cpu_dw) = run_bwd(cpu, cpu_ops)?;
+        assert_all_finite(&format!("cpu_rmsnorm_dx_{rows}x{d}"), &cpu_dx);
+        assert_all_finite(&format!("cpu_rmsnorm_dw_{rows}x{d}"), &cpu_dw);
 
         #[cfg(target_os = "macos")]
         {
@@ -1627,6 +1632,7 @@ fn test_rope_bf16_fwd_bwd_prime_seqlen_and_odd_heads_cpu_metal() -> Result<()> {
                 ))
             };
         let (cpu_y, cpu_roundtrip) = run_rope(cpu, cpu_ops)?;
+        assert_all_finite(&format!("cpu_rope_y_{s}x{heads}x{hd}"), &cpu_y);
         // Orthogonality: rope_bwd(rope_fwd(x)) == x
         assert_close(
             &format!("rope_roundtrip_{s}x{heads}x{hd}"),
@@ -1789,6 +1795,9 @@ fn test_sdpa_causal_bf16_mha_prime_seqlens_cpu_metal() -> Result<()> {
             0,
         )?;
         assert_all_finite("cpu_sdpa_o", &co);
+        assert_all_finite("cpu_sdpa_dq", &cdq);
+        assert_all_finite("cpu_sdpa_dk", &cdk);
+        assert_all_finite("cpu_sdpa_dv", &cdv);
 
         #[cfg(target_os = "macos")]
         {
@@ -1845,6 +1854,9 @@ fn test_sdpa_causal_bf16_gqa_prime_seqlens_cpu_metal() -> Result<()> {
             0,
         )?;
         assert_all_finite("cpu_gqa_o", &co);
+        assert_all_finite("cpu_gqa_dq", &cdq);
+        assert_all_finite("cpu_gqa_dk", &cdk);
+        assert_all_finite("cpu_gqa_dv", &cdv);
 
         #[cfg(target_os = "macos")]
         {
@@ -1901,6 +1913,9 @@ fn test_sdpa_causal_bf16_mqa_prime_seqlens_cpu_metal() -> Result<()> {
             0,
         )?;
         assert_all_finite("cpu_mqa_o", &co);
+        assert_all_finite("cpu_mqa_dq", &cdq);
+        assert_all_finite("cpu_mqa_dk", &cdk);
+        assert_all_finite("cpu_mqa_dv", &cdv);
 
         #[cfg(target_os = "macos")]
         {
@@ -1952,6 +1967,9 @@ fn test_sdpa_bwd_noncausal_full_bidir_gqa_prime_seqlen_cpu_metal() -> Result<()>
             SdpaMaskMode::FullBidir,
             0,
         )?;
+        assert_all_finite("cpu_full_bidir_dq", &cdq);
+        assert_all_finite("cpu_full_bidir_dk", &cdk);
+        assert_all_finite("cpu_full_bidir_dv", &cdv);
 
         #[cfg(target_os = "macos")]
         {
@@ -2006,6 +2024,9 @@ fn test_sdpa_bwd_sliding_causal_and_prefix_bidir_cpu_metal() -> Result<()> {
             mode,
             param,
         )?;
+        assert_all_finite("cpu_mode_dq", &cdq);
+        assert_all_finite("cpu_mode_dk", &cdk);
+        assert_all_finite("cpu_mode_dv", &cdv);
         #[cfg(target_os = "macos")]
         {
             let (_, mdq, mdk, mdv) = run_sdpa_causal_fwd_and_bwd(
@@ -2158,6 +2179,8 @@ fn test_sdpa_bwd_kv_sharing_accumulate_kv_flag_cpu_metal() -> Result<()> {
             Ok((bdk_acc.to_vec::<f32>()?, bdv_acc.to_vec::<f32>()?))
         };
     let (cdk_acc, cdv_acc) = run_accum(cpu, cpu_ops)?;
+    assert_all_finite("cpu_accum_dk_out", &cdk_acc);
+    assert_all_finite("cpu_accum_dv_out", &cdv_acc);
 
     #[cfg(target_os = "macos")]
     {
@@ -2377,6 +2400,8 @@ fn test_sdpa_decode_q_len1_with_q_pos_offset_cpu_metal() -> Result<()> {
     batch.commit_and_wait()?;
     let cpu_o = bf16_to_f32(&bo.to_vec::<bf16>()?);
     let cpu_lse = blse.to_vec::<f32>()?;
+    assert_all_finite("cpu_decode_sdpa_o", &cpu_o);
+    assert_all_finite("cpu_decode_sdpa_lse", &cpu_lse);
 
     #[cfg(target_os = "macos")]
     {

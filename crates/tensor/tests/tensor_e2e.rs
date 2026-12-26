@@ -1033,6 +1033,12 @@ fn test_elementwise_cpu_vs_metal_parity_across_noncontiguous_and_broadcast() -> 
         ])
     };
     let cpu_outs = run(cpu)?;
+    ensure!(
+        cpu_outs.len() == 6
+            && cpu_outs
+                .iter()
+                .all(|v| v.len() == 48 && v.iter().all(|x| x.is_finite()))
+    );
 
     #[cfg(target_os = "macos")]
     {
