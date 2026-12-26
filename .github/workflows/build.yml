@@ -150,12 +150,9 @@ jobs:
           -p tensa
           -p tensa-runtime
           -p tensa-server
+          -p tensa-server-builtins
           -p tensa-cli
-          -p wan-core
-          -p wan-dit
-          -p wan-umt5
-          -p wan-vae
-          -p wan-pipeline
+          -p tensa-wan
           --features cuda
           --all-targets
           -- -D warnings
@@ -178,19 +175,20 @@ jobs:
           -p tensa-runtime
           -p tensa-lm-train
           -p tensa-server
+          -p tensa-server-builtins
           -p tensa-cli
-          -p qwen4-rs-core
+          -p tensa-qwen4
           -p qwen4-rs-reference
-          -p qwen4-rs-tokenizer
-          && cargo nextest run --features cuda -p qwen4-rs-backend --lib
+          && cargo nextest run --features cuda -p tensa-qwen4-backend --lib
       - name: Execute doc tests
         run: >-
           cargo test
           --features cuda
           -p tensa-core
           -p tensa-runtime
-          -p qwen4-rs-core
-          -p qwen4-rs-backend
+          -p tensa-server
+          -p tensa-qwen4
+          -p tensa-qwen4-backend
           -p qwen4-rs-reference
           --doc
 
