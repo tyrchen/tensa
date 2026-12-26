@@ -108,7 +108,8 @@ static __device__ __forceinline__ void embed_lookup_impl(
         uint bit_off = d * 6u;
         ulong byte_off = static_cast<ulong>(tok) * row_bytes + (bit_off >> 3);
         uint bit_in_byte = bit_off & 7u;
-        uint word = static_cast<uint>(w_q[byte_off]) | (static_cast<uint>(w_q[byte_off + 1ull]) << 8);
+        uint hi = (bit_in_byte > 2u) ? static_cast<uint>(w_q[byte_off + 1ull]) : 0u;
+        uint word = static_cast<uint>(w_q[byte_off]) | (hi << 8);
         q = static_cast<float>((word >> bit_in_byte) & 0x3Fu);
     } else {
         q = static_cast<float>(w_q[static_cast<ulong>(tok) * static_cast<ulong>(p.hidden) + d]);

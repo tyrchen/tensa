@@ -27,12 +27,22 @@ impl<B: Backend> SharedInferOps<B> {
         if params.m == 0 || params.hidden == 0 {
             return Ok(());
         }
-        if params.g == 0 || !params.hidden.is_multiple_of(params.g) || params.vocab_size == 0 {
+        let hidden_aligned = match bits {
+            4 => params.hidden.is_multiple_of(2),
+            6 => params.hidden.is_multiple_of(4),
+            8 => true,
+            _ => false,
+        };
+        if params.g == 0
+            || !params.hidden.is_multiple_of(params.g)
+            || params.vocab_size == 0
+            || !hidden_aligned
+        {
             return Err(BackendError::InvalidArgs {
                 kernel: "SharedInferOps::embed_lookup_quant",
                 reason: format!(
-                    "invalid embed geometry: hidden={}, g={}, vocab_size={}",
-                    params.hidden, params.g, params.vocab_size
+                    "invalid embed geometry: bits={}, hidden={}, g={}, vocab_size={}",
+                    bits, params.hidden, params.g, params.vocab_size
                 ),
             });
         }
@@ -333,14 +343,15 @@ impl<B: Backend> SharedInferOps<B> {
             });
         }
         if params.g == 0
-            || !params.g.is_multiple_of(8)
+            || !params.g.is_multiple_of(16)
             || !params.k.is_multiple_of(params.g)
             || (fused_gate_up && !params.n.is_multiple_of(2))
         {
             return Err(BackendError::InvalidArgs {
                 kernel,
                 reason: format!(
-                    "invalid quant geometry: m={}, n={}, k={}, g={}",
+                    "invalid quant geometry (g must be a non-zero multiple of 16 dividing k): \
+                     m={}, n={}, k={}, g={}",
                     params.m, params.n, params.k, params.g
                 ),
             });

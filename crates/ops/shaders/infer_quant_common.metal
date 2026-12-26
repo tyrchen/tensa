@@ -120,7 +120,8 @@ inline void infer_embed_lookup_impl(
         uint bit_off = d * 6u;
         size_t byte_off = size_t(tok) * row_bytes + (bit_off >> 3);
         uint bit_in_byte = bit_off & 7u;
-        uint word = uint(w_q[byte_off]) | (uint(w_q[byte_off + 1u]) << 8);
+        uint hi = (bit_in_byte > 2u) ? uint(w_q[byte_off + 1u]) : 0u;
+        uint word = uint(w_q[byte_off]) | (hi << 8);
         q = float((word >> bit_in_byte) & 0x3Fu);
     } else {
         q = float(w_q[size_t(tok) * size_t(p.hidden) + d]);

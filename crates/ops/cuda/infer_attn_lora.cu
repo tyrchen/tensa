@@ -492,10 +492,15 @@ static __device__ __forceinline__ void argmax_lse_stage1_impl(
 
     for (uint i = block * 256u + tid; i < p.N; i += stride) {
         float v = static_cast<float>(row[i]);
+        if (v == -INFINITY) {
+            continue;
+        }
         if (v > best_v || (v == best_v && i < best_i)) {
             if (best_v != -INFINITY) {
                 float diff = best_v - v;
                 sum_e = (diff > -18.0f) ? (sum_e * expf(diff)) : 0.0f;
+            } else {
+                sum_e = 0.0f;
             }
             best_v = v;
             best_i = i;

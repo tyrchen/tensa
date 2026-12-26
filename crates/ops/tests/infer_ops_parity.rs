@@ -361,6 +361,30 @@ mod gpu_parity {
                 );
             }
         }
+
+        // Reject non-16-aligned group sizes (e.g. G=24) that would cross 16-weight chunk
+        // boundaries.
+        {
+            let dummy = dev.alloc_buffer(64, Placement::Device)?;
+            let mut batch = dev.begin_batch()?;
+            let err = ops.linear_affine(
+                &mut batch,
+                dummy.view(),
+                dummy.view(),
+                dummy.view(),
+                dummy.view(),
+                dummy.view(),
+                4,
+                InferQuantParams {
+                    m: 1,
+                    n: 16,
+                    k: 48,
+                    g: 24,
+                    add_residual: 0,
+                },
+            );
+            assert!(err.is_err(), "G=24 must be rejected by linear_affine");
+        }
         Ok(())
     }
 
@@ -934,6 +958,43 @@ mod gpu_parity {
             }
             assert_eq!(ids[1], 100, "tie-break must select lowest index");
             assert_eq!(ids[2], 3333, "sparse bias must win argmax");
+        }
+
+        // 6. Masked -INFINITY logits before finite logits in argmax_lse_two_stage: first 256
+        //    entries = -INFINITY, remaining 256 entries = 0.0 -> best_id=256, lp=-ln(256).
+        {
+            let mut masked = vec![f32::NEG_INFINITY; 256];
+            masked.extend(std::iter::repeat_n(0.0f32, 256));
+            let logits_buf = dev.device_buffer_from_slice(&encode_acts(&masked, dtype))?;
+            let p_vals = dev.alloc_buffer(4, Placement::Device)?;
+            let p_idxs = dev.alloc_buffer(4, Placement::Device)?;
+            let p_sums = dev.alloc_buffer(4, Placement::Device)?;
+            let out_ids = dev.alloc_buffer(4, Placement::Host)?;
+            let out_lps = dev.alloc_buffer(4, Placement::Host)?;
+            let mut batch = dev.begin_batch()?;
+            ops.argmax_lse_two_stage(
+                &mut batch,
+                logits_buf.view(),
+                p_vals.view(),
+                p_idxs.view(),
+                p_sums.view(),
+                out_ids.view(),
+                out_lps.view(),
+                InferArgmaxParams {
+                    m: 1,
+                    n: 512,
+                    num_blocks: 1,
+                },
+            )?;
+            batch.commit_and_wait()?;
+            let id = u32::from_le_bytes(out_ids.as_bytes()?.as_chunks::<4>().0[0]);
+            let lp = f32::from_le_bytes(out_lps.as_bytes()?.as_chunks::<4>().0[0]);
+            let want_lp = -(256.0_f32.ln());
+            assert_eq!(id, 256, "masked_argmax_lse_{dtype:?}: wrong argmax");
+            assert!(
+                (lp - want_lp).abs() < 1e-4,
+                "masked_argmax_lse_{dtype:?}: got {lp}, want {want_lp}"
+            );
         }
         Ok(())
     }
