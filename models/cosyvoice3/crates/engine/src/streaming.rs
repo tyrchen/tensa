@@ -1,0 +1,627 @@
+//! Strongly-typed bidirectional streaming session state machine (`Ready -> Streaming -> Draining
+//! -> Closed`) implementing `mix_ratio = [5, 15]` text-in / 24 kHz PCM-out interleaving and full
+//! 8-dimension lifecycle closure (`clade:DES-526` §2.2, §6.1, §6.2).
+#![forbid(unsafe_code)]
+
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Instant,
+};
+
+use rand::{SeedableRng as _, rngs::StdRng};
+use uuid::Uuid;
+
+use crate::{
+    config::SamplingConfig,
+    engine::{CosyVoice3Engine, SynthesisStats},
+    error::{CosyVoice3Error, Result},
+    frontend::{
+        ENDOFPROMPT_MARKER, PromptTemplate, ValidatedInstruct, ValidatedText, normalize_text,
+    },
+    hift::HiFtStreamState,
+    lm::{HARD_MAX_SPEECH_TOKENS, LmKvCache, ras_sampling},
+    voice_cache::VoiceProfile,
+};
+
+/// Unique per-session identifier preventing cross-session state bleed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SessionId(Uuid);
+
+impl SessionId {
+    /// Generates a fresh random [`SessionId`].
+    #[must_use]
+    pub fn generate() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
+/// Terminal reason explaining why a streaming session entered [`SessionPhase::Closed`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CloseReason {
+    /// Session drained cleanly through `finish()`.
+    Completed,
+    /// Aborted by caller cancellation or barge-in.
+    Cancelled,
+    /// Aborted because downstream consumer stopped or timed out.
+    SlowConsumer,
+    /// Aborted on protocol/input error.
+    Error,
+}
+
+/// High-level observable phase of [`BiStreamSession`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SessionPhase {
+    /// Prefilled system + voice prompt, awaiting first text delta.
+    Ready,
+    /// Actively interleaving incoming text deltas with 24 kHz PCM output chunks.
+    Streaming,
+    /// End-of-text received; draining residual tokens, lookahead, and HiFT tail.
+    Draining,
+    /// Terminal state: all KV, token-ring, and HiFT buffers are cleared.
+    Closed(CloseReason),
+}
+
+/// Native 24 kHz mono PCM audio chunk emitted during streaming synthesis.
+#[derive(Debug, Clone)]
+pub struct AudioChunk {
+    /// Zero-based monotonically increasing chunk index within the session.
+    pub chunk_index: usize,
+    /// Output sample rate (`24_000` Hz).
+    pub sample_rate: u32,
+    /// Mono `f32` PCM samples clamped to `[-audio_limit, audio_limit]`.
+    pub samples: Vec<f32>,
+    /// `true` on the final drained chunk of the utterance.
+    pub is_final: bool,
+}
+
+/// Streaming events delivered to async HTTP/WS/Realtime consumers.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum StreamEvent {
+    /// Incremental 24 kHz PCM chunk.
+    Chunk(AudioChunk),
+    /// Utterance completed with telemetry.
+    Done(SynthesisStats),
+    /// Terminal synthesis error.
+    Error(String),
+}
+
+/// Active mutable buffers owned exclusively by a non-closed session.
+#[derive(Debug)]
+struct ActiveState {
+    profile: VoiceProfile,
+    sampling: SamplingConfig,
+    kv: LmKvCache,
+    hift_state: HiFtStreamState,
+    rng: StdRng,
+    /// Pending prompt embedding prefix before first LM step (`[sos, prompt[..=eop]]`).
+    lm_input: Vec<f32>,
+    /// Remaining unconsumed text token embeddings queued for `mix_ratio[0]` chunks.
+    text_cache: Vec<f32>,
+    /// Remaining prompt speech token embeddings interleaved during ZeroShot warmup.
+    prompt_speech_rem: Vec<u32>,
+    /// All speech tokens emitted so far (including `fill_token` markers for `next_fill_index`).
+    raw_out_tokens: Vec<u32>,
+    /// Clean speech tokens (`< speech_token_size`) fed into DiT.
+    speech_tokens: Vec<u32>,
+    /// Number of speech tokens already synthesized and emitted as audio chunks.
+    emitted_tokens: usize,
+    /// Next step index that forces a `fill_token` when text streaming is active.
+    next_fill_index: usize,
+    /// Total text tokens received from caller deltas (for min/max ratio bounds).
+    total_text_tokens: usize,
+    /// Output chunk counter.
+    chunk_index: usize,
+    /// Total PCM samples emitted across all chunks.
+    total_samples: usize,
+    /// Whether the LM hit the circuit breaker limit.
+    truncated: bool,
+    /// Wall-clock start timestamp for TTFA & RTF telemetry.
+    started_at: Instant,
+}
+
+impl ActiveState {
+    fn clear_buffers(&mut self) {
+        self.kv.reset();
+        self.hift_state.reset();
+        self.lm_input.clear();
+        self.text_cache.clear();
+        self.prompt_speech_rem.clear();
+        self.raw_out_tokens.clear();
+        self.speech_tokens.clear();
+    }
+}
+
+#[derive(Debug)]
+enum InnerState {
+    Ready(Box<ActiveState>),
+    Streaming(Box<ActiveState>),
+    Draining(Box<ActiveState>),
+    Closed(CloseReason),
+}
+
+/// Strongly-typed bi-streaming session (`Ready -> Streaming -> Draining -> Closed`).
+///
+/// Dropping a live session automatically clears all KV, token, and HiFT caches so no per-request
+/// state or memory survives cancellation or client disconnect.
+#[derive(Debug)]
+pub struct BiStreamSession {
+    id: SessionId,
+    state: InnerState,
+}
+
+impl BiStreamSession {
+    /// Opens a new bi-streaming session bound to `profile` and optional `instruct` / `prompt_text`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on invalid prompt/instruct text or missing `<|endofprompt|>`.
+    pub fn open(
+        engine: &CosyVoice3Engine,
+        profile: VoiceProfile,
+        prompt_text: Option<&str>,
+        instruct: Option<&str>,
+        sampling: Option<SamplingConfig>,
+        seed: u64,
+    ) -> Result<Self> {
+        profile.validate()?;
+        let template = if let Some(inst) = instruct {
+            PromptTemplate::Instruct {
+                instruction: ValidatedInstruct::new(inst)?,
+            }
+        } else if let Some(pt) = prompt_text.or(profile.prompt_text.as_deref()) {
+            PromptTemplate::ZeroShot {
+                prompt_text: ValidatedText::new(pt)?,
+            }
+        } else {
+            PromptTemplate::CrossLingual
+        };
+
+        let prompt_prefix = template.render_prompt_prefix();
+        let prompt_ids = engine.encode_text_ids(&prompt_prefix)?;
+        let lm = engine.lm();
+        let cfg = lm.config();
+        let eop = cfg.endofprompt_token_id;
+        let eop_idx = prompt_ids.iter().position(|&id| id == eop).ok_or_else(|| {
+            CosyVoice3Error::validation(
+                "prompt_text",
+                format!("<|endofprompt|> ({eop}) missing from tokenized prompt"),
+            )
+        })?;
+
+        let d = cfg.qwen2.hidden_size;
+        let mut lm_input = Vec::with_capacity((eop_idx + 2) * d);
+        lm_input.extend_from_slice(lm.speech_embed(cfg.sos_token_id)?);
+        for &tid in &prompt_ids[..=eop_idx] {
+            lm_input.extend_from_slice(lm.text_embed(tid)?);
+        }
+
+        let mut text_cache = Vec::new();
+        for &tid in &prompt_ids[eop_idx + 1..] {
+            text_cache.extend_from_slice(lm.text_embed(tid)?);
+        }
+
+        let prompt_speech_rem = if matches!(template, PromptTemplate::ZeroShot { .. }) {
+            profile.prompt_speech_tokens.clone()
+        } else {
+            Vec::new()
+        };
+        let mix_s = cfg.mix_ratio[1];
+        let next_fill_index =
+            (prompt_speech_rem.len() / mix_s + 1) * mix_s - prompt_speech_rem.len();
+
+        let n_harm = engine.config().hifigan.nb_harmonics + 1;
+        let active = ActiveState {
+            profile,
+            sampling: sampling.unwrap_or_else(|| cfg.sampling.clone()),
+            kv: LmKvCache::new(&cfg.qwen2),
+            hift_state: HiFtStreamState::new(n_harm),
+            rng: StdRng::seed_from_u64(seed),
+            lm_input,
+            text_cache,
+            prompt_speech_rem,
+            raw_out_tokens: Vec::new(),
+            speech_tokens: Vec::new(),
+            emitted_tokens: 0,
+            next_fill_index,
+            total_text_tokens: 0,
+            chunk_index: 0,
+            total_samples: 0,
+            truncated: false,
+            started_at: Instant::now(),
+        };
+        Ok(Self {
+            id: SessionId::generate(),
+            state: InnerState::Ready(Box::new(active)),
+        })
+    }
+
+    /// Returns the unique session identifier.
+    #[must_use]
+    pub const fn id(&self) -> SessionId {
+        self.id
+    }
+
+    /// Returns the current lifecycle phase.
+    #[must_use]
+    pub fn phase(&self) -> SessionPhase {
+        match &self.state {
+            InnerState::Ready(_) => SessionPhase::Ready,
+            InnerState::Streaming(_) => SessionPhase::Streaming,
+            InnerState::Draining(_) => SessionPhase::Draining,
+            InnerState::Closed(reason) => SessionPhase::Closed(*reason),
+        }
+    }
+
+    /// Feeds an incremental text delta into the bi-streaming session and returns any ready 24 kHz
+    /// [`AudioChunk`]s (respecting `mix_ratio = [5, 15]` and `pre_lookahead_len = 3`).
+    ///
+    /// Rejects `<|endofprompt|>` injection without corrupting an active session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error::SessionState`] if the session is draining or closed,
+    /// [`CosyVoice3Error::Validation`] on forbidden control injection, or
+    /// [`CosyVoice3Error::Cancelled`] if `cancel` fires.
+    pub fn push_text(
+        &mut self,
+        engine: &CosyVoice3Engine,
+        delta: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<AudioChunk>> {
+        if delta.contains(ENDOFPROMPT_MARKER) || delta.contains('\0') {
+            return Err(CosyVoice3Error::validation(
+                "text_delta",
+                "text delta must not contain <|endofprompt|> or NUL",
+            ));
+        }
+        if cancel.load(Ordering::Acquire) {
+            self.abort(CloseReason::Cancelled);
+            return Err(CosyVoice3Error::Cancelled);
+        }
+
+        // Transition Ready -> Streaming while borrowing ActiveState exclusively.
+        let taken = std::mem::replace(&mut self.state, InnerState::Closed(CloseReason::Error));
+        let mut active = match taken {
+            InnerState::Ready(st) | InnerState::Streaming(st) => st,
+            other @ (InnerState::Draining(_) | InnerState::Closed(_)) => {
+                self.state = other;
+                return Err(CosyVoice3Error::SessionState(format!(
+                    "push_text rejected in phase {:?}",
+                    self.phase()
+                )));
+            }
+        };
+
+        let result = self.step_text_delta(engine, &mut active, delta, cancel);
+        match result {
+            Ok(chunks) => {
+                self.state = InnerState::Streaming(active);
+                Ok(chunks)
+            }
+            Err(CosyVoice3Error::Cancelled) => {
+                active.clear_buffers();
+                self.state = InnerState::Closed(CloseReason::Cancelled);
+                Err(CosyVoice3Error::Cancelled)
+            }
+            Err(err) => {
+                active.clear_buffers();
+                self.state = InnerState::Closed(CloseReason::Error);
+                Err(err)
+            }
+        }
+    }
+
+    fn step_text_delta(
+        &self,
+        engine: &CosyVoice3Engine,
+        st: &mut ActiveState,
+        delta: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<AudioChunk>> {
+        let trimmed = delta.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let norm = normalize_text(trimmed);
+        let ids = engine.encode_text_ids(&norm)?;
+        st.total_text_tokens = st.total_text_tokens.saturating_add(ids.len());
+
+        let lm = engine.lm();
+        let cfg = lm.config();
+        let d = cfg.qwen2.hidden_size;
+        let mix_t = cfg.mix_ratio[0];
+        let mix_s = cfg.mix_ratio[1];
+        for &tid in &ids {
+            st.text_cache.extend_from_slice(lm.text_embed(tid)?);
+        }
+
+        // Interleave remaining prompt speech tokens with text_cache in [mix_t, mix_s] blocks.
+        while !st.prompt_speech_rem.is_empty() {
+            if st.text_cache.len() >= mix_t * d {
+                st.lm_input.extend(st.text_cache.drain(..mix_t * d));
+                let take_s = mix_s.min(st.prompt_speech_rem.len());
+                for sid in st.prompt_speech_rem.drain(..take_s) {
+                    st.lm_input.extend_from_slice(lm.speech_embed(sid)?);
+                }
+            } else {
+                break;
+            }
+        }
+
+        let mut chunks = Vec::new();
+        if st.prompt_speech_rem.is_empty() {
+            let need_text = st.raw_out_tokens.last().copied() == Some(cfg.fill_token_id)
+                || (st.raw_out_tokens.is_empty() && st.lm_input.len() == d);
+            if need_text {
+                if st.text_cache.len() >= mix_t * d {
+                    let next_text: Vec<f32> = st.text_cache.drain(..mix_t * d).collect();
+                    if st.raw_out_tokens.last().copied() == Some(cfg.fill_token_id) {
+                        st.lm_input = next_text;
+                    } else {
+                        st.lm_input.extend_from_slice(&next_text);
+                    }
+                } else {
+                    return Ok(chunks);
+                }
+            }
+
+            // Decode speech tokens until `fill_token` or circuit breaker.
+            while st.speech_tokens.len() < HARD_MAX_SPEECH_TOKENS {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(CosyVoice3Error::Cancelled);
+                }
+                let hidden = lm.forward_embeddings(&mut st.kv, &st.lm_input)?;
+                let mut logits = lm.project_speech_logits(&hidden);
+                let top_id = if st.raw_out_tokens.len() == st.next_fill_index {
+                    st.next_fill_index += mix_s + 1;
+                    cfg.fill_token_id
+                } else {
+                    ras_sampling(
+                        &mut logits,
+                        &st.speech_tokens,
+                        &st.sampling,
+                        cfg.speech_token_size as u32,
+                        true,
+                        &mut st.rng,
+                    )
+                };
+                if top_id == cfg.fill_token_id {
+                    st.next_fill_index = st.raw_out_tokens.len() + mix_s + 1;
+                    st.raw_out_tokens.push(top_id);
+                    break;
+                }
+                st.raw_out_tokens.push(top_id);
+                if top_id < cfg.speech_token_size as u32 {
+                    st.speech_tokens.push(top_id);
+                    st.lm_input = lm.speech_embed(top_id)?.to_vec();
+                } else {
+                    break;
+                }
+                if let Some(chunk) = Self::maybe_emit_chunk(engine, st, false)? {
+                    chunks.push(chunk);
+                }
+            }
+        }
+        Ok(chunks)
+    }
+
+    /// Signals end-of-text, flushes residual tokens + `task_id`, decodes until EOS, emits final
+    /// audio chunks, and closes the session releasing all buffers.
+    ///
+    /// # Errors
+    /// Explicitly transitions the session into [`SessionPhase::Draining`] upon end-of-text,
+    /// rejecting any further [`Self::push_text`] deltas while allowing [`Self::finish`] to flush.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error::SessionState`] if already draining or closed.
+    pub fn begin_drain(&mut self) -> Result<()> {
+        let taken = std::mem::replace(&mut self.state, InnerState::Closed(CloseReason::Error));
+        match taken {
+            InnerState::Ready(st) | InnerState::Streaming(st) => {
+                self.state = InnerState::Draining(st);
+                Ok(())
+            }
+            other @ (InnerState::Draining(_) | InnerState::Closed(_)) => {
+                self.state = other;
+                Err(CosyVoice3Error::SessionState(format!(
+                    "begin_drain rejected in phase {:?}",
+                    self.phase()
+                )))
+            }
+        }
+    }
+
+    /// Signals end-of-text, flushes residual tokens + `task_id`, decodes until EOS, emits final
+    /// audio chunks, and closes the session releasing all buffers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error::SessionState`] if already closed or
+    /// [`CosyVoice3Error::Cancelled`].
+    pub fn finish(
+        &mut self,
+        engine: &CosyVoice3Engine,
+        cancel: &AtomicBool,
+    ) -> Result<(Vec<AudioChunk>, SynthesisStats)> {
+        let taken = std::mem::replace(&mut self.state, InnerState::Closed(CloseReason::Error));
+        let mut st = match taken {
+            InnerState::Ready(st) | InnerState::Streaming(st) | InnerState::Draining(st) => st,
+            other @ InnerState::Closed(_) => {
+                self.state = other;
+                return Err(CosyVoice3Error::SessionState(format!(
+                    "finish rejected in phase {:?}",
+                    self.phase()
+                )));
+            }
+        };
+
+        let lm = engine.lm();
+        let cfg = lm.config();
+        // Flush any remaining queued text and prompt speech, then append task_id.
+        st.lm_input.append(&mut st.text_cache);
+        for sid in st.prompt_speech_rem.drain(..) {
+            st.lm_input.extend_from_slice(lm.speech_embed(sid)?);
+        }
+        st.lm_input
+            .extend_from_slice(lm.speech_embed(cfg.task_id_token_id)?);
+
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let max_total = (((st.total_text_tokens.max(1) as f32) * st.sampling.max_token_text_ratio)
+            .ceil() as usize)
+            .clamp(1, HARD_MAX_SPEECH_TOKENS);
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss
+        )]
+        let min_total =
+            ((st.total_text_tokens as f32) * st.sampling.min_token_text_ratio).max(0.0) as usize;
+
+        let mut chunks = Vec::new();
+        let mut hit_eos = false;
+        while st.speech_tokens.len() < max_total {
+            if cancel.load(Ordering::Acquire) {
+                st.clear_buffers();
+                self.state = InnerState::Closed(CloseReason::Cancelled);
+                return Err(CosyVoice3Error::Cancelled);
+            }
+            let hidden = lm.forward_embeddings(&mut st.kv, &st.lm_input)?;
+            let mut logits = lm.project_speech_logits(&hidden);
+            let ignore_eos = st.speech_tokens.len() < min_total;
+            let top_id = ras_sampling(
+                &mut logits,
+                &st.speech_tokens,
+                &st.sampling,
+                cfg.speech_token_size as u32,
+                ignore_eos,
+                &mut st.rng,
+            );
+            st.raw_out_tokens.push(top_id);
+            if top_id >= cfg.speech_token_size as u32 {
+                hit_eos = true;
+                break;
+            }
+            st.speech_tokens.push(top_id);
+            st.lm_input = lm.speech_embed(top_id)?.to_vec();
+            if let Some(chunk) = Self::maybe_emit_chunk(engine, &mut st, false)? {
+                chunks.push(chunk);
+            }
+        }
+        st.truncated = !hit_eos;
+
+        if !st.speech_tokens.is_empty()
+            && let Some(final_chunk) = Self::maybe_emit_chunk(engine, &mut st, true)?
+        {
+            chunks.push(final_chunk);
+        }
+
+        let elapsed_ms = st.started_at.elapsed().as_secs_f64() * 1_000.0;
+        let sr = engine.sample_rate();
+        let audio_secs = (st.total_samples as f64) / f64::from(sr);
+        let rtf = if audio_secs > 1e-6 {
+            (elapsed_ms / 1_000.0) / audio_secs
+        } else {
+            0.0
+        };
+        let stats = SynthesisStats {
+            sample_rate: sr,
+            speech_tokens: st.speech_tokens.len(),
+            mel_frames: st.speech_tokens.len() * engine.config().token_mel_ratio,
+            audio_samples: st.total_samples,
+            truncated: st.truncated,
+            elapsed_ms,
+            rtf,
+        };
+
+        st.clear_buffers();
+        self.state = InnerState::Closed(CloseReason::Completed);
+        Ok((chunks, stats))
+    }
+
+    /// Immediately aborts the session and releases all KV, token-ring, and HiFT buffers.
+    pub fn abort(&mut self, reason: CloseReason) {
+        let taken = std::mem::replace(&mut self.state, InnerState::Closed(reason));
+        match taken {
+            InnerState::Ready(mut st)
+            | InnerState::Streaming(mut st)
+            | InnerState::Draining(mut st) => {
+                st.clear_buffers();
+            }
+            InnerState::Closed(_) => {}
+        }
+    }
+
+    fn maybe_emit_chunk(
+        engine: &CosyVoice3Engine,
+        st: &mut ActiveState,
+        finalize: bool,
+    ) -> Result<Option<AudioChunk>> {
+        let chunk_toks = engine.config().chunk_size;
+        let look = engine.config().flow.pre_lookahead_len;
+        let available = st.speech_tokens.len().saturating_sub(st.emitted_tokens);
+        if !finalize && available < chunk_toks + look {
+            return Ok(None);
+        }
+        if finalize && available == 0 && st.hift_state.overlap_tail.is_empty() {
+            return Ok(None);
+        }
+        let target_end = if finalize {
+            st.speech_tokens.len()
+        } else {
+            st.emitted_tokens + chunk_toks + look
+        };
+        let (mel, mel_frames) = engine.flow().infer_mel(
+            &st.speech_tokens[..target_end],
+            &st.profile.prompt_speech_tokens,
+            &st.profile.prompt_mel,
+            st.profile.prompt_mel_frames,
+            &st.profile.speaker_embedding,
+            true,
+            finalize,
+        )?;
+        let mel_dim = engine.config().flow.output_size;
+        let skip_frames = (st.emitted_tokens * engine.config().token_mel_ratio).min(mel_frames);
+        let new_frames = mel_frames.saturating_sub(skip_frames);
+        let pcm = if new_frames > 0 {
+            engine.hift().synthesize(
+                &mel[skip_frames * mel_dim..],
+                new_frames,
+                finalize,
+                Some(&mut st.hift_state),
+            )?
+        } else {
+            std::mem::take(&mut st.hift_state.overlap_tail)
+        };
+
+        st.emitted_tokens = if finalize {
+            st.speech_tokens.len()
+        } else {
+            st.emitted_tokens + chunk_toks
+        };
+        st.total_samples = st.total_samples.saturating_add(pcm.len());
+        let idx = st.chunk_index;
+        st.chunk_index += 1;
+        Ok(Some(AudioChunk {
+            chunk_index: idx,
+            sample_rate: engine.sample_rate(),
+            samples: pcm,
+            is_final: finalize,
+        }))
+    }
+}
+
+impl Drop for BiStreamSession {
+    fn drop(&mut self) {
+        if !matches!(self.state, InnerState::Closed(_)) {
+            self.abort(CloseReason::Cancelled);
+        }
+    }
+}
