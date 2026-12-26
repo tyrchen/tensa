@@ -30,7 +30,8 @@ use crate::{
 /// One evaluation sentence in `eval_kokoro_v11zh.json`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct EvalSentence {
-    /// Utterance identifier.
+    /// Utterance identifier (supports both `"id"` and `"name"` manifest keys).
+    #[serde(alias = "name")]
     pub id: String,
     /// Optional reference text.
     #[serde(default)]
