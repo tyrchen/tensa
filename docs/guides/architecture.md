@@ -105,15 +105,16 @@ Each model family is consolidated into a single `tensa-*` crate (preserving only
 
 `train` enables `hf_io` for Hugging Face transfers. `cuda` forwards CUDA support to the facade and enabled adapters. It does not enable every model.
 
-### Published Platform Crates & Topological Publish Order
+### Published Crates & Topological Publish Order
 
-Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes the **21 core platform crates** (including the zero-model pure-host `tensa-server` kernel) to crates.io in strict topological order. Consolidated `tensa-*` model crates are ready for selective publishing on demand without coupling `tensa-server` to any model engine.
+Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes all **37 public `tensa` crates** (21 core platform + pure-host `tensa-server` crates and 16 consolidated `tensa-*` model family crates) to crates.io in strict topological order. The remaining 5 workspace crates (`tensa-cli`, `tensa-server-builtins`, `tensa-conformance`, `qwen4-rs-conformance`, `qwen4-rs-reference`) are marked `publish = false`.
 
 | Tier | Crates in publish order |
 | --- | --- |
 | Foundation | `tensa-core`, `tensa-metal-build`, `tensa-data`, `tensa-cpu`, `tensa-cuda`, `tensa-metal`, `tensa-runtime`, `tensa-ops` |
-| Standalone engines | `tensa-qwen3`, `tensa-qwen3-asr` |
 | Tensor, training, facade & host | `tensa-tensor`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-import`, `tensa-audio-train`, `tensa-vision-train`, `tensa-lm-train`, `tensa`, `tensa-server` |
+| Shared model backbones & FFI | `tensa-qwen3`, `tensa-qwen3-asr`, `tensa-qwen4-backend`, `tensa-gemma4-backbone`, `tensa-voxcpm-au-timepitch` |
+| Model family engines | `tensa-qwen4`, `tensa-gemma4`, `tensa-strands-decider`, `tensa-embedding-gemma2`, `tensa-fish-realtime`, `tensa-cohere-asr`, `tensa-voxcpm`, `tensa-index-tts`, `tensa-ace-music`, `tensa-ltx`, `tensa-wan`, `tensa-flux-schnell`, `tensa-unlimited-svg` |
 
 Run `make check-crate-metadata` to validate the publish order and crate manifests, then `DRY_RUN=1 make publish-crates` to package the platform graph locally and check archive sizes.
 
