@@ -78,7 +78,7 @@ Core & compute
                          └─► tensa-graph ─► tensa-autograd ─► tensa-tensor ─► tensa-ops
 
   tensa-lm-train ─► tensa-graph + tensa-optim
-  tensa-audio-train ─► tensa-ops
+  tensa-audio-train ─► tensa-nn + tensa-autograd + tensa-tensor + tensa-ops
   tensa-ops ─┬─► tensa-cpu / tensa-metal / tensa-cuda ─► tensa-core
              └─► tensa-metal-build (Apple build dependency)
 ```
@@ -112,8 +112,8 @@ Read each row left to right, then top to bottom. The [Makefile](../../Makefile) 
 | Tier | Crates in publish order |
 | --- | --- |
 | Foundation | `tensa-core`, `tensa-metal-build`, `tensa-data`, `tensa-cpu`, `tensa-cuda`, `tensa-metal`, `tensa-runtime`, `tensa-ops` |
-| Standalone engines | `tensa-qwen3`, `tensa-qwen3-asr`, `tensa-audio-train` |
-| Tensor, training, facade & host | `tensa-tensor`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-import`, `tensa-vision-train`, `tensa-lm-train`, `tensa`, `tensa-server` |
+| Standalone engines | `tensa-qwen3`, `tensa-qwen3-asr` |
+| Tensor, training, facade & host | `tensa-tensor`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-import`, `tensa-audio-train`, `tensa-vision-train`, `tensa-lm-train`, `tensa`, `tensa-server` |
 
 Run `make check-crate-metadata` to validate the publish order and crate manifests, then `DRY_RUN=1 make publish-crates` to package the platform graph locally and check archive sizes.
 

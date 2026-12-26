@@ -187,6 +187,7 @@ __device__ __forceinline__ void audio_tg_fft_inplace(
 
 // 1. Tiled FP32 GEMM (32x32x32 shared memory, 128 threads -> 2x4 per thread)
 extern "C" __global__ void audio_f32_gemm_nt(
+    TENSA_GRID_PARAM,
     const float* __restrict__ a, const float* __restrict__ b, const float* __restrict__ bias,
     float* __restrict__ c, AudioGemmParams p
 ) {
@@ -235,6 +236,7 @@ extern "C" __global__ void audio_f32_gemm_nt(
 }
 
 extern "C" __global__ void audio_f32_gemm_nn(
+    TENSA_GRID_PARAM,
     const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ c, AudioGemmParams p
 ) {
     constexpr uint BM = 32, BN = 32, BK = 32, PAD = 33;
@@ -279,6 +281,7 @@ extern "C" __global__ void audio_f32_gemm_nn(
 }
 
 extern "C" __global__ void audio_f32_gemm_tn(
+    TENSA_GRID_PARAM,
     const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ c, AudioGemmParams p
 ) {
     constexpr uint BM = 32, BN = 32, BK = 32, PAD = 33;
@@ -321,7 +324,7 @@ extern "C" __global__ void audio_f32_gemm_tn(
     }
 }
 
-extern "C" __global__ void audio_bias_bwd_f32(const float* dy, float* db, NormParams p) {
+extern "C" __global__ void audio_bias_bwd_f32(TENSA_GRID_PARAM, const float* dy, float* db, NormParams p) {
     uint col = blockIdx.x;
     if (col >= p.cols) return;
     uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -339,6 +342,7 @@ extern "C" __global__ void audio_bias_bwd_f32(const float* dy, float* db, NormPa
 
 // 2. Depthwise Conv1d
 extern "C" __global__ void audio_conv1d_dw_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* w, const float* bias, float* y, Conv1dDwParams p
 ) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -356,6 +360,7 @@ extern "C" __global__ void audio_conv1d_dw_fwd_f32(
 }
 
 extern "C" __global__ void audio_conv1d_dw_bwd_dx_f32(
+    TENSA_GRID_PARAM,
     const float* dy, const float* w, float* dx, Conv1dDwParams p
 ) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -374,6 +379,7 @@ extern "C" __global__ void audio_conv1d_dw_bwd_dx_f32(
 }
 
 extern "C" __global__ void audio_conv1d_dw_bwd_dw_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* dy, float* dw, float* db, Conv1dDwParams p
 ) {
     uint c = blockIdx.x, k = blockIdx.y;
@@ -403,7 +409,7 @@ extern "C" __global__ void audio_conv1d_dw_bwd_dw_f32(
 }
 
 // 3. im2col / col2im + WeightNorm
-extern "C" __global__ void audio_im2col_1d_f32(const float* x, float* col, Im2Col1dParams p) {
+extern "C" __global__ void audio_im2col_1d_f32(TENSA_GRID_PARAM, const float* x, float* col, Im2Col1dParams p) {
     uint ck = blockIdx.x * blockDim.x + threadIdx.x;
     uint bt = blockIdx.y * blockDim.y + threadIdx.y;
     uint cols = p.c_in * p.kernel_size, rows = p.batch * p.t_out;
@@ -415,7 +421,7 @@ extern "C" __global__ void audio_im2col_1d_f32(const float* x, float* col, Im2Co
         ? x[((unsigned long long)b * p.t_in + (unsigned long long)ti) * p.c_in + c] : 0.0f;
 }
 
-extern "C" __global__ void audio_col2im_1d_f32(const float* col, float* dx, Im2Col1dParams p) {
+extern "C" __global__ void audio_col2im_1d_f32(TENSA_GRID_PARAM, const float* col, float* dx, Im2Col1dParams p) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x;
     uint ti = blockIdx.y * blockDim.y + threadIdx.y;
     uint b = blockIdx.z;
@@ -432,7 +438,7 @@ extern "C" __global__ void audio_col2im_1d_f32(const float* col, float* dx, Im2C
     dx[((unsigned long long)b * p.t_in + ti) * p.c_in + c] = acc;
 }
 
-extern "C" __global__ void audio_im2col_2d_f32(const float* x, float* col, Im2Col2dParams p) {
+extern "C" __global__ void audio_im2col_2d_f32(TENSA_GRID_PARAM, const float* x, float* col, Im2Col2dParams p) {
     uint ckk = blockIdx.x * blockDim.x + threadIdx.x;
     uint row = blockIdx.y * blockDim.y + threadIdx.y;
     uint kk = p.kh * p.kw, cols = p.c_in * kk, hw_out = p.h_out * p.w_out, rows = p.batch * hw_out;
@@ -446,7 +452,7 @@ extern "C" __global__ void audio_im2col_2d_f32(const float* x, float* col, Im2Co
     col[(unsigned long long)row * cols + ckk] = val;
 }
 
-extern "C" __global__ void audio_col2im_2d_f32(const float* col, float* dx, Im2Col2dParams p) {
+extern "C" __global__ void audio_col2im_2d_f32(TENSA_GRID_PARAM, const float* col, float* dx, Im2Col2dParams p) {
     uint ix = blockIdx.x * blockDim.x + threadIdx.x;
     uint iy = blockIdx.y * blockDim.y + threadIdx.y;
     uint bc = blockIdx.z;
@@ -470,7 +476,7 @@ extern "C" __global__ void audio_col2im_2d_f32(const float* col, float* dx, Im2C
     dx[(((unsigned long long)b * p.c_in + c) * p.h_in + iy) * p.w_in + ix] = acc;
 }
 
-extern "C" __global__ void audio_weight_norm_fwd_f32(const float* v, const float* g, float* w, WeightNormParams p) {
+extern "C" __global__ void audio_weight_norm_fwd_f32(TENSA_GRID_PARAM, const float* v, const float* g, float* w, WeightNormParams p) {
     uint o = blockIdx.x;
     if (o >= p.out_c) return;
     uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -488,6 +494,7 @@ extern "C" __global__ void audio_weight_norm_fwd_f32(const float* v, const float
 }
 
 extern "C" __global__ void audio_weight_norm_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* v, const float* g, const float* dw, float* dv, float* dg, WeightNormParams p
 ) {
     uint o = blockIdx.x;
@@ -513,6 +520,7 @@ extern "C" __global__ void audio_weight_norm_bwd_f32(
 
 // 4. LayerNorm / RMSNorm / Activations / ResidualScaleAdd
 extern "C" __global__ void audio_layernorm_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* w, const float* b, float* y, float* mean_out, float* rstd_out, NormParams p
 ) {
     uint r = blockIdx.x; if (r >= p.rows) return;
@@ -541,6 +549,7 @@ extern "C" __global__ void audio_layernorm_fwd_f32(
 }
 
 extern "C" __global__ void audio_layernorm_bwd_dx_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* w, const float* mean_in, const float* rstd_in, const float* dy, float* dx, NormParams p
 ) {
     uint r = blockIdx.x; if (r >= p.rows) return;
@@ -570,6 +579,7 @@ extern "C" __global__ void audio_layernorm_bwd_dx_f32(
 }
 
 extern "C" __global__ void audio_layernorm_bwd_dw_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* mean_in, const float* rstd_in, const float* dy, float* dw, float* db, NormParams p
 ) {
     uint c = blockIdx.x; if (c >= p.cols) return;
@@ -592,6 +602,7 @@ extern "C" __global__ void audio_layernorm_bwd_dw_f32(
 }
 
 extern "C" __global__ void audio_rmsnorm_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* w, float* y, float* rstd_out, NormParams p
 ) {
     uint r = blockIdx.x; if (r >= p.rows) return;
@@ -612,6 +623,7 @@ extern "C" __global__ void audio_rmsnorm_fwd_f32(
 }
 
 extern "C" __global__ void audio_rmsnorm_bwd_dx_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* w, const float* rstd_in, const float* dy, float* dx, NormParams p
 ) {
     uint r = blockIdx.x; if (r >= p.rows) return;
@@ -634,6 +646,7 @@ extern "C" __global__ void audio_rmsnorm_bwd_dx_f32(
 }
 
 extern "C" __global__ void audio_rmsnorm_bwd_dw_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* rstd_in, const float* dy, float* dw, NormParams p
 ) {
     uint c = blockIdx.x; if (c >= p.cols) return;
@@ -653,46 +666,48 @@ extern "C" __global__ void audio_rmsnorm_bwd_dw_f32(
     }
 }
 
-extern "C" __global__ void audio_gelu_fwd_f32(const float* x, float* y, ElemParams p) {
+extern "C" __global__ void audio_gelu_fwd_f32(TENSA_GRID_PARAM, const float* x, float* y, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float v = x[i]; y[i] = 0.5f * v * (1.0f + erff(v * 0.7071067811865475f));
 }
-extern "C" __global__ void audio_gelu_bwd_f32(const float* x, const float* dy, float* dx, ElemParams p) {
+extern "C" __global__ void audio_gelu_bwd_f32(TENSA_GRID_PARAM, const float* x, const float* dy, float* dx, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float v = x[i];
     float cdf = 0.5f * (1.0f + erff(v * 0.7071067811865475f));
     float pdf = 0.3989422804014327f * expf(-0.5f * v * v);
     dx[i] = dy[i] * (cdf + v * pdf);
 }
-extern "C" __global__ void audio_silu_fwd_f32(const float* x, float* y, ElemParams p) {
+extern "C" __global__ void audio_silu_fwd_f32(TENSA_GRID_PARAM, const float* x, float* y, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float v = x[i]; y[i] = v / (1.0f + expf(-v));
 }
-extern "C" __global__ void audio_silu_bwd_f32(const float* x, const float* dy, float* dx, ElemParams p) {
+extern "C" __global__ void audio_silu_bwd_f32(TENSA_GRID_PARAM, const float* x, const float* dy, float* dx, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float v = x[i], s = 1.0f / (1.0f + expf(-v));
     dx[i] = dy[i] * s * (1.0f + v * (1.0f - s));
 }
-extern "C" __global__ void audio_swiglu_fwd_f32(const float* gate, const float* up, float* y, ElemParams p) {
+extern "C" __global__ void audio_swiglu_fwd_f32(TENSA_GRID_PARAM, const float* gate, const float* up, float* y, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float g = gate[i]; y[i] = (g / (1.0f + expf(-g))) * up[i];
 }
 extern "C" __global__ void audio_swiglu_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* gate, const float* up, const float* dy, float* dgate, float* dup, ElemParams p
 ) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float g = gate[i], u = up[i], d = dy[i], sig = 1.0f / (1.0f + expf(-g));
     dup[i] = d * g * sig; dgate[i] = d * u * sig * (1.0f + g * (1.0f - sig));
 }
-extern "C" __global__ void audio_leaky_relu_fwd_f32(const float* x, float* y, ElemParams p) {
+extern "C" __global__ void audio_leaky_relu_fwd_f32(TENSA_GRID_PARAM, const float* x, float* y, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float v = x[i]; y[i] = (v >= 0.0f) ? v : (v * p.param);
 }
-extern "C" __global__ void audio_leaky_relu_bwd_f32(const float* x, const float* dy, float* dx, ElemParams p) {
+extern "C" __global__ void audio_leaky_relu_bwd_f32(TENSA_GRID_PARAM, const float* x, const float* dy, float* dx, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     dx[i] = dy[i] * ((x[i] >= 0.0f) ? 1.0f : p.param);
 }
 extern "C" __global__ void audio_res_scale_add_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* res, const float* y, const float* gamma, float* out, ResScaleParams p
 ) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -702,6 +717,7 @@ extern "C" __global__ void audio_res_scale_add_fwd_f32(
     out[idx] = fmaf(y[idx], gamma[c], res[idx]);
 }
 extern "C" __global__ void audio_res_scale_add_bwd_dy_f32(
+    TENSA_GRID_PARAM,
     const float* dout, const float* gamma, float* dy, ResScaleParams p
 ) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -711,6 +727,7 @@ extern "C" __global__ void audio_res_scale_add_bwd_dy_f32(
     dy[idx] = dout[idx] * gamma[c];
 }
 extern "C" __global__ void audio_res_scale_add_bwd_dg_f32(
+    TENSA_GRID_PARAM,
     const float* dout, const float* y, float* dgamma, NormParams p
 ) {
     uint c = blockIdx.x; if (c >= p.cols) return;
@@ -732,6 +749,7 @@ extern "C" __global__ void audio_res_scale_add_bwd_dg_f32(
 
 // 5. RoPE & FullBidir SDPA
 extern "C" __global__ void audio_rope_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* cos_tbl, const float* sin_tbl, float* out, AudioRopeParams p
 ) {
     uint half_d = p.head_dim / 2;
@@ -747,6 +765,7 @@ extern "C" __global__ void audio_rope_fwd_f32(
     out[base + half_d + d] = x1 * sn + x2 * cs;
 }
 extern "C" __global__ void audio_rope_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* dy, const float* cos_tbl, const float* sin_tbl, float* dx, AudioRopeParams p
 ) {
     uint half_d = p.head_dim / 2;
@@ -763,6 +782,7 @@ extern "C" __global__ void audio_rope_bwd_f32(
 }
 
 extern "C" __global__ void audio_sdpa_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* q, const float* k, const float* v, const float* mask, float* out, float* lse, AudioSdpaParams p
 ) {
     uint warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
@@ -794,6 +814,7 @@ extern "C" __global__ void audio_sdpa_fwd_f32(
 }
 
 extern "C" __global__ void audio_sdpa_bwd_dq_f32(
+    TENSA_GRID_PARAM,
     const float* q, const float* k, const float* v, const float* mask, const float* out,
     const float* dout, const float* lse, float* dq, float* d_buf, AudioSdpaParams p
 ) {
@@ -827,6 +848,7 @@ extern "C" __global__ void audio_sdpa_bwd_dq_f32(
 }
 
 extern "C" __global__ void audio_sdpa_bwd_dkv_f32(
+    TENSA_GRID_PARAM,
     const float* q, const float* k, const float* v, const float* mask, const float* dout,
     const float* lse, const float* d_buf, float* dk, float* dv, AudioSdpaParams p
 ) {
@@ -862,7 +884,7 @@ extern "C" __global__ void audio_sdpa_bwd_dkv_f32(
 }
 
 // 6. Shared-Memory Batched Radix-2 STFT / iSTFT
-extern "C" __global__ void audio_stft_fwd_f32(const float* wav, const float* win, float* spec, StftParams p) {
+extern "C" __global__ void audio_stft_fwd_f32(TENSA_GRID_PARAM, const float* wav, const float* win, float* spec, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
     __shared__ float re[2048], im[2048];
@@ -880,7 +902,7 @@ extern "C" __global__ void audio_stft_fwd_f32(const float* wav, const float* win
     for (uint k = tid; k < p.n_freq; k += 256) { spec[s_base + k * 2 + 0] = re[k]; spec[s_base + k * 2 + 1] = im[k]; }
 }
 
-extern "C" __global__ void audio_stft_bwd_frames_f32(const float* d_spec, const float* win, float* frames, StftParams p) {
+extern "C" __global__ void audio_stft_bwd_frames_f32(TENSA_GRID_PARAM, const float* d_spec, const float* win, float* frames, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
     __shared__ float re[2048], im[2048];
@@ -897,7 +919,7 @@ extern "C" __global__ void audio_stft_bwd_frames_f32(const float* d_spec, const 
     for (uint i = tid; i < p.n_fft; i += 256) frames[f_base + i] = re[i] * win[i];
 }
 
-extern "C" __global__ void audio_ola_reflect_gather_f32(const float* frames, float* d_wav, StftParams p) {
+extern "C" __global__ void audio_ola_reflect_gather_f32(TENSA_GRID_PARAM, const float* frames, float* d_wav, StftParams p) {
     uint n = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
     if (n >= p.wav_len || b >= p.batch) return;
     int pad = (p.center != 0) ? (int)(p.n_fft / 2) : 0, L = (int)p.wav_len;
@@ -918,7 +940,7 @@ extern "C" __global__ void audio_ola_reflect_gather_f32(const float* frames, flo
     d_wav[(unsigned long long)b * p.wav_len + n] = acc;
 }
 
-extern "C" __global__ void audio_istft_fwd_frames_f32(const float* spec, const float* win, float* frames, StftParams p) {
+extern "C" __global__ void audio_istft_fwd_frames_f32(TENSA_GRID_PARAM, const float* spec, const float* win, float* frames, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
     __shared__ float re[2048], im[2048];
@@ -935,7 +957,7 @@ extern "C" __global__ void audio_istft_fwd_frames_f32(const float* spec, const f
     for (uint i = tid; i < p.n_fft; i += 256) frames[f_base + i] = re[i] * inv_n * win[i];
 }
 
-extern "C" __global__ void audio_istft_ola_f32(const float* frames, const float* win, float* wav, StftParams p) {
+extern "C" __global__ void audio_istft_ola_f32(TENSA_GRID_PARAM, const float* frames, const float* win, float* wav, StftParams p) {
     uint n = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
     if (n >= p.wav_len || b >= p.batch) return;
     int pad = (p.center != 0) ? (int)(p.n_fft / 2) : 0, p_sh = (int)n + pad;
@@ -953,7 +975,7 @@ extern "C" __global__ void audio_istft_ola_f32(const float* frames, const float*
     wav[(unsigned long long)b * p.wav_len + n] = (den > 1e-11f) ? (num / den) : 0.0f;
 }
 
-extern "C" __global__ void audio_istft_bwd_f32(const float* d_wav, const float* win, float* d_spec, StftParams p) {
+extern "C" __global__ void audio_istft_bwd_f32(TENSA_GRID_PARAM, const float* d_wav, const float* win, float* d_spec, StftParams p) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
     if (f >= p.n_frames || b >= p.batch) return;
     __shared__ float re[2048], im[2048];
@@ -986,7 +1008,7 @@ extern "C" __global__ void audio_istft_bwd_f32(const float* d_wav, const float* 
     }
 }
 
-extern "C" __global__ void audio_vocos_head_fwd_f32(const float* raw, float* spec, VocosHeadParams p) {
+extern "C" __global__ void audio_vocos_head_fwd_f32(TENSA_GRID_PARAM, const float* raw, float* spec, VocosHeadParams p) {
     uint k = blockIdx.x * blockDim.x + threadIdx.x, bt = blockIdx.y * blockDim.y + threadIdx.y;
     if (k >= p.n_freq || bt >= p.batch * p.t_len) return;
     unsigned long long rb = (unsigned long long)bt * (p.n_freq * 2);
@@ -996,6 +1018,7 @@ extern "C" __global__ void audio_vocos_head_fwd_f32(const float* raw, float* spe
 }
 
 extern "C" __global__ void audio_vocos_head_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* raw, const float* d_spec, float* d_raw, VocosHeadParams p
 ) {
     uint k = blockIdx.x * blockDim.x + threadIdx.x, bt = blockIdx.y * blockDim.y + threadIdx.y;
@@ -1011,7 +1034,7 @@ extern "C" __global__ void audio_vocos_head_bwd_f32(
 }
 
 // 7. LengthRegulator & Losses
-extern "C" __global__ void audio_len_reg_fwd_f32(const float* h, const uint* idx, float* h_exp, LengthRegParams p) {
+extern "C" __global__ void audio_len_reg_fwd_f32(TENSA_GRID_PARAM, const float* h, const uint* idx, float* h_exp, LengthRegParams p) {
     uint d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
     if (d >= p.dim || t >= p.t_len || b >= p.batch) return;
     uint tok = idx[(unsigned long long)b * p.t_len + t];
@@ -1019,6 +1042,7 @@ extern "C" __global__ void audio_len_reg_fwd_f32(const float* h, const uint* idx
 }
 
 extern "C" __global__ void audio_len_reg_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* d_h_exp, const uint* tok_start, const uint* tok_dur, float* d_h, LengthRegParams p
 ) {
     uint d = blockIdx.x * blockDim.x + threadIdx.x, tok = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
@@ -1030,12 +1054,13 @@ extern "C" __global__ void audio_len_reg_bwd_f32(
     d_h[((unsigned long long)b * p.p_len + tok) * p.dim + d] = acc;
 }
 
-extern "C" __global__ void audio_l1_loss_f32(const float* x, const float* y, float* dx, float* elem_loss, ElemParams p) {
+extern "C" __global__ void audio_l1_loss_f32(TENSA_GRID_PARAM, const float* x, const float* y, float* dx, float* elem_loss, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float d = x[i] - y[i]; elem_loss[i] = fabsf(d); dx[i] = (d > 0.0f) ? p.param : ((d < 0.0f) ? -p.param : 0.0f);
 }
 
 extern "C" __global__ void audio_smooth_l1_loss_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* y, float* dx, float* elem_loss, ElemParams p
 ) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
@@ -1044,20 +1069,21 @@ extern "C" __global__ void audio_smooth_l1_loss_f32(
     else { elem_loss[i] = ad - 0.5f * p.beta; dx[i] = p.param * ((d > 0.0f) ? 1.0f : -1.0f); }
 }
 
-extern "C" __global__ void audio_hinge_disc_f32(const float* logits, float* dlogits, float* elem_loss, ElemParams p) {
+extern "C" __global__ void audio_hinge_disc_f32(TENSA_GRID_PARAM, const float* logits, float* dlogits, float* elem_loss, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float margin = 1.0f - p.beta * logits[i];
     if (margin > 0.0f) { elem_loss[i] = margin; dlogits[i] = -p.beta * p.param; }
     else { elem_loss[i] = 0.0f; dlogits[i] = 0.0f; }
 }
 
-extern "C" __global__ void audio_spec_mag_fwd_f32(const float* spec, float* mag, ElemParams p) {
+extern "C" __global__ void audio_spec_mag_fwd_f32(TENSA_GRID_PARAM, const float* spec, float* mag, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float r = spec[i * 2], im = spec[i * 2 + 1];
     mag[i] = sqrtf(fmaf(r, r, im * im) + p.param);
 }
 
 extern "C" __global__ void audio_spec_mag_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* spec, const float* mag, const float* d_mag, float* d_spec, ElemParams p
 ) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
@@ -1077,7 +1103,7 @@ struct Layout4dParams { uint batch, c, h, w; };
 struct PowerSpecParams { uint batch, n_frames, n_freq; float eps, scale; uint _p0, _p1, _p2; };
 struct Pad1dParams { uint batch, wav_len, out_len, _p0; };
 
-extern "C" __global__ void audio_axpby_f32(const float* a, const float* b, float* out, ElemParams p) {
+extern "C" __global__ void audio_axpby_f32(TENSA_GRID_PARAM, const float* a, const float* b, float* out, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float va = (p.param != 0.0f) ? (p.param * a[i]) : 0.0f;
     float vb = (p.beta != 0.0f) ? (p.beta * b[i]) : 0.0f;
@@ -1085,6 +1111,7 @@ extern "C" __global__ void audio_axpby_f32(const float* a, const float* b, float
 }
 
 extern "C" __global__ void audio_qkv_split_f32(
+    TENSA_GRID_PARAM,
     const float* qkv, float* q, float* k, float* v, NormParams p
 ) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;
@@ -1095,6 +1122,7 @@ extern "C" __global__ void audio_qkv_split_f32(
 }
 
 extern "C" __global__ void audio_qkv_merge_f32(
+    TENSA_GRID_PARAM,
     const float* dq, const float* dk, const float* dv, float* dqkv, NormParams p
 ) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;
@@ -1104,7 +1132,7 @@ extern "C" __global__ void audio_qkv_merge_f32(
     dqkv[dst] = dq[src]; dqkv[dst + p.cols] = dk[src]; dqkv[dst + p.cols * 2] = dv[src];
 }
 
-extern "C" __global__ void audio_log_mel_crop_f32(const float* raw_mel, float* out_mel, MelCropParams p) {
+extern "C" __global__ void audio_log_mel_crop_f32(TENSA_GRID_PARAM, const float* raw_mel, float* out_mel, MelCropParams p) {
     uint m = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
     if (m >= p.n_mel || t >= p.t_out || b >= p.batch) return;
     unsigned long long src = ((unsigned long long)b * p.n_frames + t) * p.n_mel + m;
@@ -1113,6 +1141,7 @@ extern "C" __global__ void audio_log_mel_crop_f32(const float* raw_mel, float* o
 }
 
 extern "C" __global__ void audio_spec_stats_f32(
+    TENSA_GRID_PARAM,
     const float* mg_p, const float* mg_g, const float* ml_p, const float* ml_g,
     float* stats_out, SpecLossParams p
 ) {
@@ -1151,6 +1180,7 @@ extern "C" __global__ void audio_spec_stats_f32(
 }
 
 extern "C" __global__ void audio_spec_grad_mag_f32(
+    TENSA_GRID_PARAM,
     const float* mg_p, const float* mg_g, const float* stats_in, float* d_mag, SpecLossParams p
 ) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.mag_len) return;
@@ -1167,6 +1197,7 @@ extern "C" __global__ void audio_spec_grad_mag_f32(
 }
 
 extern "C" __global__ void audio_spec_grad_mel_f32(
+    TENSA_GRID_PARAM,
     const float* ml_p, const float* ml_g, float* d_ml, SpecLossParams p
 ) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.mel_len) return;
@@ -1181,21 +1212,21 @@ extern "C" __global__ void audio_spec_grad_mel_f32(
     }
 }
 
-extern "C" __global__ void audio_nhwc_to_nchw_f32(const float* src, float* dst, Layout4dParams p) {
+extern "C" __global__ void audio_nhwc_to_nchw_f32(TENSA_GRID_PARAM, const float* src, float* dst, Layout4dParams p) {
     uint w = blockIdx.x * blockDim.x + threadIdx.x, h = blockIdx.y * blockDim.y + threadIdx.y, bc = blockIdx.z;
     if (w >= p.w || h >= p.h || bc >= p.batch * p.c) return;
     uint b = bc / p.c, c = bc % p.c;
     dst[(((unsigned long long)b * p.c + c) * p.h + h) * p.w + w] = src[(((unsigned long long)b * p.h + h) * p.w + w) * p.c + c];
 }
 
-extern "C" __global__ void audio_nchw_to_nhwc_f32(const float* src, float* dst, Layout4dParams p) {
+extern "C" __global__ void audio_nchw_to_nhwc_f32(TENSA_GRID_PARAM, const float* src, float* dst, Layout4dParams p) {
     uint w = blockIdx.x * blockDim.x + threadIdx.x, h = blockIdx.y * blockDim.y + threadIdx.y, bc = blockIdx.z;
     if (w >= p.w || h >= p.h || bc >= p.batch * p.c) return;
     uint b = bc / p.c, c = bc % p.c;
     dst[(((unsigned long long)b * p.h + h) * p.w + w) * p.c + c] = src[(((unsigned long long)b * p.c + c) * p.h + h) * p.w + w];
 }
 
-extern "C" __global__ void audio_power_log_spec_fwd_f32(const float* spec, float* out_nchw, PowerSpecParams p) {
+extern "C" __global__ void audio_power_log_spec_fwd_f32(TENSA_GRID_PARAM, const float* spec, float* out_nchw, PowerSpecParams p) {
     uint t = blockIdx.x * blockDim.x + threadIdx.x, f = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
     if (t >= p.n_frames || f >= p.n_freq || b >= p.batch) return;
     unsigned long long sb = (((unsigned long long)b * p.n_frames + t) * p.n_freq + f) * 2;
@@ -1204,6 +1235,7 @@ extern "C" __global__ void audio_power_log_spec_fwd_f32(const float* spec, float
 }
 
 extern "C" __global__ void audio_power_log_spec_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* spec, const float* d_out_nchw, float* d_spec, PowerSpecParams p
 ) {
     uint t = blockIdx.x * blockDim.x + threadIdx.x, f = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
@@ -1214,14 +1246,14 @@ extern "C" __global__ void audio_power_log_spec_bwd_f32(
     d_spec[sb] = g * r; d_spec[sb + 1] = g * im;
 }
 
-extern "C" __global__ void audio_reflect_pad_1d_fwd_f32(const float* wav, float* out, Pad1dParams p) {
+extern "C" __global__ void audio_reflect_pad_1d_fwd_f32(TENSA_GRID_PARAM, const float* wav, float* out, Pad1dParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
     if (i >= p.out_len || b >= p.batch) return;
     uint src_i = (i < p.wav_len) ? i : (2 * p.wav_len - 2 - i);
     out[(unsigned long long)b * p.out_len + i] = wav[(unsigned long long)b * p.wav_len + src_i];
 }
 
-extern "C" __global__ void audio_reflect_pad_1d_bwd_f32(const float* d_out, float* d_wav, Pad1dParams p) {
+extern "C" __global__ void audio_reflect_pad_1d_bwd_f32(TENSA_GRID_PARAM, const float* d_out, float* d_wav, Pad1dParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x, b = blockIdx.y;
     if (i >= p.wav_len || b >= p.batch) return;
     unsigned long long ob = (unsigned long long)b * p.out_len;
@@ -1234,14 +1266,14 @@ extern "C" __global__ void audio_reflect_pad_1d_bwd_f32(const float* d_out, floa
     d_wav[(unsigned long long)b * p.wav_len + i] = acc;
 }
 
-extern "C" __global__ void audio_l1_grad_acc_f32(const float* a, const float* b, float* d_a, ElemParams p) {
+extern "C" __global__ void audio_l1_grad_acc_f32(TENSA_GRID_PARAM, const float* a, const float* b, float* d_a, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float d = a[i] - b[i];
     float g = (d > 0.0f) ? p.param : ((d < 0.0f) ? -p.param : 0.0f);
     d_a[i] = (p.beta != 0.0f) ? fmaf(p.beta, d_a[i], g) : g;
 }
 
-extern "C" __global__ void audio_mean_reduce_f32(const float* x, float* out, ElemParams p) {
+extern "C" __global__ void audio_mean_reduce_f32(TENSA_GRID_PARAM, const float* x, float* out, ElemParams p) {
     uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     float s = 0.0f; for (uint i = tid; i < p.n; i += 256) s += x[i];
     s = audio_warp_sum(s); __shared__ float sh[8];
@@ -1253,7 +1285,7 @@ extern "C" __global__ void audio_mean_reduce_f32(const float* x, float* out, Ele
     }
 }
 
-extern "C" __global__ void audio_l1_mean_reduce_f32(const float* a, const float* b, float* out, ElemParams p) {
+extern "C" __global__ void audio_l1_mean_reduce_f32(TENSA_GRID_PARAM, const float* a, const float* b, float* out, ElemParams p) {
     uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     float s = 0.0f; for (uint i = tid; i < p.n; i += 256) s += fabsf(a[i] - b[i]);
     s = audio_warp_sum(s); __shared__ float sh[8];
@@ -1265,7 +1297,7 @@ extern "C" __global__ void audio_l1_mean_reduce_f32(const float* a, const float*
     }
 }
 
-extern "C" __global__ void audio_fill_f32(float* out, ElemParams p) {
+extern "C" __global__ void audio_fill_f32(TENSA_GRID_PARAM, float* out, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     out[i] = p.param;
 }
@@ -1274,6 +1306,7 @@ extern "C" __global__ void audio_fill_f32(float* out, ElemParams p) {
 struct SplitKGemmParams { uint m, k, n, splits; float alpha, beta; uint _p0, _p1; };
 
 extern "C" __global__ void audio_f32_gemm_tn_splitk(
+    TENSA_GRID_PARAM,
     const float* a, const float* b, float* partial, SplitKGemmParams p
 ) {
     uint row0 = blockIdx.y * 32, col0 = blockIdx.x * 32, s = blockIdx.z;
@@ -1313,7 +1346,7 @@ extern "C" __global__ void audio_f32_gemm_tn_splitk(
     }
 }
 
-extern "C" __global__ void audio_splitk_reduce_f32(const float* partial, float* c, SplitKGemmParams p) {
+extern "C" __global__ void audio_splitk_reduce_f32(TENSA_GRID_PARAM, const float* partial, float* c, SplitKGemmParams p) {
     unsigned long long mn = (unsigned long long)p.m * p.n;
     unsigned long long i = (unsigned long long)blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= mn) return;
@@ -1323,7 +1356,7 @@ extern "C" __global__ void audio_splitk_reduce_f32(const float* partial, float* 
     c[i] = (p.beta != 0.0f) ? fmaf(p.beta, c[i], val) : val;
 }
 
-extern "C" __global__ void audio_bias_bwd_splitk_f32(const float* dy, float* partial, SplitKGemmParams p) {
+extern "C" __global__ void audio_bias_bwd_splitk_f32(TENSA_GRID_PARAM, const float* dy, float* partial, SplitKGemmParams p) {
     uint col = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     if (col >= p.n || s >= p.splits) return;
     uint r_per = (p.k + p.splits - 1) / p.splits;
@@ -1339,6 +1372,7 @@ extern "C" __global__ void audio_bias_bwd_splitk_f32(const float* dy, float* par
 }
 
 extern "C" __global__ void audio_spec_stats_p1_f32(
+    TENSA_GRID_PARAM,
     const float* mg_p, const float* mg_g, const float* ml_p, const float* ml_g,
     float* partial, SpecLossParams p
 ) {
@@ -1366,7 +1400,7 @@ extern "C" __global__ void audio_spec_stats_p1_f32(
     }
 }
 
-extern "C" __global__ void audio_spec_stats_p2_f32(const float* partial, float* stats_out, SpecLossParams p) {
+extern "C" __global__ void audio_spec_stats_p2_f32(TENSA_GRID_PARAM, const float* partial, float* stats_out, SpecLossParams p) {
     uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     float v0 = audio_warp_sum(partial[tid * 4 + 0]), v1 = audio_warp_sum(partial[tid * 4 + 1]);
     float v2 = audio_warp_sum(partial[tid * 4 + 2]), v3 = audio_warp_sum(partial[tid * 4 + 3]);
@@ -1391,6 +1425,7 @@ struct ImplicitConv2dParams {
 };
 
 extern "C" __global__ void audio_conv2d_implicit_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* w, const float* bias, float* y_nchw, float* act_nchw, ImplicitConv2dParams p
 ) {
     uint hw_out = p.h_out * p.w_out, m_tot = p.batch * hw_out, k_area = p.kh * p.kw, k_tot = p.c_in * k_area;
@@ -1459,6 +1494,7 @@ extern "C" __global__ void audio_conv2d_implicit_fwd_f32(
 }
 
 extern "C" __global__ void audio_conv2d_implicit_bwd_dw_splitk_f32(
+    TENSA_GRID_PARAM,
     const float* dy_nchw, const float* x_nchw, float* partial, ImplicitConv2dParams p
 ) {
     uint hw_out = p.h_out * p.w_out, k_tot = p.batch * hw_out, k_area = p.kh * p.kw, fan_in = p.c_in * k_area;
@@ -1532,6 +1568,7 @@ extern "C" __global__ void audio_conv2d_implicit_bwd_dw_splitk_f32(
 }
 
 extern "C" __global__ void audio_bias_bwd_nchw_splitk_f32(
+    TENSA_GRID_PARAM,
     const float* dy_nchw, float* partial, ImplicitConv2dParams p
 ) {
     uint c = blockIdx.x, s = blockIdx.y, tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
@@ -1557,7 +1594,7 @@ struct GradScaleParams { uint num_params; float max_grad_norm; uint _p0, _p1; };
 struct AudioAdamWParams { uint count; float lr, beta1, beta2, eps, weight_decay, bc1, bc2; };
 struct EmbedDomParams { uint batch, seq_len, dim, _p0; };
 
-extern "C" __global__ void audio_param_norm_sq_f32(const float* g, float* out_norms, ParamNormParams p) {
+extern "C" __global__ void audio_param_norm_sq_f32(TENSA_GRID_PARAM, const float* g, float* out_norms, ParamNormParams p) {
     uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     float sq = 0.0f; for (uint i = tid; i < p.count; i += 256) sq = fmaf(g[i], g[i], sq);
     sq = audio_warp_sum(sq); __shared__ float sh[8];
@@ -1568,7 +1605,7 @@ extern "C" __global__ void audio_param_norm_sq_f32(const float* g, float* out_no
     }
 }
 
-extern "C" __global__ void audio_grad_scale_compute_f32(const float* in_norms, float* scale_out, GradScaleParams p) {
+extern "C" __global__ void audio_grad_scale_compute_f32(TENSA_GRID_PARAM, const float* in_norms, float* scale_out, GradScaleParams p) {
     uint tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     float s = 0.0f; for (uint i = tid; i < p.num_params; i += 256) s += in_norms[i];
     s = audio_warp_sum(s); __shared__ float sh[8];
@@ -1584,6 +1621,7 @@ extern "C" __global__ void audio_grad_scale_compute_f32(const float* in_norms, f
 }
 
 extern "C" __global__ void audio_adamw_devscale_f32(
+    TENSA_GRID_PARAM,
     float* w, float* g, float* m, float* v, const float* scale_in, AudioAdamWParams p
 ) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.count) return;
@@ -1597,6 +1635,7 @@ extern "C" __global__ void audio_adamw_devscale_f32(
 }
 
 extern "C" __global__ void audio_conv2d_implicit_bwd_dx_f32(
+    TENSA_GRID_PARAM,
     const float* dy_nchw, const float* w, float* dx_nchw, ImplicitConv2dParams p
 ) {
     uint phase = blockIdx.z;
@@ -1675,6 +1714,7 @@ extern "C" __global__ void audio_conv2d_implicit_bwd_dx_f32(
 // SM75+ Tensor Core MMA (`tensa_mma_m16n8k16_tc`: BF16 on SM80+, clamped FP16 on SM75, FP32 acc)
 // with exact FP32 fallback on pre-Turing architectures.
 extern "C" __global__ void audio_conv2d_implicit_fwd_f16acc(
+    TENSA_GRID_PARAM,
     const float* x, const float* w, const float* bias, float* y_nchw, float* act_nchw, ImplicitConv2dParams p
 ) {
     uint hw_out = p.h_out * p.w_out, m_tot = p.batch * hw_out, k_area = p.kh * p.kw, k_tot = p.c_in * k_area;
@@ -1845,6 +1885,7 @@ extern "C" __global__ void audio_conv2d_implicit_fwd_f16acc(
 }
 
 extern "C" __global__ void audio_conv2d_implicit_bwd_dw_splitk_f16acc(
+    TENSA_GRID_PARAM,
     const float* dy_nchw, const float* x_nchw, float* partial, ImplicitConv2dParams p
 ) {
     uint hw_out = p.h_out * p.w_out, k_tot = p.batch * hw_out, k_area = p.kh * p.kw, fan_in = p.c_in * k_area;
@@ -2007,6 +2048,7 @@ extern "C" __global__ void audio_conv2d_implicit_bwd_dw_splitk_f16acc(
 }
 
 extern "C" __global__ void audio_conv2d_implicit_bwd_dx_f16acc(
+    TENSA_GRID_PARAM,
     const float* dy_nchw, const float* w, float* dx_nchw, ImplicitConv2dParams p
 ) {
     uint phase = blockIdx.z;
@@ -2170,6 +2212,7 @@ extern "C" __global__ void audio_conv2d_implicit_bwd_dx_f16acc(
 
 // CUDA Flash SDPA entrypoints (shared-memory 16x32 tiled K/V/Q, TG = 64 = 2 warps)
 extern "C" __global__ void audio_sdpa_flash_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* q, const float* k, const float* v, const float* mask, float* out, float* lse, AudioSdpaParams p
 ) {
     uint q0 = blockIdx.x * 16, h = blockIdx.y, b = blockIdx.z;
@@ -2217,6 +2260,7 @@ extern "C" __global__ void audio_sdpa_flash_fwd_f32(
 }
 
 extern "C" __global__ void audio_sdpa_flash_bwd_dq_f32(
+    TENSA_GRID_PARAM,
     const float* q, const float* k, const float* v, const float* mask, const float* out,
     const float* dout, const float* lse, float* dq, float* d_buf, AudioSdpaParams p
 ) {
@@ -2269,6 +2313,7 @@ extern "C" __global__ void audio_sdpa_flash_bwd_dq_f32(
 }
 
 extern "C" __global__ void audio_sdpa_flash_bwd_dkv_f32(
+    TENSA_GRID_PARAM,
     const float* q, const float* k, const float* v, const float* mask, const float* dout,
     const float* lse, const float* d_buf, float* dk, float* dv, AudioSdpaParams p
 ) {
@@ -2322,6 +2367,7 @@ extern "C" __global__ void audio_sdpa_flash_bwd_dkv_f32(
 
 // 11.5 Epilogue-Fused GEMM+GELU, GEMM+ResScaleAdd, STFT+Mag, Embed+Domain
 extern "C" __global__ void audio_f32_gemm_nt_gelu(
+    TENSA_GRID_PARAM,
     const float* a, const float* b, const float* bias, float* pre_out, float* gelu_out, AudioGemmParams p
 ) {
     uint row0 = blockIdx.y * 32, col0 = blockIdx.x * 32;
@@ -2362,6 +2408,7 @@ extern "C" __global__ void audio_f32_gemm_nt_gelu(
 }
 
 extern "C" __global__ void audio_f32_gemm_nt_res_scale(
+    TENSA_GRID_PARAM,
     const float* a, const float* b, const float* bias, const float* res, const float* gamma,
     float* raw_out, float* fused_out, AudioGemmParams p
 ) {
@@ -2403,6 +2450,7 @@ extern "C" __global__ void audio_f32_gemm_nt_res_scale(
 }
 
 extern "C" __global__ void audio_stft_fwd_mag_f32(
+    TENSA_GRID_PARAM,
     const float* wav, const float* win, float* spec, float* mag, StftParams p
 ) {
     uint f = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
@@ -2427,6 +2475,7 @@ extern "C" __global__ void audio_stft_fwd_mag_f32(
 }
 
 extern "C" __global__ void audio_embed_dom_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* emb, const float* dom_emb, const uint* ids, const uint* domains, float* out, EmbedDomParams p
 ) {
     uint d = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
@@ -2436,6 +2485,7 @@ extern "C" __global__ void audio_embed_dom_fwd_f32(
 }
 
 extern "C" __global__ void audio_add_dom_f32(
+    TENSA_GRID_PARAM,
     const float* dom_emb, const uint* domains, float* x, EmbedDomParams p
 ) {
     uint d = blockIdx.x * blockDim.x + threadIdx.x, s = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
@@ -2444,7 +2494,7 @@ extern "C" __global__ void audio_add_dom_f32(
 }
 
 // 9. Tier-C v2 Primitives: ConvTranspose1d (col2im+bias), Snake1d, LSGAN, PadLastFrame, AdaLN, Masked BCE
-extern "C" __global__ void audio_col2im_1d_bias_f32(const float* col, const float* bias, float* out, Im2Col1dParams p) {
+extern "C" __global__ void audio_col2im_1d_bias_f32(TENSA_GRID_PARAM, const float* col, const float* bias, float* out, Im2Col1dParams p) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x;
     uint ti = blockIdx.y * blockDim.y + threadIdx.y;
     uint b = blockIdx.z;
@@ -2461,7 +2511,7 @@ extern "C" __global__ void audio_col2im_1d_bias_f32(const float* col, const floa
     out[((unsigned long long)b * p.t_in + ti) * p.c_in + c] = acc;
 }
 
-extern "C" __global__ void audio_snake1d_fwd_f32(const float* x, const float* log_alpha, float* y, NormParams p) {
+extern "C" __global__ void audio_snake1d_fwd_f32(TENSA_GRID_PARAM, const float* x, const float* log_alpha, float* y, NormParams p) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;
     if (c >= p.cols || r >= p.rows) return;
     float a = (p.eps > 0.0f) ? expf(fminf(fmaxf(log_alpha[c], -p.eps), p.eps)) : log_alpha[c];
@@ -2471,6 +2521,7 @@ extern "C" __global__ void audio_snake1d_fwd_f32(const float* x, const float* lo
 }
 
 extern "C" __global__ void audio_snake1d_bwd_dx_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* log_alpha, const float* dy, float* dx, NormParams p
 ) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x, r = blockIdx.y * blockDim.y + threadIdx.y;
@@ -2482,6 +2533,7 @@ extern "C" __global__ void audio_snake1d_bwd_dx_f32(
 }
 
 extern "C" __global__ void audio_snake1d_bwd_dalpha_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* log_alpha, const float* dy, float* dlog_alpha, NormParams p
 ) {
     uint c = blockIdx.x, tid = threadIdx.x;
@@ -2507,21 +2559,21 @@ extern "C" __global__ void audio_snake1d_bwd_dalpha_f32(
     if (tid == 0) dlog_alpha[c] = (p.beta != 0.0f) ? fmaf(p.beta, dlog_alpha[c], sdata[0]) : sdata[0];
 }
 
-extern "C" __global__ void audio_lsgan_f32(const float* logits, float* dlogits, float* elem_loss, ElemParams p) {
+extern "C" __global__ void audio_lsgan_f32(TENSA_GRID_PARAM, const float* logits, float* dlogits, float* elem_loss, ElemParams p) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
     float diff = logits[i] - p.beta;
     elem_loss[i] = diff * diff;
     dlogits[i] = 2.0f * p.param * diff;
 }
 
-extern "C" __global__ void audio_pad_last_frame_f32(const float* inp, float* out, EmbedDomParams p) {
+extern "C" __global__ void audio_pad_last_frame_f32(TENSA_GRID_PARAM, const float* inp, float* out, EmbedDomParams p) {
     uint d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
     if (d >= p.dim || t > p.seq_len || b >= p.batch) return;
     uint src_t = (t < p.seq_len) ? t : (p.seq_len - 1);
     out[((unsigned long long)b * (p.seq_len + 1) + t) * p.dim + d] = inp[((unsigned long long)b * p.seq_len + src_t) * p.dim + d];
 }
 
-extern "C" __global__ void audio_pad_last_frame_bwd_f32(const float* dout, float* dinp, EmbedDomParams p) {
+extern "C" __global__ void audio_pad_last_frame_bwd_f32(TENSA_GRID_PARAM, const float* dout, float* dinp, EmbedDomParams p) {
     uint d = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
     if (d >= p.dim || t >= p.seq_len || b >= p.batch) return;
     unsigned long long bo = (unsigned long long)b * (p.seq_len + 1);
@@ -2530,7 +2582,7 @@ extern "C" __global__ void audio_pad_last_frame_bwd_f32(const float* dout, float
     dinp[((unsigned long long)b * p.seq_len + t) * p.dim + d] = v;
 }
 
-extern "C" __global__ void audio_ada_mod_fwd_f32(const float* h, const float* ada, float* out, EmbedDomParams p) {
+extern "C" __global__ void audio_ada_mod_fwd_f32(TENSA_GRID_PARAM, const float* h, const float* ada, float* out, EmbedDomParams p) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
     if (c >= p.dim || t >= p.seq_len || b >= p.batch) return;
     unsigned long long ab = (unsigned long long)b * (p.dim * 3), idx = ((unsigned long long)b * p.seq_len + t) * p.dim + c;
@@ -2538,6 +2590,7 @@ extern "C" __global__ void audio_ada_mod_fwd_f32(const float* h, const float* ad
 }
 
 extern "C" __global__ void audio_ada_mod_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* h, const float* ada, const float* dout, float* dh, float* dada, EmbedDomParams p
 ) {
     uint c = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
@@ -2555,6 +2608,7 @@ extern "C" __global__ void audio_ada_mod_bwd_f32(
 }
 
 extern "C" __global__ void audio_ada_gate_res_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* res, const float* h, const float* ada, float* out, EmbedDomParams p
 ) {
     uint c = blockIdx.x * blockDim.x + threadIdx.x, t = blockIdx.y * blockDim.y + threadIdx.y, b = blockIdx.z;
@@ -2565,6 +2619,7 @@ extern "C" __global__ void audio_ada_gate_res_fwd_f32(
 }
 
 extern "C" __global__ void audio_ada_gate_res_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* h, const float* ada, const float* dout, float* dh, float* dada, EmbedDomParams p
 ) {
     uint c = blockIdx.x, b = blockIdx.y, tid = threadIdx.x;
@@ -2582,6 +2637,7 @@ extern "C" __global__ void audio_ada_gate_res_bwd_f32(
 }
 
 extern "C" __global__ void audio_bce_logits_f32(
+    TENSA_GRID_PARAM,
     const float* logits, const float* target, const float* mask, float* dlogits, float* elem_loss, ElemParams p
 ) {
     uint i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= p.n) return;
@@ -2604,6 +2660,7 @@ struct AdaIn1dParams {
 };
 
 extern "C" __global__ void audio_adain1d_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* gb, float* y, float* mean_out, float* rstd_out, AdaIn1dParams p
 ) {
     uint lane = threadIdx.x, ty = threadIdx.y, c = blockIdx.x * 32u + lane, b = blockIdx.y;
@@ -2650,6 +2707,7 @@ extern "C" __global__ void audio_adain1d_fwd_f32(
 }
 
 extern "C" __global__ void audio_adain1d_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* gb, const float* mean_in, const float* rstd_in,
     const float* dy, float* dx, float* dgb, AdaIn1dParams p
 ) {
@@ -2687,6 +2745,7 @@ extern "C" __global__ void audio_adain1d_bwd_f32(
 }
 
 extern "C" __global__ void audio_adain1d_leaky_relu_fwd_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* gb, float* y, float* mean_out, float* rstd_out, AdaIn1dParams p
 ) {
     uint lane = threadIdx.x, ty = threadIdx.y, c = blockIdx.x * 32u + lane, b = blockIdx.y;
@@ -2735,6 +2794,7 @@ extern "C" __global__ void audio_adain1d_leaky_relu_fwd_f32(
 }
 
 extern "C" __global__ void audio_adain1d_leaky_relu_bwd_f32(
+    TENSA_GRID_PARAM,
     const float* x, const float* gb, const float* mean_in, const float* rstd_in,
     const float* dy, float* dx, float* dgb, AdaIn1dParams p
 ) {

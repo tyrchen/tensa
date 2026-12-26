@@ -6,6 +6,8 @@
 
 use std::{collections::HashMap, path::Path};
 
+use tensa_core::CUDA_LAUNCH_PARAMS;
+
 const CUDA_FILES: &[&str] = &[
     "cuda/common.cuh",
     "cuda/dense_bf16.cu",
@@ -134,4 +136,14 @@ fn test_should_have_no_duplicate_cuda_device_or_kernel_definitions() {
         "sanity check: expected >= 40 CUDA kernels/helpers across bundle, found {}",
         seen.len()
     );
+}
+
+/// Hand-written kernels take their leading parameters from `TENSA_GRID_PARAM`; generated kernels
+/// and the runtime take them from `CUDA_LAUNCH_PARAMS`.
+#[test]
+fn test_should_match_grid_param_macro_with_runtime_launch_abi() {
+    let params = include_str!("../cuda/common.cuh")
+        .lines()
+        .find_map(|line| line.strip_prefix("#define TENSA_GRID_PARAM "));
+    assert_eq!(params, Some(CUDA_LAUNCH_PARAMS.join(", ").as_str()));
 }
