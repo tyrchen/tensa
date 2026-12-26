@@ -136,11 +136,13 @@ tensa-vision-train = { version = "0.12.1", path = "crates/vision-train" }
 
 # qwen4 model crates (preserve crates.io package names & independent versions)
 qwen4-rs-backend = { version = "0.5.5", path = "models/qwen4/crates/backend" }
-qwen4-rs-conformance = { version = "0.5.5", path = "models/qwen4/crates/conformance" }
 qwen4-rs-core = { version = "0.5.5", path = "models/qwen4/crates/core" }
 qwen4-rs-engine = { version = "0.5.5", path = "models/qwen4/crates/engine" }
-qwen4-rs-reference = { version = "0.5.5", path = "models/qwen4/crates/reference" }
 qwen4-rs-tokenizer = { version = "0.5.5", path = "models/qwen4/crates/tokenizer" }
+
+# Path-only test helpers stay out of published Qwen4 manifests.
+qwen4-rs-conformance = { path = "models/qwen4/crates/conformance" }
+qwen4-rs-reference = { path = "models/qwen4/crates/reference" }
 
 # cohere-asr model crates (preserve crates.io package names & independent versions)
 cohere-transcribe = { version = "0.1.0", path = "models/cohere-asr/crates/engine" }

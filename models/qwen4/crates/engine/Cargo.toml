@@ -9,6 +9,13 @@ documentation.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
+# These targets require the workspace-only conformance and reference crates.
+exclude = [
+    "tests/paged_q4_nvme_spill.rs",
+    "tests/qwen4_deep_e2e.rs",
+    "tests/qwen4_lifecycle_and_equivalence_e2e.rs",
+    "examples/m4_decode_kernels_bench.rs",
+]
 
 [features]
 default = []

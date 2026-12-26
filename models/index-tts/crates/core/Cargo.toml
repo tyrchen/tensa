@@ -8,6 +8,8 @@ authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 readme.workspace = true
+# The large reference fixture and the director integration test are workspace-only.
+exclude = ["fixtures/golden_ref.safetensors", "tests/index_tts_e2e.rs"]
 license-file.workspace = true
 documentation.workspace = true
 repository.workspace = true
@@ -46,7 +48,8 @@ tensa-metal.workspace = true
 [dev-dependencies]
 approx.workspace = true
 criterion.workspace = true
-index-tts-rs-director.workspace = true
+# Keep the reverse test dependency out of the published core package.
+index-tts-rs-director = { path = "../director" }
 proptest.workspace = true
 rstest.workspace = true
 secrecy.workspace = true

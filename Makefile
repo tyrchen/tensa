@@ -252,30 +252,21 @@ check-boundaries-static:
 check-lifecycle: check-boundaries-static
 	@cargo test -p tensa --test lifecycle_closure -- --test-threads=1
 
-# Validate crates.io server-side metadata constraints (<= 5 keywords, <= 5 categories) before publish.
-check-crate-metadata:
-	@python3 -c 'import glob, sys, tomllib; \
-	bad = []; \
-	[bad.append((p, len(pkg.get("keywords", [])), len(pkg.get("categories", [])))) \
-	 for p in sorted(glob.glob("crates/*/Cargo.toml") + glob.glob("models/qwen3*/crates/*/Cargo.toml")) \
-	 for pkg in [tomllib.load(open(p, "rb")).get("package", {})] \
-	 if pkg.get("publish", True) is not False and (len(pkg.get("keywords", [])) > 5 or len(pkg.get("categories", [])) > 5)]; \
-	bad and (print("crates.io metadata limit violation (max 5 keywords/categories):", bad, file=sys.stderr) or sys.exit(1)); \
-	print("crates.io metadata gate OK: all publishable crates have <= 5 keywords/categories")'
-
 define PUBLISH_CRATES_PY
 import datetime
 import email.utils
+import json
 import os
 import re
 import subprocess
 import sys
 import time
-import tomllib
 import urllib.request
+from pathlib import Path
 
-version = tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"]
-dry = os.environ.get("DRY_RUN", "") in ("1", "true", "yes")
+# Publish the 20 core platform crates in strict topological order.
+# `tensa-server` and model family crates are kept out of bulk crates.io publishing
+# until the pure-host plugin split and model-family consolidation land.
 crates = [
     "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
     "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-qwen3", "tensa-qwen3-asr",
@@ -283,7 +274,58 @@ crates = [
     "tensa-optim", "tensa-import", "tensa-vision-train", "tensa-lm-train", "tensa",
 ]
 
-def is_published(crate: str) -> bool:
+metadata = json.loads(subprocess.check_output(
+    ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]
+))
+packages = {p["name"]: p for p in metadata["packages"]}
+versions = {}
+for crate in crates:
+    if crate not in packages or crate in versions:
+        sys.exit(f"Unknown or duplicate release crate: {crate}")
+    pkg = packages[crate]
+    root = Path(pkg["manifest_path"]).parent
+    if pkg["publish"] is not None and "crates-io" not in pkg["publish"]:
+        sys.exit(f"{crate}: publishing to crates.io is disabled")
+    for key in ("description", "repository", "readme"):
+        if not pkg[key]:
+            sys.exit(f"{crate}: missing {key}")
+    if not (root / pkg["readme"]).is_file():
+        sys.exit(f"{crate}: missing readme file")
+    if not pkg["license"] and not (pkg["license_file"] and (root / pkg["license_file"]).is_file()):
+        sys.exit(f"{crate}: missing license or license file")
+    if len(pkg["keywords"]) > 5 or len(pkg["categories"]) > 5:
+        sys.exit(f"{crate}: max 5 keywords and 5 categories")
+    # Cargo retains versioned dev-dependencies in the packaged manifest and lockfile.
+    for dep in pkg["dependencies"]:
+        if not dep.get("path") or (dep["kind"] == "dev" and dep["req"] == "*"):
+            continue
+        name = dep["name"]
+        if name not in versions:
+            sys.exit(f"{crate}: publish {name} first")
+        if dep["req"] == "*":
+            sys.exit(f"{crate}: missing registry version for {name}")
+    versions[crate] = pkg["version"]
+
+print(f"crates.io metadata and publish order OK for {len(crates)} crates")
+if sys.argv[1:] != ["--publish"]:
+    sys.exit(0)
+
+dry = os.environ.get("DRY_RUN", "").lower()
+if dry not in ("", "0", "false", "no", "1", "true", "yes"):
+    sys.exit("Expected DRY_RUN=1 or DRY_RUN=0")
+if dry in ("1", "true", "yes"):
+    # A single invocation lets Cargo stage unpublished siblings in its temporary registry.
+    args = [arg for crate in crates for arg in ("-p", crate)]
+    subprocess.run(["cargo", "package", "--locked", "--no-verify", *args], check=True)
+    for crate, version in versions.items():
+        archive = Path(metadata["target_directory"]) / "package" / f"{crate}-{version}.crate"
+        size = archive.stat().st_size
+        print(f"{crate}@{version}: {size} bytes")
+        if size >= 10 * 1024 * 1024:
+            sys.exit(f"{archive} exceeds the crates.io size limit")
+    sys.exit(0)
+
+def is_published(crate: str, version: str) -> bool:
     req = urllib.request.Request(
         f"https://crates.io/api/v1/crates/{crate}/{version}",
         headers={"User-Agent": "tensa-publish-crates"},
@@ -293,17 +335,15 @@ def is_published(crate: str) -> bool:
     except Exception:
         return False
 
-for crate in crates:
-    if not dry and is_published(crate):
+for crate, version in versions.items():
+    if is_published(crate, version):
         print(f"SKIP {crate}@{version} (already on crates.io)", flush=True)
         continue
     attempt = 0
     while True:
         attempt += 1
         ts = datetime.datetime.now().strftime("%H:%M:%S")
-        cmd = ["cargo", "publish", "-p", crate, "--locked"] + (
-            ["--dry-run"] if dry else ["--no-verify"]
-        )
+        cmd = ["cargo", "publish", "-p", crate, "--locked", "--no-verify"]
         print(f"[{ts}] Publishing {crate}@{version} (attempt {attempt})...", flush=True)
         p = subprocess.run(cmd, capture_output=True, text=True)
         out = (p.stdout or "") + "\n" + (p.stderr or "")
@@ -340,21 +380,22 @@ for crate in crates:
         else:
             print(out, file=sys.stderr, flush=True)
             sys.exit(1)
-    if not dry:
-        for _ in range(18):
-            if is_published(crate):
-                break
-            time.sleep(5)
+    for _ in range(18):
+        if is_published(crate, version):
+            break
+        time.sleep(5)
 
-print(f"All {len(crates)} tensa crates processed for v{version}.", flush=True)
+print(f"All {len(crates)} tensa crates processed.", flush=True)
 endef
 export PUBLISH_CRATES_PY
 
-# Publish all 18 public tensa-* / tensa crates locally in topological order with automatic
-# idempotency, sparse-index propagation waits, and RFC2822 429 rate-limit backoff.
-# Pass DRY_RUN=1 to verify packaging without uploading.
-publish-crates: check-crate-metadata
-	@DRY_RUN="$(DRY_RUN)" python3 -u -c "$$PUBLISH_CRATES_PY"
+check-crate-metadata:
+	@python3 -c "$$PUBLISH_CRATES_PY"
+
+# Publish locally with idempotency, index propagation waits and RFC2822 backoff.
+# Pass DRY_RUN=1 to package the entire graph and check sizes without uploading.
+publish-crates:
+	@DRY_RUN="$(DRY_RUN)" python3 -u -c "$$PUBLISH_CRATES_PY" --publish
 
 release:
 	@cargo release tag --execute
