@@ -490,7 +490,26 @@ fn qwen3_asr_metal_e2e_audio_cache_prefill_bias_lse_verify_and_trim() {
     assert_eq!(batch_lps.len(), 2);
     assert!(batch_lps.iter().all(|v| v.is_finite() && *v <= 0.0));
 
-    // 4. trim_memory and clean text-only prefill recovery
+    // 4. Undersized mel and audio feature slices must return Err instead of panicking
+    assert!(
+        asr.encode_audio_f32(&[0.0_f32; 10], 50, 1.0, None).is_err(),
+        "undersized mel slice must return error"
+    );
+    assert!(
+        asr.prefill_prompt_and_audio(
+            &prefix,
+            &cold_feats[..10],
+            cold_seq,
+            &suffix,
+            &[],
+            &[],
+            false
+        )
+        .is_err(),
+        "undersized audio_feats slice must return error"
+    );
+
+    // 5. trim_memory and clean text-only prefill recovery
     asr.trim_memory();
     let (text_tok, _, text_kv) = asr.prefill_text_only(&[1, 2, 3, 4]).unwrap();
     assert!(text_tok < 64);

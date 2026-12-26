@@ -74,6 +74,27 @@ impl<B: Backend> Qwen3Asr<B> {
             }
             .into());
         }
+        let required_mel = self
+            .cfg
+            .audio
+            .num_mel_bins
+            .checked_mul(feat_len)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "Qwen3Asr::encode_audio_f32",
+                reason: "mel spectrogram dimensions overflow".to_owned(),
+            })?;
+        if mel_128_by_t.len() < required_mel {
+            return Err(BackendError::InvalidArgs {
+                kernel: "Qwen3Asr::encode_audio_f32",
+                reason: format!(
+                    "mel buffer too small: got {}, expected at least {required_mel} ({} x \
+                     {feat_len})",
+                    mel_128_by_t.len(),
+                    self.cfg.audio.num_mel_bins
+                ),
+            }
+            .into());
+        }
         let layout = AudioWindowLayout::from_cfg(&self.cfg.audio, feat_len);
 
         if let Some(c) = cache.as_deref_mut()

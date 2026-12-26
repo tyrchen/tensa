@@ -249,6 +249,12 @@ impl<B: Backend> BidirQwen3<B> {
             BackendError::Execution("bidir scratch arena not initialized".to_owned())
         })?;
         arena.reset();
+        let need_gate_up_raw = s >= 8
+            || self
+                .weights
+                .layers
+                .iter()
+                .any(|l| !matches!(l.gate_up_proj.bits, 3 | 4));
         Ok(BidirScratchSlots {
             hidden: arena.reserve(s * cfg.hidden_size * 2)?,
             normed: arena.reserve(s * cfg.hidden_size * 2)?,
@@ -256,7 +262,7 @@ impl<B: Backend> BidirQwen3<B> {
             q_rot: arena.reserve(s * q_dim * 2)?,
             attn: arena.reserve(s * q_dim * 2)?,
             mlp: arena.reserve(s * cfg.intermediate_size * 2)?,
-            gate_up_raw: if s >= 8 {
+            gate_up_raw: if need_gate_up_raw {
                 Some(arena.reserve(s * cfg.intermediate_size * 4)?)
             } else {
                 None
@@ -383,9 +389,11 @@ impl<B: Backend> BidirQwen3<B> {
             norm_p,
         )?;
 
-        if let Some(raw_gu) = v.gate_up_raw
-            && layer.gate_up_proj.bits == 4
-            && layer.gate_up_proj.in_dim.is_multiple_of(64)
+        let must_unfuse = !matches!(layer.gate_up_proj.bits, 3 | 4);
+        let use_tiled_gu =
+            s >= 8 && layer.gate_up_proj.bits == 4 && layer.gate_up_proj.in_dim.is_multiple_of(64);
+        if (must_unfuse || use_tiled_gu)
+            && let Some(raw_gu) = v.gate_up_raw
         {
             encode_quant_matmul(
                 &self.ops,

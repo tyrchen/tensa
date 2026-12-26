@@ -17,6 +17,10 @@ use safetensors::{Dtype, tensor::TensorView};
 use tensa_qwen3::{Qwen3Config, convert_bytes_to_f16};
 
 fn build_synthetic_qwen3_dir(dir: &Path) {
+    build_synthetic_qwen3_dir_with_bits(dir, 4);
+}
+
+fn build_synthetic_qwen3_dir_with_bits(dir: &Path, linear_bits: usize) {
     let vocab = 64usize;
     let hidden = 128usize;
     let inter = 256usize;
@@ -38,7 +42,7 @@ fn build_synthetic_qwen3_dir(dir: &Path) {
         "rope_theta": 1_000_000.0,
         "tie_word_embeddings": true,
         "quantization": {
-            "bits": 4,
+            "bits": linear_bits,
             "group_size": group_size,
             "embed_bits": 8
         }
@@ -133,7 +137,7 @@ fn build_synthetic_qwen3_dir(dir: &Path) {
             &format!("{p}.self_attn.q_proj"),
             q_dim,
             hidden,
-            4,
+            linear_bits,
         );
         push_quant(
             &mut owned,
@@ -142,7 +146,7 @@ fn build_synthetic_qwen3_dir(dir: &Path) {
             &format!("{p}.self_attn.k_proj"),
             kv_dim,
             hidden,
-            4,
+            linear_bits,
         );
         push_quant(
             &mut owned,
@@ -151,7 +155,7 @@ fn build_synthetic_qwen3_dir(dir: &Path) {
             &format!("{p}.self_attn.v_proj"),
             kv_dim,
             hidden,
-            4,
+            linear_bits,
         );
         push_f16(
             &mut owned,
@@ -172,7 +176,7 @@ fn build_synthetic_qwen3_dir(dir: &Path) {
             &format!("{p}.self_attn.o_proj"),
             hidden,
             q_dim,
-            4,
+            linear_bits,
         );
         push_f16(
             &mut owned,
@@ -187,7 +191,7 @@ fn build_synthetic_qwen3_dir(dir: &Path) {
             &format!("{p}.mlp.gate_proj"),
             inter,
             hidden,
-            4,
+            linear_bits,
         );
         push_quant(
             &mut owned,
@@ -196,7 +200,7 @@ fn build_synthetic_qwen3_dir(dir: &Path) {
             &format!("{p}.mlp.up_proj"),
             inter,
             hidden,
-            4,
+            linear_bits,
         );
         push_quant(
             &mut owned,
@@ -205,7 +209,7 @@ fn build_synthetic_qwen3_dir(dir: &Path) {
             &format!("{p}.mlp.down_proj"),
             hidden,
             inter,
-            4,
+            linear_bits,
         );
     }
     push_f16(
@@ -415,9 +419,41 @@ fn bidir_and_causal_qwen3_metal_e2e_prefix_pld_lora_and_lifecycle() {
         "unmount_lora must restore exact base logits"
     );
 
-    // 6. trim_memory clears KV/arena and cleanly recovers on next call
+    // 6. Overwriting cached KV slots via forward_last_logits must invalidate stale prefix metadata
+    let prefix_a = [2u32, 7, 15];
+    let prefix_b = [9u32, 18, 27];
+    let _ = causal.ensure_prefix_with_logits(&prefix_a).unwrap();
+    let _ = causal.forward_last_logits(&prefix_b, 0).unwrap();
+    assert_eq!(
+        causal.checkout_prefix_lcp(&prefix_a, 1),
+        0,
+        "overwriting pos 0 must invalidate cached prefix A"
+    );
+    let _ = causal.ensure_prefix_with_logits(&prefix_a).unwrap();
+    let after_a_restored = causal.forward_last_logits(&[23, 31], 3).unwrap();
+    for (i, (&a, &b)) in cold_last.iter().zip(after_a_restored.iter()).enumerate() {
+        assert!(
+            (a - b).abs() < 1e-3,
+            "restored prefix A KV mismatch at vocab {i}: cold={a} got={b}"
+        );
+    }
+
+    // 7. trim_memory clears KV/arena and cleanly recovers on next call
     causal.trim_memory();
     assert_eq!(causal.checkout_prefix_lcp(&seq, 1), 0);
     let post_trim = causal.forward_last_logits(&seq, 0).unwrap();
     assert_eq!(cold_last, post_trim);
+
+    // 8. 8-bit linear weights must use unfused gate/up + swiglu_interleaved cleanly (m=1 & m>1)
+    let dir8 = tempfile::tempdir().unwrap();
+    build_synthetic_qwen3_dir_with_bits(dir8.path(), 8);
+    let mut bidir8 = BidirQwen3::load_metal(dir8.path(), None, 32).unwrap();
+    let h8 = bidir8.forward_hidden_f32(&[1, 2, 3]).unwrap();
+    assert_eq!(h8.len(), 3 * 128);
+    assert!(h8.iter().all(|v| v.is_finite()));
+    let mut causal8 = CausalQwen3::load_metal(dir8.path(), 64).unwrap();
+    let l8_single = causal8.forward_last_logits(&[4], 0).unwrap();
+    let l8_multi = causal8.forward_last_logits(&[4, 5, 6], 0).unwrap();
+    assert!(l8_single.iter().all(|v| v.is_finite()));
+    assert!(l8_multi.iter().all(|v| v.is_finite()));
 }

@@ -269,6 +269,11 @@ impl<B: Backend> CausalQwen3<B> {
             .into());
         }
 
+        if start_pos < self.cached_prefix.len() {
+            self.cached_prefix.truncate(start_pos);
+            self.cached_prefix_last_logits.clear();
+        }
+
         let mut offset = 0usize;
         while offset < tokens.len() {
             let chunk_len = (tokens.len() - offset).min(PREFILL_CHUNK);
@@ -311,6 +316,11 @@ impl<B: Backend> CausalQwen3<B> {
                 ),
             }
             .into());
+        }
+
+        if start_pos < self.cached_prefix.len() {
+            self.cached_prefix.truncate(start_pos);
+            self.cached_prefix_last_logits.clear();
         }
 
         let mut results = Vec::with_capacity(tokens.len());
@@ -473,7 +483,12 @@ impl<B: Backend> CausalQwen3<B> {
             || self
                 .lora
                 .as_ref()
-                .is_some_and(|(a, _)| a.has_any_gate_or_up());
+                .is_some_and(|(a, _)| a.has_any_gate_or_up())
+            || self
+                .weights
+                .layers
+                .iter()
+                .any(|l| !matches!(l.gate_up_proj.bits, 3 | 4));
 
         let arena = self.arena.as_mut().ok_or_else(|| {
             BackendError::Execution("causal scratch arena not initialized".to_owned())
@@ -659,9 +674,10 @@ impl<B: Backend> CausalQwen3<B> {
             .lora
             .as_ref()
             .is_some_and(|(a, _)| a.layers[l_idx].has_gate_or_up());
+        let must_unfuse = !matches!(layer.gate_up_proj.bits, 3 | 4);
         let use_tiled_gu =
             m > 8 && layer.gate_up_proj.bits == 4 && layer.gate_up_proj.in_dim.is_multiple_of(64);
-        if (has_gu_lora || use_tiled_gu)
+        if (has_gu_lora || use_tiled_gu || must_unfuse)
             && let Some(raw_gu) = v.gate_up_raw
         {
             self.encode_causal_gate_up_unfused(batch, l_idx, m, has_gu_lora, raw_gu, v)?;

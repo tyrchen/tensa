@@ -54,6 +54,23 @@ impl<B: Backend> Qwen3Asr<B> {
             .into());
         }
         let h = self.cfg.text.hidden_size;
+        let required_audio = audio_len
+            .checked_mul(h)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: "Qwen3Asr::prefill_prompt_and_audio",
+                reason: "audio_len * hidden_size overflow".to_owned(),
+            })?;
+        if audio_feats.len() < required_audio {
+            return Err(BackendError::InvalidArgs {
+                kernel: "Qwen3Asr::prefill_prompt_and_audio",
+                reason: format!(
+                    "audio_feats too small: got {}, expected at least {required_audio} \
+                     ({audio_len} x {h})",
+                    audio_feats.len()
+                ),
+            }
+            .into());
+        }
         let (reuse_prefix, reuse_audio) =
             self.compute_kv_prefix_reuse(prefix_ids, audio_feats, audio_len, total);
 
@@ -186,6 +203,21 @@ impl<B: Backend> Qwen3Asr<B> {
         (reuse_prefix, reuse_audio)
     }
 
+    fn invalidate_kv_cache_from(&mut self, write_pos: usize) {
+        let p_len = self.kv_prefix_ids.len();
+        if write_pos < p_len {
+            self.kv_prefix_ids.clear();
+            self.kv_cached_audio_feats.clear();
+        } else {
+            let h = self.cfg.text.hidden_size;
+            let keep_frames = write_pos - p_len;
+            let keep_elems = keep_frames.saturating_mul(h);
+            if keep_elems < self.kv_cached_audio_feats.len() {
+                self.kv_cached_audio_feats.truncate(keep_elems);
+            }
+        }
+    }
+
     /// Prefills text-only prompt IDs starting at KV position `0`, returning
     /// `(first_token_id, chosen_logprob, new_kv_offset)`.
     ///
@@ -227,6 +259,7 @@ impl<B: Backend> Qwen3Asr<B> {
             }
             .into());
         }
+        self.invalidate_kv_cache_from(pos);
         let entries: Vec<InferSparseBiasEntry> = biases
             .iter()
             .take(MAX_SPARSE_BIASES)
@@ -274,6 +307,7 @@ impl<B: Backend> Qwen3Asr<B> {
             }
             .into());
         }
+        self.invalidate_kv_cache_from(start_pos);
         let mut all_ids = Vec::with_capacity(tokens.len());
         let mut all_lps = Vec::with_capacity(tokens.len());
         let mut off = 0usize;
