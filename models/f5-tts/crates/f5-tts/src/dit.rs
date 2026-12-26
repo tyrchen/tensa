@@ -12,7 +12,17 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::disallowed_methods, clippy::too_many_arguments)]
 
-use std::{collections::BTreeMap, f32::consts::PI, fs, path::Path, time::Instant};
+use std::{
+    collections::BTreeMap,
+    f32::consts::PI,
+    fs,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use safetensors::SafeTensors;
@@ -231,7 +241,7 @@ struct DiTBlock<B: PrimBackend> {
     ff0: LoraLinear<B>,
     ff2: LoraLinear<B>,
     infer_cache: Option<BlockInferenceCache<B>>,
-    fp32_base_dropped: bool,
+    fp32_base_dropped: Arc<AtomicBool>,
     dim: usize,
     heads: usize,
     head_dim: usize,
@@ -257,7 +267,7 @@ impl<B: PrimBackend> DiTBlock<B> {
             ff0: LoraLinear::new(dev, dim, ff_dim, true, lora)?,
             ff2: LoraLinear::new(dev, ff_dim, dim, true, lora)?,
             infer_cache: None,
-            fp32_base_dropped: false,
+            fp32_base_dropped: Arc::new(AtomicBool::new(false)),
             dim,
             heads,
             head_dim,
@@ -274,7 +284,7 @@ impl<B: PrimBackend> DiTBlock<B> {
     /// - `keep_fp32_base = false` (standalone inference): replaces `to_out`/`ff0`/`ff2` base
     ///   weights in place with BF16 to halve VRAM (`~680 MB`) and marks the block non-unmergeable.
     fn prepare_fused_inference(&mut self, use_bf16: bool, keep_fp32_base: bool) -> Result<()> {
-        if self.fp32_base_dropped {
+        if self.fp32_base_dropped.load(Ordering::Acquire) {
             return Err(AudioTrainError::InvalidArg(
                 "DiTBlock FP32 base weights were already converted in-place to BF16".into(),
             ));
@@ -315,7 +325,7 @@ impl<B: PrimBackend> DiTBlock<B> {
                     .base
                     .weight
                     .set_data(self.ff2.base.weight.data().to_dtype(DType::BF16)?);
-                self.fp32_base_dropped = true;
+                self.fp32_base_dropped.store(true, Ordering::Release);
             }
             (None, None, None)
         };
@@ -339,7 +349,7 @@ impl<B: PrimBackend> DiTBlock<B> {
     /// Reverses [`Self::prepare_fused_inference`] so LoRA training or adapter swapping can resume
     /// with exact FP32 base weights.
     fn unmerge_inference(&mut self) -> Result<()> {
-        if self.fp32_base_dropped {
+        if self.fp32_base_dropped.load(Ordering::Acquire) {
             return Err(AudioTrainError::InvalidArg(
                 "cannot unmerge after in-place BF16 inference conversion; call \
                  prepare_for_eval(true) during training to preserve FP32 base weights"

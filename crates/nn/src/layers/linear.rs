@@ -1,7 +1,13 @@
 //! Linear and Embedding layers (`clade:DES-504`).
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use tensa_autograd::Variable;
 use tensa_tensor::{Device, PrimBackend, Tensor};
@@ -13,12 +19,21 @@ use crate::{
 };
 
 /// Affine linear transformation `y = x @ W^T + b` (`W: [out_features, in_features]`).
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Linear<B: PrimBackend> {
     /// Weight matrix `[out_features, in_features]`.
     pub weight: Parameter<B>,
     /// Optional bias vector `[out_features]`.
     pub bias: Option<Parameter<B>>,
+}
+
+impl<B: PrimBackend> Clone for Linear<B> {
+    fn clone(&self) -> Self {
+        Self {
+            weight: self.weight.clone(),
+            bias: self.bias.clone(),
+        }
+    }
 }
 
 impl<B: PrimBackend> Linear<B> {
@@ -128,7 +143,7 @@ impl Default for LoraConfig {
 /// Linear layer with an optional trainable low-rank `LoRA` branch
 /// (`y = x @ W^T + b + (alpha / r) * (x @ A^T) @ B^T`), supporting zero-overhead inference weight
 /// folding via [`LoraLinear::merge_into_base`] and reversible [`LoraLinear::unmerge_from_base`].
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LoraLinear<B: PrimBackend> {
     /// Base linear projection (`W: [out_features, in_features]`).
     pub base: Linear<B>,
@@ -138,7 +153,19 @@ pub struct LoraLinear<B: PrimBackend> {
     pub lora_b: Option<Parameter<B>>,
     /// Effective LoRA scaling factor (`alpha / rank`).
     pub scale: f32,
-    merged: bool,
+    merged: Arc<AtomicBool>,
+}
+
+impl<B: PrimBackend> Clone for LoraLinear<B> {
+    fn clone(&self) -> Self {
+        Self {
+            base: self.base.clone(),
+            lora_a: self.lora_a.clone(),
+            lora_b: self.lora_b.clone(),
+            scale: self.scale,
+            merged: Arc::clone(&self.merged),
+        }
+    }
 }
 
 impl<B: PrimBackend> LoraLinear<B> {
@@ -173,15 +200,15 @@ impl<B: PrimBackend> LoraLinear<B> {
             lora_a,
             lora_b,
             scale,
-            merged: false,
+            merged: Arc::new(AtomicBool::new(false)),
         })
     }
 
     /// Returns `true` when the LoRA delta has been folded into [`Self::base`] for zero-overhead
     /// inference.
     #[must_use]
-    pub const fn is_merged(&self) -> bool {
-        self.merged
+    pub fn is_merged(&self) -> bool {
+        self.merged.load(Ordering::Acquire)
     }
 
     /// Returns `true` when this layer has an active LoRA branch (`rank > 0`).
@@ -209,14 +236,14 @@ impl<B: PrimBackend> LoraLinear<B> {
     /// # Errors
     /// Propagates GPU matmul/add errors.
     pub fn merge_into_base(&mut self) -> Result<()> {
-        if self.merged {
+        if self.is_merged() {
             return Ok(());
         }
         if let (Some(a), Some(b)) = (&self.lora_a, &self.lora_b) {
             let delta = b.data().matmul(&a.data())?.mul_scalar(self.scale)?;
             let merged_w = self.base.weight.data().add(&delta)?;
             self.base.weight.set_data(merged_w);
-            self.merged = true;
+            self.merged.store(true, Ordering::Release);
         }
         Ok(())
     }
@@ -227,14 +254,14 @@ impl<B: PrimBackend> LoraLinear<B> {
     /// # Errors
     /// Propagates GPU matmul/sub errors.
     pub fn unmerge_from_base(&mut self) -> Result<()> {
-        if !self.merged {
+        if !self.is_merged() {
             return Ok(());
         }
         if let (Some(a), Some(b)) = (&self.lora_a, &self.lora_b) {
             let delta = b.data().matmul(&a.data())?.mul_scalar(self.scale)?;
             let orig_w = self.base.weight.data().sub(&delta)?;
             self.base.weight.set_data(orig_w);
-            self.merged = false;
+            self.merged.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -246,7 +273,7 @@ impl<B: PrimBackend> LoraLinear<B> {
     /// Propagates linear arithmetic errors.
     pub fn forward(&self, x: &Variable<B>) -> Result<Variable<B>> {
         let y = self.base.forward(x)?;
-        if self.merged {
+        if self.is_merged() {
             return Ok(y);
         }
         if let (Some(a), Some(b)) = (&self.lora_a, &self.lora_b) {
@@ -311,8 +338,18 @@ mod tests {
             assert!((a - b).abs() < 1e-4, "merged mismatch: {a} vs {b}");
         }
 
-        layer.unmerge_from_base()?;
+        // Cloned layers share underlying Parameter storage and must observe the same merge state.
+        let mut cloned = layer.clone();
+        assert!(cloned.is_merged());
+        cloned.merge_into_base()?; // idempotent no-op across clones
+        let y_cloned = cloned.forward(&x)?.data().to_vec_f32()?;
+        for (a, b) in y_unmerged.iter().zip(y_cloned.iter()) {
+            assert!((a - b).abs() < 1e-4, "cloned merged mismatch: {a} vs {b}");
+        }
+
+        cloned.unmerge_from_base()?;
         assert!(!layer.is_merged());
+        assert!(!cloned.is_merged());
         let y_restored = layer.forward(&x)?.data().to_vec_f32()?;
         for (a, b) in y_unmerged.iter().zip(y_restored.iter()) {
             assert!((a - b).abs() < 1e-4, "unmerged mismatch: {a} vs {b}");
