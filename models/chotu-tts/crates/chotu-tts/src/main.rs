@@ -8,11 +8,12 @@ use std::{path::PathBuf, sync::Arc};
 use clap::{Parser, Subcommand};
 use tensa_autograd::Variable;
 use tensa_chotu_tts::{
-    ChotuDataset, ChotuV03Predictor, ChotuV03Vocoder, PredictorConfig, VocoderConfig, Vocos24k,
+    CfmMelNet, ChotuDataset, ChotuV03Predictor, ChotuV03Vocoder, PredictorConfig, VocoderConfig,
+    Vocos24k,
     data::{ChotuClip, build_batch},
     eval::{
-        eval_e2e_manifest, eval_e2e_manifest_vocos24k, eval_oracle, eval_oracle_vocos24k,
-        maybe_load_utmos,
+        eval_e2e_manifest, eval_e2e_manifest_cfm, eval_e2e_manifest_vocos24k, eval_oracle,
+        eval_oracle_vocos24k, maybe_load_utmos,
     },
     losses::{GpuVocoderLossEngine, predictor_loss},
     pack_manifest_to_lance,
@@ -71,6 +72,14 @@ enum Cmd {
         #[arg(long)]
         vocos24k_ckpt: Option<PathBuf>,
         #[arg(long)]
+        init_cfm: Option<PathBuf>,
+        #[arg(long, default_value_t = 12)]
+        cfm_steps: usize,
+        #[arg(long, default_value_t = 1.5)]
+        cfm_cfg: f32,
+        #[arg(long, default_value_t = 0.667)]
+        cfm_temp: f32,
+        #[arg(long)]
         wespeaker_ckpt: Option<PathBuf>,
         #[arg(long)]
         utmos_ckpt: Option<PathBuf>,
@@ -127,6 +136,14 @@ enum Cmd {
         voc_ckpt: Option<PathBuf>,
         #[arg(long)]
         vocos24k_ckpt: Option<PathBuf>,
+        #[arg(long)]
+        cfm_ckpt: Option<PathBuf>,
+        #[arg(long, default_value_t = 12)]
+        cfm_steps: usize,
+        #[arg(long, default_value_t = 1.5)]
+        cfm_cfg: f32,
+        #[arg(long, default_value_t = 0.667)]
+        cfm_temp: f32,
         #[arg(long)]
         pred_cfg: Option<PathBuf>,
         #[arg(long)]
@@ -307,6 +324,46 @@ fn run_smoke_on<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> anyhow::Resul
         fs2_params.len()
     );
     println!("[FS2 SMOKE PASS] grads={fs2_gc}/{} mel_dims={:?}", fs2_params.len(), mel.dims());
+
+    // Also smoke-test OT-CFM Mel Decoder forward + backward + 2-step CFG Euler sampling
+    let h_mel = fs2_out
+        .h_mel
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing h_mel"))?;
+    let cfm = CfmMelNet::new(dev, fs2.cfg.dec_dim, fs2.cfg.dec_spk_dim())?;
+    let cfm_loss = cfm.cfm_loss(
+        mel.data(),
+        mel.data(),
+        h_mel.data(),
+        fs2_out.dec_spk.data(),
+        &batch.f_mask,
+        0.1,
+        &mut rng,
+    )?;
+    cfm_loss.backward()?;
+    let cfm_params = cfm.parameters();
+    let cfm_gc = cfm_params.iter().filter(|p| p.grad().is_some()).count();
+    anyhow::ensure!(
+        cfm_gc == cfm_params.len(),
+        "CFM missing grads: {cfm_gc}/{}",
+        cfm_params.len()
+    );
+    let sampled = tensa_autograd::no_grad(|| {
+        cfm.sample_mel(
+            mel.data(),
+            h_mel.data(),
+            fs2_out.dec_spk.data(),
+            2,
+            1.5,
+            0.667,
+            42,
+        )
+    })?;
+    println!(
+        "[CFM SMOKE PASS] grads={cfm_gc}/{} sampled_dims={:?}",
+        cfm_params.len(),
+        sampled.dims()
+    );
     Ok(())
 }
 
@@ -343,6 +400,10 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
             init_predictor,
             init_vocoder,
             vocos24k_ckpt,
+            init_cfm,
+            cfm_steps,
+            cfm_cfg,
+            cfm_temp,
             wespeaker_ckpt,
             utmos_ckpt,
             eval_manifest,
@@ -386,6 +447,10 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
                     init_predictor,
                     init_vocoder,
                     vocos24k_ckpt,
+                    init_cfm,
+                    cfm_steps,
+                    cfm_cfg,
+                    cfm_temp,
                     wespeaker_ckpt,
                     utmos_ckpt,
                     eval_manifest,
@@ -418,6 +483,10 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
             pred_ckpt,
             voc_ckpt,
             vocos24k_ckpt,
+            cfm_ckpt,
+            cfm_steps,
+            cfm_cfg,
+            cfm_temp,
             pred_cfg,
             voc_cfg,
             dataset,
@@ -453,7 +522,24 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
                     pred.load_safetensors(dev, &pred_ckpt, true)?;
                     let em = eval_manifest
                         .ok_or_else(|| anyhow::anyhow!("--eval-manifest required for e2e eval"))?;
-                    eval_e2e_manifest_vocos24k(dev, &pred, &v24, &em, &out_dir, utmos.as_ref())?
+                    if let Some(ref cp) = cfm_ckpt {
+                        let cfm = CfmMelNet::new(dev, pred.cfg.dec_dim, pred.cfg.dec_spk_dim())?;
+                        cfm.load_safetensors(dev, cp, true)?;
+                        eval_e2e_manifest_cfm(
+                            dev,
+                            &pred,
+                            &cfm,
+                            &v24,
+                            &em,
+                            &out_dir,
+                            utmos.as_ref(),
+                            cfm_steps,
+                            cfm_cfg,
+                            cfm_temp,
+                        )?
+                    } else {
+                        eval_e2e_manifest_vocos24k(dev, &pred, &v24, &em, &out_dir, utmos.as_ref())?
+                    }
                 }
             } else {
                 let v_cfg = match voc_cfg {

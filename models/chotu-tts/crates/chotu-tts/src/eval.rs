@@ -19,6 +19,7 @@ use tensa_ops::TrainBackend;
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
 use crate::{
+    cfm::CfmMelNet,
     config::{FS, HOP_80HZ},
     data::{ChotuDataset, rescale_durs_to_hop256},
     error::{ChotuError, Result},
@@ -219,6 +220,56 @@ pub fn eval_e2e_manifest_vocos24k<B: PrimBackend + TrainBackend>(
                 ChotuError::Invalid("predictor missing mel_head (set n_mel=100)".to_owned())
             })?;
             let wav = vocos.forward(mel100)?;
+            let wav_vec = wav.data().to_vec_f32()?;
+            let p = out_dir.join(format!("{}.wav", item.id));
+            write_wav_24k(&p, &wav_vec)?;
+            rendered.push((p, wav_vec));
+        }
+        Ok(rendered)
+    })?;
+    audit_rendered(out_dir, &rendered, utmos)
+}
+
+/// Renders end-to-end TTS WAVs using `ChotuV03Predictor` -> `CfmMelNet` (OT-CFM + CFG) -> `Vocos24k`.
+///
+/// # Errors
+/// Propagates JSON, inference, WAV I/O, or audit errors.
+#[allow(clippy::too_many_arguments)]
+pub fn eval_e2e_manifest_cfm<B: PrimBackend + TrainBackend>(
+    dev: &Device<B>,
+    predictor: &ChotuV03Predictor<B>,
+    cfm: &CfmMelNet<B>,
+    vocos: &Vocos24k<B>,
+    manifest_path: &Path,
+    out_dir: &Path,
+    utmos: Option<&Utmos22<B>>,
+    n_steps: usize,
+    cfg_scale: f32,
+    temperature: f32,
+) -> Result<EvalSummary> {
+    std::fs::create_dir_all(out_dir)?;
+    let txt = std::fs::read_to_string(manifest_path)?;
+    let items: Vec<EvalSentence> = serde_json::from_str(&txt)?;
+    let rendered = tensa_autograd::no_grad(|| -> Result<Vec<(PathBuf, Vec<f32>)>> {
+        let mut rendered = Vec::new();
+        for (i, item) in items.iter().enumerate() {
+            let (_durs, pred_out) = predictor.infer_single(dev, &item.ids, 0)?;
+            let mel_pred = pred_out.mel100.as_ref().ok_or_else(|| {
+                ChotuError::Invalid("predictor missing mel_head (set n_mel=100)".to_owned())
+            })?;
+            let h_mel = pred_out.h_mel.as_ref().ok_or_else(|| {
+                ChotuError::Invalid("predictor missing h_mel".to_owned())
+            })?;
+            let mel_sharp = cfm.sample_mel(
+                mel_pred.data(),
+                h_mel.data(),
+                pred_out.dec_spk.data(),
+                n_steps,
+                cfg_scale,
+                temperature,
+                42 + i as u64,
+            )?;
+            let wav = vocos.forward(&mel_sharp)?;
             let wav_vec = wav.data().to_vec_f32()?;
             let p = out_dir.join(format!("{}.wav", item.id));
             write_wav_24k(&p, &wav_vec)?;

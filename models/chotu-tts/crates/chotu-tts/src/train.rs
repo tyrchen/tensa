@@ -24,12 +24,13 @@ use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
 use tensa_tensor::{Device, PrimBackend};
 
 use crate::{
+    cfm::CfmMelNet,
     config::{PredictorConfig, VocoderConfig, lr_scale},
     data::{ChotuDataset, build_batch, build_batch_vocos24k},
     error::{ChotuError, Result},
     eval::{
-        eval_duration_alignment, eval_e2e_manifest, eval_e2e_manifest_vocos24k, eval_oracle,
-        eval_oracle_vocos24k, maybe_load_utmos,
+        eval_duration_alignment, eval_e2e_manifest, eval_e2e_manifest_cfm,
+        eval_e2e_manifest_vocos24k, eval_oracle, eval_oracle_vocos24k, maybe_load_utmos,
     },
     losses::{GpuVocoderLossEngine, duration_loss, mel100_loss, predictor_loss},
     predictor::ChotuV03Predictor,
@@ -57,6 +58,14 @@ pub struct StageRunArgs {
     pub init_vocoder: Option<PathBuf>,
     /// Optional pretrained `Vocos-mel-24khz` safetensors path (switches pipeline to 93.75 Hz 100-bin Mel + Vocos24k).
     pub vocos24k_ckpt: Option<PathBuf>,
+    /// Optional initial `CfmMelNet` checkpoint (Stage 4 resume).
+    pub init_cfm: Option<PathBuf>,
+    /// ODE Euler sampling steps for Stage 4 CFM eval (default `12`).
+    pub cfm_steps: usize,
+    /// Classifier-Free Guidance scale for Stage 4 CFM eval (default `1.5`).
+    pub cfm_cfg: f32,
+    /// Initial Gaussian noise temperature for Stage 4 CFM eval (default `0.667`).
+    pub cfm_temp: f32,
     /// Optional `WeSpeakerResNet34` safetensors path (Stage 3 WSS loss).
     pub wespeaker_ckpt: Option<PathBuf>,
     /// Optional `Utmos22` safetensors path for periodic GPU MOS validation.
@@ -167,7 +176,7 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
     let use_vocos24k = args.vocos24k_ckpt.is_some();
 
     // Filter eligible clips for vocoder/E2E crops
-    let active_pool: Vec<usize> = if use_vocos24k && (args.stage == 2 || args.stage == 3) {
+    let active_pool: Vec<usize> = if use_vocos24k && (args.stage == 2 || args.stage == 3 || args.stage == 4) {
         let min_wav = (args.crop_frames.saturating_sub(1)) * VOCOS_HOP + 1024;
         let filtered: Vec<usize> = train_pool
             .iter()
@@ -237,7 +246,7 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
         tracing::info!("loaded vocoder checkpoint from {}", p.display());
     }
 
-    pred.set_stage_trainable(args.stage);
+    pred.set_stage_trainable(if args.stage == 4 { 0 } else { args.stage });
     for p in voc.parameters() {
         p.set_requires_grad(!use_vocos24k && (args.stage == 0 || args.stage == 3));
     }
@@ -246,6 +255,32 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
             p.set_requires_grad(args.stage == 3);
         }
     }
+    let cfm = if args.stage == 4 {
+        let net = CfmMelNet::new(dev, pred.cfg.dec_dim, pred.cfg.dec_spk_dim())?;
+        if let Some(ref cp) = args.init_cfm {
+            net.load_safetensors(dev, cp, true)?;
+            tracing::info!("loaded CfmMelNet checkpoint from {}", cp.display());
+        }
+        Some(net)
+    } else {
+        None
+    };
+    let cfm_trainable: Vec<_> = match &cfm {
+        Some(net) => net.parameters(),
+        None => Vec::new(),
+    };
+    let mut opt_cfm = if cfm_trainable.is_empty() {
+        None
+    } else {
+        Some(
+            AdamW::new(vec![ParamGroup::new(
+                cfm_trainable.clone(),
+                args.lr_g,
+                args.weight_decay,
+            )])
+            .with_betas(0.9, 0.999),
+        )
+    };
 
     let pred_trainable: Vec<_> = pred
         .parameters()
@@ -295,6 +330,7 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
     let all_gen_params: Vec<_> = pred_trainable
         .iter()
         .chain(voc_trainable.iter())
+        .chain(cfm_trainable.iter())
         .cloned()
         .collect();
     let n_trainable: usize = all_gen_params.iter().map(tensa_nn::Parameter::numel).sum();
@@ -364,12 +400,16 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
             ov.set_lr(voc_lr_base * scale);
             ov.zero_grad();
         }
+        if let Some(ref mut oc) = opt_cfm {
+            oc.set_lr(args.lr_g * scale);
+            oc.zero_grad();
+        }
 
         let batch_indices: Vec<usize> = (0..args.batch_size)
             .map(|_| active_pool[rng.random_range(0..active_pool.len())])
             .collect();
         let need_wav = if use_vocos24k {
-            args.stage == 2 || args.stage == 3
+            args.stage == 2 || args.stage == 3 || args.stage == 4
         } else {
             args.stage == 0 || args.stage == 3
         };
@@ -683,9 +723,75 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                     );
                 }
             }
+            4 => {
+                // Stage 4: OT-CFM Mel Decoder conditioned on frozen Predictor's predicted (mel100, h_mel, dec_spk)
+                let v24 = vocos24k.as_ref().ok_or_else(|| {
+                    ChotuError::Invalid("stage 4 requires --vocos24k-ckpt".to_owned())
+                })?;
+                let cfm_net = cfm.as_ref().ok_or_else(|| {
+                    ChotuError::Invalid("CfmMelNet missing in stage 4".to_owned())
+                })?;
+                let wav_gt = batch.wav.as_ref().ok_or_else(|| {
+                    ChotuError::Invalid("missing wav in stage 4 batch".to_owned())
+                })?;
+                let (target_mel, mel_pred, h_mel, dec_spk) = tensa_autograd::no_grad(|| {
+                    let tm = v24.extract_mel(wav_gt)?;
+                    // Always use predicted prosody so CFM matches exact inference distribution (zero exposure bias)
+                    let out = pred.forward_batch_with_prosody(&batch, false)?;
+                    let mp = out
+                        .mel100
+                        .ok_or_else(|| ChotuError::Invalid("predictor missing mel100".to_owned()))?
+                        .data()
+                        .clone();
+                    let hm = out
+                        .h_mel
+                        .ok_or_else(|| ChotuError::Invalid("predictor missing h_mel".to_owned()))?
+                        .data()
+                        .clone();
+                    let ds_t = out.dec_spk.data().clone();
+                    Ok::<_, ChotuError>((tm, mp, hm, ds_t))
+                })?;
+                let l_cfm = cfm_net.cfm_loss(
+                    &target_mel,
+                    &mel_pred,
+                    &h_mel,
+                    &dec_spk,
+                    &batch.f_mask,
+                    0.10,
+                    &mut rng,
+                )?;
+                let val_cfm = if do_log {
+                    l_cfm.data().to_vec_f32()?.first().copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                l_cfm.backward()?;
+                let _ = clip_grad_norm(&cfm_trainable, 1.0)?;
+                if let Some(ref mut oc) = opt_cfm {
+                    oc.step()?;
+                }
+                if do_log {
+                    let elapsed = t0.elapsed().as_secs_f32();
+                    let ms_step = elapsed * 1000.0 / (step + 1) as f32;
+                    let line = format!(
+                        "{{\"step\":{},\"stage\":4,\"cfm_mse\":{:.4},\"ms_step\":{:.1},\"elapsed_s\":{:.1}}}",
+                        step + 1,
+                        val_cfm,
+                        ms_step,
+                        elapsed
+                    );
+                    append_line(&log_path, &line)?;
+                    tracing::info!(
+                        "[s4 step {:5}] cfm_mse={:.4} ({:.1} ms/step)",
+                        step + 1,
+                        val_cfm,
+                        ms_step
+                    );
+                }
+            }
             other => {
                 return Err(ChotuError::Invalid(format!(
-                    "invalid stage {other}; expected 0, 1, 2, or 3"
+                    "invalid stage {other}; expected 0, 1, 2, 3, or 4"
                 )));
             }
         }
@@ -699,8 +805,46 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                 &voc,
                 vocos24k.as_ref(),
             )?;
+            if let Some(ref cfm_net) = cfm {
+                let ckpt_dir = args.out_dir.join("checkpoints");
+                cfm_net.save_safetensors(
+                    ckpt_dir.join(format!("s4_step{}_cfm.safetensors", step + 1)),
+                )?;
+                cfm_net.save_safetensors(ckpt_dir.join("cfm_latest.safetensors"))?;
+            }
             let eval_dir = args.out_dir.join(format!("eval_s{}_step{}", args.stage, step + 1));
-            if args.stage == 0 {
+            if args.stage == 4
+                && let Some(ref em) = args.eval_manifest
+                && let Some(ref v24) = vocos24k
+                && let Some(ref cfm_net) = cfm
+            {
+                let sum = eval_e2e_manifest_cfm(
+                    dev,
+                    &pred,
+                    cfm_net,
+                    v24,
+                    em,
+                    &eval_dir,
+                    utmos.as_ref(),
+                    args.cfm_steps,
+                    args.cfm_cfg,
+                    args.cfm_temp,
+                )?;
+                tracing::info!(
+                    "[eval s4 step {}] e2e(cfm+vocos24k, n={} cfg={:.2} T={:.2}) utmos={:.3}/{:.3} spike={:.2}dB f0={:.1}Hz iqr={:.1}Hz insil={:.1}% pau={:.2}",
+                    step + 1,
+                    args.cfm_steps,
+                    args.cfm_cfg,
+                    args.cfm_temp,
+                    sum.utmos_mean,
+                    sum.utmos_min,
+                    sum.spike_mean_db,
+                    sum.f0_mean_hz,
+                    sum.f0_iqr_hz,
+                    sum.insil_pct,
+                    sum.pauses_mean
+                );
+            } else if args.stage == 0 {
                 let sum = eval_oracle(
                     dev,
                     &pred,

@@ -462,6 +462,8 @@ pub struct PredictorOutput<B: PrimBackend> {
     pub mel100_coarse: Option<Variable<B>>,
     /// Optional refined 100-bin Vocos-24k Log-Mel `[B, T, n_mel]` (`Some` when `cfg.n_mel > 0`).
     pub mel100: Option<Variable<B>>,
+    /// Optional Mel-decoder hidden state `[B, T, dec_dim]` used to condition [`crate::CfmMelNet`].
+    pub h_mel: Option<Variable<B>>,
     /// Decoder speaker conditioning vector `[B, dec_spk_dim]`.
     pub dec_spk: Variable<B>,
 }
@@ -834,6 +836,7 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
             };
             pred_out.mel100_coarse = Some(coarse);
             pred_out.mel100 = Some(refined);
+            pred_out.h_mel = Some(h_mel);
         }
 
         Ok(pred_out)
@@ -905,6 +908,7 @@ impl<B: PrimBackend> ChotuV03Predictor<B> {
             energy,
             mel100_coarse,
             mel100,
+            h_mel: None,
             dec_spk,
         })
     }

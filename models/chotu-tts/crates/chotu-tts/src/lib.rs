@@ -2,6 +2,7 @@
 //! trainer, and evaluator on `tensa` (Apple Metal & NVIDIA CUDA).
 #![forbid(unsafe_code)]
 
+pub mod cfm;
 pub mod config;
 pub mod data;
 pub mod error;
@@ -13,6 +14,7 @@ pub mod vocoder;
 pub mod vocos24k;
 pub mod wespeaker;
 
+pub use cfm::CfmMelNet;
 pub use config::{PredictorConfig, VocoderConfig};
 pub use data::{ChotuClip, ChotuDataset, pack_manifest_to_lance};
 pub use error::{ChotuError, Result};
