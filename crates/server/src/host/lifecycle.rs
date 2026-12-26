@@ -164,10 +164,6 @@ pub(super) struct HostParts {
     pub capabilities: Vec<String>,
     pub metrics: Registry,
     pub shutdown_hooks: Vec<Box<dyn ShutdownHook>>,
-    #[cfg(feature = "train")]
-    pub train: crate::train::TrainSessionManager,
-    #[cfg(feature = "train")]
-    pub causal_lms: Vec<crate::causal_lm::CausalLmService>,
 }
 
 /// Owns the shared runtime, router and idle watchdog. Drop requests cancellation
@@ -180,10 +176,6 @@ pub struct TensaHost {
     capabilities: Vec<String>,
     watchdog: Option<WatchdogHandle>,
     shutdown_hooks: Vec<Box<dyn ShutdownHook>>,
-    #[cfg(feature = "train")]
-    train: crate::train::TrainSessionManager,
-    #[cfg(feature = "train")]
-    causal_lms: Vec<crate::causal_lm::CausalLmService>,
 }
 
 impl TensaHost {
@@ -211,10 +203,6 @@ impl TensaHost {
             capabilities: parts.capabilities,
             watchdog,
             shutdown_hooks: parts.shutdown_hooks,
-            #[cfg(feature = "train")]
-            train: parts.train,
-            #[cfg(feature = "train")]
-            causal_lms: parts.causal_lms,
         }
     }
 
@@ -298,28 +286,15 @@ impl TensaHost {
             .await
             .map_err(|_| HostError::ShutdownTimeout("active connections and requests"));
         let hooks = std::mem::take(&mut self.shutdown_hooks);
-        let standalone = {
-            #[cfg(feature = "train")]
-            let train = self.train.clone();
-            #[cfg(feature = "train")]
-            let causal_lms = std::mem::take(&mut self.causal_lms);
-            timeout(Duration::from_secs(3), async move {
-                // Run adapter shutdown hooks in LIFO (reverse registration) order.
-                for hook in hooks.into_iter().rev() {
-                    tracing::debug!(hook = hook.name(), "running adapter shutdown hook");
-                    hook.shutdown().await;
-                }
-                #[cfg(feature = "train")]
-                {
-                    train.shutdown_all().await;
-                    for lm in causal_lms {
-                        lm.shutdown().await;
-                    }
-                }
-            })
-            .await
-            .map_err(|_| HostError::ShutdownTimeout("standalone services"))
-        };
+        let standalone = timeout(Duration::from_secs(3), async move {
+            // Run adapter shutdown hooks in LIFO (reverse registration) order.
+            for hook in hooks.into_iter().rev() {
+                tracing::debug!(hook = hook.name(), "running adapter shutdown hook");
+                hook.shutdown().await;
+            }
+        })
+        .await
+        .map_err(|_| HostError::ShutdownTimeout("standalone services"));
         let stop = if let Some(watchdog) = self.watchdog.take() {
             timeout(Duration::from_secs(2), watchdog.try_stop())
                 .await
@@ -351,7 +326,7 @@ impl Drop for TensaHost {
     }
 }
 
-#[cfg(all(test, feature = "realtime", target_os = "macos"))]
+#[cfg(all(test, target_os = "macos"))]
 mod tests {
     use std::sync::Arc;
 

@@ -18,7 +18,7 @@ use tokio::sync::watch;
 
 use super::{Backend, ChatMetrics, Conversations, HostError, ModelSpec};
 use crate::{
-    ShutdownSignal,
+    ShutdownSignal, TensaServerState,
     chat_metrics::{Samples, single as render_single_prometheus},
     routes::api_error,
 };
@@ -31,6 +31,12 @@ impl CapabilityGroup {
     /// Unified chat group (`/v1/chat/completions`, `/v1/completions`, `/v1/responses`,
     /// `/v1/messages`).
     pub const CHAT: &'static str = "chat";
+    /// Qwen4 chat family group (supports primary alias and conversation store coordination).
+    pub const QWEN4: &'static str = "chat.qwen4";
+    /// Gemma4 chat family group.
+    pub const GEMMA4: &'static str = "chat.gemma4";
+    /// Standalone Causal LM service group.
+    pub const CAUSAL_LM: &'static str = "chat.causal_lm";
     /// Unified speech synthesis group (`/v1/audio/speech`).
     pub const SPEECH: &'static str = "audio.speech";
     /// Speech transcription group (`/v1/audio/transcriptions`).
@@ -43,6 +49,14 @@ impl CapabilityGroup {
     pub const REALTIME: &'static str = "realtime";
     /// Training control-plane group (`/v1/train/sessions/*`).
     pub const TRAIN: &'static str = "train";
+    /// Music generation group (`/v1/music/*`).
+    pub const MUSIC: &'static str = "media.music";
+    /// Video generation group (`/v1/video/*`).
+    pub const VIDEO: &'static str = "media.video";
+    /// Image generation group (`/v1/images/*`).
+    pub const IMAGE: &'static str = "media.image";
+    /// SVG vectorization group (`/v1/svg/*`).
+    pub const SVG: &'static str = "media.svg";
 
     /// Validates and constructs a [`CapabilityGroup`].
     ///
@@ -116,6 +130,8 @@ pub enum RegistrationMode {
 pub struct HostRegistrationContext<'a> {
     /// Shared platform GPU backend handle.
     pub backend: &'a Backend,
+    /// Shared server state handle (models, jobs, artifacts, shutdown, work tracker, extensions).
+    pub server_state: &'a TensaServerState,
     /// Shared on-demand model lifecycle manager.
     pub models: &'a ModelManager,
     /// Shared async job manager.
@@ -505,8 +521,15 @@ pub trait ModelAdapter: fmt::Debug + Send + Sync + 'static {
     /// Returns `true` if this adapter registers a chat checkpoint participating in
     /// `default_chat_model` resolution.
     fn is_chat(&self) -> bool {
-        self.capability_group()
-            .is_some_and(|g| g.as_str() == CapabilityGroup::CHAT)
+        self.capability_group().is_some_and(|g| {
+            matches!(
+                g.as_str(),
+                CapabilityGroup::CHAT
+                    | CapabilityGroup::QWEN4
+                    | CapabilityGroup::GEMMA4
+                    | CapabilityGroup::CAUSAL_LM
+            )
+        })
     }
 
     /// Returns `true` if multiple checkpoints in the same [`Self::capability_group`] may coexist.

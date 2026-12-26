@@ -1,21 +1,19 @@
-//! Common host configuration and registration interface.
+//! Common host configuration and model specification wrapper.
 
-use std::{fmt::Debug, path::Path, sync::Arc, time::Duration};
+use std::{path::Path, sync::Arc, time::Duration};
 
 #[cfg(any(target_os = "macos", feature = "cuda"))]
 use tensa::Backend as _;
 
 use super::{
-    AdapterRegistration, CapabilityGroup, Conversations, HostError, HostRegistrationContext,
-    ModelAdapter, RegistrationMode,
+    AdapterRegistration, CapabilityGroup, HostError, HostRegistrationContext, ModelAdapter,
 };
-use crate::{PluginContext, PluginRegistration};
 
 /// A shared handle to the platform's default GPU backend.
 #[derive(Debug, Clone)]
 pub struct Backend {
     #[cfg(any(target_os = "macos", feature = "cuda"))]
-    pub(super) inner: Arc<tensa::DefaultBackend>,
+    inner: Arc<tensa::DefaultBackend>,
 }
 
 impl Backend {
@@ -26,6 +24,13 @@ impl Backend {
         )));
         #[cfg(not(any(target_os = "macos", feature = "cuda")))]
         Err(HostError::Backend("requires Metal or CUDA".into()))
+    }
+
+    /// Returns a cloned handle to the underlying platform backend.
+    #[cfg(any(target_os = "macos", feature = "cuda"))]
+    #[must_use]
+    pub fn device(&self) -> Arc<tensa::DefaultBackend> {
+        Arc::clone(&self.inner)
     }
 
     /// Opens the default platform device.
@@ -73,132 +78,57 @@ pub enum KeepAlive {
     Never,
 }
 
-/// Shared routes contributed by built-ins. Other media handlers are mounted
-/// independently of checkpoint registration by the platform router.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) enum RouteGroup {
-    Qwen4,
-    Gemma4,
-    CausalLm,
-    EmbeddingGemma2,
-    StrandsDecider,
-    #[cfg(feature = "realtime")]
-    Realtime,
-    #[cfg(feature = "train")]
-    Training,
-}
-
-impl RouteGroup {
-    pub(super) const CHAT: [Self; 3] = [Self::Qwen4, Self::Gemma4, Self::CausalLm];
-    pub(super) const EXTENSIONS: [Self; 2] = [Self::EmbeddingGemma2, Self::StrandsDecider];
-}
-
-pub(super) trait Adapter: Debug + Send + Sync {
-    fn route_group(&self) -> Option<crate::host::RouteGroup> {
-        None
-    }
-    fn id(&self) -> Option<&str> {
-        None
-    }
-    fn aliases(&self) -> &[String] {
-        &[]
-    }
-    fn path(&self) -> Option<&Path> {
-        None
-    }
-    fn validate(&self) -> Result<(), HostError>;
-    fn apply(
-        &self,
-        backend: &Backend,
-        ctx: &mut PluginContext<'_>,
-        mode: RegistrationMode,
-        conversations: &Conversations,
-    ) -> Result<PluginRegistration, HostError>;
-}
-
-/// Opaque configuration of one checkpoint or service adapter.
+/// Type-erased wrapper around any [`ModelAdapter`] implementation.
 #[derive(Debug, Clone)]
-pub struct ModelSpec(pub(super) ModelSpecInner);
+pub struct ModelSpec(pub(super) Arc<dyn ModelAdapter>);
 
-#[derive(Debug, Clone)]
-pub(super) enum ModelSpecInner {
-    #[allow(dead_code)]
-    Legacy(Arc<dyn Adapter>),
-    Ext(Arc<dyn ModelAdapter>),
+impl<T: ModelAdapter> From<T> for ModelSpec {
+    fn from(adapter: T) -> Self {
+        Self::from_adapter(adapter)
+    }
 }
 
 impl ModelSpec {
     /// Wraps any [`ModelAdapter`] implementation into a [`ModelSpec`].
     #[must_use]
     pub fn from_adapter(adapter: impl ModelAdapter) -> Self {
-        Self(ModelSpecInner::Ext(Arc::new(adapter)))
-    }
-
-    #[allow(dead_code)]
-    pub(super) fn from_legacy(adapter: Arc<dyn Adapter>) -> Self {
-        Self(ModelSpecInner::Legacy(adapter))
+        Self(Arc::new(adapter))
     }
 
     /// Canonical ID, absent for services such as training and realtime composition.
     #[must_use]
     pub fn id(&self) -> Option<&str> {
-        match &self.0 {
-            ModelSpecInner::Legacy(inner) => inner.id(),
-            ModelSpecInner::Ext(inner) => inner.id(),
-        }
+        self.0.id()
     }
 
     /// Alternative names declared by the application.
     #[must_use]
     pub fn aliases(&self) -> &[String] {
-        match &self.0 {
-            ModelSpecInner::Legacy(inner) => inner.aliases(),
-            ModelSpecInner::Ext(inner) => inner.aliases(),
-        }
+        self.0.aliases()
     }
 
     /// Explicit local directory, absent for services without their own checkpoint.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
-        match &self.0 {
-            ModelSpecInner::Legacy(inner) => inner.path(),
-            ModelSpecInner::Ext(inner) => inner.path(),
-        }
+        self.0.path()
     }
 
-    /// Optional shared capability group for external [`ModelAdapter`] specs.
+    /// Optional shared capability group declared by the adapter.
     #[must_use]
     pub fn capability_group(&self) -> Option<CapabilityGroup> {
-        match &self.0 {
-            ModelSpecInner::Legacy(_) => None,
-            ModelSpecInner::Ext(inner) => inner.capability_group(),
-        }
+        self.0.capability_group()
     }
 
     pub(super) fn is_chat(&self) -> bool {
-        match &self.0 {
-            ModelSpecInner::Legacy(inner) => inner
-                .route_group()
-                .is_some_and(|group| RouteGroup::CHAT.contains(&group)),
-            ModelSpecInner::Ext(inner) => inner.is_chat(),
-        }
+        self.0.is_chat()
     }
 
-    pub(super) fn legacy_route_group(&self) -> Option<RouteGroup> {
-        match &self.0 {
-            ModelSpecInner::Legacy(inner) => inner.route_group(),
-            ModelSpecInner::Ext(_) => None,
-        }
+    pub(super) fn supports_multiple_checkpoints(&self) -> bool {
+        self.0.supports_multiple_checkpoints()
     }
 
-    pub(super) fn register_ext(
-        &self,
-        ctx: &mut HostRegistrationContext<'_>,
-    ) -> Result<Option<AdapterRegistration>, HostError> {
-        match &self.0 {
-            ModelSpecInner::Ext(inner) => inner.register(ctx).map(Some),
-            ModelSpecInner::Legacy(_) => Ok(None),
-        }
+    pub(super) fn mounts_shared_extension_router(&self) -> bool {
+        self.0.mounts_shared_extension_router()
     }
 
     /// Checks options and local checkpoint layout without opening a device or loading weights.
@@ -206,55 +136,17 @@ impl ModelSpec {
     /// # Errors
     /// Returns a configuration or checkpoint error for invalid input.
     pub fn validate(&self) -> Result<(), HostError> {
-        match &self.0 {
-            ModelSpecInner::Legacy(inner) => inner.validate(),
-            ModelSpecInner::Ext(inner) => inner.validate(),
-        }
+        self.0.validate()
     }
 
-    /// Registers an explicit local model. Register component models before compositions.
+    /// Invokes [`ModelAdapter::register`] with the given host registration context.
     ///
     /// # Errors
-    /// Fails on invalid options, missing checkpoints, duplicate IDs or initialization errors.
-    pub fn register(
+    /// Returns [`HostError`] if adapter registration fails.
+    pub fn register_with(
         &self,
-        backend: &Backend,
-        ctx: &mut PluginContext<'_>,
-    ) -> Result<PluginRegistration, HostError> {
-        self.validate()?;
-        match &self.0 {
-            ModelSpecInner::Legacy(inner) => inner.apply(
-                backend,
-                ctx,
-                RegistrationMode::Explicit,
-                &Conversations::Default,
-            ),
-            ModelSpecInner::Ext(_) => Err(HostError::InvalidConfiguration(
-                "custom ModelAdapter specs must be registered through TensaHost::builder()".into(),
-            )),
-        }
-    }
-
-    /// Compatibility bridge for the daemon's existing discovery and lazy validation policy.
-    #[doc(hidden)]
-    pub fn register_for_serve(
-        &self,
-        backend: &Backend,
-        ctx: &mut PluginContext<'_>,
-    ) -> Result<Option<PluginRegistration>, String> {
-        match &self.0 {
-            ModelSpecInner::Legacy(inner) => inner
-                .apply(
-                    backend,
-                    ctx,
-                    RegistrationMode::Serve,
-                    &Conversations::Default,
-                )
-                .map(Some)
-                .map_err(|err| err.to_string()),
-            ModelSpecInner::Ext(_) => Err("custom ModelAdapter specs must be registered through \
-                                           TensaHost::builder()"
-                .into()),
-        }
+        ctx: &mut HostRegistrationContext<'_>,
+    ) -> Result<AdapterRegistration, HostError> {
+        self.0.register(ctx)
     }
 }

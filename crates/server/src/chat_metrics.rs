@@ -7,10 +7,7 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
 };
 
-use crate::{
-    chat_catalog::{ChatCatalog, ChatEntry},
-    host::ChatMetrics,
-};
+use crate::{chat_catalog::ChatCatalog, host::ChatMetrics};
 
 /// Atomic chat telemetry counters retained independently of model leases and routers.
 #[derive(Debug, Default)]
@@ -202,17 +199,8 @@ fn escape(value: &str) -> String {
 }
 
 pub(crate) fn multiple(catalog: &ChatCatalog) -> String {
-    render(catalog.entries.iter().filter_map(|(id, entry)| {
-        let (family, samples) = match entry {
-            #[cfg(feature = "qwen4")]
-            ChatEntry::Qwen4(qwen) => ("qwen4", qwen.metrics.samples()),
-            #[cfg(feature = "gemma4")]
-            ChatEntry::Gemma4(gemma) => ("gemma4", gemma.metrics.samples()),
-            #[cfg(feature = "train")]
-            ChatEntry::CausalLm(_) => return None,
-            ChatEntry::Custom(backend) => (backend.family(), backend.prometheus_samples()?),
-        };
-        Some((id.as_str(), family, samples))
+    render(catalog.entries.iter().filter_map(|(id, backend)| {
+        Some((id.as_str(), backend.family(), backend.prometheus_samples()?))
     }))
 }
 

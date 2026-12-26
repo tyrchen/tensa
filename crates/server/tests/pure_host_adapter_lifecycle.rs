@@ -409,8 +409,7 @@ async fn custom_adapters_route_auth_metrics_and_lifo_shutdown() -> anyhow::Resul
     let ckpt = snap.checkpoints.get("mock-llm").expect("mock-llm metrics");
     assert_eq!(ckpt.chat.as_ref().unwrap().requests_total, 2);
 
-    // 5. Speech backend dispatches by priority when built without legacy tts feature.
-    #[cfg(not(feature = "tts"))]
+    // 5. Speech backend dispatches by priority.
     {
         let (status, speech) = send(
             &router,

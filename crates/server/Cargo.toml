@@ -1,6 +1,6 @@
 [package]
 name = "tensa-server"
-description = "Unified HTTP/SSE/UDS API server and runtime control plane for tensa (OpenAI/Anthropic compatible + ASR/TTS audio endpoints, multimodal jobs, artifacts, and on-demand model lifecycle)"
+description = "Embeddable pure-host HTTP/SSE/UDS platform server, plugin contracts, and runtime control plane for tensa (zero model crate dependencies)"
 categories = ["web-programming::http-server", "science"]
 keywords = ["tensa", "server", "api", "sse", "inference"]
 version.workspace = true
@@ -13,215 +13,31 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
-gemma4 = [
-    "dep:gemma4-rs",
-    "dep:uuid",
-]
-qwen4 = [
-    "dep:anyhow",
-    "dep:arc-swap",
-    "dep:blake3",
-    "dep:flume",
-    "dep:qwen4-rs-core",
-    "dep:qwen4-rs-engine",
-    "dep:qwen4-rs-tokenizer",
-    "dep:rusqlite",
-    "dep:tracing-subscriber",
-    "dep:uuid",
-]
-asr = [
-    "dep:base64",
-    "dep:cohere-transcribe",
-    "dep:cohere-transcribe-core",
-]
-tts = [
-    "dep:base64",
-    "dep:voxcpm-rs-core",
-]
-indextts = [
-    "tts",
-    "dep:index-tts-rs-core",
-    "dep:index-tts-rs-director",
-    "dep:tempfile",
-]
-music = [
-    "dep:ace-music-metal-runtime",
-    "dep:ace-music-pipeline",
-    "dep:ace-music-rs-core",
-]
-video = [
-    "dep:base64",
-    "dep:image",
-    "dep:ltx-core",
-    "dep:ltx-metal-runtime",
-    "dep:ltx-pipeline",
-    "dep:tempfile",
-    "dep:wan-core",
-    "dep:wan-pipeline",
-]
-image = [
-    "dep:base64",
-    "dep:flux-schnell-core",
-]
-svg = [
-    "dep:base64",
-    "dep:unlimited-svg",
-    "dep:unlimited-svg-core",
-]
-realtime = [
-    "tts",
-    "dep:fish-atd",
-    "dep:fish-audio-encoder",
-    "dep:fish-duplex",
-    "dep:fish-thinker",
-    "dep:uuid",
-]
-decide = [
-    "dep:strands-decider",
-]
-embed = [
-    "dep:base64",
-    "dep:embedding-gemma2",
-]
-hf_io = [
-    "dep:anyhow",
-    "dep:base64",
-    "dep:reqwest",
-    "dep:sha2",
-    "dep:url",
-]
-train = [
-    "hf_io",
-    "dep:blake3",
-    "dep:dashmap",
-    "dep:dirs",
-    "dep:rusqlite",
-    "dep:tensa-lm-train",
-    "dep:tensa-ops",
-    "dep:uuid",
-]
-cuda = [
-    "tensa/cuda",
-    "tensa-lm-train?/cuda",
-    "tensa-ops?/cuda",
-    "qwen4-rs-engine?/cuda",
-    "gemma4-rs?/cuda",
-    "cohere-transcribe?/cuda",
-    "voxcpm-rs-core?/cuda",
-    "index-tts-rs-core?/cuda",
-    "index-tts-rs-director?/cuda",
-    "ace-music-metal-runtime?/cuda",
-    "ace-music-pipeline?/cuda",
-    "ltx-metal-runtime?/cuda",
-    "ltx-pipeline?/cuda",
-    "flux-schnell-core?/cuda",
-    "unlimited-svg?/cuda",
-    "fish-audio-encoder?/cuda",
-    "fish-atd?/cuda",
-    "fish-thinker?/cuda",
-    "strands-decider?/cuda",
-    "embedding-gemma2?/cuda",
-    "wan-core?/cuda",
-    "wan-pipeline?/cuda",
-]
+default = []
+cuda = ["tensa/cuda"]
 
 [dependencies]
-ace-music-metal-runtime = { workspace = true, optional = true }
-ace-music-pipeline = { workspace = true, optional = true }
-ace-music-rs-core = { workspace = true, optional = true }
-anyhow = { workspace = true, optional = true }
-arc-swap = { workspace = true, optional = true }
 async-trait.workspace = true
 axum.workspace = true
-base64 = { workspace = true, optional = true }
-blake3 = { workspace = true, optional = true }
-cohere-transcribe = { workspace = true, optional = true }
-cohere-transcribe-core = { workspace = true, optional = true }
-dashmap = { workspace = true, optional = true }
-dirs = { workspace = true, optional = true }
-embedding-gemma2 = { workspace = true, optional = true }
-fish-atd = { workspace = true, optional = true }
-fish-audio-encoder = { workspace = true, optional = true }
-fish-duplex = { workspace = true, optional = true }
-fish-thinker = { workspace = true, optional = true }
-flume = { workspace = true, optional = true }
-flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
-gemma4-rs = { workspace = true, optional = true }
 governor.workspace = true
-image = { workspace = true, optional = true }
-index-tts-rs-core = { workspace = true, optional = true }
-index-tts-rs-director = { workspace = true, optional = true }
-ltx-core = { workspace = true, optional = true }
-ltx-metal-runtime = { workspace = true, optional = true }
-ltx-pipeline = { workspace = true, optional = true }
 mime_guess.workspace = true
-qwen4-rs-core = { workspace = true, optional = true }
-qwen4-rs-engine = { workspace = true, optional = true }
-qwen4-rs-tokenizer = { workspace = true, optional = true }
-reqwest = { workspace = true, optional = true }
-rusqlite = { workspace = true, optional = true }
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-sha2 = { workspace = true, optional = true }
-strands-decider = { workspace = true, optional = true }
 subtle.workspace = true
 tensa.workspace = true
 tensa-core.workspace = true
-tensa-lm-train = { workspace = true, optional = true }
-tensa-ops = { workspace = true, optional = true }
 tensa-runtime.workspace = true
-tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
 tower-http.workspace = true
 tracing.workspace = true
-tracing-subscriber = { workspace = true, optional = true }
-unlimited-svg = { workspace = true, optional = true }
-unlimited-svg-core = { workspace = true, optional = true }
-url = { workspace = true, optional = true }
-uuid = { workspace = true, optional = true }
-voxcpm-rs-core = { workspace = true, optional = true }
-wan-core = { workspace = true, optional = true }
-wan-pipeline = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
-half.workspace = true
-safetensors.workspace = true
 tempfile = "3.27.0"
-tokenizers.workspace = true
 tower = { workspace = true, features = ["util"] }
 
 [lints]
 workspace = true
-
-[[test]]
-name = "qwen4_api_integration"
-required-features = ["qwen4"]
-
-[[test]]
-name = "gemma4_chat_dispatch"
-required-features = ["gemma4"]
-
-[[test]]
-name = "on_demand_chat"
-required-features = ["qwen4"]
-
-[[test]]
-name = "train_api_integration"
-required-features = ["train"]
-
-[[example]]
-name = "multi_agent_bench"
-required-features = ["qwen4"]
-
-[[example]]
-name = "host_minimal_gemma4"
-required-features = ["gemma4"]
-
-[[example]]
-name = "host_multi_model_auth"
-required-features = ["qwen4", "gemma4"]

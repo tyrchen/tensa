@@ -1237,7 +1237,7 @@ async fn main() -> Result<()> {
             lr,
             seed,
         } => {
-            use tensa_server::universal_train::{
+            use tensa_server_builtins::universal_train::{
                 ComputeDeviceKind, UniversalImportTrainRequest, UniversalOptimizerKind,
                 run_imported_training,
             };

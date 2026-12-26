@@ -1,4 +1,8 @@
 //! Explicit, offline inspection of local Hugging Face Hub snapshots.
+//!
+//! [`HfCache`] is pure host infrastructure with zero model-crate dependencies. Register
+//! [`CheckpointDetector`]s via [`HfCache::with_detector`] / [`HfCache::with_detectors`] to
+//! recognize concrete checkpoint families.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -12,20 +16,6 @@ use serde::Deserialize;
 
 use super::{CheckpointDetector, HostError, ModelSpec};
 
-/// Files required by `ace_music_rs_core::ModelManifest::load` and pipeline tokenizer loading.
-pub(super) const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
-    "config.json",
-    "decoder/config.json",
-    "decoder/weights.safetensors",
-    "dit/config.json",
-    "dit/tokenizer/tokenizer.json",
-    "dit/weights.safetensors",
-    "lm/loop/config.json",
-    "lm/loop/weights.safetensors",
-    "lm/model.safetensors",
-    "lm/tokenizer.json",
-];
-
 /// A caller-selected source of local checkpoint specifications.
 pub trait ModelDiscovery: Send + Sync {
     /// Inspects local storage synchronously, without loading weights.
@@ -36,8 +26,8 @@ pub trait ModelDiscovery: Send + Sync {
     fn discover(&self) -> Result<Vec<ModelSpec>, HostError>;
 }
 
-/// Checkpoint families recognized by [`HfCache`]. Disabled families yield no results.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Well-known checkpoint family identifiers used to filter pluggable [`CheckpointDetector`]s.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Family {
     /// Gemma 4 chat.
@@ -72,26 +62,35 @@ pub enum Family {
     CausalLm,
 }
 
+impl Family {
+    /// Canonical family slug matching [`CheckpointDetector::family_slug`].
+    #[must_use]
+    pub const fn slug(self) -> &'static str {
+        match self {
+            Self::Gemma4 => "gemma4",
+            Self::Qwen4 => "qwen4",
+            Self::CohereAsr => "cohere-asr",
+            Self::VoxCpm => "voxcpm",
+            Self::IndexTts => "index-tts",
+            Self::AceMusic => "ace-music",
+            Self::Ltx => "ltx",
+            Self::Wan => "wan",
+            Self::FluxSchnell => "flux-schnell",
+            Self::UnlimitedSvg => "unlimited-svg",
+            Self::FishAtd => "fish-atd",
+            Self::FishThinker => "fish-thinker",
+            Self::StrandsDecider => "strands-decider",
+            Self::EmbeddingGemma2 => "embedding-gemma2",
+            Self::CausalLm => "causal-lm",
+        }
+    }
+}
+
 /// Scans a selected Hub cache without downloading, migrating or writing files.
 ///
 /// Returns one complete snapshot per repository in lexical order. The canonical ID
 /// is the cache directory name without `models--` (e.g. `google--gemma-4-E2B-it`).
-/// Prefers `refs/main`, then tries other revisions in lexical order. Checks the
-/// adapter layout and safetensors shard inventory, not the contents of tensors.
-/// Realtime compositions, adapters and training sessions require explicit setup.
-///
-/// ```no_run
-/// use tensa_server::host::{Family, HfCache, HostError, ModelDiscovery, TensaHost};
-/// # fn main() -> Result<(), HostError> {
-/// let models = HfCache::new("/data/hub").families([Family::Gemma4]).discover()?;
-/// let mut builder = TensaHost::builder();
-/// if let Some(id) = models.first().and_then(|m| m.id()) {
-///     builder = builder.default_chat_model(id);
-/// }
-/// let builder = builder.register_all(models);
-/// # Ok(())
-/// # }
-/// ```
+/// Prefers `refs/main`, then tries other revisions in lexical order.
 #[derive(Debug, Clone)]
 pub struct HfCache {
     root: PathBuf,
@@ -109,7 +108,7 @@ impl HfCache {
         }
     }
 
-    /// Registers a pluggable [`CheckpointDetector`] checked before built-in family detection.
+    /// Registers a pluggable [`CheckpointDetector`] evaluated during discovery.
     #[must_use]
     pub fn with_detector(mut self, detector: Arc<dyn CheckpointDetector>) -> Self {
         self.detectors.push(detector);
@@ -126,8 +125,8 @@ impl HfCache {
         self
     }
 
-    /// Explicitly resolves the local Hub directory from HF_HUB_CACHE, HF_HOME,
-    /// XDG_CACHE_HOME or the user's home directory. Does not scan it.
+    /// Explicitly resolves the local Hub directory from `HF_HUB_CACHE`, `HF_HOME`,
+    /// `XDG_CACHE_HOME`, or the user's home directory. Does not scan it.
     #[must_use]
     pub fn default_path() -> Option<PathBuf> {
         let var = |name: &str| {
@@ -150,26 +149,18 @@ impl HfCache {
 
     fn checkpoint(&self, id: &str, dir: &Path) -> Option<ModelSpec> {
         for detector in &self.detectors {
+            if let Some(selected) = &self.families
+                && !selected.iter().any(|f| f.slug() == detector.family_slug())
+            {
+                continue;
+            }
             if let Some(spec) = detector.detect(id, dir)
                 && spec.validate().is_ok()
             {
                 return Some(spec);
             }
         }
-        let family = Family::detect(id, dir)?;
-        if self
-            .families
-            .as_ref()
-            .is_some_and(|selected| !selected.contains(&family))
-        {
-            return None;
-        }
-        let spec = family.spec(id, dir)?;
-        if !family.complete(dir) {
-            return None;
-        }
-        spec.validate().ok()?;
-        Some(spec)
+        None
     }
 }
 
@@ -194,7 +185,7 @@ impl ModelDiscovery for HfCache {
                 continue;
             }
             let mut revisions = directories(&snapshots)?;
-            if let Some(reference) = read_small(&repo.join("refs/main"), 256)
+            if let Some(reference) = read_small_file(&repo.join("refs/main"), 256)
                 .and_then(|bytes| String::from_utf8(bytes).ok())
             {
                 // Compare against actual entries. Never join an untrusted ref to a path.
@@ -229,8 +220,11 @@ fn directories(dir: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
+/// Reads at most `limit` bytes from a regular file; returns `None` if missing, unreadable, or
+/// larger than `limit`.
 #[allow(clippy::disallowed_types)] // Bounded synchronous metadata reads only.
-fn read_small(path: &Path, limit: u64) -> Option<Vec<u8>> {
+#[must_use]
+pub fn read_small_file(path: &Path, limit: u64) -> Option<Vec<u8>> {
     if !path.is_file() {
         return None;
     }
@@ -246,31 +240,23 @@ fn read_small(path: &Path, limit: u64) -> Option<Vec<u8>> {
 /// Returns `true` when `path` is a non-empty regular file.
 #[must_use]
 pub fn is_populated_file(path: &Path) -> bool {
-    populated(path)
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
 }
 
 /// Returns `true` when `dir` contains a non-empty `model.safetensors` or a complete, CWE-22-safe
 /// sharded `model.safetensors.index.json` weight inventory.
 #[must_use]
 pub fn has_complete_safetensors(dir: &Path) -> bool {
-    complete_weights(dir)
-}
-
-fn populated(path: &Path) -> bool {
-    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
-}
-
-fn complete_weights(dir: &Path) -> bool {
     #[derive(Deserialize)]
     struct Index {
         weight_map: BTreeMap<String, String>,
     }
     let path = dir.join("model.safetensors.index.json");
     if !path.is_file() {
-        return populated(&dir.join("model.safetensors"));
+        return is_populated_file(&dir.join("model.safetensors"));
     }
-    let Some(index) =
-        read_small(&path, 16 << 20).and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
+    let Some(index) = read_small_file(&path, 16 << 20)
+        .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
     else {
         return false;
     };
@@ -282,145 +268,14 @@ fn complete_weights(dir: &Path) -> bool {
                 && Path::new(name)
                     .components()
                     .all(|c| matches!(c, Component::Normal(_)))
-                && populated(&dir.join(name))
+                && is_populated_file(&dir.join(name))
         })
 }
 
-impl Family {
-    fn detect(id: &str, dir: &Path) -> Option<Self> {
-        #[derive(Deserialize)]
-        struct Config {
-            model_type: Option<String>,
-        }
-        let name = id
-            .rsplit("--")
-            .next()?
-            .to_ascii_lowercase()
-            .replace(['-', '_', '.'], "");
-        // Specialized repositories can share the model_type of a general chat backbone.
-        for (prefix, family) in [
-            ("strandsdecider", Self::StrandsDecider),
-            ("embeddinggemma2", Self::EmbeddingGemma2),
-            ("realtime1miniatd", Self::FishAtd),
-            ("realtime1minithinker", Self::FishThinker),
-            ("coheretranscribe", Self::CohereAsr),
-            ("voxcpm", Self::VoxCpm),
-            ("indextts", Self::IndexTts),
-            ("acemusic", Self::AceMusic),
-            ("ltx", Self::Ltx),
-            ("wan22", Self::Wan),
-            ("flux1schnell", Self::FluxSchnell),
-            ("unlimitedsvg", Self::UnlimitedSvg),
-        ] {
-            if name.starts_with(prefix) {
-                return Some(family);
-            }
-        }
-        let config: Config =
-            serde_json::from_slice(&read_small(&dir.join("config.json"), 1 << 20)?).ok()?;
-        match config.model_type.as_deref() {
-            Some("gemma4" | "gemma4_text") => Some(Self::Gemma4),
-            Some("qwen4" | "qwen4_moe" | "qwen4_text") => Some(Self::Qwen4),
-            Some("qwen2" | "qwen3" | "llama") => Some(Self::CausalLm),
-            _ if name.starts_with("gemma4") => Some(Self::Gemma4),
-            _ if name.starts_with("qwen4") => Some(Self::Qwen4),
-            _ => None,
-        }
-    }
-
-    fn spec(self, id: &str, dir: &Path) -> Option<ModelSpec> {
-        // Keep Family usable in applications with different compiled adapter sets.
-        macro_rules! adapter {
-            ($feature:literal, $ty:ident) => {{
-                #[cfg(feature = $feature)]
-                {
-                    Some(super::$ty::new(id, dir).into())
-                }
-                #[cfg(not(feature = $feature))]
-                {
-                    None
-                }
-            }};
-        }
-        let _ = (id, dir);
-        match self {
-            Self::Gemma4 => adapter!("gemma4", Gemma4),
-            Self::Qwen4 => adapter!("qwen4", Qwen4),
-            Self::CohereAsr => adapter!("asr", CohereAsr),
-            Self::VoxCpm => adapter!("tts", VoxCpm),
-            Self::IndexTts => adapter!("indextts", IndexTts),
-            Self::AceMusic => adapter!("music", AceMusic),
-            Self::Ltx => adapter!("video", Ltx),
-            Self::Wan => adapter!("video", Wan),
-            Self::FluxSchnell => adapter!("image", FluxSchnell),
-            Self::UnlimitedSvg => adapter!("svg", UnlimitedSvg),
-            Self::FishAtd => adapter!("realtime", FishAtd),
-            Self::FishThinker => adapter!("realtime", FishThinker),
-            Self::StrandsDecider => adapter!("decide", StrandsDecider),
-            Self::EmbeddingGemma2 => adapter!("embed", EmbeddingGemma2),
-            Self::CausalLm => adapter!("train", CausalLm),
-        }
-    }
-
-    fn complete(self, dir: &Path) -> bool {
-        let has = |name: &str| populated(&dir.join(name));
-        match self {
-            Self::FishAtd => has("config.json") && complete_weights(dir),
-            Self::StrandsDecider => {
-                has("config.json")
-                    && has("decision_config.json")
-                    && has("readout.safetensors")
-                    && complete_weights(dir)
-            }
-            Self::Gemma4
-            | Self::Qwen4
-            | Self::CohereAsr
-            | Self::VoxCpm
-            | Self::EmbeddingGemma2
-            | Self::FishThinker
-            | Self::CausalLm => {
-                has("config.json") && has("tokenizer.json") && complete_weights(dir)
-            }
-            Self::AceMusic => ACE_MUSIC_REQUIRED_FILES.iter().copied().all(has),
-            Self::FluxSchnell => has("flux1-schnell.safetensors") && has("ae.safetensors"),
-            Self::UnlimitedSvg => {
-                has("config.json")
-                    && has("tokenizer.json")
-                    && has("model-00001-of-000001.safetensors")
-            }
-            #[cfg(feature = "indextts")]
-            Self::IndexTts => index_tts_rs_core::models::REQUIRED_MODEL_FILES
-                .into_iter()
-                .chain([
-                    "raw/bigvgan.safetensors",
-                    "raw/campplus.safetensors",
-                    "raw/emo.safetensors",
-                    "raw/length_regulator.safetensors",
-                    "raw/semantic_codec.safetensors",
-                    "raw/semantic_model.safetensors",
-                ])
-                .all(has),
-            #[cfg(not(feature = "indextts"))]
-            Self::IndexTts => false,
-            #[cfg(feature = "video")]
-            Self::Ltx => {
-                use ltx_pipeline::models::{DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL};
-                [DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL]
-                    .into_iter()
-                    .all(has)
-            }
-            #[cfg(not(feature = "video"))]
-            Self::Ltx => false,
-            // Wan's adapter selects the variant and validates its file set recursively.
-            Self::Wan => valid_wan_tree(dir, 8).unwrap_or(false),
-        }
-    }
-}
-
-// The Wan resolver follows directory links. Reject cycles and unbounded trees before
-// calling it, while still allowing the ordinary HF file links to the blobs directory.
+/// Recursively verifies that `dir` has no directory symlinks, does not exceed `remaining` depth,
+/// and that every `.safetensors` / `.json` file is non-empty.
 #[allow(clippy::disallowed_methods)]
-fn valid_wan_tree(dir: &Path, remaining: usize) -> io::Result<bool> {
+pub fn valid_tree_depth(dir: &Path, remaining: usize) -> io::Result<bool> {
     if remaining == 0 {
         return Ok(false);
     }
@@ -428,13 +283,13 @@ fn valid_wan_tree(dir: &Path, remaining: usize) -> io::Result<bool> {
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() {
-            if entry.file_type()?.is_symlink() || !valid_wan_tree(&path, remaining - 1)? {
+            if entry.file_type()?.is_symlink() || !valid_tree_depth(&path, remaining - 1)? {
                 return Ok(false);
             }
         } else if path
             .extension()
             .is_some_and(|ext| ext == "safetensors" || ext == "json")
-            && !populated(&path)
+            && !is_populated_file(&path)
         {
             return Ok(false);
         }

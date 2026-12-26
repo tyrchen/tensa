@@ -1,0 +1,204 @@
+//! Built-in offline Hugging Face Hub [`CheckpointDetector`] implementations for all 15 model
+//! families (`clade:RFC-157`, `clade:DES-522`).
+
+use std::{path::Path, sync::Arc};
+
+use serde::Deserialize;
+use tensa_server::host::{
+    CheckpointDetector, Family, HfCache, ModelSpec, has_complete_safetensors, is_populated_file,
+    read_small_file, valid_tree_depth,
+};
+
+/// Files required by `ace_music_rs_core::ModelManifest::load` and pipeline tokenizer loading.
+pub const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
+    "config.json",
+    "decoder/config.json",
+    "decoder/weights.safetensors",
+    "dit/config.json",
+    "dit/tokenizer/tokenizer.json",
+    "dit/weights.safetensors",
+    "lm/loop/config.json",
+    "lm/loop/weights.safetensors",
+    "lm/model.safetensors",
+    "lm/tokenizer.json",
+];
+
+/// Creates an [`HfCache`] pre-wired with all compiled built-in family detectors.
+#[must_use]
+pub fn hf_cache(root: impl Into<std::path::PathBuf>) -> HfCache {
+    HfCache::new(root).with_detectors(all_detectors())
+}
+
+/// Returns the ordered list of all built-in [`CheckpointDetector`]s.
+#[must_use]
+pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
+    [
+        Family::Gemma4,
+        Family::Qwen4,
+        Family::CohereAsr,
+        Family::VoxCpm,
+        Family::IndexTts,
+        Family::AceMusic,
+        Family::Ltx,
+        Family::Wan,
+        Family::FluxSchnell,
+        Family::UnlimitedSvg,
+        Family::FishAtd,
+        Family::FishThinker,
+        Family::StrandsDecider,
+        Family::EmbeddingGemma2,
+        Family::CausalLm,
+    ]
+    .into_iter()
+    .map(|family| Arc::new(BuiltinFamilyDetector { family }) as Arc<dyn CheckpointDetector>)
+    .collect()
+}
+
+#[derive(Debug)]
+struct BuiltinFamilyDetector {
+    family: Family,
+}
+
+impl CheckpointDetector for BuiltinFamilyDetector {
+    fn family_slug(&self) -> &'static str {
+        self.family.slug()
+    }
+
+    fn detect(&self, canonical_id: &str, dir: &Path) -> Option<ModelSpec> {
+        let detected = detect_family(canonical_id, dir)?;
+        if detected != self.family {
+            return None;
+        }
+        let spec = family_spec(self.family, canonical_id, dir)?;
+        if !family_complete(self.family, dir) {
+            return None;
+        }
+        Some(spec)
+    }
+}
+
+fn detect_family(id: &str, dir: &Path) -> Option<Family> {
+    #[derive(Deserialize)]
+    struct Config {
+        model_type: Option<String>,
+    }
+    let name = id
+        .rsplit("--")
+        .next()?
+        .to_ascii_lowercase()
+        .replace(['-', '_', '.'], "");
+    for (prefix, family) in [
+        ("strandsdecider", Family::StrandsDecider),
+        ("embeddinggemma2", Family::EmbeddingGemma2),
+        ("realtime1miniatd", Family::FishAtd),
+        ("realtime1minithinker", Family::FishThinker),
+        ("coheretranscribe", Family::CohereAsr),
+        ("voxcpm", Family::VoxCpm),
+        ("indextts", Family::IndexTts),
+        ("acemusic", Family::AceMusic),
+        ("ltx", Family::Ltx),
+        ("wan22", Family::Wan),
+        ("flux1schnell", Family::FluxSchnell),
+        ("unlimitedsvg", Family::UnlimitedSvg),
+    ] {
+        if name.starts_with(prefix) {
+            return Some(family);
+        }
+    }
+    let config: Config =
+        serde_json::from_slice(&read_small_file(&dir.join("config.json"), 1 << 20)?).ok()?;
+    match config.model_type.as_deref() {
+        Some("gemma4" | "gemma4_text") => Some(Family::Gemma4),
+        Some("qwen4" | "qwen4_moe" | "qwen4_text") => Some(Family::Qwen4),
+        Some("qwen2" | "qwen3" | "llama") => Some(Family::CausalLm),
+        _ if name.starts_with("gemma4") => Some(Family::Gemma4),
+        _ if name.starts_with("qwen4") => Some(Family::Qwen4),
+        _ => None,
+    }
+}
+
+fn family_spec(family: Family, id: &str, dir: &Path) -> Option<ModelSpec> {
+    macro_rules! adapter {
+        ($feature:literal, $ty:ident) => {{
+            #[cfg(feature = $feature)]
+            {
+                Some(crate::$ty::new(id, dir).into())
+            }
+            #[cfg(not(feature = $feature))]
+            {
+                None
+            }
+        }};
+    }
+    let _ = (id, dir);
+    match family {
+        Family::Gemma4 => adapter!("gemma4", Gemma4),
+        Family::Qwen4 => adapter!("qwen4", Qwen4),
+        Family::CohereAsr => adapter!("asr", CohereAsr),
+        Family::VoxCpm => adapter!("tts", VoxCpm),
+        Family::IndexTts => adapter!("indextts", IndexTts),
+        Family::AceMusic => adapter!("music", AceMusic),
+        Family::Ltx => adapter!("video", Ltx),
+        Family::Wan => adapter!("video", Wan),
+        Family::FluxSchnell => adapter!("image", FluxSchnell),
+        Family::UnlimitedSvg => adapter!("svg", UnlimitedSvg),
+        Family::FishAtd => adapter!("realtime", FishAtd),
+        Family::FishThinker => adapter!("realtime", FishThinker),
+        Family::StrandsDecider => adapter!("decide", StrandsDecider),
+        Family::EmbeddingGemma2 => adapter!("embed", EmbeddingGemma2),
+        Family::CausalLm => adapter!("train", CausalLm),
+        _ => None,
+    }
+}
+
+fn family_complete(family: Family, dir: &Path) -> bool {
+    let has = |name: &str| is_populated_file(&dir.join(name));
+    match family {
+        Family::FishAtd => has("config.json") && has_complete_safetensors(dir),
+        Family::StrandsDecider => {
+            has("config.json")
+                && has("decision_config.json")
+                && has("readout.safetensors")
+                && has_complete_safetensors(dir)
+        }
+        Family::Gemma4
+        | Family::Qwen4
+        | Family::CohereAsr
+        | Family::VoxCpm
+        | Family::EmbeddingGemma2
+        | Family::FishThinker
+        | Family::CausalLm => {
+            has("config.json") && has("tokenizer.json") && has_complete_safetensors(dir)
+        }
+        Family::AceMusic => ACE_MUSIC_REQUIRED_FILES.iter().copied().all(has),
+        Family::FluxSchnell => has("flux1-schnell.safetensors") && has("ae.safetensors"),
+        Family::UnlimitedSvg => {
+            has("config.json") && has("tokenizer.json") && has("model-00001-of-000001.safetensors")
+        }
+        #[cfg(feature = "indextts")]
+        Family::IndexTts => index_tts_rs_core::models::REQUIRED_MODEL_FILES
+            .into_iter()
+            .chain([
+                "raw/bigvgan.safetensors",
+                "raw/campplus.safetensors",
+                "raw/emo.safetensors",
+                "raw/length_regulator.safetensors",
+                "raw/semantic_codec.safetensors",
+                "raw/semantic_model.safetensors",
+            ])
+            .all(has),
+        #[cfg(not(feature = "indextts"))]
+        Family::IndexTts => false,
+        #[cfg(feature = "video")]
+        Family::Ltx => {
+            use ltx_pipeline::models::{DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL};
+            [DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL]
+                .into_iter()
+                .all(has)
+        }
+        #[cfg(not(feature = "video"))]
+        Family::Ltx => false,
+        Family::Wan => valid_tree_depth(dir, 8).unwrap_or(false),
+        _ => false,
+    }
+}

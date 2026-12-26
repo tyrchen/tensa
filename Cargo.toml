@@ -132,6 +132,7 @@ tensa-import = { version = "0.12.1", path = "crates/import" }
 tensa-nn = { version = "0.12.1", path = "crates/nn" }
 tensa-optim = { version = "0.12.1", path = "crates/optim" }
 tensa-server = { version = "0.12.1", path = "crates/server", default-features = false }
+tensa-server-builtins = { path = "crates/server-builtins", default-features = false }
 tensa-tensor = { version = "0.12.1", path = "crates/tensor" }
 tensa-vision-train = { version = "0.12.1", path = "crates/vision-train" }
 

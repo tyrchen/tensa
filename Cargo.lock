@@ -8525,6 +8525,7 @@ dependencies = [
  "tensa-lm-train",
  "tensa-runtime",
  "tensa-server",
+ "tensa-server-builtins",
  "tokio",
  "tower-http 0.7.1",
  "tracing",
@@ -8784,6 +8785,31 @@ dependencies = [
 name = "tensa-server"
 version = "0.12.1"
 dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "futures-util",
+ "governor",
+ "mime_guess",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "subtle",
+ "tempfile",
+ "tensa",
+ "tensa-core",
+ "tensa-runtime",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "tower-http 0.7.1",
+ "tracing",
+]
+
+[[package]]
+name = "tensa-server-builtins"
+version = "0.12.1"
+dependencies = [
  "ace-music-metal-runtime",
  "ace-music-pipeline",
  "ace-music-rs-core",
@@ -8826,13 +8852,13 @@ dependencies = [
  "serde_json",
  "sha2",
  "strands-decider",
- "subtle",
  "tempfile",
  "tensa",
  "tensa-core",
  "tensa-lm-train",
  "tensa-ops",
  "tensa-runtime",
+ "tensa-server",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
  "tokio",

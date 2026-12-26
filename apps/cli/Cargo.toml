@@ -20,48 +20,48 @@ path = "src/main.rs"
 [features]
 default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
-    "tensa-server/gemma4",
+    "tensa-server-builtins/gemma4",
 ]
 qwen4 = [
-    "tensa-server/qwen4",
+    "tensa-server-builtins/qwen4",
 ]
 asr = [
     "dep:cohere-transcribe",
-    "tensa-server/asr",
+    "tensa-server-builtins/asr",
 ]
 tts = [
-    "tensa-server/tts",
+    "tensa-server-builtins/tts",
 ]
 indextts = [
     "tts",
     "dep:index-tts-rs-core",
-    "tensa-server/indextts",
+    "tensa-server-builtins/indextts",
 ]
 music = [
-    "tensa-server/music",
+    "tensa-server-builtins/music",
 ]
 video = [
-    "tensa-server/video",
+    "tensa-server-builtins/video",
 ]
 image = [
-    "tensa-server/image",
+    "tensa-server-builtins/image",
 ]
 svg = [
-    "tensa-server/svg",
+    "tensa-server-builtins/svg",
 ]
 realtime = [
     "tts",
-    "tensa-server/realtime",
+    "tensa-server-builtins/realtime",
 ]
 decide = [
     "dep:strands-decider",
-    "tensa-server/decide",
+    "tensa-server-builtins/decide",
 ]
 embed = [
-    "tensa-server/embed",
+    "tensa-server-builtins/embed",
 ]
 train = [
-    "tensa-server/train",
+    "tensa-server-builtins/train",
 ]
 lance = [
     "tensa/lance",
@@ -71,6 +71,7 @@ cuda = [
     "tensa-audio-train/cuda",
     "tensa-lm-train/cuda",
     "tensa-server/cuda",
+    "tensa-server-builtins/cuda",
     "cohere-transcribe?/cuda",
     "index-tts-rs-core?/cuda",
     "strands-decider?/cuda",
@@ -102,7 +103,8 @@ tensa-audio-train.workspace = true
 tensa-core.workspace = true
 tensa-lm-train.workspace = true
 tensa-runtime.workspace = true
-tensa-server = { workspace = true, default-features = false, features = ["hf_io"] }
+tensa-server = { workspace = true, default-features = false }
+tensa-server-builtins = { workspace = true, default-features = false, features = ["hf_io"] }
 tokio = { workspace = true, features = ["fs", "io-std", "io-util", "process", "signal"] }
 tower-http.workspace = true
 tracing.workspace = true

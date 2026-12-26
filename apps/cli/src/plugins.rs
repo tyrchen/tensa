@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use tensa_server::host::{self, ModelSpec, serve};
+use tensa_server::host::ModelSpec;
+use tensa_server_builtins::{self as host, serve};
 
 use crate::ServeArgs;
 #[cfg(feature = "qwen4")]
@@ -17,7 +18,9 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     let adapters = args
         .decider_adapters
         .iter()
-        .map(|s| tensa_server::decide::parse_decider_adapter_spec(s).map_err(anyhow::Error::msg))
+        .map(|s| {
+            tensa_server_builtins::decide::parse_decider_adapter_spec(s).map_err(anyhow::Error::msg)
+        })
         .collect::<Result<Vec<_>>>()?;
 
     let mut models = Vec::new();
@@ -178,6 +181,8 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
         )
         .into(),
     );
+    #[cfg(feature = "train")]
+    models.push(host::Training::new().into());
     Ok(models)
 }
 
