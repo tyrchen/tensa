@@ -3,11 +3,17 @@
 
 use std::collections::BTreeMap;
 
-use tensa_core::{Backend, Placement};
+use tensa_core::{Backend, DeviceBuffer, Placement};
+use tensa_ops::{KvHadamardParams, KvRotQuant4bParams, SharedKvRotOps};
 
 use crate::{
+    cache::{KV_PAGE_SIZE, KvSlot},
     config::Inkling2TextConfig,
     error::{Inkling2Error, Result},
+    fa_kernels::{
+        InkKvAppendPagedParams, InkRelBiasFaParams, Inkling2FaKernels, MAX_FA_SPLITS,
+        choose_decode_splits,
+    },
     kernels::{InkMsgGateParams, Inkling2Kernels},
     schedule::PhysLayerIdx,
     weights::{Inkling2WeightBackend, LinearTag},
@@ -85,6 +91,7 @@ pub(crate) struct ForwardScratch<B: Backend> {
     pub hk_bf16: B::Buffer,
     pub hv_bf16: B::Buffer,
     pub q_buf: B::Buffer,
+    pub q_rot_buf: B::Buffer,
     pub k_raw: B::Buffer,
     pub k_conv: B::Buffer,
     pub v_raw: B::Buffer,
@@ -93,6 +100,9 @@ pub(crate) struct ForwardScratch<B: Backend> {
     pub sink_f32: B::Buffer,
     pub dyn_w_f32: B::Buffer,
     pub attn_out_bf16: B::Buffer,
+    pub fa_partial_o: B::Buffer,
+    pub fa_partial_m: B::Buffer,
+    pub fa_partial_l: B::Buffer,
     pub gate_bf16: B::Buffer,
     pub wo_bf16: B::Buffer,
     pub delta_f32: B::Buffer,
@@ -164,6 +174,7 @@ impl<B: Backend> ForwardScratch<B> {
             hk_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
             hv_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
             q_buf: dev.alloc_zeroed_buffer(tq_bf16, Placement::Device)?,
+            q_rot_buf: dev.alloc_zeroed_buffer(tq_bf16, Placement::Device)?,
             k_raw: dev.alloc_zeroed_buffer(tkv_bf16, Placement::Device)?,
             k_conv: dev.alloc_zeroed_buffer(tkv_bf16, Placement::Device)?,
             v_raw: dev.alloc_zeroed_buffer(tkv_bf16, Placement::Device)?,
@@ -179,6 +190,18 @@ impl<B: Backend> ForwardScratch<B> {
                 Placement::Device,
             )?,
             attn_out_bf16: dev.alloc_zeroed_buffer(tq_bf16, Placement::Device)?,
+            fa_partial_o: dev.alloc_zeroed_buffer(
+                checked_size(&[tc.num_attention_heads, MAX_FA_SPLITS, tc.head_dim, 4])?,
+                Placement::Device,
+            )?,
+            fa_partial_m: dev.alloc_zeroed_buffer(
+                checked_size(&[tc.num_attention_heads, MAX_FA_SPLITS, 4])?,
+                Placement::Device,
+            )?,
+            fa_partial_l: dev.alloc_zeroed_buffer(
+                checked_size(&[tc.num_attention_heads, MAX_FA_SPLITS, 4])?,
+                Placement::Device,
+            )?,
             gate_bf16: dev.alloc_zeroed_buffer(tq_bf16, Placement::Device)?,
             wo_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
             delta_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
@@ -281,5 +304,311 @@ pub(crate) fn apply_message_gate<B: Backend>(
         h_out,
         t_len * d,
     )?;
+    Ok(())
+}
+
+/// Encodes KV cache append + fused RelBias + 0-Sink FlashAttention for Ring SWA, Paged Full
+/// BF16, or Paged Full 4-bit Hadamard rotated KV (`clade:PLAN-121` Phase 3.1 & 3.2).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_kv_append_and_fa<B: Backend>(
+    batch: &mut B::Batch,
+    fa_kernels: &Inkling2FaKernels<B>,
+    kv_rot_ops: &SharedKvRotOps<B>,
+    kv_slot: &KvSlot<B>,
+    q_buf: B::View<'_>,
+    q_rot_buf: B::View<'_>,
+    k_in: B::View<'_>,
+    v_in: B::View<'_>,
+    r_buf: B::View<'_>,
+    p_rel_t: B::View<'_>,
+    sink_f32: B::View<'_>,
+    partial_o: B::View<'_>,
+    partial_m: B::View<'_>,
+    partial_l: B::View<'_>,
+    attn_out_bf16: B::View<'_>,
+    tc: &Inkling2TextConfig,
+    phys: PhysLayerIdx,
+    t_len: usize,
+    start_pos: usize,
+    end_pos: usize,
+    swa_win: u32,
+) -> Result<()> {
+    let eff_attended = if swa_win > 0 {
+        end_pos.min(swa_win as usize)
+    } else {
+        end_pos
+    };
+    let num_splits = if t_len == 1 {
+        choose_decode_splits(eff_attended)
+    } else {
+        1
+    };
+    let scale = 1.0_f32 / (tc.head_dim as f32).sqrt();
+    let rel_extent = tc.layer_rel_extent(phys.as_usize()) as u32;
+
+    match kv_slot {
+        KvSlot::SwaRingBf16 { k, v, ring_cap } => {
+            let fa_p = InkRelBiasFaParams {
+                q_len: t_len as u32,
+                kv_len: end_pos as u32,
+                q_offset: start_pos as u32,
+                n_heads: tc.num_attention_heads as u32,
+                n_kv_heads: tc.num_key_value_heads as u32,
+                head_dim: tc.head_dim as u32,
+                d_rel: tc.d_rel as u32,
+                rel_extent,
+                swa_window: swa_win,
+                kv_capacity: *ring_cap as u32,
+                page_size: 0,
+                num_pages: 0,
+                num_splits: num_splits as u32,
+                group_size: 0,
+                scale,
+                pad: 0,
+            };
+            let append_p = InkKvAppendPagedParams {
+                num_tokens: t_len as u32,
+                n_kv_heads: tc.num_key_value_heads as u32,
+                head_dim: tc.head_dim as u32,
+                start_pos: start_pos as u32,
+                capacity: *ring_cap as u32,
+                page_size: 0,
+                num_pages: 0,
+                pad: 0,
+            };
+            if t_len == 1 {
+                fa_kernels.kv_append_ring_paged_bf16(
+                    batch,
+                    k_in,
+                    v_in,
+                    None,
+                    k.view(),
+                    v.view(),
+                    append_p,
+                )?;
+                fa_kernels.relbias_fa_decode_bf16(
+                    batch,
+                    q_buf,
+                    k.view(),
+                    v.view(),
+                    None,
+                    r_buf,
+                    p_rel_t,
+                    sink_f32,
+                    partial_o,
+                    partial_m,
+                    partial_l,
+                    attn_out_bf16,
+                    fa_p,
+                )?;
+            } else {
+                // Attend against read-only ring cache (< start_pos) + KIn/VIn (>= start_pos) first,
+                // then commit the newest `min(t_len, ring_cap)` tokens to the ring.
+                fa_kernels.relbias_fa_prefill_bf16(
+                    batch,
+                    q_buf,
+                    k.view(),
+                    v.view(),
+                    B::reborrow(k_in),
+                    B::reborrow(v_in),
+                    None,
+                    r_buf,
+                    p_rel_t,
+                    sink_f32,
+                    attn_out_bf16,
+                    fa_p,
+                )?;
+                fa_kernels.kv_append_ring_paged_bf16(
+                    batch,
+                    k_in,
+                    v_in,
+                    None,
+                    k.view(),
+                    v.view(),
+                    append_p,
+                )?;
+            }
+        }
+        KvSlot::FullPagedBf16 {
+            k_pool,
+            v_pool,
+            page_table,
+            page_table_buf,
+            allocated_pages,
+            ..
+        } => {
+            let cap = (*allocated_pages * KV_PAGE_SIZE) as u32;
+            let num_pages = page_table.len() as u32;
+            fa_kernels.kv_append_ring_paged_bf16(
+                batch,
+                B::reborrow(k_in),
+                B::reborrow(v_in),
+                Some(page_table_buf.view()),
+                k_pool.view(),
+                v_pool.view(),
+                InkKvAppendPagedParams {
+                    num_tokens: t_len as u32,
+                    n_kv_heads: tc.num_key_value_heads as u32,
+                    head_dim: tc.head_dim as u32,
+                    start_pos: start_pos as u32,
+                    capacity: cap,
+                    page_size: KV_PAGE_SIZE as u32,
+                    num_pages,
+                    pad: 0,
+                },
+            )?;
+            let fa_p = InkRelBiasFaParams {
+                q_len: t_len as u32,
+                kv_len: end_pos as u32,
+                q_offset: start_pos as u32,
+                n_heads: tc.num_attention_heads as u32,
+                n_kv_heads: tc.num_key_value_heads as u32,
+                head_dim: tc.head_dim as u32,
+                d_rel: tc.d_rel as u32,
+                rel_extent,
+                swa_window: 0,
+                kv_capacity: cap,
+                page_size: KV_PAGE_SIZE as u32,
+                num_pages,
+                num_splits: num_splits as u32,
+                group_size: 0,
+                scale,
+                pad: 0,
+            };
+            if t_len == 1 {
+                fa_kernels.relbias_fa_decode_bf16(
+                    batch,
+                    q_buf,
+                    k_pool.view(),
+                    v_pool.view(),
+                    Some(page_table_buf.view()),
+                    r_buf,
+                    p_rel_t,
+                    sink_f32,
+                    partial_o,
+                    partial_m,
+                    partial_l,
+                    attn_out_bf16,
+                    fa_p,
+                )?;
+            } else {
+                fa_kernels.relbias_fa_prefill_bf16(
+                    batch,
+                    q_buf,
+                    k_pool.view(),
+                    v_pool.view(),
+                    k_in,
+                    v_in,
+                    Some(page_table_buf.view()),
+                    r_buf,
+                    p_rel_t,
+                    sink_f32,
+                    attn_out_bf16,
+                    fa_p,
+                )?;
+            }
+        }
+        KvSlot::FullPagedRotQ4 {
+            k_packed,
+            k_meta,
+            v_packed,
+            v_meta,
+            group_size,
+            page_table,
+            page_table_buf,
+            allocated_pages,
+            ..
+        } => {
+            let cap = (*allocated_pages * KV_PAGE_SIZE) as u32;
+            let num_pages = page_table.len() as u32;
+            let qp = KvRotQuant4bParams {
+                num_tokens: t_len as u32,
+                n_kv_heads: tc.num_key_value_heads as u32,
+                head_dim: tc.head_dim as u32,
+                group_size: *group_size as u32,
+                start_pos: start_pos as u32,
+                capacity: cap,
+                page_size: KV_PAGE_SIZE as u32,
+                num_pages,
+            };
+            kv_rot_ops.rot_quant_4b_bf16(
+                batch,
+                k_in,
+                Some(page_table_buf.view()),
+                k_packed.view(),
+                k_meta.view(),
+                qp,
+            )?;
+            kv_rot_ops.rot_quant_4b_bf16(
+                batch,
+                v_in,
+                Some(page_table_buf.view()),
+                v_packed.view(),
+                v_meta.view(),
+                qp,
+            )?;
+            let hp = KvHadamardParams {
+                num_rows: (t_len * tc.num_attention_heads) as u32,
+                head_dim: tc.head_dim as u32,
+                pad0: 0,
+                pad1: 0,
+            };
+            kv_rot_ops.hadamard_rot_bf16(batch, q_buf, B::reborrow(q_rot_buf), hp)?;
+
+            let fa_p = InkRelBiasFaParams {
+                q_len: t_len as u32,
+                kv_len: end_pos as u32,
+                q_offset: start_pos as u32,
+                n_heads: tc.num_attention_heads as u32,
+                n_kv_heads: tc.num_key_value_heads as u32,
+                head_dim: tc.head_dim as u32,
+                d_rel: tc.d_rel as u32,
+                rel_extent,
+                swa_window: 0,
+                kv_capacity: cap,
+                page_size: KV_PAGE_SIZE as u32,
+                num_pages,
+                num_splits: num_splits as u32,
+                group_size: *group_size as u32,
+                scale,
+                pad: 0,
+            };
+            if t_len == 1 {
+                fa_kernels.relbias_fa_q4_decode(
+                    batch,
+                    q_rot_buf,
+                    k_packed.view(),
+                    k_meta.view(),
+                    v_packed.view(),
+                    v_meta.view(),
+                    Some(page_table_buf.view()),
+                    r_buf,
+                    p_rel_t,
+                    sink_f32,
+                    partial_o,
+                    partial_m,
+                    partial_l,
+                    B::reborrow(attn_out_bf16),
+                    fa_p,
+                )?;
+            } else {
+                fa_kernels.relbias_fa_q4_prefill(
+                    batch,
+                    q_rot_buf,
+                    k_packed.view(),
+                    k_meta.view(),
+                    v_packed.view(),
+                    v_meta.view(),
+                    Some(page_table_buf.view()),
+                    r_buf,
+                    p_rel_t,
+                    sink_f32,
+                    B::reborrow(attn_out_bf16),
+                    fa_p,
+                )?;
+            }
+            kv_rot_ops.hadamard_rot_bf16(batch, B::reborrow(attn_out_bf16), attn_out_bf16, hp)?;
+        }
+    }
     Ok(())
 }

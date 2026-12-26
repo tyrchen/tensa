@@ -48,6 +48,14 @@ pub enum Inkling2Error {
         source: serde_json::Error,
     },
 
+    /// Tokenizer loading, encoding, or decoding failure.
+    #[error("tokenizer error: {0}")]
+    Tokenizer(String),
+
+    /// Generation was cancelled cooperatively (e.g. client disconnect or shutdown).
+    #[error("request cancelled")]
+    Cancelled,
+
     /// GPU backend allocation, compilation, or dispatch error.
     #[error("GPU backend error: {0}")]
     Backend(#[from] tensa_core::BackendError),

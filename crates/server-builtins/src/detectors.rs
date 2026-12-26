@@ -34,6 +34,7 @@ pub fn hf_cache(root: impl Into<std::path::PathBuf>) -> HfCache {
 pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
     [
         Family::Gemma4,
+        Family::Inkling2,
         Family::Qwen4,
         Family::CohereAsr,
         Family::VoxCpm,
@@ -109,9 +110,11 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         serde_json::from_slice(&read_small_file(&dir.join("config.json"), 1 << 20)?).ok()?;
     match config.model_type.as_deref() {
         Some("gemma4" | "gemma4_text") => Some(Family::Gemma4),
+        Some("inkling2_loop" | "inkling2_loop_text") => Some(Family::Inkling2),
         Some("qwen4" | "qwen4_moe" | "qwen4_text") => Some(Family::Qwen4),
         Some("qwen2" | "qwen3" | "llama") => Some(Family::CausalLm),
         _ if name.starts_with("gemma4") => Some(Family::Gemma4),
+        _ if name.starts_with("inkling2") => Some(Family::Inkling2),
         _ if name.starts_with("qwen4") => Some(Family::Qwen4),
         _ => None,
     }
@@ -133,6 +136,7 @@ fn family_spec(family: Family, id: &str, dir: &Path) -> Option<ModelSpec> {
     let _ = (id, dir);
     match family {
         Family::Gemma4 => adapter!("gemma4", Gemma4),
+        Family::Inkling2 => adapter!("inkling2", Inkling2),
         Family::Qwen4 => adapter!("qwen4", Qwen4),
         Family::CohereAsr => adapter!("asr", CohereAsr),
         Family::VoxCpm => adapter!("tts", VoxCpm),
@@ -162,6 +166,7 @@ fn family_complete(family: Family, dir: &Path) -> bool {
                 && has_complete_safetensors(dir)
         }
         Family::Gemma4
+        | Family::Inkling2
         | Family::Qwen4
         | Family::CohereAsr
         | Family::VoxCpm

@@ -20,6 +20,7 @@ pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod infer;
+pub mod kv_rot;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
 pub mod nvfp;
@@ -51,6 +52,10 @@ pub use infer::{
     InferLoraDownParams, InferLoraUpAddParams, InferNormParams, InferPagedAttnParams,
     InferQkRopeParams, InferQuantParams, InferSparseBiasEntry, InferSparseBiasParams,
     InferSwiGluParams, SharedInferOps,
+};
+pub use kv_rot::{
+    KvHadamardParams, KvRotDequant4bParams, KvRotQuant4bParams, SharedKvRotOps, fwht_f32_inplace,
+    is_valid_kv_rot_head_dim, kv_rot_4b_group_size,
 };
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "cuda"))]
 pub use metal::TENSA_OPS_METALLIB;

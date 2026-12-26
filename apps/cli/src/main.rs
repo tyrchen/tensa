@@ -149,6 +149,19 @@ struct ServeArgs {
     /// Disable Gemma 4 vision tower loading (text-only mode, saves vision VRAM).
     #[arg(long)]
     gemma4_no_vision: bool,
+    /// Optional local Inkling-2 (`inkling2_loop`) checkpoint directory (auto-detects cached
+    /// `thinkingmachines/Inkling-2-Mini` snapshot when omitted).
+    #[arg(long, env = "INKLING2_MODEL_DIR")]
+    inkling2_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/models` and `/v1/runtime/models` for Inkling-2.
+    #[arg(long, default_value = "inkling2")]
+    inkling2_model_id: String,
+    /// Full-attention KV cache bit-width for Inkling-2 (`16`/`bf16` or `4`/`rotq4`; default `16`).
+    #[arg(long, default_value = "16")]
+    inkling2_kv_bits: String,
+    /// Maximum logical context window allocated for Inkling-2 KV cache (default `32768`).
+    #[arg(long, default_value_t = 32_768)]
+    inkling2_max_context: usize,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,

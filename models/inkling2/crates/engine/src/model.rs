@@ -4,18 +4,18 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
-use tensa_ops::{QkL2ClipLogScaleParams, SharedNvfpOps};
+use tensa_ops::{QkL2ClipLogScaleParams, SharedKvRotOps, SharedNvfpOps};
 
 use crate::{
-    cache::LoopedStateCache,
+    cache::{KvPrecision, LoopedStateCache},
     config::Inkling2Config,
     error::{Inkling2Error, Result},
+    fa_kernels::Inkling2FaKernels,
     kernels::{
-        InkAttnResParams, InkDynamicSConvParams, InkKvAppendParams, InkMoeRouterParams,
-        InkRelBiasAttnParams, InkRmsNormParams, InkStaticSConvParams, Inkling2Backend,
-        Inkling2Kernels,
+        InkAttnResParams, InkDynamicSConvParams, InkMoeRouterParams, InkRmsNormParams,
+        InkStaticSConvParams, Inkling2Backend, Inkling2Kernels,
     },
-    model_aux::{ForwardOutput, ForwardScratch, apply_message_gate},
+    model_aux::{ForwardOutput, ForwardScratch, apply_message_gate, encode_kv_append_and_fa},
     schedule::{LayerAttentionKind, LoopedSchedule},
     weights::{
         Inkling2WeightBackend, LayerAttnNorms, LayerKvSConv, LinearTag, OfficialMixedWeights,
@@ -29,7 +29,9 @@ pub struct Inkling2Model<B: Backend> {
     cfg: Inkling2Config,
     schedule: LoopedSchedule,
     nvfp_ops: SharedNvfpOps<B>,
+    kv_rot_ops: SharedKvRotOps<B>,
     kernels: Inkling2Kernels<B>,
+    fa_kernels: Inkling2FaKernels<B>,
     weights: Box<dyn Inkling2WeightBackend<B>>,
 }
 
@@ -42,14 +44,16 @@ impl<B: Inkling2Backend> Inkling2Model<B> {
     pub fn load_official(dev: Arc<B>, dir: &Path) -> Result<Self> {
         let cfg = Inkling2Config::load_from_dir(dir)?;
         let schedule = LoopedSchedule::from_config(&cfg.text_config)?;
-        let (nvfp_ops, kernels) = dev.load_inkling2_ops()?;
+        let (nvfp_ops, kv_rot_ops, kernels, fa_kernels) = dev.load_inkling2_ops()?;
         let weights = OfficialMixedWeights::load_from_dir(dev.as_ref(), dir, &cfg.text_config)?;
         Ok(Self {
             dev,
             cfg,
             schedule,
             nvfp_ops,
+            kv_rot_ops,
             kernels,
+            fa_kernels,
             weights: Box::new(weights),
         })
     }
@@ -67,13 +71,15 @@ impl<B: Inkling2Backend> Inkling2Model<B> {
     ) -> Result<Self> {
         cfg.validate()?;
         let schedule = LoopedSchedule::from_config(&cfg.text_config)?;
-        let (nvfp_ops, kernels) = dev.load_inkling2_ops()?;
+        let (nvfp_ops, kv_rot_ops, kernels, fa_kernels) = dev.load_inkling2_ops()?;
         Ok(Self {
             dev,
             cfg,
             schedule,
             nvfp_ops,
+            kv_rot_ops,
             kernels,
+            fa_kernels,
             weights,
         })
     }
@@ -108,7 +114,21 @@ impl<B: Backend> Inkling2Model<B> {
         &self.kernels
     }
 
-    /// Allocates a fresh [`LoopedStateCache`] sized for `max_seq_len` tokens.
+    /// Reference to fused RelBias FlashAttention & Ring/Paged KV kernels.
+    #[inline]
+    #[must_use]
+    pub const fn fa_kernels(&self) -> &Inkling2FaKernels<B> {
+        &self.fa_kernels
+    }
+
+    /// GPU-resident weight footprint in bytes.
+    #[inline]
+    #[must_use]
+    pub fn resident_weight_bytes(&self) -> u64 {
+        self.weights.resident_bytes()
+    }
+
+    /// Allocates a fresh BF16 [`LoopedStateCache`] sized for `max_seq_len` tokens.
     ///
     /// # Errors
     ///
@@ -119,6 +139,25 @@ impl<B: Backend> Inkling2Model<B> {
             &self.cfg.text_config,
             &self.schedule,
             max_seq_len,
+        )
+    }
+
+    /// Allocates a fresh [`LoopedStateCache`] with explicit Full-layer [`KvPrecision`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates invalid-size, alignment, or GPU allocation errors.
+    pub fn alloc_cache_with_precision(
+        &self,
+        max_seq_len: usize,
+        precision: KvPrecision,
+    ) -> Result<LoopedStateCache<B>> {
+        LoopedStateCache::allocate_with_precision(
+            self.dev.as_ref(),
+            &self.cfg.text_config,
+            &self.schedule,
+            max_seq_len,
+            precision,
         )
     }
 
@@ -193,6 +232,8 @@ impl<B: Backend> Inkling2Model<B> {
                 cache.max_seq_len()
             )));
         }
+        // Grow Full-attention paged KV pools on demand before entering GPU batch
+        cache.ensure_pages_for(self.dev.as_ref(), &self.kernels, end_pos)?;
 
         let d = tc.hidden_size;
         let q_dim = tc.num_attention_heads * tc.head_dim;
@@ -228,6 +269,7 @@ impl<B: Backend> Inkling2Model<B> {
             hk_bf16,
             hv_bf16,
             q_buf,
+            q_rot_buf,
             k_raw,
             k_conv,
             v_raw,
@@ -236,6 +278,9 @@ impl<B: Backend> Inkling2Model<B> {
             sink_f32,
             dyn_w_f32,
             attn_out_bf16,
+            fa_partial_o,
+            fa_partial_m,
+            fa_partial_l,
             gate_bf16,
             wo_bf16,
             delta_f32,
@@ -732,22 +777,8 @@ impl<B: Backend> Inkling2Model<B> {
                 },
             )?;
 
-            // 6. Append K/V into logical slot & run Fused RelBias + 0-Sink Attention
-            self.kernels.kv_append_bf16(
-                &mut batch,
-                k_conv.view(),
-                v_conv.view(),
-                kv_slot.k.view(),
-                kv_slot.v.view(),
-                InkKvAppendParams {
-                    num_tokens: t_len as u32,
-                    n_kv_heads: tc.num_key_value_heads as u32,
-                    head_dim: tc.head_dim as u32,
-                    start_pos: start_pos as u32,
-                    max_seq_len: cache.max_seq_len() as u32,
-                    pad: 0,
-                },
-            )?;
+            // 6. Append K/V into logical slot (Ring SWA / Paged Full BF16 / Paged Full RotQ4) & run
+            //    Fused RelBias + 0-Sink FlashAttention
             self.weights.linear_proj(
                 &mut batch,
                 &self.kernels,
@@ -759,27 +790,28 @@ impl<B: Backend> Inkling2Model<B> {
                 false,
                 true,
             )?;
-            self.kernels.relbias_attn_bf16(
+            encode_kv_append_and_fa(
                 &mut batch,
+                &self.fa_kernels,
+                &self.kv_rot_ops,
+                kv_slot,
                 q_buf.view(),
-                kv_slot.k.view(),
-                kv_slot.v.view(),
+                q_rot_buf.view(),
+                k_conv.view(),
+                v_conv.view(),
                 r_buf.view(),
                 side_l.rel_logits_proj_t.view(),
                 sink_f32.view(),
+                fa_partial_o.view(),
+                fa_partial_m.view(),
+                fa_partial_l.view(),
                 attn_out_bf16.view(),
-                InkRelBiasAttnParams {
-                    q_len: t_len as u32,
-                    kv_len: end_pos as u32,
-                    q_offset: start_pos as u32,
-                    n_heads: tc.num_attention_heads as u32,
-                    n_kv_heads: tc.num_key_value_heads as u32,
-                    head_dim: tc.head_dim as u32,
-                    d_rel: tc.d_rel as u32,
-                    rel_extent: tc.layer_rel_extent(phys.as_usize()) as u32,
-                    swa_window: swa_win,
-                    scale: 1.0_f32 / (tc.head_dim as f32).sqrt(),
-                },
+                tc,
+                phys,
+                t_len,
+                start_pos,
+                end_pos,
+                swa_win,
             )?;
 
             // 7. Sigmoid Output Gate -> Wo -> post_attention_sconv

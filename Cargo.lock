@@ -8276,6 +8276,7 @@ dependencies = [
 name = "tensa-inkling2"
 version = "0.13.0"
 dependencies = [
+ "blake3",
  "half",
  "proptest",
  "safetensors",
@@ -8288,7 +8289,9 @@ dependencies = [
  "tensa-metal-build",
  "tensa-ops",
  "thiserror 2.0.21",
+ "tokenizers 0.23.2",
  "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -8572,6 +8575,7 @@ dependencies = [
  "tensa-flux-schnell",
  "tensa-gemma4",
  "tensa-index-tts",
+ "tensa-inkling2",
  "tensa-lm-train",
  "tensa-ltx",
  "tensa-ops",
