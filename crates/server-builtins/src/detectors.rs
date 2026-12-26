@@ -9,7 +9,7 @@ use tensa_server::host::{
     read_small_file, valid_tree_depth,
 };
 
-/// Files required by `ace_music_rs_core::ModelManifest::load` and pipeline tokenizer loading.
+/// Files required by `tensa_ace_music::core::ModelManifest::load` and pipeline tokenizer loading.
 pub const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
     "config.json",
     "decoder/config.json",
@@ -191,7 +191,7 @@ fn family_complete(family: Family, dir: &Path) -> bool {
         Family::IndexTts => false,
         #[cfg(feature = "video")]
         Family::Ltx => {
-            use ltx_pipeline::models::{DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL};
+            use tensa_ltx::pipeline::models::{DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL};
             [DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL]
                 .into_iter()
                 .all(has)

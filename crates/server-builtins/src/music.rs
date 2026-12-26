@@ -5,13 +5,6 @@
 
 use std::{any::Any, path::PathBuf, sync::Arc};
 
-use ace_music_metal_runtime::MetalContext as AceMetalContext;
-use ace_music_pipeline::{GenerationBackend, MetalMusicEngine, SessionEvent};
-use ace_music_rs_core::{
-    BUILTIN_PRESETS, Bpm, Caption, DurationSecs, ExecutionMode, GenerationRequest, LoopDepth,
-    Lyrics, ModelManifest, PresetItem, SaveSongInput, Seed, SongLibrary, WeightPrecision,
-    find_preset,
-};
 use axum::{
     Json, Router,
     extract::{Path, State},
@@ -20,6 +13,15 @@ use axum::{
     routing::{delete, get, post},
 };
 use serde::Deserialize;
+use tensa_ace_music::{
+    core::{
+        BUILTIN_PRESETS, Bpm, Caption, DurationSecs, ExecutionMode, GenerationRequest, LoopDepth,
+        Lyrics, ModelManifest, PresetItem, SaveSongInput, Seed, SongLibrary, WeightPrecision,
+        find_preset,
+    },
+    metal_runtime::MetalContext as AceMetalContext,
+    pipeline::{GenerationBackend, MetalMusicEngine, SessionEvent},
+};
 use tensa_core::Backend;
 use tensa_runtime::{
     AcquireOptions, JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
@@ -719,7 +721,7 @@ async fn handle_create_music_job(
                     }
                 }
             }
-            Ok(Err(ace_music_pipeline::PipelineError::Cancelled)) => {
+            Ok(Err(tensa_ace_music::pipeline::PipelineError::Cancelled)) => {
                 let _ = bg_state.jobs.cancel(&bg_job_id);
             }
             Ok(Err(err)) => {

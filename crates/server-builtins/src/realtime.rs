@@ -23,19 +23,21 @@ use axum::{
     routing::{get, post},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
-use fish_atd::{AtdSessionOptions, AtdStreamingSession, FishAtdModel};
-use fish_audio_encoder::{feat_extract_output_len, frames_available};
-use fish_duplex::{
-    ClientEvent, DuplexAction, DuplexSession, ErrorBody, SentenceChunker, ServerEvent,
-    TalkerAudioChunk, TalkerStream, WireAudioFormat, decimate_48k_to_24k, decode_wire_audio,
-    resample_linear,
-};
-use fish_thinker::{
-    FishThinkerModel, GenerateOptions, ParsedToolCall, ThinkerMessage, ThinkerStreamEvent,
-    render_thinker_prompt,
-};
 use futures_util::{SinkExt as _, StreamExt as _};
 use serde::{Deserialize, Serialize};
+use tensa_fish_realtime::{
+    atd::{AtdSessionOptions, AtdStreamingSession, FishAtdModel},
+    audio_encoder::{feat_extract_output_len, frames_available},
+    duplex::{
+        ClientEvent, DuplexAction, DuplexSession, ErrorBody, SentenceChunker, ServerEvent,
+        TalkerAudioChunk, TalkerStream, WireAudioFormat, decimate_48k_to_24k, decode_wire_audio,
+        resample_linear,
+    },
+    thinker::{
+        FishThinkerModel, GenerateOptions, ParsedToolCall, ThinkerMessage, ThinkerStreamEvent,
+        render_thinker_prompt,
+    },
+};
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
     Result as RuntimeResult, RuntimeError,

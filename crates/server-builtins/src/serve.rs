@@ -1,14 +1,16 @@
 //! Internal bridge for the CLI's existing discovery conventions. No discovery is
 //! performed by the explicit host profile.
 
-#[cfg(feature = "music")]
-pub use ace_music_rs_core::{DEFAULT_MODEL_REPO as MUSIC_REPO, default_models_dir as music_dir};
 #[cfg(feature = "asr")]
 pub use cohere_transcribe::{FULL_MODEL, NANO_MODEL};
 #[cfg(feature = "image")]
 pub use flux_schnell_core::DEFAULT_MODEL_REPO as FLUX_REPO;
+#[cfg(feature = "music")]
+pub use tensa_ace_music::core::{
+    DEFAULT_MODEL_REPO as MUSIC_REPO, default_models_dir as music_dir,
+};
 #[cfg(feature = "video")]
-pub use ltx_pipeline::{
+pub use tensa_ltx::pipeline::{
     default_models_dir as ltx_dir,
     models::{DIT_DISTILLED_REL, GEMMA_REL, HF_REPO_ID as LTX_REPO, VIDEO_VAE_CONV_REL},
 };

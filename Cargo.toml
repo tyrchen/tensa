@@ -161,28 +161,14 @@ index-tts-metal-runtime = { version = "0.8.0", path = "models/index-tts/crates/m
 index-tts-rs-core = { version = "0.8.0", path = "models/index-tts/crates/core" }
 index-tts-rs-director = { version = "0.8.0", path = "models/index-tts/crates/director" }
 
-# ace-music model crates
-ace-music-decoder = { version = "0.12.1", path = "models/ace-music/crates/decoder" }
-ace-music-dit = { version = "0.12.1", path = "models/ace-music/crates/dit" }
-ace-music-lm = { version = "0.12.1", path = "models/ace-music/crates/lm" }
-ace-music-metal-runtime = { version = "0.12.1", path = "models/ace-music/crates/metal-runtime" }
-ace-music-pipeline = { version = "0.12.1", path = "models/ace-music/crates/pipeline" }
-ace-music-rs-core = { version = "0.12.1", path = "models/ace-music/crates/core" }
+# ace-music model crate
+tensa-ace-music = { version = "0.12.1", path = "models/ace-music/crates/engine" }
 
-# ltx video model crates
-ltx-core = { version = "0.12.1", path = "models/ltx/crates/core" }
-ltx-dit = { version = "0.12.1", path = "models/ltx/crates/dit" }
-ltx-gemma = { version = "0.12.1", path = "models/ltx/crates/gemma" }
-ltx-metal-runtime = { version = "0.12.1", path = "models/ltx/crates/metal-runtime" }
-ltx-pipeline = { version = "0.12.1", path = "models/ltx/crates/pipeline" }
-ltx-vae = { version = "0.12.1", path = "models/ltx/crates/vae" }
+# ltx video model crate
+tensa-ltx = { version = "0.12.1", path = "models/ltx/crates/engine" }
 
-# wan 2.2 fp8 video model crates
-wan-core = { version = "0.12.1", path = "models/wan/crates/core" }
-wan-umt5 = { version = "0.12.1", path = "models/wan/crates/umt5" }
-wan-dit = { version = "0.12.1", path = "models/wan/crates/dit" }
-wan-vae = { version = "0.12.1", path = "models/wan/crates/vae" }
-wan-pipeline = { version = "0.12.1", path = "models/wan/crates/pipeline" }
+# wan 2.2 fp8 video model crate
+tensa-wan = { version = "0.12.1", path = "models/wan/crates/engine" }
 
 # unlimited-svg model crates
 unlimited-svg = { version = "0.12.1", path = "models/unlimited-svg/crates/unlimited-svg" }
@@ -192,11 +178,8 @@ flux-schnell-core = { version = "0.12.1", path = "models/flux-schnell/crates/cor
 unlimited-svg-core = { version = "0.12.1", path = "models/unlimited-svg/crates/core" }
 unlimited-svg-metal-runtime = { version = "0.1.1", path = "models/unlimited-svg/crates/metal-runtime" }
 
-# fish-realtime model crates (clade:RFC-134)
-fish-audio-encoder = { version = "0.1.0", path = "models/fish-realtime/crates/audio-encoder" }
-fish-atd = { version = "0.1.0", path = "models/fish-realtime/crates/atd" }
-fish-thinker = { version = "0.1.0", path = "models/fish-realtime/crates/thinker" }
-fish-duplex = { version = "0.1.0", path = "models/fish-realtime/crates/duplex" }
+# fish-realtime model crate (clade:RFC-134)
+tensa-fish-realtime = { version = "0.12.1", path = "models/fish-realtime/crates/engine" }
 
 # strands-decider model crate (clade:RFC-135)
 strands-decider = { version = "0.1.0", path = "models/strands-decider/crates/engine" }

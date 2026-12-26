@@ -21,11 +21,13 @@ use axum::{
     routing::post,
 };
 use base64::Engine as _;
-use ltx_core::{FrameImage, ImageConditioning, QualityPreset};
-use ltx_metal_runtime::MetalContext as LtxMetalContext;
-use ltx_pipeline::{LtxPipeline, ModelRegistry, ResidencyPolicy};
 use serde::Deserialize;
 use tensa_core::Backend;
+use tensa_ltx::{
+    core::{FrameImage, ImageConditioning, QualityPreset},
+    metal_runtime::MetalContext as LtxMetalContext,
+    pipeline::{LtxPipeline, ModelRegistry, ResidencyPolicy},
+};
 use tensa_runtime::{
     AcquireOptions, JobState, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader,
     Result as RuntimeResult, RuntimeError,
@@ -34,8 +36,10 @@ use tensa_server::{
     TensaServerState,
     routes::{api_error, parse_keep_alive_header},
 };
-use wan_core::{RgbFrame as WanRgbFrame, WanGenerationRequest, WanVariant};
-use wan_pipeline::WanPipeline;
+use tensa_wan::{
+    core::{RgbFrame as WanRgbFrame, WanGenerationRequest, WanVariant},
+    pipeline::WanPipeline,
+};
 
 /// Resident LTX-2.5 Audio-Video pipeline registered inside [`tensa_runtime::ModelManager`].
 ///

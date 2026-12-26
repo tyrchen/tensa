@@ -1,12 +1,11 @@
 //! Explicit LTX and Wan checkpoint registration.
 
-use ltx_pipeline::{
+use tensa_ltx::pipeline::{
     ResidencyPolicy,
     models::{DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL},
 };
 use tensa_runtime::ModelCapability;
-use wan_core::WanVariant as Variant;
-use wan_pipeline::WanModelRegistry;
+use tensa_wan::{core::WanVariant as Variant, pipeline::WanModelRegistry};
 
 use super::*;
 use crate::video::{LtxLoader, WanLoader};

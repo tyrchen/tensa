@@ -36,7 +36,7 @@ impl AceMusic {
         self.loop_depth = depth;
         self
     }
-    fn depth(&self) -> Result<ace_music_rs_core::LoopDepth, HostError> {
+    fn depth(&self) -> Result<tensa_ace_music::core::LoopDepth, HostError> {
         self.loop_depth
             .try_into()
             .map_err(|_| HostError::InvalidConfiguration("music loop depth must be 1–3".into()))
@@ -50,9 +50,9 @@ impl AceMusic {
         ctx: &mut HostRegistrationContext<'_>,
     ) -> Result<AdapterRegistration, HostError> {
         let precision = match self.precision {
-            MusicPrecision::Int4 => ace_music_rs_core::WeightPrecision::Int4,
-            MusicPrecision::Int8 => ace_music_rs_core::WeightPrecision::Int8,
-            MusicPrecision::Bf16 => ace_music_rs_core::WeightPrecision::Bf16,
+            MusicPrecision::Int4 => tensa_ace_music::core::WeightPrecision::Int4,
+            MusicPrecision::Int8 => tensa_ace_music::core::WeightPrecision::Int8,
+            MusicPrecision::Bf16 => tensa_ace_music::core::WeightPrecision::Bf16,
         };
         let loader = crate::music::AceMusicLoader::new(
             ctx.backend.device(),
@@ -164,7 +164,7 @@ mod tests {
     #[test]
     fn test_should_validate_music_depth_without_discovery() -> Result<(), HostError> {
         let model = AceMusic::new("music", "");
-        assert_eq!(model.depth()?, ace_music_rs_core::LoopDepth::Two);
+        assert_eq!(model.depth()?, tensa_ace_music::core::LoopDepth::Two);
         assert_eq!(model.precision, MusicPrecision::Int4);
         for depth in [0, 4] {
             assert!(matches!(

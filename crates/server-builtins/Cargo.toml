@@ -48,19 +48,14 @@ indextts = [
     "dep:tempfile",
 ]
 music = [
-    "dep:ace-music-metal-runtime",
-    "dep:ace-music-pipeline",
-    "dep:ace-music-rs-core",
+    "dep:tensa-ace-music",
 ]
 video = [
     "dep:base64",
     "dep:image",
-    "dep:ltx-core",
-    "dep:ltx-metal-runtime",
-    "dep:ltx-pipeline",
     "dep:tempfile",
-    "dep:wan-core",
-    "dep:wan-pipeline",
+    "dep:tensa-ltx",
+    "dep:tensa-wan",
 ]
 image = [
     "dep:base64",
@@ -73,10 +68,7 @@ svg = [
 ]
 realtime = [
     "tts",
-    "dep:fish-atd",
-    "dep:fish-audio-encoder",
-    "dep:fish-duplex",
-    "dep:fish-thinker",
+    "dep:tensa-fish-realtime",
     "dep:uuid",
 ]
 decide = [
@@ -115,25 +107,17 @@ cuda = [
     "voxcpm-rs-core?/cuda",
     "index-tts-rs-core?/cuda",
     "index-tts-rs-director?/cuda",
-    "ace-music-metal-runtime?/cuda",
-    "ace-music-pipeline?/cuda",
-    "ltx-metal-runtime?/cuda",
-    "ltx-pipeline?/cuda",
+    "tensa-ace-music?/cuda",
+    "tensa-ltx?/cuda",
     "flux-schnell-core?/cuda",
     "unlimited-svg?/cuda",
-    "fish-audio-encoder?/cuda",
-    "fish-atd?/cuda",
-    "fish-thinker?/cuda",
+    "tensa-fish-realtime?/cuda",
     "strands-decider?/cuda",
     "embedding-gemma2?/cuda",
-    "wan-core?/cuda",
-    "wan-pipeline?/cuda",
+    "tensa-wan?/cuda",
 ]
 
 [dependencies]
-ace-music-metal-runtime = { workspace = true, optional = true }
-ace-music-pipeline = { workspace = true, optional = true }
-ace-music-rs-core = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 arc-swap = { workspace = true, optional = true }
 async-trait.workspace = true
@@ -145,10 +129,6 @@ cohere-transcribe-core = { workspace = true, optional = true }
 dashmap = { workspace = true, optional = true }
 dirs = { workspace = true, optional = true }
 embedding-gemma2 = { workspace = true, optional = true }
-fish-atd = { workspace = true, optional = true }
-fish-audio-encoder = { workspace = true, optional = true }
-fish-duplex = { workspace = true, optional = true }
-fish-thinker = { workspace = true, optional = true }
 flume = { workspace = true, optional = true }
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
@@ -157,9 +137,6 @@ governor = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 index-tts-rs-core = { workspace = true, optional = true }
 index-tts-rs-director = { workspace = true, optional = true }
-ltx-core = { workspace = true, optional = true }
-ltx-metal-runtime = { workspace = true, optional = true }
-ltx-pipeline = { workspace = true, optional = true }
 mime_guess.workspace = true
 qwen4-rs-core = { workspace = true, optional = true }
 qwen4-rs-engine = { workspace = true, optional = true }
@@ -171,12 +148,16 @@ serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 strands-decider = { workspace = true, optional = true }
-tensa.workspace = true
+tensa = { workspace = true }
+tensa-ace-music = { workspace = true, optional = true }
 tensa-core.workspace = true
+tensa-fish-realtime = { workspace = true, optional = true }
 tensa-lm-train = { workspace = true, optional = true }
+tensa-ltx = { workspace = true, optional = true }
 tensa-ops = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 tensa-server.workspace = true
+tensa-wan = { workspace = true, optional = true }
 tempfile = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "signal"] }
@@ -188,8 +169,6 @@ unlimited-svg-core = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 uuid = { workspace = true, optional = true }
 voxcpm-rs-core = { workspace = true, optional = true }
-wan-core = { workspace = true, optional = true }
-wan-pipeline = { workspace = true, optional = true }
 
 [dev-dependencies]
 anyhow.workspace = true
