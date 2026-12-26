@@ -115,7 +115,7 @@ mod phase3_metal_tests {
     #[test]
     fn test_should_match_fused_fa_split_kv_and_ring_against_reference() {
         let dev = Arc::new(MetalContext::new().expect("MetalContext::new"));
-        let (_, _, kernels, fa_kernels) = dev.load_inkling2_ops().expect("load ops");
+        let (_, _, _, kernels, fa_kernels) = dev.load_inkling2_ops().expect("load ops");
 
         let kv_len = 320usize; // 5 pages of 64; triggers multi-split decode (4 splits)
         let q_len = 8usize;

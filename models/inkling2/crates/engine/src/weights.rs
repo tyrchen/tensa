@@ -231,51 +231,45 @@ pub(crate) enum ExpertWeights<B: Backend> {
     },
 }
 
-/// Per-layer linear weights held by [`OfficialMixedWeights`].
+/// Per-layer non-expert linear weights shared across [`OfficialMixedWeights`] and
+/// [`crate::requant::RequantizedWeights`].
 #[derive(Debug)]
-struct OfficialLayerWeights<B: Backend> {
-    wq: B::Buffer,
-    wk: B::Buffer,
-    wv: B::Buffer,
-    wo: B::Buffer,
-    wgate: B::Buffer,
-    wrel: B::Buffer,
-    wsink: B::Buffer,
-    dyn_k_proj: Option<B::Buffer>,
-    dyn_v_proj: Option<B::Buffer>,
-    moe_router: B::Buffer,
+pub(crate) struct DenseLayerWeights<B: Backend> {
+    pub(crate) wq: B::Buffer,
+    pub(crate) wk: B::Buffer,
+    pub(crate) wv: B::Buffer,
+    pub(crate) wo: B::Buffer,
+    pub(crate) wgate: B::Buffer,
+    pub(crate) wrel: B::Buffer,
+    pub(crate) wsink: B::Buffer,
+    pub(crate) dyn_k_proj: Option<B::Buffer>,
+    pub(crate) dyn_v_proj: Option<B::Buffer>,
+    pub(crate) moe_router: B::Buffer,
     /// `[4]` controllers (`attn/q, k, v, mlp`) on core loop layers.
-    msg_down: Option<[B::Buffer; 4]>,
-    msg_forget: Option<[B::Buffer; 4]>,
-    msg_gain: Option<[B::Buffer; 4]>,
-    experts: ExpertWeights<B>,
+    pub(crate) msg_down: Option<[B::Buffer; 4]>,
+    pub(crate) msg_forget: Option<[B::Buffer; 4]>,
+    pub(crate) msg_gain: Option<[B::Buffer; 4]>,
 }
 
-/// Official `thinkingmachines/Inkling-2-Mini` mixed-precision checkpoint backend
-/// (`L0–L19` NVFP4 + `L20–L23` MXFP8 + BF16 + FP32, `clade:RES-289`).
+/// Shared non-expert dense backbone & side weights reusable by any [`Inkling2WeightBackend`].
 #[derive(Debug)]
-pub struct OfficialMixedWeights<B: Backend> {
-    cfg: Inkling2TextConfig,
-    embed: B::Buffer,
-    embed_norm: B::Buffer,
-    unembed: B::Buffer,
-    layers: Vec<OfficialLayerWeights<B>>,
-    side: Inkling2SideWeights<B>,
-    resident_bytes: u64,
+pub(crate) struct SharedDenseWeights<B: Backend> {
+    pub(crate) cfg: Inkling2TextConfig,
+    pub(crate) embed: B::Buffer,
+    pub(crate) embed_norm: B::Buffer,
+    pub(crate) unembed: B::Buffer,
+    pub(crate) layers: Vec<DenseLayerWeights<B>>,
+    pub(crate) side: Inkling2SideWeights<B>,
+    pub(crate) resident_bytes: u64,
 }
 
-impl<B: Backend> OfficialMixedWeights<B> {
-    /// Loads all text backbone tensors from a safetensors checkpoint directory.
-    ///
-    /// Supports both official `model.llm.*` tensor names and Hugging Face `transformers` naming.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Inkling2Error::WeightFormat`] or [`Inkling2Error::Backend`] when required tensors
-    /// are missing, have unexpected dtypes/shapes, or fail GPU allocation.
-    pub fn load_from_dir(dev: &B, dir: &Path, cfg: &Inkling2TextConfig) -> Result<Self> {
+impl<B: Backend> SharedDenseWeights<B> {
+    pub(crate) fn load_from_repo(
+        dev: &B,
+        repo: &SafetensorsRepo,
+        cfg: &Inkling2TextConfig,
+    ) -> Result<Self> {
         cfg.validate()?;
-        let repo = SafetensorsRepo::open(dir)?;
         let mut total_bytes = 0u64;
         let mut extra_bytes = 0u64;
         let mut track = |buf: B::Buffer| -> B::Buffer {
@@ -295,13 +289,13 @@ impl<B: Backend> OfficialMixedWeights<B> {
 
         let embed = track(load_bf16_shaped(
             dev,
-            &repo,
+            repo,
             &["model.llm.embed.weight", "model.embed_tokens.weight"],
             &[&[cfg.vocab_size, d]],
         )?);
         let embed_norm = track(load_bf16_shaped(
             dev,
-            &repo,
+            repo,
             &[
                 "model.llm.embed_norm.weight",
                 "model.embed_tokens.embed_norm.weight",
@@ -310,24 +304,24 @@ impl<B: Backend> OfficialMixedWeights<B> {
         )?);
         let unembed = track(load_bf16_shaped(
             dev,
-            &repo,
+            repo,
             &["model.llm.unembed.weight", "lm_head.weight"],
             &[&[cfg.vocab_size, d]],
         )?);
         let final_norm = track(load_bf16_shaped(
             dev,
-            &repo,
+            repo,
             &["model.llm.norm.weight", "model.norm.weight"],
             &[&[d]],
         )?);
         let output_res_query = track(load_f32_shaped(
             dev,
-            &repo,
+            repo,
             &["model.llm.attn_res.output_query", "model.final_input.query"],
             &[&[d], &[1, d]],
         )?);
 
-        let (message_queries, mq_bytes) = load_message_queries(dev, &repo, cfg)?;
+        let (message_queries, mq_bytes) = load_message_queries(dev, repo, cfg)?;
         extra_bytes = extra_bytes.saturating_add(mq_bytes);
 
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
@@ -340,7 +334,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
 
             let wq = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.wq_du.weight"),
                     &format!("{p_hf}.self_attn.q_proj.linear.weight"),
@@ -349,7 +343,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let wk = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.wk_dv.weight"),
                     &format!("{p_hf}.self_attn.k_proj.linear.weight"),
@@ -358,7 +352,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let wv = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.wv_dv.weight"),
                     &format!("{p_hf}.self_attn.v_proj.linear.weight"),
@@ -367,7 +361,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let wo = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.wo_ud.weight"),
                     &format!("{p_hf}.self_attn.o_proj.linear.weight"),
@@ -376,7 +370,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let wgate = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.gate_attn.weight"),
                     &format!("{p_hf}.self_attn.o_proj.gate_proj.weight"),
@@ -385,7 +379,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let wrel = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.wr_du.weight"),
                     &format!("{p_hf}.self_attn.relative_position_bias.linear.weight"),
@@ -394,7 +388,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let wsink = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.attn_sink_proj.weight"),
                     &format!("{p_hf}.self_attn.sink_proj.weight"),
@@ -405,7 +399,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             let (attn_norms, kv_sconv, dyn_k_proj, dyn_v_proj) = if is_swa {
                 let norm = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.attn_norm.weight"),
                         &format!("{p_hf}.input_layernorm.weight"),
@@ -414,7 +408,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 )?);
                 let k_w = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.attn.k_sconv.weight"),
                         &format!("{p_hf}.self_attn.k_proj.sconv.conv1d.weight"),
@@ -423,7 +417,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 )?);
                 let v_w = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.attn.v_sconv.weight"),
                         &format!("{p_hf}.self_attn.v_proj.sconv.conv1d.weight"),
@@ -442,7 +436,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             } else {
                 let q_norm = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.q_input_norm.weight"),
                         &format!("{p_hf}.q_input_layernorm.weight"),
@@ -451,7 +445,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 )?);
                 let k_norm = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.k_input_norm.weight"),
                         &format!("{p_hf}.k_input_layernorm.weight"),
@@ -460,7 +454,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 )?);
                 let v_norm = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.v_input_norm.weight"),
                         &format!("{p_hf}.v_input_layernorm.weight"),
@@ -469,7 +463,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 )?);
                 let k_static = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.attn.k_sconv.static_w"),
                         &format!("{p_hf}.self_attn.k_proj.sconv.static_weight"),
@@ -478,7 +472,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 )?);
                 let v_static = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.attn.v_sconv.static_w"),
                         &format!("{p_hf}.self_attn.v_proj.sconv.static_weight"),
@@ -487,7 +481,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 )?);
                 let dk_proj = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.attn.k_sconv.weight_proj"),
                         &format!("{p_hf}.self_attn.k_proj.sconv.weight_proj.weight"),
@@ -496,7 +490,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 )?);
                 let dv_proj = track(load_bf16_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.attn.v_sconv.weight_proj"),
                         &format!("{p_hf}.self_attn.v_proj.sconv.weight_proj.weight"),
@@ -519,7 +513,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 let allowed: &[&[usize]] = if is_swa { &[&[d], &[1, d]] } else { &[&[3, d]] };
                 Some(track(load_f32_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("model.llm.attn_res.attn_queries.{i}"),
                         &format!("{p_hf}.attention_input.query"),
@@ -531,7 +525,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             };
             let mlp_res_query = track(load_f32_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("model.llm.attn_res.mlp_queries.{i}"),
                     &format!("{p_hf}.mlp_input.query"),
@@ -540,7 +534,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let mlp_norm = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.mlp_norm.weight"),
                     &format!("{p_hf}.post_attention_layernorm.weight"),
@@ -549,7 +543,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let q_clip_scale = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.q_l2_clip.scale"),
                     &format!("{p_hf}.self_attn.q_proj.norm.scale"),
@@ -558,7 +552,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let rel_clip_scale = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.rel_l2_clip.scale"),
                     &format!("{p_hf}.self_attn.relative_position_bias.norm.scale"),
@@ -569,7 +563,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             // (clade:RES-291)
             let rel_logits_proj_t = track(load_rel_proj_transposed_bf16(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn.rel_logits_proj.proj"),
                     &format!("{p_hf}.self_attn.relative_position_bias.proj"),
@@ -580,7 +574,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let attn_post_sconv = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.attn_sconv.weight"),
                     &format!("{p_hf}.post_attention_convolution.conv1d.weight"),
@@ -589,7 +583,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let mlp_post_sconv = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.mlp_sconv.weight"),
                     &format!("{p_hf}.post_mlp_convolution.conv1d.weight"),
@@ -598,7 +592,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             )?);
             let moe_router = track(load_bf16_shaped(
                 dev,
-                &repo,
+                repo,
                 &[
                     &format!("{p_raw}.mlp.gate.weight"),
                     &format!("{p_hf}.mlp.gate.weight"),
@@ -608,7 +602,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
             let moe_router_bias = if cfg.use_gate_bias {
                 Some(track(load_f32_shaped(
                     dev,
-                    &repo,
+                    repo,
                     &[
                         &format!("{p_raw}.mlp.gate.bias"),
                         &format!("{p_hf}.mlp.gate.e_score_correction_bias"),
@@ -635,7 +629,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 for (raw_c, hf_c) in controllers {
                     downs.push(track(load_bf16_shaped(
                         dev,
-                        &repo,
+                        repo,
                         &[
                             &format!("{p_raw}.controllers.{raw_c}.down_weight"),
                             &format!("{p_hf}.{hf_c}.down_proj.weight"),
@@ -644,7 +638,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                     )?));
                     forgets.push(track(load_bf16_shaped(
                         dev,
-                        &repo,
+                        repo,
                         &[
                             &format!("{p_raw}.controllers.{raw_c}.forget_weight"),
                             &format!("{p_hf}.{hf_c}.forget_gate_proj.weight"),
@@ -653,7 +647,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                     )?));
                     gains.push(track(load_bf16_shaped(
                         dev,
-                        &repo,
+                        repo,
                         &[
                             &format!("{p_raw}.controllers.{raw_c}.gain_weight"),
                             &format!("{p_hf}.{hf_c}.message_gate_proj.weight"),
@@ -675,10 +669,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 (None, None, None)
             };
 
-            let (experts, exp_bytes) = load_layer_experts(dev, &repo, cfg, i)?;
-            extra_bytes = extra_bytes.saturating_add(exp_bytes);
-
-            layers.push(OfficialLayerWeights {
+            layers.push(DenseLayerWeights {
                 wq,
                 wk,
                 wv,
@@ -692,7 +683,6 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 msg_down,
                 msg_forget,
                 msg_gain,
-                experts,
             });
             side_layers.push(LayerSideWeights {
                 attn_norms,
@@ -725,10 +715,8 @@ impl<B: Backend> OfficialMixedWeights<B> {
             resident_bytes,
         })
     }
-}
 
-impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
-    fn embed_norm_bf16(
+    pub(crate) fn embed_norm_bf16(
         &self,
         enc: &mut B::Batch,
         kernels: &Inkling2Kernels<B>,
@@ -753,7 +741,8 @@ impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
         Ok(())
     }
 
-    fn linear_proj(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn linear_proj(
         &self,
         enc: &mut B::Batch,
         kernels: &Inkling2Kernels<B>,
@@ -857,6 +846,97 @@ impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
         Ok(())
     }
 
+    pub(crate) fn lm_head_f32(
+        &self,
+        enc: &mut B::Batch,
+        kernels: &Inkling2Kernels<B>,
+        x_bf16: B::View<'_>,
+        logits_f32: B::View<'_>,
+        m: usize,
+    ) -> Result<()> {
+        kernels.bf16_linear_f32(
+            enc,
+            x_bf16,
+            self.unembed.view(),
+            logits_f32,
+            InkLinearParams {
+                m: m as u32,
+                n: self.cfg.effective_vocab_size() as u32,
+                k: self.cfg.hidden_size as u32,
+                pad: 0,
+            },
+        )?;
+        Ok(())
+    }
+}
+
+/// Official `thinkingmachines/Inkling-2-Mini` mixed-precision checkpoint backend
+/// (`L0–L19` NVFP4 + `L20–L23` MXFP8 + BF16 + FP32, `clade:RES-289`).
+#[derive(Debug)]
+pub struct OfficialMixedWeights<B: Backend> {
+    dense: SharedDenseWeights<B>,
+    experts: Vec<ExpertWeights<B>>,
+    resident_bytes: u64,
+}
+
+impl<B: Backend> OfficialMixedWeights<B> {
+    /// Loads all text backbone tensors from a safetensors checkpoint directory.
+    ///
+    /// Supports both official `model.llm.*` tensor names and Hugging Face `transformers` naming.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Inkling2Error::WeightFormat`] or [`Inkling2Error::Backend`] when required tensors
+    /// are missing, have unexpected dtypes/shapes, or fail GPU allocation.
+    pub fn load_from_dir(dev: &B, dir: &Path, cfg: &Inkling2TextConfig) -> Result<Self> {
+        let repo = SafetensorsRepo::open(dir)?;
+        let dense = SharedDenseWeights::load_from_repo(dev, &repo, cfg)?;
+        let mut experts = Vec::with_capacity(cfg.num_hidden_layers);
+        let mut exp_total = 0u64;
+        for i in 0..cfg.num_hidden_layers {
+            let (exp, bytes) = load_layer_experts(dev, &repo, cfg, i)?;
+            exp_total = exp_total.saturating_add(bytes);
+            experts.push(exp);
+        }
+        let resident_bytes = dense.resident_bytes.saturating_add(exp_total);
+        Ok(Self {
+            dense,
+            experts,
+            resident_bytes,
+        })
+    }
+}
+
+impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
+    fn embed_norm_bf16(
+        &self,
+        enc: &mut B::Batch,
+        kernels: &Inkling2Kernels<B>,
+        token_ids: B::View<'_>,
+        out_bf16: B::View<'_>,
+        num_tokens: usize,
+        eps: f32,
+    ) -> Result<()> {
+        self.dense
+            .embed_norm_bf16(enc, kernels, token_ids, out_bf16, num_tokens, eps)
+    }
+
+    fn linear_proj(
+        &self,
+        enc: &mut B::Batch,
+        kernels: &Inkling2Kernels<B>,
+        tag: LinearTag,
+        phys: PhysLayerIdx,
+        x: B::View<'_>,
+        out: B::View<'_>,
+        m: usize,
+        x_is_f32: bool,
+        out_is_f32: bool,
+    ) -> Result<()> {
+        self.dense
+            .linear_proj(enc, kernels, tag, phys, x, out, m, x_is_f32, out_is_f32)
+    }
+
     fn moe_forward_f32(
         &self,
         enc: &mut B::Batch,
@@ -869,20 +949,20 @@ impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
         out_f32: B::View<'_>,
         num_tokens: usize,
     ) -> Result<()> {
-        let layer = self.layers.get(phys.as_usize()).ok_or_else(|| {
+        let experts = self.experts.get(phys.as_usize()).ok_or_else(|| {
             Inkling2Error::InvalidArgs(format!("physical layer {:?} out of range", phys))
         })?;
         let base_params = NvfpMoeParams {
             num_tokens: num_tokens as u32,
-            top_k: self.cfg.num_experts_per_tok as u32,
-            hidden_dim: self.cfg.hidden_size as u32,
-            inter_dim: self.cfg.intermediate_size as u32,
-            gate_softcap: self.cfg.mlp_gate_softcap,
-            up_softcap: self.cfg.mlp_up_softcap,
+            top_k: self.dense.cfg.num_experts_per_tok as u32,
+            hidden_dim: self.dense.cfg.hidden_size as u32,
+            inter_dim: self.dense.cfg.intermediate_size as u32,
+            gate_softcap: self.dense.cfg.mlp_gate_softcap,
+            up_softcap: self.dense.cfg.mlp_up_softcap,
             outer_denom: 1.0,
-            num_experts: self.cfg.n_routed_experts as u32,
+            num_experts: self.dense.cfg.n_routed_experts as u32,
         };
-        match &layer.experts {
+        match experts {
             ExpertWeights::Nvfp4 {
                 w13,
                 ws13,
@@ -956,24 +1036,11 @@ impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
         logits_f32: B::View<'_>,
         m: usize,
     ) -> Result<()> {
-        // Compute only the unpadded active vocabulary rows directly (rows 0..effective_vocab_size)!
-        kernels.bf16_linear_f32(
-            enc,
-            x_bf16,
-            self.unembed.view(),
-            logits_f32,
-            InkLinearParams {
-                m: m as u32,
-                n: self.cfg.effective_vocab_size() as u32,
-                k: self.cfg.hidden_size as u32,
-                pad: 0,
-            },
-        )?;
-        Ok(())
+        self.dense.lm_head_f32(enc, kernels, x_bf16, logits_f32, m)
     }
 
     fn side_weights(&self) -> &Inkling2SideWeights<B> {
-        &self.side
+        &self.dense.side
     }
 
     fn resident_bytes(&self) -> u64 {

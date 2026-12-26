@@ -4,7 +4,7 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
-use tensa_ops::{QkL2ClipLogScaleParams, SharedKvRotOps, SharedNvfpOps};
+use tensa_ops::{QkL2ClipLogScaleParams, SharedKvRotOps, SharedLowBitOps, SharedNvfpOps};
 
 use crate::{
     cache::{KvPrecision, LoopedStateCache},
@@ -12,14 +12,16 @@ use crate::{
     error::{Inkling2Error, Result},
     fa_kernels::Inkling2FaKernels,
     kernels::{
-        InkAttnResParams, InkDynamicSConvParams, InkMoeRouterParams, InkRmsNormParams,
-        InkStaticSConvParams, Inkling2Backend, Inkling2Kernels,
+        InkAttnResParams, InkMoeRouterParams, InkRmsNormParams, InkStaticSConvParams,
+        Inkling2Backend, Inkling2Kernels,
     },
-    model_aux::{ForwardOutput, ForwardScratch, apply_message_gate, encode_kv_append_and_fa},
+    model_aux::{
+        ForwardOutput, ForwardScratch, apply_message_gate, encode_kv_append_and_fa,
+        encode_kv_sconv_and_clip,
+    },
+    requant::{RequantConfig, RequantizedWeights},
     schedule::{LayerAttentionKind, LoopedSchedule},
-    weights::{
-        Inkling2WeightBackend, LayerAttnNorms, LayerKvSConv, LinearTag, OfficialMixedWeights,
-    },
+    weights::{Inkling2WeightBackend, LayerAttnNorms, LinearTag, OfficialMixedWeights},
 };
 
 /// Complete `inkling2_loop` inference model bound to a GPU backend `B`.
@@ -30,6 +32,7 @@ pub struct Inkling2Model<B: Backend> {
     schedule: LoopedSchedule,
     nvfp_ops: SharedNvfpOps<B>,
     kv_rot_ops: SharedKvRotOps<B>,
+    lowbit_ops: Arc<SharedLowBitOps<B>>,
     kernels: Inkling2Kernels<B>,
     fa_kernels: Inkling2FaKernels<B>,
     weights: Box<dyn Inkling2WeightBackend<B>>,
@@ -38,20 +41,70 @@ pub struct Inkling2Model<B: Backend> {
 impl<B: Inkling2Backend> Inkling2Model<B> {
     /// Loads an official `Inkling-2` safetensors checkpoint directory onto GPU device `dev`.
     ///
+    /// Automatically detects pre-converted `tensa-inkling2-q2-eora-v1` checkpoints when
+    /// `requant_config.json` is present alongside `config.json`.
+    ///
     /// # Errors
     ///
     /// Propagates configuration, safetensors, shader, or GPU allocation errors.
     pub fn load_official(dev: Arc<B>, dir: &Path) -> Result<Self> {
         let cfg = Inkling2Config::load_from_dir(dir)?;
         let schedule = LoopedSchedule::from_config(&cfg.text_config)?;
-        let (nvfp_ops, kv_rot_ops, kernels, fa_kernels) = dev.load_inkling2_ops()?;
-        let weights = OfficialMixedWeights::load_from_dir(dev.as_ref(), dir, &cfg.text_config)?;
+        let (nvfp_ops, kv_rot_ops, lowbit_ops, kernels, fa_kernels) = dev.load_inkling2_ops()?;
+        let lowbit_ops = Arc::new(lowbit_ops);
+        let weights: Box<dyn Inkling2WeightBackend<B>> =
+            if dir.join("requant_config.json").is_file() {
+                Box::new(RequantizedWeights::load_from_requant_dir(
+                    dev.as_ref(),
+                    Arc::clone(&lowbit_ops),
+                    dir,
+                    &cfg.text_config,
+                )?)
+            } else {
+                Box::new(OfficialMixedWeights::load_from_dir(
+                    dev.as_ref(),
+                    dir,
+                    &cfg.text_config,
+                )?)
+            };
         Ok(Self {
             dev,
             cfg,
             schedule,
             nvfp_ops,
             kv_rot_ops,
+            lowbit_ops,
+            kernels,
+            fa_kernels,
+            weights,
+        })
+    }
+
+    /// Loads an official checkpoint directory and requantizes its MoE experts on the fly into
+    /// Block-Hadamard 2-bit/ternary + EoRA format (`clade:PLAN-121` Phase 4.2).
+    ///
+    /// # Errors
+    ///
+    /// Propagates configuration, quantization, shader, or GPU allocation errors.
+    pub fn load_requantized(dev: Arc<B>, dir: &Path, rcfg: RequantConfig) -> Result<Self> {
+        let cfg = Inkling2Config::load_from_dir(dir)?;
+        let schedule = LoopedSchedule::from_config(&cfg.text_config)?;
+        let (nvfp_ops, kv_rot_ops, lowbit_ops, kernels, fa_kernels) = dev.load_inkling2_ops()?;
+        let lowbit_ops = Arc::new(lowbit_ops);
+        let weights = RequantizedWeights::from_official_dir(
+            dev.as_ref(),
+            Arc::clone(&lowbit_ops),
+            dir,
+            &cfg.text_config,
+            rcfg,
+        )?;
+        Ok(Self {
+            dev,
+            cfg,
+            schedule,
+            nvfp_ops,
+            kv_rot_ops,
+            lowbit_ops,
             kernels,
             fa_kernels,
             weights: Box::new(weights),
@@ -71,13 +124,14 @@ impl<B: Inkling2Backend> Inkling2Model<B> {
     ) -> Result<Self> {
         cfg.validate()?;
         let schedule = LoopedSchedule::from_config(&cfg.text_config)?;
-        let (nvfp_ops, kv_rot_ops, kernels, fa_kernels) = dev.load_inkling2_ops()?;
+        let (nvfp_ops, kv_rot_ops, lowbit_ops, kernels, fa_kernels) = dev.load_inkling2_ops()?;
         Ok(Self {
             dev,
             cfg,
             schedule,
             nvfp_ops,
             kv_rot_ops,
+            lowbit_ops: Arc::new(lowbit_ops),
             kernels,
             fa_kernels,
             weights,
@@ -119,6 +173,20 @@ impl<B: Backend> Inkling2Model<B> {
     #[must_use]
     pub const fn fa_kernels(&self) -> &Inkling2FaKernels<B> {
         &self.fa_kernels
+    }
+
+    /// Reference to shared Block-Hadamard & 2-bit/EoRA low-bit ops.
+    #[inline]
+    #[must_use]
+    pub const fn lowbit_ops(&self) -> &Arc<SharedLowBitOps<B>> {
+        &self.lowbit_ops
+    }
+
+    /// Reference to the active pluggable weight backend.
+    #[inline]
+    #[must_use]
+    pub fn weights(&self) -> &dyn Inkling2WeightBackend<B> {
+        self.weights.as_ref()
     }
 
     /// GPU-resident weight footprint in bytes.
@@ -178,7 +246,7 @@ impl<B: Backend> Inkling2Model<B> {
         cache: &mut LoopedStateCache<B>,
         capture_visits: bool,
     ) -> Result<ForwardOutput> {
-        self.forward_inner(token_ids, cache, capture_visits, false)
+        self.forward_inner(token_ids, cache, capture_visits, false, &[])
     }
 
     /// Runs a full 48-logical-layer forward pass and computes `lm_head` + `softcap` only for the
@@ -194,7 +262,31 @@ impl<B: Backend> Inkling2Model<B> {
         cache: &mut LoopedStateCache<B>,
         capture_visits: bool,
     ) -> Result<ForwardOutput> {
-        self.forward_inner(token_ids, cache, capture_visits, true)
+        self.forward_inner(token_ids, cache, capture_visits, true, &[])
+    }
+
+    /// Runs a full 48-logical-layer forward pass while capturing the final token's FP32 hidden
+    /// state at each 1-indexed visit step in `tap_visit_ids` (e.g. `[5, 23, 41, 48]`) inside the
+    /// single GPU command batch with zero extra host syncs (`clade:PLAN-121` Phase 4.1).
+    ///
+    /// # Errors
+    ///
+    /// Same validation and GPU error semantics as [`Self::forward_tokens`].
+    pub fn forward_tokens_with_taps(
+        &self,
+        token_ids: &[u32],
+        cache: &mut LoopedStateCache<B>,
+        capture_visits: bool,
+        last_logits_only: bool,
+        tap_visit_ids: &[usize],
+    ) -> Result<ForwardOutput> {
+        self.forward_inner(
+            token_ids,
+            cache,
+            capture_visits,
+            last_logits_only,
+            tap_visit_ids,
+        )
     }
 
     fn forward_inner(
@@ -203,6 +295,7 @@ impl<B: Backend> Inkling2Model<B> {
         cache: &mut LoopedStateCache<B>,
         capture_visits: bool,
         last_logits_only: bool,
+        tap_visit_ids: &[usize],
     ) -> Result<ForwardOutput> {
         let t_len = token_ids.len();
         if t_len == 0 {
@@ -237,7 +330,6 @@ impl<B: Backend> Inkling2Model<B> {
 
         let d = tc.hidden_size;
         let q_dim = tc.num_attention_heads * tc.head_dim;
-        let kv_dim = tc.num_key_value_heads * tc.head_dim;
         let max_blocks = self.schedule.max_block_stack_depth();
         let eff_vocab = tc.effective_vocab_size();
 
@@ -293,6 +385,14 @@ impl<B: Backend> Inkling2Model<B> {
             block_stride_bytes,
             logit_rows,
         } = ForwardScratch::allocate(self.dev.as_ref(), tc, t_len, max_blocks, last_logits_only)?;
+
+        // Optional GPU buffer for zero-sync MTP tap capture (last token [n_taps, D] FP32)
+        let tap_buf = (!tap_visit_ids.is_empty())
+            .then(|| {
+                self.dev
+                    .alloc_zeroed_buffer(tap_visit_ids.len() * d * 4, tensa_core::Placement::Host)
+            })
+            .transpose()?;
 
         let mut visit_hidden_states = BTreeMap::new();
         let side = self.weights.side_weights();
@@ -647,134 +747,26 @@ impl<B: Backend> Inkling2Model<B> {
             )?;
 
             // 5. K, V projections + Static/Dynamic SConv + K L2Clip + V UnweightedRMSNorm
-            self.weights.linear_proj(
+            encode_kv_sconv_and_clip(
                 &mut batch,
+                self.weights.as_ref(),
                 &self.kernels,
-                LinearTag::AttnK,
+                &self.nvfp_ops,
+                &side_l.kv_sconv,
+                cache,
                 phys,
+                slot,
                 hk_in,
-                k_raw.view(),
-                t_len,
-                false,
-                false,
-            )?;
-            self.weights.linear_proj(
-                &mut batch,
-                &self.kernels,
-                LinearTag::AttnV,
-                phys,
                 hv_in,
+                k_raw.view(),
                 v_raw.view(),
+                dyn_w_f32.view(),
+                k_conv.view(),
+                v_conv.view(),
+                tc,
                 t_len,
-                false,
-                false,
-            )?;
-            match &side_l.kv_sconv {
-                LayerKvSConv::Static { k_weight, v_weight } => {
-                    let sp = InkStaticSConvParams {
-                        num_tokens: t_len as u32,
-                        channels: kv_dim as u32,
-                        kernel_size: tc.sconv_kernel_size as u32,
-                        inv_scale: inv_static,
-                    };
-                    self.kernels.sconv_static_bf16(
-                        &mut batch,
-                        k_raw.view(),
-                        k_weight.view(),
-                        cache.conv_staging_view(slot, 0)?,
-                        k_conv.view(),
-                        sp,
-                    )?;
-                    self.kernels.sconv_static_bf16(
-                        &mut batch,
-                        v_raw.view(),
-                        v_weight.view(),
-                        cache.conv_staging_view(slot, 1)?,
-                        v_conv.view(),
-                        sp,
-                    )?;
-                }
-                LayerKvSConv::Dynamic { k_static, v_static } => {
-                    let dp = InkDynamicSConvParams {
-                        num_tokens: t_len as u32,
-                        n_kv_heads: tc.num_key_value_heads as u32,
-                        head_dim: tc.head_dim as u32,
-                        kernel_size: tc.sconv_kernel_size as u32,
-                        inv_scale: inv_dynamic,
-                        pad: 0,
-                    };
-                    self.weights.linear_proj(
-                        &mut batch,
-                        &self.kernels,
-                        LinearTag::DynKConvProj,
-                        phys,
-                        hk_in,
-                        dyn_w_f32.view(),
-                        t_len,
-                        false,
-                        true,
-                    )?;
-                    self.kernels.sconv_dynamic_bf16(
-                        &mut batch,
-                        k_raw.view(),
-                        k_static.view(),
-                        dyn_w_f32.view(),
-                        cache.conv_staging_view(slot, 0)?,
-                        k_conv.view(),
-                        dp,
-                    )?;
-                    self.weights.linear_proj(
-                        &mut batch,
-                        &self.kernels,
-                        LinearTag::DynVConvProj,
-                        phys,
-                        hv_in,
-                        dyn_w_f32.view(),
-                        t_len,
-                        false,
-                        true,
-                    )?;
-                    self.kernels.sconv_dynamic_bf16(
-                        &mut batch,
-                        v_raw.view(),
-                        v_static.view(),
-                        dyn_w_f32.view(),
-                        cache.conv_staging_view(slot, 1)?,
-                        v_conv.view(),
-                        dp,
-                    )?;
-                }
-            }
-            self.nvfp_ops.qk_l2_clip_log_scale(
-                &mut batch,
-                k_conv.view(),
-                None,
-                None,
-                k_conv.view(),
-                QkL2ClipLogScaleParams {
-                    num_tokens: t_len as u32,
-                    n_heads: tc.num_key_value_heads as u32,
-                    head_dim: tc.head_dim as u32,
-                    has_scale: 0,
-                    has_log_scale: 0,
-                    threshold: tc.qk_l2_clip_threshold,
-                    eps: 1e-6,
-                    log_floor: 1.0,
-                    log_alpha: 0.0,
-                    pad: 0,
-                },
-                false,
-            )?;
-            self.kernels.unweighted_rmsnorm_bf16(
-                &mut batch,
-                v_conv.view(),
-                v_conv.view(),
-                InkRmsNormParams {
-                    num_rows: (t_len * tc.num_key_value_heads) as u32,
-                    dim: tc.head_dim as u32,
-                    eps: tc.rms_norm_eps,
-                    pad: 0,
-                },
+                inv_static,
+                inv_dynamic,
             )?;
 
             // 6. Append K/V into logical slot (Ring SWA / Paged Full BF16 / Paged Full RotQ4) & run
@@ -994,6 +986,20 @@ impl<B: Backend> Inkling2Model<B> {
             self.kernels
                 .bf16_to_f32(&mut batch, cur_bf16.view(), cur_f32.view(), t_len * d)?;
 
+            if let Some(ref tb) = tap_buf {
+                let visit_1idx = step.visit.0 as usize + 1;
+                for (tap_slot, &target_v) in tap_visit_ids.iter().enumerate() {
+                    if target_v == visit_1idx {
+                        self.kernels.copy_f32(
+                            &mut batch,
+                            cur_f32.slice((t_len - 1) * d * 4, d * 4)?,
+                            tb.slice(tap_slot * d * 4, d * 4)?,
+                            d,
+                        )?;
+                    }
+                }
+            }
+
             if capture_visits {
                 batch.commit_and_wait()?;
                 let all_f32: Vec<f32> = cur_f32.to_vec()?;
@@ -1064,11 +1070,20 @@ impl<B: Backend> Inkling2Model<B> {
         // Atomically publish staged SConv state & advance committed_len ONLY after GPU completion
         cache.commit_staging_and_advance(t_len)?;
         let logits: Vec<f32> = logits_buf.to_vec()?;
+        let mtp_taps = if let Some(ref tb) = tap_buf {
+            let flat: Vec<f32> = tb.to_vec()?;
+            (0..tap_visit_ids.len())
+                .map(|i| flat.get(i * d..(i + 1) * d).unwrap_or(&[]).to_vec())
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(ForwardOutput {
             logits,
             num_tokens: logit_rows,
             vocab_size: eff_vocab,
             visit_hidden_states,
+            mtp_taps,
         })
     }
 }

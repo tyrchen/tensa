@@ -16,7 +16,10 @@ mod kernel_params;
 pub mod kernels;
 pub mod model;
 mod model_aux;
+pub mod mtp;
+mod mtp_io;
 pub mod protocol;
+pub mod requant;
 pub mod schedule;
 pub mod weights;
 mod weights_io;
@@ -41,12 +44,20 @@ pub use kernels::{
 };
 pub use model::Inkling2Model;
 pub use model_aux::ForwardOutput;
+pub use mtp::{
+    Inkling2MtpHead, MAX_SAFE_DRAFT_TOKENS, SpeculativeVerifyResult,
+    save_synthetic_mtp_safetensors, verify_and_commit_speculative_step,
+};
 pub use protocol::{
     CTRL_IM_END, CTRL_IM_START, CTRL_TEXT, CTRL_THINKING, CTRL_TOOL_CALL, CTRL_TOOL_RESULT,
     ChannelParser, ChatMessage, ChatRole, FinishReason, GenerationOptions, GenerationResult,
     MAX_CHAT_MESSAGES, MAX_STOP_BYTES, MAX_STOP_SEQUENCES, MAX_TOOLS, NgramLoopBreaker,
     ParserChannel, ReasoningEffort, StopSequenceFilter, StreamDelta, ToolCallRecord,
     ToolDefinition, is_valid_tool_name, render_chat_prompt, sanitize_control_tokens,
+};
+pub use requant::{
+    REQUANT_FORMAT_TAG, RequantConfig, RequantExpertMode, RequantMemoryEstimate,
+    RequantizedWeights, estimate_requantized_weight_bytes, save_requantized_checkpoint,
 };
 pub use schedule::{
     CacheSlotIdx, LayerAttentionKind, LogicalStep, LoopedSchedule, PhysLayerIdx, VisitStepIdx,

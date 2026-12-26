@@ -4,19 +4,24 @@
 use std::collections::BTreeMap;
 
 use tensa_core::{Backend, DeviceBuffer, Placement};
-use tensa_ops::{KvHadamardParams, KvRotQuant4bParams, SharedKvRotOps};
+use tensa_ops::{
+    KvHadamardParams, KvRotQuant4bParams, QkL2ClipLogScaleParams, SharedKvRotOps, SharedNvfpOps,
+};
 
 use crate::{
-    cache::{KV_PAGE_SIZE, KvSlot},
+    cache::{KV_PAGE_SIZE, KvSlot, LoopedStateCache},
     config::Inkling2TextConfig,
     error::{Inkling2Error, Result},
     fa_kernels::{
         InkKvAppendPagedParams, InkRelBiasFaParams, Inkling2FaKernels, MAX_FA_SPLITS,
         choose_decode_splits,
     },
-    kernels::{InkMsgGateParams, Inkling2Kernels},
-    schedule::PhysLayerIdx,
-    weights::{Inkling2WeightBackend, LinearTag},
+    kernels::{
+        InkDynamicSConvParams, InkMsgGateParams, InkRmsNormParams, InkStaticSConvParams,
+        Inkling2Kernels,
+    },
+    schedule::{CacheSlotIdx, PhysLayerIdx},
+    weights::{Inkling2WeightBackend, LayerKvSConv, LinearTag},
 };
 
 /// Forward pass output containing final unpadded logits and optional per-visit diagnostics.
@@ -33,9 +38,35 @@ pub struct ForwardOutput {
     /// Optional per-visit last-token hidden states (`visit_{v}_p{phys}_s{slot}` -> `[D]`) for
     /// layerwise conformance testing.
     pub visit_hidden_states: BTreeMap<String, Vec<f32>>,
+    /// Optional last-token FP32 hidden states (`[D]` each) captured at MTP `target_layer_ids`
+    /// without per-layer GPU synchronization (`clade:PLAN-121` Phase 4.1).
+    pub mtp_taps: Vec<Vec<f32>>,
 }
 
 impl ForwardOutput {
+    /// Returns the `row`-th token's logit slice (`[vocab_size]`) when all-token logits were
+    /// computed (`row < num_tokens`).
+    #[must_use]
+    pub fn row_logits(&self, row: usize) -> &[f32] {
+        if row >= self.num_tokens {
+            return &[];
+        }
+        let start = row * self.vocab_size;
+        self.logits
+            .get(start..start + self.vocab_size)
+            .unwrap_or(&[])
+    }
+
+    /// Computes greedy argmax token ID over the `row`-th token's finite logits.
+    #[must_use]
+    pub fn greedy_token_at(&self, row: usize) -> Option<u32> {
+        self.row_logits(row)
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map(|(idx, _)| idx as u32)
+    }
     /// Returns the last token's logit slice (`[vocab_size]`).
     #[must_use]
     pub fn last_logits(&self) -> &[f32] {
@@ -611,5 +642,162 @@ pub(crate) fn encode_kv_append_and_fa<B: Backend>(
             kv_rot_ops.hadamard_rot_bf16(batch, B::reborrow(attn_out_bf16), attn_out_bf16, hp)?;
         }
     }
+    Ok(())
+}
+
+/// Encodes K/V linear projections, Static or Dynamic short causal convolution, K L2-clipping, and
+/// V unweighted RMSNorm into `k_conv` / `v_conv`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_kv_sconv_and_clip<B: Backend>(
+    batch: &mut B::Batch,
+    weights: &dyn Inkling2WeightBackend<B>,
+    kernels: &Inkling2Kernels<B>,
+    nvfp_ops: &SharedNvfpOps<B>,
+    kv_sconv: &LayerKvSConv<B>,
+    cache: &LoopedStateCache<B>,
+    phys: PhysLayerIdx,
+    slot: CacheSlotIdx,
+    hk_in: B::View<'_>,
+    hv_in: B::View<'_>,
+    k_raw: B::View<'_>,
+    v_raw: B::View<'_>,
+    dyn_w_f32: B::View<'_>,
+    k_conv: B::View<'_>,
+    v_conv: B::View<'_>,
+    tc: &Inkling2TextConfig,
+    t_len: usize,
+    inv_static: f32,
+    inv_dynamic: f32,
+) -> Result<()> {
+    let kv_dim = tc.num_key_value_heads * tc.head_dim;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnK,
+        phys,
+        B::reborrow(hk_in),
+        B::reborrow(k_raw),
+        t_len,
+        false,
+        false,
+    )?;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnV,
+        phys,
+        B::reborrow(hv_in),
+        B::reborrow(v_raw),
+        t_len,
+        false,
+        false,
+    )?;
+    match kv_sconv {
+        LayerKvSConv::Static { k_weight, v_weight } => {
+            let sp = InkStaticSConvParams {
+                num_tokens: t_len as u32,
+                channels: kv_dim as u32,
+                kernel_size: tc.sconv_kernel_size as u32,
+                inv_scale: inv_static,
+            };
+            kernels.sconv_static_bf16(
+                batch,
+                k_raw,
+                k_weight.view(),
+                cache.conv_staging_view(slot, 0)?,
+                B::reborrow(k_conv),
+                sp,
+            )?;
+            kernels.sconv_static_bf16(
+                batch,
+                v_raw,
+                v_weight.view(),
+                cache.conv_staging_view(slot, 1)?,
+                B::reborrow(v_conv),
+                sp,
+            )?;
+        }
+        LayerKvSConv::Dynamic { k_static, v_static } => {
+            let dp = InkDynamicSConvParams {
+                num_tokens: t_len as u32,
+                n_kv_heads: tc.num_key_value_heads as u32,
+                head_dim: tc.head_dim as u32,
+                kernel_size: tc.sconv_kernel_size as u32,
+                inv_scale: inv_dynamic,
+                pad: 0,
+            };
+            weights.linear_proj(
+                batch,
+                kernels,
+                LinearTag::DynKConvProj,
+                phys,
+                hk_in,
+                B::reborrow(dyn_w_f32),
+                t_len,
+                false,
+                true,
+            )?;
+            kernels.sconv_dynamic_bf16(
+                batch,
+                k_raw,
+                k_static.view(),
+                B::reborrow(dyn_w_f32),
+                cache.conv_staging_view(slot, 0)?,
+                B::reborrow(k_conv),
+                dp,
+            )?;
+            weights.linear_proj(
+                batch,
+                kernels,
+                LinearTag::DynVConvProj,
+                phys,
+                hv_in,
+                B::reborrow(dyn_w_f32),
+                t_len,
+                false,
+                true,
+            )?;
+            kernels.sconv_dynamic_bf16(
+                batch,
+                v_raw,
+                v_static.view(),
+                dyn_w_f32,
+                cache.conv_staging_view(slot, 1)?,
+                B::reborrow(v_conv),
+                dp,
+            )?;
+        }
+    }
+    nvfp_ops.qk_l2_clip_log_scale(
+        batch,
+        B::reborrow(k_conv),
+        None,
+        None,
+        k_conv,
+        QkL2ClipLogScaleParams {
+            num_tokens: t_len as u32,
+            n_heads: tc.num_key_value_heads as u32,
+            head_dim: tc.head_dim as u32,
+            has_scale: 0,
+            has_log_scale: 0,
+            threshold: tc.qk_l2_clip_threshold,
+            eps: 1e-6,
+            log_floor: 1.0,
+            log_alpha: 0.0,
+            pad: 0,
+        },
+        false,
+    )?;
+    kernels.unweighted_rmsnorm_bf16(
+        batch,
+        B::reborrow(v_conv),
+        v_conv,
+        InkRmsNormParams {
+            num_rows: (t_len * tc.num_key_value_heads) as u32,
+            dim: tc.head_dim as u32,
+            eps: tc.rms_norm_eps,
+            pad: 0,
+        },
+    )?;
     Ok(())
 }

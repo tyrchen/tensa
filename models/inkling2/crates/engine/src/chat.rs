@@ -20,11 +20,13 @@ use crate::{
     error::{Inkling2Error, Result},
     kernels::Inkling2Backend,
     model::Inkling2Model,
+    mtp::{Inkling2MtpHead, MAX_SAFE_DRAFT_TOKENS, verify_and_commit_speculative_step},
     protocol::{
         CTRL_IM_END, CTRL_TEXT, ChannelParser, ChatMessage, FinishReason, GenerationOptions,
         GenerationResult, NgramLoopBreaker, ParserChannel, ReasoningEffort, StopSequenceFilter,
         StreamDelta, ToolCallRecord, ToolDefinition, render_chat_prompt,
     },
+    requant::RequantConfig,
 };
 
 /// Chunk size for long prefills so cancellation and SWA ring bounds stay responsive.
@@ -78,6 +80,7 @@ pub struct Inkling2ChatModel<B: Backend> {
     model: Inkling2Model<B>,
     tokenizer: Arc<Tokenizer>,
     cache: LoopedStateCache<B>,
+    mtp: Option<Inkling2MtpHead<B>>,
     prefix_cache: Option<PrefixCacheState>,
     eos_token_ids: Vec<u32>,
     ctrl_text_token_ids: Vec<u32>,
@@ -96,12 +99,48 @@ impl<B: Inkling2Backend> Inkling2ChatModel<B> {
         max_context: usize,
         precision: KvPrecision,
     ) -> Result<Self> {
-        let model = Inkling2Model::load_official(dev, dir)?;
+        Self::load_with_options(dev, dir, max_context, precision, None, true)
+    }
+
+    /// Loads an `Inkling-2` checkpoint with explicit optional on-the-fly [`RequantConfig`] and
+    /// native 3-layer MTP speculative decoding (`mtp.safetensors`) toggle.
+    ///
+    /// # Errors
+    ///
+    /// Propagates model loading, requantization, MTP loading, tokenizer loading, or GPU allocation
+    /// errors.
+    pub fn load_with_options(
+        dev: Arc<B>,
+        dir: &Path,
+        max_context: usize,
+        precision: KvPrecision,
+        requant: Option<RequantConfig>,
+        enable_mtp: bool,
+    ) -> Result<Self> {
+        let model = match requant {
+            Some(rcfg) => Inkling2Model::load_requantized(Arc::clone(&dev), dir, rcfg)?,
+            None => Inkling2Model::load_official(Arc::clone(&dev), dir)?,
+        };
+        let mtp = if enable_mtp
+            && dir.join("mtp.safetensors").is_file()
+            && let Some(ref mtp_cfg) = model.config().mtp_config
+        {
+            Some(Inkling2MtpHead::load_from_dir(
+                dev.as_ref(),
+                dir,
+                &model.config().text_config,
+                mtp_cfg,
+            )?)
+        } else {
+            None
+        };
         let tok_path = dir.join("tokenizer.json");
         let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| {
             Inkling2Error::Tokenizer(format!("failed to load {}: {e}", tok_path.display()))
         })?;
-        Self::from_parts(model, tokenizer, max_context, precision)
+        let mut chat = Self::from_parts(model, tokenizer, max_context, precision)?;
+        chat.mtp = mtp;
+        Ok(chat)
     }
 }
 
@@ -139,10 +178,25 @@ impl<B: Backend> Inkling2ChatModel<B> {
             model,
             tokenizer: Arc::new(tokenizer),
             cache,
+            mtp: None,
             prefix_cache: None,
             eos_token_ids,
             ctrl_text_token_ids,
         })
+    }
+
+    /// Attaches a pre-loaded native 3-layer [`Inkling2MtpHead`] for greedy speculative decoding.
+    #[must_use]
+    pub fn with_mtp(mut self, mtp: Inkling2MtpHead<B>) -> Self {
+        self.mtp = Some(mtp);
+        self
+    }
+
+    /// Returns `true` when native 3-layer MTP speculative decoding is attached.
+    #[inline]
+    #[must_use]
+    pub const fn has_mtp(&self) -> bool {
+        self.mtp.is_some()
     }
 
     /// Reference to the underlying GPU model.
@@ -159,11 +213,12 @@ impl<B: Backend> Inkling2ChatModel<B> {
         Arc::clone(&self.tokenizer)
     }
 
-    /// Total GPU-resident bytes (weights + active KV/SConv pools).
+    /// Total GPU-resident bytes (weights + optional MTP head + active KV/SConv pools).
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
         self.model
             .resident_weight_bytes()
+            .saturating_add(self.mtp.as_ref().map_or(0, Inkling2MtpHead::resident_bytes))
             .saturating_add(self.cache.memory_bytes())
     }
 
@@ -325,8 +380,22 @@ impl<B: Backend> Inkling2ChatModel<B> {
             self.cache.reset(self.model.device().as_ref())?;
         }
 
-        // Chunked Prefill with cooperative cancellation checks
+        // Chunked Prefill with cooperative cancellation checks (capture MTP taps on final chunk)
+        let use_mtp = self.mtp.is_some()
+            && opts.temperature <= 1e-5
+            && (opts.repetition_penalty - 1.0).abs() <= 1e-6
+            && opts.effective_thinking_budget().is_none();
+        let tap_ids: Vec<usize> = if use_mtp {
+            self.mtp
+                .as_ref()
+                .map(|m| m.config().target_layer_ids.clone())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
         let mut last_logits = Vec::new();
+        let mut last_taps = Vec::new();
         let mut pos = prefill_start;
         while pos < prompt_len {
             if cancel.load(Ordering::Acquire) {
@@ -338,10 +407,18 @@ impl<B: Backend> Inkling2ChatModel<B> {
             let Some(chunk) = prompt_ids.get(pos..chunk_end) else {
                 break;
             };
-            let out = match self
-                .model
-                .forward_tokens_last_logits(chunk, &mut self.cache, false)
-            {
+            let chunk_taps = if chunk_end == prompt_len {
+                tap_ids.as_slice()
+            } else {
+                &[]
+            };
+            let out = match self.model.forward_tokens_with_taps(
+                chunk,
+                &mut self.cache,
+                false,
+                true,
+                chunk_taps,
+            ) {
                 Ok(out) => out,
                 Err(err) => {
                     self.prefix_cache = None;
@@ -349,14 +426,18 @@ impl<B: Backend> Inkling2ChatModel<B> {
                 }
             };
             last_logits = out.logits;
+            last_taps = out.mtp_taps;
             pos = chunk_end;
         }
 
-        // Snapshot exact KV length + 48x4 SConv rolling state at end of prompt for future turns
-        if self
-            .cache
-            .snapshot(self.model.device().as_ref(), self.model.kernels())
-            .is_ok()
+        // Snapshot exact KV length + 48x4 SConv rolling state at end of prompt for future turns.
+        // Note: MTP speculative decoding reuses the cache's single checkpoint slot per verify step,
+        // so prefix caching is cleared whenever MTP speculative decode executes.
+        if !use_mtp
+            && self
+                .cache
+                .snapshot(self.model.device().as_ref(), self.model.kernels())
+                .is_ok()
         {
             self.prefix_cache = Some(PrefixCacheState {
                 session_id,
@@ -388,79 +469,124 @@ impl<B: Backend> Inkling2ChatModel<B> {
             .max_tokens
             .min(self.cache.max_seq_len().saturating_sub(prompt_len));
 
-        for _step in 0..max_gen {
-            if cancel.load(Ordering::Acquire) {
-                self.prefix_cache = None;
-                return Err(Inkling2Error::Cancelled);
-            }
-
-            let next_id = sample_next_token(&mut last_logits, &generated_ids, opts, &mut rng_state);
-
-            if self.eos_token_ids.contains(&next_id) {
-                finish_reason = FinishReason::Stop;
-                break;
-            }
-            generated_ids.push(next_id);
-
-            if let Some(ref mut lb) = loop_breaker
-                && lb.push(next_id)
-            {
-                finish_reason = FinishReason::LoopDetected;
-                break;
-            }
-
-            let piece = decoder.push(&self.tokenizer, next_id)?;
-            if parser.channel() == ParserChannel::Thinking {
-                thinking_tokens += 1;
-            }
-            if !piece.is_empty() {
-                let deltas = parser.push(&piece);
-                if emit_filtered_deltas(
-                    deltas,
-                    &mut stop_filter,
-                    &mut full_text,
-                    &mut full_thinking,
-                    &mut tool_calls,
-                    &mut on_delta,
-                ) {
+        if use_mtp
+            && let Some(ref mtp) = self.mtp
+            && !last_taps.is_empty()
+            && max_gen > 0
+        {
+            let mut next_id =
+                sample_next_token(&mut last_logits, &generated_ids, opts, &mut rng_state);
+            let mut cur_taps = last_taps;
+            while generated_ids.len() < max_gen {
+                if cancel.load(Ordering::Acquire) {
+                    self.prefix_cache = None;
+                    return Err(Inkling2Error::Cancelled);
+                }
+                if self.eos_token_ids.contains(&next_id) {
                     finish_reason = FinishReason::Stop;
                     break;
                 }
-            }
-
-            if parser.turn_ended() {
-                finish_reason = FinishReason::Stop;
-                break;
-            }
-
-            // Thinking budget enforcement: smoothly inject `<|content_text|>` to transition out
-            // of thinking into visible text when budget is exhausted.
-            if !thinking_forced_closed
-                && parser.channel() == ParserChannel::Thinking
-                && let Some(budget) = thinking_budget
-                && thinking_tokens >= budget
-                && !self.ctrl_text_token_ids.is_empty()
-                && self.cache.committed_len() + 1 + self.ctrl_text_token_ids.len()
-                    <= self.cache.max_seq_len()
-            {
-                thinking_forced_closed = true;
-                let mut feed = Vec::with_capacity(1 + self.ctrl_text_token_ids.len());
-                feed.push(next_id);
-                feed.extend_from_slice(&self.ctrl_text_token_ids);
-                let out = match self
-                    .model
-                    .forward_tokens_last_logits(&feed, &mut self.cache, false)
-                {
-                    Ok(out) => out,
-                    Err(err) => {
-                        self.prefix_cache = None;
-                        return Err(err);
+                let rem_gen = max_gen.saturating_sub(generated_ids.len() + 1);
+                let rem_ctx = self
+                    .cache
+                    .max_seq_len()
+                    .saturating_sub(self.cache.committed_len() + 1);
+                let num_draft = mtp
+                    .config()
+                    .block_size
+                    .min(MAX_SAFE_DRAFT_TOKENS)
+                    .min(rem_gen)
+                    .min(rem_ctx);
+                let drafts = mtp.draft_tokens(
+                    &self.model,
+                    &cur_taps,
+                    next_id,
+                    num_draft,
+                    self.cache.committed_len(),
+                )?;
+                let step = verify_and_commit_speculative_step(
+                    &self.model,
+                    &mut self.cache,
+                    next_id,
+                    &drafts,
+                    &tap_ids,
+                )?;
+                let mut stopped = false;
+                for &tok in &step.committed_tokens {
+                    if self.eos_token_ids.contains(&tok) {
+                        finish_reason = FinishReason::Stop;
+                        stopped = true;
+                        break;
                     }
-                };
-                last_logits = out.logits;
-                let tail = decoder.flush_pending(&self.tokenizer)?;
-                if !tail.is_empty() {
-                    let deltas = parser.push(&tail);
+                    generated_ids.push(tok);
+                    if let Some(ref mut lb) = loop_breaker
+                        && lb.push(tok)
+                    {
+                        finish_reason = FinishReason::LoopDetected;
+                        stopped = true;
+                        break;
+                    }
+                    let piece = decoder.push(&self.tokenizer, tok)?;
+                    if !piece.is_empty()
+                        && emit_filtered_deltas(
+                            parser.push(&piece),
+                            &mut stop_filter,
+                            &mut full_text,
+                            &mut full_thinking,
+                            &mut tool_calls,
+                            &mut on_delta,
+                        )
+                    {
+                        finish_reason = FinishReason::Stop;
+                        stopped = true;
+                        break;
+                    }
+                    if parser.turn_ended() {
+                        finish_reason = FinishReason::Stop;
+                        stopped = true;
+                        break;
+                    }
+                    if generated_ids.len() >= max_gen {
+                        finish_reason = FinishReason::Length;
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break;
+                }
+                next_id = step.next_token;
+                cur_taps = step.next_taps;
+            }
+        } else {
+            for _step in 0..max_gen {
+                if cancel.load(Ordering::Acquire) {
+                    self.prefix_cache = None;
+                    return Err(Inkling2Error::Cancelled);
+                }
+
+                let next_id =
+                    sample_next_token(&mut last_logits, &generated_ids, opts, &mut rng_state);
+
+                if self.eos_token_ids.contains(&next_id) {
+                    finish_reason = FinishReason::Stop;
+                    break;
+                }
+                generated_ids.push(next_id);
+
+                if let Some(ref mut lb) = loop_breaker
+                    && lb.push(next_id)
+                {
+                    finish_reason = FinishReason::LoopDetected;
+                    break;
+                }
+
+                let piece = decoder.push(&self.tokenizer, next_id)?;
+                if parser.channel() == ParserChannel::Thinking {
+                    thinking_tokens += 1;
+                }
+                if !piece.is_empty() {
+                    let deltas = parser.push(&piece);
                     if emit_filtered_deltas(
                         deltas,
                         &mut stop_filter,
@@ -473,36 +599,84 @@ impl<B: Backend> Inkling2ChatModel<B> {
                         break;
                     }
                 }
-                if emit_filtered_deltas(
-                    parser.push(CTRL_TEXT),
-                    &mut stop_filter,
-                    &mut full_text,
-                    &mut full_thinking,
-                    &mut tool_calls,
-                    &mut on_delta,
-                ) {
+
+                if parser.turn_ended() {
                     finish_reason = FinishReason::Stop;
                     break;
                 }
-                continue;
-            }
 
-            if self.cache.committed_len() >= self.cache.max_seq_len() {
-                finish_reason = FinishReason::Length;
-                break;
-            }
-            let out =
-                match self
-                    .model
-                    .forward_tokens_last_logits(&[next_id], &mut self.cache, false)
+                // Thinking budget enforcement: smoothly inject `<|content_text|>` to transition
+                // out of thinking into visible text when budget is exhausted.
+                if !thinking_forced_closed
+                    && parser.channel() == ParserChannel::Thinking
+                    && let Some(budget) = thinking_budget
+                    && thinking_tokens >= budget
+                    && !self.ctrl_text_token_ids.is_empty()
+                    && self.cache.committed_len() + 1 + self.ctrl_text_token_ids.len()
+                        <= self.cache.max_seq_len()
                 {
-                    Ok(out) => out,
-                    Err(err) => {
-                        self.prefix_cache = None;
-                        return Err(err);
+                    thinking_forced_closed = true;
+                    let mut feed = Vec::with_capacity(1 + self.ctrl_text_token_ids.len());
+                    feed.push(next_id);
+                    feed.extend_from_slice(&self.ctrl_text_token_ids);
+                    let out =
+                        match self
+                            .model
+                            .forward_tokens_last_logits(&feed, &mut self.cache, false)
+                        {
+                            Ok(out) => out,
+                            Err(err) => {
+                                self.prefix_cache = None;
+                                return Err(err);
+                            }
+                        };
+                    last_logits = out.logits;
+                    let tail = decoder.flush_pending(&self.tokenizer)?;
+                    if !tail.is_empty() {
+                        let deltas = parser.push(&tail);
+                        if emit_filtered_deltas(
+                            deltas,
+                            &mut stop_filter,
+                            &mut full_text,
+                            &mut full_thinking,
+                            &mut tool_calls,
+                            &mut on_delta,
+                        ) {
+                            finish_reason = FinishReason::Stop;
+                            break;
+                        }
                     }
-                };
-            last_logits = out.logits;
+                    if emit_filtered_deltas(
+                        parser.push(CTRL_TEXT),
+                        &mut stop_filter,
+                        &mut full_text,
+                        &mut full_thinking,
+                        &mut tool_calls,
+                        &mut on_delta,
+                    ) {
+                        finish_reason = FinishReason::Stop;
+                        break;
+                    }
+                    continue;
+                }
+
+                if self.cache.committed_len() >= self.cache.max_seq_len() {
+                    finish_reason = FinishReason::Length;
+                    break;
+                }
+                let out =
+                    match self
+                        .model
+                        .forward_tokens_last_logits(&[next_id], &mut self.cache, false)
+                    {
+                        Ok(out) => out,
+                        Err(err) => {
+                            self.prefix_cache = None;
+                            return Err(err);
+                        }
+                    };
+                last_logits = out.logits;
+            }
         }
 
         if !stop_filter.is_matched() {

@@ -143,7 +143,7 @@ pub struct Inkling2TextConfig {
     pub loop_config: LoopConfig,
 }
 
-/// Optional native 3-layer MTP speculative decoding configuration.
+/// Optional native 3-layer MTP speculative decoding configuration (`clade:RES-289` §7).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Inkling2MtpConfig {
@@ -155,8 +155,115 @@ pub struct Inkling2MtpConfig {
     pub block_size: usize,
     /// Markov RNN head bottleneck rank (`256`).
     pub markov_rank: usize,
-    /// Target visit-step indices captured from the main model (`[5, 23, 41, 48]`).
+    /// 1-indexed target visit-step indices captured from the main model (`[5, 23, 41, 48]`).
     pub target_layer_ids: Vec<usize>,
+    /// Optional MTP attention query heads (defaults to `text_config.num_attention_heads`).
+    #[serde(default)]
+    pub num_attention_heads: Option<usize>,
+    /// Optional MTP attention KV heads (defaults to `text_config.num_key_value_heads`).
+    #[serde(default)]
+    pub num_key_value_heads: Option<usize>,
+    /// Optional MTP per-head dimension (defaults to `text_config.head_dim`).
+    #[serde(default)]
+    pub head_dim: Option<usize>,
+    /// Optional MTP FFN intermediate width (defaults to `text_config.intermediate_size * 2`).
+    #[serde(default)]
+    pub intermediate_size: Option<usize>,
+    /// RoPE base frequency (`1_000_000.0`).
+    #[serde(default = "default_mtp_rope_theta")]
+    pub rope_theta: f32,
+}
+
+impl Inkling2MtpConfig {
+    /// Effective MTP query head count.
+    #[inline]
+    #[must_use]
+    pub fn effective_num_heads(&self, tc: &Inkling2TextConfig) -> usize {
+        self.num_attention_heads.unwrap_or(tc.num_attention_heads)
+    }
+
+    /// Effective MTP KV head count.
+    #[inline]
+    #[must_use]
+    pub fn effective_num_kv_heads(&self, tc: &Inkling2TextConfig) -> usize {
+        self.num_key_value_heads.unwrap_or(tc.num_key_value_heads)
+    }
+
+    /// Effective MTP per-head dimension.
+    #[inline]
+    #[must_use]
+    pub fn effective_head_dim(&self, tc: &Inkling2TextConfig) -> usize {
+        self.head_dim.unwrap_or(tc.head_dim)
+    }
+
+    /// Effective MTP dense SwiGLU intermediate width.
+    #[inline]
+    #[must_use]
+    pub fn effective_intermediate_size(&self, tc: &Inkling2TextConfig) -> usize {
+        self.intermediate_size
+            .unwrap_or_else(|| tc.intermediate_size.saturating_mul(2))
+    }
+
+    /// Validates MTP configuration invariants against the host text backbone config.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Inkling2Error::InvalidConfig`] on any violated shape or range invariant.
+    pub fn validate(&self, tc: &Inkling2TextConfig) -> Result<()> {
+        if self.hidden_size != tc.hidden_size {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "mtp hidden_size {} != text hidden_size {}",
+                self.hidden_size, tc.hidden_size
+            )));
+        }
+        if self.num_hidden_layers == 0 || self.num_hidden_layers > 8 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "mtp num_hidden_layers {} must be in 1..=8",
+                self.num_hidden_layers
+            )));
+        }
+        if self.block_size == 0 || self.block_size > 16 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "mtp block_size {} must be in 1..=16",
+                self.block_size
+            )));
+        }
+        if self.markov_rank == 0 || self.markov_rank > self.hidden_size {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "mtp markov_rank {} must be in 1..={}",
+                self.markov_rank, self.hidden_size
+            )));
+        }
+        let total_visits = tc.total_logical_layers();
+        if self.target_layer_ids.is_empty() || self.target_layer_ids.len() > 8 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "mtp target_layer_ids len {} must be in 1..=8",
+                self.target_layer_ids.len()
+            )));
+        }
+        for &id in &self.target_layer_ids {
+            if id == 0 || id > total_visits {
+                return Err(Inkling2Error::InvalidConfig(format!(
+                    "mtp target_layer_id {id} out of 1..={total_visits}"
+                )));
+            }
+        }
+        let nh = self.effective_num_heads(tc);
+        let nkv = self.effective_num_kv_heads(tc);
+        let hd = self.effective_head_dim(tc);
+        if nh == 0 || nkv == 0 || !nh.is_multiple_of(nkv) || hd == 0 || !hd.is_multiple_of(2) {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "invalid mtp attention geometry: nh={nh}, nkv={nkv}, hd={hd}"
+            )));
+        }
+        if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "invalid mtp rope_theta {}",
+                self.rope_theta
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl Inkling2Config {
@@ -198,7 +305,11 @@ impl Inkling2Config {
     ///
     /// Returns [`Inkling2Error::InvalidConfig`] on any violated invariant.
     pub fn validate(&self) -> Result<()> {
-        self.text_config.validate()
+        self.text_config.validate()?;
+        if let Some(ref mtp) = self.mtp_config {
+            mtp.validate(&self.text_config)?;
+        }
+        Ok(())
     }
 }
 
@@ -438,6 +549,9 @@ const fn default_route_scale() -> f32 {
 }
 const fn default_true() -> bool {
     true
+}
+const fn default_mtp_rope_theta() -> f32 {
+    1_000_000.0
 }
 
 #[cfg(test)]

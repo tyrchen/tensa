@@ -162,6 +162,14 @@ struct ServeArgs {
     /// Maximum logical context window allocated for Inkling-2 KV cache (default `32768`).
     #[arg(long, default_value_t = 32_768)]
     inkling2_max_context: usize,
+    /// Optional open-source Block-Hadamard 2-bit/ternary + EoRA MoE requantization for Inkling-2
+    /// (`off`, `q2-compact`, `q2-eora32`, or `ternary-eora32`; default `off`).
+    #[arg(long, default_value = "off", env = "INKLING2_REQUANT")]
+    inkling2_requant: String,
+    /// Disable native 3-layer MTP speculative decoding for Inkling-2 even if `mtp.safetensors` is
+    /// present.
+    #[arg(long)]
+    inkling2_no_mtp: bool,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,

@@ -43,7 +43,7 @@ fn to_u32(kernel: &'static str, name: &'static str, v: usize) -> CoreResult<u32>
         reason: format!("`{name}` ({v}) exceeds u32::MAX"),
     })
 }
-use tensa_ops::{SharedKvRotOps, SharedNvfpOps};
+use tensa_ops::{SharedKvRotOps, SharedLowBitOps, SharedNvfpOps};
 
 use crate::fa_kernels::Inkling2FaKernels;
 pub use crate::kernel_params::{
@@ -71,14 +71,16 @@ pub const INKLING2_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaS
 pub type Inkling2OpBundle<B> = (
     SharedNvfpOps<B>,
     SharedKvRotOps<B>,
+    SharedLowBitOps<B>,
     Inkling2Kernels<B>,
     Inkling2FaKernels<B>,
 );
 
-/// Backend extension loading both `tensa-ops` shared NVFP/MXFP/KV-Rot kernels and `tensa-inkling2`
-/// model-private kernels generically across Metal and CUDA.
+/// Backend extension loading both `tensa-ops` shared NVFP/MXFP/KV-Rot/LowBit kernels and
+/// `tensa-inkling2` model-private kernels generically across Metal and CUDA.
 pub trait Inkling2Backend: Backend {
-    /// Loads [`SharedNvfpOps`], [`SharedKvRotOps`], [`Inkling2Kernels`], and [`Inkling2FaKernels`].
+    /// Loads [`SharedNvfpOps`], [`SharedKvRotOps`], [`SharedLowBitOps`], [`Inkling2Kernels`], and
+    /// [`Inkling2FaKernels`].
     ///
     /// # Errors
     ///
@@ -92,10 +94,11 @@ impl Inkling2Backend for tensa_metal::MetalContext {
         let shared_lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(self))?;
         let nvfp_ops = SharedNvfpOps::from_library(self.as_ref(), shared_lib.library())?;
         let kv_rot_ops = SharedKvRotOps::from_library(self.as_ref(), shared_lib.library())?;
+        let lowbit_ops = SharedLowBitOps::from_library(self.as_ref(), shared_lib.library())?;
         let ink_lib = self.load_tiered_library(&INKLING2_METALLIB)?;
         let kernels = Inkling2Kernels::from_library(self.as_ref(), &ink_lib)?;
         let fa_kernels = Inkling2FaKernels::from_library(self.as_ref(), &ink_lib)?;
-        Ok((nvfp_ops, kv_rot_ops, kernels, fa_kernels))
+        Ok((nvfp_ops, kv_rot_ops, lowbit_ops, kernels, fa_kernels))
     }
 }
 
@@ -105,10 +108,11 @@ impl Inkling2Backend for tensa_cuda::CudaContext {
         let shared_lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(self))?;
         let nvfp_ops = SharedNvfpOps::from_library(self.as_ref(), shared_lib.library())?;
         let kv_rot_ops = SharedKvRotOps::from_library(self.as_ref(), shared_lib.library())?;
+        let lowbit_ops = SharedLowBitOps::from_library(self.as_ref(), shared_lib.library())?;
         let ink_lib = self.load_source_bundle(&INKLING2_CUDA_BUNDLE)?;
         let kernels = Inkling2Kernels::from_library(self.as_ref(), &ink_lib)?;
         let fa_kernels = Inkling2FaKernels::from_library(self.as_ref(), &ink_lib)?;
-        Ok((nvfp_ops, kv_rot_ops, kernels, fa_kernels))
+        Ok((nvfp_ops, kv_rot_ops, lowbit_ops, kernels, fa_kernels))
     }
 }
 

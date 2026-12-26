@@ -1,6 +1,9 @@
 //! Inkling-2 (`inkling2_loop`) looped MoE checkpoint admission (`clade:DES-525`, `clade:PLAN-121`).
 
-use tensa_inkling2::{Inkling2Config, KvPrecision, LoopedSchedule, estimate_cache_memory_bytes};
+use tensa_inkling2::{
+    Inkling2Config, KvPrecision, LoopedSchedule, RequantConfig, estimate_cache_memory_bytes,
+    estimate_requantized_weight_bytes,
+};
 use tensa_runtime::ModelCapability;
 use tensa_server::host::ChatBackendRegistration;
 
@@ -49,11 +52,57 @@ impl std::str::FromStr for Inkling2KvBits {
     }
 }
 
+/// Optional open-source Apache-2.0 Block-Hadamard + 2-bit/ternary + EoRA MoE requantization mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Inkling2RequantMode {
+    /// Use the checkpoint's native weights (or auto-detected pre-converted `requant_config.json`).
+    #[default]
+    Off,
+    /// Ultra-compact 2-bit asymmetric + Block-Hadamard (`group_size=128`, `eora_rank=0`, `<= 6.5
+    /// GiB` experts).
+    Q2Compact,
+    /// 2-bit asymmetric + Block-Hadamard + EoRA rank-32 residual adapters.
+    Q2Eora32,
+    /// Symmetric ternary + Block-Hadamard + EoRA rank-32 residual adapters.
+    TernaryEora32,
+}
+
+impl Inkling2RequantMode {
+    #[must_use]
+    const fn to_engine(self) -> Option<RequantConfig> {
+        match self {
+            Self::Off => None,
+            Self::Q2Compact => Some(RequantConfig::q2_compact()),
+            Self::Q2Eora32 => Some(RequantConfig::q2_eora32()),
+            Self::TernaryEora32 => Some(RequantConfig::ternary_eora32()),
+        }
+    }
+}
+
+impl std::str::FromStr for Inkling2RequantMode {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "native" | "official" => Ok(Self::Off),
+            "q2" | "q2-compact" | "q2_compact" | "compact" => Ok(Self::Q2Compact),
+            "q2-eora32" | "q2_eora32" | "q2-eora" => Ok(Self::Q2Eora32),
+            "ternary" | "ternary-eora32" | "ternary_eora32" => Ok(Self::TernaryEora32),
+            other => Err(format!(
+                "invalid --inkling2-requant `{other}`: expected `off`, `q2-compact`, `q2-eora32`, \
+                 or `ternary-eora32`"
+            )),
+        }
+    }
+}
+
 checkpoint! {
     /// Inkling-2 (`inkling2_loop`) looped MoE chat model.
     Inkling2 {
         kv_bits: Inkling2KvBits = Inkling2KvBits::Bf16,
         max_context: usize = DEFAULT_INKLING2_MAX_CONTEXT,
+        requant: Inkling2RequantMode = Inkling2RequantMode::Off,
+        enable_mtp: bool = true,
     } group INKLING2
 }
 
@@ -67,6 +116,18 @@ impl Inkling2 {
     /// Sets the maximum logical context window allocated in the KV cache.
     pub fn max_context(mut self, max_context: usize) -> Self {
         self.max_context = max_context;
+        self
+    }
+
+    /// Selects optional on-the-fly Block-Hadamard 2-bit/ternary + EoRA MoE requantization.
+    pub fn requant(mut self, requant: Inkling2RequantMode) -> Self {
+        self.requant = requant;
+        self
+    }
+
+    /// Enables or disables native 3-layer MTP speculative decoding when `mtp.safetensors` exists.
+    pub fn mtp(mut self, enable_mtp: bool) -> Self {
+        self.enable_mtp = enable_mtp;
         self
     }
 
@@ -87,6 +148,11 @@ impl Inkling2 {
         let cfg = Inkling2Config::load_from_dir(&self.source.dir)
             .map_err(|err| self.source.invalid(err))?;
         let kv_precision = self.kv_bits.to_engine();
+        let requant_cfg = self.requant.to_engine();
+        if let Some(rcfg) = requant_cfg {
+            rcfg.validate(&cfg.text_config)
+                .map_err(|err| self.source.invalid(err))?;
+        }
         let effective_ctx = self.max_context.min(cfg.text_config.model_max_length);
         let metrics = Arc::new(Inkling2Metrics::new());
         let loader = Inkling2ModelLoader::new(
@@ -95,12 +161,13 @@ impl Inkling2 {
             effective_ctx,
             kv_precision,
             Arc::clone(&metrics),
-        );
+        )
+        .with_options(requant_cfg, self.enable_mtp);
         let mut reg = self.source.register(
             ctx,
             "inkling2",
             ModelCapability::Chat,
-            estimate_inkling2_bytes(&cfg, effective_ctx, kv_precision),
+            estimate_inkling2_bytes(&cfg, effective_ctx, kv_precision, requant_cfg),
             loader,
         )?;
         let app = Arc::new(Inkling2AppState::on_demand(
@@ -130,19 +197,20 @@ fn estimate_inkling2_bytes(
     cfg: &Inkling2Config,
     max_context: usize,
     kv_precision: KvPrecision,
+    requant: Option<RequantConfig>,
 ) -> u64 {
     let kv_bytes = LoopedSchedule::from_config(&cfg.text_config)
         .map(|sched| {
             estimate_cache_memory_bytes(&cfg.text_config, &sched, max_context, kv_precision)
         })
         .unwrap_or(2 * GIB);
-    // Inkling-2-Mini (24 physical layers, 2304 hidden, 128 NVFP4 experts + MXFP8 attention)
-    // occupies ~26 GiB resident weights; scale down proportionally for synthetic/smaller models.
-    let weight_bytes =
-        if cfg.text_config.num_hidden_layers >= 20 && cfg.text_config.hidden_size >= 2048 {
-            26 * GIB
-        } else {
-            GIB
-        };
+    let weight_bytes = if let Some(rcfg) = requant {
+        estimate_requantized_weight_bytes(&cfg.text_config, &rcfg).total_bytes
+    } else if cfg.text_config.num_hidden_layers >= 20 && cfg.text_config.hidden_size >= 2048 {
+        // Inkling-2-Mini (24 physical layers, 2304 hidden, 128 NVFP4 experts + MXFP8 attention)
+        26 * GIB
+    } else {
+        GIB
+    };
     weight_bytes.saturating_add(kv_bytes).max(GIB)
 }

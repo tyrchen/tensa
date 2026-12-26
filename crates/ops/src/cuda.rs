@@ -23,6 +23,10 @@ pub const TENSA_OPS_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
         ("dense_bf16.cu", include_str!("../cuda/dense_bf16.cu")),
         ("nvfp_mxfp.cu", include_str!("../cuda/nvfp_mxfp.cu")),
         ("kv_rot_4b.cu", include_str!("../cuda/kv_rot_4b.cu")),
+        (
+            "lowbit_ortho_moe.cu",
+            include_str!("../cuda/lowbit_ortho_moe.cu"),
+        ),
         ("dense_f32.cu", include_str!("../cuda/dense_f32.cu")),
         (
             "infer_quant_common.cu",

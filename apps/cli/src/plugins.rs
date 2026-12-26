@@ -98,6 +98,8 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
             host::Inkling2::new(&args.inkling2_model_id, dir)
                 .kv_bits(args.inkling2_kv_bits.parse().map_err(anyhow::Error::msg)?)
                 .max_context(args.inkling2_max_context)
+                .requant(args.inkling2_requant.parse().map_err(anyhow::Error::msg)?)
+                .mtp(!args.inkling2_no_mtp)
                 .into(),
         );
     }

@@ -33,8 +33,8 @@ use serde_json::json;
 use tensa_core::Backend;
 use tensa_inkling2::{
     ChatMessage, GenerationOptions, GenerationResult, Inkling2ChatModel, Inkling2Error,
-    Inkling2Tokenizer, KvPrecision, ReasoningEffort, SessionId, StreamDelta, ToolDefinition,
-    count_chat_tokens_with_tokenizer,
+    Inkling2Tokenizer, KvPrecision, ReasoningEffort, RequantConfig, SessionId, StreamDelta,
+    ToolDefinition, count_chat_tokens_with_tokenizer,
 };
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
@@ -319,11 +319,13 @@ pub struct Inkling2ModelLoader {
     model_dir: PathBuf,
     max_context: usize,
     kv_precision: KvPrecision,
+    requant: Option<RequantConfig>,
+    enable_mtp: bool,
     metrics: Arc<Inkling2Metrics>,
 }
 
 impl Inkling2ModelLoader {
-    /// Creates a new on-demand Inkling-2 loader.
+    /// Creates a new on-demand Inkling-2 loader (official weights, native MTP enabled if present).
     #[must_use]
     pub fn new(
         backend: Arc<tensa::DefaultBackend>,
@@ -337,8 +339,18 @@ impl Inkling2ModelLoader {
             model_dir,
             max_context,
             kv_precision,
+            requant: None,
+            enable_mtp: true,
             metrics,
         }
+    }
+
+    /// Configures optional on-the-fly MoE requantization and native 3-layer MTP toggle.
+    #[must_use]
+    pub const fn with_options(mut self, requant: Option<RequantConfig>, enable_mtp: bool) -> Self {
+        self.requant = requant;
+        self.enable_mtp = enable_mtp;
+        self
     }
 }
 
@@ -352,11 +364,13 @@ impl ModelLoader for Inkling2ModelLoader {
         let chat_model = self
             .backend
             .with_autoreleasepool(|| {
-                Inkling2ChatModel::load_from_dir(
+                Inkling2ChatModel::load_with_options(
                     Arc::clone(&self.backend),
                     &model_dir,
                     self.max_context,
                     self.kv_precision,
+                    self.requant,
+                    self.enable_mtp,
                 )
             })
             .map_err(|e| RuntimeError::LoadFailed {
