@@ -41,6 +41,7 @@ pub const EMBEDDING_GEMMA2_HF_REPO: &str = "google/embeddinggemma-2";
 /// Hard DoS bounds on `POST /v1/embeddings` inputs (`AGENTS.md` Safety & Security).
 const MAX_BATCH_SIZE: usize = 128;
 const MAX_TEXT_BYTES: usize = 128 * 1024;
+const MAX_PARTS_PER_ITEM: usize = 64;
 const MAX_IMAGES_PER_ITEM: usize = 8;
 const MAX_TOTAL_IMAGES: usize = 16;
 const MAX_TASK_BYTES: usize = 64;
@@ -260,8 +261,11 @@ fn validate_and_convert_request(
     let convert_parts = |parts: &[MultimodalContentPart],
                          total_images: &mut usize|
      -> Result<EmbedInput, String> {
-        if parts.is_empty() {
-            return Err("multimodal input item must not be empty".to_owned());
+        if parts.is_empty() || parts.len() > MAX_PARTS_PER_ITEM {
+            return Err(format!(
+                "multimodal input item part count must be in 1..={MAX_PARTS_PER_ITEM}, got {}",
+                parts.len()
+            ));
         }
         let mut out = Vec::with_capacity(parts.len());
         let mut item_text_bytes = 0_usize;
@@ -336,8 +340,12 @@ fn validate_and_convert_request(
             out
         }
         EmbeddingInputField::SingleTokens(ids) => {
-            if ids.is_empty() {
-                return Err("token input must not be empty".to_owned());
+            if ids.is_empty() || ids.len() > embedding_gemma2::MAX_SEQ_LEN {
+                return Err(format!(
+                    "token input length must be in 1..={}, got {}",
+                    embedding_gemma2::MAX_SEQ_LEN,
+                    ids.len()
+                ));
             }
             vec![EmbedInput::Tokens(ids.clone())]
         }
@@ -350,8 +358,12 @@ fn validate_and_convert_request(
             }
             let mut out = Vec::with_capacity(lists.len());
             for ids in lists {
-                if ids.is_empty() {
-                    return Err("token input item must not be empty".to_owned());
+                if ids.is_empty() || ids.len() > embedding_gemma2::MAX_SEQ_LEN {
+                    return Err(format!(
+                        "token input length must be in 1..={}, got {}",
+                        embedding_gemma2::MAX_SEQ_LEN,
+                        ids.len()
+                    ));
                 }
                 out.push(EmbedInput::Tokens(ids.clone()));
             }
@@ -858,6 +870,24 @@ mod tests {
         }))
         .expect("parse oversized batch");
         assert!(validate_and_convert_request(&bad_batch).is_err());
+
+        // 7. Reject excessive empty multimodal parts before cloning
+        let too_many_parts: Vec<serde_json::Value> = (0..=MAX_PARTS_PER_ITEM)
+            .map(|_| serde_json::json!({"type": "text", "text": ""}))
+            .collect();
+        let bad_parts: EmbeddingsRequest = serde_json::from_value(serde_json::json!({
+            "input": too_many_parts
+        }))
+        .expect("parse excessive parts");
+        assert!(validate_and_convert_request(&bad_parts).is_err());
+
+        // 8. Reject oversized token sequence at HTTP boundary
+        let too_many_tokens = vec![2_u32; embedding_gemma2::MAX_SEQ_LEN + 1];
+        let bad_tokens: EmbeddingsRequest = serde_json::from_value(serde_json::json!({
+            "input": too_many_tokens
+        }))
+        .expect("parse oversized tokens");
+        assert!(validate_and_convert_request(&bad_tokens).is_err());
     }
 
     #[test]
