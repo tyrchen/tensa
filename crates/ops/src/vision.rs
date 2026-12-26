@@ -1163,7 +1163,7 @@ pub trait VisionBackend: Backend {
     fn load_vision_ops(self: &std::sync::Arc<Self>) -> Result<SharedVisionOps<Self>>;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl VisionBackend for tensa_metal::MetalContext {
     fn load_vision_ops(self: &std::sync::Arc<Self>) -> Result<SharedVisionOps<Self>> {
         let lib = crate::metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;

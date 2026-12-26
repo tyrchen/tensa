@@ -18,7 +18,8 @@ pub mod autotune;
 pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod cuda;
-#[cfg(target_os = "macos")]
+pub mod infer;
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
 pub mod quant_ops;
 pub mod train;
@@ -26,11 +27,13 @@ pub mod vision;
 pub mod vision_train;
 
 pub use audio::{
-    AudioAdamWParams, AudioGemmParams, AudioRopeParams, AudioSdpaParams, Conv1dDwParams,
-    ElemParams, EmbedDomParams, GradScaleParams, Im2Col1dParams, Im2Col2dParams,
+    AudioAdamWParams, AudioGemmParams, AudioInferBiasActParams, AudioInferConvReorderParams,
+    AudioInferGemmParams, AudioInferIm2ColParams, AudioInferNormParams,
+    AudioInferPosEmbChunkParams, AudioInferWindowedMhaParams, AudioRopeParams, AudioSdpaParams,
+    Conv1dDwParams, ElemParams, EmbedDomParams, GradScaleParams, Im2Col1dParams, Im2Col2dParams,
     ImplicitConv2dParams, Layout4dParams, LengthRegParams, MelCropParams, NormParams, Pad1dParams,
-    ParamNormParams, PowerSpecParams, ResScaleParams, SharedAudioOps, SpecLossParams,
-    SplitKGemmParams, StftParams, VocosHeadParams, WeightNormParams,
+    ParamNormParams, PowerSpecParams, ResScaleParams, SharedAudioInferOps, SharedAudioOps,
+    SpecLossParams, SplitKGemmParams, StftParams, VocosHeadParams, WeightNormParams,
 };
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
 pub use cpu::{CpuOpsLibrary, build_cpu_train_library};
@@ -39,9 +42,15 @@ pub use cuda::{
     SharedBf16Ops, SharedCudaOps, SharedF32Ops, SharedOpsLibrary, TENSA_CUDA_PRELUDE,
     TENSA_OPS_CUDA_BUNDLE,
 };
-#[cfg(all(target_os = "macos", feature = "cuda"))]
+pub use infer::{
+    ActivationDType, InferArgmaxParams, InferCausalAttnParams, InferEmbedParams,
+    InferLoraDownParams, InferLoraUpAddParams, InferNormParams, InferPagedAttnParams,
+    InferQkRopeParams, InferQuantParams, InferSparseBiasEntry, InferSparseBiasParams,
+    InferSwiGluParams, SharedInferOps,
+};
+#[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "cuda"))]
 pub use metal::TENSA_OPS_METALLIB;
-#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use train::{
@@ -71,7 +80,7 @@ pub trait TrainBackend: tensa_core::Backend {
     fn load_audio_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedAudioOps<Self>>;
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 impl TrainBackend for tensa_metal::MetalContext {
     fn load_train_ops(self: &std::sync::Arc<Self>) -> tensa_core::Result<SharedTrainOps<Self>> {
         let lib = metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;

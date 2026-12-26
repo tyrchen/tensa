@@ -22,6 +22,15 @@ pub const TENSA_OPS_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
     sources: &[
         ("dense_bf16.cu", include_str!("../cuda/dense_bf16.cu")),
         ("dense_f32.cu", include_str!("../cuda/dense_f32.cu")),
+        (
+            "infer_quant_common.cu",
+            include_str!("../cuda/infer_quant_common.cu"),
+        ),
+        (
+            "infer_attn_lora.cu",
+            include_str!("../cuda/infer_attn_lora.cu"),
+        ),
+        ("audio_infer.cu", include_str!("../cuda/audio_infer.cu")),
         ("train_bf16.cu", include_str!("../cuda/train_bf16.cu")),
         ("audio_train.cu", include_str!("../cuda/audio_train.cu")),
         ("vision_f32.cu", include_str!("../cuda/vision_f32.cu")),
