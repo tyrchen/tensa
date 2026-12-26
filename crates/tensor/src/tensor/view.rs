@@ -341,26 +341,59 @@ impl<B: PrimBackend> Tensor<B> {
         }
         let mut out_dims = first.dims().to_vec();
         out_dims[ax] = total_ax;
+        if dtype == DType::I32 {
+            let outer: usize = out_dims[..ax].iter().product();
+            let inner: usize = out_dims[ax + 1..].iter().product();
+            let mut out_data = vec![0_i32; outer * total_ax * inner];
+            let mut ax_cursor = 0_usize;
+            for t in tensors {
+                let t_data = t.to_vec_i32()?;
+                let t_ax = t.dims()[ax];
+                for o in 0..outer {
+                    let src_base = o * t_ax * inner;
+                    let dst_base = (o * total_ax + ax_cursor) * inner;
+                    out_data[dst_base..dst_base + t_ax * inner]
+                        .copy_from_slice(&t_data[src_base..src_base + t_ax * inner]);
+                }
+                ax_cursor += t_ax;
+            }
+            return Self::from_slice_i32(&first.device, &out_data, out_dims);
+        }
+
+        // Zero-sync GPU concatenation: scatter each slice into disjoint [ax_cursor..ax_cursor+t_ax]
+        // offsets of a zeroed GPU buffer via QueuedPrim::ScatterAdd (no host sync or CPU copy).
         let outer: usize = out_dims[..ax].iter().product();
         let inner: usize = out_dims[ax + 1..].iter().product();
-        let mut out_data = vec![0.0_f32; outer * total_ax * inner];
+        let out = Self::zeros(&first.device, out_dims, DType::F32)?;
         let mut ax_cursor = 0_usize;
         for t in tensors {
-            let t_data = t.to_vec_f32()?;
             let t_ax = t.dims()[ax];
-            for o in 0..outer {
-                let src_base = o * t_ax * inner;
-                let dst_base = (o * total_ax + ax_cursor) * inner;
-                out_data[dst_base..dst_base + t_ax * inner]
-                    .copy_from_slice(&t_data[src_base..src_base + t_ax * inner]);
+            if t_ax == 0 || outer == 0 || inner == 0 {
+                ax_cursor += t_ax;
+                continue;
             }
+            let src_c = if t.dtype == DType::F32 {
+                t.contiguous()?
+            } else {
+                t.to_dtype(DType::F32)?.contiguous()?
+            };
+            let idx_v: Vec<i32> = (ax_cursor..ax_cursor + t_ax).map(|i| i as i32).collect();
+            let idx = Self::from_slice_i32(&first.device, &idx_v, [t_ax])?;
+            first.device.enqueue(QueuedPrim::ScatterAdd {
+                src: Arc::clone(&src_c.storage),
+                indices: Arc::clone(&idx.storage),
+                dst: Arc::clone(&out.storage),
+                outer,
+                dst_dim: total_ax,
+                idx_len: t_ax,
+                inner,
+            })?;
             ax_cursor += t_ax;
         }
-        let res = Self::from_slice_f32(&first.device, &out_data, out_dims)?;
         if dtype == DType::F32 {
-            Ok(res)
+            Ok(out)
         } else {
-            res.to_dtype(dtype)
+            out.to_dtype(dtype)
         }
     }
 
@@ -430,31 +463,75 @@ impl<B: PrimBackend> Tensor<B> {
                 self.rank()
             )));
         }
-        let rank = self.rank();
-        let mut out_dims = Vec::with_capacity(rank);
-        for (i, &(before, after)) in pads.iter().enumerate() {
-            out_dims.push(self.dims()[i] + before + after);
+        if pads.iter().all(|&(b, a)| b == 0 && a == 0) {
+            return self.contiguous();
         }
-        let out_shape = Shape::new(out_dims.clone());
-        let out_strides = out_shape.contiguous_strides();
-        let src_data = self.to_vec_f32()?;
-        let mut dst_data = vec![value; out_shape.numel()];
-        for (flat, &v) in src_data.iter().enumerate() {
-            let mut rem = flat;
-            let mut dst_off = 0_usize;
-            for d in (0..rank).rev() {
-                let dim = self.dims()[d];
-                let coord = rem % dim;
-                rem /= dim;
-                dst_off += (coord + pads[d].0) * out_strides[d];
-            }
-            dst_data[dst_off] = v;
-        }
-        let res = Self::from_slice_f32(&self.device, &dst_data, out_shape)?;
-        if self.dtype == DType::F32 {
-            Ok(res)
+        let orig_dtype = self.dtype;
+        // Zero-sync GPU constant padding applied per non-zero padded axis via
+        // QueuedPrim::ScatterAdd.
+        let mut cur = if orig_dtype == DType::F32 {
+            self.contiguous()?
         } else {
-            res.to_dtype(self.dtype)
+            self.to_dtype(DType::F32)?.contiguous()?
+        };
+        for (ax, &(before, after)) in pads.iter().enumerate() {
+            if before == 0 && after == 0 {
+                continue;
+            }
+            let cur_len = cur.dims()[ax];
+            let dst_dim = cur_len + before + after;
+            let mut next_dims = cur.dims().to_vec();
+            next_dims[ax] = dst_dim;
+            let outer: usize = next_dims[..ax].iter().product();
+            let inner: usize = next_dims[ax + 1..].iter().product();
+            if !value.is_finite() {
+                let mut pieces = Vec::with_capacity(3);
+                if before > 0 {
+                    let mut b_dims = cur.dims().to_vec();
+                    b_dims[ax] = before;
+                    pieces.push(Self::full(&self.device, b_dims, value)?);
+                }
+                if cur_len > 0 {
+                    pieces.push(cur);
+                }
+                if after > 0 {
+                    let mut a_dims = next_dims.clone();
+                    a_dims[ax] = after;
+                    pieces.push(Self::full(&self.device, a_dims, value)?);
+                }
+                let refs: Vec<&Self> = pieces.iter().collect();
+                cur = Self::cat(&refs, ax as i32)?;
+                continue;
+            }
+            let dst = if value == 0.0 {
+                Self::zeros(&self.device, next_dims, DType::F32)?
+            } else {
+                Self::full(&self.device, next_dims, value)?
+            };
+            if cur_len > 0 && outer > 0 && inner > 0 {
+                let src = if value == 0.0 {
+                    cur
+                } else {
+                    cur.add_scalar(-value)?
+                };
+                let idx_v: Vec<i32> = (before..before + cur_len).map(|i| i as i32).collect();
+                let idx = Self::from_slice_i32(&self.device, &idx_v, [cur_len])?;
+                self.device.enqueue(QueuedPrim::ScatterAdd {
+                    src: Arc::clone(&src.storage),
+                    indices: Arc::clone(&idx.storage),
+                    dst: Arc::clone(&dst.storage),
+                    outer,
+                    dst_dim,
+                    idx_len: cur_len,
+                    inner,
+                })?;
+            }
+            cur = dst;
+        }
+        if orig_dtype == DType::F32 {
+            Ok(cur)
+        } else {
+            cur.to_dtype(orig_dtype)
         }
     }
 

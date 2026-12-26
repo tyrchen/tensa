@@ -134,5 +134,64 @@ fn lance_audio_boundary_counter_examples() -> anyhow::Result<()> {
         ds.merge_embedding_column("bad", 4, &["clip_0000".into()], &[1.0, 2.0])
             .is_err()
     );
+    assert!(
+        ds.merge_u32_column("bad_u32", &["clip_0000".into()], &[1, 2])
+            .is_err()
+    );
+    assert!(
+        ds.merge_f32_list_column("bad_list", &["clip_0000".into()], &[vec![1.0], vec![2.0]])
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+fn test_should_merge_and_read_u32_and_f32_list_columns() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let uri = tmp
+        .path()
+        .join("extra_cols.lance")
+        .to_string_lossy()
+        .to_string();
+
+    let records: Vec<MultimodalAudioRecord> = (0..4)
+        .map(|i| make_record(i, if i % 2 == 0 { "zh" } else { "en" }, i as u32))
+        .collect();
+    let mut ds = LanceAudioDataset::write_records(&uri, &records, LanceWriteMode::Create)?;
+
+    let ids: Vec<String> = (0..4).map(|i| format!("clip_{i:04}")).collect();
+    let weights = vec![4_u32, 2, 1, 6];
+    let v_u32 = ds.merge_u32_column("sample_weight", &ids, &weights)?;
+    assert!(v_u32 >= 2);
+    assert_eq!(
+        ds.read_u32_column("sample_weight", &[3, 0, 2])?,
+        vec![6, 4, 1]
+    );
+    assert_eq!(ds.read_u32_column("sample_weight", &[])?, Vec::<u32>::new());
+    assert!(ds.read_u32_column("sample_weight", &[9]).is_err());
+
+    let lf0_lists = vec![
+        vec![4.8_f32, 4.9],
+        vec![5.0_f32, 5.1, 5.2],
+        vec![],
+        vec![4.7_f32],
+    ];
+    let v_list = ds.merge_f32_list_column("log_f0", &ids, &lf0_lists)?;
+    assert!(v_list > v_u32);
+    let read_lists = ds.read_f32_list_column("log_f0", &[1, 2, 0, 3])?;
+    assert_eq!(read_lists.len(), 4);
+    assert_eq!(read_lists[0], vec![5.0_f32, 5.1, 5.2]);
+    assert!(read_lists[1].is_empty());
+    assert_eq!(read_lists[2], vec![4.8_f32, 4.9]);
+    assert_eq!(read_lists[3], vec![4.7_f32]);
+    assert!(ds.read_f32_list_column("log_f0", &[4]).is_err());
+
+    // Original records remain intact after zero-rewrite column merges
+    let reopened = LanceAudioDataset::open(&uri)?;
+    assert_eq!(reopened.get(1)?, records[1]);
+    assert_eq!(
+        reopened.read_u32_column("sample_weight", &[0, 3])?,
+        vec![4, 6]
+    );
     Ok(())
 }

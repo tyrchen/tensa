@@ -279,8 +279,9 @@ dry = os.environ.get("DRY_RUN", "") in ("1", "true", "yes")
 crates = [
     "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
     "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-qwen3", "tensa-qwen3-asr",
-    "tensa-audio-train", "tensa-tensor", "tensa-autograd", "tensa-nn", "tensa-graph",
-    "tensa-optim", "tensa-import", "tensa-vision-train", "tensa-lm-train", "tensa",
+    "tensa-tensor", "tensa-autograd", "tensa-nn", "tensa-graph",
+    "tensa-optim", "tensa-import", "tensa-audio-train", "tensa-vision-train",
+    "tensa-lm-train", "tensa",
 ]
 
 def is_published(crate: str) -> bool:
