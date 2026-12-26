@@ -2,6 +2,17 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.11.1] - 2026-12-26
+
+Patch release making `tensa-cpu` and `rayon` optional behind the `cpu` feature in `tensa-ops` (enabled by default for 100% backward compatibility) and shipping the 1,150-test orthogonal E2E coverage & 19 bug fixes (`#192`).
+
+### Changed — Optional CPU Backend in `tensa-ops`
+- **`tensa-ops` `cpu` Feature**: Moved `tensa-cpu` and `rayon` to optional dependencies gated by `cpu = ["dep:tensa-cpu", "dep:rayon"]` (included in `default`). GPU-only inference consumers using `default-features = false, features = ["infer-f16", "infer-audio"]` (such as iOS/macOS Swift/Xcode apps) drop 60+ transitive CPU numerical crates (`faer`, `gemm`, `pulp`, `spindle`, `rayon`) and no longer require linking `-lc++`.
+- **Feature-Gated Unit & Integration Tests**: Added `required-features = ["cpu"]` to `cpu_train_parity` / `full_train_ops_parity` and accurate `#[cfg(feature = "...")]` gates to `tensa-ops` unit tests so `cargo test -p tensa-ops --no-default-features --features infer-f16,infer-audio --lib` passes cleanly.
+
+### Fixed — Orthogonal E2E Suite & 19 Surfaced Fixes (`#192`)
+- Added 1,150 orthogonal end-to-end tests across all 23 domains and resolved 19 surfaced edge-case bugs.
+
 ## [0.11.0] - 2026-12-25
 
 Feature release adding **iOS Metal 3.1 AOT shader builds & feature-driven `.metallib` trimming**, **generic FP16/BF16 inference & audio-encoder ops (`SharedInferOps`, `SharedAudioInferOps`) with 1:1 Metal/CUDA parity**, **symmetric Metal/CUDA BF16 2D vision ops**, a zero-`unsafe` **`UnifiedArenaBuilder` single-buffer weight arena**, and **native `EmbeddingGemma 2` multimodal embeddings (`POST /v1/embeddings`)**.

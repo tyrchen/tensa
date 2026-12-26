@@ -15,6 +15,7 @@
 
 pub mod audio;
 pub mod autotune;
+#[cfg(feature = "cpu")]
 pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod cuda;
@@ -37,6 +38,7 @@ pub use audio::{
     SpecLossParams, SplitKGemmParams, StftParams, VocosHeadParams, WeightNormParams,
 };
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
+#[cfg(feature = "cpu")]
 pub use cpu::{CpuOpsLibrary, build_cpu_train_library};
 #[cfg(feature = "cuda")]
 pub use cuda::{

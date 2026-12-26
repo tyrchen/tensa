@@ -1242,10 +1242,13 @@ fn check_u32_ids_bounds(ids: BufferSlice<'_>, seq_len: usize) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "infer-bf16")]
     use half::bf16;
 
+    #[cfg(any(feature = "infer-bf16", feature = "infer-f32"))]
     use super::*;
 
+    #[cfg(all(feature = "infer-bf16", feature = "infer-f32"))]
     #[test]
     fn test_should_compile_and_run_shared_bf16_and_f32_ops() {
         let rt = ModelMetalRuntime::open(&TENSA_OPS_METALLIB, "bf16_gemm_nax", None)
@@ -1388,6 +1391,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "infer-bf16")]
     #[test]
     fn test_should_match_cpu_for_qmv_and_qmm_affine_8b_and_4b() {
         let rt = ModelMetalRuntime::open(&TENSA_OPS_METALLIB, "bf16_gemm_nax", None)
@@ -1526,6 +1530,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "infer-f32")]
     #[test]
     fn test_should_match_cpu_for_f32_gemm_nax_and_qmv_affine_8b_f32() {
         let rt = ModelMetalRuntime::open(&TENSA_OPS_METALLIB, "f32_gemm", None)
@@ -1626,6 +1631,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "infer-bf16")]
     #[test]
     fn test_should_match_cpu_for_metal3_tiled_bf16_gemm_variants() {
         let rt = ModelMetalRuntime::open(&TENSA_OPS_METALLIB, "bf16_gemm", None)
@@ -1696,6 +1702,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "infer-bf16")]
     #[test]
     fn test_should_match_cpu_reference_for_fp8_dequant_gemv_and_gemm() {
         use half::bf16;

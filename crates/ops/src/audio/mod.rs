@@ -269,7 +269,7 @@ impl<B: Backend> SharedAudioOps<B> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cpu"))]
 mod tests {
     use super::SharedAudioOps;
 

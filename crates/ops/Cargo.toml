@@ -12,6 +12,7 @@ workspace = true
 
 [features]
 default = [
+    "cpu",
     "infer-bf16",
     "infer-f32",
     "infer-f16",
@@ -20,6 +21,7 @@ default = [
     "train-vision",
     "train-audio",
 ]
+cpu = ["dep:tensa-cpu", "dep:rayon"]
 infer-bf16 = []
 infer-f32 = []
 infer-f16 = []
@@ -31,11 +33,11 @@ cuda = ["dep:tensa-cuda"]
 
 [dependencies]
 half.workspace = true
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
-tensa-cpu.workspace = true
+tensa-cpu = { workspace = true, optional = true }
 tensa-cuda = { workspace = true, optional = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
@@ -46,3 +48,11 @@ tensa-metal-build.workspace = true
 
 [dev-dependencies]
 half.workspace = true
+
+[[test]]
+name = "cpu_train_parity"
+required-features = ["cpu"]
+
+[[test]]
+name = "full_train_ops_parity"
+required-features = ["cpu"]

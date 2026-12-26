@@ -23,7 +23,7 @@ exclude = ["vendors", "apps/studio", "apps/studio-native"]
 resolver = "3"
 
 [workspace.package]
-version = "0.11.0"
+version = "0.11.1"
 authors = ["Tyr Chen <tyr.chen@gmail.com>"]
 edition = "2024"
 rust-version = "1.100"
@@ -111,26 +111,26 @@ validator = { version = "0.21.0", features = ["derive"] }
 winnow = "1.0.4"
 
 # tensa foundation crates
-tensa = { version = "0.11.0", path = "crates/tensa" }
-tensa-audio-train = { version = "0.11.0", path = "crates/audio-train" }
-tensa-lm-train = { version = "0.11.0", path = "crates/lm-train" }
-tensa-ops = { version = "0.11.0", path = "crates/ops" }
+tensa = { version = "0.11.1", path = "crates/tensa" }
+tensa-audio-train = { version = "0.11.1", path = "crates/audio-train" }
+tensa-lm-train = { version = "0.11.1", path = "crates/lm-train" }
+tensa-ops = { version = "0.11.1", path = "crates/ops" }
 tensa-conformance = { path = "crates/conformance" }
-tensa-core = { version = "0.11.0", path = "crates/core" }
-tensa-cpu = { version = "0.11.0", path = "crates/cpu" }
-tensa-cuda = { version = "0.11.0", path = "crates/cuda" }
-tensa-metal = { version = "0.11.0", path = "crates/metal" }
-tensa-metal-build = { version = "0.11.0", path = "crates/metal-build" }
-tensa-runtime = { version = "0.11.0", path = "crates/runtime" }
-tensa-autograd = { version = "0.11.0", path = "crates/autograd" }
-tensa-data = { version = "0.11.0", path = "crates/data" }
-tensa-graph = { version = "0.11.0", path = "crates/graph" }
-tensa-import = { version = "0.11.0", path = "crates/import" }
-tensa-nn = { version = "0.11.0", path = "crates/nn" }
-tensa-optim = { version = "0.11.0", path = "crates/optim" }
-tensa-server = { version = "0.11.0", path = "crates/server" }
-tensa-tensor = { version = "0.11.0", path = "crates/tensor" }
-tensa-vision-train = { version = "0.11.0", path = "crates/vision-train" }
+tensa-core = { version = "0.11.1", path = "crates/core" }
+tensa-cpu = { version = "0.11.1", path = "crates/cpu" }
+tensa-cuda = { version = "0.11.1", path = "crates/cuda" }
+tensa-metal = { version = "0.11.1", path = "crates/metal" }
+tensa-metal-build = { version = "0.11.1", path = "crates/metal-build" }
+tensa-runtime = { version = "0.11.1", path = "crates/runtime" }
+tensa-autograd = { version = "0.11.1", path = "crates/autograd" }
+tensa-data = { version = "0.11.1", path = "crates/data" }
+tensa-graph = { version = "0.11.1", path = "crates/graph" }
+tensa-import = { version = "0.11.1", path = "crates/import" }
+tensa-nn = { version = "0.11.1", path = "crates/nn" }
+tensa-optim = { version = "0.11.1", path = "crates/optim" }
+tensa-server = { version = "0.11.1", path = "crates/server" }
+tensa-tensor = { version = "0.11.1", path = "crates/tensor" }
+tensa-vision-train = { version = "0.11.1", path = "crates/vision-train" }
 
 # qwen4 model crates (preserve crates.io package names & independent versions)
 qwen4-rs-backend = { version = "0.5.5", path = "models/qwen4/crates/backend" }
@@ -146,7 +146,7 @@ cohere-transcribe-core = { version = "0.1.0", path = "models/cohere-asr/crates/c
 cohere-transcribe-metal-runtime = { version = "0.1.0", path = "models/cohere-asr/crates/metal-runtime" }
 
 # voxcpm model crates (preserve crates.io package names & independent versions)
-voxcpm-au-timepitch = { version = "0.11.0", path = "models/voxcpm/crates/au-timepitch" }
+voxcpm-au-timepitch = { version = "0.11.1", path = "models/voxcpm/crates/au-timepitch" }
 voxcpm-metal-runtime = { version = "0.1.0", path = "models/voxcpm/crates/metal-runtime" }
 voxcpm-rs-core = { version = "0.3.1", path = "models/voxcpm/crates/core" }
 
@@ -156,34 +156,34 @@ index-tts-rs-core = { version = "0.8.0", path = "models/index-tts/crates/core" }
 index-tts-rs-director = { version = "0.8.0", path = "models/index-tts/crates/director" }
 
 # ace-music model crates
-ace-music-decoder = { version = "0.11.0", path = "models/ace-music/crates/decoder" }
-ace-music-dit = { version = "0.11.0", path = "models/ace-music/crates/dit" }
-ace-music-lm = { version = "0.11.0", path = "models/ace-music/crates/lm" }
-ace-music-metal-runtime = { version = "0.11.0", path = "models/ace-music/crates/metal-runtime" }
-ace-music-pipeline = { version = "0.11.0", path = "models/ace-music/crates/pipeline" }
-ace-music-rs-core = { version = "0.11.0", path = "models/ace-music/crates/core" }
+ace-music-decoder = { version = "0.11.1", path = "models/ace-music/crates/decoder" }
+ace-music-dit = { version = "0.11.1", path = "models/ace-music/crates/dit" }
+ace-music-lm = { version = "0.11.1", path = "models/ace-music/crates/lm" }
+ace-music-metal-runtime = { version = "0.11.1", path = "models/ace-music/crates/metal-runtime" }
+ace-music-pipeline = { version = "0.11.1", path = "models/ace-music/crates/pipeline" }
+ace-music-rs-core = { version = "0.11.1", path = "models/ace-music/crates/core" }
 
 # ltx video model crates
-ltx-core = { version = "0.11.0", path = "models/ltx/crates/core" }
-ltx-dit = { version = "0.11.0", path = "models/ltx/crates/dit" }
-ltx-gemma = { version = "0.11.0", path = "models/ltx/crates/gemma" }
-ltx-metal-runtime = { version = "0.11.0", path = "models/ltx/crates/metal-runtime" }
-ltx-pipeline = { version = "0.11.0", path = "models/ltx/crates/pipeline" }
-ltx-vae = { version = "0.11.0", path = "models/ltx/crates/vae" }
+ltx-core = { version = "0.11.1", path = "models/ltx/crates/core" }
+ltx-dit = { version = "0.11.1", path = "models/ltx/crates/dit" }
+ltx-gemma = { version = "0.11.1", path = "models/ltx/crates/gemma" }
+ltx-metal-runtime = { version = "0.11.1", path = "models/ltx/crates/metal-runtime" }
+ltx-pipeline = { version = "0.11.1", path = "models/ltx/crates/pipeline" }
+ltx-vae = { version = "0.11.1", path = "models/ltx/crates/vae" }
 
 # wan 2.2 fp8 video model crates
-wan-core = { version = "0.11.0", path = "models/wan/crates/core" }
-wan-umt5 = { version = "0.11.0", path = "models/wan/crates/umt5" }
-wan-dit = { version = "0.11.0", path = "models/wan/crates/dit" }
-wan-vae = { version = "0.11.0", path = "models/wan/crates/vae" }
-wan-pipeline = { version = "0.11.0", path = "models/wan/crates/pipeline" }
+wan-core = { version = "0.11.1", path = "models/wan/crates/core" }
+wan-umt5 = { version = "0.11.1", path = "models/wan/crates/umt5" }
+wan-dit = { version = "0.11.1", path = "models/wan/crates/dit" }
+wan-vae = { version = "0.11.1", path = "models/wan/crates/vae" }
+wan-pipeline = { version = "0.11.1", path = "models/wan/crates/pipeline" }
 
 # unlimited-svg model crates
-unlimited-svg = { version = "0.11.0", path = "models/unlimited-svg/crates/unlimited-svg" }
+unlimited-svg = { version = "0.11.1", path = "models/unlimited-svg/crates/unlimited-svg" }
 
 # flux-schnell image + LoRA model crates
-flux-schnell-core = { version = "0.11.0", path = "models/flux-schnell/crates/core" }
-unlimited-svg-core = { version = "0.11.0", path = "models/unlimited-svg/crates/core" }
+flux-schnell-core = { version = "0.11.1", path = "models/flux-schnell/crates/core" }
+unlimited-svg-core = { version = "0.11.1", path = "models/unlimited-svg/crates/core" }
 unlimited-svg-metal-runtime = { version = "0.1.1", path = "models/unlimited-svg/crates/metal-runtime" }
 
 # fish-realtime model crates (clade:RFC-134)
