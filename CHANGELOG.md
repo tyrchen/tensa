@@ -2,6 +2,18 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.12.1] - 2026-12-26
+
+Patch release shrinking embedded Metal `.metallib` payloads by up to **87%** (**4.00 MiB → 519 KiB**) for Apple Silicon macOS 14+ / iOS 17+ FP16 inference consumers (`clade:DES-509`).
+
+### Added — `ShaderTiers::Metal3Only`, Preprocessor Defines & Precision-Trimmed `tensa-ops`
+- **`tensa-metal-build`**:
+  - Added `ShaderTiers::Metal3Only` compiling a single portable Metal 3.1/3.2 `.metallib` (`macOS 14.0+` / `iOS 17.0+`) without duplicating legacy Metal 2.4 or Metal 4.0/4.1 payloads.
+  - Added `MetalBuildConfig::define(...)` (`pub defines: Vec<String>`) forwarding `-D<macro>` flags to `xcrun metal`.
+- **`tensa-ops`**:
+  - Added opt-in `metal3-only` Cargo feature (excluded from `default` so full Metal 2.4/3.1/4.0/4.1 NAX training & server builds remain unchanged).
+  - Gated FP16 (`half`) vs BF16 (`bfloat`) kernel instantiations in `infer_quant_common.metal`, `infer_attn_lora.metal`, and `audio_infer.metal` behind `TENSA_SELECT_DTYPES` / `TENSA_ENABLE_F16` / `TENSA_ENABLE_BF16`, cutting FP16-only single-tier `.metallib` size from **1,026 KiB → 519 KiB** and 4-tier total from **4,101 KiB → 519 KiB**.
+
 ## [0.12.0] - 2026-12-26
 
 Feature release adding two standalone, backend-generic (`Metal 2/3/4 + iOS Metal 3.1 + CUDA`), `#![forbid(unsafe_code)]`, zero-`tensa-cpu` / zero-`libc++` inference model crates (`tensa-qwen3` and `tensa-qwen3-asr`, `clade:DES-509`).
