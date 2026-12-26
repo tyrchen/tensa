@@ -7,6 +7,7 @@ members = [
     "models/cohere-asr/crates/*",
     "models/voxcpm/crates/*",
     "models/index-tts/crates/*",
+    "models/cosyvoice3/crates/*",
     "models/ace-music/crates/*",
     "models/ltx/crates/*",
     "models/wan/crates/*",

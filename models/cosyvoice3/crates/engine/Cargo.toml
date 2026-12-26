@@ -1,0 +1,42 @@
+[package]
+name = "tensa-cosyvoice3"
+description = "Backend-generic Fun-CosyVoice 3.0 native GPU TTS and bi-streaming synthesis engine on tensa-core and tensa-ops"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+readme.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+cuda = ["tensa-ops/cuda", "dep:tensa-cuda"]
+
+[dependencies]
+half.workspace = true
+hound.workspace = true
+realfft.workspace = true
+rubato.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+symphonia.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+tensa-ops.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+typed-builder.workspace = true
+unicode-normalization.workspace = true
+winnow.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+tensa-metal.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

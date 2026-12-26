@@ -8034,6 +8034,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-cosyvoice3"
+version = "0.13.0"
+dependencies = [
+ "half",
+ "hound",
+ "realfft",
+ "rubato",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "symphonia 0.5.5",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tracing",
+ "typed-builder",
+ "unicode-normalization",
+ "winnow",
+]
+
+[[package]]
 name = "tensa-cpu"
 version = "0.13.0"
 dependencies = [
