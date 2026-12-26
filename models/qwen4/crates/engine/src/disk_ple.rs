@@ -142,7 +142,7 @@ impl HotPleRowCache {
         g.data[off..off + self.head_dim].copy_from_slice(src);
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos", not(feature = "cuda")))]
     fn stats(&self) -> (u64, u64) {
         (
             self.hits.load(Ordering::Relaxed),
@@ -658,7 +658,7 @@ impl<B: Backend> DiskPleTable<B> {
     }
 
     /// Returns cumulative `(hits, misses)` of the in-RAM hot n-gram row cache.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "macos", not(feature = "cuda")))]
     pub(crate) fn cache_stats(&self) -> (u64, u64) {
         self.hot_cache
             .as_ref()

@@ -712,6 +712,17 @@ TENSA_KERNEL readout_ce_bwd_bf16(
     const uint tid = thread_index_in_threadgroup();
     const ulong base = static_cast<ulong>(r) * p.vocab;
     const uint target = targets[r];
+    if (target == 0xFFFFFFFFu || target >= p.vocab) {
+        if (tid == 0u) {
+            loss_out[r] = 0.0f;
+            logprob_out[r] = 0.0f;
+            entropy_out[r] = 0.0f;
+        }
+        for (uint j = tid; j < p.vocab; j += 256u) {
+            d_logits_raw[base + j] = f32_to_bf16(0.0f);
+        }
+        return;
+    }
     const float rw = row_weights[r];
     const float inv_t = 1.0f / p.temperature;
 

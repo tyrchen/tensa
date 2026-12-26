@@ -198,7 +198,10 @@ impl<B: PrimBackend> Ema<B> {
                 "EMA decay={decay} must be in [0, 1)"
             )));
         }
-        let shadow = params.iter().map(Parameter::data).collect();
+        let shadow = params
+            .iter()
+            .map(|p| p.data().deep_copy())
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(Self {
             decay,
             num_updates: 0,

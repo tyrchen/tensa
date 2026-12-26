@@ -702,6 +702,13 @@ fn eval_aten_node<B: PrimBackend>(
         }
         "aten.embedding" => {
             let weight = get_var(node, 0, env)?;
+            if weight.dims().len() != 2 {
+                return Err(ImportError::InvalidSchema(format!(
+                    "aten.embedding '{}' expects 2D weight [V, D], got {:?}",
+                    node.name,
+                    weight.dims()
+                )));
+            }
             let idx_name = match node.args.get(1) {
                 Some(NodeArg::Node(n)) => n,
                 _ => {

@@ -44,12 +44,25 @@ where
         let owned_inputs: Vec<Variable<B>> = inputs.iter().map(|&v| v.clone()).collect();
         let seg = Arc::new(segment);
         Arc::new(GradNode::new("checkpoint", owned_inputs, move |grad_out| {
-            // Restore exact 16-byte Philox RNG state before rematerializing forward, then restore
-            // the live RNG state afterward so subsequent steps are unaffected.
-            let live_rng = device.rng_state();
+            // Restore exact 16-byte Philox RNG state before rematerializing forward, and guard
+            // restoration of the live RNG state with RAII Drop so panic unwinds never leave RNG
+            // rewound.
+            struct RngRestoreGuard<B: PrimBackend> {
+                device: tensa_tensor::Device<B>,
+                saved: tensa_tensor::PhiloxState,
+            }
+            impl<B: PrimBackend> Drop for RngRestoreGuard<B> {
+                fn drop(&mut self) {
+                    self.device.set_rng_state(self.saved);
+                }
+            }
+            let _rng_guard = RngRestoreGuard {
+                device: device.clone(),
+                saved: device.rng_state(),
+            };
             device.set_rng_state(rng_snapshot);
 
-            let replay_res = enable_grad(|| {
+            enable_grad(|| {
                 let leaf_vars: Vec<Variable<B>> = saved_inputs
                     .iter()
                     .zip(&req_flags)
@@ -80,10 +93,7 @@ where
                     }
                 }
                 Ok(out_grads)
-            });
-
-            device.set_rng_state(live_rng);
-            replay_res
+            })
         }))
     });
 

@@ -345,7 +345,7 @@ enum Command {
         #[arg(long)]
         reasoning_effort: Option<String>,
         /// Optional Bearer API key.
-        #[arg(long, env = "TENSA_API_KEY")]
+        #[arg(long, env = "TENSA_API_KEY", hide_env_values = true)]
         api_key: Option<String>,
         /// Optional one-shot prompt (enters interactive REPL when omitted).
         prompt: Option<String>,

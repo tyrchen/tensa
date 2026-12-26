@@ -318,7 +318,8 @@ async fn test_should_serve_health_metrics_and_virtual_models() {
     assert!(metrics_text.contains("qwen4_mtp_acceptance_ratio"));
 
     // Verify the sample YAML shipped in config/server.yaml parses cleanly.
-    let yaml_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/server.yaml");
+    let yaml_path =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../config/server.yaml");
     let loaded = ServerConfig::load(Some(&yaml_path)).expect("config/server.yaml must parse");
     assert_eq!(loaded.wired_limit_gib, 48);
     assert_eq!(loaded.mtp_draft_depth, 3);

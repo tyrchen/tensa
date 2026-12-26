@@ -1768,6 +1768,15 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         partials: Option<B::View<'_>>,
         params: CausalRingSdpaParams,
     ) -> CoreResult<()> {
+        if params.head_dim < 128 || !params.head_dim.is_multiple_of(128) || params.head_dim > 512 {
+            return Err(tensa_core::BackendError::InvalidArgs {
+                kernel: "causal_ring_sdpa",
+                reason: format!(
+                    "head_dim ({}) must be a multiple of 128 in 128..=512",
+                    params.head_dim
+                ),
+            });
+        }
         let k_end = params.query_start_pos.saturating_add(1);
         let kv_span = if params.sliding_window > 0 {
             k_end.min(params.sliding_window)

@@ -54,7 +54,7 @@ tensa/
 
 ## Crate Dependency Graph
 
-The graph follows `cargo metadata --no-deps --format-version 1` at **v0.12.0**. Solid arrows point from a consumer to a Cargo dependency. The dotted arrow is a network connection. The diagram groups related crates and shows selected paths, including optional, target-specific and build dependencies.
+The graph follows `cargo metadata --no-deps --format-version 1` at **v0.12.1**. Solid arrows point from a consumer to a Cargo dependency. The dotted arrow is a network connection. The diagram groups related crates and shows selected paths, including optional, target-specific and build dependencies.
 
 ```text
 Applications & embedders
@@ -98,28 +98,21 @@ The [server manifest](../../crates/server/Cargo.toml) enables the adapters below
 | `video` | LTX, Wan | `ltx-pipeline` → `ltx-metal-runtime` and `wan-pipeline` → `wan-core` both reach `tensa-ops` |
 | `image` | FLUX.1 Schnell | `flux-schnell-core` → `tensa-core` |
 | `svg` | Unlimited-SVG | `unlimited-svg` → `unlimited-svg-metal-runtime` → `tensa-ops` |
-| Standalone | Qwen3, Qwen3-ASR | `tensa-qwen3-asr` → `tensa-qwen3` → `tensa-ops`. Neither is a server adapter in v0.12.0. |
+| Standalone | Qwen3, Qwen3-ASR | `tensa-qwen3-asr` → `tensa-qwen3` → `tensa-ops`. Neither is a server adapter in v0.12.1. |
 
 `train` enables `hf_io` for Hugging Face transfers. `cuda` forwards CUDA support to the facade and enabled adapters. It does not enable every model.
 
-### Publishable Crate Tiers / Topological Publish Order
+### Published Platform Crates & Topological Publish Order
 
-Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes **63 crates**. The server and its transitive dependencies account for 60. The platform also ships both Qwen3 crates and `tensa-audio-train`.
+Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes the **20 core platform crates** to crates.io in strict topological order. `tensa-server` and internal `models/*` crates are intentionally held back from bulk crates.io publishing while `tensa-server` is decoupled into a pure plugin host and fragmented model families are consolidated (embedders can depend on `tensa-server` via a git tag in the meantime).
 
 | Tier | Crates in publish order |
 | --- | --- |
 | Foundation | `tensa-core`, `tensa-metal-build`, `tensa-data`, `tensa-cpu`, `tensa-cuda`, `tensa-metal`, `tensa-runtime`, `tensa-ops` |
 | Standalone engines | `tensa-qwen3`, `tensa-qwen3-asr`, `tensa-audio-train` |
 | Tensor, training & facade | `tensa-tensor`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-import`, `tensa-vision-train`, `tensa-lm-train`, `tensa` |
-| Language & vision | `qwen4-rs-core`, `qwen4-rs-backend`, `qwen4-rs-tokenizer`, `qwen4-rs-engine`, `gemma4-backbone`, `gemma4-rs`, `strands-decider`, `embedding-gemma2` |
-| Speech | `cohere-transcribe-core`, `cohere-transcribe-metal-runtime`, `cohere-transcribe`, `voxcpm-au-timepitch`, `voxcpm-metal-runtime`, `voxcpm-rs-core`, `index-tts-metal-runtime`, `index-tts-rs-core`, `index-tts-rs-director` |
-| Realtime | `fish-audio-encoder`, `fish-atd`, `fish-thinker`, `fish-duplex` |
-| Music | `ace-music-rs-core`, `ace-music-metal-runtime`, `ace-music-decoder`, `ace-music-dit`, `ace-music-lm`, `ace-music-pipeline` |
-| Video | `ltx-core`, `ltx-metal-runtime`, `ltx-dit`, `ltx-gemma`, `ltx-vae`, `ltx-pipeline`, `wan-core`, `wan-dit`, `wan-umt5`, `wan-vae`, `wan-pipeline` |
-| Image & SVG | `flux-schnell-core`, `unlimited-svg-core`, `unlimited-svg-metal-runtime`, `unlimited-svg` |
-| Host | `tensa-server` |
 
-Run `make check-crate-metadata` to validate the order and manifests, then `DRY_RUN=1 make publish-crates` to package the graph locally and check archive sizes. Cargo stages unpublished siblings together. Registry checks use each crate’s own version, so bump independently versioned model crates and their workspace dependency requirements when releasing changes.
+Run `make check-crate-metadata` to validate the publish order and crate manifests, then `DRY_RUN=1 make publish-crates` to package the platform graph locally and check archive sizes.
 
 ---
 

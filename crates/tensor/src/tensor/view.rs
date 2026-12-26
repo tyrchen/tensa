@@ -139,6 +139,54 @@ impl<B: Backend> Tensor<B> {
 impl<B: PrimBackend> Tensor<B> {
     // ---- Contiguity, reshape, casting ----
 
+    /// Returns the number of live references sharing this tensor's backing storage.
+    #[must_use]
+    pub fn storage_strong_count(&self) -> usize {
+        Arc::strong_count(&self.storage)
+    }
+
+    /// Returns a freshly allocated zero-offset contiguous copy of this tensor's elements,
+    /// guaranteed to own unique backing storage (`storage_strong_count() == 1`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates allocation or copy errors.
+    pub fn deep_copy(&self) -> Result<Self> {
+        let contig = self.contiguous()?;
+        if contig.dtype == DType::F32 {
+            let dst = Self::alloc_uninit(&self.device, contig.shape().clone(), DType::F32)?;
+            self.device.enqueue(QueuedPrim::StridedCopy {
+                src: Arc::clone(&contig.storage),
+                dst: Arc::clone(&dst.storage),
+                layout: contig.layout.clone(),
+            })?;
+            return Ok(dst);
+        }
+        if contig.dtype == DType::BF16 || contig.dtype == DType::F16 {
+            return contig.to_dtype(DType::F32)?.to_dtype(contig.dtype);
+        }
+        let nbytes = contig.numel() * contig.dtype.byte_size();
+        if nbytes == 0 {
+            return Self::alloc_uninit(&self.device, contig.shape().clone(), contig.dtype);
+        }
+        self.device.flush()?;
+        let mut tmp = vec![0_u8; nbytes];
+        self.device
+            .backend()
+            .read_device_bytes_at(contig.storage.buffer(), 0, &mut tmp)?;
+        let storage = Arc::new(
+            self.device
+                .allocator
+                .from_slice(&tmp, self.device.placement)?,
+        );
+        Ok(Self {
+            device: self.device.clone(),
+            storage,
+            layout: Layout::contiguous(contig.shape().clone()),
+            dtype: contig.dtype,
+        })
+    }
+
     /// Returns a zero-offset contiguous copy if strided/offset, or a zero-copy clone if already
     /// zero-offset contiguous.
     ///

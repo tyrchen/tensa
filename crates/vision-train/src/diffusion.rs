@@ -136,10 +136,15 @@ impl<B: PrimBackend> DiTModel<B> {
     /// Returns [`VisionTrainError::InvalidConfig`] if `image_size` is not divisible by
     /// `patch_size`.
     pub fn new(dev: &Device<B>, cfg: DiTConfig) -> Result<Self> {
-        if cfg.patch_size == 0 || !cfg.image_size.is_multiple_of(cfg.patch_size) {
+        if cfg.in_channels == 0
+            || cfg.image_size == 0
+            || cfg.patch_size == 0
+            || !cfg.image_size.is_multiple_of(cfg.patch_size)
+        {
             return Err(VisionTrainError::InvalidConfig(format!(
-                "image_size={} must be divisible by patch_size={}",
-                cfg.image_size, cfg.patch_size
+                "in_channels={} and image_size={} must be non-zero with image_size divisible by \
+                 patch_size={}",
+                cfg.in_channels, cfg.image_size, cfg.patch_size
             )));
         }
         let grid = cfg.image_size / cfg.patch_size;
@@ -200,6 +205,12 @@ impl<B: PrimBackend> DiTModel<B> {
     /// # Errors
     /// Propagates shape/execution errors.
     pub fn forward(&self, x: &Variable<B>, t_emb: &Variable<B>) -> Result<Variable<B>> {
+        if x.dims().len() != 4 {
+            return Err(VisionTrainError::InvalidConfig(format!(
+                "DiTModel::forward expects 4D input [B, C, H, W], got {:?}",
+                x.dims()
+            )));
+        }
         let (b, c, _h, _w) = (x.dims()[0], x.dims()[1], x.dims()[2], x.dims()[3]);
         let g = self.cfg.image_size / self.cfg.patch_size;
         let p = self.cfg.patch_size;

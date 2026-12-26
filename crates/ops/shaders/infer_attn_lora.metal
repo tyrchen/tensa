@@ -135,8 +135,12 @@ inline void infer_rms_norm_impl(
         infer_rms_norm_impl<ACT_T>(x, w, y, p, tg_id, lane);                   \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_RMS_NORM(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_RMS_NORM(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 2. Fused QK-Norm + Neox RoPE + In-Place KV Pool Scatter
@@ -248,8 +252,12 @@ inline void infer_qk_norm_rope_scatter_kv_impl(
         );                                                                     \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_QK_ROPE(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_QK_ROPE(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 3. Zero-Copy Tree-Indexed Paged GQA Attention (Online FP32 Softmax, 1 SG/head)
@@ -342,8 +350,12 @@ inline void infer_paged_gqa_attn_impl(
         );                                                                     \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_PAGED_ATTN(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_PAGED_ATTN(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 4. 4-Simdgroup Split-KV Contiguous Causal GQA Attention (`FlashDecoding`)
@@ -456,8 +468,12 @@ inline void infer_causal_gqa_attn_impl(
         );                                                                     \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_CAUSAL_ATTN(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_CAUSAL_ATTN(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 5. Residual Add, Copy, and SwiGLU (Split & Interleaved)
@@ -517,8 +533,12 @@ DEFINE_INFER_CAUSAL_ATTN(bf16, bf16_t)
             infer_f32_to_act<ACT_T>(infer_silu_f32(g) * u);                    \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_ELEM_AND_SWIGLU(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_ELEM_AND_SWIGLU(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 6. Low-Rank LoRA (`low[m, r] = scale * dot(x[m], A[r])`, `y += low @ B^T`)
@@ -605,8 +625,12 @@ inline void infer_lora_up_add_impl(
         infer_lora_up_add_impl<ACT_T>(low, b_mat, y, p, gid);                  \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_LORA(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_LORA(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 7. In-Place Sparse Logit Biasing
@@ -639,8 +663,12 @@ DEFINE_INFER_LORA(bf16, bf16_t)
         logits[idx] = infer_f32_to_act<ACT_T>(infer_act_to_f32(logits[idx]) + total_bias); \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_SPARSE_BIAS(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_SPARSE_BIAS(bf16, bf16_t)
+#endif
 
 // ---------------------------------------------------------------------------
 // 8. Two-Stage Parallel GPU Argmax & Fused Argmax + LogSumExp
@@ -728,8 +756,12 @@ inline void infer_argmax_stage1_impl(
         );                                                                     \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_ARGMAX_STAGE1(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_ARGMAX_STAGE1(bf16, bf16_t)
+#endif
 
 kernel void infer_argmax_stage2_f32(
     const device float* partial_vals [[buffer(0)]],
@@ -909,8 +941,12 @@ inline void infer_argmax_lse_stage1_impl(
         );                                                                     \
     }
 
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
 DEFINE_INFER_ARGMAX_LSE_STAGE1(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_INFER_ARGMAX_LSE_STAGE1(bf16, bf16_t)
+#endif
 
 kernel void infer_argmax_lse_stage2_f32(
     const device float* partial_vals [[buffer(0)]],

@@ -38,6 +38,9 @@ pub enum ShaderTiers {
     /// Compile one library using `-std=metal4.0` when the host SDK supports it, falling back to
     /// `-std=metal3.2`.
     LatestSingle,
+    /// Compile one single portable Metal 3.1/3.2 library (`macOS 14.0+` / `iOS 17.0+`) without
+    /// embedding legacy Metal 2.4 or duplicate Metal 4.0/4.1 `.metallib` payloads.
+    Metal3Only,
     /// Always compile portable Metal 3.1/3.2 (`macOS 14.0+`) plus optional Metal 4.0 NAX
     /// (`macOS 26.0+`).
     Metal3And4,
@@ -59,6 +62,8 @@ pub struct MetalBuildConfig {
     pub include_files: Option<Vec<String>>,
     /// Additional `-I` include directories exposed to the Metal compiler.
     pub extra_include_dirs: Vec<PathBuf>,
+    /// Preprocessor macro definitions (`-D<entry>`, e.g. `"TENSA_ENABLE_F16"` or `"FOO=1"`).
+    pub defines: Vec<String>,
     /// Target AOT compilation tiers.
     pub tiers: ShaderTiers,
     /// Optional crate-specific env var checked before `TENSA_METAL_BIN`.
@@ -109,6 +114,7 @@ impl MetalBuildConfig {
             shaders_dir: manifest_dir.join("shaders"),
             include_files: None,
             extra_include_dirs: Vec::new(),
+            defines: Vec::new(),
             tiers,
             metal_bin_env: None,
             metallib_bin_env: None,
@@ -138,6 +144,13 @@ impl MetalBuildConfig {
     #[must_use]
     pub fn include_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.extra_include_dirs.push(dir.into());
+        self
+    }
+
+    /// Adds a Metal preprocessor macro definition (`-D<macro_def>`).
+    #[must_use]
+    pub fn define(mut self, macro_def: impl Into<String>) -> Self {
+        self.defines.push(macro_def.into());
         self
     }
 
@@ -306,6 +319,33 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
                     &out_dir.join(&file_name),
                 )?;
                 metal3_file = file_name;
+            }
+            ShaderTiers::Metal3Only => {
+                let (m3_std, m3_os) = if probe_metal_flags(
+                    config,
+                    apple_target,
+                    "-std=metal3.1",
+                    Some("-mmacos-version-min=14.0"),
+                    &cache_flag,
+                ) {
+                    ("-std=metal3.1", "-mmacos-version-min=14.0")
+                } else {
+                    ("-std=metal3.2", "-mmacos-version-min=15.0")
+                };
+                let m3_name = format!("{}_metal3.metallib", config.library_name);
+                build_metallib(
+                    config,
+                    apple_target,
+                    &shader_files,
+                    &include_dirs,
+                    &out_dir,
+                    m3_std,
+                    Some(m3_os),
+                    &cache_flag,
+                    "metal3",
+                    &out_dir.join(&m3_name),
+                )?;
+                metal3_file = m3_name;
             }
             ShaderTiers::Metal3And4 | ShaderTiers::Metal2And3And4 => {
                 if config.tiers == ShaderTiers::Metal2And3And4 {
@@ -516,6 +556,12 @@ fn discover_sources(
     headers.sort();
 
     if let Some(allowlist) = include_files {
+        let canonical_shaders_dir = fs::canonicalize(shaders_dir).map_err(|e| {
+            BuildError(format!(
+                "failed to canonicalize shaders directory {}: {e}",
+                shaders_dir.display()
+            ))
+        })?;
         let mut selected = Vec::with_capacity(allowlist.len());
         let mut seen = std::collections::BTreeSet::new();
         for name in allowlist {
@@ -541,6 +587,17 @@ fn discover_sources(
             if !candidate.is_file() {
                 return Err(BuildError(format!(
                     "allowlisted shader `{name}` not found in {}",
+                    shaders_dir.display()
+                )));
+            }
+            let canonical_candidate = fs::canonicalize(&candidate).map_err(|e| {
+                BuildError(format!(
+                    "failed to canonicalize allowlisted shader `{name}`: {e}"
+                ))
+            })?;
+            if !canonical_candidate.starts_with(&canonical_shaders_dir) {
+                return Err(BuildError(format!(
+                    "allowlisted shader `{name}` resolves outside {}",
                     shaders_dir.display()
                 )));
             }
@@ -716,6 +773,7 @@ fn build_metallib(
                         metal_tool_ref,
                         shader,
                         include_dirs,
+                        &config.defines,
                         air_path,
                         std_flag,
                         min_os_flag,
@@ -760,10 +818,12 @@ fn build_metallib(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn compile_metal_to_air(
     metal_tool: &ResolvedTool,
     shader: &Path,
     include_dirs: &[PathBuf],
+    defines: &[String],
     air_path: &Path,
     std_flag: &str,
     min_os_flag: Option<&str>,
@@ -775,6 +835,9 @@ fn compile_metal_to_air(
         cmd.arg(os);
     }
     cmd.args(["-O2", "-ffast-math", cache_flag]);
+    for def in defines {
+        cmd.arg(format!("-D{def}"));
+    }
     for dir in include_dirs {
         cmd.arg("-I").arg(dir);
     }

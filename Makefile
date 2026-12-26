@@ -264,24 +264,14 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Preserve the platform release order, then publish model families and the host.
+# Publish the 20 core platform crates in strict topological order.
+# `tensa-server` and model family crates are kept out of bulk crates.io publishing
+# until the pure-host plugin split and model-family consolidation land.
 crates = [
     "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
     "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-qwen3", "tensa-qwen3-asr",
     "tensa-audio-train", "tensa-tensor", "tensa-autograd", "tensa-nn", "tensa-graph",
     "tensa-optim", "tensa-import", "tensa-vision-train", "tensa-lm-train", "tensa",
-    "qwen4-rs-core", "qwen4-rs-backend", "qwen4-rs-tokenizer", "qwen4-rs-engine",
-    "gemma4-backbone", "gemma4-rs", "strands-decider", "embedding-gemma2",
-    "cohere-transcribe-core", "cohere-transcribe-metal-runtime", "cohere-transcribe",
-    "voxcpm-au-timepitch", "voxcpm-metal-runtime", "voxcpm-rs-core",
-    "index-tts-metal-runtime", "index-tts-rs-core", "index-tts-rs-director",
-    "fish-audio-encoder", "fish-atd", "fish-thinker", "fish-duplex",
-    "ace-music-rs-core", "ace-music-metal-runtime", "ace-music-decoder", "ace-music-dit",
-    "ace-music-lm", "ace-music-pipeline",
-    "ltx-core", "ltx-metal-runtime", "ltx-dit", "ltx-gemma", "ltx-vae", "ltx-pipeline",
-    "wan-core", "wan-dit", "wan-umt5", "wan-vae", "wan-pipeline",
-    "flux-schnell-core", "unlimited-svg-core", "unlimited-svg-metal-runtime", "unlimited-svg",
-    "tensa-server",
 ]
 
 metadata = json.loads(subprocess.check_output(

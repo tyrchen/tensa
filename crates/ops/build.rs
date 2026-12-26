@@ -14,6 +14,7 @@ fn main() {
     let train = has("CARGO_FEATURE_TRAIN");
     let train_vision = has("CARGO_FEATURE_TRAIN_VISION");
     let train_audio = has("CARGO_FEATURE_TRAIN_AUDIO");
+    let metal3_only = has("CARGO_FEATURE_METAL3_ONLY");
 
     let mut include_files: Vec<String> = Vec::new();
     if infer_bf16 {
@@ -40,8 +41,20 @@ fn main() {
         include_files.push("audio_train.metal".to_owned());
     }
 
-    let mut cfg = MetalBuildConfig::new("tensa_ops", ShaderTiers::Metal2And3And4)
-        .const_name("TENSA_OPS_METALLIB");
+    let tiers = if metal3_only {
+        ShaderTiers::Metal3Only
+    } else {
+        ShaderTiers::Metal2And3And4
+    };
+    let mut cfg = MetalBuildConfig::new("tensa_ops", tiers)
+        .const_name("TENSA_OPS_METALLIB")
+        .define("TENSA_SELECT_DTYPES");
+    if infer_f16 || (infer_audio && !infer_bf16) {
+        cfg = cfg.define("TENSA_ENABLE_F16");
+    }
+    if infer_bf16 || (infer_audio && !infer_f16) {
+        cfg = cfg.define("TENSA_ENABLE_BF16");
+    }
     if !include_files.is_empty() {
         cfg = cfg.include_files(include_files);
     }

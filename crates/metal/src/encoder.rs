@@ -92,6 +92,9 @@ impl CommandBatch {
                 queue.commandBuffer()
             }
             .ok_or_else(|| BackendError::CreationFailed("commandBuffer returned nil".to_owned()))?;
+            if let Some(rt) = mtl4 {
+                rt.encode_wait_on_cmd_buf(&cmd_buf);
+            }
             let encoder = if concurrent {
                 cmd_buf.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
             } else {
@@ -168,6 +171,12 @@ impl KernelEncoder<MetalContext> for CommandBatch {
                 b.set_buffer_addr(index, addr)
             }
             BatchInner::Mtl3 { encoder, .. } => {
+                if index >= 31 {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "CommandBatch::set_buffer",
+                        reason: format!("buffer index {index} exceeds 31 Metal argument slots"),
+                    });
+                }
                 let enc = encoder.as_deref().ok_or_else(|| {
                     BackendError::Execution("compute encoder already ended".to_owned())
                 })?;
@@ -210,6 +219,12 @@ impl KernelEncoder<MetalContext> for CommandBatch {
             )),
             BatchInner::Mtl4(b) => b.set_bytes(index, value),
             BatchInner::Mtl3 { encoder, .. } => {
+                if index >= 31 {
+                    return Err(BackendError::InvalidArgs {
+                        kernel: "CommandBatch::set_bytes",
+                        reason: format!("buffer index {index} exceeds 31 Metal argument slots"),
+                    });
+                }
                 let len = std::mem::size_of::<T>();
                 if len > 4096 {
                     return Err(BackendError::InvalidArgs {

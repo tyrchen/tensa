@@ -11583,6 +11583,13 @@ impl<B: Backend> Qwen4Model<B> {
         dflash_capture: Option<(&[usize], B::View<'_>)>,
         dflash_leviathan: Option<DFlashLeviathanViews<'_, B>>,
     ) -> Result<()> {
+        if cache.gdn_state_dtype != self.gdn_state_dtype {
+            return Err(EngineError::InvalidInput(format!(
+                "ModelCache gdn_state_dtype ({:?}) does not match Qwen4Model gdn_state_dtype \
+                 ({:?})",
+                cache.gdn_state_dtype, self.gdn_state_dtype
+            )));
+        }
         self.encode_forward_with_verify_tree(
             batch,
             token_ids,

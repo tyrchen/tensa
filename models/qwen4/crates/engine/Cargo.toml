@@ -13,6 +13,7 @@ readme.workspace = true
 exclude = [
     "tests/paged_q4_nvme_spill.rs",
     "tests/qwen4_deep_e2e.rs",
+    "tests/qwen4_lifecycle_and_equivalence_e2e.rs",
     "examples/m4_decode_kernels_bench.rs",
 ]
 

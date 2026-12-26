@@ -93,6 +93,11 @@ pub fn info_nce_loss<B: PrimBackend>(
     emb_b: &Variable<B>,
     temperature: f32,
 ) -> Result<Variable<B>> {
+    if !temperature.is_finite() || temperature <= 0.0 {
+        return Err(OptimError::InvalidConfig(format!(
+            "info_nce_loss temperature must be finite and > 0, got {temperature}"
+        )));
+    }
     let norm_a = emb_a
         .square()?
         .sum_dim(-1, true)?

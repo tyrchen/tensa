@@ -344,7 +344,12 @@ impl WithSimd for FwdHead<'_> {
             o1.fill(0.0);
             o2.fill(0.0);
             o3.fill(0.0);
-            for kj in 0..max_kv {
+            let min_kv = if is_causal {
+                (qi + 1).min(s_kv)
+            } else {
+                max_kv
+            };
+            for kj in 0..min_kv {
                 let vr = &v[kj * d..(kj + 1) * d];
                 simd_axpy4_broadcast_x(
                     simd,
@@ -358,6 +363,29 @@ impl WithSimd for FwdHead<'_> {
                     o2,
                     o3,
                 );
+            }
+            // Diagonal causal tail (`min_kv..max_kv`): accumulate ONLY active rows (`kj <= qi + r`)
+            // so `0.0 * NaN = NaN` from future V positions never poisons earlier causal queries.
+            for kj in min_kv..max_kv {
+                let vr = &v[kj * d..(kj + 1) * d];
+                if kj <= qi + 1 {
+                    let s1 = scores[s_kv + kj];
+                    for (dst, &vv) in o1.iter_mut().zip(vr) {
+                        *dst = s1.mul_add(vv, *dst);
+                    }
+                }
+                if kj <= qi + 2 {
+                    let s2 = scores[2 * s_kv + kj];
+                    for (dst, &vv) in o2.iter_mut().zip(vr) {
+                        *dst = s2.mul_add(vv, *dst);
+                    }
+                }
+                if kj <= qi + 3 {
+                    let s3 = scores[3 * s_kv + kj];
+                    for (dst, &vv) in o3.iter_mut().zip(vr) {
+                        *dst = s3.mul_add(vv, *dst);
+                    }
+                }
             }
             qi += 4;
         }

@@ -255,7 +255,7 @@ pub trait Module<B: PrimBackend>: fmt::Debug {
                             src.dims()
                         )));
                     }
-                    param.set_data(src.clone());
+                    param.set_data(src.deep_copy()?);
                     param.zero_grad();
                 }
                 None if strict => {
