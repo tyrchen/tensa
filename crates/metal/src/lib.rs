@@ -39,7 +39,7 @@ pub use model_runtime::{
 /// # Errors
 ///
 /// Returns the underlying OS error if `fcntl` fails.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 #[allow(unsafe_code)]
 pub fn set_file_nocache(file: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
     // Darwin `sys/fcntl.h`: `#define F_NOCACHE 48`

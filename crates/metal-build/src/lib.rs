@@ -4,7 +4,10 @@
 //! Features:
 //! - Single-tier (Metal 4.0 / 3.2), two-tier (Metal 3 + optional Metal 4 NAX), and three-tier
 //!   (Metal 2.4 + Metal 3 + optional Metal 4 NAX) AOT builds with explicit `-mmacos-version-min`
-//!   deployment targets.
+//!   deployment targets, plus portable Metal 3.1 AOT builds for `target_os = "ios"` (device and
+//!   simulator SDKs).
+//! - Optional shader filename allowlist (`include_files`) so multi-feature crates such as
+//!   `tensa-ops` compile only the `.metal` files enabled by active Cargo features.
 //! - Sandboxed `-fmodules-cache-path` inside `OUT_DIR/metal-module-cache`.
 //! - Custom compiler overrides via `TENSA_METAL_BIN` / `TENSA_METALLIB_BIN` (plus optional
 //!   crate-specific overrides).
@@ -50,6 +53,10 @@ pub struct MetalBuildConfig {
     pub library_name: String,
     /// Path to the directory containing `.metal` and `.h` shader sources.
     pub shaders_dir: PathBuf,
+    /// Optional filename allowlist (e.g. `["dense_bf16.metal", "audio_infer.metal"]`) restricting
+    /// compilation to a subset of `.metal` files inside `shaders_dir`. When `None`, every `.metal`
+    /// file in `shaders_dir` is compiled.
+    pub include_files: Option<Vec<String>>,
     /// Additional `-I` include directories exposed to the Metal compiler.
     pub extra_include_dirs: Vec<PathBuf>,
     /// Target AOT compilation tiers.
@@ -100,6 +107,7 @@ impl MetalBuildConfig {
         Self {
             library_name: name,
             shaders_dir: manifest_dir.join("shaders"),
+            include_files: None,
             extra_include_dirs: Vec::new(),
             tiers,
             metal_bin_env: None,
@@ -112,6 +120,17 @@ impl MetalBuildConfig {
     #[must_use]
     pub fn shaders_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.shaders_dir = dir.into();
+        self
+    }
+
+    /// Restricts compilation to the named `.metal` files inside [`Self::shaders_dir`].
+    #[must_use]
+    pub fn include_files<I, S>(mut self, files: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.include_files = Some(files.into_iter().map(Into::into).collect());
         self
     }
 
@@ -134,13 +153,13 @@ impl MetalBuildConfig {
 /// writes `<library_name>_metallib.rs` defining `pub const <const_name>:
 /// tensa_core::TieredMetallib`.
 ///
-/// When `CARGO_CFG_TARGET_OS != "macos"`, no Metal compiler is invoked and a stub file is not
-/// compiled for Metal.
+/// When `CARGO_CFG_TARGET_OS` is neither `"macos"` nor `"ios"`, no Metal compiler is invoked and
+/// a non-Metal stub is emitted.
 ///
 /// # Errors
 ///
-/// Returns [`BuildError`] when shaders cannot be enumerated, `metal` compilation fails, or
-/// `metallib` linking fails.
+/// Returns [`BuildError`] when shaders cannot be enumerated, an allowlisted file is missing,
+/// `metal` compilation fails, or `metallib` linking fails.
 pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildError> {
     println!("cargo:rustc-check-cfg=cfg(has_metal41_metallib)");
     println!("cargo:rustc-check-cfg=cfg(has_metal4_metallib)");
@@ -154,10 +173,11 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
     let generated_rs = out_dir.join(format!("{}_metallib.rs", config.library_name));
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    if target_os != "macos" {
+    let target_abi = env::var("CARGO_CFG_TARGET_ABI").unwrap_or_default();
+    let Some(apple_target) = AppleMetalTarget::from_cfg(&target_os, &target_abi) else {
         fs::write(
             &generated_rs,
-            "// Metal shaders are only compiled when targeting macOS.\n",
+            "// Metal shaders are only compiled when targeting macOS or iOS.\n",
         )
         .map_err(|e| {
             BuildError(format!(
@@ -172,7 +192,7 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
             has_metal41: false,
             shader_count: 0,
         });
-    }
+    };
 
     let module_cache_dir = out_dir.join("metal-module-cache");
     fs::create_dir_all(&module_cache_dir).map_err(|e| {
@@ -183,8 +203,11 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
     })?;
     let cache_flag = format!("-fmodules-cache-path={}", module_cache_dir.display());
 
-    println!("cargo:rerun-if-changed={}", config.shaders_dir.display());
-    let (shader_files, header_files) = discover_sources(&config.shaders_dir)?;
+    if config.include_files.is_none() {
+        println!("cargo:rerun-if-changed={}", config.shaders_dir.display());
+    }
+    let (shader_files, header_files) =
+        discover_sources(&config.shaders_dir, config.include_files.as_deref())?;
     for header in &header_files {
         println!("cargo:rerun-if-changed={}", header.display());
     }
@@ -234,126 +257,161 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
-    match config.tiers {
-        ShaderTiers::LatestSingle => {
-            let std_flag =
-                if !skip_metal41 && probe_metal_flags(config, "-std=metal4.1", None, &cache_flag) {
+    if apple_target.is_ios() {
+        // iOS targets compile a single portable Metal 3.1 library (iOS 17.0+) using the device or
+        // simulator SDK.
+        let m3_name = format!("{}_metal3.metallib", config.library_name);
+        build_metallib(
+            config,
+            apple_target,
+            &shader_files,
+            &include_dirs,
+            &out_dir,
+            "-std=metal3.1",
+            apple_target.ios_min_os_flag(),
+            &cache_flag,
+            "ios_metal3",
+            &out_dir.join(&m3_name),
+        )?;
+        metal3_file = m3_name;
+    } else {
+        match config.tiers {
+            ShaderTiers::LatestSingle => {
+                let std_flag = if !skip_metal41
+                    && probe_metal_flags(config, apple_target, "-std=metal4.1", None, &cache_flag)
+                {
                     "-std=metal4.1"
-                } else if probe_metal_flags(config, "-std=metal4.0", None, &cache_flag) {
+                } else if probe_metal_flags(
+                    config,
+                    apple_target,
+                    "-std=metal4.0",
+                    None,
+                    &cache_flag,
+                ) {
                     "-std=metal4.0"
                 } else {
                     "-std=metal3.2"
                 };
-            let file_name = format!("{}_metal.metallib", config.library_name);
-            build_metallib(
-                config,
-                &shader_files,
-                &include_dirs,
-                &out_dir,
-                std_flag,
-                None,
-                &cache_flag,
-                "single",
-                &out_dir.join(&file_name),
-            )?;
-            metal3_file = file_name;
-        }
-        ShaderTiers::Metal3And4 | ShaderTiers::Metal2And3And4 => {
-            if config.tiers == ShaderTiers::Metal2And3And4 {
-                let (m2_std, m2_os) = if probe_metal_flags(
-                    config,
-                    "-std=macos-metal2.4",
-                    Some("-mmacos-version-min=12.0"),
-                    &cache_flag,
-                ) {
-                    ("-std=macos-metal2.4", "-mmacos-version-min=12.0")
-                } else {
-                    ("-std=metal3.0", "-mmacos-version-min=13.0")
-                };
-                let file_name = format!("{}_metal2.metallib", config.library_name);
+                let file_name = format!("{}_metal.metallib", config.library_name);
                 build_metallib(
                     config,
+                    apple_target,
                     &shader_files,
                     &include_dirs,
                     &out_dir,
-                    m2_std,
-                    Some(m2_os),
+                    std_flag,
+                    None,
                     &cache_flag,
-                    "metal2",
+                    "single",
                     &out_dir.join(&file_name),
                 )?;
-                println!("cargo:rustc-cfg=has_metal2_metallib");
-                metal2_file = Some(file_name);
+                metal3_file = file_name;
             }
+            ShaderTiers::Metal3And4 | ShaderTiers::Metal2And3And4 => {
+                if config.tiers == ShaderTiers::Metal2And3And4 {
+                    let (m2_std, m2_os) = if probe_metal_flags(
+                        config,
+                        apple_target,
+                        "-std=macos-metal2.4",
+                        Some("-mmacos-version-min=12.0"),
+                        &cache_flag,
+                    ) {
+                        ("-std=macos-metal2.4", "-mmacos-version-min=12.0")
+                    } else {
+                        ("-std=metal3.0", "-mmacos-version-min=13.0")
+                    };
+                    let file_name = format!("{}_metal2.metallib", config.library_name);
+                    build_metallib(
+                        config,
+                        apple_target,
+                        &shader_files,
+                        &include_dirs,
+                        &out_dir,
+                        m2_std,
+                        Some(m2_os),
+                        &cache_flag,
+                        "metal2",
+                        &out_dir.join(&file_name),
+                    )?;
+                    println!("cargo:rustc-cfg=has_metal2_metallib");
+                    metal2_file = Some(file_name);
+                }
 
-            let (m3_std, m3_os) = if probe_metal_flags(
-                config,
-                "-std=metal3.1",
-                Some("-mmacos-version-min=14.0"),
-                &cache_flag,
-            ) {
-                ("-std=metal3.1", "-mmacos-version-min=14.0")
-            } else {
-                ("-std=metal3.2", "-mmacos-version-min=15.0")
-            };
-            let m3_name = format!("{}_metal3.metallib", config.library_name);
-            build_metallib(
-                config,
-                &shader_files,
-                &include_dirs,
-                &out_dir,
-                m3_std,
-                Some(m3_os),
-                &cache_flag,
-                "metal3",
-                &out_dir.join(&m3_name),
-            )?;
-            metal3_file = m3_name;
-
-            if probe_metal_flags(
-                config,
-                "-std=metal4.0",
-                Some("-mmacos-version-min=26.0"),
-                &cache_flag,
-            ) {
-                let m4_name = format!("{}_metal4.metallib", config.library_name);
+                let (m3_std, m3_os) = if probe_metal_flags(
+                    config,
+                    apple_target,
+                    "-std=metal3.1",
+                    Some("-mmacos-version-min=14.0"),
+                    &cache_flag,
+                ) {
+                    ("-std=metal3.1", "-mmacos-version-min=14.0")
+                } else {
+                    ("-std=metal3.2", "-mmacos-version-min=15.0")
+                };
+                let m3_name = format!("{}_metal3.metallib", config.library_name);
                 build_metallib(
                     config,
+                    apple_target,
                     &shader_files,
                     &include_dirs,
                     &out_dir,
+                    m3_std,
+                    Some(m3_os),
+                    &cache_flag,
+                    "metal3",
+                    &out_dir.join(&m3_name),
+                )?;
+                metal3_file = m3_name;
+
+                if probe_metal_flags(
+                    config,
+                    apple_target,
                     "-std=metal4.0",
                     Some("-mmacos-version-min=26.0"),
                     &cache_flag,
-                    "metal4",
-                    &out_dir.join(&m4_name),
-                )?;
-                println!("cargo:rustc-cfg=has_metal4_metallib");
-                metal4_file = Some(m4_name);
-            }
+                ) {
+                    let m4_name = format!("{}_metal4.metallib", config.library_name);
+                    build_metallib(
+                        config,
+                        apple_target,
+                        &shader_files,
+                        &include_dirs,
+                        &out_dir,
+                        "-std=metal4.0",
+                        Some("-mmacos-version-min=26.0"),
+                        &cache_flag,
+                        "metal4",
+                        &out_dir.join(&m4_name),
+                    )?;
+                    println!("cargo:rustc-cfg=has_metal4_metallib");
+                    metal4_file = Some(m4_name);
+                }
 
-            if !skip_metal41
-                && probe_metal_flags(
-                    config,
-                    "-std=metal4.1",
-                    Some("-mmacos-version-min=27.0"),
-                    &cache_flag,
-                )
-            {
-                let m41_name = format!("{}_metal41.metallib", config.library_name);
-                build_metallib(
-                    config,
-                    &shader_files,
-                    &include_dirs,
-                    &out_dir,
-                    "-std=metal4.1",
-                    Some("-mmacos-version-min=27.0"),
-                    &cache_flag,
-                    "metal41",
-                    &out_dir.join(&m41_name),
-                )?;
-                println!("cargo:rustc-cfg=has_metal41_metallib");
-                metal41_file = Some(m41_name);
+                if !skip_metal41
+                    && probe_metal_flags(
+                        config,
+                        apple_target,
+                        "-std=metal4.1",
+                        Some("-mmacos-version-min=27.0"),
+                        &cache_flag,
+                    )
+                {
+                    let m41_name = format!("{}_metal41.metallib", config.library_name);
+                    build_metallib(
+                        config,
+                        apple_target,
+                        &shader_files,
+                        &include_dirs,
+                        &out_dir,
+                        "-std=metal4.1",
+                        Some("-mmacos-version-min=27.0"),
+                        &cache_flag,
+                        "metal41",
+                        &out_dir.join(&m41_name),
+                    )?;
+                    println!("cargo:rustc-cfg=has_metal41_metallib");
+                    metal41_file = Some(m41_name);
+                }
             }
         }
     }
@@ -396,7 +454,48 @@ pub fn compile_shaders(config: &MetalBuildConfig) -> Result<BuildOutput, BuildEr
     })
 }
 
-fn discover_sources(shaders_dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), BuildError> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AppleMetalTarget {
+    MacOs,
+    IosDevice,
+    IosSimulator,
+}
+
+impl AppleMetalTarget {
+    fn from_cfg(target_os: &str, target_abi: &str) -> Option<Self> {
+        match target_os {
+            "macos" => Some(Self::MacOs),
+            "ios" if target_abi == "sim" => Some(Self::IosSimulator),
+            "ios" => Some(Self::IosDevice),
+            _ => None,
+        }
+    }
+
+    const fn is_ios(self) -> bool {
+        matches!(self, Self::IosDevice | Self::IosSimulator)
+    }
+
+    const fn xcrun_sdk(self) -> Option<&'static str> {
+        match self {
+            Self::MacOs => None,
+            Self::IosDevice => Some("iphoneos"),
+            Self::IosSimulator => Some("iphonesimulator"),
+        }
+    }
+
+    const fn ios_min_os_flag(self) -> Option<&'static str> {
+        match self {
+            Self::MacOs => None,
+            Self::IosDevice => Some("-mios-version-min=17.0"),
+            Self::IosSimulator => Some("-miphonesimulator-version-min=17.0"),
+        }
+    }
+}
+
+fn discover_sources(
+    shaders_dir: &Path,
+    include_files: Option<&[String]>,
+) -> Result<(Vec<PathBuf>, Vec<PathBuf>), BuildError> {
     let entries = fs::read_dir(shaders_dir).map_err(|e| {
         BuildError(format!(
             "failed to read shaders directory {}: {e}",
@@ -415,21 +514,53 @@ fn discover_sources(shaders_dir: &Path) -> Result<(Vec<PathBuf>, Vec<PathBuf>), 
     }
     shaders.sort();
     headers.sort();
+
+    if let Some(allowlist) = include_files {
+        let mut selected = Vec::with_capacity(allowlist.len());
+        let mut seen = std::collections::BTreeSet::new();
+        for name in allowlist {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            let candidate = shaders_dir.join(name);
+            if !candidate.is_file() {
+                return Err(BuildError(format!(
+                    "allowlisted shader `{name}` not found in {}",
+                    shaders_dir.display()
+                )));
+            }
+            if candidate.extension().and_then(OsStr::to_str) != Some("metal") {
+                return Err(BuildError(format!(
+                    "allowlisted shader `{name}` must have a `.metal` extension"
+                )));
+            }
+            selected.push(candidate);
+        }
+        selected.sort();
+        shaders = selected;
+    }
+
     Ok((shaders, headers))
 }
 
 #[derive(Debug, Clone)]
 enum ResolvedTool {
     Direct(String),
-    Xcrun(&'static str),
+    Xcrun {
+        sdk: Option<&'static str>,
+        tool: &'static str,
+    },
 }
 
 impl ResolvedTool {
     fn command(&self) -> Command {
         match self {
             Self::Direct(bin) => Command::new(bin),
-            Self::Xcrun(tool) => {
+            Self::Xcrun { sdk, tool } => {
                 let mut cmd = Command::new("xcrun");
+                if let Some(sdk_name) = sdk {
+                    cmd.args(["-sdk", sdk_name]);
+                }
                 cmd.arg(tool);
                 cmd
             }
@@ -440,6 +571,7 @@ impl ResolvedTool {
 fn resolve_tool(
     custom_env: Option<&str>,
     global_env: &str,
+    apple_target: AppleMetalTarget,
     xcrun_tool: &'static str,
 ) -> ResolvedTool {
     if let Some(env_var) = custom_env {
@@ -456,20 +588,34 @@ fn resolve_tool(
     {
         return ResolvedTool::Direct(bin.trim().to_owned());
     }
-    ResolvedTool::Xcrun(xcrun_tool)
+    ResolvedTool::Xcrun {
+        sdk: apple_target.xcrun_sdk(),
+        tool: xcrun_tool,
+    }
 }
 
-fn tool_command(custom_env: Option<&str>, global_env: &str, xcrun_tool: &'static str) -> Command {
-    resolve_tool(custom_env, global_env, xcrun_tool).command()
+fn tool_command(
+    custom_env: Option<&str>,
+    global_env: &str,
+    apple_target: AppleMetalTarget,
+    xcrun_tool: &'static str,
+) -> Command {
+    resolve_tool(custom_env, global_env, apple_target, xcrun_tool).command()
 }
 
 fn probe_metal_flags(
     config: &MetalBuildConfig,
+    apple_target: AppleMetalTarget,
     std_flag: &str,
     min_os_flag: Option<&str>,
     cache_flag: &str,
 ) -> bool {
-    let mut cmd = tool_command(config.metal_bin_env.as_deref(), "TENSA_METAL_BIN", "metal");
+    let mut cmd = tool_command(
+        config.metal_bin_env.as_deref(),
+        "TENSA_METAL_BIN",
+        apple_target,
+        "metal",
+    );
     cmd.arg(std_flag);
     if let Some(os) = min_os_flag {
         cmd.arg(os);
@@ -485,6 +631,7 @@ fn probe_metal_flags(
 #[allow(clippy::too_many_arguments)]
 fn build_metallib(
     config: &MetalBuildConfig,
+    apple_target: AppleMetalTarget,
     shader_files: &[PathBuf],
     include_dirs: &[PathBuf],
     out_dir: &Path,
@@ -494,7 +641,12 @@ fn build_metallib(
     suffix: &str,
     metallib_path: &Path,
 ) -> Result<(), BuildError> {
-    let metal_tool = resolve_tool(config.metal_bin_env.as_deref(), "TENSA_METAL_BIN", "metal");
+    let metal_tool = resolve_tool(
+        config.metal_bin_env.as_deref(),
+        "TENSA_METAL_BIN",
+        apple_target,
+        "metal",
+    );
     let mut jobs = Vec::with_capacity(shader_files.len());
     let mut air_files = Vec::with_capacity(shader_files.len());
     for shader in shader_files {
@@ -575,6 +727,7 @@ fn build_metallib(
     let status = tool_command(
         config.metallib_bin_env.as_deref(),
         "TENSA_METALLIB_BIN",
+        apple_target,
         "metallib",
     )
     .args(&air_files)
@@ -622,4 +775,127 @@ fn compile_metal_to_air(
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apple_target_maps_macos_ios_device_and_simulator() {
+        assert_eq!(
+            AppleMetalTarget::from_cfg("macos", ""),
+            Some(AppleMetalTarget::MacOs)
+        );
+        assert_eq!(AppleMetalTarget::MacOs.xcrun_sdk(), None);
+        assert!(!AppleMetalTarget::MacOs.is_ios());
+
+        assert_eq!(
+            AppleMetalTarget::from_cfg("ios", ""),
+            Some(AppleMetalTarget::IosDevice)
+        );
+        assert_eq!(AppleMetalTarget::IosDevice.xcrun_sdk(), Some("iphoneos"));
+        assert_eq!(
+            AppleMetalTarget::IosDevice.ios_min_os_flag(),
+            Some("-mios-version-min=17.0")
+        );
+
+        assert_eq!(
+            AppleMetalTarget::from_cfg("ios", "sim"),
+            Some(AppleMetalTarget::IosSimulator)
+        );
+        assert_eq!(
+            AppleMetalTarget::IosSimulator.xcrun_sdk(),
+            Some("iphonesimulator")
+        );
+        assert_eq!(
+            AppleMetalTarget::IosSimulator.ios_min_os_flag(),
+            Some("-miphonesimulator-version-min=17.0")
+        );
+
+        assert_eq!(AppleMetalTarget::from_cfg("linux", ""), None);
+    }
+
+    #[test]
+    fn discover_sources_respects_include_files_allowlist_and_errors_on_missing() {
+        let tmp = env::temp_dir().join(format!("tensa_metal_build_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("create temp shader dir");
+        fs::write(tmp.join("a.metal"), "// a").expect("write a.metal");
+        fs::write(tmp.join("b.metal"), "// b").expect("write b.metal");
+        fs::write(tmp.join("common.h"), "// h").expect("write common.h");
+
+        let (all_shaders, headers) = discover_sources(&tmp, None).expect("discover all");
+        assert_eq!(all_shaders.len(), 2);
+        assert_eq!(headers.len(), 1);
+
+        let allow = vec!["b.metal".to_owned(), "b.metal".to_owned()];
+        let (subset, subset_headers) =
+            discover_sources(&tmp, Some(&allow)).expect("discover subset");
+        assert_eq!(subset, vec![tmp.join("b.metal")]);
+        assert_eq!(subset_headers, vec![tmp.join("common.h")]);
+
+        let missing = vec!["nope.metal".to_owned()];
+        assert!(discover_sources(&tmp, Some(&missing)).is_err());
+
+        let non_metal = vec!["common.h".to_owned()];
+        assert!(discover_sources(&tmp, Some(&non_metal)).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn build_metallib_compiles_for_ios_device_sdk_when_installed() {
+        // Verify real `xcrun -sdk iphoneos metal -std=metal3.1 -mios-version-min=17.0` + `metallib`
+        // execution whenever the iOS SDK is available on the host.
+        let sdk_ok = Command::new("xcrun")
+            .args(["--sdk", "iphoneos", "--show-sdk-path"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success());
+        if !sdk_ok {
+            return;
+        }
+        let tmp =
+            env::temp_dir().join(format!("tensa_metal_build_ios_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let shaders = tmp.join("shaders");
+        let out_dir = tmp.join("out");
+        fs::create_dir_all(&shaders).expect("create shaders dir");
+        fs::create_dir_all(&out_dir).expect("create out dir");
+        let shader_path = shaders.join("noop.metal");
+        fs::write(
+            &shader_path,
+            "#include <metal_stdlib>\nusing namespace metal;\nkernel void noop(device float* x \
+             [[buffer(0)]], uint gid [[thread_position_in_grid]]) { x[gid] = x[gid]; }\n",
+        )
+        .expect("write noop.metal");
+
+        let cfg = MetalBuildConfig::new("ios_noop", ShaderTiers::Metal3And4)
+            .shaders_dir(&shaders)
+            .include_files(["noop.metal"]);
+        let metallib_path = out_dir.join("ios_noop_metal3.metallib");
+        build_metallib(
+            &cfg,
+            AppleMetalTarget::IosDevice,
+            &[shader_path],
+            &[shaders],
+            &out_dir,
+            "-std=metal3.1",
+            AppleMetalTarget::IosDevice.ios_min_os_flag(),
+            "",
+            "ios_metal3",
+            &metallib_path,
+        )
+        .expect("compile iOS Metal 3.1 metallib");
+        assert!(
+            fs::metadata(&metallib_path)
+                .expect("metallib metadata")
+                .len()
+                > 0
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

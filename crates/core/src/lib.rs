@@ -16,6 +16,7 @@ pub mod model_runtime;
 pub mod pod;
 pub mod quant;
 pub mod types;
+pub mod weight_arena;
 pub mod weights;
 
 pub use arena::{ARENA_ALIGN, ArenaSlot, ScratchArena};
@@ -41,4 +42,5 @@ pub use types::{
     Axis, ByteSize, DomainValidationError, Epsilon, LearningRate, NonZeroDim, Probability, Seed,
     StepCount, TrainPhase, WeightDecay,
 };
+pub use weight_arena::{ArenaWeightSpan, UnifiedArenaBuilder};
 pub use weights::{SafetensorsRepo, ShardTensorMeta};
