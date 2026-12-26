@@ -123,6 +123,8 @@ enum Cmd {
         log_every: usize,
         #[arg(long, default_value_t = 1000)]
         save_every: usize,
+        #[arg(long)]
+        id_prefixes: Option<String>,
         #[arg(long, default_value_t = 42)]
         seed: u64,
     },
@@ -426,6 +428,7 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
             val_fraction,
             log_every,
             save_every,
+            id_prefixes,
             seed,
         } => {
             let p_cfg = match pred_cfg {
@@ -436,6 +439,15 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
                 Some(p) => VocoderConfig::from_json_file(&p)?,
                 None => VocoderConfig::default(),
             };
+            let prefixes: Vec<String> = id_prefixes
+                .map(|s| {
+                    s.split(',')
+                        .map(str::trim)
+                        .filter(|p| !p.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
             run_stage(
                 dev,
                 &StageRunArgs {
@@ -473,6 +485,7 @@ fn dispatch_on<B: PrimBackend + TrainBackend>(dev: &Device<B>, cmd: Cmd) -> anyh
                     val_fraction,
                     log_every,
                     save_every,
+                    id_prefixes: prefixes,
                     seed,
                 },
             )?;

@@ -110,6 +110,8 @@ pub struct StageRunArgs {
     pub log_every: usize,
     /// Checkpoint & eval interval in steps.
     pub save_every: usize,
+    /// Optional comma-separated clip ID prefixes to filter training pool (e.g. high-quality cooldown).
+    pub id_prefixes: Vec<String>,
     /// RNG seed.
     pub seed: u64,
 }
@@ -175,21 +177,47 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
 
     let use_vocos24k = args.vocos24k_ckpt.is_some();
 
+    let base_pool: Vec<usize> = if args.id_prefixes.is_empty() {
+        train_pool.clone()
+    } else {
+        let matched: Vec<usize> = train_pool
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let id = &ds.clips[i].id;
+                args.id_prefixes.iter().any(|p| id.starts_with(p))
+            })
+            .collect();
+        if matched.is_empty() {
+            return Err(ChotuError::Invalid(format!(
+                "no training clips matched --id-prefixes {:?}",
+                args.id_prefixes
+            )));
+        }
+        tracing::info!(
+            "filtered train_pool by --id-prefixes {:?}: {} -> {} weighted rows",
+            args.id_prefixes,
+            train_pool.len(),
+            matched.len()
+        );
+        matched
+    };
+
     // Filter eligible clips for vocoder/E2E crops
     let active_pool: Vec<usize> = if use_vocos24k && (args.stage == 2 || args.stage == 3 || args.stage == 4) {
         let min_wav = (args.crop_frames.saturating_sub(1)) * VOCOS_HOP + 1024;
-        let filtered: Vec<usize> = train_pool
+        let filtered: Vec<usize> = base_pool
             .iter()
             .copied()
             .filter(|&i| ds.clips[i].wav_i16.len() >= min_wav)
             .collect();
         if filtered.is_empty() {
-            train_pool.clone()
+            base_pool.clone()
         } else {
             filtered
         }
     } else if !use_vocos24k && (args.stage == 0 || args.stage == 3) {
-        let filtered: Vec<usize> = train_pool
+        let filtered: Vec<usize> = base_pool
             .iter()
             .copied()
             .filter(|&i| {
@@ -198,12 +226,12 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
             })
             .collect();
         if filtered.is_empty() {
-            train_pool.clone()
+            base_pool.clone()
         } else {
             filtered
         }
     } else {
-        train_pool.clone()
+        base_pool.clone()
     };
 
     let mut pred_cfg = args.pred_cfg.clone();
