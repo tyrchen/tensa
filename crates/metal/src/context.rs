@@ -927,6 +927,21 @@ impl Backend for MetalContext {
         MetalBuffer::from_slice(&self.device, data, tracker)
     }
 
+    fn write_device_slice<T: Copy>(&self, buf: &mut MetalBuffer, data: &[T]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if buf.placement() == Placement::Host {
+            return buf.write_slice(data);
+        }
+        let len_bytes = std::mem::size_of_val(data);
+        // SAFETY: `T: Copy` has a valid byte representation of `len_bytes` bytes borrowed for the
+        // duration of `write_device_bytes_at`.
+        #[allow(unsafe_code)]
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), len_bytes) };
+        self.write_device_bytes_at(buf, 0, bytes)
+    }
+
     fn write_device_bytes_at(
         &self,
         buf: &mut MetalBuffer,

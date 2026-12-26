@@ -29,12 +29,23 @@ use crate::{
 /// Implements [`tensa_nn::Module`] so all imported trainable parameters plug directly into
 /// `tensa_optim` optimizers (`AdamW`, `Muon`, `Sgd`, `Ema`, `Lbfgs`), gradient clipping, and
 /// Safetensors checkpoint export.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ImportedModule<B: PrimBackend> {
     program: ExportedProgram,
     params: BTreeMap<String, Parameter<B>>,
     buffers: BTreeMap<String, Tensor<B>>,
     training: Arc<AtomicBool>,
+}
+
+impl<B: PrimBackend> Clone for ImportedModule<B> {
+    fn clone(&self) -> Self {
+        Self {
+            program: self.program.clone(),
+            params: self.params.clone(),
+            buffers: self.buffers.clone(),
+            training: Arc::clone(&self.training),
+        }
+    }
 }
 
 impl<B: PrimBackend> ImportedModule<B> {

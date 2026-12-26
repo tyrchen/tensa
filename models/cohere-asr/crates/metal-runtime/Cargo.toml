@@ -29,5 +29,9 @@ tensa-metal.workspace = true
 [target.'cfg(target_os = "macos")'.build-dependencies]
 tensa-metal-build.workspace = true
 
+[dev-dependencies]
+serde_json.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

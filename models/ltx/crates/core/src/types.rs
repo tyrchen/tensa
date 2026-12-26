@@ -105,6 +105,11 @@ impl VideoLatentShape {
                 "video batch, frames, height, and width must be non-zero".to_owned(),
             ));
         }
+        if scale.time == 0 || scale.height == 0 || scale.width == 0 {
+            return Err(LtfxError::InvalidShape(
+                "spatio-temporal scale factors must be non-zero".to_owned(),
+            ));
+        }
         if !(pixel_frames - 1).is_multiple_of(scale.time) {
             return Err(LtfxError::InvalidShape(format!(
                 "pixel_frames ({pixel_frames}) must satisfy (frames - 1) % {} == 0 (e.g. 97, 121)",

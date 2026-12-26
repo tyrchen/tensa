@@ -4741,8 +4741,7 @@ fn run_data_inspect(args: DataInspectArgs) -> Result<()> {
             .drop_truncated
             .then_some((args.max_seq_len, model_dir.as_path()));
         let summary = clean_sft_dataset_to_jsonl(&data_path, fix_out, len_filter)?;
-        writeln!(
-            out,
+        let msg = format!(
             "\nCleaned JSONL -> {} (kept {}/{}, removed {} duplicate + {} malformed + {} overlong)",
             fix_out.display(),
             summary.kept_rows,
@@ -4750,7 +4749,13 @@ fn run_data_inspect(args: DataInspectArgs) -> Result<()> {
             summary.removed_duplicates,
             summary.removed_malformed,
             summary.removed_truncated,
-        )?;
+        );
+        if args.json {
+            let mut err = io::stderr().lock();
+            writeln!(err, "{msg}")?;
+        } else {
+            writeln!(out, "{msg}")?;
+        }
     }
     Ok(())
 }

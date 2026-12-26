@@ -215,6 +215,44 @@ TENSA_KERNEL topp_sample_bf16(
     }
     __syncthreads();
 
+    const uint initial_count = s_count;
+    __syncthreads();
+    if (initial_count > 256u) {
+        float lo = threshold;
+        float hi = max_l;
+        for (uint iter = 0u; iter < 10u; ++iter) {
+            const float mid = 0.5f * (lo + hi);
+            if (tid == 0u) s_count = 0u;
+            __syncthreads();
+            for (uint i = tid; i < p.vocab_size; i += 256u) {
+                if (bf16_to_f32(__ldg(logits + i)) >= mid) {
+                    atomicAdd(&s_count, 1u);
+                }
+            }
+            __syncthreads();
+            const uint cnt = s_count;
+            __syncthreads();
+            if (cnt > 256u) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        if (tid == 0u) s_count = 0u;
+        __syncthreads();
+        for (uint i = tid; i < p.vocab_size; i += 256u) {
+            const float lv = bf16_to_f32(__ldg(logits + i));
+            if (lv >= hi) {
+                const uint slot = atomicAdd(&s_count, 1u);
+                if (slot < 256u) {
+                    s_cand_p[slot] = expf((lv - max_l) * inv_t);
+                    s_cand_id[slot] = i;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
     if (tid == 0u) {
         const uint n = min(s_count, 256u);
         if (n == 0u) {

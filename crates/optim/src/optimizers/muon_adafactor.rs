@@ -201,11 +201,12 @@ impl<B: PrimBackend> Optimizer<B> for Adafactor<B> {
                         ),
                         _ => (r_new_in, c_new_in),
                     };
-                    let r_mean = r.mean_all()?.item_f32()?.max(1e-12);
+                    let r_mean = r.mean_all()?.item_f32()?.max(self.eps1);
                     let v_est = r
                         .div_scalar(r_mean)?
                         .unsqueeze(1)?
                         .mul(&c.unsqueeze(0)?)?
+                        .add_scalar(self.eps1)?
                         .reshape(p.shape().clone())?;
                     self.states[gi][pi] = Some(AdafactorState::Factored { r, c });
                     g.mul(&v_est.rsqrt()?)?

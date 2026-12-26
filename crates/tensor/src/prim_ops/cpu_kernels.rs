@@ -128,6 +128,12 @@ pub(crate) fn fast_exp_f32(x: f32) -> f32 {
     const LOG2E: f32 = std::f32::consts::LOG2_E;
     const LN2_HI: f32 = 0.693_145_75;
     const LN2_LO: f32 = 1.428_606_8e-6;
+    if x.is_nan() {
+        return f32::NAN;
+    }
+    if x <= -88.722_84 {
+        return 0.0;
+    }
     let xc = x.clamp(-87.3, 88.3);
     let kf = (xc * LOG2E).round();
     let r = kf.mul_add(-LN2_LO, kf.mul_add(-LN2_HI, xc));
@@ -670,9 +676,9 @@ fn cpu_softmax_f32(args: &CpuDispatchArgs<'_>) -> tensa_core::Result<()> {
             for &v in in_row {
                 rsum += fast_exp_f32(v - rmax);
             }
-            let lse = rmax + rsum.ln();
+            let log_sum = rsum.ln();
             for (o, &v) in out_row.iter_mut().zip(in_row) {
-                *o = v - lse;
+                *o = (v - rmax) - log_sum;
             }
         } else {
             let mut rsum = 0.0_f32;

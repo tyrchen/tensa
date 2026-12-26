@@ -56,11 +56,13 @@ pub fn spec_augment_mask(
     freq_mask: (usize, usize),
 ) {
     let (t0, t_len) = time_mask;
-    for t in t0..(t0 + t_len).min(frames) {
+    let t0 = t0.min(frames);
+    for t in t0..t0.saturating_add(t_len).min(frames) {
         spec[t * freq_bins..(t + 1) * freq_bins].fill(0.0);
     }
     let (f0, f_len) = freq_mask;
-    let f1 = (f0 + f_len).min(freq_bins);
+    let f0 = f0.min(freq_bins);
+    let f1 = f0.saturating_add(f_len).min(freq_bins);
     for t in 0..frames {
         spec[t * freq_bins + f0..t * freq_bins + f1].fill(0.0);
     }

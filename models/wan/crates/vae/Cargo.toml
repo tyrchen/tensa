@@ -20,5 +20,9 @@ tensa-core.workspace = true
 tracing.workspace = true
 wan-core.workspace = true
 
+[dev-dependencies]
+safetensors.workspace = true
+tempfile.workspace = true
+
 [lints]
 workspace = true

@@ -292,6 +292,29 @@ pub fn ctc_loss<B: PrimBackend>(
         )));
     }
     let (batch, t_len, vocab) = (logits.dims()[0], logits.dims()[1], logits.dims()[2]);
+    if t_len == 0 || vocab == 0 || blank_id >= vocab {
+        return Err(OptimError::InvalidConfig(format!(
+            "ctc_loss requires T > 0, V > 0, and blank_id ({blank_id}) < V ({vocab}), got \
+             T={t_len}"
+        )));
+    }
+    for (b, tgt) in targets.iter().enumerate() {
+        for &tok in *tgt {
+            if tok >= vocab {
+                return Err(OptimError::InvalidConfig(format!(
+                    "ctc_loss target[{b}] token {tok} out of bounds for vocab {vocab}"
+                )));
+            }
+        }
+        let min_frames = tgt.len() + tgt.windows(2).filter(|w| w[0] == w[1]).count();
+        if t_len < min_frames {
+            return Err(OptimError::InvalidConfig(format!(
+                "ctc_loss target[{b}] requires at least {min_frames} frames (target_len={}), but \
+                 T={t_len}",
+                tgt.len()
+            )));
+        }
+    }
     let log_probs_t = logits.data().log_softmax(-1)?;
     let lp_h = log_probs_t.to_vec_f32()?;
 

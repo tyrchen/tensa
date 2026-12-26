@@ -585,8 +585,24 @@ impl<B: PrimBackend> Tensor<B> {
         is_causal: bool,
         scale: f32,
     ) -> Result<(Self, Self)> {
+        if q.rank() != 4 || k.rank() != 4 || v.rank() != 4 {
+            return Err(TensorError::Shape(format!(
+                "sdpa_fwd expects 4D [B, H, S, D] inputs, got q={:?}, k={:?}, v={:?}",
+                q.dims(),
+                k.dims(),
+                v.dims()
+            )));
+        }
         let (b, h_q, s_q, d) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
         let (h_kv, s_kv) = (k.dims()[1], k.dims()[2]);
+        if k.dims()[0] != b || k.dims()[3] != d || v.dims() != [b, h_kv, s_kv, d] {
+            return Err(TensorError::Shape(format!(
+                "sdpa_fwd shape mismatch: q={:?}, k={:?}, v={:?}",
+                q.dims(),
+                k.dims(),
+                v.dims()
+            )));
+        }
         let q_c = q.contiguous()?;
         let k_c = k.contiguous()?;
         let v_c = v.contiguous()?;
@@ -759,8 +775,26 @@ impl<B: PrimBackend> Tensor<B> {
         shift_off: usize,
         scale_off: usize,
     ) -> Result<Self> {
+        if self.rank() != 3 || mod_all.rank() != 2 {
+            return Err(TensorError::Shape(format!(
+                "adaln_mod_fwd expects 3D x and 2D mod_all, got x={:?}, mod_all={:?}",
+                self.dims(),
+                mod_all.dims()
+            )));
+        }
         let (b, s, d) = (self.dims()[0], self.dims()[1], self.dims()[2]);
         let ms = mod_all.dims()[1];
+        if mod_all.dims()[0] != b
+            || shift_off.checked_add(d).is_none_or(|end| end > ms)
+            || scale_off.checked_add(d).is_none_or(|end| end > ms)
+        {
+            return Err(TensorError::Shape(format!(
+                "adaln_mod_fwd incompatible mod_all {:?} for x {:?} (shift_off={shift_off}, \
+                 scale_off={scale_off})",
+                mod_all.dims(),
+                self.dims()
+            )));
+        }
         let x_c = self.contiguous()?;
         let m_c = mod_all.contiguous()?;
         let y = Self::alloc_uninit(&self.device, [b, s, d], DType::F32)?;
@@ -845,8 +879,27 @@ impl<B: PrimBackend> Tensor<B> {
     /// # Errors
     /// Propagates shape/execution errors.
     pub fn gate_add_fwd(&self, x: &Self, mod_all: &Self, gate_off: usize) -> Result<Self> {
+        if self.rank() != 3 || x.rank() != 3 || mod_all.rank() != 2 {
+            return Err(TensorError::Shape(format!(
+                "gate_add_fwd expects 3D res/x and 2D mod_all, got res={:?}, x={:?}, mod_all={:?}",
+                self.dims(),
+                x.dims(),
+                mod_all.dims()
+            )));
+        }
         let (b, s, d) = (self.dims()[0], self.dims()[1], self.dims()[2]);
         let ms = mod_all.dims()[1];
+        if x.dims() != self.dims()
+            || mod_all.dims()[0] != b
+            || gate_off.checked_add(d).is_none_or(|end| end > ms)
+        {
+            return Err(TensorError::Shape(format!(
+                "gate_add_fwd shape mismatch: res={:?}, x={:?}, mod_all={:?}, gate_off={gate_off}",
+                self.dims(),
+                x.dims(),
+                mod_all.dims()
+            )));
+        }
         let r_c = self.contiguous()?;
         let x_c = x.contiguous()?;
         let m_c = mod_all.contiguous()?;

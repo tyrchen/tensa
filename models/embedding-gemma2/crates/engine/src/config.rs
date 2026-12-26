@@ -205,7 +205,7 @@ impl EmbeddingGemma2TextConfig {
                     self.num_attention_heads
                 )));
             }
-            if !hd.is_multiple_of(128) || hd > 512 {
+            if hd == 0 || !hd.is_multiple_of(128) || hd > 512 {
                 return Err(EmbeddingGemma2Error::InvalidConfig(format!(
                     "layer {l}: head_dim ({hd}) must be a multiple of 128 in 128..=512"
                 )));

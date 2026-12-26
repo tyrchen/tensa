@@ -7,7 +7,7 @@
 
 use std::{collections::HashMap, fs, path::Path, sync::LazyLock};
 
-use config::{Config, File, FileFormat};
+use config::{ConfigError, FileFormat, Format};
 use regex::{Captures, Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
@@ -122,18 +122,22 @@ impl TextNormalizer {
         if yaml_str.trim().is_empty() {
             return Ok(());
         }
-        let cfg = Config::builder()
-            .add_source(File::from_str(yaml_str, FileFormat::Yaml))
-            .build()
-            .map_err(|err| IndexTtsError::Config {
-                message: format!("failed to parse glossary YAML: {err}"),
-                source: Some(err),
-            })?;
-        let map: HashMap<String, GlossaryEntry> =
-            cfg.try_deserialize().map_err(|err| IndexTtsError::Config {
-                message: format!("failed to deserialize glossary entries: {err}"),
-                source: Some(err),
-            })?;
+        let raw_map = FileFormat::Yaml.parse(None, yaml_str).map_err(|err| {
+            let cfg_err = ConfigError::Foreign(err);
+            IndexTtsError::Config {
+                message: format!("failed to parse glossary YAML: {cfg_err}"),
+                source: Some(cfg_err),
+            }
+        })?;
+        let mut map = HashMap::with_capacity(raw_map.len());
+        for (term, val) in raw_map {
+            let entry: GlossaryEntry =
+                val.try_deserialize().map_err(|err| IndexTtsError::Config {
+                    message: format!("failed to deserialize glossary entry `{term}`: {err}"),
+                    source: Some(err),
+                })?;
+            map.insert(term, entry);
+        }
         self.glossary = map;
         Ok(())
     }
