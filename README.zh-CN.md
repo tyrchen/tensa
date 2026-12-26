@@ -89,8 +89,8 @@ tensa eval --model qwen3-1.7b --data test.parquet --adapter v1=./alpaca-lora --m
 
 ```text
 tensa/
-├── crates/   # core, cpu, metal, metal-build, cuda, ops, tensor, autograd, graph, nn, optim, data, lm-train, vision-train, import, runtime, server, tensa
-├── models/   # qwen4, gemma4, fish-realtime, strands-decider, cohere-asr, voxcpm, index-tts, ace-music, ltx, wan, flux-schnell, unlimited-svg
+├── crates/   # core, cpu, metal, metal-build, cuda, ops, tensor, autograd, graph, nn, optim, data, audio-train, lm-train, vision-train, import, runtime, server (纯宿主内核), server-builtins, tensa
+├── models/   # qwen4, qwen3, qwen3-asr, gemma4, embedding-gemma2, fish-realtime, strands-decider, cohere-asr, voxcpm, index-tts, ace-music, ltx, wan, flux-schnell, unlimited-svg（全部统一为 tensa-* 单包）
 ├── apps/     # cli (`tensa` 单二进制), studio (内置 React 19 UI), studio-native (可选 macOS 原生客户端)
 └── docs/     # 专题指南与在线文档站点
 ```

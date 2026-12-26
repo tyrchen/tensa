@@ -2,6 +2,28 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.13.0] - 2026-12-26
+
+Major architectural release inverting `tensa-server` into a zero-model-dependency pure plugin host kernel (publishing `tensa-server` as the 21st public platform crate on crates.io), consolidating all fragmented model families into unified `tensa-*` crates (reducing the workspace from **67 → 42 crates**), and unifying all workspace crates onto `version.workspace = true` (`clade:RFC-157`, `clade:DES-522`).
+
+### Changed — Pure-Host `tensa-server` Kernel & `tensa-server-builtins`
+- **Zero-Model `tensa-server` (`crates/server`)**:
+  - Removed all `models/*` dependencies from `tensa-server`; `tensa-server` now depends solely on the published core platform crates (`tensa`, `tensa-core`, `tensa-runtime`) and exposes `default = []` + `cuda = ["tensa/cuda"]`.
+  - Added strongly-typed host extension & adapter contracts (`crates/server/src/host/adapter.rs`, `crates/server/src/host/security.rs`): `ModelAdapter`, `CapabilityGroup`, `HostRegistrationContext`, `AdapterRegistration`, `ChatBackend`, `ChatBackendRegistration`, `SpeechBackend`, `RequestGuard`, `MetricsSource`, `HealthContributor`, `ShutdownHook` (LIFO drain + rollback on registration failure), `CheckpointDetector` (pluggable `HfCache` discovery), `HostAuthPolicy`, and `HostRateLimitPolicy`.
+  - Added `tensa-server` to `make publish-crates` and `make check-crate-metadata` (**21 published platform crates**), verified with standalone `cargo package -p tensa-server --locked`.
+- **Workspace-Only Built-In Adapters (`crates/server-builtins`, `publish = false`)**:
+  - Relocated all 11 built-in model adapters, HTTP/SSE/WebSocket routers, offline discovery detectors, `/v1/train/sessions/*` training routes, and model integration tests into `tensa-server-builtins` consumed by `tensa-cli`.
+
+### Changed — Model Family Consolidation & Unified `tensa-*` Naming (67 → 42 Crates)
+- **Consolidated 9 Multi-Crate Model Families into Unified `tensa-*` Crates**:
+  - `tensa-ace-music` (6 → 1), `tensa-ltx` (6 → 1), `tensa-wan` (5 → 1), `tensa-fish-realtime` (4 → 1).
+  - `tensa-cohere-asr` (3 → 1), `tensa-index-tts` (3 → 1, eliminating the reverse `director` dev-dependency), `tensa-unlimited-svg` (3 → 1).
+  - `tensa-voxcpm` (`metal-runtime` + `core` → 1) + isolated `#![allow(unsafe_code)]` macOS AudioToolbox FFI crate `tensa-voxcpm-au-timepitch` (preserving root `#![forbid(unsafe_code)]` on `tensa-voxcpm`).
+  - `tensa-qwen4` (`core` + `tokenizer` + `engine` → 1) + shared `tensa-qwen4-backend` (reused by `tensa-fish-realtime`); workspace-only `qwen4-rs-conformance` & `qwen4-rs-reference` marked `publish = false`.
+- **Unified Remaining Model Crates to `tensa-*` & Workspace Versioning**:
+  - Renamed `gemma4-backbone` → `tensa-gemma4-backbone`, `gemma4-rs` → `tensa-gemma4`, `strands-decider` → `tensa-strands-decider`, `embedding-gemma2` → `tensa-embedding-gemma2`, and `flux-schnell-core` → `tensa-flux-schnell`.
+  - Unified all 42 workspace member crates onto `version.workspace = true`, marked internal crates (`tensa-cli`, `tensa-conformance`, `tensa-server-builtins`, `qwen4-rs-conformance`, `qwen4-rs-reference`) with `publish = false`, and synchronized `deny.toml`, `Makefile`, CI workflows, and `docs/guides/architecture.md`.
+
 ## [0.12.1] - 2026-12-26
 
 Patch release shrinking embedded Metal `.metallib` payloads by up to **87%** (**4.00 MiB → 519 KiB**) for Apple Silicon macOS 14+ / iOS 17+ FP16 inference consumers (`clade:DES-509`).

@@ -89,8 +89,8 @@ Or launch `tensa serve --open` and open **Fine-Tune Studio** for the guided 4-st
 
 ```text
 tensa/
-├── crates/   # core, cpu, metal, metal-build, cuda, ops, tensor, autograd, graph, nn, optim, data, lm-train, vision-train, import, runtime, server, tensa
-├── models/   # qwen4, gemma4, fish-realtime, strands-decider, cohere-asr, voxcpm, index-tts, ace-music, ltx, wan, flux-schnell, unlimited-svg
+├── crates/   # core, cpu, metal, metal-build, cuda, ops, tensor, autograd, graph, nn, optim, data, audio-train, lm-train, vision-train, import, runtime, server (pure host), server-builtins, tensa
+├── models/   # qwen4, qwen3, qwen3-asr, gemma4, embedding-gemma2, fish-realtime, strands-decider, cohere-asr, voxcpm, index-tts, ace-music, ltx, wan, flux-schnell, unlimited-svg (all unified tensa-* crates)
 ├── apps/     # cli (single `tensa` binary), studio (embedded React 19 UI), studio-native (optional macOS NSH client)
 └── docs/     # Documentation guides and web docs
 ```

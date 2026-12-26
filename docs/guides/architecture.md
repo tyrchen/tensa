@@ -55,7 +55,7 @@ tensa/
 
 ## Crate Dependency Graph
 
-The graph follows `cargo metadata --no-deps --format-version 1` at **v0.12.1**. Solid arrows point from a consumer to a Cargo dependency. The dotted arrow is a network connection. The diagram groups related crates and shows selected paths, including optional, target-specific and build dependencies.
+The graph follows `cargo metadata --no-deps --format-version 1` at **v0.13.0**. Solid arrows point from a consumer to a Cargo dependency. The dotted arrow is a network connection. The diagram groups related crates and shows selected paths, including optional, target-specific and build dependencies.
 
 ```text
 Applications & embedders
@@ -101,7 +101,7 @@ Each model family is consolidated into a single `tensa-*` crate (preserving only
 | `video` | LTX, Wan | `tensa-ltx` → `tensa-ops`, `tensa-wan` → `tensa-ops` |
 | `image` | FLUX.1 Schnell | `tensa-flux-schnell` → `tensa-core` |
 | `svg` | Unlimited-SVG | `tensa-unlimited-svg` → `tensa-ops` |
-| Standalone | Qwen3, Qwen3-ASR | `tensa-qwen3-asr` → `tensa-qwen3` → `tensa-ops`. Neither is a server adapter in v0.12.1. |
+| Standalone | Qwen3, Qwen3-ASR | `tensa-qwen3-asr` → `tensa-qwen3` → `tensa-ops`. Neither is a server adapter in v0.13.0. |
 
 `train` enables `hf_io` for Hugging Face transfers. `cuda` forwards CUDA support to the facade and enabled adapters. It does not enable every model.
 
