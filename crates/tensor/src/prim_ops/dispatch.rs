@@ -64,6 +64,12 @@ impl<B: Backend> PrimOps<B> {
             bmm_nax32_nt_bias_f32: lib.kernel("prim_bmm_nax32_nt_bias_f32").ok(),
             bmm_nax_nt_bias_gelu_f32: lib.kernel("prim_bmm_nax_nt_bias_gelu_f32").ok(),
             bmm_nax32_nt_bias_gelu_f32: lib.kernel("prim_bmm_nax32_nt_bias_gelu_f32").ok(),
+            bmm_nax_nt_bias_bf16_f32: lib.kernel("prim_bmm_nax_nt_bias_bf16_f32").ok(),
+            bmm_nax32_nt_bias_bf16_f32: lib.kernel("prim_bmm_nax32_nt_bias_bf16_f32").ok(),
+            bmm_nax_nt_bias_gelu_bf16_f32: lib.kernel("prim_bmm_nax_nt_bias_gelu_bf16_f32").ok(),
+            bmm_nax32_nt_bias_gelu_bf16_f32: lib
+                .kernel("prim_bmm_nax32_nt_bias_gelu_bf16_f32")
+                .ok(),
             bmm_nt_bias_f32: lib.kernel("prim_bmm_nt_bias_f32")?,
             bmm_nt_bias_gelu_f32: lib.kernel("prim_bmm_nt_bias_gelu_f32").ok(),
             bmm_strided_f32: lib.kernel("prim_bmm_strided_f32")?,

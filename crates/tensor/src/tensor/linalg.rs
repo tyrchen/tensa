@@ -232,6 +232,35 @@ impl<B: PrimBackend> Tensor<B> {
             )));
         }
         let orig_dtype = self.dtype;
+        // Native BF16 hardware fast path (Metal 4 NAX BF16 Tensor Core GEMM with FP32 accumulation)
+        if weight.dtype == DType::BF16 && self.device.prim_ops().has_bmm_nt_bias_bf16() {
+            let a_bf16 = if self.dtype == DType::BF16 {
+                self.contiguous()?
+            } else {
+                self.to_dtype(DType::BF16)?.contiguous()?
+            };
+            let b_bf16 = weight.contiguous()?;
+            let bias_c = if bias.dtype == DType::F32 {
+                bias.contiguous()?
+            } else {
+                bias.to_dtype(DType::F32)?.contiguous()?
+            };
+            let c = Self::alloc_uninit(&self.device, [m, n], DType::F32)?;
+            self.device.enqueue(QueuedPrim::BmmNtBiasBf16 {
+                a: Arc::clone(&a_bf16.storage),
+                b: Arc::clone(&b_bf16.storage),
+                bias: Arc::clone(&bias_c.storage),
+                c: Arc::clone(&c.storage),
+                m,
+                n,
+                k,
+            })?;
+            return if orig_dtype == DType::F32 {
+                Ok(c)
+            } else {
+                c.to_dtype(orig_dtype)
+            };
+        }
         let a_c = if self.dtype == DType::F32 {
             self.contiguous()?
         } else {
@@ -348,6 +377,28 @@ impl<B: PrimBackend> Tensor<B> {
                 "linear_nt_bias_gelu dim mismatch: [{m},{k}] @ [{n},{wk}]^T + [{}]",
                 bias.dims()[0]
             )));
+        }
+        if weight.dtype == DType::BF16
+            && self.dtype == DType::F32
+            && bias.dtype == DType::F32
+            && self.device.prim_ops().has_bmm_nt_bias_gelu_bf16()
+        {
+            let a_bf16 = self.to_dtype(DType::BF16)?.contiguous()?;
+            let b_bf16 = weight.contiguous()?;
+            let bias_c = bias.contiguous()?;
+            let pre = Self::alloc_uninit(&self.device, [m, n], DType::F32)?;
+            let act = Self::alloc_uninit(&self.device, [m, n], DType::F32)?;
+            self.device.enqueue(QueuedPrim::BmmNtBiasGeluBf16 {
+                a: Arc::clone(&a_bf16.storage),
+                b: Arc::clone(&b_bf16.storage),
+                bias: Arc::clone(&bias_c.storage),
+                pre: Arc::clone(&pre.storage),
+                act: Arc::clone(&act.storage),
+                m,
+                n,
+                k,
+            })?;
+            return Ok((pre, act));
         }
         if self.dtype != DType::F32
             || weight.dtype != DType::F32

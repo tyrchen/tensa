@@ -65,6 +65,28 @@ struct AdaLnParams {
     uint _pad1;
 };
 
+struct RopeBshdParams {
+    uint batch;
+    uint seq;
+    uint heads;
+    uint half_dim;
+    float sin_sign;
+    uint _pad0;
+    uint _pad1;
+    uint _pad2;
+};
+
+struct GroupedConv1dParams {
+    uint batch;
+    uint seq;
+    uint dim;
+    uint groups;
+    uint g_dim;
+    uint kernel_size;
+    uint pad;
+    uint act_mish;
+};
+
 __device__ __forceinline__ float tensa_warp_sum_f32(float v) {
     for (int offset = 16; offset > 0; offset >>= 1) {
         v += __shfl_xor_sync(0xFFFFFFFFu, v, offset);
@@ -896,4 +918,66 @@ TENSA_KERNEL prim_gate_add_bwd_dmod_f32(
             sm[0][cl] + sm[1][cl] + sm[2][cl] + sm[3][cl]
           + sm[4][cl] + sm[5][cl] + sm[6][cl] + sm[7][cl];
     }
+}
+
+TENSA_KERNEL prim_rope_interleaved_bshd_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* cos_tbl,
+    const float* sin_tbl,
+    float* y,
+    const RopeBshdParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total_pairs = static_cast<ulong>(p.batch) * p.seq * p.heads * p.half_dim;
+    if (static_cast<ulong>(gid) >= total_pairs) return;
+    const uint k = gid % p.half_dim;
+    const uint t = gid / p.half_dim;
+    const uint s = (t / p.heads) % p.seq;
+    const ulong cs_off = static_cast<ulong>(s) * p.half_dim + k;
+    const float c = __ldg(cos_tbl + cs_off);
+    const float sv = __ldg(sin_tbl + cs_off) * p.sin_sign;
+    const ulong x_off = static_cast<ulong>(gid) << 1;
+    const float x0 = __ldg(x + x_off);
+    const float x1 = __ldg(x + x_off + 1u);
+    y[x_off] = fmaf(-x1, sv, x0 * c);
+    y[x_off + 1u] = fmaf(x0, sv, x1 * c);
+}
+
+TENSA_KERNEL prim_grouped_conv1d_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* w,
+    const float* bias,
+    float* y,
+    const GroupedConv1dParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * p.seq * p.dim;
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint out_c = gid % p.dim;
+    const uint bt = gid / p.dim;
+    const uint t = bt % p.seq;
+    const uint b = bt / p.seq;
+    const uint grp = out_c / p.g_dim;
+    const uint c_base = grp * p.g_dim;
+
+    const float* x_batch = x + static_cast<ulong>(b) * p.seq * p.dim + c_base;
+    const float* w_out = w + static_cast<ulong>(out_c) * p.kernel_size * p.g_dim;
+
+    float acc = __ldg(bias + out_c);
+    for (uint k = 0u; k < p.kernel_size; ++k) {
+        const int tin = static_cast<int>(t) + static_cast<int>(k) - static_cast<int>(p.pad);
+        if (tin < 0 || static_cast<uint>(tin) >= p.seq) continue;
+        const float* xk = x_batch + static_cast<ulong>(tin) * p.dim;
+        const float* wk = w_out + static_cast<ulong>(k) * p.g_dim;
+        for (uint i = 0u; i < p.g_dim; ++i) {
+            acc = fmaf(__ldg(xk + i), __ldg(wk + i), acc);
+        }
+    }
+    if (p.act_mish != 0u) {
+        const float sp = fminf(fmaxf(acc, 0.0f) + logf(1.0f + expf(-fabsf(acc))), 20.0f);
+        acc = acc * tanhf(sp);
+    }
+    y[gid] = acc;
 }

@@ -574,3 +574,122 @@ fn test_should_cat_and_pad_zero_sync_across_axes_and_special_values() -> Result<
     }
     Ok(())
 }
+
+#[test]
+fn test_rope_interleaved_grouped_conv1d_and_bf16_linear_parity() -> anyhow::Result<()> {
+    let cpu_dev = Device::new(Arc::new(CpuContext::new()))?;
+
+    // 1. Fused interleaved RoPE [B, S, H, D] forward + exact orthogonal inverse
+    let (b, s, h, d) = (2usize, 7usize, 4usize, 16usize);
+    let half = d / 2;
+    let x_v: Vec<f32> = (0..(b * s * h * d))
+        .map(|i| ((i as f32) * 0.17).sin())
+        .collect();
+    let mut cos_v = Vec::with_capacity(s * half);
+    let mut sin_v = Vec::with_capacity(s * half);
+    for p in 0..s {
+        for k in 0..half {
+            let ang = (p as f32) * 0.3 / ((k + 1) as f32);
+            cos_v.push(ang.cos());
+            sin_v.push(ang.sin());
+        }
+    }
+    let cpu_x = Tensor::from_slice_f32(&cpu_dev, &x_v, [b, s, h, d])?;
+    let cpu_cos = Tensor::from_slice_f32(&cpu_dev, &cos_v, [s, half])?;
+    let cpu_sin = Tensor::from_slice_f32(&cpu_dev, &sin_v, [s, half])?;
+    let cpu_y = cpu_x.rope_interleaved_bshd(&cpu_cos, &cpu_sin, false)?;
+    let cpu_back = cpu_y.rope_interleaved_bshd(&cpu_cos, &cpu_sin, true)?;
+    let cpu_y_v = cpu_y.to_vec_f32()?;
+    for (a, bv) in x_v.iter().zip(cpu_back.to_vec_f32()?.iter()) {
+        assert!((a - bv).abs() < 1e-5, "RoPE inverse mismatch: {a} vs {bv}");
+    }
+
+    // 2. Fused grouped_conv1d_btc (including large-magnitude values guarding against
+    //    tanh(Inf/Inf)=NaN)
+    let (cb, cs, cd, groups, ks) = (2usize, 12usize, 32usize, 4usize, 5usize);
+    let gd = cd / groups;
+    let mut cx_v: Vec<f32> = (0..(cb * cs * cd))
+        .map(|i| ((i as f32) * 0.11).sin())
+        .collect();
+    cx_v[0] = 80.0; // forces softplus > 50 to guard Metal/CUDA mish saturation
+    let cw_v: Vec<f32> = (0..(cd * ks * gd))
+        .map(|i| ((i as f32) * 0.07).cos() * 0.2)
+        .collect();
+    let cb_v: Vec<f32> = (0..cd).map(|i| (i as f32) * 0.01).collect();
+    let cpu_cx = Tensor::from_slice_f32(&cpu_dev, &cx_v, [cb, cs, cd])?;
+    let cpu_cw = Tensor::from_slice_f32(&cpu_dev, &cw_v, [cd, ks, gd])?;
+    let cpu_cb = Tensor::from_slice_f32(&cpu_dev, &cb_v, [cd])?;
+    let cpu_conv = cpu_cx.grouped_conv1d_btc(&cpu_cw, &cpu_cb, groups, ks / 2, true)?;
+    let cpu_conv_v = cpu_conv.to_vec_f32()?;
+    assert!(
+        cpu_conv_v.iter().all(|v| v.is_finite()),
+        "CPU grouped_conv1d_btc produced non-finite output"
+    );
+
+    #[cfg(target_os = "macos")]
+    {
+        let metal_dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+
+        let mx = Tensor::from_slice_f32(&metal_dev, &x_v, [b, s, h, d])?;
+        let mcos = Tensor::from_slice_f32(&metal_dev, &cos_v, [s, half])?;
+        let msin = Tensor::from_slice_f32(&metal_dev, &sin_v, [s, half])?;
+        let my_v = mx
+            .rope_interleaved_bshd(&mcos, &msin, false)?
+            .to_vec_f32()?;
+        for (a, bv) in cpu_y_v.iter().zip(my_v.iter()) {
+            assert!((a - bv).abs() < 1e-5, "Metal RoPE mismatch: {a} vs {bv}");
+        }
+
+        let mcx = Tensor::from_slice_f32(&metal_dev, &cx_v, [cb, cs, cd])?;
+        let mcw = Tensor::from_slice_f32(&metal_dev, &cw_v, [cd, ks, gd])?;
+        let mcb = Tensor::from_slice_f32(&metal_dev, &cb_v, [cd])?;
+        let mconv_v = mcx
+            .grouped_conv1d_btc(&mcw, &mcb, groups, ks / 2, true)?
+            .to_vec_f32()?;
+        assert!(
+            mconv_v.iter().all(|v| v.is_finite()),
+            "Metal grouped_conv1d_btc produced non-finite output"
+        );
+        for (a, bv) in cpu_conv_v.iter().zip(mconv_v.iter()) {
+            assert!(
+                (a - bv).abs() < 2e-4,
+                "Metal grouped_conv1d_btc mismatch: {a} vs {bv}"
+            );
+        }
+
+        // 3. Native Metal 4 NAX BF16-weight linear_nt_bias & linear_nt_bias_gelu vs FP32 reference
+        let (m, k, n) = (128usize, 128usize, 128usize);
+        let a_v: Vec<f32> = (0..(m * k))
+            .map(|i| ((i as f32) * 0.03).sin() * 0.5)
+            .collect();
+        let w_v: Vec<f32> = (0..(n * k))
+            .map(|i| ((i as f32) * 0.05).cos() * 0.25)
+            .collect();
+        let bias_v: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.02).sin()).collect();
+        let ma = Tensor::from_slice_f32(&metal_dev, &a_v, [m, k])?;
+        let mw_f32 = Tensor::from_slice_f32(&metal_dev, &w_v, [n, k])?;
+        let mw_bf16 = mw_f32.to_dtype(tensa_core::DType::BF16)?;
+        let mb = Tensor::from_slice_f32(&metal_dev, &bias_v, [n])?;
+
+        let y_f32 = ma.linear_nt_bias(&mw_f32, &mb)?.to_vec_f32()?;
+        let y_bf16 = ma.linear_nt_bias(&mw_bf16, &mb)?.to_vec_f32()?;
+        for (a, bv) in y_f32.iter().zip(y_bf16.iter()) {
+            assert!(bv.is_finite());
+            assert!(
+                (a - bv).abs() < 5e-2,
+                "BF16 linear_nt_bias drift: {a} vs {bv}"
+            );
+        }
+
+        let (_, g_f32) = ma.linear_nt_bias_gelu(&mw_f32, &mb)?;
+        let (_, g_bf16) = ma.linear_nt_bias_gelu(&mw_bf16, &mb)?;
+        for (a, bv) in g_f32.to_vec_f32()?.iter().zip(g_bf16.to_vec_f32()?.iter()) {
+            assert!(bv.is_finite());
+            assert!(
+                (a - bv).abs() < 5e-2,
+                "BF16 linear_nt_bias_gelu drift: {a} vs {bv}"
+            );
+        }
+    }
+    Ok(())
+}

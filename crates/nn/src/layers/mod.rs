@@ -11,7 +11,10 @@ mod norm;
 
 pub use attention::MultiheadAttention;
 pub use audio::{AdaIn1d, MelSpectrogram, MultiResStftLoss, Snake1d};
-pub use blocks::{DiTBlock, ResNetBlock, TransformerBlock, UNetBlock};
+pub use blocks::{
+    ConvNeXtV2Block, DiTBlock, GlobalResponseNorm, ResNetBlock, SinusoidalTimeEmbedding,
+    TransformerBlock, UNetBlock,
+};
 pub use conv::{Conv1d, Conv2d, Conv3d, ConvTranspose1d, ConvTranspose2d};
-pub use linear::{Embedding, Linear};
+pub use linear::{Embedding, Linear, LoraConfig, LoraLinear};
 pub use norm::{BatchNorm, Dropout, GroupNorm, LayerNorm, RmsNorm};
