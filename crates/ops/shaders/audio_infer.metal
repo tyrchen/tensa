@@ -545,3 +545,245 @@ DEFINE_AUDIO_INFER_WINDOWED_MHA(f16, half)
 #if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
 DEFINE_AUDIO_INFER_WINDOWED_MHA(bf16, bf16_t)
 #endif
+
+// ---------------------------------------------------------------------------
+// 8. CosyVoice3 / DiT / HiFT FP32 Audio Inference Primitives (clade:DES-526)
+// ---------------------------------------------------------------------------
+
+struct AudioInferAdaLnZeroParams {
+    uint rows;
+    uint dim;
+    float eps;
+    uint mode; // 0: LN(x) * (1 + scale) + shift; 1: residual + gate * x
+};
+
+struct AudioInferCausalConv1dParams {
+    uint c_in;
+    uint c_out;
+    uint seq_len;
+    uint kernel_size;
+    uint dilation;
+    uint groups;
+    uint cache_len;
+    uint right_pad; // 0: left-causal [cache, x], 1: right-lookahead [x, cache]
+    uint has_bias;
+};
+
+struct AudioInferNsfSineParams {
+    uint n_frames;
+    uint upsample_scale;
+    uint n_harmonics;
+    float sample_rate;
+    float sine_amp;
+    float noise_std;
+    float voiced_threshold;
+    uint _pad;
+};
+
+struct AudioInferChunkCausalSdpaParams {
+    uint batch;
+    uint seq_len;
+    uint n_heads;
+    uint head_dim;
+    uint chunk_size;      // 0 = full bidirectional, >0 = block-chunk causal
+    int num_left_chunks;  // <0 = all left chunks
+    float scale;
+    uint _pad;
+};
+
+kernel void audio_infer_adaln_zero_f32(
+    const device float* x [[buffer(0)]],
+    const device float* scale_or_gate [[buffer(1)]],
+    const device float* shift_or_res [[buffer(2)]],
+    device float* y [[buffer(3)]],
+    constant AudioInferAdaLnZeroParams& p [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    if (tg_id >= p.rows) {
+        return;
+    }
+    const size_t base = size_t(tg_id) * size_t(p.dim);
+    if (p.mode == 1u) {
+        for (uint d = lane; d < p.dim; d += 32u) {
+            y[base + d] = shift_or_res[base + d] + scale_or_gate[d] * x[base + d];
+        }
+        return;
+    }
+
+    float sum = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        sum += x[base + d];
+    }
+    float mean = simd_sum(sum) / float(p.dim);
+
+    float var_sum = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float diff = x[base + d] - mean;
+        var_sum += diff * diff;
+    }
+    float inv_std = rsqrt(simd_sum(var_sum) / float(p.dim) + p.eps);
+
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float norm = (x[base + d] - mean) * inv_std;
+        y[base + d] = norm * (1.0f + scale_or_gate[d]) + shift_or_res[d];
+    }
+}
+
+kernel void audio_infer_causal_conv1d_step_f32(
+    const device float* x [[buffer(0)]],      // [c_in, seq_len]
+    const device float* cache [[buffer(1)]],  // [c_in, cache_len] (may be dummy when cache_len == 0)
+    const device float* weight [[buffer(2)]], // [c_out, c_in / groups, kernel_size]
+    const device float* bias [[buffer(3)]],   // [c_out]
+    device float* y [[buffer(4)]],            // [c_out, seq_len]
+    constant AudioInferCausalConv1dParams& p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint t = gid.x;
+    const uint oc = gid.y;
+    if (t >= p.seq_len || oc >= p.c_out) {
+        return;
+    }
+    const uint c_in_per_group = p.c_in / p.groups;
+    const uint c_out_per_group = p.c_out / p.groups;
+    const uint g = oc / c_out_per_group;
+    const uint ic_start = g * c_in_per_group;
+    const int pad_span = int((p.kernel_size - 1u) * p.dilation);
+
+    float acc = (p.has_bias != 0u) ? bias[oc] : 0.0f;
+    for (uint ic_rel = 0u; ic_rel < c_in_per_group; ++ic_rel) {
+        const uint ic = ic_start + ic_rel;
+        const size_t x_row = size_t(ic) * size_t(p.seq_len);
+        const size_t c_row = size_t(ic) * size_t(p.cache_len);
+        const size_t w_row = (size_t(oc) * size_t(c_in_per_group) + size_t(ic_rel)) * size_t(p.kernel_size);
+        for (uint k = 0u; k < p.kernel_size; ++k) {
+            float sample = 0.0f;
+            if (p.right_pad == 0u) {
+                int pos = int(t) + int(k * p.dilation) - pad_span;
+                if (pos >= 0 && pos < int(p.seq_len)) {
+                    sample = x[x_row + size_t(pos)];
+                } else if (pos < 0 && p.cache_len > 0u) {
+                    int c_idx = int(p.cache_len) + pos;
+                    if (c_idx >= 0 && c_idx < int(p.cache_len)) {
+                        sample = cache[c_row + size_t(c_idx)];
+                    }
+                }
+            } else {
+                int pos = int(t) + int(k * p.dilation);
+                if (pos >= 0 && pos < int(p.seq_len)) {
+                    sample = x[x_row + size_t(pos)];
+                } else if (pos >= int(p.seq_len) && p.cache_len > 0u) {
+                    int c_idx = pos - int(p.seq_len);
+                    if (c_idx >= 0 && c_idx < int(p.cache_len)) {
+                        sample = cache[c_row + size_t(c_idx)];
+                    }
+                }
+            }
+            acc = fma(sample, weight[w_row + size_t(k)], acc);
+        }
+    }
+    y[size_t(oc) * size_t(p.seq_len) + size_t(t)] = acc;
+}
+
+kernel void audio_infer_nsf_sine_source_f32(
+    const device float* f0_frames [[buffer(0)]],  // [n_frames]
+    const device float* phase_cum [[buffer(1)]],  // [n_frames, n_harmonics] (in radians)
+    const device float* noise_in [[buffer(2)]],   // [total_samples, n_harmonics]
+    device float* sine_out [[buffer(3)]],         // [total_samples, n_harmonics]
+    device float* uv_out [[buffer(4)]],           // [total_samples]
+    constant AudioInferNsfSineParams& p [[buffer(5)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint h = gid.x;
+    const uint s = gid.y;
+    const uint total_samples = p.n_frames * p.upsample_scale;
+    if (h >= p.n_harmonics || s >= total_samples) {
+        return;
+    }
+    const uint frame = s / p.upsample_scale;
+    const float f0 = f0_frames[frame];
+    const float uv = (f0 > p.voiced_threshold) ? 1.0f : 0.0f;
+    if (h == 0u) {
+        uv_out[s] = uv;
+    }
+    const float phase = phase_cum[size_t(frame) * size_t(p.n_harmonics) + size_t(h)];
+    const float sine_val = sin(phase) * p.sine_amp;
+    const float noise_amp = uv * p.noise_std + (1.0f - uv) * (p.sine_amp / 3.0f);
+    const size_t idx = size_t(s) * size_t(p.n_harmonics) + size_t(h);
+    sine_out[idx] = sine_val * uv + noise_amp * noise_in[idx];
+}
+
+kernel void audio_infer_chunk_causal_sdpa_f32(
+    const device float* q [[buffer(0)]],   // [B, H, T, D]
+    const device float* k [[buffer(1)]],   // [B, H, T, D]
+    const device float* v [[buffer(2)]],   // [B, H, T, D]
+    device float* out [[buffer(3)]],       // [B, H, T, D]
+    constant AudioInferChunkCausalSdpaParams& p [[buffer(4)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    const uint h = tg_id.x;
+    const uint t = tg_id.y;
+    const uint b = tg_id.z;
+    if (b >= p.batch || h >= p.n_heads || t >= p.seq_len) {
+        return;
+    }
+    const uint hd = p.head_dim;
+    const uint per_lane = (hd + 31u) / 32u;
+    const size_t head_base = (size_t(b) * size_t(p.n_heads) + size_t(h)) * size_t(p.seq_len) * size_t(hd);
+    const size_t q_base = head_base + size_t(t) * size_t(hd);
+
+    float q_reg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float o_reg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint i = 0u; i < per_lane; ++i) {
+        uint d = lane + i * 32u;
+        if (d < hd) {
+            q_reg[i] = q[q_base + d];
+        }
+    }
+
+    uint min_k = 0u;
+    uint max_k = p.seq_len;
+    if (p.chunk_size > 0u) {
+        uint chunk_id = t / p.chunk_size;
+        max_k = min(p.seq_len, (chunk_id + 1u) * p.chunk_size);
+        if (p.num_left_chunks >= 0) {
+            uint left = uint(p.num_left_chunks);
+            uint start_chunk = (chunk_id > left) ? (chunk_id - left) : 0u;
+            min_k = start_chunk * p.chunk_size;
+        }
+    }
+
+    float max_score = -INFINITY;
+    float sum_exp = 0.0f;
+    for (uint j = min_k; j < max_k; ++j) {
+        const size_t kv_base = head_base + size_t(j) * size_t(hd);
+        float dot = 0.0f;
+        for (uint i = 0u; i < per_lane; ++i) {
+            uint d = lane + i * 32u;
+            if (d < hd) {
+                dot = fma(q_reg[i], k[kv_base + d], dot);
+            }
+        }
+        float score = simd_sum(dot) * p.scale;
+        float new_max = max(max_score, score);
+        float alpha = (max_score == -INFINITY) ? 0.0f : exp(max_score - new_max);
+        float weight = exp(score - new_max);
+        sum_exp = sum_exp * alpha + weight;
+        for (uint i = 0u; i < per_lane; ++i) {
+            uint d = lane + i * 32u;
+            if (d < hd) {
+                o_reg[i] = o_reg[i] * alpha + weight * v[kv_base + d];
+            }
+        }
+        max_score = new_max;
+    }
+
+    const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (uint i = 0u; i < per_lane; ++i) {
+        uint d = lane + i * 32u;
+        if (d < hd) {
+            out[q_base + d] = o_reg[i] * inv_sum;
+        }
+    }
+}

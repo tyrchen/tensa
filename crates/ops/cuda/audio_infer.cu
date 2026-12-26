@@ -378,3 +378,237 @@ static __device__ __forceinline__ void windowed_mha_impl(
 
 DEFINE_CUDA_AUDIO_INFER_FAMILY(f16, half)
 DEFINE_CUDA_AUDIO_INFER_FAMILY(bf16, bfloat)
+
+// ---------------------------------------------------------------------------
+// 8. CosyVoice3 / DiT / HiFT FP32 Audio Inference Primitives (clade:DES-526)
+// ---------------------------------------------------------------------------
+
+struct AudioInferAdaLnZeroParams {
+    uint rows;
+    uint dim;
+    float eps;
+    uint mode;
+};
+
+struct AudioInferCausalConv1dParams {
+    uint c_in;
+    uint c_out;
+    uint seq_len;
+    uint kernel_size;
+    uint dilation;
+    uint groups;
+    uint cache_len;
+    uint right_pad;
+    uint has_bias;
+};
+
+struct AudioInferNsfSineParams {
+    uint n_frames;
+    uint upsample_scale;
+    uint n_harmonics;
+    float sample_rate;
+    float sine_amp;
+    float noise_std;
+    float voiced_threshold;
+    uint _pad;
+};
+
+struct AudioInferChunkCausalSdpaParams {
+    uint batch;
+    uint seq_len;
+    uint n_heads;
+    uint head_dim;
+    uint chunk_size;
+    int num_left_chunks;
+    float scale;
+    uint _pad;
+};
+
+TENSA_KERNEL audio_infer_adaln_zero_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* scale_or_gate,
+    const float* shift_or_res,
+    float* y,
+    AudioInferAdaLnZeroParams p
+) {
+    const uint tg_id = threadgroup_position_in_grid().x;
+    const uint lane = thread_index_in_simdgroup();
+    if (tg_id >= p.rows) return;
+    const ulong base = static_cast<ulong>(tg_id) * p.dim;
+    if (p.mode == 1u) {
+        for (uint d = lane; d < p.dim; d += 32u) {
+            y[base + d] = shift_or_res[base + d] + scale_or_gate[d] * x[base + d];
+        }
+        return;
+    }
+
+    float sum = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        sum += x[base + d];
+    }
+    float mean = simd_sum(sum) / static_cast<float>(p.dim);
+
+    float var_sum = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float diff = x[base + d] - mean;
+        var_sum += diff * diff;
+    }
+    float inv_std = rsqrtf(simd_sum(var_sum) / static_cast<float>(p.dim) + p.eps);
+
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float norm = (x[base + d] - mean) * inv_std;
+        y[base + d] = norm * (1.0f + scale_or_gate[d]) + shift_or_res[d];
+    }
+}
+
+TENSA_KERNEL audio_infer_causal_conv1d_step_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* cache,
+    const float* weight,
+    const float* bias,
+    float* y,
+    AudioInferCausalConv1dParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint t = gid.x;
+    const uint oc = gid.y;
+    if (t >= p.seq_len || oc >= p.c_out) return;
+
+    const uint c_in_per_group = p.c_in / p.groups;
+    const uint c_out_per_group = p.c_out / p.groups;
+    const uint g = oc / c_out_per_group;
+    const uint ic_start = g * c_in_per_group;
+    const int pad_span = static_cast<int>((p.kernel_size - 1u) * p.dilation);
+
+    float acc = (p.has_bias != 0u) ? bias[oc] : 0.0f;
+    for (uint ic_rel = 0u; ic_rel < c_in_per_group; ++ic_rel) {
+        const uint ic = ic_start + ic_rel;
+        const ulong x_row = static_cast<ulong>(ic) * p.seq_len;
+        const ulong c_row = static_cast<ulong>(ic) * p.cache_len;
+        const ulong w_row = (static_cast<ulong>(oc) * c_in_per_group + ic_rel) * p.kernel_size;
+        for (uint k = 0u; k < p.kernel_size; ++k) {
+            float sample = 0.0f;
+            if (p.right_pad == 0u) {
+                int pos = static_cast<int>(t) + static_cast<int>(k * p.dilation) - pad_span;
+                if (pos >= 0 && pos < static_cast<int>(p.seq_len)) {
+                    sample = x[x_row + pos];
+                } else if (pos < 0 && p.cache_len > 0u) {
+                    int c_idx = static_cast<int>(p.cache_len) + pos;
+                    if (c_idx >= 0 && c_idx < static_cast<int>(p.cache_len)) {
+                        sample = cache[c_row + c_idx];
+                    }
+                }
+            } else {
+                int pos = static_cast<int>(t) + static_cast<int>(k * p.dilation);
+                if (pos >= 0 && pos < static_cast<int>(p.seq_len)) {
+                    sample = x[x_row + pos];
+                } else if (pos >= static_cast<int>(p.seq_len) && p.cache_len > 0u) {
+                    int c_idx = pos - static_cast<int>(p.seq_len);
+                    if (c_idx >= 0 && c_idx < static_cast<int>(p.cache_len)) {
+                        sample = cache[c_row + c_idx];
+                    }
+                }
+            }
+            acc = fmaf(sample, weight[w_row + k], acc);
+        }
+    }
+    y[static_cast<ulong>(oc) * p.seq_len + t] = acc;
+}
+
+TENSA_KERNEL audio_infer_nsf_sine_source_f32(
+    TENSA_GRID_PARAM,
+    const float* f0_frames,
+    const float* phase_cum,
+    const float* noise_in,
+    float* sine_out,
+    float* uv_out,
+    AudioInferNsfSineParams p
+) {
+    const uint3 gid = thread_position_in_grid();
+    const uint h = gid.x;
+    const uint s = gid.y;
+    const uint total_samples = p.n_frames * p.upsample_scale;
+    if (h >= p.n_harmonics || s >= total_samples) return;
+
+    const uint frame = s / p.upsample_scale;
+    const float f0 = f0_frames[frame];
+    const float uv = (f0 > p.voiced_threshold) ? 1.0f : 0.0f;
+    if (h == 0u) {
+        uv_out[s] = uv;
+    }
+    const float phase = phase_cum[static_cast<ulong>(frame) * p.n_harmonics + h];
+    const float sine_val = sinf(phase) * p.sine_amp;
+    const float noise_amp = uv * p.noise_std + (1.0f - uv) * (p.sine_amp / 3.0f);
+    const ulong idx = static_cast<ulong>(s) * p.n_harmonics + h;
+    sine_out[idx] = sine_val * uv + noise_amp * noise_in[idx];
+}
+
+TENSA_KERNEL audio_infer_chunk_causal_sdpa_f32(
+    TENSA_GRID_PARAM,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    AudioInferChunkCausalSdpaParams p
+) {
+    const uint3 tg_id = threadgroup_position_in_grid();
+    const uint lane = thread_index_in_simdgroup();
+    const uint h = tg_id.x;
+    const uint t = tg_id.y;
+    const uint b = tg_id.z;
+    if (b >= p.batch || h >= p.n_heads || t >= p.seq_len) return;
+
+    const uint hd = p.head_dim;
+    const uint per_lane = (hd + 31u) / 32u;
+    const ulong head_base = (static_cast<ulong>(b) * p.n_heads + h) * p.seq_len * hd;
+    const ulong q_base = head_base + static_cast<ulong>(t) * hd;
+
+    float q_reg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float o_reg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint i = 0u; i < per_lane; ++i) {
+        uint d = lane + i * 32u;
+        if (d < hd) q_reg[i] = q[q_base + d];
+    }
+
+    uint min_k = 0u;
+    uint max_k = p.seq_len;
+    if (p.chunk_size > 0u) {
+        uint chunk_id = t / p.chunk_size;
+        uint end_k = (chunk_id + 1u) * p.chunk_size;
+        max_k = (end_k < p.seq_len) ? end_k : p.seq_len;
+        if (p.num_left_chunks >= 0) {
+            uint left = static_cast<uint>(p.num_left_chunks);
+            uint start_chunk = (chunk_id > left) ? (chunk_id - left) : 0u;
+            min_k = start_chunk * p.chunk_size;
+        }
+    }
+
+    float max_score = -INFINITY;
+    float sum_exp = 0.0f;
+    for (uint j = min_k; j < max_k; ++j) {
+        const ulong kv_base = head_base + static_cast<ulong>(j) * hd;
+        float dot = 0.0f;
+        for (uint i = 0u; i < per_lane; ++i) {
+            uint d = lane + i * 32u;
+            if (d < hd) dot = fmaf(q_reg[i], k[kv_base + d], dot);
+        }
+        float score = simd_sum(dot) * p.scale;
+        float new_max = (score > max_score) ? score : max_score;
+        float alpha = (max_score == -INFINITY) ? 0.0f : expf(max_score - new_max);
+        float weight = expf(score - new_max);
+        sum_exp = sum_exp * alpha + weight;
+        for (uint i = 0u; i < per_lane; ++i) {
+            uint d = lane + i * 32u;
+            if (d < hd) o_reg[i] = o_reg[i] * alpha + weight * v[kv_base + d];
+        }
+        max_score = new_max;
+    }
+
+    const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    for (uint i = 0u; i < per_lane; ++i) {
+        uint d = lane + i * 32u;
+        if (d < hd) out[q_base + d] = o_reg[i] * inv_sum;
+    }
+}
