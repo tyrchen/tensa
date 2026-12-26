@@ -256,6 +256,21 @@ pub struct SharedAudioInferOps<B: Backend> {
     causal_conv1d_step_f32: B::Kernel,
     nsf_sine_source_f32: B::Kernel,
     chunk_causal_sdpa_f32: B::Kernel,
+    pub(super) adaln_mod_f32_to_act: B::Kernel,
+    pub(super) adaln_gate_act_to_f32: B::Kernel,
+    pub(super) dit_qkv_rope_act_to_f32: B::Kernel,
+    pub(super) bhtd_to_btd_f32_to_act: B::Kernel,
+    pub(super) dit_pack_input_act: B::Kernel,
+    pub(super) cfg_euler_step_act: B::Kernel,
+    pub(super) silu_act: B::Kernel,
+    pub(super) btd_act_to_f32_bct: B::Kernel,
+    pub(super) bct_add_to_btd_f32: B::Kernel,
+    pub(super) elem_act_f32: B::Kernel,
+    pub(super) snake_f32: B::Kernel,
+    pub(super) nearest_upsample_ct_f32: B::Kernel,
+    pub(super) add_ct_f32: B::Kernel,
+    pub(super) extract_conv_cache_f32: B::Kernel,
+    pub(super) strided_conv1d_f32: B::Kernel,
 }
 
 impl<B: Backend> fmt::Debug for SharedAudioInferOps<B> {
@@ -287,6 +302,23 @@ impl<B: Backend> SharedAudioInferOps<B> {
             causal_conv1d_step_f32: lib.kernel("audio_infer_causal_conv1d_step_f32")?,
             nsf_sine_source_f32: lib.kernel("audio_infer_nsf_sine_source_f32")?,
             chunk_causal_sdpa_f32: lib.kernel("audio_infer_chunk_causal_sdpa_f32")?,
+            adaln_mod_f32_to_act: lib.kernel(&format!("audio_infer_adaln_mod_f32_to_act_{s}"))?,
+            adaln_gate_act_to_f32: lib.kernel(&format!("audio_infer_adaln_gate_act_to_f32_{s}"))?,
+            dit_qkv_rope_act_to_f32: lib
+                .kernel(&format!("audio_infer_dit_qkv_rope_act_to_f32_{s}"))?,
+            bhtd_to_btd_f32_to_act: lib
+                .kernel(&format!("audio_infer_bhtd_to_btd_f32_to_act_{s}"))?,
+            dit_pack_input_act: lib.kernel(&format!("audio_infer_dit_pack_input_act_{s}"))?,
+            cfg_euler_step_act: lib.kernel(&format!("audio_infer_cfg_euler_step_act_{s}"))?,
+            silu_act: lib.kernel(&format!("audio_infer_silu_act_{s}"))?,
+            btd_act_to_f32_bct: lib.kernel(&format!("audio_infer_btd_act_to_f32_bct_{s}"))?,
+            bct_add_to_btd_f32: lib.kernel("audio_infer_bct_add_to_btd_f32")?,
+            elem_act_f32: lib.kernel("audio_infer_elem_act_f32")?,
+            snake_f32: lib.kernel("audio_infer_snake_f32")?,
+            nearest_upsample_ct_f32: lib.kernel("audio_infer_nearest_upsample_ct_f32")?,
+            add_ct_f32: lib.kernel("audio_infer_add_ct_f32")?,
+            extract_conv_cache_f32: lib.kernel("audio_infer_extract_conv_cache_f32")?,
+            strided_conv1d_f32: lib.kernel("audio_infer_strided_conv1d_f32")?,
         })
     }
 

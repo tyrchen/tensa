@@ -8,9 +8,15 @@
 //! per-layer CPU synchronization.
 #![forbid(unsafe_code)]
 
-use std::{any::Any, fmt, sync::Arc};
+use std::{
+    any::Any,
+    fmt,
+    sync::{Arc, Mutex},
+};
 
-use tensa_core::{Backend, CommandList as _, DeviceBuffer as _};
+use tensa_core::{
+    ARENA_ALIGN, Backend, CommandList as _, DeviceBuffer as _, Placement, ScratchArena,
+};
 use tensa_ops::{InferCausalAttnParams, InferNormParams, InferQkRopeParams, InferSwiGluParams};
 
 use crate::{
@@ -68,6 +74,7 @@ pub struct GpuCosyVoice3Lm<B: Backend> {
     final_norm_w: B::Buffer,
     llm_decoder: GpuLinear<B>,
     initial_kv_cap: usize,
+    scratch: Mutex<Option<ScratchArena<B>>>,
 }
 
 impl<B: Backend> fmt::Debug for GpuCosyVoice3Lm<B> {
@@ -190,7 +197,22 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             final_norm_w,
             llm_decoder,
             initial_kv_cap: GPU_KV_MAX_SEQ,
+            scratch: Mutex::new(None),
         })
+    }
+
+    /// Appends all GPU weight buffers owned by this LM into `out` for `ResidencySet` wiring.
+    pub fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        out.push(&self.final_norm_w);
+        self.llm_decoder.collect_buffers(out);
+        for layer in &self.layers {
+            out.push(&layer.input_ln_w);
+            layer.qkv_proj.collect_buffers(out);
+            layer.o_proj.collect_buffers(out);
+            out.push(&layer.post_ln_w);
+            layer.gate_up_proj.collect_buffers(out);
+            layer.down_proj.collect_buffers(out);
+        }
     }
 
     /// Overrides the initial GPU KV pool sequence capacity (the pool grows transparently on GPU
@@ -284,12 +306,37 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
         let pool = self.ensure_gpu_kv_pool(kv, required_seq, hard_max_seq, kv_dim)?;
 
         let x_buf = self.gpu.upload_bf16_from_f32(embeds)?;
-        let norm_buf = self.gpu.alloc_device_bf16(m * d)?;
-        let qkv_buf = self.gpu.alloc_device_bf16(m * qkv_dim)?;
-        let q_buf = self.gpu.alloc_device_bf16(m * d)?;
-        let attn_buf = self.gpu.alloc_device_bf16(m * d)?;
-        let gate_up_buf = self.gpu.alloc_device_bf16(m * 2 * inter)?;
-        let act_buf = self.gpu.alloc_device_bf16(m * inter)?;
+        let need_arena = align_up(m * d * 2)
+            + align_up(m * qkv_dim * 2)
+            + align_up(m * d * 2)
+            + align_up(m * d * 2)
+            + align_up(m * 2 * inter * 2)
+            + align_up(m * inter * 2)
+            + ARENA_ALIGN * 4;
+        let mut guard = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let needs_alloc = guard
+            .as_ref()
+            .is_none_or(|a| a.capacity_bytes() < need_arena);
+        if needs_alloc {
+            *guard = Some(ScratchArena::new(
+                self.gpu.backend().as_ref(),
+                need_arena,
+                Placement::Device,
+            )?);
+        }
+        let arena = guard
+            .as_mut()
+            .ok_or_else(|| CosyVoice3Error::Audio("LM ScratchArena unavailable".to_owned()))?;
+        arena.reset();
+        let norm_slot = arena.reserve(m * d * 2)?;
+        let qkv_slot = arena.reserve(m * qkv_dim * 2)?;
+        let q_slot = arena.reserve(m * d * 2)?;
+        let attn_slot = arena.reserve(m * d * 2)?;
+        let gate_up_slot = arena.reserve(m * 2 * inter * 2)?;
+        let act_slot = arena.reserve(m * inter * 2)?;
         let last_norm_buf = self.gpu.alloc_host_bf16(d)?;
         let logits_buf = self.gpu.alloc_host_bf16(speech_rows)?;
 
@@ -304,7 +351,7 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
                 &mut batch,
                 x_buf.view(),
                 layer.input_ln_w.view(),
-                norm_buf.view(),
+                arena.view(norm_slot)?,
                 InferNormParams {
                     m: m as u32,
                     d: d as u32,
@@ -314,20 +361,20 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             layer.qkv_proj.encode_bf16(
                 &self.gpu,
                 &mut batch,
-                norm_buf.view(),
-                qkv_buf.view(),
+                arena.view(norm_slot)?,
+                arena.view(qkv_slot)?,
                 m,
                 false,
                 false,
             )?;
             self.gpu.infer().qk_norm_rope_scatter_kv(
                 &mut batch,
-                qkv_buf.view(),
+                arena.view(qkv_slot)?,
                 self.gpu.zero_view(),
                 self.gpu.zero_view(),
                 pos_buf.view(),
                 pos_buf.view(),
-                q_buf.view(),
+                arena.view(q_slot)?,
                 pool.k_pools[li].view(),
                 pool.v_pools[li].view(),
                 InferQkRopeParams {
@@ -342,10 +389,10 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             )?;
             self.gpu.infer().causal_gqa_attn(
                 &mut batch,
-                q_buf.view(),
+                arena.view(q_slot)?,
                 pool.k_pools[li].view(),
                 pool.v_pools[li].view(),
-                attn_buf.view(),
+                arena.view(attn_slot)?,
                 InferCausalAttnParams {
                     m: m as u32,
                     start_pos: start_pos as u32,
@@ -358,7 +405,7 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             layer.o_proj.encode_bf16(
                 &self.gpu,
                 &mut batch,
-                attn_buf.view(),
+                arena.view(attn_slot)?,
                 x_buf.view(),
                 m,
                 false,
@@ -369,7 +416,7 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
                 &mut batch,
                 x_buf.view(),
                 layer.post_ln_w.view(),
-                norm_buf.view(),
+                arena.view(norm_slot)?,
                 InferNormParams {
                     m: m as u32,
                     d: d as u32,
@@ -379,16 +426,16 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             layer.gate_up_proj.encode_bf16(
                 &self.gpu,
                 &mut batch,
-                norm_buf.view(),
-                gate_up_buf.view(),
+                arena.view(norm_slot)?,
+                arena.view(gate_up_slot)?,
                 m,
                 false,
                 false,
             )?;
             self.gpu.infer().swiglu_split(
                 &mut batch,
-                gate_up_buf.view(),
-                act_buf.view(),
+                arena.view(gate_up_slot)?,
+                arena.view(act_slot)?,
                 InferSwiGluParams {
                     m: m as u32,
                     inter: inter as u32,
@@ -397,7 +444,7 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
             layer.down_proj.encode_bf16(
                 &self.gpu,
                 &mut batch,
-                act_buf.view(),
+                arena.view(act_slot)?,
                 x_buf.view(),
                 m,
                 false,
@@ -703,6 +750,12 @@ impl<B: Backend> GpuCosyVoice3Lm<B> {
         }
         Ok(pool)
     }
+}
+
+const fn align_up(bytes: usize) -> usize {
+    let mask = ARENA_ALIGN - 1;
+    let clamped = if bytes < 16 { 16 } else { bytes };
+    clamped.saturating_add(mask) & !mask
 }
 
 #[allow(clippy::cast_precision_loss)]

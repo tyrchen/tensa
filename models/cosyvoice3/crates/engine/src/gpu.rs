@@ -10,7 +10,10 @@
 use std::{any::Any, fmt, sync::Arc};
 
 use half::bf16;
-use tensa_core::{Backend, CommandList as _, DeviceBuffer as _, KernelEncoder, Placement};
+use tensa_core::{
+    Backend, CommandList as _, DType, DeviceBuffer as _, DeviceKind, GemmDescriptor, GemmLayout,
+    KernelEncoder, KernelLibrary as _, Placement,
+};
 use tensa_ops::{
     ActivationDType, AudioInferBiasActParams, AudioInferCausalConv1dParams, AudioInferGemmParams,
     InferQuantParams, SharedAudioInferOps, SharedInferOps,
@@ -93,12 +96,17 @@ pub trait GpuEngineOps: Send + Sync + fmt::Debug {
     ) -> Result<Vec<f32>>;
 }
 
-/// Shared GPU context holding `Arc<B>`, pre-compiled `SharedInferOps<B>` (BF16), and
-/// `SharedAudioInferOps<B>` (BF16).
+/// Shared GPU context holding `Arc<B>`, pre-compiled `SharedInferOps<B>` (BF16),
+/// `SharedAudioInferOps<B>` (BF16), and hardware matrix-unit BF16 GEMM/GEMV pipelines.
 pub struct CosyGpuRuntime<B: Backend> {
     backend: Arc<B>,
     infer: SharedInferOps<B>,
     audio: SharedAudioInferOps<B>,
+    bf16_gemv_nt: B::Kernel,
+    bf16_gemm_nt: B::Kernel,
+    bf16_gemm_nt_nax: Option<B::Kernel>,
+    bf16_gemm_nt_nax_bm64: Option<B::Kernel>,
+    is_cuda: bool,
     zero_buf: B::Buffer,
     backend_name: &'static str,
 }
@@ -125,14 +133,139 @@ impl<B: Backend> CosyGpuRuntime<B> {
     ) -> Result<Self> {
         let infer = SharedInferOps::from_library(lib, ActivationDType::Bf16)?;
         let audio = SharedAudioInferOps::from_library(lib, ActivationDType::Bf16)?;
+        let caps = backend.caps();
+        let is_cuda = caps.kind == DeviceKind::Cuda;
+        let use_nax = caps.has_matrix_units
+            && (!is_cuda || caps.compute_capability.is_some_and(|(maj, _)| maj >= 8));
+        let bf16_gemv_nt = lib.kernel("bf16_gemv")?;
+        let bf16_gemm_nt = lib.kernel("bf16_gemm")?;
+        let bf16_gemm_nt_nax = use_nax.then(|| lib.kernel("bf16_gemm_nax").ok()).flatten();
+        let bf16_gemm_nt_nax_bm64 = use_nax
+            .then(|| lib.kernel("bf16_gemm_nax_bm64").ok())
+            .flatten();
         let zero_buf = backend.device_buffer_from_slice(&[0u8; 64])?;
         Ok(Self {
             backend,
             infer,
             audio,
+            bf16_gemv_nt,
+            bf16_gemm_nt,
+            bf16_gemm_nt_nax,
+            bf16_gemm_nt_nax_bm64,
+            is_cuda,
             zero_buf,
             backend_name,
         })
+    }
+
+    /// Dispatches dense BF16 `out[M, N] = x[M, K] @ w[N, K]^T + bias` using hardware matrix units
+    /// (Metal 4 NAX / Metal 3 `simdgroup_matrix` / NVIDIA cuBLASLt Tensor Cores).
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    #[allow(clippy::too_many_arguments, clippy::cast_possible_truncation)]
+    pub fn encode_bf16_gemm_nt<'a, E: KernelEncoder<B>>(
+        &'a self,
+        enc: &mut E,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        bias: Option<B::View<'a>>,
+        out: B::View<'_>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        if m == 0 || n == 0 || k == 0 {
+            return Ok(());
+        }
+        if self.is_cuda
+            && enc.try_encode_gemm(
+                B::reborrow(x),
+                B::reborrow(w),
+                bias.map(B::reborrow),
+                B::reborrow(out),
+                GemmDescriptor {
+                    layout: GemmLayout::Nt,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::BF16,
+                    m,
+                    n,
+                    k,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            )?
+        {
+            return Ok(());
+        }
+        let has_bias: u32 = u32::from(bias.is_some());
+        let bias_view = bias.unwrap_or_else(|| self.zero_view());
+        let k_u32 = k as u32;
+        let n_u32 = n as u32;
+        if m == 1 {
+            enc.set_kernel(&self.bf16_gemv_nt)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &k_u32)?;
+            enc.set_bytes(5, &n_u32)?;
+            enc.set_bytes(6, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1))?;
+            return Ok(());
+        }
+        let m_u32 = m as u32;
+        if !self.is_cuda
+            && m >= 64
+            && let Some(nax64) = &self.bf16_gemm_nt_nax_bm64
+        {
+            enc.set_kernel(nax64)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &m_u32)?;
+            enc.set_bytes(5, &k_u32)?;
+            enc.set_bytes(6, &n_u32)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(64), 1), (128, 1, 1))?;
+            return Ok(());
+        }
+        if let Some(nax) = &self.bf16_gemm_nt_nax {
+            let (gn, gm, tg) = if self.is_cuda {
+                (n.div_ceil(128), m.div_ceil(128), 256)
+            } else {
+                (n.div_ceil(64), m.div_ceil(32), 128)
+            };
+            enc.set_kernel(nax)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, bias_view)?;
+            enc.set_buffer(3, out)?;
+            enc.set_bytes(4, &m_u32)?;
+            enc.set_bytes(5, &k_u32)?;
+            enc.set_bytes(6, &n_u32)?;
+            enc.set_bytes(7, &has_bias)?;
+            enc.dispatch_threadgroups((gn, gm, 1), (tg, 1, 1))?;
+            return Ok(());
+        }
+        let (gn, gm) = if self.is_cuda {
+            (n.div_ceil(64), m.div_ceil(32))
+        } else {
+            (n.div_ceil(32), m.div_ceil(32))
+        };
+        enc.set_kernel(&self.bf16_gemm_nt)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, w)?;
+        enc.set_buffer(2, bias_view)?;
+        enc.set_buffer(3, out)?;
+        enc.set_bytes(4, &m_u32)?;
+        enc.set_bytes(5, &k_u32)?;
+        enc.set_bytes(6, &n_u32)?;
+        enc.set_bytes(7, &has_bias)?;
+        enc.dispatch_threadgroups((gn, gm, 1), (128, 1, 1))?;
+        Ok(())
     }
 
     /// Borrows the underlying backend handle.
@@ -151,6 +284,12 @@ impl<B: Backend> CosyGpuRuntime<B> {
     #[must_use]
     pub const fn audio(&self) -> &SharedAudioInferOps<B> {
         &self.audio
+    }
+
+    /// Returns a reference to the backing zero buffer for residency registration.
+    #[must_use]
+    pub const fn zero_buffer(&self) -> &B::Buffer {
+        &self.zero_buf
     }
 
     /// Returns a small zero-filled device view for unused optional kernel buffer slots.
@@ -615,25 +754,58 @@ impl<B: Backend> GpuLinear<B> {
                 out_features,
                 in_features,
             } => {
-                let (bias_view, has_bias) = match bias_bf16 {
-                    Some(b) => (b.view(), 1u32),
-                    None => (gpu.zero_view(), 0u32),
-                };
-                gpu.audio().gemm_tiled(
-                    enc,
-                    x,
-                    weight_bf16.view(),
-                    bias_view,
-                    y,
-                    AudioInferGemmParams {
-                        m: m as u32,
-                        n: *out_features as u32,
-                        k: *in_features as u32,
-                        has_bias,
-                        apply_gelu: u32::from(apply_gelu),
-                        add_residual: u32::from(add_residual),
-                    },
-                )?;
+                if !add_residual {
+                    gpu.encode_bf16_gemm_nt(
+                        enc,
+                        x,
+                        weight_bf16.view(),
+                        if apply_gelu {
+                            None
+                        } else {
+                            bias_bf16.as_ref().map(|b| b.view())
+                        },
+                        y,
+                        m,
+                        *out_features,
+                        *in_features,
+                    )?;
+                    if apply_gelu {
+                        let bias_v = bias_bf16
+                            .as_ref()
+                            .map_or_else(|| gpu.zero_view(), |b| b.view());
+                        gpu.audio().add_bias_act(
+                            enc,
+                            y,
+                            bias_v,
+                            gpu.zero_view(),
+                            AudioInferBiasActParams {
+                                m: m as u32,
+                                n: *out_features as u32,
+                                mode: 1,
+                            },
+                        )?;
+                    }
+                } else {
+                    let (bias_view, has_bias) = match bias_bf16 {
+                        Some(b) => (b.view(), 1u32),
+                        None => (gpu.zero_view(), 0u32),
+                    };
+                    gpu.audio().gemm_tiled(
+                        enc,
+                        x,
+                        weight_bf16.view(),
+                        bias_view,
+                        y,
+                        AudioInferGemmParams {
+                            m: m as u32,
+                            n: *out_features as u32,
+                            k: *in_features as u32,
+                            has_bias,
+                            apply_gelu: u32::from(apply_gelu),
+                            add_residual: 1,
+                        },
+                    )?;
+                }
             }
             Self::Quantized {
                 packed_u32,
@@ -689,6 +861,37 @@ impl<B: Backend> GpuLinear<B> {
             }
         }
         Ok(())
+    }
+
+    /// Appends all device weight/bias buffers owned by this linear layer into `out` for
+    /// `ResidencySet` wiring.
+    pub fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        match self {
+            Self::Dense {
+                weight_bf16,
+                bias_bf16,
+                ..
+            } => {
+                out.push(weight_bf16);
+                if let Some(b) = bias_bf16 {
+                    out.push(b);
+                }
+            }
+            Self::Quantized {
+                packed_u32,
+                scales_bf16,
+                biases_bf16,
+                bias_bf16,
+                ..
+            } => {
+                out.push(packed_u32);
+                out.push(scales_bf16);
+                out.push(biases_bf16);
+                if let Some(b) = bias_bf16 {
+                    out.push(b);
+                }
+            }
+        }
     }
 
     /// Runs a standalone host `f32` -> GPU BF16 -> host `f32` linear projection (used for
@@ -752,6 +955,12 @@ impl<B: Backend> GpuConv1d<B> {
             kernel_size,
             groups,
         })
+    }
+
+    /// Appends weight and bias buffers into `out` for `ResidencySet` wiring.
+    pub fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        out.push(&self.weight_f32);
+        out.push(&self.bias_f32);
     }
 
     /// Output channel count.
@@ -847,98 +1056,4 @@ pub fn u32_slice_to_bytes(data: &[u32]) -> Vec<u8> {
     out
 }
 
-/// Complete backend-generic GPU accelerator combining GPU-resident `CosyVoice3LM`,
-/// `CausalMaskedDiffWithDiT`, and `CausalHiFTGenerator` on any [`tensa_core::Backend`].
-pub struct CosyGpuAccelerator<B: Backend> {
-    gpu: Arc<CosyGpuRuntime<B>>,
-    lm: crate::gpu_lm::GpuCosyVoice3Lm<B>,
-    flow: crate::gpu_flow::GpuCausalDiT<B>,
-    hift: crate::gpu_hift::GpuCausalHiFT<B>,
-}
-
-impl<B: Backend> fmt::Debug for CosyGpuAccelerator<B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CosyGpuAccelerator")
-            .field("backend", &self.gpu.backend_name())
-            .field("lm", &self.lm)
-            .field("flow", &self.flow)
-            .field("hift", &self.hift)
-            .finish()
-    }
-}
-
-impl<B: Backend> CosyGpuAccelerator<B> {
-    /// Uploads LM, DiT Flow, and HiFT weights from `store` directly into GPU VRAM.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CosyVoice3Error`] on missing tensors, shape mismatch, or device upload failure.
-    pub fn from_weights(
-        gpu: Arc<CosyGpuRuntime<B>>,
-        store: &crate::weights::WeightStore,
-        cfg: &crate::config::CosyVoice3Config,
-    ) -> Result<Self> {
-        let lm = crate::gpu_lm::GpuCosyVoice3Lm::from_weights(Arc::clone(&gpu), store, cfg)?;
-        let flow = crate::gpu_flow::GpuCausalDiT::from_weights(Arc::clone(&gpu), store, cfg)?;
-        let hift = crate::gpu_hift::GpuCausalHiFT::from_weights(Arc::clone(&gpu), store, cfg)?;
-        Ok(Self {
-            gpu,
-            lm,
-            flow,
-            hift,
-        })
-    }
-}
-
-impl<B: Backend + 'static> GpuEngineOps for CosyGpuAccelerator<B> {
-    fn backend_name(&self) -> &'static str {
-        self.gpu.backend_name()
-    }
-
-    fn residency_bytes(&self) -> u64 {
-        self.gpu.allocated_bytes()
-    }
-
-    fn lm_forward_and_logits(
-        &self,
-        kv: &mut LmKvCache,
-        embeds: &[f32],
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
-        self.lm.forward_and_logits(kv, embeds)
-    }
-
-    fn lm_project_logits(&self, hidden: &[f32]) -> Result<Vec<f32>> {
-        self.lm.project_logits(hidden)
-    }
-
-    fn flow_infer_mel(
-        &self,
-        tokens: &[u32],
-        prompt_tokens: &[u32],
-        prompt_mel: &[f32],
-        prompt_mel_frames: usize,
-        speaker_emb: &[f32],
-        streaming: bool,
-        finalize: bool,
-    ) -> Result<(Vec<f32>, usize)> {
-        self.flow.infer_mel(
-            tokens,
-            prompt_tokens,
-            prompt_mel,
-            prompt_mel_frames,
-            speaker_emb,
-            streaming,
-            finalize,
-        )
-    }
-
-    fn hift_synthesize(
-        &self,
-        mel: &[f32],
-        n_frames: usize,
-        finalize: bool,
-        stream_state: Option<&mut HiFtStreamState>,
-    ) -> Result<Vec<f32>> {
-        self.hift.synthesize(mel, n_frames, finalize, stream_state)
-    }
-}
+pub use crate::gpu_accel::CosyGpuAccelerator;

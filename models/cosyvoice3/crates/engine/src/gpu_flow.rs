@@ -1,17 +1,26 @@
-//! GPU-resident `CausalMaskedDiffWithDiT` (PreLookahead + 22L DiT + batched CFG Euler ODE) on
-//! `CosyGpuRuntime<B>` (`clade:DES-526`, `clade:REV-64` Phase 6).
+//! GPU-resident `CausalMaskedDiffWithDiT` (PreLookahead + 22L DiT + single-batch CFG Euler ODE)
+//! on `CosyGpuRuntime<B>` (`clade:DES-526`, `clade:REV-64`).
 //!
-//! Executes batched `batch = 2` (conditional + unconditional CFG) DiT blocks using:
-//! - `SharedAudioInferOps::gemm_tiled` (BF16 hardware-tiled GEMM with fused bias/GELU)
-//! - `SharedAudioInferOps::adaln_zero_f32` (broadcast over both CFG branches in one dispatch)
-//! - `SharedAudioInferOps::chunk_causal_sdpa_f32` (`[2, H, T, D]` bidirectional or chunk-causal)
-//! - `SharedAudioInferOps::causal_conv1d_step_f32` (`PreLookaheadLayer` & `ConvPosEmbed`)
+//! Executes the entire 10-step × 22-layer batched `batch = 2` (conditional + unconditional CFG)
+//! DiT Euler ODE inside a **single GPU `CommandBatch`** backed by a reusable
+//! [`tensa_core::ScratchArena`] with zero inter-block CPU synchronization or BF16↔FP32 host
+//! roundtrips.
 #![forbid(unsafe_code)]
 
-use std::{fmt, sync::Arc};
+use std::{
+    fmt,
+    sync::{Arc, Mutex},
+};
 
-use tensa_core::{Backend, CommandList as _, DeviceBuffer as _};
-use tensa_ops::{AudioInferAdaLnZeroParams, AudioInferChunkCausalSdpaParams};
+use tensa_core::{
+    ARENA_ALIGN, Backend, CommandList as _, DeviceBuffer as _, DeviceView as _, Placement,
+    ScratchArena,
+};
+use tensa_ops::{
+    AudioInferAdaLnZeroParams, AudioInferBtdBctParams, AudioInferCfgEulerParams,
+    AudioInferChunkCausalSdpaParams, AudioInferDitPackParams, AudioInferDitQkvRopeParams,
+    AudioInferElemActParams,
+};
 
 use crate::{
     config::{CosyVoice3Config, FlowConfig},
@@ -48,6 +57,7 @@ pub struct GpuCausalDiT<B: Backend> {
     proj_out: GpuLinear<B>,
     rand_noise: Vec<f32>,
     rand_noise_frames: usize,
+    scratch: Mutex<Option<ScratchArena<B>>>,
 }
 
 impl<B: Backend> fmt::Debug for GpuCausalDiT<B> {
@@ -251,7 +261,29 @@ impl<B: Backend> GpuCausalDiT<B> {
             proj_out,
             rand_noise,
             rand_noise_frames,
+            scratch: Mutex::new(None),
         })
+    }
+
+    /// Appends all GPU weight buffers owned by this DiT decoder into `out` for `ResidencySet`
+    /// wiring.
+    pub fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        self.pre_conv1.collect_buffers(out);
+        self.pre_conv2.collect_buffers(out);
+        self.time_mlp0.collect_buffers(out);
+        self.time_mlp2.collect_buffers(out);
+        self.input_proj.collect_buffers(out);
+        self.conv_pos1.collect_buffers(out);
+        self.conv_pos2.collect_buffers(out);
+        for blk in &self.blocks {
+            blk.adaln.collect_buffers(out);
+            blk.to_qkv.collect_buffers(out);
+            blk.to_out.collect_buffers(out);
+            blk.ff0.collect_buffers(out);
+            blk.ff2.collect_buffers(out);
+        }
+        self.norm_out.collect_buffers(out);
+        self.proj_out.collect_buffers(out);
     }
 
     /// Runs GPU-accelerated `CausalMaskedDiffWithDiT` returning `[mel_len2, output_size]` mel.
@@ -355,27 +387,11 @@ impl<B: Backend> GpuCausalDiT<B> {
         let mut cond = vec![0.0_f32; total_mel * mel_dim];
         cond[..mel_len1 * mel_dim].copy_from_slice(&prompt_mel[..mel_len1 * mel_dim]);
 
-        // 5. Batched CFG (`batch = 2`) cosine Euler ODE on GPU
-        let mut x = self.slice_noise(total_mel);
-        let t_span = CausalMaskedDiffWithDiT::cosine_t_span(self.cfg.cfm.n_timesteps);
-        let zero_mu = vec![0.0_f32; total_mel * mel_dim];
-        let zero_cond = vec![0.0_f32; total_mel * mel_dim];
-        let zero_spks = vec![0.0_f32; mel_dim];
-        let cfg_rate = self.cfg.cfm.inference_cfg_rate;
-
-        for step in 0..t_span.len().saturating_sub(1) {
-            let t = t_span[step];
-            let dt = t_span[step + 1] - t;
-            let (v_cond, v_uncond) = self.forward_dit_cfg_pair_gpu(
-                &x, &cond, &mu, &spks, &zero_cond, &zero_mu, &zero_spks, t, total_mel, streaming,
-            )?;
-            for i in 0..x.len() {
-                let vel = (1.0 + cfg_rate) * v_cond[i] - cfg_rate * v_uncond[i];
-                x[i] += dt * vel;
-            }
-        }
-
-        Ok((x[mel_len1 * mel_dim..].to_vec(), mel_len2))
+        // 5. Single-CommandBatch fused CFG (`batch = 2`) cosine Euler ODE on GPU
+        let x_init = self.slice_noise(total_mel);
+        let x_final =
+            self.run_ode_single_batch_gpu(&x_init, &cond, &mu, &spks, total_mel, streaming)?;
+        Ok((x_final[mel_len1 * mel_dim..].to_vec(), mel_len2))
     }
 
     fn forward_pre_lookahead_gpu(
@@ -396,7 +412,9 @@ impl<B: Backend> GpuCausalDiT<B> {
         } else {
             None
         };
-        let bh1 = self.gpu.alloc_host_f32(ch * seq_len)?;
+        let bh1 = self.gpu.alloc_device_f32(ch * seq_len)?;
+        let bout = self.gpu.alloc_host_f32(cin * seq_len)?;
+
         let mut batch = self.gpu.backend().begin_batch()?;
         self.pre_conv1.encode_f32(
             &self.gpu,
@@ -408,28 +426,29 @@ impl<B: Backend> GpuCausalDiT<B> {
             1,
             true,
         )?;
-        batch.commit_and_wait()?;
-
-        let mut h1 = self.gpu.read_f32(&bh1, ch * seq_len)?;
-        for v in &mut h1 {
-            if *v < 0.0 {
-                *v *= 0.01;
-            }
-        }
-        let bh1_act = self.gpu.upload_f32(&h1)?;
-        let bout = self.gpu.alloc_host_f32(cin * seq_len)?;
-        let mut batch2 = self.gpu.backend().begin_batch()?;
+        self.gpu.audio().elem_act_f32(
+            &mut batch,
+            bh1.view(),
+            bh1.view(),
+            AudioInferElemActParams {
+                count: (ch * seq_len) as u32,
+                mode: 2, // LeakyReLU(0.01)
+                alpha: 0.01,
+                pad: 0,
+            },
+        )?;
         self.pre_conv2.encode_f32(
             &self.gpu,
-            &mut batch2,
-            bh1_act.view(),
+            &mut batch,
+            bh1.view(),
             None,
             bout.view(),
             seq_len,
             1,
             false,
         )?;
-        batch2.commit_and_wait()?;
+        batch.commit_and_wait()?;
+
         let out_ct = self.gpu.read_f32(&bout, cin * seq_len)?;
         let mut out_tc = transpose_ct_to_tc(&out_ct, cin, seq_len);
         for (o, &inp) in out_tc.iter_mut().zip(inputs_tc) {
@@ -438,20 +457,18 @@ impl<B: Backend> GpuCausalDiT<B> {
         Ok(out_tc)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn forward_dit_cfg_pair_gpu(
+    /// Executes all cosine Euler ODE steps × 22 DiT blocks inside one GPU `CommandBatch` backed
+    /// by a reusable [`ScratchArena`] with zero inter-block CPU synchronization.
+    #[allow(clippy::cast_precision_loss)]
+    fn run_ode_single_batch_gpu(
         &self,
-        x_in: &[f32],
-        cond_c: &[f32],
-        mu_c: &[f32],
-        spks_c: &[f32],
-        cond_u: &[f32],
-        mu_u: &[f32],
-        spks_u: &[f32],
-        timestep: f32,
+        x_init: &[f32],
+        cond: &[f32],
+        mu: &[f32],
+        spks: &[f32],
         seq_len: usize,
         streaming: bool,
-    ) -> Result<(Vec<f32>, Vec<f32>)> {
+    ) -> Result<Vec<f32>> {
         let dit = &self.cfg.dit;
         let d = dit.dim;
         let mel_dim = dit.mel_dim;
@@ -459,180 +476,370 @@ impl<B: Backend> GpuCausalDiT<B> {
         let ff_dim = d * dit.ff_mult;
         let in_cat = mel_dim * 2 + dit.mu_dim + dit.spk_dim;
         let rows2 = 2 * seq_len;
+        let t_span = CausalMaskedDiffWithDiT::cosine_t_span(self.cfg.cfm.n_timesteps);
+        let n_steps = t_span.len().saturating_sub(1);
+        if n_steps == 0 {
+            return Ok(x_init.to_vec());
+        }
 
-        // 1. Timestep sinusoidal embedding -> MLP on GPU (shared across cond & uncond)
-        let mut t_sin = vec![0.0_f32; 256];
+        // Precompute all sinusoidal timestep embeddings [n_steps, 256] once on host -> upload BF16.
         let half = 128usize;
         let emb_scale = (10_000.0_f32).ln() / ((half - 1) as f32);
-        for i in 0..half {
-            let freq = (-(i as f32) * emb_scale).exp() * (timestep * 1_000.0);
-            t_sin[i] = freq.sin();
-            t_sin[i + half] = freq.cos();
+        let mut t_sin_all = vec![0.0_f32; n_steps * 256];
+        for (step, &timestep) in t_span.iter().take(n_steps).enumerate() {
+            let row = &mut t_sin_all[step * 256..(step + 1) * 256];
+            for i in 0..half {
+                let freq = (-(i as f32) * emb_scale).exp() * (timestep * 1_000.0);
+                row[i] = freq.sin();
+                row[i + half] = freq.cos();
+            }
         }
-        let mut t_h = self.time_mlp0.forward_f32(&self.gpu, &t_sin, 1)?;
-        for v in &mut t_h {
-            *v = *v / (1.0 + (-*v).exp());
-        }
-        let t_emb = self.time_mlp2.forward_f32(&self.gpu, &t_h, 1)?;
-        let t_silu: Vec<f32> = t_emb.iter().map(|&v| v / (1.0 + (-v).exp())).collect();
+        let t_sin_buf = self.gpu.upload_bf16_from_f32(&t_sin_all)?;
+        let cond_buf = self.gpu.upload_f32(cond)?;
+        let mu_buf = self.gpu.upload_f32(mu)?;
+        let spks_buf = self.gpu.upload_f32(spks)?;
 
-        // 2. Pack [cond, uncond] input concat `[2 * seq_len, in_cat]` -> GPU `input_proj`
-        let mut cat = vec![0.0_f32; rows2 * in_cat];
-        for (b_idx, (cond, mu, spks)) in [(cond_c, mu_c, spks_c), (cond_u, mu_u, spks_u)]
-            .into_iter()
-            .enumerate()
+        let mut x_mel_buf = self.gpu.alloc_host_f32(seq_len * mel_dim)?;
+        x_mel_buf.write_slice(x_init)?;
+
+        // Reserve all intermediate activations from one reusable ScratchArena.
+        let need_arena = align_up(rows2 * in_cat * 2)
+            + align_up(d * 2)
+            + align_up(d * 2)
+            + align_up(rows2 * d * 2)
+            + align_up(rows2 * d * 4)
+            + align_up(rows2 * d * 4) * 2
+            + align_up(6 * d * 2)
+            + align_up(rows2 * d * 2)
+            + align_up(rows2 * 3 * inner * 2)
+            + align_up(rows2 * inner * 4) * 4
+            + align_up(rows2 * inner * 2)
+            + align_up(rows2 * d * 2)
+            + align_up(rows2 * ff_dim * 2)
+            + align_up(rows2 * mel_dim * 2)
+            + ARENA_ALIGN * 16;
+        let mut guard = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .as_ref()
+            .is_none_or(|a| a.capacity_bytes() < need_arena)
         {
-            for t in 0..seq_len {
-                let row =
-                    &mut cat[(b_idx * seq_len + t) * in_cat..(b_idx * seq_len + t + 1) * in_cat];
-                row[0..mel_dim].copy_from_slice(&x_in[t * mel_dim..(t + 1) * mel_dim]);
-                row[mel_dim..2 * mel_dim].copy_from_slice(&cond[t * mel_dim..(t + 1) * mel_dim]);
-                row[2 * mel_dim..2 * mel_dim + dit.mu_dim]
-                    .copy_from_slice(&mu[t * dit.mu_dim..(t + 1) * dit.mu_dim]);
-                row[2 * mel_dim + dit.mu_dim..].copy_from_slice(spks);
-            }
+            *guard = Some(ScratchArena::new(
+                self.gpu.backend().as_ref(),
+                need_arena,
+                Placement::Device,
+            )?);
         }
-        let mut x = self.input_proj.forward_f32(&self.gpu, &cat, rows2)?;
+        let arena = guard
+            .as_mut()
+            .ok_or_else(|| CosyVoice3Error::Audio("DiT ScratchArena unavailable".to_owned()))?;
+        arena.reset();
 
-        // 3. CausalConvPositionEmbedding (causal left-pad grouped conv + Mish) per branch on GPU
-        for b_idx in 0..2 {
-            let slice = &mut x[b_idx * seq_len * d..(b_idx + 1) * seq_len * d];
-            let pos_delta = self.forward_conv_pos_causal_gpu(slice, seq_len)?;
-            for (dst, &delta) in slice.iter_mut().zip(&pos_delta) {
-                *dst += delta;
-            }
-        }
+        let cat_act = arena.reserve(rows2 * in_cat * 2)?;
+        let t_h_act = arena.reserve(d * 2)?;
+        let t_emb_act = arena.reserve(d * 2)?;
+        let x_act = arena.reserve(rows2 * d * 2)?;
+        let x_f32 = arena.reserve(rows2 * d * 4)?;
+        let pos_a = arena.reserve(rows2 * d * 4)?;
+        let pos_b = arena.reserve(rows2 * d * 4)?;
+        let mod6_act = arena.reserve(6 * d * 2)?;
+        let norm_act = arena.reserve(rows2 * d * 2)?;
+        let qkv_act = arena.reserve(rows2 * 3 * inner * 2)?;
+        let q_f32 = arena.reserve(rows2 * inner * 4)?;
+        let k_f32 = arena.reserve(rows2 * inner * 4)?;
+        let v_f32 = arena.reserve(rows2 * inner * 4)?;
+        let sdpa_f32 = arena.reserve(rows2 * inner * 4)?;
+        let sdpa_act = arena.reserve(rows2 * inner * 2)?;
+        let out_act = arena.reserve(rows2 * d * 2)?;
+        let ff_h_act = arena.reserve(rows2 * ff_dim * 2)?;
+        let vel_act = arena.reserve(rows2 * mel_dim * 2)?;
 
-        // 4. 22 DiT blocks on GPU (batched `batch = 2`)
         let chunk_size = if streaming { dit.static_chunk_size } else { 0 };
-        #[allow(clippy::cast_precision_loss)]
         let scale = 1.0_f32 / (dit.dim_head as f32).sqrt();
+        let cfg_rate = self.cfg.cfm.inference_cfg_rate;
+        let branch_f32_bytes = d * seq_len * 4;
+        let d_bf16_bytes = d * 2;
+        let audio = self.gpu.audio();
 
-        let x_f32_buf = self.gpu.upload_f32(&x)?;
-        let norm_f32_buf = self.gpu.alloc_host_f32(rows2 * d)?;
-        let qkv_bf16_buf = self.gpu.alloc_host_bf16(rows2 * 3 * inner)?;
-        let sdpa_out_buf = self.gpu.alloc_host_f32(rows2 * inner)?;
-        let out_bf16_buf = self.gpu.alloc_host_bf16(rows2 * d)?;
-        let ff_h_bf16_buf = self.gpu.alloc_device_bf16(rows2 * ff_dim)?;
+        let mut batch = self.gpu.backend().begin_batch()?;
+        for step in 0..n_steps {
+            let dt = t_span[step + 1] - t_span[step];
 
-        for blk in &self.blocks {
-            let mod6 = blk.adaln.forward_f32(&self.gpu, &t_silu, 1)?;
-            let b_shift_msa = self.gpu.upload_f32(&mod6[0..d])?;
-            let b_scale_msa = self.gpu.upload_f32(&mod6[d..2 * d])?;
-            let b_gate_msa = self.gpu.upload_f32(&mod6[2 * d..3 * d])?;
-            let b_shift_mlp = self.gpu.upload_f32(&mod6[3 * d..4 * d])?;
-            let b_scale_mlp = self.gpu.upload_f32(&mod6[4 * d..5 * d])?;
-            let b_gate_mlp = self.gpu.upload_f32(&mod6[5 * d..6 * d])?;
-
-            // AdaLN(mode=0) on GPU -> BF16 QKV projection on GPU
-            let mut b1 = self.gpu.backend().begin_batch()?;
-            self.gpu.audio().adaln_zero_f32(
-                &mut b1,
-                x_f32_buf.view(),
-                b_scale_msa.view(),
-                b_shift_msa.view(),
-                norm_f32_buf.view(),
-                AudioInferAdaLnZeroParams {
-                    rows: rows2 as u32,
-                    dim: d as u32,
-                    eps: 1e-6,
-                    mode: 0,
+            // 1. Pack `[x_mel, cond, mu, spks]` (batch 0) and `[x_mel, 0, 0, 0]` (batch 1)
+            audio.dit_pack_input_act(
+                &mut batch,
+                x_mel_buf.view(),
+                cond_buf.view(),
+                mu_buf.view(),
+                spks_buf.view(),
+                arena.view(cat_act)?,
+                AudioInferDitPackParams {
+                    seq_len: seq_len as u32,
+                    mel_dim: mel_dim as u32,
+                    mu_dim: dit.mu_dim as u32,
+                    spk_dim: dit.spk_dim as u32,
                 },
             )?;
-            b1.commit_and_wait()?;
-            let norm_host = self.gpu.read_f32(&norm_f32_buf, rows2 * d)?;
-            let norm_bf16 = self.gpu.upload_bf16_from_f32(&norm_host)?;
 
-            let mut b2 = self.gpu.backend().begin_batch()?;
-            blk.to_qkv.encode_bf16(
+            // 2. Timestep MLP -> SiLU on GPU
+            let t_sin_step = t_sin_buf.slice(step * 256 * 2, 256 * 2)?;
+            self.time_mlp0.encode_bf16(
                 &self.gpu,
-                &mut b2,
-                norm_bf16.view(),
-                qkv_bf16_buf.view(),
+                &mut batch,
+                t_sin_step,
+                arena.view(t_h_act)?,
+                1,
+                false,
+                false,
+            )?;
+            audio.silu_act(&mut batch, arena.view(t_h_act)?, d as u32)?;
+            self.time_mlp2.encode_bf16(
+                &self.gpu,
+                &mut batch,
+                arena.view(t_h_act)?,
+                arena.view(t_emb_act)?,
+                1,
+                false,
+                false,
+            )?;
+            audio.silu_act(&mut batch, arena.view(t_emb_act)?, d as u32)?;
+
+            // 3. `input_proj` + causal `ConvPosEmbed` (`conv1 -> Mish -> conv2 -> Mish + residual`)
+            self.input_proj.encode_bf16(
+                &self.gpu,
+                &mut batch,
+                arena.view(cat_act)?,
+                arena.view(x_act)?,
                 rows2,
                 false,
                 false,
             )?;
-            b2.commit_and_wait()?;
-            let qkv = self
-                .gpu
-                .read_bf16_as_f32(&qkv_bf16_buf, rows2 * 3 * inner)?;
+            audio.btd_act_to_f32_bct(
+                &mut batch,
+                arena.view(x_act)?,
+                arena.view(x_f32)?,
+                arena.view(pos_a)?,
+                AudioInferBtdBctParams {
+                    batch: 2,
+                    seq_len: seq_len as u32,
+                    channels: d as u32,
+                    pad: 0,
+                },
+            )?;
+            let pos_a_view = arena.view(pos_a)?;
+            let pos_b_view = arena.view(pos_b)?;
+            for b_idx in 0..2 {
+                let off = b_idx * branch_f32_bytes;
+                let pa = pos_a_view.subslice(off, branch_f32_bytes)?;
+                let pb = pos_b_view.subslice(off, branch_f32_bytes)?;
+                self.conv_pos1
+                    .encode_f32(&self.gpu, &mut batch, pa, None, pb, seq_len, 1, false)?;
+                audio.elem_act_f32(
+                    &mut batch,
+                    pb,
+                    pb,
+                    AudioInferElemActParams {
+                        count: (d * seq_len) as u32,
+                        mode: 1, // Mish
+                        alpha: 0.0,
+                        pad: 0,
+                    },
+                )?;
+                self.conv_pos2
+                    .encode_f32(&self.gpu, &mut batch, pb, None, pa, seq_len, 1, false)?;
+                audio.elem_act_f32(
+                    &mut batch,
+                    pa,
+                    pa,
+                    AudioInferElemActParams {
+                        count: (d * seq_len) as u32,
+                        mode: 1, // Mish
+                        alpha: 0.0,
+                        pad: 0,
+                    },
+                )?;
+            }
+            audio.bct_add_to_btd_f32(
+                &mut batch,
+                arena.view(pos_a)?,
+                arena.view(x_f32)?,
+                AudioInferBtdBctParams {
+                    batch: 2,
+                    seq_len: seq_len as u32,
+                    channels: d as u32,
+                    pad: 0,
+                },
+            )?;
 
-            // Unpack `[2, T, 3*H*D]` -> `[2, H, T, D]` with interleaved RoPE for GPU SDPA
-            let mut q_bhtd = vec![0.0_f32; rows2 * inner];
-            let mut k_bhtd = vec![0.0_f32; rows2 * inner];
-            let mut v_bhtd = vec![0.0_f32; rows2 * inner];
-            unpack_qkv_and_rope(
-                &qkv,
-                &mut q_bhtd,
-                &mut k_bhtd,
-                &mut v_bhtd,
-                seq_len,
-                dit.heads,
-                dit.dim_head,
-            );
-            let bq = self.gpu.upload_f32(&q_bhtd)?;
-            let bk = self.gpu.upload_f32(&k_bhtd)?;
-            let bv = self.gpu.upload_f32(&v_bhtd)?;
+            // 4. All 22 DiT blocks on GPU with zero host synchronization
+            let mod6_view = arena.view(mod6_act)?;
+            let shift_msa = mod6_view.subslice(0, d_bf16_bytes)?;
+            let scale_msa = mod6_view.subslice(d_bf16_bytes, d_bf16_bytes)?;
+            let gate_msa = mod6_view.subslice(2 * d_bf16_bytes, d_bf16_bytes)?;
+            let shift_mlp = mod6_view.subslice(3 * d_bf16_bytes, d_bf16_bytes)?;
+            let scale_mlp = mod6_view.subslice(4 * d_bf16_bytes, d_bf16_bytes)?;
+            let gate_mlp = mod6_view.subslice(5 * d_bf16_bytes, d_bf16_bytes)?;
 
-            let mut b3 = self.gpu.backend().begin_batch()?;
-            self.gpu.audio().chunk_causal_sdpa_f32(
-                &mut b3,
-                bq.view(),
-                bk.view(),
-                bv.view(),
-                sdpa_out_buf.view(),
-                AudioInferChunkCausalSdpaParams {
+            for blk in &self.blocks {
+                blk.adaln.encode_bf16(
+                    &self.gpu,
+                    &mut batch,
+                    arena.view(t_emb_act)?,
+                    mod6_view,
+                    1,
+                    false,
+                    false,
+                )?;
+                audio.adaln_mod_f32_to_act(
+                    &mut batch,
+                    arena.view(x_f32)?,
+                    scale_msa,
+                    shift_msa,
+                    arena.view(norm_act)?,
+                    AudioInferAdaLnZeroParams {
+                        rows: rows2 as u32,
+                        dim: d as u32,
+                        eps: 1e-6,
+                        mode: 0,
+                    },
+                )?;
+                blk.to_qkv.encode_bf16(
+                    &self.gpu,
+                    &mut batch,
+                    arena.view(norm_act)?,
+                    arena.view(qkv_act)?,
+                    rows2,
+                    false,
+                    false,
+                )?;
+                let qkv_params = AudioInferDitQkvRopeParams {
                     batch: 2,
                     seq_len: seq_len as u32,
                     n_heads: dit.heads as u32,
                     head_dim: dit.dim_head as u32,
-                    chunk_size: chunk_size as u32,
-                    num_left_chunks: dit.num_decoding_left_chunks,
-                    scale,
+                    rope_theta: 10_000.0,
                     pad: 0,
-                },
-            )?;
-            b3.commit_and_wait()?;
-            let sdpa_bhtd = self.gpu.read_f32(&sdpa_out_buf, rows2 * inner)?;
-            let sdpa_btd = transpose_bhtd_to_btd(&sdpa_bhtd, 2, dit.heads, seq_len, dit.dim_head);
-            let sdpa_bf16 = self.gpu.upload_bf16_from_f32(&sdpa_btd)?;
+                };
+                audio.dit_qkv_rope_act_to_f32(
+                    &mut batch,
+                    arena.view(qkv_act)?,
+                    arena.view(q_f32)?,
+                    arena.view(k_f32)?,
+                    arena.view(v_f32)?,
+                    qkv_params,
+                )?;
+                audio.chunk_causal_sdpa_f32(
+                    &mut batch,
+                    arena.view(q_f32)?,
+                    arena.view(k_f32)?,
+                    arena.view(v_f32)?,
+                    arena.view(sdpa_f32)?,
+                    AudioInferChunkCausalSdpaParams {
+                        batch: 2,
+                        seq_len: seq_len as u32,
+                        n_heads: dit.heads as u32,
+                        head_dim: dit.dim_head as u32,
+                        chunk_size: chunk_size as u32,
+                        num_left_chunks: dit.num_decoding_left_chunks,
+                        scale,
+                        pad: 0,
+                    },
+                )?;
+                audio.bhtd_to_btd_f32_to_act(
+                    &mut batch,
+                    arena.view(sdpa_f32)?,
+                    arena.view(sdpa_act)?,
+                    qkv_params,
+                )?;
+                blk.to_out.encode_bf16(
+                    &self.gpu,
+                    &mut batch,
+                    arena.view(sdpa_act)?,
+                    arena.view(out_act)?,
+                    rows2,
+                    false,
+                    false,
+                )?;
+                audio.adaln_gate_act_to_f32(
+                    &mut batch,
+                    arena.view(out_act)?,
+                    gate_msa,
+                    arena.view(x_f32)?,
+                    arena.view(x_f32)?,
+                    AudioInferAdaLnZeroParams {
+                        rows: rows2 as u32,
+                        dim: d as u32,
+                        eps: 1e-6,
+                        mode: 1,
+                    },
+                )?;
+                audio.adaln_mod_f32_to_act(
+                    &mut batch,
+                    arena.view(x_f32)?,
+                    scale_mlp,
+                    shift_mlp,
+                    arena.view(norm_act)?,
+                    AudioInferAdaLnZeroParams {
+                        rows: rows2 as u32,
+                        dim: d as u32,
+                        eps: 1e-6,
+                        mode: 0,
+                    },
+                )?;
+                blk.ff0.encode_bf16(
+                    &self.gpu,
+                    &mut batch,
+                    arena.view(norm_act)?,
+                    arena.view(ff_h_act)?,
+                    rows2,
+                    true,
+                    false,
+                )?;
+                blk.ff2.encode_bf16(
+                    &self.gpu,
+                    &mut batch,
+                    arena.view(ff_h_act)?,
+                    arena.view(out_act)?,
+                    rows2,
+                    false,
+                    false,
+                )?;
+                audio.adaln_gate_act_to_f32(
+                    &mut batch,
+                    arena.view(out_act)?,
+                    gate_mlp,
+                    arena.view(x_f32)?,
+                    arena.view(x_f32)?,
+                    AudioInferAdaLnZeroParams {
+                        rows: rows2 as u32,
+                        dim: d as u32,
+                        eps: 1e-6,
+                        mode: 1,
+                    },
+                )?;
+            }
 
-            // `to_out` on GPU -> gated residual `adaln_zero(mode=1)` + MLP `adaln_zero(mode=0)`
-            let mut b4 = self.gpu.backend().begin_batch()?;
-            blk.to_out.encode_bf16(
+            // 5. Final AdaLNZero + `proj_out` + CFG Euler velocity update
+            let mod2_view = mod6_view.subslice(0, 2 * d_bf16_bytes)?;
+            self.norm_out.encode_bf16(
                 &self.gpu,
-                &mut b4,
-                sdpa_bf16.view(),
-                out_bf16_buf.view(),
-                rows2,
+                &mut batch,
+                arena.view(t_emb_act)?,
+                mod2_view,
+                1,
                 false,
                 false,
             )?;
-            b4.commit_and_wait()?;
-            let attn_out_f32 = self.gpu.read_bf16_as_f32(&out_bf16_buf, rows2 * d)?;
-            let attn_out_buf = self.gpu.upload_f32(&attn_out_f32)?;
-
-            let mut b5 = self.gpu.backend().begin_batch()?;
-            self.gpu.audio().adaln_zero_f32(
-                &mut b5,
-                attn_out_buf.view(),
-                b_gate_msa.view(),
-                x_f32_buf.view(),
-                x_f32_buf.view(),
-                AudioInferAdaLnZeroParams {
-                    rows: rows2 as u32,
-                    dim: d as u32,
-                    eps: 1e-6,
-                    mode: 1,
-                },
-            )?;
-            self.gpu.audio().adaln_zero_f32(
-                &mut b5,
-                x_f32_buf.view(),
-                b_scale_mlp.view(),
-                b_shift_mlp.view(),
-                norm_f32_buf.view(),
+            let scale_out = mod6_view.subslice(0, d_bf16_bytes)?;
+            let shift_out = mod6_view.subslice(d_bf16_bytes, d_bf16_bytes)?;
+            audio.adaln_mod_f32_to_act(
+                &mut batch,
+                arena.view(x_f32)?,
+                scale_out,
+                shift_out,
+                arena.view(norm_act)?,
                 AudioInferAdaLnZeroParams {
                     rows: rows2 as u32,
                     dim: d as u32,
@@ -640,126 +847,30 @@ impl<B: Backend> GpuCausalDiT<B> {
                     mode: 0,
                 },
             )?;
-            b5.commit_and_wait()?;
-            let ff_norm_host = self.gpu.read_f32(&norm_f32_buf, rows2 * d)?;
-            let ff_norm_bf16 = self.gpu.upload_bf16_from_f32(&ff_norm_host)?;
-
-            // MLP `ff0` (with fused GELU) -> `ff2` on GPU -> gated residual `adaln_zero(mode=1)`
-            let mut b6 = self.gpu.backend().begin_batch()?;
-            blk.ff0.encode_bf16(
+            self.proj_out.encode_bf16(
                 &self.gpu,
-                &mut b6,
-                ff_norm_bf16.view(),
-                ff_h_bf16_buf.view(),
-                rows2,
-                true,
-                false,
-            )?;
-            blk.ff2.encode_bf16(
-                &self.gpu,
-                &mut b6,
-                ff_h_bf16_buf.view(),
-                out_bf16_buf.view(),
+                &mut batch,
+                arena.view(norm_act)?,
+                arena.view(vel_act)?,
                 rows2,
                 false,
                 false,
             )?;
-            b6.commit_and_wait()?;
-            let ff_out_f32 = self.gpu.read_bf16_as_f32(&out_bf16_buf, rows2 * d)?;
-            let ff_out_buf = self.gpu.upload_f32(&ff_out_f32)?;
-
-            let mut b7 = self.gpu.backend().begin_batch()?;
-            self.gpu.audio().adaln_zero_f32(
-                &mut b7,
-                ff_out_buf.view(),
-                b_gate_mlp.view(),
-                x_f32_buf.view(),
-                x_f32_buf.view(),
-                AudioInferAdaLnZeroParams {
-                    rows: rows2 as u32,
-                    dim: d as u32,
-                    eps: 1e-6,
-                    mode: 1,
+            audio.cfg_euler_step_act(
+                &mut batch,
+                arena.view(vel_act)?,
+                x_mel_buf.view(),
+                AudioInferCfgEulerParams {
+                    n: (seq_len * mel_dim) as u32,
+                    dt,
+                    cfg_rate,
+                    pad: 0,
                 },
             )?;
-            b7.commit_and_wait()?;
         }
 
-        // 5. Final AdaLNZero + `proj_out` on GPU
-        let mod2 = self.norm_out.forward_f32(&self.gpu, &t_silu, 1)?;
-        let b_scale_out = self.gpu.upload_f32(&mod2[0..d])?;
-        let b_shift_out = self.gpu.upload_f32(&mod2[d..2 * d])?;
-        let mut bf = self.gpu.backend().begin_batch()?;
-        self.gpu.audio().adaln_zero_f32(
-            &mut bf,
-            x_f32_buf.view(),
-            b_scale_out.view(),
-            b_shift_out.view(),
-            norm_f32_buf.view(),
-            AudioInferAdaLnZeroParams {
-                rows: rows2 as u32,
-                dim: d as u32,
-                eps: 1e-6,
-                mode: 0,
-            },
-        )?;
-        bf.commit_and_wait()?;
-        let final_norm = self.gpu.read_f32(&norm_f32_buf, rows2 * d)?;
-        let vel_all = self.proj_out.forward_f32(&self.gpu, &final_norm, rows2)?;
-        let split = seq_len * mel_dim;
-        Ok((vel_all[..split].to_vec(), vel_all[split..].to_vec()))
-    }
-
-    fn forward_conv_pos_causal_gpu(&self, x_tc: &[f32], seq_len: usize) -> Result<Vec<f32>> {
-        let d = self.cfg.dit.dim;
-        let x_ct = transpose_tc_to_ct(x_tc, seq_len, d);
-        let bx = self.gpu.upload_f32(&x_ct)?;
-        let bh1 = self.gpu.alloc_host_f32(d * seq_len)?;
-        let mut b1 = self.gpu.backend().begin_batch()?;
-        self.conv_pos1.encode_f32(
-            &self.gpu,
-            &mut b1,
-            bx.view(),
-            None,
-            bh1.view(),
-            seq_len,
-            1,
-            false,
-        )?;
-        b1.commit_and_wait()?;
-        let mut h1 = self.gpu.read_f32(&bh1, d * seq_len)?;
-        for v in &mut h1 {
-            let sp = if *v > 20.0 {
-                *v
-            } else {
-                (1.0_f32 + v.exp()).ln()
-            };
-            *v *= sp.tanh();
-        }
-        let bx2 = self.gpu.upload_f32(&h1)?;
-        let bh2 = self.gpu.alloc_host_f32(d * seq_len)?;
-        let mut b2 = self.gpu.backend().begin_batch()?;
-        self.conv_pos2.encode_f32(
-            &self.gpu,
-            &mut b2,
-            bx2.view(),
-            None,
-            bh2.view(),
-            seq_len,
-            1,
-            false,
-        )?;
-        b2.commit_and_wait()?;
-        let mut h2 = self.gpu.read_f32(&bh2, d * seq_len)?;
-        for v in &mut h2 {
-            let sp = if *v > 20.0 {
-                *v
-            } else {
-                (1.0_f32 + v.exp()).ln()
-            };
-            *v *= sp.tanh();
-        }
-        Ok(transpose_ct_to_tc(&h2, d, seq_len))
+        batch.commit_and_wait()?;
+        self.gpu.read_f32(&x_mel_buf, seq_len * mel_dim)
     }
 
     fn slice_noise(&self, seq_len: usize) -> Vec<f32> {
@@ -785,61 +896,10 @@ impl<B: Backend> GpuCausalDiT<B> {
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
-fn unpack_qkv_and_rope(
-    qkv: &[f32],
-    q_bhtd: &mut [f32],
-    k_bhtd: &mut [f32],
-    v_bhtd: &mut [f32],
-    seq_len: usize,
-    heads: usize,
-    hd: usize,
-) {
-    let inner = heads * hd;
-    let half = hd / 2;
-    for b in 0..2 {
-        for t in 0..seq_len {
-            let src = &qkv[(b * seq_len + t) * (3 * inner)..(b * seq_len + t + 1) * (3 * inner)];
-            for h in 0..heads {
-                let dst_off = ((b * heads + h) * seq_len + t) * hd;
-                let q_src = &src[h * hd..(h + 1) * hd];
-                let k_src = &src[inner + h * hd..inner + (h + 1) * hd];
-                let v_src = &src[2 * inner + h * hd..2 * inner + (h + 1) * hd];
-                for i in 0..half {
-                    let freq = 1.0_f32 / 10_000.0_f32.powf((2 * i) as f32 / (hd as f32));
-                    let (sin, cos) = ((t as f32) * freq).sin_cos();
-                    let (q0, q1) = (q_src[2 * i], q_src[2 * i + 1]);
-                    q_bhtd[dst_off + 2 * i] = q0 * cos - q1 * sin;
-                    q_bhtd[dst_off + 2 * i + 1] = q1 * cos + q0 * sin;
-                    let (k0, k1) = (k_src[2 * i], k_src[2 * i + 1]);
-                    k_bhtd[dst_off + 2 * i] = k0 * cos - k1 * sin;
-                    k_bhtd[dst_off + 2 * i + 1] = k1 * cos + k0 * sin;
-                }
-                v_bhtd[dst_off..dst_off + hd].copy_from_slice(v_src);
-            }
-        }
-    }
-}
-
-fn transpose_bhtd_to_btd(
-    src: &[f32],
-    batch: usize,
-    heads: usize,
-    t_len: usize,
-    hd: usize,
-) -> Vec<f32> {
-    let inner = heads * hd;
-    let mut out = vec![0.0_f32; batch * t_len * inner];
-    for b in 0..batch {
-        for h in 0..heads {
-            for t in 0..t_len {
-                let s = ((b * heads + h) * t_len + t) * hd;
-                let d = (b * t_len + t) * inner + h * hd;
-                out[d..d + hd].copy_from_slice(&src[s..s + hd]);
-            }
-        }
-    }
-    out
+const fn align_up(bytes: usize) -> usize {
+    let mask = ARENA_ALIGN - 1;
+    let clamped = if bytes < 16 { 16 } else { bytes };
+    clamped.saturating_add(mask) & !mask
 }
 
 fn transpose_tc_to_ct(src: &[f32], t_len: usize, c_len: usize) -> Vec<f32> {

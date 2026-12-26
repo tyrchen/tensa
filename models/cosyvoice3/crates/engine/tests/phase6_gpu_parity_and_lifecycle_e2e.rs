@@ -1378,15 +1378,17 @@ mod metal_e2e {
             .synthesize(&req, &cancel)
             .expect("real offline synth");
         let dur_s = (pcm.len() as f64) / f64::from(COSYVOICE3_SAMPLE_RATE);
+        let nan_cnt = pcm.iter().filter(|v| !v.is_finite()).count();
         let rms = (pcm
             .iter()
+            .filter(|v| v.is_finite())
             .map(|&s| f64::from(s) * f64::from(s))
             .sum::<f64>()
             / (pcm.len().max(1) as f64))
             .sqrt();
         println!(
             "[REAL-CV3] offline: tokens={} mel={} samples={} dur={:.2}s elapsed={:.1}ms RTF={:.3} \
-             rms={:.4} truncated={}",
+             rms={:.4} nan={} truncated={}",
             stats.speech_tokens,
             stats.mel_frames,
             stats.audio_samples,
@@ -1394,8 +1396,51 @@ mod metal_e2e {
             stats.elapsed_ms,
             stats.rtf,
             rms,
+            nan_cnt,
             stats.truncated
         );
+        // Warm-voice offline benchmark (cached voice profile, steady-state synthesis)
+        let (_pcm_warm, warm_stats) = engine
+            .synthesize(&req, &cancel)
+            .expect("real warm offline synth");
+        println!(
+            "[REAL-CV3] warm offline: tokens={} mel={} dur={:.2}s elapsed={:.1}ms RTF={:.3}",
+            warm_stats.speech_tokens,
+            warm_stats.mel_frames,
+            (warm_stats.audio_samples as f64) / f64::from(COSYVOICE3_SAMPLE_RATE),
+            warm_stats.elapsed_ms,
+            warm_stats.rtf
+        );
+
+        // Stage-by-stage timing breakdown (warm voice cache)
+        {
+            let prof = engine.resolve_voice_profile(&req).expect("cached voice");
+            let sample_toks: Vec<u32> = (0..164u32).map(|i| (i * 13) % 6561).collect();
+            let t_flow = std::time::Instant::now();
+            let (mel, mel_frames) = engine
+                .flow_infer_mel(
+                    &sample_toks,
+                    &prof.prompt_speech_tokens,
+                    &prof.prompt_mel,
+                    prof.prompt_mel_frames,
+                    &prof.speaker_embedding,
+                    false,
+                    true,
+                )
+                .expect("stage flow");
+            let flow_ms = t_flow.elapsed().as_secs_f64() * 1_000.0;
+            let mel_nan = mel.iter().filter(|v| !v.is_finite()).count();
+            let t_hift = std::time::Instant::now();
+            let wav = engine
+                .hift_synthesize(&mel, mel_frames, true, None)
+                .expect("stage hift");
+            let hift_ms = t_hift.elapsed().as_secs_f64() * 1_000.0;
+            let wav_nan = wav.iter().filter(|v| !v.is_finite()).count();
+            println!(
+                "[REAL-CV3] stages (164 tok / {mel_frames} mel): flow={flow_ms:.1}ms \
+                 (nan={mel_nan}) | hift={hift_ms:.1}ms (nan={wav_nan})"
+            );
+        }
         assert!(
             pcm.len() >= 12_000,
             "real synthesis audio unexpectedly short"

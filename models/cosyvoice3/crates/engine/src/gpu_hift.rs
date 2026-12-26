@@ -8,51 +8,57 @@
 //!   persisted in [`HiFtStreamState::conv_caches`] for seamless streaming chunk boundaries.
 #![forbid(unsafe_code)]
 
-use std::{f64::consts::PI, fmt, sync::Arc};
+use std::{
+    collections::HashMap,
+    f64::consts::PI,
+    fmt,
+    sync::{Arc, Mutex},
+};
 
-use tensa_core::{Backend, CommandList as _, DeviceBuffer as _};
-use tensa_ops::AudioInferNsfSineParams;
+use tensa_core::{
+    ARENA_ALIGN, Backend, CommandList as _, DeviceBuffer as _, Placement, ScratchArena,
+};
+use tensa_ops::{
+    AudioInferAddCtParams, AudioInferCacheExtractParams, AudioInferElemActParams,
+    AudioInferNsfSineParams, AudioInferSnakeParams, AudioInferStridedConv1dParams,
+    AudioInferUpsampleParams,
+};
 
 use crate::{
     config::{CosyVoice3Config, HiFiGanConfig},
     error::{CosyVoice3Error, Result},
     gpu::{CosyGpuRuntime, GpuConv1d},
+    gpu_hift_weights::{
+        GpuResBlock, GpuStridedConv1d, get_1d, get_2d, load_gpu_conv1d, load_gpu_conv1d_any,
+        load_gpu_resblock, load_gpu_strided_conv1d,
+    },
     hift::HiFtStreamState,
     weights::WeightStore,
 };
-
-struct HostConv1d {
-    weight: Vec<f32>,
-    bias: Vec<f32>,
-    c_out: usize,
-    c_in: usize,
-    kernel_size: usize,
-}
-
-struct GpuResBlock<B: Backend> {
-    convs1: Vec<(GpuConv1d<B>, usize)>, // (conv, dilation)
-    convs2: Vec<GpuConv1d<B>>,
-    alphas1: Vec<Vec<f32>>,
-    alphas2: Vec<Vec<f32>>,
-}
 
 /// GPU-resident `CausalHiFTGenerator` vocoder.
 pub struct GpuCausalHiFT<B: Backend> {
     gpu: Arc<CosyGpuRuntime<B>>,
     cfg: HiFiGanConfig,
-    f0_layers: Vec<HostConv1d>,
+    f0_layers: Vec<GpuConv1d<B>>,
     f0_classifier_w: Vec<f32>,
     f0_classifier_b: f32,
     source_linear_w: Vec<f32>,
     source_linear_b: f32,
     conv_pre: GpuConv1d<B>,
     ups: Vec<GpuConv1d<B>>,
-    source_downs: Vec<(HostConv1d, usize)>,
+    source_downs: Vec<GpuStridedConv1d<B>>,
     source_resblocks: Vec<GpuResBlock<B>>,
     resblocks: Vec<GpuResBlock<B>>,
     conv_post: GpuConv1d<B>,
     hann_window: Vec<f64>,
+    hann_sq: Vec<f64>,
+    stft_cos: Vec<f64>,  // [n_bins * n_fft] (weighted by hann_window)
+    stft_sin: Vec<f64>,  // [n_bins * n_fft] (weighted by hann_window)
+    istft_cos: Vec<f64>, // [n_bins * n_fft] (weighted by mult / n_fft)
+    istft_sin: Vec<f64>, // [n_bins * n_fft] (weighted by mult / n_fft)
     rand_ini: Vec<f64>,
+    scratch: Mutex<Option<ScratchArena<B>>>,
 }
 
 impl<B: Backend> fmt::Debug for GpuCausalHiFT<B> {
@@ -91,7 +97,14 @@ impl<B: Backend> GpuCausalHiFT<B> {
             let k = if i == 0 { 4 } else { 3 };
             let pt = format!("{pfx}f0_predictor.condnet.{}", i * 2);
             let mlx = format!("{pfx}f0_predictor.condnet_{}", i * 2);
-            f0_layers.push(load_host_conv1d_any(store, &[&pt, &mlx], cond_ch, cin, k)?);
+            f0_layers.push(load_gpu_conv1d_any(
+                &gpu,
+                store,
+                &[&pt, &mlx],
+                cond_ch,
+                cin,
+                k,
+            )?);
         }
         let f0_classifier_w = get_2d(
             store,
@@ -136,16 +149,15 @@ impl<B: Backend> GpuCausalHiFT<B> {
             let ch = cfg.base_channels >> (i + 1);
             let down_rate: usize = cfg.upsample_rates[i + 1..].iter().product();
             let k_down = if down_rate == 1 { 1 } else { down_rate * 2 };
-            source_downs.push((
-                load_host_conv1d(
-                    store,
-                    &format!("{pfx}source_downs.{i}"),
-                    ch,
-                    stft_ch,
-                    k_down,
-                )?,
+            source_downs.push(load_gpu_strided_conv1d(
+                &gpu,
+                store,
+                &format!("{pfx}source_downs.{i}"),
+                ch,
+                stft_ch,
+                k_down,
                 down_rate,
-            ));
+            )?);
             let s_k = cfg
                 .source_resblock_kernel_sizes
                 .get(i)
@@ -188,10 +200,30 @@ impl<B: Backend> GpuCausalHiFT<B> {
         let conv_post =
             load_gpu_conv1d(&gpu, store, &format!("{pfx}conv_post"), stft_ch, last_ch, 7)?;
 
+        let n_fft = cfg.istft_n_fft;
+        let n_bins = n_fft / 2 + 1;
         #[allow(clippy::cast_precision_loss)]
-        let hann_window: Vec<f64> = (0..cfg.istft_n_fft)
-            .map(|n| 0.5 * (1.0 - (2.0 * PI * (n as f64) / (cfg.istft_n_fft as f64)).cos()))
+        let hann_window: Vec<f64> = (0..n_fft)
+            .map(|n| 0.5 * (1.0 - (2.0 * PI * (n as f64) / (n_fft as f64)).cos()))
             .collect();
+        let hann_sq: Vec<f64> = hann_window.iter().map(|&w| w * w).collect();
+        let mut stft_cos = vec![0.0_f64; n_bins * n_fft];
+        let mut stft_sin = vec![0.0_f64; n_bins * n_fft];
+        let mut istft_cos = vec![0.0_f64; n_bins * n_fft];
+        let mut istft_sin = vec![0.0_f64; n_bins * n_fft];
+        #[allow(clippy::cast_precision_loss)]
+        for k in 0..n_bins {
+            let mult = if k == 0 || k + 1 == n_bins { 1.0 } else { 2.0 } / (n_fft as f64);
+            for n in 0..n_fft {
+                let angle = 2.0 * PI * (k as f64) * (n as f64) / (n_fft as f64);
+                let (s, c) = angle.sin_cos();
+                let w = hann_window[n];
+                stft_cos[k * n_fft + n] = w * c;
+                stft_sin[k * n_fft + n] = -w * s;
+                istft_cos[k * n_fft + n] = mult * c;
+                istft_sin[k * n_fft + n] = mult * s;
+            }
+        }
         let mut rand_ini = vec![0.0_f64; n_harm];
         for (h, slot) in rand_ini.iter_mut().enumerate().skip(1) {
             #[allow(clippy::cast_precision_loss)]
@@ -215,8 +247,41 @@ impl<B: Backend> GpuCausalHiFT<B> {
             resblocks,
             conv_post,
             hann_window,
+            hann_sq,
+            stft_cos,
+            stft_sin,
+            istft_cos,
+            istft_sin,
             rand_ini,
+            scratch: Mutex::new(None),
         })
+    }
+
+    /// Appends all GPU weight buffers owned by this vocoder into `out` for `ResidencySet` wiring.
+    pub fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
+        for f0 in &self.f0_layers {
+            f0.collect_buffers(out);
+        }
+        self.conv_pre.collect_buffers(out);
+        for up in &self.ups {
+            up.collect_buffers(out);
+        }
+        for sd in &self.source_downs {
+            out.push(&sd.weight_f32);
+            out.push(&sd.bias_f32);
+        }
+        for rb in self.source_resblocks.iter().chain(self.resblocks.iter()) {
+            for (c1, _) in &rb.convs1 {
+                c1.collect_buffers(out);
+            }
+            for c2 in &rb.convs2 {
+                c2.collect_buffers(out);
+            }
+            for a in rb.alphas1.iter().chain(rb.alphas2.iter()) {
+                out.push(a);
+            }
+        }
+        self.conv_post.collect_buffers(out);
     }
 
     /// Synthesizes 24 kHz mono PCM from `[n_frames, in_channels]` mel using GPU NSF + GPU causal
@@ -265,8 +330,9 @@ impl<B: Backend> GpuCausalHiFT<B> {
             }
         }
 
-        // 1. FP64 F0 predictor (exact pitch precision)
-        let f0_frames = self.predict_f0_fp64(&mel_ct, total_frames);
+        // 1. GPU F0 predictor (5 causal convs + ELU in 1 batch) + exact FP64 classifier & phase
+        let b_mel = self.gpu.upload_f32(&mel_ct)?;
+        let f0_frames = self.predict_f0_gpu(&b_mel, total_frames)?;
 
         // 2. GPU NSF harmonic excitation (`audio_infer_nsf_sine_source_f32`)
         let source_wav = self.generate_nsf_source_gpu(
@@ -276,118 +342,297 @@ impl<B: Backend> GpuCausalHiFT<B> {
             stream_state.as_deref_mut(),
         )?;
 
-        // 3. Centered STFT(n_fft=16, hop=4) -> [n_fft + 2, n_stft_frames]
+        // 3. Fast LUT centered STFT(n_fft=16, hop=4) -> upload once; `source_downs` runs on GPU!
         let (s_stft, n_stft) = self.stft_1d(&source_wav);
+        let b_stft = self.gpu.upload_f32(&s_stft)?;
+
+        let mut max_stage_elems = self.cfg.base_channels * total_frames;
+        let mut max_up_elems = max_stage_elems;
+        let mut stage_s_t = Vec::with_capacity(self.source_downs.len());
+        {
+            let mut sim_t = total_frames;
+            for (i, &rate) in self.cfg.upsample_rates.iter().enumerate() {
+                let cur_ch = self.cfg.base_channels >> i;
+                let next_ch = cur_ch / 2;
+                let up_t = sim_t * rate;
+                max_up_elems = max_up_elems.max(cur_ch * up_t);
+                let sd = &self.source_downs[i];
+                let left_pad = if sd.stride == 1 {
+                    sd.kernel_size.saturating_sub(1)
+                } else {
+                    sd.kernel_size.saturating_sub(sd.stride)
+                };
+                let t_padded = n_stft + left_pad;
+                let s_t = if t_padded >= sd.kernel_size {
+                    (t_padded - sd.kernel_size) / sd.stride + 1
+                } else {
+                    1
+                };
+                max_stage_elems = max_stage_elems.max(next_ch * up_t).max(next_ch * s_t);
+                stage_s_t.push((s_t, left_pad));
+                sim_t = up_t;
+            }
+        }
+        let final_t = total_frames * upsample_prod;
+        let stft_ch = self.cfg.istft_n_fft + 2;
+
+        // Upload any existing streaming conv caches up front and allocate tiny staging buffers for
+        // next-chunk cache extraction inside the SAME single CommandBatch.
+        let mut prev_cache_bufs: HashMap<String, B::Buffer> = HashMap::new();
+        let mut next_cache_staging: Vec<(String, usize, B::Buffer)> = Vec::new();
+        if let Some(st) = stream_state.as_ref() {
+            for (k, vals) in &st.conv_caches {
+                prev_cache_bufs.insert(k.clone(), self.gpu.upload_f32(vals)?);
+            }
+        }
+
+        let b_spec = self.gpu.alloc_host_f32(stft_ch * final_t)?;
+
+        let need_arena =
+            align_up(max_stage_elems * 4) * 6 + align_up(max_up_elems * 4) + ARENA_ALIGN * 8;
+        let mut guard = self
+            .scratch
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard
+            .as_ref()
+            .is_none_or(|a| a.capacity_bytes() < need_arena)
+        {
+            *guard = Some(ScratchArena::new(
+                self.gpu.backend().as_ref(),
+                need_arena,
+                Placement::Device,
+            )?);
+        }
+        let arena = guard
+            .as_mut()
+            .ok_or_else(|| CosyVoice3Error::Audio("HiFT ScratchArena unavailable".to_owned()))?;
+        arena.reset();
+        let x_slot = arena.reserve(max_stage_elems * 4)?;
+        let up_slot = arena.reserve(max_up_elems * 4)?;
+        let s_down_slot = arena.reserve(max_stage_elems * 4)?;
+        let acc_slot = arena.reserve(max_stage_elems * 4)?;
+        let rb_x_slot = arena.reserve(max_stage_elems * 4)?;
+        let rb_t1_slot = arena.reserve(max_stage_elems * 4)?;
+        let rb_t2_slot = arena.reserve(max_stage_elems * 4)?;
+
+        let is_streaming = stream_state.is_some();
+        let audio = self.gpu.audio();
+        let mut batch = self.gpu.backend().begin_batch()?;
 
         // 4. GPU `conv_pre` (right-pad lookahead)
-        let mut x = self.run_gpu_conv1d(
-            &self.conv_pre,
-            &mel_ct,
+        self.conv_pre.encode_f32(
+            &self.gpu,
+            &mut batch,
+            b_mel.view(),
+            None,
+            arena.view(x_slot)?,
             total_frames,
-            commit_frames,
             1,
             true,
-            None,
         )?;
         let mut cur_t = total_frames;
         let mut cur_commit_t = commit_frames;
         let num_kernels = self.cfg.resblock_kernel_sizes.len();
 
-        // 5. Upsample stages (`NearestUpsample + GPU CausalConv1d + source fusion + GPU MRF`)
+        // 5. All upsample stages + source ResBlocks + MRF ResBlocks in ONE GPU CommandBatch
         for (i, &rate) in self.cfg.upsample_rates.iter().enumerate() {
-            for v in &mut x {
-                if *v < 0.0 {
-                    *v *= 0.1;
-                }
-            }
             let cur_ch = self.cfg.base_channels >> i;
+            let next_ch = cur_ch / 2;
             let up_t = cur_t * rate;
             let up_commit_t = cur_commit_t * rate;
-            let mut up_x = vec![0.0_f32; cur_ch * up_t];
-            for c in 0..cur_ch {
-                let src = &x[c * cur_t..(c + 1) * cur_t];
-                let dst = &mut up_x[c * up_t..(c + 1) * up_t];
-                for (ti, &val) in src.iter().enumerate() {
-                    for r in 0..rate {
-                        dst[ti * rate + r] = val;
-                    }
-                }
-            }
-            let next_ch = cur_ch / 2;
+
+            audio.elem_act_f32(
+                &mut batch,
+                arena.view(x_slot)?,
+                arena.view(x_slot)?,
+                AudioInferElemActParams {
+                    count: (cur_ch * cur_t) as u32,
+                    mode: 2, // LeakyReLU(0.1)
+                    alpha: 0.1,
+                    pad: 0,
+                },
+            )?;
+            audio.nearest_upsample_ct_f32(
+                &mut batch,
+                arena.view(x_slot)?,
+                arena.view(up_slot)?,
+                AudioInferUpsampleParams {
+                    channels: cur_ch as u32,
+                    in_len: cur_t as u32,
+                    stride: rate as u32,
+                    pad: 0,
+                },
+            )?;
+
             let up_key = format!("ups.{i}");
-            x = self.run_gpu_conv1d(
+            self.encode_stateful_conv1d(
+                &mut batch,
                 &self.ups[i],
-                &up_x,
+                arena.view(up_slot)?,
+                arena.view(x_slot)?,
                 up_t,
                 up_commit_t,
                 1,
-                false,
-                stream_state.as_deref_mut().map(|s| (s, up_key.as_str())),
+                is_streaming.then_some(up_key.as_str()),
+                &prev_cache_bufs,
+                &mut next_cache_staging,
             )?;
             cur_t = up_t;
             cur_commit_t = up_commit_t;
 
-            // Source branch fusion
-            let (ref s_down, d_stride) = self.source_downs[i];
-            let s_d = causal_conv1d_downsample_ct(&s_stft, n_stft, s_down, d_stride);
-            let s_t = s_d.len() / next_ch;
+            // Source branch strided Conv1d downsample + ResBlock + fusion on GPU
+            let sd = &self.source_downs[i];
+            let (s_t, left_pad) = stage_s_t[i];
+            audio.strided_conv1d_f32(
+                &mut batch,
+                b_stft.view(),
+                sd.weight_f32.view(),
+                sd.bias_f32.view(),
+                arena.view(s_down_slot)?,
+                AudioInferStridedConv1dParams {
+                    c_in: sd.c_in as u32,
+                    c_out: sd.c_out as u32,
+                    t_in: n_stft as u32,
+                    t_out: s_t as u32,
+                    kernel_size: sd.kernel_size as u32,
+                    stride: sd.stride as u32,
+                    left_pad: left_pad as u32,
+                },
+            )?;
             let s_commit_t = cur_commit_t.min(s_t);
-            let s_rb = self.run_gpu_resblock(
+            self.encode_gpu_resblock(
+                &mut batch,
                 &self.source_resblocks[i],
-                &s_d,
+                arena.view(s_down_slot)?,
+                arena.view(rb_x_slot)?,
+                arena.view(rb_t1_slot)?,
+                arena.view(rb_t2_slot)?,
                 next_ch,
                 s_t,
                 s_commit_t,
                 &format!("srb.{i}"),
-                stream_state.as_deref_mut(),
+                is_streaming,
+                &prev_cache_bufs,
+                &mut next_cache_staging,
             )?;
-            let fuse_t = cur_t.min(s_t);
-            for c in 0..next_ch {
-                for t in 0..fuse_t {
-                    x[c * cur_t + t] += s_rb[c * s_t + t];
-                }
-            }
+            audio.add_ct_f32(
+                &mut batch,
+                arena.view(x_slot)?,
+                arena.view(rb_x_slot)?,
+                AudioInferAddCtParams {
+                    channels: next_ch as u32,
+                    dst_t: cur_t as u32,
+                    src_t: s_t as u32,
+                    copy_t: cur_t.min(s_t) as u32,
+                },
+            )?;
 
-            // MRF ResBlocks on GPU
-            let mut acc = vec![0.0_f32; next_ch * cur_t];
+            // MRF ResBlocks averaged into `acc_slot`, then swapped into `x_slot`
+            let stage_elems = (next_ch * cur_t) as u32;
+            audio.elem_act_f32(
+                &mut batch,
+                arena.view(acc_slot)?,
+                arena.view(acc_slot)?,
+                AudioInferElemActParams {
+                    count: stage_elems,
+                    mode: 4, // zero-fill
+                    alpha: 0.0,
+                    pad: 0,
+                },
+            )?;
+            #[allow(clippy::cast_precision_loss)]
+            let inv_k = 1.0_f32 / (num_kernels as f32);
             for j in 0..num_kernels {
                 let rb_idx = i * num_kernels + j;
-                let rb = self.run_gpu_resblock(
+                self.encode_gpu_resblock(
+                    &mut batch,
                     &self.resblocks[rb_idx],
-                    &x,
+                    arena.view(x_slot)?,
+                    arena.view(rb_x_slot)?,
+                    arena.view(rb_t1_slot)?,
+                    arena.view(rb_t2_slot)?,
                     next_ch,
                     cur_t,
                     cur_commit_t,
                     &format!("rb.{rb_idx}"),
-                    stream_state.as_deref_mut(),
+                    is_streaming,
+                    &prev_cache_bufs,
+                    &mut next_cache_staging,
                 )?;
-                for (a, &r) in acc.iter_mut().zip(&rb) {
-                    *a += r;
-                }
+                audio.elem_act_f32(
+                    &mut batch,
+                    arena.view(rb_x_slot)?,
+                    arena.view(acc_slot)?,
+                    AudioInferElemActParams {
+                        count: stage_elems,
+                        mode: 3, // acc += inv_k * rb
+                        alpha: inv_k,
+                        pad: 0,
+                    },
+                )?;
             }
-            #[allow(clippy::cast_precision_loss)]
-            let inv_k = 1.0_f32 / (num_kernels as f32);
-            for a in &mut acc {
-                *a *= inv_k;
-            }
-            x = acc;
+            // Copy `acc_slot` -> `x_slot` via zero + add
+            audio.elem_act_f32(
+                &mut batch,
+                arena.view(x_slot)?,
+                arena.view(x_slot)?,
+                AudioInferElemActParams {
+                    count: stage_elems,
+                    mode: 4,
+                    alpha: 0.0,
+                    pad: 0,
+                },
+            )?;
+            audio.elem_act_f32(
+                &mut batch,
+                arena.view(acc_slot)?,
+                arena.view(x_slot)?,
+                AudioInferElemActParams {
+                    count: stage_elems,
+                    mode: 3,
+                    alpha: 1.0,
+                    pad: 0,
+                },
+            )?;
         }
 
-        // 6. Final LeakyReLU(0.01) -> GPU `conv_post` -> iSTFT -> clamp + same-interval cross-fade
-        for v in &mut x {
-            if *v < 0.0 {
-                *v *= 0.01;
-            }
-        }
-        let spec = self.run_gpu_conv1d(
+        // 6. Final LeakyReLU(0.01) -> GPU `conv_post` -> ONE SINGLE commit_and_wait!
+        let last_ch = self.cfg.base_channels >> self.cfg.upsample_rates.len();
+        audio.elem_act_f32(
+            &mut batch,
+            arena.view(x_slot)?,
+            arena.view(x_slot)?,
+            AudioInferElemActParams {
+                count: (last_ch * cur_t) as u32,
+                mode: 2, // LeakyReLU(0.01)
+                alpha: 0.01,
+                pad: 0,
+            },
+        )?;
+        self.encode_stateful_conv1d(
+            &mut batch,
             &self.conv_post,
-            &x,
+            arena.view(x_slot)?,
+            b_spec.view(),
             cur_t,
             cur_commit_t,
             1,
-            false,
-            stream_state.as_deref_mut().map(|s| (s, "conv_post")),
+            is_streaming.then_some("conv_post"),
+            &prev_cache_bufs,
+            &mut next_cache_staging,
         )?;
+
+        batch.commit_and_wait()?;
+
+        // Persist extracted streaming conv caches back into `HiFtStreamState`.
+        if let Some(st) = stream_state.as_deref_mut() {
+            for (key, len, buf) in next_cache_staging {
+                st.conv_caches.insert(key, self.gpu.read_f32(&buf, len)?);
+            }
+        }
+        let spec = self.gpu.read_f32(&b_spec, stft_ch * cur_t)?;
+
         let n_bins = self.cfg.istft_n_fft / 2 + 1;
         let mut real = vec![0.0_f64; n_bins * cur_t];
         let mut imag = vec![0.0_f64; n_bins * cur_t];
@@ -431,147 +676,213 @@ impl<B: Backend> GpuCausalHiFT<B> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_gpu_conv1d(
-        &self,
-        conv: &GpuConv1d<B>,
-        x_ct: &[f32],
+    fn encode_stateful_conv1d<'a>(
+        &'a self,
+        batch: &mut B::Batch,
+        conv: &'a GpuConv1d<B>,
+        x_view: B::View<'a>,
+        y_view: B::View<'a>,
         seq_len: usize,
         commit_len: usize,
         dilation: usize,
-        right_pad: bool,
-        stream_cache: Option<(&mut HiFtStreamState, &str)>,
-    ) -> Result<Vec<f32>> {
-        let bx = self.gpu.upload_f32(x_ct)?;
-        let by = self.gpu.alloc_host_f32(conv.c_out() * seq_len)?;
-        let need_cache = if right_pad {
-            0
-        } else {
-            dilation * conv.kernel_size().saturating_sub(1)
-        };
-
-        let cache_buf = if need_cache > 0
-            && let Some((st, key)) = &stream_cache
-            && let Some(prev) = st.conv_caches.get(*key)
-            && prev.len() == conv.c_in() * need_cache
-        {
-            Some(self.gpu.upload_f32(prev)?)
-        } else {
-            None
-        };
-
-        let mut batch = self.gpu.backend().begin_batch()?;
+        cache_key: Option<&str>,
+        prev_cache_bufs: &'a HashMap<String, B::Buffer>,
+        next_cache_staging: &mut Vec<(String, usize, B::Buffer)>,
+    ) -> Result<()> {
+        let need_cache = dilation * conv.kernel_size().saturating_sub(1);
+        let prev_buf = cache_key.and_then(|k| {
+            prev_cache_bufs
+                .get(k)
+                .filter(|b| b.len_bytes() >= conv.c_in() * need_cache * 4)
+        });
         conv.encode_f32(
             &self.gpu,
-            &mut batch,
-            bx.view(),
-            cache_buf.as_ref().map(|b| (b.view(), need_cache)),
-            by.view(),
+            batch,
+            x_view,
+            prev_buf.map(|b| (b.view(), need_cache)),
+            y_view,
             seq_len,
             dilation,
-            right_pad,
+            false,
         )?;
-        batch.commit_and_wait()?;
-
-        // Persist trailing `need_cache` input samples ending at `commit_len` per channel into
-        // `HiFtStreamState` so the next chunk resumes exactly at the start of the overlap frame.
         let commit_len = commit_len.min(seq_len);
         if need_cache > 0
             && commit_len > 0
-            && let Some((st, key)) = stream_cache
+            && let Some(key) = cache_key
         {
-            let cin = conv.c_in();
-            let mut next_cache = vec![0.0_f32; cin * need_cache];
-            if commit_len >= need_cache {
-                let start = commit_len - need_cache;
-                for c in 0..cin {
-                    next_cache[c * need_cache..(c + 1) * need_cache]
-                        .copy_from_slice(&x_ct[c * seq_len + start..c * seq_len + commit_len]);
-                }
-            } else {
-                let keep = need_cache - commit_len;
-                let prev_opt = st.conv_caches.get(key).cloned();
-                for c in 0..cin {
-                    if let Some(ref prev) = prev_opt
-                        && prev.len() == cin * need_cache
-                    {
-                        next_cache[c * need_cache..c * need_cache + keep].copy_from_slice(
-                            &prev[c * need_cache + commit_len..(c + 1) * need_cache],
-                        );
-                    }
-                    next_cache[c * need_cache + keep..(c + 1) * need_cache]
-                        .copy_from_slice(&x_ct[c * seq_len..c * seq_len + commit_len]);
-                }
-            }
-            st.conv_caches.insert(key.to_owned(), next_cache);
+            let cache_elems = conv.c_in() * need_cache;
+            let dst_buf = self.gpu.alloc_host_f32(cache_elems)?;
+            self.gpu.audio().extract_conv_cache_f32(
+                batch,
+                x_view,
+                prev_buf.map_or_else(|| self.gpu.zero_view(), |b| b.view()),
+                dst_buf.view(),
+                AudioInferCacheExtractParams {
+                    c_in: conv.c_in() as u32,
+                    seq_len: seq_len as u32,
+                    commit_len: commit_len as u32,
+                    cache_len: need_cache as u32,
+                    has_prev: u32::from(prev_buf.is_some()),
+                    pad: 0,
+                },
+            )?;
+            next_cache_staging.push((key.to_owned(), cache_elems, dst_buf));
         }
-
-        self.gpu.read_f32(&by, conv.c_out() * seq_len)
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn run_gpu_resblock(
-        &self,
-        rb: &GpuResBlock<B>,
-        x_in: &[f32],
+    fn encode_gpu_resblock<'a>(
+        &'a self,
+        batch: &mut B::Batch,
+        rb: &'a GpuResBlock<B>,
+        x_in: B::View<'a>,
+        x_cur: B::View<'a>,
+        t1: B::View<'a>,
+        t2: B::View<'a>,
         ch: usize,
         t: usize,
         commit_t: usize,
         key_prefix: &str,
-        mut stream_state: Option<&mut HiFtStreamState>,
-    ) -> Result<Vec<f32>> {
-        let mut x = x_in.to_vec();
+        is_streaming: bool,
+        prev_cache_bufs: &'a HashMap<String, B::Buffer>,
+        next_cache_staging: &mut Vec<(String, usize, B::Buffer)>,
+    ) -> Result<()> {
+        let elems = (ch * t) as u32;
+        let audio = self.gpu.audio();
+        // Initialize `x_cur = x_in`
+        audio.elem_act_f32(
+            batch,
+            x_cur,
+            x_cur,
+            AudioInferElemActParams {
+                count: elems,
+                mode: 4,
+                alpha: 0.0,
+                pad: 0,
+            },
+        )?;
+        audio.elem_act_f32(
+            batch,
+            x_in,
+            x_cur,
+            AudioInferElemActParams {
+                count: elems,
+                mode: 3,
+                alpha: 1.0,
+                pad: 0,
+            },
+        )?;
         for idx in 0..rb.convs1.len() {
-            let mut xt = snake_activation(&x, ch, t, &rb.alphas1[idx]);
+            audio.snake_f32(
+                batch,
+                x_cur,
+                rb.alphas1[idx].view(),
+                t1,
+                AudioInferSnakeParams {
+                    channels: ch as u32,
+                    seq_len: t as u32,
+                },
+            )?;
             let (ref c1, dil) = rb.convs1[idx];
             let k1 = format!("{key_prefix}.c1.{idx}");
-            xt = self.run_gpu_conv1d(
+            self.encode_stateful_conv1d(
+                batch,
                 c1,
-                &xt,
+                t1,
+                t2,
                 t,
                 commit_t,
                 dil,
-                false,
-                stream_state.as_deref_mut().map(|s| (s, k1.as_str())),
+                is_streaming.then_some(k1.as_str()),
+                prev_cache_bufs,
+                next_cache_staging,
             )?;
-            xt = snake_activation(&xt, ch, t, &rb.alphas2[idx]);
+            audio.snake_f32(
+                batch,
+                t2,
+                rb.alphas2[idx].view(),
+                t1,
+                AudioInferSnakeParams {
+                    channels: ch as u32,
+                    seq_len: t as u32,
+                },
+            )?;
             let k2 = format!("{key_prefix}.c2.{idx}");
-            xt = self.run_gpu_conv1d(
+            self.encode_stateful_conv1d(
+                batch,
                 &rb.convs2[idx],
-                &xt,
+                t1,
+                t2,
                 t,
                 commit_t,
                 1,
-                false,
-                stream_state.as_deref_mut().map(|s| (s, k2.as_str())),
+                is_streaming.then_some(k2.as_str()),
+                prev_cache_bufs,
+                next_cache_staging,
             )?;
-            for (dst, &delta) in x.iter_mut().zip(&xt) {
-                *dst += delta;
-            }
+            audio.elem_act_f32(
+                batch,
+                t2,
+                x_cur,
+                AudioInferElemActParams {
+                    count: elems,
+                    mode: 3,
+                    alpha: 1.0,
+                    pad: 0,
+                },
+            )?;
         }
-        Ok(x)
+        Ok(())
     }
 
-    fn predict_f0_fp64(&self, mel_ct: &[f32], n_frames: usize) -> Vec<f64> {
-        let mut cur: Vec<f64> = mel_ct.iter().map(|&v| f64::from(v)).collect();
+    fn predict_f0_gpu(&self, b_mel: &B::Buffer, n_frames: usize) -> Result<Vec<f64>> {
+        let ch = self.cfg.base_channels;
+        let elems = ch * n_frames;
+        let buf_a = self.gpu.alloc_host_f32(elems)?;
+        let buf_b = self.gpu.alloc_host_f32(elems)?;
+        let audio = self.gpu.audio();
+        let mut batch = self.gpu.backend().begin_batch()?;
         for (idx, layer) in self.f0_layers.iter().enumerate() {
             let right_pad = idx == 0;
-            cur = causal_conv1d_ct_f64(&cur, n_frames, layer, right_pad);
-            for v in &mut cur {
-                if *v < 0.0 {
-                    *v = v.exp() - 1.0;
-                }
-            }
+            let (src, dst) = if idx == 0 {
+                (b_mel.view(), buf_a.view())
+            } else if idx % 2 == 1 {
+                (buf_a.view(), buf_b.view())
+            } else {
+                (buf_b.view(), buf_a.view())
+            };
+            layer.encode_f32(
+                &self.gpu, &mut batch, src, None, dst, n_frames, 1, right_pad,
+            )?;
+            audio.elem_act_f32(
+                &mut batch,
+                dst,
+                dst,
+                AudioInferElemActParams {
+                    count: elems as u32,
+                    mode: 5, // ELU
+                    alpha: 1.0,
+                    pad: 0,
+                },
+            )?;
         }
-        let ch = self.cfg.base_channels;
+        batch.commit_and_wait()?;
+        let final_buf = if self.f0_layers.len() % 2 == 1 {
+            &buf_a
+        } else {
+            &buf_b
+        };
+        let feat = self.gpu.read_f32(final_buf, elems)?;
         let mut f0 = vec![0.0_f64; n_frames];
         for t in 0..n_frames {
             let mut acc = f64::from(self.f0_classifier_b);
             for c in 0..ch {
-                acc += cur[c * n_frames + t] * f64::from(self.f0_classifier_w[c]);
+                acc += f64::from(feat[c * n_frames + t]) * f64::from(self.f0_classifier_w[c]);
             }
             f0[t] = acc.abs();
         }
-        f0
+        Ok(f0)
     }
 
     #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
@@ -691,23 +1002,27 @@ impl<B: Backend> GpuCausalHiFT<B> {
         let padded_len = x.len() + 2 * pad;
         let n_frames = (padded_len.saturating_sub(n_fft)) / hop + 1;
         let mut out = vec![0.0_f32; (n_bins * 2) * n_frames];
+        let mut frame_buf = vec![0.0_f64; n_fft];
 
         for fr in 0..n_frames {
             let start = fr * hop;
+            for (n, slot) in frame_buf.iter_mut().enumerate().take(n_fft) {
+                let pos = start + n;
+                *slot = if pos >= pad && pos - pad < x.len() {
+                    f64::from(x[pos - pad])
+                } else {
+                    0.0
+                };
+            }
             for k in 0..n_bins {
                 let mut re = 0.0_f64;
                 let mut im = 0.0_f64;
-                let omega = -2.0 * PI * (k as f64) / (n_fft as f64);
-                for (n, &win) in self.hann_window.iter().enumerate().take(n_fft) {
-                    let pos = start + n;
-                    let sample = if pos >= pad && pos - pad < x.len() {
-                        f64::from(x[pos - pad])
-                    } else {
-                        0.0
-                    };
-                    let (s, c) = (omega * (n as f64)).sin_cos();
-                    re += sample * win * c;
-                    im += sample * win * s;
+                let cos_row = &self.stft_cos[k * n_fft..(k + 1) * n_fft];
+                let sin_row = &self.stft_sin[k * n_fft..(k + 1) * n_fft];
+                for n in 0..n_fft {
+                    let s = frame_buf[n];
+                    re += s * cos_row[n];
+                    im += s * sin_row[n];
                 }
                 out[k * n_frames + fr] = re as f32;
                 out[(n_bins + k) * n_frames + fr] = im as f32;
@@ -730,19 +1045,13 @@ impl<B: Backend> GpuCausalHiFT<B> {
             let start = fr * hop;
             for n in 0..n_fft {
                 let mut acc = 0.0_f64;
-                let omega = 2.0 * PI * (n as f64) / (n_fft as f64);
                 for k in 0..n_bins {
                     let re = real[k * n_frames + fr];
                     let im = imag[k * n_frames + fr];
-                    let (s, c) = (omega * (k as f64)).sin_cos();
-                    let term = re * c - im * s;
-                    let mult = if k == 0 || k == n_bins - 1 { 1.0 } else { 2.0 };
-                    acc += mult * term;
+                    acc += re * self.istft_cos[k * n_fft + n] - im * self.istft_sin[k * n_fft + n];
                 }
-                let sample = acc / (n_fft as f64);
-                let w = self.hann_window[n];
-                buf[start + n] += sample * w;
-                win_sq[start + n] += w * w;
+                buf[start + n] += acc * self.hann_window[n];
+                win_sq[start + n] += self.hann_sq[n];
             }
         }
 
@@ -758,219 +1067,8 @@ impl<B: Backend> GpuCausalHiFT<B> {
     }
 }
 
-fn snake_activation(x: &[f32], ch: usize, t: usize, alpha: &[f32]) -> Vec<f32> {
-    let mut out = vec![0.0_f32; ch * t];
-    for c in 0..ch {
-        let a = alpha[c].max(1e-6);
-        let inv_a = 1.0 / a;
-        let src = &x[c * t..(c + 1) * t];
-        let dst = &mut out[c * t..(c + 1) * t];
-        for (o, &v) in dst.iter_mut().zip(src) {
-            let s = (a * v).sin();
-            *o = v + inv_a * s * s;
-        }
-    }
-    out
-}
-
-fn causal_conv1d_ct_f64(x: &[f64], t: usize, conv: &HostConv1d, right_pad: bool) -> Vec<f64> {
-    let mut out = vec![0.0_f64; conv.c_out * t];
-    let pad = conv.kernel_size.saturating_sub(1);
-    for oc in 0..conv.c_out {
-        let b = f64::from(conv.bias[oc]);
-        let w_oc = oc * conv.c_in * conv.kernel_size;
-        for ti in 0..t {
-            let mut acc = b;
-            for ic in 0..conv.c_in {
-                let x_row = ic * t;
-                let w_row = w_oc + ic * conv.kernel_size;
-                for k in 0..conv.kernel_size {
-                    let pos = if right_pad {
-                        ti + k
-                    } else if ti + k >= pad {
-                        ti + k - pad
-                    } else {
-                        continue;
-                    };
-                    if pos < t {
-                        acc += x[x_row + pos] * f64::from(conv.weight[w_row + k]);
-                    }
-                }
-            }
-            out[oc * t + ti] = acc;
-        }
-    }
-    out
-}
-
-fn causal_conv1d_downsample_ct(
-    x: &[f32],
-    t_in: usize,
-    conv: &HostConv1d,
-    stride: usize,
-) -> Vec<f32> {
-    let left_pad = if stride == 1 {
-        conv.kernel_size.saturating_sub(1)
-    } else {
-        conv.kernel_size.saturating_sub(stride)
-    };
-    let t_padded = t_in + left_pad;
-    let t_out = if t_padded >= conv.kernel_size {
-        (t_padded - conv.kernel_size) / stride + 1
-    } else {
-        1
-    };
-    let mut out = vec![0.0_f32; conv.c_out * t_out];
-    for oc in 0..conv.c_out {
-        let b = conv.bias[oc];
-        let w_oc = oc * conv.c_in * conv.kernel_size;
-        for to in 0..t_out {
-            let mut acc = b;
-            for ic in 0..conv.c_in {
-                let x_row = ic * t_in;
-                let w_row = w_oc + ic * conv.kernel_size;
-                for k in 0..conv.kernel_size {
-                    let p_idx = to * stride + k;
-                    if p_idx >= left_pad && p_idx - left_pad < t_in {
-                        acc = x[x_row + (p_idx - left_pad)].mul_add(conv.weight[w_row + k], acc);
-                    }
-                }
-            }
-            out[oc * t_out + to] = acc;
-        }
-    }
-    out
-}
-
-fn load_host_conv1d_any(
-    store: &WeightStore,
-    prefixes: &[&str],
-    c_out: usize,
-    c_in: usize,
-    k: usize,
-) -> Result<HostConv1d> {
-    for &prefix in prefixes {
-        for suffix in ["", ".conv"] {
-            let wk = format!("{prefix}{suffix}.weight");
-            let bk = format!("{prefix}{suffix}.bias");
-            if store.contains(&wk) {
-                let weight = store.get_conv1d_oik(&wk, c_out, c_in, k)?;
-                let bias = if store.contains(&bk) {
-                    get_1d(store, &bk, c_out)?
-                } else {
-                    vec![0.0; c_out]
-                };
-                return Ok(HostConv1d {
-                    weight,
-                    bias,
-                    c_out,
-                    c_in,
-                    kernel_size: k,
-                });
-            }
-        }
-    }
-    Err(CosyVoice3Error::weight(
-        prefixes.join(" | "),
-        format!("missing Conv1d [{c_out}, {c_in}, {k}]"),
-    ))
-}
-
-fn load_host_conv1d(
-    store: &WeightStore,
-    prefix: &str,
-    c_out: usize,
-    c_in: usize,
-    k: usize,
-) -> Result<HostConv1d> {
-    load_host_conv1d_any(store, &[prefix], c_out, c_in, k)
-}
-
-fn load_gpu_conv1d<B: Backend>(
-    gpu: &CosyGpuRuntime<B>,
-    store: &WeightStore,
-    prefix: &str,
-    c_out: usize,
-    c_in: usize,
-    k: usize,
-) -> Result<GpuConv1d<B>> {
-    let host = load_host_conv1d_any(store, &[prefix], c_out, c_in, k)?;
-    GpuConv1d::upload(gpu, &host.weight, &host.bias, c_out, c_in, k, 1)
-}
-
-fn load_gpu_resblock<B: Backend>(
-    gpu: &CosyGpuRuntime<B>,
-    store: &WeightStore,
-    prefix: &str,
-    ch: usize,
-    k: usize,
-    dilations: &[usize],
-) -> Result<GpuResBlock<B>> {
-    let mut convs1 = Vec::with_capacity(dilations.len());
-    let mut convs2 = Vec::with_capacity(dilations.len());
-    let mut alphas1 = Vec::with_capacity(dilations.len());
-    let mut alphas2 = Vec::with_capacity(dilations.len());
-    for (i, &dil) in dilations.iter().enumerate() {
-        convs1.push((
-            load_gpu_conv1d(gpu, store, &format!("{prefix}.convs1.{i}"), ch, ch, k)?,
-            dil,
-        ));
-        convs2.push(load_gpu_conv1d(
-            gpu,
-            store,
-            &format!("{prefix}.convs2.{i}"),
-            ch,
-            ch,
-            k,
-        )?);
-        alphas1.push(load_snake_alpha(
-            store,
-            &format!("{prefix}.activations1.{i}.alpha"),
-            ch,
-        )?);
-        alphas2.push(load_snake_alpha(
-            store,
-            &format!("{prefix}.activations2.{i}.alpha"),
-            ch,
-        )?);
-    }
-    Ok(GpuResBlock {
-        convs1,
-        convs2,
-        alphas1,
-        alphas2,
-    })
-}
-
-fn load_snake_alpha(store: &WeightStore, key: &str, ch: usize) -> Result<Vec<f32>> {
-    let t = store.get_f32(key)?;
-    if t.data.len() != ch {
-        return Err(CosyVoice3Error::weight(
-            key,
-            format!("expected {ch} snake alpha params, got {:?}", t.shape),
-        ));
-    }
-    Ok(t.data)
-}
-
-fn get_1d(store: &WeightStore, key: &str, len: usize) -> Result<Vec<f32>> {
-    let t = store.get_f32(key)?;
-    if t.shape != [len] {
-        return Err(CosyVoice3Error::weight(
-            key,
-            format!("expected [{len}], got {:?}", t.shape),
-        ));
-    }
-    Ok(t.data)
-}
-
-fn get_2d(store: &WeightStore, key: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
-    let t = store.get_f32(key)?;
-    if t.shape != [rows, cols] {
-        return Err(CosyVoice3Error::weight(
-            key,
-            format!("expected [{rows}, {cols}], got {:?}", t.shape),
-        ));
-    }
-    Ok(t.data)
+const fn align_up(bytes: usize) -> usize {
+    let mask = ARENA_ALIGN - 1;
+    let clamped = if bytes < 16 { 16 } else { bytes };
+    clamped.saturating_add(mask) & !mask
 }

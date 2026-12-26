@@ -12,6 +12,7 @@ mod conv_norm;
 pub mod fbank;
 mod fused_audio;
 pub mod infer;
+pub mod infer_fused;
 mod params;
 mod stft_attn;
 
@@ -24,6 +25,12 @@ pub use infer::{
     AudioInferChunkCausalSdpaParams, AudioInferConvReorderParams, AudioInferGemmParams,
     AudioInferIm2ColParams, AudioInferNormParams, AudioInferNsfSineParams,
     AudioInferPosEmbChunkParams, AudioInferWindowedMhaParams, SharedAudioInferOps,
+};
+pub use infer_fused::{
+    AudioInferAddCtParams, AudioInferBtdBctParams, AudioInferCacheExtractParams,
+    AudioInferCfgEulerParams, AudioInferDitPackParams, AudioInferDitQkvRopeParams,
+    AudioInferElemActParams, AudioInferSnakeParams, AudioInferStridedConv1dParams,
+    AudioInferUpsampleParams,
 };
 pub use params::*;
 use tensa_core::{Backend, KernelLibrary, Result};
