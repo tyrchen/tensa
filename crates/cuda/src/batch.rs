@@ -8,14 +8,16 @@
 
 use std::{
     ffi::c_void,
-    fmt, ptr,
+    fmt,
+    ops::Range,
+    ptr,
     sync::{Arc, Mutex, PoisonError},
 };
 
 use cudarc::driver::{CudaEvent, CudaModule, CudaStream, result, sys};
 use tensa_core::{
     BackendError, BatchOptions, CommandList, DType, DeviceView, GemmDescriptor, GemmLayout,
-    KernelEncoder, PendingWork, Result,
+    KernelEncoder, PendingWork, Result, cuda_launch_args,
 };
 
 use crate::{
@@ -102,6 +104,29 @@ impl BatchStorage {
         self.launches.clear();
         self.cublaslt_ops.clear();
         self.dag_events.clear();
+    }
+
+    /// Appends the parameters of one launch: the leading arguments every kernel declares
+    /// ([`tensa_core::CUDA_LAUNCH_PARAMS`]), then every bound slot in index order. Returns their
+    /// range in `param_offsets`.
+    fn push_launch_params(&mut self, threads: [u32; 3], block_offset: [u32; 3]) -> Range<usize> {
+        let first = self.param_offsets.len();
+        for words in cuda_launch_args(threads, block_offset) {
+            CommandBatch::push_u32x4(&mut self.args, &mut self.param_offsets, words);
+        }
+        for slot in &self.slots {
+            match *slot {
+                Slot::Ptr(ptr) => {
+                    CommandBatch::push_u64(&mut self.args, &mut self.param_offsets, ptr);
+                }
+                Slot::Bytes { start, len } => {
+                    let bytes = self.uniforms.get(start..start + len).unwrap_or_default();
+                    CommandBatch::push_param(&mut self.args, &mut self.param_offsets, bytes);
+                }
+                Slot::Unbound => {}
+            }
+        }
+        first..self.param_offsets.len()
     }
 }
 
@@ -299,30 +324,12 @@ impl CommandBatch {
             let mut y0 = 0;
             while y0 < blocks.1 {
                 let gy = (blocks.1 - y0).min(MAX_GRID_YZ);
-                let start = s.param_offsets.len();
-                Self::push_u32x4(
-                    &mut s.args,
-                    &mut s.param_offsets,
-                    [threads[0], threads[1], threads[2], 0],
-                );
-                Self::push_u32x4(&mut s.args, &mut s.param_offsets, [0_u32, y0, z0, 0]);
-                for slot in &s.slots {
-                    match *slot {
-                        Slot::Ptr(ptr) => {
-                            Self::push_u64(&mut s.args, &mut s.param_offsets, ptr);
-                        }
-                        Slot::Bytes { start, len } => {
-                            let bytes = s.uniforms.get(start..start + len).unwrap_or_default();
-                            Self::push_param(&mut s.args, &mut s.param_offsets, bytes);
-                        }
-                        Slot::Unbound => {}
-                    }
-                }
+                let params = s.push_launch_params(threads, [0, y0, z0]);
                 s.launches.push(Launch {
                     function,
                     grid: (blocks.0, gy, gz),
                     block,
-                    params: start..s.param_offsets.len(),
+                    params,
                 });
                 y0 += gy;
             }
@@ -707,5 +714,39 @@ impl PendingWork for CommittedBatch {
         event
             .synchronize()
             .map_err(|err| BackendError::Execution(format!("CUDA batch failed: {err}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tensa_core::CUDA_LAUNCH_PARAMS;
+
+    use super::{BatchStorage, CommandBatch, Slot};
+
+    #[test]
+    fn test_should_pack_leading_launch_params_before_bound_slots() {
+        let uniform = [1000_u32, 4, 250, 0];
+        let mut storage = BatchStorage {
+            uniforms: uniform.iter().flat_map(|v| v.to_ne_bytes()).collect(),
+            slots: vec![
+                Slot::Ptr(0x1000),
+                Slot::Ptr(0x2000),
+                Slot::Bytes { start: 0, len: 16 },
+            ],
+            ..BatchStorage::default()
+        };
+
+        let params = storage.push_launch_params([1000, 2, 3], [0, 5, 6]);
+
+        assert_eq!(params, 0..CUDA_LAUNCH_PARAMS.len() + storage.slots.len());
+        // Two 16-byte `uint3` + pad words, two pointers, then the 16-byte uniform.
+        assert_eq!(storage.param_offsets, [0, 2, 4, 5, 6]);
+        let mut expected = Vec::new();
+        let mut offsets = Vec::new();
+        CommandBatch::push_u32x4(&mut expected, &mut offsets, [1000, 2, 3, 0]);
+        CommandBatch::push_u32x4(&mut expected, &mut offsets, [0, 5, 6, 0]);
+        expected.extend([0x1000, 0x2000]);
+        CommandBatch::push_u32x4(&mut expected, &mut offsets, uniform);
+        assert_eq!(storage.args, expected);
     }
 }

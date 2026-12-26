@@ -198,6 +198,14 @@ fn test_should_pass_jit_fusion_parity_and_zero_recompilation_on_metal() -> Resul
     run_jit_suite(&dev, "metal")
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU with CUDA driver"]
+fn test_should_pass_jit_fusion_parity_and_zero_recompilation_on_cuda() -> Result<()> {
+    let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+    run_jit_suite(&dev, "cuda")
+}
+
 #[test]
 fn test_should_emit_valid_parameterized_metal_and_cuda_sources() {
     let mut gb = GraphBuilder::new();
@@ -215,7 +223,6 @@ fn test_should_emit_valid_parameterized_metal_and_cuda_sources() {
         assert!(msl.contains("simd_max("));
         assert!(msl.contains("simd_sum("));
         assert!(cuda.contains("extern \"C\" __global__ void tensa_jit_kernel("));
-        assert!(cuda.contains("uint3 _tensa_grid"));
         assert!(cuda.contains("warp_max("));
         assert!(cuda.contains("warp_sum("));
     }

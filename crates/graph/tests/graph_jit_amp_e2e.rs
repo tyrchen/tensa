@@ -534,6 +534,14 @@ fn e2e_jit_14_op_elementwise_chain_polymorphic_shapes_metal() -> Result<()> {
     run_14_op_chain_polymorphic(&dev, "metal")
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU with CUDA driver"]
+fn e2e_jit_14_op_elementwise_chain_polymorphic_shapes_cuda() -> Result<()> {
+    let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+    run_14_op_chain_polymorphic(&dev, "cuda")
+}
+
 fn run_manual_layernorm_rmsnorm<B: JitBackend>(dev: &Device<B>, label: &str) -> Result<()> {
     let compiler = JitCompiler::new(dev.clone());
     let eps = 1e-5_f32;
@@ -605,6 +613,14 @@ fn e2e_jit_manual_layernorm_and_rmsnorm_graph_parity_metal() -> Result<()> {
     run_manual_layernorm_rmsnorm(&dev, "metal")
 }
 
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU with CUDA driver"]
+fn e2e_jit_manual_layernorm_and_rmsnorm_graph_parity_cuda() -> Result<()> {
+    let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+    run_manual_layernorm_rmsnorm(&dev, "cuda")
+}
+
 fn run_fused_reduce_broadcast_keepdim<B: JitBackend>(dev: &Device<B>, label: &str) -> Result<()> {
     let compiler = JitCompiler::new(dev.clone());
     for &op in &[
@@ -669,6 +685,14 @@ fn e2e_jit_fused_reduce_sum_mean_max_lse_keepdim_and_broadcast_cpu() -> Result<(
 fn e2e_jit_fused_reduce_sum_mean_max_lse_keepdim_and_broadcast_metal() -> Result<()> {
     let dev = metal_device()?;
     run_fused_reduce_broadcast_keepdim(&dev, "metal")
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires an NVIDIA GPU with CUDA driver"]
+fn e2e_jit_fused_reduce_sum_mean_max_lse_keepdim_and_broadcast_cuda() -> Result<()> {
+    let dev = Device::new(Arc::new(tensa_cuda::CudaContext::with_ordinal(0)?))?;
+    run_fused_reduce_broadcast_keepdim(&dev, "cuda")
 }
 
 #[test]

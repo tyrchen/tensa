@@ -2,6 +2,13 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [Unreleased]
+
+### Fixed — JIT Fused Kernels
+- **CUDA launch ABI**: JIT-fused CUDA kernels declared one leading `uint3` parameter while the runtime passes two, so every buffer and uniform was read from the wrong slot. The emitter and the runtime now share one definition (`tensa_core::CUDA_LAUNCH_PARAMS` / `cuda_launch_args`).
+- **`INFINITY` under NVRTC**: fused `Max` and `LogSumExp` reductions used `INFINITY`, which NVRTC does not define; the generated source now defines it.
+- **`LogSumExp` shared-memory race**: fused CUDA and Metal `LogSumExp` kernels reused `sg_buf[0]` to broadcast `row_max` before pass 2 overwrote `sg_buf[sg]` without an intervening barrier; `row_max` now uses its own shared/threadgroup scalar.
+
 ## [0.12.1] - 2026-12-26
 
 Patch release shrinking embedded Metal `.metallib` payloads by up to **87%** (**4.00 MiB → 519 KiB**) for Apple Silicon macOS 14+ / iOS 17+ FP16 inference consumers (`clade:DES-509`).
