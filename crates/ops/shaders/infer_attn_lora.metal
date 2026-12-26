@@ -621,10 +621,22 @@ DEFINE_INFER_LORA(bf16, bf16_t)
     ) {                                                                        \
         if (gid >= p.count) return;                                            \
         InferSparseBiasEntry e = entries[gid];                                 \
-        if (e.col < p.vocab_size) {                                            \
-            size_t idx = size_t(e.row) * size_t(p.vocab_size) + size_t(e.col); \
-            logits[idx] = infer_f32_to_act<ACT_T>(infer_act_to_f32(logits[idx]) + e.bias); \
+        if (e.col >= p.vocab_size) return;                                     \
+        for (uint j = 0; j < gid; ++j) {                                       \
+            InferSparseBiasEntry prev = entries[j];                            \
+            if (prev.row == e.row && prev.col == e.col) {                      \
+                return;                                                        \
+            }                                                                  \
         }                                                                      \
+        float total_bias = e.bias;                                             \
+        for (uint j = gid + 1u; j < p.count; ++j) {                            \
+            InferSparseBiasEntry next = entries[j];                            \
+            if (next.row == e.row && next.col == e.col) {                      \
+                total_bias += next.bias;                                       \
+            }                                                                  \
+        }                                                                      \
+        size_t idx = size_t(e.row) * size_t(p.vocab_size) + size_t(e.col);     \
+        logits[idx] = infer_f32_to_act<ACT_T>(infer_act_to_f32(logits[idx]) + total_bias); \
     }
 
 DEFINE_INFER_SPARSE_BIAS(f16, half)
@@ -979,7 +991,7 @@ kernel void infer_argmax_lse_stage2_f32(
             }
         }
         if (lane == 0u) {
-            out_ids[m] = idx;
+            out_ids[m] = (idx == 0xFFFFFFFFu) ? 0u : idx;
             out_lps[m] = (s > 0.0f) ? -log(s) : 0.0f;
         }
     }

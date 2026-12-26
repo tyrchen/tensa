@@ -995,6 +995,88 @@ mod gpu_parity {
                 (lp - want_lp).abs() < 1e-4,
                 "masked_argmax_lse_{dtype:?}: got {lp}, want {want_lp}"
             );
+
+            // All-masked row (-INFINITY everywhere): must return valid fallback index 0 and lp 0.0.
+            let all_masked = vec![f32::NEG_INFINITY; 512];
+            let all_buf = dev.device_buffer_from_slice(&encode_acts(&all_masked, dtype))?;
+            let mut batch = dev.begin_batch()?;
+            ops.argmax_lse_two_stage(
+                &mut batch,
+                all_buf.view(),
+                p_vals.view(),
+                p_idxs.view(),
+                p_sums.view(),
+                out_ids.view(),
+                out_lps.view(),
+                InferArgmaxParams {
+                    m: 1,
+                    n: 512,
+                    num_blocks: 1,
+                },
+            )?;
+            batch.commit_and_wait()?;
+            let id_all = u32::from_le_bytes(out_ids.as_bytes()?.as_chunks::<4>().0[0]);
+            let lp_all = f32::from_le_bytes(out_lps.as_bytes()?.as_chunks::<4>().0[0]);
+            assert_eq!(
+                id_all, 0,
+                "all_masked_argmax_lse_{dtype:?}: must fallback to 0"
+            );
+            assert_eq!(
+                lp_all, 0.0,
+                "all_masked_argmax_lse_{dtype:?}: lp must be 0.0"
+            );
+        }
+
+        // 7. Duplicate (row, col) sparse bias entries must combine deterministically.
+        {
+            let (m, vocab) = (2usize, 32usize);
+            let init = vec![0.0f32; m * vocab];
+            let logits_buf = host_buf_from_bytes(&dev, &encode_acts(&init, dtype))?;
+            let dup_entries = [
+                InferSparseBiasEntry {
+                    row: 1,
+                    col: 7,
+                    bias: 1.0,
+                },
+                InferSparseBiasEntry {
+                    row: 1,
+                    col: 7,
+                    bias: 2.0,
+                },
+                InferSparseBiasEntry {
+                    row: 1,
+                    col: 7,
+                    bias: 0.5,
+                },
+                InferSparseBiasEntry {
+                    row: 0,
+                    col: 3,
+                    bias: -1.5,
+                },
+            ];
+            let entries_buf = dev.device_buffer_from_slice(&dup_entries)?;
+            let mut batch = dev.begin_batch()?;
+            ops.apply_sparse_biases(
+                &mut batch,
+                logits_buf.view(),
+                entries_buf.view(),
+                InferSparseBiasParams {
+                    count: dup_entries.len() as u32,
+                    vocab_size: vocab as u32,
+                },
+            )?;
+            batch.commit_and_wait()?;
+            let got = decode_acts(&logits_buf.as_bytes()?[..m * vocab * 2], dtype);
+            let mut want = init;
+            want[vocab + 7] = 3.5;
+            want[3] = -1.5;
+            assert_close(
+                &format!("dup_sparse_biases_{dtype:?}"),
+                &got,
+                &want,
+                1e-3,
+                1e-3,
+            );
         }
         Ok(())
     }

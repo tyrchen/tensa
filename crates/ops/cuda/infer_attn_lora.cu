@@ -703,10 +703,22 @@ static __device__ __forceinline__ void argmax_lse_stage1_impl(
         uint gid = thread_position_in_grid().x;                                \
         if (gid >= p.count) return;                                            \
         InferSparseBiasEntry e = entries[gid];                                 \
-        if (e.col < p.vocab_size) {                                            \
-            ulong idx = static_cast<ulong>(e.row) * p.vocab_size + e.col;      \
-            logits[idx] = ACT_T(static_cast<float>(logits[idx]) + e.bias);     \
+        if (e.col >= p.vocab_size) return;                                     \
+        for (uint j = 0; j < gid; ++j) {                                       \
+            InferSparseBiasEntry prev = entries[j];                            \
+            if (prev.row == e.row && prev.col == e.col) {                      \
+                return;                                                        \
+            }                                                                  \
         }                                                                      \
+        float total_bias = e.bias;                                             \
+        for (uint j = gid + 1u; j < p.count; ++j) {                            \
+            InferSparseBiasEntry next = entries[j];                            \
+            if (next.row == e.row && next.col == e.col) {                      \
+                total_bias += next.bias;                                       \
+            }                                                                  \
+        }                                                                      \
+        ulong idx = static_cast<ulong>(e.row) * p.vocab_size + e.col;          \
+        logits[idx] = ACT_T(static_cast<float>(logits[idx]) + total_bias);     \
     }                                                                          \
     TENSA_KERNEL infer_argmax_stage1_##SUFFIX(                                 \
         TENSA_GRID_PARAM,                                                      \
@@ -877,7 +889,7 @@ TENSA_KERNEL infer_argmax_lse_stage2_f32(
             }
         }
         if (lane == 0u) {
-            out_ids[m] = idx;
+            out_ids[m] = (idx == 0xFFFFFFFFu) ? 0u : idx;
             out_lps[m] = (s > 0.0f) ? -logf(s) : 0.0f;
         }
     }
