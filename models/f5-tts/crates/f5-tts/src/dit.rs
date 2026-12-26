@@ -601,30 +601,48 @@ impl<B: PrimBackend> F5DiT<B> {
             "transformer."
         };
 
-        let load_t = |key: &str| -> Result<Tensor<B>> {
+        let load_t_checked = |key: &str, expected: &[usize]| -> Result<Tensor<B>> {
             let full = format!("{pfx}{key}");
             let (sh, vals) = read_f32_tensor(&st, &full)?;
+            let expected_len: usize = expected.iter().product();
+            if sh != expected || vals.len() != expected_len {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "checkpoint tensor {full} shape mismatch: expected {expected:?}, got {sh:?}"
+                )));
+            }
             Ok(Tensor::from_slice_f32(dev, &vals, sh)?)
         };
         let load_lin = |lin: &Linear<B>, key: &str| -> Result<()> {
-            lin.weight.set_data(load_t(&format!("{key}.weight"))?);
+            let w_shape = lin.weight.data().dims().to_vec();
+            lin.weight
+                .set_data(load_t_checked(&format!("{key}.weight"), &w_shape)?);
             if let Some(ref b) = lin.bias {
-                b.set_data(load_t(&format!("{key}.bias"))?);
+                let b_shape = b.data().dims().to_vec();
+                b.set_data(load_t_checked(&format!("{key}.bias"), &b_shape)?);
             }
             Ok(())
         };
 
         load_lin(&model.time_embed.mlp_0, "time_embed.time_mlp.0")?;
         load_lin(&model.time_embed.mlp_2, "time_embed.time_mlp.2")?;
-        model
-            .text_embed
-            .weight
-            .set_data(load_t("text_embed.text_embed.weight")?);
+        let text_embed_shape = model.text_embed.weight.data().dims().to_vec();
+        model.text_embed.weight.set_data(load_t_checked(
+            "text_embed.text_embed.weight",
+            &text_embed_shape,
+        )?);
 
         for (i, blk) in model.text_blocks.iter().enumerate() {
             let p = format!("text_embed.text_blocks.{i}");
-            let (_, dw) = read_f32_tensor(&st, &format!("{pfx}{p}.dwconv.weight"))?;
+            let dw_key = format!("{pfx}{p}.dwconv.weight");
+            let (dw_sh, dw) = read_f32_tensor(&st, &dw_key)?;
             let dim = blk.dim();
+            let expected_dw = [dim, 1, 7];
+            if dw_sh != expected_dw || dw.len() != dim * 7 {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "checkpoint tensor {dw_key} shape mismatch: expected {expected_dw:?}, got \
+                     {dw_sh:?}"
+                )));
+            }
             let mut dw_t = vec![0.0_f32; 7 * dim];
             for c in 0..dim {
                 for j in 0..7 {
@@ -633,23 +651,39 @@ impl<B: PrimBackend> F5DiT<B> {
             }
             blk.dw_weight
                 .set_data(Tensor::from_slice_f32(dev, &dw_t, [7, dim])?);
-            blk.dw_bias.set_data(load_t(&format!("{p}.dwconv.bias"))?);
+            blk.dw_bias
+                .set_data(load_t_checked(&format!("{p}.dwconv.bias"), &[dim])?);
             blk.norm
                 .weight
-                .set_data(load_t(&format!("{p}.norm.weight"))?);
-            blk.norm.bias.set_data(load_t(&format!("{p}.norm.bias"))?);
+                .set_data(load_t_checked(&format!("{p}.norm.weight"), &[dim])?);
+            blk.norm
+                .bias
+                .set_data(load_t_checked(&format!("{p}.norm.bias"), &[dim])?);
             load_lin(&blk.pwconv1, &format!("{p}.pwconv1"))?;
-            blk.grn.gamma.set_data(load_t(&format!("{p}.grn.gamma"))?);
-            blk.grn.beta.set_data(load_t(&format!("{p}.grn.beta"))?);
+            let grn_shape = blk.grn.gamma.data().dims().to_vec();
+            blk.grn
+                .gamma
+                .set_data(load_t_checked(&format!("{p}.grn.gamma"), &grn_shape)?);
+            blk.grn
+                .beta
+                .set_data(load_t_checked(&format!("{p}.grn.beta"), &grn_shape)?);
             load_lin(&blk.pwconv2, &format!("{p}.pwconv2"))?;
         }
 
         load_lin(&model.input_proj, "input_embed.proj")?;
         let load_gconv = |gc: &GroupedConv1d31<B>, key: &str| -> Result<()> {
             // HF weight: [C_out=1024, C_in_g=64, K=31] -> [C_out=1024, K=31, C_in_g=64]
-            let (_, w) = read_f32_tensor(&st, &format!("{pfx}{key}.weight"))?;
+            let w_key = format!("{pfx}{key}.weight");
+            let (w_sh, w) = read_f32_tensor(&st, &w_key)?;
             let dim = gc.groups * gc.g_dim;
             let dg = gc.g_dim;
+            let expected_w = [dim, dg, 31];
+            if w_sh != expected_w || w.len() != dim * dg * 31 {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "checkpoint tensor {w_key} shape mismatch: expected {expected_w:?}, got \
+                     {w_sh:?}"
+                )));
+            }
             let mut w_dkg = vec![0.0_f32; dim * 31 * dg];
             for out_c in 0..dim {
                 for ci in 0..dg {
@@ -662,13 +696,21 @@ impl<B: PrimBackend> F5DiT<B> {
             }
             gc.weight_dkg
                 .set_data(Tensor::from_slice_f32(dev, &w_dkg, [dim, 31, dg])?);
-            gc.bias.set_data(load_t(&format!("{key}.bias"))?);
+            gc.bias
+                .set_data(load_t_checked(&format!("{key}.bias"), &[dim])?);
             Ok(())
         };
         load_gconv(&model.conv_pos_0, "input_embed.conv_pos_embed.conv1d.0")?;
         load_gconv(&model.conv_pos_2, "input_embed.conv_pos_embed.conv1d.2")?;
 
-        if let Ok((_, inv)) = read_f32_tensor(&st, &format!("{pfx}rotary_embed.inv_freq")) {
+        if let Ok((inv_sh, inv)) = read_f32_tensor(&st, &format!("{pfx}rotary_embed.inv_freq")) {
+            let expected_half = model.cfg.dim_head / 2;
+            if inv_sh != [expected_half] || inv.len() != expected_half {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "checkpoint rotary_embed.inv_freq shape mismatch: expected [{expected_half}], \
+                     got {inv_sh:?}"
+                )));
+            }
             model.inv_freq = inv;
         }
 
@@ -791,7 +833,13 @@ impl<B: PrimBackend> F5DiT<B> {
         let st = SafeTensors::deserialize(&raw)?;
         let lora = self.lora_named_parameters();
         for (k, p) in lora {
+            let expected = p.data().dims().to_vec();
             let (sh, vals) = read_f32_tensor(&st, &k)?;
+            if sh != expected {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "LoRA tensor {k} shape mismatch: expected {expected:?}, got {sh:?}"
+                )));
+            }
             p.set_data(Tensor::from_slice_f32(dev, &vals, sh)?);
         }
         Ok(())
@@ -1477,6 +1525,61 @@ mod tests {
         // Standalone destructive BF16 inference must fail closed if unmerge is attempted.
         model.prepare_for_inference(true)?;
         assert!(model.unmerge_for_training().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_load_hf_rejects_malformed_conv_shapes_without_panicking() -> Result<()> {
+        let dev = Device::new(Arc::new(CpuContext::new()))?;
+        let cfg = F5Config {
+            dim: 32,
+            depth: 1,
+            heads: 2,
+            dim_head: 16,
+            ff_mult: 2,
+            text_dim: 16,
+            conv_layers: 1,
+            text_num_embeds: 64,
+            mel_dim: 8,
+        };
+        let tmp = tempfile::tempdir()?;
+        let ckpt_path = tmp.path().join("bad_conv.safetensors");
+
+        // Build a minimal safetensors whose `dwconv.weight` is undersized ([16, 1, 3] instead of
+        // [16, 1, 7]); `load_hf` must return an error instead of panicking on slice indexing.
+        let tensors: Vec<(&str, Vec<usize>)> = vec![
+            ("transformer.time_embed.time_mlp.0.weight", vec![32, 256]),
+            ("transformer.time_embed.time_mlp.0.bias", vec![32]),
+            ("transformer.time_embed.time_mlp.2.weight", vec![32, 32]),
+            ("transformer.time_embed.time_mlp.2.bias", vec![32]),
+            ("transformer.text_embed.text_embed.weight", vec![65, 16]),
+            (
+                "transformer.text_embed.text_blocks.0.dwconv.weight",
+                vec![16, 1, 3],
+            ),
+        ];
+        let buffers: Vec<(&str, Vec<usize>, Vec<u8>)> = tensors
+            .into_iter()
+            .map(|(k, sh)| {
+                let n: usize = sh.iter().product();
+                (k, sh, vec![0u8; n * 4])
+            })
+            .collect();
+        let views: Vec<(&str, safetensors::tensor::TensorView<'_>)> = buffers
+            .iter()
+            .map(|(k, sh, bytes)| {
+                safetensors::tensor::TensorView::new(safetensors::Dtype::F32, sh.clone(), bytes)
+                    .map(|tv| (*k, tv))
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        fs::write(&ckpt_path, safetensors::serialize(views, None)?)?;
+
+        let err = F5DiT::load_hf(&dev, &ckpt_path, cfg, LoraConfig::default())
+            .expect_err("undersized dwconv.weight must fail with shape error");
+        assert!(
+            err.to_string().contains("shape mismatch"),
+            "unexpected error: {err}"
+        );
         Ok(())
     }
 }

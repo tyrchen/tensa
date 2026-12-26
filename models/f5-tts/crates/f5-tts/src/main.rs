@@ -30,6 +30,16 @@ use tracing::info;
 const TARGET_SR: u32 = 24_000;
 const TARGET_RMS: f32 = 0.1;
 
+fn parse_nonzero_usize(s: &str) -> std::result::Result<usize, String> {
+    let v: usize = s
+        .parse()
+        .map_err(|e| format!("invalid positive integer {s:?}: {e}"))?;
+    if v == 0 {
+        return Err("value must be >= 1".to_owned());
+    }
+    Ok(v)
+}
+
 #[derive(Parser)]
 #[command(
     name = "tensa-f5-tts",
@@ -47,7 +57,7 @@ enum Command {
     /// F5-TTS v1 Base step across every sub-stage.
     SmokeTest {
         /// Optional sequence length to profile full 335M F5-TTS v1 Base per-stage latency.
-        #[arg(long)]
+        #[arg(long, value_parser = parse_nonzero_usize)]
         bench_seq: Option<usize>,
     },
 
@@ -83,7 +93,7 @@ enum Command {
         #[arg(long)]
         lora: Option<PathBuf>,
         /// LoRA rank (required when `--lora` is passed).
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 16, value_parser = parse_nonzero_usize)]
         lora_rank: usize,
         /// LoRA alpha scaling.
         #[arg(long, default_value_t = 32.0)]
@@ -105,7 +115,7 @@ enum Command {
         out_dir: PathBuf,
         /// Euler ODE NFE steps (`16` with `--epss` is fast and near-lossless; `32` is max
         /// quality).
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 16, value_parser = parse_nonzero_usize)]
         steps: usize,
         /// Use official F5-TTS Empirically Pruned Step Sampling (EPSS) schedule.
         #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
@@ -158,19 +168,19 @@ enum Command {
         #[arg(long, default_value_t = 12.0)]
         max_sec: f32,
         /// LoRA rank.
-        #[arg(long, default_value_t = 16)]
+        #[arg(long, default_value_t = 16, value_parser = parse_nonzero_usize)]
         rank: usize,
         /// LoRA alpha.
         #[arg(long, default_value_t = 32.0)]
         alpha: f32,
         /// Total optimizer steps.
-        #[arg(long, default_value_t = 1000)]
+        #[arg(long, default_value_t = 1000, value_parser = parse_nonzero_usize)]
         steps: usize,
         /// Micro-batch size.
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = 2, value_parser = parse_nonzero_usize)]
         batch_size: usize,
         /// Gradient accumulation steps.
-        #[arg(long, default_value_t = 4)]
+        #[arg(long, default_value_t = 4, value_parser = parse_nonzero_usize)]
         grad_accum: usize,
         /// Peak learning rate.
         #[arg(long, default_value_t = 1e-4)]
@@ -641,6 +651,100 @@ fn load_prompts(text: Option<String>, eval_json: Option<PathBuf>) -> Result<Vec<
     Ok(prompts)
 }
 
+fn validate_infer_args(
+    steps: usize,
+    cfg: f32,
+    sway: f32,
+    speed: f32,
+    has_lora: bool,
+    lora_rank: usize,
+    lora_alpha: f32,
+) -> Result<()> {
+    if steps == 0 {
+        return Err(AudioTrainError::InvalidArg("steps must be >= 1".into()));
+    }
+    if !cfg.is_finite() || cfg < 0.0 {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "cfg must be finite and >= 0.0, got {cfg}"
+        )));
+    }
+    if !sway.is_finite() {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "sway must be finite, got {sway}"
+        )));
+    }
+    if !speed.is_finite() || speed <= 0.0 {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "speed must be finite and > 0.0, got {speed}"
+        )));
+    }
+    if has_lora && (lora_rank == 0 || !lora_alpha.is_finite() || lora_alpha <= 0.0) {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "lora_rank must be >= 1 and lora_alpha > 0.0, got rank={lora_rank}, alpha={lora_alpha}"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_train_args(
+    min_sec: f32,
+    max_sec: f32,
+    rank: usize,
+    alpha: f32,
+    steps: usize,
+    batch_size: usize,
+    grad_accum: usize,
+    peak_lr: f32,
+    weight_decay: f32,
+    grad_clip: f32,
+    ema_decay: f32,
+) -> Result<()> {
+    if batch_size == 0 {
+        return Err(AudioTrainError::InvalidArg(
+            "batch_size must be >= 1".into(),
+        ));
+    }
+    if grad_accum == 0 {
+        return Err(AudioTrainError::InvalidArg(
+            "grad_accum must be >= 1".into(),
+        ));
+    }
+    if steps == 0 {
+        return Err(AudioTrainError::InvalidArg("steps must be >= 1".into()));
+    }
+    if rank == 0 || !alpha.is_finite() || alpha <= 0.0 {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "rank must be >= 1 and alpha > 0.0, got rank={rank}, alpha={alpha}"
+        )));
+    }
+    if !min_sec.is_finite() || min_sec < 0.0 || !max_sec.is_finite() || max_sec <= min_sec {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "invalid duration bounds: min_sec={min_sec}, max_sec={max_sec}"
+        )));
+    }
+    if !peak_lr.is_finite() || peak_lr <= 0.0 {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "lr must be finite and > 0.0, got {peak_lr}"
+        )));
+    }
+    if !weight_decay.is_finite() || weight_decay < 0.0 {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "weight_decay must be finite and >= 0.0, got {weight_decay}"
+        )));
+    }
+    if !grad_clip.is_finite() || grad_clip <= 0.0 {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "grad_clip must be finite and > 0.0, got {grad_clip}"
+        )));
+    }
+    if !ema_decay.is_finite() || !(0.0..1.0).contains(&ema_decay) {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "ema_decay must be finite and in [0.0, 1.0), got {ema_decay}"
+        )));
+    }
+    Ok(())
+}
+
 fn run_infer(
     model_path: &Path,
     vocab_path: &Path,
@@ -661,6 +765,15 @@ fn run_infer(
     seed: u64,
     utmos_path: Option<&Path>,
 ) -> Result<()> {
+    validate_infer_args(
+        steps,
+        cfg,
+        sway,
+        speed,
+        lora_path.is_some(),
+        lora_rank,
+        lora_alpha,
+    )?;
     fs::create_dir_all(out_dir)?;
     let t0 = Instant::now();
     let backend = default_audio_device()?;
@@ -835,6 +948,19 @@ fn run_train_lora(
     resume_lora: Option<&Path>,
     seed: u64,
 ) -> Result<()> {
+    validate_train_args(
+        min_sec,
+        max_sec,
+        rank,
+        alpha,
+        steps,
+        batch_size,
+        grad_accum,
+        peak_lr,
+        weight_decay,
+        grad_clip,
+        ema_decay,
+    )?;
     fs::create_dir_all(out_dir)?;
     let backend = default_audio_device()?;
     let dev = Device::new(backend.clone())?;
@@ -1326,5 +1452,51 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn test_cli_and_train_args_reject_zero_and_invalid_ranges() {
+        let base_train = [
+            "tensa-f5-tts",
+            "train-lora",
+            "--model",
+            "m.safetensors",
+            "--vocab",
+            "v.txt",
+            "--vocos",
+            "voc.safetensors",
+            "--lance",
+            "ds.lance",
+            "--out-dir",
+            "out",
+        ];
+        assert!(Cli::try_parse_from(base_train).is_ok());
+
+        for flag in ["--batch-size", "--grad-accum", "--steps", "--rank"] {
+            let mut args = base_train.to_vec();
+            args.push(flag);
+            args.push("0");
+            assert!(
+                Cli::try_parse_from(args).is_err(),
+                "CLI must reject {flag} 0"
+            );
+        }
+
+        assert!(
+            validate_train_args(1.0, 12.0, 16, 32.0, 100, 0, 4, 1e-4, 0.01, 1.0, 0.995).is_err()
+        );
+        assert!(
+            validate_train_args(1.0, 12.0, 16, 32.0, 100, 2, 0, 1e-4, 0.01, 1.0, 0.995).is_err()
+        );
+        assert!(validate_train_args(1.0, 12.0, 16, 32.0, 0, 2, 4, 1e-4, 0.01, 1.0, 0.995).is_err());
+        assert!(validate_train_args(1.0, 12.0, 16, 32.0, 100, 2, 4, 1e-4, 0.01, 1.0, 1.0).is_err());
+        assert!(
+            validate_train_args(1.0, 12.0, 16, 32.0, 100, 2, 4, 1e-4, 0.01, 1.0, 0.995).is_ok()
+        );
+
+        assert!(validate_infer_args(0, 2.0, -1.0, 1.0, false, 16, 32.0).is_err());
+        assert!(validate_infer_args(16, 2.0, -1.0, 0.0, false, 16, 32.0).is_err());
+        assert!(validate_infer_args(16, 2.0, -1.0, 1.0, true, 0, 32.0).is_err());
+        assert!(validate_infer_args(16, 2.0, -1.0, 1.0, true, 16, 32.0).is_ok());
     }
 }
