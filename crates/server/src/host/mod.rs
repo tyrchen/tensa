@@ -46,6 +46,7 @@
 //! cargo run -p tensa-server --no-default-features --features gemma4,qwen4 --example host_multi_model_auth -- ./gemma ./qwen
 //! ```
 
+pub mod adapter;
 mod builder;
 mod config;
 mod discovery;
@@ -53,18 +54,24 @@ mod error;
 pub mod extension;
 mod lifecycle;
 mod metrics;
+pub mod security;
 #[doc(hidden)]
 pub mod serve;
 
+pub use adapter::{
+    AdapterRegistration, BackgroundWorkGuard, BackgroundWorkTracker, CapabilityGroup, ChatBackend,
+    ChatBackendRegistration, ChatEndpoints, CheckpointDetector, HealthContributor,
+    HostRegistrationContext, MetricsSource, ModelAdapter, OpenAiModelCard, RegistrationMode,
+    RequestGuard, ShutdownHook, SpeechBackend,
+};
 pub use builder::{Conversations, HostBuilder, Preload};
 pub(crate) use config::RouteGroup;
 pub use config::{Backend, KeepAlive, ModelSpec};
-pub use discovery::{Family, HfCache, ModelDiscovery};
+pub use discovery::{Family, HfCache, ModelDiscovery, has_complete_safetensors, is_populated_file};
 pub use error::HostError;
-#[cfg(feature = "realtime")]
-pub(crate) use lifecycle::UpgradeGuard;
-pub use lifecycle::{HostControl, TensaHost};
+pub use lifecycle::{HostControl, TensaHost, UpgradeGuard};
 pub use metrics::{ChatMetrics, CheckpointMetrics, MetricsSnapshot};
+pub use security::{HostAuthPolicy, HostRateLimitPolicy};
 pub use tensa_runtime::{
     AcquireOptions, ArtifactStore, JobManager, LoadedModel, ModelCapability, ModelDescriptor,
     ModelLoader, ModelSnapshot, ModelState, RuntimeConfig, RuntimeError, RuntimeEvent,
@@ -103,5 +110,3 @@ mod builtin;
     feature = "train"
 ))]
 pub use builtin::*;
-#[cfg(any(feature = "decide", feature = "embed"))]
-pub(crate) use config::RegistrationMode;

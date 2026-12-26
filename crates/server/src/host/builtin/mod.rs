@@ -7,8 +7,7 @@ use std::{
 };
 
 use super::{
-    Backend, Conversations, HostError, KeepAlive, ModelSpec,
-    config::{Adapter, RegistrationMode},
+    Backend, Conversations, HostError, KeepAlive, ModelSpec, RegistrationMode, config::Adapter,
 };
 use crate::{PluginContext, PluginRegistration};
 

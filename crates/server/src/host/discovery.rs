@@ -5,11 +5,12 @@ use std::{
     env, fs,
     io::{self, Read},
     path::{Component, Path, PathBuf},
+    sync::Arc,
 };
 
 use serde::Deserialize;
 
-use super::{HostError, ModelSpec};
+use super::{CheckpointDetector, HostError, ModelSpec};
 
 /// Files required by `ace_music_rs_core::ModelManifest::load` and pipeline tokenizer loading.
 pub(super) const ACE_MUSIC_REQUIRED_FILES: &[&str] = &[
@@ -95,6 +96,7 @@ pub enum Family {
 pub struct HfCache {
     root: PathBuf,
     families: Option<Vec<Family>>,
+    detectors: Vec<Arc<dyn CheckpointDetector>>,
 }
 
 impl HfCache {
@@ -103,7 +105,25 @@ impl HfCache {
         Self {
             root: root.into(),
             families: None,
+            detectors: Vec::new(),
         }
+    }
+
+    /// Registers a pluggable [`CheckpointDetector`] checked before built-in family detection.
+    #[must_use]
+    pub fn with_detector(mut self, detector: Arc<dyn CheckpointDetector>) -> Self {
+        self.detectors.push(detector);
+        self
+    }
+
+    /// Registers multiple pluggable [`CheckpointDetector`]s in evaluation order.
+    #[must_use]
+    pub fn with_detectors(
+        mut self,
+        detectors: impl IntoIterator<Item = Arc<dyn CheckpointDetector>>,
+    ) -> Self {
+        self.detectors.extend(detectors);
+        self
     }
 
     /// Explicitly resolves the local Hub directory from HF_HUB_CACHE, HF_HOME,
@@ -129,6 +149,13 @@ impl HfCache {
     }
 
     fn checkpoint(&self, id: &str, dir: &Path) -> Option<ModelSpec> {
+        for detector in &self.detectors {
+            if let Some(spec) = detector.detect(id, dir)
+                && spec.validate().is_ok()
+            {
+                return Some(spec);
+            }
+        }
         let family = Family::detect(id, dir)?;
         if self
             .families
@@ -214,6 +241,19 @@ fn read_small(path: &Path, limit: u64) -> Option<Vec<u8>> {
         .read_to_end(&mut bytes)
         .ok()?;
     (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// Returns `true` when `path` is a non-empty regular file.
+#[must_use]
+pub fn is_populated_file(path: &Path) -> bool {
+    populated(path)
+}
+
+/// Returns `true` when `dir` contains a non-empty `model.safetensors` or a complete, CWE-22-safe
+/// sharded `model.safetensors.index.json` weight inventory.
+#[must_use]
+pub fn has_complete_safetensors(dir: &Path) -> bool {
+    complete_weights(dir)
 }
 
 fn populated(path: &Path) -> bool {

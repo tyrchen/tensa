@@ -39,6 +39,7 @@ readme = "README.md"
 anyhow = "1.0.105"
 approx = "0.5"
 arc-swap = "1.9.5"
+async-trait = "0.1.92"
 axum = { version = "0.8.9", features = ["macros", "multipart", "ws"] }
 base64 = "0.22.1"
 blake3 = "1.8"

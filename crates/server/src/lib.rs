@@ -15,8 +15,7 @@ pub mod asr;
 pub mod causal_lm;
 mod chat_catalog;
 pub mod chat_dispatch;
-#[cfg(any(feature = "qwen4", feature = "gemma4"))]
-mod chat_metrics;
+pub mod chat_metrics;
 #[cfg(feature = "decide")]
 pub mod decide;
 #[cfg(feature = "embed")]
@@ -50,7 +49,7 @@ pub mod universal_train;
 #[cfg(feature = "video")]
 pub mod video;
 
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
+use std::{net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -150,6 +149,16 @@ pub struct TensaServerState {
     pub shutdown: ShutdownSignal,
     /// Tracks active background inference jobs so host shutdown drains them before unloading.
     pub(crate) active_work: watch::Sender<()>,
+    /// Open-ended chat backends registered via [`host::ModelAdapter`].
+    pub chat_backends: Vec<Arc<dyn host::ChatBackend>>,
+    /// Open-ended speech synthesis backends registered for `POST /v1/audio/speech`.
+    pub speech_backends: Vec<Arc<dyn host::SpeechBackend>>,
+    /// Pre-body HTTP request guards (auth / rate limiting) applied to unified chat routes.
+    pub request_guards: Vec<Arc<dyn host::RequestGuard>>,
+    /// Extra `/health` JSON contributors registered by adapters.
+    pub health_contributors: Vec<Arc<dyn host::HealthContributor>>,
+    /// Lightweight telemetry sources registered by adapters.
+    pub metrics_sources: Vec<Arc<dyn host::MetricsSource>>,
     /// Optional Qwen4 chat/state/conversation capability state backed by `models`.
     #[cfg(feature = "qwen4")]
     pub chat: Option<qwen4::AppState>,
@@ -180,6 +189,11 @@ impl TensaServerState {
             version,
             shutdown: ShutdownSignal::new(),
             active_work: watch::channel(()).0,
+            chat_backends: Vec::new(),
+            speech_backends: Vec::new(),
+            request_guards: Vec::new(),
+            health_contributors: Vec::new(),
+            metrics_sources: Vec::new(),
             #[cfg(feature = "qwen4")]
             chat: None,
             #[cfg(feature = "gemma4")]
@@ -228,6 +242,13 @@ impl TensaServerState {
     #[must_use]
     pub fn shutdown_signal(&self) -> ShutdownSignal {
         self.shutdown.clone()
+    }
+
+    /// Returns a [`host::BackgroundWorkTracker`] that external adapters can use to hold a drain
+    /// guard for detached background tasks.
+    #[must_use]
+    pub fn work_tracker(&self) -> host::BackgroundWorkTracker {
+        host::BackgroundWorkTracker::new(self.active_work.clone())
     }
 
     /// Acquires a lifetime guard for a detached background inference task so host shutdown waits
@@ -306,6 +327,15 @@ pub fn build_unified_router_with_extensions(
         v1 = v1.merge(chat_dispatch::build_unified_chat_v1_router(state.clone()));
     }
 
+    #[cfg(not(feature = "tts"))]
+    if !state.speech_backends.is_empty() {
+        v1 = v1.merge(
+            Router::new()
+                .route("/audio/speech", post(dispatch_speech_backends))
+                .with_state(state.clone()),
+        );
+    }
+
     #[cfg(feature = "asr")]
     {
         v1 = v1.merge(asr::build_asr_v1_router(state.clone()));
@@ -374,6 +404,33 @@ pub fn build_unified_router_with_extensions(
     router
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(TraceLayer::new_for_http())
+}
+
+#[cfg(not(feature = "tts"))]
+async fn dispatch_speech_backends(
+    axum::extract::State(state): axum::extract::State<TensaServerState>,
+    headers: axum::http::HeaderMap,
+    axum::Json(body): axum::Json<serde_json::Value>,
+) -> axum::response::Response {
+    let model = body.get("model").and_then(serde_json::Value::as_str);
+    let voice = body.get("voice").and_then(serde_json::Value::as_str);
+    let mut best: Option<&Arc<dyn host::SpeechBackend>> = None;
+    for backend in &state.speech_backends {
+        if backend.matches(model, voice)
+            && best.is_none_or(|cur| backend.priority() > cur.priority())
+        {
+            best = Some(backend);
+        }
+    }
+    if let Some(backend) = best {
+        backend.synthesize(headers, body).await
+    } else {
+        routes::api_error(
+            axum::http::StatusCode::NOT_FOUND,
+            "not_found_error",
+            "no speech synthesis backend matched this request",
+        )
+    }
 }
 
 /// Waits for an OS termination signal (`SIGINT` / Ctrl+C, or `SIGTERM` on Unix).

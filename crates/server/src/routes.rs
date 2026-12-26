@@ -19,7 +19,8 @@ use tokio::io::AsyncReadExt;
 
 use crate::{
     TensaServerState,
-    chat_catalog::{Catalog, ChatCatalog},
+    chat_catalog::{Catalog, ChatCatalog, ChatEntry},
+    host::OpenAiModelCard,
 };
 
 /// Structured JSON error envelope returned by platform endpoints.
@@ -147,27 +148,21 @@ fn health_body(state: &TensaServerState) -> Json<serde_json::Value> {
             "models": aliases,
         }));
     }
-    Json(serde_json::json!({
+    let mut obj = match serde_json::json!({
         "status": "ok",
         "service": "tensa",
         "version": state.version,
         "device": status.device_name,
         "backend": status.backend,
         "loadedModels": status.loaded_models,
-    }))
-}
-
-#[derive(Debug, Serialize)]
-struct OpenAiModelCard {
-    id: String,
-    object: &'static str,
-    owned_by: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    description: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    tensa: Option<ModelSnapshot>,
+    }) {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    for contributor in &state.health_contributors {
+        contributor.enrich_health(&mut obj);
+    }
+    Json(serde_json::Value::Object(obj))
 }
 
 pub(crate) async fn catalog_health(state: State<TensaServerState>, catalog: Catalog) -> Response {
@@ -226,10 +221,9 @@ impl ChatCatalog {
         };
         let canonical = self.canonical(name);
         let snapshot = find(canonical);
-        #[cfg(any(feature = "qwen4", feature = "train"))]
         let entry = self.lookup(name);
         #[cfg(feature = "qwen4")]
-        if let Some((id, crate::chat_catalog::ChatEntry::Qwen4(qwen))) = entry {
+        if let Some((id, ChatEntry::Qwen4(qwen))) = entry {
             let cfg = qwen.config.load();
             let alias = cfg.resolve_alias(name)?;
             return Some(OpenAiModelCard {
@@ -241,16 +235,25 @@ impl ChatCatalog {
                 tensa: find(id).cloned(),
             });
         }
+        #[allow(irrefutable_let_patterns)]
+        if let Some((id, ChatEntry::Custom(backend))) = entry {
+            let backing = find(id);
+            if let Some(card) = backend.model_card(name, id, backing) {
+                return Some(card);
+            }
+            return Some(OpenAiModelCard {
+                id: name.to_owned(),
+                object: "model",
+                owned_by: backend.family().to_owned(),
+                description: None,
+                reasoning_effort: None,
+                tensa: backing.cloned(),
+            });
+        }
         let family = match snapshot {
             Some(m) => m.descriptor.family.clone(),
             #[cfg(feature = "train")]
-            None if matches!(
-                entry,
-                Some((_, crate::chat_catalog::ChatEntry::CausalLm(_)))
-            ) =>
-            {
-                "causal_lm".into()
-            }
+            None if matches!(entry, Some((_, ChatEntry::CausalLm(_)))) => "causal_lm".into(),
             None => return None,
         };
         Some(OpenAiModelCard {
@@ -298,6 +301,14 @@ pub async fn list_models(State(state): State<TensaServerState>) -> impl IntoResp
         }
     }
 
+    for backend in &state.chat_backends {
+        for card in backend.legacy_model_cards(&runtime_models) {
+            if seen.insert(card.id.clone()) {
+                data.push(card);
+            }
+        }
+    }
+
     for snap in runtime_models {
         if seen.insert(snap.descriptor.id.clone()) {
             data.push(OpenAiModelCard {
@@ -340,6 +351,16 @@ pub async fn get_model(State(state): State<TensaServerState>, Path(id): Path<Str
                 tensa: backing_snap,
             })
             .into_response();
+        }
+    }
+
+    for backend in &state.chat_backends {
+        if let Some(card) = backend
+            .legacy_model_cards(&runtime_models)
+            .into_iter()
+            .find(|c| c.id == id)
+        {
+            return Json(card).into_response();
         }
     }
 

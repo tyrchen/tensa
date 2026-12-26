@@ -1,8 +1,8 @@
 //! Structured snapshots independent of HTTP and the lifetime of the router.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-use super::{ModelSnapshot, RouteGroup};
+use super::{MetricsSource, ModelSnapshot, RouteGroup};
 use crate::TensaServerState;
 
 /// Live readings keyed by canonical checkpoint ID. Aliases never add rows.
@@ -58,11 +58,17 @@ pub struct ChatMetrics {
 #[derive(Debug, Default)]
 pub(super) struct Registry {
     #[cfg(any(feature = "qwen4", feature = "gemma4"))]
-    chat: BTreeMap<String, std::sync::Arc<crate::chat_metrics::ChatCounters>>,
+    chat: BTreeMap<String, Arc<crate::chat_metrics::ChatCounters>>,
     standalone: Vec<String>,
+    sources: BTreeMap<String, Arc<dyn MetricsSource>>,
 }
 
 impl Registry {
+    pub fn record_source(&mut self, source: Arc<dyn MetricsSource>) {
+        self.sources
+            .insert(source.checkpoint_id().to_owned(), source);
+    }
+
     pub fn record(&mut self, id: &str, group: Option<RouteGroup>, state: &TensaServerState) {
         let _ = state;
         match group {
@@ -87,10 +93,11 @@ impl Registry {
         let mut checkpoints = BTreeMap::new();
         for model in models {
             let id = &model.descriptor.id;
+            let source_chat = self.sources.get(id).and_then(|src| src.chat_metrics());
             #[cfg(any(feature = "qwen4", feature = "gemma4"))]
-            let chat = self.chat.get(id).map(|c| c.snapshot());
+            let chat = source_chat.or_else(|| self.chat.get(id).map(|c| c.snapshot()));
             #[cfg(not(any(feature = "qwen4", feature = "gemma4")))]
-            let chat = None;
+            let chat = source_chat;
             checkpoints.insert(
                 id.clone(),
                 CheckpointMetrics {
@@ -109,6 +116,17 @@ impl Registry {
                     chat: None,
                 },
             );
+        }
+        for (id, source) in &self.sources {
+            if source.is_standalone() {
+                checkpoints
+                    .entry(id.clone())
+                    .or_insert_with(|| CheckpointMetrics {
+                        family: source.family().to_owned(),
+                        runtime: None,
+                        chat: source.chat_metrics(),
+                    });
+            }
         }
         MetricsSnapshot { checkpoints }
     }

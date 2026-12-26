@@ -8,7 +8,7 @@ use std::{
 
 use crate::{
     TensaServerState,
-    host::{HostError, RouteGroup},
+    host::{ChatBackend, ChatBackendRegistration, HostError, RouteGroup},
 };
 
 pub(crate) type Catalog = Option<axum::Extension<Arc<ChatCatalog>>>;
@@ -21,6 +21,7 @@ pub(crate) enum ChatEntry {
     Gemma4(Arc<crate::gemma4::Gemma4AppState>),
     #[cfg(feature = "train")]
     CausalLm(Arc<crate::causal_lm::CausalLmService>),
+    Custom(Arc<dyn ChatBackend>),
 }
 
 impl ChatEntry {
@@ -28,6 +29,15 @@ impl ChatEntry {
         #[cfg(feature = "train")]
         if matches!(self, Self::CausalLm(_)) {
             return allow_causal;
+        }
+        #[allow(irrefutable_let_patterns)]
+        if let Self::Custom(backend) = self {
+            let endpoints = backend.supported_endpoints();
+            return if allow_causal {
+                endpoints.chat_completions
+            } else {
+                endpoints.supports_extended()
+            };
         }
         let _ = allow_causal;
         true
@@ -41,6 +51,7 @@ pub(crate) struct ChatCatalog {
     pub aliases: BTreeMap<String, String>,
     pub default: Option<String>,
     runtime_ids: BTreeSet<String>,
+    custom_primaries: BTreeSet<String>,
     #[cfg(feature = "qwen4")]
     primary_qwen: Option<String>,
     #[cfg(feature = "train")]
@@ -48,6 +59,22 @@ pub(crate) struct ChatCatalog {
 }
 
 impl ChatCatalog {
+    pub fn record_custom(&mut self, reg: ChatBackendRegistration, aliases: &[String]) {
+        for alias in aliases {
+            self.aliases.insert(alias.clone(), reg.canonical_id.clone());
+        }
+        if reg.is_primary {
+            self.custom_primaries.insert(reg.canonical_id.clone());
+        }
+        self.entries
+            .insert(reg.canonical_id, ChatEntry::Custom(reg.backend));
+    }
+
+    pub fn record_aliases(&mut self, id: &str, aliases: &[String]) {
+        for alias in aliases {
+            self.aliases.insert(alias.clone(), id.to_owned());
+        }
+    }
     pub fn record(
         &mut self,
         id: &str,
@@ -108,6 +135,32 @@ impl ChatCatalog {
             }
             self.entries
                 .insert(id.into(), ChatEntry::CausalLm(Arc::new(lm)));
+        }
+        // Register extra family aliases contributed by custom ChatBackends.
+        let mut custom_extra = Vec::new();
+        for (id, entry) in &self.entries {
+            #[allow(irrefutable_let_patterns)]
+            if let ChatEntry::Custom(backend) = entry {
+                let is_primary = self.custom_primaries.contains(id);
+                for (alias, strict) in backend.extra_aliases(id, is_primary) {
+                    custom_extra.push((id.clone(), alias, strict));
+                }
+            }
+        }
+        for (id, alias, strict) in custom_extra {
+            if alias == id || self.aliases.get(&alias) == Some(&id) {
+                continue;
+            }
+            if strict {
+                if self.entries.contains_key(&alias)
+                    || self.runtime_ids.contains(&alias)
+                    || self.aliases.insert(alias.clone(), id).is_some()
+                {
+                    return Err(HostError::AliasConflict(alias));
+                }
+            } else if !self.entries.contains_key(&alias) && !self.runtime_ids.contains(&alias) {
+                self.aliases.entry(alias).or_insert(id);
+            }
         }
         Ok(())
     }
@@ -176,6 +229,32 @@ impl ChatCatalog {
                 }
             }
         }
+        // Register extra family aliases contributed by custom ChatBackends.
+        let mut custom_extra = Vec::new();
+        for (id, entry) in &self.entries {
+            #[allow(irrefutable_let_patterns)]
+            if let ChatEntry::Custom(backend) = entry {
+                let is_primary = self.custom_primaries.contains(id);
+                for (alias, strict) in backend.extra_aliases(id, is_primary) {
+                    custom_extra.push((id.clone(), alias, strict));
+                }
+            }
+        }
+        for (id, alias, strict) in custom_extra {
+            if alias == id || self.aliases.get(&alias) == Some(&id) {
+                continue;
+            }
+            if strict {
+                if self.entries.contains_key(&alias)
+                    || self.runtime_ids.contains(&alias)
+                    || self.aliases.insert(alias.clone(), id).is_some()
+                {
+                    return Err(HostError::AliasConflict(alias));
+                }
+            } else if !self.entries.contains_key(&alias) && !self.runtime_ids.contains(&alias) {
+                self.aliases.entry(alias).or_insert(id);
+            }
+        }
         Ok(())
     }
 
@@ -222,10 +301,19 @@ impl ChatCatalog {
             {
                 return Some(found);
             }
-            if let Some(found @ (_, ChatEntry::Qwen4(qwen))) = exact(self.primary_qwen.as_deref()?)
+            if let Some(primary) = self.primary_qwen.as_deref()
+                && let Some(found @ (_, ChatEntry::Qwen4(qwen))) = exact(primary)
                 && qwen.config.load().resolve_alias(name).is_some()
             {
                 return Some(found);
+            }
+        }
+        for (id, entry) in &self.entries {
+            #[allow(irrefutable_let_patterns)]
+            if let ChatEntry::Custom(backend) = entry
+                && backend.matches_pattern(id, name)
+            {
+                return Some((id.as_str(), entry));
             }
         }
         None

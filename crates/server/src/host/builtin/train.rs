@@ -72,7 +72,7 @@ impl CausalLm {
 
 impl From<CausalLm> for ModelSpec {
     fn from(spec: CausalLm) -> Self {
-        Self(Arc::new(spec))
+        Self::from_legacy(Arc::new(spec))
     }
 }
 impl Adapter for CausalLm {
@@ -166,7 +166,7 @@ impl Training {
 
 impl From<Training> for ModelSpec {
     fn from(spec: Training) -> Self {
-        Self(Arc::new(spec))
+        Self::from_legacy(Arc::new(spec))
     }
 }
 impl Adapter for Training {

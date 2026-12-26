@@ -123,7 +123,7 @@ macro_rules! checkpoint {
         }
 
         impl From<$name> for ModelSpec {
-            fn from(spec: $name) -> Self { Self(Arc::new(spec)) }
+            fn from(spec: $name) -> Self { Self::from_legacy(Arc::new(spec)) }
         }
         impl Adapter for $name {
             $(fn route_group(&self) -> Option<crate::host::RouteGroup> { Some(crate::host::RouteGroup::$kind) })?

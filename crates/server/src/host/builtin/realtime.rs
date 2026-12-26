@@ -80,7 +80,7 @@ impl Realtime {
 
 impl From<Realtime> for ModelSpec {
     fn from(value: Realtime) -> Self {
-        Self(Arc::new(value))
+        Self::from_legacy(Arc::new(value))
     }
 }
 

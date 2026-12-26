@@ -23,12 +23,10 @@ qwen4 = [
     "dep:arc-swap",
     "dep:blake3",
     "dep:flume",
-    "dep:governor",
     "dep:qwen4-rs-core",
     "dep:qwen4-rs-engine",
     "dep:qwen4-rs-tokenizer",
     "dep:rusqlite",
-    "dep:secrecy",
     "dep:tracing-subscriber",
     "dep:uuid",
 ]
@@ -45,7 +43,6 @@ indextts = [
     "tts",
     "dep:index-tts-rs-core",
     "dep:index-tts-rs-director",
-    "dep:secrecy",
     "dep:tempfile",
 ]
 music = [
@@ -91,7 +88,6 @@ hf_io = [
     "dep:anyhow",
     "dep:base64",
     "dep:reqwest",
-    "dep:secrecy",
     "dep:sha2",
     "dep:url",
 ]
@@ -136,6 +132,7 @@ ace-music-pipeline = { workspace = true, optional = true }
 ace-music-rs-core = { workspace = true, optional = true }
 anyhow = { workspace = true, optional = true }
 arc-swap = { workspace = true, optional = true }
+async-trait.workspace = true
 axum.workspace = true
 base64 = { workspace = true, optional = true }
 blake3 = { workspace = true, optional = true }
@@ -152,7 +149,7 @@ flume = { workspace = true, optional = true }
 flux-schnell-core = { workspace = true, optional = true }
 futures-util.workspace = true
 gemma4-rs = { workspace = true, optional = true }
-governor = { workspace = true, optional = true }
+governor.workspace = true
 image = { workspace = true, optional = true }
 index-tts-rs-core = { workspace = true, optional = true }
 index-tts-rs-director = { workspace = true, optional = true }
@@ -165,11 +162,12 @@ qwen4-rs-engine = { workspace = true, optional = true }
 qwen4-rs-tokenizer = { workspace = true, optional = true }
 reqwest = { workspace = true, optional = true }
 rusqlite = { workspace = true, optional = true }
-secrecy = { workspace = true, optional = true }
+secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 strands-decider = { workspace = true, optional = true }
+subtle.workspace = true
 tensa.workspace = true
 tensa-core.workspace = true
 tensa-lm-train = { workspace = true, optional = true }

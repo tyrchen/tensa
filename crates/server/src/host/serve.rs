@@ -37,7 +37,7 @@ mod legacy {
 
     use crate::host::{
         Backend, Conversations, HostError, ModelSpec, PluginContext, PluginRegistration,
-        config::{Adapter, RegistrationMode},
+        RegistrationMode, config::Adapter,
     };
 
     /// Daemon-only adapters with optional cache lookup and routes even on cache misses.
@@ -57,7 +57,7 @@ mod legacy {
 
     impl From<DaemonPlugin> for ModelSpec {
         fn from(value: DaemonPlugin) -> Self {
-            Self(Arc::new(value))
+            Self::from_legacy(Arc::new(value))
         }
     }
 

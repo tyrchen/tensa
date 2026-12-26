@@ -8,15 +8,11 @@
 
 use axum::{
     Json, Router,
-    extract::State,
+    extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
+    middleware::{self as axum_mw, Next},
     response::{IntoResponse, Response},
     routing::post,
-};
-#[cfg(feature = "qwen4")]
-use axum::{
-    extract::Request,
-    middleware::{self as axum_mw, Next},
 };
 use serde_json::{Value, json};
 
@@ -25,7 +21,7 @@ use crate::{
     chat_catalog::{Catalog, ChatEntry},
 };
 
-/// Returns `true` if at least one chat backend (`qwen4`, `gemma4`, or `causal_lm`) is attached.
+/// Returns `true` if at least one chat backend is attached.
 #[must_use]
 pub fn has_any_chat_backend(state: &TensaServerState) -> bool {
     #[cfg(feature = "qwen4")]
@@ -40,12 +36,10 @@ pub fn has_any_chat_backend(state: &TensaServerState) -> bool {
     if state.causal_lm.is_some() {
         return true;
     }
-    let _ = state;
-    false
+    !state.chat_backends.is_empty()
 }
 
-/// Returns `true` if any Prometheus metrics-producing chat backend (`qwen4` or `gemma4`) is
-/// attached.
+/// Returns `true` if any Prometheus metrics-producing backend is attached.
 #[must_use]
 pub fn has_any_metrics_backend(state: &TensaServerState) -> bool {
     #[cfg(feature = "qwen4")]
@@ -56,18 +50,29 @@ pub fn has_any_metrics_backend(state: &TensaServerState) -> bool {
     if state.gemma_chat.is_some() {
         return true;
     }
-    let _ = state;
-    false
+    state
+        .chat_backends
+        .iter()
+        .any(|b| b.prometheus_samples().is_some() || b.render_prometheus().is_some())
+        || state
+            .metrics_sources
+            .iter()
+            .any(|s| s.render_prometheus().is_some())
 }
 
-/// Axum middleware enforcing authentication and GCRA rate limiting BEFORE JSON body buffering
-/// and parsing, protecting every unified chat backend (`qwen4`, `gemma4`, `causal_lm`).
-#[cfg(feature = "qwen4")]
+/// Axum middleware enforcing host-level authentication and rate limiting BEFORE JSON body
+/// buffering and parsing, protecting every unified chat backend.
 async fn unified_chat_guard_middleware(
     State(state): State<TensaServerState>,
     req: Request,
     next: Next,
 ) -> Response {
+    for guard in &state.request_guards {
+        if let Err(resp) = guard.check(req.headers()) {
+            return resp;
+        }
+    }
+    #[cfg(feature = "qwen4")]
     if let Some(ref qwen) = state.chat {
         if let Err(err) = crate::qwen4::middleware::check_auth(qwen, req.headers()) {
             return err.into_response();
@@ -90,28 +95,25 @@ pub fn build_unified_chat_v1_router(state: TensaServerState) -> Router {
             "/messages/count_tokens",
             post(dispatch_anthropic_count_tokens),
         );
-    #[cfg(feature = "qwen4")]
-    let router = router.layer(axum_mw::from_fn_with_state(
-        state.clone(),
-        unified_chat_guard_middleware,
-    ));
-    router.with_state(state)
+    router
+        .layer(axum_mw::from_fn_with_state(
+            state.clone(),
+            unified_chat_guard_middleware,
+        ))
+        .with_state(state)
 }
 
 pub(crate) async fn catalog_metrics(state: State<TensaServerState>, catalog: Catalog) -> Response {
-    #[cfg(any(feature = "qwen4", feature = "gemma4"))]
     if let Some(ref catalog) = catalog
         && catalog.entries.len() > 1
     {
         return metrics_response(crate::chat_metrics::multiple(catalog)).into_response();
     }
-    let _ = catalog;
     unified_metrics(state).await.into_response()
 }
 
 /// Unified `GET /metrics` endpoint aggregating Prometheus text from every attached chat backend.
 pub async fn unified_metrics(State(state): State<TensaServerState>) -> impl IntoResponse {
-    #[cfg_attr(not(any(feature = "qwen4", feature = "gemma4")), allow(unused_mut))]
     let mut body = String::new();
 
     #[cfg(feature = "qwen4")]
@@ -127,7 +129,24 @@ pub async fn unified_metrics(State(state): State<TensaServerState>) -> impl Into
         body.push_str(&gemma.metrics.render_prometheus());
     }
 
-    let _ = state;
+    for backend in &state.chat_backends {
+        if let Some(chunk) = backend.render_prometheus() {
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push_str(&chunk);
+        }
+    }
+
+    for source in &state.metrics_sources {
+        if let Some(chunk) = source.render_prometheus() {
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push_str(&chunk);
+        }
+    }
+
     metrics_response(body)
 }
 
@@ -240,8 +259,7 @@ fn resolve_target(
             .map_or_else(|| id.to_owned(), |(_, adapter)| format!("{id}:{adapter}")),
         #[cfg(feature = "gemma4")]
         ChatEntry::Gemma4(_) => id.to_owned(),
-        #[cfg(not(any(feature = "qwen4", feature = "gemma4", feature = "train")))]
-        _ => id.to_owned(),
+        ChatEntry::Custom(backend) => backend.rewrite_model_field(id, requested),
     };
     if let Some(obj) = body.as_object_mut() {
         obj.insert("model".into(), Value::String(model));
@@ -291,17 +309,34 @@ fn legacy_target(
         if let Some(lm) = lm.filter(|l| l.matches_model(model)) {
             return Ok(ChatEntry::CausalLm(lm.clone().into()));
         }
+        for backend in &state.chat_backends {
+            if backend.matches_legacy_model(model)
+                && (allow_causal || backend.supported_endpoints().supports_extended())
+            {
+                return Ok(ChatEntry::Custom(backend.clone()));
+            }
+        }
     }
     // A lone backend performs its own validation, even for an unknown model.
-    let entries: &[Option<ChatEntry>] = &[
-        #[cfg(feature = "qwen4")]
-        qwen.map(|q| ChatEntry::Qwen4(q.clone().into())),
-        #[cfg(feature = "gemma4")]
-        gemma.map(|g| ChatEntry::Gemma4(g.clone().into())),
-        #[cfg(feature = "train")]
-        lm.map(|l| ChatEntry::CausalLm(l.clone().into())),
-    ];
-    let mut entries = entries.iter().flatten().cloned();
+    let mut entries: Vec<ChatEntry> = Vec::new();
+    #[cfg(feature = "qwen4")]
+    if let Some(q) = qwen {
+        entries.push(ChatEntry::Qwen4(q.clone().into()));
+    }
+    #[cfg(feature = "gemma4")]
+    if let Some(g) = gemma {
+        entries.push(ChatEntry::Gemma4(g.clone().into()));
+    }
+    #[cfg(feature = "train")]
+    if let Some(l) = lm {
+        entries.push(ChatEntry::CausalLm(l.clone().into()));
+    }
+    for b in &state.chat_backends {
+        if allow_causal || b.supported_endpoints().supports_extended() {
+            entries.push(ChatEntry::Custom(b.clone()));
+        }
+    }
+    let mut entries = entries.into_iter();
     let first = entries.next();
     if let Some(model) = requested
         && (first.is_none() || entries.next().is_some())
@@ -378,6 +413,7 @@ async fn dispatch_chat_completions(
             };
             crate::causal_lm::chat_for_service(&service, req).await
         }
+        ChatEntry::Custom(backend) => backend.chat_completions(headers, body).await,
     }
 }
 
@@ -438,6 +474,7 @@ async fn dispatch_completions(
             "invalid_request_error",
             "Causal LM backend only supports `/v1/chat/completions` and `/v1/lm/*`",
         ),
+        ChatEntry::Custom(backend) => backend.completions(headers, body).await,
     }
 }
 
@@ -500,6 +537,7 @@ async fn dispatch_responses(
             "invalid_request_error",
             "Causal LM backend does not support `/v1/responses`",
         ),
+        ChatEntry::Custom(backend) => backend.responses(headers, body).await,
     }
 }
 
@@ -562,6 +600,7 @@ async fn dispatch_anthropic_messages(
             "invalid_request_error",
             "Causal LM backend does not support `/v1/messages`",
         ),
+        ChatEntry::Custom(backend) => backend.anthropic_messages(headers, body).await,
     }
 }
 
@@ -623,5 +662,6 @@ async fn dispatch_anthropic_count_tokens(
             "invalid_request_error",
             "Causal LM backend does not support `/v1/messages/count_tokens`",
         ),
+        ChatEntry::Custom(backend) => backend.anthropic_count_tokens(headers, body).await,
     }
 }
