@@ -14,14 +14,14 @@ use tensa_ops::{SharedQuantOps, SharedTrainOps};
 
 use crate::{
     params::{
-        CausalRingSdpaParams, CausalRingSdpaSplitParams, ClampParams, ColSliceParams, ElemParams,
-        EmbedGatherParams, GatherRowsParams, GegluSplitParams, GemmaSampleParams, PleCombineParams,
-        PrefixBidirSdpaParams, QNormRopeParams, QkvNormRopeSplitParams, QkvWriteKvParams,
-        ResidualAddRmsNormParams, RmsNormClampedParams, RmsNormParams,
-        RmsNormResidualAddRmsNormParams, RmsNormResidualAddScaledParams, RopeParamsGpu,
-        ScatterRowsParams, ScatterSingleRowParams, SharedPrefixSdpaParams, VisionGegluSplitParams,
-        VisionPoolParams, VisionPosAddParams, VisionQkvSplitParams, VisionRope2dParams,
-        VisionSdpaParams,
+        BidirWindowSdpaParams, CausalRingSdpaParams, CausalRingSdpaSplitParams, ClampParams,
+        ColSliceParams, ElemParams, EmbedGatherParams, GatherRowsParams, GegluSplitParams,
+        GemmaSampleParams, PleCombineParams, PrefixBidirSdpaParams, QNormRopeParams,
+        QkvNormRopeSplitParams, QkvWriteKvParams, ResidualAddRmsNormParams, RmsNormClampedParams,
+        RmsNormParams, RmsNormResidualAddRmsNormParams, RmsNormResidualAddScaledParams,
+        RopeParamsGpu, ScatterRowsParams, ScatterSingleRowParams, SharedPrefixSdpaParams,
+        VisionGegluSplitParams, VisionPoolParams, VisionPosAddParams, VisionQkvSplitParams,
+        VisionRope2dParams, VisionSdpaParams,
     },
     weights::LinearWeight,
 };
@@ -143,6 +143,7 @@ pub struct Gemma4Kernels<B: Backend> {
     rmsnorm_residual_add_scaled_bf16: B::Kernel,
     embed_gather_scaled_bf16: B::Kernel,
     ple_combine_bf16: B::Kernel,
+    ple_proj_only_bf16: B::Kernel,
     rope_half_bf16: B::Kernel,
     q_norm_rope_bf16: B::Kernel,
     qkv_norm_rope_split_bf16: B::Kernel,
@@ -155,6 +156,7 @@ pub struct Gemma4Kernels<B: Backend> {
     gather_rows_bf16: B::Kernel,
     scatter_rows_bf16: B::Kernel,
     prefix_bidir_sdpa_bf16: B::Kernel,
+    bidir_window_sdpa_bf16: B::Kernel,
     prefix_bidir_sdpa_nax_bf16: Option<B::Kernel>,
     prefix_bidir_sdpa_mqa8_d256_tc_bf16: Option<B::Kernel>,
     prefix_bidir_sdpa_mqa8_d512_tc_bf16: Option<B::Kernel>,
@@ -245,6 +247,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             rmsnorm_residual_add_scaled_bf16: lib.kernel("rmsnorm_residual_add_scaled_bf16")?,
             embed_gather_scaled_bf16: lib.kernel("embed_gather_scaled_bf16")?,
             ple_combine_bf16: lib.kernel("ple_combine_bf16")?,
+            ple_proj_only_bf16: lib.kernel("ple_proj_only_bf16")?,
             rope_half_bf16: lib.kernel("rope_half_bf16")?,
             q_norm_rope_bf16: lib.kernel("q_norm_rope_bf16")?,
             qkv_norm_rope_split_bf16: lib.kernel("qkv_norm_rope_split_bf16")?,
@@ -257,6 +260,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             gather_rows_bf16: lib.kernel("gather_rows_bf16")?,
             scatter_rows_bf16: lib.kernel("scatter_rows_bf16")?,
             prefix_bidir_sdpa_bf16: lib.kernel("prefix_bidir_sdpa_bf16")?,
+            bidir_window_sdpa_bf16: lib.kernel("bidir_window_sdpa_bf16")?,
             prefix_bidir_sdpa_nax_bf16: has_matrix_units
                 .then(|| lib.kernel("prefix_bidir_sdpa_nax_bf16").ok())
                 .flatten(),
@@ -1134,6 +1138,88 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             );
         }
         batch.set_kernel(&self.prefix_bidir_sdpa_bf16)?;
+        batch.set_buffer(0, q)?;
+        batch.set_buffer(1, k)?;
+        batch.set_buffer(2, v)?;
+        batch.set_buffer(3, out)?;
+        batch.set_bytes(4, &params)?;
+        batch.dispatch_threadgroups(
+            (
+                1,
+                (params.q_len as usize).div_ceil(4),
+                params.n_heads as usize,
+            ),
+            (32, 4, 1),
+        )
+    }
+
+    /// Encodes projection-only Per-Layer Embedding normalization + `[S, L, P] -> [L, S, P]`
+    /// transpose (`clade:DES-512`, EmbeddingGemma 2).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ple_proj_only(
+        &self,
+        batch: &mut B::Batch,
+        ctx_ple: B::View<'_>,
+        norm_w: B::View<'_>,
+        out_layer_major: B::View<'_>,
+        s: u32,
+        num_layers: u32,
+        ple_dim: u32,
+        eps: f32,
+        ctx_scale: f32,
+    ) -> CoreResult<()> {
+        let params = PleCombineParams {
+            s,
+            num_layers,
+            ple_dim,
+            eps,
+            ctx_scale,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
+        };
+        batch.set_kernel(&self.ple_proj_only_bf16)?;
+        batch.set_buffer(0, ctx_ple)?;
+        batch.set_buffer(1, norm_w)?;
+        batch.set_buffer(2, out_layer_major)?;
+        batch.set_bytes(3, &params)?;
+        batch.dispatch_threadgroups((1, num_layers as usize, s as usize), (256, 1, 1))
+    }
+
+    /// Encodes bidirectional full or sliding-window SDPA (`clade:DES-512`, EmbeddingGemma 2).
+    ///
+    /// When `params.sliding_window == 0`, delegates to [`Self::prefix_bidir_sdpa`] (`split = 0`)
+    /// so full-attention layers benefit from Metal 4 NAX and CUDA Tensor Core dispatch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bidir_window_sdpa(
+        &self,
+        batch: &mut B::Batch,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        out: B::View<'_>,
+        params: BidirWindowSdpaParams,
+    ) -> CoreResult<()> {
+        if params.sliding_window == 0 {
+            return self.prefix_bidir_sdpa(
+                batch,
+                q,
+                k,
+                v,
+                out,
+                PrefixBidirSdpaParams {
+                    q_len: params.q_len,
+                    kv_len: params.kv_len,
+                    n_heads: params.n_heads,
+                    kv_heads: params.kv_heads,
+                    head_dim: params.head_dim,
+                    split: 0,
+                    scale: params.scale,
+                    _pad: 0,
+                },
+            );
+        }
+        batch.set_kernel(&self.bidir_window_sdpa_bf16)?;
         batch.set_buffer(0, q)?;
         batch.set_buffer(1, k)?;
         batch.set_buffer(2, v)?;

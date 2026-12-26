@@ -81,6 +81,17 @@ struct PrefixBidirSdpaParams {
     uint _pad;
 };
 
+struct BidirWindowSdpaParams {
+    uint q_len;
+    uint kv_len;
+    uint n_heads;
+    uint kv_heads;
+    uint head_dim;
+    uint sliding_window;
+    float scale;
+    uint _pad;
+};
+
 struct SharedPrefixSdpaParams {
     uint total_q_tokens;
     uint state_len;
@@ -489,6 +500,55 @@ kernel void ple_combine_bf16(
     }
 }
 
+// Projection-only PLE (`clade:DES-512`, EmbeddingGemma 2): scales ctx_ple by ctx_scale,
+// applies RMSNorm(norm_w), and transposes `[S, L, P]` -> `[L, S, P]`.
+kernel void ple_proj_only_bf16(
+    const device bfloat* ctx_ple [[buffer(0)]],
+    const device bfloat* norm_w [[buffer(1)]],
+    device bfloat* out_layer_major [[buffer(2)]],
+    constant PleCombineParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint l = tgid.y;
+    uint s = tgid.z;
+    if (l >= p.num_layers || s >= p.s) {
+        return;
+    }
+    size_t in_base = (size_t(s) * size_t(p.num_layers) + size_t(l)) * size_t(p.ple_dim);
+    size_t out_base = (size_t(l) * size_t(p.s) + size_t(s)) * size_t(p.ple_dim);
+
+    float sq = 0.0f;
+    for (uint i = tid; i < p.ple_dim; i += 256u) {
+        float c = float(bfloat(float(ctx_ple[in_base + i]) * p.ctx_scale));
+        sq = fma(c, c, sq);
+    }
+
+    threadgroup float sg_sums[8];
+    uint lane = tid & 31u;
+    uint sg = tid >> 5;
+    float ssum = simd_sum(sq);
+    if (lane == 0u) {
+        sg_sums[sg] = ssum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float inv_rms;
+    if (sg == 0u) {
+        float tot = simd_sum((lane < 8u) ? sg_sums[lane] : 0.0f);
+        if (lane == 0u) {
+            inv_rms = rsqrt(tot / float(p.ple_dim) + p.eps);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float ir = inv_rms;
+    for (uint i = tid; i < p.ple_dim; i += 256u) {
+        float c = float(bfloat(float(ctx_ple[in_base + i]) * p.ctx_scale));
+        out_layer_major[out_base + i] = bfloat(c * ir * float(norm_w[i]));
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 5. In-Place Half-Rotated RoPE on [S, H, D]
 // ---------------------------------------------------------------------------
@@ -778,6 +838,85 @@ kernel void prefix_bidir_sdpa_bf16(
 
         float m_new = (ki == 0u) ? score : max(m_max, score);
         float alpha = (ki == 0u) ? 0.0f : exp(m_max - m_new);
+        float w = exp(score - m_new);
+        l_sum = fma(l_sum, alpha, w);
+        m_max = m_new;
+
+        for (uint j = 0u; j < v4_per_lane; ++j) {
+            float4 vv = float4(v_ptr[lane + j * 32u]);
+            acc[j] = fma(acc[j], alpha, w * vv);
+        }
+    }
+
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    device bfloat4* o_ptr = reinterpret_cast<device bfloat4*>(
+        out + (size_t(q_idx) * size_t(p.n_heads) + size_t(h)) * size_t(p.head_dim)
+    );
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        o_ptr[lane + j * 32u] = bfloat4(acc[j] * inv_l);
+    }
+}
+
+// Bidirectional sliding-window or full SDPA (`clade:DES-512`, EmbeddingGemma 2).
+// Threadgroup: (32, 4, 1), Grid (threadgroups): (1, ceil(q_len / 4), n_heads).
+kernel void bidir_window_sdpa_bf16(
+    const device bfloat* q [[buffer(0)]],
+    const device bfloat* k [[buffer(1)]],
+    const device bfloat* v [[buffer(2)]],
+    device bfloat* out [[buffer(3)]],
+    constant BidirWindowSdpaParams& p [[buffer(4)]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint sg_id [[simdgroup_index_in_threadgroup]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    uint q_idx = tgid.y * 4u + sg_id;
+    uint h = tgid.z;
+    if (q_idx >= p.q_len || h >= p.n_heads) {
+        return;
+    }
+
+    uint gqa_ratio = p.n_heads / p.kv_heads;
+    uint kvh = h / gqa_ratio;
+    uint d4 = p.head_dim >> 2;
+    uint v4_per_lane = d4 >> 5;
+
+    const device bfloat4* q_ptr = reinterpret_cast<const device bfloat4*>(
+        q + (size_t(q_idx) * size_t(p.n_heads) + size_t(h)) * size_t(p.head_dim)
+    );
+    float4 q_reg[4];
+    float4 acc[4];
+    for (uint j = 0u; j < v4_per_lane; ++j) {
+        q_reg[j] = float4(q_ptr[lane + j * 32u]);
+        acc[j] = float4(0.0f);
+    }
+
+    uint k_start = (p.sliding_window > 0u && q_idx > p.sliding_window)
+        ? (q_idx - p.sliding_window)
+        : 0u;
+    uint k_end = (p.sliding_window > 0u)
+        ? min(p.kv_len, q_idx + p.sliding_window + 1u)
+        : p.kv_len;
+    float m_max = -1e30f;
+    float l_sum = 0.0f;
+
+    for (uint ki = k_start; ki < k_end; ++ki) {
+        size_t kv_off = (size_t(ki) * size_t(p.kv_heads) + size_t(kvh)) * size_t(p.head_dim);
+        const device bfloat4* k_ptr = reinterpret_cast<const device bfloat4*>(k + kv_off);
+        const device bfloat4* v_ptr = reinterpret_cast<const device bfloat4*>(v + kv_off);
+
+        float dot_val = 0.0f;
+        for (uint j = 0u; j < v4_per_lane; ++j) {
+            float4 kv = float4(k_ptr[lane + j * 32u]);
+            dot_val = fma(q_reg[j].x, kv.x, dot_val);
+            dot_val = fma(q_reg[j].y, kv.y, dot_val);
+            dot_val = fma(q_reg[j].z, kv.z, dot_val);
+            dot_val = fma(q_reg[j].w, kv.w, dot_val);
+        }
+        float score = simd_sum(dot_val) * p.scale;
+
+        bool first = (ki == k_start);
+        float m_new = first ? score : max(m_max, score);
+        float alpha = first ? 0.0f : exp(m_max - m_new);
         float w = exp(score - m_new);
         l_sum = fma(l_sum, alpha, w);
         m_max = m_new;

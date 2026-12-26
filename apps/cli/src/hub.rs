@@ -109,6 +109,21 @@ pub const INDEXTTS_REQUIRED_FILES: &[&str] = &[
     "raw/semantic_model.safetensors",
 ];
 
+/// Exact minimal file set required from `google/embeddinggemma-2` (~1.49 GB BF16,
+/// text + vision + audio multimodal encoder, `clade:DES-512`).
+pub const EMBEDDING_GEMMA2_REQUIRED_FILES: &[&str] = &[
+    "config.json",
+    "config_sentence_transformers.json",
+    "modules.json",
+    "1_Pooling/config.json",
+    "2_Normalize/config.json",
+    "preprocessor_config.json",
+    "processor_config.json",
+    "tokenizer.json",
+    "tokenizer_config.json",
+    "model.safetensors",
+];
+
 /// Built-in Tensa model preset metadata (checkpoints hosted on Hugging Face Hub).
 #[derive(Debug, Clone, Copy)]
 pub struct ModelPreset {
@@ -323,6 +338,16 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         requires_root_tokenizer: true,
         approx_size: "~18.5 GB",
         description: "Gemma 4 Dense 31B Instruct (4-bit MLX, flagship dense reasoning & vision)",
+    },
+    ModelPreset {
+        name: "embeddinggemma-2",
+        repo_id: "google/embeddinggemma-2",
+        companion_tokenizer_repo: None,
+        required_files: Some(EMBEDDING_GEMMA2_REQUIRED_FILES),
+        requires_root_tokenizer: true,
+        approx_size: "~1.5 GB",
+        description: "EmbeddingGemma 2 (740M native multimodal text+image embedding, 768-d MRL \
+                      512/256/128)",
     },
     ModelPreset {
         name: "strands-decider-e2b",

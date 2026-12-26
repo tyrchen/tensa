@@ -2533,6 +2533,25 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
+name = "embedding-gemma2"
+version = "0.1.0"
+dependencies = [
+ "gemma4-backbone",
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+]
+
+[[package]]
 name = "encode_unicode"
 version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8439,6 +8458,7 @@ dependencies = [
  "clap",
  "cohere-transcribe",
  "dirs",
+ "embedding-gemma2",
  "flux-schnell-core",
  "futures-util",
  "gemma4-rs",
@@ -8700,6 +8720,7 @@ dependencies = [
  "cohere-transcribe-core",
  "dashmap",
  "dirs",
+ "embedding-gemma2",
  "fish-atd",
  "fish-audio-encoder",
  "fish-duplex",

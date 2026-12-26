@@ -210,6 +210,32 @@ pub struct PrefixBidirSdpaParams {
     pub _pad: u32,
 }
 
+/// Parameters for bidirectional sliding-window or full SDPA (`clade:DES-512`, EmbeddingGemma 2).
+///
+/// When `sliding_window == 0`, query `q_idx` attends to `[0..kv_len)` (full bidirectional).
+/// When `sliding_window > 0`, query `q_idx` attends to all `ki` with
+/// `|q_idx - ki| <= sliding_window` (inclusive bidirectional window).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct BidirWindowSdpaParams {
+    /// Number of query rows `S_q`.
+    pub q_len: u32,
+    /// Number of KV rows `S_kv`.
+    pub kv_len: u32,
+    /// Query head count `H_q`.
+    pub n_heads: u32,
+    /// KV head count `H_kv`.
+    pub kv_heads: u32,
+    /// Per-head dimension `D_h` (`256` or `512`).
+    pub head_dim: u32,
+    /// Inclusive bidirectional window radius (`0` = full bidirectional, `512` = sliding).
+    pub sliding_window: u32,
+    /// Attention logit scale (`1.0` for Gemma 4 / EmbeddingGemma 2).
+    pub scale: f32,
+    /// Padding.
+    pub _pad: u32,
+}
+
 /// Parameters for zero-copy multi-question shared-prefix bidirectional SDPA.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]

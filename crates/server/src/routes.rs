@@ -534,6 +534,7 @@ pub async fn list_history(
         Some("music") => Some(ModelCapability::Music),
         Some("video") => Some(ModelCapability::Video),
         Some("svg") => Some(ModelCapability::Svg),
+        Some("embed") => Some(ModelCapability::Embed),
         Some(other) => {
             return error_response(RuntimeError::InvalidArgument(format!(
                 "unknown capability '{other}'"

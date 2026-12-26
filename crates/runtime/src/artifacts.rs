@@ -353,6 +353,7 @@ fn row_to_meta(row: &rusqlite::Row<'_>) -> rusqlite::Result<ArtifactMeta> {
         "music" => ModelCapability::Music,
         "video" => ModelCapability::Video,
         "svg" => ModelCapability::Svg,
+        "embed" => ModelCapability::Embed,
         _ => ModelCapability::Chat,
     };
     let size_i64: i64 = row.get(5)?;

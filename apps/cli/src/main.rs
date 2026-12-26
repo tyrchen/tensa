@@ -36,9 +36,9 @@ use tower_http::services::{ServeDir, ServeFile};
 
 use crate::{
     audio::{
-        AsrCliOptions, DecideCliOptions, ImageCliOptions, MusicCliOptions, RealtimeCliOptions,
-        SvgCliOptions, TtsCliOptions, VideoCliOptions, run_asr, run_decide, run_image, run_music,
-        run_realtime, run_svg, run_tts, run_video,
+        AsrCliOptions, DecideCliOptions, EmbedCliOptions, ImageCliOptions, MusicCliOptions,
+        RealtimeCliOptions, SvgCliOptions, TtsCliOptions, VideoCliOptions, run_asr, run_decide,
+        run_embed, run_image, run_music, run_realtime, run_svg, run_tts, run_video,
     },
     chat::{ChatCliOptions, run_chat},
     client::TensaClient,
@@ -231,6 +231,16 @@ struct ServeArgs {
         value_delimiter = ','
     )]
     decider_adapters: Vec<String>,
+    /// Optional local EmbeddingGemma 2 checkpoint directory (auto-detects cached
+    /// `google/embeddinggemma-2`).
+    #[arg(long, env = "EMBED_MODEL_DIR")]
+    embed_model_dir: Option<PathBuf>,
+    /// Model ID exposed for EmbeddingGemma 2 on `POST /v1/embeddings`.
+    #[arg(long, default_value = "embeddinggemma-2")]
+    embed_model_id: String,
+    /// Skip loading the EmbeddingGemma 2 vision tower (text-only mode, ~600 MiB VRAM).
+    #[arg(long)]
+    embed_no_vision: bool,
     /// Optional dense Causal LM directory or preset served at `/v1/lm/*` (and
     /// `/v1/chat/completions` when Qwen4 is not configured).
     #[arg(long)]
@@ -654,6 +664,43 @@ enum Command {
         #[arg(long)]
         keep_alive: Option<String>,
         /// Print raw JSON response instead of formatted probabilities.
+        #[arg(long)]
+        raw: bool,
+    },
+    /// Generate dense text or multimodal (text + image) embeddings (`POST /v1/embeddings`).
+    Embed {
+        /// Text input(s) to embed (pass multiple for batch embedding or `--cosine` comparison).
+        inputs: Vec<String>,
+        /// Image file path(s) to embed alongside optional text (PNG/JPEG/WEBP/GIF, repeatable).
+        #[arg(long = "image", short = 'i')]
+        images: Vec<PathBuf>,
+        /// Model ID override (defaults to `embeddinggemma-2`).
+        #[arg(long, short)]
+        model: Option<String>,
+        /// Optional Matryoshka (MRL) output dimension truncation (`1..=768`, e.g. `128`, `256`,
+        /// `512`, `768`).
+        #[arg(long, short = 'd')]
+        dimensions: Option<usize>,
+        /// Optional SentenceTransformers task prompt (`query`, `document`, `STS`,
+        /// `Classification`, `Clustering`, `CodeRetrieval`, etc.).
+        #[arg(long, short = 't')]
+        task: Option<String>,
+        /// Optional document title (`title: <TITLE> | text: <TEXT>`).
+        #[arg(long)]
+        title: Option<String>,
+        /// Output vector encoding (`float` or `base64`).
+        #[arg(long, default_value = "float")]
+        encoding_format: String,
+        /// Disable L2 normalization on output vectors.
+        #[arg(long)]
+        no_normalize: bool,
+        /// Print pairwise cosine similarity matrix when embedding 2+ items.
+        #[arg(long)]
+        cosine: bool,
+        /// Optional per-request `X-Tensa-Keep-Alive` override (e.g. `0`, `60s`, `-1`).
+        #[arg(long)]
+        keep_alive: Option<String>,
+        /// Print raw OpenAI JSON response.
         #[arg(long)]
         raw: bool,
     },
@@ -1144,6 +1191,35 @@ async fn main() -> Result<()> {
             })
             .await
         }
+        Command::Embed {
+            inputs,
+            images,
+            model,
+            dimensions,
+            task,
+            title,
+            encoding_format,
+            no_normalize,
+            cosine,
+            keep_alive,
+            raw,
+        } => {
+            run_embed(EmbedCliOptions {
+                url: cli.url,
+                inputs,
+                images,
+                model,
+                dimensions,
+                task,
+                title,
+                encoding_format,
+                no_normalize,
+                cosine,
+                keep_alive,
+                raw,
+            })
+            .await
+        }
         Command::Train(args) => tokio::task::spawn_blocking(move || train::run_train(args))
             .await
             .context("training worker panicked")?,
@@ -1473,6 +1549,9 @@ async fn cmd_serve(args: ServeArgs) -> Result<()> {
             decider_model_dir: args.decider_model_dir,
             decider_model_id: args.decider_model_id,
             decider_adapters: args.decider_adapters,
+            embed_model_dir: args.embed_model_dir,
+            embed_model_id: args.embed_model_id,
+            embed_no_vision: args.embed_no_vision,
         },
     )
     .await;

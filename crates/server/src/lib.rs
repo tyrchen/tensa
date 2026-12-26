@@ -16,6 +16,8 @@ pub mod causal_lm;
 pub mod chat_dispatch;
 #[cfg(feature = "decide")]
 pub mod decide;
+#[cfg(feature = "embed")]
+pub mod embed;
 #[cfg(feature = "gemma4")]
 pub mod gemma4;
 #[cfg(feature = "hf_io")]
