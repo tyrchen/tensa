@@ -117,6 +117,19 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     {
         models.push(host::IndexTts::new(&args.indextts_model_id, dir).into());
     }
+    #[cfg(feature = "cosyvoice3")]
+    let has_cosyvoice3 = if let Some(dir) = args
+        .cosyvoice3_model_dir
+        .clone()
+        .or_else(resolve_cosyvoice3)
+    {
+        models.push(host::CosyVoice3::new(&args.cosyvoice3_model_id, dir).into());
+        true
+    } else {
+        false
+    };
+    #[cfg(not(feature = "cosyvoice3"))]
+    let has_cosyvoice3 = false;
     #[cfg(feature = "music")]
     if let Some(dir) = args.music_model_dir.clone().or_else(resolve_music) {
         models.push(host::AceMusic::new(&args.music_model_id, dir).into());
@@ -155,14 +168,23 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
         );
     }
     #[cfg(feature = "realtime")]
-    models.push(
-        serve::DaemonPlugin::Realtime(
-            args.fish_atd_model_dir.clone(),
-            args.fish_thinker_model_dir.clone(),
-            args.tts_model_id.clone(),
-        )
-        .into(),
-    );
+    {
+        let realtime_tts_id = args.realtime_tts_model_id.clone().unwrap_or_else(|| {
+            if has_cosyvoice3 && args.tts_model.is_none() && resolve_voxcpm(None).is_none() {
+                args.cosyvoice3_model_id.clone()
+            } else {
+                args.tts_model_id.clone()
+            }
+        });
+        models.push(
+            serve::DaemonPlugin::Realtime(
+                args.fish_atd_model_dir.clone(),
+                args.fish_thinker_model_dir.clone(),
+                realtime_tts_id,
+            )
+            .into(),
+        );
+    }
     #[cfg(feature = "decide")]
     models.push(
         serve::DaemonPlugin::Decide(
@@ -291,6 +313,17 @@ fn resolve_voxcpm(explicit: Option<&str>) -> Option<(String, Option<PathBuf>)> {
     .find_map(|repo| {
         crate::hub::find_cached_hf_snapshot(repo).map(|dir| (repo.to_owned(), Some(dir)))
     })
+}
+
+#[cfg(feature = "cosyvoice3")]
+fn resolve_cosyvoice3() -> Option<PathBuf> {
+    [
+        "mlx-community/Fun-CosyVoice3-0.5B-2512-8bit",
+        "mlx-community/Fun-CosyVoice3-0.5B-2512-4bit",
+        "mlx-community/Fun-CosyVoice3-0.5B-2512-bf16",
+    ]
+    .into_iter()
+    .find_map(crate::hub::find_cached_hf_snapshot)
 }
 
 #[cfg(feature = "music")]

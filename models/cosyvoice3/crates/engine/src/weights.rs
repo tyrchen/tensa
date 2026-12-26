@@ -453,8 +453,12 @@ impl WeightStore {
                 || key.starts_with("xvector.")
             {
                 let t = self.get_f32(key)?;
+                let normalized = key
+                    .strip_prefix("campplus.xvector.")
+                    .map(|rest| format!("xvector.{rest}"))
+                    .unwrap_or_else(|| key.to_owned());
                 out.insert(
-                    key.to_owned(),
+                    normalized,
                     CampTensor {
                         shape: t.shape,
                         data: t.data,

@@ -1,0 +1,429 @@
+//! On-demand Fun-CosyVoice 3.0 TTS loader, dedicated GPU OS Actor, `/v1/audio/speech` handler,
+//! and native 24 kHz streaming support for unified `WS /v1/realtime` (`clade:DES-526`,
+//! `clade:PLAN-120` Phase 5).
+#![forbid(unsafe_code)]
+
+use std::{
+    any::Any,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+};
+
+use tensa_core::Backend;
+use tensa_cosyvoice3::{
+    BiStreamSession, CosyVoice3Engine, StreamEvent, SynthesisRequest, SynthesisStats,
+    audio::encode_wav_pcm16_bytes,
+};
+use tensa_runtime::{
+    LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
+    RuntimeError,
+};
+use tokio::sync::{mpsc, oneshot};
+
+enum CosyCommand {
+    Synthesize {
+        request: Box<SynthesisRequest>,
+        cancel: Arc<AtomicBool>,
+        reply: oneshot::Sender<Result<(Vec<f32>, SynthesisStats), String>>,
+    },
+    SynthesizeStream {
+        request: Box<SynthesisRequest>,
+        cancel: Arc<AtomicBool>,
+        stream_tx: mpsc::Sender<StreamEvent>,
+    },
+    Shutdown,
+}
+
+/// Cloneable async handle to the dedicated `cosyvoice3-gpu` OS worker thread.
+#[derive(Debug, Clone)]
+pub struct CosyVoice3ActorHandle {
+    tx: mpsc::Sender<CosyCommand>,
+    sample_rate: u32,
+    model_id: String,
+}
+
+impl CosyVoice3ActorHandle {
+    /// Native output PCM sample rate (`24_000` Hz).
+    #[must_use]
+    pub const fn sample_rate(&self) -> u32 {
+        self.sample_rate
+    }
+
+    /// Model identifier reported by this worker.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Runs full offline synthesis on the dedicated GPU actor thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the worker stopped or synthesis fails.
+    pub async fn synthesize(
+        &self,
+        request: SynthesisRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<(Vec<f32>, SynthesisStats), String> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(CosyCommand::Synthesize {
+                request: Box::new(request),
+                cancel,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| "CosyVoice3 GPU worker stopped".to_owned())?;
+        reply_rx
+            .await
+            .map_err(|_| "CosyVoice3 GPU worker dropped reply".to_owned())?
+    }
+
+    /// Starts native 24 kHz chunked streaming synthesis on the dedicated GPU actor thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error string if the worker channel is closed.
+    pub async fn synthesize_stream(
+        &self,
+        request: SynthesisRequest,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<mpsc::Receiver<StreamEvent>, String> {
+        let (stream_tx, stream_rx) = mpsc::channel(16);
+        self.tx
+            .send(CosyCommand::SynthesizeStream {
+                request: Box::new(request),
+                cancel,
+                stream_tx,
+            })
+            .await
+            .map_err(|_| "CosyVoice3 GPU worker stopped".to_owned())?;
+        Ok(stream_rx)
+    }
+}
+
+/// Resident Fun-CosyVoice 3.0 synthesis engine managed by [`tensa_runtime::ModelManager`].
+///
+/// Dropping this handle sets the shutdown flag, joins the `cosyvoice3-gpu` OS thread, and reclaims
+/// all GPU residency inside `backend.with_autoreleasepool`.
+#[derive(Debug)]
+pub struct LoadedCosyVoice3 {
+    handle: CosyVoice3ActorHandle,
+    shutdown: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    memory_bytes: u64,
+    capabilities: Vec<ModelCapability>,
+}
+
+impl LoadedCosyVoice3 {
+    /// Spawns a dedicated `cosyvoice3-gpu` OS thread loading `model_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RuntimeError::LoadFailed`] on weight load or thread spawn failure.
+    pub fn spawn_on(
+        backend: Arc<tensa::DefaultBackend>,
+        model_id: String,
+        model_dir: PathBuf,
+        voices_dir: Option<PathBuf>,
+        estimated_floor_bytes: u64,
+    ) -> RuntimeResult<Self> {
+        let (tx, mut rx) = mpsc::channel::<CosyCommand>(16);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(u64, u32), String>>(1);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+
+        let join = thread::Builder::new()
+            .name("cosyvoice3-gpu".to_owned())
+            .spawn(move || {
+                let mut engine = match CosyVoice3Engine::from_pretrained(&model_dir, voices_dir) {
+                    Ok(e) => {
+                        let mem = e.residency_bytes().max(estimated_floor_bytes);
+                        let sr = e.sample_rate();
+                        if ready_tx.send(Ok((mem, sr))).is_err() {
+                            backend.with_autoreleasepool(|| drop(e));
+                            return;
+                        }
+                        e
+                    }
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err.to_string()));
+                        return;
+                    }
+                };
+
+                while !shutdown_bg.load(Ordering::Acquire) {
+                    let Some(cmd) = rx.blocking_recv() else {
+                        break;
+                    };
+                    match cmd {
+                        CosyCommand::Shutdown => break,
+                        CosyCommand::Synthesize {
+                            request,
+                            cancel,
+                            reply,
+                        } => {
+                            let res = engine
+                                .synthesize(&request, &cancel)
+                                .map_err(|e| e.to_string());
+                            let _ = reply.send(res);
+                        }
+                        CosyCommand::SynthesizeStream {
+                            request,
+                            cancel,
+                            stream_tx,
+                        } => {
+                            run_streaming_command(
+                                &mut engine,
+                                &request,
+                                &cancel,
+                                &shutdown_bg,
+                                &stream_tx,
+                            );
+                        }
+                    }
+                }
+
+                backend.with_autoreleasepool(|| {
+                    drop(engine);
+                });
+                tracing::info!(
+                    allocated_mib = backend.current_allocated_bytes() / (1024 * 1024),
+                    "cosyvoice3-gpu actor shut down cleanly and reclaimed GPU memory"
+                );
+            })
+            .map_err(|err| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason: format!("failed to spawn cosyvoice3-gpu thread: {err}"),
+            })?;
+
+        let (memory_bytes, sample_rate) = ready_rx
+            .recv()
+            .map_err(|_| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason: "cosyvoice3-gpu thread exited before readiness".to_owned(),
+            })?
+            .map_err(|reason| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason,
+            })?;
+
+        Ok(Self {
+            handle: CosyVoice3ActorHandle {
+                tx,
+                sample_rate,
+                model_id,
+            },
+            shutdown,
+            join: Some(join),
+            memory_bytes,
+            capabilities: vec![ModelCapability::Tts],
+        })
+    }
+
+    /// Clones the async [`CosyVoice3ActorHandle`].
+    #[must_use]
+    pub fn handle(&self) -> CosyVoice3ActorHandle {
+        self.handle.clone()
+    }
+}
+
+fn run_streaming_command(
+    engine: &mut CosyVoice3Engine,
+    request: &SynthesisRequest,
+    cancel: &AtomicBool,
+    shutdown: &AtomicBool,
+    stream_tx: &mpsc::Sender<StreamEvent>,
+) {
+    let profile = match engine.resolve_voice_profile(request) {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+            return;
+        }
+    };
+    let mut sess = match BiStreamSession::open(
+        engine,
+        profile,
+        request.prompt_text.as_deref(),
+        request.instruct.as_deref(),
+        request.sampling.clone(),
+        request.seed,
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+            return;
+        }
+    };
+
+    if shutdown.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) {
+        sess.abort(tensa_cosyvoice3::CloseReason::Cancelled);
+        return;
+    }
+
+    match sess.push_text(engine, &request.text, cancel) {
+        Ok(chunks) => {
+            for chunk in chunks {
+                if shutdown.load(Ordering::Acquire)
+                    || cancel.load(Ordering::Acquire)
+                    || stream_tx.blocking_send(StreamEvent::Chunk(chunk)).is_err()
+                {
+                    sess.abort(tensa_cosyvoice3::CloseReason::SlowConsumer);
+                    return;
+                }
+            }
+        }
+        Err(err) => {
+            let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+            return;
+        }
+    }
+
+    if let Err(err) = sess.begin_drain() {
+        let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+        return;
+    }
+    match sess.finish(engine, cancel) {
+        Ok((chunks, stats)) => {
+            for chunk in chunks {
+                if stream_tx.blocking_send(StreamEvent::Chunk(chunk)).is_err() {
+                    return;
+                }
+            }
+            let _ = stream_tx.blocking_send(StreamEvent::Done(stats));
+        }
+        Err(err) => {
+            let _ = stream_tx.blocking_send(StreamEvent::Error(err.to_string()));
+        }
+    }
+}
+
+impl Drop for LoadedCosyVoice3 {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.handle.tx.try_send(CosyCommand::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl LoadedModel for LoadedCosyVoice3 {
+    fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+
+    fn capabilities(&self) -> &[ModelCapability] {
+        &self.capabilities
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// On-demand [`ModelLoader`] for Fun-CosyVoice 3.0 sharing the daemon's [`tensa::DefaultBackend`].
+#[derive(Debug)]
+pub struct CosyVoice3Loader {
+    backend: Arc<tensa::DefaultBackend>,
+    model_dir: PathBuf,
+    voices_dir: Option<PathBuf>,
+}
+
+impl CosyVoice3Loader {
+    /// Creates a new Fun-CosyVoice 3.0 loader bound to `backend`.
+    #[must_use]
+    pub const fn new(
+        backend: Arc<tensa::DefaultBackend>,
+        model_dir: PathBuf,
+        voices_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            backend,
+            model_dir,
+            voices_dir,
+        }
+    }
+}
+
+impl ModelLoader for CosyVoice3Loader {
+    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+        let dir = desc
+            .source_path
+            .clone()
+            .unwrap_or_else(|| self.model_dir.clone());
+        let loaded = LoadedCosyVoice3::spawn_on(
+            Arc::clone(&self.backend),
+            desc.id.clone(),
+            dir,
+            self.voices_dir.clone(),
+            desc.estimated_bytes,
+        )?;
+        Ok(Box::new(loaded))
+    }
+}
+
+/// Encoded synthesis response returned by [`synthesize_cosyvoice3`].
+#[derive(Debug)]
+pub struct CosyVoice3HttpOutcome {
+    /// Encoded audio bytes (WAV or raw PCM16 LE).
+    pub payload: Vec<u8>,
+    /// HTTP MIME content type.
+    pub content_type: &'static str,
+    /// File extension for artifact storage.
+    pub ext: &'static str,
+    /// Native audio sample rate (`24_000` Hz).
+    pub sample_rate: u32,
+    /// Audio duration in milliseconds.
+    pub duration_ms: u64,
+    /// Synthesis wall time in milliseconds.
+    pub elapsed_ms: u64,
+}
+
+/// Executes a `/v1/audio/speech` request against a resident [`CosyVoice3ActorHandle`].
+///
+/// # Errors
+///
+/// Returns an error description if synthesis or WAV encoding fails.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+pub async fn synthesize_cosyvoice3(
+    handle: &CosyVoice3ActorHandle,
+    request: SynthesisRequest,
+    format: &str,
+) -> Result<CosyVoice3HttpOutcome, String> {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let (pcm, stats) = handle.synthesize(request, cancel).await?;
+    let duration_ms =
+        ((pcm.len() as u64).saturating_mul(1_000)) / u64::from(stats.sample_rate.max(1));
+    let elapsed_ms = stats.elapsed_ms.max(0.0).round() as u64;
+
+    let (payload, content_type, ext) = match format {
+        "pcm" => {
+            let mut bytes = Vec::with_capacity(pcm.len() * 2);
+            for s in &pcm {
+                let v = (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16;
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            (bytes, "audio/pcm", "pcm")
+        }
+        _ => {
+            let wav = encode_wav_pcm16_bytes(&pcm, stats.sample_rate)
+                .map_err(|e| format!("wav encode failed: {e}"))?;
+            (wav, "audio/wav", "wav")
+        }
+    };
+
+    Ok(CosyVoice3HttpOutcome {
+        payload,
+        content_type,
+        ext,
+        sample_rate: stats.sample_rate,
+        duration_ms,
+        elapsed_ms,
+    })
+}

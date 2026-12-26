@@ -268,9 +268,15 @@ impl CausalMaskedDiffWithDiT {
             self.cfg.output_size,
         );
 
-        // 2. Embed concatenated [prompt_tokens, tokens]
-        let mut all_tokens = Vec::with_capacity(prompt_tokens.len() + tokens.len());
-        all_tokens.extend_from_slice(prompt_tokens);
+        // 2. Align paired prompt tokens & prompt mel (`1 : token_mel_ratio`), matching upstream
+        //    `CosyVoiceFrontEnd` (`prompt_tokens.is_empty()` => zero prompt mel conditioning).
+        let ratio = self.cfg.token_mel_ratio;
+        let aligned_prompt_tokens = prompt_tokens.len().min(prompt_mel_frames / ratio);
+        let mel_len1 = aligned_prompt_tokens * ratio;
+
+        // Embed concatenated [aligned prompt_tokens, tokens]
+        let mut all_tokens = Vec::with_capacity(aligned_prompt_tokens + tokens.len());
+        all_tokens.extend_from_slice(&prompt_tokens[..aligned_prompt_tokens]);
         all_tokens.extend_from_slice(tokens);
         let tok_d = self.cfg.input_size;
         let mut emb = vec![0.0_f32; all_tokens.len() * tok_d];
@@ -296,7 +302,6 @@ impl CausalMaskedDiffWithDiT {
         let h_tok_len = h_tok.len() / tok_d;
 
         // 4. Repeat interleave by token_mel_ratio (= 2) -> [T_total, 80]
-        let ratio = self.cfg.token_mel_ratio;
         let total_mel = h_tok_len * ratio;
         let mel_dim = self.cfg.output_size;
         let mut mu = vec![0.0_f32; total_mel * mel_dim];
@@ -308,7 +313,7 @@ impl CausalMaskedDiffWithDiT {
             }
         }
 
-        let mel_len1 = prompt_mel_frames.min(total_mel);
+        let mel_len1 = mel_len1.min(total_mel);
         let mel_len2 = total_mel.saturating_sub(mel_len1);
         let mut cond = vec![0.0_f32; total_mel * mel_dim];
         cond[..mel_len1 * mel_dim].copy_from_slice(&prompt_mel[..mel_len1 * mel_dim]);

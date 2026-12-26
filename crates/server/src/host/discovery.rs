@@ -40,6 +40,8 @@ pub enum Family {
     VoxCpm,
     /// IndexTTS speech synthesis.
     IndexTts,
+    /// Fun-CosyVoice 3.0 speech synthesis and bi-streaming (`clade:DES-526`).
+    CosyVoice3,
     /// ACE Music.
     AceMusic,
     /// LTX video.
@@ -72,6 +74,7 @@ impl Family {
             Self::CohereAsr => "cohere-asr",
             Self::VoxCpm => "voxcpm",
             Self::IndexTts => "index-tts",
+            Self::CosyVoice3 => "cosyvoice3",
             Self::AceMusic => "ace-music",
             Self::Ltx => "ltx",
             Self::Wan => "wan",

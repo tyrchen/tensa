@@ -258,6 +258,105 @@ impl TalkerStream for VoxCpmTalker {
     }
 }
 
+/// [`TalkerStream`] adapter driving `tensa`'s resident Fun-CosyVoice 3.0 GPU actor at its native
+/// `24 kHz` sample rate (zero `48 kHz -> 24 kHz` decimation, cooperative barge-in cancellation;
+/// `clade:DES-526` §7.2).
+#[cfg(feature = "cosyvoice3")]
+#[derive(Debug, Clone)]
+pub struct CosyVoice3Talker {
+    handle: crate::cosyvoice3::CosyVoice3ActorHandle,
+}
+
+#[cfg(feature = "cosyvoice3")]
+impl CosyVoice3Talker {
+    /// Wraps an active [`crate::cosyvoice3::CosyVoice3ActorHandle`] from
+    /// [`crate::cosyvoice3::LoadedCosyVoice3`].
+    #[must_use]
+    pub const fn new(handle: crate::cosyvoice3::CosyVoice3ActorHandle) -> Self {
+        Self { handle }
+    }
+}
+
+#[cfg(feature = "cosyvoice3")]
+impl TalkerStream for CosyVoice3Talker {
+    fn synthesize_sentence(
+        &self,
+        generation_id: u64,
+        sentence: String,
+        voice: Option<String>,
+        cancel: Arc<AtomicBool>,
+        tx: mpsc::Sender<TalkerAudioChunk>,
+    ) {
+        let handle = self.handle.clone();
+        tokio::spawn(async move {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let req = tensa_cosyvoice3::SynthesisRequest {
+                text: sentence.clone(),
+                voice_id: voice
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                ref_audio_bytes: None,
+                prompt_text: None,
+                instruct: None,
+                sampling: None,
+                seed: 1986,
+            };
+            let Ok(mut stream_rx) = handle.synthesize_stream(req, Arc::clone(&cancel)).await else {
+                return;
+            };
+            let mut first = true;
+            while let Some(ev) = stream_rx.recv().await {
+                if cancel.load(Ordering::Acquire) {
+                    drop(stream_rx);
+                    return;
+                }
+                match ev {
+                    tensa_cosyvoice3::StreamEvent::Chunk(chunk) => {
+                        let pcm_24k = if chunk.sample_rate == 24_000 {
+                            chunk.samples
+                        } else {
+                            resample_linear(&chunk.samples, chunk.sample_rate as usize, 24_000)
+                        };
+                        let msg = TalkerAudioChunk {
+                            generation_id,
+                            sentence_text: if first { Some(sentence.clone()) } else { None },
+                            pcm_24k,
+                            is_sentence_end: false,
+                        };
+                        first = false;
+                        if tx.send(msg).await.is_err() {
+                            return;
+                        }
+                    }
+                    tensa_cosyvoice3::StreamEvent::Done(_) => {
+                        let _ = tx
+                            .send(TalkerAudioChunk {
+                                generation_id,
+                                sentence_text: if first { Some(sentence.clone()) } else { None },
+                                pcm_24k: Vec::new(),
+                                is_sentence_end: true,
+                            })
+                            .await;
+                        return;
+                    }
+                    tensa_cosyvoice3::StreamEvent::Error(err) => {
+                        warn!(
+                            error = %err,
+                            "CosyVoice3 streaming synthesis failed during realtime turn"
+                        );
+                        return;
+                    }
+                    _ => {}
+                }
+            }
+        });
+    }
+}
+
 /// Shared state mounted on `/v1/realtime`, `/v1/atd/session`, and `/v1/realtime/chat`.
 #[derive(Debug, Clone)]
 pub struct RealtimeRouterState {
@@ -355,13 +454,44 @@ async fn handle_realtime_ws(
     let Some(thinker_loaded) = leases[1].downcast_ref::<LoadedFishThinker>() else {
         return;
     };
-    let Some(voxcpm_loaded) = leases[2].downcast_ref::<LoadedVoxCpm>() else {
-        return;
+
+    let talker: Arc<dyn TalkerStream> = {
+        #[cfg(feature = "cosyvoice3")]
+        let resolved: Option<Arc<dyn TalkerStream>> = if let Some(cv3_loaded) =
+            leases[2].downcast_ref::<crate::cosyvoice3::LoadedCosyVoice3>()
+        {
+            Some(Arc::new(CosyVoice3Talker::new(cv3_loaded.handle())))
+        } else {
+            leases[2]
+                .downcast_ref::<LoadedVoxCpm>()
+                .map(|v| Arc::new(VoxCpmTalker::new(v.handle())) as Arc<dyn TalkerStream>)
+        };
+        #[cfg(not(feature = "cosyvoice3"))]
+        let resolved: Option<Arc<dyn TalkerStream>> = leases[2]
+            .downcast_ref::<LoadedVoxCpm>()
+            .map(|v| Arc::new(VoxCpmTalker::new(v.handle())) as Arc<dyn TalkerStream>);
+
+        let Some(talker) = resolved else {
+            let _ = send_server_event(
+                &mut ws_tx,
+                &ServerEvent::Error {
+                    error: ErrorBody {
+                        code: "wrong_model_type",
+                        message: format!(
+                            "realtime talker `{}` is neither CosyVoice3 nor VoxCPM2",
+                            state.tts_model_id
+                        ),
+                    },
+                },
+            )
+            .await;
+            return;
+        };
+        talker
     };
 
     let atd_model = atd_loaded.model();
     let thinker_model = thinker_loaded.model();
-    let talker = Arc::new(VoxCpmTalker::new(voxcpm_loaded.handle()));
 
     let Ok(mut atd_session) = AtdStreamingSession::new(atd_model, AtdSessionOptions::default())
     else {
@@ -612,7 +742,7 @@ fn build_turn_messages(
 #[allow(clippy::too_many_arguments)]
 fn spawn_thinker_and_talker(
     thinker: Arc<FishThinkerModel<tensa::DefaultBackend>>,
-    talker: Arc<VoxCpmTalker>,
+    talker: Arc<dyn TalkerStream>,
     generation_id: u64,
     response_id: String,
     voice: Option<String>,

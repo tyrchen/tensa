@@ -8562,6 +8562,7 @@ dependencies = [
  "tensa-ace-music",
  "tensa-cohere-asr",
  "tensa-core",
+ "tensa-cosyvoice3",
  "tensa-embedding-gemma2",
  "tensa-fish-realtime",
  "tensa-flux-schnell",
