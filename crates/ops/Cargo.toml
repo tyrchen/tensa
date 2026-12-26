@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true
 repository.workspace = true
+readme.workspace = true
 description = "Shared cross-model Metal 2/3/4 and CUDA compute kernels (BF16/FP32 GEMV/GEMM/NAX, affine Q4/Q8, norms, embeddings, activations) for Tensa"
 
 [lints]

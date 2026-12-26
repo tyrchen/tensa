@@ -136,16 +136,18 @@ tensa-vision-train = { version = "0.12.0", path = "crates/vision-train" }
 
 # qwen4 model crates (preserve crates.io package names & independent versions)
 qwen4-rs-backend = { version = "0.5.5", path = "models/qwen4/crates/backend" }
-qwen4-rs-conformance = { version = "0.5.5", path = "models/qwen4/crates/conformance" }
 qwen4-rs-core = { version = "0.5.5", path = "models/qwen4/crates/core" }
 qwen4-rs-engine = { version = "0.5.5", path = "models/qwen4/crates/engine" }
-qwen4-rs-reference = { version = "0.5.5", path = "models/qwen4/crates/reference" }
 qwen4-rs-tokenizer = { version = "0.5.5", path = "models/qwen4/crates/tokenizer" }
 
+# Path-only test helpers stay out of published Qwen4 manifests.
+qwen4-rs-conformance = { path = "models/qwen4/crates/conformance" }
+qwen4-rs-reference = { path = "models/qwen4/crates/reference" }
+
 # cohere-asr model crates (preserve crates.io package names & independent versions)
-cohere-transcribe = { version = "0.1.0", path = "models/cohere-asr/crates/engine" }
-cohere-transcribe-core = { version = "0.1.0", path = "models/cohere-asr/crates/core" }
-cohere-transcribe-metal-runtime = { version = "0.1.0", path = "models/cohere-asr/crates/metal-runtime" }
+cohere-transcribe = { version = "0.2.0", path = "models/cohere-asr/crates/engine" }
+cohere-transcribe-core = { version = "0.2.0", path = "models/cohere-asr/crates/core" }
+cohere-transcribe-metal-runtime = { version = "0.2.0", path = "models/cohere-asr/crates/metal-runtime" }
 
 # voxcpm model crates (preserve crates.io package names & independent versions)
 voxcpm-au-timepitch = { version = "0.12.0", path = "models/voxcpm/crates/au-timepitch" }
@@ -186,7 +188,7 @@ unlimited-svg = { version = "0.12.0", path = "models/unlimited-svg/crates/unlimi
 # flux-schnell image + LoRA model crates
 flux-schnell-core = { version = "0.12.0", path = "models/flux-schnell/crates/core" }
 unlimited-svg-core = { version = "0.12.0", path = "models/unlimited-svg/crates/core" }
-unlimited-svg-metal-runtime = { version = "0.1.1", path = "models/unlimited-svg/crates/metal-runtime" }
+unlimited-svg-metal-runtime = { version = "0.2.0", path = "models/unlimited-svg/crates/metal-runtime" }
 
 # fish-realtime model crates (clade:RFC-134)
 fish-audio-encoder = { version = "0.1.0", path = "models/fish-realtime/crates/audio-encoder" }

@@ -1181,7 +1181,7 @@ dependencies = [
 
 [[package]]
 name = "cohere-transcribe"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "cohere-transcribe-core",
@@ -1206,7 +1206,7 @@ dependencies = [
 
 [[package]]
 name = "cohere-transcribe-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "rustfft",
  "serde",
@@ -1219,7 +1219,7 @@ dependencies = [
 
 [[package]]
 name = "cohere-transcribe-metal-runtime"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cohere-transcribe-core",
  "half",
@@ -9593,7 +9593,7 @@ dependencies = [
 
 [[package]]
 name = "unlimited-svg-metal-runtime"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "half",
  "safetensors",

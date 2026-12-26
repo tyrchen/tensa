@@ -11,6 +11,8 @@ documentation.workspace = true
 repository.workspace = true
 rust-version.workspace = true
 readme.workspace = true
+# These targets require the workspace-only conformance and reference crates.
+exclude = ["tests/conformance.rs", "examples/m0_quant_bench.rs", "examples/m1_ops_bench.rs"]
 
 [features]
 default = []

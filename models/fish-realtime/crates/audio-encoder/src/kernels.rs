@@ -47,6 +47,7 @@ mod metal_impl {
 
 #[cfg(feature = "cuda")]
 mod cuda_impl {
+    use qwen4_rs_backend::qwen4_backend::CUDA_PRELUDE;
     use tensa_core::{CudaSourceBundle, Result};
     use tensa_cuda::{CudaContext, CudaLibrary};
 
@@ -56,7 +57,7 @@ mod cuda_impl {
     pub const FISH_AUDIO_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
         name: "fish_audio_kernels.cu",
         prelude_name: "common.cuh",
-        prelude: include_str!("../../../../qwen4/crates/backend/kernels/common.cuh"),
+        prelude: CUDA_PRELUDE,
         sources: &[("fish_audio.cu", include_str!("../kernels/fish_audio.cu"))],
     };
 
