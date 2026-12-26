@@ -19,6 +19,7 @@ cuda = ["tensa-ops/cuda", "dep:tensa-cuda"]
 [dependencies]
 half.workspace = true
 hound.workspace = true
+rand.workspace = true
 realfft.workspace = true
 rubato.workspace = true
 safetensors.workspace = true
@@ -30,6 +31,7 @@ tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
 tensa-ops.workspace = true
 thiserror.workspace = true
+tokenizers.workspace = true
 tracing.workspace = true
 typed-builder.workspace = true
 unicode-normalization.workspace = true

@@ -8039,6 +8039,7 @@ version = "0.13.0"
 dependencies = [
  "half",
  "hound",
+ "rand 0.9.5",
  "realfft",
  "rubato",
  "safetensors",
@@ -8052,6 +8053,7 @@ dependencies = [
  "tensa-metal",
  "tensa-ops",
  "thiserror 2.0.21",
+ "tokenizers 0.23.2",
  "tracing",
  "typed-builder",
  "unicode-normalization",
