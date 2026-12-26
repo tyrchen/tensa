@@ -101,11 +101,11 @@ use tower::ServiceExt;
 // Shared Deterministic Infrastructure & Pure-Safe-Rust RFC 6455 WebSocket Client
 // ================================================================================================
 
-fn shared_gpu_backend() -> Arc<tensa::DefaultBackend> {
-    static BACKEND: OnceLock<Arc<tensa::DefaultBackend>> = OnceLock::new();
-    Arc::clone(BACKEND.get_or_init(|| {
-        Arc::new(tensa::DefaultBackend::open().expect("open default backend for plugin tests"))
-    }))
+fn shared_gpu_backend() -> Option<Arc<tensa::DefaultBackend>> {
+    static BACKEND: OnceLock<Option<Arc<tensa::DefaultBackend>>> = OnceLock::new();
+    BACKEND
+        .get_or_init(|| tensa::DefaultBackend::open().ok().map(Arc::new))
+        .clone()
 }
 
 #[derive(Debug)]
@@ -610,7 +610,8 @@ async fn ws_read_frame(stream: &mut TcpStream, pending: &mut Vec<u8>) -> Option<
     Some((opcode, payload))
 }
 
-async fn build_realtime_harness() -> (BarePlatform, tempfile::TempDir) {
+async fn build_realtime_harness() -> Option<(BarePlatform, tempfile::TempDir)> {
+    let backend = shared_gpu_backend()?;
     let model_tmp = tempfile::tempdir().expect("realtime model tempdir");
     let atd_dir = model_tmp.path().join("atd");
     let thinker_dir = model_tmp.path().join("thinker");
@@ -629,22 +630,22 @@ async fn build_realtime_harness() -> (BarePlatform, tempfile::TempDir) {
         .expect("write thinker config");
 
     let plugin = FishRealtimePlugin::new(
-        shared_gpu_backend(),
+        backend,
         Some(atd_dir),
         Some(thinker_dir),
         "voxcpm2".to_owned(),
     );
     let harness = build_platform_with_plugins(PluginRegistry::new().with_plugin(plugin), false);
-    (harness, model_tmp)
+    Some((harness, model_tmp))
 }
 
-fn build_decide_harness(base_dir: Option<PathBuf>) -> BarePlatform {
-    let plugin = StrandsDeciderPlugin::new(
-        shared_gpu_backend(),
-        base_dir,
-        "strands-decider-e2b".to_owned(),
-    );
-    build_platform_with_plugins(PluginRegistry::new().with_plugin(plugin), false)
+fn build_decide_harness(base_dir: Option<PathBuf>) -> Option<BarePlatform> {
+    let backend = shared_gpu_backend()?;
+    let plugin = StrandsDeciderPlugin::new(backend, base_dir, "strands-decider-e2b".to_owned());
+    Some(build_platform_with_plugins(
+        PluginRegistry::new().with_plugin(plugin),
+        false,
+    ))
 }
 
 // ================================================================================================
@@ -653,7 +654,9 @@ fn build_decide_harness(base_dir: Option<PathBuf>) -> BarePlatform {
 
 #[tokio::test]
 async fn test_ws_realtime_non_upgrade_http_get_rejected() {
-    let (h, _m) = build_realtime_harness().await;
+    let Some((h, _m)) = build_realtime_harness().await else {
+        return;
+    };
     let (status, _, _) = send_req(&h.router, Method::GET, "/v1/realtime", &[], None).await;
     assert!(
         status == StatusCode::BAD_REQUEST || status == StatusCode::UPGRADE_REQUIRED,
@@ -663,7 +666,9 @@ async fn test_ws_realtime_non_upgrade_http_get_rejected() {
 
 #[tokio::test]
 async fn test_ws_realtime_upgrade_handshake_and_model_unavailable_error_frame() {
-    let (h, _m) = build_realtime_harness().await;
+    let Some((h, _m)) = build_realtime_harness().await else {
+        return;
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let shutdown = h.shutdown.clone();
@@ -699,7 +704,9 @@ async fn test_ws_realtime_upgrade_handshake_and_model_unavailable_error_frame() 
 
 #[tokio::test]
 async fn test_ws_atd_session_upgrade_handshake_and_error_frame() {
-    let (h, _m) = build_realtime_harness().await;
+    let Some((h, _m)) = build_realtime_harness().await else {
+        return;
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let shutdown = h.shutdown.clone();
@@ -733,7 +740,9 @@ async fn test_ws_atd_session_upgrade_handshake_and_error_frame() {
 
 #[tokio::test]
 async fn test_ws_atd_session_non_upgrade_http_rejected() {
-    let (h, _m) = build_realtime_harness().await;
+    let Some((h, _m)) = build_realtime_harness().await else {
+        return;
+    };
     let (status, _, _) = send_req(&h.router, Method::GET, "/v1/atd/session", &[], None).await;
     assert!(
         status == StatusCode::BAD_REQUEST || status == StatusCode::UPGRADE_REQUIRED,
@@ -743,7 +752,9 @@ async fn test_ws_atd_session_non_upgrade_http_rejected() {
 
 #[tokio::test]
 async fn test_ws_realtime_client_disconnect_before_complete_clean_shutdown() {
-    let (h, _m) = build_realtime_harness().await;
+    let Some((h, _m)) = build_realtime_harness().await else {
+        return;
+    };
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
     let shutdown = h.shutdown.clone();
@@ -790,7 +801,9 @@ async fn test_ws_realtime_client_disconnect_before_complete_clean_shutdown() {
 
 #[tokio::test]
 async fn test_realtime_chat_post_invalid_json_and_missing_messages_rejected() {
-    let (h, _m) = build_realtime_harness().await;
+    let Some((h, _m)) = build_realtime_harness().await else {
+        return;
+    };
     let (status_bad_json, _, _) = send_req(
         &h.router,
         Method::POST,
@@ -807,7 +820,9 @@ async fn test_realtime_chat_post_invalid_json_and_missing_messages_rejected() {
 
 #[tokio::test]
 async fn test_realtime_chat_post_model_unavailable_returns_503_json() {
-    let (h, _m) = build_realtime_harness().await;
+    let Some((h, _m)) = build_realtime_harness().await else {
+        return;
+    };
     let (status, body) = post_json(
         &h.router,
         "/v1/realtime/chat",
@@ -905,8 +920,11 @@ async fn test_realtime_plugin_skips_registration_when_no_model_dirs_exist() {
     let nonexistent = tempfile::tempdir().expect("tempdir");
     let missing_atd = nonexistent.path().join("no_atd");
     let missing_thinker = nonexistent.path().join("no_thinker");
+    let Some(backend) = shared_gpu_backend() else {
+        return;
+    };
     let plugin = FishRealtimePlugin::new(
-        shared_gpu_backend(),
+        backend,
         Some(missing_atd),
         Some(missing_thinker),
         "voxcpm2".to_owned(),
@@ -932,7 +950,9 @@ async fn test_decide_no_registered_model_returns_503_with_hint() {
     // registered and also test `StrandsDeciderPlugin` with `base_dir: Some(...)` pointing to an
     // unloadable dir vs querying an explicit missing model ID.
     let tmp = tempfile::tempdir().expect("tempdir");
-    let h = build_decide_harness(Some(tmp.path().to_path_buf()));
+    let Some(h) = build_decide_harness(Some(tmp.path().to_path_buf())) else {
+        return;
+    };
     let (status, body) = post_json(
         &h.router,
         "/v1/decide",
@@ -955,7 +975,9 @@ async fn test_decide_no_registered_model_returns_503_with_hint() {
 #[tokio::test]
 async fn test_decide_unknown_explicit_model_returns_503() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let h = build_decide_harness(Some(tmp.path().to_path_buf()));
+    let Some(h) = build_decide_harness(Some(tmp.path().to_path_buf())) else {
+        return;
+    };
     let (status, body) = post_json(
         &h.router,
         "/v1/decide",
@@ -979,7 +1001,9 @@ async fn test_decide_unknown_explicit_model_returns_503() {
 #[tokio::test]
 async fn test_decide_missing_required_fields_and_invalid_schema_rejected() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let h = build_decide_harness(Some(tmp.path().to_path_buf()));
+    let Some(h) = build_decide_harness(Some(tmp.path().to_path_buf())) else {
+        return;
+    };
 
     // Missing `questions`
     let (s1, _) = post_json(&h.router, "/v1/decide", &json!({ "state": "hello" })).await;
@@ -1025,7 +1049,9 @@ async fn test_decide_missing_required_fields_and_invalid_schema_rejected() {
 #[tokio::test]
 async fn test_decide_non_decider_model_id_rejected_400() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let h = build_decide_harness(Some(tmp.path().to_path_buf()));
+    let Some(h) = build_decide_harness(Some(tmp.path().to_path_buf())) else {
+        return;
+    };
     h.models.register_model(
         ModelDescriptor {
             id: "fake-chat-model".to_owned(),
@@ -1070,7 +1096,9 @@ async fn test_decide_adapters_valid_registration_appears_in_runtime_models_201()
     .await
     .expect("write st");
 
-    let h = build_decide_harness(Some(base_tmp.path().to_path_buf()));
+    let Some(h) = build_decide_harness(Some(base_tmp.path().to_path_buf())) else {
+        return;
+    };
     let (status, body) = post_json(
         &h.router,
         "/v1/decide/adapters",
@@ -1112,7 +1140,9 @@ async fn test_decide_adapters_duplicate_and_reserved_ids_rejected() {
         .expect("st");
     let dir_str = adapter_tmp.path().display().to_string();
 
-    let h = build_decide_harness(Some(base_tmp.path().to_path_buf()));
+    let Some(h) = build_decide_harness(Some(base_tmp.path().to_path_buf())) else {
+        return;
+    };
 
     let (s_ok, _) = post_json(
         &h.router,
@@ -1150,7 +1180,9 @@ async fn test_decide_adapters_duplicate_and_reserved_ids_rejected() {
 async fn test_decide_adapters_path_traversal_and_missing_files_rejected_400() {
     let base_tmp = tempfile::tempdir().expect("base dir");
     let adapter_tmp = tempfile::tempdir().expect("adapter dir");
-    let h = build_decide_harness(Some(base_tmp.path().to_path_buf()));
+    let Some(h) = build_decide_harness(Some(base_tmp.path().to_path_buf())) else {
+        return;
+    };
 
     // Path traversal `..`
     let (s_trav, _) = post_json(
@@ -1212,7 +1244,9 @@ async fn test_decide_adapters_path_traversal_and_missing_files_rejected_400() {
 #[tokio::test]
 async fn test_decide_adapters_deny_unknown_fields_rejected_422() {
     let base_tmp = tempfile::tempdir().expect("base dir");
-    let h = build_decide_harness(Some(base_tmp.path().to_path_buf()));
+    let Some(h) = build_decide_harness(Some(base_tmp.path().to_path_buf())) else {
+        return;
+    };
     let (status, _) = post_json(
         &h.router,
         "/v1/decide/adapters",
@@ -2553,7 +2587,9 @@ async fn test_malformed_utf8_and_deeply_nested_json_rejected_cleanly_without_pan
 #[tokio::test]
 async fn test_invalid_content_type_415_across_json_endpoints() {
     let tmp = tempfile::tempdir().expect("tempdir");
-    let h = build_decide_harness(Some(tmp.path().to_path_buf()));
+    let Some(h) = build_decide_harness(Some(tmp.path().to_path_buf())) else {
+        return;
+    };
 
     for uri in [
         "/v1/audio/speech",
