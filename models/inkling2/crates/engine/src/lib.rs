@@ -10,6 +10,7 @@
 pub mod cache;
 pub mod config;
 pub mod error;
+mod kernel_params;
 pub mod kernels;
 pub mod model;
 mod model_aux;

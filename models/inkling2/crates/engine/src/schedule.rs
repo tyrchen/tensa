@@ -58,6 +58,7 @@ impl VisitStepIdx {
 
 /// Attention mechanism applied at a logical step.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub enum LayerAttentionKind {
     /// Local sliding-window attention (`window_size = 1024`, static K/V SConv, no log-scale).
     Sliding {
@@ -84,6 +85,7 @@ impl LayerAttentionKind {
 
 /// One logical decoder step in the unrolled execution order.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 pub struct LogicalStep {
     /// Sequential visit index (`0..total_logical_layers`).
     pub visit: VisitStepIdx,
@@ -313,6 +315,8 @@ mod tests {
             local_layer_ids,
             sconv_kernel_size: 4,
             n_layers_per_attn_res_block: blk,
+            attn_res_normalize_values: true,
+            use_value_norm_no_gamma: true,
             log_scaling_n_floor: 4,
             log_scaling_alpha: 0.1,
             rms_norm_eps: 1e-6,
@@ -321,6 +325,7 @@ mod tests {
             final_logit_softcapping: 30.0,
             n_routed_experts: 8,
             num_experts_per_tok: 2,
+            n_shared_experts: 0,
             intermediate_size: 32,
             mlp_gate_softcap: 4.0,
             mlp_up_softcap: 25.0,

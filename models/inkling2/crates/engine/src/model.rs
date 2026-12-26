@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+use tensa_core::{Backend, CommandList, DeviceBuffer};
 use tensa_ops::{QkL2ClipLogScaleParams, SharedNvfpOps};
 
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
         InkRelBiasAttnParams, InkRmsNormParams, InkStaticSConvParams, Inkling2Backend,
         Inkling2Kernels,
     },
-    model_aux::{ForwardOutput, apply_message_gate},
+    model_aux::{ForwardOutput, ForwardScratch, apply_message_gate},
     schedule::{LayerAttentionKind, LoopedSchedule},
     weights::{
         Inkling2WeightBackend, LayerAttnNorms, LayerKvSConv, LinearTag, OfficialMixedWeights,
@@ -123,26 +123,65 @@ impl<B: Backend> Inkling2Model<B> {
     }
 
     /// Runs a full 48-logical-layer forward pass for `token_ids` (Prefill when `len > 1`, Decode
-    /// when `len == 1`), updating `cache` atomically upon success.
+    /// when `len == 1`), returning logits for all `T` tokens and updating `cache` atomically upon
+    /// success (zero torn SConv state on failure).
     ///
     /// Set `capture_visits = true` only for layerwise conformance diagnostics (adds per-layer
     /// syncs to download the last token's hidden state).
     ///
     /// # Errors
     ///
-    /// Returns [`Inkling2Error::InvalidArgs`] if `token_ids` is empty or exceeds cache capacity,
-    /// or propagates GPU execution errors.
+    /// Returns [`Inkling2Error::InvalidArgs`] if `token_ids` is empty, contains an out-of-range
+    /// token ID, exceeds cache capacity, or mismatches cache geometry, or propagates GPU errors.
     pub fn forward_tokens(
         &self,
         token_ids: &[u32],
         cache: &mut LoopedStateCache<B>,
         capture_visits: bool,
     ) -> Result<ForwardOutput> {
+        self.forward_inner(token_ids, cache, capture_visits, false)
+    }
+
+    /// Runs a full 48-logical-layer forward pass and computes `lm_head` + `softcap` only for the
+    /// final token (`num_tokens == 1`), avoiding `[T, vocab_size]` Host allocation on long
+    /// prefills.
+    ///
+    /// # Errors
+    ///
+    /// Same validation and GPU error semantics as [`Self::forward_tokens`].
+    pub fn forward_tokens_last_logits(
+        &self,
+        token_ids: &[u32],
+        cache: &mut LoopedStateCache<B>,
+        capture_visits: bool,
+    ) -> Result<ForwardOutput> {
+        self.forward_inner(token_ids, cache, capture_visits, true)
+    }
+
+    fn forward_inner(
+        &self,
+        token_ids: &[u32],
+        cache: &mut LoopedStateCache<B>,
+        capture_visits: bool,
+        last_logits_only: bool,
+    ) -> Result<ForwardOutput> {
         let t_len = token_ids.len();
         if t_len == 0 {
             return Err(Inkling2Error::InvalidArgs(
                 "token_ids must be non-empty".to_owned(),
             ));
+        }
+        let tc = &self.cfg.text_config;
+        cache.check_geometry(tc, &self.schedule)?;
+        if let Some((idx, &tok)) = token_ids
+            .iter()
+            .enumerate()
+            .find(|&(_, &id)| (id as usize) >= tc.vocab_size)
+        {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "token_ids[{idx}] = {tok} out of range (vocab_size = {})",
+                tc.vocab_size
+            )));
         }
         let start_pos = cache.committed_len();
         let end_pos = start_pos
@@ -155,172 +194,87 @@ impl<B: Backend> Inkling2Model<B> {
             )));
         }
 
-        let tc = &self.cfg.text_config;
         let d = tc.hidden_size;
         let q_dim = tc.num_attention_heads * tc.head_dim;
         let kv_dim = tc.num_key_value_heads * tc.head_dim;
-        let rel_dim = tc.num_attention_heads * tc.d_rel;
         let max_blocks = self.schedule.max_block_stack_depth();
+        let eff_vocab = tc.effective_vocab_size();
 
         // Upload token IDs & absolute position IDs
         let tok_buf = self.dev.device_buffer_from_slice(token_ids)?;
         let pos_vec: Vec<u32> = (start_pos..end_pos).map(|p| p as u32).collect();
         let pos_buf = self.dev.device_buffer_from_slice(&pos_vec)?;
 
-        // Allocate reusable per-call activation scratch buffers
-        let cur_bf16 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 2, Placement::Host)?;
-        let cur_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Host)?;
-        let block_res_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-        let mid_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-
-        // Block stacks: active + prelude snapshot + previous-pass bank
-        let stack_bytes = max_blocks * t_len * d * 4;
-        let blocks_buf = self
-            .dev
-            .alloc_zeroed_buffer(stack_bytes, Placement::Device)?;
-        let prelude_cur = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-        let prelude_blocks = self
-            .dev
-            .alloc_zeroed_buffer(stack_bytes, Placement::Device)?;
-        let prev_bank_blocks = self
-            .dev
-            .alloc_zeroed_buffer(stack_bytes, Placement::Device)?;
-        let prev_bank_out = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-
-        // AttnRes & MessageGate scratch
-        let attn_mix_f32 = self
-            .dev
-            .alloc_zeroed_buffer(3 * t_len * d * 4, Placement::Device)?;
-        let msgs_f32 = self
-            .dev
-            .alloc_zeroed_buffer(4 * t_len * d * 4, Placement::Device)?;
-        let mg_cat_bf16 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * 2 * d * 2, Placement::Device)?;
-        let mg_z_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * tc.loop_config.gate_rank * 4, Placement::Device)?;
-        let mg_fg_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-        let mg_gain_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-        let hq_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-        let hk_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-        let hv_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-        let hq_bf16 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 2, Placement::Device)?;
-        let hk_bf16 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 2, Placement::Device)?;
-        let hv_bf16 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 2, Placement::Device)?;
-
-        // Attention & SConv scratch
-        let q_buf = self
-            .dev
-            .alloc_zeroed_buffer(t_len * q_dim * 2, Placement::Device)?;
-        let k_raw = self
-            .dev
-            .alloc_zeroed_buffer(t_len * kv_dim * 2, Placement::Device)?;
-        let k_conv = self
-            .dev
-            .alloc_zeroed_buffer(t_len * kv_dim * 2, Placement::Device)?;
-        let v_raw = self
-            .dev
-            .alloc_zeroed_buffer(t_len * kv_dim * 2, Placement::Device)?;
-        let v_conv = self
-            .dev
-            .alloc_zeroed_buffer(t_len * kv_dim * 2, Placement::Device)?;
-        let r_buf = self
-            .dev
-            .alloc_zeroed_buffer(t_len * rel_dim * 2, Placement::Device)?;
-        let sink_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * tc.num_attention_heads * 4, Placement::Device)?;
-        let dyn_w_f32 = self.dev.alloc_zeroed_buffer(
-            t_len * tc.num_key_value_heads * tc.sconv_kernel_size * 4,
-            Placement::Device,
-        )?;
-        let attn_out_bf16 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * q_dim * 2, Placement::Device)?;
-        let gate_bf16 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * q_dim * 2, Placement::Device)?;
-        let wo_bf16 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 2, Placement::Device)?;
-        let delta_f32 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 4, Placement::Device)?;
-
-        // MoE scratch
-        let router_logits = self
-            .dev
-            .alloc_zeroed_buffer(t_len * tc.n_routed_experts * 4, Placement::Device)?;
-        let topk_idx = self
-            .dev
-            .alloc_zeroed_buffer(t_len * tc.num_experts_per_tok * 4, Placement::Device)?;
-        let topk_w = self
-            .dev
-            .alloc_zeroed_buffer(t_len * tc.num_experts_per_tok * 4, Placement::Device)?;
-        let moe_inter = self.dev.alloc_zeroed_buffer(
-            t_len * tc.num_experts_per_tok * tc.intermediate_size * 2,
-            Placement::Device,
-        )?;
-        let moe_bf16 = self
-            .dev
-            .alloc_zeroed_buffer(t_len * d * 2, Placement::Device)?;
-
-        // Output logits buffer (Host placement so we can read back directly)
-        let eff_vocab = tc.effective_vocab_size();
-        let logits_buf = self
-            .dev
-            .alloc_zeroed_buffer(t_len * eff_vocab * 4, Placement::Host)?;
+        let ForwardScratch {
+            cur_bf16,
+            cur_f32,
+            block_res_f32,
+            mid_f32,
+            blocks_buf,
+            prelude_cur,
+            prelude_blocks,
+            prev_bank_blocks,
+            prev_bank_out,
+            attn_mix_f32,
+            msgs_f32,
+            mg_cat_bf16,
+            mg_z_f32,
+            mg_fg_f32,
+            mg_gain_f32,
+            hq_f32,
+            hk_f32,
+            hv_f32,
+            hq_bf16,
+            hk_bf16,
+            hv_bf16,
+            q_buf,
+            k_raw,
+            k_conv,
+            v_raw,
+            v_conv,
+            r_buf,
+            sink_f32,
+            dyn_w_f32,
+            attn_out_bf16,
+            gate_bf16,
+            wo_bf16,
+            delta_f32,
+            router_logits,
+            topk_idx,
+            topk_w,
+            moe_inter,
+            moe_bf16,
+            logits_buf,
+            block_stride_bytes,
+            logit_rows,
+        } = ForwardScratch::allocate(self.dev.as_ref(), tc, t_len, max_blocks, last_logits_only)?;
 
         let mut visit_hidden_states = BTreeMap::new();
         let side = self.weights.side_weights();
-        let block_stride_bytes = t_len * d * 4;
         let inv_static = 1.0_f32 / ((tc.sconv_kernel_size + 1) as f32).sqrt();
         let inv_dynamic = 1.0_f32 / ((2 * tc.sconv_kernel_size + 1) as f32).sqrt();
 
-        // Step 0: NormedEmbedding -> cur_bf16 -> cur_f32
+        // Single GPU batch when `!capture_visits` (1 commit_and_wait for all 48 layers!).
+        // All SConv writes target `conv_staging` copied from `conv_active`, so mid-forward errors
+        // never corrupt committed SConv history.
+        let mut batch = self.dev.begin_batch()?;
         {
-            let mut batch = self.dev.begin_batch()?;
-            self.weights.embed_norm_bf16(
-                &mut batch,
-                &self.kernels,
-                tok_buf.view(),
-                cur_bf16.view(),
-                t_len,
-                tc.rms_norm_eps,
-            )?;
+            let (src_conv, dst_conv, conv_floats) = cache.conv_staging_copy_views();
             self.kernels
-                .bf16_to_f32(&mut batch, cur_bf16.view(), cur_f32.view(), t_len * d)?;
-            batch.commit_and_wait()?;
+                .copy_f32(&mut batch, src_conv, dst_conv, conv_floats)?;
         }
+
+        // Step 0: NormedEmbedding -> cur_bf16 -> cur_f32
+        self.weights.embed_norm_bf16(
+            &mut batch,
+            &self.kernels,
+            tok_buf.view(),
+            cur_bf16.view(),
+            t_len,
+            tc.rms_norm_eps,
+        )?;
+        self.kernels
+            .bf16_to_f32(&mut batch, cur_bf16.view(), cur_f32.view(), t_len * d)?;
 
         let mut n_blocks = 0usize;
         let mut n_pre_blocks = 0usize;
@@ -328,7 +282,6 @@ impl<B: Backend> Inkling2Model<B> {
 
         // Main loop across all logical steps (48 for Inkling-2-Mini)
         for &step in self.schedule.steps() {
-            let mut batch = self.dev.begin_batch()?;
             let phys = step.phys;
             let slot = step.slot;
             let side_l = side.layers.get(phys.as_usize()).ok_or_else(|| {
@@ -683,7 +636,7 @@ impl<B: Backend> Inkling2Model<B> {
                         &mut batch,
                         k_raw.view(),
                         k_weight.view(),
-                        cache.conv_state_view(slot, 0)?,
+                        cache.conv_staging_view(slot, 0)?,
                         k_conv.view(),
                         sp,
                     )?;
@@ -691,7 +644,7 @@ impl<B: Backend> Inkling2Model<B> {
                         &mut batch,
                         v_raw.view(),
                         v_weight.view(),
-                        cache.conv_state_view(slot, 1)?,
+                        cache.conv_staging_view(slot, 1)?,
                         v_conv.view(),
                         sp,
                     )?;
@@ -721,7 +674,7 @@ impl<B: Backend> Inkling2Model<B> {
                         k_raw.view(),
                         k_static.view(),
                         dyn_w_f32.view(),
-                        cache.conv_state_view(slot, 0)?,
+                        cache.conv_staging_view(slot, 0)?,
                         k_conv.view(),
                         dp,
                     )?;
@@ -741,7 +694,7 @@ impl<B: Backend> Inkling2Model<B> {
                         v_raw.view(),
                         v_static.view(),
                         dyn_w_f32.view(),
-                        cache.conv_state_view(slot, 1)?,
+                        cache.conv_staging_view(slot, 1)?,
                         v_conv.view(),
                         dp,
                     )?;
@@ -823,7 +776,7 @@ impl<B: Backend> Inkling2Model<B> {
                     n_kv_heads: tc.num_key_value_heads as u32,
                     head_dim: tc.head_dim as u32,
                     d_rel: tc.d_rel as u32,
-                    rel_extent: tc.rel_extent as u32,
+                    rel_extent: tc.layer_rel_extent(phys.as_usize()) as u32,
                     swa_window: swa_win,
                     scale: 1.0_f32 / (tc.head_dim as f32).sqrt(),
                 },
@@ -863,7 +816,7 @@ impl<B: Backend> Inkling2Model<B> {
                 &mut batch,
                 wo_bf16.view(),
                 side_l.attn_post_sconv.view(),
-                cache.conv_state_view(slot, 2)?,
+                cache.conv_staging_view(slot, 2)?,
                 delta_f32.view(),
                 InkStaticSConvParams {
                     num_tokens: t_len as u32,
@@ -895,9 +848,12 @@ impl<B: Backend> Inkling2Model<B> {
             }
 
             // 9. MLP AttnRes -> optional MessageGate -> mlp_norm -> Sparse MoE -> post_mlp_sconv
+            let mlp_blocks_view = (n_blocks > 0)
+                .then(|| blocks_buf.slice(0, n_blocks * block_stride_bytes))
+                .transpose()?;
             self.kernels.attn_res_mix_f32(
                 &mut batch,
-                Some(blocks_buf.slice(0, n_blocks * block_stride_bytes)?),
+                mlp_blocks_view,
                 mid_f32.view(),
                 side_l.mlp_res_query.view(),
                 hq_f32.view(),
@@ -982,7 +938,7 @@ impl<B: Backend> Inkling2Model<B> {
                 &mut batch,
                 moe_bf16.view(),
                 side_l.mlp_post_sconv.view(),
-                cache.conv_state_view(slot, 3)?,
+                cache.conv_staging_view(slot, 3)?,
                 delta_f32.view(),
                 InkStaticSConvParams {
                     num_tokens: t_len as u32,
@@ -1006,71 +962,79 @@ impl<B: Backend> Inkling2Model<B> {
             self.kernels
                 .bf16_to_f32(&mut batch, cur_bf16.view(), cur_f32.view(), t_len * d)?;
 
-            batch.commit_and_wait()?;
-
             if capture_visits {
+                batch.commit_and_wait()?;
                 let all_f32: Vec<f32> = cur_f32.to_vec()?;
                 let last_start = (t_len - 1) * d;
                 let key = format!("visit_{}_p{}_s{}", step.visit.0, phys.0, slot.0);
-                visit_hidden_states.insert(key, all_f32[last_start..last_start + d].to_vec());
+                if let Some(slice) = all_f32.get(last_start..last_start + d) {
+                    visit_hidden_states.insert(key, slice.to_vec());
+                }
+                batch = self.dev.begin_batch()?;
             }
         }
 
         // Final AttnRes -> Final RMSNorm -> Unembed (FP32) -> Final Logit Softcap
-        {
-            let mut batch = self.dev.begin_batch()?;
-            self.kernels.attn_res_mix_f32(
+        let final_blocks = (n_blocks > 0)
+            .then(|| blocks_buf.slice(0, n_blocks * block_stride_bytes))
+            .transpose()?;
+        self.kernels.attn_res_mix_f32(
+            &mut batch,
+            final_blocks,
+            cur_f32.view(),
+            side.output_res_query.view(),
+            hq_f32.view(),
+            InkAttnResParams {
+                num_tokens: t_len as u32,
+                hidden_dim: d as u32,
+                num_blocks: n_blocks as u32,
+                num_queries: 1,
+                eps: tc.rms_norm_eps,
+                pad: 0,
+            },
+        )?;
+        self.kernels.rmsnorm_f32_to_bf16(
+            &mut batch,
+            hq_f32.view(),
+            side.final_norm.view(),
+            hq_bf16.view(),
+            InkRmsNormParams {
+                num_rows: t_len as u32,
+                dim: d as u32,
+                eps: tc.rms_norm_eps,
+                pad: 0,
+            },
+        )?;
+        let lm_in_view = if last_logits_only {
+            hq_bf16.slice((t_len - 1) * d * 2, d * 2)?
+        } else {
+            hq_bf16.view()
+        };
+        self.weights.lm_head_f32(
+            &mut batch,
+            &self.kernels,
+            lm_in_view,
+            logits_buf.view(),
+            logit_rows,
+        )?;
+        if tc.final_logit_softcapping > 0.0 {
+            self.nvfp_ops.softcap(
                 &mut batch,
-                Some(blocks_buf.slice(0, n_blocks * block_stride_bytes)?),
-                cur_f32.view(),
-                side.output_res_query.view(),
-                hq_f32.view(),
-                InkAttnResParams {
-                    num_tokens: t_len as u32,
-                    hidden_dim: d as u32,
-                    num_blocks: n_blocks as u32,
-                    num_queries: 1,
-                    eps: tc.rms_norm_eps,
-                    pad: 0,
-                },
-            )?;
-            self.kernels.rmsnorm_f32_to_bf16(
-                &mut batch,
-                hq_f32.view(),
-                side.final_norm.view(),
-                hq_bf16.view(),
-                InkRmsNormParams {
-                    num_rows: t_len as u32,
-                    dim: d as u32,
-                    eps: tc.rms_norm_eps,
-                    pad: 0,
-                },
-            )?;
-            self.weights.lm_head_f32(
-                &mut batch,
-                &self.kernels,
-                hq_bf16.view(),
                 logits_buf.view(),
-                t_len,
+                logits_buf.view(),
+                logit_rows * eff_vocab,
+                tc.final_logit_softcapping,
+                true,
             )?;
-            if tc.final_logit_softcapping > 0.0 {
-                self.nvfp_ops.softcap(
-                    &mut batch,
-                    logits_buf.view(),
-                    logits_buf.view(),
-                    t_len * eff_vocab,
-                    tc.final_logit_softcapping,
-                    true,
-                )?;
-            }
-            batch.commit_and_wait()?;
         }
+        batch.commit_and_wait()?;
 
-        cache.advance(t_len)?;
+        // Atomically publish staged SConv state & advance committed_len ONLY after GPU completion
+        cache.commit_staging_and_advance(t_len)?;
         let logits: Vec<f32> = logits_buf.to_vec()?;
         Ok(ForwardOutput {
             logits,
-            num_tokens: t_len,
+            num_tokens: logit_rows,
             vocab_size: eff_vocab,
             visit_hidden_states,
         })

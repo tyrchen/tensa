@@ -94,6 +94,12 @@ pub struct Inkling2TextConfig {
     /// Number of physical layers per `AttnRes` residual block (`6`).
     #[serde(default = "default_attn_res_block")]
     pub n_layers_per_attn_res_block: usize,
+    /// Whether `AttnRes` normalizes stacked states with unweighted RMSNorm (`true` in Inkling-2).
+    #[serde(default = "default_true")]
+    pub attn_res_normalize_values: bool,
+    /// Whether attention V heads use unweighted RMSNorm (`true` in Inkling-2).
+    #[serde(default = "default_true")]
+    pub use_value_norm_no_gamma: bool,
     /// Full-layer log-scaling floor `n_floor` (`8192`).
     #[serde(default = "default_log_floor")]
     pub log_scaling_n_floor: usize,
@@ -116,6 +122,9 @@ pub struct Inkling2TextConfig {
     pub n_routed_experts: usize,
     /// Active experts selected per token (`8`).
     pub num_experts_per_tok: usize,
+    /// Number of always-active shared experts (`0` in Inkling-2-Mini).
+    #[serde(default)]
+    pub n_shared_experts: usize,
     /// Per-expert FFN intermediate width (`1152`).
     pub intermediate_size: usize,
     /// Softcap beta inside `SiTU(gate; beta)` (`4.0`).
@@ -206,6 +215,18 @@ impl Inkling2TextConfig {
         self.local_layer_ids.contains(&phys_idx)
     }
 
+    /// Returns the active relative-position bias extent for physical layer `phys_idx`:
+    /// `sliding_window_size` for SWA layers and `rel_extent` for Full layers.
+    #[inline]
+    #[must_use]
+    pub fn layer_rel_extent(&self, phys_idx: usize) -> usize {
+        if self.is_swa_layer(phys_idx) {
+            self.sliding_window_size
+        } else {
+            self.rel_extent
+        }
+    }
+
     /// Total number of logical cache slots (`num_hidden_layers + (num_passes - 1) * core_len`).
     #[must_use]
     pub fn total_logical_layers(&self) -> usize {
@@ -243,6 +264,10 @@ impl Inkling2TextConfig {
             self.num_hidden_layers > 0 && self.num_hidden_layers <= 256,
             "num_hidden_layers must be in 1..=256",
         )?;
+        check(
+            self.model_max_length > 0 && self.model_max_length < u32::MAX as usize,
+            "model_max_length must be in 1..u32::MAX",
+        )?;
         check(self.vocab_size > 0, "vocab_size must be > 0")?;
         let unpadded = self.effective_vocab_size();
         check(
@@ -255,8 +280,8 @@ impl Inkling2TextConfig {
                 && self
                     .num_attention_heads
                     .is_multiple_of(self.num_key_value_heads)
-                && self.head_dim > 0,
-            "invalid attention head dimensions",
+                && (1..=256).contains(&self.head_dim),
+            "invalid attention head dimensions (head_dim must be in 1..=256)",
         )?;
         if let Some(sh) = self.swa_num_attention_heads {
             check(
@@ -281,18 +306,30 @@ impl Inkling2TextConfig {
             "d_rel, rel_extent, and sliding_window_size must be > 0",
         )?;
         check(
-            (2..=64).contains(&self.sconv_kernel_size),
-            "sconv_kernel_size must be in 2..=64",
+            (2..=8).contains(&self.sconv_kernel_size),
+            "sconv_kernel_size must be in 2..=8",
         )?;
         check(
-            self.n_layers_per_attn_res_block > 0,
-            "n_layers_per_attn_res_block must be > 0",
+            self.n_layers_per_attn_res_block > 0
+                && self
+                    .num_hidden_layers
+                    .div_ceil(self.n_layers_per_attn_res_block)
+                    <= 31,
+            "n_layers_per_attn_res_block must be > 0 with at most 31 residual blocks",
         )?;
         check(
-            self.n_routed_experts > 0
-                && self.num_experts_per_tok > 0
+            self.attn_res_normalize_values && self.use_value_norm_no_gamma,
+            "attn_res_normalize_values and use_value_norm_no_gamma must be true",
+        )?;
+        check(
+            self.n_shared_experts == 0,
+            "n_shared_experts > 0 is not supported by inkling2_loop",
+        )?;
+        check(
+            (1..=256).contains(&self.n_routed_experts)
+                && (1..=16).contains(&self.num_experts_per_tok)
                 && self.num_experts_per_tok <= self.n_routed_experts,
-            "invalid MoE expert counts",
+            "n_routed_experts must be in 1..=256 and num_experts_per_tok in 1..=16",
         )?;
         check(
             self.log_scaling_n_floor > 0
@@ -431,6 +468,8 @@ mod tests {
                 ],
                 sconv_kernel_size: 4,
                 n_layers_per_attn_res_block: 6,
+                attn_res_normalize_values: true,
+                use_value_norm_no_gamma: true,
                 log_scaling_n_floor: 8192,
                 log_scaling_alpha: 0.1,
                 rms_norm_eps: 1e-6,
@@ -439,6 +478,7 @@ mod tests {
                 final_logit_softcapping: 30.0,
                 n_routed_experts: 128,
                 num_experts_per_tok: 8,
+                n_shared_experts: 0,
                 intermediate_size: 1152,
                 mlp_gate_softcap: 4.0,
                 mlp_up_softcap: 25.0,
@@ -477,5 +517,23 @@ mod tests {
         let mut cfg3 = sample_config();
         cfg3.text_config.loop_config.num_passes = 1;
         assert!(cfg3.validate().is_err());
+
+        // Kernel ceiling & unsupported behavioral flag guards
+        let mut cfg4 = sample_config();
+        cfg4.text_config.sconv_kernel_size = 9;
+        assert!(cfg4.validate().is_err());
+
+        let mut cfg5 = sample_config();
+        cfg5.text_config.head_dim = 512;
+        cfg5.text_config.swa_head_dim = Some(512);
+        assert!(cfg5.validate().is_err());
+
+        let mut cfg6 = sample_config();
+        cfg6.text_config.n_shared_experts = 1;
+        assert!(cfg6.validate().is_err());
+
+        let mut cfg7 = sample_config();
+        cfg7.text_config.attn_res_normalize_values = false;
+        assert!(cfg7.validate().is_err());
     }
 }

@@ -12,13 +12,14 @@ use crate::{
     kernels::{InkEmbedNormParams, InkLinearParams, Inkling2Kernels},
     schedule::PhysLayerIdx,
     weights_io::{
-        load_bf16_buf, load_f32_buf, load_layer_experts, load_message_queries,
+        load_bf16_shaped, load_f32_shaped, load_layer_experts, load_message_queries,
         load_rel_proj_transposed_bf16,
     },
 };
 
 /// Identifies a shared non-expert linear projection inside a physical decoder layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum LinearTag {
     /// Query projection (`[H * D_h, D]`).
     AttnQ,
@@ -128,6 +129,7 @@ pub trait Inkling2WeightBackend<B: Backend>: Send + Sync + fmt::Debug {
 
 /// Per-layer non-quantized attention input norms (`SWA`: 1 norm; `Full`: 3 independent norms).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LayerAttnNorms<B: Backend> {
     /// Sliding-window layer shared pre-attention norm (`[D] BF16`).
     Sliding {
@@ -147,6 +149,7 @@ pub enum LayerAttnNorms<B: Backend> {
 
 /// Per-layer K/V SConv weights (`Static` for SWA; `Dynamic` for Full).
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum LayerKvSConv<B: Backend> {
     /// Static depthwise Conv1d weights (`[H_kv * D_h, K] BF16`).
     Static {
@@ -167,6 +170,7 @@ pub enum LayerKvSConv<B: Backend> {
 
 /// Non-quantized side parameters for one physical layer (always FP32/BF16).
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct LayerSideWeights<B: Backend> {
     /// Pre-attention RMSNorm(s).
     pub attn_norms: LayerAttnNorms<B>,
@@ -194,6 +198,7 @@ pub struct LayerSideWeights<B: Backend> {
 
 /// Global + per-layer non-quantized side weights shared across weight backend formats.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct Inkling2SideWeights<B: Backend> {
     /// Final `AttnRes` output query (`[D]` FP32).
     pub output_res_query: B::Buffer,
@@ -278,33 +283,48 @@ impl<B: Backend> OfficialMixedWeights<B> {
             buf
         };
 
-        let embed = track(load_bf16_buf(
+        let d = cfg.hidden_size;
+        let q_dim = cfg.num_attention_heads * cfg.head_dim;
+        let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let rel_dim = cfg.num_attention_heads * cfg.d_rel;
+        let kconv = cfg.sconv_kernel_size;
+        let nh = cfg.num_attention_heads;
+        let nkv = cfg.num_key_value_heads;
+        let ne = cfg.n_routed_experts;
+        let grank = cfg.loop_config.gate_rank;
+
+        let embed = track(load_bf16_shaped(
             dev,
             &repo,
             &["model.llm.embed.weight", "model.embed_tokens.weight"],
+            &[&[cfg.vocab_size, d]],
         )?);
-        let embed_norm = track(load_bf16_buf(
+        let embed_norm = track(load_bf16_shaped(
             dev,
             &repo,
             &[
                 "model.llm.embed_norm.weight",
                 "model.embed_tokens.embed_norm.weight",
             ],
+            &[&[d]],
         )?);
-        let unembed = track(load_bf16_buf(
+        let unembed = track(load_bf16_shaped(
             dev,
             &repo,
             &["model.llm.unembed.weight", "lm_head.weight"],
+            &[&[cfg.vocab_size, d]],
         )?);
-        let final_norm = track(load_bf16_buf(
+        let final_norm = track(load_bf16_shaped(
             dev,
             &repo,
             &["model.llm.norm.weight", "model.norm.weight"],
+            &[&[d]],
         )?);
-        let output_res_query = track(load_f32_buf(
+        let output_res_query = track(load_f32_shaped(
             dev,
             &repo,
             &["model.llm.attn_res.output_query", "model.final_input.query"],
+            &[&[d], &[1, d]],
         )?);
 
         let (message_queries, mq_bytes) = load_message_queries(dev, &repo, cfg)?;
@@ -318,87 +338,97 @@ impl<B: Backend> OfficialMixedWeights<B> {
             let p_raw = format!("model.llm.layers.{i}");
             let p_hf = format!("model.layers.{i}");
 
-            let wq = track(load_bf16_buf(
+            let wq = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn.wq_du.weight"),
                     &format!("{p_hf}.self_attn.q_proj.linear.weight"),
                 ],
+                &[&[q_dim, d]],
             )?);
-            let wk = track(load_bf16_buf(
+            let wk = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn.wk_dv.weight"),
                     &format!("{p_hf}.self_attn.k_proj.linear.weight"),
                 ],
+                &[&[kv_dim, d]],
             )?);
-            let wv = track(load_bf16_buf(
+            let wv = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn.wv_dv.weight"),
                     &format!("{p_hf}.self_attn.v_proj.linear.weight"),
                 ],
+                &[&[kv_dim, d]],
             )?);
-            let wo = track(load_bf16_buf(
+            let wo = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn.wo_ud.weight"),
                     &format!("{p_hf}.self_attn.o_proj.linear.weight"),
                 ],
+                &[&[d, q_dim]],
             )?);
-            let wgate = track(load_bf16_buf(
+            let wgate = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn.gate_attn.weight"),
                     &format!("{p_hf}.self_attn.o_proj.gate_proj.weight"),
                 ],
+                &[&[q_dim, d]],
             )?);
-            let wrel = track(load_bf16_buf(
+            let wrel = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn.wr_du.weight"),
                     &format!("{p_hf}.self_attn.relative_position_bias.linear.weight"),
                 ],
+                &[&[rel_dim, d]],
             )?);
-            let wsink = track(load_bf16_buf(
+            let wsink = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn.attn_sink_proj.weight"),
                     &format!("{p_hf}.self_attn.sink_proj.weight"),
                 ],
+                &[&[nh, d]],
             )?);
 
             let (attn_norms, kv_sconv, dyn_k_proj, dyn_v_proj) = if is_swa {
-                let norm = track(load_bf16_buf(
+                let norm = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.attn_norm.weight"),
                         &format!("{p_hf}.input_layernorm.weight"),
                     ],
+                    &[&[d]],
                 )?);
-                let k_w = track(load_bf16_buf(
+                let k_w = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.attn.k_sconv.weight"),
                         &format!("{p_hf}.self_attn.k_proj.sconv.conv1d.weight"),
                     ],
+                    &[&[kv_dim, 1, kconv], &[kv_dim, kconv]],
                 )?);
-                let v_w = track(load_bf16_buf(
+                let v_w = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.attn.v_sconv.weight"),
                         &format!("{p_hf}.self_attn.v_proj.sconv.conv1d.weight"),
                     ],
+                    &[&[kv_dim, 1, kconv], &[kv_dim, kconv]],
                 )?);
                 (
                     LayerAttnNorms::Sliding { norm },
@@ -410,61 +440,68 @@ impl<B: Backend> OfficialMixedWeights<B> {
                     None,
                 )
             } else {
-                let q_norm = track(load_bf16_buf(
+                let q_norm = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.q_input_norm.weight"),
                         &format!("{p_hf}.q_input_layernorm.weight"),
                     ],
+                    &[&[d]],
                 )?);
-                let k_norm = track(load_bf16_buf(
+                let k_norm = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.k_input_norm.weight"),
                         &format!("{p_hf}.k_input_layernorm.weight"),
                     ],
+                    &[&[d]],
                 )?);
-                let v_norm = track(load_bf16_buf(
+                let v_norm = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.v_input_norm.weight"),
                         &format!("{p_hf}.v_input_layernorm.weight"),
                     ],
+                    &[&[d]],
                 )?);
-                let k_static = track(load_bf16_buf(
+                let k_static = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.attn.k_sconv.static_w"),
                         &format!("{p_hf}.self_attn.k_proj.sconv.static_weight"),
                     ],
+                    &[&[kconv, kv_dim]],
                 )?);
-                let v_static = track(load_bf16_buf(
+                let v_static = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.attn.v_sconv.static_w"),
                         &format!("{p_hf}.self_attn.v_proj.sconv.static_weight"),
                     ],
+                    &[&[kconv, kv_dim]],
                 )?);
-                let dk_proj = track(load_bf16_buf(
+                let dk_proj = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.attn.k_sconv.weight_proj"),
                         &format!("{p_hf}.self_attn.k_proj.sconv.weight_proj.weight"),
                     ],
+                    &[&[nkv * kconv, d]],
                 )?);
-                let dv_proj = track(load_bf16_buf(
+                let dv_proj = track(load_bf16_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.attn.v_sconv.weight_proj"),
                         &format!("{p_hf}.self_attn.v_proj.sconv.weight_proj.weight"),
                     ],
+                    &[&[nkv * kconv, d]],
                 )?);
                 (
                     LayerAttnNorms::Full {
@@ -479,50 +516,57 @@ impl<B: Backend> OfficialMixedWeights<B> {
             };
 
             let attn_res_query = if i > 0 {
-                Some(track(load_f32_buf(
+                let allowed: &[&[usize]] = if is_swa { &[&[d], &[1, d]] } else { &[&[3, d]] };
+                Some(track(load_f32_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("model.llm.attn_res.attn_queries.{i}"),
                         &format!("{p_hf}.attention_input.query"),
                     ],
+                    allowed,
                 )?))
             } else {
                 None
             };
-            let mlp_res_query = track(load_f32_buf(
+            let mlp_res_query = track(load_f32_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("model.llm.attn_res.mlp_queries.{i}"),
                     &format!("{p_hf}.mlp_input.query"),
                 ],
+                &[&[d], &[1, d]],
             )?);
-            let mlp_norm = track(load_bf16_buf(
+            let mlp_norm = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.mlp_norm.weight"),
                     &format!("{p_hf}.post_attention_layernorm.weight"),
                 ],
+                &[&[d]],
             )?);
-            let q_clip_scale = track(load_bf16_buf(
+            let q_clip_scale = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn.q_l2_clip.scale"),
                     &format!("{p_hf}.self_attn.q_proj.norm.scale"),
                 ],
+                &[&[nh, cfg.head_dim], &[q_dim]],
             )?);
-            let rel_clip_scale = track(load_bf16_buf(
+            let rel_clip_scale = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn.rel_l2_clip.scale"),
                     &format!("{p_hf}.self_attn.relative_position_bias.norm.scale"),
                 ],
+                &[&[nh, cfg.d_rel], &[rel_dim]],
             )?);
-            // Transpose [d_rel, rel_extent] -> [rel_extent, d_rel] BF16 on load (clade:RES-291)
+            // Transpose [d_rel, src_extent] -> [layer_rel_extent, d_rel] BF16 on load
+            // (clade:RES-291)
             let rel_logits_proj_t = track(load_rel_proj_transposed_bf16(
                 dev,
                 &repo,
@@ -531,40 +575,45 @@ impl<B: Backend> OfficialMixedWeights<B> {
                     &format!("{p_hf}.self_attn.relative_position_bias.proj"),
                 ],
                 cfg.d_rel,
+                cfg.layer_rel_extent(i),
                 cfg.rel_extent,
             )?);
-            let attn_post_sconv = track(load_bf16_buf(
+            let attn_post_sconv = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.attn_sconv.weight"),
                     &format!("{p_hf}.post_attention_convolution.conv1d.weight"),
                 ],
+                &[&[d, 1, kconv], &[d, kconv]],
             )?);
-            let mlp_post_sconv = track(load_bf16_buf(
+            let mlp_post_sconv = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.mlp_sconv.weight"),
                     &format!("{p_hf}.post_mlp_convolution.conv1d.weight"),
                 ],
+                &[&[d, 1, kconv], &[d, kconv]],
             )?);
-            let moe_router = track(load_bf16_buf(
+            let moe_router = track(load_bf16_shaped(
                 dev,
                 &repo,
                 &[
                     &format!("{p_raw}.mlp.gate.weight"),
                     &format!("{p_hf}.mlp.gate.weight"),
                 ],
+                &[&[ne, d]],
             )?);
             let moe_router_bias = if cfg.use_gate_bias {
-                Some(track(load_f32_buf(
+                Some(track(load_f32_shaped(
                     dev,
                     &repo,
                     &[
                         &format!("{p_raw}.mlp.gate.bias"),
                         &format!("{p_hf}.mlp.gate.e_score_correction_bias"),
                     ],
+                    &[&[ne]],
                 )?))
             } else {
                 None
@@ -574,40 +623,42 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 ..cfg.loop_config.core_end)
                 .contains(&i)
             {
-                let c_raw = ["attn", "k", "v", "mlp"];
-                let c_hf = [
-                    "q_message_gate",
-                    "k_message_gate",
-                    "v_message_gate",
-                    "mlp_message_gate",
+                let controllers = [
+                    ("attn", "q_message_gate"),
+                    ("k", "k_message_gate"),
+                    ("v", "v_message_gate"),
+                    ("mlp", "mlp_message_gate"),
                 ];
                 let mut downs = Vec::with_capacity(4);
                 let mut forgets = Vec::with_capacity(4);
                 let mut gains = Vec::with_capacity(4);
-                for c in 0..4 {
-                    downs.push(track(load_bf16_buf(
+                for (raw_c, hf_c) in controllers {
+                    downs.push(track(load_bf16_shaped(
                         dev,
                         &repo,
                         &[
-                            &format!("{p_raw}.controllers.{}.down_weight", c_raw[c]),
-                            &format!("{p_hf}.{}.down_proj.weight", c_hf[c]),
+                            &format!("{p_raw}.controllers.{raw_c}.down_weight"),
+                            &format!("{p_hf}.{hf_c}.down_proj.weight"),
                         ],
+                        &[&[grank, 2 * d]],
                     )?));
-                    forgets.push(track(load_bf16_buf(
+                    forgets.push(track(load_bf16_shaped(
                         dev,
                         &repo,
                         &[
-                            &format!("{p_raw}.controllers.{}.forget_weight", c_raw[c]),
-                            &format!("{p_hf}.{}.forget_gate_proj.weight", c_hf[c]),
+                            &format!("{p_raw}.controllers.{raw_c}.forget_weight"),
+                            &format!("{p_hf}.{hf_c}.forget_gate_proj.weight"),
                         ],
+                        &[&[d, grank]],
                     )?));
-                    gains.push(track(load_bf16_buf(
+                    gains.push(track(load_bf16_shaped(
                         dev,
                         &repo,
                         &[
-                            &format!("{p_raw}.controllers.{}.gain_weight", c_raw[c]),
-                            &format!("{p_hf}.{}.message_gate_proj.weight", c_hf[c]),
+                            &format!("{p_raw}.controllers.{raw_c}.gain_weight"),
+                            &format!("{p_hf}.{hf_c}.message_gate_proj.weight"),
                         ],
+                        &[&[d, grank]],
                     )?));
                 }
                 let d_arr: [B::Buffer; 4] = downs.try_into().map_err(|_| {
@@ -624,7 +675,7 @@ impl<B: Backend> OfficialMixedWeights<B> {
                 (None, None, None)
             };
 
-            let (experts, exp_bytes) = load_layer_experts(dev, &repo, i)?;
+            let (experts, exp_bytes) = load_layer_experts(dev, &repo, cfg, i)?;
             extra_bytes = extra_bytes.saturating_add(exp_bytes);
 
             layers.push(OfficialLayerWeights {

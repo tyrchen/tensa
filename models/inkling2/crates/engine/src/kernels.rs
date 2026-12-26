@@ -4,10 +4,52 @@
 use std::{fmt, sync::Arc};
 
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
+    Backend, BackendError, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary, Placement,
     Result as CoreResult,
 };
+
+fn check_len<V: DeviceView>(
+    kernel: &'static str,
+    name: &'static str,
+    view: &V,
+    min_bytes: usize,
+) -> CoreResult<()> {
+    let actual = view.len_bytes();
+    if actual < min_bytes {
+        return Err(BackendError::InvalidArgs {
+            kernel,
+            reason: format!("buffer `{name}` too small: {actual} < required {min_bytes} bytes"),
+        });
+    }
+    Ok(())
+}
+
+fn checked_bytes(kernel: &'static str, elems: &[usize], elem_bytes: usize) -> CoreResult<usize> {
+    let mut acc = elem_bytes;
+    for &e in elems {
+        acc = acc
+            .checked_mul(e)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel,
+                reason: "buffer byte length overflow".to_owned(),
+            })?;
+    }
+    Ok(acc)
+}
+
+fn to_u32(kernel: &'static str, name: &'static str, v: usize) -> CoreResult<u32> {
+    u32::try_from(v).map_err(|_| BackendError::InvalidArgs {
+        kernel,
+        reason: format!("`{name}` ({v}) exceeds u32::MAX"),
+    })
+}
 use tensa_ops::SharedNvfpOps;
+
+pub use crate::kernel_params::{
+    InkAttnResParams, InkDynamicSConvParams, InkElemParams, InkEmbedNormParams, InkKvAppendParams,
+    InkLinearParams, InkMoeRouterParams, InkMsgGateParams, InkRelBiasAttnParams, InkRmsNormParams,
+    InkStaticSConvParams,
+};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 include!(concat!(env!("OUT_DIR"), "/inkling2_metallib.rs"));
@@ -20,188 +62,6 @@ pub const INKLING2_CUDA_BUNDLE: tensa_core::CudaSourceBundle = tensa_core::CudaS
     prelude: tensa_ops::TENSA_CUDA_PRELUDE,
     sources: &[("inkling2_ops.cu", include_str!("../cuda/inkling2_ops.cu"))],
 };
-
-/// Uniform parameters for `inkling2_embed_norm_bf16`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InkEmbedNormParams {
-    /// Number of tokens `T`.
-    pub num_tokens: u32,
-    /// Hidden dimension `D`.
-    pub hidden_dim: u32,
-    /// Vocabulary row count.
-    pub vocab_size: u32,
-    /// RMSNorm epsilon.
-    pub eps: f32,
-}
-
-/// Uniform parameters for RMSNorm kernels.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InkRmsNormParams {
-    /// Row count.
-    pub num_rows: u32,
-    /// Inner dimension.
-    pub dim: u32,
-    /// RMSNorm epsilon.
-    pub eps: f32,
-    /// Padding (`0`).
-    pub pad: u32,
-}
-
-/// Uniform parameters for dense linear projections (`[M, K] @ [N, K]^T`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InkLinearParams {
-    /// Batch rows `M`.
-    pub m: u32,
-    /// Output width `N`.
-    pub n: u32,
-    /// Input width `K`.
-    pub k: u32,
-    /// Padding (`0`).
-    pub pad: u32,
-}
-
-/// Uniform parameters for `inkling2_attn_res_mix_f32`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InkAttnResParams {
-    /// Number of tokens `T`.
-    pub num_tokens: u32,
-    /// Hidden width `D`.
-    pub hidden_dim: u32,
-    /// Number of committed blocks (`0..=31`).
-    pub num_blocks: u32,
-    /// Query count (`1`, `3`, or `4`).
-    pub num_queries: u32,
-    /// RMSNorm epsilon.
-    pub eps: f32,
-    /// Padding (`0`).
-    pub pad: u32,
-}
-
-/// Uniform parameters for `inkling2_message_gate_prep_bf16`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InkMsgGateParams {
-    /// Number of tokens `T`.
-    pub num_tokens: u32,
-    /// Hidden width `D`.
-    pub hidden_dim: u32,
-    /// RMSNorm epsilon.
-    pub eps: f32,
-    /// Padding (`0`).
-    pub pad: u32,
-}
-
-/// Uniform parameters for static short causal convolution (`inv_scale = 1 / sqrt(K + 1)`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InkStaticSConvParams {
-    /// Sequence length `T`.
-    pub num_tokens: u32,
-    /// Channel count `C`.
-    pub channels: u32,
-    /// Kernel size `K` (`4`).
-    pub kernel_size: u32,
-    /// Residual scaling factor `1 / sqrt(K + 1)`.
-    pub inv_scale: f32,
-}
-
-/// Uniform parameters for dynamic short causal convolution (`inv_scale = 1 / sqrt(2K + 1)`).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InkDynamicSConvParams {
-    /// Sequence length `T`.
-    pub num_tokens: u32,
-    /// KV head count.
-    pub n_kv_heads: u32,
-    /// Per-head dimension.
-    pub head_dim: u32,
-    /// Kernel size `K` (`4`).
-    pub kernel_size: u32,
-    /// Residual scaling factor `1 / sqrt(2 * K + 1)`.
-    pub inv_scale: f32,
-    /// Padding (`0`).
-    pub pad: u32,
-}
-
-/// Uniform parameters for `inkling2_kv_append_bf16`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InkKvAppendParams {
-    /// Number of new tokens `T`.
-    pub num_tokens: u32,
-    /// KV head count.
-    pub n_kv_heads: u32,
-    /// Per-head dimension.
-    pub head_dim: u32,
-    /// Write starting position.
-    pub start_pos: u32,
-    /// Allocated cache capacity.
-    pub max_seq_len: u32,
-    /// Padding (`0`).
-    pub pad: u32,
-}
-
-/// Uniform parameters for `inkling2_relbias_attn_bf16`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InkRelBiasAttnParams {
-    /// Query length `T`.
-    pub q_len: u32,
-    /// Valid KV cache length including current tokens.
-    pub kv_len: u32,
-    /// Absolute position of query `0`.
-    pub q_offset: u32,
-    /// Number of query heads.
-    pub n_heads: u32,
-    /// Number of KV heads.
-    pub n_kv_heads: u32,
-    /// Per-head dimension.
-    pub head_dim: u32,
-    /// Relative projection width `d_rel`.
-    pub d_rel: u32,
-    /// Relative position extent `rel_extent`.
-    pub rel_extent: u32,
-    /// Sliding window size (`0` for Full attention).
-    pub swa_window: u32,
-    /// `1 / sqrt(head_dim)`.
-    pub scale: f32,
-}
-
-/// Uniform parameters for `inkling2_moe_router_f32`.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct InkMoeRouterParams {
-    /// Token count `T`.
-    pub num_tokens: u32,
-    /// Expert count `E` (`<= 256`).
-    pub num_experts: u32,
-    /// Active experts per token `K` (`<= 16`).
-    pub top_k: u32,
-    /// Non-zero when score correction bias is applied.
-    pub has_bias: u32,
-    /// Routing weight multiplier (`8.0`).
-    pub route_scale: f32,
-    /// Normalization denominator epsilon (`1e-20`).
-    pub norm_eps: f32,
-}
-
-/// Uniform parameters for 1D elementwise glue kernels.
-#[repr(C)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct InkElemParams {
-    /// Element count.
-    pub count: u32,
-    /// Padding (`0`).
-    pub pad0: u32,
-    /// Padding (`0`).
-    pub pad1: u32,
-    /// Padding (`0`).
-    pub pad2: u32,
-}
 
 /// Backend extension loading both `tensa-ops` shared NVFP/MXFP kernels and `tensa-inkling2`
 /// model-private kernels generically across Metal and CUDA.
@@ -315,13 +175,27 @@ impl<B: Backend> Inkling2Kernels<B> {
         out: B::View<'_>,
         params: InkEmbedNormParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::embed_norm_bf16";
+        let t = params.num_tokens as usize;
+        let d = params.hidden_dim as usize;
+        let v = params.vocab_size as usize;
+        if t == 0 || d == 0 || v == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_tokens, hidden_dim, and vocab_size must be > 0".to_owned(),
+            });
+        }
+        check_len(K, "token_ids", &token_ids, checked_bytes(K, &[t], 4)?)?;
+        check_len(K, "embed", &embed, checked_bytes(K, &[v, d], 2)?)?;
+        check_len(K, "gamma", &gamma, checked_bytes(K, &[d], 2)?)?;
+        check_len(K, "out", &out, checked_bytes(K, &[t, d], 2)?)?;
         enc.set_kernel(&self.embed_norm_bf16)?;
         enc.set_buffer(0, token_ids)?;
         enc.set_buffer(1, embed)?;
         enc.set_buffer(2, gamma)?;
         enc.set_buffer(3, out)?;
         enc.set_bytes(4, &params)?;
-        enc.dispatch_threadgroups((params.num_tokens as usize, 1, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((t, 1, 1), (32, 1, 1))
     }
 
     /// Encodes FP32-input RMSNorm with BF16 weight -> BF16 output.
@@ -333,12 +207,24 @@ impl<B: Backend> Inkling2Kernels<B> {
         y_bf16: B::View<'_>,
         params: InkRmsNormParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::rmsnorm_f32_to_bf16";
+        let r = params.num_rows as usize;
+        let d = params.dim as usize;
+        if r == 0 || d == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_rows and dim must be > 0".to_owned(),
+            });
+        }
+        check_len(K, "x_f32", &x_f32, checked_bytes(K, &[r, d], 4)?)?;
+        check_len(K, "gamma_bf16", &gamma_bf16, checked_bytes(K, &[d], 2)?)?;
+        check_len(K, "y_bf16", &y_bf16, checked_bytes(K, &[r, d], 2)?)?;
         enc.set_kernel(&self.rmsnorm_f32_to_bf16)?;
         enc.set_buffer(0, x_f32)?;
         enc.set_buffer(1, gamma_bf16)?;
         enc.set_buffer(2, y_bf16)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups((params.num_rows as usize, 1, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((r, 1, 1), (32, 1, 1))
     }
 
     /// Encodes weightless per-head RMSNorm on BF16 tensor (used for `V`).
@@ -349,11 +235,22 @@ impl<B: Backend> Inkling2Kernels<B> {
         y: B::View<'_>,
         params: InkRmsNormParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::unweighted_rmsnorm_bf16";
+        let r = params.num_rows as usize;
+        let d = params.dim as usize;
+        if r == 0 || d == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_rows and dim must be > 0".to_owned(),
+            });
+        }
+        check_len(K, "x", &x, checked_bytes(K, &[r, d], 2)?)?;
+        check_len(K, "y", &y, checked_bytes(K, &[r, d], 2)?)?;
         enc.set_kernel(&self.unweighted_rmsnorm_bf16)?;
         enc.set_buffer(0, x)?;
         enc.set_buffer(1, y)?;
         enc.set_bytes(2, &params)?;
-        enc.dispatch_threadgroups((params.num_rows as usize, 1, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((r, 1, 1), (32, 1, 1))
     }
 
     /// Encodes BF16 x BF16 -> BF16 linear projection (FP32 accumulation).
@@ -365,15 +262,23 @@ impl<B: Backend> Inkling2Kernels<B> {
         c: B::View<'_>,
         params: InkLinearParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::bf16_linear_bf16";
+        let (m, n, k) = (params.m as usize, params.n as usize, params.k as usize);
+        if m == 0 || n == 0 || k == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "M, N, and K must be > 0".to_owned(),
+            });
+        }
+        check_len(K, "a", &a, checked_bytes(K, &[m, k], 2)?)?;
+        check_len(K, "w", &w, checked_bytes(K, &[n, k], 2)?)?;
+        check_len(K, "c", &c, checked_bytes(K, &[m, n], 2)?)?;
         enc.set_kernel(&self.bf16_linear_bf16)?;
         enc.set_buffer(0, a)?;
         enc.set_buffer(1, w)?;
         enc.set_buffer(2, c)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups(
-            ((params.n as usize).div_ceil(4), params.m as usize, 1),
-            (128, 1, 1),
-        )
+        enc.dispatch_threadgroups((n.div_ceil(4), m, 1), (128, 1, 1))
     }
 
     /// Encodes BF16 x BF16 -> FP32 linear projection.
@@ -385,15 +290,23 @@ impl<B: Backend> Inkling2Kernels<B> {
         c: B::View<'_>,
         params: InkLinearParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::bf16_linear_f32";
+        let (m, n, k) = (params.m as usize, params.n as usize, params.k as usize);
+        if m == 0 || n == 0 || k == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "M, N, and K must be > 0".to_owned(),
+            });
+        }
+        check_len(K, "a", &a, checked_bytes(K, &[m, k], 2)?)?;
+        check_len(K, "w", &w, checked_bytes(K, &[n, k], 2)?)?;
+        check_len(K, "c", &c, checked_bytes(K, &[m, n], 4)?)?;
         enc.set_kernel(&self.bf16_linear_f32)?;
         enc.set_buffer(0, a)?;
         enc.set_buffer(1, w)?;
         enc.set_buffer(2, c)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups(
-            ((params.n as usize).div_ceil(4), params.m as usize, 1),
-            (128, 1, 1),
-        )
+        enc.dispatch_threadgroups((n.div_ceil(4), m, 1), (128, 1, 1))
     }
 
     /// Encodes FP32 x BF16 -> FP32 linear projection (used for MessageGate forget/gain & router).
@@ -405,15 +318,23 @@ impl<B: Backend> Inkling2Kernels<B> {
         c_f32: B::View<'_>,
         params: InkLinearParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::f32_bf16w_linear_f32";
+        let (m, n, k) = (params.m as usize, params.n as usize, params.k as usize);
+        if m == 0 || n == 0 || k == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "M, N, and K must be > 0".to_owned(),
+            });
+        }
+        check_len(K, "a_f32", &a_f32, checked_bytes(K, &[m, k], 4)?)?;
+        check_len(K, "w_bf16", &w_bf16, checked_bytes(K, &[n, k], 2)?)?;
+        check_len(K, "c_f32", &c_f32, checked_bytes(K, &[m, n], 4)?)?;
         enc.set_kernel(&self.f32_bf16w_linear_f32)?;
         enc.set_buffer(0, a_f32)?;
         enc.set_buffer(1, w_bf16)?;
         enc.set_buffer(2, c_f32)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups(
-            ((params.n as usize).div_ceil(4), params.m as usize, 1),
-            (128, 1, 1),
-        )
+        enc.dispatch_threadgroups((n.div_ceil(4), m, 1), (128, 1, 1))
     }
 
     /// Encodes Block Attention Residual / Cross-Pass MessageAttnRes depth mixing.
@@ -426,12 +347,42 @@ impl<B: Backend> Inkling2Kernels<B> {
         out_f32: B::View<'_>,
         params: InkAttnResParams,
     ) -> CoreResult<()> {
-        if params.num_blocks > 31 {
+        const K: &str = "Inkling2Kernels::attn_res_mix_f32";
+        let t = params.num_tokens as usize;
+        let d = params.hidden_dim as usize;
+        let nb = params.num_blocks as usize;
+        let nq = params.num_queries as usize;
+        if t == 0 || d == 0 || nq == 0 || nb > 31 {
             return Err(BackendError::InvalidArgs {
-                kernel: "Inkling2Kernels::attn_res_mix_f32",
-                reason: format!("num_blocks {} exceeds kernel limit 31", params.num_blocks),
+                kernel: K,
+                reason: format!("invalid attn_res dims: T={t}, D={d}, Q={nq}, blocks={nb}"),
             });
         }
+        if (nb > 0) != blocks_f32.is_some() {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "blocks buffer presence ({}) mismatches num_blocks ({nb})",
+                    blocks_f32.is_some()
+                ),
+            });
+        }
+        if let Some(ref bv) = blocks_f32 {
+            check_len(K, "blocks_f32", bv, checked_bytes(K, &[nb, t, d], 4)?)?;
+        }
+        check_len(
+            K,
+            "partial_f32",
+            &partial_f32,
+            checked_bytes(K, &[t, d], 4)?,
+        )?;
+        check_len(
+            K,
+            "queries_f32",
+            &queries_f32,
+            checked_bytes(K, &[nq, d], 4)?,
+        )?;
+        check_len(K, "out_f32", &out_f32, checked_bytes(K, &[nq, t, d], 4)?)?;
         let blk_view = match blocks_f32 {
             Some(v) => B::reborrow(v),
             None => B::reborrow(self.dummy_buf.view()),
@@ -442,10 +393,7 @@ impl<B: Backend> Inkling2Kernels<B> {
         enc.set_buffer(2, queries_f32)?;
         enc.set_buffer(3, out_f32)?;
         enc.set_bytes(4, &params)?;
-        enc.dispatch_threadgroups(
-            (params.num_queries as usize, params.num_tokens as usize, 1),
-            (32, 1, 1),
-        )
+        enc.dispatch_threadgroups((nq, t, 1), (32, 1, 1))
     }
 
     /// Encodes `[UnweightedRMSNorm(H) || UnweightedRMSNorm(M)]` into BF16.
@@ -457,12 +405,29 @@ impl<B: Backend> Inkling2Kernels<B> {
         out_cat_bf16: B::View<'_>,
         params: InkMsgGateParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::message_gate_prep_bf16";
+        let t = params.num_tokens as usize;
+        let d = params.hidden_dim as usize;
+        if t == 0 || d == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_tokens and hidden_dim must be > 0".to_owned(),
+            });
+        }
+        check_len(K, "h_f32", &h_f32, checked_bytes(K, &[t, d], 4)?)?;
+        check_len(K, "m_f32", &m_f32, checked_bytes(K, &[t, d], 4)?)?;
+        check_len(
+            K,
+            "out_cat_bf16",
+            &out_cat_bf16,
+            checked_bytes(K, &[t, 2, d], 2)?,
+        )?;
         enc.set_kernel(&self.message_gate_prep_bf16)?;
         enc.set_buffer(0, h_f32)?;
         enc.set_buffer(1, m_f32)?;
         enc.set_buffer(2, out_cat_bf16)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups((params.num_tokens as usize, 1, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((t, 1, 1), (32, 1, 1))
     }
 
     /// Encodes `(1 - tanh(forget)) * h + tanh(gain) * m` in FP32.
@@ -477,8 +442,18 @@ impl<B: Backend> Inkling2Kernels<B> {
         out_f32: B::View<'_>,
         count: usize,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::message_gate_apply_f32";
+        if count == 0 {
+            return Ok(());
+        }
+        let req = checked_bytes(K, &[count], 4)?;
+        check_len(K, "h_f32", &h_f32, req)?;
+        check_len(K, "m_f32", &m_f32, req)?;
+        check_len(K, "forget_raw_f32", &forget_raw_f32, req)?;
+        check_len(K, "gain_raw_f32", &gain_raw_f32, req)?;
+        check_len(K, "out_f32", &out_f32, req)?;
         let p = InkElemParams {
-            count: count as u32,
+            count: to_u32(K, "count", count)?,
             pad0: 0,
             pad1: 0,
             pad2: 0,
@@ -497,7 +472,7 @@ impl<B: Backend> Inkling2Kernels<B> {
     ///
     /// # Errors
     ///
-    /// Propagates backend encoding errors.
+    /// Propagates invalid-argument or backend encoding errors.
     pub fn sconv_static_bf16(
         &self,
         enc: &mut B::Batch,
@@ -507,7 +482,30 @@ impl<B: Backend> Inkling2Kernels<B> {
         y_bf16: B::View<'_>,
         params: InkStaticSConvParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::sconv_static_bf16";
+        let t = params.num_tokens as usize;
         let ch = params.channels as usize;
+        let ks = params.kernel_size as usize;
+        if t == 0 || ch == 0 || !(1..=8).contains(&ks) {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("invalid static sconv params: T={t}, C={ch}, K={ks} (K in 1..=8)"),
+            });
+        }
+        check_len(K, "x_bf16", &x_bf16, checked_bytes(K, &[t, ch], 2)?)?;
+        check_len(
+            K,
+            "weight_bf16",
+            &weight_bf16,
+            checked_bytes(K, &[ch, ks], 2)?,
+        )?;
+        check_len(
+            K,
+            "state_f32",
+            &state_f32,
+            checked_bytes(K, &[ks - 1, ch], 4)?,
+        )?;
+        check_len(K, "y_bf16", &y_bf16, checked_bytes(K, &[t, ch], 2)?)?;
         enc.set_kernel(&self.sconv_static_bf16)?;
         enc.set_buffer(0, x_bf16)?;
         enc.set_buffer(1, weight_bf16)?;
@@ -521,7 +519,7 @@ impl<B: Backend> Inkling2Kernels<B> {
     ///
     /// # Errors
     ///
-    /// Propagates backend encoding errors.
+    /// Propagates invalid-argument or backend encoding errors.
     pub fn sconv_static_f32(
         &self,
         enc: &mut B::Batch,
@@ -531,7 +529,30 @@ impl<B: Backend> Inkling2Kernels<B> {
         y_f32: B::View<'_>,
         params: InkStaticSConvParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::sconv_static_f32";
+        let t = params.num_tokens as usize;
         let ch = params.channels as usize;
+        let ks = params.kernel_size as usize;
+        if t == 0 || ch == 0 || !(1..=8).contains(&ks) {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("invalid static sconv params: T={t}, C={ch}, K={ks} (K in 1..=8)"),
+            });
+        }
+        check_len(K, "x_bf16", &x_bf16, checked_bytes(K, &[t, ch], 2)?)?;
+        check_len(
+            K,
+            "weight_bf16",
+            &weight_bf16,
+            checked_bytes(K, &[ch, ks], 2)?,
+        )?;
+        check_len(
+            K,
+            "state_f32",
+            &state_f32,
+            checked_bytes(K, &[ks - 1, ch], 4)?,
+        )?;
+        check_len(K, "y_f32", &y_f32, checked_bytes(K, &[t, ch], 4)?)?;
         enc.set_kernel(&self.sconv_static_f32_out)?;
         enc.set_buffer(0, x_bf16)?;
         enc.set_buffer(1, weight_bf16)?;
@@ -553,7 +574,43 @@ impl<B: Backend> Inkling2Kernels<B> {
         y_bf16: B::View<'_>,
         params: InkDynamicSConvParams,
     ) -> CoreResult<()> {
-        let ch = (params.n_kv_heads as usize) * (params.head_dim as usize);
+        const K: &str = "Inkling2Kernels::sconv_dynamic_bf16";
+        let t = params.num_tokens as usize;
+        let nkv = params.n_kv_heads as usize;
+        let hd = params.head_dim as usize;
+        let ks = params.kernel_size as usize;
+        let ch = nkv
+            .checked_mul(hd)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "n_kv_heads * head_dim overflow".to_owned(),
+            })?;
+        if t == 0 || ch == 0 || !(1..=8).contains(&ks) {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("invalid dynamic sconv params: T={t}, C={ch}, K={ks} (K in 1..=8)"),
+            });
+        }
+        check_len(K, "x_bf16", &x_bf16, checked_bytes(K, &[t, ch], 2)?)?;
+        check_len(
+            K,
+            "static_w_bf16",
+            &static_w_bf16,
+            checked_bytes(K, &[ks, ch], 2)?,
+        )?;
+        check_len(
+            K,
+            "dyn_w_f32",
+            &dyn_w_f32,
+            checked_bytes(K, &[t, nkv, ks], 4)?,
+        )?;
+        check_len(
+            K,
+            "state_f32",
+            &state_f32,
+            checked_bytes(K, &[ks - 1, ch], 4)?,
+        )?;
+        check_len(K, "y_bf16", &y_bf16, checked_bytes(K, &[t, ch], 2)?)?;
         enc.set_kernel(&self.sconv_dynamic_bf16)?;
         enc.set_buffer(0, x_bf16)?;
         enc.set_buffer(1, static_w_bf16)?;
@@ -574,17 +631,37 @@ impl<B: Backend> Inkling2Kernels<B> {
         v_cache: B::View<'_>,
         params: InkKvAppendParams,
     ) -> CoreResult<()> {
-        let stride = (params.n_kv_heads as usize) * (params.head_dim as usize);
+        const K: &str = "Inkling2Kernels::kv_append_bf16";
+        let t = params.num_tokens as usize;
+        let stride = (params.n_kv_heads as usize)
+            .checked_mul(params.head_dim as usize)
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "kv stride overflow".to_owned(),
+            })?;
+        let max_seq = params.max_seq_len as usize;
+        if t == 0 || stride == 0 || (params.start_pos as usize).saturating_add(t) > max_seq {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "invalid kv_append params: T={t}, stride={stride}, start={}, max_seq={max_seq}",
+                    params.start_pos
+                ),
+            });
+        }
+        let in_bytes = checked_bytes(K, &[t, stride], 2)?;
+        let cache_bytes = checked_bytes(K, &[max_seq, stride], 2)?;
+        check_len(K, "k_in", &k_in, in_bytes)?;
+        check_len(K, "v_in", &v_in, in_bytes)?;
+        check_len(K, "k_cache", &k_cache, cache_bytes)?;
+        check_len(K, "v_cache", &v_cache, cache_bytes)?;
         enc.set_kernel(&self.kv_append_bf16)?;
         enc.set_buffer(0, k_in)?;
         enc.set_buffer(1, v_in)?;
         enc.set_buffer(2, k_cache)?;
         enc.set_buffer(3, v_cache)?;
         enc.set_bytes(4, &params)?;
-        enc.dispatch_threads(
-            (stride, params.num_tokens as usize, 1),
-            (256.min(stride), 1, 1),
-        )
+        enc.dispatch_threads((stride, t, 1), (256.min(stride), 1, 1))
     }
 
     /// Encodes fused RelBias + 0-Sink + SWA/Full attention.
@@ -601,6 +678,48 @@ impl<B: Backend> Inkling2Kernels<B> {
         out: B::View<'_>,
         params: InkRelBiasAttnParams,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::relbias_attn_bf16";
+        let q_len = params.q_len as usize;
+        let kv_len = params.kv_len as usize;
+        let nh = params.n_heads as usize;
+        let nkv = params.n_kv_heads as usize;
+        let hd = params.head_dim as usize;
+        let dr = params.d_rel as usize;
+        let ext = params.rel_extent as usize;
+        if q_len == 0
+            || kv_len == 0
+            || nh == 0
+            || nkv == 0
+            || !nh.is_multiple_of(nkv)
+            || !(1..=256).contains(&hd)
+            || dr == 0
+            || ext == 0
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "invalid relbias_attn params: q={q_len}, kv={kv_len}, nh={nh}, nkv={nkv}, \
+                     hd={hd}, dr={dr}, ext={ext}"
+                ),
+            });
+        }
+        check_len(K, "q", &q, checked_bytes(K, &[q_len, nh, hd], 2)?)?;
+        check_len(
+            K,
+            "k_cache",
+            &k_cache,
+            checked_bytes(K, &[kv_len, nkv, hd], 2)?,
+        )?;
+        check_len(
+            K,
+            "v_cache",
+            &v_cache,
+            checked_bytes(K, &[kv_len, nkv, hd], 2)?,
+        )?;
+        check_len(K, "r", &r, checked_bytes(K, &[q_len, nh, dr], 2)?)?;
+        check_len(K, "p_rel_t", &p_rel_t, checked_bytes(K, &[ext, dr], 2)?)?;
+        check_len(K, "sink_f32", &sink_f32, checked_bytes(K, &[q_len, nh], 4)?)?;
+        check_len(K, "out", &out, checked_bytes(K, &[q_len, nh, hd], 2)?)?;
         enc.set_kernel(&self.relbias_attn_bf16)?;
         enc.set_buffer(0, q)?;
         enc.set_buffer(1, k_cache)?;
@@ -610,10 +729,7 @@ impl<B: Backend> Inkling2Kernels<B> {
         enc.set_buffer(5, sink_f32)?;
         enc.set_buffer(6, out)?;
         enc.set_bytes(7, &params)?;
-        enc.dispatch_threadgroups(
-            (params.n_heads as usize, params.q_len as usize, 1),
-            (32, 1, 1),
-        )
+        enc.dispatch_threadgroups((nh, q_len, 1), (32, 1, 1))
     }
 
     /// Encodes FP32 MoE Sigmoid + Bias Top-K routing.
@@ -626,15 +742,39 @@ impl<B: Backend> Inkling2Kernels<B> {
         topk_w_f32: B::View<'_>,
         params: InkMoeRouterParams,
     ) -> CoreResult<()> {
-        if params.num_experts > 256 || params.top_k > 16 {
+        const K: &str = "Inkling2Kernels::moe_router_f32";
+        let t = params.num_tokens as usize;
+        let ne = params.num_experts as usize;
+        let tk = params.top_k as usize;
+        if t == 0 || !(1..=256).contains(&ne) || !(1..=16).contains(&tk) || tk > ne {
             return Err(BackendError::InvalidArgs {
-                kernel: "Inkling2Kernels::moe_router_f32",
+                kernel: K,
                 reason: format!(
-                    "router limits exceeded: E={} (max 256), top_k={} (max 16)",
-                    params.num_experts, params.top_k
+                    "invalid router params: T={t}, E={ne} (1..=256), top_k={tk} (1..=16)"
                 ),
             });
         }
+        if (params.has_bias != 0) != bias_f32.is_some() {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "bias buffer presence ({}) mismatches has_bias ({})",
+                    bias_f32.is_some(),
+                    params.has_bias
+                ),
+            });
+        }
+        check_len(K, "logits_f32", &logits_f32, checked_bytes(K, &[t, ne], 4)?)?;
+        if let Some(ref bv) = bias_f32 {
+            check_len(K, "bias_f32", bv, checked_bytes(K, &[ne], 4)?)?;
+        }
+        check_len(
+            K,
+            "topk_idx_u32",
+            &topk_idx_u32,
+            checked_bytes(K, &[t, tk], 4)?,
+        )?;
+        check_len(K, "topk_w_f32", &topk_w_f32, checked_bytes(K, &[t, tk], 4)?)?;
         let bias_view = match bias_f32 {
             Some(v) => B::reborrow(v),
             None => B::reborrow(self.dummy_buf.view()),
@@ -645,7 +785,7 @@ impl<B: Backend> Inkling2Kernels<B> {
         enc.set_buffer(2, topk_idx_u32)?;
         enc.set_buffer(3, topk_w_f32)?;
         enc.set_bytes(4, &params)?;
-        enc.dispatch_threadgroups((params.num_tokens as usize, 1, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((t, 1, 1), (32, 1, 1))
     }
 
     /// Encodes `y = x * sigmoid(gate)` in BF16 (FP32 internal).
@@ -657,8 +797,16 @@ impl<B: Backend> Inkling2Kernels<B> {
         y: B::View<'_>,
         count: usize,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::sigmoid_gate_mul_bf16";
+        if count == 0 {
+            return Ok(());
+        }
+        let req = checked_bytes(K, &[count], 2)?;
+        check_len(K, "x", &x, req)?;
+        check_len(K, "gate", &gate, req)?;
+        check_len(K, "y", &y, req)?;
         let p = InkElemParams {
-            count: count as u32,
+            count: to_u32(K, "count", count)?,
             pad0: 0,
             pad1: 0,
             pad2: 0,
@@ -680,8 +828,16 @@ impl<B: Backend> Inkling2Kernels<B> {
         c: B::View<'_>,
         count: usize,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::add_f32";
+        if count == 0 {
+            return Ok(());
+        }
+        let req = checked_bytes(K, &[count], 4)?;
+        check_len(K, "a", &a, req)?;
+        check_len(K, "b", &b, req)?;
+        check_len(K, "c", &c, req)?;
         let p = InkElemParams {
-            count: count as u32,
+            count: to_u32(K, "count", count)?,
             pad0: 0,
             pad1: 0,
             pad2: 0,
@@ -702,8 +858,14 @@ impl<B: Backend> Inkling2Kernels<B> {
         dst: B::View<'_>,
         count: usize,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::bf16_to_f32";
+        if count == 0 {
+            return Ok(());
+        }
+        check_len(K, "src", &src, checked_bytes(K, &[count], 2)?)?;
+        check_len(K, "dst", &dst, checked_bytes(K, &[count], 4)?)?;
         let p = InkElemParams {
-            count: count as u32,
+            count: to_u32(K, "count", count)?,
             pad0: 0,
             pad1: 0,
             pad2: 0,
@@ -723,8 +885,14 @@ impl<B: Backend> Inkling2Kernels<B> {
         dst: B::View<'_>,
         count: usize,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::f32_to_bf16";
+        if count == 0 {
+            return Ok(());
+        }
+        check_len(K, "src", &src, checked_bytes(K, &[count], 4)?)?;
+        check_len(K, "dst", &dst, checked_bytes(K, &[count], 2)?)?;
         let p = InkElemParams {
-            count: count as u32,
+            count: to_u32(K, "count", count)?,
             pad0: 0,
             pad1: 0,
             pad2: 0,
@@ -744,11 +912,15 @@ impl<B: Backend> Inkling2Kernels<B> {
         dst: B::View<'_>,
         count: usize,
     ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::copy_f32";
         if count == 0 {
             return Ok(());
         }
+        let req = checked_bytes(K, &[count], 4)?;
+        check_len(K, "src", &src, req)?;
+        check_len(K, "dst", &dst, req)?;
         let p = InkElemParams {
-            count: count as u32,
+            count: to_u32(K, "count", count)?,
             pad0: 0,
             pad1: 0,
             pad2: 0,
@@ -758,31 +930,5 @@ impl<B: Backend> Inkling2Kernels<B> {
         enc.set_buffer(1, dst)?;
         enc.set_bytes(2, &p)?;
         enc.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))
-    }
-}
-
-#[cfg(test)]
-mod abi_tests {
-    use std::mem::{align_of, offset_of, size_of};
-
-    use super::*;
-
-    #[test]
-    fn test_should_pin_inkling2_uniform_struct_abi_layouts() {
-        assert_eq!(size_of::<InkEmbedNormParams>(), 16);
-        assert_eq!(align_of::<InkEmbedNormParams>(), 4);
-        assert_eq!(size_of::<InkRmsNormParams>(), 16);
-        assert_eq!(size_of::<InkLinearParams>(), 16);
-        assert_eq!(size_of::<InkAttnResParams>(), 24);
-        assert_eq!(offset_of!(InkAttnResParams, eps), 16);
-        assert_eq!(size_of::<InkMsgGateParams>(), 16);
-        assert_eq!(size_of::<InkStaticSConvParams>(), 16);
-        assert_eq!(size_of::<InkDynamicSConvParams>(), 24);
-        assert_eq!(size_of::<InkKvAppendParams>(), 24);
-        assert_eq!(size_of::<InkRelBiasAttnParams>(), 40);
-        assert_eq!(offset_of!(InkRelBiasAttnParams, scale), 36);
-        assert_eq!(size_of::<InkMoeRouterParams>(), 24);
-        assert_eq!(offset_of!(InkMoeRouterParams, norm_eps), 20);
-        assert_eq!(size_of::<InkElemParams>(), 16);
     }
 }

@@ -416,11 +416,12 @@ mod metal_conformance {
                 vec![NH, DR],
                 rng.vec_bf16_bytes(NH * DR, 0.05, 1.0),
             );
+            let layer_ext = if is_swa { 6 } else { EXT };
             add(
                 format!("{p}.attn.rel_logits_proj.proj"),
                 StDtype::BF16,
-                vec![DR, EXT],
-                rng.vec_bf16_bytes(DR * EXT, 0.1, 0.0),
+                vec![DR, layer_ext],
+                rng.vec_bf16_bytes(DR * layer_ext, 0.1, 0.0),
             );
             add(
                 format!("{p}.attn_sconv.weight"),
@@ -702,8 +703,10 @@ mod metal_conformance {
 
         // Branch A: Prefill(10) -> snapshot -> Decode(tok0) -> Decode(tok1)
         let mut cache = model.alloc_cache(64).expect("alloc_cache");
-        // Error paths: empty tokens, capacity overflow, rollback before snapshot
+        // Error paths: empty tokens, out-of-range token_id, capacity overflow, rollback before
+        // snapshot
         assert!(model.forward_tokens(&[], &mut cache, false).is_err());
+        assert!(model.forward_tokens(&[128], &mut cache, false).is_err());
         assert!(
             model
                 .forward_tokens(&vec![1u32; 65], &mut cache, false)
@@ -714,6 +717,7 @@ mod metal_conformance {
                 .rollback_to_snapshot(dev.as_ref(), model.kernels())
                 .is_err()
         );
+        assert_eq!(cache.committed_len(), 0);
 
         let prefill_a = model
             .forward_tokens(&prompt, &mut cache, false)
@@ -790,7 +794,8 @@ mod metal_conformance {
             "cached decode vs full prefill drift: step10={mad10:.4e}, step11={mad11:.4e}"
         );
 
-        // Branch D: Reset + re-run prefill must be bit-exact with Branch A
+        // Branch D: Reset + re-run prefill must be bit-exact with Branch A, and
+        // `forward_tokens_last_logits` must match `forward_tokens.last_logits()` bit-exactly.
         cache.reset(dev.as_ref()).expect("reset 2");
         let prefill_d = model
             .forward_tokens(&prompt, &mut cache, false)
@@ -799,6 +804,16 @@ mod metal_conformance {
             max_abs_diff(prefill_a.last_logits(), prefill_d.last_logits()),
             0.0,
             "prefill after cache.reset() was not bit-exact"
+        );
+        cache.reset(dev.as_ref()).expect("reset 3");
+        let prefill_last_only = model
+            .forward_tokens_last_logits(&prompt, &mut cache, false)
+            .expect("prefill_last_only");
+        assert_eq!(prefill_last_only.num_tokens, 1);
+        assert_eq!(
+            max_abs_diff(prefill_a.last_logits(), prefill_last_only.last_logits()),
+            0.0,
+            "forward_tokens_last_logits diverged from forward_tokens"
         );
     }
 

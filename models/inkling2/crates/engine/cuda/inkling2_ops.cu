@@ -253,10 +253,11 @@ TENSA_KERNEL inkling2_attn_res_mix_f32(
     if (qi >= p.num_queries || t >= p.num_tokens) return;
 
     uint n_states = p.num_blocks + 1u;
+    constexpr uint MAX_STATES = 32u;
+    if (n_states > MAX_STATES) return;
     const float* q_vec = Queries + static_cast<ulong>(qi) * p.hidden_dim;
     float scale = rsqrtf(static_cast<float>(p.hidden_dim));
 
-    constexpr uint MAX_STATES = 32u;
     float inv_rms_s[MAX_STATES];
     float logits_s[MAX_STATES];
     float max_l = -INFINITY;
@@ -356,6 +357,7 @@ TENSA_KERNEL inkling2_sconv_static_bf16(
     uint c = thread_position_in_grid().x;
     if (c >= p.channels) return;
     uint K = p.kernel_size;
+    if (K == 0u || K > 8u) return;
     uint Km1 = K - 1u;
     float w[8], hist[8];
     for (uint j = 0u; j < K; ++j) w[j] = bf16_to_f32(Weight[static_cast<ulong>(c) * K + (K - 1u - j)]);
@@ -383,6 +385,7 @@ TENSA_KERNEL inkling2_sconv_static_f32_out(
     uint c = thread_position_in_grid().x;
     if (c >= p.channels) return;
     uint K = p.kernel_size;
+    if (K == 0u || K > 8u) return;
     uint Km1 = K - 1u;
     float w[8], hist[8];
     for (uint j = 0u; j < K; ++j) w[j] = bf16_to_f32(Weight[static_cast<ulong>(c) * K + (K - 1u - j)]);
@@ -410,9 +413,10 @@ TENSA_KERNEL inkling2_sconv_dynamic_bf16(
 ) {
     uint C = p.n_kv_heads * p.head_dim;
     uint c = thread_position_in_grid().x;
-    if (c >= C) return;
+    if (c >= C || p.head_dim == 0u) return;
     uint kv_h = c / p.head_dim;
     uint K = p.kernel_size;
+    if (K == 0u || K > 8u) return;
     uint Km1 = K - 1u;
     float sw[8], hist[8];
     for (uint lag = 0u; lag < K; ++lag) sw[lag] = bf16_to_f32(StaticW[static_cast<ulong>(lag) * C + c]);
@@ -466,7 +470,8 @@ TENSA_KERNEL inkling2_relbias_attn_bf16(
     uint lane = threadIdx.x & 31u;
     uint h = tgid.x;
     uint qi = tgid.y;
-    if (h >= p.n_heads || qi >= p.q_len) return;
+    if (h >= p.n_heads || qi >= p.q_len || p.head_dim == 0u || p.head_dim > 256u
+        || p.n_kv_heads == 0u || p.n_heads < p.n_kv_heads) return;
     uint kv_h = h / (p.n_heads / p.n_kv_heads);
     uint q_pos = p.q_offset + qi;
     uint kv_start = (p.swa_window > 0u && q_pos + 1u > p.swa_window)
@@ -538,16 +543,19 @@ TENSA_KERNEL inkling2_moe_router_f32(
 ) {
     uint t = threadgroup_position_in_grid().x;
     uint lane = threadIdx.x & 31u;
-    if (t >= p.num_tokens || lane != 0u) return;
+    if (t >= p.num_tokens || lane != 0u || p.num_experts == 0u || p.num_experts > 256u
+        || p.top_k == 0u || p.top_k > 16u || p.top_k > p.num_experts) return;
 
     const float* lr = Logits + static_cast<ulong>(t) * p.num_experts;
     float scores[256];
     float biased[256];
+    bool picked[256];
     for (uint e = 0u; e < p.num_experts; ++e) {
         float x = lr[e];
         float s = (x >= -80.0f) ? tensa_sigmoid_f32(x) : 0.0f;
         scores[e] = s;
         biased[e] = (p.has_bias != 0u) ? (s + Bias[e]) : s;
+        picked[e] = false;
     }
 
     uint sel_idx[16];
@@ -555,17 +563,20 @@ TENSA_KERNEL inkling2_moe_router_f32(
     float w_sum = 0.0f;
     for (uint k = 0u; k < p.top_k; ++k) {
         uint best_e = 0u;
+        bool found = false;
         float best_v = -INFINITY;
         for (uint e = 0u; e < p.num_experts; ++e) {
-            if (biased[e] > best_v) {
+            if (picked[e]) continue;
+            if (!found || biased[e] > best_v) {
                 best_v = biased[e];
                 best_e = e;
+                found = true;
             }
         }
+        picked[best_e] = true;
         sel_idx[k] = best_e;
         sel_w[k] = scores[best_e];
         w_sum += scores[best_e];
-        biased[best_e] = -INFINITY;
     }
 
     float inv_sum = p.route_scale / (w_sum + p.norm_eps);

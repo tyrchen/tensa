@@ -1,0 +1,210 @@
+//! `#[repr(C)]` uniform parameter structs pinned to exact Metal & CUDA ABI layouts for
+//! `tensa-inkling2` (`clade:DES-525`).
+
+/// Uniform parameters for `inkling2_embed_norm_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkEmbedNormParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Hidden dimension `D`.
+    pub hidden_dim: u32,
+    /// Vocabulary row count.
+    pub vocab_size: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+}
+
+/// Uniform parameters for RMSNorm kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkRmsNormParams {
+    /// Row count.
+    pub num_rows: u32,
+    /// Inner dimension.
+    pub dim: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Padding (`0`).
+    pub pad: u32,
+}
+
+/// Uniform parameters for dense linear projections (`[M, K] @ [N, K]^T`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkLinearParams {
+    /// Batch rows `M`.
+    pub m: u32,
+    /// Output width `N`.
+    pub n: u32,
+    /// Input width `K`.
+    pub k: u32,
+    /// Padding (`0`).
+    pub pad: u32,
+}
+
+/// Uniform parameters for `inkling2_attn_res_mix_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkAttnResParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Hidden width `D`.
+    pub hidden_dim: u32,
+    /// Number of committed blocks (`0..=31`).
+    pub num_blocks: u32,
+    /// Query count (`1`, `3`, or `4`).
+    pub num_queries: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Padding (`0`).
+    pub pad: u32,
+}
+
+/// Uniform parameters for `inkling2_message_gate_prep_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkMsgGateParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Hidden width `D`.
+    pub hidden_dim: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Padding (`0`).
+    pub pad: u32,
+}
+
+/// Uniform parameters for static short causal convolution (`inv_scale = 1 / sqrt(K + 1)`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkStaticSConvParams {
+    /// Sequence length `T`.
+    pub num_tokens: u32,
+    /// Channel count `C`.
+    pub channels: u32,
+    /// Kernel size `K` (`1..=8`, `4` for Inkling-2-Mini).
+    pub kernel_size: u32,
+    /// Residual scaling factor `1 / sqrt(K + 1)`.
+    pub inv_scale: f32,
+}
+
+/// Uniform parameters for dynamic short causal convolution (`inv_scale = 1 / sqrt(2K + 1)`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkDynamicSConvParams {
+    /// Sequence length `T`.
+    pub num_tokens: u32,
+    /// KV head count.
+    pub n_kv_heads: u32,
+    /// Per-head dimension.
+    pub head_dim: u32,
+    /// Kernel size `K` (`1..=8`, `4` for Inkling-2-Mini).
+    pub kernel_size: u32,
+    /// Residual scaling factor `1 / sqrt(2 * K + 1)`.
+    pub inv_scale: f32,
+    /// Padding (`0`).
+    pub pad: u32,
+}
+
+/// Uniform parameters for `inkling2_kv_append_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkKvAppendParams {
+    /// Number of new tokens `T`.
+    pub num_tokens: u32,
+    /// KV head count.
+    pub n_kv_heads: u32,
+    /// Per-head dimension.
+    pub head_dim: u32,
+    /// Write starting position.
+    pub start_pos: u32,
+    /// Allocated cache capacity.
+    pub max_seq_len: u32,
+    /// Padding (`0`).
+    pub pad: u32,
+}
+
+/// Uniform parameters for `inkling2_relbias_attn_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkRelBiasAttnParams {
+    /// Query length `T`.
+    pub q_len: u32,
+    /// Valid KV cache length including current tokens.
+    pub kv_len: u32,
+    /// Absolute position of query `0`.
+    pub q_offset: u32,
+    /// Number of query heads.
+    pub n_heads: u32,
+    /// Number of KV heads.
+    pub n_kv_heads: u32,
+    /// Per-head dimension (`1..=256`).
+    pub head_dim: u32,
+    /// Relative projection width `d_rel`.
+    pub d_rel: u32,
+    /// Relative position extent `rel_extent`.
+    pub rel_extent: u32,
+    /// Sliding window size (`0` for Full attention).
+    pub swa_window: u32,
+    /// `1 / sqrt(head_dim)`.
+    pub scale: f32,
+}
+
+/// Uniform parameters for `inkling2_moe_router_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkMoeRouterParams {
+    /// Token count `T`.
+    pub num_tokens: u32,
+    /// Expert count `E` (`1..=256`).
+    pub num_experts: u32,
+    /// Active experts per token `K` (`1..=16`).
+    pub top_k: u32,
+    /// Non-zero when score correction bias is applied.
+    pub has_bias: u32,
+    /// Routing weight multiplier (`8.0`).
+    pub route_scale: f32,
+    /// Normalization denominator epsilon (`1e-20`).
+    pub norm_eps: f32,
+}
+
+/// Uniform parameters for 1D elementwise glue kernels.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkElemParams {
+    /// Element count.
+    pub count: u32,
+    /// Padding (`0`).
+    pub pad0: u32,
+    /// Padding (`0`).
+    pub pad1: u32,
+    /// Padding (`0`).
+    pub pad2: u32,
+}
+
+#[cfg(test)]
+mod abi_tests {
+    use std::mem::{align_of, offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn test_should_pin_inkling2_uniform_struct_abi_layouts() {
+        assert_eq!(size_of::<InkEmbedNormParams>(), 16);
+        assert_eq!(align_of::<InkEmbedNormParams>(), 4);
+        assert_eq!(size_of::<InkRmsNormParams>(), 16);
+        assert_eq!(size_of::<InkLinearParams>(), 16);
+        assert_eq!(size_of::<InkAttnResParams>(), 24);
+        assert_eq!(offset_of!(InkAttnResParams, eps), 16);
+        assert_eq!(size_of::<InkMsgGateParams>(), 16);
+        assert_eq!(size_of::<InkStaticSConvParams>(), 16);
+        assert_eq!(size_of::<InkDynamicSConvParams>(), 24);
+        assert_eq!(size_of::<InkKvAppendParams>(), 24);
+        assert_eq!(size_of::<InkRelBiasAttnParams>(), 40);
+        assert_eq!(offset_of!(InkRelBiasAttnParams, scale), 36);
+        assert_eq!(size_of::<InkMoeRouterParams>(), 24);
+        assert_eq!(offset_of!(InkMoeRouterParams, norm_eps), 20);
+        assert_eq!(size_of::<InkElemParams>(), 16);
+    }
+}
