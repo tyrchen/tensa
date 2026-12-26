@@ -465,7 +465,11 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                     Some(&p_mask_host),
                 )?;
                 let l_dur = duration_loss(&log_dur, &batch.durs, &batch.p_mask)?;
-                let val_dur = l_dur.data().to_vec_f32()?.first().copied().unwrap_or(0.0);
+                let val_dur = if do_log {
+                    l_dur.data().to_vec_f32()?.first().copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
                 l_dur.backward()?;
                 let _ = clip_grad_norm(&all_gen_params, 1.0)?;
                 if let Some(ref mut op) = opt_pred {
@@ -494,7 +498,7 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                 // Stage 2: Predictor acoustic decoder path
                 let out = pred.forward_batch(&batch)?;
                 let mcep_std = pred.mcep_std_tensor();
-                let (p_loss, parts) = predictor_loss(&out, &batch, &mcep_std, 0.01)?;
+                let (p_loss, parts) = predictor_loss(&out, &batch, &mcep_std, 0.01, do_log)?;
                 let (loss, mel_val) = if let Some(ref v24) = vocos24k {
                     let wav_gt = batch.wav.as_ref().ok_or_else(|| {
                         ChotuError::Invalid("missing wav in stage 2 vocos24k batch".to_owned())
@@ -505,7 +509,11 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                     })?;
                     let f_mask = Variable::constant(batch.f_mask.clone());
                     let l_mel = mel100_loss(pred_mel, &Variable::constant(target_mel), &f_mask)?;
-                    let mv = l_mel.data().to_vec_f32()?.first().copied().unwrap_or(0.0);
+                    let mv = if do_log {
+                        l_mel.data().to_vec_f32()?.first().copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
                     let tot = l_mel.mul_scalar(2.5)?.add(&p_loss.mul_scalar(0.5)?)?;
                     (tot, mv)
                 } else {
@@ -552,7 +560,7 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                 })?;
                 let out = pred.forward_batch(&batch)?;
                 let mcep_std = pred.mcep_std_tensor();
-                let (p_loss, p_parts) = predictor_loss(&out, &batch, &mcep_std, 0.0)?;
+                let (p_loss, p_parts) = predictor_loss(&out, &batch, &mcep_std, 0.0, do_log)?;
                 let (wav_fake, pred_aux, mel_val) = if let Some(ref v24) = vocos24k {
                     let target_mel = v24.extract_mel(wav_gt)?;
                     let pred_mel = out.mel100.as_ref().ok_or_else(|| {
@@ -560,7 +568,11 @@ pub fn run_stage<B: PrimBackend + TrainBackend>(
                     })?;
                     let f_mask = Variable::constant(batch.f_mask.clone());
                     let l_mel = mel100_loss(pred_mel, &Variable::constant(target_mel), &f_mask)?;
-                    let mv = l_mel.data().to_vec_f32()?.first().copied().unwrap_or(0.0);
+                    let mv = if do_log {
+                        l_mel.data().to_vec_f32()?.first().copied().unwrap_or(0.0)
+                    } else {
+                        0.0
+                    };
                     let w = v24.forward(pred_mel)?;
                     let aux = l_mel.mul_scalar(2.5)?.add(&p_loss.mul_scalar(0.5)?)?;
                     (w, aux, mv)

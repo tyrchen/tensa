@@ -191,6 +191,7 @@ pub fn predictor_loss<B: PrimBackend>(
     batch: &TrainingBatch<B>,
     mcep_std: &Tensor<B>,
     w_latent: f32,
+    compute_scalars: bool,
 ) -> Result<(Variable<B>, PredictorLossParts)> {
     let f_mask = Variable::constant(batch.f_mask.clone());
     let l_dur = duration_loss(&out.log_dur, &batch.durs, &batch.p_mask)?;
@@ -201,23 +202,13 @@ pub fn predictor_loss<B: PrimBackend>(
     let zero_mcep = Variable::constant(batch.mcep.zeros_like()?);
     let l_mcep = masked_l1(&norm_diff, &zero_mcep, &f_mask)?;
 
-    let voi_host = batch.voi.to_vec_f32()?;
-    let f_mask_host = batch.f_mask.to_vec_f32()?;
-    let voiced_mask_v: Vec<f32> = f_mask_host
-        .iter()
-        .zip(voi_host.iter())
-        .map(|(&fm, &v)| if fm > 0.5 && v > 0.5 { 1.0 } else { 0.0 })
-        .collect();
-    let voiced_mask = Variable::constant(Tensor::from_slice_f32(
-        out.lf0.device(),
-        &voiced_mask_v,
-        [batch.batch_size, batch.t_use],
-    )?);
+    let voi_v = Variable::constant(batch.voi.clone());
+    let voiced_mask = f_mask.mul(&voi_v)?;
 
     let l_lf0 = delta_std_loss(&out.lf0, &Variable::constant(batch.lf0.clone()), &voiced_mask)?;
     let l_energy = delta_std_loss(&out.energy, &Variable::constant(batch.energy.clone()), &f_mask)?;
     let l_bap = masked_l1(&out.bap, &Variable::constant(batch.bap.clone()), &f_mask)?;
-    let l_voi = masked_bce_logits(&out.voi_logits, &Variable::constant(batch.voi.clone()), &f_mask)?;
+    let l_voi = masked_bce_logits(&out.voi_logits, &voi_v, &f_mask)?;
 
     let mut total = l_dur
         .add(&l_mcep)?
@@ -240,17 +231,29 @@ pub fn predictor_loss<B: PrimBackend>(
         total = total.add(&l_lat.mul_scalar(w_latent)?)?;
     }
 
-    let scalar = |v: &Variable<B>| -> Result<f32> {
-        Ok(v.data().to_vec_f32()?.first().copied().unwrap_or(0.0))
-    };
-    let parts = PredictorLossParts {
-        total: scalar(&total)?,
-        dur: scalar(&l_dur)?,
-        mcep: scalar(&l_mcep)?,
-        lf0: scalar(&l_lf0)?,
-        energy: scalar(&l_energy)?,
-        bap: scalar(&l_bap)?,
-        voi: scalar(&l_voi)?,
+    let parts = if compute_scalars {
+        let scalar = |v: &Variable<B>| -> Result<f32> {
+            Ok(v.data().to_vec_f32()?.first().copied().unwrap_or(0.0))
+        };
+        PredictorLossParts {
+            total: scalar(&total)?,
+            dur: scalar(&l_dur)?,
+            mcep: scalar(&l_mcep)?,
+            lf0: scalar(&l_lf0)?,
+            energy: scalar(&l_energy)?,
+            bap: scalar(&l_bap)?,
+            voi: scalar(&l_voi)?,
+        }
+    } else {
+        PredictorLossParts {
+            total: 0.0,
+            dur: 0.0,
+            mcep: 0.0,
+            lf0: 0.0,
+            energy: 0.0,
+            bap: 0.0,
+            voi: 0.0,
+        }
     };
     Ok((total, parts))
 }

@@ -213,7 +213,7 @@ fn run_smoke_on<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> anyhow::Resul
     let mut opt = AdamW::new(vec![ParamGroup::new(gen_params.clone(), 1e-3, 0.01)]);
 
     let out = pred.forward_batch(&batch)?;
-    let (p_loss, p_parts) = predictor_loss(&out, &batch, &pred.mcep_std_tensor(), 0.0)?;
+    let (p_loss, p_parts) = predictor_loss(&out, &batch, &pred.mcep_std_tensor(), 0.0, true)?;
     let wav_fake = voc.forward(
         &out.lf0,
         &out.voi,
