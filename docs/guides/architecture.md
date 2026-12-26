@@ -29,6 +29,9 @@ tensa/
 │   └── tensa/         # Unified facade crate & DefaultBackend selector (Metal on macOS, CUDA with --features cuda)
 ├── models/
 │   ├── qwen4/           # Qwen4-35B-A3B LLM (GDN + QSA + HC + PLE + 256-expert MoE + Lightning MTP + 1M PagedQ4Nvme)
+│   ├── qwen3/           # Standalone quantized Qwen3 inference
+│   ├── qwen3-asr/       # Qwen3 speech recognition on the shared decoder
+│   ├── embedding-gemma2/ # EmbeddingGemma2 on the shared Gemma4 backbone
 │   ├── gemma4/          # Shared gemma4-backbone (E2B/E4B/12B/31B + Vision + ring KV) & gemma4-rs multimodal chat engine
 │   ├── fish-realtime/   # Fish Audio Realtime1-Mini (0.6B AudioEncoder + ATD + 35B-A3B Thinker + Duplex)
 │   ├── strands-decider/ # Strands Decider v2 (Gemma 4 E2B/E4B/12B/31B on shared gemma4-backbone + LoRA/Head/RL training)
@@ -46,6 +49,77 @@ tensa/
 │   └── studio-native/   # Optional native macOS desktop client on NSH (standalone Cargo workspace)
 └── docs/                # Multi-page GitHub Pages site (`index.html`, `inference.html`, `training.html`, `api.html`) & guides/
 ```
+
+---
+
+## Crate Dependency Graph
+
+The graph follows `cargo metadata --no-deps --format-version 1` at **v0.12.0**. Solid arrows point from a consumer to a Cargo dependency. The dotted arrow is a network connection. The diagram groups related crates and shows selected paths, including optional, target-specific and build dependencies.
+
+```text
+Applications & embedders
+  apps/cli (tensa-cli) ───────────────► tensa-server
+  External Rust applications ─────────► tensa-server (TensaHost)
+  Studio / Studio Native ·· HTTP ·····► tensa-server (REST, SSE, WebSocket)
+
+Runtime & hosting
+  tensa-server ─┬─► tensa-runtime ─► tensa-core
+                ├─► tensa + tensa-core
+                ├─► models/* (by feature) ─► shared backends and kernels
+                └─► tensa-lm-train + tensa-ops (train)
+
+Core & compute
+  tensa ─┬─► tensa-data
+         ├─► tensa-vision-train ─► tensa-optim ─► tensa-nn
+         ├─► tensa-import ─► tensa-nn ─► tensa-autograd
+         └─► tensa-graph ─► tensa-autograd ─► tensa-tensor ─► tensa-ops
+
+  tensa-lm-train ─► tensa-graph + tensa-optim
+  tensa-audio-train ─► tensa-ops
+  tensa-ops ─┬─► tensa-cpu / tensa-metal / tensa-cuda ─► tensa-core
+             └─► tensa-metal-build (Apple build dependency)
+```
+
+**Embedding.** An external Rust application needs only `tensa-server` to build a [`tensa_server::host::TensaHost`](../../crates/server/src/host/mod.rs). The host shares one runtime between a mountable router and in-process controls. The CLI also uses the facade, runtime, training and selected model crates directly. [Studio](../../apps/studio/) and [Studio Native](../../apps/studio-native/) are network clients with no Rust dependency on Tensa.
+
+### Model Families & Server Features
+
+The [server manifest](../../crates/server/Cargo.toml) enables the adapters below by default. With `default-features = false`, the host, discovery, router and plugin API remain available. Model crates use the lower-level compute crates directly. The server selects the platform backend through the `tensa` facade.
+
+| Server feature | Family under `models/` | Selected dependency path |
+| --- | --- | --- |
+| `qwen4` | Qwen4 | `qwen4-rs-engine` → `qwen4-rs-backend` → `tensa-core` |
+| `gemma4` | Gemma4 | `gemma4-rs` → `gemma4-backbone` → `tensa-ops` |
+| `decide`, `embed` | Strands Decider, EmbeddingGemma2 | `strands-decider` and `embedding-gemma2` share `gemma4-backbone` |
+| `asr` | Cohere ASR | `cohere-transcribe` → `cohere-transcribe-metal-runtime` → `tensa-ops` |
+| `tts`, `indextts` | VoxCPM, IndexTTS | Each engine uses its own Metal runtime over `tensa-ops`. `indextts` also enables `tts`. |
+| `realtime` | Fish Realtime | `fish-duplex` → `fish-atd` → `fish-audio-encoder` → `qwen4-rs-backend`. Also enables `tts`. |
+| `music` | ACE-Music | `ace-music-pipeline` → `ace-music-metal-runtime` → `tensa-ops` |
+| `video` | LTX, Wan | `ltx-pipeline` → `ltx-metal-runtime` and `wan-pipeline` → `wan-core` both reach `tensa-ops` |
+| `image` | FLUX.1 Schnell | `flux-schnell-core` → `tensa-core` |
+| `svg` | Unlimited-SVG | `unlimited-svg` → `unlimited-svg-metal-runtime` → `tensa-ops` |
+| Standalone | Qwen3, Qwen3-ASR | `tensa-qwen3-asr` → `tensa-qwen3` → `tensa-ops`. Neither is a server adapter in v0.12.0. |
+
+`train` enables `hf_io` for Hugging Face transfers. `cuda` forwards CUDA support to the facade and enabled adapters. It does not enable every model.
+
+### Publishable Crate Tiers / Topological Publish Order
+
+Read each row left to right, then top to bottom. The [Makefile](../../Makefile) publishes **63 crates**. The server and its transitive dependencies account for 60. The platform also ships both Qwen3 crates and `tensa-audio-train`.
+
+| Tier | Crates in publish order |
+| --- | --- |
+| Foundation | `tensa-core`, `tensa-metal-build`, `tensa-data`, `tensa-cpu`, `tensa-cuda`, `tensa-metal`, `tensa-runtime`, `tensa-ops` |
+| Standalone engines | `tensa-qwen3`, `tensa-qwen3-asr`, `tensa-audio-train` |
+| Tensor, training & facade | `tensa-tensor`, `tensa-autograd`, `tensa-nn`, `tensa-graph`, `tensa-optim`, `tensa-import`, `tensa-vision-train`, `tensa-lm-train`, `tensa` |
+| Language & vision | `qwen4-rs-core`, `qwen4-rs-backend`, `qwen4-rs-tokenizer`, `qwen4-rs-engine`, `gemma4-backbone`, `gemma4-rs`, `strands-decider`, `embedding-gemma2` |
+| Speech | `cohere-transcribe-core`, `cohere-transcribe-metal-runtime`, `cohere-transcribe`, `voxcpm-au-timepitch`, `voxcpm-metal-runtime`, `voxcpm-rs-core`, `index-tts-metal-runtime`, `index-tts-rs-core`, `index-tts-rs-director` |
+| Realtime | `fish-audio-encoder`, `fish-atd`, `fish-thinker`, `fish-duplex` |
+| Music | `ace-music-rs-core`, `ace-music-metal-runtime`, `ace-music-decoder`, `ace-music-dit`, `ace-music-lm`, `ace-music-pipeline` |
+| Video | `ltx-core`, `ltx-metal-runtime`, `ltx-dit`, `ltx-gemma`, `ltx-vae`, `ltx-pipeline`, `wan-core`, `wan-dit`, `wan-umt5`, `wan-vae`, `wan-pipeline` |
+| Image & SVG | `flux-schnell-core`, `unlimited-svg-core`, `unlimited-svg-metal-runtime`, `unlimited-svg` |
+| Host | `tensa-server` |
+
+Run `make check-crate-metadata` to validate the order and manifests, then `DRY_RUN=1 make publish-crates` to package the graph locally and check archive sizes. Cargo stages unpublished siblings together. Registry checks use each crate’s own version, so bump independently versioned model crates and their workspace dependency requirements when releasing changes.
 
 ---
 
