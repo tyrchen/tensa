@@ -494,9 +494,27 @@ pub(crate) fn plan_dense_linear(
         .meta(&w_name)
         .ok_or_else(|| AsrError::Weights(format!("missing tensor `{w_name}`")))?;
     let w_shape = &w_meta.shape;
+    if w_shape.len() < 2 || w_shape[0] == 0 {
+        return Err(AsrError::Weights(format!(
+            "invalid dense weight shape on `{w_name}`: {w_shape:?}"
+        )));
+    }
+    let b_meta = repo
+        .meta(&b_name)
+        .ok_or_else(|| AsrError::Weights(format!("missing tensor `{b_name}`")))?;
+    if b_meta.shape != [w_shape[0]] {
+        return Err(AsrError::Weights(format!(
+            "mismatched dense bias shape on `{b_name}`: {:?}, expected [{}]",
+            b_meta.shape, w_shape[0]
+        )));
+    }
     let out_dim = u32::try_from(w_shape[0])
         .map_err(|_| AsrError::Weights(format!("out_dim overflow on `{w_name}`")))?;
-    let in_dim_usize: usize = w_shape[1..].iter().product();
+    let in_dim_usize = w_shape[1..]
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .filter(|&d| d > 0)
+        .ok_or_else(|| AsrError::Weights(format!("invalid in_dim on `{w_name}`: {w_shape:?}")))?;
     let in_dim = u32::try_from(in_dim_usize)
         .map_err(|_| AsrError::Weights(format!("in_dim overflow on `{w_name}`")))?;
     let weight = plan_f16_norm(builder, repo, &w_name)?;

@@ -295,6 +295,53 @@ fn require_float_meta<'a>(repo: &'a SafetensorsRepo, name: &str) -> Result<&'a [
     Ok(&meta.shape)
 }
 
+fn validate_quant_tensor_shapes(
+    prefix: &str,
+    w_shape: &[usize],
+    s_shape: &[usize],
+    b_shape: &[usize],
+    bits: u32,
+    group_size: u32,
+) -> Result<(usize, usize)> {
+    if !matches!(bits, 3 | 4 | 6 | 8) || group_size == 0 {
+        return Err(Qwen3Error::Weights(format!(
+            "unsupported quantization (bits={bits}, group_size={group_size}) for `{prefix}`"
+        )));
+    }
+    if w_shape.len() != 2 || s_shape.len() != 2 || b_shape.len() != 2 {
+        return Err(Qwen3Error::Weights(format!(
+            "expected 2D quantized tensors for `{prefix}`: w={w_shape:?}, s={s_shape:?}, \
+             b={b_shape:?}"
+        )));
+    }
+    if w_shape[0] == 0 || w_shape[0] != s_shape[0] || s_shape != b_shape {
+        return Err(Qwen3Error::Weights(format!(
+            "mismatched quantized tensor shapes for `{prefix}`: w={w_shape:?}, s={s_shape:?}, \
+             b={b_shape:?}"
+        )));
+    }
+    let in_groups = s_shape[1];
+    let in_dim = in_groups
+        .checked_mul(group_size as usize)
+        .filter(|&d| d > 0)
+        .ok_or_else(|| {
+            Qwen3Error::Weights(format!(
+                "invalid quantized input dimension for `{prefix}`: s={s_shape:?}, g={group_size}"
+            ))
+        })?;
+    let total_bits = in_dim.checked_mul(bits as usize).ok_or_else(|| {
+        Qwen3Error::Weights(format!("quantized bit-count overflow for `{prefix}`"))
+    })?;
+    if !total_bits.is_multiple_of(32) || w_shape[1] != total_bits / 32 {
+        return Err(Qwen3Error::Weights(format!(
+            "packed weight width mismatch for `{prefix}`: w={w_shape:?}, s={s_shape:?}, \
+             bits={bits}, g={group_size} (expected packed cols={})",
+            total_bits / 32
+        )));
+    }
+    Ok((w_shape[0], in_groups))
+}
+
 /// Plans one (optionally row-fused) MLX-affine quantized linear projection into `builder`.
 ///
 /// # Errors
@@ -307,6 +354,11 @@ pub fn plan_quant_linear(
     bits: u32,
     group_size: u32,
 ) -> Result<QuantLinear> {
+    if prefixes.is_empty() {
+        return Err(Qwen3Error::Weights(
+            "plan_quant_linear called with empty prefix list".to_owned(),
+        ));
+    }
     let mut w_names = Vec::with_capacity(prefixes.len());
     let mut s_names = Vec::with_capacity(prefixes.len());
     let mut b_names = Vec::with_capacity(prefixes.len());
@@ -319,22 +371,21 @@ pub fn plan_quant_linear(
         let bn = format!("{prefix}.biases");
         let w_shape = require_u32_meta(repo, &wn)?;
         let s_shape = require_float_meta(repo, &sn)?;
-        let _ = require_float_meta(repo, &bn)?;
-        if w_shape.len() != 2 || s_shape.len() != 2 {
-            return Err(Qwen3Error::Weights(format!(
-                "expected 2D quantized tensors for `{prefix}`"
-            )));
-        }
+        let b_shape = require_float_meta(repo, &bn)?;
+        let (rows, in_groups) =
+            validate_quant_tensor_shapes(prefix, w_shape, s_shape, b_shape, bits, group_size)?;
         if let Some(prev) = common_in_groups {
-            if prev != s_shape[1] {
+            if prev != in_groups {
                 return Err(Qwen3Error::Weights(format!(
                     "mismatched input dims while fusing `{prefix}`"
                 )));
             }
         } else {
-            common_in_groups = Some(s_shape[1]);
+            common_in_groups = Some(in_groups);
         }
-        total_out += w_shape[0];
+        total_out = total_out
+            .checked_add(rows)
+            .ok_or_else(|| Qwen3Error::Weights("total_out overflow".to_owned()))?;
         w_names.push(wn);
         s_names.push(sn);
         b_names.push(bn);
@@ -413,15 +464,31 @@ pub fn plan_interleaved_gate_up(
     let (gate_w_shape, gate_w_bytes) = read_u32_vec(repo, &format!("{gate_prefix}.weight"))?;
     let (gate_scale_shape, gate_scale_bytes) =
         read_f16_vec(repo, &format!("{gate_prefix}.scales"))?;
-    let (_, gate_bias_bytes) = read_f16_vec(repo, &format!("{gate_prefix}.biases"))?;
+    let (gate_bias_shape, gate_bias_bytes) = read_f16_vec(repo, &format!("{gate_prefix}.biases"))?;
     let (up_w_shape, up_w_bytes) = read_u32_vec(repo, &format!("{up_prefix}.weight"))?;
     let (up_scale_shape, up_scale_bytes) = read_f16_vec(repo, &format!("{up_prefix}.scales"))?;
-    let (_, up_bias_bytes) = read_f16_vec(repo, &format!("{up_prefix}.biases"))?;
+    let (up_bias_shape, up_bias_bytes) = read_f16_vec(repo, &format!("{up_prefix}.biases"))?;
+
+    validate_quant_tensor_shapes(
+        gate_prefix,
+        &gate_w_shape,
+        &gate_scale_shape,
+        &gate_bias_shape,
+        bits,
+        group_size,
+    )?;
+    validate_quant_tensor_shapes(
+        up_prefix,
+        &up_w_shape,
+        &up_scale_shape,
+        &up_bias_shape,
+        bits,
+        group_size,
+    )?;
 
     if gate_w_shape != up_w_shape
         || gate_scale_shape != up_scale_shape
-        || gate_w_shape.len() != 2
-        || gate_scale_shape.len() != 2
+        || gate_bias_shape != up_bias_shape
     {
         return Err(Qwen3Error::Weights(format!(
             "mismatched gate/up shapes for `{gate_prefix}` and `{up_prefix}`"

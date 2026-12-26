@@ -311,6 +311,31 @@ fn config_defaults_and_f16_conversion_guards_work_without_gpu() {
 
     let overflow_bytes = 1e6_f32.to_le_bytes();
     assert!(convert_bytes_to_f16("overflow", Dtype::F32, &overflow_bytes).is_err());
+
+    // Malformed packed weight width (`[128, 1]` U32 vs `[128, 4]` scales at 4-bit g=64) must fail.
+    let bad_st = dir.path().join("bad_quant.safetensors");
+    let w_bytes = vec![0u8; 128 * 4];
+    let sb_bytes = vec![0u8; 128 * 4 * 2];
+    let mut views = HashMap::new();
+    views.insert(
+        "proj.weight",
+        TensorView::new(Dtype::U32, vec![128, 1], &w_bytes).unwrap(),
+    );
+    views.insert(
+        "proj.scales",
+        TensorView::new(Dtype::F16, vec![128, 4], &sb_bytes).unwrap(),
+    );
+    views.insert(
+        "proj.biases",
+        TensorView::new(Dtype::F16, vec![128, 4], &sb_bytes).unwrap(),
+    );
+    fs::write(&bad_st, safetensors::serialize(&views, None).unwrap()).unwrap();
+    let repo = tensa_core::SafetensorsRepo::open_file(&bad_st).unwrap();
+    let mut builder = tensa_core::UnifiedArenaBuilder::new();
+    assert!(
+        tensa_qwen3::plan_quant_linear(&mut builder, &repo, &["proj".to_owned()], 4, 64).is_err(),
+        "incompatible packed weight width must be rejected before GPU dispatch"
+    );
 }
 
 #[cfg(target_os = "macos")]
