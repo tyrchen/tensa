@@ -117,6 +117,19 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     {
         models.push(host::IndexTts::new(&args.indextts_model_id, dir).into());
     }
+    #[cfg(feature = "f5tts")]
+    if let Some(dir) = args.f5tts_model_dir.clone().or_else(serve::f5_tts_dir)
+        && serve::f5_tts_vocos_file(args.f5tts_vocos_path.as_deref()).is_some()
+    {
+        let mut spec = host::F5Tts::new(&args.f5tts_model_id, dir);
+        if let Some(ref vp) = args.f5tts_vocos_path {
+            spec = spec.vocos_path(vp);
+        }
+        if let Some(ref lp) = args.f5tts_lora {
+            spec = spec.lora(lp);
+        }
+        models.push(spec.into());
+    }
     #[cfg(feature = "music")]
     if let Some(dir) = args.music_model_dir.clone().or_else(resolve_music) {
         models.push(host::AceMusic::new(&args.music_model_id, dir).into());

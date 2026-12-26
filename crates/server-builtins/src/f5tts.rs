@@ -1,0 +1,1023 @@
+//! On-demand F5-TTS v1 Base + Vocos24k GPU loader, hot-swappable LoRA synthesis actor,
+//! and F5-TTS voice/LoRA library routes backed by [`tensa_runtime::ModelManager`].
+#![forbid(unsafe_code)]
+#![allow(clippy::disallowed_methods)]
+
+use std::{
+    any::Any,
+    collections::hash_map::DefaultHasher,
+    fs,
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread::{self, JoinHandle},
+    time::{Instant, UNIX_EPOCH},
+};
+
+use axum::{
+    Json,
+    extract::Path as AxumPath,
+    http::{StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
+use serde::Deserialize;
+use tensa_audio_train::Vocos24k;
+use tensa_core::Backend;
+use tensa_f5_tts::{
+    F5Config, F5DiT, F5Tokenizer, F5VoiceMeta, F5VoiceName, F5VoiceStore, LoraConfig,
+    MAX_LORA_BYTES, MAX_REF_WAV_BYTES, SaveF5VoiceInput, TARGET_SR,
+    decode_wav_bytes_24k_normalized, encode_wav_pcm16_24k_bytes, load_wav_24k_normalized,
+    normalize_ref_text, synthesize_f5_clip, vocos_mel_f5,
+};
+use tensa_runtime::{
+    LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
+    RuntimeError,
+};
+use tensa_server::routes::api_error;
+use tensa_tensor::{Device, Tensor};
+use tokio::sync::{mpsc, oneshot};
+
+/// Default F5-TTS Hugging Face Hub repository (`F5TTS_v1_Base`).
+pub const F5_TTS_HF_REPO: &str = "SWivid/F5-TTS";
+
+/// Companion Vocos 24 kHz neural vocoder repository.
+pub const VOCOS_24K_HF_REPO: &str = "charactr/vocos-mel-24khz";
+
+/// Resolves `(model_1250000.safetensors, vocab.txt)` inside either a flat F5-TTS directory
+/// (`~/.cache/tensa/models/f5-tts-v1-base`) or an official `SWivid/F5-TTS` HF snapshot directory
+/// (`<snapshot>/F5TTS_v1_Base/`).
+#[must_use]
+pub fn resolve_f5_checkpoint_files(dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    for base in [dir.to_path_buf(), dir.join("F5TTS_v1_Base")] {
+        let model = base.join("model_1250000.safetensors");
+        let vocab = base.join("vocab.txt");
+        if model.is_file() && vocab.is_file() {
+            return Some((model, vocab));
+        }
+    }
+    None
+}
+
+fn find_hf_snapshot_file(repo: &str, rel_paths: &[&str]) -> Option<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(hf_home) = std::env::var("HF_HOME") {
+        let p = PathBuf::from(hf_home);
+        roots.push(p.join("hub"));
+        roots.push(p);
+    }
+    if let Some(home) = dirs::home_dir() {
+        roots.push(home.join(".cache").join("huggingface").join("hub"));
+    }
+    let repo_dir_name = format!("models--{}", repo.replace('/', "--"));
+    for root in roots {
+        let repo_dir = root.join(&repo_dir_name);
+        let snaps = repo_dir.join("snapshots");
+        if !snaps.is_dir() {
+            continue;
+        }
+        let mut candidates = Vec::new();
+        if let Ok(main_ref) = fs::read_to_string(repo_dir.join("refs").join("main")) {
+            let rev = main_ref.trim();
+            if !rev.is_empty() {
+                candidates.push(snaps.join(rev));
+            }
+        }
+        if let Ok(rd) = fs::read_dir(&snaps) {
+            let mut others: Vec<PathBuf> = rd
+                .filter_map(std::result::Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir())
+                .collect();
+            others.sort();
+            candidates.extend(others);
+        }
+        for snap in candidates {
+            for rel in rel_paths {
+                let candidate = snap.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the default F5-TTS v1 Base checkpoint directory from local Tensa or HF caches.
+#[must_use]
+pub fn default_f5_model_dir() -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(home) = dirs::home_dir() {
+        candidates.push(
+            home.join(".cache")
+                .join("tensa")
+                .join("models")
+                .join("f5-tts-v1-base"),
+        );
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        candidates.push(cache.join("tensa").join("models").join("f5-tts-v1-base"));
+    }
+    for dir in candidates {
+        if resolve_f5_checkpoint_files(&dir).is_some() {
+            return Some(dir);
+        }
+    }
+    find_hf_snapshot_file(
+        F5_TTS_HF_REPO,
+        &[
+            "F5TTS_v1_Base/model_1250000.safetensors",
+            "model_1250000.safetensors",
+        ],
+    )
+    .and_then(|p| p.parent().map(Path::to_path_buf))
+    .filter(|dir| resolve_f5_checkpoint_files(dir).is_some())
+}
+
+/// Resolves the companion `Vocos-mel-24khz` checkpoint file from an explicit path, local Tensa
+/// model cache, or local Hugging Face Hub cache.
+#[must_use]
+pub fn resolve_vocos_file(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+        let nested = p.join("model.safetensors");
+        if nested.is_file() {
+            return Some(nested);
+        }
+    }
+    if let Some(home) = dirs::home_dir() {
+        let p = home
+            .join(".cache")
+            .join("tensa")
+            .join("models")
+            .join("vocos-mel-24khz")
+            .join("model.safetensors");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Some(cache) = dirs::cache_dir() {
+        let p = cache
+            .join("tensa")
+            .join("models")
+            .join("vocos-mel-24khz")
+            .join("model.safetensors");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    find_hf_snapshot_file(
+        VOCOS_24K_HF_REPO,
+        &["model.safetensors", "pytorch_model.bin"],
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LoraCacheKey {
+    path: PathBuf,
+    mtime_ns: u128,
+    rank: usize,
+    alpha_bits: u32,
+}
+
+fn lora_cache_key(path: &Path, rank: usize, alpha: f32) -> LoraCacheKey {
+    let mtime_ns = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    LoraCacheKey {
+        path: path.to_path_buf(),
+        mtime_ns,
+        rank,
+        alpha_bits: alpha.to_bits(),
+    }
+}
+
+fn hash_bytes(bytes: &[u8]) -> u64 {
+    let mut h = DefaultHasher::new();
+    bytes.len().hash(&mut h);
+    bytes.hash(&mut h);
+    h.finish()
+}
+
+struct F5SynthJob {
+    text: String,
+    ref_wav_24k: Vec<f32>,
+    ref_hash: u64,
+    ref_text: String,
+    lora: Option<(PathBuf, usize, f32)>,
+    steps: usize,
+    use_epss: bool,
+    cfg: f32,
+    sway: f32,
+    speed: f32,
+    seed: u64,
+}
+
+/// Statistics returned from one F5-TTS synthesis call.
+#[derive(Debug, Clone)]
+pub struct F5SynthStats {
+    /// Output sample rate in Hz (`24000`).
+    pub sample_rate: u32,
+    /// Synthesized audio duration in seconds.
+    pub duration_secs: f32,
+    /// Total wall-clock elapsed duration in milliseconds.
+    pub elapsed_ms: u64,
+    /// Real-time factor (`elapsed / duration`; `< 1.0` is faster than real time).
+    pub rtf: f32,
+    /// Effective ODE steps executed.
+    pub steps: usize,
+    /// Whether a LoRA adapter was active for this clip.
+    pub has_lora: bool,
+}
+
+enum F5Command {
+    Synthesize {
+        job: Box<F5SynthJob>,
+        reply: oneshot::Sender<Result<(Vec<f32>, F5SynthStats), String>>,
+    },
+    Shutdown,
+}
+
+/// Cloneable async handle to an active F5-TTS GPU worker thread.
+#[derive(Debug, Clone)]
+pub struct F5TtsActorHandle {
+    tx: mpsc::Sender<F5Command>,
+    model_id: String,
+    voices_dir: PathBuf,
+    default_lora: Option<(PathBuf, usize, f32)>,
+}
+
+impl F5TtsActorHandle {
+    /// Registered model identifier.
+    #[must_use]
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    /// Configured F5-TTS voice library directory.
+    #[must_use]
+    pub fn voices_dir(&self) -> &Path {
+        &self.voices_dir
+    }
+
+    /// Optional default startup LoRA `(path, rank, alpha)`.
+    #[must_use]
+    pub fn default_lora(&self) -> Option<&(PathBuf, usize, f32)> {
+        self.default_lora.as_ref()
+    }
+
+    async fn synthesize(&self, job: F5SynthJob) -> Result<(Vec<f32>, F5SynthStats), String> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(F5Command::Synthesize {
+                job: Box::new(job),
+                reply: tx,
+            })
+            .await
+            .map_err(|_| "F5-TTS GPU worker stopped".to_owned())?;
+        rx.await
+            .map_err(|_| "F5-TTS GPU worker dropped reply".to_owned())?
+    }
+}
+
+/// Resident F5-TTS v1 Base + Vocos24k synthesis engine registered inside
+/// [`tensa_runtime::ModelManager`].
+#[derive(Debug)]
+pub struct LoadedF5Tts {
+    handle: F5TtsActorHandle,
+    shutdown: Arc<AtomicBool>,
+    join: Option<JoinHandle<()>>,
+    memory_bytes: u64,
+    capabilities: Vec<ModelCapability>,
+}
+
+impl LoadedF5Tts {
+    /// Spawns a dedicated `f5-tts-gpu` OS thread sharing `backend` with BF16 NAX weights.
+    ///
+    /// # Errors
+    /// Returns [`RuntimeError::LoadFailed`] if checkpoints are missing or GPU load fails.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_on(
+        backend: Arc<tensa::DefaultBackend>,
+        model_id: String,
+        model_dir: PathBuf,
+        vocos_path: Option<PathBuf>,
+        default_lora: Option<(PathBuf, usize, f32)>,
+        voices_dir: PathBuf,
+        estimated_floor_bytes: u64,
+    ) -> RuntimeResult<Self> {
+        let (model_file, vocab_file) =
+            resolve_f5_checkpoint_files(&model_dir).ok_or_else(|| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason: format!(
+                    "F5-TTS checkpoint directory {} is missing model_1250000.safetensors or \
+                     vocab.txt",
+                    model_dir.display()
+                ),
+            })?;
+        let vocos_file =
+            resolve_vocos_file(vocos_path.as_deref()).ok_or_else(|| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason: "missing companion Vocos24k vocoder (charactr/vocos-mel-24khz)".to_owned(),
+            })?;
+
+        let (tx, mut rx) = mpsc::channel::<F5Command>(16);
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<u64, String>>();
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_bg = Arc::clone(&shutdown);
+        let init_lora = default_lora.clone();
+
+        let join = thread::Builder::new()
+            .name("f5-tts-gpu".to_owned())
+            .spawn(move || {
+                let before = backend.current_allocated_bytes() as u64;
+                let dev = match Device::new(Arc::clone(&backend)) {
+                    Ok(d) => d,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("device init failed: {err}")));
+                        return;
+                    }
+                };
+                let tok = match F5Tokenizer::load(&vocab_file) {
+                    Ok(t) => t,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("vocab load failed: {err}")));
+                        return;
+                    }
+                };
+                let vocos = match Vocos24k::load_auto(&dev, &vocos_file) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(format!("Vocos24k load failed: {err}")));
+                        return;
+                    }
+                };
+
+                let load_model =
+                    |lora: Option<&(PathBuf, usize, f32)>| -> Result<F5DiT<tensa::DefaultBackend>, String> {
+                        let f5_cfg = F5Config {
+                            text_num_embeds: tok.vocab_size(),
+                            ..F5Config::default()
+                        };
+                        let lora_cfg = lora.map_or_else(LoraConfig::default, |&(_, r, a)| {
+                            LoraConfig { rank: r, alpha: a }
+                        });
+                        let mut m = F5DiT::load_hf(&dev, &model_file, f5_cfg, lora_cfg)
+                            .map_err(|e| format!("F5DiT load failed: {e}"))?;
+                        if let Some((lp, _, _)) = lora {
+                            m.load_lora(&dev, lp)
+                                .map_err(|e| format!("F5 LoRA load failed: {e}"))?;
+                        }
+                        m.prepare_for_inference(true)
+                            .map_err(|e| format!("F5 BF16 prepare failed: {e}"))?;
+                        Ok(m)
+                    };
+
+                let mut active_lora_key = init_lora
+                    .as_ref()
+                    .map(|(p, r, a)| lora_cache_key(p, *r, *a));
+                let mut model = match load_model(init_lora.as_ref()) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let after = backend.current_allocated_bytes() as u64;
+                let mem = after.saturating_sub(before).max(estimated_floor_bytes);
+                if ready_tx.send(Ok(mem)).is_err() {
+                    backend.with_autoreleasepool(|| {
+                        drop(model);
+                        drop(vocos);
+                    });
+                    return;
+                }
+
+                let mut cached_ref: Option<(u64, Tensor<tensa::DefaultBackend>)> = None;
+
+                while !shutdown_bg.load(Ordering::Acquire) {
+                    let Some(cmd) = rx.blocking_recv() else {
+                        break;
+                    };
+                    match cmd {
+                        F5Command::Shutdown => break,
+                        F5Command::Synthesize { job, reply } => {
+                            let res = backend.with_autoreleasepool(|| {
+                                let t0 = Instant::now();
+                                let desired_key = job
+                                    .lora
+                                    .as_ref()
+                                    .map(|(p, r, a)| lora_cache_key(p, *r, *a));
+                                if desired_key != active_lora_key {
+                                    // Drop old BF16 weights before loading next LoRA variant.
+                                    let dummy = F5DiT::new(
+                                        &dev,
+                                        F5Config {
+                                            dim: 16,
+                                            depth: 0,
+                                            heads: 1,
+                                            dim_head: 16,
+                                            ff_mult: 1,
+                                            text_dim: 16,
+                                            conv_layers: 0,
+                                            text_num_embeds: 4,
+                                            mel_dim: 8,
+                                        },
+                                        LoraConfig::default(),
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    drop(std::mem::replace(&mut model, dummy));
+                                    model = load_model(job.lora.as_ref())?;
+                                    active_lora_key = desired_key;
+                                }
+
+                                let ref_mel = match &cached_ref {
+                                    Some((h, t)) if *h == job.ref_hash => t.clone(),
+                                    _ => {
+                                        let ref_t = Tensor::from_slice_f32(
+                                            &dev,
+                                            &job.ref_wav_24k,
+                                            [1, job.ref_wav_24k.len()],
+                                        )
+                                        .map_err(|e| e.to_string())?;
+                                        let mel = vocos_mel_f5(&vocos, &ref_t)
+                                            .map_err(|e| e.to_string())?;
+                                        cached_ref = Some((job.ref_hash, mel.clone()));
+                                        mel
+                                    }
+                                };
+
+                                let ref_text_clean = normalize_ref_text(&job.ref_text);
+                                let (wav, _frames, prof, _vocos_ms) = synthesize_f5_clip(
+                                    &dev,
+                                    &model,
+                                    &vocos,
+                                    &tok,
+                                    &ref_mel,
+                                    &ref_text_clean,
+                                    &job.text,
+                                    job.steps,
+                                    job.use_epss,
+                                    job.cfg,
+                                    job.sway,
+                                    job.speed,
+                                    job.seed,
+                                )
+                                .map_err(|e| e.to_string())?;
+                                let elapsed = t0.elapsed();
+                                let duration_secs = wav.len() as f32 / TARGET_SR as f32;
+                                let rtf = elapsed.as_secs_f32() / duration_secs.max(1e-3);
+                                Ok((
+                                    wav,
+                                    F5SynthStats {
+                                        sample_rate: TARGET_SR,
+                                        duration_secs,
+                                        elapsed_ms: u64::try_from(elapsed.as_millis())
+                                            .unwrap_or(u64::MAX),
+                                        rtf,
+                                        steps: prof.steps,
+                                        has_lora: job.lora.is_some(),
+                                    },
+                                ))
+                            });
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+
+                backend.with_autoreleasepool(|| {
+                    drop(cached_ref);
+                    drop(model);
+                    drop(vocos);
+                });
+                tracing::info!(
+                    allocated_mib = backend.current_allocated_bytes() / (1024 * 1024),
+                    "f5-tts-gpu actor shut down cleanly and reclaimed GPU memory"
+                );
+            })
+            .map_err(|err| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason: format!("failed to spawn f5-tts-gpu thread: {err}"),
+            })?;
+
+        let memory_bytes = ready_rx
+            .blocking_recv()
+            .map_err(|_| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason: "f5-tts-gpu thread exited before readiness".to_owned(),
+            })?
+            .map_err(|reason| RuntimeError::LoadFailed {
+                id: model_id.clone(),
+                reason,
+            })?;
+
+        Ok(Self {
+            handle: F5TtsActorHandle {
+                tx,
+                model_id,
+                voices_dir,
+                default_lora,
+            },
+            shutdown,
+            join: Some(join),
+            memory_bytes,
+            capabilities: vec![ModelCapability::Tts],
+        })
+    }
+
+    /// Clones the async [`F5TtsActorHandle`].
+    #[must_use]
+    pub fn handle(&self) -> F5TtsActorHandle {
+        self.handle.clone()
+    }
+}
+
+impl Drop for LoadedF5Tts {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.handle.tx.try_send(F5Command::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl LoadedModel for LoadedF5Tts {
+    fn memory_bytes(&self) -> u64 {
+        self.memory_bytes
+    }
+
+    fn capabilities(&self) -> &[ModelCapability] {
+        &self.capabilities
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// On-demand [`ModelLoader`] for F5-TTS v1 Base + Vocos24k sharing a single
+/// [`tensa::DefaultBackend`].
+#[derive(Debug)]
+pub struct F5TtsLoader {
+    backend: Arc<tensa::DefaultBackend>,
+    model_dir: PathBuf,
+    vocos_path: Option<PathBuf>,
+    default_lora: Option<(PathBuf, usize, f32)>,
+    voices_dir: PathBuf,
+}
+
+impl F5TtsLoader {
+    /// Creates a new on-demand F5-TTS loader sharing `backend`.
+    #[must_use]
+    pub fn new(
+        backend: Arc<tensa::DefaultBackend>,
+        model_dir: PathBuf,
+        vocos_path: Option<PathBuf>,
+        default_lora: Option<(PathBuf, usize, f32)>,
+        voices_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            backend,
+            model_dir,
+            vocos_path,
+            default_lora,
+            voices_dir: voices_dir.unwrap_or_else(F5VoiceStore::default_dir),
+        }
+    }
+}
+
+impl ModelLoader for F5TtsLoader {
+    fn load(&self, desc: &ModelDescriptor) -> RuntimeResult<Box<dyn LoadedModel>> {
+        let dir = desc
+            .source_path
+            .clone()
+            .unwrap_or_else(|| self.model_dir.clone());
+        let loaded = LoadedF5Tts::spawn_on(
+            Arc::clone(&self.backend),
+            desc.id.clone(),
+            dir,
+            self.vocos_path.clone(),
+            self.default_lora.clone(),
+            self.voices_dir.clone(),
+            desc.estimated_bytes,
+        )?;
+        Ok(Box::new(loaded))
+    }
+}
+
+/// Parameters forwarded from `POST /v1/audio/speech` to the F5-TTS actor.
+#[derive(Debug)]
+pub struct F5SynthParams<'a> {
+    /// Target text to synthesize.
+    pub text: &'a str,
+    /// Optional saved F5-TTS voice profile name.
+    pub voice: Option<&'a str>,
+    /// Optional inline reference WAV bytes for one-shot zero-shot cloning.
+    pub ref_wav: Option<&'a [u8]>,
+    /// Optional transcript corresponding to `ref_wav`.
+    pub ref_text: Option<&'a str>,
+    /// ODE NFE steps (`1..=64`, default `16`).
+    pub steps: usize,
+    /// Enable official F5-TTS EPSS step schedule (default `true`).
+    pub use_epss: bool,
+    /// Classifier-Free Guidance strength (`0.0..=6.0`, default `2.0`).
+    pub cfg: f32,
+    /// Sway sampling coefficient (default `-1.0`).
+    pub sway: f32,
+    /// Speaking rate multiplier (`0.5..=2.0`, default `1.0`).
+    pub speed: f32,
+    /// Deterministic RNG seed.
+    pub seed: u64,
+    /// Output format (`"wav"` or `"pcm"`).
+    pub format: &'a str,
+}
+
+/// Completed F5-TTS synthesis payload ready for HTTP response emission.
+#[derive(Debug)]
+pub struct F5SynthOutcome {
+    /// MIME content type (`"audio/wav"` or `"audio/pcm"`).
+    pub content_type: &'static str,
+    /// File extension (`"wav"` or `"pcm"`).
+    pub ext: &'static str,
+    /// Encoded audio bytes.
+    pub payload: Vec<u8>,
+    /// Synthesis telemetry.
+    pub stats: F5SynthStats,
+}
+
+fn f32_pcm_to_s16le(samples: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(samples.len().saturating_mul(2));
+    for &sample in samples {
+        let clamped = sample.clamp(-1.0, 1.0);
+        #[allow(clippy::cast_possible_truncation)]
+        let i16_val = (clamped * 32767.0).round() as i16;
+        out.extend_from_slice(&i16_val.to_le_bytes());
+    }
+    out
+}
+
+/// Executes one F5-TTS synthesis request via the GPU actor, resolving either inline reference
+/// audio or a saved [`F5VoiceStore`] profile (with optional hot-swapped LoRA adapter).
+///
+/// # Errors
+/// Returns a human-readable error message on missing reference audio, unknown voice, or GPU error.
+pub async fn synthesize_f5tts(
+    handle: &F5TtsActorHandle,
+    params: F5SynthParams<'_>,
+) -> Result<F5SynthOutcome, String> {
+    if !(0.5..=2.0).contains(&params.speed) {
+        return Err("`speed` must be in 0.5..=2.0 for F5-TTS".to_owned());
+    }
+    if !(0.0..=6.0).contains(&params.cfg) || !params.cfg.is_finite() {
+        return Err("`cfg` must be finite and in 0.0..=6.0".to_owned());
+    }
+    if !params.sway.is_finite() {
+        return Err("`sway` must be finite".to_owned());
+    }
+    let steps = params.steps.clamp(1, 64);
+
+    let (ref_wav_24k, ref_hash, ref_text, lora) = if let Some(raw_wav) = params.ref_wav {
+        let ref_txt = params
+            .ref_text
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "F5-TTS requires `refText` (or `promptText`) matching the uploaded reference WAV"
+                    .to_owned()
+            })?
+            .to_owned();
+        let hash = hash_bytes(raw_wav);
+        let raw_owned = raw_wav.to_vec();
+        let (wav_24k, _) =
+            tokio::task::spawn_blocking(move || decode_wav_bytes_24k_normalized(&raw_owned))
+                .await
+                .map_err(|e| format!("WAV decode worker failed: {e}"))?
+                .map_err(|e| e.to_string())?;
+        (wav_24k, hash, ref_txt, handle.default_lora().cloned())
+    } else if let Some(voice_raw) = params.voice.map(str::trim).filter(|s| !s.is_empty()) {
+        let vname = F5VoiceName::parse(voice_raw).map_err(|e| e.to_string())?;
+        let voices_dir = handle.voices_dir().to_path_buf();
+        let loaded = tokio::task::spawn_blocking(move || {
+            let store = F5VoiceStore::open(voices_dir)?;
+            let v = store.load_for_synthesis(&vname)?;
+            let raw_bytes = fs::read(&v.ref_wav_path)?;
+            let hash = hash_bytes(&raw_bytes);
+            let (wav_24k, _) = load_wav_24k_normalized(&v.ref_wav_path)?;
+            Ok::<_, tensa_audio_train::AudioTrainError>((v, wav_24k, hash))
+        })
+        .await
+        .map_err(|e| format!("voice load worker failed: {e}"))?
+        .map_err(|e| e.to_string())?;
+        let (v, wav_24k, hash) = loaded;
+        let lora = v
+            .lora_path
+            .map(|p| (p, v.meta.lora_rank, v.meta.lora_alpha));
+        (wav_24k, hash, v.meta.ref_text, lora)
+    } else {
+        return Err(
+            "F5-TTS requires either a saved `voice` profile or inline `refAudioBase64` + `refText`"
+                .to_owned(),
+        );
+    };
+
+    let (samples, stats) = handle
+        .synthesize(F5SynthJob {
+            text: params.text.to_owned(),
+            ref_wav_24k,
+            ref_hash,
+            ref_text,
+            lora,
+            steps,
+            use_epss: params.use_epss,
+            cfg: params.cfg,
+            sway: params.sway,
+            speed: params.speed,
+            seed: params.seed,
+        })
+        .await?;
+
+    let (content_type, payload, ext) = if params.format == "pcm" {
+        ("audio/pcm", f32_pcm_to_s16le(&samples), "pcm")
+    } else {
+        let wav = encode_wav_pcm16_24k_bytes(&samples).map_err(|e| e.to_string())?;
+        ("audio/wav", wav, "wav")
+    };
+    Ok(F5SynthOutcome {
+        content_type,
+        ext,
+        payload,
+        stats,
+    })
+}
+
+/// Lists saved F5-TTS voice profiles without blocking Tokio worker threads.
+pub async fn list_f5tts_voices() -> Vec<F5VoiceMeta> {
+    tokio::task::spawn_blocking(|| {
+        F5VoiceStore::open(F5VoiceStore::default_dir())
+            .and_then(|s| s.list())
+            .unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// `GET /v1/audio/f5tts/voices` — list saved F5-TTS voice profiles.
+pub async fn handle_list_f5tts_voices() -> impl IntoResponse {
+    let voices = list_f5tts_voices().await;
+    Json(serde_json::json!({ "voices": voices }))
+}
+
+/// JSON request payload for `POST /v1/audio/f5tts/voices`.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveF5VoiceRequest {
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(alias = "ref_text", alias = "promptText", alias = "prompt_text")]
+    ref_text: String,
+    #[serde(alias = "ref_audio_base64", alias = "refAudioWavBase64")]
+    ref_audio_base64: String,
+    #[serde(default, alias = "lora_base64", alias = "loraSafetensorsBase64")]
+    lora_base64: Option<String>,
+    #[serde(default = "default_lora_rank", alias = "lora_rank")]
+    lora_rank: usize,
+    #[serde(default = "default_lora_alpha", alias = "lora_alpha")]
+    lora_alpha: f32,
+}
+
+const fn default_lora_rank() -> usize {
+    16
+}
+
+const fn default_lora_alpha() -> f32 {
+    32.0
+}
+
+fn decode_b64_capped(raw: &str, max_bytes: usize, label: &str) -> Result<Vec<u8>, Response> {
+    let trimmed = raw.trim();
+    let payload = trimmed
+        .split_once(',')
+        .map_or(trimmed, |(_, rhs)| rhs.trim());
+    let max_b64_len = max_bytes.saturating_mul(4).div_ceil(3).saturating_add(16);
+    if payload.len() > max_b64_len {
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("{label} exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    let bytes = BASE64.decode(payload).map_err(|_| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_base64",
+            format!("{label} is not valid base64"),
+        )
+    })?;
+    if bytes.len() > max_bytes {
+        return Err(api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("{label} exceeds maximum size ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(bytes)
+}
+
+/// `POST /v1/audio/f5tts/voices` — save a reusable F5-TTS voice profile (reference WAV +
+/// transcript + optional LoRA `.safetensors` adapter).
+pub async fn handle_save_f5tts_voice(Json(req): Json<SaveF5VoiceRequest>) -> Response {
+    save_f5tts_voice_in_dir(F5VoiceStore::default_dir(), req).await
+}
+
+async fn save_f5tts_voice_in_dir(root: PathBuf, req: SaveF5VoiceRequest) -> Response {
+    let name = match F5VoiceName::parse(&req.name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_voice_name",
+                err.to_string(),
+            );
+        }
+    };
+    let ref_wav_bytes =
+        match decode_b64_capped(&req.ref_audio_base64, MAX_REF_WAV_BYTES, "refAudioBase64") {
+            Ok(b) => b,
+            Err(resp) => return resp,
+        };
+    let lora_bytes = match req
+        .lora_base64
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match decode_b64_capped(raw, MAX_LORA_BYTES, "loraBase64") {
+            Ok(b) => Some(b),
+            Err(resp) => return resp,
+        },
+        None => None,
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        let store = F5VoiceStore::open(root)?;
+        store.save(SaveF5VoiceInput {
+            name,
+            description: req.description,
+            ref_text: req.ref_text,
+            ref_wav_bytes,
+            lora_bytes,
+            lora_rank: req.lora_rank,
+            lora_alpha: req.lora_alpha,
+        })
+    })
+    .await
+    {
+        Ok(Ok(meta)) => (StatusCode::CREATED, Json(meta)).into_response(),
+        Ok(Err(err)) => api_error(
+            StatusCode::BAD_REQUEST,
+            "f5tts_voice_save_failed",
+            err.to_string(),
+        ),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_worker_panicked",
+            err.to_string(),
+        ),
+    }
+}
+
+/// `GET /v1/audio/f5tts/voices/{name}/audio` — stream the saved 24 kHz reference WAV for preview.
+pub async fn handle_get_f5tts_voice_audio(AxumPath(raw_name): AxumPath<String>) -> Response {
+    get_f5tts_voice_audio_in_dir(F5VoiceStore::default_dir(), raw_name).await
+}
+
+async fn get_f5tts_voice_audio_in_dir(root: PathBuf, raw_name: String) -> Response {
+    let name = match F5VoiceName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_voice_name",
+                err.to_string(),
+            );
+        }
+    };
+    match tokio::task::spawn_blocking(move || {
+        let store = F5VoiceStore::open(root)?;
+        store.read_ref_wav(&name)
+    })
+    .await
+    {
+        Ok(Ok(wav)) => ([(header::CONTENT_TYPE, "audio/wav")], wav).into_response(),
+        Ok(Err(err)) => api_error(StatusCode::NOT_FOUND, "voice_not_found", err.to_string()),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_worker_panicked",
+            err.to_string(),
+        ),
+    }
+}
+
+/// `DELETE /v1/audio/f5tts/voices/{name}` — atomically delete an F5-TTS voice profile and its
+/// LoRA weights.
+pub async fn handle_delete_f5tts_voice(AxumPath(raw_name): AxumPath<String>) -> Response {
+    delete_f5tts_voice_in_dir(F5VoiceStore::default_dir(), raw_name).await
+}
+
+async fn delete_f5tts_voice_in_dir(root: PathBuf, raw_name: String) -> Response {
+    let name = match F5VoiceName::parse(&raw_name) {
+        Ok(n) => n,
+        Err(err) => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_voice_name",
+                err.to_string(),
+            );
+        }
+    };
+    let name_str = name.as_str().to_owned();
+    match tokio::task::spawn_blocking(move || {
+        let store = F5VoiceStore::open(root)?;
+        store.delete(&name)
+    })
+    .await
+    {
+        Ok(Ok(())) => {
+            Json(serde_json::json!({ "deleted": true, "name": name_str })).into_response()
+        }
+        Ok(Err(err)) => api_error(StatusCode::NOT_FOUND, "voice_not_found", err.to_string()),
+        Err(err) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "voice_worker_panicked",
+            err.to_string(),
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn test_f5tts_voice_http_handlers_full_lifecycle_and_validation() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().to_path_buf();
+
+        let samples: Vec<f32> = (0..4800)
+            .map(|i| ((i as f32) * 0.04).sin() * 0.25)
+            .collect();
+        let wav_bytes = encode_wav_pcm16_24k_bytes(&samples).expect("wav");
+        let zeros = vec![0u8; 4 * 4 * 4];
+        let tv = safetensors::tensor::TensorView::new(safetensors::Dtype::F32, vec![4, 4], &zeros)
+            .expect("tv");
+        let lora_bytes =
+            safetensors::serialize([("blocks.0.attn.to_q.lora_a", tv)], None).expect("st");
+
+        let bad = save_f5tts_voice_in_dir(
+            root.clone(),
+            SaveF5VoiceRequest {
+                name: "../escape".to_owned(),
+                description: None,
+                ref_text: "hello".to_owned(),
+                ref_audio_base64: BASE64.encode(&wav_bytes),
+                lora_base64: None,
+                lora_rank: 16,
+                lora_alpha: 32.0,
+            },
+        )
+        .await;
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        let created = save_f5tts_voice_in_dir(
+            root.clone(),
+            SaveF5VoiceRequest {
+                name: "studio_speaker".to_owned(),
+                description: Some("Bilingual LoRA".to_owned()),
+                ref_text: "Hello world.".to_owned(),
+                ref_audio_base64: BASE64.encode(&wav_bytes),
+                lora_base64: Some(BASE64.encode(&lora_bytes)),
+                lora_rank: 16,
+                lora_alpha: 32.0,
+            },
+        )
+        .await;
+        assert_eq!(created.status(), StatusCode::CREATED);
+
+        let audio = get_f5tts_voice_audio_in_dir(root.clone(), "studio_speaker".to_owned()).await;
+        assert_eq!(audio.status(), StatusCode::OK);
+
+        let del = delete_f5tts_voice_in_dir(root.clone(), "studio_speaker".to_owned()).await;
+        assert_eq!(del.status(), StatusCode::OK);
+        assert!(!root.join("studio_speaker").exists());
+    }
+}

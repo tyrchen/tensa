@@ -155,6 +155,9 @@ tensa-voxcpm = { version = "0.14.0", path = "models/voxcpm/crates/engine" }
 # index-tts model crate
 tensa-index-tts = { version = "0.14.0", path = "models/index-tts/crates/engine" }
 
+# f5-tts model crate
+tensa-f5-tts = { path = "models/f5-tts/crates/f5-tts", default-features = false }
+
 # ace-music model crate
 tensa-ace-music = { version = "0.14.0", path = "models/ace-music/crates/engine" }
 

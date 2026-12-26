@@ -17,6 +17,8 @@ pub mod decide;
 pub mod detectors;
 #[cfg(feature = "embed")]
 pub mod embed;
+#[cfg(feature = "f5tts")]
+pub mod f5tts;
 #[cfg(feature = "gemma4")]
 pub mod gemma4;
 #[cfg(feature = "hf_io")]

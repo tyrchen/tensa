@@ -119,6 +119,8 @@ mod qwen4;
 pub use qwen4::{DenseBits, PagedKv, Qwen4};
 #[cfg(any(feature = "asr", feature = "tts"))]
 mod audio;
+#[cfg(feature = "f5tts")]
+pub use audio::F5Tts;
 #[cfg(feature = "indextts")]
 pub use audio::IndexTts;
 #[cfg(feature = "tts")]

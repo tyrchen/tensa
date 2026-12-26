@@ -357,6 +357,21 @@ pub fn build_tts_v1_router(state: TensaServerState) -> Router {
         .route("/audio/indextts/stream", post(handle_indextts_stream))
         .route("/audio/annotate", post(handle_indextts_annotate));
 
+    #[cfg(feature = "f5tts")]
+    let router = router
+        .route(
+            "/audio/f5tts/voices",
+            get(crate::f5tts::handle_list_f5tts_voices).post(crate::f5tts::handle_save_f5tts_voice),
+        )
+        .route(
+            "/audio/f5tts/voices/{name}",
+            axum::routing::delete(crate::f5tts::handle_delete_f5tts_voice),
+        )
+        .route(
+            "/audio/f5tts/voices/{name}/audio",
+            get(crate::f5tts::handle_get_f5tts_voice_audio),
+        );
+
     router.with_state(state)
 }
 
@@ -505,6 +520,15 @@ struct SpeechRequest {
     /// Optional explicit language hint (`zh`, `en`, `zh/en`, `yue`, `ja`, `es`, `ar`).
     #[serde(default, alias = "lang")]
     language: Option<String>,
+    /// Optional verbatim transcript matching `ref_audio_base64` for F5-TTS zero-shot cloning.
+    #[serde(default, alias = "ref_text")]
+    ref_text: Option<String>,
+    /// Optional Sway sampling coefficient for F5-TTS (default `-1.0`).
+    #[serde(default)]
+    sway: Option<f32>,
+    /// Enable official F5-TTS EPSS step schedule (default `true`).
+    #[serde(default, alias = "use_epss", alias = "epss")]
+    use_epss: Option<bool>,
 }
 
 fn default_wav() -> String {
@@ -614,6 +638,93 @@ async fn handle_audio_speech(
         Ok(pair) => pair,
         Err(resp) => return resp,
     };
+
+    #[cfg(feature = "f5tts")]
+    if let Some(loaded_f5) = lease.downcast_ref::<crate::f5tts::LoadedF5Tts>() {
+        let handle = loaded_f5.handle();
+        let format = req.response_format.trim().to_ascii_lowercase();
+        let inline_ref_text = req.ref_text.as_deref().or(req.prompt_text.as_deref());
+        let outcome = match crate::f5tts::synthesize_f5tts(
+            &handle,
+            crate::f5tts::F5SynthParams {
+                text,
+                voice: req.voice.as_deref(),
+                ref_wav: ref_wav.as_deref().or(prompt_wav.as_deref()),
+                ref_text: inline_ref_text,
+                steps: req.inference_timesteps.unwrap_or(16),
+                use_epss: req.use_epss.unwrap_or(true),
+                cfg: req.cfg_value.unwrap_or(2.0),
+                sway: req.sway.unwrap_or(-1.0),
+                speed: req.speed,
+                seed: req.seed.unwrap_or(42),
+                format: &format,
+            },
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(err) => return api_error(StatusCode::BAD_REQUEST, "tts_failed", err),
+        };
+        drop(lease);
+
+        let duration_ms = (outcome.stats.duration_secs * 1000.0).round() as u64;
+        let artifact_id = if outcome.ext == "wav" && req.save_artifact.unwrap_or(true) {
+            let preview: String = text.chars().take(120).collect();
+            let meta_json = serde_json::json!({
+                "engine": "f5tts",
+                "voice": req.voice,
+                "hasLora": outcome.stats.has_lora,
+                "steps": outcome.stats.steps,
+                "cfg": req.cfg_value.unwrap_or(2.0),
+                "speed": req.speed,
+                "sampleRate": outcome.stats.sample_rate,
+                "durationSecs": outcome.stats.duration_secs,
+                "durationMs": duration_ms,
+                "rtf": outcome.stats.rtf,
+                "elapsedMs": outcome.stats.elapsed_ms,
+            });
+            state
+                .artifacts
+                .put_bytes_with_metadata(
+                    ModelCapability::Tts,
+                    &model_id,
+                    outcome.content_type,
+                    outcome.ext,
+                    &preview,
+                    &outcome.payload,
+                    Some(meta_json),
+                )
+                .await
+                .ok()
+                .map(|meta| meta.id)
+        } else {
+            None
+        };
+
+        let mut resp = (
+            [(header::CONTENT_TYPE, outcome.content_type)],
+            outcome.payload,
+        )
+            .into_response();
+        if let Ok(sr) = HeaderValue::from_str(&outcome.stats.sample_rate.to_string()) {
+            resp.headers_mut().insert("x-audio-sample-rate", sr);
+        }
+        if let Ok(dur) = HeaderValue::from_str(&duration_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-duration-ms", dur);
+        }
+        if let Ok(elapsed) = HeaderValue::from_str(&outcome.stats.elapsed_ms.to_string()) {
+            resp.headers_mut().insert("x-tensa-elapsed-ms", elapsed);
+        }
+        if let Ok(rtf) = HeaderValue::from_str(&format!("{:.3}", outcome.stats.rtf)) {
+            resp.headers_mut().insert("x-tensa-rtf", rtf);
+        }
+        if let Some(id) = artifact_id
+            && let Ok(val) = HeaderValue::from_str(&id)
+        {
+            resp.headers_mut().insert("x-tensa-artifact-id", val);
+        }
+        return resp;
+    }
 
     #[cfg(feature = "indextts")]
     if let Some(loaded_itts) = lease.downcast_ref::<crate::indextts::LoadedIndexTts>() {
@@ -1719,15 +1830,22 @@ async fn handle_list_voices() -> impl IntoResponse {
             .unwrap_or_default()
     });
     #[cfg(feature = "indextts")]
-    let (saved_res, indextts_voices) =
-        tokio::join!(saved_fut, crate::indextts::list_indextts_voices());
+    let indextts_fut = crate::indextts::list_indextts_voices();
     #[cfg(not(feature = "indextts"))]
-    let (saved_res, indextts_voices): (_, Vec<serde_json::Value>) = (saved_fut.await, Vec::new());
+    let indextts_fut = async { Vec::<serde_json::Value>::new() };
+    #[cfg(feature = "f5tts")]
+    let f5tts_fut = crate::f5tts::list_f5tts_voices();
+    #[cfg(not(feature = "f5tts"))]
+    let f5tts_fut = async { Vec::<serde_json::Value>::new() };
+
+    let (saved_res, indextts_voices, f5tts_voices) =
+        tokio::join!(saved_fut, indextts_fut, f5tts_fut);
     let saved = saved_res.unwrap_or_default();
     Json(serde_json::json!({
         "presets": presets,
         "voices": saved,
         "indexttsVoices": indextts_voices,
+        "f5ttsVoices": f5tts_voices,
     }))
 }
 

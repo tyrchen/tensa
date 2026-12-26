@@ -169,3 +169,82 @@ impl IndexTts {
         Ok(reg)
     }
 }
+
+#[cfg(feature = "f5tts")]
+checkpoint! {
+    /// F5-TTS v1 Base + Vocos24k speech synthesis with hot-swappable LoRA voice profiles.
+    F5Tts {
+        vocos_path: Option<PathBuf> = None,
+        lora: Option<PathBuf> = None,
+        lora_rank: usize = 16,
+        lora_alpha: f32 = 32.0,
+        voices_dir: Option<PathBuf> = None,
+    }
+}
+
+#[cfg(feature = "f5tts")]
+impl F5Tts {
+    /// Sets an explicit companion `Vocos-mel-24khz` checkpoint path.
+    pub fn vocos_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.vocos_path = Some(path.into());
+        self
+    }
+    /// Sets an optional default LoRA `.safetensors` adapter path.
+    pub fn lora(mut self, path: impl Into<PathBuf>) -> Self {
+        self.lora = Some(path.into());
+        self
+    }
+    /// Sets LoRA rank and alpha scaling for the default startup adapter.
+    pub const fn lora_config(mut self, rank: usize, alpha: f32) -> Self {
+        self.lora_rank = rank;
+        self.lora_alpha = alpha;
+        self
+    }
+    /// Overrides the local F5-TTS voice library directory.
+    pub fn voices_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.voices_dir = Some(dir.into());
+        self
+    }
+    fn check(&self) -> Result<(), HostError> {
+        self.source.validate(&[])?;
+        if crate::f5tts::resolve_f5_checkpoint_files(&self.source.dir).is_none() {
+            return Err(self
+                .source
+                .invalid("missing model_1250000.safetensors or vocab.txt"));
+        }
+        if crate::f5tts::resolve_vocos_file(self.vocos_path.as_deref()).is_none() {
+            return Err(self
+                .source
+                .invalid("missing companion Vocos24k model.safetensors"));
+        }
+        if let Some(ref lp) = self.lora
+            && !lp.is_file()
+        {
+            return Err(self.source.invalid("missing F5-TTS LoRA safetensors file"));
+        }
+        Ok(())
+    }
+    fn install(
+        &self,
+        ctx: &mut HostRegistrationContext<'_>,
+    ) -> Result<AdapterRegistration, HostError> {
+        let default_lora = self
+            .lora
+            .clone()
+            .map(|p| (p, self.lora_rank, self.lora_alpha));
+        let loader = crate::f5tts::F5TtsLoader::new(
+            ctx.backend.device(),
+            self.source.dir.clone(),
+            self.vocos_path.clone(),
+            default_lora,
+            self.voices_dir.clone(),
+        );
+        let mut reg =
+            self.source
+                .register(ctx, "f5-tts", ModelCapability::Tts, 900 << 20, loader)?;
+        reg.v1_router = managed::mount_once(ctx, "tts", crate::tts::build_tts_v1_router);
+        // Allow up to 200 MiB JSON payloads for uploading F5-TTS LoRA safetensors + reference WAVs.
+        reg.max_body_bytes = Some(200 * 1024 * 1024);
+        Ok(reg)
+    }
+}

@@ -12,7 +12,7 @@ rust-version.workspace = true
 readme.workspace = true
 
 [features]
-default = ["qwen4", "gemma4", "asr", "tts", "indextts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+default = ["qwen4", "gemma4", "asr", "tts", "indextts", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
     "dep:tensa-gemma4",
     "dep:uuid",
@@ -42,6 +42,13 @@ indextts = [
     "dep:secrecy",
     "dep:tempfile",
     "dep:tensa-index-tts",
+]
+f5tts = [
+    "tts",
+    "dep:dirs",
+    "dep:tensa-audio-train",
+    "dep:tensa-f5-tts",
+    "dep:tensa-tensor",
 ]
 music = [
     "dep:tensa-ace-music",
@@ -101,6 +108,9 @@ cuda = [
     "tensa-cohere-asr?/cuda",
     "tensa-voxcpm?/cuda",
     "tensa-index-tts?/cuda",
+    "tensa-audio-train?/cuda",
+    "tensa-f5-tts?/cuda",
+    "tensa-tensor?/cuda",
     "tensa-ace-music?/cuda",
     "tensa-ltx?/cuda",
     "tensa-flux-schnell?/cuda",
@@ -133,9 +143,11 @@ serde_json.workspace = true
 sha2 = { workspace = true, optional = true }
 tensa.workspace = true
 tensa-ace-music = { workspace = true, optional = true }
+tensa-audio-train = { workspace = true, optional = true }
 tensa-cohere-asr = { workspace = true, optional = true }
 tensa-core.workspace = true
 tensa-embedding-gemma2 = { workspace = true, optional = true }
+tensa-f5-tts = { workspace = true, optional = true }
 tensa-fish-realtime = { workspace = true, optional = true }
 tensa-flux-schnell = { workspace = true, optional = true }
 tensa-gemma4 = { workspace = true, optional = true }
@@ -147,6 +159,7 @@ tensa-qwen4 = { workspace = true, optional = true }
 tensa-runtime.workspace = true
 tensa-server.workspace = true
 tensa-strands-decider = { workspace = true, optional = true }
+tensa-tensor = { workspace = true, optional = true }
 tensa-unlimited-svg = { workspace = true, optional = true }
 tensa-voxcpm = { workspace = true, optional = true }
 tensa-wan = { workspace = true, optional = true }

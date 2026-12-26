@@ -1,6 +1,7 @@
-import { AudioLines, Sparkles } from "lucide-react";
+import { AudioLines, Cpu, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ModelSnapshot } from "../runtimeApi";
+import { F5TtsWorkbench, type F5TtsVoiceDto } from "./speech/F5TtsWorkbench";
 import { IndexTtsWorkbench, type IndexTtsVoiceDto } from "./speech/IndexTtsWorkbench";
 import {
   type SavedVoxVoice,
@@ -13,13 +14,14 @@ interface SpeechPageProps {
   onModelActivity: () => void;
 }
 
-type SpeechEngine = "voxcpm2" | "indextts";
+type SpeechEngine = "voxcpm2" | "indextts" | "f5tts";
 
 export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
   const [engine, setEngine] = useState<SpeechEngine>("voxcpm2");
   const [presets, setPresets] = useState<VoxPreset[]>([]);
   const [savedVoices, setSavedVoices] = useState<SavedVoxVoice[]>([]);
   const [indexttsVoices, setIndexttsVoices] = useState<IndexTtsVoiceDto[]>([]);
+  const [f5ttsVoices, setF5ttsVoices] = useState<F5TtsVoiceDto[]>([]);
 
   const ttsModels = useMemo(
     () => models.filter((m) => m.descriptor.capabilities.includes("tts")),
@@ -27,14 +29,24 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
   );
   const voxModel = useMemo(
     () =>
-      ttsModels.find((m) => !m.descriptor.id.toLowerCase().includes("indextts"))
-        ?.descriptor.id,
+      ttsModels.find((m) => {
+        const id = m.descriptor.id.toLowerCase();
+        return !id.includes("indextts") && !id.includes("f5-tts") && !id.includes("f5tts");
+      })?.descriptor.id,
     [ttsModels],
   );
   const ittsModel = useMemo(
     () =>
       ttsModels.find((m) => m.descriptor.id.toLowerCase().includes("indextts"))
         ?.descriptor.id,
+    [ttsModels],
+  );
+  const f5Model = useMemo(
+    () =>
+      ttsModels.find((m) => {
+        const id = m.descriptor.id.toLowerCase();
+        return id.includes("f5-tts") || id.includes("f5tts");
+      })?.descriptor.id,
     [ttsModels],
   );
 
@@ -46,10 +58,12 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
         presets?: VoxPreset[];
         voices?: SavedVoxVoice[];
         indexttsVoices?: IndexTtsVoiceDto[];
+        f5ttsVoices?: F5TtsVoiceDto[];
       };
       setPresets(data.presets ?? []);
       setSavedVoices(data.voices ?? []);
       setIndexttsVoices(data.indexttsVoices ?? []);
+      setF5ttsVoices(data.f5ttsVoices ?? []);
     } catch {
       // ignore
     }
@@ -74,7 +88,9 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
             <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
               {engine === "voxcpm2"
                 ? "VoxCPM2 · 48 kHz streaming TTS, 3-step voice cloning & LoRA recording studio"
-                : "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek pacing & live streaming audition"}
+                : engine === "indextts"
+                  ? "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek pacing & live streaming audition"
+                  : "F5-TTS v1 · Pure-Rust BF16 NAX faster-than-real-time bilingual TTS & hot-swappable LoRA voices"}
             </p>
           </div>
         </div>
@@ -114,10 +130,27 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
               </span>
             )}
           </button>
+          <button
+            type="button"
+            onClick={() => setEngine("f5tts")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+              engine === "f5tts"
+                ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                : "text-[#6B6A64] dark:text-[#9E9C94]"
+            }`}
+          >
+            <Cpu className="h-3.5 w-3.5" />
+            F5-TTS
+            {f5Model && (
+              <span className="hidden font-mono text-[10px] opacity-65 sm:inline">
+                ({f5Model})
+              </span>
+            )}
+          </button>
         </div>
       </div>
 
-      {/* Keep both speech engines mounted once visited so switching doesn't drop drafts */}
+      {/* Keep speech engines mounted once visited so switching doesn't drop drafts */}
       <div className={engine === "voxcpm2" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
         <VoxCpmWorkbench
           modelId={voxModel}
@@ -131,6 +164,14 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
         <IndexTtsWorkbench
           modelId={ittsModel}
           voices={indexttsVoices}
+          onRefreshVoices={refreshVoices}
+          onModelActivity={onModelActivity}
+        />
+      </div>
+      <div className={engine === "f5tts" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
+        <F5TtsWorkbench
+          modelId={f5Model}
+          voices={f5ttsVoices}
           onRefreshVoices={refreshVoices}
           onModelActivity={onModelActivity}
         />

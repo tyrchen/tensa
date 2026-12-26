@@ -9,8 +9,14 @@ repository.workspace = true
 rust-version.workspace = true
 publish = false
 
+[[bin]]
+name = "tensa-f5-tts"
+path = "src/main.rs"
+required-features = ["cli"]
+
 [features]
-default = []
+default = ["cli"]
+cli = ["dep:clap", "dep:tensa-data", "dep:tracing-subscriber"]
 cuda = [
     "tensa-ops/cuda",
     "tensa-tensor/cuda",
@@ -22,7 +28,8 @@ cuda = [
 ]
 
 [dependencies]
-clap.workspace = true
+clap = { workspace = true, optional = true }
+dirs.workspace = true
 hound.workspace = true
 pinyin.workspace = true
 rand.workspace = true
@@ -32,13 +39,13 @@ serde_json.workspace = true
 tensa-audio-train.workspace = true
 tensa-autograd.workspace = true
 tensa-core.workspace = true
-tensa-data = { workspace = true, features = ["lance"] }
+tensa-data = { workspace = true, features = ["lance"], optional = true }
 tensa-nn.workspace = true
 tensa-ops.workspace = true
 tensa-optim.workspace = true
 tensa-tensor.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tensa-metal.workspace = true

@@ -17,18 +17,14 @@ use tensa_audio_train::{
     AudioTrainError, DefaultAudioBackend, Result, VOCOS_HOP, VOCOS_NMELS, Vocos24k,
     default_audio_device, utmos::Utmos22, verify, write_wav_24k,
 };
-use tensa_autograd::no_grad;
 use tensa_data::{Dataset, LanceAudioDataset, LanceWriteMode, MultimodalAudioRecord};
 use tensa_f5_tts::{
-    F5Config, F5DiT, F5Tokenizer, LoraConfig, MEL_LOG_FLOOR, SampleProfile, normalize_zh_numbers,
-    vocos_mel_f5,
+    F5Config, F5DiT, F5Tokenizer, LoraConfig, MEL_LOG_FLOOR, TARGET_RMS, TARGET_SR,
+    linear_resample, load_wav_24k_normalized, normalize_ref_text, synthesize_f5_clip, vocos_mel_f5,
 };
 use tensa_optim::{AdamW, Optimizer, ParamGroup, clip_grad_norm};
-use tensa_tensor::{Device, PrimBackend, Tensor};
+use tensa_tensor::{Device, Tensor};
 use tracing::info;
-
-const TARGET_SR: u32 = 24_000;
-const TARGET_RMS: f32 = 0.1;
 
 fn parse_nonzero_usize(s: &str) -> std::result::Result<usize, String> {
     let v: usize = s
@@ -344,104 +340,6 @@ fn run_pack_lance(
         "Packed canonical 24 kHz Lance audio dataset"
     );
     Ok(())
-}
-
-fn linear_resample(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
-    if src_sr == dst_sr || samples.is_empty() {
-        return samples.to_vec();
-    }
-    let ratio = f64::from(src_sr) / f64::from(dst_sr);
-    let out_len = ((samples.len() as f64) / ratio).round().max(1.0) as usize;
-    let last = samples.len() - 1;
-    let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let pos = (i as f64) * ratio;
-        let idx = (pos.floor() as usize).min(last);
-        let nxt = (idx + 1).min(last);
-        let frac = (pos - idx as f64) as f32;
-        out.push(samples[idx] * (1.0 - frac) + samples[nxt] * frac);
-    }
-    out
-}
-
-fn load_wav_24k_normalized(path: &Path) -> Result<(Vec<f32>, f32)> {
-    let (raw, sr) = verify::load_wav_mono(path)?;
-    let wav = linear_resample(&raw, sr, TARGET_SR);
-    let rms = (wav.iter().map(|&v| v * v).sum::<f32>() / wav.len().max(1) as f32).sqrt();
-    let scaled = if rms > 1e-6 && rms < TARGET_RMS {
-        let g = TARGET_RMS / rms;
-        wav.into_iter()
-            .map(|v| (v * g).clamp(-0.99, 0.99))
-            .collect()
-    } else {
-        wav
-    };
-    Ok((scaled, rms))
-}
-
-fn normalize_ref_text(ref_text: &str) -> String {
-    let trimmed = ref_text.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let last = trimmed.chars().last().unwrap_or(' ');
-    if matches!(last, '。' | '，' | '！' | '？' | '.' | ',' | '!' | '?') {
-        format!("{trimmed} ")
-    } else {
-        format!("{trimmed}. ")
-    }
-}
-
-fn compute_total_duration(
-    ref_frames: usize,
-    ref_text_clean: &str,
-    gen_text: &str,
-    speed: f32,
-) -> usize {
-    let ref_norm = normalize_zh_numbers(ref_text_clean);
-    let gen_norm = normalize_zh_numbers(gen_text.trim());
-    let ref_bytes = ref_norm.len().max(1) as f32;
-    let gen_bytes = gen_norm.len().max(1) as f32;
-    let spd = speed.clamp(0.5, 2.0);
-    let gen_frames = ((ref_frames as f32) / ref_bytes * gen_bytes / spd).round() as usize;
-    ref_frames + gen_frames.max(24)
-}
-
-fn synthesize_clip<B: PrimBackend>(
-    dev: &Device<B>,
-    model: &F5DiT<B>,
-    vocos: &Vocos24k<B>,
-    tok: &F5Tokenizer,
-    ref_mel: &Tensor<B>,
-    ref_text_clean: &str,
-    gen_text: &str,
-    steps: usize,
-    use_epss: bool,
-    cfg: f32,
-    sway: f32,
-    speed: f32,
-    seed: u64,
-) -> Result<(Vec<f32>, usize, SampleProfile, f32)> {
-    let ref_frames = ref_mel.dims()[1];
-    let full_text = format!("{ref_text_clean}{}", gen_text.trim());
-    let full_ids = tok.encode(&full_text);
-    let total_dur = compute_total_duration(ref_frames, ref_text_clean, gen_text, speed);
-    let (gen_mel, prof) = model.sample_mel_profiled(
-        ref_mel, &full_ids, total_dur, steps, cfg, sway, use_epss, seed,
-    )?;
-    let t_voc = Instant::now();
-    let wav_var = no_grad(|| vocos.forward(&gen_mel))?;
-    let mut wav = wav_var.data().to_vec_f32()?;
-    let vocos_ms = t_voc.elapsed().as_secs_f32() * 1000.0;
-    let peak = wav.iter().map(|v| v.abs()).fold(0.0_f32, f32::max);
-    if peak > 0.98 {
-        let g = 0.98 / peak;
-        for v in &mut wav {
-            *v *= g;
-        }
-    }
-    let _ = dev;
-    Ok((wav, gen_mel.dims()[1], prof, vocos_ms))
 }
 
 fn run_smoke_test(bench_seq: Option<usize>) -> Result<()> {
@@ -833,7 +731,7 @@ fn run_infer(
     let mut total_wall_s = 0.0_f32;
     for (idx, p) in prompts.iter().enumerate() {
         let ct = Instant::now();
-        let (wav, gen_frames, prof, vocos_ms) = synthesize_clip(
+        let (wav, gen_frames, prof, vocos_ms) = synthesize_f5_clip(
             &dev,
             &model,
             &vocos,
@@ -1247,7 +1145,7 @@ fn run_train_lora(
                 fs::create_dir_all(&eval_dir)?;
                 let mut us = Vec::new();
                 for (pi, pr) in prompts.iter().enumerate() {
-                    let (wav, _, _, _) = synthesize_clip(
+                    let (wav, _, _, _) = synthesize_f5_clip(
                         &dev,
                         &model,
                         &vocos,

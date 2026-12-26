@@ -8099,9 +8099,10 @@ dependencies = [
 
 [[package]]
 name = "tensa-f5-tts"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "clap",
+ "dirs",
  "hound",
  "pinyin",
  "rand 0.9.5",
@@ -8559,9 +8560,11 @@ dependencies = [
  "tempfile",
  "tensa",
  "tensa-ace-music",
+ "tensa-audio-train",
  "tensa-cohere-asr",
  "tensa-core",
  "tensa-embedding-gemma2",
+ "tensa-f5-tts",
  "tensa-fish-realtime",
  "tensa-flux-schnell",
  "tensa-gemma4",
@@ -8573,6 +8576,7 @@ dependencies = [
  "tensa-runtime",
  "tensa-server",
  "tensa-strands-decider",
+ "tensa-tensor",
  "tensa-unlimited-svg",
  "tensa-voxcpm",
  "tensa-wan",
