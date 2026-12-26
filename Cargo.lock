@@ -8638,6 +8638,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-kokoro-cfm"
+version = "0.12.1"
+dependencies = [
+ "clap",
+ "half",
+ "rand 0.9.5",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-audio-train",
+ "tensa-autograd",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-cuda",
+ "tensa-data",
+ "tensa-metal",
+ "tensa-nn",
+ "tensa-ops",
+ "tensa-optim",
+ "tensa-tensor",
+ "thiserror 2.0.21",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "tensa-lm-train"
 version = "0.12.1"
 dependencies = [
