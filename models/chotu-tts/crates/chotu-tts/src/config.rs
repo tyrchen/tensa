@@ -162,6 +162,8 @@ impl PredictorConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VocoderConfig {
+    /// Synthesis head architecture: `"vocos"` (1024-pt zero-buzz iSTFT) or `"dirichlet"` (v0.3 512-pt harmonic).
+    pub head_type: String,
     /// ConvNeXt channel dimension.
     pub dim: usize,
     /// ConvNeXt FFN expansion dimension.
@@ -193,6 +195,7 @@ pub struct VocoderConfig {
 impl Default for VocoderConfig {
     fn default() -> Self {
         Self {
+            head_type: "vocos".to_owned(),
             dim: 384,
             mid_dim: 1024,
             head_mid: 256,

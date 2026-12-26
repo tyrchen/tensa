@@ -236,8 +236,10 @@ pub struct CausalConvNeXtBlockFilm<B: PrimBackend> {
     pub kernel_size: usize,
     /// Dilation factor.
     pub dilation: usize,
-    /// Left causal padding `(kernel_size - 1) * dilation`.
+    /// Left padding.
     pub pad_left: usize,
+    /// Right padding (`0` for causal `"dirichlet"`, `pad_left` for symmetric `"vocos"`).
+    pub pad_right: usize,
     /// Depthwise weights `[kernel_size, dim]`.
     pub dw_weight: Parameter<B>,
     /// Depthwise bias `[dim]`.
@@ -261,13 +263,21 @@ impl<B: PrimBackend> CausalConvNeXtBlockFilm<B> {
         mid_dim: usize,
         kernel_size: usize,
         dilation: usize,
+        symmetric: bool,
     ) -> Result<Self> {
         let bound = (1.0 / kernel_size as f32).sqrt();
+        let total_pad = (kernel_size - 1) * dilation;
+        let (pad_left, pad_right) = if symmetric {
+            (total_pad / 2, total_pad - total_pad / 2)
+        } else {
+            (total_pad, 0)
+        };
         Ok(Self {
             dim,
             kernel_size,
             dilation,
-            pad_left: (kernel_size - 1) * dilation,
+            pad_left,
+            pad_right,
             dw_weight: Parameter::new(Tensor::rand_range(dev, [kernel_size, dim], -bound, bound)?),
             dw_bias: Parameter::new(init::zeros(dev, [dim])?),
             norm: LayerNorm::new(dev, dim, 1e-5)?,
@@ -287,7 +297,7 @@ impl<B: PrimBackend> CausalConvNeXtBlockFilm<B> {
         shift: &Variable<B>,
     ) -> Result<Variable<B>> {
         let t_len = x.dims()[1];
-        let x_pad = x.pad(&[(0, 0), (self.pad_left, 0), (0, 0)], 0.0)?;
+        let x_pad = x.pad(&[(0, 0), (self.pad_left, self.pad_right), (0, 0)], 0.0)?;
         let dw_w = self.dw_weight.var();
         let mut acc: Option<Variable<B>> = None;
         for j in 0..self.kernel_size {
@@ -340,11 +350,14 @@ pub struct ChotuV03Vocoder<B: PrimBackend> {
     pub out_norm: LayerNorm<B>,
     /// Pre-head projection (`dim -> head_mid`).
     pub head0: Linear<B>,
-    /// Complex spectral filter & noise head (`head_mid -> 3 * 257`).
+    /// Complex spectral filter & noise head (`head_mid -> 3 * 257` for `"dirichlet"`, or
+    /// `head_mid -> 2 * 513` log-mag residual + phase for `"vocos"`).
     pub head2: Linear<B>,
-    /// Glottal spectral tilt head (`dim -> 1`).
+    /// Cumulative F0 harmonic phase projection (`8 -> dim`, used in `"vocos"`).
+    pub phase_proj: Linear<B>,
+    /// Glottal spectral tilt head (`dim -> 1`, used in `"dirichlet"`).
     pub tilt_head: Linear<B>,
-    /// Creak excitation gain head (`head_mid -> 1`).
+    /// Creak excitation gain head (`head_mid -> 1`, used in `"dirichlet"`).
     pub creak_head: Linear<B>,
     /// Learnable minimum-phase scale scalar `[1]`.
     pub min_phase_scale: Parameter<B>,
@@ -361,6 +374,12 @@ pub struct ChotuV03Vocoder<B: PrimBackend> {
     noise_im: Tensor<B>,
     creak_re: Tensor<B>,
     creak_im: Tensor<B>,
+    // 1024-pt Vocos iSTFT buffers (`n_fft=1024, hop=300, n_bins=513`)
+    phi_1024: Tensor<B>,
+    idft1024_re: Tensor<B>,
+    idft1024_im: Tensor<B>,
+    hann_1024: Tensor<B>,
+    cola1024_inv: Tensor<B>,
 }
 
 impl<B: PrimBackend> ChotuV03Vocoder<B> {
@@ -382,6 +401,7 @@ impl<B: PrimBackend> ChotuV03Vocoder<B> {
             )?));
         }
         let stem_bias = Parameter::new(init::zeros(dev, [cfg.dim])?);
+        let symmetric = cfg.head_type == "vocos";
         let mut blocks = Vec::with_capacity(cfg.dilations.len());
         for &d in &cfg.dilations {
             blocks.push(CausalConvNeXtBlockFilm::new(
@@ -390,6 +410,7 @@ impl<B: PrimBackend> ChotuV03Vocoder<B> {
                 cfg.mid_dim,
                 7,
                 d,
+                symmetric,
             )?);
         }
 
@@ -415,6 +436,33 @@ impl<B: PrimBackend> ChotuV03Vocoder<B> {
             &idft_im_v,
         );
 
+        let is_vocos = cfg.head_type == "vocos";
+        let head2_out = if is_vocos { 2 * 513 } else { 3 * N_BINS };
+
+        // 1024-pt Vocos iSTFT tables (`n_fft=1024, hop=300, PAD_LEFT=362`)
+        let phi_1024_v: Vec<f32> = make_mel_basis(513, cfg.n_mcep, FS)
+            .into_iter()
+            .map(|v| v as f32)
+            .collect();
+        let (_, _, idft1024_re_v, idft1024_im_v) = make_dft_tables(1024);
+        let hann_1024_v: Vec<f32> = (0..1024)
+            .map(|n| 0.5 * (1.0 - (2.0 * PI * n as f64 / 1024.0).cos()) as f32)
+            .collect();
+        // Exact centered COLA denominator for hop=300, pad_left=362:
+        // sum_{k} hann[r + 362 - 300*k]^2 over all valid indices in [0, 1024)
+        let mut cola1024_inv_v = vec![0.0_f32; HOP_80HZ];
+        for (r, slot) in cola1024_inv_v.iter_mut().enumerate() {
+            let mut sum_sq = 0.0_f32;
+            for shift in [-600_isize, -300, 0, 300, 600] {
+                let pos = r as isize + 362 + shift;
+                if (0..1024).contains(&pos) {
+                    let wv = hann_1024_v[pos as usize];
+                    sum_sq += wv * wv;
+                }
+            }
+            *slot = 1.0 / sum_sq.max(1e-6);
+        }
+
         Ok(Self {
             stem_taps,
             stem_bias,
@@ -424,7 +472,8 @@ impl<B: PrimBackend> ChotuV03Vocoder<B> {
             blocks,
             out_norm: LayerNorm::new(dev, cfg.dim, 1e-5)?,
             head0: Linear::new(dev, cfg.dim, cfg.head_mid, true)?,
-            head2: Linear::new(dev, cfg.head_mid, 3 * N_BINS, true)?,
+            head2: Linear::new(dev, cfg.head_mid, head2_out, true)?,
+            phase_proj: Linear::new(dev, 8, cfg.dim, true)?,
             tilt_head: Linear::new(dev, cfg.dim, 1, true)?,
             creak_head: Linear::new(dev, cfg.head_mid, 1, true)?,
             min_phase_scale: Parameter::new(Tensor::from_slice_f32(dev, &[0.5], [1])?),
@@ -440,6 +489,11 @@ impl<B: PrimBackend> ChotuV03Vocoder<B> {
             noise_im: Tensor::from_slice_f32(dev, &noise_im_v, [cfg.noise_frames, N_BINS])?,
             creak_re: Tensor::from_slice_f32(dev, &creak_re_v, [cfg.noise_frames, N_BINS])?,
             creak_im: Tensor::from_slice_f32(dev, &creak_im_v, [cfg.noise_frames, N_BINS])?,
+            phi_1024: Tensor::from_slice_f32(dev, &phi_1024_v, [cfg.n_mcep, 513])?,
+            idft1024_re: Tensor::from_slice_f32(dev, &idft1024_re_v, [513, 1024])?,
+            idft1024_im: Tensor::from_slice_f32(dev, &idft1024_im_v, [513, 1024])?,
+            hann_1024: Tensor::from_slice_f32(dev, &hann_1024_v, [1, 1, 1024])?,
+            cola1024_inv: Tensor::from_slice_f32(dev, &cola1024_inv_v, [1, 1, HOP_80HZ])?,
             cfg,
         })
     }
@@ -492,6 +546,40 @@ impl<B: PrimBackend> ChotuV03Vocoder<B> {
         }
         let mut h = self.stem_norm.forward(&h_acc.unwrap_or(feat))?;
 
+        if self.cfg.head_type == "vocos" {
+            // Exact cumulative F0 harmonic phase clock [B, T, 8] (h = 1..4 sin/cos, gated by voicing)
+            // breaks ConvNeXt translation invariance across sustained vowels without pulse-train buzz.
+            let two_pi = 2.0_f32 * std::f32::consts::PI;
+            let f0_s = log_f0.clamp(3.85, 6.2)?.exp()?; // [B, T]
+            let dphi = f0_s.mul_scalar((two_pi / FS as f32) * HOP_80HZ as f32)?; // [B, T]
+            let mut tril_v = vec![0.0_f32; t_syn * t_syn];
+            for t in 1..t_syn {
+                for i in 0..t {
+                    tril_v[i * t_syn + t] = 1.0;
+                }
+            }
+            let tril = Variable::constant(Tensor::from_slice_f32(dev, &tril_v, [t_syn, t_syn])?);
+            let p1 = dphi.matmul(&tril)?.unsqueeze(-1)?; // [B, T, 1]
+            let p2 = p1.mul_scalar(2.0)?;
+            let p3 = p1.mul_scalar(3.0)?;
+            let p4 = p1.mul_scalar(4.0)?;
+            let phase_feats = Variable::cat(
+                &[
+                    &p1.sin()?,
+                    &p1.cos()?,
+                    &p2.sin()?,
+                    &p2.cos()?,
+                    &p3.sin()?,
+                    &p3.cos()?,
+                    &p4.sin()?,
+                    &p4.cos()?,
+                ],
+                -1,
+            )?
+            .mul(&v_c.unsqueeze(-1)?)?;
+            h = h.add(&self.phase_proj.forward(&phase_feats)?)?;
+        }
+
         let film_h = self.voc_film_0.forward(dec_spk)?.silu()?;
         let film = self.voc_film_2.forward(&film_h)?.reshape([
             bsz,
@@ -512,8 +600,55 @@ impl<B: PrimBackend> ChotuV03Vocoder<B> {
         }
 
         let h_norm = self.out_norm.forward(&h)?;
-        let raw_r = self.tilt_head.forward(&h_norm)?;
         let h48 = self.head0.forward(&h_norm)?.gelu()?;
+
+        if self.cfg.head_type == "vocos" {
+            // Zero-buzz Vocos-iSTFT-1024 synthesis head (n_fft=1024, hop=300, 23.4 Hz bin res).
+            // Predicts log-magnitude residual on top of exact MCEP spectral envelope + free phase.
+            let raw = self.head2.forward(&h48)?; // [B, T, 1026]
+            let mag_delta = raw.narrow(-1, 0, 513)?;
+            let phase_raw = raw.narrow(-1, 513, 513)?;
+
+            let phi_1024 = Variable::constant(self.phi_1024.clone());
+            let base_log_env = mcep.matmul(&phi_1024)?; // [B, T, 513]
+            let gate = mcep
+                .narrow(-1, 0, 1)?
+                .sub_scalar(self.cfg.silence_gate_thresh)?
+                .mul_scalar(self.cfg.silence_gate_slope)?
+                .sigmoid()?;
+            let mag = base_log_env
+                .add_scalar(2.975)?
+                .add(&mag_delta)?
+                .clamp(-12.0, 6.0)?
+                .exp()?
+                .mul(&gate)?;
+            let y_re = mag.mul(&phase_raw.cos()?)?;
+            let y_im = mag.mul(&phase_raw.sin()?)?;
+
+            let idft_re = Variable::constant(self.idft1024_re.clone());
+            let idft_im = Variable::constant(self.idft1024_im.clone());
+            let hann = Variable::constant(self.hann_1024.clone());
+            let frames = y_re
+                .matmul(&idft_re)?
+                .sub(&y_im.matmul(&idft_im)?)?
+                .mul(&hann)?; // [B, T, 1024]
+
+            // Exact centered 5-frame Hann COLA overlap-add aligned with extract_80hz_features (PAD_LEFT=362)
+            let yf_pad = frames.pad(&[(0, 0), (2, 2), (0, 0)], 0.0)?; // [B, T+4, 1024]
+            let z176 = Variable::constant(init::zeros(dev, [bsz, t_syn, 176])?);
+            let s_m2 = yf_pad.narrow(1, 0, t_syn)?.narrow(2, 962, 62)?;
+            let s_p2 = yf_pad.narrow(1, 4, t_syn)?.narrow(2, 0, 62)?;
+            let outer = Variable::cat(&[&s_m2, &z176, &s_p2], 2)?;
+            let s_m1 = yf_pad.narrow(1, 1, t_syn)?.narrow(2, 662, HOP_80HZ)?;
+            let s_0 = yf_pad.narrow(1, 2, t_syn)?.narrow(2, 362, HOP_80HZ)?;
+            let s_p1 = yf_pad.narrow(1, 3, t_syn)?.narrow(2, 62, HOP_80HZ)?;
+            let summed = s_m1.add(&s_0)?.add(&s_p1)?.add(&outer)?;
+            let inv_cola = Variable::constant(self.cola1024_inv.clone());
+            let out = summed.mul(&inv_cola)?.reshape([bsz, t_syn * HOP_80HZ])?;
+            return Ok(out.clamp(-0.99, 0.99)?);
+        }
+
+        let raw_r = self.tilt_head.forward(&h_norm)?;
 
         // Harmonic glottal pulse train with cumulative phase via strict lower-triangular matmul
         let two_pi = 2.0_f32 * std::f32::consts::PI;
@@ -685,13 +820,18 @@ impl<B: PrimBackend> Module<B> for ChotuV03Vocoder<B> {
             .named_parameters(&join_prefix(prefix, "head0"), out);
         self.head2
             .named_parameters(&join_prefix(prefix, "head2"), out);
-        self.tilt_head
-            .named_parameters(&join_prefix(prefix, "tilt_head"), out);
-        self.creak_head
-            .named_parameters(&join_prefix(prefix, "creak_head"), out);
-        out.insert(
-            join_prefix(prefix, "min_phase_scale"),
-            self.min_phase_scale.clone(),
-        );
+        if self.cfg.head_type == "vocos" {
+            self.phase_proj
+                .named_parameters(&join_prefix(prefix, "phase_proj"), out);
+        } else {
+            self.tilt_head
+                .named_parameters(&join_prefix(prefix, "tilt_head"), out);
+            self.creak_head
+                .named_parameters(&join_prefix(prefix, "creak_head"), out);
+            out.insert(
+                join_prefix(prefix, "min_phase_scale"),
+                self.min_phase_scale.clone(),
+            );
+        }
     }
 }
