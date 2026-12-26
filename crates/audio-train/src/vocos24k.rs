@@ -555,14 +555,55 @@ impl<B: PrimBackend> Module<B> for Vocos24k<B> {
     }
 
     fn load_buffers(&self, prefix: &str, state: &StateDict<B>) -> tensa_nn::Result<()> {
-        if let Some(t) = state.get(&join_prefix(prefix, "mel_fb")) {
-            *self.mel_fb.lock().unwrap_or_else(PoisonError::into_inner) = t.clone();
-        }
-        if let Some(t) = state.get(&join_prefix(prefix, "mel_win")) {
-            *self.mel_win.lock().unwrap_or_else(PoisonError::into_inner) = t.clone();
-        }
-        if let Some(t) = state.get(&join_prefix(prefix, "istft_win")) {
+        let new_fb = if let Some(t) = state.get(&join_prefix(prefix, "mel_fb")) {
+            if t.dims() != [VOCOS_NBINS, VOCOS_NMELS] {
+                return Err(tensa_nn::NnError::InvalidModule(format!(
+                    "Vocos24k mel_fb shape mismatch: expected [{VOCOS_NBINS}, {VOCOS_NMELS}], got \
+                     {:?}",
+                    t.dims()
+                )));
+            }
+            Some(t.clone())
+        } else {
+            None
+        };
+        let new_mel_win = if let Some(t) = state.get(&join_prefix(prefix, "mel_win")) {
+            if t.dims() != [1, 1, VOCOS_NFFT] {
+                return Err(tensa_nn::NnError::InvalidModule(format!(
+                    "Vocos24k mel_win shape mismatch: expected [1, 1, {VOCOS_NFFT}], got {:?}",
+                    t.dims()
+                )));
+            }
+            Some(t.clone())
+        } else {
+            None
+        };
+        let new_istft = if let Some(t) = state.get(&join_prefix(prefix, "istft_win")) {
+            if t.dims() != [1, 1, VOCOS_NFFT] {
+                return Err(tensa_nn::NnError::InvalidModule(format!(
+                    "Vocos24k istft_win shape mismatch: expected [1, 1, {VOCOS_NFFT}], got {:?}",
+                    t.dims()
+                )));
+            }
             let v = t.to_vec_f32()?;
+            if v.len() != VOCOS_NFFT {
+                return Err(tensa_nn::NnError::InvalidModule(format!(
+                    "Vocos24k istft_win length mismatch: expected {VOCOS_NFFT}, got {}",
+                    v.len()
+                )));
+            }
+            Some((t.clone(), v))
+        } else {
+            None
+        };
+
+        if let Some(t) = new_fb {
+            *self.mel_fb.lock().unwrap_or_else(PoisonError::into_inner) = t;
+        }
+        if let Some(t) = new_mel_win {
+            *self.mel_win.lock().unwrap_or_else(PoisonError::into_inner) = t;
+        }
+        if let Some((t, v)) = new_istft {
             *self
                 .istft_win_host
                 .lock()
@@ -570,7 +611,7 @@ impl<B: PrimBackend> Module<B> for Vocos24k<B> {
             *self
                 .istft_win
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner) = t.clone();
+                .unwrap_or_else(PoisonError::into_inner) = t;
         }
         Ok(())
     }
@@ -759,5 +800,24 @@ mod tests {
         assert!((max_d - 0.0005).abs() < 1e-6);
         assert!((mae - 0.00025).abs() < 1e-6);
         assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn test_should_reject_malformed_native_checkpoint_buffers() {
+        let dev = Device::new(Arc::new(CpuContext::new())).unwrap();
+        let vocos = Vocos24k::new(&dev).unwrap();
+        let mut state = vocos.state_dict();
+        state.insert(
+            "istft_win".to_owned(),
+            Tensor::ones(&dev, [1, 1, 1], tensa_core::DType::F32).unwrap(),
+        );
+        assert!(vocos.load_state_dict(&state, true).is_err());
+
+        // Existing valid buffers remain intact and usable after rejected load.
+        let mel_in = Variable::constant(
+            Tensor::zeros(&dev, [1, 3, VOCOS_NMELS], tensa_core::DType::F32).unwrap(),
+        );
+        let out = vocos.forward(&mel_in).unwrap();
+        assert_eq!(out.dims(), &[1, 512]);
     }
 }

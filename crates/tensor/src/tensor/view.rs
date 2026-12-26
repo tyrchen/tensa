@@ -372,11 +372,17 @@ impl<B: PrimBackend> Tensor<B> {
                 ax_cursor += t_ax;
                 continue;
             }
-            let src_c = if t.dtype == DType::F32 {
+            let mut src_c = if t.dtype == DType::F32 {
                 t.contiguous()?
             } else {
                 t.to_dtype(DType::F32)?.contiguous()?
             };
+            if !first.device.same_backend(&src_c.device) {
+                let host = src_c.to_vec_f32()?;
+                src_c = Self::from_slice_f32(&first.device, &host, src_c.dims())?;
+            } else if !first.device.same_queue(&src_c.device) {
+                src_c.device.flush()?;
+            }
             let idx_v: Vec<i32> = (ax_cursor..ax_cursor + t_ax).map(|i| i as i32).collect();
             let idx = Self::from_slice_i32(&first.device, &idx_v, [t_ax])?;
             first.device.enqueue(QueuedPrim::ScatterAdd {

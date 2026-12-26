@@ -85,6 +85,18 @@ impl<B: PrimBackend> Device<B> {
         })
     }
 
+    /// Returns whether `self` and `other` share the same underlying lazy command queue.
+    #[must_use]
+    pub(crate) fn same_queue(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.queue, &other.queue)
+    }
+
+    /// Returns whether `self` and `other` wrap the same backend instance.
+    #[must_use]
+    pub(crate) fn same_backend(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.backend, &other.backend)
+    }
+
     /// Commits and waits for all queued GPU operations on this device, releasing pinned temporary
     /// buffers back to the [`CachingAllocator`]. No-op on CPU or when the queue is empty.
     ///

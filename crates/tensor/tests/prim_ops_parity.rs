@@ -558,8 +558,19 @@ fn test_should_cat_and_pad_zero_sync_across_axes_and_special_values() -> Result<
 
     #[cfg(target_os = "macos")]
     {
-        let metal_dev = Device::new(Arc::new(tensa_metal::MetalContext::new()?))?;
+        let metal_ctx = Arc::new(tensa_metal::MetalContext::new()?);
+        let metal_dev = Device::new(Arc::clone(&metal_ctx))?;
         check_on(&metal_dev)?;
+
+        // Cross-queue cat on the same Metal backend must flush the second device's lazy queue.
+        let metal_dev2 = Device::new(Arc::clone(&metal_ctx))?;
+        let t1 = Tensor::full(&metal_dev, [2, 3], 1.5)?;
+        let t2 = Tensor::full(&metal_dev2, [2, 2], 4.25)?;
+        let merged = Tensor::cat(&[&t1, &t2], 1)?;
+        assert_eq!(
+            merged.to_vec_f32()?,
+            vec![1.5, 1.5, 1.5, 4.25, 4.25, 1.5, 1.5, 1.5, 4.25, 4.25]
+        );
     }
     Ok(())
 }
