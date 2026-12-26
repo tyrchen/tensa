@@ -264,15 +264,24 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Publish the 21 core platform crates (including the pure-host `tensa-server` kernel)
-# in strict topological order (`clade:RFC-157`). Consolidated `tensa-*` model family crates
-# can be added selectively on demand without coupling `tensa-server` to any model engine.
+# Publish all 37 public tensa crates (21 platform + 16 consolidated model crates)
+# in strict topological order (`clade:RFC-157`).
 crates = [
+    # Foundation & core compute
     "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
-    "tensa-metal", "tensa-runtime", "tensa-ops", "tensa-qwen3", "tensa-qwen3-asr",
+    "tensa-metal", "tensa-runtime", "tensa-ops",
+    # Tensor, autograd, training, facade & pure-host server
     "tensa-tensor", "tensa-autograd", "tensa-nn", "tensa-graph",
     "tensa-optim", "tensa-import", "tensa-audio-train", "tensa-vision-train",
     "tensa-lm-train", "tensa", "tensa-server",
+    # Shared model backbones & isolated FFI wrappers
+    "tensa-qwen3", "tensa-qwen3-asr",
+    "tensa-qwen4-backend", "tensa-gemma4-backbone", "tensa-voxcpm-au-timepitch",
+    # Consolidated tensa-* model family engines
+    "tensa-qwen4", "tensa-gemma4", "tensa-strands-decider", "tensa-embedding-gemma2",
+    "tensa-fish-realtime", "tensa-cohere-asr", "tensa-voxcpm", "tensa-index-tts",
+    "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
+    "tensa-unlimited-svg",
 ]
 
 metadata = json.loads(subprocess.check_output(
