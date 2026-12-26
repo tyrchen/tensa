@@ -17,6 +17,21 @@ pub const TARGET_SR: u32 = 24_000;
 /// Target reference RMS floor matching `SWivid/F5-TTS` (`target_rms = 0.1`).
 pub const TARGET_RMS: f32 = 0.1;
 
+/// Minimum allowed input reference WAV sample rate in Hz (guards against OOM upsampling bombs).
+pub const MIN_REF_SAMPLE_RATE: u32 = 8_000;
+
+/// Maximum allowed input reference WAV sample rate in Hz.
+pub const MAX_REF_SAMPLE_RATE: u32 = 192_000;
+
+/// Maximum allowed channel count for reference WAV uploads.
+pub const MAX_REF_CHANNELS: usize = 8;
+
+/// Maximum allowed reference WAV duration in seconds (`60 s` = `1_440_000` samples at 24 kHz).
+pub const MAX_REF_DURATION_SECS: usize = 60;
+
+/// Maximum resampled mono sample count at [`TARGET_SR`].
+pub const MAX_REF_OUTPUT_SAMPLES: usize = (TARGET_SR as usize) * MAX_REF_DURATION_SECS;
+
 /// Linearly resamples mono audio from `src_sr` to `dst_sr`.
 #[must_use]
 pub fn linear_resample(samples: &[f32], src_sr: u32, dst_sr: u32) -> Vec<f32> {
@@ -78,14 +93,32 @@ pub fn decode_wav_bytes_24k_normalized(bytes: &[u8]) -> Result<(Vec<f32>, f32)> 
         .map_err(|e| AudioTrainError::InvalidArg(format!("invalid WAV payload: {e}")))?;
     let spec = reader.spec();
     let channels = usize::from(spec.channels);
-    if channels == 0 || spec.sample_rate == 0 {
-        return Err(AudioTrainError::InvalidArg(
-            "WAV header has zero channels or zero sample rate".into(),
-        ));
+    if channels == 0 || channels > MAX_REF_CHANNELS {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "unsupported WAV channel count: {channels} (expected 1..={MAX_REF_CHANNELS})"
+        )));
     }
+    if !(MIN_REF_SAMPLE_RATE..=MAX_REF_SAMPLE_RATE).contains(&spec.sample_rate) {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "unsupported WAV sample rate: {} Hz (expected \
+             {MIN_REF_SAMPLE_RATE}..={MAX_REF_SAMPLE_RATE} Hz)",
+            spec.sample_rate
+        )));
+    }
+    let declared_frames = reader.duration() as usize;
+    let max_input_frames = (spec.sample_rate as usize).saturating_mul(MAX_REF_DURATION_SECS);
+    if declared_frames > max_input_frames {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "reference WAV exceeds maximum duration ({MAX_REF_DURATION_SECS}s)"
+        )));
+    }
+    let max_raw_samples = max_input_frames
+        .saturating_mul(channels)
+        .saturating_add(channels);
     let interleaved: Vec<f32> = match spec.sample_format {
         hound::SampleFormat::Float => reader
             .into_samples::<f32>()
+            .take(max_raw_samples)
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(|e| AudioTrainError::InvalidArg(format!("corrupt float WAV samples: {e}")))?,
         hound::SampleFormat::Int => {
@@ -98,6 +131,7 @@ pub fn decode_wav_bytes_24k_normalized(bytes: &[u8]) -> Result<(Vec<f32>, f32)> 
             let scale = (1_u64 << (bits - 1)) as f32;
             reader
                 .into_samples::<i32>()
+                .take(max_raw_samples)
                 .map(|r| r.map(|s| (s as f32) / scale))
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(|e| AudioTrainError::InvalidArg(format!("corrupt int WAV samples: {e}")))?
@@ -107,6 +141,20 @@ pub fn decode_wav_bytes_24k_normalized(bytes: &[u8]) -> Result<(Vec<f32>, f32)> 
         return Err(AudioTrainError::InvalidArg(
             "WAV payload contains zero audio frames".into(),
         ));
+    }
+    let mono_frames = interleaved.len() / channels;
+    if mono_frames > max_input_frames {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "reference WAV exceeds maximum duration ({MAX_REF_DURATION_SECS}s)"
+        )));
+    }
+    let est_out_len = ((mono_frames as f64) * f64::from(TARGET_SR) / f64::from(spec.sample_rate))
+        .round()
+        .max(1.0) as usize;
+    if est_out_len > MAX_REF_OUTPUT_SAMPLES {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "resampled reference WAV exceeds maximum length ({MAX_REF_OUTPUT_SAMPLES} samples)"
+        )));
     }
     let mono: Vec<f32> = if channels == 1 {
         interleaved
@@ -246,6 +294,26 @@ mod tests {
         assert_eq!(decoded.len(), samples.len());
         assert!(rms > 0.1);
         assert!(decode_wav_bytes_24k_normalized(b"not a wav").is_err());
+
+        // Guard against 1 Hz upsampling OOM bomb: rejected before resampling allocation.
+        let mut bomb = Vec::new();
+        {
+            let mut w = hound::WavWriter::new(
+                Cursor::new(&mut bomb),
+                hound::WavSpec {
+                    channels: 1,
+                    sample_rate: 1,
+                    bits_per_sample: 16,
+                    sample_format: hound::SampleFormat::Int,
+                },
+            )
+            .expect("writer");
+            for _ in 0..1024 {
+                w.write_sample(0_i16).expect("sample");
+            }
+            w.finalize().expect("finalize");
+        }
+        assert!(decode_wav_bytes_24k_normalized(&bomb).is_err());
         Ok(())
     }
 }

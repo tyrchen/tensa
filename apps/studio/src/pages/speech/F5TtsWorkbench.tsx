@@ -102,9 +102,11 @@ export function F5TtsWorkbench({
   const inlineRefInputRef = useRef<HTMLInputElement | null>(null);
   const newRefInputRef = useRef<HTMLInputElement | null>(null);
   const newLoraInputRef = useRef<HTMLInputElement | null>(null);
+  const hasAutoSelectedRef = useRef(false);
 
   useEffect(() => {
-    if (!selectedVoice && voices.length > 0) {
+    if (!hasAutoSelectedRef.current && voices.length > 0) {
+      hasAutoSelectedRef.current = true;
       setSelectedVoice(voices[0].name);
     } else if (selectedVoice && !voices.some((v) => v.name === selectedVoice)) {
       setSelectedVoice(voices[0]?.name ?? "");

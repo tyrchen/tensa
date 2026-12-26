@@ -1810,7 +1810,8 @@ struct PresetVoiceDto {
 
 /// `GET /v1/audio/voices` — list built-in presets and saved cloned voice profiles in parallel
 /// without blocking Tokio worker threads.
-async fn handle_list_voices() -> impl IntoResponse {
+async fn handle_list_voices(State(state): State<TensaServerState>) -> impl IntoResponse {
+    let _ = &state;
     let presets: Vec<PresetVoiceDto> = BUILTIN_PRESETS
         .iter()
         .map(|p| PresetVoiceDto {
@@ -1834,7 +1835,7 @@ async fn handle_list_voices() -> impl IntoResponse {
     #[cfg(not(feature = "indextts"))]
     let indextts_fut = async { Vec::<serde_json::Value>::new() };
     #[cfg(feature = "f5tts")]
-    let f5tts_fut = crate::f5tts::list_f5tts_voices();
+    let f5tts_fut = crate::f5tts::list_f5tts_voices(&state);
     #[cfg(not(feature = "f5tts"))]
     let f5tts_fut = async { Vec::<serde_json::Value>::new() };
 

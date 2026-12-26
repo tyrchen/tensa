@@ -19,7 +19,7 @@ use std::{
 
 use axum::{
     Json,
-    extract::Path as AxumPath,
+    extract::{Path as AxumPath, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -37,7 +37,18 @@ use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
     RuntimeError,
 };
-use tensa_server::routes::api_error;
+use tensa_server::{TensaServerState, routes::api_error};
+
+/// Configured F5-TTS voice profile library directory stored in [`TensaServerState`] extensions so
+/// both synthesis and `/v1/audio/f5tts/voices` routes share the exact same store root.
+#[derive(Debug, Clone)]
+pub struct F5VoiceStoreConfig(pub PathBuf);
+
+fn resolve_voices_dir(state: &TensaServerState) -> PathBuf {
+    state
+        .extension::<F5VoiceStoreConfig>()
+        .map_or_else(F5VoiceStore::default_dir, |cfg| cfg.0.clone())
+}
 use tensa_tensor::{Device, Tensor};
 use tokio::sync::{mpsc, oneshot};
 
@@ -384,13 +395,14 @@ impl LoadedF5Tts {
                 let mut active_lora_key = init_lora
                     .as_ref()
                     .map(|(p, r, a)| lora_cache_key(p, *r, *a));
-                let mut model = match load_model(init_lora.as_ref()) {
-                    Ok(m) => m,
-                    Err(err) => {
-                        let _ = ready_tx.send(Err(err));
-                        return;
-                    }
-                };
+                let mut model: Option<F5DiT<tensa::DefaultBackend>> =
+                    match load_model(init_lora.as_ref()) {
+                        Ok(m) => Some(m),
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
                 let after = backend.current_allocated_bytes() as u64;
                 let mem = after.saturating_sub(before).max(estimated_floor_bytes);
                 if ready_tx.send(Ok(mem)).is_err() {
@@ -416,28 +428,18 @@ impl LoadedF5Tts {
                                     .lora
                                     .as_ref()
                                     .map(|(p, r, a)| lora_cache_key(p, *r, *a));
-                                if desired_key != active_lora_key {
-                                    // Drop old BF16 weights before loading next LoRA variant.
-                                    let dummy = F5DiT::new(
-                                        &dev,
-                                        F5Config {
-                                            dim: 16,
-                                            depth: 0,
-                                            heads: 1,
-                                            dim_head: 16,
-                                            ff_mult: 1,
-                                            text_dim: 16,
-                                            conv_layers: 0,
-                                            text_num_embeds: 4,
-                                            mel_dim: 8,
-                                        },
-                                        LoraConfig::default(),
-                                    )
-                                    .map_err(|e| e.to_string())?;
-                                    drop(std::mem::replace(&mut model, dummy));
-                                    model = load_model(job.lora.as_ref())?;
+                                if model.is_none() || desired_key != active_lora_key {
+                                    // Drop old BF16 weights and invalidate active key before loading
+                                    // the next LoRA variant so a failed load never poisons future calls.
+                                    model = None;
+                                    active_lora_key = None;
+                                    let loaded = load_model(job.lora.as_ref())?;
+                                    model = Some(loaded);
                                     active_lora_key = desired_key;
                                 }
+                                let active_model = model
+                                    .as_ref()
+                                    .ok_or_else(|| "F5-TTS model is not loaded".to_owned())?;
 
                                 let ref_mel = match &cached_ref {
                                     Some((h, t)) if *h == job.ref_hash => t.clone(),
@@ -458,7 +460,7 @@ impl LoadedF5Tts {
                                 let ref_text_clean = normalize_ref_text(&job.ref_text);
                                 let (wav, _frames, prof, _vocos_ms) = synthesize_f5_clip(
                                     &dev,
-                                    &model,
+                                    active_model,
                                     &vocos,
                                     &tok,
                                     &ref_mel,
@@ -759,10 +761,11 @@ pub async fn synthesize_f5tts(
     })
 }
 
-/// Lists saved F5-TTS voice profiles without blocking Tokio worker threads.
-pub async fn list_f5tts_voices() -> Vec<F5VoiceMeta> {
-    tokio::task::spawn_blocking(|| {
-        F5VoiceStore::open(F5VoiceStore::default_dir())
+/// Lists saved F5-TTS voice profiles from the configured store without blocking Tokio workers.
+pub async fn list_f5tts_voices(state: &TensaServerState) -> Vec<F5VoiceMeta> {
+    let root = resolve_voices_dir(state);
+    tokio::task::spawn_blocking(move || {
+        F5VoiceStore::open(root)
             .and_then(|s| s.list())
             .unwrap_or_default()
     })
@@ -771,8 +774,8 @@ pub async fn list_f5tts_voices() -> Vec<F5VoiceMeta> {
 }
 
 /// `GET /v1/audio/f5tts/voices` — list saved F5-TTS voice profiles.
-pub async fn handle_list_f5tts_voices() -> impl IntoResponse {
-    let voices = list_f5tts_voices().await;
+pub async fn handle_list_f5tts_voices(State(state): State<TensaServerState>) -> impl IntoResponse {
+    let voices = list_f5tts_voices(&state).await;
     Json(serde_json::json!({ "voices": voices }))
 }
 
@@ -835,8 +838,11 @@ fn decode_b64_capped(raw: &str, max_bytes: usize, label: &str) -> Result<Vec<u8>
 
 /// `POST /v1/audio/f5tts/voices` — save a reusable F5-TTS voice profile (reference WAV +
 /// transcript + optional LoRA `.safetensors` adapter).
-pub async fn handle_save_f5tts_voice(Json(req): Json<SaveF5VoiceRequest>) -> Response {
-    save_f5tts_voice_in_dir(F5VoiceStore::default_dir(), req).await
+pub async fn handle_save_f5tts_voice(
+    State(state): State<TensaServerState>,
+    Json(req): Json<SaveF5VoiceRequest>,
+) -> Response {
+    save_f5tts_voice_in_dir(resolve_voices_dir(&state), req).await
 }
 
 async fn save_f5tts_voice_in_dir(root: PathBuf, req: SaveF5VoiceRequest) -> Response {
@@ -897,8 +903,11 @@ async fn save_f5tts_voice_in_dir(root: PathBuf, req: SaveF5VoiceRequest) -> Resp
 }
 
 /// `GET /v1/audio/f5tts/voices/{name}/audio` — stream the saved 24 kHz reference WAV for preview.
-pub async fn handle_get_f5tts_voice_audio(AxumPath(raw_name): AxumPath<String>) -> Response {
-    get_f5tts_voice_audio_in_dir(F5VoiceStore::default_dir(), raw_name).await
+pub async fn handle_get_f5tts_voice_audio(
+    State(state): State<TensaServerState>,
+    AxumPath(raw_name): AxumPath<String>,
+) -> Response {
+    get_f5tts_voice_audio_in_dir(resolve_voices_dir(&state), raw_name).await
 }
 
 async fn get_f5tts_voice_audio_in_dir(root: PathBuf, raw_name: String) -> Response {
@@ -930,8 +939,11 @@ async fn get_f5tts_voice_audio_in_dir(root: PathBuf, raw_name: String) -> Respon
 
 /// `DELETE /v1/audio/f5tts/voices/{name}` — atomically delete an F5-TTS voice profile and its
 /// LoRA weights.
-pub async fn handle_delete_f5tts_voice(AxumPath(raw_name): AxumPath<String>) -> Response {
-    delete_f5tts_voice_in_dir(F5VoiceStore::default_dir(), raw_name).await
+pub async fn handle_delete_f5tts_voice(
+    State(state): State<TensaServerState>,
+    AxumPath(raw_name): AxumPath<String>,
+) -> Response {
+    delete_f5tts_voice_in_dir(resolve_voices_dir(&state), raw_name).await
 }
 
 async fn delete_f5tts_voice_in_dir(root: PathBuf, raw_name: String) -> Response {

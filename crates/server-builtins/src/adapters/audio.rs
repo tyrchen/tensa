@@ -232,12 +232,18 @@ impl F5Tts {
             .lora
             .clone()
             .map(|p| (p, self.lora_rank, self.lora_alpha));
+        let voices_dir = self
+            .voices_dir
+            .clone()
+            .unwrap_or_else(tensa_f5_tts::F5VoiceStore::default_dir);
+        ctx.server_state
+            .insert_extension(crate::f5tts::F5VoiceStoreConfig(voices_dir.clone()));
         let loader = crate::f5tts::F5TtsLoader::new(
             ctx.backend.device(),
             self.source.dir.clone(),
             self.vocos_path.clone(),
             default_lora,
-            self.voices_dir.clone(),
+            Some(voices_dir),
         );
         let mut reg =
             self.source
