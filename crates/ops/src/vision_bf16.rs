@@ -6,7 +6,9 @@
 //! FP32 normalization, attention, and residual accumulation.
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, BackendError, DeviceBuffer, KernelEncoder, Result};
+use tensa_core::{
+    Backend, BackendError, DType, DeviceBuffer, GemmDescriptor, GemmLayout, KernelEncoder, Result,
+};
 
 use crate::vision::{
     Conv2dSpec, DeformIm2ColParams, Im2ColParams, LayoutPermuteParams, SharedVisionOps,
@@ -44,6 +46,26 @@ impl<B: Backend> SharedVisionOps<B> {
                 kernel: "linear_bf16",
                 reason: format!("dimensions must be non-zero (m={m}, k={k}, n={n})"),
             });
+        }
+        if m > 1
+            && enc.try_encode_gemm(
+                B::reborrow(x_bf16),
+                B::reborrow(w_bf16),
+                bias_bf16.map(B::reborrow),
+                B::reborrow(y_bf16),
+                GemmDescriptor {
+                    layout: GemmLayout::Nt,
+                    in_dtype: DType::BF16,
+                    out_dtype: DType::BF16,
+                    m,
+                    n,
+                    k,
+                    alpha: 1.0,
+                    beta: 0.0,
+                },
+            )?
+        {
+            return Ok(());
         }
         let has_bias: u32 = u32::from(bias_bf16.is_some());
         if m == 1 {
@@ -199,6 +221,17 @@ impl<B: Backend> SharedVisionOps<B> {
             ph: spec.ph as u32,
             pw: spec.pw as u32,
         };
+        if let Some(tiled) = &self.im2col_nchw_tiled_f32_to_bf16 {
+            let hw_out = h_out * w_out;
+            enc.set_kernel(tiled)?;
+            enc.set_buffer(0, x_f32)?;
+            enc.set_buffer(1, col_bf16)?;
+            enc.set_bytes(2, &params)?;
+            return enc.dispatch_threadgroups(
+                (hw_out.div_ceil(32), k_dim.div_ceil(32), spec.batch),
+                (32, 8, 1),
+            );
+        }
         enc.set_kernel(&self.im2col_nchw_f32_to_bf16)?;
         enc.set_buffer(0, x_f32)?;
         enc.set_buffer(1, col_bf16)?;
@@ -278,6 +311,16 @@ impl<B: Backend> SharedVisionOps<B> {
             hw: hw as u32,
             act_mode: act as u32,
         };
+        if let Some(tiled) = &self.nhwc_bf16_to_nchw_f32_tiled {
+            enc.set_kernel(tiled)?;
+            enc.set_buffer(0, x_bf16)?;
+            enc.set_buffer(1, y_f32)?;
+            enc.set_bytes(2, &params)?;
+            return enc.dispatch_threadgroups(
+                (channels.div_ceil(32), hw.div_ceil(32), batch),
+                (32, 8, 1),
+            );
+        }
         enc.set_kernel(&self.nhwc_bf16_to_nchw_f32)?;
         enc.set_buffer(0, x_bf16)?;
         enc.set_buffer(1, y_f32)?;

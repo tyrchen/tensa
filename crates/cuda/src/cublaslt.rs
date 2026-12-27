@@ -23,6 +23,37 @@ type AlgoKey = (usize, usize, usize, bool);
 /// Cache key for general training GEMM heuristic selection.
 type GeneralAlgoKey = (GemmLayout, DType, DType, usize, usize, usize, bool, bool);
 
+/// Reusable cuBLASLt execution plan (pre-built descriptors + heuristic algorithm) cached per
+/// [`GeneralAlgoKey`] to avoid per-GEMM descriptor create/destroy FFI overhead.
+struct CachedGeneralPlan {
+    matmul_desc: sys::cublasLtMatmulDesc_t,
+    a_desc: sys::cublasLtMatrixLayout_t,
+    b_desc: sys::cublasLtMatrixLayout_t,
+    d_desc: sys::cublasLtMatrixLayout_t,
+    algo: sys::cublasLtMatmulAlgo_t,
+}
+
+impl Drop for CachedGeneralPlan {
+    fn drop(&mut self) {
+        // SAFETY: All non-null handles were created by `cublasLt*Create` and are destroyed once.
+        #[allow(unsafe_code)]
+        unsafe {
+            if !self.d_desc.is_null() {
+                let _ = sys::cublasLtMatrixLayoutDestroy(self.d_desc);
+            }
+            if !self.b_desc.is_null() {
+                let _ = sys::cublasLtMatrixLayoutDestroy(self.b_desc);
+            }
+            if !self.a_desc.is_null() {
+                let _ = sys::cublasLtMatrixLayoutDestroy(self.a_desc);
+            }
+            if !self.matmul_desc.is_null() {
+                let _ = sys::cublasLtMatmulDescDestroy(self.matmul_desc);
+            }
+        }
+    }
+}
+
 /// Owned `cublasLtHandle_t` + reusable device workspace, preference descriptor, and heuristic
 /// algorithm caches for SM89+ FP8, SM80+ BF16, SM75+ F16, and F32/TF32 Tensor Core GEMMs.
 pub(crate) struct CublasLtFp8 {
@@ -32,7 +63,7 @@ pub(crate) struct CublasLtFp8 {
     workspace_bytes: usize,
     algo_cache: HashMap<AlgoKey, sys::cublasLtMatmulAlgo_t>,
     bf16_algo_cache: HashMap<AlgoKey, sys::cublasLtMatmulAlgo_t>,
-    general_algo_cache: HashMap<GeneralAlgoKey, sys::cublasLtMatmulAlgo_t>,
+    general_plan_cache: HashMap<GeneralAlgoKey, CachedGeneralPlan>,
 }
 
 // SAFETY: Access to `CublasLtFp8` is serialized under a `Mutex` on `CudaContext`, and cuBLASLt
@@ -51,6 +82,8 @@ impl fmt::Debug for CublasLtFp8 {
 
 impl Drop for CublasLtFp8 {
     fn drop(&mut self) {
+        // Destroy cached descriptors before destroying the cuBLASLt handle.
+        self.general_plan_cache.clear();
         // SAFETY: `workspace_ptr`, `pref`, and `handle` were created on the active CUDA context
         // and are destroyed once on drop.
         #[allow(unsafe_code)]
@@ -147,7 +180,7 @@ impl CublasLtFp8 {
             workspace_bytes: CUBLASLT_WORKSPACE_BYTES,
             algo_cache: HashMap::new(),
             bf16_algo_cache: HashMap::new(),
-            general_algo_cache: HashMap::new(),
+            general_plan_cache: HashMap::new(),
         }))
     }
 
@@ -700,115 +733,111 @@ impl CublasLtFp8 {
             use_tf32,
         );
 
-        // SAFETY: All device pointers have been bounds-checked by the caller, descriptors are
-        // created and unconditionally destroyed before returning, and `stream` belongs to the same
-        // CUDA context as `self.handle`.
+        // SAFETY: All device pointers have been bounds-checked by the caller, cached descriptors
+        // are owned by `self.general_plan_cache` and destroyed before `self.handle` on drop, and
+        // `stream` belongs to the same CUDA context as `self.handle`.
         #[allow(unsafe_code)]
         unsafe {
-            let mut matmul_desc: sys::cublasLtMatmulDesc_t = ptr::null_mut();
-            let mut a_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
-            let mut b_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
-            let mut d_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+            if !self.general_plan_cache.contains_key(&key) {
+                let build_plan = |ct: cublasComputeType_t| -> Result<Option<CachedGeneralPlan>> {
+                    let mut matmul_desc: sys::cublasLtMatmulDesc_t = ptr::null_mut();
+                    let mut a_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+                    let mut b_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
+                    let mut d_desc: sys::cublasLtMatrixLayout_t = ptr::null_mut();
 
-            let res = (|| -> Result<()> {
-                check(
-                    "MatmulDescCreate",
-                    sys::cublasLtMatmulDescCreate(
-                        &raw mut matmul_desc,
-                        compute_type,
-                        cudaDataType_t::CUDA_R_32F,
-                    ),
-                )?;
-                check(
-                    "TRANSA",
-                    sys::cublasLtMatmulDescSetAttribute(
-                        matmul_desc,
-                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
-                        (&raw const op_a_cu).cast::<c_void>(),
-                        std::mem::size_of_val(&op_a_cu),
-                    ),
-                )?;
-                check(
-                    "TRANSB",
-                    sys::cublasLtMatmulDescSetAttribute(
-                        matmul_desc,
-                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
-                        (&raw const op_b_cu).cast::<c_void>(),
-                        std::mem::size_of_val(&op_b_cu),
-                    ),
-                )?;
-                if let Some(bptr) = bias_ptr {
-                    let epilogue = sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
-                    let bias_void = bptr as *const c_void;
-                    check(
-                        "EPILOGUE",
-                        sys::cublasLtMatmulDescSetAttribute(
-                            matmul_desc,
-                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_EPILOGUE,
-                            (&raw const epilogue).cast::<c_void>(),
-                            std::mem::size_of_val(&epilogue),
-                        ),
-                    )?;
-                    check(
-                        "BIAS_POINTER",
-                        sys::cublasLtMatmulDescSetAttribute(
-                            matmul_desc,
-                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
-                            (&raw const bias_void).cast::<c_void>(),
-                            std::mem::size_of_val(&bias_void),
-                        ),
-                    )?;
-                    check(
-                        "BIAS_DATA_TYPE",
-                        sys::cublasLtMatmulDescSetAttribute(
-                            matmul_desc,
-                            sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
-                            (&raw const out_dt).cast::<c_void>(),
-                            std::mem::size_of_val(&out_dt),
-                        ),
-                    )?;
-                }
+                    let res = (|| -> Result<Option<sys::cublasLtMatmulAlgo_t>> {
+                        check(
+                            "MatmulDescCreate",
+                            sys::cublasLtMatmulDescCreate(
+                                &raw mut matmul_desc,
+                                ct,
+                                cudaDataType_t::CUDA_R_32F,
+                            ),
+                        )?;
+                        check(
+                            "TRANSA",
+                            sys::cublasLtMatmulDescSetAttribute(
+                                matmul_desc,
+                                sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSA,
+                                (&raw const op_a_cu).cast::<c_void>(),
+                                std::mem::size_of_val(&op_a_cu),
+                            ),
+                        )?;
+                        check(
+                            "TRANSB",
+                            sys::cublasLtMatmulDescSetAttribute(
+                                matmul_desc,
+                                sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_TRANSB,
+                                (&raw const op_b_cu).cast::<c_void>(),
+                                std::mem::size_of_val(&op_b_cu),
+                            ),
+                        )?;
+                        if let Some(bptr) = bias_ptr {
+                            let epilogue = sys::cublasLtEpilogue_t::CUBLASLT_EPILOGUE_BIAS;
+                            let bias_void = bptr as *const c_void;
+                            check(
+                                "EPILOGUE",
+                                sys::cublasLtMatmulDescSetAttribute(
+                                    matmul_desc,
+                                    sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_EPILOGUE,
+                                    (&raw const epilogue).cast::<c_void>(),
+                                    std::mem::size_of_val(&epilogue),
+                                ),
+                            )?;
+                            check(
+                                "BIAS_POINTER",
+                                sys::cublasLtMatmulDescSetAttribute(
+                                    matmul_desc,
+                                    sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                                    (&raw const bias_void).cast::<c_void>(),
+                                    std::mem::size_of_val(&bias_void),
+                                ),
+                            )?;
+                            check(
+                                "BIAS_DATA_TYPE",
+                                sys::cublasLtMatmulDescSetAttribute(
+                                    matmul_desc,
+                                    sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE,
+                                    (&raw const out_dt).cast::<c_void>(),
+                                    std::mem::size_of_val(&out_dt),
+                                ),
+                            )?;
+                        }
+                        check(
+                            "LayoutA",
+                            sys::cublasLtMatrixLayoutCreate(
+                                &raw mut a_desc,
+                                in_dt,
+                                a_rows as u64,
+                                a_cols as u64,
+                                a_ld,
+                            ),
+                        )?;
+                        check(
+                            "LayoutB",
+                            sys::cublasLtMatrixLayoutCreate(
+                                &raw mut b_desc,
+                                in_dt,
+                                b_rows as u64,
+                                b_cols as u64,
+                                b_ld,
+                            ),
+                        )?;
+                        check(
+                            "LayoutD",
+                            sys::cublasLtMatrixLayoutCreate(
+                                &raw mut d_desc,
+                                out_dt,
+                                n_i64 as u64,
+                                m_i64 as u64,
+                                n_i64,
+                            ),
+                        )?;
 
-                check(
-                    "LayoutA",
-                    sys::cublasLtMatrixLayoutCreate(
-                        &raw mut a_desc,
-                        in_dt,
-                        a_rows as u64,
-                        a_cols as u64,
-                        a_ld,
-                    ),
-                )?;
-                check(
-                    "LayoutB",
-                    sys::cublasLtMatrixLayoutCreate(
-                        &raw mut b_desc,
-                        in_dt,
-                        b_rows as u64,
-                        b_cols as u64,
-                        b_ld,
-                    ),
-                )?;
-                check(
-                    "LayoutD",
-                    sys::cublasLtMatrixLayoutCreate(
-                        &raw mut d_desc,
-                        out_dt,
-                        n_i64 as u64,
-                        m_i64 as u64,
-                        n_i64,
-                    ),
-                )?;
-
-                let algo = if let Some(&cached) = self.general_algo_cache.get(&key) {
-                    cached
-                } else {
-                    let mut heur =
-                        std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::zeroed();
-                    let mut returned_results: i32 = 0;
-                    check(
-                        "AlgoGetHeuristic",
-                        sys::cublasLtMatmulAlgoGetHeuristic(
+                        let mut heur =
+                            std::mem::MaybeUninit::<sys::cublasLtMatmulHeuristicResult_t>::zeroed();
+                        let mut returned_results: i32 = 0;
+                        let st = sys::cublasLtMatmulAlgoGetHeuristic(
                             self.handle,
                             matmul_desc,
                             a_desc,
@@ -819,57 +848,97 @@ impl CublasLtFp8 {
                             1,
                             heur.as_mut_ptr(),
                             &raw mut returned_results,
-                        ),
-                    )?;
-                    if returned_results <= 0 {
+                        );
+                        if st != sys::cublasStatus_t::CUBLAS_STATUS_SUCCESS || returned_results <= 0
+                        {
+                            return Ok(None);
+                        }
+                        Ok(Some(heur.assume_init().algo))
+                    })();
+
+                    match res {
+                        Ok(Some(algo)) => Ok(Some(CachedGeneralPlan {
+                            matmul_desc,
+                            a_desc,
+                            b_desc,
+                            d_desc,
+                            algo,
+                        })),
+                        other => {
+                            if !d_desc.is_null() {
+                                let _ = sys::cublasLtMatrixLayoutDestroy(d_desc);
+                            }
+                            if !b_desc.is_null() {
+                                let _ = sys::cublasLtMatrixLayoutDestroy(b_desc);
+                            }
+                            if !a_desc.is_null() {
+                                let _ = sys::cublasLtMatrixLayoutDestroy(a_desc);
+                            }
+                            if !matmul_desc.is_null() {
+                                let _ = sys::cublasLtMatmulDescDestroy(matmul_desc);
+                            }
+                            other.map(|_| None)
+                        }
+                    }
+                };
+
+                let plan = match build_plan(compute_type)? {
+                    Some(p) => p,
+                    None if use_tf32 => build_plan(cublasComputeType_t::CUBLAS_COMPUTE_32F)?
+                        .ok_or_else(|| {
+                            BackendError::Execution(format!(
+                                "cublasLt found no algorithm for {desc:?}"
+                            ))
+                        })?,
+                    None => {
                         return Err(BackendError::Execution(format!(
                             "cublasLt found no algorithm for {desc:?}"
                         )));
                     }
-                    let chosen = heur.assume_init().algo;
-                    self.general_algo_cache.insert(key, chosen);
-                    chosen
                 };
+                self.general_plan_cache.insert(key, plan);
+            }
 
-                let host_alpha: f32 = desc.alpha;
-                let host_beta: f32 = desc.beta;
+            let plan = self.general_plan_cache.get(&key).ok_or_else(|| {
+                BackendError::Execution("cublasLt general plan missing after insert".to_owned())
+            })?;
+            if let Some(bptr) = bias_ptr {
+                let bias_void = bptr as *const c_void;
                 check(
-                    "Matmul",
-                    sys::cublasLtMatmul(
-                        self.handle,
-                        matmul_desc,
-                        (&raw const host_alpha).cast::<c_void>(),
-                        b_ptr as *const c_void,
-                        a_desc,
-                        a_ptr as *const c_void,
-                        b_desc,
-                        (&raw const host_beta).cast::<c_void>(),
-                        c_ptr as *const c_void,
-                        d_desc,
-                        c_ptr as *mut c_void,
-                        d_desc,
-                        &raw const algo,
-                        self.workspace_ptr as *mut c_void,
-                        self.workspace_bytes,
-                        stream.cu_stream().cast(),
+                    "BIAS_POINTER",
+                    sys::cublasLtMatmulDescSetAttribute(
+                        plan.matmul_desc,
+                        sys::cublasLtMatmulDescAttributes_t::CUBLASLT_MATMUL_DESC_BIAS_POINTER,
+                        (&raw const bias_void).cast::<c_void>(),
+                        std::mem::size_of_val(&bias_void),
                     ),
                 )?;
-                Ok(())
-            })();
+            }
 
-            if !d_desc.is_null() {
-                let _ = sys::cublasLtMatrixLayoutDestroy(d_desc);
-            }
-            if !b_desc.is_null() {
-                let _ = sys::cublasLtMatrixLayoutDestroy(b_desc);
-            }
-            if !a_desc.is_null() {
-                let _ = sys::cublasLtMatrixLayoutDestroy(a_desc);
-            }
-            if !matmul_desc.is_null() {
-                let _ = sys::cublasLtMatmulDescDestroy(matmul_desc);
-            }
-            res
+            let host_alpha: f32 = desc.alpha;
+            let host_beta: f32 = desc.beta;
+            check(
+                "Matmul",
+                sys::cublasLtMatmul(
+                    self.handle,
+                    plan.matmul_desc,
+                    (&raw const host_alpha).cast::<c_void>(),
+                    b_ptr as *const c_void,
+                    plan.a_desc,
+                    a_ptr as *const c_void,
+                    plan.b_desc,
+                    (&raw const host_beta).cast::<c_void>(),
+                    c_ptr as *const c_void,
+                    plan.d_desc,
+                    c_ptr as *mut c_void,
+                    plan.d_desc,
+                    &raw const plan.algo,
+                    self.workspace_ptr as *mut c_void,
+                    self.workspace_bytes,
+                    stream.cu_stream().cast(),
+                ),
+            )?;
+            Ok(())
         }
     }
 }

@@ -28,8 +28,11 @@ use crate::{
 };
 
 /// Minimum MACs (`M * N * K`) above which CUDA `CommandBatch::try_encode_gemm` routes to
-/// `cuBLASLt` Tensor Cores instead of NVRTC kernels.
+/// `cuBLASLt` Tensor Cores instead of NVRTC kernels (16-bit BF16/F16).
 const CUBLASLT_MIN_MACS: u64 = 32_768;
+/// Minimum MACs (`M * N * K`) for FP32/TF32 `cuBLASLt` GEMM routing (covers RGB 3×3 convolutions,
+/// narrow LoRA projections, and small-channel vision layers).
+const CUBLASLT_F32_MIN_MACS: u64 = 16_384;
 
 /// One recorded `cublasLtMatmul` invocation interleaved at a specific kernel launch index.
 #[derive(Clone, Copy)]
@@ -550,24 +553,32 @@ impl KernelEncoder<CudaContext> for CommandBatch {
         let macs = (desc.m as u64)
             .saturating_mul(desc.n as u64)
             .saturating_mul(desc.k as u64);
-        if macs < CUBLASLT_MIN_MACS || desc.m < 16 || desc.n < 16 || desc.k < 16 {
-            return Ok(false);
-        }
         let dtype_ok = match (desc.in_dtype, desc.out_dtype) {
             (DType::BF16, DType::BF16 | DType::F32) => {
                 self.compute_capability >= (8, 0)
+                    && macs >= CUBLASLT_MIN_MACS
+                    && desc.m >= 16
+                    && desc.n >= 16
+                    && desc.k >= 16
                     && desc.m.is_multiple_of(8)
                     && desc.n.is_multiple_of(8)
                     && desc.k.is_multiple_of(8)
             }
             (DType::F16, DType::F16 | DType::F32) => {
                 self.compute_capability >= (7, 5)
+                    && macs >= CUBLASLT_MIN_MACS
+                    && desc.m >= 16
+                    && desc.n >= 16
+                    && desc.k >= 16
                     && desc.m.is_multiple_of(8)
                     && desc.n.is_multiple_of(8)
                     && desc.k.is_multiple_of(8)
             }
             (DType::F32, DType::F32) => {
-                desc.m.is_multiple_of(4) && desc.n.is_multiple_of(4) && desc.k.is_multiple_of(4)
+                // `cuBLASLt` FP32/TF32 supports arbitrary (M, N, K) dimensions without
+                // multiple-of-4 padding (essential for RGB c_in=3 k=27, c_out=3, LoRA rank=8).
+                // Keep `m == 1` on `f32_gemv` for optimal memory-bound matvec bandwidth.
+                desc.m >= 2 && macs >= CUBLASLT_F32_MIN_MACS
             }
             _ => false,
         };
