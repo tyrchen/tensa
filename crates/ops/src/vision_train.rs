@@ -205,6 +205,7 @@ pub struct SharedVisionTrainOps<B: Backend> {
     f32_gemm_tn_nax: Option<B::Kernel>,
     f32_gemm_nt_acc_nax: Option<B::Kernel>,
     col2im_nchw_f32: B::Kernel,
+    col2im_nchw_3x3_s1_tiled_f32: Option<B::Kernel>,
     deform_col2im_3x3_offset_f32: B::Kernel,
     deform_col2im_3x3_dx_f32: B::Kernel,
     group_norm_bwd_f32: B::Kernel,
@@ -221,6 +222,13 @@ pub struct SharedVisionTrainOps<B: Backend> {
     mha_sdpa_bwd_dkv_fa2_f32: B::Kernel,
     mha_sdpa_bwd_dq_nax_f32: Option<B::Kernel>,
     mha_sdpa_bwd_dkv_nax_f32: Option<B::Kernel>,
+    mha_sdpa_bwd_dq_d32_nax_f32: Option<B::Kernel>,
+    mha_sdpa_bwd_dkv_d32_nax_f32: Option<B::Kernel>,
+    mha_sdpa_bwd_dq_d64_nax_f32: Option<B::Kernel>,
+    mha_sdpa_bwd_dkv_d64_nax_f32: Option<B::Kernel>,
+    mha_sdpa_bwd_dq_d128_nax_f32: Option<B::Kernel>,
+    mha_sdpa_bwd_dkv_d128_nax_f32: Option<B::Kernel>,
+    is_cuda: bool,
     upsample_nearest_bwd_f32: B::Kernel,
     upsample_bilinear_bwd_f32: B::Kernel,
     avg_pool2d_2x2_bwd_f32: B::Kernel,
@@ -249,6 +257,7 @@ impl<B: Backend> SharedVisionTrainOps<B> {
     /// Returns [`BackendError`] if any required kernel is missing or dummy buffer allocation fails.
     pub fn from_library(dev: &B, lib: &B::Library) -> Result<Self> {
         let has_nax = crate::train::SharedTrainOps::supports_matrix_units(dev);
+        let is_cuda = dev.caps().kind == tensa_core::DeviceKind::Cuda;
         let f32_gemm_nn_nax = has_nax
             .then(|| lib.kernel("f32_gemm_nn_nax").ok())
             .flatten();
@@ -264,6 +273,27 @@ impl<B: Backend> SharedVisionTrainOps<B> {
         let mha_sdpa_bwd_dkv_nax_f32 = has_nax
             .then(|| lib.kernel("mha_sdpa_bwd_dkv_nax_f32").ok())
             .flatten();
+        let mha_sdpa_bwd_dq_d32_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_bwd_dq_d32_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_bwd_dkv_d32_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_bwd_dkv_d32_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_bwd_dq_d64_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_bwd_dq_d64_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_bwd_dkv_d64_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_bwd_dkv_d64_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_bwd_dq_d128_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_bwd_dq_d128_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_bwd_dkv_d128_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_bwd_dkv_d128_nax_f32").ok())
+            .flatten();
+        let col2im_nchw_3x3_s1_tiled_f32 = is_cuda
+            .then(|| lib.kernel("col2im_nchw_3x3_s1_tiled_f32").ok())
+            .flatten();
         Ok(Self {
             f32_gemm_nn: lib.kernel("f32_gemm_nn")?,
             f32_gemm_tn: lib.kernel("f32_gemm_tn")?,
@@ -272,6 +302,7 @@ impl<B: Backend> SharedVisionTrainOps<B> {
             f32_gemm_tn_nax,
             f32_gemm_nt_acc_nax,
             col2im_nchw_f32: lib.kernel("col2im_nchw_f32")?,
+            col2im_nchw_3x3_s1_tiled_f32,
             deform_col2im_3x3_offset_f32: lib.kernel("deform_col2im_3x3_offset_f32")?,
             deform_col2im_3x3_dx_f32: lib.kernel("deform_col2im_3x3_dx_f32")?,
             group_norm_bwd_f32: lib.kernel("group_norm_bwd_f32")?,
@@ -288,6 +319,13 @@ impl<B: Backend> SharedVisionTrainOps<B> {
             mha_sdpa_bwd_dkv_fa2_f32: lib.kernel("mha_sdpa_bwd_dkv_fa2_f32")?,
             mha_sdpa_bwd_dq_nax_f32,
             mha_sdpa_bwd_dkv_nax_f32,
+            mha_sdpa_bwd_dq_d32_nax_f32,
+            mha_sdpa_bwd_dkv_d32_nax_f32,
+            mha_sdpa_bwd_dq_d64_nax_f32,
+            mha_sdpa_bwd_dkv_d64_nax_f32,
+            mha_sdpa_bwd_dq_d128_nax_f32,
+            mha_sdpa_bwd_dkv_d128_nax_f32,
+            is_cuda,
             upsample_nearest_bwd_f32: lib.kernel("upsample_nearest_bwd_f32")?,
             upsample_bilinear_bwd_f32: lib.kernel("upsample_bilinear_bwd_f32")?,
             avg_pool2d_2x2_bwd_f32: lib.kernel("avg_pool2d_2x2_bwd_f32")?,
@@ -538,6 +576,25 @@ impl<B: Backend> SharedVisionTrainOps<B> {
             _pad1: 0,
             _pad2: 0,
         };
+        if spec.kh == 3
+            && spec.kw == 3
+            && spec.sh == 1
+            && spec.sw == 1
+            && let Some(tiled) = &self.col2im_nchw_3x3_s1_tiled_f32
+        {
+            enc.set_kernel(tiled)?;
+            enc.set_buffer(0, d_col)?;
+            enc.set_buffer(1, d_x)?;
+            enc.set_bytes(2, &params)?;
+            return enc.dispatch_threadgroups(
+                (
+                    spec.w_in.div_ceil(32),
+                    spec.c_in.div_ceil(16),
+                    spec.batch * spec.h_in,
+                ),
+                (256, 1, 1),
+            );
+        }
         enc.set_kernel(&self.col2im_nchw_f32)?;
         enc.set_buffer(0, d_col)?;
         enc.set_buffer(1, d_x)?;
@@ -586,7 +643,25 @@ impl<B: Backend> SharedVisionTrainOps<B> {
             1.0,
             0.0,
         )?;
-        self.col2im_nchw_f32(enc, scratch_dcol, d_x, spec, beta)
+        let is_1x1 = spec.kh == 1
+            && spec.kw == 1
+            && spec.sh == 1
+            && spec.sw == 1
+            && spec.ph == 0
+            && spec.pw == 0;
+        if is_1x1 && beta == 0.0 {
+            fwd.nhwc_to_nchw_f32(
+                enc,
+                scratch_dcol,
+                d_x,
+                spec.batch,
+                spec.c_in,
+                spec.h_in * spec.w_in,
+                VisionActivation::None,
+            )
+        } else {
+            self.col2im_nchw_f32(enc, scratch_dcol, d_x, spec, beta)
+        }
     }
 
     /// Full NCHW Conv2d weight backward: `x[B, Cin, Hin, Win]` + `d_y[B, Cout, Hout, Wout]` ->
@@ -611,7 +686,24 @@ impl<B: Backend> SharedVisionTrainOps<B> {
         let (h_out, w_out) = spec.output_hw()?;
         let m = spec.batch * h_out * w_out;
         let k = spec.c_in * spec.kh * spec.kw;
-        fwd.im2col_nchw_f32(enc, x, scratch_col, spec)?;
+        if spec.kh == 1
+            && spec.kw == 1
+            && spec.sh == 1
+            && spec.sw == 1
+            && spec.ph == 0
+            && spec.pw == 0
+        {
+            fwd.nchw_to_nhwc_f32(
+                enc,
+                x,
+                scratch_col,
+                spec.batch,
+                spec.c_in,
+                spec.h_in * spec.w_in,
+            )?;
+        } else {
+            fwd.im2col_nchw_f32(enc, x, scratch_col, spec)?;
+        }
         fwd.nchw_to_nhwc_f32(
             enc,
             d_y,
@@ -989,7 +1081,12 @@ impl<B: Backend> SharedVisionTrainOps<B> {
         }
         enc.set_buffer(3, dx)?;
         enc.set_bytes(4, &params)?;
-        enc.dispatch_threadgroups((batch * num_groups, 1, 1), (128, 1, 1))
+        let tg = if self.is_cuda && (channels / num_groups) * hw >= 2048 {
+            256
+        } else {
+            128
+        };
+        enc.dispatch_threadgroups((batch * num_groups, 1, 1), (tg, 1, 1))
     }
 
     /// Computes per-group `(mean, inv_std)` (`[batch * num_groups]`) for zero-atomic
@@ -1303,11 +1400,112 @@ impl<B: Backend> SharedVisionTrainOps<B> {
             head_dim: head_dim as u32,
             scale,
         };
+        if self.is_cuda && (q_len >= 16 || k_len >= 64) {
+            if head_dim <= 32
+                && let (Some(dq_k), Some(dkv_k)) = (
+                    self.mha_sdpa_bwd_dq_d32_nax_f32.as_ref(),
+                    self.mha_sdpa_bwd_dkv_d32_nax_f32.as_ref(),
+                )
+            {
+                enc.set_kernel(dq_k)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, out)?;
+                enc.set_buffer(4, dout)?;
+                enc.set_buffer(5, dq)?;
+                enc.set_buffer(6, scratch_lse)?;
+                enc.set_buffer(7, scratch_delta)?;
+                enc.set_bytes(8, &params)?;
+                enc.dispatch_threadgroups((1, q_len.div_ceil(64), batch * num_heads), (128, 1, 1))?;
+
+                enc.set_kernel(dkv_k)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, dout)?;
+                enc.set_buffer(4, scratch_lse)?;
+                enc.set_buffer(5, scratch_delta)?;
+                enc.set_buffer(6, dk)?;
+                enc.set_buffer(7, dv)?;
+                enc.set_bytes(8, &params)?;
+                return enc.dispatch_threadgroups(
+                    (1, k_len.div_ceil(64), batch * num_heads),
+                    (128, 1, 1),
+                );
+            }
+            if head_dim <= 64
+                && let (Some(dq_k), Some(dkv_k)) = (
+                    self.mha_sdpa_bwd_dq_d64_nax_f32.as_ref(),
+                    self.mha_sdpa_bwd_dkv_d64_nax_f32.as_ref(),
+                )
+            {
+                enc.set_kernel(dq_k)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, out)?;
+                enc.set_buffer(4, dout)?;
+                enc.set_buffer(5, dq)?;
+                enc.set_buffer(6, scratch_lse)?;
+                enc.set_buffer(7, scratch_delta)?;
+                enc.set_bytes(8, &params)?;
+                enc.dispatch_threadgroups((1, q_len.div_ceil(64), batch * num_heads), (128, 1, 1))?;
+
+                enc.set_kernel(dkv_k)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, dout)?;
+                enc.set_buffer(4, scratch_lse)?;
+                enc.set_buffer(5, scratch_delta)?;
+                enc.set_buffer(6, dk)?;
+                enc.set_buffer(7, dv)?;
+                enc.set_bytes(8, &params)?;
+                return enc.dispatch_threadgroups(
+                    (1, k_len.div_ceil(64), batch * num_heads),
+                    (128, 1, 1),
+                );
+            }
+            if head_dim <= 128
+                && let (Some(dq_k), Some(dkv_k)) = (
+                    self.mha_sdpa_bwd_dq_d128_nax_f32.as_ref(),
+                    self.mha_sdpa_bwd_dkv_d128_nax_f32.as_ref(),
+                )
+            {
+                enc.set_kernel(dq_k)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, out)?;
+                enc.set_buffer(4, dout)?;
+                enc.set_buffer(5, dq)?;
+                enc.set_buffer(6, scratch_lse)?;
+                enc.set_buffer(7, scratch_delta)?;
+                enc.set_bytes(8, &params)?;
+                enc.dispatch_threadgroups((1, q_len.div_ceil(64), batch * num_heads), (128, 1, 1))?;
+
+                enc.set_kernel(dkv_k)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, dout)?;
+                enc.set_buffer(4, scratch_lse)?;
+                enc.set_buffer(5, scratch_delta)?;
+                enc.set_buffer(6, dk)?;
+                enc.set_buffer(7, dv)?;
+                enc.set_bytes(8, &params)?;
+                return enc.dispatch_threadgroups(
+                    (1, k_len.div_ceil(64), batch * num_heads),
+                    (128, 1, 1),
+                );
+            }
+        }
         if let (Some(dq_nax), Some(dkv_nax)) = (
             self.mha_sdpa_bwd_dq_nax_f32.as_ref(),
             self.mha_sdpa_bwd_dkv_nax_f32.as_ref(),
-        ) && head_dim >= 64
-            && head_dim.is_multiple_of(64)
+        ) && ((self.is_cuda && head_dim >= 16)
+            || (head_dim >= 64 && head_dim.is_multiple_of(64)))
             && (q_len >= 16 || k_len >= 64)
         {
             enc.set_kernel(dq_nax)?;

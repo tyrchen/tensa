@@ -1055,4 +1055,307 @@ mod gpu_vision_train_parity {
         let _ = fwd;
         Ok(())
     }
+
+    #[test]
+    fn test_should_match_fp64_for_tiled_conv3x3_and_multidim_sdpa_fwd_bwd() -> Result<()> {
+        let (dev, fwd, bwd) = load_ops()?;
+
+        // 1. Multi-head-dim SDPA fwd+bwd (D=32, 64, 128) at non-multiple-of-64 seq_len=80 to
+        //    exercise d32, d64, and d128 register-resident FA2 kernels & tail bounds.
+        for &(heads, hd, seq) in &[(2_usize, 32_usize, 80_usize), (2, 64, 80), (2, 128, 72)] {
+            let batch = 2_usize;
+            let dim = heads * hd;
+            let n = batch * seq * dim;
+            let q = pseudo_f32(n, 700 + hd as u64, 0.35);
+            let k = pseudo_f32(n, 800 + hd as u64, 0.35);
+            let v = pseudo_f32(n, 900 + hd as u64, 0.35);
+            let dout = pseudo_f32(n, 1000 + hd as u64, 0.35);
+            let scale = 1.0 / (hd as f32).sqrt();
+
+            let q_b = upload_f32(&dev, &q)?;
+            let k_b = upload_f32(&dev, &k)?;
+            let v_b = upload_f32(&dev, &v)?;
+            let dout_b = upload_f32(&dev, &dout)?;
+            let out_b = dev.alloc_buffer(n * 4, Placement::Host)?;
+            let dq_b = dev.alloc_buffer(n * 4, Placement::Host)?;
+            let dk_b = dev.alloc_buffer(n * 4, Placement::Host)?;
+            let dv_b = dev.alloc_buffer(n * 4, Placement::Host)?;
+            let lse_b = dev.alloc_buffer(batch * heads * seq * 4, Placement::Device)?;
+            let delta_b = dev.alloc_buffer(batch * heads * seq * 4, Placement::Device)?;
+
+            let mut cmd = dev.begin_batch()?;
+            fwd.mha_sdpa_f32(
+                &mut cmd,
+                q_b.view(),
+                k_b.view(),
+                v_b.view(),
+                out_b.view(),
+                batch,
+                heads,
+                seq,
+                seq,
+                hd,
+                scale,
+            )?;
+            bwd.mha_sdpa_bwd_f32(
+                &mut cmd,
+                q_b.view(),
+                k_b.view(),
+                v_b.view(),
+                out_b.view(),
+                dout_b.view(),
+                dq_b.view(),
+                dk_b.view(),
+                dv_b.view(),
+                lse_b.view(),
+                delta_b.view(),
+                batch,
+                heads,
+                seq,
+                seq,
+                hd,
+                scale,
+            )?;
+            cmd.commit_and_wait()?;
+
+            let got_o = download_f32(&out_b, n)?;
+            let got_dq = download_f32(&dq_b, n)?;
+            let got_dk = download_f32(&dk_b, n)?;
+            let got_dv = download_f32(&dv_b, n)?;
+            assert!(
+                got_o.iter().all(|x| x.is_finite()),
+                "SDPA D={hd} O non-finite"
+            );
+            assert!(
+                got_dq.iter().all(|x| x.is_finite()),
+                "SDPA D={hd} dQ non-finite"
+            );
+            assert!(
+                got_dk.iter().all(|x| x.is_finite()),
+                "SDPA D={hd} dK non-finite"
+            );
+            assert!(
+                got_dv.iter().all(|x| x.is_finite()),
+                "SDPA D={hd} dV non-finite"
+            );
+
+            // Exact FP64 analytical reference for O, dQ, dK, dV
+            let mut ref_o = vec![0.0_f32; n];
+            let mut ref_dq = vec![0.0_f32; n];
+            let mut ref_dk = vec![0.0_f32; n];
+            let mut ref_dv = vec![0.0_f32; n];
+            let sc64 = f64::from(scale);
+            for b in 0..batch {
+                for h in 0..heads {
+                    let mut p_mat = vec![0.0_f64; seq * seq];
+                    for qi in 0..seq {
+                        let q_off = (b * seq + qi) * dim + h * hd;
+                        let mut mx = f64::NEG_INFINITY;
+                        for ki in 0..seq {
+                            let k_off = (b * seq + ki) * dim + h * hd;
+                            let mut dot = 0.0_f64;
+                            for d in 0..hd {
+                                dot += f64::from(q[q_off + d]) * f64::from(k[k_off + d]);
+                            }
+                            let s = dot * sc64;
+                            p_mat[qi * seq + ki] = s;
+                            mx = mx.max(s);
+                        }
+                        let mut sum = 0.0_f64;
+                        for ki in 0..seq {
+                            let e = (p_mat[qi * seq + ki] - mx).exp();
+                            p_mat[qi * seq + ki] = e;
+                            sum += e;
+                        }
+                        for ki in 0..seq {
+                            p_mat[qi * seq + ki] /= sum;
+                        }
+                        for d in 0..hd {
+                            let mut acc = 0.0_f64;
+                            for ki in 0..seq {
+                                let v_off = (b * seq + ki) * dim + h * hd;
+                                acc += p_mat[qi * seq + ki] * f64::from(v[v_off + d]);
+                            }
+                            ref_o[q_off + d] = acc as f32;
+                        }
+                    }
+                    for qi in 0..seq {
+                        let q_off = (b * seq + qi) * dim + h * hd;
+                        let mut delta_i = 0.0_f64;
+                        for d in 0..hd {
+                            delta_i += f64::from(dout[q_off + d]) * f64::from(ref_o[q_off + d]);
+                        }
+                        for ki in 0..seq {
+                            let k_off = (b * seq + ki) * dim + h * hd;
+                            let pv = p_mat[qi * seq + ki];
+                            let mut dp = 0.0_f64;
+                            for d in 0..hd {
+                                dp += f64::from(dout[q_off + d]) * f64::from(v[k_off + d]);
+                            }
+                            let ds = pv * (dp - delta_i) * sc64;
+                            for d in 0..hd {
+                                ref_dq[q_off + d] += (ds * f64::from(k[k_off + d])) as f32;
+                                ref_dk[k_off + d] += (ds * f64::from(q[q_off + d])) as f32;
+                                ref_dv[k_off + d] += (pv * f64::from(dout[q_off + d])) as f32;
+                            }
+                        }
+                    }
+                }
+            }
+            for (name, got, expected) in [
+                ("O", &got_o, &ref_o),
+                ("dQ", &got_dq, &ref_dq),
+                ("dK", &got_dk, &ref_dk),
+                ("dV", &got_dv, &ref_dv),
+            ] {
+                let cos = cosine_sim(got, expected);
+                let err = max_abs_err(got, expected);
+                assert!(
+                    cos >= 0.999 && err < FA2_BWD_TOL,
+                    "SDPA D={hd} {name} mismatch: cos={cos:.6} max_err={err:.6}"
+                );
+            }
+        }
+
+        // 2. Non-multiple-of-16/32 3x3 s1p1 Conv2d fwd + dX + dW (exercises tiled im2col, tiled
+        //    col2im, tiled nchw<->nhwc, and cuBLASLt TF32 with non-aligned channels).
+        let spec = Conv2dSpec {
+            batch: 2,
+            c_in: 20,
+            c_out: 20,
+            h_in: 35,
+            w_in: 35,
+            kh: 3,
+            kw: 3,
+            sh: 1,
+            sw: 1,
+            ph: 1,
+            pw: 1,
+        };
+        let (h_out, w_out) = spec.output_hw()?;
+        let x_len = spec.batch * spec.c_in * spec.h_in * spec.w_in;
+        let y_len = spec.batch * spec.c_out * h_out * w_out;
+        let w_len = spec.c_out * spec.c_in * 9;
+        let (col_len, gemm_len) = spec.scratch_f32_lens()?;
+
+        let x = pseudo_f32(x_len, 2101, 0.25);
+        let w = pseudo_f32(w_len, 2102, 0.25);
+        let b = pseudo_f32(spec.c_out, 2103, 0.1);
+        let dy = pseudo_f32(y_len, 2104, 0.25);
+
+        let x_b = upload_f32(&dev, &x)?;
+        let w_b = upload_f32(&dev, &w)?;
+        let b_b = upload_f32(&dev, &b)?;
+        let dy_b = upload_f32(&dev, &dy)?;
+        let y_b = dev.alloc_buffer(y_len * 4, Placement::Host)?;
+        let dx_b = dev.alloc_buffer(x_len * 4, Placement::Host)?;
+        let dw_b = dev.alloc_buffer(w_len * 4, Placement::Host)?;
+        let sc_col = dev.alloc_buffer(col_len * 4, Placement::Device)?;
+        let sc_gemm = dev.alloc_buffer(gemm_len * 4, Placement::Device)?;
+        let sc_dcol = dev.alloc_buffer(col_len * 4, Placement::Device)?;
+
+        let mut cmd = dev.begin_batch()?;
+        fwd.conv2d_nchw_f32(
+            &mut cmd,
+            x_b.view(),
+            w_b.view(),
+            Some(b_b.view()),
+            y_b.view(),
+            sc_col.view(),
+            sc_gemm.view(),
+            spec,
+            VisionActivation::None,
+        )?;
+        bwd.conv2d_bwd_dx_nchw_f32(
+            &fwd,
+            &mut cmd,
+            dy_b.view(),
+            w_b.view(),
+            dx_b.view(),
+            sc_gemm.view(),
+            sc_dcol.view(),
+            spec,
+            0.0,
+        )?;
+        bwd.conv2d_bwd_dw_nchw_f32(
+            &fwd,
+            &mut cmd,
+            x_b.view(),
+            dy_b.view(),
+            dw_b.view(),
+            sc_col.view(),
+            sc_gemm.view(),
+            spec,
+            0.0,
+        )?;
+        cmd.commit_and_wait()?;
+
+        let got_y = download_f32(&y_b, y_len)?;
+        let got_dx = download_f32(&dx_b, x_len)?;
+        let got_dw = download_f32(&dw_b, w_len)?;
+
+        // FP64 reference via exact inner-product identity + direct forward & dX/dW check
+        let mut ref_y = vec![0.0_f32; y_len];
+        let mut ref_dx = vec![0.0_f32; x_len];
+        let mut ref_dw = vec![0.0_f32; w_len];
+        for bi in 0..spec.batch {
+            for (co, &b_co) in b.iter().enumerate().take(spec.c_out) {
+                for oh in 0..h_out {
+                    for ow in 0..w_out {
+                        let y_idx = ((bi * spec.c_out + co) * h_out + oh) * w_out + ow;
+                        let g_y = f64::from(dy[y_idx]);
+                        let mut acc = f64::from(b_co);
+                        for ci in 0..spec.c_in {
+                            for ky in 0..3_usize {
+                                let ih = oh as isize + ky as isize - 1;
+                                if ih < 0 || ih >= spec.h_in as isize {
+                                    continue;
+                                }
+                                for kx in 0..3_usize {
+                                    let iw = ow as isize + kx as isize - 1;
+                                    if iw < 0 || iw >= spec.w_in as isize {
+                                        continue;
+                                    }
+                                    let x_idx = ((bi * spec.c_in + ci) * spec.h_in + ih as usize)
+                                        * spec.w_in
+                                        + iw as usize;
+                                    let w_idx = (co * spec.c_in + ci) * 9 + ky * 3 + kx;
+                                    acc += f64::from(x[x_idx]) * f64::from(w[w_idx]);
+                                    ref_dx[x_idx] += (g_y * f64::from(w[w_idx])) as f32;
+                                    ref_dw[w_idx] += (g_y * f64::from(x[x_idx])) as f32;
+                                }
+                            }
+                        }
+                        ref_y[y_idx] = acc as f32;
+                    }
+                }
+            }
+        }
+        for (name, got, expected) in [
+            ("conv3x3_y", &got_y, &ref_y),
+            ("conv3x3_dx", &got_dx, &ref_dx),
+            ("conv3x3_dw", &got_dw, &ref_dw),
+        ] {
+            let cos = cosine_sim(got, expected);
+            assert!(cos >= 0.9999, "{name} cosine similarity too low: {cos:.6}");
+        }
+        // Adjoint identity: <y - b, dy> == <x, dx> == <w, dw>
+        let y_no_b: Vec<f32> = got_y
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| v - b[(i / (h_out * w_out)) % spec.c_out])
+            .collect();
+        let lhs = dot_f64(&y_no_b, &dy);
+        let rhs_x = dot_f64(&x, &got_dx);
+        let rhs_w = dot_f64(&w, &got_dw);
+        assert!(
+            (lhs - rhs_x).abs() / lhs.abs().max(1.0) < 5e-3,
+            "conv3x3 dX adjoint mismatch: lhs={lhs:.4} rhs_x={rhs_x:.4}"
+        );
+        assert!(
+            (lhs - rhs_w).abs() / lhs.abs().max(1.0) < 5e-3,
+            "conv3x3 dW adjoint mismatch: lhs={lhs:.4} rhs_w={rhs_w:.4}"
+        );
+        Ok(())
+    }
 }

@@ -1,7 +1,7 @@
 //! GEMM, depthwise/im2col/col2im Conv1d & Conv2d, WeightNorm, LayerNorm/RMSNorm, and activations.
 #![forbid(unsafe_code)]
 
-use tensa_core::{Backend, KernelEncoder, Result};
+use tensa_core::{Backend, DType, GemmDescriptor, GemmLayout, KernelEncoder, Result};
 
 use super::*;
 
@@ -30,6 +30,24 @@ impl<B: Backend> SharedAudioOps<B> {
         beta: f32,
     ) -> Result<()> {
         if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        if enc.try_encode_gemm(
+            B::reborrow(a),
+            B::reborrow(b),
+            has_bias.then(|| B::reborrow(bias)),
+            B::reborrow(c),
+            GemmDescriptor {
+                layout: GemmLayout::Nt,
+                in_dtype: DType::F32,
+                out_dtype: DType::F32,
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+            },
+        )? {
             return Ok(());
         }
         let params = AudioGemmParams {
@@ -123,6 +141,24 @@ impl<B: Backend> SharedAudioOps<B> {
         if m == 0 || k == 0 || n == 0 {
             return Ok(());
         }
+        if enc.try_encode_gemm(
+            B::reborrow(a),
+            B::reborrow(b),
+            None,
+            B::reborrow(c),
+            GemmDescriptor {
+                layout: GemmLayout::Nn,
+                in_dtype: DType::F32,
+                out_dtype: DType::F32,
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+            },
+        )? {
+            return Ok(());
+        }
         let params = AudioGemmParams {
             m: m as u32,
             k: k as u32,
@@ -207,6 +243,24 @@ impl<B: Backend> SharedAudioOps<B> {
         beta: f32,
     ) -> Result<()> {
         if m == 0 || k == 0 || n == 0 {
+            return Ok(());
+        }
+        if enc.try_encode_gemm(
+            B::reborrow(a),
+            B::reborrow(b),
+            None,
+            B::reborrow(c),
+            GemmDescriptor {
+                layout: GemmLayout::Tn,
+                in_dtype: DType::F32,
+                out_dtype: DType::F32,
+                m,
+                n,
+                k,
+                alpha,
+                beta,
+            },
+        )? {
             return Ok(());
         }
         let params = AudioGemmParams {
