@@ -148,6 +148,7 @@ jobs:
           -p tensa-vision-train
           -p tensa-import
           -p tensa
+          -p tensa-guidance
           -p tensa-runtime
           -p tensa-server
           -p tensa-server-builtins
@@ -172,6 +173,7 @@ jobs:
           -p tensa-vision-train
           -p tensa-import
           -p tensa
+          -p tensa-guidance
           -p tensa-runtime
           -p tensa-lm-train
           -p tensa-server
@@ -185,6 +187,7 @@ jobs:
           cargo test
           --features cuda
           -p tensa-core
+          -p tensa-guidance
           -p tensa-runtime
           -p tensa-server
           -p tensa-qwen4

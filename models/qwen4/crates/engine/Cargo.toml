@@ -24,12 +24,12 @@ default = []
 cuda = ["tensa-qwen4-backend/cuda", "dep:tensa-cuda"]
 
 [dependencies]
+tensa-guidance = { workspace = true, features = ["hf"] }
 base64.workspace = true
 blake3.workspace = true
 config.workspace = true
 half.workspace = true
 image.workspace = true
-llguidance.workspace = true
 minijinja.workspace = true
 minijinja-contrib.workspace = true
 secrecy.workspace = true
@@ -40,8 +40,6 @@ tensa-cuda = { workspace = true, optional = true }
 tensa-qwen4-backend.workspace = true
 thiserror.workspace = true
 tokenizers.workspace = true
-toktrie.workspace = true
-toktrie_hf_tokenizers.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 

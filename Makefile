@@ -264,12 +264,12 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Publish all 37 public tensa crates (21 platform + 16 consolidated model crates)
+# Publish all public tensa platform and consolidated model crates
 # in strict topological order (`clade:RFC-157`).
 crates = [
     # Foundation & core compute
     "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
-    "tensa-metal", "tensa-runtime", "tensa-ops",
+    "tensa-metal", "tensa-guidance", "tensa-runtime", "tensa-ops",
     # Tensor, autograd, training, facade & pure-host server
     "tensa-tensor", "tensa-autograd", "tensa-nn", "tensa-graph",
     "tensa-optim", "tensa-import", "tensa-audio-train", "tensa-vision-train",
