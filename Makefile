@@ -239,15 +239,55 @@ doc-backend:
 check-agent-sync:
 	@test -f AGENTS.md || { echo "Missing AGENTS.md"; exit 1; }
 
-# Enforce core training platform module granularity (<= 1100 lines/file) and `#![forbid(unsafe_code)]`
-# boundaries (`clade:DES-504`).
-check-boundaries-static:
+# Enforce core training platform module granularity (<= 1100 lines/file), `#![forbid(unsafe_code)]`
+# boundaries (`clade:DES-504`), and single-source external path validation (`clade:RFC-159`).
+check-boundaries-static: check-hub-safety
 	@python3 -c 'import pathlib, sys; \
-	roots = ["crates/core/src", "crates/cpu/src", "crates/tensor/src", "crates/autograd/src", "crates/graph/src", "crates/nn/src", "crates/optim/src", "crates/data/src", "crates/audio-train/src", "crates/vision-train/src", "crates/import/src", "crates/tensa/src"]; \
+	roots = ["crates/core/src", "crates/hub/src", "crates/cpu/src", "crates/tensor/src", "crates/autograd/src", "crates/graph/src", "crates/nn/src", "crates/optim/src", "crates/data/src", "crates/audio-train/src", "crates/vision-train/src", "crates/import/src", "crates/tensa/src"]; \
 	bad = []; \
 	[bad.append((str(p), len(p.read_text().splitlines()))) for r in roots for p in pathlib.Path(r).rglob("*.rs") if len(p.read_text().splitlines()) > 1100]; \
 	bad and (print("Boundary violation (>1100 lines):", bad, file=sys.stderr) or sys.exit(1)); \
-	print("Boundary gate OK: all core training modules <= 1100 lines")'
+	print("Boundary gate OK: all core training & hub modules <= 1100 lines")'
+
+# Reject unvalidated String `weight_map` / `rfilename` definitions or untyped `serde_json::Value`
+# reads of `weight_map` outside `tensa-core` (`clade:RFC-159`).
+define CHECK_HUB_SAFETY_PY
+import pathlib, re, sys
+
+pat_field = re.compile(
+    r"\b(weight_map\s*:\s*[^\n]*(?:Map|HashMap|BTreeMap)<[^>\n]*,\s*String>|rfilename\s*:\s*String\b)"
+)
+pat_val = re.compile(r'\.get\(\s*"weight_map"\s*\)')
+violations = []
+for root in ("crates", "models", "apps"):
+    for p in pathlib.Path(root).rglob("*.rs"):
+        s = p.as_posix()
+        if s == "crates/core/src/names.rs" or "/tests/" in s or s.endswith("_test.rs"):
+            continue
+        lines = p.read_text().splitlines()
+        in_cfg_test = False
+        for i, line in enumerate(lines, 1):
+            if line.strip().startswith("#[cfg(test)]"):
+                in_cfg_test = True
+            if in_cfg_test:
+                continue
+            if pat_field.search(line) or pat_val.search(line):
+                violations.append(f"{s}:{i}: {line.strip()}")
+
+if violations:
+    print(
+        "RFC-159 path validation violation (use tensa_core::ShardIndex / RepoPath):",
+        file=sys.stderr,
+    )
+    print("\n".join(violations), file=sys.stderr)
+    sys.exit(1)
+
+print("Hub path-safety gate OK: zero unvalidated weight_map/rfilename definitions")
+endef
+export CHECK_HUB_SAFETY_PY
+
+check-hub-safety:
+	@python3 -c "$$CHECK_HUB_SAFETY_PY"
 
 check-lifecycle: check-boundaries-static
 	@cargo test -p tensa --test lifecycle_closure -- --test-threads=1
@@ -264,11 +304,11 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Publish all 37 public tensa crates (21 platform + 16 consolidated model crates)
-# in strict topological order (`clade:RFC-157`).
+# Publish all 39 public tensa crates (22 platform + 17 consolidated model crates)
+# in strict topological order (`clade:RFC-157`, `clade:RFC-159`).
 crates = [
     # Foundation & core compute
-    "tensa-core", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
+    "tensa-core", "tensa-hub", "tensa-metal-build", "tensa-data", "tensa-cpu", "tensa-cuda",
     "tensa-metal", "tensa-runtime", "tensa-ops",
     # Tensor, autograd, training, facade & pure-host server
     "tensa-tensor", "tensa-autograd", "tensa-nn", "tensa-graph",
@@ -430,4 +470,4 @@ cosyvoice3-golden-synthetic:
 	python3 models/cosyvoice3/scripts/convert_weights.py \
 		--export-synthetic-golden "$(or $(COSYVOICE3_GOLDEN_OUT),target/cosyvoice3-golden)"
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp golden-check golden-record web-install web-dev web-build studio-native-build studio-native-run studio-native-check studio-native-test build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic

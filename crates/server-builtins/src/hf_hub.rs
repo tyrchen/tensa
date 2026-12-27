@@ -25,9 +25,11 @@ use reqwest::{
     Client, StatusCode,
     header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue},
 };
-use secrecy::{ExposeSecret, SecretString};
+use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tensa_core::{FileName, RepoPath};
+use tensa_hub::{DownloadFilter, HubOptions};
 use tokio::io::AsyncWriteExt;
 use url::Url;
 
@@ -199,77 +201,31 @@ struct DatasetCompleteMarker {
     repo_id: String,
     subset: String,
     split: String,
-    files: Vec<String>,
+    files: Vec<FileName>,
 }
 
 #[derive(Debug, Deserialize)]
 struct HfTreeEntry {
     #[serde(rename = "type", default)]
     entry_type: String,
-    path: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct HfModelInfo {
-    sha: String,
-    #[serde(default)]
-    siblings: Vec<HfModelSibling>,
-}
-
-#[derive(Debug, Deserialize)]
-struct HfModelSibling {
-    rfilename: String,
+    path: RepoPath,
 }
 
 /// Default Hugging Face model hub cache root (`~/.cache/huggingface/hub`).
 #[must_use]
 pub fn default_hf_models_cache_root() -> PathBuf {
-    if let Ok(dir) = std::env::var("HF_HUB_CACHE")
-        && !dir.trim().is_empty()
-    {
-        return PathBuf::from(dir);
-    }
-    if let Ok(home) = std::env::var("HF_HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home).join("hub");
-    }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".cache")
-            .join("huggingface")
-            .join("hub");
-    }
-    std::env::temp_dir().join("tensa-hf-hub")
-}
-
-fn should_fetch_causal_lm_file(rel: &str) -> bool {
-    if rel.is_empty() || rel.contains("..") || rel.starts_with('/') {
-        return false;
-    }
-    let lower = rel.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "config.json"
-            | "tokenizer.json"
-            | "tokenizer_config.json"
-            | "generation_config.json"
-            | "special_tokens_map.json"
-            | "chat_template.jinja"
-            | "vocab.json"
-            | "merges.txt"
-    ) || lower.ends_with(".safetensors")
-        || lower.ends_with(".safetensors.index.json")
+    tensa_hub::default_hf_cache_dir()
 }
 
 /// Downloads a Hugging Face Causal LM checkpoint into standard
 /// `~/.cache/huggingface/hub/models--<org>--<repo>/snapshots/<sha>/` layout (zero Python) when
-/// not already cached locally.
+/// not already cached locally (`clade:RFC-159`).
 ///
 /// # Errors
 ///
-/// Returns an error if `repo_id` is invalid, offline mode is active without a cached snapshot, or
-/// any required file fails to download.
+/// Returns an error if `repo_id` is invalid, any remote sibling path fails [`RepoPath`]
+/// validation, offline mode is active without a cached snapshot, or any required file fails to
+/// download.
 #[allow(clippy::disallowed_methods)]
 pub async fn download_hf_model_snapshot(
     repo_id: &str,
@@ -277,122 +233,45 @@ pub async fn download_hf_model_snapshot(
     opts: &HfDatasetPullOptions,
 ) -> Result<PathBuf> {
     validate_hf_repo_id(repo_id)?;
-    let repo_dir = hub_cache_root.join(format!("models--{}", repo_id.replace('/', "--")));
-    let snapshots_dir = repo_dir.join("snapshots");
 
     // Fast path: reuse any complete existing snapshot on disk.
-    if let Ok(rd) = fs::read_dir(&snapshots_dir) {
-        let mut dirs: Vec<PathBuf> = rd
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| {
-                p.is_dir() && p.join("config.json").is_file() && p.join("tokenizer.json").is_file()
-            })
-            .collect();
-        dirs.sort();
-        if let Some(found) = dirs.pop() {
-            return Ok(found);
-        }
+    if let Some(found) = tensa_hub::find_cached_snapshot(hub_cache_root, repo_id, "main", |p| {
+        p.join("config.json").is_file() && p.join("tokenizer.json").is_file()
+    }) {
+        return Ok(found);
     }
 
-    if opts.offline {
-        bail!(
-            "model `{repo_id}` is not cached under `{}` and HF_HUB_OFFLINE is active",
-            snapshots_dir.display()
-        );
-    }
+    let mut hub_opts = HubOptions::from_env(Some(opts.endpoint.clone()), opts.offline);
+    hub_opts.token = opts.token.clone();
+    hub_opts.cache_dir = Some(hub_cache_root.to_path_buf());
+    hub_opts.show_progress = false;
 
-    let base_url = parse_endpoint_url(&opts.endpoint)?;
-    let base_str = base_url.as_str().trim_end_matches('/');
-    let client = build_http_client()?;
-
-    let meta_url = format!("{base_str}/api/models/{repo_id}/revision/main");
-    let mut req = client.get(&meta_url);
-    if let Some(ref tok) = opts.token {
-        req = req.header(AUTHORIZATION, bearer_header(tok)?);
-    }
-    let resp = req
-        .send()
-        .await
-        .with_context(|| format!("failed querying model metadata `{meta_url}`"))?;
-    if !resp.status().is_success() {
-        bail!(
-            "HuggingFace model `{repo_id}` metadata returned HTTP {}. Set HF_TOKEN if gated.",
-            resp.status()
-        );
-    }
-    let info: HfModelInfo = resp
-        .json()
-        .await
-        .context("failed parsing HuggingFace model metadata JSON")?;
-    validate_hf_segment("snapshot sha", &info.sha)?;
-
-    let files: Vec<String> = info
-        .siblings
-        .into_iter()
-        .map(|s| s.rfilename)
-        .filter(|r| should_fetch_causal_lm_file(r))
-        .collect();
-    if files.is_empty() {
-        bail!("HuggingFace model `{repo_id}` has no downloadable safetensors/config files");
-    }
-
-    let snap_dir = snapshots_dir.join(&info.sha);
-    tokio::fs::create_dir_all(&snap_dir).await?;
-
-    for rel in &files {
-        let dest = snap_dir.join(rel);
-        if let Some(parent) = dest.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        if tokio::fs::metadata(&dest)
-            .await
-            .is_ok_and(|m| m.is_file() && m.len() > 0)
-        {
-            continue;
-        }
-        let url = format!("{base_str}/{repo_id}/resolve/{}/{rel}", info.sha);
-        download_shard_atomic(&client, &url, &dest, opts.token.as_ref(), base_str).await?;
-    }
-
-    let refs_dir = repo_dir.join("refs");
-    tokio::fs::create_dir_all(&refs_dir).await?;
-    let _ = tokio::fs::write(refs_dir.join("main"), &info.sha).await;
-
-    Ok(snap_dir)
+    let downloaded = tensa_hub::download_repo_files(
+        repo_id,
+        hub_cache_root,
+        &hub_opts,
+        DownloadFilter::CausalLm,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(downloaded.snapshot_dir)
 }
 
 fn build_http_client() -> Result<Client> {
-    Client::builder()
-        .connect_timeout(Duration::from_secs(30))
-        .read_timeout(Duration::from_secs(180))
-        .user_agent(format!("tensa/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .context("failed to build HTTP client for HuggingFace Hub")
+    tensa_hub::build_http_client(
+        &format!("tensa/{}", env!("CARGO_PKG_VERSION")),
+        Duration::from_secs(30),
+        Duration::from_secs(180),
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn bearer_header(token: &SecretString) -> Result<HeaderValue> {
-    let mut val = HeaderValue::from_str(&format!("Bearer {}", token.expose_secret()))
-        .context("HF_TOKEN contains invalid HTTP header characters")?;
-    val.set_sensitive(true);
-    Ok(val)
+    tensa_hub::bearer_header(token).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 fn parse_endpoint_url(endpoint: &str) -> Result<Url> {
-    let url = Url::parse(endpoint.trim_end_matches('/'))
-        .with_context(|| format!("invalid HF endpoint URL `{endpoint}`"))?;
-    match url.scheme() {
-        "https" => Ok(url),
-        "http"
-            if matches!(
-                url.host_str(),
-                Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
-            ) =>
-        {
-            Ok(url)
-        }
-        other => bail!("refusing insecure HF endpoint scheme `{other}` (use https)"),
-    }
+    tensa_hub::validate_endpoint(endpoint).map_err(|e| anyhow::anyhow!("{e}"))
 }
 
 /// Resolves a `--data` argument that may be either a local path or a `hf:org/repo[:subset][:split]`
@@ -449,7 +328,7 @@ pub async fn resolve_or_download_hf_dataset(
         && marker
             .files
             .iter()
-            .all(|f| fs::metadata(target_dir.join(f)).is_ok_and(|m| m.is_file() && m.len() > 0))
+            .all(|f| fs::metadata(f.join_to(&target_dir)).is_ok_and(|m| m.is_file() && m.len() > 0))
     {
         return Ok((target_dir, true));
     }
@@ -571,26 +450,27 @@ pub async fn resolve_or_download_hf_dataset(
             .await
             .context("failed to parse HuggingFace dataset tree JSON")?;
 
-        let files: Vec<String> = entries
+        let files: Vec<RepoPath> = entries
             .into_iter()
             .filter(|e| e.entry_type.is_empty() || e.entry_type == "file")
             .map(|e| e.path)
             .collect();
 
         for ext in [".parquet", ".jsonl", ".csv"] {
-            let mut matched: Vec<String> = files
+            let mut matched: Vec<RepoPath> = files
                 .iter()
-                .filter(|p| p.to_ascii_lowercase().ends_with(ext))
+                .filter(|p| p.as_str().to_ascii_lowercase().ends_with(ext))
                 .cloned()
                 .collect();
             if matched.is_empty() {
                 continue;
             }
             matched.sort();
-            let split_filtered: Vec<String> = matched
+            let split_filtered: Vec<RepoPath> = matched
                 .iter()
                 .filter(|p| {
-                    p.to_ascii_lowercase()
+                    p.as_str()
+                        .to_ascii_lowercase()
                         .contains(&spec.split.to_ascii_lowercase())
                 })
                 .cloned()
@@ -601,12 +481,10 @@ pub async fn resolve_or_download_hf_dataset(
                 split_filtered
             };
             for (i, rel) in chosen.into_iter().take(opts.max_shards).enumerate() {
-                let encoded_rel = rel.trim_start_matches('/');
-                let url = format!(
-                    "{base_str}/datasets/{}/resolve/main/{encoded_rel}",
-                    spec.repo_id
-                );
-                download_urls.push((format!("shard-{i:05}{ext}"), url));
+                let url =
+                    tensa_hub::build_hf_dataset_resolve_url(&base_url, &spec.repo_id, "main", &rel)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                download_urls.push((format!("shard-{i:05}{ext}"), url.to_string()));
             }
             break;
         }
@@ -630,9 +508,10 @@ pub async fn resolve_or_download_hf_dataset(
 
     let mut written_files = Vec::with_capacity(download_urls.len());
     for (local_name, url) in &download_urls {
-        let dest = target_dir.join(local_name);
+        let local_fname = FileName::parse(local_name).map_err(|e| anyhow::anyhow!("{e}"))?;
+        let dest = local_fname.join_to(&target_dir);
         download_shard_atomic(&client, url, &dest, opts.token.as_ref(), base_str).await?;
-        written_files.push(local_name.clone());
+        written_files.push(local_fname);
     }
 
     let marker = DatasetCompleteMarker {
@@ -1497,6 +1376,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(snap1, snap2);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_should_reject_traversal_sibling_and_accept_double_dot_filename_and_subdir() {
+        use axum::{Router, routing::get};
+
+        let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let app = Router::new()
+            .route("/demo/evil-lm/revision/main", get(|| async { "unused" }))
+            .route(
+                "/api/models/demo/evil-lm/revision/main",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "sha": sha,
+                        "siblings": [
+                            { "rfilename": "config.json" },
+                            { "rfilename": "../escape.safetensors" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/api/models/demo/valid-lm/revision/main",
+                get(move || async move {
+                    axum::Json(serde_json::json!({
+                        "sha": sha,
+                        "siblings": [
+                            { "rfilename": "config.json" },
+                            { "rfilename": "tokenizer.json" },
+                            { "rfilename": "a..b.safetensors" },
+                            { "rfilename": "alignment_tokenizer/tokenizer.json" }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/demo/valid-lm/resolve/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/{*file}",
+                get(
+                    |axum::extract::Path(file): axum::extract::Path<String>| async move {
+                        format!("bytes-for-{file}")
+                    },
+                ),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let hub_root = tempfile::tempdir().unwrap();
+        let opts = HfDatasetPullOptions {
+            endpoint: format!("http://{addr}"),
+            token: None,
+            cache_root: hub_root.path().to_path_buf(),
+            offline: false,
+            max_shards: 8,
+        };
+
+        let err = download_hf_model_snapshot("demo/evil-lm", hub_root.path(), &opts)
+            .await
+            .expect_err("traversal sibling must fail entire download");
+        assert!(
+            err.to_string().contains("repository file list"),
+            "unexpected error: {err}"
+        );
+
+        let ok_dir = download_hf_model_snapshot("demo/valid-lm", hub_root.path(), &opts)
+            .await
+            .expect("valid a..b.safetensors must succeed");
+        assert!(ok_dir.join("a..b.safetensors").is_file());
 
         server.abort();
     }

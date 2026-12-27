@@ -290,7 +290,7 @@ struct HeadBundleManifest {
     arch: HeadArch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     prompt_sha256: Option<String>,
-    weights_file: String,
+    weights_file: tensa_core::FileName,
     weights_blake3: String,
 }
 
@@ -497,7 +497,8 @@ impl TrainedHead {
             temperature: self.temperature,
             arch: self.arch,
             prompt_sha256: self.prompt_sha256.clone(),
-            weights_file: weights_file.to_owned(),
+            weights_file: tensa_core::FileName::parse(weights_file)
+                .map_err(|e| StrandsDeciderError::Config(e.to_string()))?,
             weights_blake3: digest,
         };
         let manifest_json = serde_json::to_string_pretty(&manifest)?;
@@ -513,17 +514,13 @@ impl TrainedHead {
     /// Returns [`StrandsDeciderError`] on tampered checksum, prompt drift, or invalid shapes.
     #[allow(clippy::disallowed_methods)]
     pub fn load_bundle(dir: &Path, expected_prompt_sha256: Option<&str>) -> Result<Self> {
-        let allowed_roots = tensa_core::allowed_checkpoint_roots(dir)?;
-        let manifest_path = dir.join("manifest.json");
-        let canonical_manifest = std::fs::canonicalize(&manifest_path)?;
-        if !allowed_roots
-            .iter()
-            .any(|root| canonical_manifest.starts_with(root))
-        {
-            return Err(StrandsDeciderError::Config(
-                "manifest.json resolves outside allowed checkpoint roots".to_owned(),
-            ));
-        }
+        let root = tensa_core::CheckpointRoot::open(dir)
+            .map_err(|e| StrandsDeciderError::Config(e.to_string()))?;
+        let manifest_name = tensa_core::FileName::parse("manifest.json")
+            .map_err(|e| StrandsDeciderError::Config(e.to_string()))?;
+        let canonical_manifest = root
+            .resolve_file(&manifest_name)
+            .map_err(|e| StrandsDeciderError::Config(e.to_string()))?;
         let manifest_bytes = read_bounded(
             &canonical_manifest,
             MAX_JSON_BYTES,
@@ -544,34 +541,9 @@ impl TrainedHead {
                 manifest.name, manifest.prompt_sha256
             )));
         }
-        let is_plain_filename = !manifest.weights_file.is_empty()
-            && !manifest.weights_file.contains('\0')
-            && !manifest.weights_file.contains('/')
-            && !manifest.weights_file.contains('\\')
-            && {
-                let mut comps = Path::new(&manifest.weights_file).components();
-                matches!(
-                    (comps.next(), comps.next()),
-                    (Some(std::path::Component::Normal(_)), None)
-                )
-            };
-        if !is_plain_filename {
-            return Err(StrandsDeciderError::Config(format!(
-                "unsafe weights_file path `{}`",
-                manifest.weights_file
-            )));
-        }
-        let weights_path = dir.join(&manifest.weights_file);
-        let canonical_weights = std::fs::canonicalize(&weights_path)?;
-        if !allowed_roots
-            .iter()
-            .any(|root| canonical_weights.starts_with(root))
-        {
-            return Err(StrandsDeciderError::Config(format!(
-                "weights_file `{}` resolves outside allowed checkpoint roots",
-                manifest.weights_file
-            )));
-        }
+        let canonical_weights = root
+            .resolve_file(&manifest.weights_file)
+            .map_err(|e| StrandsDeciderError::Config(e.to_string()))?;
         let weights_bytes = read_bounded(
             &canonical_weights,
             MAX_WEIGHT_BYTES,
@@ -580,7 +552,7 @@ impl TrainedHead {
         let actual_digest = blake3::hash(&weights_bytes).to_hex().to_string();
         if actual_digest != manifest.weights_blake3 {
             return Err(StrandsDeciderError::Weight {
-                name: manifest.weights_file,
+                name: manifest.weights_file.into_string(),
                 reason: format!(
                     "blake3 mismatch (expected {}, got {actual_digest})",
                     manifest.weights_blake3
@@ -590,7 +562,7 @@ impl TrainedHead {
 
         let st =
             SafeTensors::deserialize(&weights_bytes).map_err(|e| StrandsDeciderError::Weight {
-                name: manifest.weights_file.clone(),
+                name: manifest.weights_file.as_str().to_owned(),
                 reason: e.to_string(),
             })?;
         let d = manifest.hidden_size;

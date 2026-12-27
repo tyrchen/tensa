@@ -90,6 +90,7 @@ hf_io = [
     "dep:reqwest",
     "dep:secrecy",
     "dep:sha2",
+    "dep:tensa-hub",
     "dep:url",
 ]
 train = [
@@ -157,6 +158,7 @@ tensa-f5-tts = { workspace = true, optional = true }
 tensa-fish-realtime = { workspace = true, optional = true }
 tensa-flux-schnell = { workspace = true, optional = true }
 tensa-gemma4 = { workspace = true, optional = true }
+tensa-hub = { workspace = true, optional = true }
 tensa-index-tts = { workspace = true, optional = true }
 tensa-lm-train = { workspace = true, optional = true }
 tensa-ltx = { workspace = true, optional = true }

@@ -14,6 +14,7 @@ pub mod error;
 pub mod fp8;
 pub mod lifecycle;
 pub mod model_runtime;
+pub mod names;
 pub mod pod;
 pub mod quant;
 pub mod types;
@@ -37,6 +38,10 @@ pub use lifecycle::{LifecycleState, LiveResourceSnapshot, ResourceLifecycle};
 pub use model_runtime::{
     AtomicScratchArena, BufferSlice, ModelRuntime, ResidencyBuilder, ScopedBatch,
     ScopedInflightBatch, SharedBuffer,
+};
+pub use names::{
+    CheckpointRoot, FileName, MAX_PATH_SEGMENT_BYTES, MAX_REPO_PATH_BYTES, MAX_SHARD_INDEX_BYTES,
+    PathNameError, PathNameErrorKind, PathNameKind, RepoPath, ShardIndex, format_escaped_name,
 };
 pub use pod::PodElement;
 pub use quant::{QuantView, QuantWeight, dequantize_mlx_affine_f32, quantize_bf16_mlx_affine};

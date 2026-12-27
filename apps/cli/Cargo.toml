@@ -108,6 +108,7 @@ tensa.workspace = true
 tensa-audio-train.workspace = true
 tensa-cohere-asr = { workspace = true, optional = true }
 tensa-core.workspace = true
+tensa-hub.workspace = true
 tensa-index-tts = { workspace = true, optional = true }
 tensa-lm-train.workspace = true
 tensa-runtime.workspace = true

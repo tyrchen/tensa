@@ -6,9 +6,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use futures_util::StreamExt as _;
 use serde::Serialize;
-use tokio::io::AsyncWriteExt as _;
+use tensa_core::RepoPath;
+use tensa_hub::{HubOptions, download_exact_files_to_dir};
 
 use crate::pipeline::PipelineError;
 
@@ -228,7 +228,8 @@ impl ModelRegistry {
         }
     }
 
-    /// Downloads any missing or partially downloaded LTX-2.5 8-bit weights with HTTP Range resume.
+    /// Downloads any missing or partially downloaded LTX-2.5 8-bit weights with HTTP Range resume
+    /// via `tensa-hub` (`clade:RFC-159`).
     ///
     /// # Errors
     /// Returns [`PipelineError::Download`] on authentication or network failure.
@@ -241,64 +242,31 @@ impl ModelRegistry {
                 "HF_TOKEN not set and ~/.cache/huggingface/token not found".to_owned(),
             )
         })?;
-        let client = reqwest::Client::new();
+        let mut opts = HubOptions::from_env(None, false);
+        opts.token = Some(token.into());
+        opts.show_progress = false;
 
-        for item in self.status() {
+        let statuses = self.status();
+        let mut specs: Vec<(&str, RepoPath, u64)> = Vec::new();
+        for item in &statuses {
             if item.ready {
                 on_progress(&item.id, item.actual_bytes, item.expected_bytes);
                 continue;
             }
-            let dest = self.root.join(&item.hf_path);
-            if let Some(parent) = dest.parent() {
-                tokio::fs::create_dir_all(parent).await?;
-            }
-            let existing = tokio::fs::metadata(&dest).await.map_or(0, |m| m.len());
-            let url = format!(
-                "https://huggingface.co/{HF_REPO_ID}/resolve/main/{}",
-                item.hf_path
-            );
-
-            let mut req = client
-                .get(&url)
-                .header(reqwest::header::AUTHORIZATION, format!("Bearer {token}"));
-            if existing > 0 && existing < item.expected_bytes {
-                req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
-            }
-
-            let resp = req.send().await.map_err(|e| {
-                PipelineError::Download(format!("GET {} failed: {e}", item.hf_path))
-            })?;
-            if !resp.status().is_success() && resp.status() != reqwest::StatusCode::PARTIAL_CONTENT
-            {
-                return Err(PipelineError::Download(format!(
-                    "HTTP {} downloading {} (accept license at https://huggingface.co/{HF_REPO_ID})",
-                    resp.status(),
-                    item.hf_path
-                )));
-            }
-
-            let resume = resp.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-            let mut file = if resume {
-                tokio::fs::OpenOptions::new()
-                    .append(true)
-                    .create(true)
-                    .open(&dest)
-                    .await?
-            } else {
-                tokio::fs::File::create(&dest).await?
-            };
-
-            let mut written = if resume { existing } else { 0 };
-            let mut stream = resp.bytes_stream();
-            while let Some(chunk) = stream.next().await {
-                let bytes = chunk
-                    .map_err(|e| PipelineError::Download(format!("stream read error: {e}")))?;
-                file.write_all(&bytes).await?;
-                written = written.saturating_add(bytes.len() as u64);
-                on_progress(&item.id, written, item.expected_bytes);
-            }
-            file.flush().await?;
+            let rp = RepoPath::parse(&item.hf_path)
+                .map_err(|e| PipelineError::Download(e.to_string()))?;
+            specs.push((item.id.as_str(), rp, item.expected_bytes));
         }
-        Ok(())
+        if specs.is_empty() {
+            return Ok(());
+        }
+
+        download_exact_files_to_dir(HF_REPO_ID, &specs, &self.root, &opts, on_progress)
+            .await
+            .map_err(|e| {
+                PipelineError::Download(format!(
+                    "{e} (accept license at https://huggingface.co/{HF_REPO_ID})"
+                ))
+            })
     }
 }
