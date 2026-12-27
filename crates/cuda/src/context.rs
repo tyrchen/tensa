@@ -30,7 +30,9 @@ const GRAPHS_ENV: &str = "TENSA_CUDA_GRAPHS";
 const LEGACY_GRAPHS_ENV: &str = "QWEN4_CUDA_GRAPHS";
 /// Environment variable disabling `cuBLASLt` training GEMM routing when set to `0`.
 const CUBLASLT_ENV: &str = "TENSA_CUDA_CUBLASLT";
-/// Environment variable enabling TF32 Tensor Cores for FP32 `cuBLASLt` GEMM when set to `1`.
+/// Environment variable controlling TF32 Tensor Cores for FP32 `cuBLASLt` GEMM.
+/// Defaults to enabled on SM80+ (Ampere/Ada/Hopper/Blackwell); set to `0` or `false` to force
+/// strict IEEE FP32 accumulation without TF32 input rounding.
 const TF32_ENV: &str = "TENSA_CUDA_TF32";
 
 /// Lightweight synchronization event bridging compute and async H2D/D2H transfer streams
@@ -290,8 +292,10 @@ impl CudaContext {
             .or_else(|_| std::env::var(LEGACY_GRAPHS_ENV))
             .map_or(true, |v| v != "0");
         let cublaslt_enabled = std::env::var(CUBLASLT_ENV).map_or(true, |v| v != "0");
-        let allow_tf32 =
-            std::env::var(TF32_ENV).is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let allow_tf32 = match std::env::var(TF32_ENV) {
+            Ok(v) => v != "0" && !v.eq_ignore_ascii_case("false"),
+            Err(_) => compute_capability.0 >= 8,
+        };
         Ok(Self {
             graphs: Arc::new(Mutex::new(GraphCache::new(
                 Arc::clone(&ctx),
@@ -890,8 +894,27 @@ impl Backend for CudaContext {
     }
 
     fn buffer_from_slice<T: Copy>(&self, data: &[T]) -> Result<CudaBuffer> {
-        let mut buf = self.alloc_buffer(size_of_val(data), Placement::Host)?;
+        let len_bytes = size_of_val(data);
+        let mut buf = self.alloc_buffer(len_bytes, Placement::Host)?;
         buf.write_slice(data)?;
+        if len_bytes > 4096 && self.ctx.bind_to_thread().is_ok() {
+            let device = sys::CUmemLocation {
+                type_: sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE,
+                id: i32::try_from(self.ctx.ordinal()).unwrap_or(0),
+            };
+            // SAFETY: `buf.allocation()` is a live managed allocation on this bound CUDA context;
+            // asynchronous prefetch bulk-DMAs CPU-initialized pages to HBM on `self.stream` so
+            // subsequent kernels avoid per-page UVM faults.
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = result::mem_prefetch_async(
+                    buf.allocation().ptr(),
+                    buf.allocation().len_bytes(),
+                    device,
+                    self.stream.cu_stream(),
+                );
+            }
+        }
         Ok(buf)
     }
 

@@ -126,6 +126,16 @@ impl<B: Backend> SharedVisionOps<B> {
             hw: hw as u32,
             act_mode: 0,
         };
+        if let Some(tiled) = &self.nchw_f32_to_nhwc_bf16_tiled {
+            enc.set_kernel(tiled)?;
+            enc.set_buffer(0, x_f32)?;
+            enc.set_buffer(1, y_bf16)?;
+            enc.set_bytes(2, &params)?;
+            return enc.dispatch_threadgroups(
+                (hw.div_ceil(32), channels.div_ceil(32), batch),
+                (32, 8, 1),
+            );
+        }
         enc.set_kernel(&self.nchw_f32_to_nhwc_bf16)?;
         enc.set_buffer(0, x_f32)?;
         enc.set_buffer(1, y_bf16)?;
