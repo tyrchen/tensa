@@ -82,6 +82,34 @@ pub struct SafetensorsRepo {
     metadata: HashMap<String, serde_json::Value>,
 }
 
+/// When `canonical_dir` is a standard Hugging Face Hub snapshot directory
+/// (`<repo_cache>/snapshots/<rev>`), returns the canonicalized sibling `<repo_cache>/blobs`
+/// directory (requiring `blobs` to be a real non-symlink directory) so standard HF cache symlinks
+/// (`../../blobs/<sha256>`) remain inside the trusted repository cache boundary.
+#[allow(clippy::disallowed_methods)]
+fn hf_snapshot_blobs_root(canonical_dir: &Path) -> Option<PathBuf> {
+    let snapshots_dir = canonical_dir.parent()?;
+    if snapshots_dir.file_name().and_then(|n| n.to_str()) != Some("snapshots") {
+        return None;
+    }
+    let repo_dir = snapshots_dir.parent()?;
+    let blobs_dir = repo_dir.join("blobs");
+    let meta = std::fs::symlink_metadata(&blobs_dir).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    std::fs::canonicalize(blobs_dir).ok()
+}
+
+fn is_allowed_weight_target(
+    canonical_target: &Path,
+    canonical_dir: &Path,
+    hf_blobs: Option<&Path>,
+) -> bool {
+    canonical_target.starts_with(canonical_dir)
+        || hf_blobs.is_some_and(|blobs| canonical_target.parent() == Some(blobs))
+}
+
 impl SafetensorsRepo {
     /// Opens and parses the JSON headers of all `.safetensors` shards in `model_dir` (supporting
     /// both sharded `model.safetensors.index.json` and single-file `model.safetensors`).
@@ -92,6 +120,8 @@ impl SafetensorsRepo {
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     pub fn open(model_dir: &Path) -> Result<Self> {
         let index_path = model_dir.join("model.safetensors.index.json");
+        let canonical_dir = std::fs::canonicalize(model_dir)?;
+        let hf_blobs = hf_snapshot_blobs_root(&canonical_dir);
         let shard_paths: Vec<PathBuf> = if index_path.exists() {
             let text = std::fs::read_to_string(&index_path)?;
             let idx: SafetensorsIndex =
@@ -99,7 +129,6 @@ impl SafetensorsRepo {
                     kernel: "SafetensorsRepo::open",
                     reason: format!("invalid index JSON: {e}"),
                 })?;
-            let canonical_dir = std::fs::canonicalize(model_dir)?;
             let unique: BTreeSet<String> = idx.weight_map.into_values().collect();
             let mut paths = Vec::with_capacity(unique.len());
             for name in unique {
@@ -128,7 +157,7 @@ impl SafetensorsRepo {
                 }
                 let joined = model_dir.join(&name);
                 if let Ok(canon) = std::fs::canonicalize(&joined)
-                    && !canon.starts_with(&canonical_dir)
+                    && !is_allowed_weight_target(&canon, &canonical_dir, hf_blobs.as_deref())
                 {
                     return Err(BackendError::InvalidArgs {
                         kernel: "SafetensorsRepo::open",
@@ -146,9 +175,8 @@ impl SafetensorsRepo {
                     reason: format!("no safetensors files found in {}", model_dir.display()),
                 });
             }
-            let canonical_dir = std::fs::canonicalize(model_dir)?;
             let canonical_single = std::fs::canonicalize(&single)?;
-            if !canonical_single.starts_with(&canonical_dir) {
+            if !is_allowed_weight_target(&canonical_single, &canonical_dir, hf_blobs.as_deref()) {
                 return Err(BackendError::InvalidArgs {
                     kernel: "SafetensorsRepo::open",
                     reason: "model.safetensors symlink resolves outside model_dir".to_owned(),

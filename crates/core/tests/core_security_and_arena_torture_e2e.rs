@@ -723,6 +723,71 @@ fn cwe22_rejects_mixed_valid_and_poisoned_shard_in_weight_map() -> Result<(), Bo
     Ok(())
 }
 
+#[cfg(unix)]
+#[test]
+fn cwe22_accepts_hf_hub_snapshot_blob_symlinks_and_blocks_escape() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new()?;
+    let repo_root = tmp.path().join("models--org--demo");
+    let blobs_dir = repo_root.join("blobs");
+    let snap_dir = repo_root.join("snapshots").join("rev123");
+    let sharded_snap_dir = repo_root.join("snapshots").join("rev456");
+    fs::create_dir_all(&blobs_dir)?;
+    fs::create_dir_all(&snap_dir)?;
+    fs::create_dir_all(&sharded_snap_dir)?;
+
+    let blob_file = blobs_dir.join("deadbeef0123456789");
+    write_valid_safetensors(&blob_file, "w", &[3.5, -1.25])?;
+
+    // 1. Single-file HF snapshot symlink (`../../blobs/<hash>`) must succeed.
+    symlink(
+        Path::new("../../blobs/deadbeef0123456789"),
+        snap_dir.join("model.safetensors"),
+    )?;
+    let repo = SafetensorsRepo::open(&snap_dir)?;
+    assert_eq!(repo.load_f32_vec("w")?, vec![3.5, -1.25]);
+
+    // 2. Sharded HF snapshot symlink (`../../blobs/<hash>`) must succeed.
+    symlink(
+        Path::new("../../blobs/deadbeef0123456789"),
+        sharded_snap_dir.join("model-00001-of-00001.safetensors"),
+    )?;
+    write_index_json(
+        &sharded_snap_dir,
+        &[("w", "model-00001-of-00001.safetensors")],
+    )?;
+    let sharded_repo = SafetensorsRepo::open(&sharded_snap_dir)?;
+    assert_eq!(sharded_repo.load_f32_vec("w")?, vec![3.5, -1.25]);
+
+    // 3. Symlink escaping outside `blobs/` (e.g. external directory) must still be rejected.
+    let outside = TempDir::new()?;
+    let secret = outside.path().join("secret.safetensors");
+    write_valid_safetensors(&secret, "w", &[9.0])?;
+    let evil_snap = repo_root.join("snapshots").join("rev_evil");
+    fs::create_dir_all(&evil_snap)?;
+    symlink(&secret, evil_snap.join("model.safetensors"))?;
+    assert!(matches!(
+        SafetensorsRepo::open(&evil_snap),
+        Err(BackendError::InvalidArgs { .. })
+    ));
+
+    // 4. Forged `blobs` symlink pointing to an external directory must be rejected.
+    let forged_repo = tmp.path().join("models--org--forged");
+    let forged_snap = forged_repo.join("snapshots").join("rev789");
+    fs::create_dir_all(&forged_snap)?;
+    symlink(outside.path(), forged_repo.join("blobs"))?;
+    symlink(
+        Path::new("../../blobs/secret.safetensors"),
+        forged_snap.join("model.safetensors"),
+    )?;
+    assert!(matches!(
+        SafetensorsRepo::open(&forged_snap),
+        Err(BackendError::InvalidArgs { .. })
+    ));
+    Ok(())
+}
+
 // ===========================================================================
 // Section B: Safetensors Adversarial Format Fuzzing (15 tests)
 // ===========================================================================
