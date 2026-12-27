@@ -30,7 +30,7 @@ use tensa_core::Backend;
 use tensa_f5_tts::{
     DEFAULT_F5_CHUNK_MAX_UNITS, F5Config, F5DiT, F5Tokenizer, F5VoiceMeta, F5VoiceName,
     F5VoiceStore, LoraConfig, MAX_LORA_BYTES, MAX_REF_TEXT_BYTES, MAX_REF_WAV_BYTES, SampleOptions,
-    SaveF5VoiceInput, TARGET_SR, chunk_f5_text, concat_with_crossfade,
+    SaveF5VoiceInput, TARGET_SR, chunk_f5_text, compute_total_duration, concat_with_crossfade,
     decode_wav_bytes_24k_normalized, encode_wav_pcm16_24k_bytes, normalize_ref_text,
     synthesize_f5_clip_with_options, vocos_mel_f5,
 };
@@ -56,6 +56,46 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 /// Maximum number of concurrent in-flight F5-TTS synthesis jobs allowed to hold loaded voice
 /// snapshots (up to 128 MiB LoRA bytes each) in host memory at once.
 const MAX_INFLIGHT_F5_JOBS: usize = 4;
+
+/// Maximum number of auto-chunked sentences permitted in a single F5-TTS synthesis request.
+const MAX_F5_CHUNKS_PER_REQUEST: usize = 32;
+
+/// Maximum cumulative generated Log-Mel frames across all chunks in a single F5-TTS request
+/// (`16_384` frames ~= 174 s at 24 kHz / hop 256, ~16 MiB f32 PCM), bounding both host memory
+/// and single-request GPU actor occupancy.
+const MAX_F5_TOTAL_GEN_FRAMES: usize = 16_384;
+
+fn validate_chunk_budget(
+    chunks: &[String],
+    ref_frames: usize,
+    ref_text_clean: &str,
+    speed: f32,
+) -> Result<(), String> {
+    if chunks.is_empty() {
+        return Err("target text produced zero synthesis chunks".to_owned());
+    }
+    if chunks.len() > MAX_F5_CHUNKS_PER_REQUEST {
+        return Err(format!(
+            "input splits into {} chunks, exceeding maximum allowed \
+             ({MAX_F5_CHUNKS_PER_REQUEST}); shorten input text or increase `chunkMaxUnits`",
+            chunks.len()
+        ));
+    }
+    let mut total_gen_frames = 0usize;
+    for seg in chunks {
+        let total = compute_total_duration(ref_frames, ref_text_clean, seg, speed);
+        let gen_frames = total.saturating_sub(ref_frames);
+        total_gen_frames = total_gen_frames.saturating_add(gen_frames);
+        if total_gen_frames > MAX_F5_TOTAL_GEN_FRAMES {
+            return Err(format!(
+                "estimated cumulative synthesis length exceeds maximum allowed \
+                 ({MAX_F5_TOTAL_GEN_FRAMES} frames, ~174s); shorten the input text or reference \
+                 audio"
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Maximum time the shared GPU worker waits on a full streaming channel before abandoning a
 /// stalled client so other synthesis requests are never blocked indefinitely.
@@ -617,6 +657,12 @@ impl LoadedF5Tts {
                                 } else {
                                     vec![job.text.clone()]
                                 };
+                                validate_chunk_budget(
+                                    &chunks_text,
+                                    ref_mel.dims()[1],
+                                    &ref_text_clean,
+                                    job.speed,
+                                )?;
                                 let opts = SampleOptions {
                                     use_epss: job.use_epss,
                                     cfg_skip_tail: job.cfg_skip_tail,
@@ -702,6 +748,12 @@ impl LoadedF5Tts {
                                 } else {
                                     vec![job.text.clone()]
                                 };
+                                validate_chunk_budget(
+                                    &chunks_text,
+                                    ref_mel.dims()[1],
+                                    &ref_text_clean,
+                                    job.speed,
+                                )?;
                                 let opts = SampleOptions {
                                     use_epss: job.use_epss,
                                     cfg_skip_tail: job.cfg_skip_tail,
@@ -1043,6 +1095,20 @@ async fn build_f5_job(
                 .to_owned(),
         );
     };
+
+    let ref_text_clean = normalize_ref_text(&ref_text);
+    let est_ref_frames = (ref_wav_24k.len() / 256).max(1);
+    let preview_chunks = if params.auto_chunk {
+        chunk_f5_text(params.text, chunk_max_units)
+    } else {
+        vec![params.text.to_owned()]
+    };
+    validate_chunk_budget(
+        &preview_chunks,
+        est_ref_frames,
+        &ref_text_clean,
+        params.speed,
+    )?;
 
     Ok(F5SynthJob {
         text: params.text.to_owned(),
@@ -1405,5 +1471,19 @@ mod tests {
             Duration::from_millis(30),
         ));
         assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_validate_chunk_budget_rejects_excessive_chunks_and_frames() {
+        let normal = vec!["你好，这是一个正常测试句子。".to_owned(); 3];
+        assert!(validate_chunk_budget(&normal, 300, "参考文本。 ", 1.0).is_ok());
+
+        // Exceeds MAX_F5_CHUNKS_PER_REQUEST
+        let many_chunks = vec!["短句。".to_owned(); MAX_F5_CHUNKS_PER_REQUEST + 1];
+        assert!(validate_chunk_budget(&many_chunks, 300, "参考文本。 ", 1.0).is_err());
+
+        // Adversarial 1-byte refText with long ref_frames inflating cumulative gen frames
+        let inflated = vec!["This is a 24-char piece.".to_owned(); 10];
+        assert!(validate_chunk_budget(&inflated, 300, "a", 1.0).is_err());
     }
 }
