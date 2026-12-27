@@ -796,7 +796,17 @@ fn core_e2e_safe_join_canonical_nul_and_symlink_escape() {
 
         let good_link = root.path().join("sub/internal_link.bin");
         std::os::unix::fs::symlink(&inside_file, &good_link).expect("symlink internal");
-        assert!(safe_join_canonical(root.path(), Path::new("sub/internal_link.bin")).is_ok());
+        assert_eq!(
+            safe_join_canonical(root.path(), Path::new("sub/internal_link.bin")).expect("internal"),
+            fs::canonicalize(&inside_file).expect("canon")
+        );
+
+        std::os::unix::fs::symlink("missing", root.path().join("sub/dangling.bin"))
+            .expect("symlink dangling");
+        assert!(matches!(
+            safe_join_canonical(root.path(), Path::new("sub/dangling.bin")),
+            Err(CoreError::Io { .. })
+        ));
     }
 }
 
@@ -807,18 +817,26 @@ fn core_e2e_manifest_hf_hub_snapshot_blobs_symlink_boundary() {
         let hub = tempdir().expect("hub");
         let repo = hub.path().join("models--ACE-Music--ACE-Music-V1-Flash");
         let blobs = repo.join("blobs");
+        let shared = hub.path().join("blobs/de");
         let evil = repo.join("evil");
         let snap = repo.join("snapshots/rev123");
         fs::create_dir_all(&blobs).expect("mkdir blobs");
+        fs::create_dir_all(&shared).expect("mkdir shared");
         fs::create_dir_all(&evil).expect("mkdir evil");
         build_mock_model_tree(&snap);
 
+        // Repo-local blobs directory is allowed.
         let blob_target = blobs.join("sha256_valid");
         fs::write(&blob_target, b"blob-data").expect("write blob");
         let lm_file = snap.join("lm/model.safetensors");
         fs::remove_file(&lm_file).expect("rm lm");
         std::os::unix::fs::symlink("../../../blobs/sha256_valid", &lm_file).expect("link blob");
+        assert!(ModelManifest::load(&snap, WeightPrecision::Int4, LoopDepth::Two).is_ok());
 
+        // Hub-wide shared blob store (`<hub>/blobs/<xx>/<hash>`) is also allowed.
+        let shared_target = shared.join("adbeef");
+        fs::rename(&blob_target, &shared_target).expect("move to shared");
+        std::os::unix::fs::symlink("../../blobs/de/adbeef", &blob_target).expect("link shared");
         assert!(ModelManifest::load(&snap, WeightPrecision::Int4, LoopDepth::Two).is_ok());
 
         // Sibling directory other than `blobs/` MUST still be rejected.

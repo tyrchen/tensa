@@ -1397,6 +1397,153 @@ kernel void prim_bmm_nax32_nt_bias_gelu_f32(
     uint3 tgid [[threadgroup_position_in_grid]]
 ) { prim_bmm_nax_impl<32u, 32u, 32u, false, true, true, true>(a, b, bias, pre, act, p, tgid); }
 
+/// Native Metal 4 NAX BF16 GEMM (`a[M,K]: bfloat`, `b[N,K]: bfloat`, `bias[N]: float` -> `c[M,N]: float`,
+/// optional fused tanh-GeLU `act[M,N]: float`) with FP32 hardware accumulation and zero barriers.
+template <uint BM, uint BN, uint BK, bool HAS_GELU = false, uint NSG = 4u>
+static inline void prim_bmm_nax_nt_bf16_impl(
+    device const bfloat* a,
+    device const bfloat* b,
+    device const float* bias,
+    device float* c,
+    device float* act_out,
+    constant BmmParams& p,
+    uint3 tgid
+) {
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= p.m || col0 >= p.n) return;
+
+    int m_rem = int(min(BM, p.m - row0));
+    int n_rem = int(min(BN, p.n - col0));
+    bool full_mn = (row0 + BM <= p.m) && (col0 + BN <= p.n);
+
+    using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    using StaticCTensor = metal::tensor<device float, metal::extents<int, int(BN), int(BM)>, tensor_inline>;
+
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        false, true, false,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<NSG>> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<DevBf16Tensor, DevBf16Tensor, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    device bfloat* a_base = const_cast<device bfloat*>(a) + size_t(row0) * size_t(p.k);
+    device bfloat* b_base = const_cast<device bfloat*>(b) + size_t(col0) * size_t(p.k);
+
+    uint k_full = p.k & ~(BK - 1u);
+    if (full_mn) {
+        #pragma clang loop unroll_count(2)
+        for (uint k0 = 0u; k0 < k_full; k0 += BK) {
+            auto tA = DevBf16Tensor(a_base + k0, dextents<int, 2>(int(BK), int(BM)), array<int, 2>{1, int(p.k)});
+            auto tB = DevBf16Tensor(b_base + k0, dextents<int, 2>(int(BK), int(BN)), array<int, 2>{1, int(p.k)});
+            mm.run(tA, tB, cT);
+        }
+        if (k_full < p.k) {
+            int k_rem = int(p.k - k_full);
+            auto tA = DevBf16Tensor(a_base + k_full, dextents<int, 2>(k_rem, int(BM)), array<int, 2>{1, int(p.k)});
+            auto tB = DevBf16Tensor(b_base + k_full, dextents<int, 2>(k_rem, int(BN)), array<int, 2>{1, int(p.k)});
+            mm.run(tA, tB, cT);
+        }
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < cT.get_capacity(); ++i) {
+            if (cT.is_valid_element(i)) {
+                uint gn = col0 + uint(cT.get_multidimensional_index(i)[0]);
+                cT[i] += bias[gn];
+            }
+        }
+        auto tC = StaticCTensor(
+            c + size_t(row0) * size_t(p.n) + size_t(col0),
+            metal::extents<int, int(BN), int(BM)>(),
+            array<int, 2>{1, int(p.n)}
+        );
+        cT.store(tC);
+        if constexpr (HAS_GELU) {
+            #pragma clang loop unroll(full)
+            for (ushort i = 0; i < cT.get_capacity(); ++i) {
+                if (cT.is_valid_element(i)) {
+                    float v = cT[i];
+                    float inner = clamp(0.7978845608f * fma(0.044715f * v * v, v, v), -15.0f, 15.0f);
+                    cT[i] = 0.5f * v * (1.0f + tanh(inner));
+                }
+            }
+            auto tAct = StaticCTensor(
+                act_out + size_t(row0) * size_t(p.n) + size_t(col0),
+                metal::extents<int, int(BN), int(BM)>(),
+                array<int, 2>{1, int(p.n)}
+            );
+            cT.store(tAct);
+        }
+        return;
+    }
+
+    for (uint k0 = 0u; k0 < p.k; k0 += BK) {
+        int k_rem = int(min(BK, p.k - k0));
+        auto tA = DevBf16Tensor(a_base + k0, dextents<int, 2>(k_rem, m_rem), array<int, 2>{1, int(p.k)});
+        auto tB = DevBf16Tensor(b_base + k0, dextents<int, 2>(k_rem, n_rem), array<int, 2>{1, int(p.k)});
+        mm.run(tA, tB, cT);
+    }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto coord = cT.get_multidimensional_index(i);
+            uint gm = row0 + uint(coord[1]);
+            uint gn = col0 + uint(coord[0]);
+            if (gm < p.m && gn < p.n) {
+                size_t off = size_t(gm) * size_t(p.n) + size_t(gn);
+                float v = cT[i] + bias[gn];
+                c[off] = v;
+                if constexpr (HAS_GELU) {
+                    float inner = clamp(0.7978845608f * fma(0.044715f * v * v, v, v), -15.0f, 15.0f);
+                    act_out[off] = 0.5f * v * (1.0f + tanh(inner));
+                }
+            }
+        }
+    }
+}
+
+kernel void prim_bmm_nax_nt_bias_bf16_f32(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* c [[buffer(3)]],
+    constant BmmParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_nt_bf16_impl<64u, 64u, 64u, false, 4u>(a, b, bias, c, c, p, tgid); }
+
+kernel void prim_bmm_nax32_nt_bias_bf16_f32(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* c [[buffer(3)]],
+    constant BmmParams& p [[buffer(4)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_nt_bf16_impl<32u, 32u, 64u, false, 4u>(a, b, bias, c, c, p, tgid); }
+
+kernel void prim_bmm_nax_nt_bias_gelu_bf16_f32(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* pre [[buffer(3)]],
+    device float* act [[buffer(4)]],
+    constant BmmParams& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_nt_bf16_impl<64u, 64u, 64u, true, 4u>(a, b, bias, pre, act, p, tgid); }
+
+kernel void prim_bmm_nax32_nt_bias_gelu_bf16_f32(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device const float* bias [[buffer(2)]],
+    device float* pre [[buffer(3)]],
+    device float* act [[buffer(4)]],
+    constant BmmParams& p [[buffer(5)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) { prim_bmm_nax_nt_bf16_impl<32u, 32u, 64u, true, 4u>(a, b, bias, pre, act, p, tgid); }
+
 /// Direct `[B, S, H, D]` strided-head Metal 4 NAX GEMM (zero transpose copies!).
 template <uint BM, uint BN, uint BK, bool TA, bool TB>
 static inline void prim_bmm_strided_nax_impl(

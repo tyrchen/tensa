@@ -14,7 +14,7 @@ pub mod norm_seq;
 pub mod pool_grid;
 pub mod variable;
 
-pub use adaln::{adaln_modulate, gate_residual_add, sdpa_bshd};
+pub use adaln::{adaln_modulate, gate_residual_add, mish, rope_interleaved_bshd, sdpa_bshd};
 pub use audio::{
     FusedAdaIn1dFn, FusedAdaIn1dLeakyReluFn, FusedSnake1dFn, FusedStftFn, MelSpecConfig, adain1d,
     mel_spectrogram, multi_res_stft_loss, snake1d,

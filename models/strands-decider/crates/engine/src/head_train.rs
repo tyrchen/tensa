@@ -513,13 +513,22 @@ impl TrainedHead {
     /// Returns [`StrandsDeciderError`] on tampered checksum, prompt drift, or invalid shapes.
     #[allow(clippy::disallowed_methods)]
     pub fn load_bundle(dir: &Path, expected_prompt_sha256: Option<&str>) -> Result<Self> {
+        let allowed_roots = tensa_core::allowed_checkpoint_roots(dir)?;
         let manifest_path = dir.join("manifest.json");
-        let manifest_bytes = std::fs::read(&manifest_path)?;
-        if manifest_bytes.len() > MAX_JSON_BYTES {
+        let canonical_manifest = std::fs::canonicalize(&manifest_path)?;
+        if !allowed_roots
+            .iter()
+            .any(|root| canonical_manifest.starts_with(root))
+        {
             return Err(StrandsDeciderError::Config(
-                "head manifest exceeds 16 MiB safety cap".to_owned(),
+                "manifest.json resolves outside allowed checkpoint roots".to_owned(),
             ));
         }
+        let manifest_bytes = read_bounded(
+            &canonical_manifest,
+            MAX_JSON_BYTES,
+            "head manifest exceeds 16 MiB safety cap",
+        )?;
         let manifest: HeadBundleManifest = serde_json::from_slice(&manifest_bytes)?;
         if manifest.schema != "tensa.head/1" {
             return Err(StrandsDeciderError::Config(format!(
@@ -535,32 +544,39 @@ impl TrainedHead {
                 manifest.name, manifest.prompt_sha256
             )));
         }
-        if manifest.weights_file.is_empty()
-            || manifest.weights_file.contains('\0')
-            || manifest.weights_file.contains('/')
-            || manifest.weights_file.contains('\\')
-            || manifest.weights_file.contains("..")
-        {
+        let is_plain_filename = !manifest.weights_file.is_empty()
+            && !manifest.weights_file.contains('\0')
+            && !manifest.weights_file.contains('/')
+            && !manifest.weights_file.contains('\\')
+            && {
+                let mut comps = Path::new(&manifest.weights_file).components();
+                matches!(
+                    (comps.next(), comps.next()),
+                    (Some(std::path::Component::Normal(_)), None)
+                )
+            };
+        if !is_plain_filename {
             return Err(StrandsDeciderError::Config(format!(
                 "unsafe weights_file path `{}`",
                 manifest.weights_file
             )));
         }
         let weights_path = dir.join(&manifest.weights_file);
-        let canonical_dir = std::fs::canonicalize(dir)?;
         let canonical_weights = std::fs::canonicalize(&weights_path)?;
-        if !canonical_weights.starts_with(&canonical_dir) {
+        if !allowed_roots
+            .iter()
+            .any(|root| canonical_weights.starts_with(root))
+        {
             return Err(StrandsDeciderError::Config(format!(
-                "weights_file `{}` resolves outside bundle directory",
+                "weights_file `{}` resolves outside allowed checkpoint roots",
                 manifest.weights_file
             )));
         }
-        let weights_bytes = std::fs::read(&canonical_weights)?;
-        if weights_bytes.len() > MAX_WEIGHT_BYTES {
-            return Err(StrandsDeciderError::Config(
-                "head weights exceed 64 MiB safety cap".to_owned(),
-            ));
-        }
+        let weights_bytes = read_bounded(
+            &canonical_weights,
+            MAX_WEIGHT_BYTES,
+            "head weights exceed 64 MiB safety cap",
+        )?;
         let actual_digest = blake3::hash(&weights_bytes).to_hex().to_string();
         if actual_digest != manifest.weights_blake3 {
             return Err(StrandsDeciderError::Weight {
@@ -638,6 +654,20 @@ impl TrainedHead {
             weights,
         })
     }
+}
+
+#[allow(clippy::disallowed_methods, clippy::disallowed_types)]
+fn read_bounded(path: &Path, max_bytes: usize, limit_err: &str) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+
+    let file = std::fs::File::open(path)?;
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        return Err(StrandsDeciderError::Config(limit_err.to_owned()));
+    }
+    Ok(bytes)
 }
 
 /// Evaluates raw zero-shot probabilities directly from cached [`HeadExample`]s.

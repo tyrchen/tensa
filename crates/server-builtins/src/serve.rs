@@ -30,6 +30,20 @@ pub fn index_tts_dir() -> Option<std::path::PathBuf> {
     .ok()
 }
 
+/// Find the default F5-TTS v1 Base model directory from local Tensa or HF caches.
+#[cfg(feature = "f5tts")]
+#[must_use]
+pub fn f5_tts_dir() -> Option<std::path::PathBuf> {
+    crate::f5tts::default_f5_model_dir()
+}
+
+/// Find the companion Vocos24k vocoder checkpoint for F5-TTS.
+#[cfg(feature = "f5tts")]
+#[must_use]
+pub fn f5_tts_vocos_file(explicit: Option<&std::path::Path>) -> Option<std::path::PathBuf> {
+    crate::f5tts::resolve_vocos_file(explicit)
+}
+
 #[cfg(any(feature = "realtime", feature = "decide", feature = "embed"))]
 pub use legacy::DaemonPlugin;
 

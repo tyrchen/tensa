@@ -1,7 +1,8 @@
-import { AudioLines, Sparkles, Waves } from "lucide-react";
+import { AudioLines, Cpu, Sparkles, Waves } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ModelSnapshot } from "../runtimeApi";
 import { CosyVoice3Workbench } from "./speech/CosyVoice3Workbench";
+import { F5TtsWorkbench, type F5TtsVoiceDto } from "./speech/F5TtsWorkbench";
 import { IndexTtsWorkbench, type IndexTtsVoiceDto } from "./speech/IndexTtsWorkbench";
 import {
   type SavedVoxVoice,
@@ -14,13 +15,14 @@ interface SpeechPageProps {
   onModelActivity: () => void;
 }
 
-type SpeechEngine = "voxcpm2" | "cosyvoice3" | "indextts";
+type SpeechEngine = "voxcpm2" | "cosyvoice3" | "indextts" | "f5tts";
 
 export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
   const [engine, setEngine] = useState<SpeechEngine>("voxcpm2");
   const [presets, setPresets] = useState<VoxPreset[]>([]);
   const [savedVoices, setSavedVoices] = useState<SavedVoxVoice[]>([]);
   const [indexttsVoices, setIndexttsVoices] = useState<IndexTtsVoiceDto[]>([]);
+  const [f5ttsVoices, setF5ttsVoices] = useState<F5TtsVoiceDto[]>([]);
 
   const ttsModels = useMemo(
     () => models.filter((m) => m.descriptor.capabilities.includes("tts")),
@@ -37,22 +39,36 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
   );
   const ittsModel = useMemo(
     () =>
-      ttsModels.find(
-        (m) =>
-          m.descriptor.family === "index-tts" ||
-          m.descriptor.id.toLowerCase().includes("indextts"),
-      )?.descriptor.id,
+      ttsModels.find((m) => {
+        const fam = m.descriptor.family.toLowerCase();
+        return fam === "index-tts" || m.descriptor.id.toLowerCase().includes("indextts");
+      })?.descriptor.id,
+    [ttsModels],
+  );
+  const f5Model = useMemo(
+    () =>
+      ttsModels.find((m) => {
+        const fam = m.descriptor.family.toLowerCase();
+        if (fam === "f5-tts") return true;
+        const id = m.descriptor.id.toLowerCase();
+        return id.includes("f5-tts") || id.includes("f5tts");
+      })?.descriptor.id,
     [ttsModels],
   );
   const voxModel = useMemo(
     () =>
-      ttsModels.find(
-        (m) =>
-          m.descriptor.family !== "cosyvoice3" &&
-          m.descriptor.family !== "index-tts" &&
-          !m.descriptor.id.toLowerCase().includes("cosyvoice") &&
-          !m.descriptor.id.toLowerCase().includes("indextts"),
-      )?.descriptor.id,
+      ttsModels.find((m) => {
+        const fam = m.descriptor.family.toLowerCase();
+        if (fam === "voxcpm") return true;
+        if (fam === "cosyvoice3" || fam === "index-tts" || fam === "f5-tts") return false;
+        const id = m.descriptor.id.toLowerCase();
+        return (
+          !id.includes("cosyvoice") &&
+          !id.includes("indextts") &&
+          !id.includes("f5-tts") &&
+          !id.includes("f5tts")
+        );
+      })?.descriptor.id,
     [ttsModels],
   );
 
@@ -70,10 +86,12 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
         presets?: VoxPreset[];
         voices?: SavedVoxVoice[];
         indexttsVoices?: IndexTtsVoiceDto[];
+        f5ttsVoices?: F5TtsVoiceDto[];
       };
       setPresets(data.presets ?? []);
       setSavedVoices(data.voices ?? []);
       setIndexttsVoices(data.indexttsVoices ?? []);
+      setF5ttsVoices(data.f5ttsVoices ?? []);
     } catch {
       // ignore
     }
@@ -100,7 +118,9 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
                 ? "VoxCPM2 · Natural voices, instant cloning & voice training"
                 : engine === "cosyvoice3"
                   ? "Fun-CosyVoice 3.0 · Expressive speech, dialects & voice cloning"
-                  : "IndexTTS-2.5 · Director scripts & fine-grained emotion control"}
+                  : engine === "indextts"
+                    ? "IndexTTS-2.5 · Director scripts & fine-grained emotion control"
+                    : "F5-TTS v1 · Fast bilingual speech & custom voice adapters"}
             </p>
           </div>
         </div>
@@ -142,6 +162,23 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
             <Sparkles className="h-3.5 w-3.5" />
             IndexTTS-2.5
           </button>
+          <button
+            type="button"
+            onClick={() => setEngine("f5tts")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+              engine === "f5tts"
+                ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                : "text-[#6B6A64] dark:text-[#9E9C94]"
+            }`}
+          >
+            <Cpu className="h-3.5 w-3.5" />
+            F5-TTS
+            {f5Model && (
+              <span className="hidden font-mono text-[10px] opacity-65 sm:inline">
+                ({f5Model})
+              </span>
+            )}
+          </button>
         </div>
       </div>
 
@@ -167,6 +204,14 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
         <IndexTtsWorkbench
           modelId={ittsModel}
           voices={indexttsVoices}
+          onRefreshVoices={refreshVoices}
+          onModelActivity={onModelActivity}
+        />
+      </div>
+      <div className={engine === "f5tts" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
+        <F5TtsWorkbench
+          modelId={f5Model}
+          voices={f5ttsVoices}
           onRefreshVoices={refreshVoices}
           onModelActivity={onModelActivity}
         />

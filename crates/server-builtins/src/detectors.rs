@@ -39,6 +39,7 @@ pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
         Family::VoxCpm,
         Family::IndexTts,
         Family::CosyVoice3,
+        Family::F5Tts,
         Family::AceMusic,
         Family::Ltx,
         Family::Wan,
@@ -98,6 +99,7 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         ("indextts", Family::IndexTts),
         ("funcosyvoice3", Family::CosyVoice3),
         ("cosyvoice3", Family::CosyVoice3),
+        ("f5tts", Family::F5Tts),
         ("acemusic", Family::AceMusic),
         ("ltx", Family::Ltx),
         ("wan22", Family::Wan),
@@ -142,6 +144,7 @@ fn family_spec(family: Family, id: &str, dir: &Path) -> Option<ModelSpec> {
         Family::VoxCpm => adapter!("tts", VoxCpm),
         Family::IndexTts => adapter!("indextts", IndexTts),
         Family::CosyVoice3 => adapter!("cosyvoice3", CosyVoice3),
+        Family::F5Tts => adapter!("f5tts", F5Tts),
         Family::AceMusic => adapter!("music", AceMusic),
         Family::Ltx => adapter!("video", Ltx),
         Family::Wan => adapter!("video", Wan),
@@ -204,6 +207,13 @@ fn family_complete(family: Family, dir: &Path) -> bool {
                         && has("campplus.safetensors")
                         && has("speech_tokenizer_v3.safetensors")))
         }
+        #[cfg(feature = "f5tts")]
+        Family::F5Tts => {
+            crate::f5tts::resolve_f5_checkpoint_files(dir).is_some()
+                && crate::f5tts::resolve_vocos_file(None).is_some()
+        }
+        #[cfg(not(feature = "f5tts"))]
+        Family::F5Tts => false,
         #[cfg(feature = "video")]
         Family::Ltx => {
             use tensa_ltx::pipeline::models::{DIT_DISTILLED_REL, GEMMA_REL, VIDEO_VAE_CONV_REL};

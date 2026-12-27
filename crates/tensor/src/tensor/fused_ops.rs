@@ -471,10 +471,12 @@ impl<B: PrimBackend> Tensor<B> {
     }
 
     /// Metal 4 NAX hardware-cooperative zero-transpose `[B, S, H, D]` FlashAttention-2 forward
-    /// returning `(output, lse)` with zero `O(S^2)` VRAM allocation.
+    /// returning `(output, lse)` with zero `O(S^2)` VRAM allocation. Dispatches directly to the
+    /// BF16×BF16→FP32 NAX kernel when `q`, `k`, and `v` are `DType::BF16` and the backend exposes
+    /// it; otherwise upcasts to `F32` transparently.
     ///
     /// # Errors
-    /// Propagates shape/execution errors.
+    /// Propagates shape, dtype, or execution errors.
     pub fn sdpa_bshd_nax_fwd(
         q: &Self,
         k: &Self,
@@ -484,9 +486,6 @@ impl<B: PrimBackend> Tensor<B> {
     ) -> Result<(Self, Self)> {
         let (b, s_q, h_q, d) = (q.dims()[0], q.dims()[1], q.dims()[2], q.dims()[3]);
         let (s_kv, h_kv) = (k.dims()[1], k.dims()[2]);
-        let q_c = q.contiguous()?;
-        let k_c = k.contiguous()?;
-        let v_c = v.contiguous()?;
         let o = Self::alloc_uninit(&q.device, [b, s_q, h_q, d], DType::F32)?;
         let lse = Self::alloc_uninit(&q.device, [b, h_q, s_q], DType::F32)?;
         let params = SdpaParams {
@@ -498,6 +497,39 @@ impl<B: PrimBackend> Tensor<B> {
             d: to_u32(d, "d")?,
             is_causal: u32::from(is_causal),
             scale,
+        };
+        if q.dtype() == DType::BF16
+            && k.dtype() == DType::BF16
+            && v.dtype() == DType::BF16
+            && q.device.prim_ops().has_sdpa_bshd_nax_bf16(d)
+        {
+            let q_c = q.contiguous()?;
+            let k_c = k.contiguous()?;
+            let v_c = v.contiguous()?;
+            q.device.enqueue(QueuedPrim::SdpaBshdNaxFwdBf16 {
+                q: Arc::clone(&q_c.storage),
+                k: Arc::clone(&k_c.storage),
+                v: Arc::clone(&v_c.storage),
+                o: Arc::clone(&o.storage),
+                lse: Arc::clone(&lse.storage),
+                params,
+            })?;
+            return Ok((o, lse));
+        }
+        let q_c = if q.dtype() == DType::F32 {
+            q.contiguous()?
+        } else {
+            q.to_dtype(DType::F32)?.contiguous()?
+        };
+        let k_c = if k.dtype() == DType::F32 {
+            k.contiguous()?
+        } else {
+            k.to_dtype(DType::F32)?.contiguous()?
+        };
+        let v_c = if v.dtype() == DType::F32 {
+            v.contiguous()?
+        } else {
+            v.to_dtype(DType::F32)?.contiguous()?
         };
         q.device.enqueue(QueuedPrim::SdpaBshdNaxFwd {
             q: Arc::clone(&q_c.storage),

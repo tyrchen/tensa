@@ -121,6 +121,8 @@ pub use qwen4::{DenseBits, PagedKv, Qwen4};
 mod audio;
 #[cfg(feature = "cosyvoice3")]
 pub use audio::CosyVoice3;
+#[cfg(feature = "f5tts")]
+pub use audio::F5Tts;
 #[cfg(feature = "indextts")]
 pub use audio::IndexTts;
 #[cfg(feature = "tts")]
