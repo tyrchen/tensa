@@ -584,15 +584,19 @@ impl CosyVoice3Engine {
             PromptTemplate::Instruct {
                 instruction: ValidatedInstruct::new(inst)?,
             }
-        } else if let Some(ref ptxt) = req
-            .prompt_text
-            .as_deref()
-            .or(profile.prompt_text.as_deref())
+        } else if !profile.prompt_speech_tokens.is_empty()
+            && let Some(ptxt) = req
+                .prompt_text
+                .as_deref()
+                .or(profile.prompt_text.as_deref())
         {
             PromptTemplate::ZeroShot {
                 prompt_text: ValidatedText::new(ptxt)?,
             }
         } else {
+            // Without `speech_tokenizer_v3` prompt speech tokens (e.g. MLX 8-bit checkpoints),
+            // never place `prompt_text` after `<|endofprompt|>` or the LM will speak the reference
+            // transcript aloud; use CrossLingual with CAMPPlus speaker conditioning instead.
             PromptTemplate::CrossLingual
         };
 
@@ -600,15 +604,7 @@ impl CosyVoice3Engine {
         let prompt_ids = self.encode_text_ids(&prompt_prefix)?;
         let text_ids = self.encode_text_ids(&norm_text)?;
 
-        let use_prompt_speech = matches!(template, PromptTemplate::ZeroShot { .. });
-        if use_prompt_speech && profile.prompt_speech_tokens.is_empty() {
-            return Err(CosyVoice3Error::validation(
-                "prompt_text",
-                "ZeroShot voice cloning requires speech_tokenizer_v3.safetensors or cached \
-                 prompt_speech_tokens",
-            ));
-        }
-        let lm_prompt_speech: &[u32] = if use_prompt_speech {
+        let lm_prompt_speech: &[u32] = if matches!(template, PromptTemplate::ZeroShot { .. }) {
             &profile.prompt_speech_tokens
         } else {
             &[]

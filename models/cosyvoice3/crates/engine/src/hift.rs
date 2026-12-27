@@ -6,6 +6,7 @@
 use std::f64::consts::PI;
 
 use crate::{
+    audio::reflect_index,
     config::{CosyVoice3Config, HiFiGanConfig},
     error::{CosyVoice3Error, Result},
     weights::WeightStore,
@@ -541,10 +542,16 @@ impl CausalHiFTGenerator {
                 let omega = -2.0 * PI * (k as f64) / (n_fft as f64);
                 for (n, &win) in self.hann_window.iter().enumerate().take(n_fft) {
                     let pos = start + n;
-                    let sample = if pos >= pad && pos - pad < x.len() {
-                        f64::from(x[pos - pad])
-                    } else {
+                    let sample = if x.is_empty() {
                         0.0
+                    } else if pos < pad {
+                        let off = pad - pos;
+                        f64::from(x[reflect_index(off, x.len())])
+                    } else if pos - pad >= x.len() {
+                        let off = (pos - pad) - (x.len() - 1);
+                        f64::from(x[x.len() - 1 - reflect_index(off, x.len())])
+                    } else {
+                        f64::from(x[pos - pad])
                     };
                     let w = sample * win;
                     let (s, c) = (omega * (n as f64)).sin_cos();
@@ -738,7 +745,9 @@ fn causal_conv1d_downsample_ct(
     if stride == 1 {
         return causal_conv1d_ct(x, t_in, conv, 1, false);
     }
-    let left_pad = conv.kernel_size.saturating_sub(stride);
+    // Upstream `CausalConv1dDownSample` (`cosyvoice/transformer/convolution.py`) uses
+    // `causal_padding = stride - 1`.
+    let left_pad = stride.saturating_sub(1);
     let t_padded = t_in + left_pad;
     let t_out = if t_padded >= conv.kernel_size {
         (t_padded - conv.kernel_size) / stride + 1

@@ -770,13 +770,22 @@ static __device__ __forceinline__ void dit_qkv_rope_act_to_f32_impl(
 
     const float q0 = static_cast<float>(qkv[row + h_off]);
     const float q1 = static_cast<float>(qkv[row + h_off + 1u]);
-    q_out[dst] = q0 * c - q1 * s;
-    q_out[dst + 1u] = q1 * c + q0 * s;
-
     const float k0 = static_cast<float>(qkv[row + inner + h_off]);
     const float k1 = static_cast<float>(qkv[row + inner + h_off + 1u]);
-    k_out[dst] = k0 * c - k1 * s;
-    k_out[dst + 1u] = k1 * c + k0 * s;
+    // Upstream FunAudioLLM/CosyVoice (`DiT/modules.py::AttnProcessor`) applies
+    // `x_transformers.apply_rotary_pos_emb` with `rot_dim = head_dim` before splitting heads, so
+    // only head 0 is rotated and heads 1..N stay unrotated.
+    if (h == 0u) {
+        q_out[dst] = q0 * c - q1 * s;
+        q_out[dst + 1u] = q1 * c + q0 * s;
+        k_out[dst] = k0 * c - k1 * s;
+        k_out[dst + 1u] = k1 * c + k0 * s;
+    } else {
+        q_out[dst] = q0;
+        q_out[dst + 1u] = q1;
+        k_out[dst] = k0;
+        k_out[dst + 1u] = k1;
+    }
 
     v_out[dst] = static_cast<float>(qkv[row + 2u * inner + h_off]);
     v_out[dst + 1u] = static_cast<float>(qkv[row + 2u * inner + h_off + 1u]);
@@ -1297,10 +1306,20 @@ __device__ __forceinline__ void audio_infer_dit_qkv_rope_act_to_cache_impl(
     const ulong q_dst = (static_cast<ulong>(bh) * p.q_len + t) * p.head_dim;
     const ulong kv_dst = (static_cast<ulong>(bh) * p.kv_stride + (p.q_offset + t)) * p.head_dim;
 
-    q_out[q_dst + d0] = infer_f32_to_act<ActT>(q0 * c - q1 * s);
-    q_out[q_dst + d1] = infer_f32_to_act<ActT>(q0 * s + q1 * c);
-    k_cache[kv_dst + d0] = infer_f32_to_act<ActT>(k0 * c - k1 * s);
-    k_cache[kv_dst + d1] = infer_f32_to_act<ActT>(k0 * s + k1 * c);
+    // Upstream FunAudioLLM/CosyVoice (`DiT/modules.py::AttnProcessor`) applies
+    // `x_transformers.apply_rotary_pos_emb` with `rot_dim = head_dim` before splitting heads, so
+    // only head 0 is rotated and heads 1..N pass through unrotated.
+    if (h == 0u) {
+        q_out[q_dst + d0] = infer_f32_to_act<ActT>(q0 * c - q1 * s);
+        q_out[q_dst + d1] = infer_f32_to_act<ActT>(q0 * s + q1 * c);
+        k_cache[kv_dst + d0] = infer_f32_to_act<ActT>(k0 * c - k1 * s);
+        k_cache[kv_dst + d1] = infer_f32_to_act<ActT>(k0 * s + k1 * c);
+    } else {
+        q_out[q_dst + d0] = qkv[src_base + d0];
+        q_out[q_dst + d1] = qkv[src_base + d1];
+        k_cache[kv_dst + d0] = qkv[src_base + inner + d0];
+        k_cache[kv_dst + d1] = qkv[src_base + inner + d1];
+    }
     v_cache[kv_dst + d0] = qkv[src_base + 2u * inner + d0];
     v_cache[kv_dst + d1] = qkv[src_base + 2u * inner + d1];
 }

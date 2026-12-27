@@ -366,7 +366,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 let left_pad = if sd.stride == 1 {
                     sd.kernel_size.saturating_sub(1)
                 } else {
-                    sd.kernel_size.saturating_sub(sd.stride)
+                    sd.stride.saturating_sub(1)
                 };
                 let t_padded = n_stft + left_pad;
                 let s_t = if t_padded >= sd.kernel_size {

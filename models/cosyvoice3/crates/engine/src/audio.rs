@@ -398,7 +398,10 @@ fn reflect_pad_1d(x: &[f32], left: usize, right: usize) -> Vec<f32> {
     out
 }
 
-fn reflect_index(offset: usize, len: usize) -> usize {
+pub(crate) fn reflect_index(offset: usize, len: usize) -> usize {
+    if len <= 1 {
+        return 0;
+    }
     let period = 2 * (len - 1);
     let m = offset % period;
     if m < len { m } else { period - m }

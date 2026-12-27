@@ -7,6 +7,7 @@ use std::f64::consts::PI;
 use tensa_core::Backend;
 
 use crate::{
+    audio::reflect_index,
     error::{CosyVoice3Error, Result},
     gpu::{CosyGpuRuntime, GpuConv1d},
     hift::HiFtStreamState,
@@ -148,10 +149,16 @@ impl StftLut {
             let start = fr * hop;
             for (n, slot) in frame_buf.iter_mut().enumerate().take(n_fft) {
                 let pos = start + n;
-                *slot = if pos >= pad && pos - pad < x.len() {
-                    f64::from(x[pos - pad])
-                } else {
+                *slot = if x.is_empty() {
                     0.0
+                } else if pos < pad {
+                    let off = pad - pos;
+                    f64::from(x[reflect_index(off, x.len())])
+                } else if pos - pad >= x.len() {
+                    let off = (pos - pad) - (x.len() - 1);
+                    f64::from(x[x.len() - 1 - reflect_index(off, x.len())])
+                } else {
+                    f64::from(x[pos - pad])
                 };
             }
             for k in 0..n_bins {

@@ -708,6 +708,9 @@ kernel void audio_infer_nsf_sine_source_f32(
     const float inv_up = 1.0f / float(p.upsample_scale);
     const float f0 = f0_cur + (f0_next - f0_cur) * (float(sub) * inv_up);
     const float uv = (f0 > p.voiced_threshold) ? 1.0f : 0.0f;
+    // Upstream FunAudioLLM/CosyVoice (`DiT/modules.py::AttnProcessor`) applies
+    // `x_transformers.apply_rotary_pos_emb` with `rot_dim = head_dim` before splitting heads, so
+    // only head 0 is rotated and heads 1..N pass through unrotated.
     if (h == 0u) {
         uv_out[s] = uv;
     }
@@ -949,13 +952,23 @@ inline void audio_infer_dit_qkv_rope_act_to_f32_impl(
 
     const float q0 = infer_act_to_f32(qkv[row + h_off]);
     const float q1 = infer_act_to_f32(qkv[row + h_off + 1u]);
-    q_out[dst] = q0 * c - q1 * s;
-    q_out[dst + 1u] = q1 * c + q0 * s;
-
     const float k0 = infer_act_to_f32(qkv[row + size_t(inner) + h_off]);
     const float k1 = infer_act_to_f32(qkv[row + size_t(inner) + h_off + 1u]);
-    k_out[dst] = k0 * c - k1 * s;
-    k_out[dst + 1u] = k1 * c + k0 * s;
+    // Upstream FunAudioLLM/CosyVoice (`DiT/modules.py::AttnProcessor`) applies
+    // `x_transformers.apply_rotary_pos_emb(q, freqs)` with `rot_dim = head_dim` BEFORE splitting
+    // `[B, N, heads * head_dim]` into heads, so only head 0 is rotated and heads 1..N stay
+    // unrotated.
+    if (h == 0u) {
+        q_out[dst] = q0 * c - q1 * s;
+        q_out[dst + 1u] = q1 * c + q0 * s;
+        k_out[dst] = k0 * c - k1 * s;
+        k_out[dst + 1u] = k1 * c + k0 * s;
+    } else {
+        q_out[dst] = q0;
+        q_out[dst + 1u] = q1;
+        k_out[dst] = k0;
+        k_out[dst + 1u] = k1;
+    }
 
     v_out[dst] = infer_act_to_f32(qkv[row + size_t(2u * inner) + h_off]);
     v_out[dst + 1u] = infer_act_to_f32(qkv[row + size_t(2u * inner) + h_off + 1u]);
@@ -1495,10 +1508,20 @@ inline void audio_infer_dit_qkv_rope_act_to_cache_impl(
     const size_t kv_dst =
         (size_t(bh) * size_t(p.kv_stride) + size_t(p.q_offset + t)) * size_t(p.head_dim);
 
-    q_out[q_dst + d0] = infer_f32_to_act<ActT>(q0 * c - q1 * s);
-    q_out[q_dst + d1] = infer_f32_to_act<ActT>(q0 * s + q1 * c);
-    k_cache[kv_dst + d0] = infer_f32_to_act<ActT>(k0 * c - k1 * s);
-    k_cache[kv_dst + d1] = infer_f32_to_act<ActT>(k0 * s + k1 * c);
+    // Upstream FunAudioLLM/CosyVoice (`DiT/modules.py::AttnProcessor`) applies
+    // `x_transformers.apply_rotary_pos_emb` with `rot_dim = head_dim` before splitting heads, so
+    // only head 0 is rotated and heads 1..N pass through unrotated.
+    if (h == 0u) {
+        q_out[q_dst + d0] = infer_f32_to_act<ActT>(q0 * c - q1 * s);
+        q_out[q_dst + d1] = infer_f32_to_act<ActT>(q0 * s + q1 * c);
+        k_cache[kv_dst + d0] = infer_f32_to_act<ActT>(k0 * c - k1 * s);
+        k_cache[kv_dst + d1] = infer_f32_to_act<ActT>(k0 * s + k1 * c);
+    } else {
+        q_out[q_dst + d0] = qkv[src_base + d0];
+        q_out[q_dst + d1] = qkv[src_base + d1];
+        k_cache[kv_dst + d0] = qkv[src_base + size_t(inner) + d0];
+        k_cache[kv_dst + d1] = qkv[src_base + size_t(inner) + d1];
+    }
     v_cache[kv_dst + d0] = qkv[src_base + size_t(2u * inner) + d0];
     v_cache[kv_dst + d1] = qkv[src_base + size_t(2u * inner) + d1];
 }

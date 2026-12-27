@@ -892,3 +892,91 @@ fn bistream_session_lifecycle_interleaving_and_cross_session_isolation() {
         assert!(st.overlap_tail.is_empty() && st.overlap_mel.is_empty());
     }
 }
+
+#[test]
+fn empty_prompt_speech_tokens_ignores_prompt_text_without_echoing() {
+    let dir = tempdir().expect("tempdir");
+    let (mut engine, cfg) = tiny_streaming_engine(dir.path());
+    let cancel = AtomicBool::new(false);
+
+    // Simulate a saved voice whose profile carries a VoxCPM2 `prompt_text`, on a checkpoint
+    // without `speech_tokenizer_v3` (`prompt_speech_tokens` empty). Both offline and streaming
+    // must gracefully fall back to CrossLingual and produce identical output to `prompt_text=None`
+    // rather than injecting `prompt_text` into the LM text stream or failing.
+    let mut prof_with_prompt = make_profile(&cfg, "voice_no_s3", 0.25);
+    prof_with_prompt.prompt_speech_tokens.clear();
+    prof_with_prompt.prompt_text = Some("hello world".to_owned());
+
+    let mut prof_without_prompt = prof_with_prompt.clone();
+    prof_without_prompt.prompt_text = None;
+
+    // 1. Streaming parity: `prompt_text = Some(...)` matches `prompt_text = None` bit-for-bit.
+    let mut s_with = BiStreamSession::open(
+        &engine,
+        prof_with_prompt.clone(),
+        Some("hello world"),
+        None,
+        None,
+        777,
+    )
+    .expect("open with prompt_text");
+    let mut pcm_with = Vec::new();
+    for ch in s_with
+        .push_text(&engine, "fast stream", &cancel)
+        .expect("push with")
+    {
+        pcm_with.extend_from_slice(&ch.samples);
+    }
+    s_with.begin_drain().expect("drain with");
+    let (tail_with, stats_with) = s_with.finish(&engine, &cancel).expect("finish with");
+    for ch in tail_with {
+        pcm_with.extend_from_slice(&ch.samples);
+    }
+
+    let mut s_none = BiStreamSession::open(&engine, prof_without_prompt, None, None, None, 777)
+        .expect("open without prompt_text");
+    let mut pcm_none = Vec::new();
+    for ch in s_none
+        .push_text(&engine, "fast stream", &cancel)
+        .expect("push none")
+    {
+        pcm_none.extend_from_slice(&ch.samples);
+    }
+    s_none.begin_drain().expect("drain none");
+    let (tail_none, stats_none) = s_none.finish(&engine, &cancel).expect("finish none");
+    for ch in tail_none {
+        pcm_none.extend_from_slice(&ch.samples);
+    }
+
+    assert_eq!(stats_with.speech_tokens, stats_none.speech_tokens);
+    assert_eq!(pcm_with, pcm_none);
+
+    // 2. Offline parity: cached voice with `prompt_text` and empty `prompt_speech_tokens`
+    // succeeds cleanly via CrossLingual fallback and matches `prompt_text = None`.
+    engine
+        .voice_cache_mut()
+        .put(prof_with_prompt)
+        .expect("cache voice");
+    let req_with = tensa_cosyvoice3::SynthesisRequest::builder()
+        .text("fast stream")
+        .voice_id("voice_no_s3")
+        .prompt_text("hello world")
+        .seed(777)
+        .build();
+    let (off_with, off_stats_with) = engine.synthesize(&req_with, &cancel).expect("off with");
+
+    let mut prof_clean = make_profile(&cfg, "voice_no_s3_clean", 0.25);
+    prof_clean.prompt_speech_tokens.clear();
+    engine
+        .voice_cache_mut()
+        .put(prof_clean)
+        .expect("cache clean voice");
+    let req_none = tensa_cosyvoice3::SynthesisRequest::builder()
+        .text("fast stream")
+        .voice_id("voice_no_s3_clean")
+        .seed(777)
+        .build();
+    let (off_none, off_stats_none) = engine.synthesize(&req_none, &cancel).expect("off none");
+    assert_eq!(off_stats_with.speech_tokens, off_stats_none.speech_tokens);
+    assert_eq!(off_with, off_none);
+}

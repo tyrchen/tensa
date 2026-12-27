@@ -890,9 +890,9 @@ mod metal_parity {
             .collect();
         let b_qkv_full = ctx.device_buffer_from_slice(&f32_to_bf16_bytes(&qkv_f32))?;
         let b_q_full =
-            ctx.alloc_buffer(batch * n_heads * full_t * head_dim * 2, Placement::Device)?;
+            ctx.alloc_buffer(batch * n_heads * full_t * head_dim * 2, Placement::Host)?;
         let b_k_full =
-            ctx.alloc_buffer(batch * n_heads * full_t * head_dim * 2, Placement::Device)?;
+            ctx.alloc_buffer(batch * n_heads * full_t * head_dim * 2, Placement::Host)?;
         let b_v_full =
             ctx.alloc_buffer(batch * n_heads * full_t * head_dim * 2, Placement::Device)?;
         let b_out_full = ctx.alloc_buffer(batch * full_t * inner * 2, Placement::Host)?;
@@ -937,6 +937,46 @@ mod metal_parity {
         )?;
         bf.commit_and_wait()?;
         let out_full = bf16_bytes_to_f32(b_out_full.as_bytes()?);
+        // Verify upstream FunAudioLLM/CosyVoice (`DiT/modules.py::AttnProcessor`) partial RoPE:
+        // only head 0 is rotated while heads 1..n_heads pass through unrotated.
+        let q_full = bf16_bytes_to_f32(b_q_full.as_bytes()?);
+        let k_full = bf16_bytes_to_f32(b_k_full.as_bytes()?);
+        for bi in 0..batch {
+            for ti in 1..full_t {
+                for hi in 0..n_heads {
+                    let bh = bi * n_heads + hi;
+                    let src_base = (bi * full_t + ti) * 3 * inner + hi * head_dim;
+                    let dst_base = (bh * full_t + ti) * head_dim;
+                    for pair in 0..(head_dim / 2) {
+                        let d0 = 2 * pair;
+                        let d1 = d0 + 1;
+                        let q0 = qkv_f32[src_base + d0];
+                        let q1 = qkv_f32[src_base + d1];
+                        let k0 = qkv_f32[src_base + inner + d0];
+                        let k1 = qkv_f32[src_base + inner + d1];
+                        let (want_q0, want_q1, want_k0, want_k1) = if hi == 0 {
+                            let freq = 10_000.0_f32.powf(-(d0 as f32) / (head_dim as f32));
+                            let (s, c) = ((ti as f32) * freq).sin_cos();
+                            (
+                                q0 * c - q1 * s,
+                                q0 * s + q1 * c,
+                                k0 * c - k1 * s,
+                                k0 * s + k1 * c,
+                            )
+                        } else {
+                            (q0, q1, k0, k1)
+                        };
+                        assert!(
+                            (q_full[dst_base + d0] - want_q0).abs() < 2e-2
+                                && (q_full[dst_base + d1] - want_q1).abs() < 2e-2
+                                && (k_full[dst_base + d0] - want_k0).abs() < 2e-2
+                                && (k_full[dst_base + d1] - want_k1).abs() < 2e-2,
+                            "DiT head-{hi} RoPE mismatch at b={bi},t={ti},pair={pair}"
+                        );
+                    }
+                }
+            }
+        }
 
         // Now run 2 incremental steps: [0..16) then [16..24) reusing the SAME KV cache buffer!
         let split = 16usize;

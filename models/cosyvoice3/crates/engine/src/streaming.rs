@@ -187,11 +187,16 @@ impl BiStreamSession {
             PromptTemplate::Instruct {
                 instruction: ValidatedInstruct::new(inst)?,
             }
-        } else if let Some(pt) = prompt_text.or(profile.prompt_text.as_deref()) {
+        } else if !profile.prompt_speech_tokens.is_empty()
+            && let Some(pt) = prompt_text.or(profile.prompt_text.as_deref())
+        {
             PromptTemplate::ZeroShot {
                 prompt_text: ValidatedText::new(pt)?,
             }
         } else {
+            // Without `speech_tokenizer_v3` prompt speech tokens, never inject `prompt_text` into
+            // `text_cache` or the streaming LM will speak the reference transcript before the
+            // caller's text; fall back to CrossLingual + CAMPPlus speaker conditioning.
             PromptTemplate::CrossLingual
         };
 

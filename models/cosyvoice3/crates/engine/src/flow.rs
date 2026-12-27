@@ -744,19 +744,24 @@ fn chunk_causal_attention(
 
 #[allow(clippy::cast_precision_loss)]
 fn apply_rope_interleaved(x: &mut [f32], seq_len: usize, heads: usize, hd: usize, theta: f32) {
+    // Upstream FunAudioLLM/CosyVoice (`DiT/modules.py::AttnProcessor`) invokes
+    // `x_transformers.apply_rotary_pos_emb(q, freqs)` with `rot_dim = dim_head` BEFORE reshaping
+    // `[B, N, heads * dim_head]` into `[B, heads, N, dim_head]`, rotating only head 0 while
+    // leaving heads `1..heads` unrotated.
+    if heads == 0 {
+        return;
+    }
     let half = hd / 2;
     let inner = heads * hd;
     for t in 0..seq_len {
-        for h in 0..heads {
-            let base = t * inner + h * hd;
-            for i in 0..half {
-                let freq = 1.0_f32 / theta.powf((2 * i) as f32 / (hd as f32));
-                let (sin, cos) = ((t as f32) * freq).sin_cos();
-                let x0 = x[base + 2 * i];
-                let x1 = x[base + 2 * i + 1];
-                x[base + 2 * i] = x0 * cos - x1 * sin;
-                x[base + 2 * i + 1] = x1 * cos + x0 * sin;
-            }
+        let base = t * inner;
+        for i in 0..half {
+            let freq = 1.0_f32 / theta.powf((2 * i) as f32 / (hd as f32));
+            let (sin, cos) = ((t as f32) * freq).sin_cos();
+            let x0 = x[base + 2 * i];
+            let x1 = x[base + 2 * i + 1];
+            x[base + 2 * i] = x0 * cos - x1 * sin;
+            x[base + 2 * i + 1] = x1 * cos + x0 * sin;
         }
     }
 }
