@@ -2,7 +2,7 @@
 
 use tensa_inkling2::{
     Inkling2Config, KvPrecision, LoopedSchedule, RequantConfig, estimate_cache_memory_bytes,
-    estimate_requantized_weight_bytes,
+    estimate_requantized_weight_bytes, load_requant_manifest_config,
 };
 use tensa_runtime::ModelCapability;
 use tensa_server::host::ChatBackendRegistration;
@@ -148,11 +148,28 @@ impl Inkling2 {
         let cfg = Inkling2Config::load_from_dir(&self.source.dir)
             .map_err(|err| self.source.invalid(err))?;
         let kv_precision = self.kv_bits.to_engine();
+        let disk_requant = load_requant_manifest_config(&self.source.dir, &cfg.text_config)
+            .map_err(|err| self.source.invalid(err))?;
         let requant_cfg = self.requant.to_engine();
+        if disk_requant.is_some() && requant_cfg.is_some() {
+            return Err(HostError::InvalidConfiguration(format!(
+                "inkling2 checkpoint at {} is already pre-requantized (requant_config.json \
+                 present); pass --inkling2-requant off",
+                self.source.dir.display()
+            )));
+        }
         if let Some(rcfg) = requant_cfg {
             rcfg.validate(&cfg.text_config)
                 .map_err(|err| self.source.invalid(err))?;
         }
+        let mtp_bytes = if self.enable_mtp
+            && let Some(ref mtp_cfg) = cfg.mtp_config
+            && self.source.dir.join("mtp.safetensors").is_file()
+        {
+            estimate_mtp_weight_bytes(&cfg.text_config, mtp_cfg)
+        } else {
+            0
+        };
         let effective_ctx = self.max_context.min(cfg.text_config.model_max_length);
         let metrics = Arc::new(Inkling2Metrics::new());
         let loader = Inkling2ModelLoader::new(
@@ -167,7 +184,13 @@ impl Inkling2 {
             ctx,
             "inkling2",
             ModelCapability::Chat,
-            estimate_inkling2_bytes(&cfg, effective_ctx, kv_precision, requant_cfg),
+            estimate_inkling2_bytes(
+                &cfg,
+                effective_ctx,
+                kv_precision,
+                disk_requant.or(requant_cfg),
+                mtp_bytes,
+            ),
             loader,
         )?;
         let app = Arc::new(Inkling2AppState::on_demand(
@@ -193,11 +216,37 @@ impl Inkling2 {
     }
 }
 
+fn estimate_mtp_weight_bytes(
+    tc: &tensa_inkling2::Inkling2TextConfig,
+    mtp: &tensa_inkling2::Inkling2MtpConfig,
+) -> u64 {
+    let d = mtp.hidden_size as u64;
+    let q_dim = (mtp.effective_num_heads(tc) * mtp.effective_head_dim(tc)) as u64;
+    let kv_dim = (mtp.effective_num_kv_heads(tc) * mtp.effective_head_dim(tc)) as u64;
+    let inter = mtp.effective_intermediate_size(tc) as u64;
+    let rank = mtp.markov_rank as u64;
+    let per_layer = q_dim
+        .saturating_mul(d)
+        .saturating_mul(2)
+        .saturating_add(kv_dim.saturating_mul(d).saturating_mul(4))
+        .saturating_add(inter.saturating_mul(d).saturating_mul(3))
+        .saturating_mul(2);
+    let markov = d
+        .saturating_mul(rank)
+        .saturating_mul(2)
+        .saturating_add(rank.saturating_mul(rank))
+        .saturating_mul(2);
+    (mtp.num_hidden_layers as u64)
+        .saturating_mul(per_layer)
+        .saturating_add(markov)
+}
+
 fn estimate_inkling2_bytes(
     cfg: &Inkling2Config,
     max_context: usize,
     kv_precision: KvPrecision,
     requant: Option<RequantConfig>,
+    mtp_bytes: u64,
 ) -> u64 {
     let kv_bytes = LoopedSchedule::from_config(&cfg.text_config)
         .map(|sched| {
@@ -212,5 +261,8 @@ fn estimate_inkling2_bytes(
     } else {
         GIB
     };
-    weight_bytes.saturating_add(kv_bytes).max(GIB)
+    weight_bytes
+        .saturating_add(mtp_bytes)
+        .saturating_add(kv_bytes)
+        .max(GIB)
 }

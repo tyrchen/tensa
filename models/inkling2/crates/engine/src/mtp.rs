@@ -10,38 +10,21 @@
 use std::path::Path;
 
 use half::bf16;
-use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
+use tensa_core::{Backend, CommandList, DeviceBuffer};
 
 pub use crate::mtp_io::save_synthetic_mtp_safetensors;
 use crate::{
     cache::{LoopedStateCache, SWA_RING_SLACK},
     config::{Inkling2MtpConfig, Inkling2TextConfig},
     error::{Inkling2Error, Result},
-    kernels::InkLinearParams,
+    kernels::{InkLinearParams, InkRmsNormParams},
     model::Inkling2Model,
-    weights_io::{load_bf16_shaped, resolve_name},
+    mtp_io::{MtpLayerWeights, MtpScratch, load_mtp_parts},
 };
 
 /// Maximum speculative draft tokens allowed in one verify step (`K + 1 <= SWA_RING_SLACK - 1`)
 /// so SWA ring rollback can never wrap past the snapshot slack window.
 pub const MAX_SAFE_DRAFT_TOKENS: usize = SWA_RING_SLACK - 2;
-
-#[derive(Debug)]
-struct MtpLayerWeights<B: Backend> {
-    input_norm: Vec<f32>,
-    post_attn_norm: Vec<f32>,
-    q_norm: Vec<f32>,
-    k_norm: Vec<f32>,
-    wq: B::Buffer,
-    wk: B::Buffer,
-    wv: B::Buffer,
-    wo: B::Buffer,
-    wk_ctx: B::Buffer,
-    wv_ctx: B::Buffer,
-    w_gate: B::Buffer,
-    w_up: B::Buffer,
-    w_down: B::Buffer,
-}
 
 /// Native 3-layer RoPE + QK-Norm + Dual-KV Context + Markov-RNN speculative draft head loaded
 /// from `mtp.safetensors` (`clade:RES-289` §7).
@@ -55,10 +38,11 @@ pub struct Inkling2MtpHead<B: Backend> {
     rms_eps: f32,
     fuse_weight: Vec<f32>,
     layers: Vec<MtpLayerWeights<B>>,
-    final_norm: Vec<f32>,
+    final_norm_bf16: B::Buffer,
     markov_in: B::Buffer,
     markov_hidden: B::Buffer,
     markov_out: B::Buffer,
+    scratch: MtpScratch<B>,
     resident_bytes: u64,
 }
 
@@ -91,207 +75,37 @@ impl<B: Backend> Inkling2MtpHead<B> {
         tc: &Inkling2TextConfig,
         mtp_cfg: &Inkling2MtpConfig,
     ) -> Result<Self> {
-        mtp_cfg.validate(tc)?;
-        let mtp_path = dir.join("mtp.safetensors");
-        let repo = SafetensorsRepo::open_file(&mtp_path)?;
-
-        let d = mtp_cfg.hidden_size;
-        let nh = mtp_cfg.effective_num_heads(tc);
-        let nkv = mtp_cfg.effective_num_kv_heads(tc);
-        let hd = mtp_cfg.effective_head_dim(tc);
-        let q_dim = nh * hd;
-        let kv_dim = nkv * hd;
-        let inter = mtp_cfg.effective_intermediate_size(tc);
-        let n_taps = mtp_cfg.target_layer_ids.len();
-        let rank = mtp_cfg.markov_rank;
-
-        let mut total_bytes = 0u64;
-        let mut track = |buf: B::Buffer| -> B::Buffer {
-            total_bytes = total_bytes.saturating_add(buf.len_bytes() as u64);
-            buf
-        };
-
-        let fuse_name = resolve_name(&repo, &["mtp.fuse_weight", "model.mtp.fuse_weight"])?;
-        let fuse_weight = repo.load_f32_vec(fuse_name)?;
-        if fuse_weight.len() != n_taps * n_taps {
-            return Err(Inkling2Error::WeightFormat {
-                name: fuse_name.to_owned(),
-                reason: format!(
-                    "expected fuse_weight len {} ([{n_taps}, {n_taps}]), got {}",
-                    n_taps * n_taps,
-                    fuse_weight.len()
-                ),
-            });
-        }
-
-        let mut layers = Vec::with_capacity(mtp_cfg.num_hidden_layers);
-        for l in 0..mtp_cfg.num_hidden_layers {
-            let p0 = format!("mtp.layers.{l}");
-            let p1 = format!("model.mtp.layers.{l}");
-
-            let load_vec = |s0: &str, s1: &str, expected: usize| -> Result<Vec<f32>> {
-                let k0 = format!("{p0}.{s0}");
-                let k1 = format!("{p1}.{s1}");
-                let name = resolve_name(&repo, &[&k0, &k1])?;
-                let v = repo.load_f32_vec(name)?;
-                if v.len() != expected {
-                    return Err(Inkling2Error::WeightFormat {
-                        name: name.to_owned(),
-                        reason: format!("expected {expected} elements, got {}", v.len()),
-                    });
-                }
-                Ok(v)
-            };
-
-            let input_norm = load_vec("input_layernorm.weight", "input_layernorm.weight", d)?;
-            let post_attn_norm = load_vec(
-                "post_attention_layernorm.weight",
-                "post_attention_layernorm.weight",
-                d,
-            )?;
-            let q_norm = load_vec("self_attn.q_norm.weight", "self_attn.q_norm.weight", hd)?;
-            let k_norm = load_vec("self_attn.k_norm.weight", "self_attn.k_norm.weight", hd)?;
-
-            let load_mat = |s0: &str, s1: &str, rows: usize, cols: usize| -> Result<B::Buffer> {
-                let k0 = format!("{p0}.{s0}");
-                let k1 = format!("{p1}.{s1}");
-                load_bf16_shaped(dev, &repo, &[&k0, &k1], &[&[rows, cols]])
-            };
-
-            let wq = track(load_mat(
-                "self_attn.q_proj.weight",
-                "self_attn.q_proj.weight",
-                q_dim,
-                d,
-            )?);
-            let wk = track(load_mat(
-                "self_attn.k_proj.weight",
-                "self_attn.k_proj.weight",
-                kv_dim,
-                d,
-            )?);
-            let wv = track(load_mat(
-                "self_attn.v_proj.weight",
-                "self_attn.v_proj.weight",
-                kv_dim,
-                d,
-            )?);
-            let wo = track(load_mat(
-                "self_attn.o_proj.weight",
-                "self_attn.o_proj.weight",
-                d,
-                q_dim,
-            )?);
-            let wk_ctx = track(load_mat(
-                "self_attn.k_proj_ctx.weight",
-                "self_attn.k_proj_ctx.weight",
-                kv_dim,
-                d,
-            )?);
-            let wv_ctx = track(load_mat(
-                "self_attn.v_proj_ctx.weight",
-                "self_attn.v_proj_ctx.weight",
-                kv_dim,
-                d,
-            )?);
-            let w_gate = track(load_mat(
-                "mlp.gate_proj.weight",
-                "mlp.gate_proj.weight",
-                inter,
-                d,
-            )?);
-            let w_up = track(load_mat(
-                "mlp.up_proj.weight",
-                "mlp.up_proj.weight",
-                inter,
-                d,
-            )?);
-            let w_down = track(load_mat(
-                "mlp.down_proj.weight",
-                "mlp.down_proj.weight",
-                d,
-                inter,
-            )?);
-
-            layers.push(MtpLayerWeights {
-                input_norm,
-                post_attn_norm,
-                q_norm,
-                k_norm,
-                wq,
-                wk,
-                wv,
-                wo,
-                wk_ctx,
-                wv_ctx,
-                w_gate,
-                w_up,
-                w_down,
-            });
-        }
-
-        let norm_name = resolve_name(&repo, &["mtp.norm.weight", "model.mtp.norm.weight"])?;
-        let final_norm = repo.load_f32_vec(norm_name)?;
-        if final_norm.len() != d {
-            return Err(Inkling2Error::WeightFormat {
-                name: norm_name.to_owned(),
-                reason: format!("expected final_norm len {d}, got {}", final_norm.len()),
-            });
-        }
-
-        let markov_in = track(load_bf16_shaped(
-            dev,
-            &repo,
-            &[
-                "mtp.markov_head.in_proj.weight",
-                "model.mtp.markov_head.in_proj.weight",
-            ],
-            &[&[rank, d]],
-        )?);
-        let markov_hidden = track(load_bf16_shaped(
-            dev,
-            &repo,
-            &[
-                "mtp.markov_head.rnn_hidden.weight",
-                "model.mtp.markov_head.rnn_hidden.weight",
-            ],
-            &[&[rank, rank]],
-        )?);
-        let markov_out = track(load_bf16_shaped(
-            dev,
-            &repo,
-            &[
-                "mtp.markov_head.out_proj.weight",
-                "model.mtp.markov_head.out_proj.weight",
-            ],
-            &[&[d, rank]],
-        )?);
-
+        let parts = load_mtp_parts(dev, dir, tc, mtp_cfg)?;
         Ok(Self {
             cfg: mtp_cfg.clone(),
-            n_heads: nh,
-            n_kv_heads: nkv,
-            head_dim: hd,
-            inter_size: inter,
+            n_heads: parts.n_heads,
+            n_kv_heads: parts.n_kv_heads,
+            head_dim: parts.head_dim,
+            inter_size: parts.inter_size,
             rms_eps: tc.rms_norm_eps,
-            fuse_weight,
-            layers,
-            final_norm,
-            markov_in,
-            markov_hidden,
-            markov_out,
-            resident_bytes: total_bytes,
+            fuse_weight: parts.fuse_weight,
+            layers: parts.layers,
+            final_norm_bf16: parts.final_norm_bf16,
+            markov_in: parts.markov_in,
+            markov_hidden: parts.markov_hidden,
+            markov_out: parts.markov_out,
+            scratch: parts.scratch,
+            resident_bytes: parts.resident_bytes,
         })
     }
 
     /// Generates up to `num_draft` speculative follow-up token IDs conditioned on the main model's
     /// captured target `taps` and `seed_token` at `position`.
     ///
+    /// Uses pre-allocated reusable scratch buffers (zero per-step GPU allocations) and
+    /// batches independent projections + norms + residual adds into minimal GPU command lists.
+    ///
     /// # Errors
     ///
-    /// Returns [`Inkling2Error::InvalidArgs`] on mismatched tap counts or propagates GPU errors.
+    /// Returns [`Inkling2Error::InvalidArgs`] on mismatched tap counts or out-of-range
+    /// `seed_token`, or propagates GPU errors.
     pub fn draft_tokens(
-        &self,
+        &mut self,
         model: &Inkling2Model<B>,
         taps: &[Vec<f32>],
         seed_token: u32,
@@ -304,6 +118,13 @@ impl<B: Backend> Inkling2MtpHead<B> {
         if k_steps == 0 {
             return Ok(Vec::new());
         }
+        let tc = &model.config().text_config;
+        if (seed_token as usize) >= tc.vocab_size {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "MTP seed_token {seed_token} out of vocab range 0..{}",
+                tc.vocab_size
+            )));
+        }
         let n_taps = self.cfg.target_layer_ids.len();
         let d = self.cfg.hidden_size;
         if taps.len() != n_taps || taps.iter().any(|t| t.len() != d) {
@@ -313,7 +134,9 @@ impl<B: Backend> Inkling2MtpHead<B> {
             )));
         }
 
-        // 1. Fuse the captured target tap hidden states via fuse_weight[n_taps, n_taps]
+        // 1. Fuse the captured target tap hidden states via fuse_weight[n_taps, n_taps] (Exact
+        //    real-checkpoint fuse_weight contract is gated in Phase 5 against real mtp.safetensors;
+        //    greedy verification guarantees bit-exact output regardless.)
         let mut ctx_h = vec![0.0_f32; d];
         let inv_taps = 1.0_f32 / (n_taps as f32);
         for j in 0..n_taps {
@@ -329,31 +152,73 @@ impl<B: Backend> Inkling2MtpHead<B> {
 
         let dev = model.device().as_ref();
         let kernels = model.kernels();
-        let tc = &model.config().text_config;
         let eff_vocab = tc.effective_vocab_size();
+        let q_dim = self.n_heads * self.head_dim;
         let kv_dim = self.n_kv_heads * self.head_dim;
+        let inter = self.inter_size;
+        let rank = self.cfg.markov_rank;
+        let rms_p = InkRmsNormParams {
+            num_rows: 1,
+            dim: d as u32,
+            eps: self.rms_eps,
+            pad: 0,
+        };
 
-        // Precompute context KV per layer once (k_proj_ctx / v_proj_ctx + QK-Norm + RoPE)
+        // Upload ctx_h once and project ALL layers' Dual-KV context K/V in 1 single GPU batch
+        self.scratch.ctx_f32.write_slice(&ctx_h)?;
+        let ctx_bits: Vec<u16> = ctx_h.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
+        self.scratch.ctx_bf16.write_slice(&ctx_bits)?;
+        {
+            let mut batch = dev.begin_batch()?;
+            let kv_p = InkLinearParams {
+                m: 1,
+                n: kv_dim as u32,
+                k: d as u32,
+                pad: 0,
+            };
+            for (li, layer) in self.layers.iter().enumerate() {
+                if let (Some(kc_buf), Some(vc_buf)) = (
+                    self.scratch.ctx_k_layers.get(li),
+                    self.scratch.ctx_v_layers.get(li),
+                ) {
+                    kernels.bf16_linear_f32(
+                        &mut batch,
+                        self.scratch.ctx_bf16.view(),
+                        layer.wk_ctx.view(),
+                        kc_buf.view(),
+                        kv_p,
+                    )?;
+                    kernels.bf16_linear_f32(
+                        &mut batch,
+                        self.scratch.ctx_bf16.view(),
+                        layer.wv_ctx.view(),
+                        vc_buf.view(),
+                        kv_p,
+                    )?;
+                }
+            }
+            batch.commit_and_wait()?;
+        }
+
         let mut layer_k_cache: Vec<Vec<Vec<f32>>> = Vec::with_capacity(self.layers.len());
         let mut layer_v_cache: Vec<Vec<Vec<f32>>> = Vec::with_capacity(self.layers.len());
-        let ctx_bf16 = vec_f32_to_bf16_buf(dev, &ctx_h)?;
-        for layer in &self.layers {
-            let mut kc = gpu_linear_f32(
-                dev,
-                kernels,
-                ctx_bf16.view(),
-                layer.wk_ctx.view(),
-                kv_dim,
-                d,
-            )?;
-            let vc = gpu_linear_f32(
-                dev,
-                kernels,
-                ctx_bf16.view(),
-                layer.wv_ctx.view(),
-                kv_dim,
-                d,
-            )?;
+        for (li, layer) in self.layers.iter().enumerate() {
+            let mut kc = self
+                .scratch
+                .ctx_k_layers
+                .get(li)
+                .map(|b| b.as_typed_slice::<f32>(kv_dim))
+                .transpose()?
+                .map(<[f32]>::to_vec)
+                .unwrap_or_default();
+            let vc = self
+                .scratch
+                .ctx_v_layers
+                .get(li)
+                .map(|b| b.as_typed_slice::<f32>(kv_dim))
+                .transpose()?
+                .map(<[f32]>::to_vec)
+                .unwrap_or_default();
             apply_head_rmsnorm_and_rope(
                 &mut kc,
                 self.n_kv_heads,
@@ -367,42 +232,114 @@ impl<B: Backend> Inkling2MtpHead<B> {
             layer_v_cache.push(vec![vc]);
         }
 
-        let mut rnn_state = vec![0.0_f32; self.cfg.markov_rank];
+        let mut rnn_state = vec![0.0_f32; rank];
+        let mut bf16_tmp = Vec::with_capacity(q_dim.max(inter).max(rank));
         let mut cur_token = seed_token;
         let mut drafts = Vec::with_capacity(k_steps);
 
+        let q_p = InkLinearParams {
+            m: 1,
+            n: q_dim as u32,
+            k: d as u32,
+            pad: 0,
+        };
+        let kv_p = InkLinearParams {
+            m: 1,
+            n: kv_dim as u32,
+            k: d as u32,
+            pad: 0,
+        };
+        let o_p = InkLinearParams {
+            m: 1,
+            n: d as u32,
+            k: q_dim as u32,
+            pad: 0,
+        };
+        let gu_p = InkLinearParams {
+            m: 1,
+            n: inter as u32,
+            k: d as u32,
+            pad: 0,
+        };
+        let down_p = InkLinearParams {
+            m: 1,
+            n: d as u32,
+            k: inter as u32,
+            pad: 0,
+        };
+
         for step in 0..k_steps {
-            // Embed current token via main model's normed embedding
-            let tok_buf = dev.device_buffer_from_slice(&[cur_token])?;
-            let emb_buf = dev.alloc_zeroed_buffer(d * 2, Placement::Host)?;
-            let mut batch = dev.begin_batch()?;
-            model.weights().embed_norm_bf16(
-                &mut batch,
-                kernels,
-                tok_buf.view(),
-                emb_buf.view(),
-                1,
-                tc.rms_norm_eps,
-            )?;
-            batch.commit_and_wait()?;
-            let emb_bits: Vec<u16> = emb_buf.to_vec()?;
-            let mut h: Vec<f32> = emb_bits
-                .iter()
-                .zip(ctx_h.iter())
-                .map(|(&b, &c)| bf16::from_bits(b).to_f32() + c)
-                .collect();
-
             let cur_pos = position.saturating_add(step + 1);
-            for (li, layer) in self.layers.iter().enumerate() {
-                let norm_h = rmsnorm_cpu(&h, &layer.input_norm, self.rms_eps);
-                let norm_buf = vec_f32_to_bf16_buf(dev, &norm_h)?;
+            // Upload seed token + previous Markov RNN state
+            self.scratch.tok_id.write_slice(&[cur_token])?;
+            bf16_tmp.clear();
+            bf16_tmp.extend(rnn_state.iter().map(|&v| bf16::from_f32(v).to_bits()));
+            self.scratch.r_prev_bf16.write_slice(&bf16_tmp)?;
 
-                let q_dim = self.n_heads * self.head_dim;
-                let mut q =
-                    gpu_linear_f32(dev, kernels, norm_buf.view(), layer.wq.view(), q_dim, d)?;
-                let mut k =
-                    gpu_linear_f32(dev, kernels, norm_buf.view(), layer.wk.view(), kv_dim, d)?;
-                let v = gpu_linear_f32(dev, kernels, norm_buf.view(), layer.wv.view(), kv_dim, d)?;
+            // Batch 0: embed_norm + h = emb + ctx_h + layer 0 input_norm + Q/K/V
+            {
+                let mut batch = dev.begin_batch()?;
+                model.weights().embed_norm_bf16(
+                    &mut batch,
+                    kernels,
+                    self.scratch.tok_id.view(),
+                    self.scratch.emb_bf16.view(),
+                    1,
+                    tc.rms_norm_eps,
+                )?;
+                kernels.bf16_to_f32(
+                    &mut batch,
+                    self.scratch.emb_bf16.view(),
+                    self.scratch.h_f32.view(),
+                    d,
+                )?;
+                kernels.add_f32(
+                    &mut batch,
+                    self.scratch.h_f32.view(),
+                    self.scratch.ctx_f32.view(),
+                    self.scratch.h_f32.view(),
+                    d,
+                )?;
+                if let Some(l0) = self.layers.first() {
+                    kernels.rmsnorm_f32_to_bf16(
+                        &mut batch,
+                        self.scratch.h_f32.view(),
+                        l0.input_norm_bf16.view(),
+                        self.scratch.norm_bf16.view(),
+                        rms_p,
+                    )?;
+                    kernels.bf16_linear_f32(
+                        &mut batch,
+                        self.scratch.norm_bf16.view(),
+                        l0.wq.view(),
+                        self.scratch.q_f32.view(),
+                        q_p,
+                    )?;
+                    kernels.bf16_linear_f32(
+                        &mut batch,
+                        self.scratch.norm_bf16.view(),
+                        l0.wk.view(),
+                        self.scratch.k_f32.view(),
+                        kv_p,
+                    )?;
+                    kernels.bf16_linear_f32(
+                        &mut batch,
+                        self.scratch.norm_bf16.view(),
+                        l0.wv.view(),
+                        self.scratch.v_f32.view(),
+                        kv_p,
+                    )?;
+                }
+                batch.commit_and_wait()?;
+            }
+
+            for li in 0..self.layers.len() {
+                let Some(layer) = self.layers.get(li) else {
+                    break;
+                };
+                let mut q = self.scratch.q_f32.as_typed_slice::<f32>(q_dim)?.to_vec();
+                let mut k = self.scratch.k_f32.as_typed_slice::<f32>(kv_dim)?.to_vec();
+                let v = self.scratch.v_f32.as_typed_slice::<f32>(kv_dim)?.to_vec();
 
                 apply_head_rmsnorm_and_rope(
                     &mut q,
@@ -441,104 +378,204 @@ impl<B: Backend> Inkling2MtpHead<B> {
                     ),
                     _ => vec![0.0_f32; q_dim],
                 };
-                let attn_buf = vec_f32_to_bf16_buf(dev, &attn_out)?;
-                let o_proj =
-                    gpu_linear_f32(dev, kernels, attn_buf.view(), layer.wo.view(), d, q_dim)?;
-                for (dst, &dv) in h.iter_mut().zip(o_proj.iter()) {
-                    *dst += dv;
+                bf16_tmp.clear();
+                bf16_tmp.extend(attn_out.iter().map(|&x| bf16::from_f32(x).to_bits()));
+                self.scratch.attn_bf16.write_slice(&bf16_tmp)?;
+
+                // Batch A: o_proj + residual add + post_attn_norm + FFN gate & up
+                {
+                    let mut batch = dev.begin_batch()?;
+                    kernels.bf16_linear_f32(
+                        &mut batch,
+                        self.scratch.attn_bf16.view(),
+                        layer.wo.view(),
+                        self.scratch.o_f32.view(),
+                        o_p,
+                    )?;
+                    kernels.add_f32(
+                        &mut batch,
+                        self.scratch.h_f32.view(),
+                        self.scratch.o_f32.view(),
+                        self.scratch.h_f32.view(),
+                        d,
+                    )?;
+                    kernels.rmsnorm_f32_to_bf16(
+                        &mut batch,
+                        self.scratch.h_f32.view(),
+                        layer.post_attn_norm_bf16.view(),
+                        self.scratch.norm_bf16.view(),
+                        rms_p,
+                    )?;
+                    kernels.bf16_linear_f32(
+                        &mut batch,
+                        self.scratch.norm_bf16.view(),
+                        layer.w_gate.view(),
+                        self.scratch.gate_f32.view(),
+                        gu_p,
+                    )?;
+                    kernels.bf16_linear_f32(
+                        &mut batch,
+                        self.scratch.norm_bf16.view(),
+                        layer.w_up.view(),
+                        self.scratch.up_f32.view(),
+                        gu_p,
+                    )?;
+                    batch.commit_and_wait()?;
                 }
 
-                // Post-attention SwiGLU FFN
-                let mlp_in = rmsnorm_cpu(&h, &layer.post_attn_norm, self.rms_eps);
-                let mlp_in_buf = vec_f32_to_bf16_buf(dev, &mlp_in)?;
-                let gate = gpu_linear_f32(
-                    dev,
-                    kernels,
-                    mlp_in_buf.view(),
-                    layer.w_gate.view(),
-                    self.inter_size,
-                    d,
-                )?;
-                let up = gpu_linear_f32(
-                    dev,
-                    kernels,
-                    mlp_in_buf.view(),
-                    layer.w_up.view(),
-                    self.inter_size,
-                    d,
-                )?;
-                let swiglu: Vec<f32> = gate
-                    .iter()
-                    .zip(up.iter())
-                    .map(|(&g, &u)| (g / (1.0 + (-g).exp())) * u)
-                    .collect();
-                let swiglu_buf = vec_f32_to_bf16_buf(dev, &swiglu)?;
-                let down = gpu_linear_f32(
-                    dev,
-                    kernels,
-                    swiglu_buf.view(),
-                    layer.w_down.view(),
-                    d,
-                    self.inter_size,
-                )?;
-                for (dst, &dv) in h.iter_mut().zip(down.iter()) {
-                    *dst += dv;
+                // SwiGLU activation into reusable swiglu_bf16
+                {
+                    let gate = self.scratch.gate_f32.as_typed_slice::<f32>(inter)?;
+                    let up = self.scratch.up_f32.as_typed_slice::<f32>(inter)?;
+                    bf16_tmp.clear();
+                    for (&g, &u) in gate.iter().zip(up.iter()) {
+                        let y = (g / (1.0 + (-g).exp())) * u;
+                        bf16_tmp.push(bf16::from_f32(y).to_bits());
+                    }
+                }
+                self.scratch.swiglu_bf16.write_slice(&bf16_tmp)?;
+
+                // Batch B: down_proj + residual add + (next layer QKV OR final_norm + Markov)
+                {
+                    let mut batch = dev.begin_batch()?;
+                    kernels.bf16_linear_f32(
+                        &mut batch,
+                        self.scratch.swiglu_bf16.view(),
+                        layer.w_down.view(),
+                        self.scratch.down_f32.view(),
+                        down_p,
+                    )?;
+                    kernels.add_f32(
+                        &mut batch,
+                        self.scratch.h_f32.view(),
+                        self.scratch.down_f32.view(),
+                        self.scratch.h_f32.view(),
+                        d,
+                    )?;
+                    if let Some(next_layer) = self.layers.get(li + 1) {
+                        kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            self.scratch.h_f32.view(),
+                            next_layer.input_norm_bf16.view(),
+                            self.scratch.norm_bf16.view(),
+                            rms_p,
+                        )?;
+                        kernels.bf16_linear_f32(
+                            &mut batch,
+                            self.scratch.norm_bf16.view(),
+                            next_layer.wq.view(),
+                            self.scratch.q_f32.view(),
+                            q_p,
+                        )?;
+                        kernels.bf16_linear_f32(
+                            &mut batch,
+                            self.scratch.norm_bf16.view(),
+                            next_layer.wk.view(),
+                            self.scratch.k_f32.view(),
+                            kv_p,
+                        )?;
+                        kernels.bf16_linear_f32(
+                            &mut batch,
+                            self.scratch.norm_bf16.view(),
+                            next_layer.wv.view(),
+                            self.scratch.v_f32.view(),
+                            kv_p,
+                        )?;
+                    } else {
+                        kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            self.scratch.h_f32.view(),
+                            self.final_norm_bf16.view(),
+                            self.scratch.norm_bf16.view(),
+                            rms_p,
+                        )?;
+                        kernels.bf16_linear_f32(
+                            &mut batch,
+                            self.scratch.norm_bf16.view(),
+                            self.markov_in.view(),
+                            self.scratch.r_in_f32.view(),
+                            InkLinearParams {
+                                m: 1,
+                                n: rank as u32,
+                                k: d as u32,
+                                pad: 0,
+                            },
+                        )?;
+                        kernels.bf16_linear_f32(
+                            &mut batch,
+                            self.scratch.r_prev_bf16.view(),
+                            self.markov_hidden.view(),
+                            self.scratch.r_hid_f32.view(),
+                            InkLinearParams {
+                                m: 1,
+                                n: rank as u32,
+                                k: rank as u32,
+                                pad: 0,
+                            },
+                        )?;
+                    }
+                    batch.commit_and_wait()?;
                 }
             }
 
-            // Markov-RNN head transition: r_t = tanh(W_in * h + W_hid * r_{t-1}), h_out = h + W_out
-            // * r_t
-            let rank = self.cfg.markov_rank;
-            let h_norm = rmsnorm_cpu(&h, &self.final_norm, self.rms_eps);
-            let h_norm_buf = vec_f32_to_bf16_buf(dev, &h_norm)?;
-            let r_in = gpu_linear_f32(
-                dev,
-                kernels,
-                h_norm_buf.view(),
-                self.markov_in.view(),
-                rank,
-                d,
-            )?;
-            let r_prev_buf = vec_f32_to_bf16_buf(dev, &rnn_state)?;
-            let r_hid = gpu_linear_f32(
-                dev,
-                kernels,
-                r_prev_buf.view(),
-                self.markov_hidden.view(),
-                rank,
-                rank,
-            )?;
-            for (dst, (&a, &b)) in rnn_state.iter_mut().zip(r_in.iter().zip(r_hid.iter())) {
-                *dst = (a + b).tanh();
+            // Markov-RNN state update: r_t = tanh(r_in + r_hid)
+            {
+                let r_in = self.scratch.r_in_f32.as_typed_slice::<f32>(rank)?;
+                let r_hid = self.scratch.r_hid_f32.as_typed_slice::<f32>(rank)?;
+                bf16_tmp.clear();
+                for (dst, (&a, &b)) in rnn_state.iter_mut().zip(r_in.iter().zip(r_hid.iter())) {
+                    let v = (a + b).tanh();
+                    *dst = v;
+                    bf16_tmp.push(bf16::from_f32(v).to_bits());
+                }
             }
-            let r_cur_buf = vec_f32_to_bf16_buf(dev, &rnn_state)?;
-            let delta = gpu_linear_f32(
-                dev,
-                kernels,
-                r_cur_buf.view(),
-                self.markov_out.view(),
-                d,
-                rank,
-            )?;
-            let h_final: Vec<f32> = h_norm
-                .iter()
-                .zip(delta.iter())
-                .map(|(&a, &b)| a + b)
-                .collect();
-            let lm_in_buf = vec_f32_to_bf16_buf(dev, &h_final)?;
+            self.scratch.r_cur_bf16.write_slice(&bf16_tmp)?;
 
-            // Reuse main model's unembed head (zero duplicate 926 MB table)
-            let logits_buf = dev.alloc_zeroed_buffer(eff_vocab * 4, Placement::Host)?;
-            let mut lm_batch = dev.begin_batch()?;
-            model.weights().lm_head_f32(
-                &mut lm_batch,
-                kernels,
-                lm_in_buf.view(),
-                logits_buf.view(),
-                1,
-            )?;
-            lm_batch.commit_and_wait()?;
-            let logits: Vec<f32> = logits_buf.to_vec()?;
+            // Batch C: markov_out + h_final = norm_h + delta + main model's unembed lm_head_f32
+            {
+                let mut batch = dev.begin_batch()?;
+                kernels.bf16_linear_f32(
+                    &mut batch,
+                    self.scratch.r_cur_bf16.view(),
+                    self.markov_out.view(),
+                    self.scratch.delta_f32.view(),
+                    InkLinearParams {
+                        m: 1,
+                        n: d as u32,
+                        k: rank as u32,
+                        pad: 0,
+                    },
+                )?;
+                kernels.bf16_to_f32(
+                    &mut batch,
+                    self.scratch.norm_bf16.view(),
+                    self.scratch.h_f32.view(),
+                    d,
+                )?;
+                kernels.add_f32(
+                    &mut batch,
+                    self.scratch.h_f32.view(),
+                    self.scratch.delta_f32.view(),
+                    self.scratch.h_f32.view(),
+                    d,
+                )?;
+                kernels.f32_to_bf16(
+                    &mut batch,
+                    self.scratch.h_f32.view(),
+                    self.scratch.norm_bf16.view(),
+                    d,
+                )?;
+                model.weights().lm_head_f32(
+                    &mut batch,
+                    kernels,
+                    self.scratch.norm_bf16.view(),
+                    self.scratch.logits_f32.view(),
+                    1,
+                )?;
+                batch.commit_and_wait()?;
+            }
+
+            let logits = self.scratch.logits_f32.as_typed_slice::<f32>(eff_vocab)?;
             let next_draft = logits
                 .iter()
                 .enumerate()
@@ -597,6 +634,17 @@ pub fn verify_and_commit_speculative_step<B: Backend>(
     if k > MAX_SAFE_DRAFT_TOKENS {
         return Err(Inkling2Error::InvalidArgs(format!(
             "draft_tokens len {k} exceeds safe SWA rollback slack {MAX_SAFE_DRAFT_TOKENS}"
+        )));
+    }
+    if cache
+        .committed_len()
+        .checked_add(1 + k)
+        .is_none_or(|end| end > cache.max_seq_len())
+    {
+        return Err(Inkling2Error::InvalidArgs(format!(
+            "speculative verify batch ({} + 1 + {k}) exceeds cache max_seq_len {}",
+            cache.committed_len(),
+            cache.max_seq_len()
         )));
     }
     let dev = model.device().as_ref();
@@ -675,49 +723,8 @@ pub fn verify_and_commit_speculative_step<B: Backend>(
 }
 
 // ============================================================================
-// Private MTP CPU/GPU Math Helpers (RoPE, QK-Norm, GQA, Linear)
+// Private MTP CPU Math Helpers (RoPE, QK-Norm, GQA)
 // ============================================================================
-
-fn vec_f32_to_bf16_buf<B: Backend>(dev: &B, src: &[f32]) -> Result<B::Buffer> {
-    let bits: Vec<u16> = src.iter().map(|&v| bf16::from_f32(v).to_bits()).collect();
-    Ok(dev.device_buffer_from_slice(&bits)?)
-}
-
-fn gpu_linear_f32<B: Backend>(
-    dev: &B,
-    kernels: &crate::kernels::Inkling2Kernels<B>,
-    x_bf16: B::View<'_>,
-    w_bf16: B::View<'_>,
-    n: usize,
-    k: usize,
-) -> Result<Vec<f32>> {
-    let out_buf = dev.alloc_zeroed_buffer(n * 4, Placement::Host)?;
-    let mut batch = dev.begin_batch()?;
-    kernels.bf16_linear_f32(
-        &mut batch,
-        x_bf16,
-        w_bf16,
-        out_buf.view(),
-        InkLinearParams {
-            m: 1,
-            n: n as u32,
-            k: k as u32,
-            pad: 0,
-        },
-    )?;
-    batch.commit_and_wait()?;
-    Ok(out_buf.to_vec()?)
-}
-
-fn rmsnorm_cpu(x: &[f32], weight: &[f32], eps: f32) -> Vec<f32> {
-    let n = x.len().max(1);
-    let mean_sq: f32 = x.iter().map(|&v| v * v).sum::<f32>() / (n as f32);
-    let inv = 1.0_f32 / (mean_sq + eps).sqrt();
-    x.iter()
-        .zip(weight.iter())
-        .map(|(&v, &w)| v * inv * w)
-        .collect()
-}
 
 fn apply_head_rmsnorm_and_rope(
     vec: &mut [f32],

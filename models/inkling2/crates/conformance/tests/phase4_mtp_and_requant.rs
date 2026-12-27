@@ -15,11 +15,12 @@ mod phase4_metal_tests {
     };
 
     use tensa_inkling2::{
-        GenerationOptions, Inkling2ChatModel, Inkling2Config, Inkling2Model, Inkling2MtpConfig,
-        Inkling2MtpHead, Inkling2TextConfig, Inkling2Tokenizer, KvPrecision, LoopConfig,
-        ReasoningEffort, RequantConfig, RequantExpertMode, SessionId,
-        estimate_requantized_weight_bytes, save_requantized_checkpoint,
-        save_synthetic_mtp_safetensors, verify_and_commit_speculative_step,
+        CTRL_TEXT, ChatMessage, ChatRole, FinishReason, GenerationOptions, Inkling2ChatModel,
+        Inkling2Config, Inkling2Model, Inkling2MtpConfig, Inkling2MtpHead, Inkling2TextConfig,
+        Inkling2Tokenizer, KvPrecision, LoopConfig, ReasoningEffort, RequantConfig,
+        RequantExpertMode, SessionId, estimate_requantized_weight_bytes,
+        load_requant_manifest_config, save_requantized_checkpoint, save_synthetic_mtp_safetensors,
+        verify_and_commit_speculative_step,
     };
     use tensa_metal::MetalContext;
 
@@ -78,7 +79,7 @@ mod phase4_metal_tests {
         let tmp = tempfile::tempdir().expect("tempdir");
         save_synthetic_mtp_safetensors(&tmp.path().join("mtp.safetensors"), tc, &mtp_cfg, 42)
             .expect("save synthetic mtp");
-        let mtp_head = Inkling2MtpHead::load_from_dir(dev.as_ref(), tmp.path(), tc, &mtp_cfg)
+        let mut mtp_head = Inkling2MtpHead::load_from_dir(dev.as_ref(), tmp.path(), tc, &mtp_cfg)
             .expect("load synthetic mtp");
         assert!(mtp_head.resident_bytes() > 0);
 
@@ -232,11 +233,16 @@ mod phase4_metal_tests {
             .expect("load mtp");
 
         // Build tiny deterministic WordLevel tokenizer covering active vocab tokens 0..120
+        // plus control marker `<|content_text|>` so bounded thinking_budget forced-close works.
         let mut vocab = serde_json::Map::new();
         vocab.insert("<unk>".to_owned(), serde_json::json!(0));
-        for i in 1..tc.effective_vocab_size() {
+        for i in 1..tc.effective_vocab_size().saturating_sub(1) {
             vocab.insert(format!("w{i}"), serde_json::json!(i));
         }
+        vocab.insert(
+            CTRL_TEXT.to_owned(),
+            serde_json::json!(tc.effective_vocab_size() - 1),
+        );
         let tok_json = serde_json::json!({
             "version": "1.0",
             "truncation": null,
@@ -259,6 +265,7 @@ mod phase4_metal_tests {
             .with_mtp(mtp_head);
         assert!(chat_mtp.has_mtp());
 
+        // 1. Greedy raw completion MUST actually execute MTP speculative steps and match plain!
         let mut opts = GenerationOptions::default();
         opts.max_tokens = 10;
         opts.temperature = 0.0;
@@ -273,9 +280,75 @@ mod phase4_metal_tests {
         let r_mtp = chat_mtp
             .generate_completion(SessionId::new(), "w1 w7 w23 w42", &opts, &cancel, |_| {})
             .expect("mtp gen");
+        assert_eq!(r_plain.speculative_steps, 0);
+        assert!(
+            r_mtp.speculative_steps > 0,
+            "MTP path was NOT exercised in generate_completion!"
+        );
         assert_eq!(r_plain.text, r_mtp.text);
         assert_eq!(r_plain.completion_tokens, r_mtp.completion_tokens);
         assert_eq!(r_plain.finish_reason, r_mtp.finish_reason);
+
+        // 2. Chat with ReasoningEffort::Medium + bounded thinking_budget=3 MUST execute MTP and
+        //    match plain bit-for-bit across thinking + forced-close text transition!
+        let msgs = vec![ChatMessage::text(ChatRole::User, "w1 w7 w23")];
+        let mut chat_opts = GenerationOptions::default();
+        chat_opts.max_tokens = 10;
+        chat_opts.temperature = 0.0;
+        chat_opts.reasoning_effort = ReasoningEffort::Medium;
+        chat_opts.thinking_budget = Some(3);
+        chat_opts.loop_breaker = None;
+        let c_plain = chat_plain
+            .generate_chat(SessionId::new(), &msgs, &[], &chat_opts, &cancel, |_| {})
+            .expect("plain chat");
+        let c_mtp = chat_mtp
+            .generate_chat(SessionId::new(), &msgs, &[], &chat_opts, &cancel, |_| {})
+            .expect("mtp chat");
+        assert!(
+            c_mtp.speculative_steps > 0,
+            "MTP path was NOT exercised in bounded thinking_budget chat!"
+        );
+        assert_eq!(c_plain.text, c_mtp.text);
+        assert_eq!(c_plain.thinking, c_mtp.thinking);
+        assert_eq!(c_plain.completion_tokens, c_mtp.completion_tokens);
+        assert_eq!(c_plain.finish_reason, c_mtp.finish_reason);
+
+        // 3. Stop-sequence interrupt inside active MTP loop MUST match plain identically!
+        let first_word = r_plain.text.split_whitespace().nth(2).unwrap_or("w1");
+        let mut stop_opts = opts.clone();
+        stop_opts.stop_sequences = vec![first_word.to_owned()];
+        let s_plain = chat_plain
+            .generate_completion(
+                SessionId::new(),
+                "w1 w7 w23 w42",
+                &stop_opts,
+                &cancel,
+                |_| {},
+            )
+            .expect("plain stop");
+        let s_mtp = chat_mtp
+            .generate_completion(
+                SessionId::new(),
+                "w1 w7 w23 w42",
+                &stop_opts,
+                &cancel,
+                |_| {},
+            )
+            .expect("mtp stop");
+        assert_eq!(s_plain.text, s_mtp.text);
+        assert_eq!(s_plain.finish_reason, s_mtp.finish_reason);
+        assert_eq!(s_mtp.finish_reason, FinishReason::Stop);
+
+        // 4. Cooperative cancellation inside active MTP loop returns Cancelled cleanly
+        let cancel_now = AtomicBool::new(true);
+        let err = chat_mtp.generate_completion(
+            SessionId::new(),
+            "w1 w7 w23 w42",
+            &opts,
+            &cancel_now,
+            |_| {},
+        );
+        assert!(matches!(err, Err(tensa_inkling2::Inkling2Error::Cancelled)));
     }
 
     /// Verifies Apache-2.0 offline conversion (`save_requantized_checkpoint`), auto-detection load
@@ -340,9 +413,19 @@ mod phase4_metal_tests {
             rcfg.hadamard_block_size = 32;
             rcfg.eora_rank = rank;
 
-            // Offline convert -> disk -> auto-detect load_official
+            // Offline convert -> disk -> manifest check + auto-detect load_official
             let out_dir = tempfile::tempdir().expect("out_dir");
+            assert!(
+                load_requant_manifest_config(&dir, &ref_model.config().text_config)
+                    .expect("no manifest on official")
+                    .is_none()
+            );
             save_requantized_checkpoint(&dir, out_dir.path(), rcfg).expect("save requant");
+            assert_eq!(
+                load_requant_manifest_config(out_dir.path(), &ref_model.config().text_config)
+                    .expect("manifest on converted"),
+                Some(rcfg)
+            );
             let loaded_disk =
                 Inkling2Model::load_official(Arc::clone(&dev), out_dir.path()).expect("load disk");
             let loaded_otf =

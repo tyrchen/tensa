@@ -251,7 +251,14 @@ impl Inkling2MtpConfig {
         let nh = self.effective_num_heads(tc);
         let nkv = self.effective_num_kv_heads(tc);
         let hd = self.effective_head_dim(tc);
-        if nh == 0 || nkv == 0 || !nh.is_multiple_of(nkv) || hd == 0 || !hd.is_multiple_of(2) {
+        let inter = self.effective_intermediate_size(tc);
+        if nh == 0
+            || nkv == 0
+            || !nh.is_multiple_of(nkv)
+            || hd == 0
+            || !hd.is_multiple_of(2)
+            || inter == 0
+        {
             return Err(Inkling2Error::InvalidConfig(format!(
                 "invalid mtp attention geometry: nh={nh}, nkv={nkv}, hd={hd}"
             )));

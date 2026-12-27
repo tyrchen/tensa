@@ -168,7 +168,8 @@ TENSA_KERNEL tensa_q2_eora_mat_bf16(
     uint lane = threadIdx.x & 31u;
     uint n = tgid.x;
     uint m = tgid.y;
-    if (m >= p.m || n >= p.n || p.k == 0u || p.group_size < 4u || (p.k % p.group_size) != 0u) {
+    if (m >= p.m || n >= p.n || p.k == 0u || p.group_size < 4u || (p.group_size & 3u) != 0u
+        || (p.k % p.group_size) != 0u) {
         return;
     }
     uint k_bytes = p.k >> 2u;
@@ -229,7 +230,12 @@ TENSA_KERNEL tensa_moe_eora_proj_a_bf16(
     uint t = tgid.z;
     if (t >= p.num_tokens || slot >= p.top_k || ri >= p.eora_rank) return;
     uint e = TopkIdx[static_cast<ulong>(t) * p.top_k + slot];
-    if (e >= p.num_experts) return;
+    if (e >= p.num_experts) {
+        if (lane == 0u) {
+            EoraTmp[(static_cast<ulong>(t) * p.top_k + slot) * p.eora_rank + ri] = 0.0f;
+        }
+        return;
+    }
 
     ulong x_row_idx = (p.mode == 0u) ? static_cast<ulong>(t)
                                      : (static_cast<ulong>(t) * p.top_k + slot);
@@ -263,13 +269,19 @@ TENSA_KERNEL tensa_moe_q2_eora_gate_up_bf16(
     uint slot = tgid.y;
     uint t = tgid.z;
     if (t >= p.num_tokens || slot >= p.top_k || j >= p.out_dim
-        || p.in_dim == 0u || p.group_size < 4u || (p.in_dim % p.group_size) != 0u) {
+        || p.in_dim == 0u || p.group_size < 4u || (p.group_size & 3u) != 0u
+        || (p.in_dim % p.group_size) != 0u) {
         return;
     }
     uint e = TopkIdx[static_cast<ulong>(t) * p.top_k + slot];
-    if (e >= p.num_experts) return;
+    if (e >= p.num_experts) {
+        if (lane == 0u) {
+            InterOut[(static_cast<ulong>(t) * p.top_k + slot) * p.out_dim + j] = f32_to_bf16(0.0f);
+        }
+        return;
+    }
 
-    uint two_inter = p.out_dim * 2u;
+    ulong two_inter = static_cast<ulong>(p.out_dim) * 2ull;
     uint k_bytes = p.in_dim >> 2u;
     uint num_groups = p.in_dim / p.group_size;
     uint gs_bytes = p.group_size >> 2u;
@@ -349,7 +361,8 @@ TENSA_KERNEL tensa_moe_q2_eora_down_f32(
     uint h = tgid.x;
     uint t = tgid.y;
     if (t >= p.num_tokens || h >= p.out_dim
-        || p.in_dim == 0u || p.group_size < 4u || (p.in_dim % p.group_size) != 0u) {
+        || p.in_dim == 0u || p.group_size < 4u || (p.group_size & 3u) != 0u
+        || (p.in_dim % p.group_size) != 0u) {
         return;
     }
     uint k_bytes = p.in_dim >> 2u;

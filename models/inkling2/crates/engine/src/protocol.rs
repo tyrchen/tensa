@@ -336,6 +336,10 @@ pub struct GenerationResult {
     pub prefix_cache_hit: bool,
     /// Why generation stopped.
     pub finish_reason: FinishReason,
+    /// Number of MTP speculative verify steps executed during this turn (`0` when MTP inactive).
+    pub speculative_steps: usize,
+    /// Total speculative draft tokens accepted by the main model during this turn.
+    pub speculative_accepted_tokens: usize,
 }
 
 impl Default for GenerationResult {
@@ -348,6 +352,8 @@ impl Default for GenerationResult {
             completion_tokens: 0,
             prefix_cache_hit: false,
             finish_reason: FinishReason::Stop,
+            speculative_steps: 0,
+            speculative_accepted_tokens: 0,
         }
     }
 }

@@ -244,7 +244,7 @@ pub(crate) fn load_message_queries<B: Backend>(
     Ok((out, bytes))
 }
 
-fn load_positive_f32_scalar(repo: &SafetensorsRepo, name: &str) -> Result<f32> {
+pub(crate) fn load_positive_f32_scalar(repo: &SafetensorsRepo, name: &str) -> Result<f32> {
     let val = repo.load_f32_scalar(name)?;
     if !val.is_finite() || val <= 0.0 {
         return Err(Inkling2Error::WeightFormat {

@@ -387,10 +387,21 @@ impl<B: Backend> Inkling2Model<B> {
         } = ForwardScratch::allocate(self.dev.as_ref(), tc, t_len, max_blocks, last_logits_only)?;
 
         // Optional GPU buffer for zero-sync MTP tap capture (last token [n_taps, D] FP32)
+        let total_visits = self.schedule.steps().len();
+        for &vid in tap_visit_ids {
+            if vid == 0 || vid > total_visits {
+                return Err(Inkling2Error::InvalidArgs(format!(
+                    "tap_visit_id {vid} out of 1..={total_visits}"
+                )));
+            }
+        }
         let tap_buf = (!tap_visit_ids.is_empty())
             .then(|| {
-                self.dev
-                    .alloc_zeroed_buffer(tap_visit_ids.len() * d * 4, tensa_core::Placement::Host)
+                let bytes = crate::model_aux::checked_size(&[tap_visit_ids.len(), d, 4])?;
+                Ok::<_, Inkling2Error>(
+                    self.dev
+                        .alloc_zeroed_buffer(bytes, tensa_core::Placement::Host)?,
+                )
             })
             .transpose()?;
 

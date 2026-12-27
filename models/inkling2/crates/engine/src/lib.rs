@@ -9,6 +9,7 @@
 
 pub mod cache;
 pub mod chat;
+mod chat_helpers;
 pub mod config;
 pub mod error;
 pub mod fa_kernels;
@@ -20,6 +21,7 @@ pub mod mtp;
 mod mtp_io;
 pub mod protocol;
 pub mod requant;
+mod requant_io;
 pub mod schedule;
 pub mod weights;
 mod weights_io;
@@ -57,7 +59,8 @@ pub use protocol::{
 };
 pub use requant::{
     REQUANT_FORMAT_TAG, RequantConfig, RequantExpertMode, RequantMemoryEstimate,
-    RequantizedWeights, estimate_requantized_weight_bytes, save_requantized_checkpoint,
+    RequantizedWeights, estimate_requantized_weight_bytes, load_requant_manifest_config,
+    save_requantized_checkpoint,
 };
 pub use schedule::{
     CacheSlotIdx, LayerAttentionKind, LogicalStep, LoopedSchedule, PhysLayerIdx, VisitStepIdx,

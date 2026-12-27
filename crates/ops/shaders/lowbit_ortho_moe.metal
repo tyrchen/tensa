@@ -84,7 +84,7 @@ inline float lowbit_softcap(float x, float beta) {
 }
 
 inline float lowbit_situ(float x, float beta) {
-    float sig = (x >= -80.0f) ? (1.0f / (1.0f + exp(-x))) : 0.0f;
+    float sig = (x >= -80.0f) ? (1.0f / (1.0f + precise::exp(-x))) : 0.0f;
     return lowbit_softcap(x, beta) * sig;
 }
 
@@ -180,7 +180,8 @@ kernel void tensa_q2_eora_mat_bf16(
 ) {
     uint n = tgid.x;
     uint m = tgid.y;
-    if (m >= p.m || n >= p.n || p.k == 0u || p.group_size < 4u || (p.k % p.group_size) != 0u) {
+    if (m >= p.m || n >= p.n || p.k == 0u || p.group_size < 4u || (p.group_size & 3u) != 0u
+        || (p.k % p.group_size) != 0u) {
         return;
     }
     uint k_bytes = p.k >> 2u;
@@ -246,7 +247,12 @@ kernel void tensa_moe_eora_proj_a_bf16(
     uint t = tgid.z;
     if (t >= p.num_tokens || slot >= p.top_k || ri >= p.eora_rank) return;
     uint e = TopkIdx[ulong(t) * p.top_k + slot];
-    if (e >= p.num_experts) return;
+    if (e >= p.num_experts) {
+        if (lane == 0u) {
+            EoraTmp[(ulong(t) * p.top_k + slot) * p.eora_rank + ri] = 0.0f;
+        }
+        return;
+    }
 
     ulong x_row_idx = (p.mode == 0u) ? ulong(t) : (ulong(t) * p.top_k + slot);
     const device bf16_t* x_row = X + x_row_idx * p.in_dim;
@@ -283,13 +289,19 @@ kernel void tensa_moe_q2_eora_gate_up_bf16(
     uint slot = tgid.y;
     uint t = tgid.z;
     if (t >= p.num_tokens || slot >= p.top_k || j >= p.out_dim
-        || p.in_dim == 0u || p.group_size < 4u || (p.in_dim % p.group_size) != 0u) {
+        || p.in_dim == 0u || p.group_size < 4u || (p.group_size & 3u) != 0u
+        || (p.in_dim % p.group_size) != 0u) {
         return;
     }
     uint e = TopkIdx[ulong(t) * p.top_k + slot];
-    if (e >= p.num_experts) return;
+    if (e >= p.num_experts) {
+        if (lane == 0u) {
+            InterOut[(ulong(t) * p.top_k + slot) * p.out_dim + j] = f32_to_bf16(0.0f);
+        }
+        return;
+    }
 
-    uint two_inter = p.out_dim * 2u;
+    ulong two_inter = ulong(p.out_dim) * 2ul;
     uint k_bytes = p.in_dim >> 2u;
     uint num_groups = p.in_dim / p.group_size;
     uint gs_bytes = p.group_size >> 2u;
@@ -373,7 +385,8 @@ kernel void tensa_moe_q2_eora_down_f32(
     uint h = tgid.x;
     uint t = tgid.y;
     if (t >= p.num_tokens || h >= p.out_dim
-        || p.in_dim == 0u || p.group_size < 4u || (p.in_dim % p.group_size) != 0u) {
+        || p.in_dim == 0u || p.group_size < 4u || (p.group_size & 3u) != 0u
+        || (p.in_dim % p.group_size) != 0u) {
         return;
     }
     uint k_bytes = p.in_dim >> 2u;
