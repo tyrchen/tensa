@@ -83,31 +83,59 @@ pub struct SafetensorsRepo {
 }
 
 /// When `canonical_dir` is a standard Hugging Face Hub snapshot directory
-/// (`<repo_cache>/snapshots/<rev>`), returns the canonicalized sibling `<repo_cache>/blobs`
-/// directory (requiring `blobs` to be a real non-symlink directory) so standard HF cache symlinks
-/// (`../../blobs/<sha256>`) remain inside the trusted repository cache boundary.
+/// (`<hub_root>/<repo_cache>/snapshots/<rev>`), returns the canonicalized trusted `blobs/`
+/// directories (both repo-local `<repo_cache>/blobs` and hub-shared `<hub_root>/blobs` used by
+/// cross-repo deduplicated caches), requiring each `blobs` directory itself to be a real
+/// non-symlink directory.
 #[allow(clippy::disallowed_methods)]
-fn hf_snapshot_blobs_root(canonical_dir: &Path) -> Option<PathBuf> {
-    let snapshots_dir = canonical_dir.parent()?;
+fn hf_snapshot_blobs_roots(canonical_dir: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let Some(snapshots_dir) = canonical_dir.parent() else {
+        return roots;
+    };
     if snapshots_dir.file_name().and_then(|n| n.to_str()) != Some("snapshots") {
-        return None;
+        return roots;
     }
-    let repo_dir = snapshots_dir.parent()?;
-    let blobs_dir = repo_dir.join("blobs");
-    let meta = std::fs::symlink_metadata(&blobs_dir).ok()?;
-    if !meta.file_type().is_dir() {
-        return None;
+    let Some(repo_dir) = snapshots_dir.parent() else {
+        return roots;
+    };
+    let repo_blobs = repo_dir.join("blobs");
+    if std::fs::symlink_metadata(&repo_blobs)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+        && let Ok(canon) = std::fs::canonicalize(repo_blobs)
+    {
+        roots.push(canon);
     }
-    std::fs::canonicalize(blobs_dir).ok()
+    // Cross-repo deduplicated Hugging Face Hub cache (`<hub>/models--<org>--<repo>/snapshots/<rev>`
+    // linking via `blobs/<h> -> ../../blobs/<prefix>/<sha256>`).
+    if repo_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("models--") || n.starts_with("datasets--"))
+        && let Some(hub_root) = repo_dir.parent()
+    {
+        let hub_blobs = hub_root.join("blobs");
+        if std::fs::symlink_metadata(&hub_blobs)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+            && let Ok(canon) = std::fs::canonicalize(hub_blobs)
+        {
+            roots.push(canon);
+        }
+    }
+    roots
 }
 
 fn is_allowed_weight_target(
     canonical_target: &Path,
     canonical_dir: &Path,
-    hf_blobs: Option<&Path>,
+    hf_blobs: &[PathBuf],
 ) -> bool {
     canonical_target.starts_with(canonical_dir)
-        || hf_blobs.is_some_and(|blobs| canonical_target.parent() == Some(blobs))
+        || hf_blobs
+            .iter()
+            .any(|blobs| canonical_target.starts_with(blobs))
 }
 
 impl SafetensorsRepo {
@@ -121,7 +149,7 @@ impl SafetensorsRepo {
     pub fn open(model_dir: &Path) -> Result<Self> {
         let index_path = model_dir.join("model.safetensors.index.json");
         let canonical_dir = std::fs::canonicalize(model_dir)?;
-        let hf_blobs = hf_snapshot_blobs_root(&canonical_dir);
+        let hf_blobs = hf_snapshot_blobs_roots(&canonical_dir);
         let shard_paths: Vec<PathBuf> = if index_path.exists() {
             let text = std::fs::read_to_string(&index_path)?;
             let idx: SafetensorsIndex =
@@ -157,7 +185,7 @@ impl SafetensorsRepo {
                 }
                 let joined = model_dir.join(&name);
                 if let Ok(canon) = std::fs::canonicalize(&joined)
-                    && !is_allowed_weight_target(&canon, &canonical_dir, hf_blobs.as_deref())
+                    && !is_allowed_weight_target(&canon, &canonical_dir, &hf_blobs)
                 {
                     return Err(BackendError::InvalidArgs {
                         kernel: "SafetensorsRepo::open",
@@ -176,7 +204,7 @@ impl SafetensorsRepo {
                 });
             }
             let canonical_single = std::fs::canonicalize(&single)?;
-            if !is_allowed_weight_target(&canonical_single, &canonical_dir, hf_blobs.as_deref()) {
+            if !is_allowed_weight_target(&canonical_single, &canonical_dir, &hf_blobs) {
                 return Err(BackendError::InvalidArgs {
                     kernel: "SafetensorsRepo::open",
                     reason: "model.safetensors symlink resolves outside model_dir".to_owned(),

@@ -760,6 +760,25 @@ fn cwe22_accepts_hf_hub_snapshot_blob_symlinks_and_blocks_escape() -> Result<(),
     let sharded_repo = SafetensorsRepo::open(&sharded_snap_dir)?;
     assert_eq!(sharded_repo.load_f32_vec("w")?, vec![3.5, -1.25]);
 
+    // 2b. Cross-repo deduplicated hub-level `<hub>/blobs/<prefix>/<hash>` two-hop symlink must
+    // succeed.
+    let hub_shared_dir = tmp.path().join("blobs").join("78");
+    fs::create_dir_all(&hub_shared_dir)?;
+    let shared_blob = hub_shared_dir.join("7864ac568c");
+    write_valid_safetensors(&shared_blob, "w", &[7.25, -0.5])?;
+    let dedup_snap_dir = repo_root.join("snapshots").join("rev_dedup");
+    fs::create_dir_all(&dedup_snap_dir)?;
+    symlink(
+        Path::new("../../blobs/78/7864ac568c"),
+        blobs_dir.join("dedup_link"),
+    )?;
+    symlink(
+        Path::new("../../blobs/dedup_link"),
+        dedup_snap_dir.join("model.safetensors"),
+    )?;
+    let dedup_repo = SafetensorsRepo::open(&dedup_snap_dir)?;
+    assert_eq!(dedup_repo.load_f32_vec("w")?, vec![7.25, -0.5]);
+
     // 3. Symlink escaping outside `blobs/` (e.g. external directory) must still be rejected.
     let outside = TempDir::new()?;
     let secret = outside.path().join("secret.safetensors");
