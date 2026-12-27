@@ -51,7 +51,11 @@ fn resolve_voices_dir(state: &TensaServerState) -> PathBuf {
         .map_or_else(F5VoiceStore::default_dir, |cfg| cfg.0.clone())
 }
 use tensa_tensor::{Device, Tensor};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+
+/// Maximum number of concurrent in-flight F5-TTS synthesis jobs allowed to hold loaded voice
+/// snapshots (up to 128 MiB LoRA bytes each) in host memory at once.
+const MAX_INFLIGHT_F5_JOBS: usize = 4;
 
 /// Default F5-TTS Hugging Face Hub repository (`F5TTS_v1_Base`).
 pub const F5_TTS_HF_REPO: &str = "SWivid/F5-TTS";
@@ -284,6 +288,9 @@ struct F5SynthJob {
     auto_chunk: bool,
     chunk_max_units: usize,
     seed: u64,
+    /// Bounded admission permit acquired before loading voice/LoRA bytes and held until synthesis
+    /// completes or is cancelled.
+    _admission: Option<OwnedSemaphorePermit>,
 }
 
 /// Statistics returned from one F5-TTS synthesis call.
@@ -332,6 +339,7 @@ enum F5Command {
 #[derive(Debug, Clone)]
 pub struct F5TtsActorHandle {
     tx: mpsc::Sender<F5Command>,
+    admission: Arc<Semaphore>,
     model_id: String,
     voices_dir: PathBuf,
     default_lora: Option<(PathBuf, usize, f32)>,
@@ -354,6 +362,13 @@ impl F5TtsActorHandle {
     #[must_use]
     pub fn default_lora(&self) -> Option<&(PathBuf, usize, f32)> {
         self.default_lora.as_ref()
+    }
+
+    async fn acquire_admission(&self) -> Result<OwnedSemaphorePermit, String> {
+        Arc::clone(&self.admission)
+            .acquire_owned()
+            .await
+            .map_err(|_| "F5-TTS GPU worker stopped".to_owned())
     }
 
     async fn synthesize(&self, job: F5SynthJob) -> Result<(Vec<f32>, F5SynthStats), String> {
@@ -750,6 +765,7 @@ impl LoadedF5Tts {
         Ok(Self {
             handle: F5TtsActorHandle {
                 tx,
+                admission: Arc::new(Semaphore::new(MAX_INFLIGHT_F5_JOBS)),
                 model_id,
                 voices_dir,
                 default_lora,
@@ -771,6 +787,7 @@ impl LoadedF5Tts {
 impl Drop for LoadedF5Tts {
     fn drop(&mut self) {
         self.shutdown.store(true, Ordering::Release);
+        self.handle.admission.close();
         let _ = self.handle.tx.try_send(F5Command::Shutdown);
         if let Some(join) = self.join.take() {
             let _ = join.join();
@@ -924,6 +941,10 @@ async fn build_f5_job(
         params.chunk_max_units.clamp(24, 300)
     };
 
+    // Acquire a bounded admission permit BEFORE loading/decoding reference WAV and up to
+    // 128 MiB of LoRA safetensors into memory so concurrent request bursts cannot exhaust RAM.
+    let admission_permit = handle.acquire_admission().await?;
+
     let (ref_wav_24k, ref_hash, ref_text, lora) = if let Some(raw_wav) = params.ref_wav {
         let ref_txt = params
             .ref_text
@@ -995,6 +1016,7 @@ async fn build_f5_job(
         auto_chunk: params.auto_chunk,
         chunk_max_units,
         seed: params.seed,
+        _admission: Some(admission_permit),
     })
 }
 
