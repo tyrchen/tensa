@@ -350,17 +350,17 @@ TENSA_KERNEL nvfp4_moe_gate_up_situ_bf16(
             float4 a3 = bf16x4_to_f32x4(x_row + k0 + 12u);
 
             const ushort* wgp = wg_row + (blk << 2);
-            float gdot = dot(a0, nvfp_decode_fp4_u16(wgp[0]))
-                       + dot(a1, nvfp_decode_fp4_u16(wgp[1]))
-                       + dot(a2, nvfp_decode_fp4_u16(wgp[2]))
-                       + dot(a3, nvfp_decode_fp4_u16(wgp[3]));
+            float gdot = tensa_dot4(a0, nvfp_decode_fp4_u16(wgp[0]))
+                       + tensa_dot4(a1, nvfp_decode_fp4_u16(wgp[1]))
+                       + tensa_dot4(a2, nvfp_decode_fp4_u16(wgp[2]))
+                       + tensa_dot4(a3, nvfp_decode_fp4_u16(wgp[3]));
             acc_g = fmaf(gdot, nvfp_decode_f8e4m3(sg_row[blk]), acc_g);
 
             const ushort* wup = wu_row + (blk << 2);
-            float udot = dot(a0, nvfp_decode_fp4_u16(wup[0]))
-                       + dot(a1, nvfp_decode_fp4_u16(wup[1]))
-                       + dot(a2, nvfp_decode_fp4_u16(wup[2]))
-                       + dot(a3, nvfp_decode_fp4_u16(wup[3]));
+            float udot = tensa_dot4(a0, nvfp_decode_fp4_u16(wup[0]))
+                       + tensa_dot4(a1, nvfp_decode_fp4_u16(wup[1]))
+                       + tensa_dot4(a2, nvfp_decode_fp4_u16(wup[2]))
+                       + tensa_dot4(a3, nvfp_decode_fp4_u16(wup[3]));
             acc_u = fmaf(udot, nvfp_decode_f8e4m3(su_row[blk]), acc_u);
         }
     }
@@ -411,10 +411,10 @@ TENSA_KERNEL nvfp4_moe_down_combine_f32(
             float sc = nvfp_decode_f8e4m3(s_row[blk]);
             uint k0 = blk << 4;
             const ushort* wp = w_row + (blk << 2);
-            float bdot = dot(bf16x4_to_f32x4(a_row + k0),       nvfp_decode_fp4_u16(wp[0]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 4u),  nvfp_decode_fp4_u16(wp[1]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 8u),  nvfp_decode_fp4_u16(wp[2]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 12u), nvfp_decode_fp4_u16(wp[3]));
+            float bdot = tensa_dot4(bf16x4_to_f32x4(a_row + k0),       nvfp_decode_fp4_u16(wp[0]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 4u),  nvfp_decode_fp4_u16(wp[1]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 8u),  nvfp_decode_fp4_u16(wp[2]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 12u), nvfp_decode_fp4_u16(wp[3]));
             k_acc = fmaf(bdot, sc, k_acc);
         }
         acc = fmaf(k_acc, rw_scale, acc);
@@ -481,25 +481,25 @@ TENSA_KERNEL mxfp8_moe_gate_up_situ_bf16(
             float4 a7 = bf16x4_to_f32x4(x_row + k0 + 28u);
 
             const uint* wg = wg_row + (blk << 3);
-            float gdot = dot(a0, nvfp_decode_fp8_u32(wg[0]))
-                       + dot(a1, nvfp_decode_fp8_u32(wg[1]))
-                       + dot(a2, nvfp_decode_fp8_u32(wg[2]))
-                       + dot(a3, nvfp_decode_fp8_u32(wg[3]))
-                       + dot(a4, nvfp_decode_fp8_u32(wg[4]))
-                       + dot(a5, nvfp_decode_fp8_u32(wg[5]))
-                       + dot(a6, nvfp_decode_fp8_u32(wg[6]))
-                       + dot(a7, nvfp_decode_fp8_u32(wg[7]));
+            float gdot = tensa_dot4(a0, nvfp_decode_fp8_u32(wg[0]))
+                       + tensa_dot4(a1, nvfp_decode_fp8_u32(wg[1]))
+                       + tensa_dot4(a2, nvfp_decode_fp8_u32(wg[2]))
+                       + tensa_dot4(a3, nvfp_decode_fp8_u32(wg[3]))
+                       + tensa_dot4(a4, nvfp_decode_fp8_u32(wg[4]))
+                       + tensa_dot4(a5, nvfp_decode_fp8_u32(wg[5]))
+                       + tensa_dot4(a6, nvfp_decode_fp8_u32(wg[6]))
+                       + tensa_dot4(a7, nvfp_decode_fp8_u32(wg[7]));
             acc_g = fmaf(gdot, nvfp_ue8m0_to_float(sg_row[blk]), acc_g);
 
             const uint* wu = wu_row + (blk << 3);
-            float udot = dot(a0, nvfp_decode_fp8_u32(wu[0]))
-                       + dot(a1, nvfp_decode_fp8_u32(wu[1]))
-                       + dot(a2, nvfp_decode_fp8_u32(wu[2]))
-                       + dot(a3, nvfp_decode_fp8_u32(wu[3]))
-                       + dot(a4, nvfp_decode_fp8_u32(wu[4]))
-                       + dot(a5, nvfp_decode_fp8_u32(wu[5]))
-                       + dot(a6, nvfp_decode_fp8_u32(wu[6]))
-                       + dot(a7, nvfp_decode_fp8_u32(wu[7]));
+            float udot = tensa_dot4(a0, nvfp_decode_fp8_u32(wu[0]))
+                       + tensa_dot4(a1, nvfp_decode_fp8_u32(wu[1]))
+                       + tensa_dot4(a2, nvfp_decode_fp8_u32(wu[2]))
+                       + tensa_dot4(a3, nvfp_decode_fp8_u32(wu[3]))
+                       + tensa_dot4(a4, nvfp_decode_fp8_u32(wu[4]))
+                       + tensa_dot4(a5, nvfp_decode_fp8_u32(wu[5]))
+                       + tensa_dot4(a6, nvfp_decode_fp8_u32(wu[6]))
+                       + tensa_dot4(a7, nvfp_decode_fp8_u32(wu[7]));
             acc_u = fmaf(udot, nvfp_ue8m0_to_float(su_row[blk]), acc_u);
         }
     }
@@ -549,14 +549,14 @@ TENSA_KERNEL mxfp8_moe_down_combine_f32(
             float sc = nvfp_ue8m0_to_float(s_row[blk]);
             uint k0 = blk << 5;
             const uint* wp = w_row + (blk << 3);
-            float bdot = dot(bf16x4_to_f32x4(a_row + k0),       nvfp_decode_fp8_u32(wp[0]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 4u),  nvfp_decode_fp8_u32(wp[1]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 8u),  nvfp_decode_fp8_u32(wp[2]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 12u), nvfp_decode_fp8_u32(wp[3]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 16u), nvfp_decode_fp8_u32(wp[4]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 20u), nvfp_decode_fp8_u32(wp[5]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 24u), nvfp_decode_fp8_u32(wp[6]))
-                       + dot(bf16x4_to_f32x4(a_row + k0 + 28u), nvfp_decode_fp8_u32(wp[7]));
+            float bdot = tensa_dot4(bf16x4_to_f32x4(a_row + k0),       nvfp_decode_fp8_u32(wp[0]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 4u),  nvfp_decode_fp8_u32(wp[1]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 8u),  nvfp_decode_fp8_u32(wp[2]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 12u), nvfp_decode_fp8_u32(wp[3]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 16u), nvfp_decode_fp8_u32(wp[4]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 20u), nvfp_decode_fp8_u32(wp[5]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 24u), nvfp_decode_fp8_u32(wp[6]))
+                       + tensa_dot4(bf16x4_to_f32x4(a_row + k0 + 28u), nvfp_decode_fp8_u32(wp[7]));
             k_acc = fmaf(bdot, sc, k_acc);
         }
         acc = fmaf(k_acc, rw, acc);
@@ -831,8 +831,8 @@ TENSA_KERNEL nvfp4_moe_gate_up_grouped_bf16(
                 float4 a1 = bf16x4_to_f32x4(xt + 4u);
                 float4 a2 = bf16x4_to_f32x4(xt + 8u);
                 float4 a3 = bf16x4_to_f32x4(xt + 12u);
-                g[t] = fmaf(dot(a0, wg0) + dot(a1, wg1) + dot(a2, wg2) + dot(a3, wg3), sg, g[t]);
-                u[t] = fmaf(dot(a0, wu0) + dot(a1, wu1) + dot(a2, wu2) + dot(a3, wu3), su, u[t]);
+                g[t] = fmaf(tensa_dot4(a0, wg0) + tensa_dot4(a1, wg1) + tensa_dot4(a2, wg2) + tensa_dot4(a3, wg3), sg, g[t]);
+                u[t] = fmaf(tensa_dot4(a0, wu0) + tensa_dot4(a1, wu1) + tensa_dot4(a2, wu2) + tensa_dot4(a3, wu3), su, u[t]);
             }
         }
     }
@@ -891,8 +891,8 @@ TENSA_KERNEL nvfp4_moe_down_grouped_f32(
             float4 w3 = nvfp_decode_fp4_u16(wp[3]);
             for (uint t = 0u; t < cnt; ++t) {
                 const bf16_t* it = Inter + static_cast<ulong>(tile.p[t]) * p.inter_dim + k0;
-                float dt = dot(bf16x4_to_f32x4(it), w0) + dot(bf16x4_to_f32x4(it + 4u), w1)
-                         + dot(bf16x4_to_f32x4(it + 8u), w2) + dot(bf16x4_to_f32x4(it + 12u), w3);
+                float dt = tensa_dot4(bf16x4_to_f32x4(it), w0) + tensa_dot4(bf16x4_to_f32x4(it + 4u), w1)
+                         + tensa_dot4(bf16x4_to_f32x4(it + 8u), w2) + tensa_dot4(bf16x4_to_f32x4(it + 12u), w3);
                 c[t] = fmaf(dt, sc, c[t]);
             }
         }
@@ -977,10 +977,10 @@ TENSA_KERNEL mxfp8_moe_gate_up_grouped_bf16(
                 float4 a5 = bf16x4_to_f32x4(xt + 20u);
                 float4 a6 = bf16x4_to_f32x4(xt + 24u);
                 float4 a7 = bf16x4_to_f32x4(xt + 28u);
-                g[t] = fmaf(dot(a0, fg0) + dot(a1, fg1) + dot(a2, fg2) + dot(a3, fg3)
-                          + dot(a4, fg4) + dot(a5, fg5) + dot(a6, fg6) + dot(a7, fg7), sg, g[t]);
-                u[t] = fmaf(dot(a0, fu0) + dot(a1, fu1) + dot(a2, fu2) + dot(a3, fu3)
-                          + dot(a4, fu4) + dot(a5, fu5) + dot(a6, fu6) + dot(a7, fu7), su, u[t]);
+                g[t] = fmaf(tensa_dot4(a0, fg0) + tensa_dot4(a1, fg1) + tensa_dot4(a2, fg2) + tensa_dot4(a3, fg3)
+                          + tensa_dot4(a4, fg4) + tensa_dot4(a5, fg5) + tensa_dot4(a6, fg6) + tensa_dot4(a7, fg7), sg, g[t]);
+                u[t] = fmaf(tensa_dot4(a0, fu0) + tensa_dot4(a1, fu1) + tensa_dot4(a2, fu2) + tensa_dot4(a3, fu3)
+                          + tensa_dot4(a4, fu4) + tensa_dot4(a5, fu5) + tensa_dot4(a6, fu6) + tensa_dot4(a7, fu7), su, u[t]);
             }
         }
     }
@@ -1040,10 +1040,10 @@ TENSA_KERNEL mxfp8_moe_down_grouped_f32(
             float4 w7 = nvfp_decode_fp8_u32(wp[7]);
             for (uint t = 0u; t < cnt; ++t) {
                 const bf16_t* it = Inter + static_cast<ulong>(tile.p[t]) * p.inter_dim + k0;
-                float dt = dot(bf16x4_to_f32x4(it), w0) + dot(bf16x4_to_f32x4(it + 4u), w1)
-                         + dot(bf16x4_to_f32x4(it + 8u), w2) + dot(bf16x4_to_f32x4(it + 12u), w3)
-                         + dot(bf16x4_to_f32x4(it + 16u), w4) + dot(bf16x4_to_f32x4(it + 20u), w5)
-                         + dot(bf16x4_to_f32x4(it + 24u), w6) + dot(bf16x4_to_f32x4(it + 28u), w7);
+                float dt = tensa_dot4(bf16x4_to_f32x4(it), w0) + tensa_dot4(bf16x4_to_f32x4(it + 4u), w1)
+                         + tensa_dot4(bf16x4_to_f32x4(it + 8u), w2) + tensa_dot4(bf16x4_to_f32x4(it + 12u), w3)
+                         + tensa_dot4(bf16x4_to_f32x4(it + 16u), w4) + tensa_dot4(bf16x4_to_f32x4(it + 20u), w5)
+                         + tensa_dot4(bf16x4_to_f32x4(it + 24u), w6) + tensa_dot4(bf16x4_to_f32x4(it + 28u), w7);
                 c[t] = fmaf(dt, sc, c[t]);
             }
         }

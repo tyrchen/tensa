@@ -11,11 +11,15 @@ use tensa_core::CUDA_LAUNCH_PARAMS;
 const CUDA_FILES: &[&str] = &[
     "cuda/common.cuh",
     "cuda/dense_bf16.cu",
+    "cuda/nvfp_mxfp.cu",
+    "cuda/kv_rot_4b.cu",
+    "cuda/lowbit_ortho_moe.cu",
     "cuda/dense_f32.cu",
     "cuda/infer_quant_common.cu",
     "cuda/infer_attn_lora.cu",
     "cuda/audio_infer.cu",
     "cuda/train_bf16.cu",
+    "cuda/audio_train.cu",
     "cuda/vision_f32.cu",
     "cuda/vision_train_f32.cu",
 ];
@@ -146,4 +150,36 @@ fn test_should_match_grid_param_macro_with_runtime_launch_abi() {
         .lines()
         .find_map(|line| line.strip_prefix("#define TENSA_GRID_PARAM "));
     assert_eq!(params, Some(CUDA_LAUNCH_PARAMS.join(", ").as_str()));
+}
+
+/// Scalar thread-index helpers (`thread_index_in_threadgroup`, `thread_index_in_simdgroup`,
+/// `simdgroup_index_in_threadgroup`) return `uint` in `common.cuh`, not `uint3`. Indexing
+/// `.x`/`.y`/`.z` on them fails NVRTC compilation on CUDA GPUs.
+#[test]
+#[allow(clippy::disallowed_methods)]
+fn test_should_not_index_scalar_thread_helpers_as_vectors() {
+    const SCALAR_HELPERS: &[&str] = &[
+        "thread_index_in_threadgroup().",
+        "thread_index_in_simdgroup().",
+        "simdgroup_index_in_threadgroup().",
+    ];
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut violations = Vec::new();
+    for rel in CUDA_FILES {
+        let path = manifest_dir.join(rel);
+        let src = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
+        for (idx, line) in src.lines().enumerate() {
+            for pat in SCALAR_HELPERS {
+                if line.contains(pat) {
+                    violations.push(format!("{rel}:{}: `{}`", idx + 1, line.trim()));
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "Scalar CUDA thread helper indexed as vector (will fail NVRTC):\n  {}",
+        violations.join("\n  ")
+    );
 }

@@ -1213,6 +1213,16 @@ TENSA_KERNEL audio_infer_reflect_pad_left_1_ct_f32(
 }
 
 template <typename ActT>
+static __device__ __forceinline__ float infer_act_to_f32(ActT v) {
+    return static_cast<float>(v);
+}
+
+template <typename ActT>
+static __device__ __forceinline__ ActT infer_f32_to_act(float v) {
+    return ActT(v);
+}
+
+template <typename ActT>
 __device__ __forceinline__ void audio_infer_conv1d_im2col_f32_to_act_impl(
     const float* x,
     const float* cache,
@@ -1452,4 +1462,4 @@ __device__ __forceinline__ void audio_infer_chunk_causal_flash_sdpa_act_impl(
     }
 
 DEFINE_CUDA_AUDIO_INFER_PERF_KERNELS(f16, half)
-DEFINE_CUDA_AUDIO_INFER_PERF_KERNELS(bf16, bf16_t)
+DEFINE_CUDA_AUDIO_INFER_PERF_KERNELS(bf16, bfloat)
