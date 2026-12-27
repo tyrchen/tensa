@@ -281,25 +281,19 @@ impl NemotronChatTemplate {
             })
             .collect();
 
-        let jinja_tools: Option<Vec<Value>> = if tools.is_empty() {
-            None
-        } else {
-            Some(
-                tools
-                    .iter()
-                    .map(|t| {
-                        serde_json::json!({
-                            "type": "function",
-                            "function": {
-                                "name": t.name,
-                                "description": t.description,
-                                "parameters": t.parameters,
-                            }
-                        })
-                    })
-                    .collect(),
-            )
-        };
+        let jinja_tools: Vec<Value> = tools
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.parameters,
+                    }
+                })
+            })
+            .collect();
 
         let mut env = build_jinja_env();
         env.add_template("chat", &self.source)
@@ -339,6 +333,7 @@ fn build_jinja_env() -> Environment<'static> {
             })
         },
     );
+    env.add_filter("string", |v: JinjaValue| -> String { v.to_string() });
     env
 }
 
@@ -358,4 +353,66 @@ fn read_bounded_utf8(path: &Path, max_bytes: u64) -> Result<String> {
     }
     String::from_utf8(buf)
         .map_err(|e| NemotronError::Template(format!("invalid UTF-8 in `{}`: {e}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_default_template_with_tools_and_thinking_modes() {
+        let tpl = NemotronChatTemplate::from_source(DEFAULT_CASCADE3_TEMPLATE.to_owned())
+            .expect("compile default template");
+        let msgs = vec![
+            ChatMessage::text(ChatRole::System, "You are helpful."),
+            ChatMessage::text(ChatRole::User, "Weather in Tokyo?"),
+            ChatMessage {
+                role: ChatRole::Assistant,
+                content: String::new(),
+                reasoning_content: Some("Need weather tool.".to_owned()),
+                tool_calls: vec![ToolCallRecord {
+                    id: "call_1".to_owned(),
+                    name: "get_weather".to_owned(),
+                    arguments: serde_json::json!({"city": "Tokyo"}),
+                }],
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: ChatRole::Tool,
+                content: "22C sunny".to_owned(),
+                reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: Some("call_1".to_owned()),
+            },
+            ChatMessage::text(ChatRole::User, "Thanks!"),
+        ];
+        let tools = vec![ToolDefinition {
+            name: "get_weather".to_owned(),
+            description: "Fetch weather".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "city": { "type": "string" } },
+                "required": ["city"]
+            }),
+        }];
+
+        let r_think = tpl
+            .render(&msgs, &tools, TemplateRenderOptions::default())
+            .expect("render thinking");
+        assert!(r_think.contains("<tools>"));
+        assert!(r_think.contains("<function=get_weather>"));
+        assert!(r_think.ends_with("<|im_start|>assistant\n<think>\n"));
+
+        let r_no_think = tpl
+            .render(
+                &msgs,
+                &[],
+                TemplateRenderOptions {
+                    enable_thinking: false,
+                    ..TemplateRenderOptions::default()
+                },
+            )
+            .expect("render non-thinking");
+        assert!(r_no_think.ends_with("<|im_start|>assistant\n<think></think>"));
+    }
 }

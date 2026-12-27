@@ -299,6 +299,12 @@ impl<B: Backend> NemotronChatModel<B> {
         &mut self.cache
     }
 
+    /// Simultaneous mutable access to both the GPU engine and the active hybrid cache.
+    #[must_use]
+    pub fn engine_and_cache_mut(&mut self) -> (&mut NemotronEngine<B>, &mut NemotronCache<B>) {
+        (&mut self.engine, &mut self.cache)
+    }
+
     /// Recognized EOS / end-of-turn token IDs.
     #[must_use]
     pub fn eos_token_ids(&self) -> &[u32] {
