@@ -20,7 +20,9 @@ pub mod model;
 mod model_aux;
 mod model_scratch;
 pub mod mtp;
+mod mtp_dflare;
 mod mtp_io;
+mod mtp_kernels;
 pub mod protocol;
 pub mod requant;
 mod requant_io;
@@ -59,6 +61,7 @@ pub use model_aux::ForwardOutput;
 pub use mtp::{
     Inkling2MtpHead, MAX_SAFE_DRAFT_TOKENS, SpeculativeVerifyResult,
     save_synthetic_mtp_safetensors, verify_and_commit_speculative_step,
+    verify_and_commit_speculative_step_sampled,
 };
 pub use protocol::{
     CTRL_END_MESSAGE, CTRL_END_SAMPLING, CTRL_IMAGE, CTRL_IMAGE_TAG, CTRL_MSG_MODEL,

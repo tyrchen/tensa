@@ -134,7 +134,9 @@ pub const fn choose_decode_splits(effective_kv_len: usize) -> usize {
 pub struct Inkling2FaKernels<B: Backend> {
     kv_append_ring_paged_bf16: B::Kernel,
     relbias_fa_prefill_bf16: B::Kernel,
+    relbias_fa_prefill_gqa3_bf16: B::Kernel,
     relbias_fa_decode_split_bf16: B::Kernel,
+    relbias_fa_decode_split_gqa3_bf16: B::Kernel,
     relbias_fa_reduce_bf16: B::Kernel,
     relbias_fa_q4_prefill: B::Kernel,
     relbias_fa_q4_decode_split: B::Kernel,
@@ -157,7 +159,10 @@ impl<B: Backend> Inkling2FaKernels<B> {
         Ok(Self {
             kv_append_ring_paged_bf16: lib.kernel("inkling2_kv_append_ring_paged_bf16")?,
             relbias_fa_prefill_bf16: lib.kernel("inkling2_relbias_fa_prefill_bf16")?,
+            relbias_fa_prefill_gqa3_bf16: lib.kernel("inkling2_relbias_fa_prefill_gqa3_bf16")?,
             relbias_fa_decode_split_bf16: lib.kernel("inkling2_relbias_fa_decode_split_bf16")?,
+            relbias_fa_decode_split_gqa3_bf16: lib
+                .kernel("inkling2_relbias_fa_decode_split_gqa3_bf16")?,
             relbias_fa_reduce_bf16: lib.kernel("inkling2_relbias_fa_reduce_bf16")?,
             relbias_fa_q4_prefill: lib.kernel("inkling2_relbias_fa_q4_prefill")?,
             relbias_fa_q4_decode_split: lib.kernel("inkling2_relbias_fa_q4_decode_split")?,
@@ -347,7 +352,12 @@ impl<B: Backend> Inkling2FaKernels<B> {
             Some(v) => B::reborrow(v),
             None => B::reborrow(self.dummy_buf.view()),
         };
-        enc.set_kernel(&self.relbias_fa_prefill_bf16)?;
+        let use_gqa3 = hd == 128 && dr <= 32 && nh == 3 * nkv;
+        if use_gqa3 {
+            enc.set_kernel(&self.relbias_fa_prefill_gqa3_bf16)?;
+        } else {
+            enc.set_kernel(&self.relbias_fa_prefill_bf16)?;
+        }
         enc.set_buffer(0, q)?;
         enc.set_buffer(1, k_cache)?;
         enc.set_buffer(2, v_cache)?;
@@ -359,7 +369,11 @@ impl<B: Backend> Inkling2FaKernels<B> {
         enc.set_buffer(8, sink_f32)?;
         enc.set_buffer(9, out)?;
         enc.set_bytes(10, &params)?;
-        enc.dispatch_threadgroups((nh, ql.div_ceil(4), 1), (128, 1, 1))
+        if use_gqa3 {
+            enc.dispatch_threadgroups((nkv, ql.div_ceil(2), 1), (192, 1, 1))
+        } else {
+            enc.dispatch_threadgroups((nh, ql.div_ceil(4), 1), (128, 1, 1))
+        }
     }
 
     /// Encodes Split-KV Decode fused RelBias BF16 attention + 0-sink reduction (`q_len == 1`).
@@ -431,7 +445,12 @@ impl<B: Backend> Inkling2FaKernels<B> {
             Some(v) => B::reborrow(v),
             None => B::reborrow(self.dummy_buf.view()),
         };
-        enc.set_kernel(&self.relbias_fa_decode_split_bf16)?;
+        let use_gqa3 = hd == 128 && dr <= 32 && nh == 3 * nkv;
+        if use_gqa3 {
+            enc.set_kernel(&self.relbias_fa_decode_split_gqa3_bf16)?;
+        } else {
+            enc.set_kernel(&self.relbias_fa_decode_split_bf16)?;
+        }
         enc.set_buffer(0, q)?;
         enc.set_buffer(1, k_cache)?;
         enc.set_buffer(2, v_cache)?;
@@ -443,7 +462,11 @@ impl<B: Backend> Inkling2FaKernels<B> {
         enc.set_buffer(8, B::reborrow(partial_m))?;
         enc.set_buffer(9, B::reborrow(partial_l))?;
         enc.set_bytes(10, &params)?;
-        enc.dispatch_threadgroups((nh, sp, 1), (32, 1, 1))?;
+        if use_gqa3 {
+            enc.dispatch_threadgroups((nkv, sp, 1), (96, 1, 1))?;
+        } else {
+            enc.dispatch_threadgroups((nh, sp, 1), (32, 1, 1))?;
+        }
         enc.barrier()?;
 
         let red = InkFaReduceParams {

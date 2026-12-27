@@ -1219,3 +1219,550 @@ kernel void inkling2_vision_merge_spatial_f32(
     uint src_idx = (1u + py * p.grid_w + px) * p.hidden_dim + col;
     Out[gid] = H[src_idx];
 }
+
+// ============================================================================
+// Official Inkling-2 MTP (DFlare 3-Layer Bidirectional + Markov RNN-Hidden)
+// Exact parity with `thinkingmachines/Inkling-2-Mini` (`mtp.safetensors`).
+// ============================================================================
+
+struct InkMtpMixParams {
+    uint rows;
+    uint tap_stride;
+    uint row_offset;
+    uint hidden_dim;
+    float alpha0;
+    float alpha1;
+    float alpha2;
+    float alpha3;
+    float eps;
+    uint pad;
+};
+
+struct InkMtpRopeParams {
+    uint rows;
+    uint n_heads;
+    uint head_dim;
+    uint pos_offset;
+    float eps;
+    float rope_theta;
+};
+
+struct InkMtpCtxAppendParams {
+    uint rows;
+    uint n_kv_heads;
+    uint head_dim;
+    uint start_pos;
+    uint ring_cap;
+    uint max_cap;
+};
+
+struct InkMtpBidirAttnParams {
+    uint block_len;
+    uint ctx_len;
+    uint ctx_start_pos;
+    uint ring_cap;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    float scale;
+};
+
+struct InkMtpMarkovParams {
+    uint step;
+    uint vocab_size;
+    uint rank;
+    uint num_tgs;
+};
+
+kernel void inkling2_mtp_dflare_mix_norm_bf16(
+    const device bf16_t* AllTaps [[buffer(0)]],   // [4, tap_stride, D]
+    const device bf16_t* Gamma [[buffer(1)]],     // [D]
+    device bf16_t* Out [[buffer(2)]],             // [rows, D]
+    constant InkMtpMixParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint r = tgid;
+    if (r >= p.rows) return;
+    ulong plane = ulong(p.tap_stride) * ulong(p.hidden_dim);
+    ulong row_off = ulong(p.row_offset + r) * ulong(p.hidden_dim);
+    const device bf16_t* t0 = AllTaps + row_off;
+    const device bf16_t* t1 = AllTaps + plane + row_off;
+    const device bf16_t* t2 = AllTaps + 2ul * plane + row_off;
+    const device bf16_t* t3 = AllTaps + 3ul * plane + row_off;
+    device bf16_t* dst = Out + ulong(r) * ulong(p.hidden_dim);
+
+    float sum_sq = 0.0f;
+    for (uint d = lane; d < p.hidden_dim; d += 32u) {
+        float v = bf16_to_f32(t0[d]) * p.alpha0;
+        v = fma(bf16_to_f32(t1[d]), p.alpha1, v);
+        v = fma(bf16_to_f32(t2[d]), p.alpha2, v);
+        v = fma(bf16_to_f32(t3[d]), p.alpha3, v);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    float inv_rms = rsqrt(simd_sum(sum_sq) / float(p.hidden_dim) + p.eps);
+    for (uint d = lane; d < p.hidden_dim; d += 32u) {
+        float v = bf16_to_f32(t0[d]) * p.alpha0;
+        v = fma(bf16_to_f32(t1[d]), p.alpha1, v);
+        v = fma(bf16_to_f32(t2[d]), p.alpha2, v);
+        v = fma(bf16_to_f32(t3[d]), p.alpha3, v);
+        dst[d] = f32_to_bf16(v * inv_rms * bf16_to_f32(Gamma[d]));
+    }
+}
+
+kernel void inkling2_mtp_head_norm_rope_bf16(
+    const device bf16_t* X [[buffer(0)]],         // [rows, n_heads, head_dim]
+    const device bf16_t* Gamma [[buffer(1)]],     // [head_dim]
+    device bf16_t* Out [[buffer(2)]],             // [rows, n_heads, head_dim]
+    constant InkMtpRopeParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint r = tgid.y;
+    if (h >= p.n_heads || r >= p.rows) return;
+    ulong base = (ulong(r) * ulong(p.n_heads) + ulong(h)) * ulong(p.head_dim);
+    const device bf16_t* src = X + base;
+    device bf16_t* dst = Out + base;
+
+    float sum_sq = 0.0f;
+    for (uint d = lane; d < p.head_dim; d += 32u) {
+        float v = bf16_to_f32(src[d]);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    float inv_rms = rsqrt(simd_sum(sum_sq) / float(p.head_dim) + p.eps);
+    uint half_hd = p.head_dim >> 1u;
+    float pos = float(p.pos_offset + r);
+    for (uint i = lane; i < half_hd; i += 32u) {
+        float x0 = bf16_to_f32(src[i]) * inv_rms * bf16_to_f32(Gamma[i]);
+        float x1 = bf16_to_f32(src[i + half_hd]) * inv_rms * bf16_to_f32(Gamma[i + half_hd]);
+        float inv_freq = pow(p.rope_theta, -2.0f * float(i) / float(p.head_dim));
+        float angle = pos * inv_freq;
+        float c = cos(angle);
+        float s = sin(angle);
+        dst[i] = f32_to_bf16(x0 * c - x1 * s);
+        dst[i + half_hd] = f32_to_bf16(x1 * c + x0 * s);
+    }
+}
+
+kernel void inkling2_mtp_ctx_append_bf16(
+    const device bf16_t* KIn [[buffer(0)]],
+    const device bf16_t* VIn [[buffer(1)]],
+    device bf16_t* KCache [[buffer(2)]],
+    device bf16_t* VCache [[buffer(3)]],
+    constant InkMtpCtxAppendParams& p [[buffer(4)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint row_elems = p.n_kv_heads * p.head_dim;
+    uint total = p.rows * row_elems;
+    if (gid >= total) return;
+    uint r = gid / row_elems;
+    uint col = gid % row_elems;
+    uint pos = p.start_pos + r;
+    uint dst_row = (p.ring_cap > 0u) ? (pos % p.ring_cap) : pos;
+    if (dst_row >= p.max_cap) return;
+    ulong dst_idx = ulong(dst_row) * ulong(row_elems) + ulong(col);
+    KCache[dst_idx] = KIn[gid];
+    VCache[dst_idx] = VIn[gid];
+}
+
+kernel void inkling2_mtp_bidir_gqa_bf16(
+    const device bf16_t* Q [[buffer(0)]],         // [block_len, n_heads, head_dim]
+    const device bf16_t* KCtx [[buffer(1)]],      // [cap, n_kv_heads, head_dim]
+    const device bf16_t* VCtx [[buffer(2)]],      // [cap, n_kv_heads, head_dim]
+    const device bf16_t* KBlk [[buffer(3)]],      // [block_len, n_kv_heads, head_dim]
+    const device bf16_t* VBlk [[buffer(4)]],      // [block_len, n_kv_heads, head_dim]
+    device bf16_t* Out [[buffer(5)]],             // [block_len, n_heads, head_dim]
+    constant InkMtpBidirAttnParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint qi = tgid.y;
+    if (h >= p.n_heads || qi >= p.block_len) return;
+    uint gqa = p.n_heads / p.n_kv_heads;
+    uint kvh = h / gqa;
+    ulong kv_stride = ulong(p.n_kv_heads) * ulong(p.head_dim);
+    ulong kvh_off = ulong(kvh) * ulong(p.head_dim);
+    const device bf16_t* q_ptr = Q + (ulong(qi) * ulong(p.n_heads) + ulong(h)) * ulong(p.head_dim);
+    device bf16_t* o_ptr = Out + (ulong(qi) * ulong(p.n_heads) + ulong(h)) * ulong(p.head_dim);
+
+    uint total_kv = p.ctx_len + p.block_len;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    if (p.head_dim == 128u) {
+        uint d4 = lane << 2u;
+        float4 qv = bf16x4_to_f32x4(q_ptr + d4);
+        float4 ov = float4(0.0f);
+        for (uint t = 0u; t < total_kv; ++t) {
+            const device bf16_t* kp;
+            const device bf16_t* vp;
+            if (t < p.ctx_len) {
+                uint pos = p.ctx_start_pos + t;
+                uint row = (p.ring_cap > 0u) ? (pos % p.ring_cap) : pos;
+                ulong off = ulong(row) * kv_stride + kvh_off;
+                kp = KCtx + off;
+                vp = VCtx + off;
+            } else {
+                ulong off = ulong(t - p.ctx_len) * kv_stride + kvh_off;
+                kp = KBlk + off;
+                vp = VBlk + off;
+            }
+            float score = simd_sum(dot(qv, bf16x4_to_f32x4(kp + d4))) * p.scale;
+            float new_m = max(m_max, score);
+            float alpha = (m_max == -INFINITY) ? 0.0f : precise::exp(m_max - new_m);
+            float w = precise::exp(score - new_m);
+            ov = ov * alpha + bf16x4_to_f32x4(vp + d4) * w;
+            l_sum = l_sum * alpha + w;
+            m_max = new_m;
+        }
+        float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+        float4 res = ov * inv_l;
+        o_ptr[d4] = f32_to_bf16(res.x);
+        o_ptr[d4 + 1u] = f32_to_bf16(res.y);
+        o_ptr[d4 + 2u] = f32_to_bf16(res.z);
+        o_ptr[d4 + 3u] = f32_to_bf16(res.w);
+        return;
+    }
+
+    float o_acc[8];
+    for (uint i = 0u; i < 8u; ++i) o_acc[i] = 0.0f;
+    for (uint t = 0u; t < total_kv; ++t) {
+        const device bf16_t* kp;
+        const device bf16_t* vp;
+        if (t < p.ctx_len) {
+            uint pos = p.ctx_start_pos + t;
+            uint row = (p.ring_cap > 0u) ? (pos % p.ring_cap) : pos;
+            ulong off = ulong(row) * kv_stride + kvh_off;
+            kp = KCtx + off;
+            vp = VCtx + off;
+        } else {
+            ulong off = ulong(t - p.ctx_len) * kv_stride + kvh_off;
+            kp = KBlk + off;
+            vp = VBlk + off;
+        }
+        float acc = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            acc = fma(bf16_to_f32(q_ptr[d]), bf16_to_f32(kp[d]), acc);
+        }
+        float score = simd_sum(acc) * p.scale;
+        float new_m = max(m_max, score);
+        float alpha = (m_max == -INFINITY) ? 0.0f : precise::exp(m_max - new_m);
+        float w = precise::exp(score - new_m);
+        for (uint d = lane, idx = 0u; d < p.head_dim; d += 32u, ++idx) {
+            o_acc[idx] = fma(bf16_to_f32(vp[d]), w, o_acc[idx] * alpha);
+        }
+        l_sum = l_sum * alpha + w;
+        m_max = new_m;
+    }
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (uint d = lane, idx = 0u; d < p.head_dim; d += 32u, ++idx) {
+        o_ptr[d] = f32_to_bf16(o_acc[idx] * inv_l);
+    }
+}
+
+// Fuses `summed = bf16(x) + bf16(res)` (unrounded FP32), `carried = bf16(summed)`, and
+// `normed = rmsnorm(summed, Gamma)` -> BF16 (exact `draft.rs:215-218` semantics!).
+kernel void inkling2_mtp_add_norm_bf16(
+    const device bf16_t* X [[buffer(0)]],
+    const device bf16_t* Res [[buffer(1)]],
+    const device bf16_t* Gamma [[buffer(2)]],
+    device bf16_t* Carried [[buffer(3)]],
+    device bf16_t* Normed [[buffer(4)]],
+    constant InkRmsNormParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint r = tgid;
+    if (r >= p.num_rows) return;
+    ulong base = ulong(r) * ulong(p.dim);
+    const device bf16_t* xr = X + base;
+    const device bf16_t* rr = Res + base;
+    device bf16_t* cr = Carried + base;
+    device bf16_t* nr = Normed + base;
+    bool has_res = (p.pad != 0u);
+
+    float sum_sq = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float v = bf16_to_f32(xr[d]) + (has_res ? bf16_to_f32(rr[d]) : 0.0f);
+        sum_sq = fma(v, v, sum_sq);
+    }
+    float inv_rms = rsqrt(simd_sum(sum_sq) / float(p.dim) + p.eps);
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float v = bf16_to_f32(xr[d]) + (has_res ? bf16_to_f32(rr[d]) : 0.0f);
+        cr[d] = f32_to_bf16(v);
+        nr[d] = f32_to_bf16(v * inv_rms * bf16_to_f32(Gamma[d]));
+    }
+}
+
+kernel void inkling2_mtp_swiglu_bf16(
+    const device bf16_t* Gate [[buffer(0)]],
+    const device bf16_t* Up [[buffer(1)]],
+    device bf16_t* Out [[buffer(2)]],
+    constant InkElemParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    float g = bf16_to_f32(Gate[gid]);
+    float u = bf16_to_f32(Up[gid]);
+    float sig = (g >= -80.0f) ? (1.0f / (1.0f + precise::exp(-g))) : 0.0f;
+    Out[gid] = f32_to_bf16((g * sig) * u);
+}
+
+kernel void inkling2_mtp_concat_ctx_bf16(
+    const device bf16_t* X [[buffer(0)]],         // [count, D]
+    const device bf16_t* Newest [[buffer(1)]],    // [D]
+    device bf16_t* Out [[buffer(2)]],             // [count, 2*D]
+    constant InkVisionRowParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint row_w = p.hidden_dim * 2u;
+    uint total = p.seq_len * row_w;
+    if (gid >= total) return;
+    uint r = gid / row_w;
+    uint col = gid % row_w;
+    if (col < p.hidden_dim) {
+        Out[gid] = X[ulong(r) * ulong(p.hidden_dim) + ulong(col)];
+    } else {
+        Out[gid] = Newest[col - p.hidden_dim];
+    }
+}
+
+kernel void inkling2_mtp_add_bias_f32(
+    device float* X [[buffer(0)]],                // [rows, dim]
+    const device float* Bias [[buffer(1)]],       // [dim]
+    constant InkVisionRowParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.seq_len * p.hidden_dim;
+    if (gid >= total) return;
+    X[gid] += Bias[gid % p.hidden_dim];
+}
+
+// Single-TG Markov-RNN step (100% GPU, zero CPU roundtrip between draft steps!):
+//   raw[0..3*R] = bf16([state(R), markov_w1[prev_tok](R)] @ rnn_state_w^T + hidden[step])
+//   gate = bf16(sigmoid(raw[0..R])), cand = bf16(tanh(raw[R..2R])), latent = bf16(tanh(raw[2R..3R]))
+//   state = bf16(gate * state + (1 - gate) * cand)
+// Grid: (1, 1, 1), TG: (256, 1, 1) (rank <= 256)
+kernel void inkling2_mtp_rnn_step_bf16(
+    const device uint* PrevTok [[buffer(0)]],     // [1]
+    const device bf16_t* MarkovW1 [[buffer(1)]],  // [vocab, rank]
+    const device bf16_t* RnnStateW [[buffer(2)]], // [3*rank, 2*rank]
+    const device float* Hidden [[buffer(3)]],     // [count, 3*rank]
+    device bf16_t* State [[buffer(4)]],           // [rank] (in/out)
+    device bf16_t* Latent [[buffer(5)]],          // [rank] (out)
+    constant InkMtpMarkovParams& p [[buffer(6)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float tg_in[512];
+    uint r = p.rank;
+    uint tok = PrevTok[0];
+    if (tok >= p.vocab_size) tok = 0u;
+    if (tid < r) {
+        tg_in[tid] = bf16_to_f32(State[tid]);
+        tg_in[r + tid] = bf16_to_f32(MarkovW1[ulong(tok) * ulong(r) + ulong(tid)]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < r) {
+        uint in_dim = r * 2u;
+        const device bf16_t* wg = RnnStateW + ulong(tid) * ulong(in_dim);
+        const device bf16_t* wc = RnnStateW + ulong(r + tid) * ulong(in_dim);
+        const device bf16_t* wo = RnnStateW + ulong(2u * r + tid) * ulong(in_dim);
+        const device float* h_row = Hidden + ulong(p.step) * ulong(3u * r);
+
+        float ag = 0.0f;
+        float ac = 0.0f;
+        float ao = 0.0f;
+        for (uint k = 0u; k < in_dim; ++k) {
+            float xv = tg_in[k];
+            ag = fma(xv, bf16_to_f32(wg[k]), ag);
+            ac = fma(xv, bf16_to_f32(wc[k]), ac);
+            ao = fma(xv, bf16_to_f32(wo[k]), ao);
+        }
+        float g_raw = bf16_to_f32(f32_to_bf16(ag + h_row[tid]));
+        float c_raw = bf16_to_f32(f32_to_bf16(ac + h_row[r + tid]));
+        float o_raw = bf16_to_f32(f32_to_bf16(ao + h_row[2u * r + tid]));
+
+        float g_sig = (g_raw >= -80.0f) ? (1.0f / (1.0f + precise::exp(-g_raw))) : 0.0f;
+        float g_bf = bf16_to_f32(f32_to_bf16(g_sig));
+        float c_bf = bf16_to_f32(f32_to_bf16(tanh(c_raw)));
+        float s_prev = tg_in[tid];
+        float s_new = fma(g_bf, s_prev, (1.0f - g_bf) * c_bf);
+        State[tid] = f32_to_bf16(s_new);
+        Latent[tid] = f32_to_bf16(tanh(o_raw));
+    }
+}
+
+// Fused Markov-head logits + parallel GPU argmax Stage 1 (8 lanes/row = 16 vocab rows/TG):
+//   val[v] = base[step, v] + fold_bias[v] + dot(latent[0..rank], fold_weight[v, 0..rank])
+// Softcap(val, 30.0) is strictly monotonic, so argmax(val) == argmax(softcap(val, 30.0)).
+// Grid: (num_tgs, 1, 1), TG: (128, 1, 1) (16 sub-groups of 8 lanes -> 3 shuffles, ~250 GB/s!)
+kernel void inkling2_mtp_markov_argmax_stage1_bf16(
+    const device bf16_t* Base [[buffer(0)]],       // [count, vocab_size]
+    const device bf16_t* FoldBias [[buffer(1)]],   // [vocab_size]
+    const device bf16_t* FoldWeight [[buffer(2)]], // [vocab_size, rank]
+    const device bf16_t* Latent [[buffer(3)]],     // [rank]
+    device float* PartialVal [[buffer(4)]],        // [num_tgs]
+    device uint* PartialIdx [[buffer(5)]],         // [num_tgs]
+    constant InkMtpMarkovParams& p [[buffer(6)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    threadgroup float tg_lat[256];
+    threadgroup float sub_val[16];
+    threadgroup uint sub_idx[16];
+
+    uint tid = sgitg * 32u + lane;
+    for (uint i = tid; i < p.rank; i += 128u) {
+        tg_lat[i] = bf16_to_f32(Latent[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint chunk = (p.vocab_size + p.num_tgs - 1u) / p.num_tgs;
+    uint v_start = tgid * chunk;
+    uint v_end = min(v_start + chunk, p.vocab_size);
+    const device bf16_t* base_row = Base + ulong(p.step) * ulong(p.vocab_size);
+
+    uint sub_id = tid >> 3u;     // 0..15
+    uint sub_lane = tid & 7u;    // 0..7
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    uint r4 = p.rank >> 2u;
+    for (uint v = v_start + sub_id; v < v_end; v += 16u) {
+        const device bf16_t* w_row = FoldWeight + ulong(v) * ulong(p.rank);
+        float acc = 0.0f;
+        for (uint i = sub_lane; i < r4; i += 8u) {
+            uint k0 = i << 2u;
+            float4 lv = float4(tg_lat[k0], tg_lat[k0 + 1u], tg_lat[k0 + 2u], tg_lat[k0 + 3u]);
+            acc += dot(lv, bf16x4_to_f32x4(w_row + k0));
+        }
+        acc += simd_shuffle_xor(acc, 4u);
+        acc += simd_shuffle_xor(acc, 2u);
+        acc += simd_shuffle_xor(acc, 1u);
+        if (sub_lane == 0u) {
+            float val = bf16_to_f32(base_row[v]) + bf16_to_f32(FoldBias[v]) + acc;
+            if (val > best_v) {
+                best_v = val;
+                best_i = v;
+            }
+        }
+    }
+    if (sub_lane == 0u) {
+        sub_val[sub_id] = best_v;
+        sub_idx[sub_id] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        float bv = sub_val[0];
+        uint bi = sub_idx[0];
+        for (uint s = 1u; s < 16u; ++s) {
+            if (sub_val[s] > bv) {
+                bv = sub_val[s];
+                bi = sub_idx[s];
+            }
+        }
+        PartialVal[tgid] = bv;
+        PartialIdx[tgid] = bi;
+    }
+}
+
+kernel void inkling2_mtp_markov_argmax_stage2_u32(
+    const device float* PartialVal [[buffer(0)]],
+    const device uint* PartialIdx [[buffer(1)]],
+    device uint* PrevTok [[buffer(2)]],
+    device uint* OutTokens [[buffer(3)]],
+    constant InkMtpMarkovParams& p [[buffer(4)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup float tg_v[256];
+    threadgroup uint tg_i[256];
+    float bv = -INFINITY;
+    uint bi = 0u;
+    for (uint i = tid; i < p.num_tgs; i += 256u) {
+        float v = PartialVal[i];
+        if (v > bv) {
+            bv = v;
+            bi = PartialIdx[i];
+        }
+    }
+    tg_v[tid] = bv;
+    tg_i[tid] = bi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride && tg_v[tid + stride] > tg_v[tid]) {
+            tg_v[tid] = tg_v[tid + stride];
+            tg_i[tid] = tg_i[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0u) {
+        PrevTok[0] = tg_i[0];
+        OutTokens[p.step] = tg_i[0];
+    }
+}
+
+struct InkSconvRestoreParams {
+    uint num_slots;
+    uint kv_dim;
+    uint hidden_dim;
+    uint hist;
+    uint max_verify;
+    uint accepted;
+};
+
+// Reconstructs exact `[hist, C]` FP32 SConv rolling state at `L + accepted` from pre-verify
+// `Checkpoint` (`L`) + recorded verify inputs `Trace` (`[max_verify, C]` BF16) in 1 GPU dispatch
+// — eliminates the full 48-layer replay on partial MTP acceptance!
+kernel void inkling2_sconv_restore_prefix_f32(
+    const device float* Checkpoint [[buffer(0)]],
+    const device bf16_t* Trace [[buffer(1)]],
+    device float* Active [[buffer(2)]],
+    constant InkSconvRestoreParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint slot_ch = 2u * p.kv_dim + 2u * p.hidden_dim;
+    uint total = p.num_slots * slot_ch;
+    if (gid >= total) return;
+    uint slot = gid / slot_ch;
+    uint ch = gid % slot_ch;
+
+    uint sub_off_ch;
+    uint c_dim;
+    uint c;
+    if (ch < p.kv_dim) {
+        sub_off_ch = 0u;
+        c_dim = p.kv_dim;
+        c = ch;
+    } else if (ch < 2u * p.kv_dim) {
+        sub_off_ch = p.kv_dim;
+        c_dim = p.kv_dim;
+        c = ch - p.kv_dim;
+    } else if (ch < 2u * p.kv_dim + p.hidden_dim) {
+        sub_off_ch = 2u * p.kv_dim;
+        c_dim = p.hidden_dim;
+        c = ch - 2u * p.kv_dim;
+    } else {
+        sub_off_ch = 2u * p.kv_dim + p.hidden_dim;
+        c_dim = p.hidden_dim;
+        c = ch - (2u * p.kv_dim + p.hidden_dim);
+    }
+
+    ulong ck_base = (ulong(slot) * ulong(slot_ch) + ulong(sub_off_ch)) * ulong(p.hist);
+    ulong tr_base = (ulong(slot) * ulong(slot_ch) + ulong(sub_off_ch)) * ulong(p.max_verify);
+
+    for (uint h = 0u; h < p.hist; ++h) {
+        int rel = int(p.accepted) - int(p.hist - h);
+        float val;
+        if (rel < 0) {
+            uint ck_h = uint(int(p.hist) + rel);
+            val = Checkpoint[ck_base + ulong(ck_h) * ulong(c_dim) + ulong(c)];
+        } else {
+            val = bf16_to_f32(Trace[tr_base + ulong(rel) * ulong(c_dim) + ulong(c)]);
+        }
+        Active[ck_base + ulong(h) * ulong(c_dim) + ulong(c)] = val;
+    }
+}

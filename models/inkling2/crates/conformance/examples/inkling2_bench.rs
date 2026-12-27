@@ -330,6 +330,86 @@ fn main() {
         run_mxfp8(batch_reps);
         let mx_us = t0.elapsed().as_secs_f64() * 1e6 / (batch_reps as f64);
 
+        if t >= 2 {
+            // Realistic Zipf-like routing (~2.0x expert sharing at T=8, ~4x at T=64)
+            let grp_idx_vec: Vec<u32> = (0..t * tk).map(|i| ((i * 7) % 32) as u32).collect();
+            let grp_idx = dev.device_buffer_from_slice(&grp_idx_vec).expect("gidx");
+            let tiles = dev
+                .alloc_zeroed_buffer(t * tk * tensa_ops::NVFP_MOE_TILE_BYTES, Placement::Device)
+                .expect("tiles");
+            let tcnt = dev.alloc_zeroed_buffer(4, Placement::Device).expect("tcnt");
+            let pout = dev
+                .alloc_zeroed_buffer(t * tk * d * 4, Placement::Device)
+                .expect("pout");
+            let run_nv_grp = |reps: usize| {
+                let mut b = dev.begin_batch().expect("b");
+                for _ in 0..reps {
+                    nvfp_ops
+                        .nvfp4_moe_forward_grouped_f32(
+                            &mut b,
+                            x_bf16.view(),
+                            nv_w13.view(),
+                            nv_ws13.view(),
+                            nv_amax.view(),
+                            nv_w2.view(),
+                            nv_ws2.view(),
+                            nv_amax.view(),
+                            grp_idx.view(),
+                            topk_w.view(),
+                            inter_bf16.view(),
+                            out_f32.view(),
+                            tiles.view(),
+                            tcnt.view(),
+                            pout.view(),
+                            nv_p,
+                            nv_p,
+                        )
+                        .expect("nvg");
+                }
+                b.commit_and_wait().expect("w");
+            };
+            let run_mx_grp = |reps: usize| {
+                let mut b = dev.begin_batch().expect("b");
+                for _ in 0..reps {
+                    nvfp_ops
+                        .mxfp8_moe_forward_grouped_f32(
+                            &mut b,
+                            x_bf16.view(),
+                            mx_w13.view(),
+                            mx_ws13.view(),
+                            mx_w2.view(),
+                            mx_ws2.view(),
+                            grp_idx.view(),
+                            topk_w.view(),
+                            inter_bf16.view(),
+                            out_f32.view(),
+                            tiles.view(),
+                            tcnt.view(),
+                            pout.view(),
+                            nv_p,
+                        )
+                        .expect("mxg");
+                }
+                b.commit_and_wait().expect("w");
+            };
+            run_nv_grp(2);
+            let t0 = Instant::now();
+            run_nv_grp(batch_reps);
+            let nvg_us = t0.elapsed().as_secs_f64() * 1e6 / (batch_reps as f64);
+            run_mx_grp(2);
+            let t0 = Instant::now();
+            run_mx_grp(batch_reps);
+            let mxg_us = t0.elapsed().as_secs_f64() * 1e6 / (batch_reps as f64);
+            println!(
+                "  [Grouped T={t:>2} ~32 active experts] NVFP4={nvg_us:7.1} us ({:5.1} us/tok, \
+                 {:.2}x vs ungrouped) | MXFP8={mxg_us:7.1} us ({:5.1} us/tok, {:.2}x)",
+                nvg_us / t as f64,
+                nv_us / nvg_us,
+                mxg_us / t as f64,
+                mx_us / mxg_us,
+            );
+        }
+
         // Warmup + measure Q2 Compact (Had=64, gs=128, r=0)
         let run_q2_compact = || {
             let mut b = dev.begin_batch().expect("b");
@@ -817,8 +897,10 @@ fn main() {
     println!("\n--- 4. Dense BF16 Linear (K=2304, N=3072 & LM Head N=200058) ---");
     for (label, m, n, k, iters) in [
         ("Q_proj  M= 1", 1usize, 3072usize, 2304usize, 100usize),
+        ("Q_proj  M= 8", 8usize, 3072usize, 2304usize, 100usize),
         ("Q_proj  M=32", 32usize, 3072usize, 2304usize, 50usize),
         ("LM_head M= 1", 1usize, 200_058usize, 2304usize, 10usize),
+        ("LM_head M= 8", 8usize, 200_058usize, 2304usize, 10usize),
     ] {
         let x_b = dev
             .alloc_zeroed_buffer(m * k * 2, Placement::Device)
@@ -827,7 +909,7 @@ fn main() {
             .alloc_zeroed_buffer(n * k * 2, Placement::Device)
             .expect("wb");
         let y_b = dev
-            .alloc_zeroed_buffer(m * n * 2, Placement::Device)
+            .alloc_zeroed_buffer(m * n * 4, Placement::Device)
             .expect("yb");
         let bytes_mb = (n * k * 2) as f64 / 1e6;
         let lp = tensa_inkling2::InkLinearParams {
@@ -836,20 +918,33 @@ fn main() {
             k: k as u32,
             pad: 0,
         };
+        let is_f32_head = label.starts_with("LM_head");
         {
             let mut b = dev.begin_batch().expect("b");
-            kernels
-                .bf16_linear_bf16(&mut b, x_b.view(), w_b.view(), y_b.view(), lp)
-                .expect("lin");
+            if is_f32_head {
+                kernels
+                    .bf16_linear_f32(&mut b, x_b.view(), w_b.view(), y_b.view(), lp)
+                    .expect("lin");
+            } else {
+                kernels
+                    .bf16_linear_bf16(&mut b, x_b.view(), w_b.view(), y_b.view(), lp)
+                    .expect("lin");
+            }
             b.commit_and_wait().expect("w");
         }
         let t0 = Instant::now();
         {
             let mut b = dev.begin_batch().expect("b");
             for _ in 0..iters {
-                kernels
-                    .bf16_linear_bf16(&mut b, x_b.view(), w_b.view(), y_b.view(), lp)
-                    .expect("lin");
+                if is_f32_head {
+                    kernels
+                        .bf16_linear_f32(&mut b, x_b.view(), w_b.view(), y_b.view(), lp)
+                        .expect("lin");
+                } else {
+                    kernels
+                        .bf16_linear_bf16(&mut b, x_b.view(), w_b.view(), y_b.view(), lp)
+                        .expect("lin");
+                }
             }
             b.commit_and_wait().expect("w");
         }

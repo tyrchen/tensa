@@ -57,6 +57,7 @@ pub(crate) fn encode_attn_qkv_and_sconv<B: Backend>(
     t_len: usize,
     inv_static: f32,
     inv_dynamic: f32,
+    record_trace: bool,
 ) -> Result<u32> {
     let kv_dim = tc.num_key_value_heads * tc.head_dim;
 
@@ -203,6 +204,21 @@ pub(crate) fn encode_attn_qkv_and_sconv<B: Backend>(
         },
         false,
     )?;
+    if record_trace {
+        let trace_f32s = (t_len * kv_dim) / 2;
+        kernels.copy_f32(
+            batch,
+            B::reborrow(k_raw),
+            cache.conv_trace_view(slot, 0, t_len)?,
+            trace_f32s,
+        )?;
+        kernels.copy_f32(
+            batch,
+            B::reborrow(v_raw),
+            cache.conv_trace_view(slot, 1, t_len)?,
+            trace_f32s,
+        )?;
+    }
     match &side_l.kv_sconv {
         LayerKvSConv::Static { k_weight, v_weight } => {
             let sp = InkStaticSConvParams {
@@ -810,6 +826,7 @@ pub(crate) fn encode_attn_output_sconv<B: Backend>(
     tc: &Inkling2TextConfig,
     t_len: usize,
     inv_static: f32,
+    record_trace: bool,
 ) -> Result<()> {
     let d = tc.hidden_size;
     let q_dim = tc.num_attention_heads * tc.head_dim;
@@ -833,6 +850,14 @@ pub(crate) fn encode_attn_output_sconv<B: Backend>(
         false,
     )?;
     batch.barrier()?;
+    if record_trace {
+        kernels.copy_f32(
+            batch,
+            B::reborrow(wo_bf16),
+            cache.conv_trace_view(slot, 2, t_len)?,
+            (t_len * d) / 2,
+        )?;
+    }
     kernels.sconv_static_f32(
         batch,
         wo_bf16,
@@ -871,6 +896,7 @@ pub(crate) fn encode_layer_moe<B: Backend>(
     tc: &Inkling2TextConfig,
     t_len: usize,
     inv_static: f32,
+    record_trace: bool,
 ) -> Result<()> {
     let d = tc.hidden_size;
     weights.linear_proj(
@@ -920,6 +946,14 @@ pub(crate) fn encode_layer_moe<B: Backend>(
         t_len * d,
     )?;
     batch.barrier()?;
+    if record_trace {
+        kernels.copy_f32(
+            batch,
+            B::reborrow(moe_bf16),
+            cache.conv_trace_view(slot, 3, t_len)?,
+            (t_len * d) / 2,
+        )?;
+    }
     kernels.sconv_static_f32(
         batch,
         moe_bf16,
@@ -1018,12 +1052,17 @@ pub(crate) fn encode_final_head<B: Backend>(
     weights: &dyn Inkling2WeightBackend<B>,
     tc: &Inkling2TextConfig,
     side: &crate::weights::Inkling2SideWeights<B>,
+    cache: &LoopedStateCache<B>,
     blocks_buf: &B::Buffer,
     n_blocks: usize,
     block_stride_bytes: usize,
     cur_f32: &B::Buffer,
     hq_f32: &B::Buffer,
     hq_bf16: &B::Buffer,
+    tap_buf: &B::Buffer,
+    tap_visit_ids: &[usize],
+    total_visits: usize,
+    logits_bf16_buf: &B::Buffer,
     logits_buf: &B::Buffer,
     t_len: usize,
     last_logits_only: bool,
@@ -1063,11 +1102,41 @@ pub(crate) fn encode_final_head<B: Backend>(
         },
     )?;
     batch.barrier()?;
+    // Official Inkling-2 MTP captures the final tap (`target_layer_id == total_visits`, i.e. 48)
+    // AFTER `final_attn_res` + `final_norm` (`hq_bf16`), concurrently with `lm_head`.
+    for (tap_slot, &target_v) in tap_visit_ids.iter().enumerate() {
+        if target_v == total_visits {
+            if d.is_multiple_of(2) {
+                kernels.copy_f32(
+                    batch,
+                    hq_bf16.view(),
+                    cache.mtp_taps_slot_view(tap_slot, t_len)?,
+                    (t_len * d) / 2,
+                )?;
+            } else {
+                kernels.bf16_to_f32(batch, hq_bf16.view(), hq_f32.view(), t_len * d)?;
+                batch.barrier()?;
+                kernels.f32_to_bf16(
+                    batch,
+                    hq_f32.view(),
+                    cache.mtp_taps_slot_view(tap_slot, t_len)?,
+                    t_len * d,
+                )?;
+            }
+            kernels.bf16_to_f32(
+                batch,
+                hq_bf16.slice((t_len - 1) * d * 2, d * 2)?,
+                tap_buf.slice(tap_slot * d * 4, d * 4)?,
+                d,
+            )?;
+        }
+    }
     let lm_in_view = if last_logits_only {
         hq_bf16.slice((t_len - 1) * d * 2, d * 2)?
     } else {
         hq_bf16.view()
     };
+    let _ = logits_bf16_buf;
     weights.lm_head_f32(batch, kernels, lm_in_view, logits_buf.view(), logit_rows)?;
     if tc.final_logit_softcapping > 0.0 {
         batch.barrier()?;

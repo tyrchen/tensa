@@ -693,3 +693,175 @@ kernel void inkling2_relbias_fa_q4_decode_split(
         o_dst[d] = o_acc[ds++];
     }
 }
+
+// GQA 3:1 lockstep L1-sharing Split-KV Decode (head_dim == 128, d_rel <= 32,
+// n_heads == 3 * n_kv_heads): 3 simdgroups per TG handle the 3 Q heads sharing `kv_h` on the
+// same GPU core so K/V and PRelT hit L1 cache in lockstep while keeping per-simdgroup register
+// count minimal (18 floats = full occupancy, zero register spill!).
+// Grid: (n_kv_heads, num_splits, 1), TG: (96, 1, 1)
+kernel void inkling2_relbias_fa_decode_split_gqa3_bf16(
+    const device bf16_t* Q [[buffer(0)]],
+    const device bf16_t* KCache [[buffer(1)]],
+    const device bf16_t* VCache [[buffer(2)]],
+    const device uint* PageTable [[buffer(3)]],
+    const device bf16_t* R [[buffer(4)]],
+    const device bf16_t* PRelT [[buffer(5)]],
+    const device float* Sink [[buffer(6)]],
+    device float* PartialO [[buffer(7)]],
+    device float* PartialM [[buffer(8)]],
+    device float* PartialL [[buffer(9)]],
+    constant InkRelBiasFaParams& p [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint kv_h = tgid.x;
+    uint sp = tgid.y;
+    if (kv_h >= p.n_kv_heads || sp >= p.num_splits || sgitg >= 3u || p.head_dim != 128u
+        || p.d_rel > 32u || p.n_heads != 3u * p.n_kv_heads || p.kv_capacity == 0u
+        || p.num_splits == 0u) {
+        return;
+    }
+
+    uint h = kv_h * 3u + sgitg;
+    uint q_pos = p.q_offset;
+    uint kv_start = (p.swa_window > 0u && q_pos + 1u > p.swa_window)
+                        ? (q_pos + 1u - p.swa_window) : 0u;
+    uint kv_end = min(p.kv_len, q_pos + 1u);
+    uint total_kv = (kv_end > kv_start) ? (kv_end - kv_start) : 0u;
+    uint chunk = (total_kv + p.num_splits - 1u) / p.num_splits;
+    uint s_start = kv_start + min(total_kv, sp * chunk);
+    uint s_end = kv_start + min(total_kv, (sp + 1u) * chunk);
+
+    ulong meta_idx = ulong(h) * p.num_splits + sp;
+    uint d4 = lane << 2u;
+    device float* od = PartialO + meta_idx * 128ul + d4;
+
+    if (s_start >= s_end) {
+        if (lane == 0u) {
+            PartialM[meta_idx] = -INFINITY;
+            PartialL[meta_idx] = 0.0f;
+        }
+        od[0] = 0.0f; od[1] = 0.0f; od[2] = 0.0f; od[3] = 0.0f;
+        return;
+    }
+
+    float4 q_v = bf16x4_to_f32x4(Q + ulong(h) * 128ul + d4);
+    float4 o_v = float4(0.0f);
+    float r_val = (lane < p.d_rel) ? bf16_to_f32(R[ulong(h) * p.d_rel + lane]) : 0.0f;
+    float sink_t = Sink[h];
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    ulong kv_tok_stride = ulong(p.n_kv_heads) * 128ul;
+    ulong kv_h_off = ulong(kv_h) * 128ul;
+
+    for (uint kv = s_start; kv < s_end; ++kv) {
+        uint phys = resolve_kv_phys_slot(kv, p.kv_capacity, p.page_size, p.num_pages, PageTable);
+        if (phys >= p.kv_capacity) continue;
+        ulong base = ulong(phys) * kv_tok_stride + kv_h_off + d4;
+        float4 k_v = bf16x4_to_f32x4(KCache + base);
+        uint dist = q_pos - kv;
+        float rb = (dist < p.rel_extent && lane < p.d_rel)
+            ? (r_val * bf16_to_f32(PRelT[ulong(dist) * p.d_rel + lane]))
+            : 0.0f;
+        float score = simd_sum(fma(dot(q_v, k_v), p.scale, rb)) - sink_t;
+        float m_new = max(m_max, score);
+        float alpha = (l_sum > 0.0f) ? precise::exp(m_max - m_new) : 0.0f;
+        float beta = precise::exp(score - m_new);
+        float4 v_v = bf16x4_to_f32x4(VCache + base);
+        o_v = fma(v_v, beta, o_v * alpha);
+        l_sum = fma(l_sum, alpha, beta);
+        m_max = m_new;
+    }
+
+    if (lane == 0u) {
+        PartialM[meta_idx] = m_max;
+        PartialL[meta_idx] = l_sum;
+    }
+    od[0] = o_v.x; od[1] = o_v.y; od[2] = o_v.z; od[3] = o_v.w;
+}
+
+// GQA 3:1 lockstep L1-sharing Prefill & MTP Verify (`BQ = 2` queries × 3 GQA heads = 6 simdgroups
+// per TG sharing K/V in same-core L1 cache with minimal register footprint!).
+// Grid: (n_kv_heads, ceil(q_len / 2), 1), TG: (192, 1, 1)
+kernel void inkling2_relbias_fa_prefill_gqa3_bf16(
+    const device bf16_t* Q [[buffer(0)]],
+    const device bf16_t* KCache [[buffer(1)]],
+    const device bf16_t* VCache [[buffer(2)]],
+    const device bf16_t* KIn [[buffer(3)]],
+    const device bf16_t* VIn [[buffer(4)]],
+    const device uint* PageTable [[buffer(5)]],
+    const device bf16_t* R [[buffer(6)]],
+    const device bf16_t* PRelT [[buffer(7)]],
+    const device float* Sink [[buffer(8)]],
+    device bf16_t* Out [[buffer(9)]],
+    constant InkRelBiasFaParams& p [[buffer(10)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint kv_h = tgid.x;
+    uint sub_q = sgitg / 3u;
+    uint sub_h = sgitg - sub_q * 3u;
+    uint qi = tgid.y * 2u + sub_q;
+    if (kv_h >= p.n_kv_heads || qi >= p.q_len || sgitg >= 6u || p.head_dim != 128u
+        || p.d_rel > 32u || p.n_heads != 3u * p.n_kv_heads || p.kv_capacity == 0u) {
+        return;
+    }
+
+    uint h = kv_h * 3u + sub_h;
+    uint q_pos = p.q_offset + qi;
+    uint kv_start = (p.swa_window > 0u && q_pos + 1u > p.swa_window)
+                        ? (q_pos + 1u - p.swa_window) : 0u;
+    uint kv_end = min(p.kv_len, q_pos + 1u);
+    uint d4 = lane << 2u;
+
+    ulong qh = ulong(qi) * p.n_heads + h;
+    float4 q_v = bf16x4_to_f32x4(Q + qh * 128ul + d4);
+    float4 o_v = float4(0.0f);
+    float r_val = (lane < p.d_rel) ? bf16_to_f32(R[qh * p.d_rel + lane]) : 0.0f;
+    float sink_t = Sink[qh];
+    float m_max = 0.0f;
+    float l_sum = 1.0f;
+
+    ulong kv_tok_stride = ulong(p.n_kv_heads) * 128ul;
+    ulong kv_h_off = ulong(kv_h) * 128ul;
+
+    for (uint kv = kv_start; kv < kv_end; ++kv) {
+        const device bf16_t* k_ptr;
+        const device bf16_t* v_ptr;
+        if (p.page_size == 0u && kv >= p.q_offset) {
+            uint local_t = kv - p.q_offset;
+            ulong off = ulong(local_t) * kv_tok_stride + kv_h_off + d4;
+            k_ptr = KIn + off;
+            v_ptr = VIn + off;
+        } else {
+            uint phys = resolve_kv_phys_slot(kv, p.kv_capacity, p.page_size, p.num_pages, PageTable);
+            if (phys >= p.kv_capacity) continue;
+            ulong off = ulong(phys) * kv_tok_stride + kv_h_off + d4;
+            k_ptr = KCache + off;
+            v_ptr = VCache + off;
+        }
+        float4 k_v = bf16x4_to_f32x4(k_ptr);
+        uint dist = q_pos - kv;
+        float rb = (dist < p.rel_extent && lane < p.d_rel)
+            ? (r_val * bf16_to_f32(PRelT[ulong(dist) * p.d_rel + lane]))
+            : 0.0f;
+        float score = simd_sum(fma(dot(q_v, k_v), p.scale, rb)) - sink_t;
+        float m_new = max(m_max, score);
+        float alpha = precise::exp(m_max - m_new);
+        float beta = precise::exp(score - m_new);
+        float4 v_v = bf16x4_to_f32x4(v_ptr);
+        o_v = fma(v_v, beta, o_v * alpha);
+        l_sum = fma(l_sum, alpha, beta);
+        m_max = m_new;
+    }
+
+    device bf16_t* dst = Out + qh * 128ul + d4;
+    float4 res = o_v * (1.0f / l_sum);
+    dst[0] = f32_to_bf16(res.x);
+    dst[1] = f32_to_bf16(res.y);
+    dst[2] = f32_to_bf16(res.z);
+    dst[3] = f32_to_bf16(res.w);
+}

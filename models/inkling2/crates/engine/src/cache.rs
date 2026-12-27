@@ -11,6 +11,7 @@ use tensa_ops::{is_valid_kv_rot_head_dim, kv_rot_4b_group_size};
 use crate::{
     config::Inkling2TextConfig,
     error::{Inkling2Error, Result},
+    kernel_params::InkSconvRestoreParams,
     kernels::Inkling2Kernels,
     model_scratch::ForwardScratch,
     schedule::{CacheSlotIdx, LoopedSchedule},
@@ -284,6 +285,13 @@ pub struct LoopedStateCache<B: Backend> {
     checkpoint_len: Option<usize>,
     checkpoint_swa_valid: bool,
     scratch: Option<ForwardScratch<B>>,
+    mtp_taps_bf16: Option<B::Buffer>,
+    mtp_taps_cap_tokens: usize,
+    mtp_taps_num_taps: usize,
+    mtp_taps_last_stride: usize,
+    conv_trace: Option<B::Buffer>,
+    conv_trace_cap: usize,
+    conv_trace_len: usize,
 }
 
 impl<B: Backend> LoopedStateCache<B> {
@@ -433,6 +441,13 @@ impl<B: Backend> LoopedStateCache<B> {
             checkpoint_len: None,
             checkpoint_swa_valid: false,
             scratch: None,
+            mtp_taps_bf16: None,
+            mtp_taps_cap_tokens: 0,
+            mtp_taps_num_taps: 0,
+            mtp_taps_last_stride: 0,
+            conv_trace: None,
+            conv_trace_cap: 0,
+            conv_trace_len: 0,
         })
     }
 
@@ -833,10 +848,238 @@ impl<B: Backend> LoopedStateCache<B> {
         self.committed_len = 0;
         self.checkpoint_len = None;
         self.checkpoint_swa_valid = false;
+        self.mtp_taps_last_stride = 0;
+        self.conv_trace_len = 0;
         self.reclaim_pages_above(0)?;
         dev.zero_buffer(&mut self.conv_active)?;
         dev.zero_buffer(&mut self.conv_staging)?;
         dev.zero_buffer(&mut self.conv_checkpoint)?;
+        Ok(())
+    }
+
+    /// Returns `true` when zero-replay SConv prefix restoration is supported for this geometry.
+    #[inline]
+    pub(crate) const fn can_record_sconv_trace(&self) -> bool {
+        let kv_dim = self.geometry.n_kv_heads * self.geometry.head_dim;
+        self.geometry.sconv_kernel_size > 1
+            && kv_dim.is_multiple_of(2)
+            && self.geometry.hidden_size.is_multiple_of(2)
+    }
+
+    /// Ensures the GPU-resident `[num_taps, t_len, hidden_size]` BF16 MTP tap buffer is sized for
+    /// at least `(num_taps, t_len)` and records `t_len` as the active stride.
+    pub(crate) fn ensure_mtp_taps_buf(
+        &mut self,
+        dev: &B,
+        num_taps: usize,
+        t_len: usize,
+    ) -> Result<()> {
+        if num_taps == 0 || t_len == 0 {
+            self.mtp_taps_last_stride = 0;
+            return Ok(());
+        }
+        let d = self.geometry.hidden_size;
+        if self.mtp_taps_bf16.is_none()
+            || num_taps > self.mtp_taps_num_taps
+            || t_len > self.mtp_taps_cap_tokens
+        {
+            let new_taps = num_taps.max(self.mtp_taps_num_taps);
+            let new_cap = t_len.max(self.mtp_taps_cap_tokens).max(16);
+            let bytes = new_taps
+                .checked_mul(new_cap)
+                .and_then(|v| v.checked_mul(d))
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| Inkling2Error::InvalidArgs("MTP tap buffer overflow".to_owned()))?;
+            self.mtp_taps_bf16 = Some(dev.alloc_zeroed_buffer(bytes, Placement::Host)?);
+            self.mtp_taps_num_taps = new_taps;
+            self.mtp_taps_cap_tokens = new_cap;
+        }
+        self.mtp_taps_last_stride = t_len;
+        Ok(())
+    }
+
+    /// Returns the `[t_len, hidden_size]` BF16 view for tap plane `tap_slot`.
+    pub(crate) fn mtp_taps_slot_view(&self, tap_slot: usize, t_len: usize) -> Result<B::View<'_>> {
+        let buf = self
+            .mtp_taps_bf16
+            .as_ref()
+            .ok_or_else(|| Inkling2Error::InvalidArgs("MTP tap buffer not allocated".to_owned()))?;
+        let plane = t_len
+            .checked_mul(self.geometry.hidden_size)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| Inkling2Error::InvalidArgs("MTP tap plane overflow".to_owned()))?;
+        let off = tap_slot
+            .checked_mul(plane)
+            .ok_or_else(|| Inkling2Error::InvalidArgs("MTP tap offset overflow".to_owned()))?;
+        Ok(buf.slice(off, plane)?)
+    }
+
+    /// Returns `(all_taps_bf16_view, tap_stride)` from the most recent forward with taps.
+    #[inline]
+    pub(crate) fn last_mtp_taps_view(&self) -> Option<(B::View<'_>, usize)> {
+        if self.mtp_taps_last_stride == 0 {
+            return None;
+        }
+        self.mtp_taps_bf16
+            .as_ref()
+            .map(|b| (b.view(), self.mtp_taps_last_stride))
+    }
+
+    /// Reads one token row (`0..tap_stride`) of captured GPU BF16 taps into FP32 vectors (used
+    /// for Legacy MTP heads and conformance checks after zero-replay prefix rollback).
+    pub(crate) fn read_mtp_taps_row_f32(
+        &self,
+        row: usize,
+        num_taps: usize,
+    ) -> Result<Vec<Vec<f32>>> {
+        if num_taps == 0 {
+            return Ok(Vec::new());
+        }
+        let stride = self.mtp_taps_last_stride;
+        if row >= stride {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "MTP tap row {row} out of range 0..{stride}"
+            )));
+        }
+        let buf = self
+            .mtp_taps_bf16
+            .as_ref()
+            .ok_or_else(|| Inkling2Error::InvalidArgs("MTP tap buffer not allocated".to_owned()))?;
+        let d = self.geometry.hidden_size;
+        let total_elems = num_taps * stride * d;
+        let all_bits = buf.as_typed_slice::<u16>(total_elems)?;
+        let plane_elems = stride * d;
+        let row_off = row * d;
+        let mut out = Vec::with_capacity(num_taps);
+        for t in 0..num_taps {
+            let start = t * plane_elems + row_off;
+            let row_bits = all_bits.get(start..start + d).unwrap_or(&[]);
+            out.push(
+                row_bits
+                    .iter()
+                    .map(|&b| half::bf16::from_bits(b).to_f32())
+                    .collect(),
+            );
+        }
+        Ok(out)
+    }
+
+    /// Ensures the verify-input BF16 trace buffer is allocated for at least `t_len` tokens across
+    /// all logical slots so partial MTP acceptance can restore SConv state in 1 GPU dispatch
+    /// without re-running the 48-layer decoder.
+    pub(crate) fn ensure_conv_trace(&mut self, dev: &B, t_len: usize) -> Result<()> {
+        let kv_dim = self.geometry.n_kv_heads * self.geometry.head_dim;
+        let slot_ch = 2 * kv_dim + 2 * self.geometry.hidden_size;
+        if self.conv_trace.is_none() || t_len > self.conv_trace_cap {
+            let cap = t_len.max(self.conv_trace_cap).max(8);
+            let bytes = self
+                .geometry
+                .num_slots
+                .checked_mul(slot_ch)
+                .and_then(|v| v.checked_mul(cap))
+                .and_then(|v| v.checked_mul(2))
+                .ok_or_else(|| {
+                    Inkling2Error::InvalidArgs("SConv trace size overflow".to_owned())
+                })?;
+            self.conv_trace = Some(dev.alloc_zeroed_buffer(bytes, Placement::Device)?);
+            self.conv_trace_cap = cap;
+        }
+        self.conv_trace_len = t_len;
+        Ok(())
+    }
+
+    /// Returns the `[t_len, C]` BF16 verify-trace slice matching
+    /// `inkling2_sconv_restore_prefix_f32`.
+    pub(crate) fn conv_trace_view(
+        &self,
+        slot: CacheSlotIdx,
+        cid: u8,
+        t_len: usize,
+    ) -> Result<B::View<'_>> {
+        let buf = self
+            .conv_trace
+            .as_ref()
+            .ok_or_else(|| Inkling2Error::InvalidArgs("SConv trace not allocated".to_owned()))?;
+        let s = slot.as_usize();
+        if s >= self.geometry.num_slots || t_len > self.conv_trace_cap {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "SConv trace slice out of bounds: slot={s}, t_len={t_len}, cap={}",
+                self.conv_trace_cap
+            )));
+        }
+        let kv_dim = self.geometry.n_kv_heads * self.geometry.head_dim;
+        let d = self.geometry.hidden_size;
+        let slot_ch = 2 * kv_dim + 2 * d;
+        let (sub_off_ch, c_dim) = match cid {
+            0 => (0, kv_dim),
+            1 => (kv_dim, kv_dim),
+            2 => (2 * kv_dim, d),
+            3 => (2 * kv_dim + d, d),
+            _ => {
+                return Err(Inkling2Error::InvalidArgs(format!(
+                    "invalid SConv trace cid {cid}"
+                )));
+            }
+        };
+        let off = (s * slot_ch + sub_off_ch) * self.conv_trace_cap * 2;
+        let len = t_len * c_dim * 2;
+        Ok(buf.slice(off, len)?)
+    }
+
+    /// Zero-replay partial speculative rollback: restores exact FP32 SConv rolling history at
+    /// `checkpoint_len + accepted_tokens` from `conv_checkpoint` + `conv_trace` in a single GPU
+    /// dispatch and reclaims any unaccepted Full KV pages, avoiding a second 48-layer forward pass.
+    pub(crate) fn rollback_to_accepted_prefix(
+        &mut self,
+        dev: &B,
+        kernels: &Inkling2Kernels<B>,
+        accepted_tokens: usize,
+    ) -> Result<()> {
+        let saved_len = self.checkpoint_len.ok_or_else(|| {
+            Inkling2Error::InvalidArgs("cannot prefix-rollback: no active snapshot".to_owned())
+        })?;
+        if !self.checkpoint_swa_valid {
+            self.checkpoint_len = None;
+            return Err(Inkling2Error::InvalidArgs(
+                "cannot prefix-rollback: SWA ring wrapped past slack".to_owned(),
+            ));
+        }
+        if accepted_tokens == 0 {
+            return self.rollback_to_snapshot(dev, kernels);
+        }
+        let trace = self.conv_trace.as_ref().ok_or_else(|| {
+            Inkling2Error::InvalidArgs("cannot prefix-rollback: SConv trace absent".to_owned())
+        })?;
+        if accepted_tokens > self.conv_trace_len {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "accepted_tokens {accepted_tokens} exceeds recorded trace len {}",
+                self.conv_trace_len
+            )));
+        }
+        let kv_dim = self.geometry.n_kv_heads * self.geometry.head_dim;
+        let hist = self.geometry.sconv_kernel_size.saturating_sub(1);
+        let params = InkSconvRestoreParams {
+            num_slots: self.geometry.num_slots as u32,
+            kv_dim: kv_dim as u32,
+            hidden_dim: self.geometry.hidden_size as u32,
+            hist: hist as u32,
+            max_verify: self.conv_trace_cap as u32,
+            accepted: accepted_tokens as u32,
+        };
+        let mut batch = dev.begin_batch()?;
+        kernels.mtp_kernels().sconv_restore_prefix_f32(
+            &mut batch,
+            self.conv_checkpoint.view(),
+            trace.view(),
+            self.conv_active.view(),
+            params,
+        )?;
+        batch.commit_and_wait()?;
+        let new_len = saved_len.checked_add(accepted_tokens).ok_or_else(|| {
+            Inkling2Error::InvalidArgs("prefix-rollback committed_len overflow".to_owned())
+        })?;
+        self.committed_len = new_len;
+        self.reclaim_pages_above(new_len)?;
         Ok(())
     }
 
@@ -871,13 +1114,20 @@ impl<B: Backend> LoopedStateCache<B> {
         self.scratch = Some(scratch);
     }
 
-    /// Total GPU memory footprint currently allocated in bytes (KV + SConv buffers).
+    /// Total GPU memory footprint currently allocated in bytes (KV + SConv + MTP trace buffers).
     #[must_use]
     pub fn memory_bytes(&self) -> u64 {
         let kv: u64 = self.kv_slots.iter().map(KvSlot::memory_bytes).sum();
+        let taps = self
+            .mtp_taps_bf16
+            .as_ref()
+            .map_or(0, |b| b.len_bytes() as u64);
+        let trace = self.conv_trace.as_ref().map_or(0, |b| b.len_bytes() as u64);
         kv + self.conv_active.len_bytes() as u64
             + self.conv_staging.len_bytes() as u64
             + self.conv_checkpoint.len_bytes() as u64
+            + taps
+            + trace
     }
 
     fn sync_page_table(page_table: &[u32], buf: &mut B::Buffer) -> Result<()> {

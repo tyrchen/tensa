@@ -691,6 +691,23 @@ impl<B: Backend> Inkling2WeightBackend<B> for RequantizedWeights<B> {
         self.dense.lm_head_f32(enc, kernels, x_bf16, logits_f32, m)
     }
 
+    fn lm_head_bf16(
+        &self,
+        enc: &mut B::Batch,
+        kernels: &Inkling2Kernels<B>,
+        x_bf16: B::View<'_>,
+        logits_bf16: B::View<'_>,
+        m: usize,
+    ) -> Result<bool> {
+        self.dense
+            .lm_head_bf16(enc, kernels, x_bf16, logits_bf16, m)?;
+        Ok(true)
+    }
+
+    fn unembed_view(&self) -> Option<B::View<'_>> {
+        Some(self.dense.unembed_view())
+    }
+
     fn side_weights(&self) -> &Inkling2SideWeights<B> {
         &self.dense.side
     }

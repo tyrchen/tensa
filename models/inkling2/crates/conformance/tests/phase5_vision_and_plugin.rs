@@ -1234,6 +1234,10 @@ mod phase5_metal_tests {
             chat.has_vision(),
             "official checkpoint must load vision tower"
         );
+        assert!(
+            chat.has_mtp(),
+            "official checkpoint must load official DFlare MTP head"
+        );
 
         let msgs = vec![ChatMessage::text(
             ChatRole::User,
@@ -1252,13 +1256,14 @@ mod phase5_metal_tests {
         let gen_s = t1.elapsed().as_secs_f64();
         eprintln!(
             "load={load_s:.2}s resident={:.2} GiB gen={gen_s:.2}s prompt_toks={} comp_toks={} \
-             finish={:?} text={:?} thinking={:?}",
+             spec_steps={} spec_acc={} finish={:?} text={:?}",
             chat.resident_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
             res.prompt_tokens,
             res.completion_tokens,
+            res.speculative_steps,
+            res.speculative_accepted_tokens,
             res.finish_reason,
             res.text,
-            res.thinking,
         );
         assert!(
             res.text.contains('4'),
@@ -1267,7 +1272,117 @@ mod phase5_metal_tests {
             res.thinking
         );
 
-        // Measure sustained raw decode throughput (16 single-token steps after 32-token prefill)
+        // 1. Official MTP Greedy 128-token benchmark (measures real acceptance rate & tok/s)
+        let long_msgs = vec![ChatMessage::text(
+            ChatRole::User,
+            "Explain how speculative decoding with a multi-token prediction draft head works in \
+             large language models, step by step with concrete math.",
+        )];
+        let mut g_opts = GenerationOptions::default();
+        g_opts.max_tokens = 128;
+        g_opts.temperature = 0.0;
+        g_opts.reasoning_effort = ReasoningEffort::None;
+        let mut ttft_greedy_ms: Option<f64> = None;
+        let tg = std::time::Instant::now();
+        let g_res = chat
+            .generate_chat(SessionId::new(), &long_msgs, &[], &g_opts, &cancel, |_| {
+                if ttft_greedy_ms.is_none() {
+                    ttft_greedy_ms = Some(tg.elapsed().as_secs_f64() * 1000.0);
+                }
+            })
+            .expect("mtp greedy 128");
+        let g_total_ms = tg.elapsed().as_secs_f64() * 1000.0;
+        let g_ttft = ttft_greedy_ms.unwrap_or(g_total_ms);
+        let g_dec_ms = (g_total_ms - g_ttft).max(1.0);
+        let g_toks_per_step = if g_res.speculative_steps > 0 {
+            g_res.completion_tokens as f64 / g_res.speculative_steps as f64
+        } else {
+            1.0
+        };
+        let g_dec_tps = g_res.completion_tokens as f64 * 1000.0 / g_dec_ms;
+        eprintln!(
+            "MTP-GREEDY(128): TTFT={g_ttft:.1}ms | total={g_total_ms:.1}ms | comp={} | steps={} | \
+             accepted={} | avg_tok/step={g_toks_per_step:.2} | decode={g_dec_tps:.2} tok/s | \
+             e2e={:.2} tok/s",
+            g_res.completion_tokens,
+            g_res.speculative_steps,
+            g_res.speculative_accepted_tokens,
+            g_res.completion_tokens as f64 * 1000.0 / g_total_ms,
+        );
+
+        // 2. Official MTP Sampled (temperature=0.7, top_p=0.95 — Studio default!) 128-token bench
+        let mut s_opts = GenerationOptions::default();
+        s_opts.max_tokens = 128;
+        s_opts.temperature = 0.7;
+        s_opts.top_p = 0.95;
+        s_opts.reasoning_effort = ReasoningEffort::None;
+        let mut ttft_samp_ms: Option<f64> = None;
+        let ts = std::time::Instant::now();
+        let s_res = chat
+            .generate_chat(SessionId::new(), &long_msgs, &[], &s_opts, &cancel, |_| {
+                if ttft_samp_ms.is_none() {
+                    ttft_samp_ms = Some(ts.elapsed().as_secs_f64() * 1000.0);
+                }
+            })
+            .expect("mtp sampled 128");
+        let s_total_ms = ts.elapsed().as_secs_f64() * 1000.0;
+        let s_ttft = ttft_samp_ms.unwrap_or(s_total_ms);
+        let s_dec_ms = (s_total_ms - s_ttft).max(1.0);
+        let s_toks_per_step = if s_res.speculative_steps > 0 {
+            s_res.completion_tokens as f64 / s_res.speculative_steps as f64
+        } else {
+            1.0
+        };
+        let s_dec_tps = s_res.completion_tokens as f64 * 1000.0 / s_dec_ms;
+        eprintln!(
+            "MTP-SAMPLED(T=0.7,128): TTFT={s_ttft:.1}ms | total={s_total_ms:.1}ms | comp={} | \
+             steps={} | accepted={} | avg_tok/step={s_toks_per_step:.2} | decode={s_dec_tps:.2} \
+             tok/s | e2e={:.2} tok/s",
+            s_res.completion_tokens,
+            s_res.speculative_steps,
+            s_res.speculative_accepted_tokens,
+            s_res.completion_tokens as f64 * 1000.0 / s_total_ms,
+        );
+
+        // 2b. Official MTP Structured Code / Reasoning 256-token benchmark
+        let code_msgs = vec![ChatMessage::text(
+            ChatRole::User,
+            "Write a clean, well-documented Rust implementation of a thread-safe LRU cache with \
+             O(1) get and put operations, plus unit tests.",
+        )];
+        let mut c_opts = GenerationOptions::default();
+        c_opts.max_tokens = 256;
+        c_opts.temperature = 0.0;
+        c_opts.reasoning_effort = ReasoningEffort::None;
+        let mut ttft_code_ms: Option<f64> = None;
+        let tc_t = std::time::Instant::now();
+        let c_res = chat
+            .generate_chat(SessionId::new(), &code_msgs, &[], &c_opts, &cancel, |_| {
+                if ttft_code_ms.is_none() {
+                    ttft_code_ms = Some(tc_t.elapsed().as_secs_f64() * 1000.0);
+                }
+            })
+            .expect("mtp code 256");
+        let c_total_ms = tc_t.elapsed().as_secs_f64() * 1000.0;
+        let c_ttft = ttft_code_ms.unwrap_or(c_total_ms);
+        let c_dec_ms = (c_total_ms - c_ttft).max(1.0);
+        let c_toks_per_step = if c_res.speculative_steps > 0 {
+            c_res.completion_tokens as f64 / c_res.speculative_steps as f64
+        } else {
+            1.0
+        };
+        let c_dec_tps = c_res.completion_tokens as f64 * 1000.0 / c_dec_ms;
+        eprintln!(
+            "MTP-CODE(256): TTFT={c_ttft:.1}ms | total={c_total_ms:.1}ms | comp={} | steps={} | \
+             accepted={} | avg_tok/step={c_toks_per_step:.2} | decode={c_dec_tps:.2} tok/s | \
+             e2e={:.2} tok/s",
+            c_res.completion_tokens,
+            c_res.speculative_steps,
+            c_res.speculative_accepted_tokens,
+            c_res.completion_tokens as f64 * 1000.0 / c_total_ms,
+        );
+
+        // 3. Raw backbone timing: prefill(32), decode(16), and verify(8)
         let mut bench_cache = chat
             .model()
             .alloc_cache_with_precision(1024, KvPrecision::Bf16)
@@ -1292,10 +1407,118 @@ mod phase5_metal_tests {
         let dec_ms = td.elapsed().as_secs_f64() * 1000.0;
         let ms_per_tok = dec_ms / n_dec as f64;
         let tok_per_s = 1000.0 / ms_per_tok;
+
+        let v8_tokens: Vec<u32> = (200..208).collect();
+        let tv8 = std::time::Instant::now();
+        let _ = chat
+            .model()
+            .forward_tokens_with_taps(&v8_tokens, &mut bench_cache, false, false, &[5, 23, 41, 48])
+            .expect("verify 8");
+        let v8_ms = tv8.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
             "BENCH prefill(32)={prefill_ms:.1}ms ({:.1} tok/s) | decode(16)={dec_ms:.1}ms \
-             ({ms_per_tok:.1} ms/tok, {tok_per_s:.2} tok/s)",
+             ({ms_per_tok:.1} ms/tok, {tok_per_s:.2} tok/s) | verify(8)={v8_ms:.1}ms",
             32_000.0 / prefill_ms,
+        );
+
+        // 3b. Step-by-step official MTP timing & acceptance breakdown (10 steps)
+        {
+            use tensa_inkling2::{Inkling2MtpHead, verify_and_commit_speculative_step};
+            let mut d_cache = chat.model().alloc_cache(1024).expect("d_cache");
+            let mut mtp_h = Inkling2MtpHead::load_for_model(
+                chat.model().device().as_ref(),
+                chat.model(),
+                dir_path,
+                1024,
+            )
+            .expect("load mtp_h");
+            let tok = chat.tokenizer();
+            let prompt_txt = "Speculative decoding accelerates large language model inference by";
+            let prompt_ids: Vec<u32> = tok
+                .encode(prompt_txt, false)
+                .expect("enc")
+                .get_ids()
+                .to_vec();
+            let tap_ids = mtp_h.config().target_layer_ids.clone();
+            let pre_out = chat
+                .model()
+                .forward_tokens_with_taps(&prompt_ids, &mut d_cache, false, true, &tap_ids)
+                .expect("pre");
+            mtp_h
+                .observe_cache_taps(chat.model(), &d_cache, prompt_ids.len())
+                .expect("obs");
+            let mut anchor = pre_out.greedy_next_token().expect("anc");
+            for st in 0..10 {
+                let td = std::time::Instant::now();
+                let drafts = mtp_h
+                    .draft_tokens(chat.model(), &[], anchor, 7, d_cache.committed_len())
+                    .expect("draft");
+                let d_ms = td.elapsed().as_secs_f64() * 1000.0;
+                let tv = std::time::Instant::now();
+                let v = verify_and_commit_speculative_step(
+                    chat.model(),
+                    &mut d_cache,
+                    anchor,
+                    &drafts,
+                    &tap_ids,
+                )
+                .expect("ver");
+                let v_ms = tv.elapsed().as_secs_f64() * 1000.0;
+                let to = std::time::Instant::now();
+                mtp_h
+                    .observe_cache_taps(chat.model(), &d_cache, v.committed_tokens.len())
+                    .expect("obs2");
+                let o_ms = to.elapsed().as_secs_f64() * 1000.0;
+                let d_str = tok.decode(&drafts, false).unwrap_or_default();
+                let c_str = tok.decode(&v.committed_tokens, false).unwrap_or_default();
+                let b_str = tok.decode(&[v.next_token], false).unwrap_or_default();
+                eprintln!(
+                    "  step {st:2}: draft={d_ms:5.1}ms verify={v_ms:5.1}ms obs={o_ms:4.1}ms | \
+                     acc={}/{} | committed={c_str:?} | bonus={b_str:?} | drafts={d_str:?}",
+                    v.accepted_drafts, v.proposed_drafts,
+                );
+                anchor = v.next_token;
+            }
+        }
+
+        // 4. Exact greedy equivalence check: drop MTP model first (single-model 64 GB budget!),
+        //    reload with enable_mtp = false, and verify identical prefix text!
+        let mtp_greedy_text = g_res.text.clone();
+        drop(bench_cache);
+        drop(chat);
+        let dev2 = Arc::new(MetalContext::new().expect("MetalContext::new"));
+        let mut chat_no_mtp = Inkling2ChatModel::load_with_full_options(
+            dev2,
+            dir_path,
+            4096,
+            KvPrecision::Bf16,
+            None,
+            false,
+            false,
+        )
+        .expect("load without mtp");
+        let mut g_check = g_opts.clone();
+        g_check.max_tokens = 32;
+        let no_mtp_res = chat_no_mtp
+            .generate_chat(SessionId::new(), &long_msgs, &[], &g_check, &cancel, |_| {})
+            .expect("no-mtp greedy 32");
+        eprintln!(
+            "PARITY check: mtp_prefix={:?} | no_mtp={:?}",
+            mtp_greedy_text.chars().take(120).collect::<String>(),
+            no_mtp_res.text.chars().take(120).collect::<String>(),
+        );
+        // Verify exact prefix match before any near-tie NAX vs GEMV BF16 rounding flip (~1e-3
+        // across 48 layers) and coherent long-form output.
+        let shared_prefix_len = mtp_greedy_text
+            .chars()
+            .zip(no_mtp_res.text.chars())
+            .take_while(|(a, b)| a == b)
+            .count();
+        assert!(
+            shared_prefix_len >= 40,
+            "MTP greedy diverged too early ({shared_prefix_len} chars):\nMTP: {:?}\nREF: {:?}",
+            mtp_greedy_text,
+            no_mtp_res.text
         );
     }
 }

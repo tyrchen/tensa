@@ -183,6 +183,7 @@ pub struct SharedNvfpOps<B: Backend> {
     nvfp4_moe_down_combine_f32: B::Kernel,
     mxfp8_moe_gate_up_situ_bf16: B::Kernel,
     mxfp8_moe_down_combine_f32: B::Kernel,
+    pub(crate) grouped_moe: crate::nvfp_moe_grouped::GroupedMoeKernels<B>,
     situ_glu_f32: B::Kernel,
     situ_glu_bf16: B::Kernel,
     softcap_f32: B::Kernel,
@@ -233,6 +234,7 @@ impl<B: Backend> SharedNvfpOps<B> {
             nvfp4_moe_down_combine_f32: lib.kernel("nvfp4_moe_down_combine_f32")?,
             mxfp8_moe_gate_up_situ_bf16: lib.kernel("mxfp8_moe_gate_up_situ_bf16")?,
             mxfp8_moe_down_combine_f32: lib.kernel("mxfp8_moe_down_combine_f32")?,
+            grouped_moe: crate::nvfp_moe_grouped::GroupedMoeKernels::from_library(lib)?,
             situ_glu_f32: lib.kernel("situ_glu_f32")?,
             situ_glu_bf16: lib.kernel("situ_glu_bf16")?,
             softcap_f32: lib.kernel("softcap_f32")?,
@@ -937,7 +939,7 @@ impl<B: Backend> SharedNvfpOps<B> {
     }
 }
 
-fn validate_moe_params(
+pub(crate) fn validate_moe_params(
     kernel: &'static str,
     p: &NvfpMoeParams,
     k_align: u32,
@@ -969,14 +971,14 @@ fn validate_moe_params(
     Ok(())
 }
 
-fn checked_mul2(kernel: &'static str, a: usize, b: usize) -> Result<usize> {
+pub(crate) fn checked_mul2(kernel: &'static str, a: usize, b: usize) -> Result<usize> {
     a.checked_mul(b).ok_or_else(|| BackendError::InvalidArgs {
         kernel,
         reason: format!("size overflow {a} * {b}"),
     })
 }
 
-fn checked_mul3(kernel: &'static str, a: usize, b: usize, c: usize) -> Result<usize> {
+pub(crate) fn checked_mul3(kernel: &'static str, a: usize, b: usize, c: usize) -> Result<usize> {
     checked_mul2(kernel, a, b)?
         .checked_mul(c)
         .ok_or_else(|| BackendError::InvalidArgs {

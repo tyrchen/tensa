@@ -992,3 +992,572 @@ kernel void qk_l2_clip_log_scale_f32(
         Y[base + d] = v * total_mult;
     }
 }
+
+// ============================================================================
+// 7. Multi-Token Expert-Grouped NVFP4 / MXFP8 Sparse MoE Kernels (T >= 2)
+//    Groups up to 4 tokens routed to the same expert into one tile so each
+//    expert weight row (W13 / W2) is read & decoded ONCE per 4 tokens (2x-4x
+//    less DRAM traffic on prefill & MTP speculative verify).
+// ============================================================================
+
+struct NvfpMoeTile {
+    uint exp_id;
+    uint cnt;
+    uint p0;
+    uint p1;
+    uint p2;
+    uint p3;
+};
+
+kernel void nvfp_moe_build_tiles_u32(
+    const device uint* TopKIdx [[buffer(0)]],
+    device NvfpMoeTile* Tiles [[buffer(1)]],
+    device uint* TileCount [[buffer(2)]],
+    constant NvfpMoeParams& p [[buffer(3)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    threadgroup atomic_uint tg_cnt[256];
+    threadgroup uint tg_tile_off[256];
+    threadgroup atomic_uint tg_cursor[256];
+
+    atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&tg_cnt[tid + 128u], 0u, memory_order_relaxed);
+    atomic_store_explicit(&tg_cursor[tid], 0u, memory_order_relaxed);
+    atomic_store_explicit(&tg_cursor[tid + 128u], 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint pairs = p.num_tokens * p.top_k;
+    for (uint pair = tid; pair < pairs; pair += 128u) {
+        uint e = TopKIdx[pair];
+        if (e < p.num_experts) {
+            atomic_fetch_add_explicit(&tg_cnt[e], 1u, memory_order_relaxed);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uint running = 0u;
+        for (uint e = 0u; e < p.num_experts; ++e) {
+            tg_tile_off[e] = running;
+            uint c = atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
+            running += (c + 3u) >> 2;
+        }
+        TileCount[0] = running;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint pair = tid; pair < pairs; pair += 128u) {
+        uint e = TopKIdx[pair];
+        if (e >= p.num_experts) continue;
+        uint slot = atomic_fetch_add_explicit(&tg_cursor[e], 1u, memory_order_relaxed);
+        uint tile_idx = tg_tile_off[e] + (slot >> 2);
+        uint lane4 = slot & 3u;
+        if (lane4 == 0u) {
+            uint c_tot = atomic_load_explicit(&tg_cnt[e], memory_order_relaxed);
+            uint rem = c_tot - (slot & ~3u);
+            Tiles[tile_idx].exp_id = e;
+            Tiles[tile_idx].cnt = min(4u, rem);
+            Tiles[tile_idx].p0 = pair;
+        } else if (lane4 == 1u) {
+            Tiles[tile_idx].p1 = pair;
+        } else if (lane4 == 2u) {
+            Tiles[tile_idx].p2 = pair;
+        } else {
+            Tiles[tile_idx].p3 = pair;
+        }
+    }
+}
+
+kernel void nvfp4_moe_gate_up_grouped_bf16(
+    const device bf16_t* X [[buffer(0)]],
+    const device uchar* W13 [[buffer(1)]],
+    const device uchar* WS13 [[buffer(2)]],
+    const device float* Amax [[buffer(3)]],
+    const device NvfpMoeTile* Tiles [[buffer(4)]],
+    const device uint* TileCount [[buffer(5)]],
+    device bf16_t* Inter [[buffer(6)]],
+    constant NvfpMoeParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint tile_idx = tgid.y;
+    if (tile_idx >= TileCount[0]) return;
+    uint half_id = lane >> 4;
+    uint h_lane = lane & 15u;
+    uint inter_row = tgid.x * 8u + sgitg * 2u + half_id;
+    bool valid_row = inter_row < p.inter_dim;
+
+    NvfpMoeTile tile = Tiles[tile_idx];
+    uint exp_id = tile.exp_id;
+    uint cnt = tile.cnt;
+    uint p0 = tile.p0;
+    uint p1 = (cnt > 1u) ? tile.p1 : p0;
+    uint p2 = (cnt > 2u) ? tile.p2 : p0;
+    uint p3 = (cnt > 3u) ? tile.p3 : p0;
+    float outer_scale = Amax[exp_id] / p.outer_denom;
+
+    float g0 = 0.0f, u0 = 0.0f;
+    float g1 = 0.0f, u1 = 0.0f;
+    float g2 = 0.0f, u2 = 0.0f;
+    float g3 = 0.0f, u3 = 0.0f;
+    if (valid_row) {
+        ulong row_w_bytes = ulong(p.hidden_dim >> 1);
+        ulong row_s_bytes = ulong(p.hidden_dim >> 4);
+        ulong exp_rows = ulong(p.inter_dim) * 2ul;
+        ulong gate_row_idx = ulong(exp_id) * exp_rows + ulong(inter_row) * 2ul;
+        ulong up_row_idx = gate_row_idx + 1ul;
+
+        const device ushort* wg_row = reinterpret_cast<const device ushort*>(W13 + gate_row_idx * row_w_bytes);
+        const device uchar* sg_row = WS13 + gate_row_idx * row_s_bytes;
+        const device ushort* wu_row = reinterpret_cast<const device ushort*>(W13 + up_row_idx * row_w_bytes);
+        const device uchar* su_row = WS13 + up_row_idx * row_s_bytes;
+
+        const device bf16_t* x0 = X + ulong(p0 / p.top_k) * p.hidden_dim;
+        const device bf16_t* x1 = X + ulong(p1 / p.top_k) * p.hidden_dim;
+        const device bf16_t* x2 = X + ulong(p2 / p.top_k) * p.hidden_dim;
+        const device bf16_t* x3 = X + ulong(p3 / p.top_k) * p.hidden_dim;
+
+        uint num_blocks = p.hidden_dim >> 4;
+        for (uint blk = h_lane; blk < num_blocks; blk += 16u) {
+            uint k0 = blk << 4;
+            ushort4 wgp = *reinterpret_cast<const device ushort4*>(wg_row + (blk << 2));
+            ushort4 wup = *reinterpret_cast<const device ushort4*>(wu_row + (blk << 2));
+            float sg = nvfp_e4m3_to_f32(sg_row[blk]);
+            float su = nvfp_e4m3_to_f32(su_row[blk]);
+
+            float bg0 = 0.0f, bu0 = 0.0f;
+            float bg1 = 0.0f, bu1 = 0.0f;
+            float bg2 = 0.0f, bu2 = 0.0f;
+            float bg3 = 0.0f, bu3 = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint q = 0u; q < 4u; ++q) {
+                ushort wg_q = (q == 0u) ? wgp.x : (q == 1u) ? wgp.y : (q == 2u) ? wgp.z : wgp.w;
+                ushort wu_q = (q == 0u) ? wup.x : (q == 1u) ? wup.y : (q == 2u) ? wup.z : wup.w;
+                float4 wg = nvfp_decode_fp4_u16_f32(wg_q);
+                float4 wu = nvfp_decode_fp4_u16_f32(wu_q);
+                uint kq = k0 + (q << 2);
+                float4 a = bf16x4_to_f32x4(x0 + kq);
+                bg0 += dot(a, wg);
+                bu0 += dot(a, wu);
+                if (cnt > 1u) {
+                    float4 b = bf16x4_to_f32x4(x1 + kq);
+                    bg1 += dot(b, wg);
+                    bu1 += dot(b, wu);
+                }
+                if (cnt > 2u) {
+                    float4 c = bf16x4_to_f32x4(x2 + kq);
+                    bg2 += dot(c, wg);
+                    bu2 += dot(c, wu);
+                }
+                if (cnt > 3u) {
+                    float4 d = bf16x4_to_f32x4(x3 + kq);
+                    bg3 += dot(d, wg);
+                    bu3 += dot(d, wu);
+                }
+            }
+            g0 = fma(bg0, sg, g0);
+            u0 = fma(bu0, su, u0);
+            if (cnt > 1u) { g1 = fma(bg1, sg, g1); u1 = fma(bu1, su, u1); }
+            if (cnt > 2u) { g2 = fma(bg2, sg, g2); u2 = fma(bu2, su, u2); }
+            if (cnt > 3u) { g3 = fma(bg3, sg, g3); u3 = fma(bu3, su, u3); }
+        }
+    }
+
+    float sg0 = nvfp_sub16_sum(g0) * outer_scale;
+    float su0 = nvfp_sub16_sum(u0) * outer_scale;
+    if (valid_row && h_lane == 0u) {
+        Inter[ulong(p0) * p.inter_dim + inter_row] =
+            f32_to_bf16(nvfp_situ_f32(sg0, p.gate_softcap) * nvfp_softcap_f32(su0, p.up_softcap));
+    }
+    if (cnt > 1u) {
+        float sg1 = nvfp_sub16_sum(g1) * outer_scale;
+        float su1 = nvfp_sub16_sum(u1) * outer_scale;
+        if (valid_row && h_lane == 0u) {
+            Inter[ulong(p1) * p.inter_dim + inter_row] =
+                f32_to_bf16(nvfp_situ_f32(sg1, p.gate_softcap) * nvfp_softcap_f32(su1, p.up_softcap));
+        }
+    }
+    if (cnt > 2u) {
+        float sg2 = nvfp_sub16_sum(g2) * outer_scale;
+        float su2 = nvfp_sub16_sum(u2) * outer_scale;
+        if (valid_row && h_lane == 0u) {
+            Inter[ulong(p2) * p.inter_dim + inter_row] =
+                f32_to_bf16(nvfp_situ_f32(sg2, p.gate_softcap) * nvfp_softcap_f32(su2, p.up_softcap));
+        }
+    }
+    if (cnt > 3u) {
+        float sg3 = nvfp_sub16_sum(g3) * outer_scale;
+        float su3 = nvfp_sub16_sum(u3) * outer_scale;
+        if (valid_row && h_lane == 0u) {
+            Inter[ulong(p3) * p.inter_dim + inter_row] =
+                f32_to_bf16(nvfp_situ_f32(sg3, p.gate_softcap) * nvfp_softcap_f32(su3, p.up_softcap));
+        }
+    }
+}
+
+kernel void nvfp4_moe_down_grouped_f32(
+    const device bf16_t* Inter [[buffer(0)]],
+    const device uchar* W2 [[buffer(1)]],
+    const device uchar* WS2 [[buffer(2)]],
+    const device float* Amax [[buffer(3)]],
+    const device float* TopKW [[buffer(4)]],
+    const device NvfpMoeTile* Tiles [[buffer(5)]],
+    const device uint* TileCount [[buffer(6)]],
+    device float* PartialOut [[buffer(7)]],
+    constant NvfpMoeParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint tile_idx = tgid.y;
+    if (tile_idx >= TileCount[0]) return;
+    uint sub = lane >> 3;
+    uint sub_lane = lane & 7u;
+    uint out_row = tgid.x * 16u + sgitg * 4u + sub;
+    bool valid_row = out_row < p.hidden_dim;
+
+    NvfpMoeTile tile = Tiles[tile_idx];
+    uint exp_id = tile.exp_id;
+    uint cnt = tile.cnt;
+    uint p0 = tile.p0;
+    uint p1 = (cnt > 1u) ? tile.p1 : p0;
+    uint p2 = (cnt > 2u) ? tile.p2 : p0;
+    uint p3 = (cnt > 3u) ? tile.p3 : p0;
+    float outer_scale = Amax[exp_id] / p.outer_denom;
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    if (valid_row) {
+        ulong row_w_bytes = ulong(p.inter_dim >> 1);
+        ulong row_s_bytes = ulong(p.inter_dim >> 4);
+        ulong w_row_idx = ulong(exp_id) * ulong(p.hidden_dim) + ulong(out_row);
+        const device ushort* w_row = reinterpret_cast<const device ushort*>(W2 + w_row_idx * row_w_bytes);
+        const device uchar* s_row = WS2 + w_row_idx * row_s_bytes;
+
+        const device bf16_t* i0 = Inter + ulong(p0) * p.inter_dim;
+        const device bf16_t* i1 = Inter + ulong(p1) * p.inter_dim;
+        const device bf16_t* i2 = Inter + ulong(p2) * p.inter_dim;
+        const device bf16_t* i3 = Inter + ulong(p3) * p.inter_dim;
+
+        uint num_blocks = p.inter_dim >> 4;
+        for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
+            float sc = nvfp_e4m3_to_f32(s_row[blk]);
+            uint k0 = blk << 4;
+            ushort4 wp = *reinterpret_cast<const device ushort4*>(w_row + (blk << 2));
+            float4 w0 = nvfp_decode_fp4_u16_f32(wp.x);
+            float4 w1 = nvfp_decode_fp4_u16_f32(wp.y);
+            float4 w2 = nvfp_decode_fp4_u16_f32(wp.z);
+            float4 w3 = nvfp_decode_fp4_u16_f32(wp.w);
+
+            float d0 = dot(bf16x4_to_f32x4(i0 + k0), w0)
+                     + dot(bf16x4_to_f32x4(i0 + k0 + 4u), w1)
+                     + dot(bf16x4_to_f32x4(i0 + k0 + 8u), w2)
+                     + dot(bf16x4_to_f32x4(i0 + k0 + 12u), w3);
+            c0 = fma(d0, sc, c0);
+            if (cnt > 1u) {
+                float d1 = dot(bf16x4_to_f32x4(i1 + k0), w0)
+                         + dot(bf16x4_to_f32x4(i1 + k0 + 4u), w1)
+                         + dot(bf16x4_to_f32x4(i1 + k0 + 8u), w2)
+                         + dot(bf16x4_to_f32x4(i1 + k0 + 12u), w3);
+                c1 = fma(d1, sc, c1);
+            }
+            if (cnt > 2u) {
+                float d2 = dot(bf16x4_to_f32x4(i2 + k0), w0)
+                         + dot(bf16x4_to_f32x4(i2 + k0 + 4u), w1)
+                         + dot(bf16x4_to_f32x4(i2 + k0 + 8u), w2)
+                         + dot(bf16x4_to_f32x4(i2 + k0 + 12u), w3);
+                c2 = fma(d2, sc, c2);
+            }
+            if (cnt > 3u) {
+                float d3 = dot(bf16x4_to_f32x4(i3 + k0), w0)
+                         + dot(bf16x4_to_f32x4(i3 + k0 + 4u), w1)
+                         + dot(bf16x4_to_f32x4(i3 + k0 + 8u), w2)
+                         + dot(bf16x4_to_f32x4(i3 + k0 + 12u), w3);
+                c3 = fma(d3, sc, c3);
+            }
+        }
+    }
+
+    float r0 = nvfp_sub8_sum(c0);
+    if (valid_row && sub_lane == 0u) {
+        PartialOut[ulong(p0) * p.hidden_dim + out_row] = r0 * (outer_scale * TopKW[p0]);
+    }
+    if (cnt > 1u) {
+        float r1 = nvfp_sub8_sum(c1);
+        if (valid_row && sub_lane == 0u) {
+            PartialOut[ulong(p1) * p.hidden_dim + out_row] = r1 * (outer_scale * TopKW[p1]);
+        }
+    }
+    if (cnt > 2u) {
+        float r2 = nvfp_sub8_sum(c2);
+        if (valid_row && sub_lane == 0u) {
+            PartialOut[ulong(p2) * p.hidden_dim + out_row] = r2 * (outer_scale * TopKW[p2]);
+        }
+    }
+    if (cnt > 3u) {
+        float r3 = nvfp_sub8_sum(c3);
+        if (valid_row && sub_lane == 0u) {
+            PartialOut[ulong(p3) * p.hidden_dim + out_row] = r3 * (outer_scale * TopKW[p3]);
+        }
+    }
+}
+
+kernel void mxfp8_moe_gate_up_grouped_bf16(
+    const device bf16_t* X [[buffer(0)]],
+    const device uchar* W13 [[buffer(1)]],
+    const device uchar* WS13 [[buffer(2)]],
+    const device NvfpMoeTile* Tiles [[buffer(3)]],
+    const device uint* TileCount [[buffer(4)]],
+    device bf16_t* Inter [[buffer(5)]],
+    constant NvfpMoeParams& p [[buffer(6)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint tile_idx = tgid.y;
+    if (tile_idx >= TileCount[0]) return;
+    uint sub = lane >> 3;
+    uint sub_lane = lane & 7u;
+    uint inter_row = tgid.x * 16u + sgitg * 4u + sub;
+    bool valid_row = inter_row < p.inter_dim;
+
+    NvfpMoeTile tile = Tiles[tile_idx];
+    uint exp_id = tile.exp_id;
+    uint cnt = tile.cnt;
+    uint p0 = tile.p0;
+    uint p1 = (cnt > 1u) ? tile.p1 : p0;
+    uint p2 = (cnt > 2u) ? tile.p2 : p0;
+    uint p3 = (cnt > 3u) ? tile.p3 : p0;
+
+    float g0 = 0.0f, u0 = 0.0f;
+    float g1 = 0.0f, u1 = 0.0f;
+    float g2 = 0.0f, u2 = 0.0f;
+    float g3 = 0.0f, u3 = 0.0f;
+    if (valid_row) {
+        ulong row_w_bytes = ulong(p.hidden_dim);
+        ulong row_s_bytes = ulong(p.hidden_dim >> 5);
+        ulong exp_rows = ulong(p.inter_dim) * 2ul;
+        ulong gate_row_idx = ulong(exp_id) * exp_rows + ulong(inter_row) * 2ul;
+        ulong up_row_idx = gate_row_idx + 1ul;
+
+        const device uint* wg_row = reinterpret_cast<const device uint*>(W13 + gate_row_idx * row_w_bytes);
+        const device uchar* sg_row = WS13 + gate_row_idx * row_s_bytes;
+        const device uint* wu_row = reinterpret_cast<const device uint*>(W13 + up_row_idx * row_w_bytes);
+        const device uchar* su_row = WS13 + up_row_idx * row_s_bytes;
+
+        const device bf16_t* x0 = X + ulong(p0 / p.top_k) * p.hidden_dim;
+        const device bf16_t* x1 = X + ulong(p1 / p.top_k) * p.hidden_dim;
+        const device bf16_t* x2 = X + ulong(p2 / p.top_k) * p.hidden_dim;
+        const device bf16_t* x3 = X + ulong(p3 / p.top_k) * p.hidden_dim;
+
+        uint num_blocks = p.hidden_dim >> 5;
+        for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
+            uint k0 = blk << 5;
+            float sg = nvfp_ue8m0_to_float(sg_row[blk]);
+            float su = nvfp_ue8m0_to_float(su_row[blk]);
+            uint4 wg_a = *reinterpret_cast<const device uint4*>(wg_row + (blk << 3));
+            uint4 wg_b = *reinterpret_cast<const device uint4*>(wg_row + (blk << 3) + 4u);
+            uint4 wu_a = *reinterpret_cast<const device uint4*>(wu_row + (blk << 3));
+            uint4 wu_b = *reinterpret_cast<const device uint4*>(wu_row + (blk << 3) + 4u);
+
+            float bg0 = 0.0f, bu0 = 0.0f;
+            float bg1 = 0.0f, bu1 = 0.0f;
+            float bg2 = 0.0f, bu2 = 0.0f;
+            float bg3 = 0.0f, bu3 = 0.0f;
+            #pragma clang loop unroll(full)
+            for (uint q = 0u; q < 8u; ++q) {
+                uint wg_u = (q == 0u) ? wg_a.x : (q == 1u) ? wg_a.y : (q == 2u) ? wg_a.z : (q == 3u) ? wg_a.w
+                          : (q == 4u) ? wg_b.x : (q == 5u) ? wg_b.y : (q == 6u) ? wg_b.z : wg_b.w;
+                uint wu_u = (q == 0u) ? wu_a.x : (q == 1u) ? wu_a.y : (q == 2u) ? wu_a.z : (q == 3u) ? wu_a.w
+                          : (q == 4u) ? wu_b.x : (q == 5u) ? wu_b.y : (q == 6u) ? wu_b.z : wu_b.w;
+                float4 fg = nvfp_decode_fp8_u32_f32(wg_u);
+                float4 fu = nvfp_decode_fp8_u32_f32(wu_u);
+                uint kq = k0 + (q << 2);
+                float4 a = bf16x4_to_f32x4(x0 + kq);
+                bg0 += dot(a, fg);
+                bu0 += dot(a, fu);
+                if (cnt > 1u) {
+                    float4 b = bf16x4_to_f32x4(x1 + kq);
+                    bg1 += dot(b, fg);
+                    bu1 += dot(b, fu);
+                }
+                if (cnt > 2u) {
+                    float4 c = bf16x4_to_f32x4(x2 + kq);
+                    bg2 += dot(c, fg);
+                    bu2 += dot(c, fu);
+                }
+                if (cnt > 3u) {
+                    float4 d = bf16x4_to_f32x4(x3 + kq);
+                    bg3 += dot(d, fg);
+                    bu3 += dot(d, fu);
+                }
+            }
+            g0 = fma(bg0, sg, g0);
+            u0 = fma(bu0, su, u0);
+            if (cnt > 1u) { g1 = fma(bg1, sg, g1); u1 = fma(bu1, su, u1); }
+            if (cnt > 2u) { g2 = fma(bg2, sg, g2); u2 = fma(bu2, su, u2); }
+            if (cnt > 3u) { g3 = fma(bg3, sg, g3); u3 = fma(bu3, su, u3); }
+        }
+    }
+
+    float sg0 = nvfp_sub8_sum(g0);
+    float su0 = nvfp_sub8_sum(u0);
+    if (valid_row && sub_lane == 0u) {
+        Inter[ulong(p0) * p.inter_dim + inter_row] =
+            f32_to_bf16(nvfp_situ_f32(sg0, p.gate_softcap) * nvfp_softcap_f32(su0, p.up_softcap));
+    }
+    if (cnt > 1u) {
+        float sg1 = nvfp_sub8_sum(g1);
+        float su1 = nvfp_sub8_sum(u1);
+        if (valid_row && sub_lane == 0u) {
+            Inter[ulong(p1) * p.inter_dim + inter_row] =
+                f32_to_bf16(nvfp_situ_f32(sg1, p.gate_softcap) * nvfp_softcap_f32(su1, p.up_softcap));
+        }
+    }
+    if (cnt > 2u) {
+        float sg2 = nvfp_sub8_sum(g2);
+        float su2 = nvfp_sub8_sum(u2);
+        if (valid_row && sub_lane == 0u) {
+            Inter[ulong(p2) * p.inter_dim + inter_row] =
+                f32_to_bf16(nvfp_situ_f32(sg2, p.gate_softcap) * nvfp_softcap_f32(su2, p.up_softcap));
+        }
+    }
+    if (cnt > 3u) {
+        float sg3 = nvfp_sub8_sum(g3);
+        float su3 = nvfp_sub8_sum(u3);
+        if (valid_row && sub_lane == 0u) {
+            Inter[ulong(p3) * p.inter_dim + inter_row] =
+                f32_to_bf16(nvfp_situ_f32(sg3, p.gate_softcap) * nvfp_softcap_f32(su3, p.up_softcap));
+        }
+    }
+}
+
+kernel void mxfp8_moe_down_grouped_f32(
+    const device bf16_t* Inter [[buffer(0)]],
+    const device uchar* W2 [[buffer(1)]],
+    const device uchar* WS2 [[buffer(2)]],
+    const device float* TopKW [[buffer(3)]],
+    const device NvfpMoeTile* Tiles [[buffer(4)]],
+    const device uint* TileCount [[buffer(5)]],
+    device float* PartialOut [[buffer(6)]],
+    constant NvfpMoeParams& p [[buffer(7)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint tile_idx = tgid.y;
+    if (tile_idx >= TileCount[0]) return;
+    uint sub = lane >> 3;
+    uint sub_lane = lane & 7u;
+    uint out_row = tgid.x * 16u + sgitg * 4u + sub;
+    bool valid_row = out_row < p.hidden_dim;
+
+    NvfpMoeTile tile = Tiles[tile_idx];
+    uint exp_id = tile.exp_id;
+    uint cnt = tile.cnt;
+    uint p0 = tile.p0;
+    uint p1 = (cnt > 1u) ? tile.p1 : p0;
+    uint p2 = (cnt > 2u) ? tile.p2 : p0;
+    uint p3 = (cnt > 3u) ? tile.p3 : p0;
+
+    float c0 = 0.0f, c1 = 0.0f, c2 = 0.0f, c3 = 0.0f;
+    if (valid_row) {
+        ulong row_w_bytes = ulong(p.inter_dim);
+        ulong row_s_bytes = ulong(p.inter_dim >> 5);
+        ulong w_row_idx = ulong(exp_id) * ulong(p.hidden_dim) + ulong(out_row);
+        const device uint* w_row = reinterpret_cast<const device uint*>(W2 + w_row_idx * row_w_bytes);
+        const device uchar* s_row = WS2 + w_row_idx * row_s_bytes;
+
+        const device bf16_t* i0 = Inter + ulong(p0) * p.inter_dim;
+        const device bf16_t* i1 = Inter + ulong(p1) * p.inter_dim;
+        const device bf16_t* i2 = Inter + ulong(p2) * p.inter_dim;
+        const device bf16_t* i3 = Inter + ulong(p3) * p.inter_dim;
+
+        uint num_blocks = p.inter_dim >> 5;
+        for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
+            float sc = nvfp_ue8m0_to_float(s_row[blk]);
+            uint k0 = blk << 5;
+            uint4 wp0 = *reinterpret_cast<const device uint4*>(w_row + (blk << 3));
+            uint4 wp1 = *reinterpret_cast<const device uint4*>(w_row + (blk << 3) + 4u);
+            float4 w0 = nvfp_decode_fp8_u32_f32(wp0.x);
+            float4 w1 = nvfp_decode_fp8_u32_f32(wp0.y);
+            float4 w2 = nvfp_decode_fp8_u32_f32(wp0.z);
+            float4 w3 = nvfp_decode_fp8_u32_f32(wp0.w);
+            float4 w4 = nvfp_decode_fp8_u32_f32(wp1.x);
+            float4 w5 = nvfp_decode_fp8_u32_f32(wp1.y);
+            float4 w6 = nvfp_decode_fp8_u32_f32(wp1.z);
+            float4 w7 = nvfp_decode_fp8_u32_f32(wp1.w);
+
+            float d0 = dot(bf16x4_to_f32x4(i0 + k0), w0) + dot(bf16x4_to_f32x4(i0 + k0 + 4u), w1)
+                     + dot(bf16x4_to_f32x4(i0 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i0 + k0 + 12u), w3)
+                     + dot(bf16x4_to_f32x4(i0 + k0 + 16u), w4) + dot(bf16x4_to_f32x4(i0 + k0 + 20u), w5)
+                     + dot(bf16x4_to_f32x4(i0 + k0 + 24u), w6) + dot(bf16x4_to_f32x4(i0 + k0 + 28u), w7);
+            c0 = fma(d0, sc, c0);
+            if (cnt > 1u) {
+                float d1 = dot(bf16x4_to_f32x4(i1 + k0), w0) + dot(bf16x4_to_f32x4(i1 + k0 + 4u), w1)
+                         + dot(bf16x4_to_f32x4(i1 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i1 + k0 + 12u), w3)
+                         + dot(bf16x4_to_f32x4(i1 + k0 + 16u), w4) + dot(bf16x4_to_f32x4(i1 + k0 + 20u), w5)
+                         + dot(bf16x4_to_f32x4(i1 + k0 + 24u), w6) + dot(bf16x4_to_f32x4(i1 + k0 + 28u), w7);
+                c1 = fma(d1, sc, c1);
+            }
+            if (cnt > 2u) {
+                float d2 = dot(bf16x4_to_f32x4(i2 + k0), w0) + dot(bf16x4_to_f32x4(i2 + k0 + 4u), w1)
+                         + dot(bf16x4_to_f32x4(i2 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i2 + k0 + 12u), w3)
+                         + dot(bf16x4_to_f32x4(i2 + k0 + 16u), w4) + dot(bf16x4_to_f32x4(i2 + k0 + 20u), w5)
+                         + dot(bf16x4_to_f32x4(i2 + k0 + 24u), w6) + dot(bf16x4_to_f32x4(i2 + k0 + 28u), w7);
+                c2 = fma(d2, sc, c2);
+            }
+            if (cnt > 3u) {
+                float d3 = dot(bf16x4_to_f32x4(i3 + k0), w0) + dot(bf16x4_to_f32x4(i3 + k0 + 4u), w1)
+                         + dot(bf16x4_to_f32x4(i3 + k0 + 8u), w2) + dot(bf16x4_to_f32x4(i3 + k0 + 12u), w3)
+                         + dot(bf16x4_to_f32x4(i3 + k0 + 16u), w4) + dot(bf16x4_to_f32x4(i3 + k0 + 20u), w5)
+                         + dot(bf16x4_to_f32x4(i3 + k0 + 24u), w6) + dot(bf16x4_to_f32x4(i3 + k0 + 28u), w7);
+                c3 = fma(d3, sc, c3);
+            }
+        }
+    }
+
+    float r0 = nvfp_sub8_sum(c0);
+    if (valid_row && sub_lane == 0u) {
+        PartialOut[ulong(p0) * p.hidden_dim + out_row] = r0 * TopKW[p0];
+    }
+    if (cnt > 1u) {
+        float r1 = nvfp_sub8_sum(c1);
+        if (valid_row && sub_lane == 0u) {
+            PartialOut[ulong(p1) * p.hidden_dim + out_row] = r1 * TopKW[p1];
+        }
+    }
+    if (cnt > 2u) {
+        float r2 = nvfp_sub8_sum(c2);
+        if (valid_row && sub_lane == 0u) {
+            PartialOut[ulong(p2) * p.hidden_dim + out_row] = r2 * TopKW[p2];
+        }
+    }
+    if (cnt > 3u) {
+        float r3 = nvfp_sub8_sum(c3);
+        if (valid_row && sub_lane == 0u) {
+            PartialOut[ulong(p3) * p.hidden_dim + out_row] = r3 * TopKW[p3];
+        }
+    }
+}
+
+kernel void nvfp_moe_reduce_pairs_f32(
+    const device float* PartialOut [[buffer(0)]],
+    const device uint* TopKIdx [[buffer(1)]],
+    device float* Out [[buffer(2)]],
+    constant NvfpMoeParams& p [[buffer(3)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    uint col = gid.x;
+    uint tok = gid.y;
+    if (col >= p.hidden_dim || tok >= p.num_tokens) return;
+    float acc = 0.0f;
+    uint base_pair = tok * p.top_k;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        uint pair_idx = base_pair + k;
+        if (TopKIdx[pair_idx] < p.num_experts) {
+            acc += PartialOut[ulong(pair_idx) * p.hidden_dim + col];
+        }
+    }
+    Out[ulong(tok) * p.hidden_dim + col] = acc;
+}

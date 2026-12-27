@@ -143,6 +143,7 @@ pub(crate) struct ForwardScratch<B: Backend> {
     pub topk_w: B::Buffer,
     pub moe_inter: B::Buffer,
     pub moe_bf16: B::Buffer,
+    pub logits_bf16_buf: B::Buffer,
     pub logits_buf: B::Buffer,
 }
 
@@ -264,6 +265,8 @@ impl<B: Backend> ForwardScratch<B> {
                 Placement::Device,
             )?,
             moe_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
+            logits_bf16_buf: dev
+                .alloc_zeroed_buffer(checked_size(&[logit_elems, 2])?, Placement::Device)?,
             logits_buf: dev
                 .alloc_zeroed_buffer(checked_size(&[logit_elems, 4])?, Placement::Host)?,
         })

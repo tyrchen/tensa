@@ -179,6 +179,12 @@ pub struct Inkling2MtpConfig {
     /// RoPE base frequency (`1_000_000.0`).
     #[serde(default = "default_mtp_rope_theta")]
     pub rope_theta: f32,
+    /// Optional windowed layer IDs in the MTP drafter (official default: `[0, 2]`).
+    #[serde(default)]
+    pub local_layer_ids: Vec<usize>,
+    /// Sliding context window for windowed MTP layers (`1024`).
+    #[serde(default = "default_mtp_sliding_window")]
+    pub sliding_window_size: usize,
 }
 
 impl Inkling2MtpConfig {
@@ -762,6 +768,9 @@ const fn default_true() -> bool {
 }
 const fn default_mtp_rope_theta() -> f32 {
     1_000_000.0
+}
+const fn default_mtp_sliding_window() -> usize {
+    1024
 }
 
 #[cfg(test)]

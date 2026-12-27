@@ -940,3 +940,499 @@ TENSA_KERNEL inkling2_vision_merge_spatial_f32(
     uint src_idx = (1u + py * p.grid_w + px) * p.hidden_dim + col;
     Out[gid] = H[src_idx];
 }
+
+// ============================================================================
+// Official Inkling-2 MTP (DFlare 3-Layer Bidirectional + Markov RNN-Hidden)
+// ============================================================================
+
+struct InkMtpMixParams {
+    uint rows;
+    uint tap_stride;
+    uint row_offset;
+    uint hidden_dim;
+    float alpha0;
+    float alpha1;
+    float alpha2;
+    float alpha3;
+    float eps;
+    uint pad;
+};
+
+struct InkMtpRopeParams {
+    uint rows;
+    uint n_heads;
+    uint head_dim;
+    uint pos_offset;
+    float eps;
+    float rope_theta;
+};
+
+struct InkMtpCtxAppendParams {
+    uint rows;
+    uint n_kv_heads;
+    uint head_dim;
+    uint start_pos;
+    uint ring_cap;
+    uint max_cap;
+};
+
+struct InkMtpBidirAttnParams {
+    uint block_len;
+    uint ctx_len;
+    uint ctx_start_pos;
+    uint ring_cap;
+    uint n_heads;
+    uint n_kv_heads;
+    uint head_dim;
+    float scale;
+};
+
+struct InkMtpMarkovParams {
+    uint step;
+    uint vocab_size;
+    uint rank;
+    uint num_tgs;
+};
+
+TENSA_KERNEL inkling2_mtp_dflare_mix_norm_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* AllTaps,
+    const bf16_t* Gamma,
+    bf16_t* Out,
+    InkMtpMixParams p
+) {
+    uint r = threadgroup_position_in_grid().x;
+    uint lane = threadIdx.x & 31u;
+    if (r >= p.rows) return;
+    ulong plane = static_cast<ulong>(p.tap_stride) * p.hidden_dim;
+    ulong row_off = static_cast<ulong>(p.row_offset + r) * p.hidden_dim;
+    const bf16_t* t0 = AllTaps + row_off;
+    const bf16_t* t1 = AllTaps + plane + row_off;
+    const bf16_t* t2 = AllTaps + 2ull * plane + row_off;
+    const bf16_t* t3 = AllTaps + 3ull * plane + row_off;
+    bf16_t* dst = Out + static_cast<ulong>(r) * p.hidden_dim;
+
+    float sum_sq = 0.0f;
+    for (uint d = lane; d < p.hidden_dim; d += 32u) {
+        float v = bf16_to_f32(t0[d]) * p.alpha0;
+        v = fmaf(bf16_to_f32(t1[d]), p.alpha1, v);
+        v = fmaf(bf16_to_f32(t2[d]), p.alpha2, v);
+        v = fmaf(bf16_to_f32(t3[d]), p.alpha3, v);
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    float inv_rms = rsqrtf(simd_sum(sum_sq) / static_cast<float>(p.hidden_dim) + p.eps);
+    for (uint d = lane; d < p.hidden_dim; d += 32u) {
+        float v = bf16_to_f32(t0[d]) * p.alpha0;
+        v = fmaf(bf16_to_f32(t1[d]), p.alpha1, v);
+        v = fmaf(bf16_to_f32(t2[d]), p.alpha2, v);
+        v = fmaf(bf16_to_f32(t3[d]), p.alpha3, v);
+        dst[d] = f32_to_bf16(v * inv_rms * bf16_to_f32(Gamma[d]));
+    }
+}
+
+TENSA_KERNEL inkling2_mtp_head_norm_rope_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* X,
+    const bf16_t* Gamma,
+    bf16_t* Out,
+    InkMtpRopeParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint lane = threadIdx.x & 31u;
+    uint h = tgid.x;
+    uint r = tgid.y;
+    if (h >= p.n_heads || r >= p.rows) return;
+    ulong base = (static_cast<ulong>(r) * p.n_heads + h) * p.head_dim;
+    const bf16_t* src = X + base;
+    bf16_t* dst = Out + base;
+
+    float sum_sq = 0.0f;
+    for (uint d = lane; d < p.head_dim; d += 32u) {
+        float v = bf16_to_f32(src[d]);
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    float inv_rms = rsqrtf(simd_sum(sum_sq) / static_cast<float>(p.head_dim) + p.eps);
+    uint half_hd = p.head_dim >> 1u;
+    float pos = static_cast<float>(p.pos_offset + r);
+    for (uint i = lane; i < half_hd; i += 32u) {
+        float x0 = bf16_to_f32(src[i]) * inv_rms * bf16_to_f32(Gamma[i]);
+        float x1 = bf16_to_f32(src[i + half_hd]) * inv_rms * bf16_to_f32(Gamma[i + half_hd]);
+        float inv_freq = powf(p.rope_theta, -2.0f * static_cast<float>(i) / static_cast<float>(p.head_dim));
+        float angle = pos * inv_freq;
+        float c = cosf(angle);
+        float s = sinf(angle);
+        dst[i] = f32_to_bf16(x0 * c - x1 * s);
+        dst[i + half_hd] = f32_to_bf16(x1 * c + x0 * s);
+    }
+}
+
+TENSA_KERNEL inkling2_mtp_ctx_append_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* KIn,
+    const bf16_t* VIn,
+    bf16_t* KCache,
+    bf16_t* VCache,
+    InkMtpCtxAppendParams p
+) {
+    uint gid = thread_position_in_grid().x;
+    uint row_elems = p.n_kv_heads * p.head_dim;
+    uint total = p.rows * row_elems;
+    if (gid >= total) return;
+    uint r = gid / row_elems;
+    uint col = gid % row_elems;
+    uint pos = p.start_pos + r;
+    uint dst_row = (p.ring_cap > 0u) ? (pos % p.ring_cap) : pos;
+    if (dst_row >= p.max_cap) return;
+    ulong dst_idx = static_cast<ulong>(dst_row) * row_elems + col;
+    KCache[dst_idx] = KIn[gid];
+    VCache[dst_idx] = VIn[gid];
+}
+
+TENSA_KERNEL inkling2_mtp_bidir_gqa_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Q,
+    const bf16_t* KCtx,
+    const bf16_t* VCtx,
+    const bf16_t* KBlk,
+    const bf16_t* VBlk,
+    bf16_t* Out,
+    InkMtpBidirAttnParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint lane = threadIdx.x & 31u;
+    uint h = tgid.x;
+    uint qi = tgid.y;
+    if (h >= p.n_heads || qi >= p.block_len) return;
+    uint gqa = p.n_heads / p.n_kv_heads;
+    uint kvh = h / gqa;
+    ulong kv_stride = static_cast<ulong>(p.n_kv_heads) * p.head_dim;
+    ulong kvh_off = static_cast<ulong>(kvh) * p.head_dim;
+    const bf16_t* q_ptr = Q + (static_cast<ulong>(qi) * p.n_heads + h) * p.head_dim;
+    bf16_t* o_ptr = Out + (static_cast<ulong>(qi) * p.n_heads + h) * p.head_dim;
+
+    uint total_kv = p.ctx_len + p.block_len;
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+    float o_acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint t = 0u; t < total_kv; ++t) {
+        const bf16_t* kp;
+        const bf16_t* vp;
+        if (t < p.ctx_len) {
+            uint pos = p.ctx_start_pos + t;
+            uint row = (p.ring_cap > 0u) ? (pos % p.ring_cap) : pos;
+            ulong off = static_cast<ulong>(row) * kv_stride + kvh_off;
+            kp = KCtx + off;
+            vp = VCtx + off;
+        } else {
+            ulong off = static_cast<ulong>(t - p.ctx_len) * kv_stride + kvh_off;
+            kp = KBlk + off;
+            vp = VBlk + off;
+        }
+        float acc = 0.0f;
+        for (uint d = lane; d < p.head_dim; d += 32u) {
+            acc = fmaf(bf16_to_f32(q_ptr[d]), bf16_to_f32(kp[d]), acc);
+        }
+        float score = simd_sum(acc) * p.scale;
+        float new_m = fmaxf(m_max, score);
+        float alpha = (m_max == -INFINITY) ? 0.0f : expf(m_max - new_m);
+        float w = expf(score - new_m);
+        for (uint d = lane, idx = 0u; d < p.head_dim; d += 32u, ++idx) {
+            o_acc[idx] = fmaf(bf16_to_f32(vp[d]), w, o_acc[idx] * alpha);
+        }
+        l_sum = l_sum * alpha + w;
+        m_max = new_m;
+    }
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    for (uint d = lane, idx = 0u; d < p.head_dim; d += 32u, ++idx) {
+        o_ptr[d] = f32_to_bf16(o_acc[idx] * inv_l);
+    }
+}
+
+TENSA_KERNEL inkling2_mtp_add_norm_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* X,
+    const bf16_t* Res,
+    const bf16_t* Gamma,
+    bf16_t* Carried,
+    bf16_t* Normed,
+    InkRmsNormParams p
+) {
+    uint r = threadgroup_position_in_grid().x;
+    uint lane = threadIdx.x & 31u;
+    if (r >= p.num_rows) return;
+    ulong base = static_cast<ulong>(r) * p.dim;
+    const bf16_t* xr = X + base;
+    const bf16_t* rr = Res + base;
+    bf16_t* cr = Carried + base;
+    bf16_t* nr = Normed + base;
+    bool has_res = (p.pad != 0u);
+
+    float sum_sq = 0.0f;
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float v = bf16_to_f32(xr[d]) + (has_res ? bf16_to_f32(rr[d]) : 0.0f);
+        sum_sq = fmaf(v, v, sum_sq);
+    }
+    float inv_rms = rsqrtf(simd_sum(sum_sq) / static_cast<float>(p.dim) + p.eps);
+    for (uint d = lane; d < p.dim; d += 32u) {
+        float v = bf16_to_f32(xr[d]) + (has_res ? bf16_to_f32(rr[d]) : 0.0f);
+        cr[d] = f32_to_bf16(v);
+        nr[d] = f32_to_bf16(v * inv_rms * bf16_to_f32(Gamma[d]));
+    }
+}
+
+TENSA_KERNEL inkling2_mtp_swiglu_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Gate,
+    const bf16_t* Up,
+    bf16_t* Out,
+    InkElemParams p
+) {
+    uint gid = thread_position_in_grid().x;
+    if (gid >= p.count) return;
+    float g = bf16_to_f32(Gate[gid]);
+    float u = bf16_to_f32(Up[gid]);
+    float sig = (g >= -80.0f) ? tensa_sigmoid_f32(g) : 0.0f;
+    Out[gid] = f32_to_bf16((g * sig) * u);
+}
+
+TENSA_KERNEL inkling2_mtp_concat_ctx_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* X,
+    const bf16_t* Newest,
+    bf16_t* Out,
+    InkVisionRowParams p
+) {
+    uint gid = thread_position_in_grid().x;
+    uint row_w = p.hidden_dim * 2u;
+    uint total = p.seq_len * row_w;
+    if (gid >= total) return;
+    uint r = gid / row_w;
+    uint col = gid % row_w;
+    if (col < p.hidden_dim) {
+        Out[gid] = X[static_cast<ulong>(r) * p.hidden_dim + col];
+    } else {
+        Out[gid] = Newest[col - p.hidden_dim];
+    }
+}
+
+TENSA_KERNEL inkling2_mtp_add_bias_f32(
+    TENSA_GRID_PARAM,
+    float* X,
+    const float* Bias,
+    InkVisionRowParams p
+) {
+    uint gid = thread_position_in_grid().x;
+    uint total = p.seq_len * p.hidden_dim;
+    if (gid >= total) return;
+    X[gid] += Bias[gid % p.hidden_dim];
+}
+
+TENSA_KERNEL inkling2_mtp_rnn_step_bf16(
+    TENSA_GRID_PARAM,
+    const uint* PrevTok,
+    const bf16_t* MarkovW1,
+    const bf16_t* RnnStateW,
+    const float* Hidden,
+    bf16_t* State,
+    bf16_t* Latent,
+    InkMtpMarkovParams p
+) {
+    __shared__ float tg_in[512];
+    uint tid = threadIdx.x;
+    uint r = p.rank;
+    uint tok = PrevTok[0];
+    if (tok >= p.vocab_size) tok = 0u;
+    if (tid < r) {
+        tg_in[tid] = bf16_to_f32(State[tid]);
+        tg_in[r + tid] = bf16_to_f32(MarkovW1[static_cast<ulong>(tok) * r + tid]);
+    }
+    __syncthreads();
+
+    if (tid < r) {
+        uint in_dim = r * 2u;
+        const bf16_t* wg = RnnStateW + static_cast<ulong>(tid) * in_dim;
+        const bf16_t* wc = RnnStateW + static_cast<ulong>(r + tid) * in_dim;
+        const bf16_t* wo = RnnStateW + static_cast<ulong>(2u * r + tid) * in_dim;
+        const float* h_row = Hidden + static_cast<ulong>(p.step) * (3u * r);
+
+        float ag = 0.0f, ac = 0.0f, ao = 0.0f;
+        for (uint k = 0u; k < in_dim; ++k) {
+            float xv = tg_in[k];
+            ag = fmaf(xv, bf16_to_f32(wg[k]), ag);
+            ac = fmaf(xv, bf16_to_f32(wc[k]), ac);
+            ao = fmaf(xv, bf16_to_f32(wo[k]), ao);
+        }
+        float g_raw = bf16_to_f32(f32_to_bf16(ag + h_row[tid]));
+        float c_raw = bf16_to_f32(f32_to_bf16(ac + h_row[r + tid]));
+        float o_raw = bf16_to_f32(f32_to_bf16(ao + h_row[2u * r + tid]));
+
+        float g_sig = (g_raw >= -80.0f) ? tensa_sigmoid_f32(g_raw) : 0.0f;
+        float g_bf = bf16_to_f32(f32_to_bf16(g_sig));
+        float c_bf = bf16_to_f32(f32_to_bf16(tanhf(c_raw)));
+        float s_new = fmaf(g_bf, tg_in[tid], (1.0f - g_bf) * c_bf);
+        State[tid] = f32_to_bf16(s_new);
+        Latent[tid] = f32_to_bf16(tanhf(o_raw));
+    }
+}
+
+TENSA_KERNEL inkling2_mtp_markov_argmax_stage1_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* Base,
+    const bf16_t* FoldBias,
+    const bf16_t* FoldWeight,
+    const bf16_t* Latent,
+    float* PartialVal,
+    uint* PartialIdx,
+    InkMtpMarkovParams p
+) {
+    __shared__ float tg_lat[256];
+    __shared__ float sg_val[4];
+    __shared__ uint sg_idx[4];
+    uint tgid = threadgroup_position_in_grid().x;
+    uint sgitg = threadIdx.x >> 5;
+    uint lane = threadIdx.x & 31u;
+    uint tid = threadIdx.x;
+    for (uint i = tid; i < p.rank; i += 128u) {
+        tg_lat[i] = bf16_to_f32(Latent[i]);
+    }
+    __syncthreads();
+
+    uint chunk = (p.vocab_size + p.num_tgs - 1u) / p.num_tgs;
+    uint v_start = tgid * chunk;
+    uint v_end = (v_start + chunk < p.vocab_size) ? (v_start + chunk) : p.vocab_size;
+    const bf16_t* base_row = Base + static_cast<ulong>(p.step) * p.vocab_size;
+
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    uint r4 = p.rank >> 2u;
+    for (uint v = v_start + sgitg; v < v_end; v += 4u) {
+        const bf16_t* w_row = FoldWeight + static_cast<ulong>(v) * p.rank;
+        float acc = 0.0f;
+        for (uint i = lane; i < r4; i += 32u) {
+            uint k0 = i << 2u;
+            float4 lv = make_float4(tg_lat[k0], tg_lat[k0 + 1u], tg_lat[k0 + 2u], tg_lat[k0 + 3u]);
+            acc += dot(lv, bf16x4_to_f32x4(w_row + k0));
+        }
+        float total = simd_sum(acc);
+        if (lane == 0u) {
+            float val = bf16_to_f32(base_row[v]) + bf16_to_f32(FoldBias[v]) + total;
+            if (val > best_v) {
+                best_v = val;
+                best_i = v;
+            }
+        }
+    }
+    if (lane == 0u) {
+        sg_val[sgitg] = best_v;
+        sg_idx[sgitg] = best_i;
+    }
+    __syncthreads();
+    if (tid == 0u) {
+        float bv = sg_val[0];
+        uint bi = sg_idx[0];
+        for (uint s = 1u; s < 4u; ++s) {
+            if (sg_val[s] > bv) {
+                bv = sg_val[s];
+                bi = sg_idx[s];
+            }
+        }
+        PartialVal[tgid] = bv;
+        PartialIdx[tgid] = bi;
+    }
+}
+
+TENSA_KERNEL inkling2_mtp_markov_argmax_stage2_u32(
+    TENSA_GRID_PARAM,
+    const float* PartialVal,
+    const uint* PartialIdx,
+    uint* PrevTok,
+    uint* OutTokens,
+    InkMtpMarkovParams p
+) {
+    __shared__ float tg_v[256];
+    __shared__ uint tg_i[256];
+    uint tid = threadIdx.x;
+    float bv = -INFINITY;
+    uint bi = 0u;
+    for (uint i = tid; i < p.num_tgs; i += 256u) {
+        float v = PartialVal[i];
+        if (v > bv) {
+            bv = v;
+            bi = PartialIdx[i];
+        }
+    }
+    tg_v[tid] = bv;
+    tg_i[tid] = bi;
+    __syncthreads();
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride && tg_v[tid + stride] > tg_v[tid]) {
+            tg_v[tid] = tg_v[tid + stride];
+            tg_i[tid] = tg_i[tid + stride];
+        }
+        __syncthreads();
+    }
+    if (tid == 0u) {
+        PrevTok[0] = tg_i[0];
+        OutTokens[p.step] = tg_i[0];
+    }
+}
+
+struct InkSconvRestoreParams {
+    uint num_slots;
+    uint kv_dim;
+    uint hidden_dim;
+    uint hist;
+    uint max_verify;
+    uint accepted;
+};
+
+TENSA_KERNEL inkling2_sconv_restore_prefix_f32(
+    TENSA_GRID_PARAM,
+    const float* Checkpoint,
+    const bf16_t* Trace,
+    float* Active,
+    InkSconvRestoreParams p
+) {
+    uint gid = thread_position_in_grid().x;
+    uint slot_ch = 2u * p.kv_dim + 2u * p.hidden_dim;
+    uint total = p.num_slots * slot_ch;
+    if (gid >= total) return;
+    uint slot = gid / slot_ch;
+    uint ch = gid % slot_ch;
+
+    uint sub_off_ch;
+    uint c_dim;
+    uint c;
+    if (ch < p.kv_dim) {
+        sub_off_ch = 0u;
+        c_dim = p.kv_dim;
+        c = ch;
+    } else if (ch < 2u * p.kv_dim) {
+        sub_off_ch = p.kv_dim;
+        c_dim = p.kv_dim;
+        c = ch - p.kv_dim;
+    } else if (ch < 2u * p.kv_dim + p.hidden_dim) {
+        sub_off_ch = 2u * p.kv_dim;
+        c_dim = p.hidden_dim;
+        c = ch - 2u * p.kv_dim;
+    } else {
+        sub_off_ch = 2u * p.kv_dim + p.hidden_dim;
+        c_dim = p.hidden_dim;
+        c = ch - (2u * p.kv_dim + p.hidden_dim);
+    }
+
+    ulong ck_base = (static_cast<ulong>(slot) * slot_ch + sub_off_ch) * p.hist;
+    ulong tr_base = (static_cast<ulong>(slot) * slot_ch + sub_off_ch) * p.max_verify;
+
+    for (uint h = 0u; h < p.hist; ++h) {
+        int rel = static_cast<int>(p.accepted) - static_cast<int>(p.hist - h);
+        float val;
+        if (rel < 0) {
+            uint ck_h = static_cast<uint>(static_cast<int>(p.hist) + rel);
+            val = Checkpoint[ck_base + static_cast<ulong>(ck_h) * c_dim + c];
+        } else {
+            val = bf16_to_f32(Trace[tr_base + static_cast<ulong>(rel) * c_dim + c]);
+        }
+        Active[ck_base + static_cast<ulong>(h) * c_dim + c] = val;
+    }
+}

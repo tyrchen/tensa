@@ -537,6 +537,84 @@ fn test_should_match_cpu_reference_for_fused_nvfp4_and_mxfp8_moe() {
         .fold(0.0_f32, f32::max);
     assert!(max_diff8 < 1e-3, "fused MXFP8 MoE max_diff={max_diff8}");
 
+    // Multi-token expert-grouped NVFP4 & MXFP8 MoE parity (shared weight reads across tokens)
+    let pairs = nt * top_k;
+    let tiles_buf = dev
+        .alloc_zeroed_buffer(pairs * tensa_ops::NVFP_MOE_TILE_BYTES, Placement::Device)
+        .expect("tiles");
+    let tile_cnt_buf = dev
+        .alloc_zeroed_buffer(64, Placement::Device)
+        .expect("tile_cnt");
+    let partial_buf = dev
+        .alloc_zeroed_buffer(pairs * d * 4, Placement::Device)
+        .expect("partial");
+    let out_grp_nv = dev
+        .alloc_zeroed_buffer(nt * d * 4, Placement::Host)
+        .expect("out_grp_nv");
+    let out_grp_mx = dev
+        .alloc_zeroed_buffer(nt * d * 4, Placement::Host)
+        .expect("out_grp_mx");
+    let mut batch = dev.begin_batch().expect("batch");
+    ops.nvfp4_moe_forward_grouped_f32(
+        &mut batch,
+        x_buf.view(),
+        w13_buf.view(),
+        ws13_buf.view(),
+        a13_buf.view(),
+        w2_buf.view(),
+        ws2_buf.view(),
+        a2_buf.view(),
+        idx_buf.view(),
+        rw_buf.view(),
+        inter_buf.view(),
+        out_grp_nv.view(),
+        tiles_buf.view(),
+        tile_cnt_buf.view(),
+        partial_buf.view(),
+        moe_p,
+        moe_p,
+    )
+    .expect("nvfp4 grouped");
+    batch.barrier().expect("barrier");
+    ops.mxfp8_moe_forward_grouped_f32(
+        &mut batch,
+        x_buf.view(),
+        w13_8b.view(),
+        ws13_8b.view(),
+        w2_8b.view(),
+        ws2_8b.view(),
+        idx_buf.view(),
+        rw_buf.view(),
+        inter_buf.view(),
+        out_grp_mx.view(),
+        tiles_buf.view(),
+        tile_cnt_buf.view(),
+        partial_buf.view(),
+        moe_p,
+    )
+    .expect("mxfp8 grouped");
+    batch.commit_and_wait().expect("wait");
+    let got_gnv: Vec<f32> = out_grp_nv.to_vec().expect("to_vec");
+    let max_diff_gnv = got_gnv
+        .iter()
+        .zip(expected.iter())
+        .map(|(g, e)| (g - e).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff_gnv < 1e-4,
+        "grouped NVFP4 MoE max_diff={max_diff_gnv}"
+    );
+    let got_gmx: Vec<f32> = out_grp_mx.to_vec().expect("to_vec");
+    let max_diff_gmx = got_gmx
+        .iter()
+        .zip(exp8.iter())
+        .map(|(g, e)| (g - e).abs())
+        .fold(0.0_f32, f32::max);
+    assert!(
+        max_diff_gmx < 1e-3,
+        "grouped MXFP8 MoE max_diff={max_diff_gmx}"
+    );
+
     // Error-path validation checks
     let mut err_batch = dev.begin_batch().expect("err_batch");
     assert!(

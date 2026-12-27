@@ -22,7 +22,7 @@ use crate::{
     error::{Inkling2Error, Result},
     kernels::Inkling2Backend,
     model::Inkling2Model,
-    mtp::{Inkling2MtpHead, MAX_SAFE_DRAFT_TOKENS, verify_and_commit_speculative_step},
+    mtp::{Inkling2MtpHead, MAX_SAFE_DRAFT_TOKENS, verify_and_commit_speculative_step_sampled},
     protocol::{
         CTRL_END_MESSAGE, CTRL_END_SAMPLING, CTRL_IMAGE, CTRL_MSG_MODEL, CTRL_TEXT, ChannelParser,
         ChatMessage, FinishReason, GenerationOptions, GenerationResult, NgramLoopBreaker,
@@ -150,15 +150,17 @@ impl<B: Inkling2Backend> Inkling2ChatModel<B> {
         };
         let mtp = if enable_mtp
             && dir.join("mtp.safetensors").is_file()
-            && let Some(ref mtp_cfg) = model.config().mtp_config
+            && model.config().mtp_config.is_some()
         {
-            match Inkling2MtpHead::load_from_dir(
-                dev.as_ref(),
-                dir,
-                &model.config().text_config,
-                mtp_cfg,
-            ) {
-                Ok(head) => Some(head),
+            match Inkling2MtpHead::load_for_model(dev.as_ref(), &model, dir, max_context) {
+                Ok(head) => {
+                    tracing::info!(
+                        official_dflare = head.is_official_dflare(),
+                        resident_mib = head.resident_bytes() / (1024 * 1024),
+                        "loaded native Inkling-2 MTP speculative draft head"
+                    );
+                    Some(head)
+                }
                 Err(err) => {
                     tracing::warn!(
                         error = %err,
@@ -505,12 +507,24 @@ impl<B: Backend> Inkling2ChatModel<B> {
             self.cache.reset(self.model.device().as_ref())?;
         }
 
-        // Chunked Prefill with cooperative cancellation checks (capture MTP taps on final chunk).
-        // Greedy decoding (temperature ~ 0, repetition_penalty ~ 1) activates native 3-layer MTP
-        // across completions, ReasoningEffort::None/High, and bounded thinking budgets.
+        // Chunked Prefill with cooperative cancellation checks.
+        // Official DFlare MTP activates for BOTH greedy and stochastic sampling (lossless
+        // Leviathan rejection sampling) and observes target taps on EVERY prefill chunk so its
+        // 3-layer bidirectional context KV cache covers the full prompt.
         let use_mtp = self.mtp.is_some()
-            && opts.temperature <= 1e-5
-            && (opts.repetition_penalty - 1.0).abs() <= 1e-6;
+            && (self
+                .mtp
+                .as_ref()
+                .is_some_and(Inkling2MtpHead::is_official_dflare)
+                || (opts.temperature <= 1e-5 && (opts.repetition_penalty - 1.0).abs() <= 1e-6));
+        let is_official_mtp = use_mtp
+            && self
+                .mtp
+                .as_ref()
+                .is_some_and(Inkling2MtpHead::is_official_dflare);
+        if use_mtp && let Some(ref mut mtp) = self.mtp {
+            mtp.reset_context();
+        }
         let tap_ids: Vec<usize> = if use_mtp {
             self.mtp
                 .as_ref()
@@ -534,7 +548,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
             let Some(chunk) = prompt_ids.get(pos..chunk_end) else {
                 break;
             };
-            let chunk_taps = if chunk_end == prompt_len {
+            let chunk_taps = if is_official_mtp || chunk_end == prompt_len {
                 tap_ids.as_slice()
             } else {
                 &[]
@@ -559,6 +573,9 @@ impl<B: Backend> Inkling2ChatModel<B> {
                     return Err(err);
                 }
             };
+            if is_official_mtp && let Some(ref mut mtp) = self.mtp {
+                mtp.observe_cache_taps(&self.model, &self.cache, chunk.len())?;
+            }
             last_logits = out.logits;
             last_taps = out.mtp_taps;
             pos = chunk_end;
@@ -659,9 +676,12 @@ impl<B: Backend> Inkling2ChatModel<B> {
                     .cache
                     .max_seq_len()
                     .saturating_sub(self.cache.committed_len() + 1);
-                let mut num_draft = mtp
-                    .config()
-                    .block_size
+                let max_head_draft = if mtp.is_official_dflare() {
+                    mtp.config().block_size.saturating_sub(1)
+                } else {
+                    mtp.config().block_size
+                };
+                let mut num_draft = max_head_draft
                     .min(MAX_SAFE_DRAFT_TOKENS)
                     .min(rem_gen)
                     .min(rem_ctx);
@@ -686,13 +706,17 @@ impl<B: Backend> Inkling2ChatModel<B> {
                     drafts.truncate(eos_pos + 1);
                 }
 
-                let step = verify_and_commit_speculative_step(
+                let step = verify_and_commit_speculative_step_sampled(
                     &self.model,
                     &mut self.cache,
                     next_id,
                     &drafts,
                     &tap_ids,
+                    &generated_ids,
+                    opts,
+                    &mut rng_state,
                 )?;
+                mtp.observe_cache_taps(&self.model, &self.cache, step.committed_tokens.len())?;
                 speculative_steps += 1;
                 speculative_accepted_tokens += step.accepted_drafts;
 
@@ -761,7 +785,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
                         <= self.cache.max_seq_len()
                 {
                     thinking_forced_closed = true;
-                    let out = match self.model.forward_tokens_with_taps(
+                    let mut out = match self.model.forward_tokens_with_taps(
                         &self.ctrl_text_token_ids,
                         &mut self.cache,
                         false,
@@ -774,6 +798,11 @@ impl<B: Backend> Inkling2ChatModel<B> {
                             return Err(err);
                         }
                     };
+                    mtp.observe_cache_taps(
+                        &self.model,
+                        &self.cache,
+                        self.ctrl_text_token_ids.len(),
+                    )?;
                     let tail = decoder.flush_pending(&self.tokenizer)?;
                     if !tail.is_empty()
                         && emit_filtered_deltas(
@@ -799,7 +828,8 @@ impl<B: Backend> Inkling2ChatModel<B> {
                         finish_reason = FinishReason::Stop;
                         break;
                     }
-                    next_id = out.greedy_next_token().unwrap_or(0);
+                    next_id =
+                        sample_next_token(&mut out.logits, &generated_ids, opts, &mut rng_state);
                     cur_taps = out.mtp_taps;
                     continue;
                 }

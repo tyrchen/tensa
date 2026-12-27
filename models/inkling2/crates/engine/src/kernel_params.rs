@@ -226,6 +226,114 @@ pub struct InkVisionMergeParams {
     pub hidden_dim: u32,
 }
 
+/// Uniform parameters for `inkling2_mtp_dflare_mix_norm_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkMtpMixParams {
+    /// Number of token rows to mix (`rows`).
+    pub rows: u32,
+    /// Row stride per tap plane in `AllTapsBf16` (`[4, tap_stride, hidden_dim]`).
+    pub tap_stride: u32,
+    /// Starting row offset within each tap plane (`skip`).
+    pub row_offset: u32,
+    /// Model hidden width `D`.
+    pub hidden_dim: u32,
+    /// Softmax-rounded tap mixing weights `alpha[row, 0..4]`.
+    pub alpha: [f32; 4],
+    /// RMSNorm epsilon (`1e-6`).
+    pub eps: f32,
+    /// Alignment padding (`0`).
+    pub pad: u32,
+}
+
+/// Uniform parameters for `inkling2_mtp_head_norm_rope_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkMtpRopeParams {
+    /// Number of token rows.
+    pub rows: u32,
+    /// Number of heads (`24` for Q, `8` for K).
+    pub n_heads: u32,
+    /// Per-head dimension (`128`).
+    pub head_dim: u32,
+    /// Starting RoPE position (`seen + skip` for observe, `seen` for propose).
+    pub pos_offset: u32,
+    /// RMSNorm epsilon (`1e-6`).
+    pub eps: f32,
+    /// RoPE theta base (`1_000_000.0`).
+    pub rope_theta: f32,
+}
+
+/// Uniform parameters for `inkling2_mtp_ctx_append_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkMtpCtxAppendParams {
+    /// Number of rows to append.
+    pub rows: u32,
+    /// Number of KV heads (`8`).
+    pub n_kv_heads: u32,
+    /// Per-head dimension (`128`).
+    pub head_dim: u32,
+    /// Logical start position (`seen + skip`).
+    pub start_pos: u32,
+    /// Ring buffer capacity (`1024` for windowed layers; `0` for linear full context).
+    pub ring_cap: u32,
+    /// Total linear capacity (`max_seq_len` when `ring_cap == 0`, else `ring_cap`).
+    pub max_cap: u32,
+}
+
+/// Uniform parameters for `inkling2_mtp_bidir_gqa_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InkMtpBidirAttnParams {
+    /// Block rows (`8`).
+    pub block_len: u32,
+    /// Active context rows (`min(seen, 1024)` for windowed, `seen` for full).
+    pub ctx_len: u32,
+    /// Starting logical index of oldest context row (`seen - ctx_len`).
+    pub ctx_start_pos: u32,
+    /// Ring capacity (`1024` for windowed, `0` for linear).
+    pub ring_cap: u32,
+    /// Query heads (`24`).
+    pub n_heads: u32,
+    /// KV heads (`8`).
+    pub n_kv_heads: u32,
+    /// Per-head dimension (`128`).
+    pub head_dim: u32,
+    /// Attention scale (`1 / sqrt(head_dim)`).
+    pub scale: f32,
+}
+
+/// Uniform parameters for `inkling2_sconv_restore_prefix_f32` (zero-replay MTP SConv rollback).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkSconvRestoreParams {
+    /// Total logical cache slots (`48`).
+    pub num_slots: u32,
+    /// KV channel width (`n_kv_heads * head_dim`).
+    pub kv_dim: u32,
+    /// Model hidden width (`hidden_size`).
+    pub hidden_dim: u32,
+    /// Rolling history length (`sconv_kernel_size - 1 = 3`).
+    pub hist: u32,
+    /// Row capacity per channel in `conv_trace` (`MAX_VERIFY_TOKENS`).
+    pub max_verify: u32,
+    /// Accepted prefix token count (`a + 1` in `1..=max_verify`).
+    pub accepted: u32,
+}
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkMtpMarkovParams {
+    /// Current draft step index `0..count`.
+    pub step: u32,
+    /// Effective unpadded vocab size (`200058`).
+    pub vocab_size: u32,
+    /// Markov rank (`256`).
+    pub rank: u32,
+    /// Number of stage-1 threadgroups (`512`).
+    pub num_tgs: u32,
+}
+
 #[cfg(test)]
 mod abi_tests {
     use std::mem::{align_of, offset_of, size_of};
@@ -252,5 +360,11 @@ mod abi_tests {
         assert_eq!(size_of::<InkVisionAxialRopeParams>(), 16);
         assert_eq!(size_of::<InkVisionRowParams>(), 16);
         assert_eq!(size_of::<InkVisionMergeParams>(), 16);
+        assert_eq!(size_of::<InkMtpMixParams>(), 40);
+        assert_eq!(size_of::<InkMtpRopeParams>(), 24);
+        assert_eq!(size_of::<InkMtpCtxAppendParams>(), 24);
+        assert_eq!(size_of::<InkMtpBidirAttnParams>(), 32);
+        assert_eq!(size_of::<InkMtpMarkovParams>(), 16);
+        assert_eq!(size_of::<InkSconvRestoreParams>(), 24);
     }
 }

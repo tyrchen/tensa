@@ -50,7 +50,10 @@ pub use crate::kernel_params::{
     InkLinearParams, InkMoeRouterParams, InkMsgGateParams, InkRelBiasAttnParams, InkRmsNormParams,
     InkStaticSConvParams, InkVisionAxialRopeParams, InkVisionMergeParams, InkVisionRowParams,
 };
-use crate::{fa_kernels::Inkling2FaKernels, vision_kernels::Inkling2VisionKernels};
+use crate::{
+    fa_kernels::Inkling2FaKernels, mtp_kernels::Inkling2MtpKernels,
+    vision_kernels::Inkling2VisionKernels,
+};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 include!(concat!(env!("OUT_DIR"), "/inkling2_metallib.rs"));
@@ -175,6 +178,7 @@ pub struct Inkling2Kernels<B: Backend> {
     bf16_gemm_nax_bm16: Option<B::Kernel>,
     bf16_gemm_nax_splitk_bm16: Option<B::Kernel>,
     bf16_gemm_nax_splitk_bm8: Option<B::Kernel>,
+    bf16_gemm_nax_splitk_bm8_f32: Option<B::Kernel>,
     attn_res_mix_f32: B::Kernel,
     message_gate_prep_bf16: B::Kernel,
     message_gate_apply_f32: B::Kernel,
@@ -190,6 +194,7 @@ pub struct Inkling2Kernels<B: Backend> {
     bf16_to_f32: B::Kernel,
     f32_to_bf16: B::Kernel,
     copy_f32: B::Kernel,
+    mtp_kernels: Inkling2MtpKernels<B>,
     dummy_buf: B::Buffer,
 }
 
@@ -263,6 +268,9 @@ impl<B: Backend> Inkling2Kernels<B> {
             bf16_gemm_nax_splitk_bm8: (use_nax && !is_cuda)
                 .then(|| opt_shared("bf16_gemm_nax_splitk_bm8"))
                 .flatten(),
+            bf16_gemm_nax_splitk_bm8_f32: (use_nax && !is_cuda)
+                .then(|| opt_shared("bf16_gemm_nax_splitk_bm8_f32"))
+                .flatten(),
             attn_res_mix_f32: lib.kernel("inkling2_attn_res_mix_f32")?,
             message_gate_prep_bf16: lib.kernel("inkling2_message_gate_prep_bf16")?,
             message_gate_apply_f32: lib.kernel("inkling2_message_gate_apply_f32")?,
@@ -278,8 +286,15 @@ impl<B: Backend> Inkling2Kernels<B> {
             bf16_to_f32: lib.kernel("inkling2_bf16_to_f32")?,
             f32_to_bf16: lib.kernel("inkling2_f32_to_bf16")?,
             copy_f32: lib.kernel("inkling2_copy_f32")?,
+            mtp_kernels: Inkling2MtpKernels::from_library(dev, lib)?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
+    }
+
+    /// Reference to official MTP DFlare + zero-replay SConv rollback GPU kernels.
+    #[inline]
+    pub(crate) const fn mtp_kernels(&self) -> &Inkling2MtpKernels<B> {
+        &self.mtp_kernels
     }
 
     /// Encodes normed token embedding lookup (`embed[id] -> RMSNorm -> bf16`).
@@ -529,6 +544,28 @@ impl<B: Backend> Inkling2Kernels<B> {
             enc.set_buffer(2, c)?;
             enc.set_bytes(3, &params)?;
             return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        }
+        // Single-pass Metal 4 NAX BF16 -> FP32 GEMM for `M = 5..=8` (MTP verify LM head &
+        // Markov RNN context projection: 1 weight read, zero BF16 truncation!).
+        if (5..=8).contains(&m)
+            && n >= 256
+            && k >= 256
+            && let Some(nax_f32) = &self.bf16_gemm_nax_splitk_bm8_f32
+        {
+            let m_u = params.m;
+            let k_u = params.k;
+            let n_u = params.n;
+            let has_bias = 0u32;
+            enc.set_kernel(nax_f32)?;
+            enc.set_buffer(0, a)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, c)?;
+            enc.set_bytes(4, &m_u)?;
+            enc.set_bytes(5, &k_u)?;
+            enc.set_bytes(6, &n_u)?;
+            enc.set_bytes(7, &has_bias)?;
+            return enc.dispatch_threadgroups((n.div_ceil(16), m.div_ceil(8), 1), (128, 1, 1));
         }
         enc.set_kernel(&self.bf16_linear_f32)?;
         enc.set_buffer(0, a)?;

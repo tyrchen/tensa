@@ -166,6 +166,12 @@ impl<B: Backend> Inkling2Model<B> {
         &self.kernels
     }
 
+    /// Reference to official MTP DFlare + zero-replay SConv rollback GPU kernels.
+    #[inline]
+    pub(crate) const fn mtp_kernels(&self) -> &crate::mtp_kernels::Inkling2MtpKernels<B> {
+        self.kernels.mtp_kernels()
+    }
+
     /// Reference to fused RelBias FlashAttention & Ring/Paged KV kernels.
     #[inline]
     #[must_use]
@@ -510,6 +516,17 @@ impl<B: Backend> Inkling2Model<B> {
         // Mutate KV page tables / SWA snapshot only after all input, tap, and scratch validation
         // succeeds (Full Lifecycle Closure atomicity).
         cache.ensure_pages_for(self.dev.as_ref(), &self.kernels, end_pos)?;
+        let total_visits = self.schedule.steps().len();
+        if !tap_visit_ids.is_empty() {
+            cache.ensure_mtp_taps_buf(self.dev.as_ref(), tap_visit_ids.len(), t_len)?;
+        }
+        let record_trace = !last_logits_only
+            && t_len > 1
+            && t_len <= crate::mtp::MAX_SAFE_DRAFT_TOKENS + 1
+            && cache.can_record_sconv_trace();
+        if record_trace {
+            cache.ensure_conv_trace(self.dev.as_ref(), t_len)?;
+        }
 
         let ForwardScratch {
             tok_buf,
@@ -559,6 +576,7 @@ impl<B: Backend> Inkling2Model<B> {
             topk_w,
             moe_inter,
             moe_bf16,
+            logits_bf16_buf,
             logits_buf,
             ..
         } = scratch;
@@ -917,6 +935,7 @@ impl<B: Backend> Inkling2Model<B> {
                 t_len,
                 inv_static,
                 inv_dynamic,
+                record_trace,
             )?;
 
             // 6. Append K/V into logical slot & run Fused RelBias + 0-Sink FlashAttention
@@ -961,6 +980,7 @@ impl<B: Backend> Inkling2Model<B> {
                 tc,
                 t_len,
                 inv_static,
+                record_trace,
             )?;
 
             // 8. Block boundary residual semantics (`clade:RES-289` §2)
@@ -1053,6 +1073,7 @@ impl<B: Backend> Inkling2Model<B> {
                 tc,
                 t_len,
                 inv_static,
+                record_trace,
             )?;
 
             // Fused residual add + BF16 round-trip (`cur_f32 = bf16(mid_f32 + delta_f32)`):
@@ -1070,7 +1091,13 @@ impl<B: Backend> Inkling2Model<B> {
                 let visit_1idx = step.visit.0 as usize + 1;
                 let mut copied_tap = false;
                 for (tap_slot, &target_v) in tap_visit_ids.iter().enumerate() {
-                    if target_v == visit_1idx {
+                    if target_v == visit_1idx && target_v < total_visits {
+                        self.kernels.f32_to_bf16(
+                            &mut batch,
+                            cur_f32.view(),
+                            cache.mtp_taps_slot_view(tap_slot, t_len)?,
+                            t_len * d,
+                        )?;
                         self.kernels.copy_f32(
                             &mut batch,
                             cur_f32.slice((t_len - 1) * d * 4, d * 4)?,
@@ -1098,7 +1125,7 @@ impl<B: Backend> Inkling2Model<B> {
             }
         }
 
-        // Final AttnRes -> Final RMSNorm -> Unembed (FP32) -> Final Logit Softcap
+        // Final AttnRes -> Final RMSNorm -> Final Tap (visit == total_visits) -> Unembed -> Softcap
         encode_final_head::<B>(
             &mut batch,
             &self.kernels,
@@ -1106,12 +1133,17 @@ impl<B: Backend> Inkling2Model<B> {
             self.weights.as_ref(),
             tc,
             side,
+            cache,
             blocks_buf,
             n_blocks,
             block_stride_bytes,
             cur_f32,
             hq_f32,
             hq_bf16,
+            tap_buf,
+            tap_visit_ids,
+            total_visits,
+            logits_bf16_buf,
             logits_buf,
             t_len,
             last_logits_only,

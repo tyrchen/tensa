@@ -7,7 +7,7 @@
 //! reject, `0 < a < K` partial reject, and `a = K` full accept) with zero SConv ghost residue.
 #![forbid(unsafe_code)]
 
-use std::path::Path;
+use std::{collections::HashSet, path::Path};
 
 use half::bf16;
 use tensa_core::{Backend, CommandList, DeviceBuffer};
@@ -15,21 +15,22 @@ use tensa_core::{Backend, CommandList, DeviceBuffer};
 pub use crate::mtp_io::save_synthetic_mtp_safetensors;
 use crate::{
     cache::{LoopedStateCache, SWA_RING_SLACK},
+    chat_helpers::sample_next_token,
     config::{Inkling2MtpConfig, Inkling2TextConfig},
     error::{Inkling2Error, Result},
     kernels::{InkLinearParams, InkRmsNormParams},
     model::Inkling2Model,
+    mtp_dflare::OfficialDflareDrafter,
     mtp_io::{MtpLayerWeights, MtpScratch, load_mtp_parts},
+    protocol::GenerationOptions,
 };
 
 /// Maximum speculative draft tokens allowed in one verify step (`K + 1 <= SWA_RING_SLACK - 1`)
 /// so SWA ring rollback can never wrap past the snapshot slack window.
 pub const MAX_SAFE_DRAFT_TOKENS: usize = SWA_RING_SLACK - 2;
 
-/// Native 3-layer RoPE + QK-Norm + Dual-KV Context + Markov-RNN speculative draft head loaded
-/// from `mtp.safetensors` (`clade:RES-289` §7).
 #[derive(Debug)]
-pub struct Inkling2MtpHead<B: Backend> {
+struct LegacyMtpHead<B: Backend> {
     cfg: Inkling2MtpConfig,
     n_heads: usize,
     n_kv_heads: usize,
@@ -46,24 +47,104 @@ pub struct Inkling2MtpHead<B: Backend> {
     resident_bytes: u64,
 }
 
+#[derive(Debug)]
+enum MtpHeadBackend<B: Backend> {
+    Legacy(Box<LegacyMtpHead<B>>),
+    Official(Box<OfficialDflareDrafter<B>>),
+}
+
+/// Native 3-layer MTP speculative draft head loaded from `mtp.safetensors` (`clade:RES-289` §7).
+///
+/// Supports both the official `thinkingmachines/Inkling-2-Mini` DFlare bidirectional + folded
+/// Markov-RNN (`rnn_hidden`) GPU drafter and the legacy synthetic test schema.
+#[derive(Debug)]
+pub struct Inkling2MtpHead<B: Backend> {
+    backend: MtpHeadBackend<B>,
+}
+
 impl<B: Backend> Inkling2MtpHead<B> {
     /// Returns the validated [`Inkling2MtpConfig`].
     #[inline]
     #[must_use]
-    pub const fn config(&self) -> &Inkling2MtpConfig {
-        &self.cfg
+    pub fn config(&self) -> &Inkling2MtpConfig {
+        match &self.backend {
+            MtpHeadBackend::Legacy(l) => &l.cfg,
+            MtpHeadBackend::Official(o) => o.config(),
+        }
     }
 
     /// GPU-resident bytes held by the MTP head.
     #[inline]
     #[must_use]
-    pub const fn resident_bytes(&self) -> u64 {
-        self.resident_bytes
+    pub fn resident_bytes(&self) -> u64 {
+        match &self.backend {
+            MtpHeadBackend::Legacy(l) => l.resident_bytes,
+            MtpHeadBackend::Official(o) => o.resident_bytes(),
+        }
     }
 
-    /// Loads `mtp.safetensors` from `dir` onto GPU device `dev`.
+    /// Returns `true` when backed by the official GPU DFlare + folded Markov-RNN drafter.
+    #[inline]
+    #[must_use]
+    pub const fn is_official_dflare(&self) -> bool {
+        matches!(self.backend, MtpHeadBackend::Official(_))
+    }
+
+    /// Resets per-sequence DFlare context KV state at the start of a new generation turn.
+    pub fn reset_context(&mut self) {
+        if let MtpHeadBackend::Official(o) = &mut self.backend {
+            o.reset_context();
+        }
+    }
+
+    /// Appends `accepted_rows` of GPU-resident 4-layer target taps from `cache` into the official
+    /// DFlare context KV cache (no-op for legacy heads).
     ///
-    /// Supports both raw `mtp.*` and `model.mtp.*` tensor naming conventions.
+    /// # Errors
+    ///
+    /// Propagates GPU execution errors.
+    pub fn observe_cache_taps(
+        &mut self,
+        model: &Inkling2Model<B>,
+        cache: &LoopedStateCache<B>,
+        accepted_rows: usize,
+    ) -> Result<()> {
+        if let MtpHeadBackend::Official(o) = &mut self.backend
+            && let Some((view, stride)) = cache.last_mtp_taps_view()
+        {
+            o.observe_gpu(model, view, stride, accepted_rows)?;
+        }
+        Ok(())
+    }
+
+    /// Auto-detects and loads `mtp.safetensors` for `model`, selecting the official GPU DFlare +
+    /// folded Markov-RNN drafter whenever official schema tensors are present.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Inkling2Error::WeightFormat`] / [`Inkling2Error::InvalidConfig`] on missing or
+    /// mismatched tensors, or propagates GPU errors.
+    pub fn load_for_model(
+        dev: &B,
+        model: &Inkling2Model<B>,
+        dir: &Path,
+        max_context: usize,
+    ) -> Result<Self> {
+        let tc = &model.config().text_config;
+        let mtp_cfg = model.config().mtp_config.as_ref().ok_or_else(|| {
+            Inkling2Error::InvalidConfig("model config has no mtp_config".to_owned())
+        })?;
+        if OfficialDflareDrafter::<B>::is_official_dflare_file(dir) {
+            let dflare =
+                OfficialDflareDrafter::load_from_dir(dev, model, dir, tc, mtp_cfg, max_context)?;
+            return Ok(Self {
+                backend: MtpHeadBackend::Official(Box::new(dflare)),
+            });
+        }
+        Self::load_from_dir(dev, dir, tc, mtp_cfg)
+    }
+
+    /// Loads a legacy/synthetic `mtp.safetensors` from `dir` onto GPU device `dev`.
     ///
     /// # Errors
     ///
@@ -77,34 +158,54 @@ impl<B: Backend> Inkling2MtpHead<B> {
     ) -> Result<Self> {
         let parts = load_mtp_parts(dev, dir, tc, mtp_cfg)?;
         Ok(Self {
-            cfg: mtp_cfg.clone(),
-            n_heads: parts.n_heads,
-            n_kv_heads: parts.n_kv_heads,
-            head_dim: parts.head_dim,
-            inter_size: parts.inter_size,
-            rms_eps: tc.rms_norm_eps,
-            fuse_weight: parts.fuse_weight,
-            layers: parts.layers,
-            final_norm_bf16: parts.final_norm_bf16,
-            markov_in: parts.markov_in,
-            markov_hidden: parts.markov_hidden,
-            markov_out: parts.markov_out,
-            scratch: parts.scratch,
-            resident_bytes: parts.resident_bytes,
+            backend: MtpHeadBackend::Legacy(Box::new(LegacyMtpHead {
+                cfg: mtp_cfg.clone(),
+                n_heads: parts.n_heads,
+                n_kv_heads: parts.n_kv_heads,
+                head_dim: parts.head_dim,
+                inter_size: parts.inter_size,
+                rms_eps: tc.rms_norm_eps,
+                fuse_weight: parts.fuse_weight,
+                layers: parts.layers,
+                final_norm_bf16: parts.final_norm_bf16,
+                markov_in: parts.markov_in,
+                markov_hidden: parts.markov_hidden,
+                markov_out: parts.markov_out,
+                scratch: parts.scratch,
+                resident_bytes: parts.resident_bytes,
+            })),
         })
     }
 
     /// Generates up to `num_draft` speculative follow-up token IDs conditioned on the main model's
-    /// captured target `taps` and `seed_token` at `position`.
-    ///
-    /// Uses pre-allocated reusable scratch buffers (zero per-step GPU allocations) and
-    /// batches independent projections + norms + residual adds into minimal GPU command lists.
+    /// captured target `taps` (or GPU-resident DFlare context) and `seed_token` at `position`.
     ///
     /// # Errors
     ///
     /// Returns [`Inkling2Error::InvalidArgs`] on mismatched tap counts or out-of-range
     /// `seed_token`, or propagates GPU errors.
     pub fn draft_tokens(
+        &mut self,
+        model: &Inkling2Model<B>,
+        taps: &[Vec<f32>],
+        seed_token: u32,
+        num_draft: usize,
+        position: usize,
+    ) -> Result<Vec<u32>> {
+        match &mut self.backend {
+            MtpHeadBackend::Official(o) => {
+                let k = num_draft.min(MAX_SAFE_DRAFT_TOKENS);
+                o.propose(model, seed_token, k)
+            }
+            MtpHeadBackend::Legacy(l) => {
+                l.draft_tokens(model, taps, seed_token, num_draft, position)
+            }
+        }
+    }
+}
+
+impl<B: Backend> LegacyMtpHead<B> {
+    fn draft_tokens(
         &mut self,
         model: &Inkling2Model<B>,
         taps: &[Vec<f32>],
@@ -706,9 +807,28 @@ pub fn verify_and_commit_speculative_step<B: Backend>(
         });
     }
 
-    // 4. Partial or zero reject (a < K): atomic rollback to L + exact commit of [base, d_0..d_a]
-    cache.rollback_to_snapshot(dev, kernels)?;
+    // 4. Partial or zero reject (a < K): zero-replay GPU SConv prefix restoration (< 15 us) when
+    //    verify trace was recorded, avoiding a second 48-layer forward pass!
     let accepted_slice = verify_batch.get(..=accepted).unwrap_or(&[]);
+    if cache.can_record_sconv_trace() {
+        cache.rollback_to_accepted_prefix(dev, kernels, accepted + 1)?;
+        let next_taps = if tap_visit_ids.is_empty() {
+            Vec::new()
+        } else {
+            cache.read_mtp_taps_row_f32(accepted, tap_visit_ids.len())?
+        };
+        let last_logits = verify_out.row_logits(accepted).to_vec();
+        return Ok(SpeculativeVerifyResult {
+            committed_tokens: accepted_slice.to_vec(),
+            next_token: bonus_token,
+            accepted_drafts: accepted,
+            proposed_drafts: k,
+            next_taps,
+            last_logits,
+        });
+    }
+
+    cache.rollback_to_snapshot(dev, kernels)?;
     let replay_out =
         model.forward_tokens_with_taps(accepted_slice, cache, false, true, tap_visit_ids)?;
     let exact_next = replay_out.greedy_next_token().unwrap_or(bonus_token);
@@ -720,6 +840,264 @@ pub fn verify_and_commit_speculative_step<B: Backend>(
         next_taps: replay_out.mtp_taps,
         last_logits: replay_out.logits,
     })
+}
+
+/// Executes one lossless speculative verification step supporting BOTH greedy (`temperature == 0`)
+/// and stochastic sampling (`temperature > 0`, `top_p`, `top_k`, `repetition_penalty`) via exact
+/// Leviathan rejection sampling against a deterministic (point-mass) draft sequence:
+///
+/// - At each draft position `i`, accept `d_i` with probability `p_target(d_i)`.
+/// - On first rejection, sample the bonus token from the exact residual distribution `p'(x) ∝
+///   p_target(x) * 1[x != d_i]` (so `Pr(out = x) == p_target(x)` identically for every token `x`!).
+/// - Uses zero-replay GPU SConv prefix restoration on partial acceptance.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_and_commit_speculative_step_sampled<B: Backend>(
+    model: &Inkling2Model<B>,
+    cache: &mut LoopedStateCache<B>,
+    base_token: u32,
+    draft_tokens: &[u32],
+    tap_visit_ids: &[usize],
+    recent_tokens: &[u32],
+    opts: &GenerationOptions,
+    rng_state: &mut u64,
+) -> Result<SpeculativeVerifyResult> {
+    if opts.temperature <= 1e-5 && (opts.repetition_penalty - 1.0).abs() <= 1e-6 {
+        return verify_and_commit_speculative_step(
+            model,
+            cache,
+            base_token,
+            draft_tokens,
+            tap_visit_ids,
+        );
+    }
+
+    let k = draft_tokens.len();
+    if k > MAX_SAFE_DRAFT_TOKENS {
+        return Err(Inkling2Error::InvalidArgs(format!(
+            "draft_tokens len {k} exceeds safe SWA rollback slack {MAX_SAFE_DRAFT_TOKENS}"
+        )));
+    }
+    if cache
+        .committed_len()
+        .checked_add(1 + k)
+        .is_none_or(|end| end > cache.max_seq_len())
+    {
+        return Err(Inkling2Error::InvalidArgs(format!(
+            "speculative verify batch ({} + 1 + {k}) exceeds cache max_seq_len {}",
+            cache.committed_len(),
+            cache.max_seq_len()
+        )));
+    }
+    let dev = model.device().as_ref();
+    let kernels = model.kernels();
+
+    let mut history: Vec<u32> = Vec::with_capacity(64 + 1 + k);
+    let win_start = recent_tokens.len().saturating_sub(64);
+    if let Some(tail) = recent_tokens.get(win_start..) {
+        history.extend_from_slice(tail);
+    }
+    history.push(base_token);
+
+    if k == 0 {
+        let mut out =
+            model.forward_tokens_with_taps(&[base_token], cache, false, true, tap_visit_ids)?;
+        let next_token = sample_next_token(&mut out.logits, &history, opts, rng_state);
+        return Ok(SpeculativeVerifyResult {
+            committed_tokens: vec![base_token],
+            next_token,
+            accepted_drafts: 0,
+            proposed_drafts: 0,
+            next_taps: out.mtp_taps,
+            last_logits: out.logits,
+        });
+    }
+
+    cache.snapshot(dev, kernels)?;
+    let mut verify_batch = Vec::with_capacity(1 + k);
+    verify_batch.push(base_token);
+    verify_batch.extend_from_slice(draft_tokens);
+    let verify_out =
+        match model.forward_tokens_with_taps(&verify_batch, cache, false, false, tap_visit_ids) {
+            Ok(out) => out,
+            Err(err) => {
+                let _ = cache.rollback_to_snapshot(dev, kernels);
+                return Err(err);
+            }
+        };
+
+    let mut accepted = 0usize;
+    let mut bonus_token = 0u32;
+    for (i, &draft_id) in draft_tokens.iter().enumerate() {
+        let probs = build_target_distribution(verify_out.row_logits(i), &history, opts);
+        let p_draft = probs
+            .iter()
+            .find(|&&(id, _)| id == draft_id)
+            .map_or(0.0_f32, |&(_, p)| p);
+        let u = next_unit_f32(rng_state);
+        if u < p_draft {
+            accepted += 1;
+            history.push(draft_id);
+        } else {
+            bonus_token = sample_excluding(&probs, draft_id, rng_state);
+            break;
+        }
+    }
+    if accepted == k {
+        let mut row_k = verify_out.row_logits(k).to_vec();
+        bonus_token = sample_next_token(&mut row_k, &history, opts, rng_state);
+        return Ok(SpeculativeVerifyResult {
+            committed_tokens: verify_batch,
+            next_token: bonus_token,
+            accepted_drafts: k,
+            proposed_drafts: k,
+            next_taps: verify_out.mtp_taps,
+            last_logits: row_k,
+        });
+    }
+
+    let accepted_slice = verify_batch.get(..=accepted).unwrap_or(&[]);
+    if cache.can_record_sconv_trace() {
+        cache.rollback_to_accepted_prefix(dev, kernels, accepted + 1)?;
+        let next_taps = if tap_visit_ids.is_empty() {
+            Vec::new()
+        } else {
+            cache.read_mtp_taps_row_f32(accepted, tap_visit_ids.len())?
+        };
+        let last_logits = verify_out.row_logits(accepted).to_vec();
+        return Ok(SpeculativeVerifyResult {
+            committed_tokens: accepted_slice.to_vec(),
+            next_token: bonus_token,
+            accepted_drafts: accepted,
+            proposed_drafts: k,
+            next_taps,
+            last_logits,
+        });
+    }
+
+    cache.rollback_to_snapshot(dev, kernels)?;
+    let replay_out =
+        model.forward_tokens_with_taps(accepted_slice, cache, false, true, tap_visit_ids)?;
+    Ok(SpeculativeVerifyResult {
+        committed_tokens: accepted_slice.to_vec(),
+        next_token: bonus_token,
+        accepted_drafts: accepted,
+        proposed_drafts: k,
+        next_taps: replay_out.mtp_taps,
+        last_logits: replay_out.logits,
+    })
+}
+
+fn next_unit_f32(rng_state: &mut u64) -> f32 {
+    let mut x = *rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    *rng_state = x;
+    ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32) / ((1u32 << 24) as f32)
+}
+
+fn build_target_distribution(
+    raw_logits: &[f32],
+    recent_tokens: &[u32],
+    opts: &GenerationOptions,
+) -> Vec<(u32, f32)> {
+    let mut logits = raw_logits.to_vec();
+    if (opts.repetition_penalty - 1.0).abs() > 1e-6 {
+        let win_start = recent_tokens.len().saturating_sub(64);
+        if let Some(recent) = recent_tokens.get(win_start..) {
+            let mut seen: HashSet<u32> = HashSet::with_capacity(recent.len());
+            for &tok in recent {
+                if seen.insert(tok)
+                    && let Some(v) = logits.get_mut(tok as usize)
+                {
+                    if *v > 0.0 {
+                        *v /= opts.repetition_penalty;
+                    } else {
+                        *v *= opts.repetition_penalty;
+                    }
+                }
+            }
+        }
+    }
+    if opts.temperature <= 1e-5 {
+        let best = logits
+            .iter()
+            .enumerate()
+            .filter(|(_, v)| v.is_finite())
+            .max_by(|(_, a), (_, b)| a.total_cmp(b))
+            .map_or(0, |(idx, _)| idx as u32);
+        return vec![(best, 1.0_f32)];
+    }
+    let inv_t = 1.0_f32 / opts.temperature;
+    let mut pairs: Vec<(u32, f32)> = logits
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| v.is_finite())
+        .map(|(i, &v)| (i as u32, v * inv_t))
+        .collect();
+    if pairs.is_empty() {
+        return vec![(0, 1.0_f32)];
+    }
+    if opts.top_k > 0 && pairs.len() > opts.top_k {
+        pairs.select_nth_unstable_by(opts.top_k, |a, b| b.1.total_cmp(&a.1));
+        pairs.truncate(opts.top_k);
+    }
+    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+    let max_l = pairs.first().map_or(0.0, |p| p.1);
+    let mut probs: Vec<(u32, f32)> = Vec::with_capacity(pairs.len());
+    let mut sum = 0.0_f32;
+    for (id, l) in pairs {
+        let p = (l - max_l).exp();
+        sum += p;
+        probs.push((id, p));
+    }
+    if sum <= 0.0 || !sum.is_finite() {
+        return vec![(probs.first().map_or(0, |p| p.0), 1.0_f32)];
+    }
+    let inv_sum = 1.0_f32 / sum;
+    let mut cum = 0.0_f32;
+    let mut keep = 0usize;
+    for (_, p) in &mut probs {
+        *p *= inv_sum;
+        cum += *p;
+        keep += 1;
+        if cum >= opts.top_p {
+            break;
+        }
+    }
+    probs.truncate(keep.max(1));
+    if cum > 0.0 {
+        let inv_c = 1.0_f32 / cum;
+        for (_, p) in &mut probs {
+            *p *= inv_c;
+        }
+    }
+    probs
+}
+
+fn sample_excluding(probs: &[(u32, f32)], excluded: u32, rng_state: &mut u64) -> u32 {
+    let rem_sum: f32 = probs
+        .iter()
+        .filter(|&&(id, _)| id != excluded)
+        .map(|&(_, p)| p)
+        .sum();
+    if rem_sum <= 0.0 {
+        return probs.first().map_or(excluded, |p| p.0);
+    }
+    let target = next_unit_f32(rng_state) * rem_sum;
+    let mut acc = 0.0_f32;
+    let mut last = excluded;
+    for &(id, p) in probs {
+        if id == excluded {
+            continue;
+        }
+        last = id;
+        acc += p;
+        if acc >= target {
+            return id;
+        }
+    }
+    last
 }
 
 // ============================================================================
@@ -916,6 +1294,8 @@ mod tests {
             head_dim: Some(16),
             intermediate_size: Some(64),
             rope_theta: 1_000_000.0,
+            local_layer_ids: vec![0, 2],
+            sliding_window_size: 1024,
         };
         assert!(valid.validate(&tc).is_ok());
 

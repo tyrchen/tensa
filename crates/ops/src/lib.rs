@@ -25,6 +25,7 @@ pub mod lowbit;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
 pub mod nvfp;
+mod nvfp_moe_grouped;
 pub mod quant_ops;
 pub mod train;
 pub mod vision;
@@ -72,6 +73,7 @@ pub use nvfp::{
     Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, NvfpMoeParams,
     QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams, SoftcapParams,
 };
+pub use nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES};
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,

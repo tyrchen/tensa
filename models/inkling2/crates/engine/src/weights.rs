@@ -3,7 +3,7 @@
 
 use std::{fmt, path::Path};
 
-use tensa_core::{Backend, CommandList, DeviceBuffer, SafetensorsRepo};
+use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
 use tensa_ops::{NvfpMoeParams, SharedNvfpOps};
 
 use crate::{
@@ -119,6 +119,31 @@ pub trait Inkling2WeightBackend<B: Backend>: Send + Sync + fmt::Debug {
         logits_f32: B::View<'_>,
         m: usize,
     ) -> Result<()>;
+
+    /// Optional fast BF16 unembedding projection (`[M, D] BF16 -> [M, vocab_size] BF16`) enabling
+    /// Metal 4 NAX / CUDA Tensor Core acceleration for multi-token verification (`M >= 5`).
+    ///
+    /// Returns `Ok(true)` if encoded, or `Ok(false)` to fall back to [`Self::lm_head_f32`].
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU dispatch errors.
+    fn lm_head_bf16(
+        &self,
+        _enc: &mut B::Batch,
+        _kernels: &Inkling2Kernels<B>,
+        _x_bf16: B::View<'_>,
+        _logits_bf16: B::View<'_>,
+        _m: usize,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Optional read-only view of the BF16 unembedding matrix (`[eff_vocab, D]`) for load-time
+    /// MTP Markov-head weight folding (`unembed @ hidden_out`).
+    fn unembed_view(&self) -> Option<B::View<'_>> {
+        None
+    }
 
     /// Non-quantized per-layer side buffers (norms, SConv weights, AttnRes queries, RelBias bank).
     fn side_weights(&self) -> &Inkling2SideWeights<B>;
@@ -881,7 +906,37 @@ impl<B: Backend> SharedDenseWeights<B> {
         )?;
         Ok(())
     }
+
+    pub(crate) fn lm_head_bf16(
+        &self,
+        enc: &mut B::Batch,
+        kernels: &Inkling2Kernels<B>,
+        x_bf16: B::View<'_>,
+        logits_bf16: B::View<'_>,
+        m: usize,
+    ) -> Result<()> {
+        kernels.bf16_linear_bf16(
+            enc,
+            x_bf16,
+            self.unembed.view(),
+            logits_bf16,
+            InkLinearParams {
+                m: m as u32,
+                n: self.cfg.effective_vocab_size() as u32,
+                k: self.cfg.hidden_size as u32,
+                pad: 0,
+            },
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn unembed_view(&self) -> B::View<'_> {
+        self.unembed.view()
+    }
 }
+
+/// Maximum token batch size using GPU expert-grouped MoE scratch in [`OfficialMixedWeights`].
+const MAX_GROUPED_MOE_TOKENS: usize = 256;
 
 /// Official `thinkingmachines/Inkling-2-Mini` mixed-precision checkpoint backend
 /// (`L0–L19` NVFP4 + `L20–L23` MXFP8 + BF16 + FP32, `clade:RES-289`).
@@ -889,6 +944,10 @@ impl<B: Backend> SharedDenseWeights<B> {
 pub struct OfficialMixedWeights<B: Backend> {
     dense: SharedDenseWeights<B>,
     experts: Vec<ExpertWeights<B>>,
+    moe_tiles: B::Buffer,
+    moe_tile_count: B::Buffer,
+    moe_partial_out: B::Buffer,
+    max_grouped_tokens: usize,
     resident_bytes: u64,
 }
 
@@ -911,10 +970,29 @@ impl<B: Backend> OfficialMixedWeights<B> {
             exp_total = exp_total.saturating_add(bytes);
             experts.push(exp);
         }
-        let resident_bytes = dense.resident_bytes.saturating_add(exp_total);
+        let max_grouped_tokens = MAX_GROUPED_MOE_TOKENS;
+        let max_pairs = max_grouped_tokens * cfg.num_experts_per_tok;
+        let moe_tiles = dev.alloc_zeroed_buffer(
+            max_pairs * tensa_ops::NVFP_MOE_TILE_BYTES,
+            Placement::Device,
+        )?;
+        let moe_tile_count = dev.alloc_zeroed_buffer(64, Placement::Device)?;
+        let moe_partial_out =
+            dev.alloc_zeroed_buffer(max_pairs * cfg.hidden_size * 4, Placement::Device)?;
+        let scratch_bytes = (moe_tiles.len_bytes()
+            + moe_tile_count.len_bytes()
+            + moe_partial_out.len_bytes()) as u64;
+        let resident_bytes = dense
+            .resident_bytes
+            .saturating_add(exp_total)
+            .saturating_add(scratch_bytes);
         Ok(Self {
             dense,
             experts,
+            moe_tiles,
+            moe_tile_count,
+            moe_partial_out,
+            max_grouped_tokens,
             resident_bytes,
         })
     }
@@ -975,6 +1053,9 @@ impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
             outer_denom: 1.0,
             num_experts: self.dense.cfg.n_routed_experts as u32,
         };
+        let use_grouped = num_tokens >= 2
+            && num_tokens <= self.max_grouped_tokens
+            && self.dense.cfg.n_routed_experts <= tensa_ops::NVFP_MOE_GROUPED_MAX_EXPERTS;
         match experts {
             ExpertWeights::Nvfp4 {
                 w13,
@@ -990,54 +1071,95 @@ impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
                     outer_denom: *denom13,
                     ..base_params
                 };
-                nvfp_ops.nvfp4_moe_gate_up_situ_bf16(
-                    enc,
-                    x_bf16,
-                    w13.view(),
-                    ws13.view(),
-                    amax13.view(),
-                    topk_idx_u32,
-                    inter_bf16,
-                    p13,
-                )?;
-                enc.barrier()?;
                 let p2 = NvfpMoeParams {
                     outer_denom: *denom2,
                     ..base_params
                 };
-                nvfp_ops.nvfp4_moe_down_combine_f32(
-                    enc,
-                    inter_bf16,
-                    w2.view(),
-                    ws2.view(),
-                    amax2.view(),
-                    topk_idx_u32,
-                    topk_w_f32,
-                    out_f32,
-                    p2,
-                )?;
+                if use_grouped {
+                    nvfp_ops.nvfp4_moe_forward_grouped_f32(
+                        enc,
+                        x_bf16,
+                        w13.view(),
+                        ws13.view(),
+                        amax13.view(),
+                        w2.view(),
+                        ws2.view(),
+                        amax2.view(),
+                        topk_idx_u32,
+                        topk_w_f32,
+                        inter_bf16,
+                        out_f32,
+                        self.moe_tiles.view(),
+                        self.moe_tile_count.view(),
+                        self.moe_partial_out.view(),
+                        p13,
+                        p2,
+                    )?;
+                } else {
+                    nvfp_ops.nvfp4_moe_gate_up_situ_bf16(
+                        enc,
+                        x_bf16,
+                        w13.view(),
+                        ws13.view(),
+                        amax13.view(),
+                        B::reborrow(topk_idx_u32),
+                        B::reborrow(inter_bf16),
+                        p13,
+                    )?;
+                    enc.barrier()?;
+                    nvfp_ops.nvfp4_moe_down_combine_f32(
+                        enc,
+                        inter_bf16,
+                        w2.view(),
+                        ws2.view(),
+                        amax2.view(),
+                        topk_idx_u32,
+                        topk_w_f32,
+                        out_f32,
+                        p2,
+                    )?;
+                }
             }
             ExpertWeights::Mxfp8 { w13, ws13, w2, ws2 } => {
-                nvfp_ops.mxfp8_moe_gate_up_situ_bf16(
-                    enc,
-                    x_bf16,
-                    w13.view(),
-                    ws13.view(),
-                    topk_idx_u32,
-                    inter_bf16,
-                    base_params,
-                )?;
-                enc.barrier()?;
-                nvfp_ops.mxfp8_moe_down_combine_f32(
-                    enc,
-                    inter_bf16,
-                    w2.view(),
-                    ws2.view(),
-                    topk_idx_u32,
-                    topk_w_f32,
-                    out_f32,
-                    base_params,
-                )?;
+                if use_grouped {
+                    nvfp_ops.mxfp8_moe_forward_grouped_f32(
+                        enc,
+                        x_bf16,
+                        w13.view(),
+                        ws13.view(),
+                        w2.view(),
+                        ws2.view(),
+                        topk_idx_u32,
+                        topk_w_f32,
+                        inter_bf16,
+                        out_f32,
+                        self.moe_tiles.view(),
+                        self.moe_tile_count.view(),
+                        self.moe_partial_out.view(),
+                        base_params,
+                    )?;
+                } else {
+                    nvfp_ops.mxfp8_moe_gate_up_situ_bf16(
+                        enc,
+                        x_bf16,
+                        w13.view(),
+                        ws13.view(),
+                        B::reborrow(topk_idx_u32),
+                        B::reborrow(inter_bf16),
+                        base_params,
+                    )?;
+                    enc.barrier()?;
+                    nvfp_ops.mxfp8_moe_down_combine_f32(
+                        enc,
+                        inter_bf16,
+                        w2.view(),
+                        ws2.view(),
+                        topk_idx_u32,
+                        topk_w_f32,
+                        out_f32,
+                        base_params,
+                    )?;
+                }
             }
         }
         Ok(())
@@ -1052,6 +1174,23 @@ impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
         m: usize,
     ) -> Result<()> {
         self.dense.lm_head_f32(enc, kernels, x_bf16, logits_f32, m)
+    }
+
+    fn lm_head_bf16(
+        &self,
+        enc: &mut B::Batch,
+        kernels: &Inkling2Kernels<B>,
+        x_bf16: B::View<'_>,
+        logits_bf16: B::View<'_>,
+        m: usize,
+    ) -> Result<bool> {
+        self.dense
+            .lm_head_bf16(enc, kernels, x_bf16, logits_bf16, m)?;
+        Ok(true)
+    }
+
+    fn unembed_view(&self) -> Option<B::View<'_>> {
+        Some(self.dense.unembed_view())
     }
 
     fn side_weights(&self) -> &Inkling2SideWeights<B> {
