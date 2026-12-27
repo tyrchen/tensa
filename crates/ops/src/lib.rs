@@ -34,6 +34,7 @@ pub mod quant_ops;
 pub mod train;
 pub mod vision;
 mod vision_bf16;
+pub mod vision_bf16_train;
 pub mod vision_implicit;
 pub mod vision_train;
 
@@ -106,6 +107,7 @@ pub use train::{
     SdpaBwdParams, SdpaFwdParams, SdpaMaskMode, SharedTrainOps,
 };
 pub use vision::{ChannelModMode, Conv2dSpec, SharedVisionOps, VisionActivation, VisionBackend};
+pub use vision_bf16_train::{SharedVisionBf16TrainOps, VisionBf16TrainBackend};
 pub use vision_implicit::quantize_conv2d_weights_per_channel_i8;
 pub use vision_train::{SharedVisionTrainOps, VisionTrainBackend};
 

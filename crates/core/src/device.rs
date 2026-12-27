@@ -359,6 +359,63 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
         Ok(())
     }
 
+    /// Uploads raw host bytes `data` into `buf` starting at `byte_offset` on an auxiliary async
+    /// transfer stream (overlapped with compute via [`Self::transfer_wait_slot`] and
+    /// [`Self::sync_transfer_to_compute`]). Defaults to [`Self::write_device_bytes_at`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::BackendError::InvalidArgs`] or a backend execution error.
+    fn write_device_bytes_async(
+        &self,
+        buf: &mut Self::Buffer,
+        byte_offset: usize,
+        data: &[u8],
+    ) -> Result<()> {
+        self.write_device_bytes_at(buf, byte_offset, data)
+    }
+
+    /// Orders the auxiliary transfer stream to wait for the compute stream's previous use of
+    /// double-buffered `slot` (`slot & 1`) without blocking the host CPU. Default no-op.
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver synchronization errors.
+    fn transfer_wait_slot(&self, _slot: usize) -> Result<()> {
+        Ok(())
+    }
+
+    /// Orders the compute stream to wait for all prior [`Self::write_device_bytes_async`]
+    /// transfers on the auxiliary transfer stream without blocking the host CPU. Default no-op.
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver synchronization errors.
+    fn sync_transfer_to_compute(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Records a compute-stream completion marker for double-buffered `slot` (`slot & 1`) so
+    /// [`Self::transfer_wait_slot`] can reuse `slot` asynchronously. Default no-op.
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver synchronization errors.
+    fn compute_mark_slot(&self, _slot: usize) -> Result<()> {
+        Ok(())
+    }
+
+    /// Hints the GPU hardware to pin up to `max_bytes` of `buf` in persistent L2 cache (e.g.
+    /// NVIDIA SM80+/SM90 `CU_ACCESS_POLICY_WINDOW`). Default no-op on backends without explicit
+    /// L2 persistence controls.
+    ///
+    /// # Errors
+    ///
+    /// Propagates driver errors when configuring the stream policy fails critically.
+    fn set_l2_persistence(&self, _buf: &Self::Buffer, _max_bytes: usize) -> Result<()> {
+        Ok(())
+    }
+
     /// Downloads raw bytes from `buf` starting at `byte_offset` into host slice `dst`.
     ///
     /// Callers must have waited for any in-flight GPU writes to `buf` before calling.
@@ -778,6 +835,30 @@ pub trait KernelEncoder<B: Backend> {
         &mut self,
         _a: B::View<'_>,
         _b: B::View<'_>,
+        _bias: Option<B::View<'_>>,
+        _c: B::View<'_>,
+        _desc: GemmDescriptor,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Optional backend fast path for recording a hardware scaled FP8 Tensor Core GEMM
+    /// (`CUDA_R_8F_E4M3` / `CUDA_R_8F_E5M2` via `cuBLASLt`) directly into the active command list.
+    ///
+    /// `a_scale` and `b_scale` are single-element device FP32 dequantization scale pointers
+    /// (`real_val = fp8_val * scale`). Returns `Ok(true)` when recorded or `Ok(false)` when
+    /// unsupported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on invalid buffer bounds or command encoding failure.
+    #[allow(clippy::too_many_arguments)]
+    fn try_encode_fp8_gemm(
+        &mut self,
+        _a: B::View<'_>,
+        _b: B::View<'_>,
+        _a_scale: B::View<'_>,
+        _b_scale: B::View<'_>,
         _bias: Option<B::View<'_>>,
         _c: B::View<'_>,
         _desc: GemmDescriptor,

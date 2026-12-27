@@ -36,6 +36,107 @@ const MAX_GRAPH_LAUNCHES: usize = 1_200;
 const GRAPH_CAPACITY: usize = 128;
 /// Batch signatures remembered after one sighting.
 const SEEN_CAPACITY: usize = 256;
+/// Maximum total ops (kernel launches + cuBLASLt GEMMs) eligible for stream-captured CUDA graphs.
+const MAX_STREAM_GRAPH_OPS: usize = 16_384;
+/// Maximum cached stream-captured executable graphs (LRU evicted).
+const STREAM_GRAPH_CAPACITY: usize = 16;
+
+/// Exact fingerprint of one recorded `cuBLASLt` op for stream-captured graph equality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct BlasOpKey {
+    pub(crate) launch_index: usize,
+    pub(crate) a_ptr: u64,
+    pub(crate) b_ptr: u64,
+    pub(crate) a_scale_ptr: u64,
+    pub(crate) b_scale_ptr: u64,
+    pub(crate) bias_ptr: u64,
+    pub(crate) c_ptr: u64,
+    pub(crate) layout_tag: u8,
+    pub(crate) in_dt_tag: u8,
+    pub(crate) out_dt_tag: u8,
+    pub(crate) m: usize,
+    pub(crate) n: usize,
+    pub(crate) k: usize,
+    pub(crate) alpha_bits: u32,
+    pub(crate) beta_bits: u32,
+}
+
+/// Exact immutable snapshot of a batch containing `cuBLASLt` ops (or > `MAX_GRAPH_LAUNCHES`
+/// launches) eligible for `cuStreamBeginCapture` graph replay.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StreamBatchKey {
+    pub(crate) hash: u64,
+    pub(crate) launches: Vec<Launch>,
+    pub(crate) param_offsets: Vec<usize>,
+    pub(crate) args: Vec<u64>,
+    pub(crate) blas_ops: Vec<BlasOpKey>,
+}
+
+impl StreamBatchKey {
+    pub(crate) fn compute_hash(
+        launches: &[Launch],
+        param_offsets: &[usize],
+        args: &[u64],
+        blas_ops: &[BlasOpKey],
+    ) -> u64 {
+        let mut h = DefaultHasher::new();
+        launches.len().hash(&mut h);
+        param_offsets.hash(&mut h);
+        args.hash(&mut h);
+        for l in launches {
+            (l.function as usize, l.grid, l.block, l.params.clone()).hash(&mut h);
+        }
+        blas_ops.hash(&mut h);
+        h.finish()
+    }
+
+    pub(crate) fn matches(
+        &self,
+        hash: u64,
+        launches: &[Launch],
+        param_offsets: &[usize],
+        args: &[u64],
+        blas_ops: &[BlasOpKey],
+    ) -> bool {
+        self.hash == hash
+            && self.launches == launches
+            && self.param_offsets == param_offsets
+            && self.args == args
+            && self.blas_ops == blas_ops
+    }
+}
+
+/// Decision returned by [`GraphCache::prepare_stream_graph`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamGraphAction {
+    /// Already replayed on the stream via `cuGraphLaunch`.
+    Replayed,
+    /// Second exact sighting: caller should wrap eager execution in `cuStreamBeginCapture`.
+    CaptureNow,
+    /// Issue launches eagerly on the stream.
+    RunEager,
+}
+
+struct CachedStreamGraph {
+    key: StreamBatchKey,
+    graph: sys::CUgraph,
+    exec: sys::CUgraphExec,
+}
+
+impl Drop for CachedStreamGraph {
+    fn drop(&mut self) {
+        // SAFETY: Both handles are owned by this entry and destroyed exactly once.
+        #[allow(unsafe_code)]
+        unsafe {
+            if !self.exec.is_null() {
+                let _ = result::graph::exec_destroy(self.exec);
+            }
+            if !self.graph.is_null() {
+                let _ = result::graph::destroy(self.graph);
+            }
+        }
+    }
+}
 
 /// DAG synchronization event placed between recorded launches (`clade:RFC-129` M1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -364,9 +465,13 @@ impl Drop for CachedGraph {
 pub(crate) struct GraphCache {
     ctx: Arc<DriverContext>,
     enabled: bool,
+    stream_capture_enabled: bool,
     seen: VecDeque<u64>,
     /// Least recently used first.
     entries: Vec<CachedGraph>,
+    stream_seen: VecDeque<u64>,
+    stream_blocked: VecDeque<u64>,
+    stream_entries: Vec<CachedStreamGraph>,
 }
 
 // SAFETY: the raw driver handles are only used while the cache is borrowed exclusively (it lives
@@ -386,11 +491,107 @@ impl fmt::Debug for GraphCache {
 
 impl GraphCache {
     pub(crate) fn new(ctx: Arc<DriverContext>, enabled: bool) -> Self {
+        let stream_capture_enabled = enabled
+            && std::env::var("TENSA_CUDA_GRAPH_CAPTURE")
+                .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
         Self {
             ctx,
             enabled,
+            stream_capture_enabled,
             seen: VecDeque::with_capacity(SEEN_CAPACITY),
             entries: Vec::with_capacity(GRAPH_CAPACITY),
+            stream_seen: VecDeque::with_capacity(64),
+            stream_blocked: VecDeque::with_capacity(32),
+            stream_entries: Vec::with_capacity(STREAM_GRAPH_CAPACITY),
+        }
+    }
+
+    /// Checks whether a batch containing `cuBLASLt` ops (or > `MAX_GRAPH_LAUNCHES` launches)
+    /// matches a cached stream-captured graph and replays it, or requests capture on the 2nd
+    /// exact sighting.
+    pub(crate) fn prepare_stream_graph(
+        &mut self,
+        hash: u64,
+        launches: &[Launch],
+        param_offsets: &[usize],
+        args: &[u64],
+        blas_ops: &[BlasOpKey],
+        stream: sys::CUstream,
+    ) -> Result<StreamGraphAction> {
+        let total_ops = launches.len().saturating_add(blas_ops.len());
+        if !self.stream_capture_enabled
+            || !(MIN_GRAPH_LAUNCHES..=MAX_STREAM_GRAPH_OPS).contains(&total_ops)
+            || self.stream_blocked.contains(&hash)
+        {
+            return Ok(StreamGraphAction::RunEager);
+        }
+        if let Some(index) = self
+            .stream_entries
+            .iter()
+            .rposition(|e| e.key.matches(hash, launches, param_offsets, args, blas_ops))
+        {
+            let entry = self.stream_entries.remove(index);
+            // SAFETY: `entry.exec` is live and `stream` belongs to its context.
+            #[allow(unsafe_code)]
+            let res = unsafe { result::graph::launch(entry.exec, stream) }
+                .map_err(driver("cuGraphLaunch"));
+            self.stream_entries.push(entry);
+            res?;
+            return Ok(StreamGraphAction::Replayed);
+        }
+        if let Some(pos) = self.stream_seen.iter().position(|&h| h == hash) {
+            self.stream_seen.remove(pos);
+            return Ok(StreamGraphAction::CaptureNow);
+        }
+        if self.stream_seen.len() >= 64 {
+            self.stream_seen.pop_front();
+        }
+        self.stream_seen.push_back(hash);
+        Ok(StreamGraphAction::RunEager)
+    }
+
+    /// Instantiates a newly captured `CUgraph`, launches it on `stream`, and stores it in the LRU.
+    pub(crate) fn register_and_launch_stream_graph(
+        &mut self,
+        key: StreamBatchKey,
+        graph: sys::CUgraph,
+        stream: sys::CUstream,
+    ) -> Result<()> {
+        // SAFETY: `graph` is a valid captured CUDA graph owned by the caller.
+        #[allow(unsafe_code)]
+        let exec =
+            match unsafe { result::graph::instantiate(graph, sys::CUgraphInstantiate_flags(0)) } {
+                Ok(e) => e,
+                Err(err) => {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = result::graph::destroy(graph);
+                    }
+                    return Err(driver("cuGraphInstantiate")(err));
+                }
+            };
+        let entry = CachedStreamGraph { key, graph, exec };
+        // SAFETY: `entry.exec` is newly instantiated and `stream` belongs to the active context.
+        #[allow(unsafe_code)]
+        unsafe { result::graph::launch(entry.exec, stream) }.map_err(driver("cuGraphLaunch"))?;
+        if self.stream_entries.len() >= STREAM_GRAPH_CAPACITY {
+            drop(self.stream_entries.remove(0));
+        }
+        tracing::debug!(
+            ops = entry.key.launches.len() + entry.key.blas_ops.len(),
+            graphs = self.stream_entries.len() + 1,
+            "instantiated stream-captured CUDA graph"
+        );
+        self.stream_entries.push(entry);
+        Ok(())
+    }
+
+    pub(crate) fn block_stream_graph(&mut self, hash: u64) {
+        if self.stream_blocked.len() >= 32 {
+            self.stream_blocked.pop_front();
+        }
+        if !self.stream_blocked.contains(&hash) {
+            self.stream_blocked.push_back(hash);
         }
     }
 
@@ -452,7 +653,7 @@ impl GraphCache {
 
 impl Drop for GraphCache {
     fn drop(&mut self) {
-        if !self.entries.is_empty() {
+        if !self.entries.is_empty() || !self.stream_entries.is_empty() {
             // The entries are destroyed right after this; a failed bind leaves nothing better to
             // do.
             let _ = self.ctx.bind_to_thread();

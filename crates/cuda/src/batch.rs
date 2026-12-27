@@ -33,7 +33,7 @@ use crate::{
     buffer::{Allocation, CudaView},
     context::{CudaContext, CudaKernel},
     cublaslt::CublasLtFp8,
-    graph::{DagEvent, GraphCache, Launch, Recorded},
+    graph::{BlasOpKey, DagEvent, GraphCache, Launch, Recorded, StreamBatchKey, StreamGraphAction},
 };
 
 /// Minimum MACs (`M * N * K`) above which CUDA `CommandBatch::try_encode_gemm` routes to
@@ -49,6 +49,8 @@ struct RecordedCublasLt {
     launch_index: usize,
     a_ptr: sys::CUdeviceptr,
     b_ptr: sys::CUdeviceptr,
+    a_scale_ptr: Option<sys::CUdeviceptr>,
+    b_scale_ptr: Option<sys::CUdeviceptr>,
     bias_ptr: Option<sys::CUdeviceptr>,
     c_ptr: sys::CUdeviceptr,
     desc: GemmDescriptor,
@@ -392,6 +394,124 @@ impl CommandBatch {
                 return Ok(());
             }
         }
+        let mut capture_state: Option<(u64, Vec<BlasOpKey>)> = None;
+        if !prof {
+            let blas_keys: Vec<BlasOpKey> = self
+                .storage
+                .cublaslt_ops
+                .iter()
+                .map(|op| BlasOpKey {
+                    launch_index: op.launch_index,
+                    a_ptr: op.a_ptr,
+                    b_ptr: op.b_ptr,
+                    a_scale_ptr: op.a_scale_ptr.unwrap_or(0),
+                    b_scale_ptr: op.b_scale_ptr.unwrap_or(0),
+                    bias_ptr: op.bias_ptr.unwrap_or(0),
+                    c_ptr: op.c_ptr,
+                    layout_tag: match op.desc.layout {
+                        GemmLayout::Nt => 0,
+                        GemmLayout::Nn => 1,
+                        GemmLayout::Tn => 2,
+                    },
+                    in_dt_tag: op.desc.in_dtype as u8,
+                    out_dt_tag: op.desc.out_dtype as u8,
+                    m: op.desc.m,
+                    n: op.desc.n,
+                    k: op.desc.k,
+                    alpha_bits: op.desc.alpha.to_bits(),
+                    beta_bits: op.desc.beta.to_bits(),
+                })
+                .collect();
+            let hash = StreamBatchKey::compute_hash(
+                &self.storage.launches,
+                &self.storage.param_offsets,
+                &self.storage.args,
+                &blas_keys,
+            );
+            let action = self
+                .graphs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .prepare_stream_graph(
+                    hash,
+                    &self.storage.launches,
+                    &self.storage.param_offsets,
+                    &self.storage.args,
+                    &blas_keys,
+                    stream,
+                )?;
+            match action {
+                StreamGraphAction::Replayed => return Ok(()),
+                StreamGraphAction::CaptureNow => {
+                    // SAFETY: `stream` belongs to the bound CUDA context; thread-local capture
+                    // isolates other host threads while recording kernels + cuBLASLt calls.
+                    #[allow(unsafe_code)]
+                    let begin_ok = unsafe {
+                        sys::cuStreamBeginCapture_v2(
+                            stream,
+                            sys::CUstreamCaptureMode::CU_STREAM_CAPTURE_MODE_THREAD_LOCAL,
+                        )
+                    }
+                    .result()
+                    .is_ok();
+                    if begin_ok {
+                        capture_state = Some((hash, blas_keys));
+                    } else {
+                        self.graphs
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .block_stream_graph(hash);
+                    }
+                }
+                StreamGraphAction::RunEager => {}
+            }
+        }
+        let issue_res = self.submit_eager(stream, prof);
+        if let Some((hash, blas_keys)) = capture_state {
+            let mut captured: sys::CUgraph = ptr::null_mut();
+            // SAFETY: `cuStreamBeginCapture_v2` succeeded on `stream`; always end capture so the
+            // stream never stays stuck in capture mode even if `submit_eager` returned an error.
+            #[allow(unsafe_code)]
+            let end_res = unsafe { sys::cuStreamEndCapture(stream, &raw mut captured) }.result();
+            if issue_res.is_ok() && end_res.is_ok() && !captured.is_null() {
+                let key = StreamBatchKey {
+                    hash,
+                    launches: self.storage.launches.clone(),
+                    param_offsets: self.storage.param_offsets.clone(),
+                    args: self.storage.args.clone(),
+                    blas_ops: blas_keys,
+                };
+                let reg_res = self
+                    .graphs
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .register_and_launch_stream_graph(key, captured, stream);
+                if let Err(err) = reg_res {
+                    tracing::warn!(%err, "stream-captured CUDA graph launch failed; falling back to eager");
+                    self.graphs
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .block_stream_graph(hash);
+                    return self.submit_eager(stream, prof);
+                }
+                return Ok(());
+            }
+            if !captured.is_null() {
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = result::graph::destroy(captured);
+                }
+            }
+            self.graphs
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .block_stream_graph(hash);
+            return self.submit_eager(stream, prof);
+        }
+        issue_res
+    }
+
+    fn submit_eager(&mut self, stream: sys::CUstream, prof: bool) -> Result<()> {
         let base = self.storage.args.as_mut_ptr();
         let mut stack_params = [ptr::null_mut::<c_void>(); 32];
         let mut heap_params: Vec<*mut c_void> = Vec::new();
@@ -432,6 +552,8 @@ impl CommandBatch {
                         &self.stream,
                         op.a_ptr,
                         op.b_ptr,
+                        op.a_scale_ptr,
+                        op.b_scale_ptr,
                         op.bias_ptr,
                         op.c_ptr,
                         op.desc,
@@ -718,7 +840,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
         if !dtype_ok {
             return Ok(false);
         }
-        if bias.is_some() && (desc.layout != GemmLayout::Nt || desc.beta != 0.0) {
+        if bias.is_some() && desc.layout != GemmLayout::Nt {
             return Ok(false);
         }
 
@@ -753,7 +875,7 @@ impl KernelEncoder<CudaContext> for CommandBatch {
                 BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
             })?;
             if guard.is_none() {
-                match CublasLtFp8::try_new()? {
+                match CublasLtFp8::try_new(self.compute_capability)? {
                     Some(h) => *guard = Some(h),
                     None => return Ok(false),
                 }
@@ -773,6 +895,90 @@ impl KernelEncoder<CudaContext> for CommandBatch {
             launch_index,
             a_ptr: a.device_ptr(),
             b_ptr: b.device_ptr(),
+            a_scale_ptr: None,
+            b_scale_ptr: None,
+            bias_ptr: bias.map(|bv| bv.device_ptr()),
+            c_ptr: c.device_ptr(),
+            desc,
+        });
+        self.dispatch_count = self.dispatch_count.saturating_add(1);
+        Ok(true)
+    }
+
+    fn try_encode_fp8_gemm(
+        &mut self,
+        a: CudaView<'_>,
+        b: CudaView<'_>,
+        a_scale: CudaView<'_>,
+        b_scale: CudaView<'_>,
+        bias: Option<CudaView<'_>>,
+        c: CudaView<'_>,
+        desc: GemmDescriptor,
+    ) -> Result<bool> {
+        if !self.cublaslt_enabled
+            || self.compute_capability < (8, 9)
+            || desc.layout != GemmLayout::Nt
+            || desc.m < 16
+            || desc.n < 16
+            || desc.k < 16
+            || !desc.m.is_multiple_of(16)
+            || !desc.n.is_multiple_of(16)
+            || !desc.k.is_multiple_of(16)
+            || !matches!(desc.in_dtype, DType::F8E4M3 | DType::F8E5M2)
+            || !matches!(desc.out_dtype, DType::BF16 | DType::F32)
+        {
+            return Ok(false);
+        }
+        let macs = (desc.m as u64)
+            .saturating_mul(desc.n as u64)
+            .saturating_mul(desc.k as u64);
+        if macs < CUBLASLT_MIN_MACS {
+            return Ok(false);
+        }
+        let out_b = desc.out_dtype.byte_size();
+        if a.len_bytes() < desc.m.saturating_mul(desc.k)
+            || b.len_bytes() < desc.n.saturating_mul(desc.k)
+            || c.len_bytes() < desc.m.saturating_mul(desc.n).saturating_mul(out_b)
+            || a_scale.len_bytes() < 4
+            || b_scale.len_bytes() < 4
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: "CommandBatch::try_encode_fp8_gemm",
+                reason: format!("buffer too small for FP8 GEMM {desc:?}"),
+            });
+        }
+        self.stream
+            .context()
+            .bind_to_thread()
+            .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
+        {
+            let mut guard = self.cublaslt.lock().map_err(|_| {
+                BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
+            })?;
+            if guard.is_none() {
+                match CublasLtFp8::try_new(self.compute_capability)? {
+                    Some(h) => *guard = Some(h),
+                    None => return Ok(false),
+                }
+            }
+        }
+        if self.retain {
+            self.keep_alive.push(Arc::clone(a.allocation()));
+            self.keep_alive.push(Arc::clone(b.allocation()));
+            self.keep_alive.push(Arc::clone(a_scale.allocation()));
+            self.keep_alive.push(Arc::clone(b_scale.allocation()));
+            self.keep_alive.push(Arc::clone(c.allocation()));
+            if let Some(bv) = bias {
+                self.keep_alive.push(Arc::clone(bv.allocation()));
+            }
+        }
+        let launch_index = self.storage.launches.len();
+        self.storage.cublaslt_ops.push(RecordedCublasLt {
+            launch_index,
+            a_ptr: a.device_ptr(),
+            b_ptr: b.device_ptr(),
+            a_scale_ptr: Some(a_scale.device_ptr()),
+            b_scale_ptr: Some(b_scale.device_ptr()),
             bias_ptr: bias.map(|bv| bv.device_ptr()),
             c_ptr: c.device_ptr(),
             desc,
