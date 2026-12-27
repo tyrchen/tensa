@@ -801,6 +801,125 @@ fn cwe22_rejects_index_traversal_inside_hf_cache_layout() -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// Component subdirectories inside an HF snapshot (e.g. `snapshots/<rev>/transformer`) still
+/// resolve symlinks into `<repo>/blobs` and `<hub>/blobs`.
+#[cfg(unix)]
+#[test]
+fn hf_cache_component_subdir_loads_through_blobs_symlinks() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let hub = TempDir::new()?;
+    let (blobs, snapshot) = hf_repo_layout(hub.path())?;
+    let component = snapshot.join("transformer");
+    fs::create_dir_all(&component)?;
+    write_valid_safetensors(&blobs.join("abc123"), "w", &[7.0])?;
+    symlink("../../../blobs/abc123", component.join("model.safetensors"))?;
+
+    let repo = SafetensorsRepo::open(&component)?;
+    assert_eq!(repo.load_f32_vec("w")?, vec![7.0]);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cwe22_rejects_escaping_symlink_to_existing_valid_safetensors() -> Result<(), Box<dyn Error>> {
+    use std::os::unix::fs::symlink;
+
+    let outside = TempDir::new()?;
+    let model_dir = TempDir::new()?;
+    let secret = outside.path().join("outside_valid.safetensors");
+    write_valid_safetensors(&secret, "secret", &[9.0, 8.0, 7.0])?;
+
+    // Single-file escaping symlink must be rejected.
+    let single = model_dir.path().join("model.safetensors");
+    symlink(&secret, &single)?;
+    assert!(
+        matches!(
+            SafetensorsRepo::open(model_dir.path()),
+            Err(BackendError::InvalidArgs { .. })
+        ),
+        "single-file escaping symlink must be rejected"
+    );
+    fs::remove_file(&single)?;
+
+    // Sharded escaping symlink must be rejected.
+    let link = model_dir.path().join("evil_link.safetensors");
+    symlink(&secret, &link)?;
+    write_index_json(model_dir.path(), &[("secret", "evil_link.safetensors")])?;
+    assert!(
+        matches!(
+            SafetensorsRepo::open(model_dir.path()),
+            Err(BackendError::InvalidArgs { .. })
+        ),
+        "sharded escaping symlink must be rejected"
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn cwe22_rejects_chained_escaping_symlink_and_untrusted_hf_siblings() -> Result<(), Box<dyn Error>>
+{
+    use std::os::unix::fs::symlink;
+
+    // 1. Chained escaping symlink outside a plain model_dir.
+    let outside = TempDir::new()?;
+    let model_dir = TempDir::new()?;
+    let secret = outside.path().join("target.safetensors");
+    write_valid_safetensors(&secret, "t", &[42.0])?;
+
+    let hop1 = model_dir.path().join("hop1.safetensors");
+    let hop2 = model_dir.path().join("hop2.safetensors");
+    symlink(&secret, &hop1)?;
+    symlink(&hop1, &hop2)?;
+    write_index_json(model_dir.path(), &[("t", "hop2.safetensors")])?;
+    assert!(matches!(
+        SafetensorsRepo::open(model_dir.path()),
+        Err(BackendError::InvalidArgs { .. })
+    ));
+
+    // 2. Inside an HF snapshot, symlinks to sibling directories other than `blobs/` (or another
+    //    repo's `blobs/`) and escaping index symlinks must be rejected.
+    let hub = TempDir::new()?;
+    let (_, snapshot) = hf_repo_layout(hub.path())?;
+    let evil_dir = hub.path().join("models--org--repo/evil");
+    let other_repo_blobs = hub.path().join("models--other--secret/blobs");
+    fs::create_dir_all(&evil_dir)?;
+    fs::create_dir_all(&other_repo_blobs)?;
+    write_valid_safetensors(&evil_dir.join("not_a_blob"), "w", &[1.0])?;
+    write_valid_safetensors(&other_repo_blobs.join("secret_blob"), "w", &[2.0])?;
+
+    for bad_target in [
+        "../../evil/not_a_blob",
+        "../../../models--other--secret/blobs/secret_blob",
+    ] {
+        let link = snapshot.join("model.safetensors");
+        symlink(bad_target, &link)?;
+        assert!(
+            matches!(
+                SafetensorsRepo::open(&snapshot),
+                Err(BackendError::InvalidArgs { .. })
+            ),
+            "untrusted HF symlink `{bad_target}` must be rejected"
+        );
+        fs::remove_file(&link)?;
+    }
+
+    write_index_json(&evil_dir, &[("w", "s-1.safetensors")])?;
+    symlink(
+        "../../evil/model.safetensors.index.json",
+        snapshot.join("model.safetensors.index.json"),
+    )?;
+    assert!(
+        matches!(
+            SafetensorsRepo::open(&snapshot),
+            Err(BackendError::InvalidArgs { .. })
+        ),
+        "escaping index.json symlink must be rejected"
+    );
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn cwe22_accepts_valid_symlink_pointing_inside_model_dir() -> Result<(), Box<dyn Error>> {

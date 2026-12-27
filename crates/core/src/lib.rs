@@ -45,4 +45,4 @@ pub use types::{
     StepCount, TrainPhase, WeightDecay,
 };
 pub use weight_arena::{ArenaWeightSpan, UnifiedArenaBuilder};
-pub use weights::{SafetensorsRepo, ShardTensorMeta};
+pub use weights::{SafetensorsRepo, ShardTensorMeta, allowed_checkpoint_roots};

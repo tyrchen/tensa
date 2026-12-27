@@ -513,9 +513,19 @@ impl TrainedHead {
     /// Returns [`StrandsDeciderError`] on tampered checksum, prompt drift, or invalid shapes.
     #[allow(clippy::disallowed_methods)]
     pub fn load_bundle(dir: &Path, expected_prompt_sha256: Option<&str>) -> Result<Self> {
+        let allowed_roots = tensa_core::allowed_checkpoint_roots(dir)?;
         let manifest_path = dir.join("manifest.json");
+        let canonical_manifest = std::fs::canonicalize(&manifest_path)?;
+        if !allowed_roots
+            .iter()
+            .any(|root| canonical_manifest.starts_with(root))
+        {
+            return Err(StrandsDeciderError::Config(
+                "manifest.json resolves outside allowed checkpoint roots".to_owned(),
+            ));
+        }
         let manifest_bytes = read_bounded(
-            &manifest_path,
+            &canonical_manifest,
             MAX_JSON_BYTES,
             "head manifest exceeds 16 MiB safety cap",
         )?;
@@ -552,8 +562,18 @@ impl TrainedHead {
             )));
         }
         let weights_path = dir.join(&manifest.weights_file);
+        let canonical_weights = std::fs::canonicalize(&weights_path)?;
+        if !allowed_roots
+            .iter()
+            .any(|root| canonical_weights.starts_with(root))
+        {
+            return Err(StrandsDeciderError::Config(format!(
+                "weights_file `{}` resolves outside allowed checkpoint roots",
+                manifest.weights_file
+            )));
+        }
         let weights_bytes = read_bounded(
-            &weights_path,
+            &canonical_weights,
             MAX_WEIGHT_BYTES,
             "head weights exceed 64 MiB safety cap",
         )?;

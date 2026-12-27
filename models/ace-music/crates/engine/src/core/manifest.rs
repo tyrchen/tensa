@@ -109,17 +109,14 @@ pub struct ModelManifest {
     pub loop_depth: LoopDepth,
 }
 
-/// Joins relative path `rel` under `model_root` and canonicalizes the result, rejecting absolute
-/// paths, NUL bytes, and `..` traversal components in `rel`.
-///
-/// Symlinks below `model_root` are followed wherever they lead, as in
-/// `tensa_core::SafetensorsRepo::open`: the caller chose that directory, and the Hugging Face Hub
-/// cache stores snapshot files as links into blob stores outside the snapshot. This function does
-/// **not** sandbox or restrict resolved symlink targets to `model_root`.
+/// Safely joins relative path `rel` under `allowed_root` and canonicalizes the result, rejecting
+/// absolute paths, NUL bytes, `..` traversal components, and symlinks resolving outside
+/// [`tensa_core::allowed_checkpoint_roots`] (`allowed_root` itself plus the repository-local
+/// `<repo>/blobs` and shared `<hub>/blobs` directories for Hugging Face Hub snapshots).
 ///
 /// # Errors
 /// Returns [`CoreError::InvalidPath`] or [`CoreError::Io`].
-pub fn safe_join_canonical(model_root: &Path, rel: &Path) -> CoreResult<PathBuf> {
+pub fn safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<PathBuf> {
     if rel.is_absolute() {
         return Err(CoreError::InvalidPath {
             path: rel.to_path_buf(),
@@ -144,19 +141,28 @@ pub fn safe_join_canonical(model_root: &Path, rel: &Path) -> CoreResult<PathBuf>
         }
     }
 
-    let root_canon = fs::canonicalize(model_root).map_err(|source| CoreError::Io {
-        path: model_root.to_path_buf(),
-        source,
-    })?;
+    let allowed_roots =
+        tensa_core::allowed_checkpoint_roots(allowed_root).map_err(|source| CoreError::Io {
+            path: allowed_root.to_path_buf(),
+            source,
+        })?;
+    let root_canon = allowed_roots.first().map_or(allowed_root, PathBuf::as_path);
     let candidate = root_canon.join(rel);
-    fs::canonicalize(&candidate).map_err(|source| CoreError::Io {
+    let canon = fs::canonicalize(&candidate).map_err(|source| CoreError::Io {
         path: candidate,
         source,
-    })
+    })?;
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        return Err(CoreError::InvalidPath {
+            path: rel.to_path_buf(),
+            reason: "resolved symlink escapes allowed checkpoint roots".to_owned(),
+        });
+    }
+    Ok(canon)
 }
 
-fn optional_safe_join_canonical(model_root: &Path, rel: &Path) -> CoreResult<Option<PathBuf>> {
-    match safe_join_canonical(model_root, rel) {
+fn optional_safe_join_canonical(allowed_root: &Path, rel: &Path) -> CoreResult<Option<PathBuf>> {
+    match safe_join_canonical(allowed_root, rel) {
         Ok(p) => Ok(Some(p)),
         Err(CoreError::Io { ref source, .. }) if source.kind() == ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
@@ -195,7 +201,8 @@ impl ModelManifest {
     /// can quantize BF16 weights on load.
     ///
     /// # Errors
-    /// Returns [`CoreError`] if required config/weight files are missing, malformed, or unreadable.
+    /// Returns [`CoreError`] if required config/weight files are missing, malformed, or escape
+    /// allowed checkpoint roots.
     pub fn load(
         root: &Path,
         preferred_precision: WeightPrecision,
@@ -374,6 +381,26 @@ mod tests {
             assert!(matches!(err, Err(CoreError::InvalidPath { .. })));
             let err_abs = safe_join_canonical(dir.path(), Path::new("/etc/passwd"));
             assert!(matches!(err_abs, Err(CoreError::InvalidPath { .. })));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_should_reject_symlink_escaping_model_root() {
+        let root = tempdir();
+        let outside = tempdir();
+        assert!(root.is_ok() && outside.is_ok());
+        if let (Ok(root), Ok(outside)) = (root, outside) {
+            assert!(create_mock_model_tree(root.path()).is_ok());
+            let secret = outside.path().join("outside.safetensors");
+            assert!(fs::write(&secret, b"outside").is_ok());
+            assert!(fs::create_dir_all(root.path().join("drafter")).is_ok());
+            assert!(
+                std::os::unix::fs::symlink(&secret, root.path().join("drafter/model.safetensors"))
+                    .is_ok()
+            );
+            let err = ModelManifest::load(root.path(), WeightPrecision::Int4, LoopDepth::Two);
+            assert!(matches!(err, Err(CoreError::InvalidPath { .. })));
         }
     }
 
