@@ -19,9 +19,10 @@ use tensa_core::{
 use tensa_metal::MetalContext;
 use tensa_ops::{
     KvHadamardParams, KvRotQuant4bParams, Mamba2ConvParams, Mamba2NormParams, Mamba2SsmParams,
-    MoeSigmoidRouterParams, NVFP_MOE_TILE_BYTES, NopeAttnParams, NopeKvAppendParams,
-    Relu2MoeParams, SharedKvRotOps, SharedMamba2Ops, SharedMoeRouterOps, SharedNopeAttnOps,
-    SharedNvfpOps, SharedRelu2MoeOps, kv_rot_4b_group_size, metal::SharedOpsLibrary,
+    MoeFusedRouterParams, MoeSigmoidRouterParams, NVFP_MOE_TILE_BYTES, NopeAttnParams,
+    NopeKvAppendParams, Relu2MoeParams, SharedKvRotOps, SharedMamba2Ops, SharedMoeRouterOps,
+    SharedNopeAttnOps, SharedNvfpOps, SharedRelu2MoeOps, kv_rot_4b_group_size,
+    metal::SharedOpsLibrary,
 };
 
 struct Rng(u64);
@@ -513,6 +514,78 @@ fn test_moe_sigmoid_bias_router_warp_and_grouped_metal_parity() {
                 assert!((gpu_w[tok * k + j] - exp_w).abs() < 1e-5);
             }
         }
+    }
+
+    // Fused single-dispatch BF16 Linear + Sigmoid-Bias Top-K router parity (Cascade-3 E=128, K=6)
+    let d = 256usize;
+    let e = 128usize;
+    let k = 6usize;
+    let scale = 2.5f32;
+    let x_bytes = f32_to_bf16_bytes(&rng.vec(d, 0.4));
+    let w_bytes = f32_to_bf16_bytes(&rng.vec(e * d, 0.2));
+    let bias = rng.vec(e, 0.05);
+    let x_f32 = bf16_bytes_to_f32(&x_bytes);
+    let w_f32 = bf16_bytes_to_f32(&w_bytes);
+
+    let x_buf = ctx.device_buffer_from_slice(&x_bytes).expect("x");
+    let gw_buf = ctx.device_buffer_from_slice(&w_bytes).expect("gw");
+    let bias_buf = ctx
+        .device_buffer_from_slice(&f32_bytes(&bias))
+        .expect("bias");
+    let idx_buf = ctx
+        .alloc_zeroed_buffer(k * 4, Placement::Host)
+        .expect("idx");
+    let topw_buf = ctx
+        .alloc_zeroed_buffer(k * 4, Placement::Host)
+        .expect("topw");
+
+    let mut batch = ctx.begin_batch().expect("batch");
+    ops.linear_sigmoid_bias_topk_bf16(
+        &mut batch,
+        x_buf.view(),
+        gw_buf.view(),
+        Some(bias_buf.view()),
+        idx_buf.view(),
+        topw_buf.view(),
+        MoeFusedRouterParams {
+            num_tokens: 1,
+            hidden_dim: d as u32,
+            num_experts: e as u32,
+            top_k: k as u32,
+            n_group: 1,
+            topk_group: 1,
+            has_bias: 1,
+            norm_topk_prob: 1,
+            route_scale: scale,
+            norm_eps: 1e-20,
+            pad0: 0,
+            pad1: 0,
+        },
+    )
+    .expect("fused router");
+    batch.commit_and_wait().expect("wait");
+
+    let gpu_idx = read_u32::<MetalContext>(&idx_buf);
+    let gpu_w = read_f32::<MetalContext>(&topw_buf);
+    let mut scores = vec![0.0f32; e];
+    let mut choice = vec![0.0f32; e];
+    for ei in 0..e {
+        let dot: f32 = (0..d).map(|j| x_f32[j] * w_f32[ei * d + j]).sum();
+        let s = sigmoid(dot);
+        scores[ei] = s;
+        choice[ei] = s + bias[ei];
+    }
+    let mut ranked: Vec<(usize, f32)> = choice.into_iter().enumerate().collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let w_sum: f32 = ranked.iter().take(k).map(|&(ei, _)| scores[ei]).sum();
+    for j in 0..k {
+        assert_eq!(gpu_idx[j] as usize, ranked[j].0);
+        let exp_w = scores[ranked[j].0] * scale / (w_sum + 1e-20);
+        assert!(
+            (gpu_w[j] - exp_w).abs() < 1e-4,
+            "fused router weight mismatch at k={j}: gpu={} vs ref={exp_w}",
+            gpu_w[j]
+        );
     }
 }
 

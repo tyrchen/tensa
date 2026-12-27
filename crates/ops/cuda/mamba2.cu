@@ -111,35 +111,68 @@ TENSA_KERNEL mamba2_ssm_step_f32(
     uint3 tgid = threadgroup_position_in_grid();
     uint lane = threadIdx.x & 31u;
     uint h = tgid.x;
-    uint p_idx = tgid.y;
-    if (h >= p.num_heads || p_idx >= p.d_head) return;
+    uint p0 = tgid.y * 4u;
+    if (h >= p.num_heads || p0 >= p.d_head) return;
 
+    uint p_cnt = (p.d_head - p0 < 4u) ? (p.d_head - p0) : 4u;
     uint d_inner = p.num_heads * p.d_head;
     uint g = h / (p.num_heads / p.n_groups);
 
     float dt_raw = bf16_to_f32(ProjIn[p.dt_off + h]);
     float dt = mamba2_clamp_f32(mamba2_softplus_f32(dt_raw + DtBias[h]), p.dt_min, p.dt_max);
     float da = expf(dt * (-expf(ALog[h])));
+    float d_val = DSkip[h];
 
-    float x_hp = bf16_to_f32(Xbc[h * p.d_head + p_idx]);
-    float dt_x = dt * x_hp;
+    uint x_base = h * p.d_head + p0;
+    float x0 = bf16_to_f32(Xbc[x_base]);
+    float x1 = (p_cnt > 1u) ? bf16_to_f32(Xbc[x_base + 1u]) : 0.0f;
+    float x2 = (p_cnt > 2u) ? bf16_to_f32(Xbc[x_base + 2u]) : 0.0f;
+    float x3 = (p_cnt > 3u) ? bf16_to_f32(Xbc[x_base + 3u]) : 0.0f;
+    float dtx0 = dt * x0;
+    float dtx1 = dt * x1;
+    float dtx2 = dt * x2;
+    float dtx3 = dt * x3;
 
     uint b_base = d_inner + g * p.n_state;
     uint c_base = d_inner + (p.n_groups + g) * p.n_state;
-    float* st = SsmState + (static_cast<ulong>(h) * p.d_head + p_idx) * p.n_state;
+    float* st0 = SsmState + (static_cast<ulong>(h) * p.d_head + p0) * p.n_state;
 
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
     for (uint n = lane; n < p.n_state; n += 32u) {
         float bv = bf16_to_f32(Xbc[b_base + n]);
         float cv = bf16_to_f32(Xbc[c_base + n]);
-        float s = fmaf(st[n], da, dt_x * bv);
-        st[n] = s;
-        acc = fmaf(s, cv, acc);
+        float v0 = fmaf(st0[n], da, dtx0 * bv);
+        st0[n] = v0;
+        acc0 = fmaf(v0, cv, acc0);
+        if (p_cnt > 1u) {
+            float v1 = fmaf(st0[p.n_state + n], da, dtx1 * bv);
+            st0[p.n_state + n] = v1;
+            acc1 = fmaf(v1, cv, acc1);
+        }
+        if (p_cnt > 2u) {
+            float v2 = fmaf(st0[2ul * p.n_state + n], da, dtx2 * bv);
+            st0[2ul * p.n_state + n] = v2;
+            acc2 = fmaf(v2, cv, acc2);
+        }
+        if (p_cnt > 3u) {
+            float v3 = fmaf(st0[3ul * p.n_state + n], da, dtx3 * bv);
+            st0[3ul * p.n_state + n] = v3;
+            acc3 = fmaf(v3, cv, acc3);
+        }
     }
 
-    float y_val = simd_sum(acc);
+    float y0 = simd_sum(acc0);
+    float y1 = simd_sum(acc1);
+    float y2 = simd_sum(acc2);
+    float y3 = simd_sum(acc3);
     if (lane == 0u) {
-        YOut[h * p.d_head + p_idx] = fmaf(DSkip[h], x_hp, y_val);
+        YOut[x_base] = fmaf(d_val, x0, y0);
+        if (p_cnt > 1u) YOut[x_base + 1u] = fmaf(d_val, x1, y1);
+        if (p_cnt > 2u) YOut[x_base + 2u] = fmaf(d_val, x2, y2);
+        if (p_cnt > 3u) YOut[x_base + 3u] = fmaf(d_val, x3, y3);
     }
 }
 
@@ -345,25 +378,31 @@ TENSA_KERNEL mamba2_grouped_rmsnorm_gated_bf16(
     Mamba2NormParams p
 ) {
     uint3 tgid = threadgroup_position_in_grid();
-    uint lane = threadIdx.x & 31u;
+    uint tid = threadIdx.x;
+    uint sgitg = tid >> 5;
+    uint lane = tid & 31u;
     uint g = tgid.x;
     uint t = tgid.y;
     if (g >= p.n_groups || t >= p.num_tokens) return;
 
+    __shared__ float sg_sq[4];
     uint g_size = p.d_inner / p.n_groups;
     uint g0 = g * g_size;
     ulong y_base = static_cast<ulong>(t) * p.d_inner + g0;
     ulong z_base = static_cast<ulong>(t) * p.in_stride + g0;
 
     float sum_sq = 0.0f;
-    for (uint i = lane; i < g_size; i += 32u) {
+    for (uint i = tid; i < g_size; i += 128u) {
         float u = YIn[y_base + i] * mamba2_silu_f32(bf16_to_f32(ProjIn[z_base + i]));
         sum_sq = fmaf(u, u, sum_sq);
     }
-    float mean_sq = simd_sum(sum_sq) / static_cast<float>(g_size);
-    float rstd = rsqrtf(mean_sq + p.eps);
+    float w_sum = simd_sum(sum_sq);
+    if (lane == 0u) sg_sq[sgitg] = w_sum;
+    __syncthreads();
+    float tot_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+    float rstd = rsqrtf(tot_sq / static_cast<float>(g_size) + p.eps);
 
-    for (uint i = lane; i < g_size; i += 32u) {
+    for (uint i = tid; i < g_size; i += 128u) {
         float u = YIn[y_base + i] * mamba2_silu_f32(bf16_to_f32(ProjIn[z_base + i]));
         Out[y_base + i] = f32_to_bf16(u * rstd * Weight[g0 + i]);
     }

@@ -5,8 +5,8 @@ use std::time::Instant;
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
 use tensa_ops::{
-    MAMBA2_MAX_CHUNK_SIZE, Mamba2ConvParams, Mamba2NormParams, Mamba2SsmParams,
-    MoeSigmoidRouterParams,
+    MAMBA2_MAX_CHUNK_SIZE, MOE_ROUTER_MAX_EXPERTS, Mamba2ConvParams, Mamba2NormParams,
+    Mamba2SsmParams, MoeFusedRouterParams, MoeSigmoidRouterParams,
 };
 
 use crate::{
@@ -268,43 +268,71 @@ impl<B: Backend> NemotronEngine<B> {
                     let ts = Instant::now();
                     {
                         let mut enc = self.dev.begin_unretained_batch()?;
-                        self.ops.linear_bf16(
-                            &mut enc,
-                            norm_view,
-                            router.gate_w_bf16.view(),
-                            logits_bf16,
-                            t,
-                            d,
-                            e,
-                        )?;
-                        enc.barrier()?;
-                        self.ops
-                            .bf16_to_f32(&mut enc, logits_bf16, logits_f32, t * e)?;
-                        enc.barrier()?;
-                        self.ops.router.sigmoid_bias_topk_f32(
-                            &mut enc,
-                            logits_f32,
-                            router
-                                .e_score_correction_bias
-                                .as_ref()
-                                .map(DeviceBuffer::view),
-                            topk_idx,
-                            topk_w,
-                            MoeSigmoidRouterParams {
-                                num_tokens: t as u32,
-                                num_experts: e as u32,
-                                top_k: k as u32,
-                                n_group: self.cfg.n_group as u32,
-                                topk_group: self.cfg.topk_group as u32,
-                                has_bias: u32::from(router.e_score_correction_bias.is_some()),
-                                norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
-                                route_scale: self.cfg.routed_scaling_factor,
-                                norm_eps: 1e-20,
-                                pad0: 0,
-                                pad1: 0,
-                                pad2: 0,
-                            },
-                        )?;
+                        if t == 1 && e <= MOE_ROUTER_MAX_EXPERTS {
+                            self.ops.router.linear_sigmoid_bias_topk_bf16(
+                                &mut enc,
+                                norm_view,
+                                router.gate_w_bf16.view(),
+                                router
+                                    .e_score_correction_bias
+                                    .as_ref()
+                                    .map(DeviceBuffer::view),
+                                topk_idx,
+                                topk_w,
+                                MoeFusedRouterParams {
+                                    num_tokens: 1,
+                                    hidden_dim: d as u32,
+                                    num_experts: e as u32,
+                                    top_k: k as u32,
+                                    n_group: self.cfg.n_group as u32,
+                                    topk_group: self.cfg.topk_group as u32,
+                                    has_bias: u32::from(router.e_score_correction_bias.is_some()),
+                                    norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
+                                    route_scale: self.cfg.routed_scaling_factor,
+                                    norm_eps: 1e-20,
+                                    pad0: 0,
+                                    pad1: 0,
+                                },
+                            )?;
+                        } else {
+                            self.ops.linear_bf16(
+                                &mut enc,
+                                norm_view,
+                                router.gate_w_bf16.view(),
+                                logits_bf16,
+                                t,
+                                d,
+                                e,
+                            )?;
+                            enc.barrier()?;
+                            self.ops
+                                .bf16_to_f32(&mut enc, logits_bf16, logits_f32, t * e)?;
+                            enc.barrier()?;
+                            self.ops.router.sigmoid_bias_topk_f32(
+                                &mut enc,
+                                logits_f32,
+                                router
+                                    .e_score_correction_bias
+                                    .as_ref()
+                                    .map(DeviceBuffer::view),
+                                topk_idx,
+                                topk_w,
+                                MoeSigmoidRouterParams {
+                                    num_tokens: t as u32,
+                                    num_experts: e as u32,
+                                    top_k: k as u32,
+                                    n_group: self.cfg.n_group as u32,
+                                    topk_group: self.cfg.topk_group as u32,
+                                    has_bias: u32::from(router.e_score_correction_bias.is_some()),
+                                    norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
+                                    route_scale: self.cfg.routed_scaling_factor,
+                                    norm_eps: 1e-20,
+                                    pad0: 0,
+                                    pad1: 0,
+                                    pad2: 0,
+                                },
+                            )?;
+                        }
                         enc.commit_and_wait()?;
                     }
                     p.moe_router_ms += ts.elapsed().as_secs_f64() * 1000.0;

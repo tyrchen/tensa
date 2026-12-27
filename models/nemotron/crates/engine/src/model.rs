@@ -11,9 +11,9 @@ use std::{path::Path, sync::Arc};
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
 use tensa_ops::{
-    KvHadamardParams, KvRotQuant4bParams, MAMBA2_MAX_CHUNK_SIZE, Mamba2ConvParams,
-    Mamba2NormParams, Mamba2SsmParams, MoeSigmoidRouterParams, NopeAttnParams, NopeKvAppendParams,
-    kv_rot_4b_group_size,
+    KvHadamardParams, KvRotQuant4bParams, MAMBA2_MAX_CHUNK_SIZE, MOE_ROUTER_MAX_EXPERTS,
+    Mamba2ConvParams, Mamba2NormParams, Mamba2SsmParams, MoeFusedRouterParams,
+    MoeSigmoidRouterParams, NopeAttnParams, NopeKvAppendParams, kv_rot_4b_group_size,
 };
 
 use crate::{
@@ -639,6 +639,82 @@ impl<B: Backend> NemotronEngine<B> {
 
         let has_shared = self.cfg.n_shared_experts == 1;
         let i_sh = self.cfg.moe_shared_expert_intermediate_size;
+
+        if t == 1 && e <= MOE_ROUTER_MAX_EXPERTS {
+            // Decode fast path: single-dispatch fused BF16 router || shared_up (eliminates
+            // linear_bf16 + bf16_to_f32 + 2 barriers and overlaps shared_down with routed_up!).
+            let fp = MoeFusedRouterParams {
+                num_tokens: 1,
+                hidden_dim: d as u32,
+                num_experts: e as u32,
+                top_k: k as u32,
+                n_group: self.cfg.n_group as u32,
+                topk_group: self.cfg.topk_group as u32,
+                has_bias: u32::from(router.e_score_correction_bias.is_some()),
+                norm_topk_prob: u32::from(self.cfg.norm_topk_prob),
+                route_scale: self.cfg.routed_scaling_factor,
+                norm_eps: 1e-20,
+                pad0: 0,
+                pad1: 0,
+            };
+            self.ops.router.linear_sigmoid_bias_topk_bf16(
+                enc,
+                norm_bf16,
+                router.gate_w_bf16.view(),
+                router
+                    .e_score_correction_bias
+                    .as_ref()
+                    .map(DeviceBuffer::view),
+                topk_idx,
+                topk_w,
+                fp,
+            )?;
+            if has_shared {
+                let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, i_sh * 2)?;
+                self.weights.linear_bf16(
+                    enc,
+                    &self.ops,
+                    NemotronLinearTag::MoeSharedUp(slot),
+                    norm_bf16,
+                    sh_inter,
+                    1,
+                )?;
+            }
+            enc.barrier()?;
+
+            if has_shared {
+                let sh_inter = self.scratch.moe_shared_inter_bf16.slice(0, i_sh * 2)?;
+                let sh_out = self.scratch.moe_shared_out_bf16.slice(0, d * 2)?;
+                self.ops
+                    .relu2_moe
+                    .relu2_bf16(enc, sh_inter, sh_inter, i_sh)?;
+                enc.barrier()?;
+                // Overlap shared_down with routed_up inside `moe_routed_f32`!
+                self.weights.linear_bf16(
+                    enc,
+                    &self.ops,
+                    NemotronLinearTag::MoeSharedDown(slot),
+                    sh_inter,
+                    sh_out,
+                    1,
+                )?;
+            }
+
+            self.weights.moe_routed_f32(
+                enc, &self.ops, slot, norm_bf16, topk_idx, topk_w, inter_bf16, out_f32, None, 1,
+            )?;
+            enc.barrier()?;
+
+            if has_shared {
+                let sh_out = self.scratch.moe_shared_out_bf16.slice(0, d * 2)?;
+                self.ops
+                    .relu2_moe
+                    .add_f32_bf16_to_bf16(enc, out_f32, sh_out, delta_bf16, d)?;
+            } else {
+                self.ops.f32_to_bf16(enc, out_f32, delta_bf16, d)?;
+            }
+            return Ok(());
+        }
 
         // 1. Overlap Router linear [T, E] and Shared Expert up-projection (both read `norm_bf16`
         //    into disjoint scratch buffers -> 1 barrier instead of 2!).

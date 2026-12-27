@@ -221,7 +221,7 @@ impl<B: Backend> SharedQuantOps<B> {
         let has_bias = 0_u32;
         if m == 1 {
             if w.bits == 4
-                && n_s >= 32_768
+                && n_s > 8192
                 && let Some(lm_pso) = self.qmv_lm_head_logits_4b.as_ref()
             {
                 let num_tgs = n_s.div_ceil(64).clamp(1, LM_HEAD_ARGMAX_MAX_TGS);

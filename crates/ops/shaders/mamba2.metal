@@ -107,7 +107,8 @@ kernel void mamba2_conv1d_silu_bf16(
 
 // ============================================================================
 // 2. Decode Single-Token Selective SSM Update (`T == 1`, in-place FP32 state)
-//    Grid: (num_heads, d_head, 1), TG: (32, 1, 1) — 1 simdgroup per (h, p)
+//    4 contiguous `p_idx` per TG sharing B/C/dt/da loads 4x with 4-way MLP!
+//    Grid: (num_heads, ceil(d_head / 4), 1), TG: (32, 1, 1)
 // ============================================================================
 kernel void mamba2_ssm_step_f32(
     const device bf16_t* Xbc [[buffer(0)]],     // [1, conv_dim]
@@ -122,9 +123,10 @@ kernel void mamba2_ssm_step_f32(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     uint h = tgid.x;
-    uint p_idx = tgid.y;
-    if (h >= p.num_heads || p_idx >= p.d_head) return;
+    uint p0 = tgid.y * 4u;
+    if (h >= p.num_heads || p0 >= p.d_head) return;
 
+    uint p_cnt = min(4u, p.d_head - p0);
     uint d_inner = p.num_heads * p.d_head;
     uint h_per_g = p.num_heads / p.n_groups;
     uint g = h / h_per_g;
@@ -133,42 +135,93 @@ kernel void mamba2_ssm_step_f32(
     float dt = clamp(mamba2_softplus_f32(dt_raw + DtBias[h]), p.dt_min, p.dt_max);
     float a_val = -precise::exp(ALog[h]);
     float da = precise::exp(dt * a_val);
+    float d_val = DSkip[h];
 
-    float x_hp = bf16_to_f32(Xbc[h * p.d_head + p_idx]);
-    float dt_x = dt * x_hp;
+    uint x_base = h * p.d_head + p0;
+    float x0 = bf16_to_f32(Xbc[x_base]);
+    float x1 = (p_cnt > 1u) ? bf16_to_f32(Xbc[x_base + 1u]) : 0.0f;
+    float x2 = (p_cnt > 2u) ? bf16_to_f32(Xbc[x_base + 2u]) : 0.0f;
+    float x3 = (p_cnt > 3u) ? bf16_to_f32(Xbc[x_base + 3u]) : 0.0f;
+    float dtx0 = dt * x0;
+    float dtx1 = dt * x1;
+    float dtx2 = dt * x2;
+    float dtx3 = dt * x3;
 
     uint b_base = d_inner + g * p.n_state;
     uint c_base = d_inner + (p.n_groups + g) * p.n_state;
-    device float* st = SsmState + (ulong(h) * p.d_head + p_idx) * p.n_state;
+    device float* st0 = SsmState + (ulong(h) * p.d_head + p0) * p.n_state;
 
-    float acc = 0.0f;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    float acc2 = 0.0f;
+    float acc3 = 0.0f;
     if ((p.n_state & 3u) == 0u
-        && (((ulong)st & 15ul) == 0ul)
+        && (((ulong)st0 & 15ul) == 0ul)
         && (((ulong)(Xbc + b_base) | (ulong)(Xbc + c_base)) & 7ul) == 0ul) {
         uint n4 = p.n_state >> 2;
-        device float4* st4 = reinterpret_cast<device float4*>(st);
+        device float4* s0_4 = reinterpret_cast<device float4*>(st0);
+        device float4* s1_4 = reinterpret_cast<device float4*>(st0 + p.n_state);
+        device float4* s2_4 = reinterpret_cast<device float4*>(st0 + 2ul * p.n_state);
+        device float4* s3_4 = reinterpret_cast<device float4*>(st0 + 3ul * p.n_state);
         for (uint i = lane; i < n4; i += 32u) {
             uint n0 = i << 2;
-            float4 s = st4[i];
             float4 bv = bf16x4_to_f32x4(Xbc + b_base + n0);
             float4 cv = bf16x4_to_f32x4(Xbc + c_base + n0);
-            s = fma(s, float4(da), float4(dt_x) * bv);
-            st4[i] = s;
-            acc += dot(s, cv);
+
+            float4 v0 = fma(s0_4[i], float4(da), float4(dtx0) * bv);
+            s0_4[i] = v0;
+            acc0 += dot(v0, cv);
+
+            if (p_cnt > 1u) {
+                float4 v1 = fma(s1_4[i], float4(da), float4(dtx1) * bv);
+                s1_4[i] = v1;
+                acc1 += dot(v1, cv);
+            }
+            if (p_cnt > 2u) {
+                float4 v2 = fma(s2_4[i], float4(da), float4(dtx2) * bv);
+                s2_4[i] = v2;
+                acc2 += dot(v2, cv);
+            }
+            if (p_cnt > 3u) {
+                float4 v3 = fma(s3_4[i], float4(da), float4(dtx3) * bv);
+                s3_4[i] = v3;
+                acc3 += dot(v3, cv);
+            }
         }
     } else {
         for (uint n = lane; n < p.n_state; n += 32u) {
             float bv = bf16_to_f32(Xbc[b_base + n]);
             float cv = bf16_to_f32(Xbc[c_base + n]);
-            float s = fma(st[n], da, dt_x * bv);
-            st[n] = s;
-            acc = fma(s, cv, acc);
+            float v0 = fma(st0[n], da, dtx0 * bv);
+            st0[n] = v0;
+            acc0 = fma(v0, cv, acc0);
+            if (p_cnt > 1u) {
+                float v1 = fma(st0[p.n_state + n], da, dtx1 * bv);
+                st0[p.n_state + n] = v1;
+                acc1 = fma(v1, cv, acc1);
+            }
+            if (p_cnt > 2u) {
+                float v2 = fma(st0[2ul * p.n_state + n], da, dtx2 * bv);
+                st0[2ul * p.n_state + n] = v2;
+                acc2 = fma(v2, cv, acc2);
+            }
+            if (p_cnt > 3u) {
+                float v3 = fma(st0[3ul * p.n_state + n], da, dtx3 * bv);
+                st0[3ul * p.n_state + n] = v3;
+                acc3 = fma(v3, cv, acc3);
+            }
         }
     }
 
-    float y_val = simd_sum(acc);
+    float y0 = simd_sum(acc0);
+    float y1 = simd_sum(acc1);
+    float y2 = simd_sum(acc2);
+    float y3 = simd_sum(acc3);
     if (lane == 0u) {
-        YOut[h * p.d_head + p_idx] = fma(DSkip[h], x_hp, y_val);
+        YOut[x_base] = fma(d_val, x0, y0);
+        if (p_cnt > 1u) YOut[x_base + 1u] = fma(d_val, x1, y1);
+        if (p_cnt > 2u) YOut[x_base + 2u] = fma(d_val, x2, y2);
+        if (p_cnt > 3u) YOut[x_base + 3u] = fma(d_val, x3, y3);
     }
 }
 
@@ -541,9 +594,9 @@ kernel void mamba2_ssd_chunk_output_f32(
 }
 
 // ============================================================================
-// 4. MambaRMSNormGated (`norm_before_gate = false`, vectorized per-group RMSNorm)
+// 4. MambaRMSNormGated (`norm_before_gate = false`, 4-SG single-pass register-cached)
 //    u = y_f32 * silu(z_bf16), then per-group RMSNorm(u) * weight_f32 -> BF16
-//    Grid: (n_groups, num_tokens, 1), TG: (32, 1, 1)
+//    Grid: (n_groups, num_tokens, 1), TG: (128, 1, 1)
 // ============================================================================
 kernel void mamba2_grouped_rmsnorm_gated_bf16(
     const device float* YIn [[buffer(0)]],     // [T, d_inner]
@@ -552,58 +605,71 @@ kernel void mamba2_grouped_rmsnorm_gated_bf16(
     device bf16_t* Out [[buffer(3)]],          // [T, d_inner]
     constant Mamba2NormParams& p [[buffer(4)]],
     uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
     uint g = tgid.x;
     uint t = tgid.y;
     if (g >= p.n_groups || t >= p.num_tokens) return;
 
+    uint tid = (sgitg << 5) + lane;
     uint g_size = p.d_inner / p.n_groups;
     uint g0 = g * g_size;
     ulong y_base = ulong(t) * p.d_inner + g0;
     ulong z_base = ulong(t) * p.in_stride + g0;
 
-    if ((g_size & 3u) == 0u
+    threadgroup float sg_sq[4];
+
+    // Single-pass zero-recompute fast path for g_size <= 512 multiple of 4 (Cascade-3: g_size == 512):
+    // each of 128 threads loads 1 float4, computes silu(z) ONCE, reduces across 4 SGs, and stores!
+    if (g_size <= 512u
+        && (g_size & 3u) == 0u
         && (((ulong)(YIn + y_base) | (ulong)(Weight + g0)) & 15ul) == 0ul
         && (((ulong)(ProjIn + z_base)) & 7ul) == 0ul) {
         uint g4 = g_size >> 2;
-        const device float4* y4 = reinterpret_cast<const device float4*>(YIn + y_base);
-        const device float4* w4 = reinterpret_cast<const device float4*>(Weight + g0);
-        float sum_sq = 0.0f;
-        for (uint q = lane; q < g4; q += 32u) {
-            float4 yv = y4[q];
-            float4 zv = bf16x4_to_f32x4(ProjIn + z_base + (q << 2));
-            float4 uv = float4(
+        float4 uv = float4(0.0f);
+        float sq = 0.0f;
+        if (tid < g4) {
+            const device float4* y4 = reinterpret_cast<const device float4*>(YIn + y_base);
+            float4 yv = y4[tid];
+            float4 zv = bf16x4_to_f32x4(ProjIn + z_base + (tid << 2));
+            uv = float4(
                 yv.x * mamba2_silu_f32(zv.x),
                 yv.y * mamba2_silu_f32(zv.y),
                 yv.z * mamba2_silu_f32(zv.z),
                 yv.w * mamba2_silu_f32(zv.w)
             );
-            sum_sq += dot(uv, uv);
+            sq = dot(uv, uv);
         }
-        float rstd = rsqrt(simd_sum(sum_sq) / float(g_size) + p.eps);
-        for (uint q = lane; q < g4; q += 32u) {
-            float4 yv = y4[q];
-            float4 zv = bf16x4_to_f32x4(ProjIn + z_base + (q << 2));
-            float4 wv = w4[q] * rstd;
-            uint o0 = q << 2;
-            Out[y_base + o0]      = f32_to_bf16(yv.x * mamba2_silu_f32(zv.x) * wv.x);
-            Out[y_base + o0 + 1u] = f32_to_bf16(yv.y * mamba2_silu_f32(zv.y) * wv.y);
-            Out[y_base + o0 + 2u] = f32_to_bf16(yv.z * mamba2_silu_f32(zv.z) * wv.z);
-            Out[y_base + o0 + 3u] = f32_to_bf16(yv.w * mamba2_silu_f32(zv.w) * wv.w);
+        float w_sum = simd_sum(sq);
+        if (lane == 0u) sg_sq[sgitg] = w_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+        float rstd = rsqrt(tot_sq / float(g_size) + p.eps);
+        if (tid < g4) {
+            const device float4* w4 = reinterpret_cast<const device float4*>(Weight + g0);
+            float4 wv = w4[tid] * rstd;
+            uint o0 = tid << 2;
+            Out[y_base + o0]      = f32_to_bf16(uv.x * wv.x);
+            Out[y_base + o0 + 1u] = f32_to_bf16(uv.y * wv.y);
+            Out[y_base + o0 + 2u] = f32_to_bf16(uv.z * wv.z);
+            Out[y_base + o0 + 3u] = f32_to_bf16(uv.w * wv.w);
         }
         return;
     }
 
     float sum_sq = 0.0f;
-    for (uint i = lane; i < g_size; i += 32u) {
+    for (uint i = tid; i < g_size; i += 128u) {
         float u = YIn[y_base + i] * mamba2_silu_f32(bf16_to_f32(ProjIn[z_base + i]));
         sum_sq = fma(u, u, sum_sq);
     }
-    float mean_sq = simd_sum(sum_sq) / float(g_size);
-    float rstd = rsqrt(mean_sq + p.eps);
+    float w_sum = simd_sum(sum_sq);
+    if (lane == 0u) sg_sq[sgitg] = w_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_sq = sg_sq[0] + sg_sq[1] + sg_sq[2] + sg_sq[3];
+    float rstd = rsqrt(tot_sq / float(g_size) + p.eps);
 
-    for (uint i = lane; i < g_size; i += 32u) {
+    for (uint i = tid; i < g_size; i += 128u) {
         float u = YIn[y_base + i] * mamba2_silu_f32(bf16_to_f32(ProjIn[z_base + i]));
         Out[y_base + i] = f32_to_bf16(u * rstd * Weight[g0 + i]);
     }

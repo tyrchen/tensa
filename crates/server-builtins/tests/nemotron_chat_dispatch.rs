@@ -360,6 +360,9 @@ async fn nemotron_openai_anthropic_responses_streaming_and_metrics() -> Result<(
         "event: message_stop",
         "thinking_delta",
         "text_delta",
+        "\"input_tokens\":28",
+        "\"output_tokens\":6",
+        "\"cache_read_input_tokens\":16",
     ] {
         assert!(
             anth_sse.contains(expected),

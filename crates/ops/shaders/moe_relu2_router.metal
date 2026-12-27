@@ -23,6 +23,29 @@ struct MoeSigmoidRouterParams {
     uint pad2;
 };
 
+struct MoeFusedRouterParams {
+    uint num_tokens;
+    uint hidden_dim;
+    uint num_experts;
+    uint top_k;
+    uint n_group;
+    uint topk_group;
+    uint has_bias;
+    uint norm_topk_prob;
+    float route_scale;
+    float norm_eps;
+    uint pad0;
+    uint pad1;
+};
+
+inline float4 moe_tg_bf16x4_to_f32x4(const threadgroup bf16_t* p) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 310
+    return float4(*reinterpret_cast<const threadgroup bfloat4*>(p));
+#else
+    return float4(bf16_to_f32(p[0]), bf16_to_f32(p[1]), bf16_to_f32(p[2]), bf16_to_f32(p[3]));
+#endif
+}
+
 struct Relu2ElemParams {
     uint count;
     uint pad0;
@@ -239,6 +262,226 @@ kernel void moe_sigmoid_bias_router_f32(
         }
     }
 
+    bool picked[256];
+    for (uint e = 0u; e < p.num_experts; ++e) picked[e] = false;
+    uint sel_idx[16];
+    float sel_w[16];
+    float w_sum = 0.0f;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        uint best_e = 0u;
+        float best_v = -INFINITY;
+        bool found = false;
+        for (uint e = 0u; e < p.num_experts; ++e) {
+            if (!picked[e] && (!found || choice[e] > best_v)) {
+                best_v = choice[e];
+                best_e = e;
+                found = true;
+            }
+        }
+        picked[best_e] = true;
+        sel_idx[k] = best_e;
+        sel_w[k] = scores[best_e];
+        w_sum += scores[best_e];
+    }
+    float mult = (p.norm_topk_prob != 0u)
+        ? (p.route_scale / (w_sum + p.norm_eps))
+        : p.route_scale;
+    ulong out_base = ulong(t) * p.top_k;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        TopKIdx[out_base + k] = sel_idx[k];
+        TopKW[out_base + k] = sel_w[k] * mult;
+    }
+}
+
+// ============================================================================
+// 1b. Fused Single-Dispatch BF16 Linear + Sigmoid-Bias Top-K Router
+//     Eliminates linear_bf16 + bf16_to_f32 + 2 barriers on T == 1 decode!
+//     Grid: (num_tokens, 1, 1), TG: (256, 1, 1) (8 simdgroups)
+// ============================================================================
+kernel void moe_linear_sigmoid_bias_router_bf16(
+    const device bf16_t* X [[buffer(0)]],       // [T, hidden_dim]
+    const device bf16_t* GateW [[buffer(1)]],   // [E, hidden_dim]
+    const device float* Bias [[buffer(2)]],     // [E] (dummy when has_bias == 0)
+    device uint* TopKIdx [[buffer(3)]],         // [T, top_k]
+    device float* TopKW [[buffer(4)]],          // [T, top_k]
+    constant MoeFusedRouterParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint t = tgid;
+    if (t >= p.num_tokens || p.num_experts == 0u || p.num_experts > 256u
+        || p.top_k == 0u || p.top_k > 16u || p.top_k > p.num_experts || p.hidden_dim == 0u) {
+        return;
+    }
+
+    threadgroup uint2 x_s_u2[2048];
+    threadgroup bf16_t* x_s = reinterpret_cast<threadgroup bf16_t*>(x_s_u2);
+    threadgroup float tg_logits[256];
+
+    const device bf16_t* xr = X + ulong(t) * p.hidden_dim;
+    uint tid = (sgitg << 5) + lane;
+    bool use_xs = (p.hidden_dim <= 4096u) && ((p.hidden_dim & 3u) == 0u) && (((ulong)xr & 7ul) == 0ul);
+    if (use_xs) {
+        for (uint i = tid * 4u; i < p.hidden_dim; i += 256u * 4u) {
+            *reinterpret_cast<threadgroup uint2*>(x_s + i) =
+                *reinterpret_cast<const device uint2*>(xr + i);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    bool vec4 = ((p.hidden_dim & 3u) == 0u) && (((ulong)GateW & 7ul) == 0ul);
+    uint k4 = p.hidden_dim >> 2;
+    for (uint e0 = sgitg * 2u; e0 < p.num_experts; e0 += 16u) {
+        uint e1 = e0 + 1u;
+        bool has_e1 = (e1 < p.num_experts);
+        const device bf16_t* w0 = GateW + ulong(e0) * p.hidden_dim;
+        const device bf16_t* w1 = has_e1 ? (GateW + ulong(e1) * p.hidden_dim) : w0;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        if (vec4 && use_xs) {
+            for (uint q = lane; q < k4; q += 32u) {
+                uint c = q << 2;
+                float4 xv = moe_tg_bf16x4_to_f32x4(x_s + c);
+                acc0 += dot(xv, bf16x4_to_f32x4(w0 + c));
+                if (has_e1) {
+                    acc1 += dot(xv, bf16x4_to_f32x4(w1 + c));
+                }
+            }
+        } else if (vec4 && (((ulong)xr & 7ul) == 0ul)) {
+            for (uint q = lane; q < k4; q += 32u) {
+                uint c = q << 2;
+                float4 xv = bf16x4_to_f32x4(xr + c);
+                acc0 += dot(xv, bf16x4_to_f32x4(w0 + c));
+                if (has_e1) {
+                    acc1 += dot(xv, bf16x4_to_f32x4(w1 + c));
+                }
+            }
+        } else {
+            for (uint c = lane; c < p.hidden_dim; c += 32u) {
+                float xv = use_xs ? bf16_to_f32(x_s[c]) : bf16_to_f32(xr[c]);
+                acc0 = fma(xv, bf16_to_f32(w0[c]), acc0);
+                if (has_e1) {
+                    acc1 = fma(xv, bf16_to_f32(w1[c]), acc1);
+                }
+            }
+        }
+        float s0 = simd_sum(acc0);
+        float s1 = simd_sum(acc1);
+        if (lane == 0u) {
+            tg_logits[e0] = s0;
+            if (has_e1) tg_logits[e1] = s1;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sgitg != 0u) return;
+
+    if (p.n_group <= 1u || p.topk_group >= p.n_group) {
+        float sc[8];
+        float ch[8];
+        uint n_slots = (p.num_experts + 31u) >> 5;
+        for (uint i = 0u; i < 8u; ++i) {
+            uint e = lane + (i << 5);
+            if (e < p.num_experts) {
+                float s = moe_sigmoid_f32(tg_logits[e]);
+                sc[i] = s;
+                ch[i] = (p.has_bias != 0u) ? (s + Bias[e]) : s;
+            } else {
+                sc[i] = 0.0f;
+                ch[i] = -INFINITY;
+            }
+        }
+
+        uint sel_idx[16];
+        float sel_w[16];
+        float w_sum = 0.0f;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            float lmax = -INFINITY;
+            uint lbest_e = 0xFFFFFFFFu;
+            for (uint i = 0u; i < n_slots; ++i) {
+                uint e = lane + (i << 5);
+                if (e < p.num_experts && ch[i] > lmax) {
+                    lmax = ch[i];
+                    lbest_e = e;
+                }
+            }
+            float gmax = simd_max(lmax);
+            uint cand = (lmax == gmax && lbest_e < p.num_experts) ? lbest_e : 0xFFFFFFFFu;
+            uint win_e = simd_min(cand);
+            float win_s = 0.0f;
+            for (uint i = 0u; i < n_slots; ++i) {
+                uint e = lane + (i << 5);
+                if (e == win_e) {
+                    win_s = sc[i];
+                    ch[i] = -INFINITY;
+                }
+            }
+            float bcast_s = simd_sum(win_s);
+            sel_idx[k] = win_e;
+            sel_w[k] = bcast_s;
+            w_sum += bcast_s;
+        }
+
+        if (lane == 0u) {
+            float mult = (p.norm_topk_prob != 0u)
+                ? (p.route_scale / (w_sum + p.norm_eps))
+                : p.route_scale;
+            ulong out_base = ulong(t) * p.top_k;
+            for (uint k = 0u; k < p.top_k; ++k) {
+                TopKIdx[out_base + k] = sel_idx[k];
+                TopKW[out_base + k] = sel_w[k] * mult;
+            }
+        }
+        return;
+    }
+
+    if (lane != 0u) return;
+    float scores[256];
+    float choice[256];
+    for (uint e = 0u; e < p.num_experts; ++e) {
+        float s = moe_sigmoid_f32(tg_logits[e]);
+        scores[e] = s;
+        choice[e] = (p.has_bias != 0u) ? (s + Bias[e]) : s;
+    }
+    uint g_size = p.num_experts / p.n_group;
+    float g_scores[64];
+    bool g_allowed[64];
+    for (uint g = 0u; g < p.n_group; ++g) {
+        float top1 = -INFINITY;
+        float top2 = -INFINITY;
+        uint base = g * g_size;
+        for (uint j = 0u; j < g_size; ++j) {
+            float v = choice[base + j];
+            if (v > top1) {
+                top2 = top1;
+                top1 = v;
+            } else if (v > top2) {
+                top2 = v;
+            }
+        }
+        g_scores[g] = (g_size >= 2u) ? (top1 + top2) : top1;
+        g_allowed[g] = false;
+    }
+    for (uint kg = 0u; kg < p.topk_group; ++kg) {
+        uint best_g = 0u;
+        float best_v = -INFINITY;
+        for (uint g = 0u; g < p.n_group; ++g) {
+            if (!g_allowed[g] && g_scores[g] > best_v) {
+                best_v = g_scores[g];
+                best_g = g;
+            }
+        }
+        g_allowed[best_g] = true;
+    }
+    for (uint g = 0u; g < p.n_group; ++g) {
+        if (!g_allowed[g]) {
+            uint base = g * g_size;
+            for (uint j = 0u; j < g_size; ++j) {
+                choice[base + j] = 0.0f;
+            }
+        }
+    }
     bool picked[256];
     for (uint e = 0u; e < p.num_experts; ++e) picked[e] = false;
     uint sel_idx[16];
@@ -598,7 +841,8 @@ inline float mlx_q8_dot_row(
     return simd_sum(acc);
 }
 
-// High-occupancy NR=2 (8 rows/TG) 64-bit uint2 4-bit Up+ReLU^2 for T == 1 decode.
+// High-occupancy NR=2 (8 rows/TG), zero TG SRAM, 128-bit `uint4` (32-nibble) 4-bit Up+ReLU^2
+// for T == 1 decode.
 // Grid: (ceil(inter_dim / 8), num_tokens * top_k, 1), TG: (128, 1, 1)
 kernel void mlx_moe_up_relu2_4b_bf16(
     const device bf16_t* X [[buffer(0)]],
@@ -647,7 +891,42 @@ kernel void mlx_moe_up_relu2_4b_bf16(
     float acc0 = 0.0f;
     float acc1 = 0.0f;
 
-    if (p.group_size >= 64u && (p.hidden_dim & 15u) == 0u && (((ulong)w0 | (ulong)w1) & 7ul) == 0ul) {
+    if (p.group_size >= 64u && (p.hidden_dim & 31u) == 0u
+        && (((ulong)w0 | (ulong)w1) & 15ul) == 0ul && (((ulong)xr & 7ul) == 0ul)) {
+        uint num_h32 = p.hidden_dim >> 5;
+        for (uint h32 = lane; h32 < num_h32; h32 += 32u) {
+            uint k0 = h32 << 5;
+            uint g = k0 >> g_shift;
+            uint p_idx = h32 << 4;
+            uint4 pk0 = *reinterpret_cast<const device uint4*>(w0 + p_idx);
+            uint4 pk1 = *reinterpret_cast<const device uint4*>(w1 + p_idx);
+
+            float4 x0 = bf16x4_to_f32x4(xr + k0);
+            float4 x1 = bf16x4_to_f32x4(xr + k0 + 4u);
+            float4 x2 = bf16x4_to_f32x4(xr + k0 + 8u);
+            float4 x3 = bf16x4_to_f32x4(xr + k0 + 12u);
+            float xsum = ((x0.x + x0.y) + (x0.z + x0.w))
+                       + ((x1.x + x1.y) + (x1.z + x1.w))
+                       + ((x2.x + x2.y) + (x2.z + x2.w))
+                       + ((x3.x + x3.y) + (x3.z + x3.w));
+            float d0 = moe_q4_dot8_fast(pk0.x, x0, x1) + moe_q4_dot8_fast(pk0.y, x2, x3);
+            float d1 = moe_q4_dot8_fast(pk1.x, x0, x1) + moe_q4_dot8_fast(pk1.y, x2, x3);
+
+            x0 = bf16x4_to_f32x4(xr + k0 + 16u);
+            x1 = bf16x4_to_f32x4(xr + k0 + 20u);
+            x2 = bf16x4_to_f32x4(xr + k0 + 24u);
+            x3 = bf16x4_to_f32x4(xr + k0 + 28u);
+            xsum += ((x0.x + x0.y) + (x0.z + x0.w))
+                  + ((x1.x + x1.y) + (x1.z + x1.w))
+                  + ((x2.x + x2.y) + (x2.z + x2.w))
+                  + ((x3.x + x3.y) + (x3.z + x3.w));
+            d0 += moe_q4_dot8_fast(pk0.z, x0, x1) + moe_q4_dot8_fast(pk0.w, x2, x3);
+            d1 += moe_q4_dot8_fast(pk1.z, x0, x1) + moe_q4_dot8_fast(pk1.w, x2, x3);
+
+            acc0 = fma(d0, bf16_to_f32(s0[g]), fma(xsum, bf16_to_f32(z0[g]), acc0));
+            acc1 = fma(d1, bf16_to_f32(s1[g]), fma(xsum, bf16_to_f32(z1[g]), acc1));
+        }
+    } else if (p.group_size >= 64u && (p.hidden_dim & 15u) == 0u && (((ulong)w0 | (ulong)w1) & 7ul) == 0ul) {
         uint num_h16 = p.hidden_dim >> 4;
         for (uint h16 = lane; h16 < num_h16; h16 += 32u) {
             uint k0 = h16 << 4;
@@ -693,9 +972,8 @@ kernel void mlx_moe_up_relu2_4b_bf16(
     }
 }
 
-// High-occupancy NR=2 (8 rows/TG) full-warp coalesced 64-bit uint2 Down+Combine for T == 1 decode.
-// Processes one expert at a time across all 32 lanes (256-byte coalesced weight bursts & zero
-// sub-warp load imbalance for non-power-of-two top_k like Cascade-3 top_k == 6!).
+// High-occupancy NR=2 (8 rows/TG), zero TG SRAM, full-warp coalesced 128-bit `uint4` Down+Combine
+// for T == 1 decode. Zero inner-loop barriers, maximum occupancy across all 20 GPU cores.
 // Grid: (ceil(hidden_dim / 8), num_tokens, 1), TG: (128, 1, 1)
 kernel void mlx_moe_down_combine_4b_f32(
     const device bf16_t* Inter [[buffer(0)]],
@@ -719,7 +997,11 @@ kernel void mlx_moe_down_combine_4b_f32(
     uint g_shift = ctz(p.group_size);
     uint n_grps = p.inter_dim >> g_shift;
     ulong packed_cols = ulong(p.inter_dim >> 1);
-    bool fast16 = (p.group_size >= 64u) && ((p.inter_dim & 15u) == 0u) && ((packed_cols & 7ul) == 0ul);
+    bool fast32 = (p.group_size >= 64u) && ((p.inter_dim & 31u) == 0u)
+        && ((packed_cols & 15ul) == 0ul) && (((ulong)W2Q & 15ul) == 0ul)
+        && (((ulong)Inter & 7ul) == 0ul);
+    bool fast16 = (p.group_size >= 64u) && ((p.inter_dim & 15u) == 0u)
+        && ((packed_cols & 7ul) == 0ul);
 
     float sum0 = 0.0f;
     float sum1 = 0.0f;
@@ -740,7 +1022,41 @@ kernel void mlx_moe_down_combine_4b_f32(
 
         float k0_acc = 0.0f;
         float k1_acc = 0.0f;
-        if (fast16) {
+        if (fast32) {
+            uint num_h32 = p.inter_dim >> 5;
+            for (uint h32 = lane; h32 < num_h32; h32 += 32u) {
+                uint c0 = h32 << 5;
+                uint g = c0 >> g_shift;
+                uint p_idx = h32 << 4;
+                uint4 pk0 = *reinterpret_cast<const device uint4*>(w0 + p_idx);
+                uint4 pk1 = *reinterpret_cast<const device uint4*>(w1 + p_idx);
+
+                float4 a0 = bf16x4_to_f32x4(ir + c0);
+                float4 a1 = bf16x4_to_f32x4(ir + c0 + 4u);
+                float4 a2 = bf16x4_to_f32x4(ir + c0 + 8u);
+                float4 a3 = bf16x4_to_f32x4(ir + c0 + 12u);
+                float xsum = ((a0.x + a0.y) + (a0.z + a0.w))
+                           + ((a1.x + a1.y) + (a1.z + a1.w))
+                           + ((a2.x + a2.y) + (a2.z + a2.w))
+                           + ((a3.x + a3.y) + (a3.z + a3.w));
+                float d0 = moe_q4_dot8_fast(pk0.x, a0, a1) + moe_q4_dot8_fast(pk0.y, a2, a3);
+                float d1 = moe_q4_dot8_fast(pk1.x, a0, a1) + moe_q4_dot8_fast(pk1.y, a2, a3);
+
+                a0 = bf16x4_to_f32x4(ir + c0 + 16u);
+                a1 = bf16x4_to_f32x4(ir + c0 + 20u);
+                a2 = bf16x4_to_f32x4(ir + c0 + 24u);
+                a3 = bf16x4_to_f32x4(ir + c0 + 28u);
+                xsum += ((a0.x + a0.y) + (a0.z + a0.w))
+                      + ((a1.x + a1.y) + (a1.z + a1.w))
+                      + ((a2.x + a2.y) + (a2.z + a2.w))
+                      + ((a3.x + a3.y) + (a3.z + a3.w));
+                d0 += moe_q4_dot8_fast(pk0.z, a0, a1) + moe_q4_dot8_fast(pk0.w, a2, a3);
+                d1 += moe_q4_dot8_fast(pk1.z, a0, a1) + moe_q4_dot8_fast(pk1.w, a2, a3);
+
+                k0_acc = fma(d0, bf16_to_f32(s0[g]), fma(xsum, bf16_to_f32(z0[g]), k0_acc));
+                k1_acc = fma(d1, bf16_to_f32(s1[g]), fma(xsum, bf16_to_f32(z1[g]), k1_acc));
+            }
+        } else if (fast16) {
             uint num_h16 = p.inter_dim >> 4;
             for (uint h16 = lane; h16 < num_h16; h16 += 32u) {
                 uint c0 = h16 << 4;

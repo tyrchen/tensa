@@ -97,19 +97,30 @@ mod apple {
             tok = eng.decode_greedy_step(tok, cache).expect("warmup");
         }
 
+        let mut step_ms = Vec::with_capacity(decode_steps);
         let d0 = Instant::now();
         for _ in 0..decode_steps {
+            let s0 = Instant::now();
             let (eng, cache) = model.engine_and_cache_mut();
             tok = eng.decode_greedy_step(tok, cache).expect("decode");
+            step_ms.push(s0.elapsed().as_secs_f64() * 1000.0);
         }
         let decode_s = d0.elapsed().as_secs_f64();
+        step_ms.sort_by(f64::total_cmp);
+        let min_ms = step_ms.first().copied().unwrap_or(0.0);
+        let p50_ms = step_ms.get(step_ms.len() / 2).copied().unwrap_or(0.0);
         println!(
             "[{label:<14}] T={prompt_len:>5} | prefill={:>7.1} ms ({:>7.1} tok/s) | \
-             decode({decode_steps}t)={:>6.2} tok/s ({:>5.2} ms/tok) | last_tok={tok}",
+             decode({decode_steps}t)={:>6.2} tok/s ({:>5.2} ms/tok, p50={:>5.2}ms/{:>5.1}t/s, \
+             min={:>5.2}ms/{:>5.1}t/s) | last_tok={tok}",
             prefill_s * 1000.0,
             prompt_len as f64 / prefill_s,
             decode_steps as f64 / decode_s,
             (decode_s * 1000.0) / decode_steps as f64,
+            p50_ms,
+            1000.0 / p50_ms.max(1e-6),
+            min_ms,
+            1000.0 / min_ms.max(1e-6),
         );
     }
 

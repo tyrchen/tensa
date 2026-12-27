@@ -475,7 +475,11 @@ fn build_anthropic_sse(
                         &json!({
                             "type": "message_delta",
                             "delta": { "stop_reason": anthropic_stop_reason(done.finish_reason) },
-                            "usage": { "output_tokens": done.completion_tokens }
+                            "usage": {
+                                "input_tokens": done.prompt_tokens,
+                                "output_tokens": done.completion_tokens,
+                                "cache_read_input_tokens": done.cached_prompt_tokens
+                            }
                         }),
                     ));
                     st.pending

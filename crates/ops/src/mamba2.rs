@@ -339,7 +339,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
         enc.set_buffer(5, ssm_state_f32)?;
         enc.set_buffer(6, y_out_f32)?;
         enc.set_bytes(7, &p)?;
-        enc.dispatch_threadgroups((h, dh, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((h, dh.div_ceil(4), 1), (32, 1, 1))
     }
 
     /// Encodes 4-stage Chunked SSD Prefill over `p.num_tokens` tokens (one window of
@@ -578,7 +578,7 @@ impl<B: Backend> SharedMamba2Ops<B> {
         enc.set_buffer(2, weight_f32)?;
         enc.set_buffer(3, out_bf16)?;
         enc.set_bytes(4, &p)?;
-        enc.dispatch_threadgroups((p.n_groups as usize, t, 1), (32, 1, 1))
+        enc.dispatch_threadgroups((p.n_groups as usize, t, 1), (128, 1, 1))
     }
 }
 

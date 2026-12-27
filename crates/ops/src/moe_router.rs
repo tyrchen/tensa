@@ -48,9 +48,40 @@ pub struct MoeSigmoidRouterParams {
     pub pad2: u32,
 }
 
+/// Uniform parameters for `moe_linear_sigmoid_bias_router_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MoeFusedRouterParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Input hidden dimension `D`.
+    pub hidden_dim: u32,
+    /// Total routed experts `E` (`1..=256`).
+    pub num_experts: u32,
+    /// Active experts per token `K` (`1..=16`, `<= E`).
+    pub top_k: u32,
+    /// Expert group count (`1` disables group limiting).
+    pub n_group: u32,
+    /// Number of selected expert groups (`1..=n_group`).
+    pub topk_group: u32,
+    /// Non-zero when `e_score_correction_bias` is supplied.
+    pub has_bias: u32,
+    /// Non-zero to normalize selected sigmoid weights by `(sum + norm_eps)`.
+    pub norm_topk_prob: u32,
+    /// Output weight multiplier (`2.5` for Cascade-3, `8.0` for Inkling-2).
+    pub route_scale: f32,
+    /// Stabilizing denominator epsilon (`1e-20`).
+    pub norm_eps: f32,
+    /// Alignment padding (`0`).
+    pub pad0: u32,
+    /// Alignment padding (`0`).
+    pub pad1: u32,
+}
+
 /// Pre-compiled backend-generic Sigmoid-Bias MoE router dispatcher.
 pub struct SharedMoeRouterOps<B: Backend> {
     sigmoid_bias_router_f32: B::Kernel,
+    linear_sigmoid_bias_router_bf16: B::Kernel,
     dummy_buf: B::Buffer,
 }
 
@@ -61,7 +92,7 @@ impl<B: Backend> fmt::Debug for SharedMoeRouterOps<B> {
 }
 
 impl<B: Backend> SharedMoeRouterOps<B> {
-    /// Resolves the shared router kernel from `lib`.
+    /// Resolves the shared router kernels from `lib`.
     ///
     /// # Errors
     ///
@@ -69,8 +100,109 @@ impl<B: Backend> SharedMoeRouterOps<B> {
     pub fn from_library(dev: &B, lib: &B::Library) -> Result<Self> {
         Ok(Self {
             sigmoid_bias_router_f32: lib.kernel("moe_sigmoid_bias_router_f32")?,
+            linear_sigmoid_bias_router_bf16: lib.kernel("moe_linear_sigmoid_bias_router_bf16")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
+    }
+
+    /// Encodes fused BF16 linear projection + Sigmoid + optional `e_score_correction_bias` Top-K
+    /// routing in a single dispatch (eliminating intermediate logit buffers and 2 barriers on
+    /// decode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_sigmoid_bias_topk_bf16(
+        &self,
+        enc: &mut B::Batch,
+        x_bf16: B::View<'_>,
+        gate_w_bf16: B::View<'_>,
+        bias_f32: Option<B::View<'_>>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        mut p: MoeFusedRouterParams,
+    ) -> Result<()> {
+        const K: &str = "SharedMoeRouterOps::linear_sigmoid_bias_topk_bf16";
+        let t = p.num_tokens as usize;
+        let d = p.hidden_dim as usize;
+        let e = p.num_experts as usize;
+        let k = p.top_k as usize;
+        let ng = p.n_group as usize;
+        let tkg = p.topk_group as usize;
+        if t == 0
+            || d == 0
+            || e == 0
+            || e > MOE_ROUTER_MAX_EXPERTS
+            || k == 0
+            || k > MOE_ROUTER_MAX_TOP_K
+            || k > e
+            || ng == 0
+            || ng > 64
+            || tkg == 0
+            || tkg > ng
+            || !e.is_multiple_of(ng)
+            || !p.route_scale.is_finite()
+            || !p.norm_eps.is_finite()
+            || p.norm_eps < 0.0
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("invalid fused router params: {p:?}"),
+            });
+        }
+        let x_need = t
+            .checked_mul(d)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "x byte size overflow".to_owned(),
+            })?;
+        let w_need = e
+            .checked_mul(d)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "gate_w byte size overflow".to_owned(),
+            })?;
+        let out_need = t
+            .checked_mul(k)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "output byte size overflow".to_owned(),
+            })?;
+        if x_bf16.len_bytes() < x_need
+            || gate_w_bf16.len_bytes() < w_need
+            || topk_idx_u32.len_bytes() < out_need
+            || topk_w_f32.len_bytes() < out_need
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "undersized input, gate_w, or output buffer".to_owned(),
+            });
+        }
+        if let Some(ref b) = bias_f32
+            && b.len_bytes() < e * 4
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "undersized bias buffer".to_owned(),
+            });
+        }
+
+        p.has_bias = u32::from(bias_f32.is_some());
+        enc.set_kernel(&self.linear_sigmoid_bias_router_bf16)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, gate_w_bf16)?;
+        match bias_f32 {
+            Some(b) => enc.set_buffer(2, b)?,
+            None => enc.set_buffer(2, self.dummy_buf.view())?,
+        }
+        enc.set_buffer(3, topk_idx_u32)?;
+        enc.set_buffer(4, topk_w_f32)?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups((t, 1, 1), (256, 1, 1))
     }
 
     /// Encodes warp-parallel Sigmoid + optional `e_score_correction_bias` Top-K routing.

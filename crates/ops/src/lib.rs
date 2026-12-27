@@ -90,7 +90,8 @@ pub use metal::TENSA_OPS_METALLIB;
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
 pub use moe_relu2::{Relu2ElemParams, Relu2MoeParams, SharedRelu2MoeOps};
 pub use moe_router::{
-    MOE_ROUTER_MAX_EXPERTS, MOE_ROUTER_MAX_TOP_K, MoeSigmoidRouterParams, SharedMoeRouterOps,
+    MOE_ROUTER_MAX_EXPERTS, MOE_ROUTER_MAX_TOP_K, MoeFusedRouterParams, MoeSigmoidRouterParams,
+    SharedMoeRouterOps,
 };
 pub use nvfp::{
     Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, NvfpMoeParams,
