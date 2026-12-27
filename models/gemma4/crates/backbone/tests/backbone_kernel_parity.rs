@@ -282,6 +282,48 @@ mod metal_tests {
     }
 
     #[test]
+    fn test_should_match_masked_cpu_greedy_and_nucleus_after_softcap() -> Result<()> {
+        let dev = MetalContext::new()?;
+        let kernels = Gemma4Kernels::load(&dev)?;
+        let mut scores = vec![bf16::from_f32(100.0); 67];
+        scores[31] = bf16::from_f32(-1.0);
+        scores[66] = bf16::from_f32(-2.0);
+        let mask = dev.device_buffer_from_slice(&[1u32 << 31, 0, 4])?;
+        let hist = dev.alloc_buffer(HISTOGRAM_BYTES, Placement::Device)?;
+        let out = dev.alloc_buffer(4, Placement::Host)?;
+        // Without softcapping the first weight is 0.731. With cap=1 it is ~0.55.
+        // Even one forbidden -infinity softcapped to -1 would change this distribution.
+        let capped = |i: usize| bf16::from_f32(scores[i].to_f32().tanh()).to_f32();
+        let first_weight = 1.0 / (1.0 + (capped(66) - capped(31)).exp());
+        for (top_k, top_p, draw) in [(1, 1.0, 0.95), (2, 1.0, 0.2), (2, 1.0, 0.65), (2, 0.5, 0.9)] {
+            let expected = if top_k == 1 || top_p <= first_weight || draw < first_weight {
+                31_u32
+            } else {
+                66
+            };
+            let logits = dev.device_buffer_from_slice(&bf16_bytes(&scores))?;
+            let mut params = GemmaSampleParams {
+                vocab: 67,
+                top_k,
+                top_p,
+                draw,
+                softcap: 1.0,
+                inv_temp: 1.0,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let mut batch = dev.begin_batch()?;
+            kernels.mask_logits(&mut batch, logits.view(), mask.view(), params)?;
+            batch.barrier()?;
+            params.softcap = 0.0;
+            kernels.sample_histogram(&mut batch, logits.view(), hist.view(), out.view(), params)?;
+            batch.commit_and_wait()?;
+            assert_eq!(out.read_scalar::<u32>(0)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_should_match_cpu_nucleus_sampling_with_softcapping_and_ties() -> Result<()> {
         let dev = Arc::new(MetalContext::new()?);
         let kernels = Gemma4Kernels::load(dev.as_ref())?;

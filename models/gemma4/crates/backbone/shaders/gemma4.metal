@@ -2748,6 +2748,19 @@ inline uint compute_hist_cutoff_key(uint max_key, float softcap, float inv_temp)
     return (k > 2u) ? (k - 2u) : 0u;
 }
 
+// The histogram skips BF16 NaN bits before every reduction. Negative infinity
+// would become a finite candidate under softcapping.
+kernel void gemma_mask_logits(
+    device ushort* logits [[buffer(0)]],
+    const device uint* mask [[buffer(1)]],
+    constant GemmaSampleParams& p [[buffer(2)]],
+    uint id [[thread_position_in_grid]]
+) {
+    if (id >= p.vocab) return;
+    float score = apply_softcap_f32(as_type<float>(uint(logits[id]) << 16), p.softcap);
+    logits[id] = (mask[id >> 5] & (1u << (id & 31u))) ? as_type<ushort>(bfloat(score)) : 0x7fc0u;
+}
+
 /// Zeroes the 65,536-bin `uint` histogram + `hist[65536]` max-key slot.
 /// Grid: `(257, 1, 1)`, TG: `(256, 1, 1)`.
 kernel void gemma_hist_clear(
