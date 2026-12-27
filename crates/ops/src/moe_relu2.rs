@@ -32,6 +32,20 @@ pub struct Relu2ElemParams {
     pub pad2: u32,
 }
 
+/// Uniform parameters for fused `add3_f32_bf16_rmsnorm_bf16`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Add3RmsNormParams {
+    /// Number of tokens `T`.
+    pub num_tokens: u32,
+    /// Hidden width `D`.
+    pub hidden_dim: u32,
+    /// RMSNorm epsilon.
+    pub eps: f32,
+    /// Non-zero when `shared_bf16` is added in addition to `routed_f32`.
+    pub has_shared: u32,
+}
+
 /// Uniform parameters for 2-matrix ReLU² sparse MoE kernels.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -82,6 +96,7 @@ pub struct SharedRelu2MoeOps<B: Backend> {
     relu2_bf16: B::Kernel,
     relu2_f32: B::Kernel,
     add_f32_bf16_to_bf16: B::Kernel,
+    add3_f32_bf16_rmsnorm_bf16: B::Kernel,
     bf16_up_relu2: B::Kernel,
     bf16_down_combine: B::Kernel,
     nvfp4_up_relu2: B::Kernel,
@@ -118,6 +133,7 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
             relu2_bf16: lib.kernel("relu2_bf16")?,
             relu2_f32: lib.kernel("relu2_f32")?,
             add_f32_bf16_to_bf16: lib.kernel("add_f32_bf16_to_bf16")?,
+            add3_f32_bf16_rmsnorm_bf16: lib.kernel("add3_f32_bf16_rmsnorm_bf16")?,
             bf16_up_relu2: lib.kernel("bf16_moe_up_relu2_bf16")?,
             bf16_down_combine: lib.kernel("bf16_moe_down_combine_f32")?,
             nvfp4_up_relu2: lib.kernel("nvfp4_moe_up_relu2_bf16")?,
@@ -195,6 +211,67 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         enc.set_buffer(2, out_bf16)?;
         enc.set_bytes(3, &p)?;
         enc.dispatch_threadgroups((quads.div_ceil(256), 1, 1), (256, 1, 1))
+    }
+
+    /// Encodes fused 3-way residual add (`hidden += routed_f32 [+ shared_bf16]`) + next pre-RMSNorm
+    /// in a single pass, eliminating `add_f32_bf16_to_bf16` + 1 barrier per MoE layer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add3_f32_bf16_rmsnorm_bf16(
+        &self,
+        enc: &mut B::Batch,
+        hidden_bf16: B::View<'_>,
+        routed_f32: B::View<'_>,
+        shared_bf16: Option<B::View<'_>>,
+        norm_w_bf16: B::View<'_>,
+        norm_out_bf16: B::View<'_>,
+        num_tokens: usize,
+        hidden_dim: usize,
+        eps: f32,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::add3_f32_bf16_rmsnorm_bf16";
+        if num_tokens == 0 || hidden_dim == 0 || !eps.is_finite() || eps <= 0.0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_tokens, hidden_dim must be non-zero and eps > 0".to_owned(),
+            });
+        }
+        let bf16_need = checked_bytes(K, &[num_tokens, hidden_dim], 2)?;
+        let f32_need = checked_bytes(K, &[num_tokens, hidden_dim], 4)?;
+        let w_need = checked_bytes(K, &[hidden_dim], 2)?;
+        check_len(K, "hidden_bf16", hidden_bf16.len_bytes(), bf16_need)?;
+        check_len(K, "routed_f32", routed_f32.len_bytes(), f32_need)?;
+        check_len(K, "norm_w_bf16", norm_w_bf16.len_bytes(), w_need)?;
+        check_len(K, "norm_out_bf16", norm_out_bf16.len_bytes(), bf16_need)?;
+        if let Some(ref s) = shared_bf16 {
+            check_len(K, "shared_bf16", s.len_bytes(), bf16_need)?;
+        }
+        let p = Add3RmsNormParams {
+            num_tokens: u32::try_from(num_tokens).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_tokens overflow".to_owned(),
+            })?,
+            hidden_dim: u32::try_from(hidden_dim).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "hidden_dim overflow".to_owned(),
+            })?,
+            eps,
+            has_shared: u32::from(shared_bf16.is_some()),
+        };
+        enc.set_kernel(&self.add3_f32_bf16_rmsnorm_bf16)?;
+        enc.set_buffer(0, B::reborrow(hidden_bf16))?;
+        enc.set_buffer(1, routed_f32)?;
+        match shared_bf16 {
+            Some(s) => enc.set_buffer(2, s)?,
+            None => enc.set_buffer(2, hidden_bf16)?,
+        }
+        enc.set_buffer(3, norm_w_bf16)?;
+        enc.set_buffer(4, norm_out_bf16)?;
+        enc.set_bytes(5, &p)?;
+        enc.dispatch_threadgroups((num_tokens, 1, 1), (256, 1, 1))
     }
 
     /// Encodes elementwise `y = max(0, x)^2` on BF16 (supports in-place `x == y`).
@@ -916,6 +993,96 @@ impl<B: Backend> SharedRelu2MoeOps<B> {
         enc.dispatch_threadgroups((inter.div_ceil(rows_per_tg), pairs, 1), (128, 1, 1))?;
         enc.barrier()?;
 
+        enc.set_kernel(down_k)?;
+        enc.set_buffer(0, inter_bf16)?;
+        enc.set_buffer(1, w2_q)?;
+        enc.set_buffer(2, s2_bf16)?;
+        enc.set_buffer(3, z2_bf16)?;
+        enc.set_buffer(4, topk_idx_u32)?;
+        enc.set_buffer(5, topk_w_f32)?;
+        enc.set_buffer(6, out_f32)?;
+        enc.set_bytes(7, &p)?;
+        enc.dispatch_threadgroups((d.div_ceil(rows_per_tg), t, 1), (128, 1, 1))
+    }
+
+    /// Encodes only the up+ReLU² stage of MLX-Affine Q4/Q8 sparse MoE (allows overlapping
+    /// `relu2_bf16(shared_inter)` concurrently with routed `up` on `T == 1` decode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_moe_up_relu2_bf16(
+        &self,
+        enc: &mut B::Batch,
+        bits: u32,
+        x_bf16: B::View<'_>,
+        w1_q: B::View<'_>,
+        s1_bf16: B::View<'_>,
+        z1_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::mlx_moe_up_relu2_bf16";
+        validate_moe_basic(K, &p)?;
+        let (up_k, rows_per_tg) = if bits == 4 {
+            (&self.mlx_up_relu2_4b, 8usize)
+        } else if bits == 8 {
+            (&self.mlx_up_relu2_8b, 4usize)
+        } else {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("unsupported MLX MoE bit width {bits}"),
+            });
+        };
+        let pairs = (p.num_tokens as usize) * (p.top_k as usize);
+        let inter = p.inter_dim as usize;
+        enc.set_kernel(up_k)?;
+        enc.set_buffer(0, x_bf16)?;
+        enc.set_buffer(1, w1_q)?;
+        enc.set_buffer(2, s1_bf16)?;
+        enc.set_buffer(3, z1_bf16)?;
+        enc.set_buffer(4, topk_idx_u32)?;
+        enc.set_buffer(5, inter_bf16)?;
+        enc.set_bytes(6, &p)?;
+        enc.dispatch_threadgroups((inter.div_ceil(rows_per_tg), pairs, 1), (128, 1, 1))
+    }
+
+    /// Encodes only the down+combine stage of MLX-Affine Q4/Q8 sparse MoE (allows overlapping
+    /// `shared_down` concurrently with routed `down` on `T == 1` decode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mlx_moe_down_combine_f32(
+        &self,
+        enc: &mut B::Batch,
+        bits: u32,
+        inter_bf16: B::View<'_>,
+        w2_q: B::View<'_>,
+        s2_bf16: B::View<'_>,
+        z2_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        out_f32: B::View<'_>,
+        p: Relu2MoeParams,
+    ) -> Result<()> {
+        const K: &str = "SharedRelu2MoeOps::mlx_moe_down_combine_f32";
+        validate_moe_basic(K, &p)?;
+        let (down_k, rows_per_tg) = if bits == 4 {
+            (&self.mlx_down_combine_4b, 8usize)
+        } else if bits == 8 {
+            (&self.mlx_down_combine_8b, 4usize)
+        } else {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!("unsupported MLX MoE bit width {bits}"),
+            });
+        };
+        let d = p.hidden_dim as usize;
+        let t = p.num_tokens as usize;
         enc.set_kernel(down_k)?;
         enc.set_buffer(0, inter_bf16)?;
         enc.set_buffer(1, w2_q)?;

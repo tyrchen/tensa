@@ -39,6 +39,20 @@ struct Relu2ElemParams {
     uint pad2;
 };
 
+struct Add3RmsNormParams {
+    uint num_tokens;
+    uint hidden_dim;
+    float eps;
+    uint has_shared;
+};
+
+struct LogitsTopKParams {
+    uint num_rows;
+    uint vocab_size;
+    uint top_k;
+    uint num_chunks;
+};
+
 struct Relu2MoeParams {
     uint num_tokens;
     uint top_k;
@@ -498,6 +512,193 @@ TENSA_KERNEL add_f32_bf16_to_bf16(
     }
 }
 
+TENSA_KERNEL add3_f32_bf16_rmsnorm_bf16(
+    TENSA_GRID_PARAM,
+    bf16_t* Hidden,
+    const float* Routed,
+    const bf16_t* Shared,
+    const bf16_t* NormW,
+    bf16_t* NormOut,
+    Add3RmsNormParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint tid = threadIdx.x;
+    uint sgitg = tid >> 5;
+    uint lane = tid & 31u;
+    uint t = tgid.x;
+    if (t >= p.num_tokens || p.hidden_dim == 0u) return;
+
+    __shared__ float sg_sq[8];
+    ulong row_off = static_cast<ulong>(t) * p.hidden_dim;
+    bf16_t* h_row = Hidden + row_off;
+    const float* r_row = Routed + row_off;
+    const bf16_t* s_row = Shared + row_off;
+    bf16_t* o_row = NormOut + row_off;
+
+    float sum_sq = 0.0f;
+    for (uint c = tid; c < p.hidden_dim; c += 256u) {
+        float h = bf16_to_f32(h_row[c]) + r_row[c];
+        if (p.has_shared != 0u) h += bf16_to_f32(s_row[c]);
+        h_row[c] = f32_to_bf16(h);
+        sum_sq = fmaf(h, h, sum_sq);
+    }
+    float w_sum = simd_sum(sum_sq);
+    if (lane == 0u) sg_sq[sgitg] = w_sum;
+    __syncthreads();
+    float tot_sq = (sg_sq[0] + sg_sq[1]) + (sg_sq[2] + sg_sq[3])
+                 + (sg_sq[4] + sg_sq[5]) + (sg_sq[6] + sg_sq[7]);
+    float rstd = rsqrtf(tot_sq / static_cast<float>(p.hidden_dim) + p.eps);
+    for (uint c = tid; c < p.hidden_dim; c += 256u) {
+        o_row[c] = f32_to_bf16(bf16_to_f32(h_row[c]) * rstd * bf16_to_f32(NormW[c]));
+    }
+}
+
+TENSA_KERNEL bf16_logits_topk_pass1_f32(
+    TENSA_GRID_PARAM,
+    const bf16_t* Logits,
+    float* PartVals,
+    uint* PartIdxs,
+    LogitsTopKParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint tid = threadIdx.x;
+    uint sgitg = tid >> 5;
+    uint lane = tid & 31u;
+    uint chunk = tgid.x;
+    uint row = tgid.y;
+    if (chunk >= p.num_chunks || row >= p.num_rows || p.top_k == 0u || p.top_k > 64u) return;
+
+    uint base = chunk * 4096u;
+    uint len = (base < p.vocab_size) ? ((p.vocab_size - base < 4096u) ? (p.vocab_size - base) : 4096u) : 0u;
+    const bf16_t* src = Logits + static_cast<ulong>(row) * p.vocab_size + base;
+
+    __shared__ float s_v[4096];
+    __shared__ float sg_val[4];
+    __shared__ uint sg_idx[4];
+
+    for (uint i = tid; i < 4096u; i += 128u) {
+        if (i < len) {
+            float v = bf16_to_f32(src[i]);
+            s_v[i] = isfinite(v) ? v : -INFINITY;
+        } else {
+            s_v[i] = -INFINITY;
+        }
+    }
+    __syncthreads();
+
+    ulong out_base = (static_cast<ulong>(row) * p.num_chunks + chunk) * p.top_k;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        float lv = -INFINITY;
+        uint li = 0xFFFFFFFFu;
+        for (uint i = tid; i < len; i += 128u) {
+            float v = s_v[i];
+            if (v > lv) {
+                lv = v;
+                li = i;
+            }
+        }
+        float wmax = simd_max(lv);
+        uint w_idx = (lv == wmax && li < len) ? li : 0xFFFFFFFFu;
+        for (int off = 16; off > 0; off >>= 1) {
+            uint other = __shfl_xor_sync(0xFFFFFFFFu, w_idx, off);
+            w_idx = (other < w_idx) ? other : w_idx;
+        }
+        if (lane == 0u) {
+            sg_val[sgitg] = wmax;
+            sg_idx[sgitg] = w_idx;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float bv = -INFINITY;
+            uint bi = 0xFFFFFFFFu;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (sg_idx[s] < len && (sg_val[s] > bv || (sg_val[s] == bv && sg_idx[s] < bi))) {
+                    bv = sg_val[s];
+                    bi = sg_idx[s];
+                }
+            }
+            PartVals[out_base + k] = bv;
+            PartIdxs[out_base + k] = (bi < len) ? (base + bi) : 0xFFFFFFFFu;
+            if (bi < len) s_v[bi] = -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+
+TENSA_KERNEL bf16_logits_topk_pass2_f32(
+    TENSA_GRID_PARAM,
+    float* PartVals,
+    const uint* PartIdxs,
+    float* OutVals,
+    uint* OutIdxs,
+    LogitsTopKParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint tid = threadIdx.x;
+    uint sgitg = tid >> 5;
+    uint lane = tid & 31u;
+    uint row = tgid.y;
+    if (row >= p.num_rows || p.top_k == 0u || p.top_k > 64u) return;
+
+    uint total = p.num_chunks * p.top_k;
+    float* pv = PartVals + static_cast<ulong>(row) * total;
+    const uint* pi = PartIdxs + static_cast<ulong>(row) * total;
+    ulong out_base = static_cast<ulong>(row) * p.top_k;
+
+    __shared__ float sg_val[4];
+    __shared__ uint sg_tok[4];
+    __shared__ uint sg_pos[4];
+
+    for (uint k = 0u; k < p.top_k; ++k) {
+        float lv = -INFINITY;
+        uint ltok = 0xFFFFFFFFu;
+        uint lpos = 0xFFFFFFFFu;
+        for (uint i = tid; i < total; i += 128u) {
+            float v = pv[i];
+            uint tk = pi[i];
+            if (tk < p.vocab_size && (v > lv || (v == lv && tk < ltok))) {
+                lv = v;
+                ltok = tk;
+                lpos = i;
+            }
+        }
+        float wmax = simd_max(lv);
+        uint w_tok = (lv == wmax && ltok < p.vocab_size) ? ltok : 0xFFFFFFFFu;
+        for (int off = 16; off > 0; off >>= 1) {
+            uint other = __shfl_xor_sync(0xFFFFFFFFu, w_tok, off);
+            w_tok = (other < w_tok) ? other : w_tok;
+        }
+        uint w_pos = (ltok == w_tok && lv == wmax) ? lpos : 0xFFFFFFFFu;
+        for (int off = 16; off > 0; off >>= 1) {
+            uint other = __shfl_xor_sync(0xFFFFFFFFu, w_pos, off);
+            w_pos = (other < w_pos) ? other : w_pos;
+        }
+        if (lane == 0u) {
+            sg_val[sgitg] = wmax;
+            sg_tok[sgitg] = w_tok;
+            sg_pos[sgitg] = w_pos;
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            float bv = -INFINITY;
+            uint btok = 0xFFFFFFFFu;
+            uint bpos = 0xFFFFFFFFu;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (sg_tok[s] < p.vocab_size
+                    && (sg_val[s] > bv || (sg_val[s] == bv && sg_tok[s] < btok))) {
+                    bv = sg_val[s];
+                    btok = sg_tok[s];
+                    bpos = sg_pos[s];
+                }
+            }
+            OutVals[out_base + k] = bv;
+            OutIdxs[out_base + k] = (btok < p.vocab_size) ? btok : 0u;
+            if (bpos < total) pv[bpos] = -INFINITY;
+        }
+        __syncthreads();
+    }
+}
+
 TENSA_KERNEL bf16_moe_up_relu2_bf16(
     TENSA_GRID_PARAM,
     const bf16_t* X,
@@ -929,13 +1130,11 @@ TENSA_KERNEL mlx_moe_build_tiles_u32(
     __shared__ uint tg_exp_start[256];
     __shared__ uint tg_simt_off[256];
     __shared__ uint tg_nax_off[256];
-    __shared__ uint tg_cursor[256];
+    __shared__ uint tg_topk_chunk[1024];
     __shared__ uint tg_simt_total;
 
     tg_cnt[tid] = 0u;
     tg_cnt[tid + 128u] = 0u;
-    tg_cursor[tid] = 0u;
-    tg_cursor[tid + 128u] = 0u;
     __syncthreads();
 
     uint pairs = p.num_tokens * p.top_k;
@@ -1002,12 +1201,26 @@ TENSA_KERNEL mlx_moe_build_tiles_u32(
         }
     }
 
-    for (uint pair = tid; pair < pairs; pair += 128u) {
-        uint e = TopKIdx[pair];
-        if (e < p.num_experts) {
-            uint pos = atomicAdd(&tg_cursor[e], 1u);
-            SortedPairs[tg_exp_start[e] + pos] = pair;
+    uint e0 = tid;
+    uint e1 = tid + 128u;
+    bool has0 = (e0 < p.num_experts) && (tg_cnt[e0] != 0u);
+    bool has1 = (e1 < p.num_experts) && (tg_cnt[e1] != 0u);
+    uint cur0 = has0 ? tg_exp_start[e0] : 0u;
+    uint cur1 = has1 ? tg_exp_start[e1] : 0u;
+    for (uint base_p = 0u; base_p < pairs; base_p += 1024u) {
+        uint chunk = (pairs - base_p < 1024u) ? (pairs - base_p) : 1024u;
+        for (uint i = tid; i < chunk; i += 128u) {
+            tg_topk_chunk[i] = TopKIdx[base_p + i];
         }
+        __syncthreads();
+        if (has0 || has1) {
+            for (uint i = 0u; i < chunk; ++i) {
+                uint e = tg_topk_chunk[i];
+                if (has0 && e == e0) SortedPairs[cur0++] = base_p + i;
+                if (has1 && e == e1) SortedPairs[cur1++] = base_p + i;
+            }
+        }
+        __syncthreads();
     }
 }
 

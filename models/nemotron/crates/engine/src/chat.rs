@@ -28,6 +28,7 @@ use crate::{
     prefix_cache::{DEFAULT_PREFIX_CACHE_SLOTS, NemotronPrefixCache, PrefixCacheStats},
     sampler::{SamplingParams, TokenSampler},
     session::{NemotronSessionId, SessionState},
+    speculative::{NgramSpecDrafter, SpeculativeMambaStage},
     template::{
         ChatMessage, NemotronChatTemplate, TemplateRenderOptions, ToolCallRecord, ToolDefinition,
     },
@@ -48,6 +49,8 @@ pub struct GenerationOptions {
     pub stop_sequences: Vec<String>,
     /// Enable consecutive 8-gram repetition loop guard.
     pub enable_loop_breaker: bool,
+    /// Enable zero-extra-weight N-gram speculative decoding with O(1) Mamba-2 rollback.
+    pub enable_speculative: bool,
 }
 
 impl Default for GenerationOptions {
@@ -59,6 +62,7 @@ impl Default for GenerationOptions {
             truncate_history_thinking: true,
             stop_sequences: Vec::new(),
             enable_loop_breaker: true,
+            enable_speculative: true,
         }
     }
 }
@@ -174,6 +178,7 @@ pub struct NemotronChatModel<B: Backend> {
     tokenizer: Arc<Tokenizer>,
     template: NemotronChatTemplate,
     cache: NemotronCache<B>,
+    spec_stage: Option<SpeculativeMambaStage<B>>,
     prefix_cache: NemotronPrefixCache,
     active_session: Option<NemotronSessionId>,
     session_state: SessionState,
@@ -232,6 +237,7 @@ impl<B: NemotronBackend> NemotronChatModel<B> {
             tokenizer,
             template,
             cache,
+            spec_stage: None,
             prefix_cache: NemotronPrefixCache::new(prefix_cache_slots),
             active_session: None,
             session_state: SessionState::Idle,
@@ -256,6 +262,7 @@ impl<B: Backend> NemotronChatModel<B> {
             tokenizer,
             template,
             cache,
+            spec_stage: None,
             prefix_cache: NemotronPrefixCache::new(prefix_cache_slots),
             active_session: None,
             session_state: SessionState::Idle,
@@ -630,7 +637,7 @@ impl<B: Backend> NemotronChatModel<B> {
             });
         }
 
-        let mut next_tok = {
+        let next_tok = {
             let mut logits = first_logits.ok_or_else(|| {
                 NemotronError::InvalidArgument("missing prefill logits".to_owned())
             })?;
@@ -648,23 +655,46 @@ impl<B: Backend> NemotronChatModel<B> {
         let ttft_ms = started.elapsed().as_secs_f64() * 1000.0;
         let decode_start = Instant::now();
         let pure_greedy = opts.sampling.is_pure_greedy();
+        let gpu_topk_k = opts.sampling.gpu_topk_k();
+        let spec_eligible = opts.enable_speculative && (pure_greedy || gpu_topk_k.is_some());
+        let mut drafter = NgramSpecDrafter::default();
+        let mut full_history: Vec<u32> = if spec_eligible {
+            let mut h = Vec::with_capacity(prompt_tokens.len() + opts.max_tokens.min(4096));
+            h.extend_from_slice(prompt_tokens);
+            h
+        } else {
+            Vec::new()
+        };
+        let mut pending_batch: std::collections::VecDeque<u32> =
+            std::collections::VecDeque::with_capacity(4);
+        pending_batch.push_back(next_tok);
+        let mut early_draft_stop = false;
 
-        for step in 0..opts.max_tokens {
+        while let Some(cur_tok) = pending_batch.pop_front() {
             if is_cancelled(cancel) {
                 finish_reason = FinishReason::Cancelled;
+                if !pending_batch.is_empty() {
+                    early_draft_stop = true;
+                }
                 break;
             }
-            if self.eos_token_ids.contains(&next_tok) {
+            if self.eos_token_ids.contains(&cur_tok) {
                 finish_reason = if tool_calls.is_empty() {
                     FinishReason::Stop
                 } else {
                     FinishReason::ToolCalls
                 };
+                if !pending_batch.is_empty() {
+                    early_draft_stop = true;
+                }
                 break;
             }
 
-            generated_tokens.push(next_tok);
-            let piece = decoder.push(next_tok)?;
+            generated_tokens.push(cur_tok);
+            if spec_eligible {
+                full_history.push(cur_tok);
+            }
+            let piece = decoder.push(cur_tok)?;
             if !piece.is_empty() {
                 let (safe, hit_stop) = stop_filter.push(&piece);
                 if !safe.is_empty() {
@@ -679,31 +709,111 @@ impl<B: Backend> NemotronChatModel<B> {
                 }
                 if hit_stop {
                     finish_reason = FinishReason::StopSequence;
+                    if !pending_batch.is_empty() {
+                        early_draft_stop = true;
+                    }
                     break;
                 }
             }
 
             if let Some(ref mut lb) = loop_breaker
-                && lb.push(next_tok)
+                && lb.push(cur_tok)
             {
                 finish_reason = FinishReason::RepetitionLoop;
+                if !pending_batch.is_empty() {
+                    early_draft_stop = true;
+                }
                 break;
             }
 
-            if step + 1 >= opts.max_tokens || self.cache.seq_len() >= self.cache.max_context() {
+            if generated_tokens.len() >= opts.max_tokens {
+                finish_reason = FinishReason::Length;
+                if !pending_batch.is_empty() {
+                    early_draft_stop = true;
+                }
+                break;
+            }
+
+            // Still draining already-verified tokens from the previous speculative pass?
+            if !pending_batch.is_empty() {
+                continue;
+            }
+
+            if self.cache.seq_len() >= self.cache.max_context() {
                 finish_reason = FinishReason::Length;
                 break;
             }
 
+            // Try zero-extra-weight N-gram speculative verification when eligible and a draft
+            // matches recent history (`1..=3` drafts verified in one `M = 2..=4` pass).
+            let rem_tokens = opts.max_tokens.saturating_sub(generated_tokens.len());
+            let rem_ctx = self
+                .cache
+                .max_context()
+                .saturating_sub(self.cache.seq_len() + 1);
+            let draft_limit = rem_tokens.saturating_sub(1).min(rem_ctx);
+            let drafts = if spec_eligible && draft_limit > 0 {
+                drafter.propose(&full_history, draft_limit)
+            } else {
+                Vec::new()
+            };
+
+            if !drafts.is_empty() {
+                if self.spec_stage.is_none() {
+                    match self.engine.new_speculative_stage() {
+                        Ok(st) => self.spec_stage = Some(st),
+                        Err(err) => {
+                            let dev = Arc::clone(self.engine.device());
+                            let _ = self.cache.reset(dev.as_ref());
+                            self.active_session = None;
+                            self.session_state = SessionState::Poisoned(err.to_string());
+                            return Err(err);
+                        }
+                    }
+                }
+                let Some(stage) = self.spec_stage.as_ref() else {
+                    continue;
+                };
+                let top_k_req = gpu_topk_k.unwrap_or(1);
+                match self.engine.verify_speculative_step(
+                    cur_tok,
+                    &drafts,
+                    &mut self.cache,
+                    stage,
+                    top_k_req,
+                    pure_greedy,
+                    &mut sampler,
+                ) {
+                    Ok(outcome) => {
+                        drafter.record_outcome(drafts.len(), outcome.accepted_drafts);
+                        for tok in outcome.emitted_tokens {
+                            pending_batch.push_back(tok);
+                        }
+                        continue;
+                    }
+                    Err(err) => {
+                        let dev = Arc::clone(self.engine.device());
+                        let _ = self.cache.reset(dev.as_ref());
+                        self.active_session = None;
+                        self.session_state = SessionState::Poisoned(err.to_string());
+                        return Err(err);
+                    }
+                }
+            }
+
             let step_tok = if pure_greedy {
-                self.engine.decode_greedy_step(next_tok, &mut self.cache)
+                self.engine.decode_greedy_step(cur_tok, &mut self.cache)
+            } else if let Some(k) = gpu_topk_k {
+                self.engine
+                    .decode_topk_step(cur_tok, &mut self.cache, k)
+                    .and_then(|(ids, vals)| sampler.sample_gpu_topk(&ids, &vals))
             } else {
                 self.engine
-                    .forward_last_logits_f32(&[next_tok], &mut self.cache)
+                    .forward_last_logits_f32(&[cur_tok], &mut self.cache)
                     .and_then(|mut logits| sampler.sample(&mut logits, &generated_tokens))
             };
             match step_tok {
-                Ok(tok) => next_tok = tok,
+                Ok(tok) => pending_batch.push_back(tok),
                 Err(err) => {
                     let dev = Arc::clone(self.engine.device());
                     let _ = self.cache.reset(dev.as_ref());
@@ -712,6 +822,12 @@ impl<B: Backend> NemotronChatModel<B> {
                     return Err(err);
                 }
             }
+        }
+
+        // If an intermediate accepted draft token triggered EOS/stop/limit, detach live session so
+        // the next turn restores the exact immutable PrefixCache snapshot (zero ghost tokens).
+        if early_draft_stop {
+            self.active_session = None;
         }
 
         // Flush remaining UTF-8, stop-filter, and channel parser buffers.

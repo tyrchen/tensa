@@ -515,6 +515,88 @@ impl<B: Backend> NemotronWeightBackend<B> for MlxAffineWeights<B> {
         Ok(())
     }
 
+    fn supports_split_moe_small(&self) -> bool {
+        true
+    }
+
+    fn moe_routed_up_small_bf16(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        x_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        inter_bf16: B::View<'_>,
+        num_tokens: usize,
+    ) -> Result<()> {
+        let m = self
+            .moe
+            .get(slot.0)
+            .ok_or_else(|| NemotronError::InvalidArgument(format!("invalid MoE slot {slot:?}")))?;
+        let p = Relu2MoeParams {
+            num_tokens: num_tokens as u32,
+            top_k: self.cfg.num_experts_per_tok as u32,
+            hidden_dim: self.cfg.hidden_size as u32,
+            inter_dim: self.cfg.moe_intermediate_size as u32,
+            num_experts: self.cfg.n_routed_experts as u32,
+            group_size: self.group_size,
+            outer_denom: 1.0,
+            pad0: 0,
+        };
+        ops.relu2_moe.mlx_moe_up_relu2_bf16(
+            enc,
+            self.bits,
+            x_bf16,
+            m.w1_q.view(),
+            m.s1.view(),
+            m.z1.view(),
+            topk_idx_u32,
+            inter_bf16,
+            p,
+        )?;
+        Ok(())
+    }
+
+    fn moe_routed_down_small_f32(
+        &self,
+        enc: &mut B::Batch,
+        ops: &NemotronOps<B>,
+        slot: MoeSlotIdx,
+        inter_bf16: B::View<'_>,
+        topk_idx_u32: B::View<'_>,
+        topk_w_f32: B::View<'_>,
+        out_f32: B::View<'_>,
+        num_tokens: usize,
+    ) -> Result<()> {
+        let m = self
+            .moe
+            .get(slot.0)
+            .ok_or_else(|| NemotronError::InvalidArgument(format!("invalid MoE slot {slot:?}")))?;
+        let p = Relu2MoeParams {
+            num_tokens: num_tokens as u32,
+            top_k: self.cfg.num_experts_per_tok as u32,
+            hidden_dim: self.cfg.hidden_size as u32,
+            inter_dim: self.cfg.moe_intermediate_size as u32,
+            num_experts: self.cfg.n_routed_experts as u32,
+            group_size: self.group_size,
+            outer_denom: 1.0,
+            pad0: 0,
+        };
+        ops.relu2_moe.mlx_moe_down_combine_f32(
+            enc,
+            self.bits,
+            inter_bf16,
+            m.w2_q.view(),
+            m.s2.view(),
+            m.z2.view(),
+            topk_idx_u32,
+            topk_w_f32,
+            out_f32,
+            p,
+        )?;
+        Ok(())
+    }
+
     fn lm_head_bf16(
         &self,
         enc: &mut B::Batch,

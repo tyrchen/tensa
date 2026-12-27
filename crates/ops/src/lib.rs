@@ -88,10 +88,10 @@ pub use mamba2::{
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
-pub use moe_relu2::{Relu2ElemParams, Relu2MoeParams, SharedRelu2MoeOps};
+pub use moe_relu2::{Add3RmsNormParams, Relu2ElemParams, Relu2MoeParams, SharedRelu2MoeOps};
 pub use moe_router::{
-    MOE_ROUTER_MAX_EXPERTS, MOE_ROUTER_MAX_TOP_K, MoeFusedRouterParams, MoeSigmoidRouterParams,
-    SharedMoeRouterOps,
+    LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K, LogitsTopKParams, MOE_ROUTER_MAX_EXPERTS,
+    MOE_ROUTER_MAX_TOP_K, MoeFusedRouterParams, MoeSigmoidRouterParams, SharedMoeRouterOps,
 };
 pub use nvfp::{
     Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, NvfpMoeParams,

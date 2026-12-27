@@ -8,8 +8,8 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary, Placement,
-    Result,
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
+    Placement, Result,
 };
 
 /// Maximum routed experts supported by [`SharedMoeRouterOps`].
@@ -17,6 +17,26 @@ pub const MOE_ROUTER_MAX_EXPERTS: usize = 256;
 
 /// Maximum active experts per token (`top_k`) supported by [`SharedMoeRouterOps`].
 pub const MOE_ROUTER_MAX_TOP_K: usize = 16;
+
+/// Maximum Top-K candidates supported by [`SharedMoeRouterOps::bf16_logits_topk_f32`].
+pub const LOGITS_TOPK_MAX_K: usize = 64;
+
+/// Vocab chunk width per threadgroup in `bf16_logits_topk_pass1_f32`.
+pub const LOGITS_TOPK_CHUNK_SIZE: usize = 4096;
+
+/// Uniform parameters for `bf16_logits_topk_{pass1,pass2}_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogitsTopKParams {
+    /// Batch rows `M` (`1..=8`).
+    pub num_rows: u32,
+    /// Vocabulary size `V`.
+    pub vocab_size: u32,
+    /// Number of top candidates `K` (`1..=64`).
+    pub top_k: u32,
+    /// Chunk count `ceil(V / 4096)`.
+    pub num_chunks: u32,
+}
 
 /// Uniform parameters for `moe_sigmoid_bias_router_f32`.
 #[repr(C)]
@@ -78,10 +98,12 @@ pub struct MoeFusedRouterParams {
     pub pad1: u32,
 }
 
-/// Pre-compiled backend-generic Sigmoid-Bias MoE router dispatcher.
+/// Pre-compiled backend-generic Sigmoid-Bias MoE router and GPU logits Top-K dispatcher.
 pub struct SharedMoeRouterOps<B: Backend> {
     sigmoid_bias_router_f32: B::Kernel,
     linear_sigmoid_bias_router_bf16: B::Kernel,
+    bf16_logits_topk_pass1_f32: B::Kernel,
+    bf16_logits_topk_pass2_f32: B::Kernel,
     dummy_buf: B::Buffer,
 }
 
@@ -101,8 +123,109 @@ impl<B: Backend> SharedMoeRouterOps<B> {
         Ok(Self {
             sigmoid_bias_router_f32: lib.kernel("moe_sigmoid_bias_router_f32")?,
             linear_sigmoid_bias_router_bf16: lib.kernel("moe_linear_sigmoid_bias_router_bf16")?,
+            bf16_logits_topk_pass1_f32: lib.kernel("bf16_logits_topk_pass1_f32")?,
+            bf16_logits_topk_pass2_f32: lib.kernel("bf16_logits_topk_pass2_f32")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
         })
+    }
+
+    /// Encodes exact 2-stage GPU Top-K (`1 <= top_k <= 64`) over `logits_bf16 [num_rows, vocab]`,
+    /// writing descending `(out_vals_f32, out_idxs_u32)` of shape `[num_rows, top_k]`.
+    ///
+    /// Eliminates full-vocab D2H readback during non-greedy sampling and multi-token speculative
+    /// verification.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] on invalid geometry or undersized buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bf16_logits_topk_f32(
+        &self,
+        enc: &mut B::Batch,
+        logits_bf16: B::View<'_>,
+        part_vals_f32: B::View<'_>,
+        part_idxs_u32: B::View<'_>,
+        out_vals_f32: B::View<'_>,
+        out_idxs_u32: B::View<'_>,
+        num_rows: usize,
+        vocab_size: usize,
+        top_k: usize,
+    ) -> Result<()> {
+        const K: &str = "SharedMoeRouterOps::bf16_logits_topk_f32";
+        if num_rows == 0 || vocab_size == 0 || top_k == 0 || top_k > LOGITS_TOPK_MAX_K {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "invalid top-k geometry: rows={num_rows}, vocab={vocab_size}, k={top_k}"
+                ),
+            });
+        }
+        let k_eff = top_k.min(vocab_size);
+        let num_chunks = vocab_size.div_ceil(LOGITS_TOPK_CHUNK_SIZE);
+        let logits_need = num_rows
+            .checked_mul(vocab_size)
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "logits byte size overflow".to_owned(),
+            })?;
+        let part_need = num_rows
+            .checked_mul(num_chunks)
+            .and_then(|v| v.checked_mul(k_eff))
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "partial byte size overflow".to_owned(),
+            })?;
+        let out_need = num_rows
+            .checked_mul(k_eff)
+            .and_then(|v| v.checked_mul(4))
+            .ok_or_else(|| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "output byte size overflow".to_owned(),
+            })?;
+        if logits_bf16.len_bytes() < logits_need
+            || part_vals_f32.len_bytes() < part_need
+            || part_idxs_u32.len_bytes() < part_need
+            || out_vals_f32.len_bytes() < out_need
+            || out_idxs_u32.len_bytes() < out_need
+        {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: "undersized logits, partial, or output buffer".to_owned(),
+            });
+        }
+        let p = LogitsTopKParams {
+            num_rows: u32::try_from(num_rows).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_rows overflow".to_owned(),
+            })?,
+            vocab_size: u32::try_from(vocab_size).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "vocab_size overflow".to_owned(),
+            })?,
+            top_k: k_eff as u32,
+            num_chunks: u32::try_from(num_chunks).map_err(|_| BackendError::InvalidArgs {
+                kernel: K,
+                reason: "num_chunks overflow".to_owned(),
+            })?,
+        };
+
+        enc.set_kernel(&self.bf16_logits_topk_pass1_f32)?;
+        enc.set_buffer(0, logits_bf16)?;
+        enc.set_buffer(1, B::reborrow(part_vals_f32))?;
+        enc.set_buffer(2, B::reborrow(part_idxs_u32))?;
+        enc.set_bytes(3, &p)?;
+        enc.dispatch_threadgroups((num_chunks, num_rows, 1), (128, 1, 1))?;
+        enc.barrier()?;
+
+        enc.set_kernel(&self.bf16_logits_topk_pass2_f32)?;
+        enc.set_buffer(0, part_vals_f32)?;
+        enc.set_buffer(1, part_idxs_u32)?;
+        enc.set_buffer(2, out_vals_f32)?;
+        enc.set_buffer(3, out_idxs_u32)?;
+        enc.set_bytes(4, &p)?;
+        enc.dispatch_threadgroups((1, num_rows, 1), (128, 1, 1))
     }
 
     /// Encodes fused BF16 linear projection + Sigmoid + optional `e_score_correction_bias` Top-K

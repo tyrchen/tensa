@@ -18,11 +18,11 @@ use tensa_core::{
 };
 use tensa_metal::MetalContext;
 use tensa_ops::{
-    KvHadamardParams, KvRotQuant4bParams, Mamba2ConvParams, Mamba2NormParams, Mamba2SsmParams,
-    MoeFusedRouterParams, MoeSigmoidRouterParams, NVFP_MOE_TILE_BYTES, NopeAttnParams,
-    NopeKvAppendParams, Relu2MoeParams, SharedKvRotOps, SharedMamba2Ops, SharedMoeRouterOps,
-    SharedNopeAttnOps, SharedNvfpOps, SharedRelu2MoeOps, kv_rot_4b_group_size,
-    metal::SharedOpsLibrary,
+    KvHadamardParams, KvRotQuant4bParams, LOGITS_TOPK_CHUNK_SIZE, Mamba2ConvParams,
+    Mamba2NormParams, Mamba2SsmParams, MoeFusedRouterParams, MoeSigmoidRouterParams,
+    NVFP_MOE_TILE_BYTES, NopeAttnParams, NopeKvAppendParams, Relu2MoeParams, SharedKvRotOps,
+    SharedMamba2Ops, SharedMoeRouterOps, SharedNopeAttnOps, SharedNvfpOps, SharedRelu2MoeOps,
+    kv_rot_4b_group_size, metal::SharedOpsLibrary,
 };
 
 struct Rng(u64);
@@ -1572,4 +1572,397 @@ fn test_cascade3_fast_paths_metal_parity() {
         "add_f32_bf16_to_bf16 diff: {}",
         max_abs_diff(&cpu_comb, &gpu_comb)
     );
+}
+
+#[test]
+fn test_route_a_add3_rmsnorm_and_gpu_topk_metal_parity() {
+    let ctx = Arc::new(MetalContext::new().expect("metal"));
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("lib");
+    let moe = SharedRelu2MoeOps::<MetalContext>::from_library(lib.library()).expect("moe ops");
+    let router =
+        SharedMoeRouterOps::<MetalContext>::from_library(&ctx, lib.library()).expect("router ops");
+    let mut rng = Rng::new(0xA10A_2026);
+
+    // 1. Fused 3-way add + RMSNorm parity across both D=2688 (register fast path) and D=128
+    // (general path), with and without shared expert residual.
+    for (t, d, has_shared) in [(3usize, 2688usize, true), (2, 2688, false), (2, 128, true)] {
+        let eps = 1e-5_f32;
+        let h_bytes = f32_to_bf16_bytes(&rng.vec(t * d, 0.5));
+        let h_in = bf16_bytes_to_f32(&h_bytes);
+        let routed = rng.vec(t * d, 0.35);
+        let shared_bytes = f32_to_bf16_bytes(&rng.vec(t * d, 0.25));
+        let shared_in = bf16_bytes_to_f32(&shared_bytes);
+        let nw_bytes = f32_to_bf16_bytes(
+            &rng.vec(d, 0.8)
+                .into_iter()
+                .map(|v| v + 1.0)
+                .collect::<Vec<_>>(),
+        );
+        let nw = bf16_bytes_to_f32(&nw_bytes);
+
+        let h_buf = ctx.device_buffer_from_slice(&h_bytes).expect("h");
+        let r_buf = ctx
+            .device_buffer_from_slice(&f32_bytes(&routed))
+            .expect("r");
+        let s_buf = ctx.device_buffer_from_slice(&shared_bytes).expect("s");
+        let w_buf = ctx.device_buffer_from_slice(&nw_bytes).expect("w");
+        let out_buf = ctx
+            .alloc_zeroed_buffer(t * d * 2, Placement::Host)
+            .expect("out");
+
+        let mut b = ctx.begin_batch().expect("batch");
+        moe.add3_f32_bf16_rmsnorm_bf16(
+            &mut b,
+            h_buf.view(),
+            r_buf.view(),
+            has_shared.then(|| s_buf.view()),
+            w_buf.view(),
+            out_buf.view(),
+            t,
+            d,
+            eps,
+        )
+        .expect("add3_rmsnorm");
+        b.commit_and_wait().expect("wait");
+
+        let mut exp_h = vec![0.0_f32; t * d];
+        let mut exp_h_f32 = vec![0.0_f32; t * d];
+        let mut exp_norm = vec![0.0_f32; t * d];
+        for ti in 0..t {
+            let mut ss = 0.0_f32;
+            for c in 0..d {
+                let idx = ti * d + c;
+                let v = h_in[idx] + routed[idx] + if has_shared { shared_in[idx] } else { 0.0 };
+                exp_h_f32[idx] = v;
+                exp_h[idx] = bf16::from_f32(v).to_f32();
+                ss += v * v;
+            }
+            let inv = 1.0 / (ss / d as f32 + eps).sqrt();
+            for (c, &w_c) in nw.iter().enumerate() {
+                let idx = ti * d + c;
+                exp_norm[idx] = bf16::from_f32(exp_h_f32[idx] * inv * w_c).to_f32();
+            }
+        }
+        let got_h = read_bf16::<MetalContext>(&h_buf);
+        let got_norm = read_bf16::<MetalContext>(&out_buf);
+        assert!(
+            max_abs_diff(&exp_h, &got_h) < 1.5e-2,
+            "add3 hidden diff (D={d}, shared={has_shared}): {}",
+            max_abs_diff(&exp_h, &got_h)
+        );
+        assert!(
+            max_abs_diff(&exp_norm, &got_norm) <= 0.032,
+            "add3 rmsnorm diff (D={d}, shared={has_shared}): {}",
+            max_abs_diff(&exp_norm, &got_norm)
+        );
+    }
+
+    // 2. Exact 2-stage GPU Top-K parity for M=1 and M=4, K=1 and K=40, V=10000 (spanning 3 chunks).
+    for (m, v, k) in [(1usize, 10_000usize, 1usize), (4, 10_000, 40)] {
+        let mut logits_f32 = rng.vec(m * v, 6.0);
+        // Inject explicit ties across different chunks to verify deterministic lowest-ID tie-break.
+        logits_f32[17] = 9.5;
+        logits_f32[4111] = 9.5;
+        logits_f32[9000] = 9.5;
+        let logits_bytes = f32_to_bf16_bytes(&logits_f32);
+        let logits_q = bf16_bytes_to_f32(&logits_bytes);
+        let num_chunks = v.div_ceil(LOGITS_TOPK_CHUNK_SIZE);
+
+        let logits_buf = ctx.device_buffer_from_slice(&logits_bytes).expect("logits");
+        let pv = ctx
+            .alloc_zeroed_buffer(m * num_chunks * k * 4, Placement::Device)
+            .expect("pv");
+        let pi = ctx
+            .alloc_zeroed_buffer(m * num_chunks * k * 4, Placement::Device)
+            .expect("pi");
+        let ov = ctx
+            .alloc_zeroed_buffer(m * k * 4, Placement::Host)
+            .expect("ov");
+        let oi = ctx
+            .alloc_zeroed_buffer(m * k * 4, Placement::Host)
+            .expect("oi");
+
+        let mut b = ctx.begin_batch().expect("batch");
+        router
+            .bf16_logits_topk_f32(
+                &mut b,
+                logits_buf.view(),
+                pv.view(),
+                pi.view(),
+                ov.view(),
+                oi.view(),
+                m,
+                v,
+                k,
+            )
+            .expect("gpu topk");
+        b.commit_and_wait().expect("wait");
+
+        let got_vals = read_f32::<MetalContext>(&ov);
+        let got_idxs = read_u32::<MetalContext>(&oi);
+
+        for row in 0..m {
+            let mut pairs: Vec<(u32, f32)> =
+                (0..v).map(|j| (j as u32, logits_q[row * v + j])).collect();
+            pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for ki in 0..k {
+                let (exp_id, exp_val) = pairs[ki];
+                assert_eq!(
+                    got_idxs[row * k + ki],
+                    exp_id,
+                    "GPU Top-K id mismatch at row={row}, k={ki} (M={m}, K={k})"
+                );
+                assert!(
+                    (got_vals[row * k + ki] - exp_val).abs() <= 1e-6,
+                    "GPU Top-K val mismatch at row={row}, k={ki}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn test_route_b_mamba2_verify_and_rollback_metal_parity() {
+    let ctx = Arc::new(MetalContext::new().expect("metal"));
+    let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("lib");
+    let ops =
+        SharedMamba2Ops::<MetalContext>::from_library(&ctx, lib.library()).expect("mamba2 ops");
+    let mut rng = Rng::new(0xB20B_2026);
+
+    let m = 4usize;
+    let h = 8usize;
+    let dh = 16usize;
+    let ns = 32usize;
+    let ng = 2usize;
+    let ck = 4usize;
+    let keep = ck - 1;
+    let d_inner = h * dh;
+    let conv_dim = d_inner + 2 * ng * ns;
+    let in_stride = d_inner + conv_dim + h;
+
+    let proj_bytes = f32_to_bf16_bytes(&rng.vec(m * in_stride, 0.3));
+    let conv_w_bytes = f32_to_bf16_bytes(&rng.vec(conv_dim * ck, 0.25));
+    let conv_b_bytes = f32_to_bf16_bytes(&rng.vec(conv_dim, 0.1));
+    let init_conv_bytes = f32_to_bf16_bytes(&rng.vec(keep * conv_dim, 0.2));
+    let init_ssm = rng.vec(h * dh * ns, 0.15);
+    let a_log = rng
+        .vec(h, 0.5)
+        .into_iter()
+        .map(|v| v - 1.0)
+        .collect::<Vec<_>>();
+    let dt_bias = rng.vec(h, 0.3);
+    let d_skip = rng.vec(h, 0.4);
+
+    // Reference: step token-by-token (T=1) saving every intermediate conv + ssm state.
+    let mut ref_conv_cur = ctx.device_buffer_from_slice(&init_conv_bytes).expect("rc");
+    let mut ref_conv_nxt = ctx
+        .alloc_zeroed_buffer(keep * conv_dim * 2, Placement::Host)
+        .expect("rcn");
+    let ref_ssm = ctx
+        .device_buffer_from_slice(&f32_bytes(&init_ssm))
+        .expect("rs");
+    let conv_w_b = ctx.device_buffer_from_slice(&conv_w_bytes).expect("cw");
+    let conv_b_b = ctx.device_buffer_from_slice(&conv_b_bytes).expect("cb");
+    let a_b = ctx.device_buffer_from_slice(&f32_bytes(&a_log)).expect("a");
+    let dt_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&dt_bias))
+        .expect("dt");
+    let d_b = ctx
+        .device_buffer_from_slice(&f32_bytes(&d_skip))
+        .expect("d");
+    let proj_b = ctx.device_buffer_from_slice(&proj_bytes).expect("proj");
+    let xbc_step = ctx
+        .alloc_zeroed_buffer(conv_dim * 2, Placement::Host)
+        .expect("xbc1");
+    let y_step = ctx
+        .alloc_zeroed_buffer(d_inner * 4, Placement::Host)
+        .expect("y1");
+
+    let mut ref_y = Vec::with_capacity(m * d_inner);
+    let mut ref_conv_states = Vec::with_capacity(m);
+    let mut ref_ssm_states = Vec::with_capacity(m);
+    for t in 0..m {
+        let proj_t = proj_b.slice(t * in_stride * 2, in_stride * 2).expect("pt");
+        let mut b = ctx.begin_batch().expect("b");
+        ops.conv1d_silu_bf16(
+            &mut b,
+            proj_t,
+            ref_conv_cur.view(),
+            conv_w_b.view(),
+            Some(conv_b_b.view()),
+            xbc_step.view(),
+            ref_conv_nxt.view(),
+            Mamba2ConvParams {
+                num_tokens: 1,
+                conv_dim: conv_dim as u32,
+                conv_k: ck as u32,
+                in_stride: in_stride as u32,
+                conv_off: d_inner as u32,
+                has_bias: 1,
+                pad0: 0,
+                pad1: 0,
+            },
+        )
+        .expect("step conv");
+        b.barrier().expect("bar");
+        ops.ssm_step_f32(
+            &mut b,
+            xbc_step.view(),
+            proj_t,
+            a_b.view(),
+            dt_b.view(),
+            d_b.view(),
+            ref_ssm.view(),
+            y_step.view(),
+            Mamba2SsmParams {
+                num_tokens: 1,
+                num_heads: h as u32,
+                d_head: dh as u32,
+                n_state: ns as u32,
+                n_groups: ng as u32,
+                conv_dim: conv_dim as u32,
+                in_stride: in_stride as u32,
+                dt_off: (d_inner + conv_dim) as u32,
+                chunk_size: 8,
+                num_chunks: 1,
+                dt_min: 0.001,
+                dt_max: 0.1,
+            },
+        )
+        .expect("step ssm");
+        b.commit_and_wait().expect("wait");
+        std::mem::swap(&mut ref_conv_cur, &mut ref_conv_nxt);
+        ref_y.extend_from_slice(&read_f32::<MetalContext>(&y_step));
+        ref_conv_states.push(read_bf16::<MetalContext>(&ref_conv_cur));
+        ref_ssm_states.push(read_f32::<MetalContext>(&ref_ssm));
+    }
+
+    // Speculative verify pass over all M=4 tokens in one batch!
+    let v_conv_prev = ctx.device_buffer_from_slice(&init_conv_bytes).expect("vcp");
+    let v_conv_new = ctx
+        .alloc_zeroed_buffer(keep * conv_dim * 2, Placement::Host)
+        .expect("vcn");
+    let v_conv_stage = ctx
+        .alloc_zeroed_buffer((m - 1) * keep * conv_dim * 2, Placement::Host)
+        .expect("vcs");
+    let v_ssm = ctx
+        .device_buffer_from_slice(&f32_bytes(&init_ssm))
+        .expect("vs");
+    let v_ssm_stage = ctx
+        .alloc_zeroed_buffer((m - 1) * h * dh * ns * 4, Placement::Host)
+        .expect("vss");
+    let v_xbc = ctx
+        .alloc_zeroed_buffer(m * conv_dim * 2, Placement::Host)
+        .expect("vxbc");
+    let v_y = ctx
+        .alloc_zeroed_buffer(m * d_inner * 4, Placement::Host)
+        .expect("vy");
+
+    let mut b = ctx.begin_batch().expect("vb");
+    ops.conv1d_silu_verify_bf16(
+        &mut b,
+        proj_b.view(),
+        v_conv_prev.view(),
+        conv_w_b.view(),
+        Some(conv_b_b.view()),
+        v_xbc.view(),
+        v_conv_new.view(),
+        v_conv_stage.view(),
+        Mamba2ConvParams {
+            num_tokens: m as u32,
+            conv_dim: conv_dim as u32,
+            conv_k: ck as u32,
+            in_stride: in_stride as u32,
+            conv_off: d_inner as u32,
+            has_bias: 1,
+            pad0: 0,
+            pad1: 0,
+        },
+    )
+    .expect("verify conv");
+    b.barrier().expect("bar");
+    ops.ssm_verify_f32(
+        &mut b,
+        v_xbc.view(),
+        proj_b.view(),
+        a_b.view(),
+        dt_b.view(),
+        d_b.view(),
+        v_ssm.view(),
+        v_ssm_stage.view(),
+        v_y.view(),
+        Mamba2SsmParams {
+            num_tokens: m as u32,
+            num_heads: h as u32,
+            d_head: dh as u32,
+            n_state: ns as u32,
+            n_groups: ng as u32,
+            conv_dim: conv_dim as u32,
+            in_stride: in_stride as u32,
+            dt_off: (d_inner + conv_dim) as u32,
+            chunk_size: 8,
+            num_chunks: 1,
+            dt_min: 0.001,
+            dt_max: 0.1,
+        },
+    )
+    .expect("verify ssm");
+    b.commit_and_wait().expect("wait");
+
+    let got_y = read_f32::<MetalContext>(&v_y);
+    assert!(
+        max_abs_diff(&ref_y, &got_y) < 1e-4,
+        "mamba2 verify y diff: {}",
+        max_abs_diff(&ref_y, &got_y)
+    );
+    assert!(
+        max_abs_diff(
+            &ref_conv_states[m - 1],
+            &read_bf16::<MetalContext>(&v_conv_new)
+        ) < 1e-5,
+        "mamba2 verify final conv state diff"
+    );
+    assert!(
+        max_abs_diff(&ref_ssm_states[m - 1], &read_f32::<MetalContext>(&v_ssm)) < 1e-4,
+        "mamba2 verify final ssm state diff"
+    );
+
+    // Verify O(1) GPU-to-GPU rollback via `copy_bytes_u32` restores every intermediate slot
+    // t=0..m-1!
+    let conv_slot_bytes = keep * conv_dim * 2;
+    let ssm_slot_bytes = h * dh * ns * 4;
+    for slot in 0..(m - 1) {
+        let mut rb = ctx.begin_batch().expect("rb");
+        ops.copy_bytes_u32(
+            &mut rb,
+            v_conv_stage
+                .slice(slot * conv_slot_bytes, conv_slot_bytes)
+                .expect("cs"),
+            v_conv_new.view(),
+            conv_slot_bytes,
+        )
+        .expect("copy conv");
+        ops.copy_bytes_u32(
+            &mut rb,
+            v_ssm_stage
+                .slice(slot * ssm_slot_bytes, ssm_slot_bytes)
+                .expect("ss"),
+            v_ssm.view(),
+            ssm_slot_bytes,
+        )
+        .expect("copy ssm");
+        rb.commit_and_wait().expect("wait");
+
+        assert!(
+            max_abs_diff(
+                &ref_conv_states[slot],
+                &read_bf16::<MetalContext>(&v_conv_new)
+            ) < 1e-5,
+            "mamba2 rollback conv slot {slot} mismatch"
+        );
+        assert!(
+            max_abs_diff(&ref_ssm_states[slot], &read_f32::<MetalContext>(&v_ssm)) < 1e-4,
+            "mamba2 rollback ssm slot {slot} mismatch"
+        );
+    }
 }

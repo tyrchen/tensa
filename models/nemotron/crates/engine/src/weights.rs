@@ -157,6 +157,58 @@ pub trait NemotronWeightBackend<B: Backend>: Send + Sync + fmt::Debug {
         num_tokens: usize,
     ) -> Result<()>;
 
+    /// Returns `true` when this backend supports split small-batch (`1 <= T <= 4`) routed up/down
+    /// dispatch so `relu2(shared_inter)` overlaps with `routed_up` and `shared_down` overlaps with
+    /// `routed_down`.
+    fn supports_split_moe_small(&self) -> bool {
+        false
+    }
+
+    /// Split small-batch (`1 <= T <= 4`) routed up+ReLU² stage (`x_bf16 [T, D] -> inter_bf16 [T*K,
+    /// I]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NemotronError::UnsupportedFeature`] unless overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_routed_up_small_bf16(
+        &self,
+        _enc: &mut B::Batch,
+        _ops: &NemotronOps<B>,
+        _slot: MoeSlotIdx,
+        _x_bf16: B::View<'_>,
+        _topk_idx_u32: B::View<'_>,
+        _inter_bf16: B::View<'_>,
+        _num_tokens: usize,
+    ) -> Result<()> {
+        Err(NemotronError::UnsupportedFeature(
+            "split small-batch routed MoE up not supported by this weight backend".to_owned(),
+        ))
+    }
+
+    /// Split small-batch (`1 <= T <= 4`) routed down+combine stage (`inter_bf16 [T*K, I] -> out_f32
+    /// [T, D]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NemotronError::UnsupportedFeature`] unless overridden.
+    #[allow(clippy::too_many_arguments)]
+    fn moe_routed_down_small_f32(
+        &self,
+        _enc: &mut B::Batch,
+        _ops: &NemotronOps<B>,
+        _slot: MoeSlotIdx,
+        _inter_bf16: B::View<'_>,
+        _topk_idx_u32: B::View<'_>,
+        _topk_w_f32: B::View<'_>,
+        _out_f32: B::View<'_>,
+        _num_tokens: usize,
+    ) -> Result<()> {
+        Err(NemotronError::UnsupportedFeature(
+            "split small-batch routed MoE down not supported by this weight backend".to_owned(),
+        ))
+    }
+
     /// Final LM head projection (`x_bf16 [m, D] -> logits_bf16 [m, vocab_size]`).
     ///
     /// # Errors

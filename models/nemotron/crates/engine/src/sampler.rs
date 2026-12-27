@@ -51,6 +51,20 @@ impl SamplingParams {
         self.temperature <= 0.0 && (self.repetition_penalty - 1.0).abs() < 1e-6
     }
 
+    /// Returns `Some(k)` when sampling can use the exact GPU Top-K fast path (`repetition_penalty
+    /// == 1.0` and `1 <= top_k <= 64`, avoiding full-vocab D2H logits readback).
+    #[must_use]
+    pub fn gpu_topk_k(&self) -> Option<usize> {
+        if self.temperature > 0.0
+            && (self.repetition_penalty - 1.0).abs() < 1e-6
+            && (1..=64).contains(&self.top_k)
+        {
+            Some(self.top_k)
+        } else {
+            None
+        }
+    }
+
     /// Validates parameter ranges.
     ///
     /// # Errors
@@ -170,7 +184,128 @@ impl TokenSampler {
             pairs.truncate(k);
         }
         pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+        self.sample_sorted_scaled_pairs(pairs)
+    }
 
+    /// Samples the next token ID directly from pre-sorted GPU Top-K `(ids, raw_vals)` candidates
+    /// (exact match to [`Self::sample`] when `repetition_penalty == 1.0` and `1 <= top_k <= 64`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NemotronError::Numerical`] if all candidate values are non-finite.
+    pub fn sample_gpu_topk(&mut self, ids: &[u32], vals: &[f32]) -> Result<u32> {
+        if ids.is_empty() || ids.len() != vals.len() {
+            return Err(NemotronError::InvalidArgument(
+                "GPU top-k ids and vals must be non-empty and equal length".to_owned(),
+            ));
+        }
+        if self.params.temperature <= 0.0 {
+            if !vals[0].is_finite() {
+                return Err(NemotronError::Numerical(
+                    "all top-k logits non-finite".to_owned(),
+                ));
+            }
+            return Ok(ids[0]);
+        }
+        let inv_temp = 1.0 / self.params.temperature;
+        let mut pairs: Vec<(u32, f32)> = ids
+            .iter()
+            .zip(vals.iter())
+            .filter_map(|(&id, &v)| v.is_finite().then_some((id, v * inv_temp)))
+            .collect();
+        if pairs.is_empty() {
+            return Err(NemotronError::Numerical(
+                "all GPU top-k logits non-finite".to_owned(),
+            ));
+        }
+        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        self.sample_sorted_scaled_pairs(pairs)
+    }
+
+    /// Computes normalized target probabilities for pre-sorted GPU Top-K `(ids, raw_vals)`
+    /// candidates (used by lossless speculative rejection sampling).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NemotronError::Numerical`] if all candidate values are non-finite.
+    pub fn topk_distribution(&self, ids: &[u32], vals: &[f32]) -> Result<Vec<(u32, f32)>> {
+        if ids.is_empty() || ids.len() != vals.len() {
+            return Err(NemotronError::InvalidArgument(
+                "GPU top-k ids and vals must be non-empty and equal length".to_owned(),
+            ));
+        }
+        if self.params.temperature <= 0.0 {
+            if !vals[0].is_finite() {
+                return Err(NemotronError::Numerical(
+                    "all top-k logits non-finite".to_owned(),
+                ));
+            }
+            return Ok(vec![(ids[0], 1.0)]);
+        }
+        let inv_temp = 1.0 / self.params.temperature;
+        let mut pairs: Vec<(u32, f32)> = ids
+            .iter()
+            .zip(vals.iter())
+            .filter_map(|(&id, &v)| v.is_finite().then_some((id, v * inv_temp)))
+            .collect();
+        if pairs.is_empty() {
+            return Err(NemotronError::Numerical(
+                "all GPU top-k logits non-finite".to_owned(),
+            ));
+        }
+        pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let max_l = pairs[0].1;
+        let mut probs: Vec<(u32, f32)> = Vec::with_capacity(pairs.len());
+        let mut sum = 0.0f32;
+        for (id, l) in pairs {
+            let p = (l - max_l).exp();
+            sum += p;
+            probs.push((id, p));
+        }
+        if sum <= 0.0 || !sum.is_finite() {
+            return Ok(vec![(probs[0].0, 1.0)]);
+        }
+        let mut keep = probs.len();
+        if self.params.top_p < 1.0 {
+            let mut cum = 0.0f32;
+            let threshold = self.params.top_p * sum;
+            for (idx, &(_, p)) in probs.iter().enumerate() {
+                cum += p;
+                if cum >= threshold {
+                    keep = idx + 1;
+                    break;
+                }
+            }
+        }
+        probs.truncate(keep.max(1));
+        let norm_sum: f32 = probs.iter().map(|&(_, p)| p).sum();
+        for (_, p) in &mut probs {
+            *p /= norm_sum;
+        }
+        Ok(probs)
+    }
+
+    /// Samples one token from a normalized probability distribution (used by speculative decoding).
+    #[must_use]
+    pub fn sample_from_probs(&mut self, probs: &[(u32, f32)]) -> u32 {
+        let u = self.next_f32();
+        let mut acc = 0.0f32;
+        for &(id, p) in probs {
+            acc += p;
+            if acc >= u {
+                return id;
+            }
+        }
+        probs[probs.len() - 1].0
+    }
+
+    /// Draws one uniform `f32` in `[0, 1)` from the deterministic PRNG.
+    #[must_use]
+    pub fn next_uniform_f32(&mut self) -> f32 {
+        self.next_f32()
+    }
+
+    fn sample_sorted_scaled_pairs(&mut self, pairs: Vec<(u32, f32)>) -> Result<u32> {
         let max_l = pairs[0].1;
         let mut probs: Vec<(u32, f32)> = Vec::with_capacity(pairs.len());
         let mut sum = 0.0f32;

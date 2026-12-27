@@ -483,3 +483,147 @@ fn chat_model_8dim_lifecycle_cancel_isolation_and_prefix_reuse() {
     // Verify template compilation roundtrip.
     let _tpl = NemotronChatTemplate::load_from_dir(tmp.path()).expect("tpl");
 }
+
+#[test]
+fn speculative_verify_and_gpu_topk_match_non_speculative_reference() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let _cfg = write_synthetic_bf16_dir(tmp.path(), 0x5EC0_2026);
+    let dev = Arc::new(MetalContext::new().expect("metal"));
+
+    // 1. Direct engine check: speculative verify + partial rollback leaves hybrid Mamba-2 + NoPE
+    // cache identical to single-token stepping.
+    let mut engine = NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load");
+    let stage = engine.new_speculative_stage().expect("stage");
+    let prefix = [10u32, 20, 30, 40, 10, 20, 30];
+
+    let mut ref_cache = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("ref cache");
+    let first_logits = engine
+        .forward_last_logits_f32(&prefix, &mut ref_cache)
+        .expect("prefill ref");
+    let t0 = first_logits
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .expect("argmax")
+        .0 as u32;
+    let t1 = engine
+        .decode_greedy_step(t0, &mut ref_cache)
+        .expect("step 1");
+    let t2 = engine
+        .decode_greedy_step(t1, &mut ref_cache)
+        .expect("step 2");
+    let t3 = engine
+        .decode_greedy_step(t2, &mut ref_cache)
+        .expect("step 3");
+
+    // Deliberately supply 1 matching draft + 2 wrong drafts so rollback to slot=1 runs!
+    let mut spec_cache = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("spec cache");
+    let _ = engine
+        .forward_last_logits_f32(&prefix, &mut spec_cache)
+        .expect("prefill spec");
+    let wrong_a = (t2 + 1) % 64;
+    let wrong_b = (t2 + 2) % 64;
+    let mut sampler = tensa_nemotron::TokenSampler::new(SamplingParams::greedy()).expect("sampler");
+    let out = engine
+        .verify_speculative_step(
+            t0,
+            &[t1, wrong_a, wrong_b],
+            &mut spec_cache,
+            &stage,
+            1,
+            true,
+            &mut sampler,
+        )
+        .expect("spec verify");
+    assert_eq!(out.accepted_drafts, 1);
+    assert_eq!(out.emitted_tokens, vec![t1, t2]);
+    assert_eq!(spec_cache.seq_len(), prefix.len() + 2);
+    // Next token after rollback MUST match single-token reference!
+    let t3_spec = engine
+        .decode_greedy_step(t2, &mut spec_cache)
+        .expect("post-rollback step");
+    assert_eq!(t3_spec, t3, "post-rollback hybrid cache diverged!");
+
+    // 2. GPU Top-K single-step matches full-logits CPU sampler with identical seed.
+    let sp = SamplingParams {
+        temperature: 0.7,
+        top_p: 0.9,
+        top_k: 16,
+        repetition_penalty: 1.0,
+        seed: 2026,
+    };
+    let mut ref_cache2 = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("ref2");
+    let mut gpu_cache2 = engine
+        .new_cache(256, NemotronKvPrecision::Bf16)
+        .expect("gpu2");
+    let _ = engine
+        .forward_last_logits_f32(&prefix, &mut ref_cache2)
+        .expect("p1");
+    let _ = engine
+        .forward_last_logits_f32(&prefix, &mut gpu_cache2)
+        .expect("p2");
+    let mut full_logits = engine
+        .forward_last_logits_f32(&[t0], &mut ref_cache2)
+        .expect("full step");
+    let mut cpu_sampler = tensa_nemotron::TokenSampler::new(sp).expect("cpu s");
+    let cpu_tok = cpu_sampler
+        .sample(&mut full_logits, &[])
+        .expect("cpu sample");
+
+    let (topk_ids, topk_vals) = engine
+        .decode_topk_step(t0, &mut gpu_cache2, 16)
+        .expect("gpu topk step");
+    let mut gpu_sampler = tensa_nemotron::TokenSampler::new(sp).expect("gpu s");
+    let gpu_tok = gpu_sampler
+        .sample_gpu_topk(&topk_ids, &topk_vals)
+        .expect("gpu sample");
+    assert_eq!(
+        gpu_tok, cpu_tok,
+        "GPU Top-K sampled token must match full-logits CPU sampler for identical seed"
+    );
+
+    // 3. End-to-end chat model greedy parity: enable_speculative=true vs false must be identical!
+    let mut chat_off = NemotronChatModel::load_with_prefix_slots(
+        Arc::clone(&dev),
+        tmp.path(),
+        256,
+        NemotronKvPrecision::Bf16,
+        1,
+    )
+    .expect("chat off");
+    let mut chat_on = NemotronChatModel::load_with_prefix_slots(
+        Arc::clone(&dev),
+        tmp.path(),
+        256,
+        NemotronKvPrecision::Bf16,
+        1,
+    )
+    .expect("chat on");
+    let repeated_prompt: Vec<u32> = [5u32, 6, 7, 8, 9, 10, 5, 6, 7, 8, 9, 10, 5, 6, 7].to_vec();
+    let base_opts = GenerationOptions {
+        max_tokens: 16,
+        sampling: SamplingParams::greedy(),
+        enable_thinking: false,
+        enable_speculative: false,
+        ..GenerationOptions::default()
+    };
+    let spec_opts = GenerationOptions {
+        enable_speculative: true,
+        ..base_opts.clone()
+    };
+    let r_off = chat_off
+        .generate_tokens_stream(&repeated_prompt, &base_opts, None, |_| {})
+        .expect("off");
+    let r_on = chat_on
+        .generate_tokens_stream(&repeated_prompt, &spec_opts, None, |_| {})
+        .expect("on");
+    assert_eq!(r_on.completion_tokens, r_off.completion_tokens);
+    assert_eq!(r_on.text, r_off.text);
+    assert_eq!(r_on.finish_reason, r_off.finish_reason);
+}

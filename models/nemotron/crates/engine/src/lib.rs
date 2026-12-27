@@ -9,12 +9,14 @@ pub mod chat;
 pub mod config;
 pub mod error;
 pub mod model;
+mod model_layers;
 mod model_profile;
 mod model_scratch;
 pub mod ops;
 pub mod prefix_cache;
 pub mod sampler;
 pub mod session;
+pub mod speculative;
 pub mod template;
 pub mod weights;
 pub mod weights_bf16;
@@ -40,6 +42,9 @@ pub use prefix_cache::{
 };
 pub use sampler::{SamplingParams, TokenSampler};
 pub use session::{NemotronSessionId, SessionState};
+pub use speculative::{
+    NgramSpecDrafter, SPEC_STAGE_SLOTS, SpecVerifyOutcome, SpeculativeMambaStage, SpeculativeStats,
+};
 pub use template::{
     ChatMessage, ChatRole, NemotronChatTemplate, TemplateRenderOptions, ToolCallRecord,
     ToolDefinition,

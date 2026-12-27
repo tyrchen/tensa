@@ -3,7 +3,10 @@
 #![forbid(unsafe_code)]
 
 use tensa_core::{Backend, DeviceBuffer, Placement};
-use tensa_ops::{LM_HEAD_ARGMAX_MAX_TGS, MAMBA2_MAX_CHUNK_SIZE, NVFP_MOE_TILE_BYTES};
+use tensa_ops::{
+    LM_HEAD_ARGMAX_MAX_TGS, LOGITS_TOPK_CHUNK_SIZE, LOGITS_TOPK_MAX_K, MAMBA2_MAX_CHUNK_SIZE,
+    NVFP_MOE_TILE_BYTES,
+};
 
 use crate::{
     config::{NemotronConfig, NemotronSchedule},
@@ -15,6 +18,10 @@ pub(crate) const MAX_CHUNKS_PER_WINDOW: usize = 4;
 
 /// Maximum Split-KV FlashDecoding partitions for `T == 1` long-context decode.
 pub(crate) const MAX_KV_SPLITS: usize = 64;
+
+/// Maximum tokens verified simultaneously during zero-replay speculative decoding (`1 + 3` drafts,
+/// hitting register-tiled `qmv_affine_4b_smallm` for `2 <= M <= 4`).
+pub(crate) const MAX_SPEC_VERIFY_TOKENS: usize = 4;
 
 /// Pre-allocated bounded GPU scratch buffers reused across all prefill chunks and decode steps.
 #[derive(Debug)]
@@ -53,12 +60,16 @@ pub(crate) struct NemotronScratch<B: Backend> {
     pub attn_split_lse_f32: B::Buffer,
     // Dense MLP scratch (optional `-` blocks)
     pub mlp_inter_bf16: B::Buffer,
-    // LM-head & argmax readout scratch
+    // LM-head, argmax & GPU Top-K readout scratch (sized for up to MAX_SPEC_VERIFY_TOKENS rows)
     pub logits_bf16: B::Buffer,
     pub logits_f32_host: B::Buffer,
     pub argmax_partial_vals: B::Buffer,
     pub argmax_partial_idxs: B::Buffer,
     pub argmax_out_host: B::Buffer,
+    pub topk_partial_vals: B::Buffer,
+    pub topk_partial_idxs: B::Buffer,
+    pub topk_out_vals_host: B::Buffer,
+    pub topk_out_idxs_host: B::Buffer,
 }
 
 impl<B: Backend> NemotronScratch<B> {
@@ -194,6 +205,10 @@ impl<B: Backend> NemotronScratch<B> {
             alloc_dev(64)?
         };
 
+        let topk_chunks = cfg.vocab_size.div_ceil(LOGITS_TOPK_CHUNK_SIZE).max(1);
+        let topk_part_bytes = MAX_SPEC_VERIFY_TOKENS * topk_chunks * LOGITS_TOPK_MAX_K * 4;
+        let topk_out_bytes = MAX_SPEC_VERIFY_TOKENS * LOGITS_TOPK_MAX_K * 4;
+
         Ok(Self {
             max_chunk: t,
             token_ids_host: alloc_host(t * 4)?,
@@ -225,16 +240,20 @@ impl<B: Backend> NemotronScratch<B> {
             attn_split_o_f32,
             attn_split_lse_f32,
             mlp_inter_bf16,
-            logits_bf16: alloc_dev(cfg.vocab_size * 2)?,
+            logits_bf16: alloc_dev(MAX_SPEC_VERIFY_TOKENS * cfg.vocab_size * 2)?,
             logits_f32_host: alloc_host(cfg.vocab_size * 4)?,
             argmax_partial_vals: alloc_dev(LM_HEAD_ARGMAX_MAX_TGS * 4)?,
             argmax_partial_idxs: alloc_dev(LM_HEAD_ARGMAX_MAX_TGS * 4)?,
             argmax_out_host: alloc_host(64)?,
+            topk_partial_vals: alloc_dev(topk_part_bytes)?,
+            topk_partial_idxs: alloc_dev(topk_part_bytes)?,
+            topk_out_vals_host: alloc_host(topk_out_bytes)?,
+            topk_out_idxs_host: alloc_host(topk_out_bytes)?,
         })
     }
 
     pub(crate) fn memory_bytes(&self) -> u64 {
-        let bufs: [&B::Buffer; 34] = [
+        let bufs: [&B::Buffer; 38] = [
             &self.token_ids_host,
             &self.hidden_bf16,
             &self.norm_bf16,
@@ -269,6 +288,10 @@ impl<B: Backend> NemotronScratch<B> {
             &self.argmax_partial_vals,
             &self.argmax_partial_idxs,
             &self.argmax_out_host,
+            &self.topk_partial_vals,
+            &self.topk_partial_idxs,
+            &self.topk_out_vals_host,
+            &self.topk_out_idxs_host,
         ];
         bufs.iter().map(|b| b.len_bytes() as u64).sum()
     }

@@ -53,6 +53,20 @@ struct Relu2ElemParams {
     uint pad2;
 };
 
+struct Add3RmsNormParams {
+    uint num_tokens;
+    uint hidden_dim;
+    float eps;
+    uint has_shared;
+};
+
+struct LogitsTopKParams {
+    uint num_rows;
+    uint vocab_size;
+    uint top_k;
+    uint num_chunks;
+};
+
 struct Relu2MoeParams {
     uint num_tokens;
     uint top_k;
@@ -558,6 +572,244 @@ kernel void add_f32_bf16_to_bf16(
         for (uint i = i0; i < p.count && i < i0 + 4u; ++i) {
             Out[i] = f32_to_bf16(A[i] + bf16_to_f32(B[i]));
         }
+    }
+}
+
+// Fused 3-way residual add + next pre-RMSNorm for MoE layers:
+//   h_new = hidden_bf16 + routed_f32 (+ shared_bf16 if has_shared != 0)
+//   HiddenInOut = bf16(h_new), NormOut = bf16(h_new * rsqrt(mean(h_new^2) + eps) * NormW)
+// Eliminates `add_f32_bf16_to_bf16` + 1 barrier + `delta_bf16` round-trip per MoE layer!
+// Grid: (num_tokens, 1, 1), TG: (256, 1, 1) (8 simdgroups).
+kernel void add3_f32_bf16_rmsnorm_bf16(
+    device bf16_t* Hidden [[buffer(0)]],         // [T, D] in-place residual stream
+    const device float* Routed [[buffer(1)]],    // [T, D] F32 routed MoE output
+    const device bf16_t* Shared [[buffer(2)]],   // [T, D] BF16 shared expert output (dummy if !has_shared)
+    const device bf16_t* NormW [[buffer(3)]],    // [D] BF16 next-layer RMSNorm weight
+    device bf16_t* NormOut [[buffer(4)]],        // [T, D] BF16 normalized output
+    constant Add3RmsNormParams& p [[buffer(5)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint t = tgid;
+    if (t >= p.num_tokens || p.hidden_dim == 0u) return;
+
+    uint tid = (sgitg << 5) + lane;
+    ulong row_off = ulong(t) * p.hidden_dim;
+    device bf16_t* h_row = Hidden + row_off;
+    const device float* r_row = Routed + row_off;
+    const device bf16_t* s_row = Shared + row_off;
+    device bf16_t* o_row = NormOut + row_off;
+
+    threadgroup float sg_sq[8];
+
+    // Single-pass zero-reload fast path for D <= 3072 multiple of 4 (Cascade-3: D == 2688, <= 3 float4/thread).
+    if (p.hidden_dim <= 3072u
+        && (p.hidden_dim & 3u) == 0u
+        && (((ulong)r_row) & 15ul) == 0ul
+        && (((ulong)h_row | (ulong)s_row | (ulong)NormW) & 7ul) == 0ul) {
+        uint d4 = p.hidden_dim >> 2;
+        float4 hv[3];
+        float sum_sq = 0.0f;
+        const device float4* r4 = reinterpret_cast<const device float4*>(r_row);
+
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 3u; ++it) {
+            uint q = tid + (it << 8);
+            if (q < d4) {
+                uint c = q << 2;
+                float4 h = bf16x4_to_f32x4(h_row + c) + r4[q];
+                if (p.has_shared != 0u) {
+                    h += bf16x4_to_f32x4(s_row + c);
+                }
+                hv[it] = h;
+                h_row[c]      = f32_to_bf16(h.x);
+                h_row[c + 1u] = f32_to_bf16(h.y);
+                h_row[c + 2u] = f32_to_bf16(h.z);
+                h_row[c + 3u] = f32_to_bf16(h.w);
+                sum_sq += dot(h, h);
+            }
+        }
+
+        float w_sum = simd_sum(sum_sq);
+        if (lane == 0u) sg_sq[sgitg] = w_sum;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        float tot_sq = (sg_sq[0] + sg_sq[1]) + (sg_sq[2] + sg_sq[3])
+                     + (sg_sq[4] + sg_sq[5]) + (sg_sq[6] + sg_sq[7]);
+        float rstd = rsqrt(tot_sq / float(p.hidden_dim) + p.eps);
+
+        #pragma clang loop unroll(full)
+        for (uint it = 0u; it < 3u; ++it) {
+            uint q = tid + (it << 8);
+            if (q < d4) {
+                uint c = q << 2;
+                float4 nw = bf16x4_to_f32x4(NormW + c) * rstd;
+                float4 out_v = hv[it] * nw;
+                o_row[c]      = f32_to_bf16(out_v.x);
+                o_row[c + 1u] = f32_to_bf16(out_v.y);
+                o_row[c + 2u] = f32_to_bf16(out_v.z);
+                o_row[c + 3u] = f32_to_bf16(out_v.w);
+            }
+        }
+        return;
+    }
+
+    float sum_sq = 0.0f;
+    for (uint c = tid; c < p.hidden_dim; c += 256u) {
+        float h = bf16_to_f32(h_row[c]) + r_row[c];
+        if (p.has_shared != 0u) h += bf16_to_f32(s_row[c]);
+        h_row[c] = f32_to_bf16(h);
+        sum_sq = fma(h, h, sum_sq);
+    }
+    float w_sum = simd_sum(sum_sq);
+    if (lane == 0u) sg_sq[sgitg] = w_sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot_sq = (sg_sq[0] + sg_sq[1]) + (sg_sq[2] + sg_sq[3])
+                 + (sg_sq[4] + sg_sq[5]) + (sg_sq[6] + sg_sq[7]);
+    float rstd = rsqrt(tot_sq / float(p.hidden_dim) + p.eps);
+    for (uint c = tid; c < p.hidden_dim; c += 256u) {
+        o_row[c] = f32_to_bf16(bf16_to_f32(h_row[c]) * rstd * bf16_to_f32(NormW[c]));
+    }
+}
+
+// ============================================================================
+// 2b. Exact 2-Stage GPU Top-K over BF16 Logits (`K <= 64`, `M = 1..=8`)
+//     Eliminates 512 KB/token D2H logits copy and 131K-vocab CPU scan in Studio
+//     sampling and multi-token speculative verification!
+//     Pass 1: Grid (num_chunks, num_rows, 1), TG (128, 1, 1) (4096 vocab/chunk)
+//     Pass 2: Grid (1, num_rows, 1),          TG (128, 1, 1)
+// ============================================================================
+kernel void bf16_logits_topk_pass1_f32(
+    const device bf16_t* Logits [[buffer(0)]],   // [M, V]
+    device float* PartVals [[buffer(1)]],        // [M, num_chunks, K]
+    device uint* PartIdxs [[buffer(2)]],         // [M, num_chunks, K]
+    constant LogitsTopKParams& p [[buffer(3)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint chunk = tgid.x;
+    uint row = tgid.y;
+    if (chunk >= p.num_chunks || row >= p.num_rows || p.top_k == 0u || p.top_k > 64u) return;
+
+    uint tid = (sgitg << 5) + lane;
+    uint base = chunk * 4096u;
+    uint len = (base < p.vocab_size) ? min(4096u, p.vocab_size - base) : 0u;
+    const device bf16_t* src = Logits + ulong(row) * p.vocab_size + base;
+
+    threadgroup float s_v[4096];
+    threadgroup float sg_val[4];
+    threadgroup uint sg_idx[4];
+
+    for (uint i = tid; i < 4096u; i += 128u) {
+        if (i < len) {
+            float v = bf16_to_f32(src[i]);
+            s_v[i] = isfinite(v) ? v : -INFINITY;
+        } else {
+            s_v[i] = -INFINITY;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    ulong out_base = (ulong(row) * p.num_chunks + chunk) * p.top_k;
+    for (uint k = 0u; k < p.top_k; ++k) {
+        float lv = -INFINITY;
+        uint li = 0xFFFFFFFFu;
+        for (uint i = tid; i < len; i += 128u) {
+            float v = s_v[i];
+            if (v > lv) {
+                lv = v;
+                li = i;
+            }
+        }
+        float wmax = simd_max(lv);
+        uint w_cand = (lv == wmax && li < len) ? li : 0xFFFFFFFFu;
+        uint w_idx = simd_min(w_cand);
+        if (lane == 0u) {
+            sg_val[sgitg] = wmax;
+            sg_idx[sgitg] = w_idx;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float bv = -INFINITY;
+            uint bi = 0xFFFFFFFFu;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (sg_idx[s] < len && (sg_val[s] > bv || (sg_val[s] == bv && sg_idx[s] < bi))) {
+                    bv = sg_val[s];
+                    bi = sg_idx[s];
+                }
+            }
+            PartVals[out_base + k] = bv;
+            PartIdxs[out_base + k] = (bi < len) ? (base + bi) : 0xFFFFFFFFu;
+            if (bi < len) s_v[bi] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+kernel void bf16_logits_topk_pass2_f32(
+    device float* PartVals [[buffer(0)]],        // [M, num_chunks, K] (consumed in place)
+    const device uint* PartIdxs [[buffer(1)]],   // [M, num_chunks, K]
+    device float* OutVals [[buffer(2)]],         // [M, K]
+    device uint* OutIdxs [[buffer(3)]],          // [M, K]
+    constant LogitsTopKParams& p [[buffer(4)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid.y;
+    if (row >= p.num_rows || p.top_k == 0u || p.top_k > 64u) return;
+
+    uint tid = (sgitg << 5) + lane;
+    uint total = p.num_chunks * p.top_k;
+    device float* pv = PartVals + ulong(row) * total;
+    const device uint* pi = PartIdxs + ulong(row) * total;
+    ulong out_base = ulong(row) * p.top_k;
+
+    threadgroup float sg_val[4];
+    threadgroup uint sg_tok[4];
+    threadgroup uint sg_pos[4];
+
+    for (uint k = 0u; k < p.top_k; ++k) {
+        float lv = -INFINITY;
+        uint ltok = 0xFFFFFFFFu;
+        uint lpos = 0xFFFFFFFFu;
+        for (uint i = tid; i < total; i += 128u) {
+            float v = pv[i];
+            uint tk = pi[i];
+            if (tk < p.vocab_size && (v > lv || (v == lv && tk < ltok))) {
+                lv = v;
+                ltok = tk;
+                lpos = i;
+            }
+        }
+        float wmax = simd_max(lv);
+        uint w_cand = (lv == wmax && ltok < p.vocab_size) ? ltok : 0xFFFFFFFFu;
+        uint w_tok = simd_min(w_cand);
+        uint w_pos = simd_min((ltok == w_tok && lv == wmax) ? lpos : 0xFFFFFFFFu);
+        if (lane == 0u) {
+            sg_val[sgitg] = wmax;
+            sg_tok[sgitg] = w_tok;
+            sg_pos[sgitg] = w_pos;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0u) {
+            float bv = -INFINITY;
+            uint btok = 0xFFFFFFFFu;
+            uint bpos = 0xFFFFFFFFu;
+            for (uint s = 0u; s < 4u; ++s) {
+                if (sg_tok[s] < p.vocab_size
+                    && (sg_val[s] > bv || (sg_val[s] == bv && sg_tok[s] < btok))) {
+                    bv = sg_val[s];
+                    btok = sg_tok[s];
+                    bpos = sg_pos[s];
+                }
+            }
+            OutVals[out_base + k] = bv;
+            OutIdxs[out_base + k] = (btok < p.vocab_size) ? btok : 0u;
+            if (bpos < total) pv[bpos] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
@@ -1123,13 +1375,11 @@ kernel void mlx_moe_build_tiles_u32(
     threadgroup uint tg_exp_start[256];
     threadgroup uint tg_simt_off[256];
     threadgroup uint tg_nax_off[256];
-    threadgroup atomic_uint tg_cursor[256];
+    threadgroup uint tg_topk_chunk[1024];
     threadgroup uint tg_simt_total;
 
     atomic_store_explicit(&tg_cnt[tid], 0u, memory_order_relaxed);
     atomic_store_explicit(&tg_cnt[tid + 128u], 0u, memory_order_relaxed);
-    atomic_store_explicit(&tg_cursor[tid], 0u, memory_order_relaxed);
-    atomic_store_explicit(&tg_cursor[tid + 128u], 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint pairs = p.num_tokens * p.top_k;
@@ -1195,12 +1445,28 @@ kernel void mlx_moe_build_tiles_u32(
         }
     }
 
-    for (uint pair = tid; pair < pairs; pair += 128u) {
-        uint e = TopKIdx[pair];
-        if (e < p.num_experts) {
-            uint pos = atomic_fetch_add_explicit(&tg_cursor[e], 1u, memory_order_relaxed);
-            SortedPairs[tg_exp_start[e] + pos] = pair;
+    // Deterministic per-expert scatter in strictly ascending `pair` order so NAX vs SIMT tile
+    // assignment is 100% reproducible across runs (zero atomic ordering races).
+    uint e0 = tid;
+    uint e1 = tid + 128u;
+    bool has0 = (e0 < p.num_experts) && (atomic_load_explicit(&tg_cnt[e0], memory_order_relaxed) != 0u);
+    bool has1 = (e1 < p.num_experts) && (atomic_load_explicit(&tg_cnt[e1], memory_order_relaxed) != 0u);
+    uint cur0 = has0 ? tg_exp_start[e0] : 0u;
+    uint cur1 = has1 ? tg_exp_start[e1] : 0u;
+    for (uint base_p = 0u; base_p < pairs; base_p += 1024u) {
+        uint chunk = min(1024u, pairs - base_p);
+        for (uint i = tid; i < chunk; i += 128u) {
+            tg_topk_chunk[i] = TopKIdx[base_p + i];
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (has0 || has1) {
+            for (uint i = 0u; i < chunk; ++i) {
+                uint e = tg_topk_chunk[i];
+                if (has0 && e == e0) SortedPairs[cur0++] = base_p + i;
+                if (has1 && e == e1) SortedPairs[cur1++] = base_p + i;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 

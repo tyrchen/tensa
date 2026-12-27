@@ -97,6 +97,52 @@ TENSA_KERNEL mamba2_conv1d_silu_bf16(
     }
 }
 
+TENSA_KERNEL mamba2_conv1d_silu_verify_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* ProjIn,
+    const bf16_t* PrevConvState,
+    const bf16_t* ConvW,
+    const bf16_t* ConvB,
+    bf16_t* XbcOut,
+    bf16_t* NewConvState,
+    bf16_t* StageConvStates,
+    Mamba2ConvParams p
+) {
+    uint3 gid = thread_position_in_grid();
+    uint ch = gid.x;
+    if (ch >= p.conv_dim || p.num_tokens == 0u || p.num_tokens > 4u) return;
+
+    uint keep = p.conv_k - 1u;
+    const bf16_t* cw = ConvW + static_cast<ulong>(ch) * p.conv_k;
+    float bias = (p.has_bias != 0u) ? bf16_to_f32(ConvB[ch]) : 0.0f;
+    ulong stage_stride = static_cast<ulong>(keep) * p.conv_dim;
+
+    for (uint t = 0u; t < p.num_tokens; ++t) {
+        float acc = bias;
+        for (uint tap = 0u; tap < p.conv_k; ++tap) {
+            int src = static_cast<int>(t) + static_cast<int>(tap) - static_cast<int>(keep);
+            float v = (src < 0)
+                ? bf16_to_f32(PrevConvState[static_cast<ulong>(src + static_cast<int>(keep)) * p.conv_dim + ch])
+                : bf16_to_f32(ProjIn[static_cast<ulong>(src) * p.in_stride + p.conv_off + ch]);
+            acc = fmaf(v, bf16_to_f32(cw[tap]), acc);
+        }
+        XbcOut[static_cast<ulong>(t) * p.conv_dim + ch] = f32_to_bf16(mamba2_silu_f32(acc));
+
+        if (keep > 0u) {
+            bf16_t* dst = (t + 1u < p.num_tokens)
+                ? (StageConvStates + static_cast<ulong>(t) * stage_stride)
+                : NewConvState;
+            for (uint slot = 0u; slot < keep; ++slot) {
+                int src = static_cast<int>(t + 1u) - static_cast<int>(keep) + static_cast<int>(slot);
+                bf16_t val = (src < 0)
+                    ? PrevConvState[static_cast<ulong>(src + static_cast<int>(keep)) * p.conv_dim + ch]
+                    : ProjIn[static_cast<ulong>(src) * p.in_stride + p.conv_off + ch];
+                dst[static_cast<ulong>(slot) * p.conv_dim + ch] = val;
+            }
+        }
+    }
+}
+
 TENSA_KERNEL mamba2_ssm_step_f32(
     TENSA_GRID_PARAM,
     const bf16_t* Xbc,
@@ -173,6 +219,93 @@ TENSA_KERNEL mamba2_ssm_step_f32(
         if (p_cnt > 1u) YOut[x_base + 1u] = fmaf(d_val, x1, y1);
         if (p_cnt > 2u) YOut[x_base + 2u] = fmaf(d_val, x2, y2);
         if (p_cnt > 3u) YOut[x_base + 3u] = fmaf(d_val, x3, y3);
+    }
+}
+
+TENSA_KERNEL mamba2_ssm_verify_f32(
+    TENSA_GRID_PARAM,
+    const bf16_t* Xbc,
+    const bf16_t* ProjIn,
+    const float* ALog,
+    const float* DtBias,
+    const float* DSkip,
+    float* SsmState,
+    float* StageSsmStates,
+    float* YOut,
+    Mamba2SsmParams p
+) {
+    uint3 tgid = threadgroup_position_in_grid();
+    uint lane = threadIdx.x & 31u;
+    uint h = tgid.x;
+    uint p0 = tgid.y * 4u;
+    if (h >= p.num_heads || p0 >= p.d_head || p.num_tokens == 0u || p.num_tokens > 4u) return;
+
+    uint p_cnt = (p.d_head - p0 < 4u) ? (p.d_head - p0) : 4u;
+    uint d_inner = p.num_heads * p.d_head;
+    uint g = h / (p.num_heads / p.n_groups);
+    float a_val = -expf(ALog[h]);
+    float dt_b = DtBias[h];
+    float d_val = DSkip[h];
+
+    uint b_off = d_inner + g * p.n_state;
+    uint c_off = d_inner + (p.n_groups + g) * p.n_state;
+    ulong state_elems = static_cast<ulong>(p.num_heads) * p.d_head * p.n_state;
+    ulong row_off = (static_cast<ulong>(h) * p.d_head + p0) * p.n_state;
+    float* st0 = SsmState + row_off;
+
+    for (uint t = 0u; t < p.num_tokens; ++t) {
+        float dt_raw = bf16_to_f32(ProjIn[static_cast<ulong>(t) * p.in_stride + p.dt_off + h]);
+        float dt = mamba2_clamp_f32(mamba2_softplus_f32(dt_raw + dt_b), p.dt_min, p.dt_max);
+        float da = expf(dt * a_val);
+
+        const bf16_t* xbc_t = Xbc + static_cast<ulong>(t) * p.conv_dim;
+        uint x_base = h * p.d_head + p0;
+        float x0 = bf16_to_f32(xbc_t[x_base]);
+        float x1 = (p_cnt > 1u) ? bf16_to_f32(xbc_t[x_base + 1u]) : 0.0f;
+        float x2 = (p_cnt > 2u) ? bf16_to_f32(xbc_t[x_base + 2u]) : 0.0f;
+        float x3 = (p_cnt > 3u) ? bf16_to_f32(xbc_t[x_base + 3u]) : 0.0f;
+        float* stage_dst = (t + 1u < p.num_tokens)
+            ? (StageSsmStates + static_cast<ulong>(t) * state_elems + row_off)
+            : st0;
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (uint n = lane; n < p.n_state; n += 32u) {
+            float bv = bf16_to_f32(xbc_t[b_off + n]);
+            float cv = bf16_to_f32(xbc_t[c_off + n]);
+            float v0 = fmaf(st0[n], da, dt * x0 * bv);
+            st0[n] = v0;
+            if (t + 1u < p.num_tokens) stage_dst[n] = v0;
+            acc0 = fmaf(v0, cv, acc0);
+            if (p_cnt > 1u) {
+                float v1 = fmaf(st0[p.n_state + n], da, dt * x1 * bv);
+                st0[p.n_state + n] = v1;
+                if (t + 1u < p.num_tokens) stage_dst[p.n_state + n] = v1;
+                acc1 = fmaf(v1, cv, acc1);
+            }
+            if (p_cnt > 2u) {
+                float v2 = fmaf(st0[2ul * p.n_state + n], da, dt * x2 * bv);
+                st0[2ul * p.n_state + n] = v2;
+                if (t + 1u < p.num_tokens) stage_dst[2ul * p.n_state + n] = v2;
+                acc2 = fmaf(v2, cv, acc2);
+            }
+            if (p_cnt > 3u) {
+                float v3 = fmaf(st0[3ul * p.n_state + n], da, dt * x3 * bv);
+                st0[3ul * p.n_state + n] = v3;
+                if (t + 1u < p.num_tokens) stage_dst[3ul * p.n_state + n] = v3;
+                acc3 = fmaf(v3, cv, acc3);
+            }
+        }
+        float y0 = simd_sum(acc0);
+        float y1 = simd_sum(acc1);
+        float y2 = simd_sum(acc2);
+        float y3 = simd_sum(acc3);
+        if (lane == 0u) {
+            ulong yo = static_cast<ulong>(t) * d_inner + x_base;
+            YOut[yo] = fmaf(d_val, x0, y0);
+            if (p_cnt > 1u) YOut[yo + 1u] = fmaf(d_val, x1, y1);
+            if (p_cnt > 2u) YOut[yo + 2u] = fmaf(d_val, x2, y2);
+            if (p_cnt > 3u) YOut[yo + 3u] = fmaf(d_val, x3, y3);
+        }
     }
 }
 
@@ -405,5 +538,18 @@ TENSA_KERNEL mamba2_grouped_rmsnorm_gated_bf16(
     for (uint i = tid; i < g_size; i += 128u) {
         float u = YIn[y_base + i] * mamba2_silu_f32(bf16_to_f32(ProjIn[z_base + i]));
         Out[y_base + i] = f32_to_bf16(u * rstd * Weight[g0 + i]);
+    }
+}
+
+TENSA_KERNEL mamba2_copy_u32(
+    TENSA_GRID_PARAM,
+    const uint* Src,
+    uint* Dst,
+    uint count_u32
+) {
+    uint3 gid = thread_position_in_grid();
+    uint i0 = gid.x << 2;
+    for (uint i = i0; i < count_u32 && i < i0 + 4u; ++i) {
+        Dst[i] = Src[i];
     }
 }

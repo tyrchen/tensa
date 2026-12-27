@@ -106,6 +106,74 @@ kernel void mamba2_conv1d_silu_bf16(
 }
 
 // ============================================================================
+// 1b. Zero-Replay Speculative Verify Conv1d + SiLU (`2 <= M <= 4`)
+//     Computes XbcOut[0..M], updates NewConvState (post token M-1), AND writes
+//     intermediate post-token conv states `StageConvStates[t, keep, conv_dim]`
+//     for every `t in 0..M-1` so partial speculative acceptance rolls back in O(1)!
+//     Grid: (ceil(conv_dim / 64), 1, 1), TG: (64, 1, 1)
+// ============================================================================
+kernel void mamba2_conv1d_silu_verify_bf16(
+    const device bf16_t* ProjIn [[buffer(0)]],        // [M, in_stride]
+    const device bf16_t* PrevConvState [[buffer(1)]], // [keep, conv_dim]
+    const device bf16_t* ConvW [[buffer(2)]],         // [conv_dim, conv_k]
+    const device bf16_t* ConvB [[buffer(3)]],         // [conv_dim]
+    device bf16_t* XbcOut [[buffer(4)]],              // [M, conv_dim]
+    device bf16_t* NewConvState [[buffer(5)]],        // [keep, conv_dim]
+    device bf16_t* StageConvStates [[buffer(6)]],     // [M - 1, keep, conv_dim]
+    constant Mamba2ConvParams& p [[buffer(7)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint ch = gid;
+    if (ch >= p.conv_dim || p.num_tokens == 0u || p.num_tokens > 4u) return;
+
+    uint keep = p.conv_k - 1u;
+    const device bf16_t* cw = ConvW + ulong(ch) * p.conv_k;
+    float bias = (p.has_bias != 0u) ? bf16_to_f32(ConvB[ch]) : 0.0f;
+
+    float w_reg[8];
+    for (uint tap = 0u; tap < p.conv_k && tap < 8u; ++tap) {
+        w_reg[tap] = bf16_to_f32(cw[tap]);
+    }
+    bf16_t win[11];
+    for (uint s = 0u; s < keep && s < 7u; ++s) {
+        win[s] = PrevConvState[ulong(s) * p.conv_dim + ch];
+    }
+    for (uint t = 0u; t < p.num_tokens; ++t) {
+        win[keep + t] = ProjIn[ulong(t) * p.in_stride + p.conv_off + ch];
+    }
+
+    ulong stage_stride = ulong(keep) * p.conv_dim;
+    for (uint t = 0u; t < p.num_tokens; ++t) {
+        float acc = bias;
+        for (uint tap = 0u; tap < p.conv_k; ++tap) {
+            float v = (p.conv_k <= 8u)
+                ? bf16_to_f32(win[t + tap])
+                : (((int(t) + int(tap) - int(keep)) < 0)
+                    ? bf16_to_f32(PrevConvState[ulong(int(t) + int(tap)) * p.conv_dim + ch])
+                    : bf16_to_f32(ProjIn[ulong(int(t) + int(tap) - int(keep)) * p.in_stride + p.conv_off + ch]));
+            float wv = (tap < 8u) ? w_reg[tap] : bf16_to_f32(cw[tap]);
+            acc = fma(v, wv, acc);
+        }
+        XbcOut[ulong(t) * p.conv_dim + ch] = f32_to_bf16(mamba2_silu_f32(acc));
+
+        if (keep > 0u) {
+            device bf16_t* dst = (t + 1u < p.num_tokens)
+                ? (StageConvStates + ulong(t) * stage_stride)
+                : NewConvState;
+            for (uint slot = 0u; slot < keep; ++slot) {
+                int src = int(t + 1u) - int(keep) + int(slot);
+                bf16_t val = (p.conv_k <= 8u)
+                    ? win[uint(src + int(keep))]
+                    : ((src < 0)
+                        ? PrevConvState[ulong(src + int(keep)) * p.conv_dim + ch]
+                        : ProjIn[ulong(src) * p.in_stride + p.conv_off + ch]);
+                dst[ulong(slot) * p.conv_dim + ch] = val;
+            }
+        }
+    }
+}
+
+// ============================================================================
 // 2. Decode Single-Token Selective SSM Update (`T == 1`, in-place FP32 state)
 //    4 contiguous `p_idx` per TG sharing B/C/dt/da loads 4x with 4-way MLP!
 //    Grid: (num_heads, ceil(d_head / 4), 1), TG: (32, 1, 1)
@@ -222,6 +290,174 @@ kernel void mamba2_ssm_step_f32(
         if (p_cnt > 1u) YOut[x_base + 1u] = fma(d_val, x1, y1);
         if (p_cnt > 2u) YOut[x_base + 2u] = fma(d_val, x2, y2);
         if (p_cnt > 3u) YOut[x_base + 3u] = fma(d_val, x3, y3);
+    }
+}
+
+// ============================================================================
+// 2b. Zero-Replay Speculative Verify SSM Recurrence (`2 <= M <= 4`)
+//     Loads SsmState ONCE, advances M sequential tokens in registers, writes
+//     YOut[0..M], saves intermediate post-token states `StageSsmStates[0..M-1]`,
+//     and updates live SsmState to post token M-1!
+//     Grid: (num_heads, ceil(d_head / 4), 1), TG: (32, 1, 1)
+// ============================================================================
+kernel void mamba2_ssm_verify_f32(
+    const device bf16_t* Xbc [[buffer(0)]],        // [M, conv_dim]
+    const device bf16_t* ProjIn [[buffer(1)]],     // [M, in_stride]
+    const device float* ALog [[buffer(2)]],        // [num_heads]
+    const device float* DtBias [[buffer(3)]],      // [num_heads]
+    const device float* DSkip [[buffer(4)]],       // [num_heads]
+    device float* SsmState [[buffer(5)]],          // [num_heads, d_head, n_state]
+    device float* StageSsmStates [[buffer(6)]],    // [M - 1, num_heads, d_head, n_state]
+    device float* YOut [[buffer(7)]],              // [M, num_heads * d_head]
+    constant Mamba2SsmParams& p [[buffer(8)]],
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint h = tgid.x;
+    uint p0 = tgid.y * 4u;
+    if (h >= p.num_heads || p0 >= p.d_head || p.num_tokens == 0u || p.num_tokens > 4u) return;
+
+    uint p_cnt = min(4u, p.d_head - p0);
+    uint d_inner = p.num_heads * p.d_head;
+    uint g = h / (p.num_heads / p.n_groups);
+    float a_val = -precise::exp(ALog[h]);
+    float dt_b = DtBias[h];
+    float d_val = DSkip[h];
+
+    uint b_off = d_inner + g * p.n_state;
+    uint c_off = d_inner + (p.n_groups + g) * p.n_state;
+    ulong state_elems = ulong(p.num_heads) * p.d_head * p.n_state;
+    ulong row_off = (ulong(h) * p.d_head + p0) * p.n_state;
+    device float* st0 = SsmState + row_off;
+
+    // Fast 1-float4-per-lane register-resident path for n_state <= 128 multiple of 4 (Cascade-3: 128):
+    // reads SsmState ONCE for all M tokens!
+    if ((p.n_state & 3u) == 0u
+        && p.n_state <= 128u
+        && (p.conv_dim & 3u) == 0u
+        && (b_off & 3u) == 0u
+        && (c_off & 3u) == 0u
+        && (((ulong)st0 & 15ul) == 0ul)
+        && (((ulong)StageSsmStates & 15ul) == 0ul)
+        && (((ulong)Xbc & 7ul) == 0ul)) {
+        uint n4 = p.n_state >> 2;
+        bool active = (lane < n4);
+        float4 v0 = active ? reinterpret_cast<device float4*>(st0)[lane] : float4(0.0f);
+        float4 v1 = (active && p_cnt > 1u) ? reinterpret_cast<device float4*>(st0 + p.n_state)[lane] : float4(0.0f);
+        float4 v2 = (active && p_cnt > 2u) ? reinterpret_cast<device float4*>(st0 + 2ul * p.n_state)[lane] : float4(0.0f);
+        float4 v3 = (active && p_cnt > 3u) ? reinterpret_cast<device float4*>(st0 + 3ul * p.n_state)[lane] : float4(0.0f);
+
+        for (uint t = 0u; t < p.num_tokens; ++t) {
+            float dt_raw = bf16_to_f32(ProjIn[ulong(t) * p.in_stride + p.dt_off + h]);
+            float dt = clamp(mamba2_softplus_f32(dt_raw + dt_b), p.dt_min, p.dt_max);
+            float da = precise::exp(dt * a_val);
+
+            const device bf16_t* xbc_t = Xbc + ulong(t) * p.conv_dim;
+            uint x_base = h * p.d_head + p0;
+            float x0 = bf16_to_f32(xbc_t[x_base]);
+            float x1 = (p_cnt > 1u) ? bf16_to_f32(xbc_t[x_base + 1u]) : 0.0f;
+            float x2 = (p_cnt > 2u) ? bf16_to_f32(xbc_t[x_base + 2u]) : 0.0f;
+            float x3 = (p_cnt > 3u) ? bf16_to_f32(xbc_t[x_base + 3u]) : 0.0f;
+
+            float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+            if (active) {
+                uint n0 = lane << 2;
+                float4 bv = bf16x4_to_f32x4(xbc_t + b_off + n0);
+                float4 cv = bf16x4_to_f32x4(xbc_t + c_off + n0);
+
+                v0 = fma(v0, float4(da), float4(dt * x0) * bv);
+                acc0 = dot(v0, cv);
+                if (p_cnt > 1u) {
+                    v1 = fma(v1, float4(da), float4(dt * x1) * bv);
+                    acc1 = dot(v1, cv);
+                }
+                if (p_cnt > 2u) {
+                    v2 = fma(v2, float4(da), float4(dt * x2) * bv);
+                    acc2 = dot(v2, cv);
+                }
+                if (p_cnt > 3u) {
+                    v3 = fma(v3, float4(da), float4(dt * x3) * bv);
+                    acc3 = dot(v3, cv);
+                }
+
+                device float* dst = (t + 1u < p.num_tokens)
+                    ? (StageSsmStates + ulong(t) * state_elems + row_off)
+                    : st0;
+                reinterpret_cast<device float4*>(dst)[lane] = v0;
+                if (p_cnt > 1u) reinterpret_cast<device float4*>(dst + p.n_state)[lane] = v1;
+                if (p_cnt > 2u) reinterpret_cast<device float4*>(dst + 2ul * p.n_state)[lane] = v2;
+                if (p_cnt > 3u) reinterpret_cast<device float4*>(dst + 3ul * p.n_state)[lane] = v3;
+            }
+
+            float y0 = simd_sum(acc0);
+            float y1 = simd_sum(acc1);
+            float y2 = simd_sum(acc2);
+            float y3 = simd_sum(acc3);
+            if (lane == 0u) {
+                ulong yo = ulong(t) * d_inner + x_base;
+                YOut[yo] = fma(d_val, x0, y0);
+                if (p_cnt > 1u) YOut[yo + 1u] = fma(d_val, x1, y1);
+                if (p_cnt > 2u) YOut[yo + 2u] = fma(d_val, x2, y2);
+                if (p_cnt > 3u) YOut[yo + 3u] = fma(d_val, x3, y3);
+            }
+        }
+        return;
+    }
+
+    // General fallback for any n_state or unaligned buffers.
+    for (uint t = 0u; t < p.num_tokens; ++t) {
+        float dt_raw = bf16_to_f32(ProjIn[ulong(t) * p.in_stride + p.dt_off + h]);
+        float dt = clamp(mamba2_softplus_f32(dt_raw + dt_b), p.dt_min, p.dt_max);
+        float da = precise::exp(dt * a_val);
+
+        const device bf16_t* xbc_t = Xbc + ulong(t) * p.conv_dim;
+        uint x_base = h * p.d_head + p0;
+        float x0 = bf16_to_f32(xbc_t[x_base]);
+        float x1 = (p_cnt > 1u) ? bf16_to_f32(xbc_t[x_base + 1u]) : 0.0f;
+        float x2 = (p_cnt > 2u) ? bf16_to_f32(xbc_t[x_base + 2u]) : 0.0f;
+        float x3 = (p_cnt > 3u) ? bf16_to_f32(xbc_t[x_base + 3u]) : 0.0f;
+        device float* stage_dst = (t + 1u < p.num_tokens)
+            ? (StageSsmStates + ulong(t) * state_elems + row_off)
+            : st0;
+
+        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+        for (uint n = lane; n < p.n_state; n += 32u) {
+            float bv = bf16_to_f32(xbc_t[b_off + n]);
+            float cv = bf16_to_f32(xbc_t[c_off + n]);
+            float v0 = fma(st0[n], da, dt * x0 * bv);
+            st0[n] = v0;
+            if (t + 1u < p.num_tokens) stage_dst[n] = v0;
+            acc0 = fma(v0, cv, acc0);
+            if (p_cnt > 1u) {
+                float v1 = fma(st0[p.n_state + n], da, dt * x1 * bv);
+                st0[p.n_state + n] = v1;
+                if (t + 1u < p.num_tokens) stage_dst[p.n_state + n] = v1;
+                acc1 = fma(v1, cv, acc1);
+            }
+            if (p_cnt > 2u) {
+                float v2 = fma(st0[2ul * p.n_state + n], da, dt * x2 * bv);
+                st0[2ul * p.n_state + n] = v2;
+                if (t + 1u < p.num_tokens) stage_dst[2ul * p.n_state + n] = v2;
+                acc2 = fma(v2, cv, acc2);
+            }
+            if (p_cnt > 3u) {
+                float v3 = fma(st0[3ul * p.n_state + n], da, dt * x3 * bv);
+                st0[3ul * p.n_state + n] = v3;
+                if (t + 1u < p.num_tokens) stage_dst[3ul * p.n_state + n] = v3;
+                acc3 = fma(v3, cv, acc3);
+            }
+        }
+        float y0 = simd_sum(acc0);
+        float y1 = simd_sum(acc1);
+        float y2 = simd_sum(acc2);
+        float y3 = simd_sum(acc3);
+        if (lane == 0u) {
+            ulong yo = ulong(t) * d_inner + x_base;
+            YOut[yo] = fma(d_val, x0, y0);
+            if (p_cnt > 1u) YOut[yo + 1u] = fma(d_val, x1, y1);
+            if (p_cnt > 2u) YOut[yo + 2u] = fma(d_val, x2, y2);
+            if (p_cnt > 3u) YOut[yo + 3u] = fma(d_val, x3, y3);
+        }
     }
 }
 
@@ -672,5 +908,25 @@ kernel void mamba2_grouped_rmsnorm_gated_bf16(
     for (uint i = tid; i < g_size; i += 128u) {
         float u = YIn[y_base + i] * mamba2_silu_f32(bf16_to_f32(ProjIn[z_base + i]));
         Out[y_base + i] = f32_to_bf16(u * rstd * Weight[g0 + i]);
+    }
+}
+
+// ============================================================================
+// 5. Vectorized GPU-to-GPU State Copy (used for O(1) speculative rollback)
+//    Grid: (ceil(count_u32 / 1024), 1, 1), TG: (256, 1, 1) (4 u32 / thread)
+// ============================================================================
+kernel void mamba2_copy_u32(
+    const device uint* Src [[buffer(0)]],
+    device uint* Dst [[buffer(1)]],
+    constant uint& count_u32 [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint i0 = gid << 2;
+    if (i0 + 3u < count_u32) {
+        *reinterpret_cast<device uint4*>(Dst + i0) = *reinterpret_cast<const device uint4*>(Src + i0);
+    } else {
+        for (uint i = i0; i < count_u32 && i < i0 + 4u; ++i) {
+            Dst[i] = Src[i];
+        }
     }
 }

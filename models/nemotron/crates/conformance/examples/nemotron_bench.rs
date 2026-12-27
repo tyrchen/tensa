@@ -275,6 +275,164 @@ mod apple {
         );
     }
 
+    fn run_spec_suite(model_dir: &Path, max_ctx: usize) {
+        let dev = Arc::new(MetalContext::new().expect("MetalContext"));
+        let mut chat = NemotronChatModel::load_from_dir(
+            Arc::clone(&dev),
+            model_dir,
+            max_ctx,
+            NemotronKvPrecision::Bf16,
+        )
+        .expect("load model");
+        println!("\n=== Route A+B Real 30B Speculative & GPU Top-K Benchmark ===");
+
+        let code_src = r#"pub struct HybridCacheConfig {
+    pub max_context_tokens: usize,
+    pub mamba_state_bytes: usize,
+    pub attention_kv_heads: usize,
+    pub attention_head_dim: usize,
+    pub prefix_cache_slots: usize,
+}
+
+impl HybridCacheConfig {
+    pub fn total_kv_bytes(&self) -> usize {
+        self.max_context_tokens * self.attention_kv_heads * self.attention_head_dim * 2 * 2
+    }
+
+    pub fn summary_line(&self) -> String {
+        format!(
+            "ctx={} mamba={} kv_heads={} head_dim={} slots={}",
+            self.max_context_tokens,
+            self.mamba_state_bytes,
+            self.attention_kv_heads,
+            self.attention_head_dim,
+            self.prefix_cache_slots,
+        )
+    }
+}"#;
+        let workloads = [
+            (
+                "code-edit",
+                format!(
+                    "Refactor the Rust code below by renaming `HybridCacheConfig` to \
+                     `NemotronCacheConfig` and adding a `pub enable_rotq4: bool` field. Output \
+                     ONLY the updated Rust code, nothing else.\n\n```rust\n{code_src}\n```"
+                ),
+                220usize,
+            ),
+            (
+                "json-echo",
+                "Convert the following inventory list into a JSON array keeping exact field names \
+                 (`item_id`, `warehouse_zone`, `unit_price_usd`, `in_stock`) and exact \
+                 values:\n1. item_id=SKU-1001, warehouse_zone=US-WEST-2, unit_price_usd=49.50, \
+                 in_stock=true\n2. item_id=SKU-1002, warehouse_zone=US-WEST-2, \
+                 unit_price_usd=129.00, in_stock=true\n3. item_id=SKU-1003, \
+                 warehouse_zone=EU-CENTRAL-1, unit_price_usd=19.95, in_stock=false\n4. \
+                 item_id=SKU-1004, warehouse_zone=EU-CENTRAL-1, unit_price_usd=299.00, \
+                 in_stock=true\nOutput ONLY the JSON array."
+                    .to_owned(),
+                220usize,
+            ),
+            (
+                "free-prose",
+                "Explain in 4 concise sentences how Mamba-2 selective state spaces differ from \
+                 standard softmax attention for long-context decoding."
+                    .to_owned(),
+                160usize,
+            ),
+        ];
+
+        for (name, prompt, max_tokens) in workloads {
+            let msgs = vec![
+                ChatMessage::text(ChatRole::System, "You are a precise assistant."),
+                ChatMessage::text(ChatRole::User, prompt),
+            ];
+            let base_opts = GenerationOptions {
+                max_tokens,
+                sampling: SamplingParams::greedy(),
+                enable_thinking: false,
+                enable_speculative: false,
+                ..GenerationOptions::default()
+            };
+            let spec_opts = GenerationOptions {
+                enable_speculative: true,
+                ..base_opts.clone()
+            };
+
+            chat.reset_cache().expect("reset");
+            chat.clear_prefix_cache();
+            let s_off = NemotronSessionId::new(format!("spec-off-{name}"));
+            let r_off = chat
+                .generate_chat_stream_for_session(&s_off, &msgs, &[], &base_opts, None, |_| {})
+                .expect("off");
+
+            chat.reset_cache().expect("reset");
+            chat.clear_prefix_cache();
+            let s_on = NemotronSessionId::new(format!("spec-on-{name}"));
+            let r_on = chat
+                .generate_chat_stream_for_session(&s_on, &msgs, &[], &spec_opts, None, |_| {})
+                .expect("on");
+
+            assert_eq!(
+                r_on.text, r_off.text,
+                "LOSSY SPECULATION DETECTED on {name}!\noff={:?}\non ={:?}",
+                r_off.text, r_on.text
+            );
+            assert_eq!(r_on.completion_tokens, r_off.completion_tokens);
+            let speedup = r_on.decode_tok_s / r_off.decode_tok_s.max(1e-6);
+            println!(
+                "[Spec {name:<10}] out={:>3}t | off={:>6.2} tok/s | on={:>6.2} tok/s | \
+                 speedup={:.2}x | EXACT MATCH=OK",
+                r_on.completion_tokens, r_off.decode_tok_s, r_on.decode_tok_s, speedup
+            );
+        }
+
+        // Studio default non-greedy GPU Top-K sampling (temperature=0.6, top_k=40, rep=1.0)
+        let studio_msgs = vec![
+            ChatMessage::text(ChatRole::System, "You are a precise coding assistant."),
+            ChatMessage::text(
+                ChatRole::User,
+                format!(
+                    "Refactor `HybridCacheConfig` -> `NemotronCacheConfig` and output ONLY the \
+                     Rust code:\n\n```rust\n{code_src}\n```"
+                ),
+            ),
+        ];
+        for enable_spec in [false, true] {
+            let studio_opts = GenerationOptions {
+                max_tokens: 180,
+                sampling: SamplingParams {
+                    temperature: 0.6,
+                    top_p: 0.95,
+                    top_k: 40,
+                    repetition_penalty: 1.0,
+                    seed: 42,
+                },
+                enable_thinking: false,
+                enable_speculative: enable_spec,
+                ..GenerationOptions::default()
+            };
+            chat.reset_cache().expect("reset");
+            chat.clear_prefix_cache();
+            let sid = NemotronSessionId::new(format!("studio-topk-{enable_spec}"));
+            let r = chat
+                .generate_chat_stream_for_session(
+                    &sid,
+                    &studio_msgs,
+                    &[],
+                    &studio_opts,
+                    None,
+                    |_| {},
+                )
+                .expect("studio topk");
+            println!(
+                "[Studio TopK40 spec={enable_spec:<5}] out={:>3}t | ttft={:>6.1}ms | \
+                 decode={:>6.2} tok/s",
+                r.completion_tokens, r.ttft_ms, r.decode_tok_s
+            );
+        }
+    }
+
     pub(super) fn run() {
         let model_dir = env::args()
             .nth(1)
@@ -290,6 +448,7 @@ mod apple {
         match mode.as_str() {
             "bf16" => run_suite(&model_dir, NemotronKvPrecision::Bf16, max_ctx),
             "rotq4" => run_suite(&model_dir, NemotronKvPrecision::RotQ4, max_ctx),
+            "spec" => run_spec_suite(&model_dir, max_ctx),
             "profile" => {
                 let dev = Arc::new(MetalContext::new().expect("MetalContext"));
                 let mut chat = NemotronChatModel::load_from_dir(
