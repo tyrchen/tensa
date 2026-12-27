@@ -195,6 +195,66 @@ pub fn should_roundtrip_fp8_e4m3_weights<B: Backend>(dev: &B) -> Result<()> {
     Ok(())
 }
 
+/// Verifies `alloc_filled_u32_buffer`, `fill_u32_buffer`, and `zero_buffer` honor requested
+/// [`Placement`] across `Host`, `Device`, and `DeviceUntracked` buffers (including zero-count
+/// allocations and recycled private device buffer resets).
+///
+/// # Errors
+///
+/// Returns an error if placement is ignored, contents mismatch, or zeroing/refilling private
+/// device buffers fails.
+pub fn should_respect_placement_for_filled_and_zeroed_buffers<B: Backend>(dev: &B) -> Result<()> {
+    for placement in [
+        Placement::Host,
+        Placement::Device,
+        Placement::DeviceUntracked,
+    ] {
+        let empty = dev.alloc_filled_u32_buffer(0, 0xCAFE_BABE, placement)?;
+        ensure!(empty.is_empty(), "{placement:?}: expected empty buffer");
+        ensure!(
+            empty.placement() == placement,
+            "{placement:?}: alloc_filled_u32_buffer(0) returned {:?}",
+            empty.placement()
+        );
+
+        for pattern in [0xFFFF_FFFF_u32, 0xCAFE_BABE_u32] {
+            let count = 64_usize;
+            let mut buf = dev.alloc_filled_u32_buffer(count, pattern, placement)?;
+            ensure!(
+                buf.placement() == placement,
+                "{placement:?}: alloc_filled_u32_buffer returned {:?}",
+                buf.placement()
+            );
+            ensure!(buf.len_bytes() == count * size_of::<u32>());
+
+            let mut raw = vec![0_u8; buf.len_bytes()];
+            dev.read_device_bytes_at(&buf, 0, &mut raw)?;
+            let expected = pattern.to_ne_bytes();
+            ensure!(
+                raw.as_chunks::<4>().0.iter().all(|w| w == &expected),
+                "{placement:?}: alloc_filled_u32_buffer content mismatch for {pattern:#x}"
+            );
+
+            dev.zero_buffer(&mut buf)?;
+            dev.read_device_bytes_at(&buf, 0, &mut raw)?;
+            ensure!(
+                raw.iter().all(|&b| b == 0),
+                "{placement:?}: zero_buffer left non-zero bytes"
+            );
+
+            let refill = 0x1234_5678_u32;
+            dev.fill_u32_buffer(&mut buf, refill)?;
+            dev.read_device_bytes_at(&buf, 0, &mut raw)?;
+            let expected_refill = refill.to_ne_bytes();
+            ensure!(
+                raw.as_chunks::<4>().0.iter().all(|w| w == &expected_refill),
+                "{placement:?}: fill_u32_buffer content mismatch after zero_buffer"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Expands to one `#[test]` per backend-neutral conformance check for `$backend`.
 #[macro_export]
 macro_rules! backend_conformance_suite {
@@ -205,6 +265,7 @@ macro_rules! backend_conformance_suite {
             test_should_manage_scratch_arena_alignment_and_exhaustion => should_manage_scratch_arena_alignment_and_exhaustion,
             test_should_wire_residency_and_reclaim_memory_on_drop => should_wire_residency_and_reclaim_memory_on_drop,
             test_should_roundtrip_fp8_e4m3_weights => should_roundtrip_fp8_e4m3_weights,
+            test_should_respect_placement_for_filled_and_zeroed_buffers => should_respect_placement_for_filled_and_zeroed_buffers,
         );
     };
     (@checks $attrs:tt $backend:ty; $($test:ident => $check:ident,)+) => {

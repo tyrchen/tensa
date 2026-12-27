@@ -10,6 +10,7 @@ use tensa_cpu::{
 
 use super::{
     cpu_kernels::fast_exp_f32,
+    cpu_rope_conv::register_cpu_rope_conv_kernels,
     fused::{
         AdaLnParams, AdamWParams, CausalSoftmaxParams, NormParams, SdpaParams, SoftmaxBwdParams,
         SwiGluParams,
@@ -1095,4 +1096,5 @@ pub(crate) fn register_cpu_fused_kernels(b: &mut CpuLibraryBuilder) {
         .register("prim_gate_add_fwd_f32", cpu_gate_add_fwd_f32)
         .register("prim_gate_add_bwd_dx_f32", cpu_gate_add_bwd_dx_f32)
         .register("prim_gate_add_bwd_dmod_f32", cpu_gate_add_bwd_dmod_f32);
+    register_cpu_rope_conv_kernels(b);
 }

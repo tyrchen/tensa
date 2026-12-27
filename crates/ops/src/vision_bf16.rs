@@ -286,11 +286,11 @@ impl<B: Backend> SharedVisionOps<B> {
     }
 
     /// Mixed-precision 2D convolution (`NCHW` FP32 in/out, BF16 weights & bias) with optional
-    /// fused output activation: `im2col_nchw_f32_to_bf16` -> `linear_bf16` (Metal 4 NAX / CUDA
-    /// Tensor Core MMA) -> `nhwc_bf16_to_nchw_f32`.
+    /// fused output activation.
     ///
-    /// Scratch element counts (`col_bf16`, `gemm_out_bf16`) match `spec.scratch_f32_lens()`,
-    /// occupying half the bytes (`2` bytes/element instead of `4`).
+    /// Automatically dispatches to the zero-im2col Metal 4 NAX Implicit-GEMM kernel on Apple10+
+    /// GPUs (0 bytes of `col_bf16_scratch` / `gemm_bf16_scratch` traffic), and skips `im2col` on
+    /// `1×1` convolutions on Metal 3 / CUDA.
     ///
     /// # Errors
     ///
@@ -308,27 +308,16 @@ impl<B: Backend> SharedVisionOps<B> {
         spec: Conv2dSpec,
         act: VisionActivation,
     ) -> Result<()> {
-        let (h_out, w_out) = spec.output_hw()?;
-        let m = spec.batch * h_out * w_out;
-        let k = spec.c_in * spec.kh * spec.kw;
-        self.im2col_nchw_f32_to_bf16(enc, x_f32, col_bf16_scratch, spec)?;
-        self.linear_bf16(
+        self.conv2d_nchw_bf16_w_residual(
             enc,
-            col_bf16_scratch,
+            x_f32,
             weight_bf16,
             bias_bf16,
-            gemm_bf16_scratch,
-            m,
-            k,
-            spec.c_out,
-        )?;
-        self.nhwc_bf16_to_nchw_f32(
-            enc,
-            gemm_bf16_scratch,
+            None,
             y_f32,
-            spec.batch,
-            spec.c_out,
-            h_out * w_out,
+            col_bf16_scratch,
+            gemm_bf16_scratch,
+            spec,
             act,
         )
     }

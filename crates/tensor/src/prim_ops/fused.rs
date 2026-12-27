@@ -86,6 +86,32 @@ pub(crate) struct AdaLnParams {
     pub(crate) _pad1: u32,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RopeBshdParams {
+    pub(crate) batch: u32,
+    pub(crate) seq: u32,
+    pub(crate) heads: u32,
+    pub(crate) half_dim: u32,
+    pub(crate) sin_sign: f32,
+    pub(crate) _pad0: u32,
+    pub(crate) _pad1: u32,
+    pub(crate) _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GroupedConv1dParams {
+    pub(crate) batch: u32,
+    pub(crate) seq: u32,
+    pub(crate) dim: u32,
+    pub(crate) groups: u32,
+    pub(crate) g_dim: u32,
+    pub(crate) kernel_size: u32,
+    pub(crate) pad: u32,
+    pub(crate) act_mish: u32,
+}
+
 /// Cached fused super-op kernels loaded alongside [`PrimOps`].
 #[derive(Debug)]
 pub(crate) struct FusedOps<B: Backend> {
@@ -120,6 +146,8 @@ pub(crate) struct FusedOps<B: Backend> {
     pub(crate) gate_add_fwd_f32: B::Kernel,
     pub(crate) gate_add_bwd_dx_f32: B::Kernel,
     pub(crate) gate_add_bwd_dmod_f32: B::Kernel,
+    pub(crate) rope_interleaved_bshd_f32: B::Kernel,
+    pub(crate) grouped_conv1d_f32: B::Kernel,
 }
 
 impl<B: Backend> FusedOps<B> {
@@ -156,6 +184,8 @@ impl<B: Backend> FusedOps<B> {
             gate_add_fwd_f32: lib.kernel("prim_gate_add_fwd_f32")?,
             gate_add_bwd_dx_f32: lib.kernel("prim_gate_add_bwd_dx_f32")?,
             gate_add_bwd_dmod_f32: lib.kernel("prim_gate_add_bwd_dmod_f32")?,
+            rope_interleaved_bshd_f32: lib.kernel("prim_rope_interleaved_bshd_f32")?,
+            grouped_conv1d_f32: lib.kernel("prim_grouped_conv1d_f32")?,
         })
     }
 }
@@ -556,6 +586,72 @@ impl<B: Backend> PrimOps<B> {
                 d_mod_all.view()?,
                 *params,
             ),
+            QueuedPrim::RopeInterleavedBshd {
+                x,
+                cos,
+                sin,
+                y,
+                params,
+            } => self.encode_rope_interleaved_bshd_f32(
+                cmd,
+                x.view()?,
+                cos.view()?,
+                sin.view()?,
+                y.view()?,
+                *params,
+            ),
+            QueuedPrim::GroupedConv1d {
+                x,
+                w,
+                bias,
+                y,
+                params,
+            } => self.encode_grouped_conv1d_f32(
+                cmd,
+                x.view()?,
+                w.view()?,
+                bias.view()?,
+                y.view()?,
+                *params,
+            ),
+            QueuedPrim::BmmNtBiasBf16 {
+                a,
+                b,
+                bias,
+                c,
+                m,
+                n,
+                k,
+            } => self.encode_bmm_nt_bias_bf16_f32(
+                cmd,
+                a.view()?,
+                b.view()?,
+                bias.view()?,
+                c.view()?,
+                *m,
+                *n,
+                *k,
+            ),
+            QueuedPrim::BmmNtBiasGeluBf16 {
+                a,
+                b,
+                bias,
+                pre,
+                act,
+                m,
+                n,
+                k,
+            } => self.encode_bmm_nt_bias_gelu_bf16_f32(
+                cmd,
+                a.view()?,
+                b.view()?,
+                bias.view()?,
+                pre.view()?,
+                act.view()?,
+                *m,
+                *n,
+                *k,
+            ),
             _ => unreachable!("non-fused op dispatched to encode_fused_queued"),
         }
     }
@@ -885,6 +981,55 @@ impl<B: Backend> PrimOps<B> {
         cmd.set_buffer(2, b2)?;
         cmd.set_bytes(3, &params)?;
         cmd.dispatch_threadgroups((dim.div_ceil(16), batch, 1), (128, 1, 1))?;
+        Ok(())
+    }
+
+    pub(crate) fn encode_rope_interleaved_bshd_f32(
+        &self,
+        cmd: &mut B::Batch,
+        x: B::View<'_>,
+        cos: B::View<'_>,
+        sin: B::View<'_>,
+        y: B::View<'_>,
+        params: RopeBshdParams,
+    ) -> Result<()> {
+        let total_pairs = (params.batch as usize)
+            * (params.seq as usize)
+            * (params.heads as usize)
+            * (params.half_dim as usize);
+        if total_pairs == 0 {
+            return Ok(());
+        }
+        cmd.set_kernel(&self.fused.rope_interleaved_bshd_f32)?;
+        cmd.set_buffer(0, x)?;
+        cmd.set_buffer(1, cos)?;
+        cmd.set_buffer(2, sin)?;
+        cmd.set_buffer(3, y)?;
+        cmd.set_bytes(4, &params)?;
+        cmd.dispatch_threads((total_pairs, 1, 1), (256.min(total_pairs), 1, 1))?;
+        Ok(())
+    }
+
+    pub(crate) fn encode_grouped_conv1d_f32(
+        &self,
+        cmd: &mut B::Batch,
+        x: B::View<'_>,
+        w: B::View<'_>,
+        bias: B::View<'_>,
+        y: B::View<'_>,
+        params: GroupedConv1dParams,
+    ) -> Result<()> {
+        let total = (params.batch as usize) * (params.seq as usize) * (params.dim as usize);
+        if total == 0 {
+            return Ok(());
+        }
+        cmd.set_kernel(&self.fused.grouped_conv1d_f32)?;
+        cmd.set_buffer(0, x)?;
+        cmd.set_buffer(1, w)?;
+        cmd.set_buffer(2, bias)?;
+        cmd.set_buffer(3, y)?;
+        cmd.set_bytes(4, &params)?;
+        cmd.dispatch_threads((total, 1, 1), (256.min(total), 1, 1))?;
         Ok(())
     }
 }

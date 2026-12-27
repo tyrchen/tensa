@@ -384,3 +384,195 @@ impl<B: PrimBackend> Module<B> for UNetBlock<B> {
         }
     }
 }
+
+/// 1D Global Response Normalization (`GRN`, ConvNeXt-V2) over `[B, T, C]`:
+/// `Gx = ||x||_2(dim=1)`, `Nx = Gx / (mean(Gx, dim=-1) + 1e-6)`, `y = gamma * (x * Nx) + beta + x`.
+#[derive(Debug, Clone)]
+pub struct GlobalResponseNorm<B: PrimBackend> {
+    /// Per-channel scale `[1, 1, C]` (zero-initialized).
+    pub gamma: Parameter<B>,
+    /// Per-channel bias `[1, 1, C]` (zero-initialized).
+    pub beta: Parameter<B>,
+}
+
+impl<B: PrimBackend> GlobalResponseNorm<B> {
+    /// Creates a zero-initialized [`GlobalResponseNorm`] layer for `channels`.
+    ///
+    /// # Errors
+    /// Propagates allocation errors.
+    pub fn new(dev: &Device<B>, channels: usize) -> Result<Self> {
+        Ok(Self {
+            gamma: Parameter::new(init::zeros(dev, [1, 1, channels])?),
+            beta: Parameter::new(init::zeros(dev, [1, 1, channels])?),
+        })
+    }
+
+    /// Forward pass (`x: [B, T, C] -> [B, T, C]`).
+    ///
+    /// # Errors
+    /// Propagates tensor/autograd execution errors.
+    pub fn forward(&self, x: &Variable<B>) -> Result<Variable<B>> {
+        let gx = x.square()?.sum_dim(1, true)?.add_scalar(1e-12)?.sqrt()?;
+        let nx = gx.div(&gx.mean_dim(-1, true)?.add_scalar(1e-6)?)?;
+        let scaled = x.mul(&nx)?.mul(&self.gamma.var())?.add(&self.beta.var())?;
+        Ok(scaled.add(x)?)
+    }
+}
+
+impl<B: PrimBackend> Module<B> for GlobalResponseNorm<B> {
+    fn named_parameters(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
+        out.insert(join_prefix(prefix, "gamma"), self.gamma.clone());
+        out.insert(join_prefix(prefix, "beta"), self.beta.clone());
+    }
+}
+
+/// 1D ConvNeXt-V2 residual block (`[B, T, D] -> [B, T, D]`):
+/// `DepthwiseConv1d(k=7, pad=3) -> LayerNorm(1e-6) -> Linear(D -> inter) -> GELU -> GRN ->
+/// Linear(inter -> D) + x`.
+#[derive(Debug, Clone)]
+pub struct ConvNeXtV2Block<B: PrimBackend> {
+    /// Depthwise 1D convolution weights stored as `[7, dim]`.
+    pub dw_weight: Parameter<B>,
+    /// Depthwise 1D convolution bias `[dim]`.
+    pub dw_bias: Parameter<B>,
+    /// Channel-last LayerNorm (`eps = 1e-6`).
+    pub norm: LayerNorm<B>,
+    /// Expansion pointwise projection (`dim -> intermediate_dim`).
+    pub pwconv1: Linear<B>,
+    /// Global Response Normalization over `intermediate_dim`.
+    pub grn: GlobalResponseNorm<B>,
+    /// Contraction pointwise projection (`intermediate_dim -> dim`).
+    pub pwconv2: Linear<B>,
+    dim: usize,
+}
+
+impl<B: PrimBackend> ConvNeXtV2Block<B> {
+    /// Creates a [`ConvNeXtV2Block`] with `kernel_size = 7, padding = 3`.
+    ///
+    /// # Errors
+    /// Propagates allocation errors.
+    pub fn new(dev: &Device<B>, dim: usize, intermediate_dim: usize) -> Result<Self> {
+        Ok(Self {
+            dw_weight: Parameter::new(init::zeros(dev, [7, dim])?),
+            dw_bias: Parameter::new(init::zeros(dev, [dim])?),
+            norm: LayerNorm::new(dev, dim, 1e-6)?,
+            pwconv1: Linear::new(dev, dim, intermediate_dim, true)?,
+            grn: GlobalResponseNorm::new(dev, intermediate_dim)?,
+            pwconv2: Linear::new(dev, intermediate_dim, dim, true)?,
+            dim,
+        })
+    }
+
+    /// Returns the channel width `dim`.
+    #[must_use]
+    pub const fn dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Forward pass (`x: [B, T, D] -> [B, T, D]`).
+    ///
+    /// # Errors
+    /// Propagates tensor/autograd execution errors.
+    pub fn forward(&self, x: &Variable<B>) -> Result<Variable<B>> {
+        let t_len = x.dims()[1];
+        let x_pad = x.pad(&[(0, 0), (3, 3), (0, 0)], 0.0)?;
+        let dw_w = self.dw_weight.var();
+        let mut acc: Option<Variable<B>> = None;
+        for j in 0..7 {
+            let sl = x_pad.narrow(1, j, t_len)?;
+            let wj = dw_w.narrow(0, j, 1)?.reshape([1, 1, self.dim])?;
+            let term = sl.mul(&wj)?;
+            acc = Some(match acc {
+                Some(a) => a.add(&term)?,
+                None => term,
+            });
+        }
+        let h = acc
+            .unwrap_or_else(|| x.clone())
+            .add(&self.dw_bias.var().reshape([1, 1, self.dim])?)?;
+        let h = self.norm.forward(&h)?;
+        let h = self.pwconv1.forward(&h)?.gelu()?;
+        let h = self.grn.forward(&h)?;
+        let h = self.pwconv2.forward(&h)?;
+        Ok(x.add(&h)?)
+    }
+}
+
+impl<B: PrimBackend> Module<B> for ConvNeXtV2Block<B> {
+    fn named_parameters(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
+        out.insert(join_prefix(prefix, "dw_weight"), self.dw_weight.clone());
+        out.insert(join_prefix(prefix, "dw_bias"), self.dw_bias.clone());
+        self.norm
+            .named_parameters(&join_prefix(prefix, "norm"), out);
+        self.pwconv1
+            .named_parameters(&join_prefix(prefix, "pwconv1"), out);
+        self.grn.named_parameters(&join_prefix(prefix, "grn"), out);
+        self.pwconv2
+            .named_parameters(&join_prefix(prefix, "pwconv2"), out);
+    }
+}
+
+/// Diffusion / Flow-Matching sinusoidal timestep embedding + 2-layer SiLU MLP
+/// (`t: [B]` -> `sin/cos [B, freq_dim]` -> `Linear -> SiLU -> Linear -> [B, out_dim]`).
+#[derive(Debug, Clone)]
+pub struct SinusoidalTimeEmbedding<B: PrimBackend> {
+    /// First MLP projection (`freq_dim -> out_dim`).
+    pub mlp_0: Linear<B>,
+    /// Second MLP projection (`out_dim -> out_dim`).
+    pub mlp_2: Linear<B>,
+    freq_dim: usize,
+    scale: f32,
+}
+
+impl<B: PrimBackend> SinusoidalTimeEmbedding<B> {
+    /// Creates a [`SinusoidalTimeEmbedding`] with `freq_dim` sinusoidal channels (`256` standard)
+    /// and frequency multiplier `scale` (`1000.0` for `F5-TTS` / continuous `[0, 1]` flow time).
+    ///
+    /// # Errors
+    /// Propagates allocation errors.
+    pub fn new(dev: &Device<B>, freq_dim: usize, out_dim: usize, scale: f32) -> Result<Self> {
+        Ok(Self {
+            mlp_0: Linear::new(dev, freq_dim, out_dim, true)?,
+            mlp_2: Linear::new(dev, out_dim, out_dim, true)?,
+            freq_dim,
+            scale,
+        })
+    }
+
+    /// Encodes a batch of scalar timesteps `t_vals` (`[B]`) into `[B, out_dim]` conditioning
+    /// vectors.
+    ///
+    /// # Errors
+    /// Propagates tensor/autograd execution errors.
+    pub fn forward_scalars(&self, dev: &Device<B>, t_vals: &[f32]) -> Result<Variable<B>> {
+        let half = self.freq_dim / 2;
+        let step = 10_000.0_f32.ln() / (half.saturating_sub(1).max(1)) as f32;
+        let freqs: Vec<f32> = (0..half).map(|i| (-(i as f32) * step).exp()).collect();
+        let mut out = Vec::with_capacity(t_vals.len() * self.freq_dim);
+        for &t in t_vals {
+            let st = self.scale * t;
+            for &f in &freqs {
+                out.push((st * f).sin());
+            }
+            for &f in &freqs {
+                out.push((st * f).cos());
+            }
+        }
+        let emb = Variable::constant(tensa_tensor::Tensor::from_slice_f32(
+            dev,
+            &out,
+            [t_vals.len(), self.freq_dim],
+        )?);
+        let h = self.mlp_0.forward(&emb)?.silu()?;
+        self.mlp_2.forward(&h)
+    }
+}
+
+impl<B: PrimBackend> Module<B> for SinusoidalTimeEmbedding<B> {
+    fn named_parameters(&self, prefix: &str, out: &mut BTreeMap<String, Parameter<B>>) {
+        self.mlp_0
+            .named_parameters(&join_prefix(prefix, "mlp_0"), out);
+        self.mlp_2
+            .named_parameters(&join_prefix(prefix, "mlp_2"), out);
+    }
+}

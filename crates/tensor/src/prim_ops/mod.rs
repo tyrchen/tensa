@@ -5,6 +5,7 @@
 mod cpu_fused;
 mod cpu_kernels;
 mod cpu_matmul_conv;
+mod cpu_rope_conv;
 mod dispatch;
 mod fused;
 mod fused_sdpa;
@@ -15,8 +16,8 @@ use std::sync::Arc;
 
 pub use cpu_kernels::build_cpu_prim_library;
 pub(crate) use fused::{
-    AdaLnParams, AdamWParams, CausalSoftmaxParams, FusedOps, NormParams, SdpaParams,
-    SoftmaxBwdParams, SwiGluParams,
+    AdaLnParams, AdamWParams, CausalSoftmaxParams, FusedOps, GroupedConv1dParams, NormParams,
+    RopeBshdParams, SdpaParams, SoftmaxBwdParams, SwiGluParams,
 };
 pub(crate) use params::{StridedBmmParams, to_u32};
 use tensa_core::{Backend, DType};
@@ -200,6 +201,10 @@ pub struct PrimOps<B: Backend> {
     pub(crate) bmm_nax32_nt_bias_f32: Option<B::Kernel>,
     pub(crate) bmm_nax_nt_bias_gelu_f32: Option<B::Kernel>,
     pub(crate) bmm_nax32_nt_bias_gelu_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_nt_bias_bf16_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax32_nt_bias_bf16_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax_nt_bias_gelu_bf16_f32: Option<B::Kernel>,
+    pub(crate) bmm_nax32_nt_bias_gelu_bf16_f32: Option<B::Kernel>,
     pub(crate) bmm_nt_bias_f32: B::Kernel,
     pub(crate) bmm_nt_bias_gelu_f32: Option<B::Kernel>,
     pub(crate) bmm_strided_f32: B::Kernel,
@@ -576,6 +581,39 @@ pub(crate) enum QueuedPrim<B: Backend> {
         d_mod_all: Arc<PooledBuffer<B>>,
         params: AdaLnParams,
     },
+    RopeInterleavedBshd {
+        x: Arc<PooledBuffer<B>>,
+        cos: Arc<PooledBuffer<B>>,
+        sin: Arc<PooledBuffer<B>>,
+        y: Arc<PooledBuffer<B>>,
+        params: RopeBshdParams,
+    },
+    BmmNtBiasBf16 {
+        a: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        bias: Arc<PooledBuffer<B>>,
+        c: Arc<PooledBuffer<B>>,
+        m: usize,
+        n: usize,
+        k: usize,
+    },
+    BmmNtBiasGeluBf16 {
+        a: Arc<PooledBuffer<B>>,
+        b: Arc<PooledBuffer<B>>,
+        bias: Arc<PooledBuffer<B>>,
+        pre: Arc<PooledBuffer<B>>,
+        act: Arc<PooledBuffer<B>>,
+        m: usize,
+        n: usize,
+        k: usize,
+    },
+    GroupedConv1d {
+        x: Arc<PooledBuffer<B>>,
+        w: Arc<PooledBuffer<B>>,
+        bias: Arc<PooledBuffer<B>>,
+        y: Arc<PooledBuffer<B>>,
+        params: GroupedConv1dParams,
+    },
 }
 
 impl<B: Backend> QueuedPrim<B> {
@@ -637,13 +675,21 @@ impl<B: Backend> QueuedPrim<B> {
                 }
                 on_write(id(c));
             }
-            Self::BmmNtBias { a, b, bias, c, .. } => {
+            Self::BmmNtBias { a, b, bias, c, .. } | Self::BmmNtBiasBf16 { a, b, bias, c, .. } => {
                 on_read(id(a));
                 on_read(id(b));
                 on_read(id(bias));
                 on_write(id(c));
             }
             Self::BmmNtBiasGelu {
+                a,
+                b,
+                bias,
+                pre,
+                act,
+                ..
+            }
+            | Self::BmmNtBiasGeluBf16 {
                 a,
                 b,
                 bias,
@@ -885,6 +931,18 @@ impl<B: Backend> QueuedPrim<B> {
             Self::AdaLnModFwd { x, mod_all, y, .. } => {
                 on_read(id(x));
                 on_read(id(mod_all));
+                on_write(id(y));
+            }
+            Self::RopeInterleavedBshd { x, cos, sin, y, .. } => {
+                on_read(id(x));
+                on_read(id(cos));
+                on_read(id(sin));
+                on_write(id(y));
+            }
+            Self::GroupedConv1d { x, w, bias, y, .. } => {
+                on_read(id(x));
+                on_read(id(w));
+                on_read(id(bias));
                 on_write(id(y));
             }
             Self::AdaLnModBwdDx {

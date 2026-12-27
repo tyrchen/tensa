@@ -1258,3 +1258,175 @@ TENSA_KERNEL_BOUNDS(128, 2) mha_sdpa_fa2_nax_f32(
     }
 }
 #endif
+
+TENSA_KERNEL nchw_f32_to_nhwc_bf16(
+    TENSA_GRID_PARAM,
+    const float* x,
+    bf16_t* y,
+    LayoutPermuteParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * static_cast<ulong>(p.channels) * static_cast<ulong>(p.hw);
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint c = static_cast<uint>(static_cast<ulong>(gid) % static_cast<ulong>(p.channels));
+    const ulong tmp = static_cast<ulong>(gid) / static_cast<ulong>(p.channels);
+    const uint pos = static_cast<uint>(tmp % static_cast<ulong>(p.hw));
+    const uint b = static_cast<uint>(tmp / static_cast<ulong>(p.hw));
+    const ulong src = (static_cast<ulong>(b) * static_cast<ulong>(p.channels) + static_cast<ulong>(c))
+        * static_cast<ulong>(p.hw) + static_cast<ulong>(pos);
+    y[gid] = f32_to_bf16(__ldg(x + src));
+}
+
+TENSA_KERNEL group_norm_nhwc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const float* weight,
+    const float* bias,
+    bf16_t* y,
+    GroupNormParams p
+) {
+    const uint tgid = threadgroup_position_in_grid().x;
+    const uint tid = thread_index_in_threadgroup().x;
+    const uint total_groups = p.batch * p.num_groups;
+    if (tgid >= total_groups) return;
+
+    const uint b = tgid / p.num_groups;
+    const uint g = tgid % p.num_groups;
+    const uint c_per_g = p.channels / p.num_groups;
+    const uint c_start = g * c_per_g;
+    const ulong group_elems = static_cast<ulong>(c_per_g) * static_cast<ulong>(p.hw);
+    const ulong batch_base = static_cast<ulong>(b) * static_cast<ulong>(p.hw) * static_cast<ulong>(p.channels);
+
+    __shared__ float s_sum[256];
+    __shared__ float s_sq[256];
+
+    float l_sum = 0.0f;
+    float l_sq = 0.0f;
+    for (ulong i = static_cast<ulong>(tid); i < group_elems; i += 256ull) {
+        const uint lc = static_cast<uint>(i % static_cast<ulong>(c_per_g));
+        const uint pos = static_cast<uint>(i / static_cast<ulong>(c_per_g));
+        const float v = bf16_to_f32(__ldg(x + batch_base + static_cast<ulong>(pos) * static_cast<ulong>(p.channels) + static_cast<ulong>(c_start + lc)));
+        l_sum += v;
+        l_sq += v * v;
+    }
+    s_sum[tid] = l_sum;
+    s_sq[tid] = l_sq;
+    __syncthreads();
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sum[tid] += s_sum[tid + s];
+            s_sq[tid] += s_sq[tid + s];
+        }
+        __syncthreads();
+    }
+
+    const float inv_n = 1.0f / static_cast<float>(group_elems);
+    const float mean = s_sum[0] * inv_n;
+    const float var = fmaxf(s_sq[0] * inv_n - mean * mean, 0.0f);
+    const float inv_std = rsqrtf(var + p.eps);
+
+    for (ulong i = static_cast<ulong>(tid); i < group_elems; i += 256ull) {
+        const uint lc = static_cast<uint>(i % static_cast<ulong>(c_per_g));
+        const uint pos = static_cast<uint>(i / static_cast<ulong>(c_per_g));
+        const uint c = c_start + lc;
+        const ulong idx = batch_base + static_cast<ulong>(pos) * static_cast<ulong>(p.channels) + static_cast<ulong>(c);
+        float v = (bf16_to_f32(__ldg(x + idx)) - mean) * inv_std;
+        if (p.has_affine != 0u) {
+            v = v * __ldg(weight + c) + __ldg(bias + c);
+        }
+        y[idx] = f32_to_bf16(vision_apply_act(v, p.act_mode));
+    }
+}
+
+struct ChannelModResParams {
+    uint batch;
+    uint channels;
+    uint hw;
+    uint mode;
+    uint has_residual;
+    uint act_mode;
+};
+
+TENSA_KERNEL channel_modulate_residual_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* param,
+    const float* residual,
+    float* y,
+    ChannelModResParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * static_cast<ulong>(p.channels) * static_cast<ulong>(p.hw);
+    if (static_cast<ulong>(gid) >= total) return;
+    const ulong bc = static_cast<ulong>(gid) / static_cast<ulong>(p.hw);
+    const uint c = static_cast<uint>(bc % static_cast<ulong>(p.channels));
+    const uint b = static_cast<uint>(bc / static_cast<ulong>(p.channels));
+
+    float v = __ldg(x + gid);
+    if (p.mode == 0u) {
+        v = v + __ldg(param + static_cast<ulong>(b) * static_cast<ulong>(p.channels) + static_cast<ulong>(c));
+    } else if (p.mode == 1u) {
+        v = v * __ldg(param + static_cast<ulong>(b) * static_cast<ulong>(p.channels) + static_cast<ulong>(c));
+    } else {
+        const ulong base = static_cast<ulong>(b) * static_cast<ulong>(2u * p.channels);
+        const float scale = __ldg(param + base + static_cast<ulong>(c));
+        const float shift = __ldg(param + base + static_cast<ulong>(p.channels) + static_cast<ulong>(c));
+        v = v * (1.0f + scale) + shift;
+    }
+    if (p.has_residual != 0u) {
+        v += __ldg(residual + gid);
+    }
+    y[gid] = vision_apply_act(v, p.act_mode);
+}
+
+TENSA_KERNEL channel_modulate_residual_nhwc_bf16(
+    TENSA_GRID_PARAM,
+    const bf16_t* x,
+    const float* param,
+    const bf16_t* residual,
+    bf16_t* y,
+    ChannelModResParams p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.batch) * static_cast<ulong>(p.channels) * static_cast<ulong>(p.hw);
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint c = static_cast<uint>(static_cast<ulong>(gid) % static_cast<ulong>(p.channels));
+    const ulong tmp = static_cast<ulong>(gid) / static_cast<ulong>(p.channels);
+    const uint b = static_cast<uint>(tmp / static_cast<ulong>(p.hw));
+
+    float v = bf16_to_f32(__ldg(x + gid));
+    if (p.mode == 0u) {
+        v = v + __ldg(param + static_cast<ulong>(b) * static_cast<ulong>(p.channels) + static_cast<ulong>(c));
+    } else if (p.mode == 1u) {
+        v = v * __ldg(param + static_cast<ulong>(b) * static_cast<ulong>(p.channels) + static_cast<ulong>(c));
+    } else {
+        const ulong base = static_cast<ulong>(b) * static_cast<ulong>(2u * p.channels);
+        const float scale = __ldg(param + base + static_cast<ulong>(c));
+        const float shift = __ldg(param + base + static_cast<ulong>(p.channels) + static_cast<ulong>(c));
+        v = v * (1.0f + scale) + shift;
+    }
+    if (p.has_residual != 0u) {
+        v += bf16_to_f32(__ldg(residual + gid));
+    }
+    y[gid] = f32_to_bf16(vision_apply_act(v, p.act_mode));
+}
+
+struct DequantConvW8Params {
+    uint c_out;
+    uint k_dim;
+};
+
+TENSA_KERNEL dequant_conv_w8_to_bf16(
+    TENSA_GRID_PARAM,
+    const signed char* w_i8,
+    const float* w_scale,
+    bf16_t* w_bf16,
+    DequantConvW8Params p
+) {
+    const uint gid = thread_position_in_grid().x;
+    const ulong total = static_cast<ulong>(p.c_out) * static_cast<ulong>(p.k_dim);
+    if (static_cast<ulong>(gid) >= total) return;
+    const uint n = static_cast<uint>(static_cast<ulong>(gid) / static_cast<ulong>(p.k_dim));
+    w_bf16[gid] = f32_to_bf16(static_cast<float>(static_cast<int>(__ldg(w_i8 + gid))) * __ldg(w_scale + n));
+}

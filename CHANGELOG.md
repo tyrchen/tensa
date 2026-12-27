@@ -2,6 +2,22 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.14.0] - 2026-12-26
+
+High-throughput 2D vision & diffusion GPU operator release delivering zero-im2col Metal 4 NAX Implicit-GEMM Conv2d (**3.03× speedup** on Apple M5 Pro with 0 bytes intermediate scratch), native NHWC-BF16 resident vision ops, fused modulation+residual+activation, and per-channel INT8 W8A16 Conv2d (`#212`).
+
+### Added — Zero-Im2Col Metal 4 NAX Conv2d, NHWC-BF16 & W8A16 (`tensa-ops`, `#212`)
+- **Zero-Im2Col Metal 4 NAX Implicit-GEMM 2D Convolution (`conv2d_implicit_nax_bf16`, `_bn32`, `conv2d_implicit_nhwc_nax_bf16`)**:
+  - Streams standard `[Cout, Cin, kh, kw]` BF16 weights directly via `DevBf16Tensor` (`BK=64`, zero `sB` staging, precomputed `s_c/s_kh/s_kw` zero-div indexing), eliminating the 9× global `im2col` write/read traffic and the `nhwc_bf16_to_nchw_f32` transpose pass while fusing `bias`, optional `residual`, and `VisionActivation` directly in FP32 cooperative-tensor registers (`3.49 ms -> 1.15 ms`, **3.03× speedup** on M5 Pro, `cos = 0.999998`).
+  - Automatically active inside `SharedVisionOps::conv2d_nchw_bf16_w` on Apple10+ Metal 4 GPUs; skips `im2col` on `1x1` convolutions across Metal 3 and CUDA via `nchw_f32_to_nhwc_bf16`.
+- **Native NHWC-BF16 Vision Primitives & Deep Elementwise Fusion**:
+  - Added `nchw_f32_to_nhwc_bf16`, `group_norm_nhwc_bf16`, `channel_modulate_residual_nhwc_bf16`, and NCHW `channel_modulate_residual_f32` (collapsing `channel_modulate + add_scaled + activation` into 1 memory pass) across Metal and CUDA.
+- **Per-Channel INT8 W8A16 2D Convolution (`conv2d_nchw_w8a16`, `quantize_conv2d_weights_per_channel_i8`)**:
+  - Added `conv2d_implicit_nax_w8a16` / `_bn32` applying exact FP32 per-channel `w_scale[c_out]` in the register epilogue (**1.61× speedup** vs explicit BF16 `im2col`, 2× smaller weights, `cos >= 0.999`) with portable `dequant_conv_w8_to_bf16` fallback on Metal 3 and CUDA.
+
+### Fixed
+- **Backend Placement & GPU-less CI Hygiene (`#210`, `#212`)**: Honored `Placement` in `Backend` default fill/zero helpers and skipped GPU-only `dflash2` unit tests cleanly when no GPU device is present.
+
 ## [0.13.0] - 2026-12-26
 
 Major architectural release inverting `tensa-server` into a zero-model-dependency pure plugin host kernel (publishing `tensa-server` as the 21st public platform crate on crates.io), consolidating all fragmented model families into unified `tensa-*` crates (reducing the workspace from **67 → 42 crates**), and unifying all workspace crates onto `version.workspace = true` (`clade:RFC-157`, `clade:DES-522`), together with CUDA JIT ABI & LogSumExp race fixes (`#206`) and expanded native audio training primitives (`#207`).

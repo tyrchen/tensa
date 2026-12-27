@@ -403,42 +403,71 @@ pub trait Backend: fmt::Debug + Sized + Send + Sync + 'static {
     ///
     /// # Errors
     ///
-    /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation.
+    /// Returns [`crate::BackendError::Allocation`] when the device refuses the allocation or the
+    /// byte length overflows.
     fn alloc_filled_u32_buffer(
         &self,
         count: usize,
         value: u32,
         placement: Placement,
     ) -> Result<Self::Buffer> {
-        let _ = placement;
-        let data = vec![value; count];
-        self.buffer_from_slice(&data)
+        let len_bytes = count.checked_mul(size_of::<u32>()).ok_or_else(|| {
+            crate::BackendError::Allocation(format!(
+                "alloc_filled_u32_buffer byte length overflow for count={count}"
+            ))
+        })?;
+        let mut buf = self.alloc_buffer(len_bytes, placement)?;
+        if len_bytes > 0 {
+            self.fill_u32_buffer(&mut buf, value)?;
+        }
+        Ok(buf)
     }
 
     /// Zero-initializes an existing buffer in place without reallocating (stream-ordered
-    /// `cuMemsetD8Async` on CUDA device buffers, direct fill on unified/host memory).
+    /// `cuMemsetD8Async` on CUDA device buffers, Metal blit fill on private Metal buffers,
+    /// direct fill on unified/host memory).
     ///
     /// # Errors
     ///
     /// Propagates driver or mapping errors.
     fn zero_buffer(&self, buf: &mut Self::Buffer) -> Result<()> {
-        buf.as_mut_bytes()?.fill(0);
-        Ok(())
+        let len = buf.len_bytes();
+        if len == 0 {
+            return Ok(());
+        }
+        if buf.placement() == Placement::Host {
+            buf.as_mut_bytes()?.fill(0);
+            return Ok(());
+        }
+        let zeros = vec![0_u8; len];
+        self.write_device_bytes_at(buf, 0, &zeros)
     }
 
     /// Fills an existing 32-bit-aligned buffer in place with repeated `value` words without
-    /// reallocating (stream-ordered `cuMemsetD32Async` on CUDA device buffers).
+    /// reallocating (stream-ordered `cuMemsetD32Async` on CUDA device buffers, Metal blit/upload
+    /// on private Metal buffers).
     ///
     /// # Errors
     ///
     /// Propagates driver or mapping errors.
     fn fill_u32_buffer(&self, buf: &mut Self::Buffer, value: u32) -> Result<()> {
+        let byte_len = (buf.len_bytes() / size_of::<u32>()) * size_of::<u32>();
+        if byte_len == 0 {
+            return Ok(());
+        }
         let pattern = value.to_ne_bytes();
-        let bytes = buf.as_mut_bytes()?;
-        for chunk in bytes.as_chunks_mut::<4>().0 {
+        if buf.placement() == Placement::Host {
+            let bytes = buf.as_mut_bytes()?;
+            for chunk in bytes.as_chunks_mut::<4>().0 {
+                chunk.copy_from_slice(&pattern);
+            }
+            return Ok(());
+        }
+        let mut staging = vec![0_u8; byte_len];
+        for chunk in staging.as_chunks_mut::<4>().0 {
             chunk.copy_from_slice(&pattern);
         }
-        Ok(())
+        self.write_device_bytes_at(buf, 0, &staging)
     }
 
     /// Starts recording a batch of kernel launches.
