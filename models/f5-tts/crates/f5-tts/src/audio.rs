@@ -263,9 +263,27 @@ pub fn synthesize_f5_clip<B: PrimBackend>(
     seed: u64,
 ) -> Result<(Vec<f32>, usize, SampleProfile, f32)> {
     let ref_frames = ref_mel.dims()[1];
-    let full_text = format!("{ref_text_clean}{}", gen_text.trim());
+    let gen_trimmed = gen_text.trim();
+    if ref_text_clean.len() > crate::voices::MAX_REF_TEXT_BYTES + 4 {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "reference transcript exceeds maximum length ({} bytes)",
+            crate::voices::MAX_REF_TEXT_BYTES
+        )));
+    }
+    if gen_trimmed.len() > 16_384 {
+        return Err(AudioTrainError::InvalidArg(
+            "target text exceeds maximum length (16384 bytes)".into(),
+        ));
+    }
+    let total_dur = compute_total_duration(ref_frames, ref_text_clean, gen_trimmed, speed);
+    if total_dur > MAX_SYNTHESIS_FRAMES {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "estimated synthesis length ({total_dur} frames) exceeds maximum allowed \
+             ({MAX_SYNTHESIS_FRAMES} frames, ~43s); shorten the input text or reference audio"
+        )));
+    }
+    let full_text = format!("{ref_text_clean}{gen_trimmed}");
     let full_ids = tok.encode(&full_text);
-    let total_dur = compute_total_duration(ref_frames, ref_text_clean, gen_text, speed);
     let effective_dur = total_dur
         .max(ref_frames.saturating_add(16))
         .max(full_ids.len().saturating_add(2));

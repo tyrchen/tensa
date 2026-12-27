@@ -7,8 +7,22 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
+
+fn voice_store_write_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn next_staging_id() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    SEQ.fetch_add(1, Ordering::Relaxed)
+}
 
 use safetensors::SafeTensors;
 use serde::{Deserialize, Serialize};
@@ -173,7 +187,11 @@ impl F5VoiceStore {
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let path = entry.path();
-            if !path.is_dir() {
+            let is_hidden = entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with('.'));
+            if !path.is_dir() || is_hidden {
                 continue;
             }
             let meta_path = path.join("meta.json");
@@ -321,15 +339,6 @@ impl F5VoiceStore {
         };
 
         let dir = self.voice_dir(&input.name)?;
-        fs::create_dir_all(&dir)?;
-        fs::write(dir.join("ref.wav"), &canonical_wav)?;
-        let lora_path = dir.join("lora.safetensors");
-        if let Some(ref lora_bytes) = input.lora_bytes {
-            fs::write(&lora_path, lora_bytes)?;
-        } else if lora_path.exists() {
-            fs::remove_file(&lora_path)?;
-        }
-
         let created_at_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -348,12 +357,50 @@ impl F5VoiceStore {
             lora_size_bytes,
             created_at_unix,
         };
-        let tmp_meta = dir.join("meta.json.tmp");
-        let meta_path = dir.join("meta.json");
         let meta_bytes = serde_json::to_vec_pretty(&meta)
             .map_err(|e| AudioTrainError::InvalidArg(format!("serialize voice meta: {e}")))?;
-        fs::write(&tmp_meta, meta_bytes)?;
-        fs::rename(&tmp_meta, &meta_path)?;
+
+        // Serialize directory publication and stage all assets in a unique sibling directory
+        // before swapping into place so concurrent saves never mix ref.wav and meta.json.
+        let _guard = voice_store_write_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stage_id = next_staging_id();
+        let pid = std::process::id();
+        let stage_dir = self
+            .root
+            .join(format!(".staging-{}-{pid}-{stage_id}", input.name.as_str()));
+        fs::create_dir_all(&stage_dir)?;
+        let stage_res = (|| -> Result<()> {
+            fs::write(stage_dir.join("ref.wav"), &canonical_wav)?;
+            if let Some(ref lora_bytes) = input.lora_bytes {
+                fs::write(stage_dir.join("lora.safetensors"), lora_bytes)?;
+            }
+            fs::write(stage_dir.join("meta.json"), &meta_bytes)?;
+            Ok(())
+        })();
+        if let Err(err) = stage_res {
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err);
+        }
+
+        let backup_dir = self
+            .root
+            .join(format!(".backup-{}-{pid}-{stage_id}", input.name.as_str()));
+        let had_existing = dir.exists();
+        if had_existing {
+            fs::rename(&dir, &backup_dir)?;
+        }
+        if let Err(err) = fs::rename(&stage_dir, &dir) {
+            if had_existing {
+                let _ = fs::rename(&backup_dir, &dir);
+            }
+            let _ = fs::remove_dir_all(&stage_dir);
+            return Err(err.into());
+        }
+        if had_existing {
+            let _ = fs::remove_dir_all(&backup_dir);
+        }
         Ok(meta)
     }
 
@@ -364,6 +411,9 @@ impl F5VoiceStore {
     /// Returns [`AudioTrainError::InvalidArg`] if the voice does not exist or propagates I/O
     /// errors.
     pub fn delete(&self, name: &F5VoiceName) -> Result<()> {
+        let _guard = voice_store_write_lock()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = self.voice_dir(name)?;
         if !dir.exists() {
             return Err(AudioTrainError::InvalidArg(format!(

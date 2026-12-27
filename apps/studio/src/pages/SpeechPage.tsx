@@ -30,6 +30,9 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
   const voxModel = useMemo(
     () =>
       ttsModels.find((m) => {
+        const fam = m.descriptor.family.toLowerCase();
+        if (fam === "voxcpm") return true;
+        if (fam === "index-tts" || fam === "f5-tts") return false;
         const id = m.descriptor.id.toLowerCase();
         return !id.includes("indextts") && !id.includes("f5-tts") && !id.includes("f5tts");
       })?.descriptor.id,
@@ -37,13 +40,17 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
   );
   const ittsModel = useMemo(
     () =>
-      ttsModels.find((m) => m.descriptor.id.toLowerCase().includes("indextts"))
-        ?.descriptor.id,
+      ttsModels.find((m) => {
+        const fam = m.descriptor.family.toLowerCase();
+        return fam === "index-tts" || m.descriptor.id.toLowerCase().includes("indextts");
+      })?.descriptor.id,
     [ttsModels],
   );
   const f5Model = useMemo(
     () =>
       ttsModels.find((m) => {
+        const fam = m.descriptor.family.toLowerCase();
+        if (fam === "f5-tts") return true;
         const id = m.descriptor.id.toLowerCase();
         return id.includes("f5-tts") || id.includes("f5tts");
       })?.descriptor.id,

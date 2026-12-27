@@ -29,7 +29,7 @@ use tensa_audio_train::Vocos24k;
 use tensa_core::Backend;
 use tensa_f5_tts::{
     F5Config, F5DiT, F5Tokenizer, F5VoiceMeta, F5VoiceName, F5VoiceStore, LoraConfig,
-    MAX_LORA_BYTES, MAX_REF_WAV_BYTES, SaveF5VoiceInput, TARGET_SR,
+    MAX_LORA_BYTES, MAX_REF_TEXT_BYTES, MAX_REF_WAV_BYTES, SaveF5VoiceInput, TARGET_SR,
     decode_wav_bytes_24k_normalized, encode_wav_pcm16_24k_bytes, load_wav_24k_normalized,
     normalize_ref_text, synthesize_f5_clip, vocos_mel_f5,
 };
@@ -692,8 +692,13 @@ pub async fn synthesize_f5tts(
             .ok_or_else(|| {
                 "F5-TTS requires `refText` (or `promptText`) matching the uploaded reference WAV"
                     .to_owned()
-            })?
-            .to_owned();
+            })?;
+        if ref_txt.len() > MAX_REF_TEXT_BYTES {
+            return Err(format!(
+                "`refText` exceeds maximum length ({MAX_REF_TEXT_BYTES} bytes)"
+            ));
+        }
+        let ref_txt = ref_txt.to_owned();
         let hash = hash_bytes(raw_wav);
         let raw_owned = raw_wav.to_vec();
         let (wav_24k, _) =
