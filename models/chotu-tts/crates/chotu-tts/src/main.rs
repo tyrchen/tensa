@@ -67,15 +67,24 @@ enum Command {
 
     /// Extracts 80 Hz acoustic features from a JSONL manifest and packs a columnar Lance dataset.
     PackLance {
-        /// Input JSONL manifest (`id, text, lang, speaker, spk_id, audio_path, ids, durs`).
+        /// Input JSONL manifest (`id, text, lang, speaker, spk_id, audio_path, ids, durs`, plus
+        /// optional `teacher_features` `.safetensors` path for exact teacher feature
+        /// distillation).
         #[arg(long)]
         manifest: PathBuf,
         /// Output Lance dataset directory (`*.lance`).
         #[arg(long)]
         out_lance: PathBuf,
-        /// Apply spectral-ratio voicing gate to suppress false voicing on unvoiced fricatives.
-        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        /// Apply conservative spectral-ratio voicing gate on top of YIN F0 (default `false`).
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         spectral_voicing_gate: bool,
+        /// Optional fixed log-RMS energy mean for non-teacher rows (matches reference corpus
+        /// scale without shifting teacher-distilled rows).
+        #[arg(long)]
+        energy_mean: Option<f32>,
+        /// Optional fixed log-RMS energy std for non-teacher rows.
+        #[arg(long)]
+        energy_std: Option<f32>,
     },
 
     /// Runs Stage 1, 2, or 3 training over a Lance dataset.
@@ -144,6 +153,9 @@ enum Command {
         /// Equal-weight language bucket sampling across `sample.lang`.
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         balanced_lang: bool,
+        /// Freeze vocoder weights in Stage 3 while backpropagating gradients into predictor.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        freeze_vocoder: bool,
         /// Apply WSS every N steps.
         #[arg(long, default_value_t = 4)]
         wss_every: usize,
@@ -189,6 +201,26 @@ struct ManifestRow {
     audio_path: PathBuf,
     ids: Vec<i32>,
     durs: Vec<i32>,
+    #[serde(default)]
+    teacher_features: Option<PathBuf>,
+}
+
+fn read_st_f32(st: &SafeTensors<'_>, name: &str) -> Result<Vec<f32>> {
+    let view = st
+        .tensor(name)
+        .map_err(|_| AudioTrainError::InvalidArg(format!("missing teacher tensor `{name}`")))?;
+    let raw = view.data();
+    if !raw.len().is_multiple_of(4) {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "teacher tensor `{name}` byte length not divisible by 4"
+        )));
+    }
+    Ok(raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| f32::from_le_bytes(b))
+        .collect())
 }
 
 fn read_wav_mono_24k(path: &PathBuf) -> Result<Vec<f32>> {
@@ -373,11 +405,14 @@ fn run() -> Result<()> {
             manifest,
             out_lance,
             spectral_voicing_gate,
+            energy_mean,
+            energy_std,
         } => {
             let content = fs::read_to_string(&manifest)?;
             let ext = FeatureExtractor80Hz::new();
             let mut raw_samples = Vec::new();
-            let mut all_eng = Vec::new();
+            let mut is_teacher_row = Vec::new();
+            let mut non_teacher_eng = Vec::new();
             for line in content.lines() {
                 if line.trim().is_empty() {
                     continue;
@@ -385,44 +420,82 @@ fn run() -> Result<()> {
                 let row: ManifestRow = serde_json::from_str(line)
                     .map_err(|e| AudioTrainError::InvalidArg(format!("manifest json: {e}")))?;
                 let wav = read_wav_mono_24k(&row.audio_path)?;
-                let feat = ext.extract(&wav, spectral_voicing_gate);
-                all_eng.extend_from_slice(&feat.energy);
-                raw_samples.push(ChotuSample {
-                    id: row.id,
-                    text: row.text,
-                    lang: row.lang,
-                    speaker: row.speaker,
-                    spk_id: row.spk_id,
-                    wav_pcm16: ChotuSample::pcm16_from_f32(&wav),
-                    ids: row.ids,
-                    durs: row.durs,
-                    mcep: feat.mcep,
-                    bap: feat.bap,
-                    log_f0: feat.log_f0,
-                    voicing: feat.voicing,
-                    energy: feat.energy,
-                });
-            }
-            // Corpus z-score log-RMS energy matching upstream extract_features.py.
-            let n = all_eng.len().max(1) as f64;
-            let mu = all_eng.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
-            let var = all_eng
-                .iter()
-                .map(|&v| (f64::from(v) - mu).powi(2))
-                .sum::<f64>()
-                / n;
-            let sd = var.sqrt().max(1e-3) as f32;
-            let mu_f = mu as f32;
-            for s in &mut raw_samples {
-                for e in &mut s.energy {
-                    *e = (*e - mu_f) / sd;
+                if let Some(ref tf_path) = row.teacher_features {
+                    let bytes = fs::read(tf_path)?;
+                    let st = SafeTensors::deserialize(&bytes).map_err(|e| {
+                        AudioTrainError::InvalidArg(format!(
+                            "teacher_features {}: {e}",
+                            tf_path.display()
+                        ))
+                    })?;
+                    raw_samples.push(ChotuSample {
+                        id: row.id,
+                        text: row.text,
+                        lang: row.lang,
+                        speaker: row.speaker,
+                        spk_id: row.spk_id,
+                        wav_pcm16: ChotuSample::pcm16_from_f32(&wav),
+                        ids: row.ids,
+                        durs: row.durs,
+                        mcep: read_st_f32(&st, "mcep")?,
+                        bap: read_st_f32(&st, "bap")?,
+                        log_f0: read_st_f32(&st, "log_f0")?,
+                        voicing: read_st_f32(&st, "voicing")?,
+                        energy: read_st_f32(&st, "energy")?,
+                        latent: read_st_f32(&st, "latent")?,
+                    });
+                    is_teacher_row.push(true);
+                } else {
+                    let feat = ext.extract(&wav, spectral_voicing_gate);
+                    non_teacher_eng.extend_from_slice(&feat.energy);
+                    raw_samples.push(ChotuSample {
+                        id: row.id,
+                        text: row.text,
+                        lang: row.lang,
+                        speaker: row.speaker,
+                        spk_id: row.spk_id,
+                        wav_pcm16: ChotuSample::pcm16_from_f32(&wav),
+                        ids: row.ids,
+                        durs: row.durs,
+                        mcep: feat.mcep,
+                        bap: feat.bap,
+                        log_f0: feat.log_f0,
+                        voicing: feat.voicing,
+                        energy: feat.energy,
+                        latent: Vec::new(),
+                    });
+                    is_teacher_row.push(false);
                 }
             }
+            // Z-score log-RMS energy only on non-teacher rows (teacher rows already carry exact
+            // upstream energy calibration).
+            let (mu_f, sd_f) = match (energy_mean, energy_std) {
+                (Some(m), Some(s)) => (m, s.max(1e-3)),
+                _ => {
+                    let n = non_teacher_eng.len().max(1) as f64;
+                    let mu = non_teacher_eng.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+                    let var = non_teacher_eng
+                        .iter()
+                        .map(|&v| (f64::from(v) - mu).powi(2))
+                        .sum::<f64>()
+                        / n;
+                    (mu as f32, var.sqrt().max(1e-3) as f32)
+                }
+            };
+            for (s, &is_t) in raw_samples.iter_mut().zip(is_teacher_row.iter()) {
+                if !is_t {
+                    for e in &mut s.energy {
+                        *e = (*e - mu_f) / sd_f;
+                    }
+                }
+            }
+            let n_teacher = is_teacher_row.iter().filter(|&&b| b).count();
             write_chotu_lance(&out_lance, &raw_samples)?;
             info!(
                 clips = raw_samples.len(),
+                teacher_clips = n_teacher,
                 energy_mean = mu_f,
-                energy_std = sd,
+                energy_std = sd_f,
                 out = %out_lance.display(),
                 "Packed Chotu-TTS v0.3 Lance dataset"
             );
@@ -450,6 +523,7 @@ fn run() -> Result<()> {
             w_adv,
             w_fm,
             balanced_lang,
+            freeze_vocoder,
             wss_every,
             utmos,
             voices,
@@ -501,6 +575,7 @@ fn run() -> Result<()> {
                 utmos_weights: utmos,
                 voices: voice_list,
                 balanced_lang,
+                freeze_vocoder,
             };
             train_chotu(&dev, pred_cfg, voc_cfg, &samples, &tcfg)
         }

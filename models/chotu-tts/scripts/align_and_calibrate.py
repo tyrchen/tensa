@@ -253,3 +253,40 @@ def fricative_hf_profile(
         if abs(denom) > 1e-12:
             peak_f += 0.5 * (y0 - y2) / denom
     return prof, peak_f, count
+
+
+def clamp_words_to_active_audio(
+    wav: np.ndarray,
+    words: list[dict[str, Any]],
+    shift_frames: int = 2,
+) -> list[dict[str, Any]]:
+    """Clamp CTC word alignment endpoints to actual active audio energy bounds.
+
+    Prevents 80 ms CTC grid rounding from overhanging final vowels/tones into trailing silence
+    while preserving sub-syllable fricative center alignment (`shift_frames`, typically `+2`).
+    """
+    if not words:
+        return []
+    t80 = max(1, (len(wav) + HOP_80HZ - 1) // HOP_80HZ)
+    rms = np.array(
+        [
+            float(np.sqrt(np.mean(wav[t * HOP_80HZ : t * HOP_80HZ + 600] ** 2) + 1e-10))
+            for t in range(t80)
+        ],
+        dtype=np.float32,
+    )
+    peak_rms = float(rms.max()) + 1e-8
+    active = np.where(rms > max(0.012, peak_rms * 0.04))[0]
+    if len(active) == 0:
+        return [dict(w) for w in words]
+    act_st = int(active[0])
+    act_en = int(active[-1]) + 2
+    out = [dict(w) for w in words]
+    if float(out[0]["start"]) * 80.0 + shift_frames > act_st + 2:
+        out[0]["start"] = max(0.0, (act_st - shift_frames) / 80.0)
+    if float(out[-1]["end"]) * 80.0 + shift_frames > act_en:
+        out[-1]["end"] = max(float(out[-1]["start"]) + 0.025, (act_en - shift_frames) / 80.0)
+        for k in range(len(out) - 2, -1, -1):
+            if float(out[k]["end"]) > float(out[k + 1]["start"]):
+                out[k]["end"] = out[k + 1]["start"]
+    return out

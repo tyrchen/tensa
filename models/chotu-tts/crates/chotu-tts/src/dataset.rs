@@ -18,7 +18,7 @@ use rand::Rng;
 use tensa_audio_train::{AudioTrainError, Result};
 use tensa_tensor::{Device, PrimBackend, Tensor};
 
-use crate::config::{HOP_80HZ, N_BAP, N_MCEP, N_POS_FEAT};
+use crate::config::{HOP_80HZ, N_BAP, N_LATENT, N_MCEP, N_POS_FEAT};
 
 /// One aligned 80 Hz acoustic utterance stored in Lance or in memory.
 #[derive(Debug, Clone)]
@@ -49,6 +49,8 @@ pub struct ChotuSample {
     pub voicing: Vec<f32>,
     /// Corpus-normalized 80 Hz log-RMS energy `[T]`.
     pub energy: Vec<f32>,
+    /// Optional teacher-distilled 32-dim latent `[T, 32]` (empty when unavailable).
+    pub latent: Vec<f32>,
 }
 
 impl ChotuSample {
@@ -242,6 +244,10 @@ pub struct ChotuBatch<B: PrimBackend> {
     pub voi: Tensor<B>,
     /// Ground-truth energy `[B, T]`.
     pub energy: Tensor<B>,
+    /// Teacher-distilled latent `[B, T, 32]` (zero where unavailable).
+    pub gt_latent: Tensor<B>,
+    /// Mask `[B, T]` (`1.0` where `gt_latent` comes from a teacher sample, `0.0` otherwise).
+    pub latent_mask: Tensor<B>,
     /// Aligned 24 kHz ground-truth waveform `[B, t_use * 300]` (populated when `include_wav`).
     pub wav: Option<Tensor<B>>,
 }
@@ -275,6 +281,8 @@ pub fn build_batch<B: PrimBackend>(
     let mut lf0_v = vec![0.0_f32; bsz * crop_frames];
     let mut voi_v = vec![0.0_f32; bsz * crop_frames];
     let mut energy_v = vec![0.0_f32; bsz * crop_frames];
+    let mut latent_v = vec![0.0_f32; bsz * crop_frames * N_LATENT];
+    let mut latent_mask_v = vec![0.0_f32; bsz * crop_frames];
     let mut starts_v = vec![0usize; bsz];
     let mut t_use = crop_frames;
 
@@ -322,6 +330,14 @@ pub fn build_batch<B: PrimBackend>(
         lf0_v[f_dst..f_dst + avail].copy_from_slice(&s.log_f0[start..start + avail]);
         voi_v[f_dst..f_dst + avail].copy_from_slice(&s.voicing[start..start + avail]);
         energy_v[f_dst..f_dst + avail].copy_from_slice(&s.energy[start..start + avail]);
+        if s.latent.len() >= (start + avail) * N_LATENT {
+            let l_dst = bi * crop_frames * N_LATENT;
+            latent_v[l_dst..l_dst + avail * N_LATENT]
+                .copy_from_slice(&s.latent[start * N_LATENT..(start + avail) * N_LATENT]);
+            for f in 0..avail {
+                latent_mask_v[f_dst + f] = 1.0;
+            }
+        }
     }
 
     let wav = if include_wav && t_use > 0 {
@@ -356,6 +372,8 @@ pub fn build_batch<B: PrimBackend>(
         lf0: Tensor::from_slice_f32(dev, &lf0_v, [bsz, crop_frames])?,
         voi: Tensor::from_slice_f32(dev, &voi_v, [bsz, crop_frames])?,
         energy: Tensor::from_slice_f32(dev, &energy_v, [bsz, crop_frames])?,
+        gt_latent: Tensor::from_slice_f32(dev, &latent_v, [bsz, crop_frames, N_LATENT])?,
+        latent_mask: Tensor::from_slice_f32(dev, &latent_mask_v, [bsz, crop_frames])?,
         wav,
     })
 }
@@ -461,6 +479,7 @@ fn chotu_schema() -> Arc<Schema> {
         list_f32("log_f0"),
         list_f32("voicing"),
         list_f32("energy"),
+        list_f32("latent"),
     ]))
 }
 
@@ -480,6 +499,7 @@ fn samples_to_batch(samples: &[ChotuSample]) -> Result<RecordBatch> {
     let mut lf0_b = ListBuilder::new(Float32Builder::new());
     let mut voi_b = ListBuilder::new(Float32Builder::new());
     let mut eng_b = ListBuilder::new(Float32Builder::new());
+    let mut lat_b = ListBuilder::new(Float32Builder::new());
 
     for s in samples {
         wav_b.values().append_slice(&s.wav_pcm16);
@@ -498,6 +518,8 @@ fn samples_to_batch(samples: &[ChotuSample]) -> Result<RecordBatch> {
         voi_b.append(true);
         eng_b.values().append_slice(&s.energy);
         eng_b.append(true);
+        lat_b.values().append_slice(&s.latent);
+        lat_b.append(true);
     }
 
     let cols: Vec<ArrayRef> = vec![
@@ -514,6 +536,7 @@ fn samples_to_batch(samples: &[ChotuSample]) -> Result<RecordBatch> {
         Arc::new(lf0_b.finish()),
         Arc::new(voi_b.finish()),
         Arc::new(eng_b.finish()),
+        Arc::new(lat_b.finish()),
     ];
     RecordBatch::try_new(chotu_schema(), cols)
         .map_err(|e| AudioTrainError::InvalidArg(format!("arrow RecordBatch build failed: {e}")))
@@ -550,6 +573,9 @@ fn batch_to_samples(batch: &RecordBatch) -> Result<Vec<ChotuSample>> {
     let lf0_l = list_col("log_f0")?;
     let voi_l = list_col("voicing")?;
     let eng_l = list_col("energy")?;
+    let lat_l = batch
+        .column_by_name("latent")
+        .and_then(|c| c.as_any().downcast_ref::<ListArray>());
 
     let get_f32 = |l: &ListArray, row: usize| -> Result<Vec<f32>> {
         let a = l.value(row);
@@ -589,6 +615,10 @@ fn batch_to_samples(batch: &RecordBatch) -> Result<Vec<ChotuSample>> {
             log_f0: get_f32(lf0_l, row)?,
             voicing: get_f32(voi_l, row)?,
             energy: get_f32(eng_l, row)?,
+            latent: match lat_l {
+                Some(l) => get_f32(l, row)?,
+                None => Vec::new(),
+            },
         });
     }
     Ok(out)

@@ -131,8 +131,9 @@ impl FeatureExtractor80Hz {
         let mut power_all = vec![0.0_f32; t80 * FEAT_N_BINS];
         let mut frame_energy = vec![0.0_f32; t80];
 
-        let lag_min = (FS as f32 / 450.0) as usize;
         let lag_max = (FEAT_N_FFT / 2).min((FS as f32 / 60.0) as usize);
+        let yin_lag_min = (FS as f32 / 420.0) as usize; // 57 (~421 Hz)
+        let yin_lag_max = (FEAT_N_FFT - FEAT_N_FFT / 2 - 1).min(lag_max); // 400 (60 Hz)
         let norm_pow = FEAT_N_FFT as f32 * self.win_rms_sq + 1e-12;
 
         let mut win_buf = vec![0.0_f32; FEAT_N_FFT];
@@ -140,18 +141,16 @@ impl FeatureExtractor80Hz {
         let mut ac_in = vec![0.0_f32; FEAT_N_FFT * 2];
         let mut ac_spec = self.r2c_2048.make_output_vec();
         let mut ac_out = vec![0.0_f32; FEAT_N_FFT * 2];
+        let mut cmndf_all = vec![1.0_f32; t80 * (yin_lag_max + 1)];
+        let mut pass1_f0: Vec<f32> = Vec::new();
 
         for t in 0..t80 {
             let start = t * HOP_80HZ;
-            let mut mean = 0.0_f32;
             for i in 0..FEAT_N_FFT {
-                let v = x_pad[start + i] * self.w_cola_sqrt[i];
-                win_buf[i] = v;
-                mean += v;
+                win_buf[i] = x_pad[start + i] * self.w_cola_sqrt[i];
             }
-            mean /= FEAT_N_FFT as f32;
 
-            // Power spectrum for mcep / bap / spectral voicing gate.
+            // Power spectrum for mcep / bap / optional spectral voicing gate.
             let mut fft_in = win_buf.clone();
             let _ = self.r2c_1024.process(&mut fft_in, &mut spec_1024);
             let p_slice = &mut power_all[t * FEAT_N_BINS..(t + 1) * FEAT_N_BINS];
@@ -164,60 +163,151 @@ impl FeatureExtractor80Hz {
             }
             frame_energy[t] = tot_p;
 
-            // Autocorrelation F0.
-            let mut en = 0.0_f32;
+            // YIN (CMNDF) on unwindowed frame (W = 512, tau in [57..=400] -> 60..420 Hz).
+            let raw = &x_pad[start..start + FEAT_N_FFT];
+            let w_yin = FEAT_N_FFT / 2;
+            let mut prefix_sq = vec![0.0_f64; FEAT_N_FFT + 1];
             for i in 0..FEAT_N_FFT {
-                let c = win_buf[i] - mean;
-                ac_in[i] = c;
-                en += c * c;
+                let v = f64::from(raw[i]);
+                prefix_sq[i + 1] = prefix_sq[i] + v * v;
             }
-            ac_in[FEAT_N_FFT..].fill(0.0);
-            if en < 1e-7 {
+            let e0 = prefix_sq[w_yin];
+            if e0 < 1e-7 {
                 continue;
             }
+            let mut a_in = vec![0.0_f32; FEAT_N_FFT * 2];
+            a_in[..w_yin].copy_from_slice(&raw[..w_yin]);
+            ac_in[..FEAT_N_FFT].copy_from_slice(raw);
+            ac_in[FEAT_N_FFT..].fill(0.0);
+            let mut a_spec = self.r2c_2048.make_output_vec();
+            let _ = self.r2c_2048.process(&mut a_in, &mut a_spec);
             let _ = self.r2c_2048.process(&mut ac_in, &mut ac_spec);
-            for c in &mut ac_spec {
-                let mag2 = c.re * c.re + c.im * c.im;
-                c.re = mag2;
-                c.im = 0.0;
+            for (c_b, c_a) in ac_spec.iter_mut().zip(a_spec.iter()) {
+                let re = c_b.re * c_a.re + c_b.im * c_a.im;
+                let im = c_b.im * c_a.re - c_b.re * c_a.im;
+                c_b.re = re;
+                c_b.im = im;
             }
             let _ = self.c2r_2048.process(&mut ac_spec, &mut ac_out);
-            let ac0 = ac_out[0] + 1e-12;
-            let mut best_lag = lag_min;
-            let mut best_val = -1.0_f32;
-            for (lag, &ac_val) in ac_out.iter().enumerate().take(lag_max + 1).skip(lag_min) {
-                let v = ac_val / ac0;
-                if v > best_val {
-                    best_val = v;
-                    best_lag = lag;
-                }
+            let inv_fft = 1.0_f64 / (FEAT_N_FFT * 2) as f64;
+
+            let c_row = &mut cmndf_all[t * (yin_lag_max + 1)..(t + 1) * (yin_lag_max + 1)];
+            let mut running_sum = 0.0_f64;
+            for tau in 1..=yin_lag_max {
+                let e_tau = prefix_sq[tau + w_yin] - prefix_sq[tau];
+                let xcorr = f64::from(ac_out[tau]) * inv_fft;
+                let d_tau = (e0 + e_tau - 2.0 * xcorr).max(0.0);
+                running_sum += d_tau;
+                c_row[tau] = if running_sum > 1e-12 {
+                    (d_tau * (tau as f64) / running_sum) as f32
+                } else {
+                    1.0
+                };
             }
-            if best_val > 0.35 {
-                let mut lag_f = best_lag as f64;
-                if best_lag > lag_min && best_lag < lag_max {
-                    let y0 = f64::from(ac_out[best_lag - 1] / ac0);
-                    let y1 = f64::from(best_val);
-                    let y2 = f64::from(ac_out[best_lag + 1] / ac0);
-                    let denom = y0 - 2.0 * y1 + y2;
-                    if denom.abs() > 1e-9 {
-                        lag_f += 0.5 * (y0 - y2) / denom;
+
+            // Pass 1: collect high-confidence voiced pitch anchors (cmndf < 0.15).
+            let mut tau = yin_lag_min;
+            while tau <= yin_lag_max {
+                if c_row[tau] < 0.15 {
+                    while tau < yin_lag_max && c_row[tau + 1] < c_row[tau] {
+                        tau += 1;
+                    }
+                    pass1_f0.push(FS as f32 / tau as f32);
+                    break;
+                }
+                tau += 1;
+            }
+        }
+
+        // Two-pass utterance-anchored F0 band: constrains YIN lag search to [0.48*med, 2.05*med],
+        // mathematically preventing 380-420 Hz consonant/breathiness spikes on bass male voices.
+        let peak_e = frame_energy.iter().copied().fold(1e-12_f32, f32::max);
+        let min_e = peak_e * 1e-4; // -40 dB floor suppresses breathy trailing silence glitches
+        let (eff_lag_min, eff_lag_max) = if pass1_f0.len() >= 3 {
+            pass1_f0.sort_by(|a, b| a.total_cmp(b));
+            let med = pass1_f0[pass1_f0.len() / 2];
+            let f_hi = (med * 2.05).clamp(120.0, 420.0);
+            let f_lo = (med * 0.48).clamp(60.0, 260.0);
+            let l_min = ((FS as f32 / f_hi).floor() as usize).clamp(yin_lag_min, yin_lag_max);
+            let l_max = ((FS as f32 / f_lo).ceil() as usize).clamp(l_min, yin_lag_max);
+            (l_min, l_max)
+        } else {
+            (yin_lag_min, yin_lag_max)
+        };
+
+        for t in 0..t80 {
+            if frame_energy[t] < min_e {
+                continue;
+            }
+            let c_row = &cmndf_all[t * (yin_lag_max + 1)..(t + 1) * (yin_lag_max + 1)];
+            let mut chosen: Option<usize> = None;
+            let mut tau = eff_lag_min;
+            while tau <= eff_lag_max {
+                if c_row[tau] < 0.15 {
+                    while tau < eff_lag_max && c_row[tau + 1] < c_row[tau] {
+                        tau += 1;
+                    }
+                    chosen = Some(tau);
+                    break;
+                }
+                tau += 1;
+            }
+            if chosen.is_none() {
+                let mut best_t = eff_lag_min;
+                let mut best_v = c_row[eff_lag_min];
+                for (k, &v) in c_row
+                    .iter()
+                    .enumerate()
+                    .take(eff_lag_max + 1)
+                    .skip(eff_lag_min + 1)
+                {
+                    if v < best_v {
+                        best_v = v;
+                        best_t = k;
                     }
                 }
-                f0[t] = (FS as f64 / lag_f.max(1.0)).clamp(60.0, 450.0) as f32;
+                if best_v < 0.36 {
+                    chosen = Some(best_t);
+                }
+            }
+            if let Some(best_lag) = chosen {
+                let mut lag_f = best_lag as f64;
+                if best_lag > eff_lag_min && best_lag < eff_lag_max {
+                    let y0 = f64::from(c_row[best_lag - 1]);
+                    let y1 = f64::from(c_row[best_lag]);
+                    let y2 = f64::from(c_row[best_lag + 1]);
+                    let denom = y0 - 2.0 * y1 + y2;
+                    if denom.abs() > 1e-9 {
+                        let shift = (0.5 * (y0 - y2) / denom).clamp(-0.5, 0.5);
+                        lag_f += shift;
+                    }
+                }
+                f0[t] = (FS as f64 / lag_f.max(1.0)).clamp(60.0, 420.0) as f32;
                 voicing[t] = 1.0;
             }
         }
 
+        // Isolated 1-frame voicing/octave-glitch repair.
+        if t80 >= 3 {
+            let f0_orig = f0.clone();
+            for t in 1..t80 - 1 {
+                if voicing[t] > 0.5 && voicing[t - 1] > 0.5 && voicing[t + 1] > 0.5 {
+                    let prev = f0_orig[t - 1];
+                    let next = f0_orig[t + 1];
+                    let cur = f0_orig[t];
+                    let ratio_p = cur / prev.max(1.0);
+                    let ratio_n = cur / next.max(1.0);
+                    if (ratio_p > 1.7 && ratio_n > 1.7) || (ratio_p < 0.58 && ratio_n < 0.58) {
+                        f0[t] = 0.5 * (prev + next);
+                    }
+                }
+            }
+        }
+
         if spectral_voicing_gate {
-            let peak_e = frame_energy.iter().copied().fold(1e-12_f32, f32::max);
-            let min_e = peak_e * 1e-5; // -50 dB floor
             let mut raw_v = voicing.clone();
             for t in 0..t80 {
                 if raw_v[t] <= 0.5 {
-                    continue;
-                }
-                if frame_energy[t] < min_e {
-                    raw_v[t] = 0.0;
                     continue;
                 }
                 let p = &power_all[t * FEAT_N_BINS..(t + 1) * FEAT_N_BINS];
@@ -230,11 +320,12 @@ impl FeatureExtractor80Hz {
                 let hf: f32 = p[self.hf_start_bin.min(FEAT_N_BINS)..].iter().sum();
                 let hf_lf_log = ((hf + 1e-12) / (lf_mid + 1e-12)).ln();
                 let low_share = (lf_low + 1e-12) / (frame_energy[t] + 1e-12);
-                if hf_lf_log >= -1.0 || low_share <= (-4.0_f32).exp() {
+                // Conservative guard: only suppress extreme high-frequency pure unvoiced sibilants
+                // (never drop voiced vowels).
+                if hf_lf_log >= 0.5 || low_share <= 0.005 {
                     raw_v[t] = 0.0;
                 }
             }
-            // 3-frame median smoothing to suppress isolated 1-frame voicing glitches.
             for t in 0..t80 {
                 let a = if t > 0 { raw_v[t - 1] } else { raw_v[t] };
                 let b = raw_v[t];

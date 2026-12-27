@@ -105,6 +105,10 @@ pub struct ChotuTrainConfig {
     /// code-switching corpora where minority slices would otherwise be starved).
     #[serde(default)]
     pub balanced_lang: bool,
+    /// Freeze vocoder weights in Stage 3 while still backpropagating spectral/GAN/WSS gradients
+    /// through the frozen vocoder into the predictor (protects a pretrained vocoder from drift).
+    #[serde(default)]
+    pub freeze_vocoder: bool,
 }
 
 /// Computes cosine LR scale matching upstream `training/config.py::lr_scale`.
@@ -287,23 +291,38 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
 
     let mut voc_map = BTreeMap::new();
     vocoder.state_tensors("voc", &mut voc_map);
-    let voc_trainable = if cfg.stage == 3 {
+    if cfg.stage == 3 && cfg.freeze_vocoder {
+        for p in voc_map.values() {
+            p.set_requires_grad(false);
+        }
+    }
+    let voc_trainable = if cfg.stage == 3 && !cfg.freeze_vocoder {
         collect_trainable(&voc_map)
     } else {
         Vec::new()
     };
 
-    let mut opt_pred = AdamW::new(vec![ParamGroup::new(
-        pred_trainable.clone(),
-        cfg.lr,
-        cfg.weight_decay,
-    )]);
+    let mut opt_pred = if cfg.stage == 3 {
+        AdamW::new(vec![ParamGroup::new(
+            pred_trainable.clone(),
+            cfg.lr,
+            cfg.weight_decay,
+        )])
+        .with_betas(0.8, 0.99)
+    } else {
+        AdamW::new(vec![ParamGroup::new(
+            pred_trainable.clone(),
+            cfg.lr,
+            cfg.weight_decay,
+        )])
+    };
     let mut opt_voc = (!voc_trainable.is_empty()).then(|| {
         AdamW::new(vec![ParamGroup::new(
             voc_trainable.clone(),
             cfg.lr * cfg.lr_voc_mult,
             cfg.weight_decay,
         )])
+        .with_betas(0.8, 0.99)
     });
     let all_gen_params: Vec<Parameter<B>> = pred_trainable
         .iter()
@@ -358,7 +377,8 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
     let t0 = Instant::now();
     let pad_id = pred_cfg.pad_id as i32;
     let loss_w = PredictorLossWeights {
-        w_latent: if cfg.stage == 3 { 0.0 } else { 0.005 },
+        w_latent: 0.0,
+        w_latent_distill: 1.0,
         ..Default::default()
     };
     let voices = if cfg.voices.is_empty() {
@@ -450,6 +470,8 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                 &batch.voi,
                 &batch.bap,
                 &batch.energy,
+                &batch.gt_latent,
+                &batch.latent_mask,
                 &predictor.mcep_std.data(),
                 loss_w,
             )?;
@@ -479,6 +501,8 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                 &batch.voi,
                 &batch.bap,
                 &batch.energy,
+                &batch.gt_latent,
+                &batch.latent_mask,
                 &predictor.mcep_std.data(),
                 loss_w,
             )?;
@@ -512,7 +536,7 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let mut enc = backend.begin_batch()?;
-                ds.disc.encode_d_step(
+                ds.disc.encode_d_step_lsgan(
                     &mut enc,
                     &ds.audio,
                     real_contig.storage().view()?,
@@ -534,7 +558,8 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                     1.0,
                 )?;
                 enc.commit_and_wait()?;
-                log_d = wr.loss_d.to_vec::<f32>()?.first().copied().unwrap_or(0.0);
+                log_d = wr.loss_d.to_vec::<f32>()?.first().copied().unwrap_or(0.0)
+                    / ds.disc.num_heads().max(1) as f32;
             }
 
             // Generator step: GAN + FM + Mel + Spec + Predictor + optional WeSpeaker WSS.
@@ -691,6 +716,7 @@ pub fn run_smoke_test<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> Result<
             log_f0: vec![5.2; t_frames],
             voicing: vec![1.0; t_frames],
             energy: vec![0.0; t_frames],
+            latent: Vec::new(),
         });
     }
     let _rep = assert_corpus_hygiene(&samples, pred_cfg.vocab_size, pred_cfg.num_speakers)?;
@@ -751,9 +777,12 @@ pub fn run_smoke_test<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> Result<
         &batch.voi,
         &batch.bap,
         &batch.energy,
+        &batch.gt_latent,
+        &batch.latent_mask,
         &predictor.mcep_std.data(),
         PredictorLossWeights {
             w_latent: 0.0,
+            w_latent_distill: 1.0,
             ..Default::default()
         },
     )?;

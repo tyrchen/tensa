@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use tensa_audio_train::{CombinedDisc, DiscWorkspace, Result, hann_window, make_mel_fb};
+use tensa_audio_train::{CombinedDisc, DiscWorkspace, Result, hann_window};
 use tensa_autograd::{CustomFunction, FunctionCtx, Variable, apply_custom, stft_diff};
 use tensa_core::{CommandList, DType, DeviceBuffer};
 use tensa_ops::{SharedAudioOps, TrainBackend};
@@ -32,8 +32,11 @@ pub struct PredictorLossWeights {
     pub w_bap: f32,
     /// Voicing BCE weight (`0.5`).
     pub w_voi: f32,
-    /// Latent L2 regularizer weight (`0.05` in Stage 2, `0.0` in Stage 3).
+    /// Latent L2 zero-regularizer weight (`0.0` when warm-starting to avoid collapsing pretrained
+    /// latent channels).
     pub w_latent: f32,
+    /// Teacher latent distillation MSE weight on samples that carry teacher latents (`1.0`).
+    pub w_latent_distill: f32,
 }
 
 impl Default for PredictorLossWeights {
@@ -45,7 +48,8 @@ impl Default for PredictorLossWeights {
             w_energy: 0.5,
             w_bap: 0.5,
             w_voi: 0.5,
-            w_latent: 0.05,
+            w_latent: 0.0,
+            w_latent_distill: 1.0,
         }
     }
 }
@@ -219,6 +223,8 @@ pub fn predictor_loss<B: PrimBackend>(
     gt_voi: &Tensor<B>,
     gt_bap: &Tensor<B>,
     gt_energy: &Tensor<B>,
+    gt_latent: &Tensor<B>,
+    latent_mask: &Tensor<B>,
     mcep_std: &Tensor<B>,
     w: PredictorLossWeights,
 ) -> Result<(Variable<B>, PredictorLossParts)> {
@@ -258,16 +264,23 @@ pub fn predictor_loss<B: PrimBackend>(
         out.latent.dims(),
         DType::F32,
     )?);
-    let l_latent = masked_mse(&out.latent, &zeros_lat, &fm)?;
+    let l_latent_reg = masked_mse(&out.latent, &zeros_lat, &fm)?;
+    let lm = Variable::constant(latent_mask.clone());
+    let l_latent_distill = masked_mse(&out.latent, &Variable::constant(gt_latent.clone()), &lm)?;
 
-    let total = l_dur
+    let mut total = l_dur
         .mul_scalar(w.w_dur)?
         .add(&l_mcep.mul_scalar(w.w_mcep)?)?
         .add(&l_lf0.mul_scalar(w.w_lf0)?)?
         .add(&l_energy.mul_scalar(w.w_energy)?)?
         .add(&l_bap.mul_scalar(w.w_bap)?)?
-        .add(&l_voi.mul_scalar(w.w_voi)?)?
-        .add(&l_latent.mul_scalar(w.w_latent)?)?;
+        .add(&l_voi.mul_scalar(w.w_voi)?)?;
+    if w.w_latent > 0.0 {
+        total = total.add(&l_latent_reg.mul_scalar(w.w_latent)?)?;
+    }
+    if w.w_latent_distill > 0.0 {
+        total = total.add(&l_latent_distill.mul_scalar(w.w_latent_distill)?)?;
+    }
 
     let s = |v: &Variable<B>| -> Result<f32> {
         Ok(v.data().to_vec_f32()?.first().copied().unwrap_or(0.0))
@@ -279,9 +292,40 @@ pub fn predictor_loss<B: PrimBackend>(
         energy: s(&l_energy)?,
         bap: s(&l_bap)?,
         voi: s(&l_voi)?,
-        latent: s(&l_latent)?,
+        latent: s(&l_latent_distill)?,
     };
     Ok((total, parts))
+}
+
+/// Unnormalized peak-1.0 triangular Mel filterbank (`[n_mels, n_fft/2 + 1]`) matching upstream
+/// `chotu-tts/training/train_vocoder.py::_mel_basis`.
+///
+/// Using Slaney area normalization (`2 / (hi - lo)`) shrinks 8–12 kHz bins by ~750x, pushing
+/// high-frequency power below the `1e-6` log floor and zeroing out 3–12 kHz vocoder gradients.
+#[must_use]
+pub fn make_unnormalized_mel_fb(n_fft: usize, n_mels: usize, sr: usize) -> Vec<f32> {
+    let hz_to_mel = |f: f64| 2595.0 * (1.0 + f / 700.0).log10();
+    let mel_to_hz = |m: f64| 700.0 * (10.0_f64.powf(m / 2595.0) - 1.0);
+    let n_bins = n_fft / 2 + 1;
+    let nyq = sr as f64 * 0.5;
+    let m_lo = hz_to_mel(0.0);
+    let m_hi = hz_to_mel(nyq);
+    let hz: Vec<f64> = (0..n_mels + 2)
+        .map(|i| mel_to_hz(m_lo + (m_hi - m_lo) * (i as f64) / ((n_mels + 1) as f64)))
+        .collect();
+    let freqs: Vec<f64> = (0..n_bins)
+        .map(|k| nyq * (k as f64) / ((n_bins - 1) as f64))
+        .collect();
+    let mut fb = vec![0.0_f32; n_mels * n_bins];
+    for i in 0..n_mels {
+        let (lo, ce, hi) = (hz[i], hz[i + 1], hz[i + 2]);
+        for (k, &f) in freqs.iter().enumerate() {
+            let up = (f - lo) / (ce - lo + 1e-8);
+            let dn = (hi - f) / (hi - ce + 1e-8);
+            fb[i * n_bins + k] = up.min(dn).max(0.0) as f32;
+        }
+    }
+    fb
 }
 
 /// Differentiable 24 kHz Multi-Resolution STFT (`512/128, 1024/256, 2048/512`) + 80-bin Log-Mel
@@ -300,7 +344,7 @@ impl<B: PrimBackend> ChotuSpecMelLoss<B> {
     /// # Errors
     /// Propagates allocation errors.
     pub fn new(dev: &Device<B>) -> Result<Self> {
-        let fb = make_mel_fb(1024, 80, FS, 0.0, FS as f32 * 0.5); // [80, 513]
+        let fb = make_unnormalized_mel_fb(1024, 80, FS); // [80, 513] peak=1.0
         let fb_t = Tensor::from_slice_f32(dev, &fb, [80, 513])?
             .transpose(0, 1)?
             .contiguous()?;
@@ -324,7 +368,9 @@ impl<B: PrimBackend> ChotuSpecMelLoss<B> {
         let gt_v = Variable::constant(wav_gt.clone());
         let stft_mag =
             |x: &Variable<B>, n_fft: usize, hop: usize, win: &[f32]| -> Result<Variable<B>> {
-                let sp = stft_diff(x, n_fft, hop, Some(win))?; // [B, T, F, 2]
+                let half = n_fft / 2;
+                let x_pad = x.pad(&[(0, 0), (half, half)], 0.0)?;
+                let sp = stft_diff(&x_pad, n_fft, hop, Some(win))?; // [B, T, F, 2]
                 let re = sp.narrow(-1, 0, 1)?.squeeze(Some(-1))?;
                 let im = sp.narrow(-1, 1, 1)?.squeeze(Some(-1))?;
                 Ok(re.square()?.add(&im.square()?)?.add_scalar(1e-9)?.sqrt()?)
@@ -435,9 +481,14 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for DiscGenBridgeFn<B> {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
 
+        let n_heads = self.disc.num_heads().max(1) as f32;
+        let n_fm = self.disc.num_fm_layers().max(1) as f32;
+        let adv_scaled = self.w_adv / n_heads;
+        let fm_scaled = self.w_fm / n_fm;
+
         let mut enc = backend.begin_batch()?;
         self.disc
-            .encode_g_step(
+            .encode_g_step_lsgan(
                 &mut enc,
                 &self.audio,
                 self.wav_real.storage().view()?,
@@ -445,8 +496,8 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for DiscGenBridgeFn<B> {
                 &ws_r,
                 &ws_f,
                 d_fake.storage().view()?,
-                self.w_adv,
-                self.w_fm,
+                adv_scaled,
+                fm_scaled,
                 0.0,
                 true,
             )
@@ -458,13 +509,15 @@ impl<B: PrimBackend + TrainBackend> CustomFunction<B> for DiscGenBridgeFn<B> {
             .to_vec::<f32>()?
             .first()
             .copied()
-            .unwrap_or(0.0);
+            .unwrap_or(0.0)
+            / n_heads;
         let fm_v = ws_f
             .loss_fm
             .to_vec::<f32>()?
             .first()
             .copied()
-            .unwrap_or(0.0);
+            .unwrap_or(0.0)
+            / n_fm;
         *self
             .last_scalars
             .lock()

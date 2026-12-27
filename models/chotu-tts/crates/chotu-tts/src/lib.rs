@@ -29,7 +29,8 @@ pub use features::{
 };
 pub use losses::{
     ChotuSpecMelLoss, DiscGenBridgeFn, PredictorLossParts, PredictorLossWeights, delta_std_loss,
-    duration_loss, masked_bce_logits, masked_l1, masked_mse, predictor_loss,
+    duration_loss, make_unnormalized_mel_fb, masked_bce_logits, masked_l1, masked_mse,
+    predictor_loss,
 };
 pub use predictor::{
     ChotuV03Predictor, LoopedXsaSwaBlock, PredictorOutput, SwiGluFfn, build_expansion_single_host,
