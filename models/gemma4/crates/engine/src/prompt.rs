@@ -82,6 +82,7 @@ pub struct PreparedPrompt {
     pub(crate) images: Vec<PreparedImage>,
     pub(crate) cancel: Arc<AtomicBool>,
     pub(crate) seed: Option<u64>,
+    pub(crate) has_channels: bool,
 }
 
 impl PreparedPrompt {
@@ -116,6 +117,7 @@ impl PreparedPrompt {
             images,
             cancel: Arc::default(),
             seed: None,
+            has_channels: false,
         }
     }
 }
@@ -266,7 +268,9 @@ pub fn prepare_chat_prompt(
         )));
     }
 
-    Ok(PreparedPrompt::from_parts(token_ids, cache_tokens, images))
+    let mut prompt = PreparedPrompt::from_parts(token_ids, cache_tokens, images);
+    prompt.has_channels = enable_thinking || !tools.is_empty();
+    Ok(prompt)
 }
 
 fn prepare_one_image(

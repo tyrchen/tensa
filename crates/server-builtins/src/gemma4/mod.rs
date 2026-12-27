@@ -31,7 +31,8 @@ use serde_json::json;
 use tensa_core::Backend;
 use tensa_gemma4::{
     BaseQuantMode, ChatMessage, Error as Gemma4Error, Gemma4ChatModel, GenerationOptions,
-    GenerationProgress, GenerationResult, LoadOptions, StreamDelta, ToolDefinition,
+    GenerationProgress, GenerationResult, GuidanceError, LoadOptions, ResponseFormat, StreamDelta,
+    ToolDefinition,
 };
 use tensa_runtime::{
     AcquireOptions, LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, ModelManager,
@@ -84,6 +85,17 @@ impl Gemma4ApiError {
         Self {
             status: StatusCode::NOT_FOUND,
             kind: "not_found_error",
+            message: msg.into(),
+            retry_after_secs: None,
+        }
+    }
+
+    /// `422 Unprocessable Entity`.
+    #[must_use]
+    pub fn unprocessable_entity(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            kind: "length_limit_exceeded",
             message: msg.into(),
             retry_after_secs: None,
         }
@@ -162,6 +174,13 @@ fn map_runtime_err(err: RuntimeError) -> Gemma4ApiError {
 
 fn map_gemma_err(err: Gemma4Error) -> Gemma4ApiError {
     match err {
+        Gemma4Error::Guidance(
+            GuidanceError::InvalidSchema(_)
+            | GuidanceError::Unsupported(_)
+            | GuidanceError::Limit(_),
+        ) => Gemma4ApiError::bad_request(err.to_string()),
+        Gemma4Error::Length { .. } => Gemma4ApiError::unprocessable_entity(err.to_string()),
+        Gemma4Error::Guidance(_) => Gemma4ApiError::internal(err.to_string()),
         Gemma4Error::InvalidInput(msg) => Gemma4ApiError::bad_request(msg),
         Gemma4Error::Cancelled => Gemma4ApiError::service_unavailable("request cancelled", 1),
         Gemma4Error::Backbone(e) => Gemma4ApiError::internal(e.to_string()),
@@ -401,6 +420,8 @@ pub enum Gemma4StreamEvent {
 /// Input payload for chat-formatted Gemma 4 generation.
 #[derive(Debug)]
 pub struct Gemma4ChatInput {
+    /// Requested output language, compiled before starting the response stream.
+    pub response_format: ResponseFormat,
     /// Target registered model ID.
     pub model_id: String,
     /// Optional keep-alive TTL override from `X-Tensa-Keep-Alive`.
@@ -604,26 +625,27 @@ impl Gemma4Executor for OnDemandGemma4Executor {
             let (model, lease) = self
                 .acquire_model(&input.model_id, input.keep_alive)
                 .await?;
-            let (lease, prepared) = tokio::task::spawn_blocking({
+            let options = input.options.with_response_format(input.response_format);
+            let (lease, prepared, options) = tokio::task::spawn_blocking({
                 let model = Arc::clone(&model);
                 let messages = input.messages;
                 let tools = input.tools;
                 let enable_thinking = input.enable_thinking;
                 move || {
-                    let res = model.prepare_chat(&messages, &tools, enable_thinking);
-                    (lease, res)
+                    let res = model
+                        .prepare_chat(&messages, &tools, enable_thinking)
+                        .and_then(|prompt| {
+                            let prompt = prompt.with_controls(input.cancel, input.seed);
+                            let grammar = model.prepare_format(&prompt, &options)?;
+                            Ok((prompt, grammar))
+                        });
+                    (lease, res, options)
                 }
             })
             .await
             .map_err(|err| Gemma4ApiError::internal(format!("prompt prep task panicked: {err}")))?;
-            let prepared = prepared.map_err(map_gemma_err)?;
+            let (prepared, grammar) = prepared.map_err(map_gemma_err)?;
 
-            input
-                .options
-                .validate(prepared.token_count())
-                .map_err(map_gemma_err)?;
-
-            let prepared = prepared.with_controls(Arc::clone(&input.cancel), input.seed);
             let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
             let metrics = Arc::clone(&self.metrics);
 
@@ -632,9 +654,10 @@ impl Gemma4Executor for OnDemandGemma4Executor {
                 let _lease = lease;
                 let tx_delta = tx.clone();
                 let tx_progress = tx.clone();
-                let res = model.generate_stream(
+                let res = model.generate_with_grammar(
                     prepared,
-                    &input.options,
+                    &options.sampling,
+                    grammar,
                     move |delta| {
                         tx_delta
                             .blocking_send(Gemma4StreamEvent::Delta(delta))

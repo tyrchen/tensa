@@ -22,8 +22,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tensa_gemma4::{
     ChatContent, ChatMessage, ContentPart, GenerationOptions, GenerationResult, MAX_IMAGE_CHARS,
-    MAX_IMAGES, MAX_TOOLS, StreamDelta, ToolCallRecord, ToolDefinition, is_valid_tool_name,
-    push_native_value,
+    MAX_IMAGES, MAX_TOOLS, ResponseFormat, StreamDelta, ToolCallRecord, ToolDefinition,
+    is_valid_tool_name, push_native_value,
 };
 use tensa_server::routes::parse_keep_alive_header;
 use tokio::sync::{mpsc, watch};
@@ -382,6 +382,8 @@ struct OpenAiStreamOptions {
 #[derive(Debug, Deserialize)]
 pub struct Gemma4OpenAiChatRequest {
     #[serde(default)]
+    response_format: Option<ResponseFormat>,
+    #[serde(default)]
     model: Option<String>,
     messages: Vec<OpenAiMessage>,
     #[serde(default)]
@@ -598,9 +600,23 @@ pub async fn handle_chat_completions(
 
     let model_id = state.resolve_model_id(req.model.as_deref())?;
     let keep_alive = parse_keep_alive_header(&headers);
+    let response_format = req.response_format.unwrap_or_default();
+    response_format
+        .validate_bounds()
+        .map_err(|e| Gemma4ApiError::bad_request(e.to_string()))?;
+    let structured = response_format != ResponseFormat::Text;
     let enable_thinking =
-        resolve_openai_thinking(req.enable_thinking, req.reasoning_effort.as_deref())?;
+        if structured && req.enable_thinking.is_none() && req.reasoning_effort.is_none() {
+            false
+        } else {
+            resolve_openai_thinking(req.enable_thinking, req.reasoning_effort.as_deref())?
+        };
     let stops = parse_stop_spec(req.stop)?;
+    if structured && (enable_thinking || !req.tools.is_empty() || !stops.is_empty()) {
+        return Err(Gemma4ApiError::bad_request(
+            "JSON output excludes reasoning, tools and stop strings",
+        ));
+    }
     let max_tokens = req.max_completion_tokens.or(req.max_tokens);
     let options = build_generation_options(
         max_tokens,
@@ -621,6 +637,7 @@ pub async fn handle_chat_completions(
     let rx = state
         .executor
         .start_chat_stream(Gemma4ChatInput {
+            response_format,
             model_id: model_id.clone(),
             keep_alive,
             messages,
@@ -1406,6 +1423,7 @@ pub async fn handle_responses(
     let rx = state
         .executor
         .start_chat_stream(Gemma4ChatInput {
+            response_format: ResponseFormat::Text,
             model_id: model_id.clone(),
             keep_alive,
             messages,
@@ -1998,6 +2016,7 @@ pub async fn handle_anthropic_messages(
     let rx = state
         .executor
         .start_chat_stream(Gemma4ChatInput {
+            response_format: ResponseFormat::Text,
             model_id: model_id.clone(),
             keep_alive,
             messages,

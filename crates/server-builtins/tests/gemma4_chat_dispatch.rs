@@ -14,7 +14,9 @@ use axum::{
     http::{Request, StatusCode, header},
 };
 use serde_json::{Value, json};
-use tensa_gemma4::{ChatMessage, GenerationResult, StreamDelta, ToolCallRecord, ToolDefinition};
+use tensa_gemma4::{
+    ChatMessage, GenerationResult, ResponseFormat, StreamDelta, ToolCallRecord, ToolDefinition,
+};
 use tensa_runtime::{ArtifactStore, JobManager, MemoryDriver, ModelManager, RuntimeConfig};
 use tensa_server::TensaServerState;
 use tensa_server_builtins::{
@@ -53,6 +55,7 @@ impl MemoryDriver for DummyDriver {
 
 #[derive(Debug)]
 struct RecordedCall {
+    response_format: ResponseFormat,
     model_id: String,
     enable_thinking: bool,
     tool_count: usize,
@@ -108,6 +111,7 @@ impl Gemma4Executor for MockGemma4Executor {
         let metrics = Arc::clone(&self.metrics);
         if let Ok(mut guard) = self.calls.lock() {
             guard.push(RecordedCall {
+                response_format: input.response_format,
                 model_id: input.model_id.clone(),
                 enable_thinking: input.enable_thinking,
                 tool_count: input.tools.len(),
@@ -671,5 +675,244 @@ async fn test_should_coexist_with_qwen4_and_enforce_auth_and_metrics() -> Result
     let metrics_text = String::from_utf8(to_bytes(resp.into_body(), 1024 * 1024).await?.to_vec())?;
     assert!(metrics_text.contains("qwen4_requests_total "));
     assert!(metrics_text.contains("gemma4_requests_total 1\n"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_forward_json_schema_without_reasoning_and_reject_json_stops() -> Result<()> {
+    let (router, exec, _dir) = build_gemma_only_router(false)?;
+    let mut request = json!({
+        "model":"gemma4","messages":[{"role":"user","content":"hello"}],
+        "response_format":{"type":"json_schema","json_schema":{"name":"example","schema":{"type":"object"},"strict":true}}
+    });
+    let (status, _) = send_json(&router, "/v1/chat/completions", request.clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    request["stop"] = json!("}");
+    let (status, _) = send_json(&router, "/v1/chat/completions", request).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let calls = exec.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+    assert_eq!(calls.len(), 1);
+    assert!(!calls[0].enable_thinking);
+    assert_eq!(
+        calls[0].response_format,
+        ResponseFormat::JsonSchema {
+            name: "example".into(),
+            description: None,
+            schema: json!({"type":"object"}),
+            strict: true
+        }
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_accept_null_format_strict_and_empty_stops_and_reject_oversized_before_queue()
+-> Result<()> {
+    let (router, exec, _dir) = build_gemma_only_router(false)?;
+
+    // 1. OpenAI clients frequently send `"response_format": null` or `"strict": null` or `"stop":
+    //    []`.
+    let (status, _) = send_json(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "hello"}],
+            "response_format": null
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send_json(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "hello"}],
+            "stop": [],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "nullable_strict",
+                    "strict": null,
+                    "schema": {"type": "object"}
+                }
+            }
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. Oversized metadata, oversized schema, and incompatible tools/reasoning are rejected at
+    //    HTTP ingress BEFORE invoking the executor (zero queue slots / zero model loads).
+    let huge_desc = "x".repeat(tensa_server::guidance::MAX_SCHEMA_DESCRIPTION_BYTES + 1);
+    let huge_name = "n".repeat(tensa_server::guidance::MAX_SCHEMA_NAME_BYTES + 1);
+    let huge_schema_val = "s".repeat(tensa_server::guidance::MAX_SCHEMA_BYTES);
+    let rejected_payloads = [
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "ok", "description": huge_desc, "schema": {"type": "object"}}
+            }
+        }),
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": huge_name, "schema": {"type": "object"}}
+            }
+        }),
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "ok", "schema": {"title": huge_schema_val}}
+            }
+        }),
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "enable_thinking": true,
+            "response_format": {"type": "json_object"}
+        }),
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "high",
+            "response_format": {"type": "json_object"}
+        }),
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "tools": [{"type": "function", "function": {"name": "ping", "parameters": {"type": "object"}}}],
+            "response_format": {"type": "json_object"}
+        }),
+    ];
+    for payload in rejected_payloads {
+        let (status, _) = send_json(&router, "/v1/chat/completions", payload).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let calls = exec.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].response_format, ResponseFormat::Text);
+    assert_eq!(
+        calls[1].response_format,
+        ResponseFormat::JsonSchema {
+            name: "nullable_strict".into(),
+            description: None,
+            schema: json!({"type": "object"}),
+            strict: false,
+        }
+    );
+    assert!(!calls[1].enable_thinking);
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_should_return_422_and_sse_error_without_partial_content_on_structured_length()
+-> Result<()> {
+    #[derive(Debug)]
+    struct TruncatingExecutor {
+        metrics: Arc<Gemma4Metrics>,
+    }
+
+    impl Gemma4Executor for TruncatingExecutor {
+        fn default_model_id(&self) -> &str {
+            "gemma4"
+        }
+        fn matches_model(&self, model_id: &str) -> bool {
+            model_id == "gemma4"
+        }
+        fn count_chat_tokens(
+            &self,
+            _model_id: String,
+            _keep_alive: Option<Duration>,
+            _messages: Vec<ChatMessage>,
+            _tools: Vec<ToolDefinition>,
+            _enable_thinking: bool,
+        ) -> BoxFuture<'_, Result<usize, Gemma4ApiError>> {
+            Box::pin(async { Ok(8) })
+        }
+        fn start_chat_stream(
+            &self,
+            _input: Gemma4ChatInput,
+        ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
+            let _ = &self.metrics;
+            Box::pin(async {
+                let (tx, rx) = mpsc::channel(4);
+                let _ = tx
+                    .send(Gemma4StreamEvent::Error(
+                        Gemma4ApiError::unprocessable_entity(
+                            "structured output truncated after 4 tokens",
+                        ),
+                    ))
+                    .await;
+                Ok(rx)
+            })
+        }
+        fn start_completion_stream(
+            &self,
+            _input: Gemma4CompletionInput,
+        ) -> BoxFuture<'_, Result<mpsc::Receiver<Gemma4StreamEvent>, Gemma4ApiError>> {
+            Box::pin(async { Err(Gemma4ApiError::bad_request("unused")) })
+        }
+    }
+
+    let tmp = tempfile::tempdir().context("tempdir")?;
+    let models = ModelManager::new(Arc::new(DummyDriver), RuntimeConfig::default());
+    let jobs = JobManager::new();
+    let artifacts = ArtifactStore::open(tmp.path()).context("artifact store")?;
+    let state = TensaServerState::new(models, jobs, artifacts, "0.7.0-test");
+    let metrics = Arc::new(Gemma4Metrics::new());
+    let gemma = Gemma4AppState::with_executor(
+        Arc::new(TruncatingExecutor {
+            metrics: Arc::clone(&metrics),
+        }),
+        metrics,
+        state.shutdown_signal(),
+    );
+    let router = build_platform_router(state.with_gemma_chat(gemma));
+
+    // Non-streaming -> HTTP 422 Unprocessable Entity
+    let (status, raw_body) = send_json(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "gemma4",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"}
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    let body: Value = serde_json::from_slice(&raw_body)?;
+    assert_eq!(body["error"]["type"], "length_limit_exceeded");
+
+    // Streaming SSE -> error envelope without partial content delta
+    let (status, raw_sse) = send_json(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "gemma4",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": {"type": "json_object"}
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let sse = String::from_utf8(raw_sse)?;
+    assert!(
+        sse.contains("length_limit_exceeded"),
+        "unexpected sse: {sse:?}"
+    );
+    assert!(sse.contains("data: [DONE]"));
+    assert!(!sse.contains("\"content\""));
     Ok(())
 }

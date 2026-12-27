@@ -9,7 +9,8 @@ pub mod prompt;
 
 pub use channel::{ChannelDecoder, GEMMA_QUOTE, StopMatcher, StreamDelta, is_valid_tool_name};
 pub use engine::{
-    Gemma4ChatModel, GenerationOptions, GenerationProgress, GenerationResult, ToolCallRecord,
+    FormattedGenerationOptions, Gemma4ChatModel, GenerationOptions, GenerationProgress,
+    GenerationResult, ToolCallRecord,
 };
 pub use error::{Error, Result};
 pub use prompt::{
@@ -20,6 +21,7 @@ pub use prompt::{
 pub use tensa_gemma4_backbone::{
     BaseQuantMode, Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, LoadOptions,
 };
+pub use tensa_guidance::{CompiledGrammar, GuidanceError, ResponseFormat};
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 /// Default platform GPU backend on Apple Silicon.

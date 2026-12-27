@@ -165,11 +165,10 @@ fn find_hf_snapshot_file(repo: &str, rel_paths: &[&str]) -> Option<PathBuf> {
             continue;
         }
         let mut candidates = Vec::new();
-        if let Ok(main_ref) = fs::read_to_string(repo_dir.join("refs").join("main")) {
-            let rev = main_ref.trim();
-            if !rev.is_empty() {
-                candidates.push(snaps.join(rev));
-            }
+        if let Ok(main_ref) = fs::read_to_string(repo_dir.join("refs").join("main"))
+            && let Ok(rev) = tensa_core::FileName::parse(main_ref.trim())
+        {
+            candidates.push(rev.join_to(&snaps));
         }
         if let Ok(rd) = fs::read_dir(&snaps) {
             let mut others: Vec<PathBuf> = rd

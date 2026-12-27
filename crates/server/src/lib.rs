@@ -37,6 +37,7 @@ pub use plugin::{
 };
 pub use registry::{EndpointRecord, EndpointRegistryGuard};
 pub use routes::error_response;
+pub use tensa_guidance as guidance;
 use tensa_runtime::{ArtifactStore, JobManager, ModelManager};
 use tokio::{
     net::{TcpListener, UnixListener},

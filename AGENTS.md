@@ -36,7 +36,7 @@ IMPORTANT: Never enter plan mode automatically!!! Never enter plan mode automati
 
 ### Pull Request & Release Discipline
 
-- **PR CI Must Pass**: Every pull request MUST pass all required GitHub Actions CI checks (`quick-checks`, `build-linux-cuda`, `build-rust`, plus `web` / `studio-native` when modified) before merging. Never merge a PR with failing, cancelled, or incomplete required CI checks.
+- **PR CI Must Pass**: Every pull request MUST pass all required GitHub Actions CI checks (`quick-checks`, `build-linux-cuda`, `build-rust`, plus `web` when modified) before merging. Never merge a PR with failing, cancelled, or incomplete required CI checks.
 - **Full Lifecycle Closure & Module Boundary Gate**: Any change touching core training crates MUST pass `make check-lifecycle` (all core training `.rs` files `<= 1,100` lines, `#![forbid(unsafe_code)]`, and zero CPU/Metal allocator leaks).
 - **New Version Release Checklist**:
   1. **Immutable SemVer Bump**: Always bump `[workspace.package].version` (and all published `tensa-*` workspace dependency pins in `Cargo.toml`) to a new SemVer version (`vX.Y.Z`). Never overwrite, delete, or clobber an existing git tag or GitHub Release.

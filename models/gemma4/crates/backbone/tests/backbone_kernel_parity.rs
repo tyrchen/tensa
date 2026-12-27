@@ -282,6 +282,99 @@ mod metal_tests {
     }
 
     #[test]
+    fn test_should_match_masked_cpu_greedy_and_nucleus_after_softcap() -> Result<()> {
+        let dev = MetalContext::new()?;
+        let kernels = Gemma4Kernels::load(&dev)?;
+        let mut scores = vec![bf16::from_f32(100.0); 67];
+        scores[31] = bf16::from_f32(-1.0);
+        scores[66] = bf16::from_f32(-2.0);
+        let mask = dev.device_buffer_from_slice(&[1u32 << 31, 0, 4])?;
+        let hist = dev.alloc_buffer(HISTOGRAM_BYTES, Placement::Device)?;
+        let out = dev.alloc_buffer(4, Placement::Host)?;
+        // Without softcapping the first weight is 0.731. With cap=1 in f32 it is ~0.55.
+        // Denied tokens hold 100.0 (and -inf in a second pass) and must be excluded via NaN.
+        let capped = |i: usize| scores[i].to_f32().tanh();
+        let first_weight = 1.0 / (1.0 + (capped(66) - capped(31)).exp());
+        for (top_k, top_p, draw) in [(1, 1.0, 0.95), (2, 1.0, 0.2), (2, 1.0, 0.65), (2, 0.5, 0.9)] {
+            let expected = if top_k == 1 || top_p <= first_weight || draw < first_weight {
+                31_u32
+            } else {
+                66
+            };
+            let logits = dev.device_buffer_from_slice(&bf16_bytes(&scores))?;
+            let mut params = GemmaSampleParams {
+                vocab: 67,
+                top_k,
+                top_p,
+                draw,
+                softcap: 1.0,
+                inv_temp: 1.0,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let mut batch = dev.begin_batch()?;
+            kernels.mask_logits(&mut batch, logits.view(), mask.view(), params)?;
+            batch.barrier()?;
+            if top_k == 1 {
+                params.softcap = 0.0;
+            }
+            kernels.sample_histogram(&mut batch, logits.view(), hist.view(), out.view(), params)?;
+            batch.commit_and_wait()?;
+            assert_eq!(out.read_scalar::<u32>(0)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_preserve_bf16_logit_ordering_for_masked_greedy_with_softcap() -> Result<()> {
+        let dev = MetalContext::new()?;
+        let kernels = Gemma4Kernels::load(&dev)?;
+        let hist = dev.alloc_buffer(HISTOGRAM_BYTES, Placement::Device)?;
+        let out = dev.alloc_buffer(4, Placement::Host)?;
+
+        // With softcap=30, BF16 logits 31.5 and 31.625 (and 80.0 vs 100.0) collapse into
+        // identical BF16 bins if softcapped before histogramming. Skipping softcap on the
+        // masked greedy path preserves exact BF16 ordering even when the higher score has a
+        // larger token ID and denied tokens have larger logits (500.0).
+        for (lo_id, lo_val, hi_id, hi_val) in [
+            (10usize, 31.5_f32, 40usize, 31.625_f32),
+            (5usize, 80.0_f32, 60usize, 100.0_f32),
+        ] {
+            let mut scores = vec![bf16::from_f32(500.0); 67];
+            scores[lo_id] = bf16::from_f32(lo_val);
+            scores[hi_id] = bf16::from_f32(hi_val);
+            let mut mask_words = [0u32; 3];
+            mask_words[lo_id / 32] |= 1u32 << (lo_id % 32);
+            mask_words[hi_id / 32] |= 1u32 << (hi_id % 32);
+
+            let logits = dev.device_buffer_from_slice(&bf16_bytes(&scores))?;
+            let mask = dev.device_buffer_from_slice(&mask_words)?;
+            let mut params = GemmaSampleParams {
+                vocab: 67,
+                top_k: 1,
+                top_p: 1.0,
+                draw: 0.0,
+                softcap: 30.0,
+                inv_temp: 1.0,
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let mut batch = dev.begin_batch()?;
+            kernels.mask_logits(&mut batch, logits.view(), mask.view(), params)?;
+            batch.barrier()?;
+            params.softcap = 0.0;
+            kernels.sample_histogram(&mut batch, logits.view(), hist.view(), out.view(), params)?;
+            batch.commit_and_wait()?;
+            assert_eq!(
+                out.read_scalar::<u32>(0)?,
+                hi_id as u32,
+                "expected higher BF16 logit token {hi_id} ({hi_val}) over {lo_id} ({lo_val})"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn test_should_match_cpu_nucleus_sampling_with_softcapping_and_ties() -> Result<()> {
         let dev = Arc::new(MetalContext::new()?);
         let kernels = Gemma4Kernels::load(dev.as_ref())?;

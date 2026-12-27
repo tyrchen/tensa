@@ -7,8 +7,8 @@
 //! `gemma4.{metal,cu}`.
 
 use tensa_core::{
-    Backend, BackendError, CommandList, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
-    QuantView, Result as CoreResult,
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
+    Placement, QuantView, Result as CoreResult,
 };
 use tensa_ops::{SharedQuantOps, SharedTrainOps};
 
@@ -167,6 +167,7 @@ pub struct Gemma4Kernels<B: Backend> {
     causal_ring_sdpa_bf16: B::Kernel,
     causal_ring_sdpa_split_bf16: B::Kernel,
     causal_ring_sdpa_split_reduce_bf16: B::Kernel,
+    gemma_mask_logits: B::Kernel,
     gemma_hist_clear: B::Kernel,
     gemma_hist_max: B::Kernel,
     gemma_hist_count: B::Kernel,
@@ -280,6 +281,7 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
             causal_ring_sdpa_bf16: lib.kernel("causal_ring_sdpa_bf16")?,
             causal_ring_sdpa_split_bf16: lib.kernel("causal_ring_sdpa_split_bf16")?,
             causal_ring_sdpa_split_reduce_bf16: lib.kernel("causal_ring_sdpa_split_reduce_bf16")?,
+            gemma_mask_logits: lib.kernel("gemma_mask_logits")?,
             gemma_hist_clear: lib.kernel("gemma_hist_clear")?,
             gemma_hist_max: lib.kernel("gemma_hist_max")?,
             gemma_hist_count: lib.kernel("gemma_hist_count")?,
@@ -1826,6 +1828,32 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         batch.set_bytes(4, &params)?;
         let q_groups = (params.q_len as usize).div_ceil(4);
         batch.dispatch_threadgroups((1, q_groups, params.n_heads as usize), (32, 4, 1))
+    }
+
+    /// Marks denied token IDs as BF16 NaN so the subsequent histogram sampler excludes them,
+    /// leaving allowed BF16 logits untouched for exact greedy ordering and f32 softcapping.
+    /// The caller must supply a nonempty allow set.
+    /// # Errors
+    /// Rejects undersized views or dispatch failures.
+    pub fn mask_logits(
+        &self,
+        batch: &mut B::Batch,
+        logits: B::View<'_>,
+        mask: B::View<'_>,
+        params: GemmaSampleParams,
+    ) -> CoreResult<()> {
+        let n = params.vocab as usize;
+        if n == 0 || logits.len_bytes() < n * 2 || mask.len_bytes() < n.div_ceil(32) * 4 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "gemma_mask_logits",
+                reason: "invalid vocabulary or undersized logits/mask".into(),
+            });
+        }
+        batch.set_kernel(&self.gemma_mask_logits)?;
+        batch.set_buffer(0, logits)?;
+        batch.set_buffer(1, mask)?;
+        batch.set_bytes(2, &params)?;
+        batch.dispatch_threads((n, 1, 1), (256, 1, 1))
     }
 
     /// Zeroes the 65,536-bin histogram + max-key slot so callers in a concurrent batch can overlap

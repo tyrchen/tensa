@@ -2784,6 +2784,21 @@ __device__ __forceinline__ uint compute_hist_cutoff_key(uint max_key, float soft
     return (k > 2u) ? (k - 2u) : 0u;
 }
 
+// Match Metal: exclude denied IDs via the histogram's BF16 NaN skip while leaving
+// allowed logits untouched so greedy ordering and f32 softcap sampling stay exact.
+TENSA_KERNEL gemma_mask_logits(
+    TENSA_GRID_PARAM,
+    bf16_t* __restrict__ logits,
+    const uint* __restrict__ mask,
+    GemmaSampleParams p
+) {
+    uint id = thread_position_in_grid().x;
+    if (id >= p.vocab) return;
+    if ((mask[id >> 5] & (1u << (id & 31u))) == 0u) {
+        logits[id] = 0x7fc0u;
+    }
+}
+
 TENSA_KERNEL gemma_hist_clear(
     TENSA_GRID_PARAM,
     uint* __restrict__ hist

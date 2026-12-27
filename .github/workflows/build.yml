@@ -34,7 +34,6 @@ jobs:
     outputs:
       rust: ${{ steps.filter.outputs.rust }}
       studio: ${{ steps.filter.outputs.studio }}
-      studio_native: ${{ steps.filter.outputs.studio_native }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -55,9 +54,6 @@ jobs:
               - '.github/workflows/build.yml'
             studio:
               - 'apps/studio/**'
-              - '.github/workflows/build.yml'
-            studio_native:
-              - 'apps/studio-native/**'
               - '.github/workflows/build.yml'
 
   web:
@@ -148,10 +144,12 @@ jobs:
           -p tensa-vision-train
           -p tensa-import
           -p tensa
+          -p tensa-guidance
           -p tensa-runtime
           -p tensa-server
           -p tensa-server-builtins
           -p tensa-cli
+          -p tensa-inkling2
           -p tensa-wan
           --features cuda
           --all-targets
@@ -172,12 +170,14 @@ jobs:
           -p tensa-vision-train
           -p tensa-import
           -p tensa
+          -p tensa-guidance
           -p tensa-runtime
           -p tensa-lm-train
           -p tensa-server
           -p tensa-server-builtins
           -p tensa-cli
           -p tensa-qwen4
+          -p tensa-inkling2
           -p qwen4-rs-reference
           && cargo nextest run --features cuda -p tensa-qwen4-backend --lib
       - name: Execute doc tests
@@ -185,10 +185,12 @@ jobs:
           cargo test
           --features cuda
           -p tensa-core
+          -p tensa-guidance
           -p tensa-runtime
           -p tensa-server
           -p tensa-qwen4
           -p tensa-qwen4-backend
+          -p tensa-inkling2
           -p qwen4-rs-reference
           --doc
 
@@ -206,33 +208,3 @@ jobs:
           cache-on-failure: true
       - name: Lint and typecheck macOS Metal workspace (all targets)
         run: cargo clippy --workspace --all-targets -- -D warnings
-
-  studio-native:
-    needs: changes
-    if: needs.changes.outputs.studio_native == 'true'
-    runs-on: macos-15
-    defaults:
-      run:
-        working-directory: apps/studio-native
-    steps:
-      - uses: actions/checkout@v7
-      - name: Install Rust (pinned in rust-toolchain.toml)
-        run: rustup toolchain install
-      - name: Install nightly rustfmt
-        run: rustup toolchain install nightly --profile minimal --component rustfmt
-      - name: Install nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: nextest
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: apps/studio-native -> target
-          cache-on-failure: true
-      - name: Check code format
-        run: cargo +nightly fmt --all -- --check
-      - name: Lint all targets (pedantic)
-        run: cargo clippy --all-targets -- -D warnings -W clippy::pedantic
-      - name: Run the native Studio's tests
-        run: cargo nextest run --no-fail-fast
-      - name: Run the native Studio's doc tests
-        run: cargo test --doc

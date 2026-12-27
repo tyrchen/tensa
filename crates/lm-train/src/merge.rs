@@ -280,38 +280,47 @@ fn load_peft_pairs(adapter_dir: &Path) -> Result<(usize, f32, BTreeMap<String, L
     Ok((rank, scale, pairs))
 }
 
-#[derive(Debug, Deserialize)]
-struct WeightIndexJson {
-    weight_map: BTreeMap<String, String>,
-}
-
 #[allow(clippy::disallowed_methods)]
 fn discover_base_shards(base_model_dir: &Path) -> Result<(Vec<String>, Option<Vec<u8>>)> {
-    let single = base_model_dir.join("model.safetensors");
-    if single.is_file() {
+    let root =
+        tensa_core::CheckpointRoot::open(base_model_dir).map_err(|e| LmTrainError::Weight {
+            name: base_model_dir.display().to_string(),
+            reason: e.to_string(),
+        })?;
+    let single_name = tensa_core::FileName::parse(tensa_core::ShardIndex::SINGLE_FILE_NAME)
+        .map_err(|e| LmTrainError::Weight {
+            name: tensa_core::ShardIndex::SINGLE_FILE_NAME.to_owned(),
+            reason: e.to_string(),
+        })?;
+    if let Some(single) =
+        root.resolve_optional_file(&single_name)
+            .map_err(|e| LmTrainError::Weight {
+                name: tensa_core::ShardIndex::SINGLE_FILE_NAME.to_owned(),
+                reason: e.to_string(),
+            })?
+        && single.is_file()
+    {
         return Ok((vec!["model.safetensors".to_owned()], None));
     }
-    let idx_path = base_model_dir.join("model.safetensors.index.json");
-    if idx_path.is_file() {
-        let idx_bytes = std::fs::read(&idx_path)?;
-        let parsed: WeightIndexJson = serde_json::from_slice(&idx_bytes)?;
-        let mut shards = BTreeSet::new();
-        for fname in parsed.weight_map.values() {
-            if fname.contains("..") || fname.contains('/') || fname.contains('\\') {
-                return Err(LmTrainError::Weight {
-                    name: fname.clone(),
-                    reason: "invalid shard filename in model.safetensors.index.json".to_owned(),
-                });
-            }
-            shards.insert(fname.clone());
+    if let Some((parsed, idx_bytes)) =
+        tensa_core::ShardIndex::load_with_bytes_in(&root).map_err(|e| LmTrainError::Weight {
+            name: tensa_core::ShardIndex::INDEX_FILE_NAME.to_owned(),
+            reason: e.to_string(),
+        })?
+    {
+        let shards = parsed.into_unique_shards();
+        let mut names = Vec::with_capacity(shards.len());
+        for shard in shards {
+            // Verify each referenced shard stays within allowed checkpoint roots.
+            let _ = root
+                .resolve_file(&shard)
+                .map_err(|e| LmTrainError::Weight {
+                    name: shard.as_str().to_owned(),
+                    reason: e.to_string(),
+                })?;
+            names.push(shard.into_string());
         }
-        if shards.is_empty() {
-            return Err(LmTrainError::Weight {
-                name: "model.safetensors.index.json".to_owned(),
-                reason: "weight_map is empty".to_owned(),
-            });
-        }
-        return Ok((shards.into_iter().collect(), Some(idx_bytes)));
+        return Ok((names, Some(idx_bytes)));
     }
     Err(LmTrainError::Weight {
         name: "model.safetensors".to_owned(),

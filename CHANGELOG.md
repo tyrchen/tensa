@@ -2,6 +2,28 @@
 
 All notable changes to `tensa` are documented in this file.
 
+## [0.15.0] - 2026-12-27
+
+Platform-wide structured output & multimodal inference release introducing the model-independent `tensa-guidance` constrained-decoding crate (shared across Qwen4 and Gemma 4 with Metal/CUDA logit masking and atomic validated JSON delivery, `#220`), native **Inkling-2 (`inkling2_loop`)** looped MoE multimodal engine (`#217`), native **Fun-CosyVoice 3.0** bi-streaming GPU TTS (`#211`), pure-Rust **F5-TTS v1** with hot-swappable LoRA voices (`#214`, `#215`), and unified hardened checkpoint downloading in `tensa-hub` (`#218`, `#219`) — publishing **41 public `tensa-*` crates**.
+
+### Added — Shared Constrained Decoding (`tensa-guidance`, Qwen4 & Gemma 4, `#220`)
+- **Model-Independent `tensa-guidance` Crate (`crates/guidance`)**:
+  - Typed `ResponseFormat` (`text`, `json_object`, `json_schema` with OpenAI-compatible nullable `strict`), borrowed `Mask`, `TokenConstraint`, `CompiledGrammar`, `GuidanceFactory`, `GrammarDriver`, and `OwnedGrammarDriver` (delayed activation + speculative rollback).
+  - Optional `llguidance` and `hf` features with bounded 16-entry FIFO template caching compiled outside the cache lock, deep-cloned per-sequence `llguidance` lexer state to prevent cross-request DFA/error poisoning, `serde_json/preserve_order` to preserve JSON Schema property declaration order, linear-time `jsonschema` regex validation (`PatternOptions::regex()`) against ReDoS, and pre-queue `ResponseFormat::validate_bounds()` checks.
+- **Gemma 4 Token-Level Grammar Masking & OpenAI `response_format` (`tensa-gemma4`, `tensa-gemma4-backbone`, `tensa-server-builtins`)**:
+  - Added Metal and CUDA `gemma_mask_logits` kernels marking denied IDs as BF16 NaN while leaving allowed logits untouched (preserving exact BF16 ordering for masked greedy top-1 and `f32` softcap parity for stochastic sampling).
+  - Added `Gemma4ChatModel::prepare_format`, `generate_with_grammar`, and `generate_formatted` enforcing masks from token 0 across cold, KV-cached, and image prompts with atomic post-validation delivery, honest `finish_reason: "length"` on extensible prefixes, and HTTP `422 Unprocessable Entity` (`length_limit_exceeded`) on incomplete truncation.
+  - Migrated `tensa-qwen4` and `crates/server-builtins/src/qwen4` onto shared `tensa-guidance` primitives.
+
+### Added — Native Inkling-2, Fun-CosyVoice 3.0 & F5-TTS v1 (`#211`, `#214`, `#215`, `#217`)
+- **Native Inkling-2 (`tensa-inkling2`, `#217`)**: Native looped MoE (`inkling2_loop`) GPU inference engine with multimodal vision, MTP speculative decoding, requantization, and OpenAI/Anthropic/Responses server & Studio integration.
+- **Native Fun-CosyVoice 3.0 (`tensa-cosyvoice3`, `#211`)**: Pure-Rust Metal/CUDA Flow + HiFT GPU inference engine with bi-streaming speech synthesis and Studio workbench.
+- **Pure-Rust F5-TTS v1 & Hot-Swappable LoRA Voices (`#214`, `#215`)**: Fused DiT / BF16-NAX / LoRA primitives in `tensa-ops` and native F5-TTS v1 server & Studio integration with dynamic LoRA voice loading.
+
+### Added & Fixed — Unified Hub & Checkpoint Security (`tensa-hub`, `tensa-core`, `#218`, `#219`)
+- **Unified `tensa-hub` Crate & Path-Safety Validation (`#219`)**: Validated external checkpoint filenames (`weight_map` / `rfilename`) in `tensa-core`, consolidated Hugging Face downloaders into `tensa-hub`, and enforced the static hub path-safety gate (`make check-boundaries-static`).
+- **Hugging Face Cache Symlinks (`#218`)**: Properly resolved Hugging Face snapshot symlinks when loading local checkpoints.
+
 ## [0.14.0] - 2026-12-26
 
 High-throughput 2D vision & diffusion GPU operator release delivering zero-im2col Metal 4 NAX Implicit-GEMM Conv2d (**3.03× speedup** on Apple M5 Pro with 0 bytes intermediate scratch), native NHWC-BF16 resident vision ops, fused modulation+residual+activation, and per-channel INT8 W8A16 Conv2d (`#212`).

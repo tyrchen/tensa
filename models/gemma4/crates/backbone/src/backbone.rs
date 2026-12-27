@@ -239,6 +239,7 @@ struct ReadoutScratch<B: Backend> {
     token_id_slots: [B::Buffer; 2],
     logits: Option<B::Buffer>,
     histogram: Option<B::Buffer>,
+    mask: Option<B::Buffer>,
 }
 
 impl<B: Backend> ReadoutScratch<B> {
@@ -255,7 +256,32 @@ impl<B: Backend> ReadoutScratch<B> {
             ],
             logits: None,
             histogram: None,
+            mask: None,
         })
+    }
+
+    // Masked submissions are synchronous. The scratch lock spans upload through
+    // commit_and_wait, so a single reusable buffer suffices for all constrained slots.
+    fn prepare_sampling(
+        &mut self,
+        dev: &B,
+        vocab: usize,
+        sampling: SamplingParams,
+        mask: Option<&[u32]>,
+    ) -> Result<()> {
+        if let Some(words) = mask {
+            validate_mask(words, vocab)?;
+            if self.mask.is_none() {
+                self.mask = Some(dev.alloc_buffer(size_of_val(words), Placement::Device)?);
+            }
+            if let Some(buffer) = self.mask.as_mut() {
+                dev.write_device_slice(buffer, words)?;
+            }
+        }
+        if sampling.temperature > 0.0 || mask.is_some() {
+            self.ensure_sampling_buffers(dev, vocab)?;
+        }
+        Ok(())
     }
 
     fn ensure_sampling_buffers(&mut self, dev: &B, vocab_size: usize) -> Result<()> {
@@ -784,6 +810,19 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         token_id: u32,
         sampling: SamplingParams,
     ) -> Result<u32> {
+        self.decode_step_masked(kv, token_id, sampling, None)
+    }
+
+    /// As [`Self::decode_step`], with an optional original-ID allow mask.
+    /// # Errors
+    /// Rejects empty or incorrectly sized masks and propagates GPU failures.
+    pub fn decode_step_masked(
+        &self,
+        kv: &mut KvCache<B>,
+        token_id: u32,
+        sampling: SamplingParams,
+        mask: Option<&[u32]>,
+    ) -> Result<u32> {
         let dev = self.dev.as_ref();
         let tc = &self.config.text;
         let pos = kv.seq_len();
@@ -797,9 +836,8 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             .lock()
             .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
         sc.rope.ensure_capacity(dev, tc, next_len)?;
-        if sampling.temperature > 0.0 {
-            sc.readout.ensure_sampling_buffers(dev, tc.vocab_size)?;
-        }
+        sc.readout
+            .prepare_sampling(dev, tc.vocab_size, sampling, mask)?;
 
         let BackboneScratch {
             rope,
@@ -821,6 +859,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             readout.token_id_slots[0].view(),
             pos,
             sampling,
+            mask.is_some(),
         )?;
         batch.commit_and_wait()?;
 
@@ -928,6 +967,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             readout.token_id_slots[out_slot].view(),
             pos,
             sampling,
+            false,
         )?;
         Ok(batch.commit_async())
     }
@@ -963,6 +1003,18 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         out_slot: usize,
         sampling: SamplingParams,
     ) -> Result<u32> {
+        self.sample_from_last_hidden_into_slot_masked(out_slot, sampling, None)
+    }
+
+    /// As [`Self::sample_from_last_hidden_into_slot`], with an optional original-ID allow mask.
+    /// # Errors
+    /// Rejects empty or incorrectly sized masks and propagates GPU failures.
+    pub fn sample_from_last_hidden_into_slot_masked(
+        &self,
+        out_slot: usize,
+        sampling: SamplingParams,
+        mask: Option<&[u32]>,
+    ) -> Result<u32> {
         if out_slot >= 2 {
             return Err(Gemma4Error::InvalidRequest(
                 "decode slot index must be 0 or 1".to_owned(),
@@ -974,15 +1026,15 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             .scratch
             .lock()
             .map_err(|_| Gemma4Error::Config("backbone scratch lock poisoned".to_owned()))?;
-        if sampling.temperature > 0.0 {
-            sc.readout.ensure_sampling_buffers(dev, tc.vocab_size)?;
-        }
+        sc.readout
+            .prepare_sampling(dev, tc.vocab_size, sampling, mask)?;
         let mut batch = dev.begin_concurrent_batch(true)?;
         self.encode_readout_sample(
             &mut batch,
             &sc.readout,
             sc.readout.token_id_slots[out_slot].view(),
             sampling,
+            mask.is_some(),
         )?;
         batch.commit_and_wait()?;
         Ok(sc.readout.token_id_slots[out_slot].read_scalar::<u32>(0)?)
@@ -1015,6 +1067,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         out_tok_view: B::View<'_>,
         pos: usize,
         sampling: SamplingParams,
+        masked: bool,
     ) -> Result<()> {
         let tc = &self.config.text;
         let d = tc.hidden_size;
@@ -1064,7 +1117,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             true,
         )?;
 
-        self.encode_readout_sample(batch, readout, out_tok_view, sampling)
+        self.encode_readout_sample(batch, readout, out_tok_view, sampling, masked)
     }
 
     /// Reads the post-`final_norm` hidden vector `[hidden_size]` of the last processed token back
@@ -1820,6 +1873,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         readout: &ReadoutScratch<B>,
         out_tok_view: B::View<'_>,
         sampling: SamplingParams,
+        masked: bool,
     ) -> Result<()> {
         let tc = &self.config.text;
         let vocab = u32::try_from(tc.vocab_size)
@@ -1827,7 +1881,7 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         let d = tc.hidden_size as u32;
         let lm_head = self.weights.readout_weight();
 
-        if sampling.temperature <= 0.0 {
+        if !masked && sampling.temperature <= 0.0 {
             self.kernels.lm_head_argmax(
                 batch,
                 readout.last_hidden_norm.view(),
@@ -1876,22 +1930,68 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
         } else {
             0.0
         };
+        let mut params = GemmaSampleParams {
+            vocab,
+            top_k,
+            softcap,
+            inv_temp: sampling.temperature.max(f32::EPSILON).recip(),
+            top_p: sampling.top_p.clamp(0.0, 1.0),
+            draw: sampling.draw.clamp(0.0, 1.0 - f32::EPSILON),
+            _pad0: 0,
+            _pad1: 0,
+        };
+        if masked {
+            let mask = readout
+                .mask
+                .as_ref()
+                .ok_or_else(|| Gemma4Error::Config("missing token mask".into()))?;
+            self.kernels
+                .mask_logits(batch, logits_buf.view(), mask.view(), params)?;
+            batch.barrier()?;
+            if sampling.temperature <= 0.0 {
+                // Skip softcapping for greedy top-1 so distinct BF16 logits never collapse
+                // into the same bin under tanh saturation.
+                params.softcap = 0.0;
+                params.top_k = 1;
+                params.inv_temp = 1.0;
+            }
+        }
         self.kernels.sample_histogram_precleared(
             batch,
             logits_buf.view(),
             hist_buf.view(),
             out_tok_view,
-            GemmaSampleParams {
-                vocab,
-                top_k,
-                softcap,
-                inv_temp: sampling.temperature.max(f32::EPSILON).recip(),
-                top_p: sampling.top_p.clamp(0.0, 1.0),
-                draw: sampling.draw.clamp(0.0, 1.0 - f32::EPSILON),
-                _pad0: 0,
-                _pad1: 0,
-            },
+            params,
         )?;
         Ok(())
+    }
+}
+
+fn validate_mask(words: &[u32], vocab: usize) -> Result<()> {
+    if words.len() != vocab.div_ceil(32) {
+        return Err(Gemma4Error::InvalidRequest(
+            "token mask width mismatch".into(),
+        ));
+    }
+    if !words
+        .iter()
+        .enumerate()
+        .any(|(i, w)| i * 32 + (w.trailing_zeros() as usize) < vocab && *w != 0)
+    {
+        return Err(Gemma4Error::InvalidRequest("empty token mask".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod mask_tests {
+    use super::validate_mask;
+
+    #[test]
+    fn test_should_reject_empty_short_and_padding_only_masks() {
+        assert!(validate_mask(&[0, 0], 33).is_err());
+        assert!(validate_mask(&[1], 33).is_err());
+        assert!(validate_mask(&[0, 2], 33).is_err());
+        assert!(validate_mask(&[0, 1], 33).is_ok());
     }
 }

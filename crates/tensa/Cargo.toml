@@ -28,6 +28,7 @@ cuda = [
 ]
 
 [dependencies]
+tensa-guidance.workspace = true
 tensa-autograd.workspace = true
 tensa-core.workspace = true
 tensa-cpu.workspace = true

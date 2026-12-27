@@ -2192,6 +2192,246 @@ mod metal_e2e {
     }
 
     #[test]
+    fn test_should_constrain_first_readout_and_reject_incompatible_channels()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
+        let dev = Arc::new(MetalContext::new()?);
+        // This fixture normally pads the output head by two rows. Require a
+        // byte-exact binding, then fill those rows for the positive case.
+        let mut tokenizer: serde_json::Value =
+            serde_json::from_slice(&build_gemma4_tokenizer_bytes())?;
+        let opts = GenerationOptions {
+            temperature: 0.0,
+            max_tokens: 48,
+            ..GenerationOptions::default()
+        }
+        .with_response_format(tensa_gemma4::ResponseFormat::JsonSchema {
+            name: "literal".into(),
+            description: None,
+            strict: true,
+            schema: json!({"const":"<|tool_call>"}),
+        });
+        {
+            let model = Gemma4ChatModel::load(dev.clone(), dir.path(), LoadOptions::default())?;
+            let prompt = model.prepare_completion("Write Markdown")?;
+            assert!(matches!(
+                model.prepare_format(&prompt, &opts),
+                Err(Error::Guidance(tensa_gemma4::GuidanceError::Tokenizer(_)))
+            ));
+        }
+        tokenizer["model"]["vocab"]["unusedA"] = json!(270);
+        tokenizer["model"]["vocab"]["unusedB"] = json!(271);
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::to_vec(&tokenizer)?,
+        )?;
+        let model = Gemma4ChatModel::load(dev, dir.path(), LoadOptions::default())?;
+        let messages = [ChatMessage {
+            role: "user".into(),
+            content: ChatContent::Text("Write Markdown".into()),
+        }];
+        let reasoning = model.prepare_chat(&messages, &[], true)?;
+        assert!(matches!(
+            model.prepare_format(&reasoning, &opts),
+            Err(Error::InvalidInput(_))
+        ));
+        for cached in [false, true] {
+            let result = model.generate_formatted(
+                model.prepare_chat(&messages, &[], false)?,
+                &opts,
+                |_| Ok(()),
+                |_| {},
+            )?;
+            assert_eq!(result.cached_prefix_tokens > 0, cached);
+            assert_eq!(
+                serde_json::from_str::<String>(&result.text)?,
+                "<|tool_call>"
+            );
+            assert!(result.tool_calls.is_empty());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_enforce_ordered_json_precompiled_grammar_truncation_and_cancel_e2e()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());
+        let mut tokenizer: serde_json::Value =
+            serde_json::from_slice(&build_gemma4_tokenizer_bytes())?;
+        tokenizer["model"]["vocab"]["unusedA"] = json!(270);
+        tokenizer["model"]["vocab"]["unusedB"] = json!(271);
+        std::fs::write(
+            dir.path().join("tokenizer.json"),
+            serde_json::to_vec(&tokenizer)?,
+        )?;
+        let dev = Arc::new(MetalContext::new()?);
+        let model = Gemma4ChatModel::load(dev, dir.path(), LoadOptions::default())?;
+        let messages = [ChatMessage {
+            role: "user".into(),
+            content: ChatContent::Text("Return structured data".into()),
+        }];
+
+        // 1. Precompiled grammar with declared non-alphabetical property order ("z" before "a") and
+        //    single atomic delta delivery across greedy + cached stochastic turns.
+        let ordered_format: tensa_gemma4::ResponseFormat = serde_json::from_str(
+            r#"{
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "ordered_pair",
+                    "strict": true,
+                    "schema": {
+                        "type": "object",
+                        "required": ["z", "a"],
+                        "additionalProperties": false,
+                        "properties": {
+                            "z": { "const": 1 },
+                            "a": { "const": 2 }
+                        },
+                        "x-guidance": { "whitespace_pattern": "" }
+                    }
+                }
+            }"#,
+        )?;
+        for (idx, temperature) in [0.0_f32, 0.7_f32].into_iter().enumerate() {
+            let prompt = model
+                .prepare_chat(&messages, &[], false)?
+                .with_controls(Arc::default(), Some(7));
+            let opts = GenerationOptions {
+                temperature,
+                max_tokens: 48,
+                ..GenerationOptions::default()
+            }
+            .with_response_format(ordered_format.clone());
+            let grammar = model.prepare_format(&prompt, &opts)?;
+            assert!(grammar.is_some());
+            let mut deltas = Vec::new();
+            let mut progress_steps = 0usize;
+            let result = model.generate_with_grammar(
+                prompt,
+                &opts.sampling,
+                grammar,
+                |delta| {
+                    deltas.push(delta);
+                    Ok(())
+                },
+                |p| {
+                    progress_steps += 1;
+                    assert!(p.prefill_tps.is_finite() && p.prefill_tps >= 0.0);
+                    assert!(p.live_decode_tps.is_finite() && p.live_decode_tps >= 0.0);
+                },
+            )?;
+            assert_eq!(result.finish_reason, "stop");
+            assert_eq!(result.cached_prefix_tokens > 0, idx > 0);
+            assert!(progress_steps > 0);
+            assert!(matches!(
+                deltas.as_slice(),
+                [tensa_gemma4::StreamDelta::Text(t)] if *t == result.text
+            ));
+            let z_pos = result.text.find("\"z\"").ok_or("missing key z")?;
+            let a_pos = result.text.find("\"a\"").ok_or("missing key a")?;
+            assert!(
+                z_pos < a_pos,
+                "expected declared order z before a: {}",
+                result.text
+            );
+            assert_eq!(
+                serde_json::from_str::<serde_json::Value>(&result.text)?,
+                json!({"z": 1, "a": 2})
+            );
+        }
+
+        // 2. Incomplete JSON truncation returns Error::Length with zero emitted deltas.
+        let truncated_opts = GenerationOptions {
+            temperature: 0.0,
+            max_tokens: 2,
+            ..GenerationOptions::default()
+        }
+        .with_response_format(ordered_format.clone());
+        let mut emitted = false;
+        let err = model.generate_formatted(
+            model.prepare_chat(&messages, &[], false)?,
+            &truncated_opts,
+            |_| {
+                emitted = true;
+                Ok(())
+            },
+            |_| {},
+        );
+        assert!(matches!(
+            err,
+            Err(Error::Length {
+                generated_tokens: 2
+            })
+        ));
+        assert!(!emitted, "incomplete truncated JSON must emit zero deltas");
+
+        // 3. Accepting-but-extensible prefix (`integer` hitting max_tokens=1 while more digits
+        //    remain legal) delivers valid JSON with honest `finish_reason == "length"`.
+        let int_opts = GenerationOptions {
+            temperature: 0.0,
+            max_tokens: 1,
+            ..GenerationOptions::default()
+        }
+        .with_response_format(tensa_gemma4::ResponseFormat::JsonSchema {
+            name: "int_val".into(),
+            description: None,
+            strict: true,
+            schema: json!({
+                "type": "integer",
+                "minimum": 1,
+                "x-guidance": { "whitespace_pattern": "" }
+            }),
+        });
+        let int_res = model.generate_formatted(
+            model.prepare_chat(&messages, &[], false)?,
+            &int_opts,
+            |_| Ok(()),
+            |_| {},
+        )?;
+        assert_eq!(int_res.generated_tokens, 1);
+        assert_eq!(int_res.finish_reason, "length");
+        assert!(serde_json::from_str::<i64>(&int_res.text)? >= 1);
+
+        // 4. Mid-generation cancellation aborts cleanly with zero emitted deltas.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cancel_emitted = false;
+        let cancel_opts = GenerationOptions {
+            temperature: 0.0,
+            max_tokens: 32,
+            ..GenerationOptions::default()
+        }
+        .with_response_format(ordered_format);
+        let cancelled = model.generate_formatted(
+            model
+                .prepare_chat(&messages, &[], false)?
+                .with_controls(Arc::clone(&cancel), None),
+            &cancel_opts,
+            |_| {
+                cancel_emitted = true;
+                Ok(())
+            },
+            |_| cancel.store(true, Ordering::Release),
+        );
+        assert!(matches!(cancelled, Err(Error::Cancelled)));
+        assert!(!cancel_emitted);
+
+        // 5. Direct `generate_with_grammar` still rejects stop sequences and channels.
+        let prompt = model.prepare_chat(&messages, &[], false)?;
+        let grammar = model.prepare_format(&prompt, &cancel_opts)?;
+        let bad_stop_opts = GenerationOptions {
+            stop_sequences: vec!["}".into()],
+            ..GenerationOptions::default()
+        };
+        assert!(matches!(
+            model.generate_with_grammar(prompt, &bad_stop_opts, grammar, |_| Ok(()), |_| {}),
+            Err(Error::InvalidInput(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
     fn test_metal_gemma4_chat_model_multi_turn_prefix_reuse_and_clear_kv() {
         let dir = tempfile::tempdir().expect("tempdir chat prefix");
         write_tiny_gemma4_checkpoint(dir.path(), &TinyGemma4Spec::default());

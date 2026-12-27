@@ -1,0 +1,30 @@
+[package]
+name = "tensa-guidance"
+description = "Model-independent token constraints and JSON validation for Tensa"
+categories = ["science", "text-processing"]
+keywords = ["tensa", "inference", "grammar", "llguidance"]
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+readme.workspace = true
+
+[features]
+default = []
+llguidance = ["dep:llguidance", "dep:jsonschema"]
+hf = ["llguidance", "dep:toktrie_hf_tokenizers", "dep:blake3"]
+
+[dependencies]
+blake3 = { workspace = true, optional = true }
+jsonschema = { workspace = true, optional = true }
+llguidance = { workspace = true, optional = true }
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+thiserror.workspace = true
+toktrie_hf_tokenizers = { workspace = true, optional = true }
+
+[lints]
+workspace = true

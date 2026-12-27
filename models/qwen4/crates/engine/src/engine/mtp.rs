@@ -220,68 +220,7 @@ impl MtpReport {
     }
 }
 
-/// Result returned by [`GrammarDriver::next_mask`] on each decode step.
-#[derive(Debug)]
-pub enum MaskAction {
-    /// Allow all vocabulary tokens unconstrained (e.g. inside `<think>...</think>`).
-    Unconstrained,
-    /// Restrict logits to tokens whose bit is set in the compact `u32` bitmask.
-    Bitmask(Vec<u32>),
-    /// Grammar reached a mandatory stop state; terminate generation cleanly.
-    Stop,
-}
-
-/// Stateful grammar controller driving constrained decoding (`llguidance`).
-pub trait GrammarDriver {
-    /// Returns the allowed-token mask for the next decode position.
-    ///
-    /// # Errors
-    ///
-    /// Returns a human-readable error if mask computation fails.
-    fn next_mask(&mut self) -> std::result::Result<MaskAction, String>;
-
-    /// Commits one accepted token into the grammar state.
-    ///
-    /// # Errors
-    ///
-    /// Returns a human-readable error if `tok` violates the active grammar.
-    fn commit_token(&mut self, tok: u32) -> std::result::Result<(), String>;
-
-    /// Returns `true` when this driver supports [`Self::rollback`] for speculative multi-token
-    /// verification (`clade:DES-478` V5-P1).
-    fn supports_speculative(&self) -> bool {
-        false
-    }
-
-    /// Rolls back the last `num_tokens` speculatively committed tokens.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the underlying grammar state cannot roll back `num_tokens`.
-    fn rollback(&mut self, num_tokens: usize) -> std::result::Result<(), String> {
-        if num_tokens == 0 {
-            Ok(())
-        } else {
-            Err("grammar driver does not support speculative rollback".to_owned())
-        }
-    }
-
-    /// Returns deterministically forced fast-forward tokens at the current grammar state
-    /// (Jump-Forward decoding; empty when unconstrained or multiple branches exist).
-    fn compute_ff_tokens(&mut self) -> Vec<u32> {
-        Vec::new()
-    }
-}
-
-impl GrammarDriver for () {
-    fn next_mask(&mut self) -> std::result::Result<MaskAction, String> {
-        Ok(MaskAction::Unconstrained)
-    }
-
-    fn commit_token(&mut self, _tok: u32) -> std::result::Result<(), String> {
-        Ok(())
-    }
-}
+pub use tensa_guidance::{GrammarDriver, MaskAction};
 
 /// Telemetry returned by [`crate::engine::Qwen4Model::generate_server_stream`].
 #[derive(Debug, Clone)]

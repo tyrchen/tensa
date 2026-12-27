@@ -6,7 +6,7 @@
 //! (`pread`) directly into a [`Placement::Host`] buffer of any [`Backend`].
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::HashMap,
     fs::File,
     os::unix::fs::FileExt,
     path::{Path, PathBuf},
@@ -19,12 +19,8 @@ use serde::Deserialize;
 use crate::{
     device::{Backend, DeviceBuffer, Placement},
     error::{BackendError, Result},
+    names::{CheckpointRoot, FileName, ShardIndex},
 };
-
-#[derive(Debug, Deserialize)]
-struct SafetensorsIndex {
-    weight_map: HashMap<String, String>,
-}
 
 #[derive(Debug, Deserialize)]
 struct RawTensorHeader {
@@ -129,69 +125,11 @@ pub fn allowed_checkpoint_roots(model_dir: &Path) -> std::io::Result<Vec<PathBuf
     Ok(roots)
 }
 
-#[allow(clippy::disallowed_methods)]
-fn canonicalize_within_roots(
-    path: &Path,
-    allowed_roots: &[PathBuf],
-    description: &str,
-) -> Result<PathBuf> {
-    let canonical = std::fs::canonicalize(path)?;
-    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
-        return Err(BackendError::InvalidArgs {
-            kernel: "SafetensorsRepo::open",
-            reason: format!("{description} resolves outside allowed checkpoint roots"),
-        });
-    }
-    Ok(canonical)
-}
-
-/// Names the link and its missing target when `path` is a symlink to a missing file, such as a
-/// Hugging Face Hub cache snapshot whose blob was pruned (following multi-hop shared-blob chains
-/// so the broken hop is reported). Propagates resolution errors such as symlink loops (`ELOOP`).
-#[allow(clippy::disallowed_methods)]
-fn reject_dangling_symlink(path: &Path) -> Result<()> {
-    const MAX_SYMLINK_HOPS: usize = 40;
-
-    let Ok(target) = std::fs::read_link(path) else {
-        return Ok(());
-    };
-    if path.try_exists()? {
-        return Ok(());
-    }
-
-    let mut cur = path.to_path_buf();
-    let mut missing_target = target;
-    for _ in 0..MAX_SYMLINK_HOPS {
-        let next = if missing_target.is_absolute() {
-            missing_target.clone()
-        } else {
-            cur.parent()
-                .map_or_else(|| missing_target.clone(), |p| p.join(&missing_target))
-        };
-        match std::fs::read_link(&next) {
-            Ok(next_target) => {
-                cur = next;
-                missing_target = next_target;
-            }
-            Err(_) => break,
-        }
-    }
-
-    Err(BackendError::InvalidArgs {
-        kernel: "SafetensorsRepo::open",
-        reason: format!(
-            "`{}` is a dangling symlink: its target `{}` does not exist",
-            path.display(),
-            missing_target.display()
-        ),
-    })
-}
-
 impl SafetensorsRepo {
     /// Opens and parses the JSON headers of all `.safetensors` shards in `model_dir` (supporting
     /// both sharded `model.safetensors.index.json` and single-file `model.safetensors`).
     ///
-    /// Shard names come from the checkpoint's index, so each must be a plain filename. Symlinks
+    /// Shard names come from the checkpoint's index, so each must be a plain [`FileName`]. Symlinks
     /// inside `model_dir` are canonicalized and verified against [`allowed_checkpoint_roots`]
     /// (`model_dir` itself plus the repository-local `<repo>/blobs` and shared `<hub>/blobs`
     /// stores for Hugging Face Hub snapshots).
@@ -203,66 +141,39 @@ impl SafetensorsRepo {
     /// safetensors headers.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     pub fn open(model_dir: &Path) -> Result<Self> {
-        let index_path = model_dir.join("model.safetensors.index.json");
-        reject_dangling_symlink(&index_path)?;
-        let shard_paths: Vec<PathBuf> = if index_path.try_exists()? {
-            let allowed_roots = allowed_checkpoint_roots(model_dir)?;
-            let canonical_index = canonicalize_within_roots(
-                &index_path,
-                &allowed_roots,
-                "model.safetensors.index.json",
-            )?;
-            let text = std::fs::read_to_string(&canonical_index)?;
-            let idx: SafetensorsIndex =
-                serde_json::from_str(&text).map_err(|e| BackendError::InvalidArgs {
-                    kernel: "SafetensorsRepo::open",
-                    reason: format!("invalid index JSON: {e}"),
-                })?;
-            let unique: BTreeSet<String> = idx.weight_map.into_values().collect();
+        let root = CheckpointRoot::open(model_dir)?;
+        let shard_paths: Vec<PathBuf> = if let Some((idx, _)) =
+            ShardIndex::load_with_bytes_in_kernel(&root, "SafetensorsRepo::open")?
+        {
+            let unique = idx.into_unique_shards();
             let mut paths = Vec::with_capacity(unique.len());
             for name in unique {
-                if name.is_empty()
-                    || name.contains('\0')
-                    || name.contains('/')
-                    || name.contains('\\')
-                {
-                    return Err(BackendError::InvalidArgs {
-                        kernel: "SafetensorsRepo::open",
-                        reason: format!("invalid shard filename in index weight_map: `{name}`"),
-                    });
-                }
-                let mut comps = Path::new(&name).components();
-                match (comps.next(), comps.next()) {
-                    (Some(std::path::Component::Normal(_)), None) => {}
-                    _ => {
-                        return Err(BackendError::InvalidArgs {
-                            kernel: "SafetensorsRepo::open",
-                            reason: format!(
-                                "shard filename must be a plain filename inside model_dir: \
-                                 `{name}`"
-                            ),
-                        });
-                    }
-                }
-                let joined = model_dir.join(&name);
-                reject_dangling_symlink(&joined)?;
-                let canonical_shard =
-                    canonicalize_within_roots(&joined, &allowed_roots, &format!("shard `{name}`"))?;
+                let canonical_shard = root.resolve_file_with_kernel(
+                    &name,
+                    &format!("shard `{name}`"),
+                    "SafetensorsRepo::open",
+                )?;
                 paths.push(canonical_shard);
             }
             paths
         } else {
-            let single = model_dir.join("model.safetensors");
-            reject_dangling_symlink(&single)?;
-            if !single.try_exists()? {
+            let single_name = FileName::parse(ShardIndex::SINGLE_FILE_NAME).map_err(|e| {
+                BackendError::InvalidArgs {
+                    kernel: "SafetensorsRepo::open",
+                    reason: e.to_string(),
+                }
+            })?;
+            let Some(canonical_single) = root.resolve_optional_file_with_kernel(
+                &single_name,
+                ShardIndex::SINGLE_FILE_NAME,
+                "SafetensorsRepo::open",
+            )?
+            else {
                 return Err(BackendError::InvalidArgs {
                     kernel: "SafetensorsRepo::open",
                     reason: format!("no safetensors files found in {}", model_dir.display()),
                 });
-            }
-            let allowed_roots = allowed_checkpoint_roots(model_dir)?;
-            let canonical_single =
-                canonicalize_within_roots(&single, &allowed_roots, "model.safetensors")?;
+            };
             vec![canonical_single]
         };
         Self::open_shards(&shard_paths, model_dir)

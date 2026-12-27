@@ -113,7 +113,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -124,7 +124,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -787,29 +787,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "bon"
-version = "3.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a05442cd7005532d0cfedec676b5b9333d2b4c7c3afabe2b1a9ce2742fbe2ee6"
-dependencies = [
- "bon-macros",
-]
-
-[[package]]
-name = "bon-macros"
-version = "3.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93833e97ac7c46ba97045afcf247238c27057538fcf2f06344662ddd5f567be6"
-dependencies = [
- "darling 0.24.1",
- "ident_case",
- "prettyplease",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "borrow-or-share"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -885,6 +862,12 @@ name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "bytecount"
+version = "0.6.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "175812e0be2bccb6abe50bb8d566126198344f707e304f45c648fd8f2cc0365e"
 
 [[package]]
 name = "bytemuck"
@@ -2322,7 +2305,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2387,6 +2370,15 @@ name = "either"
 version = "1.19.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
+
+[[package]]
+name = "email_address"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "encode_unicode"
@@ -2604,6 +2596,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fancy-regex"
+version = "0.21.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f4c0c707940e9d2a4b631e00c38ca68e562893adadfb411ec81e4dad22e052f2"
+dependencies = [
+ "bit-set 0.8.0",
+ "regex-automata",
+ "regex-syntax",
+]
+
+[[package]]
 name = "fast-float2"
 version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2671,6 +2674,17 @@ name = "fluent-uri"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1918b65d96df47d3591bed19c5cca17e3fa5d0707318e4b5ef2eae01764df7e5"
+dependencies = [
+ "borrow-or-share",
+ "ref-cast",
+ "serde",
+]
+
+[[package]]
+name = "fluent-uri"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc74ac4d8359ae70623506d512209619e5cf8f347124910440dbc221714b328e"
 dependencies = [
  "borrow-or-share",
  "ref-cast",
@@ -3057,19 +3071,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "globset"
-version = "0.4.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
-dependencies = [
- "aho-corasick",
- "bstr",
- "log",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
 name = "gloo-timers"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3223,35 +3224,6 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
-name = "hf-hub"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7ccb6bcc85dec15413ef5949879f9a5497ca4568ed702547eb83fac23376e5c"
-dependencies = [
- "base64 0.22.1",
- "bon",
- "bytes",
- "futures",
- "getrandom 0.2.17",
- "globset",
- "hf-xet",
- "hyper",
- "pathdiff",
- "percent-encoding",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-retry",
- "tokio-util",
- "tracing",
- "url",
- "wasm-bindgen-futures",
-]
 
 [[package]]
 name = "hf-xet"
@@ -3669,6 +3641,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "inkling2-conformance"
+version = "0.15.0"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-inkling2",
+ "tensa-metal",
+ "tensa-ops",
+]
+
+[[package]]
 name = "interpol"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3911,6 +3898,69 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "jsonschema"
+version = "0.67.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "061b5844292e0a0d04dd380535a212efb4bf30a8fc1bb08bbef2a91f2dd880fd"
+dependencies = [
+ "ahash",
+ "bytecount",
+ "data-encoding",
+ "email_address",
+ "fancy-regex 0.21.0",
+ "itoa",
+ "jsonschema-graph",
+ "jsonschema-regex",
+ "jsonschema-value",
+ "num-bigint 0.4.8",
+ "num-integer",
+ "num-traits",
+ "percent-encoding",
+ "referencing 0.67.0",
+ "regex",
+ "serde",
+ "serde_json",
+ "strum",
+ "unicode-general-category",
+ "uuid-simd",
+]
+
+[[package]]
+name = "jsonschema-graph"
+version = "0.67.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "562c65aecec1eaa9953d8e7bda8d1c45a62f99a25604bd40d7fb25013c9f185d"
+dependencies = [
+ "ahash",
+ "jsonschema-value",
+ "referencing 0.67.0",
+ "serde_json",
+]
+
+[[package]]
+name = "jsonschema-regex"
+version = "0.67.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5b5be83ca0dc377cc2faa38cfe82265c72a27fb84f520c86f0c3840624320b45"
+dependencies = [
+ "regex-syntax",
+]
+
+[[package]]
+name = "jsonschema-value"
+version = "0.67.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "19679c4dfd7c10a27432b8159b09c5ab068b16e3f4d345553923cf52b5faaec2"
+dependencies = [
+ "ahash",
+ "bytecount",
+ "memchr",
+ "num-traits",
+ "serde_json",
+ "zmij",
 ]
 
 [[package]]
@@ -4674,7 +4724,7 @@ dependencies = [
  "derivre",
  "indexmap 2.14.2",
  "rayon",
- "referencing",
+ "referencing 0.29.1",
  "regex-syntax",
  "serde",
  "serde_json",
@@ -4829,6 +4879,12 @@ checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "micromap"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2a86d3146ed3995b5913c414f6664344b9617457320782e64f0bb44afd49d74"
 
 [[package]]
 name = "mime"
@@ -5592,6 +5648,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "outref"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1a80800c0488c3a21695ea981a54918fbb37abf04f4d0720c453632255e2ff0e"
+
+[[package]]
 name = "page_size"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5880,16 +5942,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prettyplease"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
-dependencies = [
- "proc-macro2",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "primal-check"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5991,7 +6043,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -6164,7 +6216,7 @@ dependencies = [
 
 [[package]]
 name = "qwen4-rs-conformance"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "half",
@@ -6177,7 +6229,7 @@ dependencies = [
 
 [[package]]
 name = "qwen4-rs-reference"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "half",
  "thiserror 2.0.21",
@@ -6421,8 +6473,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "40a64b3a635fad9000648b4d8a59c8710c523ab61a23d392a7d91d47683f5adc"
 dependencies = [
  "ahash",
- "fluent-uri",
+ "fluent-uri 0.3.2",
  "once_cell",
+ "parking_lot 0.12.5",
+ "percent-encoding",
+ "serde_json",
+]
+
+[[package]]
+name = "referencing"
+version = "0.67.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "99d1575e5d3d1e095cf0ef4921d921074813f9599aa22ce3b2b9ed70a07d7c2d"
+dependencies = [
+ "ahash",
+ "fluent-uri 0.4.1",
+ "hashbrown 0.17.2",
+ "itoa",
+ "micromap",
  "parking_lot 0.12.5",
  "percent-encoding",
  "serde_json",
@@ -6522,7 +6590,6 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "encoding_rs",
  "futures-core",
  "futures-util",
  "h2",
@@ -6534,7 +6601,6 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
- "mime",
  "mime_guess",
  "percent-encoding",
  "pin-project-lite",
@@ -6544,7 +6610,6 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -7857,7 +7922,7 @@ dependencies = [
 
 [[package]]
 name = "tensa"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "tempfile",
  "tensa-autograd",
@@ -7866,6 +7931,7 @@ dependencies = [
  "tensa-cuda",
  "tensa-data",
  "tensa-graph",
+ "tensa-guidance",
  "tensa-import",
  "tensa-metal",
  "tensa-nn",
@@ -7877,7 +7943,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ace-music"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "arc-swap",
  "config",
@@ -7906,7 +7972,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-audio-train"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "hound",
  "rand 0.9.5",
@@ -7930,7 +7996,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-autograd"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "tensa-conformance",
@@ -7975,7 +8041,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cli"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -7999,6 +8065,7 @@ dependencies = [
  "tensa-audio-train",
  "tensa-cohere-asr",
  "tensa-core",
+ "tensa-hub",
  "tensa-index-tts",
  "tensa-lm-train",
  "tensa-runtime",
@@ -8015,15 +8082,13 @@ dependencies = [
 
 [[package]]
 name = "tensa-cohere-asr"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
+ "axum",
  "blake3",
- "futures-util",
  "half",
  "hound",
- "indicatif",
  "rand 0.9.5",
- "reqwest 0.13.5",
  "rustfft",
  "safetensors",
  "serde",
@@ -8032,18 +8097,20 @@ dependencies = [
  "tempfile",
  "tensa-core",
  "tensa-cuda",
+ "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
+ "tokio",
  "tracing",
  "unicode-normalization",
 ]
 
 [[package]]
 name = "tensa-conformance"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -8053,9 +8120,10 @@ dependencies = [
 
 [[package]]
 name = "tensa-core"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "half",
+ "proptest",
  "safetensors",
  "serde",
  "serde_json",
@@ -8065,8 +8133,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-cosyvoice3"
+version = "0.15.0"
+dependencies = [
+ "half",
+ "hound",
+ "rand 0.9.5",
+ "realfft",
+ "rubato",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "symphonia 0.5.5",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+ "typed-builder",
+ "unicode-normalization",
+ "uuid",
+ "winnow",
+]
+
+[[package]]
 name = "tensa-cpu"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "faer",
@@ -8080,7 +8176,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-cuda"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "cudarc",
@@ -8091,7 +8187,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-data"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "arrow-array",
@@ -8109,7 +8205,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-embedding-gemma2"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "half",
@@ -8130,7 +8226,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-f5-tts"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "clap",
  "dirs",
@@ -8158,7 +8254,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-fish-realtime"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "approx",
  "base64 0.22.1",
@@ -8183,7 +8279,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-flux-schnell"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "half",
  "image",
@@ -8200,7 +8296,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-gemma4"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8214,6 +8310,7 @@ dependencies = [
  "tensa-core",
  "tensa-cuda",
  "tensa-gemma4-backbone",
+ "tensa-guidance",
  "tensa-metal",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
@@ -8222,7 +8319,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-gemma4-backbone"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8245,7 +8342,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-graph"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8261,8 +8358,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-guidance"
+version = "0.15.0"
+dependencies = [
+ "blake3",
+ "jsonschema",
+ "llguidance",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "toktrie_hf_tokenizers",
+]
+
+[[package]]
+name = "tensa-hub"
+version = "0.15.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "indicatif",
+ "reqwest 0.13.5",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "tensa-import"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -8279,7 +8408,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-index-tts"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "approx",
  "base64 0.22.1",
@@ -8318,8 +8447,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-inkling2"
+version = "0.15.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "half",
+ "image",
+ "proptest",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "tensa-lm-train"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "blake3",
  "config",
@@ -8350,18 +8503,17 @@ dependencies = [
 
 [[package]]
 name = "tensa-ltx"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "dirs",
- "futures-util",
  "half",
- "reqwest 0.13.5",
  "safetensors",
  "serde",
  "serde_json",
  "tempfile",
  "tensa-core",
  "tensa-cuda",
+ "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
@@ -8373,7 +8525,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -8388,14 +8540,14 @@ dependencies = [
 
 [[package]]
 name = "tensa-metal-build"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "tempfile",
 ]
 
 [[package]]
 name = "tensa-nn"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "tempfile",
@@ -8409,7 +8561,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-ops"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "half",
  "rayon",
@@ -8424,7 +8576,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-optim"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "rayon",
@@ -8440,7 +8592,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen3"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "half",
  "safetensors",
@@ -8456,7 +8608,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen3-asr"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "half",
  "safetensors",
@@ -8473,7 +8625,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen4"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -8481,7 +8633,6 @@ dependencies = [
  "config",
  "half",
  "image",
- "llguidance",
  "minijinja",
  "minijinja-contrib",
  "qwen4-rs-conformance",
@@ -8492,12 +8643,11 @@ dependencies = [
  "subtle",
  "tempfile",
  "tensa-cuda",
+ "tensa-guidance",
  "tensa-metal",
  "tensa-qwen4-backend",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
- "toktrie",
- "toktrie_hf_tokenizers",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -8505,7 +8655,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-qwen4-backend"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "half",
@@ -8524,7 +8674,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-runtime"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "rusqlite",
@@ -8540,7 +8690,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-server"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -8555,6 +8705,7 @@ dependencies = [
  "tempfile",
  "tensa",
  "tensa-core",
+ "tensa-guidance",
  "tensa-runtime",
  "thiserror 2.0.21",
  "tokio",
@@ -8565,7 +8716,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-server-builtins"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -8594,12 +8745,15 @@ dependencies = [
  "tensa-audio-train",
  "tensa-cohere-asr",
  "tensa-core",
+ "tensa-cosyvoice3",
  "tensa-embedding-gemma2",
  "tensa-f5-tts",
  "tensa-fish-realtime",
  "tensa-flux-schnell",
  "tensa-gemma4",
+ "tensa-hub",
  "tensa-index-tts",
+ "tensa-inkling2",
  "tensa-lm-train",
  "tensa-ltx",
  "tensa-ops",
@@ -8624,7 +8778,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-strands-decider"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -8646,7 +8800,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-tensor"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "anyhow",
  "half",
@@ -8666,14 +8820,11 @@ dependencies = [
 
 [[package]]
 name = "tensa-unlimited-svg"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
- "futures-util",
  "half",
  "image",
- "indicatif",
  "rand 0.9.5",
- "reqwest 0.13.5",
  "roxmltree",
  "safetensors",
  "serde",
@@ -8681,6 +8832,7 @@ dependencies = [
  "tempfile",
  "tensa-core",
  "tensa-cuda",
+ "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
@@ -8691,7 +8843,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-vision-train"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -8708,12 +8860,12 @@ dependencies = [
 
 [[package]]
 name = "tensa-voxcpm"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
+ "axum",
  "dirs",
  "getrandom 0.4.3",
  "half",
- "hf-hub",
  "hound",
  "rstest",
  "rubato",
@@ -8722,6 +8874,7 @@ dependencies = [
  "tempfile",
  "tensa-core",
  "tensa-cuda",
+ "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
@@ -8735,7 +8888,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-voxcpm-au-timepitch"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "objc2-audio-toolbox",
  "objc2-core-audio-types",
@@ -8744,7 +8897,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-wan"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "half",
  "safetensors",
@@ -9385,6 +9538,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
+name = "unicode-general-category"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b993bddc193ae5bd0d623b49ec06ac3e9312875fdae725a975c51db1cc1677f"
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9496,6 +9655,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "uuid-simd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23b082222b4f6619906941c17eb2297fff4c2fb96cb60164170522942a200bd8"
+dependencies = [
+ "outref",
+ "vsimd",
+]
+
+[[package]]
 name = "validator"
 version = "0.21.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9551,6 +9720,12 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "vsimd"
+version = "0.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "wait-timeout"
