@@ -1286,7 +1286,7 @@ TENSA_KERNEL group_norm_nhwc_bf16(
     GroupNormParams p
 ) {
     const uint tgid = threadgroup_position_in_grid().x;
-    const uint tid = thread_index_in_threadgroup().x;
+    const uint tid = thread_index_in_threadgroup();
     const uint total_groups = p.batch * p.num_groups;
     if (tgid >= total_groups) return;
 
