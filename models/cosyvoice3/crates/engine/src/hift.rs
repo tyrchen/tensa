@@ -501,59 +501,16 @@ impl CausalHiFTGenerator {
         commit_frames: usize,
         stream_state: Option<&mut HiFtStreamState>,
     ) -> Vec<f32> {
-        let n_frames = f0_frames.len();
-        let n_harm = self.cfg.nb_harmonics + 1;
-        let total = n_frames * upsample_scale;
-        let sr = f64::from(self.cfg.sampling_rate);
-        let alpha = f64::from(self.cfg.nsf_alpha);
-        let sigma = f64::from(self.cfg.nsf_sigma);
-        let thresh = f64::from(self.cfg.nsf_voiced_threshold);
-
-        let mut phase = match &stream_state {
-            Some(st) if st.phase_cycles.len() == n_harm => st.phase_cycles.clone(),
-            _ => self.rand_ini.clone(),
-        };
-        let mut prng = stream_state
-            .as_ref()
-            .map_or(HiFtStreamState::INITIAL_PRNG_SEED, |st| st.prng_state);
-
-        let mut saved_phase = phase.clone();
-        let mut saved_prng = prng;
-        let mut source = vec![0.0_f32; total];
-        let inv_up = 1.0_f64 / (upsample_scale as f64);
-        for (fr, &f0_cur) in f0_frames.iter().enumerate() {
-            if fr == commit_frames {
-                saved_phase.clone_from(&phase);
-                saved_prng = prng;
-            }
-            let f0_next = f0_frames[(fr + 1).min(n_frames.saturating_sub(1))];
-            for sub in 0..upsample_scale {
-                let frac = (sub as f64) * inv_up;
-                let f0 = f0_cur + (f0_next - f0_cur) * frac;
-                let uv = if f0 > thresh { 1.0_f64 } else { 0.0_f64 };
-                let noise_amp = uv * sigma + (1.0 - uv) * (alpha / 3.0);
-                let s_idx = fr * upsample_scale + sub;
-                let mut lin = f64::from(self.source_linear_b);
-                for h in 0..n_harm {
-                    let freq = f0 * ((h + 1) as f64);
-                    phase[h] = (phase[h] + freq / sr) % 1.0;
-                    let sine = (2.0 * PI * phase[h]).sin() * alpha;
-                    let g = next_gauss_f64(&mut prng);
-                    let val = sine * uv + noise_amp * g;
-                    lin += val * f64::from(self.source_linear_w[h]);
-                }
-                source[s_idx] = lin.tanh() as f32;
-            }
-        }
-        if commit_frames >= n_frames {
-            saved_phase = phase;
-            saved_prng = prng;
-        }
-        if let Some(st) = stream_state {
-            st.phase_cycles = saved_phase;
-            st.prng_state = saved_prng;
-        }
-        source
+        generate_causal_sinegen2_source(
+            f0_frames,
+            upsample_scale,
+            commit_frames,
+            &self.cfg,
+            &self.rand_ini,
+            &self.source_linear_w,
+            self.source_linear_b,
+            stream_state,
+        )
     }
 
     /// Short-window centered STFT (`n_fft=16, hop=4`) returning `[n_fft + 2, n_frames]`.
@@ -636,6 +593,80 @@ impl CausalHiFTGenerator {
         }
         wav
     }
+}
+
+/// Generates the exact upstream `FunAudioLLM/CosyVoice` `CausalHiFTGenerator` `SineGen2(...,
+/// causal=True)` + `SourceModuleHnNSF` excitation waveform (`mode="nearest"` 50 Hz phase
+/// upsampling), shared identically by CPU [`CausalHiFTGenerator`] and GPU
+/// [`crate::gpu_hift::GpuCausalHiFT`].
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_precision_loss,
+    clippy::too_many_arguments
+)]
+pub(crate) fn generate_causal_sinegen2_source(
+    f0_frames: &[f64],
+    upsample_scale: usize,
+    commit_frames: usize,
+    cfg: &HiFiGanConfig,
+    rand_ini: &[f64],
+    source_linear_w: &[f32],
+    source_linear_b: f32,
+    stream_state: Option<&mut HiFtStreamState>,
+) -> Vec<f32> {
+    let n_frames = f0_frames.len();
+    let n_harm = cfg.nb_harmonics + 1;
+    let total = n_frames * upsample_scale;
+    let sr = f64::from(cfg.sampling_rate);
+    let alpha = f64::from(cfg.nsf_alpha);
+    let sigma = f64::from(cfg.nsf_sigma);
+    let thresh = f64::from(cfg.nsf_voiced_threshold);
+
+    let mut phase = match &stream_state {
+        Some(st) if st.phase_cycles.len() == n_harm => st.phase_cycles.clone(),
+        _ => rand_ini.to_vec(),
+    };
+    let mut prng = stream_state
+        .as_ref()
+        .map_or(HiFtStreamState::INITIAL_PRNG_SEED, |st| st.prng_state);
+
+    let mut saved_phase = phase.clone();
+    let mut saved_prng = prng;
+    let mut source = vec![0.0_f32; total];
+    let mut frame_sine = vec![0.0_f64; n_harm];
+
+    for (fr, &f0) in f0_frames.iter().enumerate() {
+        if fr == commit_frames {
+            saved_phase.clone_from(&phase);
+            saved_prng = prng;
+        }
+        let uv = if f0 > thresh { 1.0_f64 } else { 0.0_f64 };
+        let noise_amp = uv * sigma + (1.0 - uv) * (alpha / 3.0);
+        for h in 0..n_harm {
+            let rad = (f0 * ((h + 1) as f64) / sr).rem_euclid(1.0);
+            phase[h] = (phase[h] + rad).rem_euclid(1.0);
+            let ph = phase[h] * (upsample_scale as f64) * 2.0 * PI;
+            frame_sine[h] = ph.sin() * alpha * uv;
+        }
+        let base = fr * upsample_scale;
+        for sub in 0..upsample_scale {
+            let mut lin = f64::from(source_linear_b);
+            for h in 0..n_harm {
+                let v = frame_sine[h] + noise_amp * next_gauss_f64(&mut prng);
+                lin += v * f64::from(source_linear_w[h]);
+            }
+            source[base + sub] = lin.tanh() as f32;
+        }
+    }
+    if commit_frames >= n_frames {
+        saved_phase = phase;
+        saved_prng = prng;
+    }
+    if let Some(st) = stream_state {
+        st.phase_cycles = saved_phase;
+        st.prng_state = saved_prng;
+    }
+    source
 }
 
 #[allow(clippy::cast_precision_loss)]

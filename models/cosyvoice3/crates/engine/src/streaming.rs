@@ -721,8 +721,27 @@ impl BiStreamSession {
     ) -> Result<Option<AudioChunk>> {
         let chunk_toks = engine.config().chunk_size;
         let look = engine.config().flow.pre_lookahead_len;
+        let ratio = engine.config().token_mel_ratio;
+        // Align the first streaming chunk to DiT's `static_chunk_size` boundary (matching
+        // upstream `CosyVoice3Model.tts`: `prompt_token_pad = ceil(prompt_len / chunk_size) *
+        // chunk_size - prompt_len`) so every nonfinal chunk ends on an exact DiT chunk boundary
+        // with zero split-chunk attention recomputation discontinuity.
+        let aligned_prompt_toks = st
+            .profile
+            .prompt_speech_tokens
+            .len()
+            .min(st.profile.prompt_mel_frames / ratio);
+        let prompt_token_pad = if st.emitted_tokens == 0 && aligned_prompt_toks > 0 {
+            aligned_prompt_toks
+                .div_ceil(chunk_toks)
+                .saturating_mul(chunk_toks)
+                .saturating_sub(aligned_prompt_toks)
+        } else {
+            0
+        };
+        let this_chunk_toks = chunk_toks + prompt_token_pad;
         let available = st.speech_tokens.len().saturating_sub(st.emitted_tokens);
-        if !finalize && available < chunk_toks + look {
+        if !finalize && available < this_chunk_toks + look {
             return Ok(None);
         }
         if finalize
@@ -735,7 +754,7 @@ impl BiStreamSession {
         let target_end = if finalize {
             st.speech_tokens.len()
         } else {
-            st.emitted_tokens + chunk_toks + look
+            st.emitted_tokens + this_chunk_toks + look
         };
         let (mel, mel_frames) = engine.flow_infer_mel_cached(
             &st.speech_tokens[..target_end],
@@ -748,7 +767,7 @@ impl BiStreamSession {
             Some(&mut st.flow_cache),
         )?;
         let mel_dim = engine.config().flow.output_size;
-        let skip_frames = (st.emitted_tokens * engine.config().token_mel_ratio).min(mel_frames);
+        let skip_frames = (st.emitted_tokens * ratio).min(mel_frames);
         let new_frames = mel_frames.saturating_sub(skip_frames);
         let pcm = if new_frames > 0 || (finalize && !st.hift_state.overlap_mel.is_empty()) {
             engine.hift_synthesize(
@@ -765,7 +784,7 @@ impl BiStreamSession {
         st.emitted_tokens = if finalize {
             st.speech_tokens.len()
         } else {
-            st.emitted_tokens + chunk_toks
+            st.emitted_tokens + this_chunk_toks
         };
         st.total_samples = st.total_samples.saturating_add(pcm.len());
         let idx = st.chunk_index;

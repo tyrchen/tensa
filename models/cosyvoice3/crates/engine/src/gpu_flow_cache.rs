@@ -16,9 +16,10 @@ use crate::{
     weights::WeightStore,
 };
 
-/// Upper bound on cached mel frames per active streaming session (`640` frames = `12.8 s`).
+/// Upper bound on cached mel frames per active streaming session (`1280` frames = `25.6 s`,
+/// covering typical zero-shot prompts of 150-350 frames plus full utterances).
 /// Utterances exceeding this bound seamlessly fall back to stateless full-sequence execution.
-pub const MAX_FLOW_CACHE_FRAMES: usize = 640;
+pub const MAX_FLOW_CACHE_FRAMES: usize = 1280;
 
 /// Backend-erased streaming DiT cache handle owned by [`crate::streaming::BiStreamSession`].
 pub trait GpuFlowCacheState: Send + Sync + fmt::Debug {

@@ -17,9 +17,8 @@ use tensa_core::{
     ARENA_ALIGN, Backend, CommandList as _, DeviceBuffer as _, Placement, ScratchArena,
 };
 use tensa_ops::{
-    AudioInferAddCtParams, AudioInferElemActParams, AudioInferNsfSineParams,
-    AudioInferReflectPad1Params, AudioInferSnakeParams, AudioInferStridedConv1dParams,
-    AudioInferUpsampleParams,
+    AudioInferAddCtParams, AudioInferElemActParams, AudioInferReflectPad1Params,
+    AudioInferSnakeParams, AudioInferStridedConv1dParams, AudioInferUpsampleParams,
 };
 
 const HIFT_CONV_COL_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
@@ -32,9 +31,8 @@ use crate::{
     gpu_hift_weights::{
         GpuResBlock, GpuStridedConv1d, StftLut, get_1d, get_2d, load_gpu_conv1d,
         load_gpu_conv1d_any, load_gpu_resblock, load_gpu_strided_conv1d,
-        prepare_nsf_phase_and_noise,
     },
-    hift::{HIFT_STREAM_CONTEXT_FRAMES, HiFtStreamState},
+    hift::{HIFT_STREAM_CONTEXT_FRAMES, HiFtStreamState, generate_causal_sinegen2_source},
     weights::WeightStore,
 };
 
@@ -335,13 +333,17 @@ impl<B: Backend> GpuCausalHiFT<B> {
         let b_mel = self.gpu.upload_f32(&mel_ct)?;
         let f0_frames = self.predict_f0_gpu(&b_mel, total_frames)?;
 
-        // 2. GPU NSF harmonic excitation (`audio_infer_nsf_sine_source_f32`)
-        let source_wav = self.generate_nsf_source_gpu(
+        // 2. Exact upstream `SineGen2(..., causal=True)` harmonic excitation (`mode="nearest"`)
+        let source_wav = generate_causal_sinegen2_source(
             &f0_frames,
             upsample_scale,
             next_ctx_start_frame,
+            &self.cfg,
+            &self.rand_ini,
+            &self.source_linear_w,
+            self.source_linear_b,
             stream_state.as_deref_mut(),
-        )?;
+        );
 
         // 3. Fast LUT centered STFT(n_fft=16, hop=4) -> upload once; `source_downs` runs on GPU!
         let (s_stft, n_stft) = self.stft_lut.stft_1d(&source_wav);
@@ -865,67 +867,6 @@ impl<B: Backend> GpuCausalHiFT<B> {
             f0[t] = acc.abs();
         }
         Ok(f0)
-    }
-
-    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-    fn generate_nsf_source_gpu(
-        &self,
-        f0_frames: &[f64],
-        upsample_scale: usize,
-        commit_frames: usize,
-        stream_state: Option<&mut HiFtStreamState>,
-    ) -> Result<Vec<f32>> {
-        let n_frames = f0_frames.len();
-        let n_harm = self.cfg.nb_harmonics + 1;
-        let total = n_frames * upsample_scale;
-        let (f0_f32, phase_rad, noise) = prepare_nsf_phase_and_noise(
-            f0_frames,
-            &self.rand_ini,
-            n_harm,
-            upsample_scale,
-            self.cfg.sampling_rate,
-            commit_frames,
-            stream_state,
-        );
-
-        let bf0 = self.gpu.upload_f32(&f0_f32)?;
-        let bp = self.gpu.upload_f32(&phase_rad)?;
-        let bn = self.gpu.upload_f32(&noise)?;
-        let bsine = self.gpu.alloc_host_f32(total * n_harm)?;
-        let buv = self.gpu.alloc_device_f32(total)?;
-
-        let mut batch = self.gpu.backend().begin_batch()?;
-        self.gpu.audio().nsf_sine_source_f32(
-            &mut batch,
-            bf0.view(),
-            bp.view(),
-            bn.view(),
-            bsine.view(),
-            buv.view(),
-            AudioInferNsfSineParams {
-                n_frames: n_frames as u32,
-                upsample_scale: upsample_scale as u32,
-                n_harmonics: n_harm as u32,
-                sample_rate: self.cfg.sampling_rate as f32,
-                sine_amp: self.cfg.nsf_alpha,
-                noise_std: self.cfg.nsf_sigma,
-                voiced_threshold: self.cfg.nsf_voiced_threshold,
-                pad: 0,
-            },
-        )?;
-        batch.commit_and_wait()?;
-        let sine_mat = self.gpu.read_f32(&bsine, total * n_harm)?;
-
-        let mut source = vec![0.0_f32; total];
-        for s in 0..total {
-            let row = &sine_mat[s * n_harm..(s + 1) * n_harm];
-            let mut acc = self.source_linear_b;
-            for (&val, &w) in row.iter().zip(&self.source_linear_w) {
-                acc = val.mul_add(w, acc);
-            }
-            source[s] = acc.tanh();
-        }
-        Ok(source)
     }
 }
 
