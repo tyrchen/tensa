@@ -30,9 +30,20 @@
 
 use std::sync::Arc;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use thiserror::Error;
+
+/// Maximum serialized JSON Schema size accepted by guidance compilation (64 KiB).
+pub const MAX_SCHEMA_BYTES: usize = 64 * 1024;
+/// Maximum JSON Schema nesting depth accepted by guidance compilation.
+pub const MAX_SCHEMA_DEPTH: usize = 64;
+/// Maximum UTF-8 byte length for [`ResponseFormat::JsonSchema`] `name` metadata.
+pub const MAX_SCHEMA_NAME_BYTES: usize = 128;
+/// Maximum UTF-8 byte length for [`ResponseFormat::JsonSchema`] `description` metadata.
+pub const MAX_SCHEMA_DESCRIPTION_BYTES: usize = 4 * 1024;
+/// Maximum UTF-8 byte length for raw regex or Lark grammar strings (64 KiB).
+pub const MAX_GRAMMAR_TEXT_BYTES: usize = 64 * 1024;
 
 #[cfg(feature = "llguidance")]
 mod driver;
@@ -44,6 +55,14 @@ mod parser;
 pub use parser::HfTokenizer;
 #[cfg(feature = "llguidance")]
 pub use parser::{GuidanceMatcher, LlgFactory, TokenizerBridge};
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
 
 /// Requested output language. Metadata never relaxes final schema validation.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -64,9 +83,103 @@ pub enum ResponseFormat {
         /// JSON Schema document.
         schema: Value,
         /// Request strict enforcement. Both modes validate the completed response.
-        #[serde(default)]
+        #[serde(default, deserialize_with = "deserialize_null_default")]
         strict: bool,
     },
+}
+
+impl ResponseFormat {
+    /// Validates metadata and schema resource bounds without compiling a grammar.
+    ///
+    /// Call at HTTP / RPC ingress before queueing requests or loading models on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuidanceError::Limit`] when `name`, `description`, or `schema` exceeds
+    /// configured byte/depth bounds, or [`GuidanceError::InvalidSchema`] when metadata
+    /// contains illegal control characters.
+    pub fn validate_bounds(&self) -> Result<(), GuidanceError> {
+        let Self::JsonSchema {
+            name,
+            description,
+            schema,
+            ..
+        } = self
+        else {
+            return Ok(());
+        };
+        if name.len() > MAX_SCHEMA_NAME_BYTES {
+            return Err(GuidanceError::Limit(format!(
+                "schema name exceeds {MAX_SCHEMA_NAME_BYTES} bytes"
+            )));
+        }
+        if name.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(GuidanceError::InvalidSchema(
+                "schema name must not contain control characters".into(),
+            ));
+        }
+        if let Some(desc) = description {
+            if desc.len() > MAX_SCHEMA_DESCRIPTION_BYTES {
+                return Err(GuidanceError::Limit(format!(
+                    "schema description exceeds {MAX_SCHEMA_DESCRIPTION_BYTES} bytes"
+                )));
+            }
+            if desc.as_bytes().contains(&0) {
+                return Err(GuidanceError::InvalidSchema(
+                    "schema description must not contain NUL bytes".into(),
+                ));
+            }
+        }
+        let mut remaining = MAX_SCHEMA_BYTES;
+        check_schema_budget(schema, 0, &mut remaining)
+    }
+}
+
+/// Enforces nesting depth and a strict serialized-size lower bound in a single pass
+/// so oversized schemas fail before cloning or stringification.
+fn check_schema_budget(
+    value: &Value,
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<(), GuidanceError> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(GuidanceError::Limit(format!(
+            "schema nesting exceeds {MAX_SCHEMA_DEPTH}"
+        )));
+    }
+    let charge = |rem: &mut usize, bytes: usize| -> Result<(), GuidanceError> {
+        *rem = rem
+            .checked_sub(bytes)
+            .ok_or_else(|| GuidanceError::Limit("schema exceeds 64 KiB".into()))?;
+        Ok(())
+    };
+    match value {
+        Value::Null => charge(remaining, 4),
+        Value::Bool(b) => charge(remaining, if *b { 4 } else { 5 }),
+        Value::Number(_) => charge(remaining, 1),
+        Value::String(s) => charge(remaining, s.len().saturating_add(2)),
+        Value::Array(items) => {
+            charge(
+                remaining,
+                2usize.saturating_add(items.len().saturating_sub(1)),
+            )?;
+            for item in items {
+                check_schema_budget(item, depth + 1, remaining)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            charge(
+                remaining,
+                2usize.saturating_add(map.len().saturating_sub(1)),
+            )?;
+            for (k, v) in map {
+                charge(remaining, k.len().saturating_add(3))?;
+                check_schema_budget(v, depth + 1, remaining)?;
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Constraint at the next sample position, in original tokenizer ID order.

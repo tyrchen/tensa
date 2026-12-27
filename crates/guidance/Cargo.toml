@@ -22,7 +22,7 @@ blake3 = { workspace = true, optional = true }
 jsonschema = { workspace = true, optional = true }
 llguidance = { workspace = true, optional = true }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
 thiserror.workspace = true
 toktrie_hf_tokenizers = { workspace = true, optional = true }
 

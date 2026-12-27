@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use jsonschema::{Retrieve, Uri, Validator};
+use jsonschema::{PatternOptions, Retrieve, Uri, Validator};
 use llguidance::{
     Matcher, ParserFactory,
     api::{GrammarWithLexer, TopLevelGrammar},
@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 use toktrie_hf_tokenizers::ByteTokenizer;
 
 use crate::{
-    CompiledGrammar, GuidanceError as Error, GuidanceFactory, Mask, ResponseFormat, TokenConstraint,
+    CompiledGrammar, GuidanceError as Error, GuidanceFactory, MAX_GRAMMAR_TEXT_BYTES,
+    MAX_SCHEMA_BYTES, Mask, ResponseFormat, TokenConstraint,
 };
 
 /// Supplies a byte-exact tokenizer and the complete termination policy.
@@ -106,12 +107,13 @@ impl Retrieve for Offline {
     }
 }
 
-const MAX_SCHEMA: usize = 64 * 1024;
 const CACHE_ENTRIES: usize = 16;
+const MAX_REGEX_SIZE_BYTES: usize = 1 << 20;
+const MAX_REGEX_DFA_SIZE_BYTES: usize = 1 << 20;
 type Cache = VecDeque<(String, Arc<Template>)>;
 
 /// A cache namespace is one immutable (tokenizer fingerprint, EOS policy) pair.
-/// Clones share the same bounded FIFO and serialize cold compilation.
+/// Clones share the same bounded FIFO; compilation runs outside the cache lock.
 #[derive(Clone)]
 pub struct LlgFactory {
     parser: Arc<ParserFactory>,
@@ -179,8 +181,11 @@ impl LlgFactory {
 
     /// Compiles a regular expression.
     /// # Errors
-    /// Rejects invalid patterns.
+    /// Rejects oversized or invalid patterns.
     pub fn regex(&self, pattern: &str) -> Result<GuidanceMatcher, Error> {
+        if pattern.len() > MAX_GRAMMAR_TEXT_BYTES {
+            return Err(Error::Limit("regex pattern exceeds 64 KiB".into()));
+        }
         self.matcher(TopLevelGrammar {
             grammars: vec![GrammarWithLexer::from_regex(pattern)],
             max_tokens: None,
@@ -189,12 +194,16 @@ impl LlgFactory {
 
     /// Compiles a Lark grammar.
     /// # Errors
-    /// Rejects invalid grammars.
+    /// Rejects oversized or invalid grammars.
     pub fn lark(&self, grammar: &str) -> Result<GuidanceMatcher, Error> {
+        if grammar.len() > MAX_GRAMMAR_TEXT_BYTES {
+            return Err(Error::Limit("lark grammar exceeds 64 KiB".into()));
+        }
         self.matcher(TopLevelGrammar::from_lark(grammar.to_owned()))
     }
 
     fn template(&self, format: &ResponseFormat) -> Result<Arc<Template>, Error> {
+        format.validate_bounds()?;
         let mut schema = match format {
             ResponseFormat::Text => {
                 return Ok(Arc::new(Template {
@@ -203,25 +212,31 @@ impl LlgFactory {
                 }));
             }
             ResponseFormat::JsonObject => json!({"type":"object"}),
-            ResponseFormat::JsonSchema { schema, .. } => {
-                check_depth(schema, 0)?;
-                schema.clone()
-            }
+            ResponseFormat::JsonSchema { schema, .. } => schema.clone(),
         };
         canonicalize(&mut schema, false);
         let key = schema.to_string();
-        if key.len() > MAX_SCHEMA {
+        if key.len() > MAX_SCHEMA_BYTES {
             return Err(Error::Limit("schema exceeds 64 KiB".into()));
         }
-        let mut cache = self
-            .cache
-            .lock()
-            .map_err(|_| Error::Execution("grammar cache poisoned".into()))?;
-        if let Some((_, hit)) = cache.iter().find(|(k, _)| *k == key) {
-            return Ok(hit.clone());
+        {
+            let cache = self
+                .cache
+                .lock()
+                .map_err(|_| Error::Execution("grammar cache poisoned".into()))?;
+            if let Some((_, hit)) = cache.iter().find(|(k, _)| *k == key) {
+                return Ok(hit.clone());
+            }
         }
+        // Compile outside the cache lock so cold compilation never stalls hot lookups.
+        // Use the linear-time `regex` engine to prevent ReDoS on untrusted schema patterns.
         let validator = jsonschema::options()
             .with_retriever(Offline)
+            .with_pattern_options(
+                PatternOptions::regex()
+                    .size_limit(MAX_REGEX_SIZE_BYTES)
+                    .dfa_size_limit(MAX_REGEX_DFA_SIZE_BYTES),
+            )
             .build(&schema)
             .map_err(|e| Error::InvalidSchema(e.to_string()))?;
         let matcher = self.matcher(TopLevelGrammar::from_json_schema(schema))?;
@@ -229,6 +244,13 @@ impl LlgFactory {
             matcher: Some(matcher),
             validator: Some(validator),
         });
+        let mut cache = self
+            .cache
+            .lock()
+            .map_err(|_| Error::Execution("grammar cache poisoned".into()))?;
+        if let Some((_, hit)) = cache.iter().find(|(k, _)| *k == key) {
+            return Ok(hit.clone());
+        }
         if cache.len() >= CACHE_ENTRIES {
             cache.pop_front();
         }
@@ -256,26 +278,6 @@ fn canonicalize(value: &mut Value, ordered: bool) {
         }
         _ => {}
     }
-}
-
-fn check_depth(value: &Value, depth: usize) -> Result<(), Error> {
-    if depth > 64 {
-        return Err(Error::Limit("schema nesting exceeds 64".into()));
-    }
-    match value {
-        Value::Array(a) => {
-            for v in a {
-                check_depth(v, depth + 1)?;
-            }
-        }
-        Value::Object(o) => {
-            for v in o.values() {
-                check_depth(v, depth + 1)?;
-            }
-        }
-        _ => {}
-    }
-    Ok(())
 }
 
 impl GuidanceFactory for LlgFactory {
@@ -321,13 +323,27 @@ impl TokenConstraint for Free {
 }
 
 /// One sequence's parser, with optional speculative decoding hooks.
-#[derive(Clone)]
+///
+/// Cloning deep-copies the underlying `llguidance` lexer caches so independent sequences
+/// derived from a cached template never share mutable DFA state, error flags, or locks.
 pub struct GuidanceMatcher {
     inner: Matcher,
     words: Vec<u32>,
     vocab: usize,
     eos: Arc<[u32]>,
     accepting: bool,
+}
+
+impl Clone for GuidanceMatcher {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.deep_clone(),
+            words: self.words.clone(),
+            vocab: self.vocab,
+            eos: Arc::clone(&self.eos),
+            accepting: self.accepting,
+        }
+    }
 }
 
 impl fmt::Debug for GuidanceMatcher {
@@ -397,8 +413,25 @@ impl TokenConstraint for GuidanceMatcher {
                 .inner
                 .compute_mask()
                 .map_err(|e| Error::Execution(e.to_string()))?;
+            self.accepting = self
+                .inner
+                .is_accepting()
+                .map_err(|e| Error::Execution(e.to_string()))?;
+            if self.is_stopped() {
+                return if self.accepting()? {
+                    Ok(Mask::Stop)
+                } else {
+                    Err(Error::Incomplete)
+                };
+            }
             self.words.extend_from_slice(mask.as_slice());
             self.words.resize(self.vocab.div_ceil(32), 0);
+            let rem = self.vocab % 32;
+            if rem != 0
+                && let Some(last) = self.words.last_mut()
+            {
+                *last &= (1u32 << rem) - 1;
+            }
             for &id in self.eos.iter() {
                 if let Some(word) = self.words.get_mut(id as usize / 32) {
                     let bit = 1 << (id % 32);
@@ -544,7 +577,7 @@ mod tests {
             ));
         }
         assert!(matches!(
-            f.compile(&schema(json!({"title":"a".repeat(MAX_SCHEMA)}))),
+            f.compile(&schema(json!({"title":"a".repeat(MAX_SCHEMA_BYTES)}))),
             Err(Error::Limit(_))
         ));
         for i in 0..CACHE_ENTRIES {
@@ -554,6 +587,160 @@ mod tests {
             &first,
             &f.compile(&schema(json!({"type":"integer","minimum":2})))?
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_preserve_property_declaration_order_in_canonical_cache_key() -> Result<(), Error>
+    {
+        let f = factory()?;
+        let ab: ResponseFormat = serde_json::from_str(
+            r#"{
+                "type":"json_schema",
+                "json_schema":{
+                    "name":"ordered_ab",
+                    "strict":null,
+                    "schema":{
+                        "type":"object",
+                        "required":["a","b"],
+                        "additionalProperties":false,
+                        "properties":{"a":{"const":1},"b":{"const":2}}
+                    }
+                }
+            }"#,
+        )
+        .map_err(|e| Error::InvalidSchema(e.to_string()))?;
+        let ba: ResponseFormat = serde_json::from_str(
+            r#"{
+                "type":"json_schema",
+                "json_schema":{
+                    "name":"ordered_ba",
+                    "schema":{
+                        "additionalProperties":false,
+                        "properties":{"b":{"const":2},"a":{"const":1}},
+                        "required":["a","b"],
+                        "type":"object"
+                    }
+                }
+            }"#,
+        )
+        .map_err(|e| Error::InvalidSchema(e.to_string()))?;
+        let g_ab = f.compile(&ab)?;
+        let g_ba = f.compile(&ba)?;
+        assert!(
+            !Arc::ptr_eq(&g_ab, &g_ba),
+            "distinct property declaration orders must not share a compiled template"
+        );
+        // Verify each template forces its declared first property key after `{"`.
+        for (grammar, expected_key) in [(&g_ab, b'a'), (&g_ba, b'b')] {
+            let mut seq = grammar.start()?;
+            for b in *b"{\"" {
+                assert!(seq.next_mask()?.allows(u32::from(b)));
+                seq.commit(u32::from(b))?;
+            }
+            let key_mask = seq.next_mask()?;
+            assert!(key_mask.allows(u32::from(expected_key)));
+            let other = if expected_key == b'a' { b'b' } else { b'a' };
+            assert!(!key_mask.allows(u32::from(other)));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_isolate_cached_template_from_per_sequence_lexer_failure() -> Result<(), Error> {
+        let f = factory()?;
+        let grammar = f.compile(&ResponseFormat::JsonObject)?;
+        let mut failing = f.start_matcher(&ResponseFormat::JsonObject)?;
+        let mut sibling = grammar.start()?;
+        // Corrupt the first sequence's lexer state; deep_clone guarantees the cached
+        // template and sibling sequences own independent SharedState/Mutex instances.
+        assert!(failing.inner.test_trigger_lexer_error().is_err());
+        assert!(failing.next_mask().is_err());
+
+        assert!(sibling.next_mask()?.allows(u32::from(b'{')));
+        sibling.commit(u32::from(b'{'))?;
+        sibling.commit(u32::from(b'}'))?;
+        assert!(sibling.accepting()?);
+
+        // Fresh sequence from the same cached template must also remain healthy.
+        let cached = f.compile(&ResponseFormat::JsonObject)?;
+        assert!(Arc::ptr_eq(&grammar, &cached));
+        let mut fresh = cached.start()?;
+        assert!(fresh.next_mask()?.allows(u32::from(b'{')));
+        fresh.commit(u32::from(b'{'))?;
+        fresh.commit(u32::from(b'}'))?;
+        assert!(fresh.accepting()?);
+        Ok(())
+    }
+
+    #[test]
+    fn test_should_enforce_metadata_bounds_grammar_limits_and_linear_regex() -> Result<(), Error> {
+        let f = factory()?;
+        let long_name = ResponseFormat::JsonSchema {
+            name: "n".repeat(crate::MAX_SCHEMA_NAME_BYTES + 1),
+            description: None,
+            schema: json!({"type":"object"}),
+            strict: true,
+        };
+        assert!(matches!(long_name.validate_bounds(), Err(Error::Limit(_))));
+        assert!(matches!(f.compile(&long_name), Err(Error::Limit(_))));
+
+        let ctrl_name = ResponseFormat::JsonSchema {
+            name: "bad\nname".into(),
+            description: None,
+            schema: json!({"type":"object"}),
+            strict: true,
+        };
+        assert!(matches!(
+            ctrl_name.validate_bounds(),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        let long_desc = ResponseFormat::JsonSchema {
+            name: "ok".into(),
+            description: Some("d".repeat(crate::MAX_SCHEMA_DESCRIPTION_BYTES + 1)),
+            schema: json!({"type":"object"}),
+            strict: true,
+        };
+        assert!(matches!(long_desc.validate_bounds(), Err(Error::Limit(_))));
+        assert!(matches!(f.compile(&long_desc), Err(Error::Limit(_))));
+
+        let nul_desc = ResponseFormat::JsonSchema {
+            name: "ok".into(),
+            description: Some("hello\0world".into()),
+            schema: json!({"type":"object"}),
+            strict: true,
+        };
+        assert!(matches!(
+            nul_desc.validate_bounds(),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        assert!(matches!(
+            f.regex(&"a".repeat(MAX_GRAMMAR_TEXT_BYTES + 1)),
+            Err(Error::Limit(_))
+        ));
+        assert!(matches!(
+            f.lark(&"a".repeat(MAX_GRAMMAR_TEXT_BYTES + 1)),
+            Err(Error::Limit(_))
+        ));
+
+        // Linear-time `regex` engine rejects lookaround patterns and evaluates classic
+        // catastrophic-backtracking patterns in O(N) without hanging.
+        let lookaround = schema(json!({"type":"string","pattern":"^(?=a)a$"}));
+        assert!(matches!(
+            f.compile(&lookaround),
+            Err(Error::InvalidSchema(_))
+        ));
+
+        let redos = f.compile(&schema(json!({"type":"string","pattern":"^(a+)+$"})))?;
+        let evil = format!("\"{}!\"", "a".repeat(48));
+        let t0 = std::time::Instant::now();
+        assert!(matches!(redos.validate(&evil), Err(Error::Validation(_))));
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "linear regex validation must never backtrack exponentially"
+        );
         Ok(())
     }
 }

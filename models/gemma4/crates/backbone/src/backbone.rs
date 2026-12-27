@@ -1948,8 +1948,10 @@ impl<B: Gemma4Backend> Gemma4Backbone<B> {
             self.kernels
                 .mask_logits(batch, logits_buf.view(), mask.view(), params)?;
             batch.barrier()?;
-            params.softcap = 0.0;
             if sampling.temperature <= 0.0 {
+                // Skip softcapping for greedy top-1 so distinct BF16 logits never collapse
+                // into the same bin under tanh saturation.
+                params.softcap = 0.0;
                 params.top_k = 1;
                 params.inv_temp = 1.0;
             }

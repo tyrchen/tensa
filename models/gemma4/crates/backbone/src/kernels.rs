@@ -1830,8 +1830,9 @@ impl<B: Gemma4Backend> Gemma4Kernels<B> {
         batch.dispatch_threadgroups((1, q_groups, params.n_heads as usize), (32, 4, 1))
     }
 
-    /// Softcaps BF16 logits in place, then excludes denied IDs from the histogram.
-    /// Pass zero softcap to the subsequent sampler. The caller must supply a nonempty allow set.
+    /// Marks denied token IDs as BF16 NaN so the subsequent histogram sampler excludes them,
+    /// leaving allowed BF16 logits untouched for exact greedy ordering and f32 softcapping.
+    /// The caller must supply a nonempty allow set.
     /// # Errors
     /// Rejects undersized views or dispatch failures.
     pub fn mask_logits(

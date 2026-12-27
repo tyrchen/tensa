@@ -21,7 +21,7 @@ pub use prompt::{
 pub use tensa_gemma4_backbone::{
     BaseQuantMode, Gemma4Backbone, Gemma4Backend, Gemma4ModelConfig, LoadOptions,
 };
-pub use tensa_guidance::{GuidanceError, ResponseFormat};
+pub use tensa_guidance::{CompiledGrammar, GuidanceError, ResponseFormat};
 
 #[cfg(all(target_os = "macos", not(feature = "cuda")))]
 /// Default platform GPU backend on Apple Silicon.

@@ -384,7 +384,35 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
         P: FnMut(GenerationProgress),
     {
         let grammar = self.prepare_format(&prompt, options)?;
-        self.generate_inner(prompt, &options.sampling, grammar, on_delta, on_progress)
+        self.generate_with_grammar(prompt, &options.sampling, grammar, on_delta, on_progress)
+    }
+
+    /// Generates using a grammar precompiled by [`Self::prepare_format`].
+    ///
+    /// Prefer this in streaming servers so compilation happens once before sending headers
+    /// without re-querying or racing the template cache.
+    ///
+    /// # Errors
+    /// Returns [`Error::Length`] without a partial delta on incomplete truncation, or a
+    /// validation, cancellation, guidance, callback or backend error.
+    pub fn generate_with_grammar<F, P>(
+        &self,
+        prompt: PreparedPrompt,
+        options: &GenerationOptions,
+        grammar: Option<Arc<dyn CompiledGrammar>>,
+        on_delta: F,
+        on_progress: P,
+    ) -> Result<GenerationResult>
+    where
+        F: FnMut(StreamDelta) -> Result<()>,
+        P: FnMut(GenerationProgress),
+    {
+        if grammar.is_some() && (prompt.has_channels || !options.stop_sequences.is_empty()) {
+            return Err(Error::InvalidInput(
+                "JSON output excludes reasoning, tools and stop strings".into(),
+            ));
+        }
+        self.generate_inner(prompt, options, grammar, on_delta, on_progress)
     }
 
     #[allow(clippy::too_many_lines, clippy::cast_possible_truncation)]
@@ -491,10 +519,29 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
         if let (Some(grammar), Some(driver)) = (grammar, constraint.as_mut()) {
             let mut ids = Vec::new();
             let mut first = None;
+            let mut finish_reason = "stop";
             loop {
                 check_cancelled(&cancel)?;
                 if ids.len() == options.max_tokens {
+                    let next_extensible = match driver.next_mask()? {
+                        Mask::Stop => break,
+                        Mask::Free => true,
+                        Mask::Allow(words) => words.iter().enumerate().any(|(wi, &w)| {
+                            let mut bits = w;
+                            while bits != 0 {
+                                let tok = (wi as u32) * 32 + bits.trailing_zeros();
+                                if !is_eos(tok, eos_ids) {
+                                    return true;
+                                }
+                                bits &= bits - 1;
+                            }
+                            false
+                        }),
+                    };
                     if driver.accepting()? {
+                        if next_extensible {
+                            finish_reason = "length";
+                        }
                         break;
                     }
                     return Err(Error::Length {
@@ -526,12 +573,20 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
                 driver.commit(id)?;
                 ids.push(id);
                 let ttft_secs = first_at.duration_since(started).as_secs_f64();
+                let decode_elapsed = now.duration_since(first_at).as_secs_f64();
                 on_progress(GenerationProgress {
                     generated_tokens: ids.len(),
                     ttft_secs,
-                    prefill_tps: suffix_ids.len() as f64 / ttft_secs.max(f64::EPSILON),
-                    live_decode_tps: ids.len().saturating_sub(1) as f64
-                        / now.duration_since(first_at).as_secs_f64().max(f64::EPSILON),
+                    prefill_tps: if ttft_secs > 0.0 {
+                        suffix_ids.len() as f64 / ttft_secs
+                    } else {
+                        0.0
+                    },
+                    live_decode_tps: if ids.len() > 1 && decode_elapsed > 0.0 {
+                        ids.len().saturating_sub(1) as f64 / decode_elapsed
+                    } else {
+                        0.0
+                    },
                 });
             }
             if !driver.accepting()? {
@@ -554,7 +609,7 @@ impl<B: Gemma4Backend> Gemma4ChatModel<B> {
                 generated_tokens: ids.len(),
                 ttft_secs: first_at.duration_since(started).as_secs_f64(),
                 decode_secs: first_at.elapsed().as_secs_f64(),
-                finish_reason: "stop".into(),
+                finish_reason: finish_reason.into(),
                 matched_stop: None,
             });
         }

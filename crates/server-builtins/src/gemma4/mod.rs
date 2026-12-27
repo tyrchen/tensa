@@ -90,6 +90,17 @@ impl Gemma4ApiError {
         }
     }
 
+    /// `422 Unprocessable Entity`.
+    #[must_use]
+    pub fn unprocessable_entity(msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            kind: "length_limit_exceeded",
+            message: msg.into(),
+            retry_after_secs: None,
+        }
+    }
+
     /// `429 Too Many Requests`.
     #[must_use]
     pub fn overloaded(msg: impl Into<String>) -> Self {
@@ -167,8 +178,8 @@ fn map_gemma_err(err: Gemma4Error) -> Gemma4ApiError {
             GuidanceError::InvalidSchema(_)
             | GuidanceError::Unsupported(_)
             | GuidanceError::Limit(_),
-        )
-        | Gemma4Error::Length { .. } => Gemma4ApiError::bad_request(err.to_string()),
+        ) => Gemma4ApiError::bad_request(err.to_string()),
+        Gemma4Error::Length { .. } => Gemma4ApiError::unprocessable_entity(err.to_string()),
         Gemma4Error::Guidance(_) => Gemma4ApiError::internal(err.to_string()),
         Gemma4Error::InvalidInput(msg) => Gemma4ApiError::bad_request(msg),
         Gemma4Error::Cancelled => Gemma4ApiError::service_unavailable("request cancelled", 1),
@@ -625,15 +636,15 @@ impl Gemma4Executor for OnDemandGemma4Executor {
                         .prepare_chat(&messages, &tools, enable_thinking)
                         .and_then(|prompt| {
                             let prompt = prompt.with_controls(input.cancel, input.seed);
-                            model.prepare_format(&prompt, &options)?;
-                            Ok(prompt)
+                            let grammar = model.prepare_format(&prompt, &options)?;
+                            Ok((prompt, grammar))
                         });
                     (lease, res, options)
                 }
             })
             .await
             .map_err(|err| Gemma4ApiError::internal(format!("prompt prep task panicked: {err}")))?;
-            let prepared = prepared.map_err(map_gemma_err)?;
+            let (prepared, grammar) = prepared.map_err(map_gemma_err)?;
 
             let (tx, rx) = mpsc::channel(STREAM_CHANNEL_CAP);
             let metrics = Arc::clone(&self.metrics);
@@ -643,9 +654,10 @@ impl Gemma4Executor for OnDemandGemma4Executor {
                 let _lease = lease;
                 let tx_delta = tx.clone();
                 let tx_progress = tx.clone();
-                let res = model.generate_formatted(
+                let res = model.generate_with_grammar(
                     prepared,
-                    &options,
+                    &options.sampling,
+                    grammar,
                     move |delta| {
                         tx_delta
                             .blocking_send(Gemma4StreamEvent::Delta(delta))
