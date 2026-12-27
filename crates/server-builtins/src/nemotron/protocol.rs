@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use std::{
+    collections::VecDeque,
     convert::Infallible,
     sync::{
         Arc,
@@ -30,18 +31,41 @@ use tensa_nemotron::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+pub use super::anthropic::{
+    AnthropicCountTokensRequest, AnthropicMessagesRequest, handle_anthropic_count_tokens,
+    handle_anthropic_messages,
+};
 use super::{
     NemotronApiError, NemotronAppState, NemotronChatInput, NemotronCompletionInput,
     NemotronMetrics, NemotronStreamEvent,
 };
 
-const MAX_TOKENS_LIMIT: usize = 65_536;
+pub(super) const MAX_TOKENS_LIMIT: usize = 65_536;
 
 /// RAII cancellation & in-flight metrics guard dropped when an HTTP request or SSE stream closes.
-struct StreamLifecycleGuard {
+pub(super) struct StreamLifecycleGuard {
     cancel: Arc<AtomicBool>,
     metrics: Arc<NemotronMetrics>,
     completed: bool,
+}
+
+impl StreamLifecycleGuard {
+    pub(super) fn new(cancel: Arc<AtomicBool>, metrics: Arc<NemotronMetrics>) -> Self {
+        Self {
+            cancel,
+            metrics,
+            completed: false,
+        }
+    }
+
+    pub(super) fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+
+    pub(super) fn mark_failed(&mut self) {
+        self.completed = true;
+        self.metrics.record_failure();
+    }
 }
 
 impl Drop for StreamLifecycleGuard {
@@ -54,13 +78,23 @@ impl Drop for StreamLifecycleGuard {
     }
 }
 
+pub(super) fn check_shutdown(state: &NemotronAppState) -> Result<(), NemotronApiError> {
+    if *state.shutdown.subscribe().borrow() {
+        return Err(NemotronApiError::service_unavailable(
+            "server shutting down",
+            1,
+        ));
+    }
+    Ok(())
+}
+
 fn unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-fn session_from_headers(headers: &HeaderMap) -> NemotronSessionId {
+pub(super) fn session_from_headers(headers: &HeaderMap) -> NemotronSessionId {
     headers
         .get("x-tensa-session-id")
         .and_then(|v| v.to_str().ok())
@@ -72,7 +106,7 @@ fn session_from_headers(headers: &HeaderMap) -> NemotronSessionId {
         )
 }
 
-fn keep_alive_from_headers(headers: &HeaderMap) -> Option<Duration> {
+pub(super) fn keep_alive_from_headers(headers: &HeaderMap) -> Option<Duration> {
     headers
         .get("x-tensa-keep-alive")
         .and_then(|v| v.to_str().ok())
@@ -89,16 +123,6 @@ fn openai_finish_reason(r: FinishReason) -> &'static str {
     }
 }
 
-fn anthropic_stop_reason(r: FinishReason) -> &'static str {
-    match r {
-        FinishReason::Stop => "end_turn",
-        FinishReason::StopSequence => "stop_sequence",
-        FinishReason::ToolCalls => "tool_use",
-        FinishReason::Length | FinishReason::RepetitionLoop => "max_tokens",
-        FinishReason::Cancelled | _ => "end_turn",
-    }
-}
-
 fn parse_stop_field(stop: Option<Value>) -> Vec<String> {
     match stop {
         Some(Value::String(s)) if !s.is_empty() => vec![s],
@@ -111,7 +135,7 @@ fn parse_stop_field(stop: Option<Value>) -> Vec<String> {
     }
 }
 
-fn extract_text_content(v: &Value) -> String {
+pub(super) fn extract_text_content(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
         Value::Array(parts) => parts
@@ -297,12 +321,7 @@ pub async fn handle_chat_completions(
     headers: HeaderMap,
     req: OpenAiChatRequest,
 ) -> Result<Response, NemotronApiError> {
-    if *state.shutdown.subscribe().borrow() {
-        return Err(NemotronApiError::service_unavailable(
-            "server shutting down",
-            1,
-        ));
-    }
+    check_shutdown(&state)?;
     let messages = parse_openai_messages(&req.messages)?;
     let tools = parse_openai_tools(&req.tools);
     let max_tokens = req
@@ -350,17 +369,21 @@ pub async fn handle_chat_completions(
     state.metrics.inc_in_flight();
 
     if !req.stream {
-        let mut guard = StreamLifecycleGuard {
-            cancel: Arc::clone(&cancel),
-            metrics: Arc::clone(&state.metrics),
-            completed: false,
-        };
-        let res = state
+        let mut guard = StreamLifecycleGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics));
+        let res = match state
             .executor
             .generate_chat(input, Arc::clone(&cancel))
             .await
-            .inspect_err(|_| state.metrics.record_failure())?;
-        guard.completed = true;
+        {
+            Ok(res) => {
+                guard.mark_completed();
+                res
+            }
+            Err(err) => {
+                guard.mark_failed();
+                return Err(err);
+            }
+        };
         return Ok(build_openai_chat_json(&model_name, &res).into_response());
     }
 
@@ -372,11 +395,7 @@ pub async fn handle_chat_completions(
             state.metrics.record_failure();
             state.metrics.dec_in_flight();
         })?;
-    let guard = StreamLifecycleGuard {
-        cancel,
-        metrics: Arc::clone(&state.metrics),
-        completed: false,
-    };
+    let guard = StreamLifecycleGuard::new(cancel, Arc::clone(&state.metrics));
     Ok(build_openai_chat_sse(model_name, rx, guard).into_response())
 }
 
@@ -435,6 +454,7 @@ fn build_openai_chat_sse(
         model: String,
         rx: mpsc::Receiver<NemotronStreamEvent>,
         guard: StreamLifecycleGuard,
+        pending: VecDeque<Event>,
         tool_idx: usize,
         finished: bool,
     }
@@ -444,79 +464,180 @@ fn build_openai_chat_sse(
         model,
         rx,
         guard,
+        pending: VecDeque::new(),
         tool_idx: 0,
         finished: false,
     };
     let s = stream::unfold(st, |mut st| async move {
-        if st.finished {
-            return None;
+        loop {
+            if let Some(ev) = st.pending.pop_front() {
+                return Some((Ok(ev), st));
+            }
+            if st.finished {
+                return None;
+            }
+            match st.rx.recv().await {
+                Some(NemotronStreamEvent::Delta(delta)) => {
+                    let delta_obj = match delta {
+                        StreamDelta::Reasoning(r) => json!({ "reasoning_content": r }),
+                        StreamDelta::Text(t) => json!({ "content": t }),
+                        StreamDelta::ToolCall(tc) => {
+                            let idx = st.tool_idx;
+                            st.tool_idx += 1;
+                            let args_str = serde_json::to_string(&tc.arguments)
+                                .unwrap_or_else(|_| "{}".to_owned());
+                            json!({
+                                "tool_calls": [{
+                                    "index": idx,
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": { "name": tc.name, "arguments": args_str }
+                                }]
+                            })
+                        }
+                        _ => json!({}),
+                    };
+                    let chunk = json!({
+                        "id": st.id,
+                        "object": "chat.completion.chunk",
+                        "created": st.created,
+                        "model": st.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": delta_obj,
+                            "finish_reason": Value::Null,
+                        }]
+                    });
+                    st.pending
+                        .push_back(Event::default().data(chunk.to_string()));
+                }
+                Some(NemotronStreamEvent::Done(done)) => {
+                    st.guard.mark_completed();
+                    st.finished = true;
+                    let chunk = json!({
+                        "id": st.id,
+                        "object": "chat.completion.chunk",
+                        "created": st.created,
+                        "model": st.model,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": openai_finish_reason(done.finish_reason),
+                        }],
+                        "usage": {
+                            "prompt_tokens": done.prompt_tokens,
+                            "completion_tokens": done.completion_tokens,
+                            "total_tokens": done.prompt_tokens + done.completion_tokens,
+                            "prompt_tokens_details": { "cached_tokens": done.cached_prompt_tokens }
+                        }
+                    });
+                    st.pending
+                        .push_back(Event::default().data(chunk.to_string()));
+                    st.pending.push_back(Event::default().data("[DONE]"));
+                }
+                Some(NemotronStreamEvent::Error(err)) => {
+                    st.guard.mark_failed();
+                    st.finished = true;
+                    let payload = json!({ "error": { "type": err.kind, "message": err.message } });
+                    st.pending
+                        .push_back(Event::default().data(payload.to_string()));
+                }
+                None => {
+                    st.guard.mark_completed();
+                    st.finished = true;
+                    st.pending.push_back(Event::default().data("[DONE]"));
+                }
+            }
         }
-        match st.rx.recv().await {
-            Some(NemotronStreamEvent::Delta(delta)) => {
-                let delta_obj = match delta {
-                    StreamDelta::Reasoning(r) => json!({ "reasoning_content": r }),
-                    StreamDelta::Text(t) => json!({ "content": t }),
-                    StreamDelta::ToolCall(tc) => {
-                        let idx = st.tool_idx;
-                        st.tool_idx += 1;
-                        let args_str = serde_json::to_string(&tc.arguments)
-                            .unwrap_or_else(|_| "{}".to_owned());
-                        json!({
-                            "tool_calls": [{
-                                "index": idx,
-                                "id": tc.id,
-                                "type": "function",
-                                "function": { "name": tc.name, "arguments": args_str }
-                            }]
-                        })
-                    }
-                    _ => json!({}),
-                };
-                let chunk = json!({
-                    "id": st.id,
-                    "object": "chat.completion.chunk",
-                    "created": st.created,
-                    "model": st.model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": delta_obj,
-                        "finish_reason": Value::Null,
-                    }]
-                });
-                Some((Ok(Event::default().data(chunk.to_string())), st))
+    });
+    Sse::new(s).keep_alive(KeepAlive::default())
+}
+
+fn build_openai_completion_sse(
+    model: String,
+    rx: mpsc::Receiver<NemotronStreamEvent>,
+    guard: StreamLifecycleGuard,
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
+    let id = format!("cmpl-{}", Uuid::new_v4().simple());
+    let created = unix_secs();
+    struct CmplSseState {
+        id: String,
+        created: u64,
+        model: String,
+        rx: mpsc::Receiver<NemotronStreamEvent>,
+        guard: StreamLifecycleGuard,
+        pending: VecDeque<Event>,
+        finished: bool,
+    }
+    let st = CmplSseState {
+        id,
+        created,
+        model,
+        rx,
+        guard,
+        pending: VecDeque::new(),
+        finished: false,
+    };
+    let s = stream::unfold(st, |mut st| async move {
+        loop {
+            if let Some(ev) = st.pending.pop_front() {
+                return Some((Ok(ev), st));
             }
-            Some(NemotronStreamEvent::Done(done)) => {
-                st.guard.completed = true;
-                st.finished = true;
-                let chunk = json!({
-                    "id": st.id,
-                    "object": "chat.completion.chunk",
-                    "created": st.created,
-                    "model": st.model,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": openai_finish_reason(done.finish_reason),
-                    }],
-                    "usage": {
-                        "prompt_tokens": done.prompt_tokens,
-                        "completion_tokens": done.completion_tokens,
-                        "total_tokens": done.prompt_tokens + done.completion_tokens,
-                        "prompt_tokens_details": { "cached_tokens": done.cached_prompt_tokens }
-                    }
-                });
-                Some((Ok(Event::default().data(chunk.to_string())), st))
+            if st.finished {
+                return None;
             }
-            Some(NemotronStreamEvent::Error(err)) => {
-                st.guard.completed = true;
-                st.guard.metrics.record_failure();
-                st.finished = true;
-                let payload = json!({ "error": { "type": err.kind, "message": err.message } });
-                Some((Ok(Event::default().data(payload.to_string())), st))
-            }
-            None => {
-                st.finished = true;
-                Some((Ok(Event::default().data("[DONE]")), st))
+            match st.rx.recv().await {
+                Some(NemotronStreamEvent::Delta(StreamDelta::Text(t))) => {
+                    let chunk = json!({
+                        "id": st.id,
+                        "object": "text_completion",
+                        "created": st.created,
+                        "model": st.model,
+                        "choices": [{
+                            "text": t,
+                            "index": 0,
+                            "finish_reason": Value::Null,
+                        }]
+                    });
+                    st.pending
+                        .push_back(Event::default().data(chunk.to_string()));
+                }
+                Some(NemotronStreamEvent::Delta(_)) => {}
+                Some(NemotronStreamEvent::Done(done)) => {
+                    st.guard.mark_completed();
+                    st.finished = true;
+                    let chunk = json!({
+                        "id": st.id,
+                        "object": "text_completion",
+                        "created": st.created,
+                        "model": st.model,
+                        "choices": [{
+                            "text": "",
+                            "index": 0,
+                            "finish_reason": openai_finish_reason(done.finish_reason),
+                        }],
+                        "usage": {
+                            "prompt_tokens": done.prompt_tokens,
+                            "completion_tokens": done.completion_tokens,
+                            "total_tokens": done.prompt_tokens + done.completion_tokens,
+                        }
+                    });
+                    st.pending
+                        .push_back(Event::default().data(chunk.to_string()));
+                    st.pending.push_back(Event::default().data("[DONE]"));
+                }
+                Some(NemotronStreamEvent::Error(err)) => {
+                    st.guard.mark_failed();
+                    st.finished = true;
+                    let payload = json!({ "error": { "type": err.kind, "message": err.message } });
+                    st.pending
+                        .push_back(Event::default().data(payload.to_string()));
+                }
+                None => {
+                    st.guard.mark_completed();
+                    st.finished = true;
+                    st.pending.push_back(Event::default().data("[DONE]"));
+                }
             }
         }
     });
@@ -557,6 +678,7 @@ pub async fn handle_completions(
     headers: HeaderMap,
     req: OpenAiCompletionRequest,
 ) -> Result<Response, NemotronApiError> {
+    check_shutdown(&state)?;
     let prompt = match req.prompt {
         Value::String(s) => s,
         Value::Array(arr) if !arr.is_empty() => arr[0]
@@ -593,17 +715,17 @@ pub async fn handle_completions(
     state.metrics.inc_in_flight();
 
     if !req.stream {
-        let mut guard = StreamLifecycleGuard {
-            cancel: Arc::clone(&cancel),
-            metrics: Arc::clone(&state.metrics),
-            completed: false,
+        let mut guard = StreamLifecycleGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics));
+        let res = match state.executor.generate_completion(input, cancel).await {
+            Ok(res) => {
+                guard.mark_completed();
+                res
+            }
+            Err(err) => {
+                guard.mark_failed();
+                return Err(err);
+            }
         };
-        let res = state
-            .executor
-            .generate_completion(input, cancel)
-            .await
-            .inspect_err(|_| state.metrics.record_failure())?;
-        guard.completed = true;
         return Ok(Json(json!({
             "id": format!("cmpl-{}", Uuid::new_v4().simple()),
             "object": "text_completion",
@@ -631,12 +753,8 @@ pub async fn handle_completions(
             state.metrics.record_failure();
             state.metrics.dec_in_flight();
         })?;
-    let guard = StreamLifecycleGuard {
-        cancel,
-        metrics: Arc::clone(&state.metrics),
-        completed: false,
-    };
-    Ok(build_openai_chat_sse(model, rx, guard).into_response())
+    let guard = StreamLifecycleGuard::new(cancel, Arc::clone(&state.metrics));
+    Ok(build_openai_completion_sse(model, rx, guard).into_response())
 }
 
 /// OpenAI `/v1/responses` request subset.
@@ -669,6 +787,7 @@ pub async fn handle_responses(
     headers: HeaderMap,
     req: OpenAiResponsesRequest,
 ) -> Result<Response, NemotronApiError> {
+    check_shutdown(&state)?;
     let mut messages = Vec::new();
     if let Some(sys) = req.instructions
         && !sys.is_empty()
@@ -705,17 +824,17 @@ pub async fn handle_responses(
     let model = req.model.unwrap_or_else(|| state.model_id.clone());
     let cancel = Arc::new(AtomicBool::new(false));
     state.metrics.inc_in_flight();
-    let mut guard = StreamLifecycleGuard {
-        cancel: Arc::clone(&cancel),
-        metrics: Arc::clone(&state.metrics),
-        completed: false,
+    let mut guard = StreamLifecycleGuard::new(Arc::clone(&cancel), Arc::clone(&state.metrics));
+    let res = match state.executor.generate_chat(input, cancel).await {
+        Ok(res) => {
+            guard.mark_completed();
+            res
+        }
+        Err(err) => {
+            guard.mark_failed();
+            return Err(err);
+        }
     };
-    let res = state
-        .executor
-        .generate_chat(input, cancel)
-        .await
-        .inspect_err(|_| state.metrics.record_failure())?;
-    guard.completed = true;
 
     let mut output = Vec::new();
     if !res.reasoning.is_empty() {
@@ -753,423 +872,4 @@ pub async fn handle_responses(
         }
     }))
     .into_response())
-}
-
-// ============================================================================
-// Anthropic /v1/messages & /v1/messages/count_tokens
-// ============================================================================
-
-/// Anthropic `/v1/messages` request subset.
-#[derive(Debug, Deserialize)]
-pub struct AnthropicMessagesRequest {
-    /// Requested model ID.
-    pub model: Option<String>,
-    /// Optional system prompt (string or content blocks).
-    pub system: Option<Value>,
-    /// Conversation messages.
-    pub messages: Vec<Value>,
-    /// Optional Anthropic tool declarations.
-    #[serde(default)]
-    pub tools: Vec<Value>,
-    /// Maximum tokens to generate.
-    pub max_tokens: Option<usize>,
-    /// Sampling temperature.
-    pub temperature: Option<f32>,
-    /// Top-P.
-    pub top_p: Option<f32>,
-    /// Top-K.
-    pub top_k: Option<usize>,
-    /// Stop sequences.
-    #[serde(default)]
-    pub stop_sequences: Vec<String>,
-    /// Stream Anthropic SSE events when `true`.
-    #[serde(default)]
-    pub stream: bool,
-    /// Anthropic extended thinking config (`{"type": "enabled" | "disabled"}`).
-    pub thinking: Option<Value>,
-}
-
-fn parse_anthropic_messages(
-    system: Option<&Value>,
-    raw: &[Value],
-) -> Result<Vec<ChatMessage>, NemotronApiError> {
-    let mut out = Vec::new();
-    if let Some(sys) = system {
-        let s = extract_text_content(sys);
-        if !s.is_empty() {
-            out.push(ChatMessage::text(ChatRole::System, s));
-        }
-    }
-    for m in raw {
-        let role = match m.get("role").and_then(Value::as_str) {
-            Some("user") => ChatRole::User,
-            Some("assistant") => ChatRole::Assistant,
-            other => {
-                return Err(NemotronApiError::bad_request(format!(
-                    "unsupported Anthropic role `{other:?}`"
-                )));
-            }
-        };
-        let mut text = String::new();
-        let mut reasoning = None;
-        let mut tool_calls = Vec::new();
-        match m.get("content") {
-            Some(Value::String(s)) => text.push_str(s),
-            Some(Value::Array(blocks)) => {
-                for b in blocks {
-                    match b.get("type").and_then(Value::as_str) {
-                        Some("text") => {
-                            if let Some(t) = b.get("text").and_then(Value::as_str) {
-                                text.push_str(t);
-                            }
-                        }
-                        Some("thinking") => {
-                            if let Some(t) = b.get("thinking").and_then(Value::as_str) {
-                                reasoning = Some(t.to_owned());
-                            }
-                        }
-                        Some("tool_use") => {
-                            let id = b
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("call_0")
-                                .to_owned();
-                            let name = b
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned();
-                            let input = b.get("input").cloned().unwrap_or_else(|| json!({}));
-                            if !name.is_empty() {
-                                tool_calls.push(ToolCallRecord {
-                                    id,
-                                    name,
-                                    arguments: input,
-                                });
-                            }
-                        }
-                        Some("tool_result") => {
-                            let call_id = b
-                                .get("tool_use_id")
-                                .and_then(Value::as_str)
-                                .map(ToOwned::to_owned);
-                            let content = b
-                                .get("content")
-                                .map(extract_text_content)
-                                .unwrap_or_default();
-                            out.push(ChatMessage {
-                                role: ChatRole::Tool,
-                                content,
-                                reasoning_content: None,
-                                tool_calls: Vec::new(),
-                                tool_call_id: call_id,
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            _ => {}
-        }
-        if !text.is_empty() || reasoning.is_some() || !tool_calls.is_empty() {
-            out.push(ChatMessage {
-                role,
-                content: text,
-                reasoning_content: reasoning,
-                tool_calls,
-                tool_call_id: None,
-            });
-        }
-    }
-    if out.is_empty() {
-        return Err(NemotronApiError::bad_request("messages must not be empty"));
-    }
-    Ok(out)
-}
-
-fn parse_anthropic_tools(raw: &[Value]) -> Vec<ToolDefinition> {
-    raw.iter()
-        .filter_map(|t| {
-            let name = t.get("name")?.as_str()?.to_owned();
-            let description = t
-                .get("description")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_owned();
-            let parameters = t
-                .get("input_schema")
-                .cloned()
-                .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            Some(ToolDefinition {
-                name,
-                description,
-                parameters,
-            })
-        })
-        .collect()
-}
-
-fn anthropic_enable_thinking(thinking: Option<&Value>) -> bool {
-    match thinking.and_then(|v| v.get("type")).and_then(Value::as_str) {
-        Some("disabled") => false,
-        Some("enabled") | None => true,
-        _ => true,
-    }
-}
-
-/// Handles `POST /v1/messages` (Anthropic Messages API) for Nemotron-H.
-///
-/// # Errors
-///
-/// Returns [`NemotronApiError`] on invalid payloads, overload, or inference failure.
-pub async fn handle_anthropic_messages(
-    state: NemotronAppState,
-    headers: HeaderMap,
-    req: AnthropicMessagesRequest,
-) -> Result<Response, NemotronApiError> {
-    let messages = parse_anthropic_messages(req.system.as_ref(), &req.messages)?;
-    let tools = parse_anthropic_tools(&req.tools);
-    let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref());
-    let mut sampling = SamplingParams::default();
-    if let Some(t) = req.temperature {
-        sampling.temperature = t;
-    }
-    if let Some(p) = req.top_p {
-        sampling.top_p = p;
-    }
-    if let Some(k) = req.top_k {
-        sampling.top_k = k;
-    }
-    let input = NemotronChatInput {
-        session_id: session_from_headers(&headers),
-        messages,
-        tools,
-        options: GenerationOptions {
-            max_tokens: req.max_tokens.unwrap_or(4096).min(MAX_TOKENS_LIMIT),
-            sampling,
-            enable_thinking,
-            stop_sequences: req.stop_sequences,
-            ..GenerationOptions::default()
-        },
-        keep_alive: keep_alive_from_headers(&headers),
-    };
-    let model = req.model.unwrap_or_else(|| state.model_id.clone());
-    let cancel = Arc::new(AtomicBool::new(false));
-    state.metrics.inc_in_flight();
-
-    if !req.stream {
-        let mut guard = StreamLifecycleGuard {
-            cancel: Arc::clone(&cancel),
-            metrics: Arc::clone(&state.metrics),
-            completed: false,
-        };
-        let res = state
-            .executor
-            .generate_chat(input, cancel)
-            .await
-            .inspect_err(|_| state.metrics.record_failure())?;
-        guard.completed = true;
-        let mut blocks = Vec::new();
-        if !res.reasoning.is_empty() {
-            blocks.push(json!({ "type": "thinking", "thinking": res.reasoning }));
-        }
-        if !res.text.is_empty() || res.tool_calls.is_empty() {
-            blocks.push(json!({ "type": "text", "text": res.text }));
-        }
-        for tc in &res.tool_calls {
-            blocks.push(json!({
-                "type": "tool_use",
-                "id": tc.id,
-                "name": tc.name,
-                "input": tc.arguments
-            }));
-        }
-        return Ok(Json(json!({
-            "id": format!("msg_{}", Uuid::new_v4().simple()),
-            "type": "message",
-            "role": "assistant",
-            "model": model,
-            "content": blocks,
-            "stop_reason": anthropic_stop_reason(res.finish_reason),
-            "stop_sequence": Value::Null,
-            "usage": {
-                "input_tokens": res.prompt_tokens,
-                "output_tokens": res.completion_tokens,
-                "cache_read_input_tokens": res.cached_prompt_tokens
-            }
-        }))
-        .into_response());
-    }
-
-    let rx = state
-        .executor
-        .generate_chat_stream(input, Arc::clone(&cancel))
-        .await
-        .inspect_err(|_| {
-            state.metrics.record_failure();
-            state.metrics.dec_in_flight();
-        })?;
-    let guard = StreamLifecycleGuard {
-        cancel,
-        metrics: Arc::clone(&state.metrics),
-        completed: false,
-    };
-    let msg_id = format!("msg_{}", Uuid::new_v4().simple());
-    struct AnthSse {
-        msg_id: String,
-        model: String,
-        rx: mpsc::Receiver<NemotronStreamEvent>,
-        guard: StreamLifecycleGuard,
-        started: bool,
-        finished: bool,
-        block_idx: usize,
-    }
-    let st = AnthSse {
-        msg_id,
-        model,
-        rx,
-        guard,
-        started: false,
-        finished: false,
-        block_idx: 0,
-    };
-    let s = stream::unfold(st, |mut st| async move {
-        if st.finished {
-            return None;
-        }
-        if !st.started {
-            st.started = true;
-            let payload = json!({
-                "type": "message_start",
-                "message": {
-                    "id": st.msg_id,
-                    "type": "message",
-                    "role": "assistant",
-                    "model": st.model,
-                    "content": [],
-                    "stop_reason": Value::Null,
-                    "usage": { "input_tokens": 0, "output_tokens": 0 }
-                }
-            });
-            return Some((
-                Ok::<Event, Infallible>(
-                    Event::default()
-                        .event("message_start")
-                        .data(payload.to_string()),
-                ),
-                st,
-            ));
-        }
-        match st.rx.recv().await {
-            Some(NemotronStreamEvent::Delta(delta)) => {
-                let idx = st.block_idx;
-                let payload = match delta {
-                    StreamDelta::Reasoning(r) => json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": { "type": "thinking_delta", "thinking": r }
-                    }),
-                    StreamDelta::Text(t) => json!({
-                        "type": "content_block_delta",
-                        "index": idx,
-                        "delta": { "type": "text_delta", "text": t }
-                    }),
-                    StreamDelta::ToolCall(tc) => {
-                        st.block_idx += 1;
-                        json!({
-                            "type": "content_block_start",
-                            "index": st.block_idx,
-                            "content_block": {
-                                "type": "tool_use",
-                                "id": tc.id,
-                                "name": tc.name,
-                                "input": tc.arguments
-                            }
-                        })
-                    }
-                    _ => json!({ "type": "ping" }),
-                };
-                Some((
-                    Ok(Event::default()
-                        .event("content_block_delta")
-                        .data(payload.to_string())),
-                    st,
-                ))
-            }
-            Some(NemotronStreamEvent::Done(done)) => {
-                st.guard.completed = true;
-                st.finished = true;
-                let payload = json!({
-                    "type": "message_delta",
-                    "delta": { "stop_reason": anthropic_stop_reason(done.finish_reason) },
-                    "usage": { "output_tokens": done.completion_tokens }
-                });
-                Some((
-                    Ok(Event::default()
-                        .event("message_delta")
-                        .data(payload.to_string())),
-                    st,
-                ))
-            }
-            Some(NemotronStreamEvent::Error(err)) => {
-                st.guard.completed = true;
-                st.guard.metrics.record_failure();
-                st.finished = true;
-                let payload = json!({ "type": "error", "error": { "type": err.kind, "message": err.message } });
-                Some((
-                    Ok(Event::default().event("error").data(payload.to_string())),
-                    st,
-                ))
-            }
-            None => {
-                st.finished = true;
-                Some((
-                    Ok(Event::default()
-                        .event("message_stop")
-                        .data(json!({"type": "message_stop"}).to_string())),
-                    st,
-                ))
-            }
-        }
-    });
-    Ok(Sse::new(s).keep_alive(KeepAlive::default()).into_response())
-}
-
-/// Anthropic `/v1/messages/count_tokens` request subset.
-#[derive(Debug, Deserialize)]
-pub struct AnthropicCountTokensRequest {
-    /// Optional system prompt.
-    pub system: Option<Value>,
-    /// Messages.
-    pub messages: Vec<Value>,
-    /// Optional tools.
-    #[serde(default)]
-    pub tools: Vec<Value>,
-    /// Optional thinking config.
-    pub thinking: Option<Value>,
-}
-
-/// Handles `POST /v1/messages/count_tokens` for Nemotron-H.
-///
-/// # Errors
-///
-/// Returns [`NemotronApiError`] on invalid payloads or tokenization failure.
-pub async fn handle_anthropic_count_tokens(
-    state: NemotronAppState,
-    headers: HeaderMap,
-    req: AnthropicCountTokensRequest,
-) -> Result<Response, NemotronApiError> {
-    let messages = parse_anthropic_messages(req.system.as_ref(), &req.messages)?;
-    let tools = parse_anthropic_tools(&req.tools);
-    let enable_thinking = anthropic_enable_thinking(req.thinking.as_ref());
-    let count = state
-        .executor
-        .count_chat_tokens(
-            messages,
-            tools,
-            enable_thinking,
-            keep_alive_from_headers(&headers),
-        )
-        .await?;
-    Ok(Json(json!({ "input_tokens": count })).into_response())
 }

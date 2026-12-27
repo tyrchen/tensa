@@ -8,6 +8,7 @@
 //! client-disconnect cancellation, bounded LRU prefix caching, and Prometheus telemetry.
 #![forbid(unsafe_code)]
 
+pub mod anthropic;
 pub mod protocol;
 
 use std::{

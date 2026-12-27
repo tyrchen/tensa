@@ -8,7 +8,7 @@
 use std::{fmt, sync::Arc};
 
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, KernelEncoder, KernelLibrary, Placement,
+    Backend, BackendError, DeviceBuffer, DeviceKind, KernelEncoder, KernelLibrary, Placement,
     Result as CoreResult,
 };
 use tensa_ops::{
@@ -70,6 +70,7 @@ pub struct NemotronOps<B: Backend> {
     f32_to_bf16: B::Kernel,
     bf16_to_f32: B::Kernel,
     dummy_buf: B::Buffer,
+    is_cuda: bool,
 }
 
 impl<B: Backend> fmt::Debug for NemotronOps<B> {
@@ -87,7 +88,9 @@ impl<B: Backend> NemotronOps<B> {
     ///
     /// Propagates missing-kernel or dummy buffer allocation errors.
     pub fn from_library(dev: &B, lib: &B::Library) -> CoreResult<Self> {
-        let has_matrix = dev.caps().has_matrix_units;
+        let caps = dev.caps();
+        let has_matrix = caps.has_matrix_units;
+        let is_cuda = caps.kind == DeviceKind::Cuda;
         Ok(Self {
             quant: SharedQuantOps::from_library(dev, lib)?,
             nvfp: SharedNvfpOps::from_library(dev, lib)?,
@@ -109,6 +112,7 @@ impl<B: Backend> NemotronOps<B> {
             f32_to_bf16: lib.kernel("f32_to_bf16")?,
             bf16_to_f32: lib.kernel("bf16_to_f32")?,
             dummy_buf: dev.alloc_zeroed_buffer(64, Placement::Device)?,
+            is_cuda,
         })
     }
 
@@ -191,6 +195,33 @@ impl<B: Backend> NemotronOps<B> {
             enc.set_bytes(6, &n_u)?;
             enc.set_bytes(7, &has_bias)?;
             enc.dispatch_threadgroups((n.div_ceil(8), 1, 1), (128, 1, 1))
+        } else if self.is_cuda {
+            if let Some(ref nax) = self.bf16_gemm_nax
+                && m >= 64
+                && n >= 64
+            {
+                enc.set_kernel(nax)?;
+                enc.set_buffer(0, x_bf16)?;
+                enc.set_buffer(1, w_bf16)?;
+                enc.set_buffer(2, self.dummy_buf.view())?;
+                enc.set_buffer(3, y_bf16)?;
+                enc.set_bytes(4, &m_u)?;
+                enc.set_bytes(5, &k_u)?;
+                enc.set_bytes(6, &n_u)?;
+                enc.set_bytes(7, &has_bias)?;
+                enc.dispatch_threadgroups((n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1))
+            } else {
+                enc.set_kernel(&self.bf16_gemm)?;
+                enc.set_buffer(0, x_bf16)?;
+                enc.set_buffer(1, w_bf16)?;
+                enc.set_buffer(2, self.dummy_buf.view())?;
+                enc.set_buffer(3, y_bf16)?;
+                enc.set_bytes(4, &m_u)?;
+                enc.set_bytes(5, &k_u)?;
+                enc.set_bytes(6, &n_u)?;
+                enc.set_bytes(7, &has_bias)?;
+                enc.dispatch_threadgroups((n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1))
+            }
         } else if let Some(ref nax) = self.bf16_gemm_nax {
             enc.set_kernel(nax)?;
             enc.set_buffer(0, x_bf16)?;

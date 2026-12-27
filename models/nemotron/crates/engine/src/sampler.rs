@@ -113,10 +113,14 @@ impl TokenSampler {
             ));
         }
 
-        // Apply repetition penalty (standard HuggingFace sign-aware formula).
-        if (self.params.repetition_penalty - 1.0).abs() > 1e-6 {
+        // Apply repetition penalty once per unique token (HuggingFace sign-aware formula).
+        if (self.params.repetition_penalty - 1.0).abs() > 1e-6 && !recent_tokens.is_empty() {
             let pen = self.params.repetition_penalty;
+            let mut seen = std::collections::HashSet::with_capacity(recent_tokens.len());
             for &tok in recent_tokens {
+                if !seen.insert(tok) {
+                    continue;
+                }
                 if let Some(slot) = logits.get_mut(tok as usize) {
                     if *slot < 0.0 {
                         *slot *= pen;
@@ -213,5 +217,27 @@ impl TokenSampler {
         z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
         z ^= z >> 31;
         ((z >> 40) as f32) / ((1u32 << 24) as f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repetition_penalty_applies_once_per_unique_token() {
+        let mut sampler = TokenSampler::new(SamplingParams {
+            temperature: 0.0,
+            repetition_penalty: 2.0,
+            ..SamplingParams::default()
+        })
+        .expect("sampler");
+        let mut logits = vec![4.0, 3.0];
+        // Token 0 appears 5 times; penalty must divide 4.0 once (-> 2.0), NOT by 2^5.
+        let tok = sampler
+            .sample(&mut logits, &[0, 0, 0, 0, 0])
+            .expect("sample");
+        assert_eq!(tok, 1);
+        assert!((logits[0] - 2.0).abs() < 1e-6);
     }
 }

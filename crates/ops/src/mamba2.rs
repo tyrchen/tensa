@@ -21,6 +21,9 @@ pub const MAMBA2_MAX_CHUNK_SIZE: usize = 128;
 /// Maximum `n_state` supported by the TG-SRAM Chunked SSD output kernel.
 pub const MAMBA2_MAX_STATE_SIZE: usize = 256;
 
+/// Maximum `d_head` supported by the TG-SRAM Chunked SSD output kernel.
+pub const MAMBA2_MAX_HEAD_DIM: usize = 256;
+
 /// Uniform parameters for `mamba2_conv1d_silu_bf16`.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -275,6 +278,14 @@ impl<B: Backend> SharedMamba2Ops<B> {
         validate_ssm_common(K, &p)?;
         let h = p.num_heads as usize;
         let dh = p.d_head as usize;
+        if dh > MAMBA2_MAX_HEAD_DIM {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "d_head ({dh}) exceeds MAMBA2_MAX_HEAD_DIM ({MAMBA2_MAX_HEAD_DIM})"
+                ),
+            });
+        }
         let ns = p.n_state as usize;
         check_len(
             K,
@@ -392,6 +403,14 @@ impl<B: Backend> SharedMamba2Ops<B> {
         })?;
         let h = p.num_heads as usize;
         let dh = p.d_head as usize;
+        if dh > MAMBA2_MAX_HEAD_DIM {
+            return Err(BackendError::InvalidArgs {
+                kernel: K,
+                reason: format!(
+                    "d_head ({dh}) exceeds MAMBA2_MAX_HEAD_DIM ({MAMBA2_MAX_HEAD_DIM})"
+                ),
+            });
+        }
 
         check_len(
             K,

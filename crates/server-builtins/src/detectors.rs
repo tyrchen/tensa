@@ -121,9 +121,11 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         Some("qwen4" | "qwen4_moe" | "qwen4_text") => Some(Family::Qwen4),
         Some("qwen2" | "qwen3" | "llama") => Some(Family::CausalLm),
         Some("cosyvoice3") => Some(Family::CosyVoice3),
+        None if name.starts_with("nemotron") || name.starts_with("cascade3") => {
+            Some(Family::Nemotron)
+        }
         _ if name.starts_with("gemma4") => Some(Family::Gemma4),
         _ if name.starts_with("inkling2") => Some(Family::Inkling2),
-        _ if name.starts_with("nemotron") || name.starts_with("cascade3") => Some(Family::Nemotron),
         _ if name.starts_with("qwen4") => Some(Family::Qwen4),
         _ => None,
     }

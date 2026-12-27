@@ -2,7 +2,10 @@
 //! `clade:PLAN-122` Phase 3).
 #![forbid(unsafe_code)]
 
-use tensa_nemotron::{DEFAULT_PREFIX_CACHE_SLOTS, NemotronConfig, NemotronKvPrecision};
+use tensa_nemotron::{
+    DEFAULT_PREFIX_CACHE_SLOTS, NemotronConfig, NemotronKvPrecision, NemotronWeightFormat,
+    detect_weight_format,
+};
 use tensa_runtime::ModelCapability;
 use tensa_server::host::ChatBackendRegistration;
 
@@ -109,7 +112,7 @@ impl Nemotron {
             ctx,
             "nemotron",
             ModelCapability::Chat,
-            estimate_nemotron_bytes(&cfg, effective_ctx, kv_precision),
+            estimate_nemotron_bytes(&self.source.dir, &cfg, effective_ctx, kv_precision),
             loader,
         )?;
         let app = Arc::new(NemotronAppState::on_demand(
@@ -136,19 +139,29 @@ impl Nemotron {
 }
 
 fn estimate_nemotron_bytes(
+    dir: &std::path::Path,
     cfg: &NemotronConfig,
     max_context: usize,
     precision: NemotronKvPrecision,
 ) -> u64 {
     let sched = cfg.schedule();
     let d = cfg.hidden_size as u64;
-    // Approximate quantized vs BF16 bytes per parameter.
-    let bytes_per_param_num: u64 = if let Some(q) = cfg.mlx_quant {
-        if q.bits <= 4 { 1 } else { 2 }
-    } else {
-        4
+    // Detect actual checkpoint weight format (`MLX-Affine` / `ModelOpt NVFP4` / `BF16`) via
+    // `SafetensorsRepo` so ModelOpt NVFP4 checkpoints (~18 GiB) are not over-estimated as BF16.
+    let detected = tensa_core::SafetensorsRepo::open(dir)
+        .ok()
+        .and_then(|repo| detect_weight_format(&repo, cfg, &sched).ok());
+    let (bytes_per_param_num, bytes_per_param_den): (u64, u64) = match detected {
+        Some(NemotronWeightFormat::Nvfp4ModelOpt) => (11, 20),
+        Some(NemotronWeightFormat::MlxAffine { bits, .. }) if bits <= 4 => (11, 20),
+        Some(NemotronWeightFormat::MlxAffine { .. }) => (21, 20),
+        Some(NemotronWeightFormat::Bf16 | _) => (2, 1),
+        None => match cfg.mlx_quant {
+            Some(q) if q.bits <= 4 => (11, 20),
+            Some(_) => (21, 20),
+            None => (2, 1),
+        },
     };
-    let bytes_per_param_den: u64 = 2;
 
     let embed_params =
         (cfg.vocab_size as u64).saturating_mul(d) * if cfg.tie_word_embeddings { 1 } else { 2 };
@@ -173,7 +186,7 @@ fn estimate_nemotron_bytes(
         .saturating_add(mamba_params)
         .saturating_add(moe_params)
         .saturating_add(attn_params);
-    let weight_bytes = total_params.saturating_mul(bytes_per_param_num) / bytes_per_param_den;
+    let weights_bytes = total_params.saturating_mul(bytes_per_param_num) / bytes_per_param_den;
 
     // Fixed Mamba-2 state (~47 MiB for Cascade-3) + 6-layer NoPE KV cache.
     let mamba_state = (sched.num_mamba as u64).saturating_mul(
@@ -188,7 +201,7 @@ fn estimate_nemotron_bytes(
         });
     let kv_bytes = kv_per_tok.saturating_mul(max_context as u64);
     // Add 512 MiB scratch headroom.
-    weight_bytes
+    weights_bytes
         .saturating_add(mamba_state)
         .saturating_add(kv_bytes)
         .saturating_add(512 * 1024 * 1024)

@@ -86,54 +86,83 @@ pub struct GenerationResult {
     pub decode_tok_s: f64,
 }
 
-/// Incremental UTF-8 token decoder preventing replacement-character (`U+FFFD`) corruption across
-/// multi-byte CJK/Emoji BPE token boundaries.
+/// O(1)-amortized incremental UTF-8 token decoder preventing replacement-character (`U+FFFD`)
+/// corruption across multi-byte CJK/Emoji BPE token boundaries while preserving leading-space
+/// context via a single clean anchor token.
 #[derive(Debug)]
 struct IncrementalDecoder {
     tokenizer: Arc<Tokenizer>,
-    tokens: Vec<u32>,
-    emitted_len: usize,
+    anchor: Option<u32>,
+    anchor_text: String,
+    pending: Vec<u32>,
 }
 
 impl IncrementalDecoder {
     fn new(tokenizer: Arc<Tokenizer>) -> Self {
         Self {
             tokenizer,
-            tokens: Vec::new(),
-            emitted_len: 0,
+            anchor: None,
+            anchor_text: String::new(),
+            pending: Vec::new(),
         }
+    }
+
+    fn decode_window(&self) -> Result<String> {
+        let mut window = Vec::with_capacity(self.pending.len() + 1);
+        if let Some(a) = self.anchor {
+            window.push(a);
+        }
+        window.extend_from_slice(&self.pending);
+        self.tokenizer
+            .decode(&window, false)
+            .map_err(|e| NemotronError::Tokenizer(e.to_string()))
     }
 
     fn push(&mut self, token: u32) -> Result<String> {
-        self.tokens.push(token);
-        let full = self
-            .tokenizer
-            .decode(&self.tokens, false)
-            .map_err(|e| NemotronError::Tokenizer(e.to_string()))?;
+        self.pending.push(token);
+        let full = self.decode_window()?;
         if full.ends_with('\u{FFFD}') {
             return Ok(String::new());
         }
-        if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
-            let delta = full[self.emitted_len..].to_owned();
-            self.emitted_len = full.len();
-            Ok(delta)
+        let delta = if let Some(d) = full.strip_prefix(self.anchor_text.as_str()) {
+            d.to_owned()
         } else {
-            Ok(String::new())
+            self.tokenizer
+                .decode(&self.pending, false)
+                .map_err(|e| NemotronError::Tokenizer(e.to_string()))?
+        };
+        let last_tok = self.pending.last().copied();
+        self.pending.clear();
+        if let Some(t) = last_tok {
+            let single = self
+                .tokenizer
+                .decode(&[t], false)
+                .map_err(|e| NemotronError::Tokenizer(e.to_string()))?;
+            if !single.contains('\u{FFFD}') {
+                self.anchor = Some(t);
+                self.anchor_text = single;
+            } else {
+                self.anchor = None;
+                self.anchor_text.clear();
+            }
         }
+        Ok(delta)
     }
 
     fn flush(&mut self) -> Result<String> {
-        let full = self
-            .tokenizer
-            .decode(&self.tokens, false)
-            .map_err(|e| NemotronError::Tokenizer(e.to_string()))?;
-        if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
-            let delta = full[self.emitted_len..].to_owned();
-            self.emitted_len = full.len();
-            Ok(delta)
-        } else {
-            Ok(String::new())
+        if self.pending.is_empty() {
+            return Ok(String::new());
         }
+        let full = self.decode_window()?;
+        let delta = if let Some(d) = full.strip_prefix(self.anchor_text.as_str()) {
+            d.to_owned()
+        } else {
+            self.tokenizer
+                .decode(&self.pending, false)
+                .map_err(|e| NemotronError::Tokenizer(e.to_string()))?
+        };
+        self.pending.clear();
+        Ok(delta)
     }
 }
 

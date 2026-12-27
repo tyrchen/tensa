@@ -142,7 +142,9 @@ kernel void mamba2_ssm_step_f32(
     device float* st = SsmState + (ulong(h) * p.d_head + p_idx) * p.n_state;
 
     float acc = 0.0f;
-    if ((p.n_state & 3u) == 0u && (((ulong)st & 15ul) == 0ul)) {
+    if ((p.n_state & 3u) == 0u
+        && (((ulong)st & 15ul) == 0ul)
+        && (((ulong)(Xbc + b_base) | (ulong)(Xbc + c_base)) & 7ul) == 0ul) {
         uint n4 = p.n_state >> 2;
         device float4* st4 = reinterpret_cast<device float4*>(st);
         for (uint i = lane; i < n4; i += 32u) {
@@ -234,26 +236,32 @@ kernel void mamba2_ssd_chunk_dstate_f32(
 
     // Fast path for n_state <= 128 multiple of 4 (Cascade-3: n_state == 128, d_head == 64):
     // 1 float4 per lane, 4 p_idx sharing 1 B[t_j] load & 1 exp2!
-    if ((p.n_state & 3u) == 0u && p.n_state <= 128u && (((ulong)(ChunkStates + dst_base) & 15ul) == 0ul)) {
+    if ((p.n_state & 3u) == 0u
+        && p.n_state <= 128u
+        && (p.conv_dim & 3u) == 0u
+        && (b_off & 3u) == 0u
+        && (((ulong)Xbc & 7ul) == 0ul)
+        && (((ulong)(ChunkStates + dst_base) & 15ul) == 0ul)) {
         uint n4 = p.n_state >> 2;
         float4 acc0 = float4(0.0f);
         float4 acc1 = float4(0.0f);
         float4 acc2 = float4(0.0f);
         float4 acc3 = float4(0.0f);
         uint x_ch0 = h * p.d_head + p0;
+        bool aligned_x4 = (p_cnt == 4u) && ((x_ch0 & 3u) == 0u);
         const float kLog2E = 1.4426950408889634f;
         for (uint j = 0u; j < len; ++j) {
             uint t = t0 + j;
             ulong th = ulong(t) * p.num_heads + h;
             float decay_dt = exp2((a_end - AcsIn[th]) * kLog2E) * DtIn[th];
             const device bf16_t* x_ptr = Xbc + ulong(t) * p.conv_dim + x_ch0;
-            float4 xv = (p_cnt == 4u)
+            float4 xv = aligned_x4
                 ? bf16x4_to_f32x4(x_ptr)
                 : float4(
                     bf16_to_f32(x_ptr[0]),
                     (p_cnt > 1u) ? bf16_to_f32(x_ptr[1]) : 0.0f,
                     (p_cnt > 2u) ? bf16_to_f32(x_ptr[2]) : 0.0f,
-                    0.0f
+                    (p_cnt > 3u) ? bf16_to_f32(x_ptr[3]) : 0.0f
                 );
             xv *= decay_dt;
             if (lane < n4) {
@@ -383,6 +391,7 @@ kernel void mamba2_ssd_chunk_output_f32(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     bool vec4_n = (p.n_state & 3u) == 0u;
+    bool vec4_b = vec4_n && ((p.conv_dim & 3u) == 0u) && ((b_off & 3u) == 0u) && (((ulong)Xbc & 7ul) == 0ul);
     uint n4 = p.n_state >> 2;
 
     // 1. Vectorized m_shared[b][j] = dot(C[t0+i0+b], B[t0+j]) * exp(acs_b - acs_j) * dt_j
@@ -391,7 +400,7 @@ kernel void mamba2_ssd_chunk_output_f32(
         uint t_j = t0 + j;
         const device bf16_t* b_row = Xbc + ulong(t_j) * p.conv_dim + b_off;
         float dot0 = 0.0f, dot1 = 0.0f, dot2 = 0.0f, dot3 = 0.0f;
-        if (vec4_n) {
+        if (vec4_b) {
             for (uint q = lane; q < n4; q += 32u) {
                 uint n0 = q << 2;
                 float4 bv = bf16x4_to_f32x4(b_row + n0);
@@ -554,7 +563,9 @@ kernel void mamba2_grouped_rmsnorm_gated_bf16(
     ulong y_base = ulong(t) * p.d_inner + g0;
     ulong z_base = ulong(t) * p.in_stride + g0;
 
-    if ((g_size & 3u) == 0u && (((ulong)(YIn + y_base) | (ulong)(Weight + g0)) & 15ul) == 0ul) {
+    if ((g_size & 3u) == 0u
+        && (((ulong)(YIn + y_base) | (ulong)(Weight + g0)) & 15ul) == 0ul
+        && (((ulong)(ProjIn + z_base)) & 7ul) == 0ul) {
         uint g4 = g_size >> 2;
         const device float4* y4 = reinterpret_cast<const device float4*>(YIn + y_base);
         const device float4* w4 = reinterpret_cast<const device float4*>(Weight + g0);

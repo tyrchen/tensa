@@ -303,6 +303,69 @@ async fn nemotron_openai_anthropic_responses_streaming_and_metrics() -> Result<(
     let text = String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await?.to_vec())?;
     assert!(text.contains("reasoning_content"));
     assert!(text.contains("Hello from Cascade-3!"));
+    assert!(
+        text.contains("data: [DONE]"),
+        "missing [DONE] in chat SSE: {text}"
+    );
+
+    // 2b. OpenAI /v1/completions SSE streaming uses text_completion + [DONE]
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/completions")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": "nemotron",
+                "prompt": "Hello",
+                "stream": true
+            })
+            .to_string(),
+        ))?;
+    let resp = router.clone().oneshot(req).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let cmpl_sse = String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await?.to_vec())?;
+    assert!(
+        cmpl_sse.contains("\"object\":\"text_completion\""),
+        "expected text_completion object: {cmpl_sse}"
+    );
+    assert!(cmpl_sse.contains("Hello from Cascade-3!"));
+    assert!(
+        cmpl_sse.contains("data: [DONE]"),
+        "missing [DONE] in completion SSE: {cmpl_sse}"
+    );
+
+    // 2c. Anthropic /v1/messages SSE streaming emits proper block lifecycle & message_stop
+    let req = Request::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            json!({
+                "model": "nemotron",
+                "messages": [{"role": "user", "content": "Stream anth"}],
+                "max_tokens": 128,
+                "stream": true
+            })
+            .to_string(),
+        ))?;
+    let resp = router.clone().oneshot(req).await?;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let anth_sse = String::from_utf8(to_bytes(resp.into_body(), 1 << 20).await?.to_vec())?;
+    for expected in [
+        "event: message_start",
+        "event: content_block_start",
+        "event: content_block_delta",
+        "event: content_block_stop",
+        "event: message_delta",
+        "event: message_stop",
+        "thinking_delta",
+        "text_delta",
+    ] {
+        assert!(
+            anth_sse.contains(expected),
+            "Anthropic SSE missing `{expected}`: {anth_sse}"
+        );
+    }
 
     // 3. Anthropic /v1/messages + /v1/messages/count_tokens
     let req = Request::builder()
@@ -394,7 +457,7 @@ async fn nemotron_tool_call_and_overload_429() -> Result<()> {
         b["type"] == "tool_use" && b["name"] == "get_weather" && b["input"]["city"] == "Tokyo"
     }));
 
-    let (router_ov, _exec2, _dir2) = build_test_router(MockMode::Overloaded)?;
+    let (router_ov, exec2, _dir2) = build_test_router(MockMode::Overloaded)?;
     let req = Request::builder()
         .method("POST")
         .uri("/v1/chat/completions")
@@ -409,6 +472,12 @@ async fn nemotron_tool_call_and_overload_429() -> Result<()> {
     let resp = router_ov.oneshot(req).await?;
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert!(resp.headers().contains_key("retry-after"));
+    let prom = exec2.metrics.render_prometheus();
+    assert!(
+        prom.lines()
+            .any(|l| !l.starts_with('#') && l.contains("cancelled") && l.ends_with(" 0")),
+        "non-streaming error must not double-count cancelled requests: {prom}"
+    );
     Ok(())
 }
 
@@ -427,6 +496,20 @@ fn offline_hf_cache_detects_nemotron_h_checkpoint() -> Result<()> {
     )?;
     fs::write(snap.join("tokenizer.json"), "{}")?;
     fs::write(snap.join("model.safetensors"), "stub")?;
+
+    // Non-hybrid NVIDIA Nemotron-4 checkpoint must NOT be misclassified as Nemotron-H.
+    let legacy = dir
+        .path()
+        .join("models--nvidia--nemotron-4-mini-4b")
+        .join("snapshots")
+        .join("def456");
+    fs::create_dir_all(&legacy)?;
+    fs::write(
+        legacy.join("config.json"),
+        r#"{"model_type":"nemotron","architectures":["NemotronForCausalLM"]}"#,
+    )?;
+    fs::write(legacy.join("tokenizer.json"), "{}")?;
+    fs::write(legacy.join("model.safetensors"), "stub")?;
 
     let specs = hf_cache(dir.path()).discover()?;
     assert_eq!(specs.len(), 1);

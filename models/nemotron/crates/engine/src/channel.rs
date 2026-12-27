@@ -322,12 +322,12 @@ fn strip_single_outer_newlines(s: &str) -> &str {
 }
 
 /// Computes the longest byte length `k < tag.len()` such that `buf` ends with `&tag[..k]`,
-/// guaranteed to fall on a valid UTF-8 char boundary in `buf`.
+/// guaranteed to fall on a valid UTF-8 char boundary in both `buf` and `tag`.
 fn suffix_prefix_overlap(buf: &str, tag: &str) -> usize {
     let max_k = buf.len().min(tag.len().saturating_sub(1));
     for k in (1..=max_k).rev() {
         let start = buf.len() - k;
-        if buf.is_char_boundary(start) && buf[start..] == tag[..k] {
+        if buf.is_char_boundary(start) && tag.is_char_boundary(k) && buf[start..] == tag[..k] {
             return k;
         }
     }
@@ -541,5 +541,19 @@ mod tests {
             let streamed = collect_deltas(enable_thinking, &chunks);
             prop_assert_eq!(streamed, ref_res);
         }
+    }
+
+    #[test]
+    fn stop_sequence_filter_handles_multibyte_utf8_without_panic() {
+        let mut filter = StopSequenceFilter::new(vec!["。".to_owned(), "✅完成".to_owned()]);
+        let mut out = String::new();
+        for ch in ["Hello", " world", "!", "测试", "。", "ignored"] {
+            let (emitted, stopped) = filter.push(ch);
+            out.push_str(&emitted);
+            if stopped {
+                break;
+            }
+        }
+        assert_eq!(out, "Hello world!测试");
     }
 }
