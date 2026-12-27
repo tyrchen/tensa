@@ -42,6 +42,7 @@ fn main() {
     if train_vision {
         include_files.push("vision_f32.metal".to_owned());
         include_files.push("vision_train_f32.metal".to_owned());
+        include_files.push("vision_bf16_train.metal".to_owned());
     }
     if train_audio {
         include_files.push("audio_train.metal".to_owned());

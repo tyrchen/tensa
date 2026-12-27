@@ -1,21 +1,24 @@
-//! Native BF16 NHWC 2D Vision & Diffusion training primitives on CUDA SM80+/SM90+.
+//! Native BF16 NHWC 2D Vision & Diffusion training primitives on CUDA SM80+/SM90+ and Apple
+//! Silicon Metal 3 & Metal 4 NAX.
 //!
-//! [`SharedVisionBf16TrainOps<B>`] binds `vision_bf16_train.cu` alongside hardware `cuBLASLt`
-//! BF16 Tensor Core GEMMs (with fused `CUBLASLT_EPILOGUE_BIAS` + FP32 LoRA gradient accumulation),
-//! Zero-Materialization Implicit GEMM 3×3 convolutions (fwd, bwd `dX`, and bwd `dW`), fused NHWC
-//! `GroupNorm + SiLU` (FP32 stats), and native BF16 FlashAttention-2 (`d32/d64/d128/d256`) with
-//! Split-Q for low-head cross-attention.
+//! [`SharedVisionBf16TrainOps<B>`] binds `vision_bf16_train.cu` / `vision_bf16_train.metal`
+//! alongside hardware `cuBLASLt` / Metal 4 NAX BF16 Tensor Core GEMMs (with fused bias + FP32
+//! LoRA gradient accumulation), Zero-Materialization Implicit GEMM 3×3 convolutions (fwd, bwd
+//! `dX`, and bwd `dW`), fused NHWC `GroupNorm + SiLU` (FP32 stats), and native BF16
+//! FlashAttention-2 (`d32/d64/d128/d256`) with Split-Q for low-head cross-attention.
 #![forbid(unsafe_code)]
 
 #[path = "vision_bf16_train_ext.rs"]
 mod ext;
+#[path = "vision_bf16_train_metal.rs"]
+mod metal_dispatch;
 
 use std::{fmt, sync::OnceLock};
 
 pub use ext::cuda_fp8_train_enabled;
 use tensa_core::{
     Backend, DType, DeviceBuffer, DeviceKind, GemmDescriptor, GemmLayout, KernelEncoder,
-    KernelLibrary, Placement, Result,
+    KernelLibrary, MetalTier, Placement, Result,
 };
 
 use crate::vision::{ChannelModMode, Conv2dSpec, VisionActivation};
@@ -23,8 +26,11 @@ use crate::vision::{ChannelModMode, Conv2dSpec, VisionActivation};
 fn implicit_conv_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("TENSA_CUDA_IMPLICIT_CONV")
-            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        let cuda_ok = std::env::var("TENSA_CUDA_IMPLICIT_CONV")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
+        let metal_ok = std::env::var("TENSA_METAL_IMPLICIT_CONV")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
+        cuda_ok && metal_ok
     })
 }
 
@@ -38,15 +44,15 @@ fn sm90a_kernels_enabled() -> bool {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct Vbf16GemmParams {
-    m: u32,
-    k: u32,
-    n: u32,
-    has_bias: u32,
-    alpha: f32,
-    beta: f32,
-    _pad0: u32,
-    _pad1: u32,
+pub(super) struct Vbf16GemmParams {
+    pub(super) m: u32,
+    pub(super) k: u32,
+    pub(super) n: u32,
+    pub(super) has_bias: u32,
+    pub(super) alpha: f32,
+    pub(super) beta: f32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
 }
 
 #[repr(C)]
@@ -237,9 +243,19 @@ pub(super) struct Vbf16ImplicitConvParams {
 
 /// Cached GPU pipelines for Native BF16 NHWC 2D vision & diffusion training.
 pub struct SharedVisionBf16TrainOps<B: Backend> {
+    is_metal: bool,
     gemm_nt_acc: B::Kernel,
     gemm_nn_acc: B::Kernel,
     gemm_tn_f32_acc: B::Kernel,
+    pub(super) gemm_nt_nax: Option<B::Kernel>,
+    pub(super) gemm_nt_nax_bm64: Option<B::Kernel>,
+    pub(super) gemm_nt_tiled: Option<B::Kernel>,
+    pub(super) gemm_nn_nax: Option<B::Kernel>,
+    pub(super) gemm_nn_nax_bm64: Option<B::Kernel>,
+    pub(super) gemm_nn_tiled: Option<B::Kernel>,
+    pub(super) gemm_tn_f32_nax: Option<B::Kernel>,
+    pub(super) gemm_tn_f32_nax_bm64: Option<B::Kernel>,
+    pub(super) gemm_tn_f32_tiled: Option<B::Kernel>,
     im2col_vec8: B::Kernel,
     im2col_scalar: B::Kernel,
     col2im_vec8: B::Kernel,
@@ -334,9 +350,41 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
     ///
     /// Returns [`BackendError`] if any required kernel is missing or dummy buffer allocation fails.
     pub fn from_library(dev: &B, lib: &B::Library) -> Result<Self> {
-        let is_cuda_tc = dev.caps().kind == DeviceKind::Cuda && dev.caps().has_matrix_units;
-        let opt = |name: &str| -> Option<B::Kernel> {
+        let caps = dev.caps();
+        let is_cuda_tc = caps.kind == DeviceKind::Cuda && caps.has_matrix_units;
+        let is_metal = caps.kind == DeviceKind::Metal;
+        let is_metal3_plus = is_metal && caps.metal_tier.is_some_and(|t| t >= MetalTier::Metal3);
+        let is_metal_nax = is_metal && caps.has_matrix_units;
+        let opt_cuda = |name: &str| -> Option<B::Kernel> {
             if is_cuda_tc {
+                lib.kernel(name).ok()
+            } else {
+                None
+            }
+        };
+        let opt_fa2 = |name: &str| -> Option<B::Kernel> {
+            if is_cuda_tc || is_metal3_plus {
+                lib.kernel(name).ok()
+            } else {
+                None
+            }
+        };
+        let opt_implicit = |name: &str| -> Option<B::Kernel> {
+            if is_cuda_tc || is_metal_nax {
+                lib.kernel(name).ok()
+            } else {
+                None
+            }
+        };
+        let opt_metal_nax = |name: &str| -> Option<B::Kernel> {
+            if is_metal_nax {
+                lib.kernel(name).ok()
+            } else {
+                None
+            }
+        };
+        let opt_metal3 = |name: &str| -> Option<B::Kernel> {
+            if is_metal3_plus {
                 lib.kernel(name).ok()
             } else {
                 None
@@ -350,9 +398,19 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             }
         };
         Ok(Self {
+            is_metal,
             gemm_nt_acc: lib.kernel("vbf16_gemm_nt_acc")?,
             gemm_nn_acc: lib.kernel("vbf16_gemm_nn_acc")?,
             gemm_tn_f32_acc: lib.kernel("vbf16_gemm_tn_f32_acc")?,
+            gemm_nt_nax: opt_metal_nax("vbf16_gemm_nt_nax"),
+            gemm_nt_nax_bm64: opt_metal_nax("vbf16_gemm_nt_nax_bm64"),
+            gemm_nt_tiled: opt_metal3("vbf16_gemm_nt_tiled"),
+            gemm_nn_nax: opt_metal_nax("vbf16_gemm_nn_nax"),
+            gemm_nn_nax_bm64: opt_metal_nax("vbf16_gemm_nn_nax_bm64"),
+            gemm_nn_tiled: opt_metal3("vbf16_gemm_nn_tiled"),
+            gemm_tn_f32_nax: opt_metal_nax("vbf16_gemm_tn_f32_nax"),
+            gemm_tn_f32_nax_bm64: opt_metal_nax("vbf16_gemm_tn_f32_nax_bm64"),
+            gemm_tn_f32_tiled: opt_metal3("vbf16_gemm_tn_f32_tiled"),
             im2col_vec8: lib.kernel("vbf16_im2col_nhwc_vec8")?,
             im2col_scalar: lib.kernel("vbf16_im2col_nhwc_scalar")?,
             col2im_vec8: lib.kernel("vbf16_col2im_nhwc_vec8")?,
@@ -396,25 +454,27 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             sdpa_fwd_fallback: lib.kernel("vbf16_mha_sdpa_fwd_fallback")?,
             sdpa_bwd_dq_fallback: lib.kernel("vbf16_mha_sdpa_bwd_dq_fallback")?,
             sdpa_bwd_dkv_fallback: lib.kernel("vbf16_mha_sdpa_bwd_dkv_fallback")?,
-            fa2_fwd_d32: opt("vbf16_mha_sdpa_fa2_d32_lse"),
-            fa2_fwd_d64: opt("vbf16_mha_sdpa_fa2_d64_lse"),
-            fa2_fwd_d128: opt("vbf16_mha_sdpa_fa2_d128_lse"),
-            fa2_fwd_d256: opt("vbf16_mha_sdpa_fa2_d256_lse"),
-            fa2_bwd_dq_d32: opt("vbf16_mha_sdpa_bwd_dq_d32"),
-            fa2_bwd_dq_d64: opt("vbf16_mha_sdpa_bwd_dq_d64"),
-            fa2_bwd_dq_d128: opt("vbf16_mha_sdpa_bwd_dq_d128"),
-            fa2_bwd_dq_d256: opt("vbf16_mha_sdpa_bwd_dq_d256"),
-            fa2_bwd_dkv_d32: opt("vbf16_mha_sdpa_bwd_dkv_d32"),
-            fa2_bwd_dkv_d64: opt("vbf16_mha_sdpa_bwd_dkv_d64"),
-            fa2_bwd_dkv_d128: opt("vbf16_mha_sdpa_bwd_dkv_d128"),
-            fa2_bwd_dkv_d128_splitq: opt("vbf16_mha_sdpa_bwd_dkv_d128_splitq"),
-            fa2_bwd_dkv_d256: opt("vbf16_mha_sdpa_bwd_dkv_d256"),
-            fa2_bwd_dkv_d256_splitq: opt("vbf16_mha_sdpa_bwd_dkv_d256_splitq"),
-            implicit_conv3x3_fwd: opt("vbf16_conv2d_3x3_s1_nhwc_implicit_fwd"),
-            implicit_conv3x3_bwd_dx: opt("vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dx"),
-            implicit_conv3x3_bwd_dw: opt("vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dw"),
-            implicit_conv3x3_fwd_dual: opt("vbf16_conv2d_3x3_s1_nhwc_implicit_fwd_dual"),
-            implicit_conv3x3_bwd_dx_dual: opt("vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dx_dual"),
+            fa2_fwd_d32: opt_fa2("vbf16_mha_sdpa_fa2_d32_lse"),
+            fa2_fwd_d64: opt_fa2("vbf16_mha_sdpa_fa2_d64_lse"),
+            fa2_fwd_d128: opt_fa2("vbf16_mha_sdpa_fa2_d128_lse"),
+            fa2_fwd_d256: opt_fa2("vbf16_mha_sdpa_fa2_d256_lse"),
+            fa2_bwd_dq_d32: opt_fa2("vbf16_mha_sdpa_bwd_dq_d32"),
+            fa2_bwd_dq_d64: opt_fa2("vbf16_mha_sdpa_bwd_dq_d64"),
+            fa2_bwd_dq_d128: opt_fa2("vbf16_mha_sdpa_bwd_dq_d128"),
+            fa2_bwd_dq_d256: opt_fa2("vbf16_mha_sdpa_bwd_dq_d256"),
+            fa2_bwd_dkv_d32: opt_fa2("vbf16_mha_sdpa_bwd_dkv_d32"),
+            fa2_bwd_dkv_d64: opt_fa2("vbf16_mha_sdpa_bwd_dkv_d64"),
+            fa2_bwd_dkv_d128: opt_fa2("vbf16_mha_sdpa_bwd_dkv_d128"),
+            fa2_bwd_dkv_d128_splitq: opt_fa2("vbf16_mha_sdpa_bwd_dkv_d128_splitq"),
+            fa2_bwd_dkv_d256: opt_fa2("vbf16_mha_sdpa_bwd_dkv_d256"),
+            fa2_bwd_dkv_d256_splitq: opt_fa2("vbf16_mha_sdpa_bwd_dkv_d256_splitq"),
+            implicit_conv3x3_fwd: opt_implicit("vbf16_conv2d_3x3_s1_nhwc_implicit_fwd"),
+            implicit_conv3x3_bwd_dx: opt_implicit("vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dx"),
+            implicit_conv3x3_bwd_dw: opt_implicit("vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dw"),
+            implicit_conv3x3_fwd_dual: opt_implicit("vbf16_conv2d_3x3_s1_nhwc_implicit_fwd_dual"),
+            implicit_conv3x3_bwd_dx_dual: opt_implicit(
+                "vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dx_dual",
+            ),
             implicit_conv3x3_fwd_sm90a: opt_sm90a("vbf16_conv2d_3x3_s1_nhwc_implicit_fwd_sm90a"),
             implicit_conv3x3_fwd_dual_sm90a: opt_sm90a(
                 "vbf16_conv2d_3x3_s1_nhwc_implicit_fwd_dual_sm90a",
@@ -427,13 +487,15 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             ),
             fa3_fwd_d128_sm90a: opt_sm90a("vbf16_fa3_fwd_d128_sm90a"),
             fa3_fwd_d256_sm90a: opt_sm90a("vbf16_fa3_fwd_d256_sm90a"),
-            deform_im2col_3x3_vec2: opt("vbf16_deform_im2col_nhwc_3x3_vec2"),
-            deform_col2im_3x3_dx_sm90: opt("vbf16_deform_col2im_nhwc_3x3_dx_sm90"),
-            reduce_grad_norm_clip: opt("vbf16_reduce_grad_norm_clip"),
-            adamw_ema_sync_dev_ctrl: opt("vbf16_adamw_ema_sync_bf16_dev_ctrl"),
-            amax_reduce: opt("vbf16_amax_reduce"),
-            quantize_fp8: opt("vbf16_quantize_fp8"),
-            zero_u32: lib.kernel("zero_u32")?,
+            deform_im2col_3x3_vec2: opt_fa2("vbf16_deform_im2col_nhwc_3x3_vec2"),
+            deform_col2im_3x3_dx_sm90: opt_cuda("vbf16_deform_col2im_nhwc_3x3_dx_sm90"),
+            reduce_grad_norm_clip: opt_fa2("vbf16_reduce_grad_norm_clip"),
+            adamw_ema_sync_dev_ctrl: opt_fa2("vbf16_adamw_ema_sync_bf16_dev_ctrl"),
+            amax_reduce: opt_cuda("vbf16_amax_reduce"),
+            quantize_fp8: opt_cuda("vbf16_quantize_fp8"),
+            zero_u32: lib
+                .kernel("vbf16_zero_u32")
+                .or_else(|_| lib.kernel("zero_u32"))?,
             dummy_buf: dev.alloc_buffer(64, Placement::Device)?,
         })
     }
@@ -519,6 +581,19 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             _pad0: 0,
             _pad1: 0,
         };
+        if self.try_dispatch_metal_gemm_nt(
+            enc,
+            B::reborrow(a),
+            B::reborrow(b),
+            bias.map(B::reborrow),
+            B::reborrow(c),
+            m,
+            k,
+            n,
+            &params,
+        )? {
+            return Ok(());
+        }
         enc.set_kernel(&self.gemm_nt_acc)?;
         enc.set_buffer(0, a)?;
         enc.set_buffer(1, b)?;
@@ -577,6 +652,18 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             _pad0: 0,
             _pad1: 0,
         };
+        if self.try_dispatch_metal_gemm_nn(
+            enc,
+            B::reborrow(a),
+            B::reborrow(b),
+            B::reborrow(c),
+            m,
+            k,
+            n,
+            &params,
+        )? {
+            return Ok(());
+        }
         enc.set_kernel(&self.gemm_nn_acc)?;
         enc.set_buffer(0, a)?;
         enc.set_buffer(1, b)?;
@@ -634,6 +721,18 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             _pad0: 0,
             _pad1: 0,
         };
+        if self.try_dispatch_metal_gemm_tn_f32(
+            enc,
+            B::reborrow(a),
+            B::reborrow(b),
+            B::reborrow(c_f32),
+            m,
+            k,
+            n,
+            &params,
+        )? {
+            return Ok(());
+        }
         enc.set_kernel(&self.gemm_tn_f32_acc)?;
         enc.set_buffer(0, a)?;
         enc.set_buffer(1, b)?;
@@ -2615,6 +2714,7 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
         let bh = batch * num_heads;
 
         // 1. dQ (and fused delta computation for FA2 d32/d64/d128/d256).
+        let dq_d256_threads = if self.is_metal { 128 } else { 64 };
         let dq_fa2 = if head_dim <= 32 {
             self.fa2_bwd_dq_d32.as_ref().map(|k| (k, 64usize, 128usize))
         } else if head_dim <= 64 {
@@ -2622,7 +2722,9 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
         } else if head_dim <= 128 {
             self.fa2_bwd_dq_d128.as_ref().map(|k| (k, 64, 128))
         } else if head_dim <= 256 {
-            self.fa2_bwd_dq_d256.as_ref().map(|k| (k, 32, 64))
+            self.fa2_bwd_dq_d256
+                .as_ref()
+                .map(|k| (k, 32, dq_d256_threads))
         } else {
             None
         };
@@ -2658,7 +2760,9 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             enc.dispatch_threadgroups((q_len, bh, 1), (128, 1, 1))?;
         }
 
-        // 2. dK & dV (8-warp split-role + Split-Q for small-k_len cross-attention).
+        // 2. dK & dV (8-warp CUDA split-role / 4-simdgroup Metal NAX + Split-Q).
+        let dkv_bk = if self.is_metal { 32 } else { 64 };
+        let dkv_threads = if self.is_metal { 128 } else { 256 };
         let use_split_q = k_len <= 64 && q_len >= 512 && bh <= 32;
         if use_split_q
             && let Some(kern) = if head_dim <= 128 && head_dim > 64 {
@@ -2684,7 +2788,10 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             enc.set_buffer(7, B::reborrow(dv_f32_scratch))?;
             enc.set_bytes(8, &params)?;
             enc.set_bytes(9, &split_q)?;
-            enc.dispatch_threadgroups((split_q as usize, k_len.div_ceil(64), bh), (256, 1, 1))?;
+            enc.dispatch_threadgroups(
+                (split_q as usize, k_len.div_ceil(dkv_bk), bh),
+                (dkv_threads, 1, 1),
+            )?;
             self.add_f32_to_bf16(enc, dk_f32_scratch, dk, kv_elems, 1.0, 0.0)?;
             return self.add_f32_to_bf16(enc, dv_f32_scratch, dv, kv_elems, 1.0, 0.0);
         }
@@ -2711,7 +2818,7 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             enc.set_buffer(6, dk)?;
             enc.set_buffer(7, dv)?;
             enc.set_bytes(8, &params)?;
-            return enc.dispatch_threadgroups((1, k_len.div_ceil(64), bh), (256, 1, 1));
+            return enc.dispatch_threadgroups((1, k_len.div_ceil(dkv_bk), bh), (dkv_threads, 1, 1));
         }
 
         enc.set_kernel(&self.sdpa_bwd_dkv_fallback)?;
@@ -2728,7 +2835,8 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
     }
 }
 
-/// Backend extension optionally loading [`SharedVisionBf16TrainOps`] on SM80+ CUDA GPUs.
+/// Backend extension optionally loading [`SharedVisionBf16TrainOps`] on SM80+ CUDA GPUs and
+/// Apple Silicon Metal 3 / Metal 4 NAX GPUs.
 pub trait VisionBf16TrainBackend: Backend {
     /// Loads [`SharedVisionBf16TrainOps`] when supported by this backend, or `Ok(None)` otherwise.
     ///
@@ -2745,7 +2853,16 @@ impl VisionBf16TrainBackend for tensa_metal::MetalContext {
     fn try_load_vision_bf16_train_ops(
         self: &std::sync::Arc<Self>,
     ) -> Result<Option<SharedVisionBf16TrainOps<Self>>> {
-        Ok(None)
+        let caps = self.caps();
+        let has_metal3 = caps.metal_tier.is_some_and(|t| t >= MetalTier::Metal3);
+        if !has_metal3 && !caps.has_native_bf16 {
+            return Ok(None);
+        }
+        let lib = crate::metal::SharedOpsLibrary::load(std::sync::Arc::clone(self))?;
+        Ok(Some(SharedVisionBf16TrainOps::from_library(
+            self.as_ref(),
+            lib.library(),
+        )?))
     }
 }
 
