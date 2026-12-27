@@ -1,17 +1,15 @@
-//! Hugging Face Hub cache resolution and resumable HTTP Range downloader for
-//! `CohereLabs/cohere-transcribe-2.0-nano` and `CohereLabs/cohere-transcribe-2.0`.
+//! Hugging Face Hub cache resolution and resumable downloader for
+//! `CohereLabs/cohere-transcribe-2.0-nano` and `CohereLabs/cohere-transcribe-2.0`
+//! (`clade:RFC-159`).
 #![allow(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::{
-    collections::BTreeSet,
-    io::Write as _,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 
-use futures_util::StreamExt as _;
-use indicatif::{ProgressBar, ProgressStyle};
-use serde::Deserialize;
+use tensa_hub::{
+    HubOptions, default_hf_cache_dir, download_sharded_model_files,
+    find_cached_snapshot_with_legacy, has_complete_weights, is_complete_exact_files,
+    validate_repo_id,
+};
 
 use crate::engine::EngineError;
 
@@ -22,251 +20,206 @@ const BASE_FILES: [&str; 4] = [
     "alignment_tokenizer/tokenizer.json",
 ];
 
-#[derive(Debug, Deserialize)]
-struct ShardIndex {
-    weight_map: std::collections::HashMap<String, String>,
-}
-
-/// Returns the standard Hugging Face Hub cache directory (`HF_HOME/hub` or
+/// Returns the standard Hugging Face Hub cache directory (`HF_HUB_CACHE` / `HF_HOME/hub` or
 /// `~/.cache/huggingface/hub`).
 #[must_use]
 pub fn hf_hub_cache_dir() -> PathBuf {
-    if let Ok(hf_home) = std::env::var("HF_HOME")
-        && !hf_home.trim().is_empty()
-    {
-        return PathBuf::from(hf_home.trim()).join("hub");
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
-    PathBuf::from(home).join(".cache/huggingface/hub")
+    default_hf_cache_dir()
 }
 
 /// Attempts to locate an already-cached local snapshot for `model_id` without network access.
+///
+/// Preserves read-only compatibility with legacy `models--<org>--<repo>/local` caches while
+/// preferring standard `snapshots/<sha>` layouts.
 #[must_use]
 pub fn find_local_snapshot(model_id: &str) -> Option<PathBuf> {
+    find_local_snapshot_in(model_id, &hf_hub_cache_dir())
+}
+
+#[must_use]
+fn find_local_snapshot_in(model_id: &str, cache_dir: &Path) -> Option<PathBuf> {
     let as_path = Path::new(model_id);
     if as_path.is_dir() && is_complete_snapshot(as_path) {
         return Some(as_path.to_path_buf());
     }
-    let repo_dir = hf_hub_cache_dir().join(format!("models--{}", model_id.replace('/', "--")));
-    let snapshots = repo_dir.join("snapshots");
-    if let Ok(entries) = std::fs::read_dir(snapshots) {
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|x| x.path()))
-            .filter(|p| p.is_dir())
-            .collect();
-        dirs.sort();
-        for dir in dirs.into_iter().rev() {
-            if is_complete_snapshot(&dir) {
-                return Some(dir);
-            }
-        }
-    }
-    let fallback = repo_dir.join("local");
-    if fallback.is_dir() && is_complete_snapshot(&fallback) {
-        return Some(fallback);
-    }
-    None
+    find_cached_snapshot_with_legacy(
+        cache_dir,
+        model_id,
+        "main",
+        &["local"],
+        is_complete_snapshot,
+    )
 }
 
 fn is_complete_snapshot(dir: &Path) -> bool {
-    if !BASE_FILES.iter().all(|f| dir.join(f).is_file()) {
-        return false;
-    }
-    if dir.join("model.safetensors").is_file() {
-        return true;
-    }
-    let idx = dir.join("model.safetensors.index.json");
-    if idx.is_file()
-        && let Ok(text) = std::fs::read_to_string(&idx)
-        && let Ok(parsed) = serde_json::from_str::<ShardIndex>(&text)
-    {
-        return parsed
-            .weight_map
-            .values()
-            .all(|shard| dir.join(shard).is_file());
-    }
-    false
+    is_complete_exact_files(dir, &BASE_FILES) && has_complete_weights(dir)
 }
 
-/// Resolves `model_id` from local disk / Hugging Face cache, or downloads missing files with
-/// resumable HTTP Range requests into `~/.cache/huggingface/hub/models--<org>--<repo>/local`.
+/// Resolves `model_id` from local disk / Hugging Face cache, or downloads missing files into the
+/// unified Hugging Face cache (`snapshots/<sha>/`) via `tensa-hub`.
 ///
 /// # Errors
-/// Returns [`EngineError::Hub`] on network or filesystem failure.
+/// Returns [`EngineError::Hub`] on invalid repo IDs, malformed indexes, or network/filesystem
+/// failures.
 pub async fn ensure_model(model_id: &str, show_progress: bool) -> Result<PathBuf, EngineError> {
-    if let Some(dir) = find_local_snapshot(model_id) {
+    let mut opts = HubOptions::from_env(None, false);
+    opts.show_progress = show_progress;
+    opts.user_agent = format!("cohere-transcribe-rs/{}", env!("CARGO_PKG_VERSION"));
+    ensure_model_with_options(model_id, &opts).await
+}
+
+/// Same as [`ensure_model`], using explicit [`HubOptions`] (for tests or custom cache / endpoint
+/// overrides).
+///
+/// # Errors
+/// Returns [`EngineError::Hub`] on validation, network, or filesystem failures.
+pub async fn ensure_model_with_options(
+    model_id: &str,
+    opts: &HubOptions,
+) -> Result<PathBuf, EngineError> {
+    let cache_dir = opts.resolved_cache_dir();
+    if let Some(dir) = find_local_snapshot_in(model_id, &cache_dir) {
         return Ok(dir);
     }
 
-    let endpoint = std::env::var("HF_ENDPOINT")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "https://huggingface.co".to_owned());
-    let endpoint = endpoint.trim_end_matches('/');
+    validate_repo_id(model_id).map_err(|e| EngineError::Hub(e.to_string()))?;
 
-    let target_dir = hf_hub_cache_dir()
-        .join(format!("models--{}", model_id.replace('/', "--")))
-        .join("local");
-    std::fs::create_dir_all(target_dir.join("alignment_tokenizer"))?;
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
-        .user_agent("cohere-transcribe-rs/0.1")
-        .build()
-        .map_err(|e| EngineError::Hub(format!("failed to build HTTP client: {e}")))?;
-
-    let token = std::env::var("HF_TOKEN")
-        .ok()
-        .filter(|s| !s.trim().is_empty());
-
-    for rel in BASE_FILES {
-        let dest = target_dir.join(rel);
-        if !dest.is_file() {
-            download_file(
-                &client,
-                endpoint,
-                model_id,
-                rel,
-                &dest,
-                token.as_deref(),
-                show_progress,
-            )
-            .await?;
-        }
-    }
-
-    // Check single-file model.safetensors first; fall back to sharded model.safetensors.index.json.
-    let single_dest = target_dir.join("model.safetensors");
-    if !single_dest.is_file() {
-        let idx_dest = target_dir.join("model.safetensors.index.json");
-        let try_single = download_file(
-            &client,
-            endpoint,
-            model_id,
-            "model.safetensors",
-            &single_dest,
-            token.as_deref(),
-            show_progress,
-        )
-        .await;
-
-        if try_single.is_err() {
-            download_file(
-                &client,
-                endpoint,
-                model_id,
-                "model.safetensors.index.json",
-                &idx_dest,
-                token.as_deref(),
-                show_progress,
-            )
-            .await?;
-            let text = std::fs::read_to_string(&idx_dest)?;
-            let parsed: ShardIndex = serde_json::from_str(&text)
-                .map_err(|e| EngineError::Hub(format!("invalid shard index: {e}")))?;
-            let shards: BTreeSet<String> = parsed.weight_map.into_values().collect();
-            for shard in shards {
-                let sdest = target_dir.join(&shard);
-                if !sdest.is_file() {
-                    download_file(
-                        &client,
-                        endpoint,
-                        model_id,
-                        &shard,
-                        &sdest,
-                        token.as_deref(),
-                        show_progress,
-                    )
-                    .await?;
-                }
-            }
-        }
-    }
-
-    Ok(target_dir)
+    let downloaded = download_sharded_model_files(model_id, &BASE_FILES, opts)
+        .await
+        .map_err(|e| EngineError::Hub(e.to_string()))?;
+    Ok(downloaded.model_dir)
 }
 
-async fn download_file(
-    client: &reqwest::Client,
-    endpoint: &str,
-    model_id: &str,
-    rel_path: &str,
-    dest: &Path,
-    token: Option<&str>,
-    show_progress: bool,
-) -> Result<(), EngineError> {
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let part = dest.with_extension(format!(
-        "{}.part",
-        dest.extension().and_then(|e| e.to_str()).unwrap_or("bin")
-    ));
-    let existing = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-
-    let url = format!("{endpoint}/{model_id}/resolve/main/{rel_path}");
-    let mut req = client.get(&url);
-    if let Some(tok) = token {
-        req = req.bearer_auth(tok);
-    }
-    if existing > 0 {
-        req = req.header(reqwest::header::RANGE, format!("bytes={existing}-"));
-    }
-
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| EngineError::Hub(format!("GET {url} failed: {e}")))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(EngineError::Hub(format!(
-            "GET {url} returned HTTP {status}"
-        )));
-    }
-
-    let resumed = status == reqwest::StatusCode::PARTIAL_CONTENT;
-    let content_len = resp.content_length().unwrap_or(0);
-    let total = if resumed {
-        existing + content_len
-    } else {
-        content_len
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::Path,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
     };
 
-    let pb = if show_progress && total > 1_000_000 {
-        let bar = ProgressBar::new(total);
-        if let Ok(style) = ProgressStyle::default_bar()
-            .template("{msg} [{bar:32.cyan/blue}] {bytes}/{total_bytes} ({bytes_per_sec}, {eta})")
-        {
-            bar.set_style(style);
-        }
-        bar.set_message(rel_path.to_owned());
-        if resumed {
-            bar.set_position(existing);
-        }
-        Some(bar)
-    } else {
-        None
-    };
+    use axum::{Router, extract::Path as AxumPath, http::StatusCode, routing::get};
+    use tensa_hub::HubOptions;
+    use tokio::net::TcpListener;
 
-    let mut file = if resumed {
-        std::fs::OpenOptions::new().append(true).open(&part)?
-    } else {
-        std::fs::File::create(&part)?
-    };
+    use super::{ensure_model_with_options, find_local_snapshot_in, is_complete_snapshot};
 
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        let bytes = chunk.map_err(|e| EngineError::Hub(format!("stream error for {url}: {e}")))?;
-        file.write_all(&bytes)?;
-        if let Some(ref bar) = pb {
-            bar.inc(bytes.len() as u64);
+    fn write_base_files(dir: &Path) {
+        std::fs::create_dir_all(dir.join("alignment_tokenizer")).unwrap();
+        for rel in [
+            "config.json",
+            "processor_config.json",
+            "tokenizer.json",
+            "alignment_tokenizer/tokenizer.json",
+        ] {
+            std::fs::write(dir.join(rel), b"{}").unwrap();
         }
     }
-    file.flush()?;
-    drop(file);
-    if let Some(bar) = pb {
-        bar.finish_and_clear();
+
+    #[test]
+    fn test_should_treat_traversal_and_empty_index_snapshots_as_incomplete() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("outside.safetensors"), b"DATA").unwrap();
+
+        let snap = tmp.path().join("snap");
+        write_base_files(&snap);
+        std::fs::write(
+            snap.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"w":"../outside.safetensors"}}"#,
+        )
+        .unwrap();
+        assert!(!is_complete_snapshot(&snap));
+
+        std::fs::write(
+            snap.join("model.safetensors.index.json"),
+            r#"{"weight_map":{}}"#,
+        )
+        .unwrap();
+        assert!(!is_complete_snapshot(&snap));
     }
-    std::fs::rename(&part, dest)?;
-    Ok(())
+
+    #[test]
+    fn test_should_find_legacy_local_cache_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("models--org--cohere").join("local");
+        write_base_files(&legacy);
+        std::fs::write(legacy.join("model.safetensors"), b"ST").unwrap();
+
+        let found = find_local_snapshot_in("org/cohere", tmp.path());
+        assert_eq!(found, Some(legacy));
+    }
+
+    #[tokio::test]
+    async fn test_should_reject_traversal_shard_index_without_writing_or_fetching_shard() {
+        let shard_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&shard_hits);
+
+        let app = Router::new()
+            .route(
+                "/evil/asr/resolve/{rev}/config.json",
+                get(|| async { "{}" }),
+            )
+            .route(
+                "/evil/asr/resolve/{rev}/processor_config.json",
+                get(|| async { "{}" }),
+            )
+            .route(
+                "/evil/asr/resolve/{rev}/tokenizer.json",
+                get(|| async { "{}" }),
+            )
+            .route(
+                "/evil/asr/resolve/{rev}/alignment_tokenizer/tokenizer.json",
+                get(|| async { "{}" }),
+            )
+            .route(
+                "/evil/asr/resolve/{rev}/model.safetensors",
+                get(|| async { (StatusCode::NOT_FOUND, "sharded") }),
+            )
+            .route(
+                "/evil/asr/resolve/{rev}/model.safetensors.index.json",
+                get(|| async { r#"{"weight_map":{"w":"../escaped.safetensors"}}"# }),
+            )
+            .route(
+                "/evil/asr/resolve/{rev}/{*rest}",
+                get(move |AxumPath((_rev, _rest)): AxumPath<(String, String)>| {
+                    let hits = Arc::clone(&hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        "EVIL"
+                    }
+                }),
+            );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_root = tmp.path().join("hub");
+        let mut opts = HubOptions::from_env(Some(format!("http://{addr}")), false);
+        opts.cache_dir = Some(cache_root.clone());
+        opts.show_progress = false;
+
+        let err = ensure_model_with_options("evil/asr", &opts)
+            .await
+            .expect_err("traversal shard index must be rejected");
+        assert!(
+            err.to_string().contains("must be a plain file name"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(shard_hits.load(Ordering::SeqCst), 0);
+        assert!(
+            !cache_root
+                .join("models--evil--asr")
+                .join("snapshots")
+                .join("escaped.safetensors")
+                .exists()
+        );
+
+        server.abort();
+    }
 }

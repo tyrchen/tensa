@@ -33,6 +33,7 @@ impl Checkpoint {
 
     #[cfg(any(
         feature = "gemma4",
+        feature = "inkling2",
         feature = "qwen4",
         feature = "asr",
         feature = "tts",
@@ -89,6 +90,7 @@ impl Checkpoint {
 #[cfg(any(
     feature = "qwen4",
     feature = "gemma4",
+    feature = "inkling2",
     feature = "tts",
     feature = "asr",
     feature = "image",
@@ -113,12 +115,18 @@ pub use quant::LmQuant;
 mod gemma4;
 #[cfg(feature = "gemma4")]
 pub use gemma4::Gemma4;
+#[cfg(feature = "inkling2")]
+mod inkling2;
+#[cfg(feature = "inkling2")]
+pub use inkling2::{Inkling2, Inkling2KvBits, Inkling2RequantMode};
 #[cfg(feature = "qwen4")]
 mod qwen4;
 #[cfg(feature = "qwen4")]
 pub use qwen4::{DenseBits, PagedKv, Qwen4};
 #[cfg(any(feature = "asr", feature = "tts"))]
 mod audio;
+#[cfg(feature = "cosyvoice3")]
+pub use audio::CosyVoice3;
 #[cfg(feature = "f5tts")]
 pub use audio::F5Tts;
 #[cfg(feature = "indextts")]

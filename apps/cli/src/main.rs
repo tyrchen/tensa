@@ -149,6 +149,30 @@ struct ServeArgs {
     /// Disable Gemma 4 vision tower loading (text-only mode, saves vision VRAM).
     #[arg(long)]
     gemma4_no_vision: bool,
+    /// Optional local Inkling-2 (`inkling2_loop`) checkpoint directory (auto-detects cached
+    /// `thinkingmachines/Inkling-2-Mini` snapshot when omitted).
+    #[arg(long, env = "INKLING2_MODEL_DIR")]
+    inkling2_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/models` and `/v1/runtime/models` for Inkling-2.
+    #[arg(long, default_value = "inkling2")]
+    inkling2_model_id: String,
+    /// Full-attention KV cache bit-width for Inkling-2 (`16`/`bf16` or `4`/`rotq4`; default `16`).
+    #[arg(long, default_value = "16")]
+    inkling2_kv_bits: String,
+    /// Maximum logical context window allocated for Inkling-2 KV cache (default `32768`).
+    #[arg(long, default_value_t = 32_768)]
+    inkling2_max_context: usize,
+    /// Optional open-source Block-Hadamard 2-bit/ternary + EoRA MoE requantization for Inkling-2
+    /// (`off`, `q2-compact`, `q2-eora32`, or `ternary-eora32`; default `off`).
+    #[arg(long, default_value = "off", env = "INKLING2_REQUANT")]
+    inkling2_requant: String,
+    /// Disable native 3-layer MTP speculative decoding for Inkling-2 even if `mtp.safetensors` is
+    /// present.
+    #[arg(long)]
+    inkling2_no_mtp: bool,
+    /// Disable Inkling-2 multimodal vision tower loading (text-only mode, saves vision VRAM).
+    #[arg(long)]
+    inkling2_no_vision: bool,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,
@@ -173,6 +197,16 @@ struct ServeArgs {
     /// Model ID exposed in `/v1/runtime/models` for IndexTTS-2.5.
     #[arg(long, default_value = "indextts-2.5")]
     indextts_model_id: String,
+    /// Optional Fun-CosyVoice 3.0 local checkpoint directory (auto-detects local HF cache).
+    #[arg(long, env = "COSYVOICE3_MODEL_DIR")]
+    cosyvoice3_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/runtime/models` for Fun-CosyVoice 3.0.
+    #[arg(long, default_value = "cosyvoice3")]
+    cosyvoice3_model_id: String,
+    /// Optional override for the TTS Talker model ID used by `WS /v1/realtime`
+    /// (supports both `cosyvoice3` and `voxcpm2-*`).
+    #[arg(long, env = "REALTIME_TTS_MODEL_ID")]
+    realtime_tts_model_id: Option<String>,
     /// Optional F5-TTS v1 Base local checkpoint directory (auto-detects local Tensa/HF caches).
     #[arg(long)]
     f5tts_model_dir: Option<PathBuf>,

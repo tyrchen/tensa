@@ -88,6 +88,22 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
                 .into(),
         );
     }
+    #[cfg(feature = "inkling2")]
+    if let Some(dir) = args.inkling2_model_dir.clone().or_else(|| {
+        INKLING2_DISCOVERY_REPOS
+            .iter()
+            .find_map(|repo| crate::hub::find_cached_hf_snapshot(repo))
+    }) {
+        models.push(
+            host::Inkling2::new(&args.inkling2_model_id, dir)
+                .kv_bits(args.inkling2_kv_bits.parse().map_err(anyhow::Error::msg)?)
+                .max_context(args.inkling2_max_context)
+                .requant(args.inkling2_requant.parse().map_err(anyhow::Error::msg)?)
+                .mtp(!args.inkling2_no_mtp)
+                .vision(!args.inkling2_no_vision)
+                .into(),
+        );
+    }
     #[cfg(feature = "asr")]
     if let Some(dir) = args
         .asr_model_dir
@@ -117,6 +133,19 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
     {
         models.push(host::IndexTts::new(&args.indextts_model_id, dir).into());
     }
+    #[cfg(feature = "cosyvoice3")]
+    let has_cosyvoice3 = if let Some(dir) = args
+        .cosyvoice3_model_dir
+        .clone()
+        .or_else(resolve_cosyvoice3)
+    {
+        models.push(host::CosyVoice3::new(&args.cosyvoice3_model_id, dir).into());
+        true
+    } else {
+        false
+    };
+    #[cfg(not(feature = "cosyvoice3"))]
+    let has_cosyvoice3 = false;
     #[cfg(feature = "f5tts")]
     if let Some(dir) = args.f5tts_model_dir.clone().or_else(serve::f5_tts_dir)
         && serve::f5_tts_vocos_file(args.f5tts_vocos_path.as_deref()).is_some()
@@ -168,14 +197,23 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
         );
     }
     #[cfg(feature = "realtime")]
-    models.push(
-        serve::DaemonPlugin::Realtime(
-            args.fish_atd_model_dir.clone(),
-            args.fish_thinker_model_dir.clone(),
-            args.tts_model_id.clone(),
-        )
-        .into(),
-    );
+    {
+        let realtime_tts_id = args.realtime_tts_model_id.clone().unwrap_or_else(|| {
+            if has_cosyvoice3 && args.tts_model.is_none() && resolve_voxcpm(None).is_none() {
+                args.cosyvoice3_model_id.clone()
+            } else {
+                args.tts_model_id.clone()
+            }
+        });
+        models.push(
+            serve::DaemonPlugin::Realtime(
+                args.fish_atd_model_dir.clone(),
+                args.fish_thinker_model_dir.clone(),
+                realtime_tts_id,
+            )
+            .into(),
+        );
+    }
     #[cfg(feature = "decide")]
     models.push(
         serve::DaemonPlugin::Decide(
@@ -283,6 +321,9 @@ const GEMMA4_DISCOVERY_REPOS: &[&str] = &[
     "google/gemma-4-31B-it",
 ];
 
+#[cfg(feature = "inkling2")]
+const INKLING2_DISCOVERY_REPOS: &[&str] = &["thinkingmachines/Inkling-2-Mini"];
+
 #[cfg(feature = "tts")]
 fn resolve_voxcpm(explicit: Option<&str>) -> Option<(String, Option<PathBuf>)> {
     if let Some(spec) = explicit {
@@ -304,6 +345,17 @@ fn resolve_voxcpm(explicit: Option<&str>) -> Option<(String, Option<PathBuf>)> {
     .find_map(|repo| {
         crate::hub::find_cached_hf_snapshot(repo).map(|dir| (repo.to_owned(), Some(dir)))
     })
+}
+
+#[cfg(feature = "cosyvoice3")]
+fn resolve_cosyvoice3() -> Option<PathBuf> {
+    [
+        "mlx-community/Fun-CosyVoice3-0.5B-2512-8bit",
+        "mlx-community/Fun-CosyVoice3-0.5B-2512-4bit",
+        "mlx-community/Fun-CosyVoice3-0.5B-2512-fp16",
+    ]
+    .into_iter()
+    .find_map(crate::hub::find_cached_hf_snapshot)
 }
 
 #[cfg(feature = "music")]

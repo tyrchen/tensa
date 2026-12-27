@@ -34,10 +34,12 @@ pub fn hf_cache(root: impl Into<std::path::PathBuf>) -> HfCache {
 pub fn all_detectors() -> Vec<Arc<dyn CheckpointDetector>> {
     [
         Family::Gemma4,
+        Family::Inkling2,
         Family::Qwen4,
         Family::CohereAsr,
         Family::VoxCpm,
         Family::IndexTts,
+        Family::CosyVoice3,
         Family::F5Tts,
         Family::AceMusic,
         Family::Ltx,
@@ -96,6 +98,8 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         ("coheretranscribe", Family::CohereAsr),
         ("voxcpm", Family::VoxCpm),
         ("indextts", Family::IndexTts),
+        ("funcosyvoice3", Family::CosyVoice3),
+        ("cosyvoice3", Family::CosyVoice3),
         ("f5tts", Family::F5Tts),
         ("acemusic", Family::AceMusic),
         ("ltx", Family::Ltx),
@@ -111,9 +115,12 @@ fn detect_family(id: &str, dir: &Path) -> Option<Family> {
         serde_json::from_slice(&read_small_file(&dir.join("config.json"), 1 << 20)?).ok()?;
     match config.model_type.as_deref() {
         Some("gemma4" | "gemma4_text") => Some(Family::Gemma4),
+        Some("inkling2_loop" | "inkling2_loop_text") => Some(Family::Inkling2),
         Some("qwen4" | "qwen4_moe" | "qwen4_text") => Some(Family::Qwen4),
         Some("qwen2" | "qwen3" | "llama") => Some(Family::CausalLm),
+        Some("cosyvoice3") => Some(Family::CosyVoice3),
         _ if name.starts_with("gemma4") => Some(Family::Gemma4),
+        _ if name.starts_with("inkling2") => Some(Family::Inkling2),
         _ if name.starts_with("qwen4") => Some(Family::Qwen4),
         _ => None,
     }
@@ -135,10 +142,12 @@ fn family_spec(family: Family, id: &str, dir: &Path) -> Option<ModelSpec> {
     let _ = (id, dir);
     match family {
         Family::Gemma4 => adapter!("gemma4", Gemma4),
+        Family::Inkling2 => adapter!("inkling2", Inkling2),
         Family::Qwen4 => adapter!("qwen4", Qwen4),
         Family::CohereAsr => adapter!("asr", CohereAsr),
         Family::VoxCpm => adapter!("tts", VoxCpm),
         Family::IndexTts => adapter!("indextts", IndexTts),
+        Family::CosyVoice3 => adapter!("cosyvoice3", CosyVoice3),
         Family::F5Tts => adapter!("f5tts", F5Tts),
         Family::AceMusic => adapter!("music", AceMusic),
         Family::Ltx => adapter!("video", Ltx),
@@ -165,6 +174,7 @@ fn family_complete(family: Family, dir: &Path) -> bool {
                 && has_complete_safetensors(dir)
         }
         Family::Gemma4
+        | Family::Inkling2
         | Family::Qwen4
         | Family::CohereAsr
         | Family::VoxCpm
@@ -192,6 +202,16 @@ fn family_complete(family: Family, dir: &Path) -> bool {
             .all(has),
         #[cfg(not(feature = "indextts"))]
         Family::IndexTts => false,
+        Family::CosyVoice3 => {
+            has("config.json")
+                && has("tokenizer.json")
+                && (has("model.safetensors")
+                    || (has("llm.safetensors")
+                        && has("flow.safetensors")
+                        && has("hift.safetensors")
+                        && has("campplus.safetensors")
+                        && has("speech_tokenizer_v3.safetensors")))
+        }
         #[cfg(feature = "f5tts")]
         Family::F5Tts => {
             crate::f5tts::resolve_f5_checkpoint_files(dir).is_some()

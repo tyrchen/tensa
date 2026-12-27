@@ -3,6 +3,7 @@
 #[cfg(any(
     feature = "qwen4",
     feature = "gemma4",
+    feature = "inkling2",
     feature = "tts",
     feature = "asr",
     feature = "image",
@@ -48,6 +49,7 @@ impl Checkpoint {
     #[cfg(any(
         feature = "qwen4",
         feature = "gemma4",
+        feature = "inkling2",
         feature = "tts",
         feature = "asr",
         feature = "image",

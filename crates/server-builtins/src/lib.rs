@@ -10,8 +10,15 @@
 pub mod asr;
 #[cfg(feature = "train")]
 pub mod causal_lm;
-#[cfg(any(feature = "qwen4", feature = "gemma4", feature = "train"))]
+#[cfg(any(
+    feature = "qwen4",
+    feature = "gemma4",
+    feature = "inkling2",
+    feature = "train"
+))]
 pub mod chat_bridges;
+#[cfg(feature = "cosyvoice3")]
+pub mod cosyvoice3;
 #[cfg(feature = "decide")]
 pub mod decide;
 pub mod detectors;
@@ -27,6 +34,8 @@ pub mod hf_hub;
 pub mod image;
 #[cfg(feature = "indextts")]
 pub mod indextts;
+#[cfg(feature = "inkling2")]
+pub mod inkling2;
 #[cfg(feature = "music")]
 pub mod music;
 #[cfg(feature = "qwen4")]
@@ -51,6 +60,7 @@ pub mod adapters;
 #[cfg(any(
     feature = "qwen4",
     feature = "gemma4",
+    feature = "inkling2",
     feature = "asr",
     feature = "tts",
     feature = "music",
@@ -77,6 +87,11 @@ pub trait TensaServerStateExt: Sized {
     #[cfg(feature = "gemma4")]
     #[must_use]
     fn with_gemma_chat(self, gemma_chat: gemma4::Gemma4AppState) -> Self;
+
+    /// Attaches native Inkling-2 chat and metrics state.
+    #[cfg(feature = "inkling2")]
+    #[must_use]
+    fn with_inkling2_chat(self, inkling2_chat: inkling2::Inkling2AppState) -> Self;
 
     /// Attaches a custom interactive training session manager configuration.
     #[cfg(feature = "train")]
@@ -111,6 +126,15 @@ impl TensaServerStateExt for TensaServerState {
         self.insert_extension_arc(Arc::clone(&app));
         self.chat_backends
             .push(Arc::new(chat_bridges::Gemma4ChatBackend::new(app)));
+        self
+    }
+
+    #[cfg(feature = "inkling2")]
+    fn with_inkling2_chat(mut self, inkling2_chat: inkling2::Inkling2AppState) -> Self {
+        let app = Arc::new(inkling2_chat);
+        self.insert_extension_arc(Arc::clone(&app));
+        self.chat_backends
+            .push(Arc::new(chat_bridges::Inkling2ChatBackend::new(app)));
         self
     }
 
@@ -177,6 +201,16 @@ pub fn build_full_platform_router(
     #[cfg(feature = "gemma4")]
     if let Some(gemma_state) = state.extension::<gemma4::Gemma4AppState>() {
         let limit = gemma_state.max_body_bytes;
+        extensions.max_body_bytes = Some(
+            extensions
+                .max_body_bytes
+                .map_or(limit, |cur| cur.max(limit)),
+        );
+    }
+
+    #[cfg(feature = "inkling2")]
+    if let Some(ink_state) = state.extension::<inkling2::Inkling2AppState>() {
+        let limit = ink_state.max_body_bytes;
         extensions.max_body_bytes = Some(
             extensions
                 .max_body_bytes

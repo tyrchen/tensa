@@ -20,8 +20,12 @@ pub mod cpu;
 #[cfg(feature = "cuda")]
 pub mod cuda;
 pub mod infer;
+pub mod kv_rot;
+pub mod lowbit;
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod metal;
+pub mod nvfp;
+mod nvfp_moe_grouped;
 pub mod quant_ops;
 pub mod train;
 pub mod vision;
@@ -30,13 +34,21 @@ pub mod vision_implicit;
 pub mod vision_train;
 
 pub use audio::{
-    AudioAdamWParams, AudioGemmParams, AudioInferBiasActParams, AudioInferConvReorderParams,
-    AudioInferGemmParams, AudioInferIm2ColParams, AudioInferNormParams,
-    AudioInferPosEmbChunkParams, AudioInferWindowedMhaParams, AudioRopeParams, AudioSdpaParams,
-    Conv1dDwParams, ElemParams, EmbedDomParams, GradScaleParams, Im2Col1dParams, Im2Col2dParams,
-    ImplicitConv2dParams, Layout4dParams, LengthRegParams, MelCropParams, NormParams, Pad1dParams,
-    ParamNormParams, PowerSpecParams, ResScaleParams, SharedAudioInferOps, SharedAudioOps,
-    SpecLossParams, SplitKGemmParams, StftParams, VocosHeadParams, WeightNormParams,
+    AudioAdamWParams, AudioGemmParams, AudioInferAdaLnZeroParams, AudioInferAddCtParams,
+    AudioInferBiasActParams, AudioInferBtdBctParams, AudioInferCacheExtractParams,
+    AudioInferCausalConv1dParams, AudioInferCfgEulerParams, AudioInferChunkCausalSdpaParams,
+    AudioInferConv1dIm2ColParams, AudioInferConvReorderParams, AudioInferDitPackParams,
+    AudioInferDitQkvCacheParams, AudioInferDitQkvRopeParams, AudioInferElemActParams,
+    AudioInferFlashChunkSdpaParams, AudioInferGemmOutToCtParams, AudioInferGemmParams,
+    AudioInferIm2ColParams, AudioInferNormParams, AudioInferNsfSineParams,
+    AudioInferPosEmbChunkParams, AudioInferReflectPad1Params, AudioInferSnakeParams,
+    AudioInferStridedConv1dParams, AudioInferUpsampleParams, AudioInferWindowedMhaParams,
+    AudioRopeParams, AudioSdpaParams, CAMP_EMB_DIM, CAMP_FEAT_DIM, CampPlus, CampPlusFbank,
+    CampTensor, Conv1dDwParams, ElemParams, EmbedDomParams, GradScaleParams, Im2Col1dParams,
+    Im2Col2dParams, ImplicitConv2dParams, Layout4dParams, LengthRegParams, MelCropParams,
+    NormParams, Pad1dParams, ParamNormParams, PowerSpecParams, ResScaleParams, SharedAudioInferOps,
+    SharedAudioOps, SpecLossParams, SplitKGemmParams, StftParams, VocosHeadParams,
+    WeightNormParams, campplus_fbank,
 };
 pub use autotune::{DEFAULT_BM64_MIN_M, TrainAutotuneProfile};
 #[cfg(feature = "cpu")]
@@ -52,10 +64,24 @@ pub use infer::{
     InferQkRopeParams, InferQuantParams, InferSparseBiasEntry, InferSparseBiasParams,
     InferSwiGluParams, SharedInferOps,
 };
+pub use kv_rot::{
+    KvHadamardParams, KvRotDequant4bParams, KvRotQuant4bParams, SharedKvRotOps, fwht_f32_inplace,
+    is_valid_kv_rot_head_dim, kv_rot_4b_group_size,
+};
+pub use lowbit::{
+    BlockHadamardParams, LowBitMode, Q2EoraMatParams, Q2EoraMoeParams, Q2EoraQuantizedMatrix,
+    SharedLowBitOps, block_hadamard_ortho_rot_f32_inplace, is_valid_hadamard_block_size,
+    quantize_matrix_q2_eora_cpu, rademacher_sign,
+};
 #[cfg(all(any(target_os = "macos", target_os = "ios"), feature = "cuda"))]
 pub use metal::TENSA_OPS_METALLIB;
 #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
 pub use metal::{SharedBf16Ops, SharedF32Ops, SharedOpsLibrary, TENSA_OPS_METALLIB};
+pub use nvfp::{
+    Mxfp8MatParams, Mxfp8View, NVFP_NAX_MIN_M, Nvfp4MatParams, Nvfp4View, NvfpMoeParams,
+    QkL2ClipLogScaleParams, SharedNvfpOps, SituGluParams, SoftcapParams,
+};
+pub use nvfp_moe_grouped::{NVFP_MOE_GROUPED_MAX_EXPERTS, NVFP_MOE_TILE_BYTES};
 pub use quant_ops::{LM_HEAD_ARGMAX_MAX_TGS, SharedQuantOps};
 pub use train::{
     ADAMW_Q8_BLOCK_SIZE, AdamWStepParams, BiasBwdParams, CCE_IGNORE_INDEX, CceParams, CceScratch,

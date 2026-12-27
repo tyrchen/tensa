@@ -5,14 +5,13 @@
 //! recognize concrete checkpoint families.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::{self, Read},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
-use serde::Deserialize;
+use tensa_core::{CheckpointRoot, FileName, ShardIndex};
 
 use super::{CheckpointDetector, HostError, ModelSpec};
 
@@ -34,12 +33,16 @@ pub enum Family {
     Gemma4,
     /// Qwen 4 chat.
     Qwen4,
+    /// Inkling 2 looped MoE chat.
+    Inkling2,
     /// Cohere Transcribe.
     CohereAsr,
     /// VoxCPM speech synthesis.
     VoxCpm,
     /// IndexTTS speech synthesis.
     IndexTts,
+    /// Fun-CosyVoice 3.0 speech synthesis and bi-streaming (`clade:DES-526`).
+    CosyVoice3,
     /// F5-TTS v1 speech synthesis and LoRA voice cloning.
     F5Tts,
     /// ACE Music.
@@ -71,9 +74,11 @@ impl Family {
         match self {
             Self::Gemma4 => "gemma4",
             Self::Qwen4 => "qwen4",
+            Self::Inkling2 => "inkling2",
             Self::CohereAsr => "cohere-asr",
             Self::VoxCpm => "voxcpm",
             Self::IndexTts => "index-tts",
+            Self::CosyVoice3 => "cosyvoice3",
             Self::F5Tts => "f5-tts",
             Self::AceMusic => "ace-music",
             Self::Ltx => "ltx",
@@ -247,32 +252,26 @@ pub fn is_populated_file(path: &Path) -> bool {
 }
 
 /// Returns `true` when `dir` contains a non-empty `model.safetensors` or a complete, CWE-22-safe
-/// sharded `model.safetensors.index.json` weight inventory.
+/// sharded `model.safetensors.index.json` weight inventory (`clade:RFC-159`).
 #[must_use]
 pub fn has_complete_safetensors(dir: &Path) -> bool {
-    #[derive(Deserialize)]
-    struct Index {
-        weight_map: BTreeMap<String, String>,
-    }
-    let path = dir.join("model.safetensors.index.json");
-    if !path.is_file() {
-        return is_populated_file(&dir.join("model.safetensors"));
-    }
-    let Some(index) = read_small_file(&path, 16 << 20)
-        .and_then(|bytes| serde_json::from_slice::<Index>(&bytes).ok())
-    else {
+    let Ok(root) = CheckpointRoot::open(dir) else {
         return false;
     };
-    let shards: BTreeSet<_> = index.weight_map.into_values().collect();
-    !shards.is_empty()
-        && shards.iter().all(|name| {
-            name.ends_with(".safetensors")
-                && name.len() <= 1024
-                && Path::new(name)
-                    .components()
-                    .all(|c| matches!(c, Component::Normal(_)))
-                && is_populated_file(&dir.join(name))
-        })
+    match ShardIndex::load_in(&root) {
+        Ok(Some(index)) => index.into_unique_shards().into_iter().all(|shard| {
+            shard.as_str().ends_with(".safetensors")
+                && root
+                    .resolve_file(&shard)
+                    .ok()
+                    .is_some_and(|p| is_populated_file(&p))
+        }),
+        Ok(None) => FileName::parse(ShardIndex::SINGLE_FILE_NAME)
+            .ok()
+            .and_then(|name| root.resolve_optional_file(&name).ok().flatten())
+            .is_some_and(|p| is_populated_file(&p)),
+        Err(_) => false,
+    }
 }
 
 /// Recursively verifies that `dir` has no directory symlinks, does not exceed `remaining` depth,

@@ -546,10 +546,12 @@ pub fn resolve_model_dir(explicit_dir: Option<&Path>, repo_id: &str) -> Result<P
             continue;
         }
 
-        // 1. Check `refs/main` first
+        // 1. Check `refs/main` first (validated as a single-segment FileName; `clade:RFC-159`)
         let refs_main = repo_root.join("refs").join("main");
-        if let Ok(rev) = fs::read_to_string(&refs_main) {
-            let candidate = snapshots_dir.join(rev.trim());
+        if let Ok(rev) = fs::read_to_string(&refs_main)
+            && let Ok(target) = tensa_core::FileName::parse(rev.trim())
+        {
+            let candidate = target.join_to(&snapshots_dir);
             if verify_model_snapshot_dir(&candidate).is_ok() {
                 return Ok(candidate);
             }

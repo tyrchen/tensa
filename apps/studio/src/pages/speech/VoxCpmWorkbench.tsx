@@ -865,8 +865,8 @@ export function VoxCpmWorkbench({
           </button>
         </div>
 
-        <span className="font-mono text-[11px] text-[#8C8A82]">
-          48 kHz Native Streaming · Apple AUNewTimePitch · CFG-Zero*
+        <span className="text-[11px] text-[#8C8A82]">
+          Fast live playback · High-fidelity voices
         </span>
       </div>
 
@@ -1138,9 +1138,9 @@ export function VoxCpmWorkbench({
             {/* Collapsible Advanced Settings */}
             <details className="rounded-2xl border border-[#E5E2D9] bg-white p-3 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
               <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-[#57564F] dark:text-[#B5B3AB]">
-                <span>Advanced Synthesis Settings</span>
-                <span className="inline-flex items-center gap-1 font-mono text-[10px] text-[#8C8A82]">
-                  {steps} steps · CFG {cfg.toFixed(1)}
+                <span>Advanced Settings</span>
+                <span className="inline-flex items-center gap-1 text-[11px] text-[#8C8A82]">
+                  Optional
                   <ChevronDown className="h-3.5 w-3.5" />
                 </span>
               </summary>

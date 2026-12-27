@@ -7,6 +7,7 @@ members = [
     "models/cohere-asr/crates/*",
     "models/voxcpm/crates/*",
     "models/index-tts/crates/*",
+    "models/cosyvoice3/crates/*",
     "models/ace-music/crates/*",
     "models/ltx/crates/*",
     "models/wan/crates/*",
@@ -17,6 +18,7 @@ members = [
     "models/gemma4/crates/*",
     "models/embedding-gemma2/crates/*",
     "models/f5-tts/crates/*",
+    "models/inkling2/crates/*",
     "apps/*",
 ]
 # `apps/studio` is the pnpm project of the web UI; `apps/studio-native` is the
@@ -59,7 +61,6 @@ governor = "0.10.4"
 half = { version = "2.7.1", features = ["serde"] }
 arrow-array = "59.2.0"
 arrow-schema = "59.2.0"
-hf-hub = { version = "1.0.0", default-features = false, features = ["rustls-tls", "blocking"] }
 hound = "3.5.1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif", "tiff"] }
 indicatif = "0.18.6"
@@ -121,6 +122,7 @@ tensa-lm-train = { version = "0.14.0", path = "crates/lm-train" }
 tensa-ops = { version = "0.14.0", path = "crates/ops" }
 tensa-conformance = { path = "crates/conformance" }
 tensa-core = { version = "0.14.0", path = "crates/core" }
+tensa-hub = { version = "0.14.0", path = "crates/hub" }
 tensa-cpu = { version = "0.14.0", path = "crates/cpu" }
 tensa-cuda = { version = "0.14.0", path = "crates/cuda" }
 tensa-metal = { version = "0.14.0", path = "crates/metal" }
@@ -156,6 +158,9 @@ tensa-voxcpm = { version = "0.14.0", path = "models/voxcpm/crates/engine" }
 # index-tts model crate
 tensa-index-tts = { version = "0.14.0", path = "models/index-tts/crates/engine" }
 
+# cosyvoice3 model crate (clade:DES-526)
+tensa-cosyvoice3 = { version = "0.14.0", path = "models/cosyvoice3/crates/engine" }
+
 # f5-tts model crate
 tensa-f5-tts = { path = "models/f5-tts/crates/f5-tts", default-features = false }
 
@@ -189,6 +194,9 @@ tensa-qwen3 = { version = "0.14.0", path = "models/qwen3/crates/engine" }
 
 # embedding-gemma2 model crate (clade:DES-512)
 tensa-embedding-gemma2 = { version = "0.14.0", path = "models/embedding-gemma2/crates/engine" }
+
+# inkling2 looped MoE model crate (clade:DES-525, clade:PLAN-121)
+tensa-inkling2 = { version = "0.14.0", path = "models/inkling2/crates/engine" }
 
 [profile.release]
 opt-level = 3

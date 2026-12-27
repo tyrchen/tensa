@@ -34,7 +34,7 @@ export async function fetchHealth(): Promise<EngineHealth | null> {
 
 export function isChatCapableModel(model: ModelAliasInfo): boolean {
   const family = model.tensa?.descriptor?.family ?? model.owned_by;
-  if (family === "qwen4" || family === "gemma4") {
+  if (family === "qwen4" || family === "gemma4" || family === "inkling2") {
     return true;
   }
   const caps = model.tensa?.descriptor?.capabilities;
@@ -813,7 +813,7 @@ export async function streamInference(args: {
       promptTokens = r?.usage?.input_tokens ?? promptTokens;
       completionTokens = r?.usage?.output_tokens ?? completionTokens;
       cachedTokens = r?.usage?.input_tokens_details?.cached_tokens ?? cachedTokens;
-    } else if (type === "response.failed") {
+    } else if (type === "response.failed" || type === "error") {
       const r = body.response as
         | { error?: { message?: string } }
         | undefined;

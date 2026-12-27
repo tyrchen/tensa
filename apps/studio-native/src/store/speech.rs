@@ -138,6 +138,22 @@ pub const TONE_PRESETS: [(&str, &str, &str); 11] = [
     ("__custom__", "Custom…", ""),
 ];
 
+/// The dialect and speaking-style presets `CosyVoice3` offers, as
+/// `(id, label, instruction)`.
+pub const COSYVOICE3_STYLE_PRESETS: [(&str, &str, &str); 7] = [
+    ("", "Natural", ""),
+    (
+        "podcast",
+        "Warm Podcast",
+        "请用自然温暖的播客主持人语气播报。",
+    ),
+    ("sichuan", "四川话", "请用四川话说这句话。"),
+    ("cantonese", "粤语", "请用广东话说这句话。"),
+    ("cheerful", "Cheerful", "请用开心轻快、充满活力的语气说。"),
+    ("whisper", "Whisper", "请用轻声细语、温柔舒缓的语气说。"),
+    ("__custom__", "Custom…", ""),
+];
+
 /// A clip: what the server kept, or what this device wrote.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Clip {
@@ -218,8 +234,11 @@ impl Clip {
 /// The engine a model id names, as the server's history notes it.
 #[must_use]
 pub fn engine_of(model_id: &str) -> String {
-    if model_id.to_ascii_lowercase().contains("indextts") {
+    let lc = model_id.to_ascii_lowercase();
+    if lc.contains("indextts") {
         "indextts".to_owned()
+    } else if lc.contains("cosyvoice") {
+        "cosyvoice3".to_owned()
     } else {
         "voxcpm2".to_owned()
     }
@@ -245,28 +264,34 @@ impl From<HistoryEntry> for Clip {
 }
 
 /// How many of the server's clips a page of history shows, as the web Studio
-/// does: 12 for `IndexTTS`, 15 for `VoxCPM`.
+/// does: 12 for `IndexTTS`, 15 for `VoxCPM` and `CosyVoice3`.
 #[must_use]
 pub fn history_shown(engine: TtsEngine) -> usize {
     match engine {
         TtsEngine::IndexTts => 12,
-        TtsEngine::VoxCpm => 15,
+        TtsEngine::VoxCpm | TtsEngine::CosyVoice3 => 15,
     }
 }
 
 /// Whether `clip` is listed under `engine`, as the web Studio filters the
-/// history: `IndexTTS` lists what its engine or model made; `VoxCPM` what
-/// carries no engine note or its own.
+/// history: `IndexTTS` and `CosyVoice3` list what their engine or model made;
+/// `VoxCPM` lists what carries no engine note or its own.
 #[must_use]
 pub fn clip_belongs(clip: &Clip, engine: TtsEngine) -> bool {
-    let by_index = clip.engine.as_deref() == Some("indextts")
-        || clip.model_id.to_ascii_lowercase().contains("indextts");
+    let model_lc = clip.model_id.to_ascii_lowercase();
+    let by_index = clip.engine.as_deref() == Some("indextts") || model_lc.contains("indextts");
+    let by_cv3 = clip.engine.as_deref() == Some("cosyvoice3") || model_lc.contains("cosyvoice");
     match engine {
         TtsEngine::IndexTts => by_index,
-        TtsEngine::VoxCpm => clip
-            .engine
-            .as_deref()
-            .is_none_or(|engine| engine == "voxcpm2"),
+        TtsEngine::CosyVoice3 => by_cv3,
+        TtsEngine::VoxCpm => {
+            !by_index
+                && !by_cv3
+                && clip
+                    .engine
+                    .as_deref()
+                    .is_none_or(|engine| engine == "voxcpm2")
+        }
     }
 }
 
@@ -423,6 +448,8 @@ pub struct SpeechState {
     pub emo_alpha: String,
     /// The language model's top-k, for `IndexTTS`.
     pub top_k: String,
+    /// Expressiveness (`top_k`) for `CosyVoice3` (official default `25`).
+    pub cv3_top_k: String,
     /// The pause between paragraphs, in milliseconds, for `IndexTTS`.
     pub paragraph_pause_ms: String,
     /// Whether the voice carries over between sentences, for `IndexTTS`.
@@ -476,6 +503,12 @@ impl SpeechState {
     pub fn active_tone_instruct(&self) -> String {
         if self.tone == "__custom__" {
             return self.custom_instruct.trim().to_owned();
+        }
+        if self.engine == TtsEngine::CosyVoice3 {
+            return COSYVOICE3_STYLE_PRESETS
+                .iter()
+                .find(|(id, _, _)| *id == self.tone)
+                .map_or_else(String::new, |(_, _, text)| (*text).to_owned());
         }
         TONE_PRESETS
             .iter()
@@ -539,6 +572,7 @@ impl Default for SpeechState {
             emo_vector: [0.0; 8],
             emo_alpha: "1.0".to_owned(),
             top_k: "3".to_owned(),
+            cv3_top_k: "25".to_owned(),
             paragraph_pause_ms: "600".to_owned(),
             continuity: false,
             greedy: false,
@@ -657,6 +691,23 @@ pub fn set_default_index_voice() {
     }
 }
 
+/// Chooses the first saved voice when the engine is `CosyVoice3` and the
+/// current selection is a `VoxCPM2` default or design preset.
+pub fn set_default_cosyvoice_voice() {
+    let first = voices().with(|voices| voices.voices.first().map(|voice| voice.name.clone()));
+    let Some(first) = first else {
+        return;
+    };
+    let needs_default = speech().with(|state| {
+        state.engine == TtsEngine::CosyVoice3
+            && state.ref_audio.is_none()
+            && !matches!(state.voice, VoiceChoice::Saved(_))
+    });
+    if needs_default {
+        update(move |state| state.voice = VoiceChoice::Saved(first));
+    }
+}
+
 /// Picks a voice: a preset's id, a cloned voice's name, or the default.
 pub fn pick_voice(value: &str) {
     let voice = VoiceChoice::of(value);
@@ -692,15 +743,29 @@ pub fn cli_command() -> String {
     use std::fmt::Write as _;
     speech().with(|state| {
         let text: String = state.text.trim().chars().take(80).collect();
-        let mut command = format!(
-            "voxcpm speak {}",
-            serde_json::to_string(&if text.is_empty() {
-                "Hello".to_owned()
-            } else {
-                text
-            })
-            .unwrap_or_else(|_| "\"Hello\"".to_owned())
-        );
+        let mut command = if state.engine == TtsEngine::CosyVoice3 {
+            let payload = serde_json::json!({
+                "model": state.engine.id(),
+                "input": if text.is_empty() { "Hello" } else { text.as_str() },
+                "stream": state.stream,
+                "response_format": if state.stream { "pcm" } else { "wav" },
+            });
+            return format!(
+                "curl -X POST http://127.0.0.1:8080/v1/audio/speech -H \"Content-Type: \
+                 application/json\" -d '{payload}' -o out.{}",
+                if state.stream { "pcm" } else { "wav" }
+            );
+        } else {
+            format!(
+                "voxcpm speak {}",
+                serde_json::to_string(&if text.is_empty() {
+                    "Hello".to_owned()
+                } else {
+                    text
+                })
+                .unwrap_or_else(|_| "\"Hello\"".to_owned())
+            )
+        };
         match &state.voice {
             VoiceChoice::Saved(name) => {
                 let _ = write!(command, " --voice {name}");
@@ -1124,9 +1189,13 @@ fn request_of(state: &SpeechState) -> Option<(SpeechRequest, StreamMeta)> {
         return None;
     }
     let index_tts = state.engine == TtsEngine::IndexTts;
-    // With a reference clip, `IndexTTS` speaks in it, not in a profile:
-    // the web Studio sends no voice then.
-    let voice = match (&state.voice, index_tts && state.ref_audio.is_some()) {
+    let cosyvoice3 = state.engine == TtsEngine::CosyVoice3;
+    // With a reference clip, `IndexTTS` and `CosyVoice3` speak in it rather
+    // than a saved profile.
+    let voice = match (
+        &state.voice,
+        (index_tts || cosyvoice3) && state.ref_audio.is_some(),
+    ) {
         (VoiceChoice::Saved(name), false) => Some(name.clone()),
         _ => None,
     };
@@ -1135,41 +1204,64 @@ fn request_of(state: &SpeechState) -> Option<(SpeechRequest, StreamMeta)> {
         model: state.engine.id(),
         input: state.text.trim().to_owned(),
         voice,
-        preset: match &state.voice {
-            VoiceChoice::Preset(id) => Some(id.clone()),
-            VoiceChoice::Default | VoiceChoice::Saved(_) => None,
+        preset: if cosyvoice3 {
+            None
+        } else {
+            match &state.voice {
+                VoiceChoice::Preset(id) => Some(id.clone()),
+                VoiceChoice::Default | VoiceChoice::Saved(_) => None,
+            }
         },
         instruct: (!tone.is_empty()).then_some(tone),
         speed: state.speed,
         pitch_semitones: (state.pitch.abs() > f32::EPSILON).then_some(state.pitch),
         preserve_pitch: Some(state.preserve_pitch),
-        cfg_value: number::<f32>(&state.cfg),
-        inference_timesteps: number::<usize>(&state.steps),
-        temperature: number::<f32>(&state.temperature),
-        stream_chunk_patches: number::<usize>(&state.stream_patches),
-        max_tokens: number::<usize>(&state.max_tokens),
-        chunk_max_units: number::<usize>(&state.chunk_units),
-        auto_chunk: Some(state.auto_chunk),
-        use_cfg_zero_star: Some(state.cfg_zero_star),
-        trim_silence_vad: Some(state.trim_vad),
+        cfg_value: (!cosyvoice3).then(|| number::<f32>(&state.cfg)).flatten(),
+        inference_timesteps: (!cosyvoice3)
+            .then(|| number::<usize>(&state.steps))
+            .flatten(),
+        temperature: (!cosyvoice3)
+            .then(|| number::<f32>(&state.temperature))
+            .flatten(),
+        stream_chunk_patches: (!cosyvoice3)
+            .then(|| number::<usize>(&state.stream_patches))
+            .flatten(),
+        max_tokens: (!cosyvoice3)
+            .then(|| number::<usize>(&state.max_tokens))
+            .flatten(),
+        chunk_max_units: (!cosyvoice3)
+            .then(|| number::<usize>(&state.chunk_units))
+            .flatten(),
+        auto_chunk: (!cosyvoice3).then_some(state.auto_chunk),
+        use_cfg_zero_star: (!cosyvoice3).then_some(state.cfg_zero_star),
+        trim_silence_vad: (!cosyvoice3).then_some(state.trim_vad),
         ref_audio_base64: state.ref_audio.as_ref().map(|audio| audio.base64.clone()),
-        emo_audio_base64: state.emo_audio.as_ref().map(|audio| audio.base64.clone()),
+        emo_audio_base64: index_tts
+            .then(|| state.emo_audio.as_ref().map(|audio| audio.base64.clone()))
+            .flatten(),
         language: index_tts.then(|| state.language.clone()),
-        emo: (!state.emo.trim().is_empty()).then(|| state.emo.trim().to_owned()),
-        emo_vector: state
-            .emo_vector
-            .iter()
-            .any(|value| *value > 0.001)
+        emo: (index_tts && !state.emo.trim().is_empty()).then(|| state.emo.trim().to_owned()),
+        emo_vector: (index_tts && state.emo_vector.iter().any(|value| *value > 0.001))
             .then_some(state.emo_vector),
-        emo_alpha: number::<f32>(&state.emo_alpha),
-        top_k: number::<u32>(&state.top_k),
-        paragraph_pause_ms: number::<u32>(&state.paragraph_pause_ms),
+        emo_alpha: index_tts.then(|| number::<f32>(&state.emo_alpha)).flatten(),
+        top_k: if cosyvoice3 {
+            number::<u32>(&state.cv3_top_k)
+        } else {
+            number::<u32>(&state.top_k)
+        },
+        paragraph_pause_ms: index_tts
+            .then(|| number::<u32>(&state.paragraph_pause_ms))
+            .flatten(),
         sample_rate: index_tts.then_some(if state.hifi { 48_000 } else { 22_050 }),
-        continuity: Some(state.continuity),
-        greedy: Some(state.greedy),
+        continuity: index_tts.then_some(state.continuity),
+        greedy: index_tts.then_some(state.greedy),
         seed: number::<u64>(&state.seed),
         stream: state.stream,
-        response_format: "wav".to_owned(),
+        response_format: if cosyvoice3 && state.stream {
+            "pcm".to_owned()
+        } else {
+            "wav".to_owned()
+        },
         save_artifact: true,
     };
     let meta = StreamMeta {
@@ -1330,6 +1422,14 @@ impl From<StreamItem> for Done {
     }
 }
 
+fn default_stream_rate(model: &str) -> u32 {
+    if model.to_ascii_lowercase().contains("cosyvoice") {
+        24_000
+    } else {
+        48_000
+    }
+}
+
 /// Plays a synthesis's stream as the live audition: each piece of PCM sounds
 /// as it arrives (unless muted), the status follows it, and what arrived
 /// becomes the latest clip, a WAV this device keeps. The `done` of an
@@ -1343,7 +1443,7 @@ pub fn audition(mut items: tokio::sync::mpsc::Receiver<StreamItem>, meta: &Strea
     let meta = meta.clone();
     runner::root_spawn(async move {
         let mut bytes: Vec<u8> = Vec::new();
-        let mut sample_rate = 48_000_u32;
+        let mut sample_rate = default_stream_rate(&meta.model);
         let mut failure: Option<String> = None;
         let mut done: Option<Done> = None;
         while let Some(item) = items.recv().await {
@@ -1739,14 +1839,21 @@ mod tests {
         let index_untagged = Clip::from(entry("b", "IndexTTS-2.5", None, 1));
         let vox = Clip::from(entry("c", "voxcpm2-8bit", Some("voxcpm2"), 1));
         let untagged = Clip::from(entry("d", "voxcpm2-8bit", None, 1));
+        let cv3 = Clip::from(entry("e", "cosyvoice3-8bit", Some("cosyvoice3"), 1));
         assert!(clip_belongs(&index, TtsEngine::IndexTts));
         assert!(clip_belongs(&index_untagged, TtsEngine::IndexTts));
         assert!(!clip_belongs(&vox, TtsEngine::IndexTts));
+        assert!(!clip_belongs(&cv3, TtsEngine::IndexTts));
         assert!(clip_belongs(&vox, TtsEngine::VoxCpm));
         assert!(clip_belongs(&untagged, TtsEngine::VoxCpm));
         assert!(!clip_belongs(&index, TtsEngine::VoxCpm));
+        assert!(!clip_belongs(&cv3, TtsEngine::VoxCpm));
+        assert!(clip_belongs(&cv3, TtsEngine::CosyVoice3));
+        assert!(!clip_belongs(&vox, TtsEngine::CosyVoice3));
+        assert_eq!(engine_of("cosyvoice3-8bit"), "cosyvoice3");
         assert_eq!(history_shown(TtsEngine::IndexTts), 12);
         assert_eq!(history_shown(TtsEngine::VoxCpm), 15);
+        assert_eq!(history_shown(TtsEngine::CosyVoice3), 15);
     }
 
     #[test]

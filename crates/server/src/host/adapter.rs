@@ -35,6 +35,8 @@ impl CapabilityGroup {
     pub const QWEN4: &'static str = "chat.qwen4";
     /// Gemma4 chat family group.
     pub const GEMMA4: &'static str = "chat.gemma4";
+    /// Inkling2 looped MoE chat family group.
+    pub const INKLING2: &'static str = "chat.inkling2";
     /// Standalone Causal LM service group.
     pub const CAUSAL_LM: &'static str = "chat.causal_lm";
     /// Unified speech synthesis group (`/v1/audio/speech`).
@@ -527,6 +529,7 @@ pub trait ModelAdapter: fmt::Debug + Send + Sync + 'static {
                 CapabilityGroup::CHAT
                     | CapabilityGroup::QWEN4
                     | CapabilityGroup::GEMMA4
+                    | CapabilityGroup::INKLING2
                     | CapabilityGroup::CAUSAL_LM
             )
         })

@@ -367,22 +367,33 @@ impl<B: Backend> CausalLmModel<B> {
 }
 
 /// Multi-shard safetensors reader supporting both single `model.safetensors` and HuggingFace
-/// `model.safetensors.index.json` checkpoints.
+/// `model.safetensors.index.json` checkpoints (`clade:RFC-159`).
 struct ShardedSafeTensors {
     shard_bytes: Vec<Vec<u8>>,
     weight_map: HashMap<String, usize>,
 }
 
-#[derive(Debug, Deserialize)]
-struct HfSafetensorsIndex {
-    weight_map: HashMap<String, String>,
-}
-
 impl ShardedSafeTensors {
     #[allow(clippy::disallowed_methods)]
     fn open(model_dir: &Path) -> Result<Self> {
-        let single = model_dir.join("model.safetensors");
-        if single.is_file() {
+        let root =
+            tensa_core::CheckpointRoot::open(model_dir).map_err(|e| LmTrainError::Weight {
+                name: model_dir.display().to_string(),
+                reason: e.to_string(),
+            })?;
+        let single_name = tensa_core::FileName::parse(tensa_core::ShardIndex::SINGLE_FILE_NAME)
+            .map_err(|e| LmTrainError::Weight {
+                name: tensa_core::ShardIndex::SINGLE_FILE_NAME.to_owned(),
+                reason: e.to_string(),
+            })?;
+        if let Some(single) =
+            root.resolve_optional_file(&single_name)
+                .map_err(|e| LmTrainError::Weight {
+                    name: tensa_core::ShardIndex::SINGLE_FILE_NAME.to_owned(),
+                    reason: e.to_string(),
+                })?
+            && single.is_file()
+        {
             let bytes = std::fs::read(&single)?;
             let st = SafeTensors::deserialize(&bytes).map_err(|e| LmTrainError::Weight {
                 name: "model.safetensors".to_owned(),
@@ -397,26 +408,34 @@ impl ShardedSafeTensors {
                 weight_map,
             });
         }
-        let idx_path = model_dir.join("model.safetensors.index.json");
-        if !idx_path.is_file() {
+        let Some(idx) =
+            tensa_core::ShardIndex::load_in(&root).map_err(|e| LmTrainError::Weight {
+                name: tensa_core::ShardIndex::INDEX_FILE_NAME.to_owned(),
+                reason: e.to_string(),
+            })?
+        else {
             return Err(LmTrainError::Weight {
                 name: model_dir.display().to_string(),
                 reason: "neither `model.safetensors` nor `model.safetensors.index.json` found"
                     .to_owned(),
             });
-        }
-        let idx_text = std::fs::read_to_string(&idx_path)?;
-        let idx: HfSafetensorsIndex = serde_json::from_str(&idx_text)?;
-        let mut shard_id_by_file: BTreeMap<String, usize> = BTreeMap::new();
+        };
+        let mut shard_id_by_file: BTreeMap<tensa_core::FileName, usize> = BTreeMap::new();
         let mut shard_paths: Vec<PathBuf> = Vec::new();
         let mut weight_map = HashMap::with_capacity(idx.weight_map.len());
         for (tensor_name, filename) in idx.weight_map {
             let sid = if let Some(&existing) = shard_id_by_file.get(&filename) {
                 existing
             } else {
+                let resolved = root
+                    .resolve_file(&filename)
+                    .map_err(|e| LmTrainError::Weight {
+                        name: filename.as_str().to_owned(),
+                        reason: e.to_string(),
+                    })?;
                 let next = shard_paths.len();
-                shard_id_by_file.insert(filename.clone(), next);
-                shard_paths.push(model_dir.join(&filename));
+                shard_id_by_file.insert(filename, next);
+                shard_paths.push(resolved);
                 next
             };
             weight_map.insert(tensor_name, sid);
@@ -1285,5 +1304,39 @@ impl<B: TrainBackend> CausalLmModel<B> {
         }
         batch.commit_and_wait()?;
         Ok(items.len())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::disallowed_methods)]
+mod security_tests {
+    use super::ShardedSafeTensors;
+
+    #[test]
+    fn test_should_reject_traversal_shard_pointing_to_valid_outside_safetensors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside.safetensors");
+        // Minimal valid safetensors file (`{}` header).
+        let mut st_bytes = Vec::new();
+        st_bytes.extend_from_slice(&2_u64.to_le_bytes());
+        st_bytes.extend_from_slice(b"{}");
+        std::fs::write(&outside, &st_bytes).unwrap();
+
+        let model_dir = tmp.path().join("model");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join("model.safetensors.index.json"),
+            r#"{"weight_map":{"w":"../outside.safetensors"}}"#,
+        )
+        .unwrap();
+
+        let err = match ShardedSafeTensors::open(&model_dir) {
+            Ok(_) => panic!("traversal shard must be rejected"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("must be a plain file name"),
+            "unexpected error: {err}"
+        );
     }
 }

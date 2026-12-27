@@ -113,7 +113,7 @@ version = "1.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "76a5cf9d05ffa9c878c447b33b069605e890ebcd36d2761f86367873c2ecaa7f"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -124,7 +124,7 @@ checksum = "2c2d00c1b2d84cef823d89d4da02ad8ff1e76c969e029da990b40f16dc834221"
 dependencies = [
  "anstyle",
  "once_cell_polyfill",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -784,29 +784,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cdeb9d870516001442e364c5220d3574d2da8dc765554b4a617230d33fa58ef5"
 dependencies = [
  "objc2",
-]
-
-[[package]]
-name = "bon"
-version = "3.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a05442cd7005532d0cfedec676b5b9333d2b4c7c3afabe2b1a9ce2742fbe2ee6"
-dependencies = [
- "bon-macros",
-]
-
-[[package]]
-name = "bon-macros"
-version = "3.10.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "93833e97ac7c46ba97045afcf247238c27057538fcf2f06344662ddd5f567be6"
-dependencies = [
- "darling 0.24.1",
- "ident_case",
- "prettyplease",
- "proc-macro2",
- "quote",
- "syn 3.0.10",
 ]
 
 [[package]]
@@ -2328,7 +2305,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -3094,19 +3071,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4eba85ea1d0a966a983acd07deee566e67395d2d96b6fb39e62b5a833f1eb0b"
 
 [[package]]
-name = "globset"
-version = "0.4.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71217a07f20b48b4938c14203b77b610f8a7fa6762c3f75394a10c5f31e5aee0"
-dependencies = [
- "aho-corasick",
- "bstr",
- "log",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
 name = "gloo-timers"
 version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3260,35 +3224,6 @@ name = "hex"
 version = "0.4.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
-name = "hf-hub"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7ccb6bcc85dec15413ef5949879f9a5497ca4568ed702547eb83fac23376e5c"
-dependencies = [
- "base64 0.22.1",
- "bon",
- "bytes",
- "futures",
- "getrandom 0.2.17",
- "globset",
- "hf-xet",
- "hyper",
- "pathdiff",
- "percent-encoding",
- "reqwest 0.13.5",
- "serde",
- "serde_json",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-retry",
- "tokio-util",
- "tracing",
- "url",
- "wasm-bindgen-futures",
-]
 
 [[package]]
 name = "hf-xet"
@@ -3703,6 +3638,21 @@ dependencies = [
  "unicode-width",
  "unit-prefix",
  "web-time",
+]
+
+[[package]]
+name = "inkling2-conformance"
+version = "0.14.0"
+dependencies = [
+ "half",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-inkling2",
+ "tensa-metal",
+ "tensa-ops",
 ]
 
 [[package]]
@@ -5992,16 +5942,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "prettyplease"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2bfe0f4c752e450fc2faf62654f1c134747922825d5b04ca717b8874f41a40c0"
-dependencies = [
- "proc-macro2",
- "syn 3.0.10",
-]
-
-[[package]]
 name = "primal-check"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6103,7 +6043,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad9c5423459fa2f729b8d9235fab810aa29628b171467744fc86d21460ad70d"
 dependencies = [
  "anyhow",
- "itertools 0.14.0",
+ "itertools 0.15.0",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -6650,7 +6590,6 @@ checksum = "16a1cfa75cc186dd73d5818e510e042e40927bccc9c236b061cea97e1eb08029"
 dependencies = [
  "base64 0.23.1",
  "bytes",
- "encoding_rs",
  "futures-core",
  "futures-util",
  "h2",
@@ -6662,7 +6601,6 @@ dependencies = [
  "hyper-util",
  "js-sys",
  "log",
- "mime",
  "mime_guess",
  "percent-encoding",
  "pin-project-lite",
@@ -6672,7 +6610,6 @@ dependencies = [
  "rustls-platform-verifier",
  "serde",
  "serde_json",
- "serde_urlencoded",
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
@@ -8097,6 +8034,7 @@ dependencies = [
  "tensa-audio-train",
  "tensa-cohere-asr",
  "tensa-core",
+ "tensa-hub",
  "tensa-index-tts",
  "tensa-lm-train",
  "tensa-runtime",
@@ -8115,13 +8053,11 @@ dependencies = [
 name = "tensa-cohere-asr"
 version = "0.14.0"
 dependencies = [
+ "axum",
  "blake3",
- "futures-util",
  "half",
  "hound",
- "indicatif",
  "rand 0.9.5",
- "reqwest 0.13.5",
  "rustfft",
  "safetensors",
  "serde",
@@ -8130,11 +8066,13 @@ dependencies = [
  "tempfile",
  "tensa-core",
  "tensa-cuda",
+ "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
  "thiserror 2.0.21",
  "tokenizers 0.23.2",
+ "tokio",
  "tracing",
  "unicode-normalization",
 ]
@@ -8154,12 +8092,41 @@ name = "tensa-core"
 version = "0.14.0"
 dependencies = [
  "half",
+ "proptest",
  "safetensors",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+]
+
+[[package]]
+name = "tensa-cosyvoice3"
+version = "0.14.0"
+dependencies = [
+ "half",
+ "hound",
+ "rand 0.9.5",
+ "realfft",
+ "rubato",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "sha2",
+ "symphonia 0.5.5",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+ "typed-builder",
+ "unicode-normalization",
+ "uuid",
+ "winnow",
 ]
 
 [[package]]
@@ -8373,6 +8340,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-hub"
+version = "0.14.0"
+dependencies = [
+ "axum",
+ "futures-util",
+ "indicatif",
+ "reqwest 0.13.5",
+ "secrecy",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "tensa-import"
 version = "0.14.0"
 dependencies = [
@@ -8430,6 +8416,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-inkling2"
+version = "0.14.0"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "half",
+ "image",
+ "proptest",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-metal-build",
+ "tensa-ops",
+ "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "tensa-lm-train"
 version = "0.14.0"
 dependencies = [
@@ -8465,15 +8475,14 @@ name = "tensa-ltx"
 version = "0.14.0"
 dependencies = [
  "dirs",
- "futures-util",
  "half",
- "reqwest 0.13.5",
  "safetensors",
  "serde",
  "serde_json",
  "tempfile",
  "tensa-core",
  "tensa-cuda",
+ "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
@@ -8705,12 +8714,15 @@ dependencies = [
  "tensa-audio-train",
  "tensa-cohere-asr",
  "tensa-core",
+ "tensa-cosyvoice3",
  "tensa-embedding-gemma2",
  "tensa-f5-tts",
  "tensa-fish-realtime",
  "tensa-flux-schnell",
  "tensa-gemma4",
+ "tensa-hub",
  "tensa-index-tts",
+ "tensa-inkling2",
  "tensa-lm-train",
  "tensa-ltx",
  "tensa-ops",
@@ -8779,12 +8791,9 @@ dependencies = [
 name = "tensa-unlimited-svg"
 version = "0.14.0"
 dependencies = [
- "futures-util",
  "half",
  "image",
- "indicatif",
  "rand 0.9.5",
- "reqwest 0.13.5",
  "roxmltree",
  "safetensors",
  "serde",
@@ -8792,6 +8801,7 @@ dependencies = [
  "tempfile",
  "tensa-core",
  "tensa-cuda",
+ "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",
@@ -8821,10 +8831,10 @@ dependencies = [
 name = "tensa-voxcpm"
 version = "0.14.0"
 dependencies = [
+ "axum",
  "dirs",
  "getrandom 0.4.3",
  "half",
- "hf-hub",
  "hound",
  "rstest",
  "rubato",
@@ -8833,6 +8843,7 @@ dependencies = [
  "tempfile",
  "tensa-core",
  "tensa-cuda",
+ "tensa-hub",
  "tensa-metal",
  "tensa-metal-build",
  "tensa-ops",

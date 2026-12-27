@@ -435,8 +435,8 @@ pub struct ModelAliasInfo {
 }
 
 impl ModelAliasInfo {
-    /// Whether this `/v1/models` entry can serve Chat endpoints (`qwen4`, `gemma4`, or `chat`
-    /// capability; entries without metadata are treated as legacy Qwen4 aliases).
+    /// Whether this `/v1/models` entry can serve Chat endpoints (`qwen4`, `gemma4`, `inkling2`,
+    /// or `chat` capability; entries without metadata are treated as legacy Qwen4 aliases).
     #[must_use]
     pub fn is_chat_model(&self) -> bool {
         let family = self
@@ -444,7 +444,7 @@ impl ModelAliasInfo {
             .as_ref()
             .map(|snap| snap.descriptor.family.as_str())
             .or(self.owned_by.as_deref());
-        if matches!(family, Some("qwen4" | "gemma4")) {
+        if matches!(family, Some("qwen4" | "gemma4" | "inkling2")) {
             return true;
         }
         if let Some(ref snap) = self.tensa {
@@ -1066,5 +1066,25 @@ mod tests {
         let b = make_id("msg");
         assert!(a.starts_with("msg_") && b.starts_with("msg_"));
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn test_should_recognize_inkling2_and_gemma4_and_qwen4_as_chat_models() {
+        for family in ["qwen4", "gemma4", "inkling2"] {
+            let info = ModelAliasInfo {
+                id: family.to_owned(),
+                owned_by: Some(family.to_owned()),
+                description: None,
+                tensa: None,
+            };
+            assert!(info.is_chat_model(), "expected {family} to be a chat model");
+        }
+        let tts = ModelAliasInfo {
+            id: "voxcpm2".to_owned(),
+            owned_by: Some("voxcpm".to_owned()),
+            description: None,
+            tensa: None,
+        };
+        assert!(!tts.is_chat_model());
     }
 }

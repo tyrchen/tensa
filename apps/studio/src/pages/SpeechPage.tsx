@@ -1,6 +1,7 @@
-import { AudioLines, Cpu, Sparkles } from "lucide-react";
+import { AudioLines, Cpu, Sparkles, Waves } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import type { ModelSnapshot } from "../runtimeApi";
+import { CosyVoice3Workbench } from "./speech/CosyVoice3Workbench";
 import { F5TtsWorkbench, type F5TtsVoiceDto } from "./speech/F5TtsWorkbench";
 import { IndexTtsWorkbench, type IndexTtsVoiceDto } from "./speech/IndexTtsWorkbench";
 import {
@@ -14,7 +15,7 @@ interface SpeechPageProps {
   onModelActivity: () => void;
 }
 
-type SpeechEngine = "voxcpm2" | "indextts" | "f5tts";
+type SpeechEngine = "voxcpm2" | "cosyvoice3" | "indextts" | "f5tts";
 
 export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
   const [engine, setEngine] = useState<SpeechEngine>("voxcpm2");
@@ -27,15 +28,13 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
     () => models.filter((m) => m.descriptor.capabilities.includes("tts")),
     [models],
   );
-  const voxModel = useMemo(
+  const cv3Model = useMemo(
     () =>
-      ttsModels.find((m) => {
-        const fam = m.descriptor.family.toLowerCase();
-        if (fam === "voxcpm") return true;
-        if (fam === "index-tts" || fam === "f5-tts") return false;
-        const id = m.descriptor.id.toLowerCase();
-        return !id.includes("indextts") && !id.includes("f5-tts") && !id.includes("f5tts");
-      })?.descriptor.id,
+      ttsModels.find(
+        (m) =>
+          m.descriptor.family === "cosyvoice3" ||
+          m.descriptor.id.toLowerCase().includes("cosyvoice"),
+      )?.descriptor.id,
     [ttsModels],
   );
   const ittsModel = useMemo(
@@ -56,6 +55,28 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
       })?.descriptor.id,
     [ttsModels],
   );
+  const voxModel = useMemo(
+    () =>
+      ttsModels.find((m) => {
+        const fam = m.descriptor.family.toLowerCase();
+        if (fam === "voxcpm") return true;
+        if (fam === "cosyvoice3" || fam === "index-tts" || fam === "f5-tts") return false;
+        const id = m.descriptor.id.toLowerCase();
+        return (
+          !id.includes("cosyvoice") &&
+          !id.includes("indextts") &&
+          !id.includes("f5-tts") &&
+          !id.includes("f5tts")
+        );
+      })?.descriptor.id,
+    [ttsModels],
+  );
+
+  useEffect(() => {
+    if (!voxModel && cv3Model && engine === "voxcpm2") {
+      setEngine("cosyvoice3");
+    }
+  }, [voxModel, cv3Model, engine]);
 
   const refreshVoices = useCallback(async () => {
     try {
@@ -94,10 +115,12 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
             </h1>
             <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
               {engine === "voxcpm2"
-                ? "VoxCPM2 · 48 kHz streaming TTS, 3-step voice cloning & LoRA recording studio"
-                : engine === "indextts"
-                  ? "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek pacing & live streaming audition"
-                  : "F5-TTS v1 · Pure-Rust BF16 NAX faster-than-real-time bilingual TTS & hot-swappable LoRA voices"}
+                ? "VoxCPM2 · Natural voices, instant cloning & voice training"
+                : engine === "cosyvoice3"
+                  ? "Fun-CosyVoice 3.0 · Expressive speech, dialects & voice cloning"
+                  : engine === "indextts"
+                    ? "IndexTTS-2.5 · Director scripts & fine-grained emotion control"
+                    : "F5-TTS v1 · Fast bilingual speech & custom voice adapters"}
             </p>
           </div>
         </div>
@@ -114,11 +137,18 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
           >
             <AudioLines className="h-3.5 w-3.5" />
             VoxCPM2
-            {voxModel && (
-              <span className="hidden font-mono text-[10px] opacity-65 sm:inline">
-                ({voxModel})
-              </span>
-            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setEngine("cosyvoice3")}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1 text-xs font-medium transition ${
+              engine === "cosyvoice3"
+                ? "bg-white text-[#141413] shadow-2xs dark:bg-[#262624] dark:text-[#F4F3EE]"
+                : "text-[#6B6A64] dark:text-[#9E9C94]"
+            }`}
+          >
+            <Waves className="h-3.5 w-3.5" />
+            CosyVoice3
           </button>
           <button
             type="button"
@@ -131,11 +161,6 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
           >
             <Sparkles className="h-3.5 w-3.5" />
             IndexTTS-2.5
-            {ittsModel && (
-              <span className="hidden font-mono text-[10px] opacity-65 sm:inline">
-                ({ittsModel})
-              </span>
-            )}
           </button>
           <button
             type="button"
@@ -162,6 +187,14 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
         <VoxCpmWorkbench
           modelId={voxModel}
           presets={presets}
+          savedVoices={savedVoices}
+          onRefreshVoices={refreshVoices}
+          onModelActivity={onModelActivity}
+        />
+      </div>
+      <div className={engine === "cosyvoice3" ? "flex min-h-0 flex-1 flex-col overflow-hidden" : "hidden"}>
+        <CosyVoice3Workbench
+          modelId={cv3Model}
           savedVoices={savedVoices}
           onRefreshVoices={refreshVoices}
           onModelActivity={onModelActivity}
