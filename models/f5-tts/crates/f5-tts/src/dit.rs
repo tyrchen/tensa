@@ -840,7 +840,15 @@ impl<B: PrimBackend> F5DiT<B> {
     /// Propagates file I/O or missing-key errors.
     pub fn load_lora(&self, dev: &Device<B>, path: &Path) -> Result<()> {
         let raw = fs::read(path)?;
-        let st = SafeTensors::deserialize(&raw)?;
+        self.load_lora_bytes(dev, &raw)
+    }
+
+    /// Loads LoRA adapter parameters directly from an in-memory safetensors byte slice.
+    ///
+    /// # Errors
+    /// Propagates safetensors deserialization or shape-mismatch errors.
+    pub fn load_lora_bytes(&self, dev: &Device<B>, raw: &[u8]) -> Result<()> {
+        let st = SafeTensors::deserialize(raw)?;
         let lora = self.lora_named_parameters();
         for (k, p) in lora {
             let expected = p.data().dims().to_vec();

@@ -19,6 +19,6 @@ pub use dit::{
 pub use tensa_nn::{LoraConfig, LoraLinear};
 pub use tokenizer::{F5Tokenizer, normalize_zh_numbers};
 pub use voices::{
-    F5VoiceMeta, F5VoiceName, F5VoiceStore, LoadedF5Voice, MAX_LORA_BYTES, MAX_REF_TEXT_BYTES,
-    MAX_REF_WAV_BYTES, SaveF5VoiceInput,
+    F5VoiceMeta, F5VoiceName, F5VoiceSnapshot, F5VoiceStore, LoadedF5Voice, MAX_LORA_BYTES,
+    MAX_LORA_RANK, MAX_REF_TEXT_BYTES, MAX_REF_WAV_BYTES, SaveF5VoiceInput,
 };

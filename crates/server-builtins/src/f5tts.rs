@@ -30,8 +30,8 @@ use tensa_core::Backend;
 use tensa_f5_tts::{
     F5Config, F5DiT, F5Tokenizer, F5VoiceMeta, F5VoiceName, F5VoiceStore, LoraConfig,
     MAX_LORA_BYTES, MAX_REF_TEXT_BYTES, MAX_REF_WAV_BYTES, SaveF5VoiceInput, TARGET_SR,
-    decode_wav_bytes_24k_normalized, encode_wav_pcm16_24k_bytes, load_wav_24k_normalized,
-    normalize_ref_text, synthesize_f5_clip, vocos_mel_f5,
+    decode_wav_bytes_24k_normalized, encode_wav_pcm16_24k_bytes, normalize_ref_text,
+    synthesize_f5_clip, vocos_mel_f5,
 };
 use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
@@ -187,24 +187,76 @@ pub fn resolve_vocos_file(explicit: Option<&Path>) -> Option<PathBuf> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct LoraCacheKey {
-    path: PathBuf,
-    mtime_ns: u128,
-    rank: usize,
-    alpha_bits: u32,
+enum LoraCacheKey {
+    File {
+        path: PathBuf,
+        mtime_ns: u128,
+        rank: usize,
+        alpha_bits: u32,
+    },
+    Bytes {
+        hash: u64,
+        len: usize,
+        rank: usize,
+        alpha_bits: u32,
+    },
 }
 
-fn lora_cache_key(path: &Path, rank: usize, alpha: f32) -> LoraCacheKey {
-    let mtime_ns = fs::metadata(path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    LoraCacheKey {
-        path: path.to_path_buf(),
-        mtime_ns,
-        rank,
-        alpha_bits: alpha.to_bits(),
+#[derive(Debug, Clone)]
+enum LoraSource {
+    File {
+        path: PathBuf,
+        rank: usize,
+        alpha: f32,
+    },
+    Bytes {
+        hash: u64,
+        bytes: Arc<Vec<u8>>,
+        rank: usize,
+        alpha: f32,
+    },
+}
+
+impl LoraSource {
+    fn rank(&self) -> usize {
+        match self {
+            Self::File { rank, .. } | Self::Bytes { rank, .. } => *rank,
+        }
+    }
+
+    fn alpha(&self) -> f32 {
+        match self {
+            Self::File { alpha, .. } | Self::Bytes { alpha, .. } => *alpha,
+        }
+    }
+
+    fn cache_key(&self) -> LoraCacheKey {
+        match self {
+            Self::File { path, rank, alpha } => {
+                let mtime_ns = fs::metadata(path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_nanos());
+                LoraCacheKey::File {
+                    path: path.clone(),
+                    mtime_ns,
+                    rank: *rank,
+                    alpha_bits: alpha.to_bits(),
+                }
+            }
+            Self::Bytes {
+                hash,
+                bytes,
+                rank,
+                alpha,
+            } => LoraCacheKey::Bytes {
+                hash: *hash,
+                len: bytes.len(),
+                rank: *rank,
+                alpha_bits: alpha.to_bits(),
+            },
+        }
     }
 }
 
@@ -220,7 +272,7 @@ struct F5SynthJob {
     ref_wav_24k: Vec<f32>,
     ref_hash: u64,
     ref_text: String,
-    lora: Option<(PathBuf, usize, f32)>,
+    lora: Option<LoraSource>,
     steps: usize,
     use_epss: bool,
     cfg: f32,
@@ -370,30 +422,38 @@ impl LoadedF5Tts {
                 };
 
                 let load_model =
-                    |lora: Option<&(PathBuf, usize, f32)>| -> Result<F5DiT<tensa::DefaultBackend>, String> {
+                    |lora: Option<&LoraSource>| -> Result<F5DiT<tensa::DefaultBackend>, String> {
                         let f5_cfg = F5Config {
                             text_num_embeds: tok.vocab_size(),
                             ..F5Config::default()
                         };
-                        let lora_cfg = lora.map_or_else(LoraConfig::default, |&(_, r, a)| {
-                            LoraConfig { rank: r, alpha: a }
+                        let lora_cfg = lora.map_or_else(LoraConfig::default, |src| LoraConfig {
+                            rank: src.rank(),
+                            alpha: src.alpha(),
                         });
                         let mut m = F5DiT::load_hf(&dev, &model_file, f5_cfg, lora_cfg)
                             .map_err(|e| format!("F5DiT load failed: {e}"))?;
-                        if let Some((lp, _, _)) = lora {
-                            m.load_lora(&dev, lp)
-                                .map_err(|e| format!("F5 LoRA load failed: {e}"))?;
+                        if let Some(src) = lora {
+                            match src {
+                                LoraSource::File { path, .. } => m
+                                    .load_lora(&dev, path)
+                                    .map_err(|e| format!("F5 LoRA load failed: {e}"))?,
+                                LoraSource::Bytes { bytes, .. } => {
+                                    m.load_lora_bytes(&dev, bytes)
+                                        .map_err(|e| format!("F5 LoRA load failed: {e}"))?
+                                }
+                            }
                         }
                         m.prepare_for_inference(true)
                             .map_err(|e| format!("F5 BF16 prepare failed: {e}"))?;
                         Ok(m)
                     };
 
-                let mut active_lora_key = init_lora
-                    .as_ref()
-                    .map(|(p, r, a)| lora_cache_key(p, *r, *a));
+                let init_lora_src =
+                    init_lora.map(|(path, rank, alpha)| LoraSource::File { path, rank, alpha });
+                let mut active_lora_key = init_lora_src.as_ref().map(LoraSource::cache_key);
                 let mut model: Option<F5DiT<tensa::DefaultBackend>> =
-                    match load_model(init_lora.as_ref()) {
+                    match load_model(init_lora_src.as_ref()) {
                         Ok(m) => Some(m),
                         Err(err) => {
                             let _ = ready_tx.send(Err(err));
@@ -421,13 +481,11 @@ impl LoadedF5Tts {
                         F5Command::Synthesize { job, reply } => {
                             let res = backend.with_autoreleasepool(|| {
                                 let t0 = Instant::now();
-                                let desired_key = job
-                                    .lora
-                                    .as_ref()
-                                    .map(|(p, r, a)| lora_cache_key(p, *r, *a));
+                                let desired_key = job.lora.as_ref().map(LoraSource::cache_key);
                                 if model.is_none() || desired_key != active_lora_key {
-                                    // Drop old BF16 weights and invalidate active key before loading
-                                    // the next LoRA variant so a failed load never poisons future calls.
+                                    // Drop old BF16 weights and invalidate active key before
+                                    // loading the next LoRA variant so a failed load never poisons
+                                    // future calls.
                                     model = None;
                                     active_lora_key = None;
                                     let loaded = load_model(job.lora.as_ref())?;
@@ -706,26 +764,32 @@ pub async fn synthesize_f5tts(
                 .await
                 .map_err(|e| format!("WAV decode worker failed: {e}"))?
                 .map_err(|e| e.to_string())?;
-        (wav_24k, hash, ref_txt, handle.default_lora().cloned())
+        let default_lora = handle
+            .default_lora()
+            .cloned()
+            .map(|(path, rank, alpha)| LoraSource::File { path, rank, alpha });
+        (wav_24k, hash, ref_txt, default_lora)
     } else if let Some(voice_raw) = params.voice.map(str::trim).filter(|s| !s.is_empty()) {
         let vname = F5VoiceName::parse(voice_raw).map_err(|e| e.to_string())?;
         let voices_dir = handle.voices_dir().to_path_buf();
         let loaded = tokio::task::spawn_blocking(move || {
             let store = F5VoiceStore::open(voices_dir)?;
-            let v = store.load_for_synthesis(&vname)?;
-            let raw_bytes = fs::read(&v.ref_wav_path)?;
-            let hash = hash_bytes(&raw_bytes);
-            let (wav_24k, _) = load_wav_24k_normalized(&v.ref_wav_path)?;
-            Ok::<_, tensa_audio_train::AudioTrainError>((v, wav_24k, hash))
+            let snap = store.load_snapshot(&vname)?;
+            let hash = hash_bytes(&snap.ref_wav_bytes);
+            let (wav_24k, _) = decode_wav_bytes_24k_normalized(&snap.ref_wav_bytes)?;
+            let lora = snap.lora_bytes.map(|bytes| LoraSource::Bytes {
+                hash: hash_bytes(&bytes),
+                bytes: Arc::new(bytes),
+                rank: snap.meta.lora_rank,
+                alpha: snap.meta.lora_alpha,
+            });
+            Ok::<_, tensa_audio_train::AudioTrainError>((snap.meta.ref_text, wav_24k, hash, lora))
         })
         .await
         .map_err(|e| format!("voice load worker failed: {e}"))?
         .map_err(|e| e.to_string())?;
-        let (v, wav_24k, hash) = loaded;
-        let lora = v
-            .lora_path
-            .map(|p| (p, v.meta.lora_rank, v.meta.lora_alpha));
-        (wav_24k, hash, v.meta.ref_text, lora)
+        let (ref_text, wav_24k, hash, lora) = loaded;
+        (wav_24k, hash, ref_text, lora)
     } else {
         return Err(
             "F5-TTS requires either a saved `voice` profile or inline `refAudioBase64` + `refText`"

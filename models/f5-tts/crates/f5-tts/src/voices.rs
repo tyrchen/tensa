@@ -8,15 +8,15 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex, OnceLock,
+        OnceLock, RwLock,
         atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 
-fn voice_store_write_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+fn voice_store_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
 }
 
 fn next_staging_id() -> u64 {
@@ -133,6 +133,19 @@ pub struct LoadedF5Voice {
     pub lora_path: Option<PathBuf>,
 }
 
+/// Self-contained in-memory snapshot of one voice profile (`meta` + `ref.wav` + optional
+/// `lora.safetensors`), captured atomically under a shared store read lock so concurrent updates
+/// or deletes can never tear an in-flight synthesis request.
+#[derive(Debug, Clone)]
+pub struct F5VoiceSnapshot {
+    /// Persisted voice metadata.
+    pub meta: F5VoiceMeta,
+    /// Canonical 24 kHz reference WAV bytes.
+    pub ref_wav_bytes: Vec<u8>,
+    /// Optional raw LoRA safetensors bytes matching `meta.lora_rank` / `meta.lora_alpha`.
+    pub lora_bytes: Option<Vec<u8>>,
+}
+
 /// On-disk F5-TTS voice library (`<root>/<voice_name>/{meta.json,ref.wav,[lora.safetensors]}`).
 #[derive(Debug, Clone)]
 pub struct F5VoiceStore {
@@ -183,6 +196,9 @@ impl F5VoiceStore {
     /// # Errors
     /// Propagates directory read errors.
     pub fn list(&self) -> Result<Vec<F5VoiceMeta>> {
+        let _guard = voice_store_lock()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut out = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
@@ -210,6 +226,13 @@ impl F5VoiceStore {
     /// # Errors
     /// Returns [`AudioTrainError::InvalidArg`] if the voice does not exist or is incomplete.
     pub fn load_for_synthesis(&self, name: &F5VoiceName) -> Result<LoadedF5Voice> {
+        let _guard = voice_store_lock()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.load_for_synthesis_unlocked(name)
+    }
+
+    fn load_for_synthesis_unlocked(&self, name: &F5VoiceName) -> Result<LoadedF5Voice> {
         let dir = self.voice_dir(name)?;
         let meta_path = dir.join("meta.json");
         let ref_wav_path = dir.join("ref.wav");
@@ -248,12 +271,38 @@ impl F5VoiceStore {
         })
     }
 
+    /// Atomically reads metadata, `ref.wav`, and optional `lora.safetensors` under a single
+    /// shared read lock so concurrent profile overwrites or deletions cannot tear an in-flight
+    /// synthesis request.
+    ///
+    /// # Errors
+    /// Returns [`AudioTrainError::InvalidArg`] if the voice does not exist or is incomplete.
+    pub fn load_snapshot(&self, name: &F5VoiceName) -> Result<F5VoiceSnapshot> {
+        let _guard = voice_store_lock()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let loaded = self.load_for_synthesis_unlocked(name)?;
+        let ref_wav_bytes = fs::read(&loaded.ref_wav_path)?;
+        let lora_bytes = match loaded.lora_path {
+            Some(ref lp) => Some(fs::read(lp)?),
+            None => None,
+        };
+        Ok(F5VoiceSnapshot {
+            meta: loaded.meta,
+            ref_wav_bytes,
+            lora_bytes,
+        })
+    }
+
     /// Reads the saved 24 kHz `ref.wav` bytes for audio preview.
     ///
     /// # Errors
     /// Returns an error if the voice does not exist or cannot be read.
     pub fn read_ref_wav(&self, name: &F5VoiceName) -> Result<Vec<u8>> {
-        let loaded = self.load_for_synthesis(name)?;
+        let _guard = voice_store_lock()
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let loaded = self.load_for_synthesis_unlocked(name)?;
         Ok(fs::read(loaded.ref_wav_path)?)
     }
 
@@ -362,8 +411,8 @@ impl F5VoiceStore {
 
         // Serialize directory publication and stage all assets in a unique sibling directory
         // before swapping into place so concurrent saves never mix ref.wav and meta.json.
-        let _guard = voice_store_write_lock()
-            .lock()
+        let _guard = voice_store_lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let stage_id = next_staging_id();
         let pid = std::process::id();
@@ -411,8 +460,8 @@ impl F5VoiceStore {
     /// Returns [`AudioTrainError::InvalidArg`] if the voice does not exist or propagates I/O
     /// errors.
     pub fn delete(&self, name: &F5VoiceName) -> Result<()> {
-        let _guard = voice_store_write_lock()
-            .lock()
+        let _guard = voice_store_lock()
+            .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = self.voice_dir(name)?;
         if !dir.exists() {
