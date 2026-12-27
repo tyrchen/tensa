@@ -1,6 +1,6 @@
 //! 8-dimensional Full Lifecycle Closure and `NemotronPrefixCache` snapshot/restore numerical
 //! parity tests on Apple Metal (`clade:RFC-160`, `clade:PLAN-122` Phase 3).
-#![cfg(any(target_os = "macos", target_os = "ios"))]
+#![cfg(any(target_os = "macos", target_os = "ios", feature = "cuda"))]
 #![forbid(unsafe_code)]
 #![allow(
     clippy::disallowed_methods,
@@ -18,12 +18,26 @@ use std::{
 use half::bf16;
 use nemotron_conformance::reference::{NemotronRefLayer, NemotronRefModel};
 use safetensors::{Dtype, tensor::TensorView};
-use tensa_metal::MetalContext;
+#[cfg(feature = "cuda")]
+use tensa_cuda::CudaContext as TestBackend;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+use tensa_metal::MetalContext as TestBackend;
 use tensa_nemotron::{
     FinishReason, GenerationOptions, NemotronChatModel, NemotronChatTemplate, NemotronConfig,
     NemotronEngine, NemotronKvPrecision, NemotronPrefixCache, NemotronSessionId, SamplingParams,
     SessionState,
 };
+
+fn new_test_dev() -> Arc<TestBackend> {
+    #[cfg(feature = "cuda")]
+    {
+        Arc::new(TestBackend::with_ordinal(0).expect("cuda"))
+    }
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+    {
+        Arc::new(TestBackend::new().expect("metal"))
+    }
+}
 
 fn small_config_json() -> &'static str {
     r#"{
@@ -354,7 +368,7 @@ fn write_synthetic_bf16_dir(dir: &Path, seed: u64) -> NemotronConfig {
 fn prefix_cache_snapshot_restore_is_bitwise_equivalent_for_bf16_and_rotq4() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let _cfg = write_synthetic_bf16_dir(tmp.path(), 0x51A9_0001);
-    let dev = Arc::new(MetalContext::new().expect("metal"));
+    let dev = new_test_dev();
     let mut engine = NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load");
 
     let prefix: Vec<u32> = (1..=20).collect();
@@ -410,7 +424,7 @@ fn prefix_cache_snapshot_restore_is_bitwise_equivalent_for_bf16_and_rotq4() {
 fn chat_model_8dim_lifecycle_cancel_isolation_and_prefix_reuse() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let _cfg = write_synthetic_bf16_dir(tmp.path(), 0x71FE_0002);
-    let dev = Arc::new(MetalContext::new().expect("metal"));
+    let dev = new_test_dev();
     let mut chat = NemotronChatModel::load_with_prefix_slots(
         Arc::clone(&dev),
         tmp.path(),
@@ -488,7 +502,7 @@ fn chat_model_8dim_lifecycle_cancel_isolation_and_prefix_reuse() {
 fn speculative_verify_and_gpu_topk_match_non_speculative_reference() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let _cfg = write_synthetic_bf16_dir(tmp.path(), 0x5EC0_2026);
-    let dev = Arc::new(MetalContext::new().expect("metal"));
+    let dev = new_test_dev();
 
     // 1. Direct engine check: speculative verify + partial rollback leaves hybrid Mamba-2 + NoPE
     // cache identical to single-token stepping.

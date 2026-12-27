@@ -4,7 +4,7 @@
 //! - `SharedMoeRouterOps` (warp-parallel & group-limited Sigmoid + Bias Top-K)
 //! - `SharedRelu2MoeOps` (BF16, NVFP4 ungrouped/grouped, MXFP8, MLX-Affine Q4/Q8 ungrouped/grouped)
 //! - `SharedNopeAttnOps` (BF16 GQA, Split-KV FlashDecoding, 4-bit Hadamard Rotated KV)
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", feature = "cuda"))]
 #![forbid(unsafe_code)]
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
@@ -16,14 +16,32 @@ use tensa_core::{
     dequantize_mxfp8_block32_to_f32, dequantize_nvfp4_block16_to_f32, f32_to_f8e4m3,
     f32_to_fp4_e2m1, f32_to_ue8m0_ceil, quantize_bf16_mlx_affine,
 };
-use tensa_metal::MetalContext;
+#[cfg(feature = "cuda")]
+use tensa_cuda::CudaContext as TestBackend;
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+use tensa_metal::MetalContext as TestBackend;
+#[cfg(feature = "cuda")]
+use tensa_ops::cuda::SharedOpsLibrary;
+#[cfg(all(target_os = "macos", not(feature = "cuda")))]
+use tensa_ops::metal::SharedOpsLibrary;
 use tensa_ops::{
     KvHadamardParams, KvRotQuant4bParams, LOGITS_TOPK_CHUNK_SIZE, Mamba2ConvParams,
     Mamba2NormParams, Mamba2SsmParams, MoeFusedRouterParams, MoeSigmoidRouterParams,
     NVFP_MOE_TILE_BYTES, NopeAttnParams, NopeKvAppendParams, Relu2MoeParams, SharedKvRotOps,
     SharedMamba2Ops, SharedMoeRouterOps, SharedNopeAttnOps, SharedNvfpOps, SharedRelu2MoeOps,
-    kv_rot_4b_group_size, metal::SharedOpsLibrary,
+    kv_rot_4b_group_size,
 };
+
+fn new_test_ctx() -> Arc<TestBackend> {
+    #[cfg(feature = "cuda")]
+    {
+        Arc::new(TestBackend::with_ordinal(0).expect("cuda context"))
+    }
+    #[cfg(all(target_os = "macos", not(feature = "cuda")))]
+    {
+        Arc::new(TestBackend::new().expect("metal context"))
+    }
+}
 
 struct Rng(u64);
 impl Rng {
@@ -136,7 +154,7 @@ fn relu2(x: f32) -> f32 {
 
 #[test]
 fn test_mamba2_conv_step_chunked_ssd_and_gated_norm_metal_parity() {
-    let ctx = Arc::new(MetalContext::new().expect("metal context"));
+    let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
     let ops = SharedMamba2Ops::from_library(ctx.as_ref(), lib.library()).expect("mamba2 ops");
 
@@ -324,12 +342,12 @@ fn test_mamba2_conv_step_chunked_ssd_and_gated_norm_metal_parity() {
         )
         .expect("ssm_step");
         sb.commit_and_wait().expect("step wait");
-        y_step_all.extend_from_slice(&read_f32::<MetalContext>(&y_step_one));
+        y_step_all.extend_from_slice(&read_f32::<TestBackend>(&y_step_one));
     }
 
-    let y_chunk = read_f32::<MetalContext>(&y_chunk_buf);
-    let ssm_chunk = read_f32::<MetalContext>(&ssm_chunk_buf);
-    let ssm_step = read_f32::<MetalContext>(&ssm_step_buf);
+    let y_chunk = read_f32::<TestBackend>(&y_chunk_buf);
+    let ssm_chunk = read_f32::<TestBackend>(&ssm_chunk_buf);
+    let ssm_step = read_f32::<TestBackend>(&ssm_step_buf);
     assert!(
         max_abs_diff(&y_chunk, &y_step_all) < 5e-5,
         "GPU Chunked SSD vs GPU ssm_step Y diff: {}",
@@ -357,7 +375,7 @@ fn test_mamba2_conv_step_chunked_ssd_and_gated_norm_metal_parity() {
             cpu_xbc[step * conv_dim + ch] = bf16::from_f32(silu(acc)).to_f32();
         }
     }
-    let gpu_xbc = read_bf16::<MetalContext>(&x_bc_buf);
+    let gpu_xbc = read_bf16::<TestBackend>(&x_bc_buf);
     assert!(
         max_abs_diff(&cpu_xbc, &gpu_xbc) < 5e-3,
         "conv1d_silu diff: {}",
@@ -412,7 +430,7 @@ fn test_mamba2_conv_step_chunked_ssd_and_gated_norm_metal_parity() {
             }
         }
     }
-    let gpu_norm = read_bf16::<MetalContext>(&norm_out_buf);
+    let gpu_norm = read_bf16::<TestBackend>(&norm_out_buf);
     assert!(
         max_abs_diff(&cpu_norm, &gpu_norm) <= 0.02,
         "grouped_rmsnorm_gated diff: {}",
@@ -422,7 +440,7 @@ fn test_mamba2_conv_step_chunked_ssd_and_gated_norm_metal_parity() {
 
 #[test]
 fn test_moe_sigmoid_bias_router_warp_and_grouped_metal_parity() {
-    let ctx = Arc::new(MetalContext::new().expect("metal context"));
+    let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
     let ops = SharedMoeRouterOps::from_library(ctx.as_ref(), lib.library()).expect("router ops");
 
@@ -473,8 +491,8 @@ fn test_moe_sigmoid_bias_router_warp_and_grouped_metal_parity() {
         .expect("router");
         batch.commit_and_wait().expect("wait");
 
-        let gpu_idx = read_u32::<MetalContext>(&idx_buf);
-        let gpu_w = read_f32::<MetalContext>(&w_buf);
+        let gpu_idx = read_u32::<TestBackend>(&idx_buf);
+        let gpu_w = read_f32::<TestBackend>(&w_buf);
 
         // Exact CPU reference
         let g_size = e / ng;
@@ -565,8 +583,8 @@ fn test_moe_sigmoid_bias_router_warp_and_grouped_metal_parity() {
     .expect("fused router");
     batch.commit_and_wait().expect("wait");
 
-    let gpu_idx = read_u32::<MetalContext>(&idx_buf);
-    let gpu_w = read_f32::<MetalContext>(&topw_buf);
+    let gpu_idx = read_u32::<TestBackend>(&idx_buf);
+    let gpu_w = read_f32::<TestBackend>(&topw_buf);
     let mut scores = vec![0.0f32; e];
     let mut choice = vec![0.0f32; e];
     for ei in 0..e {
@@ -591,7 +609,7 @@ fn test_moe_sigmoid_bias_router_warp_and_grouped_metal_parity() {
 
 #[test]
 fn test_relu2_moe_bf16_nvfp4_mxfp8_and_mlx_q4_q8_metal_parity() {
-    let ctx = Arc::new(MetalContext::new().expect("metal context"));
+    let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
     let nvfp_ops = SharedNvfpOps::from_library(ctx.as_ref(), lib.library()).expect("nvfp ops");
     let moe_ops = SharedRelu2MoeOps::from_library(lib.library()).expect("relu2 moe ops");
@@ -699,7 +717,7 @@ fn test_relu2_moe_bf16_nvfp4_mxfp8_and_mlx_q4_q8_metal_parity() {
         &bf16_bytes_to_f32(&w1_bf16_bytes),
         &bf16_bytes_to_f32(&w2_bf16_bytes),
     );
-    assert!(max_abs_diff(&exp_bf16, &read_f32::<MetalContext>(&out_buf)) < 2e-3);
+    assert!(max_abs_diff(&exp_bf16, &read_f32::<TestBackend>(&out_buf)) < 2e-3);
 
     // 2. MLX-Affine Q4 (ungrouped + grouped) and Q8
     for bits in [4u32, 8u32] {
@@ -743,9 +761,9 @@ fn test_relu2_moe_bf16_nvfp4_mxfp8_and_mlx_q4_q8_metal_parity() {
             .expect("mlx moe");
         b.commit_and_wait().expect("wait");
         assert!(
-            max_abs_diff(&exp_q, &read_f32::<MetalContext>(&out_buf)) < 2e-3,
+            max_abs_diff(&exp_q, &read_f32::<TestBackend>(&out_buf)) < 2e-3,
             "mlx {bits}b ungrouped diff: {}",
-            max_abs_diff(&exp_q, &read_f32::<MetalContext>(&out_buf))
+            max_abs_diff(&exp_q, &read_f32::<TestBackend>(&out_buf))
         );
 
         // Grouped (4-bit)
@@ -772,9 +790,9 @@ fn test_relu2_moe_bf16_nvfp4_mxfp8_and_mlx_q4_q8_metal_parity() {
                 .expect("mlx grouped moe");
             b.commit_and_wait().expect("wait");
             assert!(
-                max_abs_diff(&exp_q, &read_f32::<MetalContext>(&out_buf)) < 2e-3,
+                max_abs_diff(&exp_q, &read_f32::<TestBackend>(&out_buf)) < 2e-3,
                 "mlx 4b grouped diff: {}",
-                max_abs_diff(&exp_q, &read_f32::<MetalContext>(&out_buf))
+                max_abs_diff(&exp_q, &read_f32::<TestBackend>(&out_buf))
             );
         }
     }
@@ -847,9 +865,9 @@ fn test_relu2_moe_bf16_nvfp4_mxfp8_and_mlx_q4_q8_metal_parity() {
             .expect("nvfp4 moe");
         b.commit_and_wait().expect("wait");
         assert!(
-            max_abs_diff(&exp_nvfp4, &read_f32::<MetalContext>(&out_buf)) < 3e-3,
+            max_abs_diff(&exp_nvfp4, &read_f32::<TestBackend>(&out_buf)) < 3e-3,
             "nvfp4 grouped={grouped} diff: {}",
-            max_abs_diff(&exp_nvfp4, &read_f32::<MetalContext>(&out_buf))
+            max_abs_diff(&exp_nvfp4, &read_f32::<TestBackend>(&out_buf))
         );
     }
 
@@ -893,17 +911,17 @@ fn test_relu2_moe_bf16_nvfp4_mxfp8_and_mlx_q4_q8_metal_parity() {
         .expect("mxfp8 moe");
     b.commit_and_wait().expect("wait");
     assert!(
-        max_abs_diff(&exp_mxfp8, &read_f32::<MetalContext>(&out_buf)) < 3e-3,
+        max_abs_diff(&exp_mxfp8, &read_f32::<TestBackend>(&out_buf)) < 3e-3,
         "mxfp8 diff: {}",
-        max_abs_diff(&exp_mxfp8, &read_f32::<MetalContext>(&out_buf))
+        max_abs_diff(&exp_mxfp8, &read_f32::<TestBackend>(&out_buf))
     );
 }
 
 #[test]
 fn test_nope_gqa_bf16_splitkv_and_rotq4_metal_parity() {
-    let ctx = Arc::new(MetalContext::new().expect("metal context"));
+    let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
-    let attn = SharedNopeAttnOps::<MetalContext>::from_library(lib.library()).expect("nope attn");
+    let attn = SharedNopeAttnOps::<TestBackend>::from_library(lib.library()).expect("nope attn");
     let kv_rot = SharedKvRotOps::from_library(ctx.as_ref(), lib.library()).expect("kv rot");
 
     let mut rng = Rng::new(0x4004);
@@ -1051,8 +1069,8 @@ fn test_nope_gqa_bf16_splitkv_and_rotq4_metal_parity() {
     .expect("splitkv2");
     b.commit_and_wait().expect("wait");
 
-    let gpu_o2 = read_bf16::<MetalContext>(&out2_b);
-    let gpu_o2_split = read_bf16::<MetalContext>(&out2_split_b);
+    let gpu_o2 = read_bf16::<TestBackend>(&out2_b);
+    let gpu_o2_split = read_bf16::<TestBackend>(&out2_split_b);
     assert!(
         max_abs_diff(&gpu_o2, &gpu_o2_split) < 2e-3,
         "split-KV vs direct decode diff: {}",
@@ -1152,19 +1170,19 @@ fn test_nope_gqa_bf16_splitkv_and_rotq4_metal_parity() {
         .expect("unroto");
     b.commit_and_wait().expect("wait");
 
-    let gpu_o2_rot = read_bf16::<MetalContext>(&o2_rot);
+    let gpu_o2_rot = read_bf16::<TestBackend>(&o2_rot);
     let rot_diff = max_abs_diff(&gpu_o2, &gpu_o2_rot);
     assert!(rot_diff < 0.04, "RotQ4 split-KV diff too large: {rot_diff}");
 }
 
 #[test]
 fn test_cascade3_fast_paths_metal_parity() {
-    let ctx = Arc::new(MetalContext::new().expect("MetalContext"));
+    let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("shared ops lib");
-    let attn = SharedNopeAttnOps::<MetalContext>::from_library(lib.library()).expect("attn");
+    let attn = SharedNopeAttnOps::<TestBackend>::from_library(lib.library()).expect("attn");
     let kv_rot = SharedKvRotOps::from_library(ctx.as_ref(), lib.library()).expect("kv_rot");
     let mamba = SharedMamba2Ops::from_library(ctx.as_ref(), lib.library()).expect("mamba");
-    let moe = SharedRelu2MoeOps::<MetalContext>::from_library(lib.library()).expect("moe");
+    let moe = SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("moe");
 
     let mut rng = Rng::new(0x5005);
 
@@ -1214,7 +1232,7 @@ fn test_cascade3_fast_paths_metal_parity() {
     )
     .expect("attn128");
     b.commit_and_wait().expect("wait");
-    let gpu_o = read_bf16::<MetalContext>(&out_b);
+    let gpu_o = read_bf16::<TestBackend>(&out_b);
 
     let mut cpu_o = vec![0.0_f32; ql * h_q * hd];
     let gqa = h_q / h_kv;
@@ -1318,7 +1336,7 @@ fn test_cascade3_fast_paths_metal_parity() {
         .hadamard_rot_bf16(&mut b, o_rot.view(), o_rot.view(), hp)
         .expect("ho");
     b.commit_and_wait().expect("wait");
-    let rot_o = read_bf16::<MetalContext>(&o_rot);
+    let rot_o = read_bf16::<TestBackend>(&o_rot);
     let rot_diff = max_abs_diff(&cpu_o, &rot_o);
     assert!(
         rot_diff < 0.05,
@@ -1433,9 +1451,9 @@ fn test_cascade3_fast_paths_metal_parity() {
             )
             .expect("step");
         sb.commit_and_wait().expect("w");
-        y_step_all.extend_from_slice(&read_f32::<MetalContext>(&y_one));
+        y_step_all.extend_from_slice(&read_f32::<TestBackend>(&y_one));
     }
-    let y_ch_h = read_f32::<MetalContext>(&y_chunk);
+    let y_ch_h = read_f32::<TestBackend>(&y_chunk);
     let ssd_diff = max_abs_diff(&y_ch_h, &y_step_all);
     assert!(
         ssd_diff < 5e-4,
@@ -1557,7 +1575,7 @@ fn test_cascade3_fast_paths_metal_parity() {
             }
         }
     }
-    let gpu_moe = read_f32::<MetalContext>(&out_b);
+    let gpu_moe = read_f32::<TestBackend>(&out_b);
     let moe_diff = max_abs_diff(&cpu_moe, &gpu_moe);
     assert!(moe_diff < 5e-2, "BK=64 32-token NAX MoE diff: {moe_diff}");
 
@@ -1566,7 +1584,7 @@ fn test_cascade3_fast_paths_metal_parity() {
         .zip(sh_h.iter())
         .map(|(a, b)| a + b)
         .collect();
-    let gpu_comb = read_bf16::<MetalContext>(&comb_b);
+    let gpu_comb = read_bf16::<TestBackend>(&comb_b);
     assert!(
         max_abs_diff(&cpu_comb, &gpu_comb) < 8e-2,
         "add_f32_bf16_to_bf16 diff: {}",
@@ -1576,11 +1594,11 @@ fn test_cascade3_fast_paths_metal_parity() {
 
 #[test]
 fn test_route_a_add3_rmsnorm_and_gpu_topk_metal_parity() {
-    let ctx = Arc::new(MetalContext::new().expect("metal"));
+    let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("lib");
-    let moe = SharedRelu2MoeOps::<MetalContext>::from_library(lib.library()).expect("moe ops");
+    let moe = SharedRelu2MoeOps::<TestBackend>::from_library(lib.library()).expect("moe ops");
     let router =
-        SharedMoeRouterOps::<MetalContext>::from_library(&ctx, lib.library()).expect("router ops");
+        SharedMoeRouterOps::<TestBackend>::from_library(&ctx, lib.library()).expect("router ops");
     let mut rng = Rng::new(0xA10A_2026);
 
     // 1. Fused 3-way add + RMSNorm parity across both D=2688 (register fast path) and D=128
@@ -1643,8 +1661,8 @@ fn test_route_a_add3_rmsnorm_and_gpu_topk_metal_parity() {
                 exp_norm[idx] = bf16::from_f32(exp_h_f32[idx] * inv * w_c).to_f32();
             }
         }
-        let got_h = read_bf16::<MetalContext>(&h_buf);
-        let got_norm = read_bf16::<MetalContext>(&out_buf);
+        let got_h = read_bf16::<TestBackend>(&h_buf);
+        let got_norm = read_bf16::<TestBackend>(&out_buf);
         assert!(
             max_abs_diff(&exp_h, &got_h) < 1.5e-2,
             "add3 hidden diff (D={d}, shared={has_shared}): {}",
@@ -1698,8 +1716,8 @@ fn test_route_a_add3_rmsnorm_and_gpu_topk_metal_parity() {
             .expect("gpu topk");
         b.commit_and_wait().expect("wait");
 
-        let got_vals = read_f32::<MetalContext>(&ov);
-        let got_idxs = read_u32::<MetalContext>(&oi);
+        let got_vals = read_f32::<TestBackend>(&ov);
+        let got_idxs = read_u32::<TestBackend>(&oi);
 
         for row in 0..m {
             let mut pairs: Vec<(u32, f32)> =
@@ -1723,10 +1741,10 @@ fn test_route_a_add3_rmsnorm_and_gpu_topk_metal_parity() {
 
 #[test]
 fn test_route_b_mamba2_verify_and_rollback_metal_parity() {
-    let ctx = Arc::new(MetalContext::new().expect("metal"));
+    let ctx = new_test_ctx();
     let lib = SharedOpsLibrary::load(Arc::clone(&ctx)).expect("lib");
     let ops =
-        SharedMamba2Ops::<MetalContext>::from_library(&ctx, lib.library()).expect("mamba2 ops");
+        SharedMamba2Ops::<TestBackend>::from_library(&ctx, lib.library()).expect("mamba2 ops");
     let mut rng = Rng::new(0xB20B_2026);
 
     let m = 4usize;
@@ -1832,9 +1850,9 @@ fn test_route_b_mamba2_verify_and_rollback_metal_parity() {
         .expect("step ssm");
         b.commit_and_wait().expect("wait");
         std::mem::swap(&mut ref_conv_cur, &mut ref_conv_nxt);
-        ref_y.extend_from_slice(&read_f32::<MetalContext>(&y_step));
-        ref_conv_states.push(read_bf16::<MetalContext>(&ref_conv_cur));
-        ref_ssm_states.push(read_f32::<MetalContext>(&ref_ssm));
+        ref_y.extend_from_slice(&read_f32::<TestBackend>(&y_step));
+        ref_conv_states.push(read_bf16::<TestBackend>(&ref_conv_cur));
+        ref_ssm_states.push(read_f32::<TestBackend>(&ref_ssm));
     }
 
     // Speculative verify pass over all M=4 tokens in one batch!
@@ -1909,7 +1927,7 @@ fn test_route_b_mamba2_verify_and_rollback_metal_parity() {
     .expect("verify ssm");
     b.commit_and_wait().expect("wait");
 
-    let got_y = read_f32::<MetalContext>(&v_y);
+    let got_y = read_f32::<TestBackend>(&v_y);
     assert!(
         max_abs_diff(&ref_y, &got_y) < 1e-4,
         "mamba2 verify y diff: {}",
@@ -1918,12 +1936,12 @@ fn test_route_b_mamba2_verify_and_rollback_metal_parity() {
     assert!(
         max_abs_diff(
             &ref_conv_states[m - 1],
-            &read_bf16::<MetalContext>(&v_conv_new)
+            &read_bf16::<TestBackend>(&v_conv_new)
         ) < 1e-5,
         "mamba2 verify final conv state diff"
     );
     assert!(
-        max_abs_diff(&ref_ssm_states[m - 1], &read_f32::<MetalContext>(&v_ssm)) < 1e-4,
+        max_abs_diff(&ref_ssm_states[m - 1], &read_f32::<TestBackend>(&v_ssm)) < 1e-4,
         "mamba2 verify final ssm state diff"
     );
 
@@ -1956,12 +1974,12 @@ fn test_route_b_mamba2_verify_and_rollback_metal_parity() {
         assert!(
             max_abs_diff(
                 &ref_conv_states[slot],
-                &read_bf16::<MetalContext>(&v_conv_new)
+                &read_bf16::<TestBackend>(&v_conv_new)
             ) < 1e-5,
             "mamba2 rollback conv slot {slot} mismatch"
         );
         assert!(
-            max_abs_diff(&ref_ssm_states[slot], &read_f32::<MetalContext>(&v_ssm)) < 1e-4,
+            max_abs_diff(&ref_ssm_states[slot], &read_f32::<TestBackend>(&v_ssm)) < 1e-4,
             "mamba2 rollback ssm slot {slot} mismatch"
         );
     }

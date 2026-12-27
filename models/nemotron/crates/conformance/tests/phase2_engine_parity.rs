@@ -2,7 +2,7 @@
 //! three checkpoint formats (`BF16`, `MLX-4bit`, `ModelOpt NVFP4`), both KV policies (`Bf16` and
 //! `RotQ4`), Chunked SSD prefill vs sequential decode, Split-KV FlashDecoding (`kv_len >= 256`),
 //! and fused GPU `decode_greedy_step` (`clade:RFC-160`, `clade:PLAN-122` Phase 2).
-#![cfg(any(target_os = "macos", target_os = "ios"))]
+#![cfg(any(target_os = "macos", target_os = "ios", feature = "cuda"))]
 #![forbid(unsafe_code)]
 #![allow(
     clippy::disallowed_methods,
@@ -16,8 +16,22 @@ use half::bf16;
 use nemotron_conformance::reference::{NemotronRefCache, NemotronRefLayer, NemotronRefModel};
 use safetensors::{Dtype, tensor::TensorView};
 use tensa_core::quant::quantize_bf16_mlx_affine;
-use tensa_metal::MetalContext;
+#[cfg(feature = "cuda")]
+use tensa_cuda::CudaContext as TestBackend;
+#[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+use tensa_metal::MetalContext as TestBackend;
 use tensa_nemotron::{NemotronConfig, NemotronEngine, NemotronKvPrecision, NemotronWeightFormat};
+
+fn new_test_dev() -> Arc<TestBackend> {
+    #[cfg(feature = "cuda")]
+    {
+        Arc::new(TestBackend::with_ordinal(0).expect("CudaContext"))
+    }
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+    {
+        Arc::new(TestBackend::new().expect("MetalContext"))
+    }
+}
 
 fn small_hybrid_config_json(extra_json: &str) -> String {
     format!(
@@ -785,7 +799,7 @@ fn bf16_metal_engine_matches_cpu_oracle_prefill_decode_rotq4_and_splitkv() {
     let tmp = tempfile::tempdir().expect("tempdir");
     export_bf16_checkpoint(tmp.path(), &ref_model);
 
-    let dev = Arc::new(MetalContext::new().expect("MetalContext"));
+    let dev = new_test_dev();
     let mut engine =
         NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load bf16");
     assert_eq!(engine.weight_format(), NemotronWeightFormat::Bf16);
@@ -910,7 +924,7 @@ fn mlx4_metal_engine_autodetects_and_matches_oracle() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let deq_ref = export_mlx4_checkpoint(tmp.path(), &ref_model);
 
-    let dev = Arc::new(MetalContext::new().expect("MetalContext"));
+    let dev = new_test_dev();
     let mut engine =
         NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load mlx4");
     assert_eq!(
@@ -966,7 +980,7 @@ fn nvfp4_modelopt_metal_engine_autodetects_and_matches_oracle() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let deq_ref = export_nvfp4_checkpoint(tmp.path(), &ref_model);
 
-    let dev = Arc::new(MetalContext::new().expect("MetalContext"));
+    let dev = new_test_dev();
     let mut engine =
         NemotronEngine::load_from_dir(Arc::clone(&dev), tmp.path()).expect("load nvfp4");
     assert_eq!(engine.weight_format(), NemotronWeightFormat::Nvfp4ModelOpt);

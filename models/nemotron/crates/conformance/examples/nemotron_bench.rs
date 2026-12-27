@@ -11,21 +11,21 @@
     clippy::print_stderr
 )]
 
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", feature = "cuda")))]
 fn main() {
     eprintln!(
-        "nemotron_bench currently targets macOS Apple Silicon Metal 4; Linux CUDA hosts should \
-         run the workspace CUDA benchmark suite"
+        "nemotron_bench requires Apple Silicon Metal (macOS/iOS) or `--features cuda` on NVIDIA \
+         GPUs"
     );
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(any(target_os = "macos", target_os = "ios", feature = "cuda"))]
 fn main() {
-    apple::run();
+    gpu_bench::run();
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-mod apple {
+#[cfg(any(target_os = "macos", target_os = "ios", feature = "cuda"))]
+mod gpu_bench {
     use std::{
         env,
         path::{Path, PathBuf},
@@ -34,11 +34,25 @@ mod apple {
     };
 
     use tensa_core::Backend;
-    use tensa_metal::MetalContext;
+    #[cfg(feature = "cuda")]
+    use tensa_cuda::CudaContext as BenchBackend;
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+    use tensa_metal::MetalContext as BenchBackend;
     use tensa_nemotron::{
         ChatMessage, ChatRole, GenerationOptions, NemotronChatModel, NemotronKvPrecision,
         NemotronSessionId, SamplingParams, ToolDefinition,
     };
+
+    fn new_bench_dev() -> Arc<BenchBackend> {
+        #[cfg(feature = "cuda")]
+        {
+            Arc::new(BenchBackend::with_ordinal(0).expect("CudaContext"))
+        }
+        #[cfg(all(any(target_os = "macos", target_os = "ios"), not(feature = "cuda")))]
+        {
+            Arc::new(BenchBackend::new().expect("MetalContext"))
+        }
+    }
 
     fn find_cascade3_snapshot() -> Option<PathBuf> {
         if let Ok(explicit) = env::var("NEMOTRON_MODEL_DIR") {
@@ -68,7 +82,7 @@ mod apple {
     }
 
     fn bench_prefill_and_decode(
-        model: &mut NemotronChatModel<MetalContext>,
+        model: &mut NemotronChatModel<BenchBackend>,
         label: &str,
         prompt_len: usize,
         decode_steps: usize,
@@ -125,7 +139,7 @@ mod apple {
     }
 
     fn run_suite(model_dir: &Path, kv_prec: NemotronKvPrecision, max_ctx: usize) {
-        let dev = Arc::new(MetalContext::new().expect("MetalContext"));
+        let dev = new_bench_dev();
         let alloc_before = dev.current_allocated_bytes();
         println!("\n=== Nemotron-H Benchmark ({kv_prec:?}, max_ctx={max_ctx}) ===");
         println!("Checkpoint: {}", model_dir.display());
@@ -276,7 +290,7 @@ mod apple {
     }
 
     fn run_spec_suite(model_dir: &Path, max_ctx: usize) {
-        let dev = Arc::new(MetalContext::new().expect("MetalContext"));
+        let dev = new_bench_dev();
         let mut chat = NemotronChatModel::load_from_dir(
             Arc::clone(&dev),
             model_dir,
@@ -450,7 +464,7 @@ impl HybridCacheConfig {
             "rotq4" => run_suite(&model_dir, NemotronKvPrecision::RotQ4, max_ctx),
             "spec" => run_spec_suite(&model_dir, max_ctx),
             "profile" => {
-                let dev = Arc::new(MetalContext::new().expect("MetalContext"));
+                let dev = new_bench_dev();
                 let mut chat = NemotronChatModel::load_from_dir(
                     Arc::clone(&dev),
                     &model_dir,
