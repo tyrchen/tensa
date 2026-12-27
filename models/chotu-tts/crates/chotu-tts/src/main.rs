@@ -1,0 +1,485 @@
+//! Pure-Rust GPU `Chotu-TTS v0.3` CLI: `smoke-test`, `parity`, `infer`, `pack-lance`, `train`.
+#![forbid(unsafe_code)]
+#![allow(clippy::disallowed_methods)]
+
+use std::{fs, path::PathBuf};
+
+use clap::{Parser, Subcommand};
+use safetensors::SafeTensors;
+use serde::Deserialize;
+use tensa_audio_train::{AudioTrainError, Result, default_audio_device, write_wav_24k};
+use tensa_autograd::GradModeGuard;
+use tensa_chotu_tts::{
+    ChotuSample, ChotuTrainConfig, ChotuV03Predictor, ChotuV03Vocoder, FeatureExtractor80Hz,
+    PredictorConfig, VocoderConfig, read_chotu_lance, run_smoke_test, train_chotu,
+    write_chotu_lance,
+};
+use tensa_tensor::Device;
+use tracing::info;
+
+#[derive(Parser)]
+#[command(
+    name = "tensa-chotu-tts",
+    about = "Pure-Rust GPU Chotu-TTS v0.3 inference, parity check, Lance packing, and 3-stage \
+             training"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Runs Gate-3 smoke test (data hygiene, Stage 1/3 forward+backward, safetensors round-trip).
+    SmokeTest,
+
+    /// Checks numerical forward parity against a PyTorch reference JSON dump.
+    Parity {
+        /// Official or trained `chotu_tts_v0_3.safetensors` (`pred.*` + `voc.*`).
+        #[arg(long)]
+        weights: PathBuf,
+        /// Reference JSON containing `ids`, `spk_id`, `durs`, `lf0`, `wav`.
+        #[arg(long)]
+        golden: PathBuf,
+        /// Maximum allowed waveform abs diff (`1e-3`).
+        #[arg(long, default_value_t = 1e-3)]
+        max_wav_diff: f32,
+    },
+
+    /// Synthesizes 24 kHz mono audio from comma-separated phoneme IDs.
+    Infer {
+        /// Checkpoint `.safetensors` (`pred.*` + `voc.*`).
+        #[arg(long)]
+        weights: PathBuf,
+        /// Optional JSON config file (`predictor_config` / `vocoder_config`).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Comma-separated phoneme IDs (e.g. `0,53,51,0`).
+        #[arg(long)]
+        ids: String,
+        /// Speaker index (`0..num_speakers`).
+        #[arg(long, default_value_t = 0)]
+        spk: i32,
+        /// Output 24 kHz WAV file path.
+        #[arg(long)]
+        out: PathBuf,
+    },
+
+    /// Extracts 80 Hz acoustic features from a JSONL manifest and packs a columnar Lance dataset.
+    PackLance {
+        /// Input JSONL manifest (`id, text, lang, speaker, spk_id, audio_path, ids, durs`).
+        #[arg(long)]
+        manifest: PathBuf,
+        /// Output Lance dataset directory (`*.lance`).
+        #[arg(long)]
+        out_lance: PathBuf,
+        /// Apply spectral-ratio voicing gate to suppress false voicing on unvoiced fricatives.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        spectral_voicing_gate: bool,
+    },
+
+    /// Runs Stage 1, 2, or 3 training over a Lance dataset.
+    Train {
+        /// Input Lance dataset path or URI.
+        #[arg(long)]
+        lance: String,
+        /// Training stage (`1` = duration, `2` = decoder, `3` = end-to-end).
+        #[arg(long)]
+        stage: u8,
+        /// Output directory for checkpoints and logs.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Total optimization steps.
+        #[arg(long, default_value_t = 2000)]
+        steps: usize,
+        /// Batch size.
+        #[arg(long, default_value_t = 8)]
+        batch_size: usize,
+        /// 80 Hz crop frames (`96` for Stage 1/2, `64` for Stage 3).
+        #[arg(long, default_value_t = 64)]
+        crop_frames: usize,
+        /// Number of speakers in `voice_table`.
+        #[arg(long, default_value_t = 16)]
+        num_speakers: usize,
+        /// Base learning rate.
+        #[arg(long, default_value_t = 1e-4)]
+        lr: f32,
+        /// Stage 3 vocoder LR multiplier.
+        #[arg(long, default_value_t = 0.25)]
+        lr_voc_mult: f32,
+        /// Stage 3 discriminator LR.
+        #[arg(long, default_value_t = 2e-4)]
+        lr_d: f32,
+        /// Detach `log_f0` entering vocoder in Stage 3.
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        detach_lf0: bool,
+        /// Warm-start checkpoint `.safetensors`.
+        #[arg(long)]
+        init_weights: Option<PathBuf>,
+        /// Optional WeSpeaker ResNet34 safetensors for Stage 3 WSS loss.
+        #[arg(long)]
+        wespeaker: Option<PathBuf>,
+        /// Stage 3 WeSpeaker WSS weight.
+        #[arg(long, default_value_t = 2.0)]
+        w_wss: f32,
+        /// Apply WSS every N steps.
+        #[arg(long, default_value_t = 4)]
+        wss_every: usize,
+        /// Optional UTMOS22 safetensors for held-out MOS eval.
+        #[arg(long)]
+        utmos: Option<PathBuf>,
+        /// Comma-separated speaker names list.
+        #[arg(long, default_value = "")]
+        voices: String,
+        /// Logging interval.
+        #[arg(long, default_value_t = 25)]
+        log_every: usize,
+        /// Eval interval.
+        #[arg(long, default_value_t = 250)]
+        eval_every: usize,
+        /// Checkpoint save interval.
+        #[arg(long, default_value_t = 250)]
+        save_every: usize,
+        /// RNG seed.
+        #[arg(long, default_value_t = 42)]
+        seed: u64,
+    },
+}
+
+#[derive(Deserialize)]
+struct GoldenRef {
+    predictor_config: PredictorConfig,
+    vocoder_config: VocoderConfig,
+    ids: Vec<i32>,
+    spk_id: i32,
+    durs: Vec<usize>,
+    lf0: Vec<f32>,
+    wav: Vec<f32>,
+}
+
+#[derive(Deserialize)]
+struct ManifestRow {
+    id: String,
+    text: String,
+    lang: String,
+    speaker: String,
+    spk_id: u32,
+    audio_path: PathBuf,
+    ids: Vec<i32>,
+    durs: Vec<i32>,
+}
+
+fn read_wav_mono_24k(path: &PathBuf) -> Result<Vec<f32>> {
+    let mut reader = hound::WavReader::open(path)
+        .map_err(|e| AudioTrainError::InvalidArg(format!("wav open {}: {e}", path.display())))?;
+    let spec = reader.spec();
+    if spec.sample_rate != 24_000 {
+        return Err(AudioTrainError::InvalidArg(format!(
+            "{}: expected 24000 Hz, got {}",
+            path.display(),
+            spec.sample_rate
+        )));
+    }
+    let ch = spec.channels.max(1) as usize;
+    let raw: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => reader
+            .samples::<f32>()
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(|e| AudioTrainError::InvalidArg(format!("wav read: {e}")))?,
+        hound::SampleFormat::Int => {
+            let max_v = ((1_i64 << (spec.bits_per_sample - 1)) - 1) as f32;
+            reader
+                .samples::<i32>()
+                .map(|s| s.map(|v| v as f32 / max_v))
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(|e| AudioTrainError::InvalidArg(format!("wav read: {e}")))?
+        }
+    };
+    if ch == 1 {
+        return Ok(raw);
+    }
+    Ok(raw
+        .chunks_exact(ch)
+        .map(|f| f.iter().sum::<f32>() / ch as f32)
+        .collect())
+}
+
+fn run() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    let backend = default_audio_device()?;
+    let dev = Device::new(backend)?;
+
+    match cli.cmd {
+        Command::SmokeTest => run_smoke_test(&dev),
+        Command::Parity {
+            weights,
+            golden,
+            max_wav_diff,
+        } => {
+            let g: GoldenRef = serde_json::from_str(&fs::read_to_string(&golden)?)
+                .map_err(|e| AudioTrainError::InvalidArg(format!("golden parse: {e}")))?;
+            let bytes = fs::read(&weights)?;
+            let st = SafeTensors::deserialize(&bytes)
+                .map_err(|e| AudioTrainError::InvalidArg(format!("safetensors: {e}")))?;
+            let pred = ChotuV03Predictor::new(&dev, g.predictor_config)?;
+            let voc = ChotuV03Vocoder::new(&dev, g.vocoder_config)?;
+            pred.load_safetensors(&dev, &st, "pred", false)?;
+            voc.load_safetensors(&dev, &st, "voc")?;
+
+            let _ng = GradModeGuard::no_grad();
+            let (durs, out) = pred.infer_single(&dev, &g.ids, g.spk_id)?;
+            if durs != g.durs {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "duration mismatch: got {durs:?} vs ref {:?}",
+                    g.durs
+                )));
+            }
+            let lf0 = out.lf0.data().to_vec_f32()?;
+            let max_lf0 = lf0
+                .iter()
+                .zip(g.lf0.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            let wav = voc
+                .forward(
+                    &out.lf0,
+                    &out.voi,
+                    &out.mcep,
+                    &out.bap,
+                    &out.latent,
+                    &out.energy,
+                    &out.dec_spk,
+                    true,
+                )?
+                .data()
+                .to_vec_f32()?;
+            let n = wav.len().min(g.wav.len());
+            let mut max_w = 0.0_f32;
+            let mut sum_ab = 0.0_f64;
+            let mut sum_a2 = 0.0_f64;
+            let mut sum_b2 = 0.0_f64;
+            for i in 0..n {
+                max_w = max_w.max((wav[i] - g.wav[i]).abs());
+                let a = f64::from(wav[i]);
+                let b = f64::from(g.wav[i]);
+                sum_ab += a * b;
+                sum_a2 += a * a;
+                sum_b2 += b * b;
+            }
+            let corr = sum_ab / (sum_a2.sqrt() * sum_b2.sqrt()).max(1e-12);
+            info!(
+                durs_exact = true,
+                max_lf0_diff = max_lf0,
+                max_wav_diff = max_w,
+                wav_corr = corr,
+                samples = n,
+                "Chotu-TTS v0.3 PyTorch parity result"
+            );
+            if max_w > max_wav_diff || corr < 0.9999 {
+                return Err(AudioTrainError::InvalidArg(format!(
+                    "parity failed: max_wav_diff={max_w:.6} (limit {max_wav_diff}), corr={corr:.6}"
+                )));
+            }
+            Ok(())
+        }
+        Command::Infer {
+            weights,
+            config,
+            ids,
+            spk,
+            out,
+        } => {
+            let (pred_cfg, voc_cfg) = if let Some(cpath) = config {
+                let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(&cpath)?)
+                    .map_err(|e| AudioTrainError::InvalidArg(format!("config parse: {e}")))?;
+                let pc: PredictorConfig =
+                    serde_json::from_value(v["predictor_config"].clone()).unwrap_or_default();
+                let vc: VocoderConfig =
+                    serde_json::from_value(v["vocoder_config"].clone()).unwrap_or_default();
+                (pc, vc)
+            } else {
+                (PredictorConfig::default(), VocoderConfig::default())
+            };
+            let bytes = fs::read(&weights)?;
+            let st = SafeTensors::deserialize(&bytes)
+                .map_err(|e| AudioTrainError::InvalidArg(format!("safetensors: {e}")))?;
+            let pred = ChotuV03Predictor::new(&dev, pred_cfg)?;
+            let voc = ChotuV03Vocoder::new(&dev, voc_cfg)?;
+            pred.load_safetensors(&dev, &st, "pred", false)?;
+            voc.load_safetensors(&dev, &st, "voc")?;
+            let id_vec: Vec<i32> = ids
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| {
+                    s.trim()
+                        .parse::<i32>()
+                        .map_err(|e| AudioTrainError::InvalidArg(format!("bad id `{s}`: {e}")))
+                })
+                .collect::<Result<_>>()?;
+            let _ng = GradModeGuard::no_grad();
+            let (durs, out_p) = pred.infer_single(&dev, &id_vec, spk)?;
+            let wav = voc
+                .forward(
+                    &out_p.lf0,
+                    &out_p.voi,
+                    &out_p.mcep,
+                    &out_p.bap,
+                    &out_p.latent,
+                    &out_p.energy,
+                    &out_p.dec_spk,
+                    true,
+                )?
+                .data()
+                .to_vec_f32()?;
+            write_wav_24k(&out, &wav)?;
+            info!(
+                frames = durs.iter().sum::<usize>(),
+                samples = wav.len(),
+                out = %out.display(),
+                "Synthesized 24 kHz audio"
+            );
+            Ok(())
+        }
+        Command::PackLance {
+            manifest,
+            out_lance,
+            spectral_voicing_gate,
+        } => {
+            let content = fs::read_to_string(&manifest)?;
+            let ext = FeatureExtractor80Hz::new();
+            let mut raw_samples = Vec::new();
+            let mut all_eng = Vec::new();
+            for line in content.lines() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let row: ManifestRow = serde_json::from_str(line)
+                    .map_err(|e| AudioTrainError::InvalidArg(format!("manifest json: {e}")))?;
+                let wav = read_wav_mono_24k(&row.audio_path)?;
+                let feat = ext.extract(&wav, spectral_voicing_gate);
+                all_eng.extend_from_slice(&feat.energy);
+                raw_samples.push(ChotuSample {
+                    id: row.id,
+                    text: row.text,
+                    lang: row.lang,
+                    speaker: row.speaker,
+                    spk_id: row.spk_id,
+                    wav_pcm16: ChotuSample::pcm16_from_f32(&wav),
+                    ids: row.ids,
+                    durs: row.durs,
+                    mcep: feat.mcep,
+                    bap: feat.bap,
+                    log_f0: feat.log_f0,
+                    voicing: feat.voicing,
+                    energy: feat.energy,
+                });
+            }
+            // Corpus z-score log-RMS energy matching upstream extract_features.py.
+            let n = all_eng.len().max(1) as f64;
+            let mu = all_eng.iter().map(|&v| f64::from(v)).sum::<f64>() / n;
+            let var = all_eng
+                .iter()
+                .map(|&v| (f64::from(v) - mu).powi(2))
+                .sum::<f64>()
+                / n;
+            let sd = var.sqrt().max(1e-3) as f32;
+            let mu_f = mu as f32;
+            for s in &mut raw_samples {
+                for e in &mut s.energy {
+                    *e = (*e - mu_f) / sd;
+                }
+            }
+            write_chotu_lance(&out_lance, &raw_samples)?;
+            info!(
+                clips = raw_samples.len(),
+                energy_mean = mu_f,
+                energy_std = sd,
+                out = %out_lance.display(),
+                "Packed Chotu-TTS v0.3 Lance dataset"
+            );
+            Ok(())
+        }
+        Command::Train {
+            lance,
+            stage,
+            out_dir,
+            steps,
+            batch_size,
+            crop_frames,
+            num_speakers,
+            lr,
+            lr_voc_mult,
+            lr_d,
+            detach_lf0,
+            init_weights,
+            wespeaker,
+            w_wss,
+            wss_every,
+            utmos,
+            voices,
+            log_every,
+            eval_every,
+            save_every,
+            seed,
+        } => {
+            let samples = read_chotu_lance(&lance)?;
+            let pred_cfg = PredictorConfig {
+                num_speakers,
+                ..Default::default()
+            };
+            let voc_cfg = VocoderConfig::default();
+            let voice_list: Vec<String> = voices
+                .split(',')
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_owned())
+                .collect();
+            let tcfg = ChotuTrainConfig {
+                stage,
+                steps,
+                batch_size,
+                crop_frames,
+                lr,
+                lr_voc_mult,
+                lr_d,
+                weight_decay: 0.01,
+                warmup_steps: (steps / 20).min(200),
+                min_lr_ratio: 0.1,
+                grad_clip: 1.0,
+                detach_lf0,
+                train_voice_table_s3: true,
+                w_adv: 1.0,
+                w_fm: 2.0,
+                w_mel: 15.0,
+                w_spec: 1.0,
+                w_pred: 1.0,
+                w_wss,
+                wss_every,
+                log_every,
+                eval_every,
+                save_every,
+                val_fraction: 0.05,
+                seed,
+                out_dir,
+                init_weights,
+                wespeaker_weights: wespeaker,
+                utmos_weights: utmos,
+                voices: voice_list,
+            };
+            train_chotu(&dev, pred_cfg, voc_cfg, &samples, &tcfg)
+        }
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        tracing::error!(error = %e, "tensa-chotu-tts failed");
+        std::process::exit(1);
+    }
+}

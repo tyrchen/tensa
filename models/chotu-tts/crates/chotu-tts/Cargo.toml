@@ -1,0 +1,65 @@
+[package]
+name = "tensa-chotu-tts"
+description = "Pure-Rust GPU Chotu-TTS v0.3 (Looped XSA-SWA predictor + DSP ConvNeXt vocoder) inference and 3-stage training on tensa"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "tensa-chotu-tts"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:futures-util", "dep:lance", "dep:tokio", "dep:tracing-subscriber"]
+cuda = [
+    "tensa-ops/cuda",
+    "tensa-tensor/cuda",
+    "tensa-autograd/cuda",
+    "tensa-nn/cuda",
+    "tensa-optim/cuda",
+    "tensa-audio-train/cuda",
+    "dep:tensa-cuda",
+]
+
+[dependencies]
+arrow-array.workspace = true
+arrow-schema.workspace = true
+clap = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+hound.workspace = true
+lance = { workspace = true, optional = true }
+rand.workspace = true
+realfft.workspace = true
+safetensors.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tensa-audio-train.workspace = true
+tensa-autograd.workspace = true
+tensa-core.workspace = true
+tensa-nn.workspace = true
+tensa-ops.workspace = true
+tensa-optim.workspace = true
+tensa-tensor.workspace = true
+tokio = { workspace = true, optional = true }
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+tensa-metal.workspace = true
+
+[dependencies.tensa-cuda]
+workspace = true
+optional = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tensa-cpu.workspace = true
+
+[lints]
+workspace = true

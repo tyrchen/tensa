@@ -1,0 +1,459 @@
+//! Pure-Rust 80 Hz acoustic feature extraction (`mcep[48]`, `bap[5]`, `log_f0`, `voicing`,
+//! `energy`) matching upstream `Chotu-TTS v0.3` with spectral-ratio voicing refinement.
+#![forbid(unsafe_code)]
+#![allow(clippy::disallowed_methods)]
+
+use std::f64::consts::PI;
+
+use realfft::RealFftPlanner;
+
+use crate::config::{FEAT_N_BINS, FEAT_N_FFT, FS, HOP_80HZ, N_BAP, N_MCEP};
+
+const OVERLAP: usize = FEAT_N_FFT - HOP_80HZ; // 724
+const PAD_LEFT: usize = OVERLAP / 2; // 362
+const BAP_EDGES_HZ: [f32; N_BAP + 1] = [0.0, 1000.0, 2000.0, 4000.0, 8000.0, FS as f32 * 0.5];
+
+/// Extracted 80 Hz frame features for one 24 kHz utterance.
+#[derive(Debug, Clone)]
+pub struct ExtractedFeatures {
+    /// Number of 80 Hz frames (`T`).
+    pub n_frames: usize,
+    /// Flattened `[T, 48]` mel-cepstrum.
+    pub mcep: Vec<f32>,
+    /// Flattened `[T, 5]` band aperiodicity.
+    pub bap: Vec<f32>,
+    /// Interpolated log-F0 `[T]`.
+    pub log_f0: Vec<f32>,
+    /// Voicing flag `[T]` (`0.0` or `1.0`).
+    pub voicing: Vec<f32>,
+    /// Raw 80 Hz log-RMS energy `[T]` (before corpus z-scoring).
+    pub energy: Vec<f32>,
+}
+
+/// Number of 80 Hz frames covering `n_samples` at 24 kHz.
+#[must_use]
+pub fn n_frames_80hz(n_samples: usize) -> usize {
+    n_samples.div_ceil(HOP_80HZ).max(1)
+}
+
+/// Reusable 80 Hz acoustic feature extractor matching upstream `data/features.py`.
+pub struct FeatureExtractor80Hz {
+    w_cola_sqrt: Vec<f32>,
+    win_rms_sq: f32,
+    w_ana: Vec<f32>, // [FEAT_N_BINS, N_MCEP]
+    band_ranges: [(usize, usize); N_BAP],
+    hf_start_bin: usize,
+    lf_lo_bin: usize,
+    lf_hi_bin: usize,
+    mid_hi_bin: usize,
+    r2c_1024: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
+    r2c_2048: std::sync::Arc<dyn realfft::RealToComplex<f32>>,
+    c2r_2048: std::sync::Arc<dyn realfft::ComplexToReal<f32>>,
+}
+
+impl std::fmt::Debug for FeatureExtractor80Hz {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FeatureExtractor80Hz")
+            .field("n_fft", &FEAT_N_FFT)
+            .field("n_mcep", &N_MCEP)
+            .finish()
+    }
+}
+
+impl Default for FeatureExtractor80Hz {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl FeatureExtractor80Hz {
+    /// Creates a new [`FeatureExtractor80Hz`] with precomputed COLA window and mel-cepstrum
+    /// pseudo-inverse matrix.
+    #[must_use]
+    pub fn new() -> Self {
+        let mut w = vec![1.0_f64; FEAT_N_FFT];
+        for i in 0..OVERLAP {
+            let taper = 0.5 * (1.0 - (PI * (i as f64 + 0.5) / OVERLAP as f64).cos());
+            w[i] = taper;
+            w[FEAT_N_FFT - OVERLAP + i] = 1.0 - taper;
+        }
+        let w_cola_sqrt: Vec<f32> = w
+            .into_iter()
+            .map(|v| v.clamp(0.0, 1.0).sqrt() as f32)
+            .collect();
+        let win_rms_sq = w_cola_sqrt.iter().map(|&v| v * v).sum::<f32>() / FEAT_N_FFT as f32;
+
+        let w_ana = compute_w_ana_48();
+        let df = FS as f32 / FEAT_N_FFT as f32;
+        let band_ranges = std::array::from_fn(|b| {
+            let lo = (BAP_EDGES_HZ[b] / df).ceil() as usize;
+            let hi = if b == N_BAP - 1 {
+                FEAT_N_BINS
+            } else {
+                ((BAP_EDGES_HZ[b + 1] / df).ceil() as usize).min(FEAT_N_BINS)
+            };
+            (lo.min(FEAT_N_BINS), hi.max(lo.min(FEAT_N_BINS)))
+        });
+
+        let mut planner = RealFftPlanner::<f32>::new();
+        Self {
+            w_cola_sqrt,
+            win_rms_sq,
+            w_ana,
+            band_ranges,
+            hf_start_bin: (3500.0 / df).round() as usize,
+            lf_lo_bin: (60.0 / df).floor() as usize,
+            lf_hi_bin: (500.0 / df).ceil() as usize,
+            mid_hi_bin: (2000.0 / df).ceil() as usize,
+            r2c_1024: planner.plan_fft_forward(FEAT_N_FFT),
+            r2c_2048: planner.plan_fft_forward(FEAT_N_FFT * 2),
+            c2r_2048: planner.plan_fft_inverse(FEAT_N_FFT * 2),
+        }
+    }
+
+    /// Extracts 80 Hz features from 24 kHz mono audio.
+    ///
+    /// When `spectral_voicing_gate` is `true`, additionally applies the spectral-ratio fricative
+    /// guard (suppressing false voicing on high-frequency unvoiced Chinese fricatives like `x/sh/s`
+    /// while preserving true voiced frames, followed by 3-frame median smoothing).
+    #[must_use]
+    pub fn extract(&self, wav: &[f32], spectral_voicing_gate: bool) -> ExtractedFeatures {
+        let t80 = n_frames_80hz(wav.len());
+        let energy = compute_log_energy_80hz(wav, t80);
+
+        let target_len = t80 * HOP_80HZ + OVERLAP;
+        let mut x_pad = vec![0.0_f32; target_len];
+        let n_copy = wav.len().min(target_len - PAD_LEFT);
+        x_pad[PAD_LEFT..PAD_LEFT + n_copy].copy_from_slice(&wav[..n_copy]);
+
+        let mut f0 = vec![0.0_f32; t80];
+        let mut voicing = vec![0.0_f32; t80];
+        let mut power_all = vec![0.0_f32; t80 * FEAT_N_BINS];
+        let mut frame_energy = vec![0.0_f32; t80];
+
+        let lag_min = (FS as f32 / 450.0) as usize;
+        let lag_max = (FEAT_N_FFT / 2).min((FS as f32 / 60.0) as usize);
+        let norm_pow = FEAT_N_FFT as f32 * self.win_rms_sq + 1e-12;
+
+        let mut win_buf = vec![0.0_f32; FEAT_N_FFT];
+        let mut spec_1024 = self.r2c_1024.make_output_vec();
+        let mut ac_in = vec![0.0_f32; FEAT_N_FFT * 2];
+        let mut ac_spec = self.r2c_2048.make_output_vec();
+        let mut ac_out = vec![0.0_f32; FEAT_N_FFT * 2];
+
+        for t in 0..t80 {
+            let start = t * HOP_80HZ;
+            let mut mean = 0.0_f32;
+            for i in 0..FEAT_N_FFT {
+                let v = x_pad[start + i] * self.w_cola_sqrt[i];
+                win_buf[i] = v;
+                mean += v;
+            }
+            mean /= FEAT_N_FFT as f32;
+
+            // Power spectrum for mcep / bap / spectral voicing gate.
+            let mut fft_in = win_buf.clone();
+            let _ = self.r2c_1024.process(&mut fft_in, &mut spec_1024);
+            let p_slice = &mut power_all[t * FEAT_N_BINS..(t + 1) * FEAT_N_BINS];
+            let mut tot_p = 0.0_f32;
+            for k in 0..FEAT_N_BINS {
+                let p = (spec_1024[k].re * spec_1024[k].re + spec_1024[k].im * spec_1024[k].im)
+                    / norm_pow;
+                p_slice[k] = p;
+                tot_p += p;
+            }
+            frame_energy[t] = tot_p;
+
+            // Autocorrelation F0.
+            let mut en = 0.0_f32;
+            for i in 0..FEAT_N_FFT {
+                let c = win_buf[i] - mean;
+                ac_in[i] = c;
+                en += c * c;
+            }
+            ac_in[FEAT_N_FFT..].fill(0.0);
+            if en < 1e-7 {
+                continue;
+            }
+            let _ = self.r2c_2048.process(&mut ac_in, &mut ac_spec);
+            for c in &mut ac_spec {
+                let mag2 = c.re * c.re + c.im * c.im;
+                c.re = mag2;
+                c.im = 0.0;
+            }
+            let _ = self.c2r_2048.process(&mut ac_spec, &mut ac_out);
+            let ac0 = ac_out[0] + 1e-12;
+            let mut best_lag = lag_min;
+            let mut best_val = -1.0_f32;
+            for (lag, &ac_val) in ac_out.iter().enumerate().take(lag_max + 1).skip(lag_min) {
+                let v = ac_val / ac0;
+                if v > best_val {
+                    best_val = v;
+                    best_lag = lag;
+                }
+            }
+            if best_val > 0.35 {
+                let mut lag_f = best_lag as f64;
+                if best_lag > lag_min && best_lag < lag_max {
+                    let y0 = f64::from(ac_out[best_lag - 1] / ac0);
+                    let y1 = f64::from(best_val);
+                    let y2 = f64::from(ac_out[best_lag + 1] / ac0);
+                    let denom = y0 - 2.0 * y1 + y2;
+                    if denom.abs() > 1e-9 {
+                        lag_f += 0.5 * (y0 - y2) / denom;
+                    }
+                }
+                f0[t] = (FS as f64 / lag_f.max(1.0)).clamp(60.0, 450.0) as f32;
+                voicing[t] = 1.0;
+            }
+        }
+
+        if spectral_voicing_gate {
+            let peak_e = frame_energy.iter().copied().fold(1e-12_f32, f32::max);
+            let min_e = peak_e * 1e-5; // -50 dB floor
+            let mut raw_v = voicing.clone();
+            for t in 0..t80 {
+                if raw_v[t] <= 0.5 {
+                    continue;
+                }
+                if frame_energy[t] < min_e {
+                    raw_v[t] = 0.0;
+                    continue;
+                }
+                let p = &power_all[t * FEAT_N_BINS..(t + 1) * FEAT_N_BINS];
+                let lf_low: f32 = p[self.lf_lo_bin..self.lf_hi_bin.min(FEAT_N_BINS)]
+                    .iter()
+                    .sum();
+                let lf_mid: f32 = p[self.lf_lo_bin..self.mid_hi_bin.min(FEAT_N_BINS)]
+                    .iter()
+                    .sum();
+                let hf: f32 = p[self.hf_start_bin.min(FEAT_N_BINS)..].iter().sum();
+                let hf_lf_log = ((hf + 1e-12) / (lf_mid + 1e-12)).ln();
+                let low_share = (lf_low + 1e-12) / (frame_energy[t] + 1e-12);
+                if hf_lf_log >= -1.0 || low_share <= (-4.0_f32).exp() {
+                    raw_v[t] = 0.0;
+                }
+            }
+            // 3-frame median smoothing to suppress isolated 1-frame voicing glitches.
+            for t in 0..t80 {
+                let a = if t > 0 { raw_v[t - 1] } else { raw_v[t] };
+                let b = raw_v[t];
+                let c = if t + 1 < t80 { raw_v[t + 1] } else { raw_v[t] };
+                voicing[t] = if (a + b + c) >= 1.5 { 1.0 } else { 0.0 };
+                if voicing[t] < 0.5 {
+                    f0[t] = 0.0;
+                }
+            }
+        }
+
+        let log_f0 = interpolate_log_f0(&f0, &voicing);
+        let df = FS as f32 / FEAT_N_FFT as f32;
+        let mut mcep = vec![0.0_f32; t80 * N_MCEP];
+        let mut bap = vec![1.0_f32; t80 * N_BAP];
+        let mut log_env = vec![0.0_f32; FEAT_N_BINS];
+
+        for t in 0..t80 {
+            let pt = &power_all[t * FEAT_N_BINS..(t + 1) * FEAT_N_BINS];
+            let w_bins = if voicing[t] > 0.5 && f0[t] > 45.0 {
+                let mut w = (f0[t] / df).round().max(3.0) as usize;
+                if w.is_multiple_of(2) {
+                    w += 1;
+                }
+                w
+            } else {
+                5
+            };
+            let half = w_bins / 2;
+            let inv_w = 1.0 / (w_bins as f32);
+            for (k, env_slot) in log_env.iter_mut().enumerate().take(FEAT_N_BINS) {
+                let mut s = 0.0_f32;
+                for j in 0..w_bins {
+                    let idx = (k + j).saturating_sub(half).min(FEAT_N_BINS - 1);
+                    s += pt[idx];
+                }
+                *env_slot = 0.5 * (s * inv_w).max(1e-10).ln();
+            }
+            for m in 0..N_MCEP {
+                let mut acc = 0.0_f32;
+                for k in 0..FEAT_N_BINS {
+                    acc += log_env[k] * self.w_ana[k * N_MCEP + m];
+                }
+                mcep[t * N_MCEP + m] = acc;
+            }
+            if voicing[t] > 0.5 && f0[t] > 45.0 {
+                for b in 0..N_BAP {
+                    let (lo, hi) = self.band_ranges[b];
+                    if hi <= lo + 2 {
+                        bap[t * N_BAP + b] = 0.1;
+                        continue;
+                    }
+                    let mut seg = pt[lo..hi].to_vec();
+                    let mean = seg.iter().sum::<f32>() / seg.len() as f32;
+                    seg.sort_by(|a, c| a.total_cmp(c));
+                    let med = if seg.len().is_multiple_of(2) {
+                        0.5 * (seg[seg.len() / 2 - 1] + seg[seg.len() / 2])
+                    } else {
+                        seg[seg.len() / 2]
+                    };
+                    let ratio = med / (mean + 1e-12);
+                    bap[t * N_BAP + b] = ((ratio - 0.05) / 0.65).clamp(0.03, 0.95);
+                }
+            } else {
+                for b in 0..N_BAP {
+                    bap[t * N_BAP + b] = 1.0;
+                }
+            }
+        }
+
+        ExtractedFeatures {
+            n_frames: t80,
+            mcep,
+            bap,
+            log_f0,
+            voicing,
+            energy,
+        }
+    }
+}
+
+/// Computes native 80 Hz (`win=600, hop=300`) log-RMS energy matching upstream
+/// `compute_log_energy_80hz`.
+#[must_use]
+pub fn compute_log_energy_80hz(wav: &[f32], t80: usize) -> Vec<f32> {
+    let mut out = Vec::with_capacity(t80);
+    for t in 0..t80 {
+        let s = t * HOP_80HZ;
+        let mut sq = 0.0_f32;
+        for i in 0..600 {
+            let v = wav.get(s + i).copied().unwrap_or(0.0);
+            sq += v * v;
+        }
+        let rms = (sq / 600.0 + 1e-8).sqrt();
+        out.push((rms + 1e-4).ln());
+    }
+    out
+}
+
+fn interpolate_log_f0(f0: &[f32], voicing: &[f32]) -> Vec<f32> {
+    let voiced: Vec<(usize, f32)> = f0
+        .iter()
+        .zip(voicing.iter())
+        .enumerate()
+        .filter(|&(_, (&f, &v))| v > 0.5 && f > 40.0)
+        .map(|(i, (&f, _))| (i, f.clamp(50.0, 500.0).ln()))
+        .collect();
+    if voiced.is_empty() {
+        return vec![180.0_f32.ln(); f0.len()];
+    }
+    let mut out = vec![0.0_f32; f0.len()];
+    let mut ptr = 0usize;
+    for (t, slot) in out.iter_mut().enumerate() {
+        if t <= voiced[0].0 {
+            *slot = voiced[0].1;
+        } else if t >= voiced[voiced.len() - 1].0 {
+            *slot = voiced[voiced.len() - 1].1;
+        } else {
+            while ptr + 1 < voiced.len() && voiced[ptr + 1].0 < t {
+                ptr += 1;
+            }
+            let (t0, v0) = voiced[ptr];
+            let (t1, v1) = voiced[ptr + 1];
+            let alpha = (t - t0) as f32 / (t1 - t0).max(1) as f32;
+            *slot = v0 + alpha * (v1 - v0);
+        }
+    }
+    out
+}
+
+fn compute_w_ana_48() -> Vec<f32> {
+    let hz_to_mel = |f: f64| 2595.0 * (1.0 + f / 700.0).log10();
+    let mel_max = hz_to_mel(FS as f64 * 0.5);
+    let u: Vec<f64> = (0..FEAT_N_BINS)
+        .map(|k| {
+            let f = (FS as f64 * 0.5) * (k as f64) / ((FEAT_N_BINS - 1) as f64);
+            hz_to_mel(f) / mel_max
+        })
+        .collect();
+    let mut du = vec![0.0_f64; FEAT_N_BINS];
+    du[0] = u[1] - u[0];
+    for k in 1..FEAT_N_BINS - 1 {
+        du[k] = 0.5 * (u[k + 1] - u[k - 1]);
+    }
+    du[FEAT_N_BINS - 1] = u[FEAT_N_BINS - 1] - u[FEAT_N_BINS - 2];
+    let mut w: Vec<f64> = du.into_iter().map(|v| v.max(1e-6)).collect();
+    let w_sum: f64 = w.iter().sum();
+    for v in &mut w {
+        *v /= w_sum;
+    }
+
+    let mut phi = vec![0.0_f64; N_MCEP * FEAT_N_BINS];
+    for m in 0..N_MCEP {
+        for k in 0..FEAT_N_BINS {
+            phi[m * FEAT_N_BINS + k] = (PI * m as f64 * u[k]).cos();
+        }
+    }
+
+    // Solve (Phi W Phi^T + 1e-6 I) X = Phi W via Gauss-Jordan elimination (48x48).
+    let mut a = vec![0.0_f64; N_MCEP * N_MCEP];
+    let mut rhs = vec![0.0_f64; N_MCEP * FEAT_N_BINS];
+    for i in 0..N_MCEP {
+        for k in 0..FEAT_N_BINS {
+            let pw = phi[i * FEAT_N_BINS + k] * w[k];
+            rhs[i * FEAT_N_BINS + k] = pw;
+        }
+        for j in 0..N_MCEP {
+            let mut s = if i == j { 1e-6 } else { 0.0 };
+            for k in 0..FEAT_N_BINS {
+                s += rhs[i * FEAT_N_BINS + k] * phi[j * FEAT_N_BINS + k];
+            }
+            a[i * N_MCEP + j] = s;
+        }
+    }
+    for col in 0..N_MCEP {
+        let mut pivot = col;
+        for r in col + 1..N_MCEP {
+            if a[r * N_MCEP + col].abs() > a[pivot * N_MCEP + col].abs() {
+                pivot = r;
+            }
+        }
+        if pivot != col {
+            for c in 0..N_MCEP {
+                a.swap(col * N_MCEP + c, pivot * N_MCEP + c);
+            }
+            for c in 0..FEAT_N_BINS {
+                rhs.swap(col * FEAT_N_BINS + c, pivot * FEAT_N_BINS + c);
+            }
+        }
+        let diag = a[col * N_MCEP + col];
+        for c in col..N_MCEP {
+            a[col * N_MCEP + c] /= diag;
+        }
+        for c in 0..FEAT_N_BINS {
+            rhs[col * FEAT_N_BINS + c] /= diag;
+        }
+        for r in 0..N_MCEP {
+            if r == col {
+                continue;
+            }
+            let f = a[r * N_MCEP + col];
+            if f == 0.0 {
+                continue;
+            }
+            for c in col..N_MCEP {
+                a[r * N_MCEP + c] -= f * a[col * N_MCEP + c];
+            }
+            for c in 0..FEAT_N_BINS {
+                rhs[r * FEAT_N_BINS + c] -= f * rhs[col * FEAT_N_BINS + c];
+            }
+        }
+    }
+
+    // Transpose [N_MCEP, FEAT_N_BINS] -> [FEAT_N_BINS, N_MCEP].
+    let mut out = vec![0.0_f32; FEAT_N_BINS * N_MCEP];
+    for m in 0..N_MCEP {
+        for k in 0..FEAT_N_BINS {
+            out[k * N_MCEP + m] = rhs[m * FEAT_N_BINS + k] as f32;
+        }
+    }
+    out
+}

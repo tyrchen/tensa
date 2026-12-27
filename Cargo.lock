@@ -7943,6 +7943,37 @@ dependencies = [
 ]
 
 [[package]]
+name = "tensa-chotu-tts"
+version = "0.14.0"
+dependencies = [
+ "arrow-array",
+ "arrow-schema",
+ "clap",
+ "futures-util",
+ "hound",
+ "lance",
+ "rand 0.9.5",
+ "realfft",
+ "safetensors",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-audio-train",
+ "tensa-autograd",
+ "tensa-core",
+ "tensa-cpu",
+ "tensa-cuda",
+ "tensa-metal",
+ "tensa-nn",
+ "tensa-ops",
+ "tensa-optim",
+ "tensa-tensor",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "tensa-cli"
 version = "0.14.0"
 dependencies = [
