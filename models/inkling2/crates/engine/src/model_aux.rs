@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use tensa_core::{Backend, DeviceBuffer};
+use tensa_core::{Backend, CommandList, DeviceBuffer};
 use tensa_ops::{
     KvHadamardParams, KvRotQuant4bParams, QkL2ClipLogScaleParams, SharedKvRotOps, SharedNvfpOps,
 };
@@ -25,23 +25,43 @@ use crate::{
     weights::{Inkling2WeightBackend, LayerKvSConv, LayerSideWeights, LinearTag},
 };
 
-/// Encodes Q and R linear projections followed by `ScaledL2Clip` (+ `LogScale` on Full layers).
+/// Encodes ALL 6–8 independent attention linear projections (`Q`, `R`, `K`, `V`, `Sink`, `Gate`,
+/// plus Full-layer `DynKConvProj`/`DynVConvProj`) in a single concurrent GPU wave, followed by
+/// Q/R `ScaledL2Clip` (+ `LogScale` on Full layers) and K/V SConv + K L2-Clip + V RMSNorm.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_qr_proj_and_clip<B: Backend>(
+pub(crate) fn encode_attn_qkv_and_sconv<B: Backend>(
     batch: &mut B::Batch,
     weights: &dyn Inkling2WeightBackend<B>,
     kernels: &Inkling2Kernels<B>,
     nvfp_ops: &SharedNvfpOps<B>,
     side_l: &LayerSideWeights<B>,
+    cache: &LoopedStateCache<B>,
     phys: PhysLayerIdx,
+    slot: CacheSlotIdx,
     attn_kind: LayerAttentionKind,
     hq_bf16: B::View<'_>,
+    hk_bf16: B::View<'_>,
+    hv_bf16: B::View<'_>,
     q_buf: B::View<'_>,
     r_buf: B::View<'_>,
+    k_raw: B::View<'_>,
+    v_raw: B::View<'_>,
+    sink_f32: B::View<'_>,
+    gate_bf16: B::View<'_>,
+    dyn_k_w_f32: B::View<'_>,
+    dyn_v_w_f32: B::View<'_>,
+    k_conv: B::View<'_>,
+    v_conv: B::View<'_>,
     pos_buf: &B::Buffer,
     tc: &Inkling2TextConfig,
     t_len: usize,
+    inv_static: f32,
+    inv_dynamic: f32,
 ) -> Result<u32> {
+    let kv_dim = tc.num_key_value_heads * tc.head_dim;
+
+    // Wave 1: all 6–8 independent attention projections execute concurrently with zero inter-op
+    // barriers!
     weights.linear_proj(
         batch,
         kernels,
@@ -58,12 +78,83 @@ pub(crate) fn encode_qr_proj_and_clip<B: Backend>(
         kernels,
         LinearTag::AttnRel,
         phys,
-        hq_bf16,
+        B::reborrow(hq_bf16),
         B::reborrow(r_buf),
         t_len,
         false,
         false,
     )?;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnK,
+        phys,
+        B::reborrow(hk_bf16),
+        B::reborrow(k_raw),
+        t_len,
+        false,
+        false,
+    )?;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnV,
+        phys,
+        B::reborrow(hv_bf16),
+        B::reborrow(v_raw),
+        t_len,
+        false,
+        false,
+    )?;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnSink,
+        phys,
+        B::reborrow(hq_bf16),
+        sink_f32,
+        t_len,
+        false,
+        true,
+    )?;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnGate,
+        phys,
+        hq_bf16,
+        gate_bf16,
+        t_len,
+        false,
+        false,
+    )?;
+    if matches!(side_l.kv_sconv, LayerKvSConv::Dynamic { .. }) {
+        weights.linear_proj(
+            batch,
+            kernels,
+            LinearTag::DynKConvProj,
+            phys,
+            hk_bf16,
+            B::reborrow(dyn_k_w_f32),
+            t_len,
+            false,
+            true,
+        )?;
+        weights.linear_proj(
+            batch,
+            kernels,
+            LinearTag::DynVConvProj,
+            phys,
+            hv_bf16,
+            B::reborrow(dyn_v_w_f32),
+            t_len,
+            false,
+            true,
+        )?;
+    }
+    batch.barrier()?;
+
+    // Wave 2: Q/R L2-clip+log-scale and K/V SConv execute concurrently!
     let (has_log, log_floor, log_alpha, swa_win) = match attn_kind {
         LayerAttentionKind::Sliding { window_size } => (0u32, 1.0f32, 0.0f32, window_size as u32),
         LayerAttentionKind::Full {
@@ -112,6 +203,95 @@ pub(crate) fn encode_qr_proj_and_clip<B: Backend>(
         },
         false,
     )?;
+    match &side_l.kv_sconv {
+        LayerKvSConv::Static { k_weight, v_weight } => {
+            let sp = InkStaticSConvParams {
+                num_tokens: t_len as u32,
+                channels: kv_dim as u32,
+                kernel_size: tc.sconv_kernel_size as u32,
+                inv_scale: inv_static,
+            };
+            kernels.sconv_static_bf16(
+                batch,
+                k_raw,
+                k_weight.view(),
+                cache.conv_staging_view(slot, 0)?,
+                B::reborrow(k_conv),
+                sp,
+            )?;
+            kernels.sconv_static_bf16(
+                batch,
+                v_raw,
+                v_weight.view(),
+                cache.conv_staging_view(slot, 1)?,
+                B::reborrow(v_conv),
+                sp,
+            )?;
+        }
+        LayerKvSConv::Dynamic { k_static, v_static } => {
+            let dp = InkDynamicSConvParams {
+                num_tokens: t_len as u32,
+                n_kv_heads: tc.num_key_value_heads as u32,
+                head_dim: tc.head_dim as u32,
+                kernel_size: tc.sconv_kernel_size as u32,
+                inv_scale: inv_dynamic,
+                pad: 0,
+            };
+            kernels.sconv_dynamic_bf16(
+                batch,
+                k_raw,
+                k_static.view(),
+                dyn_k_w_f32,
+                cache.conv_staging_view(slot, 0)?,
+                B::reborrow(k_conv),
+                dp,
+            )?;
+            kernels.sconv_dynamic_bf16(
+                batch,
+                v_raw,
+                v_static.view(),
+                dyn_v_w_f32,
+                cache.conv_staging_view(slot, 1)?,
+                B::reborrow(v_conv),
+                dp,
+            )?;
+        }
+    }
+    batch.barrier()?;
+
+    // Wave 3: K L2-clip and V unweighted RMSNorm execute concurrently!
+    nvfp_ops.qk_l2_clip_log_scale(
+        batch,
+        B::reborrow(k_conv),
+        None,
+        None,
+        k_conv,
+        QkL2ClipLogScaleParams {
+            num_tokens: t_len as u32,
+            n_heads: tc.num_key_value_heads as u32,
+            head_dim: tc.head_dim as u32,
+            has_scale: 0,
+            has_log_scale: 0,
+            threshold: tc.qk_l2_clip_threshold,
+            eps: 1e-6,
+            log_floor: 1.0,
+            log_alpha: 0.0,
+            pad: 0,
+        },
+        false,
+    )?;
+    kernels.unweighted_rmsnorm_bf16(
+        batch,
+        B::reborrow(v_conv),
+        v_conv,
+        InkRmsNormParams {
+            num_rows: (t_len * tc.num_key_value_heads) as u32,
+            dim: tc.head_dim as u32,
+            eps: tc.rms_norm_eps,
+            pad: 0,
+        },
+    )?;
+    batch.barrier()?;
     Ok(swa_win)
 }
 
@@ -147,6 +327,7 @@ pub(crate) fn apply_message_gate<B: Backend>(
             pad: 0,
         },
     )?;
+    batch.barrier()?;
     weights.linear_proj(
         batch,
         kernels,
@@ -158,6 +339,7 @@ pub(crate) fn apply_message_gate<B: Backend>(
         false,
         true,
     )?;
+    batch.barrier()?;
     weights.linear_proj(
         batch,
         kernels,
@@ -180,6 +362,7 @@ pub(crate) fn apply_message_gate<B: Backend>(
         true,
         true,
     )?;
+    batch.barrier()?;
     kernels.message_gate_apply_f32(
         batch,
         h_in,
@@ -189,6 +372,108 @@ pub(crate) fn apply_message_gate<B: Backend>(
         h_out,
         t_len * d,
     )?;
+    batch.barrier()?;
+    Ok(())
+}
+
+/// Applies cross-pass `MessageGate` to all 3 attention input channels (`Q`, `K`, `V`) in 4
+/// concurrent GPU waves instead of 12 sequential barriers (`-192` barriers/token across 24 core
+/// visits), writing directly into `(hq_out, hk_out, hv_out)` without pre-copies.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_message_gate_qkv<B: Backend>(
+    weights: &dyn Inkling2WeightBackend<B>,
+    kernels: &Inkling2Kernels<B>,
+    batch: &mut B::Batch,
+    phys: PhysLayerIdx,
+    h_in: [B::View<'_>; 3],
+    msgs_f32: &B::Buffer,
+    h_out: [B::View<'_>; 3],
+    mg_cat_bf16: &B::Buffer,
+    mg_z_f32: &B::Buffer,
+    mg_fg_f32: &B::Buffer,
+    mg_gain_f32: &B::Buffer,
+    t_len: usize,
+    tc: &Inkling2TextConfig,
+) -> Result<()> {
+    let d = tc.hidden_size;
+    let td_f32 = checked_size(&[t_len, d, 4])?;
+    let cat_stride = checked_size(&[2, t_len, d, 2])?;
+    let z_stride = checked_size(&[t_len, tc.loop_config.gate_rank, 4])?;
+    let prep_p = InkMsgGateParams {
+        num_tokens: t_len as u32,
+        hidden_dim: d as u32,
+        eps: tc.rms_norm_eps,
+        pad: 0,
+    };
+
+    // Wave 1: RMSNorm([h_c, msg_c]) for Q/K/V concurrently
+    for (c, &h_c) in h_in.iter().enumerate() {
+        kernels.message_gate_prep_bf16(
+            batch,
+            B::reborrow(h_c),
+            msgs_f32.slice(c * td_f32, td_f32)?,
+            mg_cat_bf16.slice(c * cat_stride, cat_stride)?,
+            prep_p,
+        )?;
+    }
+    batch.barrier()?;
+
+    // Wave 2: Down projections (4608 -> 64) for Q/K/V concurrently
+    for c in 0..3 {
+        weights.linear_proj(
+            batch,
+            kernels,
+            LinearTag::MsgDown(c as u8),
+            phys,
+            mg_cat_bf16.slice(c * cat_stride, cat_stride)?,
+            mg_z_f32.slice(c * z_stride, z_stride)?,
+            t_len,
+            false,
+            true,
+        )?;
+    }
+    batch.barrier()?;
+
+    // Wave 3: Forget & Gain projections (64 -> 2304) for Q/K/V concurrently (6 small matvecs!)
+    for c in 0..3 {
+        weights.linear_proj(
+            batch,
+            kernels,
+            LinearTag::MsgForget(c as u8),
+            phys,
+            mg_z_f32.slice(c * z_stride, z_stride)?,
+            mg_fg_f32.slice(c * td_f32, td_f32)?,
+            t_len,
+            true,
+            true,
+        )?;
+        weights.linear_proj(
+            batch,
+            kernels,
+            LinearTag::MsgGain(c as u8),
+            phys,
+            mg_z_f32.slice(c * z_stride, z_stride)?,
+            mg_gain_f32.slice(c * td_f32, td_f32)?,
+            t_len,
+            true,
+            true,
+        )?;
+    }
+    batch.barrier()?;
+
+    // Wave 4: Apply gates for Q/K/V concurrently
+    for (c, (&h_c, &ho_c)) in h_in.iter().zip(h_out.iter()).enumerate() {
+        kernels.message_gate_apply_f32(
+            batch,
+            B::reborrow(h_c),
+            msgs_f32.slice(c * td_f32, td_f32)?,
+            mg_fg_f32.slice(c * td_f32, td_f32)?,
+            mg_gain_f32.slice(c * td_f32, td_f32)?,
+            B::reborrow(ho_c),
+            t_len * d,
+        )?;
+    }
+    batch.barrier()?;
     Ok(())
 }
 
@@ -271,6 +556,7 @@ pub(crate) fn encode_kv_append_and_fa<B: Backend>(
                     v.view(),
                     append_p,
                 )?;
+                batch.barrier()?;
                 fa_kernels.relbias_fa_decode_bf16(
                     batch,
                     q_buf,
@@ -286,6 +572,7 @@ pub(crate) fn encode_kv_append_and_fa<B: Backend>(
                     attn_out_bf16,
                     fa_p,
                 )?;
+                batch.barrier()?;
             } else {
                 // Attend against read-only ring cache (< start_pos) + KIn/VIn (>= start_pos) first,
                 // then commit the newest `min(t_len, ring_cap)` tokens to the ring.
@@ -303,6 +590,7 @@ pub(crate) fn encode_kv_append_and_fa<B: Backend>(
                     attn_out_bf16,
                     fa_p,
                 )?;
+                batch.barrier()?;
                 fa_kernels.kv_append_ring_paged_bf16(
                     batch,
                     k_in,
@@ -312,6 +600,7 @@ pub(crate) fn encode_kv_append_and_fa<B: Backend>(
                     v.view(),
                     append_p,
                 )?;
+                batch.barrier()?;
             }
         }
         KvSlot::FullPagedBf16 {
@@ -342,6 +631,7 @@ pub(crate) fn encode_kv_append_and_fa<B: Backend>(
                     pad: 0,
                 },
             )?;
+            batch.barrier()?;
             let fa_p = InkRelBiasFaParams {
                 q_len: t_len as u32,
                 kv_len: end_pos as u32,
@@ -392,6 +682,7 @@ pub(crate) fn encode_kv_append_and_fa<B: Backend>(
                     fa_p,
                 )?;
             }
+            batch.barrier()?;
         }
         KvSlot::FullPagedRotQ4 {
             k_packed,
@@ -439,6 +730,7 @@ pub(crate) fn encode_kv_append_and_fa<B: Backend>(
                 pad1: 0,
             };
             kv_rot_ops.hadamard_rot_bf16(batch, q_buf, B::reborrow(q_rot_buf), hp)?;
+            batch.barrier()?;
 
             let fa_p = InkRelBiasFaParams {
                 q_len: t_len as u32,
@@ -492,170 +784,16 @@ pub(crate) fn encode_kv_append_and_fa<B: Backend>(
                     fa_p,
                 )?;
             }
+            batch.barrier()?;
             kv_rot_ops.hadamard_rot_bf16(batch, B::reborrow(attn_out_bf16), attn_out_bf16, hp)?;
+            batch.barrier()?;
         }
     }
     Ok(())
 }
 
-/// Encodes K/V linear projections, Static or Dynamic short causal convolution, K L2-clipping, and
-/// V unweighted RMSNorm into `k_conv` / `v_conv`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn encode_kv_sconv_and_clip<B: Backend>(
-    batch: &mut B::Batch,
-    weights: &dyn Inkling2WeightBackend<B>,
-    kernels: &Inkling2Kernels<B>,
-    nvfp_ops: &SharedNvfpOps<B>,
-    kv_sconv: &LayerKvSConv<B>,
-    cache: &LoopedStateCache<B>,
-    phys: PhysLayerIdx,
-    slot: CacheSlotIdx,
-    hk_in: B::View<'_>,
-    hv_in: B::View<'_>,
-    k_raw: B::View<'_>,
-    v_raw: B::View<'_>,
-    dyn_w_f32: B::View<'_>,
-    k_conv: B::View<'_>,
-    v_conv: B::View<'_>,
-    tc: &Inkling2TextConfig,
-    t_len: usize,
-    inv_static: f32,
-    inv_dynamic: f32,
-) -> Result<()> {
-    let kv_dim = tc.num_key_value_heads * tc.head_dim;
-    weights.linear_proj(
-        batch,
-        kernels,
-        LinearTag::AttnK,
-        phys,
-        B::reborrow(hk_in),
-        B::reborrow(k_raw),
-        t_len,
-        false,
-        false,
-    )?;
-    weights.linear_proj(
-        batch,
-        kernels,
-        LinearTag::AttnV,
-        phys,
-        B::reborrow(hv_in),
-        B::reborrow(v_raw),
-        t_len,
-        false,
-        false,
-    )?;
-    match kv_sconv {
-        LayerKvSConv::Static { k_weight, v_weight } => {
-            let sp = InkStaticSConvParams {
-                num_tokens: t_len as u32,
-                channels: kv_dim as u32,
-                kernel_size: tc.sconv_kernel_size as u32,
-                inv_scale: inv_static,
-            };
-            kernels.sconv_static_bf16(
-                batch,
-                k_raw,
-                k_weight.view(),
-                cache.conv_staging_view(slot, 0)?,
-                B::reborrow(k_conv),
-                sp,
-            )?;
-            kernels.sconv_static_bf16(
-                batch,
-                v_raw,
-                v_weight.view(),
-                cache.conv_staging_view(slot, 1)?,
-                B::reborrow(v_conv),
-                sp,
-            )?;
-        }
-        LayerKvSConv::Dynamic { k_static, v_static } => {
-            let dp = InkDynamicSConvParams {
-                num_tokens: t_len as u32,
-                n_kv_heads: tc.num_key_value_heads as u32,
-                head_dim: tc.head_dim as u32,
-                kernel_size: tc.sconv_kernel_size as u32,
-                inv_scale: inv_dynamic,
-                pad: 0,
-            };
-            weights.linear_proj(
-                batch,
-                kernels,
-                LinearTag::DynKConvProj,
-                phys,
-                hk_in,
-                B::reborrow(dyn_w_f32),
-                t_len,
-                false,
-                true,
-            )?;
-            kernels.sconv_dynamic_bf16(
-                batch,
-                k_raw,
-                k_static.view(),
-                B::reborrow(dyn_w_f32),
-                cache.conv_staging_view(slot, 0)?,
-                B::reborrow(k_conv),
-                dp,
-            )?;
-            weights.linear_proj(
-                batch,
-                kernels,
-                LinearTag::DynVConvProj,
-                phys,
-                hv_in,
-                B::reborrow(dyn_w_f32),
-                t_len,
-                false,
-                true,
-            )?;
-            kernels.sconv_dynamic_bf16(
-                batch,
-                v_raw,
-                v_static.view(),
-                dyn_w_f32,
-                cache.conv_staging_view(slot, 1)?,
-                B::reborrow(v_conv),
-                dp,
-            )?;
-        }
-    }
-    nvfp_ops.qk_l2_clip_log_scale(
-        batch,
-        B::reborrow(k_conv),
-        None,
-        None,
-        k_conv,
-        QkL2ClipLogScaleParams {
-            num_tokens: t_len as u32,
-            n_heads: tc.num_key_value_heads as u32,
-            head_dim: tc.head_dim as u32,
-            has_scale: 0,
-            has_log_scale: 0,
-            threshold: tc.qk_l2_clip_threshold,
-            eps: 1e-6,
-            log_floor: 1.0,
-            log_alpha: 0.0,
-            pad: 0,
-        },
-        false,
-    )?;
-    kernels.unweighted_rmsnorm_bf16(
-        batch,
-        B::reborrow(v_conv),
-        v_conv,
-        InkRmsNormParams {
-            num_rows: (t_len * tc.num_key_value_heads) as u32,
-            dim: tc.head_dim as u32,
-            eps: tc.rms_norm_eps,
-            pad: 0,
-        },
-    )?;
-    Ok(())
-}
-
-/// Encodes sigmoid output gate, `Wo` projection, and post-attention static SConv.
+/// Encodes sigmoid output gate multiply (`gate_bf16` already computed concurrently in Wave 1),
+/// `Wo` projection, and post-attention static SConv.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn encode_attn_output_sconv<B: Backend>(
     batch: &mut B::Batch,
@@ -665,7 +803,6 @@ pub(crate) fn encode_attn_output_sconv<B: Backend>(
     cache: &LoopedStateCache<B>,
     phys: PhysLayerIdx,
     slot: CacheSlotIdx,
-    hq_bf16: B::View<'_>,
     attn_out_bf16: B::View<'_>,
     gate_bf16: B::View<'_>,
     wo_bf16: B::View<'_>,
@@ -676,17 +813,6 @@ pub(crate) fn encode_attn_output_sconv<B: Backend>(
 ) -> Result<()> {
     let d = tc.hidden_size;
     let q_dim = tc.num_attention_heads * tc.head_dim;
-    weights.linear_proj(
-        batch,
-        kernels,
-        LinearTag::AttnGate,
-        phys,
-        hq_bf16,
-        B::reborrow(gate_bf16),
-        t_len,
-        false,
-        false,
-    )?;
     kernels.sigmoid_gate_mul_bf16(
         batch,
         B::reborrow(attn_out_bf16),
@@ -694,6 +820,7 @@ pub(crate) fn encode_attn_output_sconv<B: Backend>(
         B::reborrow(attn_out_bf16),
         t_len * q_dim,
     )?;
+    batch.barrier()?;
     weights.linear_proj(
         batch,
         kernels,
@@ -705,6 +832,7 @@ pub(crate) fn encode_attn_output_sconv<B: Backend>(
         false,
         false,
     )?;
+    batch.barrier()?;
     kernels.sconv_static_f32(
         batch,
         wo_bf16,
@@ -718,6 +846,7 @@ pub(crate) fn encode_attn_output_sconv<B: Backend>(
             inv_scale: inv_static,
         },
     )?;
+    batch.barrier()?;
     Ok(())
 }
 
@@ -755,6 +884,7 @@ pub(crate) fn encode_layer_moe<B: Backend>(
         false,
         true,
     )?;
+    batch.barrier()?;
     kernels.moe_router_f32(
         batch,
         router_logits,
@@ -770,6 +900,7 @@ pub(crate) fn encode_layer_moe<B: Backend>(
             norm_eps: 1e-20,
         },
     )?;
+    batch.barrier()?;
     weights.moe_forward_f32(
         batch,
         nvfp_ops,
@@ -781,12 +912,14 @@ pub(crate) fn encode_layer_moe<B: Backend>(
         B::reborrow(delta_f32),
         t_len,
     )?;
+    batch.barrier()?;
     kernels.f32_to_bf16(
         batch,
         B::reborrow(delta_f32),
         B::reborrow(moe_bf16),
         t_len * d,
     )?;
+    batch.barrier()?;
     kernels.sconv_static_f32(
         batch,
         moe_bf16,
@@ -800,6 +933,7 @@ pub(crate) fn encode_layer_moe<B: Backend>(
             inv_scale: inv_static,
         },
     )?;
+    batch.barrier()?;
     Ok(())
 }
 
@@ -915,6 +1049,7 @@ pub(crate) fn encode_final_head<B: Backend>(
             pad: 0,
         },
     )?;
+    batch.barrier()?;
     kernels.rmsnorm_f32_to_bf16(
         batch,
         hq_f32.view(),
@@ -927,6 +1062,7 @@ pub(crate) fn encode_final_head<B: Backend>(
             pad: 0,
         },
     )?;
+    batch.barrier()?;
     let lm_in_view = if last_logits_only {
         hq_bf16.slice((t_len - 1) * d * 2, d * 2)?
     } else {
@@ -934,6 +1070,7 @@ pub(crate) fn encode_final_head<B: Backend>(
     };
     weights.lm_head_f32(batch, kernels, lm_in_view, logits_buf.view(), logit_rows)?;
     if tc.final_logit_softcapping > 0.0 {
+        batch.barrier()?;
         nvfp_ops.softcap(
             batch,
             logits_buf.view(),
@@ -956,9 +1093,13 @@ pub(crate) fn collect_forward_output<B: Backend>(
     eff_vocab: usize,
     visit_hidden_states: BTreeMap<String, Vec<f32>>,
 ) -> Result<ForwardOutput> {
-    let logits: Vec<f32> = logits_buf.to_vec()?;
-    let mtp_taps = if let Some(tb) = tap_buf {
-        let flat: Vec<f32> = tb.to_vec()?;
+    let mut logits = vec![0.0_f32; logit_rows * eff_vocab];
+    logits_buf.read_into(&mut logits)?;
+    let mtp_taps = if num_taps > 0
+        && let Some(tb) = tap_buf
+    {
+        let mut flat = vec![0.0_f32; num_taps * hidden_size];
+        tb.read_into(&mut flat)?;
         (0..num_taps)
             .map(|i| {
                 flat.get(i * hidden_size..(i + 1) * hidden_size)

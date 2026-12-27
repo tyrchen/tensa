@@ -488,7 +488,7 @@ impl<B: Backend> SharedNvfpOps<B> {
         enc.set_buffer(5, inter_bf16)?;
         enc.set_bytes(6, &params)?;
         enc.dispatch_threadgroups(
-            ((params.inter_dim as usize).div_ceil(4), pairs, 1),
+            ((params.inter_dim as usize).div_ceil(8), pairs, 1),
             (128, 1, 1),
         )
     }
@@ -648,7 +648,7 @@ impl<B: Backend> SharedNvfpOps<B> {
         enc.set_buffer(4, inter_bf16)?;
         enc.set_bytes(5, &params)?;
         enc.dispatch_threadgroups(
-            ((params.inter_dim as usize).div_ceil(4), pairs, 1),
+            ((params.inter_dim as usize).div_ceil(16), pairs, 1),
             (128, 1, 1),
         )
     }

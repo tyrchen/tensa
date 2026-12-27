@@ -24,9 +24,10 @@ use crate::{
     model::Inkling2Model,
     mtp::{Inkling2MtpHead, MAX_SAFE_DRAFT_TOKENS, verify_and_commit_speculative_step},
     protocol::{
-        CTRL_IM_END, CTRL_IMAGE, CTRL_TEXT, ChannelParser, ChatMessage, FinishReason,
-        GenerationOptions, GenerationResult, NgramLoopBreaker, ParserChannel, ReasoningEffort,
-        StopSequenceFilter, StreamDelta, ToolCallRecord, ToolDefinition, render_chat_prompt,
+        CTRL_END_MESSAGE, CTRL_END_SAMPLING, CTRL_IMAGE, CTRL_MSG_MODEL, CTRL_TEXT, ChannelParser,
+        ChatMessage, FinishReason, GenerationOptions, GenerationResult, NgramLoopBreaker,
+        ParserChannel, ReasoningEffort, StopSequenceFilter, StreamDelta, ToolCallRecord,
+        ToolDefinition, render_chat_prompt,
     },
     requant::RequantConfig,
     vision::{Inkling2VisionTower, repo_has_vision_weights},
@@ -151,12 +152,22 @@ impl<B: Inkling2Backend> Inkling2ChatModel<B> {
             && dir.join("mtp.safetensors").is_file()
             && let Some(ref mtp_cfg) = model.config().mtp_config
         {
-            Some(Inkling2MtpHead::load_from_dir(
+            match Inkling2MtpHead::load_from_dir(
                 dev.as_ref(),
                 dir,
                 &model.config().text_config,
                 mtp_cfg,
-            )?)
+            ) {
+                Ok(head) => Some(head),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "skipping optional mtp.safetensors (unsupported schema variant); \
+                         continuing with standard autoregressive decoding"
+                    );
+                    None
+                }
+            }
         } else {
             None
         };
@@ -212,18 +223,22 @@ impl<B: Backend> Inkling2ChatModel<B> {
         let cache = model.alloc_cache_with_precision(capped, precision)?;
 
         let mut eos_token_ids = vec![model.config().eos_token_id];
-        if let Some(im_end) = tokenizer.token_to_id(CTRL_IM_END)
-            && !eos_token_ids.contains(&im_end)
+        if let Some(end_sampling) = tokenizer.token_to_id(CTRL_END_SAMPLING)
+            && !eos_token_ids.contains(&end_sampling)
         {
-            eos_token_ids.push(im_end);
+            eos_token_ids.push(end_sampling);
         }
-        let ctrl_text_token_ids = if let Some(id) = tokenizer.token_to_id(CTRL_TEXT) {
-            vec![id]
-        } else {
-            tokenizer
+        let ctrl_text_token_ids = match (
+            tokenizer.token_to_id(CTRL_END_MESSAGE),
+            tokenizer.token_to_id(CTRL_MSG_MODEL),
+            tokenizer.token_to_id(CTRL_TEXT),
+        ) {
+            (Some(end_id), Some(model_id), Some(text_id)) => vec![end_id, model_id, text_id],
+            (_, _, Some(text_id)) => vec![text_id],
+            _ => tokenizer
                 .encode(CTRL_TEXT, false)
                 .map(|enc| enc.get_ids().to_vec())
-                .unwrap_or_default()
+                .unwrap_or_default(),
         };
 
         Ok(Self {

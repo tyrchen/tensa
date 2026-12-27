@@ -166,10 +166,11 @@ pub(crate) fn sample_next_token(
         return 0;
     }
 
-    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
     if opts.top_k > 0 && pairs.len() > opts.top_k {
+        pairs.select_nth_unstable_by(opts.top_k, |a, b| b.1.total_cmp(&a.1));
         pairs.truncate(opts.top_k);
     }
+    pairs.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
 
     let max_l = pairs.first().map_or(0.0, |p| p.1);
     let mut probs: Vec<(u32, f32)> = Vec::with_capacity(pairs.len());

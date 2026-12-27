@@ -12,6 +12,7 @@ use crate::{
     config::Inkling2TextConfig,
     error::{Inkling2Error, Result},
     kernels::Inkling2Kernels,
+    model_scratch::ForwardScratch,
     schedule::{CacheSlotIdx, LoopedSchedule},
 };
 
@@ -282,6 +283,7 @@ pub struct LoopedStateCache<B: Backend> {
     committed_len: usize,
     checkpoint_len: Option<usize>,
     checkpoint_swa_valid: bool,
+    scratch: Option<ForwardScratch<B>>,
 }
 
 impl<B: Backend> LoopedStateCache<B> {
@@ -430,6 +432,7 @@ impl<B: Backend> LoopedStateCache<B> {
             committed_len: 0,
             checkpoint_len: None,
             checkpoint_swa_valid: false,
+            scratch: None,
         })
     }
 
@@ -835,6 +838,37 @@ impl<B: Backend> LoopedStateCache<B> {
         dev.zero_buffer(&mut self.conv_staging)?;
         dev.zero_buffer(&mut self.conv_checkpoint)?;
         Ok(())
+    }
+
+    /// Takes the cached reusable [`ForwardScratch`] or grows/allocates one sized for at least
+    /// `(t_len, logit_rows, num_taps)`, eliminating per-token Metal/CUDA buffer creation and
+    /// `MTLResidencySet.commit()` churn.
+    pub(crate) fn take_or_alloc_scratch(
+        &mut self,
+        dev: &B,
+        tc: &Inkling2TextConfig,
+        t_len: usize,
+        max_blocks: usize,
+        logit_rows: usize,
+        num_taps: usize,
+    ) -> Result<ForwardScratch<B>> {
+        if let Some(existing) = self.scratch.take() {
+            if existing.can_serve(t_len, logit_rows, num_taps) {
+                return Ok(existing);
+            }
+            let cap_t = t_len.max(existing.capacity_tokens);
+            let cap_l = logit_rows.max(existing.max_logit_rows);
+            let cap_taps = num_taps.max(existing.max_taps);
+            drop(existing);
+            return ForwardScratch::allocate(dev, tc, cap_t, max_blocks, cap_l, cap_taps);
+        }
+        ForwardScratch::allocate(dev, tc, t_len, max_blocks, logit_rows, num_taps)
+    }
+
+    /// Returns a borrowed reusable [`ForwardScratch`] to the cache after a forward call.
+    #[inline]
+    pub(crate) fn put_scratch(&mut self, scratch: ForwardScratch<B>) {
+        self.scratch = Some(scratch);
     }
 
     /// Total GPU memory footprint currently allocated in bytes (KV + SConv buffers).

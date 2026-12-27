@@ -7,7 +7,7 @@ use std::{path::Path, sync::Arc};
 
 use safetensors::Dtype as StDtype;
 use serde::{Deserialize, Serialize};
-use tensa_core::{Backend, DeviceBuffer, Placement, SafetensorsRepo};
+use tensa_core::{Backend, CommandList, DeviceBuffer, Placement, SafetensorsRepo};
 use tensa_ops::{
     BlockHadamardParams, LowBitMode, Q2EoraMoeParams, SharedLowBitOps, SharedNvfpOps,
     is_valid_hadamard_block_size,
@@ -597,6 +597,7 @@ impl<B: Backend> Inkling2WeightBackend<B> for RequantizedWeights<B> {
                     pad2: 0,
                 },
             )?;
+            enc.barrier()?;
             self.lowbit_ops.moe_q2_eora_gate_up_bf16(
                 enc,
                 self.rot_scratch.view(),
@@ -628,6 +629,7 @@ impl<B: Backend> Inkling2WeightBackend<B> for RequantizedWeights<B> {
 
         // Rotate MoE intermediate activations in-place when Block-Hadamard is enabled
         if self.rcfg.hadamard_block_size > 0 {
+            enc.barrier()?;
             self.lowbit_ops.block_hadamard_ortho_rot_bf16(
                 enc,
                 B::reborrow(inter_bf16),
@@ -660,6 +662,7 @@ impl<B: Backend> Inkling2WeightBackend<B> for RequantizedWeights<B> {
             pad1: 0,
         };
         let eora_tmp_view2 = (self.rcfg.eora_rank > 0).then(|| self.eora_tmp.view());
+        enc.barrier()?;
         self.lowbit_ops.moe_q2_eora_down_f32(
             enc,
             inter_bf16,

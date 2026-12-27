@@ -184,9 +184,243 @@ kernel void inkling2_unweighted_rmsnorm_bf16(
 }
 
 // ============================================================================
-// 2. Dense Linear Projections (exact FP32 accumulation; BF16/F32 variants)
-//    Grid: (ceil(N / 4), M, 1), TG: (128, 1, 1) (4 simdgroups = 4 output rows/TG)
+// 2. High-Bandwidth Vectorized Dense Linear Projections (FP32 accumulation)
+//    Grid: (ceil(N / 8), ceil(M / 4), 1), TG: (128, 1, 1)
+//    - 4 simdgroups x 2 output rows = 8 rows/TG
+//    - 8-wide coalesced BF16x4 loads (128-bit)
+//    - M=1 decode fast path shares X across 2 weight rows; M>1 prefill shares
+//      W across up to 4 tokens simultaneously (4x less weight bandwidth).
 // ============================================================================
+
+template <bool OUT_F32>
+inline void inkling2_emit_linear_row(
+    device void* C_raw,
+    uint m_idx,
+    uint N,
+    uint n0,
+    uint n1,
+    bool has_n1,
+    uint lane,
+    float a_val,
+    float b_val
+) {
+    float s0 = simd_sum(a_val);
+    float s1 = has_n1 ? simd_sum(b_val) : 0.0f;
+    if (lane == 0u) {
+        ulong out_base = ulong(m_idx) * N;
+        if (OUT_F32) {
+            device float* C = reinterpret_cast<device float*>(C_raw);
+            C[out_base + n0] = s0;
+            if (has_n1) C[out_base + n1] = s1;
+        } else {
+            device bf16_t* C = reinterpret_cast<device bf16_t*>(C_raw);
+            C[out_base + n0] = f32_to_bf16(s0);
+            if (has_n1) C[out_base + n1] = f32_to_bf16(s1);
+        }
+    }
+}
+
+template <bool OUT_F32>
+inline void inkling2_bf16_linear_impl(
+    const device bf16_t* A,
+    const device bf16_t* W,
+    device void* C_raw,
+    constant InkLinearParams& p,
+    uint2 tgid,
+    uint sgitg,
+    uint lane
+) {
+    uint n0 = (tgid.x * 4u + sgitg) * 2u;
+    uint m0 = tgid.y * 4u;
+    if (m0 >= p.M || n0 >= p.N) return;
+    bool has_n1 = (n0 + 1u) < p.N;
+    uint n1 = has_n1 ? (n0 + 1u) : n0;
+    uint m_cnt = min(4u, p.M - m0);
+
+    const device bf16_t* w0 = W + ulong(n0) * p.K;
+    const device bf16_t* w1 = W + ulong(n1) * p.K;
+
+    if (m_cnt == 1u) {
+        const device bf16_t* a0 = A + ulong(m0) * p.K;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        if ((p.K & 7u) == 0u) {
+            uint k8 = p.K >> 3;
+            for (uint i = lane; i < k8; i += 32u) {
+                uint base = i << 3;
+                float4 xa = bf16x4_to_f32x4(a0 + base);
+                float4 xb = bf16x4_to_f32x4(a0 + base + 4u);
+                float4 w0a = bf16x4_to_f32x4(w0 + base);
+                float4 w0b = bf16x4_to_f32x4(w0 + base + 4u);
+                acc0 += dot(xa, w0a) + dot(xb, w0b);
+                if (has_n1) {
+                    float4 w1a = bf16x4_to_f32x4(w1 + base);
+                    float4 w1b = bf16x4_to_f32x4(w1 + base + 4u);
+                    acc1 += dot(xa, w1a) + dot(xb, w1b);
+                }
+            }
+        } else {
+            for (uint k = lane; k < p.K; k += 32u) {
+                float av = bf16_to_f32(a0[k]);
+                acc0 = fma(av, bf16_to_f32(w0[k]), acc0);
+                if (has_n1) acc1 = fma(av, bf16_to_f32(w1[k]), acc1);
+            }
+        }
+        float s0 = simd_sum(acc0);
+        float s1 = has_n1 ? simd_sum(acc1) : 0.0f;
+        if (lane == 0u) {
+            ulong out_base = ulong(m0) * p.N;
+            if (OUT_F32) {
+                device float* C = reinterpret_cast<device float*>(C_raw);
+                C[out_base + n0] = s0;
+                if (has_n1) C[out_base + n1] = s1;
+            } else {
+                device bf16_t* C = reinterpret_cast<device bf16_t*>(C_raw);
+                C[out_base + n0] = f32_to_bf16(s0);
+                if (has_n1) C[out_base + n1] = f32_to_bf16(s1);
+            }
+        }
+        return;
+    }
+
+    // Pure scalar-register 4-token M-tile (zero local-array stack spill on Apple Silicon!)
+    const device bf16_t* a0 = A + ulong(m0) * p.K;
+    const device bf16_t* a1 = (m_cnt > 1u) ? (A + ulong(m0 + 1u) * p.K) : a0;
+    const device bf16_t* a2 = (m_cnt > 2u) ? (A + ulong(m0 + 2u) * p.K) : a0;
+    const device bf16_t* a3 = (m_cnt > 3u) ? (A + ulong(m0 + 3u) * p.K) : a0;
+
+    float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
+    float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+    if ((p.K & 7u) == 0u) {
+        uint k8 = p.K >> 3;
+        for (uint i = lane; i < k8; i += 32u) {
+            uint base = i << 3;
+            float4 w0a = bf16x4_to_f32x4(w0 + base);
+            float4 w0b = bf16x4_to_f32x4(w0 + base + 4u);
+            float4 w1a = has_n1 ? bf16x4_to_f32x4(w1 + base) : float4(0.0f);
+            float4 w1b = has_n1 ? bf16x4_to_f32x4(w1 + base + 4u) : float4(0.0f);
+
+            float4 xa = bf16x4_to_f32x4(a0 + base);
+            float4 xb = bf16x4_to_f32x4(a0 + base + 4u);
+            c00 += dot(xa, w0a) + dot(xb, w0b);
+            if (has_n1) c10 += dot(xa, w1a) + dot(xb, w1b);
+
+            if (m_cnt > 1u) {
+                float4 xa1 = bf16x4_to_f32x4(a1 + base);
+                float4 xb1 = bf16x4_to_f32x4(a1 + base + 4u);
+                c01 += dot(xa1, w0a) + dot(xb1, w0b);
+                if (has_n1) c11 += dot(xa1, w1a) + dot(xb1, w1b);
+            }
+            if (m_cnt > 2u) {
+                float4 xa2 = bf16x4_to_f32x4(a2 + base);
+                float4 xb2 = bf16x4_to_f32x4(a2 + base + 4u);
+                c02 += dot(xa2, w0a) + dot(xb2, w0b);
+                if (has_n1) c12 += dot(xa2, w1a) + dot(xb2, w1b);
+            }
+            if (m_cnt > 3u) {
+                float4 xa3 = bf16x4_to_f32x4(a3 + base);
+                float4 xb3 = bf16x4_to_f32x4(a3 + base + 4u);
+                c03 += dot(xa3, w0a) + dot(xb3, w0b);
+                if (has_n1) c13 += dot(xa3, w1a) + dot(xb3, w1b);
+            }
+        }
+    } else {
+        for (uint k = lane; k < p.K; k += 32u) {
+            float w0v = bf16_to_f32(w0[k]);
+            float w1v = has_n1 ? bf16_to_f32(w1[k]) : 0.0f;
+            float v0 = bf16_to_f32(a0[k]);
+            c00 = fma(v0, w0v, c00);
+            if (has_n1) c10 = fma(v0, w1v, c10);
+            if (m_cnt > 1u) {
+                float v1 = bf16_to_f32(a1[k]);
+                c01 = fma(v1, w0v, c01);
+                if (has_n1) c11 = fma(v1, w1v, c11);
+            }
+            if (m_cnt > 2u) {
+                float v2 = bf16_to_f32(a2[k]);
+                c02 = fma(v2, w0v, c02);
+                if (has_n1) c12 = fma(v2, w1v, c12);
+            }
+            if (m_cnt > 3u) {
+                float v3 = bf16_to_f32(a3[k]);
+                c03 = fma(v3, w0v, c03);
+                if (has_n1) c13 = fma(v3, w1v, c13);
+            }
+        }
+    }
+    inkling2_emit_linear_row<OUT_F32>(C_raw, m0, p.N, n0, n1, has_n1, lane, c00, c10);
+    if (m_cnt > 1u) {
+        inkling2_emit_linear_row<OUT_F32>(C_raw, m0 + 1u, p.N, n0, n1, has_n1, lane, c01, c11);
+    }
+    if (m_cnt > 2u) {
+        inkling2_emit_linear_row<OUT_F32>(C_raw, m0 + 2u, p.N, n0, n1, has_n1, lane, c02, c12);
+    }
+    if (m_cnt > 3u) {
+        inkling2_emit_linear_row<OUT_F32>(C_raw, m0 + 3u, p.N, n0, n1, has_n1, lane, c03, c13);
+    }
+}
+
+// Dedicated low-register M == 1 GEMV kernels (4 rows/TG -> 2x occupancy, zero M>1 register spill)
+kernel void inkling2_bf16_gemv_f32(
+    const device bf16_t* A [[buffer(0)]],
+    const device bf16_t* W [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant InkLinearParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid * 4u + sgitg;
+    if (row >= p.N) return;
+    const device bf16_t* w_row = W + ulong(row) * p.K;
+    float acc = 0.0f;
+    if ((p.K & 7u) == 0u) {
+        uint k8 = p.K >> 3;
+        for (uint i = lane; i < k8; i += 32u) {
+            uint base = i << 3;
+            float4 xa = bf16x4_to_f32x4(A + base);
+            float4 xb = bf16x4_to_f32x4(A + base + 4u);
+            float4 wa = bf16x4_to_f32x4(w_row + base);
+            float4 wb = bf16x4_to_f32x4(w_row + base + 4u);
+            acc += dot(xa, wa) + dot(xb, wb);
+        }
+    } else {
+        for (uint k = lane; k < p.K; k += 32u) {
+            acc = fma(bf16_to_f32(A[k]), bf16_to_f32(w_row[k]), acc);
+        }
+    }
+    float s = simd_sum(acc);
+    if (lane == 0u) C[row] = s;
+}
+
+kernel void inkling2_f32_bf16w_gemv_f32(
+    const device float* A [[buffer(0)]],
+    const device bf16_t* W [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant InkLinearParams& p [[buffer(3)]],
+    uint tgid [[threadgroup_position_in_grid]],
+    uint sgitg [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint row = tgid * 4u + sgitg;
+    if (row >= p.N) return;
+    const device bf16_t* w_row = W + ulong(row) * p.K;
+    float acc = 0.0f;
+    if ((p.K & 3u) == 0u) {
+        uint k4 = p.K >> 2;
+        for (uint i = lane; i < k4; i += 32u) {
+            uint base = i << 2;
+            float4 av = float4(A[base], A[base + 1u], A[base + 2u], A[base + 3u]);
+            acc += dot(av, bf16x4_to_f32x4(w_row + base));
+        }
+    } else {
+        for (uint k = lane; k < p.K; k += 32u) {
+            acc = fma(A[k], bf16_to_f32(w_row[k]), acc);
+        }
+    }
+    float s = simd_sum(acc);
+    if (lane == 0u) C[row] = s;
+}
 
 kernel void inkling2_bf16_linear_bf16(
     const device bf16_t* A [[buffer(0)]],
@@ -197,19 +431,7 @@ kernel void inkling2_bf16_linear_bf16(
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint n = tgid.x * 4u + sgitg;
-    uint m = tgid.y;
-    if (m >= p.M || n >= p.N) return;
-    const device bf16_t* a_row = A + ulong(m) * p.K;
-    const device bf16_t* w_row = W + ulong(n) * p.K;
-    float acc = 0.0f;
-    for (uint k = lane; k < p.K; k += 32u) {
-        acc = fma(bf16_to_f32(a_row[k]), bf16_to_f32(w_row[k]), acc);
-    }
-    float tot = simd_sum(acc);
-    if (lane == 0u) {
-        C[ulong(m) * p.N + n] = f32_to_bf16(tot);
-    }
+    inkling2_bf16_linear_impl<false>(A, W, C, p, tgid, sgitg, lane);
 }
 
 kernel void inkling2_bf16_linear_f32(
@@ -221,19 +443,7 @@ kernel void inkling2_bf16_linear_f32(
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint n = tgid.x * 4u + sgitg;
-    uint m = tgid.y;
-    if (m >= p.M || n >= p.N) return;
-    const device bf16_t* a_row = A + ulong(m) * p.K;
-    const device bf16_t* w_row = W + ulong(n) * p.K;
-    float acc = 0.0f;
-    for (uint k = lane; k < p.K; k += 32u) {
-        acc = fma(bf16_to_f32(a_row[k]), bf16_to_f32(w_row[k]), acc);
-    }
-    float tot = simd_sum(acc);
-    if (lane == 0u) {
-        C[ulong(m) * p.N + n] = tot;
-    }
+    inkling2_bf16_linear_impl<true>(A, W, C, p, tgid, sgitg, lane);
 }
 
 kernel void inkling2_f32_bf16w_linear_f32(
@@ -245,18 +455,106 @@ kernel void inkling2_f32_bf16w_linear_f32(
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint n = tgid.x * 4u + sgitg;
-    uint m = tgid.y;
-    if (m >= p.M || n >= p.N) return;
-    const device float* a_row = A + ulong(m) * p.K;
-    const device bf16_t* w_row = W + ulong(n) * p.K;
-    float acc = 0.0f;
-    for (uint k = lane; k < p.K; k += 32u) {
-        acc = fma(a_row[k], bf16_to_f32(w_row[k]), acc);
+    uint n0 = (tgid.x * 4u + sgitg) * 2u;
+    uint m0 = tgid.y * 4u;
+    if (m0 >= p.M || n0 >= p.N) return;
+    bool has_n1 = (n0 + 1u) < p.N;
+    uint n1 = has_n1 ? (n0 + 1u) : n0;
+    uint m_cnt = min(4u, p.M - m0);
+
+    const device bf16_t* w0 = W + ulong(n0) * p.K;
+    const device bf16_t* w1 = W + ulong(n1) * p.K;
+
+    if (m_cnt == 1u) {
+        const device float* a0 = A + ulong(m0) * p.K;
+        float acc0 = 0.0f;
+        float acc1 = 0.0f;
+        if ((p.K & 3u) == 0u) {
+            uint k4 = p.K >> 2;
+            for (uint i = lane; i < k4; i += 32u) {
+                uint base = i << 2;
+                float4 av = float4(a0[base], a0[base + 1u], a0[base + 2u], a0[base + 3u]);
+                acc0 += dot(av, bf16x4_to_f32x4(w0 + base));
+                if (has_n1) acc1 += dot(av, bf16x4_to_f32x4(w1 + base));
+            }
+        } else {
+            for (uint k = lane; k < p.K; k += 32u) {
+                float av = a0[k];
+                acc0 = fma(av, bf16_to_f32(w0[k]), acc0);
+                if (has_n1) acc1 = fma(av, bf16_to_f32(w1[k]), acc1);
+            }
+        }
+        inkling2_emit_linear_row<true>(C, m0, p.N, n0, n1, has_n1, lane, acc0, acc1);
+        return;
     }
-    float tot = simd_sum(acc);
-    if (lane == 0u) {
-        C[ulong(m) * p.N + n] = tot;
+
+    const device float* a0 = A + ulong(m0) * p.K;
+    const device float* a1 = (m_cnt > 1u) ? (A + ulong(m0 + 1u) * p.K) : a0;
+    const device float* a2 = (m_cnt > 2u) ? (A + ulong(m0 + 2u) * p.K) : a0;
+    const device float* a3 = (m_cnt > 3u) ? (A + ulong(m0 + 3u) * p.K) : a0;
+
+    float c00 = 0.0f, c01 = 0.0f, c02 = 0.0f, c03 = 0.0f;
+    float c10 = 0.0f, c11 = 0.0f, c12 = 0.0f, c13 = 0.0f;
+    if ((p.K & 3u) == 0u) {
+        uint k4 = p.K >> 2;
+        for (uint i = lane; i < k4; i += 32u) {
+            uint base = i << 2;
+            float4 w0v = bf16x4_to_f32x4(w0 + base);
+            float4 w1v = has_n1 ? bf16x4_to_f32x4(w1 + base) : float4(0.0f);
+
+            float4 av0 = float4(a0[base], a0[base + 1u], a0[base + 2u], a0[base + 3u]);
+            c00 += dot(av0, w0v);
+            if (has_n1) c10 += dot(av0, w1v);
+
+            if (m_cnt > 1u) {
+                float4 av1 = float4(a1[base], a1[base + 1u], a1[base + 2u], a1[base + 3u]);
+                c01 += dot(av1, w0v);
+                if (has_n1) c11 += dot(av1, w1v);
+            }
+            if (m_cnt > 2u) {
+                float4 av2 = float4(a2[base], a2[base + 1u], a2[base + 2u], a2[base + 3u]);
+                c02 += dot(av2, w0v);
+                if (has_n1) c12 += dot(av2, w1v);
+            }
+            if (m_cnt > 3u) {
+                float4 av3 = float4(a3[base], a3[base + 1u], a3[base + 2u], a3[base + 3u]);
+                c03 += dot(av3, w0v);
+                if (has_n1) c13 += dot(av3, w1v);
+            }
+        }
+    } else {
+        for (uint k = lane; k < p.K; k += 32u) {
+            float w0v = bf16_to_f32(w0[k]);
+            float w1v = has_n1 ? bf16_to_f32(w1[k]) : 0.0f;
+            float v0 = a0[k];
+            c00 = fma(v0, w0v, c00);
+            if (has_n1) c10 = fma(v0, w1v, c10);
+            if (m_cnt > 1u) {
+                float v1 = a1[k];
+                c01 = fma(v1, w0v, c01);
+                if (has_n1) c11 = fma(v1, w1v, c11);
+            }
+            if (m_cnt > 2u) {
+                float v2 = a2[k];
+                c02 = fma(v2, w0v, c02);
+                if (has_n1) c12 = fma(v2, w1v, c12);
+            }
+            if (m_cnt > 3u) {
+                float v3 = a3[k];
+                c03 = fma(v3, w0v, c03);
+                if (has_n1) c13 = fma(v3, w1v, c13);
+            }
+        }
+    }
+    inkling2_emit_linear_row<true>(C, m0, p.N, n0, n1, has_n1, lane, c00, c10);
+    if (m_cnt > 1u) {
+        inkling2_emit_linear_row<true>(C, m0 + 1u, p.N, n0, n1, has_n1, lane, c01, c11);
+    }
+    if (m_cnt > 2u) {
+        inkling2_emit_linear_row<true>(C, m0 + 2u, p.N, n0, n1, has_n1, lane, c02, c12);
+    }
+    if (m_cnt > 3u) {
+        inkling2_emit_linear_row<true>(C, m0 + 3u, p.N, n0, n1, has_n1, lane, c03, c13);
     }
 }
 
@@ -648,7 +946,8 @@ kernel void inkling2_relbias_attn_bf16(
 // 7. MoE Sigmoid + Bias Top-K Router (FP32) & Elementwise Glue Kernels
 // ============================================================================
 
-// Grid: (num_tokens, 1, 1), TG: (32, 1, 1) (supports num_experts <= 256, top_k <= 16)
+// Parallel 32-lane simdgroup router (supports num_experts <= 256, top_k <= 16).
+// Grid: (num_tokens, 1, 1), TG: (32, 1, 1)
 kernel void inkling2_moe_router_f32(
     const device float* Logits [[buffer(0)]],    // [T, E] FP32
     const device float* Bias [[buffer(1)]],      // [E] FP32 (ignored when has_bias == 0)
@@ -659,47 +958,76 @@ kernel void inkling2_moe_router_f32(
     uint lane [[thread_index_in_simdgroup]]
 ) {
     uint t = tgid;
-    if (t >= p.num_tokens || lane != 0u || p.num_experts == 0u || p.num_experts > 256u
+    if (t >= p.num_tokens || p.num_experts == 0u || p.num_experts > 256u
         || p.top_k == 0u || p.top_k > 16u || p.top_k > p.num_experts) return;
 
     const device float* lr = Logits + ulong(t) * p.num_experts;
-    float scores[256];
-    float biased[256];
-    bool picked[256];
-    for (uint e = 0u; e < p.num_experts; ++e) {
-        float x = lr[e];
-        float s = (x >= -80.0f) ? (1.0f / (1.0f + precise::exp(-x))) : 0.0f;
-        scores[e] = s;
-        biased[e] = (p.has_bias != 0u) ? (s + Bias[e]) : s;
-        picked[e] = false;
+    float s_loc[8];
+    float b_loc[8];
+    bool used[8];
+    uint n_slots = (p.num_experts + 31u) >> 5;
+    for (uint sl = 0u; sl < n_slots; ++sl) {
+        uint e = sl * 32u + lane;
+        if (e < p.num_experts) {
+            float x = lr[e];
+            float s = (x >= -80.0f) ? (1.0f / (1.0f + precise::exp(-x))) : 0.0f;
+            s_loc[sl] = s;
+            b_loc[sl] = (p.has_bias != 0u) ? (s + Bias[e]) : s;
+            used[sl] = false;
+        } else {
+            s_loc[sl] = 0.0f;
+            b_loc[sl] = -INFINITY;
+            used[sl] = true;
+        }
     }
 
     uint sel_idx[16];
     float sel_w[16];
     float w_sum = 0.0f;
     for (uint k = 0u; k < p.top_k; ++k) {
-        uint best_e = 0u;
-        bool found = false;
         float best_v = -INFINITY;
-        for (uint e = 0u; e < p.num_experts; ++e) {
-            if (picked[e]) continue;
-            if (!found || biased[e] > best_v) {
-                best_v = biased[e];
-                best_e = e;
-                found = true;
+        uint best_e = 0xFFFFFFFFu;
+        float best_s = 0.0f;
+        for (uint sl = 0u; sl < n_slots; ++sl) {
+            if (!used[sl]) {
+                uint e = sl * 32u + lane;
+                float v = b_loc[sl];
+                if (best_e == 0xFFFFFFFFu || v > best_v || (v == best_v && e < best_e)) {
+                    best_v = v;
+                    best_e = e;
+                    best_s = s_loc[sl];
+                }
             }
         }
-        picked[best_e] = true;
-        sel_idx[k] = best_e;
-        sel_w[k] = scores[best_e];
-        w_sum += scores[best_e];
+        // 5-step butterfly simdgroup argmax (deterministic tie-break on smaller expert ID)
+        for (uint mask = 16u; mask > 0u; mask >>= 1u) {
+            float ov = simd_shuffle_xor(best_v, mask);
+            uint oe = simd_shuffle_xor(best_e, mask);
+            float os = simd_shuffle_xor(best_s, mask);
+            if (oe != 0xFFFFFFFFu && (best_e == 0xFFFFFFFFu || ov > best_v || (ov == best_v && oe < best_e))) {
+                best_v = ov;
+                best_e = oe;
+                best_s = os;
+            }
+        }
+        if ((best_e & 31u) == lane) {
+            uint win_sl = best_e >> 5;
+            if (win_sl < n_slots) used[win_sl] = true;
+        }
+        if (lane == 0u) {
+            sel_idx[k] = best_e;
+            sel_w[k] = best_s;
+            w_sum += best_s;
+        }
     }
 
-    float inv_sum = p.route_scale / (w_sum + p.norm_eps);
-    ulong out_base = ulong(t) * p.top_k;
-    for (uint k = 0u; k < p.top_k; ++k) {
-        TopKIdx[out_base + k] = sel_idx[k];
-        TopKW[out_base + k] = sel_w[k] * inv_sum;
+    if (lane == 0u) {
+        float inv_sum = p.route_scale / (w_sum + p.norm_eps);
+        ulong out_base = ulong(t) * p.top_k;
+        for (uint k = 0u; k < p.top_k; ++k) {
+            TopKIdx[out_base + k] = sel_idx[k];
+            TopKW[out_base + k] = sel_w[k] * inv_sum;
+        }
     }
 }
 
@@ -725,6 +1053,19 @@ kernel void inkling2_add_f32(
 ) {
     if (gid >= p.count) return;
     C[gid] = A[gid] + B[gid];
+}
+
+// Fused `C = bf16_round(A + B)` replacing 3 dispatches (`add_f32` + `f32_to_bf16` + `bf16_to_f32`)
+// at the end of every physical/logical decoder layer.
+kernel void inkling2_add_bf16_round_f32(
+    const device float* A [[buffer(0)]],
+    const device float* B [[buffer(1)]],
+    device float* C [[buffer(2)]],
+    constant InkElemParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    C[gid] = bf16_to_f32(f32_to_bf16(A[gid] + B[gid]));
 }
 
 kernel void inkling2_bf16_to_f32(

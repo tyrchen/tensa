@@ -364,8 +364,8 @@ fn test_should_match_cpu_reference_for_fused_nvfp4_and_mxfp8_moe() {
                 let mut u = 0.0f32;
                 for j in 0..d {
                     let xv = x[t * d + j].to_f32();
-                    g += xv * w13_e[i * d + j];
-                    u += xv * w13_e[(inter + i) * d + j];
+                    g += xv * w13_e[(2 * i) * d + j];
+                    u += xv * w13_e[(2 * i + 1) * d + j];
                 }
                 mid[i] = bf16::from_f32(cpu_situ(g, 4.0) * cpu_softcap(u, 25.0));
             }
@@ -484,8 +484,8 @@ fn test_should_match_cpu_reference_for_fused_nvfp4_and_mxfp8_moe() {
                 let mut u = 0.0f32;
                 for j in 0..d {
                     let xv = x[t * d + j].to_f32();
-                    g += xv * w13_e[i * d + j];
-                    u += xv * w13_e[(inter + i) * d + j];
+                    g += xv * w13_e[(2 * i) * d + j];
+                    u += xv * w13_e[(2 * i + 1) * d + j];
                 }
                 mid[i] = bf16::from_f32(cpu_situ(g, 4.0) * cpu_softcap(u, 25.0));
             }

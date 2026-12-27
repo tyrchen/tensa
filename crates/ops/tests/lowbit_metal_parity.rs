@@ -469,8 +469,8 @@ mod metal_lowbit_tests {
                     let mut u = 0.0_f32;
                     for c in 0..d {
                         let xv = x_round[ti * d + c];
-                        g += xv * w13_deq_all[e][j * d + c];
-                        u += xv * w13_deq_all[e][(inter + j) * d + c];
+                        g += xv * w13_deq_all[e][(2 * j) * d + c];
+                        u += xv * w13_deq_all[e][(2 * j + 1) * d + c];
                     }
                     h_inter[j] = bf16::from_f32(situ(g, 4.0) * softcap(u, 25.0)).to_f32();
                 }

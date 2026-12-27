@@ -286,8 +286,8 @@ TENSA_KERNEL tensa_moe_q2_eora_gate_up_bf16(
     uint num_groups = p.in_dim / p.group_size;
     uint gs_bytes = p.group_size >> 2u;
 
-    ulong gate_row = static_cast<ulong>(e) * two_inter + j;
-    ulong up_row = gate_row + p.out_dim;
+    ulong gate_row = static_cast<ulong>(e) * two_inter + static_cast<ulong>(j) * 2ul;
+    ulong up_row = gate_row + 1ul;
 
     const bf16_t* x_row = X + static_cast<ulong>(t) * p.in_dim;
     const uchar* wg = WQ2 + gate_row * k_bytes;

@@ -126,6 +126,52 @@ kernel void inkling2_relbias_fa_prefill_bf16(
     const device bf16_t* q_ptr = Q + (ulong(qi) * p.n_heads + h) * p.head_dim;
     const device bf16_t* r_ptr = R + (ulong(qi) * p.n_heads + h) * p.d_rel;
     float sink_t = Sink[ulong(qi) * p.n_heads + h];
+    ulong kv_tok_stride = ulong(p.n_kv_heads) * p.head_dim;
+    ulong kv_h_off = ulong(kv_h) * p.head_dim;
+
+    // Fast path for production head_dim == 128: zero register-array spills, 64-bit bfloat4 loads,
+    // preloaded r_val, and single fused simd_sum per KV token!
+    if (p.head_dim == 128u && p.d_rel <= 32u) {
+        float4 q_v = bf16x4_to_f32x4(q_ptr + lane * 4u);
+        float4 o_v = float4(0.0f);
+        float r_val = (lane < p.d_rel) ? bf16_to_f32(r_ptr[lane]) : 0.0f;
+        float m_max = 0.0f;
+        float l_sum = 1.0f;
+        for (uint kv = kv_start; kv < kv_end; ++kv) {
+            const device bf16_t* k_ptr;
+            const device bf16_t* v_ptr;
+            if (p.page_size == 0u && kv >= p.q_offset) {
+                uint local_t = kv - p.q_offset;
+                k_ptr = KIn + ulong(local_t) * kv_tok_stride + kv_h_off;
+                v_ptr = VIn + ulong(local_t) * kv_tok_stride + kv_h_off;
+            } else {
+                uint phys = resolve_kv_phys_slot(kv, p.kv_capacity, p.page_size, p.num_pages, PageTable);
+                if (phys >= p.kv_capacity) continue;
+                k_ptr = KCache + ulong(phys) * kv_tok_stride + kv_h_off;
+                v_ptr = VCache + ulong(phys) * kv_tok_stride + kv_h_off;
+            }
+            float4 k_v = bf16x4_to_f32x4(k_ptr + lane * 4u);
+            uint dist = q_pos - kv;
+            float rb = (dist < p.rel_extent && lane < p.d_rel)
+                ? (r_val * bf16_to_f32(PRelT[ulong(dist) * p.d_rel + lane]))
+                : 0.0f;
+            float score = simd_sum(fma(dot(q_v, k_v), p.scale, rb)) - sink_t;
+            float m_new = max(m_max, score);
+            float alpha = precise::exp(m_max - m_new);
+            float beta = precise::exp(score - m_new);
+            float4 v_v = bf16x4_to_f32x4(v_ptr + lane * 4u);
+            o_v = fma(v_v, beta, o_v * alpha);
+            l_sum = fma(l_sum, alpha, beta);
+            m_max = m_new;
+        }
+        device bf16_t* dst = Out + (ulong(qi) * p.n_heads + h) * 128ul + lane * 4u;
+        float4 res = o_v * (1.0f / l_sum);
+        dst[0] = f32_to_bf16(res.x);
+        dst[1] = f32_to_bf16(res.y);
+        dst[2] = f32_to_bf16(res.z);
+        dst[3] = f32_to_bf16(res.w);
+        return;
+    }
 
     float q_reg[8];
     float o_acc[8];
@@ -140,8 +186,6 @@ kernel void inkling2_relbias_fa_prefill_bf16(
 
     float m_max = 0.0f;
     float l_sum = 1.0f;
-    ulong kv_tok_stride = ulong(p.n_kv_heads) * p.head_dim;
-    ulong kv_h_off = ulong(kv_h) * p.head_dim;
 
     for (uint kv = kv_start; kv < kv_end; ++kv) {
         const device bf16_t* k_ptr = nullptr;
@@ -250,6 +294,47 @@ kernel void inkling2_relbias_fa_decode_split_bf16(
     const device bf16_t* q_ptr = Q + ulong(h) * p.head_dim;
     const device bf16_t* r_ptr = R + ulong(h) * p.d_rel;
     float sink_t = Sink[h];
+    ulong kv_tok_stride = ulong(p.n_kv_heads) * p.head_dim;
+    ulong kv_h_off = ulong(kv_h) * p.head_dim;
+
+    // Fast path for production head_dim == 128: vectorized bfloat4 K/V loads, preloaded r_val,
+    // single fused simd_sum per KV token, zero local-array stack spill!
+    if (p.head_dim == 128u && p.d_rel <= 32u) {
+        float4 q_v = bf16x4_to_f32x4(q_ptr + lane * 4u);
+        float4 o_v = float4(0.0f);
+        float r_val = (lane < p.d_rel) ? bf16_to_f32(r_ptr[lane]) : 0.0f;
+        float m_max = -INFINITY;
+        float l_sum = 0.0f;
+        for (uint kv = s_start; kv < s_end; ++kv) {
+            uint phys = resolve_kv_phys_slot(kv, p.kv_capacity, p.page_size, p.num_pages, PageTable);
+            if (phys >= p.kv_capacity) continue;
+            const device bf16_t* k_ptr = KCache + ulong(phys) * kv_tok_stride + kv_h_off;
+            float4 k_v = bf16x4_to_f32x4(k_ptr + lane * 4u);
+            uint dist = q_pos - kv;
+            float rb = (dist < p.rel_extent && lane < p.d_rel)
+                ? (r_val * bf16_to_f32(PRelT[ulong(dist) * p.d_rel + lane]))
+                : 0.0f;
+            float score = simd_sum(fma(dot(q_v, k_v), p.scale, rb)) - sink_t;
+            float m_new = max(m_max, score);
+            float alpha = (l_sum > 0.0f) ? precise::exp(m_max - m_new) : 0.0f;
+            float beta = precise::exp(score - m_new);
+            const device bf16_t* v_ptr = VCache + ulong(phys) * kv_tok_stride + kv_h_off;
+            float4 v_v = bf16x4_to_f32x4(v_ptr + lane * 4u);
+            o_v = fma(v_v, beta, o_v * alpha);
+            l_sum = fma(l_sum, alpha, beta);
+            m_max = m_new;
+        }
+        if (lane == 0u) {
+            PartialM[meta_idx] = m_max;
+            PartialL[meta_idx] = l_sum;
+        }
+        device float* od = o_dst + lane * 4u;
+        od[0] = o_v.x;
+        od[1] = o_v.y;
+        od[2] = o_v.z;
+        od[3] = o_v.w;
+        return;
+    }
 
     float q_reg[8];
     float o_acc[8];
@@ -264,8 +349,6 @@ kernel void inkling2_relbias_fa_decode_split_bf16(
 
     float m_max = -INFINITY;
     float l_sum = 0.0f;
-    ulong kv_tok_stride = ulong(p.n_kv_heads) * p.head_dim;
-    ulong kv_h_off = ulong(kv_h) * p.head_dim;
 
     for (uint kv = s_start; kv < s_end; ++kv) {
         uint phys = resolve_kv_phys_slot(kv, p.kv_capacity, p.page_size, p.num_pages, PageTable);

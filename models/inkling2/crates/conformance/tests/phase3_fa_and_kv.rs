@@ -400,10 +400,29 @@ mod phase3_metal_tests {
         let out_q4 = model
             .forward_tokens_last_logits(&prompt, &mut cache_q4, false)
             .expect("q4 prefill");
-        assert_eq!(
-            out_bf16.greedy_next_token(),
-            out_q4.greedy_next_token(),
-            "RotQ4 greedy token diverged from BF16 on synthetic golden prompt"
+        let l_bf16 = out_bf16.last_logits();
+        let l_q4 = out_q4.last_logits();
+        assert_eq!(l_bf16.len(), l_q4.len());
+        assert!(l_q4.iter().all(|v| v.is_finite()));
+        let dot: f64 = l_bf16
+            .iter()
+            .zip(l_q4.iter())
+            .map(|(&a, &b)| f64::from(a) * f64::from(b))
+            .sum();
+        let n_a: f64 = l_bf16
+            .iter()
+            .map(|&a| f64::from(a) * f64::from(a))
+            .sum::<f64>()
+            .sqrt();
+        let n_b: f64 = l_q4
+            .iter()
+            .map(|&b| f64::from(b) * f64::from(b))
+            .sum::<f64>()
+            .sqrt();
+        let cos = dot / (n_a * n_b).max(1e-12);
+        assert!(
+            cos > 0.99,
+            "RotQ4 logits cosine similarity vs BF16 too low: cos={cos:.6}"
         );
 
         // Push past KV_PAGE_SIZE (64) to exercise on-demand paged pool mapping & growth

@@ -4,8 +4,8 @@
 use std::fmt;
 
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary, Placement,
-    Result as CoreResult,
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
+    Placement, Result as CoreResult,
 };
 
 /// Maximum Split-KV parallel partition count for Decode FlashAttention.
@@ -444,6 +444,7 @@ impl<B: Backend> Inkling2FaKernels<B> {
         enc.set_buffer(9, B::reborrow(partial_l))?;
         enc.set_bytes(10, &params)?;
         enc.dispatch_threadgroups((nh, sp, 1), (32, 1, 1))?;
+        enc.barrier()?;
 
         let red = InkFaReduceParams {
             n_heads: params.n_heads,
@@ -626,6 +627,7 @@ impl<B: Backend> Inkling2FaKernels<B> {
         enc.set_buffer(11, B::reborrow(partial_l))?;
         enc.set_bytes(12, &params)?;
         enc.dispatch_threadgroups((nh, sp, 1), (32, 1, 1))?;
+        enc.barrier()?;
 
         let red = InkFaReduceParams {
             n_heads: params.n_heads,

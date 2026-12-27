@@ -7,8 +7,8 @@ use std::fmt;
 
 use half::{bf16, f16};
 use tensa_core::{
-    Backend, BackendError, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary, Placement,
-    Result,
+    Backend, BackendError, CommandList, DeviceBuffer, DeviceView, KernelEncoder, KernelLibrary,
+    Placement, Result,
 };
 
 use crate::kv_rot::fwht_f32_inplace;
@@ -418,6 +418,7 @@ impl<B: Backend> SharedLowBitOps<B> {
             enc.set_buffer(3, B::reborrow(tmp))?;
             enc.set_bytes(4, &params)?;
             enc.dispatch_threadgroups((r, tk, t), (32, 1, 1))?;
+            enc.barrier()?;
 
             enc.set_kernel(&self.moe_q2_eora_gate_up_bf16)?;
             enc.set_buffer(0, x_bf16)?;
@@ -548,6 +549,7 @@ impl<B: Backend> SharedLowBitOps<B> {
             enc.set_buffer(3, B::reborrow(tmp))?;
             enc.set_bytes(4, &params)?;
             enc.dispatch_threadgroups((r, tk, t), (32, 1, 1))?;
+            enc.barrier()?;
 
             enc.set_kernel(&self.moe_q2_eora_down_f32)?;
             enc.set_buffer(0, inter_bf16)?;

@@ -13,14 +13,13 @@ use crate::{
     fa_kernels::Inkling2FaKernels,
     kernels::{InkAttnResParams, InkRmsNormParams, Inkling2Backend, Inkling2Kernels},
     model_aux::{
-        ForwardInput, ForwardOutput, ForwardScratch, apply_message_gate, collect_forward_output,
-        encode_attn_output_sconv, encode_final_head, encode_kv_append_and_fa,
-        encode_kv_sconv_and_clip, encode_layer_moe, encode_qr_proj_and_clip,
-        scatter_image_embeds_bf16,
+        ForwardInput, ForwardOutput, ForwardScratch, apply_message_gate, apply_message_gate_qkv,
+        collect_forward_output, encode_attn_output_sconv, encode_attn_qkv_and_sconv,
+        encode_final_head, encode_kv_append_and_fa, encode_layer_moe, scatter_image_embeds_bf16,
     },
     requant::{RequantConfig, RequantizedWeights},
     schedule::LoopedSchedule,
-    weights::{Inkling2WeightBackend, LayerAttnNorms, LinearTag, OfficialMixedWeights},
+    weights::{Inkling2WeightBackend, LayerAttnNorms, OfficialMixedWeights},
 };
 
 /// Complete `inkling2_loop` inference model bound to a GPU backend `B`.
@@ -447,21 +446,76 @@ impl<B: Backend> Inkling2Model<B> {
 
         let max_blocks = self.schedule.max_block_stack_depth();
         let eff_vocab = tc.effective_vocab_size();
+        let logit_rows = if last_logits_only { 1 } else { t_len };
+        let block_stride_bytes = crate::model_aux::checked_size(&[t_len, d, 4])?;
 
-        let tok_buf = match input {
-            ForwardInput::Tokens(ids) => Some(self.dev.device_buffer_from_slice(ids)?),
-            ForwardInput::EmbedsBf16 { .. } => None,
-        };
-        let embeds_in_buf = match input {
-            ForwardInput::EmbedsBf16 { embeds, .. } => {
-                Some(self.dev.device_buffer_from_slice(embeds)?)
+        let mut scratch = cache.take_or_alloc_scratch(
+            self.dev.as_ref(),
+            tc,
+            t_len,
+            max_blocks,
+            logit_rows,
+            tap_visit_ids.len(),
+        )?;
+        let res = self.run_forward_with_scratch(
+            input,
+            cache,
+            &mut scratch,
+            t_len,
+            start_pos,
+            end_pos,
+            block_stride_bytes,
+            logit_rows,
+            eff_vocab,
+            capture_visits,
+            last_logits_only,
+            tap_visit_ids,
+        );
+        cache.put_scratch(scratch);
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_forward_with_scratch(
+        &self,
+        input: ForwardInput<'_>,
+        cache: &mut LoopedStateCache<B>,
+        scratch: &mut ForwardScratch<B>,
+        t_len: usize,
+        start_pos: usize,
+        end_pos: usize,
+        block_stride_bytes: usize,
+        logit_rows: usize,
+        eff_vocab: usize,
+        capture_visits: bool,
+        last_logits_only: bool,
+        tap_visit_ids: &[usize],
+    ) -> Result<ForwardOutput> {
+        let tc = &self.cfg.text_config;
+        let d = tc.hidden_size;
+
+        let is_tokens = match input {
+            ForwardInput::Tokens(ids) => {
+                scratch.tok_buf.write_slice(ids)?;
+                true
             }
-            ForwardInput::Tokens(_) => None,
+            ForwardInput::EmbedsBf16 { embeds, .. } => {
+                scratch.embeds_in_buf.write_slice(embeds)?;
+                false
+            }
         };
         let pos_vec: Vec<u32> = (start_pos..end_pos).map(|p| p as u32).collect();
-        let pos_buf = self.dev.device_buffer_from_slice(&pos_vec)?;
+        scratch.pos_buf.write_slice(&pos_vec)?;
+
+        // Mutate KV page tables / SWA snapshot only after all input, tap, and scratch validation
+        // succeeds (Full Lifecycle Closure atomicity).
+        cache.ensure_pages_for(self.dev.as_ref(), &self.kernels, end_pos)?;
 
         let ForwardScratch {
+            tok_buf,
+            pos_buf,
+            embeds_in_buf,
+            tap_buf,
             cur_bf16,
             cur_f32,
             block_res_f32,
@@ -491,7 +545,8 @@ impl<B: Backend> Inkling2Model<B> {
             v_conv,
             r_buf,
             sink_f32,
-            dyn_w_f32,
+            dyn_k_w_f32,
+            dyn_v_w_f32,
             attn_out_bf16,
             fa_partial_o,
             fa_partial_m,
@@ -505,34 +560,17 @@ impl<B: Backend> Inkling2Model<B> {
             moe_inter,
             moe_bf16,
             logits_buf,
-            block_stride_bytes,
-            logit_rows,
-        } = ForwardScratch::allocate(self.dev.as_ref(), tc, t_len, max_blocks, last_logits_only)?;
-
-        // Optional GPU buffer for zero-sync MTP tap capture (last token [n_taps, D] FP32)
-        let tap_buf = (!tap_visit_ids.is_empty())
-            .then(|| {
-                let bytes = crate::model_aux::checked_size(&[tap_visit_ids.len(), d, 4])?;
-                Ok::<_, Inkling2Error>(
-                    self.dev
-                        .alloc_zeroed_buffer(bytes, tensa_core::Placement::Host)?,
-                )
-            })
-            .transpose()?;
-
-        // Mutate KV page tables / SWA snapshot only after all input, tap, and scratch validation
-        // succeeds (Full Lifecycle Closure atomicity).
-        cache.ensure_pages_for(self.dev.as_ref(), &self.kernels, end_pos)?;
+            ..
+        } = scratch;
 
         let mut visit_hidden_states = BTreeMap::new();
         let side = self.weights.side_weights();
         let inv_static = 1.0_f32 / ((tc.sconv_kernel_size + 1) as f32).sqrt();
         let inv_dynamic = 1.0_f32 / ((2 * tc.sconv_kernel_size + 1) as f32).sqrt();
 
-        // Single GPU batch when `!capture_visits` (1 commit_and_wait for all 48 layers!).
-        // All SConv writes target `conv_staging` copied from `conv_active`, so mid-forward errors
-        // never corrupt committed SConv history.
-        let mut batch = self.dev.begin_batch()?;
+        // Single concurrent Metal 4 / CUDA batch (`caller_keeps_alive = true`): independent
+        // projections & transforms run in parallel with explicit minimal barriers.
+        let mut batch = self.dev.begin_concurrent_batch(true)?;
         {
             let (src_conv, dst_conv, conv_floats) = cache.conv_staging_copy_views();
             self.kernels
@@ -540,21 +578,27 @@ impl<B: Backend> Inkling2Model<B> {
         }
 
         // Step 0: NormedEmbedding (tokens) OR direct bypass (multimodal inputs_embeds) -> cur_f32
-        if let Some(ref tb) = tok_buf {
+        if is_tokens {
             self.weights.embed_norm_bf16(
                 &mut batch,
                 &self.kernels,
-                tb.view(),
+                tok_buf.view(),
                 cur_bf16.view(),
                 t_len,
                 tc.rms_norm_eps,
             )?;
+            batch.barrier()?;
             self.kernels
                 .bf16_to_f32(&mut batch, cur_bf16.view(), cur_f32.view(), t_len * d)?;
-        } else if let Some(ref eb) = embeds_in_buf {
-            self.kernels
-                .bf16_to_f32(&mut batch, eb.view(), cur_f32.view(), t_len * d)?;
+        } else {
+            self.kernels.bf16_to_f32(
+                &mut batch,
+                embeds_in_buf.view(),
+                cur_f32.view(),
+                t_len * d,
+            )?;
         }
+        batch.barrier()?;
 
         let mut n_blocks = 0usize;
         let mut n_pre_blocks = 0usize;
@@ -581,6 +625,7 @@ impl<B: Backend> Inkling2Model<B> {
                         n_blocks * t_len * d,
                     )?;
                 }
+                batch.barrier()?;
                 n_pre_blocks = n_blocks;
             }
 
@@ -606,6 +651,7 @@ impl<B: Backend> Inkling2Model<B> {
                     prev_bank_out.view(),
                     t_len * d,
                 )?;
+                batch.barrier()?;
                 // Restore prelude state
                 self.kernels
                     .copy_f32(&mut batch, prelude_cur.view(), cur_f32.view(), t_len * d)?;
@@ -617,10 +663,15 @@ impl<B: Backend> Inkling2Model<B> {
                         n_pre_blocks * t_len * d,
                     )?;
                 }
+                batch.barrier()?;
                 n_blocks = n_pre_blocks;
             }
 
-            // Compute cross-pass messages[4] when pass > 0
+            // Concurrent Wave: save block_residual, compute cross-pass messages[4], and run
+            // AttnRes attention input mixing simultaneously!
+            self.kernels
+                .copy_f32(&mut batch, cur_f32.view(), block_res_f32.view(), t_len * d)?;
+
             let has_messages = step.loop_rel_idx.is_some();
             if let Some(rel_idx) = step.loop_rel_idx {
                 let mq = side.message_queries.get(rel_idx as usize).ok_or_else(|| {
@@ -648,11 +699,6 @@ impl<B: Backend> Inkling2Model<B> {
                 )?;
             }
 
-            // Save block_residual = cur_f32
-            self.kernels
-                .copy_f32(&mut batch, cur_f32.view(), block_res_f32.view(), t_len * d)?;
-
-            // 1. Attention input via AttnRes
             let is_swa = step.attn_kind.is_sliding();
             let blocks_active_view = if n_blocks > 0 {
                 Some(blocks_buf.slice(0, n_blocks * block_stride_bytes)?)
@@ -661,12 +707,17 @@ impl<B: Backend> Inkling2Model<B> {
             };
             if let Some(ref aq) = side_l.attn_res_query {
                 let nq = if is_swa { 1u32 } else { 3u32 };
+                let mix_dst = if is_swa {
+                    attn_mix_f32.slice(0, block_stride_bytes)?
+                } else {
+                    attn_mix_f32.view()
+                };
                 self.kernels.attn_res_mix_f32(
                     &mut batch,
                     blocks_active_view,
                     cur_f32.view(),
                     aq.view(),
-                    attn_mix_f32.view(),
+                    mix_dst,
                     InkAttnResParams {
                         num_tokens: t_len as u32,
                         hidden_dim: d as u32,
@@ -676,87 +727,61 @@ impl<B: Backend> Inkling2Model<B> {
                         pad: 0,
                     },
                 )?;
-                if is_swa {
-                    self.kernels.copy_f32(
-                        &mut batch,
-                        attn_mix_f32.slice(0, block_stride_bytes)?,
-                        hq_f32.view(),
-                        t_len * d,
-                    )?;
-                    self.kernels
-                        .copy_f32(&mut batch, hq_f32.view(), hk_f32.view(), t_len * d)?;
-                    self.kernels
-                        .copy_f32(&mut batch, hq_f32.view(), hv_f32.view(), t_len * d)?;
-                } else {
-                    self.kernels.copy_f32(
-                        &mut batch,
-                        attn_mix_f32.slice(0, block_stride_bytes)?,
-                        hq_f32.view(),
-                        t_len * d,
-                    )?;
-                    self.kernels.copy_f32(
-                        &mut batch,
-                        attn_mix_f32.slice(block_stride_bytes, block_stride_bytes)?,
-                        hk_f32.view(),
-                        t_len * d,
-                    )?;
-                    self.kernels.copy_f32(
-                        &mut batch,
-                        attn_mix_f32.slice(2 * block_stride_bytes, block_stride_bytes)?,
-                        hv_f32.view(),
-                        t_len * d,
-                    )?;
-                }
-            } else {
-                // Layer 0 has no attention_input AttnRes
-                self.kernels
-                    .copy_f32(&mut batch, cur_f32.view(), hq_f32.view(), t_len * d)?;
-                self.kernels
-                    .copy_f32(&mut batch, cur_f32.view(), hk_f32.view(), t_len * d)?;
-                self.kernels
-                    .copy_f32(&mut batch, cur_f32.view(), hv_f32.view(), t_len * d)?;
             }
+            batch.barrier()?;
 
-            // 2. Apply cross-pass MessageGate to Q, K, V inputs (pass >= 1)
-            if has_messages {
-                for (c, h_buf) in [&hq_f32, &hk_f32, &hv_f32].into_iter().enumerate() {
-                    let msg_view = msgs_f32.slice(c * block_stride_bytes, block_stride_bytes)?;
-                    apply_message_gate(
-                        self.weights.as_ref(),
-                        &self.kernels,
-                        &mut batch,
-                        phys,
-                        c as u8,
-                        h_buf.view(),
-                        msg_view,
-                        h_buf.view(),
-                        mg_cat_bf16.view(),
-                        mg_z_f32.view(),
-                        mg_fg_f32.view(),
-                        mg_gain_f32.view(),
-                        t_len,
-                        tc,
-                    )?;
-                }
-            }
-
-            // 3. Pre-attention RMSNorm -> hq_bf16 / hk_bf16 / hv_bf16
+            // Populate hq/hk/hv without redundant copies; when `has_messages`, Q/K/V MessageGates
+            // run concurrently in 4 waves reading disjoint `h_in` -> writing `[hq_f32, hk_f32,
+            // hv_f32]`.
             let norm_p = InkRmsNormParams {
                 num_rows: t_len as u32,
                 dim: d as u32,
                 eps: tc.rms_norm_eps,
                 pad: 0,
             };
-            match &side_l.attn_norms {
-                LayerAttnNorms::Sliding { norm } => {
-                    self.kernels.rmsnorm_f32_to_bf16(
-                        &mut batch,
-                        hq_f32.view(),
-                        norm.view(),
-                        hq_bf16.view(),
-                        norm_p,
-                    )?;
-                    if has_messages {
+            if has_messages {
+                let h_in = if side_l.attn_res_query.is_some() {
+                    if is_swa {
+                        let s0 = attn_mix_f32.slice(0, block_stride_bytes)?;
+                        [
+                            s0,
+                            attn_mix_f32.slice(0, block_stride_bytes)?,
+                            attn_mix_f32.slice(0, block_stride_bytes)?,
+                        ]
+                    } else {
+                        [
+                            attn_mix_f32.slice(0, block_stride_bytes)?,
+                            attn_mix_f32.slice(block_stride_bytes, block_stride_bytes)?,
+                            attn_mix_f32.slice(2 * block_stride_bytes, block_stride_bytes)?,
+                        ]
+                    }
+                } else {
+                    [cur_f32.view(), cur_f32.view(), cur_f32.view()]
+                };
+                apply_message_gate_qkv(
+                    self.weights.as_ref(),
+                    &self.kernels,
+                    &mut batch,
+                    phys,
+                    h_in,
+                    msgs_f32,
+                    [hq_f32.view(), hk_f32.view(), hv_f32.view()],
+                    mg_cat_bf16,
+                    mg_z_f32,
+                    mg_fg_f32,
+                    mg_gain_f32,
+                    t_len,
+                    tc,
+                )?;
+                match &side_l.attn_norms {
+                    LayerAttnNorms::Sliding { norm } => {
+                        self.kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            hq_f32.view(),
+                            norm.view(),
+                            hq_bf16.view(),
+                            norm_p,
+                        )?;
                         self.kernels.rmsnorm_f32_to_bf16(
                             &mut batch,
                             hk_f32.view(),
@@ -772,94 +797,129 @@ impl<B: Backend> Inkling2Model<B> {
                             norm_p,
                         )?;
                     }
+                    LayerAttnNorms::Full {
+                        q_norm,
+                        k_norm,
+                        v_norm,
+                    } => {
+                        self.kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            hq_f32.view(),
+                            q_norm.view(),
+                            hq_bf16.view(),
+                            norm_p,
+                        )?;
+                        self.kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            hk_f32.view(),
+                            k_norm.view(),
+                            hk_bf16.view(),
+                            norm_p,
+                        )?;
+                        self.kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            hv_f32.view(),
+                            v_norm.view(),
+                            hv_bf16.view(),
+                            norm_p,
+                        )?;
+                    }
                 }
-                LayerAttnNorms::Full {
-                    q_norm,
-                    k_norm,
-                    v_norm,
-                } => {
-                    self.kernels.rmsnorm_f32_to_bf16(
-                        &mut batch,
-                        hq_f32.view(),
-                        q_norm.view(),
-                        hq_bf16.view(),
-                        norm_p,
-                    )?;
-                    self.kernels.rmsnorm_f32_to_bf16(
-                        &mut batch,
-                        hk_f32.view(),
-                        k_norm.view(),
-                        hk_bf16.view(),
-                        norm_p,
-                    )?;
-                    self.kernels.rmsnorm_f32_to_bf16(
-                        &mut batch,
-                        hv_f32.view(),
-                        v_norm.view(),
-                        hv_bf16.view(),
-                        norm_p,
-                    )?;
+            } else {
+                match &side_l.attn_norms {
+                    LayerAttnNorms::Sliding { norm } => {
+                        let q_src = if side_l.attn_res_query.is_some() {
+                            attn_mix_f32.slice(0, block_stride_bytes)?
+                        } else {
+                            cur_f32.view()
+                        };
+                        self.kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            q_src,
+                            norm.view(),
+                            hq_bf16.view(),
+                            norm_p,
+                        )?;
+                    }
+                    LayerAttnNorms::Full {
+                        q_norm,
+                        k_norm,
+                        v_norm,
+                    } => {
+                        let (qs, ks, vs) = if side_l.attn_res_query.is_some() {
+                            (
+                                attn_mix_f32.slice(0, block_stride_bytes)?,
+                                attn_mix_f32.slice(block_stride_bytes, block_stride_bytes)?,
+                                attn_mix_f32.slice(2 * block_stride_bytes, block_stride_bytes)?,
+                            )
+                        } else {
+                            (cur_f32.view(), cur_f32.view(), cur_f32.view())
+                        };
+                        self.kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            qs,
+                            q_norm.view(),
+                            hq_bf16.view(),
+                            norm_p,
+                        )?;
+                        self.kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            ks,
+                            k_norm.view(),
+                            hk_bf16.view(),
+                            norm_p,
+                        )?;
+                        self.kernels.rmsnorm_f32_to_bf16(
+                            &mut batch,
+                            vs,
+                            v_norm.view(),
+                            hv_bf16.view(),
+                            norm_p,
+                        )?;
+                    }
                 }
             }
+            batch.barrier()?;
+
             let (hk_in, hv_in) = if is_swa && !has_messages {
                 (hq_bf16.view(), hq_bf16.view())
             } else {
                 (hk_bf16.view(), hv_bf16.view())
             };
 
-            // 4. Q, R projections + ScaledL2Clip (+ LogScale on Full layers)
-            let swa_win = encode_qr_proj_and_clip(
+            // 4–5. Concurrent Q/R/K/V/Sink/Gate/DynConv projections -> Q/R L2-Clip & K/V SConv ->
+            //      K L2-Clip & V UnweightedRMSNorm
+            let swa_win = encode_attn_qkv_and_sconv(
                 &mut batch,
                 self.weights.as_ref(),
                 &self.kernels,
                 &self.nvfp_ops,
                 side_l,
-                phys,
-                step.attn_kind,
-                hq_bf16.view(),
-                q_buf.view(),
-                r_buf.view(),
-                &pos_buf,
-                tc,
-                t_len,
-            )?;
-
-            // 5. K, V projections + Static/Dynamic SConv + K L2Clip + V UnweightedRMSNorm
-            encode_kv_sconv_and_clip(
-                &mut batch,
-                self.weights.as_ref(),
-                &self.kernels,
-                &self.nvfp_ops,
-                &side_l.kv_sconv,
                 cache,
                 phys,
                 slot,
+                step.attn_kind,
+                hq_bf16.view(),
                 hk_in,
                 hv_in,
+                q_buf.view(),
+                r_buf.view(),
                 k_raw.view(),
                 v_raw.view(),
-                dyn_w_f32.view(),
+                sink_f32.view(),
+                gate_bf16.view(),
+                dyn_k_w_f32.view(),
+                dyn_v_w_f32.view(),
                 k_conv.view(),
                 v_conv.view(),
+                pos_buf,
                 tc,
                 t_len,
                 inv_static,
                 inv_dynamic,
             )?;
 
-            // 6. Append K/V into logical slot (Ring SWA / Paged Full BF16 / Paged Full RotQ4) & run
-            //    Fused RelBias + 0-Sink FlashAttention
-            self.weights.linear_proj(
-                &mut batch,
-                &self.kernels,
-                LinearTag::AttnSink,
-                phys,
-                hq_bf16.view(),
-                sink_f32.view(),
-                t_len,
-                false,
-                true,
-            )?;
+            // 6. Append K/V into logical slot & run Fused RelBias + 0-Sink FlashAttention
             encode_kv_append_and_fa(
                 &mut batch,
                 &self.fa_kernels,
@@ -884,7 +944,8 @@ impl<B: Backend> Inkling2Model<B> {
                 swa_win,
             )?;
 
-            // 7. Sigmoid Output Gate -> Wo -> post_attention_sconv
+            // 7. Sigmoid Output Gate (gate_bf16 already computed concurrently) -> Wo ->
+            //    post_attention_sconv
             encode_attn_output_sconv(
                 &mut batch,
                 self.weights.as_ref(),
@@ -893,7 +954,6 @@ impl<B: Backend> Inkling2Model<B> {
                 cache,
                 phys,
                 slot,
-                hq_bf16.view(),
                 attn_out_bf16.view(),
                 gate_bf16.view(),
                 wo_bf16.view(),
@@ -923,6 +983,7 @@ impl<B: Backend> Inkling2Model<B> {
                     t_len * d,
                 )?;
             }
+            batch.barrier()?;
 
             // 9. MLP AttnRes -> optional MessageGate -> mlp_norm -> Sparse MoE -> post_mlp_sconv
             let mlp_blocks_view = (n_blocks > 0)
@@ -943,6 +1004,7 @@ impl<B: Backend> Inkling2Model<B> {
                     pad: 0,
                 },
             )?;
+            batch.barrier()?;
             if has_messages {
                 let mlp_msg = msgs_f32.slice(3 * block_stride_bytes, block_stride_bytes)?;
                 apply_message_gate(
@@ -969,6 +1031,7 @@ impl<B: Backend> Inkling2Model<B> {
                 hq_bf16.view(),
                 norm_p,
             )?;
+            batch.barrier()?;
 
             // Router (FP32) + MoE Experts (NVFP4/MXFP8/Requant + SiTU-GLU) + post_mlp_sconv
             encode_layer_moe(
@@ -992,43 +1055,46 @@ impl<B: Backend> Inkling2Model<B> {
                 inv_static,
             )?;
 
-            // Residual add + BF16 round-trip matching layer output cast `(residual +
-            // hidden_states).to(dtype)`
-            self.kernels.add_f32(
+            // Fused residual add + BF16 round-trip (`cur_f32 = bf16(mid_f32 + delta_f32)`):
+            // 1 dispatch instead of 3 across all 48 layers.
+            self.kernels.add_bf16_round_f32(
                 &mut batch,
                 mid_f32.view(),
                 delta_f32.view(),
                 cur_f32.view(),
                 t_len * d,
             )?;
-            self.kernels
-                .f32_to_bf16(&mut batch, cur_f32.view(), cur_bf16.view(), t_len * d)?;
-            self.kernels
-                .bf16_to_f32(&mut batch, cur_bf16.view(), cur_f32.view(), t_len * d)?;
+            batch.barrier()?;
 
-            if let Some(ref tb) = tap_buf {
+            if !tap_visit_ids.is_empty() {
                 let visit_1idx = step.visit.0 as usize + 1;
+                let mut copied_tap = false;
                 for (tap_slot, &target_v) in tap_visit_ids.iter().enumerate() {
                     if target_v == visit_1idx {
                         self.kernels.copy_f32(
                             &mut batch,
                             cur_f32.slice((t_len - 1) * d * 4, d * 4)?,
-                            tb.slice(tap_slot * d * 4, d * 4)?,
+                            tap_buf.slice(tap_slot * d * 4, d * 4)?,
                             d,
                         )?;
+                        copied_tap = true;
                     }
+                }
+                if copied_tap {
+                    batch.barrier()?;
                 }
             }
 
             if capture_visits {
                 batch.commit_and_wait()?;
-                let all_f32: Vec<f32> = cur_f32.to_vec()?;
+                let mut all_f32 = vec![0.0_f32; t_len * d];
+                cur_f32.read_into(&mut all_f32)?;
                 let last_start = (t_len - 1) * d;
                 let key = format!("visit_{}_p{}_s{}", step.visit.0, phys.0, slot.0);
                 if let Some(slice) = all_f32.get(last_start..last_start + d) {
                     visit_hidden_states.insert(key, slice.to_vec());
                 }
-                batch = self.dev.begin_batch()?;
+                batch = self.dev.begin_concurrent_batch(true)?;
             }
         }
 
@@ -1040,13 +1106,13 @@ impl<B: Backend> Inkling2Model<B> {
             self.weights.as_ref(),
             tc,
             side,
-            &blocks_buf,
+            blocks_buf,
             n_blocks,
             block_stride_bytes,
-            &cur_f32,
-            &hq_f32,
-            &hq_bf16,
-            &logits_buf,
+            cur_f32,
+            hq_f32,
+            hq_bf16,
+            logits_buf,
             t_len,
             last_logits_only,
         )?;
@@ -1055,8 +1121,8 @@ impl<B: Backend> Inkling2Model<B> {
         // Atomically publish staged SConv state & advance committed_len ONLY after GPU completion
         cache.commit_staging_and_advance(t_len)?;
         collect_forward_output::<B>(
-            &logits_buf,
-            tap_buf.as_ref(),
+            logits_buf,
+            (!tap_visit_ids.is_empty()).then_some(tap_buf),
             tap_visit_ids.len(),
             d,
             logit_rows,

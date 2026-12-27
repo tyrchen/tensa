@@ -88,8 +88,18 @@ pub(crate) fn checked_size(dims: &[usize]) -> Result<usize> {
     Ok(acc)
 }
 
-/// Per-call activation scratch buffers for [`crate::model::Inkling2Model`].
+/// Reusable GPU activation and I/O scratch buffers cached inside [`crate::cache::LoopedStateCache`]
+/// so steady-state decode and prefill execute with zero per-token Metal/CUDA allocations and zero
+/// per-token `MTLResidencySet.commit()` overhead.
+#[derive(Debug)]
 pub(crate) struct ForwardScratch<B: Backend> {
+    pub capacity_tokens: usize,
+    pub max_logit_rows: usize,
+    pub max_taps: usize,
+    pub tok_buf: B::Buffer,
+    pub pos_buf: B::Buffer,
+    pub embeds_in_buf: B::Buffer,
+    pub tap_buf: B::Buffer,
     pub cur_bf16: B::Buffer,
     pub cur_f32: B::Buffer,
     pub block_res_f32: B::Buffer,
@@ -119,7 +129,8 @@ pub(crate) struct ForwardScratch<B: Backend> {
     pub v_conv: B::Buffer,
     pub r_buf: B::Buffer,
     pub sink_f32: B::Buffer,
-    pub dyn_w_f32: B::Buffer,
+    pub dyn_k_w_f32: B::Buffer,
+    pub dyn_v_w_f32: B::Buffer,
     pub attn_out_bf16: B::Buffer,
     pub fa_partial_o: B::Buffer,
     pub fa_partial_m: B::Buffer,
@@ -133,24 +144,29 @@ pub(crate) struct ForwardScratch<B: Backend> {
     pub moe_inter: B::Buffer,
     pub moe_bf16: B::Buffer,
     pub logits_buf: B::Buffer,
-    pub block_stride_bytes: usize,
-    pub logit_rows: usize,
 }
 
 impl<B: Backend> ForwardScratch<B> {
+    pub(crate) fn can_serve(&self, t_len: usize, logit_rows: usize, num_taps: usize) -> bool {
+        self.capacity_tokens >= t_len
+            && self.max_logit_rows >= logit_rows
+            && self.max_taps >= num_taps
+    }
+
     pub(crate) fn allocate(
         dev: &B,
         tc: &Inkling2TextConfig,
         t_len: usize,
         max_blocks: usize,
-        last_logits_only: bool,
+        logit_rows: usize,
+        num_taps: usize,
     ) -> Result<Self> {
         let d = tc.hidden_size;
         let q_dim = checked_size(&[tc.num_attention_heads, tc.head_dim])?;
         let kv_dim = checked_size(&[tc.num_key_value_heads, tc.head_dim])?;
         let rel_dim = checked_size(&[tc.num_attention_heads, tc.d_rel])?;
         let eff_vocab = tc.effective_vocab_size();
-        let logit_rows = if last_logits_only { 1 } else { t_len };
+        let max_taps = num_taps.max(4);
 
         let logit_elems = checked_size(&[logit_rows, eff_vocab])?;
         if u32::try_from(logit_elems).is_err() {
@@ -165,8 +181,16 @@ impl<B: Backend> ForwardScratch<B> {
         let stack_bytes = checked_size(&[max_blocks, td_f32])?;
         let tq_bf16 = checked_size(&[t_len, q_dim, 2])?;
         let tkv_bf16 = checked_size(&[t_len, kv_dim, 2])?;
+        let dyn_w_bytes = checked_size(&[t_len, tc.num_key_value_heads, tc.sconv_kernel_size, 4])?;
 
         Ok(Self {
+            capacity_tokens: t_len,
+            max_logit_rows: logit_rows,
+            max_taps,
+            tok_buf: dev.alloc_zeroed_buffer(checked_size(&[t_len, 4])?, Placement::Host)?,
+            pos_buf: dev.alloc_zeroed_buffer(checked_size(&[t_len, 4])?, Placement::Host)?,
+            embeds_in_buf: dev.alloc_zeroed_buffer(td_bf16, Placement::Host)?,
+            tap_buf: dev.alloc_zeroed_buffer(checked_size(&[max_taps, d, 4])?, Placement::Host)?,
             cur_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Host)?,
             cur_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Host)?,
             block_res_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
@@ -180,13 +204,13 @@ impl<B: Backend> ForwardScratch<B> {
                 .alloc_zeroed_buffer(checked_size(&[3, td_f32])?, Placement::Device)?,
             msgs_f32: dev.alloc_zeroed_buffer(checked_size(&[4, td_f32])?, Placement::Device)?,
             mg_cat_bf16: dev
-                .alloc_zeroed_buffer(checked_size(&[2, td_bf16])?, Placement::Device)?,
+                .alloc_zeroed_buffer(checked_size(&[3, 2, td_bf16])?, Placement::Device)?,
             mg_z_f32: dev.alloc_zeroed_buffer(
-                checked_size(&[t_len, tc.loop_config.gate_rank, 4])?,
+                checked_size(&[3, t_len, tc.loop_config.gate_rank, 4])?,
                 Placement::Device,
             )?,
-            mg_fg_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            mg_gain_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
+            mg_fg_f32: dev.alloc_zeroed_buffer(checked_size(&[3, td_f32])?, Placement::Device)?,
+            mg_gain_f32: dev.alloc_zeroed_buffer(checked_size(&[3, td_f32])?, Placement::Device)?,
             hq_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
             hk_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
             hv_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
@@ -205,10 +229,8 @@ impl<B: Backend> ForwardScratch<B> {
                 checked_size(&[t_len, tc.num_attention_heads, 4])?,
                 Placement::Device,
             )?,
-            dyn_w_f32: dev.alloc_zeroed_buffer(
-                checked_size(&[t_len, tc.num_key_value_heads, tc.sconv_kernel_size, 4])?,
-                Placement::Device,
-            )?,
+            dyn_k_w_f32: dev.alloc_zeroed_buffer(dyn_w_bytes, Placement::Device)?,
+            dyn_v_w_f32: dev.alloc_zeroed_buffer(dyn_w_bytes, Placement::Device)?,
             attn_out_bf16: dev.alloc_zeroed_buffer(tq_bf16, Placement::Device)?,
             fa_partial_o: dev.alloc_zeroed_buffer(
                 checked_size(&[tc.num_attention_heads, MAX_FA_SPLITS, tc.head_dim, 4])?,
@@ -244,8 +266,6 @@ impl<B: Backend> ForwardScratch<B> {
             moe_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
             logits_buf: dev
                 .alloc_zeroed_buffer(checked_size(&[logit_elems, 4])?, Placement::Host)?,
-            block_stride_bytes: td_f32,
-            logit_rows,
         })
     }
 }

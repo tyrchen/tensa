@@ -23,7 +23,7 @@ fn main() {
 fn main() {
     use std::{sync::Arc, time::Instant};
 
-    use tensa_core::{Backend, CommandList, DeviceBuffer, Placement};
+    use tensa_core::{Backend, CommandList, DeviceBuffer, KernelLibrary, Placement};
     use tensa_inkling2::{
         InkRelBiasFaParams, Inkling2Backend, Inkling2TextConfig, KV_PAGE_SIZE, KvPrecision,
         LoopedSchedule, MAX_FA_SPLITS, RequantConfig, choose_decode_splits,
@@ -34,8 +34,13 @@ fn main() {
 
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     let dev = Arc::new(MetalContext::new().expect("MetalContext::new"));
-    let (nvfp_ops, _kv_rot_ops, lowbit_ops, _kernels, fa_kernels) =
+    let (nvfp_ops, _kv_rot_ops, lowbit_ops, kernels, fa_kernels) =
         dev.load_inkling2_ops().expect("load_inkling2_ops");
+    let shared_lib = tensa_ops::SharedOpsLibrary::load(Arc::clone(&dev)).expect("SharedOpsLibrary");
+    let bf16_gemm_nax = shared_lib
+        .library()
+        .kernel("bf16_gemm_nax_bm32_bn32")
+        .expect("bf16_gemm_nax_bm32_bn32");
 
     // Full Inkling-2-Mini production geometry (clade:RES-289 §5)
     let tc: Inkling2TextConfig = serde_json::from_value(serde_json::json!({
@@ -202,81 +207,128 @@ fn main() {
         let mx_active_mb = (tk * 3 * d * inter) as f64 * 1.03125 / 1e6;
         let q2c_active_mb = (tk * 3 * d * inter) as f64 * 0.28125 / 1e6;
 
-        // Warmup + measure NVFP4
-        let run_nvfp4 = || {
+        let batch_reps = if t == 1 { 20 } else { 4 };
+        let run_nvfp4_batched = |reps: usize| {
             let mut b = dev.begin_batch().expect("b");
-            nvfp_ops
-                .nvfp4_moe_gate_up_situ_bf16(
-                    &mut b,
-                    x_bf16.view(),
-                    nv_w13.view(),
-                    nv_ws13.view(),
-                    nv_amax.view(),
-                    topk_idx.view(),
-                    inter_bf16.view(),
-                    nv_p,
-                )
-                .expect("nv13");
-            nvfp_ops
-                .nvfp4_moe_down_combine_f32(
-                    &mut b,
-                    inter_bf16.view(),
-                    nv_w2.view(),
-                    nv_ws2.view(),
-                    nv_amax.view(),
-                    topk_idx.view(),
-                    topk_w.view(),
-                    out_f32.view(),
-                    nv_p,
-                )
-                .expect("nv2");
+            for _ in 0..reps {
+                nvfp_ops
+                    .nvfp4_moe_gate_up_situ_bf16(
+                        &mut b,
+                        x_bf16.view(),
+                        nv_w13.view(),
+                        nv_ws13.view(),
+                        nv_amax.view(),
+                        topk_idx.view(),
+                        inter_bf16.view(),
+                        nv_p,
+                    )
+                    .expect("nv13");
+                nvfp_ops
+                    .nvfp4_moe_down_combine_f32(
+                        &mut b,
+                        inter_bf16.view(),
+                        nv_w2.view(),
+                        nv_ws2.view(),
+                        nv_amax.view(),
+                        topk_idx.view(),
+                        topk_w.view(),
+                        out_f32.view(),
+                        nv_p,
+                    )
+                    .expect("nv2");
+            }
             b.commit_and_wait().expect("w");
         };
-        for _ in 0..5 {
-            run_nvfp4();
-        }
+        let run_nvfp4_gu = |reps: usize| {
+            let mut b = dev.begin_batch().expect("b");
+            for _ in 0..reps {
+                nvfp_ops
+                    .nvfp4_moe_gate_up_situ_bf16(
+                        &mut b,
+                        x_bf16.view(),
+                        nv_w13.view(),
+                        nv_ws13.view(),
+                        nv_amax.view(),
+                        topk_idx.view(),
+                        inter_bf16.view(),
+                        nv_p,
+                    )
+                    .expect("nv13");
+            }
+            b.commit_and_wait().expect("w");
+        };
+        let run_nvfp4_dn = |reps: usize| {
+            let mut b = dev.begin_batch().expect("b");
+            for _ in 0..reps {
+                nvfp_ops
+                    .nvfp4_moe_down_combine_f32(
+                        &mut b,
+                        inter_bf16.view(),
+                        nv_w2.view(),
+                        nv_ws2.view(),
+                        nv_amax.view(),
+                        topk_idx.view(),
+                        topk_w.view(),
+                        out_f32.view(),
+                        nv_p,
+                    )
+                    .expect("nv2");
+            }
+            b.commit_and_wait().expect("w");
+        };
+        run_nvfp4_batched(2);
         let t0 = Instant::now();
-        for _ in 0..iters {
-            run_nvfp4();
+        run_nvfp4_batched(batch_reps);
+        let nv_us = t0.elapsed().as_secs_f64() * 1e6 / (batch_reps as f64);
+        let t0 = Instant::now();
+        run_nvfp4_gu(batch_reps);
+        let nv_gu_us = t0.elapsed().as_secs_f64() * 1e6 / (batch_reps as f64);
+        let t0 = Instant::now();
+        run_nvfp4_dn(batch_reps);
+        let nv_dn_us = t0.elapsed().as_secs_f64() * 1e6 / (batch_reps as f64);
+        if t == 1 {
+            println!(
+                "  [NVFP4 T=1 batched GPU] gate_up={nv_gu_us:6.1} us ({:5.1} GB/s) | \
+                 down={nv_dn_us:6.1} us ({:5.1} GB/s)",
+                (nv_active_mb * 2.0 / 3.0) / (nv_gu_us * 1e-3),
+                (nv_active_mb / 3.0) / (nv_dn_us * 1e-3),
+            );
         }
-        let nv_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
 
         // Warmup + measure MXFP8
-        let run_mxfp8 = || {
+        let run_mxfp8 = |reps: usize| {
             let mut b = dev.begin_batch().expect("b");
-            nvfp_ops
-                .mxfp8_moe_gate_up_situ_bf16(
-                    &mut b,
-                    x_bf16.view(),
-                    mx_w13.view(),
-                    mx_ws13.view(),
-                    topk_idx.view(),
-                    inter_bf16.view(),
-                    nv_p,
-                )
-                .expect("mx13");
-            nvfp_ops
-                .mxfp8_moe_down_combine_f32(
-                    &mut b,
-                    inter_bf16.view(),
-                    mx_w2.view(),
-                    mx_ws2.view(),
-                    topk_idx.view(),
-                    topk_w.view(),
-                    out_f32.view(),
-                    nv_p,
-                )
-                .expect("mx2");
+            for _ in 0..reps {
+                nvfp_ops
+                    .mxfp8_moe_gate_up_situ_bf16(
+                        &mut b,
+                        x_bf16.view(),
+                        mx_w13.view(),
+                        mx_ws13.view(),
+                        topk_idx.view(),
+                        inter_bf16.view(),
+                        nv_p,
+                    )
+                    .expect("mx13");
+                nvfp_ops
+                    .mxfp8_moe_down_combine_f32(
+                        &mut b,
+                        inter_bf16.view(),
+                        mx_w2.view(),
+                        mx_ws2.view(),
+                        topk_idx.view(),
+                        topk_w.view(),
+                        out_f32.view(),
+                        nv_p,
+                    )
+                    .expect("mx2");
+            }
             b.commit_and_wait().expect("w");
         };
-        for _ in 0..5 {
-            run_mxfp8();
-        }
+        run_mxfp8(2);
         let t0 = Instant::now();
-        for _ in 0..iters {
-            run_mxfp8();
-        }
-        let mx_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+        run_mxfp8(batch_reps);
+        let mx_us = t0.elapsed().as_secs_f64() * 1e6 / (batch_reps as f64);
 
         // Warmup + measure Q2 Compact (Had=64, gs=128, r=0)
         let run_q2_compact = || {
@@ -758,6 +810,87 @@ fn main() {
             "Prefill q=512 kv={kv_len:>5} ({}): {:>6.2} ms / layer",
             if is_swa { "SWA " } else { "Full" },
             ms
+        );
+    }
+
+    // 4. Dense BF16 Linear: Inkling2 custom vs SharedBf16Ops (Metal 4 NAX)
+    println!("\n--- 4. Dense BF16 Linear (K=2304, N=3072 & LM Head N=200058) ---");
+    for (label, m, n, k, iters) in [
+        ("Q_proj  M= 1", 1usize, 3072usize, 2304usize, 100usize),
+        ("Q_proj  M=32", 32usize, 3072usize, 2304usize, 50usize),
+        ("LM_head M= 1", 1usize, 200_058usize, 2304usize, 10usize),
+    ] {
+        let x_b = dev
+            .alloc_zeroed_buffer(m * k * 2, Placement::Device)
+            .expect("xb");
+        let w_b = dev
+            .alloc_zeroed_buffer(n * k * 2, Placement::Device)
+            .expect("wb");
+        let y_b = dev
+            .alloc_zeroed_buffer(m * n * 2, Placement::Device)
+            .expect("yb");
+        let bytes_mb = (n * k * 2) as f64 / 1e6;
+        let lp = tensa_inkling2::InkLinearParams {
+            m: m as u32,
+            n: n as u32,
+            k: k as u32,
+            pad: 0,
+        };
+        {
+            let mut b = dev.begin_batch().expect("b");
+            kernels
+                .bf16_linear_bf16(&mut b, x_b.view(), w_b.view(), y_b.view(), lp)
+                .expect("lin");
+            b.commit_and_wait().expect("w");
+        }
+        let t0 = Instant::now();
+        {
+            let mut b = dev.begin_batch().expect("b");
+            for _ in 0..iters {
+                kernels
+                    .bf16_linear_bf16(&mut b, x_b.view(), w_b.view(), y_b.view(), lp)
+                    .expect("lin");
+            }
+            b.commit_and_wait().expect("w");
+        }
+        let ink_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+        let nax_us = if m == 32 {
+            let dummy = dev.alloc_zeroed_buffer(64, Placement::Device).expect("d");
+            let m_u = m as u32;
+            let k_u = k as u32;
+            let n_u = n as u32;
+            let has_bias = 0u32;
+            let run_nax = |reps: usize| {
+                use tensa_core::KernelEncoder;
+                let mut b = dev.begin_batch().expect("b");
+                for _ in 0..reps {
+                    b.set_kernel(&bf16_gemm_nax).expect("k");
+                    b.set_buffer(0, x_b.view()).expect("0");
+                    b.set_buffer(1, w_b.view()).expect("1");
+                    b.set_buffer(2, dummy.view()).expect("2");
+                    b.set_buffer(3, y_b.view()).expect("3");
+                    b.set_bytes(4, &m_u).expect("4");
+                    b.set_bytes(5, &k_u).expect("5");
+                    b.set_bytes(6, &n_u).expect("6");
+                    b.set_bytes(7, &has_bias).expect("7");
+                    b.dispatch_threadgroups((n.div_ceil(32), m.div_ceil(32), 1), (128, 1, 1))
+                        .expect("d");
+                }
+                b.commit_and_wait().expect("w");
+            };
+            run_nax(2);
+            let t0 = Instant::now();
+            run_nax(iters);
+            t0.elapsed().as_secs_f64() * 1e6 / (iters as f64)
+        } else {
+            ink_us
+        };
+        println!(
+            "{label}: ink_bf16={ink_us:7.1} us ({:5.1} GB/s) | shared_nax={nax_us:7.1} us ({:5.1} \
+             GB/s)",
+            bytes_mb / (ink_us * 1e-3),
+            bytes_mb / (nax_us * 1e-3),
         );
     }
 }

@@ -3,7 +3,7 @@
 
 use std::{fmt, path::Path};
 
-use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
+use tensa_core::{Backend, CommandList, DeviceBuffer, SafetensorsRepo};
 use tensa_ops::{NvfpMoeParams, SharedNvfpOps};
 
 use crate::{
@@ -327,6 +327,18 @@ impl<B: Backend> SharedDenseWeights<B> {
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         let mut side_layers = Vec::with_capacity(cfg.num_hidden_layers);
 
+        // Official `thinkingmachines/Inkling-2-Mini` stores 23 `attn_queries` indexed `0..=22`
+        // for physical layers `1..=23` (physical layer 0 has no pre-attention AttnRes query),
+        // while synthetic fixtures may use 1-based `1..=num_hidden_layers-1`. Auto-detect via
+        // presence of index 0 and absence of index `num_hidden_layers - 1`.
+        let attn_queries_zero_based = repo.meta("model.llm.attn_res.attn_queries.0").is_some()
+            && repo
+                .meta(&format!(
+                    "model.llm.attn_res.attn_queries.{}",
+                    cfg.num_hidden_layers - 1
+                ))
+                .is_none();
+
         for i in 0..cfg.num_hidden_layers {
             let is_swa = cfg.is_swa_layer(i);
             let p_raw = format!("model.llm.layers.{i}");
@@ -511,11 +523,12 @@ impl<B: Backend> SharedDenseWeights<B> {
 
             let attn_res_query = if i > 0 {
                 let allowed: &[&[usize]] = if is_swa { &[&[d], &[1, d]] } else { &[&[3, d]] };
+                let q_idx = if attn_queries_zero_based { i - 1 } else { i };
                 Some(track(load_f32_shaped(
                     dev,
                     repo,
                     &[
-                        &format!("model.llm.attn_res.attn_queries.{i}"),
+                        &format!("model.llm.attn_res.attn_queries.{q_idx}"),
                         &format!("{p_hf}.attention_input.query"),
                     ],
                     allowed,
@@ -987,6 +1000,7 @@ impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
                     inter_bf16,
                     p13,
                 )?;
+                enc.barrier()?;
                 let p2 = NvfpMoeParams {
                     outer_denom: *denom2,
                     ..base_params
@@ -1013,6 +1027,7 @@ impl<B: Backend> Inkling2WeightBackend<B> for OfficialMixedWeights<B> {
                     inter_bf16,
                     base_params,
                 )?;
+                enc.barrier()?;
                 nvfp_ops.mxfp8_moe_down_combine_f32(
                     enc,
                     inter_bf16,

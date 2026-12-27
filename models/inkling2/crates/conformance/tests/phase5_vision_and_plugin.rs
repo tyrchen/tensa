@@ -1195,4 +1195,107 @@ mod phase5_metal_tests {
         assert!(res.completion_tokens <= 4);
         assert!(!res.prefix_cache_hit);
     }
+
+    /// Real-checkpoint end-to-end smoke test against the local Hugging Face cache snapshot of
+    /// `thinkingmachines/Inkling-2-Mini`. Ignored by default because it requires the ~20 GB
+    /// checkpoint and ~22 GiB unified memory; run serially with `-- --ignored --test-threads=1`.
+    #[test]
+    #[ignore = "requires local ~20 GB thinkingmachines/Inkling-2-Mini HF cache snapshot"]
+    fn test_real_inkling2_mini_checkpoint_smoke() {
+        use std::sync::atomic::AtomicBool;
+
+        use tensa_inkling2::{
+            ChatMessage, ChatRole, GenerationOptions, Inkling2ChatModel, KvPrecision,
+            ReasoningEffort, SessionId,
+        };
+        let dir = std::env::var("INKLING2_MODEL_DIR").unwrap_or_else(|_| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            let base = std::path::PathBuf::from(home)
+                .join(".cache/huggingface/hub/models--thinkingmachines--Inkling-2-Mini/snapshots");
+            std::fs::read_dir(&base)
+                .ok()
+                .and_then(|mut rd| rd.find_map(|e| e.ok().map(|e| e.path())))
+                .map(|p| p.display().to_string())
+                .unwrap_or_default()
+        });
+        let dir_path = std::path::Path::new(&dir);
+        assert!(
+            dir_path.join("config.json").is_file(),
+            "missing real checkpoint at {}",
+            dir_path.display()
+        );
+
+        let t0 = std::time::Instant::now();
+        let dev = Arc::new(MetalContext::new().expect("MetalContext::new"));
+        let mut chat = Inkling2ChatModel::load_from_dir(dev, dir_path, 4096, KvPrecision::Bf16)
+            .expect("load real Inkling-2-Mini");
+        let load_s = t0.elapsed().as_secs_f64();
+        assert!(
+            chat.has_vision(),
+            "official checkpoint must load vision tower"
+        );
+
+        let msgs = vec![ChatMessage::text(
+            ChatRole::User,
+            "What is 2 + 2? Answer with just the number.",
+        )];
+        let mut opts = GenerationOptions::default();
+        opts.max_tokens = 32;
+        opts.temperature = 0.0;
+        opts.reasoning_effort = ReasoningEffort::None;
+        let cancel = AtomicBool::new(false);
+
+        let t1 = std::time::Instant::now();
+        let res = chat
+            .generate_chat(SessionId::new(), &msgs, &[], &opts, &cancel, |_| {})
+            .expect("generate_chat real Inkling-2-Mini");
+        let gen_s = t1.elapsed().as_secs_f64();
+        eprintln!(
+            "load={load_s:.2}s resident={:.2} GiB gen={gen_s:.2}s prompt_toks={} comp_toks={} \
+             finish={:?} text={:?} thinking={:?}",
+            chat.resident_bytes() as f64 / (1024.0 * 1024.0 * 1024.0),
+            res.prompt_tokens,
+            res.completion_tokens,
+            res.finish_reason,
+            res.text,
+            res.thinking,
+        );
+        assert!(
+            res.text.contains('4'),
+            "expected coherent answer containing '4', got text={:?} thinking={:?}",
+            res.text,
+            res.thinking
+        );
+
+        // Measure sustained raw decode throughput (16 single-token steps after 32-token prefill)
+        let mut bench_cache = chat
+            .model()
+            .alloc_cache_with_precision(1024, KvPrecision::Bf16)
+            .expect("bench_cache");
+        let bench_prompt: Vec<u32> = (100..132).collect();
+        let tp = std::time::Instant::now();
+        let pre = chat
+            .model()
+            .forward_tokens_last_logits(&bench_prompt, &mut bench_cache, false)
+            .expect("bench prefill");
+        let prefill_ms = tp.elapsed().as_secs_f64() * 1000.0;
+        let mut cur_tok = pre.greedy_next_token().unwrap_or(1);
+        let n_dec = 16usize;
+        let td = std::time::Instant::now();
+        for _ in 0..n_dec {
+            let out = chat
+                .model()
+                .forward_tokens_last_logits(&[cur_tok], &mut bench_cache, false)
+                .expect("bench decode");
+            cur_tok = out.greedy_next_token().unwrap_or(1);
+        }
+        let dec_ms = td.elapsed().as_secs_f64() * 1000.0;
+        let ms_per_tok = dec_ms / n_dec as f64;
+        let tok_per_s = 1000.0 / ms_per_tok;
+        eprintln!(
+            "BENCH prefill(32)={prefill_ms:.1}ms ({:.1} tok/s) | decode(16)={dec_ms:.1}ms \
+             ({ms_per_tok:.1} ms/tok, {tok_per_s:.2} tok/s)",
+            32_000.0 / prefill_ms,
+        );
+    }
 }

@@ -111,7 +111,8 @@ impl Inkling2Backend for tensa_metal::MetalContext {
         let kv_rot_ops = SharedKvRotOps::from_library(self.as_ref(), shared_lib.library())?;
         let lowbit_ops = SharedLowBitOps::from_library(self.as_ref(), shared_lib.library())?;
         let ink_lib = self.load_tiered_library(&INKLING2_METALLIB)?;
-        let kernels = Inkling2Kernels::from_library(self.as_ref(), &ink_lib)?;
+        let kernels =
+            Inkling2Kernels::from_libraries(self.as_ref(), shared_lib.library(), &ink_lib)?;
         let fa_kernels = Inkling2FaKernels::from_library(self.as_ref(), &ink_lib)?;
         Ok((nvfp_ops, kv_rot_ops, lowbit_ops, kernels, fa_kernels))
     }
@@ -135,7 +136,8 @@ impl Inkling2Backend for tensa_cuda::CudaContext {
         let kv_rot_ops = SharedKvRotOps::from_library(self.as_ref(), shared_lib.library())?;
         let lowbit_ops = SharedLowBitOps::from_library(self.as_ref(), shared_lib.library())?;
         let ink_lib = self.load_source_bundle(&INKLING2_CUDA_BUNDLE)?;
-        let kernels = Inkling2Kernels::from_library(self.as_ref(), &ink_lib)?;
+        let kernels =
+            Inkling2Kernels::from_libraries(self.as_ref(), shared_lib.library(), &ink_lib)?;
         let fa_kernels = Inkling2FaKernels::from_library(self.as_ref(), &ink_lib)?;
         Ok((nvfp_ops, kv_rot_ops, lowbit_ops, kernels, fa_kernels))
     }
@@ -153,12 +155,26 @@ impl Inkling2Backend for tensa_cuda::CudaContext {
 
 /// Pre-compiled model-private GPU kernels for `tensa-inkling2`.
 pub struct Inkling2Kernels<B: Backend> {
+    is_cuda: bool,
     embed_norm_bf16: B::Kernel,
     rmsnorm_f32_to_bf16: B::Kernel,
     unweighted_rmsnorm_bf16: B::Kernel,
     bf16_linear_bf16: B::Kernel,
     bf16_linear_f32: B::Kernel,
+    bf16_gemv_f32: B::Kernel,
     f32_bf16w_linear_f32: B::Kernel,
+    f32_bf16w_gemv_f32: B::Kernel,
+    bf16_gemv: Option<B::Kernel>,
+    bf16_gemm: Option<B::Kernel>,
+    bf16_gemm_bm32_bn64: Option<B::Kernel>,
+    bf16_gemm_bm64: Option<B::Kernel>,
+    bf16_gemm_nax: Option<B::Kernel>,
+    bf16_gemm_nax_bm64: Option<B::Kernel>,
+    bf16_gemm_nax_bm32_bn32: Option<B::Kernel>,
+    bf16_gemm_nax_splitk_bm32: Option<B::Kernel>,
+    bf16_gemm_nax_bm16: Option<B::Kernel>,
+    bf16_gemm_nax_splitk_bm16: Option<B::Kernel>,
+    bf16_gemm_nax_splitk_bm8: Option<B::Kernel>,
     attn_res_mix_f32: B::Kernel,
     message_gate_prep_bf16: B::Kernel,
     message_gate_apply_f32: B::Kernel,
@@ -170,6 +186,7 @@ pub struct Inkling2Kernels<B: Backend> {
     moe_router_f32: B::Kernel,
     sigmoid_gate_mul_bf16: B::Kernel,
     add_f32: B::Kernel,
+    add_bf16_round_f32: B::Kernel,
     bf16_to_f32: B::Kernel,
     f32_to_bf16: B::Kernel,
     copy_f32: B::Kernel,
@@ -189,13 +206,63 @@ impl<B: Backend> Inkling2Kernels<B> {
     ///
     /// Propagates missing-kernel or dummy allocation errors.
     pub fn from_library(dev: &B, lib: &B::Library) -> CoreResult<Self> {
+        Self::from_libraries_opt(dev, None, lib)
+    }
+
+    /// Looks up all model-private kernels from `lib`, plus optional shared `tensa-ops` Metal 4
+    /// NAX / CUDA Tensor Core `bf16_gemm*` kernels from `shared_lib` for fast prefill (`M >= 5`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates missing-kernel or dummy allocation errors.
+    pub fn from_libraries(dev: &B, shared_lib: &B::Library, lib: &B::Library) -> CoreResult<Self> {
+        Self::from_libraries_opt(dev, Some(shared_lib), lib)
+    }
+
+    fn from_libraries_opt(
+        dev: &B,
+        shared_lib: Option<&B::Library>,
+        lib: &B::Library,
+    ) -> CoreResult<Self> {
+        let caps = dev.caps();
+        let is_cuda = caps.kind == tensa_core::DeviceKind::Cuda;
+        let use_nax = caps.has_matrix_units;
+        let opt_shared = |name: &str| shared_lib.and_then(|s| s.kernel(name).ok());
         Ok(Self {
+            is_cuda,
             embed_norm_bf16: lib.kernel("inkling2_embed_norm_bf16")?,
             rmsnorm_f32_to_bf16: lib.kernel("inkling2_rmsnorm_f32_to_bf16")?,
             unweighted_rmsnorm_bf16: lib.kernel("inkling2_unweighted_rmsnorm_bf16")?,
             bf16_linear_bf16: lib.kernel("inkling2_bf16_linear_bf16")?,
             bf16_linear_f32: lib.kernel("inkling2_bf16_linear_f32")?,
+            bf16_gemv_f32: lib.kernel("inkling2_bf16_gemv_f32")?,
             f32_bf16w_linear_f32: lib.kernel("inkling2_f32_bf16w_linear_f32")?,
+            f32_bf16w_gemv_f32: lib.kernel("inkling2_f32_bf16w_gemv_f32")?,
+            bf16_gemv: opt_shared("bf16_gemv"),
+            bf16_gemm: opt_shared("bf16_gemm"),
+            bf16_gemm_bm32_bn64: (!is_cuda)
+                .then(|| opt_shared("bf16_gemm_bm32_bn64"))
+                .flatten(),
+            bf16_gemm_bm64: (!is_cuda).then(|| opt_shared("bf16_gemm_bm64")).flatten(),
+            bf16_gemm_nax: use_nax.then(|| opt_shared("bf16_gemm_nax")).flatten(),
+            bf16_gemm_nax_bm64: (use_nax && !is_cuda)
+                .then(|| opt_shared("bf16_gemm_nax_bm64"))
+                .flatten(),
+            bf16_gemm_nax_bm32_bn32: (use_nax && !is_cuda)
+                .then(|| opt_shared("bf16_gemm_nax_bm32_bn32"))
+                .flatten(),
+            bf16_gemm_nax_splitk_bm32: (use_nax && !is_cuda)
+                .then(|| opt_shared("bf16_gemm_nax_splitk_bm32"))
+                .flatten(),
+            bf16_gemm_nax_bm16: (use_nax && !is_cuda)
+                .then(|| opt_shared("bf16_gemm_nax_bm16"))
+                .flatten(),
+            bf16_gemm_nax_splitk_bm16: (use_nax && !is_cuda)
+                .then(|| opt_shared("bf16_gemm_nax_splitk_bm16"))
+                .flatten(),
+            bf16_gemm_nax_splitk_bm8: (use_nax && !is_cuda)
+                .then(|| opt_shared("bf16_gemm_nax_splitk_bm8"))
+                .flatten(),
             attn_res_mix_f32: lib.kernel("inkling2_attn_res_mix_f32")?,
             message_gate_prep_bf16: lib.kernel("inkling2_message_gate_prep_bf16")?,
             message_gate_apply_f32: lib.kernel("inkling2_message_gate_apply_f32")?,
@@ -207,6 +274,7 @@ impl<B: Backend> Inkling2Kernels<B> {
             moe_router_f32: lib.kernel("inkling2_moe_router_f32")?,
             sigmoid_gate_mul_bf16: lib.kernel("inkling2_sigmoid_gate_mul_bf16")?,
             add_f32: lib.kernel("inkling2_add_f32")?,
+            add_bf16_round_f32: lib.kernel("inkling2_add_bf16_round_f32")?,
             bf16_to_f32: lib.kernel("inkling2_bf16_to_f32")?,
             f32_to_bf16: lib.kernel("inkling2_f32_to_bf16")?,
             copy_f32: lib.kernel("inkling2_copy_f32")?,
@@ -322,12 +390,116 @@ impl<B: Backend> Inkling2Kernels<B> {
         check_len(K, "a", &a, checked_bytes(K, &[m, k], 2)?)?;
         check_len(K, "w", &w, checked_bytes(K, &[n, k], 2)?)?;
         check_len(K, "c", &c, checked_bytes(K, &[m, n], 2)?)?;
+
+        // Dedicated low-register `bf16_gemv` (`tensa-ops`, 4 rows/TG) for M == 1 decode.
+        if m == 1
+            && let Some(gemv) = &self.bf16_gemv
+        {
+            let k_u = params.k;
+            let n_u = params.n;
+            let has_bias = 0u32;
+            enc.set_kernel(gemv)?;
+            enc.set_buffer(0, a)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, self.dummy_buf.view())?;
+            enc.set_buffer(3, c)?;
+            enc.set_bytes(4, &k_u)?;
+            enc.set_bytes(5, &n_u)?;
+            enc.set_bytes(6, &has_bias)?;
+            return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        }
+
+        // Hardware-accelerated Metal 4 NAX / CUDA Tensor Core GEMM for prefill (`M >= 5`,
+        // production-sized projections `N, K >= 256`).
+        if m >= 5 && n >= 256 && k >= 256 {
+            type Dim3 = (usize, usize, usize);
+            let gemm_choice: Option<(&B::Kernel, Dim3, Dim3)> = if self.is_cuda {
+                if let Some(nax) = &self.bf16_gemm_nax
+                    && m >= 64
+                {
+                    Some((nax, (n.div_ceil(128), m.div_ceil(128), 1), (256, 1, 1)))
+                } else {
+                    self.bf16_gemm
+                        .as_ref()
+                        .map(|g| (g, (n.div_ceil(64), m.div_ceil(32), 1), (128, 1, 1)))
+                }
+            } else if let Some(nax_32) = &self.bf16_gemm_nax {
+                let (pso, grid) = if m <= 8
+                    && k >= 256
+                    && let Some(p) = &self.bf16_gemm_nax_splitk_bm8
+                {
+                    (p, (n.div_ceil(16), m.div_ceil(8), 1))
+                } else if m <= 16
+                    && n <= 1024
+                    && k >= 512
+                    && let Some(p) = &self.bf16_gemm_nax_splitk_bm16
+                {
+                    (p, (n.div_ceil(16), m.div_ceil(16), 1))
+                } else if m <= 16
+                    && let Some(p) = &self.bf16_gemm_nax_bm16
+                {
+                    (p, (n.div_ceil(64), m.div_ceil(16), 1))
+                } else if m <= 32
+                    && n <= 1024
+                    && k >= 512
+                    && let Some(p) = &self.bf16_gemm_nax_splitk_bm32
+                {
+                    (p, (n.div_ceil(16), m.div_ceil(32), 1))
+                } else if m <= 32
+                    && n <= 4096
+                    && let Some(p) = &self.bf16_gemm_nax_bm32_bn32
+                {
+                    (p, (n.div_ceil(32), m.div_ceil(32), 1))
+                } else if m >= 64
+                    && let Some(p) = &self.bf16_gemm_nax_bm64
+                {
+                    (p, (n.div_ceil(64), m.div_ceil(64), 1))
+                } else {
+                    (nax_32, (n.div_ceil(64), m.div_ceil(32), 1))
+                };
+                Some((pso, grid, (128, 1, 1)))
+            } else if let Some(g) = &self.bf16_gemm {
+                let (pso, grid) = if m >= 64
+                    && (m.is_multiple_of(64) || m % 64 > 32)
+                    && let Some(p) = &self.bf16_gemm_bm64
+                {
+                    (p, (n.div_ceil(64), m.div_ceil(64), 1))
+                } else if m >= 17
+                    && let Some(p) = &self.bf16_gemm_bm32_bn64
+                {
+                    (p, (n.div_ceil(64), m.div_ceil(32), 1))
+                } else {
+                    (g, (n.div_ceil(32), m.div_ceil(32), 1))
+                };
+                Some((pso, grid, (128, 1, 1)))
+            } else {
+                None
+            };
+
+            if let Some((pso, grid, tg)) = gemm_choice {
+                let m_u = params.m;
+                let k_u = params.k;
+                let n_u = params.n;
+                let has_bias = 0u32;
+                enc.set_kernel(pso)?;
+                enc.set_buffer(0, a)?;
+                enc.set_buffer(1, w)?;
+                enc.set_buffer(2, self.dummy_buf.view())?;
+                enc.set_buffer(3, c)?;
+                enc.set_bytes(4, &m_u)?;
+                enc.set_bytes(5, &k_u)?;
+                enc.set_bytes(6, &n_u)?;
+                enc.set_bytes(7, &has_bias)?;
+                return enc.dispatch_threadgroups(grid, tg);
+            }
+        }
+
         enc.set_kernel(&self.bf16_linear_bf16)?;
         enc.set_buffer(0, a)?;
         enc.set_buffer(1, w)?;
         enc.set_buffer(2, c)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups((n.div_ceil(4), m, 1), (128, 1, 1))
+        enc.dispatch_threadgroups((n.div_ceil(8), m.div_ceil(4), 1), (128, 1, 1))
     }
 
     /// Encodes BF16 x BF16 -> FP32 linear projection.
@@ -350,12 +522,20 @@ impl<B: Backend> Inkling2Kernels<B> {
         check_len(K, "a", &a, checked_bytes(K, &[m, k], 2)?)?;
         check_len(K, "w", &w, checked_bytes(K, &[n, k], 2)?)?;
         check_len(K, "c", &c, checked_bytes(K, &[m, n], 4)?)?;
+        if m == 1 {
+            enc.set_kernel(&self.bf16_gemv_f32)?;
+            enc.set_buffer(0, a)?;
+            enc.set_buffer(1, w)?;
+            enc.set_buffer(2, c)?;
+            enc.set_bytes(3, &params)?;
+            return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        }
         enc.set_kernel(&self.bf16_linear_f32)?;
         enc.set_buffer(0, a)?;
         enc.set_buffer(1, w)?;
         enc.set_buffer(2, c)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups((n.div_ceil(4), m, 1), (128, 1, 1))
+        enc.dispatch_threadgroups((n.div_ceil(8), m.div_ceil(4), 1), (128, 1, 1))
     }
 
     /// Encodes FP32 x BF16 -> FP32 linear projection (used for MessageGate forget/gain & router).
@@ -378,12 +558,20 @@ impl<B: Backend> Inkling2Kernels<B> {
         check_len(K, "a_f32", &a_f32, checked_bytes(K, &[m, k], 4)?)?;
         check_len(K, "w_bf16", &w_bf16, checked_bytes(K, &[n, k], 2)?)?;
         check_len(K, "c_f32", &c_f32, checked_bytes(K, &[m, n], 4)?)?;
+        if m == 1 {
+            enc.set_kernel(&self.f32_bf16w_gemv_f32)?;
+            enc.set_buffer(0, a_f32)?;
+            enc.set_buffer(1, w_bf16)?;
+            enc.set_buffer(2, c_f32)?;
+            enc.set_bytes(3, &params)?;
+            return enc.dispatch_threadgroups((n.div_ceil(4), 1, 1), (128, 1, 1));
+        }
         enc.set_kernel(&self.f32_bf16w_linear_f32)?;
         enc.set_buffer(0, a_f32)?;
         enc.set_buffer(1, w_bf16)?;
         enc.set_buffer(2, c_f32)?;
         enc.set_bytes(3, &params)?;
-        enc.dispatch_threadgroups((n.div_ceil(4), m, 1), (128, 1, 1))
+        enc.dispatch_threadgroups((n.div_ceil(8), m.div_ceil(4), 1), (128, 1, 1))
     }
 
     /// Encodes Block Attention Residual / Cross-Pass MessageAttnRes depth mixing.
@@ -892,6 +1080,37 @@ impl<B: Backend> Inkling2Kernels<B> {
             pad2: 0,
         };
         enc.set_kernel(&self.add_f32)?;
+        enc.set_buffer(0, a)?;
+        enc.set_buffer(1, b)?;
+        enc.set_buffer(2, c)?;
+        enc.set_bytes(3, &p)?;
+        enc.dispatch_threads((count, 1, 1), (256.min(count), 1, 1))
+    }
+
+    /// Encodes `c = bf16_round(a + b)` in FP32 (fuses residual add + BF16 round-trip).
+    pub fn add_bf16_round_f32(
+        &self,
+        enc: &mut B::Batch,
+        a: B::View<'_>,
+        b: B::View<'_>,
+        c: B::View<'_>,
+        count: usize,
+    ) -> CoreResult<()> {
+        const K: &str = "Inkling2Kernels::add_bf16_round_f32";
+        if count == 0 {
+            return Ok(());
+        }
+        let req = checked_bytes(K, &[count], 4)?;
+        check_len(K, "a", &a, req)?;
+        check_len(K, "b", &b, req)?;
+        check_len(K, "c", &c, req)?;
+        let p = InkElemParams {
+            count: to_u32(K, "count", count)?,
+            pad0: 0,
+            pad1: 0,
+            pad2: 0,
+        };
+        enc.set_kernel(&self.add_bf16_round_f32)?;
         enc.set_buffer(0, a)?;
         enc.set_buffer(1, b)?;
         enc.set_buffer(2, c)?;

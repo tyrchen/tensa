@@ -55,6 +55,52 @@ constant half kNvfpE4M3Lut[256] = {
     half(-256.0f), half(-288.0f), half(-320.0f), half(-352.0f), half(-384.0f), half(-416.0f), half(-448.0f), half(-NAN)
 };
 
+// Branchless register-only IEEE/OCP FP8 E4M3FN -> FP32 bit conversion (zero LUT / zero barrier!).
+inline float nvfp_e4m3_to_f32(uchar b) {
+    uint mag = uint(b) & 0x7Fu;
+    uint sign = uint(b & 0x80u) << 24;
+    uint norm_bits = sign | ((mag + 960u) << 20);
+    uint sub_bits = sign | as_type<uint>(float(mag) * 0.001953125f);
+    uint bits = (mag < 8u) ? sub_bits : norm_bits;
+    bits = (mag == 0x7Fu) ? (sign | 0x7FC00000u) : bits;
+    return as_type<float>(bits);
+}
+
+inline float4 nvfp_decode_fp8_u32_f32(uint pk) {
+    uint4 bytes = uint4(pk, pk >> 8, pk >> 16, pk >> 24) & 0xFFu;
+    uint4 mag = bytes & 0x7Fu;
+    uint4 sign = (bytes & 0x80u) << 24;
+    uint4 norm_bits = sign | ((mag + 960u) << 20);
+    uint4 sub_bits = sign | as_type<uint4>(float4(mag) * 0.001953125f);
+    uint4 bits = select(norm_bits, sub_bits, mag < 8u);
+    bits = select(bits, sign | 0x7FC00000u, mag == 0x7Fu);
+    return as_type<float4>(bits);
+}
+
+inline float4 nvfp_decode_fp4_u16_f32(ushort pk) {
+    uint4 nibs = uint4(pk, pk >> 4, pk >> 8, pk >> 12) & 15u;
+    uint4 mag = nibs & 7u;
+    uint4 sign = (nibs & 8u) << 28;
+    uint4 bits = select(0x3F000000u + (mag << 22), 0x3F000000u, mag == 1u);
+    bits = select(bits, 0u, mag == 0u);
+    return as_type<float4>(bits | sign);
+}
+
+inline float nvfp_sub8_sum(float v) {
+    v += simd_shuffle_xor(v, 4u);
+    v += simd_shuffle_xor(v, 2u);
+    v += simd_shuffle_xor(v, 1u);
+    return v;
+}
+
+inline float nvfp_sub16_sum(float v) {
+    v += simd_shuffle_xor(v, 8u);
+    v += simd_shuffle_xor(v, 4u);
+    v += simd_shuffle_xor(v, 2u);
+    v += simd_shuffle_xor(v, 1u);
+    return v;
+}
+
 inline half4 nvfp_decode_fp4_u16(ushort pk) {
     ushort4 nibs = ushort4(pk, pk >> 4, pk >> 8, pk >> 12) & 15u;
     ushort4 mag = nibs & 7u;
@@ -154,7 +200,7 @@ inline float nvfp4_simt_dot_row(
     float acc = 0.0f;
     uint num_blocks = K >> 4;
     for (uint blk = lane; blk < num_blocks; blk += 32u) {
-        float sc = float(kNvfpE4M3Lut[s_row[blk]]);
+        float sc = nvfp_e4m3_to_f32(s_row[blk]);
         uint k0 = blk << 4;
         ushort4 wp = *reinterpret_cast<const device ushort4*>(w_row + (blk << 2));
         float4 w0 = float4(nvfp_decode_fp4_u16(wp.x));
@@ -241,14 +287,16 @@ inline float mxfp8_simt_dot_row(
     for (uint blk = lane; blk < num_blocks; blk += 32u) {
         float sc = nvfp_ue8m0_to_float(s_row[blk]);
         uint k0 = blk << 5;
-        float bdot = 0.0f;
-        #pragma clang loop unroll(full)
-        for (uint sub = 0u; sub < 8u; ++sub) {
-            uint wp = w_row[(blk << 3) + sub];
-            float4 wv = float4(nvfp_decode_fp8_u32(wp));
-            float4 av = bf16x4_to_f32x4(a_row + k0 + (sub << 2));
-            bdot += dot(av, wv);
-        }
+        uint4 wp0 = *reinterpret_cast<const device uint4*>(w_row + (blk << 3));
+        uint4 wp1 = *reinterpret_cast<const device uint4*>(w_row + (blk << 3) + 4u);
+        float bdot = dot(bf16x4_to_f32x4(a_row + k0),       nvfp_decode_fp8_u32_f32(wp0.x))
+                   + dot(bf16x4_to_f32x4(a_row + k0 + 4u),  nvfp_decode_fp8_u32_f32(wp0.y))
+                   + dot(bf16x4_to_f32x4(a_row + k0 + 8u),  nvfp_decode_fp8_u32_f32(wp0.z))
+                   + dot(bf16x4_to_f32x4(a_row + k0 + 12u), nvfp_decode_fp8_u32_f32(wp0.w))
+                   + dot(bf16x4_to_f32x4(a_row + k0 + 16u), nvfp_decode_fp8_u32_f32(wp1.x))
+                   + dot(bf16x4_to_f32x4(a_row + k0 + 20u), nvfp_decode_fp8_u32_f32(wp1.y))
+                   + dot(bf16x4_to_f32x4(a_row + k0 + 24u), nvfp_decode_fp8_u32_f32(wp1.z))
+                   + dot(bf16x4_to_f32x4(a_row + k0 + 28u), nvfp_decode_fp8_u32_f32(wp1.w));
         acc = fma(bdot, sc, acc);
     }
     return simd_sum(acc);
@@ -308,8 +356,11 @@ kernel void mxfp8_simt_qmv_bf16(
 
 // ============================================================================
 // 3. Fused Sparse MoE Kernels (NVFP4 [1,16] & MXFP8 [1,32] + SiTU-GLU)
-//    - Gate+Up+SiTU: Grid (ceil(inter / 4), num_tokens * top_k, 1), TG (128, 1, 1)
-//    - Down+Combine: Grid (ceil(hidden / 4), num_tokens, 1),        TG (128, 1, 1)
+//    Zero TG memory, zero TG barriers, zero LUT bank conflicts, 100% branchless vector decode:
+//    - NVFP4 Gate+Up+SiTU: 16 lanes/row (8 rows/TG -> 1,152 TGs), exact 128B cache-line loads.
+//    - NVFP4 Down+Combine: 4 rows/TG (576 TGs), 4 experts/SG in parallel, 1 simd_sum.
+//    - MXFP8 Gate+Up+SiTU: 8 lanes/row (16 rows/TG), exact 256B cache-line loads.
+//    - MXFP8 Down+Combine: 4 rows/TG (576 TGs), 4 experts/SG in parallel, 1 simd_sum.
 // ============================================================================
 
 kernel void nvfp4_moe_gate_up_situ_bf16(
@@ -324,44 +375,66 @@ kernel void nvfp4_moe_gate_up_situ_bf16(
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint inter_row = tgid.x * 4u + sgitg;
+    uint half_id = lane >> 4;
+    uint h_lane = lane & 15u;
+    uint inter_row = tgid.x * 8u + sgitg * 2u + half_id;
     uint pair_idx = tgid.y;
     uint total_pairs = p.num_tokens * p.top_k;
-    if (inter_row >= p.inter_dim || pair_idx >= total_pairs) return;
+    if (pair_idx >= total_pairs) return;
+    bool valid_row = inter_row < p.inter_dim;
 
     uint tok = pair_idx / p.top_k;
     uint exp_id = TopKIdx[pair_idx];
     if (exp_id >= p.num_experts) {
-        if (lane == 0u) {
+        if (valid_row && h_lane == 0u) {
             Inter[ulong(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(0.0f);
         }
         return;
     }
     float outer_scale = Amax[exp_id] / p.outer_denom;
 
-    ulong row_w_bytes = ulong(p.hidden_dim >> 1);
-    ulong row_s_bytes = ulong(p.hidden_dim >> 4);
-    ulong exp_rows = ulong(p.inter_dim) * 2ul;
-    ulong gate_row_idx = ulong(exp_id) * exp_rows + ulong(inter_row);
-    ulong up_row_idx = gate_row_idx + ulong(p.inter_dim);
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    if (valid_row) {
+        ulong row_w_bytes = ulong(p.hidden_dim >> 1);
+        ulong row_s_bytes = ulong(p.hidden_dim >> 4);
+        ulong exp_rows = ulong(p.inter_dim) * 2ul;
+        ulong gate_row_idx = ulong(exp_id) * exp_rows + ulong(inter_row) * 2ul;
+        ulong up_row_idx = gate_row_idx + 1ul;
 
-    const device bf16_t* x_row = X + ulong(tok) * p.hidden_dim;
-    float gate_val = nvfp4_simt_dot_row(
-        x_row,
-        reinterpret_cast<const device ushort*>(W13 + gate_row_idx * row_w_bytes),
-        WS13 + gate_row_idx * row_s_bytes,
-        p.hidden_dim,
-        lane
-    ) * outer_scale;
-    float up_val = nvfp4_simt_dot_row(
-        x_row,
-        reinterpret_cast<const device ushort*>(W13 + up_row_idx * row_w_bytes),
-        WS13 + up_row_idx * row_s_bytes,
-        p.hidden_dim,
-        lane
-    ) * outer_scale;
+        const device bf16_t* x_row = X + ulong(tok) * p.hidden_dim;
+        const device ushort* wg_row = reinterpret_cast<const device ushort*>(W13 + gate_row_idx * row_w_bytes);
+        const device uchar* sg_row = WS13 + gate_row_idx * row_s_bytes;
+        const device ushort* wu_row = reinterpret_cast<const device ushort*>(W13 + up_row_idx * row_w_bytes);
+        const device uchar* su_row = WS13 + up_row_idx * row_s_bytes;
 
-    if (lane == 0u) {
+        uint num_blocks = p.hidden_dim >> 4;
+        for (uint blk = h_lane; blk < num_blocks; blk += 16u) {
+            uint k0 = blk << 4;
+            float4 a0 = bf16x4_to_f32x4(x_row + k0);
+            float4 a1 = bf16x4_to_f32x4(x_row + k0 + 4u);
+            float4 a2 = bf16x4_to_f32x4(x_row + k0 + 8u);
+            float4 a3 = bf16x4_to_f32x4(x_row + k0 + 12u);
+
+            ushort4 wgp = *reinterpret_cast<const device ushort4*>(wg_row + (blk << 2));
+            float gdot = dot(a0, nvfp_decode_fp4_u16_f32(wgp.x))
+                       + dot(a1, nvfp_decode_fp4_u16_f32(wgp.y))
+                       + dot(a2, nvfp_decode_fp4_u16_f32(wgp.z))
+                       + dot(a3, nvfp_decode_fp4_u16_f32(wgp.w));
+            acc_g = fma(gdot, nvfp_e4m3_to_f32(sg_row[blk]), acc_g);
+
+            ushort4 wup = *reinterpret_cast<const device ushort4*>(wu_row + (blk << 2));
+            float udot = dot(a0, nvfp_decode_fp4_u16_f32(wup.x))
+                       + dot(a1, nvfp_decode_fp4_u16_f32(wup.y))
+                       + dot(a2, nvfp_decode_fp4_u16_f32(wup.z))
+                       + dot(a3, nvfp_decode_fp4_u16_f32(wup.w));
+            acc_u = fma(udot, nvfp_e4m3_to_f32(su_row[blk]), acc_u);
+        }
+    }
+    float gate_val = nvfp_sub16_sum(acc_g) * outer_scale;
+    float up_val = nvfp_sub16_sum(acc_u) * outer_scale;
+
+    if (valid_row && h_lane == 0u) {
         float act = nvfp_situ_f32(gate_val, p.gate_softcap) * nvfp_softcap_f32(up_val, p.up_softcap);
         Inter[ulong(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(act);
     }
@@ -382,29 +455,40 @@ kernel void nvfp4_moe_down_combine_f32(
 ) {
     uint out_row = tgid.x * 4u + sgitg;
     uint tok = tgid.y;
-    if (out_row >= p.hidden_dim || tok >= p.num_tokens) return;
+    if (tok >= p.num_tokens || out_row >= p.hidden_dim) return;
 
+    uint sub = lane >> 3;
+    uint sub_lane = lane & 7u;
     ulong row_w_bytes = ulong(p.inter_dim >> 1);
     ulong row_s_bytes = ulong(p.inter_dim >> 4);
-    float sum = 0.0f;
-    for (uint k = 0u; k < p.top_k; ++k) {
+    uint num_blocks = p.inter_dim >> 4;
+
+    float acc = 0.0f;
+    for (uint k = sub; k < p.top_k; k += 4u) {
         uint pair_idx = tok * p.top_k + k;
         uint exp_id = TopKIdx[pair_idx];
         if (exp_id >= p.num_experts) continue;
-        float rw = TopKW[pair_idx];
-        float outer_scale = Amax[exp_id] / p.outer_denom;
+        float rw_scale = (Amax[exp_id] / p.outer_denom) * TopKW[pair_idx];
         ulong w_row_idx = ulong(exp_id) * ulong(p.hidden_dim) + ulong(out_row);
-        float d = nvfp4_simt_dot_row(
-            Inter + ulong(pair_idx) * p.inter_dim,
-            reinterpret_cast<const device ushort*>(W2 + w_row_idx * row_w_bytes),
-            WS2 + w_row_idx * row_s_bytes,
-            p.inter_dim,
-            lane
-        );
-        sum = fma(d * outer_scale, rw, sum);
+        const device bf16_t* a_row = Inter + ulong(pair_idx) * p.inter_dim;
+        const device ushort* w_row = reinterpret_cast<const device ushort*>(W2 + w_row_idx * row_w_bytes);
+        const device uchar* s_row = WS2 + w_row_idx * row_s_bytes;
+        float k_acc = 0.0f;
+        for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
+            float sc = nvfp_e4m3_to_f32(s_row[blk]);
+            uint k0 = blk << 4;
+            ushort4 wp = *reinterpret_cast<const device ushort4*>(w_row + (blk << 2));
+            float bdot = dot(bf16x4_to_f32x4(a_row + k0),       nvfp_decode_fp4_u16_f32(wp.x))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 4u),  nvfp_decode_fp4_u16_f32(wp.y))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 8u),  nvfp_decode_fp4_u16_f32(wp.z))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 12u), nvfp_decode_fp4_u16_f32(wp.w));
+            k_acc = fma(bdot, sc, k_acc);
+        }
+        acc = fma(k_acc, rw_scale, acc);
     }
+    float total = simd_sum(acc);
     if (lane == 0u) {
-        Out[ulong(tok) * p.hidden_dim + out_row] = sum;
+        Out[ulong(tok) * p.hidden_dim + out_row] = total;
     }
 }
 
@@ -419,43 +503,81 @@ kernel void mxfp8_moe_gate_up_situ_bf16(
     uint sgitg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint inter_row = tgid.x * 4u + sgitg;
+    uint sub = lane >> 3;
+    uint sub_lane = lane & 7u;
+    uint inter_row = tgid.x * 16u + sgitg * 4u + sub;
     uint pair_idx = tgid.y;
     uint total_pairs = p.num_tokens * p.top_k;
-    if (inter_row >= p.inter_dim || pair_idx >= total_pairs) return;
+    if (pair_idx >= total_pairs) return;
+    bool valid_row = inter_row < p.inter_dim;
 
     uint tok = pair_idx / p.top_k;
     uint exp_id = TopKIdx[pair_idx];
     if (exp_id >= p.num_experts) {
-        if (lane == 0u) {
+        if (valid_row && sub_lane == 0u) {
             Inter[ulong(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(0.0f);
         }
         return;
     }
 
-    ulong row_w_bytes = ulong(p.hidden_dim);
-    ulong row_s_bytes = ulong(p.hidden_dim >> 5);
-    ulong exp_rows = ulong(p.inter_dim) * 2ul;
-    ulong gate_row_idx = ulong(exp_id) * exp_rows + ulong(inter_row);
-    ulong up_row_idx = gate_row_idx + ulong(p.inter_dim);
+    float acc_g = 0.0f;
+    float acc_u = 0.0f;
+    if (valid_row) {
+        ulong row_w_bytes = ulong(p.hidden_dim);
+        ulong row_s_bytes = ulong(p.hidden_dim >> 5);
+        ulong exp_rows = ulong(p.inter_dim) * 2ul;
+        ulong gate_row_idx = ulong(exp_id) * exp_rows + ulong(inter_row) * 2ul;
+        ulong up_row_idx = gate_row_idx + 1ul;
 
-    const device bf16_t* x_row = X + ulong(tok) * p.hidden_dim;
-    float gate_val = mxfp8_simt_dot_row(
-        x_row,
-        reinterpret_cast<const device uint*>(W13 + gate_row_idx * row_w_bytes),
-        WS13 + gate_row_idx * row_s_bytes,
-        p.hidden_dim,
-        lane
-    );
-    float up_val = mxfp8_simt_dot_row(
-        x_row,
-        reinterpret_cast<const device uint*>(W13 + up_row_idx * row_w_bytes),
-        WS13 + up_row_idx * row_s_bytes,
-        p.hidden_dim,
-        lane
-    );
+        const device bf16_t* x_row = X + ulong(tok) * p.hidden_dim;
+        const device uint* wg_row = reinterpret_cast<const device uint*>(W13 + gate_row_idx * row_w_bytes);
+        const device uchar* sg_row = WS13 + gate_row_idx * row_s_bytes;
+        const device uint* wu_row = reinterpret_cast<const device uint*>(W13 + up_row_idx * row_w_bytes);
+        const device uchar* su_row = WS13 + up_row_idx * row_s_bytes;
 
-    if (lane == 0u) {
+        uint num_blocks = p.hidden_dim >> 5;
+        for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
+            uint k0 = blk << 5;
+            float4 a0 = bf16x4_to_f32x4(x_row + k0);
+            float4 a1 = bf16x4_to_f32x4(x_row + k0 + 4u);
+            float4 a2 = bf16x4_to_f32x4(x_row + k0 + 8u);
+            float4 a3 = bf16x4_to_f32x4(x_row + k0 + 12u);
+            float4 a4 = bf16x4_to_f32x4(x_row + k0 + 16u);
+            float4 a5 = bf16x4_to_f32x4(x_row + k0 + 20u);
+            float4 a6 = bf16x4_to_f32x4(x_row + k0 + 24u);
+            float4 a7 = bf16x4_to_f32x4(x_row + k0 + 28u);
+
+            float sg = nvfp_ue8m0_to_float(sg_row[blk]);
+            uint4 wg0 = *reinterpret_cast<const device uint4*>(wg_row + (blk << 3));
+            uint4 wg1 = *reinterpret_cast<const device uint4*>(wg_row + (blk << 3) + 4u);
+            float gdot = dot(a0, nvfp_decode_fp8_u32_f32(wg0.x))
+                       + dot(a1, nvfp_decode_fp8_u32_f32(wg0.y))
+                       + dot(a2, nvfp_decode_fp8_u32_f32(wg0.z))
+                       + dot(a3, nvfp_decode_fp8_u32_f32(wg0.w))
+                       + dot(a4, nvfp_decode_fp8_u32_f32(wg1.x))
+                       + dot(a5, nvfp_decode_fp8_u32_f32(wg1.y))
+                       + dot(a6, nvfp_decode_fp8_u32_f32(wg1.z))
+                       + dot(a7, nvfp_decode_fp8_u32_f32(wg1.w));
+            acc_g = fma(gdot, sg, acc_g);
+
+            float su = nvfp_ue8m0_to_float(su_row[blk]);
+            uint4 wu0 = *reinterpret_cast<const device uint4*>(wu_row + (blk << 3));
+            uint4 wu1 = *reinterpret_cast<const device uint4*>(wu_row + (blk << 3) + 4u);
+            float udot = dot(a0, nvfp_decode_fp8_u32_f32(wu0.x))
+                       + dot(a1, nvfp_decode_fp8_u32_f32(wu0.y))
+                       + dot(a2, nvfp_decode_fp8_u32_f32(wu0.z))
+                       + dot(a3, nvfp_decode_fp8_u32_f32(wu0.w))
+                       + dot(a4, nvfp_decode_fp8_u32_f32(wu1.x))
+                       + dot(a5, nvfp_decode_fp8_u32_f32(wu1.y))
+                       + dot(a6, nvfp_decode_fp8_u32_f32(wu1.z))
+                       + dot(a7, nvfp_decode_fp8_u32_f32(wu1.w));
+            acc_u = fma(udot, su, acc_u);
+        }
+    }
+    float gate_val = nvfp_sub8_sum(acc_g);
+    float up_val = nvfp_sub8_sum(acc_u);
+
+    if (valid_row && sub_lane == 0u) {
         float act = nvfp_situ_f32(gate_val, p.gate_softcap) * nvfp_softcap_f32(up_val, p.up_softcap);
         Inter[ulong(pair_idx) * p.inter_dim + inter_row] = f32_to_bf16(act);
     }
@@ -475,28 +597,45 @@ kernel void mxfp8_moe_down_combine_f32(
 ) {
     uint out_row = tgid.x * 4u + sgitg;
     uint tok = tgid.y;
-    if (out_row >= p.hidden_dim || tok >= p.num_tokens) return;
+    if (tok >= p.num_tokens || out_row >= p.hidden_dim) return;
 
+    uint sub = lane >> 3;
+    uint sub_lane = lane & 7u;
     ulong row_w_bytes = ulong(p.inter_dim);
     ulong row_s_bytes = ulong(p.inter_dim >> 5);
-    float sum = 0.0f;
-    for (uint k = 0u; k < p.top_k; ++k) {
+    uint num_blocks = p.inter_dim >> 5;
+
+    float acc = 0.0f;
+    for (uint k = sub; k < p.top_k; k += 4u) {
         uint pair_idx = tok * p.top_k + k;
         uint exp_id = TopKIdx[pair_idx];
         if (exp_id >= p.num_experts) continue;
         float rw = TopKW[pair_idx];
         ulong w_row_idx = ulong(exp_id) * ulong(p.hidden_dim) + ulong(out_row);
-        float d = mxfp8_simt_dot_row(
-            Inter + ulong(pair_idx) * p.inter_dim,
-            reinterpret_cast<const device uint*>(W2 + w_row_idx * row_w_bytes),
-            WS2 + w_row_idx * row_s_bytes,
-            p.inter_dim,
-            lane
-        );
-        sum = fma(d, rw, sum);
+        const device bf16_t* a_row = Inter + ulong(pair_idx) * p.inter_dim;
+        const device uint* w_row = reinterpret_cast<const device uint*>(W2 + w_row_idx * row_w_bytes);
+        const device uchar* s_row = WS2 + w_row_idx * row_s_bytes;
+        float k_acc = 0.0f;
+        for (uint blk = sub_lane; blk < num_blocks; blk += 8u) {
+            float sc = nvfp_ue8m0_to_float(s_row[blk]);
+            uint k0 = blk << 5;
+            uint4 wp0 = *reinterpret_cast<const device uint4*>(w_row + (blk << 3));
+            uint4 wp1 = *reinterpret_cast<const device uint4*>(w_row + (blk << 3) + 4u);
+            float bdot = dot(bf16x4_to_f32x4(a_row + k0),       nvfp_decode_fp8_u32_f32(wp0.x))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 4u),  nvfp_decode_fp8_u32_f32(wp0.y))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 8u),  nvfp_decode_fp8_u32_f32(wp0.z))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 12u), nvfp_decode_fp8_u32_f32(wp0.w))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 16u), nvfp_decode_fp8_u32_f32(wp1.x))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 20u), nvfp_decode_fp8_u32_f32(wp1.y))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 24u), nvfp_decode_fp8_u32_f32(wp1.z))
+                       + dot(bf16x4_to_f32x4(a_row + k0 + 28u), nvfp_decode_fp8_u32_f32(wp1.w));
+            k_acc = fma(bdot, sc, k_acc);
+        }
+        acc = fma(k_acc, rw, acc);
     }
+    float total = simd_sum(acc);
     if (lane == 0u) {
-        Out[ulong(tok) * p.hidden_dim + out_row] = sum;
+        Out[ulong(tok) * p.hidden_dim + out_row] = total;
     }
 }
 

@@ -61,8 +61,9 @@ pub use mtp::{
     save_synthetic_mtp_safetensors, verify_and_commit_speculative_step,
 };
 pub use protocol::{
-    CTRL_IM_END, CTRL_IM_START, CTRL_IMAGE, CTRL_TEXT, CTRL_THINKING, CTRL_TOOL_CALL,
-    CTRL_TOOL_RESULT, ChannelParser, ChatMessage, ChatRole, FinishReason, GenerationOptions,
+    CTRL_END_MESSAGE, CTRL_END_SAMPLING, CTRL_IMAGE, CTRL_IMAGE_TAG, CTRL_MSG_MODEL,
+    CTRL_MSG_SYSTEM, CTRL_MSG_TOOL, CTRL_MSG_USER, CTRL_TEXT, CTRL_THINKING, CTRL_TOOL_CALL,
+    CTRL_XML, ChannelParser, ChatMessage, ChatRole, FinishReason, GenerationOptions,
     GenerationResult, MAX_CHAT_MESSAGES, MAX_STOP_BYTES, MAX_STOP_SEQUENCES, MAX_TOOLS,
     NgramLoopBreaker, ParserChannel, ReasoningEffort, StopSequenceFilter, StreamDelta,
     ToolCallRecord, ToolDefinition, is_valid_tool_name, render_chat_prompt,
