@@ -445,6 +445,45 @@ fn test_should_return_none_on_metal2_and_load_on_metal3_and_metal4() -> Result<(
 fn test_should_match_fp64_for_gemm_nt_nn_tn_on_metal4_and_metal3() -> Result<()> {
     let (dev4, ops4) = load_default()?;
     run_gemm_parity_suite(&dev4, &ops4)?;
+    // Explicitly exercise Metal 4 NAX Split-K TN (`dW` LoRA shapes: small M*N, large K >= 1024)
+    // for both `beta=0.0` (zero-then-atomic-add) and `beta=1.0` (direct accumulation).
+    for (m, k, n, beta) in [(64usize, 2048usize, 32usize, 1.0_f32), (32, 2048, 48, 0.0)] {
+        let a_t = pseudo_bf16(k * m, (m * 31 + k) as u64, 0.25);
+        let b = pseudo_bf16(k * n, (n * 37 + k) as u64, 0.25);
+        let c0 = pseudo_f32(m * n, 303, 0.4);
+        let at_buf = upload_bf16(&dev4, &a_t)?;
+        let b_buf = upload_bf16(&dev4, &b)?;
+        let c_buf = upload_f32(&dev4, &c0)?;
+        let mut cmd = dev4.begin_batch()?;
+        ops4.gemm_tn_bf16_to_f32(
+            &mut cmd,
+            at_buf.view(),
+            b_buf.view(),
+            c_buf.view(),
+            m,
+            k,
+            n,
+            0.5,
+            beta,
+        )?;
+        cmd.commit_and_wait()?;
+        let got = download_f32(&c_buf, m * n)?;
+        let mut exp = vec![0.0_f32; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0_f64;
+                for kk in 0..k {
+                    acc += f64::from(a_t[kk * m + i].to_f32()) * f64::from(b[kk * n + j].to_f32());
+                }
+                exp[i * n + j] = (0.5 * acc + f64::from(beta) * f64::from(c0[i * n + j])) as f32;
+            }
+        }
+        let r = rel_l2_err(&got, &exp);
+        assert!(
+            r < 5e-3,
+            "gemm_tn_f32 splitk ({m},{k},{n},beta={beta}) rel_l2={r}"
+        );
+    }
     let (dev3, ops3) = load_metal3()?;
     run_gemm_parity_suite(&dev3, &ops3)?;
     Ok(())

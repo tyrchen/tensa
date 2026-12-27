@@ -255,6 +255,8 @@ pub struct SharedVisionBf16TrainOps<B: Backend> {
     pub(super) gemm_nn_tiled: Option<B::Kernel>,
     pub(super) gemm_tn_f32_nax: Option<B::Kernel>,
     pub(super) gemm_tn_f32_nax_bm64: Option<B::Kernel>,
+    pub(super) gemm_tn_f32_nax_splitk: Option<B::Kernel>,
+    pub(super) gemm_tn_f32_nax_bm64_splitk: Option<B::Kernel>,
     pub(super) gemm_tn_f32_tiled: Option<B::Kernel>,
     im2col_vec8: B::Kernel,
     im2col_scalar: B::Kernel,
@@ -410,6 +412,8 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             gemm_nn_tiled: opt_metal3("vbf16_gemm_nn_tiled"),
             gemm_tn_f32_nax: opt_metal_nax("vbf16_gemm_tn_f32_nax"),
             gemm_tn_f32_nax_bm64: opt_metal_nax("vbf16_gemm_tn_f32_nax_bm64"),
+            gemm_tn_f32_nax_splitk: opt_metal_nax("vbf16_gemm_tn_f32_nax_splitk"),
+            gemm_tn_f32_nax_bm64_splitk: opt_metal_nax("vbf16_gemm_tn_f32_nax_bm64_splitk"),
             gemm_tn_f32_tiled: opt_metal3("vbf16_gemm_tn_f32_tiled"),
             im2col_vec8: lib.kernel("vbf16_im2col_nhwc_vec8")?,
             im2col_scalar: lib.kernel("vbf16_im2col_nhwc_scalar")?,
@@ -512,7 +516,7 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
         }
     }
 
-    fn zero_f32<E: KernelEncoder<B>>(
+    pub(super) fn zero_f32<E: KernelEncoder<B>>(
         &self,
         enc: &mut E,
         buf: B::View<'_>,

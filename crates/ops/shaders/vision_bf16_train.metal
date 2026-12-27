@@ -83,6 +83,13 @@ inline float vbf16_act_deriv(float x, uint act_mode) {
 }
 
 inline void vbf16_atomic_add_f32(device atomic_uint* addr, float val) {
+#if defined(__METAL_VERSION__) && __METAL_VERSION__ >= 300
+    atomic_fetch_add_explicit(
+        reinterpret_cast<device atomic_float*>(addr),
+        val,
+        memory_order_relaxed
+    );
+#else
     uint old_bits = atomic_load_explicit(addr, memory_order_relaxed);
     while (true) {
         float next_val = as_type<float>(old_bits) + val;
@@ -92,6 +99,7 @@ inline void vbf16_atomic_add_f32(device atomic_uint* addr, float val) {
             break;
         }
     }
+#endif
 }
 
 inline void vbf16_tg_atomic_add_f32(threadgroup atomic_uint* addr, float val) {
@@ -997,6 +1005,85 @@ kernel void vbf16_gemm_tn_f32_nax_bm64(
     uint2 tgid [[threadgroup_position_in_grid]]
 ) {
     vbf16_gemm_tn_f32_nax_impl<64u, 64u, 64u>(a, b, c, p, tgid);
+}
+
+template <uint BM, uint BN, uint BK>
+inline void vbf16_gemm_tn_f32_nax_splitk_impl(
+    device const bfloat* a,
+    device const bfloat* b,
+    device atomic_uint* c,
+    constant Vbf16GemmParams& p,
+    uint3 tgid
+) {
+    uint row0 = tgid.y * BM;
+    uint col0 = tgid.x * BN;
+    if (row0 >= p.m || col0 >= p.n) return;
+
+    uint split_k = max(p._pad0, 1u);
+    uint k_blocks_total = (p.k + BK - 1u) / BK;
+    uint k_blocks_per_split = (k_blocks_total + split_k - 1u) / split_k;
+    uint k_start = tgid.z * k_blocks_per_split * BK;
+    if (k_start >= p.k) return;
+    uint k_end = min(p.k, k_start + k_blocks_per_split * BK);
+
+    int m_rem = int(min(BM, p.m - row0));
+    int n_rem = int(min(BN, p.n - col0));
+
+    using DevBf16Tensor = metal::tensor<device bfloat, dextents<int, 2>, tensor_inline>;
+    constexpr auto desc = matmul2d_descriptor(
+        int(BM), int(BN), int(BK),
+        true,  // A is [K, M] -> transposed to [M, K]
+        false, // B is [K, N]
+        true,
+        matmul2d_descriptor::mode::multiply_accumulate
+    );
+    matmul2d<desc, execution_simdgroups<4>> mm;
+    auto cT = mm.template get_destination_cooperative_tensor<DevBf16Tensor, DevBf16Tensor, float>();
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) cT[i] = 0.0f;
+    }
+
+    device bfloat* a_base = const_cast<device bfloat*>(a) + size_t(row0);
+    device bfloat* b_base = const_cast<device bfloat*>(b) + size_t(col0);
+    for (uint k0 = k_start; k0 < k_end; k0 += BK) {
+        int k_rem = int(min(BK, k_end - k0));
+        auto tA = DevBf16Tensor(a_base + size_t(k0) * size_t(p.m), dextents<int, 2>(m_rem, k_rem), array<int, 2>{1, int(p.m)});
+        auto tB = DevBf16Tensor(b_base + size_t(k0) * size_t(p.n), dextents<int, 2>(n_rem, k_rem), array<int, 2>{1, int(p.n)});
+        mm.run(tA, tB, cT);
+    }
+
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < cT.get_capacity(); ++i) {
+        if (cT.is_valid_element(i)) {
+            auto coord = cT.get_multidimensional_index(i);
+            uint gm = row0 + uint(coord[1]);
+            uint gn = col0 + uint(coord[0]);
+            if (gm < p.m && gn < p.n) {
+                vbf16_atomic_add_f32(c + size_t(gm) * size_t(p.n) + size_t(gn), p.alpha * cT[i]);
+            }
+        }
+    }
+}
+
+kernel void vbf16_gemm_tn_f32_nax_splitk(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device atomic_uint* c [[buffer(2)]],
+    constant Vbf16GemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    vbf16_gemm_tn_f32_nax_splitk_impl<32u, 64u, 64u>(a, b, c, p, tgid);
+}
+
+kernel void vbf16_gemm_tn_f32_nax_bm64_splitk(
+    device const bfloat* a [[buffer(0)]],
+    device const bfloat* b [[buffer(1)]],
+    device atomic_uint* c [[buffer(2)]],
+    constant Vbf16GemmParams& p [[buffer(3)]],
+    uint3 tgid [[threadgroup_position_in_grid]]
+) {
+    vbf16_gemm_tn_f32_nax_splitk_impl<64u, 64u, 64u>(a, b, c, p, tgid);
 }
 #endif // __METAL_VERSION__ >= 400
 
