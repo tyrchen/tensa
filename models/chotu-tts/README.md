@@ -45,27 +45,16 @@ cargo run --release -p tensa-chotu-tts -- train \
   --out-dir runs/s2
 
 # Stage 3: end-to-end predictor + vocoder with HiFi-GAN MPD/MRD, Multi-Res STFT/Mel, WeSpeaker WSS
+# Note: keep `--w-pred 1.0 --lr-voc-mult 0.25 --detach-lf0 true` to anchor tonal F0 and consonant
+# intelligibility against GAN drift.
 cargo run --release -p tensa-chotu-tts -- train \
   --lance chotu_v03_bilingual.lance \
   --stage 3 --steps 12000 --batch-size 8 --crop-frames 64 --num-speakers 14 \
   --lr 1e-4 --lr-voc-mult 0.25 --lr-d 2e-4 --detach-lf0 true --unfreeze-all true \
-  --balanced-lang true \
   --init-weights runs/s2/checkpoints/v03_s2_latest.safetensors \
   --wespeaker wespeaker_resnet34.safetensors \
   --utmos utmos22_strong.safetensors \
   --out-dir runs/s3
-
-# Optional Stage 3b polish: relax L1 predictor anchor (`--w-pred 0.35`) and raise vocoder LR
-# (`--lr-voc-mult 0.6`) so GAN + Mel + Spec + WeSpeaker sharpen consonants and the 32-dim latent
-cargo run --release -p tensa-chotu-tts -- train \
-  --lance chotu_v03_bilingual.lance \
-  --stage 3 --steps 12000 --batch-size 8 --crop-frames 64 --num-speakers 14 \
-  --lr 8e-5 --lr-voc-mult 0.6 --w-pred 0.35 --w-mel 20.0 --w-spec 1.5 --w-wss 2.5 \
-  --detach-lf0 true --unfreeze-all true --balanced-lang true \
-  --init-weights runs/s3/checkpoints/v03_s3_latest.safetensors \
-  --wespeaker wespeaker_resnet34.safetensors \
-  --utmos utmos22_strong.safetensors \
-  --out-dir runs/s3b
 ```
 
 ## Verified Parity & Drop-In Export
