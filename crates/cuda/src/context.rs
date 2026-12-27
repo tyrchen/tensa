@@ -262,11 +262,10 @@ impl CudaContext {
             attr(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED)
                 .is_ok_and(|v| v != 0);
         if async_mem_pool {
-            // Retain up to min(total_mem / 8, 8 GiB) in CUDA's stream-ordered pool across
-            // `cuStreamSynchronize` so per-request KV caches and prefill scratch allocate/free
-            // in sub-microseconds without OS/driver sync stalls. `with_autoreleasepool` trims
-            // the pool back to 0 on model unload.
-            let threshold: u64 = ((total_mem / 8) as u64).min(8_u64 * 1024 * 1024 * 1024);
+            // Retain pooled device memory across `cuStreamSynchronize` (`u64::MAX`, NVIDIA's
+            // recommended setting for training loops; the driver still automatically reclaims on
+            // memory pressure, and `with_autoreleasepool` trims the pool back to 0 on unload).
+            let threshold: u64 = u64::MAX;
             // SAFETY: `ctx` is bound and its device supports default memory pools.
             #[allow(unsafe_code)]
             unsafe {

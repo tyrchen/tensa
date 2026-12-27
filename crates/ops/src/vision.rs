@@ -274,6 +274,7 @@ pub struct SharedVisionOps<B: Backend> {
     pub(crate) im2col_nchw_f32_to_bf16: B::Kernel,
     pub(crate) im2col_nchw_tiled_f32_to_bf16: Option<B::Kernel>,
     deform_im2col_3x3_f32: B::Kernel,
+    deform_im2col_3x3_tiled_f32: Option<B::Kernel>,
     pub(crate) deform_im2col_3x3_f32_to_bf16: B::Kernel,
     nhwc_to_nchw_f32: B::Kernel,
     nhwc_to_nchw_tiled_f32: Option<B::Kernel>,
@@ -306,6 +307,11 @@ pub struct SharedVisionOps<B: Backend> {
     mha_sdpa_fa2_d32_nax_f32: Option<B::Kernel>,
     mha_sdpa_fa2_d64_nax_f32: Option<B::Kernel>,
     mha_sdpa_fa2_d128_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d256_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d32_lse_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d64_lse_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d128_lse_nax_f32: Option<B::Kernel>,
+    mha_sdpa_fa2_d256_lse_nax_f32: Option<B::Kernel>,
     pub(crate) conv2d_implicit_nax_bf16: Option<B::Kernel>,
     pub(crate) conv2d_implicit_nax_bf16_bn32: Option<B::Kernel>,
     pub(crate) conv2d_implicit_nhwc_nax_bf16: Option<B::Kernel>,
@@ -349,6 +355,24 @@ impl<B: Backend> SharedVisionOps<B> {
             .flatten();
         let mha_sdpa_fa2_d128_nax_f32 = (is_cuda && has_nax)
             .then(|| lib.kernel("mha_sdpa_fa2_d128_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d256_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d256_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d32_lse_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d32_lse_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d64_lse_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d64_lse_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d128_lse_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d128_lse_nax_f32").ok())
+            .flatten();
+        let mha_sdpa_fa2_d256_lse_nax_f32 = (is_cuda && has_nax)
+            .then(|| lib.kernel("mha_sdpa_fa2_d256_lse_nax_f32").ok())
+            .flatten();
+        let deform_im2col_3x3_tiled_f32 = is_cuda
+            .then(|| lib.kernel("deform_im2col_3x3_tiled_f32").ok())
             .flatten();
         let im2col_nchw_3x3_s1_tiled_f32 = is_cuda
             .then(|| lib.kernel("im2col_nchw_3x3_s1_tiled_f32").ok())
@@ -405,6 +429,7 @@ impl<B: Backend> SharedVisionOps<B> {
             im2col_nchw_f32_to_bf16: lib.kernel("im2col_nchw_f32_to_bf16")?,
             im2col_nchw_tiled_f32_to_bf16,
             deform_im2col_3x3_f32: lib.kernel("deform_im2col_3x3_f32")?,
+            deform_im2col_3x3_tiled_f32,
             deform_im2col_3x3_f32_to_bf16: lib.kernel("deform_im2col_3x3_f32_to_bf16")?,
             nhwc_to_nchw_f32: lib.kernel("nhwc_to_nchw_f32")?,
             nhwc_to_nchw_tiled_f32,
@@ -438,6 +463,11 @@ impl<B: Backend> SharedVisionOps<B> {
             mha_sdpa_fa2_d32_nax_f32,
             mha_sdpa_fa2_d64_nax_f32,
             mha_sdpa_fa2_d128_nax_f32,
+            mha_sdpa_fa2_d256_nax_f32,
+            mha_sdpa_fa2_d32_lse_nax_f32,
+            mha_sdpa_fa2_d64_lse_nax_f32,
+            mha_sdpa_fa2_d128_lse_nax_f32,
+            mha_sdpa_fa2_d256_lse_nax_f32,
             conv2d_implicit_nax_bf16,
             conv2d_implicit_nax_bf16_bn32,
             conv2d_implicit_nhwc_nax_bf16,
@@ -679,6 +709,16 @@ impl<B: Backend> SharedVisionOps<B> {
             h: h as u32,
             w: w as u32,
         };
+        if let Some(tiled) = &self.deform_im2col_3x3_tiled_f32 {
+            let hw = h * w;
+            enc.set_kernel(tiled)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, offset)?;
+            enc.set_buffer(2, col)?;
+            enc.set_bytes(3, &params)?;
+            return enc
+                .dispatch_threadgroups((hw.div_ceil(32), c_in.div_ceil(8), batch), (32, 8, 1));
+        }
         enc.set_kernel(&self.deform_im2col_3x3_f32)?;
         enc.set_buffer(0, x)?;
         enc.set_buffer(1, offset)?;
@@ -1337,6 +1377,20 @@ impl<B: Backend> SharedVisionOps<B> {
                     (128, 1, 1),
                 );
             }
+            if head_dim <= 256
+                && let Some(d256) = &self.mha_sdpa_fa2_d256_nax_f32
+            {
+                enc.set_kernel(d256)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, out)?;
+                enc.set_bytes(4, &params)?;
+                return enc.dispatch_threadgroups(
+                    (1, q_len.div_ceil(64), batch * num_heads),
+                    (128, 1, 1),
+                );
+            }
         }
         if let Some(nax_k) = &self.mha_sdpa_fa2_nax_f32
             && ((self.is_cuda && head_dim >= 16) || (head_dim >= 64 && head_dim.is_multiple_of(64)))
@@ -1384,6 +1438,75 @@ impl<B: Backend> SharedVisionOps<B> {
         enc.set_buffer(3, out)?;
         enc.set_bytes(4, &params)?;
         enc.dispatch_threadgroups((q_len, batch * num_heads, 1), (32, 1, 1))
+    }
+
+    /// Multi-head scaled dot-product attention that also records per-query `lse[B*H, q_len]` on
+    /// backends whose FlashAttention-2 forward kernel supports fused LSE output (CUDA SM80+ for
+    /// `head_dim <= 256`). Returns `Ok(true)` if `lse_out` was populated (so callers can pass
+    /// `has_lse = true` to [`crate::SharedVisionTrainOps::mha_sdpa_bwd_opt_lse_f32`] to skip Pass
+    /// 1 of backward), or `Ok(false)` if it fell back to [`Self::mha_sdpa_f32`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `head_dim == 0` or `head_dim > 512`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mha_sdpa_fwd_lse_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q: B::View<'_>,
+        k: B::View<'_>,
+        v: B::View<'_>,
+        out: B::View<'_>,
+        lse_out: B::View<'_>,
+        batch: usize,
+        num_heads: usize,
+        q_len: usize,
+        k_len: usize,
+        head_dim: usize,
+        scale: f32,
+    ) -> Result<bool> {
+        if head_dim == 0 || head_dim > 512 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "mha_sdpa_fwd_lse_f32",
+                reason: format!("head_dim must be in 1..=512 (got {head_dim})"),
+            });
+        }
+        let params = MhaSdpaParams {
+            batch: batch as u32,
+            num_heads: num_heads as u32,
+            q_len: q_len as u32,
+            k_len: k_len as u32,
+            head_dim: head_dim as u32,
+            scale,
+        };
+        if self.is_cuda && (q_len >= 16 || k_len >= 64) {
+            let kernel = if head_dim <= 32 {
+                self.mha_sdpa_fa2_d32_lse_nax_f32.as_ref()
+            } else if head_dim <= 64 {
+                self.mha_sdpa_fa2_d64_lse_nax_f32.as_ref()
+            } else if head_dim <= 128 {
+                self.mha_sdpa_fa2_d128_lse_nax_f32.as_ref()
+            } else if head_dim <= 256 {
+                self.mha_sdpa_fa2_d256_lse_nax_f32.as_ref()
+            } else {
+                None
+            };
+            if let Some(kern) = kernel {
+                enc.set_kernel(kern)?;
+                enc.set_buffer(0, q)?;
+                enc.set_buffer(1, k)?;
+                enc.set_buffer(2, v)?;
+                enc.set_buffer(3, out)?;
+                enc.set_buffer(4, lse_out)?;
+                enc.set_bytes(5, &params)?;
+                enc.dispatch_threadgroups((1, q_len.div_ceil(64), batch * num_heads), (128, 1, 1))?;
+                return Ok(true);
+            }
+        }
+        self.mha_sdpa_f32(
+            enc, q, k, v, out, batch, num_heads, q_len, k_len, head_dim, scale,
+        )?;
+        Ok(false)
     }
 }
 

@@ -7,12 +7,21 @@
 //! satisfies every barrier the caller places.
 
 use std::{
+    collections::HashMap,
     ffi::c_void,
     fmt,
     ops::Range,
     ptr,
-    sync::{Arc, Mutex, PoisonError},
+    sync::{Arc, Mutex, OnceLock, PoisonError},
 };
+
+fn profile_kernels_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TENSA_CUDA_PROFILE_KERNELS")
+            .is_ok_and(|v| v != "0" && !v.eq_ignore_ascii_case("false") && !v.is_empty())
+    })
+}
 
 use cudarc::driver::{CudaEvent, CudaModule, CudaStream, result, sys};
 use tensa_core::{
@@ -79,6 +88,8 @@ pub(crate) struct BatchStorage {
     /// Word offset of each kernel parameter, indexed by `Launch::params`.
     param_offsets: Vec<usize>,
     launches: Vec<Launch>,
+    /// Optional per-launch kernel names recorded only when `TENSA_CUDA_PROFILE_KERNELS=1`.
+    launch_names: Vec<Arc<str>>,
     /// Interleaved `cuBLASLt` GEMM operations ordered by `launch_index`.
     cublaslt_ops: Vec<RecordedCublasLt>,
     /// Ordered DAG synchronization events `(launch_index, event)` (barriers and parallel
@@ -94,6 +105,7 @@ impl BatchStorage {
             args: Vec::with_capacity(16_384),
             param_offsets: Vec::with_capacity(8_192),
             launches: Vec::with_capacity(640),
+            launch_names: Vec::new(),
             cublaslt_ops: Vec::with_capacity(64),
             dag_events: Vec::with_capacity(768),
         }
@@ -105,6 +117,7 @@ impl BatchStorage {
         self.args.clear();
         self.param_offsets.clear();
         self.launches.clear();
+        self.launch_names.clear();
         self.cublaslt_ops.clear();
         self.dag_events.clear();
     }
@@ -151,6 +164,7 @@ pub struct CommandBatch {
     retain: bool,
     concurrent: bool,
     kernel: Option<sys::CUfunction>,
+    kernel_name: Option<Arc<str>>,
     storage: BatchStorage,
     /// Primary CUDA module referenced by recorded launches (retained once per batch).
     module: Option<Arc<CudaModule>>,
@@ -213,6 +227,7 @@ impl CommandBatch {
             retain: !opts.caller_keeps_alive,
             concurrent: opts.concurrent,
             kernel: None,
+            kernel_name: None,
             storage,
             module: None,
             extra_modules: Vec::new(),
@@ -334,6 +349,13 @@ impl CommandBatch {
                     block,
                     params,
                 });
+                if profile_kernels_enabled() {
+                    let name = self
+                        .kernel_name
+                        .clone()
+                        .unwrap_or_else(|| Arc::from("<unknown>"));
+                    s.launch_names.push(name);
+                }
                 y0 += gy;
             }
             z0 += gz;
@@ -352,7 +374,8 @@ impl CommandBatch {
             .bind_to_thread()
             .map_err(|err| BackendError::Execution(format!("cuCtxSetCurrent failed: {err}")))?;
         let stream = self.stream.cu_stream();
-        if self.storage.cublaslt_ops.is_empty() {
+        let prof = profile_kernels_enabled();
+        if !prof && self.storage.cublaslt_ops.is_empty() {
             let mut recorded = Recorded {
                 launches: &self.storage.launches,
                 param_offsets: &self.storage.param_offsets,
@@ -373,34 +396,74 @@ impl CommandBatch {
         let mut stack_params = [ptr::null_mut::<c_void>(); 32];
         let mut heap_params: Vec<*mut c_void> = Vec::new();
         let mut blas_cursor = 0_usize;
+        let mut prof_stats: HashMap<String, (usize, f64)> = HashMap::new();
+        let mut ev_start: sys::CUevent = ptr::null_mut();
+        let mut ev_end: sys::CUevent = ptr::null_mut();
+        if prof {
+            #[allow(unsafe_code)]
+            unsafe {
+                let _ = sys::cuEventCreate(&raw mut ev_start, 0);
+                let _ = sys::cuEventCreate(&raw mut ev_end, 0);
+            }
+        }
 
-        let mut flush_blas_at = |target_idx: usize| -> Result<()> {
+        let mut flush_blas_at = |target_idx: usize,
+                                 prof_stats: &mut HashMap<String, (usize, f64)>|
+         -> Result<()> {
             while blas_cursor < self.storage.cublaslt_ops.len()
                 && self.storage.cublaslt_ops[blas_cursor].launch_index == target_idx
             {
                 let op = self.storage.cublaslt_ops[blas_cursor];
                 blas_cursor += 1;
-                let mut guard = self.cublaslt.lock().map_err(|_| {
-                    BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
-                })?;
-                let handle = guard.as_mut().ok_or_else(|| {
-                    BackendError::Execution("cublasLt handle unavailable at submit".to_owned())
-                })?;
-                handle.gemm_general(
-                    &self.stream,
-                    op.a_ptr,
-                    op.b_ptr,
-                    op.bias_ptr,
-                    op.c_ptr,
-                    op.desc,
-                    self.allow_tf32,
-                )?;
+                if prof {
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = sys::cuEventRecord(ev_start, stream);
+                    }
+                }
+                {
+                    let mut guard = self.cublaslt.lock().map_err(|_| {
+                        BackendError::Execution("cublasLt handle mutex poisoned".to_owned())
+                    })?;
+                    let handle = guard.as_mut().ok_or_else(|| {
+                        BackendError::Execution("cublasLt handle unavailable at submit".to_owned())
+                    })?;
+                    handle.gemm_general(
+                        &self.stream,
+                        op.a_ptr,
+                        op.b_ptr,
+                        op.bias_ptr,
+                        op.c_ptr,
+                        op.desc,
+                        self.allow_tf32,
+                    )?;
+                }
+                if prof {
+                    let mut ms: f32 = 0.0;
+                    #[allow(unsafe_code)]
+                    unsafe {
+                        let _ = sys::cuEventRecord(ev_end, stream);
+                        let _ = sys::cuEventSynchronize(ev_end);
+                        let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
+                    }
+                    let key = format!(
+                        "cublasLt({:?},m={},n={},k={},b={:.0})",
+                        op.desc.layout, op.desc.m, op.desc.n, op.desc.k, op.desc.beta
+                    );
+                    let e = prof_stats.entry(key).or_insert((0, 0.0));
+                    e.0 += 1;
+                    e.1 += f64::from(ms);
+                    let sum_key = format!("cublasLt_ALL({:?})", op.desc.layout);
+                    let se = prof_stats.entry(sum_key).or_insert((0, 0.0));
+                    se.0 += 1;
+                    se.1 += f64::from(ms);
+                }
             }
             Ok(())
         };
 
         for (launch_idx, launch) in self.storage.launches.iter().enumerate() {
-            flush_blas_at(launch_idx)?;
+            flush_blas_at(launch_idx, &mut prof_stats)?;
             let offsets = self
                 .storage
                 .param_offsets
@@ -426,6 +489,12 @@ impl CommandBatch {
                     }
                     &mut heap_params
                 };
+            if prof {
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = sys::cuEventRecord(ev_start, stream);
+                }
+            }
             // SAFETY: `function` belongs to a module kept loaded by `self.module` /
             // `self.extra_modules`; `params` holds one pointer per kernel parameter in declaration
             // order (grid, block offset, then the Metal buffer indices), each pointing at storage
@@ -444,8 +513,69 @@ impl CommandBatch {
                 )
             }
             .map_err(|err| BackendError::Execution(format!("cuLaunchKernel failed: {err}")))?;
+            if prof {
+                let mut ms: f32 = 0.0;
+                #[allow(unsafe_code)]
+                unsafe {
+                    let _ = sys::cuEventRecord(ev_end, stream);
+                    let _ = sys::cuEventSynchronize(ev_end);
+                    let _ = sys::cuEventElapsedTime(&raw mut ms, ev_start, ev_end);
+                }
+                let name = self
+                    .storage
+                    .launch_names
+                    .get(launch_idx)
+                    .map_or("<unknown>", Arc::as_ref);
+                let e = prof_stats.entry(name.to_owned()).or_insert((0, 0.0));
+                e.0 += 1;
+                e.1 += f64::from(ms);
+            }
         }
-        flush_blas_at(self.storage.launches.len())?;
+        flush_blas_at(self.storage.launches.len(), &mut prof_stats)?;
+        if prof {
+            #[allow(unsafe_code)]
+            unsafe {
+                if !ev_start.is_null() {
+                    let _ = sys::cuEventDestroy_v2(ev_start);
+                }
+                if !ev_end.is_null() {
+                    let _ = sys::cuEventDestroy_v2(ev_end);
+                }
+            }
+            let total_ops = self.storage.launches.len() + self.storage.cublaslt_ops.len();
+            if total_ops >= 40 {
+                let mut rows: Vec<(String, usize, f64)> = prof_stats
+                    .into_iter()
+                    .map(|(k, (c, t))| (k, c, t))
+                    .collect();
+                rows.sort_by(|a, b| b.2.total_cmp(&a.2));
+                let gpu_sum: f64 = rows
+                    .iter()
+                    .filter(|(k, _, _)| !k.starts_with("cublasLt_ALL"))
+                    .map(|(_, _, t)| *t)
+                    .sum();
+                #[allow(clippy::print_stderr)]
+                {
+                    eprintln!(
+                        "[cuda-prof] batch ops={total_ops} (kernels={}, blas={}) \
+                         gpu_sum={gpu_sum:.2}ms:",
+                        self.storage.launches.len(),
+                        self.storage.cublaslt_ops.len()
+                    );
+                    for (name, cnt, ms) in rows.into_iter().take(25) {
+                        eprintln!(
+                            "  {ms:7.2}ms ({:5.1}%) | {cnt:4}x | avg={:6.1}us | {name}",
+                            if gpu_sum > 0.0 {
+                                ms * 100.0 / gpu_sum
+                            } else {
+                                0.0
+                            },
+                            ms * 1000.0 / (cnt.max(1) as f64)
+                        );
+                    }
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -453,6 +583,9 @@ impl CommandBatch {
 impl KernelEncoder<CudaContext> for CommandBatch {
     fn set_kernel(&mut self, kernel: &CudaKernel) -> Result<()> {
         self.kernel = Some(kernel.cu_function());
+        if profile_kernels_enabled() {
+            self.kernel_name = Some(Arc::from(kernel.name()));
+        }
         let k_mod = kernel.module();
         match &self.module {
             Some(m) if Arc::ptr_eq(m, k_mod) => {}

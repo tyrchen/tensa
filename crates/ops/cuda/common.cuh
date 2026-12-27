@@ -86,6 +86,12 @@ __device__ __forceinline__ float tensa_dot4(float4 a, float4 b) {
     return fmaf(a.x, b.x, fmaf(a.y, b.y, fmaf(a.z, b.z, a.w * b.w)));
 }
 
+__device__ __forceinline__ float tensa_exp2f(float x) {
+    float r;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return r;
+}
+
 __device__ __forceinline__ float tensa_silu_f32(float x) {
     return (x >= -80.0f) ? (x / (1.0f + expf(-x))) : 0.0f;
 }

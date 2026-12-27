@@ -1891,25 +1891,100 @@ TENSA_KERNEL_BOUNDS(256, 4) im2col_nchw_tiled_f32_to_bf16(
     }
 }
 
+/// Coalesced warp-shared-offset 3x3 `deform_im2col` (CUDA fast path).
+/// Each block handles `32` spatial positions (`tx`) x `8` channels (`ty`), loading the 18 offsets
+/// ONCE into SMEM (8x fewer offset reads), sampling `x` with L1 locality, and transposing into
+/// SMEM for 100%-coalesced writes to `col[row, c*9 + k9]`.
+/// Grid: `(ceil(hw / 32), ceil(c_in / 8), batch)`, Block: `(32, 8, 1)`.
+TENSA_KERNEL_BOUNDS(256, 4) deform_im2col_3x3_tiled_f32(
+    TENSA_GRID_PARAM,
+    const float* x,
+    const float* offset,
+    float* col,
+    DeformIm2ColParams p
+) {
+    const uint3 tgid = threadgroup_position_in_grid();
+    const uint hw = p.h * p.w;
+    const uint pos_base = tgid.x * 32u;
+    const uint c_base = tgid.y * 8u;
+    const uint b = tgid.z;
+    if (b >= p.batch || pos_base >= hw || c_base >= p.c_in) return;
+
+    const uint tx = threadIdx.x;
+    const uint ty = threadIdx.y;
+    const uint tid = ty * 32u + tx;
+    const uint pos = pos_base + tx;
+    const bool pos_ok = (pos < hw);
+    const uint oh = pos_ok ? (pos / p.w) : 0u;
+    const uint ow = pos_ok ? (pos - oh * p.w) : 0u;
+    const uint c_valid = min(8u, p.c_in - c_base);
+    const uint pos_valid = min(32u, hw - pos_base);
+    const ulong k_dim = static_cast<ulong>(p.c_in) * 9ull;
+
+    // 18 offsets x 32 spatial positions = 2,304 B SMEM.
+    __shared__ float sOff[18][32];
+    const ulong off_b = static_cast<ulong>(b) * 18ull * hw;
+    for (uint ch = ty; ch < 18u; ch += 8u) {
+        sOff[ch][tx] = pos_ok ? __ldg(offset + off_b + static_cast<ulong>(ch) * hw + pos) : 0.0f;
+    }
+    __syncthreads();
+
+    // 32 spatial rows x 72 cols (8 channels * 9 taps) padded to 73 = 9,344 B SMEM.
+    __shared__ float sCol[32][73];
+    if (ty < c_valid && pos_ok) {
+        const float* x_plane = x + (static_cast<ulong>(b) * p.c_in + (c_base + ty)) * hw;
+        const uint col_off = ty * 9u;
+#pragma unroll
+        for (uint k9 = 0u; k9 < 9u; ++k9) {
+            const uint kh_i = k9 / 3u;
+            const uint kw_i = k9 - kh_i * 3u;
+            const float fy = static_cast<float>(static_cast<int>(oh + kh_i) - 1) + sOff[2u * k9][tx];
+            const float fx = static_cast<float>(static_cast<int>(ow + kw_i) - 1) + sOff[2u * k9 + 1u][tx];
+            sCol[tx][col_off + k9] = bilinear_sample_nchw(x_plane, p.h, p.w, fy, fx);
+        }
+    }
+    __syncthreads();
+
+    // 8 warps write `pos_valid` rows contiguously along `k_idx = c_base*9 .. + c_valid*9`.
+    const uint k_span = c_valid * 9u;
+    const ulong row_b = static_cast<ulong>(b) * hw + pos_base;
+    const ulong k_base = static_cast<ulong>(c_base) * 9ull;
+    const uint warp_id = tid >> 5;
+    const uint lane = tid & 31u;
+    for (uint dp = warp_id; dp < pos_valid; dp += 8u) {
+        float* dst = col + (row_b + dp) * k_dim + k_base;
+        for (uint kk = lane; kk < k_span; kk += 32u) {
+            dst[kk] = sCol[dp][kk];
+        }
+    }
+}
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-/// SM80+ (Ampere/Ada/Hopper) register-resident 64x64 FlashAttention-2 forward (`head_dim <= MAX_D`).
-/// Zero `sS`/`sP` SMEM roundtrips, zero softmax barriers, 100% 4/4 warp utilization on every MMA.
+/// SM80+ (Ampere/Ada/Hopper) register-resident FlashAttention-2 forward (`head_dim <= MAX_D`,
+/// `BQ = 64`, `BK` in `{32, 64}`):
+/// - `float4` vectorized global loads + single-instruction SM80+ `cvt.rn.bf16x2.f32`
+/// - Row-major `sK`/`sV` with hardware `ldmatrix.x2` & `ldmatrix.x2.trans` (zero `sV_T` transpose)
+/// - Base-2 SFU `__exp2f` softmax (8x faster than IEEE `expf`)
+/// - Optional `lse_out` write (`WRITE_LSE=true`) to eliminate Pass 1 of FlashAttention-2 backward.
 /// Grid: `(1, ceil(q_len / 64), batch * num_heads)`, Block: `(128, 1, 1)`.
-template <uint MAX_D>
+template <uint MAX_D, uint BK, bool WRITE_LSE>
 __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
     const float* q,
     const float* k,
     const float* v,
     float* out,
+    float* lse_out,
     MhaSdpaParams p,
     uint3 tgid
 ) {
     constexpr uint BQ = 64u;
-    constexpr uint BK = 64u;
-    constexpr uint D_PAD = MAX_D + 4u;
-    constexpr uint K_PAD = BK + 4u;
+    constexpr uint D_PAD = MAX_D + 8u;
     constexpr uint K_D_STEPS = MAX_D / 16u;
     constexpr uint D_TILES = MAX_D / 8u;
+    constexpr uint N_TILES = BK / 8u;
+    constexpr uint K_STEPS = BK / 16u;
+    constexpr float LOG2E = 1.4426950408889634f;
+    constexpr float LN2 = 0.6931471805599453f;
 
     const uint q_start = tgid.y * BQ;
     const uint bh = tgid.z;
@@ -1920,6 +1995,9 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
     const uint lane = tid & 31u;
     const uint gid = lane >> 2;
     const uint tid4 = lane & 3u;
+    const uint ldm_r8 = lane & 7u;
+    const uint ldm_sub = (lane >> 3) & 1u;
+    const uint ldm_r16 = lane & 15u;
 
     const uint b = bh / p.num_heads;
     const uint h = bh % p.num_heads;
@@ -1927,6 +2005,7 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
     const ulong inner_dim = static_cast<ulong>(p.num_heads) * hd;
     const ulong q_batch = static_cast<ulong>(b) * p.q_len * inner_dim + static_cast<ulong>(h) * hd;
     const ulong kv_batch = static_cast<ulong>(b) * p.k_len * inner_dim + static_cast<ulong>(h) * hd;
+    const float scale_log2e = p.scale * LOG2E;
 
     const uint wq_base = q_start + warp_id * 16u;
     const uint gr0 = wq_base + gid;
@@ -1934,10 +2013,11 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
 
     uint q_frag[K_D_STEPS][4];
     auto load_q2 = [&](uint gr, uint d) -> uint {
+        if (gr >= p.q_len) return 0u;
         const float* row = q + q_batch + static_cast<ulong>(gr) * inner_dim;
-        const ushort lo = (gr < p.q_len && d < hd) ? f32_to_bf16(__ldg(row + d)) : 0u;
-        const ushort hi = (gr < p.q_len && d + 1u < hd) ? f32_to_bf16(__ldg(row + d + 1u)) : 0u;
-        return tensa_pack_bf16x2(lo, hi);
+        const float lo = (d < hd) ? __ldg(row + d) : 0.0f;
+        const float hi = (d + 1u < hd) ? __ldg(row + d + 1u) : 0.0f;
+        return tensa_f32x2_to_bf16x2(lo, hi);
     };
 #pragma unroll
     for (uint dk = 0u; dk < K_D_STEPS; ++dk) {
@@ -1949,8 +2029,15 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
         q_frag[dk][3] = load_q2(gr1, d1);
     }
 
-    __shared__ ushort sK[BK * D_PAD];
-    __shared__ ushort sV_T[MAX_D * K_PAD];
+    __shared__ __align__(16) ushort sK[BK * D_PAD];
+    __shared__ __align__(16) ushort sV[BK * D_PAD];
+
+    const bool vec4_kv = ((hd & 3u) == 0u)
+        && ((inner_dim & 3ull) == 0ull)
+        && ((reinterpret_cast<size_t>(k + kv_batch) & 15u) == 0u)
+        && ((reinterpret_cast<size_t>(v + kv_batch) & 15u) == 0u);
+    const uint d4_max = MAX_D >> 2;
+    const uint hd4 = hd >> 2;
 
     float o_acc[D_TILES][4];
 #pragma unroll
@@ -1966,20 +2053,42 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
     float l1 = 0.0f;
 
     for (uint k0 = 0u; k0 < p.k_len; k0 += BK) {
-        for (uint idx = tid; idx < BK * MAX_D; idx += 128u) {
-            const uint lk = idx / MAX_D;
-            const uint ld = idx - lk * MAX_D;
-            const uint gk = k0 + lk;
-            const bool valid = (gk < p.k_len && ld < hd);
-            const ulong off = kv_batch + static_cast<ulong>(gk) * inner_dim + ld;
-            sK[lk * D_PAD + ld] = valid ? f32_to_bf16(__ldg(k + off)) : 0u;
-            sV_T[ld * K_PAD + lk] = valid ? f32_to_bf16(__ldg(v + off)) : 0u;
+        if (vec4_kv) {
+            for (uint idx = tid; idx < BK * d4_max; idx += 128u) {
+                const uint lk = idx / d4_max;
+                const uint ld4 = idx - lk * d4_max;
+                const uint gk = k0 + lk;
+                uint2 kp = make_uint2(0u, 0u);
+                uint2 vp = make_uint2(0u, 0u);
+                if (gk < p.k_len && ld4 < hd4) {
+                    const ulong off = kv_batch + static_cast<ulong>(gk) * inner_dim + (ld4 << 2);
+                    const float4 kv = __ldg(reinterpret_cast<const float4*>(k + off));
+                    const float4 vv = __ldg(reinterpret_cast<const float4*>(v + off));
+                    kp.x = tensa_f32x2_to_bf16x2(kv.x, kv.y);
+                    kp.y = tensa_f32x2_to_bf16x2(kv.z, kv.w);
+                    vp.x = tensa_f32x2_to_bf16x2(vv.x, vv.y);
+                    vp.y = tensa_f32x2_to_bf16x2(vv.z, vv.w);
+                }
+                const uint soff = lk * D_PAD + (ld4 << 2);
+                *reinterpret_cast<uint2*>(sK + soff) = kp;
+                *reinterpret_cast<uint2*>(sV + soff) = vp;
+            }
+        } else {
+            for (uint idx = tid; idx < BK * MAX_D; idx += 128u) {
+                const uint lk = idx / MAX_D;
+                const uint ld = idx - lk * MAX_D;
+                const uint gk = k0 + lk;
+                const bool valid = (gk < p.k_len && ld < hd);
+                const ulong off = kv_batch + static_cast<ulong>(gk) * inner_dim + ld;
+                sK[lk * D_PAD + ld] = valid ? f32_to_bf16(__ldg(k + off)) : 0u;
+                sV[lk * D_PAD + ld] = valid ? f32_to_bf16(__ldg(v + off)) : 0u;
+            }
         }
         __syncthreads();
 
-        float s_acc[8][4];
+        float s_acc[N_TILES][4];
 #pragma unroll
-        for (int ni = 0; ni < 8; ++ni) {
+        for (uint ni = 0u; ni < N_TILES; ++ni) {
             s_acc[ni][0] = 0.0f;
             s_acc[ni][1] = 0.0f;
             s_acc[ni][2] = 0.0f;
@@ -1988,31 +2097,27 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
 
 #pragma unroll
         for (uint dk = 0u; dk < K_D_STEPS; ++dk) {
-            const uint d0 = dk * 16u + tid4 * 2u;
-            const uint d1 = d0 + 8u;
+            const uint k_col = dk * 16u + ldm_sub * 8u;
 #pragma unroll
-            for (int ni = 0; ni < 8; ++ni) {
-                const ushort* bp = sK + (static_cast<uint>(ni) * 8u + gid) * D_PAD;
-                const uint bf[2] = {
-                    tensa_pack_bf16x2(bp[d0], bp[d0 + 1u]),
-                    tensa_pack_bf16x2(bp[d1], bp[d1 + 1u]),
-                };
-                tensa_mma_m16n8k16_tc(s_acc[ni], q_frag[dk], bf, s_acc[ni]);
+            for (uint ni = 0u; ni < N_TILES; ++ni) {
+                uint bf[2];
+                tensa_ldmatrix_x2(bf, sK + (ni * 8u + ldm_r8) * D_PAD + k_col);
+                tensa_mma_m16n8k16_bf16(s_acc[ni], q_frag[dk], bf, s_acc[ni]);
             }
         }
 
         float m0_blk = -INFINITY;
         float m1_blk = -INFINITY;
 #pragma unroll
-        for (int ni = 0; ni < 8; ++ni) {
-            const uint c0 = static_cast<uint>(ni) * 8u + tid4 * 2u;
+        for (uint ni = 0u; ni < N_TILES; ++ni) {
+            const uint c0 = ni * 8u + tid4 * 2u;
             const uint c1 = c0 + 1u;
             const bool ok0 = (k0 + c0 < p.k_len);
             const bool ok1 = (k0 + c1 < p.k_len);
-            s_acc[ni][0] = ok0 ? (s_acc[ni][0] * p.scale) : -INFINITY;
-            s_acc[ni][1] = ok1 ? (s_acc[ni][1] * p.scale) : -INFINITY;
-            s_acc[ni][2] = ok0 ? (s_acc[ni][2] * p.scale) : -INFINITY;
-            s_acc[ni][3] = ok1 ? (s_acc[ni][3] * p.scale) : -INFINITY;
+            s_acc[ni][0] = ok0 ? (s_acc[ni][0] * scale_log2e) : -INFINITY;
+            s_acc[ni][1] = ok1 ? (s_acc[ni][1] * scale_log2e) : -INFINITY;
+            s_acc[ni][2] = ok0 ? (s_acc[ni][2] * scale_log2e) : -INFINITY;
+            s_acc[ni][3] = ok1 ? (s_acc[ni][3] * scale_log2e) : -INFINITY;
             m0_blk = fmaxf(m0_blk, fmaxf(s_acc[ni][0], s_acc[ni][1]));
             m1_blk = fmaxf(m1_blk, fmaxf(s_acc[ni][2], s_acc[ni][3]));
         }
@@ -2023,8 +2128,8 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
 
         const float m0_new = fmaxf(m0, m0_blk);
         const float m1_new = fmaxf(m1, m1_blk);
-        const float alpha0 = (m0 > -INFINITY && m0_new > -INFINITY) ? expf(m0 - m0_new) : 0.0f;
-        const float alpha1 = (m1 > -INFINITY && m1_new > -INFINITY) ? expf(m1 - m1_new) : 0.0f;
+        const float alpha0 = (m0 > -INFINITY && m0_new > -INFINITY) ? tensa_exp2f(m0 - m0_new) : 0.0f;
+        const float alpha1 = (m1 > -INFINITY && m1_new > -INFINITY) ? tensa_exp2f(m1 - m1_new) : 0.0f;
         if (k0 > 0u && (alpha0 < 1.0f || alpha1 < 1.0f)) {
 #pragma unroll
             for (uint nt = 0u; nt < D_TILES; ++nt) {
@@ -2037,27 +2142,27 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
         l0 *= alpha0;
         l1 *= alpha1;
 
-        uint p_frag[4][4];
+        uint p_frag[K_STEPS][4];
         float sum0 = 0.0f;
         float sum1 = 0.0f;
 #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
-            const int n0 = kt * 2;
-            const int n1 = kt * 2 + 1;
-            const float p00 = (m0_new > -INFINITY && s_acc[n0][0] > -INFINITY) ? expf(s_acc[n0][0] - m0_new) : 0.0f;
-            const float p01 = (m0_new > -INFINITY && s_acc[n0][1] > -INFINITY) ? expf(s_acc[n0][1] - m0_new) : 0.0f;
-            const float p10 = (m1_new > -INFINITY && s_acc[n0][2] > -INFINITY) ? expf(s_acc[n0][2] - m1_new) : 0.0f;
-            const float p11 = (m1_new > -INFINITY && s_acc[n0][3] > -INFINITY) ? expf(s_acc[n0][3] - m1_new) : 0.0f;
-            const float q00 = (m0_new > -INFINITY && s_acc[n1][0] > -INFINITY) ? expf(s_acc[n1][0] - m0_new) : 0.0f;
-            const float q01 = (m0_new > -INFINITY && s_acc[n1][1] > -INFINITY) ? expf(s_acc[n1][1] - m0_new) : 0.0f;
-            const float q10 = (m1_new > -INFINITY && s_acc[n1][2] > -INFINITY) ? expf(s_acc[n1][2] - m1_new) : 0.0f;
-            const float q11 = (m1_new > -INFINITY && s_acc[n1][3] > -INFINITY) ? expf(s_acc[n1][3] - m1_new) : 0.0f;
+        for (uint kt = 0u; kt < K_STEPS; ++kt) {
+            const uint n0 = kt * 2u;
+            const uint n1 = n0 + 1u;
+            const float p00 = (m0_new > -INFINITY && s_acc[n0][0] > -INFINITY) ? tensa_exp2f(s_acc[n0][0] - m0_new) : 0.0f;
+            const float p01 = (m0_new > -INFINITY && s_acc[n0][1] > -INFINITY) ? tensa_exp2f(s_acc[n0][1] - m0_new) : 0.0f;
+            const float p10 = (m1_new > -INFINITY && s_acc[n0][2] > -INFINITY) ? tensa_exp2f(s_acc[n0][2] - m1_new) : 0.0f;
+            const float p11 = (m1_new > -INFINITY && s_acc[n0][3] > -INFINITY) ? tensa_exp2f(s_acc[n0][3] - m1_new) : 0.0f;
+            const float q00 = (m0_new > -INFINITY && s_acc[n1][0] > -INFINITY) ? tensa_exp2f(s_acc[n1][0] - m0_new) : 0.0f;
+            const float q01 = (m0_new > -INFINITY && s_acc[n1][1] > -INFINITY) ? tensa_exp2f(s_acc[n1][1] - m0_new) : 0.0f;
+            const float q10 = (m1_new > -INFINITY && s_acc[n1][2] > -INFINITY) ? tensa_exp2f(s_acc[n1][2] - m1_new) : 0.0f;
+            const float q11 = (m1_new > -INFINITY && s_acc[n1][3] > -INFINITY) ? tensa_exp2f(s_acc[n1][3] - m1_new) : 0.0f;
             sum0 += (p00 + p01) + (q00 + q01);
             sum1 += (p10 + p11) + (q10 + q11);
-            p_frag[kt][0] = tensa_pack_bf16x2(f32_to_bf16(p00), f32_to_bf16(p01));
-            p_frag[kt][1] = tensa_pack_bf16x2(f32_to_bf16(p10), f32_to_bf16(p11));
-            p_frag[kt][2] = tensa_pack_bf16x2(f32_to_bf16(q00), f32_to_bf16(q01));
-            p_frag[kt][3] = tensa_pack_bf16x2(f32_to_bf16(q10), f32_to_bf16(q11));
+            p_frag[kt][0] = tensa_f32x2_to_bf16x2(p00, p01);
+            p_frag[kt][1] = tensa_f32x2_to_bf16x2(p10, p11);
+            p_frag[kt][2] = tensa_f32x2_to_bf16x2(q00, q01);
+            p_frag[kt][3] = tensa_f32x2_to_bf16x2(q10, q11);
         }
         sum0 += __shfl_xor_sync(TENSA_FULL_MASK, sum0, 1);
         sum0 += __shfl_xor_sync(TENSA_FULL_MASK, sum0, 2);
@@ -2069,17 +2174,13 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
         l1 += sum1;
 
 #pragma unroll
-        for (int kt = 0; kt < 4; ++kt) {
-            const uint k_c0 = static_cast<uint>(kt) * 16u + tid4 * 2u;
-            const uint k_c1 = k_c0 + 8u;
+        for (uint kt = 0u; kt < K_STEPS; ++kt) {
+            const uint v_row = kt * 16u + ldm_r16;
 #pragma unroll
             for (uint nt = 0u; nt < D_TILES; ++nt) {
-                const ushort* bp = sV_T + (nt * 8u + gid) * K_PAD;
-                const uint bf[2] = {
-                    tensa_pack_bf16x2(bp[k_c0], bp[k_c0 + 1u]),
-                    tensa_pack_bf16x2(bp[k_c1], bp[k_c1 + 1u]),
-                };
-                tensa_mma_m16n8k16_tc(o_acc[nt], p_frag[kt], bf, o_acc[nt]);
+                uint bf[2];
+                tensa_ldmatrix_x2_trans(bf, sV + v_row * D_PAD + nt * 8u);
+                tensa_mma_m16n8k16_bf16(o_acc[nt], p_frag[kt], bf, o_acc[nt]);
             }
         }
         __syncthreads();
@@ -2087,6 +2188,13 @@ __device__ __forceinline__ void mha_sdpa_fa2_reg_impl(
 
     const float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     const float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    if constexpr (WRITE_LSE) {
+        if (tid4 == 0u) {
+            const ulong stat_b = static_cast<ulong>(bh) * p.q_len;
+            if (gr0 < p.q_len) lse_out[stat_b + gr0] = (l0 > 0.0f) ? (m0 * LN2 + logf(l0)) : -INFINITY;
+            if (gr1 < p.q_len) lse_out[stat_b + gr1] = (l1 > 0.0f) ? (m1 * LN2 + logf(l1)) : -INFINITY;
+        }
+    }
 #pragma unroll
     for (uint nt = 0u; nt < D_TILES; ++nt) {
         const uint gd0 = nt * 8u + tid4 * 2u;
@@ -2112,7 +2220,7 @@ TENSA_KERNEL_BOUNDS(128, 4) mha_sdpa_fa2_d32_nax_f32(
     float* out,
     MhaSdpaParams p
 ) {
-    mha_sdpa_fa2_reg_impl<32u>(q, k, v, out, p, threadgroup_position_in_grid());
+    mha_sdpa_fa2_reg_impl<32u, 64u, false>(q, k, v, out, nullptr, p, threadgroup_position_in_grid());
 }
 
 TENSA_KERNEL_BOUNDS(128, 4) mha_sdpa_fa2_d64_nax_f32(
@@ -2123,7 +2231,7 @@ TENSA_KERNEL_BOUNDS(128, 4) mha_sdpa_fa2_d64_nax_f32(
     float* out,
     MhaSdpaParams p
 ) {
-    mha_sdpa_fa2_reg_impl<64u>(q, k, v, out, p, threadgroup_position_in_grid());
+    mha_sdpa_fa2_reg_impl<64u, 64u, false>(q, k, v, out, nullptr, p, threadgroup_position_in_grid());
 }
 
 TENSA_KERNEL_BOUNDS(128, 2) mha_sdpa_fa2_d128_nax_f32(
@@ -2134,6 +2242,65 @@ TENSA_KERNEL_BOUNDS(128, 2) mha_sdpa_fa2_d128_nax_f32(
     float* out,
     MhaSdpaParams p
 ) {
-    mha_sdpa_fa2_reg_impl<128u>(q, k, v, out, p, threadgroup_position_in_grid());
+    mha_sdpa_fa2_reg_impl<128u, 64u, false>(q, k, v, out, nullptr, p, threadgroup_position_in_grid());
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) mha_sdpa_fa2_d256_nax_f32(
+    TENSA_GRID_PARAM,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    MhaSdpaParams p
+) {
+    mha_sdpa_fa2_reg_impl<256u, 32u, false>(q, k, v, out, nullptr, p, threadgroup_position_in_grid());
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) mha_sdpa_fa2_d32_lse_nax_f32(
+    TENSA_GRID_PARAM,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    float* lse_out,
+    MhaSdpaParams p
+) {
+    mha_sdpa_fa2_reg_impl<32u, 64u, true>(q, k, v, out, lse_out, p, threadgroup_position_in_grid());
+}
+
+TENSA_KERNEL_BOUNDS(128, 4) mha_sdpa_fa2_d64_lse_nax_f32(
+    TENSA_GRID_PARAM,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    float* lse_out,
+    MhaSdpaParams p
+) {
+    mha_sdpa_fa2_reg_impl<64u, 64u, true>(q, k, v, out, lse_out, p, threadgroup_position_in_grid());
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) mha_sdpa_fa2_d128_lse_nax_f32(
+    TENSA_GRID_PARAM,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    float* lse_out,
+    MhaSdpaParams p
+) {
+    mha_sdpa_fa2_reg_impl<128u, 64u, true>(q, k, v, out, lse_out, p, threadgroup_position_in_grid());
+}
+
+TENSA_KERNEL_BOUNDS(128, 2) mha_sdpa_fa2_d256_lse_nax_f32(
+    TENSA_GRID_PARAM,
+    const float* q,
+    const float* k,
+    const float* v,
+    float* out,
+    float* lse_out,
+    MhaSdpaParams p
+) {
+    mha_sdpa_fa2_reg_impl<256u, 32u, true>(q, k, v, out, lse_out, p, threadgroup_position_in_grid());
 }
 #endif
