@@ -25,6 +25,7 @@ mod gpu_hift_weights;
 pub mod gpu_lm;
 pub mod hift;
 pub mod lm;
+pub mod special_tokens;
 pub mod speech_tokenizer;
 pub mod streaming;
 pub mod voice_cache;

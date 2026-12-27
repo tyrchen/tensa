@@ -97,10 +97,10 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
             </h1>
             <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
               {engine === "voxcpm2"
-                ? "VoxCPM2 · 48 kHz streaming TTS, 3-step voice cloning & LoRA recording studio"
+                ? "VoxCPM2 · Natural voices, instant cloning & voice training"
                 : engine === "cosyvoice3"
-                  ? "Fun-CosyVoice 3.0 · Native 24 kHz bi-streaming, dialect/instruct control & RL post-trained LM"
-                  : "IndexTTS-2.5 · Director scripts [[emo=...]], DeepSeek pacing & live streaming audition"}
+                  ? "Fun-CosyVoice 3.0 · Expressive speech, dialects & voice cloning"
+                  : "IndexTTS-2.5 · Director scripts & fine-grained emotion control"}
             </p>
           </div>
         </div>
@@ -117,11 +117,6 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
           >
             <AudioLines className="h-3.5 w-3.5" />
             VoxCPM2
-            {voxModel && (
-              <span className="hidden font-mono text-[10px] opacity-65 sm:inline">
-                ({voxModel})
-              </span>
-            )}
           </button>
           <button
             type="button"
@@ -134,11 +129,6 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
           >
             <Waves className="h-3.5 w-3.5" />
             CosyVoice3
-            {cv3Model && (
-              <span className="hidden font-mono text-[10px] opacity-65 sm:inline">
-                ({cv3Model})
-              </span>
-            )}
           </button>
           <button
             type="button"
@@ -151,11 +141,6 @@ export function SpeechPage({ models, onModelActivity }: SpeechPageProps) {
           >
             <Sparkles className="h-3.5 w-3.5" />
             IndexTTS-2.5
-            {ittsModel && (
-              <span className="hidden font-mono text-[10px] opacity-65 sm:inline">
-                ({ittsModel})
-              </span>
-            )}
           </button>
         </div>
       </div>

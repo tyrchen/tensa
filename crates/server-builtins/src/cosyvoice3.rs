@@ -23,7 +23,13 @@ use tensa_runtime::{
     LoadedModel, ModelCapability, ModelDescriptor, ModelLoader, Result as RuntimeResult,
     RuntimeError,
 };
-use tensa_voxcpm::core::{VoiceAudioKind, VoiceName, VoiceStore};
+use tensa_voxcpm::core::{
+    VoiceAudioKind, VoiceName, VoiceStore,
+    audio::{
+        MAX_PITCH_SEMITONES, MAX_SPEED, MIN_PITCH_SEMITONES, MIN_SPEED, StreamingTimePitch,
+        apply_edge_fade,
+    },
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// Slow-consumer backpressure ceiling before aborting a stalled stream (`clade:DES-526` §8 #6).
@@ -655,6 +661,62 @@ pub struct CosyVoice3HttpOutcome {
     pub speech_tokens: usize,
 }
 
+/// Speed and pitch post-processing parameters for CosyVoice3 synthesis (reusing the same
+/// Apple `AUNewTimePitch` / `AUVarispeed` + cross-platform fallback processor as VoxCPM2).
+#[derive(Debug, Clone, Copy)]
+pub struct CosyVoice3TimePitch {
+    /// Playback speed multiplier (`0.5..=2.0`, default `1.0`).
+    pub speed: f32,
+    /// Preserve natural vocal pitch when changing `speed` (default `true`).
+    pub preserve_pitch: bool,
+    /// Pitch shift in semitones (`-6.0..=6.0`, default `0.0`).
+    pub pitch_semitones: f32,
+}
+
+impl Default for CosyVoice3TimePitch {
+    fn default() -> Self {
+        Self {
+            speed: 1.0,
+            preserve_pitch: true,
+            pitch_semitones: 0.0,
+        }
+    }
+}
+
+impl CosyVoice3TimePitch {
+    /// Validates ranges and constructs a streaming time-pitch processor for `sample_rate`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3HttpError::BadRequest`] if `speed` or `pitch_semitones` is out of range,
+    /// or [`CosyVoice3HttpError::Internal`] if AudioToolbox initialization fails.
+    pub fn into_processor(
+        self,
+        sample_rate: u32,
+    ) -> Result<StreamingTimePitch, CosyVoice3HttpError> {
+        if !self.speed.is_finite() || !(MIN_SPEED..=MAX_SPEED).contains(&self.speed) {
+            return Err(CosyVoice3HttpError::BadRequest(format!(
+                "`speed` must be in {MIN_SPEED}..={MAX_SPEED} for CosyVoice3"
+            )));
+        }
+        if !self.pitch_semitones.is_finite()
+            || !(MIN_PITCH_SEMITONES..=MAX_PITCH_SEMITONES).contains(&self.pitch_semitones)
+        {
+            return Err(CosyVoice3HttpError::BadRequest(format!(
+                "`pitch_semitones` must be in {MIN_PITCH_SEMITONES}..={MAX_PITCH_SEMITONES} for \
+                 CosyVoice3"
+            )));
+        }
+        StreamingTimePitch::new(
+            sample_rate,
+            self.speed,
+            self.preserve_pitch,
+            self.pitch_semitones,
+        )
+        .map_err(|err| CosyVoice3HttpError::Internal(format!("time-pitch init failed: {err}")))
+    }
+}
+
 /// Executes a `/v1/audio/speech` request against a resident [`CosyVoice3ActorHandle`].
 ///
 /// # Errors
@@ -665,6 +727,7 @@ pub async fn synthesize_cosyvoice3(
     handle: &CosyVoice3ActorHandle,
     request: SynthesisRequest,
     format: &str,
+    time_pitch: CosyVoice3TimePitch,
     cancel: Arc<AtomicBool>,
 ) -> Result<CosyVoice3HttpOutcome, CosyVoice3HttpError> {
     if format != "wav" && format != "pcm" {
@@ -672,10 +735,29 @@ pub async fn synthesize_cosyvoice3(
             "unsupported response_format `{format}` for CosyVoice3 (supported: wav, pcm)"
         )));
     }
-    let (pcm, stats) = handle.synthesize(request, cancel).await?;
+    let mut tp = time_pitch.into_processor(handle.sample_rate())?;
+    let (mut pcm, stats) = handle.synthesize(request, cancel).await?;
+    if !tp.is_passthrough() {
+        let mut stretched = tp
+            .push(&pcm)
+            .map_err(|e| CosyVoice3HttpError::Internal(format!("time-pitch push failed: {e}")))?;
+        let tail = tp
+            .finish()
+            .map_err(|e| CosyVoice3HttpError::Internal(format!("time-pitch finish failed: {e}")))?;
+        stretched.extend_from_slice(&tail);
+        let fade_samples = (stats.sample_rate as usize * 3) / 1000;
+        apply_edge_fade(&mut stretched, fade_samples, fade_samples);
+        pcm = stretched;
+    }
     let duration_ms =
         ((pcm.len() as u64).saturating_mul(1_000)) / u64::from(stats.sample_rate.max(1));
     let elapsed_ms = stats.elapsed_ms.max(0.0).round() as u64;
+    #[allow(clippy::cast_precision_loss)]
+    let rtf = if duration_ms > 0 {
+        stats.elapsed_ms / (duration_ms as f64)
+    } else {
+        stats.rtf
+    };
 
     let (payload, content_type, ext) = match format {
         "pcm" => {
@@ -700,7 +782,7 @@ pub async fn synthesize_cosyvoice3(
         sample_rate: stats.sample_rate,
         duration_ms,
         elapsed_ms,
-        rtf: stats.rtf,
+        rtf,
         speech_tokens: stats.speech_tokens,
     })
 }

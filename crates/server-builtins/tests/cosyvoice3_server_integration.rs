@@ -1055,6 +1055,56 @@ async fn test_cosyvoice3_http_speech_wav_stream_and_realtime_talker_e2e() -> Res
     assert!(!pcm_bytes.is_empty());
     assert_eq!(pcm_bytes.len() % 2, 0);
 
+    // 2b. Speed & pitch control (`speed: 1.5`) shortens streaming output, and invalid speed -> 400.
+    let fast_resp = host
+        .router()
+        .oneshot(
+            Request::post("/v1/audio/speech")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "cosyvoice3",
+                        "input": "hello test",
+                        "voice": "alice",
+                        "stream": true,
+                        "speed": 1.5,
+                        "preserve_pitch": true,
+                        "seed": 42
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(fast_resp.status(), StatusCode::OK);
+    let fast_pcm = to_bytes(fast_resp.into_body(), 8 << 20).await?;
+    assert!(!fast_pcm.is_empty());
+    assert_eq!(fast_pcm.len() % 2, 0);
+    assert!(
+        fast_pcm.len() < pcm_bytes.len(),
+        "expected speed=1.5 PCM ({} B) to be shorter than 1.0x PCM ({} B)",
+        fast_pcm.len(),
+        pcm_bytes.len()
+    );
+
+    let bad_speed_resp = host
+        .router()
+        .oneshot(
+            Request::post("/v1/audio/speech")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "model": "cosyvoice3",
+                        "input": "hello test",
+                        "voice": "alice",
+                        "stream": true,
+                        "speed": 3.0
+                    })
+                    .to_string(),
+                ))?,
+        )
+        .await?;
+    assert_eq!(bad_speed_resp.status(), StatusCode::BAD_REQUEST);
+
     host.shutdown().await?;
 
     // 3. Direct `CosyVoice3Talker` (`TalkerStream`) verification: native 24 kHz chunks +

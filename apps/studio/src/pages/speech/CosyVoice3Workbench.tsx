@@ -1,6 +1,6 @@
 import {
-  AudioLines,
   Check,
+  ChevronDown,
   Copy,
   Dices,
   Download,
@@ -8,10 +8,11 @@ import {
   Play,
   Radio,
   RefreshCw,
+  Sparkles,
   Square,
+  Star,
   Trash2,
   Upload,
-  Waves,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { copyTextToClipboard } from "../../clipboard";
@@ -37,40 +38,30 @@ interface CosyVoice3WorkbenchProps {
   onModelActivity: () => void;
 }
 
-const INSTRUCT_PRESETS = [
-  { id: "", label: "Default", instruct: "" },
+const STYLE_PRESETS = [
+  { id: "", label: "Natural", instruct: "" },
   { id: "podcast", label: "Warm Podcast", instruct: "请用自然温暖的播客主持人语气播报。" },
   { id: "sichuan", label: "四川话", instruct: "请用四川话说这句话。" },
   { id: "cantonese", label: "粤语", instruct: "请用广东话说这句话。" },
   { id: "cheerful", label: "Cheerful", instruct: "请用开心轻快、充满活力的语气说。" },
   { id: "whisper", label: "Whisper", instruct: "请用轻声细语、温柔舒缓的语气说。" },
-  { id: "fast", label: "Fast Pace", instruct: "请用较快的语速清晰流畅地朗读。" },
   { id: "__custom__", label: "Custom…", instruct: "" },
 ];
 
 const SAMPLE_TEXTS = [
   {
-    label: "中英混合 & 数字",
+    label: "日常中英",
     text: "你好，欢迎使用 Tensa 原生语音引擎，当前距离 5.5 米，测试正常！",
   },
   {
-    label: "拼音精确纠偏",
-    text: "他行[x][ing2]走在银行[h][ang2]门口，用本地 GPU 实时合成 24 kHz 语音。",
+    label: "多音字纠偏",
+    text: "他[x][íng]走在银[h][áng]门口，对这篇报道[j][ǐ]予了高度评价。",
   },
   {
-    label: "English Bilingual",
-    text: "Welcome to Tensa Fun-CosyVoice 3.0 running natively on GPU with real-time 24 kHz bi-streaming synthesis.",
+    label: "English",
+    text: "Welcome to Tensa Speech Studio. Every voice runs locally on your computer with natural pacing and instant playback.",
   },
 ];
-
-interface SynthMetrics {
-  rtf?: string;
-  ttfaMs?: string;
-  elapsedMs?: string;
-  durationSecs?: string;
-  tokens?: string;
-  peakMb?: string;
-}
 
 export function CosyVoice3Workbench({
   modelId,
@@ -84,30 +75,46 @@ export function CosyVoice3Workbench({
   const [refAudioName, setRefAudioName] = useState<string | null>(null);
   const [refAudioSecs, setRefAudioSecs] = useState<number | null>(null);
   const [promptText, setPromptText] = useState("");
-  const [instructPreset, setInstructPreset] = useState("");
+
+  // Everyday speech controls
+  const [speed, setSpeed] = useState(1.0);
+  const [preservePitch, setPreservePitch] = useState(true);
+  const [pitchSemitones, setPitchSemitones] = useState(0);
+  const [stylePreset, setStylePreset] = useState("");
   const [customInstruct, setCustomInstruct] = useState("");
-  const [streaming, setStreaming] = useState(true);
+
+  // Optional advanced controls (collapsed by default)
   const [topK, setTopK] = useState(25);
-  const [seed, setSeed] = useState(1986);
+  const [seedInput, setSeedInput] = useState("");
 
   const [busy, setBusy] = useState(false);
+  const [streamingMode, setStreamingMode] = useState(false);
+  const [statusNote, setStatusNote] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
-  const [metrics, setMetrics] = useState<SynthMetrics | null>(null);
+  const [durationLabel, setDurationLabel] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState(false);
   const [history, setHistory] = useState<HistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const streamPlayerRef = useRef<StreamingPcmPlayer | null>(null);
+  const previewAudioRef = useRef<HTMLAudioElement | null>(null);
 
   const activeModelId = modelId ?? "cosyvoice3-8bit";
 
+  // Auto-select the first saved voice when available and nothing is selected yet.
+  useEffect(() => {
+    if (!selectedVoice && !refAudioBase64 && savedVoices.length > 0) {
+      setSelectedVoice(savedVoices[0].name);
+    }
+  }, [savedVoices, selectedVoice, refAudioBase64]);
+
   const activeInstruct = useMemo(() => {
-    if (instructPreset === "__custom__") return customInstruct.trim();
-    const found = INSTRUCT_PRESETS.find((p) => p.id === instructPreset);
+    if (stylePreset === "__custom__") return customInstruct.trim();
+    const found = STYLE_PRESETS.find((p) => p.id === stylePreset);
     return found?.instruct ?? "";
-  }, [instructPreset, customInstruct]);
+  }, [stylePreset, customInstruct]);
 
   const loadHistory = useCallback(async () => {
     setHistoryLoading(true);
@@ -145,6 +152,12 @@ export function CosyVoice3Workbench({
     };
   }, [audioUrl]);
 
+  const previewSavedVoice = (voiceName: string) => {
+    if (!previewAudioRef.current) return;
+    previewAudioRef.current.src = `/v1/audio/voices/${encodeURIComponent(voiceName)}/audio`;
+    void previewAudioRef.current.play().catch(() => {});
+  };
+
   const handleUploadRef = async (file: File | null) => {
     if (!file) return;
     setError(null);
@@ -153,8 +166,9 @@ export function CosyVoice3Workbench({
       setRefAudioBase64(decoded.base64);
       setRefAudioName(file.name);
       setRefAudioSecs(decoded.durationSecs);
+      setSelectedVoice("");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to decode reference audio");
+      setError(err instanceof Error ? err.message : "Could not read that audio file.");
     }
   };
 
@@ -163,122 +177,140 @@ export function CosyVoice3Workbench({
     abortRef.current = null;
     streamPlayerRef.current?.stopPlayback();
     setBusy(false);
+    setStreamingMode(false);
+    setStatusNote("");
   }, []);
 
-  const handleSynthesize = async () => {
-    const trimmed = text.trim();
-    if (!trimmed) {
-      setError("Enter text to synthesize.");
-      return;
-    }
-    if (!selectedVoice && !refAudioBase64) {
-      setError("Select a saved voice or upload a 3–15 s reference audio clip.");
-      return;
-    }
-
-    stopGeneration();
-    setBusy(true);
-    setError(null);
-    setMetrics(null);
-
-    const ctrl = new AbortController();
-    abortRef.current = ctrl;
-
-    const body: Record<string, unknown> = {
-      model: activeModelId,
-      input: trimmed,
-      response_format: streaming ? "pcm" : "wav",
-      stream: streaming,
-      top_k: topK,
-      seed,
-    };
-    if (selectedVoice) body.voice = selectedVoice;
-    if (refAudioBase64) body.ref_audio_base64 = refAudioBase64;
-    if (promptText.trim() && !activeInstruct) body.prompt_text = promptText.trim();
-    if (activeInstruct) body.instruct = activeInstruct;
-
-    const t0 = performance.now();
-    try {
-      const resp = await fetch("/v1/audio/speech", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-        signal: ctrl.signal,
-      });
-      if (!resp.ok) {
-        const errText = await resp.text();
-        throw new Error(errText || `HTTP ${resp.status}`);
+  const handleSynthesize = useCallback(
+    async (stream: boolean) => {
+      const trimmed = text.trim();
+      if (!trimmed || busy) return;
+      if (!selectedVoice && !refAudioBase64) {
+        setError("Choose a voice on the left or upload a short 3–15 s audio clip first.");
+        return;
       }
 
-      if (streaming && resp.body) {
-        const srHeader = Number(resp.headers.get("x-audio-sample-rate") || "24000");
-        const sr = Number.isFinite(srHeader) && srHeader > 0 ? srHeader : 24000;
-        const player = createStreamingPcmPlayer(sr, true);
-        streamPlayerRef.current = player;
+      stopGeneration();
+      setBusy(true);
+      setStreamingMode(stream);
+      setError(null);
+      setDurationLabel(null);
+      setStatusNote(stream ? "Speaking…" : "Generating audio…");
 
-        const reader = resp.body.getReader();
-        let totalBytes = 0;
-        let ttfaMs: number | null = null;
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (value && value.byteLength > 0) {
-            if (ttfaMs === null) ttfaMs = performance.now() - t0;
-            totalBytes += value.byteLength;
-            player.pushPcm16(value, sr);
-          }
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+
+      const parsedSeed = seedInput.trim() ? Number(seedInput.trim()) : undefined;
+      const body: Record<string, unknown> = {
+        model: activeModelId,
+        input: trimmed,
+        response_format: stream ? "pcm" : "wav",
+        stream,
+        speed,
+        preserve_pitch: preservePitch,
+        pitch_semitones: pitchSemitones,
+        top_k: topK,
+      };
+      if (parsedSeed !== undefined && Number.isFinite(parsedSeed)) {
+        body.seed = Math.max(0, Math.floor(parsedSeed));
+      }
+      if (selectedVoice) body.voice = selectedVoice;
+      if (refAudioBase64) body.ref_audio_base64 = refAudioBase64;
+      if (promptText.trim() && !activeInstruct) body.prompt_text = promptText.trim();
+      if (activeInstruct) body.instruct = activeInstruct;
+
+      try {
+        const resp = await fetch("/v1/audio/speech", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+          signal: ctrl.signal,
+        });
+        if (!resp.ok) {
+          const errText = await resp.text();
+          throw new Error(errText || `HTTP ${resp.status}`);
         }
-        const elapsedMs = performance.now() - t0;
-        const durSecs = totalBytes / (2 * sr);
-        const rtf = durSecs > 0 ? elapsedMs / 1000 / durSecs : 0;
-        const wavBlob = player.finishToWav();
-        setAudioUrl(URL.createObjectURL(wavBlob));
-        setMetrics({
-          ttfaMs: ttfaMs !== null ? `${Math.round(ttfaMs)}ms` : undefined,
-          elapsedMs: `${Math.round(elapsedMs)}ms`,
-          durationSecs: `${durSecs.toFixed(2)}s`,
-          rtf: rtf > 0 ? `${rtf.toFixed(3)}×` : undefined,
-        });
-      } else {
-        const blob = await resp.blob();
-        const elapsedMs = performance.now() - t0;
-        const rtfH = resp.headers.get("x-cosyvoice3-rtf");
-        const durH = resp.headers.get("x-cosyvoice3-duration-secs");
-        const elH = resp.headers.get("x-tensa-elapsed-ms");
-        const tokH = resp.headers.get("x-cosyvoice3-tokens");
-        const peakH = resp.headers.get("x-cosyvoice3-peak-memory-mb");
-        setAudioUrl(URL.createObjectURL(blob));
-        setMetrics({
-          rtf: rtfH ? `${rtfH}×` : undefined,
-          durationSecs: durH ? `${durH}s` : undefined,
-          elapsedMs: elH ? `${elH}ms` : `${Math.round(elapsedMs)}ms`,
-          tokens: tokH ?? undefined,
-          peakMb: peakH ? `${(Number(peakH) / 1024).toFixed(2)} GB` : undefined,
-        });
-        void loadHistory();
+
+        if (stream && resp.body) {
+          const srHeader = Number(resp.headers.get("x-audio-sample-rate") || "24000");
+          const sr = Number.isFinite(srHeader) && srHeader > 0 ? srHeader : 24000;
+          streamPlayerRef.current?.dispose();
+          const player = createStreamingPcmPlayer(sr, true);
+          streamPlayerRef.current = player;
+
+          const reader = resp.body.getReader();
+          let totalBytes = 0;
+          let started = false;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (value && value.byteLength > 0) {
+              if (!started) {
+                started = true;
+                setStatusNote("Playing live…");
+              }
+              totalBytes += value.byteLength;
+              player.pushPcm16(value, sr);
+            }
+          }
+          const durSecs = totalBytes / (2 * sr);
+          const wavBlob = player.finishToWav();
+          setAudioUrl(URL.createObjectURL(wavBlob));
+          setDurationLabel(`${durSecs.toFixed(1)}s`);
+          setStatusNote("");
+        } else {
+          const blob = await resp.blob();
+          const durH = resp.headers.get("x-cosyvoice3-duration-secs");
+          setAudioUrl(URL.createObjectURL(blob));
+          setDurationLabel(durH ? `${Number(durH).toFixed(1)}s` : null);
+          setStatusNote("");
+          void loadHistory();
+        }
+        onModelActivity();
+      } catch (err) {
+        if ((err as { name?: string })?.name !== "AbortError") {
+          setError(err instanceof Error ? err.message : "Could not generate speech.");
+        }
+        setStatusNote("");
+      } finally {
+        abortRef.current = null;
+        setBusy(false);
+        setStreamingMode(false);
       }
-      onModelActivity();
-    } catch (err) {
-      if ((err as { name?: string })?.name !== "AbortError") {
-        setError(err instanceof Error ? err.message : "CosyVoice3 synthesis failed");
-      }
-    } finally {
-      abortRef.current = null;
-      setBusy(false);
-    }
-  };
+    },
+    [
+      text,
+      busy,
+      selectedVoice,
+      refAudioBase64,
+      stopGeneration,
+      seedInput,
+      activeModelId,
+      speed,
+      preservePitch,
+      pitchSemitones,
+      topK,
+      promptText,
+      activeInstruct,
+      loadHistory,
+      onModelActivity,
+    ],
+  );
 
   const cliPreview = useMemo(() => {
     const payload: Record<string, unknown> = {
       model: activeModelId,
       input: text.trim().slice(0, 80) || "你好，欢迎使用 Tensa",
-      stream: streaming,
-      response_format: streaming ? "pcm" : "wav",
+      stream: true,
+      response_format: "pcm",
     };
     if (selectedVoice) payload.voice = selectedVoice;
+    if (speed !== 1.0) payload.speed = speed;
+    if (!preservePitch) payload.preserve_pitch = false;
+    if (pitchSemitones !== 0) payload.pitch_semitones = pitchSemitones;
     if (activeInstruct) payload.instruct = activeInstruct;
-    return `curl -X POST http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application/json" -d '${JSON.stringify(payload)}' -o out.${streaming ? "pcm" : "wav"}`;
-  }, [activeModelId, text, streaming, selectedVoice, activeInstruct]);
+    return `curl -X POST http://127.0.0.1:8080/v1/audio/speech -H "Content-Type: application/json" -d '${JSON.stringify(payload)}' -o out.pcm`;
+  }, [activeModelId, text, selectedVoice, speed, preservePitch, pitchSemitones, activeInstruct]);
 
   const handleCopyCmd = async () => {
     await copyTextToClipboard(cliPreview);
@@ -296,180 +328,298 @@ export function CosyVoice3Workbench({
   };
 
   return (
-    <div className="flex min-h-0 w-full flex-1 flex-col overflow-hidden bg-[#FAF9F5] dark:bg-[#141413]">
-      {/* Sub-header banner */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[#E5E2D9] bg-[#F5F3EC]/80 px-5 py-2 dark:border-[#2A2A27] dark:bg-[#161614]/80">
-        <div className="flex items-center gap-2 text-xs text-[#55544E] dark:text-[#A8A69E]">
-          <Waves className="h-3.5 w-3.5 text-[#D97757]" />
-          <span className="font-medium text-[#141413] dark:text-[#F4F3EE]">Fun-CosyVoice 3.0</span>
-          <span className="opacity-70">
-            · Native 24 kHz Bi-Streaming · RL Post-Trained LM · Zero-Shot / Cross-Lingual / Instruct
-          </span>
-        </div>
-        <div className="font-mono text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-          model: {activeModelId}
-        </div>
-      </div>
+    <div className="grid min-h-0 w-full flex-1 grid-cols-1 overflow-hidden bg-[#FAF9F5] lg:grid-cols-[minmax(380px,460px)_minmax(0,1fr)] dark:bg-[#141413]">
+      <audio ref={previewAudioRef} className="hidden" />
 
-      {/* Main full-width 2-column workbench */}
-      <div className="flex min-h-0 w-full flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
-        {/* Left column: Voice, Reference Audio, Instruct & Sampling */}
-        <aside className="flex w-full shrink-0 flex-col gap-4 border-b border-[#E5E2D9] bg-white/70 p-5 dark:border-[#2A2A27] dark:bg-[#181816]/80 lg:w-96 lg:overflow-y-auto lg:border-r lg:border-b-0">
-          {/* Voice selector */}
-          <div className="space-y-2">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-semibold uppercase tracking-wide text-[#6B6A64] dark:text-[#9E9C94]">
-                Speaker Voice
-              </label>
-              <button
-                type="button"
-                onClick={onRefreshVoices}
-                className="inline-flex items-center gap-1 text-[11px] text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
-              >
-                <RefreshCw className="h-3 w-3" />
-                Refresh
-              </button>
-            </div>
-            <select
-              value={selectedVoice}
-              onChange={(e) => setSelectedVoice(e.target.value)}
-              className="w-full rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 text-sm text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
+      {/* Left Column: Voice, Speed / Pitch / Style, and collapsed Advanced */}
+      <aside className="space-y-4 overflow-y-auto border-b border-[#E5E2D9] bg-[#F5F3EC]/60 p-4 lg:border-r lg:border-b-0 dark:border-[#2A2A27] dark:bg-[#181816]">
+        {/* Step 1: Choose Voice */}
+        <div className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+              1. Choose Voice
+            </span>
+            <button
+              type="button"
+              onClick={onRefreshVoices}
+              className="inline-flex items-center gap-1 text-[11px] text-[#6B6A64] hover:text-[#141413] dark:text-[#9E9C94] dark:hover:text-[#F4F3EE]"
             >
-              <option value="">Use uploaded reference audio below</option>
-              {savedVoices.map((v) => (
-                <option key={v.name} value={v.name}>
-                  {v.name}
-                  {v.durationSecs ? ` (${v.durationSecs.toFixed(1)}s)` : ""}
-                </option>
-              ))}
-            </select>
+              <RefreshCw className="h-3 w-3" />
+              Refresh
+            </button>
           </div>
 
-          {/* Ad-hoc reference audio upload */}
-          <div className="space-y-2 rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-3.5 dark:border-[#2A2A27] dark:bg-[#141413]">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xs font-medium text-[#141413] dark:text-[#F4F3EE]">
-                Reference Clip (3–15 s)
+          {savedVoices.length > 0 && (
+            <div className="grid grid-cols-2 gap-1.5">
+              {savedVoices.map((v) => {
+                const active = selectedVoice === v.name && !refAudioBase64;
+                return (
+                  <div
+                    key={v.name}
+                    className={`flex items-center justify-between gap-1 rounded-xl border px-2.5 py-2 text-xs transition ${
+                      active
+                        ? "border-[#D97757] bg-[#D97757]/12 dark:bg-[#D97757]/20"
+                        : "border-[#E5E2D9] bg-white hover:border-[#D97757]/50 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedVoice(v.name);
+                        setRefAudioBase64(null);
+                        setRefAudioName(null);
+                        setRefAudioSecs(null);
+                      }}
+                      className="min-w-0 flex-1 text-left"
+                    >
+                      <div className="flex items-center gap-1 truncate font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                        <Star className="h-3 w-3 shrink-0 text-[#D97757]" />
+                        <span className="truncate">{v.description || v.name}</span>
+                      </div>
+                      {v.durationSecs ? (
+                        <div className="mt-0.5 text-[10px] text-[#8C8A82]">
+                          {v.durationSecs.toFixed(1)}s voice clip
+                        </div>
+                      ) : null}
+                    </button>
+                    <button
+                      type="button"
+                      title="Preview voice"
+                      onClick={() => previewSavedVoice(v.name)}
+                      className="shrink-0 rounded p-1 text-[#6B6A64] hover:bg-black/10 dark:hover:bg-white/10"
+                    >
+                      <Play className="h-3 w-3" />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Optional one-off clip upload (open by default only when user has no saved voices) */}
+          <details
+            open={savedVoices.length === 0 || Boolean(refAudioName)}
+            className="rounded-xl border border-[#E5E2D9] bg-white p-3 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]"
+          >
+            <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-[#57564F] dark:text-[#B5B3AB]">
+              <span>
+                {refAudioName
+                  ? `Using uploaded clip: ${refAudioName}`
+                  : "Or use a temporary audio clip (3–15s)"}
               </span>
-              <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1 text-xs font-medium text-[#141413] hover:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#1E1E1C] dark:text-[#F4F3EE]">
-                <Upload className="h-3 w-3" />
-                Upload Audio
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[#8C8A82]" />
+            </summary>
+            <div className="mt-2.5 space-y-2 border-t border-[#ECE9DF] pt-2.5 dark:border-[#2A2A27]">
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs font-medium text-[#141413] hover:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]">
+                  <Upload className="h-3.5 w-3.5" />
+                  {refAudioName ? "Replace Audio" : "Upload Audio"}
+                  <input
+                    type="file"
+                    accept="audio/*"
+                    className="hidden"
+                    onChange={(e) => void handleUploadRef(e.target.files?.[0] ?? null)}
+                  />
+                </label>
+                {refAudioName && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRefAudioBase64(null);
+                      setRefAudioName(null);
+                      setRefAudioSecs(null);
+                      if (savedVoices.length > 0) setSelectedVoice(savedVoices[0].name);
+                    }}
+                    className="text-xs text-[#6B6A64] hover:text-red-600 dark:text-[#9E9C94]"
+                  >
+                    Clear
+                  </button>
+                )}
+              </div>
+              {refAudioName && refAudioSecs !== null && (
+                <div className="rounded-lg bg-emerald-500/10 px-2.5 py-1 text-[11px] text-emerald-700 dark:text-emerald-300">
+                  {refAudioName} · {refAudioSecs.toFixed(1)}s
+                </div>
+              )}
+              <textarea
+                value={promptText}
+                onChange={(e) => setPromptText(e.target.value)}
+                rows={2}
+                placeholder="Optional: what is spoken in the clip (helps match your voice more closely)"
+                className="w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
+              />
+            </div>
+          </details>
+        </div>
+
+        {/* Step 2: Speed, Pitch & Style */}
+        <div className="space-y-3 rounded-2xl border border-[#E5E2D9] bg-white p-3.5 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+          <div className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+            2. Speed, Pitch &amp; Style
+          </div>
+
+          {/* Speed */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[#57564F] dark:text-[#B5B3AB]">Speed</span>
+              <span className="font-mono font-semibold">{speed.toFixed(2)}×</span>
+            </div>
+            <input
+              type="range"
+              min={0.5}
+              max={2.0}
+              step={0.05}
+              value={speed}
+              onChange={(e) => setSpeed(Number(e.target.value))}
+              className="w-full accent-[#D97757]"
+            />
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex gap-1">
+                {[0.8, 1.0, 1.2, 1.5].map((s) => (
+                  <button
+                    key={s}
+                    type="button"
+                    onClick={() => setSpeed(s)}
+                    className={`rounded-full px-2 py-0.5 font-mono text-[10px] ${
+                      Math.abs(speed - s) < 0.01
+                        ? "bg-[#D97757] text-white"
+                        : "border border-[#E5E2D9] text-[#6B6A64] dark:border-[#2E2E2B] dark:text-[#9E9C94]"
+                    }`}
+                  >
+                    {s}x
+                  </button>
+                ))}
+              </div>
+              <label className="flex cursor-pointer items-center gap-1.5 text-[11px] text-[#57564F] dark:text-[#B5B3AB]">
                 <input
-                  type="file"
-                  accept="audio/*"
-                  className="hidden"
-                  onChange={(e) => void handleUploadRef(e.target.files?.[0] ?? null)}
+                  type="checkbox"
+                  checked={preservePitch}
+                  onChange={(e) => setPreservePitch(e.target.checked)}
+                  className="accent-[#D97757]"
                 />
+                Preserve pitch
               </label>
             </div>
-            {refAudioName ? (
-              <div className="flex items-center justify-between rounded-lg bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-700 dark:text-emerald-300">
-                <span className="truncate">
-                  {refAudioName}
-                  {refAudioSecs !== null ? ` · ${refAudioSecs.toFixed(1)}s` : ""}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRefAudioBase64(null);
-                    setRefAudioName(null);
-                    setRefAudioSecs(null);
-                  }}
-                  className="ml-2 text-[11px] underline"
-                >
-                  Clear
-                </button>
-              </div>
-            ) : (
-              <p className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">
-                Optional when a saved voice is selected. Automatically cached as <code>.cv3_voice</code>.
-              </p>
-            )}
-            <textarea
-              value={promptText}
-              onChange={(e) => setPromptText(e.target.value)}
-              rows={2}
-              placeholder="Reference transcript (fill for Zero-Shot cloning; leave empty for Cross-Lingual / Instruct mode)"
-              className="w-full rounded-lg border border-[#E5E2D9] bg-white px-2.5 py-1.5 text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#1A1A18] dark:text-[#F4F3EE]"
-            />
           </div>
 
-          {/* Instruct style / dialect chips */}
-          <div className="space-y-2">
-            <label className="text-xs font-semibold uppercase tracking-wide text-[#6B6A64] dark:text-[#9E9C94]">
-              Instruct / Dialect Control
-            </label>
-            <div className="flex flex-wrap gap-1.5">
-              {INSTRUCT_PRESETS.map((p) => (
+          {/* Pitch */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="text-[#57564F] dark:text-[#B5B3AB]">Pitch Shift</span>
+              <span className="font-mono font-semibold">
+                {pitchSemitones >= 0 ? `+${pitchSemitones.toFixed(1)}` : pitchSemitones.toFixed(1)}{" "}
+                st
+              </span>
+            </div>
+            <input
+              type="range"
+              min={-4}
+              max={4}
+              step={0.5}
+              value={pitchSemitones}
+              onChange={(e) => setPitchSemitones(Number(e.target.value))}
+              className="w-full accent-[#D97757]"
+            />
+            <div className="flex flex-wrap gap-1">
+              {[
+                { val: -2, label: "Deep -2" },
+                { val: -1, label: "Warm -1" },
+                { val: 0, label: "Original 0" },
+                { val: 1, label: "Bright +1" },
+                { val: 2, label: "Higher +2" },
+              ].map((p) => (
                 <button
-                  key={p.id}
+                  key={p.val}
                   type="button"
-                  onClick={() => setInstructPreset(p.id)}
-                  className={`rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
-                    instructPreset === p.id
-                      ? "border-[#D97757] bg-[#D97757]/12 text-[#B85736] dark:text-[#F09A7B]"
-                      : "border-[#E5E2D9] bg-white text-[#55544E] hover:border-[#D97757]/60 dark:border-[#2E2E2B] dark:bg-[#1A1A18] dark:text-[#A8A69E]"
+                  onClick={() => setPitchSemitones(p.val)}
+                  className={`rounded-full px-2 py-0.5 text-[10px] ${
+                    Math.abs(pitchSemitones - p.val) < 0.01
+                      ? "bg-[#D97757] text-white"
+                      : "border border-[#E5E2D9] text-[#6B6A64] dark:border-[#2E2E2B] dark:text-[#9E9C94]"
                   }`}
                 >
                   {p.label}
                 </button>
               ))}
             </div>
-            {instructPreset === "__custom__" && (
+          </div>
+
+          {/* Speaking Style / Dialect */}
+          <div className="space-y-1.5">
+            <div className="text-xs text-[#57564F] dark:text-[#B5B3AB]">
+              Speaking Style / Dialect
+            </div>
+            <div className="flex flex-wrap gap-1">
+              {STYLE_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setStylePreset(p.id)}
+                  className={`rounded-full px-2.5 py-0.5 text-[11px] font-medium transition ${
+                    stylePreset === p.id
+                      ? "bg-[#D97757] text-white"
+                      : "border border-[#E5E2D9] bg-[#FAF9F5] text-[#57564F] hover:border-[#D97757]/50 dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#B5B3AB]"
+                  }`}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+            {stylePreset === "__custom__" && (
               <input
                 type="text"
                 value={customInstruct}
                 onChange={(e) => setCustomInstruct(e.target.value)}
-                placeholder="e.g. 请用广东话快速播报，带一点兴奋感。"
-                className="w-full rounded-xl border border-[#E5E2D9] bg-white px-3 py-2 text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
+                placeholder="e.g. Speak gently like a bedtime story / 用轻松聊天的语气说"
+                className="mt-1.5 w-full rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2.5 py-1.5 text-xs text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
               />
             )}
           </div>
+        </div>
 
-          {/* Streaming & Sampling controls */}
-          <div className="space-y-3 rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-3.5 dark:border-[#2A2A27] dark:bg-[#141413]">
-            <label className="flex cursor-pointer items-center justify-between text-xs font-medium text-[#141413] dark:text-[#F4F3EE]">
-              <span className="inline-flex items-center gap-1.5">
-                <Radio className="h-3.5 w-3.5 text-[#D97757]" />
-                24 kHz Live PCM Streaming
-              </span>
-              <input
-                type="checkbox"
-                checked={streaming}
-                onChange={(e) => setStreaming(e.target.checked)}
-                className="h-4 w-4 accent-[#D97757]"
-              />
-            </label>
-
+        {/* Collapsible Advanced Settings (closed by default for everyday users) */}
+        <details className="rounded-2xl border border-[#E5E2D9] bg-white p-3 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+          <summary className="flex cursor-pointer list-none items-center justify-between text-xs font-medium text-[#57564F] dark:text-[#B5B3AB]">
+            <span>Advanced Settings</span>
+            <span className="inline-flex items-center gap-1 text-[11px] text-[#8C8A82]">
+              Optional
+              <ChevronDown className="h-3.5 w-3.5" />
+            </span>
+          </summary>
+          <div className="mt-3 space-y-3 border-t border-[#ECE9DF] pt-3 text-xs dark:border-[#2A2A27]">
             <div className="space-y-1">
-              <div className="flex justify-between text-xs">
-                <span className="text-[#6B6A64] dark:text-[#9E9C94]">RAS Top-K</span>
+              <div className="flex justify-between text-[11px]">
+                <span className="text-[#6B6A64] dark:text-[#9E9C94]">Expressiveness</span>
                 <span className="font-mono font-medium text-[#141413] dark:text-[#F4F3EE]">
                   {topK}
                 </span>
               </div>
               <input
                 type="range"
-                min={1}
-                max={100}
+                min={5}
+                max={60}
                 value={topK}
                 onChange={(e) => setTopK(Number(e.target.value))}
                 className="w-full accent-[#D97757]"
               />
+              <p className="text-[10px] text-[#8C8A82]">
+                Lower is steadier; higher adds more vocal variation.
+              </p>
             </div>
 
             <div className="flex items-center justify-between gap-2">
-              <span className="text-xs text-[#6B6A64] dark:text-[#9E9C94]">Seed</span>
+              <span className="text-[11px] text-[#6B6A64] dark:text-[#9E9C94]">Seed</span>
               <div className="flex items-center gap-1.5">
                 <input
                   type="number"
-                  value={seed}
-                  onChange={(e) => setSeed(Number(e.target.value) || 0)}
-                  className="w-24 rounded-lg border border-[#E5E2D9] bg-white px-2 py-1 font-mono text-xs text-[#141413] dark:border-[#2E2E2B] dark:bg-[#1A1A18] dark:text-[#F4F3EE]"
+                  placeholder="Default"
+                  value={seedInput}
+                  onChange={(e) => setSeedInput(e.target.value)}
+                  className="w-24 rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2 py-1 font-mono text-xs text-[#141413] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
                 />
                 <button
                   type="button"
-                  onClick={() => setSeed(Math.floor(Math.random() * 100_000))}
+                  onClick={() => setSeedInput(String(Math.floor(Math.random() * 100_000)))}
                   title="Randomize seed"
                   className="rounded-lg border border-[#E5E2D9] p-1.5 text-[#6B6A64] hover:text-[#141413] dark:border-[#2E2E2B] dark:text-[#9E9C94]"
                 >
@@ -477,143 +627,147 @@ export function CosyVoice3Workbench({
                 </button>
               </div>
             </div>
-          </div>
-        </aside>
 
-        {/* Right column: Text input, Synthesize, Waveform output & History */}
-        <div className="flex min-h-0 flex-1 flex-col gap-4 p-5 lg:overflow-y-auto">
-          {/* Text input card */}
-          <div className="rounded-2xl border border-[#E5E2D9] bg-white p-4 shadow-2xs dark:border-[#2A2A27] dark:bg-[#181816]">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <AudioLines className="h-4 w-4 text-[#D97757]" />
-                <span className="text-sm font-semibold text-[#141413] dark:text-[#F4F3EE]">
-                  Speech Script
-                </span>
-              </div>
+            <div className="pt-1">
+              <button
+                type="button"
+                onClick={() => void handleCopyCmd()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E2D9] px-2.5 py-1.5 text-[11px] text-[#6B6A64] hover:text-[#141413] dark:border-[#2E2E2B] dark:text-[#9E9C94]"
+              >
+                {copiedCmd ? (
+                  <Check className="h-3.5 w-3.5 text-emerald-600" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                {copiedCmd ? "Copied API command" : "Copy API command (curl)"}
+              </button>
+            </div>
+          </div>
+        </details>
+      </aside>
+
+      {/* Right Column: Text Input, Output Waveform & Recent Clips */}
+      <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto p-5">
+        <div className="w-full space-y-4">
+          {/* Step 3: Text & Actions */}
+          <div className="space-y-3 rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                3. Enter Text &amp; Speak
+              </span>
               <div className="flex flex-wrap items-center gap-1.5">
                 {SAMPLE_TEXTS.map((s) => (
                   <button
                     key={s.label}
                     type="button"
                     onClick={() => setText(s.text)}
-                    className="rounded-lg border border-[#E5E2D9] bg-[#FAF9F5] px-2 py-0.5 text-[11px] text-[#55544E] hover:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#A8A69E]"
+                    className="rounded-full border border-[#E5E2D9] px-2.5 py-0.5 text-[10px] text-[#57564F] hover:border-[#D97757] dark:border-[#2E2E2B] dark:text-[#B5B3AB]"
                   >
                     {s.label}
                   </button>
                 ))}
+                <span className="font-mono text-[10px] text-[#8C8A82]">
+                  {text.length} chars · ⌘+Enter
+                </span>
               </div>
             </div>
 
             <textarea
               value={text}
               onChange={(e) => setText(e.target.value)}
-              rows={5}
-              placeholder="Enter Chinese, English, or bilingual text. Inline [pinyin] / [CMU] tags and tags like [laughter] / [breath] are preserved verbatim."
+              onKeyDown={(e) => {
+                if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+                  e.preventDefault();
+                  void handleSynthesize(true);
+                }
+              }}
+              rows={6}
+              placeholder="Type or paste anything you'd like to hear spoken aloud… Tip: replace a tricky Chinese character with its pinyin like [x][íng] or [h][áng], or add [breath] / [laughter]."
               className="w-full resize-y rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] p-3 text-sm leading-relaxed text-[#141413] outline-none focus:border-[#D97757] dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
             />
 
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void handleSynthesize()}
-                  className="inline-flex items-center gap-2 rounded-xl bg-[#D97757] px-4 py-2 text-sm font-semibold text-white shadow-xs transition hover:bg-[#C66545] disabled:opacity-60"
-                >
-                  {busy ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    <Play className="h-4 w-4 fill-current" />
-                  )}
-                  {busy ? "Synthesizing…" : streaming ? "Stream Speech" : "Synthesize WAV"}
-                </button>
-                {busy && (
-                  <button
-                    type="button"
-                    onClick={stopGeneration}
-                    className="inline-flex items-center gap-1.5 rounded-xl border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs font-semibold text-red-700 dark:text-red-300"
-                  >
-                    <Square className="h-3.5 w-3.5 fill-current" />
-                    Stop
-                  </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy || !text.trim()}
+                onClick={() => void handleSynthesize(true)}
+                className="inline-flex items-center gap-2 rounded-xl bg-[#D97757] px-4 py-2 text-xs font-semibold text-white shadow-xs transition hover:bg-[#C66545] disabled:opacity-45"
+              >
+                {busy && streamingMode ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Radio className="h-4 w-4" />
                 )}
-              </div>
+                Speak Now
+              </button>
 
               <button
                 type="button"
-                onClick={() => void handleCopyCmd()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E2D9] px-2.5 py-1.5 text-xs text-[#6B6A64] hover:text-[#141413] dark:border-[#2E2E2B] dark:text-[#9E9C94]"
+                disabled={busy || !text.trim()}
+                onClick={() => void handleSynthesize(false)}
+                className="inline-flex items-center gap-2 rounded-xl border border-[#E5E2D9] bg-[#FAF9F5] px-4 py-2 text-xs font-medium text-[#141413] transition hover:border-[#D97757]/60 disabled:opacity-45 dark:border-[#2E2E2B] dark:bg-[#141413] dark:text-[#F4F3EE]"
               >
-                {copiedCmd ? <Check className="h-3.5 w-3.5 text-emerald-600" /> : <Copy className="h-3.5 w-3.5" />}
-                {copiedCmd ? "Copied curl" : "Copy curl"}
+                {busy && !streamingMode ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <Sparkles className="h-4 w-4" />
+                )}
+                Generate &amp; Save WAV
               </button>
+
+              {busy && (
+                <button
+                  type="button"
+                  onClick={stopGeneration}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-red-600 px-3 py-2 text-xs font-semibold text-white hover:bg-red-500"
+                >
+                  <Square className="h-3.5 w-3.5 fill-current" />
+                  Stop
+                </button>
+              )}
+
+              {statusNote && (
+                <span className="ml-auto text-xs text-[#6B6A64] dark:text-[#A3A199]">
+                  {statusNote}
+                </span>
+              )}
             </div>
 
             {error && (
-              <div className="mt-3 rounded-xl border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+              <div className="rounded-xl border border-red-500/25 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">
                 {error}
               </div>
             )}
           </div>
 
-          {/* Output waveform & telemetry */}
+          {/* Output Audio Player */}
           {audioUrl && (
-            <div className="rounded-2xl border border-[#E5E2D9] bg-white p-4 shadow-2xs dark:border-[#2A2A27] dark:bg-[#181816]">
-              <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold uppercase tracking-wide text-[#6B6A64] dark:text-[#9E9C94]">
-                  Output Audio (24 kHz)
+            <div className="space-y-3 rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                  Output Audio
+                  {durationLabel ? (
+                    <span className="ml-2 font-normal text-[#8C8A82]">{durationLabel}</span>
+                  ) : null}
                 </span>
-                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-[#55544E] dark:text-[#A8A69E]">
-                  {metrics?.ttfaMs && (
-                    <span className="rounded-md bg-[#F5F3EC] px-2 py-0.5 dark:bg-[#222220]">
-                      TTFA {metrics.ttfaMs}
-                    </span>
-                  )}
-                  {metrics?.rtf && (
-                    <span className="rounded-md bg-emerald-500/10 px-2 py-0.5 text-emerald-700 dark:text-emerald-300">
-                      RTF {metrics.rtf}
-                    </span>
-                  )}
-                  {metrics?.durationSecs && (
-                    <span className="rounded-md bg-[#F5F3EC] px-2 py-0.5 dark:bg-[#222220]">
-                      Dur {metrics.durationSecs}
-                    </span>
-                  )}
-                  {metrics?.elapsedMs && (
-                    <span className="rounded-md bg-[#F5F3EC] px-2 py-0.5 dark:bg-[#222220]">
-                      Wall {metrics.elapsedMs}
-                    </span>
-                  )}
-                  {metrics?.tokens && (
-                    <span className="rounded-md bg-[#F5F3EC] px-2 py-0.5 dark:bg-[#222220]">
-                      {metrics.tokens} tok
-                    </span>
-                  )}
-                  {metrics?.peakMb && (
-                    <span className="rounded-md bg-[#F5F3EC] px-2 py-0.5 dark:bg-[#222220]">
-                      VRAM {metrics.peakMb}
-                    </span>
-                  )}
-                  <a
-                    href={audioUrl}
-                    download="cosyvoice3-speech.wav"
-                    className="inline-flex items-center gap-1 rounded-md border border-[#E5E2D9] px-2 py-0.5 text-[#141413] hover:border-[#D97757] dark:border-[#2E2E2B] dark:text-[#F4F3EE]"
-                  >
-                    <Download className="h-3 w-3" />
-                    WAV
-                  </a>
-                </div>
+                <a
+                  href={audioUrl}
+                  download="cosyvoice3-speech.wav"
+                  className="inline-flex items-center gap-1 rounded-lg border border-[#E5E2D9] px-2.5 py-1 text-xs font-medium text-[#141413] hover:border-[#D97757] dark:border-[#2E2E2B] dark:text-[#F4F3EE]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download WAV
+                </a>
               </div>
-              <WaveformPlayer src={audioUrl} height={72} />
+              <WaveformPlayer compact src={audioUrl} height={72} />
             </div>
           )}
 
-          {/* Recent CosyVoice3 clips */}
-          <div className="rounded-2xl border border-[#E5E2D9] bg-white p-4 shadow-2xs dark:border-[#2A2A27] dark:bg-[#181816]">
+          {/* Recent Clips */}
+          <div className="rounded-2xl border border-[#E5E2D9] bg-white p-4 dark:border-[#2E2E2B] dark:bg-[#1C1C1A]">
             <div className="mb-3 flex items-center justify-between">
-              <span className="text-xs font-semibold uppercase tracking-wide text-[#6B6A64] dark:text-[#9E9C94]">
-                Recent CosyVoice3 Clips ({history.length})
+              <span className="text-xs font-semibold text-[#141413] dark:text-[#F4F3EE]">
+                Recent Clips ({history.length})
               </span>
               <button
                 type="button"
@@ -627,7 +781,8 @@ export function CosyVoice3Workbench({
             </div>
             {history.length === 0 ? (
               <p className="text-xs text-[#6B6A64] dark:text-[#9E9C94]">
-                No saved CosyVoice3 WAV clips yet. Synthesize with WAV mode to store artifacts here.
+                No saved clips yet. Click &ldquo;Generate &amp; Save WAV&rdquo; to keep a recording
+                here.
               </p>
             ) : (
               <div className="space-y-2">
@@ -649,10 +804,13 @@ export function CosyVoice3Workbench({
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
-                        onClick={() => setAudioUrl(`/v1/artifacts/${encodeURIComponent(item.id)}`)}
-                        className="rounded-lg border border-[#E5E2D9] px-2 py-1 text-[11px] font-medium hover:border-[#D97757] dark:border-[#2E2E2B]"
+                        onClick={() => {
+                          setAudioUrl(`/v1/artifacts/${encodeURIComponent(item.id)}`);
+                          setDurationLabel(null);
+                        }}
+                        className="rounded-lg border border-[#E5E2D9] px-2.5 py-1 text-[11px] font-medium hover:border-[#D97757] dark:border-[#2E2E2B]"
                       >
-                        Load
+                        Play
                       </button>
                       <a
                         href={`/v1/artifacts/${encodeURIComponent(item.id)}`}
@@ -675,7 +833,7 @@ export function CosyVoice3Workbench({
             )}
           </div>
         </div>
-      </div>
+      </section>
     </div>
   );
 }

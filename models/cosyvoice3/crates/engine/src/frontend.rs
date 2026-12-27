@@ -167,7 +167,7 @@ fn parse_bracket_tag<'a>(input: &mut &'a str) -> winnow::Result<&'a str, Context
     (
         literal("["),
         take_while(1..=24, |c: char| {
-            c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-'
+            c.is_alphanumeric() || c == '_' || c == '/' || c == '-'
         }),
         literal("]"),
     )
@@ -183,6 +183,24 @@ fn parse_strong_tag<'a>(input: &mut &'a str) -> winnow::Result<&'a str, ContextE
     )
         .take()
         .parse_next(input)
+}
+
+fn parse_laughter_tag<'a>(input: &mut &'a str) -> winnow::Result<&'a str, ContextError> {
+    (
+        literal("<laughter>"),
+        take_till(1.., '<'),
+        literal("</laughter>"),
+    )
+        .take()
+        .parse_next(input)
+}
+
+fn parse_inline_xml_tag<'a>(input: &mut &'a str) -> winnow::Result<&'a str, ContextError> {
+    if input.starts_with("<strong>") {
+        parse_strong_tag.parse_next(input)
+    } else {
+        parse_laughter_tag.parse_next(input)
+    }
 }
 
 fn lex_segments(input: &str) -> Vec<Segment<'_>> {
@@ -204,9 +222,9 @@ fn lex_segments(input: &str) -> Vec<Segment<'_>> {
             plain_start = cursor;
             continue;
         }
-        let mut try_strong = rest;
-        if rest.starts_with("<strong>")
-            && let Ok(tag) = parse_strong_tag.parse_next(&mut try_strong)
+        let mut try_xml = rest;
+        if (rest.starts_with("<strong>") || rest.starts_with("<laughter>"))
+            && let Ok(tag) = parse_inline_xml_tag.parse_next(&mut try_xml)
         {
             if cursor > plain_start {
                 out.push(Segment::Plain(&input[plain_start..cursor]));
@@ -716,16 +734,17 @@ pub fn split_stable_streaming_prefix(buf: &str) -> (&str, &str) {
                 && !inner.contains(']')
                 && inner
                     .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-')
+                    .all(|c| c.is_alphanumeric() || c == '_' || c == '/' || c == '-')
             {
                 break;
             }
         }
 
-        // 2. Protected `<strong>...</strong>` tag: keep unclosed tail buffered.
+        // 2. Protected `<strong>...</strong>` / `<laughter>...</laughter>` tag: keep unclosed tail
+        //    buffered.
         if rest.starts_with('<') {
-            let mut try_strong = rest;
-            if let Ok(tag) = parse_strong_tag.parse_next(&mut try_strong) {
+            let mut try_xml = rest;
+            if let Ok(tag) = parse_inline_xml_tag.parse_next(&mut try_xml) {
                 i += tag.len();
                 last_safe = i;
                 prev_was_numeric_context = false;
@@ -733,6 +752,8 @@ pub fn split_stable_streaming_prefix(buf: &str) -> (&str, &str) {
             }
             if "<strong>".starts_with(rest)
                 || (rest.starts_with("<strong>") && !rest.contains("</strong>"))
+                || "<laughter>".starts_with(rest)
+                || (rest.starts_with("<laughter>") && !rest.contains("</laughter>"))
             {
                 break;
             }

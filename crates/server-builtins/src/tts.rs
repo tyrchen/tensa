@@ -748,8 +748,22 @@ async fn handle_audio_speech(
             seed: req.seed.unwrap_or(1986),
         };
         let sample_rate = handle.sample_rate();
+        let time_pitch = crate::cosyvoice3::CosyVoice3TimePitch {
+            speed: req.speed,
+            preserve_pitch: req.preserve_pitch,
+            pitch_semitones: req.pitch_semitones,
+        };
 
         if req.stream {
+            let time_pitch_proc = match time_pitch.into_processor(sample_rate) {
+                Ok(tp) => tp,
+                Err(crate::cosyvoice3::CosyVoice3HttpError::BadRequest(err)) => {
+                    return api_error(StatusCode::BAD_REQUEST, "invalid_speed", err);
+                }
+                Err(crate::cosyvoice3::CosyVoice3HttpError::Internal(err)) => {
+                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err);
+                }
+            };
             let cancel = Arc::new(AtomicBool::new(false));
             let stream_rx = match handle.synthesize_stream(cv3_req, Arc::clone(&cancel)).await {
                 Ok(rx) => rx,
@@ -757,27 +771,73 @@ async fn handle_audio_speech(
             };
             let cancel_guard = CancelOnDrop(cancel);
             let byte_stream = futures_util::stream::unfold(
-                (stream_rx, Some(lease), cancel_guard),
-                |(mut rx, lease_guard, cancel_guard)| async move {
+                (
+                    stream_rx,
+                    Some(lease),
+                    cancel_guard,
+                    Some(time_pitch_proc),
+                    false,
+                ),
+                |(mut rx, lease_guard, cancel_guard, mut tp_opt, finished)| async move {
+                    if finished {
+                        return None;
+                    }
                     match rx.recv().await {
                         Some(tensa_cosyvoice3::StreamEvent::Chunk(chunk)) => {
-                            let bytes = f32_pcm_to_s16le(&chunk.samples);
+                            let bytes = if let Some(ref mut tp) = tp_opt
+                                && !tp.is_passthrough()
+                            {
+                                match tp.push(&chunk.samples) {
+                                    Ok(processed) => f32_pcm_to_s16le(&processed),
+                                    Err(err) => {
+                                        drop(lease_guard);
+                                        return Some((
+                                            Err(std::io::Error::other(err.to_string())),
+                                            (rx, None, cancel_guard, None, true),
+                                        ));
+                                    }
+                                }
+                            } else {
+                                f32_pcm_to_s16le(&chunk.samples)
+                            };
                             Some((
                                 Ok::<_, std::io::Error>(bytes),
-                                (rx, lease_guard, cancel_guard),
+                                (rx, lease_guard, cancel_guard, tp_opt, false),
                             ))
                         }
                         Some(tensa_cosyvoice3::StreamEvent::Error(err)) => {
                             drop(lease_guard);
-                            Some((Err(std::io::Error::other(err)), (rx, None, cancel_guard)))
+                            Some((
+                                Err(std::io::Error::other(err)),
+                                (rx, None, cancel_guard, None, true),
+                            ))
                         }
                         Some(tensa_cosyvoice3::StreamEvent::Done(_)) | None => {
                             drop(lease_guard);
+                            if let Some(mut tp) = tp_opt.take()
+                                && !tp.is_passthrough()
+                            {
+                                match tp.finish() {
+                                    Ok(tail) if !tail.is_empty() => {
+                                        return Some((
+                                            Ok::<_, std::io::Error>(f32_pcm_to_s16le(&tail)),
+                                            (rx, None, cancel_guard, None, true),
+                                        ));
+                                    }
+                                    Ok(_) => {}
+                                    Err(err) => {
+                                        return Some((
+                                            Err(std::io::Error::other(err.to_string())),
+                                            (rx, None, cancel_guard, None, true),
+                                        ));
+                                    }
+                                }
+                            }
                             None
                         }
                         Some(_) => Some((
                             Ok::<_, std::io::Error>(Vec::new()),
-                            (rx, lease_guard, cancel_guard),
+                            (rx, lease_guard, cancel_guard, tp_opt, false),
                         )),
                     }
                 },
@@ -799,17 +859,19 @@ async fn handle_audio_speech(
         let format = req.response_format.trim().to_ascii_lowercase();
         let cancel = Arc::new(AtomicBool::new(false));
         let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
-        let outcome =
-            match crate::cosyvoice3::synthesize_cosyvoice3(&handle, cv3_req, &format, cancel).await
-            {
-                Ok(out) => out,
-                Err(crate::cosyvoice3::CosyVoice3HttpError::BadRequest(err)) => {
-                    return api_error(StatusCode::BAD_REQUEST, "tts_failed", err);
-                }
-                Err(crate::cosyvoice3::CosyVoice3HttpError::Internal(err)) => {
-                    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err);
-                }
-            };
+        let outcome = match crate::cosyvoice3::synthesize_cosyvoice3(
+            &handle, cv3_req, &format, time_pitch, cancel,
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(crate::cosyvoice3::CosyVoice3HttpError::BadRequest(err)) => {
+                return api_error(StatusCode::BAD_REQUEST, "tts_failed", err);
+            }
+            Err(crate::cosyvoice3::CosyVoice3HttpError::Internal(err)) => {
+                return api_error(StatusCode::INTERNAL_SERVER_ERROR, "tts_failed", err);
+            }
+        };
         let peak_mb = loaded_cv3.memory_bytes() / (1024 * 1024);
         drop(lease);
 
@@ -819,6 +881,8 @@ async fn handle_audio_speech(
                 "engine": "cosyvoice3",
                 "voice": req.voice,
                 "instruct": instruct,
+                "speed": req.speed,
+                "pitchSemitones": req.pitch_semitones,
                 "sampleRate": outcome.sample_rate,
                 "durationMs": outcome.duration_ms,
                 "elapsedMs": outcome.elapsed_ms,
