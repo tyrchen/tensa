@@ -126,6 +126,24 @@ enum Command {
         /// Stage 3 WeSpeaker WSS weight.
         #[arg(long, default_value_t = 2.0)]
         w_wss: f32,
+        /// Stage 3 predictor feature loss weight.
+        #[arg(long, default_value_t = 1.0)]
+        w_pred: f32,
+        /// Stage 3 Log-Mel L1 loss weight.
+        #[arg(long, default_value_t = 15.0)]
+        w_mel: f32,
+        /// Stage 3 Multi-Resolution STFT L1 loss weight.
+        #[arg(long, default_value_t = 1.0)]
+        w_spec: f32,
+        /// Stage 3 adversarial loss weight.
+        #[arg(long, default_value_t = 1.0)]
+        w_adv: f32,
+        /// Stage 3 discriminator feature-matching loss weight.
+        #[arg(long, default_value_t = 2.0)]
+        w_fm: f32,
+        /// Equal-weight language bucket sampling across `sample.lang`.
+        #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
+        balanced_lang: bool,
         /// Apply WSS every N steps.
         #[arg(long, default_value_t = 4)]
         wss_every: usize,
@@ -426,6 +444,12 @@ fn run() -> Result<()> {
             init_weights,
             wespeaker,
             w_wss,
+            w_pred,
+            w_mel,
+            w_spec,
+            w_adv,
+            w_fm,
+            balanced_lang,
             wss_every,
             utmos,
             voices,
@@ -459,11 +483,11 @@ fn run() -> Result<()> {
                 grad_clip: 1.0,
                 detach_lf0,
                 train_voice_table_s3: unfreeze_all,
-                w_adv: 1.0,
-                w_fm: 2.0,
-                w_mel: 15.0,
-                w_spec: 1.0,
-                w_pred: 1.0,
+                w_adv,
+                w_fm,
+                w_mel,
+                w_spec,
+                w_pred,
                 w_wss,
                 wss_every,
                 log_every,
@@ -476,6 +500,7 @@ fn run() -> Result<()> {
                 wespeaker_weights: wespeaker,
                 utmos_weights: utmos,
                 voices: voice_list,
+                balanced_lang,
             };
             train_chotu(&dev, pred_cfg, voc_cfg, &samples, &tcfg)
         }

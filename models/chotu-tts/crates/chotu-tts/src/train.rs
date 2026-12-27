@@ -101,6 +101,10 @@ pub struct ChotuTrainConfig {
     pub utmos_weights: Option<PathBuf>,
     /// Optional speaker names list written to checkpoint metadata.
     pub voices: Vec<String>,
+    /// Equal-weight language bucket sampling across `sample.lang` (for multilingual /
+    /// code-switching corpora where minority slices would otherwise be starved).
+    #[serde(default)]
+    pub balanced_lang: bool,
 }
 
 /// Computes cosine LR scale matching upstream `training/config.py::lr_scale`.
@@ -365,6 +369,19 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
         cfg.voices.clone()
     };
 
+    let mut train_by_lang: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for &i in &train_idx {
+        train_by_lang
+            .entry(samples[i].lang.clone())
+            .or_default()
+            .push(i);
+    }
+    let train_lang_buckets: Vec<Vec<usize>> = train_by_lang.into_values().collect();
+    let mut val_by_lang: BTreeMap<String, usize> = BTreeMap::new();
+    for &i in &val_idx {
+        val_by_lang.entry(samples[i].lang.clone()).or_insert(i);
+    }
+
     for step in 0..cfg.steps {
         let sc = lr_scale(step, cfg.steps, cfg.warmup_steps, cfg.min_lr_ratio);
         opt_pred.set_lr(cfg.lr * sc);
@@ -373,7 +390,15 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
         }
 
         let batch_refs: Vec<&ChotuSample> = (0..cfg.batch_size)
-            .map(|_| &samples[train_idx[rng.random_range(0..train_idx.len())]])
+            .map(|_| {
+                let idx = if cfg.balanced_lang && train_lang_buckets.len() > 1 {
+                    let b = &train_lang_buckets[rng.random_range(0..train_lang_buckets.len())];
+                    b[rng.random_range(0..b.len())]
+                } else {
+                    train_idx[rng.random_range(0..train_idx.len())]
+                };
+                &samples[idx]
+            })
             .collect();
         let batch = build_batch(
             dev,
@@ -579,30 +604,34 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
 
         if cfg.eval_every > 0 && (step + 1).is_multiple_of(cfg.eval_every) && !val_idx.is_empty() {
             let _ng = GradModeGuard::no_grad();
-            let v_sample = &samples[val_idx[0]];
-            let (durs, out) = predictor.infer_single(dev, &v_sample.ids, v_sample.spk_id as i32)?;
-            let mut val_mos = 0.0_f32;
-            if let Some(ref u) = utmos {
-                let wav = vocoder.forward(
-                    &out.lf0,
-                    &out.voi,
-                    &out.mcep,
-                    &out.bap,
-                    &out.latent,
-                    &out.energy,
-                    &out.dec_spk,
-                    true,
-                )?;
-                let w24 = wav.data().to_vec_f32()?;
-                let w16 = resample_24k_to_16k(&w24);
-                val_mos = u.score_16k(&w16)?;
+            for (lang, &vi) in &val_by_lang {
+                let v_sample = &samples[vi];
+                let (durs, out) =
+                    predictor.infer_single(dev, &v_sample.ids, v_sample.spk_id as i32)?;
+                let mut val_mos = 0.0_f32;
+                if let Some(ref u) = utmos {
+                    let wav = vocoder.forward(
+                        &out.lf0,
+                        &out.voi,
+                        &out.mcep,
+                        &out.bap,
+                        &out.latent,
+                        &out.energy,
+                        &out.dec_spk,
+                        true,
+                    )?;
+                    let w24 = wav.data().to_vec_f32()?;
+                    let w16 = resample_24k_to_16k(&w24);
+                    val_mos = u.score_16k(&w16)?;
+                }
+                info!(
+                    step = step + 1,
+                    lang = %lang,
+                    val_frames = durs.iter().sum::<usize>(),
+                    val_utmos = val_mos,
+                    "eval"
+                );
             }
-            info!(
-                step = step + 1,
-                val_frames = durs.iter().sum::<usize>(),
-                val_utmos = val_mos,
-                "eval"
-            );
         }
 
         if (step + 1).is_multiple_of(cfg.save_every.max(1)) || step + 1 == cfg.steps {

@@ -26,6 +26,23 @@ from misaki import zh
 
 _LATIN = re.compile(r"[A-Za-z][A-Za-z0-9'’\-\.]*(?:\s+[A-Za-z][A-Za-z0-9'’\-\.]*)*")
 _ACRONYM = re.compile(r"^[A-Z]{2,5}$")
+_SPELL_ACRONYMS = {
+    "AI", "API", "ASR", "CI", "CD", "CLI", "CPU", "CSS", "CSV", "DB", "DNS",
+    "FPS", "GPU", "HTML", "HTTP", "HTTPS", "ID", "IO", "LLM", "ML", "OS",
+    "PDF", "PNG", "PR", "QA", "QPS", "RGB", "RPC", "RTF", "RTT", "SDK",
+    "SQL", "SSH", "SSL", "TCP", "TLS", "TPS", "TTS", "UDP", "UI", "URI",
+    "URL", "UTF", "UX", "WAV", "XML",
+}
+
+
+def _is_letter_acronym(tok: str) -> bool:
+    if not _ACRONYM.match(tok):
+        return False
+    if tok in _SPELL_ACRONYMS:
+        return True
+    # Spell out all-consonant uppercase abbreviations (e.g. PR, GPU, SQL, CLI),
+    # while letting pronounceable words like JSON, ONNX, CUDA, WASM go to English G2P.
+    return not any(c in "AEIOU" for c in tok)
 _CJK = re.compile(r"[\u4e00-\u9fff]")
 _PUNCT = str.maketrans({
     "，": ",", "。": ".", "？": "?", "！": "!", "、": ",",
@@ -247,7 +264,7 @@ class BilingualFrontend:
                 tail = span[-1] + tail
                 span = span[:-1]
             for tok in span.split():
-                if _ACRONYM.match(tok):
+                if _is_letter_acronym(tok):
                     ipa = " ".join(_ZH_LETTERS[c] for c in tok)
                 else:
                     ipa = self._en_ipa(tok, british=False)

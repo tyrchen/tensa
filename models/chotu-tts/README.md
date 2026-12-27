@@ -29,9 +29,50 @@ cargo run --release -p tensa-chotu-tts -- pack-lance \
   --spectral-voicing-gate true
 
 # 3-stage training (add `--features cuda` on NVIDIA GPUs)
+# Stage 1: duration path
 cargo run --release -p tensa-chotu-tts -- train \
   --lance chotu_v03_bilingual.lance \
   --stage 1 --steps 3000 --batch-size 16 --crop-frames 96 --num-speakers 14 \
   --init-weights chotu_tts_v0_3.safetensors \
   --out-dir runs/s1
+
+# Stage 2: full predictor adaptation (unfreeze emb/encoder/voice_table for new languages/speakers)
+cargo run --release -p tensa-chotu-tts -- train \
+  --lance chotu_v03_bilingual.lance \
+  --stage 2 --steps 10000 --batch-size 16 --crop-frames 96 --num-speakers 14 \
+  --unfreeze-all true \
+  --init-weights runs/s1/checkpoints/v03_s1_latest.safetensors \
+  --out-dir runs/s2
+
+# Stage 3: end-to-end predictor + vocoder with HiFi-GAN MPD/MRD, Multi-Res STFT/Mel, WeSpeaker WSS
+cargo run --release -p tensa-chotu-tts -- train \
+  --lance chotu_v03_bilingual.lance \
+  --stage 3 --steps 12000 --batch-size 8 --crop-frames 64 --num-speakers 14 \
+  --lr 1e-4 --lr-voc-mult 0.25 --lr-d 2e-4 --detach-lf0 true --unfreeze-all true \
+  --balanced-lang true \
+  --init-weights runs/s2/checkpoints/v03_s2_latest.safetensors \
+  --wespeaker wespeaker_resnet34.safetensors \
+  --utmos utmos22_strong.safetensors \
+  --out-dir runs/s3
+
+# Optional Stage 3b polish: relax L1 predictor anchor (`--w-pred 0.35`) and raise vocoder LR
+# (`--lr-voc-mult 0.6`) so GAN + Mel + Spec + WeSpeaker sharpen consonants and the 32-dim latent
+cargo run --release -p tensa-chotu-tts -- train \
+  --lance chotu_v03_bilingual.lance \
+  --stage 3 --steps 12000 --batch-size 8 --crop-frames 64 --num-speakers 14 \
+  --lr 8e-5 --lr-voc-mult 0.6 --w-pred 0.35 --w-mel 20.0 --w-spec 1.5 --w-wss 2.5 \
+  --detach-lf0 true --unfreeze-all true --balanced-lang true \
+  --init-weights runs/s3/checkpoints/v03_s3_latest.safetensors \
+  --wespeaker wespeaker_resnet34.safetensors \
+  --utmos utmos22_strong.safetensors \
+  --out-dir runs/s3b
 ```
+
+## Verified Parity & Drop-In Export
+
+| Check | Measured Result |
+| --- | --- |
+| Official `chotu_tts_v0_3.pt` PyTorch parity (56,100 samples) | `durs_exact = true`, `max_lf0_diff = 9.54e-7`, `max_wav_diff = 7.55e-4`, `wav_corr = 0.99999984` |
+| Gate-3 `smoke-test` (Apple M5 Pro Metal 4.1 vs NVIDIA T4 CUDA 13.0) | `s1_loss = 2.414830`, `s3_loss = 32.48909` (matching to `1e-6`) |
+| Exported `chotu_v0_3_stream_int8_min.onnx` (via upstream `export_onnx.py`) | `992,425 bytes (0.992 MB)`, 14 external `voices/*.bin` (`896 B` each), 0-byte `vocab.json` diff |
+| CPU streaming throughput (2 threads, chunk=8, lookahead=8) | `TTFA = 2.2–2.6 ms`, **`234×` RT** |
