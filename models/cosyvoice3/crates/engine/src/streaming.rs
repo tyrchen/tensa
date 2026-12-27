@@ -22,7 +22,10 @@ use crate::{
     },
     gpu_flow_cache::FlowStreamCache,
     hift::HiFtStreamState,
-    lm::{HARD_MAX_SPEECH_TOKENS, LmKvCache, compute_speech_token_bounds, ras_sampling},
+    lm::{
+        HARD_MAX_SPEECH_TOKENS, LmKvCache, MAX_CONSECUTIVE_SILENT_TOKENS,
+        compute_speech_token_bounds, is_silent_speech_token, ras_sampling,
+    },
     voice_cache::VoiceProfile,
 };
 
@@ -131,6 +134,9 @@ struct ActiveState {
     total_samples: usize,
     /// Whether the LM hit the circuit breaker limit.
     truncated: bool,
+    /// Trailing consecutive FSQ silent/breath tokens (suppressed past
+    /// [`MAX_CONSECUTIVE_SILENT_TOKENS`]).
+    consecutive_silent: usize,
     /// Wall-clock start timestamp for TTFA & RTF telemetry.
     started_at: Instant,
 }
@@ -256,6 +262,7 @@ impl BiStreamSession {
             chunk_index: 0,
             total_samples: 0,
             truncated: false,
+            consecutive_silent: 0,
             started_at: Instant::now(),
         };
         Ok(Self {
@@ -487,8 +494,16 @@ impl BiStreamSession {
                 }
                 st.raw_out_tokens.push(top_id);
                 if top_id < cfg.speech_token_size as u32 {
-                    st.speech_tokens.push(top_id);
                     st.lm_input = lm.speech_embed(top_id)?.to_vec();
+                    if is_silent_speech_token(top_id) {
+                        st.consecutive_silent += 1;
+                        if st.consecutive_silent > MAX_CONSECUTIVE_SILENT_TOKENS {
+                            continue;
+                        }
+                    } else {
+                        st.consecutive_silent = 0;
+                    }
+                    st.speech_tokens.push(top_id);
                 } else {
                     st.lm_input.clear();
                     hit_terminal = true;
@@ -614,8 +629,16 @@ impl BiStreamSession {
                 hit_eos = true;
                 break;
             }
-            st.speech_tokens.push(top_id);
             st.lm_input = lm.speech_embed(top_id)?.to_vec();
+            if is_silent_speech_token(top_id) {
+                st.consecutive_silent += 1;
+                if st.consecutive_silent > MAX_CONSECUTIVE_SILENT_TOKENS {
+                    continue;
+                }
+            } else {
+                st.consecutive_silent = 0;
+            }
+            st.speech_tokens.push(top_id);
             if let Some(chunk) = Self::maybe_emit_chunk(engine, &mut st, false)?
                 && let ControlFlow::Break(reason) = on_chunk(chunk)
             {

@@ -110,15 +110,6 @@ impl CosyVoice3Engine {
         })?;
         let store = WeightStore::open(dir)?;
         let residency_bytes = store.total_bytes();
-        let model_fingerprint = format!(
-            "{}:{}:{}",
-            cfg.architecture,
-            cfg.llm_variant,
-            audio_sha256_hex(dir.to_string_lossy().as_bytes())
-                .get(..16)
-                .unwrap_or("local")
-        );
-
         let camp_tensors = store.export_campplus_tensors()?;
         let campplus = CampPlus::from_tensors(&camp_tensors)?;
         let speech_tokenizer = if store.contains("encoder.conv1.weight") {
@@ -129,6 +120,15 @@ impl CosyVoice3Engine {
         } else {
             None
         };
+        let model_fingerprint = format!(
+            "{}:{}:{}:s3={}",
+            cfg.architecture,
+            cfg.llm_variant,
+            audio_sha256_hex(dir.to_string_lossy().as_bytes())
+                .get(..16)
+                .unwrap_or("local"),
+            u8::from(speech_tokenizer.is_some())
+        );
         let lm = CosyVoice3Lm::from_weights(&store, &cfg)?;
         let flow = CausalMaskedDiffWithDiT::from_weights(&store, &cfg)?;
         let hift = CausalHiFTGenerator::from_weights(&store, &cfg)?;
@@ -167,15 +167,6 @@ impl CosyVoice3Engine {
             CosyVoice3Error::Tokenizer(format!("failed to load {}: {e}", tok_path.display()))
         })?;
         let store = WeightStore::open(dir)?;
-        let model_fingerprint = format!(
-            "{}:{}:{}",
-            cfg.architecture,
-            cfg.llm_variant,
-            audio_sha256_hex(dir.to_string_lossy().as_bytes())
-                .get(..16)
-                .unwrap_or("local")
-        );
-
         let camp_tensors = store.export_campplus_tensors()?;
         let campplus = CampPlus::from_tensors(&camp_tensors)?;
         let speech_tokenizer = if store.contains("encoder.conv1.weight") {
@@ -186,6 +177,15 @@ impl CosyVoice3Engine {
         } else {
             None
         };
+        let model_fingerprint = format!(
+            "{}:{}:{}:s3={}",
+            cfg.architecture,
+            cfg.llm_variant,
+            audio_sha256_hex(dir.to_string_lossy().as_bytes())
+                .get(..16)
+                .unwrap_or("local"),
+            u8::from(speech_tokenizer.is_some())
+        );
         let lm = CosyVoice3Lm::from_embeddings_only(&store, &cfg)?;
         let gpu_accel = CosyGpuAccelerator::from_weights(gpu_runtime, &store, &cfg)?;
         let residency_bytes = gpu_accel.residency_bytes().max(store.total_bytes());

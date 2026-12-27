@@ -899,7 +899,8 @@ pub async fn resolve_or_download_model(
                 bail!("cannot combine `--update` with `--offline`");
             }
 
-            if !opts.check_updates
+            let (resolved_dir, companion, requires_tok, resolved_repo, was_latest) = if !opts
+                .check_updates
                 && let Some((cached_dir, _)) =
                     find_cached_snapshot_for_filter(&cache_dir, &repo_id, &opts.revision, filter)
             {
@@ -930,7 +931,45 @@ pub async fn resolve_or_download_model(
                     repo_id,
                     was_already_latest,
                 )
+            };
+
+            // Community MLX CosyVoice3 packs omit S3TokenizerV3; pull the companion
+            // `mlx-community/S3TokenizerV3` repo automatically so Flow DiT always gets acoustic
+            // prompt_mel conditioning and ZeroShot mode works out of the box.
+            if resolved_repo.starts_with("mlx-community/Fun-CosyVoice3-")
+                && !opts.offline
+                && find_cached_snapshot_for_filter(
+                    &cache_dir,
+                    "mlx-community/S3TokenizerV3",
+                    "main",
+                    DownloadFilter::FullModel,
+                )
+                .is_none()
+            {
+                let mut s3_opts = opts.clone();
+                s3_opts.revision = "main".to_owned();
+                if let Err(err) = download_repo_files(
+                    "mlx-community/S3TokenizerV3",
+                    &cache_dir,
+                    &s3_opts,
+                    DownloadFilter::FullModel,
+                )
+                .await
+                {
+                    tracing::warn!(
+                        error = %err,
+                        "optional companion mlx-community/S3TokenizerV3 download failed; \
+                         CosyVoice3 will run in cross-lingual fallback mode"
+                    );
+                }
             }
+            (
+                resolved_dir,
+                companion,
+                requires_tok,
+                resolved_repo,
+                was_latest,
+            )
         };
 
     // Resolve tokenizer.json (explicit -> inside model_dir -> companion HF repo when required).

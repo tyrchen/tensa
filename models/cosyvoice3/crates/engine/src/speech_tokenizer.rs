@@ -132,6 +132,16 @@ impl SpeechTokenizerV3 {
                 1,
                 cfg.fsmn_kernel_size,
             )?;
+            let mlp0_pfx = if store.contains(&format!("{p}.mlp.0.weight")) {
+                format!("{p}.mlp.0")
+            } else {
+                format!("{p}.mlp.layers.0")
+            };
+            let mlp2_pfx = if store.contains(&format!("{p}.mlp.2.weight")) {
+                format!("{p}.mlp.2")
+            } else {
+                format!("{p}.mlp.layers.2")
+            };
             blocks.push(EncoderBlockV3 {
                 attn_ln_w: get_1d_checked(store, &format!("{p}.attn_ln.weight"), d)?,
                 attn_ln_b: get_1d_checked(store, &format!("{p}.attn_ln.bias"), d)?,
@@ -145,20 +155,20 @@ impl SpeechTokenizerV3 {
                 fsmn_w: fsmn,
                 mlp_ln_w: get_1d_checked(store, &format!("{p}.mlp_ln.weight"), d)?,
                 mlp_ln_b: get_1d_checked(store, &format!("{p}.mlp_ln.bias"), d)?,
-                mlp0_w: get_2d_checked(store, &format!("{p}.mlp.0.weight"), mlp_dim, d)?,
-                mlp0_b: get_1d_checked(store, &format!("{p}.mlp.0.bias"), mlp_dim)?,
-                mlp2_w: get_2d_checked(store, &format!("{p}.mlp.2.weight"), d, mlp_dim)?,
-                mlp2_b: get_1d_checked(store, &format!("{p}.mlp.2.bias"), d)?,
+                mlp0_w: get_2d_checked(store, &format!("{mlp0_pfx}.weight"), mlp_dim, d)?,
+                mlp0_b: get_1d_checked(store, &format!("{mlp0_pfx}.bias"), mlp_dim)?,
+                mlp2_w: get_2d_checked(store, &format!("{mlp2_pfx}.weight"), d, mlp_dim)?,
+                mlp2_b: get_1d_checked(store, &format!("{mlp2_pfx}.bias"), d)?,
             });
         }
 
-        let proj_w = get_2d_checked(
-            store,
-            "quantizer._codebook.project_down.weight",
-            cfg.fsq_dim,
-            d,
-        )?;
-        let proj_b = get_1d_checked(store, "quantizer._codebook.project_down.bias", cfg.fsq_dim)?;
+        let proj_pfx = if store.contains("quantizer._codebook.project_down.weight") {
+            "quantizer._codebook.project_down"
+        } else {
+            "quantizer.fsq_codebook.project_down"
+        };
+        let proj_w = get_2d_checked(store, &format!("{proj_pfx}.weight"), cfg.fsq_dim, d)?;
+        let proj_b = get_1d_checked(store, &format!("{proj_pfx}.bias"), cfg.fsq_dim)?;
 
         Ok(Self {
             cfg: cfg.clone(),
@@ -440,18 +450,46 @@ fn layer_norm(x: &[f32], w: &[f32], b: &[f32], rows: usize, dim: usize, eps: f32
 
 fn linear(x: &[f32], w: &[f32], b: Option<&[f32]>, rows: usize, k: usize, n: usize) -> Vec<f32> {
     let mut out = vec![0.0_f32; rows * n];
-    for r in 0..rows {
-        let xr = &x[r * k..(r + 1) * k];
-        let dst = &mut out[r * n..(r + 1) * n];
-        for o in 0..n {
-            let mut acc = b.map_or(0.0_f32, |bias| bias[o]);
-            let wr = &w[o * k..(o + 1) * k];
-            for (&xv, &wv) in xr.iter().zip(wr.iter()) {
-                acc = xv.mul_add(wv, acc);
+    let n_threads = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(rows.max(1));
+    if n_threads <= 1 || rows.saturating_mul(n).saturating_mul(k) < 2_000_000 {
+        for r in 0..rows {
+            let xr = &x[r * k..(r + 1) * k];
+            let dst = &mut out[r * n..(r + 1) * n];
+            for o in 0..n {
+                let mut acc = b.map_or(0.0_f32, |bias| bias[o]);
+                let wr = &w[o * k..(o + 1) * k];
+                for (&xv, &wv) in xr.iter().zip(wr.iter()) {
+                    acc = xv.mul_add(wv, acc);
+                }
+                dst[o] = acc;
             }
-            dst[o] = acc;
         }
+        return out;
     }
+    let chunk_rows = rows.div_ceil(n_threads);
+    std::thread::scope(|s| {
+        for (ci, out_chunk) in out.chunks_mut(chunk_rows * n).enumerate() {
+            let r_start = ci * chunk_rows;
+            let r_count = out_chunk.len() / n;
+            s.spawn(move || {
+                for r_rel in 0..r_count {
+                    let xr = &x[(r_start + r_rel) * k..(r_start + r_rel + 1) * k];
+                    let dst = &mut out_chunk[r_rel * n..(r_rel + 1) * n];
+                    for o in 0..n {
+                        let mut acc = b.map_or(0.0_f32, |bias| bias[o]);
+                        let wr = &w[o * k..(o + 1) * k];
+                        for (&xv, &wv) in xr.iter().zip(wr.iter()) {
+                            acc = xv.mul_add(wv, acc);
+                        }
+                        dst[o] = acc;
+                    }
+                }
+            });
+        }
+    });
     out
 }
 

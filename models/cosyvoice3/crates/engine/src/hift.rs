@@ -37,22 +37,31 @@ struct F0PredictorWeights {
     classifier_b: f32,
 }
 
+/// Number of committed mel frames retained as sliding receptive-field context across streaming
+/// HiFT chunks (`32` frames = `0.64 s` = `15,360` samples, exceeding HiFT's full causal
+/// receptive field so every layer runs seamlessly without boundary artifacts).
+pub const HIFT_STREAM_CONTEXT_FRAMES: usize = 32;
+
 /// Persistent streaming phase & overlap state across causal HiFT chunks (`clade:DES-526` §6.2).
 #[derive(Debug, Clone)]
 pub struct HiFtStreamState {
-    /// Accumulated per-harmonic phase (in cycles `[0, 1)`) at the start of the next uncommitted
-    /// frame for seamless cross-chunk continuity.
+    /// Accumulated per-harmonic phase (in cycles `[0, 1)`) at the start of `context_mel[0]` (or
+    /// the next uncommitted frame when `context_mel` is empty).
     pub phase_cycles: Vec<f64>,
-    /// Trailing 1-frame PCM waveform (`upsample_scale` samples) from the previous nonfinal chunk,
-    /// cross-faded against the re-synthesized same time interval at the start of the next chunk.
+    /// Trailing 4 ms (`96` samples) PCM waveform from the previous nonfinal chunk, cross-faded
+    /// against the re-synthesized same time interval at the start of the next chunk.
     pub overlap_tail: Vec<f32>,
-    /// Trailing 1 mel frame (`in_channels` floats) from the previous nonfinal chunk prepended to
-    /// the next chunk so cross-fading blends identical time intervals with real lookahead context.
+    /// Trailing uncommitted lookahead mel frames from the previous nonfinal chunk (`lookahead`
+    /// frames × `in_channels`).
     pub overlap_mel: Vec<f32>,
-    /// Persistent PRNG state for NSF excitation noise across streaming chunks.
+    /// Sliding window of the trailing committed mel frames (up to [`HIFT_STREAM_CONTEXT_FRAMES`])
+    /// prepended to the next chunk so F0, NSF STFT, `source_downs`, `ups`, `resblocks`, and
+    /// `conv_post` share genuine continuous receptive-field history with zero chunk-boundary
+    /// reflection or zero-pad artifacts.
+    pub context_mel: Vec<f32>,
+    /// Persistent PRNG state aligned with `phase_cycles` for seamless NSF excitation continuity.
     pub prng_state: u64,
-    /// Per-layer causal `Conv1d` history buffers (`layer_key -> [C_in, cache_len]`) for seamless
-    /// receptive-field continuity across streaming chunks (`clade:REV-64`).
+    /// Optional auxiliary conv cache map retained for API compatibility.
     pub conv_caches: std::collections::HashMap<String, Vec<f32>>,
 }
 
@@ -66,17 +75,19 @@ impl HiFtStreamState {
             phase_cycles: vec![0.0_f64; n_harmonics],
             overlap_tail: Vec::new(),
             overlap_mel: Vec::new(),
+            context_mel: Vec::new(),
             prng_state: Self::INITIAL_PRNG_SEED,
             conv_caches: std::collections::HashMap::new(),
         }
     }
 
-    /// Resets all phase, PRNG, causal conv cache, and tail overlap state cleanly between
+    /// Resets all phase, PRNG, sliding context, and tail overlap state cleanly between
     /// utterances.
     pub fn reset(&mut self) {
         self.phase_cycles.fill(0.0);
         self.overlap_tail.clear();
         self.overlap_mel.clear();
+        self.context_mel.clear();
         self.prng_state = Self::INITIAL_PRNG_SEED;
         self.conv_caches.clear();
     }
@@ -270,6 +281,10 @@ impl CausalHiFTGenerator {
         mut stream_state: Option<&mut HiFtStreamState>,
     ) -> Result<Vec<f32>> {
         let in_ch = self.cfg.in_channels;
+        let ctx_frames = stream_state
+            .as_ref()
+            .filter(|st| st.context_mel.len().is_multiple_of(in_ch))
+            .map_or(0, |st| st.context_mel.len() / in_ch);
         let prev_pending_frames = stream_state
             .as_ref()
             .filter(|st| st.overlap_mel.len().is_multiple_of(in_ch))
@@ -286,8 +301,23 @@ impl CausalHiFTGenerator {
         let ups_prod: usize = self.cfg.upsample_rates.iter().product();
         let upsample_scale = ups_prod * self.cfg.istft_hop_len;
         let lookahead = self.conv_pre.kernel_size.saturating_sub(1).max(2);
-        let total_frames = n_frames + prev_pending_frames;
+        let new_total_frames = prev_pending_frames + n_frames;
+
+        if !finalize
+            && new_total_frames <= lookahead
+            && let Some(st) = stream_state
+        {
+            st.overlap_mel.extend_from_slice(mel_t80);
+            return Ok(Vec::new());
+        }
+
+        let total_frames = ctx_frames + new_total_frames;
         let mut full_mel_tc = Vec::with_capacity(total_frames * in_ch);
+        if ctx_frames > 0
+            && let Some(st) = stream_state.as_ref()
+        {
+            full_mel_tc.extend_from_slice(&st.context_mel[..ctx_frames * in_ch]);
+        }
         if prev_pending_frames > 0
             && let Some(st) = stream_state.as_ref()
         {
@@ -295,19 +325,13 @@ impl CausalHiFTGenerator {
         }
         full_mel_tc.extend_from_slice(mel_t80);
 
-        if !finalize
-            && total_frames <= lookahead
-            && let Some(st) = stream_state
-        {
-            st.overlap_mel = full_mel_tc;
-            return Ok(Vec::new());
-        }
-
-        let commit_frames = if stream_state.is_some() && !finalize {
-            total_frames.saturating_sub(lookahead)
+        let commit_new_frames = if stream_state.is_some() && !finalize {
+            new_total_frames.saturating_sub(lookahead)
         } else {
-            total_frames
+            new_total_frames
         };
+        let committed_end_frame = ctx_frames + commit_new_frames;
+        let next_ctx_start_frame = committed_end_frame.saturating_sub(HIFT_STREAM_CONTEXT_FRAMES);
 
         // Transpose [total_frames, in_ch] -> channel-major [in_ch, total_frames]
         let mut mel_ct = vec![0.0_f32; in_ch * total_frames];
@@ -324,7 +348,7 @@ impl CausalHiFTGenerator {
         let source = self.generate_nsf_source(
             &f0,
             upsample_scale,
-            commit_frames,
+            next_ctx_start_frame,
             stream_state.as_deref_mut(),
         );
 
@@ -408,29 +432,38 @@ impl CausalHiFTGenerator {
         }
 
         // Genuine same-time-interval 4 ms Hann cross-fade over the committed/withheld boundary
-        // while withholding the full `conv_pre` right-lookahead before committing audio.
+        // while slicing off the sliding warm-up context prefix.
         if let Some(st) = stream_state {
             const FADE_SAMPLES: usize = 96; // 4 ms @ 24 kHz
+            let start_sample = (ctx_frames * upsample_scale).min(wav.len());
+            let commit_end_sample = if finalize {
+                wav.len()
+            } else {
+                (committed_end_frame * upsample_scale).min(wav.len())
+            };
+            let mut emitted = wav[start_sample..commit_end_sample].to_vec();
             if !st.overlap_tail.is_empty() {
                 let prev_tail = std::mem::take(&mut st.overlap_tail);
-                let fade = FADE_SAMPLES.min(prev_tail.len()).min(wav.len());
+                let fade = FADE_SAMPLES.min(prev_tail.len()).min(emitted.len());
                 for (i, &prev) in prev_tail.iter().enumerate().take(fade) {
                     #[allow(clippy::cast_precision_loss)]
                     let alpha = 0.5_f32
                         * (1.0_f32 - (std::f32::consts::PI * (i as f32) / (fade as f32)).cos());
-                    wav[i] = prev * (1.0 - alpha) + wav[i] * alpha;
+                    emitted[i] = prev * (1.0 - alpha) + emitted[i] * alpha;
                 }
             }
             if finalize {
                 st.overlap_tail.clear();
                 st.overlap_mel.clear();
+                st.context_mel.clear();
             } else {
-                st.overlap_mel = full_mel_tc[commit_frames * in_ch..].to_vec();
-                let commit_samples = (commit_frames * upsample_scale).min(wav.len());
-                let tail_end = (commit_samples + FADE_SAMPLES).min(wav.len());
-                st.overlap_tail = wav[commit_samples..tail_end].to_vec();
-                wav.truncate(commit_samples);
+                st.context_mel =
+                    full_mel_tc[next_ctx_start_frame * in_ch..committed_end_frame * in_ch].to_vec();
+                st.overlap_mel = full_mel_tc[committed_end_frame * in_ch..].to_vec();
+                let tail_end = (commit_end_sample + FADE_SAMPLES).min(wav.len());
+                st.overlap_tail = wav[commit_end_sample..tail_end].to_vec();
             }
+            return Ok(emitted);
         }
 
         Ok(wav)

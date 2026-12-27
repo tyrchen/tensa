@@ -17,6 +17,19 @@ use crate::{
 /// Hard ceiling on generated speech tokens per utterance (~100 s @ 25 Hz) to prevent runaway loops.
 pub const HARD_MAX_SPEECH_TOKENS: usize = 2_500;
 
+/// Official Fun-CosyVoice 3.0 FSQ silent/breath token IDs filtered when repeating consecutively
+/// (`cosyvoice/cli/model.py::CosyVoice3Model.tts`).
+pub const SILENT_SPEECH_TOKENS: &[u32] = &[1, 2, 28, 29, 55, 248, 494, 2241, 2242, 2322, 2323];
+
+/// Maximum consecutive silent tokens kept before suppressing dead pauses (matches upstream `5`).
+pub const MAX_CONSECUTIVE_SILENT_TOKENS: usize = 5;
+
+/// Returns `true` if `token` is one of CosyVoice3's FSQ silent/breath token IDs.
+#[must_use]
+pub fn is_silent_speech_token(token: u32) -> bool {
+    SILENT_SPEECH_TOKENS.contains(&token)
+}
+
 /// Computes `(min_len, max_len)` speech-token bounds capped safely by [`HARD_MAX_SPEECH_TOKENS`]
 /// so oversized text inputs (`> 1,250` tokens at default `min_token_text_ratio = 2.0`) or
 /// non-finite ratios can never invert `clamp` bounds and panic.
@@ -525,6 +538,7 @@ impl CosyVoice3Lm {
         let mut out_tokens = Vec::new();
         let mut next_input = lm_input;
         let mut truncated = true;
+        let mut consecutive_silent = 0usize;
 
         for step in 0..max_len {
             if cancel.load(Ordering::Acquire) {
@@ -550,8 +564,16 @@ impl CosyVoice3Lm {
                 truncated = false;
                 break;
             }
-            out_tokens.push(token);
             next_input = self.speech_embed(token)?.to_vec();
+            if is_silent_speech_token(token) {
+                consecutive_silent += 1;
+                if consecutive_silent > MAX_CONSECUTIVE_SILENT_TOKENS {
+                    continue;
+                }
+            } else {
+                consecutive_silent = 0;
+            }
+            out_tokens.push(token);
         }
         kv.reset();
         Ok(LmGenerationOutput {

@@ -1288,12 +1288,8 @@ mod metal_e2e {
             .synthesize(&mel[..3 * 80], 3, false, Some(&mut st))
             .expect("gpu hift chunk 1");
         assert!(
-            !st.conv_caches.is_empty(),
-            "GPU HiFT must persist per-layer causal conv caches"
-        );
-        assert!(
-            st.conv_caches.contains_key("f0.1") && st.conv_caches.contains_key("f0.4"),
-            "GPU HiFT must persist F0 predictor left-causal conv caches across chunks"
+            !st.context_mel.is_empty(),
+            "GPU HiFT must retain sliding warm-up mel context across streaming chunks"
         );
         let c2 = gpu_hift
             .synthesize(&mel[3 * 80..], 3, true, Some(&mut st))
@@ -1304,18 +1300,23 @@ mod metal_e2e {
             wg.len(),
             "GPU HiFT 2-chunk streaming must conserve exact sample count"
         );
-        // With full conv_pre lookahead withheld + F0 conv caches persisted, the committed prefix
-        // `c1` must match continuous full-utterance GPU synthesis numerically!
-        let c1_max_diff = c1
+        // With full sliding mel context + right-lookahead withheld, the ENTIRE 2-chunk streaming
+        // waveform (`c1 || c2`) must match continuous full-utterance GPU synthesis numerically!
+        let mut combined = c1.clone();
+        combined.extend_from_slice(&c2);
+        let full_stream_max_diff = combined
             .iter()
-            .zip(&wg[..c1.len()])
+            .zip(&wg)
             .map(|(a, b)| (a - b).abs())
             .fold(0.0_f32, f32::max);
         assert!(
-            c1_max_diff < 2e-2,
-            "committed streaming prefix diverged from continuous synthesis: max_diff={c1_max_diff}"
+            full_stream_max_diff < 2e-2,
+            "sliding-context streaming diverged from continuous synthesis: \
+             max_diff={full_stream_max_diff}"
         );
-        assert!(st.overlap_tail.is_empty() && st.overlap_mel.is_empty());
+        assert!(
+            st.overlap_tail.is_empty() && st.overlap_mel.is_empty() && st.context_mel.is_empty()
+        );
 
         for splits in [&[2usize, 2, 2][..], &[1, 5][..]] {
             let mut st_split = HiFtStreamState::new(cfg.hifigan.nb_harmonics + 1);

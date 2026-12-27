@@ -708,9 +708,6 @@ kernel void audio_infer_nsf_sine_source_f32(
     const float inv_up = 1.0f / float(p.upsample_scale);
     const float f0 = f0_cur + (f0_next - f0_cur) * (float(sub) * inv_up);
     const float uv = (f0 > p.voiced_threshold) ? 1.0f : 0.0f;
-    // Upstream FunAudioLLM/CosyVoice (`DiT/modules.py::AttnProcessor`) applies
-    // `x_transformers.apply_rotary_pos_emb` with `rot_dim = head_dim` before splitting heads, so
-    // only head 0 is rotated and heads 1..N pass through unrotated.
     if (h == 0u) {
         uv_out[s] = uv;
     }

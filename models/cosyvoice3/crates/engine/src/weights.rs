@@ -179,17 +179,22 @@ impl WeightStore {
     #[allow(clippy::disallowed_types)]
     pub fn open(dir: impl AsRef<Path>) -> Result<Self> {
         let root = dir.as_ref().to_path_buf();
-        let mut shard_names: Vec<&str> = Vec::new();
+        let mut shard_paths: Vec<PathBuf> = Vec::new();
         if root.join("llm.safetensors").is_file() {
             for &name in CANONICAL_WEIGHT_FILES {
-                if root.join(name).is_file() {
-                    shard_names.push(name);
+                let p = root.join(name);
+                if p.is_file() {
+                    shard_paths.push(p);
                 }
             }
         } else if root.join("model.safetensors").is_file() {
-            shard_names.push("model.safetensors");
+            shard_paths.push(root.join("model.safetensors"));
             if root.join("speech_tokenizer_v3.safetensors").is_file() {
-                shard_names.push("speech_tokenizer_v3.safetensors");
+                shard_paths.push(root.join("speech_tokenizer_v3.safetensors"));
+            } else if root.join("s3tokenizer").join("model.safetensors").is_file() {
+                shard_paths.push(root.join("s3tokenizer").join("model.safetensors"));
+            } else if let Some(s3_path) = discover_companion_s3_tokenizer_v3(&root) {
+                shard_paths.push(s3_path);
             }
         } else {
             return Err(CosyVoice3Error::weight(
@@ -198,16 +203,19 @@ impl WeightStore {
             ));
         }
 
-        let mut shards = Vec::with_capacity(shard_names.len());
+        let mut shards = Vec::with_capacity(shard_paths.len());
         let mut index = HashMap::new();
-        for name in shard_names {
-            let path = root.join(name);
+        for path in shard_paths {
             let mut f = File::open(&path).map_err(|e| CosyVoice3Error::io(&path, e))?;
             let mut bytes = Vec::new();
             f.read_to_end(&mut bytes)
                 .map_err(|e| CosyVoice3Error::io(&path, e))?;
             let shard_idx = shards.len();
-            index_shard(&bytes, name, shard_idx, &mut index)?;
+            let display_name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("model.safetensors");
+            index_shard(&bytes, display_name, shard_idx, &mut index)?;
             shards.push(bytes);
         }
 
@@ -540,4 +548,42 @@ impl WeightStore {
         }
         Ok(out)
     }
+}
+
+/// Discovers a companion `mlx-community/S3TokenizerV3` snapshot in the local Hugging Face hub
+/// cache when loading an MLX single-file CosyVoice3 checkpoint (mirroring `mlx-audio-plus`).
+#[allow(clippy::disallowed_methods)]
+fn discover_companion_s3_tokenizer_v3(model_root: &Path) -> Option<PathBuf> {
+    // Only auto-attach from Hugging Face cache when `model_root` itself lives inside a hub cache
+    // (or when `TENSA_S3_TOKENIZER_V3_PATH` is explicitly configured), keeping synthetic unit-test
+    // tempdirs strictly isolated.
+    if let Ok(explicit) = std::env::var("TENSA_S3_TOKENIZER_V3_PATH") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+        if p.join("model.safetensors").is_file() {
+            return Some(p.join("model.safetensors"));
+        }
+    }
+    let hub_root = model_root.ancestors().find(|a| {
+        a.file_name().and_then(|s| s.to_str()) == Some("hub")
+            && a.join("models--mlx-community--S3TokenizerV3").is_dir()
+    })?;
+    let s3_repo = hub_root.join("models--mlx-community--S3TokenizerV3");
+    let snaps = s3_repo.join("snapshots");
+    if let Ok(main_rev) = std::fs::read_to_string(s3_repo.join("refs").join("main")) {
+        let cand = snaps.join(main_rev.trim()).join("model.safetensors");
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&snaps)
+        .ok()?
+        .filter_map(std::result::Result::ok)
+        .map(|e| e.path().join("model.safetensors"))
+        .filter(|p| p.is_file())
+        .collect();
+    entries.sort();
+    entries.into_iter().next()
 }
