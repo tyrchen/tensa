@@ -2,7 +2,8 @@
 //! forward & backward kernels on NVIDIA GPUs (A100 / H100 / L40S).
 //!
 //! Run on a CUDA host with:
-//! `cargo run --release -p tensa-ops --no-default-features --features cuda,train,train-vision,infer-bf16,infer-f32 --example vision_cuda_bench`
+//! `cargo run --release -p tensa-ops --no-default-features --features
+//! cuda,train,train-vision,infer-bf16,infer-f32 --example vision_cuda_bench`
 #![allow(
     clippy::print_stdout,
     clippy::unwrap_used,
@@ -134,184 +135,139 @@ fn main() {
             .alloc_zeroed_buffer(c_out * rank * 4, Placement::Host)
             .unwrap();
 
-        bench_op(
-            &format!("{label} fwd (base)"),
-            3,
-            20,
-            || {
-                let mut cmd = dev.begin_batch().unwrap();
-                fwd.conv2d_nchw_f32(
-                    &mut cmd,
-                    x.view(),
-                    w.view(),
-                    Some(bias.view()),
-                    y.view(),
-                    col.view(),
-                    gemm.view(),
-                    spec,
-                    VisionActivation::None,
-                )
-                .unwrap();
-                cmd.commit_and_wait().unwrap();
-            },
-        );
+        bench_op(&format!("{label} fwd (base)"), 3, 20, || {
+            let mut cmd = dev.begin_batch().unwrap();
+            fwd.conv2d_nchw_f32(
+                &mut cmd,
+                x.view(),
+                w.view(),
+                Some(bias.view()),
+                y.view(),
+                col.view(),
+                gemm.view(),
+                spec,
+                VisionActivation::None,
+            )
+            .unwrap();
+            cmd.commit_and_wait().unwrap();
+        });
 
-        bench_op(
-            &format!("{label} lora_fwd (Host LoRA)"),
-            3,
-            20,
-            || {
-                let mut cmd = dev.begin_batch().unwrap();
-                bwd.lora_conv2d_fwd_f32(
-                    &fwd,
-                    &mut cmd,
-                    x.view(),
-                    w.view(),
-                    Some(bias.view()),
-                    lora_a.view(),
-                    lora_b.view(),
-                    y.view(),
-                    col.view(),
-                    gemm.view(),
-                    lora_h.view(),
-                    spec,
-                    rank,
-                    1.0,
-                    VisionActivation::None,
-                )
-                .unwrap();
-                cmd.commit_and_wait().unwrap();
-            },
-        );
+        bench_op(&format!("{label} lora_fwd (Host LoRA)"), 3, 20, || {
+            let mut cmd = dev.begin_batch().unwrap();
+            bwd.lora_conv2d_fwd_f32(
+                &fwd,
+                &mut cmd,
+                x.view(),
+                w.view(),
+                Some(bias.view()),
+                lora_a.view(),
+                lora_b.view(),
+                y.view(),
+                col.view(),
+                gemm.view(),
+                lora_h.view(),
+                spec,
+                rank,
+                1.0,
+                VisionActivation::None,
+            )
+            .unwrap();
+            cmd.commit_and_wait().unwrap();
+        });
 
-        bench_op(
-            &format!("{label} lora_bwd (Host LoRA)"),
-            3,
-            20,
-            || {
-                let mut cmd = dev.begin_batch().unwrap();
-                bwd.lora_conv2d_bwd_f32(
-                    &fwd,
-                    &mut cmd,
-                    x.view(),
-                    dy.view(),
-                    w.view(),
-                    lora_a.view(),
-                    lora_b.view(),
-                    dx.view(),
-                    d_lora_a.view(),
-                    d_lora_b.view(),
-                    col.view(),
-                    gemm.view(),
-                    dcol.view(),
-                    lora_h.view(),
-                    lora_dh.view(),
-                    spec,
-                    rank,
-                    1.0,
-                    0.0,
-                    1.0,
-                )
-                .unwrap();
-                cmd.commit_and_wait().unwrap();
-            },
-        );
+        bench_op(&format!("{label} lora_bwd (Host LoRA)"), 3, 20, || {
+            let mut cmd = dev.begin_batch().unwrap();
+            bwd.lora_conv2d_bwd_f32(
+                &fwd,
+                &mut cmd,
+                x.view(),
+                dy.view(),
+                w.view(),
+                lora_a.view(),
+                lora_b.view(),
+                dx.view(),
+                d_lora_a.view(),
+                d_lora_b.view(),
+                col.view(),
+                gemm.view(),
+                dcol.view(),
+                lora_h.view(),
+                lora_dh.view(),
+                spec,
+                rank,
+                1.0,
+                0.0,
+                1.0,
+            )
+            .unwrap();
+            cmd.commit_and_wait().unwrap();
+        });
 
         // Component breakdown for the 64x64 128->128 representative layer
         if h == 64 {
-            bench_op(
-                "  -> im2col_nchw_f32 (64x64 C=128)",
-                3,
-                30,
-                || {
-                    let mut cmd = dev.begin_batch().unwrap();
-                    fwd.im2col_nchw_f32(&mut cmd, x.view(), col.view(), spec)
-                        .unwrap();
-                    cmd.commit_and_wait().unwrap();
-                },
-            );
-            bench_op(
-                "  -> col2im_nchw_f32 (64x64 C=128)",
-                3,
-                30,
-                || {
-                    let mut cmd = dev.begin_batch().unwrap();
-                    bwd.col2im_nchw_f32(&mut cmd, dcol.view(), dx.view(), spec, 0.0)
-                        .unwrap();
-                    cmd.commit_and_wait().unwrap();
-                },
-            );
-            bench_op(
-                "  -> nchw_to_nhwc_f32 (64x64 C=128)",
-                3,
-                30,
-                || {
-                    let mut cmd = dev.begin_batch().unwrap();
-                    fwd.nchw_to_nhwc_f32(&mut cmd, dy.view(), gemm.view(), batch, c_out, h * h)
-                        .unwrap();
-                    cmd.commit_and_wait().unwrap();
-                },
-            );
-            bench_op(
-                "  -> nhwc_to_nchw_f32 (64x64 C=128)",
-                3,
-                30,
-                || {
-                    let mut cmd = dev.begin_batch().unwrap();
-                    fwd.nhwc_to_nchw_f32(
-                        &mut cmd,
-                        gemm.view(),
-                        y.view(),
-                        batch,
-                        c_out,
-                        h * h,
-                        VisionActivation::None,
-                    )
+            bench_op("  -> im2col_nchw_f32 (64x64 C=128)", 3, 30, || {
+                let mut cmd = dev.begin_batch().unwrap();
+                fwd.im2col_nchw_f32(&mut cmd, x.view(), col.view(), spec)
                     .unwrap();
-                    cmd.commit_and_wait().unwrap();
-                },
-            );
-            bench_op(
-                "  -> linear_f32 GEMM (M=16384 K=1152 N=128)",
-                3,
-                30,
-                || {
-                    let mut cmd = dev.begin_batch().unwrap();
-                    fwd.linear_f32(
-                        &mut cmd,
-                        col.view(),
-                        w.view(),
-                        Some(bias.view()),
-                        gemm.view(),
-                        batch * h * h,
-                        c_in * 9,
-                        c_out,
-                    )
+                cmd.commit_and_wait().unwrap();
+            });
+            bench_op("  -> col2im_nchw_f32 (64x64 C=128)", 3, 30, || {
+                let mut cmd = dev.begin_batch().unwrap();
+                bwd.col2im_nchw_f32(&mut cmd, dcol.view(), dx.view(), spec, 0.0)
                     .unwrap();
-                    cmd.commit_and_wait().unwrap();
-                },
-            );
-            bench_op(
-                "  -> f32_gemm_nn dX (M=16384 K=128 N=1152)",
-                3,
-                30,
-                || {
-                    let mut cmd = dev.begin_batch().unwrap();
-                    bwd.f32_gemm_nn(
-                        &mut cmd,
-                        gemm.view(),
-                        w.view(),
-                        dcol.view(),
-                        batch * h * h,
-                        c_out,
-                        c_in * 9,
-                        1.0,
-                        0.0,
-                    )
+                cmd.commit_and_wait().unwrap();
+            });
+            bench_op("  -> nchw_to_nhwc_f32 (64x64 C=128)", 3, 30, || {
+                let mut cmd = dev.begin_batch().unwrap();
+                fwd.nchw_to_nhwc_f32(&mut cmd, dy.view(), gemm.view(), batch, c_out, h * h)
                     .unwrap();
-                    cmd.commit_and_wait().unwrap();
-                },
-            );
+                cmd.commit_and_wait().unwrap();
+            });
+            bench_op("  -> nhwc_to_nchw_f32 (64x64 C=128)", 3, 30, || {
+                let mut cmd = dev.begin_batch().unwrap();
+                fwd.nhwc_to_nchw_f32(
+                    &mut cmd,
+                    gemm.view(),
+                    y.view(),
+                    batch,
+                    c_out,
+                    h * h,
+                    VisionActivation::None,
+                )
+                .unwrap();
+                cmd.commit_and_wait().unwrap();
+            });
+            bench_op("  -> linear_f32 GEMM (M=16384 K=1152 N=128)", 3, 30, || {
+                let mut cmd = dev.begin_batch().unwrap();
+                fwd.linear_f32(
+                    &mut cmd,
+                    col.view(),
+                    w.view(),
+                    Some(bias.view()),
+                    gemm.view(),
+                    batch * h * h,
+                    c_in * 9,
+                    c_out,
+                )
+                .unwrap();
+                cmd.commit_and_wait().unwrap();
+            });
+            bench_op("  -> f32_gemm_nn dX (M=16384 K=128 N=1152)", 3, 30, || {
+                let mut cmd = dev.begin_batch().unwrap();
+                bwd.f32_gemm_nn(
+                    &mut cmd,
+                    gemm.view(),
+                    w.view(),
+                    dcol.view(),
+                    batch * h * h,
+                    c_out,
+                    c_in * 9,
+                    1.0,
+                    0.0,
+                )
+                .unwrap();
+                cmd.commit_and_wait().unwrap();
+            });
         }
     }
 
@@ -329,52 +285,42 @@ fn main() {
             .unwrap();
         let gw = dev.alloc_zeroed_buffer(c * 4, Placement::Device).unwrap();
         let gb = dev.alloc_zeroed_buffer(c * 4, Placement::Device).unwrap();
-        bench_op(
-            "group_norm_f32 B4 128x128 C=64 G=32",
-            3,
-            30,
-            || {
-                let mut cmd = dev.begin_batch().unwrap();
-                fwd.group_norm_f32(
-                    &mut cmd,
-                    x.view(),
-                    Some(gw.view()),
-                    Some(gb.view()),
-                    y.view(),
-                    batch,
-                    c,
-                    h * h,
-                    groups,
-                    1e-5,
-                    VisionActivation::Silu,
-                )
-                .unwrap();
-                cmd.commit_and_wait().unwrap();
-            },
-        );
-        bench_op(
-            "group_norm_bwd_f32 B4 128x128 C=64 G=32",
-            3,
-            30,
-            || {
-                let mut cmd = dev.begin_batch().unwrap();
-                bwd.group_norm_bwd_f32(
-                    &mut cmd,
-                    x.view(),
-                    dy.view(),
-                    Some(gw.view()),
-                    y.view(),
-                    batch,
-                    c,
-                    h * h,
-                    groups,
-                    1e-5,
-                    0.0,
-                )
-                .unwrap();
-                cmd.commit_and_wait().unwrap();
-            },
-        );
+        bench_op("group_norm_f32 B4 128x128 C=64 G=32", 3, 30, || {
+            let mut cmd = dev.begin_batch().unwrap();
+            fwd.group_norm_f32(
+                &mut cmd,
+                x.view(),
+                Some(gw.view()),
+                Some(gb.view()),
+                y.view(),
+                batch,
+                c,
+                h * h,
+                groups,
+                1e-5,
+                VisionActivation::Silu,
+            )
+            .unwrap();
+            cmd.commit_and_wait().unwrap();
+        });
+        bench_op("group_norm_bwd_f32 B4 128x128 C=64 G=32", 3, 30, || {
+            let mut cmd = dev.begin_batch().unwrap();
+            bwd.group_norm_bwd_f32(
+                &mut cmd,
+                x.view(),
+                dy.view(),
+                Some(gw.view()),
+                y.view(),
+                batch,
+                c,
+                h * h,
+                groups,
+                1e-5,
+                0.0,
+            )
+            .unwrap();
+            cmd.commit_and_wait().unwrap();
+        });
     }
 
     // MHA SDPA fwd & bwd (head_dim=32 AND head_dim=64, q_len=1024)
@@ -415,62 +361,55 @@ fn main() {
             .alloc_zeroed_buffer(batch * heads * seq * 4, Placement::Device)
             .unwrap();
         let scale = 1.0 / (hd as f32).sqrt();
-        bench_op(
-            &format!("{label} fwd"),
-            3,
-            20,
-            || {
-                let mut cmd = dev.begin_batch().unwrap();
-                fwd.mha_sdpa_f32(
-                    &mut cmd,
-                    q.view(),
-                    k.view(),
-                    v.view(),
-                    out.view(),
-                    batch,
-                    heads,
-                    seq,
-                    seq,
-                    hd,
-                    scale,
-                )
-                .unwrap();
-                cmd.commit_and_wait().unwrap();
-            },
-        );
-        bench_op(
-            &format!("{label} bwd"),
-            3,
-            20,
-            || {
-                let mut cmd = dev.begin_batch().unwrap();
-                bwd.mha_sdpa_bwd_f32(
-                    &mut cmd,
-                    q.view(),
-                    k.view(),
-                    v.view(),
-                    out.view(),
-                    dout.view(),
-                    dq.view(),
-                    dk.view(),
-                    dv.view(),
-                    lse.view(),
-                    delta.view(),
-                    batch,
-                    heads,
-                    seq,
-                    seq,
-                    hd,
-                    scale,
-                )
-                .unwrap();
-                cmd.commit_and_wait().unwrap();
-            },
-        );
+        bench_op(&format!("{label} fwd"), 3, 20, || {
+            let mut cmd = dev.begin_batch().unwrap();
+            fwd.mha_sdpa_f32(
+                &mut cmd,
+                q.view(),
+                k.view(),
+                v.view(),
+                out.view(),
+                batch,
+                heads,
+                seq,
+                seq,
+                hd,
+                scale,
+            )
+            .unwrap();
+            cmd.commit_and_wait().unwrap();
+        });
+        bench_op(&format!("{label} bwd"), 3, 20, || {
+            let mut cmd = dev.begin_batch().unwrap();
+            bwd.mha_sdpa_bwd_f32(
+                &mut cmd,
+                q.view(),
+                k.view(),
+                v.view(),
+                out.view(),
+                dout.view(),
+                dq.view(),
+                dk.view(),
+                dv.view(),
+                lse.view(),
+                delta.view(),
+                batch,
+                heads,
+                seq,
+                seq,
+                hd,
+                scale,
+            )
+            .unwrap();
+            cmd.commit_and_wait().unwrap();
+        });
     }
 
-    // 2. Full 4-stage UNet LoRA ResBlock + Attention Fwd+Bwd Step (matches companion PyTorch bench!)
-    println!("\n=== 2. Full Multi-Scale 128x128 UNet LoRA Fwd+Bwd Step (B={batch}, rank={rank}) ===");
+    // 2. Full 4-stage UNet LoRA ResBlock + Attention Fwd+Bwd Step (matches companion PyTorch
+    //    bench!)
+    println!(
+        "\n=== 2. Full Multi-Scale 128x128 UNet LoRA Fwd+Bwd Step (B={batch}, rank={rank}) ==="
+    );
     struct Stage {
         h: usize,
         c: usize,
@@ -711,12 +650,39 @@ fn main() {
                     let scale = 1.0 / (hd as f32).sqrt();
                     fwd.nchw_to_nhwc_f32(&mut cmd, s.y.view(), col.view(), batch, s.c, hw)
                         .unwrap();
-                    fwd.linear_f32(&mut cmd, col.view(), s.qkv_w.view(), None, s.q.view(), m, s.c, s.c)
-                        .unwrap();
-                    fwd.linear_f32(&mut cmd, col.view(), s.qkv_w.view(), None, s.k.view(), m, s.c, s.c)
-                        .unwrap();
-                    fwd.linear_f32(&mut cmd, col.view(), s.qkv_w.view(), None, s.v.view(), m, s.c, s.c)
-                        .unwrap();
+                    fwd.linear_f32(
+                        &mut cmd,
+                        col.view(),
+                        s.qkv_w.view(),
+                        None,
+                        s.q.view(),
+                        m,
+                        s.c,
+                        s.c,
+                    )
+                    .unwrap();
+                    fwd.linear_f32(
+                        &mut cmd,
+                        col.view(),
+                        s.qkv_w.view(),
+                        None,
+                        s.k.view(),
+                        m,
+                        s.c,
+                        s.c,
+                    )
+                    .unwrap();
+                    fwd.linear_f32(
+                        &mut cmd,
+                        col.view(),
+                        s.qkv_w.view(),
+                        None,
+                        s.v.view(),
+                        m,
+                        s.c,
+                        s.c,
+                    )
+                    .unwrap();
                     fwd.mha_sdpa_f32(
                         &mut cmd,
                         s.q.view(),
@@ -781,8 +747,18 @@ fn main() {
                     let scale = 1.0 / (hd as f32).sqrt();
                     fwd.nchw_to_nhwc_f32(&mut cmd, s.dy.view(), gemm.view(), batch, s.c, hw)
                         .unwrap();
-                    bwd.f32_gemm_nn(&mut cmd, gemm.view(), s.qkv_w.view(), col.view(), m, s.c, s.c, 1.0, 0.0)
-                        .unwrap();
+                    bwd.f32_gemm_nn(
+                        &mut cmd,
+                        gemm.view(),
+                        s.qkv_w.view(),
+                        col.view(),
+                        m,
+                        s.c,
+                        s.c,
+                        1.0,
+                        0.0,
+                    )
+                    .unwrap();
                     bwd.mha_sdpa_bwd_f32(
                         &mut cmd,
                         s.q.view(),
@@ -803,12 +779,42 @@ fn main() {
                         scale,
                     )
                     .unwrap();
-                    bwd.f32_gemm_nn(&mut cmd, s.dq.view(), s.qkv_w.view(), gemm.view(), m, s.c, s.c, 1.0, 0.0)
-                        .unwrap();
-                    bwd.f32_gemm_nn(&mut cmd, s.dk.view(), s.qkv_w.view(), gemm.view(), m, s.c, s.c, 1.0, 1.0)
-                        .unwrap();
-                    bwd.f32_gemm_nn(&mut cmd, s.dv.view(), s.qkv_w.view(), gemm.view(), m, s.c, s.c, 1.0, 1.0)
-                        .unwrap();
+                    bwd.f32_gemm_nn(
+                        &mut cmd,
+                        s.dq.view(),
+                        s.qkv_w.view(),
+                        gemm.view(),
+                        m,
+                        s.c,
+                        s.c,
+                        1.0,
+                        0.0,
+                    )
+                    .unwrap();
+                    bwd.f32_gemm_nn(
+                        &mut cmd,
+                        s.dk.view(),
+                        s.qkv_w.view(),
+                        gemm.view(),
+                        m,
+                        s.c,
+                        s.c,
+                        1.0,
+                        1.0,
+                    )
+                    .unwrap();
+                    bwd.f32_gemm_nn(
+                        &mut cmd,
+                        s.dv.view(),
+                        s.qkv_w.view(),
+                        gemm.view(),
+                        m,
+                        s.c,
+                        s.c,
+                        1.0,
+                        1.0,
+                    )
+                    .unwrap();
                     fwd.nhwc_to_nchw_f32(
                         &mut cmd,
                         gemm.view(),
@@ -919,11 +925,12 @@ fn main() {
         cmd.commit_and_wait().unwrap();
     };
 
-    let ms = bench_op(
-        "UNet 128x128 16-block LoRA fwd+bwd step",
-        2,
-        10,
-        || run_unet_step(&fwd, &bwd),
+    let ms = bench_op("UNet 128x128 16-block LoRA fwd+bwd step", 2, 10, || {
+        run_unet_step(&fwd, &bwd)
+    });
+    println!(
+        "  Throughput: {:.2} step/s ({:.1} img/s)",
+        1000.0 / ms,
+        1000.0 * batch as f64 / ms
     );
-    println!("  Throughput: {:.2} step/s ({:.1} img/s)", 1000.0 / ms, 1000.0 * batch as f64 / ms);
 }
