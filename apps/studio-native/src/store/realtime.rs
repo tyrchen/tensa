@@ -94,6 +94,9 @@ pub struct RealtimeState {
     pub call: CallState,
     /// The system instructions sent at the start of a call.
     pub instructions: String,
+    /// Optional saved voice sent in `session.update` (used by CosyVoice3 / voice-conditioned
+    /// talkers).
+    pub voice: Option<String>,
     /// How loud the microphone is, 0..1.
     pub mic_level: f32,
     /// The events so far, newest first.
@@ -117,6 +120,7 @@ impl Default for RealtimeState {
         Self {
             call: CallState::Disconnected,
             instructions: DEFAULT_INSTRUCTIONS.to_owned(),
+            voice: None,
             mic_level: 0.0,
             timeline: Vec::new(),
             live_transcript: String::new(),
@@ -276,7 +280,11 @@ pub fn start_call() {
     if realtime().with(|state| state.call) != CallState::Disconnected {
         return;
     }
-    let instructions = realtime().with(|state| state.instructions.clone());
+    let (instructions, selected_voice) =
+        realtime().with(|state| (state.instructions.clone(), state.voice.clone()));
+    let voice = selected_voice.filter(|v| !v.trim().is_empty()).or_else(|| {
+        store::speech::voices().with(|list| list.voices.first().map(|v| v.name.clone()))
+    });
     // As the web Studio: a new call clears only the live transcript; the
     // timeline goes on, newest first, and keeps its last [`TIMELINE_CAP`].
     update(|state| {
@@ -300,7 +308,7 @@ pub fn start_call() {
         *commands = Some(tx);
     }
     runner::root_spawn(async move {
-        run_call(instructions, rx).await;
+        run_call(instructions, voice, rx).await;
         if let Ok(mut commands) = COMMANDS.lock() {
             commands.take();
         }
@@ -321,6 +329,11 @@ pub fn interrupt() {
 pub fn set_instructions(instructions: &str) {
     let instructions = instructions.to_owned();
     update(move |state| state.instructions = instructions);
+}
+
+/// Changes the saved voice sent in `session.update` at the start of the next call.
+pub fn set_voice(voice: Option<String>) {
+    update(move |state| state.voice = voice);
 }
 
 /// Picks the WAV the reasoning test hears.
@@ -445,15 +458,20 @@ pub fn talker_model() -> Option<store::ModelSnapshot> {
     })
 }
 
-/// Refreshes the runtime the three cards describe.
+/// Refreshes the runtime the three cards describe and the saved voices list.
 pub fn load() {
     store::refresh_runtime();
+    store::speech::reload_voices();
 }
 
 /// The call: the microphone's chunks go up, the server's events come down,
 /// and the reply's audio goes to the speaker until it is cut or done.
-async fn run_call(instructions: String, mut commands: mpsc::Receiver<Command>) {
-    let outcome = call(instructions, &mut commands).await;
+async fn run_call(
+    instructions: String,
+    voice: Option<String>,
+    mut commands: mpsc::Receiver<Command>,
+) {
+    let outcome = call(instructions, voice, &mut commands).await;
     update(|state| {
         state.call = CallState::Disconnected;
         state.mic_level = 0.0;
@@ -469,7 +487,11 @@ async fn run_call(instructions: String, mut commands: mpsc::Receiver<Command>) {
     }
 }
 
-async fn call(instructions: String, commands: &mut mpsc::Receiver<Command>) -> Result<(), String> {
+async fn call(
+    instructions: String,
+    voice: Option<String>,
+    commands: &mut mpsc::Receiver<Command>,
+) -> Result<(), String> {
     // The socket first: when the models are not there, the microphone and
     // the speaker are never opened.
     let (socket, _) = tokio_tungstenite::connect_async(realtime::ws_url())
@@ -477,9 +499,12 @@ async fn call(instructions: String, commands: &mut mpsc::Receiver<Command>) -> R
         .map_err(|error| format!("could not open /v1/realtime: {error}"))?;
     let (mut sink, mut stream) = socket.split();
     let (mut microphone, speaker) = store::off_thread(open_call_audio).await?;
-    sink.send(Message::text(realtime::session_update(&instructions)))
-        .await
-        .map_err(|error| format!("could not configure the session: {error}"))?;
+    sink.send(Message::text(realtime::session_update(
+        &instructions,
+        voice.as_deref(),
+    )))
+    .await
+    .map_err(|error| format!("could not configure the session: {error}"))?;
     // The session is configured: the models behind it are in use (the web
     // Studio's `onModelActivity`).
     store::refresh_runtime();

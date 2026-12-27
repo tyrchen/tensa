@@ -1223,7 +1223,41 @@ mod metal_e2e {
             );
         }
 
-        // GPU HiFT streaming with per-layer conv_caches
+        // Streaming DiT Chunk KV + ConvPosEmbed cache parity across 3 incremental chunks vs
+        // stateless full-prefix recomputation.
+        let stream_tokens = [3u32, 7, 11, 15, 2, 9, 4, 8, 12, 6, 1];
+        let mut flow_cache = tensa_cosyvoice3::FlowStreamCache::new();
+        for (end, finalize) in [(5usize, false), (9usize, false), (11usize, true)] {
+            let (m_stateless, f_stateless) = gpu_dit
+                .infer_mel(&stream_tokens[..end], &[], &[], 0, &spk, true, finalize)
+                .expect("gpu dit stateless");
+            let (m_cached, f_cached) = gpu_dit
+                .infer_mel_cached(
+                    &stream_tokens[..end],
+                    &[],
+                    &[],
+                    0,
+                    &spk,
+                    true,
+                    finalize,
+                    Some(&mut flow_cache),
+                )
+                .expect("gpu dit cached");
+            assert_eq!(f_stateless, f_cached);
+            let max_diff = m_stateless
+                .iter()
+                .zip(&m_cached)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            assert!(
+                max_diff < 5e-2,
+                "DiT streaming KV cache drift at end={end}, finalize={finalize}: {max_diff}"
+            );
+        }
+        flow_cache.reset();
+
+        // GPU HiFT numerical parity vs CPU HiFT (verifies final-stage left reflection padding,
+        // centered-iSTFT alignment, and linear-F0-interpolated NSF excitation phase!).
         let cpu_hift = CausalHiFTGenerator::from_weights(&store, &cfg).expect("cpu hift");
         let gpu_hift =
             GpuCausalHiFT::from_weights(Arc::clone(&gpu), &store, &cfg).expect("gpu hift");
@@ -1232,6 +1266,22 @@ mod metal_e2e {
         let wg = gpu_hift.synthesize(&mel, 6, true, None).expect("gpu hift");
         assert_eq!(wc.len(), wg.len());
         assert!(wg.iter().all(|v| v.is_finite() && v.abs() <= 0.99 + 1e-5));
+        let hift_max_diff = wc
+            .iter()
+            .zip(&wg)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        let hift_rmse = (wc
+            .iter()
+            .zip(&wg)
+            .map(|(a, b)| f64::from(a - b).powi(2))
+            .sum::<f64>()
+            / (wc.len().max(1) as f64))
+            .sqrt();
+        assert!(
+            hift_max_diff < 5e-2 && hift_rmse < 1.5e-2,
+            "GPU HiFT numerical mismatch vs CPU HiFT: max_diff={hift_max_diff}, rmse={hift_rmse}"
+        );
 
         let mut st = HiFtStreamState::new(cfg.hifigan.nb_harmonics + 1);
         let c1 = gpu_hift
@@ -1311,6 +1361,38 @@ mod metal_e2e {
         assert!(!pcm.is_empty() && stats.sample_rate == COSYVOICE3_SAMPLE_RATE);
 
         let prof = engine.resolve_voice_profile(&req).expect("cached profile");
+        let old_sha = prof.audio_sha256.clone();
+
+        // Overwriting the same voice_id with different reference audio must refresh both memory
+        // and disk `.cv3_voice` caches instead of serving stale conditioning.
+        let alt_pcm: Vec<f32> = (0..24_000)
+            .map(|i| (i as f32 * 0.08).sin() * 0.12)
+            .collect();
+        let alt_wav = encode_wav_pcm16_bytes(&alt_pcm, COSYVOICE3_SAMPLE_RATE).expect("alt wav");
+        let req_updated = SynthesisRequest::builder()
+            .text("hello metal world")
+            .voice_id("metal_spk")
+            .ref_audio_bytes(alt_wav)
+            .seed(42)
+            .build();
+        let prof_updated = engine
+            .resolve_voice_profile(&req_updated)
+            .expect("refreshed profile");
+        assert_ne!(
+            prof_updated.audio_sha256, old_sha,
+            "overwriting voice_id with updated reference audio must refresh cached voice profile"
+        );
+        // Subsequent lookup by voice_id alone must observe the refreshed profile.
+        let req_by_id = SynthesisRequest::builder()
+            .text("hello metal world")
+            .voice_id("metal_spk")
+            .seed(42)
+            .build();
+        let prof_after = engine
+            .resolve_voice_profile(&req_by_id)
+            .expect("cached refreshed profile");
+        assert_eq!(prof_after.audio_sha256, prof_updated.audio_sha256);
+
         let mut sess = BiStreamSession::open(&engine, prof, None, None, None, 42).expect("open");
         let _ = sess
             .push_text(&engine, "hello metal", &cancel)
@@ -1414,7 +1496,9 @@ mod metal_e2e {
 
         // Stage-by-stage timing breakdown (warm voice cache)
         {
+            let t_v = std::time::Instant::now();
             let prof = engine.resolve_voice_profile(&req).expect("cached voice");
+            let voice_ms = t_v.elapsed().as_secs_f64() * 1_000.0;
             let sample_toks: Vec<u32> = (0..164u32).map(|i| (i * 13) % 6561).collect();
             let t_flow = std::time::Instant::now();
             let (mel, mel_frames) = engine
@@ -1437,8 +1521,49 @@ mod metal_e2e {
             let hift_ms = t_hift.elapsed().as_secs_f64() * 1_000.0;
             let wav_nan = wav.iter().filter(|v| !v.is_finite()).count();
             println!(
-                "[REAL-CV3] stages (164 tok / {mel_frames} mel): flow={flow_ms:.1}ms \
-                 (nan={mel_nan}) | hift={hift_ms:.1}ms (nan={wav_nan})"
+                "[REAL-CV3] stages (164 tok / {mel_frames} mel, prompt_mel={}): \
+                 voice={voice_ms:.1}ms | flow={flow_ms:.1}ms (nan={mel_nan}) | \
+                 hift={hift_ms:.1}ms (nan={wav_nan})",
+                prof.prompt_mel_frames
+            );
+
+            // Compare 5-chunk streaming DiT Flow with vs without FlowStreamCache
+            let t_uncached = std::time::Instant::now();
+            for end in [28usize, 53, 78, 103, 128] {
+                let _ = engine
+                    .flow_infer_mel(
+                        &sample_toks[..end],
+                        &prof.prompt_speech_tokens,
+                        &prof.prompt_mel,
+                        prof.prompt_mel_frames,
+                        &prof.speaker_embedding,
+                        true,
+                        end == 128,
+                    )
+                    .expect("uncached flow");
+            }
+            let uncached_ms = t_uncached.elapsed().as_secs_f64() * 1_000.0;
+            let mut fc = tensa_cosyvoice3::FlowStreamCache::new();
+            let t_cached = std::time::Instant::now();
+            for end in [28usize, 53, 78, 103, 128] {
+                let _ = engine
+                    .flow_infer_mel_cached(
+                        &sample_toks[..end],
+                        &prof.prompt_speech_tokens,
+                        &prof.prompt_mel,
+                        prof.prompt_mel_frames,
+                        &prof.speaker_embedding,
+                        true,
+                        end == 128,
+                        Some(&mut fc),
+                    )
+                    .expect("cached flow");
+            }
+            let cached_ms = t_cached.elapsed().as_secs_f64() * 1_000.0;
+            println!(
+                "[REAL-CV3] 5-chunk stream flow: uncached={uncached_ms:.1}ms vs \
+                 cached={cached_ms:.1}ms ({:.2}x)",
+                uncached_ms / cached_ms.max(0.1)
             );
         }
         assert!(

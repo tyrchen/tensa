@@ -20,17 +20,20 @@ use tensa_core::{
 };
 use tensa_ops::{
     AudioInferAddCtParams, AudioInferCacheExtractParams, AudioInferElemActParams,
-    AudioInferNsfSineParams, AudioInferSnakeParams, AudioInferStridedConv1dParams,
-    AudioInferUpsampleParams,
+    AudioInferNsfSineParams, AudioInferReflectPad1Params, AudioInferSnakeParams,
+    AudioInferStridedConv1dParams, AudioInferUpsampleParams,
 };
+
+const HIFT_CONV_COL_SCRATCH_BYTES: usize = 16 * 1024 * 1024;
+const HIFT_CONV_Y_SCRATCH_BYTES: usize = 4 * 1024 * 1024;
 
 use crate::{
     config::{CosyVoice3Config, HiFiGanConfig},
     error::{CosyVoice3Error, Result},
     gpu::{CosyGpuRuntime, GpuConv1d},
     gpu_hift_weights::{
-        GpuResBlock, GpuStridedConv1d, get_1d, get_2d, load_gpu_conv1d, load_gpu_conv1d_any,
-        load_gpu_resblock, load_gpu_strided_conv1d,
+        GpuResBlock, GpuStridedConv1d, StftLut, get_1d, get_2d, load_gpu_conv1d,
+        load_gpu_conv1d_any, load_gpu_resblock, load_gpu_strided_conv1d,
     },
     hift::HiFtStreamState,
     weights::WeightStore,
@@ -51,12 +54,7 @@ pub struct GpuCausalHiFT<B: Backend> {
     source_resblocks: Vec<GpuResBlock<B>>,
     resblocks: Vec<GpuResBlock<B>>,
     conv_post: GpuConv1d<B>,
-    hann_window: Vec<f64>,
-    hann_sq: Vec<f64>,
-    stft_cos: Vec<f64>,  // [n_bins * n_fft] (weighted by hann_window)
-    stft_sin: Vec<f64>,  // [n_bins * n_fft] (weighted by hann_window)
-    istft_cos: Vec<f64>, // [n_bins * n_fft] (weighted by mult / n_fft)
-    istft_sin: Vec<f64>, // [n_bins * n_fft] (weighted by mult / n_fft)
+    stft_lut: StftLut,
     rand_ini: Vec<f64>,
     scratch: Mutex<Option<ScratchArena<B>>>,
 }
@@ -200,30 +198,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
         let conv_post =
             load_gpu_conv1d(&gpu, store, &format!("{pfx}conv_post"), stft_ch, last_ch, 7)?;
 
-        let n_fft = cfg.istft_n_fft;
-        let n_bins = n_fft / 2 + 1;
-        #[allow(clippy::cast_precision_loss)]
-        let hann_window: Vec<f64> = (0..n_fft)
-            .map(|n| 0.5 * (1.0 - (2.0 * PI * (n as f64) / (n_fft as f64)).cos()))
-            .collect();
-        let hann_sq: Vec<f64> = hann_window.iter().map(|&w| w * w).collect();
-        let mut stft_cos = vec![0.0_f64; n_bins * n_fft];
-        let mut stft_sin = vec![0.0_f64; n_bins * n_fft];
-        let mut istft_cos = vec![0.0_f64; n_bins * n_fft];
-        let mut istft_sin = vec![0.0_f64; n_bins * n_fft];
-        #[allow(clippy::cast_precision_loss)]
-        for k in 0..n_bins {
-            let mult = if k == 0 || k + 1 == n_bins { 1.0 } else { 2.0 } / (n_fft as f64);
-            for n in 0..n_fft {
-                let angle = 2.0 * PI * (k as f64) * (n as f64) / (n_fft as f64);
-                let (s, c) = angle.sin_cos();
-                let w = hann_window[n];
-                stft_cos[k * n_fft + n] = w * c;
-                stft_sin[k * n_fft + n] = -w * s;
-                istft_cos[k * n_fft + n] = mult * c;
-                istft_sin[k * n_fft + n] = mult * s;
-            }
-        }
+        let stft_lut = StftLut::new(cfg.istft_n_fft, cfg.istft_hop_len);
         let mut rand_ini = vec![0.0_f64; n_harm];
         for (h, slot) in rand_ini.iter_mut().enumerate().skip(1) {
             #[allow(clippy::cast_precision_loss)]
@@ -246,12 +221,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
             source_resblocks,
             resblocks,
             conv_post,
-            hann_window,
-            hann_sq,
-            stft_cos,
-            stft_sin,
-            istft_cos,
-            istft_sin,
+            stft_lut,
             rand_ini,
             scratch: Mutex::new(None),
         })
@@ -343,7 +313,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
         )?;
 
         // 3. Fast LUT centered STFT(n_fft=16, hop=4) -> upload once; `source_downs` runs on GPU!
-        let (s_stft, n_stft) = self.stft_1d(&source_wav);
+        let (s_stft, n_stft) = self.stft_lut.stft_1d(&source_wav);
         let b_stft = self.gpu.upload_f32(&s_stft)?;
 
         let mut max_stage_elems = self.cfg.base_channels * total_frames;
@@ -355,7 +325,12 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 let cur_ch = self.cfg.base_channels >> i;
                 let next_ch = cur_ch / 2;
                 let up_t = sim_t * rate;
-                max_up_elems = max_up_elems.max(cur_ch * up_t);
+                let stage_t = if i + 1 == self.cfg.upsample_rates.len() {
+                    up_t + 1
+                } else {
+                    up_t
+                };
+                max_up_elems = max_up_elems.max(cur_ch * up_t).max(next_ch * stage_t);
                 let sd = &self.source_downs[i];
                 let left_pad = if sd.stride == 1 {
                     sd.kernel_size.saturating_sub(1)
@@ -368,12 +343,12 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 } else {
                     1
                 };
-                max_stage_elems = max_stage_elems.max(next_ch * up_t).max(next_ch * s_t);
+                max_stage_elems = max_stage_elems.max(next_ch * stage_t).max(next_ch * s_t);
                 stage_s_t.push((s_t, left_pad));
-                sim_t = up_t;
+                sim_t = stage_t;
             }
         }
-        let final_t = total_frames * upsample_prod;
+        let final_t = total_frames * upsample_prod + 1;
         let stft_ch = self.cfg.istft_n_fft + 2;
 
         // Upload any existing streaming conv caches up front and allocate tiny staging buffers for
@@ -388,8 +363,11 @@ impl<B: Backend> GpuCausalHiFT<B> {
 
         let b_spec = self.gpu.alloc_host_f32(stft_ch * final_t)?;
 
-        let need_arena =
-            align_up(max_stage_elems * 4) * 6 + align_up(max_up_elems * 4) + ARENA_ALIGN * 8;
+        let need_arena = align_up(max_stage_elems * 4) * 6
+            + align_up(max_up_elems * 4)
+            + align_up(HIFT_CONV_COL_SCRATCH_BYTES)
+            + align_up(HIFT_CONV_Y_SCRATCH_BYTES)
+            + ARENA_ALIGN * 10;
         let mut guard = self
             .scratch
             .lock()
@@ -415,18 +393,24 @@ impl<B: Backend> GpuCausalHiFT<B> {
         let rb_x_slot = arena.reserve(max_stage_elems * 4)?;
         let rb_t1_slot = arena.reserve(max_stage_elems * 4)?;
         let rb_t2_slot = arena.reserve(max_stage_elems * 4)?;
+        let col_slot = arena.reserve(HIFT_CONV_COL_SCRATCH_BYTES)?;
+        let y_act_slot = arena.reserve(HIFT_CONV_Y_SCRATCH_BYTES)?;
 
         let is_streaming = stream_state.is_some();
         let audio = self.gpu.audio();
         let mut batch = self.gpu.backend().begin_batch()?;
 
-        // 4. GPU `conv_pre` (right-pad lookahead)
-        self.conv_pre.encode_f32(
+        // 4. GPU `conv_pre` (right-pad lookahead via hardware-matrix GEMM Conv1d)
+        self.conv_pre.encode_f32_gemm(
             &self.gpu,
             &mut batch,
             b_mel.view(),
             None,
             arena.view(x_slot)?,
+            arena.view(col_slot)?,
+            HIFT_CONV_COL_SCRATCH_BYTES,
+            arena.view(y_act_slot)?,
+            HIFT_CONV_Y_SCRATCH_BYTES,
             total_frames,
             1,
             true,
@@ -471,6 +455,8 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 &self.ups[i],
                 arena.view(up_slot)?,
                 arena.view(x_slot)?,
+                arena.view(col_slot)?,
+                arena.view(y_act_slot)?,
                 up_t,
                 up_commit_t,
                 1,
@@ -480,6 +466,46 @@ impl<B: Backend> GpuCausalHiFT<B> {
             )?;
             cur_t = up_t;
             cur_commit_t = up_commit_t;
+
+            // Final upsample stage: 1-frame left reflection pad matching CPU `hift.rs:338-340`
+            // so `cur_t == final_t + 1 == s_t` aligns frame-for-frame with centered source STFT.
+            if i + 1 == self.cfg.upsample_rates.len() {
+                let padded_t = cur_t + 1;
+                audio.reflect_pad_left_1_ct_f32(
+                    &mut batch,
+                    arena.view(x_slot)?,
+                    arena.view(up_slot)?,
+                    AudioInferReflectPad1Params {
+                        channels: next_ch as u32,
+                        seq_len: cur_t as u32,
+                    },
+                )?;
+                let pad_elems = (next_ch * padded_t) as u32;
+                audio.elem_act_f32(
+                    &mut batch,
+                    arena.view(x_slot)?,
+                    arena.view(x_slot)?,
+                    AudioInferElemActParams {
+                        count: pad_elems,
+                        mode: 4,
+                        alpha: 0.0,
+                        pad: 0,
+                    },
+                )?;
+                audio.elem_act_f32(
+                    &mut batch,
+                    arena.view(up_slot)?,
+                    arena.view(x_slot)?,
+                    AudioInferElemActParams {
+                        count: pad_elems,
+                        mode: 3,
+                        alpha: 1.0,
+                        pad: 0,
+                    },
+                )?;
+                cur_t = padded_t;
+                cur_commit_t += 1;
+            }
 
             // Source branch strided Conv1d downsample + ResBlock + fusion on GPU
             let sd = &self.source_downs[i];
@@ -508,6 +534,8 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 arena.view(rb_x_slot)?,
                 arena.view(rb_t1_slot)?,
                 arena.view(rb_t2_slot)?,
+                arena.view(col_slot)?,
+                arena.view(y_act_slot)?,
                 next_ch,
                 s_t,
                 s_commit_t,
@@ -552,6 +580,8 @@ impl<B: Backend> GpuCausalHiFT<B> {
                     arena.view(rb_x_slot)?,
                     arena.view(rb_t1_slot)?,
                     arena.view(rb_t2_slot)?,
+                    arena.view(col_slot)?,
+                    arena.view(y_act_slot)?,
                     next_ch,
                     cur_t,
                     cur_commit_t,
@@ -615,6 +645,8 @@ impl<B: Backend> GpuCausalHiFT<B> {
             &self.conv_post,
             arena.view(x_slot)?,
             b_spec.view(),
+            arena.view(col_slot)?,
+            arena.view(y_act_slot)?,
             cur_t,
             cur_commit_t,
             1,
@@ -645,7 +677,7 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 imag[b * cur_t + t] = mag * s;
             }
         }
-        let mut wav = self.istft_1d(&real, &imag, cur_t);
+        let mut wav = self.stft_lut.istft_1d(&real, &imag, cur_t);
         for s in &mut wav {
             *s = s.clamp(-self.cfg.audio_limit, self.cfg.audio_limit);
         }
@@ -682,6 +714,8 @@ impl<B: Backend> GpuCausalHiFT<B> {
         conv: &'a GpuConv1d<B>,
         x_view: B::View<'a>,
         y_view: B::View<'a>,
+        col_view: B::View<'a>,
+        y_act_view: B::View<'a>,
         seq_len: usize,
         commit_len: usize,
         dilation: usize,
@@ -695,12 +729,16 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 .get(k)
                 .filter(|b| b.len_bytes() >= conv.c_in() * need_cache * 4)
         });
-        conv.encode_f32(
+        conv.encode_f32_gemm(
             &self.gpu,
             batch,
             x_view,
             prev_buf.map(|b| (b.view(), need_cache)),
             y_view,
+            col_view,
+            HIFT_CONV_COL_SCRATCH_BYTES,
+            y_act_view,
+            HIFT_CONV_Y_SCRATCH_BYTES,
             seq_len,
             dilation,
             false,
@@ -740,6 +778,8 @@ impl<B: Backend> GpuCausalHiFT<B> {
         x_cur: B::View<'a>,
         t1: B::View<'a>,
         t2: B::View<'a>,
+        col_view: B::View<'a>,
+        y_act_view: B::View<'a>,
         ch: usize,
         t: usize,
         commit_t: usize,
@@ -791,6 +831,8 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 c1,
                 t1,
                 t2,
+                col_view,
+                y_act_view,
                 t,
                 commit_t,
                 dil,
@@ -814,6 +856,8 @@ impl<B: Backend> GpuCausalHiFT<B> {
                 &rb.convs2[idx],
                 t1,
                 t2,
+                col_view,
+                y_act_view,
                 t,
                 commit_t,
                 1,
@@ -904,21 +948,25 @@ impl<B: Backend> GpuCausalHiFT<B> {
         };
         let mut prng = stream_state
             .as_ref()
-            .map_or(0x5EED_CAFE_BABE_1234_u64, |st| st.prng_state);
+            .map_or(HiFtStreamState::INITIAL_PRNG_SEED, |st| st.prng_state);
 
-        // Compute per-frame starting phase in radians [n_frames, n_harm] in FP64 so long streams
-        // never drift in FP32 phase precision. Snapshot state at `commit_frames` so the next
-        // chunk re-synthesizes the 1-frame overlap interval with identical harmonic phase.
+        // Compute per-frame starting phase in radians [n_frames, n_harm] in FP64 using the exact
+        // same linear F0 interpolation integral as CPU `hift.rs::generate_nsf_source`:
+        // sum_{sub=0..U-1} [f0_cur + (f0_next - f0_cur) * (sub / U)]
+        //   = U * f0_cur + (f0_next - f0_cur) * (U - 1) / 2.
         let mut saved_phase = phase.clone();
         let mut phase_rad = vec![0.0_f32; n_frames * n_harm];
         let f0_f32: Vec<f32> = f0_frames.iter().map(|&v| v as f32).collect();
-        for (fr, &f0) in f0_frames.iter().enumerate() {
+        for (fr, &f0_cur) in f0_frames.iter().enumerate() {
             if fr == commit_frames {
                 saved_phase.clone_from(&phase);
             }
+            let f0_next = f0_frames[(fr + 1).min(n_frames.saturating_sub(1))];
+            let sum_f0 = (upsample_scale as f64) * f0_cur
+                + (f0_next - f0_cur) * ((upsample_scale.saturating_sub(1) as f64) * 0.5);
             for h in 0..n_harm {
                 phase_rad[fr * n_harm + h] = (2.0 * PI * phase[h]) as f32;
-                let df = f0 * ((h + 1) as f64) * (upsample_scale as f64) / sr;
+                let df = sum_f0 * ((h + 1) as f64) / sr;
                 phase[h] = (phase[h] + df).rem_euclid(1.0);
             }
         }
@@ -991,79 +1039,6 @@ impl<B: Backend> GpuCausalHiFT<B> {
             source[s] = acc.tanh();
         }
         Ok(source)
-    }
-
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    fn stft_1d(&self, x: &[f32]) -> (Vec<f32>, usize) {
-        let n_fft = self.cfg.istft_n_fft;
-        let hop = self.cfg.istft_hop_len;
-        let n_bins = n_fft / 2 + 1;
-        let pad = n_fft / 2;
-        let padded_len = x.len() + 2 * pad;
-        let n_frames = (padded_len.saturating_sub(n_fft)) / hop + 1;
-        let mut out = vec![0.0_f32; (n_bins * 2) * n_frames];
-        let mut frame_buf = vec![0.0_f64; n_fft];
-
-        for fr in 0..n_frames {
-            let start = fr * hop;
-            for (n, slot) in frame_buf.iter_mut().enumerate().take(n_fft) {
-                let pos = start + n;
-                *slot = if pos >= pad && pos - pad < x.len() {
-                    f64::from(x[pos - pad])
-                } else {
-                    0.0
-                };
-            }
-            for k in 0..n_bins {
-                let mut re = 0.0_f64;
-                let mut im = 0.0_f64;
-                let cos_row = &self.stft_cos[k * n_fft..(k + 1) * n_fft];
-                let sin_row = &self.stft_sin[k * n_fft..(k + 1) * n_fft];
-                for n in 0..n_fft {
-                    let s = frame_buf[n];
-                    re += s * cos_row[n];
-                    im += s * sin_row[n];
-                }
-                out[k * n_frames + fr] = re as f32;
-                out[(n_bins + k) * n_frames + fr] = im as f32;
-            }
-        }
-        (out, n_frames)
-    }
-
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
-    fn istft_1d(&self, real: &[f64], imag: &[f64], n_frames: usize) -> Vec<f32> {
-        let n_fft = self.cfg.istft_n_fft;
-        let hop = self.cfg.istft_hop_len;
-        let n_bins = n_fft / 2 + 1;
-        let pad = n_fft / 2;
-        let out_padded = n_fft + hop * n_frames.saturating_sub(1);
-        let mut buf = vec![0.0_f64; out_padded];
-        let mut win_sq = vec![0.0_f64; out_padded];
-
-        for fr in 0..n_frames {
-            let start = fr * hop;
-            for n in 0..n_fft {
-                let mut acc = 0.0_f64;
-                for k in 0..n_bins {
-                    let re = real[k * n_frames + fr];
-                    let im = imag[k * n_frames + fr];
-                    acc += re * self.istft_cos[k * n_fft + n] - im * self.istft_sin[k * n_fft + n];
-                }
-                buf[start + n] += acc * self.hann_window[n];
-                win_sq[start + n] += self.hann_sq[n];
-            }
-        }
-
-        let target_len = n_frames * hop;
-        let mut wav = vec![0.0_f32; target_len];
-        for (i, slot) in wav.iter_mut().enumerate() {
-            let p = i + pad;
-            if p < out_padded && win_sq[p] > 1e-8 {
-                *slot = (buf[p] / win_sq[p]) as f32;
-            }
-        }
-        wav
     }
 }
 

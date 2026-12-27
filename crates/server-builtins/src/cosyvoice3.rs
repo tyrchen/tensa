@@ -53,6 +53,81 @@ pub async fn load_voice_store_fallback(voice_id: &str) -> Option<(Vec<u8>, Optio
     .flatten()
 }
 
+/// Resolves a default saved voice for sessions (such as `WS /v1/realtime`) that omit an explicit
+/// `voice` parameter.
+///
+/// Resolution order:
+/// 1. `TENSA_COSYVOICE3_DEFAULT_VOICE` environment variable (from [`VoiceStore`] or `.cv3_voice`).
+/// 2. Saved `"default"` voice in [`VoiceStore`], otherwise the first saved voice alphabetically.
+/// 3. Pre-encoded `"default.cv3_voice"` or first `.cv3_voice` file in [`default_voices_dir`].
+pub async fn load_default_voice_fallback() -> Option<(String, Option<Vec<u8>>, Option<String>)> {
+    let env_voice = std::env::var("TENSA_COSYVOICE3_DEFAULT_VOICE")
+        .ok()
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    tokio::task::spawn_blocking(move || {
+        let cv3_dir = default_voices_dir();
+        let store = VoiceStore::open(VoiceStore::default_dir()).ok();
+
+        let try_voice_id = |vid: &str| -> Option<(String, Option<Vec<u8>>, Option<String>)> {
+            if let Some(ref s) = store
+                && let Ok(vname) = VoiceName::parse(vid)
+                && let Ok(audio) = s
+                    .read_audio_bytes(&vname, VoiceAudioKind::Reference)
+                    .or_else(|_| s.read_audio_bytes(&vname, VoiceAudioKind::Prompt))
+            {
+                let prompt_text = s.get(&vname).ok().and_then(|m| m.prompt_text);
+                return Some((vid.to_owned(), Some(audio), prompt_text));
+            }
+            if cv3_dir.join(format!("{vid}.cv3_voice")).is_file() {
+                return Some((vid.to_owned(), None, None));
+            }
+            None
+        };
+
+        if let Some(ref preferred) = env_voice
+            && let Some(found) = try_voice_id(preferred)
+        {
+            return Some(found);
+        }
+        if let Some(found) = try_voice_id("default") {
+            return Some(found);
+        }
+        if let Some(ref s) = store
+            && let Ok(mut list) = s.list()
+        {
+            list.sort_by(|a, b| a.name.as_str().cmp(b.name.as_str()));
+            for item in list {
+                if let Some(found) = try_voice_id(item.name.as_str()) {
+                    return Some(found);
+                }
+            }
+        }
+        #[allow(clippy::disallowed_methods)] // executed inside tokio::task::spawn_blocking
+        if let Ok(entries) = std::fs::read_dir(&cv3_dir) {
+            let mut stems: Vec<String> = entries
+                .filter_map(Result::ok)
+                .filter_map(|e| {
+                    let p = e.path();
+                    if p.extension().and_then(|ext| ext.to_str()) == Some("cv3_voice") {
+                        p.file_stem().and_then(|s| s.to_str()).map(str::to_owned)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            stems.sort();
+            if let Some(first) = stems.into_iter().next() {
+                return Some((first, None, None));
+            }
+        }
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Typed HTTP error separating client validation failures (`400`) from worker/runtime failures
 /// (`500`).
 #[derive(Debug, Clone)]

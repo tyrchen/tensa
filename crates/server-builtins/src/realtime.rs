@@ -292,18 +292,35 @@ impl TalkerStream for CosyVoice3Talker {
             if cancel.load(Ordering::Acquire) {
                 return;
             }
-            let voice_id = voice
+            let requested_voice = voice
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            let (ref_audio_bytes, prompt_text) = if let Some(ref vid) = voice_id {
-                match crate::cosyvoice3::load_voice_store_fallback(vid).await {
-                    Some((wav, pt)) => (Some(wav), pt),
-                    None => (None, None),
+            let (voice_id, ref_audio_bytes, prompt_text) = if let Some(vid) = requested_voice {
+                match crate::cosyvoice3::load_voice_store_fallback(&vid).await {
+                    Some((wav, pt)) => (Some(vid), Some(wav), pt),
+                    None => (Some(vid), None, None),
                 }
+            } else if let Some((vid, wav, pt)) =
+                crate::cosyvoice3::load_default_voice_fallback().await
+            {
+                (Some(vid), wav, pt)
             } else {
-                (None, None)
+                warn!(
+                    "CosyVoice3 realtime talker has no voice selected and no saved default voice \
+                     (save a voice via POST /v1/audio/voices or set \
+                     TENSA_COSYVOICE3_DEFAULT_VOICE)"
+                );
+                let _ = tx
+                    .send(TalkerAudioChunk {
+                        generation_id,
+                        sentence_text: Some(sentence),
+                        pcm_24k: Vec::new(),
+                        is_sentence_end: true,
+                    })
+                    .await;
+                return;
             };
             let req = tensa_cosyvoice3::SynthesisRequest {
                 text: sentence.clone(),

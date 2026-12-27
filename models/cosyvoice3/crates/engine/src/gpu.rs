@@ -15,12 +15,13 @@ use tensa_core::{
     KernelEncoder, KernelLibrary as _, Placement,
 };
 use tensa_ops::{
-    ActivationDType, AudioInferBiasActParams, AudioInferCausalConv1dParams, AudioInferGemmParams,
-    InferQuantParams, SharedAudioInferOps, SharedInferOps,
+    ActivationDType, AudioInferBiasActParams, AudioInferGemmParams, InferQuantParams,
+    SharedAudioInferOps, SharedInferOps,
 };
 
 use crate::{
     error::Result,
+    gpu_flow_cache::FlowStreamCache,
     hift::HiFtStreamState,
     lm::LmKvCache,
     weights::{QuantizedMatrix, RawLinear},
@@ -79,6 +80,7 @@ pub trait GpuEngineOps: Send + Sync + fmt::Debug {
         speaker_emb: &[f32],
         streaming: bool,
         finalize: bool,
+        flow_cache: Option<&mut FlowStreamCache>,
     ) -> Result<(Vec<f32>, usize)>;
 
     /// Runs `CausalHiFTGenerator` (`FP64 F0` + GPU `SineGen2` + GPU `CausalConv1d` upsample/MRF +
@@ -910,122 +912,6 @@ impl<B: Backend> GpuLinear<B> {
     }
 }
 
-/// GPU-resident FP32 1D convolution weights (`[C_out, C_in / groups, K]`) dispatched via
-/// `SharedAudioInferOps::causal_conv1d_step_f32`.
-pub struct GpuConv1d<B: Backend> {
-    weight_f32: B::Buffer,
-    bias_f32: B::Buffer,
-    c_out: usize,
-    c_in: usize,
-    kernel_size: usize,
-    groups: usize,
-}
-
-impl<B: Backend> fmt::Debug for GpuConv1d<B> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("GpuConv1d")
-            .field("c_out", &self.c_out)
-            .field("c_in", &self.c_in)
-            .field("k", &self.kernel_size)
-            .field("groups", &self.groups)
-            .finish_non_exhaustive()
-    }
-}
-
-impl<B: Backend> GpuConv1d<B> {
-    /// Uploads FP32 `[c_out, c_in / groups, kernel_size]` weights and `[c_out]` bias to GPU.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CosyVoice3Error::Backend`] on upload failure.
-    pub fn upload(
-        gpu: &CosyGpuRuntime<B>,
-        weight: &[f32],
-        bias: &[f32],
-        c_out: usize,
-        c_in: usize,
-        kernel_size: usize,
-        groups: usize,
-    ) -> Result<Self> {
-        Ok(Self {
-            weight_f32: gpu.upload_f32(weight)?,
-            bias_f32: gpu.upload_f32(bias)?,
-            c_out,
-            c_in,
-            kernel_size,
-            groups,
-        })
-    }
-
-    /// Appends weight and bias buffers into `out` for `ResidencySet` wiring.
-    pub fn collect_buffers<'a>(&'a self, out: &mut Vec<&'a B::Buffer>) {
-        out.push(&self.weight_f32);
-        out.push(&self.bias_f32);
-    }
-
-    /// Output channel count.
-    #[must_use]
-    pub const fn c_out(&self) -> usize {
-        self.c_out
-    }
-
-    /// Input channel count.
-    #[must_use]
-    pub const fn c_in(&self) -> usize {
-        self.c_in
-    }
-
-    /// Kernel width.
-    #[must_use]
-    pub const fn kernel_size(&self) -> usize {
-        self.kernel_size
-    }
-
-    /// Encodes causal/lookahead Conv1d over `[c_in, seq_len]` channel-first input into
-    /// `[c_out, seq_len]` output on an open `CommandBatch`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CosyVoice3Error::Backend`] on dispatch failure.
-    #[allow(clippy::too_many_arguments)]
-    pub fn encode_f32<'a, E: KernelEncoder<B>>(
-        &self,
-        gpu: &'a CosyGpuRuntime<B>,
-        enc: &mut E,
-        x: B::View<'a>,
-        cache: Option<(B::View<'a>, usize)>,
-        y: B::View<'a>,
-        seq_len: usize,
-        dilation: usize,
-        right_pad: bool,
-    ) -> Result<()> {
-        let (cache_view, cache_len) = match cache {
-            Some((v, l)) => (v, l),
-            None => (gpu.zero_view(), 0),
-        };
-        gpu.audio().causal_conv1d_step_f32(
-            enc,
-            x,
-            cache_view,
-            self.weight_f32.view(),
-            self.bias_f32.view(),
-            y,
-            AudioInferCausalConv1dParams {
-                c_in: self.c_in as u32,
-                c_out: self.c_out as u32,
-                seq_len: seq_len as u32,
-                kernel_size: self.kernel_size as u32,
-                dilation: dilation as u32,
-                groups: self.groups as u32,
-                cache_len: cache_len as u32,
-                right_pad: u32::from(right_pad),
-                has_bias: 1,
-            },
-        )?;
-        Ok(())
-    }
-}
-
 /// Converts FP32 slice into packed little-endian raw bytes.
 #[must_use]
 pub fn f32_slice_to_bytes(data: &[f32]) -> Vec<u8> {
@@ -1056,4 +942,4 @@ pub fn u32_slice_to_bytes(data: &[u32]) -> Vec<u8> {
     out
 }
 
-pub use crate::gpu_accel::CosyGpuAccelerator;
+pub use crate::{gpu_accel::CosyGpuAccelerator, gpu_conv::GpuConv1d};

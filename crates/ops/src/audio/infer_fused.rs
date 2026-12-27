@@ -162,7 +162,125 @@ pub struct AudioInferStridedConv1dParams {
     pub left_pad: u32,
 }
 
+/// Parameters for `audio_infer_reflect_pad_left_1_ct_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferReflectPad1Params {
+    /// Channel count (`C`).
+    pub channels: u32,
+    /// Input temporal length (`T`). Output has length `T + 1`.
+    pub seq_len: u32,
+}
+
+/// Parameters for `audio_infer_conv1d_im2col_f32_to_act_*`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferConv1dIm2ColParams {
+    /// Input channels in the active group (`c_in_group`).
+    pub c_in: u32,
+    /// Full sequence length of `x`.
+    pub seq_len: u32,
+    /// Starting output frame of this tile (`0..seq_len`).
+    pub t_start: u32,
+    /// Number of output frames in this tile (`M = t_count`).
+    pub t_count: u32,
+    /// Causal or right-lookahead cache length (`0` for zero padding).
+    pub cache_len: u32,
+    /// Convolution kernel width (`K`).
+    pub kernel_size: u32,
+    /// Convolution dilation (`>= 1`).
+    pub dilation: u32,
+    /// `0`: left-causal `[cache, x]`; `1`: right-lookahead `[x, cache]`.
+    pub right_pad: u32,
+}
+
+/// Parameters for `audio_infer_gemm_out_to_ct_f32_*`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioInferGemmOutToCtParams {
+    /// Output channels in the active group (`c_out_group`).
+    pub c_out: u32,
+    /// Full sequence length of destination `y_ct`.
+    pub seq_len: u32,
+    /// Starting output frame of this tile (`0..seq_len`).
+    pub t_start: u32,
+    /// Number of output frames in this tile (`M = t_count`).
+    pub t_count: u32,
+    /// `1` to add `bias[oc]`, `0` otherwise.
+    pub has_bias: u32,
+    /// Alignment padding (must be `0`).
+    pub pad: u32,
+}
+
+/// Parameters for `audio_infer_dit_qkv_rope_act_to_cache_*`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioInferDitQkvCacheParams {
+    /// Batch size (`B`, e.g. `2` for CFG).
+    pub batch: u32,
+    /// Query sequence length for this step (`q_len`).
+    pub q_len: u32,
+    /// Stride (capacity in frames) of `k_cache` and `v_cache`.
+    pub kv_stride: u32,
+    /// Starting position offset in the KV cache (`q_offset`).
+    pub q_offset: u32,
+    /// Number of attention heads (`H`).
+    pub n_heads: u32,
+    /// Per-head dimension (`D`, even, `<= 128`).
+    pub head_dim: u32,
+    /// Rotary positional embedding base (`10_000.0`).
+    pub rope_theta: f32,
+    /// Alignment padding (must be `0`).
+    pub pad: u32,
+}
+
+/// Parameters for `audio_infer_chunk_causal_flash_sdpa_act_*`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AudioInferFlashChunkSdpaParams {
+    /// Batch size (`B`).
+    pub batch: u32,
+    /// Query length (`q_len`).
+    pub q_len: u32,
+    /// Total valid KV length (`kv_len <= kv_stride`).
+    pub kv_len: u32,
+    /// Stride (capacity in frames) of `k_cache` and `v_cache`.
+    pub kv_stride: u32,
+    /// Starting global position of queries (`q_offset`, `q_offset + q_len <= kv_len`).
+    pub q_offset: u32,
+    /// Number of attention heads (`H`).
+    pub n_heads: u32,
+    /// Per-head dimension (`D`, `1..=128`).
+    pub head_dim: u32,
+    /// `0` for full bidirectional attention; `> 0` for static block-chunk causal masking.
+    pub chunk_size: u32,
+    /// Number of left chunks visible (`< 0` means all historical chunks).
+    pub num_left_chunks: i32,
+    /// Attention scale (`1.0 / sqrt(head_dim)`).
+    pub scale: f32,
+}
+
 const _: () = {
+    assert!(
+        size_of::<AudioInferReflectPad1Params>() == 8
+            && align_of::<AudioInferReflectPad1Params>() == 4
+    );
+    assert!(
+        size_of::<AudioInferConv1dIm2ColParams>() == 32
+            && align_of::<AudioInferConv1dIm2ColParams>() == 4
+    );
+    assert!(
+        size_of::<AudioInferGemmOutToCtParams>() == 24
+            && align_of::<AudioInferGemmOutToCtParams>() == 4
+    );
+    assert!(
+        size_of::<AudioInferDitQkvCacheParams>() == 32
+            && align_of::<AudioInferDitQkvCacheParams>() == 4
+    );
+    assert!(
+        size_of::<AudioInferFlashChunkSdpaParams>() == 40
+            && align_of::<AudioInferFlashChunkSdpaParams>() == 4
+    );
     assert!(
         size_of::<AudioInferStridedConv1dParams>() == 28
             && align_of::<AudioInferStridedConv1dParams>() == 4
@@ -604,6 +722,169 @@ impl<B: Backend> SharedAudioInferOps<B> {
         enc.set_buffer(3, y)?;
         enc.set_bytes(4, &params)?;
         enc.dispatch_threads((t, co, 1), (t.min(64), co.min(4), 1))
+    }
+
+    /// Left-pads `[C, T]` by 1 reflected frame -> `[C, T + 1]` matching `hift.rs`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn reflect_pad_left_1_ct_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        y: B::View<'_>,
+        params: AudioInferReflectPad1Params,
+    ) -> Result<()> {
+        if params.channels == 0 || params.seq_len == 0 {
+            return Ok(());
+        }
+        let t_out = (params.seq_len as usize).saturating_add(1);
+        let c = params.channels as usize;
+        enc.set_kernel(&self.reflect_pad_left_1_ct_f32)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, y)?;
+        enc.set_bytes(2, &params)?;
+        enc.dispatch_threads((t_out, c, 1), (t_out.min(64), c.min(4), 1))
+    }
+
+    /// Packs a `[t_start..t_start+t_count]` time tile of `[C_in, seq_len]` FP32 (+ optional causal
+    /// cache) into `[t_count, C_in * K]` `ActT` (`BF16`/`F16`) for hardware-matrix Conv1d GEMM.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `kernel_size == 0` or `dilation == 0`.
+    pub fn conv1d_im2col_f32_to_act<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        x: B::View<'_>,
+        cache: B::View<'_>,
+        col_out: B::View<'_>,
+        params: AudioInferConv1dIm2ColParams,
+    ) -> Result<()> {
+        if params.c_in == 0 || params.t_count == 0 {
+            return Ok(());
+        }
+        if params.kernel_size == 0 || params.dilation == 0 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::conv1d_im2col_f32_to_act",
+                reason: "kernel_size and dilation must be >= 1".to_owned(),
+            });
+        }
+        let k_eff = (params.c_in as usize).saturating_mul(params.kernel_size as usize);
+        let m = params.t_count as usize;
+        enc.set_kernel(&self.conv1d_im2col_f32_to_act)?;
+        enc.set_buffer(0, x)?;
+        enc.set_buffer(1, cache)?;
+        enc.set_buffer(2, col_out)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threads((k_eff, m, 1), (k_eff.min(64), m.min(4), 1))
+    }
+
+    /// Transposes Conv1d GEMM output `[t_count, C_out]` `ActT` (+ optional FP32 bias) into
+    /// `[C_out, seq_len]` FP32 at columns `[t_start..t_start+t_count]`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates kernel dispatch errors.
+    pub fn gemm_out_to_ct_f32<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        y_act: B::View<'_>,
+        bias: B::View<'_>,
+        y_ct: B::View<'_>,
+        params: AudioInferGemmOutToCtParams,
+    ) -> Result<()> {
+        if params.c_out == 0 || params.t_count == 0 {
+            return Ok(());
+        }
+        let m = params.t_count as usize;
+        let co = params.c_out as usize;
+        enc.set_kernel(&self.gemm_out_to_ct_f32)?;
+        enc.set_buffer(0, y_act)?;
+        enc.set_buffer(1, bias)?;
+        enc.set_buffer(2, y_ct)?;
+        enc.set_bytes(3, &params)?;
+        enc.dispatch_threads((m, co, 1), (m.min(64), co.min(4), 1))
+    }
+
+    /// Unpacks `qkv [B*q_len, 3*H*D]` `ActT` with RoPE at `q_offset + t` directly into `ActT`
+    /// `q_out [B, H, q_len, D]` and `k_cache/v_cache [B, H, kv_stride, D]` at `[q_offset..]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `head_dim == 0` or odd.
+    pub fn dit_qkv_rope_act_to_cache<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        qkv_act: B::View<'_>,
+        q_out: B::View<'_>,
+        k_cache: B::View<'_>,
+        v_cache: B::View<'_>,
+        params: AudioInferDitQkvCacheParams,
+    ) -> Result<()> {
+        if params.batch == 0 || params.q_len == 0 || params.n_heads == 0 {
+            return Ok(());
+        }
+        if params.head_dim == 0 || !params.head_dim.is_multiple_of(2) {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::dit_qkv_rope_act_to_cache",
+                reason: format!(
+                    "head_dim must be positive and even, got {}",
+                    params.head_dim
+                ),
+            });
+        }
+        let half_d = (params.head_dim / 2) as usize;
+        let t = params.q_len as usize;
+        let bh = (params.batch as usize).saturating_mul(params.n_heads as usize);
+        enc.set_kernel(&self.dit_qkv_rope_act_to_cache)?;
+        enc.set_buffer(0, qkv_act)?;
+        enc.set_buffer(1, q_out)?;
+        enc.set_buffer(2, k_cache)?;
+        enc.set_buffer(3, v_cache)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threads((half_d, t, bh), (half_d.min(32), t.min(8), 1))
+    }
+
+    /// Threadgroup-tiled FlashAttention chunk-causal SDPA reading `ActT` Q/K/V cache and writing
+    /// `[B * q_len, H * D]` `ActT` directly (fused transpose + KV cache support).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BackendError::InvalidArgs`] if `head_dim == 0 || head_dim > 128`.
+    pub fn chunk_causal_flash_sdpa_act<E: KernelEncoder<B>>(
+        &self,
+        enc: &mut E,
+        q_act: B::View<'_>,
+        k_cache_act: B::View<'_>,
+        v_cache_act: B::View<'_>,
+        out_btd_act: B::View<'_>,
+        params: AudioInferFlashChunkSdpaParams,
+    ) -> Result<()> {
+        if params.batch == 0 || params.q_len == 0 || params.n_heads == 0 {
+            return Ok(());
+        }
+        if params.head_dim == 0 || params.head_dim > 128 {
+            return Err(BackendError::InvalidArgs {
+                kernel: "SharedAudioInferOps::chunk_causal_flash_sdpa_act",
+                reason: format!("head_dim must be in 1..=128, got {}", params.head_dim),
+            });
+        }
+        enc.set_kernel(&self.chunk_causal_flash_sdpa_act)?;
+        enc.set_buffer(0, q_act)?;
+        enc.set_buffer(1, k_cache_act)?;
+        enc.set_buffer(2, v_cache_act)?;
+        enc.set_buffer(3, out_btd_act)?;
+        enc.set_bytes(4, &params)?;
+        enc.dispatch_threadgroups(
+            (
+                params.n_heads as usize,
+                params.q_len as usize,
+                params.batch as usize,
+            ),
+            (32, 1, 1),
+        )
     }
 }
 

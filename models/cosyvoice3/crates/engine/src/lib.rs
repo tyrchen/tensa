@@ -17,7 +17,9 @@ pub mod flow;
 pub mod frontend;
 pub mod gpu;
 mod gpu_accel;
+mod gpu_conv;
 pub mod gpu_flow;
+pub mod gpu_flow_cache;
 pub mod gpu_hift;
 mod gpu_hift_weights;
 pub mod gpu_lm;
@@ -41,6 +43,7 @@ pub use frontend::{
     ValidatedText, normalize_text, split_sentences,
 };
 pub use gpu::{CosyGpuAccelerator, CosyGpuRuntime, GpuEngineOps};
+pub use gpu_flow_cache::FlowStreamCache;
 pub use hift::{CausalHiFTGenerator, HiFtStreamState};
 pub use lm::{CosyVoice3Lm, HARD_MAX_SPEECH_TOKENS, LmGenerationOutput, LmKvCache, ras_sampling};
 pub use speech_tokenizer::{FsqQuantizer, SpeechTokenizerV3};

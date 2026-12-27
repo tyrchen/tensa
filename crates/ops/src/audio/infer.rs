@@ -271,6 +271,11 @@ pub struct SharedAudioInferOps<B: Backend> {
     pub(super) add_ct_f32: B::Kernel,
     pub(super) extract_conv_cache_f32: B::Kernel,
     pub(super) strided_conv1d_f32: B::Kernel,
+    pub(super) reflect_pad_left_1_ct_f32: B::Kernel,
+    pub(super) conv1d_im2col_f32_to_act: B::Kernel,
+    pub(super) gemm_out_to_ct_f32: B::Kernel,
+    pub(super) dit_qkv_rope_act_to_cache: B::Kernel,
+    pub(super) chunk_causal_flash_sdpa_act: B::Kernel,
 }
 
 impl<B: Backend> fmt::Debug for SharedAudioInferOps<B> {
@@ -319,6 +324,14 @@ impl<B: Backend> SharedAudioInferOps<B> {
             add_ct_f32: lib.kernel("audio_infer_add_ct_f32")?,
             extract_conv_cache_f32: lib.kernel("audio_infer_extract_conv_cache_f32")?,
             strided_conv1d_f32: lib.kernel("audio_infer_strided_conv1d_f32")?,
+            reflect_pad_left_1_ct_f32: lib.kernel("audio_infer_reflect_pad_left_1_ct_f32")?,
+            conv1d_im2col_f32_to_act: lib
+                .kernel(&format!("audio_infer_conv1d_im2col_f32_to_act_{s}"))?,
+            gemm_out_to_ct_f32: lib.kernel(&format!("audio_infer_gemm_out_to_ct_f32_{s}"))?,
+            dit_qkv_rope_act_to_cache: lib
+                .kernel(&format!("audio_infer_dit_qkv_rope_act_to_cache_{s}"))?,
+            chunk_causal_flash_sdpa_act: lib
+                .kernel(&format!("audio_infer_chunk_causal_flash_sdpa_act_{s}"))?,
         })
     }
 

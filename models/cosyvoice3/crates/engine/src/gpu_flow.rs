@@ -17,9 +17,9 @@ use tensa_core::{
     ScratchArena,
 };
 use tensa_ops::{
-    AudioInferAdaLnZeroParams, AudioInferBtdBctParams, AudioInferCfgEulerParams,
-    AudioInferChunkCausalSdpaParams, AudioInferDitPackParams, AudioInferDitQkvRopeParams,
-    AudioInferElemActParams,
+    AudioInferAdaLnZeroParams, AudioInferBtdBctParams, AudioInferCacheExtractParams,
+    AudioInferCfgEulerParams, AudioInferDitPackParams, AudioInferDitQkvCacheParams,
+    AudioInferElemActParams, AudioInferFlashChunkSdpaParams,
 };
 
 use crate::{
@@ -27,6 +27,11 @@ use crate::{
     error::{CosyVoice3Error, Result},
     flow::CausalMaskedDiffWithDiT,
     gpu::{CosyGpuRuntime, GpuConv1d, GpuLinear},
+    gpu_flow_cache::{
+        FlowStreamCache, GpuFlowStreamState, MAX_FLOW_CACHE_FRAMES, align_up, deterministic_normal,
+        get_1d, get_2d, host_linear, load_gpu_linear, pick_prefix, sinusoidal_timestep_embeds,
+        transpose_ct_to_tc, transpose_tc_to_ct,
+    },
     weights::WeightStore,
 };
 
@@ -69,7 +74,7 @@ impl<B: Backend> fmt::Debug for GpuCausalDiT<B> {
     }
 }
 
-impl<B: Backend> GpuCausalDiT<B> {
+impl<B: Backend + 'static> GpuCausalDiT<B> {
     /// Uploads `CausalMaskedDiffWithDiT` weights onto GPU VRAM.
     ///
     /// # Errors
@@ -302,6 +307,37 @@ impl<B: Backend> GpuCausalDiT<B> {
         streaming: bool,
         finalize: bool,
     ) -> Result<(Vec<f32>, usize)> {
+        self.infer_mel_cached(
+            tokens,
+            prompt_tokens,
+            prompt_mel,
+            prompt_mel_frames,
+            speaker_emb,
+            streaming,
+            finalize,
+            None,
+        )
+    }
+
+    /// Runs GPU-accelerated `CausalMaskedDiffWithDiT` with an optional per-session streaming
+    /// [`FlowStreamCache`] reusing finalized chunk K/V and causal `ConvPosEmbed` state across
+    /// chunks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on validation or GPU dispatch failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn infer_mel_cached(
+        &self,
+        tokens: &[u32],
+        prompt_tokens: &[u32],
+        prompt_mel: &[f32],
+        prompt_mel_frames: usize,
+        speaker_emb: &[f32],
+        streaming: bool,
+        finalize: bool,
+        flow_cache: Option<&mut FlowStreamCache>,
+    ) -> Result<(Vec<f32>, usize)> {
         if tokens.is_empty() {
             return Err(CosyVoice3Error::validation("tokens", "must not be empty"));
         }
@@ -387,10 +423,12 @@ impl<B: Backend> GpuCausalDiT<B> {
         let mut cond = vec![0.0_f32; total_mel * mel_dim];
         cond[..mel_len1 * mel_dim].copy_from_slice(&prompt_mel[..mel_len1 * mel_dim]);
 
-        // 5. Single-CommandBatch fused CFG (`batch = 2`) cosine Euler ODE on GPU
+        // 5. Single-CommandBatch fused CFG (`batch = 2`) cosine Euler ODE on GPU (with optional
+        //    streaming chunk KV + causal ConvPosEmbed cache reuse).
         let x_init = self.slice_noise(total_mel);
-        let x_final =
-            self.run_ode_single_batch_gpu(&x_init, &cond, &mu, &spks, total_mel, streaming)?;
+        let x_final = self.run_ode_single_batch_gpu(
+            &x_init, &cond, &mu, &spks, total_mel, streaming, flow_cache,
+        )?;
         Ok((x_final[mel_len1 * mel_dim..].to_vec(), mel_len2))
     }
 
@@ -459,7 +497,11 @@ impl<B: Backend> GpuCausalDiT<B> {
 
     /// Executes all cosine Euler ODE steps × 22 DiT blocks inside one GPU `CommandBatch` backed
     /// by a reusable [`ScratchArena`] with zero inter-block CPU synchronization.
-    #[allow(clippy::cast_precision_loss)]
+    ///
+    /// Uses BF16 tiled FlashAttention chunk-causal SDPA, hardware-matrix GEMM `ConvPosEmbed`, and
+    /// optional per-session chunk KV + causal conv caching when `streaming &&
+    /// flow_cache.is_some()`.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
     fn run_ode_single_batch_gpu(
         &self,
         x_init: &[f32],
@@ -468,6 +510,7 @@ impl<B: Backend> GpuCausalDiT<B> {
         spks: &[f32],
         seq_len: usize,
         streaming: bool,
+        flow_cache: Option<&mut FlowStreamCache>,
     ) -> Result<Vec<f32>> {
         let dit = &self.cfg.dit;
         let d = dit.dim;
@@ -475,49 +518,74 @@ impl<B: Backend> GpuCausalDiT<B> {
         let inner = dit.heads * dit.dim_head;
         let ff_dim = d * dit.ff_mult;
         let in_cat = mel_dim * 2 + dit.mu_dim + dit.spk_dim;
-        let rows2 = 2 * seq_len;
         let t_span = CausalMaskedDiffWithDiT::cosine_t_span(self.cfg.cfm.n_timesteps);
         let n_steps = t_span.len().saturating_sub(1);
         if n_steps == 0 {
             return Ok(x_init.to_vec());
         }
 
-        // Precompute all sinusoidal timestep embeddings [n_steps, 256] once on host -> upload BF16.
-        let half = 128usize;
-        let emb_scale = (10_000.0_f32).ln() / ((half - 1) as f32);
-        let mut t_sin_all = vec![0.0_f32; n_steps * 256];
-        for (step, &timestep) in t_span.iter().take(n_steps).enumerate() {
-            let row = &mut t_sin_all[step * 256..(step + 1) * 256];
-            for i in 0..half {
-                let freq = (-(i as f32) * emb_scale).exp() * (timestep * 1_000.0);
-                row[i] = freq.sin();
-                row[i + half] = freq.cos();
-            }
-        }
+        let chunk_size = if streaming { dit.static_chunk_size } else { 0 };
+        let conv1_cache_len = self.conv_pos1.kernel_size().saturating_sub(1);
+        let conv2_cache_len = self.conv_pos2.kernel_size().saturating_sub(1);
+
+        let use_cache =
+            streaming && chunk_size > 0 && seq_len <= MAX_FLOW_CACHE_FRAMES && flow_cache.is_some();
+        let (cache_state, reuse_len) = if use_cache && let Some(fc) = flow_cache {
+            GpuFlowStreamState::prepare_for_step(
+                fc,
+                &self.gpu,
+                n_steps,
+                self.blocks.len(),
+                dit.heads,
+                dit.dim_head,
+                d,
+                conv1_cache_len,
+                conv2_cache_len,
+                seq_len,
+                chunk_size,
+                mel_dim,
+                mu,
+                cond,
+            )?
+        } else {
+            (None, 0)
+        };
+        let q_offset = reuse_len;
+        let q_len = seq_len - q_offset;
+        let rows2 = 2 * q_len;
+        let kv_stride = cache_state.as_deref().map_or(seq_len, |st| st.kv_capacity);
+        let new_commit_len = if cache_state.is_some() {
+            (seq_len / chunk_size) * chunk_size
+        } else {
+            0
+        };
+        let commit_local = new_commit_len.saturating_sub(q_offset);
+
+        let t_sin_all = sinusoidal_timestep_embeds(&t_span, n_steps);
         let t_sin_buf = self.gpu.upload_bf16_from_f32(&t_sin_all)?;
-        let cond_buf = self.gpu.upload_f32(cond)?;
-        let mu_buf = self.gpu.upload_f32(mu)?;
+        let cond_buf = self.gpu.upload_f32(&cond[q_offset * mel_dim..])?;
+        let mu_buf = self.gpu.upload_f32(&mu[q_offset * mel_dim..])?;
         let spks_buf = self.gpu.upload_f32(spks)?;
 
-        let mut x_mel_buf = self.gpu.alloc_host_f32(seq_len * mel_dim)?;
-        x_mel_buf.write_slice(x_init)?;
+        let mut x_mel_buf = self.gpu.alloc_host_f32(q_len * mel_dim)?;
+        x_mel_buf.write_slice(&x_init[q_offset * mel_dim..])?;
 
-        // Reserve all intermediate activations from one reusable ScratchArena.
+        let stateless_kv_bytes = if cache_state.is_none() {
+            align_up(rows2 * inner * 2) * 2
+        } else {
+            0
+        };
         let need_arena = align_up(rows2 * in_cat * 2)
-            + align_up(d * 2)
-            + align_up(d * 2)
-            + align_up(rows2 * d * 2)
-            + align_up(rows2 * d * 4)
-            + align_up(rows2 * d * 4) * 2
+            + align_up(d * 2) * 2
+            + align_up(rows2 * d * 2) * 3
+            + align_up(rows2 * d * 4) * 3
             + align_up(6 * d * 2)
-            + align_up(rows2 * d * 2)
             + align_up(rows2 * 3 * inner * 2)
-            + align_up(rows2 * inner * 4) * 4
-            + align_up(rows2 * inner * 2)
-            + align_up(rows2 * d * 2)
+            + align_up(rows2 * inner * 2) * 2
+            + stateless_kv_bytes
             + align_up(rows2 * ff_dim * 2)
             + align_up(rows2 * mel_dim * 2)
-            + ARENA_ALIGN * 16;
+            + ARENA_ALIGN * 18;
         let mut guard = self
             .scratch
             .lock()
@@ -547,19 +615,23 @@ impl<B: Backend> GpuCausalDiT<B> {
         let mod6_act = arena.reserve(6 * d * 2)?;
         let norm_act = arena.reserve(rows2 * d * 2)?;
         let qkv_act = arena.reserve(rows2 * 3 * inner * 2)?;
-        let q_f32 = arena.reserve(rows2 * inner * 4)?;
-        let k_f32 = arena.reserve(rows2 * inner * 4)?;
-        let v_f32 = arena.reserve(rows2 * inner * 4)?;
-        let sdpa_f32 = arena.reserve(rows2 * inner * 4)?;
+        let q_act = arena.reserve(rows2 * inner * 2)?;
+        let stateless_kv_slots = if cache_state.is_none() {
+            Some((
+                arena.reserve(rows2 * inner * 2)?,
+                arena.reserve(rows2 * inner * 2)?,
+            ))
+        } else {
+            None
+        };
         let sdpa_act = arena.reserve(rows2 * inner * 2)?;
         let out_act = arena.reserve(rows2 * d * 2)?;
         let ff_h_act = arena.reserve(rows2 * ff_dim * 2)?;
         let vel_act = arena.reserve(rows2 * mel_dim * 2)?;
 
-        let chunk_size = if streaming { dit.static_chunk_size } else { 0 };
         let scale = 1.0_f32 / (dit.dim_head as f32).sqrt();
         let cfg_rate = self.cfg.cfm.inference_cfg_rate;
-        let branch_f32_bytes = d * seq_len * 4;
+        let branch_f32_bytes = d * q_len * 4;
         let d_bf16_bytes = d * 2;
         let audio = self.gpu.audio();
 
@@ -576,7 +648,7 @@ impl<B: Backend> GpuCausalDiT<B> {
                 spks_buf.view(),
                 arena.view(cat_act)?,
                 AudioInferDitPackParams {
-                    seq_len: seq_len as u32,
+                    seq_len: q_len as u32,
                     mel_dim: mel_dim as u32,
                     mu_dim: dit.mu_dim as u32,
                     spk_dim: dit.spk_dim as u32,
@@ -606,7 +678,7 @@ impl<B: Backend> GpuCausalDiT<B> {
             )?;
             audio.silu_act(&mut batch, arena.view(t_emb_act)?, d as u32)?;
 
-            // 3. `input_proj` + causal `ConvPosEmbed` (`conv1 -> Mish -> conv2 -> Mish + residual`)
+            // 3. `input_proj` + causal `ConvPosEmbed` via hardware-matrix GEMM + streaming cache
             self.input_proj.encode_bf16(
                 &self.gpu,
                 &mut batch,
@@ -623,7 +695,7 @@ impl<B: Backend> GpuCausalDiT<B> {
                 arena.view(pos_a)?,
                 AudioInferBtdBctParams {
                     batch: 2,
-                    seq_len: seq_len as u32,
+                    seq_len: q_len as u32,
                     channels: d as u32,
                     pad: 0,
                 },
@@ -634,27 +706,84 @@ impl<B: Backend> GpuCausalDiT<B> {
                 let off = b_idx * branch_f32_bytes;
                 let pa = pos_a_view.subslice(off, branch_f32_bytes)?;
                 let pb = pos_b_view.subslice(off, branch_f32_bytes)?;
+                let conv_slot = step * 2 + b_idx;
+                let c1_pair = match cache_state.as_deref() {
+                    Some(st) => Some(st.conv1_prev_next(conv_slot)?),
+                    None => None,
+                };
+                let c1_prev = if reuse_len > 0 && conv1_cache_len > 0 {
+                    c1_pair.map(|(p, _)| (p, conv1_cache_len))
+                } else {
+                    None
+                };
                 self.conv_pos1
-                    .encode_f32(&self.gpu, &mut batch, pa, None, pb, seq_len, 1, false)?;
+                    .encode_f32(&self.gpu, &mut batch, pa, c1_prev, pb, q_len, 1, false)?;
+                if commit_local > 0
+                    && conv1_cache_len > 0
+                    && let Some((prev_b, next_b)) = c1_pair
+                {
+                    audio.extract_conv_cache_f32(
+                        &mut batch,
+                        pa,
+                        prev_b,
+                        next_b,
+                        AudioInferCacheExtractParams {
+                            c_in: d as u32,
+                            seq_len: q_len as u32,
+                            commit_len: commit_local as u32,
+                            cache_len: conv1_cache_len as u32,
+                            has_prev: u32::from(reuse_len > 0),
+                            pad: 0,
+                        },
+                    )?;
+                }
                 audio.elem_act_f32(
                     &mut batch,
                     pb,
                     pb,
                     AudioInferElemActParams {
-                        count: (d * seq_len) as u32,
+                        count: (d * q_len) as u32,
                         mode: 1, // Mish
                         alpha: 0.0,
                         pad: 0,
                     },
                 )?;
+                let c2_pair = match cache_state.as_deref() {
+                    Some(st) => Some(st.conv2_prev_next(conv_slot)?),
+                    None => None,
+                };
+                let c2_prev = if reuse_len > 0 && conv2_cache_len > 0 {
+                    c2_pair.map(|(p, _)| (p, conv2_cache_len))
+                } else {
+                    None
+                };
                 self.conv_pos2
-                    .encode_f32(&self.gpu, &mut batch, pb, None, pa, seq_len, 1, false)?;
+                    .encode_f32(&self.gpu, &mut batch, pb, c2_prev, pa, q_len, 1, false)?;
+                if commit_local > 0
+                    && conv2_cache_len > 0
+                    && let Some((prev_b, next_b)) = c2_pair
+                {
+                    audio.extract_conv_cache_f32(
+                        &mut batch,
+                        pb,
+                        prev_b,
+                        next_b,
+                        AudioInferCacheExtractParams {
+                            c_in: d as u32,
+                            seq_len: q_len as u32,
+                            commit_len: commit_local as u32,
+                            cache_len: conv2_cache_len as u32,
+                            has_prev: u32::from(reuse_len > 0),
+                            pad: 0,
+                        },
+                    )?;
+                }
                 audio.elem_act_f32(
                     &mut batch,
                     pa,
                     pa,
                     AudioInferElemActParams {
-                        count: (d * seq_len) as u32,
+                        count: (d * q_len) as u32,
                         mode: 1, // Mish
                         alpha: 0.0,
                         pad: 0,
@@ -667,13 +796,13 @@ impl<B: Backend> GpuCausalDiT<B> {
                 arena.view(x_f32)?,
                 AudioInferBtdBctParams {
                     batch: 2,
-                    seq_len: seq_len as u32,
+                    seq_len: q_len as u32,
                     channels: d as u32,
                     pad: 0,
                 },
             )?;
 
-            // 4. All 22 DiT blocks on GPU with zero host synchronization
+            // 4. All 22 DiT blocks on GPU with BF16 Tiled Flash Chunk-Causal SDPA + KV Cache
             let mod6_view = arena.view(mod6_act)?;
             let shift_msa = mod6_view.subslice(0, d_bf16_bytes)?;
             let scale_msa = mod6_view.subslice(d_bf16_bytes, d_bf16_bytes)?;
@@ -682,7 +811,7 @@ impl<B: Backend> GpuCausalDiT<B> {
             let scale_mlp = mod6_view.subslice(4 * d_bf16_bytes, d_bf16_bytes)?;
             let gate_mlp = mod6_view.subslice(5 * d_bf16_bytes, d_bf16_bytes)?;
 
-            for blk in &self.blocks {
+            for (l_idx, blk) in self.blocks.iter().enumerate() {
                 blk.adaln.encode_bf16(
                     &self.gpu,
                     &mut batch,
@@ -714,44 +843,50 @@ impl<B: Backend> GpuCausalDiT<B> {
                     false,
                     false,
                 )?;
-                let qkv_params = AudioInferDitQkvRopeParams {
-                    batch: 2,
-                    seq_len: seq_len as u32,
-                    n_heads: dit.heads as u32,
-                    head_dim: dit.dim_head as u32,
-                    rope_theta: 10_000.0,
-                    pad: 0,
+                let (k_view, v_view) = if let Some(st) = cache_state.as_deref() {
+                    let kv_slot = step * self.blocks.len() + l_idx;
+                    st.kv_views(kv_slot)?
+                } else {
+                    let (ks, vs) = stateless_kv_slots.ok_or_else(|| {
+                        CosyVoice3Error::Audio("missing stateless DiT KV slots".to_owned())
+                    })?;
+                    (arena.view(ks)?, arena.view(vs)?)
                 };
-                audio.dit_qkv_rope_act_to_f32(
+                audio.dit_qkv_rope_act_to_cache(
                     &mut batch,
                     arena.view(qkv_act)?,
-                    arena.view(q_f32)?,
-                    arena.view(k_f32)?,
-                    arena.view(v_f32)?,
-                    qkv_params,
-                )?;
-                audio.chunk_causal_sdpa_f32(
-                    &mut batch,
-                    arena.view(q_f32)?,
-                    arena.view(k_f32)?,
-                    arena.view(v_f32)?,
-                    arena.view(sdpa_f32)?,
-                    AudioInferChunkCausalSdpaParams {
+                    arena.view(q_act)?,
+                    k_view,
+                    v_view,
+                    AudioInferDitQkvCacheParams {
                         batch: 2,
-                        seq_len: seq_len as u32,
+                        q_len: q_len as u32,
+                        kv_stride: kv_stride as u32,
+                        q_offset: q_offset as u32,
+                        n_heads: dit.heads as u32,
+                        head_dim: dit.dim_head as u32,
+                        rope_theta: 10_000.0,
+                        pad: 0,
+                    },
+                )?;
+                audio.chunk_causal_flash_sdpa_act(
+                    &mut batch,
+                    arena.view(q_act)?,
+                    k_view,
+                    v_view,
+                    arena.view(sdpa_act)?,
+                    AudioInferFlashChunkSdpaParams {
+                        batch: 2,
+                        q_len: q_len as u32,
+                        kv_len: seq_len as u32,
+                        kv_stride: kv_stride as u32,
+                        q_offset: q_offset as u32,
                         n_heads: dit.heads as u32,
                         head_dim: dit.dim_head as u32,
                         chunk_size: chunk_size as u32,
                         num_left_chunks: dit.num_decoding_left_chunks,
                         scale,
-                        pad: 0,
                     },
-                )?;
-                audio.bhtd_to_btd_f32_to_act(
-                    &mut batch,
-                    arena.view(sdpa_f32)?,
-                    arena.view(sdpa_act)?,
-                    qkv_params,
                 )?;
                 blk.to_out.encode_bf16(
                     &self.gpu,
@@ -861,7 +996,7 @@ impl<B: Backend> GpuCausalDiT<B> {
                 arena.view(vel_act)?,
                 x_mel_buf.view(),
                 AudioInferCfgEulerParams {
-                    n: (seq_len * mel_dim) as u32,
+                    n: (q_len * mel_dim) as u32,
                     dt,
                     cfg_rate,
                     pad: 0,
@@ -870,7 +1005,25 @@ impl<B: Backend> GpuCausalDiT<B> {
         }
 
         batch.commit_and_wait()?;
-        self.gpu.read_f32(&x_mel_buf, seq_len * mel_dim)
+        let x_new = self.gpu.read_f32(&x_mel_buf, q_len * mel_dim)?;
+        let mut full_x = Vec::with_capacity(seq_len * mel_dim);
+        if reuse_len > 0
+            && let Some(st) = cache_state.as_deref()
+        {
+            full_x.extend_from_slice(&st.cached_x_final[..reuse_len * mel_dim]);
+        }
+        full_x.extend_from_slice(&x_new);
+
+        if let Some(st) = cache_state
+            && new_commit_len > reuse_len
+        {
+            st.cached_mel_len = new_commit_len;
+            st.cached_mu = mu[..new_commit_len * mel_dim].to_vec();
+            st.cached_cond = cond[..new_commit_len * mel_dim].to_vec();
+            st.cached_x_final = full_x[..new_commit_len * mel_dim].to_vec();
+            st.conv_parity = !st.conv_parity;
+        }
+        Ok(full_x)
     }
 
     fn slice_noise(&self, seq_len: usize) -> Vec<f32> {
@@ -894,120 +1047,4 @@ impl<B: Backend> GpuCausalDiT<B> {
             out
         }
     }
-}
-
-const fn align_up(bytes: usize) -> usize {
-    let mask = ARENA_ALIGN - 1;
-    let clamped = if bytes < 16 { 16 } else { bytes };
-    clamped.saturating_add(mask) & !mask
-}
-
-fn transpose_tc_to_ct(src: &[f32], t_len: usize, c_len: usize) -> Vec<f32> {
-    let mut out = vec![0.0_f32; c_len * t_len];
-    for t in 0..t_len {
-        for c in 0..c_len {
-            out[c * t_len + t] = src[t * c_len + c];
-        }
-    }
-    out
-}
-
-fn transpose_ct_to_tc(src: &[f32], c_len: usize, t_len: usize) -> Vec<f32> {
-    let mut out = vec![0.0_f32; t_len * c_len];
-    for t in 0..t_len {
-        for c in 0..c_len {
-            out[t * c_len + c] = src[c * t_len + t];
-        }
-    }
-    out
-}
-
-fn host_linear(x: &[f32], w: &[f32], b: &[f32], rows: usize, k: usize, n: usize) -> Vec<f32> {
-    let mut out = vec![0.0_f32; rows * n];
-    for r in 0..rows {
-        let xr = &x[r * k..(r + 1) * k];
-        let dst = &mut out[r * n..(r + 1) * n];
-        for o in 0..n {
-            let mut acc = b[o];
-            let wr = &w[o * k..(o + 1) * k];
-            for (&xv, &wv) in xr.iter().zip(wr) {
-                acc = xv.mul_add(wv, acc);
-            }
-            dst[o] = acc;
-        }
-    }
-    out
-}
-
-fn pick_prefix(store: &WeightStore, candidates: &[String]) -> String {
-    for c in candidates {
-        if store.contains(&format!("{c}.weight")) {
-            return c.clone();
-        }
-    }
-    candidates[0].clone()
-}
-
-fn load_gpu_linear<B: Backend>(
-    gpu: &CosyGpuRuntime<B>,
-    store: &WeightStore,
-    prefix: &str,
-    out_features: usize,
-    in_features: usize,
-) -> Result<GpuLinear<B>> {
-    let w = get_2d(
-        store,
-        &format!("{prefix}.weight"),
-        out_features,
-        in_features,
-    )?;
-    let b = get_1d(store, &format!("{prefix}.bias"), out_features)?;
-    GpuLinear::upload_dense(gpu, &w, out_features, in_features, Some(&b))
-}
-
-fn get_1d(store: &WeightStore, key: &str, len: usize) -> Result<Vec<f32>> {
-    let t = store.get_f32(key)?;
-    if t.shape != [len] {
-        return Err(CosyVoice3Error::weight(
-            key,
-            format!("expected [{len}], got {:?}", t.shape),
-        ));
-    }
-    Ok(t.data)
-}
-
-fn get_2d(store: &WeightStore, key: &str, rows: usize, cols: usize) -> Result<Vec<f32>> {
-    let t = store.get_f32(key)?;
-    if t.shape != [rows, cols] {
-        return Err(CosyVoice3Error::weight(
-            key,
-            format!("expected [{rows}, {cols}], got {:?}", t.shape),
-        ));
-    }
-    Ok(t.data)
-}
-
-fn deterministic_normal(seed: u64, count: usize) -> Vec<f32> {
-    let mut state = seed ^ 0x9E37_79B9_7F4A_7C15;
-    let mut next_u = || -> f32 {
-        state ^= state >> 12;
-        state ^= state << 25;
-        state ^= state >> 27;
-        let y = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
-        #[allow(clippy::cast_precision_loss)]
-        let u = ((y >> 40) as f32 + 1.0) / ((1u32 << 24) as f32 + 2.0);
-        u
-    };
-    let mut out = Vec::with_capacity(count);
-    while out.len() < count {
-        let u1 = next_u().max(1e-7);
-        let u2 = next_u();
-        let r = (-2.0_f32 * u1.ln()).sqrt();
-        let theta = 2.0_f32 * std::f32::consts::PI * u2;
-        out.push(r * theta.cos());
-        if out.len() < count {
-            out.push(r * theta.sin());
-        }
-    }
-    out
 }

@@ -47,6 +47,47 @@ fn frontend_fixes_all_res48_numeric_and_bilingual_cases() {
         "Accuracy reached ninety nine point five percent."
     );
     assert_eq!(normalize_text("零下 -3.5 度"), "零下 负三点五 度");
+
+    // Streaming incremental prefix splitting must not depend on chunk boundaries:
+    // `"5."` + `"5 metres"` normalizes identically to `"5.5 metres"` and preserves spaces.
+    let mut pending = String::new();
+    let mut normalized_stream = String::new();
+    for delta in [
+        "Hello ",
+        "world, ",
+        "5.",
+        "5 ",
+        "metres ",
+        "[p",
+        "inyin] ",
+        "测试！",
+    ] {
+        pending.push_str(delta);
+        let stable_len = tensa_cosyvoice3::frontend::split_stable_streaming_prefix(&pending)
+            .0
+            .len();
+        if stable_len > 0 {
+            let chunk: String = pending.drain(..stable_len).collect();
+            let trim_leading = normalized_stream.is_empty() || normalized_stream.ends_with(' ');
+            normalized_stream.push_str(&tensa_cosyvoice3::frontend::normalize_streaming_chunk(
+                &chunk,
+                trim_leading,
+                false,
+            ));
+        }
+    }
+    if !pending.is_empty() {
+        let trim_leading = normalized_stream.is_empty() || normalized_stream.ends_with(' ');
+        normalized_stream.push_str(&tensa_cosyvoice3::frontend::normalize_streaming_chunk(
+            &pending,
+            trim_leading,
+            true,
+        ));
+    }
+    assert_eq!(
+        normalized_stream,
+        normalize_text("Hello world, 5.5 metres [pinyin] 测试！")
+    );
 }
 
 #[test]

@@ -1,5 +1,8 @@
-//! Weight loaders and GPU layer structs for [`crate::gpu_hift::GpuCausalHiFT`].
+//! Weight loaders, STFT/iSTFT lookup tables, and GPU layer structs for
+//! [`crate::gpu_hift::GpuCausalHiFT`].
 #![forbid(unsafe_code)]
+
+use std::f64::consts::PI;
 
 use tensa_core::Backend;
 
@@ -8,6 +11,129 @@ use crate::{
     gpu::{CosyGpuRuntime, GpuConv1d},
     weights::WeightStore,
 };
+
+/// Precomputed centered STFT / iSTFT trig + Hann window lookup tables (`n_fft=16, hop=4`).
+pub(crate) struct StftLut {
+    n_fft: usize,
+    hop: usize,
+    hann_window: Vec<f64>,
+    hann_sq: Vec<f64>,
+    stft_cos: Vec<f64>,
+    stft_sin: Vec<f64>,
+    istft_cos: Vec<f64>,
+    istft_sin: Vec<f64>,
+}
+
+impl StftLut {
+    #[allow(clippy::cast_precision_loss)]
+    pub(crate) fn new(n_fft: usize, hop: usize) -> Self {
+        let n_bins = n_fft / 2 + 1;
+        let hann_window: Vec<f64> = (0..n_fft)
+            .map(|n| 0.5 * (1.0 - (2.0 * PI * (n as f64) / (n_fft as f64)).cos()))
+            .collect();
+        let hann_sq: Vec<f64> = hann_window.iter().map(|&w| w * w).collect();
+        let mut stft_cos = vec![0.0_f64; n_bins * n_fft];
+        let mut stft_sin = vec![0.0_f64; n_bins * n_fft];
+        let mut istft_cos = vec![0.0_f64; n_bins * n_fft];
+        let mut istft_sin = vec![0.0_f64; n_bins * n_fft];
+        for k in 0..n_bins {
+            let mult = if k == 0 || k + 1 == n_bins { 1.0 } else { 2.0 } / (n_fft as f64);
+            for n in 0..n_fft {
+                let angle = 2.0 * PI * (k as f64) * (n as f64) / (n_fft as f64);
+                let (s, c) = angle.sin_cos();
+                let w = hann_window[n];
+                stft_cos[k * n_fft + n] = w * c;
+                stft_sin[k * n_fft + n] = -w * s;
+                istft_cos[k * n_fft + n] = mult * c;
+                istft_sin[k * n_fft + n] = mult * s;
+            }
+        }
+        Self {
+            n_fft,
+            hop,
+            hann_window,
+            hann_sq,
+            stft_cos,
+            stft_sin,
+            istft_cos,
+            istft_sin,
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub(crate) fn stft_1d(&self, x: &[f32]) -> (Vec<f32>, usize) {
+        let n_fft = self.n_fft;
+        let hop = self.hop;
+        let n_bins = n_fft / 2 + 1;
+        let pad = n_fft / 2;
+        let padded_len = x.len() + 2 * pad;
+        let n_frames = (padded_len.saturating_sub(n_fft)) / hop + 1;
+        let mut out = vec![0.0_f32; (n_bins * 2) * n_frames];
+        let mut frame_buf = vec![0.0_f64; n_fft];
+
+        for fr in 0..n_frames {
+            let start = fr * hop;
+            for (n, slot) in frame_buf.iter_mut().enumerate().take(n_fft) {
+                let pos = start + n;
+                *slot = if pos >= pad && pos - pad < x.len() {
+                    f64::from(x[pos - pad])
+                } else {
+                    0.0
+                };
+            }
+            for k in 0..n_bins {
+                let mut re = 0.0_f64;
+                let mut im = 0.0_f64;
+                let cos_row = &self.stft_cos[k * n_fft..(k + 1) * n_fft];
+                let sin_row = &self.stft_sin[k * n_fft..(k + 1) * n_fft];
+                for n in 0..n_fft {
+                    let s = frame_buf[n];
+                    re += s * cos_row[n];
+                    im += s * sin_row[n];
+                }
+                out[k * n_frames + fr] = re as f32;
+                out[(n_bins + k) * n_frames + fr] = im as f32;
+            }
+        }
+        (out, n_frames)
+    }
+
+    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+    pub(crate) fn istft_1d(&self, real: &[f64], imag: &[f64], n_frames: usize) -> Vec<f32> {
+        let n_fft = self.n_fft;
+        let hop = self.hop;
+        let n_bins = n_fft / 2 + 1;
+        let pad = n_fft / 2;
+        let out_padded = n_fft + hop * n_frames.saturating_sub(1);
+        let mut buf = vec![0.0_f64; out_padded];
+        let mut win_sq = vec![0.0_f64; out_padded];
+
+        for fr in 0..n_frames {
+            let start = fr * hop;
+            for n in 0..n_fft {
+                let mut acc = 0.0_f64;
+                for k in 0..n_bins {
+                    let re = real[k * n_frames + fr];
+                    let im = imag[k * n_frames + fr];
+                    acc += re * self.istft_cos[k * n_fft + n] - im * self.istft_sin[k * n_fft + n];
+                }
+                buf[start + n] += acc * self.hann_window[n];
+                win_sq[start + n] += self.hann_sq[n];
+            }
+        }
+
+        let valid_end = out_padded.saturating_sub(pad);
+        let target_len = valid_end.saturating_sub(pad);
+        let mut wav = vec![0.0_f32; target_len];
+        for (i, slot) in wav.iter_mut().enumerate() {
+            let p = i + pad;
+            if p < valid_end && win_sq[p] > 1e-8 {
+                *slot = (buf[p] / win_sq[p]) as f32;
+            }
+        }
+        wav
+    }
+}
 
 pub(crate) struct GpuStridedConv1d<B: Backend> {
     pub(crate) weight_f32: B::Buffer,

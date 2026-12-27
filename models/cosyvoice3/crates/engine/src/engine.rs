@@ -21,6 +21,7 @@ use crate::{
     flow::CausalMaskedDiffWithDiT,
     frontend::{PromptTemplate, ValidatedInstruct, ValidatedText, normalize_text},
     gpu::{CosyGpuAccelerator, CosyGpuRuntime, GpuEngineOps},
+    gpu_flow_cache::FlowStreamCache,
     hift::{CausalHiFTGenerator, HiFtStreamState},
     lm::{CosyVoice3Lm, LmKvCache},
     speech_tokenizer::SpeechTokenizerV3,
@@ -332,6 +333,36 @@ impl CosyVoice3Engine {
         streaming: bool,
         finalize: bool,
     ) -> Result<(Vec<f32>, usize)> {
+        self.flow_infer_mel_cached(
+            tokens,
+            prompt_tokens,
+            prompt_mel,
+            prompt_mel_frames,
+            speaker_emb,
+            streaming,
+            finalize,
+            None,
+        )
+    }
+
+    /// Runs `CausalMaskedDiffWithDiT` flow-matching mel synthesis with an optional streaming
+    /// [`FlowStreamCache`] reusing finalized chunk K/V and `ConvPosEmbed` history on GPU.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CosyVoice3Error`] on validation or backend failure.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flow_infer_mel_cached(
+        &self,
+        tokens: &[u32],
+        prompt_tokens: &[u32],
+        prompt_mel: &[f32],
+        prompt_mel_frames: usize,
+        speaker_emb: &[f32],
+        streaming: bool,
+        finalize: bool,
+        flow_cache: Option<&mut FlowStreamCache>,
+    ) -> Result<(Vec<f32>, usize)> {
         if let Some(gpu) = &self.gpu {
             gpu.flow_infer_mel(
                 tokens,
@@ -341,6 +372,7 @@ impl CosyVoice3Engine {
                 speaker_emb,
                 streaming,
                 finalize,
+                flow_cache,
             )
         } else if let Some(flow) = &self.flow {
             flow.infer_mel(
@@ -497,14 +529,27 @@ impl CosyVoice3Engine {
 
     /// Resolves voice conditioning from `voice_id` cache or ad-hoc `ref_audio_bytes`.
     ///
+    /// When `ref_audio_bytes` is provided alongside an existing `voice_id` (for example after a
+    /// caller overwrites a saved voice via `POST /v1/audio/voices`), the cached profile is reused
+    /// only if its `audio_sha256` (and optional `prompt_text`) still matches; otherwise the new
+    /// reference clip is re-encoded and atomically overwrites both memory and `.cv3_voice` disk
+    /// caches.
+    ///
     /// # Errors
     ///
     /// Returns [`CosyVoice3Error`] if neither a cached voice nor reference audio is available.
     pub fn resolve_voice_profile(&mut self, req: &SynthesisRequest) -> Result<VoiceProfile> {
+        let incoming_sha = req.ref_audio_bytes.as_deref().map(audio_sha256_hex);
         if let Some(ref vid) = req.voice_id
             && let Some(cached) = self.voice_cache.get(vid)?
         {
-            return Ok(cached);
+            let audio_matches = incoming_sha
+                .as_deref()
+                .is_none_or(|sha| sha == cached.audio_sha256);
+            let prompt_matches = req.prompt_text.is_none() || req.prompt_text == cached.prompt_text;
+            if audio_matches && prompt_matches {
+                return Ok(cached);
+            }
         }
         if let Some(ref bytes) = req.ref_audio_bytes {
             let vid = req.voice_id.as_deref().unwrap_or("adhoc");

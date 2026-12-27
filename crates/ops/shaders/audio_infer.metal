@@ -702,14 +702,21 @@ kernel void audio_infer_nsf_sine_source_f32(
     }
     const uint frame = s / p.upsample_scale;
     const uint sub = s - frame * p.upsample_scale;
-    const float f0 = f0_frames[frame];
+    const uint next_frame = (frame + 1u < p.n_frames) ? (frame + 1u) : (p.n_frames - 1u);
+    const float f0_cur = f0_frames[frame];
+    const float f0_next = f0_frames[next_frame];
+    const float inv_up = 1.0f / float(p.upsample_scale);
+    const float f0 = f0_cur + (f0_next - f0_cur) * (float(sub) * inv_up);
     const float uv = (f0 > p.voiced_threshold) ? 1.0f : 0.0f;
     if (h == 0u) {
         uv_out[s] = uv;
     }
     const float base_phase = phase_cum[size_t(frame) * size_t(p.n_harmonics) + size_t(h)];
     const float two_pi = 6.2831853071795864769f;
-    const float phase = base_phase + two_pi * f0 * float(h + 1u) * (float(sub) / p.sample_rate);
+    const float sub_p1 = float(sub + 1u);
+    const float sum_f0 =
+        sub_p1 * f0_cur + (f0_next - f0_cur) * (0.5f * float(sub) * sub_p1 * inv_up);
+    const float phase = base_phase + two_pi * float(h + 1u) * (sum_f0 / p.sample_rate);
     const float sine_val = sin(phase) * p.sine_amp;
     const float noise_amp = uv * p.noise_std + (1.0f - uv) * (p.sine_amp / 3.0f);
     const size_t idx = size_t(s) * size_t(p.n_harmonics) + size_t(h);
@@ -1315,3 +1322,325 @@ kernel void audio_infer_strided_conv1d_f32(
     }
     y[size_t(oc) * size_t(p.t_out) + size_t(to)] = acc;
 }
+
+// ---------------------------------------------------------------------------
+// 10. High-throughput HiFT Conv1d im2col/GEMM + DiT Flash Chunk-Causal SDPA w/ KV Cache
+// ---------------------------------------------------------------------------
+
+struct AudioInferReflectPad1Params {
+    uint channels;
+    uint seq_len;
+};
+
+struct AudioInferConv1dIm2ColParams {
+    uint c_in;
+    uint seq_len;
+    uint t_start;
+    uint t_count;
+    uint cache_len;
+    uint kernel_size;
+    uint dilation;
+    uint right_pad;
+};
+
+struct AudioInferGemmOutToCtParams {
+    uint c_out;
+    uint seq_len;
+    uint t_start;
+    uint t_count;
+    uint has_bias;
+    uint pad;
+};
+
+struct AudioInferDitQkvCacheParams {
+    uint batch;
+    uint q_len;
+    uint kv_stride;
+    uint q_offset;
+    uint n_heads;
+    uint head_dim;
+    float rope_theta;
+    uint pad;
+};
+
+struct AudioInferFlashChunkSdpaParams {
+    uint batch;
+    uint q_len;
+    uint kv_len;
+    uint kv_stride;
+    uint q_offset;
+    uint n_heads;
+    uint head_dim;
+    uint chunk_size;
+    int num_left_chunks;
+    float scale;
+};
+
+kernel void audio_infer_reflect_pad_left_1_ct_f32(
+    const device float* x [[buffer(0)]],
+    device float* y [[buffer(1)]],
+    constant AudioInferReflectPad1Params& p [[buffer(2)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    const uint t_out = gid.x;
+    const uint c = gid.y;
+    const uint out_len = p.seq_len + 1u;
+    if (t_out >= out_len || c >= p.channels) {
+        return;
+    }
+    const size_t src_row = size_t(c) * size_t(p.seq_len);
+    const size_t dst_row = size_t(c) * size_t(out_len);
+    const uint src_t = (t_out == 0u) ? ((p.seq_len > 1u) ? 1u : 0u) : (t_out - 1u);
+    y[dst_row + size_t(t_out)] = x[src_row + size_t(src_t)];
+}
+
+template <typename ActT>
+inline void audio_infer_conv1d_im2col_f32_to_act_impl(
+    const device float* x,
+    const device float* cache,
+    device ActT* col_out,
+    constant AudioInferConv1dIm2ColParams& p,
+    uint2 gid
+) {
+    const uint k_eff = p.c_in * p.kernel_size;
+    const uint col = gid.x;
+    const uint tr = gid.y;
+    if (col >= k_eff || tr >= p.t_count) {
+        return;
+    }
+    const uint ic = col / p.kernel_size;
+    const uint k = col - ic * p.kernel_size;
+    const uint t = p.t_start + tr;
+    const int pad_span = int((p.kernel_size - 1u) * p.dilation);
+    float sample = 0.0f;
+    if (p.right_pad == 0u) {
+        int pos = int(t) + int(k * p.dilation) - pad_span;
+        if (pos >= 0 && pos < int(p.seq_len)) {
+            sample = x[size_t(ic) * size_t(p.seq_len) + size_t(pos)];
+        } else if (pos < 0 && p.cache_len > 0u) {
+            int c_idx = int(p.cache_len) + pos;
+            if (c_idx >= 0 && c_idx < int(p.cache_len)) {
+                sample = cache[size_t(ic) * size_t(p.cache_len) + size_t(c_idx)];
+            }
+        }
+    } else {
+        int pos = int(t) + int(k * p.dilation);
+        if (pos >= 0 && pos < int(p.seq_len)) {
+            sample = x[size_t(ic) * size_t(p.seq_len) + size_t(pos)];
+        } else if (pos >= int(p.seq_len) && p.cache_len > 0u) {
+            int c_idx = pos - int(p.seq_len);
+            if (c_idx >= 0 && c_idx < int(p.cache_len)) {
+                sample = cache[size_t(ic) * size_t(p.cache_len) + size_t(c_idx)];
+            }
+        }
+    }
+    col_out[size_t(tr) * size_t(k_eff) + size_t(col)] = infer_f32_to_act<ActT>(sample);
+}
+
+template <typename ActT>
+inline void audio_infer_gemm_out_to_ct_f32_impl(
+    const device ActT* y_act,
+    const device float* bias,
+    device float* y_ct,
+    constant AudioInferGemmOutToCtParams& p,
+    uint2 gid
+) {
+    const uint tr = gid.x;
+    const uint oc = gid.y;
+    if (tr >= p.t_count || oc >= p.c_out) {
+        return;
+    }
+    float v = infer_act_to_f32(y_act[size_t(tr) * size_t(p.c_out) + size_t(oc)]);
+    if (p.has_bias != 0u) {
+        v += bias[oc];
+    }
+    y_ct[size_t(oc) * size_t(p.seq_len) + size_t(p.t_start + tr)] = v;
+}
+
+template <typename ActT>
+inline void audio_infer_dit_qkv_rope_act_to_cache_impl(
+    const device ActT* qkv,
+    device ActT* q_out,
+    device ActT* k_cache,
+    device ActT* v_cache,
+    constant AudioInferDitQkvCacheParams& p,
+    uint3 gid
+) {
+    const uint half_d = p.head_dim >> 1;
+    const uint i = gid.x;
+    const uint t = gid.y;
+    const uint bh = gid.z;
+    if (i >= half_d || t >= p.q_len || bh >= p.batch * p.n_heads) {
+        return;
+    }
+    const uint b = bh / p.n_heads;
+    const uint h = bh - b * p.n_heads;
+    const uint inner = p.n_heads * p.head_dim;
+    const size_t row = size_t(b) * size_t(p.q_len) + size_t(t);
+    const size_t src_base = row * size_t(3u * inner) + size_t(h) * size_t(p.head_dim);
+    const size_t d0 = size_t(2u * i);
+    const size_t d1 = d0 + 1u;
+
+    const float exponent = float(2u * i) / float(p.head_dim);
+    const float angle = float(p.q_offset + t) * pow(p.rope_theta, -exponent);
+    const float c = cos(angle);
+    const float s = sin(angle);
+
+    const float q0 = infer_act_to_f32(qkv[src_base + d0]);
+    const float q1 = infer_act_to_f32(qkv[src_base + d1]);
+    const float k0 = infer_act_to_f32(qkv[src_base + size_t(inner) + d0]);
+    const float k1 = infer_act_to_f32(qkv[src_base + size_t(inner) + d1]);
+
+    const size_t q_dst = (size_t(bh) * size_t(p.q_len) + size_t(t)) * size_t(p.head_dim);
+    const size_t kv_dst =
+        (size_t(bh) * size_t(p.kv_stride) + size_t(p.q_offset + t)) * size_t(p.head_dim);
+
+    q_out[q_dst + d0] = infer_f32_to_act<ActT>(q0 * c - q1 * s);
+    q_out[q_dst + d1] = infer_f32_to_act<ActT>(q0 * s + q1 * c);
+    k_cache[kv_dst + d0] = infer_f32_to_act<ActT>(k0 * c - k1 * s);
+    k_cache[kv_dst + d1] = infer_f32_to_act<ActT>(k0 * s + k1 * c);
+    v_cache[kv_dst + d0] = qkv[src_base + size_t(2u * inner) + d0];
+    v_cache[kv_dst + d1] = qkv[src_base + size_t(2u * inner) + d1];
+}
+
+inline void audio_infer_compute_chunk_bounds(
+    constant AudioInferFlashChunkSdpaParams& p,
+    uint q_pos,
+    thread uint& lo,
+    thread uint& hi
+) {
+    lo = 0u;
+    hi = p.kv_len;
+    if (p.chunk_size > 0u) {
+        const uint chunk_id = q_pos / p.chunk_size;
+        hi = min(p.kv_len, (chunk_id + 1u) * p.chunk_size);
+        if (p.num_left_chunks >= 0) {
+            const uint left = uint(p.num_left_chunks);
+            const uint start_chunk = (chunk_id > left) ? (chunk_id - left) : 0u;
+            lo = start_chunk * p.chunk_size;
+        }
+    }
+}
+
+template <typename ActT>
+inline void audio_infer_chunk_causal_flash_sdpa_act_impl(
+    const device ActT* q,
+    const device ActT* k_cache,
+    const device ActT* v_cache,
+    device ActT* out_btd,
+    constant AudioInferFlashChunkSdpaParams& p,
+    uint3 tg_id,
+    uint lane
+) {
+    const uint h = tg_id.x;
+    const uint t_local = tg_id.y;
+    const uint b = tg_id.z;
+    if (b >= p.batch || h >= p.n_heads || t_local >= p.q_len) {
+        return;
+    }
+
+    const uint hd = p.head_dim;
+    const uint per_lane = (hd + 31u) / 32u;
+    const size_t bh = size_t(b) * size_t(p.n_heads) + size_t(h);
+    const size_t q_row = (bh * size_t(p.q_len) + size_t(t_local)) * size_t(hd);
+    const size_t kv_head_base = bh * size_t(p.kv_stride) * size_t(hd);
+
+    float q_reg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    float o_reg[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (uint i = 0u; i < per_lane; ++i) {
+        const uint d = lane + i * 32u;
+        if (d < hd) {
+            q_reg[i] = infer_act_to_f32(q[q_row + d]);
+        }
+    }
+
+    uint min_k = 0u;
+    uint max_k = 0u;
+    audio_infer_compute_chunk_bounds(p, p.q_offset + t_local, min_k, max_k);
+
+    float max_score = -INFINITY;
+    float sum_exp = 0.0f;
+    for (uint j = min_k; j < max_k; ++j) {
+        const size_t kv_row = kv_head_base + size_t(j) * size_t(hd);
+        float dot = 0.0f;
+        for (uint i = 0u; i < per_lane; ++i) {
+            const uint d = lane + i * 32u;
+            if (d < hd) {
+                dot = fma(q_reg[i], infer_act_to_f32(k_cache[kv_row + d]), dot);
+            }
+        }
+        const float score = simd_sum(dot) * p.scale;
+        const float new_max = max(max_score, score);
+        const float alpha = (max_score == -INFINITY) ? 0.0f : exp(max_score - new_max);
+        const float weight = exp(score - new_max);
+        sum_exp = sum_exp * alpha + weight;
+        for (uint i = 0u; i < per_lane; ++i) {
+            const uint d = lane + i * 32u;
+            if (d < hd) {
+                o_reg[i] = fma(weight, infer_act_to_f32(v_cache[kv_row + d]), o_reg[i] * alpha);
+            }
+        }
+        max_score = new_max;
+    }
+
+    const float inv_sum = (sum_exp > 0.0f) ? (1.0f / sum_exp) : 0.0f;
+    const size_t dst_base =
+        ((size_t(b) * size_t(p.q_len) + size_t(t_local)) * size_t(p.n_heads) + size_t(h))
+        * size_t(hd);
+    for (uint i = 0u; i < per_lane; ++i) {
+        const uint d = lane + i * 32u;
+        if (d < hd) {
+            out_btd[dst_base + d] = infer_f32_to_act<ActT>(o_reg[i] * inv_sum);
+        }
+    }
+}
+
+#define DEFINE_AUDIO_INFER_PERF_KERNELS(SUFFIX, ACT_T)                         \
+    kernel void audio_infer_conv1d_im2col_f32_to_act_##SUFFIX(                 \
+        const device float* x [[buffer(0)]],                                   \
+        const device float* cache [[buffer(1)]],                               \
+        device ACT_T* col_out [[buffer(2)]],                                   \
+        constant AudioInferConv1dIm2ColParams& p [[buffer(3)]],                \
+        uint2 gid [[thread_position_in_grid]]                                  \
+    ) {                                                                        \
+        audio_infer_conv1d_im2col_f32_to_act_impl<ACT_T>(x, cache, col_out, p, gid); \
+    }                                                                          \
+    kernel void audio_infer_gemm_out_to_ct_f32_##SUFFIX(                       \
+        const device ACT_T* y_act [[buffer(0)]],                               \
+        const device float* bias [[buffer(1)]],                                \
+        device float* y_ct [[buffer(2)]],                                      \
+        constant AudioInferGemmOutToCtParams& p [[buffer(3)]],                 \
+        uint2 gid [[thread_position_in_grid]]                                  \
+    ) {                                                                        \
+        audio_infer_gemm_out_to_ct_f32_impl<ACT_T>(y_act, bias, y_ct, p, gid); \
+    }                                                                          \
+    kernel void audio_infer_dit_qkv_rope_act_to_cache_##SUFFIX(                \
+        const device ACT_T* qkv [[buffer(0)]],                                 \
+        device ACT_T* q_out [[buffer(1)]],                                     \
+        device ACT_T* k_cache [[buffer(2)]],                                   \
+        device ACT_T* v_cache [[buffer(3)]],                                   \
+        constant AudioInferDitQkvCacheParams& p [[buffer(4)]],                 \
+        uint3 gid [[thread_position_in_grid]]                                  \
+    ) {                                                                        \
+        audio_infer_dit_qkv_rope_act_to_cache_impl<ACT_T>(                     \
+            qkv, q_out, k_cache, v_cache, p, gid);                             \
+    }                                                                          \
+    kernel void audio_infer_chunk_causal_flash_sdpa_act_##SUFFIX(              \
+        const device ACT_T* q [[buffer(0)]],                                   \
+        const device ACT_T* k_cache [[buffer(1)]],                             \
+        const device ACT_T* v_cache [[buffer(2)]],                             \
+        device ACT_T* out_btd [[buffer(3)]],                                   \
+        constant AudioInferFlashChunkSdpaParams& p [[buffer(4)]],              \
+        uint3 tg_id [[threadgroup_position_in_grid]],                          \
+        uint lane [[thread_index_in_simdgroup]]                                \
+    ) {                                                                        \
+        audio_infer_chunk_causal_flash_sdpa_act_impl<ACT_T>(                   \
+            q, k_cache, v_cache, out_btd, p, tg_id, lane);                     \
+    }
+
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_F16)
+DEFINE_AUDIO_INFER_PERF_KERNELS(f16, half)
+#endif
+#if !defined(TENSA_SELECT_DTYPES) || defined(TENSA_ENABLE_BF16)
+DEFINE_AUDIO_INFER_PERF_KERNELS(bf16, bf16_t)
+#endif

@@ -9,6 +9,7 @@ use tensa_core::Backend;
 use crate::{
     error::Result,
     gpu::{CosyGpuRuntime, GpuEngineOps},
+    gpu_flow_cache::FlowStreamCache,
     hift::HiFtStreamState,
     lm::LmKvCache,
 };
@@ -95,8 +96,9 @@ impl<B: Backend + 'static> GpuEngineOps for CosyGpuAccelerator<B> {
         speaker_emb: &[f32],
         streaming: bool,
         finalize: bool,
+        flow_cache: Option<&mut FlowStreamCache>,
     ) -> Result<(Vec<f32>, usize)> {
-        self.flow.infer_mel(
+        self.flow.infer_mel_cached(
             tokens,
             prompt_tokens,
             prompt_mel,
@@ -104,6 +106,7 @@ impl<B: Backend + 'static> GpuEngineOps for CosyGpuAccelerator<B> {
             speaker_emb,
             streaming,
             finalize,
+            flow_cache,
         )
     }
 

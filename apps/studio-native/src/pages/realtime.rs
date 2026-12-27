@@ -303,6 +303,7 @@ fn call_card() -> impl IntoElement {
                         })),
                 ),
         )
+        .child(voice_picker())
         .child(view().w_full().child(bound_area(
             realtime::realtime,
             "System Instructions",
@@ -337,6 +338,99 @@ fn call_card() -> impl IntoElement {
                     )
             },
         ))
+}
+
+/// Saved voice picker sent in `session.update` (required when CosyVoice3 is the active talker).
+fn voice_picker() -> impl IntoElement {
+    view()
+        .flex_col()
+        .gap_1p5()
+        .w_full()
+        .child(
+            text(move || {
+                let is_cv3 =
+                    realtime::talker_model().is_some_and(|m| m.descriptor.family == "cosyvoice3");
+                if is_cv3 {
+                    "Saved Voice (required for CosyVoice3)".to_owned()
+                } else {
+                    "Saved Voice (optional)".to_owned()
+                }
+            })
+            .text_xs()
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(move || theme().muted_foreground),
+        )
+        .child(dynamic(move || {
+            let voices = crate::store::speech::voices().get();
+            let chosen = realtime::realtime().with(|state| state.voice.clone());
+            let mut row = view()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .gap_1p5()
+                .w_full();
+            row = row.child(voice_chip("Default".to_owned(), chosen.is_none(), || {
+                realtime::set_voice(None);
+            }));
+            for voice in &voices.voices {
+                let name = voice.name.clone();
+                let active = chosen.as_deref() == Some(name.as_str());
+                let label = name.clone();
+                row = row.child(voice_chip(label, active, move || {
+                    realtime::set_voice(Some(name.clone()));
+                }));
+            }
+            if voices.voices.is_empty()
+                && realtime::talker_model().is_some_and(|m| m.descriptor.family == "cosyvoice3")
+            {
+                row = row.child(
+                    text("No saved voice yet — save one on the Speech page first.")
+                        .text_xs()
+                        .text_color(amber),
+                );
+            }
+            row.into_element()
+        }))
+}
+
+/// One selectable voice pill on the Realtime call card.
+fn voice_chip(owned: String, active: bool, on_press: impl Fn() + 'static) -> impl IntoElement {
+    button()
+        .on_press(on_press)
+        .px_2p5()
+        .py_1()
+        .rounded(px(999.0))
+        .border_1()
+        .border_color(move || {
+            if active {
+                palette::accent()
+            } else {
+                palette::border()
+            }
+        })
+        .bg(move || {
+            if active {
+                palette::accent().opacity(0.15)
+            } else {
+                palette::track()
+            }
+        })
+        .child(
+            text(owned)
+                .text_xs()
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::NORMAL
+                })
+                .text_color(move || {
+                    if active {
+                        palette::accent()
+                    } else {
+                        theme().foreground
+                    }
+                }),
+        )
 }
 
 /// What a call in progress offers: hang up (red, as the web's) or cut the

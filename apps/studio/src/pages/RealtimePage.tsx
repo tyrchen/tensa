@@ -79,6 +79,8 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
   const [instructions, setInstructions] = useState(
     "You are a concise, natural real-time voice assistant running locally on Tensa. Reply briefly in the caller's language.",
   );
+  const [savedVoices, setSavedVoices] = useState<Array<{ name: string; description?: string }>>([]);
+  const [selectedVoice, setSelectedVoice] = useState<string>("");
   const [micLevel, setMicLevel] = useState(0);
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [liveTranscript, setLiveTranscript] = useState("");
@@ -102,6 +104,24 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
         m.state === "ready",
     ) ??
     models.find((m) => m.descriptor.family === "cosyvoice3" || m.descriptor.family === "voxcpm");
+  const isCosyVoice3Talker = ttsModel?.descriptor.family === "cosyvoice3";
+
+  useEffect(() => {
+    let active = true;
+    void fetch("/v1/audio/voices")
+      .then((resp) => (resp.ok ? resp.json() : null))
+      .then((data: { voices?: Array<{ name: string; description?: string }> } | null) => {
+        if (!active || !data?.voices) return;
+        setSavedVoices(data.voices);
+        setSelectedVoice((prev) => prev || data.voices?.[0]?.name || "");
+      })
+      .catch(() => {
+        // Ignore voice-list fetch errors when audio server is not mounted
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const appendEvent = useCallback(
     (kind: TimelineItem["kind"], label: string, detail: string) => {
@@ -168,7 +188,8 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
     if (callState !== "disconnected") return;
     setCallState("connecting");
     setLiveTranscript("");
-    appendEvent("system", "Connecting", "Opening WS /v1/realtime (ATD + Thinker + VoxCPM2)...");
+    const talkerLabel = isCosyVoice3Talker ? "CosyVoice3" : "VoxCPM2";
+    appendEvent("system", "Connecting", `Opening WS /v1/realtime (ATD + Thinker + ${talkerLabel})...`);
 
     try {
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -190,14 +211,19 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
       wsRef.current = ws;
 
       ws.onopen = () => {
+        const sessionPayload: Record<string, unknown> = {
+          instructions,
+          input_audio_format: "pcm16",
+          output_audio_format: "pcm16",
+        };
+        const voiceChoice = selectedVoice.trim();
+        if (voiceChoice) {
+          sessionPayload.voice = voiceChoice;
+        }
         ws.send(
           JSON.stringify({
             type: "session.update",
-            session: {
-              instructions,
-              input_audio_format: "pcm16",
-              output_audio_format: "pcm16",
-            },
+            session: sessionPayload,
           }),
         );
         onModelActivity();
@@ -288,7 +314,16 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
       appendEvent("error", "Mic / Connection Failed", String(err));
       stopCall();
     }
-  }, [appendEvent, callState, instructions, onModelActivity, schedulePlayback, stopCall]);
+  }, [
+    appendEvent,
+    callState,
+    instructions,
+    isCosyVoice3Talker,
+    onModelActivity,
+    schedulePlayback,
+    selectedVoice,
+    stopCall,
+  ]);
 
   const sendCancel = useCallback(() => {
     if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -361,7 +396,8 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
               <h1 className="text-xl font-semibold tracking-tight">Realtime Voice (Full-Duplex)</h1>
             </div>
             <p className="mt-1 text-sm opacity-65">
-              Fish Realtime1-Mini ATD (320 ms) + Thinker (35B-A3B Speech-In) + VoxCPM2 Streaming TTS
+              Fish Realtime1-Mini ATD (320 ms) + Thinker (35B-A3B Speech-In) +{" "}
+              {isCosyVoice3Talker ? "CosyVoice3 (24 kHz)" : "VoxCPM2"} Streaming TTS
             </p>
           </div>
           <div className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-medium ${badgeTone}`}>
@@ -453,6 +489,33 @@ export function RealtimePage({ models, onModelActivity }: RealtimePageProps) {
                   style={{ width: `${Math.round(micLevel * 100)}%` }}
                 />
               </div>
+            </div>
+          </div>
+
+          <div className="mt-4">
+            <label className="block text-xs font-medium opacity-65">
+              Saved Voice {isCosyVoice3Talker ? "(required for CosyVoice3)" : "(optional)"}
+            </label>
+            <div className="mt-1.5 flex flex-wrap items-center gap-2">
+              <select
+                value={selectedVoice}
+                onChange={(e) => setSelectedVoice(e.target.value)}
+                disabled={callState !== "disconnected"}
+                className="min-w-[200px] rounded-xl border border-black/15 bg-white px-3 py-2 text-sm focus:border-[#d97757] focus:outline-none disabled:opacity-60 dark:border-white/15 dark:bg-black/30"
+              >
+                <option value="">Default (server fallback)</option>
+                {savedVoices.map((v) => (
+                  <option key={v.name} value={v.name}>
+                    {v.name}
+                    {v.description ? ` — ${v.description}` : ""}
+                  </option>
+                ))}
+              </select>
+              {isCosyVoice3Talker && savedVoices.length === 0 && (
+                <span className="text-xs text-amber-700 dark:text-amber-300">
+                  No saved voice found yet. Save a reference clip on the Speech page first.
+                </span>
+              )}
             </div>
           </div>
 

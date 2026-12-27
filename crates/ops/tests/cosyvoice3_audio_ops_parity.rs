@@ -395,7 +395,9 @@ mod metal_parity {
     use tensa_metal::MetalContext;
     use tensa_ops::{
         ActivationDType, AudioInferAdaLnZeroParams, AudioInferCausalConv1dParams,
-        AudioInferChunkCausalSdpaParams, AudioInferNsfSineParams, SharedAudioInferOps,
+        AudioInferChunkCausalSdpaParams, AudioInferConv1dIm2ColParams, AudioInferDitQkvCacheParams,
+        AudioInferFlashChunkSdpaParams, AudioInferGemmOutToCtParams, AudioInferGemmParams,
+        AudioInferNsfSineParams, AudioInferReflectPad1Params, SharedAudioInferOps,
         SharedOpsLibrary,
     };
 
@@ -638,12 +640,19 @@ mod metal_parity {
         for s in 0..total {
             let fr = s / upsample_scale;
             let sub = s - fr * upsample_scale;
-            let uv = if f0[fr] > 10.0 { 1.0_f32 } else { 0.0_f32 };
+            let f0_cur = f0[fr];
+            let f0_next = f0[(fr + 1).min(n_frames - 1)];
+            let inv_up = 1.0_f32 / (upsample_scale as f32);
+            let f0_interp = f0_cur + (f0_next - f0_cur) * (sub as f32 * inv_up);
+            let uv = if f0_interp > 10.0 { 1.0_f32 } else { 0.0_f32 };
             assert!((got_uv[s] - uv).abs() < 1e-6);
             let n_amp = uv * 0.003 + (1.0 - uv) * (0.1 / 3.0);
+            let sub_p1 = (sub + 1) as f32;
+            let sum_f0 =
+                sub_p1 * f0_cur + (f0_next - f0_cur) * (0.5 * sub as f32 * sub_p1 * inv_up);
             for h in 0..n_harmonics {
                 let inst_phase = phase[fr * n_harmonics + h]
-                    + std::f32::consts::TAU * f0[fr] * ((h + 1) as f32) * (sub as f32 / 24_000.0);
+                    + std::f32::consts::TAU * ((h + 1) as f32) * (sum_f0 / 24_000.0);
                 let want = inst_phase.sin() * 0.1 * uv + n_amp * noise[s * n_harmonics + h];
                 assert!((got_sine[s * n_harmonics + h] - want).abs() < 1e-4);
             }
@@ -719,6 +728,331 @@ mod metal_parity {
                             "chunk_causal_sdpa mismatch at ({bi},{hi},{ti},{di})"
                         );
                     }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn f32_to_bf16_bytes(src: &[f32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(src.len() * 2);
+        for &v in src {
+            let bits = v.to_bits();
+            let rounding = 0x7FFF_u32 + ((bits >> 16) & 1);
+            let bf = ((bits.wrapping_add(rounding)) >> 16) as u16;
+            out.extend_from_slice(&bf.to_le_bytes());
+        }
+        out
+    }
+
+    fn bf16_bytes_to_f32(raw: &[u8]) -> Vec<f32> {
+        raw.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&b| f32::from_bits(u32::from(u16::from_le_bytes(b)) << 16))
+            .collect()
+    }
+
+    #[test]
+    fn metal_reflect_pad_conv1d_im2col_and_flash_sdpa_cache_parity() -> Result<()> {
+        let (ctx, ops) = make_ops()?;
+
+        // 1. reflect_pad_left_1_ct_f32
+        let (c, t) = (3usize, 5usize);
+        let x: Vec<f32> = (0..c * t).map(|i| (i as f32) * 0.5 - 2.0).collect();
+        let bx = ctx.device_buffer_from_slice(&f32_to_bytes(&x))?;
+        let by = ctx.alloc_buffer(c * (t + 1) * 4, Placement::Host)?;
+        let mut b1 = ctx.begin_batch()?;
+        ops.reflect_pad_left_1_ct_f32(
+            &mut b1,
+            bx.view(),
+            by.view(),
+            AudioInferReflectPad1Params {
+                channels: c as u32,
+                seq_len: t as u32,
+            },
+        )?;
+        b1.commit_and_wait()?;
+        let got_pad = bytes_to_f32(by.as_bytes()?);
+        for ci in 0..c {
+            assert!((got_pad[ci * (t + 1)] - x[ci * t + 1]).abs() < 1e-6);
+            for ti in 0..t {
+                assert!((got_pad[ci * (t + 1) + ti + 1] - x[ci * t + ti]).abs() < 1e-6);
+            }
+        }
+
+        // 2. conv1d_im2col + BF16 GEMM + gemm_out_to_ct_f32 (tiled over T with causal cache)
+        let (c_in, c_out, seq_len, k, dilation) = (8usize, 12usize, 20usize, 3usize, 2usize);
+        let cache_len = (k - 1) * dilation;
+        let k_eff = c_in * k;
+        let x2: Vec<f32> = (0..c_in * seq_len)
+            .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.1)
+            .collect();
+        let cache2: Vec<f32> = (0..c_in * cache_len)
+            .map(|i| ((i * 5 % 13) as f32 - 6.0) * 0.1)
+            .collect();
+        let w2: Vec<f32> = (0..c_out * k_eff)
+            .map(|i| ((i * 11 % 23) as f32 - 11.0) * 0.05)
+            .collect();
+        let bias2: Vec<f32> = (0..c_out).map(|i| (i as f32 - 5.0) * 0.03).collect();
+        let bx2 = ctx.device_buffer_from_slice(&f32_to_bytes(&x2))?;
+        let bc2 = ctx.device_buffer_from_slice(&f32_to_bytes(&cache2))?;
+        let bw2 = ctx.device_buffer_from_slice(&f32_to_bf16_bytes(&w2))?;
+        let bb2 = ctx.device_buffer_from_slice(&f32_to_bytes(&bias2))?;
+        let tile = 7usize;
+        let bcol = ctx.alloc_buffer(tile * k_eff * 2, Placement::Device)?;
+        let by_act = ctx.alloc_buffer(tile * c_out * 2, Placement::Device)?;
+        let bdummy_bias = ctx.alloc_buffer(c_out * 2, Placement::Device)?;
+        let by_ct = ctx.alloc_buffer(c_out * seq_len * 4, Placement::Host)?;
+
+        let mut b2 = ctx.begin_batch()?;
+        let mut t_start = 0usize;
+        while t_start < seq_len {
+            let t_count = tile.min(seq_len - t_start);
+            ops.conv1d_im2col_f32_to_act(
+                &mut b2,
+                bx2.view(),
+                bc2.view(),
+                bcol.view(),
+                AudioInferConv1dIm2ColParams {
+                    c_in: c_in as u32,
+                    seq_len: seq_len as u32,
+                    t_start: t_start as u32,
+                    t_count: t_count as u32,
+                    cache_len: cache_len as u32,
+                    kernel_size: k as u32,
+                    dilation: dilation as u32,
+                    right_pad: 0,
+                },
+            )?;
+            ops.gemm_tiled(
+                &mut b2,
+                bcol.view(),
+                bw2.view(),
+                bdummy_bias.view(),
+                by_act.view(),
+                AudioInferGemmParams {
+                    m: t_count as u32,
+                    n: c_out as u32,
+                    k: k_eff as u32,
+                    has_bias: 0,
+                    apply_gelu: 0,
+                    add_residual: 0,
+                },
+            )?;
+            ops.gemm_out_to_ct_f32(
+                &mut b2,
+                by_act.view(),
+                bb2.view(),
+                by_ct.view(),
+                AudioInferGemmOutToCtParams {
+                    c_out: c_out as u32,
+                    seq_len: seq_len as u32,
+                    t_start: t_start as u32,
+                    t_count: t_count as u32,
+                    has_bias: 1,
+                    pad: 0,
+                },
+            )?;
+            t_start += t_count;
+        }
+        b2.commit_and_wait()?;
+        let got_conv = bytes_to_f32(by_ct.as_bytes()?);
+        let span = ((k - 1) * dilation) as isize;
+        for oc in 0..c_out {
+            for ti in 0..seq_len {
+                let mut acc = bias2[oc];
+                for ic in 0..c_in {
+                    for ki in 0..k {
+                        let pos = ti as isize + (ki * dilation) as isize - span;
+                        let sample = if pos >= 0 {
+                            x2[ic * seq_len + pos as usize]
+                        } else {
+                            cache2[ic * cache_len + (cache_len as isize + pos) as usize]
+                        };
+                        acc += sample * w2[(oc * c_in + ic) * k + ki];
+                    }
+                }
+                assert!(
+                    (got_conv[oc * seq_len + ti] - acc).abs() < 2e-2,
+                    "im2col+GEMM conv1d mismatch at ({oc},{ti}): got {} want {acc}",
+                    got_conv[oc * seq_len + ti]
+                );
+            }
+        }
+
+        // 3. Flash chunk-causal SDPA: incremental 2-chunk KV cache matches single-shot full pass!
+        let (batch, n_heads, head_dim, chunk_size) = (2usize, 4usize, 64usize, 8usize);
+        let full_t = 24usize;
+        let inner = n_heads * head_dim;
+        let qkv_f32: Vec<f32> = (0..batch * full_t * 3 * inner)
+            .map(|i| ((i * 13 % 29) as f32 - 14.0) * 0.04)
+            .collect();
+        let b_qkv_full = ctx.device_buffer_from_slice(&f32_to_bf16_bytes(&qkv_f32))?;
+        let b_q_full =
+            ctx.alloc_buffer(batch * n_heads * full_t * head_dim * 2, Placement::Device)?;
+        let b_k_full =
+            ctx.alloc_buffer(batch * n_heads * full_t * head_dim * 2, Placement::Device)?;
+        let b_v_full =
+            ctx.alloc_buffer(batch * n_heads * full_t * head_dim * 2, Placement::Device)?;
+        let b_out_full = ctx.alloc_buffer(batch * full_t * inner * 2, Placement::Host)?;
+        let scale = 1.0_f32 / (head_dim as f32).sqrt();
+
+        let mut bf = ctx.begin_batch()?;
+        ops.dit_qkv_rope_act_to_cache(
+            &mut bf,
+            b_qkv_full.view(),
+            b_q_full.view(),
+            b_k_full.view(),
+            b_v_full.view(),
+            AudioInferDitQkvCacheParams {
+                batch: batch as u32,
+                q_len: full_t as u32,
+                kv_stride: full_t as u32,
+                q_offset: 0,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                rope_theta: 10_000.0,
+                pad: 0,
+            },
+        )?;
+        ops.chunk_causal_flash_sdpa_act(
+            &mut bf,
+            b_q_full.view(),
+            b_k_full.view(),
+            b_v_full.view(),
+            b_out_full.view(),
+            AudioInferFlashChunkSdpaParams {
+                batch: batch as u32,
+                q_len: full_t as u32,
+                kv_len: full_t as u32,
+                kv_stride: full_t as u32,
+                q_offset: 0,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                chunk_size: chunk_size as u32,
+                num_left_chunks: -1,
+                scale,
+            },
+        )?;
+        bf.commit_and_wait()?;
+        let out_full = bf16_bytes_to_f32(b_out_full.as_bytes()?);
+
+        // Now run 2 incremental steps: [0..16) then [16..24) reusing the SAME KV cache buffer!
+        let split = 16usize;
+        let kv_stride = 32usize;
+        let b_k_inc = ctx.alloc_buffer(
+            batch * n_heads * kv_stride * head_dim * 2,
+            Placement::Device,
+        )?;
+        let b_v_inc = ctx.alloc_buffer(
+            batch * n_heads * kv_stride * head_dim * 2,
+            Placement::Device,
+        )?;
+        let mut qkv_p1 = Vec::with_capacity(batch * split * 3 * inner);
+        let mut qkv_p2 = Vec::with_capacity(batch * (full_t - split) * 3 * inner);
+        for bi in 0..batch {
+            let b_off = bi * full_t * 3 * inner;
+            qkv_p1.extend_from_slice(&qkv_f32[b_off..b_off + split * 3 * inner]);
+            qkv_p2
+                .extend_from_slice(&qkv_f32[b_off + split * 3 * inner..b_off + full_t * 3 * inner]);
+        }
+        let b_qkv_p1 = ctx.device_buffer_from_slice(&f32_to_bf16_bytes(&qkv_p1))?;
+        let b_qkv_p2 = ctx.device_buffer_from_slice(&f32_to_bf16_bytes(&qkv_p2))?;
+        let b_q_p1 = ctx.alloc_buffer(batch * n_heads * split * head_dim * 2, Placement::Device)?;
+        let b_q_p2 = ctx.alloc_buffer(
+            batch * n_heads * (full_t - split) * head_dim * 2,
+            Placement::Device,
+        )?;
+        let b_out_p1 = ctx.alloc_buffer(batch * split * inner * 2, Placement::Host)?;
+        let b_out_p2 = ctx.alloc_buffer(batch * (full_t - split) * inner * 2, Placement::Host)?;
+
+        let mut bi_batch = ctx.begin_batch()?;
+        ops.dit_qkv_rope_act_to_cache(
+            &mut bi_batch,
+            b_qkv_p1.view(),
+            b_q_p1.view(),
+            b_k_inc.view(),
+            b_v_inc.view(),
+            AudioInferDitQkvCacheParams {
+                batch: batch as u32,
+                q_len: split as u32,
+                kv_stride: kv_stride as u32,
+                q_offset: 0,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                rope_theta: 10_000.0,
+                pad: 0,
+            },
+        )?;
+        ops.chunk_causal_flash_sdpa_act(
+            &mut bi_batch,
+            b_q_p1.view(),
+            b_k_inc.view(),
+            b_v_inc.view(),
+            b_out_p1.view(),
+            AudioInferFlashChunkSdpaParams {
+                batch: batch as u32,
+                q_len: split as u32,
+                kv_len: split as u32,
+                kv_stride: kv_stride as u32,
+                q_offset: 0,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                chunk_size: chunk_size as u32,
+                num_left_chunks: -1,
+                scale,
+            },
+        )?;
+        ops.dit_qkv_rope_act_to_cache(
+            &mut bi_batch,
+            b_qkv_p2.view(),
+            b_q_p2.view(),
+            b_k_inc.view(),
+            b_v_inc.view(),
+            AudioInferDitQkvCacheParams {
+                batch: batch as u32,
+                q_len: (full_t - split) as u32,
+                kv_stride: kv_stride as u32,
+                q_offset: split as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                rope_theta: 10_000.0,
+                pad: 0,
+            },
+        )?;
+        ops.chunk_causal_flash_sdpa_act(
+            &mut bi_batch,
+            b_q_p2.view(),
+            b_k_inc.view(),
+            b_v_inc.view(),
+            b_out_p2.view(),
+            AudioInferFlashChunkSdpaParams {
+                batch: batch as u32,
+                q_len: (full_t - split) as u32,
+                kv_len: full_t as u32,
+                kv_stride: kv_stride as u32,
+                q_offset: split as u32,
+                n_heads: n_heads as u32,
+                head_dim: head_dim as u32,
+                chunk_size: chunk_size as u32,
+                num_left_chunks: -1,
+                scale,
+            },
+        )?;
+        bi_batch.commit_and_wait()?;
+
+        let out_p2 = bf16_bytes_to_f32(b_out_p2.as_bytes()?);
+        for bi in 0..batch {
+            for ti in 0..(full_t - split) {
+                for di in 0..inner {
+                    let want = out_full[(bi * full_t + split + ti) * inner + di];
+                    let got = out_p2[(bi * (full_t - split) + ti) * inner + di];
+                    assert!(
+                        (got - want).abs() < 1e-4,
+                        "flash_sdpa KV-cache parity mismatch at ({bi},{ti},{di}): got {got} want \
+                         {want}"
+                    );
                 }
             }
         }

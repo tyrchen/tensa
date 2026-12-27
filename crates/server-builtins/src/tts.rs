@@ -1970,7 +1970,8 @@ async fn handle_save_voice(Json(req): Json<SaveVoiceRequest>) -> Response {
                 err.to_string(),
             )
         })?;
-        store
+        let name_str = name.as_str().to_owned();
+        let meta = store
             .save(SaveVoiceInput {
                 name,
                 description: req.description,
@@ -1986,7 +1987,17 @@ async fn handle_save_voice(Json(req): Json<SaveVoiceRequest>) -> Response {
                     "voice_save_failed",
                     err.to_string(),
                 )
-            })
+            })?;
+        #[cfg(feature = "cosyvoice3")]
+        {
+            let cv3_file =
+                crate::cosyvoice3::default_voices_dir().join(format!("{name_str}.cv3_voice"));
+            if cv3_file.is_file() {
+                #[allow(clippy::disallowed_methods)]
+                let _ = std::fs::remove_file(cv3_file);
+            }
+        }
+        Ok(meta)
     })
     .await
     {

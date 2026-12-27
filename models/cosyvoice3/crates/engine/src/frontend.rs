@@ -231,6 +231,13 @@ fn lex_segments(input: &str) -> Vec<Segment<'_>> {
 /// and English decimals (`5.5 metres` -> `five point five metres`) are always spoken accurately.
 #[must_use]
 pub fn normalize_text(raw: &str) -> String {
+    normalize_streaming_chunk(raw, true, true)
+}
+
+/// Normalizes a streaming text span while optionally preserving boundary whitespace so word
+/// separation across consecutive streaming deltas matches single-shot [`normalize_text`].
+#[must_use]
+pub fn normalize_streaming_chunk(raw: &str, trim_leading: bool, trim_trailing: bool) -> String {
     let nfc: String = raw.nfc().collect();
     let mut out = String::with_capacity(nfc.len() + 32);
     for seg in lex_segments(&nfc) {
@@ -239,10 +246,16 @@ pub fn normalize_text(raw: &str) -> String {
             Segment::Plain(text) => out.push_str(&normalize_plain_segment(text)),
         }
     }
+    let slice = match (trim_leading, trim_trailing) {
+        (true, true) => out.trim(),
+        (true, false) => out.trim_start(),
+        (false, true) => out.trim_end(),
+        (false, false) => out.as_str(),
+    };
     // Collapse repeated spaces while keeping single ASCII spaces intact.
-    let mut collapsed = String::with_capacity(out.len());
+    let mut collapsed = String::with_capacity(slice.len());
     let mut prev_space = false;
-    for ch in out.trim().chars() {
+    for ch in slice.chars() {
         if ch.is_whitespace() {
             if !prev_space {
                 collapsed.push(' ');
@@ -661,4 +674,126 @@ fn en_number(negative: bool, int_part: &str, frac_part: Option<&str>, is_percent
         parts.push("percent".to_owned());
     }
     parts.join(" ")
+}
+
+/// Splits an accumulated streaming text buffer into `(stable_prefix, pending_tail)` so incremental
+/// normalization never depends on arbitrary transport chunk boundaries.
+///
+/// Specifically:
+/// - Unclosed protected tags (`[...` or `<strong>...`) stay in `pending_tail`.
+/// - Trailing numeric/decimal/percentage spans (`"5."`, `"5.5"`, `"5.5 "` awaiting unit
+///   disambiguation such as `"metres"` vs `"米"`) and trailing partial ASCII words stay in
+///   `pending_tail` until a safe delimiter arrives or the session drains.
+/// - Significant word-boundary whitespace is preserved verbatim (never stripped by per-delta
+///   `trim()`).
+#[must_use]
+pub fn split_stable_streaming_prefix(buf: &str) -> (&str, &str) {
+    if buf.is_empty() {
+        return ("", "");
+    }
+
+    // Track protected spans and safe flush boundaries.
+    let bytes = buf.as_bytes();
+    let mut i = 0usize;
+    let mut last_safe = 0usize;
+    let mut prev_was_numeric_context = false;
+
+    while i < bytes.len() {
+        let rest = &buf[i..];
+
+        // 1. Protected `[...]` tag: if closed, advance past it; if unclosed, stop before `[`.
+        if let Some(inner) = rest.strip_prefix('[') {
+            let mut try_s = rest;
+            if let Ok(tag) = parse_bracket_tag.parse_next(&mut try_s) {
+                i += tag.len();
+                last_safe = i;
+                prev_was_numeric_context = false;
+                continue;
+            }
+            // Could be an incomplete `[pinyin...` tag at the tail if there is no `]` ahead and
+            // all remaining chars are valid tag chars (up to 24 bytes).
+            if inner.len() <= 24
+                && !inner.contains(']')
+                && inner
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '-')
+            {
+                break;
+            }
+        }
+
+        // 2. Protected `<strong>...</strong>` tag: keep unclosed tail buffered.
+        if rest.starts_with('<') {
+            let mut try_strong = rest;
+            if let Ok(tag) = parse_strong_tag.parse_next(&mut try_strong) {
+                i += tag.len();
+                last_safe = i;
+                prev_was_numeric_context = false;
+                continue;
+            }
+            if "<strong>".starts_with(rest)
+                || (rest.starts_with("<strong>") && !rest.contains("</strong>"))
+            {
+                break;
+            }
+        }
+
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let next_i = i + ch.len_utf8();
+
+        if ch.is_ascii_digit() || matches!(ch, '+' | '-' | '%') {
+            prev_was_numeric_context = true;
+            i = next_i;
+            continue;
+        }
+        if matches!(ch, '.' | ',' | ':' | '/') && prev_was_numeric_context {
+            // Could be decimal `"5."`, thousands separator `"1,000"`, time `"12:30"`, or fraction
+            // `"3/4"` — stay in numeric context until a clear non-numeric delimiter appears.
+            i = next_i;
+            continue;
+        }
+        if ch.is_whitespace() {
+            // Whitespace after a bare number (e.g. `"5.5 "`) may be followed by `"metres"` or
+            // `"米"`, which determines EN vs ZH normalization; defer splitting until the following
+            // word/unit or sentence punctuation completes.
+            if !prev_was_numeric_context {
+                last_safe = next_i;
+            }
+            i = next_i;
+            continue;
+        }
+        if matches!(
+            ch,
+            '。' | '！' | '？' | '；' | '，' | '、' | '：' | '!' | '?' | ';'
+        ) {
+            prev_was_numeric_context = false;
+            last_safe = next_i;
+            i = next_i;
+            continue;
+        }
+        if ch == '.' || ch == ',' {
+            // Non-numeric punctuation: flush only when not at the very end without trailing space
+            // (so `"Mr."` or abbreviations flush on following space, while `"hello."` flushes once
+            // followed by whitespace or on drain).
+            prev_was_numeric_context = false;
+            i = next_i;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() {
+            // Keep building the current ASCII word (including a unit word after `"5.5 "`) until
+            // whitespace or sentence punctuation closes it.
+            prev_was_numeric_context = false;
+            i = next_i;
+            continue;
+        }
+        // CJK / other non-ASCII prose character: flush after completing any unit following a
+        // number, or immediately if not preceded by an incomplete numeric span.
+        prev_was_numeric_context = false;
+        last_safe = next_i;
+        i = next_i;
+    }
+
+    (&buf[..last_safe], &buf[last_safe..])
 }

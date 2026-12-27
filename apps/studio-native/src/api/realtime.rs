@@ -146,16 +146,23 @@ fn fallback<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     if value.is_empty() { fallback } else { value }
 }
 
-/// The client's `session.update`: the instructions and both audio formats.
+/// The client's `session.update`: the instructions, optional saved `voice`, and both audio
+/// formats.
 #[must_use]
-pub fn session_update(instructions: &str) -> String {
+pub fn session_update(instructions: &str, voice: Option<&str>) -> String {
+    let mut session = serde_json::json!({
+        "instructions": instructions,
+        "input_audio_format": "pcm16",
+        "output_audio_format": "pcm16",
+    });
+    if let Some(v) = voice.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(obj) = session.as_object_mut()
+    {
+        obj.insert("voice".to_owned(), serde_json::Value::String(v.to_owned()));
+    }
     serde_json::json!({
         "type": "session.update",
-        "session": {
-            "instructions": instructions,
-            "input_audio_format": "pcm16",
-            "output_audio_format": "pcm16",
-        },
+        "session": session,
     })
     .to_string()
 }
@@ -328,7 +335,8 @@ mod tests {
 
     #[test]
     fn test_should_write_the_clients_events_as_the_server_reads_them() {
-        let update: serde_json::Value = serde_json::from_str(&session_update("Be brief.")).unwrap();
+        let update: serde_json::Value =
+            serde_json::from_str(&session_update("Be brief.", None)).unwrap();
         assert_eq!(
             update,
             serde_json::json!({
@@ -339,6 +347,12 @@ mod tests {
                     "output_audio_format": "pcm16",
                 },
             })
+        );
+        let with_voice: serde_json::Value =
+            serde_json::from_str(&session_update("Be brief.", Some("narrator"))).unwrap();
+        assert_eq!(
+            with_voice["session"]["voice"],
+            serde_json::Value::String("narrator".to_owned())
         );
         let append: serde_json::Value = serde_json::from_str(&append_audio("AAAA")).unwrap();
         assert_eq!(

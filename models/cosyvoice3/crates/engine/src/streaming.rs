@@ -17,8 +17,10 @@ use crate::{
     engine::{CosyVoice3Engine, SynthesisStats},
     error::{CosyVoice3Error, Result},
     frontend::{
-        ENDOFPROMPT_MARKER, PromptTemplate, ValidatedInstruct, ValidatedText, normalize_text,
+        ENDOFPROMPT_MARKER, PromptTemplate, ValidatedInstruct, ValidatedText,
+        normalize_streaming_chunk, split_stable_streaming_prefix,
     },
+    gpu_flow_cache::FlowStreamCache,
     hift::HiFtStreamState,
     lm::{HARD_MAX_SPEECH_TOKENS, LmKvCache, compute_speech_token_bounds, ras_sampling},
     voice_cache::VoiceProfile,
@@ -95,10 +97,16 @@ struct ActiveState {
     profile: VoiceProfile,
     sampling: SamplingConfig,
     kv: LmKvCache,
+    flow_cache: FlowStreamCache,
     hift_state: HiFtStreamState,
     rng: StdRng,
     /// Pending prompt embedding prefix before first LM step (`[sos, prompt[..=eop]]`).
     lm_input: Vec<f32>,
+    /// Buffered trailing text not yet at a normalization-safe boundary (prevents chunk-boundary
+    /// splits inside numbers, units, or protected tags).
+    pending_text: String,
+    /// Whether the most recently emitted normalized streaming text ended with whitespace.
+    last_text_ended_space: bool,
     /// Remaining unconsumed text token embeddings queued for `mix_ratio[0]` chunks.
     text_cache: Vec<f32>,
     /// Remaining prompt speech token embeddings interleaved during ZeroShot warmup.
@@ -130,8 +138,11 @@ struct ActiveState {
 impl ActiveState {
     fn clear_buffers(&mut self) {
         self.kv.reset();
+        self.flow_cache.reset();
         self.hift_state.reset();
         self.lm_input.clear();
+        self.pending_text.clear();
+        self.last_text_ended_space = false;
         self.text_cache.clear();
         self.prompt_speech_rem.clear();
         self.raw_out_tokens.clear();
@@ -222,9 +233,12 @@ impl BiStreamSession {
             profile,
             sampling: sampling.unwrap_or_else(|| cfg.sampling.clone()),
             kv: LmKvCache::new(&cfg.qwen2),
+            flow_cache: FlowStreamCache::new(),
             hift_state: HiFtStreamState::new(n_harm),
             rng: StdRng::seed_from_u64(seed),
             lm_input,
+            pending_text: String::new(),
+            last_text_ended_space: false,
             text_cache,
             prompt_speech_rem,
             raw_out_tokens: Vec::new(),
@@ -371,8 +385,7 @@ impl BiStreamSession {
     where
         F: FnMut(AudioChunk) -> ControlFlow<CloseReason>,
     {
-        let trimmed = delta.trim();
-        if trimmed.is_empty() {
+        if delta.is_empty() {
             return Ok(ControlFlow::Continue(()));
         }
         let new_bytes = st.total_text_bytes.saturating_add(delta.len());
@@ -386,7 +399,24 @@ impl BiStreamSession {
             ));
         }
         st.total_text_bytes = new_bytes;
-        let norm = normalize_text(trimmed);
+        st.pending_text.push_str(delta);
+        if st.pending_text.contains(ENDOFPROMPT_MARKER) {
+            return Err(CosyVoice3Error::validation(
+                "text_delta",
+                "raw <|endofprompt|> control token injection is forbidden",
+            ));
+        }
+        let stable_len = split_stable_streaming_prefix(&st.pending_text).0.len();
+        if stable_len == 0 {
+            return Ok(ControlFlow::Continue(()));
+        }
+        let stable_chunk: String = st.pending_text.drain(..stable_len).collect();
+        let trim_leading = st.total_text_tokens == 0 || st.last_text_ended_space;
+        let norm = normalize_streaming_chunk(&stable_chunk, trim_leading, false);
+        if norm.is_empty() {
+            return Ok(ControlFlow::Continue(()));
+        }
+        st.last_text_ended_space = norm.ends_with(' ');
         let ids = engine.encode_text_ids(&norm)?;
         st.total_text_tokens = st.total_text_tokens.saturating_add(ids.len());
 
@@ -529,6 +559,21 @@ impl BiStreamSession {
 
         let lm = engine.lm();
         let cfg = lm.config();
+        // Flush any buffered incomplete text tail through the normalizer + tokenizer before
+        // appending `task_id` so cross-chunk numbers/words normalize identically to offline mode.
+        if !st.pending_text.is_empty() {
+            let tail = std::mem::take(&mut st.pending_text);
+            let trim_leading = st.total_text_tokens == 0 || st.last_text_ended_space;
+            let norm = normalize_streaming_chunk(&tail, trim_leading, true);
+            if !norm.is_empty() {
+                st.last_text_ended_space = norm.ends_with(' ');
+                let ids = engine.encode_text_ids(&norm)?;
+                st.total_text_tokens = st.total_text_tokens.saturating_add(ids.len());
+                for &tid in &ids {
+                    st.text_cache.extend_from_slice(lm.text_embed(tid)?);
+                }
+            }
+        }
         // Flush any remaining queued text, then append task_id, then remaining prompt speech
         // (matching upstream `[text_cache, task_id, prompt_speech_rem]` ordering).
         st.lm_input.append(&mut st.text_cache);
@@ -660,7 +705,7 @@ impl BiStreamSession {
         } else {
             st.emitted_tokens + chunk_toks + look
         };
-        let (mel, mel_frames) = engine.flow_infer_mel(
+        let (mel, mel_frames) = engine.flow_infer_mel_cached(
             &st.speech_tokens[..target_end],
             &st.profile.prompt_speech_tokens,
             &st.profile.prompt_mel,
@@ -668,6 +713,7 @@ impl BiStreamSession {
             &st.profile.speaker_embedding,
             true,
             finalize,
+            Some(&mut st.flow_cache),
         )?;
         let mel_dim = engine.config().flow.output_size;
         let skip_frames = (st.emitted_tokens * engine.config().token_mel_ratio).min(mel_frames);

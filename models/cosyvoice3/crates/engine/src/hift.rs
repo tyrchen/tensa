@@ -56,7 +56,7 @@ pub struct HiFtStreamState {
 }
 
 impl HiFtStreamState {
-    const INITIAL_PRNG_SEED: u64 = 0x5EED_CAFE_BABE_1234;
+    pub(crate) const INITIAL_PRNG_SEED: u64 = 0x5EED_CAFE_BABE_1234;
 
     /// Creates a fresh zero-initialized streaming state for `n_harmonics` (`nb_harmonics + 1`).
     #[must_use]
