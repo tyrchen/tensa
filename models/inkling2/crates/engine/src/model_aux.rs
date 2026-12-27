@@ -3,263 +3,116 @@
 
 use std::collections::BTreeMap;
 
-use tensa_core::{Backend, DeviceBuffer, Placement};
+use tensa_core::{Backend, DeviceBuffer};
 use tensa_ops::{
     KvHadamardParams, KvRotQuant4bParams, QkL2ClipLogScaleParams, SharedKvRotOps, SharedNvfpOps,
 };
 
+pub use crate::model_scratch::ForwardOutput;
+pub(crate) use crate::model_scratch::{ForwardScratch, checked_size};
 use crate::{
     cache::{KV_PAGE_SIZE, KvSlot, LoopedStateCache},
     config::Inkling2TextConfig,
     error::{Inkling2Error, Result},
     fa_kernels::{
-        InkKvAppendPagedParams, InkRelBiasFaParams, Inkling2FaKernels, MAX_FA_SPLITS,
-        choose_decode_splits,
+        InkKvAppendPagedParams, InkRelBiasFaParams, Inkling2FaKernels, choose_decode_splits,
     },
     kernels::{
-        InkDynamicSConvParams, InkMsgGateParams, InkRmsNormParams, InkStaticSConvParams,
-        Inkling2Kernels,
+        InkAttnResParams, InkDynamicSConvParams, InkMoeRouterParams, InkMsgGateParams,
+        InkRmsNormParams, InkStaticSConvParams, Inkling2Kernels,
     },
-    schedule::{CacheSlotIdx, PhysLayerIdx},
-    weights::{Inkling2WeightBackend, LayerKvSConv, LinearTag},
+    schedule::{CacheSlotIdx, LayerAttentionKind, PhysLayerIdx},
+    weights::{Inkling2WeightBackend, LayerKvSConv, LayerSideWeights, LinearTag},
 };
 
-/// Forward pass output containing final unpadded logits and optional per-visit diagnostics.
-#[derive(Debug, Clone)]
-#[non_exhaustive]
-pub struct ForwardOutput {
-    /// Final token logits after softcap & unpadded slice (`[num_tokens, vocab_size]` FP32).
-    pub logits: Vec<f32>,
-    /// Number of logit rows returned (`T` for `forward_tokens`, `1` for
-    /// `forward_tokens_last_logits`).
-    pub num_tokens: usize,
-    /// Effective active vocabulary size (`unpadded_vocab_size`).
-    pub vocab_size: usize,
-    /// Optional per-visit last-token hidden states (`visit_{v}_p{phys}_s{slot}` -> `[D]`) for
-    /// layerwise conformance testing.
-    pub visit_hidden_states: BTreeMap<String, Vec<f32>>,
-    /// Optional last-token FP32 hidden states (`[D]` each) captured at MTP `target_layer_ids`
-    /// without per-layer GPU synchronization (`clade:PLAN-121` Phase 4.1).
-    pub mtp_taps: Vec<Vec<f32>>,
-}
-
-impl ForwardOutput {
-    /// Returns the `row`-th token's logit slice (`[vocab_size]`) when all-token logits were
-    /// computed (`row < num_tokens`).
-    #[must_use]
-    pub fn row_logits(&self, row: usize) -> &[f32] {
-        if row >= self.num_tokens {
-            return &[];
-        }
-        let start = row * self.vocab_size;
-        self.logits
-            .get(start..start + self.vocab_size)
-            .unwrap_or(&[])
-    }
-
-    /// Computes greedy argmax token ID over the `row`-th token's finite logits.
-    #[must_use]
-    pub fn greedy_token_at(&self, row: usize) -> Option<u32> {
-        self.row_logits(row)
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_finite())
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(idx, _)| idx as u32)
-    }
-    /// Returns the last token's logit slice (`[vocab_size]`).
-    #[must_use]
-    pub fn last_logits(&self) -> &[f32] {
-        let start = self.num_tokens.saturating_sub(1) * self.vocab_size;
-        self.logits
-            .get(start..start + self.vocab_size)
-            .unwrap_or(&[])
-    }
-
-    /// Computes greedy argmax token ID over the last token's finite logits.
-    #[must_use]
-    pub fn greedy_next_token(&self) -> Option<u32> {
-        self.last_logits()
-            .iter()
-            .enumerate()
-            .filter(|(_, v)| v.is_finite())
-            .max_by(|(_, a), (_, b)| a.total_cmp(b))
-            .map(|(idx, _)| idx as u32)
-    }
-}
-
-/// Checked byte-size multiplication helper preventing silent overflow on scratch allocations.
-pub(crate) fn checked_size(dims: &[usize]) -> Result<usize> {
-    let mut acc = 1usize;
-    for &d in dims {
-        acc = acc
-            .checked_mul(d)
-            .ok_or_else(|| Inkling2Error::InvalidArgs("scratch buffer size overflow".to_owned()))?;
-    }
-    Ok(acc)
-}
-
-/// Per-call activation scratch buffers for [`crate::model::Inkling2Model`].
-pub(crate) struct ForwardScratch<B: Backend> {
-    pub cur_bf16: B::Buffer,
-    pub cur_f32: B::Buffer,
-    pub block_res_f32: B::Buffer,
-    pub mid_f32: B::Buffer,
-    pub blocks_buf: B::Buffer,
-    pub prelude_cur: B::Buffer,
-    pub prelude_blocks: B::Buffer,
-    pub prev_bank_blocks: B::Buffer,
-    pub prev_bank_out: B::Buffer,
-    pub attn_mix_f32: B::Buffer,
-    pub msgs_f32: B::Buffer,
-    pub mg_cat_bf16: B::Buffer,
-    pub mg_z_f32: B::Buffer,
-    pub mg_fg_f32: B::Buffer,
-    pub mg_gain_f32: B::Buffer,
-    pub hq_f32: B::Buffer,
-    pub hk_f32: B::Buffer,
-    pub hv_f32: B::Buffer,
-    pub hq_bf16: B::Buffer,
-    pub hk_bf16: B::Buffer,
-    pub hv_bf16: B::Buffer,
-    pub q_buf: B::Buffer,
-    pub q_rot_buf: B::Buffer,
-    pub k_raw: B::Buffer,
-    pub k_conv: B::Buffer,
-    pub v_raw: B::Buffer,
-    pub v_conv: B::Buffer,
-    pub r_buf: B::Buffer,
-    pub sink_f32: B::Buffer,
-    pub dyn_w_f32: B::Buffer,
-    pub attn_out_bf16: B::Buffer,
-    pub fa_partial_o: B::Buffer,
-    pub fa_partial_m: B::Buffer,
-    pub fa_partial_l: B::Buffer,
-    pub gate_bf16: B::Buffer,
-    pub wo_bf16: B::Buffer,
-    pub delta_f32: B::Buffer,
-    pub router_logits: B::Buffer,
-    pub topk_idx: B::Buffer,
-    pub topk_w: B::Buffer,
-    pub moe_inter: B::Buffer,
-    pub moe_bf16: B::Buffer,
-    pub logits_buf: B::Buffer,
-    pub block_stride_bytes: usize,
-    pub logit_rows: usize,
-}
-
-impl<B: Backend> ForwardScratch<B> {
-    pub(crate) fn allocate(
-        dev: &B,
-        tc: &Inkling2TextConfig,
-        t_len: usize,
-        max_blocks: usize,
-        last_logits_only: bool,
-    ) -> Result<Self> {
-        let d = tc.hidden_size;
-        let q_dim = checked_size(&[tc.num_attention_heads, tc.head_dim])?;
-        let kv_dim = checked_size(&[tc.num_key_value_heads, tc.head_dim])?;
-        let rel_dim = checked_size(&[tc.num_attention_heads, tc.d_rel])?;
-        let eff_vocab = tc.effective_vocab_size();
-        let logit_rows = if last_logits_only { 1 } else { t_len };
-
-        // Guard softcap element count against u32 overflow
-        let logit_elems = checked_size(&[logit_rows, eff_vocab])?;
-        if u32::try_from(logit_elems).is_err() {
-            return Err(Inkling2Error::InvalidArgs(format!(
-                "logit tensor element count {logit_elems} ({logit_rows} x {eff_vocab}) exceeds \
-                 u32::MAX; use forward_tokens_last_logits for long prefills"
-            )));
-        }
-
-        let td_bf16 = checked_size(&[t_len, d, 2])?;
-        let td_f32 = checked_size(&[t_len, d, 4])?;
-        let stack_bytes = checked_size(&[max_blocks, td_f32])?;
-        let tq_bf16 = checked_size(&[t_len, q_dim, 2])?;
-        let tkv_bf16 = checked_size(&[t_len, kv_dim, 2])?;
-
-        Ok(Self {
-            cur_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Host)?,
-            cur_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Host)?,
-            block_res_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            mid_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            blocks_buf: dev.alloc_zeroed_buffer(stack_bytes, Placement::Device)?,
-            prelude_cur: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            prelude_blocks: dev.alloc_zeroed_buffer(stack_bytes, Placement::Device)?,
-            prev_bank_blocks: dev.alloc_zeroed_buffer(stack_bytes, Placement::Device)?,
-            prev_bank_out: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            attn_mix_f32: dev
-                .alloc_zeroed_buffer(checked_size(&[3, td_f32])?, Placement::Device)?,
-            msgs_f32: dev.alloc_zeroed_buffer(checked_size(&[4, td_f32])?, Placement::Device)?,
-            mg_cat_bf16: dev
-                .alloc_zeroed_buffer(checked_size(&[2, td_bf16])?, Placement::Device)?,
-            mg_z_f32: dev.alloc_zeroed_buffer(
-                checked_size(&[t_len, tc.loop_config.gate_rank, 4])?,
-                Placement::Device,
-            )?,
-            mg_fg_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            mg_gain_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            hq_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            hk_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            hv_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            hq_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
-            hk_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
-            hv_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
-            q_buf: dev.alloc_zeroed_buffer(tq_bf16, Placement::Device)?,
-            q_rot_buf: dev.alloc_zeroed_buffer(tq_bf16, Placement::Device)?,
-            k_raw: dev.alloc_zeroed_buffer(tkv_bf16, Placement::Device)?,
-            k_conv: dev.alloc_zeroed_buffer(tkv_bf16, Placement::Device)?,
-            v_raw: dev.alloc_zeroed_buffer(tkv_bf16, Placement::Device)?,
-            v_conv: dev.alloc_zeroed_buffer(tkv_bf16, Placement::Device)?,
-            r_buf: dev
-                .alloc_zeroed_buffer(checked_size(&[t_len, rel_dim, 2])?, Placement::Device)?,
-            sink_f32: dev.alloc_zeroed_buffer(
-                checked_size(&[t_len, tc.num_attention_heads, 4])?,
-                Placement::Device,
-            )?,
-            dyn_w_f32: dev.alloc_zeroed_buffer(
-                checked_size(&[t_len, tc.num_key_value_heads, tc.sconv_kernel_size, 4])?,
-                Placement::Device,
-            )?,
-            attn_out_bf16: dev.alloc_zeroed_buffer(tq_bf16, Placement::Device)?,
-            fa_partial_o: dev.alloc_zeroed_buffer(
-                checked_size(&[tc.num_attention_heads, MAX_FA_SPLITS, tc.head_dim, 4])?,
-                Placement::Device,
-            )?,
-            fa_partial_m: dev.alloc_zeroed_buffer(
-                checked_size(&[tc.num_attention_heads, MAX_FA_SPLITS, 4])?,
-                Placement::Device,
-            )?,
-            fa_partial_l: dev.alloc_zeroed_buffer(
-                checked_size(&[tc.num_attention_heads, MAX_FA_SPLITS, 4])?,
-                Placement::Device,
-            )?,
-            gate_bf16: dev.alloc_zeroed_buffer(tq_bf16, Placement::Device)?,
-            wo_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
-            delta_f32: dev.alloc_zeroed_buffer(td_f32, Placement::Device)?,
-            router_logits: dev.alloc_zeroed_buffer(
-                checked_size(&[t_len, tc.n_routed_experts, 4])?,
-                Placement::Device,
-            )?,
-            topk_idx: dev.alloc_zeroed_buffer(
-                checked_size(&[t_len, tc.num_experts_per_tok, 4])?,
-                Placement::Device,
-            )?,
-            topk_w: dev.alloc_zeroed_buffer(
-                checked_size(&[t_len, tc.num_experts_per_tok, 4])?,
-                Placement::Device,
-            )?,
-            moe_inter: dev.alloc_zeroed_buffer(
-                checked_size(&[t_len, tc.num_experts_per_tok, tc.intermediate_size, 2])?,
-                Placement::Device,
-            )?,
-            moe_bf16: dev.alloc_zeroed_buffer(td_bf16, Placement::Device)?,
-            logits_buf: dev
-                .alloc_zeroed_buffer(checked_size(&[logit_elems, 4])?, Placement::Host)?,
-            block_stride_bytes: td_f32,
-            logit_rows,
-        })
-    }
+/// Encodes Q and R linear projections followed by `ScaledL2Clip` (+ `LogScale` on Full layers).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_qr_proj_and_clip<B: Backend>(
+    batch: &mut B::Batch,
+    weights: &dyn Inkling2WeightBackend<B>,
+    kernels: &Inkling2Kernels<B>,
+    nvfp_ops: &SharedNvfpOps<B>,
+    side_l: &LayerSideWeights<B>,
+    phys: PhysLayerIdx,
+    attn_kind: LayerAttentionKind,
+    hq_bf16: B::View<'_>,
+    q_buf: B::View<'_>,
+    r_buf: B::View<'_>,
+    pos_buf: &B::Buffer,
+    tc: &Inkling2TextConfig,
+    t_len: usize,
+) -> Result<u32> {
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnQ,
+        phys,
+        B::reborrow(hq_bf16),
+        B::reborrow(q_buf),
+        t_len,
+        false,
+        false,
+    )?;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnRel,
+        phys,
+        hq_bf16,
+        B::reborrow(r_buf),
+        t_len,
+        false,
+        false,
+    )?;
+    let (has_log, log_floor, log_alpha, swa_win) = match attn_kind {
+        LayerAttentionKind::Sliding { window_size } => (0u32, 1.0f32, 0.0f32, window_size as u32),
+        LayerAttentionKind::Full {
+            log_scale_floor,
+            log_scale_alpha,
+        } => (1u32, log_scale_floor as f32, log_scale_alpha, 0u32),
+    };
+    let pos_opt = (has_log != 0).then(|| pos_buf.view());
+    nvfp_ops.qk_l2_clip_log_scale(
+        batch,
+        B::reborrow(q_buf),
+        Some(side_l.q_clip_scale.view()),
+        pos_opt,
+        q_buf,
+        QkL2ClipLogScaleParams {
+            num_tokens: t_len as u32,
+            n_heads: tc.num_attention_heads as u32,
+            head_dim: tc.head_dim as u32,
+            has_scale: 1,
+            has_log_scale: has_log,
+            threshold: tc.qk_l2_clip_threshold,
+            eps: 1e-6,
+            log_floor,
+            log_alpha,
+            pad: 0,
+        },
+        false,
+    )?;
+    nvfp_ops.qk_l2_clip_log_scale(
+        batch,
+        B::reborrow(r_buf),
+        Some(side_l.rel_clip_scale.view()),
+        pos_opt,
+        r_buf,
+        QkL2ClipLogScaleParams {
+            num_tokens: t_len as u32,
+            n_heads: tc.num_attention_heads as u32,
+            head_dim: tc.d_rel as u32,
+            has_scale: 1,
+            has_log_scale: has_log,
+            threshold: tc.rel_l2_clip_threshold,
+            eps: 1e-6,
+            log_floor,
+            log_alpha,
+            pad: 0,
+        },
+        false,
+    )?;
+    Ok(swa_win)
 }
 
 /// Applies the cross-pass low-rank `MessageGate`:
@@ -800,4 +653,324 @@ pub(crate) fn encode_kv_sconv_and_clip<B: Backend>(
         },
     )?;
     Ok(())
+}
+
+/// Encodes sigmoid output gate, `Wo` projection, and post-attention static SConv.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_attn_output_sconv<B: Backend>(
+    batch: &mut B::Batch,
+    weights: &dyn Inkling2WeightBackend<B>,
+    kernels: &Inkling2Kernels<B>,
+    side_l: &LayerSideWeights<B>,
+    cache: &LoopedStateCache<B>,
+    phys: PhysLayerIdx,
+    slot: CacheSlotIdx,
+    hq_bf16: B::View<'_>,
+    attn_out_bf16: B::View<'_>,
+    gate_bf16: B::View<'_>,
+    wo_bf16: B::View<'_>,
+    delta_f32: B::View<'_>,
+    tc: &Inkling2TextConfig,
+    t_len: usize,
+    inv_static: f32,
+) -> Result<()> {
+    let d = tc.hidden_size;
+    let q_dim = tc.num_attention_heads * tc.head_dim;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnGate,
+        phys,
+        hq_bf16,
+        B::reborrow(gate_bf16),
+        t_len,
+        false,
+        false,
+    )?;
+    kernels.sigmoid_gate_mul_bf16(
+        batch,
+        B::reborrow(attn_out_bf16),
+        gate_bf16,
+        B::reborrow(attn_out_bf16),
+        t_len * q_dim,
+    )?;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::AttnO,
+        phys,
+        attn_out_bf16,
+        B::reborrow(wo_bf16),
+        t_len,
+        false,
+        false,
+    )?;
+    kernels.sconv_static_f32(
+        batch,
+        wo_bf16,
+        side_l.attn_post_sconv.view(),
+        cache.conv_staging_view(slot, 2)?,
+        delta_f32,
+        InkStaticSConvParams {
+            num_tokens: t_len as u32,
+            channels: d as u32,
+            kernel_size: tc.sconv_kernel_size as u32,
+            inv_scale: inv_static,
+        },
+    )?;
+    Ok(())
+}
+
+/// Encodes the per-layer sparse MoE router + experts + post-MLP static SConv sub-block.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_layer_moe<B: Backend>(
+    batch: &mut B::Batch,
+    weights: &dyn Inkling2WeightBackend<B>,
+    kernels: &Inkling2Kernels<B>,
+    nvfp_ops: &SharedNvfpOps<B>,
+    side_l: &LayerSideWeights<B>,
+    cache: &LoopedStateCache<B>,
+    phys: PhysLayerIdx,
+    slot: CacheSlotIdx,
+    hq_bf16: B::View<'_>,
+    router_logits: B::View<'_>,
+    topk_idx: B::View<'_>,
+    topk_w: B::View<'_>,
+    moe_inter: B::View<'_>,
+    delta_f32: B::View<'_>,
+    moe_bf16: B::View<'_>,
+    tc: &Inkling2TextConfig,
+    t_len: usize,
+    inv_static: f32,
+) -> Result<()> {
+    let d = tc.hidden_size;
+    weights.linear_proj(
+        batch,
+        kernels,
+        LinearTag::MoeRouter,
+        phys,
+        B::reborrow(hq_bf16),
+        B::reborrow(router_logits),
+        t_len,
+        false,
+        true,
+    )?;
+    kernels.moe_router_f32(
+        batch,
+        router_logits,
+        side_l.moe_router_bias.as_ref().map(DeviceBuffer::view),
+        B::reborrow(topk_idx),
+        B::reborrow(topk_w),
+        InkMoeRouterParams {
+            num_tokens: t_len as u32,
+            num_experts: tc.n_routed_experts as u32,
+            top_k: tc.num_experts_per_tok as u32,
+            has_bias: u32::from(side_l.moe_router_bias.is_some()),
+            route_scale: tc.route_scale,
+            norm_eps: 1e-20,
+        },
+    )?;
+    weights.moe_forward_f32(
+        batch,
+        nvfp_ops,
+        phys,
+        hq_bf16,
+        topk_idx,
+        topk_w,
+        moe_inter,
+        B::reborrow(delta_f32),
+        t_len,
+    )?;
+    kernels.f32_to_bf16(
+        batch,
+        B::reborrow(delta_f32),
+        B::reborrow(moe_bf16),
+        t_len * d,
+    )?;
+    kernels.sconv_static_f32(
+        batch,
+        moe_bf16,
+        side_l.mlp_post_sconv.view(),
+        cache.conv_staging_view(slot, 3)?,
+        delta_f32,
+        InkStaticSConvParams {
+            num_tokens: t_len as u32,
+            channels: d as u32,
+            kernel_size: tc.sconv_kernel_size as u32,
+            inv_scale: inv_static,
+        },
+    )?;
+    Ok(())
+}
+
+/// Selects whether Step 0 of the looped decoder runs `NormedEmbedding` on token IDs or ingests
+/// pre-assembled `[T, D]` BF16 input embeddings (bypassing `embed_norm` for scattered image
+/// features, per `clade:RES-289#s7`).
+pub(crate) enum ForwardInput<'a> {
+    Tokens(&'a [u32]),
+    EmbedsBf16 {
+        embeds: &'a [u16],
+        num_tokens: usize,
+    },
+}
+
+/// Validates and scatters multimodal FP32 image embeddings directly into pre-normed text BF16
+/// embeddings (`[num_tokens, hidden_size]`), bypassing `embed_norm` at every image span.
+pub(crate) fn scatter_image_embeds_bf16(
+    text_embeds_bf16: &mut [u16],
+    num_tokens: usize,
+    hidden_size: usize,
+    image_spans: &[(usize, &[f32])],
+) -> Result<()> {
+    let expected = checked_size(&[num_tokens, hidden_size])?;
+    if text_embeds_bf16.len() != expected {
+        return Err(Inkling2Error::InvalidArgs(format!(
+            "text_embeds_bf16 len {} != expected {expected}",
+            text_embeds_bf16.len()
+        )));
+    }
+    let mut occupied = vec![false; num_tokens];
+    for &(start_pos, img_f32) in image_spans {
+        if img_f32.is_empty() || !img_f32.len().is_multiple_of(hidden_size) {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "image span at {start_pos} has len {}, must be non-empty multiple of {hidden_size}",
+                img_f32.len()
+            )));
+        }
+        let img_tokens = img_f32.len() / hidden_size;
+        let end_pos = start_pos
+            .checked_add(img_tokens)
+            .ok_or_else(|| Inkling2Error::InvalidArgs("image span position overflow".to_owned()))?;
+        if end_pos > num_tokens {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "image span {start_pos}..{end_pos} exceeds sequence len {num_tokens}"
+            )));
+        }
+        for pos in start_pos..end_pos {
+            if let Some(flag) = occupied.get_mut(pos) {
+                if *flag {
+                    return Err(Inkling2Error::InvalidArgs(format!(
+                        "overlapping image embedding span at token position {pos}"
+                    )));
+                }
+                *flag = true;
+            }
+        }
+        if !img_f32.iter().all(|v| v.is_finite()) {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "non-finite value in image embedding span at {start_pos}"
+            )));
+        }
+        let dst_start = start_pos * hidden_size;
+        let dst_end = end_pos * hidden_size;
+        if let Some(dst) = text_embeds_bf16.get_mut(dst_start..dst_end) {
+            for (slot, &v) in dst.iter_mut().zip(img_f32.iter()) {
+                *slot = half::bf16::from_f32(v).to_bits();
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extracts final logits and optional zero-sync MTP tap hidden states after GPU completion.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn encode_final_head<B: Backend>(
+    batch: &mut B::Batch,
+    kernels: &Inkling2Kernels<B>,
+    nvfp_ops: &SharedNvfpOps<B>,
+    weights: &dyn Inkling2WeightBackend<B>,
+    tc: &Inkling2TextConfig,
+    side: &crate::weights::Inkling2SideWeights<B>,
+    blocks_buf: &B::Buffer,
+    n_blocks: usize,
+    block_stride_bytes: usize,
+    cur_f32: &B::Buffer,
+    hq_f32: &B::Buffer,
+    hq_bf16: &B::Buffer,
+    logits_buf: &B::Buffer,
+    t_len: usize,
+    last_logits_only: bool,
+) -> Result<()> {
+    let d = tc.hidden_size;
+    let eff_vocab = tc.effective_vocab_size();
+    let logit_rows = if last_logits_only { 1 } else { t_len };
+    let final_blocks = (n_blocks > 0)
+        .then(|| blocks_buf.slice(0, n_blocks * block_stride_bytes))
+        .transpose()?;
+    kernels.attn_res_mix_f32(
+        batch,
+        final_blocks,
+        cur_f32.view(),
+        side.output_res_query.view(),
+        hq_f32.view(),
+        InkAttnResParams {
+            num_tokens: t_len as u32,
+            hidden_dim: d as u32,
+            num_blocks: n_blocks as u32,
+            num_queries: 1,
+            eps: tc.rms_norm_eps,
+            pad: 0,
+        },
+    )?;
+    kernels.rmsnorm_f32_to_bf16(
+        batch,
+        hq_f32.view(),
+        side.final_norm.view(),
+        hq_bf16.view(),
+        InkRmsNormParams {
+            num_rows: t_len as u32,
+            dim: d as u32,
+            eps: tc.rms_norm_eps,
+            pad: 0,
+        },
+    )?;
+    let lm_in_view = if last_logits_only {
+        hq_bf16.slice((t_len - 1) * d * 2, d * 2)?
+    } else {
+        hq_bf16.view()
+    };
+    weights.lm_head_f32(batch, kernels, lm_in_view, logits_buf.view(), logit_rows)?;
+    if tc.final_logit_softcapping > 0.0 {
+        nvfp_ops.softcap(
+            batch,
+            logits_buf.view(),
+            logits_buf.view(),
+            logit_rows * eff_vocab,
+            tc.final_logit_softcapping,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+/// Extracts final logits and optional zero-sync MTP tap hidden states after GPU completion.
+pub(crate) fn collect_forward_output<B: Backend>(
+    logits_buf: &B::Buffer,
+    tap_buf: Option<&B::Buffer>,
+    num_taps: usize,
+    hidden_size: usize,
+    logit_rows: usize,
+    eff_vocab: usize,
+    visit_hidden_states: BTreeMap<String, Vec<f32>>,
+) -> Result<ForwardOutput> {
+    let logits: Vec<f32> = logits_buf.to_vec()?;
+    let mtp_taps = if let Some(tb) = tap_buf {
+        let flat: Vec<f32> = tb.to_vec()?;
+        (0..num_taps)
+            .map(|i| {
+                flat.get(i * hidden_size..(i + 1) * hidden_size)
+                    .unwrap_or(&[])
+                    .to_vec()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    Ok(ForwardOutput {
+        logits,
+        num_tokens: logit_rows,
+        vocab_size: eff_vocab,
+        visit_hidden_states,
+        mtp_taps,
+    })
 }

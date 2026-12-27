@@ -43,7 +43,7 @@ fn to_u32(kernel: &'static str, name: &'static str, v: usize) -> CoreResult<u32>
         reason: format!("`{name}` ({v}) exceeds u32::MAX"),
     })
 }
-use tensa_ops::{SharedKvRotOps, SharedLowBitOps, SharedNvfpOps};
+use tensa_ops::{SharedKvRotOps, SharedLowBitOps, SharedNvfpOps, SharedVisionOps};
 
 use crate::fa_kernels::Inkling2FaKernels;
 pub use crate::kernel_params::{
@@ -86,6 +86,13 @@ pub trait Inkling2Backend: Backend {
     ///
     /// Propagates shader library compilation or kernel lookup errors.
     fn load_inkling2_ops(self: &Arc<Self>) -> CoreResult<Inkling2OpBundle<Self>>;
+
+    /// Loads shared GPU vision compute pipelines ([`SharedVisionOps`]) for `model.visual.*`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_vision_ops(self: &Arc<Self>) -> CoreResult<SharedVisionOps<Self>>;
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -100,6 +107,11 @@ impl Inkling2Backend for tensa_metal::MetalContext {
         let fa_kernels = Inkling2FaKernels::from_library(self.as_ref(), &ink_lib)?;
         Ok((nvfp_ops, kv_rot_ops, lowbit_ops, kernels, fa_kernels))
     }
+
+    fn load_vision_ops(self: &Arc<Self>) -> CoreResult<SharedVisionOps<Self>> {
+        let shared_lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(self))?;
+        SharedVisionOps::from_library(self.as_ref(), shared_lib.library())
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -113,6 +125,11 @@ impl Inkling2Backend for tensa_cuda::CudaContext {
         let kernels = Inkling2Kernels::from_library(self.as_ref(), &ink_lib)?;
         let fa_kernels = Inkling2FaKernels::from_library(self.as_ref(), &ink_lib)?;
         Ok((nvfp_ops, kv_rot_ops, lowbit_ops, kernels, fa_kernels))
+    }
+
+    fn load_vision_ops(self: &Arc<Self>) -> CoreResult<SharedVisionOps<Self>> {
+        let shared_lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(self))?;
+        SharedVisionOps::from_library(self.as_ref(), shared_lib.library())
     }
 }
 

@@ -152,6 +152,7 @@ jobs:
           -p tensa-server
           -p tensa-server-builtins
           -p tensa-cli
+          -p tensa-inkling2
           -p tensa-wan
           --features cuda
           --all-targets
@@ -178,6 +179,7 @@ jobs:
           -p tensa-server-builtins
           -p tensa-cli
           -p tensa-qwen4
+          -p tensa-inkling2
           -p qwen4-rs-reference
           && cargo nextest run --features cuda -p tensa-qwen4-backend --lib
       - name: Execute doc tests
@@ -189,6 +191,7 @@ jobs:
           -p tensa-server
           -p tensa-qwen4
           -p tensa-qwen4-backend
+          -p tensa-inkling2
           -p qwen4-rs-reference
           --doc
 

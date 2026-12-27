@@ -3680,6 +3680,7 @@ dependencies = [
  "tensa-core",
  "tensa-inkling2",
  "tensa-metal",
+ "tensa-ops",
 ]
 
 [[package]]

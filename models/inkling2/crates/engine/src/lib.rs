@@ -17,12 +17,15 @@ mod kernel_params;
 pub mod kernels;
 pub mod model;
 mod model_aux;
+mod model_scratch;
 pub mod mtp;
 mod mtp_io;
 pub mod protocol;
 pub mod requant;
 mod requant_io;
 pub mod schedule;
+pub mod vision;
+mod vision_io;
 pub mod weights;
 mod weights_io;
 
@@ -33,7 +36,9 @@ pub use cache::{
 pub use chat::{
     Inkling2ChatModel, PREFILL_CHUNK_SIZE, SessionId, count_chat_tokens_with_tokenizer,
 };
-pub use config::{Inkling2Config, Inkling2MtpConfig, Inkling2TextConfig, LoopConfig};
+pub use config::{
+    Inkling2Config, Inkling2MtpConfig, Inkling2TextConfig, Inkling2VisionConfig, LoopConfig,
+};
 pub use error::{Inkling2Error, Result};
 pub use fa_kernels::{
     InkFaReduceParams, InkKvAppendPagedParams, InkRelBiasFaParams, Inkling2FaKernels,
@@ -65,7 +70,12 @@ pub use requant::{
 pub use schedule::{
     CacheSlotIdx, LayerAttentionKind, LogicalStep, LoopedSchedule, PhysLayerIdx, VisitStepIdx,
 };
+pub use tensa_ops::SharedNvfpOps;
 pub use tokenizers::Tokenizer as Inkling2Tokenizer;
+pub use vision::{
+    Inkling2ImagePreprocessConfig, Inkling2VisionTower, MAX_VISION_IMAGE_DIM,
+    interpolate_pos_embeddings_bilinear, preprocess_rgb_patches, save_synthetic_vision_safetensors,
+};
 pub use weights::{
     Inkling2SideWeights, Inkling2WeightBackend, LayerAttnNorms, LayerKvSConv, LayerSideWeights,
     LinearTag, OfficialMixedWeights,

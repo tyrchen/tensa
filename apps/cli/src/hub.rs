@@ -340,6 +340,16 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         description: "Gemma 4 Dense 31B Instruct (4-bit MLX, flagship dense reasoning & vision)",
     },
     ModelPreset {
+        name: "inkling2-mini",
+        repo_id: "thinkingmachines/Inkling-2-Mini",
+        companion_tokenizer_repo: None,
+        required_files: None,
+        requires_root_tokenizer: true,
+        approx_size: "~16.6 GB",
+        description: "Inkling-2-Mini (inkling2_loop 26.4B/5.4B looped MoE, NVFP4/MXFP8, 131K+ \
+                      ctx, MTP & vision)",
+    },
+    ModelPreset {
         name: "embeddinggemma-2",
         repo_id: "google/embeddinggemma-2",
         companion_tokenizer_repo: None,

@@ -4,23 +4,22 @@
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 use tensa_core::{Backend, CommandList, DeviceBuffer};
-use tensa_ops::{QkL2ClipLogScaleParams, SharedKvRotOps, SharedLowBitOps, SharedNvfpOps};
+use tensa_ops::{SharedKvRotOps, SharedLowBitOps, SharedNvfpOps};
 
 use crate::{
     cache::{KvPrecision, LoopedStateCache},
     config::Inkling2Config,
     error::{Inkling2Error, Result},
     fa_kernels::Inkling2FaKernels,
-    kernels::{
-        InkAttnResParams, InkMoeRouterParams, InkRmsNormParams, InkStaticSConvParams,
-        Inkling2Backend, Inkling2Kernels,
-    },
+    kernels::{InkAttnResParams, InkRmsNormParams, Inkling2Backend, Inkling2Kernels},
     model_aux::{
-        ForwardOutput, ForwardScratch, apply_message_gate, encode_kv_append_and_fa,
-        encode_kv_sconv_and_clip,
+        ForwardInput, ForwardOutput, ForwardScratch, apply_message_gate, collect_forward_output,
+        encode_attn_output_sconv, encode_final_head, encode_kv_append_and_fa,
+        encode_kv_sconv_and_clip, encode_layer_moe, encode_qr_proj_and_clip,
+        scatter_image_embeds_bf16,
     },
     requant::{RequantConfig, RequantizedWeights},
-    schedule::{LayerAttentionKind, LoopedSchedule},
+    schedule::LoopedSchedule,
     weights::{Inkling2WeightBackend, LayerAttnNorms, LinearTag, OfficialMixedWeights},
 };
 
@@ -246,7 +245,13 @@ impl<B: Backend> Inkling2Model<B> {
         cache: &mut LoopedStateCache<B>,
         capture_visits: bool,
     ) -> Result<ForwardOutput> {
-        self.forward_inner(token_ids, cache, capture_visits, false, &[])
+        self.forward_inner(
+            ForwardInput::Tokens(token_ids),
+            cache,
+            capture_visits,
+            false,
+            &[],
+        )
     }
 
     /// Runs a full 48-logical-layer forward pass and computes `lm_head` + `softcap` only for the
@@ -262,7 +267,13 @@ impl<B: Backend> Inkling2Model<B> {
         cache: &mut LoopedStateCache<B>,
         capture_visits: bool,
     ) -> Result<ForwardOutput> {
-        self.forward_inner(token_ids, cache, capture_visits, true, &[])
+        self.forward_inner(
+            ForwardInput::Tokens(token_ids),
+            cache,
+            capture_visits,
+            true,
+            &[],
+        )
     }
 
     /// Runs a full 48-logical-layer forward pass while capturing the final token's FP32 hidden
@@ -281,7 +292,7 @@ impl<B: Backend> Inkling2Model<B> {
         tap_visit_ids: &[usize],
     ) -> Result<ForwardOutput> {
         self.forward_inner(
-            token_ids,
+            ForwardInput::Tokens(token_ids),
             cache,
             capture_visits,
             last_logits_only,
@@ -289,26 +300,140 @@ impl<B: Backend> Inkling2Model<B> {
         )
     }
 
-    fn forward_inner(
-        &self,
-        token_ids: &[u32],
-        cache: &mut LoopedStateCache<B>,
-        capture_visits: bool,
-        last_logits_only: bool,
-        tap_visit_ids: &[usize],
-    ) -> Result<ForwardOutput> {
-        let t_len = token_ids.len();
-        if t_len == 0 {
+    /// Computes normed text token embeddings (`[token_ids.len(), hidden_size]` raw BF16 bits)
+    /// through `NormedEmbedding` (`embed + embed_norm`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Inkling2Error::InvalidArgs`] on empty/out-of-range tokens, or GPU errors.
+    pub fn embed_text_tokens_bf16(&self, token_ids: &[u32]) -> Result<Vec<u16>> {
+        if token_ids.is_empty() {
             return Err(Inkling2Error::InvalidArgs(
                 "token_ids must be non-empty".to_owned(),
             ));
         }
         let tc = &self.cfg.text_config;
-        cache.check_geometry(tc, &self.schedule)?;
         if let Some((idx, &tok)) = token_ids
             .iter()
             .enumerate()
             .find(|&(_, &id)| (id as usize) >= tc.vocab_size)
+        {
+            return Err(Inkling2Error::InvalidArgs(format!(
+                "token_ids[{idx}] = {tok} out of range (vocab_size = {})",
+                tc.vocab_size
+            )));
+        }
+        let t_len = token_ids.len();
+        let tok_buf = self.dev.device_buffer_from_slice(token_ids)?;
+        let out_bytes = crate::model_aux::checked_size(&[t_len, tc.hidden_size, 2])?;
+        let out_buf = self
+            .dev
+            .alloc_zeroed_buffer(out_bytes, tensa_core::Placement::Host)?;
+        let mut batch = self.dev.begin_batch()?;
+        self.weights.embed_norm_bf16(
+            &mut batch,
+            &self.kernels,
+            tok_buf.view(),
+            out_buf.view(),
+            t_len,
+            tc.rms_norm_eps,
+        )?;
+        batch.commit_and_wait()?;
+        Ok(out_buf.to_vec()?)
+    }
+
+    /// Runs a full 48-logical-layer forward pass directly from pre-assembled `[num_tokens,
+    /// hidden_size]` BF16 input embeddings, **bypassing `embed_norm`** (`clade:RES-289#s7`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Inkling2Error::InvalidArgs`] on shape/capacity mismatch or propagates GPU errors.
+    pub fn forward_inputs_embeds(
+        &self,
+        embeds_bf16: &[u16],
+        num_tokens: usize,
+        cache: &mut LoopedStateCache<B>,
+        last_logits_only: bool,
+    ) -> Result<ForwardOutput> {
+        self.forward_inner(
+            ForwardInput::EmbedsBf16 {
+                embeds: embeds_bf16,
+                num_tokens,
+            },
+            cache,
+            false,
+            last_logits_only,
+            &[],
+        )
+    }
+
+    /// Runs multimodal prefill over `token_ids` with image embeddings scattered at `image_spans`
+    /// (`(start_token_idx, &[f32])`): text positions pass through `embed_norm`, while image spans
+    /// bypass `embed_norm` directly (`clade:RES-289#s7`, `clade:DES-525` §5.1).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Inkling2Error::InvalidArgs`] on invalid spans/tokens/capacity or GPU errors.
+    pub fn forward_multimodal(
+        &self,
+        token_ids: &[u32],
+        image_spans: &[(usize, &[f32])],
+        cache: &mut LoopedStateCache<B>,
+        last_logits_only: bool,
+    ) -> Result<ForwardOutput> {
+        if image_spans.is_empty() {
+            return self.forward_inner(
+                ForwardInput::Tokens(token_ids),
+                cache,
+                false,
+                last_logits_only,
+                &[],
+            );
+        }
+        let mut embeds = self.embed_text_tokens_bf16(token_ids)?;
+        scatter_image_embeds_bf16(
+            &mut embeds,
+            token_ids.len(),
+            self.cfg.text_config.hidden_size,
+            image_spans,
+        )?;
+        self.forward_inputs_embeds(&embeds, token_ids.len(), cache, last_logits_only)
+    }
+
+    fn forward_inner(
+        &self,
+        input: ForwardInput<'_>,
+        cache: &mut LoopedStateCache<B>,
+        capture_visits: bool,
+        last_logits_only: bool,
+        tap_visit_ids: &[usize],
+    ) -> Result<ForwardOutput> {
+        let tc = &self.cfg.text_config;
+        let d = tc.hidden_size;
+        let t_len = match input {
+            ForwardInput::Tokens(ids) => ids.len(),
+            ForwardInput::EmbedsBf16 { embeds, num_tokens } => {
+                let expected = crate::model_aux::checked_size(&[num_tokens, d])?;
+                if embeds.len() != expected {
+                    return Err(Inkling2Error::InvalidArgs(format!(
+                        "embeds_bf16 len {} != expected {expected}",
+                        embeds.len()
+                    )));
+                }
+                num_tokens
+            }
+        };
+        if t_len == 0 {
+            return Err(Inkling2Error::InvalidArgs(
+                "input sequence must be non-empty".to_owned(),
+            ));
+        }
+        cache.check_geometry(tc, &self.schedule)?;
+        if let ForwardInput::Tokens(token_ids) = input
+            && let Some((idx, &tok)) = token_ids
+                .iter()
+                .enumerate()
+                .find(|&(_, &id)| (id as usize) >= tc.vocab_size)
         {
             return Err(Inkling2Error::InvalidArgs(format!(
                 "token_ids[{idx}] = {tok} out of range (vocab_size = {})",
@@ -325,16 +450,21 @@ impl<B: Backend> Inkling2Model<B> {
                 cache.max_seq_len()
             )));
         }
-        // Grow Full-attention paged KV pools on demand before entering GPU batch
         cache.ensure_pages_for(self.dev.as_ref(), &self.kernels, end_pos)?;
 
-        let d = tc.hidden_size;
-        let q_dim = tc.num_attention_heads * tc.head_dim;
         let max_blocks = self.schedule.max_block_stack_depth();
         let eff_vocab = tc.effective_vocab_size();
 
-        // Upload token IDs & absolute position IDs
-        let tok_buf = self.dev.device_buffer_from_slice(token_ids)?;
+        let tok_buf = match input {
+            ForwardInput::Tokens(ids) => Some(self.dev.device_buffer_from_slice(ids)?),
+            ForwardInput::EmbedsBf16 { .. } => None,
+        };
+        let embeds_in_buf = match input {
+            ForwardInput::EmbedsBf16 { embeds, .. } => {
+                Some(self.dev.device_buffer_from_slice(embeds)?)
+            }
+            ForwardInput::Tokens(_) => None,
+        };
         let pos_vec: Vec<u32> = (start_pos..end_pos).map(|p| p as u32).collect();
         let pos_buf = self.dev.device_buffer_from_slice(&pos_vec)?;
 
@@ -420,17 +550,22 @@ impl<B: Backend> Inkling2Model<B> {
                 .copy_f32(&mut batch, src_conv, dst_conv, conv_floats)?;
         }
 
-        // Step 0: NormedEmbedding -> cur_bf16 -> cur_f32
-        self.weights.embed_norm_bf16(
-            &mut batch,
-            &self.kernels,
-            tok_buf.view(),
-            cur_bf16.view(),
-            t_len,
-            tc.rms_norm_eps,
-        )?;
-        self.kernels
-            .bf16_to_f32(&mut batch, cur_bf16.view(), cur_f32.view(), t_len * d)?;
+        // Step 0: NormedEmbedding (tokens) OR direct bypass (multimodal inputs_embeds) -> cur_f32
+        if let Some(ref tb) = tok_buf {
+            self.weights.embed_norm_bf16(
+                &mut batch,
+                &self.kernels,
+                tb.view(),
+                cur_bf16.view(),
+                t_len,
+                tc.rms_norm_eps,
+            )?;
+            self.kernels
+                .bf16_to_f32(&mut batch, cur_bf16.view(), cur_f32.view(), t_len * d)?;
+        } else if let Some(ref eb) = embeds_in_buf {
+            self.kernels
+                .bf16_to_f32(&mut batch, eb.view(), cur_f32.view(), t_len * d)?;
+        }
 
         let mut n_blocks = 0usize;
         let mut n_pre_blocks = 0usize;
@@ -684,77 +819,20 @@ impl<B: Backend> Inkling2Model<B> {
             };
 
             // 4. Q, R projections + ScaledL2Clip (+ LogScale on Full layers)
-            self.weights.linear_proj(
+            let swa_win = encode_qr_proj_and_clip(
                 &mut batch,
+                self.weights.as_ref(),
                 &self.kernels,
-                LinearTag::AttnQ,
+                &self.nvfp_ops,
+                side_l,
                 phys,
+                step.attn_kind,
                 hq_bf16.view(),
                 q_buf.view(),
+                r_buf.view(),
+                &pos_buf,
+                tc,
                 t_len,
-                false,
-                false,
-            )?;
-            self.weights.linear_proj(
-                &mut batch,
-                &self.kernels,
-                LinearTag::AttnRel,
-                phys,
-                hq_bf16.view(),
-                r_buf.view(),
-                t_len,
-                false,
-                false,
-            )?;
-            let (has_log, log_floor, log_alpha, swa_win) = match step.attn_kind {
-                LayerAttentionKind::Sliding { window_size } => {
-                    (0u32, 1.0f32, 0.0f32, window_size as u32)
-                }
-                LayerAttentionKind::Full {
-                    log_scale_floor,
-                    log_scale_alpha,
-                } => (1u32, log_scale_floor as f32, log_scale_alpha, 0u32),
-            };
-            let pos_opt = (has_log != 0).then(|| pos_buf.view());
-            self.nvfp_ops.qk_l2_clip_log_scale(
-                &mut batch,
-                q_buf.view(),
-                Some(side_l.q_clip_scale.view()),
-                pos_opt,
-                q_buf.view(),
-                QkL2ClipLogScaleParams {
-                    num_tokens: t_len as u32,
-                    n_heads: tc.num_attention_heads as u32,
-                    head_dim: tc.head_dim as u32,
-                    has_scale: 1,
-                    has_log_scale: has_log,
-                    threshold: tc.qk_l2_clip_threshold,
-                    eps: 1e-6,
-                    log_floor,
-                    log_alpha,
-                    pad: 0,
-                },
-                false,
-            )?;
-            self.nvfp_ops.qk_l2_clip_log_scale(
-                &mut batch,
-                r_buf.view(),
-                Some(side_l.rel_clip_scale.view()),
-                pos_opt,
-                r_buf.view(),
-                QkL2ClipLogScaleParams {
-                    num_tokens: t_len as u32,
-                    n_heads: tc.num_attention_heads as u32,
-                    head_dim: tc.d_rel as u32,
-                    has_scale: 1,
-                    has_log_scale: has_log,
-                    threshold: tc.rel_l2_clip_threshold,
-                    eps: 1e-6,
-                    log_floor,
-                    log_alpha,
-                    pad: 0,
-                },
-                false,
             )?;
 
             // 5. K, V projections + Static/Dynamic SConv + K L2Clip + V UnweightedRMSNorm
@@ -818,47 +896,22 @@ impl<B: Backend> Inkling2Model<B> {
             )?;
 
             // 7. Sigmoid Output Gate -> Wo -> post_attention_sconv
-            self.weights.linear_proj(
+            encode_attn_output_sconv(
                 &mut batch,
+                self.weights.as_ref(),
                 &self.kernels,
-                LinearTag::AttnGate,
+                side_l,
+                cache,
                 phys,
+                slot,
                 hq_bf16.view(),
-                gate_bf16.view(),
-                t_len,
-                false,
-                false,
-            )?;
-            self.kernels.sigmoid_gate_mul_bf16(
-                &mut batch,
                 attn_out_bf16.view(),
                 gate_bf16.view(),
-                attn_out_bf16.view(),
-                t_len * q_dim,
-            )?;
-            self.weights.linear_proj(
-                &mut batch,
-                &self.kernels,
-                LinearTag::AttnO,
-                phys,
-                attn_out_bf16.view(),
                 wo_bf16.view(),
-                t_len,
-                false,
-                false,
-            )?;
-            self.kernels.sconv_static_f32(
-                &mut batch,
-                wo_bf16.view(),
-                side_l.attn_post_sconv.view(),
-                cache.conv_staging_view(slot, 2)?,
                 delta_f32.view(),
-                InkStaticSConvParams {
-                    num_tokens: t_len as u32,
-                    channels: d as u32,
-                    kernel_size: tc.sconv_kernel_size as u32,
-                    inv_scale: inv_static,
-                },
+                tc,
+                t_len,
+                inv_static,
             )?;
 
             // 8. Block boundary residual semantics (`clade:RES-289` §2)
@@ -928,59 +981,26 @@ impl<B: Backend> Inkling2Model<B> {
                 norm_p,
             )?;
 
-            // Router (FP32) + MoE Experts (NVFP4 or MXFP8 + SiTU-GLU)
-            self.weights.linear_proj(
+            // Router (FP32) + MoE Experts (NVFP4/MXFP8/Requant + SiTU-GLU) + post_mlp_sconv
+            encode_layer_moe(
                 &mut batch,
+                self.weights.as_ref(),
                 &self.kernels,
-                LinearTag::MoeRouter,
-                phys,
-                hq_bf16.view(),
-                router_logits.view(),
-                t_len,
-                false,
-                true,
-            )?;
-            self.kernels.moe_router_f32(
-                &mut batch,
-                router_logits.view(),
-                side_l.moe_router_bias.as_ref().map(DeviceBuffer::view),
-                topk_idx.view(),
-                topk_w.view(),
-                InkMoeRouterParams {
-                    num_tokens: t_len as u32,
-                    num_experts: tc.n_routed_experts as u32,
-                    top_k: tc.num_experts_per_tok as u32,
-                    has_bias: u32::from(side_l.moe_router_bias.is_some()),
-                    route_scale: tc.route_scale,
-                    norm_eps: 1e-20,
-                },
-            )?;
-            self.weights.moe_forward_f32(
-                &mut batch,
                 &self.nvfp_ops,
+                side_l,
+                cache,
                 phys,
+                slot,
                 hq_bf16.view(),
+                router_logits.view(),
                 topk_idx.view(),
                 topk_w.view(),
                 moe_inter.view(),
                 delta_f32.view(),
-                t_len,
-            )?;
-            // Cast MoE FP32 output -> BF16 to match transformers `.to(dt)` before post_mlp_sconv
-            self.kernels
-                .f32_to_bf16(&mut batch, delta_f32.view(), moe_bf16.view(), t_len * d)?;
-            self.kernels.sconv_static_f32(
-                &mut batch,
                 moe_bf16.view(),
-                side_l.mlp_post_sconv.view(),
-                cache.conv_staging_view(slot, 3)?,
-                delta_f32.view(),
-                InkStaticSConvParams {
-                    num_tokens: t_len as u32,
-                    channels: d as u32,
-                    kernel_size: tc.sconv_kernel_size as u32,
-                    inv_scale: inv_static,
-                },
+                tc,
+                t_len,
+                inv_static,
             )?;
 
             // Residual add + BF16 round-trip matching layer output cast `(residual +
@@ -1024,77 +1044,35 @@ impl<B: Backend> Inkling2Model<B> {
         }
 
         // Final AttnRes -> Final RMSNorm -> Unembed (FP32) -> Final Logit Softcap
-        let final_blocks = (n_blocks > 0)
-            .then(|| blocks_buf.slice(0, n_blocks * block_stride_bytes))
-            .transpose()?;
-        self.kernels.attn_res_mix_f32(
-            &mut batch,
-            final_blocks,
-            cur_f32.view(),
-            side.output_res_query.view(),
-            hq_f32.view(),
-            InkAttnResParams {
-                num_tokens: t_len as u32,
-                hidden_dim: d as u32,
-                num_blocks: n_blocks as u32,
-                num_queries: 1,
-                eps: tc.rms_norm_eps,
-                pad: 0,
-            },
-        )?;
-        self.kernels.rmsnorm_f32_to_bf16(
-            &mut batch,
-            hq_f32.view(),
-            side.final_norm.view(),
-            hq_bf16.view(),
-            InkRmsNormParams {
-                num_rows: t_len as u32,
-                dim: d as u32,
-                eps: tc.rms_norm_eps,
-                pad: 0,
-            },
-        )?;
-        let lm_in_view = if last_logits_only {
-            hq_bf16.slice((t_len - 1) * d * 2, d * 2)?
-        } else {
-            hq_bf16.view()
-        };
-        self.weights.lm_head_f32(
+        encode_final_head::<B>(
             &mut batch,
             &self.kernels,
-            lm_in_view,
-            logits_buf.view(),
-            logit_rows,
+            &self.nvfp_ops,
+            self.weights.as_ref(),
+            tc,
+            side,
+            &blocks_buf,
+            n_blocks,
+            block_stride_bytes,
+            &cur_f32,
+            &hq_f32,
+            &hq_bf16,
+            &logits_buf,
+            t_len,
+            last_logits_only,
         )?;
-        if tc.final_logit_softcapping > 0.0 {
-            self.nvfp_ops.softcap(
-                &mut batch,
-                logits_buf.view(),
-                logits_buf.view(),
-                logit_rows * eff_vocab,
-                tc.final_logit_softcapping,
-                true,
-            )?;
-        }
         batch.commit_and_wait()?;
 
         // Atomically publish staged SConv state & advance committed_len ONLY after GPU completion
         cache.commit_staging_and_advance(t_len)?;
-        let logits: Vec<f32> = logits_buf.to_vec()?;
-        let mtp_taps = if let Some(ref tb) = tap_buf {
-            let flat: Vec<f32> = tb.to_vec()?;
-            (0..tap_visit_ids.len())
-                .map(|i| flat.get(i * d..(i + 1) * d).unwrap_or(&[]).to_vec())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Ok(ForwardOutput {
-            logits,
-            num_tokens: logit_rows,
-            vocab_size: eff_vocab,
+        collect_forward_output::<B>(
+            &logits_buf,
+            tap_buf.as_ref(),
+            tap_visit_ids.len(),
+            d,
+            logit_rows,
+            eff_vocab,
             visit_hidden_states,
-            mtp_taps,
-        })
+        )
     }
 }

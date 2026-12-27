@@ -16,6 +16,9 @@ bench-decode:
 bench-mtp:
 	@cargo run --release -p tensa-qwen4 --example m3_mtp_shootout -- $(MODEL_DIR) $(TOKENIZER_JSON) $(or $(DENSE_BITS),native) $(or $(K),2)
 
+bench-inkling2:
+	@cargo run --release -p inkling2-conformance --example inkling2_bench
+
 bench-metal-shootout:
 	@python3 benchmarks/run_metal_shootout.py
 
@@ -264,7 +267,7 @@ import time
 import urllib.request
 from pathlib import Path
 
-# Publish all 37 public tensa crates (21 platform + 16 consolidated model crates)
+# Publish all 38 public tensa crates (21 platform + 17 consolidated model crates)
 # in strict topological order (`clade:RFC-157`).
 crates = [
     # Foundation & core compute
@@ -278,7 +281,7 @@ crates = [
     "tensa-qwen3", "tensa-qwen3-asr",
     "tensa-qwen4-backend", "tensa-gemma4-backbone", "tensa-voxcpm-au-timepitch",
     # Consolidated tensa-* model family engines
-    "tensa-qwen4", "tensa-gemma4", "tensa-strands-decider", "tensa-embedding-gemma2",
+    "tensa-qwen4", "tensa-gemma4", "tensa-inkling2", "tensa-strands-decider", "tensa-embedding-gemma2",
     "tensa-fish-realtime", "tensa-cohere-asr", "tensa-voxcpm", "tensa-index-tts",
     "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
     "tensa-unlimited-svg",

@@ -26,6 +26,10 @@ pub struct Inkling2Config {
     /// Optional native 3-layer MTP speculative head configuration.
     #[serde(default)]
     pub mtp_config: Option<Inkling2MtpConfig>,
+    /// Optional multimodal vision tower configuration (`model.visual.*`, `clade:PLAN-121` Phase
+    /// 5).
+    #[serde(default)]
+    pub vision_config: Option<Inkling2VisionConfig>,
 }
 
 /// Looping schedule configuration (`loop_config` inside `text_config`).
@@ -273,6 +277,154 @@ impl Inkling2MtpConfig {
     }
 }
 
+/// Optional multimodal ViT vision tower configuration (`vision_config` in official
+/// `thinkingmachines/Inkling-2-Mini/config.json`, `clade:PLAN-121` Phase 5.1).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct Inkling2VisionConfig {
+    /// Vision architecture tag (`"inkling2_vision"`).
+    #[serde(default = "default_vision_model_type")]
+    pub model_type: String,
+    /// Target text decoder hidden size (`2304`).
+    pub text_hidden_size: usize,
+    /// Temporal patch stride (`2` in official config; single-frame RGB uses `3 * P * P`).
+    #[serde(default = "default_temporal_patch_size")]
+    pub temporal_patch_size: usize,
+    /// Spatial square patch size in pixels (`20`).
+    pub native_patch_size: usize,
+    /// Spatial patch merger factor (`2` -> merges `2x2` patches into `4 * hidden_size`).
+    pub adapter_merge_size: usize,
+    /// Hidden width of the 2-layer multimodal projector (`4096`).
+    pub projection_hidden_dim: usize,
+    /// Whether `proj_in` / `proj_out` include additive biases (`false` in Inkling-2-Mini).
+    #[serde(default)]
+    pub projector_bias: bool,
+    /// Vision ViT hidden dimension (`1024`).
+    pub hidden_size: usize,
+    /// Number of ViT encoder layers (`23`).
+    pub num_hidden_layers: usize,
+    /// Bidirectional multi-head self-attention head count (`16`).
+    pub num_attention_heads: usize,
+    /// FFN expansion ratio (`4.0` -> `4096`).
+    #[serde(default = "default_vision_mlp_ratio")]
+    pub mlp_ratio: f32,
+    /// Base 2D positional embedding grid side (`32` -> `32x32 = 1024` spatial positions).
+    pub posemb_grid_size: usize,
+    /// LayerNorm epsilon (`1e-5`).
+    #[serde(default = "default_vision_ln_eps")]
+    pub layer_norm_eps: f32,
+}
+
+impl Inkling2VisionConfig {
+    /// Per-head dimension (`hidden_size / num_attention_heads`).
+    #[inline]
+    #[must_use]
+    pub const fn head_dim(&self) -> usize {
+        match self.hidden_size.checked_div(self.num_attention_heads) {
+            Some(v) => v,
+            None => 0,
+        }
+    }
+
+    /// Raw RGB patch vector length (`3 * native_patch_size * native_patch_size`).
+    #[inline]
+    #[must_use]
+    pub const fn patch_dim(&self) -> usize {
+        3 * self.native_patch_size * self.native_patch_size
+    }
+
+    /// Merged spatial feature width (`adapter_merge_size^2 * hidden_size`).
+    #[inline]
+    #[must_use]
+    pub const fn merged_dim(&self) -> usize {
+        self.adapter_merge_size * self.adapter_merge_size * self.hidden_size
+    }
+
+    /// ViT FFN intermediate dimension (`round(hidden_size * mlp_ratio)`).
+    #[inline]
+    #[must_use]
+    pub fn mlp_intermediate_size(&self) -> usize {
+        ((self.hidden_size as f64) * f64::from(self.mlp_ratio)).round() as usize
+    }
+
+    /// Validates all vision tower geometry invariants against `tc`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Inkling2Error::InvalidConfig`] on any violated shape or numeric invariant.
+    pub fn validate(&self, tc: &Inkling2TextConfig) -> Result<()> {
+        if self.text_hidden_size != tc.hidden_size {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "vision text_hidden_size {} != text hidden_size {}",
+                self.text_hidden_size, tc.hidden_size
+            )));
+        }
+        if self.native_patch_size == 0 || self.native_patch_size > 128 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "vision native_patch_size {} must be in 1..=128",
+                self.native_patch_size
+            )));
+        }
+        if self.adapter_merge_size == 0 || self.adapter_merge_size > 8 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "vision adapter_merge_size {} must be in 1..=8",
+                self.adapter_merge_size
+            )));
+        }
+        if self.hidden_size == 0
+            || self.num_attention_heads == 0
+            || !self.hidden_size.is_multiple_of(self.num_attention_heads)
+            || self.head_dim() > 512
+        {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "invalid vision attention geometry: hidden={}, heads={}",
+                self.hidden_size, self.num_attention_heads
+            )));
+        }
+        if self.num_hidden_layers == 0 || self.num_hidden_layers > 64 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "vision num_hidden_layers {} must be in 1..=64",
+                self.num_hidden_layers
+            )));
+        }
+        if self.posemb_grid_size == 0 || self.posemb_grid_size > 256 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "vision posemb_grid_size {} must be in 1..=256",
+                self.posemb_grid_size
+            )));
+        }
+        if self.projection_hidden_dim == 0
+            || !self.mlp_ratio.is_finite()
+            || self.mlp_ratio <= 0.0
+            || self.mlp_intermediate_size() == 0
+        {
+            return Err(Inkling2Error::InvalidConfig(
+                "vision projector/mlp dimensions must be positive and finite".to_owned(),
+            ));
+        }
+        if !self.layer_norm_eps.is_finite() || self.layer_norm_eps <= 0.0 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "invalid vision layer_norm_eps {}",
+                self.layer_norm_eps
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn default_vision_model_type() -> String {
+    "inkling2_vision".to_owned()
+}
+const fn default_temporal_patch_size() -> usize {
+    2
+}
+const fn default_vision_mlp_ratio() -> f32 {
+    4.0
+}
+const fn default_vision_ln_eps() -> f32 {
+    1e-5
+}
+
 impl Inkling2Config {
     /// Loads and validates `config.json` from a checkpoint directory.
     ///
@@ -315,6 +467,9 @@ impl Inkling2Config {
         self.text_config.validate()?;
         if let Some(ref mtp) = self.mtp_config {
             mtp.validate(&self.text_config)?;
+        }
+        if let Some(ref vis) = self.vision_config {
+            vis.validate(&self.text_config)?;
         }
         Ok(())
     }
@@ -614,6 +769,7 @@ mod tests {
                 },
             },
             mtp_config: None,
+            vision_config: None,
         }
     }
 
