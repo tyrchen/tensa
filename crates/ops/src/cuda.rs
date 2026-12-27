@@ -54,6 +54,10 @@ pub const TENSA_OPS_CUDA_BUNDLE: CudaSourceBundle = CudaSourceBundle {
             "vision_bf16_train.cu",
             include_str!("../cuda/vision_bf16_train.cu"),
         ),
+        (
+            "vision_bf16_train_sm90a.cu",
+            include_str!("../cuda/vision_bf16_train_sm90a.cu"),
+        ),
     ],
 };
 

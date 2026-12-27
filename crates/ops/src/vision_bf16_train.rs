@@ -28,6 +28,14 @@ fn implicit_conv_enabled() -> bool {
     })
 }
 
+fn sm90a_kernels_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("TENSA_CUDA_SM90A_KERNELS")
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"))
+    })
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 struct Vbf16GemmParams {
@@ -103,6 +111,32 @@ struct Vbf16GroupNormParams {
     has_affine: u32,
     act_mode: u32,
     beta: f32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Vbf16GroupNormAddBiasParams {
+    pub(super) batch: u32,
+    pub(super) channels: u32,
+    pub(super) hw: u32,
+    pub(super) num_groups: u32,
+    pub(super) eps: f32,
+    pub(super) has_affine: u32,
+    pub(super) act_mode: u32,
+    pub(super) beta_x: f32,
+    pub(super) beta_p: f32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
+    pub(super) _pad2: u32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Vbf16MultiSplitParams {
+    pub(super) rows: u32,
+    pub(super) dim: u32,
+    pub(super) ways: u32,
+    pub(super) _pad0: u32,
 }
 
 #[repr(C)]
@@ -186,19 +220,19 @@ struct Vbf16ConcatParams {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
-struct Vbf16ImplicitConvParams {
-    batch: u32,
-    c_in: u32,
-    c_out: u32,
-    h: u32,
-    w: u32,
-    has_bias: u32,
-    act_mode: u32,
-    alpha: f32,
-    beta: f32,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+pub(super) struct Vbf16ImplicitConvParams {
+    pub(super) batch: u32,
+    pub(super) c_in: u32,
+    pub(super) c_out: u32,
+    pub(super) h: u32,
+    pub(super) w: u32,
+    pub(super) has_bias: u32,
+    pub(super) act_mode: u32,
+    pub(super) alpha: f32,
+    pub(super) beta: f32,
+    pub(super) _pad0: u32,
+    pub(super) _pad1: u32,
+    pub(super) _pad2: u32,
 }
 
 /// Cached GPU pipelines for Native BF16 NHWC 2D vision & diffusion training.
@@ -215,13 +249,22 @@ pub struct SharedVisionBf16TrainOps<B: Backend> {
     deform_col2im_3x3_offset: B::Kernel,
     group_norm_fwd: B::Kernel,
     group_norm_bwd: B::Kernel,
+    group_norm_add_bias_fwd: B::Kernel,
+    group_norm_add_bias_bwd: B::Kernel,
     layernorm_fwd: B::Kernel,
     layernorm_bwd: B::Kernel,
+    layernorm_fwd_warp_vec8: B::Kernel,
+    layernorm_bwd_warp_vec8: B::Kernel,
     act_fwd: B::Kernel,
     act_bwd: B::Kernel,
     geglu_fwd: B::Kernel,
     geglu_bwd: B::Kernel,
+    geglu_fwd_vec8: B::Kernel,
+    geglu_bwd_vec8: B::Kernel,
     add_scaled: B::Kernel,
+    add_scaled_vec8: B::Kernel,
+    split_qkv_vec8: B::Kernel,
+    concat_qkv_vec8: B::Kernel,
     add_f32_to_bf16: B::Kernel,
     channel_mod_fwd: B::Kernel,
     channel_mod_bwd: B::Kernel,
@@ -259,6 +302,12 @@ pub struct SharedVisionBf16TrainOps<B: Backend> {
     implicit_conv3x3_bwd_dw: Option<B::Kernel>,
     implicit_conv3x3_fwd_dual: Option<B::Kernel>,
     implicit_conv3x3_bwd_dx_dual: Option<B::Kernel>,
+    implicit_conv3x3_fwd_sm90a: Option<B::Kernel>,
+    implicit_conv3x3_fwd_dual_sm90a: Option<B::Kernel>,
+    implicit_conv3x3_bwd_dx_dual_sm90a: Option<B::Kernel>,
+    implicit_conv3x3_bwd_dw_sm90a: Option<B::Kernel>,
+    fa3_fwd_d128_sm90a: Option<B::Kernel>,
+    fa3_fwd_d256_sm90a: Option<B::Kernel>,
     deform_im2col_3x3_vec2: Option<B::Kernel>,
     deform_col2im_3x3_dx_sm90: Option<B::Kernel>,
     reduce_grad_norm_clip: Option<B::Kernel>,
@@ -293,6 +342,13 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
                 None
             }
         };
+        let opt_sm90a = |name: &str| -> Option<B::Kernel> {
+            if is_cuda_tc && sm90a_kernels_enabled() {
+                lib.kernel(name).ok()
+            } else {
+                None
+            }
+        };
         Ok(Self {
             gemm_nt_acc: lib.kernel("vbf16_gemm_nt_acc")?,
             gemm_nn_acc: lib.kernel("vbf16_gemm_nn_acc")?,
@@ -306,13 +362,22 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             deform_col2im_3x3_offset: lib.kernel("vbf16_deform_col2im_nhwc_3x3_offset")?,
             group_norm_fwd: lib.kernel("vbf16_group_norm_nhwc_fwd")?,
             group_norm_bwd: lib.kernel("vbf16_group_norm_nhwc_bwd")?,
+            group_norm_add_bias_fwd: lib.kernel("vbf16_group_norm_add_bias_nhwc_fwd")?,
+            group_norm_add_bias_bwd: lib.kernel("vbf16_group_norm_add_bias_nhwc_bwd")?,
             layernorm_fwd: lib.kernel("vbf16_layernorm_fwd")?,
             layernorm_bwd: lib.kernel("vbf16_layernorm_bwd")?,
+            layernorm_fwd_warp_vec8: lib.kernel("vbf16_layernorm_fwd_warp_vec8")?,
+            layernorm_bwd_warp_vec8: lib.kernel("vbf16_layernorm_bwd_warp_vec8")?,
             act_fwd: lib.kernel("vbf16_act_fwd")?,
             act_bwd: lib.kernel("vbf16_act_bwd")?,
             geglu_fwd: lib.kernel("vbf16_geglu_fwd")?,
             geglu_bwd: lib.kernel("vbf16_geglu_bwd")?,
+            geglu_fwd_vec8: lib.kernel("vbf16_geglu_fwd_vec8")?,
+            geglu_bwd_vec8: lib.kernel("vbf16_geglu_bwd_vec8")?,
             add_scaled: lib.kernel("vbf16_add_scaled")?,
+            add_scaled_vec8: lib.kernel("vbf16_add_scaled_vec8")?,
+            split_qkv_vec8: lib.kernel("vbf16_split_qkv_vec8")?,
+            concat_qkv_vec8: lib.kernel("vbf16_concat_qkv_vec8")?,
             add_f32_to_bf16: lib.kernel("vbf16_add_f32_to_bf16")?,
             channel_mod_fwd: lib.kernel("vbf16_channel_modulate_nhwc_fwd")?,
             channel_mod_bwd: lib.kernel("vbf16_channel_modulate_nhwc_bwd")?,
@@ -350,6 +415,18 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             implicit_conv3x3_bwd_dw: opt("vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dw"),
             implicit_conv3x3_fwd_dual: opt("vbf16_conv2d_3x3_s1_nhwc_implicit_fwd_dual"),
             implicit_conv3x3_bwd_dx_dual: opt("vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dx_dual"),
+            implicit_conv3x3_fwd_sm90a: opt_sm90a("vbf16_conv2d_3x3_s1_nhwc_implicit_fwd_sm90a"),
+            implicit_conv3x3_fwd_dual_sm90a: opt_sm90a(
+                "vbf16_conv2d_3x3_s1_nhwc_implicit_fwd_dual_sm90a",
+            ),
+            implicit_conv3x3_bwd_dx_dual_sm90a: opt_sm90a(
+                "vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dx_dual_sm90a",
+            ),
+            implicit_conv3x3_bwd_dw_sm90a: opt_sm90a(
+                "vbf16_conv2d_3x3_s1_nhwc_implicit_bwd_dw_sm90a",
+            ),
+            fa3_fwd_d128_sm90a: opt_sm90a("vbf16_fa3_fwd_d128_sm90a"),
+            fa3_fwd_d256_sm90a: opt_sm90a("vbf16_fa3_fwd_d256_sm90a"),
             deform_im2col_3x3_vec2: opt("vbf16_deform_im2col_nhwc_3x3_vec2"),
             deform_col2im_3x3_dx_sm90: opt("vbf16_deform_col2im_nhwc_3x3_dx_sm90"),
             reduce_grad_norm_clip: opt("vbf16_reduce_grad_norm_clip"),
@@ -720,7 +797,10 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             return Ok(());
         }
         if self.can_use_implicit_3x3(spec)
-            && let Some(kern) = &self.implicit_conv3x3_fwd
+            && let Some(kern) = self
+                .implicit_conv3x3_fwd_sm90a
+                .as_ref()
+                .or(self.implicit_conv3x3_fwd.as_ref())
         {
             let params = Vbf16ImplicitConvParams {
                 batch: spec.batch as u32,
@@ -811,35 +891,49 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             && spec.pw == 1
             && spec.c_out.is_multiple_of(16)
             && spec.c_in.is_multiple_of(8)
-            && let Some(kern) = &self.implicit_conv3x3_bwd_dx
         {
-            let params = Vbf16ImplicitConvParams {
-                batch: spec.batch as u32,
-                c_in: spec.c_in as u32,
-                c_out: spec.c_out as u32,
-                h: spec.h_in as u32,
-                w: spec.w_in as u32,
-                has_bias: 0,
-                act_mode: 0,
-                alpha,
-                beta: beta_dx,
-                _pad0: 0,
-                _pad1: 0,
-                _pad2: 0,
-            };
-            enc.set_kernel(kern)?;
-            enc.set_buffer(0, dy)?;
-            enc.set_buffer(1, weight)?;
-            enc.set_buffer(2, dx)?;
-            enc.set_bytes(3, &params)?;
-            return enc.dispatch_threadgroups(
-                (
-                    spec.c_in.div_ceil(64),
-                    spec.w_in.div_ceil(8),
-                    spec.batch * spec.h_in.div_ceil(8),
-                ),
-                (128, 1, 1),
-            );
+            if (alpha - 1.0).abs() < 1e-6 && self.implicit_conv3x3_bwd_dx_dual_sm90a.is_some() {
+                return self.dispatch_implicit_3x3_bwd_dx_dual(
+                    enc,
+                    dy,
+                    weight,
+                    self.dummy_buf.view(),
+                    self.dummy_buf.view(),
+                    dx,
+                    spec,
+                    0,
+                    beta_dx,
+                );
+            }
+            if let Some(kern) = &self.implicit_conv3x3_bwd_dx {
+                let params = Vbf16ImplicitConvParams {
+                    batch: spec.batch as u32,
+                    c_in: spec.c_in as u32,
+                    c_out: spec.c_out as u32,
+                    h: spec.h_in as u32,
+                    w: spec.w_in as u32,
+                    has_bias: 0,
+                    act_mode: 0,
+                    alpha,
+                    beta: beta_dx,
+                    _pad0: 0,
+                    _pad1: 0,
+                    _pad2: 0,
+                };
+                enc.set_kernel(kern)?;
+                enc.set_buffer(0, dy)?;
+                enc.set_buffer(1, weight)?;
+                enc.set_buffer(2, dx)?;
+                enc.set_bytes(3, &params)?;
+                return enc.dispatch_threadgroups(
+                    (
+                        spec.c_in.div_ceil(64),
+                        spec.w_in.div_ceil(8),
+                        spec.batch * spec.h_in.div_ceil(8),
+                    ),
+                    (128, 1, 1),
+                );
+            }
         }
         let m = spec.batch * h_out * w_out;
         let k = spec.c_in * spec.kh * spec.kw;
@@ -1197,15 +1291,40 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
                 _pad1: 0,
                 _pad2: 0,
             };
-            enc.set_kernel(dw_kern)?;
-            enc.set_buffer(0, B::reborrow(lora_dh_scratch))?;
-            enc.set_buffer(1, x)?;
-            enc.set_buffer(2, d_lora_a_f32)?;
-            enc.set_bytes(3, &dw_params)?;
-            enc.dispatch_threadgroups(
-                (spec.c_in.div_ceil(64), 9 * rank.div_ceil(64), spec.batch),
-                (128, 1, 1),
-            )?;
+            if let Some(dw_sm90a) = &self.implicit_conv3x3_bwd_dw_sm90a {
+                let hw = spec.h_in * spec.w_in;
+                let split_p: u32 = if hw >= 4096 {
+                    4
+                } else if hw >= 1024 {
+                    2
+                } else {
+                    1
+                };
+                enc.set_kernel(dw_sm90a)?;
+                enc.set_buffer(0, B::reborrow(lora_dh_scratch))?;
+                enc.set_buffer(1, x)?;
+                enc.set_buffer(2, d_lora_a_f32)?;
+                enc.set_bytes(3, &dw_params)?;
+                enc.set_bytes(4, &split_p)?;
+                enc.dispatch_threadgroups(
+                    (
+                        spec.c_in.div_ceil(64),
+                        9 * rank.div_ceil(64),
+                        spec.batch * split_p as usize,
+                    ),
+                    (128, 1, 1),
+                )?;
+            } else {
+                enc.set_kernel(dw_kern)?;
+                enc.set_buffer(0, B::reborrow(lora_dh_scratch))?;
+                enc.set_buffer(1, x)?;
+                enc.set_buffer(2, d_lora_a_f32)?;
+                enc.set_bytes(3, &dw_params)?;
+                enc.dispatch_threadgroups(
+                    (spec.c_in.div_ceil(64), 9 * rank.div_ceil(64), spec.batch),
+                    (128, 1, 1),
+                )?;
+            }
             // 4. `dX = beta_dx * dX + ImplicitBwdDx(dY, W) + ImplicitBwdDx(dh, A)` (1 fused
             //    launch!)
             if self.implicit_conv3x3_bwd_dx_dual.is_some() {
@@ -1705,6 +1824,17 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             _pad1: 0,
             _pad2: 0,
         };
+        if cols.is_multiple_of(8) && cols <= 1024 {
+            enc.set_kernel(&self.layernorm_fwd_warp_vec8)?;
+            enc.set_buffer(0, x)?;
+            self.set_opt_buf(enc, 1, weight_f32)?;
+            self.set_opt_buf(enc, 2, bias_f32)?;
+            enc.set_buffer(3, y)?;
+            enc.set_buffer(4, mean_f32)?;
+            enc.set_buffer(5, rstd_f32)?;
+            enc.set_bytes(6, &params)?;
+            return enc.dispatch_threadgroups((rows, 1, 1), (32, 1, 1));
+        }
         enc.set_kernel(&self.layernorm_fwd)?;
         enc.set_buffer(0, x)?;
         self.set_opt_buf(enc, 1, weight_f32)?;
@@ -1746,6 +1876,17 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             _pad1: 0,
             _pad2: 0,
         };
+        if cols.is_multiple_of(8) && cols <= 1024 {
+            enc.set_kernel(&self.layernorm_bwd_warp_vec8)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, dy)?;
+            enc.set_buffer(2, mean_f32)?;
+            enc.set_buffer(3, rstd_f32)?;
+            self.set_opt_buf(enc, 4, weight_f32)?;
+            enc.set_buffer(5, dx)?;
+            enc.set_bytes(6, &params)?;
+            return enc.dispatch_threadgroups((rows, 1, 1), (32, 1, 1));
+        }
         enc.set_kernel(&self.layernorm_bwd)?;
         enc.set_buffer(0, x)?;
         enc.set_buffer(1, dy)?;
@@ -1830,6 +1971,13 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             rows: rows as u32,
             half_dim: half_dim as u32,
         };
+        if half_dim.is_multiple_of(8) {
+            enc.set_kernel(&self.geglu_fwd_vec8)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, y)?;
+            enc.set_bytes(2, &params)?;
+            return enc.dispatch_threads((half_dim / 8, rows, 1), (32, 8, 1));
+        }
         enc.set_kernel(&self.geglu_fwd)?;
         enc.set_buffer(0, x)?;
         enc.set_buffer(1, y)?;
@@ -1855,6 +2003,14 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             rows: rows as u32,
             half_dim: half_dim as u32,
         };
+        if half_dim.is_multiple_of(8) {
+            enc.set_kernel(&self.geglu_bwd_vec8)?;
+            enc.set_buffer(0, x)?;
+            enc.set_buffer(1, dy)?;
+            enc.set_buffer(2, dx)?;
+            enc.set_bytes(3, &params)?;
+            return enc.dispatch_threads((half_dim / 8, rows, 1), (32, 8, 1));
+        }
         enc.set_kernel(&self.geglu_bwd)?;
         enc.set_buffer(0, x)?;
         enc.set_buffer(1, dy)?;
@@ -1883,6 +2039,13 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             beta,
             scale,
         };
+        if count.is_multiple_of(8) {
+            enc.set_kernel(&self.add_scaled_vec8)?;
+            enc.set_buffer(0, src)?;
+            enc.set_buffer(1, dst)?;
+            enc.set_bytes(2, &params)?;
+            return enc.dispatch_threads((count / 8, 1, 1), (256, 1, 1));
+        }
         enc.set_kernel(&self.add_scaled)?;
         enc.set_buffer(0, src)?;
         enc.set_buffer(1, dst)?;
@@ -2374,8 +2537,16 @@ impl<B: Backend> SharedVisionBf16TrainOps<B> {
             self.fa2_fwd_d32.as_ref()
         } else if head_dim <= 64 {
             self.fa2_fwd_d64.as_ref()
+        } else if head_dim == 128 {
+            self.fa3_fwd_d128_sm90a
+                .as_ref()
+                .or(self.fa2_fwd_d128.as_ref())
         } else if head_dim <= 128 {
             self.fa2_fwd_d128.as_ref()
+        } else if head_dim == 256 {
+            self.fa3_fwd_d256_sm90a
+                .as_ref()
+                .or(self.fa2_fwd_d256.as_ref())
         } else if head_dim <= 256 {
             self.fa2_fwd_d256.as_ref()
         } else {

@@ -6,6 +6,14 @@ use std::{path::PathBuf, sync::OnceLock};
 use cudarc::nvrtc::{CompileOptions, Ptx, compile_ptx_with_opts};
 use tensa_core::{BackendError, CudaSourceBundle, Result};
 
+fn arch_tag(major: i32, minor: i32) -> String {
+    if (major, minor) == (9, 0) {
+        "sm90a".to_owned()
+    } else {
+        format!("sm{major}{minor}")
+    }
+}
+
 /// Computes a 128-bit FNV-1a-style content fingerprint (two independent 64-bit hashes) over
 /// `source`, compute capability `(major, minor)`, and compiler flags.
 fn ptx_cache_key(name: &str, source: &str, major: i32, minor: i32) -> String {
@@ -17,7 +25,8 @@ fn ptx_cache_key(name: &str, source: &str, major: i32, minor: i32) -> String {
         h2 = h2.wrapping_mul(0x0000_0100_0000_01b3) ^ u64::from(b);
     }
     let len = source.len();
-    format!("{name}_sm{major}{minor}_{len}_{h1:016x}{h2:016x}.ptx")
+    let tag = arch_tag(major, minor);
+    format!("{name}_{tag}_{len}_{h1:016x}{h2:016x}.ptx")
 }
 
 fn ptx_cache_dir() -> Option<PathBuf> {
@@ -54,11 +63,17 @@ fn compile_cached(name: &str, source: &str, major: i32, minor: i32) -> Result<Pt
         return Ok(Ptx::from_src(cached_ptx));
     }
 
+    let mut options = if (major, minor) == (9, 0) {
+        vec![
+            "--gpu-architecture=compute_90a".to_owned(),
+            "-DTENSA_CUDA_SM90A=1".to_owned(),
+        ]
+    } else {
+        vec![format!("--gpu-architecture=compute_{major}{minor}")]
+    };
+    options.push("--std=c++17".to_owned());
     let opts = CompileOptions {
-        options: vec![
-            format!("--gpu-architecture=compute_{major}{minor}"),
-            "--std=c++17".to_owned(),
-        ],
+        options,
         name: Some(name.to_owned()),
         ..CompileOptions::default()
     };
@@ -113,7 +128,8 @@ mod tests {
         assert_eq!(k1, k2);
         assert_ne!(k1, k_arch);
         assert_ne!(k1, k_src);
-        assert!(k1.starts_with("vision_train_sm90_"));
+        assert!(k1.starts_with("vision_train_sm90a_"));
+        assert!(k_arch.starts_with("vision_train_sm89_"));
         assert!(k1.ends_with(".ptx"));
     }
 }

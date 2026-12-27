@@ -489,4 +489,89 @@ __device__ __forceinline__ void tensa_cp_async_wait_all() {
 }
 #endif
 
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900 && defined(TENSA_CUDA_SM90A)
+// ---------------------------------------------------------------------------
+// Hopper SM90a Warpgroup Asynchronous Tensor Core MMA (`wgmma.mma_async`).
+// ---------------------------------------------------------------------------
+
+// Encodes a 64-bit Hopper GMMA shared-memory matrix descriptor:
+//   swizzle_mode: 0 = NONE, 1 = SWIZZLE_128B, 2 = SWIZZLE_64B, 3 = SWIZZLE_32B.
+__device__ __forceinline__ ulong tensa_wgmma_desc(
+    const void* smem_ptr,
+    uint lbo_bytes,
+    uint sbo_bytes,
+    uint swizzle_mode
+) {
+    const ulong addr = static_cast<ulong>((tensa_smem_addr(smem_ptr) & 0x3ffffu) >> 4);
+    const ulong lbo = static_cast<ulong>((lbo_bytes & 0x3ffffu) >> 4);
+    const ulong sbo = static_cast<ulong>((sbo_bytes & 0x3ffffu) >> 4);
+    return addr | (lbo << 16) | (sbo << 32) | (static_cast<ulong>(swizzle_mode & 3u) << 62);
+}
+
+__device__ __forceinline__ void tensa_wgmma_fence() {
+    asm volatile("wgmma.fence.sync.aligned;\n" ::: "memory");
+}
+
+__device__ __forceinline__ void tensa_wgmma_commit() {
+    asm volatile("wgmma.commit_group.sync.aligned;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void tensa_wgmma_wait() {
+    asm volatile("wgmma.wait_group.sync.aligned %0;\n" :: "n"(N) : "memory");
+}
+
+// Warpgroup (128-thread) RS-mode BF16 WGMMA: D[64, 64] += A_reg[64, 16] @ B_smem(desc_b).
+// TRANS_B = 0 for K-major B[64, 16], TRANS_B = 1 for MN-major B[16, 64].
+// Accumulator layout `d[nt][0..3]` matches `mma.sync.m16n8k16` identically across the 4 warps.
+template <int TRANS_B>
+__device__ __forceinline__ void tensa_wgmma_m64n64k16_rs_bf16(
+    float (&d)[8][4],
+    const uint (&a)[4],
+    ulong desc_b
+) {
+    asm volatile(
+        "wgmma.mma_async.sync.aligned.m64n64k16.f32.bf16.bf16 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7, "
+        "%8, %9, %10, %11, %12, %13, %14, %15, "
+        "%16, %17, %18, %19, %20, %21, %22, %23, "
+        "%24, %25, %26, %27, %28, %29, %30, %31}, "
+        "{%32, %33, %34, %35}, %36, 1, 1, 1, %37;\n"
+        : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]),
+          "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+          "+f"(d[2][0]), "+f"(d[2][1]), "+f"(d[2][2]), "+f"(d[2][3]),
+          "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3]),
+          "+f"(d[4][0]), "+f"(d[4][1]), "+f"(d[4][2]), "+f"(d[4][3]),
+          "+f"(d[5][0]), "+f"(d[5][1]), "+f"(d[5][2]), "+f"(d[5][3]),
+          "+f"(d[6][0]), "+f"(d[6][1]), "+f"(d[6][2]), "+f"(d[6][3]),
+          "+f"(d[7][0]), "+f"(d[7][1]), "+f"(d[7][2]), "+f"(d[7][3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "l"(desc_b), "n"(TRANS_B)
+        : "memory"
+    );
+}
+
+// Warpgroup (128-thread) RS-mode BF16 WGMMA: D[64, 32] += A_reg[64, 16] @ B_smem(desc_b).
+template <int TRANS_B>
+__device__ __forceinline__ void tensa_wgmma_m64n32k16_rs_bf16(
+    float (&d)[4][4],
+    const uint (&a)[4],
+    ulong desc_b
+) {
+    asm volatile(
+        "wgmma.mma_async.sync.aligned.m64n32k16.f32.bf16.bf16 "
+        "{%0, %1, %2, %3, %4, %5, %6, %7, "
+        "%8, %9, %10, %11, %12, %13, %14, %15}, "
+        "{%16, %17, %18, %19}, %20, 1, 1, 1, %21;\n"
+        : "+f"(d[0][0]), "+f"(d[0][1]), "+f"(d[0][2]), "+f"(d[0][3]),
+          "+f"(d[1][0]), "+f"(d[1][1]), "+f"(d[1][2]), "+f"(d[1][3]),
+          "+f"(d[2][0]), "+f"(d[2][1]), "+f"(d[2][2]), "+f"(d[2][3]),
+          "+f"(d[3][0]), "+f"(d[3][1]), "+f"(d[3][2]), "+f"(d[3][3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]),
+          "l"(desc_b), "n"(TRANS_B)
+        : "memory"
+    );
+}
+#endif
+
 #endif  // TENSA_COMMON_CUH
