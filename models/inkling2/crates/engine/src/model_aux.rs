@@ -856,9 +856,12 @@ pub(crate) fn scatter_image_embeds_bf16(
                 *flag = true;
             }
         }
-        if !img_f32.iter().all(|v| v.is_finite()) {
+        if !img_f32
+            .iter()
+            .all(|&v| v.is_finite() && half::bf16::from_f32(v).is_finite())
+        {
             return Err(Inkling2Error::InvalidArgs(format!(
-                "non-finite value in image embedding span at {start_pos}"
+                "non-finite or BF16-overflow value in image embedding span at {start_pos}"
             )));
         }
         let dst_start = start_pos * hidden_size;

@@ -183,6 +183,49 @@ pub struct InkElemParams {
     pub pad2: u32,
 }
 
+/// Uniform parameters for `inkling2_vision_axial_rope_2d_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkVisionAxialRopeParams {
+    /// Vision sequence length (`1 + grid_h * grid_w`, including `[CLS]`).
+    pub seq_len: u32,
+    /// Number of ViT attention heads.
+    pub num_heads: u32,
+    /// Per-head dimension (multiple of 4).
+    pub head_dim: u32,
+    /// Padding (`0`).
+    pub pad0: u32,
+}
+
+/// Uniform parameters for `inkling2_vision_assemble_embed_f32` and
+/// `inkling2_vision_layerscale_add_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkVisionRowParams {
+    /// Sequence length (`1 + n_patches`).
+    pub seq_len: u32,
+    /// Hidden width `dv`.
+    pub hidden_dim: u32,
+    /// Padding (`0`).
+    pub pad0: u32,
+    /// Padding (`0`).
+    pub pad1: u32,
+}
+
+/// Uniform parameters for `inkling2_vision_merge_spatial_f32`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InkVisionMergeParams {
+    /// Patch grid height (multiple of `merge_size`).
+    pub grid_h: u32,
+    /// Patch grid width (multiple of `merge_size`).
+    pub grid_w: u32,
+    /// Spatial merger factor (`adapter_merge_size`, e.g. `2`).
+    pub merge_size: u32,
+    /// Hidden width `dv`.
+    pub hidden_dim: u32,
+}
+
 #[cfg(test)]
 mod abi_tests {
     use std::mem::{align_of, offset_of, size_of};
@@ -206,5 +249,8 @@ mod abi_tests {
         assert_eq!(size_of::<InkMoeRouterParams>(), 24);
         assert_eq!(offset_of!(InkMoeRouterParams, norm_eps), 20);
         assert_eq!(size_of::<InkElemParams>(), 16);
+        assert_eq!(size_of::<InkVisionAxialRopeParams>(), 16);
+        assert_eq!(size_of::<InkVisionRowParams>(), 16);
+        assert_eq!(size_of::<InkVisionMergeParams>(), 16);
     }
 }

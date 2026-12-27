@@ -23,14 +23,21 @@ pub(crate) fn resolve_name<'a>(repo: &SafetensorsRepo, candidates: &[&'a str]) -
     })
 }
 
-fn require_meta<'a>(repo: &'a SafetensorsRepo, name: &str) -> Result<&'a ShardTensorMeta> {
+pub(crate) fn require_meta<'a>(
+    repo: &'a SafetensorsRepo,
+    name: &str,
+) -> Result<&'a ShardTensorMeta> {
     repo.meta(name).ok_or_else(|| Inkling2Error::WeightFormat {
         name: name.to_owned(),
         reason: "missing tensor metadata".to_owned(),
     })
 }
 
-fn validate_shape_any(name: &str, meta: &ShardTensorMeta, allowed: &[&[usize]]) -> Result<()> {
+pub(crate) fn validate_shape_any(
+    name: &str,
+    meta: &ShardTensorMeta,
+    allowed: &[&[usize]],
+) -> Result<()> {
     if allowed.contains(&meta.shape.as_slice()) {
         return Ok(());
     }

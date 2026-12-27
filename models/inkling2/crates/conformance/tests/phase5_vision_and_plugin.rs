@@ -1,8 +1,12 @@
 //! Phase 5 (Milestone M3) conformance tests (`clade:PLAN-121` Phase 5):
-//! 1. Multimodal `model.visual.*` ViT vision tower (GPU `SharedVisionOps` vs pure-CPU reference,
-//!    native & non-native bilinear pos-emb interpolation) + direct `inputs_embeds` bypass of
-//!    `embed_norm` (`clade:RES-289#s7`, `clade:DES-525` §5.1).
-//! 2. External pluggable [`tensa_inkling2::Inkling2WeightBackend`] contract verification
+//! 1. Self-contained multimodal `model.visual.*` ViT vision tower parity against an exact pure-CPU
+//!    reference matching official `Inkling2VisionModel` (HWC patches + `-1.0` bottom/right padding,
+//!    half-pixel `align_corners=False` bilinear pos-emb interpolation, 2D axial vision RoPE on Q/K,
+//!    exact `erf` GELU, LayerScale residuals, 2x2 spatial merger, optional projector biases).
+//! 2. Self-contained multimodal forward (`embed_norm` bypass + multi-span + full boundary/atomicity
+//!    checks) using a deterministic Rust-generated 4-layer synthetic `inkling2_loop` checkpoint
+//!    (zero dependency on `/tmp/tensa-spikes`).
+//! 3. External pluggable [`tensa_inkling2::Inkling2WeightBackend`] contract verification
 //!    (simulating a future open-spec `FV51` or custom quantized weight plugin with zero core graph
 //!    edits).
 #![forbid(unsafe_code)]
@@ -11,28 +15,62 @@
 #[cfg(target_os = "macos")]
 mod phase5_metal_tests {
     use std::{
-        path::PathBuf,
+        collections::BTreeMap,
+        path::Path,
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         },
     };
 
+    use half::bf16;
+    use safetensors::{Dtype as StDtype, tensor::TensorView};
     use tensa_core::{Backend, SafetensorsRepo};
     use tensa_inkling2::{
         Inkling2Config, Inkling2ImagePreprocessConfig, Inkling2Kernels, Inkling2Model,
         Inkling2SideWeights, Inkling2TextConfig, Inkling2VisionConfig, Inkling2VisionTower,
         Inkling2WeightBackend, LinearTag, OfficialMixedWeights, PhysLayerIdx, SharedNvfpOps,
-        interpolate_pos_embeddings_bilinear, preprocess_rgb_patches,
-        save_synthetic_vision_safetensors,
+        compute_vision_axial_rope_cos_sin, interpolate_pos_embeddings_bilinear,
+        preprocess_rgb_patches, save_synthetic_vision_safetensors,
     };
     use tensa_metal::MetalContext;
 
-    fn golden_dir() -> PathBuf {
-        PathBuf::from("/tmp/tensa-spikes/inkling2-phase0/synthetic_golden")
+    fn synthetic_text_config() -> Inkling2TextConfig {
+        serde_json::from_value(serde_json::json!({
+            "hidden_size": 64,
+            "num_hidden_layers": 6,
+            "vocab_size": 128,
+            "unpadded_vocab_size": 128,
+            "model_max_length": 512,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 16,
+            "d_rel": 8,
+            "rel_extent": 32,
+            "sliding_window_size": 16,
+            "local_layer_ids": [0, 1, 2, 4, 5],
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "intermediate_size": 32,
+            "routed_scaling_factor": 2.0,
+            "use_gate_bias": true,
+            "sconv_kernel_size": 4,
+            "rms_norm_eps": 1e-6,
+            "n_layers_per_attn_res_block": 2,
+            "loop_config": {
+                "core_start": 2,
+                "core_end": 4,
+                "num_passes": 2,
+                "gate_rank": 16
+            }
+        }))
+        .expect("synthetic text config")
     }
 
-    fn synthetic_vision_config(tc: &Inkling2TextConfig) -> Inkling2VisionConfig {
+    fn synthetic_vision_config(
+        tc: &Inkling2TextConfig,
+        projector_bias: bool,
+    ) -> Inkling2VisionConfig {
         serde_json::from_value(serde_json::json!({
             "model_type": "inkling2_vision",
             "text_hidden_size": tc.hidden_size,
@@ -40,15 +78,341 @@ mod phase5_metal_tests {
             "native_patch_size": 4,
             "adapter_merge_size": 2,
             "projection_hidden_dim": 48,
-            "projector_bias": false,
+            "projector_bias": projector_bias,
             "hidden_size": 32,
             "num_hidden_layers": 2,
             "num_attention_heads": 4,
             "mlp_ratio": 2.0,
             "posemb_grid_size": 4,
-            "layer_norm_eps": 1e-5
+            "layer_norm_eps": 1e-5,
+            "rope_theta": 10000.0
         }))
         .expect("synthetic vision config")
+    }
+
+    /// Writes a self-contained deterministic 4-layer (`core=1..3, loops=2` -> 6 logical visits)
+    /// synthetic official `inkling2_loop` checkpoint (`config.json` + `model.safetensors`) with
+    /// MXFP8 experts so Phase 5 conformance tests run unconditionally on any clean checkout.
+    fn write_synthetic_text_checkpoint(dir: &Path, tc: &Inkling2TextConfig, seed: u64) {
+        let cfg_json = serde_json::json!({
+            "model_type": "inkling2_loop",
+            "text_config": tc,
+        });
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec_pretty(&cfg_json).expect("json"),
+        )
+        .expect("write config.json");
+
+        let rng = std::cell::Cell::new(seed | 1);
+        let next_f32 = |scale: f32| -> f32 {
+            let mut s = rng.get();
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            rng.set(s);
+            let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+            (u * 2.0 - 1.0) * scale
+        };
+
+        let mut tensors: BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)> = BTreeMap::new();
+        let insert_bf16_const = |map: &mut BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)>,
+                                 name: String,
+                                 shape: Vec<usize>,
+                                 val: f32| {
+            let count: usize = shape.iter().product();
+            let bits = bf16::from_f32(val).to_bits().to_le_bytes();
+            let mut bytes = Vec::with_capacity(count * 2);
+            for _ in 0..count {
+                bytes.extend_from_slice(&bits);
+            }
+            map.insert(name, (StDtype::BF16, shape, bytes));
+        };
+        let insert_bf16_rand = |map: &mut BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)>,
+                                name: String,
+                                shape: Vec<usize>,
+                                scale: f32| {
+            let count: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(count * 2);
+            for _ in 0..count {
+                bytes.extend_from_slice(&bf16::from_f32(next_f32(scale)).to_bits().to_le_bytes());
+            }
+            map.insert(name, (StDtype::BF16, shape, bytes));
+        };
+        let insert_f32_rand = |map: &mut BTreeMap<String, (StDtype, Vec<usize>, Vec<u8>)>,
+                               name: String,
+                               shape: Vec<usize>,
+                               scale: f32| {
+            let count: usize = shape.iter().product();
+            let mut bytes = Vec::with_capacity(count * 4);
+            for _ in 0..count {
+                bytes.extend_from_slice(&next_f32(scale).to_le_bytes());
+            }
+            map.insert(name, (StDtype::F32, shape, bytes));
+        };
+
+        let d = tc.hidden_size;
+        let nh = tc.num_attention_heads;
+        let nkv = tc.num_key_value_heads;
+        let hd = tc.head_dim;
+        let q_dim = nh * hd;
+        let kv_dim = nkv * hd;
+        let rel_dim = nh * tc.d_rel;
+        let kconv = tc.sconv_kernel_size;
+        let ne = tc.n_routed_experts;
+        let inter = tc.intermediate_size;
+        let grank = tc.loop_config.gate_rank;
+        let core_len = tc.loop_config.core_end - tc.loop_config.core_start;
+
+        insert_bf16_rand(
+            &mut tensors,
+            "model.llm.embed.weight".into(),
+            vec![tc.vocab_size, d],
+            0.08,
+        );
+        insert_bf16_const(
+            &mut tensors,
+            "model.llm.embed_norm.weight".into(),
+            vec![d],
+            1.0,
+        );
+        insert_bf16_rand(
+            &mut tensors,
+            "model.llm.unembed.weight".into(),
+            vec![tc.vocab_size, d],
+            0.5,
+        );
+        insert_bf16_const(&mut tensors, "model.llm.norm.weight".into(), vec![d], 1.0);
+        insert_f32_rand(
+            &mut tensors,
+            "model.llm.attn_res.output_query".into(),
+            vec![d],
+            0.05,
+        );
+        insert_f32_rand(
+            &mut tensors,
+            "model.llm.message_input.query".into(),
+            vec![core_len, 4, d],
+            0.05,
+        );
+
+        for i in 0..tc.num_hidden_layers {
+            let p = format!("model.llm.layers.{i}");
+            let is_swa = tc.is_swa_layer(i);
+
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.attn.wq_du.weight"),
+                vec![q_dim, d],
+                0.05,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.attn.wk_dv.weight"),
+                vec![kv_dim, d],
+                0.05,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.attn.wv_dv.weight"),
+                vec![kv_dim, d],
+                0.05,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.attn.wo_ud.weight"),
+                vec![d, q_dim],
+                0.05,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.attn.gate_attn.weight"),
+                vec![q_dim, d],
+                0.05,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.attn.wr_du.weight"),
+                vec![rel_dim, d],
+                0.05,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.attn.attn_sink_proj.weight"),
+                vec![nh, d],
+                0.05,
+            );
+
+            if is_swa {
+                insert_bf16_const(&mut tensors, format!("{p}.attn_norm.weight"), vec![d], 1.0);
+                insert_bf16_rand(
+                    &mut tensors,
+                    format!("{p}.attn.k_sconv.weight"),
+                    vec![kv_dim, kconv],
+                    0.05,
+                );
+                insert_bf16_rand(
+                    &mut tensors,
+                    format!("{p}.attn.v_sconv.weight"),
+                    vec![kv_dim, kconv],
+                    0.05,
+                );
+            } else {
+                insert_bf16_const(
+                    &mut tensors,
+                    format!("{p}.q_input_norm.weight"),
+                    vec![d],
+                    1.0,
+                );
+                insert_bf16_const(
+                    &mut tensors,
+                    format!("{p}.k_input_norm.weight"),
+                    vec![d],
+                    1.0,
+                );
+                insert_bf16_const(
+                    &mut tensors,
+                    format!("{p}.v_input_norm.weight"),
+                    vec![d],
+                    1.0,
+                );
+                insert_bf16_rand(
+                    &mut tensors,
+                    format!("{p}.attn.k_sconv.static_w"),
+                    vec![kconv, kv_dim],
+                    0.05,
+                );
+                insert_bf16_rand(
+                    &mut tensors,
+                    format!("{p}.attn.v_sconv.static_w"),
+                    vec![kconv, kv_dim],
+                    0.05,
+                );
+                insert_bf16_rand(
+                    &mut tensors,
+                    format!("{p}.attn.k_sconv.weight_proj"),
+                    vec![nkv * kconv, d],
+                    0.05,
+                );
+                insert_bf16_rand(
+                    &mut tensors,
+                    format!("{p}.attn.v_sconv.weight_proj"),
+                    vec![nkv * kconv, d],
+                    0.05,
+                );
+            }
+
+            if i > 0 {
+                let qshape = if is_swa { vec![d] } else { vec![3, d] };
+                insert_f32_rand(
+                    &mut tensors,
+                    format!("model.llm.attn_res.attn_queries.{i}"),
+                    qshape,
+                    0.05,
+                );
+            }
+            insert_f32_rand(
+                &mut tensors,
+                format!("model.llm.attn_res.mlp_queries.{i}"),
+                vec![d],
+                0.05,
+            );
+            insert_bf16_const(&mut tensors, format!("{p}.mlp_norm.weight"), vec![d], 1.0);
+            insert_bf16_const(
+                &mut tensors,
+                format!("{p}.attn.q_l2_clip.scale"),
+                vec![nh, hd],
+                1.0,
+            );
+            insert_bf16_const(
+                &mut tensors,
+                format!("{p}.attn.rel_l2_clip.scale"),
+                vec![nh, tc.d_rel],
+                1.0,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.attn.rel_logits_proj.proj"),
+                vec![tc.d_rel, tc.layer_rel_extent(i)],
+                0.05,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.attn_sconv.weight"),
+                vec![d, kconv],
+                0.05,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.mlp_sconv.weight"),
+                vec![d, kconv],
+                0.05,
+            );
+            insert_bf16_rand(
+                &mut tensors,
+                format!("{p}.mlp.gate.weight"),
+                vec![ne, d],
+                0.05,
+            );
+            insert_f32_rand(&mut tensors, format!("{p}.mlp.gate.bias"), vec![ne], 0.02);
+
+            if (tc.loop_config.core_start..tc.loop_config.core_end).contains(&i) {
+                for c in ["attn", "k", "v", "mlp"] {
+                    insert_bf16_rand(
+                        &mut tensors,
+                        format!("{p}.controllers.{c}.down_weight"),
+                        vec![grank, 2 * d],
+                        0.05,
+                    );
+                    insert_bf16_rand(
+                        &mut tensors,
+                        format!("{p}.controllers.{c}.forget_weight"),
+                        vec![d, grank],
+                        0.05,
+                    );
+                    insert_bf16_rand(
+                        &mut tensors,
+                        format!("{p}.controllers.{c}.gain_weight"),
+                        vec![d, grank],
+                        0.05,
+                    );
+                }
+            }
+
+            // MXFP8 routed experts (F8_E4M3 weights + UE8M0 U8 block scales = 123 -> 2^-4 = 0.0625)
+            let w13_bytes: Vec<u8> = (0..ne * 2 * inter * d)
+                .map(|k| ((k * 17 + i * 7) % 16) as u8)
+                .collect();
+            let ws13_bytes = vec![123u8; ne * 2 * inter * (d / 32)];
+            let w2_bytes: Vec<u8> = (0..ne * d * inter)
+                .map(|k| ((k * 13 + i * 5) % 16) as u8)
+                .collect();
+            let ws2_bytes = vec![123u8; ne * d * (inter / 32)];
+            tensors.insert(
+                format!("{p}.mlp.experts.w13_weight"),
+                (StDtype::F8_E4M3, vec![ne, 2 * inter, d], w13_bytes),
+            );
+            tensors.insert(
+                format!("{p}.mlp.experts.w13_weight_scale"),
+                (StDtype::U8, vec![ne, 2 * inter, d / 32], ws13_bytes),
+            );
+            tensors.insert(
+                format!("{p}.mlp.experts.w2_weight"),
+                (StDtype::F8_E4M3, vec![ne, d, inter], w2_bytes),
+            );
+            tensors.insert(
+                format!("{p}.mlp.experts.w2_weight_scale"),
+                (StDtype::U8, vec![ne, d, inter / 32], ws2_bytes),
+            );
+        }
+
+        let mut views = Vec::with_capacity(tensors.len());
+        for (name, (dtype, shape, bytes)) in &tensors {
+            let tv = TensorView::new(*dtype, shape.clone(), bytes).expect("tv");
+            views.push((name.clone(), tv));
+        }
+        safetensors::serialize_to_file(views, None, &dir.join("model.safetensors"))
+            .expect("serialize text checkpoint");
     }
 
     fn cpu_matmul_bias(
@@ -93,9 +457,43 @@ mod phase5_metal_tests {
         out
     }
 
-    fn cpu_gelu(x: f32) -> f32 {
-        const C: f32 = 0.797_884_6;
-        0.5 * x * (1.0 + (C * (x + 0.044_715 * x * x * x)).tanh())
+    /// Exact `erf`-based GELU matching PyTorch `F.gelu(x, approximate="none")` (max error <
+    /// 1.5e-7).
+    fn cpu_gelu_exact(x: f32) -> f32 {
+        let z = f64::from(x) * std::f64::consts::FRAC_1_SQRT_2;
+        let sign = if z < 0.0 { -1.0 } else { 1.0 };
+        let ax = z.abs();
+        let t = 1.0 / (1.0 + 0.327_591_1 * ax);
+        let poly =
+            (((((1.061_405_429 * t - 1.453_152_027) * t) + 1.421_413_741) * t - 0.284_496_736) * t
+                + 0.254_829_592)
+                * t;
+        let erf = sign * (1.0 - poly * (-ax * ax).exp());
+        (0.5 * f64::from(x) * (1.0 + erf)) as f32
+    }
+
+    fn cpu_apply_axial_rope_2d(
+        x: &mut [f32],
+        cos_sin: &[f32],
+        seq_len: usize,
+        nh: usize,
+        hd: usize,
+    ) {
+        let half_hd = hd / 2;
+        let dv = nh * hd;
+        for tok in 0..seq_len {
+            for head in 0..nh {
+                let x_head = tok * dv + head * hd;
+                for pair in 0..half_hd {
+                    let c = cos_sin[tok * hd + 2 * pair];
+                    let s = cos_sin[tok * hd + 2 * pair + 1];
+                    let x0 = x[x_head + 2 * pair];
+                    let x1 = x[x_head + 2 * pair + 1];
+                    x[x_head + 2 * pair] = x0 * c - x1 * s;
+                    x[x_head + 2 * pair + 1] = x1 * c + x0 * s;
+                }
+            }
+        }
     }
 
     fn cpu_reference_vision(
@@ -151,6 +549,9 @@ mod phase5_metal_tests {
             .expect("ln_pre_b");
         h = cpu_layernorm(&h, &ln_pre_w, &ln_pre_b, seq_len, dv, vcfg.layer_norm_eps);
 
+        let cos_sin = compute_vision_axial_rope_cos_sin(grid_h, grid_w, hd, vcfg.rope_theta)
+            .expect("axial rope");
+
         for l in 0..vcfg.num_hidden_layers {
             let p = format!("model.visual.backbone.layers.{l}");
             let ln1_w = repo
@@ -159,7 +560,7 @@ mod phase5_metal_tests {
             let ln1_b = repo.load_f32_vec(&format!("{p}.ln_1.bias")).expect("ln1_b");
             let ls1 = repo.load_f32_vec(&format!("{p}.ls_1.gamma")).expect("ls1");
             let x1 = cpu_layernorm(&h, &ln1_w, &ln1_b, seq_len, dv, vcfg.layer_norm_eps);
-            let q = cpu_matmul_bias(
+            let mut q = cpu_matmul_bias(
                 &x1,
                 &repo
                     .load_f32_vec(&format!("{p}.self_attn.q_proj.weight"))
@@ -173,7 +574,7 @@ mod phase5_metal_tests {
                 dv,
                 dv,
             );
-            let k = cpu_matmul_bias(
+            let mut k = cpu_matmul_bias(
                 &x1,
                 &repo
                     .load_f32_vec(&format!("{p}.self_attn.k_proj.weight"))
@@ -201,6 +602,9 @@ mod phase5_metal_tests {
                 dv,
                 dv,
             );
+            cpu_apply_axial_rope_2d(&mut q, &cos_sin, seq_len, nh, hd);
+            cpu_apply_axial_rope_2d(&mut k, &cos_sin, seq_len, nh, hd);
+
             let scale = 1.0_f32 / (hd as f32).sqrt();
             let mut attn = vec![0.0_f32; seq_len * dv];
             for head in 0..nh {
@@ -269,7 +673,7 @@ mod phase5_metal_tests {
                 mlp_dim,
             )
             .into_iter()
-            .map(cpu_gelu)
+            .map(cpu_gelu_exact)
             .collect();
             let mp = cpu_matmul_bias(
                 &fc,
@@ -313,137 +717,252 @@ mod phase5_metal_tests {
             }
         }
 
+        let pin_b = vcfg.projector_bias.then(|| {
+            repo.load_f32_vec("model.visual.proj_in.bias")
+                .expect("pin_b")
+        });
+        let pout_b = vcfg.projector_bias.then(|| {
+            repo.load_f32_vec("model.visual.proj_out.bias")
+                .expect("pout_b")
+        });
         let p_in: Vec<f32> = cpu_matmul_bias(
             &merged,
             &repo
                 .load_f32_vec("model.visual.proj_in.weight")
                 .expect("pin"),
-            None,
+            pin_b.as_deref(),
             merged_n,
             merged_dim,
             vcfg.projection_hidden_dim,
         )
         .into_iter()
-        .map(cpu_gelu)
+        .map(cpu_gelu_exact)
         .collect();
         cpu_matmul_bias(
             &p_in,
             &repo
                 .load_f32_vec("model.visual.proj_out.weight")
                 .expect("pout"),
-            None,
+            pout_b.as_deref(),
             merged_n,
             vcfg.projection_hidden_dim,
             vcfg.text_hidden_size,
         )
     }
 
+    /// Completely self-contained GPU-vs-CPU vision tower parity test (no external fixture).
     #[test]
-    fn test_should_encode_rgb_image_and_bypass_embed_norm_in_multimodal_forward() {
-        let dir = golden_dir();
-        if !dir.join("model.safetensors").exists() {
-            return;
-        }
+    fn test_should_encode_rgb_image_matching_official_inkling2_vision_reference() {
         let dev = Arc::new(MetalContext::new().expect("MetalContext::new"));
-        let model = Inkling2Model::load_official(Arc::clone(&dev), &dir).expect("load model");
-        let tc = &model.config().text_config;
-        let vcfg = synthetic_vision_config(tc);
+        let tc = synthetic_text_config();
+        let norm = Inkling2ImagePreprocessConfig::default();
 
-        // Save & load synthetic vision tower matching official Inkling-2-Mini schema
-        let tmp = tempfile::tempdir().expect("tempdir");
-        let vis_path = tmp.path().join("vision.safetensors");
-        save_synthetic_vision_safetensors(&vis_path, tc, &vcfg, 77).expect("save vision");
-        let tower = Inkling2VisionTower::load_from_file(Arc::clone(&dev), &vis_path, tc, &vcfg)
-            .expect("load vision");
-        assert!(tower.resident_bytes() > 0);
-        let vis_repo = SafetensorsRepo::open_file(&vis_path).expect("open vis repo");
+        for projector_bias in [false, true] {
+            let vcfg = synthetic_vision_config(&tc, projector_bias);
+            let tmp = tempfile::tempdir().expect("tempdir");
+            let vis_path = tmp.path().join("vision.safetensors");
+            save_synthetic_vision_safetensors(&vis_path, &tc, &vcfg, 77).expect("save vision");
+            let tower =
+                Inkling2VisionTower::load_from_file(Arc::clone(&dev), &vis_path, &tc, &vcfg)
+                    .expect("load vision");
+            assert!(tower.resident_bytes() > 0);
+            let vis_repo = SafetensorsRepo::open_file(&vis_path).expect("open vis repo");
 
-        // Test BOTH native 4x4 grid (16x16 px) AND non-native 6x4 grid (16x24 px -> bilinear
-        // interp)
-        for (w, h) in [(16usize, 16usize), (16usize, 24usize)] {
-            let rgb: Vec<u8> = (0..w * h * 3)
-                .map(|i| ((i * 37 + 11) % 256) as u8)
-                .collect();
-            let norm = Inkling2ImagePreprocessConfig::default();
-            let (patches, gh, gw) = preprocess_rgb_patches(&rgb, w, h, &vcfg, norm).expect("prep");
-            let (gpu_embeds, num_img_toks) =
-                tower.encode_rgb_image(&rgb, w, h, norm).expect("encode");
-            assert_eq!(num_img_toks, (gh / 2) * (gw / 2));
-            assert_eq!(gpu_embeds.len(), num_img_toks * tc.hidden_size);
+            // Test native 4x4 grid (16x16), non-native 6x4 bilinear grid (16x24), AND unaligned
+            // padded image (13x19 -> padded to 16x24 with -1.0 fill)
+            for (w, h) in [(16usize, 16usize), (16usize, 24usize), (13usize, 19usize)] {
+                let rgb: Vec<u8> = (0..w * h * 3)
+                    .map(|i| ((i * 37 + 11) % 256) as u8)
+                    .collect();
+                let (patches, gh, gw) =
+                    preprocess_rgb_patches(&rgb, w, h, &vcfg, norm).expect("prep");
+                let (gpu_embeds, num_img_toks) =
+                    tower.encode_rgb_image(&rgb, w, h, norm).expect("encode");
+                assert_eq!(num_img_toks, (gh / 2) * (gw / 2));
+                assert_eq!(gpu_embeds.len(), num_img_toks * tc.hidden_size);
+                assert!(gpu_embeds.iter().all(|v| v.is_finite()));
 
-            let cpu_embeds = cpu_reference_vision(&vis_repo, &vcfg, &patches, gh, gw);
-            let max_diff = gpu_embeds
-                .iter()
-                .zip(&cpu_embeds)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
+                let cpu_embeds = cpu_reference_vision(&vis_repo, &vcfg, &patches, gh, gw);
+                let max_diff = gpu_embeds
+                    .iter()
+                    .zip(&cpu_embeds)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f32, f32::max);
+                assert!(
+                    max_diff <= 2e-2,
+                    "GPU ViT ({w}x{h}, bias={projector_bias}) vs CPU ref max_diff {max_diff:.4e} \
+                     > 2e-2"
+                );
+            }
+
+            // Boundary rejections on public encode_patches
+            let valid_patch_len = 4 * 4 * vcfg.patch_dim();
+            let mut nan_patches = vec![0.0_f32; valid_patch_len];
+            nan_patches[0] = f32::NAN;
+            assert!(tower.encode_patches(&nan_patches, 4, 4).is_err());
             assert!(
-                max_diff <= 2e-2,
-                "GPU ViT ({w}x{h}) vs CPU reference max_diff {max_diff:.4e} > 2e-2"
-            );
-
-            // Feed into multimodal forward: text tokens [1, 7, <img...>, 42, 11]
-            let mut tokens = vec![1_u32, 7];
-            let img_start = tokens.len();
-            tokens.extend(std::iter::repeat_n(0_u32, num_img_toks));
-            tokens.extend_from_slice(&[42, 11]);
-
-            let mut c_mm = model.alloc_cache(64).expect("c_mm");
-            let out_mm = model
-                .forward_multimodal(&tokens, &[(img_start, &gpu_embeds)], &mut c_mm, true)
-                .expect("mm fwd");
-            assert!(out_mm.logits.iter().all(|v| v.is_finite()));
-
-            // Verify empty image_spans matches forward_tokens bit-for-bit
-            let mut c_plain = model.alloc_cache(64).expect("c_plain");
-            let mut c_empty_mm = model.alloc_cache(64).expect("c_empty_mm");
-            let out_plain = model
-                .forward_tokens_last_logits(&tokens, &mut c_plain, false)
-                .expect("plain");
-            let out_empty = model
-                .forward_multimodal(&tokens, &[], &mut c_empty_mm, true)
-                .expect("empty mm");
-            assert_eq!(out_plain.logits, out_empty.logits);
-
-            // Verify image embeddings genuinely BYPASS embed_norm: scaling by 10x must change
-            // logits (RMSNorm would cancel out a positive scalar multiplier!)
-            let scaled_img: Vec<f32> = gpu_embeds.iter().map(|&v| v * 10.0).collect();
-            let mut c_scaled = model.alloc_cache(64).expect("c_scaled");
-            let out_scaled = model
-                .forward_multimodal(&tokens, &[(img_start, &scaled_img)], &mut c_scaled, true)
-                .expect("scaled mm");
-            let scale_diff = out_mm
-                .logits
-                .iter()
-                .zip(&out_scaled.logits)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0_f32, f32::max);
-            assert!(
-                scale_diff > 1e-2,
-                "10x image embedding scaling produced diff {scale_diff:.4e} (embed_norm bypass \
-                 broken?)"
-            );
-
-            // Boundary rejections: overlapping spans, out-of-range spans, NaN image values
-            let mut c_err = model.alloc_cache(64).expect("c_err");
-            assert!(
-                model
-                    .forward_multimodal(
-                        &tokens,
-                        &[(img_start, &gpu_embeds), (img_start, &gpu_embeds)],
-                        &mut c_err,
-                        true
-                    )
+                tower
+                    .encode_patches(&vec![0.0; 3 * 4 * vcfg.patch_dim()], 3, 4)
                     .is_err()
             );
-            let mut nan_img = gpu_embeds.clone();
-            nan_img[0] = f32::NAN;
-            assert!(
-                model
-                    .forward_multimodal(&tokens, &[(img_start, &nan_img)], &mut c_err, true)
-                    .is_err()
-            );
+            assert!(tower.encode_patches(&[], 0, 0).is_err());
         }
+    }
+
+    /// Completely self-contained multimodal bypass, multi-span, and boundary atomicity test.
+    #[test]
+    fn test_should_bypass_embed_norm_and_enforce_multimodal_boundary_atomicity() {
+        let dev = Arc::new(MetalContext::new().expect("MetalContext::new"));
+        let tc = synthetic_text_config();
+        let vcfg = synthetic_vision_config(&tc, false);
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_synthetic_text_checkpoint(tmp.path(), &tc, 123);
+        let vis_path = tmp.path().join("vision.safetensors");
+        save_synthetic_vision_safetensors(&vis_path, &tc, &vcfg, 77).expect("save vision");
+
+        let model = Inkling2Model::load_official(Arc::clone(&dev), tmp.path()).expect("load model");
+        let tower = Inkling2VisionTower::load_from_file(Arc::clone(&dev), &vis_path, &tc, &vcfg)
+            .expect("load vision");
+
+        let rgb: Vec<u8> = (0..16 * 16 * 3)
+            .map(|i| ((i * 29 + 3) % 256) as u8)
+            .collect();
+        let (img_embeds, num_img_toks) = tower
+            .encode_rgb_image(&rgb, 16, 16, Inkling2ImagePreprocessConfig::default())
+            .expect("encode");
+        assert_eq!(num_img_toks, 4);
+
+        // Two non-overlapping image spans interleaved with text tokens
+        let mut tokens = vec![1_u32, 7];
+        let span1 = tokens.len();
+        tokens.extend(std::iter::repeat_n(0_u32, num_img_toks));
+        tokens.extend_from_slice(&[19, 23]);
+        let span2 = tokens.len();
+        tokens.extend(std::iter::repeat_n(0_u32, num_img_toks));
+        tokens.extend_from_slice(&[42, 11]);
+
+        let mut c_mm = model.alloc_cache(64).expect("c_mm");
+        let out_mm = model
+            .forward_multimodal(
+                &tokens,
+                &[(span1, &img_embeds), (span2, &img_embeds)],
+                &mut c_mm,
+                true,
+            )
+            .expect("mm fwd");
+        assert!(out_mm.logits.iter().all(|v| v.is_finite()));
+        assert_eq!(c_mm.committed_len(), tokens.len());
+
+        // Empty image_spans matches forward_tokens bit-for-bit
+        let mut c_plain = model.alloc_cache(64).expect("c_plain");
+        let mut c_empty_mm = model.alloc_cache(64).expect("c_empty_mm");
+        let out_plain = model
+            .forward_tokens_last_logits(&tokens, &mut c_plain, false)
+            .expect("plain");
+        let out_empty = model
+            .forward_multimodal(&tokens, &[], &mut c_empty_mm, true)
+            .expect("empty mm");
+        assert_eq!(out_plain.logits, out_empty.logits);
+
+        // 10x scaled image embeddings MUST change logits (proves embed_norm bypass!)
+        let scaled_img: Vec<f32> = img_embeds.iter().map(|&v| v * 10.0).collect();
+        let mut c_scaled = model.alloc_cache(64).expect("c_scaled");
+        let out_scaled = model
+            .forward_multimodal(
+                &tokens,
+                &[(span1, &scaled_img), (span2, &img_embeds)],
+                &mut c_scaled,
+                true,
+            )
+            .expect("scaled mm");
+        let scale_diff = out_mm
+            .logits
+            .iter()
+            .zip(&out_scaled.logits)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0_f32, f32::max);
+        assert!(
+            scale_diff > 1e-2,
+            "10x image embedding scaling produced diff {scale_diff:.4e} (embed_norm bypass \
+             broken?)"
+        );
+
+        // Full boundary rejections & cache atomicity (committed_len MUST stay 0 on every failure)
+        let mut c_err = model.alloc_cache(64).expect("c_err");
+        // 1. Overlapping spans
+        assert!(
+            model
+                .forward_multimodal(
+                    &tokens,
+                    &[(span1, &img_embeds), (span1 + 1, &img_embeds)],
+                    &mut c_err,
+                    true,
+                )
+                .is_err()
+        );
+        // 2. Out-of-bounds span
+        assert!(
+            model
+                .forward_multimodal(
+                    &tokens,
+                    &[(tokens.len() - 1, &img_embeds)],
+                    &mut c_err,
+                    true
+                )
+                .is_err()
+        );
+        // 3. Empty & misaligned spans
+        assert!(
+            model
+                .forward_multimodal(&tokens, &[(0, &[])], &mut c_err, true)
+                .is_err()
+        );
+        assert!(
+            model
+                .forward_multimodal(
+                    &tokens,
+                    &[(0, &img_embeds[..tc.hidden_size - 1])],
+                    &mut c_err,
+                    true
+                )
+                .is_err()
+        );
+        // 4. NaN & BF16-overflowing FP32 (3.4e38 is finite in f32, ±Inf in bf16)
+        let mut nan_img = img_embeds.clone();
+        nan_img[0] = f32::NAN;
+        assert!(
+            model
+                .forward_multimodal(&tokens, &[(span1, &nan_img)], &mut c_err, true)
+                .is_err()
+        );
+        let mut ovf_img = img_embeds.clone();
+        ovf_img[0] = 3.4e38_f32;
+        assert!(
+            model
+                .forward_multimodal(&tokens, &[(span1, &ovf_img)], &mut c_err, true)
+                .is_err()
+        );
+        // 5. forward_inputs_embeds wrong len & NaN BF16 bits
+        assert!(
+            model
+                .forward_inputs_embeds(&[0u16; 10], 1, &mut c_err, true)
+                .is_err()
+        );
+        let mut bad_bf16 = vec![0u16; tc.hidden_size];
+        bad_bf16[0] = bf16::NAN.to_bits();
+        assert!(
+            model
+                .forward_inputs_embeds(&bad_bf16, 1, &mut c_err, true)
+                .is_err()
+        );
+        // 6. Invalid tap_visit_id must fail BEFORE mutating cache pages/state
+        assert!(
+            model
+                .forward_tokens_with_taps(&[1, 2], &mut c_err, false, true, &[999])
+                .is_err()
+        );
+        assert_eq!(c_err.committed_len(), 0);
     }
 
     /// Simulates an external pluggable weight backend (such as a future open-spec `FV51` plugin)
@@ -538,15 +1057,16 @@ mod phase5_metal_tests {
 
     #[test]
     fn test_should_run_external_pluggable_weight_backend_without_core_graph_edits() {
-        let dir = golden_dir();
-        if !dir.join("model.safetensors").exists() {
-            return;
-        }
         let dev = Arc::new(MetalContext::new().expect("MetalContext::new"));
-        let ref_model = Inkling2Model::load_official(Arc::clone(&dev), &dir).expect("load ref");
-        let cfg = Inkling2Config::load_from_dir(&dir).expect("cfg");
-        let inner =
-            OfficialMixedWeights::load_from_dir(dev.as_ref(), &dir, &cfg.text_config).expect("w");
+        let tc = synthetic_text_config();
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_synthetic_text_checkpoint(tmp.path(), &tc, 321);
+
+        let ref_model =
+            Inkling2Model::load_official(Arc::clone(&dev), tmp.path()).expect("load ref");
+        let cfg = Inkling2Config::load_from_dir(tmp.path()).expect("cfg");
+        let inner = OfficialMixedWeights::load_from_dir(dev.as_ref(), tmp.path(), &cfg.text_config)
+            .expect("w");
 
         let embed_calls = Arc::new(AtomicUsize::new(0));
         let linear_calls = Arc::new(AtomicUsize::new(0));
@@ -579,7 +1099,7 @@ mod phase5_metal_tests {
             moe_calls.load(Ordering::Relaxed),
             plugin_model.schedule().steps().len()
         );
-        assert!(linear_calls.load(Ordering::Relaxed) > 100);
+        assert!(linear_calls.load(Ordering::Relaxed) > 40);
         assert_eq!(lm_head_calls.load(Ordering::Relaxed), 1);
     }
 }

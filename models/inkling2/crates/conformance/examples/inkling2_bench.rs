@@ -14,7 +14,8 @@
 #[cfg(not(target_os = "macos"))]
 fn main() {
     eprintln!(
-        "inkling2_bench currently requires macOS Metal (CUDA benchmark runs via --features cuda)"
+        "inkling2_bench currently targets macOS Apple Silicon Metal 4; Linux CUDA hosts should \
+         run the workspace CUDA benchmark suite"
     );
 }
 
@@ -487,13 +488,26 @@ fn main() {
         }
         let q2e_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
 
-        println!(
-            "T={t:>2}: NVFP4={nv_us:>7.1} us ({:>5.1} GB/s) | MXFP8={mx_us:>7.1} us ({:>5.1} \
-             GB/s) | Q2-Compact={q2c_us:>7.1} us ({:>5.1} GB/s) | Q2-EoRA32={q2e_us:>7.1} us",
-            nv_active_mb * 1e3 / nv_us,
-            mx_active_mb * 1e3 / mx_us,
-            q2c_active_mb * 1e3 / q2c_us,
-        );
+        if t == 1 {
+            println!(
+                "T={t:>2}: NVFP4={nv_us:>7.1} us ({:>5.1} GB/s) | MXFP8={mx_us:>7.1} us ({:>5.1} \
+                 GB/s) | Q2-Compact={q2c_us:>7.1} us ({:>5.1} GB/s) | Q2-EoRA32={q2e_us:>7.1} us",
+                nv_active_mb * 1e3 / nv_us,
+                mx_active_mb * 1e3 / mx_us,
+                q2c_active_mb * 1e3 / q2c_us,
+            );
+        } else {
+            let tf = t as f64;
+            println!(
+                "T={t:>2}: NVFP4={nv_us:>7.1} us ({:>6.1} us/tok) | MXFP8={mx_us:>7.1} us \
+                 ({:>6.1} us/tok) | Q2-Compact={q2c_us:>7.1} us ({:>6.1} us/tok) | \
+                 Q2-EoRA32={q2e_us:>7.1} us ({:>6.1} us/tok)",
+                nv_us / tf,
+                mx_us / tf,
+                q2c_us / tf,
+                q2e_us / tf,
+            );
+        }
     }
 
     // Drop large MoE buffers before allocating 131K KV pool

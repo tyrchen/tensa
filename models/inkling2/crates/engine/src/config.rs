@@ -313,6 +313,9 @@ pub struct Inkling2VisionConfig {
     /// LayerNorm epsilon (`1e-5`).
     #[serde(default = "default_vision_ln_eps")]
     pub layer_norm_eps: f32,
+    /// 2D axial rotary positional embedding base frequency (`10_000.0`).
+    #[serde(default = "default_vision_rope_theta")]
+    pub rope_theta: f32,
 }
 
 impl Inkling2VisionConfig {
@@ -330,21 +333,32 @@ impl Inkling2VisionConfig {
     #[inline]
     #[must_use]
     pub const fn patch_dim(&self) -> usize {
-        3 * self.native_patch_size * self.native_patch_size
+        3usize
+            .saturating_mul(self.native_patch_size)
+            .saturating_mul(self.native_patch_size)
     }
 
     /// Merged spatial feature width (`adapter_merge_size^2 * hidden_size`).
     #[inline]
     #[must_use]
     pub const fn merged_dim(&self) -> usize {
-        self.adapter_merge_size * self.adapter_merge_size * self.hidden_size
+        self.adapter_merge_size
+            .saturating_mul(self.adapter_merge_size)
+            .saturating_mul(self.hidden_size)
     }
 
     /// ViT FFN intermediate dimension (`round(hidden_size * mlp_ratio)`).
     #[inline]
     #[must_use]
     pub fn mlp_intermediate_size(&self) -> usize {
-        ((self.hidden_size as f64) * f64::from(self.mlp_ratio)).round() as usize
+        if !self.mlp_ratio.is_finite() || self.mlp_ratio <= 0.0 {
+            return 0;
+        }
+        let raw = (self.hidden_size as f64) * f64::from(self.mlp_ratio);
+        if !raw.is_finite() || raw <= 0.0 || raw > (usize::MAX as f64) {
+            return usize::MAX;
+        }
+        raw.round() as usize
     }
 
     /// Validates all vision tower geometry invariants against `tc`.
@@ -357,6 +371,12 @@ impl Inkling2VisionConfig {
             return Err(Inkling2Error::InvalidConfig(format!(
                 "vision text_hidden_size {} != text hidden_size {}",
                 self.text_hidden_size, tc.hidden_size
+            )));
+        }
+        if self.temporal_patch_size == 0 || self.temporal_patch_size > 16 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "vision temporal_patch_size {} must be in 1..=16",
+                self.temporal_patch_size
             )));
         }
         if self.native_patch_size == 0 || self.native_patch_size > 128 {
@@ -372,13 +392,19 @@ impl Inkling2VisionConfig {
             )));
         }
         if self.hidden_size == 0
+            || self.hidden_size > 16_384
             || self.num_attention_heads == 0
             || !self.hidden_size.is_multiple_of(self.num_attention_heads)
+            || self.head_dim() == 0
             || self.head_dim() > 512
+            || !self.head_dim().is_multiple_of(4)
         {
             return Err(Inkling2Error::InvalidConfig(format!(
-                "invalid vision attention geometry: hidden={}, heads={}",
-                self.hidden_size, self.num_attention_heads
+                "invalid vision attention geometry: hidden={} (1..=16384), heads={}, head_dim={} \
+                 (multiple of 4 in 4..=512)",
+                self.hidden_size,
+                self.num_attention_heads,
+                self.head_dim()
             )));
         }
         if self.num_hidden_layers == 0 || self.num_hidden_layers > 64 {
@@ -394,18 +420,31 @@ impl Inkling2VisionConfig {
             )));
         }
         if self.projection_hidden_dim == 0
+            || self.projection_hidden_dim > 65_536
             || !self.mlp_ratio.is_finite()
             || self.mlp_ratio <= 0.0
+            || self.mlp_ratio > 16.0
             || self.mlp_intermediate_size() == 0
+            || self.mlp_intermediate_size() > 65_536
         {
-            return Err(Inkling2Error::InvalidConfig(
-                "vision projector/mlp dimensions must be positive and finite".to_owned(),
-            ));
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "vision projector/mlp dimensions out of range: proj_dim={}, mlp_ratio={}, \
+                 mlp_inter={}",
+                self.projection_hidden_dim,
+                self.mlp_ratio,
+                self.mlp_intermediate_size()
+            )));
         }
         if !self.layer_norm_eps.is_finite() || self.layer_norm_eps <= 0.0 {
             return Err(Inkling2Error::InvalidConfig(format!(
                 "invalid vision layer_norm_eps {}",
                 self.layer_norm_eps
+            )));
+        }
+        if !self.rope_theta.is_finite() || self.rope_theta <= 0.0 {
+            return Err(Inkling2Error::InvalidConfig(format!(
+                "invalid vision rope_theta {}",
+                self.rope_theta
             )));
         }
         Ok(())
@@ -423,6 +462,9 @@ const fn default_vision_mlp_ratio() -> f32 {
 }
 const fn default_vision_ln_eps() -> f32 {
     1e-5
+}
+const fn default_vision_rope_theta() -> f32 {
+    10_000.0
 }
 
 impl Inkling2Config {

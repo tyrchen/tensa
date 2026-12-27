@@ -26,6 +26,7 @@ mod requant_io;
 pub mod schedule;
 pub mod vision;
 mod vision_io;
+pub mod vision_kernels;
 pub mod weights;
 mod weights_io;
 
@@ -47,7 +48,8 @@ pub use fa_kernels::{
 pub use kernels::{
     InkAttnResParams, InkDynamicSConvParams, InkElemParams, InkEmbedNormParams, InkKvAppendParams,
     InkLinearParams, InkMoeRouterParams, InkMsgGateParams, InkRelBiasAttnParams, InkRmsNormParams,
-    InkStaticSConvParams, Inkling2Backend, Inkling2Kernels, Inkling2OpBundle,
+    InkStaticSConvParams, InkVisionAxialRopeParams, InkVisionMergeParams, InkVisionRowParams,
+    Inkling2Backend, Inkling2Kernels, Inkling2OpBundle,
 };
 pub use model::Inkling2Model;
 pub use model_aux::ForwardOutput;
@@ -74,8 +76,10 @@ pub use tensa_ops::SharedNvfpOps;
 pub use tokenizers::Tokenizer as Inkling2Tokenizer;
 pub use vision::{
     Inkling2ImagePreprocessConfig, Inkling2VisionTower, MAX_VISION_IMAGE_DIM,
-    interpolate_pos_embeddings_bilinear, preprocess_rgb_patches, save_synthetic_vision_safetensors,
+    compute_vision_axial_rope_cos_sin, interpolate_pos_embeddings_bilinear, preprocess_rgb_patches,
+    save_synthetic_vision_safetensors,
 };
+pub use vision_kernels::Inkling2VisionKernels;
 pub use weights::{
     Inkling2SideWeights, Inkling2WeightBackend, LayerAttnNorms, LayerKvSConv, LayerSideWeights,
     LinearTag, OfficialMixedWeights,

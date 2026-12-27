@@ -756,3 +756,125 @@ kernel void inkling2_copy_f32(
     if (gid >= p.count) return;
     Dst[gid] = Src[gid];
 }
+
+// ============================================================================
+// Vision Tower Fused Kernels (single-batch ViT execution, clade:PLAN-121 M3)
+// ============================================================================
+
+struct InkVisionAxialRopeParams {
+    uint seq_len;
+    uint num_heads;
+    uint head_dim;
+    uint pad0;
+};
+
+struct InkVisionRowParams {
+    uint seq_len;
+    uint hidden_dim;
+    uint pad0;
+    uint pad1;
+};
+
+struct InkVisionMergeParams {
+    uint grid_h;
+    uint grid_w;
+    uint merge_size;
+    uint hidden_dim;
+};
+
+// Abramowitz & Stegun 7.1.26 erf approximation (max error < 1.5e-7 in FP32).
+inline float ink_erf_f32(float x) {
+    float sign = (x < 0.0f) ? -1.0f : 1.0f;
+    float ax = fabs(x);
+    float t = 1.0f / (1.0f + 0.3275911f * ax);
+    float poly = (((((1.061405429f * t - 1.453152027f) * t) + 1.421413741f) * t
+                  - 0.284496736f) * t + 0.254829592f) * t;
+    float y = 1.0f - poly * precise::exp(-ax * ax);
+    return sign * y;
+}
+
+kernel void inkling2_vision_assemble_embed_f32(
+    const device float* PatchProj [[buffer(0)]],
+    const device float* ClsAndPos [[buffer(1)]],
+    device float* Out [[buffer(2)]],
+    constant InkVisionRowParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.seq_len * p.hidden_dim;
+    if (gid >= total) return;
+    if (gid < p.hidden_dim) {
+        Out[gid] = ClsAndPos[gid];
+    } else {
+        Out[gid] = PatchProj[gid - p.hidden_dim] + ClsAndPos[gid];
+    }
+}
+
+kernel void inkling2_vision_axial_rope_2d_f32(
+    device float* X [[buffer(0)]],
+    const device float* CosSin [[buffer(1)]],
+    constant InkVisionAxialRopeParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint half_hd = p.head_dim >> 1u;
+    uint total_pairs = p.seq_len * p.num_heads * half_hd;
+    if (gid >= total_pairs) return;
+    uint pair = gid % half_hd;
+    uint ht = gid / half_hd;
+    uint tok = ht / p.num_heads;
+    uint x_base = ht * p.head_dim + (pair << 1u);
+    uint cs_base = (tok * half_hd + pair) << 1u;
+    float c = CosSin[cs_base];
+    float s = CosSin[cs_base + 1u];
+    float x0 = X[x_base];
+    float x1 = X[x_base + 1u];
+    X[x_base] = x0 * c - x1 * s;
+    X[x_base + 1u] = x1 * c + x0 * s;
+}
+
+kernel void inkling2_vision_layerscale_add_f32(
+    device float* H [[buffer(0)]],
+    const device float* Delta [[buffer(1)]],
+    const device float* Gamma [[buffer(2)]],
+    constant InkVisionRowParams& p [[buffer(3)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint total = p.seq_len * p.hidden_dim;
+    if (gid >= total) return;
+    uint col = gid % p.hidden_dim;
+    H[gid] += Delta[gid] * Gamma[col];
+}
+
+kernel void inkling2_vision_gelu_erf_f32(
+    device float* X [[buffer(0)]],
+    constant InkElemParams& p [[buffer(1)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    if (gid >= p.count) return;
+    float v = X[gid];
+    X[gid] = 0.5f * v * (1.0f + ink_erf_f32(v * 0.7071067811865475f));
+}
+
+kernel void inkling2_vision_merge_spatial_f32(
+    const device float* H [[buffer(0)]],
+    device float* Out [[buffer(1)]],
+    constant InkVisionMergeParams& p [[buffer(2)]],
+    uint gid [[thread_position_in_grid]]
+) {
+    uint out_h = p.grid_h / p.merge_size;
+    uint out_w = p.grid_w / p.merge_size;
+    uint sub_n = p.merge_size * p.merge_size;
+    uint total = out_h * out_w * sub_n * p.hidden_dim;
+    if (gid >= total) return;
+    uint col = gid % p.hidden_dim;
+    uint rem = gid / p.hidden_dim;
+    uint sub = rem % sub_n;
+    uint tok = rem / sub_n;
+    uint oy = tok / out_w;
+    uint ox = tok % out_w;
+    uint dy = sub / p.merge_size;
+    uint dx = sub % p.merge_size;
+    uint py = oy * p.merge_size + dy;
+    uint px = ox * p.merge_size + dx;
+    uint src_idx = (1u + py * p.grid_w + px) * p.hidden_dim + col;
+    Out[gid] = H[src_idx];
+}

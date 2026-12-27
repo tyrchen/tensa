@@ -345,7 +345,7 @@ pub const MODEL_PRESETS: &[ModelPreset] = &[
         companion_tokenizer_repo: None,
         required_files: None,
         requires_root_tokenizer: true,
-        approx_size: "~16.6 GB",
+        approx_size: "~20.2 GB",
         description: "Inkling-2-Mini (inkling2_loop 26.4B/5.4B looped MoE, NVFP4/MXFP8, 131K+ \
                       ctx, MTP & vision)",
     },

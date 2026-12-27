@@ -45,12 +45,12 @@ fn to_u32(kernel: &'static str, name: &'static str, v: usize) -> CoreResult<u32>
 }
 use tensa_ops::{SharedKvRotOps, SharedLowBitOps, SharedNvfpOps, SharedVisionOps};
 
-use crate::fa_kernels::Inkling2FaKernels;
 pub use crate::kernel_params::{
     InkAttnResParams, InkDynamicSConvParams, InkElemParams, InkEmbedNormParams, InkKvAppendParams,
     InkLinearParams, InkMoeRouterParams, InkMsgGateParams, InkRelBiasAttnParams, InkRmsNormParams,
-    InkStaticSConvParams,
+    InkStaticSConvParams, InkVisionAxialRopeParams, InkVisionMergeParams, InkVisionRowParams,
 };
+use crate::{fa_kernels::Inkling2FaKernels, vision_kernels::Inkling2VisionKernels};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 include!(concat!(env!("OUT_DIR"), "/inkling2_metallib.rs"));
@@ -93,6 +93,14 @@ pub trait Inkling2Backend: Backend {
     ///
     /// Propagates shader library compilation or kernel lookup errors.
     fn load_vision_ops(self: &Arc<Self>) -> CoreResult<SharedVisionOps<Self>>;
+
+    /// Loads model-private fused vision kernels ([`Inkling2VisionKernels`]) for single-batch ViT
+    /// execution (`2D axial RoPE`, `LayerScale`, exact `erf` `GELU`, `2x2` spatial merge).
+    ///
+    /// # Errors
+    ///
+    /// Propagates shader library compilation or kernel lookup errors.
+    fn load_vision_kernels(self: &Arc<Self>) -> CoreResult<Inkling2VisionKernels<Self>>;
 }
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -112,6 +120,11 @@ impl Inkling2Backend for tensa_metal::MetalContext {
         let shared_lib = tensa_ops::metal::SharedOpsLibrary::load(Arc::clone(self))?;
         SharedVisionOps::from_library(self.as_ref(), shared_lib.library())
     }
+
+    fn load_vision_kernels(self: &Arc<Self>) -> CoreResult<Inkling2VisionKernels<Self>> {
+        let ink_lib = self.load_tiered_library(&INKLING2_METALLIB)?;
+        Inkling2VisionKernels::from_library(&ink_lib)
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -130,6 +143,11 @@ impl Inkling2Backend for tensa_cuda::CudaContext {
     fn load_vision_ops(self: &Arc<Self>) -> CoreResult<SharedVisionOps<Self>> {
         let shared_lib = tensa_ops::cuda::SharedOpsLibrary::load(Arc::clone(self))?;
         SharedVisionOps::from_library(self.as_ref(), shared_lib.library())
+    }
+
+    fn load_vision_kernels(self: &Arc<Self>) -> CoreResult<Inkling2VisionKernels<Self>> {
+        let ink_lib = self.load_source_bundle(&INKLING2_CUDA_BUNDLE)?;
+        Inkling2VisionKernels::from_library(&ink_lib)
     }
 }
 

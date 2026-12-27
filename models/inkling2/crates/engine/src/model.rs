@@ -420,6 +420,11 @@ impl<B: Backend> Inkling2Model<B> {
                         embeds.len()
                     )));
                 }
+                if !embeds.iter().all(|&b| half::bf16::from_bits(b).is_finite()) {
+                    return Err(Inkling2Error::InvalidArgs(
+                        "embeds_bf16 contains non-finite BF16 values".to_owned(),
+                    ));
+                }
                 num_tokens
             }
         };
@@ -440,6 +445,14 @@ impl<B: Backend> Inkling2Model<B> {
                 tc.vocab_size
             )));
         }
+        let total_visits = self.schedule.steps().len();
+        for &vid in tap_visit_ids {
+            if vid == 0 || vid > total_visits {
+                return Err(Inkling2Error::InvalidArgs(format!(
+                    "tap_visit_id {vid} out of 1..={total_visits}"
+                )));
+            }
+        }
         let start_pos = cache.committed_len();
         let end_pos = start_pos
             .checked_add(t_len)
@@ -450,7 +463,6 @@ impl<B: Backend> Inkling2Model<B> {
                 cache.max_seq_len()
             )));
         }
-        cache.ensure_pages_for(self.dev.as_ref(), &self.kernels, end_pos)?;
 
         let max_blocks = self.schedule.max_block_stack_depth();
         let eff_vocab = tc.effective_vocab_size();
@@ -517,14 +529,6 @@ impl<B: Backend> Inkling2Model<B> {
         } = ForwardScratch::allocate(self.dev.as_ref(), tc, t_len, max_blocks, last_logits_only)?;
 
         // Optional GPU buffer for zero-sync MTP tap capture (last token [n_taps, D] FP32)
-        let total_visits = self.schedule.steps().len();
-        for &vid in tap_visit_ids {
-            if vid == 0 || vid > total_visits {
-                return Err(Inkling2Error::InvalidArgs(format!(
-                    "tap_visit_id {vid} out of 1..={total_visits}"
-                )));
-            }
-        }
         let tap_buf = (!tap_visit_ids.is_empty())
             .then(|| {
                 let bytes = crate::model_aux::checked_size(&[tap_visit_ids.len(), d, 4])?;
@@ -534,6 +538,10 @@ impl<B: Backend> Inkling2Model<B> {
                 )
             })
             .transpose()?;
+
+        // Mutate KV page tables / SWA snapshot only after all input, tap, and scratch validation
+        // succeeds (Full Lifecycle Closure atomicity).
+        cache.ensure_pages_for(self.dev.as_ref(), &self.kernels, end_pos)?;
 
         let mut visit_hidden_states = BTreeMap::new();
         let side = self.weights.side_weights();

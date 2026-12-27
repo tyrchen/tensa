@@ -11,7 +11,9 @@ use tensa_core::{Backend, DeviceBuffer, SafetensorsRepo};
 use crate::{
     config::{Inkling2TextConfig, Inkling2VisionConfig},
     error::{Inkling2Error, Result},
-    weights_io::{load_bf16_shaped, load_f32_shaped, resolve_name},
+    weights_io::{
+        load_bf16_shaped, load_f32_shaped, require_meta, resolve_name, validate_shape_any,
+    },
 };
 
 #[derive(Debug)]
@@ -20,8 +22,8 @@ pub(crate) struct VisionLayerWeights<B: Backend> {
     pub(crate) ln_1_b: B::Buffer,
     pub(crate) ln_2_w: B::Buffer,
     pub(crate) ln_2_b: B::Buffer,
-    pub(crate) ls_1_gamma: Vec<f32>,
-    pub(crate) ls_2_gamma: Vec<f32>,
+    pub(crate) ls_1_gamma: B::Buffer,
+    pub(crate) ls_2_gamma: B::Buffer,
     pub(crate) wq: B::Buffer,
     pub(crate) bq: B::Buffer,
     pub(crate) wk: B::Buffer,
@@ -54,9 +56,18 @@ pub(crate) struct LoadedVisionWeights<B: Backend> {
 fn load_host_f32_vec(
     repo: &SafetensorsRepo,
     names: &[&str],
-    expected_len: usize,
+    allowed_shapes: &[&[usize]],
 ) -> Result<Vec<f32>> {
     let resolved = resolve_name(repo, names)?;
+    let meta = require_meta(repo, resolved)?;
+    validate_shape_any(resolved, meta, allowed_shapes)?;
+    let expected_len: usize = meta.shape.iter().try_fold(1usize, |acc, &d| {
+        acc.checked_mul(d)
+            .ok_or_else(|| Inkling2Error::WeightFormat {
+                name: resolved.to_owned(),
+                reason: "tensor element count overflow".to_owned(),
+            })
+    })?;
     let vals = repo.load_f32_vec(resolved)?;
     if vals.len() != expected_len || !vals.iter().all(|v| v.is_finite()) {
         return Err(Inkling2Error::WeightFormat {
@@ -97,7 +108,7 @@ pub(crate) fn load_vision_weights<B: Backend>(
             "model.visual.backbone.embeddings.class_embedding",
             "visual.backbone.embeddings.class_embedding",
         ],
-        dv,
+        &[&[dv]],
     )?;
     let cls_position_embedding = load_host_f32_vec(
         repo,
@@ -105,7 +116,7 @@ pub(crate) fn load_vision_weights<B: Backend>(
             "model.visual.backbone.embeddings.cls_position_embedding",
             "visual.backbone.embeddings.cls_position_embedding",
         ],
-        dv,
+        &[&[dv]],
     )?;
     let position_embedding = load_host_f32_vec(
         repo,
@@ -113,7 +124,7 @@ pub(crate) fn load_vision_weights<B: Backend>(
             "model.visual.backbone.embeddings.position_embedding",
             "visual.backbone.embeddings.position_embedding",
         ],
-        grid_n * dv,
+        &[&[grid_n, dv]],
     )?;
     let patch_embedding_w = track(load_bf16_shaped(
         dev,
@@ -162,16 +173,8 @@ pub(crate) fn load_vision_weights<B: Backend>(
         let ln_1_b = track(lf32("ln_1.bias", dv)?);
         let ln_2_w = track(lf32("ln_2.weight", dv)?);
         let ln_2_b = track(lf32("ln_2.bias", dv)?);
-        let ls_1_gamma = load_host_f32_vec(
-            repo,
-            &[&format!("{p0}.ls_1.gamma"), &format!("{p1}.ls_1.gamma")],
-            dv,
-        )?;
-        let ls_2_gamma = load_host_f32_vec(
-            repo,
-            &[&format!("{p0}.ls_2.gamma"), &format!("{p1}.ls_2.gamma")],
-            dv,
-        )?;
+        let ls_1_gamma = track(lf32("ls_1.gamma", dv)?);
+        let ls_2_gamma = track(lf32("ls_2.gamma", dv)?);
 
         let wq = track(lbf16("self_attn.q_proj.weight", &[dv, dv])?);
         let bq = track(lbf16("self_attn.q_proj.bias", &[dv])?);
