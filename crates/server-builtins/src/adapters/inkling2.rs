@@ -97,12 +97,13 @@ impl std::str::FromStr for Inkling2RequantMode {
 }
 
 checkpoint! {
-    /// Inkling-2 (`inkling2_loop`) looped MoE chat model.
+    /// Inkling-2 (`inkling2_loop`) looped MoE chat model with optional multimodal vision & MTP.
     Inkling2 {
         kv_bits: Inkling2KvBits = Inkling2KvBits::Bf16,
         max_context: usize = DEFAULT_INKLING2_MAX_CONTEXT,
         requant: Inkling2RequantMode = Inkling2RequantMode::Off,
         enable_mtp: bool = true,
+        vision: bool = true,
     } group INKLING2
 }
 
@@ -128,6 +129,13 @@ impl Inkling2 {
     /// Enables or disables native 3-layer MTP speculative decoding when `mtp.safetensors` exists.
     pub fn mtp(mut self, enable_mtp: bool) -> Self {
         self.enable_mtp = enable_mtp;
+        self
+    }
+
+    /// Enables or disables multimodal `model.visual.*` ViT loading when present (enabled by
+    /// default).
+    pub fn vision(mut self, enabled: bool) -> Self {
+        self.vision = enabled;
         self
     }
 
@@ -170,6 +178,13 @@ impl Inkling2 {
         } else {
             0
         };
+        let vision_bytes = if self.vision
+            && let Some(ref vcfg) = cfg.vision_config
+        {
+            estimate_vision_weight_bytes(vcfg)
+        } else {
+            0
+        };
         let effective_ctx = self.max_context.min(cfg.text_config.model_max_length);
         let metrics = Arc::new(Inkling2Metrics::new());
         let loader = Inkling2ModelLoader::new(
@@ -179,7 +194,8 @@ impl Inkling2 {
             kv_precision,
             Arc::clone(&metrics),
         )
-        .with_options(requant_cfg, self.enable_mtp);
+        .with_options(requant_cfg, self.enable_mtp)
+        .with_vision(self.vision);
         let mut reg = self.source.register(
             ctx,
             "inkling2",
@@ -189,7 +205,7 @@ impl Inkling2 {
                 effective_ctx,
                 kv_precision,
                 disk_requant.or(requant_cfg),
-                mtp_bytes,
+                mtp_bytes.saturating_add(vision_bytes),
             ),
             loader,
         )?;
@@ -239,6 +255,25 @@ fn estimate_mtp_weight_bytes(
     (mtp.num_hidden_layers as u64)
         .saturating_mul(per_layer)
         .saturating_add(markov)
+}
+
+fn estimate_vision_weight_bytes(vcfg: &tensa_inkling2::Inkling2VisionConfig) -> u64 {
+    let dv = vcfg.hidden_size as u64;
+    let mlp = vcfg.mlp_intermediate_size() as u64;
+    let per_layer = dv
+        .saturating_mul(dv)
+        .saturating_mul(4)
+        .saturating_add(dv.saturating_mul(mlp).saturating_mul(2))
+        .saturating_mul(2);
+    let proj = (vcfg.merged_dim() as u64)
+        .saturating_mul(vcfg.projection_hidden_dim as u64)
+        .saturating_add(
+            (vcfg.projection_hidden_dim as u64).saturating_mul(vcfg.text_hidden_size as u64),
+        )
+        .saturating_mul(2);
+    (vcfg.num_hidden_layers as u64)
+        .saturating_mul(per_layer)
+        .saturating_add(proj)
 }
 
 fn estimate_inkling2_bytes(

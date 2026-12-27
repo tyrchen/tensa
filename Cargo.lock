@@ -8277,8 +8277,10 @@ dependencies = [
 name = "tensa-inkling2"
 version = "0.13.0"
 dependencies = [
+ "base64 0.22.1",
  "blake3",
  "half",
+ "image",
  "proptest",
  "safetensors",
  "serde",

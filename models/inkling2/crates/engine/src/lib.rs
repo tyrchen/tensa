@@ -10,6 +10,7 @@
 pub mod cache;
 pub mod chat;
 mod chat_helpers;
+mod chat_multimodal;
 pub mod config;
 pub mod error;
 pub mod fa_kernels;
@@ -25,6 +26,7 @@ pub mod requant;
 mod requant_io;
 pub mod schedule;
 pub mod vision;
+pub mod vision_decode;
 mod vision_io;
 pub mod vision_kernels;
 pub mod weights;
@@ -58,11 +60,12 @@ pub use mtp::{
     save_synthetic_mtp_safetensors, verify_and_commit_speculative_step,
 };
 pub use protocol::{
-    CTRL_IM_END, CTRL_IM_START, CTRL_TEXT, CTRL_THINKING, CTRL_TOOL_CALL, CTRL_TOOL_RESULT,
-    ChannelParser, ChatMessage, ChatRole, FinishReason, GenerationOptions, GenerationResult,
-    MAX_CHAT_MESSAGES, MAX_STOP_BYTES, MAX_STOP_SEQUENCES, MAX_TOOLS, NgramLoopBreaker,
-    ParserChannel, ReasoningEffort, StopSequenceFilter, StreamDelta, ToolCallRecord,
-    ToolDefinition, is_valid_tool_name, render_chat_prompt, sanitize_control_tokens,
+    CTRL_IM_END, CTRL_IM_START, CTRL_IMAGE, CTRL_TEXT, CTRL_THINKING, CTRL_TOOL_CALL,
+    CTRL_TOOL_RESULT, ChannelParser, ChatMessage, ChatRole, FinishReason, GenerationOptions,
+    GenerationResult, MAX_CHAT_MESSAGES, MAX_STOP_BYTES, MAX_STOP_SEQUENCES, MAX_TOOLS,
+    NgramLoopBreaker, ParserChannel, ReasoningEffort, StopSequenceFilter, StreamDelta,
+    ToolCallRecord, ToolDefinition, is_valid_tool_name, render_chat_prompt,
+    sanitize_control_tokens,
 };
 pub use requant::{
     REQUANT_FORMAT_TAG, RequantConfig, RequantExpertMode, RequantMemoryEstimate,
@@ -78,6 +81,10 @@ pub use vision::{
     Inkling2ImagePreprocessConfig, Inkling2VisionTower, MAX_VISION_IMAGE_DIM,
     compute_vision_axial_rope_cos_sin, interpolate_pos_embeddings_bilinear, preprocess_rgb_patches,
     save_synthetic_vision_safetensors,
+};
+pub use vision_decode::{
+    MAX_IMAGE_BYTES, MAX_IMAGE_CHARS, MAX_IMAGES, decode_inline_rgb_image,
+    validate_inline_image_uri,
 };
 pub use vision_kernels::Inkling2VisionKernels;
 pub use weights::{

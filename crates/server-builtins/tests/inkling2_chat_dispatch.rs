@@ -842,3 +842,145 @@ async fn test_should_detect_inkling2_checkpoint_from_offline_hf_cache() -> Resul
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn test_should_accept_studio_efforts_and_multimodal_images_across_all_three_protocols()
+-> Result<()> {
+    let (router, exec, _metrics, _dir) = build_router(MockMode::Normal)?;
+    // Minimal valid 1x1 PNG base64 payload (matches Studio FileReader data URLs)
+    let b64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/\
+                   x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let data_uri = format!("data:image/png;base64,{b64_png}");
+
+    // 1. OpenAI Chat: Studio `reasoning_effort = "xhigh"` + `image_url` object
+    let (status, _) = send_json(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "inkling2",
+            "reasoning_effort": "xhigh",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "image_url", "image_url": {"url": data_uri}},
+                    {"type": "text", "text": "Describe this image"}
+                ]
+            }]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // 2. OpenAI Chat: Studio `reasoning_effort = "auto"` + `enable_thinking = false` -> None
+    let (status, _) = send_json(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "inkling2",
+            "reasoning_effort": "auto",
+            "enable_thinking": false,
+            "messages": [{"role": "user", "content": "Fast answer"}]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. OpenAI Responses: Studio `reasoning.effort = "xhigh"` + `input_image` + `tools`
+    let (status, _) = send_json(
+        &router,
+        "/v1/responses",
+        json!({
+            "model": "inkling2",
+            "reasoning": {"effort": "xhigh"},
+            "tools": [{"type": "function", "name": "lookup", "description": "d", "parameters": {}}],
+            "input": [{
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_image", "image_url": data_uri},
+                    {"type": "input_text", "text": "Inspect"}
+                ]
+            }]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // 4. Anthropic Messages: Studio `thinking.type = "adaptive"` + `image` base64 block
+    let (status, _) = send_json(
+        &router,
+        "/v1/messages",
+        json!({
+            "model": "inkling2",
+            "max_tokens": 128,
+            "thinking": {"type": "adaptive", "budget_tokens": 4096},
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/png",
+                            "data": b64_png
+                        }
+                    },
+                    {"type": "text", "text": "Analyze"}
+                ]
+            }]
+        }),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // Verify recorded calls received parsed images, efforts, and tools accurately
+    {
+        let calls = exec.calls.lock().map_err(|_| anyhow::anyhow!("poisoned"))?;
+        assert_eq!(calls.len(), 4);
+        assert_eq!(calls[0].effort, ReasoningEffort::High);
+        assert_eq!(calls[0].messages[0].images.len(), 1);
+        assert_eq!(calls[0].messages[0].content, "Describe this image");
+        assert_eq!(calls[1].effort, ReasoningEffort::None);
+        assert_eq!(calls[2].effort, ReasoningEffort::High);
+        assert_eq!(calls[2].tool_count, 1);
+        assert_eq!(calls[2].messages[0].images.len(), 1);
+        assert_eq!(calls[3].effort, ReasoningEffort::High);
+        assert_eq!(calls[3].messages[0].images.len(), 1);
+    }
+
+    // 5. Security boundary rejections: remote HTTP SSRF, file://, SVG data URI, non-user image
+    for bad_url in [
+        "https://example.com/evil.png",
+        "http://169.254.169.254/latest/meta-data",
+        "file:///etc/passwd",
+        "data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=",
+    ] {
+        let (st, _) = send_json(
+            &router,
+            "/v1/chat/completions",
+            json!({
+                "model": "inkling2",
+                "messages": [{
+                    "role": "user",
+                    "content": [{"type": "image_url", "image_url": {"url": bad_url}}]
+                }]
+            }),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "must reject {bad_url}");
+    }
+    let (st_role, _) = send_json(
+        &router,
+        "/v1/chat/completions",
+        json!({
+            "model": "inkling2",
+            "messages": [{
+                "role": "assistant",
+                "content": [{"type": "image_url", "image_url": {"url": data_uri}}]
+            }]
+        }),
+    )
+    .await?;
+    assert_eq!(st_role, StatusCode::BAD_REQUEST);
+    Ok(())
+}

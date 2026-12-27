@@ -23,17 +23,29 @@ use axum::{
 use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use tensa_inkling2::{ChatMessage, ChatRole, MAX_CHAT_MESSAGES, ReasoningEffort, StreamDelta};
+use tensa_inkling2::{
+    ChatMessage, ChatRole, MAX_CHAT_MESSAGES, MAX_TOOLS, StreamDelta, ToolDefinition,
+    is_valid_tool_name,
+};
 use tokio::sync::{mpsc, watch};
 
 use super::{
     Inkling2ApiError, Inkling2AppState, Inkling2ChatInput, Inkling2RequestGuard,
     Inkling2StreamEvent,
     protocol::{
-        DEFAULT_CHAT_MAX_TOKENS, build_options, extract_text_content, keep_alive_from_headers,
-        new_id, session_from_headers, unix_timestamp,
+        DEFAULT_CHAT_MAX_TOKENS, build_options, extract_content_and_images, extract_text_content,
+        keep_alive_from_headers, new_id, parse_reasoning_effort, session_from_headers,
+        unix_timestamp,
     },
 };
+
+/// Optional `reasoning` block on OpenAI `/v1/responses` requests.
+#[derive(Debug, Deserialize)]
+pub struct ResponsesReasoning {
+    /// Reasoning effort (`auto`, `off`, `none`, `low`, `medium`, `high`, `xhigh`).
+    #[serde(default)]
+    pub effort: Option<String>,
+}
 
 /// OpenAI `/v1/responses` request subset.
 #[derive(Debug, Deserialize)]
@@ -46,6 +58,12 @@ pub struct OpenAiResponsesRequest {
     /// Optional system instructions.
     #[serde(default)]
     pub instructions: Option<String>,
+    /// Optional tool schemas.
+    #[serde(default)]
+    pub tools: Vec<Value>,
+    /// Optional reasoning configuration (`{ "effort": "..." }`).
+    #[serde(default)]
+    pub reasoning: Option<ResponsesReasoning>,
     /// Max output tokens.
     #[serde(default)]
     pub max_output_tokens: Option<usize>,
@@ -58,6 +76,53 @@ pub struct OpenAiResponsesRequest {
     /// Stream flag.
     #[serde(default)]
     pub stream: bool,
+}
+
+fn parse_responses_tools(raw: &[Value]) -> Result<Vec<ToolDefinition>, Inkling2ApiError> {
+    if raw.len() > MAX_TOOLS {
+        return Err(Inkling2ApiError::bad_request(format!(
+            "at most {MAX_TOOLS} tools supported"
+        )));
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for item in raw {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                item.get("function")
+                    .and_then(|f| f.get("name"))
+                    .and_then(Value::as_str)
+            })
+            .ok_or_else(|| Inkling2ApiError::bad_request("responses tool missing `name`"))?;
+        if !is_valid_tool_name(name) {
+            return Err(Inkling2ApiError::bad_request(format!(
+                "invalid responses tool name {name:?}"
+            )));
+        }
+        let desc = item
+            .get("description")
+            .and_then(Value::as_str)
+            .or_else(|| {
+                item.get("function")
+                    .and_then(|f| f.get("description"))
+                    .and_then(Value::as_str)
+            })
+            .unwrap_or("");
+        let params = item
+            .get("parameters")
+            .or_else(|| item.get("function").and_then(|f| f.get("parameters")))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let def: ToolDefinition = serde_json::from_value(json!({
+            "name": name,
+            "description": desc,
+            "parameters": params,
+        }))
+        .map_err(|e| Inkling2ApiError::bad_request(e.to_string()))?;
+        out.push(def);
+    }
+    Ok(out)
 }
 
 fn parse_responses_input(
@@ -86,6 +151,7 @@ fn parse_responses_input(
                     items.len()
                 )));
             }
+            let mut image_count = 0usize;
             for item in items {
                 let obj = item.as_object().ok_or_else(|| {
                     Inkling2ApiError::bad_request(
@@ -104,11 +170,16 @@ fn parse_responses_input(
                             )));
                         }
                     };
-                    let content = obj
-                        .get("content")
-                        .map(extract_text_content)
-                        .unwrap_or_default();
-                    messages.push(ChatMessage::text(role, content));
+                    let (content, images) = match obj.get("content") {
+                        Some(v) => extract_content_and_images(v, &mut image_count)?,
+                        None => (String::new(), Vec::new()),
+                    };
+                    if !images.is_empty() && role != ChatRole::User {
+                        return Err(Inkling2ApiError::bad_request(
+                            "input_image content parts are only supported on `user` messages",
+                        ));
+                    }
+                    messages.push(ChatMessage::with_images(role, content, images));
                 } else if obj.get("type").and_then(Value::as_str) == Some("function_call_output") {
                     let call_id = obj
                         .get("call_id")
@@ -146,13 +217,18 @@ pub async fn handle_responses(
     let keep_alive = keep_alive_from_headers(&headers);
     let session_id = session_from_headers(&headers);
     let messages = parse_responses_input(req.instructions.as_deref(), &req.input)?;
+    let tools = parse_responses_tools(&req.tools)?;
+    let effort = parse_reasoning_effort(
+        req.reasoning.as_ref().and_then(|r| r.effort.as_deref()),
+        None,
+    )?;
     let options = build_options(
         req.max_output_tokens,
         DEFAULT_CHAT_MAX_TOKENS,
         req.temperature,
         req.top_p,
         None,
-        ReasoningEffort::Medium,
+        effort,
         None,
         Vec::new(),
     )?;
@@ -160,7 +236,7 @@ pub async fn handle_responses(
     let input = Inkling2ChatInput {
         session_id,
         messages,
-        tools: Vec::new(),
+        tools,
         options,
         keep_alive,
     };

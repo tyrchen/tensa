@@ -17,6 +17,7 @@ use uuid::Uuid;
 use crate::{
     cache::{KvPrecision, LoopedStateCache},
     chat_helpers::{IncrementalDecoder, emit_filtered_deltas, record_delta, sample_next_token},
+    chat_multimodal::{assemble_multimodal_prompt, slice_chunk_image_spans},
     error::{Inkling2Error, Result},
     kernels::Inkling2Backend,
     model::Inkling2Model,
@@ -27,6 +28,7 @@ use crate::{
         StreamDelta, ToolCallRecord, ToolDefinition, render_chat_prompt,
     },
     requant::RequantConfig,
+    vision::Inkling2VisionTower,
 };
 
 /// Chunk size for long prefills so cancellation and SWA ring bounds stay responsive.
@@ -73,14 +75,16 @@ fn compute_prefix_hash(tokens: &[u32], effort: ReasoningEffort, canonical_tools:
     *h.finalize().as_bytes()
 }
 
-/// Complete Inkling-2 chat & completion engine combining weights, tokenizer, paged/ring KV +
-/// SConv cache, prefix snapshot cache, and channel decoding.
+/// Complete Inkling-2 chat & completion engine combining weights, optional multimodal vision
+/// tower, optional native MTP head, tokenizer, paged/ring KV + SConv cache, prefix snapshot
+/// cache, and channel decoding.
 #[derive(Debug)]
 pub struct Inkling2ChatModel<B: Backend> {
     model: Inkling2Model<B>,
     tokenizer: Arc<Tokenizer>,
     cache: LoopedStateCache<B>,
     mtp: Option<Inkling2MtpHead<B>>,
+    vision: Option<Inkling2VisionTower<B>>,
     prefix_cache: Option<PrefixCacheState>,
     eos_token_ids: Vec<u32>,
     ctrl_text_token_ids: Vec<u32>,
@@ -99,16 +103,17 @@ impl<B: Inkling2Backend> Inkling2ChatModel<B> {
         max_context: usize,
         precision: KvPrecision,
     ) -> Result<Self> {
-        Self::load_with_options(dev, dir, max_context, precision, None, true)
+        Self::load_with_full_options(dev, dir, max_context, precision, None, true, true)
     }
 
     /// Loads an `Inkling-2` checkpoint with explicit optional on-the-fly [`RequantConfig`] and
-    /// native 3-layer MTP speculative decoding (`mtp.safetensors`) toggle.
+    /// native 3-layer MTP speculative decoding (`mtp.safetensors`) toggle (vision enabled by
+    /// default when `vision_config` and `model.visual.*` weights exist).
     ///
     /// # Errors
     ///
-    /// Propagates model loading, requantization, MTP loading, tokenizer loading, or GPU allocation
-    /// errors.
+    /// Propagates model loading, requantization, MTP/vision loading, tokenizer loading, or GPU
+    /// allocation errors.
     pub fn load_with_options(
         dev: Arc<B>,
         dir: &Path,
@@ -116,6 +121,25 @@ impl<B: Inkling2Backend> Inkling2ChatModel<B> {
         precision: KvPrecision,
         requant: Option<RequantConfig>,
         enable_mtp: bool,
+    ) -> Result<Self> {
+        Self::load_with_full_options(dev, dir, max_context, precision, requant, enable_mtp, true)
+    }
+
+    /// Loads an `Inkling-2` checkpoint with explicit toggles for MoE requantization, native MTP
+    /// speculative decoding, and the multimodal `model.visual.*` ViT vision tower.
+    ///
+    /// # Errors
+    ///
+    /// Propagates model loading, requantization, MTP/vision loading, tokenizer loading, or GPU
+    /// allocation errors.
+    pub fn load_with_full_options(
+        dev: Arc<B>,
+        dir: &Path,
+        max_context: usize,
+        precision: KvPrecision,
+        requant: Option<RequantConfig>,
+        enable_mtp: bool,
+        enable_vision: bool,
     ) -> Result<Self> {
         let model = match requant {
             Some(rcfg) => Inkling2Model::load_requantized(Arc::clone(&dev), dir, rcfg)?,
@@ -134,12 +158,32 @@ impl<B: Inkling2Backend> Inkling2ChatModel<B> {
         } else {
             None
         };
+        let vision = if enable_vision
+            && let Some(ref vcfg) = model.config().vision_config
+            && let Ok(repo) = tensa_core::SafetensorsRepo::open(dir)
+            && (repo
+                .meta("model.visual.backbone.embeddings.patch_embedding.weight")
+                .is_some()
+                || repo
+                    .meta("visual.backbone.embeddings.patch_embedding.weight")
+                    .is_some())
+        {
+            Some(Inkling2VisionTower::load_from_dir(
+                Arc::clone(&dev),
+                dir,
+                &model.config().text_config,
+                vcfg,
+            )?)
+        } else {
+            None
+        };
         let tok_path = dir.join("tokenizer.json");
         let tokenizer = Tokenizer::from_file(&tok_path).map_err(|e| {
             Inkling2Error::Tokenizer(format!("failed to load {}: {e}", tok_path.display()))
         })?;
         let mut chat = Self::from_parts(model, tokenizer, max_context, precision)?;
         chat.mtp = mtp;
+        chat.vision = vision;
         Ok(chat)
     }
 }
@@ -179,6 +223,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
             tokenizer: Arc::new(tokenizer),
             cache,
             mtp: None,
+            vision: None,
             prefix_cache: None,
             eos_token_ids,
             ctrl_text_token_ids,
@@ -192,11 +237,25 @@ impl<B: Backend> Inkling2ChatModel<B> {
         self
     }
 
+    /// Attaches a pre-loaded multimodal [`Inkling2VisionTower`] for inline image chat turns.
+    #[must_use]
+    pub fn with_vision(mut self, vision: Inkling2VisionTower<B>) -> Self {
+        self.vision = Some(vision);
+        self
+    }
+
     /// Returns `true` when native 3-layer MTP speculative decoding is attached.
     #[inline]
     #[must_use]
     pub const fn has_mtp(&self) -> bool {
         self.mtp.is_some()
+    }
+
+    /// Returns `true` when the multimodal ViT vision tower is attached.
+    #[inline]
+    #[must_use]
+    pub const fn has_vision(&self) -> bool {
+        self.vision.is_some()
     }
 
     /// Reference to the underlying GPU model.
@@ -213,12 +272,17 @@ impl<B: Backend> Inkling2ChatModel<B> {
         Arc::clone(&self.tokenizer)
     }
 
-    /// Total GPU-resident bytes (weights + optional MTP head + active KV/SConv pools).
+    /// Total GPU-resident bytes (weights + optional MTP + optional vision tower + KV/SConv pools).
     #[must_use]
     pub fn resident_bytes(&self) -> u64 {
         self.model
             .resident_weight_bytes()
             .saturating_add(self.mtp.as_ref().map_or(0, Inkling2MtpHead::resident_bytes))
+            .saturating_add(
+                self.vision
+                    .as_ref()
+                    .map_or(0, Inkling2VisionTower::resident_bytes),
+            )
             .saturating_add(self.cache.memory_bytes())
     }
 
@@ -262,6 +326,10 @@ impl<B: Backend> Inkling2ChatModel<B> {
             opts.reasoning_effort
         };
         let (prompt, canonical_tools) = render_chat_prompt(messages, tools, effective_effort)?;
+        let raw_images: Vec<&str> = messages
+            .iter()
+            .flat_map(|m| m.images.iter().map(String::as_str))
+            .collect();
         let initial_channel = if effective_effort == ReasoningEffort::None {
             ParserChannel::Text
         } else {
@@ -270,6 +338,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
         self.generate_prompt_inner(
             session_id,
             &prompt,
+            &raw_images,
             &canonical_tools,
             effective_effort,
             initial_channel,
@@ -304,6 +373,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
         self.generate_prompt_inner(
             session_id,
             prompt,
+            &[],
             "",
             ReasoningEffort::None,
             ParserChannel::Text,
@@ -318,6 +388,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
         &mut self,
         session_id: SessionId,
         prompt: &str,
+        raw_images: &[&str],
         canonical_tools: &str,
         effective_effort: ReasoningEffort,
         initial_channel: ParserChannel,
@@ -331,11 +402,29 @@ impl<B: Backend> Inkling2ChatModel<B> {
         if cancel.load(Ordering::Acquire) {
             return Err(Inkling2Error::Cancelled);
         }
-        let encoding = self
-            .tokenizer
-            .encode(prompt, false)
-            .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
-        let prompt_ids: Vec<u32> = encoding.get_ids().to_vec();
+        let has_images = !raw_images.is_empty();
+        let (prompt_ids, image_spans) = if has_images {
+            let Some(ref vision) = self.vision else {
+                return Err(Inkling2Error::InvalidArgs(
+                    "multimodal image inputs require a loaded Inkling-2 vision tower".to_owned(),
+                ));
+            };
+            assemble_multimodal_prompt(
+                prompt,
+                raw_images,
+                vision,
+                &self.tokenizer,
+                self.model.config().image_token_id,
+                self.model.config().text_config.vocab_size,
+                cancel,
+            )?
+        } else {
+            let encoding = self
+                .tokenizer
+                .encode(prompt, false)
+                .map_err(|e| Inkling2Error::Tokenizer(e.to_string()))?;
+            (encoding.get_ids().to_vec(), Vec::new())
+        };
         if prompt_ids.is_empty() {
             return Err(Inkling2Error::InvalidArgs(
                 "encoded prompt produced zero tokens".to_owned(),
@@ -349,11 +438,11 @@ impl<B: Backend> Inkling2ChatModel<B> {
             )));
         }
 
-        // Prefix cache check: ONLY reuse when same SessionId, exact prefix token + metadata hash,
-        // AND the SConv + SWA-ring-safe snapshot rollback succeeds! Otherwise reset cleanly.
+        // Prefix cache check: ONLY reuse for text-only turns when same SessionId, exact prefix
+        // token + metadata hash, AND the SConv + SWA-ring-safe snapshot rollback succeeds.
         let mut prefix_cache_hit = false;
         let mut prefill_start = 0usize;
-        if let Some(ref entry) = self.prefix_cache {
+        if !has_images && let Some(ref entry) = self.prefix_cache {
             let cached_len = entry.prefix_tokens.len();
             if entry.session_id == session_id
                 && entry.has_sconv_snapshot
@@ -395,6 +484,7 @@ impl<B: Backend> Inkling2ChatModel<B> {
             Vec::new()
         };
 
+        let hidden_size = self.model.config().text_config.hidden_size;
         let mut last_logits = Vec::new();
         let mut last_taps = Vec::new();
         let mut pos = prefill_start;
@@ -413,13 +503,19 @@ impl<B: Backend> Inkling2ChatModel<B> {
             } else {
                 &[]
             };
-            let out = match self.model.forward_tokens_with_taps(
-                chunk,
-                &mut self.cache,
-                false,
-                true,
-                chunk_taps,
-            ) {
+            let chunk_spans = slice_chunk_image_spans(&image_spans, hidden_size, pos, chunk_end);
+            let out = match if chunk_spans.is_empty() {
+                self.model
+                    .forward_tokens_with_taps(chunk, &mut self.cache, false, true, chunk_taps)
+            } else {
+                self.model.forward_multimodal_with_taps(
+                    chunk,
+                    &chunk_spans,
+                    &mut self.cache,
+                    true,
+                    chunk_taps,
+                )
+            } {
                 Ok(out) => out,
                 Err(err) => {
                     self.prefix_cache = None;
@@ -432,9 +528,9 @@ impl<B: Backend> Inkling2ChatModel<B> {
         }
 
         // Snapshot exact KV length + 48x4 SConv rolling state at end of prompt for future turns.
-        // Note: MTP speculative decoding reuses the cache's single checkpoint slot per verify step,
-        // so prefix caching is cleared whenever MTP speculative decode executes.
-        if !use_mtp
+        // Multimodal prompts and MTP verify passes clear the text-only prefix cache.
+        if !has_images
+            && !use_mtp
             && self
                 .cache
                 .snapshot(self.model.device().as_ref(), self.model.kernels())

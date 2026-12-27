@@ -170,6 +170,9 @@ struct ServeArgs {
     /// present.
     #[arg(long)]
     inkling2_no_mtp: bool,
+    /// Disable Inkling-2 multimodal vision tower loading (text-only mode, saves vision VRAM).
+    #[arg(long)]
+    inkling2_no_vision: bool,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,

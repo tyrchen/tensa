@@ -21,6 +21,9 @@ pub struct Inkling2Config {
     /// End-of-sequence token ID (`200006` for Inkling-2-Mini / Neutrino-2).
     #[serde(default = "default_eos_token_id")]
     pub eos_token_id: u32,
+    /// Multimodal image placeholder token ID (`200054` in official Inkling-2-Mini).
+    #[serde(default = "default_image_token_id")]
+    pub image_token_id: u32,
     /// Core looped text backbone hyperparameters.
     pub text_config: Inkling2TextConfig,
     /// Optional native 3-layer MTP speculative head configuration.
@@ -706,6 +709,9 @@ fn default_model_type() -> String {
 const fn default_eos_token_id() -> u32 {
     200_006
 }
+const fn default_image_token_id() -> u32 {
+    200_054
+}
 const fn default_max_len() -> usize {
     1_048_576
 }
@@ -766,6 +772,7 @@ mod tests {
         Inkling2Config {
             model_type: "inkling2_loop".to_owned(),
             eos_token_id: 200_006,
+            image_token_id: 200_054,
             text_config: Inkling2TextConfig {
                 hidden_size: 2304,
                 num_hidden_layers: 24,

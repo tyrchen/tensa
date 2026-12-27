@@ -1102,4 +1102,97 @@ mod phase5_metal_tests {
         assert!(linear_calls.load(Ordering::Relaxed) > 40);
         assert_eq!(lm_head_calls.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    fn test_should_run_end_to_end_multimodal_chat_with_inline_png_and_reject_without_vision() {
+        use std::sync::atomic::AtomicBool;
+
+        use tensa_inkling2::{
+            ChatMessage, ChatRole, GenerationOptions, Inkling2ChatModel, Inkling2Tokenizer,
+            KvPrecision, ReasoningEffort, SessionId,
+        };
+
+        let dev = Arc::new(MetalContext::new().expect("MetalContext::new"));
+        let tc = synthetic_text_config();
+        let vcfg = synthetic_vision_config(&tc, false);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        write_synthetic_text_checkpoint(tmp.path(), &tc, 555);
+        let vis_path = tmp.path().join("vision.safetensors");
+        save_synthetic_vision_safetensors(&vis_path, &tc, &vcfg, 88).expect("save vision");
+
+        // Build a tiny deterministic WordLevel tokenizer whose vocab fits inside tc.vocab_size
+        let tok_json = serde_json::json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": [],
+            "normalizer": null,
+            "pre_tokenizer": { "type": "Whitespace" },
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "WordLevel",
+                "vocab": {
+                    "<unk>": 0,
+                    "Describe": 1,
+                    "this": 2,
+                    "image": 3,
+                    "hello": 4
+                },
+                "unk_token": "<unk>"
+            }
+        });
+        let tok_bytes = serde_json::to_vec(&tok_json).expect("tok json");
+        let tok_no_vis = Inkling2Tokenizer::from_bytes(&tok_bytes).expect("tok");
+        let tok_vis = Inkling2Tokenizer::from_bytes(&tok_bytes).expect("tok");
+
+        let model_no_vis =
+            Inkling2Model::load_official(Arc::clone(&dev), tmp.path()).expect("load model");
+        let mut chat_no_vis =
+            Inkling2ChatModel::from_parts(model_no_vis, tok_no_vis, 64, KvPrecision::Bf16)
+                .expect("chat_no_vis");
+        assert!(!chat_no_vis.has_vision());
+
+        let b64_png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/\
+                       x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+        let img_uri = format!("data:image/png;base64,{b64_png}");
+        let msgs = vec![ChatMessage::with_images(
+            ChatRole::User,
+            "Describe this image",
+            vec![img_uri],
+        )];
+        let mut opts = GenerationOptions::default();
+        opts.max_tokens = 4;
+        opts.temperature = 0.0;
+        opts.reasoning_effort = ReasoningEffort::None;
+        let cancel = AtomicBool::new(false);
+
+        // Without vision tower attached, multimodal chat must return a clear InvalidArgs error
+        assert!(
+            chat_no_vis
+                .generate_chat(SessionId::new(), &msgs, &[], &opts, &cancel, |_| {})
+                .is_err()
+        );
+
+        // With vision tower attached, inline base64 PNG decodes, encodes via GPU ViT, bypasses
+        // embed_norm, and generates finite tokens cleanly
+        let model_vis =
+            Inkling2Model::load_official(Arc::clone(&dev), tmp.path()).expect("load model vis");
+        let tower = Inkling2VisionTower::load_from_file(Arc::clone(&dev), &vis_path, &tc, &vcfg)
+            .expect("load vision");
+        let mut chat_vis = Inkling2ChatModel::from_parts(model_vis, tok_vis, 64, KvPrecision::Bf16)
+            .expect("chat_vis")
+            .with_vision(tower);
+        assert!(chat_vis.has_vision());
+
+        let res = chat_vis
+            .generate_chat(SessionId::new(), &msgs, &[], &opts, &cancel, |_| {})
+            .expect("multimodal chat generation");
+        assert!(
+            res.prompt_tokens > 4,
+            "image tokens must expand prompt_tokens"
+        );
+        assert!(res.completion_tokens <= 4);
+        assert!(!res.prefix_cache_hit);
+    }
 }

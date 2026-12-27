@@ -35,6 +35,7 @@ use super::{
     protocol::{
         DEFAULT_CHAT_MAX_TOKENS, StopSpec, build_options, extract_text_content,
         keep_alive_from_headers, new_id, parse_stop_spec, session_from_headers,
+        validate_and_count_image,
     },
 };
 
@@ -140,9 +141,10 @@ fn convert_anthropic_input(
             out_msgs.push(ChatMessage::text(ChatRole::System, sys_txt));
         }
     }
+    let mut image_count = 0usize;
     for m in messages {
         match m.role.as_str() {
-            "user" => push_anthropic_user_message(&m.content, &mut out_msgs)?,
+            "user" => push_anthropic_user_message(&m.content, &mut image_count, &mut out_msgs)?,
             "assistant" => push_anthropic_assistant_message(&m.content, &mut out_msgs)?,
             other => {
                 return Err(Inkling2ApiError::bad_request(format!(
@@ -172,6 +174,7 @@ fn convert_anthropic_input(
 
 fn push_anthropic_user_message(
     content: &Value,
+    image_count: &mut usize,
     out: &mut Vec<ChatMessage>,
 ) -> Result<(), Inkling2ApiError> {
     let Some(blocks) = content.as_array() else {
@@ -182,6 +185,7 @@ fn push_anthropic_user_message(
         return Ok(());
     };
     let mut text_buf = String::new();
+    let mut images_buf = Vec::new();
     for block in blocks {
         let kind = block.get("type").and_then(Value::as_str).unwrap_or("text");
         match kind {
@@ -190,11 +194,37 @@ fn push_anthropic_user_message(
                     text_buf.push_str(t);
                 }
             }
+            "image" => {
+                let source = block
+                    .get("source")
+                    .and_then(Value::as_object)
+                    .ok_or_else(|| {
+                        Inkling2ApiError::bad_request("Anthropic image block missing `source`")
+                    })?;
+                let src_type = source.get("type").and_then(Value::as_str).unwrap_or("");
+                if src_type != "base64" {
+                    return Err(Inkling2ApiError::bad_request(
+                        "only `base64` Anthropic image sources are supported",
+                    ));
+                }
+                let media_type = source
+                    .get("media_type")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        Inkling2ApiError::bad_request("Anthropic image source missing `media_type`")
+                    })?;
+                let data = source.get("data").and_then(Value::as_str).ok_or_else(|| {
+                    Inkling2ApiError::bad_request("Anthropic image source missing `data`")
+                })?;
+                let uri = format!("data:{media_type};base64,{data}");
+                images_buf.push(validate_and_count_image(&uri, image_count)?);
+            }
             "tool_result" => {
-                if !text_buf.is_empty() {
-                    out.push(ChatMessage::text(
+                if !text_buf.is_empty() || !images_buf.is_empty() {
+                    out.push(ChatMessage::with_images(
                         ChatRole::User,
                         std::mem::take(&mut text_buf),
+                        std::mem::take(&mut images_buf),
                     ));
                 }
                 let call_id = block
@@ -216,8 +246,12 @@ fn push_anthropic_user_message(
             }
         }
     }
-    if !text_buf.is_empty() || blocks.is_empty() {
-        out.push(ChatMessage::text(ChatRole::User, text_buf));
+    if !text_buf.is_empty() || !images_buf.is_empty() || blocks.is_empty() {
+        out.push(ChatMessage::with_images(
+            ChatRole::User,
+            text_buf,
+            images_buf,
+        ));
     }
     Ok(())
 }
@@ -289,7 +323,10 @@ fn parse_anthropic_thinking(
     match cfg {
         None => Ok((ReasoningEffort::Medium, None)),
         Some(c) if c.kind.eq_ignore_ascii_case("disabled") => Ok((ReasoningEffort::None, Some(0))),
-        Some(c) if c.kind.eq_ignore_ascii_case("enabled") => {
+        Some(c)
+            if c.kind.eq_ignore_ascii_case("enabled")
+                || c.kind.eq_ignore_ascii_case("adaptive") =>
+        {
             let effort = if c.budget_tokens == Some(0) {
                 ReasoningEffort::None
             } else {
@@ -298,7 +335,7 @@ fn parse_anthropic_thinking(
             Ok((effort, c.budget_tokens))
         }
         Some(c) => Err(Inkling2ApiError::bad_request(format!(
-            "invalid Anthropic thinking.type {:?} (expected `enabled` or `disabled`)",
+            "invalid Anthropic thinking.type {:?} (expected `enabled`, `adaptive`, or `disabled`)",
             c.kind
         ))),
     }

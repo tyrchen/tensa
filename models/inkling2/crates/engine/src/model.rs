@@ -257,10 +257,6 @@ impl<B: Backend> Inkling2Model<B> {
     /// Runs a full 48-logical-layer forward pass and computes `lm_head` + `softcap` only for the
     /// final token (`num_tokens == 1`), avoiding `[T, vocab_size]` Host allocation on long
     /// prefills.
-    ///
-    /// # Errors
-    ///
-    /// Same validation and GPU error semantics as [`Self::forward_tokens`].
     pub fn forward_tokens_last_logits(
         &self,
         token_ids: &[u32],
@@ -277,12 +273,7 @@ impl<B: Backend> Inkling2Model<B> {
     }
 
     /// Runs a full 48-logical-layer forward pass while capturing the final token's FP32 hidden
-    /// state at each 1-indexed visit step in `tap_visit_ids` (e.g. `[5, 23, 41, 48]`) inside the
-    /// single GPU command batch with zero extra host syncs (`clade:PLAN-121` Phase 4.1).
-    ///
-    /// # Errors
-    ///
-    /// Same validation and GPU error semantics as [`Self::forward_tokens`].
+    /// state at each 1-indexed visit step in `tap_visit_ids` with zero extra host syncs.
     pub fn forward_tokens_with_taps(
         &self,
         token_ids: &[u32],
@@ -291,25 +282,16 @@ impl<B: Backend> Inkling2Model<B> {
         last_logits_only: bool,
         tap_visit_ids: &[usize],
     ) -> Result<ForwardOutput> {
-        self.forward_inner(
-            ForwardInput::Tokens(token_ids),
-            cache,
-            capture_visits,
-            last_logits_only,
-            tap_visit_ids,
-        )
+        let inp = ForwardInput::Tokens(token_ids);
+        self.forward_inner(inp, cache, capture_visits, last_logits_only, tap_visit_ids)
     }
 
     /// Computes normed text token embeddings (`[token_ids.len(), hidden_size]` raw BF16 bits)
     /// through `NormedEmbedding` (`embed + embed_norm`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Inkling2Error::InvalidArgs`] on empty/out-of-range tokens, or GPU errors.
     pub fn embed_text_tokens_bf16(&self, token_ids: &[u32]) -> Result<Vec<u16>> {
         if token_ids.is_empty() {
             return Err(Inkling2Error::InvalidArgs(
-                "token_ids must be non-empty".to_owned(),
+                "token_ids must be non-empty".into(),
             ));
         }
         let tc = &self.cfg.text_config;
@@ -344,10 +326,6 @@ impl<B: Backend> Inkling2Model<B> {
 
     /// Runs a full 48-logical-layer forward pass directly from pre-assembled `[num_tokens,
     /// hidden_size]` BF16 input embeddings, **bypassing `embed_norm`** (`clade:RES-289#s7`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Inkling2Error::InvalidArgs`] on shape/capacity mismatch or propagates GPU errors.
     pub fn forward_inputs_embeds(
         &self,
         embeds_bf16: &[u16],
@@ -355,25 +333,16 @@ impl<B: Backend> Inkling2Model<B> {
         cache: &mut LoopedStateCache<B>,
         last_logits_only: bool,
     ) -> Result<ForwardOutput> {
-        self.forward_inner(
-            ForwardInput::EmbedsBf16 {
-                embeds: embeds_bf16,
-                num_tokens,
-            },
-            cache,
-            false,
-            last_logits_only,
-            &[],
-        )
+        let inp = ForwardInput::EmbedsBf16 {
+            embeds: embeds_bf16,
+            num_tokens,
+        };
+        self.forward_inner(inp, cache, false, last_logits_only, &[])
     }
 
     /// Runs multimodal prefill over `token_ids` with image embeddings scattered at `image_spans`
     /// (`(start_token_idx, &[f32])`): text positions pass through `embed_norm`, while image spans
     /// bypass `embed_norm` directly (`clade:RES-289#s7`, `clade:DES-525` §5.1).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Inkling2Error::InvalidArgs`] on invalid spans/tokens/capacity or GPU errors.
     pub fn forward_multimodal(
         &self,
         token_ids: &[u32],
@@ -381,14 +350,22 @@ impl<B: Backend> Inkling2Model<B> {
         cache: &mut LoopedStateCache<B>,
         last_logits_only: bool,
     ) -> Result<ForwardOutput> {
+        self.forward_multimodal_with_taps(token_ids, image_spans, cache, last_logits_only, &[])
+    }
+
+    /// Runs multimodal prefill like [`Self::forward_multimodal`] while capturing optional
+    /// last-token MTP tap hidden states at 1-indexed `tap_visit_ids`.
+    pub fn forward_multimodal_with_taps(
+        &self,
+        token_ids: &[u32],
+        image_spans: &[(usize, &[f32])],
+        cache: &mut LoopedStateCache<B>,
+        last_logits_only: bool,
+        tap_visit_ids: &[usize],
+    ) -> Result<ForwardOutput> {
         if image_spans.is_empty() {
-            return self.forward_inner(
-                ForwardInput::Tokens(token_ids),
-                cache,
-                false,
-                last_logits_only,
-                &[],
-            );
+            let inp = ForwardInput::Tokens(token_ids);
+            return self.forward_inner(inp, cache, false, last_logits_only, tap_visit_ids);
         }
         let mut embeds = self.embed_text_tokens_bf16(token_ids)?;
         scatter_image_embeds_bf16(
@@ -397,7 +374,11 @@ impl<B: Backend> Inkling2Model<B> {
             self.cfg.text_config.hidden_size,
             image_spans,
         )?;
-        self.forward_inputs_embeds(&embeds, token_ids.len(), cache, last_logits_only)
+        let inp = ForwardInput::EmbedsBf16 {
+            embeds: &embeds,
+            num_tokens: token_ids.len(),
+        };
+        self.forward_inner(inp, cache, false, last_logits_only, tap_visit_ids)
     }
 
     fn forward_inner(

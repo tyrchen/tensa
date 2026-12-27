@@ -33,6 +33,8 @@ pub const CTRL_TEXT: &str = "<|content_text|>";
 pub const CTRL_TOOL_CALL: &str = "<|content_invoke_tool_json|>";
 /// Inkling-2 tool execution result channel marker.
 pub const CTRL_TOOL_RESULT: &str = "<|content_tool_result|>";
+/// Inkling-2 multimodal image placeholder marker (expanded to `num_img_toks` vision embeddings).
+pub const CTRL_IMAGE: &str = "<|image|>";
 
 const RESERVED_CONTROLS: &[&str] = &[
     CTRL_IM_START,
@@ -41,6 +43,7 @@ const RESERVED_CONTROLS: &[&str] = &[
     CTRL_TEXT,
     CTRL_TOOL_CALL,
     CTRL_TOOL_RESULT,
+    CTRL_IMAGE,
 ];
 
 /// Reasoning effort level controlling default `thinking_budget` and prompt priming.
@@ -153,6 +156,9 @@ pub struct ChatMessage {
     /// Optional tool call ID for `ChatRole::Tool` results.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// Optional inline base64 / `data:image/...;base64,...` images attached to this turn.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
 }
 
 impl ChatMessage {
@@ -165,6 +171,20 @@ impl ChatMessage {
             thinking: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            images: Vec::new(),
+        }
+    }
+
+    /// Convenience constructor for a multimodal message carrying text and inline images.
+    #[must_use]
+    pub fn with_images(role: ChatRole, content: impl Into<String>, images: Vec<String>) -> Self {
+        Self {
+            role,
+            content: content.into(),
+            thinking: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            images,
         }
     }
 }
@@ -405,6 +425,14 @@ pub fn render_chat_prompt(
         }
     }
 
+    let total_images: usize = messages.iter().map(|m| m.images.len()).sum();
+    if total_images > crate::vision_decode::MAX_IMAGES {
+        return Err(Inkling2Error::InvalidArgs(format!(
+            "total attached images {total_images} exceeds limit {}",
+            crate::vision_decode::MAX_IMAGES
+        )));
+    }
+
     let canonical_tools = if tools.is_empty() {
         String::new()
     } else {
@@ -444,9 +472,14 @@ pub fn render_chat_prompt(
             }
             prompt.push_str(&sanitize_control_tokens(&msg.content));
         } else {
-            if !msg.content.is_empty() {
+            if !msg.images.is_empty() || !msg.content.is_empty() {
                 prompt.push_str(CTRL_TEXT);
-                prompt.push_str(&sanitize_control_tokens(&msg.content));
+                for _ in &msg.images {
+                    prompt.push_str(CTRL_IMAGE);
+                }
+                if !msg.content.is_empty() {
+                    prompt.push_str(&sanitize_control_tokens(&msg.content));
+                }
             }
             for tc in &msg.tool_calls {
                 prompt.push_str(CTRL_TOOL_CALL);

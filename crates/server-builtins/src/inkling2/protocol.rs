@@ -24,9 +24,9 @@ use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tensa_inkling2::{
-    ChatMessage, ChatRole, FinishReason, GenerationOptions, MAX_CHAT_MESSAGES, MAX_STOP_BYTES,
-    MAX_STOP_SEQUENCES, MAX_TOOLS, ReasoningEffort, SessionId, StreamDelta, ToolCallRecord,
-    ToolDefinition, is_valid_tool_name,
+    ChatMessage, ChatRole, FinishReason, GenerationOptions, MAX_CHAT_MESSAGES, MAX_IMAGES,
+    MAX_STOP_BYTES, MAX_STOP_SEQUENCES, MAX_TOOLS, ReasoningEffort, SessionId, StreamDelta,
+    ToolCallRecord, ToolDefinition, is_valid_tool_name, validate_inline_image_uri,
 };
 use tensa_server::routes::parse_keep_alive_header;
 use tokio::sync::{mpsc, watch};
@@ -101,17 +101,43 @@ pub(super) fn parse_stop_spec(spec: Option<StopSpec>) -> Result<Vec<String>, Ink
     Ok(stops)
 }
 
-fn parse_reasoning_effort(raw: Option<&str>) -> Result<ReasoningEffort, Inkling2ApiError> {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        None => Ok(ReasoningEffort::Medium),
-        Some("none" | "off" | "disabled") => Ok(ReasoningEffort::None),
-        Some("low") => Ok(ReasoningEffort::Low),
-        Some("medium") => Ok(ReasoningEffort::Medium),
-        Some("high") => Ok(ReasoningEffort::High),
-        Some(other) => Err(Inkling2ApiError::bad_request(format!(
-            "invalid reasoning_effort `{other}` (expected none, low, medium, or high)"
-        ))),
+pub(super) fn parse_reasoning_effort(
+    raw: Option<&str>,
+    enable_thinking: Option<bool>,
+) -> Result<ReasoningEffort, Inkling2ApiError> {
+    if enable_thinking == Some(false) {
+        return Ok(ReasoningEffort::None);
     }
+    let parsed = match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        None | Some("auto" | "medium") => ReasoningEffort::Medium,
+        Some("none" | "off" | "disabled") => ReasoningEffort::None,
+        Some("low") => ReasoningEffort::Low,
+        Some("high" | "xhigh" | "on" | "enabled") => ReasoningEffort::High,
+        Some(other) => {
+            return Err(Inkling2ApiError::bad_request(format!(
+                "invalid reasoning_effort `{other}` (expected auto, off, none, low, medium, high, \
+                 or xhigh)"
+            )));
+        }
+    };
+    if enable_thinking == Some(true) && parsed == ReasoningEffort::None {
+        return Ok(ReasoningEffort::Medium);
+    }
+    Ok(parsed)
+}
+
+pub(super) fn validate_and_count_image(
+    raw: &str,
+    image_count: &mut usize,
+) -> Result<String, Inkling2ApiError> {
+    validate_inline_image_uri(raw).map_err(|e| Inkling2ApiError::bad_request(e.to_string()))?;
+    *image_count = image_count.saturating_add(1);
+    if *image_count > MAX_IMAGES {
+        return Err(Inkling2ApiError::bad_request(format!(
+            "at most {MAX_IMAGES} images are accepted per request"
+        )));
+    }
+    Ok(raw.trim().to_owned())
 }
 
 fn openai_finish_reason(reason: FinishReason) -> &'static str {
@@ -138,6 +164,45 @@ pub(super) fn extract_text_content(val: &Value) -> String {
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+pub(super) fn extract_content_and_images(
+    val: &Value,
+    image_count: &mut usize,
+) -> Result<(String, Vec<String>), Inkling2ApiError> {
+    let Some(parts) = val.as_array() else {
+        return Ok((extract_text_content(val), Vec::new()));
+    };
+    let mut text = String::new();
+    let mut images = Vec::new();
+    for p in parts {
+        let kind = p.get("type").and_then(Value::as_str).unwrap_or("text");
+        match kind {
+            "text" | "input_text" | "output_text" => {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+            "image_url" | "input_image" => {
+                let raw_url = p
+                    .get("image_url")
+                    .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
+                    .or_else(|| p.get("url").and_then(Value::as_str))
+                    .ok_or_else(|| {
+                        Inkling2ApiError::bad_request(format!(
+                            "`{kind}` content part missing `image_url`"
+                        ))
+                    })?;
+                images.push(validate_and_count_image(raw_url, image_count)?);
+            }
+            _ => {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    text.push_str(t);
+                }
+            }
+        }
+    }
+    Ok((text, images))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -213,9 +278,12 @@ pub struct OpenAiChatRequest {
     /// Top-K cutoff.
     #[serde(default)]
     pub top_k: Option<usize>,
-    /// Reasoning effort (`none`, `low`, `medium`, `high`).
+    /// Reasoning effort (`auto`, `off`, `none`, `low`, `medium`, `high`, `xhigh`).
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    /// Optional explicit boolean thinking toggle (compatible with Studio / Gemma 4 / Qwen 4).
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
     /// Optional explicit thinking token budget override.
     #[serde(default)]
     pub thinking_budget: Option<usize>,
@@ -297,6 +365,7 @@ fn convert_openai_messages(raw: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, In
         )));
     }
     let mut out = Vec::with_capacity(raw.len());
+    let mut image_count = 0usize;
     for m in raw {
         let role = match m.role.as_str() {
             "system" | "developer" => ChatRole::System,
@@ -317,7 +386,13 @@ fn convert_openai_messages(raw: &[OpenAiMessage]) -> Result<Vec<ChatMessage>, In
                 "invalid tool message name {name:?}"
             )));
         }
-        let mut msg = ChatMessage::text(role, extract_text_content(&m.content));
+        let (text, images) = extract_content_and_images(&m.content, &mut image_count)?;
+        if !images.is_empty() && role != ChatRole::User {
+            return Err(Inkling2ApiError::bad_request(
+                "image content parts are only supported on `user` messages",
+            ));
+        }
+        let mut msg = ChatMessage::with_images(role, text, images);
         msg.thinking = m.reasoning_content.clone();
         msg.tool_call_id = m.tool_call_id.clone();
         for tc in &m.tool_calls {
@@ -380,7 +455,7 @@ pub async fn handle_chat_completions(
     }
     let keep_alive = keep_alive_from_headers(&headers);
     let session_id = session_from_headers(&headers);
-    let effort = parse_reasoning_effort(req.reasoning_effort.as_deref())?;
+    let effort = parse_reasoning_effort(req.reasoning_effort.as_deref(), req.enable_thinking)?;
     let stops = parse_stop_spec(req.stop)?;
     let messages = convert_openai_messages(&req.messages)?;
     let tools = convert_openai_tools(&req.tools)?;

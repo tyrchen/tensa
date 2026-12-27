@@ -100,6 +100,7 @@ pub async fn resolve_serve_models(args: &ServeArgs) -> Result<Vec<ModelSpec>> {
                 .max_context(args.inkling2_max_context)
                 .requant(args.inkling2_requant.parse().map_err(anyhow::Error::msg)?)
                 .mtp(!args.inkling2_no_mtp)
+                .vision(!args.inkling2_no_vision)
                 .into(),
         );
     }

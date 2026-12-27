@@ -43,8 +43,8 @@ use tensa_runtime::{
 use tensa_server::{ShutdownSignal, chat_metrics::ChatCounters};
 use tokio::sync::{Semaphore, mpsc};
 
-/// Default maximum HTTP request body size for Inkling-2 chat requests (16 MiB).
-pub const DEFAULT_INKLING2_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Default maximum HTTP request body size for Inkling-2 multimodal chat requests (64 MiB).
+pub const DEFAULT_INKLING2_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 /// Default maximum context length when not explicitly configured.
 pub const DEFAULT_INKLING2_MAX_CONTEXT: usize = 32_768;
 
@@ -321,11 +321,13 @@ pub struct Inkling2ModelLoader {
     kv_precision: KvPrecision,
     requant: Option<RequantConfig>,
     enable_mtp: bool,
+    enable_vision: bool,
     metrics: Arc<Inkling2Metrics>,
 }
 
 impl Inkling2ModelLoader {
-    /// Creates a new on-demand Inkling-2 loader (official weights, native MTP enabled if present).
+    /// Creates a new on-demand Inkling-2 loader (official weights, native MTP & vision enabled if
+    /// present).
     #[must_use]
     pub fn new(
         backend: Arc<tensa::DefaultBackend>,
@@ -341,6 +343,7 @@ impl Inkling2ModelLoader {
             kv_precision,
             requant: None,
             enable_mtp: true,
+            enable_vision: true,
             metrics,
         }
     }
@@ -350,6 +353,13 @@ impl Inkling2ModelLoader {
     pub const fn with_options(mut self, requant: Option<RequantConfig>, enable_mtp: bool) -> Self {
         self.requant = requant;
         self.enable_mtp = enable_mtp;
+        self
+    }
+
+    /// Enables or disables loading the multimodal `model.visual.*` ViT tower.
+    #[must_use]
+    pub const fn with_vision(mut self, enable_vision: bool) -> Self {
+        self.enable_vision = enable_vision;
         self
     }
 }
@@ -364,13 +374,14 @@ impl ModelLoader for Inkling2ModelLoader {
         let chat_model = self
             .backend
             .with_autoreleasepool(|| {
-                Inkling2ChatModel::load_with_options(
+                Inkling2ChatModel::load_with_full_options(
                     Arc::clone(&self.backend),
                     &model_dir,
                     self.max_context,
                     self.kv_precision,
                     self.requant,
                     self.enable_mtp,
+                    self.enable_vision,
                 )
             })
             .map_err(|e| RuntimeError::LoadFailed {

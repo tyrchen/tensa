@@ -286,6 +286,9 @@ export function App({
 
   const activeConv =
     conversations.find((c) => c.id === activeId) ?? conversations[0];
+  const activeModelInfo = models.find((m) => m.id === activeConv?.model);
+  const activeModelFamily =
+    activeModelInfo?.tensa?.descriptor?.family ?? activeModelInfo?.owned_by;
   const activeStreamingMsgId = activeConv
     ? (streamingByConv[activeConv.id] ?? null)
     : null;
@@ -1593,6 +1596,12 @@ export function App({
                     </select>
                     <ChevronDown className="pointer-events-none absolute top-1/2 right-1.5 h-3 w-3 -translate-y-1/2 opacity-60" />
                   </div>
+
+                  {activeModelFamily && (
+                    <span className="rounded-full bg-[#F0EEE6] px-2 py-0.5 font-mono text-[10px] font-medium text-[#6B685E] dark:bg-[#3A3935] dark:text-[#A6A39A]">
+                      {activeModelFamily}
+                    </span>
+                  )}
 
                   {/* Protocol Switcher (Anthropic / OpenAI Chat / Responses) */}
                   <div className="flex items-center rounded-lg bg-[#F0EEE6] p-0.5 text-[11px] dark:bg-[#252422]">
