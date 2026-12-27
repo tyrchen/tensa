@@ -5140,6 +5140,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "nemotron-conformance"
+version = "0.14.0"
+dependencies = [
+ "tempfile",
+ "tensa-nemotron",
+]
+
+[[package]]
 name = "nix"
 version = "0.31.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8512,6 +8520,18 @@ name = "tensa-metal-build"
 version = "0.15.0"
 dependencies = [
  "tempfile",
+]
+
+[[package]]
+name = "tensa-nemotron"
+version = "0.14.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tensa-core",
+ "tensa-cuda",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

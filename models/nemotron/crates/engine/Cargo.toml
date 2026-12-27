@@ -1,0 +1,30 @@
+[package]
+name = "tensa-nemotron"
+description = "Backend-generic Metal / CUDA hybrid Mamba-2 + ReLU^2 MoE + NoPE GQA inference engine for Nemotron-H (Nemotron-Labs Cascade-3-30B-A3B)"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+keywords = ["nemotron", "mamba2", "moe", "metal", "cuda"]
+categories = ["science", "algorithms"]
+
+[features]
+default = []
+cuda = ["dep:tensa-cuda"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
+tensa-cuda = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

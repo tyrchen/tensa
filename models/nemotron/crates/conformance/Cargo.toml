@@ -1,0 +1,21 @@
+[package]
+name = "nemotron-conformance"
+description = "CPU FP32 golden oracle, multi-dialect config fixtures, and Metal/CUDA parity suite for tensa-nemotron"
+version.workspace = true
+authors.workspace = true
+edition.workspace = true
+license-file.workspace = true
+documentation.workspace = true
+repository.workspace = true
+readme.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+tensa-nemotron.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

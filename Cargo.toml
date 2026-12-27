@@ -19,6 +19,7 @@ members = [
     "models/embedding-gemma2/crates/*",
     "models/f5-tts/crates/*",
     "models/inkling2/crates/*",
+    "models/nemotron/crates/*",
     "apps/*",
 ]
 # `apps/studio` is the pnpm project of the embedded web UI; it does not build
@@ -196,6 +197,9 @@ tensa-embedding-gemma2 = { version = "0.15.0", path = "models/embedding-gemma2/c
 
 # inkling2 looped MoE model crate (clade:DES-525, clade:PLAN-121)
 tensa-inkling2 = { version = "0.15.0", path = "models/inkling2/crates/engine" }
+
+# nemotron hybrid Mamba-2 + ReLU^2 MoE model crate (clade:RFC-160, clade:PLAN-122)
+tensa-nemotron = { version = "0.14.0", path = "models/nemotron/crates/engine" }
 
 [profile.release]
 opt-level = 3
