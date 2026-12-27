@@ -28,13 +28,13 @@ use tensa_tensor::{Device, PrimBackend, Tensor};
 use tracing::info;
 
 use crate::{
-    config::{FS, HOP_80HZ, N_BAP, N_MCEP, PredictorConfig, VocoderConfig},
+    config::{FS, HOP_80HZ, N_BAP, N_BINS, N_MCEP, PredictorConfig, VocoderConfig},
     dataset::{ChotuSample, assert_corpus_hygiene, build_batch, compute_feature_stats},
     losses::{
         ChotuSpecMelLoss, DiscGenBridgeFn, PredictorLossWeights, duration_loss, predictor_loss,
     },
     predictor::ChotuV03Predictor,
-    vocoder::ChotuV03Vocoder,
+    vocoder::{ChotuV03Vocoder, make_mel_basis_vocoder},
 };
 
 /// Training configuration for all 3 stages of `Chotu-TTS v0.3`.
@@ -109,6 +109,34 @@ pub struct ChotuTrainConfig {
     /// through the frozen vocoder into the predictor (protects a pretrained vocoder from drift).
     #[serde(default)]
     pub freeze_vocoder: bool,
+    /// Direct log spectral envelope L1 loss weight (`mcep @ phi_syn`, default `1.5`).
+    #[serde(default = "default_w_env")]
+    pub w_env: f32,
+    /// Temporal-delta log spectral envelope L1 loss weight (default `0.75`).
+    #[serde(default = "default_w_denv")]
+    pub w_denv: f32,
+    /// Dedicated `delta_std_loss` weight on low-order cepstra `c0..c5` (default `2.5`).
+    #[serde(default = "default_w_low_mcep")]
+    pub w_low_mcep: f32,
+    /// Bounded latent L2 regularizer weight on non-teacher samples (`latent_mask == 0`, `0.02`).
+    #[serde(default = "default_w_latent_nt")]
+    pub w_latent_non_teacher: f32,
+}
+
+fn default_w_env() -> f32 {
+    1.5
+}
+
+fn default_w_denv() -> f32 {
+    0.75
+}
+
+fn default_w_low_mcep() -> f32 {
+    2.5
+}
+
+fn default_w_latent_nt() -> f32 {
+    0.02
 }
 
 /// Computes cosine LR scale matching upstream `training/config.py::lr_scale`.
@@ -375,10 +403,16 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
     fs::create_dir_all(&ckpt_dir)?;
     let mut rng = StdRng::seed_from_u64(cfg.seed);
     let t0 = Instant::now();
+    let phi_syn_host = make_mel_basis_vocoder();
+    let phi_syn = Tensor::from_slice_f32(dev, &phi_syn_host, [N_MCEP, N_BINS])?;
     let pad_id = pred_cfg.pad_id as i32;
     let loss_w = PredictorLossWeights {
+        w_env: cfg.w_env,
+        w_denv: cfg.w_denv,
+        w_low_mcep: cfg.w_low_mcep,
         w_latent: 0.0,
         w_latent_distill: 1.0,
+        w_latent_non_teacher: cfg.w_latent_non_teacher,
         ..Default::default()
     };
     let voices = if cfg.voices.is_empty() {
@@ -397,9 +431,12 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
             .push(i);
     }
     let train_lang_buckets: Vec<Vec<usize>> = train_by_lang.into_values().collect();
-    let mut val_by_lang: BTreeMap<String, usize> = BTreeMap::new();
+    let mut val_by_lang: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for &i in &val_idx {
-        val_by_lang.entry(samples[i].lang.clone()).or_insert(i);
+        val_by_lang
+            .entry(samples[i].lang.clone())
+            .or_default()
+            .push(i);
     }
 
     for step in 0..cfg.steps {
@@ -434,6 +471,7 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
             ov.zero_grad();
         }
         let log_loss;
+        let mut log_env = 0.0_f32;
         let mut log_d = 0.0_f32;
         let mut log_mel = 0.0_f32;
         let mut log_wss = 0.0_f32;
@@ -460,7 +498,7 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                 &batch.f_mask,
                 &batch.f_mask_host,
             )?;
-            let (loss, _) = predictor_loss(
+            let (loss, parts) = predictor_loss(
                 &out,
                 &batch.durs,
                 &batch.p_mask,
@@ -473,8 +511,10 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                 &batch.gt_latent,
                 &batch.latent_mask,
                 &predictor.mcep_std.data(),
+                Some(&phi_syn),
                 loss_w,
             )?;
+            log_env = parts.env;
             log_loss = loss.data().to_vec_f32()?.first().copied().unwrap_or(0.0);
             loss.backward()?;
         } else {
@@ -491,7 +531,7 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                 &batch.f_mask,
                 &batch.f_mask_host,
             )?;
-            let (p_loss, _) = predictor_loss(
+            let (p_loss, parts) = predictor_loss(
                 &out,
                 &batch.durs,
                 &batch.p_mask,
@@ -504,8 +544,10 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                 &batch.gt_latent,
                 &batch.latent_mask,
                 &predictor.mcep_std.data(),
+                Some(&phi_syn),
                 loss_w,
             )?;
+            log_env = parts.env;
             let wav_gt = batch
                 .wav
                 .as_ref()
@@ -618,6 +660,7 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                 step = step + 1,
                 stage = cfg.stage,
                 loss = log_loss,
+                env = log_env,
                 d = log_d,
                 mel = log_mel,
                 wss = log_wss,
@@ -629,7 +672,8 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
 
         if cfg.eval_every > 0 && (step + 1).is_multiple_of(cfg.eval_every) && !val_idx.is_empty() {
             let _ng = GradModeGuard::no_grad();
-            for (lang, &vi) in &val_by_lang {
+            for (lang, vis) in &val_by_lang {
+                let vi = vis[0];
                 let v_sample = &samples[vi];
                 let (durs, out) =
                     predictor.infer_single(dev, &v_sample.ids, v_sample.spk_id as i32)?;
@@ -649,10 +693,65 @@ pub fn train_chotu<B: PrimBackend + TrainBackend>(
                     let w16 = resample_24k_to_16k(&w24);
                     val_mos = u.score_16k(&w16)?;
                 }
+                let mut m11_sum = 0.0_f32;
+                let mut env_db_sum = 0.0_f32;
+                let mut m11_cnt = 0usize;
+                if cfg.stage >= 2 {
+                    let v_refs: Vec<&ChotuSample> =
+                        vis.iter().take(8).map(|&idx| &samples[idx]).collect();
+                    let mut vrng = StdRng::seed_from_u64(cfg.seed + 999);
+                    let vb = build_batch(dev, &v_refs, cfg.crop_frames, pad_id, false, &mut vrng)?;
+                    let vout = predictor.forward_teacher_forced(
+                        &vb.ids,
+                        &vb.spk,
+                        &vb.p_mask,
+                        &vb.p_mask_host,
+                        &vb.p2f_flat,
+                        &vb.pos,
+                        &vb.f_mask,
+                        &vb.f_mask_host,
+                    )?;
+                    let mp = vout.mcep.data().to_vec_f32()?;
+                    let mg = vb.mcep.to_vec_f32()?;
+                    let vg = vb.voi.to_vec_f32()?;
+                    let fm_v = vb.f_mask.to_vec_f32()?;
+                    let env_p = vout.mcep.data().matmul(&phi_syn)?.to_vec_f32()?;
+                    let env_g = vb.mcep.matmul(&phi_syn)?.to_vec_f32()?;
+                    let db_scale = 20.0_f32 / 10.0_f32.ln();
+                    for f_idx in 0..fm_v.len() {
+                        if fm_v[f_idx] > 0.5 && vg[f_idx] > 0.5 {
+                            let base = f_idx * N_MCEP;
+                            let mut err11 = 0.0_f32;
+                            for c in 1..12 {
+                                err11 += (mp[base + c] - mg[base + c]).abs();
+                            }
+                            m11_sum += err11 / 11.0;
+                            let ebase = f_idx * N_BINS;
+                            let mut eerr = 0.0_f32;
+                            for k in 0..N_BINS {
+                                eerr += (env_p[ebase + k] - env_g[ebase + k]).abs();
+                            }
+                            env_db_sum += (eerr / N_BINS as f32) * db_scale;
+                            m11_cnt += 1;
+                        }
+                    }
+                }
+                let val_mcep11 = if m11_cnt > 0 {
+                    m11_sum / m11_cnt as f32
+                } else {
+                    0.0
+                };
+                let val_env_db = if m11_cnt > 0 {
+                    env_db_sum / m11_cnt as f32
+                } else {
+                    0.0
+                };
                 info!(
                     step = step + 1,
                     lang = %lang,
                     val_frames = durs.iter().sum::<usize>(),
+                    val_mcep11 = val_mcep11,
+                    val_env_db = val_env_db,
                     val_utmos = val_mos,
                     "eval"
                 );
@@ -767,6 +866,7 @@ pub fn run_smoke_test<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> Result<
         &batch.f_mask,
         &batch.f_mask_host,
     )?;
+    let phi_syn_smoke = Tensor::from_slice_f32(dev, &make_mel_basis_vocoder(), [N_MCEP, N_BINS])?;
     let (p_loss, _) = predictor_loss(
         &out,
         &batch.durs,
@@ -780,6 +880,7 @@ pub fn run_smoke_test<B: PrimBackend + TrainBackend>(dev: &Device<B>) -> Result<
         &batch.gt_latent,
         &batch.latent_mask,
         &predictor.mcep_std.data(),
+        Some(&phi_syn_smoke),
         PredictorLossWeights {
             w_latent: 0.0,
             w_latent_distill: 1.0,

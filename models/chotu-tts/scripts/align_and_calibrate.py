@@ -74,16 +74,82 @@ def _alloc_frames(syms: list[str], total_frames: int) -> list[int]:
     return [int(x) for x in durs]
 
 
+_VOICELESS_INITIALS = frozenset({"p", "t", "k", "f", "s", "ʂ", "ɕ", "x", "h", "ʰ", "ʦ", "ʨ", "ꭧ"})
+_LATIN_RE = re.compile(r"[A-Za-z]")
+
+
+def _refine_syllable_durs_with_wav(
+    syms: list[str],
+    st_f: int,
+    en_f: int,
+    frame_voiced_score: np.ndarray | None,
+) -> list[int]:
+    """Allocate frames for a syllable, snapping voiceless-initial/voiced-final split to audio."""
+    total = max(len(syms), en_f - st_f)
+    if frame_voiced_score is None or total <= len(syms) + 1:
+        return _alloc_frames(syms, total)
+    # Find prefix of voiceless initial symbols before the first voiced/vowel nucleus.
+    split_k = 0
+    while split_k < len(syms) and syms[split_k] in _VOICELESS_INITIALS:
+        split_k += 1
+    if split_k == 0 or split_k >= len(syms):
+        return _alloc_frames(syms, total)
+    n_init = split_k
+    n_fin = len(syms) - split_k
+    seg_scores = frame_voiced_score[st_f : min(en_f, len(frame_voiced_score))]
+    if len(seg_scores) < total:
+        return _alloc_frames(syms, total)
+    # Find first frame inside [n_init .. total - n_fin] where voiced low-band energy dominates.
+    best_c = None
+    max_c = min(total - n_fin, max(n_init, int(round(total * 0.55))))
+    for c in range(n_init, max_c + 1):
+        if seg_scores[c] >= 0.5:
+            best_c = c
+            break
+    if best_c is None:
+        return _alloc_frames(syms, total)
+    return _alloc_frames(syms[:split_k], best_c) + _alloc_frames(syms[split_k:], total - best_c)
+
+
+def _compute_frame_voiced_score(wav: np.ndarray, t80: int) -> np.ndarray:
+    """Fast 80 Hz low-band vs high-band voicing indicator (1.0 = voiced vowel, 0.0 = voiceless)."""
+    pad = 256
+    x_pad = np.pad(wav.astype(np.float32), (pad, pad + 512))
+    win = np.hanning(512).astype(np.float32)
+    lf_lo = int(round(80.0 * 512 / FS))
+    lf_hi = int(round(1200.0 * 512 / FS))
+    hf_lo = int(round(3000.0 * 512 / FS))
+    scores = np.zeros(t80, dtype=np.float32)
+    rms_all = np.zeros(t80, dtype=np.float32)
+    for t in range(t80):
+        s = t * HOP_80HZ
+        frame = x_pad[s : s + 512] * win
+        rms_all[t] = float(np.sqrt(np.mean(frame * frame) + 1e-12))
+        spec = np.fft.rfft(frame)
+        p = spec.real**2 + spec.imag**2
+        lf = float(p[lf_lo:lf_hi].sum())
+        hf = float(p[hf_lo:].sum())
+        tot = float(p.sum()) + 1e-12
+        scores[t] = 1.0 if (lf / tot > 0.35 and lf > 1.5 * hf) else 0.0
+    peak = float(rms_all.max()) + 1e-8
+    scores[rms_all < peak * 0.05] = 0.0
+    return scores
+
+
 def align_words_to_phoneme_durs(
     units: list[tuple[str, str]],
     words_align: list[dict[str, Any]],
     vocab: dict[str, int],
     t80: int,
     shift_frames: int = 0,
+    wav: np.ndarray | None = None,
 ) -> tuple[list[int], list[int]] | None:
     """Convert `(surface_unit, ipa)` + 10 ms `words` alignment -> `(ids, durs)` summing to `t80`.
 
-    Returns `None` if character alignment fails to match or audio is shorter than token count.
+    Matches `BilingualFrontend.phonemes()` space policy: never inserts synthetic spaces between
+    adjacent CJK syllables (absorbing inter-syllable vowel tails into the preceding syllable), and
+    optionally snaps voiceless-initial / voiced-final splits to the audio voicing onset when `wav`
+    is provided.
     """
     # Build flat character timeline from `words_align` (handles multi-char tokens like "一个", "ust").
     char_spans: list[tuple[str, float, float]] = []
@@ -131,15 +197,14 @@ def align_words_to_phoneme_durs(
     if not unit_spans:
         return None
 
-    # Build full token sequence: [BOS(0)] + unit symbols (+ inter-word space when needed) + [EOS(0)]
-    segments: list[tuple[list[int], list[str], int, int]] = []
+    # Build full token sequence: [BOS(0)] + unit symbols (+ inter-word space ONLY at Latin edges) + [EOS(0)]
+    segments: list[tuple[list[int], list[str], int, int, bool]] = []
     # Leading silence -> BOS(0)
     first_st_s = next((st for _, _, st, _ in unit_spans if st is not None), 0.05)
     bos_end = max(1, min(t80 - 2, int(round(first_st_s * 80.0)) + shift_frames))
-    segments.append(([0], ["<bos>"], 0, bos_end))
+    segments.append(([0], ["<bos>"], 0, bos_end, False))
 
     cur_frame = bos_end
-    n_u = len(unit_spans)
     for ui, (surf, syms, u_st, u_en) in enumerate(unit_spans):
         tok_ids = [vocab[c] for c in syms]
         if u_st is None or u_en is None:
@@ -151,31 +216,53 @@ def align_words_to_phoneme_durs(
                 else min(t80 - 1, cur_frame + max(len(tok_ids), 2))
             )
             target_end = min(target_end, t80 - 1)
-            segments.append((tok_ids, syms, cur_frame, max(cur_frame + len(tok_ids), target_end)))
+            segments.append((tok_ids, syms, cur_frame, max(cur_frame + len(tok_ids), target_end), False))
             cur_frame = segments[-1][3]
             continue
 
         st_f = max(cur_frame, int(round(u_st * 80.0)) + shift_frames)
         en_f = max(st_f + len(tok_ids), int(round(u_en * 80.0)) + shift_frames)
+        prev_is_lat = ui > 0 and unit_spans[ui - 1][2] is not None and bool(_LATIN_RE.search(unit_spans[ui - 1][0]))
+        cur_is_lat = bool(_LATIN_RE.search(surf))
+        need_space = (prev_is_lat or cur_is_lat) and ui > 0 and unit_spans[ui - 1][2] is not None and " " in vocab
         if st_f > cur_frame and segments:
-            # Absorb tiny gap into previous segment (or space token if gap >= 4 frames).
-            if st_f - cur_frame >= 4 and " " in vocab and ui > 0 and unit_spans[ui - 1][2] is not None:
-                segments.append(([vocab[" "]], [" "], cur_frame, st_f))
+            if need_space:
+                # Cap inter-language space to at most 2 frames so English word-final tails
+                # stay on the word itself rather than inflating `' '` into a 100ms+ stall.
+                sp_dur = min(2, st_f - cur_frame)
+                extra = (st_f - cur_frame) - sp_dur
+                if extra > 0:
+                    prev_ids, prev_syms, prev_st, prev_en, prev_cjk = segments[-1]
+                    segments[-1] = (prev_ids, prev_syms, prev_st, prev_en + extra, prev_cjk)
+                    cur_frame += extra
+                segments.append(([vocab[" "]], [" "], cur_frame, cur_frame + sp_dur, False))
+                cur_frame += sp_dur
             else:
-                prev_ids, prev_syms, prev_st, _ = segments[-1]
-                segments[-1] = (prev_ids, prev_syms, prev_st, st_f)
-        segments.append((tok_ids, syms, st_f, en_f))
+                # Absorb inter-CJK CTC gap into the preceding syllable (where its vowel tail lives).
+                prev_ids, prev_syms, prev_st, _, prev_cjk = segments[-1]
+                segments[-1] = (prev_ids, prev_syms, prev_st, st_f, prev_cjk)
+        elif need_space:
+            segments.append(([vocab[" "]], [" "], cur_frame, cur_frame + 1, False))
+            cur_frame += 1
+            st_f = max(st_f, cur_frame)
+            en_f = max(en_f, st_f + len(tok_ids))
+        is_cjk_unit = not cur_is_lat
+        segments.append((tok_ids, syms, st_f, en_f, is_cjk_unit))
         cur_frame = en_f
 
     # Trailing silence -> EOS(0)
     eos_st = min(cur_frame, t80 - 1)
-    segments.append(([0], ["<eos>"], eos_st, max(eos_st + 1, t80)))
+    segments.append(([0], ["<eos>"], eos_st, max(eos_st + 1, t80), False))
 
+    voiced_score = _compute_frame_voiced_score(wav, t80) if wav is not None else None
     ids: list[int] = []
     durs: list[int] = []
-    for seg_ids, seg_syms, st_f, en_f in segments:
+    for seg_ids, seg_syms, st_f, en_f, is_cjk_unit in segments:
         ids.extend(seg_ids)
-        durs.extend(_alloc_frames(seg_syms, max(len(seg_ids), en_f - st_f)))
+        if is_cjk_unit and voiced_score is not None:
+            durs.extend(_refine_syllable_durs_with_wav(seg_syms, st_f, en_f, voiced_score))
+        else:
+            durs.extend(_alloc_frames(seg_syms, max(len(seg_ids), en_f - st_f)))
 
     if len(ids) > t80:
         return None

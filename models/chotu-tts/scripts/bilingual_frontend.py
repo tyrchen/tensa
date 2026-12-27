@@ -35,8 +35,44 @@ _SPELL_ACRONYMS = {
 }
 
 
+_TECH_IPA = {
+    "JSON": "ʤˈAsᵊn",
+    "ONNX": "ˈɑnɪks",
+    "CUDA": "kˈudə",
+    "WASM": "wˈɑzᵊm",
+    "YAML": "jˈæmᵊl",
+    "INT": "ˈɪnt",
+    "NUMPY": "nˈʌmpˌI",
+    "PYTORCH": "pˈItˌɔɹʧ",
+    "GITHUB": "ɡˈɪthˌʌb",
+    "GITLAB": "ɡˈɪtlˌæb",
+    "RUST": "ɹˈʌst",
+    "LINUX": "lˈɪnəks",
+    "DOCKER": "dˈɑkɚ",
+    "MACOS": "mˈækˌOˌɛs",
+    "IOS": "ˈIˌOˌɛs",
+}
+_ALNUM_SPLIT = re.compile(r"^([A-Za-z]{1,6})(\d+)$")
+
+
+def _demote_stress(ipa: str) -> str:
+    return ipa.replace("ˈ", "ˌ")
+
+
+def _join_compact_en(parts: list[str]) -> str:
+    """Join short sub-tokens into one prosodic word without internal spaces."""
+    clean = [p.strip() for p in parts if p and p.strip()]
+    if not clean:
+        return ""
+    if len(clean) == 1:
+        return clean[0]
+    return clean[0] + "".join(_demote_stress(p) for p in clean[1:])
+
+
 def _is_letter_acronym(tok: str) -> bool:
     if not _ACRONYM.match(tok):
+        return False
+    if tok in _TECH_IPA:
         return False
     if tok in _SPELL_ACRONYMS:
         return True
@@ -49,14 +85,15 @@ _PUNCT = str.maketrans({
     "；": ";", "：": ":", "（": "(", "）": ")", "《": "“", "》": "”",
 })
 _TONES = set("→↗↓↘")
-_SYL_WITH_TONE = re.compile(r"[^\s→↗↓↘]+[→↗↓↘](?:[nŋ](?![aeiouəɤɨyʊɑɛɔ])|ɻ)?")
+_SYL_WITH_TONE = re.compile(r"[^\s→↗↓↘]+[→↗↓↘](?:[nŋ](?![aeiouəɤɨyʊɑɛɔjw])|ɻ)?")
 
-_ZH_LETTERS = {
-    "A": "ei→", "B": "pi→", "C": "si→", "D": "ti→", "E": "i→",
-    "F": "ai↗fu", "G": "ʨi→", "H": "ei→ʧ", "I": "ai→", "J": "ʨei→",
-    "K": "kʰei→", "L": "ɛl", "M": "ɛm", "N": "ɛn", "O": "ou→",
-    "P": "pʰi→", "Q": "kʰju→", "R": "aɹ", "S": "ɛs", "T": "tʰi→",
-    "U": "ju→", "V": "vi→", "W": "dʌbᵊlju→", "X": "ɛks", "Y": "wai→", "Z": "zi→",
+# Pure Kokoro-compatible English letter names (with stress so single letters like M5/FP32 stay crisp).
+_EN_LETTERS = {
+    "A": "ˈA", "B": "bˈi", "C": "sˈi", "D": "dˈi", "E": "ˈi",
+    "F": "ˈɛf", "G": "ʤˈi", "H": "ˈAʧ", "I": "ˈI", "J": "ʤˈA",
+    "K": "kˈA", "L": "ˈɛl", "M": "ˈɛm", "N": "ˈɛn", "O": "ˈO",
+    "P": "pˈi", "Q": "kjˈu", "R": "ˈɑɹ", "S": "ˈɛs", "T": "tˈi",
+    "U": "jˈu", "V": "vˈi", "W": "dˈʌbᵊljˌu", "X": "ˈɛks", "Y": "wˈI", "Z": "zˈi",
 }
 
 _NEUTRAL_SECOND = {
@@ -123,7 +160,7 @@ def normalize_zh_numbers(text: str) -> str:
             return "".join(_CN_DIGITS[int(c)] for c in s)
         return _int_zh(int(s))
 
-    return re.sub(r"(?<![A-Za-z])\d+(?:\.\d+)?(?![A-Za-z])", _num, text)
+    return re.sub(r"(?<![A-Za-z0-9])\d+(?:\.\d+)?(?![A-Za-z0-9])", _num, text)
 
 
 def _char_tone(ph: str) -> str:
@@ -264,8 +301,22 @@ class BilingualFrontend:
                 tail = span[-1] + tail
                 span = span[:-1]
             for tok in span.split():
-                if _is_letter_acronym(tok):
-                    ipa = " ".join(_ZH_LETTERS[c] for c in tok)
+                up = tok.upper()
+                m_alnum = _ALNUM_SPLIT.match(tok)
+                if up in _TECH_IPA:
+                    ipa = _TECH_IPA[up]
+                elif m_alnum:
+                    pfx, num = m_alnum.group(1).upper(), m_alnum.group(2)
+                    num_ipa = _join_compact_en(self._en_ipa(num, british=False).split())
+                    if pfx in _TECH_IPA:
+                        pfx_ipa = _TECH_IPA[pfx]
+                    elif len(pfx) <= 3 and (pfx in _SPELL_ACRONYMS or not any(c in "AEIOU" for c in pfx)):
+                        pfx_ipa = _join_compact_en([_EN_LETTERS[c] for c in pfx])
+                    else:
+                        pfx_ipa = _join_compact_en(self._en_ipa(pfx.lower(), british=False).split())
+                    ipa = f"{pfx_ipa} {num_ipa}".strip()
+                elif _is_letter_acronym(tok):
+                    ipa = _join_compact_en([_EN_LETTERS[c] for c in tok])
                 else:
                     ipa = self._en_ipa(tok, british=False)
                 units.append((tok, ipa))
@@ -287,10 +338,11 @@ class BilingualFrontend:
         parts: list[str] = []
         for idx, (surf, ipa) in enumerate(units):
             if surf in ",.?!;:":
-                parts.append(surf + " ")
+                # Keep punctuation compact (no trailing space) to match Chinese training alignments.
+                parts.append(surf)
             else:
-                if parts and not parts[-1].endswith(" "):
-                    # Insert space between Latin/EN words and adjacent units
+                if parts and not parts[-1].endswith(" ") and parts[-1] not in ",.?!;:":
+                    # Insert space only at Latin/EN word boundaries (never after punctuation).
                     prev_is_lat = bool(re.search(r"[A-Za-z]", units[idx - 1][0]))
                     cur_is_lat = bool(re.search(r"[A-Za-z]", surf))
                     if prev_is_lat or cur_is_lat:
@@ -298,7 +350,6 @@ class BilingualFrontend:
                 parts.append(ipa)
         s = "".join(parts).translate(_PUNCT)
         s = re.sub(r"\s+([,.?!;:])", r"\1", s)
-        s = re.sub(r"([,.?!;:])(?=[^\s])", r"\1 ", s)
         return re.sub(r"\s+", " ", s).strip()
 
     def ids(self, text: str, british: bool = False) -> list[int]:

@@ -295,6 +295,12 @@ fn teacher_latent_distillation_mask_applies_only_to_teacher_samples() {
             &batch.f_mask_host,
         )
         .expect("fwd");
+    let phi_syn = Tensor::from_slice_f32(
+        &dev,
+        &tensa_chotu_tts::vocoder::make_mel_basis_vocoder(),
+        [N_MCEP, tensa_chotu_tts::config::N_BINS],
+    )
+    .expect("phi_syn");
     let (loss, parts) = predictor_loss(
         &out,
         &batch.durs,
@@ -308,10 +314,15 @@ fn teacher_latent_distillation_mask_applies_only_to_teacher_samples() {
         &batch.gt_latent,
         &batch.latent_mask,
         &pred.mcep_std.data(),
+        Some(&phi_syn),
         PredictorLossWeights::default(),
     )
     .expect("loss");
-    assert!(parts.latent > 0.01 && loss.data().to_vec_f32().expect("v")[0].is_finite());
+    assert!(
+        parts.latent > 0.01
+            && parts.env > 0.0
+            && loss.data().to_vec_f32().expect("v")[0].is_finite()
+    );
     loss.backward().expect("bwd");
     assert!(pred.out_head.weight.grad().is_some());
 }

@@ -156,6 +156,18 @@ enum Command {
         /// Freeze vocoder weights in Stage 3 while backpropagating gradients into predictor.
         #[arg(long, default_value_t = false, action = clap::ArgAction::Set)]
         freeze_vocoder: bool,
+        /// Direct log spectral envelope L1 weight (`mcep @ phi_syn`).
+        #[arg(long, default_value_t = 1.5)]
+        w_env: f32,
+        /// Temporal-delta log spectral envelope L1 weight.
+        #[arg(long, default_value_t = 0.75)]
+        w_denv: f32,
+        /// Dedicated `delta_std_loss` weight on low-order cepstra `c0..c5`.
+        #[arg(long, default_value_t = 2.5)]
+        w_low_mcep: f32,
+        /// Bounded latent L2 regularizer weight on non-teacher samples (`latent_mask == 0`).
+        #[arg(long, default_value_t = 0.02)]
+        w_latent_non_teacher: f32,
         /// Apply WSS every N steps.
         #[arg(long, default_value_t = 4)]
         wss_every: usize,
@@ -524,6 +536,10 @@ fn run() -> Result<()> {
             w_fm,
             balanced_lang,
             freeze_vocoder,
+            w_env,
+            w_denv,
+            w_low_mcep,
+            w_latent_non_teacher,
             wss_every,
             utmos,
             voices,
@@ -576,6 +592,10 @@ fn run() -> Result<()> {
                 voices: voice_list,
                 balanced_lang,
                 freeze_vocoder,
+                w_env,
+                w_denv,
+                w_low_mcep,
+                w_latent_non_teacher,
             };
             train_chotu(&dev, pred_cfg, voc_cfg, &samples, &tcfg)
         }

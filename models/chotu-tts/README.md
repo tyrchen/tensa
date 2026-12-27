@@ -7,8 +7,9 @@ Strictly upstream-compatible pure-Rust implementation of **Chotu-TTS v0.3** (`Ki
 - **Bit-exact upstream parity**: Loads official `chotu_tts_v0_3.pt` (converted to `.safetensors`) with exact duration match (`durs_exact = true`), `max_lf0_diff < 1e-6`, and waveform correlation `> 0.999999`.
 - **Zero-diff bilingual expansion**: Official `vocab.json` (`179` tokens) already includes Mandarin IPA symbols and tone arrows (`→ ↗ ↓ ↘`). Expanding `voice_table` for additional speakers leaves the exported streaming INT8-MIN ONNX graph shape and `< 1.00 MB` footprint unchanged (voices live externally in `voices/*.bin`).
 - **3-stage training + Lance datasets**:
-  - `pack-lance`: Pure-Rust 80 Hz feature extraction (`mcep[48]`, `bap[5]`, `log_f0`, `voicing`, `energy`) using **two-pass utterance-anchored YIN (CMNDF)** to eliminate octave-doubling/consonant F0 spikes on low-pitch voices, optional teacher feature distillation (`--teacher-features` for exact lossless `mcep/bap/log_f0/voicing/energy/latent` transfer from a pretrained checkpoint), and fixed energy normalization (`--energy-mean`/`--energy-std`), stored in columnar Lance format.
-  - `train --stage 1|2|3`: Stage 1 (duration path), Stage 2 (acoustic decoder with optional teacher latent distillation `--w-latent-distill`), Stage 3 (end-to-end predictor + vocoder with HiFi-GAN MPD/MRD bounded LSGAN + unnormalized `peak = 1.0` 80-band Mel / center-padded Multi-Res STFT + WeSpeaker WSS + optional UTMOS22 evaluation, supporting `--freeze-vocoder`, `--balanced-lang`, and `--detach-lf0 true` to protect tonal F0 contours).
+  - `pack-lance`: Pure-Rust 80 Hz feature extraction (`mcep[48]`, `bap[5]`, `log_f0`, `voicing`, `energy`) using **two-pass utterance-anchored YIN (CMNDF)** with optional spectral voicing gating (`--spectral-voicing-gate true`), optional teacher feature distillation (`--teacher-features` for exact lossless `mcep/bap/log_f0/voicing/energy/latent` transfer from a pretrained checkpoint), and fixed energy normalization (`--energy-mean`/`--energy-std`), stored in columnar Lance format.
+  - `train --stage 1|2|3`: Stage 1 (duration path), Stage 2 (acoustic decoder with direct Mel-weighted spectral envelope L1 `--w-env`, temporal-delta envelope L1 `--w-denv`, dedicated low-order cepstral `c0..c5` `delta_std_loss` `--w-low-mcep`, bounded non-teacher latent regularization `--w-latent-non-teacher`, and teacher latent distillation), Stage 3 (optional end-to-end predictor + vocoder with HiFi-GAN MPD/MRD bounded LSGAN + unnormalized `peak = 1.0` 80-band Mel / center-padded Multi-Res STFT + WeSpeaker WSS + optional UTMOS22 evaluation, supporting `--freeze-vocoder`, `--balanced-lang`, and `--detach-lf0 true`).
+  - Note on bilingual capacity & frozen vocoder: The official pretrained `ChotuV03Vocoder` generalizes across Mandarin and English without fine-tuning (`mcep` `c0..c2` accuracy is the primary determinant of metallic-free timbre). Keeping the speaker budget compact (e.g., 8 official EN voices + 2 flagship ZH voices = `10` speakers) inside the 16-dim `dec_film` bottleneck and training Stage 2 with `--w-env 1.5 --w-denv 0.75 --w-low-mcep 3.5` matches single-speaker Chinese fidelity while preserving full English quality.
   - Drop-in export bridge ([scripts/export_to_upstream_pt.py](scripts/export_to_upstream_pt.py)) back into upstream `training/export_onnx.py` for streaming INT8 (`1.25 MB` official `int8_mm` default, or `0.992 MB` `int8_min`) ONNX (`~200× RT` on CPU).
 
 ## Quickstart
@@ -26,43 +27,24 @@ cargo run --release -p tensa-chotu-tts -- parity \
 cargo run --release -p tensa-chotu-tts -- pack-lance \
   --manifest bilingual_manifest.jsonl \
   --out-lance chotu_v03_bilingual.lance \
-  --energy-mean=-4.3523 --energy-std=2.5460
+  --spectral-voicing-gate true
 
-# 3-stage training (add `--features cuda` on NVIDIA GPUs)
-# Stage 1: duration path
+# Stage 1: duration path (10 speakers = 8 official EN + 2 flagship ZH)
 cargo run --release -p tensa-chotu-tts -- train \
   --lance chotu_v03_bilingual.lance \
-  --stage 1 --steps 3000 --batch-size 16 --crop-frames 96 --num-speakers 14 \
-  --init-weights chotu_tts_v0_3.safetensors \
+  --stage 1 --steps 3000 --batch-size 16 --crop-frames 96 --num-speakers 10 \
+  --balanced-lang true \
+  --init-weights chotu_tts_v0_3_init10.safetensors \
   --out-dir runs/s1
 
-# Stage 2: full predictor adaptation (unfreeze emb/encoder/voice_table; distills teacher latent when present)
+# Stage 2: full predictor adaptation with frozen pretrained vocoder
 cargo run --release -p tensa-chotu-tts -- train \
   --lance chotu_v03_bilingual.lance \
-  --stage 2 --steps 10000 --batch-size 16 --crop-frames 96 --num-speakers 14 \
-  --unfreeze-all true --w-latent-distill 1.0 --w-latent 0.0 \
+  --stage 2 --steps 20000 --batch-size 16 --crop-frames 96 --num-speakers 10 \
+  --lr 8e-5 --balanced-lang true --unfreeze-all true \
+  --w-env 1.5 --w-denv 0.75 --w-low-mcep 3.5 --w-latent-non-teacher 0.02 \
   --init-weights runs/s1/checkpoints/v03_s1_latest.safetensors \
   --out-dir runs/s2
-
-# Stage 3a: vocoder-frozen predictor alignment against the pretrained vocoder
-cargo run --release -p tensa-chotu-tts -- train \
-  --lance chotu_v03_bilingual.lance \
-  --stage 3 --steps 6000 --batch-size 8 --crop-frames 64 --num-speakers 14 \
-  --lr 1e-4 --lr-d 1e-4 --freeze-vocoder true --detach-lf0 true --unfreeze-all true \
-  --init-weights runs/s2/checkpoints/v03_s2_latest.safetensors \
-  --wespeaker wespeaker_resnet34.safetensors \
-  --utmos utmos22_strong.safetensors \
-  --out-dir runs/s3a
-
-# Stage 3b: gentle joint fine-tuning (low vocoder LR preserves high-frequency timbre)
-cargo run --release -p tensa-chotu-tts -- train \
-  --lance chotu_v03_bilingual.lance \
-  --stage 3 --steps 6000 --batch-size 8 --crop-frames 64 --num-speakers 14 \
-  --lr 6e-5 --lr-voc-mult 0.20 --lr-d 1e-4 --freeze-vocoder false --detach-lf0 true --unfreeze-all true \
-  --init-weights runs/s3a/checkpoints/v03_s3_latest.safetensors \
-  --wespeaker wespeaker_resnet34.safetensors \
-  --utmos utmos22_strong.safetensors \
-  --out-dir runs/s3b
 ```
 
 ## Verified Parity & Drop-In Export
@@ -71,5 +53,5 @@ cargo run --release -p tensa-chotu-tts -- train \
 | --- | --- |
 | Official `chotu_tts_v0_3.pt` PyTorch parity (56,100 samples) | `durs_exact = true`, `max_lf0_diff = 9.54e-7`, `max_wav_diff = 7.55e-4`, `wav_corr = 0.99999984` |
 | Gate-3 `smoke-test` (Apple M5 Pro Metal 4.1 vs NVIDIA T4 CUDA 13.0) | `s1_loss = 2.414830`, `s3_loss = 32.48909` (matching to `1e-6`) |
-| Exported `chotu_v0_3_stream_int8.onnx` (official `int8_mm` default) | `1.25 MB`, 14 external `voices/*.bin` (`896 B` each), 0-byte `vocab.json` diff, **`202.7×` RT**, `TTFA = 2.64 ms` |
-| Exported `chotu_v0_3_stream_int8_min.onnx` (sub-1 MB tier) | `992,441 bytes (0.992 MB)`, **`227.5×` RT**, `TTFA = 2.25 ms` |
+| Exported `chotu_v0_3_stream_int8.onnx` (official `int8_mm` default) | `1.25 MB`, 10 external `voices/*.bin` (`896 B` each), 0-byte `vocab.json` diff, **`177–240×` RT**, `TTFA = 2.3–3.4 ms` |
+| Exported `chotu_v0_3_stream_int8_min.onnx` (sub-1 MB tier) | `992,497 bytes (0.992 MB)`, **`178–219×` RT**, `TTFA = 2.3–2.4 ms` |
