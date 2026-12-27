@@ -431,7 +431,7 @@ fn pipeline_cpu_cwe22_manifest_path_traversal_nested_and_symlink_attacks() {
         );
     }
 
-    // Symlink inside model directory pointing outside root must be rejected.
+    // Symlink inside model directory pointing outside allowed checkpoint roots must be rejected.
     #[cfg(unix)]
     {
         let link_path = root.path().join("lm/escaped_link");

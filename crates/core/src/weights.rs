@@ -82,76 +82,137 @@ pub struct SafetensorsRepo {
     metadata: HashMap<String, serde_json::Value>,
 }
 
-/// When `canonical_dir` is a standard Hugging Face Hub snapshot directory
-/// (`<hub_root>/<repo_cache>/snapshots/<rev>`), returns the canonicalized trusted `blobs/`
-/// directories (both repo-local `<repo_cache>/blobs` and hub-shared `<hub_root>/blobs` used by
-/// cross-repo deduplicated caches), requiring each `blobs` directory itself to be a real
-/// non-symlink directory.
+/// Returns the canonicalized directories that symlinks inside `model_dir` may resolve into.
+///
+/// The returned list always begins with the canonicalized `model_dir`. When `model_dir` is a
+/// Hugging Face Hub snapshot directory (`<hub>/<repo>/snapshots/<rev>`, or a component
+/// subdirectory up to 4 levels below it), the repository-local `<repo>/blobs` directory and the
+/// Hub-wide shared `<hub>/blobs` directory are also included if they exist on disk.
+///
+/// # Errors
+///
+/// Returns [`std::io::Error`] if `model_dir` cannot be canonicalized.
 #[allow(clippy::disallowed_methods)]
-fn hf_snapshot_blobs_roots(canonical_dir: &Path) -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-    let Some(snapshots_dir) = canonical_dir.parent() else {
-        return roots;
-    };
-    if snapshots_dir.file_name().and_then(|n| n.to_str()) != Some("snapshots") {
-        return roots;
-    }
-    let Some(repo_dir) = snapshots_dir.parent() else {
-        return roots;
-    };
-    let repo_blobs = repo_dir.join("blobs");
-    if std::fs::symlink_metadata(&repo_blobs)
-        .map(|m| m.file_type().is_dir())
-        .unwrap_or(false)
-        && let Ok(canon) = std::fs::canonicalize(repo_blobs)
-    {
-        roots.push(canon);
-    }
-    // Cross-repo deduplicated Hugging Face Hub cache (`<hub>/models--<org>--<repo>/snapshots/<rev>`
-    // linking via `blobs/<h> -> ../../blobs/<prefix>/<sha256>`).
-    if repo_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.starts_with("models--") || n.starts_with("datasets--"))
-        && let Some(hub_root) = repo_dir.parent()
-    {
-        let hub_blobs = hub_root.join("blobs");
-        if std::fs::symlink_metadata(&hub_blobs)
-            .map(|m| m.file_type().is_dir())
-            .unwrap_or(false)
-            && let Ok(canon) = std::fs::canonicalize(hub_blobs)
-        {
-            roots.push(canon);
+pub fn allowed_checkpoint_roots(model_dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    const MAX_SNAPSHOT_SUBDIR_DEPTH: usize = 4;
+
+    let root_canon = std::fs::canonicalize(model_dir)?;
+    let mut roots = vec![root_canon.clone()];
+
+    let mut rev_candidate = root_canon.as_path();
+    for _ in 0..=MAX_SNAPSHOT_SUBDIR_DEPTH {
+        let Some(snapshots_dir) = rev_candidate.parent() else {
+            break;
+        };
+        if snapshots_dir.file_name().and_then(|n| n.to_str()) == Some("snapshots") {
+            if let Some(repo_dir) = snapshots_dir.parent() {
+                for blobs_dir in [
+                    Some(repo_dir.join("blobs")),
+                    repo_dir.parent().map(|hub| hub.join("blobs")),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if blobs_dir.is_dir()
+                        && let Ok(blobs_canon) = std::fs::canonicalize(&blobs_dir)
+                        && !roots.contains(&blobs_canon)
+                    {
+                        roots.push(blobs_canon);
+                    }
+                }
+            }
+            break;
         }
+        rev_candidate = snapshots_dir;
     }
-    roots
+
+    Ok(roots)
 }
 
-fn is_allowed_weight_target(
-    canonical_target: &Path,
-    canonical_dir: &Path,
-    hf_blobs: &[PathBuf],
-) -> bool {
-    canonical_target.starts_with(canonical_dir)
-        || hf_blobs
-            .iter()
-            .any(|blobs| canonical_target.starts_with(blobs))
+#[allow(clippy::disallowed_methods)]
+fn canonicalize_within_roots(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    description: &str,
+) -> Result<PathBuf> {
+    let canonical = std::fs::canonicalize(path)?;
+    if !allowed_roots.iter().any(|root| canonical.starts_with(root)) {
+        return Err(BackendError::InvalidArgs {
+            kernel: "SafetensorsRepo::open",
+            reason: format!("{description} resolves outside allowed checkpoint roots"),
+        });
+    }
+    Ok(canonical)
+}
+
+/// Names the link and its missing target when `path` is a symlink to a missing file, such as a
+/// Hugging Face Hub cache snapshot whose blob was pruned (following multi-hop shared-blob chains
+/// so the broken hop is reported). Propagates resolution errors such as symlink loops (`ELOOP`).
+#[allow(clippy::disallowed_methods)]
+fn reject_dangling_symlink(path: &Path) -> Result<()> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+
+    let Ok(target) = std::fs::read_link(path) else {
+        return Ok(());
+    };
+    if path.try_exists()? {
+        return Ok(());
+    }
+
+    let mut cur = path.to_path_buf();
+    let mut missing_target = target;
+    for _ in 0..MAX_SYMLINK_HOPS {
+        let next = if missing_target.is_absolute() {
+            missing_target.clone()
+        } else {
+            cur.parent()
+                .map_or_else(|| missing_target.clone(), |p| p.join(&missing_target))
+        };
+        match std::fs::read_link(&next) {
+            Ok(next_target) => {
+                cur = next;
+                missing_target = next_target;
+            }
+            Err(_) => break,
+        }
+    }
+
+    Err(BackendError::InvalidArgs {
+        kernel: "SafetensorsRepo::open",
+        reason: format!(
+            "`{}` is a dangling symlink: its target `{}` does not exist",
+            path.display(),
+            missing_target.display()
+        ),
+    })
 }
 
 impl SafetensorsRepo {
     /// Opens and parses the JSON headers of all `.safetensors` shards in `model_dir` (supporting
     /// both sharded `model.safetensors.index.json` and single-file `model.safetensors`).
     ///
+    /// Shard names come from the checkpoint's index, so each must be a plain filename. Symlinks
+    /// inside `model_dir` are canonicalized and verified against [`allowed_checkpoint_roots`]
+    /// (`model_dir` itself plus the repository-local `<repo>/blobs` and shared `<hub>/blobs`
+    /// stores for Hugging Face Hub snapshots).
+    ///
     /// # Errors
     ///
-    /// Returns [`BackendError`] on missing index/shards or corrupted safetensors headers.
+    /// Returns [`BackendError`] on missing index/shards, shard names that are not plain
+    /// filenames, symlinks escaping [`allowed_checkpoint_roots`], dangling symlinks, or corrupted
+    /// safetensors headers.
     #[allow(clippy::disallowed_methods, clippy::disallowed_types)]
     pub fn open(model_dir: &Path) -> Result<Self> {
         let index_path = model_dir.join("model.safetensors.index.json");
-        let canonical_dir = std::fs::canonicalize(model_dir)?;
-        let hf_blobs = hf_snapshot_blobs_roots(&canonical_dir);
-        let shard_paths: Vec<PathBuf> = if index_path.exists() {
-            let text = std::fs::read_to_string(&index_path)?;
+        reject_dangling_symlink(&index_path)?;
+        let shard_paths: Vec<PathBuf> = if index_path.try_exists()? {
+            let allowed_roots = allowed_checkpoint_roots(model_dir)?;
+            let canonical_index = canonicalize_within_roots(
+                &index_path,
+                &allowed_roots,
+                "model.safetensors.index.json",
+            )?;
+            let text = std::fs::read_to_string(&canonical_index)?;
             let idx: SafetensorsIndex =
                 serde_json::from_str(&text).map_err(|e| BackendError::InvalidArgs {
                     kernel: "SafetensorsRepo::open",
@@ -184,33 +245,25 @@ impl SafetensorsRepo {
                     }
                 }
                 let joined = model_dir.join(&name);
-                if let Ok(canon) = std::fs::canonicalize(&joined)
-                    && !is_allowed_weight_target(&canon, &canonical_dir, &hf_blobs)
-                {
-                    return Err(BackendError::InvalidArgs {
-                        kernel: "SafetensorsRepo::open",
-                        reason: format!("shard `{name}` resolves outside model_dir"),
-                    });
-                }
-                paths.push(joined);
+                reject_dangling_symlink(&joined)?;
+                let canonical_shard =
+                    canonicalize_within_roots(&joined, &allowed_roots, &format!("shard `{name}`"))?;
+                paths.push(canonical_shard);
             }
             paths
         } else {
             let single = model_dir.join("model.safetensors");
-            if !single.exists() {
+            reject_dangling_symlink(&single)?;
+            if !single.try_exists()? {
                 return Err(BackendError::InvalidArgs {
                     kernel: "SafetensorsRepo::open",
                     reason: format!("no safetensors files found in {}", model_dir.display()),
                 });
             }
-            let canonical_single = std::fs::canonicalize(&single)?;
-            if !is_allowed_weight_target(&canonical_single, &canonical_dir, &hf_blobs) {
-                return Err(BackendError::InvalidArgs {
-                    kernel: "SafetensorsRepo::open",
-                    reason: "model.safetensors symlink resolves outside model_dir".to_owned(),
-                });
-            }
-            vec![single]
+            let allowed_roots = allowed_checkpoint_roots(model_dir)?;
+            let canonical_single =
+                canonicalize_within_roots(&single, &allowed_roots, "model.safetensors")?;
+            vec![canonical_single]
         };
         Self::open_shards(&shard_paths, model_dir)
     }
