@@ -5141,7 +5141,7 @@ dependencies = [
 
 [[package]]
 name = "nemotron-conformance"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "half",
  "safetensors",
@@ -8529,7 +8529,7 @@ dependencies = [
 
 [[package]]
 name = "tensa-nemotron"
-version = "0.14.0"
+version = "0.15.0"
 dependencies = [
  "blake3",
  "half",
