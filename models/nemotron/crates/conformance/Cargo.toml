@@ -12,7 +12,14 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+half.workspace = true
+safetensors.workspace = true
+serde_json.workspace = true
+tensa-core.workspace = true
 tensa-nemotron.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dev-dependencies]
+tensa-metal.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

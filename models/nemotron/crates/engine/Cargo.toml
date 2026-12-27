@@ -14,16 +14,28 @@ categories = ["science", "algorithms"]
 
 [features]
 default = []
-cuda = ["dep:tensa-cuda"]
+cuda = ["dep:tensa-cuda", "tensa-ops/cuda"]
 
 [dependencies]
+blake3.workspace = true
+half.workspace = true
+minijinja.workspace = true
+minijinja-contrib.workspace = true
+safetensors.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tensa-core.workspace = true
 tensa-cuda = { workspace = true, optional = true }
+tensa-ops = { workspace = true, default-features = false, features = ["infer-bf16"] }
 thiserror.workspace = true
+tokenizers.workspace = true
+tracing.workspace = true
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
+tensa-metal.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tempfile.workspace = true
 
 [lints]

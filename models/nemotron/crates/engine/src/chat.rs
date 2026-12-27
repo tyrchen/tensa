@@ -1,0 +1,562 @@
+//! High-level conversational generation API (`NemotronChatModel<B>`) with official Jinja2 chat
+//! templating, streaming `<think>` / `<tool_call>` channel parsing, incremental UTF-8 decoding,
+//! stop-sequence filtering, n-gram loop breaking, and cooperative cancellation (`clade:RFC-160`).
+#![forbid(unsafe_code)]
+
+use std::{
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Instant,
+};
+
+use tensa_core::{Backend, CheckpointRoot, FileName};
+use tokenizers::Tokenizer;
+
+use crate::{
+    cache::{NemotronCache, NemotronKvPrecision},
+    channel::{
+        FinishReason, NemotronChannelParser, NgramLoopBreaker, StopSequenceFilter, StreamDelta,
+    },
+    config::NemotronConfig,
+    error::{NemotronError, Result},
+    model::{NemotronEngine, PREFILL_CHUNK_SIZE},
+    ops::NemotronBackend,
+    sampler::{SamplingParams, TokenSampler},
+    template::{
+        ChatMessage, NemotronChatTemplate, TemplateRenderOptions, ToolCallRecord, ToolDefinition,
+    },
+};
+
+/// Options controlling one chat/completion generation call.
+#[derive(Debug, Clone)]
+pub struct GenerationOptions {
+    /// Maximum newly generated tokens.
+    pub max_tokens: usize,
+    /// Token sampling hyperparameters.
+    pub sampling: SamplingParams,
+    /// Enable `<think>` reasoning mode (`true` by default for Cascade-3).
+    pub enable_thinking: bool,
+    /// Strip historical `reasoning_content` before the latest user message.
+    pub truncate_history_thinking: bool,
+    /// Caller-supplied stop sequences.
+    pub stop_sequences: Vec<String>,
+    /// Enable consecutive 8-gram repetition loop guard.
+    pub enable_loop_breaker: bool,
+}
+
+impl Default for GenerationOptions {
+    fn default() -> Self {
+        Self {
+            max_tokens: 4096,
+            sampling: SamplingParams::default(),
+            enable_thinking: true,
+            truncate_history_thinking: true,
+            stop_sequences: Vec::new(),
+            enable_loop_breaker: true,
+        }
+    }
+}
+
+/// Completed generation output with channel separation and throughput telemetry.
+#[derive(Debug, Clone)]
+pub struct GenerationResult {
+    /// Accumulated `<think>...</think>` reasoning text.
+    pub reasoning: String,
+    /// Accumulated visible assistant text.
+    pub text: String,
+    /// Parsed structured tool calls.
+    pub tool_calls: Vec<ToolCallRecord>,
+    /// Terminal stop reason.
+    pub finish_reason: FinishReason,
+    /// Total prompt token count (including any reused prefix tokens).
+    pub prompt_tokens: usize,
+    /// Prompt tokens reused from cache without recomputation.
+    pub cached_prompt_tokens: usize,
+    /// Newly generated token count.
+    pub completion_tokens: usize,
+    /// Time to first generated token in milliseconds.
+    pub ttft_ms: f64,
+    /// Decode throughput in tokens per second (after the first token).
+    pub decode_tok_s: f64,
+}
+
+/// Incremental UTF-8 token decoder preventing replacement-character (`U+FFFD`) corruption across
+/// multi-byte CJK/Emoji BPE token boundaries.
+#[derive(Debug)]
+struct IncrementalDecoder {
+    tokenizer: Arc<Tokenizer>,
+    tokens: Vec<u32>,
+    emitted_len: usize,
+}
+
+impl IncrementalDecoder {
+    fn new(tokenizer: Arc<Tokenizer>) -> Self {
+        Self {
+            tokenizer,
+            tokens: Vec::new(),
+            emitted_len: 0,
+        }
+    }
+
+    fn push(&mut self, token: u32) -> Result<String> {
+        self.tokens.push(token);
+        let full = self
+            .tokenizer
+            .decode(&self.tokens, false)
+            .map_err(|e| NemotronError::Tokenizer(e.to_string()))?;
+        if full.ends_with('\u{FFFD}') {
+            return Ok(String::new());
+        }
+        if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
+            let delta = full[self.emitted_len..].to_owned();
+            self.emitted_len = full.len();
+            Ok(delta)
+        } else {
+            Ok(String::new())
+        }
+    }
+
+    fn flush(&mut self) -> Result<String> {
+        let full = self
+            .tokenizer
+            .decode(&self.tokens, false)
+            .map_err(|e| NemotronError::Tokenizer(e.to_string()))?;
+        if full.len() > self.emitted_len && full.is_char_boundary(self.emitted_len) {
+            let delta = full[self.emitted_len..].to_owned();
+            self.emitted_len = full.len();
+            Ok(delta)
+        } else {
+            Ok(String::new())
+        }
+    }
+}
+
+/// High-level `NemotronH` chat model bundling GPU engine, tokenizer, Jinja2 chat template, and
+/// hybrid Mamba-2 + NoPE KV cache.
+#[derive(Debug)]
+pub struct NemotronChatModel<B: Backend> {
+    engine: NemotronEngine<B>,
+    tokenizer: Arc<Tokenizer>,
+    template: NemotronChatTemplate,
+    cache: NemotronCache<B>,
+    eos_token_ids: Vec<u32>,
+}
+
+impl<B: NemotronBackend> NemotronChatModel<B> {
+    /// Loads checkpoint weights, `tokenizer.json`, and `chat_template.jinja` from `dir` and
+    /// allocates a hybrid cache sized to `max_context`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates engine, tokenizer, template, or GPU cache errors.
+    pub fn load_from_dir(
+        dev: Arc<B>,
+        dir: &Path,
+        max_context: usize,
+        precision: NemotronKvPrecision,
+    ) -> Result<Self> {
+        let engine = NemotronEngine::load_from_dir(dev, dir)?;
+        let root = CheckpointRoot::open(dir)?;
+        let tok_file = FileName::parse("tokenizer.json")?;
+        let tok_path = root.resolve_file(&tok_file)?;
+        let tokenizer = Arc::new(
+            Tokenizer::from_file(&tok_path)
+                .map_err(|e| NemotronError::Tokenizer(format!("load tokenizer.json: {e}")))?,
+        );
+        let template = NemotronChatTemplate::load_from_dir(dir)?;
+        let cache = engine.new_cache(max_context, precision)?;
+        let mut eos_token_ids = engine.config().eos_token_ids.clone();
+        // Ensure `<|im_end|>` and `</s>` are always recognized as EOS even on base configs.
+        for special in ["<|im_end|>", "</s>"] {
+            if let Some(id) = tokenizer.token_to_id(special)
+                && !eos_token_ids.contains(&id)
+            {
+                eos_token_ids.push(id);
+            }
+        }
+        Ok(Self {
+            engine,
+            tokenizer,
+            template,
+            cache,
+            eos_token_ids,
+        })
+    }
+}
+
+impl<B: Backend> NemotronChatModel<B> {
+    /// Access the underlying GPU engine.
+    #[must_use]
+    pub fn engine(&self) -> &NemotronEngine<B> {
+        &self.engine
+    }
+
+    /// Mutable access to the underlying GPU engine.
+    #[must_use]
+    pub fn engine_mut(&mut self) -> &mut NemotronEngine<B> {
+        &mut self.engine
+    }
+
+    /// Access the loaded model configuration.
+    #[must_use]
+    pub fn config(&self) -> &NemotronConfig {
+        self.engine.config()
+    }
+
+    /// Access the loaded tokenizer.
+    #[must_use]
+    pub fn tokenizer(&self) -> &Arc<Tokenizer> {
+        &self.tokenizer
+    }
+
+    /// Access the loaded Jinja2 chat template.
+    #[must_use]
+    pub fn template(&self) -> &NemotronChatTemplate {
+        &self.template
+    }
+
+    /// Access the active hybrid cache.
+    #[must_use]
+    pub fn cache(&self) -> &NemotronCache<B> {
+        &self.cache
+    }
+
+    /// Mutable access to the active hybrid cache.
+    #[must_use]
+    pub fn cache_mut(&mut self) -> &mut NemotronCache<B> {
+        &mut self.cache
+    }
+
+    /// Recognized EOS / end-of-turn token IDs.
+    #[must_use]
+    pub fn eos_token_ids(&self) -> &[u32] {
+        &self.eos_token_ids
+    }
+
+    /// Total GPU-resident bytes (weights + scratch + active cache).
+    #[must_use]
+    pub fn resident_bytes(&self) -> u64 {
+        self.engine.resident_bytes() + self.cache.memory_bytes()
+    }
+
+    /// Resets the active Mamba-2 + Attention KV cache cleanly to empty.
+    ///
+    /// # Errors
+    ///
+    /// Propagates GPU zero-fill errors.
+    pub fn reset_cache(&mut self) -> Result<()> {
+        let dev = Arc::clone(self.engine.device());
+        self.cache.reset(dev.as_ref())
+    }
+
+    /// Renders `messages` + `tools` via the checkpoint's Jinja2 template and tokenizes the prompt.
+    ///
+    /// # Errors
+    ///
+    /// Propagates template rendering or tokenization errors.
+    pub fn encode_chat_prompt(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        opts: &GenerationOptions,
+    ) -> Result<Vec<u32>> {
+        let rendered = self.template.render(
+            messages,
+            tools,
+            TemplateRenderOptions {
+                enable_thinking: opts.enable_thinking,
+                truncate_history_thinking: opts.truncate_history_thinking,
+                add_generation_prompt: true,
+            },
+        )?;
+        let enc = self
+            .tokenizer
+            .encode(rendered, true)
+            .map_err(|e| NemotronError::Tokenizer(e.to_string()))?;
+        Ok(enc.get_ids().to_vec())
+    }
+
+    /// Runs a full chat turn, invoking `on_delta` for every incremental `Reasoning`, `Text`, or
+    /// `ToolCall` delta, with cooperative cancellation via `cancel`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates template, tokenizer, validation, context-overflow, numerical, or GPU errors.
+    pub fn generate_chat_stream<F>(
+        &mut self,
+        messages: &[ChatMessage],
+        tools: &[ToolDefinition],
+        opts: &GenerationOptions,
+        cancel: Option<&AtomicBool>,
+        on_delta: F,
+    ) -> Result<GenerationResult>
+    where
+        F: FnMut(&StreamDelta),
+    {
+        let prompt_tokens = self.encode_chat_prompt(messages, tools, opts)?;
+        self.generate_tokens_stream(&prompt_tokens, opts, cancel, on_delta)
+    }
+
+    /// Runs generation directly from pre-tokenized `prompt_tokens` (resets cache unless the active
+    /// cache already holds an exact prefix of `prompt_tokens` — note that Mamba-2 states are only
+    /// monotonically appendable, so any divergence requires reset or snapshot restore).
+    ///
+    /// # Errors
+    ///
+    /// Propagates validation, context-overflow, numerical, or GPU errors.
+    pub fn generate_tokens_stream<F>(
+        &mut self,
+        prompt_tokens: &[u32],
+        opts: &GenerationOptions,
+        cancel: Option<&AtomicBool>,
+        mut on_delta: F,
+    ) -> Result<GenerationResult>
+    where
+        F: FnMut(&StreamDelta),
+    {
+        if prompt_tokens.is_empty() {
+            return Err(NemotronError::InvalidArgument(
+                "prompt_tokens must not be empty".to_owned(),
+            ));
+        }
+        let mut sampler = TokenSampler::new(opts.sampling)?;
+        let started = Instant::now();
+
+        // Check whether current live cache is a strict prefix of `prompt_tokens`
+        // (leaving at least 1 un-evaluated token to obtain first-step logits).
+        let cached_len = {
+            let committed = self.cache.committed_tokens();
+            if !committed.is_empty()
+                && committed.len() < prompt_tokens.len()
+                && prompt_tokens.starts_with(committed)
+            {
+                committed.len()
+            } else {
+                0
+            }
+        };
+        if cached_len == 0 && self.cache.seq_len() > 0 {
+            self.reset_cache()?;
+        }
+
+        let to_prefill = &prompt_tokens[cached_len..];
+        let mut first_logits: Option<Vec<f32>> = None;
+        let mut offset = 0usize;
+        while offset < to_prefill.len() {
+            if is_cancelled(cancel) {
+                // Cancel during prefill: invalidate cache so no half-prefilled ghost state remains.
+                self.reset_cache()?;
+                return Ok(GenerationResult {
+                    reasoning: String::new(),
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                    finish_reason: FinishReason::Cancelled,
+                    prompt_tokens: prompt_tokens.len(),
+                    cached_prompt_tokens: cached_len,
+                    completion_tokens: 0,
+                    ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
+                    decode_tok_s: 0.0,
+                });
+            }
+            let end = (offset + PREFILL_CHUNK_SIZE).min(to_prefill.len());
+            let slice = &to_prefill[offset..end];
+            if end == to_prefill.len() {
+                first_logits = Some(
+                    self.engine
+                        .forward_last_logits_f32(slice, &mut self.cache)?,
+                );
+            } else {
+                self.engine
+                    .prefill_chunk_no_logits(slice, &mut self.cache)?;
+            }
+            offset = end;
+        }
+
+        let mut parser = NemotronChannelParser::new(opts.enable_thinking);
+        let mut stop_filter = StopSequenceFilter::new(opts.stop_sequences.clone());
+        let mut loop_breaker = opts
+            .enable_loop_breaker
+            .then(|| NgramLoopBreaker::new(8, 4));
+        let mut decoder = IncrementalDecoder::new(Arc::clone(&self.tokenizer));
+
+        let mut reasoning = String::new();
+        let mut text = String::new();
+        let mut tool_calls = Vec::new();
+        let mut generated_tokens: Vec<u32> = Vec::new();
+        let mut finish_reason = FinishReason::Length;
+
+        if opts.max_tokens == 0 {
+            return Ok(GenerationResult {
+                reasoning,
+                text,
+                tool_calls,
+                finish_reason: FinishReason::Length,
+                prompt_tokens: prompt_tokens.len(),
+                cached_prompt_tokens: cached_len,
+                completion_tokens: 0,
+                ttft_ms: started.elapsed().as_secs_f64() * 1000.0,
+                decode_tok_s: 0.0,
+            });
+        }
+
+        let mut next_tok = {
+            let mut logits = first_logits.ok_or_else(|| {
+                NemotronError::InvalidArgument("missing prefill logits".to_owned())
+            })?;
+            sampler.sample(&mut logits, &generated_tokens)?
+        };
+        let ttft_ms = started.elapsed().as_secs_f64() * 1000.0;
+        let decode_start = Instant::now();
+        let pure_greedy = opts.sampling.is_pure_greedy();
+
+        for step in 0..opts.max_tokens {
+            if is_cancelled(cancel) {
+                finish_reason = FinishReason::Cancelled;
+                break;
+            }
+            if self.eos_token_ids.contains(&next_tok) {
+                finish_reason = if tool_calls.is_empty() {
+                    FinishReason::Stop
+                } else {
+                    FinishReason::ToolCalls
+                };
+                break;
+            }
+
+            generated_tokens.push(next_tok);
+            let piece = decoder.push(next_tok)?;
+            if !piece.is_empty() {
+                let (safe, hit_stop) = stop_filter.push(&piece);
+                if !safe.is_empty() {
+                    emit_deltas(
+                        &mut parser,
+                        &safe,
+                        &mut reasoning,
+                        &mut text,
+                        &mut tool_calls,
+                        &mut on_delta,
+                    );
+                }
+                if hit_stop {
+                    finish_reason = FinishReason::StopSequence;
+                    break;
+                }
+            }
+
+            if let Some(ref mut lb) = loop_breaker
+                && lb.push(next_tok)
+            {
+                finish_reason = FinishReason::RepetitionLoop;
+                break;
+            }
+
+            if step + 1 >= opts.max_tokens {
+                finish_reason = FinishReason::Length;
+                break;
+            }
+
+            if self.cache.seq_len() >= self.cache.max_context() {
+                finish_reason = FinishReason::Length;
+                break;
+            }
+
+            next_tok = if pure_greedy {
+                self.engine.decode_greedy_step(next_tok, &mut self.cache)?
+            } else {
+                let mut logits = self
+                    .engine
+                    .forward_last_logits_f32(&[next_tok], &mut self.cache)?;
+                sampler.sample(&mut logits, &generated_tokens)?
+            };
+        }
+
+        // Flush remaining UTF-8, stop-filter, and channel parser buffers.
+        let tail_utf8 = decoder.flush()?;
+        if !tail_utf8.is_empty() {
+            let (safe, _) = stop_filter.push(&tail_utf8);
+            if !safe.is_empty() {
+                emit_deltas(
+                    &mut parser,
+                    &safe,
+                    &mut reasoning,
+                    &mut text,
+                    &mut tool_calls,
+                    &mut on_delta,
+                );
+            }
+        }
+        let tail_stop = stop_filter.finish();
+        if !tail_stop.is_empty() {
+            emit_deltas(
+                &mut parser,
+                &tail_stop,
+                &mut reasoning,
+                &mut text,
+                &mut tool_calls,
+                &mut on_delta,
+            );
+        }
+        for d in parser.finish() {
+            record_delta(&d, &mut reasoning, &mut text, &mut tool_calls);
+            on_delta(&d);
+        }
+
+        if finish_reason == FinishReason::Stop && !tool_calls.is_empty() {
+            finish_reason = FinishReason::ToolCalls;
+        }
+
+        let decode_secs = decode_start.elapsed().as_secs_f64();
+        let decode_toks = generated_tokens.len().saturating_sub(1);
+        let decode_tok_s = if decode_toks > 0 && decode_secs > 0.0 {
+            decode_toks as f64 / decode_secs
+        } else {
+            0.0
+        };
+
+        Ok(GenerationResult {
+            reasoning,
+            text,
+            tool_calls,
+            finish_reason,
+            prompt_tokens: prompt_tokens.len(),
+            cached_prompt_tokens: cached_len,
+            completion_tokens: generated_tokens.len(),
+            ttft_ms,
+            decode_tok_s,
+        })
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn emit_deltas<F: FnMut(&StreamDelta)>(
+    parser: &mut NemotronChannelParser,
+    chunk: &str,
+    reasoning: &mut String,
+    text: &mut String,
+    tool_calls: &mut Vec<ToolCallRecord>,
+    on_delta: &mut F,
+) {
+    for d in parser.push(chunk) {
+        record_delta(&d, reasoning, text, tool_calls);
+        on_delta(&d);
+    }
+}
+
+fn record_delta(
+    delta: &StreamDelta,
+    reasoning: &mut String,
+    text: &mut String,
+    tool_calls: &mut Vec<ToolCallRecord>,
+) {
+    match delta {
+        StreamDelta::Reasoning(s) => reasoning.push_str(s),
+        StreamDelta::Text(s) => text.push_str(s),
+        StreamDelta::ToolCall(tc) => tool_calls.push(tc.clone()),
+    }
+}

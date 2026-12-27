@@ -32,9 +32,23 @@ pub enum NemotronError {
     /// Underlying GPU backend or `tensa-ops` kernel failure.
     #[error("backend error: {0}")]
     Backend(#[from] BackendError),
-    /// Tokenizer or chat template rendering failure.
-    #[error("tokenizer/template error: {0}")]
+    /// Tokenizer error.
+    #[error("tokenizer error: {0}")]
     Tokenizer(String),
+    /// Chat template compilation or rendering failure.
+    #[error("chat template error: {0}")]
+    Template(String),
+    /// Sequence exceeded the allocated cache `max_context`.
+    #[error("context length exceeded: requested {requested} > max_context {max_context}")]
+    ContextExceeded {
+        /// Requested total sequence length.
+        requested: usize,
+        /// Allocated cache capacity.
+        max_context: usize,
+    },
+    /// Non-finite activation, logit, or out-of-range GPU argmax output.
+    #[error("numerical fault: {0}")]
+    Numerical(String),
     /// Filesystem I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] io::Error),
