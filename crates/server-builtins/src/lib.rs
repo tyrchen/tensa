@@ -14,6 +14,7 @@ pub mod causal_lm;
     feature = "qwen4",
     feature = "gemma4",
     feature = "inkling2",
+    feature = "nemotron",
     feature = "train"
 ))]
 pub mod chat_bridges;
@@ -38,6 +39,8 @@ pub mod indextts;
 pub mod inkling2;
 #[cfg(feature = "music")]
 pub mod music;
+#[cfg(feature = "nemotron")]
+pub mod nemotron;
 #[cfg(feature = "qwen4")]
 pub mod qwen4;
 #[cfg(feature = "realtime")]
@@ -61,6 +64,7 @@ pub mod adapters;
     feature = "qwen4",
     feature = "gemma4",
     feature = "inkling2",
+    feature = "nemotron",
     feature = "asr",
     feature = "tts",
     feature = "music",
@@ -92,6 +96,11 @@ pub trait TensaServerStateExt: Sized {
     #[cfg(feature = "inkling2")]
     #[must_use]
     fn with_inkling2_chat(self, inkling2_chat: inkling2::Inkling2AppState) -> Self;
+
+    /// Attaches native Nemotron-H chat and metrics state.
+    #[cfg(feature = "nemotron")]
+    #[must_use]
+    fn with_nemotron_chat(self, nemotron_chat: nemotron::NemotronAppState) -> Self;
 
     /// Attaches a custom interactive training session manager configuration.
     #[cfg(feature = "train")]
@@ -135,6 +144,15 @@ impl TensaServerStateExt for TensaServerState {
         self.insert_extension_arc(Arc::clone(&app));
         self.chat_backends
             .push(Arc::new(chat_bridges::Inkling2ChatBackend::new(app)));
+        self
+    }
+
+    #[cfg(feature = "nemotron")]
+    fn with_nemotron_chat(mut self, nemotron_chat: nemotron::NemotronAppState) -> Self {
+        let app = Arc::new(nemotron_chat);
+        self.insert_extension_arc(Arc::clone(&app));
+        self.chat_backends
+            .push(Arc::new(chat_bridges::NemotronChatBackend::new(app)));
         self
     }
 

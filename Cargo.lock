@@ -5143,7 +5143,12 @@ dependencies = [
 name = "nemotron-conformance"
 version = "0.14.0"
 dependencies = [
+ "half",
+ "safetensors",
+ "serde_json",
  "tempfile",
+ "tensa-core",
+ "tensa-metal",
  "tensa-nemotron",
 ]
 
@@ -8526,12 +8531,22 @@ dependencies = [
 name = "tensa-nemotron"
 version = "0.14.0"
 dependencies = [
+ "blake3",
+ "half",
+ "minijinja",
+ "minijinja-contrib",
+ "proptest",
+ "safetensors",
  "serde",
  "serde_json",
  "tempfile",
  "tensa-core",
  "tensa-cuda",
+ "tensa-metal",
+ "tensa-ops",
  "thiserror 2.0.21",
+ "tokenizers 0.23.2",
+ "tracing",
 ]
 
 [[package]]
@@ -8745,6 +8760,7 @@ dependencies = [
  "tensa-inkling2",
  "tensa-lm-train",
  "tensa-ltx",
+ "tensa-nemotron",
  "tensa-ops",
  "tensa-qwen4",
  "tensa-runtime",

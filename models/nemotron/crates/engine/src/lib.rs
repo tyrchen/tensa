@@ -11,7 +11,9 @@ pub mod error;
 pub mod model;
 mod model_scratch;
 pub mod ops;
+pub mod prefix_cache;
 pub mod sampler;
+pub mod session;
 pub mod template;
 pub mod weights;
 pub mod weights_bf16;
@@ -31,7 +33,11 @@ pub use config::{
 pub use error::{NemotronError, Result};
 pub use model::{NemotronEngine, PREFILL_CHUNK_SIZE};
 pub use ops::{NemotronBackend, NemotronOps};
+pub use prefix_cache::{
+    DEFAULT_PREFIX_CACHE_SLOTS, NemotronPrefixCache, PrefixCacheStats, hash_tokens,
+};
 pub use sampler::{SamplingParams, TokenSampler};
+pub use session::{NemotronSessionId, SessionState};
 pub use template::{
     ChatMessage, ChatRole, NemotronChatTemplate, TemplateRenderOptions, ToolCallRecord,
     ToolDefinition,

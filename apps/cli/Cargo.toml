@@ -19,12 +19,15 @@ name = "tensa"
 path = "src/main.rs"
 
 [features]
-default = ["qwen4", "gemma4", "inkling2", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
+default = ["qwen4", "gemma4", "inkling2", "nemotron", "asr", "tts", "indextts", "cosyvoice3", "f5tts", "music", "video", "image", "svg", "realtime", "decide", "embed", "train"]
 gemma4 = [
     "tensa-server-builtins/gemma4",
 ]
 inkling2 = [
     "tensa-server-builtins/inkling2",
+]
+nemotron = [
+    "tensa-server-builtins/nemotron",
 ]
 qwen4 = [
     "tensa-server-builtins/qwen4",

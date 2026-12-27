@@ -585,6 +585,133 @@ mod inkling2_bridge {
 #[cfg(feature = "inkling2")]
 pub use inkling2_bridge::Inkling2ChatBackend;
 
+#[cfg(feature = "nemotron")]
+mod nemotron_bridge {
+    use super::*;
+    use crate::nemotron::NemotronAppState;
+
+    /// [`ChatBackend`] bridge for Nemotron-H (`nemotron_h`) checkpoints.
+    #[derive(Debug)]
+    pub struct NemotronChatBackend {
+        app: Arc<NemotronAppState>,
+    }
+
+    impl NemotronChatBackend {
+        /// Wraps a [`NemotronAppState`].
+        #[must_use]
+        pub fn new(app: Arc<NemotronAppState>) -> Self {
+            Self { app }
+        }
+    }
+
+    #[async_trait]
+    impl ChatBackend for NemotronChatBackend {
+        fn family(&self) -> &'static str {
+            "nemotron"
+        }
+
+        fn supported_endpoints(&self) -> ChatEndpoints {
+            ChatEndpoints::all()
+        }
+
+        fn matches_legacy_model(&self, requested: &str) -> bool {
+            self.app.matches_model(requested)
+        }
+
+        fn prometheus_samples(&self) -> Option<Samples> {
+            Some(self.app.metrics.samples())
+        }
+
+        fn render_prometheus(&self) -> Option<String> {
+            Some(self.app.metrics.render_prometheus())
+        }
+
+        async fn chat_completions(&self, headers: HeaderMap, body: Value) -> Response {
+            let app = self.app.as_ref().clone();
+            let req = match serde_json::from_value(body) {
+                Ok(r) => r,
+                Err(err) => {
+                    return json_bad_request(format!(
+                        "invalid Nemotron-H chat completions request: {err}"
+                    ));
+                }
+            };
+            match crate::nemotron::protocol::handle_chat_completions(app, headers, req).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        }
+
+        async fn completions(&self, headers: HeaderMap, body: Value) -> Response {
+            let app = self.app.as_ref().clone();
+            let req = match serde_json::from_value(body) {
+                Ok(r) => r,
+                Err(err) => {
+                    return json_bad_request(format!(
+                        "invalid Nemotron-H completions request: {err}"
+                    ));
+                }
+            };
+            match crate::nemotron::protocol::handle_completions(app, headers, req).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        }
+
+        async fn responses(&self, headers: HeaderMap, body: Value) -> Response {
+            let app = self.app.as_ref().clone();
+            let req = match serde_json::from_value(body) {
+                Ok(r) => r,
+                Err(err) => {
+                    return json_bad_request(format!(
+                        "invalid Nemotron-H responses request: {err}"
+                    ));
+                }
+            };
+            match crate::nemotron::protocol::handle_responses(app, headers, req).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        }
+
+        async fn anthropic_messages(&self, headers: HeaderMap, body: Value) -> Response {
+            let app = self.app.as_ref().clone();
+            let req = match serde_json::from_value(body) {
+                Ok(r) => r,
+                Err(err) => {
+                    return json_bad_request(format!(
+                        "invalid Nemotron-H Anthropic messages request: {err}"
+                    ));
+                }
+            };
+            match crate::nemotron::protocol::handle_anthropic_messages(app, headers, req).await {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        }
+
+        async fn anthropic_count_tokens(&self, headers: HeaderMap, body: Value) -> Response {
+            let app = self.app.as_ref().clone();
+            let req = match serde_json::from_value(body) {
+                Ok(r) => r,
+                Err(err) => {
+                    return json_bad_request(format!(
+                        "invalid Nemotron-H Anthropic count_tokens request: {err}"
+                    ));
+                }
+            };
+            match crate::nemotron::protocol::handle_anthropic_count_tokens(app, headers, req).await
+            {
+                Ok(resp) => resp,
+                Err(err) => err.into_response(),
+            }
+        }
+    }
+}
+
+#[cfg(feature = "nemotron")]
+pub use nemotron_bridge::NemotronChatBackend;
+
 #[cfg(feature = "train")]
 mod train_bridge {
     use super::*;

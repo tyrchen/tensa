@@ -35,6 +35,8 @@ pub enum Family {
     Qwen4,
     /// Inkling 2 looped MoE chat.
     Inkling2,
+    /// Nemotron-H hybrid Mamba-2 + ReLU² MoE chat (`Cascade-3-30B-A3B`).
+    Nemotron,
     /// Cohere Transcribe.
     CohereAsr,
     /// VoxCPM speech synthesis.
@@ -75,6 +77,7 @@ impl Family {
             Self::Gemma4 => "gemma4",
             Self::Qwen4 => "qwen4",
             Self::Inkling2 => "inkling2",
+            Self::Nemotron => "nemotron",
             Self::CohereAsr => "cohere-asr",
             Self::VoxCpm => "voxcpm",
             Self::IndexTts => "index-tts",

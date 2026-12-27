@@ -173,6 +173,23 @@ struct ServeArgs {
     /// Disable Inkling-2 multimodal vision tower loading (text-only mode, saves vision VRAM).
     #[arg(long)]
     inkling2_no_vision: bool,
+    /// Optional local Nemotron-H (`nemotron_h`, e.g. Cascade-3-30B-A3B) checkpoint directory
+    /// (auto-detects cached HF snapshots when omitted).
+    #[arg(long, env = "NEMOTRON_MODEL_DIR")]
+    nemotron_model_dir: Option<PathBuf>,
+    /// Model ID exposed in `/v1/models` and `/v1/runtime/models` for Nemotron-H.
+    #[arg(long, default_value = "nemotron")]
+    nemotron_model_id: String,
+    /// Attention KV cache bit-width for Nemotron-H (`16`/`bf16` or `4`/`rotq4`; default `16`).
+    #[arg(long, default_value = "16")]
+    nemotron_kv_bits: String,
+    /// Maximum logical context window allocated for Nemotron-H KV cache (default `32768`).
+    #[arg(long, default_value_t = 32_768)]
+    nemotron_max_context: usize,
+    /// Bounded LRU prefix snapshot slots for Nemotron-H (`0` disables prefix caching; default
+    /// `4`).
+    #[arg(long, default_value_t = 4)]
+    nemotron_prefix_slots: usize,
     /// Optional local Cohere Transcribe 2 ASR checkpoint directory (auto-detects HF cache).
     #[arg(long)]
     asr_model_dir: Option<PathBuf>,

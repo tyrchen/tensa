@@ -19,6 +19,9 @@ bench-mtp:
 bench-inkling2:
 	@cargo run --release -p inkling2-conformance --example inkling2_bench
 
+bench-nemotron:
+	@cargo run --release -p nemotron-conformance --example nemotron_bench
+
 bench-metal-shootout:
 	@python3 benchmarks/run_metal_shootout.py
 
@@ -308,7 +311,7 @@ crates = [
     "tensa-qwen3", "tensa-qwen3-asr",
     "tensa-qwen4-backend", "tensa-gemma4-backbone", "tensa-voxcpm-au-timepitch",
     # Consolidated tensa-* model family engines
-    "tensa-qwen4", "tensa-gemma4", "tensa-inkling2", "tensa-strands-decider", "tensa-embedding-gemma2",
+    "tensa-qwen4", "tensa-gemma4", "tensa-inkling2", "tensa-nemotron", "tensa-strands-decider", "tensa-embedding-gemma2",
     "tensa-fish-realtime", "tensa-cohere-asr", "tensa-voxcpm", "tensa-index-tts",
     "tensa-cosyvoice3", "tensa-ace-music", "tensa-ltx", "tensa-wan", "tensa-flux-schnell",
     "tensa-unlimited-svg",
@@ -460,4 +463,4 @@ cosyvoice3-golden-synthetic:
 	python3 models/cosyvoice3/scripts/convert_weights.py \
 		--export-synthetic-golden "$(or $(COSYVOICE3_GOLDEN_OUT),target/cosyvoice3-golden)"
 
-.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
+.PHONY: build bench-quant bench-ops bench-kernels bench-decode bench-mtp bench-inkling2 bench-nemotron golden-check golden-record web-install web-dev web-build build-cli install package-release package-release-linux-cuda package-release-linux-arm64-cuda serve cuda-kernels-check cuda-sync cuda-test cuda-bench-kernels cuda-golden-check cuda-golden-record check fmt lint test audit ci doc-backend check-agent-sync check-hub-safety check-boundaries-static check-lifecycle check-crate-metadata publish-crates release update-submodule cosyvoice3-convert cosyvoice3-golden-synthetic
